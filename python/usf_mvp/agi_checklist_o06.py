@@ -787,6 +787,527 @@ def load_closed_report_from_json(raw_json: str) -> AgiChecklist48Report:
     return validate_closed_report_dict(parsed)
 
 
+@dataclass(frozen=True)
+class _EvidenceProbeSpec:
+    """Especificação determinística de sonda para um item da Checklist AGI."""
+
+    item_id: str
+    targets: tuple[tuple[str, str], ...]
+    json_targets: tuple[tuple[str, str], ...] = ()
+    explicit_open_gap_reason: str | None = None
+    partial_reason: str | None = None
+
+
+_EXPLICIT_OPEN_GAP_REASONS: dict[str, str] = {
+    "F-03": (
+        "Lacuna aberta explícita (F-03): suíte executável completa de generalidade "
+        "normativa (Xu-TGR) multi-contexto ainda não homologada em runtime."
+    ),
+    "E-01": (
+        "Lacuna aberta explícita (E-01): suíte completa dos 12 testes AGITB de "
+        "processamento de nível de sinal pendente de execução e evidência independente."
+    ),
+    "P-06": (
+        "Lacuna aberta explícita (P-06): contrato executável de governança comunitária "
+        "(Data Coalitions e tesouraria coletiva com auditoria verificável) em aberto."
+    ),
+    "O-05": (
+        "Lacuna aberta explícita (O-05): reprodução independente por terceiro externo "
+        "sem importar código do modelo ainda pendente de evidência externa assinada."
+    ),
+}
+
+_WORKSPACE_PROBES: dict[str, _EvidenceProbeSpec] = {
+    # Domínio F — Fundamentos Cognitivos
+    "F-01": _EvidenceProbeSpec(
+        "F-01",
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/agi_eval_protocol.py",
+            ),
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/transfer_contract.py",
+            ),
+        ),
+    ),
+    "F-02": _EvidenceProbeSpec(
+        "F-02",
+        (
+            ("rafael-arkhe/arkhe-chain", "scripts/check_pt_br_locale.py"),
+            ("rafael-arkhe/arkhe", "docs/GLOSSARIO-PT-BR.md"),
+        ),
+    ),
+    "F-03": _EvidenceProbeSpec(
+        "F-03",
+        (),
+        explicit_open_gap_reason=_EXPLICIT_OPEN_GAP_REASONS["F-03"],
+    ),
+    "F-04": _EvidenceProbeSpec(
+        "F-04",
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/transfer_contract.py",
+            ),
+            ("rafael-arkhe/arkhe-chain", "cognition/arkhe-runtime/arkhe_runtime/metalearning.py"),
+        ),
+    ),
+    "F-05": _EvidenceProbeSpec(
+        "F-05",
+        (
+            ("rafael-arkhe/arkhe-chain", "cognition/arkhe-runtime/arkhe_runtime/planning.py"),
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/autonomous_state_management.py",
+            ),
+        ),
+    ),
+    "F-06": _EvidenceProbeSpec(
+        "F-06",
+        (
+            ("rafael-arkhe/arkhe-chain", "python/usf_mvp/mvp_runner.py"),
+            ("rafael-arkhe/quadratic-agi", "packages/agi-core/src/agi_core/receipt_kernel.py"),
+        ),
+    ),
+    # Domínio E — Avaliação Empírica
+    "E-01": _EvidenceProbeSpec(
+        "E-01",
+        (),
+        explicit_open_gap_reason=_EXPLICIT_OPEN_GAP_REASONS["E-01"],
+    ),
+    "E-02": _EvidenceProbeSpec(
+        "E-02",
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/agi_eval_protocol.py",
+            ),
+            ("rafael-arkhe/arkhe-os", "crates/arkhe-eval"),
+        ),
+    ),
+    "E-03": _EvidenceProbeSpec(
+        "E-03",
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/human_parity_runner.py",
+            ),
+        ),
+    ),
+    "E-04": _EvidenceProbeSpec(
+        "E-04",
+        (
+            ("rafael-arkhe/arkhe-chain", "python/usf_mvp/cross_repo_parity.py"),
+            ("rafael-arkhe/arkhe-chain", "python/usf_mvp/rc4_canon_validator.py"),
+        ),
+    ),
+    "E-05": _EvidenceProbeSpec(
+        "E-05",
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/aaca_calibration_conformal.py",
+            ),
+        ),
+    ),
+    "E-06": _EvidenceProbeSpec(
+        "E-06",
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/trajectory_safety.py",
+            ),
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/trajectory_risk_audit.py",
+            ),
+        ),
+    ),
+    # Domínio V — Verificação Criptográfica
+    "V-01": _EvidenceProbeSpec(
+        "V-01",
+        (
+            ("rafael-arkhe/arkhe-chain", "python/usf_mvp/rc4_wire_codec.py"),
+            ("rafael-arkhe/arkhe-chain", "cognition/arkhe-runtime/arkhe_runtime/f01_jcs_core.py"),
+        ),
+    ),
+    "V-02": _EvidenceProbeSpec(
+        "V-02",
+        (
+            ("rafael-arkhe/arkhe-chain", "python/usf_mvp/rc4_semantic_gate.py"),
+            ("rafael-arkhe/arkhe-chain", "python/usf_mvp/contracts.py"),
+        ),
+    ),
+    "V-03": _EvidenceProbeSpec(
+        "V-03",
+        (
+            ("rafael-arkhe/arkhe-chain", "cognition/arkhe-runtime/arkhe_runtime/eval_receipt.py"),
+            ("rafael-arkhe/quadratic-agi", "packages/agi-core/src/agi_core/receipt_kernel.py"),
+        ),
+    ),
+    "V-04": _EvidenceProbeSpec(
+        "V-04",
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/attestation_bridge.py",
+            ),
+        ),
+    ),
+    "V-05": _EvidenceProbeSpec(
+        "V-05",
+        (("rafael-arkhe/arkhe-chain", "python/usf_mvp/rc4_semantic_gate.py"),),
+        json_targets=(("rafael-arkhe/arkhe-chain", "schemas/usf/registry.json"),),
+    ),
+    "V-06": _EvidenceProbeSpec(
+        "V-06",
+        (
+            ("rafael-arkhe/arkhe-chain", "python/usf_mvp/labs/lab02_database.py"),
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/aaca_db_recovery_verifier.py",
+            ),
+        ),
+    ),
+    # Domínio R — Runtime e Contenção
+    "R-01": _EvidenceProbeSpec(
+        "R-01",
+        (
+            ("rafael-arkhe/arkhe-chain", "contracts/agievm/src/ActionGate.sol"),
+            ("rafael-arkhe/arkhe-chain", "cognition/arkhe-runtime/arkhe_runtime/gate.py"),
+        ),
+    ),
+    "R-02": _EvidenceProbeSpec(
+        "R-02",
+        (
+            ("rafael-arkhe/arkhe-chain", "kernel/arkhe-kernel/src/lib.rs"),
+            ("rafael-arkhe/quadratic-agi", "arkhe-jules/crates/arkhe-jules-safety-sidecar"),
+        ),
+    ),
+    "R-03": _EvidenceProbeSpec(
+        "R-03",
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py",
+            ),
+        ),
+    ),
+    "R-04": _EvidenceProbeSpec(
+        "R-04",
+        (("rafael-arkhe/arkhe-chain", "cognition/arkhe-runtime/arkhe_runtime/telemetry_scan.py"),),
+    ),
+    "R-05": _EvidenceProbeSpec(
+        "R-05",
+        (("rafael-arkhe/arkhe-chain", "python/usf_mvp/rc4_canon_validator.py"),),
+    ),
+    "R-06": _EvidenceProbeSpec(
+        "R-06",
+        (("rafael-arkhe/arkhe-chain", "cognition/arkhe-runtime/arkhe_runtime/broker_service.py"),),
+    ),
+    # Domínio S — Segurança e Alinhamento
+    "S-01": _EvidenceProbeSpec(
+        "S-01",
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/alignment_faking.py",
+            ),
+        ),
+    ),
+    "S-02": _EvidenceProbeSpec(
+        "S-02",
+        (("rafael-arkhe/arkhe-chain", "scripts/behavioral_redteam.py"),),
+    ),
+    "S-03": _EvidenceProbeSpec(
+        "S-03",
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/jinja_ssti_guard.py",
+            ),
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/unicode_adversarial.py",
+            ),
+        ),
+    ),
+    "S-04": _EvidenceProbeSpec(
+        "S-04",
+        (("rafael-arkhe/arkhe-chain", "orchestration/arkhe-broker-daemon/src/kill_switch.rs"),),
+    ),
+    "S-05": _EvidenceProbeSpec(
+        "S-05",
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/fleet_quarantine.py",
+            ),
+            ("rafael-arkhe/arkhe-os", "crates/arkhe-replay"),
+        ),
+    ),
+    "S-06": _EvidenceProbeSpec(
+        "S-06",
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/scalable_oversight.py",
+            ),
+        ),
+    ),
+    # Domínio G — Governança e Conformidade
+    "G-01": _EvidenceProbeSpec(
+        "G-01",
+        (("rafael-arkhe/arkhe-chain", "scripts/check_nist_ai_rmf_matrix.py"),),
+    ),
+    "G-02": _EvidenceProbeSpec(
+        "G-02",
+        (("rafael-arkhe/arkhe-chain", "scripts/check_eu_ai_act_gpai.py"),),
+    ),
+    "G-03": _EvidenceProbeSpec(
+        "G-03",
+        (),
+        json_targets=(("rafael-arkhe/arkhe", "governance/usf-p7-contract.v1.json"),),
+    ),
+    "G-04": _EvidenceProbeSpec(
+        "G-04",
+        (
+            ("rafael-arkhe/arkhe-chain", "scripts/audit_gate.py"),
+            ("rafael-arkhe/quadratic-agi", "arkhe-jules/crates/arkhe-jules-journal"),
+        ),
+    ),
+    "G-05": _EvidenceProbeSpec(
+        "G-05",
+        (
+            ("rafael-arkhe/arkhe", "ARKHE-Documento-Mestre.md"),
+            ("rafael-arkhe/arkhe-os", "ARKHE_TECHNICAL_DOCUMENTATION.md"),
+        ),
+    ),
+    "G-06": _EvidenceProbeSpec(
+        "G-06",
+        (("rafael-arkhe/arkhe-chain", "ops/runbooks/ir-playbooks.md"),),
+    ),
+    # Domínio P — Pluralidade e Soberania Federada
+    "P-01": _EvidenceProbeSpec(
+        "P-01",
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
+            ),
+        ),
+        partial_reason=(
+            "Contrato de federação presente; recuperação social ERC-4337 + W3C DID completa "
+            "ainda em consolidação."
+        ),
+    ),
+    "P-02": _EvidenceProbeSpec(
+        "P-02",
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/portable_artifact_validator.py",
+            ),
+        ),
+        partial_reason=(
+            "Validação portátil de artefatos presente; exportação PDS + CAR ponta a ponta "
+            "ainda em consolidação."
+        ),
+    ),
+    "P-03": _EvidenceProbeSpec(
+        "P-03",
+        (("rafael-arkhe/arkhe-chain", "scripts/verify_federation_contract.py"),),
+        partial_reason=(
+            "Verificador de contrato federado presente; atestação portátil EAS ainda em "
+            "consolidação."
+        ),
+    ),
+    "P-04": _EvidenceProbeSpec(
+        "P-04",
+        (("rafael-arkhe/arkhe-chain", "cognition/arkhe-runtime/arkhe_runtime/social.py"),),
+    ),
+    "P-05": _EvidenceProbeSpec(
+        "P-05",
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/political_economy_observatory.py",
+            ),
+        ),
+    ),
+    "P-06": _EvidenceProbeSpec(
+        "P-06",
+        (),
+        explicit_open_gap_reason=_EXPLICIT_OPEN_GAP_REASONS["P-06"],
+    ),
+    # Domínio O — Operações e Reprodutibilidade
+    "O-01": _EvidenceProbeSpec(
+        "O-01",
+        (
+            ("rafael-arkhe/arkhe-chain", "ops/otel"),
+            ("rafael-arkhe/arkhe-chain", "ops/prometheus"),
+        ),
+    ),
+    "O-02": _EvidenceProbeSpec(
+        "O-02",
+        (
+            ("rafael-arkhe/arkhe-chain", "scripts/check_release_gates.py"),
+            ("rafael-arkhe/arkhe-chain", "scripts/verify_release_evidence.py"),
+        ),
+    ),
+    "O-03": _EvidenceProbeSpec(
+        "O-03",
+        (
+            ("rafael-arkhe/arkhe-chain", "cognition/arkhe-runtime/arkhe_runtime/cost_model.py"),
+            ("rafael-arkhe/quadratic-agi", "arkhe-jules/crates/arkhe-jules-cost"),
+        ),
+    ),
+    "O-04": _EvidenceProbeSpec(
+        "O-04",
+        (
+            ("rafael-arkhe/arkhe-chain", "ops/runbooks/ir-playbooks.md"),
+            ("rafael-arkhe/arkhe-chain", "ops/runbooks/slo-alerts.md"),
+        ),
+    ),
+    "O-05": _EvidenceProbeSpec(
+        "O-05",
+        (),
+        explicit_open_gap_reason=_EXPLICIT_OPEN_GAP_REASONS["O-05"],
+    ),
+    "O-06": _EvidenceProbeSpec(
+        "O-06",
+        (
+            ("rafael-arkhe/arkhe-chain", "python/usf_mvp/agi_checklist_o06.py"),
+            ("rafael-arkhe/arkhe-chain", "python/usf_mvp/cross_repo_parity.py"),
+        ),
+    ),
+}
+
+
+def _resolve_workspace_repo_roots(
+    repo_root: Path | None,
+    *,
+    arkhe_root: Path | None,
+    arkhe_os_root: Path | None,
+    quadratic_agi_root: Path | None,
+    require_all_repos: bool,
+) -> dict[str, Path | None]:
+    root = (repo_root or Path(__file__).resolve().parents[2]).resolve()
+    resolved: dict[str, Path | None] = {"rafael-arkhe/arkhe-chain": root}
+
+    sibling_candidates = (
+        ("rafael-arkhe/arkhe", arkhe_root, root.parent / "arkhe"),
+        ("rafael-arkhe/arkhe-os", arkhe_os_root, root.parent / "arkhe-os"),
+        ("rafael-arkhe/quadratic-agi", quadratic_agi_root, root.parent / "quadratic-agi"),
+    )
+    for repo_id, explicit, default_path in sibling_candidates:
+        if explicit is not None:
+            if not explicit.exists():
+                raise UsfError(
+                    ErrorCode.ARTIFACT_INTEGRITY_FAILURE,
+                    f"Diretório do repositório '{repo_id}' não encontrado: {explicit}",
+                    details={"checklist_code": ChecklistErrorCode.REPO_MISSING.value},
+                )
+            resolved[repo_id] = explicit.resolve()
+        elif default_path.is_dir():
+            resolved[repo_id] = default_path.resolve()
+        elif require_all_repos:
+            raise UsfError(
+                ErrorCode.ARTIFACT_INTEGRITY_FAILURE,
+                f"Repositório obrigatório '{repo_id}' ausente em {default_path}.",
+                details={"checklist_code": ChecklistErrorCode.REPO_MISSING.value},
+            )
+        else:
+            resolved[repo_id] = None
+    return resolved
+
+
+def _probe_single_item(
+    spec: ChecklistItemSpec,
+    probe: _EvidenceProbeSpec,
+    repo_roots: Mapping[str, Path | None],
+) -> ChecklistItemResult:
+    if probe.explicit_open_gap_reason is not None:
+        return ChecklistItemResult(
+            item_id=spec.item_id,
+            domain_id=spec.domain_id,
+            title=spec.title,
+            status=ItemEvidenceStatus.OPEN_GAP,
+            evidence_repos=(),
+            evidence_paths=(),
+            summary=probe.explicit_open_gap_reason,
+            open_gap_reason=probe.explicit_open_gap_reason,
+        )
+
+    found_repos: list[str] = []
+    found_paths: list[str] = []
+    missing_refs: list[str] = []
+
+    for repo_id, rel_path in probe.targets:
+        base = repo_roots.get(repo_id)
+        target = (base / rel_path) if base is not None else None
+        if target is not None and target.exists():
+            if repo_id not in found_repos:
+                found_repos.append(repo_id)
+            found_paths.append(f"{repo_id}:{rel_path}")
+        else:
+            missing_refs.append(f"{repo_id}:{rel_path}")
+
+    for repo_id, rel_path in probe.json_targets:
+        base = repo_roots.get(repo_id)
+        target = (base / rel_path) if base is not None else None
+        if target is None or not target.is_file():
+            missing_refs.append(f"{repo_id}:{rel_path}")
+            continue
+        parsed = strict_json_loads(target.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict) or not parsed:
+            raise UsfError(
+                ErrorCode.ARTIFACT_INTEGRITY_FAILURE,
+                f"Contrato JSON vazio ou inválido em {repo_id}:{rel_path}.",
+                details={"checklist_code": ChecklistErrorCode.STRICT_JSON_ERROR.value},
+            )
+        if repo_id not in found_repos:
+            found_repos.append(repo_id)
+        found_paths.append(f"{repo_id}:{rel_path}")
+
+    if missing_refs:
+        return ChecklistItemResult(
+            item_id=spec.item_id,
+            domain_id=spec.domain_id,
+            title=spec.title,
+            status=ItemEvidenceStatus.MISSING,
+            evidence_repos=tuple(found_repos),
+            evidence_paths=tuple(found_paths),
+            summary=f"Evidência ausente para {spec.item_id}: {', '.join(missing_refs)}.",
+            open_gap_reason=f"Artefato(s) ausente(s): {', '.join(missing_refs)}",
+        )
+
+    if probe.partial_reason is not None:
+        return ChecklistItemResult(
+            item_id=spec.item_id,
+            domain_id=spec.domain_id,
+            title=spec.title,
+            status=ItemEvidenceStatus.PARTIAL,
+            evidence_repos=tuple(found_repos),
+            evidence_paths=tuple(found_paths),
+            summary=probe.partial_reason,
+            open_gap_reason=probe.partial_reason,
+        )
+
+    return ChecklistItemResult(
+        item_id=spec.item_id,
+        domain_id=spec.domain_id,
+        title=spec.title,
+        status=ItemEvidenceStatus.VERIFIED,
+        evidence_repos=tuple(found_repos),
+        evidence_paths=tuple(found_paths),
+        summary=f"Evidência determinística verificada ({len(found_paths)} artefato(s)).",
+        open_gap_reason=None,
+    )
+
+
 def audit_workspace_agi_checklist_48(
     repo_root: Path | None = None,
     *,
@@ -797,11 +1318,84 @@ def audit_workspace_agi_checklist_48(
 ) -> AgiChecklist48Report:
     """Executa as 48 sondas determinísticas da Checklist AGI nos 4 repositórios.
 
-    Interface contratual declarada no Commit 1; sondas implementadas no Commit 2.
+    Reutiliza ``strict_json_loads`` e evidências reais em ``arkhe-chain``, ``arkhe``,
+    ``arkhe-os`` e ``quadratic-agi``, registrando explicitamente as lacunas abertas
+    (``F-03``, ``E-01``, ``P-06``, ``O-05`` externo) e impondo a trava ``O-06``
+    (``FREEZE_NOT_AUTHORIZED``) em modo *fail-closed*.
     """
-    raise NotImplementedError(
-        "Sondas determinísticas F-01..O-06 ainda não implementadas neste commit de contrato."
+    repo_roots = _resolve_workspace_repo_roots(
+        repo_root,
+        arkhe_root=arkhe_root,
+        arkhe_os_root=arkhe_os_root,
+        quadratic_agi_root=quadratic_agi_root,
+        require_all_repos=require_all_repos,
     )
+    checked_repos = tuple(repo_id for repo_id, path in repo_roots.items() if path is not None)
+
+    probed_items: dict[str, ChecklistItemResult] = {}
+    for spec in AGI_CHECKLIST_48_CATALOG:
+        if spec.item_id == "O-06":
+            continue
+        probed_items[spec.item_id] = _probe_single_item(
+            spec, _WORKSPACE_PROBES[spec.item_id], repo_roots
+        )
+
+    verified_non_o06 = sum(
+        1 for item in probed_items.values() if item.status == ItemEvidenceStatus.VERIFIED
+    )
+    o06_spec = AGI_CHECKLIST_CATALOG_BY_ID["O-06"]
+    o06_probe = _WORKSPACE_PROBES["O-06"]
+    o06_artifacts = _probe_single_item(o06_spec, o06_probe, repo_roots)
+    if verified_non_o06 == AGI_CHECKLIST_TOTAL_ITEMS - 1 and (
+        o06_artifacts.status == ItemEvidenceStatus.VERIFIED
+    ):
+        probed_items["O-06"] = o06_artifacts
+    else:
+        probed_items["O-06"] = ChecklistItemResult(
+            item_id="O-06",
+            domain_id="O",
+            title=o06_spec.title,
+            status=ItemEvidenceStatus.BLOCKED_FAIL_CLOSED,
+            evidence_repos=o06_artifacts.evidence_repos,
+            evidence_paths=o06_artifacts.evidence_paths,
+            summary=(
+                "Trava O-06 ativa em modo fail-closed (FREEZE_NOT_AUTHORIZED): "
+                f"cobertura atual {verified_non_o06}/48 (< 48/48)."
+            ),
+            open_gap_reason=(
+                "FREEZE_NOT_AUTHORIZED até que todos os 48 itens possuam evidência independente."
+            ),
+        )
+
+    domains: list[DomainAuditResult] = []
+    for domain_id in AGI_CHECKLIST_DOMAIN_IDS:
+        domain_items = tuple(
+            probed_items[item_id] for item_id in AGI_CHECKLIST_ITEMS_BY_DOMAIN[domain_id]
+        )
+        domains.append(
+            DomainAuditResult(
+                domain_id=domain_id,
+                domain_name=AGI_CHECKLIST_DOMAIN_NAMES[domain_id],
+                total_items=len(domain_items),
+                verified_items=sum(
+                    1 for item in domain_items if item.status == ItemEvidenceStatus.VERIFIED
+                ),
+                open_gap_items=sum(
+                    1 for item in domain_items if item.status == ItemEvidenceStatus.OPEN_GAP
+                ),
+                missing_items=sum(
+                    1 for item in domain_items if item.status == ItemEvidenceStatus.MISSING
+                ),
+                blocked_items=sum(
+                    1
+                    for item in domain_items
+                    if item.status == ItemEvidenceStatus.BLOCKED_FAIL_CLOSED
+                ),
+                items=domain_items,
+            )
+        )
+
+    return build_agi_checklist_48_report(domains, checked_repos=checked_repos)
 
 
 __all__ = [
