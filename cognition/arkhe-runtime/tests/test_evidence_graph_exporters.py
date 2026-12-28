@@ -36,7 +36,7 @@ from arkhe_runtime import (
     get_evidence_graph_validator,
     validate_evidence_graph_export,
 )
-from arkhe_runtime.evidence_graph_exporters import _dumps_canonical_json
+from arkhe_runtime.evidence_graph_exporters import _dumps_canonical_json, _loads_strict_json
 
 
 def _sha256_hex(label: str) -> str:
@@ -429,6 +429,19 @@ def test_post_nfc_metadata_and_json_key_collision_fails_closed() -> None:
     assert res.valid is False
     assert res.rejection_code is EvidenceGraphRejectionCode.MALFORMED_GAI_PAYLOAD
 
+    # Normalização NFC de chaves e valores string já na fronteira de `_loads_strict_json`
+    nfd_val = unicodedata.normalize("NFD", "extração_café")
+    nfc_val = unicodedata.normalize("NFC", "extração_café")
+    assert nfd_val != nfc_val
+    decoded_nfc = _loads_strict_json(
+        f'{{"{nfd_key}": "{nfd_val}", "nested": ["{nfd_val}", {{"k": "{nfd_val}"}}]}}',
+        error_code=EvidenceGraphRejectionCode.MALFORMED_GAI_PAYLOAD,
+    )
+    assert decoded_nfc == {
+        nfc_key: nfc_val,
+        "nested": [nfc_val, {"k": nfc_val}],
+    }
+
 
 def test_gai_validator_and_from_mapping_reject_unknown_fields() -> None:
     """Semântica fechada (F0.2): rejeita campos desconhecidos no envelope `.gai` e em `from_mapping()`."""
@@ -494,3 +507,24 @@ def test_canonical_json_rejects_nan_infinity_and_lone_surrogates() -> None:
     surrogate_res = GaiEvidenceValidator().validate('{"format":"\ud800"}')
     assert surrogate_res.valid is False
     assert surrogate_res.rejection_code is not None
+
+    # Fronteira `_loads_strict_json`: rejeita overflow IEEE-754 (`1e309`/`-1e309`) e surrogates (`\ud800`)
+    for overflow_payload in ('{"x": 1e309}', '{"x": -1e309}'):
+        with pytest.raises(EvidenceGraphExportError) as overflow_exc:
+            _loads_strict_json(
+                overflow_payload,
+                error_code=EvidenceGraphRejectionCode.MALFORMED_GAI_PAYLOAD,
+            )
+        assert overflow_exc.value.code is EvidenceGraphRejectionCode.MALFORMED_GAI_PAYLOAD
+        overflow_res = GaiEvidenceValidator().validate(overflow_payload)
+        assert overflow_res.valid is False
+        assert overflow_res.rejection_code is EvidenceGraphRejectionCode.MALFORMED_GAI_PAYLOAD
+
+    for surrogate_payload in ('{"x": "\ud800"}', '{"x": "\\ud800"}'):
+        with pytest.raises(EvidenceGraphExportError) as strict_surrogate_exc:
+            _loads_strict_json(
+                surrogate_payload,
+                error_code=EvidenceGraphRejectionCode.MALFORMED_GAI_PAYLOAD,
+            )
+        assert strict_surrogate_exc.value.code is EvidenceGraphRejectionCode.MALFORMED_GAI_PAYLOAD
+        assert "invalid_utf8_surrogate" in str(strict_surrogate_exc.value)
