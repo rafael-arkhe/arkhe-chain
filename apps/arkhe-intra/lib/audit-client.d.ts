@@ -22,6 +22,8 @@ export type AuditDateRange = {
 };
 
 export type AuditActiveFilterState = {
+  q?: string | null;
+  search?: string | null;
   searchInput?: string | null;
   debouncedSearch?: string | null;
   actor?: string | null;
@@ -29,6 +31,8 @@ export type AuditActiveFilterState = {
   from?: string | null;
   to?: string | null;
 };
+
+export type ActiveAuditFilterState = AuditActiveFilterState;
 
 export type AuditFilters = {
   search?: string;

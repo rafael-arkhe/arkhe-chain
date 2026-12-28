@@ -1401,6 +1401,52 @@ class VerifyFederationContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
             contract.sha256_nfc_jcs_json({"x": float("nan")})
 
+    def test_strict_json_f01_rejects_float_overflow_and_decoded_surrogates(self) -> None:
+        """Teste fail-first (AACA/F0.1): rejeita overflow IEEE-754 (`1e309`), surrogates decodificados e valida contrato `StrictJsonF01Error`."""
+        self.assertTrue(issubclass(contract.StrictJsonF01Error, ValueError))
+
+        # 1. Literais numéricos com overflow IEEE-754 -> rejeitados com motivo determinístico
+        for literal in ("1e309", "-1e309", "1e1000"):
+            with self.subTest(overflow_literal=literal):
+                with self.assertRaises(contract.StrictJsonF01Error) as ctx:
+                    contract.loads_strict_json_object(f'{{"value": {literal}}}')
+                self.assertEqual(ctx.exception.reason, contract.STRICT_JSON_REASON_NON_FINITE)
+                self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+        # 2. Surrogates isolados via escape JSON (`\\ud800`, `\\udfff`) em valor, lista e chave
+        for label, payload in (
+            ("dict_value_high", '{"msg": "\\ud800"}'),
+            ("dict_value_low", '{"msg": "\\udfff"}'),
+            ("nested_list", '{"items": [{"nested": ["ok", "\\udc00"]}]}'),
+            ("dict_key", '{"\\ud800": 1}'),
+            ("root_string", '"\\ud800"'),
+        ):
+            with self.subTest(surrogate_case=label):
+                with self.assertRaises(contract.StrictJsonF01Error) as ctx:
+                    contract.loads_strict_json(payload)
+                self.assertEqual(ctx.exception.reason, contract.STRICT_JSON_REASON_INVALID_UTF8)
+                self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+        # 3. Par substituto válido (`\\ud83d\\ude00` -> 😀) deve ser aceito
+        parsed_emoji = contract.loads_strict_json_object('{"emoji": "\\ud83d\\ude00"}')
+        self.assertEqual(parsed_emoji, {"emoji": "\U0001f600"})
+
+        # 4. Distinção determinística entre chave duplicada exata e colisão NFC
+        with self.assertRaises(contract.StrictJsonF01Error) as dup_ctx:
+            contract.loads_strict_json_object('{"k": 1, "k": 2}')
+        self.assertEqual(dup_ctx.exception.reason, contract.STRICT_JSON_REASON_DUPLICATE_KEY)
+
+        with self.assertRaises(contract.StrictJsonF01Error) as nfc_ctx:
+            contract.loads_strict_json_object('{"caf\\u00e9": 1, "cafe\\u0301": 2}')
+        self.assertEqual(nfc_ctx.exception.reason, contract.STRICT_JSON_REASON_NFC_KEY_COLLISION)
+
+        # 5. Validação iterativa O(N) em payload aninhado sem RecursionError
+        depth = 400
+        nested_payload = "[" * depth + '"\\ud800"' + "]" * depth
+        with self.assertRaises(contract.StrictJsonF01Error) as deep_ctx:
+            contract.loads_strict_json(nested_payload)
+        self.assertEqual(deep_ctx.exception.reason, contract.STRICT_JSON_REASON_INVALID_UTF8)
+
     def test_federated_vector_mirrors_covers_all_five_catalogs(self) -> None:
         """Valida que `FEDERATED_VECTOR_MIRRORS` cobre os 5 espelhos canônicos e falha fechado em divergência."""
         expected_mirrors = {

@@ -590,19 +590,26 @@ test('hasActiveAuditFilters evaluates searchInput before debounce and all filter
   assert.equal(hasActiveAuditFilters(), false);
   assert.equal(hasActiveAuditFilters(null), false);
   assert.equal(hasActiveAuditFilters(undefined), false);
+  assert.equal(hasActiveAuditFilters({}), false);
   assert.equal(
     hasActiveAuditFilters({
+      q: '',
+      search: '',
       searchInput: '',
       debouncedSearch: '',
       actor: '',
       action: '',
       from: '',
       to: '',
+      order: 'asc',
+      page: 5,
     }),
     false,
   );
   assert.equal(
     hasActiveAuditFilters({
+      q: '   ',
+      search: '\t\n ',
       searchInput: '   \t\n ',
       debouncedSearch: '   ',
       actor: '  ',
@@ -613,7 +620,7 @@ test('hasActiveAuditFilters evaluates searchInput before debounce and all filter
     false,
   );
 
-  // Deve detectar searchInput não-vazio imediatamente, antes do timer de debounce (200ms)
+  // Deve detectar busca imediata (searchInput/search/q) antes do timer de debounce (200ms)
   assert.equal(
     hasActiveAuditFilters({
       searchInput: '  blake3  ',
@@ -625,6 +632,8 @@ test('hasActiveAuditFilters evaluates searchInput before debounce and all filter
     }),
     true,
   );
+  assert.equal(hasActiveAuditFilters({ search: 'BLAKE3', debouncedSearch: '' }), true);
+  assert.equal(hasActiveAuditFilters({ q: 'doc-123' }), true);
   assert.equal(hasActiveAuditFilters({ debouncedSearch: 'digest-123' }), true);
   assert.equal(hasActiveAuditFilters({ actor: 'ana@empresa.gov.br' }), true);
   assert.equal(hasActiveAuditFilters({ action: 'published' }), true);
@@ -657,9 +666,24 @@ test('test_auditoria_uses_search_filter_field_and_has_active_audit_filters', () 
     'app/auditoria/page.tsx não deve referenciar auditoria-search-icon legado',
   );
   assert.equal(
+    pageSource.includes('auditoria-search-clear'),
+    false,
+    'app/auditoria/page.tsx não deve manter botão auditoria-search-clear artesanal',
+  );
+  assert.equal(
     cssSource.includes('.auditoria-search-icon'),
     false,
     'app/auditoria.css não deve manter .auditoria-search-icon órfão',
+  );
+  assert.equal(
+    cssSource.includes('.auditoria-search-clear'),
+    false,
+    'app/auditoria.css não deve manter .auditoria-search-clear órfão',
+  );
+  assert.equal(
+    /const\s+hasFilters\s*=\s*Boolean\(\s*debouncedSearch\s*\|\|/.test(pageSource),
+    false,
+    'app/auditoria/page.tsx não deve manter expressão inline Boolean(debouncedSearch || ...)',
   );
   assert.match(
     pageSource,
