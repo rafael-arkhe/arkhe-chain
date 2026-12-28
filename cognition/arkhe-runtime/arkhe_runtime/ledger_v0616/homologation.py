@@ -37,6 +37,7 @@ from .contracts import (
     BLOCKED_NETWORK_FILESYSTEM_TYPES,
     DEFAULT_MAX_JSON_BYTES,
     G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION,
+    JSON_DOS_LIMIT_EXCEEDED,
     PLATFORM_ATTESTATION_OS_NAMES,
     POLICY_VERSION,
     AdjudicationError,
@@ -79,9 +80,12 @@ G12_APPROVAL_SIGN_DOMAIN = "aaca-g12-approval-v0.6.17"
 AGI_STATUS_NOT_DEMONSTRATED = "NOT_DEMONSTRATED"
 NETWORK_FS_SUPPORT_STATUS = "NOT_ESTABLISHED"
 
-HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED = "HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED"
-HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA = "HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA"
-HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES = "HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES"
+HOMOLOGATION_ARTIFACT_MAX_BYTES: int = DEFAULT_MAX_JSON_BYTES
+HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED: str = "SYMLINK_COMPONENT_REJECTED"
+HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE: str = "HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE"
+HOMOLOGATION_ARTIFACT_TOO_LARGE: str = "HOMOLOGATION_ARTIFACT_TOO_LARGE"
+HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA: str = "HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA"
+HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES: str = "HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES"
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
@@ -2740,13 +2744,17 @@ def inspect_ledger_v0616_baseline(
 # Carregadores fail-closed e CLI reproduzível de consolidação da matriz
 # ---------------------------------------------------------------------------
 
+_O_BIN: int = getattr(os, "O_BINARY", 0)
+_O_NOFOLLOW: int = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK: int = getattr(os, "O_NONBLOCK", 0)
+
 
 def _assert_no_symlink_artifact_path(abs_path: str, *, label: str) -> str:
     """Valida caminho absoluto sem symlinks no alvo ou em ancestrais (CWE-59)."""
     try:
         return assert_safe_path_no_symlinks(abs_path, label=label)
     except IntegrityError as exc:
-        if "SYMLINK" in str(exc):
+        if "SYMLINK" in str(exc) and HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED not in str(exc):
             raise IntegrityError(
                 f"{HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED} ({label}: {abs_path!r}): {exc}"
             ) from exc
@@ -2756,46 +2764,65 @@ def _assert_no_symlink_artifact_path(abs_path: str, *, label: str) -> str:
 def _read_strict_json_object(
     path: str,
     *,
-    max_bytes: int = DEFAULT_MAX_JSON_BYTES,
+    max_bytes: int = HOMOLOGATION_ARTIFACT_MAX_BYTES,
 ) -> dict[str, Any]:
-    """Lê objeto JSON estrito de arquivo regular com contrato fail-closed.
+    """Lê um objeto JSON estrito de artefato local sob contrato fail-closed.
 
-    Contrato de segurança e complexidade:
-      - Rejeita symlinks no arquivo alvo ou em qualquer diretório ancestral
-        (``HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED``, CWE-59), abrindo com
-        ``O_NOFOLLOW`` quando disponível e exigindo arquivo regular
-        (``stat.S_ISREG``).
-      - Impõe o teto ``max_bytes`` (padrão ``DEFAULT_MAX_JSON_BYTES``) antes da
-        leitura completa em RAM via ``fstat`` e leitura limitada a
-        ``max_bytes + 1`` bytes (``HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES``),
-        mantendo memória em ``O(min(file_size, max_bytes))``.
-      - Decodifica UTF-8 estrito e valida o payload com ``strict_json_loads()``.
+    Contrato de segurança, complexidade e erros esperados (``IntegrityError``):
+      - ``INVALID_PATH_STRING``: caminho ausente, vazio ou contendo byte NUL.
+      - ``SYMLINK_COMPONENT_REJECTED`` (``HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED``):
+        alvo ou qualquer diretório ancestral é symlink (CWE-59, verificado via
+        ``assert_safe_path_no_symlinks()`` e abertura com ``os.O_NOFOLLOW`` / ``ELOOP``).
+      - ``HOMOLOGATION_ARTIFACT_FILE_NOT_FOUND``: arquivo inexistente.
+      - ``HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE``: descritor aberto não é arquivo
+        regular (``not stat.S_ISREG(st.st_mode)`` — ex.: diretório, FIFO ou dispositivo).
+      - ``JSON_DOS_LIMIT_EXCEEDED: HOMOLOGATION_ARTIFACT_TOO_LARGE`` /
+        ``HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES``: tamanho do arquivo (``fstat``)
+        ou bytes lidos (leitura limitada em blocos a ``max_bytes + 1`` bytes,
+        memória ``O(min(file_size, max_bytes))``) excedem ``max_bytes``
+        (padrão ``DEFAULT_MAX_JSON_BYTES`` = 1 MiB) ou ``max_bytes`` é inválido
+        (``INVALID_JSON_MAX_BYTES``).
+      - ``HOMOLOGATION_ARTIFACT_MUST_BE_JSON_OBJECT``: JSON válido cuja raiz não é ``dict``.
     """
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise IntegrityError("INVALID_PATH_STRING (homologation_artifact)")
     if not is_pos_int(max_bytes):
-        raise IntegrityError(f"INVALID_JSON_MAX_BYTES ({max_bytes!r})")
-    abs_path = _assert_no_symlink_artifact_path(os.path.abspath(path), label="artifact_file")
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        raise IntegrityError(f"{JSON_DOS_LIMIT_EXCEEDED}: INVALID_JSON_MAX_BYTES ({max_bytes!r})")
+
+    norm_path = _assert_no_symlink_artifact_path(
+        os.path.abspath(path),
+        label="homologation_artifact",
+    )
+
+    open_flags = os.O_RDONLY | _O_BIN | _O_NOFOLLOW | _O_NONBLOCK
     try:
-        fd = os.open(abs_path, open_flags)
+        fd = os.open(norm_path, open_flags)
     except FileNotFoundError as exc:
-        raise IntegrityError(f"HOMOLOGATION_ARTIFACT_FILE_NOT_FOUND ({abs_path!r})") from exc
+        raise IntegrityError(f"HOMOLOGATION_ARTIFACT_FILE_NOT_FOUND ({norm_path!r})") from exc
+    except IsADirectoryError as exc:
+        raise IntegrityError(f"{HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE} ({norm_path!r})") from exc
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise IntegrityError(
-                f"{HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED} ({abs_path!r})"
+                f"{HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED} (homologation_artifact: {norm_path})"
             ) from exc
+        if exc.errno == errno.ENOENT:
+            raise IntegrityError(f"HOMOLOGATION_ARTIFACT_FILE_NOT_FOUND ({norm_path!r})") from exc
         if exc.errno == errno.EISDIR:
-            raise IntegrityError(f"HOMOLOGATION_ARTIFACT_FILE_NOT_FOUND ({abs_path!r})") from exc
-        raise IntegrityError(f"HOMOLOGATION_ARTIFACT_OPEN_ERROR ({abs_path!r}: {exc})") from exc
+            raise IntegrityError(
+                f"{HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE} ({norm_path!r})"
+            ) from exc
+        raise
 
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise IntegrityError(f"HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE ({abs_path!r})")
+            raise IntegrityError(f"{HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE} ({norm_path!r})")
         if st.st_size > max_bytes:
             raise IntegrityError(
-                f"{HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES} "
-                f"({abs_path!r}: size={st.st_size} > {max_bytes})"
+                f"{JSON_DOS_LIMIT_EXCEEDED}: {HOMOLOGATION_ARTIFACT_TOO_LARGE} "
+                f"({HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES}: {st.st_size} > {max_bytes}; "
+                f"path={norm_path!r})"
             )
         chunks: list[bytes] = []
         remaining = max_bytes + 1
@@ -2811,16 +2838,18 @@ def _read_strict_json_object(
 
     if len(raw_bytes) > max_bytes:
         raise IntegrityError(
-            f"{HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES} ({abs_path!r}: size>{max_bytes})"
+            f"{JSON_DOS_LIMIT_EXCEEDED}: {HOMOLOGATION_ARTIFACT_TOO_LARGE} "
+            f"({HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES}: {len(raw_bytes)} > {max_bytes}; "
+            f"path={norm_path!r})"
         )
     try:
         raw_text = raw_bytes.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
-        raise IntegrityError(f"INVALID_JSON_UTF8 ({abs_path!r})") from exc
+        raise IntegrityError(f"INVALID_JSON_UTF8 ({norm_path!r})") from exc
 
     parsed = strict_json_loads(raw_text, max_bytes=max_bytes)
     if not isinstance(parsed, dict):
-        raise IntegrityError(f"HOMOLOGATION_ARTIFACT_MUST_BE_JSON_OBJECT ({abs_path!r})")
+        raise IntegrityError(f"HOMOLOGATION_ARTIFACT_MUST_BE_JSON_OBJECT ({norm_path!r})")
     return parsed
 
 

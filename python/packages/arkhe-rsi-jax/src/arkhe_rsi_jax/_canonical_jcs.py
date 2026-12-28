@@ -145,35 +145,62 @@ def _reject_json_constant(constant: str) -> Any:
     )
 
 
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal float JSON rejeitando overflow IEEE-754 (ex.: ``1e309``, ``-1e309``)."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise CanonicalJcsError(
+            "Literal numérico JSON não finito (overflow IEEE-754) proibido (RFC 8259 / F0-I03): "
+            f"{token!r}",
+            reason="invalid_jcs_non_finite_number",
+        )
+    return value
+
+
+def _normalize_strict_utf8_value(value: Any) -> Any:
+    """Valida UTF-8 estrito (rejeita surrogates isolados) e normaliza strings decodificadas em NFC."""
+    if isinstance(value, str):
+        return _jcs_normalize_utf8_nfc(value)
+    if isinstance(value, list):
+        return [_normalize_strict_utf8_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _normalize_strict_utf8_value(item) for key, item in value.items()}
+    return value
+
+
 def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """Rejeita chaves duplicadas literais e colisões após normalização Unicode NFC."""
     result: dict[str, Any] = {}
     seen_nfc: dict[str, str] = {}
     for key, value in pairs:
         normalized_key = _jcs_normalize_utf8_nfc(key)
-        if key in result:
-            raise CanonicalJcsError(
-                f"Chave JSON duplicada proibida (RFC 8785 / F0-I03): {key!r}",
-                reason="json_duplicate_key",
-            )
         if normalized_key in seen_nfc:
+            if seen_nfc[normalized_key] == key:
+                raise CanonicalJcsError(
+                    f"Chave JSON duplicada proibida (RFC 8785 / F0-I03): {key!r}",
+                    reason="json_duplicate_key",
+                )
             raise CanonicalJcsError(
                 f"Colisão de chaves JSON após normalização NFC (RFC 8785 / F0-I03): "
                 f"{seen_nfc[normalized_key]!r} vs {key!r} -> {normalized_key!r}",
                 reason="jcs_nfc_key_collision",
             )
         seen_nfc[normalized_key] = key
-        result[key] = value
+        result[normalized_key] = value
     return result
 
 
 def strict_json_loads(raw: str | bytes | bytearray) -> Any:
     """Decodifica JSON em modo fail-closed (RFC 8259 / RFC 8785 / ``F0-I03``).
 
-    Contrato normativo:
-    - Aceita ``str``, ``bytes`` ou ``bytearray`` (decodificando UTF-8 estrito);
-    - Rejeita constantes numéricas não finitas (``NaN``, ``Infinity``, ``-Infinity``)
-      com ``CanonicalJcsError(reason="invalid_jcs_non_finite_number")``;
+    Contrato normativo (F0.1 / F0.2):
+    - Aceita ``str``, ``bytes`` ou ``bytearray`` sob validação UTF-8 estrita, rejeitando
+      *lone surrogates* literais ou escapados (``\\ud800``..``\\udfff``) com
+      ``CanonicalJcsError(reason="invalid_jcs_utf8_string")``;
+    - Rejeita constantes numéricas não finitas (``NaN``, ``Infinity``, ``-Infinity``) e
+      *overflow* IEEE-754 (ex.: ``1e309``, ``-1e309``) com
+      ``CanonicalJcsError(reason="invalid_jcs_non_finite_number")``;
+    - Normaliza todas as chaves e valores string decodificados em Unicode NFC;
     - Rejeita chaves duplicadas literais com
       ``CanonicalJcsError(reason="json_duplicate_key")``;
     - Rejeita colisões de chaves após normalização Unicode NFC com
@@ -188,16 +215,25 @@ def strict_json_loads(raw: str | bytes | bytearray) -> Any:
                 reason="invalid_jcs_utf8_string",
             ) from exc
     elif isinstance(raw, str):
+        try:
+            raw.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise CanonicalJcsError(
+                f"Payload JSON inválido em UTF-8 estrito: {exc}",
+                reason="invalid_jcs_utf8_string",
+            ) from exc
         text = raw
     else:
         raise TypeError(
             f"strict_json_loads espera str, bytes ou bytearray, recebido {type(raw).__name__}"
         )
-    return json.loads(
+    parsed = json.loads(
         text,
         object_pairs_hook=_strict_object_pairs_hook,
         parse_constant=_reject_json_constant,
+        parse_float=_parse_strict_finite_float,
     )
+    return _normalize_strict_utf8_value(parsed)
 
 
 __all__ = [
