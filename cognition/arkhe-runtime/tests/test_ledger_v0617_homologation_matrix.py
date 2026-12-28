@@ -18,6 +18,7 @@ Valida integralmente (sem mocks de autoridade, trava ou persistência):
 from __future__ import annotations
 
 import ast
+import errno
 import inspect
 import os
 from pathlib import Path
@@ -29,6 +30,8 @@ from arkhe_runtime.ledger_v0616 import (
     ADVERSARIAL_CATALOG_IDS,
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     BENCHMARK_K1_K24_IDS,
+    DEFAULT_MAX_JSON_BYTES,
+    JSON_DOS_LIMIT_EXCEEDED,
     NCA_001_CONTROLLED_PROFILE,
     PLATFORM_J1_J12_IDS,
     SUITE_I_IMPLEMENTED_IDS,
@@ -1661,14 +1664,108 @@ def test_homologation_cli_main_consolidates_real_artifacts_and_writes_valid_mani
         )
 
 
+def test_adversarial_coverage_report_rejects_forged_results_and_sha256(
+    tmp_path: Path,
+) -> None:
+    """Guardrail #1: Probe 3a (JSON forjado com 115 NOT_STARTED e report_sha256 falso) falha fechado."""
+    base_all_pass = evaluate_adversarial_coverage(
+        [
+            AdversarialExecutionResult(
+                test_id=tid,
+                state=AdversarialTestState.TESTED_PASS,
+                executed_real=True,
+                used_mocks=False,
+                evidence_sha256=_sha(f"probe3a-legit-{tid}"),
+            )
+            for tid in ADVERSARIAL_CATALOG_IDS
+        ]
+    )
+
+    # 1. Probe 3a: results_by_id todos NOT_STARTED, mas tested_pass_count=115 e report_sha256="a"*64
+    forged_probe3a = base_all_pass.to_dict()
+    forged_probe3a["results_by_id"] = {
+        tid: AdversarialTestState.NOT_STARTED.value for tid in ADVERSARIAL_CATALOG_IDS
+    }
+    forged_probe3a["report_sha256"] = "a" * 64
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_TUPLES_MISMATCH):
+        hom_mod._load_adversarial_coverage_report_dict(forged_probe3a)
+
+    # 2. priority_pass_count adulterado falha fechado
+    forged_priority = base_all_pass.to_dict()
+    forged_priority["priority_pass_count"] = 0
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_PRIORITY_PASS_MISMATCH):
+        hom_mod._load_adversarial_coverage_report_dict(forged_priority)
+
+    # 3. coverage_ratio adulterado falha fechado
+    forged_ratio = base_all_pass.to_dict()
+    forged_ratio["coverage_ratio"] = 0.5
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_COVERAGE_RATIO_MISMATCH):
+        hom_mod._load_adversarial_coverage_report_dict(forged_ratio)
+
+    # 4. report_sha256 forjado sobre relatório de outra forma consistente falha fechado
+    forged_sha = base_all_pass.to_dict()
+    forged_sha["report_sha256"] = "a" * 64
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_REPORT_SHA256_MISMATCH):
+        hom_mod._load_adversarial_coverage_report_dict(forged_sha)
+
+    # 5. Relatório legítimo 0/115 (115 NOT_STARTED) carregado via loader mantém G11 e G12 bloqueados
+    legit_empty = evaluate_adversarial_coverage([])
+    loaded_empty = hom_mod._load_adversarial_coverage_report_dict(legit_empty.to_dict())
+    empty_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        adversarial_report=loaded_empty,
+    )
+    assert empty_matrix.gates[GateId.G11].state is ChecklistItemState.BLOCKED
+    assert empty_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert empty_matrix.g12_homologated is False
+
+    # 6. CLI homologation.main() rejeita fail-closed o artefato forjado do Probe 3a mesmo com MANIFEST.sha256 válido
+    forged_dir = tmp_path / "forged_probe3a_dir"
+    forged_dir.mkdir(parents=True, exist_ok=True)
+    write_atomic_replace(
+        str(forged_dir / "adversarial_coverage_report.json"),
+        canonical_bytes(forged_probe3a),
+    )
+    write_v0617_sha256_manifest(str(forged_dir))
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_TUPLES_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(forged_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "forged_probe3a_out"),
+            ]
+        )
+
+    # 7. CLI homologation.main(--adversarial-coverage) rejeita report_sha256 forjado
+    forged_sha_file = tmp_path / "forged_sha_report.json"
+    write_atomic_replace(str(forged_sha_file), canonical_bytes(forged_sha))
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_REPORT_SHA256_MISMATCH):
+        hom_mod.main(
+            [
+                "--adversarial-coverage",
+                str(forged_sha_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "forged_sha_out"),
+            ]
+        )
+
+
 def test_homologation_cli_rejects_forged_adversarial_coverage_report_probe_3a(
     tmp_path: Path,
 ) -> None:
     """Guardrail #1 (Probe 3a): JSON forjado de AdversarialCoverageReport falha fechado na CLI.
 
-    Se a validação de consistência/SHA-256 em ``_load_adversarial_coverage_report_dict()``
-    for removida ou enfraquecida, este teste consumidor falha imediatamente porque
-    ``homologation.main()`` aceitaria o JSON forjado e promoveria ``G11`` para ``TESTED_PASS``.
+    Se a validação de consistência/SHA-256 em ``AdversarialCoverageReport.__post_init__()`` ou
+    ``_load_adversarial_coverage_report_dict()`` for removida ou enfraquecida, este teste
+    consumidor falha imediatamente porque ``homologation.main()`` aceitaria o JSON forjado e
+    promoveria ``G11`` para ``TESTED_PASS``.
     """
     base_report = evaluate_adversarial_coverage([])
     base_doc = base_report.to_dict()
@@ -1699,7 +1796,7 @@ def test_homologation_cli_rejects_forged_adversarial_coverage_report_probe_3a(
     write_v0617_sha256_manifest(str(forged_dir))
 
     out_dir_artifacts = tmp_path / "probe_3a_out_dir"
-    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_COUNT_MISMATCH):
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_TUPLES_MISMATCH):
         hom_mod.main(
             [
                 "--artifacts-dir",
@@ -1713,7 +1810,7 @@ def test_homologation_cli_rejects_forged_adversarial_coverage_report_probe_3a(
     assert not (out_dir_artifacts / "homologation_matrix_report.json").exists()
 
     out_dir_flag = tmp_path / "probe_3a_out_flag"
-    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_COUNT_MISMATCH):
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_TUPLES_MISMATCH):
         hom_mod.main(
             [
                 "--adversarial-coverage",
@@ -1741,25 +1838,25 @@ def test_homologation_cli_rejects_forged_adversarial_coverage_report_probe_3a(
     forged_ids_doc = one_pass_report.to_dict()
     forged_ids_doc["passed_ids"] = ["T-002"]
     forged_ids_doc["not_started_ids"] = ["T-001", *ADVERSARIAL_CATALOG_IDS[2:]]
-    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_IDS_MISMATCH):
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_TUPLES_MISMATCH):
         hom_mod._load_adversarial_coverage_report_dict(forged_ids_doc)
 
     # 3. Tuplas e contagens principais batem, mas priority_pass_count foi inflado
     forged_prio_doc = one_pass_report.to_dict()
     forged_prio_doc["priority_pass_count"] = 12
-    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_PRIORITY_COUNT_MISMATCH):
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_PRIORITY_PASS_MISMATCH):
         hom_mod._load_adversarial_coverage_report_dict(forged_prio_doc)
 
     # 4. Tudo bate exceto coverage_ratio forjado
     forged_ratio_doc = one_pass_report.to_dict()
     forged_ratio_doc["coverage_ratio"] = 1.0
-    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_COVERAGE_RATIO_MISMATCH):
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_COVERAGE_RATIO_MISMATCH):
         hom_mod._load_adversarial_coverage_report_dict(forged_ratio_doc)
 
     # 5. Fronteira epistêmica vazia/inválida falha fechado
     forged_boundary_doc = one_pass_report.to_dict()
     forged_boundary_doc["epistemic_boundary"] = "   "
-    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_EPISTEMIC_BOUNDARY_INVALID):
+    with pytest.raises(IntegrityError, match="INVALID_ADVERSARIAL_EPISTEMIC_BOUNDARY"):
         hom_mod._load_adversarial_coverage_report_dict(forged_boundary_doc)
 
     # 6. Todos os campos consistentes com results_by_id, mas report_sha256 adulterado falha fechado na CLI
@@ -1767,7 +1864,7 @@ def test_homologation_cli_rejects_forged_adversarial_coverage_report_probe_3a(
     forged_sha_doc["report_sha256"] = "b" * 64
     forged_sha_file = tmp_path / "forged_sha_adversarial_report.json"
     write_atomic_replace(str(forged_sha_file), canonical_bytes(forged_sha_doc))
-    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_SHA256_MISMATCH):
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_REPORT_SHA256_MISMATCH):
         hom_mod.main(
             [
                 "--adversarial-coverage",
@@ -1782,3 +1879,137 @@ def test_homologation_cli_rejects_forged_adversarial_coverage_report_probe_3a(
     # 7. Relatório autêntico gerado por evaluate_adversarial_coverage() continua sendo aceito
     valid_loaded = hom_mod._load_adversarial_coverage_report_dict(one_pass_report.to_dict())
     assert valid_loaded == one_pass_report
+
+
+def test_homologation_read_strict_json_rejects_symlink_non_regular_and_oversized_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail #1: _read_strict_json_object() e CLI falham fechados para symlink, não-regular e DoS.
+
+    Se ``assert_safe_path_no_symlinks()``, ``os.O_NOFOLLOW``, a checagem ``stat.S_ISREG`` ou o
+    limite prévio ``DEFAULT_MAX_JSON_BYTES`` forem removidos de ``_read_strict_json_object()``,
+    este teste consumidor falha imediatamente.
+    """
+    # 1. Arquivo regular válido no limite exato DEFAULT_MAX_JSON_BYTES é aceito
+    prefix = '{"schema":"ok","pad":"'
+    suffix = '"}'
+    pad_len = DEFAULT_MAX_JSON_BYTES - len(prefix) - len(suffix)
+    exact_file = tmp_path / "exact_limit.json"
+    exact_file.write_bytes((prefix + ("a" * pad_len) + suffix).encode("utf-8"))
+    assert exact_file.stat().st_size == DEFAULT_MAX_JSON_BYTES
+    loaded_exact = hom_mod._read_strict_json_object(str(exact_file))
+    assert loaded_exact["schema"] == "ok"
+    assert len(loaded_exact["pad"]) == pad_len
+
+    # 2. Arquivo acima de DEFAULT_MAX_JSON_BYTES (1 MiB + 1 byte) falha fechado antes da desserialização
+    oversized_file = tmp_path / "oversized_artifact.json"
+    oversized_file.write_bytes((prefix + ("a" * (pad_len + 1)) + suffix).encode("utf-8"))
+    assert oversized_file.stat().st_size == DEFAULT_MAX_JSON_BYTES + 1
+    with pytest.raises(
+        IntegrityError,
+        match=f"{JSON_DOS_LIMIT_EXCEEDED}: {hom_mod.HOMOLOGATION_ARTIFACT_TOO_LARGE}",
+    ):
+        hom_mod._read_strict_json_object(str(oversized_file))
+
+    # 2b. Consumidor CLI homologation.main(--benchmarks-k1-k24) também falha fechado para arquivo oversized
+    with pytest.raises(
+        IntegrityError,
+        match=f"{JSON_DOS_LIMIT_EXCEEDED}: {hom_mod.HOMOLOGATION_ARTIFACT_TOO_LARGE}",
+    ):
+        hom_mod.main(
+            [
+                "--benchmarks-k1-k24",
+                str(oversized_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "out_oversized_cli"),
+            ]
+        )
+
+    # 3. Symlink direto para JSON válido falha fechado (direto e via CLI --benchmarks-k1-k24 / --artifacts-dir)
+    real_json = tmp_path / "real_target.json"
+    real_json.write_text('{"schema":"ok","value":1}', encoding="utf-8")
+    sym_file = tmp_path / "symlink_artifact.json"
+    os.symlink(real_json, sym_file)
+    with pytest.raises(IntegrityError, match=hom_mod.HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod._read_strict_json_object(str(sym_file))
+    with pytest.raises(IntegrityError, match=hom_mod.HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod.main(
+            [
+                "--benchmarks-k1-k24",
+                str(sym_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "out_symlink_flag"),
+            ]
+        )
+
+    art_dir_with_symlink = tmp_path / "artifacts_with_symlink"
+    art_dir_with_symlink.mkdir(parents=True, exist_ok=True)
+    os.symlink(real_json, art_dir_with_symlink / "evil_link.json")
+    with pytest.raises(IntegrityError, match=hom_mod.HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(art_dir_with_symlink),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "out_symlink_dir"),
+            ]
+        )
+
+    # 4. Diretório ancestral symlink falha fechado
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir(parents=True, exist_ok=True)
+    nested_json = real_dir / "nested.json"
+    nested_json.write_text('{"schema":"ok"}', encoding="utf-8")
+    sym_dir = tmp_path / "sym_dir"
+    os.symlink(real_dir, sym_dir)
+    with pytest.raises(IntegrityError, match=hom_mod.HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod._read_strict_json_object(str(sym_dir / "nested.json"))
+
+    # 5. Arquivo não-regular (diretório e FIFO em POSIX) falha fechado via S_ISREG sem bloquear
+    with pytest.raises(IntegrityError, match=hom_mod.HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE):
+        hom_mod._read_strict_json_object(str(real_dir))
+
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "artifact.fifo.json"
+        os.mkfifo(fifo_path)
+        with pytest.raises(IntegrityError, match=hom_mod.HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE):
+            hom_mod._read_strict_json_object(str(fifo_path))
+
+    # 6. Flag O_NOFOLLOW passada a os.open() e ELOOP em corrida TOCTOU traduzido para IntegrityError
+    real_open = os.open
+    observed_flags: list[int] = []
+
+    def _recording_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        observed_flags.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _recording_open)
+    assert hom_mod._read_strict_json_object(str(real_json)) == {"schema": "ok", "value": 1}
+    assert observed_flags
+    if hasattr(os, "O_NOFOLLOW"):
+        assert observed_flags[-1] & os.O_NOFOLLOW
+
+    def _eloop_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        raise OSError(errno.ELOOP, "Too many levels of symbolic links", str(path))
+
+    monkeypatch.setattr(os, "open", _eloop_open)
+    with pytest.raises(IntegrityError, match=hom_mod.HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod._read_strict_json_object(str(real_json))
+    monkeypatch.setattr(os, "open", real_open)
+
+    # 7. Validações de caminho inválido e max_bytes inválido falham fechado
+    with pytest.raises(IntegrityError, match="INVALID_PATH_STRING"):
+        hom_mod._read_strict_json_object("")
+    with pytest.raises(IntegrityError, match="INVALID_PATH_STRING"):
+        hom_mod._read_strict_json_object(str(real_json) + "\x00bad")
+    with pytest.raises(IntegrityError, match="INVALID_JSON_MAX_BYTES"):
+        hom_mod._read_strict_json_object(str(real_json), max_bytes=0)
+    with pytest.raises(IntegrityError, match="INVALID_JSON_MAX_BYTES"):
+        hom_mod._read_strict_json_object(str(real_json), max_bytes=True)

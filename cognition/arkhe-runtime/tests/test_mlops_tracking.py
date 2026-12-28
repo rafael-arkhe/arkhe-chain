@@ -2610,6 +2610,18 @@ def test_read_records_and_mlflow_rest_reject_duplicate_json_keys(tmp_path: Path)
             "nfc_collision_key",
             '{"entry_kind": "drift_verdict", "caf\\u00e9": 1, "cafe\\u0301": 2}\n',
         ),
+        (
+            "overflow_pos_1e309",
+            '{"entry_kind": "drift_verdict", "value": 1e309}\n',
+        ),
+        (
+            "overflow_neg_1e309",
+            '{"entry_kind": "drift_verdict", "value": -1e309}\n',
+        ),
+        (
+            "lone_surrogate_escaped",
+            '{"entry_kind": "drift_verdict", "note": "\\ud800"}\n',
+        ),
     )
     for case_name, raw_line in duplicate_ledger_cases:
         ledger_path = tmp_path / f"{case_name}.jsonl"
@@ -2625,6 +2637,9 @@ def test_read_records_and_mlflow_rest_reject_duplicate_json_keys(tmp_path: Path)
             routes: dict[str, tuple[int, bytes]] = {
                 "/ok-dup": (200, b'{"run_id": "a", "run_id": "b"}'),
                 "/ok-nfc": (200, b'{"caf\\u00e9": 1, "cafe\\u0301": 2}'),
+                "/ok-overflow": (200, b'{"metric": 1e309}'),
+                "/ok-neg-overflow": (200, b'{"metric": -1e309}'),
+                "/ok-surrogate": (200, b'{"note": "\\ud800"}'),
                 "/notfound-dup": (
                     404,
                     b'{"error_code": "RESOURCE_DOES_NOT_EXIST", "error_code": "SPOOFED"}',
@@ -2632,6 +2647,14 @@ def test_read_records_and_mlflow_rest_reject_duplicate_json_keys(tmp_path: Path)
                 "/notfound-nfc": (
                     404,
                     b'{"error_code": "RESOURCE_DOES_NOT_EXIST", "caf\\u00e9": 1, "cafe\\u0301": 2}',
+                ),
+                "/notfound-overflow": (
+                    404,
+                    b'{"error_code": "RESOURCE_DOES_NOT_EXIST", "detail": 1e309}',
+                ),
+                "/notfound-surrogate": (
+                    404,
+                    b'{"error_code": "RESOURCE_DOES_NOT_EXIST", "detail": "\\ud800"}',
                 ),
                 "/notfound-text": (404, b"plain not found"),
             }
@@ -2652,7 +2675,17 @@ def test_read_records_and_mlflow_rest_reject_duplicate_json_keys(tmp_path: Path)
     try:
         client = MlflowHttpTracker(tracking_uri=f"http://127.0.0.1:{port}")
 
-        for path in ("/ok-dup", "/ok-nfc", "/notfound-dup", "/notfound-nfc"):
+        for path in (
+            "/ok-dup",
+            "/ok-nfc",
+            "/ok-overflow",
+            "/ok-neg-overflow",
+            "/ok-surrogate",
+            "/notfound-dup",
+            "/notfound-nfc",
+            "/notfound-overflow",
+            "/notfound-surrogate",
+        ):
             with pytest.raises(MlflowTrackingError):
                 client._request_json("GET", path)
 
@@ -2679,7 +2712,7 @@ def test_read_records_and_mlflow_rest_reject_duplicate_json_keys(tmp_path: Path)
             and node.func.attr == "loads"
         ):
             loads_checked += 1
-            for req_kw in ("parse_constant", "object_pairs_hook"):
+            for req_kw in ("parse_constant", "parse_float", "object_pairs_hook"):
                 kw = next((k for k in node.keywords if k.arg == req_kw), None)
                 if kw is None or (isinstance(kw.value, ast.Constant) and kw.value.value is None):
                     violations.append(

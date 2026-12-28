@@ -1271,6 +1271,108 @@ async fn durability_profile_replicated_control_plane_rejects_local_wal_for_f3_in
 }
 
 #[tokio::test]
+async fn federation_coordinator_rejects_local_wal_in_replicated_control_plane_profile() {
+    use arkhe_federation_proto::MtlsMaterials;
+    use arkhe_runtime::{
+        emergent_aggregator::EmergentPolicyBudget,
+        federation::{
+            FederationConfig, FederationCoordinator, FederationError, RegionalHubEndpoint,
+            DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        },
+        federation_wal::{DurabilityProfile, ENV_DURABILITY_PROFILE, WAL_FSYNC_LOCAL_BACKEND},
+    };
+    use std::time::Duration;
+
+    let build_cfg = |durability_profile: Option<DurabilityProfile>| {
+        let verifier_key = SigningKey::from_bytes(&[0x61; 32]);
+        let runtime_key = SigningKey::from_bytes(&[0x62; 32]);
+        let gateway_key = SigningKey::from_bytes(&[0x63; 32]);
+        let cognition_key = SigningKey::from_bytes(&[0x64; 32]);
+        FederationConfig {
+            instance_id: "runtime-db-t27-integration".into(),
+            region_id: "sa-east-1".into(),
+            regional_hubs: vec![RegionalHubEndpoint {
+                hub_id: "hub-db-t27-0".into(),
+                region_id: "sa-east-1".into(),
+                cognition_url: "https://127.0.0.1:50051".into(),
+                cognition_server_domain: "cognition.arkhe.local".into(),
+                cognition_verifying_key: cognition_key.verifying_key(),
+                verifier_url: "https://127.0.0.1:50052".into(),
+                verifier_server_domain: "verifier.arkhe.local".into(),
+                verifier_verifying_key: verifier_key.verifying_key(),
+                evidence_anchor: None,
+                quarantine_url: None,
+                quarantine_server_domain: None,
+                hub_verifying_key: verifier_key.verifying_key(),
+            }],
+            quorum_k: 1,
+            quorum_n: 1,
+            trusted_quarantine_signers: vec![verifier_key.verifying_key()],
+            gateway_verifying_key: gateway_key.verifying_key(),
+            runtime_signing_key: runtime_key,
+            mtls: MtlsMaterials {
+                ca_cert_pem: b"ca".to_vec(),
+                cert_pem: b"cert".to_vec(),
+                key_pem: b"key".to_vec(),
+            },
+            tenant_id: "tenant-db-t27".into(),
+            rpc_timeout: Duration::from_secs(2),
+            quarantine_listen_addr: None,
+            quarantine_allowed_peers: Vec::new(),
+            correlated_audit_path: None,
+            emergent_policy_budget: EmergentPolicyBudget::default(),
+            seam_s7: None,
+            fleet_ood_reporter: None,
+            cascade_revocation_sla_ms: DEFAULT_CASCADE_REVOCATION_SLA_MS,
+            local_workload_identity: None,
+            trusted_workloads: Vec::new(),
+            durability_profile,
+        }
+    };
+
+    // 1. Config explícita ReplicatedControlPlane deve rejeitar WAL_fsync_local fail-closed.
+    let explicit_err =
+        FederationCoordinator::try_new(build_cfg(Some(DurabilityProfile::ReplicatedControlPlane)))
+            .err()
+            .expect(
+                "FederationCoordinator deve rejeitar WAL_fsync_local em ReplicatedControlPlane",
+            );
+    assert!(
+        matches!(
+            explicit_err,
+            FederationError::AuditSinkFailed(ref msg)
+                if msg.contains("ERR_LOCAL_WAL_PROHIBITED_IN_F3")
+                    && msg.contains("DB-ASI-I03")
+                    && msg.contains(WAL_FSYNC_LOCAL_BACKEND)
+        ),
+        "erro fail-closed inesperado em config explícita: {explicit_err:?}"
+    );
+
+    // 2. Resolução via ARKHE_DURABILITY_PROFILE=replicated_control_plane com durability_profile=None.
+    {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::capture(&[ENV_DURABILITY_PROFILE]);
+        std::env::set_var(ENV_DURABILITY_PROFILE, "replicated_control_plane");
+
+        let env_err = FederationCoordinator::try_new(build_cfg(None))
+            .err()
+            .expect(
+                "FederationCoordinator deve rejeitar WAL_fsync_local via ARKHE_DURABILITY_PROFILE=replicated_control_plane",
+            );
+        assert!(
+            matches!(
+                env_err,
+                FederationError::AuditSinkFailed(ref msg)
+                    if msg.contains("ERR_LOCAL_WAL_PROHIBITED_IN_F3")
+                        && msg.contains("DB-ASI-I03")
+                        && msg.contains(WAL_FSYNC_LOCAL_BACKEND)
+            ),
+            "erro fail-closed inesperado via env: {env_err:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn fencing_epoch_guard_tuple_rejects_stale_commit_seq_with_err_stale_commit_seq_over_http() {
     use arkhe_runtime::http_auth::{
         auth_middleware, AuthenticatedActor, HttpAuthConfig, ERR_STALE_COMMIT_SEQ,

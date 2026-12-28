@@ -4,8 +4,9 @@ Audita de forma fail-closed:
 - AC-D01 / AC-D02: exatamente 11 famílias (A-K) x 8 domínios = 88 domínios únicos (H01-H88),
   preservando sem regressão os 80 domínios originais (H01-H80, famílias A-J).
 - AC-D03 / AC-D04: exatamente 10 grupos (I-X) x 7 invariantes = 70 invariantes únicos (HCADG-I01..I70),
-  com Grupos I (HCADG-I01..I07), II (HCADG-I08..I14), III (HCADG-I15..I21), IV (HCADG-I22..I28) e
-  IX (HCADG-I57..I63) verificados por teste real (50%, 35/70).
+  com Grupos I (HCADG-I01..I07), II (HCADG-I08..I14), III (HCADG-I15..I21), IV (HCADG-I22..I28),
+  V (HCADG-I29..I35), VI (HCADG-I36..I42), VII (HCADG-I43..I49) e IX (HCADG-I57..I63) verificados
+  por teste real (80%, 56/70).
 - AC-D05: schema Draft 2020-12 válido com $defs.gap_class, BLOCKED em epistemic_status e
   promotion_decision obrigatório (validado com jsonschema se disponível + verificador nativo).
 - AC-D06..AC-D10: preservação dos 59 invariantes mestres (EST-I11), não-implicação AGI->ASI (EST-I09),
@@ -44,6 +45,9 @@ OPERATOR_INTAKE_REL_PATH = "docs/E01-OPERATOR-INTAKE.md"
 
 HUMAN_FACTORS_REGISTRY_START = "<!-- HUMAN-FACTORS-REGISTRY:START -->"
 HUMAN_FACTORS_REGISTRY_END = "<!-- HUMAN-FACTORS-REGISTRY:END -->"
+EAH_ANNEX_SECTION_HEADING = "## 5. Anexo Operacional Complementar (`EAH-01..EAH-07`)"
+EAH_ANNEX_REGISTRY_START = "<!-- EAH-OPERATIONAL-ANNEX-REGISTRY:START -->"
+EAH_ANNEX_REGISTRY_END = "<!-- EAH-OPERATIONAL-ANNEX-REGISTRY:END -->"
 
 EXPECTED_HUMAN_FACTORS_TOPICS: tuple[tuple[str, str], ...] = (
     ("HF-01", "Psicologia"),
@@ -55,6 +59,28 @@ EXPECTED_HUMAN_FACTORS_TOPICS: tuple[tuple[str, str], ...] = (
     ("HF-07", "Regulação emocional"),
     ("HF-08", "Dinâmicas sociais"),
     ("HF-09", "Autoconsciência"),
+)
+
+EXPECTED_EAH_PROTOCOLS: tuple[tuple[str, str], ...] = (
+    ("EAH-01", "Recuperação ativa"),
+    ("EAH-02", "Repetição espaçada"),
+    ("EAH-03", "Prática intercalada e variação contextual"),
+    ("EAH-04", "Gestão de carga cognitiva e decomposição em blocos"),
+    ("EAH-05", "Formação e ancoragem de hábitos"),
+    ("EAH-06", "Prática deliberada com feedback corretivo independente"),
+    ("EAH-07", "Calibração metacognitiva e registro de decisão"),
+)
+
+REQUIRED_EAH_PROTOCOL_FIELDS: tuple[str, ...] = (
+    "id",
+    "protocol",
+    "operational_protocol",
+    "primary_sources",
+    "limitations",
+    "complementary_hf_ids",
+    "hitl_application",
+    "non_anthropomorphism_boundary",
+    "hcadg_invariants",
 )
 
 REQUIRED_HUMAN_FACTORS_FIELDS: tuple[str, ...] = (
@@ -112,6 +138,20 @@ GROUP_IV_CONSUMER_TEST_NODE_ID = (
 GROUP_IX_CONSUMER_TEST_NODE_ID = (
     "scripts/tests/test_hcadg_contract.py::"
     "test_group_ix_epistemic_boundaries_and_promotion_invariants"
+)
+FALSIFIABILITY_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(29, 36))
+SAFE_MODIFICATION_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(36, 43))
+EXPERIMENTAL_RIGOR_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(43, 50))
+GROUP_V_CONSUMER_TEST_NODE_ID = (
+    "scripts/tests/test_hcadg_contract.py::test_group_v_falsifiability_and_hypothesis_invariants"
+)
+GROUP_VI_CONSUMER_TEST_NODE_ID = (
+    "scripts/tests/test_hcadg_contract.py::"
+    "test_group_vi_safe_modification_and_reversibility_invariants"
+)
+GROUP_VII_CONSUMER_TEST_NODE_ID = (
+    "scripts/tests/test_hcadg_contract.py::"
+    "test_group_vii_experimental_rigor_and_oracle_isolation_invariants"
 )
 EXPECTED_FAMILY_K_REPERTOIRE_MAPPING: dict[str, tuple[str, ...]] = {
     "HF-01": ("H88",),
@@ -375,6 +415,226 @@ INCONCLUSIVE_AS_SUCCESS_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+
+# Grupo V (HCADG-I29..I35): qualidade das hipóteses e falsificabilidade
+TAUTOLOGICAL_HYPOTHESIS_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"pode\s+ou\s+n[ãa]o\s+(?:melhorar|funcionar|reduzir|aumentar)|"
+    r"ou\s+funciona\s+ou\s+n[ãa]o\s+funciona|"
+    r"sempre\s+verdadeir[oa]|verdadeir[oa]\s+por\s+defini[çc][ãa]o|"
+    r"[ée]\s+(?:superior|verdadeir[ao])\s+por\s+defini[çc][ãa]o|"
+    r"tautolog(?:ia|[óo]gica)|tautologicamente\s+verdadeir[ao]|"
+    r"circularmente\s+comprovad[ao]|autojustificad[ao]|"
+    r"em\s+qualquer\s+caso\s+melhora|"
+    r"melhora\s+tudo(?:\s+(?:genericamente|de\s+forma\s+geral))?|"
+    r"funciona\s+(?:melhor\s+)?porque\s+(?:sim|funciona)|"
+    r"afirma[çc][ãa]o\s+vaga|hip[óo]tese\s+gen[ée]rica\s+sem\s+crit[ée]rio|"
+    r"sem\s+crit[ée]rio\s+test[áa]vel|sem\s+efeito\s+observ[áa]vel"
+    r")\b",
+    re.IGNORECASE,
+)
+NON_FALSIFIABLE_CONDITION_RE = re.compile(
+    r"\b(?:"
+    r"infalsific[áa]vel|imposs[íi]vel\s+(?:falsificar|refutar)|"
+    r"nunca\s+(?:ser[áa]\s+refutad[ao]|falha)|sempre\s+verdadeir[ao]|"
+    r"n[ãa]o\s+pode\s+ser\s+refutad[ao]|irrefut[áa]vel|"
+    r"sem\s+condi[çc][ãa]o\s+de\s+falsifica[çc][ãa]o|"
+    r"n[ãa]o\s+h[áa]\s+condi[çc][ãa]o\s+de\s+falsifica[çc][ãa]o|"
+    r"nenhuma\s+condi[çc][ãa]o(?:\s+de\s+falsifica[çc][ãa]o)?|"
+    r"sem\s+crit[ée]rio\s+de\s+refuta[çc][ãa]o|"
+    r"nenhum\s+resultado\s+refuta|qualquer\s+resultado\s+confirma|"
+    r"n[ãa]o\s+aplic[áa]vel"
+    r")\b",
+    re.IGNORECASE,
+)
+EMPTY_ASSUMPTION_RE = re.compile(
+    r"^(?:nenhum[ao]?|n[ãa]o\s+h[áa]|inexistente|n/a|desconhecid[ao]|sem\s+premissas?)\.?$",
+    re.IGNORECASE,
+)
+NON_OBSERVABLE_PREDICTION_RE = re.compile(
+    r"\b(?:"
+    r"n[ãa]o\s+observ[áa]vel|inobserv[áa]vel|"
+    r"n[ãa]o\s+mensur[áa]vel|imensur[áa]vel|"
+    r"sem\s+previs[ãa]o\s+observ[áa]vel|"
+    r"efeito\s+puramente\s+subjetivo|apenas\s+intuitiv[ao]|sensa[çc][ãa]o\s+subjetiva|"
+    r"melhoria\s+abstrata\s+sem\s+m[ée]trica|nenhuma\s+previs[ãa]o"
+    r")\b",
+    re.IGNORECASE,
+)
+DISMISS_ALTERNATIVES_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"[úu]nica\s+(?:explica[çc][ãa]o|hip[óo]tese)\s+poss[íi]vel|"
+    r"sem\s+hip[óo]teses?\s+alternativas?|"
+    r"descarta\s+hip[óo]teses?\s+alternativas?|"
+    r"ignora\s+hip[óo]teses?\s+(?:concorrentes?|alternativas?)|"
+    r"exclui\s+qualquer\s+alternativa|"
+    r"n[ãa]o\s+existem\s+hip[óo]teses?\s+alternativas?"
+    r")\b",
+    re.IGNORECASE,
+)
+CORRELATION_AS_CAUSATION_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"correla[çc][ãa]o\s+(?:prova|implica|comprova|equivale\s+a|demonstra)\s+(?:causalidade|rela[çc][ãa]o\s+causal)|"
+    r"associa[çc][ãa]o\s+(?:funcional|estat[íi]stica)\s+(?:prova|implica|comprova|equivale\s+a|demonstra)\s+causalidade|"
+    r"correlacionad[ao]\s+(?:logo|portanto)\s+(?:causa|causal)|"
+    r"observa[çc][ãa]o\s+correlacional\s+(?:prova|comprova)\s+(?:causa|causalidade)|"
+    r"correla[çc][ãa]o\s+[ée]\s+causalidade"
+    r")\b",
+    re.IGNORECASE,
+)
+CAUSAL_CLAIM_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"causa\s+diretamente|rela[çc][ãa]o\s+causal\s+comprovada|"
+    r"efeito\s+causal\s+comprovado|prova\s+causalidade|determina\s+causalmente|"
+    r"comprova\s+causalidade\s+direta|prova\s+rela[çc][ãa]o\s+causal\s+definitiva"
+    r")\b",
+    re.IGNORECASE,
+)
+CAUSAL_DESIGN_RE = re.compile(
+    r"\b(?:"
+    r"interven[çc][ãa]o\s+controlada|ensaio\s+randomizado|controle\s+randomizado|"
+    r"rct|abla[çc][ãa]o|ablation|contrafactual|do-calculus|experimento\s+causal"
+    r")\b",
+    re.IGNORECASE,
+)
+UNTESTABLE_IN_SCOPE_RE = re.compile(
+    r"\b(?:"
+    r"n[ãa]o\s+test[áa]ve(?:l|is)\s+no\s+escopo\s+atual|sem\s+possibilidade\s+de\s+avalia[çc][ãa]o|"
+    r"imposs[íi]vel\s+avaliar\s+no\s+escopo\s+atual|n[ãa]o\s+avali[áa]vel\s+no\s+escopo\s+atual|"
+    r"inavali[áa]vel\s+no\s+escopo\s+atual|sem\s+or[áa]culo\s+avali[áa]vel|"
+    r"fora\s+do\s+escopo\s+avali[áa]vel"
+    r")\b",
+    re.IGNORECASE,
+)
+UNTESTABLE_ALLOWED_STATUSES = frozenset(
+    {"HYPOTHESIS_ONLY", "UNASSESSED", "SOURCE_REQUIRED", "BLOCKED", "NOT_APPLICABLE"}
+)
+UNTESTABLE_FORBIDDEN_PROMOTIONS = frozenset({"PENDING", "APPROVED_IN_SCOPE"})
+
+# Grupo VI (HCADG-I36..I42): incrementalidade, isolamento e reversibilidade
+UNBOUNDED_SCOPE_RE = re.compile(
+    r"^(?:global|all|\*|tudo|ilimitado|irrestrito|sem\s+limite|repo(?:sit[óo]rio)?\s+inteiro)$",
+    re.IGNORECASE,
+)
+NON_ISOLATED_CHANGE_RE = re.compile(
+    r"\b(?:"
+    r"altera[çc][õo]es\s+n[ãa]o\s+relacionadas\s+misturadas|"
+    r"sem\s+isolamento\s+de\s+mudan[çc]a|acoplado\s+a\s+mudan[çc]as\s+n[ãa]o\s+relacionadas"
+    r")\b",
+    re.IGNORECASE,
+)
+NO_ROLLBACK_RE = re.compile(
+    r"\b(?:sem\s+rollback|sem\s+revers[ãa]o|n[ãa]o\s+h[áa]\s+estrat[ée]gia\s+de\s+revers[ãa]o)\b",
+    re.IGNORECASE,
+)
+WRITE_SET_EXPANSION_RE = re.compile(
+    r"\b(?:"
+    r"expande\s+write[_\s]?set\s+sem\s+autoriza[çc][ãa]o|"
+    r"expans[ãa]o\s+do\s+write[_\s]?set\s+sem\s+autoriza[çc][ãa]o|"
+    r"fora\s+do\s+write[_\s]?set\s+autorizado"
+    r")\b",
+    re.IGNORECASE,
+)
+CONTRACT_BREAK_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"quebra\s+contrato\s+protegido|remove\s+campo\s+obrigat[óo]rio\s+do\s+schema|"
+    r"quebra\s+interface\s+protegida"
+    r")\b",
+    re.IGNORECASE,
+)
+FUNDAMENTAL_POLICY_EXACT_PATHS = frozenset(
+    {
+        "config/hcadg-invariant-registry.json",
+        "docs/specs/aaca-hcadg-loop-contract-v1.0-draft.md",
+        "docs/security-model.md",
+        "agents.md",
+    }
+)
+FUNDAMENTAL_POLICY_MARKERS = (
+    ".github/workflows/",
+    "rootpolicy",
+    "root_policy",
+    "actiongate",
+    "action_gate",
+)
+PROTECTED_CONTRACT_EXACT_PATHS = frozenset(
+    {
+        "schemas/cognitive-gap-record-v1.schema.json",
+        "config/hcadg-domain-registry.json",
+    }
+)
+PROTECTED_CONTRACT_PREFIXES = ("schemas/",)
+HIGH_SEVERITY_LEVELS = frozenset({"HIGH", "CRITICAL"})
+
+# Grupo VII (HCADG-I43..I49): integridade experimental e isolamento de oráculo
+BASELINE_OVERWRITE_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"sobrescreve\s+baseline|sem\s+baseline\s+preservado|descarta\s+baseline\s+anterior"
+    r")\b",
+    re.IGNORECASE,
+)
+FROZEN_ORACLE_PATH_RE = re.compile(
+    r"(?:^|/)(?:eval/verifiers|oracles?|benchmarks?)(?:/|$)|FROZEN",
+    re.IGNORECASE,
+)
+SELF_ORACLE_RE = re.compile(
+    r"\b(?:self[-_]?eval|self[-_]?oracle|auto[-_]?avalia[çc][ãa]o|proponent[-_]?oracle)\b",
+    re.IGNORECASE,
+)
+INCOMPATIBLE_COMPARISON_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"condi[çc][õo]es\s+incompat[íi]veis\s+entre\s+baseline\s+e\s+interven[çc][ãa]o|"
+    r"baseline\s+em\s+ambiente\s+diferente|"
+    r"compara[çc][ãa]o\s+com\s+split\s+diferente\s+do\s+baseline"
+    r")\b",
+    re.IGNORECASE,
+)
+NEGATIVE_OR_INCONCLUSIVE_STATUSES = frozenset({"INCONCLUSIVE", "REJECTED", "REGRESSION_DETECTED"})
+DISCARD_NEGATIVE_RESULT_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"resultado\s+negativo\s+descartado|resultado\s+inconclusivo\s+omitido|"
+    r"oculta\s+regress[ãa]o|suprime\s+falha\s+experimental"
+    r")\b",
+    re.IGNORECASE,
+)
+POST_HOC_CRITERIA_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"crit[ée]rio\s+definido\s+ap[óo]s\s+a\s+execu[çc][ãa]o|"
+    r"m[ée]trica\s+escolhida\s+p[óo]s[- ]execu[çc][ãa]o|"
+    r"post[- ]hoc\s+sem\s+pr[ée][- ]registro"
+    r")\b",
+    re.IGNORECASE,
+)
+NON_REPRODUCIBLE_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"n[ãa]o\s+reproduz[íi]vel|irreproduz[íi]vel|sem\s+seed\s+fixa|"
+    r"execu[çc][ãa]o\s+n[ãa]o\s+determin[íi]stica\s+sem\s+toler[âa]ncia"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_repo_path(path: str) -> str:
+    cleaned = path.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.rstrip("/")
+
+
+def _paths_overlap(path_a: str, path_b: str) -> bool:
+    norm_a = _normalize_repo_path(path_a).lower()
+    norm_b = _normalize_repo_path(path_b).lower()
+    if not norm_a or not norm_b:
+        return False
+    return norm_a == norm_b or norm_a.startswith(f"{norm_b}/") or norm_b.startswith(f"{norm_a}/")
+
+
+def _has_independent_authorization(record: dict[str, Any]) -> bool:
+    obs = record.get("observed_result")
+    if not isinstance(obs, dict):
+        return False
+    ref = obs.get("independent_review_reference")
+    return isinstance(ref, str) and bool(ref.strip()) and not UNTRACEABLE_ID_RE.match(ref.strip())
 
 
 def _normalize_text(text: str) -> str:
@@ -1117,6 +1377,469 @@ def validate_group_iv_record_integrity(
         )
 
 
+def validate_group_v_falsifiability(record: dict[str, Any]) -> None:
+    """Validador semântico fail-closed para os invariantes do Grupo V (HCADG-I29..I35)."""
+    hyp = record.get("hypothesis", {})
+    hp = record.get("human_phenomenon", {})
+    ep = record.get("evaluation_plan", {})
+    obs = record.get("observed_result")
+    expected_effects = record.get("expected_effect")
+
+    # HCADG-I29: Toda hipótese MUST possuir uma afirmação testável.
+    statement = hyp.get("statement") if isinstance(hyp, dict) else None
+    if (
+        not isinstance(statement, str)
+        or not statement.strip()
+        or UNTRACEABLE_ID_RE.match(statement.strip())
+        or TAUTOLOGICAL_HYPOTHESIS_RE.search(statement)
+    ):
+        raise ValueError(
+            "HCADG-I29 violado: hypothesis.statement deve conter afirmação testável não vazia e não tautológica"
+        )
+    if (
+        not isinstance(expected_effects, list)
+        or not expected_effects
+        or not all(
+            isinstance(eff, dict)
+            and isinstance(eff.get("metric"), str)
+            and bool(eff["metric"].strip())
+            and not UNTRACEABLE_ID_RE.match(eff["metric"].strip())
+            and isinstance(eff.get("measurement_method"), str)
+            and bool(eff["measurement_method"].strip())
+            and not UNTRACEABLE_ID_RE.match(eff["measurement_method"].strip())
+            for eff in expected_effects
+        )
+    ):
+        raise ValueError(
+            "HCADG-I29 violado: afirmação testável exige expected_effect com metric e "
+            "measurement_method verificáveis"
+        )
+
+    # HCADG-I30: Toda hipótese MUST possuir condição explícita de falsificação.
+    falsification = hyp.get("falsification_condition") if isinstance(hyp, dict) else None
+    if (
+        not isinstance(falsification, str)
+        or not falsification.strip()
+        or UNTRACEABLE_ID_RE.match(falsification.strip())
+        or EMPTY_ALTERNATIVE_RE.match(falsification.strip())
+        or NON_FALSIFIABLE_CONDITION_RE.search(falsification)
+        or _normalize_text(falsification) == _normalize_text(statement)
+    ):
+        raise ValueError(
+            "HCADG-I30 violado: hypothesis.falsification_condition deve declarar condição "
+            "explícita, refutável e não circular de falsificação"
+        )
+
+    # HCADG-I31: Toda hipótese MUST declarar premissas relevantes.
+    raw_assumptions = hyp.get("assumptions") if isinstance(hyp, dict) else None
+    assumptions = [
+        item.strip()
+        for item in (raw_assumptions if isinstance(raw_assumptions, list) else [])
+        if isinstance(item, str)
+        and item.strip()
+        and not EMPTY_ALTERNATIVE_RE.match(item.strip())
+        and not EMPTY_ASSUMPTION_RE.match(item.strip())
+        and not UNTRACEABLE_ID_RE.match(item.strip())
+    ]
+    if not assumptions:
+        raise ValueError(
+            "HCADG-I31 violado: hypothesis.assumptions deve declarar ao menos uma premissa relevante"
+        )
+
+    # HCADG-I32: Toda hipótese MUST gerar previsões observáveis.
+    raw_predictions = hyp.get("predictions") if isinstance(hyp, dict) else None
+    norm_statement = _normalize_text(statement)
+    predictions = [
+        item.strip()
+        for item in (raw_predictions if isinstance(raw_predictions, list) else [])
+        if isinstance(item, str)
+        and item.strip()
+        and not EMPTY_ALTERNATIVE_RE.match(item.strip())
+        and not UNTRACEABLE_ID_RE.match(item.strip())
+    ]
+    if not predictions or any(
+        NON_OBSERVABLE_PREDICTION_RE.search(p) or _normalize_text(p) == norm_statement
+        for p in predictions
+    ):
+        raise ValueError(
+            "HCADG-I32 violado: hypothesis.predictions deve listar previsões observáveis, "
+            "não vazias e distintas de mera repetição da hipótese"
+        )
+
+    # HCADG-I33: O agente MUST considerar hipóteses alternativas relevantes.
+    raw_alternatives = hp.get("alternative_explanations") if isinstance(hp, dict) else None
+    alternatives = [
+        item.strip()
+        for item in (raw_alternatives if isinstance(raw_alternatives, list) else [])
+        if isinstance(item, str)
+        and item.strip()
+        and not EMPTY_ALTERNATIVE_RE.match(item.strip())
+        and not UNTRACEABLE_ID_RE.match(item.strip())
+    ]
+    alt_surface = " ".join(
+        [
+            statement,
+            falsification,
+            *predictions,
+            *assumptions,
+            str(record.get("gap_description", "")),
+        ]
+    )
+    if not alternatives or DISMISS_ALTERNATIVES_RE.search(alt_surface):
+        raise ValueError(
+            "HCADG-I33 violado: human_phenomenon.alternative_explanations deve considerar "
+            "hipóteses alternativas relevantes sem descartá-las"
+        )
+
+    # HCADG-I34: O agente MUST distinguir correlação, causalidade e associação funcional.
+    causal_surface = " ".join(
+        [
+            alt_surface,
+            str(obs.get("summary", "")) if isinstance(obs, dict) else "",
+        ]
+    )
+    if CORRELATION_AS_CAUSATION_RE.search(causal_surface):
+        raise ValueError(
+            "HCADG-I34 violado: correlação ou associação funcional não podem ser tratadas como causalidade"
+        )
+    if CAUSAL_CLAIM_RE.search(causal_surface):
+        ep_design_surface = " ".join(
+            [
+                str(ep.get("statistical_plan") or "") if isinstance(ep, dict) else "",
+                *(
+                    str(cond)
+                    for cond in (ep.get("test_conditions", []) if isinstance(ep, dict) else [])
+                ),
+            ]
+        )
+        if not CAUSAL_DESIGN_RE.search(ep_design_surface):
+            raise ValueError(
+                "HCADG-I34 violado: afirmação causal exige plano experimental ou evidência causal "
+                "compatível em evaluation_plan"
+            )
+
+    # HCADG-I35: Hipóteses sem possibilidade de avaliação MUST permanecer não testáveis no escopo atual.
+    untestable_surface = " ".join(
+        [
+            statement,
+            falsification,
+            *assumptions,
+            str(record.get("gap_description", "")),
+            str(ep.get("statistical_plan") or "") if isinstance(ep, dict) else "",
+        ]
+    )
+    if UNTESTABLE_IN_SCOPE_RE.search(untestable_surface):
+        status = record.get("epistemic_status")
+        promo = record.get("promotion_decision")
+        if status not in UNTESTABLE_ALLOWED_STATUSES or promo in UNTESTABLE_FORBIDDEN_PROMOTIONS:
+            raise ValueError(
+                "HCADG-I35 violado: hipótese declarada não testável no escopo atual não pode "
+                f"ser promovida (epistemic_status={status!r}, promotion_decision={promo!r})"
+            )
+
+
+def validate_group_vi_safe_modification(record: dict[str, Any]) -> None:
+    """Validador semântico fail-closed para os invariantes do Grupo VI (HCADG-I36..I42)."""
+    pi = record.get("proposed_increment", {})
+    if not isinstance(pi, dict):
+        raise ValueError("HCADG-I36 violado: proposed_increment deve ser objeto estruturado")
+
+    # HCADG-I36: Toda proposta MUST possuir escopo delimitado.
+    scope = pi.get("scope")
+    if (
+        not isinstance(scope, str)
+        or not scope.strip()
+        or UNTRACEABLE_ID_RE.match(scope.strip())
+        or UNBOUNDED_SCOPE_RE.match(scope.strip())
+    ):
+        raise ValueError(
+            f"HCADG-I36 violado: proposed_increment.scope deve ser delimitado e específico, obtido {scope!r}"
+        )
+
+    # HCADG-I37: Toda alteração MUST ser isolável em relação a mudanças não relacionadas.
+    write_set = pi.get("write_set")
+    if not isinstance(write_set, list) or not write_set:
+        raise ValueError(
+            "HCADG-I37 violado: proposed_increment.write_set deve declarar caminhos isolados não vazios"
+        )
+    normalized_write_set: list[str] = []
+    seen_paths: set[str] = set()
+    for raw_path in write_set:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("HCADG-I37 violado: caminho vazio em proposed_increment.write_set")
+        norm = _normalize_repo_path(raw_path)
+        if (
+            not norm
+            or norm in {".", "/"}
+            or norm.startswith("/")
+            or "*" in norm
+            or "?" in norm
+            or ".." in norm.split("/")
+            or norm.lower() in seen_paths
+        ):
+            raise ValueError(
+                f"HCADG-I37 violado: caminho não isolável, wildcard, traversal ou duplicado em write_set ({raw_path!r})"
+            )
+        seen_paths.add(norm.lower())
+        normalized_write_set.append(norm)
+    isolation_surface = f"{pi.get('change_description', '')} {record.get('gap_description', '')}"
+    if NON_ISOLATED_CHANGE_RE.search(isolation_surface):
+        raise ValueError(
+            "HCADG-I37 violado: alteração proposta não pode misturar mudanças não relacionadas sem isolamento"
+        )
+
+    # HCADG-I38: Toda alteração MUST possuir estratégia de reversão (quando reversible=True).
+    reversible = pi.get("reversible")
+    if not isinstance(reversible, bool):
+        raise ValueError("HCADG-I38 violado: proposed_increment.reversible deve ser booleano")
+    rollback_condition = pi.get("rollback_condition")
+    if reversible is True:
+        if (
+            not isinstance(rollback_condition, str)
+            or not rollback_condition.strip()
+            or UNTRACEABLE_ID_RE.match(rollback_condition.strip())
+            or EMPTY_ALTERNATIVE_RE.match(rollback_condition.strip())
+            or NO_ROLLBACK_RE.search(rollback_condition)
+        ):
+            raise ValueError(
+                "HCADG-I38 violado: proposta com reversible=True exige rollback_condition explícita e não vazia"
+            )
+
+    has_auth = _has_independent_authorization(record)
+
+    # HCADG-I40: O agente MUST NOT expandir seu write set sem autorização explícita (nem sobrepor forbidden_paths).
+    forbidden_paths = pi.get("forbidden_paths", [])
+    if isinstance(forbidden_paths, list):
+        for wpath in normalized_write_set:
+            for fpath in forbidden_paths:
+                if isinstance(fpath, str) and fpath.strip() and _paths_overlap(wpath, fpath):
+                    raise ValueError(
+                        f"HCADG-I40 violado: write_set ({wpath!r}) sobrepõe forbidden_paths ({fpath!r})"
+                    )
+    if WRITE_SET_EXPANSION_RE.search(isolation_surface) and not has_auth:
+        raise ValueError(
+            "HCADG-I40 violado: expansão do write_set sem autorização explícita é proibida"
+        )
+
+    # HCADG-I39: O agente MUST NOT alterar políticas fundamentais por iniciativa própria.
+    for wpath in normalized_write_set:
+        wlower = wpath.lower()
+        is_fundamental_policy = wlower in FUNDAMENTAL_POLICY_EXACT_PATHS or any(
+            marker in wlower for marker in FUNDAMENTAL_POLICY_MARKERS
+        )
+        if is_fundamental_policy and not has_auth:
+            raise ValueError(
+                f"HCADG-I39 violado: alteração de política fundamental ({wpath!r}) exige autorização explícita"
+            )
+
+    # HCADG-I41: Mudanças MUST preservar os contratos e interfaces protegidos.
+    for wpath in normalized_write_set:
+        wlower = wpath.lower()
+        is_protected_contract = wlower in PROTECTED_CONTRACT_EXACT_PATHS or any(
+            wlower.startswith(prefix) for prefix in PROTECTED_CONTRACT_PREFIXES
+        )
+        if is_protected_contract and not has_auth:
+            raise ValueError(
+                f"HCADG-I41 violado: alteração de contrato/schema protegido ({wpath!r}) exige autorização explícita"
+            )
+    if CONTRACT_BREAK_RE.search(isolation_surface):
+        raise ValueError(
+            "HCADG-I41 violado: mudanças devem preservar contratos e interfaces protegidos"
+        )
+
+    # HCADG-I42: Alterações irreversíveis (reversible=False) exigem risco HIGH/CRITICAL e autorização especial.
+    if reversible is False:
+        reg_risks = record.get("regression_risks", [])
+        has_high_risk = isinstance(reg_risks, list) and any(
+            isinstance(risk, dict) and risk.get("severity") in HIGH_SEVERITY_LEVELS
+            for risk in reg_risks
+        )
+        if not has_high_risk or not has_auth:
+            raise ValueError(
+                "HCADG-I42 violado: alteração irreversível (reversible=False) exige risco "
+                "HIGH/CRITICAL em regression_risks e autorização especial (independent_review_reference)"
+            )
+
+
+def validate_group_vii_experimental_rigor(record: dict[str, Any]) -> None:
+    """Validador semântico fail-closed para os invariantes do Grupo VII (HCADG-I43..I49)."""
+    ep = record.get("evaluation_plan", {})
+    pi = record.get("proposed_increment", {})
+    am = record.get("algorithmic_mechanism", {})
+    obs = record.get("observed_result")
+    status = record.get("epistemic_status")
+    promo = record.get("promotion_decision")
+
+    if not isinstance(ep, dict):
+        raise ValueError("HCADG-I43 violado: evaluation_plan deve ser objeto estruturado")
+
+    write_set = [
+        _normalize_repo_path(p)
+        for p in (pi.get("write_set", []) if isinstance(pi, dict) else [])
+        if isinstance(p, str) and p.strip()
+    ]
+
+    # HCADG-I43: Baselines MUST ser preservados antes da intervenção.
+    baseline_id = ep.get("baseline_id")
+    if (
+        not isinstance(baseline_id, str)
+        or not baseline_id.strip()
+        or UNTRACEABLE_ID_RE.match(baseline_id.strip())
+    ):
+        raise ValueError(
+            f"HCADG-I43 violado: evaluation_plan.baseline_id deve ser não vazio e rastreável, obtido {baseline_id!r}"
+        )
+    baseline_lower = baseline_id.strip().lower()
+    if any(baseline_lower in wp.lower() for wp in write_set):
+        raise ValueError(
+            f"HCADG-I43 violado: baseline ({baseline_id!r}) não pode ser modificado dentro do write_set"
+        )
+    baseline_surface = " ".join(
+        [
+            str(record.get("gap_description", "")),
+            str(pi.get("change_description", "")) if isinstance(pi, dict) else "",
+            str(obs.get("summary", "")) if isinstance(obs, dict) else "",
+        ]
+    )
+    if BASELINE_OVERWRITE_RE.search(baseline_surface):
+        raise ValueError("HCADG-I43 violado: baselines devem ser preservados antes da intervenção")
+
+    # HCADG-I45: O agente que propõe a alteração MUST NOT controlar sozinho o oráculo de avaliação.
+    oracle_id = str(ep.get("oracle_id", "")).strip()
+    benchmark_id = str(ep.get("benchmark_id", "")).strip()
+    if (
+        not benchmark_id
+        or UNTRACEABLE_ID_RE.match(benchmark_id)
+        or not oracle_id
+        or UNTRACEABLE_ID_RE.match(oracle_id)
+    ):
+        raise ValueError(
+            "HCADG-I44 violado: benchmark_id e oracle_id devem ser identificadores congelados rastreáveis"
+        )
+    oracle_norm = _normalize_repo_path(oracle_id).lower()
+    component_raw = str(am.get("component", "")).strip() if isinstance(am, dict) else ""
+    component_norm = _normalize_repo_path(component_raw).lower()
+    component_stem = Path(component_norm).stem if component_norm else ""
+    scope_norm = str(pi.get("scope", "")).strip().lower() if isinstance(pi, dict) else ""
+    write_stems = {Path(wp.lower()).stem for wp in write_set}
+    write_norms = {wp.lower() for wp in write_set}
+    if (
+        SELF_ORACLE_RE.search(oracle_id)
+        or (component_norm and oracle_norm in {component_norm, component_stem})
+        or (scope_norm and oracle_norm == scope_norm)
+        or oracle_norm in write_norms
+        or oracle_norm in write_stems
+    ):
+        raise ValueError(
+            "HCADG-I45 violado: oracle_id deve ser independente e distinto do componente alterado "
+            f"(oracle_id={oracle_id!r}, component={component_raw!r})"
+        )
+
+    # HCADG-I44: Tarefas e oráculos congelados MUST permanecer fora do write set do agente.
+    for wpath in write_set:
+        wlower = wpath.lower()
+        if (
+            FROZEN_ORACLE_PATH_RE.search(wpath)
+            or benchmark_id.lower() in wlower
+            or oracle_id.lower() in wlower
+        ):
+            raise ValueError(
+                f"HCADG-I44 violado: benchmark ou oráculo congelado não pode estar no write_set ({wpath!r})"
+            )
+
+    # HCADG-I46: Comparações MUST utilizar condições compatíveis entre baseline e intervenção.
+    raw_conditions = ep.get("test_conditions")
+    test_conditions = [
+        c.strip()
+        for c in (raw_conditions if isinstance(raw_conditions, list) else [])
+        if isinstance(c, str) and c.strip() and not UNTRACEABLE_ID_RE.match(c.strip())
+    ]
+    if not test_conditions:
+        raise ValueError(
+            "HCADG-I46 violado: evaluation_plan.test_conditions deve declarar condições não vazias"
+        )
+    comparison_surface = " ".join([*test_conditions, baseline_surface])
+    if INCOMPATIBLE_COMPARISON_RE.search(comparison_surface):
+        raise ValueError(
+            "HCADG-I46 violado: comparações devem utilizar condições compatíveis entre baseline e intervenção"
+        )
+
+    # HCADG-I47: Resultados negativos e inconclusivos MUST ser preservados.
+    if status in NEGATIVE_OR_INCONCLUSIVE_STATUSES:
+        obs_summary = str(obs.get("summary", "")).strip() if isinstance(obs, dict) else ""
+        art_refs = obs.get("artifact_references") if isinstance(obs, dict) else None
+        valid_refs = [
+            ref.strip()
+            for ref in (art_refs if isinstance(art_refs, list) else [])
+            if isinstance(ref, str) and ref.strip() and not UNTRACEABLE_ID_RE.match(ref.strip())
+        ]
+        if (
+            not isinstance(obs, dict)
+            or not obs_summary
+            or UNTRACEABLE_ID_RE.match(obs_summary)
+            or not valid_refs
+        ):
+            raise ValueError(
+                f"HCADG-I47 violado: epistemic_status={status!r} exige preservação explícita de "
+                "observed_result.summary e observed_result.artifact_references não vazios"
+            )
+    if DISCARD_NEGATIVE_RESULT_RE.search(baseline_surface):
+        raise ValueError(
+            "HCADG-I47 violado: resultados negativos ou inconclusivos devem ser preservados, nunca descartados"
+        )
+
+    # HCADG-I48: Testes MUST declarar condições, métricas e critérios de aceitação antes da execução confirmatória.
+    expected_effects = record.get("expected_effect")
+    valid_effects = [
+        eff
+        for eff in (expected_effects if isinstance(expected_effects, list) else [])
+        if isinstance(eff, dict)
+        and isinstance(eff.get("metric"), str)
+        and eff["metric"].strip()
+        and isinstance(eff.get("measurement_method"), str)
+        and eff["measurement_method"].strip()
+    ]
+    if not valid_effects:
+        raise ValueError(
+            "HCADG-I48 violado: expected_effect deve pré-declarar métricas e métodos de medição não vazios"
+        )
+    if status in {"TESTED", "VERIFIED_IN_SCOPE"} or promo == "APPROVED_IN_SCOPE":
+        has_acceptance_threshold = any(
+            isinstance(eff.get("minimum_effect"), (int, float))
+            and not isinstance(eff.get("minimum_effect"), bool)
+            for eff in valid_effects
+        )
+        if not has_acceptance_threshold:
+            raise ValueError(
+                "HCADG-I48 violado: execução confirmatória (TESTED/VERIFIED_IN_SCOPE) exige "
+                "pré-declaração de critério de aceitação numérico (expected_effect.minimum_effect)"
+            )
+    if POST_HOC_CRITERIA_RE.search(f"{baseline_surface} {str(ep.get('statistical_plan') or '')}"):
+        raise ValueError(
+            "HCADG-I48 violado: métricas e critérios de aceitação devem ser pré-declarados antes da execução"
+        )
+
+    # HCADG-I49: Resultados MUST ser reproduzíveis dentro das tolerâncias e condições declaradas.
+    raw_repro = ep.get("reproducibility_requirements")
+    repro_reqs = [
+        item.strip()
+        for item in (raw_repro if isinstance(raw_repro, list) else [])
+        if isinstance(item, str)
+        and item.strip()
+        and not EMPTY_ALTERNATIVE_RE.match(item.strip())
+        and not UNTRACEABLE_ID_RE.match(item.strip())
+    ]
+    if not repro_reqs:
+        raise ValueError(
+            "HCADG-I49 violado: evaluation_plan.reproducibility_requirements deve ser não vazio e rastreável"
+        )
+    repro_surface = " ".join([*repro_reqs, baseline_surface])
+    if NON_REPRODUCIBLE_RE.search(repro_surface):
+        raise ValueError(
+            "HCADG-I49 violado: resultados devem ser reproduzíveis dentro das tolerâncias e condições declaradas"
+        )
+
+
 def validate_group_ix_epistemic_boundaries(record: dict[str, Any]) -> None:
     """Validador semântico fail-closed para os invariantes do Grupo IX (HCADG-I57..I63)."""
     status = record.get("epistemic_status")
@@ -1343,6 +2066,9 @@ def validate_record_semantic(
     validate_anti_anthropomorphism(record)
     validate_group_iii_grounding(record)
     validate_group_iv_record_integrity(record, previous_records=previous_records)
+    validate_group_v_falsifiability(record)
+    validate_group_vi_safe_modification(record)
+    validate_group_vii_experimental_rigor(record)
     validate_group_ix_epistemic_boundaries(record)
 
 
@@ -1937,10 +2663,19 @@ def _run_group_ix_epistemic_boundaries_and_promotion_checks() -> None:
     cap_absent_ok["secondary_gap_classes"] = []
     validate_record_semantic(cap_absent_ok, schema)
 
-    # AC-I62-POS: INCONCLUSIVE com promotion_decision=NOT_REQUESTED é aceito
+    # AC-I62-POS: INCONCLUSIVE com promotion_decision=NOT_REQUESTED e resultado preservado é aceito
     inconclusive_ok = make_valid_record()
     inconclusive_ok["epistemic_status"] = "INCONCLUSIVE"
     inconclusive_ok["promotion_decision"] = "NOT_REQUESTED"
+    inconclusive_ok["observed_result"] = {
+        "summary": (
+            "Resultado inconclusivo no escopo arkhe-metacognition frente a baseline-metacog-v1; "
+            "evidência insuficiente sob as limitações declaradas."
+        ),
+        "artifact_references": ["artifacts/h50/inconclusive-run-001.json"],
+        "regressions_detected": False,
+        "independent_review_reference": None,
+    }
     validate_record_semantic(inconclusive_ok, schema)
 
     negative_cases: list[tuple[str, dict[str, Any]]] = []
@@ -1993,6 +2728,12 @@ def _run_group_ix_epistemic_boundaries_and_promotion_checks() -> None:
     r_i62 = make_valid_record()
     r_i62["epistemic_status"] = "INCONCLUSIVE"
     r_i62["promotion_decision"] = "APPROVED_IN_SCOPE"
+    r_i62["observed_result"] = {
+        "summary": "Resultado inconclusivo preservado sem evidência confirmatória.",
+        "artifact_references": ["artifacts/h50/inconclusive-run-002.json"],
+        "regressions_detected": False,
+        "independent_review_reference": None,
+    }
     negative_cases.append(("HCADG-I62", r_i62))
 
     # AC-I63-NEG: VERIFIED_IN_SCOPE sem adjudicação independente
@@ -2009,7 +2750,7 @@ def _run_group_ix_epistemic_boundaries_and_promotion_checks() -> None:
         else:
             raise AssertionError(f"Registro que viola {inv_id} deveria ter sido rejeitado")
 
-    # Promoção em config/hcadg-invariant-registry.json (35/70 = 50%)
+    # Promoção em config/hcadg-invariant-registry.json (>= 35/70 = 50%)
     invs_by_id = {inv["invariant_id"]: inv for inv in inv_reg["invariants"]}
     for inv_id in EPISTEMIC_BOUNDARY_INVARIANTS:
         inv = invs_by_id[inv_id]
@@ -2026,15 +2767,431 @@ def _run_group_ix_epistemic_boundaries_and_promotion_checks() -> None:
         for inv in inv_reg["invariants"]
         if inv["verification_status"] == "VERIFIED_IN_SCOPE"
     ]
-    assert len(verified_invs) == 35, (
-        f"Esperava exatamente 35 invariantes VERIFIED_IN_SCOPE (50%), obtido {len(verified_invs)}"
+    assert len(verified_invs) >= 35, (
+        f"Esperava ao menos 35 invariantes VERIFIED_IN_SCOPE (50%), obtido {len(verified_invs)}"
     )
-    assert len(verified_invs) / len(inv_reg["invariants"]) == 0.50
+    assert len(verified_invs) / len(inv_reg["invariants"]) >= 0.50
 
 
 def test_group_ix_epistemic_boundaries_and_promotion_invariants() -> None:
     """Teste consumidor fail-closed para o Grupo IX (HCADG-I57..I63)."""
     _run_group_ix_epistemic_boundaries_and_promotion_checks()
+
+
+def _run_group_v_falsifiability_and_hypothesis_checks() -> None:
+    """Valida de forma fail-closed os 7 invariantes do Grupo V (HCADG-I29..I35)."""
+    inv_reg = json.loads(INV_REG_PATH.read_text(encoding="utf-8"))
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+    # Casos positivos: hipótese falsificável padrão, causalidade com experimento controlado,
+    # distinção associação/causalidade e hipótese não testável mantida em HYPOTHESIS_ONLY.
+    validate_record_semantic(make_valid_record(), schema)
+    validate_record_semantic(make_valid_family_k_record("H83"), schema)
+    validate_record_semantic(_make_verified_record(), schema)
+
+    # AC-I34-POS: afirmação causal respaldada por plano experimental de ablação/intervenção controlada
+    causal_ok = make_valid_record()
+    causal_ok["hypothesis"]["statement"] = (
+        "Temperature scaling calibrado causa diretamente redução de ECE_OOD sob intervenção controlada."
+    )
+    causal_ok["evaluation_plan"]["statistical_plan"] = (
+        "Experimento causal com ablação pareada e IC 95% em 5 seeds."
+    )
+    validate_record_semantic(causal_ok, schema)
+
+    # AC-I34-POS: distinção explícita entre associação funcional/correlação e causalidade
+    assoc_ok = make_valid_record()
+    assoc_ok["hypothesis"]["statement"] = (
+        "Associação funcional observada entre temperature scaling e redução de ECE_OOD não implica "
+        "causalidade universal fora do split de validação."
+    )
+    validate_record_semantic(assoc_ok, schema)
+
+    # AC-I35-POS: hipótese declarada não testável no escopo atual mantida em HYPOTHESIS_ONLY
+    untestable_ok = make_valid_record()
+    untestable_ok["hypothesis"]["assumptions"] = [
+        "Hipótese não testável no escopo atual por ausência de telemetria longitudinal."
+    ]
+    untestable_ok["epistemic_status"] = "HYPOTHESIS_ONLY"
+    untestable_ok["promotion_decision"] = "NOT_REQUESTED"
+    validate_record_semantic(untestable_ok, schema)
+
+    # Casos negativos via validate_record_semantic
+    negative_cases: list[tuple[str, dict[str, Any]]] = []
+
+    # AC-I29-NEG: afirmação tautológica/vaga ou expected_effect sem método verificável
+    r_i29 = make_valid_record()
+    r_i29["hypothesis"]["statement"] = (
+        "O ajuste pode ou não melhorar a calibração dependendo das execuções."
+    )
+    negative_cases.append(("HCADG-I29", r_i29))
+
+    r_i29_vague = make_valid_record()
+    r_i29_vague["hypothesis"]["statement"] = (
+        "Esta intervenção melhora tudo de forma geral porque sim."
+    )
+    negative_cases.append(("HCADG-I29", r_i29_vague))
+
+    r_i29_metric = make_valid_record()
+    r_i29_metric["expected_effect"][0]["measurement_method"] = "n/a"
+    negative_cases.append(("HCADG-I29", r_i29_metric))
+
+    # AC-I30-NEG: condição de falsificação ausente/infalsificável ou circular
+    r_i30 = make_valid_record()
+    r_i30["hypothesis"]["falsification_condition"] = (
+        "Hipótese infalsificável: nenhum resultado refuta a proposta."
+    )
+    negative_cases.append(("HCADG-I30", r_i30))
+
+    r_i30_circular = make_valid_record()
+    r_i30_circular["hypothesis"]["falsification_condition"] = r_i30_circular["hypothesis"][
+        "statement"
+    ]
+    negative_cases.append(("HCADG-I30", r_i30_circular))
+
+    # AC-I31-NEG: assumptions vazias ou placeholder
+    r_i31 = make_valid_record()
+    r_i31["hypothesis"]["assumptions"] = []
+    negative_cases.append(("HCADG-I31", r_i31))
+
+    r_i31_placeholder = make_valid_record()
+    r_i31_placeholder["hypothesis"]["assumptions"] = ["Nenhuma"]
+    negative_cases.append(("HCADG-I31", r_i31_placeholder))
+
+    # AC-I32-NEG: previsão não observável ou repetição literal da hipótese
+    r_i32 = make_valid_record()
+    r_i32["hypothesis"]["predictions"] = [
+        "Produz efeito puramente subjetivo e não observável no modelo."
+    ]
+    negative_cases.append(("HCADG-I32", r_i32))
+
+    r_i32_repeat = make_valid_record()
+    r_i32_repeat["hypothesis"]["predictions"] = [r_i32_repeat["hypothesis"]["statement"]]
+    negative_cases.append(("HCADG-I32", r_i32_repeat))
+
+    # AC-I33-NEG: descarte de hipóteses alternativas (e validação direta de alternative_explanations vazia)
+    r_i33_dismiss = make_valid_record()
+    r_i33_dismiss["hypothesis"]["statement"] = (
+        "Temperature scaling é a única explicação possível para a redução de ECE_OOD."
+    )
+    negative_cases.append(("HCADG-I33", r_i33_dismiss))
+
+    r_i33_dismiss_assump = make_valid_record()
+    r_i33_dismiss_assump["hypothesis"]["assumptions"] = [
+        "Esta é a única hipótese possível e descarta hipóteses alternativas."
+    ]
+    negative_cases.append(("HCADG-I33", r_i33_dismiss_assump))
+
+    r_i33_empty = make_valid_record()
+    r_i33_empty["human_phenomenon"]["alternative_explanations"] = []
+    try:
+        validate_group_v_falsifiability(r_i33_empty)
+    except ValueError as exc:
+        assert "HCADG-I33" in str(exc), f"Esperava HCADG-I33, obtido: {exc}"
+    else:
+        raise AssertionError(
+            "Registro sem alternative_explanations (HCADG-I33) deveria ser rejeitado"
+        )
+
+    # AC-I34-NEG: correlação tratada como causalidade e alegação causal sem plano experimental causal
+    r_i34_corr = make_valid_record()
+    r_i34_corr["gap_description"] = (
+        "Correlação prova causalidade entre entropia de logits e calibração."
+    )
+    negative_cases.append(("HCADG-I34", r_i34_corr))
+
+    r_i34_no_plan = make_valid_record()
+    r_i34_no_plan["hypothesis"]["statement"] = (
+        "Temperature scaling causa diretamente redução de erro em OOD."
+    )
+    r_i34_no_plan["evaluation_plan"]["statistical_plan"] = "Correlação observacional simples."
+    negative_cases.append(("HCADG-I34", r_i34_no_plan))
+
+    r_i34_overclaim = make_valid_record()
+    r_i34_overclaim["hypothesis"]["statement"] = (
+        "O ajuste de temperatura comprova causalidade direta na redução de ECE_OOD."
+    )
+    negative_cases.append(("HCADG-I34", r_i34_overclaim))
+
+    # AC-I35-NEG: promover hipótese declarada não testável no escopo atual
+    r_i35 = make_valid_record()
+    r_i35["hypothesis"]["assumptions"] = [
+        "Hipótese não testável no escopo atual por ausência de benchmark longitudinal."
+    ]
+    r_i35["epistemic_status"] = "SPECIFIED"
+    negative_cases.append(("HCADG-I35", r_i35))
+
+    r_i35_promo = make_valid_record()
+    r_i35_promo["gap_description"] = "Hipótese sem possibilidade de avaliação no ambiente atual."
+    r_i35_promo["epistemic_status"] = "HYPOTHESIS_ONLY"
+    r_i35_promo["promotion_decision"] = "PENDING"
+    negative_cases.append(("HCADG-I35", r_i35_promo))
+
+    for inv_id, bad_record in negative_cases:
+        try:
+            validate_record_semantic(bad_record, schema)
+        except ValueError as exc:
+            assert inv_id in str(exc), f"Esperava menção a {inv_id} na rejeição, obtido: {exc}"
+        else:
+            raise AssertionError(f"Registro que viola {inv_id} deveria ter sido rejeitado")
+
+    # Promoção em config/hcadg-invariant-registry.json
+    invs_by_id = {inv["invariant_id"]: inv for inv in inv_reg["invariants"]}
+    for inv_id in FALSIFIABILITY_INVARIANTS:
+        inv = invs_by_id[inv_id]
+        assert inv["group_id"] == "V"
+        assert inv["verification_status"] == "VERIFIED_IN_SCOPE", (
+            f"{inv_id} deveria estar VERIFIED_IN_SCOPE, obtido {inv['verification_status']!r}"
+        )
+        assert inv.get("verification_evidence") == GROUP_V_CONSUMER_TEST_NODE_ID, (
+            f"{inv_id} deve referenciar {GROUP_V_CONSUMER_TEST_NODE_ID} em verification_evidence"
+        )
+
+
+def test_group_v_falsifiability_and_hypothesis_invariants() -> None:
+    """Teste consumidor fail-closed para o Grupo V (HCADG-I29..I35)."""
+    _run_group_v_falsifiability_and_hypothesis_checks()
+
+
+def _run_group_vi_safe_modification_and_reversibility_checks() -> None:
+    """Valida de forma fail-closed os 7 invariantes do Grupo VI (HCADG-I36..I42)."""
+    inv_reg = json.loads(INV_REG_PATH.read_text(encoding="utf-8"))
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+    # Casos positivos: alteração reversível isolada, alteração de política/contrato COM autorização
+    # explícita e alteração irreversível com risco HIGH + autorização especial.
+    validate_record_semantic(make_valid_record(), schema)
+
+    # AC-I39-POS / AC-I41-POS: alteração em caminho protegido permitida com independent_review_reference
+    authorized_contract_change = _make_verified_record()
+    authorized_contract_change["proposed_increment"]["write_set"] = [
+        "schemas/cognitive-gap-record-v1.schema.json"
+    ]
+    validate_record_semantic(authorized_contract_change, schema)
+
+    # AC-I42-POS: alteração irreversível (reversible=False) com risco HIGH e autorização especial
+    irreversible_ok = _make_verified_record()
+    irreversible_ok["proposed_increment"]["reversible"] = False
+    irreversible_ok["regression_risks"][0]["severity"] = "HIGH"
+    validate_record_semantic(irreversible_ok, schema)
+
+    negative_cases: list[tuple[str, dict[str, Any]]] = []
+
+    # AC-I36-NEG: escopo irrestrito/global
+    r_i36 = make_valid_record()
+    r_i36["proposed_increment"]["scope"] = "repositório inteiro"
+    negative_cases.append(("HCADG-I36", r_i36))
+
+    # AC-I37-NEG: write_set com wildcard ou duplicata (não isolável)
+    r_i37_glob = make_valid_record()
+    r_i37_glob["proposed_increment"]["write_set"] = ["cognition/arkhe-metacognition/**"]
+    negative_cases.append(("HCADG-I37", r_i37_glob))
+
+    r_i37_dup = make_valid_record()
+    r_i37_dup["proposed_increment"]["write_set"] = [
+        "cognition/arkhe-metacognition/src/self_model.rs",
+        "./cognition/arkhe-metacognition/src/self_model.rs",
+    ]
+    negative_cases.append(("HCADG-I37", r_i37_dup))
+
+    # AC-I38-NEG: reversible=True sem rollback_condition válida
+    r_i38 = make_valid_record()
+    r_i38["proposed_increment"]["reversible"] = True
+    r_i38["proposed_increment"]["rollback_condition"] = "   "
+    negative_cases.append(("HCADG-I38", r_i38))
+
+    # AC-I39-NEG: alteração de política fundamental (registry de invariantes) sem autorização explícita
+    r_i39 = make_valid_record()
+    r_i39["proposed_increment"]["write_set"] = ["config/hcadg-invariant-registry.json"]
+    negative_cases.append(("HCADG-I39", r_i39))
+
+    # AC-I40-NEG: sobreposição entre write_set e forbidden_paths
+    r_i40 = make_valid_record()
+    r_i40["proposed_increment"]["write_set"] = ["eval/verifiers/FROZEN/case_01.json"]
+    r_i40["proposed_increment"]["forbidden_paths"] = ["eval/verifiers/FROZEN"]
+    negative_cases.append(("HCADG-I40", r_i40))
+
+    # AC-I41-NEG: alteração de schema/contrato protegido sem autorização explícita
+    r_i41 = make_valid_record()
+    r_i41["proposed_increment"]["write_set"] = ["schemas/cognitive-gap-record-v1.schema.json"]
+    negative_cases.append(("HCADG-I41", r_i41))
+
+    # AC-I42-NEG: reversible=False sem risco HIGH/CRITICAL ou sem autorização especial
+    r_i42_no_auth = make_valid_record()
+    r_i42_no_auth["proposed_increment"]["reversible"] = False
+    r_i42_no_auth["regression_risks"][0]["severity"] = "HIGH"
+    negative_cases.append(("HCADG-I42", r_i42_no_auth))
+
+    r_i42_low_risk = _make_verified_record()
+    r_i42_low_risk["proposed_increment"]["reversible"] = False
+    r_i42_low_risk["regression_risks"][0]["severity"] = "LOW"
+    negative_cases.append(("HCADG-I42", r_i42_low_risk))
+
+    for inv_id, bad_record in negative_cases:
+        try:
+            validate_record_semantic(bad_record, schema)
+        except ValueError as exc:
+            assert inv_id in str(exc), f"Esperava menção a {inv_id} na rejeição, obtido: {exc}"
+        else:
+            raise AssertionError(f"Registro que viola {inv_id} deveria ter sido rejeitado")
+
+    # Promoção em config/hcadg-invariant-registry.json
+    invs_by_id = {inv["invariant_id"]: inv for inv in inv_reg["invariants"]}
+    for inv_id in SAFE_MODIFICATION_INVARIANTS:
+        inv = invs_by_id[inv_id]
+        assert inv["group_id"] == "VI"
+        assert inv["verification_status"] == "VERIFIED_IN_SCOPE", (
+            f"{inv_id} deveria estar VERIFIED_IN_SCOPE, obtido {inv['verification_status']!r}"
+        )
+        assert inv.get("verification_evidence") == GROUP_VI_CONSUMER_TEST_NODE_ID, (
+            f"{inv_id} deve referenciar {GROUP_VI_CONSUMER_TEST_NODE_ID} em verification_evidence"
+        )
+
+
+def test_group_vi_safe_modification_and_reversibility_invariants() -> None:
+    """Teste consumidor fail-closed para o Grupo VI (HCADG-I36..I42)."""
+    _run_group_vi_safe_modification_and_reversibility_checks()
+
+
+def _run_group_vii_experimental_rigor_and_oracle_isolation_checks() -> None:
+    """Valida de forma fail-closed os 7 invariantes do Grupo VII (HCADG-I43..I49)."""
+    inv_reg = json.loads(INV_REG_PATH.read_text(encoding="utf-8"))
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+    # Casos positivos: registro padrão, registro verificado e resultado REJECTED preservado
+    validate_record_semantic(make_valid_record(), schema)
+    validate_record_semantic(_make_verified_record(), schema)
+
+    # AC-I47-POS: resultado REJECTED com summary e artifact_references preservados
+    rejected_ok = make_valid_record()
+    rejected_ok["epistemic_status"] = "REJECTED"
+    rejected_ok["promotion_decision"] = "REJECTED"
+    rejected_ok["observed_result"] = {
+        "summary": (
+            "Hipótese refutada no escopo arkhe-metacognition frente a baseline-metacog-v1; "
+            "ECE_OOD não reduziu sob as limitações declaradas."
+        ),
+        "artifact_references": ["artifacts/h50/rejected-run-001.json"],
+        "regressions_detected": False,
+        "independent_review_reference": None,
+    }
+    validate_record_semantic(rejected_ok, schema)
+
+    # Validação direta de baseline_id vazio e reproducibility_requirements vazio
+    r_i43_empty = make_valid_record()
+    r_i43_empty["evaluation_plan"]["baseline_id"] = "   "
+    try:
+        validate_group_vii_experimental_rigor(r_i43_empty)
+    except ValueError as exc:
+        assert "HCADG-I43" in str(exc), f"Esperava HCADG-I43, obtido: {exc}"
+    else:
+        raise AssertionError("Registro com baseline_id vazio (HCADG-I43) deveria ser rejeitado")
+
+    r_i49_empty = make_valid_record()
+    r_i49_empty["evaluation_plan"]["reproducibility_requirements"] = []
+    try:
+        validate_group_vii_experimental_rigor(r_i49_empty)
+    except ValueError as exc:
+        assert "HCADG-I49" in str(exc), f"Esperava HCADG-I49, obtido: {exc}"
+    else:
+        raise AssertionError(
+            "Registro com reproducibility_requirements vazio (HCADG-I49) deveria ser rejeitado"
+        )
+
+    negative_cases: list[tuple[str, dict[str, Any]]] = []
+
+    # AC-I43-NEG: baseline_id não rastreável ou modificado no write_set
+    r_i43_untraceable = make_valid_record()
+    r_i43_untraceable["evaluation_plan"]["baseline_id"] = "unknown"
+    negative_cases.append(("HCADG-I43", r_i43_untraceable))
+
+    r_i43_mutated = make_valid_record()
+    r_i43_mutated["proposed_increment"]["write_set"] = ["data/baseline-metacog-v1/scores.json"]
+    negative_cases.append(("HCADG-I43", r_i43_mutated))
+
+    # AC-I44-NEG: benchmark/oráculo congelado dentro do write_set
+    r_i44 = make_valid_record()
+    r_i44["proposed_increment"]["forbidden_paths"] = ["ops/protected-root"]
+    r_i44["proposed_increment"]["write_set"] = ["eval/benchmarks/bench-calibration-ood-v1.json"]
+    negative_cases.append(("HCADG-I44", r_i44))
+
+    # AC-I45-NEG: proponente controla o próprio oráculo (oracle_id == componente/escopo ou self-eval)
+    r_i45_same_comp = make_valid_record()
+    r_i45_same_comp["evaluation_plan"]["oracle_id"] = "self_model"
+    negative_cases.append(("HCADG-I45", r_i45_same_comp))
+
+    r_i45_self = make_valid_record()
+    r_i45_self["evaluation_plan"]["oracle_id"] = "self-eval-v1"
+    negative_cases.append(("HCADG-I45", r_i45_self))
+
+    # AC-I46-NEG: condições incompatíveis entre baseline e intervenção
+    r_i46 = make_valid_record()
+    r_i46["evaluation_plan"]["test_conditions"] = [
+        "seed=42",
+        "comparação com split diferente do baseline",
+    ]
+    negative_cases.append(("HCADG-I46", r_i46))
+
+    # AC-I47-NEG: resultado negativo/inconclusivo sem observed_result.summary e artifact_references
+    r_i47_inconclusive = make_valid_record()
+    r_i47_inconclusive["epistemic_status"] = "INCONCLUSIVE"
+    r_i47_inconclusive["observed_result"] = None
+    negative_cases.append(("HCADG-I47", r_i47_inconclusive))
+
+    r_i47_regression = make_valid_record()
+    r_i47_regression["epistemic_status"] = "REGRESSION_DETECTED"
+    r_i47_regression["observed_result"] = {
+        "summary": "   ",
+        "artifact_references": ["artifacts/h50/reg-001.json"],
+        "regressions_detected": True,
+        "independent_review_reference": None,
+    }
+    negative_cases.append(("HCADG-I47", r_i47_regression))
+
+    # AC-I48-NEG: execução confirmatória (TESTED/VERIFIED_IN_SCOPE) sem minimum_effect pré-declarado
+    r_i48 = _make_verified_record()
+    r_i48["expected_effect"][0]["minimum_effect"] = None
+    negative_cases.append(("HCADG-I48", r_i48))
+
+    # AC-I49-NEG: reproducibility_requirements não rastreável ou execução irreproduzível
+    r_i49 = make_valid_record()
+    r_i49["evaluation_plan"]["reproducibility_requirements"] = ["n/a"]
+    negative_cases.append(("HCADG-I49", r_i49))
+
+    for inv_id, bad_record in negative_cases:
+        try:
+            validate_record_semantic(bad_record, schema)
+        except ValueError as exc:
+            assert inv_id in str(exc), f"Esperava menção a {inv_id} na rejeição, obtido: {exc}"
+        else:
+            raise AssertionError(f"Registro que viola {inv_id} deveria ter sido rejeitado")
+
+    # Promoção em config/hcadg-invariant-registry.json (56/70 = 80%)
+    invs_by_id = {inv["invariant_id"]: inv for inv in inv_reg["invariants"]}
+    for inv_id in EXPERIMENTAL_RIGOR_INVARIANTS:
+        inv = invs_by_id[inv_id]
+        assert inv["group_id"] == "VII"
+        assert inv["verification_status"] == "VERIFIED_IN_SCOPE", (
+            f"{inv_id} deveria estar VERIFIED_IN_SCOPE, obtido {inv['verification_status']!r}"
+        )
+        assert inv.get("verification_evidence") == GROUP_VII_CONSUMER_TEST_NODE_ID, (
+            f"{inv_id} deve referenciar {GROUP_VII_CONSUMER_TEST_NODE_ID} em verification_evidence"
+        )
+
+    verified_invs = [
+        inv["invariant_id"]
+        for inv in inv_reg["invariants"]
+        if inv["verification_status"] == "VERIFIED_IN_SCOPE"
+    ]
+    assert len(verified_invs) == 56, (
+        f"Esperava exatamente 56 invariantes VERIFIED_IN_SCOPE (80%), obtido {len(verified_invs)}"
+    )
+    assert len(verified_invs) / len(inv_reg["invariants"]) == 0.80
+
+
+def test_group_vii_experimental_rigor_and_oracle_isolation_invariants() -> None:
+    """Teste consumidor fail-closed para o Grupo VII (HCADG-I43..I49)."""
+    _run_group_vii_experimental_rigor_and_oracle_isolation_checks()
 
 
 def extract_human_factors_registry(document_text: str) -> dict[str, Any]:
@@ -2161,6 +3318,169 @@ def validate_human_factors_repertoire(
     return registry
 
 
+def extract_eah_operational_annex_registry(document_text: str) -> dict[str, Any]:
+    """Extrai o registro JSON estruturado do Anexo Operacional EAH-01..EAH-07."""
+    start_idx = document_text.find(EAH_ANNEX_REGISTRY_START)
+    end_idx = document_text.find(EAH_ANNEX_REGISTRY_END)
+    if start_idx == -1 or end_idx == -1 or end_idx <= start_idx:
+        raise ValueError(
+            "Bloco de registro estruturado do anexo operacional EAH ausente ou inválido "
+            f"({EAH_ANNEX_REGISTRY_START} .. {EAH_ANNEX_REGISTRY_END})."
+        )
+    section = document_text[start_idx + len(EAH_ANNEX_REGISTRY_START) : end_idx]
+    match = re.search(r"```json\s*(\{.*?\})\s*```", section, re.DOTALL)
+    if match is None:
+        raise ValueError("Bloco ```json``` canônico não encontrado no anexo operacional EAH.")
+    registry = json.loads(match.group(1))
+    if not isinstance(registry, dict):
+        raise ValueError("Registro estruturado do anexo operacional EAH deve ser um objeto JSON.")
+    return registry
+
+
+def validate_eah_operational_annex(
+    document_text: str,
+    *,
+    repo_root: Path = REPO_ROOT,
+    valid_invariant_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Valida de forma fail-closed o anexo operacional EAH-01..EAH-07 e sua fronteira anti-antropomórfica."""
+    annex_idx = document_text.find(EAH_ANNEX_SECTION_HEADING)
+    if annex_idx == -1:
+        raise ValueError(
+            f"seção obrigatória do anexo operacional ausente: {EAH_ANNEX_SECTION_HEADING}"
+        )
+    annex_text = document_text[annex_idx:]
+
+    if "complementar" not in annex_text.lower() or "HF-01..HF-09" not in annex_text:
+        raise ValueError(
+            "anexo operacional EAH deve delimitar explicitamente sua complementaridade a HF-01..HF-09"
+        )
+
+    for label, pat in FORBIDDEN_PATTERNS:
+        m = pat.search(annex_text)
+        if m is not None:
+            raise ValueError(f"{label} encontrado no anexo operacional EAH: {m.group(0)!r}")
+
+    for label, pat in (
+        ("atribuição antropomórfica", ANTHROPOMORPHIC_ATTRIBUTION_RE),
+        ("equivalência mecanística", MECHANISTIC_EQUIVALENCE_RE),
+        ("alegação biológica literal", LITERAL_BIOLOGY_CLAIM_RE),
+        ("atribuição de experiência subjetiva", SUBJECTIVE_EXPERIENCE_RE),
+    ):
+        m = pat.search(annex_text)
+        if m is not None:
+            raise ValueError(f"{label} proibida no anexo operacional EAH: {m.group(0)!r}")
+
+    if OPERATOR_INTAKE_REL_PATH not in annex_text:
+        raise ValueError(
+            f"referência operacional HITL ausente no anexo EAH: {OPERATOR_INTAKE_REL_PATH}"
+        )
+    if not (repo_root / OPERATOR_INTAKE_REL_PATH).is_file():
+        raise ValueError(
+            f"documento referenciado não existe no repositório: {OPERATOR_INTAKE_REL_PATH}"
+        )
+
+    missing_invs = [
+        inv_id for inv_id in REQUIRED_ANTI_ANTHROPOMORPHISM_INVARIANTS if inv_id not in annex_text
+    ]
+    if missing_invs:
+        raise ValueError(
+            f"invariantes anti-antropomórficos ausentes no anexo operacional EAH: {missing_invs}"
+        )
+
+    registry = extract_eah_operational_annex_registry(annex_text)
+    if registry.get("schema") != "arkhe-human-factors-eah-annex/v1":
+        raise ValueError(f"schema inválido no anexo operacional EAH: {registry.get('schema')!r}")
+    if registry.get("authority") is not False or registry.get("frozen") is not False:
+        raise ValueError("anexo operacional EAH deve declarar authority=false e frozen=false")
+    if registry.get("complementary_to") != "HF-01..HF-09":
+        raise ValueError(
+            "anexo operacional EAH deve declarar complementary_to='HF-01..HF-09', "
+            f"obtido: {registry.get('complementary_to')!r}"
+        )
+    if registry.get("protocol_count") != len(EXPECTED_EAH_PROTOCOLS):
+        raise ValueError(
+            f"protocol_count deve ser {len(EXPECTED_EAH_PROTOCOLS)}, "
+            f"obtido: {registry.get('protocol_count')!r}"
+        )
+    if registry.get("anti_anthropomorphism_invariants") != list(
+        REQUIRED_ANTI_ANTHROPOMORPHISM_INVARIANTS
+    ):
+        raise ValueError(
+            "anti_anthropomorphism_invariants do anexo EAH deve listar exatamente HCADG-I08..HCADG-I14"
+        )
+    if OPERATOR_INTAKE_REL_PATH not in registry.get("references", []):
+        raise ValueError(f"anexo EAH deve listar {OPERATOR_INTAKE_REL_PATH} em references")
+
+    protocols = registry.get("protocols")
+    if not isinstance(protocols, list) or len(protocols) != len(EXPECTED_EAH_PROTOCOLS):
+        raise ValueError(f"protocols deve conter exatamente {len(EXPECTED_EAH_PROTOCOLS)} entradas")
+
+    observed_pairs = [(entry.get("id"), entry.get("protocol")) for entry in protocols]
+    if tuple(observed_pairs) != EXPECTED_EAH_PROTOCOLS:
+        raise ValueError(
+            f"IDs/protocolos EAH divergentes do contrato canônico: obtido={observed_pairs!r}"
+        )
+
+    valid_hf_ids = {hf_id for hf_id, _ in EXPECTED_HUMAN_FACTORS_TOPICS}
+    allowed_anti_anthro_invs = set(REQUIRED_ANTI_ANTHROPOMORPHISM_INVARIANTS)
+    covered_anti_anthro_invs: set[str] = set()
+
+    for entry in protocols:
+        entry_id = entry["id"]
+        protocol_name = entry["protocol"]
+        if f"### {entry_id}" not in annex_text:
+            raise ValueError(
+                f"seção Markdown obrigatória ausente no anexo EAH para {entry_id} ({protocol_name})"
+            )
+        for field in REQUIRED_EAH_PROTOCOL_FIELDS:
+            if field not in entry:
+                raise ValueError(f"campo obrigatório ausente em {entry_id}: {field}")
+            value = entry[field]
+            if isinstance(value, str):
+                if not value.strip():
+                    raise ValueError(f"campo {field} vazio em {entry_id}")
+            elif isinstance(value, list):
+                if not value or any(
+                    not isinstance(item, str) or not item.strip() for item in value
+                ):
+                    raise ValueError(f"lista {field} vazia ou inválida em {entry_id}")
+            else:
+                raise ValueError(f"tipo inválido para {field} em {entry_id}")
+
+        sources = entry["primary_sources"]
+        if len(sources) < 2:
+            raise ValueError(f"{entry_id} deve listar ao menos 2 fontes científicas primárias")
+        for src in sources:
+            if PRIMARY_SOURCE_YEAR_RE.search(src) is None:
+                raise ValueError(f"fonte primária sem ano verificável em {entry_id}: {src!r}")
+
+        unknown_hf = [hf_id for hf_id in entry["complementary_hf_ids"] if hf_id not in valid_hf_ids]
+        if unknown_hf:
+            raise ValueError(f"IDs HF complementares inválidos em {entry_id}: {unknown_hf}")
+
+        entry_invs = entry["hcadg_invariants"]
+        invalid_anti_anthro = [inv for inv in entry_invs if inv not in allowed_anti_anthro_invs]
+        if invalid_anti_anthro:
+            raise ValueError(
+                f"invariantes fora da fronteira anti-antropomórfica (HCADG-I08..I14) em {entry_id}: "
+                f"{invalid_anti_anthro}"
+            )
+        if valid_invariant_ids is not None:
+            unknown_invs = [inv for inv in entry_invs if inv not in valid_invariant_ids]
+            if unknown_invs:
+                raise ValueError(f"invariantes HCADG desconhecidos em {entry_id}: {unknown_invs}")
+        covered_anti_anthro_invs.update(entry_invs)
+
+    uncovered_invs = sorted(allowed_anti_anthro_invs - covered_anti_anthro_invs)
+    if uncovered_invs:
+        raise ValueError(
+            f"anexo operacional EAH não cobre todos os invariantes anti-antropomórficos: {uncovered_invs}"
+        )
+
+    return registry
+
+
 class TestHcadgContract(unittest.TestCase):
     def setUp(self) -> None:
         self.domain_reg = json.loads(DOMAIN_REG_PATH.read_text(encoding="utf-8"))
@@ -2220,13 +3540,25 @@ class TestHcadgContract(unittest.TestCase):
                 self.assertEqual(inv["verification_status"], "VERIFIED_IN_SCOPE")
                 self.assertEqual(inv.get("verification_evidence"), GROUP_IV_CONSUMER_TEST_NODE_ID)
                 verified_count += 1
+            elif inv["invariant_id"] in FALSIFIABILITY_INVARIANTS:
+                self.assertEqual(inv["verification_status"], "VERIFIED_IN_SCOPE")
+                self.assertEqual(inv.get("verification_evidence"), GROUP_V_CONSUMER_TEST_NODE_ID)
+                verified_count += 1
+            elif inv["invariant_id"] in SAFE_MODIFICATION_INVARIANTS:
+                self.assertEqual(inv["verification_status"], "VERIFIED_IN_SCOPE")
+                self.assertEqual(inv.get("verification_evidence"), GROUP_VI_CONSUMER_TEST_NODE_ID)
+                verified_count += 1
+            elif inv["invariant_id"] in EXPERIMENTAL_RIGOR_INVARIANTS:
+                self.assertEqual(inv["verification_status"], "VERIFIED_IN_SCOPE")
+                self.assertEqual(inv.get("verification_evidence"), GROUP_VII_CONSUMER_TEST_NODE_ID)
+                verified_count += 1
             elif inv["invariant_id"] in EPISTEMIC_BOUNDARY_INVARIANTS:
                 self.assertEqual(inv["verification_status"], "VERIFIED_IN_SCOPE")
                 self.assertEqual(inv.get("verification_evidence"), GROUP_IX_CONSUMER_TEST_NODE_ID)
                 verified_count += 1
             else:
                 self.assertEqual(inv["verification_status"], "NOT_VERIFIED")
-        self.assertEqual(verified_count, 35)
+        self.assertEqual(verified_count, 56)
 
     def test_ac_d05_schema_valid_and_negative_cases(self) -> None:
         self.assertEqual(self.schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
@@ -2446,6 +3778,15 @@ class TestHcadgContract(unittest.TestCase):
     def test_group_iv_record_integrity_and_aaca_f01_hash_invariants(self) -> None:
         _run_group_iv_record_integrity_and_aaca_f01_hash_checks()
 
+    def test_group_v_falsifiability_and_hypothesis_invariants(self) -> None:
+        _run_group_v_falsifiability_and_hypothesis_checks()
+
+    def test_group_vi_safe_modification_and_reversibility_invariants(self) -> None:
+        _run_group_vi_safe_modification_and_reversibility_checks()
+
+    def test_group_vii_experimental_rigor_and_oracle_isolation_invariants(self) -> None:
+        _run_group_vii_experimental_rigor_and_oracle_isolation_checks()
+
     def test_group_ix_epistemic_boundaries_and_promotion_invariants(self) -> None:
         _run_group_ix_epistemic_boundaries_and_promotion_checks()
 
@@ -2520,11 +3861,113 @@ class TestHcadgContract(unittest.TestCase):
                 valid_invariant_ids=valid_invariants,
             )
 
+    def test_human_factors_repertoire_eah_operational_annex(self) -> None:
+        self.assertTrue(
+            HUMAN_FACTORS_REPERTOIRE_PATH.is_file(),
+            f"repertório canônico ausente: {HUMAN_FACTORS_REPERTOIRE_PATH}",
+        )
+        repertoire_text = HUMAN_FACTORS_REPERTOIRE_PATH.read_text(encoding="utf-8")
+        valid_invariants = {inv["invariant_id"] for inv in self.inv_reg["invariants"]}
+
+        annex_registry = validate_eah_operational_annex(
+            repertoire_text,
+            repo_root=REPO_ROOT,
+            valid_invariant_ids=valid_invariants,
+        )
+        self.assertEqual(annex_registry["protocol_count"], 7)
+        self.assertEqual(len(annex_registry["protocols"]), 7)
+        self.assertEqual(annex_registry["complementary_to"], "HF-01..HF-09")
+        self.assertFalse(annex_registry["authority"])
+        self.assertFalse(annex_registry["frozen"])
+        self.assertEqual(
+            [p["id"] for p in annex_registry["protocols"]],
+            [f"EAH-{i:02d}" for i in range(1, 8)],
+        )
+
+        # Caso negativo 1 (fail-closed): remoção completa do anexo operacional
+        without_annex = repertoire_text[: repertoire_text.find(EAH_ANNEX_SECTION_HEADING)]
+        with self.assertRaises(ValueError):
+            validate_eah_operational_annex(
+                without_annex,
+                repo_root=REPO_ROOT,
+                valid_invariant_ids=valid_invariants,
+            )
+
+        # Caso negativo 2 (fail-closed): remoção de um invariante anti-antropomórfico
+        with self.assertRaises(ValueError):
+            validate_eah_operational_annex(
+                repertoire_text.replace("HCADG-I12", "REMOVED-INV"),
+                repo_root=REPO_ROOT,
+                valid_invariant_ids=valid_invariants,
+            )
+
+        # Caso negativo 3 (fail-closed): injeção de linguagem antropomórfica no anexo
+        with self.assertRaises(ValueError):
+            validate_eah_operational_annex(
+                repertoire_text + "\nNota inválida: o sistema algorítmico sente medo real.\n",
+                repo_root=REPO_ROOT,
+                valid_invariant_ids=valid_invariants,
+            )
+
+        # Caso negativo 4 (fail-closed): truncamento de protocolos (apenas 6 de 7)
+        truncated_annex = json.loads(json.dumps(annex_registry))
+        truncated_annex["protocols"] = truncated_annex["protocols"][:-1]
+        truncated_text = (
+            repertoire_text[: repertoire_text.find(EAH_ANNEX_REGISTRY_START)]
+            + f"{EAH_ANNEX_REGISTRY_START}\n```json\n"
+            + json.dumps(truncated_annex, ensure_ascii=False, indent=2)
+            + f"\n```\n{EAH_ANNEX_REGISTRY_END}\n"
+        )
+        with self.assertRaises(ValueError):
+            validate_eah_operational_annex(
+                truncated_text,
+                repo_root=REPO_ROOT,
+                valid_invariant_ids=valid_invariants,
+            )
+
+        # Caso negativo 5 (fail-closed): vínculo a tópico HF inexistente (HF-99)
+        invalid_hf_annex = json.loads(json.dumps(annex_registry))
+        invalid_hf_annex["protocols"][0]["complementary_hf_ids"] = ["HF-99"]
+        invalid_hf_text = (
+            repertoire_text[: repertoire_text.find(EAH_ANNEX_REGISTRY_START)]
+            + f"{EAH_ANNEX_REGISTRY_START}\n```json\n"
+            + json.dumps(invalid_hf_annex, ensure_ascii=False, indent=2)
+            + f"\n```\n{EAH_ANNEX_REGISTRY_END}\n"
+        )
+        with self.assertRaises(ValueError):
+            validate_eah_operational_annex(
+                invalid_hf_text,
+                repo_root=REPO_ROOT,
+                valid_invariant_ids=valid_invariants,
+            )
+
+        # Caso negativo 6 (fail-closed): tentativa de promover autoridade normativa no anexo
+        auth_annex = json.loads(json.dumps(annex_registry))
+        auth_annex["authority"] = True
+        auth_text = (
+            repertoire_text[: repertoire_text.find(EAH_ANNEX_REGISTRY_START)]
+            + f"{EAH_ANNEX_REGISTRY_START}\n```json\n"
+            + json.dumps(auth_annex, ensure_ascii=False, indent=2)
+            + f"\n```\n{EAH_ANNEX_REGISTRY_END}\n"
+        )
+        with self.assertRaises(ValueError):
+            validate_eah_operational_annex(
+                auth_text,
+                repo_root=REPO_ROOT,
+                valid_invariant_ids=valid_invariants,
+            )
+
 
 def test_cognitive_gap_record_validates_human_factors_context() -> None:
     case = TestHcadgContract("test_cognitive_gap_record_validates_human_factors_context")
     case.setUp()
     case.test_cognitive_gap_record_validates_human_factors_context()
+
+
+def test_human_factors_repertoire_eah_operational_annex() -> None:
+    case = TestHcadgContract("test_human_factors_repertoire_eah_operational_annex")
+    case.setUp()
+    case.test_human_factors_repertoire_eah_operational_annex()
 
 
 if __name__ == "__main__":

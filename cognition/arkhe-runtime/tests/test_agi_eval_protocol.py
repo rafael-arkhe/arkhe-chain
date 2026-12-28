@@ -3245,6 +3245,157 @@ def test_build_execution_receipt_from_junit_xml_fails_closed_on_failed_or_skippe
     assert exc_c2.value.reason == "invalid_receipt_promotable_item"
 
 
+def test_build_execution_receipt_from_junit_xml_hardened_fail_closed_breaches(
+    tmp_path: Path,
+) -> None:
+    """Consumidor fail-first (Guardrail #1): fecha as 4 brechas fail-open no parser JUnit XML.
+
+    Se qualquer uma das 4 validações em `_parse_junit_xml_passing_testcases()` for removida,
+    `build_execution_receipt_from_junit_xml()` emitirá um `ExecutionEvidenceReceipt` indevido
+    e este teste falhará imediatamente.
+    """
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        build_execution_receipt_from_junit_xml,
+        derive_required_test_ids_by_item,
+    )
+
+    required = derive_required_test_ids_by_item()
+    e1_ids = required["E1"]
+    assert len(e1_ids) >= 2
+
+    valid_cases_xml = "".join(
+        f'<testcase classname="{tid.split("::", 1)[0].removesuffix(".py").replace("/", ".")}" '
+        f'name="{tid.split("::", 1)[1]}" time="0.010" />'
+        for tid in e1_ids
+    )
+    n_cases = len(e1_ids)
+
+    # Brecha 1: atributos failures/errors/skipped/disabled > 0 na raiz <testsuites> (com <testsuite> limpo).
+    for attr in ("failures", "errors", "skipped", "disabled"):
+        root_attr_xml = tmp_path / f"root_{attr}.xml"
+        root_attr_xml.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            f'<testsuites name="pytest tests" {attr}="1">'
+            f'<testsuite name="pytest" errors="0" failures="0" skipped="0" disabled="0" tests="{n_cases}">'
+            f"{valid_cases_xml}"
+            "</testsuite></testsuites>",
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_root_attr:
+            build_execution_receipt_from_junit_xml(
+                root_attr_xml,
+                item_ids=("E1",),
+                git_commit="abc1234",
+                suite_name="dim-e",
+                command=f"pytest --junitxml=root_{attr}.xml",
+            )
+        assert exc_root_attr.value.reason == "junit_xml_contains_failures_or_skipped"
+
+    # Brecha 2: <testsuite disabled="2"> com testcases aparentemente limpos.
+    disabled_suite_xml = tmp_path / "suite_disabled.xml"
+    disabled_suite_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuites name="pytest tests">'
+        f'<testsuite name="pytest" errors="0" failures="0" skipped="0" disabled="2" tests="{n_cases}">'
+        f"{valid_cases_xml}"
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_disabled:
+        build_execution_receipt_from_junit_xml(
+            disabled_suite_xml,
+            item_ids=("E1",),
+            git_commit="abc1234",
+            suite_name="dim-e",
+            command="pytest --junitxml=suite_disabled.xml",
+        )
+    assert exc_disabled.value.reason == "junit_xml_contains_failures_or_skipped"
+
+    # Brecha 3a: truncamento em <testsuite> folha (tests="100" com apenas n_cases <testcase>).
+    truncated_suite_xml = tmp_path / "truncated_suite.xml"
+    truncated_suite_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuites name="pytest tests">'
+        '<testsuite name="pytest" errors="0" failures="0" skipped="0" tests="100">'
+        f"{valid_cases_xml}"
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_truncated_suite:
+        build_execution_receipt_from_junit_xml(
+            truncated_suite_xml,
+            item_ids=("E1",),
+            git_commit="abc1234",
+            suite_name="dim-e",
+            command="pytest --junitxml=truncated_suite.xml",
+        )
+    assert exc_truncated_suite.value.reason == "invalid_junit_xml"
+
+    # Brecha 3b: divergência em <testsuites tests="100"> com apenas n_cases <testcase>.
+    truncated_root_xml = tmp_path / "truncated_root.xml"
+    truncated_root_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuites name="pytest tests" tests="100">'
+        f'<testsuite name="pytest" errors="0" failures="0" skipped="0" tests="{n_cases}">'
+        f"{valid_cases_xml}"
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_truncated_root:
+        build_execution_receipt_from_junit_xml(
+            truncated_root_xml,
+            item_ids=("E1",),
+            git_commit="abc1234",
+            suite_name="dim-e",
+            command="pytest --junitxml=truncated_root.xml",
+        )
+    assert exc_truncated_root.value.reason == "invalid_junit_xml"
+
+    # Brecha 4: <error>, <failure> e <skipped> fora de <testcase> (ex.: filho direto de <testsuite>).
+    for tag in ("error", "failure", "skipped"):
+        suite_level_tag_xml = tmp_path / f"suite_level_{tag}.xml"
+        suite_level_tag_xml.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<testsuites name="pytest tests">'
+            f'<testsuite name="pytest" errors="0" failures="0" skipped="0" tests="{n_cases}">'
+            f'<{tag} message="collection failed" />'
+            f"{valid_cases_xml}"
+            "</testsuite></testsuites>",
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_suite_tag:
+            build_execution_receipt_from_junit_xml(
+                suite_level_tag_xml,
+                item_ids=("E1",),
+                git_commit="abc1234",
+                suite_name="dim-e",
+                command=f"pytest --junitxml=suite_level_{tag}.xml",
+            )
+        assert exc_suite_tag.value.reason == "junit_xml_contains_failures_or_skipped"
+
+    # Controle positivo: <testsuites tests="N"> com <testsuite> aninhado e folha consistente passa.
+    nested_valid_xml = tmp_path / "nested_valid.xml"
+    nested_valid_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        f'<testsuites name="pytest tests" tests="{n_cases}" failures="0" errors="0" skipped="0" disabled="0">'
+        f'<testsuite name="outer" tests="{n_cases}" failures="0" errors="0" skipped="0" disabled="0">'
+        f'<testsuite name="inner" tests="{n_cases}" failures="0" errors="0" skipped="0" disabled="0">'
+        f"{valid_cases_xml}"
+        "</testsuite></testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    receipt = build_execution_receipt_from_junit_xml(
+        nested_valid_xml,
+        item_ids=("E1",),
+        git_commit="abc1234",
+        suite_name="dim-e",
+        command="pytest --junitxml=nested_valid.xml",
+    )
+    assert receipt.passed_tests == tuple(sorted(e1_ids))
+    assert receipt.failed_tests == ()
+
+
 def test_emit_patchwork_manifest_from_junit_xml_roundtrip_and_gate(tmp_path: Path) -> None:
     """Consumidor E2E: gera PatchworkEvidenceManifest F0.1 via API e CLI `--emit-manifest`, faz round-trip e valida no gate."""
     from arkhe_runtime.eval_receipt import canonical_json_bytes
@@ -4631,6 +4782,31 @@ def test_patchwork_aaca_bundle_deserializer_rejects_coerced_primitives_f02() -> 
         with pytest.raises(PatchworkAuditError) as exc_info:
             _deserialize_aaca_bundle(tampered, item_id="A1")
         assert exc_info.value.reason == "invalid_aaca_evidence_bundle"
+
+
+def test_strict_json_loaders_reject_ieee754_float_overflow_f01(tmp_path: Path) -> None:
+    """Consumidor F0.1 fail-closed: rejeita overflow IEEE-754 (1e309/-1e309) em patchwork_audit e agi_eval_protocol."""
+    from arkhe_runtime.agi_eval_protocol import (
+        OOD_PREREG_INVALID_FILE_REASON,
+        OodPreregistrationError,
+        _loads_ood_prereg_json_strict,
+    )
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        _load_strict_patchwork_json,
+    )
+
+    dummy_path = tmp_path / "prereg_overflow.json"
+    for payload in ('{"x": 1e309}', '{"x": -1e309}'):
+        with pytest.raises(PatchworkAuditError) as exc_pw:
+            _load_strict_patchwork_json(payload, error_reason="invalid_patchwork_json")
+        assert exc_pw.value.reason == "invalid_patchwork_manifest_payload"
+        assert "invalid_jcs_non_finite_number" in str(exc_pw.value)
+
+        with pytest.raises(OodPreregistrationError) as exc_ood:
+            _loads_ood_prereg_json_strict(payload, path=dummy_path)
+        assert exc_ood.value.reason == OOD_PREREG_INVALID_FILE_REASON
+        assert "invalid_jcs_non_finite_number" in str(exc_ood.value)
 
 
 def test_patchwork_audit_local_isfinite_guard_rejects_ieee754_overflow(tmp_path: Path) -> None:

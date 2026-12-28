@@ -296,3 +296,100 @@ test('account_recovery_requests pending query uses partial index account_recover
   );
 });
 
+test('retention and recovery queries use B-tree indexes without SCAN or USE TEMP B-TREE', () => {
+  const connection = db();
+  const cases = [
+    {
+      label: 'auth_login_history retention purge',
+      indexName: 'auth_login_history_logged_in_at',
+      sql: 'DELETE FROM auth_login_history WHERE logged_in_at < ?',
+      params: ['2026-01-01T00:00:00.000Z'],
+    },
+    {
+      label: 'account_actions retention purge',
+      indexName: 'account_actions_expires',
+      sql: 'DELETE FROM account_actions WHERE expires <= ?',
+      params: [Date.now()],
+    },
+    {
+      label: 'account_recovery_grants retention purge',
+      indexName: 'account_recovery_grants_expires',
+      sql: 'DELETE FROM account_recovery_grants WHERE expires <= ?',
+      params: [Date.now()],
+    },
+    {
+      label: 'account_recovery_requests pending lookup',
+      indexName: 'account_recovery_requests_pending',
+      sql: "SELECT id, target_id AS targetId, revision, public_key AS publicKey, status FROM account_recovery_requests WHERE status = 'pending'",
+      params: [],
+    },
+    {
+      label: 'sessions delete by user_id',
+      indexName: 'sessions_user',
+      sql: 'DELETE FROM sessions WHERE user_id = ?',
+      params: ['author-a'],
+    },
+    {
+      label: 'account_recovery_grants invalidate unconsumed grants by target_id',
+      indexName: 'account_recovery_grants_target',
+      sql: 'UPDATE account_recovery_grants SET expires = 0 WHERE target_id = ? AND consumed = 0',
+      params: ['author-a'],
+    },
+    {
+      label: 'enrolled_accounts join approved credential_requests',
+      indexName: 'credential_requests_status_ts',
+      sql: "SELECT a.value,r.approval_statement,r.approval_signature,r.reviewed_at,r.reviewed_by FROM enrolled_accounts a JOIN credential_requests r ON r.id=a.id WHERE r.status='approved'",
+      params: [],
+    },
+    {
+      label: 'credential_requests LGPD retention purge with SARGable timestamp predicate',
+      indexName: 'credential_requests_status_ts',
+      sql: "DELETE FROM credential_requests WHERE status IN ('rejected','approved') AND (EXISTS (SELECT 1 FROM credential_invitations ci WHERE ci.id = credential_requests.invitation_id AND ci.expires_at <= ?) OR (reviewed_at <= ? OR (reviewed_at IS NULL AND created_at <= ?)))",
+      params: [Date.now(), '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'],
+    },
+    {
+      label: 'account_recovery_requests LGPD retention purge with SARGable status predicate',
+      indexName: 'account_recovery_requests_status',
+      sql: "DELETE FROM account_recovery_requests WHERE (status < 'pending' OR status > 'pending') AND (NOT EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id) OR EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id AND g.expires <= ?))",
+      params: [Date.now()],
+    },
+  ];
+
+  for (const { label, indexName, sql, params } of cases) {
+    const plan = connection
+      .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+      .all(...params)
+      .map(row => row.detail)
+      .join('\n');
+    assert.equal(
+      /\bSCAN\b/.test(plan),
+      false,
+      `expected ${label} to avoid table SCAN, got:\n${plan}`,
+    );
+    assert.equal(
+      plan.includes('USE TEMP B-TREE'),
+      false,
+      `expected ${label} to avoid USE TEMP B-TREE, got:\n${plan}`,
+    );
+    assert.ok(
+      plan.includes(indexName),
+      `expected ${label} to use index ${indexName}, got:\n${plan}`,
+    );
+  }
+
+  const retentionSource = readFileSync(fileURLToPath(new URL('../lib/lgpd-retention.mjs', import.meta.url)), 'utf8');
+  assert.equal(
+    retentionSource.includes('COALESCE(reviewed_at, created_at)'),
+    false,
+    'lgpd-retention.mjs must not wrap reviewed_at/created_at in non-SARGable COALESCE',
+  );
+  assert.ok(
+    retentionSource.includes('(reviewed_at <= ? OR (reviewed_at IS NULL AND created_at <= ?))'),
+    'lgpd-retention.mjs must use SARGable timestamp predicate for credential_requests_status_ts',
+  );
+  assert.ok(
+    retentionSource.includes("(status < 'pending' OR status > 'pending')"),
+    'lgpd-retention.mjs must use SARGable status predicate for account_recovery_requests_status',
+  );
+});
+

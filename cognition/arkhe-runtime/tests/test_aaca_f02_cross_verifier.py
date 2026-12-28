@@ -28,6 +28,7 @@ from arkhe_runtime.aaca_f02_verifier import (
     NORMATIVE_TC_IDS,
     PREREGISTERED_A3_MUTANT_IDS,
     A3MutationRunner,
+    CanonicalizationResult,
     CrashInjectionHarnessProtocol,
     CrashPoint,
     CrossVerificationReport,
@@ -219,6 +220,43 @@ def test_f02_canonicalization_b22_b27_parity_between_python_and_rust() -> None:
         assert r_a == r_b, (
             f"Divergência B22/B27 Python <-> Rust para entrada {raw!r}: {r_a} != {r_b}"
         )
+
+
+def test_f02_tri_verifier_parity_on_boundary_floats_1e16_to_1e20() -> None:
+    """Teste consumidor obrigatório (B22 P8/P13): exige paridade fail-closed byte-a-byte
+    entre os 3 verificadores F0.2 (`PythonReferenceF02Verifier`, `RustIndependentF02Verifier`
+    e `IsolatedCleanRoomF02Verifier`) em literais IEEE-754 `binary64` finitos na fronteira
+    `[1e16, 1e20]` e `1e21`, sem exceção não tratada.
+    """
+    py_v = PythonReferenceF02Verifier()
+    rust_v = RustIndependentF02Verifier(_require_rust_f02_cli_binary())
+    cleanroom_v = IsolatedCleanRoomF02Verifier()
+    verifiers: tuple[F02VerifierProtocol, ...] = (py_v, rust_v, cleanroom_v)
+
+    for raw in (b'{"v": 1e16}', b'{"v": 1e20}', b'{"v": -1e16}'):
+        results = [v.canonicalize_json_bytes(raw) for v in verifiers]
+        for res in results:
+            assert isinstance(res, CanonicalizationResult)
+            assert res == CanonicalizationResult(
+                ok=False,
+                canonical_jcs_utf8=None,
+                sha256_hex=None,
+                rejection_code="ERR_B22_P13_NON_IDEMPOTENT",
+            ), f"Esperada rejeição fail-closed P13 para {raw!r}, obtido {res!r}"
+        assert results[0] == results[1] == results[2], (
+            f"Divergência entre os 3 verificadores para {raw!r}: {results!r}"
+        )
+
+    res_1e21 = [v.canonicalize_json_bytes(b'{"v": 1e21}') for v in verifiers]
+    for res in res_1e21:
+        assert isinstance(res, CanonicalizationResult)
+        assert res.ok is True
+        assert res.canonical_jcs_utf8 == '{"v":1e+21}'
+        assert res.sha256_hex is not None
+        assert res.rejection_code is None
+    assert res_1e21[0] == res_1e21[1] == res_1e21[2], (
+        f"Divergência entre os 3 verificadores para 1e21: {res_1e21!r}"
+    )
 
 
 def test_f02_merkle_rfc9162_vectors_1_to_9_and_consistency() -> None:
