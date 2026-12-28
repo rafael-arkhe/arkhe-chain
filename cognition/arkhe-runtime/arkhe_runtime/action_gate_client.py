@@ -2489,9 +2489,15 @@ class ActionGateClient:
             return True
         if self.model_id in self.advisory_only_models:
             return True
-        active_registry = model_registry if model_registry is not None else self.model_registry
-        if active_registry is not None:
-            checker = getattr(active_registry, "is_open_weight_advisory_only", None)
+        registries = (
+            (self.model_registry,)
+            if model_registry is None or model_registry is self.model_registry
+            else (self.model_registry, model_registry)
+        )
+        for registry in registries:
+            if registry is None:
+                continue
+            checker = getattr(registry, "is_open_weight_advisory_only", None)
             if callable(checker):
                 try:
                     if bool(checker(self.model_id)):
@@ -4532,6 +4538,7 @@ class ActionGateClient:
 
         Rejeita imediatamente qualquer decisão de estado sem `StateCandidateAct` válido
         ou com digest divergente, sem invocar o executor ou emitir `receipt_hash`.
+        Propaga `ActionType.STATE_TRANSITION` e os parâmetros de contenção OW-G2.
         """
         if not isinstance(candidate_act, StateCandidateAct):
             return ActionGateReceipt(
@@ -5440,6 +5447,10 @@ class EvmActionGateAdapter:
         parent_receipt_hash: str | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold | None = None,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
+        capability_flags: int | None = None,
     ) -> ActionGateExecutionResult:
         """Encaminha um `StateCandidateAct` ao `ActionGateClient` e registra metadados no `WormGraph` L3."""
         receipt = self.client.execute_state_candidate_act(
@@ -5449,6 +5460,10 @@ class EvmActionGateAdapter:
             parent_receipt_hash=parent_receipt_hash,
             aaca_competence_receipt=aaca_competence_receipt,
             containment_level=containment_level,
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
+            capability_flags=capability_flags,
         )
         self.history.append(receipt)
         if receipt.approved and self.episodic_memory is not None and candidate_act is not None:
