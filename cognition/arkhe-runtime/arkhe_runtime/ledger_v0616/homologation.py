@@ -2205,15 +2205,28 @@ def _evaluate_g8_manifest_verification(
 def _evaluate_g11_adversarial_report(
     effective_state: ChecklistItemState,
     adversarial_report: AdversarialCoverageReport,
+    *,
+    expected_commit_sha: str | None = None,
 ) -> tuple[ChecklistItemState, list[str], list[str]]:
     """Aplica regras contratuais fail-closed do catálogo ``T-001..T-115`` sobre ``G11``.
 
     ``G11`` só pode manter ``TESTED_PASS`` quando ``tested_pass_count == 115`` e
     ``failed_ids == ()`` (sem casos bloqueados ou pendentes em ``NOT_STARTED``).
+    Quando ``expected_commit_sha`` é informado, exige ``adversarial_report.commit_sha == expected_commit_sha``;
+    caso ausente ou divergente, rebaixa ``G11`` para ``BLOCKED`` (preservando ``TESTED_FAIL``)
+    com ``G11_ADVERSARIAL_COMMIT_SHA_MISSING`` ou ``G11_ADVERSARIAL_COMMIT_SHA_MISMATCH``.
     """
     reasons: list[str] = []
     details: list[str] = []
     state = effective_state
+
+    commit_missing = expected_commit_sha is not None and adversarial_report.commit_sha is None
+    commit_mismatch = (
+        expected_commit_sha is not None
+        and adversarial_report.commit_sha is not None
+        and adversarial_report.commit_sha != expected_commit_sha
+    )
+    commit_blocked = commit_missing or commit_mismatch
 
     if adversarial_report.failed_ids or adversarial_report.tested_fail_count > 0:
         state = ChecklistItemState.TESTED_FAIL
@@ -2262,10 +2275,27 @@ def _evaluate_g11_adversarial_report(
                 f"Catálogo adversarial T-001..T-115 sem execuções aprovadas em G11 "
                 f"(0/{ADVERSARIAL_CATALOG_TOTAL_CASES})."
             )
-    else:
+    elif not commit_blocked:
         details.append(
             f"Catálogo adversarial T-001..T-115 completo aprovado em G11 "
             f"({ADVERSARIAL_CATALOG_TOTAL_CASES}/{ADVERSARIAL_CATALOG_TOTAL_CASES}, failed_ids=())."
+        )
+
+    if commit_missing:
+        if state is not ChecklistItemState.TESTED_FAIL:
+            state = ChecklistItemState.BLOCKED
+        reasons.append(G11_ADVERSARIAL_COMMIT_SHA_MISSING_CODE)
+        details.append(
+            "Catálogo adversarial T-001..T-115 bloqueado em G11 por ausência de commit_sha "
+            f"(esperado={expected_commit_sha}, recebido=None)."
+        )
+    elif commit_mismatch:
+        if state is not ChecklistItemState.TESTED_FAIL:
+            state = ChecklistItemState.BLOCKED
+        reasons.append(G11_ADVERSARIAL_COMMIT_SHA_MISMATCH_CODE)
+        details.append(
+            "Catálogo adversarial T-001..T-115 bloqueado em G11 por divergência de commit_sha "
+            f"(esperado={expected_commit_sha}, recebido={adversarial_report.commit_sha})."
         )
 
     return state, reasons, details
@@ -2497,7 +2527,9 @@ def evaluate_homologation_matrix(
         # Integração real de G11 com AdversarialCoverageReport (T-001..T-115)
         if gid is GateId.G11 and adversarial_report is not None:
             effective_state, g11_adv_reasons, g11_adv_details = _evaluate_g11_adversarial_report(
-                effective_state, adversarial_report
+                effective_state,
+                adversarial_report,
+                expected_commit_sha=expected_commit_sha,
             )
             reasons.extend(g11_adv_reasons)
             detail_parts.extend(g11_adv_details)
@@ -2906,6 +2938,10 @@ def _read_strict_json_object(
 def _load_adversarial_coverage_report_dict(data: object) -> AdversarialCoverageReport:
     if not isinstance(data, Mapping):
         raise IntegrityError("ADVERSARIAL_COVERAGE_REPORT_MUST_BE_DICT")
+    if "commit_sha" in data and data["commit_sha"] is not None:
+        raw_commit_sha = data["commit_sha"]
+        if not _is_valid_commit_sha(raw_commit_sha):
+            raise IntegrityError(f"INVALID_ADVERSARIAL_COMMIT_SHA ({raw_commit_sha!r})")
     return AdversarialCoverageReport.from_dict(data)
 
 
@@ -2990,10 +3026,17 @@ def _adversarial_report_to_g11_evidence(
 def _require_cli_commit_sha_match(
     *,
     artifact_kind: str,
-    artifact_commit_sha: str,
+    artifact_commit_sha: str | None,
     expected_commit_sha: str,
     artifact_path: str,
 ) -> None:
+    if artifact_commit_sha is None:
+        raise IntegrityError(
+            f"{HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH} "
+            f"(artifact={artifact_kind}, expected={expected_commit_sha!r}, "
+            f"got=None, reason={G11_ADVERSARIAL_COMMIT_SHA_MISSING_CODE}, "
+            f"path={artifact_path!r})"
+        )
     if artifact_commit_sha != expected_commit_sha:
         raise IntegrityError(
             f"{HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH} "
@@ -3109,6 +3152,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"existing={adversarial_path!r}, duplicate={full_path!r})"
                     )
                 adversarial_report = _load_adversarial_coverage_report_dict(doc)
+                _require_cli_commit_sha_match(
+                    artifact_kind="adversarial_coverage",
+                    artifact_commit_sha=adversarial_report.commit_sha,
+                    expected_commit_sha=args.commit_sha,
+                    artifact_path=full_path,
+                )
                 adversarial_path = full_path
             elif schema == BENCHMARK_K1_K24_SCHEMA:
                 if benchmark_report is not None:
@@ -3149,6 +3198,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         adv_file = _resolve_artifact_file(args.adversarial_coverage, ADVERSARIAL_CATALOG_SCHEMA)
         adversarial_report = _load_adversarial_coverage_report_dict(
             _read_strict_json_object(adv_file)
+        )
+        _require_cli_commit_sha_match(
+            artifact_kind="adversarial_coverage",
+            artifact_commit_sha=adversarial_report.commit_sha,
+            expected_commit_sha=args.commit_sha,
+            artifact_path=adv_file,
         )
         adversarial_path = adv_file
 
@@ -3207,10 +3262,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     if adversarial_report is not None and adversarial_path is not None:
+        if adversarial_report.commit_sha is None:
+            raise IntegrityError(
+                f"{HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH} "
+                f"(artifact=adversarial_coverage, expected={args.commit_sha!r}, "
+                f"got=None, reason={G11_ADVERSARIAL_COMMIT_SHA_MISSING_CODE}, "
+                f"path={adversarial_path!r})"
+            )
         evidence.append(
             _adversarial_report_to_g11_evidence(
                 adversarial_report,
-                commit_sha=args.commit_sha,
+                commit_sha=adversarial_report.commit_sha,
                 verifier_id=args.verifier_id,
                 artifact_path=adversarial_path,
             )
@@ -3266,8 +3328,6 @@ __all__ = [
     "EvidenceRecord",
     "G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION",
     "G9_FILESYSTEM_TO_PLATFORM_ID",
-    "G11_ADVERSARIAL_COMMIT_SHA_MISMATCH_CODE",
-    "G11_ADVERSARIAL_COMMIT_SHA_MISSING_CODE",
     "G12_APPROVAL_SIGN_DOMAIN",
     "G12ApprovalRecord",
     "GATE_CATALOG",

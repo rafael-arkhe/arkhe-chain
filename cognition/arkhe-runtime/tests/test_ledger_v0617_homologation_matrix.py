@@ -1610,7 +1610,7 @@ def test_homologation_cli_main_consolidates_real_artifacts_and_writes_valid_mani
         )
         for tid in ADVERSARIAL_CATALOG_IDS
     ]
-    adv_report = evaluate_adversarial_coverage(adv_results)
+    adv_report = evaluate_adversarial_coverage(adv_results, commit_sha=_COMMIT_SHA)
     write_atomic_replace(
         str(art_dir / "adversarial_coverage_report.json"),
         canonical_bytes(adv_report.to_dict()),
@@ -1899,7 +1899,7 @@ def test_homologation_cli_blocks_cross_commit_benchmark_artifact(tmp_path: Path)
         )
         for tid in ADVERSARIAL_CATALOG_IDS
     ]
-    adv_report = evaluate_adversarial_coverage(adv_results)
+    adv_report = evaluate_adversarial_coverage(adv_results, commit_sha=_COMMIT_SHA)
     write_atomic_replace(
         str(art_dir / "adversarial_coverage_report.json"),
         canonical_bytes(adv_report.to_dict()),
@@ -2290,9 +2290,10 @@ def test_homologation_cli_rejects_duplicate_schema_shadowing(tmp_path: Path) -> 
                 evidence_sha256=_sha(f"dup-adv-{tid}"),
             )
             for tid in ADVERSARIAL_CATALOG_IDS
-        ]
+        ],
+        commit_sha=_COMMIT_SHA,
     )
-    adv_empty = evaluate_adversarial_coverage([])
+    adv_empty = evaluate_adversarial_coverage([], commit_sha=_COMMIT_SHA)
 
     dir_a = tmp_path / "artifacts_dir_a"
     dir_b = tmp_path / "artifacts_dir_b"
