@@ -53,6 +53,10 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await expect(page.getByText('Sem autoridade de segurança').first()).toBeVisible();
     await expect(page.getByText(/Freeze Gate:\s*NOT_AUTHORIZED/i).first()).toBeVisible();
     await expect(page.getByText(/ORIGINAL_RC4_SOURCE_127ED848:\s*NOT_RECOVERED/i).first()).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: /Telemetria Viva · Matriz AC-01\.\.AC-16/i }),
+    ).toBeVisible();
+    await expect(page.getByText(/INDISPONIVEL_FAIL_CLOSED/i).first()).toBeVisible();
 
     const copyAuditBtn = page.getByRole('button', {
       name: /Copiar pacote de auditoria USF P7 \(JSON\)/i,
