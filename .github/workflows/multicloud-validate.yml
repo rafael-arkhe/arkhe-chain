@@ -110,6 +110,9 @@ jobs:
             testnet/docker-compose.yml; do
             ARKHE_POSTGRES_PASSWORD=ci \
             ARKHE_FEDERATION_POSTGRES_PASSWORD=ci \
+            ARKHE_JOBPLAN_POSTGRES_PASSWORD=ci \
+            ARKHE_JOBPLAN_KC_ADMIN_PASSWORD=ci \
+            ARKHE_JOBPLAN_GRAFANA_PASSWORD=ci \
             ARKHE_RUNTIME_DATABASE_URL=postgres://u:p@postgres/arkhe \
             ARKHE_API_TOKEN=ci \
             ARKHE_GRAFANA_PASSWORD=ci \
