@@ -6183,6 +6183,26 @@ test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos can
     3,
     'app/usf/page.tsx deve renderizar 3 estados vazios <Empty> com recuperação em 1 clique',
   );
+  assert.match(
+    usfPageSrc,
+    /@arkhe\/offline-web-policy\/blob-download/,
+    'app/usf/page.tsx deve importar triggerBlobDownload de @arkhe/offline-web-policy/blob-download',
+  );
+  assert.match(
+    usfPageSrc,
+    /const downloaded = triggerBlobDownload\(\s*xcfSummaryJson,\s*'application\/json;charset=utf-8',\s*'usf-xcf-review-summary\.json',?\s*\)/,
+    'app/usf/page.tsx deve delegar handleExportXcfJson para triggerBlobDownload',
+  );
+  assert.doesNotMatch(
+    usfPageSrc,
+    /URL\.createObjectURL\(|URL\.revokeObjectURL\(/,
+    'app/usf/page.tsx não deve criar ou revogar Object URLs inline',
+  );
+  assert.match(
+    usfPageSrc,
+    /if\s*\(\s*!downloaded\s*\)/,
+    'app/usf/page.tsx deve tratar downloaded === false com feedback de erro em pt-BR',
+  );
 });
 
 test('USF P7 integração no repositório: deep-links, GET /api/usf/snapshot, observabilidade e páginas conectadas', () => {

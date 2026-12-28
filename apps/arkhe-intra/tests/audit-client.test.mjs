@@ -300,6 +300,7 @@ test('arkhe-intra consumers delegate blob downloads to triggerBlobDownload witho
     new URL('../components/pix-verifier.tsx', import.meta.url),
     new URL('../components/solana-swap-verifier.tsx', import.meta.url),
     new URL('../app/faturamento/page.tsx', import.meta.url),
+    new URL('../app/usf/page.tsx', import.meta.url),
     new URL('../components/e02-verifier.tsx', import.meta.url),
   ];
   for (const fileUrl of consumers) {

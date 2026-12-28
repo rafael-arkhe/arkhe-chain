@@ -14,6 +14,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
+import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
 import { api, resolveGovernanceAccessState } from '@/lib/client';
 import type { User } from '@/lib/types';
 import {
@@ -310,6 +311,7 @@ function UsfUnifiedStudioContent() {
   const [xcfReviewedIds, setXcfReviewedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [xcfBlockersModalOpen, setXcfBlockersModalOpen] = useState(false);
   const [xcfTestsModalOpen, setXcfTestsModalOpen] = useState(false);
+  const [xcfExportError, setXcfExportError] = useState<string | null>(null);
   const xcfReturnFocusRef = useRef<HTMLButtonElement | null>(null);
 
   // Visão 8: Auditoria de Trust & Identidade
@@ -442,13 +444,19 @@ function UsfUnifiedStudioContent() {
   }
 
   function handleExportXcfJson() {
-    const blob = new Blob([xcfSummaryJson], { type: 'application/json;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'usf-xcf-review-summary.json';
-    link.click();
-    URL.revokeObjectURL(url);
+    const downloaded = triggerBlobDownload(
+      xcfSummaryJson,
+      'application/json;charset=utf-8',
+      'usf-xcf-review-summary.json',
+    );
+    if (!downloaded) {
+      const errorMessage =
+        'Não foi possível exportar o resumo JSON da revisão XCF-001..009 neste ambiente.';
+      setXcfExportError(errorMessage);
+      setLiveMessage(errorMessage);
+      return;
+    }
+    setXcfExportError(null);
     setLiveMessage('Resumo JSON da revisão XCF-001..009 exportado.');
   }
 
@@ -2346,6 +2354,8 @@ function UsfUnifiedStudioContent() {
                   </button>
                 </div>
               </div>
+
+              {xcfExportError ? <Notice error>{xcfExportError}</Notice> : null}
 
               <div className="usf-kpi-grid">
                 <div className="usf-kpi">
