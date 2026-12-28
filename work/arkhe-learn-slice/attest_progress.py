@@ -82,6 +82,7 @@ STATUS_REVIEW_BLOCKED_OPEN_HYPOTHESES = "review_blocked_open_hypotheses"
 CREATOR_KEY_ID = "arkhe:learn:creator:local"
 CONF_BUCKETS = (0.5, 0.7, 0.9, 1.0)
 CALIBRATION_TOLERANCE = 1e-4
+SUPPORTED_POLICIES = ("spaced",)
 RETENTION_METHOD_KEYS = (
     "spaced_repetition",
     "active_recall_falso_aprovado",
