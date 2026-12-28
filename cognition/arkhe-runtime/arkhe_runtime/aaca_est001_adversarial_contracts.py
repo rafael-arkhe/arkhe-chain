@@ -27,6 +27,8 @@ from arkhe_runtime.experiment_contract import (
 
 EV14_SCHEMA_VERSION: str = "aaca-est-001.ev14.v1"
 EV14_RECEIPT_DOMAIN: str = "ARKHE:AACA-EST-001:EV14:v1"
+EV14_SOURCE_SUITE_MISMATCH_PREFIX: str = "ev14_source_suite_mismatch"
+EV14_SEED_MISMATCH_PREFIX: str = "ev14_seed_mismatch"
 NULL_SHA256_HEX: str = "0" * 64
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -549,6 +551,13 @@ def build_ev14_adversarial_receipt(
 ) -> Ev14AdversarialReceipt:
     """Constrói recibo canônico `EV-14` (`UTF-8 -> NFC -> JCS` + `SHA-256`).
 
+    Exige fail-closed, em `O(1)` por sonda (`O(n)` total sobre `results`), que cada
+    `AdvProbeResult` satisfaça:
+    - `item.source_suite == ADV_CATALOG[item.adv_id].source_suite`
+      (`Ev14ContractError`, `reason_code=EV14_SOURCE_SUITE_MISMATCH_PREFIX`);
+    - `item.seed == seed` com inteiro estrito sem `bool`
+      (`Ev14ContractError`, `reason_code=EV14_SEED_MISMATCH_PREFIX`).
+
     Qualquer ausência de `ADV-01..ADV-18` ou qualquer veredito diferente de `PASS`
     força `established_eligible = False` (fail-closed).
     """
@@ -619,7 +628,13 @@ def verify_ev14_adversarial_receipt(
     *,
     require_all_pass: bool = True,
 ) -> tuple[bool, tuple[str, ...]]:
-    """Valida fail-closed a integridade JCS/SHA-256, completude 18/18 e vereditos do recibo `EV-14`.
+    """Valida fail-closed a integridade JCS/SHA-256, completude 18/18, proveniência e vereditos do recibo `EV-14`.
+
+    Exige em `O(1)` por sonda (`O(n)` total):
+    - `item.source_suite == ADV_CATALOG[item.adv_id].source_suite`, emitindo
+      `f"{EV14_SOURCE_SUITE_MISMATCH_PREFIX}:{item.adv_id.value}"` em divergência;
+    - `item.seed == receipt.seed` (int estrito), emitindo
+      `f"{EV14_SEED_MISMATCH_PREFIX}:{item.adv_id.value}"` em divergência.
 
     Retorna `(ok, reasons)`. Quando `ok` é `False`, `reasons` lista os motivos
     determinísticos de rejeição.
@@ -734,6 +749,8 @@ __all__ = [
     "ADV_CATALOG",
     "EV14_RECEIPT_DOMAIN",
     "EV14_SCHEMA_VERSION",
+    "EV14_SEED_MISMATCH_PREFIX",
+    "EV14_SOURCE_SUITE_MISMATCH_PREFIX",
     "NULL_SHA256_HEX",
     "REQUIRED_ADV_TEST_IDS",
     "REQUIRED_EXISTING_SUITE_TESTS",
