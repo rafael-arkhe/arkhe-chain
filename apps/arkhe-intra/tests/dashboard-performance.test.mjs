@@ -372,6 +372,18 @@ test('retention and recovery queries use B-tree indexes without SCAN or USE TEMP
       params: [],
     },
     {
+      label: 'credential_requests LGPD retention purge with SARGable timestamp predicate',
+      indexName: 'credential_requests_status_ts',
+      sql: "DELETE FROM credential_requests WHERE status IN ('rejected','approved') AND (EXISTS (SELECT 1 FROM credential_invitations ci WHERE ci.id = credential_requests.invitation_id AND ci.expires_at <= ?) OR (reviewed_at <= ? OR (reviewed_at IS NULL AND created_at <= ?)))",
+      params: [Date.now(), '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'],
+    },
+    {
+      label: 'account_recovery_requests LGPD retention purge with SARGable status predicate',
+      indexName: 'account_recovery_requests_status',
+      sql: "DELETE FROM account_recovery_requests WHERE (status < 'pending' OR status > 'pending') AND (NOT EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id) OR EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id AND g.expires <= ?))",
+      params: [Date.now()],
+    },
+    {
       label: 'account_recovery_requests non-pending retention purge',
       indexName: 'account_recovery_requests_non_pending',
       allowPartialCoveringIndexScan: true,
@@ -416,5 +428,20 @@ test('retention and recovery queries use B-tree indexes without SCAN or USE TEMP
       `expected ${label} to use index ${indexName}, got:\n${plan}`,
     );
   }
+
+  const retentionSource = readFileSync(fileURLToPath(new URL('../lib/lgpd-retention.mjs', import.meta.url)), 'utf8');
+  assert.equal(
+    retentionSource.includes('COALESCE(reviewed_at, created_at)'),
+    false,
+    'lgpd-retention.mjs must not wrap reviewed_at/created_at in non-SARGable COALESCE',
+  );
+  assert.ok(
+    retentionSource.includes('(reviewed_at <= ? OR (reviewed_at IS NULL AND created_at <= ?))'),
+    'lgpd-retention.mjs must use SARGable timestamp predicate for credential_requests_status_ts',
+  );
+  assert.ok(
+    retentionSource.includes("(status < 'pending' OR status > 'pending')"),
+    'lgpd-retention.mjs must use SARGable status predicate for account_recovery_requests_status',
+  );
 });
 

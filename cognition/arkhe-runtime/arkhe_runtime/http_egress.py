@@ -45,6 +45,10 @@ _BLOCKED_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] 
         ipaddress.ip_address("fd00:ec2::254"),
     }
 )
+_BLOCKED_IP_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("100.64.0.0/10"),  # CGNAT (RFC 6598)
+    ipaddress.ip_network("fc00::/7"),  # IPv6 ULA (RFC 4193)
+)
 
 
 class HttpEgressError(ValueError):
@@ -130,6 +134,15 @@ def _parse_ip(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | 
     return ip
 
 
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Retorna True em O(1) se o IP literal pertencer a metadata, link-local, privado, CGNAT ou ULA."""
+    if ip in _BLOCKED_METADATA_IPS or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return True
+    if not ip.is_loopback and ip.is_private:
+        return True
+    return any(ip in network for network in _BLOCKED_IP_NETWORKS)
+
+
 def validate_egress_url(url: str, *, allow_loopback_http: bool = True) -> str:
     """Valida URL de egress HTTP/HTTPS em modo fail-closed.
 
@@ -139,6 +152,8 @@ def validate_egress_url(url: str, *, allow_loopback_http: bool = True) -> str:
     - credenciais embutidas (`user:pass@host`);
     - endereços de metadata/link-local (`169.254.169.254`, `169.254.0.0/16`,
       `[::ffff:169.254.169.254]`, `fe80::/10`, `fd00:ec2::254`, `metadata.google.internal`);
+    - literais IP privados (`is_private` fora de loopback, RFC 1918), CGNAT (`100.64.0.0/10`)
+      e IPv6 ULA (`fc00::/7`);
     - endereços não especificados (`0.0.0.0`, `::`) ou multicast;
     - `http://` fora de loopback (ou qualquer `http://` quando `allow_loopback_http=False`).
     """
@@ -172,11 +187,10 @@ def validate_egress_url(url: str, *, allow_loopback_http: bool = True) -> str:
         )
 
     ip = _parse_ip(host)
-    if ip is not None:
-        if ip in _BLOCKED_METADATA_IPS or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
-            raise HttpEgressError(
-                f"FAIL_CLOSED: endereço IP bloqueado pela política de egress: {raw_host!r}"
-            )
+    if ip is not None and _is_blocked_ip(ip):
+        raise HttpEgressError(
+            f"FAIL_CLOSED: endereço IP bloqueado pela política de egress: {raw_host!r}"
+        )
 
     is_loopback = (
         host == "localhost" or host.endswith(".localhost") or (ip is not None and ip.is_loopback)
@@ -217,7 +231,7 @@ def fetch_bounded_bytes(
     url = request.full_url if isinstance(request, urllib.request.Request) else str(request)
     validate_egress_url(url, allow_loopback_http=allow_loopback_http)
 
-    opener = urllib.request.build_opener(NoRedirectHandler)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler)
     with opener.open(request, timeout=timeout_secs) as response:
         status = int(getattr(response, "status", 200))
         payload = read_bounded_bytes(response, max_bytes=max_bytes)
