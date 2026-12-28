@@ -29,8 +29,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Capacidade padrão de amostras no ring buffer observacional `peer_telemetry`.
 pub const DEFAULT_MAX_PEER_TELEMETRY_SAMPLES: usize = 4_096;
-/// Teto absoluto permitido para `max_peer_telemetry_samples`.
-pub const MAX_ALLOWED_PEER_TELEMETRY_SAMPLES: usize = 65_536;
+/// Limite máximo permitido para a capacidade do ring buffer de telemetria
+/// observacional de peers em [`L4GovernancePipeline`].
+pub const MAX_PEER_TELEMETRY_SAMPLES: usize = 65_536;
+/// Teto absoluto permitido para `max_peer_telemetry_samples` (alias canônico de [`MAX_PEER_TELEMETRY_SAMPLES`]).
+pub const MAX_ALLOWED_PEER_TELEMETRY_SAMPLES: usize = MAX_PEER_TELEMETRY_SAMPLES;
 
 /// Capacidade padrão intra-época de digests de provas de reputação em `applied_reputation_proofs`.
 pub const DEFAULT_MAX_APPLIED_REPUTATION_PROOFS_PER_EPOCH: usize = 16_384;
@@ -120,6 +123,8 @@ pub enum L4PipelineError {
     ReputationProofCapacityExceeded { limit: usize },
     #[error("capacidade de propostas admitidas na época excedida (limite: {limit})")]
     AdmittedProposalCapacityExceeded { limit: usize },
+    #[error("capacidade de telemetria de peers inválida ({capacity}): deve estar em 1..={max}")]
+    InvalidTelemetryCapacity { capacity: usize, max: usize },
 }
 
 /// Pipeline unificado e stateful de governança L4.
@@ -137,6 +142,7 @@ pub struct L4GovernancePipeline<S: ReplayProtectionStore = InMemoryReplayStore> 
     applied_reputation_proofs: HashSet<Digest32>,
     peer_telemetry: VecDeque<PeerTelemetrySample>,
     memory_limits: PipelineMemoryLimits,
+    dropped_peer_telemetry_samples: u64,
 }
 
 impl L4GovernancePipeline<InMemoryReplayStore> {
@@ -201,6 +207,7 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
             applied_reputation_proofs: HashSet::new(),
             peer_telemetry: VecDeque::new(),
             memory_limits: PipelineMemoryLimits::default(),
+            dropped_peer_telemetry_samples: 0,
         })
     }
 
@@ -227,6 +234,8 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
         }
         while self.peer_telemetry.len() > limits.max_peer_telemetry_samples {
             self.peer_telemetry.pop_front();
+            self.dropped_peer_telemetry_samples =
+                self.dropped_peer_telemetry_samples.saturating_add(1);
         }
         self.memory_limits = limits;
         Ok(self)
@@ -235,11 +244,6 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
     /// Retorna o contrato ativo de [`PipelineMemoryLimits`] do pipeline.
     pub fn memory_limits(&self) -> PipelineMemoryLimits {
         self.memory_limits
-    }
-
-    /// Retorna a quantidade de digests de provas de reputação registrados na época atual.
-    pub fn applied_reputation_proofs_len(&self) -> usize {
-        self.applied_reputation_proofs.len()
     }
 
     /// Retorna a quantidade de propostas admitidas na época atual.
@@ -264,6 +268,44 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
             .gate
             .with_freshness_window(max_attestation_age_secs, max_future_skew_secs);
         self
+    }
+
+    /// Valida e configura a capacidade máxima do ring buffer de telemetria observacional
+    /// de peers, falhando fechado com [`L4PipelineError::InvalidTelemetryCapacity`] caso
+    /// `max_samples == 0` ou `max_samples > MAX_PEER_TELEMETRY_SAMPLES`.
+    pub fn try_with_max_peer_telemetry_samples(
+        mut self,
+        max_samples: usize,
+    ) -> Result<Self, L4PipelineError> {
+        if max_samples == 0 || max_samples > MAX_PEER_TELEMETRY_SAMPLES {
+            return Err(L4PipelineError::InvalidTelemetryCapacity {
+                capacity: max_samples,
+                max: MAX_PEER_TELEMETRY_SAMPLES,
+            });
+        }
+        self.memory_limits.max_peer_telemetry_samples = max_samples;
+        while self.peer_telemetry.len() > max_samples {
+            self.peer_telemetry.pop_front();
+            self.dropped_peer_telemetry_samples =
+                self.dropped_peer_telemetry_samples.saturating_add(1);
+        }
+        Ok(self)
+    }
+
+    /// Retorna a capacidade máxima configurada para o buffer de telemetria observacional.
+    pub fn max_peer_telemetry_samples(&self) -> usize {
+        self.memory_limits.max_peer_telemetry_samples
+    }
+
+    /// Retorna o contador monotônico de amostras de telemetria descartadas por evicção FIFO.
+    pub fn dropped_peer_telemetry_samples(&self) -> u64 {
+        self.dropped_peer_telemetry_samples
+    }
+
+    /// Retorna a quantidade de digests de [`VerifiedReputationProof`] retidos para
+    /// proteção anti-replay na época corrente.
+    pub fn applied_reputation_proofs_len(&self) -> usize {
+        self.applied_reputation_proofs.len()
     }
 
     /// Valida e configura o [`BftOperationalEnvelope`] utilizado pelo consenso BFT no pipeline,
@@ -320,11 +362,13 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
     pub fn observe_peer_telemetry(&mut self, sample: PeerTelemetrySample) {
         while self.peer_telemetry.len() >= self.memory_limits.max_peer_telemetry_samples {
             self.peer_telemetry.pop_front();
+            self.dropped_peer_telemetry_samples =
+                self.dropped_peer_telemetry_samples.saturating_add(1);
         }
         self.peer_telemetry.push_back(sample);
     }
 
-    /// Retorna as amostras observacionais de telemetria registradas no ring buffer do pipeline.
+    /// Retorna as amostras observacionais de telemetria retidas no ring buffer do pipeline.
     pub fn peer_telemetry(&self) -> &VecDeque<PeerTelemetrySample> {
         &self.peer_telemetry
     }
@@ -597,8 +641,9 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
 
     /// Avança o pipeline para `epoch + 1`, rotacionando `ValidatorSet` (via
     /// `next_epoch_validator_set`) e `HumanQuorumRegistry`, limpando `admitted_proposals` e
-    /// `applied_reputation_proofs` (já vinculadas à época anterior) sem redefinir o estado de
-    /// [`AgentReputationTracker`] (preservando cauções, cortes por equivocação e prazos probatórios).
+    /// `applied_reputation_proofs` da época encerrada sem redefinir o estado de
+    /// [`AgentReputationTracker`] (preservando cauções, cortes por equivocação e prazos
+    /// probatórios).
     ///
     /// Preserva o piso mais restritivo de `min_active_validators` no
     /// [`BftOperationalEnvelope`] (`prev_min.max(floor)`), entrando deterministamente em
@@ -1684,5 +1729,141 @@ mod tests {
             .map(|s| s.observed_at_unix)
             .collect();
         assert_eq!(kept, vec![3, 4]);
+        assert_eq!(pipeline.dropped_peer_telemetry_samples(), 2);
+    }
+
+    #[test]
+    fn pipeline_telemetry_capacity_bounds_and_epoch_proof_clear_on_rotation_only() {
+        let (vset, keys) = make_validators("arkhe-pipeline-bounds-unit", 1, 4, 1);
+        let mut tracker = AgentReputationTracker::new();
+        for (_, sk) in &keys {
+            let pk = sk.verifying_key().to_bytes();
+            tracker
+                .enroll_validator(pk, DEFAULT_MIN_VALIDATOR_BOND, 0)
+                .unwrap();
+            tracker.get_mut(&pk).unwrap().record_success();
+        }
+        let policy =
+            RsiVerificationPolicy::with_training_defaults(vec!["trusted-pubkey".to_string()]);
+        let human_sk = SigningKey::from_bytes(&[0x77u8; 32]);
+        let mut humans = HashMap::new();
+        humans.insert("human_0".to_string(), human_sk.verifying_key());
+
+        // Capacidade 0 e acima de MAX_PEER_TELEMETRY_SAMPLES devem falhar fechado.
+        let err_zero = L4GovernancePipeline::new(
+            vset.clone(),
+            tracker.clone(),
+            policy.clone(),
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+            humans.clone(),
+            1,
+        )
+        .unwrap()
+        .try_with_max_peer_telemetry_samples(0)
+        .err();
+        assert_eq!(
+            err_zero,
+            Some(L4PipelineError::InvalidTelemetryCapacity {
+                capacity: 0,
+                max: MAX_PEER_TELEMETRY_SAMPLES,
+            })
+        );
+
+        let err_over_max = L4GovernancePipeline::new(
+            vset.clone(),
+            tracker.clone(),
+            policy.clone(),
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+            humans.clone(),
+            1,
+        )
+        .unwrap()
+        .try_with_max_peer_telemetry_samples(MAX_PEER_TELEMETRY_SAMPLES + 1)
+        .err();
+        assert_eq!(
+            err_over_max,
+            Some(L4PipelineError::InvalidTelemetryCapacity {
+                capacity: MAX_PEER_TELEMETRY_SAMPLES + 1,
+                max: MAX_PEER_TELEMETRY_SAMPLES,
+            })
+        );
+
+        // Capacidade padrão deve ser DEFAULT_MAX_PEER_TELEMETRY_SAMPLES.
+        let default_pipeline = L4GovernancePipeline::new(
+            vset.clone(),
+            tracker.clone(),
+            policy.clone(),
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+            humans.clone(),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            default_pipeline.max_peer_telemetry_samples(),
+            DEFAULT_MAX_PEER_TELEMETRY_SAMPLES
+        );
+        assert_eq!(default_pipeline.dropped_peer_telemetry_samples(), 0);
+        assert_eq!(default_pipeline.applied_reputation_proofs_len(), 0);
+
+        // Ring buffer limitado com capacidade 4 descarta em FIFO e contabiliza drops.
+        let mut pipeline = default_pipeline
+            .try_with_max_peer_telemetry_samples(4)
+            .unwrap();
+        let peer_pk = keys[0].1.verifying_key().to_bytes();
+        for i in 0..10u64 {
+            pipeline.observe_peer_telemetry(PeerTelemetrySample {
+                peer_pubkey: peer_pk,
+                epoch: 1,
+                observed_latency_ms: i,
+                reported_successes: i,
+                reported_disputes: 0,
+                observed_at_unix: 1_770_000_000 + i,
+            });
+        }
+        assert_eq!(pipeline.peer_telemetry().len(), 4);
+        assert_eq!(pipeline.dropped_peer_telemetry_samples(), 6);
+        assert_eq!(pipeline.peer_telemetry()[0].observed_latency_ms, 6);
+        assert_eq!(pipeline.peer_telemetry()[3].observed_latency_ms, 9);
+
+        // Aplica prova na época 1 e garante que advance_epoch falhando NÃO limpa applied_reputation_proofs.
+        let proof = VerifiedReputationProof::sign_and_verify(
+            vset.chain_id(),
+            1,
+            peer_pk,
+            ReputationProofKind::InferenceSuccess { count: 1 },
+            arkhe_core::hash_blake3(b"unit-epoch-proof"),
+            1,
+            &human_sk,
+        )
+        .unwrap();
+        pipeline.apply_verified_reputation_proof(&proof).unwrap();
+        assert_eq!(pipeline.applied_reputation_proofs_len(), 1);
+
+        // byzantine_nodes = 2 exige 3*2 + 1 = 7 nós (temos 4) -> rotate_epoch falha fechado.
+        assert!(pipeline.advance_epoch(2).is_err());
+        assert_eq!(
+            pipeline.applied_reputation_proofs_len(),
+            1,
+            "falha em rotate_epoch não pode limpar applied_reputation_proofs da época corrente"
+        );
+        assert_eq!(
+            pipeline.apply_verified_reputation_proof(&proof),
+            Err(L4PipelineError::Reputation(
+                ReputationError::ReplayedReputationProof(proof.proof_digest())
+            ))
+        );
+
+        // Rotação válida limpa applied_reputation_proofs; replay antigo segue bloqueado por ProofEpochMismatch.
+        pipeline.advance_epoch(1).unwrap();
+        assert_eq!(pipeline.applied_reputation_proofs_len(), 0);
+        assert_eq!(
+            pipeline.apply_verified_reputation_proof(&proof),
+            Err(L4PipelineError::Reputation(
+                ReputationError::ProofEpochMismatch {
+                    expected: 2,
+                    actual: 1,
+                }
+            ))
+        );
     }
 }

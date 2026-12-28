@@ -1496,3 +1496,170 @@ fn l4_pipeline_enforces_memory_limits_fail_closed_across_epochs() {
         .expect("época 2 deve aceitar novas propostas após limpeza em advance_epoch()");
     assert_eq!(pipeline.admitted_proposals_len(), 1);
 }
+
+/// Teste consumidor/integração (Guardrail #1): garante que `L4GovernancePipeline`
+/// limita a telemetria observacional não assinada em um ring buffer FIFO O(1)
+/// e limpa `applied_reputation_proofs` em `advance_epoch()` preservando anti-replay
+/// entre épocas via `ProofEpochMismatch`.
+#[test]
+fn l4_pipeline_bounds_unsigned_peer_telemetry_and_clears_epoch_reputation_proofs() {
+    use arkhe_ann_spec::RsiVerificationPolicy;
+    use arkhe_openclaw::{
+        AgentReputationTracker, L4GovernancePipeline, L4PipelineError, PeerTelemetrySample,
+        ReputationError, ReputationProofKind, ValidatorSet, VerifiedReputationProof,
+        DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+        MAX_PEER_TELEMETRY_SAMPLES,
+    };
+    use ed25519_dalek::{SigningKey, VerifyingKey};
+    use std::collections::HashMap;
+
+    let mut validators: HashMap<String, VerifyingKey> = HashMap::new();
+    let mut val_keys = Vec::new();
+    for i in 0..4u64 {
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&(i + 301).to_le_bytes());
+        let sk = SigningKey::from_bytes(&seed);
+        let id = format!("val_{i}");
+        validators.insert(id.clone(), sk.verifying_key());
+        val_keys.push((id, sk));
+    }
+    let validator_set = ValidatorSet::new("arkhe-telemetry-bounds", 1, validators, 1)
+        .expect("conjunto de 4 validadores válido");
+
+    let mut tracker = AgentReputationTracker::new();
+    for pubkey in validator_set.validators().values() {
+        tracker
+            .enroll_validator(*pubkey, DEFAULT_MIN_VALIDATOR_BOND, 0)
+            .expect("inscrição de validador caucionado");
+        tracker.get_mut(pubkey).unwrap().record_success();
+    }
+
+    let human_sk = SigningKey::from_bytes(&[0xA5u8; 32]);
+    let mut humans = HashMap::new();
+    humans.insert("guardian_0".to_string(), human_sk.verifying_key());
+    let rsi_policy =
+        RsiVerificationPolicy::with_training_defaults(vec!["trusted-rsi-pubkey".to_string()]);
+
+    // Rejeição fail-closed para capacidade 0 e capacidade acima do teto.
+    let err_zero = L4GovernancePipeline::new(
+        validator_set.clone(),
+        tracker.clone(),
+        rsi_policy.clone(),
+        DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+        humans.clone(),
+        1,
+    )
+    .expect("pipeline válido")
+    .try_with_max_peer_telemetry_samples(0)
+    .err();
+    assert_eq!(
+        err_zero,
+        Some(L4PipelineError::InvalidTelemetryCapacity {
+            capacity: 0,
+            max: MAX_PEER_TELEMETRY_SAMPLES,
+        })
+    );
+
+    let err_above_max = L4GovernancePipeline::new(
+        validator_set.clone(),
+        tracker.clone(),
+        rsi_policy.clone(),
+        DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+        humans.clone(),
+        1,
+    )
+    .expect("pipeline válido")
+    .try_with_max_peer_telemetry_samples(MAX_PEER_TELEMETRY_SAMPLES + 1)
+    .err();
+    assert_eq!(
+        err_above_max,
+        Some(L4PipelineError::InvalidTelemetryCapacity {
+            capacity: MAX_PEER_TELEMETRY_SAMPLES + 1,
+            max: MAX_PEER_TELEMETRY_SAMPLES,
+        })
+    );
+
+    let max_samples = 8usize;
+    let extra_samples = 25usize;
+    let mut pipeline = L4GovernancePipeline::new(
+        validator_set.clone(),
+        tracker,
+        rsi_policy,
+        DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+        humans,
+        1,
+    )
+    .expect("pipeline válido")
+    .try_with_max_peer_telemetry_samples(max_samples)
+    .expect("capacidade de telemetria válida");
+
+    let target_pk = val_keys[0].1.verifying_key().to_bytes();
+    for i in 0..(max_samples + extra_samples) {
+        pipeline.observe_peer_telemetry(PeerTelemetrySample {
+            peer_pubkey: target_pk,
+            epoch: 1,
+            observed_latency_ms: i as u64,
+            reported_successes: 100,
+            reported_disputes: 0,
+            observed_at_unix: 1_770_000_000 + i as u64,
+        });
+    }
+
+    assert_eq!(
+        pipeline.peer_telemetry().len(),
+        max_samples,
+        "buffer de telemetria observacional deve respeitar o teto configurado"
+    );
+    assert_eq!(
+        pipeline.dropped_peer_telemetry_samples(),
+        extra_samples as u64,
+        "contador monotônico de drops deve refletir todas as amostras evictadas em FIFO"
+    );
+    assert_eq!(
+        pipeline.peer_telemetry()[0].observed_latency_ms,
+        extra_samples as u64,
+        "evicção FIFO deve descartar as amostras mais antigas"
+    );
+    assert_eq!(
+        pipeline.peer_telemetry()[max_samples - 1].observed_latency_ms,
+        (max_samples + extra_samples - 1) as u64,
+        "evicção FIFO deve reter as amostras mais recentes"
+    );
+
+    // Aplica prova de reputação verificada na época 1, verifica retenção e limpeza em advance_epoch().
+    let epoch1_proof = VerifiedReputationProof::sign_and_verify(
+        validator_set.chain_id(),
+        1,
+        target_pk,
+        ReputationProofKind::InferenceSuccess { count: 1 },
+        arkhe_core::hash_blake3(b"consumer-epoch1-reputation-proof"),
+        1,
+        &human_sk,
+    )
+    .expect("prova de reputação assinada válida");
+
+    pipeline
+        .apply_verified_reputation_proof(&epoch1_proof)
+        .expect("aplicação de prova verificada na época 1");
+    assert_eq!(pipeline.applied_reputation_proofs_len(), 1);
+
+    pipeline
+        .advance_epoch(1)
+        .expect("rotação para época 2 deve suceder");
+    assert_eq!(
+        pipeline.applied_reputation_proofs_len(),
+        0,
+        "advance_epoch deve limpar applied_reputation_proofs da época encerrada"
+    );
+
+    // Replay da prova da época 1 na época 2 continua rejeitado por ProofEpochMismatch.
+    assert_eq!(
+        pipeline.apply_verified_reputation_proof(&epoch1_proof),
+        Err(L4PipelineError::Reputation(
+            ReputationError::ProofEpochMismatch {
+                expected: 2,
+                actual: 1,
+            }
+        ))
+    );
+}

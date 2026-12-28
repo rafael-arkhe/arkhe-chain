@@ -1,5 +1,9 @@
+use arkhe_afir::verifier::AfirReplaySnapshot;
+use arkhe_core::{to_canonical_cbor, Digest32};
 use arkhe_omninode_client::CidV1;
+use arkhe_spice::{InferenceChain, InferenceStepNode};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -39,6 +43,41 @@ pub enum ChunkStorageError {
 /// Par `(chain_cbor, replay_cbor)` serializado em CBOR canônico no SQLite WAL.
 pub type PersistedRouterStateBytes = (Vec<u8>, Vec<u8>);
 
+/// Registro incremental de um passo da `InferenceChain` persistido em `omninode_chain_steps`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedStepRecord {
+    pub step_index: u64,
+    pub input_digest: [u8; 32],
+    pub output_digest: [u8; 32],
+    pub step_hash: [u8; 32],
+}
+
+impl PersistedStepRecord {
+    /// Constrói um [`PersistedStepRecord`] a partir de um [`InferenceStepNode`].
+    pub fn from_step_node(node: &InferenceStepNode) -> Self {
+        Self {
+            step_index: node.step_index(),
+            input_digest: *node.input_digest().as_bytes(),
+            output_digest: *node.output_digest().as_bytes(),
+            step_hash: *node.step_hash().as_bytes(),
+        }
+    }
+}
+
+/// Registro incremental de nonce visto do `AfirReplayGuard` persistido em `omninode_replay_nonces`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedReplayNonce {
+    pub session_id: String,
+    pub nonce: [u8; 16],
+}
+
+/// Estado incremental carregado das tabelas append-only `omninode_chain_steps` e `omninode_replay_nonces`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PersistedIncrementalRouterState {
+    pub steps: Vec<PersistedStepRecord>,
+    pub replay_nonces: Vec<PersistedReplayNonce>,
+}
+
 /// Contrato de persistência de chunks endereçados por CIDv1 e do estado durável do roteador.
 pub trait ChunkStore: Send + Sync {
     fn put_chunk(&self, cid: &str, data: &[u8]) -> Result<(), ChunkStorageError>;
@@ -62,6 +101,49 @@ pub trait ChunkStore: Send + Sync {
     ) -> Result<(), ChunkStorageError> {
         Err(ChunkStorageError::Persistence(
             "backend ChunkStore não implementa save_router_state".to_string(),
+        ))
+    }
+
+    /// Persiste incrementalmente um único passo da `InferenceChain` e, opcionalmente, o nonce
+    /// AFiR associado em transação durável `O(log N)` (append-only).
+    /// Implementações que não suportam persistência incremental falham de forma fechada.
+    fn append_router_step(
+        &self,
+        _step: &PersistedStepRecord,
+        _nonce: Option<&PersistedReplayNonce>,
+    ) -> Result<(), ChunkStorageError> {
+        Err(ChunkStorageError::Persistence(
+            "backend ChunkStore não implementa append_router_step".to_string(),
+        ))
+    }
+
+    /// Carrega todos os passos e nonces persistidos nas tabelas incrementais na inicialização.
+    fn load_incremental_router_state(
+        &self,
+    ) -> Result<Option<PersistedIncrementalRouterState>, ChunkStorageError> {
+        Err(ChunkStorageError::Persistence(
+            "backend ChunkStore não implementa load_incremental_router_state".to_string(),
+        ))
+    }
+
+    /// Lê apenas a linha legada em `omninode_router_state` para migração única no boot.
+    fn load_legacy_router_state(
+        &self,
+    ) -> Result<Option<PersistedRouterStateBytes>, ChunkStorageError> {
+        Err(ChunkStorageError::Persistence(
+            "backend ChunkStore não implementa load_legacy_router_state".to_string(),
+        ))
+    }
+
+    /// Migra atomicamente passos e nonces validados do formato legado para as tabelas
+    /// incrementais e remove a linha legada em `omninode_router_state`.
+    fn migrate_legacy_router_state(
+        &self,
+        _steps: &[PersistedStepRecord],
+        _nonces: &[PersistedReplayNonce],
+    ) -> Result<(), ChunkStorageError> {
+        Err(ChunkStorageError::Persistence(
+            "backend ChunkStore não implementa migrate_legacy_router_state".to_string(),
         ))
     }
 }
@@ -135,6 +217,17 @@ impl SqliteChunkStore {
                 version INTEGER NOT NULL,
                 chain_cbor BLOB NOT NULL,
                 replay_cbor BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS omninode_chain_steps (
+                step_index INTEGER PRIMARY KEY,
+                input_digest BLOB NOT NULL CHECK (length(input_digest) = 32),
+                output_digest BLOB NOT NULL CHECK (length(output_digest) = 32),
+                step_hash BLOB NOT NULL CHECK (length(step_hash) = 32)
+            );
+            CREATE TABLE IF NOT EXISTS omninode_replay_nonces (
+                session_id TEXT NOT NULL,
+                nonce BLOB NOT NULL CHECK (length(nonce) = 16),
+                PRIMARY KEY (session_id, nonce)
             );
             ",
         )
@@ -210,6 +303,80 @@ impl ChunkStore for SqliteChunkStore {
     }
 
     fn load_router_state(&self) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
+        if let Some(legacy) = self.load_legacy_router_state()? {
+            return Ok(Some(legacy));
+        }
+
+        let Some(inc) = self.load_incremental_router_state()? else {
+            return Ok(None);
+        };
+
+        let steps = inc
+            .steps
+            .into_iter()
+            .map(|record| {
+                InferenceStepNode::from_parts(
+                    record.step_index,
+                    Digest32(record.input_digest),
+                    Digest32(record.output_digest),
+                    Digest32(record.step_hash),
+                )
+            })
+            .collect();
+        let chain = InferenceChain::from_steps_unverified(steps);
+
+        let mut sessions: HashMap<String, Vec<[u8; 16]>> = HashMap::new();
+        for entry in inc.replay_nonces {
+            sessions
+                .entry(entry.session_id)
+                .or_default()
+                .push(entry.nonce);
+        }
+        let replay_snapshot = AfirReplaySnapshot { sessions };
+
+        let chain_cbor = to_canonical_cbor(&chain).map_err(|e| {
+            ChunkStorageError::Persistence(format!("falha ao codificar chain CBOR: {e}"))
+        })?;
+        let replay_cbor = to_canonical_cbor(&replay_snapshot).map_err(|e| {
+            ChunkStorageError::Persistence(format!("falha ao codificar replay CBOR: {e}"))
+        })?;
+        Ok(Some((chain_cbor, replay_cbor)))
+    }
+
+    fn save_router_state(
+        &self,
+        chain_cbor: &[u8],
+        replay_cbor: &[u8],
+    ) -> Result<(), ChunkStorageError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| ChunkStorageError::LockPoisoned)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        tx.execute("DELETE FROM omninode_chain_steps", [])
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        tx.execute("DELETE FROM omninode_replay_nonces", [])
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO omninode_router_state (id, version, chain_cbor, replay_cbor)
+             VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+                 version = excluded.version,
+                 chain_cbor = excluded.chain_cbor,
+                 replay_cbor = excluded.replay_cbor",
+            params![ROUTER_STATE_SCHEMA_VERSION, chain_cbor, replay_cbor],
+        )
+        .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        Ok(())
+    }
+
+    fn load_legacy_router_state(
+        &self,
+    ) -> Result<Option<PersistedRouterStateBytes>, ChunkStorageError> {
         if self.conn.is_poisoned() {
             return Err(ChunkStorageError::LockPoisoned);
         }
@@ -239,11 +406,17 @@ impl ChunkStore for SqliteChunkStore {
         }
     }
 
-    fn save_router_state(
+    fn append_router_step(
         &self,
-        chain_cbor: &[u8],
-        replay_cbor: &[u8],
+        step: &PersistedStepRecord,
+        nonce: Option<&PersistedReplayNonce>,
     ) -> Result<(), ChunkStorageError> {
+        let step_index = i64::try_from(step.step_index).map_err(|_| {
+            ChunkStorageError::Persistence(format!(
+                "step_index {} excede intervalo SQLite i64",
+                step.step_index
+            ))
+        })?;
         let mut conn = self
             .conn
             .lock()
@@ -252,15 +425,170 @@ impl ChunkStore for SqliteChunkStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
         tx.execute(
-            "INSERT INTO omninode_router_state (id, version, chain_cbor, replay_cbor)
-             VALUES (1, ?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET
-                 version = excluded.version,
-                 chain_cbor = excluded.chain_cbor,
-                 replay_cbor = excluded.replay_cbor",
-            params![ROUTER_STATE_SCHEMA_VERSION, chain_cbor, replay_cbor],
+            "INSERT INTO omninode_chain_steps (step_index, input_digest, output_digest, step_hash)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                step_index,
+                step.input_digest.as_slice(),
+                step.output_digest.as_slice(),
+                step.step_hash.as_slice(),
+            ],
         )
         .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        if let Some(nonce_rec) = nonce {
+            tx.execute(
+                "INSERT OR IGNORE INTO omninode_replay_nonces (session_id, nonce)
+                 VALUES (?1, ?2)",
+                params![nonce_rec.session_id.as_str(), nonce_rec.nonce.as_slice()],
+            )
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        Ok(())
+    }
+
+    fn load_incremental_router_state(
+        &self,
+    ) -> Result<Option<PersistedIncrementalRouterState>, ChunkStorageError> {
+        if self.conn.is_poisoned() {
+            return Err(ChunkStorageError::LockPoisoned);
+        }
+        let conn_mutex = self.read_conn.as_ref().unwrap_or(&self.conn);
+        let conn = conn_mutex
+            .lock()
+            .map_err(|_| ChunkStorageError::LockPoisoned)?;
+
+        let mut steps_stmt = conn
+            .prepare(
+                "SELECT step_index, input_digest, output_digest, step_hash
+                 FROM omninode_chain_steps
+                 ORDER BY step_index ASC",
+            )
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        let step_rows = steps_stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                ))
+            })
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+
+        let mut steps = Vec::new();
+        for row in step_rows {
+            let (raw_idx, raw_in, raw_out, raw_hash) =
+                row.map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+            let step_index = u64::try_from(raw_idx).map_err(|_| {
+                ChunkStorageError::Persistence(format!(
+                    "step_index negativo inválido em omninode_chain_steps: {raw_idx}"
+                ))
+            })?;
+            let input_digest: [u8; 32] = raw_in.try_into().map_err(|_| {
+                ChunkStorageError::Persistence(
+                    "input_digest inválido em omninode_chain_steps (esperado 32 bytes)".to_string(),
+                )
+            })?;
+            let output_digest: [u8; 32] = raw_out.try_into().map_err(|_| {
+                ChunkStorageError::Persistence(
+                    "output_digest inválido em omninode_chain_steps (esperado 32 bytes)"
+                        .to_string(),
+                )
+            })?;
+            let step_hash: [u8; 32] = raw_hash.try_into().map_err(|_| {
+                ChunkStorageError::Persistence(
+                    "step_hash inválido em omninode_chain_steps (esperado 32 bytes)".to_string(),
+                )
+            })?;
+            steps.push(PersistedStepRecord {
+                step_index,
+                input_digest,
+                output_digest,
+                step_hash,
+            });
+        }
+
+        let mut nonces_stmt = conn
+            .prepare(
+                "SELECT session_id, nonce
+                 FROM omninode_replay_nonces
+                 ORDER BY rowid ASC",
+            )
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        let nonce_rows = nonces_stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+
+        let mut replay_nonces = Vec::new();
+        for row in nonce_rows {
+            let (session_id, raw_nonce) =
+                row.map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+            let nonce: [u8; 16] = raw_nonce.try_into().map_err(|_| {
+                ChunkStorageError::Persistence(
+                    "nonce inválido em omninode_replay_nonces (esperado 16 bytes)".to_string(),
+                )
+            })?;
+            replay_nonces.push(PersistedReplayNonce { session_id, nonce });
+        }
+
+        if steps.is_empty() && replay_nonces.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(PersistedIncrementalRouterState {
+                steps,
+                replay_nonces,
+            }))
+        }
+    }
+
+    fn migrate_legacy_router_state(
+        &self,
+        steps: &[PersistedStepRecord],
+        nonces: &[PersistedReplayNonce],
+    ) -> Result<(), ChunkStorageError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| ChunkStorageError::LockPoisoned)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+
+        for step in steps {
+            let step_index = i64::try_from(step.step_index).map_err(|_| {
+                ChunkStorageError::Persistence(format!(
+                    "step_index {} excede intervalo SQLite i64 na migração legada",
+                    step.step_index
+                ))
+            })?;
+            tx.execute(
+                "INSERT OR IGNORE INTO omninode_chain_steps (step_index, input_digest, output_digest, step_hash)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    step_index,
+                    step.input_digest.as_slice(),
+                    step.output_digest.as_slice(),
+                    step.step_hash.as_slice(),
+                ],
+            )
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        }
+
+        for nonce_rec in nonces {
+            tx.execute(
+                "INSERT OR IGNORE INTO omninode_replay_nonces (session_id, nonce)
+                 VALUES (?1, ?2)",
+                params![nonce_rec.session_id.as_str(), nonce_rec.nonce.as_slice()],
+            )
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        }
+
+        tx.execute("DELETE FROM omninode_router_state WHERE id = 1", [])
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
         tx.commit()
             .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
         Ok(())
@@ -379,6 +707,55 @@ impl ChunkStorage {
             })?
     }
 
+    /// Persiste incrementalmente um único passo da `InferenceChain` e nonce opcional no SQLite WAL.
+    pub fn append_router_step(
+        &self,
+        step: &PersistedStepRecord,
+        nonce: Option<&PersistedReplayNonce>,
+    ) -> Result<(), ChunkStorageError> {
+        self.store.append_router_step(step, nonce)
+    }
+
+    /// Persiste incrementalmente um único passo da `InferenceChain` e nonce opcional de forma
+    /// assíncrona via `spawn_blocking`, sem bloquear workers Tokio nem reter travas do roteador.
+    pub async fn append_router_step_async(
+        &self,
+        step: PersistedStepRecord,
+        nonce: Option<PersistedReplayNonce>,
+    ) -> Result<(), ChunkStorageError> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.append_router_step(&step, nonce.as_ref()))
+            .await
+            .map_err(|err| {
+                ChunkStorageError::Persistence(format!(
+                    "falha na tarefa bloqueante de persistência incremental do roteador: {err}"
+                ))
+            })?
+    }
+
+    /// Carrega o estado incremental persistido nas tabelas `omninode_chain_steps` e `omninode_replay_nonces`.
+    pub fn load_incremental_router_state(
+        &self,
+    ) -> Result<Option<PersistedIncrementalRouterState>, ChunkStorageError> {
+        self.store.load_incremental_router_state()
+    }
+
+    /// Carrega apenas a linha legada em `omninode_router_state` para migração única na inicialização.
+    pub fn load_legacy_router_state(
+        &self,
+    ) -> Result<Option<PersistedRouterStateBytes>, ChunkStorageError> {
+        self.store.load_legacy_router_state()
+    }
+
+    /// Migra atomicamente o estado legado validado para as tabelas incrementais.
+    pub fn migrate_legacy_router_state(
+        &self,
+        steps: &[PersistedStepRecord],
+        nonces: &[PersistedReplayNonce],
+    ) -> Result<(), ChunkStorageError> {
+        self.store.migrate_legacy_router_state(steps, nonces)
+    }
+
     /// Lê um chunk por CID de forma assíncrona via `spawn_blocking`,
     /// com limite de concorrência (semáforo) e timeout.
     pub async fn get_by_cid_str_async(
@@ -481,6 +858,24 @@ mod tests {
             storage.save_router_state(b"chain", b"replay"),
             Err(ChunkStorageError::LockPoisoned)
         );
+        let dummy_step = PersistedStepRecord {
+            step_index: 0,
+            input_digest: [0u8; 32],
+            output_digest: [1u8; 32],
+            step_hash: [2u8; 32],
+        };
+        assert_eq!(
+            storage.append_router_step(&dummy_step, None),
+            Err(ChunkStorageError::LockPoisoned)
+        );
+        assert_eq!(
+            storage.load_incremental_router_state(),
+            Err(ChunkStorageError::LockPoisoned)
+        );
+        assert_eq!(
+            storage.load_legacy_router_state(),
+            Err(ChunkStorageError::LockPoisoned)
+        );
     }
 
     #[test]
@@ -516,6 +911,60 @@ mod tests {
                 reopened.load_router_state().unwrap(),
                 Some((b"chain-v2".to_vec(), b"replay-v2".to_vec()))
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_chunk_store_appends_steps_and_migrates_legacy_state_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-omninode-incremental-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_path = dir.join("omninode.db");
+
+        let step0 = PersistedStepRecord::from_step_node(&InferenceStepNode::new(
+            0,
+            Digest32([0x10; 32]),
+            Digest32([0x20; 32]),
+        ));
+        let step1 = PersistedStepRecord::from_step_node(&InferenceStepNode::new(
+            1,
+            Digest32([0x20; 32]),
+            Digest32([0x30; 32]),
+        ));
+        let nonce0 = PersistedReplayNonce {
+            session_id: "sess-a".to_string(),
+            nonce: [0xaa; 16],
+        };
+
+        {
+            let storage = ChunkStorage::open(&db_path).expect("abrir SQLite WAL");
+            assert_eq!(storage.load_incremental_router_state().unwrap(), None);
+            storage
+                .append_router_step(&step0, Some(&nonce0))
+                .expect("inserir passo 0");
+            storage
+                .append_router_step(&step1, None)
+                .expect("inserir passo 1");
+            // Inserção duplicada de step_index deve falhar fechado (append-only)
+            assert!(storage.append_router_step(&step0, None).is_err());
+        }
+
+        {
+            let reopened = ChunkStorage::open(&db_path).expect("reabrir SQLite WAL");
+            let loaded = reopened
+                .load_incremental_router_state()
+                .expect("carregar incremental")
+                .expect("estado incremental deve existir");
+            assert_eq!(loaded.steps, vec![step0.clone(), step1.clone()]);
+            assert_eq!(loaded.replay_nonces, vec![nonce0.clone()]);
+            assert_eq!(reopened.load_legacy_router_state().unwrap(), None);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

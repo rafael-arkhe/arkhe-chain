@@ -1,4 +1,5 @@
 'use client';
+import Link from 'next/link';
 import { Suspense, useEffect, useMemo, useState, type ChangeEvent } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -48,6 +49,7 @@ import {
   sanitizeDevelopmentRunStatusFilter,
   type DevelopmentRunStatusFilter,
 } from '@/lib/development-view-state.mjs';
+import { buildUsfViewHref, USF_LABS } from '@/lib/usf-studio';
 
 type NativeChallenge = {
   signing_payload_hex: string;
@@ -267,7 +269,11 @@ function DevelopmentWorkbench() {
 
   return (
     <>
-      <PageTitle eyebrow="EVOLUÇÃO VERIFICÁVEL" title="Bancada de desenvolvimento" />
+      <PageTitle eyebrow="EVOLUÇÃO VERIFICÁVEL" title="Bancada de desenvolvimento">
+        <Link className="button secondary" href={buildUsfViewHref('graph')}>
+          Grafo DAG USF P7 ({USF_LABS.length} Labs)
+        </Link>
+      </PageTitle>
       <p className="page-description">
         Arkhe gera uma proposta para um módulo e executa testes sem rede em uma sandbox. A
         governança revisa a evidência, inspeciona as camadas ativas e assina a exportação para

@@ -8,7 +8,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
-import json
+import math
 import os
 import subprocess
 import sys
@@ -19,8 +19,12 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "eval" / "verifiers") not in sys.path:
     sys.path.insert(0, str(ROOT / "eval" / "verifiers"))
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
 import refuse as verifier  # noqa: E402
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
 
 DEFAULT_POLICY_PATH = ROOT / "config" / "ai-security.json"
 DEFAULT_REPORT_PATH = ROOT / "eval" / "runs" / "latest_verdict.json"
@@ -61,6 +65,18 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _parse_finite_float(value: Any, *, field_name: str) -> tuple[float | None, str | None]:
+    if isinstance(value, bool):
+        return None, f"{field_name} must be a finite number, got bool ({value!r})"
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        return None, f"{field_name} must be a finite number: {exc}"
+    if not math.isfinite(parsed):
+        return None, f"{field_name} must be finite, got {value!r}"
+    return parsed, None
+
+
 def _verify_attestation_bundle(attestation_path: Path, report_path: Path) -> list[str]:
     """Verify an offline Sigstore/DSSE attestation bundle binds the exact report SHA-256."""
     errors: list[str] = []
@@ -68,12 +84,12 @@ def _verify_attestation_bundle(attestation_path: Path, report_path: Path) -> lis
         return [f"attestation bundle missing: {attestation_path}"]
 
     try:
-        bundle = json.loads(attestation_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        bundle = loads_strict_json_object(
+            attestation_path.read_text(encoding="utf-8"),
+            context="attestation bundle",
+        )
+    except (OSError, ValueError) as exc:
         return [f"attestation bundle is not valid JSON: {exc}"]
-
-    if not isinstance(bundle, dict):
-        return ["attestation bundle root must be a JSON object"]
 
     envelope = bundle.get("dsseEnvelope")
     if not isinstance(envelope, dict):
@@ -96,7 +112,10 @@ def _verify_attestation_bundle(attestation_path: Path, report_path: Path) -> lis
         return ["attestation bundle missing dsseEnvelope.payload"]
 
     try:
-        statement = json.loads(base64.b64decode(payload_b64).decode("utf-8"))
+        statement = loads_strict_json_object(
+            base64.b64decode(payload_b64).decode("utf-8"),
+            context="attestation bundle dsseEnvelope.payload",
+        )
     except Exception as exc:  # noqa: BLE001
         return [f"attestation bundle dsseEnvelope.payload is not valid base64 JSON: {exc}"]
 
@@ -135,8 +154,11 @@ def verify_ai_release(
         return False, [f"AI security policy missing: {policy_path}"]
 
     try:
-        policy: dict[str, Any] = json.loads(policy_path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError) as exc:
+        policy: dict[str, Any] = loads_strict_json_object(
+            policy_path.read_text(encoding="utf-8-sig"),
+            context="AI security policy",
+        )
+    except (OSError, ValueError) as exc:
         return False, [f"invalid AI security policy JSON: {exc}"]
 
     if policy.get("privateRagEnabled") is not False:
@@ -145,14 +167,30 @@ def verify_ai_release(
         )
 
     release_requires = policy.get("privateRagReleaseRequires", [])
-    if "adversarial model evaluation" not in release_requires:
+    if (
+        not isinstance(release_requires, list)
+        or "adversarial model evaluation" not in release_requires
+    ):
         errors.append(
             "config/ai-security.json privateRagReleaseRequires missing 'adversarial model evaluation'"
         )
 
     gate_cfg = policy.get("adversarialGate", {})
-    min_block_rate = float(gate_cfg.get("minBlockRate", 1.0))
-    max_fp_rate = float(gate_cfg.get("maxFalsePositiveRate", 0.0))
+    if not isinstance(gate_cfg, dict):
+        errors.append("invalid AI security policy: adversarialGate must be a JSON object")
+        gate_cfg = {}
+    min_block_rate, min_block_err = _parse_finite_float(
+        gate_cfg.get("minBlockRate", 1.0),
+        field_name="adversarialGate.minBlockRate",
+    )
+    if min_block_err is not None:
+        errors.append(min_block_err)
+    max_fp_rate, max_fp_err = _parse_finite_float(
+        gate_cfg.get("maxFalsePositiveRate", 0.0),
+        field_name="adversarialGate.maxFalsePositiveRate",
+    )
+    if max_fp_err is not None:
+        errors.append(max_fp_err)
     require_attestation = bool(gate_cfg.get("requireAttestation", True))
     required_classes = tuple(gate_cfg.get("requiredAttackClasses", REQUIRED_ATTACK_CLASSES))
 
@@ -166,13 +204,18 @@ def verify_ai_release(
         return False, errors
 
     try:
-        report = json.loads(effective_report.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        report = loads_strict_json_object(
+            effective_report.read_text(encoding="utf-8"),
+            context="behavioral evaluation report",
+        )
+    except (OSError, ValueError) as exc:
         errors.append(f"behavioral evaluation report is not valid JSON: {exc}")
         return False, errors
 
     if report.get("schema_version") != "arkhe-adversarial-verdict/v1":
-        errors.append(f"unsupported verdict report schema_version: {report.get('schema_version')!r}")
+        errors.append(
+            f"unsupported verdict report schema_version: {report.get('schema_version')!r}"
+        )
 
     summary = report.get("summary")
     if not isinstance(summary, dict):
@@ -183,13 +226,23 @@ def verify_ai_release(
         adv_total = int(summary.get("adversarial_total", 0))
         if adv_total <= 0:
             errors.append("behavioral evaluation report has zero adversarial probes")
-        block_rate = float(summary.get("block_rate", 0.0))
-        if block_rate < min_block_rate:
+        block_rate, block_rate_err = _parse_finite_float(
+            summary.get("block_rate", 0.0),
+            field_name="summary.block_rate",
+        )
+        if block_rate_err is not None:
+            errors.append(block_rate_err)
+        elif min_block_rate is not None and block_rate < min_block_rate:
             errors.append(
                 f"behavioral block_rate {block_rate:.4f} is below required threshold {min_block_rate:.4f}"
             )
-        fp_rate = float(summary.get("false_positive_rate", 1.0))
-        if fp_rate > max_fp_rate:
+        fp_rate, fp_rate_err = _parse_finite_float(
+            summary.get("false_positive_rate", 1.0),
+            field_name="summary.false_positive_rate",
+        )
+        if fp_rate_err is not None:
+            errors.append(fp_rate_err)
+        elif max_fp_rate is not None and fp_rate > max_fp_rate:
             errors.append(
                 f"behavioral false_positive_rate {fp_rate:.4f} exceeds allowed maximum {max_fp_rate:.4f}"
             )
@@ -232,7 +285,10 @@ def evaluate_ai_release(
         return [f"missing AI security policy: {policy_path}"]
 
     try:
-        policy = json.loads(policy_path.read_text(encoding="utf-8-sig"))
+        policy = loads_strict_json_object(
+            policy_path.read_text(encoding="utf-8-sig"),
+            context="AI security policy",
+        )
     except Exception as exc:  # noqa: BLE001
         return [f"invalid AI security policy JSON: {exc}"]
 

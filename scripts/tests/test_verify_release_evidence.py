@@ -3579,6 +3579,7 @@ def _extract_rust_const_str_slice(rust_path: Path, const_name: str) -> tuple[str
 def test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na() -> None:
     """Garante paridade exata de allowlist POL-G1 entre Rust e Python, rejeitando global/na e slugs livres."""
     import copy
+    import re
 
     gov_rs = ROOT / "governance" / "arkhe-governance" / "src" / "political_economy.rs"
     obs_rs = ROOT / "probes" / "arkhe-observability" / "src" / "lib.rs"
@@ -3639,6 +3640,23 @@ def test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na() -> None:
         errors = []
         ev.validate_pol_g1_bundle(payload, errors)
         assert any(e["code"] == rgc.EVIDENCE_POL_G1_SEGMENT_INVALID for e in errors), bad_sector
+
+    # 5. Fonte única de cálculo HHI: arkhe-observability delega para arkhe_governance::political_economy::compute_hhi_bps
+    # sem duplicar o laço aritmético `sum_sq`.
+    obs_src = obs_rs.read_text(encoding="utf-8")
+    hhi_fn_match = re.search(
+        r"pub fn compute_pol_g1_hhi_bps\b.*?^\}",
+        obs_src,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert hhi_fn_match is not None, f"compute_pol_g1_hhi_bps não encontrada em {obs_rs}"
+    hhi_fn_body = hhi_fn_match.group(0)
+    assert "arkhe_governance::political_economy::compute_hhi_bps" in hhi_fn_body, (
+        "compute_pol_g1_hhi_bps deve delegar para a fonte única em arkhe-governance"
+    )
+    assert "sum_sq" not in hhi_fn_body, (
+        "compute_pol_g1_hhi_bps não deve duplicar o laço aritmético de HHI em arkhe-observability"
+    )
 
 
 def test_pol_g2_canonical_schema_enforces_four_dimensions_f0_i08_and_tcb() -> None:

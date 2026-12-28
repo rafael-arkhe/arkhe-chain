@@ -311,3 +311,61 @@ fn test_belief_state_snapshot_rejects_unprovenanced_fact_and_respects_retraction
     let tampered_json = canonical_json.replace("fact-alpha", "fact-adulterado");
     assert!(verify_belief_state_snapshot_json(&tampered_json).is_err());
 }
+
+#[tokio::test]
+async fn episode_proof_bundle_rejects_unknown_fields() {
+    use arkhe_memory::EpisodeProofBundle;
+
+    let graph = Arc::new(WormGraph::new());
+    let env = admitted_envelope(42);
+    graph.append_verified(env.clone()).await.unwrap();
+
+    let memory = EpisodicMemory::new(graph);
+    let ep = memory
+        .append_verified(Digest32([7; 32]), Digest32([8; 32]), env.record_hash)
+        .await
+        .unwrap();
+    let bundle = memory.prove_episode(ep.episode_hash).await.unwrap();
+
+    // Round-trip válido sem campos extras.
+    let ep_value = serde_json::to_value(&ep).unwrap();
+    let decoded_ep: Episode = serde_json::from_value(ep_value.clone()).unwrap();
+    assert_eq!(decoded_ep, ep);
+
+    let bundle_value = serde_json::to_value(&bundle).unwrap();
+    let decoded_bundle: EpisodeProofBundle = serde_json::from_value(bundle_value.clone()).unwrap();
+    assert_eq!(decoded_bundle, bundle);
+
+    // Campo desconhecido em Episode deve ser rejeitado fail-closed.
+    let mut bad_ep = ep_value;
+    bad_ep
+        .as_object_mut()
+        .unwrap()
+        .insert("extra_field".into(), serde_json::json!(123));
+    assert!(
+        serde_json::from_value::<Episode>(bad_ep).is_err(),
+        "Episode deve rejeitar campo desconhecido"
+    );
+
+    // Campo desconhecido na raiz de EpisodeProofBundle deve ser rejeitado fail-closed.
+    let mut bad_bundle_root = bundle_value.clone();
+    bad_bundle_root
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected_root_field".into(), serde_json::json!("forged"));
+    assert!(
+        serde_json::from_value::<EpisodeProofBundle>(bad_bundle_root).is_err(),
+        "EpisodeProofBundle deve rejeitar campo desconhecido na raiz"
+    );
+
+    // Campo desconhecido no Episode aninhado dentro de EpisodeProofBundle deve ser rejeitado.
+    let mut bad_bundle_nested = bundle_value;
+    bad_bundle_nested["episode"]
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected_nested_field".into(), serde_json::json!(true));
+    assert!(
+        serde_json::from_value::<EpisodeProofBundle>(bad_bundle_nested).is_err(),
+        "EpisodeProofBundle deve rejeitar campo desconhecido no Episode aninhado"
+    );
+}
