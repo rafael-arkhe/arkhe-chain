@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import time
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,6 +63,40 @@ DEFAULT_MAX_FORGETTING = 0.15
 DEFAULT_MAX_WEIGHT_DELTA_BPS = 5000
 
 
+def _parse_strict_finite_float(token: str, *, reason: str = "invalid_strict_json") -> float:
+    """Converte literal float JSON garantindo finitude IEEE-754 (rejeita overflow como `1e309`/`-1e309`)."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise EvaluationReceiptError(
+            f"FAIL_CLOSED: valor numérico JSON não finito (overflow IEEE-754) proibido: {token!r}.",
+            reason=reason,
+        )
+    return value
+
+
+def _reject_lone_surrogates(value: Any, *, reason: str = "invalid_strict_json") -> Any:
+    """Valida UTF-8 estrito em todas as chaves e strings decodificadas, rejeitando surrogates isolados."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise EvaluationReceiptError(
+                f"FAIL_CLOSED: string JSON inválida em UTF-8 estrito (surrogate isolado): {exc}.",
+                reason=reason,
+            ) from exc
+        return value
+    if isinstance(value, list):
+        for item in value:
+            _reject_lone_surrogates(item, reason=reason)
+        return value
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _reject_lone_surrogates(key, reason=reason)
+            _reject_lone_surrogates(item, reason=reason)
+        return value
+    return value
+
+
 def _strict_json_loads(raw: str, *, reason: str = "invalid_strict_json") -> Any:
     """Desserializa JSON em modo fail-closed (disciplina F0.1).
 
@@ -82,21 +117,39 @@ def _strict_json_loads(raw: str, *, reason: str = "invalid_strict_json") -> Any:
 
     def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
+        seen_nfc: dict[str, str] = {}
         for key, value in pairs:
             if key in result:
                 raise EvaluationReceiptError(
                     f"FAIL_CLOSED: chave JSON duplicada proibida: {key!r}.",
                     reason=reason,
                 )
+            try:
+                key.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise EvaluationReceiptError(
+                    f"FAIL_CLOSED: chave JSON inválida em UTF-8 estrito (surrogate isolado): {exc}.",
+                    reason=reason,
+                ) from exc
+            nfc_key = unicodedata.normalize("NFC", key)
+            if nfc_key in seen_nfc:
+                raise EvaluationReceiptError(
+                    "FAIL_CLOSED: colisão de chaves JSON após normalização NFC: "
+                    f"{seen_nfc[nfc_key]!r} vs {key!r} -> {nfc_key!r}.",
+                    reason=reason,
+                )
+            seen_nfc[nfc_key] = key
             result[key] = value
         return result
 
     try:
-        return json.loads(
+        parsed = json.loads(
             raw,
             parse_constant=_reject_non_finite_constant,
+            parse_float=lambda token: _parse_strict_finite_float(token, reason=reason),
             object_pairs_hook=_reject_duplicate_keys,
         )
+        return _reject_lone_surrogates(parsed, reason=reason)
     except EvaluationReceiptError:
         raise
     except json.JSONDecodeError as exc:
