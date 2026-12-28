@@ -216,7 +216,7 @@ class PretrainingArchContractError(ExperimentContractError):
         message: str,
         *,
         reason: str = "pretraining_arch_contract_violation",
-        invariant: str = "F0-I03",
+        invariant: str | None = "F0-I03",
     ) -> None:
         super().__init__(message, reason=reason, invariant=invariant)
 
