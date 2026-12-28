@@ -105,9 +105,42 @@ class StrictJsonF01Error(ValueError):
 
 def _reject_non_finite_json_constant(token: str) -> NoReturn:
     """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
-    raise ValueError(
-        f"FAIL_CLOSED: constante JSON não-finita proibida pela disciplina AACA/F0.1: {token}"
+    raise StrictJsonF01Error(
+        f"FAIL_CLOSED: constante JSON não-finita proibida pela disciplina AACA/F0.1: {token}",
+        reason=STRICT_JSON_REASON_NON_FINITE,
     )
+
+
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal numérico JSON em `float` O(1), rejeitando overflow IEEE-754 para não-finito."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise StrictJsonF01Error(
+            "FAIL_CLOSED: literal numérico JSON não-finito (overflow IEEE-754) "
+            f"proibido pela disciplina AACA/F0.1: {token!r}",
+            reason=STRICT_JSON_REASON_NON_FINITE,
+        )
+    return value
+
+
+def _validate_decoded_json_utf8_iterative(root: Any) -> None:
+    """Valida iterativamente em O(N) que todas as strings decodificadas são UTF-8 válidas (sem surrogates)."""
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise StrictJsonF01Error(
+                    "FAIL_CLOSED: string JSON decodificada com surrogate/UTF-8 inválido "
+                    "proibida pela disciplina AACA/F0.1",
+                    reason=STRICT_JSON_REASON_INVALID_UTF8,
+                ) from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -118,13 +151,21 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         try:
             key.encode("utf-8", errors="strict")
         except UnicodeEncodeError as exc:
-            raise ValueError(
-                "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+            raise StrictJsonF01Error(
+                "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1",
+                reason=STRICT_JSON_REASON_INVALID_UTF8,
             ) from exc
         nfc_key = unicodedata.normalize("NFC", key)
-        if key in result or nfc_key in seen_nfc:
-            raise ValueError(
-                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+        if key in result:
+            raise StrictJsonF01Error(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}",
+                reason=STRICT_JSON_REASON_DUPLICATE_KEY,
+            )
+        if nfc_key in seen_nfc:
+            raise StrictJsonF01Error(
+                "FAIL_CLOSED: colisão de chaves JSON após normalização NFC "
+                f"proibida pela disciplina AACA/F0.1: {nfc_key!r}",
+                reason=STRICT_JSON_REASON_NFC_KEY_COLLISION,
             )
         seen_nfc.add(nfc_key)
         result[key] = value
@@ -138,25 +179,55 @@ def loads_strict_json(
 ) -> Any:
     """Desserializa JSON em modo estrito fail-closed (AACA/F0.1).
 
-    Rejeita UTF-8 inválido, constantes não-finitas (`NaN`, `Infinity`, `-Infinity`)
-    e chaves duplicadas em objetos JSON (incluindo colisões após normalização NFC).
+    Rejeita UTF-8 inválido, surrogates isolados decodificados (validação iterativa O(N)),
+    constantes não-finitas (`NaN`, `Infinity`, `-Infinity`), overflow numérico IEEE-754
+    (`parse_float` finito O(1)) e chaves duplicadas em objetos JSON (incluindo colisões
+    após normalização NFC).
     """
     if not isinstance(raw_text, str):
-        raise ValueError(
-            f"FAIL_CLOSED: entrada JSON estrita AACA/F0.1 deve ser str, obtido {type(raw_text).__name__}"
+        raise StrictJsonF01Error(
+            f"FAIL_CLOSED: entrada JSON estrita AACA/F0.1 deve ser str, obtido {type(raw_text).__name__}",
+            reason=STRICT_JSON_REASON_INVALID_INPUT,
         )
     try:
         raw_text.encode("utf-8", errors="strict")
     except UnicodeEncodeError as exc:
-        raise ValueError(
-            "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+        raise StrictJsonF01Error(
+            "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1",
+            reason=STRICT_JSON_REASON_INVALID_UTF8,
         ) from exc
-    return json.loads(
+
+    if parse_float is None:
+        effective_parse_float: Callable[[str], Any] = _parse_strict_finite_float
+    else:
+
+        def _checked_custom_parse_float(token: str) -> Any:
+            value = parse_float(token)
+            is_finite_fn = getattr(value, "is_finite", None)
+            if isinstance(value, float) and not math.isfinite(value):
+                raise StrictJsonF01Error(
+                    "FAIL_CLOSED: literal numérico JSON não-finito proibido pela disciplina AACA/F0.1: "
+                    f"{token!r}",
+                    reason=STRICT_JSON_REASON_NON_FINITE,
+                )
+            if callable(is_finite_fn) and not is_finite_fn():
+                raise StrictJsonF01Error(
+                    "FAIL_CLOSED: literal numérico JSON não-finito proibido pela disciplina AACA/F0.1: "
+                    f"{token!r}",
+                    reason=STRICT_JSON_REASON_NON_FINITE,
+                )
+            return value
+
+        effective_parse_float = _checked_custom_parse_float
+
+    parsed = json.loads(
         raw_text,
         parse_constant=_reject_non_finite_json_constant,
         object_pairs_hook=_reject_duplicate_json_keys,
-        parse_float=parse_float,
+        parse_float=effective_parse_float,
     )
+    _validate_decoded_json_utf8_iterative(parsed)
+    return parsed
 
 
 def loads_strict_json_object(
@@ -167,12 +238,16 @@ def loads_strict_json_object(
 ) -> dict[str, Any]:
     """Desserializa um objeto JSON em modo estrito fail-closed (AACA/F0.1).
 
-    Rejeita UTF-8 inválido, `NaN`/`Infinity`, chaves duplicadas (inclusive colisões
-    pós-NFC) e payloads cuja raiz não seja um objeto JSON (`dict`).
+    Rejeita UTF-8 inválido, surrogates isolados decodificados, `NaN`/`Infinity`,
+    overflow numérico IEEE-754, chaves duplicadas (inclusive colisões pós-NFC)
+    e payloads cuja raiz não seja um objeto JSON (`dict`).
     """
     parsed = loads_strict_json(raw_text, parse_float=parse_float)
     if not isinstance(parsed, dict):
-        raise ValueError(f"FAIL_CLOSED: {context} deve conter um objeto JSON")
+        raise StrictJsonF01Error(
+            f"FAIL_CLOSED: {context} deve conter um objeto JSON",
+            reason=STRICT_JSON_REASON_NON_OBJECT_ROOT,
+        )
     return parsed
 
 
