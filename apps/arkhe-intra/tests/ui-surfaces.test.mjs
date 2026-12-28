@@ -5931,10 +5931,16 @@ test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos can
     'SlideOverDialog',
     'ArkheDrawer',
     'CopyButton',
+    'Empty',
+    'SearchFilterField',
     'LiveStatus',
     'Notice',
     'Badge',
     'QueryPanelState',
+    'filterUsfNegVectors',
+    'hasActiveUsfListFilters',
+    'aria-live="polite"',
+    'Limpar filtros',
     'USF_NO_SECURITY_AUTHORITY_LABEL',
     'USF_POLICY_ENGINE_ID',
     'USF_FREEZE_GATE_STATUS',
@@ -5960,6 +5966,26 @@ test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos can
   ]) {
     assert.ok(usfPageSrc.includes(requiredToken), `app/usf/page.tsx deve conter "${requiredToken}"`);
   }
+  assert.doesNotMatch(
+    usfPageSrc,
+    /<input\b[^>]*usf-search/,
+    'app/usf/page.tsx não pode usar <input> cru com classe .usf-search',
+  );
+  assert.equal(
+    usfPageSrc.includes('className="usf-search"'),
+    false,
+    'app/usf/page.tsx deve remover className="usf-search" artesanal',
+  );
+  assert.equal(
+    (usfPageSrc.match(/<SearchFilterField\b/g) || []).length,
+    3,
+    'app/usf/page.tsx deve renderizar 3 SearchFilterField (Laboratórios, Vetores NEG e Achados XCF)',
+  );
+  assert.equal(
+    (usfPageSrc.match(/<Empty\b/g) || []).length,
+    3,
+    'app/usf/page.tsx deve renderizar 3 estados vazios <Empty> com recuperação em 1 clique',
+  );
 });
 
 test('USF P7 integração no repositório: deep-links, GET /api/usf/snapshot, observabilidade e páginas conectadas', () => {

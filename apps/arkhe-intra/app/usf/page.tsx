@@ -24,7 +24,9 @@ import {
   detectDependencyCycles,
   evaluateTemporaryCleanup,
   filterUsfLabs,
+  filterUsfNegVectors,
   filterXcfFindings,
+  hasActiveUsfListFilters,
   reconcileQuarantineRecord,
   resolveUsfViewId,
   simulateAtomicPublish,
@@ -95,11 +97,13 @@ import {
   ArkheDrawer,
   Badge,
   CopyButton,
+  Empty,
   LiveStatus,
   LoadingCards,
   Notice,
   PageTitle,
   QueryPanelState,
+  SearchFilterField,
 } from '@/components/ui';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
@@ -341,18 +345,10 @@ function UsfUnifiedStudioContent() {
     () => fsTests.filter(t => fsCatFilter === 'ALL' || t.category === fsCatFilter),
     [fsTests, fsCatFilter],
   );
-  const filteredNegVectors = useMemo(() => {
-    const q = negSearch.trim().toLowerCase();
-    return negVectors.filter(v => {
-      if (negBucketFilter !== 'ALL' && v.bucket !== negBucketFilter) return false;
-      if (!q) return true;
-      return (
-        v.id.toLowerCase().includes(q) ||
-        v.group.toLowerCase().includes(q) ||
-        v.description.toLowerCase().includes(q)
-      );
-    });
-  }, [negVectors, negBucketFilter, negSearch]);
+  const filteredNegVectors = useMemo(
+    () => filterUsfNegVectors(negVectors, negBucketFilter, negSearch),
+    [negVectors, negBucketFilter, negSearch],
+  );
   const fsPassCount = useMemo(() => fsTests.filter(t => t.verdict === 'PASS').length, [fsTests]);
   const negPassCount = useMemo(
     () => negVectors.filter(v => v.verdict === 'PASS').length,
@@ -366,6 +362,9 @@ function UsfUnifiedStudioContent() {
     () => filterXcfFindings(USF_XCF_FINDINGS, xcfSeverity, xcfSearch),
     [xcfSeverity, xcfSearch],
   );
+  const hasLabFilters = hasActiveUsfListFilters(labFamily, labSearch);
+  const hasNegFilters = hasActiveUsfListFilters(negBucketFilter, negSearch);
+  const hasXcfFilters = hasActiveUsfListFilters(xcfSeverity, xcfSearch);
   const activeXcf = useMemo(
     () => USF_XCF_FINDINGS.find(f => f.id === xcfSelectedId) ?? null,
     [xcfSelectedId],
@@ -607,67 +606,106 @@ function UsfUnifiedStudioContent() {
                     </button>
                   ))}
                 </div>
-                <input
-                  type="search"
-                  className="usf-search"
-                  aria-label="Pesquisar laboratórios por ID, nome ou escopo"
-                  placeholder="Buscar por ID, nome ou escopo…"
-                  value={labSearch}
-                  onChange={event => setLabSearch(event.target.value)}
-                />
+                <div className="usf-filters">
+                  <SearchFilterField
+                    id="usf-lab-search"
+                    className="api-tokens-search"
+                    ariaLabel="Pesquisar laboratórios por ID, nome ou escopo"
+                    placeholder="Buscar por ID, nome ou escopo…"
+                    clearLabel="Limpar busca de laboratórios"
+                    value={labSearch}
+                    onChange={setLabSearch}
+                    searchIconSize={16}
+                    clearIconSize={15}
+                  />
+                  {hasLabFilters ? (
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={() => {
+                        setLabFamily('ALL');
+                        setLabSearch('');
+                      }}
+                    >
+                      Limpar filtros
+                    </button>
+                  ) : null}
+                  <span className="api-tokens-filter-count" aria-live="polite">
+                    Exibindo {filteredLabs.length} de {USF_LABS.length} laboratórios
+                  </span>
+                </div>
               </div>
 
               <div className="usf-split">
-                <div className="usf-table-wrap">
-                  <table className="usf-table">
-                    <thead>
-                      <tr>
-                        <th scope="col">ID</th>
-                        <th scope="col">Laboratório</th>
-                        <th scope="col">Escopo</th>
-                        <th scope="col">Perfis</th>
-                        <th scope="col">Status</th>
-                        <th scope="col">Ação</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {filteredLabs.map(lab => (
-                        <tr key={lab.id}>
-                          <td className="usf-mono">{lab.id}</td>
-                          <td>
-                            <strong>{lab.name}</strong>
-                            <div>
-                              <small>Família {lab.family}</small>
-                            </div>
-                          </td>
-                          <td>{lab.scope}</td>
-                          <td className="usf-mono">{lab.profiles}</td>
-                          <td>
-                            <span
-                              className="usf-pill"
-                              data-tone={lab.status === 'DESIGN_DEFINED' ? 'info' : undefined}
-                            >
-                              {lab.status}
-                            </span>
-                          </td>
-                          <td>
-                            <button
-                              type="button"
-                              className="button secondary"
-                              aria-pressed={selectedLab.id === lab.id}
-                              onClick={() => {
-                                setSelectedLabId(lab.id);
-                                setLiveMessage(`Laboratório ${lab.id} selecionado no inspetor.`);
-                              }}
-                            >
-                              Inspecionar
-                            </button>
-                          </td>
+                {filteredLabs.length === 0 ? (
+                  <Empty title="Nenhum laboratório corresponde aos filtros">
+                    <p>
+                      Ajuste a família selecionada ou o termo de busca para visualizar os 25
+                      laboratórios canônicos.
+                    </p>
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={() => {
+                        setLabFamily('ALL');
+                        setLabSearch('');
+                      }}
+                    >
+                      Limpar filtros
+                    </button>
+                  </Empty>
+                ) : (
+                  <div className="usf-table-wrap">
+                    <table className="usf-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">ID</th>
+                          <th scope="col">Laboratório</th>
+                          <th scope="col">Escopo</th>
+                          <th scope="col">Perfis</th>
+                          <th scope="col">Status</th>
+                          <th scope="col">Ação</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                      </thead>
+                      <tbody>
+                        {filteredLabs.map(lab => (
+                          <tr key={lab.id}>
+                            <td className="usf-mono">{lab.id}</td>
+                            <td>
+                              <strong>{lab.name}</strong>
+                              <div>
+                                <small>Família {lab.family}</small>
+                              </div>
+                            </td>
+                            <td>{lab.scope}</td>
+                            <td className="usf-mono">{lab.profiles}</td>
+                            <td>
+                              <span
+                                className="usf-pill"
+                                data-tone={lab.status === 'DESIGN_DEFINED' ? 'info' : undefined}
+                              >
+                                {lab.status}
+                              </span>
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="button secondary"
+                                aria-pressed={selectedLab.id === lab.id}
+                                onClick={() => {
+                                  setSelectedLabId(lab.id);
+                                  setLiveMessage(`Laboratório ${lab.id} selecionado no inspetor.`);
+                                }}
+                              >
+                                Inspecionar
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
 
                 <aside className="panel" aria-label="Inspetor de perfil de isolamento FS-ADR-003">
                   <p className="eyebrow">INSPETOR DE ISOLAMENTO · FS-ADR-003</p>
@@ -1902,14 +1940,32 @@ function UsfUnifiedStudioContent() {
                       ))}
                     </div>
                     <div className="usf-filters">
-                      <input
-                        type="search"
-                        className="usf-search"
-                        aria-label="Pesquisar vetores negativos NEG-001 a NEG-035"
+                      <SearchFilterField
+                        id="usf-neg-search"
+                        className="api-tokens-search"
+                        ariaLabel="Pesquisar vetores negativos NEG-001 a NEG-035"
                         placeholder="Buscar NEG-001..035…"
+                        clearLabel="Limpar busca de vetores NEG"
                         value={negSearch}
-                        onChange={event => setNegSearch(event.target.value)}
+                        onChange={setNegSearch}
+                        searchIconSize={16}
+                        clearIconSize={15}
                       />
+                      {hasNegFilters ? (
+                        <button
+                          type="button"
+                          className="button secondary"
+                          onClick={() => {
+                            setNegBucketFilter('ALL');
+                            setNegSearch('');
+                          }}
+                        >
+                          Limpar filtros
+                        </button>
+                      ) : null}
+                      <span className="api-tokens-filter-count" aria-live="polite">
+                        Exibindo {filteredNegVectors.length} de {negVectors.length} vetores NEG
+                      </span>
                       <button
                         type="button"
                         className="button"
@@ -1924,55 +1980,74 @@ function UsfUnifiedStudioContent() {
                       </button>
                     </div>
                   </div>
-                  <div className="usf-table-wrap">
-                    <table className="usf-table">
-                      <thead>
-                        <tr>
-                          <th scope="col">Teste</th>
-                          <th scope="col">Grupo</th>
-                          <th scope="col">Cenário Adversarial (Seção 4.4)</th>
-                          <th scope="col">Resultado Esperado</th>
-                          <th scope="col">Veredicto</th>
-                          <th scope="col">Contrato</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {filteredNegVectors.map(v => (
-                          <tr key={v.id}>
-                            <td className="usf-mono">{v.id}</td>
-                            <td className="usf-mono">{v.group}</td>
-                            <td>{v.description}</td>
-                            <td className="usf-mono">{v.expected}</td>
-                            <td>
-                              <span
-                                className="usf-pill"
-                                data-tone={v.verdict === 'PASS' ? 'success' : undefined}
-                              >
-                                {v.verdict}
-                              </span>
-                            </td>
-                            <td>
-                              <button
-                                type="button"
-                                className="button secondary"
-                                aria-haspopup="dialog"
-                                onClick={() =>
-                                  setEvidenceTarget({
-                                    id: v.id,
-                                    expected: v.expected,
-                                    verdict: v.verdict,
-                                    description: `${v.group}: ${v.description}`,
-                                  })
-                                }
-                              >
-                                Contrato
-                              </button>
-                            </td>
+                  {filteredNegVectors.length === 0 ? (
+                    <Empty title="Nenhum vetor negativo corresponde aos filtros">
+                      <p>
+                        Ajuste o grupo selecionado ou o termo de busca para visualizar os 35 vetores
+                        negativos UCC.
+                      </p>
+                      <button
+                        type="button"
+                        className="button secondary"
+                        onClick={() => {
+                          setNegBucketFilter('ALL');
+                          setNegSearch('');
+                        }}
+                      >
+                        Limpar filtros
+                      </button>
+                    </Empty>
+                  ) : (
+                    <div className="usf-table-wrap">
+                      <table className="usf-table">
+                        <thead>
+                          <tr>
+                            <th scope="col">Teste</th>
+                            <th scope="col">Grupo</th>
+                            <th scope="col">Cenário Adversarial (Seção 4.4)</th>
+                            <th scope="col">Resultado Esperado</th>
+                            <th scope="col">Veredicto</th>
+                            <th scope="col">Contrato</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                        </thead>
+                        <tbody>
+                          {filteredNegVectors.map(v => (
+                            <tr key={v.id}>
+                              <td className="usf-mono">{v.id}</td>
+                              <td className="usf-mono">{v.group}</td>
+                              <td>{v.description}</td>
+                              <td className="usf-mono">{v.expected}</td>
+                              <td>
+                                <span
+                                  className="usf-pill"
+                                  data-tone={v.verdict === 'PASS' ? 'success' : undefined}
+                                >
+                                  {v.verdict}
+                                </span>
+                              </td>
+                              <td>
+                                <button
+                                  type="button"
+                                  className="button secondary"
+                                  aria-haspopup="dialog"
+                                  onClick={() =>
+                                    setEvidenceTarget({
+                                      id: v.id,
+                                      expected: v.expected,
+                                      verdict: v.verdict,
+                                      description: `${v.group}: ${v.description}`,
+                                    })
+                                  }
+                                >
+                                  Contrato
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </div>
               ) : null}
 
@@ -2086,66 +2161,105 @@ function UsfUnifiedStudioContent() {
                     </button>
                   ))}
                 </div>
-                <input
-                  type="search"
-                  className="usf-search"
-                  aria-label="Pesquisar achados XCF por ID, título ou domínio"
-                  placeholder="Buscar XCF-001..009…"
-                  value={xcfSearch}
-                  onChange={event => setXcfSearch(event.target.value)}
-                />
+                <div className="usf-filters">
+                  <SearchFilterField
+                    id="usf-xcf-search"
+                    className="api-tokens-search"
+                    ariaLabel="Pesquisar achados XCF por ID, título ou domínio"
+                    placeholder="Buscar XCF-001..009…"
+                    clearLabel="Limpar busca de achados XCF"
+                    value={xcfSearch}
+                    onChange={setXcfSearch}
+                    searchIconSize={16}
+                    clearIconSize={15}
+                  />
+                  {hasXcfFilters ? (
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={() => {
+                        setXcfSeverity('ALL');
+                        setXcfSearch('');
+                      }}
+                    >
+                      Limpar filtros
+                    </button>
+                  ) : null}
+                  <span className="api-tokens-filter-count" aria-live="polite">
+                    Exibindo {filteredXcf.length} de {USF_XCF_FINDINGS.length} achados XCF
+                  </span>
+                </div>
               </div>
 
-              <div className="usf-table-wrap">
-                <table className="usf-table">
-                  <thead>
-                    <tr>
-                      <th scope="col">ID</th>
-                      <th scope="col">Severidade</th>
-                      <th scope="col">Domínios</th>
-                      <th scope="col">Título &amp; Risco</th>
-                      <th scope="col">Testes</th>
-                      <th scope="col">Ação</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredXcf.map(item => (
-                      <tr key={item.id}>
-                        <td className="usf-mono">{item.id}</td>
-                        <td>
-                          <span
-                            className="usf-pill"
-                            data-tone={item.severity === 'BLOCKER' ? 'danger' : 'warn'}
-                          >
-                            {item.severity}
-                          </span>
-                        </td>
-                        <td className="usf-mono">{item.domains}</td>
-                        <td>
-                          <strong>{item.title}</strong>
-                          <div>
-                            <small>{item.risk}</small>
-                          </div>
-                        </td>
-                        <td className="usf-mono">{item.tests.length} ref(s)</td>
-                        <td>
-                          <button
-                            type="button"
-                            className="button secondary"
-                            aria-haspopup="dialog"
-                            onClick={event => {
-                              xcfReturnFocusRef.current = event.currentTarget;
-                              setXcfSelectedId(item.id);
-                            }}
-                          >
-                            {xcfReviewedIds.has(item.id) ? 'Inspecionar (Revisado)' : 'Inspecionar'}
-                          </button>
-                        </td>
+              {filteredXcf.length === 0 ? (
+                <Empty title="Nenhum achado XCF corresponde aos filtros">
+                  <p>
+                    Ajuste a severidade selecionada ou o termo de busca para visualizar os achados
+                    XCF-001..009.
+                  </p>
+                  <button
+                    type="button"
+                    className="button secondary"
+                    onClick={() => {
+                      setXcfSeverity('ALL');
+                      setXcfSearch('');
+                    }}
+                  >
+                    Limpar filtros
+                  </button>
+                </Empty>
+              ) : (
+                <div className="usf-table-wrap">
+                  <table className="usf-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">ID</th>
+                        <th scope="col">Severidade</th>
+                        <th scope="col">Domínios</th>
+                        <th scope="col">Título &amp; Risco</th>
+                        <th scope="col">Testes</th>
+                        <th scope="col">Ação</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody>
+                      {filteredXcf.map(item => (
+                        <tr key={item.id}>
+                          <td className="usf-mono">{item.id}</td>
+                          <td>
+                            <span
+                              className="usf-pill"
+                              data-tone={item.severity === 'BLOCKER' ? 'danger' : 'warn'}
+                            >
+                              {item.severity}
+                            </span>
+                          </td>
+                          <td className="usf-mono">{item.domains}</td>
+                          <td>
+                            <strong>{item.title}</strong>
+                            <div>
+                              <small>{item.risk}</small>
+                            </div>
+                          </td>
+                          <td className="usf-mono">{item.tests.length} ref(s)</td>
+                          <td>
+                            <button
+                              type="button"
+                              className="button secondary"
+                              aria-haspopup="dialog"
+                              onClick={event => {
+                                xcfReturnFocusRef.current = event.currentTarget;
+                                setXcfSelectedId(item.id);
+                              }}
+                            >
+                              {xcfReviewedIds.has(item.id) ? 'Inspecionar (Revisado)' : 'Inspecionar'}
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </section>
           ) : null}
 
