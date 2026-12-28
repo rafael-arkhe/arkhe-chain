@@ -23,18 +23,26 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from release_governance_contract import loads_strict_json  # noqa: E402
+
 DEFAULT_VERSION = "0.1.0"
 DEFAULT_ARCH = "amd64"
 DEFAULT_SOURCE_DATE_EPOCH = 1760000000
 CHECKSUMS_SCHEMA = "arkhe-linux-checksums/v1"
 CHECKSUMS_FILENAMES: frozenset[str] = frozenset({"SHA256SUMS", "SHA256SUMS.json"})
 _SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_ZERO_SHA256 = "0" * 64
 FORBIDDEN_SECRET_FILENAMES: frozenset[str] = frozenset(
     {"credentials.json", "accounts.json", "intra.sqlite", ".env.local"}
 )
@@ -61,16 +69,52 @@ def _validate_version(version: str) -> str:
     return version
 
 
+def _is_forbidden_secret_filename(filename: str) -> bool:
+    return (
+        filename in FORBIDDEN_SECRET_FILENAMES
+        or filename.endswith(".private.pem")
+        or filename.endswith(".secret")
+        or ".secret." in filename
+    )
+
+
+def _validate_flat_artifact_name(raw_name: object) -> str:
+    if not isinstance(raw_name, str) or not raw_name:
+        raise RuntimeError(f"FAIL_CLOSED: nome de artefato Linux inválido: {raw_name!r}")
+    if "/" in raw_name or "\\" in raw_name or ":" in raw_name or "\x00" in raw_name:
+        raise RuntimeError(f"FAIL_CLOSED: caminho inseguro em manifesto Linux: {raw_name!r}")
+    pure = PurePosixPath(raw_name)
+    if (
+        pure.is_absolute()
+        or pure.as_posix() != raw_name
+        or len(pure.parts) != 1
+        or Path(raw_name).name != raw_name
+        or raw_name in {".", ".."}
+        or raw_name in CHECKSUMS_FILENAMES
+    ):
+        raise RuntimeError(
+            f"FAIL_CLOSED: nome de artefato não permitido no manifesto: {raw_name!r}"
+        )
+    return raw_name
+
+
+def _validate_sha256_hex(raw_digest: object, context: str) -> str:
+    if (
+        not isinstance(raw_digest, str)
+        or _SHA256_HEX_RE.fullmatch(raw_digest) is None
+        or raw_digest == _ZERO_SHA256
+    ):
+        raise RuntimeError(f"FAIL_CLOSED: SHA-256 inválido ou zerado em {context}: {raw_digest!r}")
+    return raw_digest
+
+
 def _assert_no_secrets(staging_root: Path) -> None:
     for path in sorted(staging_root.rglob("*")):
+        if path.is_symlink():
+            raise RuntimeError(f"FAIL_CLOSED: symlink proibido no pacote Linux: {path}")
         if not path.is_file():
             continue
-        if (
-            path.name in FORBIDDEN_SECRET_FILENAMES
-            or path.name.endswith(".private.pem")
-            or path.name.endswith(".secret")
-            or ".secret." in path.name
-        ):
+        if _is_forbidden_secret_filename(path.name):
             raise RuntimeError(f"FAIL_CLOSED: arquivo sensível proibido no pacote Linux: {path}")
         if path.suffix.lower() in {".json", ".txt", ".sh", ".desktop"}:
             text = path.read_text(encoding="utf-8", errors="ignore")
@@ -381,113 +425,69 @@ def build_linux_packages(
     }
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Constrói objeto JSON em O(N) tempo/espaço rejeitando chaves duplicadas."""
-    obj: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValueError(f"FAIL_CLOSED: chave JSON duplicada detectada: {key!r}")
-        obj[key] = value
-    return obj
-
-
-def _reject_non_finite_json_constant(constant: str) -> Any:
-    """Rejeita constantes JSON não finitas (NaN, Infinity, -Infinity)."""
-    raise ValueError(f"FAIL_CLOSED: constante JSON não finita proibida: {constant!r}")
-
-
-def _loads_strict_json(raw_text: str) -> Any:
-    """Desserializa JSON em modo estrito fail-closed em O(N)."""
-    return json.loads(
-        raw_text,
-        object_pairs_hook=_reject_duplicate_json_keys,
-        parse_constant=_reject_non_finite_json_constant,
-    )
-
-
-def _validate_artifact_filename(name: Any) -> str:
-    """Valida nome de artefato plano sem path traversal nem arquivos reservados."""
-    if (
-        not isinstance(name, str)
-        or not name
-        or name in {".", ".."}
-        or name in CHECKSUMS_FILENAMES
-        or "/" in name
-        or "\\" in name
-        or "\x00" in name
-        or Path(name).name != name
-    ):
-        raise RuntimeError(f"FAIL_CLOSED: nome de artefato inválido ou path traversal: {name!r}")
-    return name
-
-
-def _validate_sha256_digest(digest: Any, *, label: str) -> str:
-    """Valida digest SHA-256 estritamente em hexadecimal minúsculo (64 caracteres)."""
-    if not isinstance(digest, str) or _SHA256_HEX_RE.fullmatch(digest) is None:
-        raise RuntimeError(f"FAIL_CLOSED: digest SHA-256 inválido em {label}: {digest!r}")
-    return digest
-
-
 def verify_linux_packages(dist_dir: Path) -> dict[str, Any]:
     """Valida em modo fail-closed os artefatos Linux (`.deb`, `.AppImage`) e checksums SHA-256."""
     if not dist_dir.exists() or dist_dir.is_symlink() or not dist_dir.is_dir():
         raise RuntimeError(
-            f"FAIL_CLOSED: diretório de saída inválido ou symlink proibido: {dist_dir}"
+            f"FAIL_CLOSED: diretório de distribuição Linux inválido ou symlink: {dist_dir}"
         )
     resolved = dist_dir.resolve()
     sums_txt = resolved / "SHA256SUMS"
     sums_json_path = resolved / "SHA256SUMS.json"
-    if sums_txt.is_symlink() or sums_json_path.is_symlink():
-        raise RuntimeError(f"FAIL_CLOSED: symlink proibido em arquivo de checksums em {resolved}")
-    if not sums_txt.is_file() or not sums_json_path.is_file():
-        raise RuntimeError(f"FAIL_CLOSED: SHA256SUMS ou SHA256SUMS.json ausente em {resolved}")
+    if (
+        sums_txt.is_symlink()
+        or not sums_txt.is_file()
+        or sums_json_path.is_symlink()
+        or not sums_json_path.is_file()
+    ):
+        raise RuntimeError(
+            f"FAIL_CLOSED: SHA256SUMS ou SHA256SUMS.json ausente ou symlink em {resolved}"
+        )
 
     # 1. Varredura O(F) do diretório de saída: rejeita symlinks, subdiretórios e entradas não regulares.
-    actual_files: set[str] = set()
-    for entry in resolved.iterdir():
+    disk_artifacts: set[str] = set()
+    for entry in sorted(resolved.iterdir()):
         if entry.is_symlink():
-            raise RuntimeError(f"FAIL_CLOSED: symlink proibido no diretório de saída: {entry.name}")
+            raise RuntimeError(f"FAIL_CLOSED: symlink proibido em {resolved}: {entry.name}")
         if entry.is_dir():
             raise RuntimeError(
                 f"FAIL_CLOSED: subdiretório não permitido no diretório de saída: {entry.name}"
             )
         if not entry.is_file():
             raise RuntimeError(
-                f"FAIL_CLOSED: entrada não regular proibida no diretório de saída: {entry.name}"
+                f"FAIL_CLOSED: entrada não regular proibida no inventário fechado: {entry.name}"
             )
+        if not entry.resolve().is_relative_to(resolved):
+            raise RuntimeError(f"FAIL_CLOSED: arquivo fora do diretório de distribuição: {entry}")
         if entry.name not in CHECKSUMS_FILENAMES:
-            actual_files.add(entry.name)
+            disk_artifacts.add(entry.name)
 
     # 2. Bloqueio fail-closed contra arquivos ou material sensível no diretório de saída.
     _assert_no_secrets(resolved)
 
-    # 3. Parse JSON estrito O(N) e validação de schema/digests em SHA256SUMS.json.
+    # 3. Parse JSON estrito O(N) via release_governance_contract e validação de schema/digests.
     try:
-        sums_json = _loads_strict_json(sums_json_path.read_text(encoding="utf-8"))
+        sums_json = loads_strict_json(sums_json_path.read_text(encoding="utf-8"))
     except ValueError as exc:
         detail = str(exc)
         if not detail.startswith("FAIL_CLOSED:"):
-            detail = f"FAIL_CLOSED: SHA256SUMS.json inválido: {detail}"
+            detail = f"FAIL_CLOSED: JSON inválido em SHA256SUMS.json: {detail}"
         raise RuntimeError(detail) from exc
 
-    if not isinstance(sums_json, dict):
-        raise RuntimeError("FAIL_CLOSED: SHA256SUMS.json deve ser um objeto JSON.")
-    if sums_json.get("schema") != CHECKSUMS_SCHEMA:
-        raise RuntimeError(
-            f"FAIL_CLOSED: schema inválido em SHA256SUMS.json: {sums_json.get('schema')!r}"
-        )
+    if not isinstance(sums_json, dict) or sums_json.get("schema") != CHECKSUMS_SCHEMA:
+        raise RuntimeError("FAIL_CLOSED: SHA256SUMS.json com schema inválido ou ausente.")
+
     raw_declared_files = sums_json.get("files")
     if not isinstance(raw_declared_files, dict) or len(raw_declared_files) < 2:
         raise RuntimeError("FAIL_CLOSED: SHA256SUMS.json inválido ou incompleto.")
 
     declared_files: dict[str, str] = {}
     for raw_name, raw_digest in raw_declared_files.items():
-        name = _validate_artifact_filename(raw_name)
-        digest = _validate_sha256_digest(raw_digest, label=f"SHA256SUMS.json[{name!r}]")
-        declared_files[name] = digest
+        name = _validate_flat_artifact_name(raw_name)
+        declared_files[name] = _validate_sha256_hex(raw_digest, f"SHA256SUMS.json[{name!r}]")
 
     # 4. Parse O(F) de SHA256SUMS sem linhas duplicadas e igualdade estrita com SHA256SUMS.json["files"].
-    txt_files: dict[str, str] = {}
+    txt_entries: dict[str, str] = {}
     for raw in sums_txt.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line:
@@ -495,25 +495,24 @@ def verify_linux_packages(dist_dir: Path) -> dict[str, Any]:
         parts = line.split("  ", 1)
         if len(parts) != 2:
             raise RuntimeError(f"FAIL_CLOSED: linha malformada em SHA256SUMS: {line!r}")
-        raw_sha, raw_name = parts
-        expected_sha = _validate_sha256_digest(raw_sha, label=f"SHA256SUMS[{raw_name!r}]")
-        name = _validate_artifact_filename(raw_name)
-        if name in txt_files:
+        expected_sha = _validate_sha256_hex(parts[0], f"SHA256SUMS[{parts[1]!r}]")
+        name = _validate_flat_artifact_name(parts[1])
+        if name in txt_entries:
             raise RuntimeError(f"FAIL_CLOSED: entrada duplicada em SHA256SUMS: {name!r}")
-        txt_files[name] = expected_sha
+        txt_entries[name] = expected_sha
 
-    if txt_files != declared_files:
+    if txt_entries != declared_files:
         raise RuntimeError(
             "FAIL_CLOSED: divergência entre entradas de SHA256SUMS e SHA256SUMS.json['files']."
         )
 
-    # 5. Igualdade estrita entre arquivos reais no diretório de saída e arquivos declarados.
+    # 5. Inventário fechado de 3 vias: disco == SHA256SUMS == SHA256SUMS.json["files"].
     declared_names = set(declared_files.keys())
-    if actual_files != declared_names:
-        extra = sorted(actual_files - declared_names)
-        missing = sorted(declared_names - actual_files)
+    if disk_artifacts != declared_names:
+        extra = sorted(disk_artifacts - declared_names)
+        missing = sorted(declared_names - disk_artifacts)
         raise RuntimeError(
-            "FAIL_CLOSED: divergência entre arquivos no diretório de saída e SHA256SUMS.json "
+            "FAIL_CLOSED: inventário fechado divergente entre disco, SHA256SUMS e SHA256SUMS.json "
             f"(extras={extra}, ausentes={missing})."
         )
 
@@ -523,10 +522,10 @@ def verify_linux_packages(dist_dir: Path) -> dict[str, Any]:
     has_appimage = False
     for name in sorted(declared_files):
         expected_sha = declared_files[name]
-        candidate = resolved / name
-        if candidate.is_symlink():
-            raise RuntimeError(f"FAIL_CLOSED: symlink proibido no artefato: {name}")
-        target = candidate.resolve()
+        raw_target = resolved / name
+        if raw_target.is_symlink():
+            raise RuntimeError(f"FAIL_CLOSED: symlink proibido como artefato Linux: {name}")
+        target = raw_target.resolve()
         if target.parent != resolved or not target.is_file():
             raise RuntimeError(f"FAIL_CLOSED: artefato ausente ou fora do diretório: {name}")
         actual_sha = sha256_file(target)
@@ -539,7 +538,7 @@ def verify_linux_packages(dist_dir: Path) -> dict[str, Any]:
             dpkg_deb = shutil.which("dpkg-deb")
             if dpkg_deb is None:
                 raise RuntimeError(
-                    "FAIL_CLOSED: dpkg-deb é obrigatório para verificação do pacote .deb."
+                    "FAIL_CLOSED: dpkg-deb é obrigatório para verificação de pacotes .deb."
                 )
             info = subprocess.run(
                 [dpkg_deb, "--info", str(target)],
@@ -557,6 +556,19 @@ def verify_linux_packages(dist_dir: Path) -> dict[str, Any]:
             )
             if contents.returncode != 0 or "usr/bin/arkhe" not in contents.stdout:
                 raise RuntimeError(f"FAIL_CLOSED: conteúdo .deb incompleto: {contents.stderr}")
+            for content_line in contents.stdout.splitlines():
+                stripped_line = content_line.strip()
+                if not stripped_line:
+                    continue
+                if stripped_line.startswith("l"):
+                    raise RuntimeError(
+                        f"FAIL_CLOSED: symlink proibido dentro do pacote .deb: {stripped_line}"
+                    )
+                member_name = PurePosixPath(stripped_line.split()[-1]).name
+                if _is_forbidden_secret_filename(member_name):
+                    raise RuntimeError(
+                        f"FAIL_CLOSED: arquivo sensível proibido dentro do pacote .deb: {member_name}"
+                    )
         elif name.endswith(".AppImage"):
             has_appimage = True
             mode = target.stat().st_mode
@@ -568,10 +580,24 @@ def verify_linux_packages(dist_dir: Path) -> dict[str, Any]:
                 text=True,
                 check=False,
             )
-            if probe.returncode != 0 or '"status":"PASS"' not in probe.stdout:
+            if probe.returncode != 0:
                 raise RuntimeError(
                     f"FAIL_CLOSED: AppImage falhou no smoke test doctor: {probe.stderr or probe.stdout}"
                 )
+            try:
+                doctor_payload = loads_strict_json(probe.stdout)
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"FAIL_CLOSED: saída JSON inválida no smoke test doctor do AppImage: {exc}"
+                ) from exc
+            if not isinstance(doctor_payload, dict) or doctor_payload.get("status") != "PASS":
+                raise RuntimeError(
+                    f"FAIL_CLOSED: AppImage falhou no smoke test doctor: {probe.stderr or probe.stdout}"
+                )
+        else:
+            raise RuntimeError(
+                f"FAIL_CLOSED: formato de artefato Linux não suportado no inventário fechado: {name}"
+            )
         checked += 1
 
     if not (has_deb and has_appimage):

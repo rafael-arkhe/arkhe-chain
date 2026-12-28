@@ -95,7 +95,7 @@ function isPlainObject(value) {
 /**
  * Valida fail-closed que uma string é UTF-16 bem-formada (conversível sem perdas para UTF-8),
  * rejeitando surrogates UTF-16 isolados (`U+D800..U+DFFF`) antes da normalização Unicode NFC
- * e serialização JCS (RFC 8785 / disciplina F0.1).
+ * e serialização JCS (RFC 8785 / disciplina F0.1), impedindo substituição silenciosa por U+FFFD.
  *
  * Complexidade: $O(L)$ sobre o comprimento da string (com fast-path $O(1)$ para strings
  * ASCII/Latin1 no V8 via `String.prototype.isWellFormed()`).
@@ -110,7 +110,7 @@ export function assertWellFormedUtf8String(value, context = 'string') {
   }
   if (!value.isWellFormed()) {
     throw new RangeError(
-      `FAIL_CLOSED: string malformada (surrogate UTF-16 isolado) rejeitada em ${context}.`,
+      `FAIL_CLOSED: string malformada (surrogate UTF-16 isolado, UTF-8 inválido) rejeitada em ${context}.`,
     );
   }
   return value;
@@ -1094,8 +1094,8 @@ export function purgeExpiredIntraIdentityRecords(connection, nowMs = Date.now(),
           table: 'credential_requests',
           strategy: 'delete',
           whereSql:
-            "status IN ('rejected','approved') AND (EXISTS (SELECT 1 FROM credential_invitations ci WHERE ci.id = credential_requests.invitation_id AND ci.expires_at <= ?) OR COALESCE(reviewed_at, created_at) <= ?)",
-          params: [now, requestCutoffIso],
+            "status IN ('rejected','approved') AND (EXISTS (SELECT 1 FROM credential_invitations ci WHERE ci.id = credential_requests.invitation_id AND ci.expires_at <= ?) OR (reviewed_at <= ? OR (reviewed_at IS NULL AND created_at <= ?)))",
+          params: [now, requestCutoffIso, requestCutoffIso],
           skipIfMissing: true,
         },
         {
@@ -1117,7 +1117,7 @@ export function purgeExpiredIntraIdentityRecords(connection, nowMs = Date.now(),
           table: 'account_recovery_requests',
           strategy: 'delete',
           whereSql:
-            "status != 'pending' AND (NOT EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id) OR EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id AND g.expires <= ?))",
+            "(status < 'pending' OR status > 'pending') AND (NOT EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id) OR EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id AND g.expires <= ?))",
           params: [now],
           skipIfMissing: true,
         },

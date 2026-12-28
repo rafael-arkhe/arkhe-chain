@@ -404,14 +404,50 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("constante JSON não finita proibida", stderr_buf.getvalue())
 
-        # 8. Contrato direto dos helpers _strict_json_loads e _strict_json_dumps.
+        # 8. Contrato direto dos helpers _strict_json_loads e _strict_json_dumps
+        #    (incluindo F0.1: overflow IEEE-754 1e309/-1e309, surrogates isolados e colisão NFC).
         with self.assertRaises(EvaluationReceiptError):
             _strict_json_loads('{"v": -Infinity}')
         with self.assertRaises(EvaluationReceiptError):
             _strict_json_loads('{"a": {"k": 1, "k": 2}}')
+        for bad_f01_json in (
+            '{"v": 1e309}',
+            '{"v": -1e309}',
+            '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+            '{"s": "\\ud800"}',
+            '{"s": "\ud800"}',
+            '{"nested": ["ok", "\\udfff"]}',
+        ):
+            with self.assertRaises(EvaluationReceiptError):
+                _strict_json_loads(bad_f01_json)
         with self.assertRaises(EvaluationReceiptError):
             _strict_json_dumps({"x": float("inf")})
         self.assertEqual(_strict_json_loads(_strict_json_dumps({"ok": True})), {"ok": True})
+
+        # 9. Checkpoint com overflow IEEE-754 e colisão NFC deve falhar fechado.
+        ckpt_overflow_path = self.tmp_dir / "checkpoint_overflow.json"
+        ckpt_overflow_path.write_text('{"weights": [1.0, 1e309, 0.5, 0.25]}', encoding="utf-8")
+        with self.assertRaises(EvaluationReceiptError) as ctx_ckpt_ov:
+            _load_checkpoint_artifact(ckpt_overflow_path)
+        self.assertEqual(ctx_ckpt_ov.exception.reason, "invalid_checkpoint_json")
+
+        ckpt_nfc_path = self.tmp_dir / "checkpoint_nfc.json"
+        ckpt_nfc_path.write_text(
+            '{"weights": [1.0, 0.0, 0.0, 0.0], "caf\\u00e9": 1, "cafe\\u0301": 2}',
+            encoding="utf-8",
+        )
+        with self.assertRaises(EvaluationReceiptError) as ctx_ckpt_nfc:
+            _load_checkpoint_artifact(ckpt_nfc_path)
+        self.assertEqual(ctx_ckpt_nfc.exception.reason, "invalid_checkpoint_json")
+
+        suite_sur_path = self.tmp_dir / "heldout_surrogate.json"
+        suite_sur_path.write_text(
+            '{"suite_id": "\\ud800", "probes": [{"input": [1.0, 0.0, 0.0, 0.0], "target": 1.0}]}',
+            encoding="utf-8",
+        )
+        with self.assertRaises(EvaluationReceiptError) as ctx_suite_sur:
+            _load_heldout_suite(suite_sur_path)
+        self.assertEqual(ctx_suite_sur.exception.reason, "invalid_heldout_suite_json")
 
 
 if __name__ == "__main__":

@@ -787,15 +787,26 @@ test('buildPurgeReceipt enforces NFC-JCS canonicalization, rejects NaN/negative 
     /placeholder/i,
   );
 
-  // 5. Rejeição fail-closed de surrogates UTF-16 isolados (U+D800..U+DFFF) antes de NFC/JCS
-  assert.equal(assertWellFormedUtf8String('escopo-ok-\uD83D\uDE00', 'teste'), 'escopo-ok-😀');
-  for (const malformed of ['\ud800', '\udfff', 'prefix-\ud800-suffix', 'prefix-\udfff-suffix', '\udfff\ud800']) {
+  // 5. Rejeição fail-closed de surrogates UTF-16 isolados (U+D800..U+DFFF) em assertWellFormedUtf8String,
+  //    canonicalizeJcsValue, sha256Canonical, assertClosedKeys e buildPurgeReceipt antes de NFC/JCS
+  const loneSurrogates = [
+    '\ud800',
+    '\udfff',
+    'prefix-\ud800',
+    '\udfff-suffix',
+    'prefix-\ud800-suffix',
+    'prefix-\udfff-suffix',
+    '\udfff\ud800',
+  ];
+  for (const malformed of loneSurrogates) {
+    assert.throws(() => assertWellFormedUtf8String(malformed), /FAIL_CLOSED[\s\S]*surrogate/i);
     assert.throws(() => assertWellFormedUtf8String(malformed, 'teste'), /FAIL_CLOSED[\s\S]*surrogate/i);
     assert.throws(() => canonicalizeJcsValue(malformed), /FAIL_CLOSED[\s\S]*surrogate/i);
     assert.throws(() => canonicalizeJcsValue({ [malformed]: 'ok' }), /FAIL_CLOSED[\s\S]*surrogate/i);
     assert.throws(() => canonicalizeJcsValue({ key: malformed }), /FAIL_CLOSED[\s\S]*surrogate/i);
     assert.throws(() => sha256Canonical({ [malformed]: 1 }), /FAIL_CLOSED[\s\S]*surrogate/i);
     assert.throws(() => sha256Canonical({ key: malformed }), /FAIL_CLOSED[\s\S]*surrogate/i);
+    assert.throws(() => assertClosedKeys({ [malformed]: 1 }, [malformed]), /FAIL_CLOSED[\s\S]*surrogate/i);
     assert.throws(
       () => assertClosedKeys({ [malformed]: 1 }, ['scope'], 'teste'),
       /FAIL_CLOSED[\s\S]*surrogate/i,
@@ -819,7 +830,10 @@ test('buildPurgeReceipt enforces NFC-JCS canonicalization, rejects NaN/negative 
       /FAIL_CLOSED[\s\S]*surrogate/i,
     );
   }
-  // Pares surrogates válidos (caracteres fora do BMP) permanecem aceitos no pipeline UTF-8 -> NFC -> JCS
+  // Pares surrogates válidos (plano suplementar Unicode, ex.: U+1F600) permanecem aceitos no pipeline UTF-8 -> NFC -> JCS
+  assert.equal(assertWellFormedUtf8String('escopo-ok-\uD83D\uDE00', 'teste'), 'escopo-ok-😀');
+  assert.equal(assertWellFormedUtf8String('ok-\ud83d\ude00'), 'ok-\ud83d\ude00');
+  assert.equal(canonicalizeJcsValue('ok-\ud83d\ude00'), 'ok-\ud83d\ude00');
   assert.match(sha256Canonical({ emoji: '😀' }), /^[a-f0-9]{64}$/);
 });
 
