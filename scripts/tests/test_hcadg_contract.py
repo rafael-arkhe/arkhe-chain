@@ -90,6 +90,24 @@ PRIMARY_SOURCE_YEAR_RE = re.compile(r"\b(?:18|19|20)\d{2}\b")
 DOMAIN_ID_PATTERN = r"^H(0[1-9]|[1-7][0-9]|8[0-8])$"
 DOMAIN_ID_RE = re.compile(DOMAIN_ID_PATTERN)
 FAMILY_K_DOMAIN_IDS = tuple(f"H{i:02d}" for i in range(81, 89))
+FAMILY_K_PILOT_DOMAIN_IDS: tuple[str, ...] = ("H82", "H83", "H88")
+FAMILY_K_PENDING_DOMAIN_IDS: tuple[str, ...] = ("H81", "H84", "H85", "H86", "H87")
+FAMILY_K_PILOT_CONSUMER_TEST_NODE_ID = (
+    "scripts/tests/test_hcadg_contract.py::test_family_k_pilot_acceptance_cards"
+)
+REQUIRED_ACCEPTANCE_CARD_FIELDS: tuple[str, ...] = (
+    "card_id",
+    "status",
+    "human_factors_topic_id",
+    "runtime_control_id",
+    "runtime_control_refs",
+    "consumer_test_refs",
+    "positive_criterion",
+    "negative_criterion",
+    "anti_anthropomorphism_invariants",
+    "non_anthropomorphism_boundary",
+    "epistemic_scope_note",
+)
 SCIENTIFIC_RIGOR_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(1, 8))
 ANTI_ANTHROPOMORPHISM_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(8, 15))
 CONSUMER_TEST_NODE_ID = (
@@ -2089,7 +2107,8 @@ def _run_family_k_and_anti_anthropomorphism_checks() -> None:
         dom = domains_by_id[did]
         assert dom["family_id"] == "K"
         assert dom["epistemic_status"] == "UNASSESSED"
-        assert dom["acceptance_card_status"] == "PENDING"
+        expected_card_status = "SPECIFIED" if did in FAMILY_K_PILOT_DOMAIN_IDS else "PENDING"
+        assert dom["acceptance_card_status"] == expected_card_status
         assert dom["applicable"] is None
         assert dom["name"].strip()
         assert dom["research_question"].strip()
@@ -3291,6 +3310,30 @@ def validate_human_factors_repertoire(
                 raise ValueError(f"domínios HCADG desconhecidos em {entry_id}: {unknown_domains}")
 
     return registry
+
+
+def validate_family_k_pilot_acceptance_cards(
+    domain_reg: dict[str, Any],
+    *,
+    repo_root: Path,
+    valid_invariant_ids: set[str],
+    repertoire_topics_by_id: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Contrato fail-closed para os Acceptance Cards piloto da Família K (H82, H83 e H88).
+
+    Verifica separação de autoridade (`authority=false`, `frozen=false`), preservação do piloto
+    Fase F9 (`H50`, `H53`, `H65`), escopo estrito `family_k_pilot_domains == ("H82", "H83", "H88")`,
+    manutenção dos 5/8 domínios não-piloto (`H81`, `H84`, `H85`, `H86`, `H87`) em `PENDING`,
+    existência em disco das referências de controle HITL (`runtime_control_refs`) e testes
+    consumidores (`consumer_test_refs`), sincronização bidirecional com `HUMAN-FACTORS-REPERTOIRE-v1.md`,
+    fronteiras anti-antropomórficas (`HCADG-I08..I14`) e disciplina epistêmica (`HCADG-I57`).
+
+    Raises:
+        ValueError: Quando qualquer critério estrutural, referencial ou epistêmico for violado.
+    """
+    raise NotImplementedError(
+        "validate_family_k_pilot_acceptance_cards será implementado no commit 2"
+    )
 
 
 class TestHcadgContract(unittest.TestCase):
