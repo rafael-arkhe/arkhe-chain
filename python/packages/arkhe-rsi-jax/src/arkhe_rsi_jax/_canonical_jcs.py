@@ -145,6 +145,29 @@ def _reject_json_constant(constant: str) -> Any:
     )
 
 
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal float JSON rejeitando overflow IEEE-754 (ex.: ``1e309``, ``-1e309``)."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise CanonicalJcsError(
+            "Literal numérico JSON não finito (overflow IEEE-754) proibido (RFC 8259 / F0-I03): "
+            f"{token!r}",
+            reason="invalid_jcs_non_finite_number",
+        )
+    return value
+
+
+def _normalize_strict_utf8_value(value: Any) -> Any:
+    """Valida UTF-8 estrito (rejeita surrogates isolados) e normaliza strings decodificadas em NFC."""
+    if isinstance(value, str):
+        return _jcs_normalize_utf8_nfc(value)
+    if isinstance(value, list):
+        return [_normalize_strict_utf8_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _normalize_strict_utf8_value(item) for key, item in value.items()}
+    return value
+
+
 def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """Rejeita chaves duplicadas literais e colisões após normalização Unicode NFC."""
     result: dict[str, Any] = {}
@@ -170,10 +193,14 @@ def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def strict_json_loads(raw: str | bytes | bytearray) -> Any:
     """Decodifica JSON em modo fail-closed (RFC 8259 / RFC 8785 / ``F0-I03``).
 
-    Contrato normativo:
-    - Aceita ``str``, ``bytes`` ou ``bytearray`` (decodificando UTF-8 estrito);
-    - Rejeita constantes numéricas não finitas (``NaN``, ``Infinity``, ``-Infinity``)
-      com ``CanonicalJcsError(reason="invalid_jcs_non_finite_number")``;
+    Contrato normativo (F0.1 / F0.2):
+    - Aceita ``str``, ``bytes`` ou ``bytearray`` sob validação UTF-8 estrita, rejeitando
+      *lone surrogates* literais ou escapados (``\\ud800``..``\\udfff``) com
+      ``CanonicalJcsError(reason="invalid_jcs_utf8_string")``;
+    - Rejeita constantes numéricas não finitas (``NaN``, ``Infinity``, ``-Infinity``) e
+      *overflow* IEEE-754 (ex.: ``1e309``, ``-1e309``) com
+      ``CanonicalJcsError(reason="invalid_jcs_non_finite_number")``;
+    - Normaliza todas as chaves e valores string decodificados em Unicode NFC;
     - Rejeita chaves duplicadas literais com
       ``CanonicalJcsError(reason="json_duplicate_key")``;
     - Rejeita colisões de chaves após normalização Unicode NFC com
