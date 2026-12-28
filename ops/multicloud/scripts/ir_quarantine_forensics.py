@@ -555,9 +555,12 @@ class AlertContext:
         )
 
     def to_dict(self) -> dict[str, Any]:
+        effective_severity = self.severity
+        if self.requires_l5 and effective_severity.strip().lower() not in MANDATORY_L5_SEVERITIES:
+            effective_severity = "critical"
         payload: dict[str, Any] = {
             "alertname": self.alertname,
-            "severity": self.severity,
+            "severity": effective_severity,
             "severity_level": self.severity_level,
             "category": self.category,
             "target_scope": self.target_scope.value,
@@ -1413,17 +1416,31 @@ def _verify_target_containment_entry(
                     context_label=f"{context_prefix}tenant_containment",
                     findings=findings,
                 )
+            tc_actions = tenant_containment.get("actions")
+            if (
+                not isinstance(tc_actions, list)
+                or not all(isinstance(action, str) for action in tc_actions)
+                or not REQUIRED_TENANT_CONTAINMENT_ACTIONS.issubset(tc_actions)
+            ):
+                findings.append(
+                    VerificationFinding(
+                        code=TENANT_CONTAINMENT_ACTIONS_MISSING_CODE,
+                        path=rel,
+                        message=(
+                            f"{context_prefix}tenant_containment.actions deve ser uma lista de "
+                            f"strings contendo {sorted(REQUIRED_TENANT_CONTAINMENT_ACTIONS)} "
+                            f"(obtido: {tc_actions!r})."
+                        ),
+                    )
+                )
         containment_actions = entry.get("containment_actions")
         action_names = {
             item.get("action") for item in (containment_actions or []) if isinstance(item, dict)
         }
-        if not {
-            "enforce_tenant_trace_throttle_l2",
-            "revoke_tenant_credentials_l3",
-        }.issubset(action_names):
+        if not REQUIRED_TENANT_CONTAINMENT_ACTIONS.issubset(action_names):
             findings.append(
                 VerificationFinding(
-                    code="TENANT_CONTAINMENT_ACTIONS_MISSING",
+                    code=TENANT_CONTAINMENT_ACTIONS_MISSING_CODE,
                     path=rel,
                     message=(
                         f"{context_prefix}Plano em escopo 'tenant' deve registrar ações TRACE L2/L3 "
@@ -1702,6 +1719,40 @@ def _verify_target_containment_entry(
                         ),
                     )
                 )
+            if target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
+                expected_instance = (
+                    target_entry.get("instance") if isinstance(target_entry, dict) else None
+                )
+                rh_target_instance = runtime_halt.get("target_instance")
+                if (
+                    not isinstance(expected_instance, str)
+                    or not expected_instance.strip()
+                    or not isinstance(rh_target_instance, str)
+                    or not rh_target_instance.strip()
+                    or rh_target_instance != expected_instance
+                ):
+                    findings.append(
+                        VerificationFinding(
+                            code=RUNTIME_HALT_TARGET_MISMATCH_CODE,
+                            path=rel,
+                            message=(
+                                f"{context_prefix}runtime_halt.target_instance "
+                                f"({rh_target_instance!r}) diverge de target.instance "
+                                f"({expected_instance!r})."
+                            ),
+                        )
+                    )
+            if mode == "runtime" and runtime_halt.get("planned_only") is not False:
+                findings.append(
+                    VerificationFinding(
+                        code=RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_MODE_CODE,
+                        path=rel,
+                        message=(
+                            f"{context_prefix}runtime_halt.planned_only deve ser False em "
+                            f"mode='runtime' (obtido: {runtime_halt.get('planned_only')!r})."
+                        ),
+                    )
+                )
             _verify_v1_h5_integrity_check(
                 runtime_halt.get("v1_h5_integrity_check"),
                 require_mandatory=requires_l5,
@@ -1930,7 +1981,7 @@ def _validate_alert_meta_dict(
         not isinstance(alertname, str)
         or not alertname.strip()
         or not isinstance(severity, str)
-        or not severity.strip()
+        or severity.strip().lower() not in SEVERITY_TO_SEV_LEVEL
         or not isinstance(severity_level, str)
         or severity_level.strip().upper() not in PLAYBOOK_CONTAINMENT_CEILING_SECONDS
     ):
@@ -2186,6 +2237,20 @@ def _expected_playbook_ceiling_for_alerts(
                             f"category={item.get('category')!r}, "
                             f"tripwire={item.get('tripwire')!r}) viola piso SEV-1 "
                             f"(severity_level={item.get('severity_level')!r})."
+                        ),
+                    )
+                )
+            if meta_severity not in MANDATORY_L5_SEVERITIES:
+                findings.append(
+                    VerificationFinding(
+                        code=L5_SEVERITY_FLOOR_VIOLATION_CODE,
+                        path="incident-metadata.json",
+                        message=(
+                            f"Alerta obrigatório TRACE L5 ({item.get('alertname')!r}, "
+                            f"category={item.get('category')!r}, "
+                            f"tripwire={item.get('tripwire')!r}) viola piso de severidade L5 "
+                            f"(severity={item.get('severity')!r}; "
+                            f"permitidos: {sorted(MANDATORY_L5_SEVERITIES)})."
                         ),
                     )
                 )
@@ -3368,15 +3433,19 @@ def _execute_runtime_containment(
         json.dumps(revocation_payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
-    return {
+    runtime_halt_payload: dict[str, Any] = {
         "emergency_halt": True,
+        "planned_only": False,
         "trace_level": trace_level,
         "audit_anchor": AUDIT_ANCHOR_FS_H5_V1,
         "v1_h5_integrity_check": v1_h5_integrity_check,
         "halt_file": str(halt_file),
         "session_revocation_file": str(revocation_file),
-        "session_revocation_action": "revoke_all_active_sessions",
+        "session_revocation_action": RUNTIME_SESSION_REVOCATION_ACTION,
     }
+    if alert.instance:
+        runtime_halt_payload["target_instance"] = alert.instance
+    return runtime_halt_payload
 
 
 def _tenant_trace_level(alert: AlertContext) -> str:
