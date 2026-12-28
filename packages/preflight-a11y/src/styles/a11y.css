@@ -125,3 +125,22 @@
   background-color: var(--arkhe-error, #fb7185);
   color: var(--arkhe-on-primary, #09090b);
 }
+
+/* WCAG 2.2 SC 2.3.3 — Centraliza preferência de movimento reduzido para todos os consumidores */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --craft-duration-fast: 0ms;
+    --craft-duration-base: 0ms;
+    --craft-duration-deliberate: 0ms;
+    --craft-skeleton-duration: 0ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+}

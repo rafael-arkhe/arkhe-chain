@@ -23,6 +23,7 @@ Audita de forma fail-closed:
 from __future__ import annotations
 
 import argparse
+import ast
 import dataclasses
 import ipaddress
 import json
@@ -168,6 +169,16 @@ PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT = "PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT
 PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT = "PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT"
 FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING = "FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING"
 FALCO_PMATCH_GLOB_INVALID = "FALCO_PMATCH_GLOB_INVALID"
+SOC_ENDPOINT_ISOLATION_SCRIPT_MISSING = "SOC_ENDPOINT_ISOLATION_SCRIPT_MISSING"
+SOC_ENDPOINT_ISOLATION_ALERT_UNCOVERED = "SOC_ENDPOINT_ISOLATION_ALERT_UNCOVERED"
+SOC_ENDPOINT_ISOLATION_PLAYBOOK_MISSING = "SOC_ENDPOINT_ISOLATION_PLAYBOOK_MISSING"
+SOC_ENDPOINT_ISOLATION_CONTRACT_DRIFT = "SOC_ENDPOINT_ISOLATION_CONTRACT_DRIFT"
+IR_QUARANTINE_SCRIPT_REL_PATH = "ops/multicloud/scripts/ir_quarantine_forensics.py"
+REQUIRED_ENDPOINT_ISOLATION_ALERTS: tuple[str, ...] = (
+    "ArkheSocFalcoPrivilegeEscalation",
+    "ArkheSocFalcoSystemBinaryWrite",
+    "ArkheSocFalcoExporterDown",
+)
 FALCO_REQUIRED_PATH_FIELDS: tuple[str, ...] = (
     "fs.path.name",
     "fs.path.source",
@@ -2752,6 +2763,166 @@ def audit_security_boundaries_manifest(root: Path, *, base: Path | None = None) 
     return findings
 
 
+def _extract_host_isolation_alertnames(script_source: str) -> set[str] | None:
+    """Extrai via AST o conjunto literal atribuído a ``HOST_ISOLATION_ALERTNAMES``."""
+    try:
+        tree = ast.parse(script_source)
+    except SyntaxError:
+        return None
+
+    for node in tree.body:
+        target_name: str | None = None
+        value_node: ast.AST | None = None
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            value_node = node.value
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "HOST_ISOLATION_ALERTNAMES":
+                    target_name = tgt.id
+                    value_node = node.value
+                    break
+        if target_name != "HOST_ISOLATION_ALERTNAMES" or value_node is None:
+            continue
+
+        if (
+            isinstance(value_node, ast.Call)
+            and isinstance(value_node.func, ast.Name)
+            and value_node.func.id in {"frozenset", "set"}
+            and len(value_node.args) == 1
+            and isinstance(value_node.args[0], (ast.Set, ast.Tuple, ast.List))
+        ):
+            items: set[str] = set()
+            for elt in value_node.args[0].elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    items.add(elt.value)
+            return items
+        if isinstance(value_node, (ast.Set, ast.Tuple, ast.List)):
+            items = set()
+            for elt in value_node.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    items.add(elt.value)
+            return items
+    return None
+
+
+def _extract_markdown_section_body(markdown_text: str, heading: str) -> str | None:
+    """Extrai o corpo da seção ``## <heading>`` de um documento Markdown."""
+    pattern = re.compile(
+        rf"^##\s+{re.escape(heading)}\s*$(.*?)(?=^##\s+|\Z)",
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    match = pattern.search(markdown_text)
+    return match.group(1) if match else None
+
+
+def audit_endpoint_isolation_coverage(
+    root: Path, *, base: Path | None = None, require_sources: bool | None = None
+) -> list[Finding]:
+    """Audita em modo fail-closed o 15º controle SOC (Endpoint Isolation em host/nó comprometido)."""
+    base_dir = root if base is None else base
+    findings: list[Finding] = []
+
+    must_check_sources = (
+        require_sources
+        if require_sources is not None
+        else (root.resolve() == ROOT.resolve() or (root / "ops/multicloud/scripts").exists())
+    )
+    if not must_check_sources:
+        return findings
+
+    ir_script_path = root / IR_QUARANTINE_SCRIPT_REL_PATH
+    if not ir_script_path.is_file():
+        findings.append(
+            Finding(
+                SOC_ENDPOINT_ISOLATION_SCRIPT_MISSING,
+                _rel(ir_script_path, base_dir),
+                "Script executável de contenção IR (`ops/multicloud/scripts/ir_quarantine_forensics.py`) ausente.",
+            )
+        )
+        return findings
+
+    script_text = ir_script_path.read_text(encoding="utf-8")
+    covered_alerts = _extract_host_isolation_alertnames(script_text)
+    if covered_alerts is None:
+        findings.append(
+            Finding(
+                SOC_ENDPOINT_ISOLATION_CONTRACT_DRIFT,
+                _rel(ir_script_path, base_dir),
+                "Constante `HOST_ISOLATION_ALERTNAMES` ausente ou malformada em `ir_quarantine_forensics.py`.",
+            )
+        )
+    else:
+        for alertname in REQUIRED_ENDPOINT_ISOLATION_ALERTS:
+            if alertname not in covered_alerts:
+                findings.append(
+                    Finding(
+                        SOC_ENDPOINT_ISOLATION_ALERT_UNCOVERED,
+                        _rel(ir_script_path, base_dir),
+                        (
+                            f"Alerta SEV-1 `{alertname}` não está coberto em "
+                            "`HOST_ISOLATION_ALERTNAMES` para Endpoint Isolation fail-closed."
+                        ),
+                    )
+                )
+
+    required_contract_markers: tuple[tuple[str, str], ...] = (
+        ('HOST_ENDPOINT = "host_endpoint"', "escopo AlertTargetScope.HOST_ENDPOINT"),
+        (
+            'HOST_QUARANTINE_TAINT_KEY = "arkhe.io/endpoint-quarantine"',
+            "chave de taint de quarentena",
+        ),
+        ('HOST_QUARANTINE_TAINT_VALUE = "true:NoSchedule"', "valor/efeito de taint NoSchedule"),
+        ('"kubectl", "cordon"', "comando executável kubectl cordon"),
+        ('"kubectl",', "comando executável kubectl taint"),
+        ('"taint",', "subcomando executável kubectl taint"),
+        ('"preserve_forensics_before_drain"', "garantia de preservação forense antes de drenagem"),
+        ("HOST_ISOLATION_MISSING", "código fail-closed HOST_ISOLATION_MISSING"),
+        ("HOST_ISOLATION_INVALID", "código fail-closed HOST_ISOLATION_INVALID"),
+        ("HOST_NODE_NAME_INVALID", "código fail-closed HOST_NODE_NAME_INVALID"),
+    )
+    for marker, description in required_contract_markers:
+        if marker not in script_text:
+            findings.append(
+                Finding(
+                    SOC_ENDPOINT_ISOLATION_CONTRACT_DRIFT,
+                    _rel(ir_script_path, base_dir),
+                    (
+                        f"Contrato executável de Endpoint Isolation incompleto em "
+                        f"`ir_quarantine_forensics.py`: ausente {description} (`{marker}`)."
+                    ),
+                )
+            )
+
+    playbook_path = root / IR_PLAYBOOK_REL_PATH
+    if not playbook_path.is_file():
+        findings.append(
+            Finding(
+                SOC_ENDPOINT_ISOLATION_PLAYBOOK_MISSING,
+                _rel(playbook_path, base_dir),
+                "Playbook IR (`ops/runbooks/ir-playbooks.md`) ausente para validação de Endpoint Isolation.",
+            )
+        )
+        return findings
+
+    playbook_text = playbook_path.read_text(encoding="utf-8")
+    for alertname in REQUIRED_ENDPOINT_ISOLATION_ALERTS:
+        section_body = _extract_markdown_section_body(playbook_text, alertname)
+        if section_body is None or "cordon" not in section_body.lower():
+            findings.append(
+                Finding(
+                    SOC_ENDPOINT_ISOLATION_PLAYBOOK_MISSING,
+                    _rel(playbook_path, base_dir),
+                    (
+                        f"Playbook SEV-1 `## {alertname}` em `ops/runbooks/ir-playbooks.md` deve "
+                        "documentar isolamento de host/nó (`cordon`) vinculado a `host_isolation`."
+                    ),
+                )
+            )
+
+    return findings
+
+
 def run_all_checks(root: Path = ROOT, *, run_helm: bool = True) -> list[Finding]:
     """Executa todas as auditorias Cloud Security, SOC e Arquitetura de Segurança contra o diretório raiz informado."""
     findings: list[Finding] = []
@@ -2782,6 +2953,7 @@ def run_all_checks(root: Path = ROOT, *, run_helm: bool = True) -> list[Finding]
         )
     )
     findings.extend(audit_soc_producer_label_parity(root, base=root))
+    findings.extend(audit_endpoint_isolation_coverage(root, base=root))
     findings.extend(audit_zero_trust_matrix(root, base=root))
     findings.extend(audit_security_boundaries_manifest(root, base=root))
     findings.extend(audit_pr_security_template(root, base=root))

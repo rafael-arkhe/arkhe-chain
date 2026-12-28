@@ -1,31 +1,8 @@
-import { createRequire } from 'node:module';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import AxeBuilder from '@axe-core/playwright';
 import { test, expect } from '@playwright/test';
 import { loginAs } from './helpers.mjs';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
 const WCAG22_AA_TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
-
-function loadAxeBuilder() {
-  const candidates = [
-    createRequire(import.meta.url),
-    createRequire(resolve(__dirname, '../../arkhe-enterprise/package.json')),
-  ];
-  for (const req of candidates) {
-    try {
-      const mod = req('@axe-core/playwright');
-      return mod.default ?? mod.AxeBuilder ?? mod;
-    } catch {
-      // tenta próximo candidato
-    }
-  }
-  throw new Error(
-    'Não foi possível resolver @axe-core/playwright para a suíte WCAG 2.2 AA de /usf.',
-  );
-}
-
-const AxeBuilder = loadAxeBuilder();
 
 async function assertNoWcag22AaViolations(page, contextLabel) {
   const results = await new AxeBuilder({ page }).withTags(WCAG22_AA_TAGS).analyze();
