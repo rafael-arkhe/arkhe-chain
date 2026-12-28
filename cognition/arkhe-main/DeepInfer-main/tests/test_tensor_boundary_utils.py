@@ -37,7 +37,12 @@ Compila os headers e fontes C++20 reais (`csrc/tensor_boundary_utils.hpp`, `csrc
   sob erro de `pthread_mutex_unlock`, e ausência de `abort()` em `clock_gettime`;
 - `prepare_tensor_input_v4.cpp` (`prepare_prompt_v4` e `prepare_decode_v4`) rejeita fail-closed
   `p_seq == nullptr`, `block_table` fora dos limites (prompt e decode), `swa_block_size <= 0`,
-  `state_id < 0`, `window_size < 0`, `block_size <= 0` e `seq_data == nullptr` no modo YoCo.
+  `state_id < 0`, `window_size < 0`, `block_size <= 0` e `seq_data == nullptr` no modo YoCo;
+- `sequence.hpp`, `process_output.hpp` e `pybind_sequence.cpp` rejeitam fail-closed
+  `SequenceData::get_last_token_id()` com `token_ids` vazio, `Sequence::get_num_blocks()` com
+  `cache.block_size <= 0`, `update_prompt_logprobs()` com `seq_metadata == nullptr`, e
+  `encode_compressed()` com `n == 0` (retorno antecipado sem dereferenciar `.data(0)`),
+  `table.shape(0) < 0` ou `table.shape(0) > INT32_MAX`.
 """
 
 from __future__ import annotations
@@ -640,7 +645,7 @@ struct capsule {
     capsule(void *ptr, void (*deleter)(void *)) : owner_(ptr, deleter) {}
 };
 
-enum class return_value_policy { reference };
+enum class return_value_policy { reference, reference_internal };
 
 struct buffer_info {
     void *ptr = nullptr;
@@ -744,6 +749,12 @@ struct dict : object {
     object operator[](const char *) const { return object(true); }
 };
 
+struct str : object {
+    str() : object(false) {}
+    explicit str(const char *) : object(false) {}
+    explicit str(const std::string &) : object(false) {}
+};
+
 struct list : object {
     std::vector<object> items;
     list() : object(false) {}
@@ -811,6 +822,19 @@ public:
           shape_(std::move(shape)),
           strides_(default_c_strides(shape_)),
           valid_(true) {}
+    explicit array_t(std::initializer_list<ssize_t> shape)
+        : object(false),
+          shape_(shape),
+          strides_(default_c_strides(shape_)),
+          valid_(true) {
+        ssize_t total = shape_.empty() ? 0 : 1;
+        for (ssize_t d : shape_) {
+            total *= d;
+        }
+        if (total > 0) {
+            data_.resize(static_cast<size_t>(total));
+        }
+    }
     array_t(std::initializer_list<ssize_t> shape, std::initializer_list<ssize_t> strides, const T *ptr, capsule base)
         : object(false),
           shape_(shape),
@@ -838,6 +862,14 @@ public:
         out.data_ = std::move(backing);
         out.shape_ = std::move(shape);
         out.strides_ = std::move(strides);
+        out.valid_ = true;
+        return out;
+    }
+
+    static array_t make_synthetic_shape(std::vector<ssize_t> shape) {
+        array_t out;
+        out.shape_ = std::move(shape);
+        out.strides_ = {static_cast<ssize_t>(sizeof(T))};
         out.valid_ = true;
         return out;
     }
@@ -902,14 +934,37 @@ public:
         const T *ptr;
         std::vector<ssize_t> shape_;
         ssize_t shape(ssize_t d) const { return shape_.at(static_cast<size_t>(d)); }
-        const T *data(ssize_t i = 0) const { return ptr + i; }
+        const T *data(ssize_t i = 0) const {
+            if (i < 0 || shape_.empty() || i >= shape_[0]) {
+                throw std::out_of_range("FAIL_CLOSED_TEST: unchecked::data() out of bounds on empty/invalid array");
+            }
+            return ptr + i;
+        }
         T operator()(ssize_t i) const { return ptr[i]; }
         T operator()(ssize_t i, ssize_t j) const { return ptr[i * shape_[1] + j]; }
     };
 
     template <ssize_t Dims>
+    struct MutableUnchecked {
+        T *ptr;
+        std::vector<ssize_t> shape_;
+        ssize_t shape(ssize_t d) const { return shape_.at(static_cast<size_t>(d)); }
+        T *mutable_data(ssize_t i = 0) {
+            if (i < 0 || shape_.empty() || i >= shape_[0]) {
+                throw std::out_of_range("FAIL_CLOSED_TEST: mutable_unchecked::mutable_data() out of bounds on empty/invalid array");
+            }
+            return ptr + i;
+        }
+    };
+
+    template <ssize_t Dims>
     Unchecked<Dims> unchecked() const {
         return Unchecked<Dims>{data(), shape_};
+    }
+
+    template <ssize_t Dims>
+    MutableUnchecked<Dims> mutable_unchecked() {
+        return MutableUnchecked<Dims>{mutable_data(), shape_};
     }
 
 private:
@@ -927,21 +982,61 @@ private:
 struct kw_only {};
 
 template <typename... Args>
-struct init {};
+struct init {
+    init() = default;
+    template <typename Fn>
+    explicit init(Fn &&) {}
+};
+template <typename Fn>
+init(Fn &&) -> init<std::decay_t<Fn>>;
+
+template <size_t Nurse, size_t Patient>
+struct keep_alive {};
 
 template <typename... Guards>
 struct call_guard {};
 
 class module {
 public:
-    template <typename... Args>
-    module &def(const char *, Args &&...) {
+    using EncodeCompressedFn = std::function<array_t<int32_t>(
+        array_t<int32_t, array::c_style>, array_t<int32_t, array::c_style>, int32_t)>;
+    static std::unordered_map<std::string, EncodeCompressedFn> &encode_compressed_fns() {
+        static std::unordered_map<std::string, EncodeCompressedFn> reg;
+        return reg;
+    }
+
+    struct attr_proxy {
+        template <typename T>
+        attr_proxy &operator=(T &&) {
+            return *this;
+        }
+    };
+
+    attr_proxy attr(const char *) { return {}; }
+
+    template <typename Fn, typename... Args>
+    module &def(const char *name, Fn &&fn, Args &&...) {
+        if constexpr (std::is_invocable_r_v<array_t<int32_t>, Fn, array_t<int32_t, array::c_style>,
+                          array_t<int32_t, array::c_style>, int32_t>) {
+            encode_compressed_fns()[name] = EncodeCompressedFn(std::forward<Fn>(fn));
+        }
         return *this;
     }
 };
 
+template <typename EnumT>
+class enum_ {
+public:
+    enum_(module &, const char *) {}
+    enum_ &value(const char *, EnumT) { return *this; }
+};
+
 struct arg {
     explicit arg(const char *) {}
+    arg &noconvert() { return *this; }
+    const arg &noconvert() const { return *this; }
+    arg &none(bool) { return *this; }
+    const arg &none(bool) const { return *this; }
     template <typename T>
     arg operator=(T &&) const {
         return *this;
@@ -4570,3 +4665,259 @@ def test_scheduler_outputs_owned_arrays_survive_reschedule_and_dtor(tmp_path: Pa
     pyi_src = (_DEEPINFER_ROOT / "deepinfer" / "_C" / "engine.pyi").read_text(encoding="utf-8")
     assert "零拷贝借用" not in pyi_src
     assert "def zero_states(self) -> numpy.typing.NDArray[numpy.int32]:" in pyi_src
+
+
+_SEQUENCE_PROCESS_OUTPUT_HARNESS_CPP = r"""
+#include <cstdint>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "engine/input_metadata/prepare_tensor_input.hpp"
+#include "engine/process_output.hpp"
+#include "engine/sequence.hpp"
+#include "engine/zos.hpp"
+
+namespace deepinfer::engine {
+void pybind_engine_sequence(pybind11::module &engine);
+
+// Stubs de ligação para símbolos externos declarados por zos.hpp e referenciados por pybind_sequence.cpp.
+std::tuple<std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, bool> prepare_zos_inputs(
+    const std::vector<::SequenceMetadata *> &, const std::vector<::SequenceMetadata *> &, int64_t, int) {
+    return {std::nullopt, std::nullopt, std::nullopt, false};
+}
+
+PreparedDecodeZOSInputs prepare_decode_zos_inputs(const ::PrepareArgs &, const std::optional<torch::Tensor> &, bool, int, int) {
+    return {};
+}
+} // namespace deepinfer::engine
+
+static void expect_throws_runtime(const std::string &label, const std::string &substr, const std::function<void()> &fn) {
+    bool threw = false;
+    std::string msg;
+    try {
+        fn();
+    } catch (const std::runtime_error &e) {
+        threw = true;
+        msg = e.what();
+    }
+    if (!threw) {
+        std::cerr << "EXPECTED runtime_error for " << label << " but succeeded\n";
+        std::exit(1);
+    }
+    if (!substr.empty() && msg.find(substr) == std::string::npos) {
+        std::cerr << "EXPECTED '" << substr << "' in error for " << label << ", got: " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+static Sequence make_seq(std::vector<int> tokens, int block_size) {
+    SequenceInit init;
+    init.request.request_id = "req-seq-guard";
+    init.request.seq_id = 42;
+    init.request.arrival_time = 1.0;
+    init.input.tokens = SequenceData(std::move(tokens));
+    init.input.compressed_tokens = SequenceData(std::vector<int>{});
+    init.cache.block_size = block_size;
+    init.generation.params = py::object(false);
+    init.generation.params.int_attrs_["max_tokens"] = 8;
+    init.generation.params.int_attrs_["top_logprobs"] = 0;
+    init.generation.params.bool_attrs_["ignore_eos"] = false;
+    init.generation.params.bool_attrs_["prompt_logprobs"] = true;
+    return Sequence(std::move(init));
+}
+
+int main() {
+    // 1. SequenceData::get_last_token_id() e Sequence::get_last_token_id() falham fail-closed com token_ids vazio.
+    {
+        SequenceData empty_data;
+        expect_throws_runtime("SequenceData::get_last_token_id() empty", "FAIL_CLOSED", [&] {
+            (void)empty_data.get_last_token_id();
+        });
+
+        Sequence empty_seq = make_seq({}, 16);
+        expect_throws_runtime("Sequence::get_last_token_id() empty", "FAIL_CLOSED", [&] {
+            (void)empty_seq.get_last_token_id();
+        });
+
+        Sequence non_empty_seq = make_seq({10, 20, 77}, 16);
+        if (non_empty_seq.get_last_token_id() != 77) {
+            std::cerr << "Sequence::get_last_token_id() positive check failed\n";
+            return 1;
+        }
+    }
+
+    // 2. Sequence::get_num_blocks() falha fail-closed quando cache.block_size <= 0.
+    {
+        Sequence zero_bs = make_seq({1, 2, 3}, 0);
+        expect_throws_runtime("Sequence::get_num_blocks() block_size=0", "TORCH_CHECK_GT", [&] {
+            (void)zero_bs.get_num_blocks();
+        });
+
+        Sequence neg_bs = make_seq({1, 2, 3}, -8);
+        expect_throws_runtime("Sequence::get_num_blocks() block_size=-8", "TORCH_CHECK_GT", [&] {
+            (void)neg_bs.get_num_blocks();
+        });
+
+        Sequence valid_bs = make_seq({1, 2, 3, 4, 5}, 4);
+        if (valid_bs.get_num_blocks() != 2) {
+            std::cerr << "Sequence::get_num_blocks() positive check failed: got " << valid_bs.get_num_blocks() << "\n";
+            return 1;
+        }
+    }
+
+    // 3. update_prompt_logprobs() falha fail-closed quando seq_metadata == nullptr e prompt_logprobs[i].has_value().
+    {
+        std::vector<SequenceMetadata *> null_list = {nullptr};
+        std::vector<std::optional<std::vector<double>>> present_logprobs = {std::vector<double>{-0.25, -0.5}};
+        expect_throws_runtime("update_prompt_logprobs() null seq_metadata with logprobs", "FAIL_CLOSED", [&] {
+            (void)update_prompt_logprobs(null_list, present_logprobs);
+        });
+
+        // Quando prompt_logprobs[i] == std::nullopt, retorna vetor vazio sem dereferenciar seq_metadata.
+        std::vector<std::optional<std::vector<double>>> absent_logprobs = {std::nullopt};
+        auto empty_ret = update_prompt_logprobs(null_list, absent_logprobs);
+        if (empty_ret.size() != 1 || !empty_ret[0].empty()) {
+            std::cerr << "update_prompt_logprobs() nullopt path failed\n";
+            return 1;
+        }
+
+        // Caminho positivo: acumula logprobs e retorna no último chunk de prompt.
+        Sequence seq = make_seq({10, 20, 30}, 16);
+        SequenceMetadata meta(&seq, /*is_prompt=*/true, /*seqlen_q=*/3, /*seqlen_k=*/3, std::nullopt, false);
+        auto ok_ret = update_prompt_logprobs({&meta}, {std::vector<double>{-0.1, -0.2}});
+        if (ok_ret.size() != 1 || ok_ret[0].size() != 2 || ok_ret[0][0] != -0.1 || ok_ret[0][1] != -0.2) {
+            std::cerr << "update_prompt_logprobs() positive check failed\n";
+            return 1;
+        }
+    }
+
+    // 4. pybind_sequence.cpp::encode_compressed: retorno antecipado em n == 0 e validação fail-closed de table.shape(0).
+    {
+        pybind11::module::encode_compressed_fns().clear();
+        pybind11::module mod;
+        deepinfer::engine::pybind_engine_sequence(mod);
+        const auto &fns = pybind11::module::encode_compressed_fns();
+        auto it = fns.find("encode_compressed");
+        if (it == fns.end()) {
+            std::cerr << "pybind_sequence.cpp did not register encode_compressed\n";
+            return 1;
+        }
+        const auto &encode_compressed = it->second;
+
+        py::array_t<int32_t, py::array::c_style> valid_table(std::vector<int32_t>{100, 200, 300}, {3});
+        py::array_t<int32_t, py::array::c_style> empty_tokens(std::vector<int32_t>{}, {0});
+        py::array_t<int32_t, py::array::c_style> empty_table(std::vector<int32_t>{}, {0});
+
+        // 4a. n == 0 retorna array vazio (0,) sem dereferenciar tokens.data(0), table.data(0) ou out_view.mutable_data(0).
+        auto out_empty = encode_compressed(empty_tokens, valid_table, -1);
+        if (out_empty.ndim() != 1 || out_empty.shape()[0] != 0) {
+            std::cerr << "encode_compressed(n=0) did not return empty 1D array\n";
+            return 1;
+        }
+        auto out_both_empty = encode_compressed(empty_tokens, empty_table, -1);
+        if (out_both_empty.ndim() != 1 || out_both_empty.shape()[0] != 0) {
+            std::cerr << "encode_compressed(n=0, table_size=0) did not return empty 1D array\n";
+            return 1;
+        }
+
+        // 4b. n > 0 com table_size == 0 retorna apenas sentinel sem dereferenciar table.data(0).
+        py::array_t<int32_t, py::array::c_style> some_tokens(std::vector<int32_t>{0, 1, -2}, {3});
+        auto out_empty_tbl = encode_compressed(some_tokens, empty_table, -9);
+        if (out_empty_tbl.ndim() != 1 || out_empty_tbl.shape()[0] != 3 ||
+            out_empty_tbl.data()[0] != -9 || out_empty_tbl.data()[1] != -9 || out_empty_tbl.data()[2] != -9) {
+            std::cerr << "encode_compressed(table_size=0) did not fill sentinel\n";
+            return 1;
+        }
+
+        // 4c. table.shape(0) negativo ou > INT32_MAX falha fail-closed (mesmo quando n == 0).
+        const py::ssize_t over_int32_max = static_cast<py::ssize_t>(std::numeric_limits<int32_t>::max()) + 1;
+        auto bad_neg_table = py::array_t<int32_t, py::array::c_style>::make_synthetic_shape({-1});
+        auto bad_big_table = py::array_t<int32_t, py::array::c_style>::make_synthetic_shape({over_int32_max});
+        auto bad_neg_tokens = py::array_t<int32_t, py::array::c_style>::make_synthetic_shape({-1});
+
+        expect_throws_runtime("encode_compressed table.shape(0) < 0 (n>0)", "FAIL_CLOSED", [&] {
+            (void)encode_compressed(some_tokens, bad_neg_table, -1);
+        });
+        expect_throws_runtime("encode_compressed table.shape(0) > INT32_MAX (n>0)", "FAIL_CLOSED", [&] {
+            (void)encode_compressed(some_tokens, bad_big_table, -1);
+        });
+        expect_throws_runtime("encode_compressed table.shape(0) > INT32_MAX (n==0)", "FAIL_CLOSED", [&] {
+            (void)encode_compressed(empty_tokens, bad_big_table, -1);
+        });
+        expect_throws_runtime("encode_compressed token_ids.shape(0) < 0", "FAIL_CLOSED", [&] {
+            (void)encode_compressed(bad_neg_tokens, valid_table, -1);
+        });
+
+        // 4d. Caminho positivo: tokens dentro da tabela mapeiam, fora/negativos recebem sentinel.
+        py::array_t<int32_t, py::array::c_style> mixed_tokens(std::vector<int32_t>{0, 2, 3, -1, 1}, {5});
+        auto out_mixed = encode_compressed(mixed_tokens, valid_table, -7);
+        if (out_mixed.ndim() != 1 || out_mixed.shape()[0] != 5 ||
+            out_mixed.data()[0] != 100 || out_mixed.data()[1] != 300 || out_mixed.data()[2] != -7 ||
+            out_mixed.data()[3] != -7 || out_mixed.data()[4] != 200) {
+            std::cerr << "encode_compressed() positive mapping failed\n";
+            return 1;
+        }
+    }
+
+    return 0;
+}
+"""
+
+
+def test_sequence_and_process_output_fail_closed(tmp_path: Path) -> None:
+    """Compila `sequence.hpp`, `process_output.hpp` e `pybind_sequence.cpp` reais com ASan+UBSan.
+
+    Valida fail-closed:
+    - `SequenceData::get_last_token_id()` / `Sequence::get_last_token_id()` com `token_ids` vazio;
+    - `Sequence::get_num_blocks()` com `cache.block_size <= 0`;
+    - `update_prompt_logprobs()` com `seq_metadata == nullptr`;
+    - `encode_compressed()` com `n == 0` (retorno antecipado sem dereferenciar `.data(0)`),
+      `table.shape(0) == 0`, `table.shape(0) < 0` e `table.shape(0) > INT32_MAX`.
+    """
+    compiler = _find_cxx_compiler()
+    stub_inc = tmp_path / "stubs"
+    (stub_inc / "torch").mkdir(parents=True)
+    (stub_inc / "pybind11").mkdir(parents=True)
+
+    (stub_inc / "torch" / "extension.h").write_text(_ENGINE_TORCH_EXTENSION_H, encoding="utf-8")
+    (stub_inc / "torch" / "torch.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
+    (stub_inc / "torch" / "types.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
+    (stub_inc / "pybind11" / "pybind11.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
+    (stub_inc / "pybind11" / "numpy.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
+
+    harness = tmp_path / "sequence_process_output_harness.cpp"
+    harness.write_text(_SEQUENCE_PROCESS_OUTPUT_HARNESS_CPP, encoding="utf-8")
+    binary = tmp_path / "sequence_process_output_harness"
+
+    cmd = [
+        compiler,
+        "-std=c++20",
+        "-O1",
+        "-g",
+        "-fno-omit-frame-pointer",
+        "-fsanitize=address,undefined",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-I",
+        str(stub_inc),
+        "-I",
+        str(_CSRC_DIR),
+        str(_CSRC_DIR / "engine" / "pybind_sequence.cpp"),
+        str(harness),
+        "-o",
+        str(binary),
+    ]
+    res_compile = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert res_compile.returncode == 0, f"Falha ao compilar sequence.hpp/process_output.hpp/pybind_sequence.cpp:\n{res_compile.stderr}"
+
+    res_run = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
+    assert res_run.returncode == 0, (
+        f"Harness sequence/process_output/pybind_sequence (ASan+UBSan) falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"
+    )
