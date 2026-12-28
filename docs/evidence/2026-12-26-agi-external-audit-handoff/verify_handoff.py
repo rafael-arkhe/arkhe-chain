@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -108,6 +109,17 @@ class HandoffVerificationError(Exception):
 def _is_strict_int(value: Any) -> bool:
     """Retorna True somente para inteiros reais, rejeitando bool (subclasse de int em Python)."""
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_valid_approved_value(value: Any) -> bool:
+    """Valida approved_value de limiar APPROVED: rejeita None, bool, str vazia/whitespace e não-finitos."""
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return math.isfinite(value)
+    if isinstance(value, str):
+        return bool(value.strip())
+    return False
 
 
 def _validate_manifest_rel_path(
@@ -215,7 +227,13 @@ def verify_threshold_matrix_payload(
     spec_line_count: int,
     spec_occ_count: int,
 ) -> tuple[bool, list[str]]:
-    """Valida payload de threshold-matrix.json com enum fechado e recomputação independente."""
+    """Valida payload de threshold-matrix.json com enum fechado e recomputação independente.
+
+    Invariante EST-I12: a promoção somente pode ser desbloqueada (`est_i12_blocks_promotion=False`)
+    quando todas as entradas estiverem aprovadas (`recomputed_approved == len(entries)` e
+    `recomputed_pending == 0` e `recomputed_rejected == 0`), cada qual com `approved_value` válido
+    segundo `_is_valid_approved_value`.
+    """
     if not isinstance(matrix, dict):
         return False, ["threshold-matrix.json deve conter um objeto JSON na raiz"]
 
