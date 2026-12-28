@@ -3,12 +3,12 @@ DPDM reference — fóton escuro como teste de referência retrocausal.
 
 Mapeia a massa do dark photon (DPDM, arXiv:2510.13956) para a frequência de
 oscilação `f = m·c²/h` e gera um sinal sintético com a assinatura de
-saturação não linear: geração de harmónicos e eficiência de conversão
+saturação não linear: geração de harmônicos e eficiência de conversão
 ressonante degradada por δn/n. O sinal alimenta o pipeline RF/ELF como
-benchmark controlado — se o pipeline marcar esses harmónicos como anomalia,
+benchmark controlado — se o pipeline marcar esses harmônicos como anomalia,
 o modelo DPDM fornece a explicação física.
 
-Para m = 1e-6 eV a frequência é ~241 MHz, banda VHF; o 8º harmónico
+Para m = 1e-6 eV a frequência é ~241 MHz, banda VHF; o 8º harmônico
 (~1,93 GHz) cai na faixa operacional do AntSDR.
 """
 
@@ -63,10 +63,55 @@ class DPDMReference:
     """
 
     def __init__(self, mass_ev: float = 1e-6):
-        self.mass_ev = float(mass_ev)
+        mass = float(mass_ev)
+        if not np.isfinite(mass) or mass <= 0.0:
+            raise ValueError(f"FAIL_CLOSED: mass_ev deve ser finito e positivo (recebido: {mass_ev}).")
+        self.mass_ev = mass
         self.mass_kg = self.mass_ev * e / c**2
         self.frequency_hz = float(self.mass_kg * c**2 / h)
         self.period_s = float(1.0 / self.frequency_hz)
+
+    @staticmethod
+    def _validate_sampling_params(
+        duration_s: float,
+        fs: float,
+        density_perturb: float,
+    ) -> tuple[float, float, int, float]:
+        dur = float(duration_s)
+        sample_rate = float(fs)
+        perturb = float(density_perturb)
+        if not np.isfinite(dur) or dur <= 0.0:
+            raise ValueError(f"FAIL_CLOSED: duration_s deve ser finito e positivo (recebido: {duration_s}).")
+        if not np.isfinite(sample_rate) or sample_rate <= 0.0:
+            raise ValueError(f"FAIL_CLOSED: fs deve ser finito e positivo (recebido: {fs}).")
+        if not np.isfinite(perturb):
+            raise ValueError(f"FAIL_CLOSED: density_perturb deve ser finito (recebido: {density_perturb}).")
+        n = int(round(dur * sample_rate))
+        if n < 1:
+            raise ValueError(
+                f"FAIL_CLOSED: janela produz menos de 1 amostra (duration_s={dur}, fs={sample_rate})."
+            )
+        return dur, sample_rate, n, perturb
+
+    @staticmethod
+    def _validate_nyquist_real(max_freq_hz: float, fs: float) -> None:
+        nyquist_hz = fs / 2.0
+        if max_freq_hz >= nyquist_hz:
+            raise ValueError(
+                "FAIL_CLOSED: violação de Nyquist na síntese real — "
+                f"maior componente {max_freq_hz:.6g} Hz >= fs/2 ({nyquist_hz:.6g} Hz). "
+                "Aumente fs ou utilize generate_iq_baseband(center_freq_hz=..., fs=...)."
+            )
+
+    @staticmethod
+    def _validate_nyquist_iq(offsets_hz: list[tuple[int, float]], fs: float) -> None:
+        nyquist_hz = fs / 2.0
+        for harmonic, offset_hz in offsets_hz:
+            if abs(offset_hz) >= nyquist_hz:
+                raise ValueError(
+                    "FAIL_CLOSED: violação de Nyquist na síntese IQ em banda-base — "
+                    f"harmônico {harmonic} com |f_offset|={abs(offset_hz):.6g} Hz >= fs/2 ({nyquist_hz:.6g} Hz)."
+                )
 
     def plasma_frequency(self, density_cm3: float = 1e6) -> float:
         """
@@ -111,14 +156,16 @@ class DPDMReference:
             Dicionário (`DPDMRealSignal`) com `time`, `signal`, `frequency`,
             `conversion_efficiency`, `density_perturb` e `is_saturated`.
         """
-        n = int(round(float(duration_s) * float(fs)))
-        t = np.linspace(0.0, float(duration_s), n, endpoint=False)
-        base = np.sin(2 * np.pi * self.frequency_hz * t)
+        dur, sample_rate, n, perturb = self._validate_sampling_params(duration_s, fs, density_perturb)
+        self._validate_nyquist_real(DPDM_MAX_HARMONIC * self.frequency_hz, sample_rate)
 
-        harmonics = np.zeros(n)
+        t = np.linspace(0.0, dur, n, endpoint=False)
+        base = np.sin(2 * np.pi * self.frequency_hz * t)
+        conv_eff = self.conversion_efficiency(perturb)
+
+        harmonics = np.zeros(n, dtype=np.float64)
         for harmonic in range(2, DPDM_MAX_HARMONIC + 1):
-            eff = self.conversion_efficiency(density_perturb) / harmonic
-            harmonics += eff * np.sin(2 * np.pi * self.frequency_hz * harmonic * t)
+            harmonics += (conv_eff / harmonic) * np.sin(2 * np.pi * self.frequency_hz * harmonic * t)
 
         signal = base + harmonics
         peak = float(np.max(np.abs(signal)))
@@ -129,9 +176,9 @@ class DPDMReference:
             "time": t,
             "signal": signal,
             "frequency": self.frequency_hz,
-            "conversion_efficiency": self.conversion_efficiency(density_perturb),
-            "density_perturb": float(density_perturb),
-            "is_saturated": self.conversion_efficiency(density_perturb) < 0.5,
+            "conversion_efficiency": conv_eff,
+            "density_perturb": perturb,
+            "is_saturated": conv_eff < 0.5,
         }
 
     def generate_iq_baseband(
@@ -164,12 +211,47 @@ class DPDMReference:
             `frequency`, `center_freq_hz`, `offset_hz`, `sample_rate`,
             `conversion_efficiency`, `density_perturb` e `is_saturated`.
         """
-        raise NotImplementedError("Contrato de síntese IQ em banda-base ainda não implementado.")
+        center = float(center_freq_hz)
+        if not np.isfinite(center) or center < 0.0:
+            raise ValueError(
+                f"FAIL_CLOSED: center_freq_hz deve ser finito e não negativo (recebido: {center_freq_hz})."
+            )
+        dur, sample_rate, n, perturb = self._validate_sampling_params(duration_s, fs, density_perturb)
+
+        f_offset = float(self.frequency_hz - center)
+        max_harmonic = DPDM_MAX_HARMONIC if include_harmonics else 1
+        offsets = [(h_idx, float(h_idx * self.frequency_hz - center)) for h_idx in range(1, max_harmonic + 1)]
+        self._validate_nyquist_iq(offsets, sample_rate)
+
+        t = np.linspace(0.0, dur, n, endpoint=False)
+        conv_eff = self.conversion_efficiency(perturb)
+        iq = np.exp(2j * np.pi * f_offset * t).astype(np.complex128)
+
+        if include_harmonics:
+            for h_idx, h_offset in offsets[1:]:
+                iq += (conv_eff / h_idx) * np.exp(2j * np.pi * h_offset * t)
+            peak = float(np.max(np.abs(iq)))
+            if peak > 0.0:
+                iq /= peak
+
+        return {
+            "time": t,
+            "iq": iq,
+            "signal": iq,
+            "frequency": self.frequency_hz,
+            "center_freq_hz": center,
+            "offset_hz": f_offset,
+            "sample_rate": sample_rate,
+            "conversion_efficiency": conv_eff,
+            "density_perturb": perturb,
+            "is_saturated": conv_eff < 0.5,
+        }
 
 
 if __name__ == "__main__":
     dpdm = DPDMReference(mass_ev=1e-6)
     print(f"Massa: {dpdm.mass_ev} eV -> Frequência: {dpdm.frequency_hz / 1e6:.2f} MHz")
-    sig = dpdm.generate_signal(duration_s=1.0)
+    sig = dpdm.generate_iq_baseband(center_freq_hz=dpdm.frequency_hz - 25.0, duration_s=1.0, fs=250.0)
+    print(f"Deslocamento IQ: {sig['offset_hz']:.2f} Hz @ fs={sig['sample_rate']:.1f} Hz")
     print(f"Eficiência de conversão: {sig['conversion_efficiency']:.2f}")
     print(f"Saturado: {sig['is_saturated']}")
