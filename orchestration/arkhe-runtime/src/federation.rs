@@ -102,6 +102,27 @@ use std::{
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
+/// Estágio de auditoria correlacionada e registro de bloqueio emitido quando a persistência
+/// local no WAL Seam S7 (`SeamS7AuthorityStore::record_published`) falha após o registro
+/// on-chain do `AuthorityToken`, acionando revogação compensatória imediata fail-closed via
+/// `SeamS7AuthorityPublisher::revoke_authority_token`.
+///
+/// # Garantia de Contrato (Fail-Closed)
+/// - Ao receber `Err(wal_err)` de `record_published`, o coordenador invoca imediatamente
+///   `revoke_authority_token` com os parâmetros exatos do token recém-publicado
+///   (`proposal_hash`, `model_id`, `message_hash`, `signer_key`).
+/// - O desfecho da compensação (sucesso com `revoke_tx_hash` ou falha composta
+///   `wal_err` + `revoke_err`) é registrado em `record_block` e na auditoria correlacionada
+///   (`emit_correlated_audit`) sob este estágio (`seam_s7_publish_compensating_revoke`).
+/// - O método retorna `Err(FederationError::SeamS7PublicationFailed { reason })` preservando
+///   ambos os diagnósticos (`wal_err` e resultado da revogação compensatória), bloqueando o
+///   despacho da Layer 5.
+///
+/// # Limitação Residual Explícita
+/// Esta revogação compensatória não cobre um encerramento abrupto do processo (`SIGKILL` ou
+/// perda de energia) ocorrido entre a confirmação da transação on-chain e a escrita local no WAL.
+pub const SEAM_S7_PUBLISH_COMPENSATING_REVOKE_STAGE: &str = "seam_s7_publish_compensating_revoke";
+
 struct QuorumFanoutOutcome<T, E> {
     /// Successful results sorted in ascending hub-index order.
     successes: Vec<(usize, T)>,
@@ -1951,6 +1972,16 @@ impl FederationCoordinator {
     ///
     /// Nenhuma chamada `registerAuthorityTokenWithEnvelope` ou gravação em `WalSeamS7AuthorityStore`
     /// pode ser efetuada se qualquer portão anterior rejeitar a intenção.
+    ///
+    /// # Revogação Compensatória Fail-Closed em Falha de WAL Seam S7
+    ///
+    /// Caso `register_authority_token_with_envelope` retorne `Ok(tx_hash)` mas a persistência local
+    /// via `SeamS7AuthorityStore::record_published` falhe com `Err(wal_err)`, o coordenador executa
+    /// revogação compensatória imediata via `SeamS7AuthorityPublisher::revoke_authority_token`,
+    /// registra o desfecho (sucesso com `revoke_tx_hash` ou falha composta `wal_err` + `revoke_err`)
+    /// em `record_block` e na auditoria correlacionada sob [`SEAM_S7_PUBLISH_COMPENSATING_REVOKE_STAGE`]
+    /// (`seam_s7_publish_compensating_revoke`), e retorna `Err(FederationError::SeamS7PublicationFailed)`
+    /// preservando ambos os diagnósticos sem despachar a Layer 5.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_federated_work<
         R: PolicyResolver,
