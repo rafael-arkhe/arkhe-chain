@@ -54,6 +54,7 @@ export function db() {
     CREATE INDEX IF NOT EXISTS audit_export_jobs_expires_file ON audit_export_jobs(expires_at) WHERE file_path IS NOT NULL;
     CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires);
+    CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
     CREATE TABLE IF NOT EXISTS login_attempts(subject TEXT PRIMARY KEY, count INTEGER NOT NULL, until_ms INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS login_attempts_expiry ON login_attempts(until_ms);
     CREATE TABLE IF NOT EXISTS credential_invitations(
@@ -72,6 +73,7 @@ export function db() {
     CREATE INDEX IF NOT EXISTS credential_requests_created ON credential_requests(created_at DESC);
     CREATE INDEX IF NOT EXISTS credential_requests_pending_email ON credential_requests(email) WHERE status='pending';
     CREATE INDEX IF NOT EXISTS credential_requests_pending_key ON credential_requests(public_key) WHERE status='pending';
+    CREATE INDEX IF NOT EXISTS credential_requests_approved ON credential_requests(status) WHERE status = 'approved';
     CREATE INDEX IF NOT EXISTS credential_invitations_created ON credential_invitations(created_at DESC);
     CREATE TABLE IF NOT EXISTS enrolled_accounts(id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE,
       public_key TEXT NOT NULL UNIQUE, value TEXT NOT NULL);
@@ -90,8 +92,10 @@ export function db() {
     CREATE TRIGGER IF NOT EXISTS no_lifecycle_delete BEFORE DELETE ON account_lifecycle BEGIN SELECT RAISE(ABORT,'append only'); END;
     CREATE TABLE IF NOT EXISTS account_recovery_grants(id TEXT PRIMARY KEY, target_id TEXT NOT NULL, revision INTEGER NOT NULL, token_hash TEXT NOT NULL UNIQUE, challenge TEXT NOT NULL, expires INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0);
     CREATE INDEX IF NOT EXISTS account_recovery_grants_expires ON account_recovery_grants(expires);
+    CREATE INDEX IF NOT EXISTS account_recovery_grants_unconsumed_target ON account_recovery_grants(target_id) WHERE consumed = 0;
     CREATE TABLE IF NOT EXISTS account_recovery_requests(id TEXT PRIMARY KEY, grant_id TEXT NOT NULL UNIQUE, target_id TEXT NOT NULL, revision INTEGER NOT NULL, public_key TEXT NOT NULL, salt TEXT NOT NULL, password_hash TEXT NOT NULL, proof TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending');
     CREATE INDEX IF NOT EXISTS account_recovery_requests_pending ON account_recovery_requests(status) WHERE status='pending';
+    CREATE INDEX IF NOT EXISTS account_recovery_requests_non_pending ON account_recovery_requests(status, grant_id) WHERE status != 'pending';
     CREATE TABLE IF NOT EXISTS api_keys(
       id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, seat TEXT NOT NULL, display_name TEXT NOT NULL,
       key_prefix TEXT NOT NULL, secret_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
