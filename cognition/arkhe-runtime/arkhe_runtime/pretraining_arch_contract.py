@@ -218,7 +218,7 @@ class PretrainingArchContractError(ExperimentContractError):
         reason: str = "pretraining_arch_contract_violation",
         invariant: str | None = "F0-I03",
     ) -> None:
-        super().__init__(message, reason=reason, invariant=invariant)
+        super().__init__(message, reason=reason, invariant=invariant or "F0-I03")
 
 
 def _require_bool(value: Any, field_name: str) -> bool:
