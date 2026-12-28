@@ -1482,6 +1482,27 @@ export function filterUsfLabs(
 }
 
 /**
+ * Filtra os vetores negativos UCC (NEG-001..035) por grupo (`bucket` ou `ALL`) e termo de busca.
+ * Complexidade: Tempo O(n), Espaço O(n), sem mutação da entrada.
+ */
+export function filterUsfNegVectors(
+  vectors: readonly UsfNegVector[],
+  bucket: UsfNegBucket | 'ALL',
+  search: string,
+): readonly UsfNegVector[] {
+  const normalized = search.trim().toLowerCase();
+  return vectors.filter(vector => {
+    if (bucket !== 'ALL' && vector.bucket !== bucket) return false;
+    if (!normalized) return true;
+    return (
+      vector.id.toLowerCase().includes(normalized) ||
+      vector.group.toLowerCase().includes(normalized) ||
+      vector.description.toLowerCase().includes(normalized)
+    );
+  });
+}
+
+/**
  * Detecta ciclos direcionados no grafo de dependências (arestas `lab.down`) via DFS em 3 cores.
  */
 export function detectDependencyCycles(labs: readonly UsfLab[]): UsfCycleDetectionResult {
@@ -1936,6 +1957,102 @@ export type UsfP7RepositorySnapshot = {
   readonly architecture_registry_crates: readonly UsfArchitectureCrateRef[];
   readonly snapshot_digest: string;
 };
+
+export const USF_API_ERROR_CODES = Object.freeze({
+  FORBIDDEN: 'USF_FORBIDDEN',
+  RATE_LIMITED: 'USF_RATE_LIMITED',
+  SNAPSHOT_UNAVAILABLE: 'USF_SNAPSHOT_UNAVAILABLE',
+} as const);
+
+export type UsfApiErrorCode =
+  (typeof USF_API_ERROR_CODES)[keyof typeof USF_API_ERROR_CODES];
+
+export type UsfApiErrorStatus = 403 | 429 | 503;
+
+/**
+ * Contrato tipado de resposta de erro fail-closed de `GET /api/usf/snapshot`
+ * para os códigos normativos `403`, `429` e `503`.
+ */
+export type UsfApiErrorPayload = {
+  readonly error: string;
+  readonly code: UsfApiErrorCode;
+  readonly status: UsfApiErrorStatus;
+  readonly retryAfterSeconds?: number;
+  readonly ui_authority: typeof USF_NO_SECURITY_AUTHORITY_LABEL;
+  readonly authority_engine: typeof USF_POLICY_ENGINE_ID;
+  readonly freeze_gate: typeof USF_FREEZE_GATE_STATUS;
+  readonly original_rc4_source_127ed848: typeof USF_ORIGINAL_RC4_SOURCE_STATUS;
+};
+
+export const USF_AUDIT_DENIED_ACTION = 'usf_snapshot_access_denied' as const;
+
+export type UsfAuditDeniedReason =
+  | 'unauthenticated'
+  | 'non_owner'
+  | 'rate_limited'
+  | 'invalid_schema_path';
+
+/**
+ * Contrato estruturado do evento de auditoria emitido quando um acesso
+ * a `GET /api/usf/snapshot` é negado (`401`, `403` ou `429`).
+ */
+export type UsfAuditDeniedEvent = {
+  readonly event: typeof USF_AUDIT_DENIED_ACTION;
+  readonly route: 'usf/snapshot';
+  readonly method: 'GET';
+  readonly status: 401 | 403 | 429;
+  readonly code: UsfApiErrorCode | 'USF_UNAUTHENTICATED';
+  readonly reason: UsfAuditDeniedReason;
+  readonly actorId: string | null;
+  readonly actorRole: string | null;
+  readonly clientIp: string;
+  readonly ui_authority: typeof USF_NO_SECURITY_AUTHORITY_LABEL;
+  readonly authority_engine: typeof USF_POLICY_ENGINE_ID;
+  readonly freeze_gate: typeof USF_FREEZE_GATE_STATUS;
+  readonly original_rc4_source_127ed848: typeof USF_ORIGINAL_RC4_SOURCE_STATUS;
+  readonly timestamp: string;
+};
+
+export type UsfModalExportA11ySpec = {
+  readonly wcagTags: readonly ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
+  readonly requiredNormativeLabels: readonly [
+    typeof USF_NO_SECURITY_AUTHORITY_LABEL,
+    typeof USF_POLICY_ENGINE_ID,
+    typeof USF_FREEZE_GATE_STATUS,
+    typeof USF_ORIGINAL_RC4_SOURCE_STATUS,
+  ];
+  readonly modalTargets: readonly string[];
+  readonly exportActions: readonly string[];
+};
+
+/**
+ * Especificação de acessibilidade WCAG 2.2 AA para os modais e ações
+ * de exportação de `/usf` (consumida pela suíte `axe-core`).
+ */
+export const USF_MODAL_EXPORT_A11Y_SPEC: UsfModalExportA11ySpec = Object.freeze({
+  wcagTags: Object.freeze(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] as const),
+  requiredNormativeLabels: Object.freeze([
+    USF_NO_SECURITY_AUTHORITY_LABEL,
+    USF_POLICY_ENGINE_ID,
+    USF_FREEZE_GATE_STATUS,
+    USF_ORIGINAL_RC4_SOURCE_STATUS,
+  ] as const),
+  modalTargets: Object.freeze([
+    'Contrato v0.2',
+    'Nova execução isolada',
+    'Critérios de Congelamento (Freeze Gate)',
+    'Prévia ConformanceReport (4.9)',
+    'Cobertura de Testes Derivados (XCF)',
+    'Inspeção do achado XCF',
+    'Simular tentativa de escape (FS-CONF-001)?',
+  ] as const),
+  exportActions: Object.freeze([
+    'Copiar pacote de auditoria USF P7 (JSON)',
+    'Copiar JSON',
+    'Copiar resumo JSON',
+    'Exportar JSON',
+  ] as const),
+});
 
 export type UsfAuditArtifactBundle = {
   readonly schema: 'usf.p7-audit-artifact.v1';

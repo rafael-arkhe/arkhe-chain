@@ -116,10 +116,10 @@
               "bargaining_power_index_bps"
             ],
             "properties": {
-              "market_share_bps": { "$ref": "#/$defs/bps_value" },
-              "compute_control_bps": { "$ref": "#/$defs/bps_value" },
-              "data_control_bps": { "$ref": "#/$defs/bps_value" },
-              "bargaining_power_index_bps": { "$ref": "#/$defs/bps_value" }
+              "market_share_bps": { "$ref": "#/$defs/positive_bps_value" },
+              "compute_control_bps": { "$ref": "#/$defs/positive_bps_value" },
+              "data_control_bps": { "$ref": "#/$defs/positive_bps_value" },
+              "bargaining_power_index_bps": { "$ref": "#/$defs/positive_bps_value" }
             }
           },
           "participant_shares_bps": {
@@ -139,7 +139,7 @@
             }
           },
           "hhi_bps": {
-            "$ref": "#/$defs/bps_value"
+            "$ref": "#/$defs/positive_bps_value"
           },
           "methodology_ref": {
             "type": "string",

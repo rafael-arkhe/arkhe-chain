@@ -90,6 +90,10 @@ pub enum AdmissionLoadError {
 
 /// Carrega e valida criptograficamente um snapshot anti-Sybil a partir de `path`.
 ///
+/// Abre o arquivo em descritor único sem seguir links simbólicos (`O_NOFOLLOW` + `O_NONBLOCK`
+/// em Unix), valida `is_file()` e o teto [`MAX_ADMISSION_SNAPSHOT_BYTES`] via `fstat` e lê de
+/// forma limitada com `Read::take(MAX_ADMISSION_SNAPSHOT_BYTES + 1)`.
+///
 /// Verifica a integridade interna do [`ReputationStateSnapshot`] e, quando informado,
 /// valida a pinagem de `reputation_state_root` contra `expected_root` e contra
 /// `AdmissionSnapshotFile::expected_reputation_state_root`.
@@ -830,7 +834,19 @@ mod tests {
         let valid_path = dir.join("valid.cbor");
         std::fs::write(&valid_path, &encoded).unwrap();
 
-        // 1. Arquivo acima de MAX_ADMISSION_SNAPSHOT_BYTES deve falhar fechado na leitura limitada.
+        // 1. Diretório (não é arquivo regular) deve falhar fechado com InvalidInput.
+        let dir_err = load_admission_snapshot_from_path(&dir, None)
+            .expect_err("diretório não pode ser aceito como snapshot");
+        assert!(
+            matches!(
+                dir_err,
+                AdmissionLoadError::Io { ref source, .. }
+                    if source.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "esperado AdmissionLoadError::Io(InvalidInput) para diretório, obtido {dir_err:?}"
+        );
+
+        // 2. Arquivo acima de MAX_ADMISSION_SNAPSHOT_BYTES deve falhar fechado na leitura limitada.
         let oversized_path = dir.join("oversized.cbor");
         let oversized_file = std::fs::File::create(&oversized_path).unwrap();
         oversized_file
@@ -847,7 +863,7 @@ mod tests {
             "esperado AdmissionLoadError::Io(InvalidData), obtido {oversized_err:?}"
         );
 
-        // 2. Symlink para snapshot válido deve falhar fechado via O_NOFOLLOW.
+        // 3. Symlink para snapshot válido deve falhar fechado via O_NOFOLLOW.
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;

@@ -52,6 +52,7 @@ import {
   detectDependencyCycles,
   evaluateTemporaryCleanup,
   filterUsfLabs,
+  filterUsfNegVectors,
   filterXcfFindings,
   hasActiveUsfListFilters,
   reconcileQuarantineRecord,
@@ -404,6 +405,7 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
     'Revisão base',
     'Inverter revisões',
     'Revisão alvo',
+    'Copiar diff',
     'Unificado',
     'Lado a lado',
     'Somente alterações',
@@ -414,13 +416,17 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
     assert.ok(comparatorSrc.includes(label), `RevisionComparator missing pt-BR label: ${label}`);
   }
 
-  // O(1) Map indexing and O(k) deduplication (no O(k^2) filter+findIndex)
+  // CopyButton on BLAKE3 digests, Copiar diff via formatUnifiedDiffText, and O(1) Map indexing (no O(k^2) findIndex)
+  assert.ok(comparatorSrc.includes('CopyButton'), 'RevisionComparator must use CopyButton for BLAKE3 digests and unified diff');
+  assert.ok(comparatorSrc.includes('value={entry.digest}'), 'VerificationPill must pass full entry.digest to CopyButton');
+  assert.ok(comparatorSrc.includes('formatUnifiedDiffText'), 'RevisionComparator must serialize unified diff via formatUnifiedDiffText');
   assert.ok(comparatorSrc.includes('new Map'), 'RevisionComparator must index revision entries with new Map');
   assert.equal(
     comparatorSrc.includes('.findIndex('),
     false,
     'RevisionComparator must not use O(k^2) filter(findIndex) deduplication',
   );
+  assert.equal(comparatorSrc.includes('comparator-digest-short'), false, 'RevisionComparator must replace static digest <span> with CopyButton');
 
   // Accessible tablist, keyboard navigation, and explicit +/- markers alongside color styling
   assert.ok(comparatorSrc.includes('role="tablist"'), 'RevisionComparator must expose a role="tablist" for layout switching');
@@ -439,8 +445,8 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
   );
   assert.match(
     auditoriaCss,
-    /\.comparator-swap-btn:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);/,
-    'auditoria.css must render a visible 3px var(--arkhe-focus-ring) focus ring for Inverter revisões button',
+    /\.comparator-swap-btn:focus-visible,\s*\.comparator-copy-diff-btn:focus-visible,\s*\.comparator-digest-copy:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);/,
+    'auditoria.css must render a visible 3px var(--arkhe-focus-ring) focus ring for swap, copy diff, and digest CopyButton controls',
   );
 
   const tokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
@@ -5958,6 +5964,27 @@ test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos can
   assert.equal(hasActiveUsfListFilters('ALL', 'USF-SYS-002'), true, 'Termo de busca preenchido deve ativar filtros');
   assert.equal(hasActiveUsfListFilters('BLOCKER', 'XCF-001'), true, 'Categoria e busca combinadas devem ativar filtros');
   assert.equal(filterUsfLabs(USF_LABS, 'D', '').length, 5, 'Família D deve ter 5 laboratórios');
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'ALL', '').length,
+    35,
+    'filterUsfNegVectors sem filtros deve preservar os 35 vetores NEG',
+  );
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'TRUST_POLICY', '').length,
+    9,
+    'filterUsfNegVectors deve filtrar por bucket TRUST_POLICY (9 vetores)',
+  );
+  assert.deepEqual(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'ALL', '  neg-001  ').map((v) => v.id),
+    ['NEG-001'],
+    'filterUsfNegVectors deve normalizar espaços e maiúsculas no termo de busca',
+  );
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'RPC_ID', 'termo-inexistente-xyz').length,
+    0,
+    'filterUsfNegVectors deve retornar lista vazia quando nenhum vetor corresponde',
+  );
+  assert.equal(hasActiveUsfListFilters('BLOCKER', '  '), true, 'Categoria ativa com busca em branco deve ativar filtros');
   assert.equal(detectDependencyCycles(USF_LABS).hasCycle, false, 'DAG canônico não pode conter ciclos');
   assert.equal(validateInterfaceContractI5('USF-SYS-002', USF_LABS).verdict, 'PASS');
   const cyclicLabs = USF_LABS.map((lab) =>
@@ -6067,11 +6094,14 @@ test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos can
     'ArkheDrawer',
     'CopyButton',
     'Empty',
+    'SearchFilterField',
     'LiveStatus',
     'Notice',
     'Badge',
     'QueryPanelState',
+    'filterUsfNegVectors',
     'hasActiveUsfListFilters',
+    'aria-live="polite"',
     'Limpar filtros',
     'USF_NO_SECURITY_AUTHORITY_LABEL',
     'USF_POLICY_ENGINE_ID',
@@ -6120,6 +6150,26 @@ test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos can
     usfPageSrc.includes('USF_XCF_FINDINGS.find('),
     false,
     'app/usf/page.tsx não deve usar lookup linear USF_XCF_FINDINGS.find(); usar USF_XCF_BY_ID',
+  );
+  assert.doesNotMatch(
+    usfPageSrc,
+    /<input\b[^>]*usf-search/,
+    'app/usf/page.tsx não pode usar <input> cru com classe .usf-search',
+  );
+  assert.equal(
+    usfPageSrc.includes('className="usf-search"'),
+    false,
+    'app/usf/page.tsx deve remover className="usf-search" artesanal',
+  );
+  assert.equal(
+    (usfPageSrc.match(/<SearchFilterField\b/g) || []).length,
+    3,
+    'app/usf/page.tsx deve renderizar 3 SearchFilterField (Laboratórios, Vetores NEG e Achados XCF)',
+  );
+  assert.equal(
+    (usfPageSrc.match(/<Empty\b/g) || []).length,
+    3,
+    'app/usf/page.tsx deve renderizar 3 estados vazios <Empty> com recuperação em 1 clique',
   );
 });
 
@@ -6195,6 +6245,33 @@ test('USF P7 integração no repositório: deep-links, GET /api/usf/snapshot, ob
   for (const [relPath, token] of checks) {
     const src = readFileSync(join(root, relPath), 'utf8');
     assert.ok(src.includes(token), `${relPath} deve conectar-se ao USF P7 Studio via ${token}`);
+  }
+
+  // Contratos tipados de erro (403/429/503), auditoria estruturada e cobertura axe-core WCAG 2.2 AA
+  const usfStudioSrc = readFileSync(join(root, 'lib/usf-studio.ts'), 'utf8');
+  for (const contractToken of [
+    'export type UsfApiErrorPayload',
+    'export type UsfAuditDeniedEvent',
+    'USF_API_ERROR_CODES',
+    'USF_AUDIT_DENIED_ACTION',
+    'USF_MODAL_EXPORT_A11Y_SPEC',
+    'USF_FORBIDDEN',
+    'USF_RATE_LIMITED',
+    'USF_SNAPSHOT_UNAVAILABLE',
+  ]) {
+    assert.ok(usfStudioSrc.includes(contractToken), `lib/usf-studio.ts deve exportar contrato "${contractToken}"`);
+  }
+  const auditLabelsSrc = readFileSync(join(root, 'lib/audit-labels.mjs'), 'utf8');
+  assert.ok(
+    auditLabelsSrc.includes('usf_snapshot_access_denied'),
+    'lib/audit-labels.mjs deve definir rótulo pt-BR para usf_snapshot_access_denied',
+  );
+  const usfA11ySpecSrc = readFileSync(join(root, 'e2e/usf-a11y.spec.mjs'), 'utf8');
+  for (const a11yToken of ['wcag22aa', 'AxeBuilder', 'Freeze Gate', 'Prévia ConformanceReport', 'Exportar JSON']) {
+    assert.ok(
+      usfA11ySpecSrc.includes(a11yToken),
+      `e2e/usf-a11y.spec.mjs deve cobrir "${a11yToken}" em WCAG 2.2 AA`,
+    );
   }
 
   // Sincronização de URL ao clicar nas abas do USF P7 Studio

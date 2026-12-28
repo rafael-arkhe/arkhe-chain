@@ -197,12 +197,20 @@ pub fn record_ask_stream_ttft_ms(ttft_ms: f64, outcome: &'static str) {
         .record(clamped, &[KeyValue::new("outcome", outcome)]);
 }
 
-/// Sincroniza o contador atômico interno de rejeições anti-chaff do `arkhe-rag`
-/// (`arkhe_rag_chaff_rejections_total`) com o registro Prometheus antes da renderização de `/metrics`.
+/// Sincroniza os contadores internos de rejeições anti-chaff do `arkhe-rag` por `tenant_id`
+/// (`arkhe_rag_chaff_rejections_total{tenant_id="..."}`, com teto rígido de cardinalidade
+/// [`arkhe_rag::MAX_TRACKED_CHAFF_TENANTS`] e bucket de overflow `"__other__"`) com o registro
+/// Prometheus antes da renderização de `/metrics`.
 pub fn sync_rag_chaff_rejections_metric() -> u64 {
     describe_ask_metrics();
     let total = arkhe_rag::rag_chaff_rejections_total();
-    metrics::counter!(arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL).absolute(total);
+    for (tenant_id, count) in arkhe_rag::rag_chaff_rejections_by_tenant() {
+        metrics::counter!(
+            arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL,
+            "tenant_id" => tenant_id
+        )
+        .absolute(count);
+    }
     total
 }
 
@@ -265,6 +273,7 @@ mod tests {
 
         let app = instrument(Router::new());
         let response = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/metrics")
@@ -283,17 +292,23 @@ mod tests {
             .to_bytes();
         let body = String::from_utf8(bytes.to_vec()).expect("texto UTF-8 válido em /metrics");
 
+        let unlabeled_prefix = format!("{} ", arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL);
+        assert!(
+            !body
+                .lines()
+                .any(|line| !line.starts_with('#') && line.starts_with(&unlabeled_prefix)),
+            "série sem label `{unlabeled_prefix}...` não deve ser emitida em /metrics:\n{body}"
+        );
+
+        let expected_series = format!(
+            "{}{{tenant_id=\"tenant-metrics-test\"}}",
+            arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL
+        );
         let metric_line = body
             .lines()
-            .find(|line| {
-                !line.starts_with('#')
-                    && line.starts_with(arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL)
-            })
+            .find(|line| !line.starts_with('#') && line.starts_with(&expected_series))
             .unwrap_or_else(|| {
-                panic!(
-                    "métrica {} ausente no endpoint HTTP GET /metrics:\n{body}",
-                    arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL
-                )
+                panic!("métrica `{expected_series}` ausente no endpoint HTTP GET /metrics:\n{body}")
             });
         let value: u64 = metric_line
             .split_whitespace()
@@ -303,8 +318,77 @@ mod tests {
                 panic!("valor inválido para métrica Prometheus na linha: {metric_line}")
             });
         assert!(
-            value >= after,
-            "valor exportado em /metrics ({value}) deve refletir o contador interno ({after})"
+            value >= 1,
+            "valor exportado em /metrics ({value}) para `{expected_series}` deve ser >= 1"
+        );
+
+        // Valida teto rígido de cardinalidade (MAX_TRACKED_CHAFF_TENANTS) e agregação no bucket "__other__".
+        for idx in 0..(arkhe_rag::MAX_TRACKED_CHAFF_TENANTS + 5) {
+            let synthetic_tenant = format!("tenant-cap-test-{idx:04}");
+            let cap_err = guard
+                .admit_texts(&synthetic_tenant, ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"])
+                .expect_err("payload de baixa entropia deve ser rejeitado fail-closed");
+            assert_eq!(
+                cap_err.reason,
+                arkhe_rag::ChaffRejectionReason::LowEntropyChaff
+            );
+        }
+
+        let cap_response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .expect("requisição /metrics válida"),
+            )
+            .await
+            .expect("rota /metrics deve responder");
+        assert_eq!(cap_response.status(), StatusCode::OK);
+
+        let cap_bytes = cap_response
+            .into_body()
+            .collect()
+            .await
+            .expect("corpo de /metrics legível")
+            .to_bytes();
+        let cap_body =
+            String::from_utf8(cap_bytes.to_vec()).expect("texto UTF-8 válido em /metrics");
+
+        let other_series = format!(
+            "{}{{tenant_id=\"{}\"}}",
+            arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL,
+            arkhe_rag::CHAFF_TENANT_OVERFLOW_BUCKET
+        );
+        let other_line = cap_body
+            .lines()
+            .find(|line| !line.starts_with('#') && line.starts_with(&other_series))
+            .unwrap_or_else(|| {
+                panic!(
+                    "bucket de overflow `{other_series}` ausente em GET /metrics após exceder MAX_TRACKED_CHAFF_TENANTS:\n{cap_body}"
+                )
+            });
+        let other_value: u64 = other_line
+            .split_whitespace()
+            .last()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or_else(|| {
+                panic!("valor inválido para bucket de overflow na linha: {other_line}")
+            });
+        assert!(
+            other_value >= 5,
+            "bucket `{other_series}` deveria agregar excedentes (>= 5), obtido: {other_value}"
+        );
+
+        let labeled_prefix = format!("{}{{", arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL);
+        let total_series = cap_body
+            .lines()
+            .filter(|line| !line.starts_with('#') && line.starts_with(&labeled_prefix))
+            .count();
+        assert!(
+            total_series <= arkhe_rag::MAX_TRACKED_CHAFF_TENANTS + 1,
+            "cardinalidade de `{}` ({total_series}) excedeu teto MAX_TRACKED_CHAFF_TENANTS + 1 ({})",
+            arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL,
+            arkhe_rag::MAX_TRACKED_CHAFF_TENANTS + 1
         );
     }
 }
