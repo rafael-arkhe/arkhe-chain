@@ -58,6 +58,8 @@ services:
       ARKHE_INTRA_ORIGIN: http://127.0.0.1:3003
       ARKHE_SOLANA_SWAP_GATEWAY_URL: http://solana-swap-gateway:8090
       ARKHE_SOLANA_SWAP_TOKEN: ${ARKHE_SOLANA_SWAP_TOKEN:?ARKHE_SOLANA_SWAP_TOKEN must be set}
+    volumes:
+      - arkhe_intra_data:/data
     ports:
       - "127.0.0.1:3003:3003"
     networks:
@@ -136,6 +138,7 @@ services:
 
 volumes:
   solana_firewall_data:
+  arkhe_intra_data:
 
 networks:
   arkhe-firewall:

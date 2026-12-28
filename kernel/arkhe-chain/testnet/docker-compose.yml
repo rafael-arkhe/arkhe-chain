@@ -17,7 +17,9 @@ x-node: &node
   tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
   working_dir: /workspace
   volumes:
-    - ../../../../:/workspace:rw
+    - ../../../target:/workspace/target:ro
+    - ./scripts:/workspace/kernel/arkhe-chain/testnet/scripts:ro
+    - ./local:/workspace/kernel/arkhe-chain/testnet/local:rw
   networks: [arkhe_testnet]
   command:
     - bash
