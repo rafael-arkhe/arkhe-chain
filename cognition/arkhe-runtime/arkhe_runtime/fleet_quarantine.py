@@ -1158,7 +1158,28 @@ class HumanEscalationWindowTracker:
         self._records: dict[str, HumanEscalationRecord] = {}
         self._window_counts: dict[int, int] = {}
         self._reviewer_window_counts: dict[tuple[int, str], int] = {}
+        self._reviewer_cooldown_until_ms: dict[str, int] = {}
+        self._reviewer_window_scopes: dict[tuple[int, str], set[str]] = {}
         self._last_seen_unix_ms: int | None = None
+
+    def _count_rumination_warnings_locked(
+        self,
+        *,
+        pending_records: list[HumanEscalationRecord],
+        now_unix_ms: int,
+    ) -> int:
+        ratio_bps = self.budget.rumination_warning_ratio_bps
+        if ratio_bps is None:
+            return 0
+        threshold_product = self.budget.review_sla_ms * ratio_bps
+        warning_count = 0
+        for rec in pending_records:
+            if now_unix_ms < rec.submitted_at_unix_ms:
+                continue
+            elapsed_ms = now_unix_ms - rec.submitted_at_unix_ms
+            if elapsed_ms * MAX_BPS_SCALE >= threshold_product:
+                warning_count += 1
+        return warning_count
 
     def _window_telemetry_counts_locked(
         self,
@@ -1194,6 +1215,7 @@ class HumanEscalationWindowTracker:
         now_unix_ms: int,
         suspected_rubber_stamp_count: int = 0,
         reviewer_high_load_count: int = 0,
+        rumination_warning_count: int = 0,
     ) -> HumanEscalationDecision:
         terminal_state: Literal["E_EXEC", "HOLD"] = "E_EXEC" if allowed else "HOLD"
         ood_hold_state = OodHoldState.NOMINAL if allowed else OodHoldState.OOD_HOLD
@@ -1211,6 +1233,7 @@ class HumanEscalationWindowTracker:
             "reason_code": reason_code,
             "review_sla_ms": int(self.budget.review_sla_ms),
             "reviewer_high_load_count": int(reviewer_high_load_count),
+            "rumination_warning_count": int(rumination_warning_count),
             "suspected_rubber_stamp_count": int(suspected_rubber_stamp_count),
             "terminal_state": terminal_state,
             "verdict": verdict.value,
@@ -1237,6 +1260,7 @@ class HumanEscalationWindowTracker:
             decision_digest_sha256=digest,
             suspected_rubber_stamp_count=suspected_rubber_stamp_count,
             reviewer_high_load_count=reviewer_high_load_count,
+            rumination_warning_count=rumination_warning_count,
         )
 
     def record_escalation(
@@ -1304,6 +1328,10 @@ class HumanEscalationWindowTracker:
             window_id=window_id,
             scope=None,
         )
+        rumination_warning_count = self._count_rumination_warnings_locked(
+            pending_records=pending_records,
+            now_unix_ms=now_unix_ms,
+        )
         return self._build_decision(
             allowed=False,
             reason_code=reason_code,
@@ -1315,6 +1343,7 @@ class HumanEscalationWindowTracker:
             now_unix_ms=now_unix_ms,
             suspected_rubber_stamp_count=rubber_stamp_count,
             reviewer_high_load_count=high_load_count,
+            rumination_warning_count=rumination_warning_count,
         )
 
     def resolve_escalation(
@@ -1385,11 +1414,33 @@ class HumanEscalationWindowTracker:
                 )
             deliberation_ms = now_unix_ms - existing.submitted_at_unix_ms
             enforcing = self.budget.enforcement_mode == "ENFORCE"
+            cooldown_until_ms = self._reviewer_cooldown_until_ms.get(cleaned_reviewer)
+            if (
+                enforcing
+                and self.budget.post_rejection_cooldown_ms > 0
+                and cooldown_until_ms is not None
+                and now_unix_ms < cooldown_until_ms
+            ):
+                hold_decision = self._build_resolution_hold_decision_locked(
+                    escalation_id=cleaned_id,
+                    reason_code=HUMAN_ESCALATION_COOLDOWN_ACTIVE_CODE,
+                    now_unix_ms=now_unix_ms,
+                )
+                raise HumanEscalationBudgetError(
+                    f"FAIL_CLOSED: revisor '{cleaned_reviewer}' em período de cooldown pós-rejeição "
+                    f"({now_unix_ms} < {cooldown_until_ms}).",
+                    reason_code=HUMAN_ESCALATION_COOLDOWN_ACTIVE_CODE,
+                    decision=hold_decision,
+                )
             if (
                 enforcing
                 and self.budget.min_deliberation_ms > 0
                 and deliberation_ms < self.budget.min_deliberation_ms
             ):
+                if self.budget.post_rejection_cooldown_ms > 0:
+                    self._reviewer_cooldown_until_ms[cleaned_reviewer] = (
+                        now_unix_ms + self.budget.post_rejection_cooldown_ms
+                    )
                 hold_decision = self._build_resolution_hold_decision_locked(
                     escalation_id=cleaned_id,
                     reason_code=HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE,
@@ -1418,9 +1469,29 @@ class HumanEscalationWindowTracker:
                     reason_code=HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
                     decision=hold_decision,
                 )
+            scope_cap = self.budget.max_distinct_scopes_per_reviewer_per_window
+            reviewer_scopes = self._reviewer_window_scopes.get(reviewer_window_key, set())
+            if (
+                enforcing
+                and scope_cap is not None
+                and existing.scope not in reviewer_scopes
+                and len(reviewer_scopes) >= scope_cap
+            ):
+                hold_decision = self._build_resolution_hold_decision_locked(
+                    escalation_id=cleaned_id,
+                    reason_code=HUMAN_ESCALATION_ATTENTION_FRAGMENTATION_CODE,
+                    now_unix_ms=now_unix_ms,
+                )
+                raise HumanEscalationBudgetError(
+                    f"FAIL_CLOSED: revisor '{cleaned_reviewer}' excedeu o limite de escopos distintos na janela "
+                    f"({len(reviewer_scopes)}/{scope_cap}); fragmentação de atenção bloqueada.",
+                    reason_code=HUMAN_ESCALATION_ATTENTION_FRAGMENTATION_CODE,
+                    decision=hold_decision,
+                )
             self._last_seen_unix_ms = now_unix_ms
             reviewer_count = reviewer_resolutions + 1
             self._reviewer_window_counts[reviewer_window_key] = reviewer_count
+            self._reviewer_window_scopes.setdefault(reviewer_window_key, set()).add(existing.scope)
             resolved = HumanEscalationRecord(
                 escalation_id=existing.escalation_id,
                 scope=existing.scope,
@@ -1507,6 +1578,10 @@ class HumanEscalationWindowTracker:
                 breached_ids.append(rec.escalation_id)
 
         self._last_seen_unix_ms = now_unix_ms
+        rumination_warning_count = self._count_rumination_warnings_locked(
+            pending_records=pending_records,
+            now_unix_ms=now_unix_ms,
+        )
 
         if breached_ids:
             return self._build_decision(
@@ -1520,6 +1595,7 @@ class HumanEscalationWindowTracker:
                 now_unix_ms=now_unix_ms,
                 suspected_rubber_stamp_count=rubber_stamp_count,
                 reviewer_high_load_count=high_load_count,
+                rumination_warning_count=rumination_warning_count,
             )
 
         if (
@@ -1537,6 +1613,7 @@ class HumanEscalationWindowTracker:
                 now_unix_ms=now_unix_ms,
                 suspected_rubber_stamp_count=rubber_stamp_count,
                 reviewer_high_load_count=high_load_count,
+                rumination_warning_count=rumination_warning_count,
             )
 
         return self._build_decision(
@@ -1550,6 +1627,7 @@ class HumanEscalationWindowTracker:
             now_unix_ms=now_unix_ms,
             suspected_rubber_stamp_count=rubber_stamp_count,
             reviewer_high_load_count=high_load_count,
+            rumination_warning_count=rumination_warning_count,
         )
 
     def evaluate(

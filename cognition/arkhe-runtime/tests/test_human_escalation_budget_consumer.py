@@ -30,8 +30,10 @@ from arkhe_runtime.fleet_quarantine import (
     DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW,
     HUMAN_ESCALATION_ALREADY_RESOLVED_CODE,
     HUMAN_ESCALATION_APPROVED_CODE,
+    HUMAN_ESCALATION_ATTENTION_FRAGMENTATION_CODE,
     HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE,
     HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
+    HUMAN_ESCALATION_COOLDOWN_ACTIVE_CODE,
     HUMAN_ESCALATION_INVALID_BUDGET_CODE,
     HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
     HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE,
@@ -2271,3 +2273,215 @@ def test_authority_token_rejects_observe_budget_and_requires_sla_digest_for_c2_g
             human_escalation_budget=strict_budget,
             escalation_now_unix_ms=500_000,
         )
+
+
+def test_human_escalation_post_rejection_cooldown_blocks_impulsive_retry(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor fail-closed: rejeição por rubber-stamp ativa cooldown por revisor e bloqueia retentativa impulsiva."""
+    # Validação INV-ARKHE-02 para post_rejection_cooldown_ms (sem float/bool/negativo).
+    for invalid_cooldown in (-1, 500.0, True):
+        with pytest.raises(HumanEscalationBudgetError) as exc_invalid:
+            HumanEscalationBudget(
+                window_duration_ms=60_000,
+                max_escalations_per_window=5,
+                review_sla_ms=15_000,
+                post_rejection_cooldown_ms=invalid_cooldown,  # type: ignore[arg-type]
+            )
+        assert exc_invalid.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    base_budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=5,
+        review_sla_ms=15_000,
+        min_deliberation_ms=1_000,
+    )
+    cooldown_budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=5,
+        review_sla_ms=15_000,
+        min_deliberation_ms=1_000,
+        post_rejection_cooldown_ms=5_000,
+    )
+    assert cooldown_budget.to_dict()["post_rejection_cooldown_ms"] == 5_000
+    assert cooldown_budget.canonical_digest() != base_budget.canonical_digest()
+
+    tracker = HumanEscalationWindowTracker(cooldown_budget)
+    controller = _make_l10_controller(tmp_path, tracker)
+    controller.record_human_escalation("esc-cd-1", scope="fleet:act", now_unix_ms=100_000)
+    controller.record_human_escalation("esc-cd-2", scope="fleet:act", now_unix_ms=100_100)
+
+    # 1. Tentativa apressada (200 ms < 1_000 ms) falha por rubber-stamp e inicia cooldown até 105_200 ms.
+    with pytest.raises(HumanEscalationBudgetError) as exc_rs:
+        controller.resolve_human_escalation(
+            "esc-cd-1",
+            reviewer_id="rev-impulsive",
+            now_unix_ms=100_200,
+        )
+    assert exc_rs.value.reason_code == HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE
+    assert controller.ood_hold_state is OodHoldState.OOD_HOLD
+
+    # 2. Mesmo após atingir min_deliberation_ms (2_000 ms >= 1_000 ms), o mesmo revisor segue bloqueado
+    #    antes de decorrer post_rejection_cooldown_ms (102_000 < 105_200).
+    with pytest.raises(HumanEscalationBudgetError) as exc_cd:
+        controller.resolve_human_escalation(
+            "esc-cd-1",
+            reviewer_id="rev-impulsive",
+            now_unix_ms=102_000,
+        )
+    assert exc_cd.value.reason_code == HUMAN_ESCALATION_COOLDOWN_ACTIVE_CODE
+    assert exc_cd.value.decision is not None
+    assert exc_cd.value.decision.terminal_state == "HOLD"
+    assert controller.ood_hold_state is OodHoldState.OOD_HOLD
+    assert controller.last_escalation_decision is not None
+    assert controller.last_escalation_decision.reason_code == HUMAN_ESCALATION_COOLDOWN_ACTIVE_CODE
+
+    # 3. Outro revisor não é afetado pelo cooldown de rev-impulsive e pode resolver esc-cd-2.
+    rec_other = controller.resolve_human_escalation(
+        "esc-cd-2",
+        reviewer_id="rev-calm",
+        now_unix_ms=102_500,
+    )
+    assert rec_other.is_resolved is True
+    assert rec_other.reviewer_id == "rev-calm"
+
+    # 4. No limite exato do cooldown (105_200 == 100_200 + 5_000), rev-impulsive pode resolver esc-cd-1.
+    rec_after_cd = controller.resolve_human_escalation(
+        "esc-cd-1",
+        reviewer_id="rev-impulsive",
+        now_unix_ms=105_200,
+    )
+    assert rec_after_cd.is_resolved is True
+    assert rec_after_cd.reviewer_id == "rev-impulsive"
+    assert controller.ood_hold_state is OodHoldState.NOMINAL
+
+
+def test_human_escalation_distinct_scope_cap_prevents_attention_fragmentation(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor fail-closed: teto de escopos distintos por revisor na janela impede fragmentação de atenção."""
+    # Validação INV-ARKHE-02 para max_distinct_scopes_per_reviewer_per_window.
+    for invalid_cap in (0, -2, 2.0, False):
+        with pytest.raises(HumanEscalationBudgetError) as exc_invalid:
+            HumanEscalationBudget(
+                window_duration_ms=60_000,
+                max_escalations_per_window=10,
+                review_sla_ms=20_000,
+                max_distinct_scopes_per_reviewer_per_window=invalid_cap,  # type: ignore[arg-type]
+            )
+        assert exc_invalid.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    base_budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=10,
+        review_sla_ms=20_000,
+        min_deliberation_ms=1_000,
+        max_resolutions_per_reviewer_per_window=5,
+    )
+    scoped_budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=10,
+        review_sla_ms=20_000,
+        min_deliberation_ms=1_000,
+        max_resolutions_per_reviewer_per_window=5,
+        max_distinct_scopes_per_reviewer_per_window=2,
+        enforcement_mode="ENFORCE",
+    )
+    assert scoped_budget.to_dict()["max_distinct_scopes_per_reviewer_per_window"] == 2
+    assert scoped_budget.canonical_digest() != base_budget.canonical_digest()
+
+    tracker = HumanEscalationWindowTracker(scoped_budget)
+    controller = _make_l10_controller(tmp_path, tracker)
+
+    # 1. Mesmo revisor resolve escopo A duas vezes e escopo B uma vez (2 escopos distintos <= 2).
+    controller.record_human_escalation("esc-sc-1", scope="scope:alpha", now_unix_ms=120_000)
+    controller.resolve_human_escalation("esc-sc-1", reviewer_id="rev-focus", now_unix_ms=121_500)
+
+    controller.record_human_escalation("esc-sc-2", scope="scope:alpha", now_unix_ms=122_000)
+    rec_same_scope = controller.resolve_human_escalation(
+        "esc-sc-2", reviewer_id="rev-focus", now_unix_ms=123_500
+    )
+    assert rec_same_scope.is_resolved is True
+
+    controller.record_human_escalation("esc-sc-3", scope="scope:beta", now_unix_ms=124_000)
+    rec_second_scope = controller.resolve_human_escalation(
+        "esc-sc-3", reviewer_id="rev-focus", now_unix_ms=125_500
+    )
+    assert rec_second_scope.is_resolved is True
+
+    # 2. Terceiro escopo distinto na mesma janela é bloqueado em modo ENFORCE com HOLD.
+    controller.record_human_escalation("esc-sc-4", scope="scope:gamma", now_unix_ms=126_000)
+    with pytest.raises(HumanEscalationBudgetError) as exc_frag:
+        controller.resolve_human_escalation(
+            "esc-sc-4", reviewer_id="rev-focus", now_unix_ms=127_500
+        )
+    assert exc_frag.value.reason_code == HUMAN_ESCALATION_ATTENTION_FRAGMENTATION_CODE
+    assert exc_frag.value.decision is not None
+    assert exc_frag.value.decision.terminal_state == "HOLD"
+    assert controller.ood_hold_state is OodHoldState.OOD_HOLD
+    assert len(tracker.pending_escalations()) == 1
+
+    # 3. Outro revisor na mesma janela pode resolver scope:gamma e restaurar NOMINAL.
+    rec_other = controller.resolve_human_escalation(
+        "esc-sc-4", reviewer_id="rev-specialist", now_unix_ms=128_000
+    )
+    assert rec_other.is_resolved is True
+    assert controller.ood_hold_state is OodHoldState.NOMINAL
+
+    # 4. Na janela seguinte (180_000 -> window_id=3), rev-focus recupera a cota de escopos distintos.
+    controller.record_human_escalation("esc-sc-5", scope="scope:gamma", now_unix_ms=180_000)
+    rec_next_window = controller.resolve_human_escalation(
+        "esc-sc-5", reviewer_id="rev-focus", now_unix_ms=181_500
+    )
+    assert rec_next_window.is_resolved is True
+    assert controller.ood_hold_state is OodHoldState.NOMINAL
+
+
+def test_human_escalation_rumination_warning_near_sla(tmp_path: Path) -> None:
+    """Teste consumidor determinístico: rumination_warning_ratio_bps sinaliza pendências próximas ao SLA sem float."""
+    # Validação INV-ARKHE-02 para rumination_warning_ratio_bps (inteiro estrito em 1..9999).
+    for invalid_ratio in (0, -100, 10_000, 7_500.0, True):
+        with pytest.raises(HumanEscalationBudgetError) as exc_invalid:
+            HumanEscalationBudget(
+                window_duration_ms=60_000,
+                max_escalations_per_window=5,
+                review_sla_ms=10_000,
+                rumination_warning_ratio_bps=invalid_ratio,  # type: ignore[arg-type]
+            )
+        assert exc_invalid.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    base_budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=5,
+        review_sla_ms=10_000,
+    )
+    rumination_budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=5,
+        review_sla_ms=10_000,
+        rumination_warning_ratio_bps=7_500,
+    )
+    assert rumination_budget.to_dict()["rumination_warning_ratio_bps"] == 7_500
+    assert rumination_budget.canonical_digest() != base_budget.canonical_digest()
+
+    tracker = HumanEscalationWindowTracker(rumination_budget)
+    controller = _make_l10_controller(tmp_path, tracker)
+    controller.record_human_escalation("esc-rum-1", scope="fleet:act", now_unix_ms=200_000)
+
+    # 1. Abaixo do limiar (7_499 * 10_000 < 10_000 * 7_500): sem aviso de ruminação.
+    d_before = controller.evaluate_human_escalation_budget(now_unix_ms=207_499)
+    assert d_before.allowed is True
+    assert d_before.rumination_warning_count == 0
+
+    # 2. No limiar exato (7_500 * 10_000 >= 10_000 * 7_500): sinaliza 1 aviso mantendo allowed=True dentro do SLA.
+    d_at_threshold = controller.evaluate_human_escalation_budget(now_unix_ms=207_500)
+    assert d_at_threshold.allowed is True
+    assert d_at_threshold.reason_code == HUMAN_ESCALATION_APPROVED_CODE
+    assert d_at_threshold.rumination_warning_count == 1
+    assert d_at_threshold.decision_digest_sha256 != d_before.decision_digest_sha256
+
+    # 3. Após resolver a pendência, rumination_warning_count retorna a 0.
+    controller.resolve_human_escalation("esc-rum-1", reviewer_id="rev-ops", now_unix_ms=208_000)
+    d_resolved = controller.evaluate_human_escalation_budget(now_unix_ms=208_500)
+    assert d_resolved.allowed is True
+    assert d_resolved.rumination_warning_count == 0
