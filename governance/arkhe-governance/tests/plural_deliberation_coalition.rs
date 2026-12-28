@@ -136,9 +136,9 @@ fn policy_resolver_rejects_mismatched_parameters_digest() {
                 "motivo de recusa inesperado: {reason}"
             );
         }
-        other => panic!(
-            "parameters_digest divergente deveria ser negado fail-closed, obtido {other:?}"
-        ),
+        other => {
+            panic!("parameters_digest divergente deveria ser negado fail-closed, obtido {other:?}")
+        }
     }
 
     // parameters_digest zerado também DEVE falhar fechado mesmo se proposal_id derivasse de zero.

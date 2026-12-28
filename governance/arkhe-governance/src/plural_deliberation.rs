@@ -322,7 +322,6 @@ fn push_abi_u64(buf: &mut Vec<u8>, value: u64) {
 #[derive(Debug, Clone)]
 struct RegisteredAttestation {
     signed: SignedPluralDeliberationAttestation,
-    #[allow(dead_code)]
     proposal_salt: [u8; 32],
 }
 
@@ -401,9 +400,23 @@ impl PolicyResolver for DataCoalitionPolicyResolver {
                     PluralDeliberationError::MissingAttestation.to_string(),
                 );
             };
+            if intent.parameters_digest.0 == [0u8; 32] {
+                return PolicyVerdict::Deny(
+                    PluralDeliberationError::ProposalPreimageMismatch.to_string(),
+                );
+            }
+            let expected_proposal = Digest32(derive_proposal_id(
+                intent.parameters_digest,
+                entry.proposal_salt,
+            ));
+            if intent.target != expected_proposal {
+                return PolicyVerdict::Deny(
+                    PluralDeliberationError::ProposalPreimageMismatch.to_string(),
+                );
+            }
             return match verify_signed_attestation(
                 &entry.signed,
-                intent.target,
+                expected_proposal,
                 binding,
                 &self.requirement,
                 &self.trust_store,
