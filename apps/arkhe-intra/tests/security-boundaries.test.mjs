@@ -962,4 +962,199 @@ test('test_api_and_login_rate_limit_fail_closed_returns_429_with_retry_after_and
   }
 });
 
+test('GET /api/usf/snapshot: owner-gated 403, fail-closed 503, rate limit 429 com Retry-After e auditoria estruturada em acessos negados', async () => {
+  const { existsSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const credentialsPath = join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json');
+  if (!existsSync(credentialsPath)) {
+    execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/setup.mjs', import.meta.url))], {
+      env: process.env,
+      stdio: 'pipe',
+    });
+  }
+  const { login } = await import('../lib/auth.mjs');
+  const { db, events } = await import('../lib/store.mjs');
+  const { configureAuthProtection, resetAuthProtection } = await import('../lib/auth-protection.mjs');
+
+  db().exec('DELETE FROM login_attempts');
+  const credentials = JSON.parse(readFileSync(credentialsPath));
+  const authorCred = credentials.find(c => c.email === 'author@arkhe.local');
+  const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
+  const authorSession = await login(authorCred.email, authorCred.password);
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
+
+  let nowMs = 1_760_000_000_000;
+  const prevDevRoot = process.env.ARKHE_DEVELOPMENT_ROOT;
+  const brokenRoot = mkdtempSync(join(tmpdir(), 'arkhe-usf-broken-'));
+
+  try {
+    configureAuthProtection({
+      now: () => nowMs,
+      policies: {
+        apiSensitive: { name: 'api-sensitive', windowMs: 30_000, maxRequests: 2, maxEntries: 64 },
+      },
+    });
+
+    await withRealIntraHttpServer(async baseUrl => {
+      // 1. Sem sessão -> 401 + evento estruturado de auditoria
+      const unauthRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: { 'X-Forwarded-For': '198.51.100.11' },
+      });
+      assert.equal(unauthRes.status, 401, 'GET /api/usf/snapshot sem sessão deve retornar 401');
+
+      // 2. Papel não-owner (author) -> 403 owner-gated + UsfApiErrorPayload + auditoria estruturada
+      const forbiddenRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${authorSession.token}`,
+          'X-Forwarded-For': '198.51.100.12',
+        },
+      });
+      assert.equal(forbiddenRes.status, 403, 'GET /api/usf/snapshot para author deve retornar 403');
+      const forbiddenBody = await forbiddenRes.json();
+      assert.equal(forbiddenBody.code, 'USF_FORBIDDEN');
+      assert.equal(forbiddenBody.status, 403);
+      assert.equal(forbiddenBody.ui_authority, 'Sem autoridade de segurança');
+      assert.equal(forbiddenBody.authority_engine, 'USF-FND-003');
+      assert.equal(forbiddenBody.freeze_gate, 'NOT_AUTHORIZED');
+      assert.equal(forbiddenBody.original_rc4_source_127ed848, 'NOT_RECOVERED');
+      assert.match(forbiddenBody.error, /owner|governança/i);
+
+      // 3. Indisponibilidade fail-closed (503): registry ausente, network_fetch_allowed=true e digest corrompido
+      process.env.ARKHE_DEVELOPMENT_ROOT = brokenRoot;
+      const missingRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.13',
+        },
+      });
+      assert.equal(missingRes.status, 503, 'registry.json ausente deve falhar fechado com 503');
+      const missingBody = await missingRes.json();
+      assert.equal(missingBody.code, 'USF_SNAPSHOT_UNAVAILABLE');
+      assert.equal(missingBody.status, 503);
+      assert.equal(missingBody.ui_authority, 'Sem autoridade de segurança');
+      assert.equal(missingBody.authority_engine, 'USF-FND-003');
+      assert.equal(missingBody.freeze_gate, 'NOT_AUTHORIZED');
+      assert.equal(missingBody.original_rc4_source_127ed848, 'NOT_RECOVERED');
+      assert.ok(!missingBody.error.includes(brokenRoot), 'Erro 503 não deve vazar caminho interno do servidor');
+
+      mkdirSync(join(brokenRoot, 'schemas', 'usf'), { recursive: true });
+      writeFileSync(
+        join(brokenRoot, 'schemas', 'usf', 'registry.json'),
+        JSON.stringify({ network_fetch_allowed: true, schemas: [] }),
+      );
+      const netAllowedRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.14',
+        },
+      });
+      assert.equal(netAllowedRes.status, 503, 'network_fetch_allowed=true deve falhar fechado com 503');
+      const netAllowedBody = await netAllowedRes.json();
+      assert.equal(netAllowedBody.code, 'USF_SNAPSHOT_UNAVAILABLE');
+      assert.match(netAllowedBody.error, /network_fetch_allowed=false/i);
+
+      writeFileSync(join(brokenRoot, 'schemas', 'usf', 'dummy.schema.json'), '{"type":"object"}');
+      writeFileSync(
+        join(brokenRoot, 'schemas', 'usf', 'registry.json'),
+        JSON.stringify({
+          network_fetch_allowed: false,
+          schemas: [
+            {
+              id: 'dummy',
+              file: 'dummy.schema.json',
+              title: 'Dummy',
+              role: 'test',
+              sha256: `sha256:${'0'.repeat(64)}`,
+            },
+          ],
+        }),
+      );
+      const badDigestRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.15',
+        },
+      });
+      assert.equal(badDigestRes.status, 503, 'divergência SHA-256 deve falhar fechado com 503');
+      const badDigestBody = await badDigestRes.json();
+      assert.equal(badDigestBody.code, 'USF_SNAPSHOT_UNAVAILABLE');
+      assert.match(badDigestBody.error, /SHA-256/i);
+
+      // Restaura raiz válida do repositório para validar 200 e rate limit 429
+      if (prevDevRoot === undefined) delete process.env.ARKHE_DEVELOPMENT_ROOT;
+      else process.env.ARKHE_DEVELOPMENT_ROOT = prevDevRoot;
+
+      // 4. Rate limit 429 com Retry-After e auditoria estruturada
+      for (let i = 0; i < 2; i += 1) {
+        const okRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+          headers: {
+            Cookie: `arkhe_session=${ownerSession.token}`,
+            'X-Forwarded-For': '198.51.100.20',
+          },
+        });
+        assert.equal(okRes.status, 200, `requisição owner ${i + 1} dentro da cota deve retornar 200`);
+        const okBody = await okRes.json();
+        assert.equal(okBody.ui_authority, 'Sem autoridade de segurança');
+        assert.equal(okBody.authority_engine, 'USF-FND-003');
+        assert.equal(okBody.freeze_gate, 'NOT_AUTHORIZED');
+        assert.equal(okBody.original_rc4_source_127ed848, 'NOT_RECOVERED');
+      }
+
+      const limitedRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.20',
+        },
+      });
+      assert.equal(limitedRes.status, 429, 'exceder cota de GET /api/usf/snapshot deve retornar 429');
+      const retryAfter = Number(limitedRes.headers.get('retry-after'));
+      assert.ok(Number.isInteger(retryAfter) && retryAfter >= 1, 'cabeçalho Retry-After deve ser inteiro >= 1');
+      assert.equal(limitedRes.headers.get('x-ratelimit-remaining'), '0');
+      const limitedBody = await limitedRes.json();
+      assert.equal(limitedBody.code, 'USF_RATE_LIMITED');
+      assert.equal(limitedBody.status, 429);
+      assert.equal(limitedBody.retryAfterSeconds, retryAfter);
+      assert.equal(limitedBody.ui_authority, 'Sem autoridade de segurança');
+      assert.equal(limitedBody.authority_engine, 'USF-FND-003');
+      assert.equal(limitedBody.freeze_gate, 'NOT_AUTHORIZED');
+      assert.equal(limitedBody.original_rc4_source_127ed848, 'NOT_RECOVERED');
+      assert.match(limitedBody.error, /Muitas requisições/i);
+
+      // 5. Verifica trilha estruturada de auditoria persistida em SQLite (events) para 401, 403 e 429
+      const deniedEvents = events()
+        .map(row => row.event)
+        .filter(ev => ev.action === 'usf_snapshot_access_denied');
+      assert.ok(
+        deniedEvents.some(ev => ev.details?.status === 401 && ev.details?.reason === 'unauthenticated'),
+        'Auditoria deve registrar acesso não autenticado (401) a GET /api/usf/snapshot',
+      );
+      assert.ok(
+        deniedEvents.some(
+          ev =>
+            ev.details?.status === 403 &&
+            ev.details?.reason === 'non_owner' &&
+            ev.details?.actorRole === 'author' &&
+            ev.details?.freeze_gate === 'NOT_AUTHORIZED' &&
+            ev.details?.authority_engine === 'USF-FND-003',
+        ),
+        'Auditoria deve registrar acesso negado não-owner (403) a GET /api/usf/snapshot',
+      );
+      assert.ok(
+        deniedEvents.some(
+          ev =>
+            ev.details?.status === 429 &&
+            ev.details?.reason === 'rate_limited' &&
+            ev.details?.code === 'USF_RATE_LIMITED',
+        ),
+        'Auditoria deve registrar bloqueio por rate limit (429) em GET /api/usf/snapshot',
+      );
+    });
+  } finally {
+    if (prevDevRoot === undefined) delete process.env.ARKHE_DEVELOPMENT_ROOT;
+    else process.env.ARKHE_DEVELOPMENT_ROOT = prevDevRoot;
+    rmSync(brokenRoot, { recursive: true, force: true });
+    resetAuthProtection();
+  }
+});
+
+
 

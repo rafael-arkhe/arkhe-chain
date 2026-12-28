@@ -2474,7 +2474,7 @@ function UsfUnifiedStudioContent() {
                         style={{ width: `${currentRpcEnvelope.barWidthPct}%` }}
                       />
                     </div>
-                    <pre className="usf-pre">
+                    <pre className="usf-pre" tabIndex={0}>
                       {JSON.stringify(currentRpcEnvelope.payload, null, 2)}
                     </pre>
                   </div>
@@ -2689,7 +2689,7 @@ function UsfUnifiedStudioContent() {
                       <li key={fix}>{fix}</li>
                     ))}
                   </ul>
-                  <pre className="usf-pre">{activeXcf.spec}</pre>
+                  <pre className="usf-pre" tabIndex={0}>{activeXcf.spec}</pre>
                 </div>
                 <div>
                   <h3>Testes Obrigatórios Derivados</h3>
@@ -2828,7 +2828,7 @@ function UsfUnifiedStudioContent() {
             description={`Schema canônico de fronteira para ${graphSelectedLab.id}.`}
           >
             <Notice error={!i5Validation.valid}>{i5Validation.reason}</Notice>
-            <pre className="usf-pre">
+            <pre className="usf-pre" tabIndex={0}>
               {JSON.stringify(
                 {
                   component_id: graphSelectedLab.id,
@@ -2852,7 +2852,7 @@ function UsfUnifiedStudioContent() {
             title="Envelope Normativo IPC/RPC (12.1)"
             description="Envelope de execução aceita sob mediação USF-FND-003."
           >
-            <pre className="usf-pre">
+            <pre className="usf-pre" tabIndex={0}>
               {JSON.stringify(USF_RPC_ENVELOPES.exec.payload, null, 2)}
             </pre>
             <CopyButton
@@ -3218,7 +3218,7 @@ function UsfUnifiedStudioContent() {
                   label="Copiar JSON"
                 />
               </div>
-              <pre className="usf-pre">{JSON.stringify(conformanceReport, null, 2)}</pre>
+              <pre className="usf-pre" tabIndex={0}>{JSON.stringify(conformanceReport, null, 2)}</pre>
             </div>
           </SlideOverDialog>
 
@@ -3249,7 +3249,7 @@ function UsfUnifiedStudioContent() {
           >
             <div className="usf-form-stack">
               <CopyButton value={xcfSummaryJson} label="Copiar resumo JSON" />
-              <pre className="usf-pre">{xcfSummaryJson}</pre>
+              <pre className="usf-pre" tabIndex={0}>{xcfSummaryJson}</pre>
             </div>
           </SlideOverDialog>
 
@@ -3261,7 +3261,7 @@ function UsfUnifiedStudioContent() {
             description="Regra formal: Authority(delegate) ⊆ Authority(delegator) · Profundidade máxima = 1."
           >
             <div className="usf-form-stack">
-              <pre className="usf-pre">
+              <pre className="usf-pre" tabIndex={0}>
                 {JSON.stringify(USF_CANONICAL_DELEGATION_GRANT, null, 2)}
               </pre>
               <CopyButton
