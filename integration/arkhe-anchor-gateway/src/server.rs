@@ -355,6 +355,21 @@ pub fn build_health_registry(
     Arc::new(registry)
 }
 
+/// Constrói o roteador Axum autenticado apenas com as rotas de negócio da API do
+/// `arkhe-anchor-gateway` (sem acoplar `/healthz` nem `/readyz`), permitindo que
+/// consumidores como `arkhe_supervisor::serve_http_with_lifecycle` montem as sondas
+/// de prontidão sem colisão de rotas.
+pub fn build_api_router(gateway: Arc<AnchorGateway>, auth: GatewayAuth) -> Router {
+    let state = AppState { gateway, auth };
+    Router::new()
+        .route("/v1/anchor", post(handle_anchor))
+        .route(
+            "/v1/timestamp-and-cosign",
+            post(handle_timestamp_and_cosign),
+        )
+        .with_state(state)
+}
+
 /// Constrói o roteador Axum autenticado do `arkhe-anchor-gateway` com registro `arkhe-health`
 /// explícito, exposição Prometheus `/metrics` e instrumentação W3C `traceparent`.
 pub fn router_with_health(
@@ -362,15 +377,7 @@ pub fn router_with_health(
     auth: GatewayAuth,
     health_registry: Arc<HealthRegistry>,
 ) -> Router {
-    let state = AppState { gateway, auth };
-    let router = Router::new()
-        .route("/v1/anchor", post(handle_anchor))
-        .route(
-            "/v1/timestamp-and-cosign",
-            post(handle_timestamp_and_cosign),
-        )
-        .with_state(state)
-        .merge(arkhe_health::axum::router(health_registry));
+    let router = build_api_router(gateway, auth).merge(arkhe_health::axum::router(health_registry));
     arkhe_telemetry::bootstrap_router(arkhe_observability::bootstrap_http_router(
         router,
         "arkhe-anchor-gateway",
