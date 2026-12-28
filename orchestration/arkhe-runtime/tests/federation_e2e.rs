@@ -2075,6 +2075,7 @@ async fn federated_work_blocks_fail_closed_on_emergent_effect_violation() {
         max_resource_e6: 1_500_000,
         max_blast_radius_bps: 6_000,
         max_clock_skew: 64,
+        ..EmergentPolicyBudget::default()
     }));
     let heavy_profile = EffectProfile {
         risk_cost_e6: 900_000,
@@ -2293,6 +2294,7 @@ async fn federated_work_hedges_slow_cognition_and_fans_out_quorum_over_warm_chan
         initial_latency_ms: 50.0,
         failure_threshold: 2,
         circuit_open_duration: Duration::from_millis(40),
+        ..HubHealthConfig::default()
     });
     assert_eq!(tracker.rank_hub_indices(&["h0", "h1", "h2"]), vec![0, 1, 2]);
     tracker.record_failure("h0", Duration::from_millis(200));
@@ -2827,6 +2829,7 @@ async fn runtime_binary_wires_quarantine_fanout_and_durable_audit() {
         max_resource_e6: 1_000_000,
         max_blast_radius_bps: 5_000,
         max_clock_skew: 64,
+        ..EmergentPolicyBudget::default()
     };
     let shared_agg = Arc::new(FleetEmergentEffectAggregator::new(shared_budget.clone()));
     let coord_b = FederationCoordinator::try_new_production(cfg_b, Some(shared_agg.clone()))
@@ -5035,6 +5038,7 @@ async fn test_seam_s7_not_published_when_containment_or_emergent_gate_rejects() 
         max_resource_e6: 500_000,
         max_blast_radius_bps: 2_000,
         max_clock_skew: 64,
+        ..EmergentPolicyBudget::default()
     }));
     let heavy_profile = EffectProfile {
         risk_cost_e6: 900_000,
@@ -7961,4 +7965,162 @@ async fn correlated_audit_sink_io_failure_does_not_advance_clock_or_hash() {
         .expect("resume_chain_state deve aceitar log após recuperação de falha de I/O");
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_emergent_aggregator_bounded_cardinality_and_in_place_check() {
+    use arkhe_federation_proto::EffectVector;
+    use arkhe_runtime::emergent_aggregator::{
+        EmergentEffectAggregator, EmergentPolicyBudget, FleetEmergentEffectAggregator,
+    };
+
+    let aggregator = FleetEmergentEffectAggregator::new(EmergentPolicyBudget {
+        max_risk_e6: 1_000,
+        max_resource_e6: 1_000,
+        max_blast_radius_bps: 5_000,
+        max_clock_skew: 10,
+        max_tracked_instances: 3,
+    });
+
+    // 1. Insere 5 instâncias distintas com relógios crescentes; a cardinalidade deve ficar limitada a 3 (FIFO).
+    for (idx, clock) in [10u64, 20, 30, 40, 50].into_iter().enumerate() {
+        let inst = format!("inst-{}", idx + 1);
+        let verdict = aggregator
+            .evaluate_and_reserve(EffectVector {
+                instance_id: inst,
+                region_id: "sa-east-1".into(),
+                logical_clock: clock,
+                risk_cost_e6: 100,
+                resource_delta_e6: 100,
+                blast_radius_bps: 100,
+                intent_digest: vec![idx as u8; 32],
+                ..EffectVector::default()
+            })
+            .await
+            .expect("reserva dentro do orçamento deve ser avaliada");
+        assert!(verdict.allowed);
+        assert!(
+            verdict.contributing_instances.len() <= 3,
+            "contributing_instances excedeu max_tracked_instances=3: {:?}",
+            verdict.contributing_instances
+        );
+    }
+
+    // Verifica que apenas as 3 instâncias mais recentes permanecem rastreadas (FIFO).
+    let update_verdict = aggregator
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "inst-5".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 51,
+            risk_cost_e6: 50,
+            resource_delta_e6: 50,
+            blast_radius_bps: 50,
+            intent_digest: vec![0x51; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .expect("atualização de instância existente deve ser permitida");
+    assert!(update_verdict.allowed);
+    assert_eq!(
+        update_verdict.contributing_instances,
+        vec![
+            "inst-3".to_string(),
+            "inst-4".to_string(),
+            "inst-5".to_string()
+        ]
+    );
+
+    // 2. Evicção FIFO não pode perder a monotonicidade de max_observed_clock (51 - 1 = 50 > 10).
+    let skew_err = aggregator
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "inst-1".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 1,
+            risk_cost_e6: 10,
+            resource_delta_e6: 10,
+            blast_radius_bps: 10,
+            intent_digest: vec![0x99; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .expect_err("skew de relógio lógico após evicção deve continuar falhando fechado");
+    assert!(
+        skew_err.contains("logical clock skew exceeded"),
+        "erro inesperado de skew: {skew_err}"
+    );
+
+    // 3. Checagem de orçamento in-place antes de mutar o conjunto: efeito rejeitado não contamina estado.
+    let denied = aggregator
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "inst-over-budget".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 52,
+            risk_cost_e6: 900,
+            resource_delta_e6: 10,
+            blast_radius_bps: 10,
+            intent_digest: vec![0xaa; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .expect("rejeição por orçamento deve retornar veredito allowed=false");
+    assert!(!denied.allowed);
+    assert!(denied
+        .contributing_instances
+        .contains(&"inst-over-budget".to_string()));
+
+    let after_denied = aggregator
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "inst-5".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 52,
+            risk_cost_e6: 10,
+            resource_delta_e6: 10,
+            blast_radius_bps: 10,
+            intent_digest: vec![0xab; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .expect("estado após rejeição deve permanecer intacto");
+    assert!(after_denied.allowed);
+    assert_eq!(
+        after_denied.contributing_instances,
+        vec![
+            "inst-3".to_string(),
+            "inst-4".to_string(),
+            "inst-5".to_string()
+        ]
+    );
+
+    // 4. Mínimo fail-closed = 1 quando max_tracked_instances = 0.
+    let min_one = FleetEmergentEffectAggregator::new(EmergentPolicyBudget {
+        max_tracked_instances: 0,
+        ..EmergentPolicyBudget::default()
+    });
+    let _ = min_one
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "only-a".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 1,
+            risk_cost_e6: 1,
+            resource_delta_e6: 1,
+            blast_radius_bps: 1,
+            intent_digest: vec![1; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .unwrap();
+    let v_b = min_one
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "only-b".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 2,
+            risk_cost_e6: 1,
+            resource_delta_e6: 1,
+            blast_radius_bps: 1,
+            intent_digest: vec![2; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(v_b.contributing_instances, vec!["only-b".to_string()]);
 }
