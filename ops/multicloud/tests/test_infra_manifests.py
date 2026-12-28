@@ -294,6 +294,16 @@ def _validate_infracost_project_required_vars(proj: dict, tf_text: str) -> None:
             )
 
 
+def _read_ask_events_sources(src_dir: Path) -> str:
+    """Lê ordenadamente os módulos `events*.rs` de `src_dir` com falha fechada se ausentes."""
+    event_files = sorted(path for path in src_dir.glob("events*.rs") if path.is_file())
+    if not event_files:
+        raise FileNotFoundError(
+            f"Nenhum arquivo events*.rs encontrado em {src_dir} (falha fechada)"
+        )
+    return "\n".join(path.read_text(encoding="utf-8") for path in event_files)
+
+
 class InfraManifestTests(unittest.TestCase):
     def test_no_crlf_and_strict_systemd_ci_gate(self):
         crlf_targets = [
