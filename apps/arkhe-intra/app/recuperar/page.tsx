@@ -75,7 +75,12 @@ export default function Recovery() {
             type="button"
             disabled={isBusy}
             onClick={() => {
-              downloadPrivateKey(signingKey.privatePem);
+              const ok = downloadPrivateKey(signingKey.privatePem);
+              if (!ok) {
+                setError('Não foi possível baixar a nova chave privada (.pem) neste ambiente. Confira as permissões de download do navegador.');
+                return;
+              }
+              setError('');
               setSaved(true);
             }}
           >

@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import * as Tabs from '@radix-ui/react-tabs';
 import {
   Download,
@@ -37,7 +37,12 @@ import {
   type UsfAgiTelemetryEvaluation,
   type UsfAgiViewId,
 } from '@/lib/usf-agi-contract';
-import type { UsfP7RepositorySnapshot } from '@/lib/usf-studio';
+import {
+  resolveUsfConnectivityTauState,
+  type UsfConnectivityEvaluatedStatus,
+  type UsfConnectivityTauState,
+  type UsfP7RepositorySnapshot,
+} from '@/lib/usf-studio';
 import {
   Badge,
   CopyButton,
@@ -98,6 +103,36 @@ function toneForTau(tau: UsfAgiTauLabel | 'MISSING'): 'success' | 'warn' | 'dang
   return 'danger';
 }
 
+function useUsfConnectivityState(
+  evaluatedStatus: UsfConnectivityEvaluatedStatus,
+): UsfConnectivityTauState {
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOnline = () => {
+      setIsOnline(true);
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+    setIsOnline(window.navigator.onLine);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  return useMemo(
+    () => resolveUsfConnectivityTauState(isOnline, evaluatedStatus),
+    [isOnline, evaluatedStatus],
+  );
+}
+
 export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioProps) {
   const [activeView, setActiveView] = useState<UsfAgiViewId>('cognition');
   const [activeModal, setActiveModal] = useState<UsfAgiModalId | null>(null);
@@ -154,6 +189,15 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
   const telemetryStatus = agiTelemetry?.status ?? 'MISSING';
   const telemetryLabel =
     agiTelemetry?.status_label_pt_br ?? USF_AGI_FRESHNESS_LABELS_PT_BR.MISSING;
+  const evaluatedConnectivityStatus: UsfConnectivityEvaluatedStatus =
+    telemetryStatus === 'MISSING' ? 'FAIL_CLOSED_MISSING' : telemetryStatus;
+  const connectivityTauState = useUsfConnectivityState(evaluatedConnectivityStatus);
+  const effectiveTelemetryStatus: UsfAgiTauLabel | 'MISSING' = connectivityTauState.degradedToHold
+    ? 'HOLD'
+    : telemetryStatus;
+  const effectiveTelemetryLabel = connectivityTauState.degradedToHold
+    ? `HOLD (${connectivityTauState.reasonCode})`
+    : telemetryLabel;
 
   const asmItems = verified ? verified.snapshot.cognition.asm_invariants : [];
   const dreamRsi = verified ? verified.snapshot.cognition.dream_rsi : null;
@@ -232,11 +276,11 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
     return {
       id: activeExportPayload.schema,
       kind: 'Recibo RFC 8785 JCS · Snapshot AGI USF P7',
-      tau: telemetryStatus === 'VERIFIED' ? 'VERIFIED' : telemetryStatus,
+      tau: effectiveTelemetryStatus === 'VERIFIED' ? 'VERIFIED' : effectiveTelemetryStatus,
       digest: activeExportPayload.jcs_sha256,
       payloadJson: jcsJson,
     };
-  }, [inspectedEvidence, activeExportPayload, telemetryStatus]);
+  }, [inspectedEvidence, activeExportPayload, effectiveTelemetryStatus]);
 
   function openEvidenceInspector(target: InspectedEvidence | null) {
     setInspectedEvidence(target);
@@ -347,8 +391,18 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
           </p>
         </div>
         <div className="usf-context-pills">
-          <span className="usf-pill" data-tone={verified ? 'success' : 'danger'}>
-            {telemetryLabel}
+          <span
+            className="usf-pill"
+            data-tone={
+              verified && !connectivityTauState.degradedToHold
+                ? 'success'
+                : connectivityTauState.degradedToHold
+                  ? 'warn'
+                  : 'danger'
+            }
+            data-testid="usf-agi-freshness-pill"
+          >
+            {effectiveTelemetryLabel}
           </span>
           <Badge verdict="INCONCLUSIVE">{USF_AGI_NO_SECURITY_AUTHORITY}</Badge>
           <span className="usf-pill" data-tone="danger">
@@ -415,6 +469,37 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
       {agiExportFeedback?.kind === 'err' ? (
         <div role="alert" style={{ marginBottom: 16 }}>
           <Notice error>{agiExportFeedback.message}</Notice>
+        </div>
+      ) : null}
+
+      {!connectivityTauState.isOnline ? (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="usf-agi-connectivity-status-banner"
+          style={{ marginBottom: 16 }}
+        >
+          <Notice>
+            <strong>
+              {connectivityTauState.degradedToHold
+                ? `HOLD (${connectivityTauState.reasonCode}):`
+                : `Modo offline (${connectivityTauState.status}):`}
+            </strong>{' '}
+            {connectivityTauState.degradedToHold ? (
+              <>
+                Conexão offline detectada: telemetria AGI degradada em modo fail-closed de{' '}
+                <code>VERIFIED</code> para <code>HOLD</code> (
+                <code>{connectivityTauState.reasonCode}</code>) enquanto os dados permanecerem em
+                cache.
+              </>
+            ) : (
+              <>
+                Conexão offline detectada: estado não verificado{' '}
+                <code>{connectivityTauState.status}</code> preservado em modo fail-closed sem
+                promoção para <code>VERIFIED</code>.
+              </>
+            )}
+          </Notice>
         </div>
       ) : null}
 

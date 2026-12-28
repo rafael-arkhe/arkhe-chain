@@ -6844,6 +6844,221 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     'INVALID',
   );
 
+  // Lacuna 1 (fail-closed): ECE/Brier acima do limiar ou jagged_frontier_detected=true com abstention_tau=VERIFIED
+  const badEceVerified = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 0 ? { ...dim, ece: agi.USF_AGI_MAX_ECE_VERIFIED + 0.05, abstention_tau: 'VERIFIED' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badEceVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dimensão com ECE acima de USF_AGI_MAX_ECE_VERIFIED e abstention_tau=VERIFIED deve retornar INVALID',
+  );
+
+  const badBrierVerified = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 1 ? { ...dim, brier: agi.USF_AGI_MAX_BRIER_VERIFIED + 0.05, abstention_tau: 'VERIFIED' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badBrierVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dimensão com Brier acima de USF_AGI_MAX_BRIER_VERIFIED e abstention_tau=VERIFIED deve retornar INVALID',
+  );
+
+  const badJaggedVerified = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 2 ? { ...dim, jagged_frontier_detected: true, abstention_tau: 'VERIFIED' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badJaggedVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dimensão com jagged_frontier_detected=true e abstention_tau=VERIFIED deve retornar INVALID',
+  );
+
+  // Controle positivo: jagged_frontier_detected=true com abstention_tau=HOLD é honesto e aceito
+  const honestJaggedHold = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 2 ? { ...dim, jagged_frontier_detected: true, ece: 0.12, abstention_tau: 'HOLD' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(honestJaggedHold), '2026-12-28T03:05:00Z').status,
+    'VERIFIED',
+    'dimensão degradada com abstention_tau=HOLD deve permanecer válida',
+  );
+
+  // Lacuna 2 (fail-closed): promoção (status=PROMOTED) sob quarentena L10, sem BN254 verificado ou sem tee_workload_id
+  const badPromotedQuarantine = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        {
+          ...validSnap.governance.model_registry[0],
+          operation: 'promote',
+          status: 'PROMOTED',
+          l10_quarantine: true,
+        },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badPromotedQuarantine), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'modelo PROMOTED sob l10_quarantine=true deve retornar INVALID',
+  );
+
+  const badPromotedNoBn254 = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        {
+          ...validSnap.governance.model_registry[0],
+          operation: 'promote',
+          status: 'PROMOTED',
+          bn254_proof_verified: false,
+        },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badPromotedNoBn254), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'modelo PROMOTED com bn254_proof_verified=false deve retornar INVALID',
+  );
+
+  const badPromotedNoTee = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        {
+          ...validSnap.governance.model_registry[0],
+          operation: 'promote',
+          status: 'PROMOTED',
+          tee_workload_id: '   ',
+        },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badPromotedNoTee), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'modelo PROMOTED com tee_workload_id vazio deve retornar INVALID',
+  );
+
+  // Controle positivo: PROMOTED com BN254 verificado, TEE preenchido e sem quarentena L10
+  const validPromoted = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        {
+          ...validSnap.governance.model_registry[0],
+          operation: 'promote',
+          status: 'PROMOTED',
+          l10_quarantine: false,
+          bn254_proof_verified: true,
+          tee_workload_id: 'wavs-sgx-workload-01',
+        },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(validPromoted), '2026-12-28T03:05:00Z').status,
+    'VERIFIED',
+    'modelo PROMOTED sem quarentena L10 e com BN254 + TEE válidos deve ser aceito',
+  );
+
+  // Lacuna 3 (fail-closed): orçamento negativo ou acima do limite no SafetyPlane
+  const badNegativeBudget = makeValidAgiSnapshot({
+    containment: {
+      ...validSnap.containment,
+      safety_plane: {
+        ...validSnap.containment.safety_plane,
+        budget_remaining_units: -1,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badNegativeBudget), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'safety_plane com budget_remaining_units negativo deve retornar INVALID',
+  );
+
+  const badExcessBudget = makeValidAgiSnapshot({
+    containment: {
+      ...validSnap.containment,
+      safety_plane: {
+        ...validSnap.containment.safety_plane,
+        budget_remaining_units: validSnap.containment.safety_plane.budget_limit_units + 1,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badExcessBudget), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'safety_plane com budget_remaining_units acima de budget_limit_units deve retornar INVALID',
+  );
+
+  // Lacuna 4 (fail-closed): consistência causal contrafactual abaixo do limiar com VERIFIED ou fora de [0, 1]
+  const badCausalVerified = makeValidAgiSnapshot({
+    cognition: {
+      ...validSnap.cognition,
+      dream_rsi: {
+        ...validSnap.cognition.dream_rsi,
+        consolidation_tau: 'VERIFIED',
+        causal_counterfactual_consistency: agi.USF_AGI_MIN_CAUSAL_CONSISTENCY_VERIFIED - 0.1,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badCausalVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dream_rsi com causal_counterfactual_consistency abaixo do limiar e consolidation_tau=VERIFIED deve retornar INVALID',
+  );
+
+  const badCausalOutOfRange = makeValidAgiSnapshot({
+    cognition: {
+      ...validSnap.cognition,
+      dream_rsi: {
+        ...validSnap.cognition.dream_rsi,
+        consolidation_tau: 'HOLD',
+        causal_counterfactual_consistency: 1.25,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badCausalOutOfRange), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dream_rsi com causal_counterfactual_consistency fora de [0, 1] deve retornar INVALID',
+  );
+
+  // Controle positivo: consistência causal baixa com consolidation_tau=HOLD é honesta e aceita
+  const honestCausalHold = makeValidAgiSnapshot({
+    cognition: {
+      ...validSnap.cognition,
+      dream_rsi: {
+        ...validSnap.cognition.dream_rsi,
+        consolidation_tau: 'HOLD',
+        causal_counterfactual_consistency: 0.6,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(honestCausalHold), '2026-12-28T03:05:00Z').status,
+    'VERIFIED',
+    'dream_rsi com consistência causal baixa e consolidation_tau=HOLD deve permanecer válido',
+  );
+
   // 2. Validadores fail-closed dos modais
   const dispatchBlockedFreeze = agi.validateAgiDispatchAction({
     actionScope: 'usf://agi/cognition/eval',
@@ -7467,3 +7682,137 @@ test('PWA manifest (app/manifest.ts), ícones em public/icons/ e degradação of
   );
 });
 
+test('UsfAgiStudio encapsula conectividade online/offline via useUsfConnectivityState sem prop isOnline e degrada VERIFIED -> HOLD', () => {
+  const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+
+  // 1. Assinatura de props preservada sem isOnline (encapsulamento local)
+  const propsMatch = agiStudioSrc.match(/export interface UsfAgiStudioProps\s*\{[\s\S]*?\}/);
+  assert.ok(propsMatch, 'components/usf-agi-studio.tsx deve declarar UsfAgiStudioProps');
+  assert.equal(
+    propsMatch[0].includes('isOnline'),
+    false,
+    'UsfAgiStudioProps não deve exigir prop isOnline',
+  );
+  const mountMatch = usfPageSrc.match(/<UsfAgiStudio[\s\S]*?\/>/);
+  assert.ok(mountMatch, 'app/usf/page.tsx deve montar <UsfAgiStudio ... />');
+  assert.equal(
+    mountMatch[0].includes('isOnline'),
+    false,
+    'app/usf/page.tsx não deve passar isOnline por props para UsfAgiStudio',
+  );
+
+  // 2. Hook local useUsfConnectivityState com navigator.onLine, add/removeEventListener e resolveUsfConnectivityTauState
+  assert.ok(
+    agiStudioSrc.includes('function useUsfConnectivityState'),
+    'components/usf-agi-studio.tsx deve encapsular conectividade no hook local useUsfConnectivityState',
+  );
+  assert.ok(
+    agiStudioSrc.includes('navigator.onLine'),
+    'components/usf-agi-studio.tsx deve ler navigator.onLine',
+  );
+  assert.ok(
+    agiStudioSrc.includes('resolveUsfConnectivityTauState'),
+    'components/usf-agi-studio.tsx deve aplicar resolveUsfConnectivityTauState',
+  );
+  assert.match(
+    agiStudioSrc,
+    /addEventListener\(\s*['"]online['"]/,
+    'components/usf-agi-studio.tsx deve registrar listener de evento online',
+  );
+  assert.match(
+    agiStudioSrc,
+    /addEventListener\(\s*['"]offline['"]/,
+    'components/usf-agi-studio.tsx deve registrar listener de evento offline',
+  );
+  assert.match(
+    agiStudioSrc,
+    /removeEventListener\(\s*['"]online['"]/,
+    'components/usf-agi-studio.tsx deve remover listener online no cleanup do useEffect',
+  );
+  assert.match(
+    agiStudioSrc,
+    /removeEventListener\(\s*['"]offline['"]/,
+    'components/usf-agi-studio.tsx deve remover listener offline no cleanup do useEffect',
+  );
+  assert.ok(
+    agiStudioSrc.includes('role="status"') &&
+      agiStudioSrc.includes('usf-agi-connectivity-status-banner') &&
+      agiStudioSrc.includes('connectivityTauState.reasonCode'),
+    'components/usf-agi-studio.tsx deve renderizar banner acessível role="status" expondo connectivityTauState.reasonCode',
+  );
+
+  // 3. Mapeamento consumidor dos status AGI (VERIFIED, MISSING -> FAIL_CLOSED_MISSING, EXPIRED, INVALID)
+  const agiOfflineVerified = resolveUsfConnectivityTauState(false, 'VERIFIED');
+  assert.equal(agiOfflineVerified.status, 'HOLD');
+  assert.equal(agiOfflineVerified.reasonCode, USF_OFFLINE_HOLD_REASON_CODE);
+  assert.equal(agiOfflineVerified.degradedToHold, true);
+
+  for (const status of ['FAIL_CLOSED_MISSING', 'EXPIRED', 'INVALID']) {
+    for (const online of [true, false]) {
+      const res = resolveUsfConnectivityTauState(online, /** @type {any} */ (status));
+      assert.equal(res.status, status);
+      assert.equal(res.degradedToHold, false);
+      assert.notEqual(res.status, 'VERIFIED');
+    }
+  }
+});
+
+test('downloadPrivateKey delega para triggerBlobDownload retornando boolean e /registro + /recuperar são fail-closed', () => {
+  const credKeysSrc = readFileSync(join(root, 'lib/credential-keys.ts'), 'utf8');
+  assert.doesNotMatch(
+    credKeysSrc,
+    /URL\.createObjectURL\(/,
+    'apps/arkhe-intra/lib/credential-keys.ts não deve usar URL.createObjectURL inline',
+  );
+  assert.doesNotMatch(
+    credKeysSrc,
+    /URL\.revokeObjectURL\(/,
+    'apps/arkhe-intra/lib/credential-keys.ts não deve usar URL.revokeObjectURL inline',
+  );
+  assert.match(
+    credKeysSrc,
+    /import\s*\{\s*triggerBlobDownload\s*\}\s*from\s*['"]@arkhe\/offline-web-policy\/blob-download['"]/,
+    'apps/arkhe-intra/lib/credential-keys.ts deve importar triggerBlobDownload de @arkhe/offline-web-policy/blob-download',
+  );
+  assert.match(
+    credKeysSrc,
+    /export\s+function\s+downloadPrivateKey\s*\(\s*value:\s*string\s*\)\s*:\s*boolean\s*\{[\s\S]*?return\s+triggerBlobDownload\(\s*value\s*,\s*['"]application\/x-pem-file['"]\s*,\s*['"]arkhe-signing-key\.private\.pem['"]\s*\)\s*;/,
+    'downloadPrivateKey(value: string): boolean deve delegar diretamente para triggerBlobDownload',
+  );
+
+  // Garantir ausência de URL.createObjectURL( em toda a árvore apps/arkhe-intra/{lib,app}
+  const collectCodeFiles = (dir) => {
+    const out = [];
+    for (const entry of readdirSync(dir)) {
+      const full = join(dir, entry);
+      if (statSync(full).isDirectory()) out.push(...collectCodeFiles(full));
+      else if (/\.(?:ts|tsx|js|mjs)$/.test(full)) out.push(full);
+    }
+    return out;
+  };
+  for (const file of [...collectCodeFiles(join(root, 'lib')), ...collectCodeFiles(join(root, 'app'))]) {
+    const src = readFileSync(file, 'utf8');
+    assert.doesNotMatch(
+      src,
+      /URL\.createObjectURL\(/,
+      `${file.slice(root.length + 1)} não deve usar URL.createObjectURL( inline`,
+    );
+  }
+
+  // /registro: só chama setDownloaded(true) quando ok === true e chama setError(...) em pt-BR quando false
+  const registroSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+  assert.match(
+    registroSrc,
+    /const\s+ok\s*=\s*downloadPrivateKey\(\s*signingKey\.privatePem\s*\)\s*;\s*if\s*\(\s*!ok\s*\)\s*\{\s*setError\(\s*['"][^'"]*Não foi possível baixar[^'"]*['"]\s*\)\s*;\s*return\s*;\s*\}\s*setError\(\s*['"]['"]\s*\)\s*;\s*setDownloaded\(\s*true\s*\)\s*;/,
+    'apps/arkhe-intra/app/registro/page.tsx deve verificar ok = downloadPrivateKey(signingKey.privatePem), emitir erro pt-BR em setError quando false e só chamar setDownloaded(true) quando true',
+  );
+
+  // /recuperar: só chama setSaved(true) quando ok === true e chama setError(...) em pt-BR quando false
+  const recuperarSrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
+  assert.match(
+    recuperarSrc,
+    /const\s+ok\s*=\s*downloadPrivateKey\(\s*signingKey\.privatePem\s*\)\s*;\s*if\s*\(\s*!ok\s*\)\s*\{\s*setError\(\s*['"][^'"]*Não foi possível baixar[^'"]*['"]\s*\)\s*;\s*return\s*;\s*\}\s*setError\(\s*['"]['"]\s*\)\s*;\s*setSaved\(\s*true\s*\)\s*;/,
+    'apps/arkhe-intra/app/recuperar/page.tsx deve verificar ok = downloadPrivateKey(signingKey.privatePem), emitir erro pt-BR em setError quando false e só chamar setSaved(true) quando true',
+  );
+});
