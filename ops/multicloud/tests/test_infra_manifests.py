@@ -3681,7 +3681,7 @@ class InfraManifestTests(unittest.TestCase):
                 f"Arquivo contém terminadores CRLF: {path.relative_to(ROOT)}",
             )
 
-        # 1. CNPG Cluster + ScheduledBackup + Pooler em packaging/core/deploy/cloud/postgres-ha.yaml
+        # 1. CNPG Cluster + ScheduledBackup + Pooler + NetworkPolicies em packaging/core/deploy/cloud/postgres-ha.yaml
         docs = [
             doc
             for doc in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
@@ -3690,8 +3690,18 @@ class InfraManifestTests(unittest.TestCase):
         by_kind = {doc.get("kind"): doc for doc in docs}
         self.assertEqual(
             set(by_kind.keys()),
-            {"Cluster", "ScheduledBackup", "Pooler"},
-            "packaging/core/deploy/cloud/postgres-ha.yaml deve declarar Cluster, ScheduledBackup e Pooler",
+            {"Cluster", "ScheduledBackup", "Pooler", "NetworkPolicy"},
+            "packaging/core/deploy/cloud/postgres-ha.yaml deve declarar Cluster, ScheduledBackup, Pooler e NetworkPolicy",
+        )
+        pg_netpol_names = {
+            doc.get("metadata", {}).get("name")
+            for doc in docs
+            if doc.get("kind") == "NetworkPolicy"
+        }
+        self.assertEqual(
+            pg_netpol_names,
+            {"arkhe-postgres-pooler-netpol", "arkhe-postgres-cluster-netpol"},
+            "packaging/core/deploy/cloud/postgres-ha.yaml deve declarar NetworkPolicies arkhe-postgres-pooler-netpol e arkhe-postgres-cluster-netpol",
         )
 
         pitr_profile = yaml.safe_load(PITR_WAL_PROFILE.read_text(encoding="utf-8"))
@@ -4103,6 +4113,125 @@ class InfraManifestTests(unittest.TestCase):
                     errs,
                     [],
                     f"Overlay Azure Blob sem encryption S3 deve ser preservado, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_missing_cluster_netpol_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                    and not (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-cluster-netpol"
+                    )
+                ]
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-cluster-netpol.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("arkhe-postgres-cluster-netpol" in e for e in errs),
+                    f"Esperado erro ao remover arkhe-postgres-cluster-netpol, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_missing_pooler_netpol_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                    and not (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-pooler-netpol"
+                    )
+                ]
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-pooler-netpol.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("arkhe-postgres-pooler-netpol" in e for e in errs),
+                    f"Esperado erro ao remover arkhe-postgres-pooler-netpol, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_cluster_exposing_5432_to_verify_api_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-cluster-netpol"
+                    ):
+                        d["spec"]["ingress"].append(
+                            {
+                                "from": [
+                                    {"podSelector": {"matchLabels": {"app": "arkhe-verify-api"}}}
+                                ],
+                                "ports": [{"protocol": "TCP", "port": 5432}],
+                            }
+                        )
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-verify-5432.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("arkhe-verify-api" in e and "5432" in e for e in errs),
+                    f"Esperado erro ao expor TCP 5432 para app: arkhe-verify-api, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_cluster_barman_egress_missing_imds_except_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-cluster-netpol"
+                    ):
+                        for rule in d["spec"].get("egress", []):
+                            for peer in rule.get("to", []):
+                                ip_block = peer.get("ipBlock")
+                                if isinstance(ip_block, dict) and isinstance(
+                                    ip_block.get("except"), list
+                                ):
+                                    ip_block["except"] = [
+                                        c for c in ip_block["except"] if c != "169.254.0.0/16"
+                                    ]
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-imds-except.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("169.254.0.0/16" in e for e in errs),
+                    f"Esperado erro ao remover 169.254.0.0/16 de except no egress 443, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_cluster_barman_egress_missing_rfc1918_except_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-cluster-netpol"
+                    ):
+                        for rule in d["spec"].get("egress", []):
+                            for peer in rule.get("to", []):
+                                ip_block = peer.get("ipBlock")
+                                if isinstance(ip_block, dict) and isinstance(
+                                    ip_block.get("except"), list
+                                ):
+                                    ip_block["except"] = [
+                                        c for c in ip_block["except"] if c != "10.0.0.0/8"
+                                    ]
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-rfc1918-except.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("10.0.0.0/8" in e for e in errs),
+                    f"Esperado erro ao remover 10.0.0.0/8 de except no egress 443, obtido: {errs}",
                 )
 
         # 5. validate_cloud_manifests.py executa sem falhas
