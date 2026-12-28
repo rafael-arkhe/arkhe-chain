@@ -463,7 +463,8 @@ def evaluate_est001_gate_readiness(
 
     Fail-closed: rejeita elegibilidade a `ESTABLISHED` caso haja adulteração de digest JCS,
     ausência de qualquer classe em `EV-01..EV-20` (incluindo `EV-05`), qualquer métrica
-    `INDETERMINATE` ou `threshold_status != VALIDATED_PREREGISTERED`.
+    `INDETERMINATE`, ausência ou divergência de vínculo em tempo constante entre
+    `snapshot.calibration_audit_digest` e `EV-05`, ou `threshold_status != VALIDATED_PREREGISTERED`.
     """
     if not isinstance(snapshot, Est001MetricsSnapshot):
         raise Est001MetricsContractError(
@@ -486,20 +487,18 @@ def evaluate_est001_gate_readiness(
     if missing:
         reasons.append("incomplete_ev01_ev20_manifest")
 
-    ev05_artifact = manifest.get_artifact(EvidenceClassId.EV_05)
-    if ev05_artifact is not None:
-        if snapshot.calibration_audit_digest is None:
-            if snapshot.ece != INDETERMINATE:
-                reasons.append(MISSING_CALIBRATION_AUDIT_DIGEST)
-        elif not hmac.compare_digest(
-            ev05_artifact.sha256_digest,
-            snapshot.calibration_audit_digest,
-        ):
-            reasons.append(EV05_CALIBRATION_DIGEST_MISMATCH)
-
     indeterminate = snapshot.indeterminate_metrics
     if indeterminate:
         reasons.append("indeterminate_quantitative_metrics")
+
+    ev05_ref = manifest.get_artifact(EvidenceClassId.EV_05)
+    if snapshot.calibration_audit_digest is None:
+        reasons.append(MISSING_CALIBRATION_AUDIT_DIGEST)
+    elif ev05_ref is not None and not hmac.compare_digest(
+        snapshot.calibration_audit_digest,
+        ev05_ref.sha256_digest,
+    ):
+        reasons.append(EV05_CALIBRATION_DIGEST_MISMATCH)
 
     if snapshot.threshold_status is ThresholdStatus.THRESHOLD_PENDING_VALIDATION:
         reasons.append("threshold_pending_preregistered_validation")
@@ -525,10 +524,10 @@ def evaluate_est001_gate_readiness(
         status = "REJECTED_DIGEST_TAMPERING"
     elif "incomplete_ev01_ev20_manifest" in reasons:
         status = "REJECTED_INCOMPLETE_EVIDENCE_MANIFEST"
-    elif EV05_CALIBRATION_DIGEST_MISMATCH in reasons or MISSING_CALIBRATION_AUDIT_DIGEST in reasons:
-        status = "REJECTED_EV05_CALIBRATION_DIGEST_MISMATCH"
     elif "indeterminate_quantitative_metrics" in reasons:
         status = "REJECTED_INDETERMINATE_METRICS"
+    elif MISSING_CALIBRATION_AUDIT_DIGEST in reasons or EV05_CALIBRATION_DIGEST_MISMATCH in reasons:
+        status = "REJECTED_EV05_CALIBRATION_BINDING"
     else:
         status = "REJECTED_THRESHOLD_NOT_VALIDATED"
 

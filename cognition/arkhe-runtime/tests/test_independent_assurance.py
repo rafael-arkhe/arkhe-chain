@@ -10353,11 +10353,9 @@ def test_agi_validation_gate_evaluate_est001_blocks_on_failed_metrics_readiness(
                 sha256_digest=(
                     valid_ev14_receipt.sha256_digest
                     if ev_cls is EvidenceClassId.EV_14
-                    else (
-                        ev05_digest
-                        if ev_cls is EvidenceClassId.EV_05 and ev05_digest is not None
-                        else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
-                    )
+                    else ev05_digest
+                    if ev_cls is EvidenceClassId.EV_05 and ev05_digest is not None
+                    else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
                 ),
                 independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
             )
@@ -10711,12 +10709,10 @@ def test_agi_validation_gate_evaluate_est001_requires_ev14_receipt_and_metrics_r
                 sha256_digest=(
                     valid_ev14_receipt.sha256_digest
                     if ev_cls is EvidenceClassId.EV_14
-                    else (
-                        validated_snapshot.calibration_audit_digest
-                        if ev_cls is EvidenceClassId.EV_05
-                        and validated_snapshot.calibration_audit_digest is not None
-                        else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
-                    )
+                    else validated_snapshot.calibration_audit_digest
+                    if ev_cls is EvidenceClassId.EV_05
+                    and validated_snapshot.calibration_audit_digest is not None
+                    else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
                 ),
                 independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
             )
@@ -11110,8 +11106,7 @@ def test_evaluate_est001_rejects_ev05_mismatch_between_metrics_snapshot_and_mani
         == validated_snapshot.calibration_audit_digest
     )
     assert (
-        rejected.metadata["est001_metrics_readiness_status"]
-        == "REJECTED_EV05_CALIBRATION_DIGEST_MISMATCH"
+        rejected.metadata["est001_metrics_readiness_status"] == "REJECTED_EV05_CALIBRATION_BINDING"
     )
     assert EV05_CALIBRATION_DIGEST_MISMATCH in rejected.reasons
     assert EV05_MANIFEST_CALIBRATION_DIGEST_MISMATCH in rejected.reasons

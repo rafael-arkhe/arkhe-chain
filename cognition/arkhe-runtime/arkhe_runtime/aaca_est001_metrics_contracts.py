@@ -39,10 +39,13 @@ AACA_EST001_MANIFEST_SCHEMA_VERSION: str = "arkhe.aaca.est001.evidence-manifest.
 AACA_EST001_GATE_EVAL_SCHEMA_VERSION: str = "arkhe.aaca.est001.gate-evaluation.v1"
 
 EV05_CALIBRATION_DIGEST_MISMATCH: str = "ev05_calibration_digest_mismatch"
-MISSING_CALIBRATION_AUDIT_DIGEST: str = "missing_calibration_audit_digest"
+MISSING_CALIBRATION_AUDIT_DIGEST: str = "calibration_audit_digest_missing"
 
 INDETERMINATE: Literal["INDETERMINATE"] = "INDETERMINATE"
 DEFAULT_MIN_SAMPLE_COUNT: int = 5
+
+EST001_SR_D_DOMAIN_COLLISION: str = "EST001_SR_D_DOMAIN_COLLISION"
+EST001_MISSING_CALIBRATION_AUDIT_DIGEST: str = "EST001_MISSING_CALIBRATION_AUDIT_DIGEST"
 
 MetricValue = float | Literal["INDETERMINATE"]
 
@@ -525,8 +528,8 @@ class Est001MetricsSnapshot:
             )
             if domain in normalized_sr_d:
                 raise Est001MetricsContractError(
-                    f"Colisão de domínio pós-normalização em sr_d: '{domain}'.",
-                    reason_code="EST001_DUPLICATE_DOMAIN",
+                    f"Colisão de domínio após normalização (.strip()) em sr_d: '{domain}'.",
+                    reason_code=EST001_SR_D_DOMAIN_COLLISION,
                 )
             val = _validate_metric_value(
                 raw_val,
@@ -595,9 +598,8 @@ class Est001MetricsSnapshot:
                 )
             if cal_digest is None:
                 raise Est001MetricsContractError(
-                    "VALIDATED_PREREGISTERED exige calibration_audit_digest SHA-256 válido "
-                    "para reconciliação com EV-05.",
-                    reason_code="EST001_MISSING_CALIBRATION_AUDIT_DIGEST",
+                    "VALIDATED_PREREGISTERED exige calibration_audit_digest válido vinculado ao EV-05.",
+                    reason_code=EST001_MISSING_CALIBRATION_AUDIT_DIGEST,
                 )
 
         schema_version = _require_non_empty_str(
@@ -750,6 +752,8 @@ __all__ = [
     "ALL_EVIDENCE_CLASS_IDS",
     "AutonomyOutcomeRecord",
     "DEFAULT_MIN_SAMPLE_COUNT",
+    "EST001_MISSING_CALIBRATION_AUDIT_DIGEST",
+    "EST001_SR_D_DOMAIN_COLLISION",
     "DomainOutcomeRecord",
     "EV05_CALIBRATION_DIGEST_MISMATCH",
     "EnergyEfficiencyRecord",
