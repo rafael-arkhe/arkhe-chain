@@ -510,6 +510,39 @@ impl MysticetiDagState {
         Ok(())
     }
 
+    /// Remove um bloco ainda não confirmado do DAG em memória e restaura `current_round`
+    /// sem regredir abaixo de blocos ainda ativos em rodadas iguais ou superiores.
+    ///
+    /// Complexidade: remoção em `HashMap` é O(1) médio / O(N) pior caso; remoção no índice
+    /// da rodada (`round_blocks`) é O(K) onde K é o número de blocos na rodada (K <= N),
+    /// com O(1) de espaço auxiliar.
+    pub fn rollback_uncommitted_block(&mut self, block_hash: &Digest32, prev_round: u64) -> bool {
+        let Some(block) = self.blocks.remove(block_hash) else {
+            return false;
+        };
+
+        let slot = (block.round, block.author);
+        if self.author_round_blocks.get(&slot) == Some(block_hash) {
+            self.author_round_blocks.remove(&slot);
+        }
+
+        if let Some(hashes) = self.round_blocks.get_mut(&block.round) {
+            hashes.retain(|h| h != block_hash);
+            if hashes.is_empty() {
+                self.round_blocks.remove(&block.round);
+            }
+        }
+
+        self.finalized_blocks.remove(block_hash);
+
+        if self.current_round <= block.round && !self.round_blocks.contains_key(&block.round) {
+            let max_remaining_round = self.round_blocks.keys().copied().max().unwrap_or(0);
+            self.current_round = max_remaining_round.max(prev_round);
+        }
+
+        true
+    }
+
     fn try_commit_waves(&mut self, cert_round: u64) {
         // Wave w consists of:
         // - propose_round = 3*(w - 1) + 1  (rounds 1, 4, 7, ...)
@@ -942,5 +975,62 @@ mod tests {
             );
             assert!(dag.committed_waves().contains_key(&1));
         }
+    }
+
+    #[test]
+    fn test_rollback_uncommitted_block_restores_dag_and_round() {
+        let (validators, mut dag) = setup_4_validator_committee();
+        let (id1, kp1) = &validators[0];
+        let (id2, kp2) = &validators[1];
+
+        // Caso 1: rollback do único bloco da rodada 1 restaura current_round para 0.
+        let prev_round = dag.current_round;
+        assert_eq!(prev_round, 0);
+        let b1 = DagBlock::new_signed(1, id1.clone(), vec![], b"uncommitted-r1", kp1);
+        let b1_hash = b1.block_hash;
+        dag.insert_block(b1.clone()).unwrap();
+        assert_eq!(dag.current_round, 1);
+        assert!(dag.blocks.contains_key(&b1_hash));
+        assert!(dag.has_author_block_in_round(1, id1));
+        assert_eq!(dag.sorted_round_parents(1), vec![b1_hash]);
+
+        assert!(dag.rollback_uncommitted_block(&b1_hash, prev_round));
+        assert_eq!(dag.current_round, 0);
+        assert!(!dag.blocks.contains_key(&b1_hash));
+        assert!(!dag.has_author_block_in_round(1, id1));
+        assert!(dag.sorted_round_parents(1).is_empty());
+
+        // Idempotência: segundo rollback do mesmo hash é no-op.
+        assert!(!dag.rollback_uncommitted_block(&b1_hash, prev_round));
+
+        // Re-inserção após rollback deve ser aceita sem conflito de duplicata ou equivocação.
+        dag.insert_block(b1).unwrap();
+        assert_eq!(dag.current_round, 1);
+
+        // Caso 2: bloco concorrente na mesma rodada preserva current_round = 1.
+        let b1_peer = DagBlock::new_signed(1, id2.clone(), vec![], b"peer-r1", kp2);
+        let b1_peer_hash = b1_peer.block_hash;
+        dag.insert_block(b1_peer).unwrap();
+
+        assert!(dag.rollback_uncommitted_block(&b1_hash, 0));
+        assert_eq!(dag.current_round, 1);
+        assert!(!dag.blocks.contains_key(&b1_hash));
+        assert!(dag.blocks.contains_key(&b1_peer_hash));
+        assert!(!dag.has_author_block_in_round(1, id1));
+        assert!(dag.has_author_block_in_round(1, id2));
+        assert_eq!(dag.sorted_round_parents(1), vec![b1_peer_hash]);
+
+        // Caso 3: rollback de bloco na rodada 2 restaura current_round para 1.
+        let prev_before_r2 = dag.current_round;
+        assert_eq!(prev_before_r2, 1);
+        let b2 = DagBlock::new_signed(2, id1.clone(), vec![b1_peer_hash], b"r2", kp1);
+        let b2_hash = b2.block_hash;
+        dag.insert_block(b2).unwrap();
+        assert_eq!(dag.current_round, 2);
+
+        assert!(dag.rollback_uncommitted_block(&b2_hash, prev_before_r2));
+        assert_eq!(dag.current_round, 1);
+        assert!(!dag.blocks.contains_key(&b2_hash));
+        assert!(dag.sorted_round_parents(2).is_empty());
     }
 }

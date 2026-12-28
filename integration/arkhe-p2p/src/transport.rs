@@ -146,6 +146,31 @@ impl OriginHealth {
     }
 }
 
+fn resolve_w3c_headers(trace: Option<&TraceHeaders>) -> Vec<(&'static str, String)> {
+    if let Some(headers) = trace {
+        let mut out = Vec::with_capacity(2);
+        out.push(("traceparent", headers.traceparent().to_owned()));
+        if let Some(tracestate) = headers.tracestate() {
+            out.push(("tracestate", tracestate.to_owned()));
+        }
+        out
+    } else {
+        arkhe_telemetry::current_w3c_headers()
+    }
+}
+
+fn build_traced_get(
+    client: &reqwest::Client,
+    url: Url,
+    w3c_headers: &[(&'static str, String)],
+) -> reqwest::RequestBuilder {
+    let mut req = client.get(url);
+    for (name, value) in w3c_headers {
+        req = req.header(*name, value.as_str());
+    }
+    req
+}
+
 pub struct BlossomTransport {
     client: reqwest::Client,
     origins: Vec<Url>,
@@ -255,26 +280,13 @@ impl BlossomTransport {
         scored.into_iter().map(|(_, _, u)| u).collect()
     }
 
-    fn apply_trace_headers(
-        mut req: reqwest::RequestBuilder,
-        trace: Option<&TraceHeaders>,
-    ) -> reqwest::RequestBuilder {
-        if let Some(headers) = trace {
-            req = req.header("traceparent", headers.traceparent());
-            if let Some(tracestate) = headers.tracestate() {
-                req = req.header("tracestate", tracestate);
-            }
-        }
-        req
-    }
-
     async fn fetch_block_from_origin(
         client: reqwest::Client,
         origin: Url,
         hash: [u8; 32],
         max_bytes: usize,
         health: Arc<Mutex<HashMap<String, OriginHealth>>>,
-        trace: Option<Arc<TraceHeaders>>,
+        w3c_headers: Arc<Vec<(&'static str, String)>>,
     ) -> Result<Vec<u8>, Error> {
         let started = Instant::now();
         let origin_key = origin.to_string();
@@ -282,9 +294,7 @@ impl BlossomTransport {
             .join(&hex::encode(hash))
             .map_err(|_| Error::InvalidInput)?;
         let outcome = async {
-            let mut response = Self::apply_trace_headers(client.get(url), trace.as_deref())
-                .send()
-                .await?;
+            let mut response = build_traced_get(&client, url, &w3c_headers).send().await?;
             if response.status() != reqwest::StatusCode::OK {
                 return Err(Error::HttpStatus(response.status().as_u16()));
             }
@@ -329,10 +339,10 @@ impl BlossomTransport {
     ) -> Result<Vec<u8>, Error> {
         let limits = limits.validate()?;
         let ranked = self.ranked_origins();
-        let shared_trace = trace.cloned().map(Arc::new);
         let hedge_delay = (limits.deadline / 4)
             .max(Duration::from_millis(20))
             .min(Duration::from_millis(200));
+        let w3c_headers = Arc::new(resolve_w3c_headers(trace));
 
         tokio::time::timeout(limits.deadline, async {
             let mut in_flight: JoinSet<Result<Vec<u8>, Error>> = JoinSet::new();
@@ -348,7 +358,7 @@ impl BlossomTransport {
                     hash,
                     limits.max_bytes,
                     Arc::clone(&self.health),
-                    shared_trace.clone(),
+                    Arc::clone(&w3c_headers),
                 ));
             }
 
@@ -370,7 +380,7 @@ impl BlossomTransport {
                                 hash,
                                 limits.max_bytes,
                                 Arc::clone(&self.health),
-                                shared_trace.clone(),
+                                Arc::clone(&w3c_headers),
                             ));
                         }
                         Ok(Some(Err(_))) => {
@@ -382,7 +392,7 @@ impl BlossomTransport {
                                 hash,
                                 limits.max_bytes,
                                 Arc::clone(&self.health),
-                                shared_trace.clone(),
+                                Arc::clone(&w3c_headers),
                             ));
                         }
                         Ok(None) | Err(_) => {
@@ -395,7 +405,7 @@ impl BlossomTransport {
                                 hash,
                                 limits.max_bytes,
                                 Arc::clone(&self.health),
-                                shared_trace.clone(),
+                                Arc::clone(&w3c_headers),
                             ));
                         }
                     }
@@ -454,8 +464,9 @@ impl BlossomTransport {
         {
             return Err(Error::InvalidInput);
         }
+        let w3c_headers = resolve_w3c_headers(trace);
         tokio::time::timeout(limits.deadline, async {
-            let response = Self::apply_trace_headers(self.client.get(url.clone()), trace)
+            let response = build_traced_get(&self.client, url.clone(), &w3c_headers)
                 .send()
                 .await?;
             if response.status() != reqwest::StatusCode::OK {
