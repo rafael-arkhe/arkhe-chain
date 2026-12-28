@@ -11,6 +11,7 @@ http = [
     "dep:arkhe-observability",
     "dep:axum",
 ]
+test-support = []
 
 [dependencies]
 anyhow.workspace = true

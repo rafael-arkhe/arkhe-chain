@@ -387,7 +387,7 @@ async fn consolidated_billing_self_serve_webhooks_402_and_meter_worker() {
     )
     .await;
     assert_eq!(status, 200, "verify active body={body}");
-    assert_eq!(ledger.unsent_meter_events(10).len(), 1);
+    assert_eq!(ledger.unsent_meter_events(10).unwrap().len(), 1);
 
     // 8. MeterSyncWorker flushes the unsent meter event with exponential retry backoff
     let worker = MeterSyncWorker::new(
@@ -406,7 +406,7 @@ async fn consolidated_billing_self_serve_webhooks_402_and_meter_worker() {
     assert_eq!(report.flushed, 1, "report={report:?}");
     assert_eq!(report.failed, 0, "report={report:?}");
     assert_eq!(report.retries, 1, "expected 1 retry after simulated 429");
-    assert!(ledger.unsent_meter_events(10).is_empty());
+    assert!(ledger.unsent_meter_events(10).unwrap().is_empty());
 
     // Subsequent flush is a no-op
     let report2 = worker.flush_once().await;
@@ -983,7 +983,7 @@ async fn meter_sync_worker_flushes_multi_tenant_events_with_bounded_concurrency_
         metrics.meter_sync_retries.load(Ordering::Relaxed),
         events_per_tenant as u64
     );
-    assert!(ledger.unsent_meter_events(100).is_empty());
+    assert!(ledger.unsent_meter_events(100).unwrap().is_empty());
 
     let peak = mock_stripe.peak_in_flight.load(Ordering::SeqCst);
     assert!(
@@ -1021,7 +1021,7 @@ async fn meter_sync_worker_flushes_multi_tenant_events_with_bounded_concurrency_
     let clamp_report = clamp_worker.flush_once().await;
     assert_eq!(clamp_report.flushed, 1);
     assert_eq!(clamp_report.failed, 0);
-    assert!(ledger.unsent_meter_events(10).is_empty());
+    assert!(ledger.unsent_meter_events(10).unwrap().is_empty());
 }
 
 fn pg_test_lock() -> &'static tokio::sync::Mutex<()> {
@@ -2053,4 +2053,168 @@ async fn api_key_verify_single_rtt_concurrent_coalesced_flush_and_revocation() {
             .is_ok(),
         "newly rotated key must verify immediately on fresh pod without tenant hint"
     );
+}
+
+#[tokio::test]
+async fn poisoned_billing_ledger_returns_http_503_and_worker_fails_closed_without_panic() {
+    let webhook_secret = "whsec_poison_integration_test";
+    let (stripe_billing, stripe_checkout) = make_commercial_configs(webhook_secret);
+    let ledger = Arc::new(BillingLedger::new());
+    let mock_stripe = Arc::new(MockStripeClient::new(0));
+
+    let seed = [11u8; 32];
+    let signing_key = SigningKey::from_bytes(&seed);
+    let oidc_cfg = OidcConfig {
+        schema: OIDC_CONFIG_SCHEMA.to_string(),
+        issuer: "https://auth.arkhe.example".to_string(),
+        audience: "arkhe-verify".to_string(),
+        jwks: vec![JwkEd25519 {
+            kid: "k-poison".to_string(),
+            public_key_hex: hex::encode(signing_key.verifying_key().to_bytes()),
+            active: true,
+        }],
+        clock_skew_seconds: 30,
+    };
+    let now = now_unix();
+    let jwt = sign_oidc_jwt(
+        "k-poison",
+        &OidcClaims {
+            iss: "https://auth.arkhe.example".to_string(),
+            sub: "user-poison-1".to_string(),
+            aud: "arkhe-verify".to_string(),
+            exp: now + 3600,
+            nbf: Some(now - 10),
+            iat: now,
+            jti: "jti-poison-1".to_string(),
+            tenant: "acme".to_string(),
+            seat: "seat-acme-1".to_string(),
+            roles: vec!["admin".to_string()],
+        },
+        seed,
+    )
+    .unwrap();
+    let auth_header = format!("Bearer {jwt}");
+
+    let state = AppState {
+        cloud: CloudState {
+            oidc: Some(oidc_cfg),
+            stripe_billing: Some(stripe_billing.clone()),
+            stripe_checkout: Some(stripe_checkout),
+            stripe_client: Some(mock_stripe.clone()),
+            billing_ledger: Some(ledger.clone()),
+            ..CloudState::default()
+        },
+        ..AppState::default()
+    };
+    let metrics = state.cloud.metrics.clone();
+    let addr = spawn_server(state).await;
+
+    // Envenena o mutex interno do BillingLedger.
+    ledger.poison_for_test();
+
+    // 1. GET /v1/billing/account -> 503 com código estruturado BILLING_LEDGER_UNAVAILABLE.
+    let (status, body) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/account",
+        &[("Authorization", &auth_header)],
+        "",
+    )
+    .await;
+    assert_eq!(status, 503, "GET /v1/billing/account body={body}");
+    let json_body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json_body["code"], "BILLING_LEDGER_UNAVAILABLE");
+
+    // 2. GET /v1/billing/usage -> 503 com código estruturado BILLING_LEDGER_UNAVAILABLE.
+    let (status, body) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/usage",
+        &[("Authorization", &auth_header)],
+        "",
+    )
+    .await;
+    assert_eq!(status, 503, "GET /v1/billing/usage body={body}");
+    let json_body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json_body["code"], "BILLING_LEDGER_UNAVAILABLE");
+
+    // 3. GET /v1/billing/invoices -> 503 com código estruturado BILLING_LEDGER_UNAVAILABLE.
+    let (status, body) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/invoices",
+        &[("Authorization", &auth_header)],
+        "",
+    )
+    .await;
+    assert_eq!(status, 503, "GET /v1/billing/invoices body={body}");
+    let json_body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json_body["code"], "BILLING_LEDGER_UNAVAILABLE");
+
+    // 4. POST /v1/verify (checa entitlement no BillingLedger) -> 503 sem panic.
+    let verify_body = serde_json::to_string(&json!({
+        "receipt": serde_json::from_str::<Value>(include_str!("../../../fixtures/gate0/admission.json")).unwrap(),
+        "trust": serde_json::from_str::<Value>(include_str!("../../../fixtures/gate0/trust.json")).unwrap(),
+        "expect_purpose": "gate0-lab"
+    }))
+    .unwrap();
+    let (status, body) = http_request(
+        &addr,
+        "POST",
+        "/v1/verify",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &auth_header),
+            ("Idempotency-Key", "idem-poison-verify-1"),
+        ],
+        &verify_body,
+    )
+    .await;
+    assert_eq!(status, 503, "POST /v1/verify body={body}");
+    let json_body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json_body["code"], "BILLING_LEDGER_UNAVAILABLE");
+
+    // 5. POST /v1/billing/webhooks/stripe -> 503 sem panic.
+    let webhook_payload = serde_json::to_string(&json!({
+        "id": "evt_poison_webhook_1",
+        "type": "checkout.session.completed",
+        "data": {
+            "object": {
+                "customer": "cus_poison_1",
+                "subscription": "sub_poison_1",
+                "client_reference_id": "acme",
+                "status": "complete",
+                "metadata": { "tenant_id": "acme", "plan_tier": "pro" }
+            }
+        }
+    }))
+    .unwrap();
+    let sig = sign_stripe_webhook_payload(webhook_secret, now, webhook_payload.as_bytes());
+    let (status, body) = http_request(
+        &addr,
+        "POST",
+        "/v1/billing/webhooks/stripe",
+        &[
+            ("Content-Type", "application/json"),
+            ("Stripe-Signature", &sig),
+        ],
+        &webhook_payload,
+    )
+    .await;
+    assert_eq!(status, 503, "POST /v1/billing/webhooks/stripe body={body}");
+    let json_body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json_body["code"], "BILLING_LEDGER_UNAVAILABLE");
+
+    // 6. MeterSyncWorker falha de forma controlada sem panic.
+    let worker = MeterSyncWorker::new(
+        None,
+        ledger.clone(),
+        stripe_billing,
+        mock_stripe,
+        metrics.clone(),
+    );
+    let report = worker.flush_once().await;
+    assert_eq!(report.flushed, 0);
+    assert_eq!(report.failed, 1);
+    assert_eq!(metrics.meter_sync_failed.load(Ordering::Relaxed), 1);
 }

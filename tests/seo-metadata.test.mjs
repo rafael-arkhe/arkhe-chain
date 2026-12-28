@@ -15,6 +15,9 @@ const NEXT_APPS = [
     name: 'arkhe-intra',
     dir: path.join(ROOT_DIR, 'apps', 'arkhe-intra'),
     subRoutes: [
+      'app/arkhe-chain/page.tsx',
+      'app/faturamento/layout.tsx',
+      'app/registro/layout.tsx',
       'app/documentos/page.tsx',
       'app/juridico/page.tsx',
       'app/login/page.tsx',
@@ -124,7 +127,7 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
   );
 
   const requiredTargets = [
-    { name: 'site', label: 'site/', url: 'http://127.0.0.1:4173/arkhe-chain/' },
+    { name: 'site', label: 'landing SSR (/arkhe-chain)', url: 'http://127.0.0.1:3003/arkhe-chain' },
     { name: 'arkhe-intra', label: 'arkhe-intra', url: 'http://127.0.0.1:3003/' },
     { name: 'arkhe-enterprise', label: 'arkhe-enterprise', url: 'http://127.0.0.1:3004/' },
     { name: 'arkhe-govtech', label: 'arkhe-govtech', url: 'http://127.0.0.1:3012/' },
@@ -261,32 +264,26 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
   );
 });
 
-test('site/ declara robots.txt, sitemap.xml, canonical, OpenGraph e Twitter Cards', () => {
-  const siteDir = path.join(ROOT_DIR, 'site');
-  const robotsPath = path.join(siteDir, 'public', 'robots.txt');
-  const sitemapPath = path.join(siteDir, 'public', 'sitemap.xml');
-  const indexPath = path.join(siteDir, 'index.html');
+test('landing pública consolidada em apps/arkhe-intra/app/arkhe-chain (Vite CSR site/ aposentado)', () => {
+  const legacySiteDir = path.join(ROOT_DIR, 'site');
+  assert.equal(
+    existsSync(legacySiteDir),
+    false,
+    'pacote legado Vite CSR site/ deve permanecer aposentado após consolidação SSR',
+  );
 
-  assert.ok(existsSync(robotsPath), 'site/public/robots.txt ausente');
-  assert.ok(existsSync(sitemapPath), 'site/public/sitemap.xml ausente');
+  const ssrLandingPath = path.join(ROOT_DIR, 'apps', 'arkhe-intra', 'app', 'arkhe-chain', 'page.tsx');
+  assert.ok(existsSync(ssrLandingPath), 'apps/arkhe-intra/app/arkhe-chain/page.tsx ausente');
 
-  const robots = readFileSync(robotsPath, 'utf8');
-  assert.match(robots, /User-agent:/i, 'site/public/robots.txt deve declarar User-agent');
-  assert.match(robots, /Sitemap:/i, 'site/public/robots.txt deve declarar Sitemap');
-
-  const sitemap = readFileSync(sitemapPath, 'utf8');
-  assert.match(sitemap, /<urlset\b/i, 'site/public/sitemap.xml deve declarar <urlset>');
-  assert.match(sitemap, /<loc>https?:\/\/[^<]+<\/loc>/i, 'site/public/sitemap.xml deve declarar <loc>');
-
-  const indexHtml = readFileSync(indexPath, 'utf8');
-  assertHtmlSeoTags(indexHtml, 'site/index.html');
-
-  const distIndexPath = path.join(siteDir, 'dist', 'index.html');
-  if (existsSync(distIndexPath)) {
-    assertHtmlSeoTags(readFileSync(distIndexPath, 'utf8'), 'site/dist/index.html');
-    assert.ok(existsSync(path.join(siteDir, 'dist', 'robots.txt')), 'site/dist/robots.txt ausente');
-    assert.ok(existsSync(path.join(siteDir, 'dist', 'sitemap.xml')), 'site/dist/sitemap.xml ausente');
-  }
+  const landingSrc = readFileSync(ssrLandingPath, 'utf8');
+  assert.equal(
+    /['"]use client['"]/.test(landingSrc),
+    false,
+    'landing pública /arkhe-chain deve ser Server Component SSR (sem diretiva "use client")',
+  );
+  assert.match(landingSrc, /export\s+const\s+metadata\b/, 'landing /arkhe-chain deve exportar metadata');
+  assert.match(landingSrc, /canonical\s*:\s*['"]\/arkhe-chain['"]/, 'landing /arkhe-chain deve declarar canonical');
+  assert.match(landingSrc, /robots\s*:\s*\{\s*index\s*:\s*true\s*,\s*follow\s*:\s*true\s*\}/, 'landing /arkhe-chain deve permitir indexação sem noindex');
 });
 
 test('apps/melodic-lab declara robots.txt, sitemap.xml, canonical, OpenGraph e Twitter Cards', () => {
@@ -390,9 +387,9 @@ for (const app of NEXT_APPS) {
   });
 }
 
-test('scripts/check-seo-onpage.mjs aprova todos os 6 apps web do repositório (CLI e API)', () => {
+test('scripts/check-seo-onpage.mjs aprova todos os 5 apps web do repositório (CLI e API)', () => {
   const result = auditSeoOnPage(ROOT_DIR);
-  assert.equal(result.appsChecked, 6, 'Deve auditar exatamente 6 apps web');
+  assert.equal(result.appsChecked, 5, 'Deve auditar exatamente 5 apps web (site/ consolidado em arkhe-intra)');
   assert.deepEqual(
     result.violations,
     [],

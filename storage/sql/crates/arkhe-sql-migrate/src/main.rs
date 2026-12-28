@@ -162,5 +162,9 @@ mod tests {
             msg.contains("FAIL_CLOSED") && msg.contains("staging"),
             "erro esperado de validação fail-closed de ambiente, obtido: {msg}"
         );
+        assert!(
+            !msg.contains("secret"),
+            "mensagem de erro não deve vazar credenciais da DATABASE_URL: {msg}"
+        );
     }
 }

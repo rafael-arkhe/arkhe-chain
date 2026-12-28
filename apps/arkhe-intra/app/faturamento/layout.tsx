@@ -1,25 +1,22 @@
 import type { Metadata } from 'next';
 
-const TITLE = 'Faturamento e Planos';
-const DESCRIPTION =
-  'Planos, consumo medido, faturas e alertas de cota do Arkhe-Intra com governança verificável.';
-
 export const metadata: Metadata = {
-  title: TITLE,
-  description: DESCRIPTION,
+  title: 'Faturamento e Planos',
+  description: 'Consulte planos, consumo verificável, faturas e alertas de cota do workspace Arkhe-Intra.',
   alternates: { canonical: '/faturamento' },
+  robots: { index: true, follow: true },
   openGraph: {
     type: 'website',
     locale: 'pt_BR',
     siteName: 'Arkhe-Intra',
-    title: `${TITLE} | Arkhe-Intra`,
-    description: DESCRIPTION,
+    title: 'Faturamento e Planos | Arkhe-Intra',
+    description: 'Consulte planos, consumo verificável, faturas e alertas de cota do workspace Arkhe-Intra.',
     url: '/faturamento',
   },
   twitter: {
     card: 'summary',
-    title: `${TITLE} | Arkhe-Intra`,
-    description: DESCRIPTION,
+    title: 'Faturamento e Planos | Arkhe-Intra',
+    description: 'Consulte planos, consumo verificável, faturas e alertas de cota do workspace Arkhe-Intra.',
   },
 };
 

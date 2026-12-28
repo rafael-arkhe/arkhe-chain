@@ -163,7 +163,7 @@ pub fn parse_content_digest(header_value: &str) -> Option<[u8; 32]> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HttpRequestEvidence {
     pub method: String,
     pub authority: String,
@@ -175,7 +175,7 @@ pub struct HttpRequestEvidence {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HttpResponseEvidence {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
@@ -774,7 +774,9 @@ mod tests {
     fn verifies_versioned_official_0x_capture_and_rejects_mutations() {
         let raw = include_str!("../../../../integrations/solana-proof/fixtures/zerox-official-solana-swap-instructions.json");
         let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
-        let req: HttpRequestEvidence = serde_json::from_value(parsed["request"].clone()).unwrap();
+        let mut req_val = parsed["request"].clone();
+        req_val.as_object_mut().unwrap().remove("bodyObj");
+        let req: HttpRequestEvidence = serde_json::from_value(req_val).unwrap();
         let res: HttpResponseEvidence = serde_json::from_value(parsed["response"].clone()).unwrap();
         let created = parsed["verification"]["created"].as_i64().unwrap();
         let keys = official_0x_prod_keys();
@@ -845,5 +847,35 @@ mod tests {
         );
         assert!(!tampered.ok);
         assert_eq!(tampered.code, "RESPONSE_BODY_DIGEST_MISMATCH");
+    }
+
+    #[test]
+    fn rejects_unknown_fields_in_http_request_and_response_evidence() {
+        let bad_req = serde_json::json!({
+            "method": "POST",
+            "authority": "api.0x.org",
+            "path": "/solana/swap-instructions",
+            "query": "?",
+            "headers": { "content-type": "application/json" },
+            "bodyBase64": "",
+            "unknownField": true
+        });
+        let err_req = serde_json::from_value::<HttpRequestEvidence>(bad_req).unwrap_err();
+        assert!(
+            err_req.to_string().contains("unknown field"),
+            "esperado erro de campo desconhecido em HttpRequestEvidence, obtido: {err_req}"
+        );
+
+        let bad_res = serde_json::json!({
+            "status": 200,
+            "headers": { "content-type": "application/json" },
+            "bodyBase64": "",
+            "unknownField": true
+        });
+        let err_res = serde_json::from_value::<HttpResponseEvidence>(bad_res).unwrap_err();
+        assert!(
+            err_res.to_string().contains("unknown field"),
+            "esperado erro de campo desconhecido em HttpResponseEvidence, obtido: {err_res}"
+        );
     }
 }

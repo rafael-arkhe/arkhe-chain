@@ -509,7 +509,10 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
         }
     ));
     assert_eq!(engine.single_use_state(stripe_nonce), None);
-    assert_eq!(ledger.meter_event_count_for_tenant("org-acme-br"), 0);
+    assert_eq!(
+        ledger.meter_event_count_for_tenant("org-acme-br").unwrap(),
+        0
+    );
 
     // Retentativa executa toda a cadeia Candidate Act -> SINGLE_USE -> V1/H5 -> Ring 6 -> G0.
     let stripe_receipt = execute_cobrar_1_real_skeleton(
@@ -547,7 +550,10 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
         .verify_integrity()
         .expect("recibo V1/H5 Stripe deve passar verificação offline");
     assert_eq!(stripe_sink.executed_tx_ids().len(), 1);
-    assert_eq!(ledger.meter_event_count_for_tenant("org-acme-br"), 1);
+    assert_eq!(
+        ledger.meter_event_count_for_tenant("org-acme-br").unwrap(),
+        1
+    );
 
     // Replay do token SINGLE_USE já consumido falha fechado sem cobrar novamente.
     let stripe_replay = execute_cobrar_1_real_skeleton(
@@ -566,7 +572,10 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
         }
     );
     assert_eq!(stripe_sink.executed_tx_ids().len(), 1);
-    assert_eq!(ledger.meter_event_count_for_tenant("org-acme-br"), 1);
+    assert_eq!(
+        ledger.meter_event_count_for_tenant("org-acme-br").unwrap(),
+        1
+    );
 
     // 2. Trilho Pix Automático / MED 2.0 simulado: "Cobrar R$ 1,00" com mandato e E2E BCB.
     let pix_sink = SimulatedPixAutomaticoMed2Sink::new();
@@ -620,7 +629,10 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
         .expect("recibo V1/H5 Pix Automático/MED 2.0 deve passar verificação offline");
     assert_eq!(pix_sink.executed_e2e_ids().len(), 1);
     assert_eq!(engine.v1_journal().len(), 2);
-    assert_eq!(ledger.meter_event_count_for_tenant("org-acme-br"), 2);
+    assert_eq!(
+        ledger.meter_event_count_for_tenant("org-acme-br").unwrap(),
+        2
+    );
 
     // 3. Rejeição fail-closed quando o valor excede o teto do mandato MED 2.0.
     let mut over_cap_act = pix_act.clone();
@@ -954,7 +966,12 @@ fn test_cobrar_1_real_external_verifier_and_pricing_gate() {
     .expect_err("cobrança recusada pelo gate de preço/grandfathering deve falhar fechado");
     assert!(matches!(blocked_err, ChargeError::PricingGateRejected(_)));
     assert!(stripe_sink.executed_tx_ids().is_empty());
-    assert_eq!(ledger.meter_event_count_for_tenant("org-founders-br"), 0);
+    assert_eq!(
+        ledger
+            .meter_event_count_for_tenant("org-founders-br")
+            .unwrap(),
+        0
+    );
 
     // 3. Gate de preço/grandfathering autoriza R$ 1,00 e emite recibo V1/H5 nos dois trilhos.
     let allowed_gate = evaluate_pricing_gate(
@@ -1177,12 +1194,13 @@ fn test_cobrar_1_real_skeleton_records_idempotent_ledger_event() {
     let receipt = execute_cobrar_1_real_skeleton(&engine, &ledger, &act, &token, &sink, now)
         .expect("execução inicial deve registrar LedgerMeterEvent idempotente");
     assert_eq!(sink.executed_tx_ids().len(), 1);
-    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id), 1);
+    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id).unwrap(), 1);
 
     let window_start = DateTime::<Utc>::from_timestamp(now - 1, 0).unwrap();
     let window_end = DateTime::<Utc>::from_timestamp(now + 1, 0).unwrap();
-    let events: Vec<LedgerMeterEvent> =
-        ledger.meter_events_in_window(tenant_id, window_start, window_end);
+    let events: Vec<LedgerMeterEvent> = ledger
+        .meter_events_in_window(tenant_id, window_start, window_end)
+        .unwrap();
     assert_eq!(events.len(), 1);
 
     let recorded = &events[0];
@@ -1205,7 +1223,7 @@ fn test_cobrar_1_real_skeleton_records_idempotent_ledger_event() {
         .record_event(recorded.clone())
         .expect("reenvio idêntico do LedgerMeterEvent deve ser idempotente");
     assert_eq!(replay_outcome, MeterOutcome::Replay);
-    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id), 1);
+    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id).unwrap(), 1);
 
     let mut conflicting = recorded.clone();
     conflicting.receipt_id = "f".repeat(64);
@@ -1224,7 +1242,7 @@ fn test_cobrar_1_real_skeleton_records_idempotent_ledger_event() {
         }
     );
     assert_eq!(sink.executed_tx_ids().len(), 1);
-    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id), 1);
+    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id).unwrap(), 1);
 }
 
 fn invoke_external_v1_h5_verifier(receipt_json: &str) -> (bool, Value) {
@@ -1613,7 +1631,7 @@ fn test_cobrar_1_real_skeleton_blocks_when_engine_capacity_reached() {
     execute_cobrar_1_real_skeleton(&engine, &ledger, &act_1, &token_1, &sink, now)
         .expect("primeira cobrança deve suceder dentro do limite de capacidade");
     assert_eq!(sink.executed_tx_ids().len(), 1);
-    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id), 1);
+    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id).unwrap(), 1);
 
     let act_2 = ChargeCandidateAct::cobrar_1_real(
         "act-cap-route-02",
@@ -1650,7 +1668,7 @@ fn test_cobrar_1_real_skeleton_blocks_when_engine_capacity_reached() {
         "sink PSP não deve liquidar cobrança quando o motor está saturado"
     );
     assert_eq!(
-        ledger.meter_event_count_for_tenant(tenant_id),
+        ledger.meter_event_count_for_tenant(tenant_id).unwrap(),
         1,
         "BillingLedger não deve registrar evento quando o motor falha por capacidade"
     );

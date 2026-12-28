@@ -175,17 +175,22 @@ export function E02Verifier() {
 
   function download() {
     if (!result || !formattedReport) return;
-    triggerBlobDownload(
+    const downloaded = triggerBlobDownload(
       `${formattedReport}\n`,
       'application/json',
       'laudo-e02.json',
     );
+    if (!downloaded) {
+      setError('Não foi possível exportar o laudo E02 em JSON neste ambiente.');
+      return;
+    }
+    setError('');
   }
 
   return (
     <div className="editor-layout e02-workspace">
       {result && dialogOpen ? <E02ResultDialog result={result} engine={engine ? ENGINES[engine] : ''}
-        restoreFocus={returnFocus.current} isDemo={isDemo} download={download} close={() => setDialogOpen(false)} /> : null}
+        restoreFocus={returnFocus.current} isDemo={isDemo} download={download} exportError={error} close={() => setDialogOpen(false)} /> : null}
       <div>
         <form className="panel" onSubmit={submit}>
           <h2>

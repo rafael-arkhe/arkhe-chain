@@ -468,6 +468,7 @@ function FaturamentoPageContent() {
   const [checkoutPlan, setCheckoutPlan] = useState<string | null>(null);
   const [checkoutError, setCheckoutError] = useState('');
   const [checkoutNotice, setCheckoutNotice] = useState<string>('');
+  const [invoiceExportError, setInvoiceExportError] = useState('');
   const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<InvoiceFilterStatus>(
     () => urlViewQuery.status,
   );
@@ -726,7 +727,16 @@ function FaturamentoPageContent() {
   function handleExportInvoicesCsv() {
     if (filteredInvoices.length === 0) return;
     const csv = formatInvoicesCsv(filteredInvoices);
-    triggerBlobDownload(`\uFEFF${csv}`, 'text/csv;charset=utf-8;', `faturas-${selectedCycle}.csv`);
+    const downloaded = triggerBlobDownload(
+      `\uFEFF${csv}`,
+      'text/csv;charset=utf-8;',
+      `faturas-${selectedCycle}.csv`,
+    );
+    if (!downloaded) {
+      setInvoiceExportError('Não foi possível exportar o CSV de faturas neste ambiente.');
+      return;
+    }
+    setInvoiceExportError('');
   }
 
   async function handleStartCheckout(planTier: string) {
@@ -1437,6 +1447,8 @@ function FaturamentoPageContent() {
                   </button>
                 </div>
               </div>
+
+              {invoiceExportError ? <Notice error>{invoiceExportError}</Notice> : null}
 
               {filteredInvoices.length === 0 ? (
                 <div className="billing-chart-empty" role="status">

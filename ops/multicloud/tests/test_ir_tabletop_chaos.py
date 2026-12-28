@@ -2235,6 +2235,12 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
         """Rejeita runtime_halt.planned_only=True ou não booleano em mode='runtime'."""
         test_verify_forensic_bundle_rejects_runtime_halt_planned_only_in_runtime_mode()
 
+    def test_host_isolation_generates_ccnp_preserving_control_plane_and_verifies_fail_closed(
+        self,
+    ) -> None:
+        """Gera host_isolation + CCNP host-quarantine-<node> e valida falha fechada no verificador."""
+        test_host_isolation_generates_ccnp_preserving_control_plane_and_verifies_fail_closed()
+
 
 def test_multi_alert_emits_quarantine_actions_for_all_firing_targets() -> None:
     """Falha se alertas firing secundários deixarem de gerar ações de contenção em quarantine-plan.json."""
@@ -5207,6 +5213,133 @@ def test_verify_bundle_rejects_empty_network_policy_name() -> None:
         res = ir.verify_forensic_bundle(bundle_dir)
         assert not res.ok, "network_policy.metadata.name ausente deveria falhar."
         assert ir.QUARANTINE_NETPOL_NAME_INVALID_CODE in {f.code for f in res.findings}
+        _restore()
+
+
+def test_host_isolation_generates_ccnp_preserving_control_plane_and_verifies_fail_closed() -> None:
+    """Valida schema 1.2.0 (host_isolation + CCNP host-quarantine-<node>) e rejeições fail-closed."""
+    assert ir.QUARANTINE_PLAN_SCHEMA_VERSION == "1.2.0"
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    rule = soc_rules["ArkheSocFalcoPrivilegeEscalation"]
+    webhook = _build_alertmanager_webhook(
+        rule,
+        namespace="arkhe-prod",
+        pod="arkhe-api-7d9f8c6b4-host1",
+        starts_at="2026-12-28T10:00:05Z",
+    )
+    webhook["alerts"][0]["labels"]["k8s_node_name"] = "ip-10-0-12-45.ec2.internal"
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-host-isolation-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-28T10:00:00Z",
+            contained_at="2026-12-28T10:00:25Z",
+        )
+        assert baseline.ok, f"Baseline host isolation falhou: {baseline.findings}"
+
+        meta = json.loads((bundle_dir / "incident-metadata.json").read_text(encoding="utf-8"))
+        assert meta["alert"]["node"] == "ip-10-0-12-45.ec2.internal"
+
+        orig_plan_text = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+        orig_sums_text = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+        plan = json.loads(orig_plan_text)
+        assert plan["schema_version"] == "1.2.0"
+        assert plan["target"]["node"] == "ip-10-0-12-45.ec2.internal"
+
+        host_iso = plan.get("host_isolation")
+        assert isinstance(host_iso, dict), (
+            "host_isolation deve ser gerado para alerta de escape de host."
+        )
+        assert host_iso["required"] is True
+        assert host_iso["node"] == "ip-10-0-12-45.ec2.internal"
+        assert host_iso["cordon"] is True
+        assert host_iso["taint"] == ir.HOST_QUARANTINE_TAINT_SPEC
+        assert host_iso["preserve_control_plane"] is True
+        assert host_iso["preserve_forensic_collection"] is True
+        assert host_iso["fail_closed"] is True
+        assert ["kubectl", "cordon", "ip-10-0-12-45.ec2.internal"] in host_iso["commands"]
+
+        ccnp = plan.get("host_network_policy")
+        assert isinstance(ccnp, dict), "host_network_policy (CCNP) deve ser gerado."
+        assert ccnp["apiVersion"] == "cilium.io/v2"
+        assert ccnp["kind"] == "CiliumClusterwideNetworkPolicy"
+        assert ccnp["metadata"]["name"] == "host-quarantine-ip-10-0-12-45-ec2-internal"
+        assert host_iso["host_firewall_policy_name"] == ccnp["metadata"]["name"]
+        assert ccnp["spec"]["nodeSelector"] == {
+            "matchLabels": {"kubernetes.io/hostname": "ip-10-0-12-45.ec2.internal"}
+        }
+        assert ccnp["spec"]["ingress"] == []
+        egress = ccnp["spec"]["egress"]
+        assert isinstance(egress, list) and len(egress) >= 2
+        assert any(
+            "kube-apiserver" in (rule_item.get("toEntities") or [])
+            for rule_item in egress
+            if isinstance(rule_item, dict)
+        ), "CCNP de quarentena de host deve preservar explicitamente egress para kube-apiserver."
+
+        def _restore() -> None:
+            (bundle_dir / "quarantine-plan.json").write_text(orig_plan_text, encoding="utf-8")
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums_text, encoding="utf-8")
+
+        def _rewrite(doc: dict[str, Any]) -> ir.VerificationResult:
+            (bundle_dir / "quarantine-plan.json").write_text(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            return ir.verify_forensic_bundle(bundle_dir)
+
+        # Negativo 1: remover host_network_policy falha fechado
+        tampered = json.loads(orig_plan_text)
+        tampered["host_network_policy"] = None
+        res = _rewrite(tampered)
+        assert not res.ok
+        assert ir.HOST_NETPOL_MISSING_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # Negativo 2: abrir ingress na CCNP falha fechado
+        tampered = json.loads(orig_plan_text)
+        tampered["host_network_policy"]["spec"]["ingress"] = [{"fromEntities": ["all"]}]
+        res = _rewrite(tampered)
+        assert not res.ok
+        assert ir.HOST_NETPOL_INGRESS_NOT_DENY_ALL_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # Negativo 3: remover preservação do plano de controle (kube-apiserver) falha fechado
+        tampered = json.loads(orig_plan_text)
+        tampered["host_network_policy"]["spec"]["egress"] = [
+            item
+            for item in tampered["host_network_policy"]["spec"]["egress"]
+            if "kube-apiserver" not in (item.get("toEntities") or [])
+        ]
+        res = _rewrite(tampered)
+        assert not res.ok
+        assert ir.HOST_NETPOL_CONTROL_PLANE_MISSING_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # Negativo 4: egress irrestrito (world/all) falha fechado
+        tampered = json.loads(orig_plan_text)
+        tampered["host_network_policy"]["spec"]["egress"].append({"toEntities": ["world"]})
+        res = _rewrite(tampered)
+        assert not res.ok
+        assert ir.HOST_NETPOL_EGRESS_OVERPERMISSIVE_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # Negativo 5: nodeSelector divergente de target.node falha fechado
+        tampered = json.loads(orig_plan_text)
+        tampered["host_network_policy"]["spec"]["nodeSelector"]["matchLabels"][
+            "kubernetes.io/hostname"
+        ] = "other-node-99"
+        res = _rewrite(tampered)
+        assert not res.ok
+        assert ir.HOST_NETPOL_NODE_SELECTOR_INVALID_CODE in {f.code for f in res.findings}
         _restore()
 
 

@@ -132,6 +132,129 @@ function collectTsx(dir) {
   return files;
 }
 
+/**
+ * Extrai todos os elementos JSX `<CopyButton ... />` respeitando aninhamento de chaves `{...}`
+ * e literais de string para não interromper em `=>` dentro de callbacks.
+ *
+ * @param {string} source
+ * @returns {Array<{ tag: string, line: number }>}
+ */
+function extractCopyButtonTags(source) {
+  const tags = [];
+  const marker = '<CopyButton';
+  let cursor = 0;
+  while (cursor < source.length) {
+    const start = source.indexOf(marker, cursor);
+    if (start === -1) break;
+    const nextChar = source[start + marker.length];
+    if (nextChar && !/[\s/>]/.test(nextChar)) {
+      cursor = start + marker.length;
+      continue;
+    }
+    const line = source.slice(0, start).split('\n').length;
+    let i = start + marker.length;
+    let braceDepth = 0;
+    let quote = null;
+    while (i < source.length) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        i += 1;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '{') {
+        braceDepth += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+        i += 1;
+        continue;
+      }
+      if (braceDepth === 0 && ch === '/' && source[i + 1] === '>') {
+        tags.push({ tag: source.slice(start, i + 2), line });
+        i += 2;
+        break;
+      }
+      i += 1;
+    }
+    cursor = i;
+  }
+  return tags;
+}
+
+/**
+ * Valida estaticamente os contratos transversais de superfície UI em `apps/arkhe-intra/`:
+ * 1. Toda chamada a `triggerBlobDownload(...)` deve verificar o retorno booleano.
+ * 2. Todo `<CopyButton>` com `onCopySuccess` deve também declarar `onCopyError`.
+ * 3. Nenhum digest pode ser truncado manualmente com `.slice(...)...` (usar `<Digest compact>`).
+ *
+ * @param {string} source
+ * @param {string} label
+ * @returns {Array<{ rule: 'triggerBlobDownload' | 'copyButtonError' | 'digestSlice', file: string, line: number, snippet: string }>}
+ */
+function auditIntraSurfaceContracts(source, label) {
+  const violations = [];
+  const lines = source.split('\n');
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const rawLine = lines[idx];
+    const lineNum = idx + 1;
+    const callIdx = rawLine.indexOf('triggerBlobDownload(');
+    if (callIdx !== -1) {
+      const prefix = rawLine.slice(0, callIdx);
+      const trimmedPrefix = prefix.trim();
+      if (!trimmedPrefix.startsWith('//') && !/\bfunction\s+$/.test(prefix)) {
+        const prevLine = idx > 0 ? lines[idx - 1].trim() : '';
+        const consumesReturn =
+          /(?:=|return|\(|!|&&|\|\||\?|:)\s*$/.test(trimmedPrefix) ||
+          (trimmedPrefix === '' && /(?:=|return|\(|!|&&|\|\||\?|:)\s*$/.test(prevLine));
+        if (!consumesReturn) {
+          violations.push({
+            rule: 'triggerBlobDownload',
+            file: label,
+            line: lineNum,
+            snippet: rawLine.trim(),
+          });
+        }
+      }
+    }
+
+    const digestSliceRe = /\b[A-Za-z0-9_.]*(?:digest|sha256)[A-Za-z0-9_.]*\s*\.\s*slice\s*\([^)]*\)\s*\}?\s*\.\.\./gi;
+    for (const match of rawLine.matchAll(digestSliceRe)) {
+      violations.push({
+        rule: 'digestSlice',
+        file: label,
+        line: lineNum,
+        snippet: match[0],
+      });
+    }
+  }
+
+  for (const { tag, line } of extractCopyButtonTags(source)) {
+    if (/\bonCopySuccess\s*=/.test(tag) && !/\bonCopyError\s*=/.test(tag)) {
+      violations.push({
+        rule: 'copyButtonError',
+        file: label,
+        line,
+        snippet: tag.split('\n')[0].trim(),
+      });
+    }
+  }
+
+  return violations;
+}
+
 test('UI surfaces: shared design system, isolated surfaces, redirects, and offline CSP', () => {
   const tsxFiles = [...collectTsx(join(root, 'app')), ...collectTsx(join(root, 'components'))];
   for (const file of tsxFiles) {
@@ -6913,15 +7036,10 @@ test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos 
     /import\s*\{[\s\S]*?\bDigest\b[\s\S]*?\}\s*from\s*'@\/components\/ui'/,
     'app/usf/page.tsx deve importar Digest de @/components/ui',
   );
-  assert.equal(
-    usfPageSrc.includes('jcs_sha256.slice(0, 22)'),
-    false,
-    'app/usf/page.tsx não pode truncar jcs_sha256 manualmente com .slice(0, 22)',
-  );
-  assert.equal(
-    usfPageSrc.includes('evidence_digest.slice(0, 23)'),
-    false,
-    'app/usf/page.tsx não pode truncar evidence_digest manualmente com .slice(0, 23)',
+  assert.deepEqual(
+    auditIntraSurfaceContracts(usfPageSrc, 'app/usf/page.tsx').filter(v => v.rule === 'digestSlice'),
+    [],
+    'app/usf/page.tsx não pode truncar digests manualmente com .slice(...)...',
   );
   assert.match(
     usfPageSrc,
@@ -7030,6 +7148,97 @@ test('USF P7 (/usf): 6 sub-abas migradas para @radix-ui/react-tabs e :focus-visi
     devCss,
     /\.usf-dag-node:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);[^}]*outline-offset:\s*2px/,
     'apps/arkhe-intra/app/development.css deve definir .usf-dag-node:focus-visible com outline: 3px solid var(--arkhe-focus-ring) e outline-offset: 2px',
+  );
+});
+
+test('arkhe-intra: todas as chamadas a triggerBlobDownload verificam retorno booleano e digests usam <Digest compact>', () => {
+  // 1. Auto-verificação negativa do helper estático (garante que regressões reais falham)
+  const syntheticBad = [
+    'function badExport() {',
+    "  triggerBlobDownload('{}', 'application/json', 'bad.json');",
+    '}',
+    '<CopyButton value="x" onCopySuccess={() => setAnn("ok")} />',
+    '<td>{gate.evidence_digest.slice(0, 22)}...</td>',
+  ].join('\n');
+  const syntheticViolations = auditIntraSurfaceContracts(syntheticBad, 'synthetic.tsx');
+  assert.deepEqual(
+    syntheticViolations.map(v => v.rule).sort(),
+    ['copyButtonError', 'digestSlice', 'triggerBlobDownload'],
+    'auditIntraSurfaceContracts deve detectar chamadas sem retorno, CopyButton sem onCopyError e digest.slice(...)...',
+  );
+
+  // 2. Varredura transversal em toda a árvore apps/arkhe-intra/{app,components}
+  const tsxFiles = [...collectTsx(join(root, 'app')), ...collectTsx(join(root, 'components'))];
+  assert.ok(tsxFiles.length > 0, 'apps/arkhe-intra deve conter arquivos .tsx em app/ e components/');
+
+  const allViolations = [];
+  for (const file of tsxFiles) {
+    const relPath = file.slice(root.length + 1);
+    const src = readFileSync(file, 'utf8');
+    allViolations.push(...auditIntraSurfaceContracts(src, relPath));
+  }
+
+  assert.deepEqual(
+    allViolations,
+    [],
+    `Violações de contrato de superfície em apps/arkhe-intra:\n${allViolations
+      .map(v => `- [${v.rule}] ${v.file}:${v.line} -> ${v.snippet}`)
+      .join('\n')}`,
+  );
+
+  // 3. Verificações específicas de UsfAgiStudio (agiExportFeedback, <Digest compact>, onCopyError)
+  const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+  assert.match(
+    agiStudioSrc,
+    /export\s+type\s+AgiExportFeedback\s*=/,
+    'usf-agi-studio.tsx deve exportar o tipo AgiExportFeedback',
+  );
+  assert.match(
+    agiStudioSrc,
+    /const\s+downloaded\s*=\s*triggerBlobDownload\(/,
+    'handleExportAgiJcs em usf-agi-studio.tsx deve capturar e verificar o booleano retornado por triggerBlobDownload',
+  );
+  assert.match(
+    agiStudioSrc,
+    /if\s*\(\s*!downloaded\s*\)[\s\S]*?setAgiExportFeedback\(\s*\{\s*kind:\s*'err'/,
+    'handleExportAgiJcs deve sinalizar erro fail-closed em agiExportFeedback quando triggerBlobDownload retornar false',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{gate\.evidence_digest\}\s+compact\s*\/>/,
+    'Tabela ActionGate em usf-agi-studio.tsx deve usar <Digest value={gate.evidence_digest} compact />',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{m\.agievm_replay_digest\}\s+compact\s*\/>/,
+    'Tabela ModelRegistry em usf-agi-studio.tsx deve usar <Digest value={m.agievm_replay_digest} compact />',
+  );
+  const agiCopyButtons = extractCopyButtonTags(agiStudioSrc);
+  assert.equal(
+    agiCopyButtons.length,
+    2,
+    'Inspetor de Evidência em usf-agi-studio.tsx deve renderizar 2 CopyButton',
+  );
+  for (const { tag, line } of agiCopyButtons) {
+    assert.match(
+      tag,
+      /\bonCopyError\s*=\s*\{[\s\S]*?setEvidenceCopyFeedback\(/,
+      `CopyButton em usf-agi-studio.tsx:${line} deve atualizar evidenceCopyFeedback em onCopyError`,
+    );
+  }
+
+  // 4. Verificação consumidora: falha de exportação em E02Verifier é exibida dentro do E02ResultDialog (acima do backdrop) com role="alert"
+  const e02VerifierSrc = readFileSync(join(root, 'components/e02-verifier.tsx'), 'utf8');
+  assert.match(
+    e02VerifierSrc,
+    /<E02ResultDialog\b[\s\S]*?\bexportError=\{error\}/,
+    'e02-verifier.tsx deve propagar o estado error via exportError={error} para E02ResultDialog para não ficar oculto atrás do backdrop',
+  );
+  const e02DialogSrc = readFileSync(join(root, 'components/e02-result-dialog.tsx'), 'utf8');
+  assert.match(
+    e02DialogSrc,
+    /<dialog\b[\s\S]*?\{exportError\s*\?[\s\S]*?role="alert"[\s\S]*?\{exportError\}[\s\S]*?<\/dialog>/,
+    'e02-result-dialog.tsx deve renderizar exportError com role="alert" dentro de <dialog> para permanecer visível acima do backdrop',
   );
 });
 
