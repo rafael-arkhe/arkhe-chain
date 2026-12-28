@@ -341,6 +341,8 @@ class TestStaticAudit(unittest.TestCase):
             "apps/arkhe-custody/src/service.rs",
             "integration/arkhe-anchor-gateway/src/witness.rs",
             "integration/arkhe-bugbounty/src/mcp.rs",
+            "integration/arkhe-ollama/src/lib.rs",
+            "integration/arkhe-ollama/src/providers.rs",
             "integration/arkhe-ritual/src/anchor_gateway.rs",
             "integration/arkhe-p2p/src/transport.rs",
             "integrations/superapp-pilot/src/lib.rs",

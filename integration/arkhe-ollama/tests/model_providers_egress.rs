@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use arkhe_cognition_sdk::model_provider::{
     ConsensusPolicy, ConsensusReviewRouter, FinishReason, ModelProvider, ModelProviderError,
@@ -36,7 +37,7 @@ use arkhe_kernel::{
 use arkhe_ollama::providers::{
     AnthropicAdapter, GoogleGeminiAdapter, HttpFuture, HttpRequest, HttpResponse, HttpTransport,
     HttpTransportError, OpenAiCompatibleAdapter, RemoteModelAdapter, RemoteProviderConfig,
-    RemoteProviderKind, SecretKey, DEFAULT_ANTHROPIC_VERSION,
+    RemoteProviderKind, ReqwestHttpTransport, SecretKey, DEFAULT_ANTHROPIC_VERSION,
 };
 use async_trait::async_trait;
 use axum::{
@@ -1209,7 +1210,7 @@ async fn rejects_plaintext_http_for_non_loopback_and_link_local_metadata_urls() 
         );
     }
 
-    // 2. Rejeita endereços link-local / metadata de nuvem / indefinidos em qualquer esquema.
+    // 2. Rejeita endereços privados, CGNAT, ULA, link-local, metadata de nuvem e indefinidos em qualquer esquema.
     for blocked_url in [
         "http://169.254.169.254/latest",
         "https://169.254.169.254/latest",
@@ -1224,6 +1225,14 @@ async fn rejects_plaintext_http_for_non_loopback_and_link_local_metadata_urls() 
         "https://[::]/v1",
         "https://[::ffff:169.254.169.254]/latest",
         "https://[::ffff:0.0.0.0]/v1",
+        "https://10.0.0.1/v1",
+        "https://172.16.0.1/v1",
+        "https://192.168.1.1/v1",
+        "https://100.64.0.1/v1",
+        "https://100.100.100.200/v1",
+        "https://[fd00:ec2::254]/v1",
+        "https://[fc00::1]/v1",
+        "https://metadata.google.internal/v1",
     ] {
         let Err(err) = base_cfg().with_base_url(blocked_url) else {
             panic!("deve rejeitar URL link-local/metadata/indefinida {blocked_url}");
@@ -1268,6 +1277,55 @@ async fn rejects_plaintext_http_for_non_loopback_and_link_local_metadata_urls() 
             .with_base_url(allowed_url)
             .unwrap_or_else(|err| panic!("URL permitida {allowed_url} falhou: {err:?}"));
     }
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn remote_transport_blocks_metadata_dns_via_safe_egress_resolver() {
+    // 1. Falha fechada imediata sem I/O via SafeEgressResolver ao tentar hostname de metadata.
+    let transport =
+        ReqwestHttpTransport::new(Duration::from_secs(5)).expect("transporte deve inicializar");
+    let started = Instant::now();
+    let err = transport
+        .post_json(HttpRequest {
+            url: "https://metadata.google.internal/v1".into(),
+            headers: Vec::new(),
+            body: json!({}),
+        })
+        .await
+        .expect_err("metadata.google.internal deve falhar fechado via SafeEgressResolver");
+    assert!(
+        matches!(err, HttpTransportError::Transport(_)),
+        "esperado HttpTransportError::Transport para metadata.google.internal, obteve {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "bloqueio de metadata via SafeEgressResolver deve ser imediato sem aguardar timeout"
+    );
+
+    // 2. Em modo estrito (allow_loopback = false), SafeEgressResolver bloqueia até servidor
+    //    local ativo em 127.0.0.1 sem realizar nenhuma requisição ao destino (prova determinística
+    //    de que o SafeEgressResolver está acoplado no cliente reqwest).
+    let (local_base, state, handle) = start_local_server().await;
+    let strict_transport = ReqwestHttpTransport::with_loopback_policy(Duration::from_secs(5), false)
+        .expect("transporte estrito deve inicializar");
+    let strict_err = strict_transport
+        .post_json(HttpRequest {
+            url: format!("{local_base}/openai/v1/chat/completions"),
+            headers: Vec::new(),
+            body: json!({}),
+        })
+        .await
+        .expect_err("transporte estrito deve bloquear loopback via SafeEgressResolver");
+    assert!(
+        matches!(strict_err, HttpTransportError::Transport(_)),
+        "esperado HttpTransportError::Transport em modo estrito, obteve {strict_err:?}"
+    );
+    assert!(
+        state.calls.lock().unwrap().is_empty(),
+        "servidor local não deve receber nenhuma chamada quando SafeEgressResolver bloqueia loopback"
+    );
 
     handle.abort();
 }

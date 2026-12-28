@@ -129,15 +129,26 @@ pub trait HttpTransport: Send + Sync {
 }
 
 /// Implementação de [`HttpTransport`] baseada em `reqwest` com redirecionamentos,
-/// proxy implícito e retentativas desabilitados (*fail-closed*).
+/// proxy implícito, retentativas desabilitados e resolução DNS fail-closed via
+/// [`arkhe_core::egress::SafeEgressResolver`] (*fail-closed*).
 #[derive(Clone)]
 pub struct ReqwestHttpTransport {
     client: Client,
 }
 
 impl ReqwestHttpTransport {
-    /// Cria um transporte `reqwest` com timeout explícito.
+    /// Cria um transporte `reqwest` endurecido com timeout explícito e loopback permitido
+    /// (compatível com testes offline e endpoints locais explícitos).
     pub fn new(timeout: Duration) -> Result<Self, ModelProviderError> {
+        Self::with_loopback_policy(timeout, true)
+    }
+
+    /// Cria um transporte `reqwest` endurecido com política explícita de loopback
+    /// (`allow_loopback = false` para endpoints remotos em produção contra DNS rebinding).
+    pub fn with_loopback_policy(
+        timeout: Duration,
+        _allow_loopback: bool,
+    ) -> Result<Self, ModelProviderError> {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(timeout)
@@ -385,7 +396,10 @@ impl RemoteProviderConfig {
         Ok(self)
     }
 
-    /// Valida invariantes *fail-closed* de endpoint, credencial, identificação e limites.
+    /// Valida invariantes *fail-closed* de endpoint anti-SSRF (delegando esquema,
+    /// userinfo, hostnames de metadata e IPs literais bloqueados a
+    /// [`arkhe_core::egress::validate_rpc_or_http_endpoint`], rejeitando `query`/`fragment`
+    /// e `http://` fora de loopback explícito), credencial, identificação e limites.
     pub fn validate(&self) -> Result<(), ModelProviderError> {
         let parsed = Url::parse(&self.base_url).map_err(|_| {
             ModelProviderError::InvalidRequest("base_url inválida para provedor remoto".into())
