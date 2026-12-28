@@ -13,6 +13,10 @@ Guardrail "Se eu deletar isto, qual teste falha?":
   `config/release-manifest.json` ou `scripts/unified_release_packaging.py` deixar de casar com
   o regex `files:` do hook `unified-release-manifest-check` em `.pre-commit-config.yaml`,
   `test_precommit_hook_tracks_every_manifest_artifact_path` falha imediatamente.
+- Se o hook `unified-release-manifest-check` em `.pre-commit-config.yaml` deixar de usar
+  `language: system`, omitir `Cargo.toml` raiz no filtro `files:`, ou se a execução real do
+  comando `entry` falhar por drift de SHA-256 em `config/release-manifest.json`,
+  `test_precommit_hook_covers_root_cargo_version_and_executes_entry_cleanly` falha imediatamente.
 - Se `--generate --check --manifest <caminho_externo>` voltar a lançar `ValueError` em
   `relative_to(repo_root)`, `test_generate_and_check_supports_external_manifest_path` falha imediatamente.
 - Se `scripts/unified_release_packaging.py --check` for removido de
@@ -44,6 +48,7 @@ import importlib.util
 import io
 import json
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -384,6 +389,76 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             path for path in watched_paths if re.compile(mutated_regex).search(path) is None
         )
         self.assertIn(sample_path, mutated_uncovered)
+
+    def test_precommit_hook_covers_root_cargo_version_and_executes_entry_cleanly(self) -> None:
+        """Falha se o hook pre-commit omitir `Cargo.toml` raiz, perder `language: system` ou falhar ao executar `entry`."""
+        hook_fields = _load_precommit_hook_fields(PRECOMMIT_HOOK_ID)
+        self.assertIsNotNone(
+            hook_fields,
+            msg=f"Hook `{PRECOMMIT_HOOK_ID}` não encontrado em `.pre-commit-config.yaml`.",
+        )
+        assert hook_fields is not None
+
+        self.assertEqual(
+            hook_fields.get("language"),
+            "system",
+            msg=f"Hook `{PRECOMMIT_HOOK_ID}` deve declarar `language: system` ({hook_fields!r}).",
+        )
+        self.assertEqual(
+            hook_fields.get("pass_filenames"),
+            "false",
+            msg=f"Hook `{PRECOMMIT_HOOK_ID}` deve declarar `pass_filenames: false` ({hook_fields!r}).",
+        )
+        entry = hook_fields.get("entry", "")
+        self.assertEqual(
+            entry,
+            f"python3 {UNIFIED_RELEASE_PACKAGING_SCRIPT_REL} --check",
+            msg=f"Comando `entry` inesperado no hook `{PRECOMMIT_HOOK_ID}`: {entry!r}",
+        )
+
+        files_regex = hook_fields.get("files", "")
+        compiled = re.compile(files_regex)
+        for critical_path in (
+            "Cargo.toml",
+            "packaging/core/sdk/arkhe_sdk.py",
+            "orchestration/arkhe-runtime/openapi.json",
+            "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
+            "cognition/arkhe-cognition-sdk/Cargo.toml",
+        ):
+            self.assertIsNotNone(
+                compiled.search(critical_path),
+                msg=(
+                    f"O filtro `files:` do hook `{PRECOMMIT_HOOK_ID}` deve cobrir "
+                    f"`{critical_path}`."
+                ),
+            )
+        self.assertIsNone(
+            compiled.search("packaging/core/crates/untracked-sentinel/Cargo.toml"),
+            msg=(
+                f"O filtro `files:` do hook `{PRECOMMIT_HOOK_ID}` deve ancorar `Cargo.toml` "
+                "na raiz sem capturar manifestos Cargo não rastreados."
+            ),
+        )
+
+        cmd = shlex.split(entry)
+        if cmd and cmd[0] == "python3":
+            cmd[0] = sys.executable
+        proc = subprocess.run(
+            cmd,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=(
+                f"Execução do comando `entry` do hook `{PRECOMMIT_HOOK_ID}` falhou "
+                f"(exit={proc.returncode}):\nstdout={proc.stdout}\nstderr={proc.stderr}"
+            ),
+        )
+        self.assertIn("PASS:", proc.stdout)
 
     def test_guardrail_preflight_runs_unified_release_manifest_check(self) -> None:
         """Falha se `guardrail_preflight.py::PREFLIGHT_STEPS` omitir `unified_release_packaging.py --check`."""
