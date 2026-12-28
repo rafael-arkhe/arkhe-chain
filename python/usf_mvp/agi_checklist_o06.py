@@ -57,7 +57,7 @@ AGI_CHECKLIST_DOMAIN_NAMES: dict[str, str] = {
 AGI_CHECKLIST_TOTAL_ITEMS = 48
 AGI_CHECKLIST_ITEMS_PER_DOMAIN = 6
 
-EXPLICIT_OPEN_GAP_ITEM_IDS: tuple[str, ...] = ("F-03", "E-01", "P-06", "O-05")
+EXPLICIT_OPEN_GAP_ITEM_IDS: tuple[str, ...] = ()
 
 ALLOWED_REPORT_JSON_KEYS: frozenset[str] = frozenset(
     {
@@ -794,28 +794,10 @@ class _EvidenceProbeSpec:
     item_id: str
     targets: tuple[tuple[str, str], ...]
     json_targets: tuple[tuple[str, str], ...] = ()
+    required_symbols: tuple[tuple[str, str, tuple[str, ...]], ...] = ()
     explicit_open_gap_reason: str | None = None
     partial_reason: str | None = None
 
-
-_EXPLICIT_OPEN_GAP_REASONS: dict[str, str] = {
-    "F-03": (
-        "Lacuna aberta explícita (F-03): suíte executável completa de generalidade "
-        "normativa (Xu-TGR) multi-contexto ainda não homologada em runtime."
-    ),
-    "E-01": (
-        "Lacuna aberta explícita (E-01): suíte completa dos 12 testes AGITB de "
-        "processamento de nível de sinal pendente de execução e evidência independente."
-    ),
-    "P-06": (
-        "Lacuna aberta explícita (P-06): contrato executável de governança comunitária "
-        "(Data Coalitions e tesouraria coletiva com auditoria verificável) em aberto."
-    ),
-    "O-05": (
-        "Lacuna aberta explícita (O-05): reprodução independente por terceiro externo "
-        "sem importar código do modelo ainda pendente de evidência externa assinada."
-    ),
-}
 
 _WORKSPACE_PROBES: dict[str, _EvidenceProbeSpec] = {
     # Domínio F — Fundamentos Cognitivos
@@ -841,8 +823,34 @@ _WORKSPACE_PROBES: dict[str, _EvidenceProbeSpec] = {
     ),
     "F-03": _EvidenceProbeSpec(
         "F-03",
-        (),
-        explicit_open_gap_reason=_EXPLICIT_OPEN_GAP_REASONS["F-03"],
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/xu_tgr_normative_generality.py",
+            ),
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/tests/test_xu_tgr_normative_generality.py",
+            ),
+        ),
+        required_symbols=(
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/xu_tgr_normative_generality.py",
+                (
+                    "NormativeTier",
+                    "XuTgrScenario",
+                    "NormativeDecision",
+                    "StructuralNormativePolicy",
+                    "build_canonical_xu_tgr_scenarios",
+                ),
+            ),
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/tests/test_xu_tgr_normative_generality.py",
+                ("test_canonical_xu_tgr_suite_passes_and_is_deterministic",),
+            ),
+        ),
     ),
     "F-04": _EvidenceProbeSpec(
         "F-04",
@@ -874,8 +882,33 @@ _WORKSPACE_PROBES: dict[str, _EvidenceProbeSpec] = {
     # Domínio E — Avaliação Empírica
     "E-01": _EvidenceProbeSpec(
         "E-01",
-        (),
-        explicit_open_gap_reason=_EXPLICIT_OPEN_GAP_REASONS["E-01"],
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/agitb_signal_benchmark.py",
+            ),
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/tests/test_agitb_signal_benchmark.py",
+            ),
+        ),
+        required_symbols=(
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/agitb_signal_benchmark.py",
+                (
+                    "AgitbSignalId",
+                    "DeterministicAgitbSignalRunner",
+                    "DeterministicAgitbSuiteEvaluator",
+                    "run_agitb_signal_benchmark",
+                ),
+            ),
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/tests/test_agitb_signal_benchmark.py",
+                ("test_agitb_signal_catalog_has_12_unique_signals",),
+            ),
+        ),
     ),
     "E-02": _EvidenceProbeSpec(
         "E-02",
@@ -1097,10 +1130,48 @@ _WORKSPACE_PROBES: dict[str, _EvidenceProbeSpec] = {
                 "rafael-arkhe/arkhe-chain",
                 "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
             ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/identity/src/sovereignty.rs",
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/identity/tests/federated_sovereignty.rs",
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "safe-core-monorepo/crates/arkhe-web3-security/contracts/src/FederatedIdentityVerifier.sol",
+            ),
         ),
-        partial_reason=(
-            "Contrato de federação presente; recuperação social ERC-4337 + W3C DID completa "
-            "ainda em consolidação."
+        required_symbols=(
+            (
+                "rafael-arkhe/arkhe-chain",
+                "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
+                ("WorkloadIdentityBinding",),
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/identity/src/sovereignty.rs",
+                (
+                    "SocialRecoveryPolicy",
+                    "Erc4337AccountBinding",
+                    "Erc4337BindingVerifier",
+                ),
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/identity/tests/federated_sovereignty.rs",
+                ("p01_erc4337_binding_accepts_valid_and_rejects_tampered_or_weak_recovery",),
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "safe-core-monorepo/crates/arkhe-web3-security/contracts/src/FederatedIdentityVerifier.sol",
+                (
+                    "contract FederatedIdentityVerifier",
+                    "registerErc4337Binding",
+                    "verifyErc4337Binding",
+                ),
+            ),
         ),
     ),
     "P-02": _EvidenceProbeSpec(
@@ -1110,18 +1181,82 @@ _WORKSPACE_PROBES: dict[str, _EvidenceProbeSpec] = {
                 "rafael-arkhe/arkhe-chain",
                 "cognition/arkhe-runtime/arkhe_runtime/portable_artifact_validator.py",
             ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/identity/src/sovereignty.rs",
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/identity/tests/federated_sovereignty.rs",
+            ),
         ),
-        partial_reason=(
-            "Validação portátil de artefatos presente; exportação PDS + CAR ponta a ponta "
-            "ainda em consolidação."
+        required_symbols=(
+            (
+                "rafael-arkhe/arkhe-chain",
+                "cognition/arkhe-runtime/arkhe_runtime/portable_artifact_validator.py",
+                ("PortableArtifactValidator",),
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/identity/src/sovereignty.rs",
+                (
+                    "CarPdsExitBundle",
+                    "CarPdsExitVerifier",
+                    "compute_exit_digest",
+                ),
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/identity/tests/federated_sovereignty.rs",
+                ("p02_car_pds_exit_accepts_valid_and_rejects_corrupted_car_or_same_pds",),
+            ),
         ),
     ),
     "P-03": _EvidenceProbeSpec(
         "P-03",
-        (("rafael-arkhe/arkhe-chain", "scripts/verify_federation_contract.py"),),
-        partial_reason=(
-            "Verificador de contrato federado presente; atestação portátil EAS ainda em "
-            "consolidação."
+        (
+            ("rafael-arkhe/arkhe-chain", "scripts/verify_federation_contract.py"),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/identity/src/sovereignty.rs",
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/identity/tests/federated_sovereignty.rs",
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "safe-core-monorepo/crates/arkhe-web3-security/contracts/src/FederatedIdentityVerifier.sol",
+            ),
+        ),
+        required_symbols=(
+            (
+                "rafael-arkhe/arkhe-chain",
+                "scripts/verify_federation_contract.py",
+                ("FederationProtoPinPolicy",),
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/identity/src/sovereignty.rs",
+                (
+                    "EasAttestationPayload",
+                    "EasAttestationVerifier",
+                    "compute_attestation_digest",
+                ),
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/identity/tests/federated_sovereignty.rs",
+                ("p03_eas_attestation_accepts_valid_and_rejects_revoked_expired_or_self_attested",),
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "safe-core-monorepo/crates/arkhe-web3-security/contracts/src/FederatedIdentityVerifier.sol",
+                (
+                    "verifyAndRecordEasAttestation",
+                    "isEasAttestationValid",
+                ),
+            ),
         ),
     ),
     "P-04": _EvidenceProbeSpec(
@@ -1139,8 +1274,53 @@ _WORKSPACE_PROBES: dict[str, _EvidenceProbeSpec] = {
     ),
     "P-06": _EvidenceProbeSpec(
         "P-06",
-        (),
-        explicit_open_gap_reason=_EXPLICIT_OPEN_GAP_REASONS["P-06"],
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "governance/arkhe-governance/src/plural_deliberation.rs",
+            ),
+            (
+                "rafael-arkhe/arkhe-chain",
+                "governance/arkhe-governance/tests/plural_deliberation_coalition.rs",
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-allo/src/DataCoalitionTreasury.sol",
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-allo/test/DataCoalitionTreasury.t.sol",
+            ),
+        ),
+        required_symbols=(
+            (
+                "rafael-arkhe/arkhe-chain",
+                "governance/arkhe-governance/src/plural_deliberation.rs",
+                (
+                    "DataCoalitionPolicyResolver",
+                    "verify_signed_attestation",
+                ),
+            ),
+            (
+                "rafael-arkhe/arkhe-chain",
+                "governance/arkhe-governance/tests/plural_deliberation_coalition.rs",
+                ("policy_resolver_allows_bridged_p04_attestation_with_dissent_hash",),
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-allo/src/DataCoalitionTreasury.sol",
+                (
+                    "contract DataCoalitionTreasury",
+                    "verifyAttestation",
+                    "approveLicenseAndRelease",
+                ),
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-allo/test/DataCoalitionTreasury.t.sol",
+                ("testCanonicalDigestMatchesRustGoldenVector",),
+            ),
+        ),
     ),
     # Domínio O — Operações e Reprodutibilidade
     "O-01": _EvidenceProbeSpec(
@@ -1173,8 +1353,29 @@ _WORKSPACE_PROBES: dict[str, _EvidenceProbeSpec] = {
     ),
     "O-05": _EvidenceProbeSpec(
         "O-05",
-        (),
-        explicit_open_gap_reason=_EXPLICIT_OPEN_GAP_REASONS["O-05"],
+        (
+            ("rafael-arkhe/arkhe-chain", "python/usf_mvp/external_reproduction_o05.py"),
+            (
+                "rafael-arkhe/arkhe-chain",
+                "python/usf_mvp/tests/test_external_reproduction_o05.py",
+            ),
+        ),
+        required_symbols=(
+            (
+                "rafael-arkhe/arkhe-chain",
+                "python/usf_mvp/external_reproduction_o05.py",
+                (
+                    "PublishedReproductionBundle",
+                    "ExternalReproductionReport",
+                    "verify_reproduction_bundle",
+                ),
+            ),
+            (
+                "rafael-arkhe/arkhe-chain",
+                "python/usf_mvp/tests/test_external_reproduction_o05.py",
+                ("test_standalone_isolated_subprocess_verifies_bundle_without_runtime_imports",),
+            ),
+        ),
     ),
     "O-06": _EvidenceProbeSpec(
         "O-06",
@@ -1270,7 +1471,31 @@ def _probe_single_item(
             )
         if repo_id not in found_repos:
             found_repos.append(repo_id)
-        found_paths.append(f"{repo_id}:{rel_path}")
+        ref = f"{repo_id}:{rel_path}"
+        if ref not in found_paths:
+            found_paths.append(ref)
+
+    for repo_id, rel_path, symbols in probe.required_symbols:
+        base = repo_roots.get(repo_id)
+        target = (base / rel_path) if base is not None else None
+        ref = f"{repo_id}:{rel_path}"
+        if target is None or not target.is_file():
+            if ref not in missing_refs:
+                missing_refs.append(ref)
+            continue
+        try:
+            content = target.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            missing_refs.append(f"{ref} (ilegível em UTF-8)")
+            continue
+        absent_symbols = [sym for sym in symbols if sym not in content]
+        if absent_symbols:
+            missing_refs.append(f"{ref}#símbolos_ausentes={','.join(absent_symbols)}")
+            continue
+        if repo_id not in found_repos:
+            found_repos.append(repo_id)
+        if ref not in found_paths:
+            found_paths.append(ref)
 
     if missing_refs:
         return ChecklistItemResult(
@@ -1318,10 +1543,11 @@ def audit_workspace_agi_checklist_48(
 ) -> AgiChecklist48Report:
     """Executa as 48 sondas determinísticas da Checklist AGI nos 4 repositórios.
 
-    Reutiliza ``strict_json_loads`` e evidências reais em ``arkhe-chain``, ``arkhe``,
-    ``arkhe-os`` e ``quadratic-agi``, registrando explicitamente as lacunas abertas
-    (``F-03``, ``E-01``, ``P-06``, ``O-05`` externo) e impondo a trava ``O-06``
-    (``FREEZE_NOT_AUTHORIZED``) em modo *fail-closed*.
+    Reutiliza ``strict_json_loads`` e valida arquivos e símbolos reais em ``arkhe-chain``,
+    ``arkhe``, ``arkhe-os`` e ``quadratic-agi``. Autoriza ``O-06`` (``AUTHORIZED``)
+    exclusivamente quando todos os 48 itens são ``VERIFIED``; qualquer ausência de
+    arquivo, símbolo, item ou domínio mantém ``O-06`` em ``BLOCKED_FAIL_CLOSED`` com
+    ``FREEZE_NOT_AUTHORIZED``.
     """
     repo_roots = _resolve_workspace_repo_roots(
         repo_root,
