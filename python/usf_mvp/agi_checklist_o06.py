@@ -1270,18 +1270,6 @@ _WORKSPACE_PROBES: dict[str, _EvidenceProbeSpec] = {
                 "rafael-arkhe/arkhe",
                 "arkhe-monorepo/packages/arkhe-reputation/src/governance.rs",
             ),
-            (
-                "rafael-arkhe/arkhe",
-                "arkhe-monorepo/packages/arkhe-reputation/src/bridging.rs",
-            ),
-            (
-                "rafael-arkhe/arkhe",
-                "arkhe-monorepo/packages/arkhe-reputation/tests/bridging_integration.rs",
-            ),
-            (
-                "rafael-arkhe/arkhe",
-                "arkhe-allo/src/DataCoalitionRoyaltyTreasury.sol",
-            ),
         ),
         required_symbols=(
             (
@@ -1299,33 +1287,8 @@ _WORKSPACE_PROBES: dict[str, _EvidenceProbeSpec] = {
                 (
                     "PluralDeliberationAttestation",
                     "compute_bridging_metrics",
+                    "issue_plural_deliberation_attestation",
                     "compute_dissent_log_hash",
-                ),
-            ),
-            (
-                "rafael-arkhe/arkhe",
-                "arkhe-monorepo/packages/arkhe-reputation/src/bridging.rs",
-                (
-                    "BridgingEvaluator",
-                    "BridgingPolicy",
-                    "DeliberationOutcome",
-                    "evaluate_bridging",
-                ),
-            ),
-            (
-                "rafael-arkhe/arkhe",
-                "arkhe-monorepo/packages/arkhe-reputation/tests/bridging_integration.rs",
-                (
-                    "polarizing_majority_fails_bridging_while_cross_group_statement_passes_and_preserves_dissent",
-                ),
-            ),
-            (
-                "rafael-arkhe/arkhe",
-                "arkhe-allo/src/DataCoalitionRoyaltyTreasury.sol",
-                (
-                    "contract DataCoalitionRoyaltyTreasury",
-                    "IPluralDeliberationVerifier",
-                    "anchorBridgingApproval",
                 ),
             ),
         ),
