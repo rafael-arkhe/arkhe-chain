@@ -12,7 +12,14 @@ use arkhe_kernel::kill_switch_model::{
 use arkhe_safety_core::{
     FsoeCommand, FsoePlcBridge, SafetyLayer, SbcBrakeState, DOF_COUNT, WATCHDOG_DE_ENERGIZED_MS,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn deserialize_fail_closed_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(f64::INFINITY))
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JointMotionState {
@@ -53,7 +60,9 @@ pub struct ActiveStopTelemetry {
     pub transition_latency_us: u64,
     pub transition_latency_ms: f64,
     pub within_500ms_budget: bool,
+    #[serde(deserialize_with = "deserialize_fail_closed_f64")]
     pub peak_stabilizing_torque_nm: f64,
+    #[serde(deserialize_with = "deserialize_fail_closed_f64")]
     pub final_max_velocity_rad_s: f64,
     pub control_steps: u64,
     pub state_sequence: Vec<EStopState>,
@@ -65,6 +74,14 @@ pub struct ActiveStopTelemetry {
     pub fsoe_frames_processed: u64,
     #[serde(default)]
     pub watchdog_2s_triggered: bool,
+    #[serde(default)]
+    pub fsoe_frames_rejected: u64,
+    #[serde(default)]
+    pub last_frame_rejection: Option<String>,
+    #[serde(default)]
+    pub quick_stop_command_error: Option<String>,
+    #[serde(default)]
+    pub sto_command_error: Option<String>,
 }
 
 pub struct ActiveStopController {
@@ -233,6 +250,10 @@ impl ActiveStopController {
             monitored_joints: DOF_COUNT,
             fsoe_frames_processed,
             watchdog_2s_triggered,
+            fsoe_frames_rejected: 0,
+            last_frame_rejection: None,
+            quick_stop_command_error: None,
+            sto_command_error: None,
         };
         (state, telemetry)
     }

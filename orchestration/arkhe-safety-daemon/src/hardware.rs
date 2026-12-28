@@ -63,6 +63,11 @@ pub trait HardwareEStopDriver: Send + Sync {
     fn fsoe_bridge(&self) -> Option<Arc<dyn FsoePlcBridge + Send + Sync>> {
         None
     }
+
+    /// Acesso opcional ao `SafetyLayer` configurado no driver para autenticação de quadros FSoE.
+    fn safety_layer(&self) -> Option<&SafetyLayer> {
+        None
+    }
 }
 
 /// Production adapter wiring `SafetyPlaneEngine` to `EtherCatPreemptionDriver`
@@ -261,6 +266,10 @@ impl HardwareEStopDriver for EtherCatHardwareEStopAdapter {
     fn fsoe_bridge(&self) -> Option<Arc<dyn FsoePlcBridge + Send + Sync>> {
         Some(Arc::clone(&self.fsoe_bridge))
     }
+
+    fn safety_layer(&self) -> Option<&SafetyLayer> {
+        Some(&self.safety_layer)
+    }
 }
 
 /// Non-blocking adapter bridging `arkhe_gate::HardwareStopSink` (e.g. `FileHardwareStopSink`
@@ -325,6 +334,14 @@ impl HardwareEStopDriver for CompositeHardwareEStopDriver {
 
     fn clear_latches(&self) -> Result<(), String> {
         self.primary.clear_latches()
+    }
+
+    fn fsoe_bridge(&self) -> Option<Arc<dyn FsoePlcBridge + Send + Sync>> {
+        self.primary.fsoe_bridge()
+    }
+
+    fn safety_layer(&self) -> Option<&SafetyLayer> {
+        self.primary.safety_layer()
     }
 }
 
