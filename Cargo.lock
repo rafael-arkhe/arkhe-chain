@@ -6174,6 +6174,7 @@ name = "hyperspace-node-service"
 version = "0.1.0"
 dependencies = [
  "arkhe-afir",
+ "arkhe-consensus-core",
  "arkhe-crypto",
  "arkhe-health",
  "arkhe-hyperspace-sdk",
