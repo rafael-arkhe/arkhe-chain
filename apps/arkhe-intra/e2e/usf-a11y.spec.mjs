@@ -154,4 +154,83 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await page.keyboard.press('Escape');
     await expect(confirmDialog).toHaveCount(0);
   });
+
+  test('UsfSubTabs: navegação por teclado (ArrowRight/ArrowLeft/Home/End), roving tabIndex, aria-controls/tabpanel e WCAG 2.2 AA', async ({ page }) => {
+    await loginAs(page, 'owner', '/usf?view=policy');
+
+    const tablist = page.getByRole('tablist', { name: /Abas do Policy & Mount Manager/i });
+    await expect(tablist).toBeVisible();
+
+    const tabs = tablist.getByRole('tab');
+    await expect(tabs).toHaveCount(4);
+
+    // Estado inicial: aba 0 ativa com tabIndex=0, demais com tabIndex=-1
+    const firstTab = tabs.nth(0);
+    const secondTab = tabs.nth(1);
+    const lastTab = tabs.nth(3);
+
+    await expect(firstTab).toHaveAttribute('aria-selected', 'true');
+    await expect(firstTab).toHaveAttribute('tabindex', '0');
+    await expect(secondTab).toHaveAttribute('aria-selected', 'false');
+    await expect(secondTab).toHaveAttribute('tabindex', '-1');
+    await expect(lastTab).toHaveAttribute('tabindex', '-1');
+
+    const firstControls = await firstTab.getAttribute('aria-controls');
+    const firstId = await firstTab.getAttribute('id');
+    expect(firstControls).toBeTruthy();
+    expect(firstId).toBeTruthy();
+
+    const firstPanel = page.locator(`#${firstControls}`);
+    await expect(firstPanel).toHaveAttribute('role', 'tabpanel');
+    await expect(firstPanel).toHaveAttribute('aria-labelledby', firstId);
+
+    // ArrowRight move foco e ativa aba 1
+    await firstTab.focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(secondTab).toBeFocused();
+    await expect(secondTab).toHaveAttribute('aria-selected', 'true');
+    await expect(secondTab).toHaveAttribute('tabindex', '0');
+    await expect(firstTab).toHaveAttribute('tabindex', '-1');
+
+    const secondControls = await secondTab.getAttribute('aria-controls');
+    const secondId = await secondTab.getAttribute('id');
+    expect(secondControls).toBeTruthy();
+    expect(secondId).toBeTruthy();
+    await expect(page.locator(`#${secondControls}`)).toHaveAttribute('role', 'tabpanel');
+    await expect(page.locator(`#${secondControls}`)).toHaveAttribute('aria-labelledby', secondId);
+
+    if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
+      await page.screenshot({ path: '/tmp/usf-subtabs-focus.png', fullPage: false });
+    }
+
+    // End salta para última aba (index 3)
+    await page.keyboard.press('End');
+    await expect(lastTab).toBeFocused();
+    await expect(lastTab).toHaveAttribute('aria-selected', 'true');
+    await expect(lastTab).toHaveAttribute('tabindex', '0');
+
+    // ArrowLeft volta para aba 2
+    await page.keyboard.press('ArrowLeft');
+    await expect(tabs.nth(2)).toBeFocused();
+    await expect(tabs.nth(2)).toHaveAttribute('aria-selected', 'true');
+
+    // Home retorna para primeira aba (index 0)
+    await page.keyboard.press('Home');
+    await expect(firstTab).toBeFocused();
+    await expect(firstTab).toHaveAttribute('aria-selected', 'true');
+    await expect(firstTab).toHaveAttribute('tabindex', '0');
+
+    await assertNoWcag22AaViolations(page, '/usf?view=policy (UsfSubTabs teclado + tabpanel)');
+
+    // Verifica também outra visão migrada (/usf?view=conformance) com axe-core
+    await page.goto('/usf?view=conformance');
+    const confTablist = page.getByRole('tablist', { name: /Abas do Executor de Conformidade/i });
+    const confTabs = confTablist.getByRole('tab');
+    await expect(confTabs).toHaveCount(3);
+    await confTabs.nth(0).focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(confTabs.nth(1)).toBeFocused();
+    await expect(confTabs.nth(1)).toHaveAttribute('aria-selected', 'true');
+    await assertNoWcag22AaViolations(page, '/usf?view=conformance (UsfSubTabs teclado + tabpanel)');
+  });
 });

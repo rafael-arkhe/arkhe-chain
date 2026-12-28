@@ -6462,4 +6462,66 @@ test('USF P7 telemetria viva UsfAcMatrixTelemetryV1: RFC 8785 JCS, TTL fail-clos
   }
 });
 
+test('USF P7 UsfSubTabs: roving tabIndex, teclado WAI-ARIA, aria-controls, role="tabpanel", substituição das 6 barras manuais e :focus-visible', () => {
+  const subTabsPath = join(root, 'components/usf-sub-tabs.tsx');
+  assert.equal(existsSync(subTabsPath), true, 'components/usf-sub-tabs.tsx deve existir');
+  const subTabsSrc = readFileSync(subTabsPath, 'utf8');
+
+  // Contrato público e atributos WAI-ARIA obrigatórios em UsfSubTabs
+  for (const requiredToken of [
+    'export interface UsfSubTabsProps',
+    'export function UsfSubTabs',
+    'role="tablist"',
+    'role="tab"',
+    'aria-selected=',
+    'aria-controls=',
+    'role="tabpanel"',
+    'aria-labelledby=',
+    'resolveNextUsfTabIndex',
+    'onKeyDown',
+    '.focus()',
+  ]) {
+    assert.ok(
+      subTabsSrc.includes(requiredToken),
+      `components/usf-sub-tabs.tsx deve conter "${requiredToken}"`,
+    );
+  }
+  assert.match(
+    subTabsSrc,
+    /tabIndex=\{\s*[a-zA-Z0-9_.]+\s*(?:===\s*[a-zA-Z0-9_.]+\s*)?\?\s*0\s*:\s*-1\s*\}/,
+    'components/usf-sub-tabs.tsx deve aplicar roving tabIndex dinâmico (0 na aba ativa, -1 nas demais)',
+  );
+
+  // Substituição das 6 barras manuais em app/usf/page.tsx (mantendo apenas a barra principal das 9 visões)
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.ok(
+    usfPageSrc.includes("from '@/components/usf-sub-tabs'"),
+    'app/usf/page.tsx deve importar UsfSubTabs de @/components/usf-sub-tabs',
+  );
+  assert.equal(
+    (usfPageSrc.match(/<UsfSubTabs\b/g) || []).length,
+    6,
+    'app/usf/page.tsx deve renderizar exatamente 6 instâncias de <UsfSubTabs>',
+  );
+  assert.equal(
+    (usfPageSrc.match(/role="tablist"/g) || []).length,
+    1,
+    'app/usf/page.tsx deve manter apenas 1 role="tablist" (barra principal das 9 visões) após remover as 6 barras manuais',
+  );
+
+  // Foco visível WCAG 2.2 SC 2.4.7 em .usf-tab e .usf-dag-node
+  const devCss = readFileSync(join(root, 'app/development.css'), 'utf8');
+  assert.match(
+    devCss,
+    /\.usf-tab:focus-visible[^{]*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\)/,
+    'app/development.css deve definir :focus-visible com outline 3px var(--arkhe-focus-ring) em .usf-tab',
+  );
+  assert.match(
+    devCss,
+    /\.usf-dag-node:focus-visible[^{]*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\)/,
+    'app/development.css deve definir :focus-visible com outline 3px var(--arkhe-focus-ring) em .usf-dag-node',
+  );
+});
+
+
 
