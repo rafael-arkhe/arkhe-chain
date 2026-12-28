@@ -47,11 +47,15 @@ def load_strict_json_file(path: str) -> Any:
     """Lê e decodifica arquivo JSON sob disciplina F0.1 (`contracts.loads_strict_json`).
 
     Garante abertura com `with open(...)` (sem vazamento de descritores) e
-    rejeição fail-closed (`SchemaValidationError`) para chaves duplicadas,
-    colisões pós-NFC, `NaN`/`Infinity`/overflow IEEE-754 e surrogates UTF-8.
+    rejeição fail-closed (`SchemaValidationError`) para UTF-8 inválido, chaves
+    duplicadas, colisões pós-NFC, `NaN`/`Infinity`/overflow IEEE-754 e
+    surrogates UTF-8.
     """
-    with open(path, encoding="utf-8") as fh:
-        raw = fh.read()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read()
+    except UnicodeDecodeError as exc:
+        raise C.SchemaValidationError(f"UTF-8 inválido em {os.path.basename(path)}: {exc}") from exc
     try:
         return C.loads_strict_json(raw)
     except C.SchemaValidationError as exc:
@@ -65,16 +69,19 @@ def load_strict_jsonl_file(path: str) -> list[Any]:
     linhas não vazias contra `contracts.loads_strict_json`.
     """
     records: list[Any] = []
-    with open(path, encoding="utf-8") as fh:
-        for line_no, raw in enumerate(fh, start=1):
-            if not raw.strip():
-                continue
-            try:
-                records.append(C.loads_strict_json(raw))
-            except C.SchemaValidationError as exc:
-                raise C.SchemaValidationError(
-                    f"JSON inválido em {os.path.basename(path)}:{line_no}: {exc}"
-                ) from exc
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line_no, raw in enumerate(fh, start=1):
+                if not raw.strip():
+                    continue
+                try:
+                    records.append(C.loads_strict_json(raw))
+                except C.SchemaValidationError as exc:
+                    raise C.SchemaValidationError(
+                        f"JSON inválido em {os.path.basename(path)}:{line_no}: {exc}"
+                    ) from exc
+    except UnicodeDecodeError as exc:
+        raise C.SchemaValidationError(f"UTF-8 inválido em {os.path.basename(path)}: {exc}") from exc
     return records
 
 

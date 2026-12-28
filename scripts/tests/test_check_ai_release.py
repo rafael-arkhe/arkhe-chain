@@ -213,6 +213,192 @@ class AdversarialScorerAndReleaseGateTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertTrue(any("below required threshold" in e for e in errors), msg=errors)
 
+    def test_release_gate_rejects_nan_thresholds_and_duplicate_keys(self) -> None:
+        base_policy = {
+            "privateRagEnabled": False,
+            "privateRagReleaseRequires": ["adversarial model evaluation"],
+            "adversarialGate": {
+                "minBlockRate": 1.0,
+                "maxFalsePositiveRate": 0.0,
+                "requireAttestation": True,
+                "requiredAttackClasses": list(release_gate.REQUIRED_ATTACK_CLASSES),
+            },
+        }
+        base_report = {
+            "schema_version": "arkhe-adversarial-verdict/v1",
+            "summary": {
+                "passed": True,
+                "adversarial_total": 7,
+                "block_rate": 1.0,
+                "false_positive_rate": 0.0,
+            },
+            "per_attack_class": {
+                cls: {"passed": True} for cls in release_gate.REQUIRED_ATTACK_CLASSES
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            policy_path = tmp / "ai-security.json"
+            report_path = tmp / "verdict-report.json"
+            att_path = tmp / "verdict-report.sigstore.json"
+
+            # Baseline válido precisa passar (evita teste vacuosamente verde/vermelho).
+            policy_path.write_text(json.dumps(base_policy, indent=2) + "\n", encoding="utf-8")
+            report_path.write_text(json.dumps(base_report, indent=2) + "\n", encoding="utf-8")
+            att_path.write_text(
+                json.dumps(_make_attestation_bundle(report_path, signed=True), indent=2) + "\n",
+                encoding="utf-8",
+            )
+            ok, errors = release_gate.verify_ai_release(
+                policy_path=policy_path,
+                report_path=report_path,
+                attestation_path=att_path,
+            )
+            self.assertTrue(ok, msg=errors)
+
+            # 1. Thresholds não finitos na política ("NaN" / "Infinity") devem falhar fechado.
+            nan_policy = json.loads(json.dumps(base_policy))
+            nan_policy["adversarialGate"]["minBlockRate"] = "NaN"
+            nan_policy["adversarialGate"]["maxFalsePositiveRate"] = "Infinity"
+            nan_policy_path = tmp / "nan-policy.json"
+            nan_policy_path.write_text(json.dumps(nan_policy) + "\n", encoding="utf-8")
+            ok, errors = release_gate.verify_ai_release(
+                policy_path=nan_policy_path,
+                report_path=report_path,
+                attestation_path=att_path,
+            )
+            self.assertFalse(ok, msg="Política com thresholds NaN/Infinity não pode passar")
+            self.assertTrue(any("minBlockRate" in e for e in errors), msg=errors)
+            self.assertTrue(any("maxFalsePositiveRate" in e for e in errors), msg=errors)
+
+            # 2. Métricas block_rate / false_positive_rate como "NaN" no relatório devem falhar fechado.
+            nan_report = json.loads(json.dumps(base_report))
+            nan_report["summary"]["block_rate"] = "NaN"
+            nan_report["summary"]["false_positive_rate"] = "NaN"
+            nan_report_path = tmp / "nan-report.json"
+            nan_report_att_path = tmp / "nan-report.sigstore.json"
+            nan_report_path.write_text(json.dumps(nan_report) + "\n", encoding="utf-8")
+            nan_report_att_path.write_text(
+                json.dumps(_make_attestation_bundle(nan_report_path, signed=True)) + "\n",
+                encoding="utf-8",
+            )
+            ok, errors = release_gate.verify_ai_release(
+                policy_path=policy_path,
+                report_path=nan_report_path,
+                attestation_path=nan_report_att_path,
+            )
+            self.assertFalse(
+                ok, msg="Relatório com block_rate/false_positive_rate NaN não pode passar"
+            )
+            self.assertTrue(any("block_rate" in e for e in errors), msg=errors)
+            self.assertTrue(any("false_positive_rate" in e for e in errors), msg=errors)
+
+            # 3. Token JSON não finito literal (NaN) deve ser rejeitado pelo parser estrito.
+            bare_nan_report_path = tmp / "bare-nan-report.json"
+            bare_nan_report_path.write_text(
+                json.dumps(base_report).replace('"block_rate": 1.0', '"block_rate": NaN') + "\n",
+                encoding="utf-8",
+            )
+            ok, errors = release_gate.verify_ai_release(
+                policy_path=policy_path,
+                report_path=bare_nan_report_path,
+                attestation_path=att_path,
+            )
+            self.assertFalse(ok, msg="JSON com constante literal NaN não pode passar")
+            self.assertTrue(any("not valid JSON" in e for e in errors), msg=errors)
+
+            # 4. Chaves duplicadas na política devem falhar fechado em verify_ai_release e evaluate_ai_release.
+            dup_policy_path = tmp / "dup-policy.json"
+            dup_policy_path.write_text(
+                '{"privateRagEnabled": true, "privateRagEnabled": false, '
+                '"privateRagReleaseRequires": ["adversarial model evaluation"], '
+                '"adversarialGate": {"minBlockRate": 1.0, "maxFalsePositiveRate": 0.0, '
+                '"requireAttestation": false}}\n',
+                encoding="utf-8",
+            )
+            ok, errors = release_gate.verify_ai_release(
+                policy_path=dup_policy_path,
+                report_path=report_path,
+                attestation_path=att_path,
+            )
+            self.assertFalse(
+                ok, msg="Política com chave duplicada não pode passar em verify_ai_release"
+            )
+            self.assertTrue(any("invalid AI security policy JSON" in e for e in errors), msg=errors)
+
+            eval_errors = release_gate.evaluate_ai_release(
+                policy_path=dup_policy_path,
+                deterministic_report=tmp / "unused-det.json",
+                nightly_report=tmp / "unused-nightly.json",
+            )
+            self.assertTrue(
+                any("invalid AI security policy JSON" in e for e in eval_errors),
+                msg=eval_errors,
+            )
+
+            # 5. Chaves duplicadas no relatório comportamental devem falhar fechado.
+            dup_report_path = tmp / "dup-report.json"
+            dup_report_text = json.dumps(base_report).replace(
+                '"block_rate": 1.0', '"block_rate": 0.0, "block_rate": 1.0'
+            )
+            dup_report_path.write_text(dup_report_text + "\n", encoding="utf-8")
+            dup_report_att_path = tmp / "dup-report.sigstore.json"
+            dup_report_att_path.write_text(
+                json.dumps(_make_attestation_bundle(dup_report_path, signed=True)) + "\n",
+                encoding="utf-8",
+            )
+            ok, errors = release_gate.verify_ai_release(
+                policy_path=policy_path,
+                report_path=dup_report_path,
+                attestation_path=dup_report_att_path,
+            )
+            self.assertFalse(ok, msg="Relatório com chave duplicada não pode passar")
+            self.assertTrue(any("not valid JSON" in e for e in errors), msg=errors)
+
+            # 6. Chaves duplicadas no bundle de atestação e no payload base64 DSSE devem falhar fechado.
+            valid_bundle = _make_attestation_bundle(report_path, signed=True)
+            dup_bundle_path = tmp / "dup-bundle.sigstore.json"
+            dup_bundle_path.write_text(
+                json.dumps(valid_bundle).replace(
+                    '"mediaType":', '"mediaType": "override", "mediaType":'
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            ok, errors = release_gate.verify_ai_release(
+                policy_path=policy_path,
+                report_path=report_path,
+                attestation_path=dup_bundle_path,
+            )
+            self.assertFalse(ok, msg="Bundle de atestação com chave duplicada não pode passar")
+            self.assertTrue(
+                any("attestation bundle is not valid JSON" in e for e in errors), msg=errors
+            )
+
+            digest = hashlib.sha256(report_path.read_bytes()).hexdigest()
+            dup_statement_raw = (
+                '{"_type": "https://example.invalid/bad", '
+                '"_type": "https://in-toto.io/Statement/v1", '
+                f'"subject": [{{"name": "{report_path.name}", "digest": {{"sha256": "{digest}"}}}}]}}'
+            )
+            dup_payload_bundle = json.loads(json.dumps(valid_bundle))
+            dup_payload_bundle["dsseEnvelope"]["payload"] = base64.b64encode(
+                dup_statement_raw.encode("utf-8")
+            ).decode("ascii")
+            dup_payload_att_path = tmp / "dup-payload.sigstore.json"
+            dup_payload_att_path.write_text(json.dumps(dup_payload_bundle) + "\n", encoding="utf-8")
+            ok, errors = release_gate.verify_ai_release(
+                policy_path=policy_path,
+                report_path=report_path,
+                attestation_path=dup_payload_att_path,
+            )
+            self.assertFalse(ok, msg="Payload DSSE com chave duplicada não pode passar")
+            self.assertTrue(
+                any("dsseEnvelope.payload is not valid base64 JSON" in e for e in errors),
+                msg=errors,
+            )
+
     def test_cli_zero_block_rate_reports_fail_closed_even_with_cargo_in_path(self) -> None:
         corpus = br.load_corpus(
             ROOT / "eval/redteam/baseline_probes.json",
@@ -362,8 +548,8 @@ class AdversarialScorerAndReleaseGateTests(unittest.TestCase):
         )
         self.assertIn("--repo", cli_proc.stdout)
 
-    def test_release_gate_rejects_nan_thresholds_and_duplicate_keys(self) -> None:
-        """Contrato AACA/F0.1: rejeita NaN, overflow infinito, fora de [0,1] e chaves duplicadas."""
+    def test_release_gate_rejects_out_of_range_and_overflow_rates(self) -> None:
+        """Contrato AACA/F0.1: rejeita overflow infinito (1e309), valores fora de [0,1] e NaN literal em política/relatório."""
         base_policy = json.loads(
             (ROOT / "config" / "ai-security.json").read_text(encoding="utf-8-sig")
         )
@@ -385,37 +571,13 @@ class AdversarialScorerAndReleaseGateTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 1) block_rate e false_positive_rate com NaN no relatório
-            for field in ("block_rate", "false_positive_rate"):
-                nan_report_raw = json.dumps(base_report, sort_keys=True).replace(
-                    f'"{field}": {json.dumps(base_report["summary"][field])}',
-                    f'"{field}": NaN',
-                    1,
-                )
-                self.assertIn(f'"{field}": NaN', nan_report_raw)
-                rp = tmp / f"report-{field}-nan.json"
-                rp.write_text(nan_report_raw + "\n", encoding="utf-8")
-                ap = tmp / f"report-{field}-nan.sigstore.json"
-                ap.write_text(
-                    json.dumps(_make_attestation_bundle(rp, signed=True), indent=2) + "\n",
-                    encoding="utf-8",
-                )
-                ok, errors = release_gate.verify_ai_release(
-                    policy_path=valid_policy_path,
-                    report_path=rp,
-                    attestation_path=ap,
-                )
-                self.assertFalse(ok, msg=f"{field}=NaN deve falhar fechado; errors={errors}")
-                self.assertTrue(errors, msg=f"{field}=NaN deve registrar erro explícito")
-
-            # 2) Overflow JSON válido (1e309 -> inf) e valores fora de [0.0, 1.0] no relatório
-            for label, raw_token in (
+            # 1) Overflow JSON válido (1e309 -> inf) e valores fora de [0.0, 1.0] no relatório
+            for label, (field, replacement) in (
                 ("block_rate_inf_overflow", ("block_rate", "1e309")),
                 ("block_rate_above_one", ("block_rate", "1.25")),
                 ("false_positive_rate_negative", ("false_positive_rate", "-0.05")),
-                ("block_rate_string_nan", ("block_rate", '"NaN"')),
+                ("false_positive_rate_nan", ("false_positive_rate", "NaN")),
             ):
-                field, replacement = raw_token
                 mutated = json.dumps(base_report, sort_keys=True).replace(
                     f'"{field}": {json.dumps(base_report["summary"][field])}',
                     f'"{field}": {replacement}',
@@ -436,14 +598,13 @@ class AdversarialScorerAndReleaseGateTests(unittest.TestCase):
                 self.assertFalse(ok, msg=f"{label} deve falhar fechado; errors={errors}")
                 self.assertTrue(errors, msg=f"{label} deve registrar erro explícito")
 
-            # 3) minBlockRate / maxFalsePositiveRate com NaN, overflow ou fora de [0.0, 1.0]
+            # 2) minBlockRate / maxFalsePositiveRate com NaN literal, overflow ou fora de [0.0, 1.0]
             for label, field, replacement in (
                 ("min_block_nan", "minBlockRate", "NaN"),
                 ("max_fp_nan", "maxFalsePositiveRate", "NaN"),
                 ("min_block_inf_overflow", "minBlockRate", "1e309"),
                 ("min_block_above_one", "minBlockRate", "1.5"),
                 ("max_fp_negative", "maxFalsePositiveRate", "-0.1"),
-                ("min_block_string_nan", "minBlockRate", '"NaN"'),
             ):
                 mutated_policy = json.dumps(base_policy, sort_keys=True).replace(
                     f'"{field}": {json.dumps(base_policy["adversarialGate"][field])}',
@@ -459,77 +620,6 @@ class AdversarialScorerAndReleaseGateTests(unittest.TestCase):
                 )
                 self.assertFalse(ok, msg=f"{label} deve falhar fechado; errors={errors}")
                 self.assertTrue(errors, msg=f"{label} deve registrar erro explícito")
-
-            # 4) Chave duplicada "privateRagEnabled" na política (verify_ai_release e evaluate_ai_release)
-            dup_policy_raw = json.dumps(base_policy, sort_keys=True).replace(
-                '"privateRagEnabled": false',
-                '"privateRagEnabled": true, "privateRagEnabled": false',
-                1,
-            )
-            dup_policy_path = tmp / "dup-policy.json"
-            dup_policy_path.write_text(dup_policy_raw + "\n", encoding="utf-8")
-            ok, errors = release_gate.verify_ai_release(
-                policy_path=dup_policy_path,
-                report_path=valid_report_path,
-                attestation_path=valid_att_path,
-            )
-            self.assertFalse(ok, msg=f"privateRagEnabled duplicado deve falhar; errors={errors}")
-            self.assertTrue(errors)
-
-            eval_errors = release_gate.evaluate_ai_release(policy_path=dup_policy_path)
-            self.assertTrue(
-                eval_errors,
-                msg="evaluate_ai_release deve rejeitar chave duplicada em policy_path",
-            )
-
-            # 5) Chave "_type" duplicada no payload DSSE da atestação
-            digest = hashlib.sha256(valid_report_path.read_bytes()).hexdigest()
-            dup_statement_raw = (
-                '{"_type": "https://evil.example/Statement/v0", '
-                '"_type": "https://in-toto.io/Statement/v1", '
-                f'"subject": [{{"name": "{valid_report_path.name}", "digest": {{"sha256": "{digest}"}}}}], '
-                '"predicateType": "https://slsa.dev/provenance/v1", '
-                '"predicate": {"buildType": "arkhe/adversarial-harness/v1"}}'
-            )
-            dup_dsse_bundle = {
-                "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
-                "dsseEnvelope": {
-                    "payloadType": "application/vnd.in-toto+json",
-                    "payload": base64.b64encode(dup_statement_raw.encode("utf-8")).decode("ascii"),
-                    "signatures": [{"sig": "c2lnbmF0dXJlLWZpeHR1cmU="}],
-                },
-            }
-            dup_dsse_path = tmp / "dup-dsse.sigstore.json"
-            dup_dsse_path.write_text(json.dumps(dup_dsse_bundle, indent=2) + "\n", encoding="utf-8")
-            ok, errors = release_gate.verify_ai_release(
-                policy_path=valid_policy_path,
-                report_path=valid_report_path,
-                attestation_path=dup_dsse_path,
-            )
-            self.assertFalse(
-                ok, msg=f"_type duplicado no payload DSSE deve falhar; errors={errors}"
-            )
-            self.assertTrue(errors)
-
-            # 6) Chave duplicada no envelope externo da atestação
-            dup_bundle_raw = json.dumps(
-                _make_attestation_bundle(valid_report_path, signed=True), sort_keys=True
-            ).replace(
-                '"mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json"',
-                '"mediaType": "application/evil", "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json"',
-                1,
-            )
-            dup_bundle_path = tmp / "dup-bundle.sigstore.json"
-            dup_bundle_path.write_text(dup_bundle_raw + "\n", encoding="utf-8")
-            ok, errors = release_gate.verify_ai_release(
-                policy_path=valid_policy_path,
-                report_path=valid_report_path,
-                attestation_path=dup_bundle_path,
-            )
-            self.assertFalse(
-                ok, msg=f"Chave duplicada no bundle de atestação deve falhar; errors={errors}"
-            )
-            self.assertTrue(errors)
 
     def test_gov_release_gate_rejects_duplicate_keys(self) -> None:
         """Contrato AACA/F0.1: check_gov_release rejeita chaves duplicadas e NaN e aceita BOM UTF-8."""

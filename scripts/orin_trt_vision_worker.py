@@ -14,6 +14,8 @@ com código de erro explícito.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import math
 import mmap
 import os
@@ -46,6 +48,11 @@ IPC_RESP_HEADER_STRUCT = struct.Struct("<4sIIIQ")  # 24 bytes
 IPC_OBSTACLE_STRUCT = struct.Struct("<Ifffff")  # 24 bytes
 MAX_OBSTACLES = 16
 
+# Contrato fail-closed de nome SHM plano (sem `/`, `\` ou `..`) e digest SHA-256.
+SHM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+ENGINE_HASH_CHUNK_BYTES = 64 * 1024
+
 
 def validate_shm_name(shm_name: str) -> str:
     """Valida e normaliza o nome de segmento POSIX SHM sob invariantes fail-closed.
@@ -55,22 +62,71 @@ def validate_shm_name(shm_name: str) -> str:
       rejeita barras duplicadas (`//`), separadores internos (`/` ou `\\`), bytes NUL,
       segmentos especiais (`.` ou `..`), sequências de travessia (`..`), string vazia
       ou comprimento superior a `SHM_NAME_MAX_LEN`.
-    - Restringe os caracteres restantes ao conjunto seguro `[A-Za-z0-9._-]`.
+    - Restringe os caracteres restantes ao conjunto seguro de `SHM_NAME_RE`.
 
     Retorna o nome base sem a barra inicial ou levanta `ValueError` em modo fail-closed.
     """
     if not isinstance(shm_name, str) or not shm_name:
-        raise ValueError("Nome de segmento shm inválido: esperado string não vazia")
+        raise ValueError("FAIL_CLOSED: nome de segmento shm vazio ou inválido")
+    if "\x00" in shm_name:
+        raise ValueError("FAIL_CLOSED: nome de segmento shm contém byte NUL")
     trimmed = shm_name[1:] if shm_name.startswith("/") else shm_name
     if not trimmed or len(trimmed) > SHM_NAME_MAX_LEN:
         raise ValueError(
-            f"Nome de segmento shm fora dos limites (1..={SHM_NAME_MAX_LEN}): {shm_name!r}"
+            f"FAIL_CLOSED: nome de segmento shm fora dos limites (1..={SHM_NAME_MAX_LEN}): {shm_name!r}"
         )
-    if trimmed in {".", ".."} or ".." in trimmed:
-        raise ValueError(f"Tentativa de travessia de caminho no nome shm: {shm_name!r}")
-    if SHM_NAME_PATTERN.fullmatch(trimmed) is None:
-        raise ValueError(f"Nome de segmento shm contém caracteres inválidos: {shm_name!r}")
+    if (
+        trimmed in {".", ".."}
+        or ".." in trimmed
+        or "/" in trimmed
+        or "\\" in trimmed
+        or SHM_NAME_RE.fullmatch(trimmed) is None
+    ):
+        raise ValueError(f"FAIL_CLOSED: nome de segmento shm inválido: {shm_name!r}")
     return trimmed
+
+
+def verify_engine_sha256(engine_path: Path, expected_sha256: str) -> str:
+    """Verifica o digest SHA-256 do arquivo `.engine` em blocos de 64 KiB (O(B) tempo, O(1) espaço).
+
+    Pré-requisitos de contrato:
+    - `expected_sha256` deve conter 64 dígitos hexadecimais não nulos;
+    - `engine_path` deve ser arquivo regular (sem symlink via `O_NOFOLLOW`) e casar em tempo constante.
+    """
+    if not isinstance(expected_sha256, str):
+        raise ValueError("FAIL_CLOSED: expected_engine_sha256 deve ser string hexadecimal")
+    normalized = expected_sha256.strip().lower()
+    if normalized.startswith("0x"):
+        normalized = normalized[2:]
+    if not SHA256_HEX_RE.fullmatch(normalized) or normalized == "0" * 64:
+        raise ValueError(
+            "FAIL_CLOSED: expected_engine_sha256 inválido "
+            f"(esperados 64 hex não nulos): {expected_sha256!r}"
+        )
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(engine_path), open_flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"FAIL_CLOSED: artefato TensorRT não é arquivo regular: {engine_path}")
+    except Exception:
+        os.close(fd)
+        raise
+
+    hasher = hashlib.sha256()
+    with os.fdopen(fd, "rb", buffering=0) as fp:
+        while True:
+            chunk = fp.read(ENGINE_HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    actual = hasher.hexdigest()
+    if not hmac.compare_digest(actual, normalized):
+        raise ValueError(
+            f"FAIL_CLOSED: divergência de SHA-256 no engine TensorRT '{engine_path}': "
+            f"esperado {normalized}, obtido {actual}"
+        )
+    return actual
 
 
 def validate_shm_slot_bounds(
@@ -181,14 +237,23 @@ def unpack_shm_header(
     mm: bytes | bytearray | mmap.mmap | memoryview,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """Lê e valida o cabeçalho binário fixo `ARKV` (64 bytes) sem depender de `numpy`."""
+    """Lê e valida o cabeçalho binário fixo `ARKV` (64 bytes) sem depender de `numpy`.
+
+    Pré-requisitos fail-closed (O(1)):
+    - `offset >= 0` e `offset + SHM_HEADER_BYTES <= len(mm)`;
+    - `magic == SHM_MAGIC` e `version == SHM_PROTOCOL_VERSION`;
+    - `slot_count > 0` e `0 <= slot_index < slot_count`;
+    - `focal_px > 0` finito e `baseline_m > 0` finito;
+    - `expected_len = width * height > 0`, `left_len >= expected_len`, `right_len >= expected_len`;
+    - `stride >= SHM_HEADER_BYTES + 2 * expected_len`.
+    """
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-        raise ValueError(f"Deslocamento inválido para cabeçalho shm: {offset!r}")
+        raise ValueError(f"FAIL_CLOSED: offset de cabeçalho shm inválido: {offset!r}")
     view = memoryview(mm)
     try:
         if offset + SHM_HEADER_BYTES > len(view):
             raise ValueError(
-                f"Buffer shm insuficiente para cabeçalho em offset={offset} (len={len(view)})"
+                f"FAIL_CLOSED: buffer shm insuficiente para cabeçalho ARKV em offset={offset} (len={len(view)})"
             )
         (
             magic,
@@ -213,36 +278,33 @@ def unpack_shm_header(
 
     if magic != SHM_MAGIC or version != SHM_PROTOCOL_VERSION:
         raise ValueError(f"Cabeçalho binário shm inválido (magic={magic!r}, version={version})")
-    expected_len = int(width) * int(height)
-    if expected_len == 0 or left_len < expected_len or right_len < expected_len:
-        raise ValueError("Dimensões do quadro estéreo incompatíveis com cabeçalho shm")
-    focal_px_f = float(focal_px)
-    baseline_m_f = float(baseline_m)
-    if not math.isfinite(focal_px_f) or focal_px_f <= 0.0:
-        raise ValueError(f"Calibração focal_px inválida no cabeçalho shm: {focal_px_f!r}")
-    if not math.isfinite(baseline_m_f) or baseline_m_f <= 0.0:
-        raise ValueError(f"Calibração baseline_m inválida no cabeçalho shm: {baseline_m_f!r}")
     slot_count_i = int(slot_count)
     stride_i = int(stride)
     header_slot_i = int(header_slot)
-    if slot_count_i <= 0:
-        raise ValueError(f"slot_count inválido no cabeçalho shm: {slot_count_i}")
-    if header_slot_i >= slot_count_i:
+    if slot_count_i <= 0 or header_slot_i >= slot_count_i:
         raise ValueError(
-            f"slot_index do cabeçalho shm fora dos limites: {header_slot_i} >= {slot_count_i}"
+            "FAIL_CLOSED: slot_index/slot_count inválidos no cabeçalho shm "
+            f"(slot_index={header_slot_i}, slot_count={slot_count_i})"
         )
-    required_slot_bytes = SHM_HEADER_BYTES + expected_len * 2
-    if stride_i < required_slot_bytes:
-        raise ValueError(
-            f"slot_stride do cabeçalho shm insuficiente: {stride_i} < {required_slot_bytes}"
-        )
+    focal_val = float(focal_px)
+    baseline_val = float(baseline_m)
+    if not math.isfinite(focal_val) or focal_val <= 0.0:
+        raise ValueError(f"FAIL_CLOSED: focal_px inválido no cabeçalho shm: {focal_val!r}")
+    if not math.isfinite(baseline_val) or baseline_val <= 0.0:
+        raise ValueError(f"FAIL_CLOSED: baseline_m inválido no cabeçalho shm: {baseline_val!r}")
+    expected_len = int(width) * int(height)
+    if expected_len == 0 or left_len < expected_len or right_len < expected_len:
+        raise ValueError("Dimensões do quadro estéreo incompatíveis com cabeçalho shm")
+    min_stride = SHM_HEADER_BYTES + 2 * expected_len
+    if stride_i < min_stride:
+        raise ValueError(f"FAIL_CLOSED: stride shm insuficiente ({stride_i} < {min_stride})")
 
     return {
         "frame_id": frame_id,
         "width": int(width),
         "height": int(height),
-        "focal_px": focal_px_f,
-        "baseline_m": baseline_m_f,
+        "focal_px": focal_val,
+        "baseline_m": baseline_val,
         "slot_count": slot_count_i,
         "slot_stride": stride_i,
         "slot_index": header_slot_i,
@@ -268,12 +330,12 @@ def _validate_shm_slot_layout(
     )
     if meta["slot_index"] != slot_index:
         raise ValueError(
-            f"Divergência de slot_index entre requisição ({slot_index}) "
+            f"FAIL_CLOSED: divergência de slot_index entre requisição ({slot_index}) "
             f"e cabeçalho shm ({meta['slot_index']})"
         )
     if meta["slot_stride"] != slot_stride:
         raise ValueError(
-            f"Divergência de slot_stride entre worker ({slot_stride}) "
+            f"FAIL_CLOSED: divergência de slot_stride entre worker ({slot_stride}) "
             f"e cabeçalho shm ({meta['slot_stride']})"
         )
     expected_len = meta["width"] * meta["height"]
@@ -289,7 +351,13 @@ def read_shm_slot_bytes(
     slot_index: int,
     slot_stride: int,
 ) -> tuple[dict[str, Any], memoryview, memoryview]:
-    """Lê cabeçalho `ARKV` (64 bytes) e retorna fatias `memoryview` zero-copy em Python stdlib."""
+    """Lê cabeçalho `ARKV` (64 bytes) e retorna fatias `memoryview` zero-copy em Python stdlib.
+
+    Pré-requisitos fail-closed (O(1) tempo e espaço):
+    - `0 <= slot_index < slot_count` e `slot_index == meta["slot_index"]`;
+    - `slot_stride >= SHM_HEADER_BYTES + 2 * expected_len` e `slot_stride == meta["slot_stride"]`;
+    - `slot_index * slot_stride + slot_stride <= len(mm)`.
+    """
     view = memoryview(mm)
     try:
         meta, left_off, right_off, expected_len = _validate_shm_slot_layout(
@@ -302,8 +370,12 @@ def read_shm_slot_bytes(
     return meta, left_view, right_view
 
 
-def _load_trt_and_cuda(engine_path: Path) -> tuple[Any, Any, Any]:
-    """Carrega runtime TensorRT e contexto CUDA/PyCUDA no Jetson Orin."""
+def _load_trt_and_cuda(
+    engine_path: Path,
+    expected_engine_sha256: str,
+) -> tuple[Any, Any, Any]:
+    """Carrega runtime TensorRT e contexto CUDA/PyCUDA no Jetson Orin após validar SHA-256 do `.engine`."""
+    verify_engine_sha256(engine_path, expected_engine_sha256)
     try:
         import pycuda.autoinit  # type: ignore[import-not-found]  # noqa: F401
         import pycuda.driver as cuda  # type: ignore[import-not-found]
@@ -312,9 +384,6 @@ def _load_trt_and_cuda(engine_path: Path) -> tuple[Any, Any, Any]:
         raise RuntimeError(
             f"Runtime TensorRT/PyCUDA indisponível neste host (exige Jetson Orin HIL): {exc}"
         ) from exc
-
-    if not engine_path.is_file():
-        raise FileNotFoundError(f"Engine TensorRT YOLOv8 não encontrado: {engine_path}")
 
     logger = trt.Logger(trt.Logger.WARNING)
     runtime = trt.Runtime(logger)
@@ -333,10 +402,17 @@ def open_shm_mapping(
     *,
     shm_dir: Path = DEFAULT_SHM_DIR,
 ) -> tuple[int, mmap.mmap]:
-    """Abre e mapeia em modo leitura zero-copy o segmento POSIX `/dev/shm/<nome>` (fail-closed)."""
+    """Abre e mapeia em modo leitura zero-copy o segmento POSIX `<shm_dir>/<nome>` (fail-closed).
+
+    Pré-requisitos de contrato:
+    - `shm_name` deve satisfazer `validate_shm_name` (nome plano sem traversal);
+    - `shm_size >= SHM_HEADER_BYTES`;
+    - abertura com `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` seguida de `fstat`
+      exigindo `S_ISREG` e `st_size >= shm_size`.
+    """
     if isinstance(shm_size, bool) or not isinstance(shm_size, int) or shm_size < SHM_HEADER_BYTES:
         raise ValueError(
-            f"Tamanho de segmento shm inválido: {shm_size!r} (mínimo {SHM_HEADER_BYTES} bytes)"
+            f"FAIL_CLOSED: shm_size inválido: {shm_size!r} (mínimo {SHM_HEADER_BYTES} bytes)"
         )
     trimmed = validate_shm_name(shm_name)
     shm_path = shm_dir / trimmed
@@ -350,9 +426,11 @@ def open_shm_mapping(
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Segmento shm não é arquivo regular: {trimmed}")
+            raise ValueError(f"FAIL_CLOSED: segmento shm não é arquivo regular: {shm_path}")
         if st.st_size < shm_size:
-            raise ValueError(f"Segmento shm truncado: {st.st_size} < {shm_size}")
+            raise ValueError(
+                f"FAIL_CLOSED: segmento shm truncado (st_size={st.st_size} < shm_size={shm_size})"
+            )
         mm = mmap.mmap(fd, shm_size, mmap.MAP_SHARED, mmap.PROT_READ)
     except Exception:
         os.close(fd)
@@ -712,6 +790,12 @@ def main() -> int:
     parser.add_argument(
         "--engine", type=Path, required=True, help="Caminho do arquivo .engine TensorRT"
     )
+    parser.add_argument(
+        "--expected-engine-sha256",
+        type=str,
+        required=True,
+        help="Digest SHA-256 hexadecimal (64 chars) esperado do arquivo .engine TensorRT",
+    )
     parser.add_argument("--confidence-threshold", type=float, default=0.45)
     parser.add_argument("--max-disparity", type=int, default=64)
     parser.add_argument("--shm-name", type=str, required=True, help="Nome do segmento POSIX shm")
@@ -720,7 +804,9 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        (_trt_mod, cuda_mod), (engine, context), stream = _load_trt_and_cuda(args.engine)
+        (_trt_mod, cuda_mod), (engine, context), stream = _load_trt_and_cuda(
+            args.engine, args.expected_engine_sha256
+        )
         stereo_matcher = GpuStereoMatcher(args.max_disparity)
         session = TrtYoloV8Session(cuda_mod, engine, context, stream)
         shm_fd, shm_map = open_shm_mapping(args.shm_name, args.shm_size)

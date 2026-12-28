@@ -167,7 +167,10 @@ def verify_ai_release(
         )
 
     release_requires = policy.get("privateRagReleaseRequires", [])
-    if "adversarial model evaluation" not in release_requires:
+    if (
+        not isinstance(release_requires, list)
+        or "adversarial model evaluation" not in release_requires
+    ):
         errors.append(
             "config/ai-security.json privateRagReleaseRequires missing 'adversarial model evaluation'"
         )
