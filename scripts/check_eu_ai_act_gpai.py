@@ -11,6 +11,7 @@ Usa apenas a biblioteca padrão do Python 3.10+.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import math
 import re
@@ -19,7 +20,7 @@ import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -238,6 +239,7 @@ ERR_INVALID_PROVIDER_DEPLOYER_BOUNDARY = "EU_AI_ACT_INVALID_PROVIDER_DEPLOYER_BO
 ERR_MISSING_SERIOUS_INCIDENT_NOTIFICATION = "EU_AI_ACT_MISSING_SERIOUS_INCIDENT_NOTIFICATION"
 ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION = "EU_AI_ACT_INVALID_SERIOUS_INCIDENT_NOTIFICATION"
 ERR_RUNBOOK_SECTION_MISSING = "EU_AI_ACT_RUNBOOK_SECTION_MISSING"
+ERR_PB_IR_08_EXECUTABLE_EVIDENCE_MISSING = "EU_AI_ACT_PB_IR_08_EXECUTABLE_EVIDENCE_MISSING"
 
 PROVIDER_DEPLOYER_BOUNDARY_SCHEMA: dict[str, Any] = {
     "title": "ProviderDeployerBoundary",
@@ -544,7 +546,7 @@ class ComplianceViolation:
         return payload
 
 
-def _is_non_empty_str(value: Any) -> bool:
+def _is_non_empty_str(value: Any) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value.strip())
 
 
@@ -563,7 +565,7 @@ def _is_non_empty_str_list(value: Any) -> bool:
     )
 
 
-def _is_positive_finite_int(value: Any) -> bool:
+def _is_positive_finite_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
@@ -865,6 +867,77 @@ def _validate_provider_deployer_and_downstream(
         )
 
 
+def _file_has_executable_pb_ir_08_coverage(file_path: Path) -> bool:
+    """Verifica via AST se o arquivo Python define símbolo executável de PB-IR-08 e referencia serious_incident_notification."""
+    if file_path.suffix != ".py" or not file_path.is_file():
+        return False
+    try:
+        source = file_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if "serious_incident_notification" not in source.lower():
+        return False
+    try:
+        tree = ast.parse(source, filename=str(file_path))
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if "pb_ir_08" in node.name.lower():
+                return True
+    return False
+
+
+def _validate_pb_ir_08_drill_paths(
+    section: Mapping[str, Any],
+    *,
+    section_name: str,
+    key: str,
+    repo_root: Path,
+    violations: list[ComplianceViolation],
+    checked_paths: set[str],
+) -> None:
+    """Valida caminhos de drill/teste e exige cobertura executável real de PB-IR-08 (fail-closed)."""
+    before_count = len(violations)
+    _validate_path_list(
+        section,
+        section_name=section_name,
+        key=key,
+        repo_root=repo_root,
+        violations=violations,
+        checked_paths=checked_paths,
+    )
+    if len(violations) != before_count:
+        return
+    raw_list = section.get(key)
+    if not isinstance(raw_list, list) or not raw_list:
+        return
+
+    resolved_root = repo_root.resolve()
+    has_executable_pb_ir_08 = False
+    for rel_item in raw_list:
+        if not isinstance(rel_item, str):
+            continue
+        candidate = (resolved_root / rel_item.strip()).resolve()
+        if candidate.is_relative_to(resolved_root) and _file_has_executable_pb_ir_08_coverage(
+            candidate
+        ):
+            has_executable_pb_ir_08 = True
+            break
+
+    if not has_executable_pb_ir_08:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_PB_IR_08_EXECUTABLE_EVIDENCE_MISSING,
+                field=f"{section_name}.{key}",
+                message=(
+                    f"Nenhum arquivo em '{section_name}.{key}' define símbolo executável "
+                    "'pb_ir_08' cobrindo 'serious_incident_notification' (PB-IR-08 / Art. 55(1)(c))."
+                ),
+            )
+        )
+
+
 def _validate_serious_incident_notification(
     art55: Mapping[str, Any],
     *,
@@ -927,7 +1000,7 @@ def _validate_serious_incident_notification(
         )
     else:
         sla_hours = notif.get("notification_sla_hours")
-        if not _is_positive_finite_int(sla_hours):
+        if not isinstance(sla_hours, int) or not _is_positive_finite_int(sla_hours):
             violations.append(
                 ComplianceViolation(
                     code=ERR_INVALID_FIELD_VALUE,
@@ -980,7 +1053,7 @@ def _validate_serious_incident_notification(
     runbook_path_valid = len(violations) == before_runbook and isinstance(runbook_rel, str)
 
     runbook_section = notif.get("runbook_section")
-    if not _is_non_empty_str(runbook_section):
+    if not isinstance(runbook_section, str) or not _is_non_empty_str(runbook_section):
         violations.append(
             ComplianceViolation(
                 code=ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION,
@@ -1045,7 +1118,7 @@ def _validate_serious_incident_notification(
             checked_paths=checked_paths,
         )
 
-    _validate_path_list(
+    _validate_pb_ir_08_drill_paths(
         notif,
         section_name=notif_prefix,
         key="drill_test_paths",
@@ -1063,7 +1136,7 @@ def _validate_serious_incident_notification(
         )
 
     if "executable_drill_refs" in notif:
-        _validate_path_list(
+        _validate_pb_ir_08_drill_paths(
             notif,
             section_name=notif_prefix,
             key="executable_drill_refs",
@@ -1142,7 +1215,8 @@ def _validate_training_data_provenance_and_datacard(
 
             license_val = raw_rec.get("license")
             if (
-                not _is_non_empty_str(license_val)
+                not isinstance(license_val, str)
+                or not _is_non_empty_str(license_val)
                 or license_val.strip().upper() in FORBIDDEN_PROVENANCE_LICENSES
             ):
                 violations.append(
@@ -1155,7 +1229,8 @@ def _validate_training_data_provenance_and_datacard(
 
             consent = raw_rec.get("consent_status")
             if (
-                not _is_non_empty_str(consent)
+                not isinstance(consent, str)
+                or not _is_non_empty_str(consent)
                 or consent.strip().upper() not in ALLOWED_CONSENT_STATUSES
             ):
                 violations.append(
@@ -1171,7 +1246,8 @@ def _validate_training_data_provenance_and_datacard(
 
             legal_basis = raw_rec.get("copyright_legal_basis")
             if (
-                not _is_non_empty_str(legal_basis)
+                not isinstance(legal_basis, str)
+                or not _is_non_empty_str(legal_basis)
                 or legal_basis.strip().upper() not in ALLOWED_COPYRIGHT_LEGAL_BASES
             ):
                 violations.append(
@@ -1208,7 +1284,8 @@ def _validate_training_data_provenance_and_datacard(
 
             overlap_impact = raw_rec.get("benchmark_overlap_impact")
             if (
-                not _is_non_empty_str(overlap_impact)
+                not isinstance(overlap_impact, str)
+                or not _is_non_empty_str(overlap_impact)
                 or overlap_impact.strip().upper() not in ALLOWED_BENCHMARK_OVERLAP_IMPACTS
             ):
                 violations.append(
@@ -1246,7 +1323,11 @@ def _validate_training_data_provenance_and_datacard(
         )
     else:
         version = raw_card.get("version")
-        if not _is_non_empty_str(version) or not _SEMVER_DATA_CARD_RE.match(version.strip()):
+        if (
+            not isinstance(version, str)
+            or not _is_non_empty_str(version)
+            or not _SEMVER_DATA_CARD_RE.match(version.strip())
+        ):
             violations.append(
                 ComplianceViolation(
                     code=ERR_INVALID_VERSIONED_DATA_CARD,
@@ -1529,7 +1610,8 @@ def validate_training_data_provenance_records(
         else:
             raw_consent = raw_item.get("consent_status")
             if (
-                not _is_non_empty_str(raw_consent)
+                not isinstance(raw_consent, str)
+                or not _is_non_empty_str(raw_consent)
                 or raw_consent.strip() not in ALLOWED_CONSENT_STATUSES
             ):
                 violations.append(
@@ -1625,7 +1707,7 @@ def validate_training_data_provenance_records(
             )
 
         raw_record_id = raw_item.get("record_id")
-        if _is_non_empty_str(raw_record_id):
+        if isinstance(raw_record_id, str) and _is_non_empty_str(raw_record_id):
             rec_id = raw_record_id.strip()
             if rec_id in records:
                 violations.append(
@@ -1894,7 +1976,7 @@ def validate_versioned_data_cards(
                         covered_record_ids.add(normalized_rec_id)
 
         raw_card_id = raw_item.get("card_id")
-        if _is_non_empty_str(raw_card_id):
+        if isinstance(raw_card_id, str) and _is_non_empty_str(raw_card_id):
             card_id = raw_card_id.strip()
             if card_id in seen_card_ids:
                 violations.append(

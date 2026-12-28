@@ -164,10 +164,11 @@ fn find_env_marker(value: &str, markers: &[&'static str]) -> Option<&'static str
 /// Regras:
 /// - `Production` (incluindo `ARKHE_ENV` ausente/desconhecido): rejeita `host`, `database` ou
 ///   `username` com marcadores de `staging`/`stage`/`stg`/`homolog`/`homologacao`/`preprod`/
-///   `dev`/`development`/`test`/`sandbox` ou endereços locais (`localhost`/`127.0.0.1`/`::1`).
+///   `dev`/`development`/`test`/`testing`/`sandbox`/`local`/`localhost` ou endereços locais
+///   (`localhost`/`127.0.0.1`/`::1`).
 /// - `Staging`: rejeita `host`, `database` ou `username` com marcadores `prod`/`production`.
-/// - `Development`: rejeita `host`, `database` ou `username` com marcadores `prod`/`production` e
-///   permite bancos locais e de teste.
+/// - `Development`: rejeita `host`, `database` ou `username` com marcadores `prod`/`production`
+///   e permite bancos locais e de teste.
 pub fn validate_database_url_environment(
     env: RuntimeDbEnv,
     database_url: &str,
@@ -574,6 +575,100 @@ mod tests {
             "postgres://arkhe_dev:secret@127.0.0.1:5432/arkhe_test",
         )
         .expect("Development deve permitir banco local/de teste");
+    }
+
+    #[test]
+    fn production_env_rejects_homolog_and_preprod_markers_fail_closed() {
+        let cases = [
+            (
+                "postgres://arkhe:secret@pg-homolog.arkhe.internal:5432/arkhe",
+                "host",
+                "homolog",
+            ),
+            (
+                "postgres://arkhe:secret@pg.arkhe.internal:5432/arkhe_homologacao",
+                "database",
+                "homologacao",
+            ),
+            (
+                "postgres://arkhe_preprod:secret@pg.arkhe.internal:5432/arkhe",
+                "username",
+                "preprod",
+            ),
+            (
+                "postgres://arkhe:secret@preprod-pg.arkhe.internal:5432/arkhe",
+                "host",
+                "preprod",
+            ),
+        ];
+
+        for (url, expected_component, expected_marker) in cases {
+            let err = validate_database_url_environment(RuntimeDbEnv::Production, url).expect_err(
+                &format!("Production deve rejeitar fail-closed a URL não produtiva: {url}"),
+            );
+            assert_eq!(
+                err,
+                DatabaseUrlEnvError::EnvironmentMismatch {
+                    env: RuntimeDbEnv::Production,
+                    component: expected_component,
+                    marker: expected_marker,
+                }
+            );
+
+            // PgPoolConfig com ARKHE_ENV ausente também deve falhar fechado
+            let cfg = PgPoolConfig::from_env_with(4, |_| None);
+            assert!(
+                cfg.connect_options(url).is_err(),
+                "PgPoolConfig::connect_options deve rejeitar {url} quando ARKHE_ENV está ausente"
+            );
+
+            // Em Staging, os marcadores de homologação/preprod devem ser aceitos
+            validate_database_url_environment(RuntimeDbEnv::Staging, url)
+                .expect("Staging deve aceitar URLs com marcadores homolog/homologacao/preprod");
+        }
+    }
+
+    #[test]
+    fn non_production_envs_reject_production_username_fail_closed() {
+        let cases = [
+            (
+                "postgres://arkhe_prod:secret@pg-staging.arkhe.internal:5432/arkhe_staging",
+                "prod",
+            ),
+            (
+                "postgres://production_writer:secret@pg-staging.arkhe.internal:5432/arkhe_staging",
+                "production",
+            ),
+            ("postgres://prod01:secret@127.0.0.1:5432/arkhe_dev", "prod"),
+        ];
+
+        for (env, env_str) in [
+            (RuntimeDbEnv::Staging, "staging"),
+            (RuntimeDbEnv::Development, "development"),
+        ] {
+            for (url, expected_marker) in cases {
+                let err = validate_database_url_environment(env, url).expect_err(&format!(
+                    "{env} deve rejeitar fail-closed username produtivo em: {url}"
+                ));
+                assert_eq!(
+                    err,
+                    DatabaseUrlEnvError::EnvironmentMismatch {
+                        env,
+                        component: "username",
+                        marker: expected_marker,
+                    }
+                );
+
+                let cfg = PgPoolConfig::from_env_with(4, |k| match k {
+                    ENV_ARKHE_ENV => Some(env_str.to_string()),
+                    _ => None,
+                });
+                assert!(
+                    cfg.connect_options(url).is_err(),
+                    "PgPoolConfig::connect_options deve rejeitar {url} em ARKHE_ENV={env_str}"
+                );
+            }
+        }
     }
 
     #[test]

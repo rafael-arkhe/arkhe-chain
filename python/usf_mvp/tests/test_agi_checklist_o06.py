@@ -95,7 +95,6 @@ _ARKHE_CHAIN_PROBED_PATHS: tuple[str, ...] = (
     "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
     "cognition/arkhe-runtime/arkhe_runtime/portable_artifact_validator.py",
     "scripts/verify_federation_contract.py",
-    "cognition/arkhe-runtime/arkhe_runtime/social.py",
     "cognition/arkhe-runtime/arkhe_runtime/political_economy_observatory.py",
     "governance/arkhe-governance/src/plural_deliberation.rs",
     "governance/arkhe-governance/tests/plural_deliberation_coalition.rs",
@@ -159,6 +158,30 @@ _NEW_PROBE_MUTATION_CASES: tuple[tuple[str, str, str, str], ...] = (
         "safe-core-monorepo/crates/arkhe-web3-security/contracts/src/FederatedIdentityVerifier.sol",
         "verifyAndRecordEasAttestation",
     ),
+    (
+        "P-04",
+        "arkhe-chain",
+        "governance/arkhe-governance/src/plural_deliberation.rs",
+        "SignedPluralDeliberationAttestation",
+    ),
+    (
+        "P-04",
+        "arkhe",
+        "arkhe-monorepo/packages/arkhe-reputation/src/governance.rs",
+        "compute_bridging_metrics",
+    ),
+    (
+        "P-04",
+        "arkhe",
+        "arkhe-monorepo/packages/arkhe-reputation/src/governance.rs",
+        "issue_plural_deliberation_attestation",
+    ),
+    (
+        "P-04",
+        "arkhe",
+        "arkhe-monorepo/packages/arkhe-reputation/src/governance.rs",
+        "compute_dissent_log_hash",
+    ),
 )
 
 
@@ -192,6 +215,12 @@ def _create_isolated_4repo_workspace(base_dir: Path) -> tuple[Path, Path, Path, 
             "contract DataCoalitionTreasuryTest {\n"
             "    function testCanonicalDigestMatchesRustGoldenVector() public {}\n"
             "}\n"
+        ),
+        "arkhe-monorepo/packages/arkhe-reputation/src/governance.rs": (
+            "pub struct PluralDeliberationAttestation;\n"
+            "pub fn compute_dissent_log_hash() {}\n"
+            "pub fn compute_bridging_metrics() {}\n"
+            "pub fn issue_plural_deliberation_attestation() {}\n"
         ),
         "arkhe-monorepo/packages/identity/src/sovereignty.rs": (
             "pub struct SocialRecoveryPolicy;\n"
@@ -457,7 +486,7 @@ def test_workspace_audit_48_items_wires_real_probes_and_enforces_o06() -> None:
 def test_isolated_4repo_workspace_reaches_48_of_48_and_fails_closed_without_arkhe(
     tmp_path: Path,
 ) -> None:
-    """Workspace completo atinge 48/48 (AUTHORIZED); ausência de arkhe bloqueia P-01..P-03/P-06."""
+    """Workspace completo atinge 48/48 (AUTHORIZED); ausência de arkhe bloqueia P-01..P-04/P-06."""
     chain_root, arkhe_root, arkhe_os_root, qagi_root = _create_isolated_4repo_workspace(tmp_path)
     full_report = audit_workspace_agi_checklist_48(
         repo_root=chain_root,
@@ -475,10 +504,10 @@ def test_isolated_4repo_workspace_reaches_48_of_48_and_fails_closed_without_arkh
 
     items_by_id = {item.item_id: item for domain in full_report.domains for item in domain.items}
     assert items_by_id["O-06"].status == ItemEvidenceStatus.VERIFIED
-    for wired_id in ("E-01", "F-03", "O-05", "P-01", "P-02", "P-03", "P-06"):
+    for wired_id in ("E-01", "F-03", "O-05", "P-01", "P-02", "P-03", "P-04", "P-06"):
         assert items_by_id[wired_id].status == ItemEvidenceStatus.VERIFIED
 
-    # Sem checkout irmão de rafael-arkhe/arkhe, P-01..P-03 e P-06 não podem ser mascarados como VERIFIED
+    # Sem checkout irmão de rafael-arkhe/arkhe, P-01..P-04 e P-06 não podem ser mascarados como VERIFIED
     no_arkhe_dir = tmp_path / "standalone_only"
     standalone_chain = no_arkhe_dir / "arkhe-chain"
     shutil.copytree(chain_root, standalone_chain)
@@ -490,7 +519,7 @@ def test_isolated_4repo_workspace_reaches_48_of_48_and_fails_closed_without_arkh
     standalone_items = {
         item.item_id: item for domain in partial_report.domains for item in domain.items
     }
-    for cross_repo_p in ("P-01", "P-02", "P-03", "P-06"):
+    for cross_repo_p in ("P-01", "P-02", "P-03", "P-04", "P-06"):
         assert standalone_items[cross_repo_p].status == ItemEvidenceStatus.MISSING
     assert partial_report.verified_items < 48
     assert standalone_items["O-06"].status == ItemEvidenceStatus.BLOCKED_FAIL_CLOSED
@@ -581,6 +610,55 @@ def test_cross_repo_parity_and_cli_consume_agi_checklist_o06(
         else FREEZE_GATE_NOT_AUTHORIZED
     )
     assert validated.freeze_gate == expected_cli_gate
+
+
+def test_p04_probe_requires_arkhe_governance_rs_and_rejects_social_py_false_positive(
+    tmp_path: Path,
+) -> None:
+    """Sonda P-04 exige governance.rs com símbolos reais de bridging/dissenso; social.py não basta."""
+    chain_root, arkhe_root, arkhe_os_root, qagi_root = _create_isolated_4repo_workspace(tmp_path)
+
+    full_report = audit_workspace_agi_checklist_48(
+        repo_root=chain_root,
+        arkhe_root=arkhe_root,
+        arkhe_os_root=arkhe_os_root,
+        quadratic_agi_root=qagi_root,
+        require_all_repos=True,
+    )
+    full_items = {item.item_id: item for domain in full_report.domains for item in domain.items}
+    assert full_items["P-04"].status == ItemEvidenceStatus.VERIFIED
+    assert full_items["P-04"].evidence_repos == (
+        "rafael-arkhe/arkhe-chain",
+        "rafael-arkhe/arkhe",
+    )
+    assert full_items["P-04"].evidence_paths == (
+        "rafael-arkhe/arkhe-chain:governance/arkhe-governance/src/plural_deliberation.rs",
+        "rafael-arkhe/arkhe:arkhe-monorepo/packages/arkhe-reputation/src/governance.rs",
+    )
+
+    # Mesmo com social.py presente em arkhe-chain, remover governance.rs derruba P-04 para MISSING.
+    social_dst = chain_root / "cognition" / "arkhe-runtime" / "arkhe_runtime" / "social.py"
+    social_dst.parent.mkdir(parents=True, exist_ok=True)
+    social_dst.write_text("# social topology module (not P-04 Polis bridging)\n", encoding="utf-8")
+
+    gov_file = (
+        arkhe_root / "arkhe-monorepo" / "packages" / "arkhe-reputation" / "src" / "governance.rs"
+    )
+    gov_file.unlink()
+
+    report = audit_workspace_agi_checklist_48(
+        repo_root=chain_root,
+        arkhe_root=arkhe_root,
+        arkhe_os_root=arkhe_os_root,
+        quadratic_agi_root=qagi_root,
+        require_all_repos=True,
+    )
+    items = {item.item_id: item for domain in report.domains for item in domain.items}
+    assert items["P-04"].status == ItemEvidenceStatus.MISSING
+    assert all("social.py" not in path for path in items["P-04"].evidence_paths)
+    assert all("governance.rs" not in path for path in items["P-04"].evidence_paths)
+    assert items["O-06"].status == ItemEvidenceStatus.BLOCKED_FAIL_CLOSED
+    assert report.freeze_gate == FREEZE_GATE_NOT_AUTHORIZED
 
 
 def test_agi_checklist_o06_module_has_zero_assert_statements() -> None:

@@ -5929,3 +5929,443 @@ def test_serving_gateway_emits_ttft_and_tpot_metrics_in_sse_ws_and_prometheus() 
         await mock_client.aclose()
 
     asyncio.run(_run())
+
+
+def test_serving_ws_rejects_cross_origin_handshake(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rejeita handshake WebSocket cross-origin (1008) em /v1/serving/ws e /v1/serving/voice/ws, preservando loopback e clientes sem Origin."""
+    upstream_calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal upstream_calls
+        upstream_calls += 1
+        return httpx.Response(200, content=_vllm_sse_bytes(["Usa BLAKE3."]))
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = create_serving_gateway_app(
+        GatewayConfig(
+            vllm_base_url="http://vllm.local",
+            citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+            api_bearer_token="segredo-ws-origin",
+        ),
+        upstream_client=mock_client,
+        verifier=ArkheNativeCitationVerifier(),
+        run_background_worker=False,
+    )
+
+    auth_headers = {"Authorization": "Bearer segredo-ws-origin"}
+
+    with TestClient(app) as client:
+        # 1) Cross-origin malicioso e origens inválidas são rejeitados antes do accept() com 1008.
+        for bad_origin in (
+            "https://evil.attacker.example",
+            "http://localhost.evil.example",
+            "null",
+            "",
+        ):
+            for route in ("/v1/serving/ws", "/v1/serving/voice/ws"):
+                with pytest.raises(WebSocketDisconnect) as exc_info:
+                    with client.websocket_connect(
+                        route,
+                        headers={**auth_headers, "Origin": bad_origin},
+                    ):
+                        pass
+                assert exc_info.value.code == 1008
+
+        # 2) Modo padrão local aceita origens loopback normalizadas e clientes não-browser sem Origin.
+        for ok_origin in (
+            "http://127.0.0.1",
+            "http://localhost:3000",
+            "http://[::1]:5173",
+            None,
+        ):
+            headers = dict(auth_headers)
+            if ok_origin is not None:
+                headers["Origin"] = ok_origin
+            with client.websocket_connect("/v1/serving/ws", headers=headers) as ws:
+                ws.send_json(
+                    {
+                        "tenant_id": "tenant-origin-ok",
+                        "model": "qwen2.5",
+                        "backend": "vllm",
+                        "prompt": "Qual hash?",
+                        "evidence": [{"id": "ev-1", "text": "Usa BLAKE3."}],
+                    }
+                )
+                done_evt = None
+                for _ in range(4):
+                    evt = ws.receive_json()
+                    if evt["event"] == StreamEventType.DONE.value:
+                        done_evt = evt
+                        break
+                assert done_evt is not None
+
+    # 3) Allowlist explícita via ARKHE_SERVING_ALLOWED_WS_ORIGINS restringe apenas às origens listadas.
+    monkeypatch.setenv(
+        "ARKHE_SERVING_ALLOWED_WS_ORIGINS",
+        "https://app.arkhe.example:443, https://studio.arkhe.example:8443",
+    )
+    cfg_env = GatewayConfig(
+        vllm_base_url="http://vllm.local",
+        citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+        api_bearer_token="segredo-ws-origin",
+    )
+    assert cfg_env.allowed_ws_origins == (
+        "https://app.arkhe.example",
+        "https://studio.arkhe.example:8443",
+    )
+    app_env = create_serving_gateway_app(
+        cfg_env,
+        upstream_client=mock_client,
+        verifier=ArkheNativeCitationVerifier(),
+        run_background_worker=False,
+    )
+    with TestClient(app_env) as client_env:
+        with pytest.raises(WebSocketDisconnect) as exc_loopback:
+            with client_env.websocket_connect(
+                "/v1/serving/ws",
+                headers={**auth_headers, "Origin": "http://localhost:3000"},
+            ):
+                pass
+        assert exc_loopback.value.code == 1008
+
+        with client_env.websocket_connect(
+            "/v1/serving/ws",
+            headers={**auth_headers, "Origin": "https://app.arkhe.example"},
+        ) as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "tenant-origin-allowlist",
+                    "model": "qwen2.5",
+                    "backend": "vllm",
+                    "prompt": "Qual hash?",
+                    "evidence": [{"id": "ev-1", "text": "Usa BLAKE3."}],
+                }
+            )
+            events = [ws.receive_json() for _ in range(3)]
+            assert events[-1]["event"] == StreamEventType.DONE.value
+
+    assert upstream_calls == 5
+    asyncio.run(mock_client.aclose())
+
+
+def test_serving_ws_rejects_duplicate_json_keys_and_oversized_frame() -> None:
+    """Garante JSON estrito (F0.1, sem chaves duplicadas) e limite de bytes (1009) em /v1/serving/ws e /v1/serving/voice/ws."""
+    upstream_calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal upstream_calls
+        upstream_calls += 1
+        return httpx.Response(200, content=_vllm_sse_bytes(["Usa BLAKE3."]))
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = create_serving_gateway_app(
+        GatewayConfig(
+            vllm_base_url="http://vllm.local",
+            citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+            api_bearer_token="segredo-ws-strict",
+            max_ws_message_bytes=512,
+        ),
+        upstream_client=mock_client,
+        verifier=ArkheNativeCitationVerifier(),
+        run_background_worker=False,
+    )
+    auth_headers = {"Authorization": "Bearer segredo-ws-strict"}
+
+    duplicate_ws_payload = (
+        '{"tenant_id":"victim","tenant_id":"attacker",'
+        '"model":"qwen2.5","backend":"vllm","prompt":"Qual hash?",'
+        '"evidence":[{"id":"ev-1","text":"Usa BLAKE3."}]}'
+    )
+    oversized_ws_payload = json.dumps(
+        {
+            "tenant_id": "tenant-big",
+            "model": "qwen2.5",
+            "backend": "vllm",
+            "prompt": "A" * 600,
+            "evidence": [{"id": "ev-1", "text": "Usa BLAKE3."}],
+        }
+    )
+
+    with TestClient(app) as client:
+        # 1) /v1/serving/ws rejeita chaves JSON duplicadas com erro 422 e fechamento 1003 sem chamar upstream.
+        with client.websocket_connect("/v1/serving/ws", headers=auth_headers) as ws:
+            ws.send_text(duplicate_ws_payload)
+            err_evt = ws.receive_json()
+            assert err_evt["event"] == StreamEventType.ERROR.value
+            assert err_evt["http_status"] == 422
+            assert err_evt["fail_closed"] is True
+            with pytest.raises(WebSocketDisconnect) as exc_dup:
+                ws.receive_json()
+            assert exc_dup.value.code == 1003
+
+        # 2) /v1/serving/ws rejeita frame acima de max_ws_message_bytes com erro 413 e fechamento 1009.
+        with client.websocket_connect("/v1/serving/ws", headers=auth_headers) as ws:
+            ws.send_text(oversized_ws_payload)
+            err_evt = ws.receive_json()
+            assert err_evt["event"] == StreamEventType.ERROR.value
+            assert err_evt["http_status"] == 413
+            assert err_evt["fail_closed"] is True
+            with pytest.raises(WebSocketDisconnect) as exc_big:
+                ws.receive_json()
+            assert exc_big.value.code == 1009
+
+        # 3) /v1/serving/voice/ws rejeita chaves duplicadas no handshake de sessão (422/1003).
+        duplicate_voice_session = (
+            '{"tenant_id":"victim","tenant_id":"attacker",'
+            '"model":"qwen2.5","backend":"vllm","voice":"arkhe-pt-br-default",'
+            '"language":"pt-BR","consent_scope":"voice.synthesis.explicit"}'
+        )
+        with client.websocket_connect("/v1/serving/voice/ws", headers=auth_headers) as ws:
+            ws.send_text(duplicate_voice_session)
+            err_evt = ws.receive_json()
+            assert err_evt["event"] == VoiceEventType.ERROR.value
+            assert err_evt["http_status"] == 422
+            assert err_evt["fail_closed"] is True
+            with pytest.raises(WebSocketDisconnect) as exc_v_dup:
+                ws.receive_json()
+            assert exc_v_dup.value.code == 1003
+
+        # 4) /v1/serving/voice/ws rejeita frame oversized no loop de turno (413/1009).
+        with client.websocket_connect("/v1/serving/voice/ws", headers=auth_headers) as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "tenant-voice-big",
+                    "model": "qwen2.5",
+                    "backend": "vllm",
+                    "language": "pt-BR",
+                }
+            )
+            ws.send_text(json.dumps({"event": "barge_in", "reason": "X" * 600}))
+            err_evt = ws.receive_json()
+            assert err_evt["event"] == VoiceEventType.ERROR.value
+            assert err_evt["http_status"] == 413
+            assert err_evt["fail_closed"] is True
+            with pytest.raises(WebSocketDisconnect) as exc_v_big:
+                ws.receive_json()
+            assert exc_v_big.value.code == 1009
+
+    assert upstream_calls == 0
+    asyncio.run(mock_client.aclose())
+
+
+def test_serving_ws_guard_enforces_origin_strict_json_schema_and_metrics() -> None:
+    """Guarda de borda WS aplica Origin allowlist (1008), limite de frame (1009), JSON estrito (1003), schema fechado e métricas Prometheus."""
+    from starlette.testclient import TestClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            sse_body = (
+                'data: {"choices":[{"delta":{"content":"BLAKE3 "}}]}\n\n'
+                'data: {"choices":[{"delta":{"content":"validado."}}]}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=sse_body.encode("utf-8"),
+            )
+        return httpx.Response(404)
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    cfg = GatewayConfig(
+        vllm_base_url="http://vllm.test",
+        arkhe_ask_url="http://ask.test",
+        citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+        api_bearer_token="ws-edge-secret",
+        allowed_ws_origins=("https://app.arkhe.example",),
+        max_ws_message_bytes=512,
+        rate_limit_requests=60,
+    )
+    app = create_serving_gateway_app(
+        config=cfg,
+        upstream_client=mock_client,
+        run_background_worker=False,
+    )
+
+    valid_headers = {
+        "Authorization": "Bearer ws-edge-secret",
+        "Origin": "https://app.arkhe.example",
+    }
+    evil_origin_headers = {
+        "Authorization": "Bearer ws-edge-secret",
+        "Origin": "https://evil.attacker.example",
+    }
+    missing_origin_headers = {
+        "Authorization": "Bearer ws-edge-secret",
+    }
+
+    with TestClient(app) as client:
+        # 1) Origin malicioso rejeitado fail-closed (1008) em /v1/serving/ws e /v1/serving/voice/ws
+        with pytest.raises(WebSocketDisconnect) as exc_ws_evil:
+            with client.websocket_connect("/v1/serving/ws", headers=evil_origin_headers):
+                pass
+        assert exc_ws_evil.value.code == 1008
+
+        with pytest.raises(WebSocketDisconnect) as exc_ws_missing:
+            with client.websocket_connect("/v1/serving/ws", headers=missing_origin_headers):
+                pass
+        assert exc_ws_missing.value.code == 1008
+
+        with pytest.raises(WebSocketDisconnect) as exc_voice_evil:
+            with client.websocket_connect("/v1/serving/voice/ws", headers=evil_origin_headers):
+                pass
+        assert exc_voice_evil.value.code == 1008
+
+        # 2) Chave JSON duplicada rejeitada fail-closed (1003) em /v1/serving/ws
+        with client.websocket_connect("/v1/serving/ws", headers=valid_headers) as ws:
+            ws.send_text(
+                '{"tenant_id":"t-dup","tenant_id":"t-hijack","model":"qwen2.5","prompt":"ola"}'
+            )
+            err = ws.receive_json()
+            assert err["event"] == StreamEventType.ERROR.value
+            assert err["error_code"] == "duplicate_json_key"
+            assert err["fail_closed"] is True
+            with pytest.raises(WebSocketDisconnect) as exc_dup:
+                ws.receive_json()
+            assert exc_dup.value.code == 1003
+
+        # 3) Chave JSON duplicada rejeitada fail-closed (1003) em /v1/serving/voice/ws
+        with client.websocket_connect("/v1/serving/voice/ws", headers=valid_headers) as ws:
+            ws.send_text('{"tenant_id":"t-dup","tenant_id":"t-hijack","model":"qwen2.5"}')
+            err = ws.receive_json()
+            assert err["event"] == VoiceEventType.ERROR.value
+            assert err["error_code"] == "duplicate_json_key"
+            assert err["fail_closed"] is True
+            with pytest.raises(WebSocketDisconnect) as exc_voice_dup:
+                ws.receive_json()
+            assert exc_voice_dup.value.code == 1003
+
+        # 4) Campo extra proibido por ConfigDict(extra="forbid") rejeitado (1003) em /v1/serving/ws e /v1/serving/voice/ws
+        with client.websocket_connect("/v1/serving/ws", headers=valid_headers) as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "t-extra",
+                    "model": "qwen2.5",
+                    "prompt": "ola",
+                    "unknown_extra_field": True,
+                }
+            )
+            err = ws.receive_json()
+            assert err["event"] == StreamEventType.ERROR.value
+            assert err["error_code"] == "invalid_request"
+            assert err["http_status"] == 422
+            assert err["fail_closed"] is True
+            with pytest.raises(WebSocketDisconnect) as exc_extra:
+                ws.receive_json()
+            assert exc_extra.value.code == 1003
+
+        with client.websocket_connect("/v1/serving/voice/ws", headers=valid_headers) as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "t-extra",
+                    "model": "qwen2.5",
+                    "unknown_extra_field": "nope",
+                }
+            )
+            err = ws.receive_json()
+            assert err["event"] == VoiceEventType.ERROR.value
+            assert err["error_code"] == "invalid_voice_session"
+            assert err["http_status"] == 422
+            assert err["fail_closed"] is True
+            with pytest.raises(WebSocketDisconnect) as exc_voice_extra:
+                ws.receive_json()
+            assert exc_voice_extra.value.code == 1003
+
+        # 5) Frame acima de max_ws_message_bytes rejeitado (1009) em /v1/serving/ws e /v1/serving/voice/ws
+        oversized_prompt = "A" * 1024
+        with client.websocket_connect("/v1/serving/ws", headers=valid_headers) as ws:
+            ws.send_text(
+                json.dumps(
+                    {
+                        "tenant_id": "t-big",
+                        "model": "qwen2.5",
+                        "prompt": oversized_prompt,
+                    }
+                )
+            )
+            err = ws.receive_json()
+            assert err["event"] == StreamEventType.ERROR.value
+            assert err["error_code"] == "ws_frame_too_large"
+            assert err["http_status"] == 413
+            assert err["fail_closed"] is True
+            with pytest.raises(WebSocketDisconnect) as exc_big:
+                ws.receive_json()
+            assert exc_big.value.code == 1009
+
+        with client.websocket_connect("/v1/serving/voice/ws", headers=valid_headers) as ws:
+            ws.send_text(
+                json.dumps(
+                    {
+                        "tenant_id": "t-big",
+                        "model": "qwen2.5",
+                        "system_prompt": oversized_prompt,
+                    }
+                )
+            )
+            err = ws.receive_json()
+            assert err["event"] == VoiceEventType.ERROR.value
+            assert err["error_code"] == "ws_frame_too_large"
+            assert err["http_status"] == 413
+            assert err["fail_closed"] is True
+            with pytest.raises(WebSocketDisconnect) as exc_voice_big:
+                ws.receive_json()
+            assert exc_voice_big.value.code == 1009
+
+        # 6) Requisição válida com Origin permitido funciona normalmente
+        with client.websocket_connect("/v1/serving/ws", headers=valid_headers) as ws:
+            ws.send_json(
+                {
+                    "tenant_id": "t-ok",
+                    "model": "qwen2.5",
+                    "backend": "vllm",
+                    "prompt": "Qual hash?",
+                    "evidence": [{"id": "ev-1", "text": "BLAKE3 validado."}],
+                }
+            )
+            events: list[dict[str, Any]] = []
+            while True:
+                ev = ws.receive_json()
+                events.append(ev)
+                if ev["event"] in {"done", "citation_rejected", "error"}:
+                    break
+            assert events[-1]["event"] == StreamEventType.DONE.value
+
+        # 7) Endpoint /metrics expõe arkhe_serving_ws_rejections_total{route,reason}
+        metrics_resp = client.get("/metrics")
+        assert metrics_resp.status_code == 200
+        body = metrics_resp.text
+        assert "# TYPE arkhe_serving_ws_rejections_total counter" in body
+        assert (
+            'arkhe_serving_ws_rejections_total{route="/v1/serving/ws",reason="origin_denied"} 2'
+            in body
+        )
+        assert (
+            'arkhe_serving_ws_rejections_total{route="/v1/serving/ws",reason="duplicate_key"} 1'
+            in body
+        )
+        assert (
+            'arkhe_serving_ws_rejections_total{route="/v1/serving/ws",reason="schema_invalid"} 1'
+            in body
+        )
+        assert (
+            'arkhe_serving_ws_rejections_total{route="/v1/serving/ws",reason="frame_too_large"} 1'
+            in body
+        )
+        assert (
+            'arkhe_serving_ws_rejections_total{route="/v1/serving/voice/ws",reason="origin_denied"} 1'
+            in body
+        )
+        assert (
+            'arkhe_serving_ws_rejections_total{route="/v1/serving/voice/ws",reason="duplicate_key"} 1'
+            in body
+        )
+        assert (
+            'arkhe_serving_ws_rejections_total{route="/v1/serving/voice/ws",reason="schema_invalid"} 1'
+            in body
+        )
+        assert (
+            'arkhe_serving_ws_rejections_total{route="/v1/serving/voice/ws",reason="frame_too_large"} 1'
+            in body
+        )
+
+    asyncio.run(mock_client.aclose())
