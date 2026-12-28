@@ -12,6 +12,7 @@ use arkhe_safety_daemon::{
     sim_bridge::SimBridgeSession,
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
+use arkhe_safety_protocol::read_bounded_file_to_string;
 use arkhe_safety_transport::{load_required_signing_key, parse_verifying_key_hex};
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -138,6 +139,9 @@ fn touch_heartbeat(path: &Path) {
     let _ = std::fs::write(path, payload);
 }
 
+/// Limite máximo de bytes aceitos ao carregar arquivos de chave pública Ed25519 em hex.
+const MAX_VERIFYING_KEY_FILE_BYTES: u64 = 4 * 1024;
+
 fn load_command_verifying_key(
     hex_arg: Option<&String>,
     file_arg: Option<&PathBuf>,
@@ -147,7 +151,7 @@ fn load_command_verifying_key(
         return parse_verifying_key_hex(hex_str).map_err(|e| e.to_string());
     }
     if let Some(path) = file_arg {
-        let raw = std::fs::read_to_string(path)
+        let raw = read_bounded_file_to_string(path, MAX_VERIFYING_KEY_FILE_BYTES)
             .map_err(|e| format!("failed to read verifying key file {}: {e}", path.display()))?;
         return parse_verifying_key_hex(&raw).map_err(|e| e.to_string());
     }
@@ -158,8 +162,11 @@ fn load_command_verifying_key(
     }
     if let Ok(env_file) = std::env::var("ARKHE_SAFETY_VERIFYING_KEY_FILE") {
         if !env_file.trim().is_empty() {
-            let raw = std::fs::read_to_string(env_file.trim())
-                .map_err(|e| format!("failed to read ARKHE_SAFETY_VERIFYING_KEY_FILE: {e}"))?;
+            let raw = read_bounded_file_to_string(
+                Path::new(env_file.trim()),
+                MAX_VERIFYING_KEY_FILE_BYTES,
+            )
+            .map_err(|e| format!("failed to read ARKHE_SAFETY_VERIFYING_KEY_FILE: {e}"))?;
             return parse_verifying_key_hex(&raw).map_err(|e| e.to_string());
         }
     }
@@ -219,7 +226,7 @@ fn main() -> Result<(), String> {
         let vk = if let Some(hex_str) = args.verifying_key_hex.as_ref() {
             parse_verifying_key_hex(hex_str).map_err(|e| e.to_string())?
         } else if let Some(file_path) = args.verifying_key_file.as_ref() {
-            let raw = std::fs::read_to_string(file_path)
+            let raw = read_bounded_file_to_string(file_path, MAX_VERIFYING_KEY_FILE_BYTES)
                 .map_err(|e| format!("failed to read verifying key file: {e}"))?;
             parse_verifying_key_hex(&raw).map_err(|e| e.to_string())?
         } else {
