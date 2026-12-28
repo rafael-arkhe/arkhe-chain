@@ -752,6 +752,169 @@ class EuAiActGpaiComplianceTests(unittest.TestCase):
                 msg=f"Esperava rejeição fail-closed para surrogate decodificado: {v_surrogate}",
             )
 
+    def test_fails_closed_when_provider_deployer_boundary_or_serious_incident_notification_missing(
+        self,
+    ) -> None:
+        """Teste consumidor fail-closed (G-03 / G-06): exige fronteira provider/deployer e notificação de incidentes graves."""
+        self.assertIn("provider_deployer_boundary", ceag.REQUIRED_ART_53_1_A_B_FIELDS)
+        self.assertIn("downstream_information_package", ceag.REQUIRED_ART_53_1_A_B_FIELDS)
+        self.assertIn("serious_incident_notification", ceag.REQUIRED_ART_55_FIELDS)
+
+        package_path = ROOT / ceag.DEFAULT_PACKAGE_REL
+        base_payload = json.loads(package_path.read_text(encoding="utf-8"))
+
+        # Pacote base real deve conter os novos blocos válidos e passar sem violações
+        self.assertEqual(
+            ceag.validate_package_structure(base_payload, repo_root=ROOT),
+            [],
+            msg="Pacote base real deve satisfazer os controles G-03 e G-06.",
+        )
+
+        # 1. Remoção de provider_deployer_boundary -> falha fechado
+        no_boundary = json.loads(json.dumps(base_payload))
+        no_boundary["art_53_1_a_b_technical_dossier"].pop("provider_deployer_boundary", None)
+        v_no_boundary = ceag.validate_package_structure(no_boundary, repo_root=ROOT)
+        self.assertTrue(
+            any(
+                v.code == ceag.ERR_MISSING_REQUIRED_FIELD
+                and "provider_deployer_boundary" in v.field
+                for v in v_no_boundary
+            ),
+            msg=v_no_boundary,
+        )
+
+        # 2. Remoção de subcampos obrigatórios em provider_deployer_boundary -> falha fechado
+        for sub_key in ("provider_responsibilities", "deployer_responsibilities"):
+            missing_sub = json.loads(json.dumps(base_payload))
+            missing_sub["art_53_1_a_b_technical_dossier"]["provider_deployer_boundary"].pop(
+                sub_key, None
+            )
+            v_sub = ceag.validate_package_structure(missing_sub, repo_root=ROOT)
+            self.assertTrue(
+                any(
+                    v.code == ceag.ERR_MISSING_REQUIRED_FIELD and sub_key in v.field for v in v_sub
+                ),
+                msg=f"Esperava falha para ausência de {sub_key}: {v_sub}",
+            )
+
+        # 3. Remoção de downstream_information_package ou seus subcampos / caminho inexistente -> falha fechado
+        no_downstream = json.loads(json.dumps(base_payload))
+        no_downstream["art_53_1_a_b_technical_dossier"].pop("downstream_information_package", None)
+        v_no_downstream = ceag.validate_package_structure(no_downstream, repo_root=ROOT)
+        self.assertTrue(
+            any(
+                v.code == ceag.ERR_MISSING_REQUIRED_FIELD
+                and "downstream_information_package" in v.field
+                for v in v_no_downstream
+            ),
+            msg=v_no_downstream,
+        )
+
+        for sub_key in ("downstream_handoff_artifacts", "update_notification_channel"):
+            missing_sub = json.loads(json.dumps(base_payload))
+            missing_sub["art_53_1_a_b_technical_dossier"]["downstream_information_package"].pop(
+                sub_key, None
+            )
+            v_sub = ceag.validate_package_structure(missing_sub, repo_root=ROOT)
+            self.assertTrue(
+                any(
+                    v.code == ceag.ERR_MISSING_REQUIRED_FIELD and sub_key in v.field for v in v_sub
+                ),
+                msg=f"Esperava falha para ausência de {sub_key}: {v_sub}",
+            )
+
+        broken_handoff = json.loads(json.dumps(base_payload))
+        broken_handoff["art_53_1_a_b_technical_dossier"]["downstream_information_package"][
+            "downstream_handoff_artifacts"
+        ] = ["docs/compliance/NON_EXISTENT_HANDOFF.md"]
+        v_broken_handoff = ceag.validate_package_structure(broken_handoff, repo_root=ROOT)
+        self.assertTrue(
+            any(
+                v.code == ceag.ERR_REFERENCED_PATH_MISSING
+                and v.path == "docs/compliance/NON_EXISTENT_HANDOFF.md"
+                for v in v_broken_handoff
+            ),
+            msg=v_broken_handoff,
+        )
+
+        # 4. Remoção de serious_incident_notification -> falha fechado
+        no_incident_notif = json.loads(json.dumps(base_payload))
+        no_incident_notif["art_55_systemic_risk_mitigation"].pop(
+            "serious_incident_notification", None
+        )
+        v_no_notif = ceag.validate_package_structure(no_incident_notif, repo_root=ROOT)
+        self.assertTrue(
+            any(
+                v.code == ceag.ERR_MISSING_REQUIRED_FIELD
+                and "serious_incident_notification" in v.field
+                for v in v_no_notif
+            ),
+            msg=v_no_notif,
+        )
+
+        # 5. Remoção de subcampos obrigatórios em serious_incident_notification -> falha fechado
+        for sub_key in (
+            "severity_criteria",
+            "notification_sla_hours",
+            "authority_channel",
+            "downstream_notification_procedure",
+            "last_verified_drill_ref",
+        ):
+            missing_sub = json.loads(json.dumps(base_payload))
+            missing_sub["art_55_systemic_risk_mitigation"]["serious_incident_notification"].pop(
+                sub_key, None
+            )
+            v_sub = ceag.validate_package_structure(missing_sub, repo_root=ROOT)
+            self.assertTrue(
+                any(
+                    v.code == ceag.ERR_MISSING_REQUIRED_FIELD and sub_key in v.field for v in v_sub
+                ),
+                msg=f"Esperava falha para ausência de {sub_key}: {v_sub}",
+            )
+
+        # 6. notification_sla_hours inválido (0, negativo, bool, float, string) -> falha fechado
+        for bad_sla in (0, -24, True, 24.5, "24"):
+            bad_sla_payload = json.loads(json.dumps(base_payload))
+            bad_sla_payload["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
+                "notification_sla_hours"
+            ] = bad_sla
+            v_sla = ceag.validate_package_structure(bad_sla_payload, repo_root=ROOT)
+            self.assertTrue(
+                any(
+                    v.code == ceag.ERR_INVALID_FIELD_VALUE and "notification_sla_hours" in v.field
+                    for v in v_sla
+                ),
+                msg=f"Esperava rejeição fail-closed para notification_sla_hours={bad_sla!r}: {v_sla}",
+            )
+
+        # 7. last_verified_drill_ref com âncora inexistente ou arquivo inexistente -> falha fechado
+        bad_anchor = json.loads(json.dumps(base_payload))
+        bad_anchor["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
+            "last_verified_drill_ref"
+        ] = "ops/runbooks/ir-playbooks.md#secao-inexistente-g06"
+        v_anchor = ceag.validate_package_structure(bad_anchor, repo_root=ROOT)
+        self.assertTrue(
+            any(
+                v.code == ceag.ERR_INVALID_FIELD_VALUE and "last_verified_drill_ref" in v.field
+                for v in v_anchor
+            ),
+            msg=v_anchor,
+        )
+
+        bad_drill_file = json.loads(json.dumps(base_payload))
+        bad_drill_file["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
+            "last_verified_drill_ref"
+        ] = "ops/runbooks/NON_EXISTENT_DRILL.md"
+        v_drill_file = ceag.validate_package_structure(bad_drill_file, repo_root=ROOT)
+        self.assertTrue(
+            any(
+                v.code == ceag.ERR_REFERENCED_PATH_MISSING
+                and v.path == "ops/runbooks/NON_EXISTENT_DRILL.md"
+                for v in v_drill_file
+            ),
+            msg=v_drill_file,
+        )
+
 
 class NistAiRmfMatrixTests(unittest.TestCase):
     """Testes de contrato e consumidor fail-closed para NIST AI RMF 1.0 e AI 600-1."""
@@ -833,7 +996,7 @@ class NistAiRmfMatrixTests(unittest.TestCase):
         )
 
     def test_validate_matrix_file_rejects_f01_strict_json_violations(self) -> None:
-        """Teste consumidor fail-first (F0.1): validate_matrix_file rejeita duplicata, NFC/NFD, não-finitos e surrogates."""
+        """Teste consumidor fail-first (F0.1): validate_matrix_file rejeita duplicatas, NFC/NFD, NaN/Infinity/1e309/-1e309 e surrogates em chave/valor."""
         matrix_raw = (ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8")
         anchor = f'"schema_version": "{nist_rmf.SCHEMA_VERSION}"'
         self.assertIn(anchor, matrix_raw)
@@ -841,7 +1004,19 @@ class NistAiRmfMatrixTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
 
-            # 1. Chave "status" duplicada -> NIST_MATRIX_JSON_DUPLICATE_KEY e exit code != 0
+            # 1a. Chave duplicada de topo (schema_version) -> NIST_MATRIX_JSON_DUPLICATE_KEY
+            dup_top_raw = matrix_raw.replace(
+                anchor,
+                f'"schema_version": "0.0", {anchor}',
+                1,
+            )
+            self.assertNotEqual(dup_top_raw, matrix_raw)
+            dup_top_file = td_path / "dup_top.json"
+            dup_top_file.write_text(dup_top_raw, encoding="utf-8")
+            v_dup_top = nist_rmf.validate_matrix_file(dup_top_file, ROOT)
+            self.assertEqual([v.code for v in v_dup_top], [nist_rmf.ERR_MATRIX_JSON_DUPLICATE_KEY])
+
+            # 1b. Chave "status" duplicada -> NIST_MATRIX_JSON_DUPLICATE_KEY e exit code != 0
             dup_raw = matrix_raw.replace(
                 anchor,
                 f'{anchor}, "status": "PLANNED", "status": "IMPLEMENTED"',
@@ -859,6 +1034,21 @@ class NistAiRmfMatrixTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 rc_dup = nist_rmf.main(["--root", str(ROOT), "--matrix", str(dup_file)])
             self.assertNotEqual(rc_dup, 0)
+
+            # 1c. Chave duplicada crítica aninhada (control_status) -> rejeitada fail-closed
+            dup_nested_raw = matrix_raw.replace(
+                '"control_status": "IMPLEMENTED"',
+                '"control_status": "PLANNED", "control_status": "IMPLEMENTED"',
+                1,
+            )
+            self.assertNotEqual(dup_nested_raw, matrix_raw)
+            dup_nested_file = td_path / "dup_nested.json"
+            dup_nested_file.write_text(dup_nested_raw, encoding="utf-8")
+            v_dup_nested = nist_rmf.validate_matrix_file(dup_nested_file, ROOT)
+            self.assertEqual(
+                [v.code for v in v_dup_nested],
+                [nist_rmf.ERR_MATRIX_JSON_DUPLICATE_KEY],
+            )
 
             # 2. Colisão Unicode NFC/NFD ("ref_e\u0301" vs "ref_\u00e9") -> NIST_MATRIX_JSON_NFC_KEY_COLLISION
             nfc_raw = matrix_raw.replace(
@@ -879,7 +1069,7 @@ class NistAiRmfMatrixTests(unittest.TestCase):
             self.assertNotEqual(rc_nfc, 0)
 
             # 3. Constantes não-finitas e overflow IEEE-754 -> NIST_MATRIX_JSON_NON_FINITE_CONSTANT
-            for token in ("NaN", "Infinity", "-Infinity", "1e309"):
+            for token in ("NaN", "Infinity", "-Infinity", "1e309", "-1e309"):
                 nf_raw = matrix_raw.replace(
                     anchor,
                     f'{anchor}, "_non_finite_probe": {token}',
@@ -897,23 +1087,39 @@ class NistAiRmfMatrixTests(unittest.TestCase):
                     rc_nf = nist_rmf.main(["--root", str(ROOT), "--matrix", str(nf_file)])
                 self.assertNotEqual(rc_nf, 0)
 
-            # 4. Surrogate isolado ("\ud800") -> NIST_MATRIX_INVALID_JSON e exit code != 0
-            surrogate_raw = matrix_raw.replace(
+            # 4. Surrogates UTF-16 isolados em valor e em chave ("\ud800") -> NIST_MATRIX_INVALID_JSON e exit code != 0
+            surrogate_val_raw = matrix_raw.replace(
                 anchor,
-                f'{anchor}, "_surrogate_probe": "\\ud800"',
+                f'{anchor}, "_surrogate_value_probe": "\\ud800"',
                 1,
             )
-            surrogate_file = td_path / "isolated_surrogate.json"
-            surrogate_file.write_text(surrogate_raw, encoding="utf-8")
-            v_surrogate = nist_rmf.validate_matrix_file(surrogate_file, ROOT)
+            surrogate_val_file = td_path / "surrogate_value.json"
+            surrogate_val_file.write_text(surrogate_val_raw, encoding="utf-8")
+            v_surrogate_val = nist_rmf.validate_matrix_file(surrogate_val_file, ROOT)
             self.assertEqual(
-                [v.code for v in v_surrogate],
+                [v.code for v in v_surrogate_val],
                 [nist_rmf.ERR_MATRIX_INVALID_JSON],
-                msg=f"Esperava rejeição fail-closed para surrogate isolado: {v_surrogate}",
+                msg=f"Esperava rejeição fail-closed para surrogate em valor: {v_surrogate_val}",
             )
             with contextlib.redirect_stderr(io.StringIO()):
-                rc_surrogate = nist_rmf.main(["--root", str(ROOT), "--matrix", str(surrogate_file)])
+                rc_surrogate = nist_rmf.main(
+                    ["--root", str(ROOT), "--matrix", str(surrogate_val_file)]
+                )
             self.assertNotEqual(rc_surrogate, 0)
+
+            surrogate_key_raw = matrix_raw.replace(
+                anchor,
+                f'{anchor}, "\\ud800": "surrogate_key"',
+                1,
+            )
+            surrogate_key_file = td_path / "surrogate_key.json"
+            surrogate_key_file.write_text(surrogate_key_raw, encoding="utf-8")
+            v_surrogate_key = nist_rmf.validate_matrix_file(surrogate_key_file, ROOT)
+            self.assertEqual(
+                [v.code for v in v_surrogate_key],
+                [nist_rmf.ERR_MATRIX_INVALID_JSON],
+                msg=f"Esperava rejeição fail-closed para surrogate em chave: {v_surrogate_key}",
+            )
 
 
 if __name__ == "__main__":
