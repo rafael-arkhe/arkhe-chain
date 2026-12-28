@@ -156,7 +156,8 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
   });
 
   test('UsfSubTabs: navegação por teclado (ArrowRight/ArrowLeft/Home/End), roving tabIndex, aria-controls/tabpanel e WCAG 2.2 AA', async ({ page }) => {
-    await loginAs(page, 'owner', '/usf?view=policy');
+    await loginAs(page, 'owner', '/usf');
+    await page.goto('/usf?view=policy');
 
     const tablist = page.getByRole('tablist', { name: /Abas do Policy & Mount Manager/i });
     await expect(tablist).toBeVisible();
