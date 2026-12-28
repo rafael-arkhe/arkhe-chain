@@ -13,6 +13,22 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
 
 SPEC_REL = "docs/specs/AACA-EST-001-CANONICAL.md"
+SHA256_HEX_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}$")
+REQUIRED_MANIFEST_PATHS: frozenset[str] = frozenset(
+    {
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/README.md",
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/B0-DOSSIER.md",
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/THRESHOLD-RESOLUTION-MATRIX.md",
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/threshold-matrix.json",
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/AUDITOR-REPORT-TEMPLATE.md",
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/verify_handoff.py",
+        "docs/specs/AACA-EST-001-CANONICAL.md",
+        "config/release-gates.json",
+        "config/capability-status.json",
+        "formal/constitutional_invariants.json",
+    }
+)
+VALID_HUMAN_APPROVAL_STATES: frozenset[str] = frozenset({"PENDING", "APPROVED", "REJECTED"})
 FORBIDDEN_PATTERNS = (
     ("forbidden_marker", re.compile(r"\b(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\b")),
     ("null_sha256", re.compile(r"\b0{64}\b")),
@@ -78,6 +94,37 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def validate_manifest_entries(manifest_text: str, repo_root: Path) -> int:
+    """Valida integridade fechada do MANIFEST.sha256 em passagem única O(k).
+
+    Contrato:
+    - Rejeita formato inválido, digest fora de `SHA256_HEX_RE` ou digest nulo (`0*64`).
+    - Rejeita caminhos absolutos, segmentos `..`, symlinks/resoluções fora de `repo_root`
+      e entradas duplicadas.
+    - Exige `checked > 0` e cobertura integral de `REQUIRED_MANIFEST_PATHS`.
+    - Lança `ValueError` em qualquer violação; retorna a contagem de arquivos verificados.
+    """
+    raise NotImplementedError("contrato declarado; implementação na etapa seguinte")
+
+
+def validate_threshold_matrix_est_i12(
+    matrix: dict[str, Any],
+    expected_entries_count: int,
+) -> tuple[int, int]:
+    """Recomputa EST-I12 em passagem única O(m) sobre `matrix["entries"]`.
+
+    Contrato:
+    - Valida que `entries` é lista com tamanho `expected_entries_count` e que cada item é `dict`.
+    - Exige `human_approval` em `VALID_HUMAN_APPROVAL_STATES`, `approved_value is None`
+      para `PENDING`/`REJECTED` e `approved_value is not None` para `APPROVED`.
+    - Recomputa `(computed_pending, computed_approved)` e rejeita divergência contra
+      `pending_count`/`approved_count` ou `computed_pending > 0` sem
+      `est_i12_blocks_promotion is True`.
+    - Lança `ValueError` em qualquer violação; retorna `(computed_pending, computed_approved)`.
+    """
+    raise NotImplementedError("contrato declarado; implementação na etapa seguinte")
 
 
 def fail(msg: str) -> None:
