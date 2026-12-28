@@ -90,7 +90,7 @@ use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     env,
     net::SocketAddr,
     sync::{
@@ -242,6 +242,105 @@ fn compute_nearest_rank_percentile_ms(sorted_samples: &[u64], percentile: usize)
         .div_ceil(100);
     let idx = rank.saturating_sub(1).min(sorted_samples.len() - 1);
     sorted_samples[idx]
+}
+
+/// Limite máximo de instâncias rastreadas simultaneamente na janela de divergência de calibração ACAL.
+pub const MAX_TRACKED_CALIBRATION_INSTANCES: usize = 1024;
+
+/// Limite máximo de amostras retidas na janela deslizante de latência de revogação em cascata Seam S7.
+pub const MAX_CASCADE_LATENCY_SAMPLES: usize = 4096;
+
+/// Rastreador limitado (`O(K)` espaço, `O(log K)` atualização/evicção FIFO, `O(1)` amortizado para
+/// leitura de `min`/`max`) de erros de calibração ACAL entre instâncias federadas.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+struct BoundedCalibrationTracker {
+    values: HashMap<String, u64>,
+    insertion_order: VecDeque<String>,
+    value_counts: BTreeMap<u64, usize>,
+    max_instances: usize,
+}
+
+#[allow(dead_code)]
+impl BoundedCalibrationTracker {
+    /// Cria um rastreador limitado ao teto padrão [`MAX_TRACKED_CALIBRATION_INSTANCES`].
+    fn new() -> Self {
+        Self::with_max_instances(MAX_TRACKED_CALIBRATION_INSTANCES)
+    }
+
+    /// Cria um rastreador com teto explícito (`>= 1`) de instâncias ativas.
+    fn with_max_instances(max_instances: usize) -> Self {
+        let cap = max_instances.max(1);
+        Self {
+            values: HashMap::with_capacity(cap.min(MAX_TRACKED_CALIBRATION_INSTANCES)),
+            insertion_order: VecDeque::with_capacity(cap.min(MAX_TRACKED_CALIBRATION_INSTANCES)),
+            value_counts: BTreeMap::new(),
+            max_instances: cap,
+        }
+    }
+
+    /// Registra ou atualiza o erro de calibração (`e6`) de `instance_id` com evicção FIFO determinística.
+    fn record(&mut self, _instance_id: String, _error_e6: u64) {
+        unimplemented!("implementado no commit de implementação")
+    }
+
+    /// Retorna o número atual de instâncias rastreadas na janela limitada.
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Retorna a dispersão (`max - min`) em `O(1)` amortizado quando há ao menos 2 instâncias ativas.
+    fn spread(&self) -> Option<u64> {
+        unimplemented!("implementado no commit de implementação")
+    }
+}
+
+/// Janela deslizante limitada (`O(1)` inserção, `O(W)` espaço, `O(W log W)` snapshot com `W <= 4096`)
+/// para amostras de latência de revogação em cascata Seam S7.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+struct BoundedCascadeLatencyWindow {
+    samples: VecDeque<u64>,
+    max_samples: usize,
+    total_recorded: u64,
+}
+
+#[allow(dead_code)]
+impl BoundedCascadeLatencyWindow {
+    /// Cria uma janela limitada ao teto padrão [`MAX_CASCADE_LATENCY_SAMPLES`].
+    fn new() -> Self {
+        Self::with_max_samples(MAX_CASCADE_LATENCY_SAMPLES)
+    }
+
+    /// Cria uma janela com teto explícito (`>= 1`) de amostras retidas.
+    fn with_max_samples(max_samples: usize) -> Self {
+        let cap = max_samples.max(1);
+        Self {
+            samples: VecDeque::with_capacity(cap.min(MAX_CASCADE_LATENCY_SAMPLES)),
+            max_samples: cap,
+            total_recorded: 0,
+        }
+    }
+
+    /// Registra uma nova amostra em `O(1)`, descartando a mais antiga quando o teto é atingido.
+    fn record(&mut self, _elapsed_ms: u64) {
+        unimplemented!("implementado no commit de implementação")
+    }
+
+    /// Copia e ordena as amostras atualmente retidas (no máximo `W <= 4096`).
+    fn sorted_samples(&self) -> Vec<u64> {
+        unimplemented!("implementado no commit de implementação")
+    }
+
+    /// Retorna a quantidade de amostras atualmente retidas na janela.
+    fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Retorna o total acumulado de amostras registradas desde a criação da janela.
+    fn total_recorded(&self) -> u64 {
+        self.total_recorded
+    }
 }
 
 /// Estado unificado e indivisível da cadeia de auditoria correlacionada (`logical_clock` + `last_audit_hash`).
