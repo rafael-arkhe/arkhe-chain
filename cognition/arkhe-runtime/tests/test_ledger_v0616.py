@@ -3374,6 +3374,102 @@ def test_quarantine_and_recover_rotated_segment_with_torn_tail_and_approved_resu
     assert rec2_led.verify_writable_state()["event_count"] == 5
 
 
+def test_recovered_rotated_segment_never_bricks_on_rotation(tmp_path: Path) -> None:
+    """Guardrail #1 (Rank 2): segmento rotacionado recuperado re-ancora em segment_id=0, passa verify_chain() e nunca gera ARCHIVED_SEGMENT_SEQUENCE_GAP ao rotacionar; rotação sem base 0 falha fechado com V0617_ROTATION_REQUIRES_RESEGMENTATION."""
+    from arkhe_runtime.ledger_v0616.contracts import V0617_ROTATION_REQUIRES_RESEGMENTATION
+    from arkhe_runtime.ledger_v0616.ledger_v0616 import (
+        archived_segment_path,
+        rotation_intent_journal_path,
+    )
+
+    work_dir = str(tmp_path / "rot_reanchor_rank2")
+    os.makedirs(work_dir, exist_ok=True)
+    signers, ts = _build_signers_and_trust_store()
+    anc_p = os.path.join(work_dir, "anchor.json")
+    anc = AnchorAuthorityService(
+        anc_p, ts, authority_signer=signers["anchor"], allowed_root=work_dir
+    )
+    anc.initialize_empty_registry()
+
+    # 1. Cria ledger primário, rotaciona para segment_id=1, grava eventos e injeta cauda truncada
+    orig_p = os.path.join(work_dir, "primary.jsonl")
+    register_new_ledger(orig_p, anc, ledger_id="led-rank2-orig")
+    led = LedgerV0616(orig_p, anc, max_events_per_segment=4, auto_rotate_segments=False)
+    for idx in range(4):
+        led.transition(f"p0-{idx}", f"H-P0-{idx}", "CREATE", "INIT", signer=signers["orchestrator"])
+    cp_orig = led.rotate_segment()
+    assert cp_orig.segment_id == 1
+    assert cp_orig.base_sequence == 4
+
+    led.transition("p1-0", "H-P1-0", "CREATE", "INIT", signer=signers["orchestrator"])
+    led.transition("p1-1", "H-P1-1", "CREATE", "INIT", signer=signers["orchestrator"])
+    write_append_fsync(orig_p, b'{"corrupt_torn_tail_rank2')
+
+    # 2. Recupera segmento rotacionado: cabeçalho DEVE ser re-ancorado para segment_id=0 e ledger_id=recovered
+    quar_p = os.path.join(work_dir, "primary.quarantine.jsonl")
+    rec_p = os.path.join(work_dir, "recovered.jsonl")
+    manifest = quarantine_and_recover_segment(
+        orig_p, quar_p, rec_p, anc, recovered_ledger_id="led-rank2-recovered"
+    )
+    assert manifest["valid_events_recovered"] == 6
+
+    rec_lines = Path(rec_p).read_bytes().splitlines(keepends=True)
+    header_obj = json.loads(rec_lines[0].decode("utf-8"))
+    assert header_obj["record_kind"] == "SEGMENT_CHECKPOINT"
+    assert header_obj["segment_id"] == 0
+    assert header_obj["ledger_id"] == "led-rank2-recovered"
+    assert header_obj["base_sequence"] == 4
+    assert header_obj["prev_segment_file_sha256"] == cp_orig.prev_segment_file_sha256
+
+    rec_led = LedgerV0616(rec_p, anc, max_events_per_segment=3, auto_rotate_segments=True)
+    rec_led.resume_from_recovery(signers["approver"], True)
+
+    # 3. verify_chain() DEVE passar no ledger recuperado ANTES da rotação (sem SEGMENT_0_MUST_NOT_HAVE_CHECKPOINT / CHECKPOINT_LEDGER_ID_MISMATCH)
+    chain_before = rec_led.verify_chain()
+    assert chain_before["verified"] is True
+    assert chain_before["segment_count"] == 1
+    assert chain_before["active_segment_id"] == 0
+    assert chain_before["total_event_count"] == 6
+
+    # 4. Rotação manual cria .seg.000000.jsonl e segment_id=1 sem ARCHIVED_SEGMENT_SEQUENCE_GAP
+    cp_after_rot1 = rec_led.rotate_segment()
+    assert cp_after_rot1.segment_id == 1
+    assert cp_after_rot1.ledger_id == "led-rank2-recovered"
+    assert cp_after_rot1.base_sequence == 6
+    assert os.path.isfile(archived_segment_path(rec_p, 0))
+
+    chain_after_rot1 = rec_led.verify_chain()
+    assert chain_after_rot1["verified"] is True
+    assert chain_after_rot1["segment_count"] == 2
+    assert chain_after_rot1["active_segment_id"] == 1
+    assert chain_after_rot1["total_event_count"] == 6
+
+    # 5. Auto-rotação subsequente (auto_rotate_segments=True) continua operando normalmente até segment_id=2
+    for idx in range(4):
+        rec_led.transition(
+            f"r2-{idx}", f"H-R2-{idx}", "CREATE", "INIT", signer=signers["orchestrator"]
+        )
+    assert os.path.isfile(archived_segment_path(rec_p, 1))
+    chain_after_rot2 = rec_led.verify_chain()
+    assert chain_after_rot2["verified"] is True
+    assert chain_after_rot2["segment_count"] == 3
+    assert chain_after_rot2["active_segment_id"] == 2
+    assert chain_after_rot2["total_event_count"] == 10
+
+    # 6. Defesa em profundidade fail-closed: tentar rotacionar segmento com segment_id > 0 sem base 0 arquivada
+    # DEVE falhar fechado com V0617_ROTATION_REQUIRES_RESEGMENTATION ANTES de gravar .rotation_intent.json ou .seg.000001.jsonl
+    legacy_p = os.path.join(work_dir, "legacy_no_base0.jsonl")
+    register_new_ledger(legacy_p, anc, ledger_id="led-rank2-legacy")
+    legacy_led = LedgerV0616(legacy_p, anc, max_events_per_segment=4, auto_rotate_segments=False)
+    legacy_led.transition("lg-0", "H-LG-0", "CREATE", "INIT", signer=signers["orchestrator"])
+    ent, proj, raw_bytes, _ = legacy_led._verify_writable_and_replay_unlocked(allow_cache=False)
+    with pytest.raises(IntegrityError, match=V0617_ROTATION_REQUIRES_RESEGMENTATION):
+        legacy_led._rotate_segment_unlocked(ent, proj, raw_bytes, cp_orig)
+    assert not os.path.lexists(rotation_intent_journal_path(legacy_p))
+    assert not os.path.lexists(archived_segment_path(legacy_p, 1))
+    assert legacy_led.verify_chain()["verified"] is True
+
+
 if __name__ == "__main__":
     base_dir = os.path.dirname(os.path.abspath(__file__))
     ev_dir = os.path.join(base_dir, "evidence")

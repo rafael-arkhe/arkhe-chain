@@ -876,11 +876,13 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "k256",
+ "libc",
  "rand 0.8.8",
  "serde",
  "sha2 0.10.9",
  "subtle",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
@@ -1007,6 +1009,7 @@ name = "arkhe-evm-governance-hub"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-telemetry",
  "axum 0.8.9",
  "hex",
  "reqwest 0.12.28",
@@ -1015,6 +1018,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2163,6 +2167,7 @@ dependencies = [
  "hex",
  "libc",
  "opentelemetry",
+ "opentelemetry_sdk",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

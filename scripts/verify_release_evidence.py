@@ -4414,13 +4414,16 @@ def validate_pol_g1_bundle(
                         continue
                     invalid_share = False
                     for s_idx, share_val in enumerate(shares):
-                        if not _is_strict_bps_int(share_val):
+                        if not _is_strict_bps_int(share_val) or share_val == 0:
                             invalid_share = True
                             _add_error(
                                 errors,
                                 EVIDENCE_POL_G1_BPS_OUT_OF_RANGE,
                                 f"{prefix}.participant_shares_bps.{dim}[{s_idx}]",
-                                f"Participação bps inválida: {share_val!r}",
+                                (
+                                    f"Participação bps inválida: esperado inteiro em "
+                                    f"1..={POL_G1_BPS_MAX} (obtido {share_val!r})"
+                                ),
                             )
                     if not invalid_share:
                         total_bps = sum(shares)

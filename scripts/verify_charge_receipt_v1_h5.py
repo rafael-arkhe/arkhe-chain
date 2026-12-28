@@ -560,15 +560,20 @@ def _reject_non_finite_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant rejected: {token}")
 
 
+def _loads_strict_json(raw_json: str) -> Any:
+    """Decodifica JSON em modo estrito, rejeitando chaves duplicadas e constantes não-finitas."""
+    return json.loads(
+        raw_json,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_non_finite_constant,
+    )
+
+
 def verify_receipt_json_text(raw_json: str) -> dict[str, Any]:
     """Analisa JSON bruto (rejeitando chaves duplicadas, constantes não-finitas e surrogates isolados) e verifica o recibo V1/H5 em modo fail-closed."""
     try:
         _assert_no_lone_surrogates(raw_json)
-        parsed = json.loads(
-            raw_json,
-            object_pairs_hook=_reject_duplicate_keys,
-            parse_constant=_reject_non_finite_constant,
-        )
+        parsed = _loads_strict_json(raw_json)
         _assert_no_lone_surrogates(parsed)
     except (json.JSONDecodeError, ValueError) as exc:
         detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
@@ -730,6 +735,24 @@ class TestVerifyChargeReceiptV1H5(unittest.TestCase):
             with self.assertRaises(ValueError):
                 canonical_json_bytes({"x": non_finite})
 
+    def test_loads_strict_json_contract(self) -> None:
+        self.assertEqual(
+            _loads_strict_json('{"a": 1, "b": [true, "ok"]}'), {"a": 1, "b": [True, "ok"]}
+        )
+
+        with self.assertRaises(ValueError) as dup_ctx:
+            _loads_strict_json('{"a": 1, "a": 2}')
+        self.assertIn("duplicada", str(dup_ctx.exception))
+
+        with self.assertRaises(ValueError) as nested_dup_ctx:
+            _loads_strict_json('{"outer": {"k": 1, "k": 2}}')
+        self.assertIn("duplicada", str(nested_dup_ctx.exception))
+
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.assertRaises(ValueError) as nf_ctx:
+                _loads_strict_json(f'{{"x": {token}}}')
+            self.assertIn(f"non-finite JSON constant rejected: {token}", str(nf_ctx.exception))
+
     def test_rejects_lone_utf16_surrogates_fail_closed(self) -> None:
         import contextlib
         import io
@@ -812,7 +835,7 @@ class TestVerifyChargeReceiptV1H5(unittest.TestCase):
             self.assertIn("surrogate", str(ctx.exception).lower())
 
         # Controle positivo: caractere suplementar válido (par surrogate decodificado) é aceito.
-        decoded_pair = json.loads(r'{"emoji": "\ud83d\ude00"}')
+        decoded_pair = _loads_strict_json(r'{"emoji": "\ud83d\ude00"}')
         self.assertEqual(canonical_json_bytes(decoded_pair), '{"emoji":"😀"}'.encode())
 
         # 4. CLI main() deve emitir veredito JSON FAIL_CLOSED estruturado e retornar código 1.
@@ -828,7 +851,7 @@ class TestVerifyChargeReceiptV1H5(unittest.TestCase):
         ):
             rc = main(["-"])
         self.assertEqual(rc, 1)
-        cli_verdict = json.loads(stdout_buf.getvalue())
+        cli_verdict = _loads_strict_json(stdout_buf.getvalue())
         self.assertEqual(cli_verdict["schema"], EXTERNAL_VERDICT_SCHEMA)
         self.assertEqual(cli_verdict["status"], "FAIL_CLOSED")
         self.assertEqual(cli_verdict["checks_passed"], [])
