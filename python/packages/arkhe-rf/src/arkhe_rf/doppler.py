@@ -4,8 +4,9 @@ Rastreamento e correção Doppler para sinais de satélites LEO.
 Física:
   Δf = (v_radial / c) × f₀
 
-  LEO (~550 km): v_orbital ≈ 7589 m/s
-  A 1,9 GHz: Δf_max ≈ ±50 kHz (horizonte) → 0 Hz (zênite)
+  LEO (~550 km): v_orbital ≈ 7589 m/s, fator esférico R_earth/r ≈ 0,9205
+  A 1,9 GHz: Δf_max ≈ ±44,3 kHz (horizonte) → 0 Hz (zênite),
+             taxa máxima ≈ 0,611 kHz/s (zênite)
 
   O pipeline aceita qualquer valor real — a janela de busca
   de ±300 kHz cobre tanto a estimativa teórica quanto valores
@@ -159,16 +160,26 @@ def estimate_leo_doppler_max(
     altitude_km: float = 550.0,
 ) -> dict:
     """
-    Estima o desvio Doppler máximo para um satélite LEO.
+    Estima o desvio Doppler máximo e a taxa máxima para um satélite LEO
+    em órbita circular sobre a Terra esférica.
 
     Cálculo independente — não depende de documentos externos.
 
+    Contrato físico (geometria esférica exata, r = R_earth + h):
+      - Desvio máximo no horizonte (elevação 0°, cos θ = R_earth / r):
+        Δf_max = (R_earth / r) × (v_orbital / c) × f₀
+      - Taxa máxima no zênite (t = 0, distância inclinada s = h):
+        |d(Δf)/dt|_max = (R_earth / r) × (v_orbital² / (h × c)) × f₀
+
     Args:
         freq_hz: Frequência da portadora em Hz
-        altitude_km: Altitude orbital em km
+        altitude_km: Altitude orbital em km (deve ser estritamente positiva)
 
     Returns:
         Dict com parâmetros Doppler estimados
+
+    Raises:
+        ValueError: Se altitude_km <= 0
     """
     G = _config.GRAVITATIONAL_CONSTANT  # m³/(kg·s²)
     M_earth = _config.EARTH_MASS_KG  # kg
