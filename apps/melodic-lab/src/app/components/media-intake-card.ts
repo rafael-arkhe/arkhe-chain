@@ -164,7 +164,7 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
               class="w-full h-1.5 rounded-full bg-slate-800 border border-slate-500 overflow-hidden"
             >
               <div
-                class="h-full rounded-full transition-all duration-150"
+                class="h-full rounded-full transition-colors duration-150"
                 [class]="accent() === 'amber' ? 'bg-amber-400' : 'bg-rose-400'"
                 [style.width.%]="progressPercent()"
               ></div>

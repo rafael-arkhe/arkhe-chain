@@ -382,14 +382,14 @@ pub fn parse_solana_message_v0(bytes: &[u8]) -> Result<ParsedMessageV0, String> 
 const ALT_SNAPSHOT_DOMAIN: &[u8] = b"ARKHE:SOLANA-ALT-SNAPSHOT:v1\0";
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AltSnapshotAttestation {
     pub key_id: String,
     pub signature_hex: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AddressLookupTableSnapshot {
     pub key: String,
     #[serde(default)]
@@ -454,7 +454,7 @@ pub fn canonical_alt_snapshot_bytes(
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CoveredSwapProgramProfile {
     pub name: String,
     pub discriminator_hex: String,
@@ -479,7 +479,7 @@ pub fn default_allowed_spl_token_programs() -> Vec<String> {
 /// trusted SPL Token/Token-2022 program ownership, `owner == taker`, and absence of `delegate`
 /// and `closeAuthority`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SwapGuardProgramProfile {
     pub program_id: String,
     pub pre_check_discriminator_hex: String,
@@ -497,7 +497,7 @@ pub struct SwapGuardProgramProfile {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SolanaSwapPolicy {
     pub policy_id: String,
     pub network: String,
@@ -2531,7 +2531,7 @@ pub const RECON_MESSAGE_MISMATCH: &str = "MESSAGE_MISMATCH";
 pub const RECON_INSUFFICIENT_CONFIRMATION: &str = "INSUFFICIENT_CONFIRMATION";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TokenBalanceSnapshot {
     pub account_index: usize,
     pub mint: String,
@@ -2542,7 +2542,7 @@ pub struct TokenBalanceSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OnChainConfirmationEvidence {
     pub network: String,
     pub signature: String,

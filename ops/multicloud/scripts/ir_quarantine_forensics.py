@@ -58,12 +58,10 @@ QUARANTINE_LABEL_KEY = "arkhe.io/quarantine"
 QUARANTINE_LABEL_VALUE = "true"
 HOST_QUARANTINE_LABEL_KEY = "arkhe.io/host-quarantine"
 HOST_QUARANTINE_LABEL_VALUE = "true"
-HOST_QUARANTINE_TAINT_KEY = "arkhe.io/host-quarantine"
-HOST_QUARANTINE_TAINT_VALUE = "true"
+HOST_QUARANTINE_TAINT_KEY = "arkhe.io/endpoint-quarantine"
+HOST_QUARANTINE_TAINT_VALUE = "true:NoSchedule"
 HOST_QUARANTINE_TAINT_EFFECT = "NoSchedule"
-HOST_QUARANTINE_TAINT_SPEC = (
-    f"{HOST_QUARANTINE_TAINT_KEY}={HOST_QUARANTINE_TAINT_VALUE}:{HOST_QUARANTINE_TAINT_EFFECT}"
-)
+HOST_QUARANTINE_TAINT_SPEC = f"{HOST_QUARANTINE_TAINT_KEY}={HOST_QUARANTINE_TAINT_VALUE}"
 HOST_QUARANTINE_CONTROL_PLANE_ENTITY = "kube-apiserver"
 HOST_QUARANTINE_CONTROL_PLANE_PORT = "6443"
 HOST_QUARANTINE_FORENSIC_NAMESPACE = "monitoring"
@@ -74,8 +72,8 @@ HOST_QUARANTINE_FORBIDDEN_EGRESS_ENTITIES: frozenset[str] = frozenset(
 )
 HOST_ISOLATION_ALERTNAMES: frozenset[str] = frozenset(
     {
-        "ArkheSocFalcoSystemBinaryWrite",
         "ArkheSocFalcoPrivilegeEscalation",
+        "ArkheSocFalcoSystemBinaryWrite",
         "ArkheSocFalcoExporterDown",
     }
 )
@@ -88,6 +86,12 @@ HOST_ISOLATION_CATEGORIES: frozenset[str] = frozenset(
 )
 SERVICE_SELECTOR_LABEL_KEY = "app.kubernetes.io/name"
 QUARANTINED_APP_LABEL_KEY = "arkhe.io/quarantined-app"
+HOST_ISOLATION_MISSING = "HOST_ISOLATION_MISSING"
+HOST_ISOLATION_MISSING_CODE = HOST_ISOLATION_MISSING
+HOST_ISOLATION_INVALID = "HOST_ISOLATION_INVALID"
+HOST_ISOLATION_INVALID_CODE = HOST_ISOLATION_INVALID
+HOST_NODE_NAME_INVALID = "HOST_NODE_NAME_INVALID"
+HOST_NODE_NAME_INVALID_CODE = HOST_NODE_NAME_INVALID
 SHA256SUMS_FILENAME = "SHA256SUMS.json"
 AUDIT_ANCHOR_FS_H5_V1 = "FS -> H5 + V1"
 MANDATORY_L5_ALERTNAMES: frozenset[str] = frozenset(
@@ -134,8 +138,6 @@ PROCESS_SOCKET_SNAPSHOT_INVALID_CODE = "PROCESS_SOCKET_SNAPSHOT_INVALID"
 QUARANTINE_NETPOL_SELECTOR_INVALID_CODE = "QUARANTINE_NETPOL_SELECTOR_INVALID"
 QUARANTINE_NETPOL_NAMESPACE_MISMATCH_CODE = "QUARANTINE_NETPOL_NAMESPACE_MISMATCH"
 QUARANTINE_NETPOL_NAME_INVALID_CODE = "QUARANTINE_NETPOL_NAME_INVALID"
-HOST_ISOLATION_MISSING_CODE = "HOST_ISOLATION_MISSING"
-HOST_ISOLATION_INVALID_CODE = "HOST_ISOLATION_INVALID"
 HOST_ISOLATION_NODE_MISMATCH_CODE = "HOST_ISOLATION_NODE_MISMATCH"
 HOST_NETPOL_MISSING_CODE = "HOST_NETPOL_MISSING"
 HOST_NETPOL_INVALID_CODE = "HOST_NETPOL_INVALID"
@@ -210,6 +212,7 @@ ALERT_META_ALLOWED_KEYS: frozenset[str] = frozenset(
         "tenant_id",
         "k8s_ns_name",
         "k8s_pod_name",
+        "k8s_node_name",
         "node",
         "startsAt",
         "summary",
@@ -269,11 +272,31 @@ QUARANTINE_TARGET_ALLOWED_KEYS: frozenset[str] = frozenset(
         "scope",
         "namespace",
         "pod",
+        "node_name",
         "node",
         "instance",
         "tenant_id",
     }
 )
+HOST_ISOLATION_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "node_name",
+        "cordon_command",
+        "taint_command",
+        "taint",
+        "preserve_forensics_before_drain",
+        "applied",
+        "required",
+        "node",
+        "cordon",
+        "host_firewall_policy_name",
+        "preserve_control_plane",
+        "preserve_forensic_collection",
+        "fail_closed",
+        "commands",
+    }
+)
+QUARANTINE_HOST_ISOLATION_ALLOWED_KEYS: frozenset[str] = HOST_ISOLATION_ALLOWED_KEYS
 QUARANTINE_CONTAINMENT_ACTION_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "action",
@@ -291,20 +314,9 @@ QUARANTINE_CONTAINMENT_ACTION_ALLOWED_KEYS: frozenset[str] = frozenset(
         "removed_label",
         "quarantined_app_label",
         "node",
+        "node_name",
         "taint",
-    }
-)
-QUARANTINE_HOST_ISOLATION_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {
-        "required",
-        "node",
-        "cordon",
-        "taint",
-        "host_firewall_policy_name",
-        "preserve_control_plane",
-        "preserve_forensic_collection",
-        "fail_closed",
-        "commands",
+        "preserve_forensics_before_drain",
     }
 )
 QUARANTINE_HOST_NETPOL_ALLOWED_KEYS: frozenset[str] = frozenset(
@@ -458,16 +470,20 @@ SHA256SUMS_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset(
 )
 SHA256SUMS_FILE_ENTRY_ALLOWED_KEYS: frozenset[str] = SHA256SUMS_ENTRY_ALLOWED_KEYS
 _K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
-_K8S_NODE_NAME_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$")
+_K8S_NODE_RFC1123_RE = re.compile(
+    r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$"
+)
+_K8S_NODE_NAME_RE = _K8S_NODE_RFC1123_RE
 _INSTANCE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 class AlertTargetScope(str, Enum):
-    """Escopo normalizado do alvo de um alerta SOC/IR (pod Kubernetes, instância ou tenant)."""
+    """Escopo normalizado do alvo de um alerta SOC/IR (pod Kubernetes, host/nó, instância ou tenant)."""
 
     KUBERNETES_POD = "kubernetes_pod"
+    HOST_ENDPOINT = "host_endpoint"
     RUNTIME_INSTANCE = "runtime_instance"
     TENANT = "tenant"
 
@@ -631,11 +647,16 @@ class AlertContext:
     decision: str = ""
     tenant_id: str = ""
     tripwire: str = ""
-    node: str = ""
+    k8s_node_name: str = ""
     firing_alerts_count: int = 1
     resolved_alerts_ignored: int = 0
     suppressed_alerts_count: int = 0
     secondary_alertnames: tuple[str, ...] = ()
+
+    @property
+    def node(self) -> str:
+        """Alias para ``k8s_node_name`` preservado para compatibilidade do contrato CCNP."""
+        return self.k8s_node_name
 
     @property
     def requires_l5(self) -> bool:
@@ -668,8 +689,9 @@ class AlertContext:
             payload["decision"] = self.decision
         if self.tripwire:
             payload["tripwire"] = self.tripwire
-        if self.node:
-            payload["node"] = self.node
+        if self.k8s_node_name:
+            payload["k8s_node_name"] = self.k8s_node_name
+            payload["node"] = self.k8s_node_name
         return payload
 
 
@@ -1185,6 +1207,7 @@ def _target_identity_key_from_parts(
     *,
     namespace: str = "",
     pod: str = "",
+    node_name: str = "",
     instance: str = "",
     tenant_id: str = "",
 ) -> tuple[str, str, str]:
@@ -1193,6 +1216,8 @@ def _target_identity_key_from_parts(
         return (AlertTargetScope.TENANT.value, tenant_id, "")
     if target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
         return (AlertTargetScope.RUNTIME_INSTANCE.value, instance, "")
+    if target_scope == AlertTargetScope.HOST_ENDPOINT.value:
+        return (AlertTargetScope.HOST_ENDPOINT.value, node_name, "")
     return (AlertTargetScope.KUBERNETES_POD.value, namespace, pod)
 
 
@@ -1201,6 +1226,7 @@ def _alert_target_key(alert: AlertContext) -> tuple[str, str, str]:
         alert.target_scope.value,
         namespace=alert.k8s_ns_name,
         pod=alert.k8s_pod_name,
+        node_name=alert.k8s_node_name,
         instance=alert.instance,
         tenant_id=alert.tenant_id,
     )
@@ -1212,6 +1238,7 @@ def _alert_meta_target_key(alert_meta: dict[str, Any]) -> tuple[str, str, str]:
         scope,
         namespace=str(alert_meta.get("k8s_ns_name") or ""),
         pod=str(alert_meta.get("k8s_pod_name") or ""),
+        node_name=str(alert_meta.get("k8s_node_name") or ""),
         instance=str(alert_meta.get("instance") or ""),
         tenant_id=str(alert_meta.get("tenant_id") or ""),
     )
@@ -1224,6 +1251,7 @@ def _plan_entry_target_key(entry: dict[str, Any]) -> tuple[str, str, str]:
         scope,
         namespace=str(target_obj.get("namespace") or ""),
         pod=str(target_obj.get("pod") or ""),
+        node_name=str(target_obj.get("node_name") or ""),
         instance=str(target_obj.get("instance") or ""),
         tenant_id=str(target_obj.get("tenant_id") or ""),
     )
@@ -1296,32 +1324,6 @@ def _verify_label_patch_entry(
         )
 
 
-def _requires_host_isolation_meta(
-    alert_meta: dict[str, Any] | None,
-    entry: dict[str, Any],
-) -> bool:
-    """Indica se um alvo de contenção exige isolamento de host (Endpoint Isolation + CCNP)."""
-    target_obj = entry.get("target") if isinstance(entry.get("target"), dict) else {}
-    node = str(
-        (alert_meta.get("node") if isinstance(alert_meta, dict) else "")
-        or target_obj.get("node")
-        or ""
-    ).strip()
-    if not node:
-        return False
-    alertname = str(
-        (alert_meta.get("alertname") if isinstance(alert_meta, dict) else "")
-        or entry.get("alertname")
-        or ""
-    ).strip()
-    category = str(
-        (alert_meta.get("category") if isinstance(alert_meta, dict) else "")
-        or entry.get("category")
-        or ""
-    ).strip()
-    return alertname in HOST_ISOLATION_ALERTNAMES or category in HOST_ISOLATION_CATEGORIES
-
-
 def _verify_host_isolation_and_ccnp(
     entry: dict[str, Any],
     findings: list[VerificationFinding],
@@ -1330,306 +1332,471 @@ def _verify_host_isolation_and_ccnp(
     rel: str,
     entry_path_prefix: str,
     context_prefix: str,
-    alert_meta: dict[str, Any] | None,
+    requires_host_isolation: bool,
+    expected_node_name: str,
 ) -> None:
     """Valida fail-closed o contrato ``host_isolation`` + ``host_network_policy`` (CCNP)."""
-    requires_host_iso = mode in {"dry-run", "kubernetes"} and _requires_host_isolation_meta(
-        alert_meta, entry
-    )
-    host_iso = entry.get("host_isolation")
+    host_isolation = entry.get("host_isolation")
     host_netpol = entry.get("host_network_policy")
-    if not requires_host_iso and host_iso is None and host_netpol is None:
+    if not requires_host_isolation and host_isolation is None and host_netpol is None:
         return
 
-    target_obj = entry.get("target") if isinstance(entry.get("target"), dict) else {}
-    expected_node = str(
-        (alert_meta.get("node") if isinstance(alert_meta, dict) else "")
-        or target_obj.get("node")
-        or ""
-    ).strip()
-
     ccnp_name: str | None = None
-    if not isinstance(host_netpol, dict):
-        findings.append(
-            VerificationFinding(
-                code=HOST_NETPOL_MISSING_CODE,
-                path=rel,
-                message=(
-                    f"{context_prefix}Manifesto CiliumClusterwideNetworkPolicy "
-                    "(host_network_policy) ausente para isolamento de host."
-                ),
-            )
-        )
-    else:
-        _check_closed_keys(
-            host_netpol,
-            QUARANTINE_HOST_NETPOL_ALLOWED_KEYS,
-            f"{entry_path_prefix}:host_network_policy",
-            findings,
-        )
-        if (
-            host_netpol.get("apiVersion") != "cilium.io/v2"
-            or host_netpol.get("kind") != "CiliumClusterwideNetworkPolicy"
-        ):
+    if mode in {"dry-run", "kubernetes"} or host_netpol is not None:
+        if not isinstance(host_netpol, dict):
             findings.append(
                 VerificationFinding(
-                    code=HOST_NETPOL_INVALID_CODE,
+                    code=HOST_NETPOL_MISSING_CODE,
                     path=rel,
                     message=(
-                        f"{context_prefix}host_network_policy deve declarar "
-                        "apiVersion='cilium.io/v2' e kind='CiliumClusterwideNetworkPolicy'."
+                        f"{context_prefix}Manifesto CiliumClusterwideNetworkPolicy "
+                        "(host_network_policy) ausente para isolamento de host."
                     ),
                 )
             )
-        ccnp_meta = host_netpol.get("metadata")
-        if not isinstance(ccnp_meta, dict):
-            findings.append(
-                VerificationFinding(
-                    code=HOST_NETPOL_INVALID_CODE,
-                    path=rel,
-                    message=f"{context_prefix}host_network_policy.metadata ausente ou inválido.",
-                )
-            )
         else:
             _check_closed_keys(
-                ccnp_meta,
-                QUARANTINE_HOST_NETPOL_METADATA_ALLOWED_KEYS,
-                f"{entry_path_prefix}:host_network_policy.metadata",
+                host_netpol,
+                QUARANTINE_HOST_NETPOL_ALLOWED_KEYS,
+                f"{entry_path_prefix}:host_network_policy",
                 findings,
             )
-            raw_name = ccnp_meta.get("name")
             if (
-                not isinstance(raw_name, str)
-                or not raw_name.startswith("host-quarantine-")
-                or not _K8S_DNS1123_RE.fullmatch(raw_name)
+                host_netpol.get("apiVersion") != "cilium.io/v2"
+                or host_netpol.get("kind") != "CiliumClusterwideNetworkPolicy"
             ):
                 findings.append(
                     VerificationFinding(
                         code=HOST_NETPOL_INVALID_CODE,
                         path=rel,
                         message=(
-                            f"{context_prefix}host_network_policy.metadata.name inválido "
-                            f"({raw_name!r}); esperado 'host-quarantine-<node>' DNS-1123."
+                            f"{context_prefix}host_network_policy deve declarar "
+                            "apiVersion='cilium.io/v2' e kind='CiliumClusterwideNetworkPolicy'."
                         ),
+                    )
+                )
+            ccnp_meta = host_netpol.get("metadata")
+            if not isinstance(ccnp_meta, dict):
+                findings.append(
+                    VerificationFinding(
+                        code=HOST_NETPOL_INVALID_CODE,
+                        path=rel,
+                        message=f"{context_prefix}host_network_policy.metadata ausente ou inválido.",
                     )
                 )
             else:
-                ccnp_name = raw_name
-            ccnp_labels = ccnp_meta.get("labels")
-            if (
-                not isinstance(ccnp_labels, dict)
-                or ccnp_labels.get(QUARANTINE_LABEL_KEY) != QUARANTINE_LABEL_VALUE
-                or ccnp_labels.get(HOST_QUARANTINE_LABEL_KEY) != HOST_QUARANTINE_LABEL_VALUE
-            ):
-                findings.append(
-                    VerificationFinding(
-                        code=HOST_NETPOL_INVALID_CODE,
-                        path=rel,
-                        message=(
-                            f"{context_prefix}host_network_policy.metadata.labels deve declarar "
-                            f"{QUARANTINE_LABEL_KEY}={QUARANTINE_LABEL_VALUE} e "
-                            f"{HOST_QUARANTINE_LABEL_KEY}={HOST_QUARANTINE_LABEL_VALUE}."
-                        ),
-                    )
-                )
-
-        ccnp_spec = host_netpol.get("spec")
-        if not isinstance(ccnp_spec, dict):
-            findings.append(
-                VerificationFinding(
-                    code=HOST_NETPOL_INVALID_CODE,
-                    path=rel,
-                    message=f"{context_prefix}host_network_policy.spec ausente ou inválido.",
-                )
-            )
-        else:
-            _check_closed_keys(
-                ccnp_spec,
-                QUARANTINE_HOST_NETPOL_SPEC_ALLOWED_KEYS,
-                f"{entry_path_prefix}:host_network_policy.spec",
-                findings,
-            )
-            node_selector = ccnp_spec.get("nodeSelector")
-            if isinstance(node_selector, dict):
                 _check_closed_keys(
-                    node_selector,
-                    QUARANTINE_HOST_NETPOL_NODE_SELECTOR_ALLOWED_KEYS,
-                    f"{entry_path_prefix}:host_network_policy.spec.nodeSelector",
+                    ccnp_meta,
+                    QUARANTINE_HOST_NETPOL_METADATA_ALLOWED_KEYS,
+                    f"{entry_path_prefix}:host_network_policy.metadata",
                     findings,
                 )
-            ns_match = node_selector.get("matchLabels") if isinstance(node_selector, dict) else None
-            expected_ns_match = {"kubernetes.io/hostname": expected_node} if expected_node else None
-            if (
-                not isinstance(ns_match, dict)
-                or expected_ns_match is None
-                or ns_match != expected_ns_match
-            ):
-                findings.append(
-                    VerificationFinding(
-                        code=HOST_NETPOL_NODE_SELECTOR_INVALID_CODE,
-                        path=rel,
-                        message=(
-                            f"{context_prefix}host_network_policy.spec.nodeSelector.matchLabels "
-                            f"deve ser {expected_ns_match!r} (obtido: {ns_match!r})."
-                        ),
+                raw_name = ccnp_meta.get("name")
+                if (
+                    not isinstance(raw_name, str)
+                    or not raw_name.startswith("host-quarantine-")
+                    or not _K8S_DNS1123_RE.fullmatch(raw_name)
+                ):
+                    findings.append(
+                        VerificationFinding(
+                            code=HOST_NETPOL_INVALID_CODE,
+                            path=rel,
+                            message=(
+                                f"{context_prefix}host_network_policy.metadata.name inválido "
+                                f"({raw_name!r}); esperado 'host-quarantine-<node>' DNS-1123."
+                            ),
+                        )
                     )
-                )
-            if ccnp_spec.get("ingress") != []:
-                findings.append(
-                    VerificationFinding(
-                        code=HOST_NETPOL_INGRESS_NOT_DENY_ALL_CODE,
-                        path=rel,
-                        message=(
-                            f"{context_prefix}host_network_policy.spec.ingress deve ser [] "
-                            "(bloqueio total de entrada no host)."
-                        ),
+                else:
+                    ccnp_name = raw_name
+                ccnp_labels = ccnp_meta.get("labels")
+                if (
+                    not isinstance(ccnp_labels, dict)
+                    or ccnp_labels.get(QUARANTINE_LABEL_KEY) != QUARANTINE_LABEL_VALUE
+                    or ccnp_labels.get(HOST_QUARANTINE_LABEL_KEY) != HOST_QUARANTINE_LABEL_VALUE
+                ):
+                    findings.append(
+                        VerificationFinding(
+                            code=HOST_NETPOL_INVALID_CODE,
+                            path=rel,
+                            message=(
+                                f"{context_prefix}host_network_policy.metadata.labels deve declarar "
+                                f"{QUARANTINE_LABEL_KEY}={QUARANTINE_LABEL_VALUE} e "
+                                f"{HOST_QUARANTINE_LABEL_KEY}={HOST_QUARANTINE_LABEL_VALUE}."
+                            ),
+                        )
                     )
-                )
-            egress_rules = ccnp_spec.get("egress")
-            if not isinstance(egress_rules, list) or not egress_rules:
+
+            ccnp_spec = host_netpol.get("spec")
+            if not isinstance(ccnp_spec, dict):
                 findings.append(
                     VerificationFinding(
-                        code=HOST_NETPOL_CONTROL_PLANE_MISSING_CODE,
+                        code=HOST_NETPOL_INVALID_CODE,
                         path=rel,
-                        message=(
-                            f"{context_prefix}host_network_policy.spec.egress deve preservar "
-                            "explicitamente o endpoint de plano de controle (kube-apiserver)."
-                        ),
+                        message=f"{context_prefix}host_network_policy.spec ausente ou inválido.",
                     )
                 )
             else:
-                has_control_plane = False
-                overpermissive = False
-                for rule_item in egress_rules:
-                    if not isinstance(rule_item, dict):
-                        overpermissive = True
-                        continue
-                    to_entities = rule_item.get("toEntities")
-                    if isinstance(to_entities, list):
-                        entity_set = {str(e).strip() for e in to_entities}
-                        if entity_set & HOST_QUARANTINE_FORBIDDEN_EGRESS_ENTITIES:
-                            overpermissive = True
-                    for cidr_key in ("toCIDR", "toCIDRSet"):
-                        raw_cidrs = rule_item.get(cidr_key)
-                        if isinstance(raw_cidrs, list):
-                            for cidr_item in raw_cidrs:
-                                cidr_val = (
-                                    cidr_item.get("cidr")
-                                    if isinstance(cidr_item, dict)
-                                    else cidr_item
-                                )
-                                if str(cidr_val).strip() in {"0.0.0.0/0", "::/0"}:
-                                    overpermissive = True
-                    to_ports = rule_item.get("toPorts")
-                    if not isinstance(to_ports, list) or not to_ports:
-                        overpermissive = True
-                        continue
-                    if (
-                        isinstance(to_entities, list)
-                        and HOST_QUARANTINE_CONTROL_PLANE_ENTITY in to_entities
-                    ):
-                        for port_block in to_ports:
-                            ports_list = (
-                                port_block.get("ports") if isinstance(port_block, dict) else None
-                            )
-                            if isinstance(ports_list, list) and any(
-                                isinstance(p, dict)
-                                and str(p.get("port")) == HOST_QUARANTINE_CONTROL_PLANE_PORT
-                                and str(p.get("protocol", "")).upper() == "TCP"
-                                for p in ports_list
-                            ):
-                                has_control_plane = True
-                if not has_control_plane:
+                _check_closed_keys(
+                    ccnp_spec,
+                    QUARANTINE_HOST_NETPOL_SPEC_ALLOWED_KEYS,
+                    f"{entry_path_prefix}:host_network_policy.spec",
+                    findings,
+                )
+                node_selector = ccnp_spec.get("nodeSelector")
+                if isinstance(node_selector, dict):
+                    _check_closed_keys(
+                        node_selector,
+                        QUARANTINE_HOST_NETPOL_NODE_SELECTOR_ALLOWED_KEYS,
+                        f"{entry_path_prefix}:host_network_policy.spec.nodeSelector",
+                        findings,
+                    )
+                ns_match = (
+                    node_selector.get("matchLabels") if isinstance(node_selector, dict) else None
+                )
+                expected_ns_match = (
+                    {"kubernetes.io/hostname": expected_node_name} if expected_node_name else None
+                )
+                if (
+                    not isinstance(ns_match, dict)
+                    or expected_ns_match is None
+                    or ns_match != expected_ns_match
+                ):
+                    findings.append(
+                        VerificationFinding(
+                            code=HOST_NETPOL_NODE_SELECTOR_INVALID_CODE,
+                            path=rel,
+                            message=(
+                                f"{context_prefix}host_network_policy.spec.nodeSelector.matchLabels "
+                                f"deve ser {expected_ns_match!r} (obtido: {ns_match!r})."
+                            ),
+                        )
+                    )
+                if ccnp_spec.get("ingress") != []:
+                    findings.append(
+                        VerificationFinding(
+                            code=HOST_NETPOL_INGRESS_NOT_DENY_ALL_CODE,
+                            path=rel,
+                            message=(
+                                f"{context_prefix}host_network_policy.spec.ingress deve ser [] "
+                                "(bloqueio total de entrada no host)."
+                            ),
+                        )
+                    )
+                egress_rules = ccnp_spec.get("egress")
+                if not isinstance(egress_rules, list) or not egress_rules:
                     findings.append(
                         VerificationFinding(
                             code=HOST_NETPOL_CONTROL_PLANE_MISSING_CODE,
                             path=rel,
                             message=(
                                 f"{context_prefix}host_network_policy.spec.egress deve preservar "
-                                f"explicitamente {HOST_QUARANTINE_CONTROL_PLANE_ENTITY} na porta "
-                                f"TCP {HOST_QUARANTINE_CONTROL_PLANE_PORT}."
+                                "explicitamente o endpoint de plano de controle (kube-apiserver)."
                             ),
                         )
                     )
-                if overpermissive:
-                    findings.append(
-                        VerificationFinding(
-                            code=HOST_NETPOL_EGRESS_OVERPERMISSIVE_CODE,
-                            path=rel,
-                            message=(
-                                f"{context_prefix}host_network_policy.spec.egress contém regra "
-                                "superpermissiva (entidade ampla, CIDR irrestrito ou ausência de toPorts)."
-                            ),
+                else:
+                    has_control_plane = False
+                    overpermissive = False
+                    for rule_item in egress_rules:
+                        if not isinstance(rule_item, dict):
+                            overpermissive = True
+                            continue
+                        to_entities = rule_item.get("toEntities")
+                        if isinstance(to_entities, list):
+                            entity_set = {str(e).strip() for e in to_entities}
+                            if entity_set & HOST_QUARANTINE_FORBIDDEN_EGRESS_ENTITIES:
+                                overpermissive = True
+                        for cidr_key in ("toCIDR", "toCIDRSet"):
+                            raw_cidrs = rule_item.get(cidr_key)
+                            if isinstance(raw_cidrs, list):
+                                for cidr_item in raw_cidrs:
+                                    cidr_val = (
+                                        cidr_item.get("cidr")
+                                        if isinstance(cidr_item, dict)
+                                        else cidr_item
+                                    )
+                                    if str(cidr_val).strip() in {"0.0.0.0/0", "::/0"}:
+                                        overpermissive = True
+                        to_ports = rule_item.get("toPorts")
+                        if not isinstance(to_ports, list) or not to_ports:
+                            overpermissive = True
+                            continue
+                        if (
+                            isinstance(to_entities, list)
+                            and HOST_QUARANTINE_CONTROL_PLANE_ENTITY in to_entities
+                        ):
+                            for port_block in to_ports:
+                                ports_list = (
+                                    port_block.get("ports")
+                                    if isinstance(port_block, dict)
+                                    else None
+                                )
+                                if isinstance(ports_list, list) and any(
+                                    isinstance(p, dict)
+                                    and str(p.get("port")) == HOST_QUARANTINE_CONTROL_PLANE_PORT
+                                    and str(p.get("protocol", "")).upper() == "TCP"
+                                    for p in ports_list
+                                ):
+                                    has_control_plane = True
+                    if not has_control_plane:
+                        findings.append(
+                            VerificationFinding(
+                                code=HOST_NETPOL_CONTROL_PLANE_MISSING_CODE,
+                                path=rel,
+                                message=(
+                                    f"{context_prefix}host_network_policy.spec.egress deve preservar "
+                                    f"explicitamente {HOST_QUARANTINE_CONTROL_PLANE_ENTITY} na porta "
+                                    f"TCP {HOST_QUARANTINE_CONTROL_PLANE_PORT}."
+                                ),
+                            )
                         )
-                    )
+                    if overpermissive:
+                        findings.append(
+                            VerificationFinding(
+                                code=HOST_NETPOL_EGRESS_OVERPERMISSIVE_CODE,
+                                path=rel,
+                                message=(
+                                    f"{context_prefix}host_network_policy.spec.egress contém regra "
+                                    "superpermissiva (entidade ampla, CIDR irrestrito ou ausência de toPorts)."
+                                ),
+                            )
+                        )
 
-    if not isinstance(host_iso, dict):
+    if host_isolation is None:
+        if requires_host_isolation:
+            findings.append(
+                VerificationFinding(
+                    code=HOST_ISOLATION_MISSING,
+                    path=rel,
+                    message=(
+                        f"{context_prefix}Plano exige 'host_isolation' (Endpoint Isolation) "
+                        "para alerta SEV-1 com host/nó ou escopo 'host_endpoint'."
+                    ),
+                )
+            )
+        return
+
+    if not isinstance(host_isolation, dict):
         findings.append(
             VerificationFinding(
-                code=HOST_ISOLATION_MISSING_CODE,
+                code=HOST_ISOLATION_INVALID,
                 path=rel,
                 message=(
-                    f"{context_prefix}Contrato host_isolation ausente para alerta de "
-                    "comprometimento/isolamento de host."
+                    f"{context_prefix}Campo 'host_isolation' deve ser objeto JSON válido "
+                    f"(obtido: {type(host_isolation).__name__})."
+                ),
+            )
+        )
+        return
+
+    _check_closed_keys(
+        host_isolation,
+        HOST_ISOLATION_ALLOWED_KEYS,
+        f"{entry_path_prefix}:host_isolation",
+        findings,
+    )
+
+    raw_node = host_isolation.get("node_name")
+    validated_node = ""
+    if not isinstance(raw_node, str):
+        findings.append(
+            VerificationFinding(
+                code=HOST_NODE_NAME_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}host_isolation.node_name deve ser string RFC 1123 "
+                    f"(obtido: {raw_node!r})."
                 ),
             )
         )
     else:
-        _check_closed_keys(
-            host_iso,
-            QUARANTINE_HOST_ISOLATION_ALLOWED_KEYS,
-            f"{entry_path_prefix}:host_isolation",
-            findings,
-        )
-        iso_node = host_iso.get("node")
-        if (
-            not isinstance(iso_node, str)
-            or not _K8S_NODE_NAME_RE.fullmatch(iso_node)
-            or (expected_node and iso_node != expected_node)
-        ):
+        try:
+            validated_node = _validate_k8s_node_name(raw_node)
+        except ValueError as exc:
             findings.append(
                 VerificationFinding(
-                    code=HOST_ISOLATION_NODE_MISMATCH_CODE,
+                    code=HOST_NODE_NAME_INVALID,
                     path=rel,
-                    message=(
-                        f"{context_prefix}host_isolation.node ({iso_node!r}) diverge de "
-                        f"target.node ({expected_node!r})."
-                    ),
+                    message=f"{context_prefix}host_isolation.node_name inválido: {exc}",
                 )
             )
-        iso_commands = host_iso.get("commands")
-        has_cordon_cmd = isinstance(iso_commands, list) and any(
-            isinstance(c, list) and c == ["kubectl", "cordon", expected_node] for c in iso_commands
-        )
-        has_taint_cmd = isinstance(iso_commands, list) and any(
-            isinstance(c, list)
-            and len(c) >= 5
-            and c[:4] == ["kubectl", "taint", "nodes", expected_node]
-            and HOST_QUARANTINE_TAINT_SPEC in c
-            for c in iso_commands
-        )
-        if (
-            host_iso.get("required") is not True
-            or host_iso.get("cordon") is not True
-            or host_iso.get("taint") != HOST_QUARANTINE_TAINT_SPEC
-            or host_iso.get("preserve_control_plane") is not True
-            or host_iso.get("preserve_forensic_collection") is not True
-            or host_iso.get("fail_closed") is not True
-            or (ccnp_name is not None and host_iso.get("host_firewall_policy_name") != ccnp_name)
-            or not has_cordon_cmd
-            or not has_taint_cmd
-        ):
-            findings.append(
-                VerificationFinding(
-                    code=HOST_ISOLATION_INVALID_CODE,
-                    path=rel,
-                    message=(
-                        f"{context_prefix}host_isolation inválido: exige cordon=true, "
-                        f"taint='{HOST_QUARANTINE_TAINT_SPEC}', preserve_control_plane=true, "
-                        "preserve_forensic_collection=true, fail_closed=true e comandos kubectl."
-                    ),
-                )
+
+    if expected_node_name and validated_node and validated_node != expected_node_name:
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}host_isolation.node_name ({validated_node!r}) diverge "
+                    f"do nó esperado ({expected_node_name!r})."
+                ),
             )
+        )
+
+    iso_node = host_isolation.get("node")
+    if (
+        not isinstance(iso_node, str)
+        or not _K8S_NODE_RFC1123_RE.fullmatch(iso_node)
+        or (expected_node_name and iso_node != expected_node_name)
+    ):
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_NODE_MISMATCH_CODE,
+                path=rel,
+                message=(
+                    f"{context_prefix}host_isolation.node ({iso_node!r}) diverge de "
+                    f"target.node ({expected_node_name!r})."
+                ),
+            )
+        )
+
+    expected_taint = f"{HOST_QUARANTINE_TAINT_KEY}={HOST_QUARANTINE_TAINT_VALUE}"
+    if host_isolation.get("taint") != expected_taint:
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}host_isolation.taint inválido "
+                    f"({host_isolation.get('taint')!r}); esperado {expected_taint!r}."
+                ),
+            )
+        )
+
+    if host_isolation.get("preserve_forensics_before_drain") is not True:
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}host_isolation.preserve_forensics_before_drain deve ser "
+                    "True para preservar evidências forenses antes de qualquer drenagem."
+                ),
+            )
+        )
+
+    expected_applied = mode == "kubernetes"
+    actual_applied = host_isolation.get("applied")
+    if not isinstance(actual_applied, bool) or actual_applied is not expected_applied:
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}host_isolation.applied ({actual_applied!r}) incompatível "
+                    f"com mode={mode!r} (esperado: {expected_applied!r})."
+                ),
+            )
+        )
+
+    if not validated_node:
+        return
+
+    expected_cordon = ["kubectl", "cordon", validated_node]
+    expected_taint_cmd = [
+        "kubectl",
+        "taint",
+        "nodes",
+        validated_node,
+        expected_taint,
+        "--overwrite",
+    ]
+    if host_isolation.get("cordon_command") != expected_cordon:
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}host_isolation.cordon_command inválido "
+                    f"({host_isolation.get('cordon_command')!r}); esperado {expected_cordon!r}."
+                ),
+            )
+        )
+    if host_isolation.get("taint_command") != expected_taint_cmd:
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}host_isolation.taint_command inválido "
+                    f"({host_isolation.get('taint_command')!r}); esperado {expected_taint_cmd!r}."
+                ),
+            )
+        )
+
+    iso_commands = host_isolation.get("commands")
+    has_iso_cordon = isinstance(iso_commands, list) and expected_cordon in iso_commands
+    has_iso_taint = isinstance(iso_commands, list) and expected_taint_cmd in iso_commands
+    if (
+        host_isolation.get("required") is not True
+        or host_isolation.get("cordon") is not True
+        or host_isolation.get("preserve_control_plane") is not True
+        or host_isolation.get("preserve_forensic_collection") is not True
+        or host_isolation.get("fail_closed") is not True
+        or (ccnp_name is not None and host_isolation.get("host_firewall_policy_name") != ccnp_name)
+        or not has_iso_cordon
+        or not has_iso_taint
+    ):
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}host_isolation inválido: exige required=true, cordon=true, "
+                    f"taint='{expected_taint}', preserve_control_plane=true, "
+                    "preserve_forensic_collection=true, fail_closed=true e comandos kubectl."
+                ),
+            )
+        )
+
+    commands = entry.get("commands")
+    if mode in {"dry-run", "kubernetes"} and (
+        not isinstance(commands, list)
+        or expected_cordon not in commands
+        or expected_taint_cmd not in commands
+    ):
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}commands deve incluir {expected_cordon!r} e "
+                    f"{expected_taint_cmd!r} para isolamento de host/nó."
+                ),
+            )
+        )
+
+    containment_actions = entry.get("containment_actions")
+    has_cordon_action = isinstance(containment_actions, list) and any(
+        isinstance(item, dict)
+        and item.get("action") == "cordon_host_node"
+        and item.get("node_name") == validated_node
+        and item.get("command") == expected_cordon
+        and item.get("preserve_forensics_before_drain") is True
+        for item in containment_actions
+    )
+    has_taint_action = isinstance(containment_actions, list) and any(
+        isinstance(item, dict)
+        and item.get("action") == "taint_host_node_quarantine"
+        and item.get("node_name") == validated_node
+        and item.get("taint") == expected_taint
+        and item.get("command") == expected_taint_cmd
+        and item.get("preserve_forensics_before_drain") is True
+        for item in containment_actions
+    )
+    if not has_cordon_action or not has_taint_action:
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}containment_actions deve registrar ações "
+                    "'cordon_host_node' e 'taint_host_node_quarantine' consistentes com "
+                    "host_isolation."
+                ),
+            )
+        )
 
 
 def _verify_target_containment_entry(
@@ -1663,6 +1830,7 @@ def _verify_target_containment_entry(
     target_scope = entry.get("target_scope", AlertTargetScope.KUBERNETES_POD.value)
     if target_scope not in {
         AlertTargetScope.KUBERNETES_POD.value,
+        AlertTargetScope.HOST_ENDPOINT.value,
         AlertTargetScope.RUNTIME_INSTANCE.value,
         AlertTargetScope.TENANT.value,
     }:
@@ -1803,13 +1971,20 @@ def _verify_target_containment_entry(
         target_obj = entry.get("target") if isinstance(entry.get("target"), dict) else {}
         plan_node = str(target_obj.get("node") or "")
         meta_node = str(alert_meta.get("node") or "")
+        plan_node_name = str(target_obj.get("node_name") or "")
+        meta_node_name = str(alert_meta.get("k8s_node_name") or "")
         target_scope_field = target_obj.get("scope")
         scope_field_mismatch = (
             isinstance(target_scope_field, str)
             and bool(target_scope_field)
             and target_scope_field != target_scope
         )
-        if plan_key != meta_key or plan_node != meta_node or scope_field_mismatch:
+        if (
+            plan_key != meta_key
+            or plan_node != meta_node
+            or plan_node_name != meta_node_name
+            or scope_field_mismatch
+        ):
             findings.append(
                 VerificationFinding(
                     code=QUARANTINE_TARGET_MISMATCH_CODE,
@@ -1985,6 +2160,21 @@ def _verify_target_containment_entry(
                     ),
                 )
             )
+    elif target_scope == AlertTargetScope.HOST_ENDPOINT.value:
+        raw_target_node = target_entry.get("node_name") if isinstance(target_entry, dict) else ""
+        try:
+            _validate_k8s_node_name(str(raw_target_node or ""))
+        except ValueError:
+            findings.append(
+                VerificationFinding(
+                    code=HOST_NODE_NAME_INVALID,
+                    path=rel,
+                    message=(
+                        f"{context_prefix}Plano em escopo 'host_endpoint' deve registrar "
+                        f"target.node_name RFC 1123 válido (obtido: {raw_target_node!r})."
+                    ),
+                )
+            )
     elif mode in {"dry-run", "kubernetes", "runtime"}:
         _verify_label_patch_entry(
             entry.get("label_patch"),
@@ -2123,6 +2313,38 @@ def _verify_target_containment_entry(
                             )
                         )
 
+    effective_alertname = (
+        alert_meta.get("alertname") if isinstance(alert_meta, dict) else None
+    ) or entry.get("alertname")
+    effective_category = (
+        alert_meta.get("category") if isinstance(alert_meta, dict) else None
+    ) or entry.get("category")
+    meta_node_name = (
+        (alert_meta.get("k8s_node_name") or alert_meta.get("node"))
+        if isinstance(alert_meta, dict)
+        else None
+    )
+    target_node_name = (
+        (target_entry.get("node_name") or target_entry.get("node"))
+        if isinstance(target_entry, dict)
+        else None
+    )
+    expected_node_name = (
+        meta_node_name.strip()
+        if isinstance(meta_node_name, str) and meta_node_name.strip()
+        else (
+            target_node_name.strip()
+            if isinstance(target_node_name, str) and target_node_name.strip()
+            else ""
+        )
+    )
+    requires_host_isolation = target_scope == AlertTargetScope.HOST_ENDPOINT.value or (
+        (
+            effective_alertname in HOST_ISOLATION_ALERTNAMES
+            or effective_category in HOST_ISOLATION_CATEGORIES
+        )
+        and bool(expected_node_name)
+    )
     _verify_host_isolation_and_ccnp(
         entry,
         findings,
@@ -2130,12 +2352,14 @@ def _verify_target_containment_entry(
         rel=rel,
         entry_path_prefix=entry_path_prefix,
         context_prefix=context_prefix,
-        alert_meta=alert_meta,
+        requires_host_isolation=requires_host_isolation,
+        expected_node_name=expected_node_name,
     )
 
-    if target_scope != AlertTargetScope.TENANT.value and (
-        mode == "runtime" or target_scope == AlertTargetScope.RUNTIME_INSTANCE.value
-    ):
+    if target_scope not in {
+        AlertTargetScope.TENANT.value,
+        AlertTargetScope.HOST_ENDPOINT.value,
+    } and (mode == "runtime" or target_scope == AlertTargetScope.RUNTIME_INSTANCE.value):
         runtime_halt = entry.get("runtime_halt")
         if not isinstance(runtime_halt, dict) or runtime_halt.get("emergency_halt") is not True:
             findings.append(
@@ -2487,6 +2711,7 @@ def _validate_alert_meta_dict(
     target_scope = alert_obj.get("target_scope", AlertTargetScope.KUBERNETES_POD.value)
     valid_scopes = {
         AlertTargetScope.KUBERNETES_POD.value,
+        AlertTargetScope.HOST_ENDPOINT.value,
         AlertTargetScope.RUNTIME_INSTANCE.value,
         AlertTargetScope.TENANT.value,
     }
@@ -2502,6 +2727,33 @@ def _validate_alert_meta_dict(
             )
         )
         return None
+
+    if "k8s_node_name" in alert_obj:
+        node_val = alert_obj.get("k8s_node_name")
+        if not isinstance(node_val, str):
+            findings.append(
+                VerificationFinding(
+                    code=HOST_NODE_NAME_INVALID,
+                    path=rel,
+                    message=(
+                        f"Campo '{field_label}.k8s_node_name' inválido em incident-metadata.json: "
+                        f"{node_val!r}."
+                    ),
+                )
+            )
+            return None
+        if node_val.strip():
+            try:
+                _validate_k8s_node_name(node_val)
+            except ValueError as exc:
+                findings.append(
+                    VerificationFinding(
+                        code=HOST_NODE_NAME_INVALID,
+                        path=rel,
+                        message=f"Campo '{field_label}.k8s_node_name' inválido: {exc}",
+                    )
+                )
+                return None
 
     if target_scope == AlertTargetScope.KUBERNETES_POD.value:
         ns_val = alert_obj.get("k8s_ns_name")
@@ -2520,6 +2772,31 @@ def _validate_alert_meta_dict(
                         f"Campo '{field_label}' em escopo 'kubernetes_pod' deve declarar "
                         "'k8s_ns_name' e 'k8s_pod_name' não vazios."
                     ),
+                )
+            )
+            return None
+    elif target_scope == AlertTargetScope.HOST_ENDPOINT.value:
+        node_val = alert_obj.get("k8s_node_name")
+        if not isinstance(node_val, str) or not node_val.strip():
+            findings.append(
+                VerificationFinding(
+                    code=HOST_NODE_NAME_INVALID,
+                    path=rel,
+                    message=(
+                        f"Campo '{field_label}' em escopo 'host_endpoint' deve declarar "
+                        "'k8s_node_name' RFC 1123 não vazio."
+                    ),
+                )
+            )
+            return None
+        try:
+            _validate_k8s_node_name(node_val)
+        except ValueError as exc:
+            findings.append(
+                VerificationFinding(
+                    code=HOST_NODE_NAME_INVALID,
+                    path=rel,
+                    message=f"Campo '{field_label}.k8s_node_name' inválido: {exc}",
                 )
             )
             return None
@@ -3045,6 +3322,7 @@ def _verify_process_socket_snapshot(
 
     valid_scopes = {
         AlertTargetScope.KUBERNETES_POD.value,
+        AlertTargetScope.HOST_ENDPOINT.value,
         AlertTargetScope.RUNTIME_INSTANCE.value,
         AlertTargetScope.TENANT.value,
     }
@@ -3079,6 +3357,7 @@ def _verify_process_socket_snapshot(
                 snap_scope,
                 namespace=str(target.get("namespace") or ""),
                 pod=str(target.get("pod") or ""),
+                node_name=str(target.get("node_name") or ""),
                 instance=str(target.get("instance") or ""),
                 tenant_id=str(target.get("tenant_id") or ""),
             )
@@ -3527,9 +3806,18 @@ def _validate_k8s_name(value: str, field_name: str) -> str:
 
 
 def _validate_k8s_node_name(value: str, field_name: str = "k8s_node_name") -> str:
+    """Valida fail-closed um nome de nó Kubernetes conforme RFC 1123 estrito (subdomínio DNS)."""
     cleaned = value.strip()
-    if not cleaned or not _K8S_NODE_NAME_RE.match(cleaned):
-        raise ValueError(f"Campo '{field_name}' inválido para nome de nó Kubernetes: {value!r}.")
+    if (
+        not cleaned
+        or len(cleaned) > 253
+        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+        or not _K8S_NODE_RFC1123_RE.fullmatch(cleaned)
+    ):
+        raise ValueError(
+            f"{HOST_NODE_NAME_INVALID}: Campo '{field_name}' fora do padrão RFC 1123 estrito: "
+            f"{value!r}."
+        )
     return cleaned
 
 
@@ -3642,10 +3930,10 @@ def _parse_single_alert(
 
     raw_ns = str(labels.get("k8s_ns_name", "")).strip()
     raw_pod = str(labels.get("k8s_pod_name", "")).strip()
+    raw_node = str(labels.get("k8s_node_name") or labels.get("node") or "").strip()
     raw_instance = str(labels.get("instance", "")).strip()
     raw_tenant_id = str(labels.get("tenant_id", "")).strip()
-    raw_node = str(labels.get("k8s_node_name") or labels.get("node") or "").strip()
-    node_name = _validate_k8s_node_name(raw_node) if raw_node else ""
+    k8s_node = _validate_k8s_node_name(raw_node) if raw_node else ""
 
     if raw_ns or raw_pod:
         k8s_ns = _validate_k8s_name(raw_ns, "k8s_ns_name")
@@ -3653,6 +3941,12 @@ def _parse_single_alert(
         instance = _validate_instance_target(raw_instance) if raw_instance else ""
         tenant_id = _validate_tenant_id(raw_tenant_id) if raw_tenant_id else ""
         target_scope = AlertTargetScope.KUBERNETES_POD
+    elif k8s_node:
+        instance = _validate_instance_target(raw_instance) if raw_instance else ""
+        tenant_id = _validate_tenant_id(raw_tenant_id) if raw_tenant_id else ""
+        k8s_ns = "host-endpoint"
+        k8s_pod = "arkhe-host-endpoint"
+        target_scope = AlertTargetScope.HOST_ENDPOINT
     elif mode == "kubernetes":
         k8s_ns = _validate_k8s_name(raw_ns, "k8s_ns_name")
         k8s_pod = _validate_k8s_name(raw_pod, "k8s_pod_name")
@@ -3679,7 +3973,8 @@ def _parse_single_alert(
         target_scope = AlertTargetScope.RUNTIME_INSTANCE
     else:
         raise ValueError(
-            "Payload de alerta deve informar ('k8s_ns_name' e 'k8s_pod_name'), 'instance' ou 'tenant_id' válido."
+            "Payload de alerta deve informar ('k8s_ns_name' e 'k8s_pod_name'), 'k8s_node_name', "
+            "'instance' ou 'tenant_id' válido."
         )
 
     summary = redact_secrets(str(annotations.get("summary", payload.get("summary", ""))).strip())
@@ -3703,7 +3998,7 @@ def _parse_single_alert(
         decision=decision,
         tenant_id=tenant_id,
         tripwire=tripwire,
-        node=node_name,
+        k8s_node_name=k8s_node,
     )
 
 
@@ -3848,8 +4143,10 @@ def _infer_quarantined_app_name(alert: AlertContext) -> str:
 
 def _requires_host_isolation(alert: AlertContext) -> bool:
     """Indica se o alerta exige isolamento de host (cordon + taint + CCNP Cilium)."""
-    return bool(alert.node) and (
-        alert.alertname in HOST_ISOLATION_ALERTNAMES or alert.category in HOST_ISOLATION_CATEGORIES
+    return bool(alert.k8s_node_name) and (
+        alert.target_scope == AlertTargetScope.HOST_ENDPOINT
+        or alert.alertname in HOST_ISOLATION_ALERTNAMES
+        or alert.category in HOST_ISOLATION_CATEGORIES
     )
 
 
@@ -3926,21 +4223,38 @@ def build_host_quarantine_cilium_policy(alert: AlertContext) -> dict[str, Any]:
 def build_host_isolation_plan(
     alert: AlertContext,
     host_network_policy: dict[str, Any],
+    *,
+    applied: bool = False,
 ) -> dict[str, Any]:
     """Constrói o contrato estruturado de Endpoint Isolation (cordon + taint + CCNP)."""
-    node = _validate_k8s_node_name(alert.node, "node")
+    node = _validate_k8s_node_name(alert.k8s_node_name, "k8s_node_name")
+    taint_spec = f"{HOST_QUARANTINE_TAINT_KEY}={HOST_QUARANTINE_TAINT_VALUE}"
+    cordon_command = ["kubectl", "cordon", node]
+    taint_command = [
+        "kubectl",
+        "taint",
+        "nodes",
+        node,
+        taint_spec,
+        "--overwrite",
+    ]
     return {
+        "node_name": node,
+        "cordon_command": cordon_command,
+        "taint_command": taint_command,
+        "taint": taint_spec,
+        "preserve_forensics_before_drain": True,
+        "applied": applied,
         "required": True,
         "node": node,
         "cordon": True,
-        "taint": HOST_QUARANTINE_TAINT_SPEC,
         "host_firewall_policy_name": host_network_policy["metadata"]["name"],
         "preserve_control_plane": True,
         "preserve_forensic_collection": True,
         "fail_closed": True,
         "commands": [
-            ["kubectl", "cordon", node],
-            ["kubectl", "taint", "nodes", node, HOST_QUARANTINE_TAINT_SPEC, "--overwrite"],
+            cordon_command,
+            taint_command,
             ["kubectl", "apply", "-f", "-"],
         ],
     }
@@ -3948,7 +4262,7 @@ def build_host_isolation_plan(
 
 def _execute_kubernetes_containment(
     alert: AlertContext,
-    network_policy: dict[str, Any],
+    network_policy: dict[str, Any] | None,
     commands: list[list[str]],
     host_network_policy: dict[str, Any] | None = None,
 ) -> None:
@@ -3961,8 +4275,16 @@ def _execute_kubernetes_containment(
         stdin_payload: str | None = None
         if "-f" in cmd and "-" in cmd:
             if "-n" in cmd:
+                if network_policy is None:
+                    raise RuntimeError(
+                        "Manifesto NetworkPolicy ausente para comando 'kubectl apply -f -'."
+                    )
                 stdin_payload = json.dumps(network_policy, allow_nan=False)
-            elif host_network_policy is not None:
+            else:
+                if host_network_policy is None:
+                    raise RuntimeError(
+                        "Manifesto CiliumClusterwideNetworkPolicy ausente para comando 'kubectl apply -f -'."
+                    )
                 stdin_payload = json.dumps(host_network_policy, allow_nan=False)
         res = subprocess.run(
             exec_cmd,
@@ -4180,7 +4502,7 @@ def _capture_redacted_logs(
         raw_text = log_source.read_text(encoding="utf-8")
         return redact_secrets(raw_text)
 
-    if mode == "kubernetes":
+    if mode == "kubernetes" and alert.target_scope == AlertTargetScope.KUBERNETES_POD:
         kubectl = shutil.which("kubectl")
         if kubectl:
             proc = subprocess.run(
@@ -4196,6 +4518,8 @@ def _capture_redacted_logs(
         target_ref = f"tenant_id={alert.tenant_id}"
     elif alert.target_scope == AlertTargetScope.RUNTIME_INSTANCE and alert.instance:
         target_ref = f"instance={alert.instance}"
+    elif alert.target_scope == AlertTargetScope.HOST_ENDPOINT and alert.k8s_node_name:
+        target_ref = f"node={alert.k8s_node_name}"
     else:
         target_ref = f"{alert.k8s_ns_name}/{alert.k8s_pod_name}"
     fixture_lines = [
@@ -4217,8 +4541,37 @@ def _capture_process_socket_snapshot(alert: AlertContext, *, mode: str) -> dict[
         target_doc["instance"] = alert.instance
     if alert.tenant_id:
         target_doc["tenant_id"] = alert.tenant_id
+    if alert.k8s_node_name:
+        target_doc["node_name"] = alert.k8s_node_name
 
     if mode == "dry-run":
+        if alert.target_scope == AlertTargetScope.HOST_ENDPOINT:
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "source": "dry-run-fixture",
+                "captured_at": alert.starts_at,
+                "target": target_doc,
+                "processes": [
+                    {
+                        "pid": 1,
+                        "user": "root",
+                        "cmdline": "/usr/bin/kubelet (simulated-tabletop)",
+                    },
+                    {
+                        "pid": 2,
+                        "user": "root",
+                        "cmdline": "/usr/bin/falco (simulated-tabletop)",
+                    },
+                ],
+                "sockets": [
+                    {
+                        "proto": "tcp",
+                        "local": "127.0.0.1:10250",
+                        "remote": "0.0.0.0:*",
+                        "state": "LISTEN",
+                    }
+                ],
+            }
         if alert.target_scope == AlertTargetScope.TENANT:
             return {
                 "schema_version": SCHEMA_VERSION,
@@ -4311,6 +4664,65 @@ def _capture_process_socket_snapshot(alert: AlertContext, *, mode: str) -> dict[
     )
 
 
+def _build_host_isolation_contract(node_name: str, *, applied: bool) -> dict[str, Any]:
+    """Constrói contrato fail-closed ``host_isolation`` com cordon + taint (sem drenagem prévia)."""
+    validated_node = _validate_k8s_node_name(node_name)
+    taint_spec = f"{HOST_QUARANTINE_TAINT_KEY}={HOST_QUARANTINE_TAINT_VALUE}"
+    cordon_command = ["kubectl", "cordon", validated_node]
+    taint_command = [
+        "kubectl",
+        "taint",
+        "nodes",
+        validated_node,
+        taint_spec,
+        "--overwrite",
+    ]
+    return {
+        "node_name": validated_node,
+        "cordon_command": cordon_command,
+        "taint_command": taint_command,
+        "taint": taint_spec,
+        "preserve_forensics_before_drain": True,
+        "applied": applied,
+    }
+
+
+def _build_host_isolation_actions(
+    host_isolation: dict[str, Any],
+    host_network_policy: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Constrói itens estruturados de ``containment_actions`` para isolamento de host/nó."""
+    actions: list[dict[str, Any]] = [
+        {
+            "action": "cordon_host_node",
+            "node_name": host_isolation["node_name"],
+            "node": host_isolation["node_name"],
+            "command": list(host_isolation["cordon_command"]),
+            "preserve_forensics_before_drain": True,
+        },
+        {
+            "action": "taint_host_node_quarantine",
+            "node_name": host_isolation["node_name"],
+            "node": host_isolation["node_name"],
+            "taint": host_isolation["taint"],
+            "command": list(host_isolation["taint_command"]),
+            "preserve_forensics_before_drain": True,
+        },
+    ]
+    if host_network_policy is not None:
+        actions.append(
+            {
+                "action": "apply_host_quarantine_ccnp",
+                "node_name": host_isolation["node_name"],
+                "node": host_isolation["node_name"],
+                "policy_name": host_network_policy["metadata"]["name"],
+                "command": ["kubectl", "apply", "-f", "-"],
+                "preserve_forensics_before_drain": True,
+            }
+        )
+    return actions
+
+
 def _build_target_containment_plan(
     alert: AlertContext,
     *,
@@ -4323,6 +4735,8 @@ def _build_target_containment_plan(
     """Constrói e (em modos ativos) aplica o plano de contenção fail-closed para um alvo."""
     is_runtime_instance = alert.target_scope == AlertTargetScope.RUNTIME_INSTANCE
     is_tenant_scope = alert.target_scope == AlertTargetScope.TENANT
+    is_host_endpoint = alert.target_scope == AlertTargetScope.HOST_ENDPOINT
+    requires_host_isolation = _requires_host_isolation(alert)
     network_policy: dict[str, Any] | None = None
     host_network_policy: dict[str, Any] | None = None
     host_isolation: dict[str, Any] | None = None
@@ -4372,6 +4786,15 @@ def _build_target_containment_plan(
                 "cg7_loopback_only": True,
             },
         ]
+    elif is_host_endpoint:
+        host_network_policy = build_host_quarantine_cilium_policy(alert)
+        host_isolation = build_host_isolation_plan(
+            alert,
+            host_network_policy,
+            applied=(mode == "kubernetes"),
+        )
+        commands = [list(cmd) for cmd in host_isolation["commands"]]
+        containment_actions = _build_host_isolation_actions(host_isolation, host_network_policy)
     else:
         network_policy = build_quarantine_network_policy(alert)
         quarantined_app = _infer_quarantined_app_name(alert)
@@ -4436,31 +4859,16 @@ def _build_target_containment_plan(
             },
         ]
 
-    if mode in {"dry-run", "kubernetes"} and _requires_host_isolation(alert):
+    if requires_host_isolation and host_isolation is None and mode in {"dry-run", "kubernetes"}:
         host_network_policy = build_host_quarantine_cilium_policy(alert)
-        host_isolation = build_host_isolation_plan(alert, host_network_policy)
-        host_cmds = host_isolation["commands"]
-        commands.extend(host_cmds)
+        host_isolation = build_host_isolation_plan(
+            alert,
+            host_network_policy,
+            applied=(mode == "kubernetes"),
+        )
+        commands.extend(list(cmd) for cmd in host_isolation["commands"])
         containment_actions.extend(
-            [
-                {
-                    "action": "cordon_host_node",
-                    "node": alert.node,
-                    "command": host_cmds[0],
-                },
-                {
-                    "action": "taint_host_node",
-                    "node": alert.node,
-                    "taint": HOST_QUARANTINE_TAINT_SPEC,
-                    "command": host_cmds[1],
-                },
-                {
-                    "action": "apply_host_quarantine_ccnp",
-                    "node": alert.node,
-                    "policy_name": host_network_policy["metadata"]["name"],
-                    "command": host_cmds[2],
-                },
-            ]
+            _build_host_isolation_actions(host_isolation, host_network_policy)
         )
 
     applied = False
@@ -4468,7 +4876,6 @@ def _build_target_containment_plan(
     tenant_containment: dict[str, Any] | None = None
 
     if mode == "kubernetes":
-        assert network_policy is not None
         _execute_kubernetes_containment(
             alert,
             network_policy,
@@ -4519,6 +4926,8 @@ def _build_target_containment_plan(
         "namespace": alert.k8s_ns_name,
         "pod": alert.k8s_pod_name,
     }
+    if alert.k8s_node_name:
+        plan_target["node_name"] = alert.k8s_node_name
     if alert.instance:
         plan_target["instance"] = alert.instance
     if alert.tenant_id:
@@ -4546,7 +4955,13 @@ def _build_target_containment_plan(
         else [],
         "containment_actions": (
             containment_actions
-            if (is_tenant_scope or is_runtime_instance or mode in {"dry-run", "kubernetes"})
+            if (
+                is_tenant_scope
+                or is_runtime_instance
+                or is_host_endpoint
+                or host_isolation is not None
+                or mode in {"dry-run", "kubernetes"}
+            )
             else []
         ),
         "runtime_halt": runtime_halt,
@@ -4554,7 +4969,9 @@ def _build_target_containment_plan(
     }
     if alert.tripwire:
         entry["tripwire"] = alert.tripwire
-    if _requires_l5_containment(alert) or (not is_tenant_scope and mode == "runtime"):
+    if _requires_l5_containment(alert) or (
+        not is_tenant_scope and not is_host_endpoint and mode == "runtime"
+    ):
         entry["trace_level"] = _runtime_trace_level(alert)
         entry["audit_anchor"] = AUDIT_ANCHOR_FS_H5_V1
         entry["v1_h5_integrity_check"] = _build_v1_h5_integrity_check(alert)
@@ -4649,6 +5066,7 @@ def execute_incident_response(
 
     is_runtime_instance = alert.target_scope == AlertTargetScope.RUNTIME_INSTANCE
     is_tenant_scope = alert.target_scope == AlertTargetScope.TENANT
+    is_host_endpoint = alert.target_scope == AlertTargetScope.HOST_ENDPOINT
     if is_tenant_scope:
         incident_key = (
             f"{alert.alertname}|{alert.target_scope.value}|{alert.tenant_id}|{alert.starts_at}"
@@ -4656,6 +5074,10 @@ def execute_incident_response(
     elif is_runtime_instance:
         incident_key = (
             f"{alert.alertname}|{alert.target_scope.value}|{alert.instance}|{alert.starts_at}"
+        )
+    elif is_host_endpoint:
+        incident_key = (
+            f"{alert.alertname}|{alert.target_scope.value}|{alert.k8s_node_name}|{alert.starts_at}"
         )
     else:
         incident_key = (
@@ -4704,7 +5126,13 @@ def execute_incident_response(
         "tenant_containment": primary_entry["tenant_containment"],
         "additional_targets": additional_entries,
     }
-    for optional_key in ("tripwire", "trace_level", "audit_anchor", "v1_h5_integrity_check"):
+    for optional_key in (
+        "host_isolation",
+        "tripwire",
+        "trace_level",
+        "audit_anchor",
+        "v1_h5_integrity_check",
+    ):
         if optional_key in primary_entry:
             plan_doc_raw[optional_key] = primary_entry[optional_key]
 

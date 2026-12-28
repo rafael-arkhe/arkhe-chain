@@ -24,6 +24,9 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from usf_mvp.agi_checklist_o06 import (
+    audit_workspace_agi_checklist_48,
+)
 from usf_mvp.contracts import (
     CANONICAL_LABS,
     ORIGINAL_RC4_SOURCE_127ED848_STATUS,
@@ -424,6 +427,11 @@ def main(argv: list[str] | None = None) -> None:
         help="Executa o verificador determinístico RFC 8785 JCS de paridade cross-repo USF P7.",
     )
     parser.add_argument(
+        "--verify-agi-checklist-o06",
+        action="store_true",
+        help="Executa o verificador determinístico da Checklist AGI 48 itens e trava fail-closed O-06.",
+    )
+    parser.add_argument(
         "--repo-root",
         type=Path,
         default=None,
@@ -464,6 +472,28 @@ def main(argv: list[str] | None = None) -> None:
     if args.export_p7_snapshot:
         snapshot = build_usf_p7_repository_snapshot(args.repo_root)
         print(json.dumps(snapshot.to_dict(), indent=2, ensure_ascii=False))
+        return
+
+    if args.verify_agi_checklist_o06:
+        try:
+            checklist_report = audit_workspace_agi_checklist_48(
+                repo_root=args.repo_root,
+                arkhe_root=args.arkhe_root,
+                arkhe_os_root=args.arkhe_os_root,
+                quadratic_agi_root=args.quadratic_agi_root,
+                require_all_repos=args.require_all_repos,
+            )
+        except UsfError as exc:
+            error_payload = {
+                "status": "FAIL",
+                "error_code": exc.code.value,
+                "checklist_code": exc.details.get("checklist_code", exc.code.value),
+                "message": exc.message,
+                "details": exc.details,
+            }
+            print(json.dumps(error_payload, indent=2, ensure_ascii=False), file=sys.stderr)
+            raise SystemExit(1) from exc
+        print(json.dumps(checklist_report.to_dict(), indent=2, ensure_ascii=False))
         return
 
     if args.verify_cross_repo_parity:
@@ -552,6 +582,7 @@ def main(argv: list[str] | None = None) -> None:
                 "ssot_jcs_digest": parity_report.ssot_jcs_digest,
                 "report_jcs_digest": parity_report.report_jcs_digest,
             },
+            "agi_checklist_o06": parity_report.agi_checklist_o06,
         }
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return

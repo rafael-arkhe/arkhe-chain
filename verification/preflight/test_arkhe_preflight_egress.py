@@ -19,12 +19,14 @@ import pytest
 
 VERIFICATION_DIR = Path(__file__).resolve().parent.parent
 PREFLIGHT_DIR = Path(__file__).resolve().parent
-for _p in (str(VERIFICATION_DIR), str(PREFLIGHT_DIR)):
+ARKHE_RUNTIME_DIR = VERIFICATION_DIR.parent / "cognition" / "arkhe-runtime"
+for _p in (str(VERIFICATION_DIR), str(PREFLIGHT_DIR), str(ARKHE_RUNTIME_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 import arkhe_preflight  # noqa: E402
 import http_egress_guard as egress  # noqa: E402
+from arkhe_runtime import f01_jcs_core  # noqa: E402
 
 
 class _RecordingServer:
@@ -516,17 +518,11 @@ def test_canonical_sha256_produces_identical_digest_for_nfc_and_nfd() -> None:
     assert arkhe_preflight.canonical_sha256(obj_nfc) == arkhe_preflight.canonical_sha256(obj_nfd)
 
 
-def test_canonical_sha256_nfc_nfd_parity_and_rejects_non_finite(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_canonical_sha256_nfc_nfd_parity_and_rejects_non_finite() -> None:
     """canonical_sha256 deve produzir digest idêntico para NFC/NFD e rejeitar NaN/Infinity e colisão NFC."""
     nfc_obj = {"caf\u00e9": "a\u00e7\u00e3o", "nested": [{"\u00e9": "\u00f4"}]}
     nfd_obj = {"cafe\u0301": "ac\u0327a\u0303o", "nested": [{"e\u0301": "o\u0302"}]}
 
-    # Testa no caminho padrão e também com fallback stdlib (`rfc8785=None`).
-    assert arkhe_preflight.canonical_sha256(nfc_obj) == arkhe_preflight.canonical_sha256(nfd_obj)
-
-    monkeypatch.setattr(arkhe_preflight, "rfc8785", None)
     assert arkhe_preflight.canonical_sha256(nfc_obj) == arkhe_preflight.canonical_sha256(nfd_obj)
     assert arkhe_preflight.canonical_bytes(nfc_obj) == arkhe_preflight.canonical_bytes(nfd_obj)
 
@@ -536,6 +532,104 @@ def test_canonical_sha256_nfc_nfd_parity_and_rejects_non_finite(
 
     with pytest.raises(ValueError, match="FAIL_CLOSED"):
         arkhe_preflight.canonical_sha256({"caf\u00e9": 1, "cafe\u0301": 2})
+
+
+def test_canonical_bytes_rfc8785_numbers_without_optional_pkg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """canonical_bytes deve formatar números conforme RFC 8785 §3.2.2.3 mesmo sem o pacote rfc8785."""
+    monkeypatch.setattr(arkhe_preflight, "rfc8785", None)
+
+    assert arkhe_preflight.canonical_bytes({"a": 1.0, "b": -0.0}) == b'{"a":1,"b":0}'
+    # Vetor normativo compartilhado com arkhe-verify-core::rust_b22_jcs_number_formatting_matches_rfc8785
+    assert (
+        arkhe_preflight.canonical_bytes(
+            {"a": 1.0, "b": -0.0, "c": 0.000001, "d": 0.0000001, "e": 1e21}
+        )
+        == b'{"a":1,"b":0,"c":0.000001,"d":1e-7,"e":1e+21}'
+    )
+
+
+def test_canonical_bytes_utf16_key_order_without_optional_pkg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """canonical_bytes deve ordenar chaves por code units UTF-16 (RFC 8785 §3.2.3) sem o pacote rfc8785."""
+    monkeypatch.setattr(arkhe_preflight, "rfc8785", None)
+
+    assert (
+        arkhe_preflight.canonical_bytes({"\ue000": 1, "\U00010000": 2})
+        == b'{"\xf0\x90\x80\x80":2,"\xee\x80\x80":1}'
+    )
+
+
+def test_canonical_sha256_parity_with_f01_jcs_core_and_fail_closed_unsafe_int(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """canonical_bytes e canonical_sha256 devem ter paridade byte-a-byte com f01_jcs_core e rejeitar inteiros inseguros."""
+    payload = {
+        "\ue000": (1.0, -0.0, "cafe\u0301"),
+        "\U00010000": {"c": 0.000001, "d": 0.0000001, "e": 1e21},
+        "cafe\u0301": "ac\u0327a\u0303o",
+    }
+
+    expected_bytes = f01_jcs_core.jcs_canonical_bytes(payload)
+    expected_sha = f01_jcs_core.sha256_jcs_canonical(payload)
+
+    # Caminho padrão (com rfc8785 se instalado, ou núcleo stdlib se ausente)
+    assert arkhe_preflight.canonical_bytes(payload) == expected_bytes
+    assert arkhe_preflight.canonical_sha256(payload) == expected_sha
+
+    # Caminho estritamente stdlib (`rfc8785=None`)
+    monkeypatch.setattr(arkhe_preflight, "rfc8785", None)
+    assert arkhe_preflight.canonical_bytes(payload) == expected_bytes
+    assert arkhe_preflight.canonical_sha256(payload) == expected_sha
+
+    for unsafe_int in (
+        f01_jcs_core.JCS_MAX_SAFE_INT + 1,
+        -(f01_jcs_core.JCS_MAX_SAFE_INT + 1),
+    ):
+        with pytest.raises(ValueError):
+            arkhe_preflight.canonical_sha256({"unsafe": unsafe_int})
+
+
+def test_canonical_bytes_fails_closed_without_rfc8785(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """canonical_bytes deve falhar fechado com RuntimeError quando nenhum encoder RFC 8785 está disponível."""
+    float_poc = {"a": 1.0, "b": -0.0}
+    utf16_poc = {"\ue000": 1, "\U00010000": 2}
+
+    # Com encoder RFC 8785 disponível (pacote rfc8785 ou núcleo stdlib f01_jcs_core), valida conformidade estrita.
+    assert arkhe_preflight.canonical_bytes(float_poc) == b'{"a":1,"b":0}'
+    assert arkhe_preflight.canonical_bytes(utf16_poc) == b'{"\xf0\x90\x80\x80":2,"\xee\x80\x80":1}'
+
+    # Sem rfc8785 e sem f01_jcs_core, deve falhar fechado (nunca cair em json.dumps silencioso).
+    monkeypatch.setattr(arkhe_preflight, "rfc8785", None)
+    monkeypatch.setattr(arkhe_preflight, "_F01_JCS_CORE", None)
+    for payload in ({"ok": 1}, float_poc, utf16_poc):
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED.*rfc8785"):
+            arkhe_preflight.canonical_bytes(payload)
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED.*rfc8785"):
+            arkhe_preflight.canonical_sha256(payload)
+
+    # Consumidor: check_report_hash deve registrar I2 = FAIL quando nenhum encoder RFC 8785 está disponível.
+    covered_fields = {
+        field_name: "ok"
+        for field_name in arkhe_preflight.CONTENT_FIELDS[arkhe_preflight.SCHEMA_VERSION]
+    }
+    ledger = SimpleNamespace(
+        schema_version=arkhe_preflight.SCHEMA_VERSION,
+        content_hash="a" * 64,
+        model_dump=lambda: dict(covered_fields),
+    )
+    result = arkhe_preflight.PreflightResult()
+    arkhe_preflight.check_report_hash(result, ledger)
+
+    i2_checks = [c for c in result.checks if c.id == "I2"]
+    assert len(i2_checks) == 1
+    assert i2_checks[0].result == arkhe_preflight.FAIL
+    assert "FAIL_CLOSED" in i2_checks[0].detail
+    assert "rfc8785" in i2_checks[0].detail
 
 
 @pytest.mark.parametrize(
