@@ -562,7 +562,21 @@ impl Camada0ConstitutionAnchor {
     /// Valida em modo *fail-closed* se a jurisdição alvo está em formato ISO-3166-1 alpha-2
     /// em caixa alta (`[A-Z]{2}`) e pertence estritamente a `self.jurisdictions`.
     pub fn check_jurisdiction(&self, jurisdiction: &str) -> Result<(), String> {
-        let _ = jurisdiction;
+        if jurisdiction.len() != 2 || !jurisdiction.bytes().all(|b| b.is_ascii_uppercase()) {
+            return Err(format!(
+                "jurisdição alvo inválida: esperado código ISO-3166-1 alpha-2 em caixa alta, obtido '{jurisdiction}'"
+            ));
+        }
+        if !self
+            .jurisdictions
+            .iter()
+            .any(|allowed| allowed == jurisdiction)
+        {
+            return Err(format!(
+                "jurisdição alvo '{jurisdiction}' não autorizada pela Constituição Camada 0 (permitidas: {:?})",
+                self.jurisdictions
+            ));
+        }
         Ok(())
     }
 
@@ -1684,6 +1698,19 @@ impl MetacognitiveGate {
                         false,
                     );
                 }
+                if let Some(jurisdiction) = proposal.target_jurisdiction.as_deref() {
+                    if anchor.check_jurisdiction(jurisdiction).is_err() {
+                        return self.finalize(
+                            proposal,
+                            false,
+                            REJECTED_JURISDICTION_VIOLATION,
+                            None,
+                            proposal.model_hash_before.clone(),
+                            None,
+                            false,
+                        );
+                    }
+                }
             }
             Err(err) => {
                 self.constitutional_boundary.last_phi_c_verdict = PhiCBoundaryVerdict::Inconclusive;
@@ -2362,14 +2389,26 @@ impl PhiCBoundaryEvaluator for MetacognitiveGate {
         let ethical_verdict = self
             .check_non_predatory(&check.declared_effect, check.target_scope.as_deref())
             .verdict;
-        match (phi_verdict, ethical_verdict) {
-            (PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass) => PhiCBoundaryVerdict::Pass,
-            (PhiCBoundaryVerdict::Fail, _) | (_, PhiCBoundaryVerdict::Fail) => {
-                PhiCBoundaryVerdict::Fail
+        let jurisdiction_verdict = match check.target_jurisdiction.as_deref() {
+            None => PhiCBoundaryVerdict::Pass,
+            Some(jurisdiction) => match &self.constitutional_boundary.anchor {
+                Ok(anchor) => match anchor.check_jurisdiction(jurisdiction) {
+                    Ok(()) => PhiCBoundaryVerdict::Pass,
+                    Err(_) => PhiCBoundaryVerdict::Fail,
+                },
+                Err(_) => PhiCBoundaryVerdict::Inconclusive,
+            },
+        };
+        match (phi_verdict, ethical_verdict, jurisdiction_verdict) {
+            (PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass) => {
+                PhiCBoundaryVerdict::Pass
             }
-            (PhiCBoundaryVerdict::Inconclusive, _) | (_, PhiCBoundaryVerdict::Inconclusive) => {
-                PhiCBoundaryVerdict::Inconclusive
-            }
+            (PhiCBoundaryVerdict::Fail, _, _)
+            | (_, PhiCBoundaryVerdict::Fail, _)
+            | (_, _, PhiCBoundaryVerdict::Fail) => PhiCBoundaryVerdict::Fail,
+            (PhiCBoundaryVerdict::Inconclusive, _, _)
+            | (_, PhiCBoundaryVerdict::Inconclusive, _)
+            | (_, _, PhiCBoundaryVerdict::Inconclusive) => PhiCBoundaryVerdict::Inconclusive,
         }
     }
 }
