@@ -211,6 +211,13 @@ def test_speculative_decoding_enforces_draft_model_pinning_and_exact_verificatio
         replace(base.speculative_decoding, draft_model_digest=None),
         replace(base.speculative_decoding, draft_model_digest="latest"),
         replace(base.speculative_decoding, draft_model_digest="sha256:short"),
+        # whitespace interno, tabs/newlines e hex maiúsculo (fail-closed)
+        replace(base.speculative_decoding, draft_model_digest="aa" + (" " * 60) + "bb"),
+        replace(base.speculative_decoding, draft_model_digest="sha256:" + "aa" + (" " * 60) + "bb"),
+        replace(base.speculative_decoding, draft_model_digest=("a" * 60) + "\t\nbb"),
+        replace(base.speculative_decoding, draft_model_digest="sha256:" + ("a" * 60) + "\t\nbb"),
+        replace(base.speculative_decoding, draft_model_digest="A" * 64),
+        replace(base.speculative_decoding, draft_model_digest="sha256:" + ("A" * 64)),
         # num_speculative_tokens fora da faixa [1, 16]
         replace(base.speculative_decoding, num_speculative_tokens=0),
         replace(base.speculative_decoding, num_speculative_tokens=32),

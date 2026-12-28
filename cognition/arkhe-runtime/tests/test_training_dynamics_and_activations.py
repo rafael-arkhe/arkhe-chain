@@ -494,3 +494,40 @@ def test_consumer_gate_rejects_invalid_training_dynamics_type_and_distributed_mi
         validate_arch_optimizer_contract(mismatch_contract)
     assert exc_mismatch.value.reason == REASON_DISTRIBUTED_GRAD_ACCUM_MISMATCH
     assert not math.isnan(mismatch_contract.training_dynamics.train_loss)  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize(
+    "bad_digest",
+    [
+        "aa" + (" " * 60) + "bb",
+        ("a" * 60) + "\t\nbb",
+        ("a" * 63) + "\n",
+        "\t" + ("a" * 63),
+        "A" * 64,
+        ("a" * 63) + "F",
+    ],
+)
+def test_training_dynamics_rejects_non_strict_sha256_digests(bad_digest: str) -> None:
+    """Rejeita whitespace interno, tabs/newlines e hex maiúsculo em digests SHA-256."""
+    from arkhe_runtime.training_dynamics_contract import (
+        ActivationKind,
+        TrainingDynamicsContractError,
+        TrainingDynamicsReport,
+    )
+
+    bad_spec = TrainingDynamicsSpec(
+        transfer_learning_enabled=True,
+        source_checkpoint_sha256=bad_digest,
+    )
+    with pytest.raises(TrainingDynamicsContractError):
+        bad_spec.to_canonical_dict()
+
+    bad_report = TrainingDynamicsReport(
+        passed=True,
+        activation=ActivationKind.GELU,
+        effective_batch_size=8,
+        checked_concepts=("transfer_learning",),
+        spec_digest=bad_digest,
+    )
+    with pytest.raises(TrainingDynamicsContractError):
+        bad_report.to_canonical_dict()

@@ -244,6 +244,16 @@ def strict_json_loads(raw: str) -> Any:
     return parsed
 
 
+def is_strict_sha256_hex(
+    value: object,
+    *,
+    allow_sha256_prefix: bool = False,
+    allow_0x_prefix: bool = False,
+) -> bool:
+    """Valida estritamente um digest SHA-256 em 64 caracteres hexadecimais minúsculos ASCII."""
+    raise NotImplementedError("is_strict_sha256_hex pendente de implementação")
+
+
 def sha256_jcs_canonical(payload: Any) -> str:
     """Calcula digest SHA-256 (64 hex minúsculos) sobre `UTF-8 -> NFC -> JCS` (RFC 8785) fail-closed."""
     return hashlib.sha256(jcs_canonical_bytes(payload)).hexdigest()
@@ -252,6 +262,7 @@ def sha256_jcs_canonical(payload: Any) -> str:
 __all__ = [
     "JCS_MAX_SAFE_INT",
     "F01JcsCanonicalizationError",
+    "is_strict_sha256_hex",
     "jcs_canonical_bytes",
     "normalize_utf8_nfc",
     "sha256_jcs_canonical",
