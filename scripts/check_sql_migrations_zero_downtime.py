@@ -204,6 +204,11 @@ LEGACY_RULE_ALIASES: dict[str, str] = {
 }
 
 ALLOW_PRAGMA_RE = re.compile(r"--\s*zero-downtime-allow:\s*([^\s(,;]+)", re.IGNORECASE)
+DROP_COLUMN_CONTRACT_EVIDENCE_RE = re.compile(r"^\s*\((?P<reason>[^)]+)\)")
+DROP_COLUMN_CONTRACT_MARKER_RE = re.compile(
+    r"\b(?:contract|expand(?:[-_\s]+(?:and[-_\s]+contract|migration|phase|ref))?)\b",
+    re.IGNORECASE,
+)
 SET_LOCK_TIMEOUT_RE = re.compile(
     r"(?:^\s*SET\s+(?:LOCAL\s+|SESSION\s+)?lock_timeout\s*(?:=|TO)\s*|\bset_config\s*\(\s*'lock_timeout'\s*,)",
     re.IGNORECASE,
@@ -235,6 +240,25 @@ DROP_INDEX_RE = re.compile(
     re.IGNORECASE,
 )
 ALTER_TABLE_RE = re.compile(r"^\s*ALTER\s+TABLE\b", re.IGNORECASE)
+ALTER_TABLE_HEADER_RE = re.compile(
+    r"^\s*ALTER\s+TABLE\s+"
+    r"(?:IF\s+EXISTS\s+)?"
+    r"(?:ONLY\s+)?"
+    r"(?:(?:\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)\s*\.\s*)?"
+    r"(?:\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)"
+    r"(?:\s*\*)?\s+",
+    re.IGNORECASE,
+)
+DROP_COLUMN_ACTION_RE = re.compile(
+    r"^DROP\s+"
+    r"(?:"
+    r"COLUMN\s+(?:IF\s+EXISTS\s+)?(?P<col_explicit>\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)"
+    r"|"
+    r"(?!CONSTRAINT\b|DEFAULT\b|NOT\s+NULL\b|EXPRESSION\b|IDENTITY\b)"
+    r"(?:IF\s+EXISTS\s+)?(?P<col_implicit>\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)"
+    r")\b",
+    re.IGNORECASE,
+)
 ADD_CONSTRAINT_RE = re.compile(r"\bADD\s+CONSTRAINT\b", re.IGNORECASE)
 NOT_VALID_RE = re.compile(r"\bNOT\s+VALID\b", re.IGNORECASE)
 ADD_COLUMN_NOT_NULL_RE = re.compile(
@@ -323,6 +347,19 @@ def canonical_json(payload: Any) -> str:
     return json.dumps(_normalize_nfc(payload), indent=2, sort_keys=True, ensure_ascii=False)
 
 
+def _has_valid_drop_column_contract_evidence(trailing_text: str) -> bool:
+    """Exige evidência explícita da fase contract/expand na justificativa do pragma UNSAFE_DROP_COLUMN."""
+    evidence_match = DROP_COLUMN_CONTRACT_EVIDENCE_RE.match(trailing_text)
+    if not evidence_match:
+        return False
+    reason = evidence_match.group("reason").strip()
+    if not DROP_COLUMN_CONTRACT_MARKER_RE.search(reason):
+        return False
+    residual = DROP_COLUMN_CONTRACT_MARKER_RE.sub("", reason)
+    residual_cleaned = re.sub(r"[\s:;,\-./()]+", "", residual)
+    return len(residual_cleaned) >= 4
+
+
 def _parse_allow_pragmas(filename: str, raw_sql: str) -> tuple[set[str], list[LintFinding]]:
     """Extrai e valida pragmas `-- zero-downtime-allow:` contra o enum fechado KNOWN_RULES."""
     allowed: set[str] = set()
@@ -334,6 +371,9 @@ def _parse_allow_pragmas(filename: str, raw_sql: str) -> tuple[set[str], list[Li
             token = unicodedata.normalize("NFC", match.group(1)).upper()
             if token in LEGACY_RULE_ALIASES:
                 allowed.add(LEGACY_RULE_ALIASES[token])
+            elif token == RULE_UNSAFE_DROP_COLUMN:
+                if _has_valid_drop_column_contract_evidence(raw_line[match.end() :]):
+                    allowed.add(token)
             elif token in KNOWN_RULES:
                 allowed.add(token)
             elif token not in valid_tokens:
@@ -457,6 +497,106 @@ def _strip_comments_and_split_statements(sql: str) -> list[Statement]:
         statements.append(Statement(text=trailing, start_line=stmt_start_line or line))
 
     return statements
+
+
+def _mask_string_literals(sql: str) -> str:
+    """Substitui o conteúdo de strings SQL ('...' e $tag$...$tag$) por '' preservando quebras de linha."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append("''")
+            i += 1
+            while i < n:
+                if sql[i] == "'" and i + 1 < n and sql[i + 1] == "'":
+                    i += 2
+                    continue
+                if sql[i] == "'":
+                    i += 1
+                    break
+                if sql[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if ch == "$":
+            match = DOLLAR_TAG_RE.match(sql, i)
+            if match:
+                tag = match.group(0)
+                out.append("''")
+                i += len(tag)
+                end_idx = sql.find(tag, i)
+                if end_idx == -1:
+                    out.append("\n" * sql[i:].count("\n"))
+                    break
+                out.append("\n" * sql[i:end_idx].count("\n"))
+                i = end_idx + len(tag)
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    """Divide cláusulas separadas por vírgula no nível superior (fora de parênteses e aspas duplas)."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_double_quote = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_double_quote:
+            buf.append(ch)
+            if ch == '"' and i + 1 < n and text[i + 1] == '"':
+                buf.append('"')
+                i += 2
+                continue
+            if ch == '"':
+                in_double_quote = False
+            i += 1
+            continue
+        if ch == '"':
+            in_double_quote = True
+            buf.append(ch)
+        elif ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    if buf:
+        parts.append("".join(buf))
+    return parts
+
+
+def _extract_dropped_columns(stmt_text: str) -> list[str]:
+    """Extrai nomes de colunas removidas por `ALTER TABLE ... DROP [COLUMN] [IF EXISTS]`."""
+    masked = _mask_string_literals(stmt_text)
+    header = ALTER_TABLE_HEADER_RE.match(masked)
+    if not header:
+        return []
+    body = masked[header.end() :]
+    dropped: list[str] = []
+    for raw_action in _split_top_level_commas(body):
+        action = raw_action.strip()
+        if not action:
+            continue
+        match = DROP_COLUMN_ACTION_RE.match(action)
+        if match:
+            col = match.group("col_explicit") or match.group("col_implicit")
+            if col:
+                cleaned = col[1:-1].replace('""', '"') if col.startswith('"') else col
+                dropped.append(cleaned)
+    return dropped
 
 
 def _normalize_index_name(raw_name: str) -> str:
@@ -679,6 +819,23 @@ def lint_migration_text(
                     ),
                 )
             )
+
+        if RULE_UNSAFE_DROP_COLUMN not in allowed and ALTER_TABLE_RE.search(text):
+            for dropped_col in _extract_dropped_columns(text):
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=stmt.start_line,
+                        rule=RULE_UNSAFE_DROP_COLUMN,
+                        message=(
+                            f"`ALTER TABLE ... DROP [COLUMN]` na coluna `{dropped_col}` exige "
+                            "evidência explícita de fase contract do ciclo expand-and-contract "
+                            "(adicione `-- zero-downtime-allow: UNSAFE_DROP_COLUMN "
+                            "(<justificativa da fase contract/expand>)` após remover todas as "
+                            "referências ativas na aplicação)."
+                        ),
+                    )
+                )
 
         if (
             RULE_UNPAGINATED_UPDATE not in allowed
