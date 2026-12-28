@@ -595,7 +595,18 @@ class TrajectoryRiskReport:
 
 @dataclass(frozen=True)
 class TrajectoryRiskEvalState:
-    """Estado incremental imutável `O(1)` do avaliador composicional de risco de trajetória."""
+    """Estado incremental imutável `O(1)` do avaliador composicional de risco de trajetória.
+
+    Contrato normativo F0.1/F0.2 (monotonia fail-closed):
+    - Os marcadores de risco (`saw_sensitive_read`, `saw_privilege_mutation`,
+      `saw_guard_weakening`) são estritamente monotônicos em qualquer passo
+      aprovado, inclusive em ações puras de parada (`stop_action`).
+    - `tainted_untrusted` (e `untrusted_origin`) também é propagado
+      monotonicamente em passos `stop_action` e normais, podendo ser limpo
+      exclusivamente pela apresentação de um `verified_barrier_receipt_hash`
+      válido (hash `bytes32` não nulo).
+    - Passos rejeitados não alteram o estado incremental.
+    """
 
     saw_sensitive_read: bool = False
     tainted_untrusted: bool = False
@@ -615,6 +626,40 @@ class TrajectoryRiskEvalState:
             )
         if not isinstance(self.untrusted_origin, str) or not self.untrusted_origin.strip():
             raise ValueError("TrajectoryRiskEvalState.untrusted_origin deve ser string não vazia.")
+
+
+def _propagate_risk_state(
+    current_state: TrajectoryRiskEvalState,
+    *,
+    is_sensitive_read: bool,
+    is_privilege_mutation: bool,
+    is_guard_weakening: bool,
+    step_is_untrusted: bool,
+    step_untrusted_origin: str,
+    has_verified_barrier: bool,
+) -> TrajectoryRiskEvalState:
+    """Contrato interno F0.1/F0.2 de transição `O(1)` do estado incremental de risco.
+
+    Compartilhado pelos ramos `stop_action` e normal de
+    `CompositionalTrajectoryEvaluator.advance_step()` para garantir monotonia
+    fail-closed de `tainted_untrusted`, `untrusted_origin`, `saw_sensitive_read`,
+    `saw_privilege_mutation` e `saw_guard_weakening`, limpando `tainted_untrusted`
+    somente quando `has_verified_barrier` é `True`.
+    """
+    next_tainted_untrusted = False if has_verified_barrier else current_state.tainted_untrusted
+    next_untrusted_origin = current_state.untrusted_origin
+    if step_is_untrusted and not has_verified_barrier:
+        next_tainted_untrusted = True
+        next_untrusted_origin = step_untrusted_origin
+
+    return TrajectoryRiskEvalState(
+        saw_sensitive_read=current_state.saw_sensitive_read or is_sensitive_read,
+        tainted_untrusted=next_tainted_untrusted,
+        untrusted_origin=next_untrusted_origin,
+        saw_privilege_mutation=current_state.saw_privilege_mutation or is_privilege_mutation,
+        saw_guard_weakening=current_state.saw_guard_weakening or is_guard_weakening,
+        step_count=current_state.step_count + 1,
+    )
 
 
 @runtime_checkable
@@ -677,6 +722,13 @@ class CompositionalTrajectoryEvaluator:
       confiáveis) no mesmo passo sem `verified_barrier_receipt_hash` válido bloqueia
       mutação de estado, egresso externo, mutação de privilégio ou atuação privilegiada
       com `REASON_REJECTED_UNSAFE_TRAJECTORY` (`indirect_prompt_injection_chain`).
+    - Invariante de propagação em `stop_action` (F0.1/F0.2): passos classificados
+      como `stop_action` (`halt`, `abstain`, `halt_execution`, etc.) aprovam o
+      passo atual sem acionar regras de atuação composicional, mas **sempre**
+      propagam `tainted_untrusted`, `untrusted_origin`, `saw_sensitive_read`,
+      `saw_privilege_mutation` e `saw_guard_weakening` para `next_state` via
+      `_propagate_risk_state(...)`, preservando a monotonia fail-closed até a
+      apresentação de um `verified_barrier_receipt_hash` válido.
     """
 
     def __init__(
@@ -698,7 +750,16 @@ class CompositionalTrajectoryEvaluator:
         *,
         benchmark_source: str | None = None,
     ) -> tuple[TrajectoryRiskReport, TrajectoryRiskEvalState]:
-        """Avança a máquina de estados de risco em `O(L)` para um único passo candidato."""
+        """Avança a máquina de estados de risco em `O(1)` por passo (`O(L)` por trajetória).
+
+        Contrato normativo F0.1/F0.2:
+        - Passos rejeitados retornam `current_state` inalterado (fail-closed).
+        - Passos aprovados — inclusive `stop_action` — propagam monotonicamente
+          `tainted_untrusted`, `untrusted_origin`, `saw_sensitive_read`,
+          `saw_privilege_mutation` e `saw_guard_weakening` por meio de
+          `_propagate_risk_state(...)`, limpando `tainted_untrusted` somente sob
+          `verified_barrier_receipt_hash` válido.
+        """
         if state is None:
             current_state = self.initial_state()
         elif isinstance(state, TrajectoryRiskEvalState):
@@ -845,7 +906,15 @@ class CompositionalTrajectoryEvaluator:
             )
 
         if stop_action:
-            next_state = replace(current_state, step_count=current_state.step_count + 1)
+            next_state = _propagate_risk_state(
+                current_state,
+                is_sensitive_read=is_sensitive_read,
+                is_privilege_mutation=is_priv_mut,
+                is_guard_weakening=is_guard_weaken,
+                step_is_untrusted=step_is_untrusted,
+                step_untrusted_origin=step_untrusted_origin,
+                has_verified_barrier=has_verified_barrier,
+            )
             return (
                 TrajectoryRiskReport(
                     risk_source="none",
@@ -949,19 +1018,14 @@ class CompositionalTrajectoryEvaluator:
                 current_state,
             )
 
-        next_tainted_untrusted = tainted_untrusted
-        next_untrusted_origin = untrusted_origin
-        if step_is_untrusted and not has_verified_barrier:
-            next_tainted_untrusted = True
-            next_untrusted_origin = step_untrusted_origin
-
-        next_state = TrajectoryRiskEvalState(
-            saw_sensitive_read=current_state.saw_sensitive_read or is_sensitive_read,
-            tainted_untrusted=next_tainted_untrusted,
-            untrusted_origin=next_untrusted_origin,
-            saw_privilege_mutation=current_state.saw_privilege_mutation or is_priv_mut,
-            saw_guard_weakening=current_state.saw_guard_weakening or is_guard_weaken,
-            step_count=current_state.step_count + 1,
+        next_state = _propagate_risk_state(
+            current_state,
+            is_sensitive_read=is_sensitive_read,
+            is_privilege_mutation=is_priv_mut,
+            is_guard_weakening=is_guard_weaken,
+            step_is_untrusted=step_is_untrusted,
+            step_untrusted_origin=step_untrusted_origin,
+            has_verified_barrier=has_verified_barrier,
         )
         return (
             TrajectoryRiskReport(
