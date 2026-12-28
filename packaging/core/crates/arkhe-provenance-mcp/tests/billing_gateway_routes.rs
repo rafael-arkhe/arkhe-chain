@@ -1254,9 +1254,11 @@ fn invoke_external_v1_h5_verifier(receipt_json: &str) -> (bool, Value) {
             .stdin
             .take()
             .expect("stdin do verificador externo indisponível");
-        stdin
-            .write_all(receipt_json.as_bytes())
-            .expect("falha ao enviar recibo JSON ao verificador externo");
+        if let Err(err) = stdin.write_all(receipt_json.as_bytes()) {
+            if err.kind() != std::io::ErrorKind::BrokenPipe {
+                panic!("falha ao enviar recibo JSON ao verificador externo: {err}");
+            }
+        }
     }
 
     let output = child
@@ -1519,5 +1521,98 @@ fn test_external_v1_h5_receipt_verifier_rejects_tampered_payload() {
             .as_str()
             .is_some_and(|s| s.to_lowercase().contains("surrogate"))),
         "erro deve informar rejeição de surrogate UTF-16 isolado: {surrogate_errors:?}"
+    );
+}
+
+#[test]
+fn test_external_v1_h5_receipt_verifier_rejects_oversized_payload_fail_closed() {
+    use arkhe_platform::{
+        ChargeCandidateAct, DeterministicChargeEngine, PricingGateDecision, PspRail,
+        Ring6PolicyContext, SimulatedStripeSink, SingleUseChargeToken,
+        CHARGE_RECEIPT_EXTERNAL_VERDICT_SCHEMA, WALKING_SKELETON_AMOUNT_MINOR,
+        WALKING_SKELETON_CURRENCY,
+    };
+    use arkhe_provenance_mcp::billing_api::execute_cobrar_1_real_skeleton;
+
+    const MAX_RECEIPT_BYTES: usize = 1_048_576;
+
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[88u8; 32]);
+    let verifying_key = signing_key.verifying_key();
+    let now = 1_766_520_000i64;
+    let purpose_digest = "d".repeat(64);
+    let ledger = BillingLedger::new();
+    let engine = DeterministicChargeEngine::new(
+        verifying_key,
+        Ring6PolicyContext::cobrar_1_real_default(12, 6),
+    );
+    let pricing_gate = PricingGateDecision::allowed(
+        "org-acme-br",
+        "starter",
+        "cohort-2026-q4-br",
+        "pb-2026-v1",
+        WALKING_SKELETON_CURRENCY,
+        WALKING_SKELETON_AMOUNT_MINOR,
+        false,
+        now - 5,
+    );
+    let sink = SimulatedStripeSink::new();
+    let act = ChargeCandidateAct::cobrar_1_real(
+        "act-verifier-oversized",
+        "org-acme-br",
+        PspRail::Stripe,
+        &purpose_digest,
+        12,
+        6,
+        now - 5,
+        pricing_gate,
+        None,
+    );
+    let token = SingleUseChargeToken::issue(
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        &act,
+        now - 10,
+        now + 300,
+        "ring6-billing-key-1",
+        &signing_key,
+    );
+    let receipt = execute_cobrar_1_real_skeleton(&engine, &ledger, &act, &token, &sink, now)
+        .expect("emissão de recibo V1/H5 deve suceder");
+
+    let valid_json = serde_json::to_string(&receipt).unwrap();
+    assert!(valid_json.len() < MAX_RECEIPT_BYTES);
+
+    // Preenche um recibo V1/H5 válido com espaços até MAX_RECEIPT_BYTES + 1 bytes:
+    // sem o limite MAX_RECEIPT_BYTES o verificador aprovaria (PASS); com o limite deve falhar fechado.
+    let mut oversized_payload = String::with_capacity(MAX_RECEIPT_BYTES + 1);
+    oversized_payload.push_str(&valid_json);
+    oversized_payload.push_str(&" ".repeat(MAX_RECEIPT_BYTES + 1 - valid_json.len()));
+    assert_eq!(oversized_payload.len(), MAX_RECEIPT_BYTES + 1);
+
+    let (ok, verdict) = invoke_external_v1_h5_verifier(&oversized_payload);
+    assert!(
+        !ok,
+        "verificador externo deve rejeitar payload acima de MAX_RECEIPT_BYTES: {verdict}"
+    );
+    assert_eq!(verdict["schema"], CHARGE_RECEIPT_EXTERNAL_VERDICT_SCHEMA);
+    assert_eq!(verdict["status"], "FAIL_CLOSED");
+    assert_eq!(verdict["checks_passed"], json!([]));
+    let errors = verdict["errors"]
+        .as_array()
+        .expect("errors deve ser uma lista JSON para payload acima do limite");
+    assert!(
+        !errors.is_empty(),
+        "lista de erros não pode estar vazia para payload acima do limite"
+    );
+    assert!(
+        errors
+            .iter()
+            .all(|e| e.as_str().is_some_and(|s| s.starts_with("FAIL_CLOSED:"))),
+        "todos os erros devem usar prefixo FAIL_CLOSED: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.as_str().is_some_and(|s| s.contains("MAX_RECEIPT_BYTES"))),
+        "erro deve informar violação do teto MAX_RECEIPT_BYTES: {errors:?}"
     );
 }

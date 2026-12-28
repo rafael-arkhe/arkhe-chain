@@ -947,7 +947,10 @@ impl SingleUseReplayGuard {
 
     /// Reserva atomicamente o nonce em estado `InFlight` antes do efeito no PSP.
     pub fn reserve_in_flight(&self, nonce_hex: &str) -> Result<(), ChargeError> {
-        let mut guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .states
+            .lock()
+            .map_err(|_| ChargeError::StateLockPoisoned)?;
         match guard.get(nonce_hex) {
             Some(FinalitySinkState::Consumed) => Err(ChargeError::SingleUseReplay {
                 nonce_hex: nonce_hex.to_string(),
@@ -964,7 +967,10 @@ impl SingleUseReplayGuard {
 
     /// Libera uma reserva `InFlight` quando o sink PSP falha antes da liquidação.
     pub fn release_in_flight(&self, nonce_hex: &str) -> Result<(), ChargeError> {
-        let mut guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .states
+            .lock()
+            .map_err(|_| ChargeError::StateLockPoisoned)?;
         if matches!(guard.get(nonce_hex), Some(FinalitySinkState::InFlight)) {
             guard.remove(nonce_hex);
         }
@@ -973,7 +979,10 @@ impl SingleUseReplayGuard {
 
     /// Promove atomicamente `InFlight -> Consumed` após liquidação válida.
     pub fn mark_consumed(&self, nonce_hex: &str) -> Result<(), ChargeError> {
-        let mut guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .states
+            .lock()
+            .map_err(|_| ChargeError::StateLockPoisoned)?;
         match guard.get(nonce_hex) {
             Some(FinalitySinkState::InFlight) => {
                 guard.insert(nonce_hex.to_string(), FinalitySinkState::Consumed);
@@ -990,7 +999,7 @@ impl SingleUseReplayGuard {
 
     /// Consulta o estado atual de um nonce no canal `H5 <-> FS`.
     pub fn state_of(&self, nonce_hex: &str) -> Option<FinalitySinkState> {
-        let guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.states.lock().ok()?;
         guard.get(nonce_hex).copied()
     }
 }
@@ -1049,8 +1058,8 @@ impl DeterministicChargeEngine {
     pub fn v1_journal(&self) -> Vec<ChargeReceiptV1H5> {
         self.v1_journal
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     /// Consulta o estado `H5 <-> FS` de um nonce `SINGLE_USE`.
@@ -1136,7 +1145,10 @@ impl DeterministicChargeEngine {
             });
         }
 
-        // 4. Reserva atômica SINGLE_USE em H5 <-> FS (`InFlight`) antes de acionar o sink PSP.
+        // 4. Pré-verificação fail-closed do diário V1 e reserva atômica SINGLE_USE em H5 <-> FS (`InFlight`) antes de acionar o sink PSP.
+        if self.v1_journal.is_poisoned() {
+            return Err(ChargeError::StateLockPoisoned);
+        }
         self.replay_guard.reserve_in_flight(&token.nonce_hex)?;
 
         // 5. Invocação do sink PSP (em caso de erro, libera `InFlight` para não consumir o token).
@@ -1209,7 +1221,7 @@ impl DeterministicChargeEngine {
 
         self.v1_journal
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .map_err(|_| ChargeError::StateLockPoisoned)?
             .push(receipt.clone());
 
         Ok(receipt)
@@ -1841,5 +1853,103 @@ mod tests {
             .receipt_digest_fields
             .iter()
             .any(|f| f == "pricing_gate"));
+    }
+
+    #[test]
+    fn single_use_guard_fails_closed_on_poisoned_lock() {
+        use std::sync::Arc;
+
+        let nonce = "0123456789abcdef0123456789abcdef";
+
+        // 1. Envenena o Mutex interno de SingleUseReplayGuard e confirma falha fechada em todas as operações.
+        let guard = Arc::new(SingleUseReplayGuard::new());
+        let poison_guard = Arc::clone(&guard);
+        let _ = std::thread::spawn(move || {
+            let _lock = poison_guard.states.lock().expect("lock inicial livre");
+            panic!("envenenamento intencional de SingleUseReplayGuard");
+        })
+        .join();
+
+        assert_eq!(
+            guard.reserve_in_flight(nonce),
+            Err(ChargeError::StateLockPoisoned)
+        );
+        assert_eq!(
+            guard.release_in_flight(nonce),
+            Err(ChargeError::StateLockPoisoned)
+        );
+        assert_eq!(
+            guard.mark_consumed(nonce),
+            Err(ChargeError::StateLockPoisoned)
+        );
+        assert_eq!(guard.state_of(nonce), None);
+
+        // 2. DeterministicChargeEngine falha fechado antes do sink quando replay_guard ou v1_journal está envenenado.
+        let sk = test_signing_key();
+        let vk = sk.verifying_key();
+        let now = 1_766_450_400i64;
+        let act = ChargeCandidateAct::cobrar_1_real(
+            "act-poison-01",
+            "tenant-br-poison",
+            PspRail::Stripe,
+            purpose_digest(),
+            5,
+            4,
+            now - 1,
+            test_pricing_gate("tenant-br-poison", now - 1),
+            None,
+        );
+        let token =
+            SingleUseChargeToken::issue(nonce, &act, now - 5, now + 60, "key-ring6-v1", &sk);
+
+        let engine_poison_replay = Arc::new(DeterministicChargeEngine::new(
+            vk,
+            Ring6PolicyContext::cobrar_1_real_default(5, 4),
+        ));
+        let engine_replay_ref = Arc::clone(&engine_poison_replay);
+        let _ = std::thread::spawn(move || {
+            let _lock = engine_replay_ref
+                .replay_guard
+                .states
+                .lock()
+                .expect("lock inicial livre");
+            panic!("envenenamento intencional de replay_guard");
+        })
+        .join();
+
+        let sink_replay = SimulatedStripeSink::new();
+        assert_eq!(
+            engine_poison_replay.execute(&act, &token, &sink_replay, now),
+            Err(ChargeError::StateLockPoisoned)
+        );
+        assert!(
+            sink_replay.executed_tx_ids().is_empty(),
+            "sink PSP não pode ser acionado com replay_guard envenenado"
+        );
+
+        let engine_poison_journal = Arc::new(DeterministicChargeEngine::new(
+            vk,
+            Ring6PolicyContext::cobrar_1_real_default(5, 4),
+        ));
+        let engine_journal_ref = Arc::clone(&engine_poison_journal);
+        let _ = std::thread::spawn(move || {
+            let _lock = engine_journal_ref
+                .v1_journal
+                .lock()
+                .expect("lock inicial livre");
+            panic!("envenenamento intencional de v1_journal");
+        })
+        .join();
+
+        let sink_journal = SimulatedStripeSink::new();
+        assert_eq!(
+            engine_poison_journal.execute(&act, &token, &sink_journal, now),
+            Err(ChargeError::StateLockPoisoned)
+        );
+        assert!(
+            sink_journal.executed_tx_ids().is_empty(),
+            "sink PSP não pode ser acionado com v1_journal envenenado"
+        );
+        assert!(engine_poison_journal.v1_journal().is_empty());
     }
 }

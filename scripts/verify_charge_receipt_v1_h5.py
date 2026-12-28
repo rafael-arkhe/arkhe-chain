@@ -571,7 +571,14 @@ def _loads_strict_json(raw_json: str) -> Any:
 
 
 def verify_receipt_json_text(raw_json: str) -> dict[str, Any]:
-    """Analisa JSON bruto (rejeitando chaves duplicadas, constantes não-finitas e surrogates isolados) e verifica o recibo V1/H5 em modo fail-closed."""
+    """Analisa JSON bruto (rejeitando payload acima de MAX_RECEIPT_BYTES, chaves duplicadas, constantes não-finitas e surrogates isolados) e verifica o recibo V1/H5 em modo fail-closed."""
+    if len(raw_json.encode("utf-8", errors="surrogatepass")) > MAX_RECEIPT_BYTES:
+        return _fail_verdict(
+            [
+                f"FAIL_CLOSED: entrada excede o limite máximo de {MAX_RECEIPT_BYTES} bytes (MAX_RECEIPT_BYTES)"
+            ],
+            [],
+        )
     try:
         _assert_no_lone_surrogates(raw_json)
         parsed = _loads_strict_json(raw_json)
@@ -861,6 +868,87 @@ class TestVerifyChargeReceiptV1H5(unittest.TestCase):
             cli_verdict,
         )
 
+    def test_rejects_oversized_stdin_and_file_fail_closed(self) -> None:
+        import contextlib
+        import io
+        import tempfile
+        from unittest import mock
+
+        valid_json = json.dumps(_build_valid_test_receipt("stripe"), allow_nan=False)
+        valid_bytes = valid_json.encode("utf-8")
+        self.assertLess(len(valid_bytes), MAX_RECEIPT_BYTES)
+
+        # Controle positivo no teto exato MAX_RECEIPT_BYTES: recibo válido preenchido com espaços deve passar.
+        at_limit_json = valid_json + (" " * (MAX_RECEIPT_BYTES - len(valid_bytes)))
+        self.assertEqual(len(at_limit_json.encode("utf-8")), MAX_RECEIPT_BYTES)
+        stdout_ok = io.StringIO()
+        with (
+            mock.patch.object(sys, "stdin", io.StringIO(at_limit_json)),
+            contextlib.redirect_stdout(stdout_ok),
+        ):
+            rc_ok = main(["-"])
+        self.assertEqual(rc_ok, 0)
+        verdict_ok = _loads_strict_json(stdout_ok.getvalue())
+        self.assertEqual(verdict_ok["status"], "PASS")
+
+        # Payload válido preenchido até MAX_RECEIPT_BYTES + 1 bytes: sem o teto seria PASS, com o teto deve ser FAIL_CLOSED.
+        oversized_json = at_limit_json + " "
+        self.assertEqual(len(oversized_json.encode("utf-8")), MAX_RECEIPT_BYTES + 1)
+
+        # 1. Stdin texto (StringIO) acima do limite falha fechado com exit code 1.
+        stdout_stdin_text = io.StringIO()
+        with (
+            mock.patch.object(sys, "stdin", io.StringIO(oversized_json)),
+            contextlib.redirect_stdout(stdout_stdin_text),
+        ):
+            rc_stdin_text = main(["-"])
+        self.assertEqual(rc_stdin_text, 1)
+        verdict_stdin_text = _loads_strict_json(stdout_stdin_text.getvalue())
+        self.assertEqual(verdict_stdin_text["schema"], EXTERNAL_VERDICT_SCHEMA)
+        self.assertEqual(verdict_stdin_text["status"], "FAIL_CLOSED")
+        self.assertEqual(verdict_stdin_text["checks_passed"], [])
+        self.assertTrue(
+            any("MAX_RECEIPT_BYTES" in err for err in verdict_stdin_text["errors"]),
+            verdict_stdin_text,
+        )
+
+        # 2. Stdin binário (TextIOWrapper sobre BytesIO) acima do limite falha fechado com exit code 1.
+        stdout_stdin_bin = io.StringIO()
+        binary_stdin = io.TextIOWrapper(
+            io.BytesIO(oversized_json.encode("utf-8")), encoding="utf-8"
+        )
+        with (
+            mock.patch.object(sys, "stdin", binary_stdin),
+            contextlib.redirect_stdout(stdout_stdin_bin),
+        ):
+            rc_stdin_bin = main(["-"])
+        self.assertEqual(rc_stdin_bin, 1)
+        verdict_stdin_bin = _loads_strict_json(stdout_stdin_bin.getvalue())
+        self.assertEqual(verdict_stdin_bin["schema"], EXTERNAL_VERDICT_SCHEMA)
+        self.assertEqual(verdict_stdin_bin["status"], "FAIL_CLOSED")
+        self.assertEqual(verdict_stdin_bin["checks_passed"], [])
+        self.assertTrue(
+            any("MAX_RECEIPT_BYTES" in err for err in verdict_stdin_bin["errors"]),
+            verdict_stdin_bin,
+        )
+
+        # 3. Arquivo acima do limite falha fechado com exit code 1.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            oversized_path = Path(tmpdir) / "oversized_receipt.json"
+            oversized_path.write_bytes(oversized_json.encode("utf-8"))
+            stdout_file = io.StringIO()
+            with contextlib.redirect_stdout(stdout_file):
+                rc_file = main([str(oversized_path)])
+        self.assertEqual(rc_file, 1)
+        verdict_file = _loads_strict_json(stdout_file.getvalue())
+        self.assertEqual(verdict_file["schema"], EXTERNAL_VERDICT_SCHEMA)
+        self.assertEqual(verdict_file["status"], "FAIL_CLOSED")
+        self.assertEqual(verdict_file["checks_passed"], [])
+        self.assertTrue(
+            any("MAX_RECEIPT_BYTES" in err for err in verdict_file["errors"]),
+            verdict_file,
+        )
+
 
 class ReceiptInputTooLargeError(ValueError):
     """Erro fail-closed quando a entrada do recibo excede MAX_RECEIPT_BYTES."""
@@ -910,9 +998,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if args.receipt_path == "-":
-            raw = sys.stdin.read()
-        else:
+        if args.receipt_path != "-":
             path = Path(args.receipt_path)
             if not path.is_file():
                 verdict = _fail_verdict(
@@ -921,8 +1007,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 print(json.dumps(verdict, ensure_ascii=False, sort_keys=True, allow_nan=False))
                 return 1
-            raw = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+        raw = _read_bounded_receipt_input(args.receipt_path)
+    except (OSError, UnicodeDecodeError, ReceiptInputTooLargeError) as exc:
         verdict = _fail_verdict(
             [f"FAIL_CLOSED: falha ao ler entrada '{args.receipt_path}': {exc}"],
             [],
