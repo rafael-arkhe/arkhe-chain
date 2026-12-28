@@ -3024,9 +3024,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             )
             self.assertTrue(
                 any(
-                    "rafael-arkhe/arkhe-chain" in err
-                    and rev_a[:12] in err
-                    and rev_b[:12] in err
+                    "rafael-arkhe/arkhe-chain" in err and rev_a[:12] in err and rev_b[:12] in err
                     for err in errors
                 ),
                 msg=errors,
@@ -3082,10 +3080,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
 
             # Após eliminar a cópia Git via [patch], restando apenas o crate local, passa limpo.
             (repo_root / "Cargo.lock").write_text(
-                "version = 4\n\n"
-                "[[package]]\n"
-                'name = "arkhe-mmr"\n'
-                'version = "0.3.0"\n',
+                'version = 4\n\n[[package]]\nname = "arkhe-mmr"\nversion = "0.3.0"\n',
                 encoding="utf-8",
             )
             self.assertEqual(
