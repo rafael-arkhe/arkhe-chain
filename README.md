@@ -90,16 +90,16 @@ O repositório consolida um workspace Cargo unificado na raiz (`127` crates memb
 | [`verification/`](verification/) | Núcleo puro de verificação (`arkhe-verify-core`), CLI (`arkhe-verify-cli`), WebAssembly (`arkhe-verify-wasm`), `c2pa-sidecar`, `arkhe-spdx-eval` e *golden vectors*. |
 | [`contracts/`](contracts/) | Contratos *on-chain*: projetos Foundry em [`contracts/agievm/`](contracts/agievm/), [`contracts/agi-n1/`](contracts/agi-n1/), `contracts/bridges/` e `contracts/p2p/`, além dos contratos CosmWasm em `contracts/cosmwasm/`. |
 | [`p2p/`](p2p/) | Pilha AGI-P2P L1–L4 (`arkhe-p2p-core`, `arkhe-crypto`, `arkhe-afir`, `arkhe-mobile-mmr`, `arkhe-openclaw`, `arkhe-tee`) e serviços de rede/governança. |
-| [`python/`](python/) | Workspace Python `uv`: ponte nativa PyO3 (`arkhe-native`), `arkhe-attestation`, `arkhe-validators` e pacotes de validação cruzada e pesquisa em `python/packages/`. |
+| [`python/`](python/) | Workspace Python `uv`: ponte nativa PyO3 (`arkhe-native`), `arkhe-attestation`, `arkhe-validators`, núcleo USF P7 (`python/usf_mvp/`, ponte determinística com `schemas/usf/` e `architecture-registry.toml`) e pacotes de validação cruzada e pesquisa em `python/packages/`. |
 | [`apps/`](apps/), [`packages/`](packages/) | Interfaces e aplicações (`arkhe-intra`, `arkhe-govtech`, `arkhe-enterprise`, `arkhe-ask`, `arkhe-custody`, `chladni-dashboard`, `preflight`, `melodic-lab`, `arkhe-afir-desktop`, `arkhe-shmup`, `arkhe-shmup-unity`) e pacotes compartilhados (`tokens`, `i18n-pt-br`, `offline-web-policy`, `i18n-kit`, `preflight-a11y`). |
 | [`integration/`](integration/), [`integrations/`](integrations/) | Provedores e adaptadores sem autoridade do kernel: `arkhe-ollama`, `arkhe-gov`, `arkhe-pix`, `arkhe-crm-bridge`, `arkhe-rbb`, `arkhe-bugbounty`, `verify-mcp`, `mcp-server`, `cosign`, `afir-anchor-evm` e `quasar-anchor`. |
 | [`barrier/`](barrier/), [`state/`](state/), [`probes/`](probes/) | Esqueleto de fronteiras no workspace: segura efeito (`Held(Unmediated)`), não retoma automaticamente e mede a barreira. |
 | [`models/`](models/), [`formal/`](formal/), [`eval/`](eval/) | Cliente sem snapshot, modelos TLA+/TLAPS verificados em CI, provas Lean 4 (`formal/lean-llm-agi/`) e avaliação congelada fora do *write set*. |
 | [`firmware/`](firmware/), [`os/`](os/) | Firmware de segurança STM32H7 (`arkhe-safety-mcu`) e camada `arkhe-os` (licença `AGPL-3.0-only`, isolada das camadas permissivas). |
 | [`plugins/paybox/`](plugins/paybox/) | Pacote isolado com contrato, toolchain e lockfile próprios preservados (fora do workspace `pnpm` da raiz). |
-| [`specs/`](specs/), [`docs/`](docs/), [`design/`](design/), [`config/`](config/), [`scripts/`](scripts/) | Especificações normativas, documentação, referências visuais, registros canônicos (`architecture-registry.toml`, `config/architecture.json`) e scripts de verificação/operação. |
+| [`specs/`](specs/), [`schemas/usf/`](schemas/usf/), [`docs/`](docs/), [`design/`](design/), [`config/`](config/), [`scripts/`](scripts/) | Especificações normativas, catálogo offline de schemas JSON e perfil RC4 do USF P7 (`schemas/usf/registry.json`, `schemas/usf/canon_v1_rc4/`), documentação, referências visuais, registros canônicos (`architecture-registry.toml`, `config/architecture.json`) e scripts de verificação/operação. |
 
-Referências estruturais: [Arquitetura e limites](docs/ARCHITECTURE.md) · [Estado verificado](docs/STATUS.md) · [Registro de componentes](config/architecture.json) · [Registro canônico cross-repo](architecture-registry.toml) · [Mapa da reorganização](docs/architecture/moves.json).
+Referências estruturais: [Mapa da documentação](docs/INDEX.md) · [Arquitetura e limites](docs/ARCHITECTURE.md) · [Estado verificado](docs/STATUS.md) · [Registro de componentes](config/architecture.json) · [Registro canônico cross-repo](architecture-registry.toml) · [Mapa da reorganização](docs/architecture/moves.json).
 
 ---
 
@@ -209,7 +209,7 @@ Abaixo estão os principais comandos locais alinhados aos workflows de CI (veja 
 | **Node / TypeScript / WASM** | `pnpm install --frozen-lockfile` · `pnpm ensure:wasm` · `pnpm build:apps` · `pnpm build:adapters` · `pnpm test:adapters` · `node scripts/check-pt-br-localization.mjs` |
 | **Solidity / Foundry (`AGIEVM` e `AGI-N1`)** | `git submodule update --init --recursive contracts/agievm/lib/openzeppelin-contracts contracts/agievm/lib/forge-std` · `(cd contracts/agievm && forge build --force && forge test -vv)` · `(cd contracts/agi-n1 && forge build --force && forge test -vv --no-match-path "**/fork/*")` |
 | **CosmWasm (`contracts/cosmwasm/`)** | `rustup target add wasm32-unknown-unknown` · `cargo check --locked --target wasm32-unknown-unknown -p receipt-anchor` (ver matriz completa em [`AGENTS.md`](AGENTS.md)) |
-| **Preflight e pipeline local** | `python3 tools/scripts/guardrail_preflight.py` · `make validate` |
+| **Preflight, USF P7 e pipeline local** | `python3 tools/scripts/guardrail_preflight.py` · `make verify-usf-p7` · `make validate` |
 
 ---
 

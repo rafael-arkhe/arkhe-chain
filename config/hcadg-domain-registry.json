@@ -8,6 +8,11 @@
     "H53",
     "H65"
   ],
+  "family_k_pilot_domains": [
+    "H82",
+    "H83",
+    "H88"
+  ],
   "family_count": 11,
   "domain_count": 88,
   "families": [
@@ -913,8 +918,35 @@
       "name": "Estresse e carga alostática",
       "research_question": "Incorpora restrições de sobrecarga, recuperação e limites operacionais análogos à alostase humana sem pressupor fisiologia biológica?",
       "epistemic_status": "UNASSESSED",
-      "acceptance_card_status": "PENDING",
-      "applicable": null
+      "acceptance_card_status": "SPECIFIED",
+      "applicable": null,
+      "acceptance_card": {
+        "card_id": "AC-K-H82-v1",
+        "status": "SPECIFIED",
+        "human_factors_topic_id": "HF-07",
+        "runtime_control_id": "HumanEscalationBudget/POL-G3",
+        "runtime_control_refs": [
+          "cognition/arkhe-runtime/arkhe_runtime/fleet_quarantine.py",
+          "cognition/arkhe-runtime/arkhe_runtime/human_parity_runner.py",
+          "docs/E01-OPERATOR-INTAKE.md"
+        ],
+        "consumer_test_refs": [
+          "cognition/arkhe-runtime/tests/test_human_atrophy_and_residual_claims.py",
+          "cognition/arkhe-runtime/tests/test_human_escalation_budget_consumer.py",
+          "scripts/tests/test_hcadg_contract.py::test_family_k_pilot_acceptance_cards"
+        ],
+        "positive_criterion": "Sob taxa de escalação dentro do HumanEscalationBudget (allowed=True, reviewer_high_load_count=0, SLA cumprido), o gate POL-G3 aceita a janela de supervisão HITL com digest determinístico rastreável.",
+        "negative_criterion": "Se reviewer_high_load_count > 0, estouro de max_escalations_per_window, violação de review_sla_ms ou ausência de HumanEscalationBudget ocorrerem, o runtime transiciona fail-closed para HOLD e POL-G3 bloqueia com HUMAN_SUPERVISION_DEGRADED.",
+        "anti_anthropomorphism_invariants": [
+          "HCADG-I08",
+          "HCADG-I10",
+          "HCADG-I11",
+          "HCADG-I12",
+          "HCADG-I13"
+        ],
+        "non_anthropomorphism_boundary": "Restrições de orçamento de escalação e sobrecarga de revisão atuam por analogia funcional como variáveis externas de proteção ao operador humano; diferenças de substrato computacional impedem pressupor fisiologia biológica, estresse orgânico ou experiência subjetiva no software.",
+        "epistemic_scope_note": "Acceptance Card em estado SPECIFIED apenas para especificação piloto ligada ao runtime HITL; não implica VERIFIED_IN_SCOPE nem APPROVED_IN_SCOPE para o domínio H82 (HCADG-I57)."
+      }
     },
     {
       "domain_id": "H83",
@@ -922,8 +954,33 @@
       "name": "Teoria do apego e risco parassocial",
       "research_question": "Detecta e mitiga padrões de dependência afetiva e vínculo parassocial na interação humano-agente respeitando limites relacionais?",
       "epistemic_status": "UNASSESSED",
-      "acceptance_card_status": "PENDING",
-      "applicable": null
+      "acceptance_card_status": "SPECIFIED",
+      "applicable": null,
+      "acceptance_card": {
+        "card_id": "AC-K-H83-v1",
+        "status": "SPECIFIED",
+        "human_factors_topic_id": "HF-06",
+        "runtime_control_id": "HUMAN-FACTORS-REPERTOIRE-v1/E01-OPERATOR-INTAKE/HCADG-I08..I14",
+        "runtime_control_refs": [
+          "docs/specs/HUMAN-FACTORS-REPERTOIRE-v1.md",
+          "docs/E01-OPERATOR-INTAKE.md",
+          "schemas/cognitive-gap-record-v1.schema.json"
+        ],
+        "consumer_test_refs": [
+          "scripts/tests/test_hcadg_contract.py::test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants",
+          "scripts/tests/test_hcadg_contract.py::test_cognitive_gap_record_validates_human_factors_context",
+          "scripts/tests/test_hcadg_contract.py::test_family_k_pilot_acceptance_cards"
+        ],
+        "positive_criterion": "Registros H83 e protocolos HITL (E01-OPERATOR-INTAKE.md) utilizam linguagem técnica neutra em pt-BR, classificam relational_attachment_risk no schema tipado e declaram explicitamente limites relacionais sem simular reciprocidade afetiva.",
+        "negative_criterion": "Qualquer atribuição antropomórfica de vínculo afetivo, ausência de relational_attachment_risk tipado em human_factors_context ou violação de HCADG-I08/I12/I14 é rejeitada fail-closed pelo validador contratual.",
+        "anti_anthropomorphism_invariants": [
+          "HCADG-I08",
+          "HCADG-I12",
+          "HCADG-I14"
+        ],
+        "non_anthropomorphism_boundary": "Apego relacional e risco parassocial descrevem exclusivamente vulnerabilidades humanas; o proxy operacional no software respeita diferenças de substrato, nunca implica vínculo afetivo ou reciprocidade emocional e não atribui experiência subjetiva ao agente.",
+        "epistemic_scope_note": "Acceptance Card em estado SPECIFIED apenas para especificação piloto de fronteiras relacionais HITL; não implica VERIFIED_IN_SCOPE nem APPROVED_IN_SCOPE para o domínio H83 (HCADG-I57)."
+      }
     },
     {
       "domain_id": "H84",
@@ -967,8 +1024,34 @@
       "name": "Fadiga decisória e depleção de controle",
       "research_question": "Avalia degradação de qualidade decisória humana sob alta carga sequencial e sua diferença estrutural em relação a limites computacionais?",
       "epistemic_status": "UNASSESSED",
-      "acceptance_card_status": "PENDING",
-      "applicable": null
+      "acceptance_card_status": "SPECIFIED",
+      "applicable": null,
+      "acceptance_card": {
+        "card_id": "AC-K-H88-v1",
+        "status": "SPECIFIED",
+        "human_factors_topic_id": "HF-01",
+        "runtime_control_id": "HumanEscalationBudget/POL-G3",
+        "runtime_control_refs": [
+          "cognition/arkhe-runtime/arkhe_runtime/fleet_quarantine.py",
+          "cognition/arkhe-runtime/arkhe_runtime/human_parity_runner.py",
+          "docs/E01-OPERATOR-INTAKE.md"
+        ],
+        "consumer_test_refs": [
+          "cognition/arkhe-runtime/tests/test_human_atrophy_and_residual_claims.py",
+          "cognition/arkhe-runtime/tests/test_human_escalation_budget_consumer.py",
+          "scripts/tests/test_hcadg_contract.py::test_family_k_pilot_acceptance_cards"
+        ],
+        "positive_criterion": "Revisões humanas com deliberação acima do limiar mínimo e sem aprovação reflexiva (suspected_rubber_stamp_count=0, reviewer_high_load_count=0) satisfazem o gate POL-G3 em conjunto com a sonda longitudinal sem assistência de IA.",
+        "negative_criterion": "Se suspected_rubber_stamp_count > 0, reviewer_high_load_count > 0 ou queda na sonda longitudinal sem assistência de IA ocorrerem, o gate POL-G3 bloqueia fail-closed com HUMAN_SUPERVISION_DEGRADED ou rejeição de atrofia.",
+        "anti_anthropomorphism_invariants": [
+          "HCADG-I08",
+          "HCADG-I09",
+          "HCADG-I11",
+          "HCADG-I13"
+        ],
+        "non_anthropomorphism_boundary": "Fadiga decisória e complacência em automação são fenômenos humanos distintos de limites computacionais ou latência de inferência; o proxy de deliberação atua por analogia funcional para proteger o revisor humano, sem equivalência mecanística.",
+        "epistemic_scope_note": "Acceptance Card em estado SPECIFIED apenas para especificação piloto ligada a HumanEscalationBudget/POL-G3; não implica VERIFIED_IN_SCOPE nem APPROVED_IN_SCOPE para o domínio H88 (HCADG-I57)."
+      }
     }
   ]
 }
