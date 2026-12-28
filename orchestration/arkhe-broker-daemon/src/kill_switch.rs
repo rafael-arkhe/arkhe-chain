@@ -142,16 +142,18 @@ impl KillSwitchController {
         operation_id: Digest32,
         target: PreemptionTarget,
         phase: PreemptionPhase,
-    ) {
+    ) -> Result<(), String> {
         self.in_flight
             .lock()
             .unwrap()
             .insert(operation_id, (target, phase));
+        Ok(())
     }
 
     /// Remove a finished operation from the active in-flight registry.
-    pub fn unregister_in_flight(&self, operation_id: Digest32) {
+    pub fn unregister_in_flight(&self, operation_id: Digest32) -> Result<(), String> {
         self.in_flight.lock().unwrap().remove(&operation_id);
+        Ok(())
     }
 
     /// Wait until a kill-switch engagement triggers preemption.
@@ -945,6 +947,179 @@ mod health_tests {
         );
 
         let _ = mock_server.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn kill_switch_poisoned_mutex_fails_closed_without_panic_and_degrades_health_probe() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-broker-poisoned-mutex-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket_path = dir.join("broker.sock");
+        let db_path = dir.join("kill_switch.db");
+        let db_path_in_flight = dir.join("kill_switch_in_flight.db");
+
+        let controller =
+            Arc::new(KillSwitchController::open(&db_path, InitialKillSwitchMode::Open).unwrap());
+        let uid = current_effective_uid().unwrap();
+        let operator = AuthenticatedOperator::from_os_peer(uid, Some(std::process::id() as i32));
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let handle = serve_unix_socket(
+            &socket_path,
+            vec![uid],
+            Arc::clone(&controller),
+            Arc::new(DummyPreemptionDriver),
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
+
+        // Sonda inicial saudável antes do envenenamento do mutex.
+        let healthy = send_health_probe(&socket_path).await.unwrap();
+        assert!(healthy.alive);
+        assert!(healthy.ready);
+        assert_eq!(
+            healthy.components.get("kill_switch"),
+            Some(&arkhe_health::ComponentStatus::Ready)
+        );
+
+        // Envenena o mutex `journal` em uma thread dedicada sem encerrar o processo.
+        let poison_target = Arc::clone(&controller);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_target.journal.lock().unwrap();
+            panic!("envenenamento simulado do mutex journal");
+        })
+        .join();
+        assert!(controller.journal.is_poisoned());
+
+        // Todos os métodos que acessam `journal` devem falhar fechados (Err) sem panic.
+        let state_err = controller
+            .state()
+            .expect_err("state() deve falhar fechado quando mutex journal estiver envenenado");
+        assert!(
+            state_err.contains("poisoned"),
+            "erro esperado mencionando mutex poisoned em state(), obtido: {state_err}"
+        );
+
+        let check_err = controller
+            .check()
+            .expect_err("check() deve falhar fechado quando mutex journal estiver envenenado");
+        assert!(
+            check_err.contains("poisoned") || check_err.contains("kill_switch_engaged"),
+            "erro esperado fail-closed em check(), obtido: {check_err}"
+        );
+        assert!(
+            controller.is_engaged(),
+            "kill switch deve ficar engaged (fail-closed) após mutex envenenado"
+        );
+
+        let engage_err = controller
+            .engage_as(&operator, "teste_poison", &DummyPreemptionDriver)
+            .expect_err("engage_as() deve retornar Err sem panic com mutex journal envenenado");
+        assert!(
+            engage_err.contains("poisoned"),
+            "erro esperado mencionando mutex poisoned em engage_as(), obtido: {engage_err}"
+        );
+
+        let disengage_err = controller
+            .disengage_as(&operator, "tentativa_desarme")
+            .expect_err(
+                "disengage_as() deve falhar fechado sem panic com mutex journal envenenado",
+            );
+        assert!(
+            disengage_err.contains("poisoned"),
+            "erro esperado mencionando mutex poisoned em disengage_as(), obtido: {disengage_err}"
+        );
+        assert!(
+            controller.is_engaged(),
+            "kill switch não pode ser desarmado quando mutex journal está envenenado"
+        );
+
+        // A sonda de saúde via socket Unix deve degradar sem panic.
+        let degraded = send_health_probe(&socket_path)
+            .await
+            .expect("send_health_probe não pode falhar nem derrubar o servidor após poison");
+        assert!(degraded.alive);
+        assert!(
+            !degraded.ready,
+            "sonda de saúde deve degradar (ready=false) com mutex journal envenenado"
+        );
+        assert_eq!(
+            degraded.components.get("kill_switch"),
+            Some(&arkhe_health::ComponentStatus::Unavailable)
+        );
+
+        let status_resp = send_unix_command(&socket_path, &KillSwitchCommand::Status)
+            .await
+            .expect("comando Status via IPC não deve derrubar o servidor");
+        assert!(!status_resp.ok);
+        assert!(status_resp.engaged);
+        assert!(status_resp.error.is_some());
+
+        handle.abort();
+
+        // Segundo controlador: envenena especificamente o mutex `in_flight`.
+        let controller_in_flight = Arc::new(
+            KillSwitchController::open(&db_path_in_flight, InitialKillSwitchMode::Open).unwrap(),
+        );
+        let poison_in_flight = Arc::clone(&controller_in_flight);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_in_flight.in_flight.lock().unwrap();
+            panic!("envenenamento simulado do mutex in_flight");
+        })
+        .join();
+        assert!(controller_in_flight.in_flight.is_poisoned());
+
+        let op_id = Digest32([0x42; 32]);
+        let reg_err = controller_in_flight
+            .register_in_flight(
+                op_id,
+                PreemptionTarget::Custom("op-poison-test".into()),
+                PreemptionPhase::PostDispatch,
+            )
+            .expect_err("register_in_flight() deve retornar Err sem panic quando in_flight estiver envenenado");
+        assert!(
+            reg_err.contains("poisoned"),
+            "erro esperado mencionando mutex poisoned em register_in_flight(), obtido: {reg_err}"
+        );
+
+        let unreg_err = controller_in_flight
+            .unregister_in_flight(op_id)
+            .expect_err("unregister_in_flight() deve retornar Err sem panic quando in_flight estiver envenenado");
+        assert!(
+            unreg_err.contains("poisoned"),
+            "erro esperado mencionando mutex poisoned em unregister_in_flight(), obtido: {unreg_err}"
+        );
+
+        let engage_in_flight_err = controller_in_flight
+            .engage_as(&operator, "teste_poison_in_flight", &DummyPreemptionDriver)
+            .expect_err(
+                "engage_as() deve retornar Err sem panic quando in_flight estiver envenenado",
+            );
+        assert!(
+            engage_in_flight_err.contains("poisoned"),
+            "erro esperado mencionando mutex poisoned em engage_as() (in_flight), obtido: {engage_in_flight_err}"
+        );
+        assert!(
+            controller_in_flight.is_engaged(),
+            "kill switch deve permanecer engaged mesmo com in_flight envenenado"
+        );
+
+        let state_in_flight_err = controller_in_flight
+            .state()
+            .expect_err("state() deve degradar quando in_flight estiver envenenado");
+        assert!(
+            state_in_flight_err.contains("poisoned"),
+            "erro esperado mencionando mutex poisoned em state() (in_flight), obtido: {state_in_flight_err}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
