@@ -960,9 +960,15 @@ def test_softspace2_snapshot_and_replay_token_enforce_self_reference_envelope_an
         )
 
     # Emissão de token no limite máximo (recursion_depth == MAX_SELF_REFERENCE_DEPTH) bloqueia próximo salto.
+    assert wg_s2._last_self_reference is not None
+    prior_lineage = wg_s2._last_self_reference.lineage_hashes
+    remaining_hops = MAX_SELF_REFERENCE_DEPTH - len(prior_lineage)
     at_limit_env = SelfReferenceEnvelope(
         recursion_depth=MAX_SELF_REFERENCE_DEPTH,
-        lineage_hashes=tuple(f"sha256:lim-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH)),
+        lineage_hashes=(
+            *prior_lineage,
+            *(f"sha256:lim-{i}" for i in range(remaining_hops)),
+        ),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
         constitutional_receipt_digest=valid_receipt.receipt_digest,
@@ -2438,3 +2444,203 @@ def test_verify_receipt_chain_incremental_mmr_parity_and_subquadratic_bound(
     ok_seq, errors_seq = verify_receipt_chain(tampered_seq)
     assert ok_seq is False
     assert any("sequência não monotônica" in err for err in errors_seq)
+
+
+def test_asm_working_memory_replay_token_blocks_cross_instance_cycle_with_colon_lineage(
+    tmp_path: Path,
+) -> None:
+    """Guardrail 1: falha se a normalização `instance:hash` for removida de issue/resume replay token."""
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
+    from arkhe_runtime.episodic_memory import (
+        ContinuityReplayToken,
+        SelfReferenceContinuityError,
+    )
+
+    storage_dir = tmp_path / "softspace2_colon_lineage_cycle"
+    replay_secret = b"arkhe-colon-lineage-cycle-32byt!"
+    _, memory, _ = _seed_anchored_receipts(count=2)
+
+    asm = AutonomousStateManager(max_active_slots=3)
+    asm.retain_with_uncertainty(
+        "slot-origin",
+        "digest-origin-inst-a",
+        uncertainty=0.1,
+        relevance_score=0.9,
+        provenance_refs=("inst-A:step:0",),
+    )
+
+    wg_a = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="inst-A",
+        replay_secret=replay_secret,
+    )
+    anchor_a = wg_a.commit_atomic_snapshot(
+        timestamp_unix=5_000,
+        session_id="inst-A",
+        working_memory=asm,
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
+    )
+    assert anchor_a.self_reference is not None
+    lineage = anchor_a.self_reference["lineage_hashes"]
+    assert len(lineage) == 1
+    assert lineage[0].startswith("inst-A:")
+
+    # 1. issue_continuity_replay_token deve bloquear retorno imediato para inst-A (prefixo antes de ':').
+    with pytest.raises(
+        SelfReferenceContinuityError,
+        match="FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE",
+    ):
+        wg_a.issue_continuity_replay_token(
+            target_session_id="inst-A",
+            now_unix=5_010,
+            ttl_secs=120,
+        )
+
+    # 2. Mesmo com um token autenticado por MAC válido direcionado a inst-A,
+    # resume_session_with_replay_token deve bloquear o ciclo via prefixo `inst-A:` na linhagem.
+    token_to_b = wg_a.issue_continuity_replay_token(
+        target_session_id="inst-B",
+        now_unix=5_020,
+        ttl_secs=120,
+    )
+    assert token_to_b.self_reference is not None
+    forged_target_fields = {
+        "token_id": "crt-forged-cycle-inst-a",
+        "source_session_id": token_to_b.source_session_id,
+        "target_session_id": "inst-A",
+        "anchor_seq": token_to_b.anchor_seq,
+        "anchor_hash": token_to_b.anchor_hash,
+        "mmr_root": token_to_b.mmr_root,
+        "state_root": token_to_b.state_root,
+        "policy_epoch": token_to_b.policy_epoch,
+        "safety_plane_epoch": token_to_b.safety_plane_epoch,
+        "issued_at_unix": 5_025,
+        "expires_at_unix": 5_145,
+        "self_reference": token_to_b.self_reference,
+    }
+    forged_mac = wg_a._compute_replay_token_mac(forged_target_fields)
+    token_cycle_to_a = ContinuityReplayToken(**forged_target_fields, token_mac=forged_mac)
+
+    wg_a_fresh = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="inst-A",
+        replay_secret=replay_secret,
+    )
+    with pytest.raises(
+        SelfReferenceContinuityError,
+        match="FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE",
+    ):
+        wg_a_fresh.resume_session_with_replay_token(
+            token_cycle_to_a,
+            session_id="inst-A",
+            now_unix=5_030,
+        )
+
+
+def test_commit_and_export_reject_explicit_self_reference_depth_regression_and_lineage_reset(
+    tmp_path: Path,
+) -> None:
+    """Guardrail 1: falha se a validação monotônica for removida de commit_atomic_snapshot ou ASM.export_snapshot."""
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
+    from arkhe_runtime.episodic_memory import SelfReferenceContinuityError
+    from arkhe_runtime.metacognition import MAX_SELF_REFERENCE_DEPTH, SelfReferenceEnvelope
+    from arkhe_runtime.operational_governance import issue_constitutional_receipt
+
+    storage_dir = tmp_path / "softspace2_monotonic_self_ref"
+    replay_secret = b"arkhe-monotonic-self-ref-32byte!"
+    _, memory, _ = _seed_anchored_receipts(count=2)
+
+    receipt = issue_constitutional_receipt(
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
+        target_scope="test:monotonic-self-reference",
+    )
+    assert receipt.is_valid_pass is True
+
+    deep_lineage = tuple(f"inst-{i}:0x{i:064x}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1))
+    deep_env = SelfReferenceEnvelope(
+        recursion_depth=MAX_SELF_REFERENCE_DEPTH,
+        lineage_hashes=deep_lineage,
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    regressed_env = SelfReferenceEnvelope(
+        recursion_depth=0,
+        lineage_hashes=("fresh-root",),
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    divergent_same_depth_env = SelfReferenceEnvelope(
+        recursion_depth=MAX_SELF_REFERENCE_DEPTH,
+        lineage_hashes=tuple(f"forged-{i}:0x{i:064x}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)),
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+
+    # 1. EpisodicMemoryWormGraphAdapter.commit_atomic_snapshot bloqueia regressão 8 -> 0 e reset de prefixo.
+    wg = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-mono",
+        replay_secret=replay_secret,
+    )
+    anchor_deep = wg.commit_atomic_snapshot(timestamp_unix=6_000, self_reference=deep_env)
+    assert wg._last_self_reference == deep_env
+
+    with pytest.raises(
+        SelfReferenceContinuityError,
+        match="FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION",
+    ):
+        wg.commit_atomic_snapshot(timestamp_unix=6_010, self_reference=regressed_env)
+    assert wg._last_self_reference == deep_env
+    assert wg._last_anchor == anchor_deep
+
+    with pytest.raises(
+        SelfReferenceContinuityError,
+        match="FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN",
+    ):
+        wg.commit_atomic_snapshot(timestamp_unix=6_020, self_reference=divergent_same_depth_env)
+    assert wg._last_self_reference == deep_env
+    assert wg._last_anchor == anchor_deep
+
+    # 2. AutonomousStateManager.export_snapshot bloqueia regressão 8 -> 0 e reset de prefixo.
+    asm = AutonomousStateManager(max_active_slots=3)
+    asm.retain_with_uncertainty(
+        "slot-mono",
+        "digest-slot-mono",
+        uncertainty=0.1,
+        relevance_score=0.85,
+        provenance_refs=("session-mono:step:0",),
+    )
+    snap_deep = asm.export_snapshot(instance_id="inst-mono", self_reference=deep_env)
+    assert snap_deep.self_reference == deep_env
+    assert asm._last_self_reference == deep_env
+
+    with pytest.raises(
+        SelfReferenceContinuityError,
+        match="FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION",
+    ):
+        asm.export_snapshot(instance_id="inst-mono", self_reference=regressed_env)
+    assert asm._last_self_reference == deep_env
+
+    with pytest.raises(
+        SelfReferenceContinuityError,
+        match="FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN",
+    ):
+        asm.export_snapshot(instance_id="inst-mono", self_reference=divergent_same_depth_env)
+    assert asm._last_self_reference == deep_env

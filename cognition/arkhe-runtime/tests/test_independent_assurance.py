@@ -8765,6 +8765,142 @@ def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
     assert exc_empty.value.reason == REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY
 
 
+def test_adapt_f2_verdict_rejects_legacy_negative_case_exceeding_upper_bound() -> None:
+    """Teste consumidor obrigatório (ARCH-G2): adapt_f2_battery_verdict_to_arch_g2 e PretrainingPromotionGate rejeitam caso legado com observed_accuracy > expected_upper_bound."""
+    from arkhe_runtime.arch_expressivity_bench import (
+        EXPRESSIVITY_CLASS_NC1,
+        EXPRESSIVITY_CLASS_TC0,
+        REASON_ARCH_G2_INVALID_REPORT,
+        ArchExpressivityBenchError,
+        NegativeBoundaryBenchmarkReport,
+        adapt_f2_battery_verdict_to_arch_g2,
+    )
+    from arkhe_runtime.arch_expressivity_bench import (
+        NegativeBoundaryCase as CanonicalNegativeBoundaryCase,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    contradictory_legacy_case = build_negative_boundary_case(
+        case_id="neg-boundary-contradictory-v1",
+        task_family="s5_permutation_composition",
+        failure_mode="Caso legado contraditório: acurácia observada excede o limite superior",
+        observed_accuracy=0.99,
+        expected_upper_bound=0.10,
+    )
+    f2_contradictory = replace(
+        fx["f2_verdict"],
+        negative_boundary_cases=(contradictory_legacy_case,),
+    )
+
+    # 1. Adaptador F2 deve falhar fechado sem inflar max_expected_accuracy para observed_accuracy
+    with pytest.raises(ArchExpressivityBenchError) as exc_contradiction:
+        adapt_f2_battery_verdict_to_arch_g2(f2_contradictory, emit_warning=False)
+    assert exc_contradiction.value.reason == REASON_ARCH_G2_INVALID_REPORT
+
+    # 2. Consumidor PretrainingPromotionGate.evaluate() também rejeita relatório com obs > max_expected_accuracy
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-arch-g2-contradiction",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-arch-g2-contradiction-criteria-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-f4-arch-g2-contradiction",
+        experiment_id=fx["manifest"].experiment_id,
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.40,
+        confidence_interval=(1.32, 1.48),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    weights_sha256 = _hex64("7")
+    valid_boundary_case = build_negative_boundary_case(
+        case_id="neg-boundary-valid-equal-v1",
+        task_family="s5_permutation_composition",
+        failure_mode="Fronteira negativa válida no teto esperado",
+        observed_accuracy=0.10,
+        expected_upper_bound=0.10,
+    )
+    f2_valid = replace(
+        fx["f2_verdict"],
+        negative_boundary_cases=(valid_boundary_case,),
+    )
+    canonical_valid = adapt_f2_battery_verdict_to_arch_g2(f2_valid, emit_warning=False)
+    assert canonical_valid.negative_boundary_report is not None
+    assert canonical_valid.negative_boundary_report.cases[0].max_expected_accuracy == 0.10
+
+    contradictory_case = CanonicalNegativeBoundaryCase(
+        problem_class="s5_permutation_composition:neg-boundary-contradictory-v1",
+        theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
+        observed_accuracy=0.99,
+        max_expected_accuracy=0.10,
+        confirmed_failure=True,
+    )
+    draft_contradictory_report = NegativeBoundaryBenchmarkReport(
+        cases=(contradictory_case,),
+        report_digest="0" * 64,
+    )
+    contradictory_report = NegativeBoundaryBenchmarkReport(
+        cases=(contradictory_case,),
+        report_digest=draft_contradictory_report.compute_digest(),
+    )
+
+    bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=fx["manifest"].artifact_digest(),
+        isoflop_forecast_id=f4_forecast.forecast_id,
+        f2_independent_eval_digest=f2_valid.measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=f6_decision.decision_digest,
+        shard_report_digest=_hex64("5"),
+        mup_evidence_digest=_hex64("6"),
+        tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
+        expressivity_class=EXPRESSIVITY_CLASS_TC0,
+        permutation_composition_status=canonical_valid.permutation_composition_status,
+        permutation_composition_digest=canonical_valid.permutation_composition_digest,
+        negative_boundary_digest=contradictory_report.report_digest,
+        generalization_hypothesis_digest=_hex64("a"),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
+        global_agi_validated=False,
+    )
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    decision = gate.evaluate(
+        bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=f2_valid,
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=canonical_valid.permutation_composition_report,
+        negative_boundary_report=contradictory_report,
+        now=NOW,
+    )
+    assert decision.eligible is False
+    assert REASON_ARCH_G2_INVALID_REPORT in decision.reasons
+
+
 def test_finetuning_promotion_gate_enforces_gen_and_gpai_data_gates_fail_closed() -> None:
     """Teste consumidor obrigatório: evaluate_finetuning()/assert_finetuning_eligible() exigem GEN-G1..G3 e DATA-G1..G3 fail-closed."""
     from arkhe_runtime.experiment_contract import (
@@ -10341,7 +10477,11 @@ def test_agi_validation_gate_evaluate_est001_blocks_on_failed_metrics_readiness(
         external_key_registry=EvaluatorKeyRegistry(),
     )
 
-    def _make_manifest(*, omit: EvidenceClassId | None = None) -> Est001EvidenceManifest:
+    def _make_manifest(
+        *,
+        omit: EvidenceClassId | None = None,
+        ev05_digest: str | None = None,
+    ) -> Est001EvidenceManifest:
         artifacts = tuple(
             EvidenceArtifactRef(
                 evidence_class=ev_cls,
@@ -10349,6 +10489,8 @@ def test_agi_validation_gate_evaluate_est001_blocks_on_failed_metrics_readiness(
                 sha256_digest=(
                     valid_ev14_receipt.sha256_digest
                     if ev_cls is EvidenceClassId.EV_14
+                    else ev05_digest
+                    if ev_cls is EvidenceClassId.EV_05 and ev05_digest is not None
                     else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
                 ),
                 independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
@@ -10389,12 +10531,12 @@ def test_agi_validation_gate_evaluate_est001_blocks_on_failed_metrics_readiness(
         "calibration_ece_spec": EceBinningSpec(num_bins=10, max_ece=0.10, min_samples=5),
     }
 
-    full_manifest = _make_manifest()
     validated_snapshot = aggregate_est001_metrics(
         **base_inputs,
         threshold_status=ThresholdStatus.VALIDATED_PREREGISTERED,
         preregistered_validation_id="prereg-est001-consumer-001",
     )
+    full_manifest = _make_manifest(ev05_digest=validated_snapshot.calibration_audit_digest)
 
     # 1. Snapshot validado + manifesto EV-01..EV-20 completo + EV-14 reconciliado -> aprovado em escopo
     ok_decision = gate.evaluate_est001(
@@ -10703,6 +10845,9 @@ def test_agi_validation_gate_evaluate_est001_requires_ev14_receipt_and_metrics_r
                 sha256_digest=(
                     valid_ev14_receipt.sha256_digest
                     if ev_cls is EvidenceClassId.EV_14
+                    else validated_snapshot.calibration_audit_digest
+                    if ev_cls is EvidenceClassId.EV_05
+                    and validated_snapshot.calibration_audit_digest is not None
                     else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
                 ),
                 independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
@@ -11401,3 +11546,70 @@ def test_blind_replication_cli_load_key_registry_rejects_non_string_and_invalid_
         assert l4_out["passed"] is False
         assert l4_out["global_agi_validated"] is False
         assert expected_reason in l4_out["reasons"]
+
+
+def test_patchwork_assurance_local_isfinite_guard_rejects_ieee754_overflow(tmp_path) -> None:
+    """Consumidor F0.1 fail-closed: _load_seed_metrics_file() e _load_strict_assurance_json() rejeitam overflow IEEE-754 (1e309/-1e309)."""
+    import importlib.util
+    from pathlib import Path
+
+    from arkhe_runtime.independent_assurance import (
+        _NON_FINITE_JSON_ERROR_REASON,
+        _load_strict_assurance_json,
+        deserialize_blind_replication_package,
+    )
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_isfinite", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    # Controle positivo: valores finitos permanecem aceitos em ambos os consumidores.
+    valid_flat_path = Path(tmp_path) / "valid_flat_metrics.json"
+    valid_flat_path.write_text('{"ood_score": 0.92, "latency_ms": 12.5}', encoding="utf-8")
+    assert cli_mod._load_seed_metrics_file(valid_flat_path, label="reference_metrics") == {
+        "default": {"ood_score": 0.92, "latency_ms": 12.5}
+    }
+    valid_nested_path = Path(tmp_path) / "valid_nested_metrics.json"
+    valid_nested_path.write_text('{"seed_1": {"ood_score": 0.88}}', encoding="utf-8")
+    assert cli_mod._load_seed_metrics_file(valid_nested_path, label="replicated_metrics") == {
+        "seed_1": {"ood_score": 0.88}
+    }
+    assert _load_strict_assurance_json(
+        '{"score": 0.95, "nested": [1.0, {"delta": -0.25}]}',
+        error_reason="invalid_blind_replication_package_json",
+    ) == {"score": 0.95, "nested": [1.0, {"delta": -0.25}]}
+
+    # 1. blind_replication_cli._load_seed_metrics_file(): formato plano e por seed com 1e309 / -1e309
+    for idx, token in enumerate(("1e309", "-1e309")):
+        flat_overflow = Path(tmp_path) / f"flat_overflow_{idx}.json"
+        flat_overflow.write_text(f'{{"ood_score": {token}}}', encoding="utf-8")
+        with pytest.raises(AssurancePreconditionError) as exc_flat:
+            cli_mod._load_seed_metrics_file(flat_overflow, label="reference_metrics")
+        assert exc_flat.value.reason == cli_mod._NON_FINITE_METRIC_ERROR_REASON
+
+        nested_overflow = Path(tmp_path) / f"nested_overflow_{idx}.json"
+        nested_overflow.write_text(f'{{"seed_1": {{"ood_score": {token}}}}}', encoding="utf-8")
+        with pytest.raises(AssurancePreconditionError) as exc_nested:
+            cli_mod._load_seed_metrics_file(nested_overflow, label="replicated_metrics")
+        assert exc_nested.value.reason == cli_mod._NON_FINITE_METRIC_ERROR_REASON
+
+    # 2. independent_assurance._load_strict_assurance_json() e consumidor deserialize_blind_replication_package()
+    for token in ("1e309", "-1e309"):
+        for raw_payload in (
+            token,
+            f'{{"metric": {token}}}',
+            f'{{"nested": [{{"items": [{token}]}}]}}',
+        ):
+            with pytest.raises(AssurancePreconditionError) as exc_assurance:
+                _load_strict_assurance_json(
+                    raw_payload,
+                    error_reason="invalid_blind_replication_package_json",
+                )
+            assert exc_assurance.value.reason == _NON_FINITE_JSON_ERROR_REASON
+
+        with pytest.raises(AssurancePreconditionError) as exc_pkg:
+            deserialize_blind_replication_package(f'{{"reference_metrics": {{"score": {token}}}}}')
+        assert exc_pkg.value.reason == _NON_FINITE_JSON_ERROR_REASON
