@@ -86,6 +86,15 @@ pub enum AnchoredRootEntry {
     },
 }
 
+/// Bloco DAG construído e validado de forma pura (sem mutar `self.dag` nem o SQLite),
+/// pronto para atingir quórum BFT e ser persistido antes do commit em memória.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+struct PreparedAnchorBlock {
+    block: DagBlock,
+    anchored_root: AnchoredRootEntry,
+}
+
 /// Lote de persistência atômica por frame P2P (entrada de replay opcional, bloco DAG opcional
 /// e raiz ancorada AFiR/MMR opcional) gravado em uma única transação SQLite `BEGIN IMMEDIATE`.
 #[derive(Clone, Debug, Default)]
@@ -3885,6 +3894,7 @@ mod tests {
         engine.add_trusted_afir_key(afir_kp.public.clone()).unwrap();
         let now = MysticetiConsensusEngine::now_unix_secs();
         let receipt = make_afir_receipt(afir_kp, "sess-quorum-fail", 1, 0x77, b"quorum-fail-root");
+        let root = receipt.inference_root;
         let msg = HyperspaceMessage::SubmitAfirAnchor {
             receipt: Box::new(receipt),
         };
@@ -3907,6 +3917,60 @@ mod tests {
                 "SubmitAfirAnchor sem quórum disponível deve retornar Rejected (fail-closed), obteve: {other:?}"
             ),
         }
+
+        // Rejeição por ausência de quórum BFT não pode mutar self.dag, raízes em memória nem SQLite.
+        assert!(
+            !engine.is_afir_root_anchored(&root).unwrap(),
+            "raiz AFiR não pode constar como ancorada após falha de quórum BFT"
+        );
+        assert_eq!(
+            engine.current_round().unwrap(),
+            0,
+            "current_round não pode avançar após rejeição por ausência de quórum BFT"
+        );
+        assert!(
+            engine.dag.lock().unwrap().blocks.is_empty(),
+            "self.dag deve permanecer vazio após rejeição por ausência de quórum BFT"
+        );
+
+        let status_frame = sign_frame(
+            "client-quorum",
+            &client_sk,
+            serde_json::to_vec(&HyperspaceMessage::QueryStatus).unwrap(),
+            now,
+        );
+        match engine
+            .process_authenticated_frame(&status_frame, now)
+            .await
+        {
+            HyperspaceResponse::Status {
+                current_round,
+                finalized_blocks,
+                anchored_afir_roots,
+                anchored_mmr_roots,
+                ..
+            } => {
+                assert_eq!(current_round, 0);
+                assert_eq!(finalized_blocks, 0);
+                assert_eq!(anchored_afir_roots, 0);
+                assert_eq!(anchored_mmr_roots, 0);
+            }
+            other => panic!("esperava HyperspaceResponse::Status, obteve: {other:?}"),
+        }
+
+        let snapshot = engine.state_store.load_snapshot().unwrap();
+        assert!(
+            snapshot.dag_blocks.is_empty(),
+            "SQLite não pode persistir dag_blocks sem quórum BFT"
+        );
+        assert!(
+            snapshot.anchored_afir_roots.is_empty(),
+            "SQLite não pode persistir anchored_afir_roots sem quórum BFT"
+        );
+        assert!(
+            snapshot.anchored_mmr_roots.is_empty(),
+            "SQLite não pode persistir anchored_mmr_roots sem quórum BFT"
+        );
     }
 
     #[tokio::test]
@@ -4570,6 +4634,7 @@ mod tests {
         engine.add_trusted_afir_key(afir_pk).unwrap();
 
         let now = MysticetiConsensusEngine::now_unix_secs();
+        let root_submit = arkhe_core::hash_blake3(b"root-fail");
         let r = afir_signer
             .issue_receipt(
                 "sess-fail",
@@ -4579,7 +4644,7 @@ mod tests {
                 "bafk2-fail",
                 arkhe_core::hash_blake3(b"in-fail"),
                 arkhe_core::hash_blake3(b"out-fail"),
-                arkhe_core::hash_blake3(b"root-fail"),
+                root_submit,
             )
             .unwrap();
         let frame = sign_frame(
@@ -4599,6 +4664,93 @@ mod tests {
         assert!(
             !engine.is_state_store_healthy(),
             "falha em persist_frame_atomic deve marcar state_store como indisponível"
+        );
+        assert_eq!(
+            engine.current_round().unwrap(),
+            0,
+            "SubmitAfirAnchor com falha de persistência não pode avançar current_round"
+        );
+        assert!(
+            !engine.is_afir_root_anchored(&root_submit).unwrap(),
+            "SubmitAfirAnchor com falha de persistência não pode ancorar raiz em memória"
+        );
+        assert!(
+            engine.dag.lock().unwrap().blocks.is_empty(),
+            "SubmitAfirAnchor com falha de persistência não pode inserir bloco em self.dag"
+        );
+
+        // Também valida o fluxo DagBlockBroadcast sob falha de persist_frame_atomic.
+        let peer_sk = SigningKey::generate(&mut OsRng);
+        engine
+            .add_peer(PeerEndpoint {
+                node_id: "peer-fail-atomic".into(),
+                addr: "127.0.0.1:1".parse().unwrap(),
+                pubkey: peer_sk.verifying_key().to_bytes(),
+            })
+            .unwrap();
+
+        let root_broadcast = arkhe_core::hash_blake3(b"root-fail-broadcast");
+        let r_broadcast = afir_signer
+            .issue_receipt(
+                "sess-fail-broadcast",
+                2,
+                now,
+                [0x55; 16],
+                "bafk2-fail-broadcast",
+                arkhe_core::hash_blake3(b"in-fail-broadcast"),
+                arkhe_core::hash_blake3(b"out-fail-broadcast"),
+                root_broadcast,
+            )
+            .unwrap();
+        let anchor_broadcast = AnchorPayload::AfirReceipt(Box::new(r_broadcast));
+        let anchor_broadcast_bytes = serde_json::to_vec(&anchor_broadcast).unwrap();
+        let remote_block = DagBlock::new_signed(
+            1,
+            "val-fail-atomic".into(),
+            vec![],
+            &anchor_broadcast_bytes,
+            &engine.block_keypair,
+        );
+        let remote_block_hash = remote_block.block_hash;
+        let broadcast_frame = sign_frame(
+            "peer-fail-atomic",
+            &peer_sk,
+            serde_json::to_vec(&HyperspaceMessage::DagBlockBroadcast {
+                block: remote_block,
+                anchor: anchor_broadcast,
+                replay_snapshot: AfirReplaySnapshot::default(),
+            })
+            .unwrap(),
+            now,
+        );
+        let broadcast_resp = engine
+            .process_authenticated_frame(&broadcast_frame, now)
+            .await;
+        assert!(
+            matches!(broadcast_resp, HyperspaceResponse::Rejected { .. }),
+            "DagBlockBroadcast com falha em persist_frame_atomic deve rejeitar fail-closed, obteve {broadcast_resp:?}"
+        );
+        assert!(
+            !engine.is_state_store_healthy(),
+            "DagBlockBroadcast com falha em persist_frame_atomic deve manter state_store indisponível"
+        );
+        assert_eq!(
+            engine.current_round().unwrap(),
+            0,
+            "DagBlockBroadcast com falha de persistência não pode avançar current_round"
+        );
+        assert!(
+            !engine.is_afir_root_anchored(&root_broadcast).unwrap(),
+            "DagBlockBroadcast com falha de persistência não pode ancorar raiz em memória"
+        );
+        assert!(
+            !engine
+                .dag
+                .lock()
+                .unwrap()
+                .blocks
+                .contains_key(&remote_block_hash),
+            "DagBlockBroadcast com falha de persistência não pode inserir bloco em self.dag"
         );
     }
 
