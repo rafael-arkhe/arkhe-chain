@@ -3071,3 +3071,272 @@ fn depth_cloud_summary_stays_finite_on_empty_cloud_and_rejects_voxel_key_overflo
     assert_eq!(metrics.depth_frames_processed, 1);
     assert_eq!(metrics.depth_frames_rejected, 1);
 }
+
+#[test]
+fn dual_tier_vision_loop_mantem_janela_deslizante_limitada_e_sobrevive_a_mutex_envenenado() {
+    use arkhe_perception::{
+        CameraCaptureError, CaptureTiming, DepthFrame, DepthIntrinsics, StereoFrame,
+        StereoFrameSource, VerificationMode, VisionBackend, VisionBackendError,
+        VisionInferenceOutput, VISION_LATENCY_SAMPLE_CAPACITY,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    const VISION_CAPTURE_TAG_NS: u64 = 10_000_000_000;
+    const TARGET_FRAMES: u64 = (VISION_LATENCY_SAMPLE_CAPACITY as u64) + 128;
+
+    struct SequentialTagFrameSource {
+        next_frame_id: u64,
+    }
+
+    impl StereoFrameSource for SequentialTagFrameSource {
+        fn next_frame(
+            &mut self,
+            clock: &MonotonicClock,
+            fault: CameraFaultMode,
+        ) -> Result<StereoFrame, CameraCaptureError> {
+            self.next_frame_id = self.next_frame_id.wrapping_add(1);
+            let frame_id = self.next_frame_id;
+            if matches!(fault, CameraFaultMode::Offline) {
+                return Err(CameraCaptureError::Offline {
+                    frame_attempt: frame_id,
+                });
+            }
+            let now_ns = clock.now_ns();
+            Ok(StereoFrame {
+                frame_id,
+                width: 4,
+                height: 4,
+                baseline_m: 0.12,
+                focal_px: 320.0,
+                left_luma: vec![0u8; 16],
+                right_luma: vec![0u8; 16],
+                timing: CaptureTiming {
+                    captured_at_ns: now_ns,
+                    stamped_at_ns: now_ns,
+                    capture_to_timestamp_ns: VISION_CAPTURE_TAG_NS + frame_id,
+                },
+            })
+        }
+    }
+
+    struct FastToggleVisionBackend {
+        fail_inference: Arc<AtomicBool>,
+    }
+
+    impl VisionBackend for FastToggleVisionBackend {
+        fn backend_name(&self) -> &'static str {
+            "fast-toggle-conformance-backend"
+        }
+
+        fn is_hardware_accelerated(&self) -> bool {
+            false
+        }
+
+        fn verification_mode(&self) -> VerificationMode {
+            VerificationMode::SyntheticStub
+        }
+
+        fn infer(&self, _frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError> {
+            if self.fail_inference.load(Ordering::Acquire) {
+                return Err(VisionBackendError::InferenceFailed(
+                    "falha sintética de inferência para teste de mutex envenenado".into(),
+                ));
+            }
+            Ok(VisionInferenceOutput {
+                obstacles: Vec::new(),
+                hardware_accelerated: false,
+            })
+        }
+    }
+
+    // Parte 1: Janela deslizante circular limitada a VISION_LATENCY_SAMPLE_CAPACITY (4_096)
+    // retendo exatamente as amostras mais recentes após > 4_096 quadros processados.
+    assert_eq!(VISION_LATENCY_SAMPLE_CAPACITY, 4_096);
+    let fail_inference = Arc::new(AtomicBool::new(false));
+    let config = DualTierConfig {
+        vision_period_ms: 0,
+        frame_width: 4,
+        frame_height: 4,
+        ..DualTierConfig::default()
+    };
+    let pipeline = VisionPipeline::with_backend(
+        Box::new(FastToggleVisionBackend {
+            fail_inference: Arc::clone(&fail_inference),
+        }),
+        0.5,
+        16,
+    );
+    let engine = DualTierPerceptionEngine::start_with_pacer(
+        config,
+        CameraFaultMode::Nominal,
+        pipeline,
+        Box::new(SequentialTagFrameSource { next_frame_id: 0 }),
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(fused) = engine.latest_fused_snapshot() {
+            if let Some(vision) = fused.vision {
+                if vision.frame_id >= TARGET_FRAMES {
+                    break;
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "run_vision_loop não processou {TARGET_FRAMES} quadros dentro de 5s"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let metrics = engine.stop();
+    assert!(
+        metrics.vision_frames_processed > VISION_LATENCY_SAMPLE_CAPACITY as u64,
+        "esperado > {} quadros processados, obtido {}",
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        metrics.vision_frames_processed
+    );
+    assert!(
+        metrics.vision_pipeline_ns.len() <= VISION_LATENCY_SAMPLE_CAPACITY,
+        "vision_pipeline_ns excedeu o teto de {}: {}",
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        metrics.vision_pipeline_ns.len()
+    );
+    assert_eq!(
+        metrics.vision_pipeline_ns.len(),
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        "janela deslizante deve permanecer cheia com exatamente {} amostras",
+        VISION_LATENCY_SAMPLE_CAPACITY
+    );
+
+    let vision_capture_samples: Vec<u64> = metrics
+        .capture_to_timestamp_ns
+        .iter()
+        .copied()
+        .filter(|&sample| sample > VISION_CAPTURE_TAG_NS)
+        .collect();
+    assert_eq!(
+        vision_capture_samples.len(),
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        "capture_to_timestamp_ns do tier de visão deve respeitar o teto de {}",
+        VISION_LATENCY_SAMPLE_CAPACITY
+    );
+    let expected_newest = VISION_CAPTURE_TAG_NS + metrics.vision_frames_processed;
+    let expected_oldest = expected_newest - (VISION_LATENCY_SAMPLE_CAPACITY as u64) + 1;
+    assert_eq!(
+        vision_capture_samples.first().copied(),
+        Some(expected_oldest),
+        "amostra mais antiga retida deve corresponder ao início da janela mais recente"
+    );
+    assert_eq!(
+        vision_capture_samples.last().copied(),
+        Some(expected_newest),
+        "amostra mais recente retida deve corresponder ao último quadro processado"
+    );
+    assert!(
+        vision_capture_samples
+            .windows(2)
+            .all(|pair| pair[1] == pair[0] + 1),
+        "amostras da janela deslizante devem preservar ordem FIFO contígua das mais recentes"
+    );
+
+    // Parte 2: Sobrevivência fail-closed sem panic! diante de Mutex envenenado (PoisonError)
+    // em todos os pontos de lock de DualTierPerceptionEngine e run_vision_loop.
+    let fail_inference_p2 = Arc::new(AtomicBool::new(true));
+    let pipeline_p2 = VisionPipeline::with_backend(
+        Box::new(FastToggleVisionBackend {
+            fail_inference: Arc::clone(&fail_inference_p2),
+        }),
+        0.5,
+        16,
+    );
+    let engine_poisoned = DualTierPerceptionEngine::start_with_pacer(
+        config,
+        CameraFaultMode::Nominal,
+        pipeline_p2,
+        Box::new(SequentialTagFrameSource { next_frame_id: 0 }),
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
+    engine_poisoned.poison_mutexes_for_conformance_test();
+
+    // Leitura e escrita de nuvem de pontos 3D sob latest_point_cloud envenenado não podem dar panic!.
+    assert!(
+        engine_poisoned.latest_point_cloud().is_none(),
+        "latest_point_cloud deve retornar None em modo fail-closed sob PoisonError"
+    );
+    let depth_frame = DepthFrame {
+        frame_id: 1,
+        width: 2,
+        height: 2,
+        captured_at_ns: engine_poisoned.now_ns(),
+        intrinsics: DepthIntrinsics {
+            fx: 500.0,
+            fy: 500.0,
+            cx: 1.0,
+            cy: 1.0,
+        },
+        depth_m: vec![2.0, 2.1, 2.2, 2.3],
+    };
+    let _ = engine_poisoned
+        .ingest_depth_frame(&depth_frame)
+        .expect("ingest_depth_frame não pode dar panic! sob PoisonError");
+    assert!(
+        engine_poisoned.latest_point_cloud().is_none(),
+        "mutex envenenado deve permanecer fail-closed retornando None"
+    );
+
+    // Leitura de registros de falha sob vision_fault_records envenenado não pode dar panic!.
+    assert!(
+        engine_poisoned.vision_fault_records().is_empty(),
+        "vision_fault_records deve retornar vazio em modo fail-closed sob PoisonError"
+    );
+
+    // Exercita os dois ramos de falha em run_vision_loop (erro de inferência e câmera offline)
+    // garantindo que a thread de visão não sofra panic! ao registrar falhas sob PoisonError.
+    let wait_faults = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(snap) = engine_poisoned.latest_fused_snapshot() {
+            if snap.camera_fault_count >= 2 {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < wait_faults,
+            "run_vision_loop deve continuar contabilizando falhas de inferência sob PoisonError"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let faults_before_offline = engine_poisoned
+        .latest_fused_snapshot()
+        .map(|s| s.camera_fault_count)
+        .unwrap_or(0);
+    engine_poisoned.set_camera_fault(CameraFaultMode::Offline);
+    let wait_offline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(snap) = engine_poisoned.latest_fused_snapshot() {
+            if snap.camera_fault_count > faults_before_offline {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < wait_offline,
+            "run_vision_loop deve continuar contabilizando falhas de câmera offline sob PoisonError"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let poisoned_metrics = engine_poisoned.stop();
+    assert!(
+        poisoned_metrics.camera_fault_count > faults_before_offline,
+        "stop() deve encerrar sem panic! preservando contadores atômicos de falha"
+    );
+    assert!(
+        poisoned_metrics.vision_fault_records.is_empty(),
+        "stop() deve retornar vision_fault_records vazio em modo fail-closed sob PoisonError"
+    );
+}

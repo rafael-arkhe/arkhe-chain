@@ -50,6 +50,8 @@ const MAX_CATCHUP_PERIODS: u64 = 16;
 
 /// Capacidade do canal ring buffer entregue ao MCU central (potência de 2).
 pub const MCU_RING_CAPACITY: usize = 1024;
+/// Capacidade máxima da janela deslizante circular de amostras de latência do tier de visão.
+pub const VISION_LATENCY_SAMPLE_CAPACITY: usize = 4_096;
 
 /// Perfil explícito de temporização do loop proprioceptivo de 1 kHz.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -841,6 +843,25 @@ impl DualTierPerceptionEngine {
             .lock()
             .expect("lock de registros de falha de visão")
             .clone()
+    }
+
+    /// Costura determinística de injeção de `PoisonError` nos mutexes internos para testes
+    /// de conformidade fail-closed.
+    #[doc(hidden)]
+    pub fn poison_mutexes_for_conformance_test(&self) {
+        let shared_cloud = Arc::clone(&self.shared);
+        let _ = std::thread::spawn(move || {
+            let _guard = shared_cloud.latest_point_cloud.lock();
+            panic!("injeção controlada de PoisonError em latest_point_cloud");
+        })
+        .join();
+
+        let shared_faults = Arc::clone(&self.shared);
+        let _ = std::thread::spawn(move || {
+            let _guard = shared_faults.vision_fault_records.lock();
+            panic!("injeção controlada de PoisonError em vision_fault_records");
+        })
+        .join();
     }
 
     /// Encerra ambas as threads de forma limpa e retorna todas as métricas de latência e taxa.
