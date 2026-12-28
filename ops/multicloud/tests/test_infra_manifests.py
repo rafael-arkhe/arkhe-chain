@@ -4079,8 +4079,12 @@ class InfraManifestTests(unittest.TestCase):
         }
         self.assertEqual(
             set(pg_netpols_by_name.keys()),
-            {"arkhe-postgres-pooler-netpol", "arkhe-postgres-cluster-netpol"},
-            "packaging/core/deploy/cloud/postgres-ha.yaml deve declarar NetworkPolicies arkhe-postgres-pooler-netpol e arkhe-postgres-cluster-netpol",
+            {
+                "arkhe-postgres-pooler-netpol",
+                "arkhe-postgres-pooler-ro-netpol",
+                "arkhe-postgres-cluster-netpol",
+            },
+            "packaging/core/deploy/cloud/postgres-ha.yaml deve declarar NetworkPolicies arkhe-postgres-pooler-netpol, arkhe-postgres-pooler-ro-netpol e arkhe-postgres-cluster-netpol",
         )
 
         pitr_profile = yaml.safe_load(PITR_WAL_PROFILE.read_text(encoding="utf-8"))
@@ -4223,7 +4227,8 @@ class InfraManifestTests(unittest.TestCase):
 
         api_netpol = netpols_by_name["arkhe-verify-api-netpol"]
         egress_rules = api_netpol.get("spec", {}).get("egress", [])
-        pooler_egress_ok = False
+        pooler_rw_egress_ok = False
+        pooler_ro_egress_ok = False
         for rule in egress_rules:
             ports = [p.get("port") for p in rule.get("ports", [])]
             self.assertNotIn(
@@ -4234,10 +4239,16 @@ class InfraManifestTests(unittest.TestCase):
             for peer in rule.get("to", []):
                 labels = peer.get("podSelector", {}).get("matchLabels", {})
                 if labels.get("cnpg.io/poolerName") == "arkhe-postgres-pooler-rw" and 6432 in ports:
-                    pooler_egress_ok = True
+                    pooler_rw_egress_ok = True
+                if labels.get("cnpg.io/poolerName") == "arkhe-postgres-pooler-ro" and 6432 in ports:
+                    pooler_ro_egress_ok = True
         self.assertTrue(
-            pooler_egress_ok,
-            "networkpolicy.yaml deve restringir egress de DB ao Pooler (cnpg.io/poolerName: arkhe-postgres-pooler-rw, TCP 6432)",
+            pooler_rw_egress_ok,
+            "networkpolicy.yaml deve restringir egress de DB ao Pooler rw (cnpg.io/poolerName: arkhe-postgres-pooler-rw, TCP 6432)",
+        )
+        self.assertTrue(
+            pooler_ro_egress_ok,
+            "networkpolicy.yaml deve permitir egress de DB ao Pooler ro (cnpg.io/poolerName: arkhe-postgres-pooler-ro, TCP 6432)",
         )
 
         # 4. NATS JetStream HA (3 réplicas, headless DNS, porta 6222, PDB minAvailable: 2,
@@ -4302,6 +4313,7 @@ class InfraManifestTests(unittest.TestCase):
             "arkhe-verify-api-netpol": {"app": "arkhe-verify-api"},
             "arkhe-nats-netpol": {"app": "arkhe-nats"},
             "arkhe-postgres-pooler-netpol": {"cnpg.io/poolerName": "arkhe-postgres-pooler-rw"},
+            "arkhe-postgres-pooler-ro-netpol": {"cnpg.io/poolerName": "arkhe-postgres-pooler-ro"},
             "arkhe-postgres-cluster-netpol": {"cnpg.io/cluster": "arkhe-postgres"},
         }
         for np_name, expected_labels in expected_workload_selectors.items():
@@ -4726,6 +4738,24 @@ class InfraManifestTests(unittest.TestCase):
                 self.assertTrue(
                     any("arkhe-postgres-pooler-netpol" in e for e in errs),
                     f"Esperado erro ao remover arkhe-postgres-pooler-netpol, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_missing_pooler_ro_netpol_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                    and not (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-pooler-ro-netpol"
+                    )
+                ]
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-pooler-ro-netpol.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("arkhe-postgres-pooler-ro-netpol" in e for e in errs),
+                    f"Esperado erro ao remover arkhe-postgres-pooler-ro-netpol, obtido: {errs}",
                 )
 
             with self.subTest("postgres_cluster_exposing_5432_to_verify_api_fails"):

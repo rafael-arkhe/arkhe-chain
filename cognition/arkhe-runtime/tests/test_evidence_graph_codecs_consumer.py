@@ -409,6 +409,44 @@ def test_undirected_graph_roundtrip_across_all_four_codecs() -> None:
         assert decoded.canonical_digest() == undirected.canonical_digest()
 
 
+def test_codecs_reject_lone_surrogate_and_overflow_with_typed_error() -> None:
+    """`decode_gai`, `decode_og` e `decode_graphml` rejeitam `\\ud800` e `1e309` com `EvidenceGraphCodecError`."""
+    graph = _sample_evidence_graph()
+
+    # 1. `.gai` — lone surrogate (\ud800) e overflow IEEE-754 (1e309)
+    raw_gai = encode_gai(graph)
+    with pytest.raises(EvidenceGraphCodecError) as exc_gai_surrogate:
+        decode_gai(raw_gai.replace("Recibo AFiR #1", "\\ud800"))
+    assert exc_gai_surrogate.value.reason == REASON_INVALID_UTF8
+
+    with pytest.raises(EvidenceGraphCodecError) as exc_gai_overflow:
+        decode_gai('{"overflow": 1e309}')
+    assert exc_gai_overflow.value.reason == REASON_NON_FINITE_VALUE
+
+    # 2. `.og` — lone surrogate (\ud800) e overflow IEEE-754 (1e309)
+    raw_og = encode_og(graph)
+    with pytest.raises(EvidenceGraphCodecError) as exc_og_surrogate:
+        decode_og(raw_og.replace("Recibo AFiR #1", "\\ud800"))
+    assert exc_og_surrogate.value.reason == REASON_INVALID_UTF8
+
+    with pytest.raises(EvidenceGraphCodecError) as exc_og_overflow:
+        decode_og(raw_og.replace('"evgraph-f0-4-audit-01"', "1e309", 1))
+    assert exc_og_overflow.value.reason == REASON_NON_FINITE_VALUE
+
+    # 3. `.graphml` — lone surrogate (\ud800) e overflow IEEE-754 (1e309)
+    raw_gml = encode_graphml(graph)
+    assert "F0.4" in raw_gml
+    assert "0.975" in raw_gml
+
+    with pytest.raises(EvidenceGraphCodecError) as exc_gml_surrogate:
+        decode_graphml(raw_gml.replace("F0.4", "\\ud800"))
+    assert exc_gml_surrogate.value.reason == REASON_INVALID_UTF8
+
+    with pytest.raises(EvidenceGraphCodecError) as exc_gml_overflow:
+        decode_graphml(raw_gml.replace("0.975", "1e309"))
+    assert exc_gml_overflow.value.reason == REASON_NON_FINITE_VALUE
+
+
 def test_gai_codec_strict_json_f01_negative_guards() -> None:
     """Valida que `decode_gai` herda as rejeições F0.1 de `strict_json_loads`."""
     # Colisão de chaves após normalização NFC (NFC vs NFD via escape \uXXXX)

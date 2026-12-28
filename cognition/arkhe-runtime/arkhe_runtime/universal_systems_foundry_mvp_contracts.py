@@ -340,7 +340,7 @@ class VmTrapCode(str, Enum):
 
 
 def parse_json_strict(raw_json: str | bytes) -> Any:
-    """Faz parse de JSON bruto via núcleo F0.1 rejeitando chaves duplicadas, colisões NFC, não finitos e BOM UTF-8."""
+    """Faz parse de JSON bruto via núcleo F0.1 rejeitando BOM UTF-8, duplicatas, não-finitos e surrogates."""
     if isinstance(raw_json, bytes):
         if raw_json.startswith(b"\xef\xbb\xbf"):
             raise UsfCanonicalizationError(
@@ -351,8 +351,8 @@ def parse_json_strict(raw_json: str | bytes) -> Any:
             text = raw_json.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise UsfCanonicalizationError(
-                f"UTF-8 inválido rejeitado por USF-CANON-1: {exc}",
-                reason_code="INVALID_UTF8",
+                f"Bytes inválidos em UTF-8 rejeitados por USF-CANON-1: {exc}",
+                reason_code="INVALID_JSON",
             ) from exc
     elif isinstance(raw_json, str):
         if raw_json.startswith("\ufeff"):
@@ -370,14 +370,11 @@ def parse_json_strict(raw_json: str | bytes) -> Any:
     try:
         return strict_json_loads(text)
     except F01JcsCanonicalizationError as exc:
-        if exc.reason in {"jcs_duplicate_key", "jcs_nfc_key_collision"}:
-            reason_code = "DUPLICATE_JSON_KEY"
-        elif exc.reason == "invalid_jcs_non_finite_number":
-            reason_code = "NON_FINITE_NUMBER"
-        elif exc.reason == "invalid_jcs_utf8_string":
-            reason_code = "INVALID_UTF8"
-        else:
-            reason_code = "INVALID_JSON"
+        reason_code = (
+            "DUPLICATE_JSON_KEY"
+            if exc.reason in {"jcs_duplicate_key", "jcs_nfc_key_collision"}
+            else "INVALID_JSON"
+        )
         raise UsfCanonicalizationError(
             f"JSON inválido rejeitado por USF-CANON-1: {exc}",
             reason_code=reason_code,

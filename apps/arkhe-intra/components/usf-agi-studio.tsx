@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import * as Tabs from '@radix-ui/react-tabs';
 import {
   Download,
@@ -39,8 +39,6 @@ import {
 } from '@/lib/usf-agi-contract';
 import {
   resolveUsfConnectivityTauState,
-  type UsfConnectivityEvaluatedStatus,
-  type UsfConnectivityTauState,
   type UsfP7RepositorySnapshot,
 } from '@/lib/usf-studio';
 import {
@@ -57,6 +55,7 @@ import { SlideOverDialog } from '@/components/slide-over-dialog';
 export interface UsfAgiStudioProps {
   readonly agiTelemetry: UsfAgiTelemetryEvaluation | null;
   readonly repositorySnapshot: UsfP7RepositorySnapshot | null;
+  readonly isOnline?: boolean;
 }
 
 export type AgiExportFeedback = {
@@ -103,37 +102,11 @@ function toneForTau(tau: UsfAgiTauLabel | 'MISSING'): 'success' | 'warn' | 'dang
   return 'danger';
 }
 
-function useUsfConnectivityState(
-  evaluatedStatus: UsfConnectivityEvaluatedStatus,
-): UsfConnectivityTauState {
-  const [isOnline, setIsOnline] = useState<boolean>(() =>
-    typeof navigator === 'undefined' ? true : navigator.onLine,
-  );
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const handleOnline = () => {
-      setIsOnline(true);
-    };
-    const handleOffline = () => {
-      setIsOnline(false);
-    };
-    setIsOnline(window.navigator.onLine);
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-    return () => {
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
-    };
-  }, []);
-
-  return useMemo(
-    () => resolveUsfConnectivityTauState(isOnline, evaluatedStatus),
-    [isOnline, evaluatedStatus],
-  );
-}
-
-export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioProps) {
+export function UsfAgiStudio({
+  agiTelemetry,
+  repositorySnapshot,
+  isOnline = true,
+}: UsfAgiStudioProps) {
   const [activeView, setActiveView] = useState<UsfAgiViewId>('cognition');
   const [activeModal, setActiveModal] = useState<UsfAgiModalId | null>(null);
   const [busyModal, setBusyModal] = useState(false);
@@ -189,15 +162,18 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
   const telemetryStatus = agiTelemetry?.status ?? 'MISSING';
   const telemetryLabel =
     agiTelemetry?.status_label_pt_br ?? USF_AGI_FRESHNESS_LABELS_PT_BR.MISSING;
-  const evaluatedConnectivityStatus: UsfConnectivityEvaluatedStatus =
-    telemetryStatus === 'MISSING' ? 'FAIL_CLOSED_MISSING' : telemetryStatus;
-  const connectivityTauState = useUsfConnectivityState(evaluatedConnectivityStatus);
-  const effectiveTelemetryStatus: UsfAgiTauLabel | 'MISSING' = connectivityTauState.degradedToHold
-    ? 'HOLD'
+  const agiConnectivityTau = useMemo(
+    () => resolveUsfConnectivityTauState(isOnline, telemetryStatus),
+    [isOnline, telemetryStatus],
+  );
+  const effectiveTelemetryStatus = agiConnectivityTau.degradedToHold
+    ? ('HOLD' as const)
     : telemetryStatus;
-  const effectiveTelemetryLabel = connectivityTauState.degradedToHold
-    ? `HOLD (${connectivityTauState.reasonCode})`
+  const effectiveTelemetryLabel = agiConnectivityTau.degradedToHold
+    ? `HOLD (${agiConnectivityTau.reasonCode})`
     : telemetryLabel;
+  const effectiveTau = (tau: UsfAgiTauLabel): UsfAgiTauLabel =>
+    agiConnectivityTau.degradedToHold && tau === 'VERIFIED' ? 'HOLD' : tau;
 
   const asmItems = verified ? verified.snapshot.cognition.asm_invariants : [];
   const dreamRsi = verified ? verified.snapshot.cognition.dream_rsi : null;
@@ -266,8 +242,14 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
         activeAgiView: activeView,
         agiTelemetry,
         exportedAtUtc: agiTelemetry?.evaluated_at_utc ?? '2026-12-28T00:00:00Z',
+        ...(agiConnectivityTau.degradedToHold
+          ? {
+              effectiveStatus: 'HOLD' as const,
+              degradedReasonCode: agiConnectivityTau.reasonCode,
+            }
+          : {}),
       }),
-    [activeView, agiTelemetry],
+    [activeView, agiTelemetry, agiConnectivityTau.degradedToHold, agiConnectivityTau.reasonCode],
   );
 
   const activeEvidenceRecord: InspectedEvidence = useMemo(() => {
@@ -276,7 +258,7 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
     return {
       id: activeExportPayload.schema,
       kind: 'Recibo RFC 8785 JCS · Snapshot AGI USF P7',
-      tau: effectiveTelemetryStatus === 'VERIFIED' ? 'VERIFIED' : effectiveTelemetryStatus,
+      tau: effectiveTelemetryStatus,
       digest: activeExportPayload.jcs_sha256,
       payloadJson: jcsJson,
     };
@@ -301,7 +283,9 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
       setLiveMessage(errorMessage);
       return;
     }
-    const successMessage = `Snapshot AGI (${activeView}) exportado em RFC 8785 JCS.`;
+    const successMessage = agiConnectivityTau.degradedToHold
+      ? `Snapshot AGI (${activeView}) exportado em RFC 8785 JCS como HOLD (${agiConnectivityTau.reasonCode}).`
+      : `Snapshot AGI (${activeView}) exportado em RFC 8785 JCS.`;
     setAgiExportFeedback({ kind: 'ok', message: successMessage });
     setLiveMessage(successMessage);
   }
@@ -394,9 +378,9 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
           <span
             className="usf-pill"
             data-tone={
-              verified && !connectivityTauState.degradedToHold
+              verified && !agiConnectivityTau.degradedToHold
                 ? 'success'
-                : connectivityTauState.degradedToHold
+                : agiConnectivityTau.degradedToHold
                   ? 'warn'
                   : 'danger'
             }
@@ -472,33 +456,23 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
         </div>
       ) : null}
 
-      {!connectivityTauState.isOnline ? (
+      {!agiConnectivityTau.isOnline ? (
         <div
           role="status"
           aria-live="polite"
-          data-testid="usf-agi-connectivity-status-banner"
+          data-testid="usf-agi-connectivity-status"
           style={{ marginBottom: 16 }}
         >
           <Notice>
             <strong>
-              {connectivityTauState.degradedToHold
-                ? `HOLD (${connectivityTauState.reasonCode}):`
-                : `Modo offline (${connectivityTauState.status}):`}
-            </strong>{' '}
-            {connectivityTauState.degradedToHold ? (
-              <>
-                Conexão offline detectada: telemetria AGI degradada em modo fail-closed de{' '}
-                <code>VERIFIED</code> para <code>HOLD</code> (
-                <code>{connectivityTauState.reasonCode}</code>) enquanto os dados permanecerem em
-                cache.
-              </>
-            ) : (
-              <>
-                Conexão offline detectada: estado não verificado{' '}
-                <code>{connectivityTauState.status}</code> preservado em modo fail-closed sem
-                promoção para <code>VERIFIED</code>.
-              </>
-            )}
+              {agiConnectivityTau.degradedToHold
+                ? `HOLD (${agiConnectivityTau.reasonCode})`
+                : `Modo offline (${agiConnectivityTau.status})`}
+            </strong>
+            :{' '}
+            {agiConnectivityTau.degradedToHold
+              ? 'Conexão offline detectada: telemetria AGI em cache rebaixada de VERIFIED para HOLD em modo fail-closed.'
+              : 'Conexão offline detectada: estado não verificado da telemetria AGI preservado em modo fail-closed sem promoção para VERIFIED.'}
           </Notice>
         </div>
       ) : null}
@@ -555,14 +529,24 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
               <small>Invariantes ASM (B1-B7)</small>
               <strong>
                 {verified
-                  ? `${verified.summary.verified_asm_count} / ${verified.summary.total_asm_count} VERIFIED`
+                  ? `${verified.summary.verified_asm_count} / ${verified.summary.total_asm_count} ${
+                      agiConnectivityTau.degradedToHold
+                        ? `HOLD (${agiConnectivityTau.reasonCode})`
+                        : 'VERIFIED'
+                    }`
                   : 'INDISPONÍVEL'}
               </strong>
               <span>Evidência multi-seed ACAL obrigatória</span>
             </div>
             <div className="usf-kpi">
               <small>Ciclo Dream-RSI</small>
-              <strong>{dreamRsi ? dreamRsi.consolidation_tau : telemetryStatus}</strong>
+              <strong>
+                {dreamRsi
+                  ? agiConnectivityTau.degradedToHold && dreamRsi.consolidation_tau === 'VERIFIED'
+                    ? `HOLD (${agiConnectivityTau.reasonCode})`
+                    : dreamRsi.consolidation_tau
+                  : effectiveTelemetryStatus}
+              </strong>
               <span>{dreamRsi ? dreamRsi.cycle_id : 'Sem consolidação verificada'}</span>
             </div>
             <div className="usf-kpi">
@@ -663,8 +647,8 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
                         </div>
                       </td>
                       <td>
-                        <span className="usf-pill" data-tone={toneForTau(item.tau)}>
-                          {item.tau}
+                        <span className="usf-pill" data-tone={toneForTau(effectiveTau(item.tau))}>
+                          {effectiveTau(item.tau)}
                         </span>
                       </td>
                       <td className="usf-mono">{item.multi_seed_runs}</td>
@@ -677,7 +661,7 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
                             openEvidenceInspector({
                               id: item.id,
                               kind: 'Evidência ACAL Multi-Seed (ASM)',
-                              tau: item.tau,
+                              tau: effectiveTau(item.tau),
                               digest: item.evidence_digest,
                               payloadJson: canonicalizeUsfAgiJcs(item),
                             })
@@ -941,8 +925,11 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
                         {dim.ece.toFixed(3)} / {dim.brier.toFixed(3)}
                       </td>
                       <td>
-                        <span className="usf-pill" data-tone={toneForTau(dim.abstention_tau)}>
-                          {dim.abstention_tau}
+                        <span
+                          className="usf-pill"
+                          data-tone={toneForTau(effectiveTau(dim.abstention_tau))}
+                        >
+                          {effectiveTau(dim.abstention_tau)}
                         </span>
                       </td>
                     </tr>
@@ -1012,13 +999,16 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
                       <td className="usf-mono">{inv.lean_theorem}</td>
                       <td className="usf-mono">{inv.sorry_count}</td>
                       <td>
-                        <span className="usf-pill" data-tone={toneForTau(inv.wasm_parity)}>
-                          {inv.wasm_parity}
+                        <span
+                          className="usf-pill"
+                          data-tone={toneForTau(effectiveTau(inv.wasm_parity))}
+                        >
+                          {effectiveTau(inv.wasm_parity)}
                         </span>
                       </td>
                       <td>
-                        <span className="usf-pill" data-tone={toneForTau(inv.tau)}>
-                          {inv.tau}
+                        <span className="usf-pill" data-tone={toneForTau(effectiveTau(inv.tau))}>
+                          {effectiveTau(inv.tau)}
                         </span>
                       </td>
                       <td>
@@ -1029,7 +1019,7 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
                             openEvidenceInspector({
                               id: inv.id,
                               kind: 'Prova Formal Lean 4 + Paridade WASM',
-                              tau: inv.tau,
+                              tau: effectiveTau(inv.tau),
                               digest: inv.proof_digest,
                               payloadJson: canonicalizeUsfAgiJcs(inv),
                             })
@@ -1176,8 +1166,11 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
                       <td className="usf-mono">
                         <div>{m.juno_receipt_anchor}</div>
                         <small>
-                          BN254: {m.bn254_proof_verified ? 'VERIFIED' : 'HOLD'} ·{' '}
-                          {m.tee_workload_id}
+                          BN254:{' '}
+                          {m.bn254_proof_verified && !agiConnectivityTau.degradedToHold
+                            ? 'VERIFIED'
+                            : 'HOLD'}{' '}
+                          · {m.tee_workload_id}
                         </small>
                       </td>
                       <td>

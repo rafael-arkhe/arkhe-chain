@@ -18,12 +18,12 @@ import time
 import unicodedata
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
 import httpx
@@ -31,7 +31,7 @@ from fastapi import FastAPI, Header, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .contracts import (
@@ -1196,6 +1196,141 @@ class EgressDlpScanner:
         return "\n".join(lines) + "\n"
 
 
+_WsModelT = TypeVar("_WsModelT", bound=BaseModel)
+
+
+@dataclass
+class _GuardedWebSocketSession:
+    """Sessão WebSocket protegida com limite de bytes, JSON estrito (F0.1) e schema fechado."""
+
+    websocket: WebSocket
+    route: str
+    max_message_bytes: int
+    metrics: ServingMetricsRegistry
+    send_error: Callable[[str, str, int], Awaitable[None]]
+
+    async def receive_model(
+        self,
+        model_cls: type[_WsModelT],
+        *,
+        invalid_error_code: str,
+        invalid_detail: str,
+    ) -> _WsModelT | None:
+        """Lê um frame WS respeitando teto de bytes (1009), JSON estrito (1003) e Pydantic `extra="forbid"`."""
+        message = await self.websocket.receive()
+        if message.get("type") == "websocket.disconnect":
+            raise WebSocketDisconnect(code=int(message.get("code", 1000)))
+
+        text_payload = message.get("text")
+        bytes_payload = message.get("bytes")
+        if text_payload is not None:
+            raw_bytes = text_payload.encode("utf-8")
+        elif bytes_payload is not None:
+            raw_bytes = bytes(bytes_payload)
+        else:
+            self.metrics.inc_ws_rejection(route=self.route, reason="schema_invalid")
+            log_event(
+                "ws_frame_rejected",
+                level="WARNING",
+                route=self.route,
+                reason="schema_invalid",
+                error_code=invalid_error_code,
+            )
+            await self.send_error(invalid_error_code, invalid_detail, 422)
+            await self.websocket.close(code=1003, reason="Frame WebSocket inválido")
+            return None
+
+        if len(raw_bytes) > self.max_message_bytes:
+            self.metrics.inc_ws_rejection(route=self.route, reason="frame_too_large")
+            log_event(
+                "ws_frame_too_large",
+                level="WARNING",
+                route=self.route,
+                frame_bytes=len(raw_bytes),
+                max_ws_message_bytes=self.max_message_bytes,
+            )
+            await self.send_error(
+                "ws_frame_too_large",
+                (
+                    f"Frame WebSocket ({len(raw_bytes)} bytes) excede "
+                    f"max_ws_message_bytes ({self.max_message_bytes})."
+                ),
+                413,
+            )
+            await self.websocket.close(code=1009, reason="Frame excede o limite configurado")
+            return None
+
+        try:
+            parsed = _loads_strict_json(raw_bytes)
+        except (ValueError, json.JSONDecodeError) as exc:
+            err_msg = str(exc)
+            if "chave JSON duplicada" in err_msg or "colisão de chaves JSON" in err_msg:
+                reason = "duplicate_key"
+                error_code = "duplicate_json_key"
+                detail = "Payload JSON com chave duplicada rejeitado em modo fail-closed."
+            else:
+                reason = "schema_invalid"
+                error_code = invalid_error_code
+                detail = invalid_detail
+            self.metrics.inc_ws_rejection(route=self.route, reason=reason)
+            log_event(
+                "ws_frame_rejected",
+                level="WARNING",
+                route=self.route,
+                reason=reason,
+                error_code=error_code,
+            )
+            await self.send_error(error_code, detail, 422)
+            await self.websocket.close(code=1003, reason="Payload JSON inválido")
+            return None
+
+        try:
+            return model_cls.model_validate(parsed)
+        except ValidationError:
+            self.metrics.inc_ws_rejection(route=self.route, reason="schema_invalid")
+            log_event(
+                "ws_frame_rejected",
+                level="WARNING",
+                route=self.route,
+                reason="schema_invalid",
+                error_code=invalid_error_code,
+            )
+            await self.send_error(invalid_error_code, invalid_detail, 422)
+            await self.websocket.close(code=1003)
+            return None
+
+
+def _normalize_ws_origin(raw_origin: str) -> str:
+    """Normaliza e valida um cabeçalho `Origin` HTTP/HTTPS em modo fail-closed (sem curingas/path)."""
+    cleaned = raw_origin.strip()
+    if not cleaned or cleaned == "*" or cleaned.lower() == "null":
+        raise ValueError(f"FAIL_CLOSED: Origin WebSocket inválido ou proibido: {raw_origin!r}")
+    if cleaned.endswith("/"):
+        cleaned = cleaned[:-1]
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(
+            f"FAIL_CLOSED: Origin WebSocket deve usar esquema http/https com host explícito: {raw_origin!r}"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            f"FAIL_CLOSED: Origin WebSocket não pode conter credenciais: {raw_origin!r}"
+        )
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        raise ValueError(
+            f"FAIL_CLOSED: Origin WebSocket não pode conter path, query ou fragment: {raw_origin!r}"
+        )
+    hostname = (parsed.hostname or "").lower()
+    if not hostname or "*" in hostname:
+        raise ValueError(
+            f"FAIL_CLOSED: Origin WebSocket com host inválido ou curinga: {raw_origin!r}"
+        )
+    port_suffix = f":{parsed.port}" if parsed.port is not None else ""
+    host_rendered = f"[{hostname}]" if ":" in hostname else hostname
+    return f"{scheme}://{host_rendered}{port_suffix}"
+
+
 @dataclass(frozen=True)
 class GatewayConfig:
     """Configuração explícita do gateway de serving FastAPI."""
@@ -1236,6 +1371,8 @@ class GatewayConfig:
     upstream_max_keepalive_connections: int = 20
     upstream_keepalive_expiry_seconds: float = 30.0
     allow_private_upstreams: bool = False
+    allowed_ws_origins: tuple[str, ...] = ()
+    max_ws_message_bytes: int = 262_144
 
     def __post_init__(self) -> None:
         validate_upstream_url(
@@ -1319,6 +1456,16 @@ class GatewayConfig:
                 "FAIL_CLOSED: api_bearer_token é obrigatório por padrão "
                 "(defina allow_insecure_unauthenticated=True apenas em dev/test)."
             )
+        if self.max_ws_message_bytes < 1:
+            raise ValueError("FAIL_CLOSED: max_ws_message_bytes deve ser >= 1.")
+        if isinstance(self.allowed_ws_origins, str):
+            raise ValueError(
+                "FAIL_CLOSED: allowed_ws_origins deve ser uma coleção de origens, não string única."
+            )
+        normalized_origins = tuple(
+            _normalize_ws_origin(origin) for origin in self.allowed_ws_origins
+        )
+        object.__setattr__(self, "allowed_ws_origins", normalized_origins)
 
     def to_tenant_budget_policy(self) -> TenantBudgetPolicy:
         """Converte a configuração dual-epoch do gateway em política tipada GOV1."""
@@ -4562,19 +4709,58 @@ def create_serving_gateway_app(
             ring6_path=[step.value for step in decision.ring6_path],
         )
 
-    async def _authenticate_websocket(websocket: WebSocket) -> bool:
+    allowed_ws_origins = frozenset(cfg.allowed_ws_origins)
+
+    async def _guard_websocket_session(
+        websocket: WebSocket,
+        *,
+        route: str,
+        send_error: Callable[[str, str, int], Awaitable[None]],
+    ) -> _GuardedWebSocketSession | None:
+        raw_origin = websocket.headers.get("origin")
+        origin_allowed = True
+        if allowed_ws_origins:
+            if raw_origin is None:
+                origin_allowed = False
+            else:
+                try:
+                    origin_allowed = _normalize_ws_origin(raw_origin) in allowed_ws_origins
+                except ValueError:
+                    origin_allowed = False
+        elif raw_origin is not None:
+            origin_allowed = False
+
+        if not origin_allowed:
+            metrics.inc_ws_rejection(route=route, reason="origin_denied")
+            log_event(
+                "ws_origin_denied",
+                level="WARNING",
+                route=route,
+                origin=raw_origin,
+            )
+            await websocket.close(code=1008, reason="Origin não autorizado")
+            return None
+
         token = (cfg.api_bearer_token or "").strip()
         if not token:
-            if cfg.allow_insecure_unauthenticated:
-                return True
-            await websocket.close(code=1008, reason="Não autorizado")
-            return False
-        auth_header = websocket.headers.get("authorization")
-        expected = f"Bearer {token}"
-        if not auth_header or not hmac.compare_digest(auth_header, expected):
-            await websocket.close(code=1008, reason="Não autorizado")
-            return False
-        return True
+            if not cfg.allow_insecure_unauthenticated:
+                await websocket.close(code=1008, reason="Não autorizado")
+                return None
+        else:
+            auth_header = websocket.headers.get("authorization")
+            expected = f"Bearer {token}"
+            if not auth_header or not hmac.compare_digest(auth_header, expected):
+                await websocket.close(code=1008, reason="Não autorizado")
+                return None
+
+        await websocket.accept()
+        return _GuardedWebSocketSession(
+            websocket=websocket,
+            route=route,
+            max_message_bytes=cfg.max_ws_message_bytes,
+            metrics=metrics,
+            send_error=send_error,
+        )
 
     async def _run_job_worker(
         job_id: str,
@@ -5209,26 +5395,34 @@ def create_serving_gateway_app(
 
     @app.websocket("/v1/serving/ws")
     async def stream_websocket(websocket: WebSocket) -> None:
-        if not await _authenticate_websocket(websocket):
+        seq = 0
+
+        async def _send_ws_error(error_code: str, detail: str, http_status: int) -> None:
+            err_event = StreamEvent(
+                event=StreamEventType.ERROR,
+                sequence=seq,
+                error_code=error_code,
+                detail=detail,
+                http_status=http_status,
+                fail_closed=True,
+            )
+            await websocket.send_json(err_event.model_dump(mode="json", exclude_none=True))
+
+        ws_session = await _guard_websocket_session(
+            websocket,
+            route="/v1/serving/ws",
+            send_error=_send_ws_error,
+        )
+        if ws_session is None:
             return
 
-        await websocket.accept()
-        seq = 0
         try:
-            raw_payload = await websocket.receive_json()
-            try:
-                payload = ServingStreamRequest.model_validate(raw_payload)
-            except ValidationError:
-                err_event = StreamEvent(
-                    event=StreamEventType.ERROR,
-                    sequence=seq,
-                    error_code="invalid_request",
-                    detail="Payload de requisição inválido.",
-                    http_status=422,
-                    fail_closed=True,
-                )
-                await websocket.send_json(err_event.model_dump(mode="json", exclude_none=True))
-                await websocket.close(code=1003)
+            payload = await ws_session.receive_model(
+                ServingStreamRequest,
+                invalid_error_code="invalid_request",
+                invalid_detail="Payload de requisição inválido.",
+            )
+            if payload is None:
                 return
 
             effective_max_ctx, budget_error = _validate_inference_budget(
@@ -5426,10 +5620,6 @@ def create_serving_gateway_app(
     @app.websocket("/v1/serving/voice/ws")
     async def stream_voice_websocket(websocket: WebSocket) -> None:
         """Pipeline bidirecional STT -> LLM -> TTS com cancelamento determinístico por barge-in."""
-        if not await _authenticate_websocket(websocket):
-            return
-
-        await websocket.accept()
         send_lock = asyncio.Lock()
         seq = 0
         fatal_error = asyncio.Event()
@@ -5449,6 +5639,27 @@ def create_serving_gateway_app(
                 seq += 1
                 await websocket.send_json(stamped.model_dump(mode="json", exclude_none=True))
                 return True
+
+        async def _send_voice_guard_error(error_code: str, detail: str, http_status: int) -> None:
+            await _send_voice_event(
+                VoiceStreamEvent(
+                    event=VoiceEventType.ERROR,
+                    sequence=0,
+                    error_code=error_code,
+                    detail=detail,
+                    http_status=http_status,
+                    fail_closed=True,
+                ),
+                turn=None,
+            )
+
+        ws_session = await _guard_websocket_session(
+            websocket,
+            route="/v1/serving/voice/ws",
+            send_error=_send_voice_guard_error,
+        )
+        if ws_session is None:
+            return
 
         async def _cancel_active_turn(
             turn: _ActiveVoiceTurn,
@@ -5497,22 +5708,12 @@ def create_serving_gateway_app(
                 )
 
         try:
-            raw_session = await websocket.receive_json()
-            try:
-                session = VoiceSessionConfig.model_validate(raw_session)
-            except ValidationError:
-                await _send_voice_event(
-                    VoiceStreamEvent(
-                        event=VoiceEventType.ERROR,
-                        sequence=0,
-                        error_code="invalid_voice_session",
-                        detail="Configuração de sessão de voz inválida.",
-                        http_status=422,
-                        fail_closed=True,
-                    ),
-                    turn=None,
-                )
-                await websocket.close(code=1003)
+            session = await ws_session.receive_model(
+                VoiceSessionConfig,
+                invalid_error_code="invalid_voice_session",
+                invalid_detail="Configuração de sessão de voz inválida.",
+            )
+            if session is None:
                 return
 
             voice_reservation_id: str | None = None
@@ -5853,7 +6054,13 @@ def create_serving_gateway_app(
                 return turn
 
             while True:
-                receive_task = asyncio.create_task(websocket.receive_json())
+                receive_task = asyncio.create_task(
+                    ws_session.receive_model(
+                        VoiceClientFrame,
+                        invalid_error_code="invalid_voice_frame",
+                        invalid_detail="Frame de voz inválido.",
+                    )
+                )
                 fatal_task = asyncio.create_task(fatal_error.wait())
                 done_wait, pending_wait = await asyncio.wait(
                     {receive_task, fatal_task},
@@ -5868,22 +6075,8 @@ def create_serving_gateway_app(
                     await websocket.close(code=1011)
                     return
 
-                raw_frame = receive_task.result()
-                try:
-                    frame = VoiceClientFrame.model_validate(raw_frame)
-                except ValidationError:
-                    await _send_voice_event(
-                        VoiceStreamEvent(
-                            event=VoiceEventType.ERROR,
-                            sequence=0,
-                            error_code="invalid_voice_frame",
-                            detail="Frame de voz inválido.",
-                            http_status=422,
-                            fail_closed=True,
-                        ),
-                        turn=None,
-                    )
-                    await websocket.close(code=1003)
+                frame = receive_task.result()
+                if frame is None:
                     return
 
                 if frame.event is VoiceEventType.BARGE_IN:

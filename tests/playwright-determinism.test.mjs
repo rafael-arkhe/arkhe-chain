@@ -169,6 +169,31 @@ test('contrato test:e2e:lint está acoplado em package.json, Makefile check-cont
     /^[ \t]*-[ \t]+surfaces-and-wasm\b/m,
     'Job agregador `ci-evidence-gate` em .github/workflows/ci.yml deve listar `surfaces-and-wasm` em `needs`',
   );
+
+  const intraPkgPath = path.join(ROOT_DIR, 'apps', 'arkhe-intra', 'package.json');
+  assert.ok(existsSync(intraPkgPath), 'apps/arkhe-intra/package.json ausente');
+  const intraPkg = JSON.parse(readFileSync(intraPkgPath, 'utf8'));
+  assert.match(
+    intraPkg?.scripts?.test ?? '',
+    /\btest:e2e:lint\b/,
+    'apps/arkhe-intra/package.json deve invocar test:e2e:lint em scripts["test"]',
+  );
+  assert.match(
+    intraPkg?.scripts?.['test:e2e'] ?? '',
+    /\btest:e2e:lint\b/,
+    'apps/arkhe-intra/package.json deve invocar test:e2e:lint em scripts["test:e2e"]',
+  );
+
+  const jsLintWorkflowPath = path.join(ROOT_DIR, '.github', 'workflows', 'js-lint.yml');
+  assert.ok(existsSync(jsLintWorkflowPath), '.github/workflows/js-lint.yml ausente');
+  const jsLintWorkflow = readFileSync(jsLintWorkflowPath, 'utf8');
+  const intraTypecheckBody = extractActiveYamlJobBlock(jsLintWorkflow, 'intra-typecheck');
+  assert.ok(intraTypecheckBody, 'Job `intra-typecheck` não encontrado em .github/workflows/js-lint.yml');
+  assert.match(
+    intraTypecheckBody,
+    /^[ \t]*run:[ \t]+[^\r\n]*\bpnpm\s+test:e2e:lint\b/m,
+    'Job `intra-typecheck` em .github/workflows/js-lint.yml deve invocar `pnpm test:e2e:lint`',
+  );
 });
 
 test('suítes Playwright não usam networkidle, waitForTimeout, test.skip, test.fixme ou createRequire cross-app', () => {

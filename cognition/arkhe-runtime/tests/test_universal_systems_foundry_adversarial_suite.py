@@ -646,12 +646,12 @@ def test_adv_12_canonicalization_nfc_jcs_fail_closed() -> None:
     for bad_num in ("NaN", "Infinity", "-Infinity", "1e309", "-1e309"):
         with pytest.raises(UsfCanonicalizationError) as exc_nf:
             parse_json_strict(f'{{"x": {bad_num}}}')
-        assert exc_nf.value.reason_code == "NON_FINITE_NUMBER"
+        assert exc_nf.value.reason_code == "INVALID_JSON"
 
     # 12h. Surrogate UTF-16 isolado rejeitado no parse
     with pytest.raises(UsfCanonicalizationError) as exc_surr:
         parse_json_strict('{"k": "\\ud800"}')
-    assert exc_surr.value.reason_code == "INVALID_UTF8"
+    assert exc_surr.value.reason_code == "INVALID_JSON"
 
     # 12i. JSON malformado e BOM UTF-8 rejeitados com reason_code tipado
     with pytest.raises(UsfCanonicalizationError) as exc_mal:
@@ -661,6 +661,29 @@ def test_adv_12_canonicalization_nfc_jcs_fail_closed() -> None:
     with pytest.raises(UsfCanonicalizationError) as exc_bom:
         parse_json_strict(b'\xef\xbb\xbf{"ok": 1}')
     assert exc_bom.value.reason_code == "UTF8_BOM_FORBIDDEN"
+
+
+def test_parse_json_strict_and_canonicalize_reject_f01_vectors() -> None:
+    """`parse_json_strict` e `canonicalize_raw_json_usf_canon_1` rejeitam vetores F0.1 fail-closed."""
+    for raw_vector in (
+        '{"x": NaN}',
+        '{"x": Infinity}',
+        '{"x": 1e309}',
+        '{"a": "\\ud800"}',
+    ):
+        with pytest.raises(UsfCanonicalizationError) as exc_invalid:
+            parse_json_strict(raw_vector)
+        assert exc_invalid.value.reason_code == "INVALID_JSON"
+
+    # Colisão de chaves após normalização Unicode NFC (`café` composto vs decomposto)
+    with pytest.raises(UsfCanonicalizationError) as exc_nfc_collision:
+        parse_json_strict('{"caf\\u00e9": 1, "cafe\\u0301": 2}')
+    assert exc_nfc_collision.value.reason_code == "DUPLICATE_JSON_KEY"
+
+    # Surrogate isolado deve levantar UsfCanonicalizationError (nunca UnicodeEncodeError)
+    with pytest.raises(UsfCanonicalizationError) as exc_surrogate:
+        canonicalize_raw_json_usf_canon_1('{"a": "\\ud800"}')
+    assert exc_surrogate.value.reason_code == "INVALID_JSON"
 
 
 # =============================================================================

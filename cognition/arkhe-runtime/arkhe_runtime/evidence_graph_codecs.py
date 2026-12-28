@@ -718,19 +718,22 @@ def _ensure_bounded_text(raw: str | bytes, *, format_label: str) -> str:
 
 
 def _loads_strict_json(text: str, *, error_reason: str) -> Any:
-    """Decodifica JSON via núcleo F0.1 rejeitando duplicatas, colisões NFC, não finitos e UTF-8 inválido."""
+    """Decodifica JSON estritamente via núcleo F0.1 (`strict_json_loads`), fail-closed."""
     try:
         return strict_json_loads(text)
     except F01JcsCanonicalizationError as exc:
         if exc.reason in {"jcs_duplicate_key", "jcs_nfc_key_collision"}:
-            mapped_reason = REASON_DUPLICATE_JSON_KEY
+            reason = REASON_DUPLICATE_JSON_KEY
         elif exc.reason == "invalid_jcs_non_finite_number":
-            mapped_reason = REASON_NON_FINITE_VALUE
+            reason = REASON_NON_FINITE_VALUE
         elif exc.reason == "invalid_jcs_utf8_string":
-            mapped_reason = REASON_INVALID_UTF8
+            reason = REASON_INVALID_UTF8
         else:
-            mapped_reason = error_reason
-        raise EvidenceGraphCodecError(str(exc), reason=mapped_reason) from exc
+            reason = error_reason
+        raise EvidenceGraphCodecError(
+            f"JSON malformado: {exc}.",
+            reason=reason,
+        ) from exc
 
 
 def _validate_plain_sha256_hex(value: Any, *, field_name: str) -> str:
