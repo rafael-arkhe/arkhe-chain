@@ -172,29 +172,24 @@ export function verifyPinnedSeccompProfile() {
     demand(false, 503, 'Perfil seccomp fixado ausente: ' + seccompPath);
   }
   const actualSha256 = sha(bytes);
-  verifySeccompProfileDigest(actualSha256, PINNED_SECCOMP_PROFILE_SHA256);
-  return { path: seccompPath, sha256: actualSha256 };
+  const expectedDigest = process.env.ARKHE_SANDBOX_SECCOMP_DIGEST || PINNED_SECCOMP_PROFILE_SHA256;
+  verifySeccompProfileDigest(actualSha256, expectedDigest);
+  return { path: seccompPath, sha256: actualSha256, expectedSha256: expectedDigest };
 }
 export function sandboxArguments(image, name, snapshot, module) {
   const seccomp = verifyPinnedSeccompProfile();
   return buildSandboxArguments(image, name, snapshot, module, {
     connection: engine()[1],
     cgroupParent: process.env.ARKHE_SANDBOX_CGROUP_PARENT,
+    runtime: process.env.ARKHE_SANDBOX_RUNTIME || 'runsc',
     seccompProfile: seccomp.path,
     seccompSha256: seccomp.sha256,
+    expectedSeccompSha256: seccomp.expectedSha256,
   });
 }
 export async function sandboxReady() {
   const image = sandboxImage();
-  verifyPinnedSeccompProfile();
   sandboxArguments(image, 'check', '/unused', { id: 'check' });
-  let seccompBytes;
-  try {
-    seccompBytes = readFileSync(seccompProfile);
-  } catch {
-    demand(false, 503, 'Perfil seccomp fixado ausente ou ilegível: ' + seccompProfile);
-  }
-  demand(sha(seccompBytes) === seccompDigest, 503, 'Digest SHA-256 do perfil seccomp não confere com o valor fixado.');
   let rootlessOut;
   try {
     ({ stdout: rootlessOut } = await execute('podman', [...engine(), 'info', '--format', '{{.Host.Security.Rootless}}'], { windowsHide: true, timeout: 15000 }));
