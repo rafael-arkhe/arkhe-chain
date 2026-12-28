@@ -105,8 +105,55 @@ dialog.melodic-dialog::backdrop {
   white-space: nowrap;
 }
 
+.craft-loading-panel {
+  background-color: var(--surface);
+  border: 1px solid var(--craft-skeleton-border);
+}
+
+.craft-skeleton {
+  display: block;
+  min-height: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--craft-skeleton-border);
+  background: linear-gradient(
+    90deg,
+    var(--craft-skeleton-base) 25%,
+    var(--craft-skeleton-highlight) 50%,
+    var(--craft-skeleton-base) 75%
+  );
+  background-size: 200% 100%;
+  animation: melodicSkeletonSweep var(--craft-skeleton-duration) var(--craft-ease-standard) infinite;
+}
+
+@keyframes melodicSkeletonSweep {
+  from {
+    opacity: 0.65;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 @media (max-width: 480px), (max-height: 500px) {
   .melodic-sticky-header {
     position: static;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --craft-duration-fast: 0ms;
+    --craft-duration-base: 0ms;
+    --craft-duration-deliberate: 0ms;
+    --craft-skeleton-duration: 0ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0ms !important;
+    scroll-behavior: auto !important;
   }
 }

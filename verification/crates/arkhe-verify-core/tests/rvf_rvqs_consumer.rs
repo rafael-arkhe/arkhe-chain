@@ -457,149 +457,173 @@ fn rvf_fail_closed_rejects_invalid_magic_tampered_sha256_missing_f1_and_missing_
 }
 
 #[test]
-fn rvf_fail_closed_rejects_unknown_fields_in_json_sections() {
+fn rvf_fail_closed_rejects_unknown_fields_in_all_json_sections() {
     let (container, _encoded, afir_pk) = build_valid_rvf_fixture();
     let options = RvfValidationOptions {
         trusted_afir_public_keys: vec![afir_pk],
         require_afir: true,
         require_mmr: true,
-        require_embedded_wasm: true,
+        require_embedded_wasm: false,
     };
 
-    let manifest_bytes = serde_json::to_vec(&container.manifest).unwrap();
-    let evidence_bytes = serde_json::to_vec(&container.evidence).unwrap();
-    let wasm_desc_bytes = serde_json::to_vec(&container.wasm_verifier).unwrap();
+    let valid_manifest = serde_json::to_vec(&container.manifest).unwrap();
+    let valid_evidence = serde_json::to_vec(&container.evidence).unwrap();
+    let valid_wasm_desc = serde_json::to_vec(&container.wasm_verifier).unwrap();
 
-    // 1. Campo desconhecido injetado em F1ManifestSection.
-    let mut bad_manifest = serde_json::to_value(&container.manifest).unwrap();
-    bad_manifest
-        .as_object_mut()
-        .unwrap()
-        .insert("unknown_field".to_string(), serde_json::json!(true));
+    // 1. Campo extra em F1ManifestSection.
+    let mut manifest_val = serde_json::to_value(&container.manifest).unwrap();
+    manifest_val.as_object_mut().unwrap().insert(
+        "unexpected_extra_field".to_string(),
+        serde_json::json!(true),
+    );
     let forged_manifest = repack_raw_rvf_sections(
         RVF_FLAG_EMBEDDED_WASM,
-        &serde_json::to_vec(&bad_manifest).unwrap(),
-        &evidence_bytes,
-        &wasm_desc_bytes,
+        &serde_json::to_vec(&manifest_val).unwrap(),
+        &valid_evidence,
+        &valid_wasm_desc,
         &container.wasm_bytes,
         &[],
     );
-    assert!(matches!(
-        verify_rvf(&forged_manifest, &options),
+    match verify_rvf(&forged_manifest, &options) {
         Err(RvfError::InvalidSectionJson {
             section: "manifest_f1",
-            ..
-        })
-    ));
+            detail,
+        }) => assert!(
+            detail.contains("unknown field"),
+            "esperava rejeição por unknown field em F1ManifestSection, obtido: {detail}"
+        ),
+        other => panic!("esperava InvalidSectionJson(manifest_f1), obtido: {other:?}"),
+    }
 
-    // 2. Campo desconhecido injetado em EvidenceSection.
-    let mut bad_evidence = serde_json::to_value(&container.evidence).unwrap();
-    bad_evidence
-        .as_object_mut()
-        .unwrap()
-        .insert("unknown_field".to_string(), serde_json::json!(true));
+    // 2. Campo extra em EvidenceSection.
+    let mut evidence_val = serde_json::to_value(&container.evidence).unwrap();
+    evidence_val.as_object_mut().unwrap().insert(
+        "unexpected_extra_field".to_string(),
+        serde_json::json!(true),
+    );
     let forged_evidence = repack_raw_rvf_sections(
         RVF_FLAG_EMBEDDED_WASM,
-        &manifest_bytes,
-        &serde_json::to_vec(&bad_evidence).unwrap(),
-        &wasm_desc_bytes,
+        &valid_manifest,
+        &serde_json::to_vec(&evidence_val).unwrap(),
+        &valid_wasm_desc,
         &container.wasm_bytes,
         &[],
     );
-    assert!(matches!(
-        verify_rvf(&forged_evidence, &options),
+    match verify_rvf(&forged_evidence, &options) {
         Err(RvfError::InvalidSectionJson {
             section: "evidence",
-            ..
-        })
-    ));
+            detail,
+        }) => assert!(
+            detail.contains("unknown field"),
+            "esperava rejeição por unknown field em EvidenceSection, obtido: {detail}"
+        ),
+        other => panic!("esperava InvalidSectionJson(evidence), obtido: {other:?}"),
+    }
 
-    // 3. Campo desconhecido injetado em MmrReceiptEntry dentro de EvidenceSection.
-    let mut bad_mmr_entry = serde_json::to_value(&container.evidence).unwrap();
-    bad_mmr_entry["mmr_receipts"][0]
+    // 3. Campo extra em MmrReceiptEntry.
+    let mut mmr_entry_evidence = serde_json::to_value(&container.evidence).unwrap();
+    mmr_entry_evidence["mmr_receipts"][0]
         .as_object_mut()
         .unwrap()
-        .insert("unknown_field".to_string(), serde_json::json!(true));
+        .insert(
+            "unexpected_extra_field".to_string(),
+            serde_json::json!(true),
+        );
     let forged_mmr_entry = repack_raw_rvf_sections(
         RVF_FLAG_EMBEDDED_WASM,
-        &manifest_bytes,
-        &serde_json::to_vec(&bad_mmr_entry).unwrap(),
-        &wasm_desc_bytes,
+        &valid_manifest,
+        &serde_json::to_vec(&mmr_entry_evidence).unwrap(),
+        &valid_wasm_desc,
         &container.wasm_bytes,
         &[],
     );
-    assert!(matches!(
-        verify_rvf(&forged_mmr_entry, &options),
+    match verify_rvf(&forged_mmr_entry, &options) {
         Err(RvfError::InvalidSectionJson {
             section: "evidence",
-            ..
-        })
-    ));
+            detail,
+        }) => assert!(
+            detail.contains("unknown field"),
+            "esperava rejeição por unknown field em MmrReceiptEntry, obtido: {detail}"
+        ),
+        other => panic!("esperava InvalidSectionJson(evidence), obtido: {other:?}"),
+    }
 
-    // 4. Campo desconhecido injetado em WasmVerifierDescriptor.
-    let mut bad_wasm_desc = serde_json::to_value(&container.wasm_verifier).unwrap();
-    bad_wasm_desc
-        .as_object_mut()
-        .unwrap()
-        .insert("unknown_field".to_string(), serde_json::json!(true));
+    // 4. Campo extra em WasmVerifierDescriptor.
+    let mut wasm_desc_val = serde_json::to_value(&container.wasm_verifier).unwrap();
+    wasm_desc_val.as_object_mut().unwrap().insert(
+        "unexpected_extra_field".to_string(),
+        serde_json::json!(true),
+    );
     let forged_wasm_desc = repack_raw_rvf_sections(
         RVF_FLAG_EMBEDDED_WASM,
-        &manifest_bytes,
-        &evidence_bytes,
-        &serde_json::to_vec(&bad_wasm_desc).unwrap(),
+        &valid_manifest,
+        &valid_evidence,
+        &serde_json::to_vec(&wasm_desc_val).unwrap(),
         &container.wasm_bytes,
         &[],
     );
-    assert!(matches!(
-        verify_rvf(&forged_wasm_desc, &options),
+    match verify_rvf(&forged_wasm_desc, &options) {
         Err(RvfError::InvalidSectionJson {
             section: "wasm_verifier",
-            ..
-        })
-    ));
+            detail,
+        }) => assert!(
+            detail.contains("unknown field"),
+            "esperava rejeição por unknown field em WasmVerifierDescriptor, obtido: {detail}"
+        ),
+        other => panic!("esperava InvalidSectionJson(wasm_verifier), obtido: {other:?}"),
+    }
 
-    // 5. Campo desconhecido injetado em WasmVerifierMode (variante Embedded).
-    let mut bad_wasm_mode = serde_json::to_value(&container.wasm_verifier).unwrap();
-    bad_wasm_mode["mode"]
-        .as_object_mut()
-        .unwrap()
-        .insert("unknown_field".to_string(), serde_json::json!(true));
-    let forged_wasm_mode = repack_raw_rvf_sections(
+    // 5. Campo extra em WasmVerifierMode::Embedded.
+    let mut embedded_mode_val = serde_json::to_value(&container.wasm_verifier).unwrap();
+    embedded_mode_val["mode"].as_object_mut().unwrap().insert(
+        "unexpected_extra_field".to_string(),
+        serde_json::json!(true),
+    );
+    let forged_embedded_mode = repack_raw_rvf_sections(
         RVF_FLAG_EMBEDDED_WASM,
-        &manifest_bytes,
-        &evidence_bytes,
-        &serde_json::to_vec(&bad_wasm_mode).unwrap(),
+        &valid_manifest,
+        &valid_evidence,
+        &serde_json::to_vec(&embedded_mode_val).unwrap(),
         &container.wasm_bytes,
         &[],
     );
-    assert!(matches!(
-        verify_rvf(&forged_wasm_mode, &options),
+    match verify_rvf(&forged_embedded_mode, &options) {
         Err(RvfError::InvalidSectionJson {
             section: "wasm_verifier",
-            ..
-        })
-    ));
+            detail,
+        }) => assert!(
+            detail.contains("unknown field"),
+            "esperava rejeição por unknown field em WasmVerifierMode::Embedded, obtido: {detail}"
+        ),
+        other => panic!("esperava InvalidSectionJson(wasm_verifier), obtido: {other:?}"),
+    }
 
-    // 6. Campo desconhecido injetado em WasmVerifierMode (variante Reference).
-    let mut bad_wasm_ref_mode = serde_json::to_value(&container.wasm_verifier).unwrap();
-    bad_wasm_ref_mode["mode"] = serde_json::json!({
-        "kind": "reference",
-        "uri": "https://example.invalid/verifier.wasm",
-        "unknown_field": true
-    });
-    let forged_wasm_ref_mode = repack_raw_rvf_sections(
+    // 6. Campo extra em WasmVerifierMode::Reference.
+    let mut ref_desc = container.wasm_verifier.clone();
+    ref_desc.mode = WasmVerifierMode::Reference {
+        uri: "https://example.invalid/arkhe-verify.wasm".to_string(),
+    };
+    let mut ref_mode_val = serde_json::to_value(&ref_desc).unwrap();
+    ref_mode_val["mode"].as_object_mut().unwrap().insert(
+        "unexpected_extra_field".to_string(),
+        serde_json::json!(true),
+    );
+    let forged_ref_mode = repack_raw_rvf_sections(
         0,
-        &manifest_bytes,
-        &evidence_bytes,
-        &serde_json::to_vec(&bad_wasm_ref_mode).unwrap(),
+        &valid_manifest,
+        &valid_evidence,
+        &serde_json::to_vec(&ref_mode_val).unwrap(),
         &[],
         &[],
     );
-    assert!(matches!(
-        verify_rvf(&forged_wasm_ref_mode, &options),
+    match verify_rvf(&forged_ref_mode, &options) {
         Err(RvfError::InvalidSectionJson {
             section: "wasm_verifier",
-            ..
-        })
-    ));
+            detail,
+        }) => assert!(
+            detail.contains("unknown field"),
+            "esperava rejeição por unknown field em WasmVerifierMode::Reference, obtido: {detail}"
+        ),
+        other => panic!("esperava InvalidSectionJson(wasm_verifier), obtido: {other:?}"),
+    }
 }

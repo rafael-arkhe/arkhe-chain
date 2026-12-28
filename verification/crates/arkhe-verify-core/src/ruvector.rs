@@ -452,28 +452,25 @@ pub mod rvf {
         pub mmr_receipts: Vec<MmrReceiptEntry>,
     }
 
-    /// Representação auxiliar de desserialização para `WasmVerifierMode`:
-    /// força `deny_unknown_fields` também na variante `Embedded` (em Serde, variantes
-    /// unitárias de enums com tag interna ignoram `deny_unknown_fields`).
     #[derive(Deserialize)]
     #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-    enum WasmVerifierModeWire {
+    enum WasmVerifierModeDe {
         Embedded {},
         Reference { uri: String },
     }
 
-    impl From<WasmVerifierModeWire> for WasmVerifierMode {
-        fn from(wire: WasmVerifierModeWire) -> Self {
-            match wire {
-                WasmVerifierModeWire::Embedded {} => Self::Embedded,
-                WasmVerifierModeWire::Reference { uri } => Self::Reference { uri },
+    impl From<WasmVerifierModeDe> for WasmVerifierMode {
+        fn from(de: WasmVerifierModeDe) -> Self {
+            match de {
+                WasmVerifierModeDe::Embedded {} => Self::Embedded,
+                WasmVerifierModeDe::Reference { uri } => Self::Reference { uri },
             }
         }
     }
 
     /// Modo de empacotamento do verificador offline `.wasm`.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(tag = "kind", rename_all = "snake_case", from = "WasmVerifierModeWire")]
+    #[serde(tag = "kind", rename_all = "snake_case", from = "WasmVerifierModeDe")]
     pub enum WasmVerifierMode {
         /// Payload `.wasm` embarcado integralmente no container.
         Embedded,

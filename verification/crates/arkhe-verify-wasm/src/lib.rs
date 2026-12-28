@@ -1079,7 +1079,7 @@ mod absence_tests {
     }
 
     #[test]
-    fn wasm_solana_rejects_unknown_fields_in_untrusted_json_inputs() {
+    fn wasm_solana_swap_rejects_unknown_fields_fail_closed() {
         use super::js_bindings::{compile_solana_swap_inner, reconcile_solana_swap_inner};
         use arkhe_verify_core::rfc9421::base64_encode;
         use arkhe_verify_core::solana_swap::base58_encode;
@@ -1096,66 +1096,81 @@ mod absence_tests {
         let in_mint = key(21);
         let out_mint = key(22);
         let swap_prog = key(31);
+        let guard_prog = key(32);
+        let pool_in = key(41);
+        let pool_out = key(42);
         let alt_key = key(51);
-        let guard_prog = key(61);
         let blockhash = base58_encode(&[77u8; 32]);
-        let ix_data = [0xa1u8, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x08];
+        let disc = [0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x08];
+        let mut ix_data = Vec::new();
+        ix_data.extend_from_slice(&disc);
+        ix_data.extend_from_slice(&80_000_000u64.to_le_bytes());
+        ix_data.extend_from_slice(&96_000_000u64.to_le_bytes());
 
-        let base_compile_req = |alts: serde_json::Value| {
-            serde_json::json!({
-                "payer": taker,
-                "recentBlockhash": blockhash,
-                "swapInstructionsPayload": {
-                    "network": "solana-mainnet-beta",
-                    "instructions": [{
-                        "programId": swap_prog,
-                        "accounts": [
-                            { "pubkey": taker, "isSigner": true, "isWritable": true }
-                        ],
-                        "data": base64_encode(&ix_data)
-                    }]
-                },
-                "addressLookupTables": alts
-            })
-        };
+        let base_compile_req = serde_json::json!({
+            "payer": taker,
+            "recentBlockhash": blockhash,
+            "swapInstructionsPayload": {
+                "network": "solana-mainnet-beta",
+                "instructions": [{
+                    "programId": swap_prog,
+                    "accounts": [
+                        { "pubkey": taker, "isSigner": true, "isWritable": true },
+                        { "pubkey": taker_in, "isSigner": false, "isWritable": true },
+                        { "pubkey": dest_ata, "isSigner": false, "isWritable": true },
+                        { "pubkey": in_mint, "isSigner": false, "isWritable": false },
+                        { "pubkey": out_mint, "isSigner": false, "isWritable": false },
+                        { "pubkey": pool_in, "isSigner": false, "isWritable": true },
+                        { "pubkey": pool_out, "isSigner": false, "isWritable": true },
+                        { "pubkey": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "isSigner": false, "isWritable": false }
+                    ],
+                    "data": base64_encode(&ix_data)
+                }]
+            },
+            "addressLookupTables": [{
+                "key": alt_key,
+                "network": "solana-mainnet-beta",
+                "slot": 310000000,
+                "addresses": [pool_in, pool_out],
+                "attestation": {
+                    "keyId": "alt-attester-1",
+                    "signatureHex": "00".repeat(64)
+                }
+            }]
+        });
 
-        // 1. Campo desconhecido em AddressLookupTableSnapshot.
-        let req_bad_alt = base_compile_req(serde_json::json!([{
-            "key": alt_key,
-            "addresses": [taker_in],
-            "unknownField": true
-        }]));
-        let err_alt = compile_solana_swap_inner(&req_bad_alt.to_string()).unwrap_err();
-        assert!(
-            err_alt.contains("unknown field"),
-            "esperado erro de campo desconhecido em AddressLookupTableSnapshot, obtido: {err_alt}"
-        );
-
-        // 2. Campo desconhecido em AltSnapshotAttestation.
-        let req_bad_att = base_compile_req(serde_json::json!([{
-            "key": alt_key,
-            "addresses": [taker_in],
-            "attestation": {
-                "keyId": "attester-1",
-                "signatureHex": "00",
-                "unknownField": true
-            }
-        }]));
-        let err_att = compile_solana_swap_inner(&req_bad_att.to_string()).unwrap_err();
-        assert!(
-            err_att.contains("unknown field"),
-            "esperado erro de campo desconhecido em AltSnapshotAttestation, obtido: {err_att}"
-        );
-
-        let compiled_json =
-            compile_solana_swap_inner(&base_compile_req(serde_json::json!([])).to_string())
-                .unwrap();
+        // Baseline válido compila normalmente.
+        let compiled_json = compile_solana_swap_inner(&base_compile_req.to_string()).unwrap();
         let compiled: serde_json::Value = serde_json::from_str(&compiled_json).unwrap();
         let msg_b64 = compiled["compiledMessageBase64"].as_str().unwrap();
 
+        // 1. Campo extra em AddressLookupTableSnapshot.
+        let mut bad_alt = base_compile_req.clone();
+        bad_alt["addressLookupTables"][0]
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpectedField".to_string(), serde_json::json!(true));
+        let err = compile_solana_swap_inner(&bad_alt.to_string()).unwrap_err();
+        assert!(
+            err.contains("unknown field"),
+            "esperava rejeição por unknown field em AddressLookupTableSnapshot, obtido: {err}"
+        );
+
+        // 2. Campo extra em AltSnapshotAttestation.
+        let mut bad_att = base_compile_req.clone();
+        bad_att["addressLookupTables"][0]["attestation"]
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpectedField".to_string(), serde_json::json!(true));
+        let err = compile_solana_swap_inner(&bad_att.to_string()).unwrap_err();
+        assert!(
+            err.contains("unknown field"),
+            "esperava rejeição por unknown field em AltSnapshotAttestation, obtido: {err}"
+        );
+
         let base_reconcile_req = serde_json::json!({
             "policy": {
-                "policyId": "wasm-reconcile-unknown-field-test",
+                "policyId": "wasm-reconcile-strict-test",
                 "network": "solana-mainnet-beta",
                 "taker": taker,
                 "takerInputTokenAccount": taker_in,
@@ -1167,7 +1182,18 @@ mod absence_tests {
                 "maxSolAncillaryDebit": "3000000",
                 "minOutputNetCredit": "95000000",
                 "trustedAltAttesterKeys": {},
-                "coveredSwapPrograms": {}
+                "coveredSwapPrograms": {
+                    swap_prog.clone(): {
+                        "name": "TestSwap",
+                        "discriminatorHex": "a1b2c3d4e5f60708",
+                        "guarantees": ["bounded-input"]
+                    }
+                },
+                "trustedSwapGuardProgram": {
+                    "programId": guard_prog,
+                    "preCheckDiscriminatorHex": "0102030405060708",
+                    "postCheckDiscriminatorHex": "0807060504030201"
+                }
             },
             "authorizedSha256": compiled["sha256"],
             "authorizedBlake3": compiled["blake3"],
@@ -1183,70 +1209,77 @@ mod absence_tests {
                 "preBalances": [1000000000, 2039280, 2039280],
                 "postBalances": [999995000, 2039280, 2039280],
                 "preTokenBalances": [
-                    { "accountIndex": 1, "mint": in_mint, "owner": taker, "amount": "200000000" }
+                    { "accountIndex": 1, "mint": in_mint, "owner": taker, "amount": "200000000" },
+                    { "accountIndex": 2, "mint": out_mint, "owner": recipient, "amount": "0" }
                 ],
                 "postTokenBalances": [
-                    { "accountIndex": 1, "mint": in_mint, "owner": taker, "amount": "120000000" }
+                    { "accountIndex": 1, "mint": in_mint, "owner": taker, "amount": "120000000" },
+                    { "accountIndex": 2, "mint": out_mint, "owner": recipient, "amount": "97000000" }
                 ]
             }
         });
 
-        // 3. Campo desconhecido em SolanaSwapPolicy.
+        // Baseline válido reconcilia normalmente.
+        assert!(reconcile_solana_swap_inner(&base_reconcile_req.to_string()).is_ok());
+
+        // 3. Campo extra em SolanaSwapPolicy.
         let mut bad_policy = base_reconcile_req.clone();
-        bad_policy["policy"]["unknownField"] = serde_json::json!(true);
-        let err_policy = reconcile_solana_swap_inner(&bad_policy.to_string()).unwrap_err();
+        bad_policy["policy"]
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpectedField".to_string(), serde_json::json!(true));
+        let err = reconcile_solana_swap_inner(&bad_policy.to_string()).unwrap_err();
         assert!(
-            err_policy.contains("unknown field"),
-            "esperado erro de campo desconhecido em SolanaSwapPolicy, obtido: {err_policy}"
+            err.contains("unknown field"),
+            "esperava rejeição por unknown field em SolanaSwapPolicy, obtido: {err}"
         );
 
-        // 4. Campo desconhecido em CoveredSwapProgramProfile.
+        // 4. Campo extra em CoveredSwapProgramProfile.
         let mut bad_covered = base_reconcile_req.clone();
-        bad_covered["policy"]["coveredSwapPrograms"] = serde_json::json!({
-            swap_prog.clone(): {
-                "name": "test-swap",
-                "discriminatorHex": "a1b2c3d4e5f60708",
-                "guarantees": [],
-                "unknownField": true
-            }
-        });
-        let err_covered = reconcile_solana_swap_inner(&bad_covered.to_string()).unwrap_err();
+        bad_covered["policy"]["coveredSwapPrograms"][&swap_prog]
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpectedField".to_string(), serde_json::json!(true));
+        let err = reconcile_solana_swap_inner(&bad_covered.to_string()).unwrap_err();
         assert!(
-            err_covered.contains("unknown field"),
-            "esperado erro de campo desconhecido em CoveredSwapProgramProfile, obtido: {err_covered}"
+            err.contains("unknown field"),
+            "esperava rejeição por unknown field em CoveredSwapProgramProfile, obtido: {err}"
         );
 
-        // 5. Campo desconhecido em SwapGuardProgramProfile.
+        // 5. Campo extra em SwapGuardProgramProfile.
         let mut bad_guard = base_reconcile_req.clone();
-        bad_guard["policy"]["trustedSwapGuardProgram"] = serde_json::json!({
-            "programId": guard_prog,
-            "preCheckDiscriminatorHex": "0102030405060708",
-            "postCheckDiscriminatorHex": "1112131415161718",
-            "unknownField": true
-        });
-        let err_guard = reconcile_solana_swap_inner(&bad_guard.to_string()).unwrap_err();
+        bad_guard["policy"]["trustedSwapGuardProgram"]
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpectedField".to_string(), serde_json::json!(true));
+        let err = reconcile_solana_swap_inner(&bad_guard.to_string()).unwrap_err();
         assert!(
-            err_guard.contains("unknown field"),
-            "esperado erro de campo desconhecido em SwapGuardProgramProfile, obtido: {err_guard}"
+            err.contains("unknown field"),
+            "esperava rejeição por unknown field em SwapGuardProgramProfile, obtido: {err}"
         );
 
-        // 6. Campo desconhecido em OnChainConfirmationEvidence.
+        // 6. Campo extra em OnChainConfirmationEvidence.
         let mut bad_evidence = base_reconcile_req.clone();
-        bad_evidence["evidence"]["unknownField"] = serde_json::json!(true);
-        let err_evidence = reconcile_solana_swap_inner(&bad_evidence.to_string()).unwrap_err();
+        bad_evidence["evidence"]
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpectedField".to_string(), serde_json::json!(true));
+        let err = reconcile_solana_swap_inner(&bad_evidence.to_string()).unwrap_err();
         assert!(
-            err_evidence.contains("unknown field"),
-            "esperado erro de campo desconhecido em OnChainConfirmationEvidence, obtido: {err_evidence}"
+            err.contains("unknown field"),
+            "esperava rejeição por unknown field em OnChainConfirmationEvidence, obtido: {err}"
         );
 
-        // 7. Campo desconhecido em TokenBalanceSnapshot.
-        let mut bad_token_balance = base_reconcile_req;
-        bad_token_balance["evidence"]["preTokenBalances"][0]["unknownField"] =
-            serde_json::json!(true);
-        let err_tb = reconcile_solana_swap_inner(&bad_token_balance.to_string()).unwrap_err();
+        // 7. Campo extra em TokenBalanceSnapshot.
+        let mut bad_token_balance = base_reconcile_req.clone();
+        bad_token_balance["evidence"]["preTokenBalances"][0]
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpectedField".to_string(), serde_json::json!(true));
+        let err = reconcile_solana_swap_inner(&bad_token_balance.to_string()).unwrap_err();
         assert!(
-            err_tb.contains("unknown field"),
-            "esperado erro de campo desconhecido em TokenBalanceSnapshot, obtido: {err_tb}"
+            err.contains("unknown field"),
+            "esperava rejeição por unknown field em TokenBalanceSnapshot, obtido: {err}"
         );
     }
 

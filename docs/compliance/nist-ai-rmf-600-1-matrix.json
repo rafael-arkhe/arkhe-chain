@@ -50,7 +50,7 @@
       {
         "category_id": "GOVERN 1",
         "title": "Políticas, processos, procedimentos e práticas de governança de risco de IA",
-        "description": "Formaliza invariantes constitucionais, portões de release fail-closed, políticas de segurança de IA e alinhamento regulatório verificáveis em repositório.",
+        "description": "Formaliza invariantes constitucionais, portões de release fail-closed, políticas de segurança de IA, fronteira provider/deployer (G-03 / EU AI Act Art. 53(1)(b)) e alinhamento regulatório verificáveis em repositório.",
         "control_status": "IMPLEMENTED",
         "local_artifacts": [
           "AGENTS.md",
@@ -59,6 +59,8 @@
           "formal/constitutional_invariants.json",
           "docs/AI-SECURITY-CONTROLS.md",
           "docs/REGULATORY-ALIGNMENT-2026-10-24.md",
+          "docs/compliance/eu-ai-act-gpai-package.json",
+          "scripts/check_eu_ai_act_gpai.py",
           "scripts/sync_constitutional_invariants.py",
           "scripts/check_release_gates.py"
         ],
@@ -443,17 +445,20 @@
       {
         "category_id": "MANAGE 4",
         "title": "Planos de tratamento, monitoramento pós-implantação e recuperação de incidentes",
-        "description": "Playbooks formais de resposta a incidentes (IR), quarentena e forense automatizada, alertas SLO e ensaio executável de backup/recuperação.",
+        "description": "Playbooks formais de resposta a incidentes (IR), procedimento testado de notificação de incidentes graves (G-06 / EU AI Act Art. 55(1)(c)), quarentena e forense automatizada, alertas SLO e ensaio executável de backup/recuperação.",
         "control_status": "IMPLEMENTED",
         "local_artifacts": [
           "ops/runbooks/ir-playbooks.md",
           "ops/runbooks/slo-alerts.md",
           "ops/multicloud/scripts/ir_quarantine_forensics.py",
-          "scripts/security_recovery_drill.py"
+          "scripts/security_recovery_drill.py",
+          "docs/compliance/eu-ai-act-gpai-package.json",
+          "scripts/check_eu_ai_act_gpai.py"
         ],
         "verification_tests": [
           "scripts/tests/test_governance_meta_gate.py",
-          "ops/multicloud/scripts/check_cloud_security_soc.py"
+          "ops/multicloud/scripts/check_cloud_security_soc.py",
+          "ops/multicloud/tests/test_ir_tabletop_chaos.py"
         ],
         "cross_repo_refs": [
           "XREF-ARKHE-RING0-6-GUARDRAILS"
