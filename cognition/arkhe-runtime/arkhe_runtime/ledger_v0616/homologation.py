@@ -13,10 +13,12 @@ já existentes no subpacote ``arkhe_runtime.ledger_v0616``, sem qualquer uso de
 from __future__ import annotations
 
 import argparse
+import errno
 import math
 import os
 import re
-from collections.abc import Sequence
+import stat
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -25,18 +27,17 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .adversarial_catalog import (
-    ADVERSARIAL_CATALOG_IDS,
     ADVERSARIAL_CATALOG_SCHEMA,
     ADVERSARIAL_CATALOG_TOTAL_CASES,
-    PRIORITY_SUITE_I_IDS,
     AdversarialCoverageReport,
-    AdversarialTestState,
 )
 from .contracts import (
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     BLOCKED_NETWORK_FILESYSTEM_PREFIXES,
     BLOCKED_NETWORK_FILESYSTEM_TYPES,
+    DEFAULT_MAX_JSON_BYTES,
     G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION,
+    JSON_DOS_LIMIT_EXCEEDED,
     PLATFORM_ATTESTATION_OS_NAMES,
     POLICY_VERSION,
     AdjudicationError,
@@ -51,6 +52,7 @@ from .contracts import (
 from .crypto_and_locks_v0616 import (
     AuthorityTrustStore,
     PrincipalSigner,
+    assert_safe_path_no_symlinks,
     canonical_bytes,
     sha256_file,
     sha256_json,
@@ -151,18 +153,6 @@ REQUIRED_CLOSING_EVIDENCE_FIELDS: tuple[str, ...] = (
     "command",
     "summary",
 )
-
-# Códigos de erro fail-closed do carregador JSON de AdversarialCoverageReport (Rank 2:
-# validação restrita ao carregador JSON em homologation.py; não protege chamadas diretas
-# ao construtor AdversarialCoverageReport(...)).
-ADVERSARIAL_REPORT_COUNT_MISMATCH = "ADVERSARIAL_REPORT_COUNT_MISMATCH"
-ADVERSARIAL_REPORT_IDS_MISMATCH = "ADVERSARIAL_REPORT_IDS_MISMATCH"
-ADVERSARIAL_REPORT_PRIORITY_COUNT_MISMATCH = "ADVERSARIAL_REPORT_PRIORITY_COUNT_MISMATCH"
-ADVERSARIAL_REPORT_COVERAGE_RATIO_MISMATCH = "ADVERSARIAL_REPORT_COVERAGE_RATIO_MISMATCH"
-ADVERSARIAL_REPORT_EPISTEMIC_BOUNDARY_INVALID = "ADVERSARIAL_REPORT_EPISTEMIC_BOUNDARY_INVALID"
-ADVERSARIAL_REPORT_SHA256_MISMATCH = "ADVERSARIAL_REPORT_SHA256_MISMATCH"
-
-_PRIORITY_SUITE_I_ID_SET: frozenset[str] = frozenset(PRIORITY_SUITE_I_IDS)
 
 
 # ---------------------------------------------------------------------------
@@ -2746,158 +2736,97 @@ def inspect_ledger_v0616_baseline(
 # Carregadores fail-closed e CLI reproduzível de consolidação da matriz
 # ---------------------------------------------------------------------------
 
+HOMOLOGATION_ARTIFACT_MAX_BYTES: int = DEFAULT_MAX_JSON_BYTES
+HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED: str = "SYMLINK_COMPONENT_REJECTED"
+HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE: str = "HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE"
+HOMOLOGATION_ARTIFACT_TOO_LARGE: str = "HOMOLOGATION_ARTIFACT_TOO_LARGE"
+_O_BIN: int = getattr(os, "O_BINARY", 0)
+_O_NOFOLLOW: int = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK: int = getattr(os, "O_NONBLOCK", 0)
 
-def _read_strict_json_object(path: str) -> dict[str, Any]:
-    abs_path = os.path.abspath(path)
-    if not os.path.isfile(abs_path):
-        raise IntegrityError(f"HOMOLOGATION_ARTIFACT_FILE_NOT_FOUND ({abs_path!r})")
-    with open(abs_path, encoding="utf-8") as fh:
-        parsed = strict_json_loads(fh.read())
+
+def _read_strict_json_object(
+    path: str,
+    *,
+    max_bytes: int = HOMOLOGATION_ARTIFACT_MAX_BYTES,
+) -> dict[str, Any]:
+    """Lê um objeto JSON estrito de artefato local sob contrato fail-closed.
+
+    Contrato de segurança e erros esperados (``IntegrityError``):
+      - ``INVALID_PATH_STRING``: caminho ausente, vazio ou contendo byte NUL.
+      - ``SYMLINK_COMPONENT_REJECTED`` (``HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED``):
+        alvo ou qualquer diretório ancestral é symlink (verificado via
+        ``assert_safe_path_no_symlinks()`` e abertura com ``os.O_NOFOLLOW`` / ``ELOOP``).
+      - ``HOMOLOGATION_ARTIFACT_FILE_NOT_FOUND``: arquivo inexistente.
+      - ``HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE``: descritor aberto não é arquivo
+        regular (``not stat.S_ISREG(st.st_mode)`` — ex.: diretório, FIFO ou dispositivo).
+      - ``JSON_DOS_LIMIT_EXCEEDED: HOMOLOGATION_ARTIFACT_TOO_LARGE``: tamanho do arquivo
+        ou bytes lidos excedem ``max_bytes`` (padrão ``DEFAULT_MAX_JSON_BYTES`` = 1 MiB)
+        ou ``max_bytes`` é inválido (``INVALID_JSON_MAX_BYTES``).
+      - ``HOMOLOGATION_ARTIFACT_MUST_BE_JSON_OBJECT``: JSON válido cuja raiz não é ``dict``.
+    """
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise IntegrityError("INVALID_PATH_STRING (homologation_artifact)")
+    if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes <= 0:
+        raise IntegrityError(f"{JSON_DOS_LIMIT_EXCEEDED}: INVALID_JSON_MAX_BYTES ({max_bytes!r})")
+
+    norm_path = assert_safe_path_no_symlinks(
+        os.path.abspath(path),
+        label="homologation_artifact",
+    )
+
+    open_flags = os.O_RDONLY | _O_BIN | _O_NOFOLLOW | _O_NONBLOCK
+    try:
+        fd = os.open(norm_path, open_flags)
+    except FileNotFoundError as exc:
+        raise IntegrityError(f"HOMOLOGATION_ARTIFACT_FILE_NOT_FOUND ({norm_path!r})") from exc
+    except IsADirectoryError as exc:
+        raise IntegrityError(f"{HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE} ({norm_path!r})") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise IntegrityError(
+                f"{HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED} (homologation_artifact: {norm_path})"
+            ) from exc
+        if exc.errno == errno.ENOENT:
+            raise IntegrityError(f"HOMOLOGATION_ARTIFACT_FILE_NOT_FOUND ({norm_path!r})") from exc
+        if exc.errno == errno.EISDIR:
+            raise IntegrityError(
+                f"{HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE} ({norm_path!r})"
+            ) from exc
+        raise
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise IntegrityError(f"{HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE} ({norm_path!r})")
+        if st.st_size > max_bytes:
+            raise IntegrityError(
+                f"{JSON_DOS_LIMIT_EXCEEDED}: {HOMOLOGATION_ARTIFACT_TOO_LARGE} "
+                f"({st.st_size} > {max_bytes}; path={norm_path!r})"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if len(raw) > max_bytes:
+        raise IntegrityError(
+            f"{JSON_DOS_LIMIT_EXCEEDED}: {HOMOLOGATION_ARTIFACT_TOO_LARGE} "
+            f"({len(raw)} > {max_bytes}; path={norm_path!r})"
+        )
+
+    parsed = strict_json_loads(raw, max_bytes=max_bytes)
     if not isinstance(parsed, dict):
-        raise IntegrityError(f"HOMOLOGATION_ARTIFACT_MUST_BE_JSON_OBJECT ({abs_path!r})")
+        raise IntegrityError(f"HOMOLOGATION_ARTIFACT_MUST_BE_JSON_OBJECT ({norm_path!r})")
     return parsed
 
 
 def _load_adversarial_coverage_report_dict(data: object) -> AdversarialCoverageReport:
-    if not isinstance(data, dict):
+    if not isinstance(data, Mapping):
         raise IntegrityError("ADVERSARIAL_COVERAGE_REPORT_MUST_BE_DICT")
-    raw_results = data.get("results_by_id")
-    if not isinstance(raw_results, dict):
-        raise IntegrityError("ADVERSARIAL_RESULTS_BY_ID_MUST_BE_DICT")
-    results_by_id: dict[str, AdversarialTestState] = {}
-    expected_passed_ids: list[str] = []
-    expected_failed_ids: list[str] = []
-    expected_blocked_ids: list[str] = []
-    expected_not_started_ids: list[str] = []
-    expected_priority_pass_count = 0
-    for tid in ADVERSARIAL_CATALOG_IDS:
-        raw_st = raw_results.get(tid)
-        try:
-            state = AdversarialTestState(raw_st)
-        except ValueError as exc:
-            raise IntegrityError(f"INVALID_ADVERSARIAL_RESULT_STATE ({tid}={raw_st!r})") from exc
-        results_by_id[tid] = state
-        if state is AdversarialTestState.TESTED_PASS:
-            expected_passed_ids.append(tid)
-            if tid in _PRIORITY_SUITE_I_ID_SET:
-                expected_priority_pass_count += 1
-        elif state is AdversarialTestState.TESTED_FAIL:
-            expected_failed_ids.append(tid)
-        elif state is AdversarialTestState.BLOCKED:
-            expected_blocked_ids.append(tid)
-        else:
-            expected_not_started_ids.append(tid)
-    if set(raw_results.keys()) != set(ADVERSARIAL_CATALOG_IDS):
-        raise IntegrityError("ADVERSARIAL_RESULTS_BY_ID_INCOMPLETE_OR_EXTRA")
-
-    def _str_tuple(field_name: str) -> tuple[str, ...]:
-        raw_list = data.get(field_name)
-        if not isinstance(raw_list, list) or not all(isinstance(x, str) for x in raw_list):
-            raise IntegrityError(f"INVALID_ADVERSARIAL_LIST_FIELD ({field_name})")
-        return tuple(raw_list)
-
-    raw_ratio = data.get("coverage_ratio")
-    if not _is_finite_nonneg_number(raw_ratio):
-        raise IntegrityError(f"INVALID_ADVERSARIAL_COVERAGE_RATIO ({raw_ratio!r})")
-
-    raw_boundary = data.get("epistemic_boundary")
-    if not isinstance(raw_boundary, str) or not raw_boundary.strip():
-        raise IntegrityError(f"{ADVERSARIAL_REPORT_EPISTEMIC_BOUNDARY_INVALID} ({raw_boundary!r})")
-
-    report = AdversarialCoverageReport(
-        total_catalog_cases=data.get("total_catalog_cases"),  # type: ignore[arg-type]
-        executed_real_count=data.get("executed_real_count"),  # type: ignore[arg-type]
-        tested_pass_count=data.get("tested_pass_count"),  # type: ignore[arg-type]
-        tested_fail_count=data.get("tested_fail_count"),  # type: ignore[arg-type]
-        blocked_count=data.get("blocked_count"),  # type: ignore[arg-type]
-        not_started_count=data.get("not_started_count"),  # type: ignore[arg-type]
-        priority_total_count=data.get("priority_total_count"),  # type: ignore[arg-type]
-        priority_pass_count=data.get("priority_pass_count"),  # type: ignore[arg-type]
-        results_by_id=results_by_id,
-        passed_ids=_str_tuple("passed_ids"),
-        failed_ids=_str_tuple("failed_ids"),
-        blocked_ids=_str_tuple("blocked_ids"),
-        not_started_ids=_str_tuple("not_started_ids"),
-        coverage_ratio=float(raw_ratio),
-        report_sha256=data.get("report_sha256"),  # type: ignore[arg-type]
-        epistemic_boundary=raw_boundary,
-        schema=data.get("schema", ""),  # type: ignore[arg-type]
-        policy_version=data.get("policy_version", ""),  # type: ignore[arg-type]
-    )
-
-    expected_tested_pass = len(expected_passed_ids)
-    expected_tested_fail = len(expected_failed_ids)
-    expected_blocked = len(expected_blocked_ids)
-    expected_not_started = len(expected_not_started_ids)
-    expected_executed_real = expected_tested_pass + expected_tested_fail
-    expected_priority_total = len(PRIORITY_SUITE_I_IDS)
-
-    for count_field, actual_count, expected_count in (
-        ("tested_pass_count", report.tested_pass_count, expected_tested_pass),
-        ("tested_fail_count", report.tested_fail_count, expected_tested_fail),
-        ("blocked_count", report.blocked_count, expected_blocked),
-        ("not_started_count", report.not_started_count, expected_not_started),
-        ("executed_real_count", report.executed_real_count, expected_executed_real),
-    ):
-        if actual_count != expected_count:
-            raise IntegrityError(
-                f"{ADVERSARIAL_REPORT_COUNT_MISMATCH} "
-                f"(field={count_field!r}, expected={expected_count}, got={actual_count})"
-            )
-
-    for ids_field, actual_ids, expected_ids in (
-        ("passed_ids", report.passed_ids, tuple(expected_passed_ids)),
-        ("failed_ids", report.failed_ids, tuple(expected_failed_ids)),
-        ("blocked_ids", report.blocked_ids, tuple(expected_blocked_ids)),
-        ("not_started_ids", report.not_started_ids, tuple(expected_not_started_ids)),
-    ):
-        if actual_ids != expected_ids:
-            raise IntegrityError(f"{ADVERSARIAL_REPORT_IDS_MISMATCH} (field={ids_field!r})")
-
-    for prio_field, actual_prio, expected_prio in (
-        ("priority_total_count", report.priority_total_count, expected_priority_total),
-        ("priority_pass_count", report.priority_pass_count, expected_priority_pass_count),
-    ):
-        if actual_prio != expected_prio:
-            raise IntegrityError(
-                f"{ADVERSARIAL_REPORT_PRIORITY_COUNT_MISMATCH} "
-                f"(field={prio_field!r}, expected={expected_prio}, got={actual_prio})"
-            )
-
-    expected_coverage_ratio = round(expected_tested_pass / ADVERSARIAL_CATALOG_TOTAL_CASES, 6)
-    if report.coverage_ratio != expected_coverage_ratio:
-        raise IntegrityError(
-            f"{ADVERSARIAL_REPORT_COVERAGE_RATIO_MISMATCH} "
-            f"(expected={expected_coverage_ratio}, got={report.coverage_ratio})"
-        )
-
-    unsigned_payload = {
-        "schema": report.schema,
-        "policy_version": report.policy_version,
-        "total_catalog_cases": report.total_catalog_cases,
-        "executed_real_count": expected_executed_real,
-        "tested_pass_count": expected_tested_pass,
-        "tested_fail_count": expected_tested_fail,
-        "blocked_count": expected_blocked,
-        "not_started_count": expected_not_started,
-        "priority_total_count": expected_priority_total,
-        "priority_pass_count": expected_priority_pass_count,
-        "passed_ids": expected_passed_ids,
-        "failed_ids": expected_failed_ids,
-        "blocked_ids": expected_blocked_ids,
-        "not_started_ids": expected_not_started_ids,
-        "results_by_id": {tid: results_by_id[tid].value for tid in ADVERSARIAL_CATALOG_IDS},
-        "coverage_ratio": expected_coverage_ratio,
-        "epistemic_boundary": report.epistemic_boundary,
-    }
-    expected_sha256 = sha256_json(unsigned_payload)
-    if report.report_sha256 != expected_sha256:
-        raise IntegrityError(
-            f"{ADVERSARIAL_REPORT_SHA256_MISMATCH} "
-            f"(expected={expected_sha256}, got={report.report_sha256})"
-        )
-
-    return report
+    return AdversarialCoverageReport.from_dict(data)
 
 
 def _resolve_artifact_file(path_or_dir: str, expected_schema: str) -> str:

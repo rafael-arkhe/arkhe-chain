@@ -5,6 +5,20 @@
 {{- if not (regexMatch "^sha256:[a-f0-9]{64}$" $digest) }}
 {{- fail "image.digest must be a sha256 digest" }}
 {{- end -}}
+{{- $lifecycle := .Values.lifecycle | default dict -}}
+{{- $termGrace := 35 -}}
+{{- if hasKey $lifecycle "terminationGracePeriodSeconds" }}{{- $termGrace = int $lifecycle.terminationGracePeriodSeconds -}}{{- end -}}
+{{- $preStopSleep := 5 -}}
+{{- if hasKey $lifecycle "preStopSleepSeconds" }}{{- $preStopSleep = int $lifecycle.preStopSleepSeconds -}}{{- end -}}
+{{- if or (lt $termGrace 15) (gt $termGrace 300) }}
+{{- fail (printf "lifecycle.terminationGracePeriodSeconds must be between 15 and 300 (got %d)" $termGrace) }}
+{{- end -}}
+{{- if or (lt $preStopSleep 1) (gt $preStopSleep 60) }}
+{{- fail (printf "lifecycle.preStopSleepSeconds must be between 1 and 60 (got %d)" $preStopSleep) }}
+{{- end -}}
+{{- if ge $preStopSleep $termGrace }}
+{{- fail (printf "lifecycle.preStopSleepSeconds (%d) must be strictly less than lifecycle.terminationGracePeriodSeconds (%d)" $preStopSleep $termGrace) }}
+{{- end -}}
 template:
   metadata:
     labels:
@@ -14,6 +28,7 @@ template:
       {{- end }}
   spec:
     serviceAccountName: {{ $name }}
+    terminationGracePeriodSeconds: {{ $termGrace }}
     {{- if and .Values.gpu .Values.gpu.enabled }}
     {{- if lt (int .Values.gpu.count) 1 }}
     {{- fail "gpu.count must be >= 1 when gpu.enabled=true" }}
@@ -92,6 +107,10 @@ template:
           initialDelaySeconds: 15
           periodSeconds: 15
         {{- end }}
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: {{ $preStopSleep }}
         resources:
           {{- if and .Values.gpu .Values.gpu.enabled }}
           {{- $resources := deepCopy .Values.resources }}
@@ -204,6 +223,10 @@ template:
           initialDelaySeconds: 10
           periodSeconds: 15
           timeoutSeconds: 2
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: {{ $preStopSleep }}
         resources:
           {{- toYaml .Values.pgbouncer.resources | nindent 10 }}
         securityContext:

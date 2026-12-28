@@ -185,6 +185,8 @@ def _install_pure_python_test_doubles() -> tuple[bool, bool]:
         def _stub_evaluate_signed(env: _StubSignedAttestation, *, trusted_keys=None):
             if not trusted_keys or env.public_key not in trusted_keys:
                 return types.SimpleNamespace(allowed=False)
+            if env.attestation.status != "verified":
+                return types.SimpleNamespace(allowed=False)
             expected_digest = env.attestation.compute_digest()
             if not hmac.compare_digest(env.attestation.record_hash, expected_digest):
                 return types.SimpleNamespace(allowed=False)
@@ -390,30 +392,8 @@ def build():
         raise _ATTEST_IMPORT_ERROR
     bank, fp = A.build_bank(os.path.join(HERE, "exercises", "exercises.json"))
     nodes, attempts, leaves = A.run_session(bank, fp, 48)
-    tree = MmrV2()
-    for leaf in leaves:
-        tree.append(leaf)
-    root = tree.root_hex()
-    ident = A.canonical_identity(nodes)
-    pub_key, sec_key = A.generate_ed25519_keypair()
-    signed_att = A.sign_progress_attestation(nodes, ident, root, sec_key, pub_key)
-    ovb = {
-        "bundle_version": A.BUNDLE_VERSION,
-        "subject": "aluno:simulado:seed99",
-        "policy": "spaced",
-        "exercise_bank_fingerprint": fp,
-        "bank_items": len(bank),
-        "mmr_root": root,
-        "agent_identity": ident,
-        "trust_root_id": "rekor:dryrun:" + A.h(root),
-        "signatures": [signed_att.signature.hex()],
-        "signed_attestation": signed_att.to_dict(),
-        "calibration_summary": A.calibration(attempts),
-        "retention_methods": A.build_retention_summary(bank, attempts, policy="spaced"),
-        "wormgraph_nodes": nodes,
-        "attempts": attempts,
-    }
-    return ovb, leaves, pub_key.hex()
+    ovb, _tree, pub_hex = A.build_ovb(bank, fp, nodes, attempts, leaves, seed=99)
+    return ovb, leaves, pub_hex
 
 
 class TestSpacedActiveRecall(unittest.TestCase):
@@ -634,7 +614,14 @@ def main():
         nd["timestamp"],
         nd["content"],
     )["node_id"]
-    t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
+    t["agent_identity"] = A.canonical_identity(
+        t["wormgraph_nodes"],
+        bundle_version=t["bundle_version"],
+        subject=t["subject"],
+        policy=t["policy"],
+        exercise_bank_fingerprint=t["exercise_bank_fingerprint"],
+        bank_items=t["bank_items"],
+    )
     r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check(
@@ -657,7 +644,14 @@ def main():
     print("\nviolacao 3: apagar uma tentativa ruim")
     t = copy.deepcopy(ovb)
     t["wormgraph_nodes"] = [nd for nd in t["wormgraph_nodes"] if nd["verdict"] == "Allow"]
-    t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
+    t["agent_identity"] = A.canonical_identity(
+        t["wormgraph_nodes"],
+        bundle_version=t["bundle_version"],
+        subject=t["subject"],
+        policy=t["policy"],
+        exercise_bank_fingerprint=t["exercise_bank_fingerprint"],
+        bank_items=t["bank_items"],
+    )
     r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check("  cadeia de pais quebra", not r["parent_chain_ok"])
@@ -666,7 +660,14 @@ def main():
     t = copy.deepcopy(ovb)
     n = t["wormgraph_nodes"]
     n[2], n[9] = n[9], n[2]
-    t["agent_identity"] = A.canonical_identity(n)
+    t["agent_identity"] = A.canonical_identity(
+        n,
+        bundle_version=t["bundle_version"],
+        subject=t["subject"],
+        policy=t["policy"],
+        exercise_bank_fingerprint=t["exercise_bank_fingerprint"],
+        bank_items=t["bank_items"],
+    )
     r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
 
@@ -781,7 +782,14 @@ def main():
     for x in t["wormgraph_nodes"]:
         new_tree.append(x["node_id"].encode("utf-8"))
     t["mmr_root"] = new_tree.root_hex()
-    t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
+    t["agent_identity"] = A.canonical_identity(
+        t["wormgraph_nodes"],
+        bundle_version=t["bundle_version"],
+        subject=t["subject"],
+        policy=t["policy"],
+        exercise_bank_fingerprint=t["exercise_bank_fingerprint"],
+        bank_items=t["bank_items"],
+    )
     t["trust_root_id"] = "rekor:dryrun:" + A.h(t["mmr_root"])
     t["calibration_summary"] = A.calibration(t["attempts"])
     t["signatures"] = [A.h(f"selfsig|{t['agent_identity']}")]
@@ -1156,6 +1164,101 @@ class TestAttestProgress(unittest.TestCase):
         self.assertFalse(rc2["ok"])
         self.assertFalse(rc2["retention_recomputed_ok"])
 
+    def test_verify_rejects_forged_header_and_attempt_metadata(self):
+        self.assertEqual(A.SUPPORTED_POLICIES, ("spaced",))
+        ovb, trusted_pub = self._build_signed_ovb()
+        baseline = A.verify(ovb, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertTrue(baseline["ok"], f"baseline deveria verificar: {baseline}")
+
+        # 1. Reatribuicao de ovb["subject"] sem re-assinatura
+        mut_subject = copy.deepcopy(ovb)
+        mut_subject["subject"] = "aluno:forjado:outro"
+        r_subject = A.verify(mut_subject, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_subject["ok"])
+        self.assertFalse(r_subject["identity_ok"])
+        self.assertFalse(r_subject["signature_ok"])
+
+        empty_subject = copy.deepcopy(ovb)
+        empty_subject["subject"] = "   "
+        r_empty_subject = A.verify(
+            empty_subject, trusted_keys=[trusted_pub], require_signature=True
+        )
+        self.assertFalse(r_empty_subject["ok"])
+
+        # 2. Forjamento de ovb["exercise_bank_fingerprint"] e ovb["bank_items"]
+        mut_fp = copy.deepcopy(ovb)
+        mut_fp["exercise_bank_fingerprint"] = "0" * 64
+        r_fp = A.verify(mut_fp, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_fp["ok"])
+        self.assertFalse(r_fp["identity_ok"])
+        self.assertFalse(r_fp["signature_ok"])
+
+        bad_fp = copy.deepcopy(ovb)
+        bad_fp["exercise_bank_fingerprint"] = "not-a-hex64"
+        r_bad_fp = A.verify(bad_fp, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_bad_fp["ok"])
+
+        mut_bank_items = copy.deepcopy(ovb)
+        mut_bank_items["bank_items"] = ovb["bank_items"] + 1
+        r_bank_items = A.verify(mut_bank_items, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_bank_items["ok"])
+        self.assertFalse(r_bank_items["identity_ok"])
+        self.assertFalse(r_bank_items["signature_ok"])
+
+        bad_bank_items = copy.deepcopy(ovb)
+        bad_bank_items["bank_items"] = 0
+        r_bad_bank_items = A.verify(
+            bad_bank_items, trusted_keys=[trusted_pub], require_signature=True
+        )
+        self.assertFalse(r_bad_bank_items["ok"])
+
+        bool_bank_items = copy.deepcopy(ovb)
+        bool_bank_items["bank_items"] = True
+        r_bool_bank_items = A.verify(
+            bool_bank_items, trusted_keys=[trusted_pub], require_signature=True
+        )
+        self.assertFalse(r_bool_bank_items["ok"])
+
+        # 3. Omissao de ovb["policy"] (bypass em _retention_matches)
+        mut_no_policy = copy.deepcopy(ovb)
+        del mut_no_policy["policy"]
+        r_no_policy = A.verify(mut_no_policy, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_no_policy["ok"])
+        self.assertFalse(r_no_policy["retention_recomputed_ok"])
+
+        # 4. Apagamento/troca de attempts[i]["erro_nomeado"] (incluindo "" com cue != None)
+        idx_err = next(
+            i
+            for i, a in enumerate(ovb["attempts"])
+            if a.get("erro_nomeado") and a.get("memorization_cue") is not None
+        )
+        mut_err_empty = copy.deepcopy(ovb)
+        mut_err_empty["attempts"][idx_err]["erro_nomeado"] = ""
+        r_err_empty = A.verify(mut_err_empty, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_err_empty["ok"])
+        self.assertFalse(r_err_empty["attempts_bijection_ok"])
+        self.assertFalse(r_err_empty["memorization_cue_bound_ok"])
+
+        mut_err_none = copy.deepcopy(ovb)
+        mut_err_none["attempts"][idx_err]["erro_nomeado"] = None
+        r_err_none = A.verify(mut_err_none, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_err_none["ok"])
+        self.assertFalse(r_err_none["attempts_bijection_ok"])
+        self.assertFalse(r_err_none["memorization_cue_bound_ok"])
+
+        mut_err_swap = copy.deepcopy(ovb)
+        mut_err_swap["attempts"][idx_err]["erro_nomeado"] = "erro_forjado_sem_reassinatura"
+        r_err_swap = A.verify(mut_err_swap, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_err_swap["ok"])
+        self.assertFalse(r_err_swap["attempts_bijection_ok"])
+
+        # 5. Forjamento de attempts[i]["feynman_gate_reason"]
+        mut_reason = copy.deepcopy(ovb)
+        mut_reason["attempts"][0]["feynman_gate_reason"] = "motivo_forjado"
+        r_reason = A.verify(mut_reason, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_reason["ok"])
+        self.assertFalse(r_reason["attempts_bijection_ok"])
+
     def test_curriculum_doc_reflects_spaced_scheduler(self):
         text = CURRICULUM_PATH.read_text(encoding="utf-8")
         self.assertNotIn("rng.choice(pool)", text)
@@ -1322,6 +1425,111 @@ class TestDomainCoverage(unittest.TestCase):
                 validate_epistemic_leadership_protocol(mutated),
                 f"validador deve falhar ao remover a cláusula '{clause_name}'",
             )
+
+    def test_ovb_blocks_verified_status_when_curiosity_hypotheses_unresolved(self):
+        exercises_path = os.path.join(HERE, "exercises", "exercises.json")
+        bank, fp = A.build_bank(exercises_path)
+
+        # 1. Sessão com hipóteses de curiosidade não resolvidas (seed=99, 80 tentativas -> passos 45 e 78).
+        nodes_open, attempts_open, leaves_open = A.run_session(
+            bank, fp, 80, seed=99, resolve_curiosity=False
+        )
+        ovb_open, _tree_open, pub_open = A.build_ovb(
+            bank, fp, nodes_open, attempts_open, leaves_open, seed=99
+        )
+
+        # Wiring de memorization_cue em todas as tentativas com erro_nomeado.
+        named_attempts = [a for a in ovb_open["attempts"] if a.get("erro_nomeado")]
+        self.assertGreater(len(named_attempts), 0)
+        for att in named_attempts:
+            self.assertIsInstance(att.get("memorization_cue"), dict)
+            self.assertIn("chunk_cue", att["memorization_cue"])
+            self.assertIn("invariant", att["memorization_cue"])
+            self.assertIn("minimal_counterexample", att["memorization_cue"])
+
+        # Wiring de curiosity_hypotheses e bloqueio fail-closed do status verified.
+        curiosity_open = ovb_open.get("curiosity_hypotheses")
+        self.assertIsInstance(curiosity_open, dict)
+        self.assertFalse(curiosity_open["can_close_review"])
+        self.assertEqual(curiosity_open["pending_count"], 2)
+        self.assertEqual(len(curiosity_open["pending"]), 2)
+        self.assertEqual(ovb_open["status"], A.STATUS_REVIEW_BLOCKED_OPEN_HYPOTHESES)
+        self.assertEqual(
+            ovb_open["signed_attestation"]["attestation"]["status"],
+            A.STATUS_REVIEW_BLOCKED_OPEN_HYPOTHESES,
+        )
+
+        report_open = A.verify(ovb_open, trusted_keys=[pub_open])
+        self.assertFalse(report_open["ok"])
+        self.assertTrue(report_open["memorization_cue_bound_ok"])
+        self.assertTrue(report_open["curiosity_hypotheses_ok"])
+        self.assertFalse(report_open["review_closure_ok"])
+
+        # 2. Fail-closed adversarial: tentar forjar status='verified' com hipóteses pendentes falha.
+        forged_status = copy.deepcopy(ovb_open)
+        forged_pub, forged_sec = A.generate_ed25519_keypair()
+        forged_att = A.sign_progress_attestation(
+            forged_status["wormgraph_nodes"],
+            forged_status["agent_identity"],
+            forged_status["mmr_root"],
+            forged_sec,
+            forged_pub,
+            status=A.STATUS_VERIFIED,
+        )
+        forged_status["status"] = A.STATUS_VERIFIED
+        forged_status["signed_attestation"] = forged_att.to_dict()
+        forged_status["signatures"] = [forged_att.signature.hex()]
+        report_forged = A.verify(forged_status, trusted_keys=[forged_pub.hex()])
+        self.assertFalse(report_forged["ok"])
+        self.assertFalse(report_forged["review_closure_ok"])
+
+        # Forjar curiosity_hypotheses.can_close_review=True sem fechar nos nós também falha.
+        forged_summary = copy.deepcopy(forged_status)
+        forged_summary["curiosity_hypotheses"]["can_close_review"] = True
+        forged_summary["curiosity_hypotheses"]["pending_count"] = 0
+        forged_summary["curiosity_hypotheses"]["pending"] = []
+        report_forged_summary = A.verify(forged_summary, trusted_keys=[forged_pub.hex()])
+        self.assertFalse(report_forged_summary["ok"])
+        self.assertFalse(report_forged_summary["curiosity_hypotheses_ok"])
+        self.assertFalse(report_forged_summary["review_closure_ok"])
+
+        # 3. Sessão em que StudentModel submete (falsifiable_question, minimal_experiment) fecha anomalias.
+        nodes_closed, attempts_closed, leaves_closed = A.run_session(
+            bank, fp, 80, seed=99, resolve_curiosity=True
+        )
+        ovb_closed, _tree_closed, pub_closed = A.build_ovb(
+            bank, fp, nodes_closed, attempts_closed, leaves_closed, seed=99
+        )
+        curiosity_closed = ovb_closed["curiosity_hypotheses"]
+        self.assertTrue(curiosity_closed["can_close_review"])
+        self.assertGreaterEqual(curiosity_closed["total_count"], 2)
+        self.assertEqual(curiosity_closed["pending_count"], 0)
+        self.assertEqual(curiosity_closed["resolved_count"], curiosity_closed["total_count"])
+        for hyp in curiosity_closed["hypotheses"]:
+            self.assertTrue(hyp["resolved"])
+            self.assertIn("?", hyp["falsifiable_question"])
+            self.assertGreaterEqual(len(hyp["minimal_experiment"].strip()), 10)
+        self.assertEqual(ovb_closed["status"], A.STATUS_VERIFIED)
+        self.assertEqual(
+            ovb_closed["signed_attestation"]["attestation"]["status"],
+            A.STATUS_VERIFIED,
+        )
+
+        report_closed = A.verify(ovb_closed, trusted_keys=[pub_closed])
+        self.assertTrue(report_closed["ok"], f"OVB resolvido deveria verificar: {report_closed}")
+        self.assertTrue(report_closed["memorization_cue_bound_ok"])
+        self.assertTrue(report_closed["curiosity_hypotheses_ok"])
+        self.assertTrue(report_closed["review_closure_ok"])
+
+        # 4. Adulterar memorization_cue em uma tentativa falha memorization_cue_bound_ok.
+        tampered_cue = copy.deepcopy(ovb_closed)
+        idx_cue = next(
+            i for i, a in enumerate(tampered_cue["attempts"]) if a["memorization_cue"] is not None
+        )
+        tampered_cue["attempts"][idx_cue]["memorization_cue"]["chunk_cue"] = "FORJADO"
+        report_tampered = A.verify(tampered_cue, trusted_keys=[pub_closed])
+        self.assertFalse(report_tampered["ok"])
+        self.assertFalse(report_tampered["memorization_cue_bound_ok"])
 
 
 if __name__ == "__main__":

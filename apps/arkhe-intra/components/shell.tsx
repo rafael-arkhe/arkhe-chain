@@ -15,6 +15,7 @@ import {
   Fingerprint,
   Cpu,
   Wrench,
+  Layers,
   LogOut,
   ChevronRight,
   Menu,
@@ -65,6 +66,7 @@ const sections: ReadonlyArray<NavSection> = [
     links: [
       ['/desenvolvimento', 'Desenvolvimento Arkhe', Wrench],
       ['/avaliacoes', 'Avaliações de capacidade', Fingerprint],
+      ['/usf', 'USF P7 Studio', Layers],
     ],
   },
 ];

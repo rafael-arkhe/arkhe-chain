@@ -15,6 +15,7 @@ import {
   filterAuditRows,
   formatAuditResource,
   getAuditActionLabel,
+  hasActiveAuditFilters,
   isDocumentResourceId,
   paginateRows,
   parseAuditQueryParams,
@@ -582,5 +583,80 @@ test('test_auditoria_copy_query_link_handles_clipboard_failure_and_cleans_timers
     pageSource,
     /\{linkCopyError\s*\?\s*<Notice error>\{linkCopyError\}<\/Notice>\s*:\s*null\}/,
     'app/auditoria/page.tsx deve exibir linkCopyError em Notice error amigável em pt-BR',
+  );
+});
+
+test('hasActiveAuditFilters evaluates active audit filters in O(1) including immediate search input', () => {
+  assert.equal(hasActiveAuditFilters(), false);
+  assert.equal(hasActiveAuditFilters(null), false);
+  assert.equal(hasActiveAuditFilters(undefined), false);
+  assert.equal(hasActiveAuditFilters({}), false);
+  assert.equal(
+    hasActiveAuditFilters({
+      q: '   ',
+      search: '\t\n ',
+      debouncedSearch: '',
+      actor: '',
+      action: '',
+      from: '',
+      to: '',
+      order: 'asc',
+      page: 5,
+    }),
+    false,
+  );
+
+  // Deve detectar busca imediata antes mesmo do debounce concluir
+  assert.equal(hasActiveAuditFilters({ search: 'BLAKE3', debouncedSearch: '' }), true);
+  assert.equal(hasActiveAuditFilters({ q: 'doc-123' }), true);
+  assert.equal(hasActiveAuditFilters({ debouncedSearch: 'evt-0001' }), true);
+  assert.equal(hasActiveAuditFilters({ actor: 'Mariana Costa' }), true);
+  assert.equal(hasActiveAuditFilters({ action: 'approve' }), true);
+  assert.equal(hasActiveAuditFilters({ from: '2026-12-01' }), true);
+  assert.equal(hasActiveAuditFilters({ to: '2026-12-20' }), true);
+});
+
+test('test_auditoria_search_clear_button_uses_local_ref_and_hasActiveAuditFilters', () => {
+  const pageSource = readFileSync(new URL('../app/auditoria/page.tsx', import.meta.url), 'utf8');
+
+  // 1. Deve importar e usar hasActiveAuditFilters em vez da expressão inline antiga
+  assert.match(
+    pageSource,
+    /import\s*\{[\s\S]*\bhasActiveAuditFilters\b[\s\S]*\}\s*from\s*['"]@\/lib\/audit-client['"]/,
+    'app/auditoria/page.tsx deve importar hasActiveAuditFilters de @/lib/audit-client',
+  );
+  assert.match(
+    pageSource,
+    /const\s+hasFilters\s*=\s*hasActiveAuditFilters\s*\(\s*\{[\s\S]*\bsearch:\s*searchInput\b[\s\S]*\bdebouncedSearch\b[\s\S]*\}\s*\)/,
+    'app/auditoria/page.tsx deve derivar hasFilters via hasActiveAuditFilters considerando searchInput e debouncedSearch',
+  );
+  assert.equal(
+    /const\s+hasFilters\s*=\s*Boolean\(\s*debouncedSearch\s*\|\|/.test(pageSource),
+    false,
+    'app/auditoria/page.tsx não deve manter expressão inline Boolean(debouncedSearch || ...)',
+  );
+
+  // 2. Deve manter container .auditoria-search com ref local e botão Limpar busca com restauração de foco
+  assert.match(
+    pageSource,
+    /const\s+searchInputRef\s*=\s*useRef<HTMLInputElement\s*\|\s*null>\(\s*null\s*\)/,
+    'app/auditoria/page.tsx deve declarar searchInputRef local para o campo de busca',
+  );
+
+  const searchContainerMatch = pageSource.match(
+    /<div className="auditoria-search">([\s\S]*?)<\/div>/,
+  );
+  assert.ok(searchContainerMatch, 'app/auditoria/page.tsx deve manter o container .auditoria-search');
+  const searchContainer = searchContainerMatch[1];
+
+  assert.match(
+    searchContainer,
+    /<input\b[\s\S]*?\bref=\{searchInputRef\}/,
+    'o <input> em .auditoria-search deve vincular ref={searchInputRef}',
+  );
+  assert.match(
+    searchContainer,
+    /<button\b[\s\S]*?type="button"[\s\S]*?aria-label="Limpar busca"[\s\S]*?searchInputRef\.current\?\.focus\(\)[\s\S]*?<\/button>/,
+    '.auditoria-search deve renderizar botão limpar com aria-label="Limpar busca" e restauração de foco via searchInputRef.current?.focus()',
   );
 });

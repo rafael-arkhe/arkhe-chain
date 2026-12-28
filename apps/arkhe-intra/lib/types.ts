@@ -18,6 +18,7 @@ export const ROUTE_ACCESS = {
   '/credenciais': { href: '/credenciais', ownerOnly: false },
   '/desenvolvimento': { href: '/desenvolvimento', ownerOnly: true },
   '/avaliacoes': { href: '/avaliacoes', ownerOnly: true },
+  '/usf': { href: '/usf', ownerOnly: true },
 } as const satisfies Record<string, RouteAccessPolicy>;
 
 export type AppRoutePath = keyof typeof ROUTE_ACCESS;
