@@ -39,6 +39,68 @@ ADR_ID_RE = re.compile(r"^(ADR-\d+)\b", re.IGNORECASE)
 MARKDOWN_HEADING_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*$")
 ANY_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+ADR_STRATEGIC_SCOPE_LINE_RE = re.compile(
+    r"^\s*(?:\*\*)?(?:strategic_scope|escopo[\s_-]+estrat[eé]gico)(?:\*\*)?\s*:\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+STRATEGIC_ADR_SCOPES: frozenset[str] = frozenset({"institutional"})
+GEOPOLITICAL_POWER_SECTION_LABEL = "Contexto Geopolítico, Histórico e de Sistemas de Poder"
+
+REQUIRED_GEOPOLITICAL_AXES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Exposição geopolítica e conflito de leis",
+        (
+            "geopolítica",
+            "geopolitica",
+            "conflito de leis",
+            "jurisdição",
+            "jurisdicao",
+            "sanções",
+            "sancoes",
+        ),
+    ),
+    (
+        "Filosofia política e sistemas de poder",
+        (
+            "filosofia política",
+            "filosofia politica",
+            "sistemas de poder",
+            "captura institucional",
+            "separação de poderes",
+            "separacao de poderes",
+            "poder de veto",
+        ),
+    ),
+    (
+        "Precedentes históricos",
+        (
+            "precedentes históricos",
+            "precedentes historicos",
+            "história militar",
+            "historia militar",
+            "história econômica",
+            "historia economica",
+            "macro-histórica",
+            "macro-historica",
+            "dependência de trajetória",
+            "dependencia de trajetoria",
+        ),
+    ),
+    (
+        "Dinâmica sociológica e antropológica",
+        (
+            "sociológica",
+            "sociologica",
+            "antropológica",
+            "antropologica",
+            "principal-agente",
+            "incentivos organizacionais",
+            "assimetria de poder",
+            "confiança institucional",
+            "confianca institucional",
+        ),
+    ),
+)
 
 REQUIRED_EPISTEMIC_CLAUSES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
@@ -128,12 +190,23 @@ class AdrEpistemicResult:
     missing_clauses: tuple[str, ...]
     empty_clauses: tuple[str, ...]
     companion_path: str | None = None
+    is_institutional: bool = False
+    missing_geopolitical_axes: tuple[str, ...] = ()
 
     @property
     def is_complete(self) -> bool:
         if self.companion_path is not None:
-            return not self.missing_clauses and not self.empty_clauses
-        return not self.is_stub and not self.missing_clauses and not self.empty_clauses
+            return (
+                not self.missing_clauses
+                and not self.empty_clauses
+                and not self.missing_geopolitical_axes
+            )
+        return (
+            not self.is_stub
+            and not self.missing_clauses
+            and not self.empty_clauses
+            and not self.missing_geopolitical_axes
+        )
 
 
 @dataclass(frozen=True)
@@ -194,6 +267,52 @@ def _has_substantive_content(body: str) -> bool:
     ]
     joined = " ".join(part for part in substantive_chars if part)
     return len(joined) >= 10
+
+
+def has_institutional_strategic_scope(text: str) -> bool:
+    """Retorna True se o ADR declarar strategic_scope: institutional fora de blocos de código."""
+    in_fence = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        scope_match = ADR_STRATEGIC_SCOPE_LINE_RE.match(raw_line)
+        if scope_match:
+            raw_scopes = re.split(r"[\s,;|]+", scope_match.group(1).strip().strip("*_`"))
+            if any(token.lower() in STRATEGIC_ADR_SCOPES for token in raw_scopes if token):
+                return True
+    return False
+
+
+def has_geopolitical_power_heading(heading: str) -> bool:
+    """Retorna True se o cabeçalho corresponder à seção de contexto geopolítico e poder."""
+    normalized = heading.strip().lower()
+    return (
+        "geopolítico" in normalized or "geopolitico" in normalized
+    ) and "sistemas de poder" in normalized
+
+
+def missing_geopolitical_axes(section_body: str) -> tuple[str, ...]:
+    """Retorna os eixos obrigatórios ausentes no corpo da seção geopolítica e de poder."""
+    normalized = HTML_COMMENT_RE.sub("", section_body).lower()
+    missing: list[str] = []
+    for axis_label, keywords in REQUIRED_GEOPOLITICAL_AXES:
+        if not any(keyword in normalized for keyword in keywords):
+            missing.append(axis_label)
+    return tuple(missing)
+
+
+def _extract_geopolitical_power_bodies(text: str) -> list[str]:
+    """Extrai o corpo completo da seção de contexto geopolítico (H2 preferencial, H3 fallback)."""
+    h2_sections = _parse_markdown_sections(text, max_level=2)
+    h2_bodies = [body for heading, body in h2_sections if has_geopolitical_power_heading(heading)]
+    if h2_bodies:
+        return h2_bodies
+    h3_sections = _parse_markdown_sections(text, max_level=3)
+    return [body for heading, body in h3_sections if has_geopolitical_power_heading(heading)]
 
 
 def _adr_id_from_rel_path(rel_path: str) -> str:
@@ -280,7 +399,7 @@ def evaluate_sealed_adr_companion(
 
 
 def evaluate_adr_epistemic(rel_path: str, text: str) -> AdrEpistemicResult:
-    """Avalia tamanho mínimo e presença/conteúdo das 5 cláusulas epistêmicas."""
+    """Avalia tamanho mínimo, cláusulas epistêmicas e contexto geopolítico institucional."""
     byte_size = len(text.encode("utf-8"))
     is_stub = byte_size < STUB_BYTE_THRESHOLD
     sections = _parse_markdown_sections(text)
@@ -297,17 +416,30 @@ def evaluate_adr_epistemic(rel_path: str, text: str) -> AdrEpistemicResult:
         elif not any(_has_substantive_content(body) for body in matched_bodies):
             empty_clauses.append(label)
 
+    is_institutional = has_institutional_strategic_scope(text)
+    missing_axes: tuple[str, ...] = ()
+    if is_institutional:
+        geo_bodies = _extract_geopolitical_power_bodies(text)
+        if not geo_bodies:
+            missing_clauses.append(GEOPOLITICAL_POWER_SECTION_LABEL)
+        elif not any(_has_substantive_content(body) for body in geo_bodies):
+            empty_clauses.append(GEOPOLITICAL_POWER_SECTION_LABEL)
+        else:
+            missing_axes = missing_geopolitical_axes("\n".join(geo_bodies))
+
     return AdrEpistemicResult(
         rel_path=rel_path,
         byte_size=byte_size,
         is_stub=is_stub,
         missing_clauses=tuple(missing_clauses),
         empty_clauses=tuple(empty_clauses),
+        is_institutional=is_institutional,
+        missing_geopolitical_axes=missing_axes,
     )
 
 
 def validate_adr_template(template_text: str, rel_path: str = ADR_TEMPLATE_REL_PATH) -> list[str]:
-    """Valida que o template de ADR declara todas as 5 cláusulas epistêmicas obrigatórias."""
+    """Valida que o template de ADR declara as 5 cláusulas e a seção geopolítica institucional."""
     errors: list[str] = []
     sections = _parse_markdown_sections(template_text)
     headings = [heading for heading, _ in sections]
@@ -316,6 +448,19 @@ def validate_adr_template(template_text: str, rel_path: str = ADR_TEMPLATE_REL_P
             errors.append(
                 f"adr_epistemic: template {rel_path} omite cláusula obrigatória '## {label}'"
             )
+    if has_institutional_strategic_scope(template_text):
+        geo_bodies = _extract_geopolitical_power_bodies(template_text)
+        if not geo_bodies:
+            errors.append(
+                f"adr_epistemic: template {rel_path} omite cláusula obrigatória "
+                f"'## {GEOPOLITICAL_POWER_SECTION_LABEL}'"
+            )
+        else:
+            for axis in missing_geopolitical_axes("\n".join(geo_bodies)):
+                errors.append(
+                    f"adr_epistemic: template {rel_path} omite eixo obrigatório '{axis}' em "
+                    f"'## {GEOPOLITICAL_POWER_SECTION_LABEL}'"
+                )
     return errors
 
 
@@ -436,6 +581,11 @@ def check_adr_epistemic(
             for clause in res.empty_clauses:
                 errors.append(
                     f"adr_epistemic: {rel_path} possui cláusula obrigatória vazia '## {clause}'"
+                )
+            for axis in res.missing_geopolitical_axes:
+                errors.append(
+                    f"adr_epistemic: {rel_path} omite eixo obrigatório '{axis}' em "
+                    f"'## {GEOPOLITICAL_POWER_SECTION_LABEL}'"
                 )
 
     report = AdrEpistemicReport(results=tuple(results), errors=tuple(errors))
@@ -569,8 +719,14 @@ def main(argv: list[str] | None = None) -> int:
                     "byte_size": item.byte_size,
                     "is_stub": item.is_stub,
                     "is_complete": item.is_complete,
+                    "is_institutional": item.is_institutional,
                     "missing_clauses": list(item.missing_clauses),
                     "empty_clauses": list(item.empty_clauses),
+                    **(
+                        {"missing_geopolitical_axes": list(item.missing_geopolitical_axes)}
+                        if item.missing_geopolitical_axes
+                        else {}
+                    ),
                     **({"companion_path": item.companion_path} if item.companion_path else {}),
                 }
                 for item in report.results

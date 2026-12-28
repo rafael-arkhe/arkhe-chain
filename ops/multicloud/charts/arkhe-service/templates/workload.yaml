@@ -5,6 +5,20 @@
 {{- if not (regexMatch "^sha256:[a-f0-9]{64}$" $digest) }}
 {{- fail "image.digest must be a sha256 digest" }}
 {{- end -}}
+{{- $lifecycle := .Values.lifecycle | default dict -}}
+{{- $termGrace := 35 -}}
+{{- if hasKey $lifecycle "terminationGracePeriodSeconds" }}{{- $termGrace = int $lifecycle.terminationGracePeriodSeconds -}}{{- end -}}
+{{- $preStopSleep := 5 -}}
+{{- if hasKey $lifecycle "preStopSleepSeconds" }}{{- $preStopSleep = int $lifecycle.preStopSleepSeconds -}}{{- end -}}
+{{- if or (lt $termGrace 15) (gt $termGrace 300) }}
+{{- fail (printf "lifecycle.terminationGracePeriodSeconds must be between 15 and 300 (got %d)" $termGrace) }}
+{{- end -}}
+{{- if or (lt $preStopSleep 1) (gt $preStopSleep 60) }}
+{{- fail (printf "lifecycle.preStopSleepSeconds must be between 1 and 60 (got %d)" $preStopSleep) }}
+{{- end -}}
+{{- if ge $preStopSleep $termGrace }}
+{{- fail (printf "lifecycle.preStopSleepSeconds (%d) must be strictly less than lifecycle.terminationGracePeriodSeconds (%d)" $preStopSleep $termGrace) }}
+{{- end -}}
 template:
   metadata:
     labels:
@@ -14,11 +28,7 @@ template:
       {{- end }}
   spec:
     serviceAccountName: {{ $name }}
-    {{- $gracePeriod := int (required "terminationGracePeriodSeconds is required and must be >= 15" .Values.terminationGracePeriodSeconds) -}}
-    {{- if lt $gracePeriod 15 }}
-    {{- fail (printf "terminationGracePeriodSeconds must be >= 15 (got %d)" $gracePeriod) }}
-    {{- end }}
-    terminationGracePeriodSeconds: {{ $gracePeriod }}
+    terminationGracePeriodSeconds: {{ $termGrace }}
     {{- if and .Values.gpu .Values.gpu.enabled }}
     {{- if lt (int .Values.gpu.count) 1 }}
     {{- fail "gpu.count must be >= 1 when gpu.enabled=true" }}
@@ -96,13 +106,6 @@ template:
           httpGet: { path: {{ .Values.livenessPath | default .Values.healthPath | quote }}, port: http }
           initialDelaySeconds: 15
           periodSeconds: 15
-        {{- end }}
-        {{- $preStopSleep := int (required "preStopSleepSeconds is required and must be >= 1" .Values.preStopSleepSeconds) -}}
-        {{- if lt $preStopSleep 1 }}
-        {{- fail (printf "preStopSleepSeconds must be >= 1 (got %d)" $preStopSleep) }}
-        {{- end }}
-        {{- if ge $preStopSleep $gracePeriod }}
-        {{- fail (printf "preStopSleepSeconds (%d) must be strictly less than terminationGracePeriodSeconds (%d)" $preStopSleep $gracePeriod) }}
         {{- end }}
         lifecycle:
           preStop:
@@ -220,6 +223,10 @@ template:
           initialDelaySeconds: 10
           periodSeconds: 15
           timeoutSeconds: 2
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: {{ $preStopSleep }}
         resources:
           {{- toYaml .Values.pgbouncer.resources | nindent 10 }}
         securityContext:

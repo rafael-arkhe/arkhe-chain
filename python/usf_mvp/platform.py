@@ -26,6 +26,11 @@ from typing import Any
 from usf_mvp.contracts import (
     ALLOWED_LIFECYCLE_TRANSITIONS,
     CANONICAL_LABS,
+    ORIGINAL_RC4_SOURCE_127ED848_STATUS,
+    USF_FREEZE_GATE_STATUS,
+    USF_NO_SECURITY_AUTHORITY_LABEL,
+    USF_P7_BRIDGE_SCHEMA_VERSION,
+    USF_POLICY_ENGINE_ID,
     ArtifactContract,
     AuthorizationDecision,
     ComponentDeclaration,
@@ -646,6 +651,45 @@ class UiGateway:
             {"lab_id": e.lab_id, "name": e.name, "class": e.lab_class}
             for e in CANONICAL_LABS.values()
         ]
+
+    def export_p7_snapshot(self) -> dict[str, Any]:
+        """Exporta snapshot determinístico somente-leitura para a superfície USF P7.
+
+        Preserva estritamente `Sem autoridade de segurança`, `USF-FND-003`,
+        `Freeze Gate: NOT_AUTHORIZED` e `ORIGINAL_RC4_SOURCE_127ED848 = NOT_RECOVERED`.
+        """
+        components = [
+            {
+                "project_id": record.project_id,
+                "component_id": record.declaration.component_id,
+                "lab_id": record.declaration.lab_id,
+                "version": record.declaration.version,
+                "lifecycle_state": record.lifecycle_state.value,
+                "declaration_digest": record.declaration.digest(),
+                "current_artifact_digest": record.current_artifact_digest,
+                "verified_capabilities": list(record.verified_capabilities),
+            }
+            for (_, _), record in sorted(self._platform._components.items())
+        ]
+        payload = {
+            "schema_version": USF_P7_BRIDGE_SCHEMA_VERSION,
+            "ui_authority": USF_NO_SECURITY_AUTHORITY_LABEL,
+            "authority_engine": USF_POLICY_ENGINE_ID,
+            "freeze_gate": USF_FREEZE_GATE_STATUS,
+            "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848_STATUS,
+            "canonical_labs_count": len(CANONICAL_LABS),
+            "canonical_labs": self.list_laboratories(),
+            "workspaces_count": len(self._platform._workspaces),
+            "projects_count": len(self._platform._projects),
+            "components_count": len(components),
+            "components": components,
+            "connections_count": len(self._platform._connections),
+            "event_ledger": {
+                "total_events": len(self._platform.event_ledger.list_events()),
+                "chain_valid": self._platform.event_ledger.verify_chain(),
+            },
+        }
+        return {**payload, "snapshot_digest": canonical_digest(payload)}
 
     def request_promotion(
         self,

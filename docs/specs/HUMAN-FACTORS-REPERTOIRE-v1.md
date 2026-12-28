@@ -10,6 +10,7 @@
 | Autoridade normativa | `false` (`AACA` detém autoridade normativa) |
 | Congelamento | `false` (`NOT_FROZEN`) |
 | Cobertura canônica | `9/9 (100%)` (`HF-01..HF-09`) |
+| Anexo operacional complementar | `7/7 (100%)` (`EAH-01..EAH-07`, Seção 5 — complementar a `HF-01..HF-09`) |
 | Fronteira anti-antropomórfica | `HCADG-I08..HCADG-I14` (Grupo II — Separação de construtos) |
 | Referência operacional HITL | [`docs/E01-OPERATOR-INTAKE.md`](../E01-OPERATOR-INTAKE.md) |
 | Contrato associado | [`docs/specs/AACA-HCADG-LOOP-CONTRACT-v1.0-draft.md`](./AACA-HCADG-LOOP-CONTRACT-v1.0-draft.md) |
@@ -25,9 +26,10 @@ Este repertório estabelece a base científica primária e versionada dos nove t
 ### 1.1 Escopo Estrito (Anti-duplicação)
 
 - Este documento consolida **exclusivamente** os construtos científicos basais dos nove tópicos (`HF-01..HF-09`), suas fontes primárias revisadas por pares, limitações metodológicas, implicações diretas para operadores humanos e fronteiras anti-antropomórficas.
+- A **Seção 5 (Anexo Operacional Complementar `EAH-01..EAH-07`)** é explicitamente delimitada como **anexo operacional complementar** ao núcleo científico `HF-01..HF-09`: traduz evidências de estudo, aprendizagem e formação de hábitos em protocolos práticos auditáveis para operadores humanos em supervisão HITL, sem misturar esses protocolos ao catálogo basal `HF-01..HF-09`, sem conferir autoridade normativa (`authority: false`) e sob integral sujeição à fronteira anti-antropomórfica (`HCADG-I08..HCADG-I14`).
 - Ficam **explicitamente fora de escopo** (para evitar duplicação e dispersão normativa):
   - macroestruturas sociais, geopolíticas ou institucionais;
-  - manuais de técnicas de estudo, produtividade ou liderança gerencial;
+  - manuais genéricos de produtividade pessoal ou liderança gerencial desconectados de supervisão HITL;
   - catálogos isolados de vieses cognitivos desconectados da arquitetura de supervisão HITL.
 
 ### 1.2 Vínculo Operacional com `docs/E01-OPERATOR-INTAKE.md`
@@ -385,3 +387,263 @@ O bloco JSON abaixo é a fonte estruturada consumida automaticamente por `script
 }
 ```
 <!-- HUMAN-FACTORS-REGISTRY:END -->
+
+---
+
+## 5. Anexo Operacional Complementar (`EAH-01..EAH-07`): Protocolos Práticos de Estudo, Aprendizagem e Hábitos para Supervisão HITL
+
+> **Delimitação explícita de escopo:** Este anexo operacional (`EAH-01..EAH-07`) é estritamente **complementar** ao repertório científico basal `HF-01..HF-09` (Seções 3 e 4). Ele não altera `topic_count = 9` em `HF-01..HF-09`, não detém autoridade normativa (`authority: false`, `frozen: false`) e aplica exclusivamente a operadores humanos em rotinas de leitura técnica, revisão de evidências (`docs/E01-OPERATOR-INTAKE.md`) e operação do cockpit epistêmico (`VERIFICADO`, `HOLD`, `INDETERMINATE`, `NAO_DEMONSTRADO`), respeitando integralmente a fronteira anti-antropomórfica `HCADG-I08..HCADG-I14`.
+
+### 5.1 Catálogo dos 7 Protocolos Práticos (`EAH-01..EAH-07`)
+
+### EAH-01 — Recuperação ativa (*Retrieval Practice*)
+
+- **Protocolo operacional:** Substituir releitura passiva de tutoriais, runbooks e checklists por evocação ativa estruturada (responder sem consulta quais pré-condições, invariantes e critérios de bloqueio `HOLD` se aplicam antes de conferir o documento-fonte).
+- **Fontes científicas primárias:**
+  - Roediger, H. L., & Karpicke, J. D. (2006). Test-enhanced learning: Taking memory tests improves long-term retention. *Psychological Science*, 17(3), 249–255.
+  - Dunlosky, J., Rawson, K. A., Marsh, E. J., Nathan, M. J., & Willingham, D. T. (2013). Improving students' learning with effective learning techniques: Promising directions from cognitive and educational psychology. *Psychological Science in the Public Interest*, 14(1), 4–58.
+- **Limitações explícitas:**
+  - Requer feedback corretivo imediato após a tentativa de evocação para evitar consolidação de erros factuais.
+  - Em tarefas de altíssima complexidade inicial, exige exemplos trabalhados prévios antes da evocação livre.
+- **Complementaridade com `HF-01..HF-09`:** `HF-01`, `HF-05`, `HF-09`.
+- **Aplicação HITL:** Antes de registrar `APPROVE` em `ONB02` (`docs/E01-OPERATOR-INTAKE.md`), o operador sintetiza ativamente os critérios críticos do tutorial lido e os verifica contra o checklist congelado, reduzindo complacência em automação.
+- **Fronteira anti-antropomórfica (`HCADG-I08`, `HCADG-I09`, `HCADG-I11`):** Recuperação ativa descreve consolidação mnemônica biológica em operadores humanos; buscas vetoriais, índices de recuperação (RAG) ou consultas em memória de máquina são mecanismos computacionais distintos e sem equivalência mecanística.
+
+### EAH-02 — Repetição espaçada (*Spaced Practice*)
+
+- **Protocolo operacional:** Distribuir sessões de estudo, revisão de incidentes e recertificação de runbooks em intervalos crescentes (ex.: 1 dia, 7 dias, 21 dias) em vez de treinamento massivo concentrado em bloco único.
+- **Fontes científicas primárias:**
+  - Ebbinghaus, H. (1885). *Über das Gedächtnis: Untersuchungen zur experimentellen Psychologie*. Duncker & Humblot.
+  - Cepeda, N. J., Pashler, H., Vul, E., Wixted, J. T., & Rohrer, D. (2006). Distributed practice in verbal recall tasks: A review and quantitative synthesis. *Psychological Bulletin*, 132(3), 354–380.
+  - Kang, S. H. K. (2016). Spaced repetition promotes efficient and effective learning: Policy implications for instruction. *Policy Insights from the Behavioral and Brain Sciences*, 3(1), 12–19.
+- **Limitações explícitas:**
+  - Intervalos ótimos dependem do horizonte de retenção desejado e da dificuldade do material técnico.
+  - Sem aderência organizacional ao calendário de revisão, o protocolo degrada rapidamente para revisão de véspera.
+- **Complementaridade com `HF-01..HF-09`:** `HF-04`, `HF-05`.
+- **Aplicação HITL:** Agendar recertificações periódicas espaçadas para procedimentos de `ONB02`/`ONB03` (`docs/E01-OPERATOR-INTAKE.md`) e protocolos de resposta fail-closed (`HOLD`), preservando proficiência humana em cenários raros.
+- **Fronteira anti-antropomórfica (`HCADG-I09`, `HCADG-I10`, `HCADG-I13`):** O efeito de espaçamento depende de consolidação sináptica e sono em cérebros biológicos; agendas de *replay* episódico ou épocas de treinamento em modelos artificiais constituem apenas analogia funcional em substrato computacional distinto.
+
+### EAH-03 — Prática intercalada e variação contextual (*Interleaving*)
+
+- **Protocolo operacional:** Alternar deliberadamente tipos de cenários de auditoria (evidência completa `VERIFICADO`, bloqueio `HOLD`, ambiguidade `INDETERMINATE` e lacuna `NAO_DEMONSTRADO`) dentro da mesma sessão de calibração humana, evitando blocos homogêneos repetitivos.
+- **Fontes científicas primárias:**
+  - Rohrer, D., & Taylor, K. (2007). The shuffling of mathematics problems improves learning. *Instructional Science*, 35(6), 481–498.
+  - Kornell, N., & Bjork, R. A. (2008). Learning concepts and categories: Is spacing the "enemy of induction"? *Psychological Science*, 19(6), 585–592.
+- **Limitações explícitas:**
+  - Aumenta a dificuldade percebida durante o treino (*desirable difficulty*), podendo reduzir a confiança subjetiva imediata do operador mesmo quando melhora a discriminação real.
+  - Exige que os conceitos básicos de cada categoria já tenham sido introduzidos antes da intercalação intensa.
+- **Complementaridade com `HF-01..HF-09`:** `HF-01`, `HF-05`.
+- **Aplicação HITL:** Em exercícios de treinamento e auditoria de revisão (`docs/E01-OPERATOR-INTAKE.md`), misturar registros válidos, campos `null` pendentes e divergências de hash para treinar discriminação ativa contra fadiga de alerta.
+- **Fronteira anti-antropomórfica (`HCADG-I08`, `HCADG-I10`, `HCADG-I13`):** Intercalação humana atua sobre atenção e discriminação perceptivo-conceitual biológica; embaralhamento de lotes (*minibatch shuffling*) em aprendizado de máquina é analogia funcional explícita sem equivalência biológica.
+
+### EAH-04 — Gestão de carga cognitiva e decomposição em blocos (*Chunking* e foco sustentado)
+
+- **Protocolo operacional:** Segmentar tarefas de revisão complexas em etapas discretas e sequenciais com carga extrínseca mínima, delimitando blocos de foco sustentado seguidos de pausas planejadas para conter fadiga decisória.
+- **Fontes científicas primárias:**
+  - Miller, G. A. (1956). The magical number seven, plus or minus two: Some limits on our capacity for processing information. *Psychological Review*, 63(2), 81–97.
+  - Sweller, J. (1988). Cognitive load during problem solving: Effects on learning. *Cognitive Science*, 12(2), 257–285.
+  - Cowan, N. (2001). The magical number 4 in short-term memory: A reconsideration of mental storage capacity. *Behavioral and Brain Sciences*, 24(1), 87–114.
+- **Limitações explícitas:**
+  - A capacidade efetiva de *chunking* varia amplamente conforme a experiência prévia do operador no domínio.
+  - Decomposição excessiva pode fragmentar a visão sistêmica se não houver síntese final verificável.
+- **Complementaridade com `HF-01..HF-09`:** `HF-01`, `HF-04`, `HF-07`.
+- **Aplicação HITL:** Preservar a separação estrita entre leitura de material (`ONB02`), seleção de ambiente (`ONB03`) e preparação/isolamento (`ONB04`) em `docs/E01-OPERATOR-INTAKE.md`, impedindo revisões exaustivas em lote sem pausa.
+- **Fronteira anti-antropomórfica (`HCADG-I08`, `HCADG-I11`, `HCADG-I13`):** Limites de memória de trabalho e fadiga metabólica são restrições fisiológicas humanas; janelas de contexto, limites de tokens ou latência de inferência são restrições de arquitetura computacional distintas.
+
+### EAH-05 — Formação e ancoragem de hábitos (*Implementation Intentions*)
+
+- **Protocolo operacional:** Formalizar intenções de implementação no formato operacional "se [gatilho verificável], então [ação fail-closed]" ancoradas a pontos fixos do fluxo de trabalho, reduzindo dependência de força de vontade sob estresse.
+- **Fontes científicas primárias:**
+  - Gollwitzer, P. M. (1999). Implementation intentions: Strong effects of simple plans. *American Psychologist*, 54(7), 493–503.
+  - Lally, P., van Jaarsveld, C. H. M., Potts, H. W. W., & Wardle, J. (2010). How are habits formed: Modelling habit formation in the real world. *European Journal of Social Psychology*, 40(6), 998–1009.
+  - Wood, W., & Rünger, D. (2016). Psychology of habit. *Annual Review of Psychology*, 67, 289–314.
+- **Limitações explícitas:**
+  - O tempo de consolidação de hábitos varia substancialmente entre indivíduos e contextos, e gatilhos ambíguos falham sob alta pressão operacional.
+  - Hábitos excessivamente automáticos podem mascarar exceções novas se não forem pareados com revisão periódica.
+- **Complementaridade com `HF-01..HF-09`:** `HF-02`, `HF-05`, `HF-07`.
+- **Aplicação HITL:** Instituir regras operacionais fixas para revisores (ex.: "se qualquer campo de evidência estiver `null` ou `independent_review` for `false`, então manter `HOLD` e registrar pendência em `docs/E01-OPERATOR-INTAKE.md`").
+- **Fronteira anti-antropomórfica (`HCADG-I08`, `HCADG-I09`, `HCADG-I14`):** Hábitos humanos decorrem de aprendizagem associativa e automatização neural biológica com confiança contextual variável; políticas determinísticas e guardrails em software são regras formais explícitas, sem automatização biológica.
+
+### EAH-06 — Prática deliberada com feedback corretivo independente
+
+- **Protocolo operacional:** Estruturar ciclos curtos de prática focados nas fronteiras de erro do operador, sempre pareados com critérios explícitos de acerto e feedback corretivo oriundo de oráculo ou revisor independente.
+- **Fontes científicas primárias:**
+  - Ericsson, K. A., Krampe, R. T., & Tesch-Römer, C. (1993). The role of deliberate practice in the acquisition of expert performance. *Psychological Review*, 100(3), 363–406.
+  - Kluger, A. N., & DeNisi, A. (1996). The effects of feedback interventions on performance: A historical review, a meta-analysis, and a preliminary feedback intervention theory. *Psychological Bulletin*, 119(2), 254–284.
+- **Limitações explícitas:**
+  - Feedback centrado na pessoa em vez da tarefa degrada desempenho; o retorno deve focar exclusivamente em critérios objetivos do artefato.
+  - Prática deliberada exige esforço cognitivo elevado e não é sustentável em jornadas contínuas prolongadas.
+- **Complementaridade com `HF-01..HF-09`:** `HF-01`, `HF-08`, `HF-09`.
+- **Aplicação HITL:** Calibrar decisões humanas comparando revisões de `docs/E01-OPERATOR-INTAKE.md` com revisões independentes (`independent_review`) e evidências verificáveis, combatendo ilusão de competência e pensamento de grupo.
+- **Fronteira anti-antropomórfica (`HCADG-I08`, `HCADG-I11`, `HCADG-I12`):** Prática deliberada pressupõe esforço intencional e monitoramento metacognitivo humano; atualização de pesos por gradiente ou aprendizado por reforço em sistemas computacionais é otimização matemática sem intencionalidade nem experiência subjetiva.
+
+### EAH-07 — Calibração metacognitiva e registro de decisão (*Pre-mortem*)
+
+- **Protocolo operacional:** Registrar por escrito hipóteses, grau explícito de incerteza, condições de falha antecipadas (*pre-mortem*) e critérios de reversão antes da decisão, auditando posteriormente o desvio entre previsão e resultado observado.
+- **Fontes científicas primárias:**
+  - Flavell, J. H. (1979). Metacognition and cognitive monitoring: A new area of cognitive-developmental inquiry. *American Psychologist*, 34(10), 906–911.
+  - Klein, G. (2007). Performing a project premortem. *Harvard Business Review*, 85(9), 18–19.
+  - Fleming, S. M., & Lau, H. C. (2014). How to measure metacognition. *Frontiers in Human Neuroscience*, 8, 443.
+- **Limitações explícitas:**
+  - Sem registro prévio imutável, a revisão posterior sofre viés retrospectivo (*hindsight bias*) e racionalização pós-hoc.
+  - O protocolo aumenta o custo inicial de documentação e deve ser calibrado ao risco operacional da decisão.
+- **Complementaridade com `HF-01..HF-09`:** `HF-06`, `HF-07`, `HF-08`, `HF-09`.
+- **Aplicação HITL:** Exigir registro explícito de limitações e estados `INDETERMINATE` / `NAO_DEMONSTRADO` (`epistemic-tau.ts`) em `docs/E01-OPERATOR-INTAKE.md`, preservando distanciamento crítico frente a saídas fluentes de agentes e prevenindo vínculo parassocial ou excesso de confiança.
+- **Fronteira anti-antropomórfica (`HCADG-I08`, `HCADG-I11`, `HCADG-I12`, `HCADG-I14`):** Calibração metacognitiva e *pre-mortem* descrevem disciplina decisória humana com limitações e nível de confiança declarados; métricas algorítmicas (ECE, Brier, abstenção) representam apenas estatísticas verificáveis de saída e nunca autoconsciência subjetiva em software.
+
+### 5.2 Registro Estruturado do Anexo Operacional (`EAH-01..EAH-07`)
+
+O bloco JSON abaixo é a fonte estruturada complementar consumida automaticamente por `scripts/tests/test_hcadg_contract.py::test_human_factors_repertoire_eah_operational_annex`.
+
+<!-- EAH-OPERATIONAL-ANNEX-REGISTRY:START -->
+```json
+{
+  "schema": "arkhe-human-factors-eah-annex/v1",
+  "version": "1.0",
+  "authority": false,
+  "frozen": false,
+  "complementary_to": "HF-01..HF-09",
+  "protocol_count": 7,
+  "anti_anthropomorphism_invariants": [
+    "HCADG-I08",
+    "HCADG-I09",
+    "HCADG-I10",
+    "HCADG-I11",
+    "HCADG-I12",
+    "HCADG-I13",
+    "HCADG-I14"
+  ],
+  "references": [
+    "docs/E01-OPERATOR-INTAKE.md",
+    "docs/specs/AACA-HCADG-LOOP-CONTRACT-v1.0-draft.md",
+    "config/hcadg-invariant-registry.json",
+    "arkhe-ui/src/cockpit/epistemic-tau.ts"
+  ],
+  "protocols": [
+    {
+      "id": "EAH-01",
+      "protocol": "Recuperação ativa",
+      "operational_protocol": "Substituir releitura passiva de tutoriais, runbooks e checklists por evocação ativa estruturada de pré-condições, invariantes e critérios de bloqueio HOLD antes de conferir o documento-fonte.",
+      "primary_sources": [
+        "Roediger, H. L., & Karpicke, J. D. (2006). Test-enhanced learning: Taking memory tests improves long-term retention. Psychological Science, 17(3), 249-255.",
+        "Dunlosky, J., Rawson, K. A., Marsh, E. J., Nathan, M. J., & Willingham, D. T. (2013). Improving students' learning with effective learning techniques. Psychological Science in the Public Interest, 14(1), 4-58."
+      ],
+      "limitations": [
+        "Requer feedback corretivo imediato após a tentativa de evocação para evitar consolidação de erros factuais.",
+        "Em tarefas de alta complexidade inicial, exige exemplos trabalhados prévios antes da evocação livre."
+      ],
+      "complementary_hf_ids": ["HF-01", "HF-05", "HF-09"],
+      "hitl_application": "Antes de registrar APPROVE em ONB02 (docs/E01-OPERATOR-INTAKE.md), o operador sintetiza ativamente critérios críticos do tutorial e os confere contra o checklist congelado, contendo complacência em automação.",
+      "non_anthropomorphism_boundary": "Recuperação ativa descreve consolidação mnemônica biológica em operadores humanos; buscas vetoriais, índices RAG ou consultas em memória de máquina são mecanismos computacionais distintos e sem equivalência mecanística (HCADG-I08, HCADG-I09, HCADG-I11).",
+      "hcadg_invariants": ["HCADG-I08", "HCADG-I09", "HCADG-I11"]
+    },
+    {
+      "id": "EAH-02",
+      "protocol": "Repetição espaçada",
+      "operational_protocol": "Distribuir sessões de estudo, revisão de incidentes e recertificação de runbooks em intervalos crescentes em vez de treinamento massivo concentrado em bloco único.",
+      "primary_sources": [
+        "Ebbinghaus, H. (1885). Über das Gedächtnis: Untersuchungen zur experimentellen Psychologie. Duncker & Humblot.",
+        "Cepeda, N. J., Pashler, H., Vul, E., Wixted, J. T., & Rohrer, D. (2006). Distributed practice in verbal recall tasks: A review and quantitative synthesis. Psychological Bulletin, 132(3), 354-380.",
+        "Kang, S. H. K. (2016). Spaced repetition promotes efficient and effective learning. Policy Insights from the Behavioral and Brain Sciences, 3(1), 12-19."
+      ],
+      "limitations": [
+        "Intervalos ótimos dependem do horizonte de retenção desejado e da dificuldade do material técnico.",
+        "Sem disciplina organizacional de calendário, o protocolo degrada para revisão concentrada de véspera."
+      ],
+      "complementary_hf_ids": ["HF-04", "HF-05"],
+      "hitl_application": "Agendar recertificações periódicas espaçadas para procedimentos de ONB02/ONB03 (docs/E01-OPERATOR-INTAKE.md) e protocolos de resposta fail-closed (HOLD).",
+      "non_anthropomorphism_boundary": "O efeito de espaçamento depende de consolidação sináptica e sono em cérebros biológicos; agendas de replay episódico ou épocas de treinamento em modelos artificiais são apenas analogia funcional em substrato distinto (HCADG-I09, HCADG-I10, HCADG-I13).",
+      "hcadg_invariants": ["HCADG-I09", "HCADG-I10", "HCADG-I13"]
+    },
+    {
+      "id": "EAH-03",
+      "protocol": "Prática intercalada e variação contextual",
+      "operational_protocol": "Alternar deliberadamente cenários de auditoria (VERIFICADO, HOLD, INDETERMINATE e NAO_DEMONSTRADO) na mesma sessão de calibração humana, evitando blocos homogêneos repetitivos.",
+      "primary_sources": [
+        "Rohrer, D., & Taylor, K. (2007). The shuffling of mathematics problems improves learning. Instructional Science, 35(6), 481-498.",
+        "Kornell, N., & Bjork, R. A. (2008). Learning concepts and categories: Is spacing the enemy of induction? Psychological Science, 19(6), 585-592."
+      ],
+      "limitations": [
+        "Aumenta a dificuldade percebida durante o treino, podendo reduzir confiança subjetiva imediata mesmo melhorando discriminação real.",
+        "Pressupõe familiaridade prévia com as definições básicas de cada categoria antes da intercalação intensa."
+      ],
+      "complementary_hf_ids": ["HF-01", "HF-05"],
+      "hitl_application": "Misturar registros válidos, campos null pendentes e divergências de hash em treinamentos de revisão (docs/E01-OPERATOR-INTAKE.md) para treinar discriminação ativa contra fadiga de alerta.",
+      "non_anthropomorphism_boundary": "Intercalação humana atua sobre atenção e discriminação perceptivo-conceitual biológica; embaralhamento de lotes (minibatch shuffling) em aprendizado de máquina é analogia funcional explícita sem equivalência biológica (HCADG-I08, HCADG-I10, HCADG-I13).",
+      "hcadg_invariants": ["HCADG-I08", "HCADG-I10", "HCADG-I13"]
+    },
+    {
+      "id": "EAH-04",
+      "protocol": "Gestão de carga cognitiva e decomposição em blocos",
+      "operational_protocol": "Segmentar tarefas de revisão complexas em etapas discretas com carga extrínseca mínima, delimitando blocos de foco sustentado seguidos de pausas planejadas para conter fadiga decisória.",
+      "primary_sources": [
+        "Miller, G. A. (1956). The magical number seven, plus or minus two: Some limits on our capacity for processing information. Psychological Review, 63(2), 81-97.",
+        "Sweller, J. (1988). Cognitive load during problem solving: Effects on learning. Cognitive Science, 12(2), 257-285.",
+        "Cowan, N. (2001). The magical number 4 in short-term memory. Behavioral and Brain Sciences, 24(1), 87-114."
+      ],
+      "limitations": [
+        "A capacidade efetiva de agrupamento (chunking) varia conforme experiência prévia do operador no domínio.",
+        "Decomposição excessiva pode fragmentar a visão sistêmica se não houver síntese final verificável."
+      ],
+      "complementary_hf_ids": ["HF-01", "HF-04", "HF-07"],
+      "hitl_application": "Preservar separação estrita entre leitura de material (ONB02), seleção de ambiente (ONB03) e preparação (ONB04) em docs/E01-OPERATOR-INTAKE.md, evitando revisões exaustivas em lote.",
+      "non_anthropomorphism_boundary": "Limites de memória de trabalho e fadiga metabólica são restrições fisiológicas humanas; janelas de contexto, limites de tokens ou latência de inferência são restrições de arquitetura computacional distintas (HCADG-I08, HCADG-I11, HCADG-I13).",
+      "hcadg_invariants": ["HCADG-I08", "HCADG-I11", "HCADG-I13"]
+    },
+    {
+      "id": "EAH-05",
+      "protocol": "Formação e ancoragem de hábitos",
+      "operational_protocol": "Formalizar intenções de implementação no formato operacional se [gatilho verificável], então [ação fail-closed] ancoradas a pontos fixos do fluxo de trabalho, reduzindo decisões ad-hoc sob estresse.",
+      "primary_sources": [
+        "Gollwitzer, P. M. (1999). Implementation intentions: Strong effects of simple plans. American Psychologist, 54(7), 493-503.",
+        "Lally, P., van Jaarsveld, C. H. M., Potts, H. W. W., & Wardle, J. (2010). How are habits formed: Modelling habit formation in the real world. European Journal of Social Psychology, 40(6), 998-1009.",
+        "Wood, W., & Rünger, D. (2016). Psychology of habit. Annual Review of Psychology, 67, 289-314."
+      ],
+      "limitations": [
+        "O tempo de consolidação de hábitos varia substancialmente entre indivíduos e contextos, e gatilhos ambíguos falham sob pressão.",
+        "Hábitos excessivamente automáticos podem mascarar exceções novas sem revisão periódica."
+      ],
+      "complementary_hf_ids": ["HF-02", "HF-05", "HF-07"],
+      "hitl_application": "Instituir regras operacionais fixas para revisores (se campo de evidência for null ou independent_review for false, então manter HOLD e registrar pendência em docs/E01-OPERATOR-INTAKE.md).",
+      "non_anthropomorphism_boundary": "Hábitos humanos decorrem de aprendizagem associativa e automatização neural biológica com confiança contextual limitada; políticas determinísticas e guardrails em software são regras formais explícitas sem automatização biológica (HCADG-I08, HCADG-I09, HCADG-I14).",
+      "hcadg_invariants": ["HCADG-I08", "HCADG-I09", "HCADG-I14"]
+    },
+    {
+      "id": "EAH-06",
+      "protocol": "Prática deliberada com feedback corretivo independente",
+      "operational_protocol": "Estruturar ciclos curtos de prática focados nas fronteiras de erro do operador, sempre pareados com critérios objetivos de acerto e feedback corretivo oriundo de oráculo ou revisor independente.",
+      "primary_sources": [
+        "Ericsson, K. A., Krampe, R. T., & Tesch-Römer, C. (1993). The role of deliberate practice in the acquisition of expert performance. Psychological Review, 100(3), 363-406.",
+        "Kluger, A. N., & DeNisi, A. (1996). The effects of feedback interventions on performance: A historical review, a meta-analysis, and a preliminary feedback intervention theory. Psychological Bulletin, 119(2), 254-284."
+      ],
+      "limitations": [
+        "Feedback centrado na pessoa em vez da tarefa degrada desempenho; o retorno deve focar exclusivamente em critérios objetivos.",
+        "Prática deliberada exige esforço cognitivo elevado e não é sustentável em jornadas contínuas prolongadas."
+      ],
+      "complementary_hf_ids": ["HF-01", "HF-08", "HF-09"],
+      "hitl_application": "Calibrar decisões humanas comparando revisões de docs/E01-OPERATOR-INTAKE.md com revisões independentes (independent_review) e evidências verificáveis, combatendo ilusão de competência e pensamento de grupo.",
+      "non_anthropomorphism_boundary": "Prática deliberada pressupõe esforço intencional e monitoramento metacognitivo humano; atualização de pesos por gradiente ou aprendizado por reforço em sistemas computacionais é otimização matemática sem intencionalidade nem experiência subjetiva (HCADG-I08, HCADG-I11, HCADG-I12).",
+      "hcadg_invariants": ["HCADG-I08", "HCADG-I11", "HCADG-I12"]
+    },
+    {
+      "id": "EAH-07",
+      "protocol": "Calibração metacognitiva e registro de decisão",
+      "operational_protocol": "Registrar por escrito hipóteses, grau explícito de incerteza, condições de falha antecipadas (pre-mortem) e critérios de reversão antes da decisão, auditando posteriormente o desvio entre previsão e resultado observado.",
+      "primary_sources": [
+        "Flavell, J. H. (1979). Metacognition and cognitive monitoring: A new area of cognitive-developmental inquiry. American Psychologist, 34(10), 906-911.",
+        "Klein, G. (2007). Performing a project premortem. Harvard Business Review, 85(9), 18-19.",
+        "Fleming, S. M., & Lau, H. C. (2014). How to measure metacognition. Frontiers in Human Neuroscience, 8, 443."
+      ],
+      "limitations": [
+        "Sem registro prévio imutável, a revisão posterior sofre viés retrospectivo (hindsight bias) e racionalização pós-hoc.",
+        "Aumenta o custo inicial de documentação e deve ser calibrado ao risco operacional da decisão."
+      ],
+      "complementary_hf_ids": ["HF-06", "HF-07", "HF-08", "HF-09"],
+      "hitl_application": "Exigir registro explícito de limitações e estados INDETERMINATE e NAO_DEMONSTRADO (epistemic-tau.ts) em docs/E01-OPERATOR-INTAKE.md, preservando distanciamento crítico frente a saídas fluentes de agentes.",
+      "non_anthropomorphism_boundary": "Calibração metacognitiva e pre-mortem descrevem disciplina decisória humana com limitações e nível de confiança declarados; métricas algorítmicas (ECE, Brier, abstenção) representam apenas estatísticas verificáveis de saída e nunca autoconsciência subjetiva em software (HCADG-I08, HCADG-I11, HCADG-I12, HCADG-I14).",
+      "hcadg_invariants": ["HCADG-I08", "HCADG-I11", "HCADG-I12", "HCADG-I14"]
+    }
+  ]
+}
+```
+<!-- EAH-OPERATIONAL-ANNEX-REGISTRY:END -->

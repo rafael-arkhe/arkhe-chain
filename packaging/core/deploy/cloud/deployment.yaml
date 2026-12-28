@@ -26,7 +26,7 @@ spec:
     spec:
       serviceAccountName: arkhe-verify-api
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: 35
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534

@@ -33,8 +33,9 @@ resources:
   requests: { cpu: 100m, memory: 128Mi }
   limits: { cpu: "1", memory: 512Mi }
 tmpSizeLimit: "128Mi"
-terminationGracePeriodSeconds: 30
-preStopSleepSeconds: 5
+lifecycle:
+  terminationGracePeriodSeconds: 35
+  preStopSleepSeconds: 5
 ingress:
   enabled: false
   annotations: {}

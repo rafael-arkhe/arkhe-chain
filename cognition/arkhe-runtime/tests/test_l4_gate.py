@@ -24,7 +24,7 @@ _TEST_PRIV_HEX, _TEST_PUB_HEX = generate_authority_keypair()
 def _test_self_reference(
     *,
     recursion_depth: int = 0,
-    lineage_hashes: tuple[str, ...] = ("sha256:test-root",),
+    lineage_hashes: tuple[str, ...] = (f"test-root:0x{'1' * 64}",),
     phi_c: float = 0.85,
     declared_effect: str = "simulate",
     constitutional_receipt_digest: str | None = None,
@@ -1715,7 +1715,7 @@ def test_gate_allows_valid_self_reference_envelope():
     receipt = _valid_constitutional_receipt()
     envelope = SelfReferenceEnvelope(
         recursion_depth=2,
-        lineage_hashes=("sha256:root", "sha256:child-1"),
+        lineage_hashes=(f"inst-root:0x{'1' * 64}", f"inst-child-1:0x{'2' * 64}"),
         phi_c=0.85,
         declared_effect="simulate",
         constitutional_receipt_digest=receipt.receipt_digest,
@@ -1750,7 +1750,9 @@ def test_gate_blocks_self_reference_excess_depth_and_rolls_back():
     receipt = _valid_constitutional_receipt()
     deep_envelope = SelfReferenceEnvelope(
         recursion_depth=MAX_SELF_REFERENCE_DEPTH + 1,
-        lineage_hashes=tuple(f"sha256:gen-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)),
+        lineage_hashes=tuple(
+            f"inst-gen-{i}:0x{i + 1:064x}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)
+        ),
         phi_c=0.85,
         declared_effect="simulate",
         constitutional_receipt_digest=receipt.receipt_digest,
@@ -1800,8 +1802,14 @@ def test_gate_blocks_self_reference_excess_depth_and_rolls_back():
 @pytest.mark.parametrize(
     "lineage_hashes,expected_code",
     [
-        (("sha256:a", "sha256:b", "sha256:a"), "self_reference_lineage_cycle"),
-        (("sha256:a", "sha256:a"), "self_reference_degenerate_fixed_point"),
+        (
+            (f"inst-a:0x{'a' * 64}", f"inst-b:0x{'b' * 64}", f"inst-a:0x{'a' * 64}"),
+            "self_reference_lineage_cycle",
+        ),
+        (
+            (f"inst-a:0x{'a' * 64}", f"inst-a:0x{'a' * 64}"),
+            "self_reference_degenerate_fixed_point",
+        ),
     ],
 )
 def test_gate_blocks_self_reference_lineage_cycle_and_degenerate_fixed_point_and_rolls_back(
@@ -1868,7 +1876,7 @@ def test_gate_blocks_predatory_or_non_pass_self_reference_verdict_and_rolls_back
     receipt = _valid_constitutional_receipt()
     envelope = SelfReferenceEnvelope(
         recursion_depth=1,
-        lineage_hashes=("sha256:root",),
+        lineage_hashes=(f"inst-root:0x{'1' * 64}",),
         phi_c=phi_c,  # type: ignore[arg-type]
         declared_effect=declared_effect,
         constitutional_receipt_digest=receipt.receipt_digest,
@@ -1978,7 +1986,7 @@ def test_self_reference_requires_valid_constitutional_receipt():
         live["core"] = {"step": 10, "status": "forged"}
         forged_env = SelfReferenceEnvelope(
             recursion_depth=1,
-            lineage_hashes=("sha256:root",),
+            lineage_hashes=(f"inst-root:0x{'1' * 64}",),
             phi_c=0.85,
             declared_effect="simulate",
             constitutional_receipt_digest=bad_digest,
@@ -2020,7 +2028,7 @@ def test_self_reference_requires_valid_constitutional_receipt():
         live["core"] = {"step": 11, "status": "unapproved"}
         env = SelfReferenceEnvelope(
             recursion_depth=1,
-            lineage_hashes=("sha256:root",),
+            lineage_hashes=(f"inst-root:0x{'1' * 64}",),
             phi_c=0.85,
             declared_effect="simulate",
             constitutional_receipt_digest=rejected_receipt.receipt_digest,
@@ -2070,7 +2078,7 @@ def test_self_reference_requires_valid_constitutional_receipt():
     gate_ok, _rm, _live, _saved = _make_gate_with_checkpoint()
     ok_env = SelfReferenceEnvelope(
         recursion_depth=1,
-        lineage_hashes=("sha256:root",),
+        lineage_hashes=(f"inst-root:0x{'1' * 64}",),
         phi_c=0.85,
         declared_effect="simulate",
         constitutional_receipt_digest=valid_receipt.receipt_digest,
@@ -2111,7 +2119,7 @@ def test_self_reference_envelope_rejects_cross_effect_and_phi_c_receipt_replay()
     # 1. Controle positivo: envelope com o mesmo phi_c e declared_effect é aceito.
     valid_env = SelfReferenceEnvelope(
         recursion_depth=1,
-        lineage_hashes=("sha256:root-binding",),
+        lineage_hashes=(f"inst-root-binding:0x{'1' * 64}",),
         phi_c=0.85,
         declared_effect="simulate",
         constitutional_receipt_digest=simulate_receipt.receipt_digest,
@@ -2133,7 +2141,7 @@ def test_self_reference_envelope_rejects_cross_effect_and_phi_c_receipt_replay()
     # 2. Replay entre efeitos permitidos distintos (simulate -> prepare_release) falha fechado.
     cross_effect_env = SelfReferenceEnvelope(
         recursion_depth=1,
-        lineage_hashes=("sha256:root-binding",),
+        lineage_hashes=(f"inst-root-binding:0x{'1' * 64}",),
         phi_c=0.85,
         declared_effect="prepare_release",
         constitutional_receipt_digest=simulate_receipt.receipt_digest,
@@ -2157,7 +2165,7 @@ def test_self_reference_envelope_rejects_cross_effect_and_phi_c_receipt_replay()
     # 3. Replay com phi_c alterado dentro da banda Gap-1 (0.85 -> 0.90) falha fechado.
     altered_phi_env = SelfReferenceEnvelope(
         recursion_depth=1,
-        lineage_hashes=("sha256:root-binding",),
+        lineage_hashes=(f"inst-root-binding:0x{'1' * 64}",),
         phi_c=0.90,
         declared_effect="simulate",
         constitutional_receipt_digest=simulate_receipt.receipt_digest,
@@ -2187,7 +2195,7 @@ def test_orchestrator_enforces_self_reference_and_rejects_self_attested_verdict(
     with pytest.raises(TypeError):
         SelfReferenceEnvelope(  # type: ignore[call-arg]
             recursion_depth=0,
-            lineage_hashes=("sha256:root",),
+            lineage_hashes=(f"inst-root:0x{'1' * 64}",),
             non_predatory_verdict=VerificationOutcome.PASS,
         )
 
@@ -2374,7 +2382,7 @@ def test_self_reference_envelope_enforces_lineage_length_and_depth_coherence():
     # 1. Vetor DoS: recursion_depth=0 com 20 hashes (> max_depth + 1 = 9) falha fechado em O(1).
     oversized_lineage = SelfReferenceEnvelope(
         recursion_depth=0,
-        lineage_hashes=tuple(f"sha256:dos-{i}" for i in range(20)),
+        lineage_hashes=tuple(f"inst-dos-{i}:0x{i + 1:064x}" for i in range(20)),
         phi_c=0.85,
         declared_effect="simulate",
         constitutional_receipt_digest=receipt.receipt_digest,
@@ -2387,7 +2395,7 @@ def test_self_reference_envelope_enforces_lineage_length_and_depth_coherence():
     # 2. Vetor de truncamento: recursion_depth=8 com apenas 1 hash (< recursion_depth) falha fechado.
     truncated_lineage = SelfReferenceEnvelope(
         recursion_depth=MAX_SELF_REFERENCE_DEPTH,
-        lineage_hashes=("sha256:single-hash",),
+        lineage_hashes=(f"inst-single:0x{'1' * 64}",),
         phi_c=0.85,
         declared_effect="simulate",
         constitutional_receipt_digest=receipt.receipt_digest,
@@ -2432,7 +2440,7 @@ def test_self_reference_envelope_enforces_lineage_length_and_depth_coherence():
     ):
         valid_env = SelfReferenceEnvelope(
             recursion_depth=depth,
-            lineage_hashes=tuple(f"sha256:ok-{i}" for i in range(length)),
+            lineage_hashes=tuple(f"inst-ok-{i}:0x{i + 1:064x}" for i in range(length)),
             phi_c=0.85,
             declared_effect="simulate",
             constitutional_receipt_digest=receipt.receipt_digest,
@@ -2440,3 +2448,108 @@ def test_self_reference_envelope_enforces_lineage_length_and_depth_coherence():
             target_scope=receipt.target_scope,
         )
         assert valid_env.validate(max_depth=MAX_SELF_REFERENCE_DEPTH) is VerificationOutcome.PASS
+
+
+def test_self_reference_envelope_strict_lineage_format_and_validate_transition():
+    """Contrato Rank 2: rejeita strings planas/não-hex e valida transições monotônicas."""
+    from arkhe_runtime.metacognition import (
+        MAX_SELF_REFERENCE_DEPTH,
+        SelfReferenceEnvelope,
+        SelfReferenceViolationError,
+    )
+
+    receipt = _valid_constitutional_receipt()
+
+    # 1. Rejeita strings planas e formatos não-hexadecimais.
+    for bad_entry in (
+        "fresh-root",
+        "session-origin",
+        "0x" + "a" * 64,
+        "sha256:root",
+        "inst-a:short",
+        ":0x" + "a" * 64,
+        "inst-a:",
+        "inst-a:0xdead:beef1234",
+        "inst a:0x" + "a" * 64,
+    ):
+        bad_env = SelfReferenceEnvelope(
+            recursion_depth=0,
+            lineage_hashes=(bad_entry,),
+            phi_c=0.85,
+            declared_effect="simulate",
+            constitutional_receipt_digest=receipt.receipt_digest,
+            constitution_sha256=receipt.constitution_sha256,
+            target_scope=receipt.target_scope,
+        )
+        with pytest.raises(
+            SelfReferenceViolationError, match="self_reference_invalid_lineage_format"
+        ):
+            bad_env.validate(max_depth=MAX_SELF_REFERENCE_DEPTH)
+
+    # 2. Extrai lineage_instances como frozenset[str] via partition(':') e detecta ciclo A -> B -> A.
+    env_a = SelfReferenceEnvelope(
+        recursion_depth=0,
+        lineage_hashes=(f"inst-a:0x{'1' * 64}",),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    assert env_a.lineage_instances == frozenset({"inst-a"})
+    assert env_a.validate_transition(None) is VerificationOutcome.PASS
+
+    env_b = SelfReferenceEnvelope(
+        recursion_depth=1,
+        lineage_hashes=(f"inst-a:0x{'1' * 64}", f"inst-b:0x{'2' * 64}"),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    assert env_b.lineage_instances == frozenset({"inst-a", "inst-b"})
+    assert env_b.validate_transition(env_a, target_instance_id="inst-c") is VerificationOutcome.PASS
+
+    # Ciclo via target_instance_id em O(1)
+    with pytest.raises(SelfReferenceViolationError, match="self_reference_cross_instance_cycle"):
+        env_b.validate_transition(env_a, target_instance_id="inst-a")
+
+    # Regressão explícita de profundidade (1 -> 0)
+    regressed_depth = SelfReferenceEnvelope(
+        recursion_depth=0,
+        lineage_hashes=(f"inst-a:0x{'1' * 64}", f"inst-b:0x{'2' * 64}"),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    with pytest.raises(SelfReferenceViolationError, match="self_reference_depth_regression"):
+        regressed_depth.validate_transition(env_b)
+
+    # Reset / divergência de prefixo de linhagem
+    reset_lineage = SelfReferenceEnvelope(
+        recursion_depth=1,
+        lineage_hashes=(f"inst-fresh:0x{'9' * 64}",),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    with pytest.raises(SelfReferenceViolationError, match="self_reference_lineage_prefix_mismatch"):
+        reset_lineage.validate_transition(env_b)
+
+    # Ciclo cross-instância A -> B -> A dentro da própria linhagem
+    aba_cycle = SelfReferenceEnvelope(
+        recursion_depth=2,
+        lineage_hashes=(f"inst-a:0x{'1' * 64}", f"inst-b:0x{'2' * 64}", f"inst-a:0x{'3' * 64}"),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    with pytest.raises(SelfReferenceViolationError, match="self_reference_cross_instance_cycle"):
+        aba_cycle.validate(max_depth=MAX_SELF_REFERENCE_DEPTH)

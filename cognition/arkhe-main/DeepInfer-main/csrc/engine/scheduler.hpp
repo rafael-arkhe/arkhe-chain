@@ -44,14 +44,35 @@ enum class EngineType : int {
 };
 
 struct SchedulerOutputs {
+    using SharedIntVec = std::shared_ptr<const std::vector<int>>;
+
+    static SharedIntVec empty_shared_vec() {
+        static const auto kEmpty = std::make_shared<const std::vector<int>>();
+        return kEmpty;
+    }
+
+    static SharedIntVec make_snapshot(const std::vector<int> &src) {
+        return src.empty() ? empty_shared_vec() : std::make_shared<const std::vector<int>>(src);
+    }
+
+    SchedulerOutputs(std::vector<SequencePtr> &&scheduled_seqs, bool prompt_run, int num_batched_tokens,
+        std::vector<SequencePtr> &&finished_seqs, std::vector<SequencePtr> &&ignored_seqs, std::vector<int> &&seqlens_q,
+        int num_cached_tokens_gpu, SharedIntVec clone_states, SharedIntVec clone_blocks, SharedIntVec zero_states)
+        : scheduled_seqs(std::move(scheduled_seqs)), prompt_run(prompt_run), num_batched_tokens(num_batched_tokens),
+          finished_seqs(std::move(finished_seqs)), ignored_seqs(std::move(ignored_seqs)), seqlens_q(std::move(seqlens_q)),
+          sum_seqlen_qxk(0), max_seqlen_k(0), min_seqlen_k(0), attn_tflops(0), total_tflops(0),
+          num_cached_tokens_gpu(num_cached_tokens_gpu),
+          clone_states(clone_states ? std::move(clone_states) : empty_shared_vec()),
+          clone_blocks(clone_blocks ? std::move(clone_blocks) : empty_shared_vec()),
+          zero_states(zero_states ? std::move(zero_states) : empty_shared_vec()) {}
+
     SchedulerOutputs(std::vector<SequencePtr> &&scheduled_seqs, bool prompt_run, int num_batched_tokens,
         std::vector<SequencePtr> &&finished_seqs, std::vector<SequencePtr> &&ignored_seqs, std::vector<int> &&seqlens_q,
         int num_cached_tokens_gpu, const std::vector<int> &clone_states, const std::vector<int> &clone_blocks,
         const std::vector<int> &zero_states)
-        : scheduled_seqs(std::move(scheduled_seqs)), prompt_run(prompt_run), num_batched_tokens(num_batched_tokens),
-          finished_seqs(std::move(finished_seqs)), ignored_seqs(std::move(ignored_seqs)), seqlens_q(std::move(seqlens_q)),
-          sum_seqlen_qxk(0), max_seqlen_k(0), min_seqlen_k(0), attn_tflops(0), total_tflops(0),
-          num_cached_tokens_gpu(num_cached_tokens_gpu), clone_states(clone_states), clone_blocks(clone_blocks), zero_states(zero_states) {}
+        : SchedulerOutputs(std::move(scheduled_seqs), prompt_run, num_batched_tokens, std::move(finished_seqs),
+              std::move(ignored_seqs), std::move(seqlens_q), num_cached_tokens_gpu, make_snapshot(clone_states),
+              make_snapshot(clone_blocks), make_snapshot(zero_states)) {}
 
     bool is_empty() const { return scheduled_seqs.empty(); }
 
@@ -72,9 +93,10 @@ struct SchedulerOutputs {
 
     int num_cached_tokens_gpu;
 
-    const std::vector<int> &clone_states;
-    const std::vector<int> &clone_blocks;
-    const std::vector<int> &zero_states;
+    // Immutable snapshots owned via shared_ptr so Python zero-copy views can retain ownership via py::capsule.
+    SharedIntVec clone_states;
+    SharedIntVec clone_blocks;
+    SharedIntVec zero_states;
 };
 
 struct Scheduler {
@@ -260,12 +282,13 @@ struct Scheduler {
         return q_len; // 不在图片中间，不调整
     }
 
-    /// 构造 SchedulerOutputs，统一补上借用存储的 clone_states/clone_blocks/zero_states 引用。
+    /// 构造 SchedulerOutputs，将本步 clone_states/clone_blocks/zero_states 封装为不可变 shared_ptr 快照。
     std::unique_ptr<SchedulerOutputs> _make_outputs(std::vector<SequencePtr> &&scheduled, bool prompt_run, int num_batched_tokens,
         std::vector<SequencePtr> &&finished_seqs, std::vector<SequencePtr> &&ignored_seqs, std::vector<int> &&seqlens_q,
         int num_cached_tokens_gpu) {
         return std::make_unique<SchedulerOutputs>(std::move(scheduled), prompt_run, num_batched_tokens, std::move(finished_seqs),
-            std::move(ignored_seqs), std::move(seqlens_q), num_cached_tokens_gpu, clone_states, clone_blocks, zero_states);
+            std::move(ignored_seqs), std::move(seqlens_q), num_cached_tokens_gpu, SchedulerOutputs::make_snapshot(clone_states),
+            SchedulerOutputs::make_snapshot(clone_blocks), SchedulerOutputs::make_snapshot(zero_states));
     }
 
     /// NORMAL 步型投票用：本 rank 是否有当前真正可调度的 prefill 工作。只读探测，无副作用。
@@ -277,9 +300,8 @@ struct Scheduler {
         py::gil_scoped_release release; // otherwise other python threads would be blocked
         BlockManagerMutexAcquire acquire{block_manager, state_manager};
 
-        // 上一个 step 的 SchedulerOutputs 借用这三个 vector 的存储（见 pybind 的
-        // clone_states/clone_blocks/zero_states property），Python 侧必须在下一次
-        // schedule 前消费完，这里 clear 后复用。
+        // 每个 step 清空并复用这三个暂存 vector；_make_outputs 会将其封装为不可变 shared_ptr 快照，
+        // 上一个 step 返回给 Python 的只读 NumPy 数组通过 py::capsule 独立持有所有权，不受此处 clear 影响。
         clone_states.clear();
         zero_states.clear();
         clone_blocks.clear();
@@ -1147,8 +1169,8 @@ struct Scheduler {
     std::deque<std::tuple<SequencePtr, bool>> prompted;
     std::vector<SequencePtr> running;
 
-    // 每个 step 由 _schedule 清空并填充；SchedulerOutputs 以 const 引用借用这三个 vector
-    // （pybind 侧进一步暴露为借用存储的 numpy array），Python 必须在下一次 schedule 前消费完。
+    // 每个 step 由 _schedule 清空并填充；_make_outputs 将其封装为不可变 shared_ptr 快照交给
+    // SchedulerOutputs，pybind 侧通过 py::capsule 持有 shared_ptr 暴露只读零拷贝 NumPy 数组。
     std::vector<int> clone_states;
     std::vector<int> clone_blocks;
     std::vector<int> zero_states;
