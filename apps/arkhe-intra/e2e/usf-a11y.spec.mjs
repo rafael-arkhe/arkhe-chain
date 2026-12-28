@@ -193,26 +193,30 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
         }
       };
 
-      // Estado inicial: aba 0 ativa
+      // Estado inicial: foca aba 0 para engajar o RovingFocusGroup do Radix Tabs
+      await tabs.nth(0).focus();
       await assertActiveTabContract(0);
       await assertNoWcag22AaViolations(page, `/usf?view=${view} (${tablistName} — inicial)`);
 
-      // Foca aba 0 e navega com ArrowRight -> aba 1
-      await tabs.nth(0).focus();
+      // Navega com ArrowRight -> aba 1
       await page.keyboard.press('ArrowRight');
       await assertActiveTabContract(1);
+      await expect(tabs.nth(1)).toBeFocused();
 
       // End -> última aba
       await page.keyboard.press('End');
       await assertActiveTabContract(expectedCount - 1);
+      await expect(tabs.nth(expectedCount - 1)).toBeFocused();
 
       // Home -> primeira aba
       await page.keyboard.press('Home');
       await assertActiveTabContract(0);
+      await expect(tabs.nth(0)).toBeFocused();
 
       // ArrowLeft a partir da primeira aba -> envolve para última aba
       await page.keyboard.press('ArrowLeft');
       await assertActiveTabContract(expectedCount - 1);
+      await expect(tabs.nth(expectedCount - 1)).toBeFocused();
 
       await assertNoWcag22AaViolations(page, `/usf?view=${view} (${tablistName} — última aba)`);
 

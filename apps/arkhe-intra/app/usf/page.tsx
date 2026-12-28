@@ -2,6 +2,7 @@
 
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
+import * as Tabs from '@radix-ui/react-tabs';
 import { useQuery } from '@tanstack/react-query';
 import {
   Download,
@@ -1177,86 +1178,81 @@ function UsfUnifiedStudioContent() {
                 </div>
               </div>
 
-              <div className="usf-filters" role="tablist" aria-label="Abas de inspeção de execução">
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={dbgTab === 'dims'}
-                  onClick={() => setDbgTab('dims')}
-                >
-                  Perfil Mínimo (13 Dimensões)
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={dbgTab === 'trace'}
-                  onClick={() => setDbgTab('trace')}
-                >
-                  Debugger &amp; Trace de Syscalls ({syscallTrace.length})
-                </button>
-              </div>
+              <Tabs.Root
+                value={dbgTab}
+                onValueChange={value => setDbgTab(value as 'dims' | 'trace')}
+              >
+                <Tabs.List className="usf-filters" aria-label="Abas de inspeção de execução">
+                  <Tabs.Trigger value="dims" className="usf-tab">
+                    Perfil Mínimo (13 Dimensões)
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="trace" className="usf-tab">
+                    Debugger &amp; Trace de Syscalls ({syscallTrace.length})
+                  </Tabs.Trigger>
+                </Tabs.List>
 
-              {dbgTab === 'dims' ? (
-                <div className="usf-table-wrap" style={{ marginTop: 14 }}>
-                  <table className="usf-table">
-                    <thead>
-                      <tr>
-                        <th scope="col">#</th>
-                        <th scope="col">Dimensão (Seção 6.1)</th>
-                        <th scope="col">Propriedade Aplicada</th>
-                        <th scope="col">Digest de Evidência</th>
-                        <th scope="col">Estado</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {USF_CONFINEMENT_DIMENSIONS.map(dim => (
-                        <tr key={dim.id}>
-                          <td className="usf-mono">{dim.index}</td>
-                          <td>
-                            <strong>{dim.name}</strong>
-                          </td>
-                          <td>{dim.property}</td>
-                          <td className="usf-mono">{dim.evidenceDigest}</td>
-                          <td>
-                            <span className="usf-pill" data-tone="success">
-                              {dim.state}
-                            </span>
-                          </td>
+                <Tabs.Content value="dims">
+                  <div className="usf-table-wrap" style={{ marginTop: 14 }}>
+                    <table className="usf-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">#</th>
+                          <th scope="col">Dimensão (Seção 6.1)</th>
+                          <th scope="col">Propriedade Aplicada</th>
+                          <th scope="col">Digest de Evidência</th>
+                          <th scope="col">Estado</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : (
-                <div className="usf-table-wrap" style={{ marginTop: 14 }}>
-                  <table className="usf-table">
-                    <thead>
-                      <tr>
-                        <th scope="col">Timestamp</th>
-                        <th scope="col">Operação / Syscall</th>
-                        <th scope="col">Alvo / Escopo</th>
-                        <th scope="col">Decisão</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {syscallTrace.map((row, idx) => (
-                        <tr key={`${row.timestamp}-${row.operation}-${idx}`}>
-                          <td className="usf-mono">{row.timestamp}</td>
-                          <td className="usf-mono">{row.operation}</td>
-                          <td className="usf-mono">{row.target}</td>
-                          <td>
-                            <span className="usf-pill" data-tone={row.blocked ? 'danger' : 'success'}>
-                              {row.decision}
-                            </span>
-                          </td>
+                      </thead>
+                      <tbody>
+                        {USF_CONFINEMENT_DIMENSIONS.map(dim => (
+                          <tr key={dim.id}>
+                            <td className="usf-mono">{dim.index}</td>
+                            <td>
+                              <strong>{dim.name}</strong>
+                            </td>
+                            <td>{dim.property}</td>
+                            <td className="usf-mono">{dim.evidenceDigest}</td>
+                            <td>
+                              <span className="usf-pill" data-tone="success">
+                                {dim.state}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </Tabs.Content>
+
+                <Tabs.Content value="trace">
+                  <div className="usf-table-wrap" style={{ marginTop: 14 }}>
+                    <table className="usf-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Timestamp</th>
+                          <th scope="col">Operação / Syscall</th>
+                          <th scope="col">Alvo / Escopo</th>
+                          <th scope="col">Decisão</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
+                      </thead>
+                      <tbody>
+                        {syscallTrace.map((row, idx) => (
+                          <tr key={`${row.timestamp}-${row.operation}-${idx}`}>
+                            <td className="usf-mono">{row.timestamp}</td>
+                            <td className="usf-mono">{row.operation}</td>
+                            <td className="usf-mono">{row.target}</td>
+                            <td>
+                              <span className="usf-pill" data-tone={row.blocked ? 'danger' : 'success'}>
+                                {row.decision}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </Tabs.Content>
+              </Tabs.Root>
             </section>
           ) : null}
 
@@ -1308,32 +1304,31 @@ function UsfUnifiedStudioContent() {
                 </div>
               </div>
 
-              <div className="usf-filters" role="tablist" aria-label="Abas do Policy & Mount Manager">
-                {(
-                  [
-                    ['hierarchy', 'Hierarquia /usf/'],
-                    ['projections', 'Projeções e Intercâmbios'],
-                    ['fhs', 'Matriz FHS (15)'],
-                    ['leases', 'Temporários e Leases'],
-                  ] as const
-                ).map(([id, label]) => (
-                  <button
-                    key={id}
-                    type="button"
-                    role="tab"
-                    className="usf-tab"
-                    aria-selected={policyTab === id}
-                    onClick={() => setPolicyTab(id)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+              <Tabs.Root
+                value={policyTab}
+                onValueChange={value =>
+                  setPolicyTab(value as 'hierarchy' | 'projections' | 'fhs' | 'leases')
+                }
+              >
+                <Tabs.List className="usf-filters" aria-label="Abas do Policy & Mount Manager">
+                  {(
+                    [
+                      ['hierarchy', 'Hierarquia /usf/'],
+                      ['projections', 'Projeções e Intercâmbios'],
+                      ['fhs', 'Matriz FHS (15)'],
+                      ['leases', 'Temporários e Leases'],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <Tabs.Trigger key={id} value={id} className="usf-tab">
+                      {label}
+                    </Tabs.Trigger>
+                  ))}
+                </Tabs.List>
 
-              <div className="usf-split" style={{ marginTop: 14 }}>
-                <div>
-                  {policyTab === 'hierarchy' ? (
-                    <div className="usf-table-wrap">
+                <div className="usf-split" style={{ marginTop: 14 }}>
+                  <div>
+                    <Tabs.Content value="hierarchy">
+                      <div className="usf-table-wrap">
                       <table className="usf-table">
                         <thead>
                           <tr>
@@ -1379,10 +1374,10 @@ function UsfUnifiedStudioContent() {
                         </tbody>
                       </table>
                     </div>
-                  ) : null}
+                    </Tabs.Content>
 
-                  {policyTab === 'projections' ? (
-                    <div className="usf-form-stack">
+                    <Tabs.Content value="projections">
+                      <div className="usf-form-stack">
                       <div className="usf-toolbar">
                         <span>Mediação de Projeções e Intercâmbio Controlado (FS-ADR-002)</span>
                         <button
@@ -1474,10 +1469,10 @@ function UsfUnifiedStudioContent() {
                         </table>
                       </div>
                     </div>
-                  ) : null}
+                    </Tabs.Content>
 
-                  {policyTab === 'fhs' ? (
-                    <div className="usf-form-stack">
+                    <Tabs.Content value="fhs">
+                      <div className="usf-form-stack">
                       <div className="usf-filters" role="group" aria-label="Filtrar Matriz FHS">
                         {FHS_FILTERS.map(([cat, label]) => (
                           <button
@@ -1536,10 +1531,10 @@ function UsfUnifiedStudioContent() {
                         </table>
                       </div>
                     </div>
-                  ) : null}
+                    </Tabs.Content>
 
-                  {policyTab === 'leases' ? (
-                    <div className="usf-form-stack">
+                    <Tabs.Content value="leases">
+                      <div className="usf-form-stack">
                       <div className="usf-toolbar">
                         <span>Limpeza Segura de Temporários e Leases (FS-ADR-006 · 9.1–9.3)</span>
                         <button
@@ -1662,25 +1657,26 @@ function UsfUnifiedStudioContent() {
                         </table>
                       </div>
                     </div>
-                  ) : null}
-                </div>
+                    </Tabs.Content>
+                  </div>
 
-                <aside className="panel" aria-label="Inspetor lateral do Policy & Mount Manager">
-                  <p className="eyebrow">{policyInspector.subtitle}</p>
-                  <h3 className="usf-mono">{policyInspector.title}</h3>
-                  <dl className="usf-dl">
-                    {policyInspector.rows.map(([k, v]) => (
-                      <div key={k}>
-                        <dt>{k}</dt>
-                        <dd className="usf-mono">{v}</dd>
-                      </div>
-                    ))}
-                  </dl>
-                  <p>
-                    <small>{policyInspector.note}</small>
-                  </p>
-                </aside>
-              </div>
+                  <aside className="panel" aria-label="Inspetor lateral do Policy & Mount Manager">
+                    <p className="eyebrow">{policyInspector.subtitle}</p>
+                    <h3 className="usf-mono">{policyInspector.title}</h3>
+                    <dl className="usf-dl">
+                      {policyInspector.rows.map(([k, v]) => (
+                        <div key={k}>
+                          <dt>{k}</dt>
+                          <dd className="usf-mono">{v}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                    <p>
+                      <small>{policyInspector.note}</small>
+                    </p>
+                  </aside>
+                </div>
+              </Tabs.Root>
             </section>
           ) : null}
 
@@ -1761,40 +1757,28 @@ function UsfUnifiedStudioContent() {
                 </Notice>
               ) : null}
 
-              <div className="usf-filters" role="tablist" aria-label="Abas de Artefatos e Evidências">
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={evTab === 'artifacts'}
-                  onClick={() => setEvTab('artifacts')}
-                >
-                  Artefatos Imutáveis ({artifacts.length})
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={evTab === 'worm'}
-                  onClick={() => setEvTab('worm')}
-                >
-                  Registros WORM (Append-Only)
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={evTab === 'quarantine'}
-                  onClick={() => setEvTab('quarantine')}
-                >
-                  Quarentena &amp; Reconciliação ({activeQuarantineCount})
-                </button>
-              </div>
+              <Tabs.Root
+                value={evTab}
+                onValueChange={value =>
+                  setEvTab(value as 'artifacts' | 'worm' | 'quarantine')
+                }
+              >
+                <Tabs.List className="usf-filters" aria-label="Abas de Artefatos e Evidências">
+                  <Tabs.Trigger value="artifacts" className="usf-tab">
+                    Artefatos Imutáveis ({artifacts.length})
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="worm" className="usf-tab">
+                    Registros WORM (Append-Only)
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="quarantine" className="usf-tab">
+                    Quarentena &amp; Reconciliação ({activeQuarantineCount})
+                  </Tabs.Trigger>
+                </Tabs.List>
 
-              <div className="usf-split" style={{ marginTop: 14 }}>
-                <div className="usf-table-wrap">
-                  {evTab === 'artifacts' ? (
-                    <table className="usf-table">
+                <div className="usf-split" style={{ marginTop: 14 }}>
+                  <div className="usf-table-wrap">
+                    <Tabs.Content value="artifacts">
+                      <table className="usf-table">
                       <thead>
                         <tr>
                           <th scope="col">Artefato</th>
@@ -1841,10 +1825,10 @@ function UsfUnifiedStudioContent() {
                         ))}
                       </tbody>
                     </table>
-                  ) : null}
+                    </Tabs.Content>
 
-                  {evTab === 'worm' ? (
-                    <table className="usf-table">
+                    <Tabs.Content value="worm">
+                      <table className="usf-table">
                       <thead>
                         <tr>
                           <th scope="col">Registro ID</th>
@@ -1868,10 +1852,10 @@ function UsfUnifiedStudioContent() {
                         ))}
                       </tbody>
                     </table>
-                  ) : null}
+                    </Tabs.Content>
 
-                  {evTab === 'quarantine' ? (
-                    <table className="usf-table">
+                    <Tabs.Content value="quarantine">
+                      <table className="usf-table">
                       <thead>
                         <tr>
                           <th scope="col">Registro Incerto</th>
@@ -1918,10 +1902,10 @@ function UsfUnifiedStudioContent() {
                         ))}
                       </tbody>
                     </table>
-                  ) : null}
-                </div>
+                    </Tabs.Content>
+                  </div>
 
-                <aside className="panel" aria-label="Inspetor de artefato e trilha de commit">
+                  <aside className="panel" aria-label="Inspetor de artefato e trilha de commit">
                   <p className="eyebrow">PROVENIÊNCIA &amp; SEQUÊNCIA (FS-ADR-005)</p>
                   <h3>{inspectedArtifact.id}</h3>
                   <dl className="usf-dl">
@@ -1981,6 +1965,7 @@ function UsfUnifiedStudioContent() {
                   </ol>
                 </aside>
               </div>
+              </Tabs.Root>
             </section>
           ) : null}
 
@@ -2060,38 +2045,24 @@ function UsfUnifiedStudioContent() {
                 </div>
               </div>
 
-              <div className="usf-filters" role="tablist" aria-label="Abas do Executor de Conformidade">
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={confTab === 'fs'}
-                  onClick={() => setConfTab('fs')}
-                >
-                  Filesystem (14 Obrigatórios)
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={confTab === 'neg'}
-                  onClick={() => setConfTab('neg')}
-                >
-                  Vetores Negativos UCC (NEG-001..035)
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={confTab === 'profiles'}
-                  onClick={() => setConfTab('profiles')}
-                >
-                  Perfis de Conformidade (C0..C5)
-                </button>
-              </div>
+              <Tabs.Root
+                value={confTab}
+                onValueChange={value => setConfTab(value as 'fs' | 'neg' | 'profiles')}
+              >
+                <Tabs.List className="usf-filters" aria-label="Abas do Executor de Conformidade">
+                  <Tabs.Trigger value="fs" className="usf-tab">
+                    Filesystem (14 Obrigatórios)
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="neg" className="usf-tab">
+                    Vetores Negativos UCC (NEG-001..035)
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="profiles" className="usf-tab">
+                    Perfis de Conformidade (C0..C5)
+                  </Tabs.Trigger>
+                </Tabs.List>
 
-              {confTab === 'fs' ? (
-                <div className="usf-form-stack" style={{ marginTop: 14 }}>
+                <Tabs.Content value="fs">
+                  <div className="usf-form-stack" style={{ marginTop: 14 }}>
                   <div className="usf-filters" role="group" aria-label="Filtrar testes FS por categoria">
                     {FS_CAT_FILTERS.map(([cat, label]) => (
                       <button
@@ -2158,10 +2129,10 @@ function UsfUnifiedStudioContent() {
                     </table>
                   </div>
                 </div>
-              ) : null}
+                </Tabs.Content>
 
-              {confTab === 'neg' ? (
-                <div className="usf-form-stack" style={{ marginTop: 14 }}>
+                <Tabs.Content value="neg">
+                  <div className="usf-form-stack" style={{ marginTop: 14 }}>
                   <div className="usf-toolbar">
                     <div className="usf-filters" role="group" aria-label="Filtrar vetores NEG por grupo">
                       {NEG_BUCKET_FILTERS.map(([bucket, label]) => (
@@ -2280,10 +2251,10 @@ function UsfUnifiedStudioContent() {
                     )}
                   </div>
                 </div>
-              ) : null}
+                </Tabs.Content>
 
-              {confTab === 'profiles' ? (
-                <div className="usf-table-wrap" style={{ marginTop: 14 }}>
+                <Tabs.Content value="profiles">
+                  <div className="usf-table-wrap" style={{ marginTop: 14 }}>
                   <table className="usf-table">
                     <thead>
                       <tr>
@@ -2305,7 +2276,8 @@ function UsfUnifiedStudioContent() {
                     </tbody>
                   </table>
                 </div>
-              ) : null}
+                </Tabs.Content>
+              </Tabs.Root>
             </section>
           ) : null}
 
@@ -2546,38 +2518,26 @@ function UsfUnifiedStudioContent() {
                 </div>
               </div>
 
-              <div className="usf-filters" role="tablist" aria-label="Abas de Trust e Identidade">
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={trustTab === 'principals'}
-                  onClick={() => setTrustTab('principals')}
-                >
-                  Principals &amp; Domínios
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={trustTab === 'roots'}
-                  onClick={() => setTrustTab('roots')}
-                >
-                  Trust Roots, Rotação &amp; Revogação
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={trustTab === 'tests'}
-                  onClick={() => setTrustTab('tests')}
-                >
-                  Critérios Verificáveis (TRUST-001..012)
-                </button>
-              </div>
+              <Tabs.Root
+                value={trustTab}
+                onValueChange={value =>
+                  setTrustTab(value as 'principals' | 'roots' | 'tests')
+                }
+              >
+                <Tabs.List className="usf-filters" aria-label="Abas de Trust e Identidade">
+                  <Tabs.Trigger value="principals" className="usf-tab">
+                    Principals &amp; Domínios
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="roots" className="usf-tab">
+                    Trust Roots, Rotação &amp; Revogação
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="tests" className="usf-tab">
+                    Critérios Verificáveis (TRUST-001..012)
+                  </Tabs.Trigger>
+                </Tabs.List>
 
-              {trustTab === 'principals' ? (
-                <div className="usf-split" style={{ marginTop: 14 }}>
+                <Tabs.Content value="principals">
+                  <div className="usf-split" style={{ marginTop: 14 }}>
                   <div className="usf-table-wrap">
                     <table className="usf-table">
                       <thead>
@@ -2614,10 +2574,10 @@ function UsfUnifiedStudioContent() {
                     </dl>
                   </aside>
                 </div>
-              ) : null}
+                </Tabs.Content>
 
-              {trustTab === 'roots' ? (
-                <div className="development-grid" style={{ marginTop: 14 }}>
+                <Tabs.Content value="roots">
+                  <div className="development-grid" style={{ marginTop: 14 }}>
                   <div className="usf-table-wrap">
                     <table className="usf-table">
                       <thead>
@@ -2661,10 +2621,10 @@ function UsfUnifiedStudioContent() {
                     </table>
                   </div>
                 </div>
-              ) : null}
+                </Tabs.Content>
 
-              {trustTab === 'tests' ? (
-                <div className="usf-table-wrap" style={{ marginTop: 14 }}>
+                <Tabs.Content value="tests">
+                  <div className="usf-table-wrap" style={{ marginTop: 14 }}>
                   <table className="usf-table">
                     <thead>
                       <tr>
@@ -2690,7 +2650,8 @@ function UsfUnifiedStudioContent() {
                     </tbody>
                   </table>
                 </div>
-              ) : null}
+                </Tabs.Content>
+              </Tabs.Root>
             </section>
           ) : null}
 
@@ -2752,38 +2713,26 @@ function UsfUnifiedStudioContent() {
                 </div>
               </div>
 
-              <div className="usf-filters" role="tablist" aria-label="Abas do Protocolo IPC/RPC">
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={rpcTab === 'envelope'}
-                  onClick={() => setRpcTab('envelope')}
-                >
-                  Inspetor de Envelope (1 MiB) &amp; Idempotência
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={rpcTab === 'transfer'}
-                  onClick={() => setRpcTab('transfer')}
-                >
-                  Data Plane (rpc.artifact.transfer.*) &amp; Catálogo
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={rpcTab === 'limits'}
-                  onClick={() => setRpcTab('limits')}
-                >
-                  Limites, Host–Target &amp; Critérios (RPC-001..016)
-                </button>
-              </div>
+              <Tabs.Root
+                value={rpcTab}
+                onValueChange={value =>
+                  setRpcTab(value as 'envelope' | 'transfer' | 'limits')
+                }
+              >
+                <Tabs.List className="usf-filters" aria-label="Abas do Protocolo IPC/RPC">
+                  <Tabs.Trigger value="envelope" className="usf-tab">
+                    Inspetor de Envelope (1 MiB) &amp; Idempotência
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="transfer" className="usf-tab">
+                    Data Plane (rpc.artifact.transfer.*) &amp; Catálogo
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="limits" className="usf-tab">
+                    Limites, Host–Target &amp; Critérios (RPC-001..016)
+                  </Tabs.Trigger>
+                </Tabs.List>
 
-              {rpcTab === 'envelope' ? (
-                <div className="usf-split" style={{ marginTop: 14 }}>
+                <Tabs.Content value="envelope">
+                  <div className="usf-split" style={{ marginTop: 14 }}>
                   <div className="usf-form-stack">
                     <div className="usf-toolbar">
                       <label htmlFor="usf-rpc-preset">
@@ -2891,10 +2840,10 @@ function UsfUnifiedStudioContent() {
                     </div>
                   </aside>
                 </div>
-              ) : null}
+                </Tabs.Content>
 
-              {rpcTab === 'transfer' ? (
-                <div className="development-grid" style={{ marginTop: 14 }}>
+                <Tabs.Content value="transfer">
+                  <div className="development-grid" style={{ marginTop: 14 }}>
                   <div className="usf-table-wrap">
                     <table className="usf-table">
                       <thead>
@@ -2936,11 +2885,16 @@ function UsfUnifiedStudioContent() {
                     </table>
                   </div>
                 </div>
-              ) : null}
+                </Tabs.Content>
 
-              {rpcTab === 'limits' ? (
-                <div className="development-grid" style={{ marginTop: 14 }}>
-                  <div className="usf-table-wrap">
+                <Tabs.Content value="limits">
+                  <div className="development-grid" style={{ marginTop: 14 }}>
+                  <div
+                    className="usf-table-wrap"
+                    tabIndex={0}
+                    role="region"
+                    aria-label="Limites de transporte do protocolo IPC/RPC"
+                  >
                     <table className="usf-table">
                       <thead>
                         <tr>
@@ -2958,7 +2912,12 @@ function UsfUnifiedStudioContent() {
                       </tbody>
                     </table>
                   </div>
-                  <div className="usf-table-wrap">
+                  <div
+                    className="usf-table-wrap"
+                    tabIndex={0}
+                    role="region"
+                    aria-label="Critérios normativos RPC-001 a RPC-016"
+                  >
                     <table className="usf-table">
                       <thead>
                         <tr>
@@ -2979,7 +2938,8 @@ function UsfUnifiedStudioContent() {
                     </table>
                   </div>
                 </div>
-              ) : null}
+                </Tabs.Content>
+              </Tabs.Root>
             </section>
           ) : null}
 
