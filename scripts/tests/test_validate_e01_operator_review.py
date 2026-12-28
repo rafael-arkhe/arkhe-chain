@@ -1,562 +1,349 @@
-"""Suíte de contrato fail-closed para `operator-review.json` da coorte E01.
-
-Valida diretamente `config/e01-operator-review-template.json` e regras puras de
-transição de estado em memória conforme `docs/E01-OPERATOR-INTAKE.md` e
-`docs/E01-REVIEW-INTAKE-2026-10-21.md`:
-
-- `null` significa não informado e nunca representa aprovação;
-- notas ou comentários favoráveis em `observations` (subtexto) não constituem
-  aprovação sem `decision == "APPROVE"`, `tutorial_read is True`, `reviewed_at`
-  em ISO 8601 com fuso horário explícito e referências humanas/hash completas;
-- `independent_review=True` é rejeitado quando papéis (`operator`, `observer`,
-  `reviewer`) coincidem;
-- qualquer erro de schema, tipo ou transição falha fechado (`ok=False`,
-  `is_approved=False`).
-"""
+"""Testes de contrato e suíte consumidora adversarial para scripts/validate_e01_operator_review.py."""
 
 from __future__ import annotations
 
+import copy
+import dataclasses
+import inspect
 import json
-import re
+import subprocess
+import sys
+import tempfile
 import unittest
-from collections.abc import Mapping
-from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-TEMPLATE_PATH = REPO_ROOT / "config" / "e01-operator-review-template.json"
+ROOT = Path(__file__).resolve().parents[2]
+TEMPLATE_PATH = ROOT / "config" / "e01-operator-review-template.json"
+VALIDATOR_SCRIPT = ROOT / "scripts" / "validate_e01_operator_review.py"
 
-SCHEMA_VERSION = 1
-EXPECTED_RECORD_TYPE = "operator_review"
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
 
-ALLOWED_STATUSES: frozenset[str] = frozenset(
-    {
-        "PENDING_HUMAN_REVIEW",
-        "APPROVED",
-        "REJECTED",
-        "CHANGES_REQUESTED",
-    }
-)
-
-ALLOWED_DECISIONS: frozenset[str] = frozenset(
-    {
-        "APPROVE",
-        "REJECT",
-        "REQUEST_CHANGES",
-    }
-)
-
-STATUS_TO_EXPECTED_DECISION: Mapping[str, str | None] = {
-    "PENDING_HUMAN_REVIEW": None,
-    "APPROVED": "APPROVE",
-    "REJECTED": "REJECT",
-    "CHANGES_REQUESTED": "REQUEST_CHANGES",
-}
-
-REQUIRED_KEYS: frozenset[str] = frozenset(
-    {
-        "schema_version",
-        "record_type",
-        "cohort",
-        "status",
-        "operator",
-        "observer",
-        "reviewer",
-        "independent_review",
-        "kit_version",
-        "kit_revision",
-        "kit_sha256",
-        "expected_hash_source",
-        "tutorial_read",
-        "tutorial_reference",
-        "decision",
-        "reviewed_at",
-        "observations",
-        "environment_record_reference",
-        "human_record_reference",
-    }
-)
-
-FROZEN_KIT_KEYS: tuple[str, ...] = (
-    "cohort",
-    "kit_version",
-    "kit_revision",
-    "kit_sha256",
-)
-
-# Códigos de erro determinísticos do contrato E01 operator-review
-ERR_MISSING_REQUIRED_KEYS = "E01_MISSING_REQUIRED_KEYS"
-ERR_UNKNOWN_KEYS = "E01_UNKNOWN_KEYS"
-ERR_INVALID_SCHEMA_VERSION = "E01_INVALID_SCHEMA_VERSION"
-ERR_INVALID_RECORD_TYPE = "E01_INVALID_RECORD_TYPE"
-ERR_INVALID_STATUS = "E01_INVALID_STATUS"
-ERR_INVALID_DECISION = "E01_INVALID_DECISION"
-ERR_NULL_AS_APPROVAL = "E01_NULL_AS_APPROVAL"
-ERR_IMPLICIT_APPROVAL_FROM_SUBTEXT = "E01_IMPLICIT_APPROVAL_FROM_SUBTEXT"
-ERR_STATUS_DECISION_MISMATCH = "E01_STATUS_DECISION_MISMATCH"
-ERR_SPOOFED_INDEPENDENT_REVIEW = "E01_SPOOFED_INDEPENDENT_REVIEW"
-ERR_INVALID_ROLE = "E01_INVALID_ROLE"
-ERR_INVALID_INDEPENDENT_REVIEW_TYPE = "E01_INVALID_INDEPENDENT_REVIEW_TYPE"
-ERR_INVALID_KIT_SHA256 = "E01_INVALID_KIT_SHA256"
-ERR_INVALID_KIT_METADATA = "E01_INVALID_KIT_METADATA"
-ERR_FROZEN_KIT_MISMATCH = "E01_FROZEN_KIT_MISMATCH"
-ERR_MISSING_TUTORIAL_READ_CONFIRMATION = "E01_MISSING_TUTORIAL_READ_CONFIRMATION"
-ERR_INVALID_TUTORIAL_READ_TYPE = "E01_INVALID_TUTORIAL_READ_TYPE"
-ERR_INVALID_REVIEWED_AT = "E01_INVALID_REVIEWED_AT"
-ERR_MISSING_REQUIRED_FIELD = "E01_MISSING_REQUIRED_FIELD"
-
-ERROR_CODES: frozenset[str] = frozenset(
-    {
-        ERR_MISSING_REQUIRED_KEYS,
-        ERR_UNKNOWN_KEYS,
-        ERR_INVALID_SCHEMA_VERSION,
-        ERR_INVALID_RECORD_TYPE,
-        ERR_INVALID_STATUS,
-        ERR_INVALID_DECISION,
-        ERR_NULL_AS_APPROVAL,
-        ERR_IMPLICIT_APPROVAL_FROM_SUBTEXT,
-        ERR_STATUS_DECISION_MISMATCH,
-        ERR_SPOOFED_INDEPENDENT_REVIEW,
-        ERR_INVALID_ROLE,
-        ERR_INVALID_INDEPENDENT_REVIEW_TYPE,
-        ERR_INVALID_KIT_SHA256,
-        ERR_INVALID_KIT_METADATA,
-        ERR_FROZEN_KIT_MISMATCH,
-        ERR_MISSING_TUTORIAL_READ_CONFIRMATION,
-        ERR_INVALID_TUTORIAL_READ_TYPE,
-        ERR_INVALID_REVIEWED_AT,
-        ERR_MISSING_REQUIRED_FIELD,
-    }
-)
-
-_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+import validate_e01_operator_review as validator  # noqa: E402
 
 
-@dataclass(frozen=True)
-class ValidationResult:
-    """Resultado determinístico e fail-closed da validação de `operator-review.json`."""
-
-    ok: bool
-    is_approved: bool
-    errors: tuple[str, ...]
-
-
-def load_operator_review_template() -> dict[str, Any]:
-    """Carrega `config/e01-operator-review-template.json` diretamente do repositório."""
+def _load_template() -> dict[str, Any]:
     return json.loads(TEMPLATE_PATH.read_text(encoding="utf-8"))
 
 
-def _is_non_empty_str(value: Any) -> bool:
-    return isinstance(value, str) and bool(value.strip())
-
-
-def _is_valid_iso8601_with_tz(value: Any) -> bool:
-    if not isinstance(value, str) or "T" not in value:
-        return False
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return False
-    return parsed.tzinfo is not None and parsed.utcoffset() is not None
-
-
-def _append_unique(errors: list[str], code: str) -> None:
-    if code not in errors:
-        errors.append(code)
-
-
-def validate_operator_review(
-    record: Mapping[str, Any],
-    *,
-    frozen_template: Mapping[str, Any] | None = None,
-) -> ValidationResult:
-    """Valida um registro `operator-review.json` em memória de forma fail-closed.
-
-    Args:
-        record: Dicionário com os campos do registro de revisão humana E01.
-        frozen_template: Modelo congelado opcional para impedir deriva de
-            `cohort`, `kit_version`, `kit_revision` e `kit_sha256`.
-
-    Returns:
-        `ValidationResult` com `ok=True` apenas quando nenhuma regra é violada
-        e `is_approved=True` exclusivamente para aprovação explícita e completa.
-    """
-    errors: list[str] = []
-
-    keys = set(record.keys())
-    if not REQUIRED_KEYS.issubset(keys):
-        _append_unique(errors, ERR_MISSING_REQUIRED_KEYS)
-    if keys - REQUIRED_KEYS:
-        _append_unique(errors, ERR_UNKNOWN_KEYS)
-
-    schema_version = record.get("schema_version")
-    if type(schema_version) is not int or schema_version != SCHEMA_VERSION:
-        _append_unique(errors, ERR_INVALID_SCHEMA_VERSION)
-
-    if record.get("record_type") != EXPECTED_RECORD_TYPE:
-        _append_unique(errors, ERR_INVALID_RECORD_TYPE)
-
-    if not _is_non_empty_str(record.get("cohort")) or not _is_non_empty_str(
-        record.get("kit_version")
-    ):
-        _append_unique(errors, ERR_INVALID_KIT_METADATA)
-
-    kit_revision = record.get("kit_revision")
-    if type(kit_revision) is not int or kit_revision < 1:
-        _append_unique(errors, ERR_INVALID_KIT_METADATA)
-
-    kit_sha256 = record.get("kit_sha256")
-    if not isinstance(kit_sha256, str) or not _SHA256_HEX_RE.fullmatch(kit_sha256):
-        _append_unique(errors, ERR_INVALID_KIT_SHA256)
-
-    if frozen_template is not None:
-        for key in FROZEN_KIT_KEYS:
-            if record.get(key) != frozen_template.get(key):
-                _append_unique(errors, ERR_FROZEN_KIT_MISMATCH)
-
-    roles = [record.get("operator"), record.get("observer"), record.get("reviewer")]
-    roles_valid = all(_is_non_empty_str(role) for role in roles)
-    if not roles_valid:
-        _append_unique(errors, ERR_INVALID_ROLE)
-
-    independent_review = record.get("independent_review")
-    if type(independent_review) is not bool:
-        _append_unique(errors, ERR_INVALID_INDEPENDENT_REVIEW_TYPE)
-    elif independent_review is True and roles_valid:
-        normalized_roles = {str(role).strip().casefold() for role in roles}
-        if len(normalized_roles) < 3:
-            _append_unique(errors, ERR_SPOOFED_INDEPENDENT_REVIEW)
-
-    tutorial_read = record.get("tutorial_read")
-    if tutorial_read is not None and type(tutorial_read) is not bool:
-        _append_unique(errors, ERR_INVALID_TUTORIAL_READ_TYPE)
-
-    reviewed_at = record.get("reviewed_at")
-    if reviewed_at is not None and not _is_valid_iso8601_with_tz(reviewed_at):
-        _append_unique(errors, ERR_INVALID_REVIEWED_AT)
-
-    status = record.get("status")
-    decision = record.get("decision")
-    observations = record.get("observations")
-
-    if not isinstance(status, str) or status not in ALLOWED_STATUSES:
-        _append_unique(errors, ERR_INVALID_STATUS)
-        return ValidationResult(ok=False, is_approved=False, errors=tuple(errors))
-
-    if decision is not None and (
-        not isinstance(decision, str) or decision not in ALLOWED_DECISIONS
-    ):
-        _append_unique(errors, ERR_INVALID_DECISION)
-        if status == "APPROVED":
-            _append_unique(errors, ERR_IMPLICIT_APPROVAL_FROM_SUBTEXT)
-
-    expected_decision = STATUS_TO_EXPECTED_DECISION[status]
-
-    if status == "PENDING_HUMAN_REVIEW":
-        if decision is not None:
-            _append_unique(errors, ERR_STATUS_DECISION_MISMATCH)
-    elif status == "APPROVED":
-        if decision is None:
-            _append_unique(errors, ERR_NULL_AS_APPROVAL)
-            if _is_non_empty_str(observations):
-                _append_unique(errors, ERR_IMPLICIT_APPROVAL_FROM_SUBTEXT)
-        elif decision != expected_decision and decision in ALLOWED_DECISIONS:
-            _append_unique(errors, ERR_STATUS_DECISION_MISMATCH)
-
-        if tutorial_read is not True:
-            _append_unique(errors, ERR_MISSING_TUTORIAL_READ_CONFIRMATION)
-
-        if reviewed_at is None:
-            _append_unique(errors, ERR_INVALID_REVIEWED_AT)
-
-        for field in (
-            "expected_hash_source",
-            "tutorial_reference",
-            "human_record_reference",
-        ):
-            if not _is_non_empty_str(record.get(field)):
-                _append_unique(errors, ERR_MISSING_REQUIRED_FIELD)
-    else:
-        # REJECTED ou CHANGES_REQUESTED exigem decisão explícita correspondente,
-        # timestamp com fuso horário, referência humana e justificativa.
-        if decision != expected_decision:
-            _append_unique(errors, ERR_STATUS_DECISION_MISMATCH)
-        if reviewed_at is None:
-            _append_unique(errors, ERR_INVALID_REVIEWED_AT)
-        for field in ("observations", "human_record_reference"):
-            if not _is_non_empty_str(record.get(field)):
-                _append_unique(errors, ERR_MISSING_REQUIRED_FIELD)
-
-    ok = len(errors) == 0
-    is_approved = ok and status == "APPROVED" and decision == "APPROVE"
-    return ValidationResult(ok=ok, is_approved=is_approved, errors=tuple(errors))
-
-
-def _make_explicit_approval_record(
-    *,
-    independent_review: bool = False,
-    operator: str = "admin",
-    observer: str = "admin",
-    reviewer: str = "admin",
-) -> dict[str, Any]:
-    record = load_operator_review_template()
+def _make_valid_approved_record() -> dict[str, Any]:
+    record = _load_template()
     record.update(
         {
             "status": "APPROVED",
-            "operator": operator,
-            "observer": observer,
-            "reviewer": reviewer,
-            "independent_review": independent_review,
-            "expected_hash_source": "SHA256SUMS publicado no manifesto congelado da coorte E01",
-            "tutorial_read": True,
-            "tutorial_reference": "TUTORIAL.md@e01-kit-0.1.0-rev1",
             "decision": "APPROVE",
-            "reviewed_at": "2026-10-21T18:30:00Z",
-            "observations": "Revisão explícita concluída sem ressalvas quanto ao material.",
-            "environment_record_reference": None,
-            "human_record_reference": "docs/E01-REVIEW-INTAKE-2026-10-21.md#decisao-humana",
+            "independent_review": False,
+            "expected_hash_source": "docs/E01-CLEAN-INSTALL-RUNBOOK.md#sha256-kit-0.1.0",
+            "tutorial_read": True,
+            "tutorial_reference": "TUTORIAL.md (kit 0.1.0 rev 1)",
+            "reviewed_at": "2026-10-21T18:45:00Z",
+            "observations": (
+                "Leitura integral do TUTORIAL.md concluída; comandos, códigos de saída 0/1/2 e "
+                "limites de inclusão MMR conferidos. Esta aprovação documental não constitui "
+                "aprovação do ensaio técnico nem certificação de segurança."
+            ),
+            "human_record_reference": "docs/E01-REVIEW-INTAKE-2026-10-21.md",
         }
     )
     return record
 
 
-def test_template_file_is_valid_pending_and_not_approved() -> None:
-    """Valida diretamente `config/e01-operator-review-template.json` no repositório."""
-    template = load_operator_review_template()
-
-    assert set(template.keys()) == REQUIRED_KEYS
-    assert template["schema_version"] == 1
-    assert template["record_type"] == "operator_review"
-    assert template["status"] == "PENDING_HUMAN_REVIEW"
-    assert template["independent_review"] is False
-    assert template["decision"] is None
-    assert template["tutorial_read"] is None
-    assert template["reviewed_at"] is None
-
-    result = validate_operator_review(template, frozen_template=template)
-    assert result.ok is True
-    assert result.is_approved is False
-    assert result.errors == ()
-
-
-def test_partial_favorable_notes_remain_pending_and_not_approved() -> None:
-    """Notas favoráveis parciais (E01-REVIEW-INTAKE-2026-10-21) mantêm status pendente."""
-    template = load_operator_review_template()
-    partial_intake = dict(template)
-    partial_intake["observations"] = (
-        "Comentários favoráveis sobre o tutorial do kit 0.1.0: runtime Node incluído, "
-        "verificação local MCP/WASM, códigos de saída 0/1/2 e limites MMR."
+def test_public_contract_types_and_signature() -> None:
+    assert dataclasses.is_dataclass(validator.ReviewValidationResult)
+    result = validator.ReviewValidationResult(
+        valid=False,
+        status="PENDING_HUMAN_REVIEW",
+        decision=None,
+        is_pending=True,
+        reason_codes=(validator.E01_PENDING_NOT_ALLOWED,),
+        errors=("Registro pendente bloqueado em modo fail-closed.",),
     )
+    assert result.to_dict()["valid"] is False
+    assert result.to_dict()["reason_codes"] == [validator.E01_PENDING_NOT_ALLOWED]
 
-    result = validate_operator_review(partial_intake, frozen_template=template)
-    assert result.ok is True
-    assert result.is_approved is False
-    assert result.errors == ()
+    sig = inspect.signature(validator.validate_operator_review)
+    assert list(sig.parameters.keys()) == ["record", "allow_pending"]
+    assert sig.parameters["allow_pending"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert sig.parameters["allow_pending"].default is False
+
+
+def test_deterministic_rejection_codes_catalog() -> None:
+    expected_codes = {
+        "E01_INVALID_SCHEMA",
+        "E01_MISSING_REQUIRED_FIELDS",
+        "E01_INVALID_KIT_SHA256",
+        "E01_INVALID_STATUS",
+        "E01_INVALID_DECISION",
+        "E01_STATUS_DECISION_MISMATCH",
+        "E01_PENDING_NOT_ALLOWED",
+        "E01_IMPLICIT_APPROVAL_SUBTEXT",
+        "E01_UNCONFIRMED_TUTORIAL_READ",
+        "E01_MISSING_OR_INVALID_REVIEWED_AT",
+        "E01_MISSING_EXPECTED_HASH_SOURCE",
+        "E01_MISSING_REFERENCES",
+        "E01_SPOOFED_INDEPENDENT_REVIEW",
+        "E01_INSUFFICIENT_OBSERVATIONS",
+        "E01_SCOPE_PROMOTION_BLOCKED",
+    }
+    assert expected_codes.issubset(validator.REJECTION_CODES)
+    for code in validator.REJECTION_CODES:
+        assert code.startswith("E01_")
+        assert getattr(validator, code) == code
 
 
 def test_rejects_implicit_approval_from_subtext_and_spoofed_independent_review() -> None:
-    """Rejeita aprovação por subtexto favorável e `independent_review=True` forjado."""
-    template = load_operator_review_template()
-
-    # Caso 1: notas favoráveis + status APPROVED com decision=None (subtexto + null)
-    subtext_null_record = dict(template)
-    subtext_null_record["status"] = "APPROVED"
-    subtext_null_record["observations"] = (
-        "Análise favorável do tutorial e dos códigos de saída 0/1/2; parece tudo certo."
+    # 1) Subtexto favorável sem decisão explícita (cenário real de E01-REVIEW-INTAKE-2026-10-21.md).
+    subtext_pending = _load_template()
+    subtext_pending["observations"] = (
+        "Análise favorável: tutorial claro e completo, runtime Node incluído, tudo certo."
     )
-    subtext_null_result = validate_operator_review(subtext_null_record, frozen_template=template)
-    assert subtext_null_result.ok is False
-    assert subtext_null_result.is_approved is False
-    assert ERR_NULL_AS_APPROVAL in subtext_null_result.errors
-    assert ERR_IMPLICIT_APPROVAL_FROM_SUBTEXT in subtext_null_result.errors
-    assert ERR_MISSING_TUTORIAL_READ_CONFIRMATION in subtext_null_result.errors
-    assert ERR_INVALID_REVIEWED_AT in subtext_null_result.errors
-    assert ERR_MISSING_REQUIRED_FIELD in subtext_null_result.errors
+    res_subtext = validator.validate_operator_review(subtext_pending)
+    assert res_subtext.valid is False
+    assert validator.E01_PENDING_NOT_ALLOWED in res_subtext.reason_codes
+    assert validator.E01_IMPLICIT_APPROVAL_SUBTEXT in res_subtext.reason_codes
 
-    # Caso 2: decisão informal em texto livre tentando passar como aprovação
-    informal_decision_record = _make_explicit_approval_record()
-    informal_decision_record["decision"] = "análise favorável / LGTM"
-    informal_result = validate_operator_review(informal_decision_record, frozen_template=template)
-    assert informal_result.ok is False
-    assert informal_result.is_approved is False
-    assert ERR_INVALID_DECISION in informal_result.errors
-    assert ERR_IMPLICIT_APPROVAL_FROM_SUBTEXT in informal_result.errors
+    # 2) Tentativa de tratar decision=null como aprovação em status=APPROVED.
+    null_as_approval = _make_valid_approved_record()
+    null_as_approval["decision"] = None
+    res_null = validator.validate_operator_review(null_as_approval)
+    assert res_null.valid is False
+    assert validator.E01_STATUS_DECISION_MISMATCH in res_null.reason_codes
+    assert validator.E01_IMPLICIT_APPROVAL_SUBTEXT in res_null.reason_codes
 
-    # Caso 3: `independent_review=True` com todos os papéis atribuídos a `admin`
-    spoofed_all_admin = _make_explicit_approval_record(
-        independent_review=True,
-        operator="admin",
-        observer="admin",
-        reviewer="admin",
-    )
-    spoofed_all_result = validate_operator_review(spoofed_all_admin, frozen_template=template)
-    assert spoofed_all_result.ok is False
-    assert spoofed_all_result.is_approved is False
-    assert ERR_SPOOFED_INDEPENDENT_REVIEW in spoofed_all_result.errors
+    # 3) Aprovação sem tutorial_read=True (incluindo string "true" não booleana).
+    for bad_read in (None, False, "true", 1):
+        rec_read = _make_valid_approved_record()
+        rec_read["tutorial_read"] = bad_read
+        res_read = validator.validate_operator_review(rec_read)
+        assert res_read.valid is False
+        assert validator.E01_UNCONFIRMED_TUTORIAL_READ in res_read.reason_codes
+        assert validator.E01_IMPLICIT_APPROVAL_SUBTEXT in res_read.reason_codes
 
-    # Caso 4: coincidência parcial com variação de maiúsculas/espaços (`Admin` == `admin`)
-    spoofed_partial = _make_explicit_approval_record(
-        independent_review=True,
-        operator="alice",
-        observer="bob",
-        reviewer=" Alice ",
-    )
-    spoofed_partial_result = validate_operator_review(spoofed_partial, frozen_template=template)
-    assert spoofed_partial_result.ok is False
-    assert spoofed_partial_result.is_approved is False
-    assert ERR_SPOOFED_INDEPENDENT_REVIEW in spoofed_partial_result.errors
+    # 4) Aprovação com reviewed_at nulo ou sem fuso horário explícito.
+    for bad_ts in (None, "", "2026-10-21", "2026-10-21T18:45:00"):
+        rec_ts = _make_valid_approved_record()
+        rec_ts["reviewed_at"] = bad_ts
+        res_ts = validator.validate_operator_review(rec_ts)
+        assert res_ts.valid is False
+        assert validator.E01_MISSING_OR_INVALID_REVIEWED_AT in res_ts.reason_codes
+        assert validator.E01_IMPLICIT_APPROVAL_SUBTEXT in res_ts.reason_codes
 
+    # 5) Aprovação com expected_hash_source vazio/nulo.
+    for bad_source in (None, "", "   ", "TODO"):
+        rec_src = _make_valid_approved_record()
+        rec_src["expected_hash_source"] = bad_source
+        res_src = validator.validate_operator_review(rec_src)
+        assert res_src.valid is False
+        assert validator.E01_MISSING_EXPECTED_HASH_SOURCE in res_src.reason_codes
 
-def test_rejects_null_as_approval_across_required_fields() -> None:
-    """`null` em qualquer campo obrigatório de revisão nunca pode resultar em aprovação."""
-    template = load_operator_review_template()
+    # 6) Conflito de papéis com independent_review=True (operator == reviewer e observer == reviewer).
+    spoofed_operator = _make_valid_approved_record()
+    spoofed_operator["operator"] = " Admin "
+    spoofed_operator["observer"] = "observador-externo"
+    spoofed_operator["reviewer"] = "admin"
+    spoofed_operator["independent_review"] = True
+    res_spoof_op = validator.validate_operator_review(spoofed_operator)
+    assert res_spoof_op.valid is False
+    assert validator.E01_SPOOFED_INDEPENDENT_REVIEW in res_spoof_op.reason_codes
 
-    null_expectations: tuple[tuple[str, str], ...] = (
-        ("decision", ERR_NULL_AS_APPROVAL),
-        ("tutorial_read", ERR_MISSING_TUTORIAL_READ_CONFIRMATION),
-        ("reviewed_at", ERR_INVALID_REVIEWED_AT),
-        ("expected_hash_source", ERR_MISSING_REQUIRED_FIELD),
-        ("tutorial_reference", ERR_MISSING_REQUIRED_FIELD),
-        ("human_record_reference", ERR_MISSING_REQUIRED_FIELD),
-    )
-
-    for field, expected_error in null_expectations:
-        record = _make_explicit_approval_record()
-        record[field] = None
-        result = validate_operator_review(record, frozen_template=template)
-        assert result.ok is False, f"Campo {field}=None deveria falhar fechado"
-        assert result.is_approved is False
-        assert expected_error in result.errors
-
-    # `tutorial_read=False` também nunca aprova
-    unread_record = _make_explicit_approval_record()
-    unread_record["tutorial_read"] = False
-    unread_result = validate_operator_review(unread_record, frozen_template=template)
-    assert unread_result.ok is False
-    assert unread_result.is_approved is False
-    assert ERR_MISSING_TUTORIAL_READ_CONFIRMATION in unread_result.errors
+    spoofed_observer = _make_valid_approved_record()
+    spoofed_observer["operator"] = "operador-1"
+    spoofed_observer["observer"] = "AUDITOR-01"
+    spoofed_observer["reviewer"] = "  auditor-01  "
+    spoofed_observer["independent_review"] = True
+    res_spoof_obs = validator.validate_operator_review(spoofed_observer)
+    assert res_spoof_obs.valid is False
+    assert validator.E01_SPOOFED_INDEPENDENT_REVIEW in res_spoof_obs.reason_codes
 
 
-def test_accepts_explicit_approval_with_non_independent_roles() -> None:
-    """Aceita aprovação explícita completa quando `independent_review=False` é honesto."""
-    template = load_operator_review_template()
-    record = _make_explicit_approval_record(independent_review=False)
+def test_template_pending_state_remains_valid_without_promoting_approval() -> None:
+    template = _load_template()
 
-    result = validate_operator_review(record, frozen_template=template)
-    assert result.ok is True
-    assert result.is_approved is True
-    assert result.errors == ()
+    # Sem allow_pending: falha fechado (rc=1 na CLI).
+    strict_result = validator.validate_operator_review(template)
+    assert strict_result.valid is False
+    assert strict_result.is_pending is True
+    assert strict_result.status == "PENDING_HUMAN_REVIEW"
+    assert strict_result.decision is None
+    assert validator.E01_PENDING_NOT_ALLOWED in strict_result.reason_codes
+
+    # Com allow_pending=True: válido como pendente, sem jamais promover para APPROVED/APPROVE.
+    pending_result = validator.validate_operator_review(template, allow_pending=True)
+    assert pending_result.valid is True
+    assert pending_result.is_pending is True
+    assert pending_result.status == "PENDING_HUMAN_REVIEW"
+    assert pending_result.decision is None
+    assert pending_result.reason_codes == ()
+
+    # Mesmo com allow_pending=True, conflito de independência continua bloqueado fail-closed.
+    spoofed_pending = copy.deepcopy(template)
+    spoofed_pending["independent_review"] = True
+    res_spoof_pending = validator.validate_operator_review(spoofed_pending, allow_pending=True)
+    assert res_spoof_pending.valid is False
+    assert validator.E01_SPOOFED_INDEPENDENT_REVIEW in res_spoof_pending.reason_codes
 
 
-def test_accepts_explicit_approval_with_distinct_independent_roles() -> None:
-    """Aceita `independent_review=True` somente quando os três papéis são distintos."""
-    template = load_operator_review_template()
-    record = _make_explicit_approval_record(
-        independent_review=True,
-        operator="op-c01",
-        observer="obs-c01",
-        reviewer="rev-c01",
-    )
+def test_enforces_substantive_observations_and_blocks_scope_promotion() -> None:
+    # Placeholder ou observações curtas (< 20 chars) são rejeitadas em decisões finais.
+    for bad_obs in (None, "", "OK", "LGTM", "TODO: preencher depois", "aaaaaaaaaaaaaaaaaaaa"):
+        rec = _make_valid_approved_record()
+        rec["observations"] = bad_obs
+        res = validator.validate_operator_review(rec)
+        assert res.valid is False
+        assert validator.E01_INSUFFICIENT_OBSERVATIONS in res.reason_codes
 
-    result = validate_operator_review(record, frozen_template=template)
-    assert result.ok is True
-    assert result.is_approved is True
-    assert result.errors == ()
-
-
-def test_accepts_explicit_reject_and_request_changes_transitions() -> None:
-    """Aceita transições explícitas de rejeição e solicitação de alterações sem aprovar."""
-    template = load_operator_review_template()
-
-    for status, decision in (
-        ("REJECTED", "REJECT"),
-        ("CHANGES_REQUESTED", "REQUEST_CHANGES"),
+    # Promoção afirmativa de revisão documental para certificação de segurança / ensaio técnico.
+    for promoted_obs in (
+        "Tutorial revisado com sucesso; este registro constitui certificação de segurança do kit.",
+        "Leitura concluída e validada; declaramos aprovação do ensaio técnico de instalação limpa.",
     ):
-        record = _make_explicit_approval_record()
-        record["status"] = status
-        record["decision"] = decision
-        record["reviewed_at"] = "2026-10-21T15:00:00-03:00"
-        record["observations"] = "Necessário esclarecer pré-requisitos da VM limpa."
+        rec = _make_valid_approved_record()
+        rec["observations"] = promoted_obs
+        res = validator.validate_operator_review(rec)
+        assert res.valid is False
+        assert validator.E01_SCOPE_PROMOTION_BLOCKED in res.reason_codes
 
-        result = validate_operator_review(record, frozen_template=template)
-        assert result.ok is True
-        assert result.is_approved is False
-        assert result.errors == ()
+    # Ressalva negativa explícita preservando limites deve ser aceita.
+    valid_rec = _make_valid_approved_record()
+    res_valid = validator.validate_operator_review(valid_rec)
+    assert res_valid.valid is True
+    assert res_valid.reason_codes == ()
 
 
-def test_rejects_naive_timestamp_invalid_sha256_and_frozen_kit_drift() -> None:
-    """Rejeita timestamp sem fuso, SHA-256 inválido, deriva do kit congelado e campos extras."""
-    template = load_operator_review_template()
+def test_accepts_valid_final_decisions_and_independent_roles() -> None:
+    # Aprovação com papéis realmente distintos e independent_review=True.
+    independent_approved = _make_valid_approved_record()
+    independent_approved["operator"] = "operador-alpha"
+    independent_approved["observer"] = "observador-beta"
+    independent_approved["reviewer"] = "revisor-gamma"
+    independent_approved["independent_review"] = True
+    independent_approved["reviewed_at"] = "2026-10-21T15:45:00-03:00"
+    res_ind = validator.validate_operator_review(independent_approved)
+    assert res_ind.valid is True
+    assert res_ind.is_pending is False
 
-    # Timestamp sem fuso horário explícito
-    naive_ts = _make_explicit_approval_record()
-    naive_ts["reviewed_at"] = "2026-10-21T18:30:00"
-    res_naive = validate_operator_review(naive_ts, frozen_template=template)
-    assert res_naive.ok is False
-    assert res_naive.is_approved is False
-    assert ERR_INVALID_REVIEWED_AT in res_naive.errors
+    # Decisões REJECT e REQUEST_CHANGES com campos válidos.
+    for status, decision in (("REJECTED", "REJECT"), ("CHANGES_REQUESTED", "REQUEST_CHANGES")):
+        rec = _make_valid_approved_record()
+        rec["status"] = status
+        rec["decision"] = decision
+        rec["observations"] = (
+            "Foram identificados comandos desatualizados no passo 3 do tutorial que precisam "
+            "de correção antes de nova submissão."
+        )
+        res = validator.validate_operator_review(rec)
+        assert res.valid is True
+        assert res.status == status
+        assert res.decision == decision
 
-    # Apenas data sem hora
-    date_only = _make_explicit_approval_record()
-    date_only["reviewed_at"] = "2026-10-21"
-    res_date = validate_operator_review(date_only, frozen_template=template)
-    assert res_date.ok is False
-    assert ERR_INVALID_REVIEWED_AT in res_date.errors
 
-    # SHA-256 fora do formato de 64 hexadecimais e divergência do kit congelado
-    bad_hash = _make_explicit_approval_record()
+def test_cli_exit_codes_for_template_and_malformed_json() -> None:
+    proc_allow = subprocess.run(
+        [sys.executable, str(VALIDATOR_SCRIPT), str(TEMPLATE_PATH), "--allow-pending"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_allow.returncode == 0, proc_allow.stderr
+
+    proc_strict = subprocess.run(
+        [sys.executable, str(VALIDATOR_SCRIPT), str(TEMPLATE_PATH)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_strict.returncode == 1
+    assert validator.E01_PENDING_NOT_ALLOWED in proc_strict.stderr
+
+    with tempfile.TemporaryDirectory() as td:
+        broken_file = Path(td) / "broken.json"
+        broken_file.write_text("{json invalido", encoding="utf-8")
+        proc_broken = subprocess.run(
+            [sys.executable, str(VALIDATOR_SCRIPT), str(broken_file), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_broken.returncode == 1
+        payload = json.loads(proc_broken.stdout)
+        assert payload["valid"] is False
+        assert validator.E01_INVALID_SCHEMA in payload["reason_codes"]
+
+
+def test_partial_favorable_notes_remain_pending_and_not_approved() -> None:
+    """Notas favoráveis em recebimento parcial permanecem pendentes e não aprovam."""
+    partial = _load_template()
+    partial["observations"] = (
+        "Análise inicial favorável ao tutorial: claro e completo; sem decisão formal."
+    )
+    partial["human_record_reference"] = "docs/E01-REVIEW-INTAKE-2026-10-21.md"
+
+    pending_res = validator.validate_operator_review(partial, allow_pending=True)
+    assert pending_res.valid is True
+    assert pending_res.is_pending is True
+    assert pending_res.status == "PENDING_HUMAN_REVIEW"
+    assert pending_res.decision is None
+
+    strict_res = validator.validate_operator_review(partial)
+    assert strict_res.valid is False
+    assert validator.E01_PENDING_NOT_ALLOWED in strict_res.reason_codes
+    assert validator.E01_IMPLICIT_APPROVAL_SUBTEXT in strict_res.reason_codes
+
+
+def test_rejects_invalid_sha256_missing_fields_and_null_references() -> None:
+    """Rejeita SHA-256 inválido, campos obrigatórios ausentes e referências nulas na aprovação."""
+    bad_hash = _make_valid_approved_record()
     bad_hash["kit_sha256"] = "not-a-valid-sha256"
-    res_hash = validate_operator_review(bad_hash, frozen_template=template)
-    assert res_hash.ok is False
-    assert ERR_INVALID_KIT_SHA256 in res_hash.errors
-    assert ERR_FROZEN_KIT_MISMATCH in res_hash.errors
+    res_hash = validator.validate_operator_review(bad_hash)
+    assert res_hash.valid is False
+    assert validator.E01_INVALID_KIT_SHA256 in res_hash.reason_codes
 
-    # Campo desconhecido e campo obrigatório ausente (fail-closed)
-    extra_and_missing = _make_explicit_approval_record()
-    extra_and_missing.pop("human_record_reference")
-    extra_and_missing["auto_approved"] = True
-    res_keys = validate_operator_review(extra_and_missing, frozen_template=template)
-    assert res_keys.ok is False
-    assert ERR_MISSING_REQUIRED_KEYS in res_keys.errors
-    assert ERR_UNKNOWN_KEYS in res_keys.errors
+    missing_field = _make_valid_approved_record()
+    missing_field.pop("human_record_reference")
+    res_missing = validator.validate_operator_review(missing_field)
+    assert res_missing.valid is False
+    assert validator.E01_MISSING_REQUIRED_FIELDS in res_missing.reason_codes
+    assert validator.E01_MISSING_REFERENCES in res_missing.reason_codes
+
+    for ref_field in ("tutorial_reference", "human_record_reference"):
+        null_ref = _make_valid_approved_record()
+        null_ref[ref_field] = None
+        res_ref = validator.validate_operator_review(null_ref)
+        assert res_ref.valid is False
+        assert validator.E01_MISSING_REFERENCES in res_ref.reason_codes
 
 
-def test_rejects_non_bool_flags_and_status_decision_mismatch() -> None:
-    """Rejeita coercões de tipo não booleanas e contradições entre `status` e `decision`."""
-    template = load_operator_review_template()
+def test_rejects_non_bool_flags_informal_decisions_and_status_mismatch() -> None:
+    """Rejeita flags não booleanas, decisão informal em texto livre e contradição status/decisão."""
+    for bad_flag in (0, 1, "false", "true", None):
+        rec_flag = _make_valid_approved_record()
+        rec_flag["independent_review"] = bad_flag
+        res_flag = validator.validate_operator_review(rec_flag)
+        assert res_flag.valid is False
+        assert validator.E01_INVALID_SCHEMA in res_flag.reason_codes
 
-    # `tutorial_read="true"` e `independent_review=0` não são booleanos estritos
-    coerced = _make_explicit_approval_record()
-    coerced["tutorial_read"] = "true"
-    coerced["independent_review"] = 0
-    res_coerced = validate_operator_review(coerced, frozen_template=template)
-    assert res_coerced.ok is False
-    assert res_coerced.is_approved is False
-    assert ERR_INVALID_TUTORIAL_READ_TYPE in res_coerced.errors
-    assert ERR_INVALID_INDEPENDENT_REVIEW_TYPE in res_coerced.errors
-    assert ERR_MISSING_TUTORIAL_READ_CONFIRMATION in res_coerced.errors
+    informal_decision = _make_valid_approved_record()
+    informal_decision["decision"] = "APROVADO"
+    res_informal = validator.validate_operator_review(informal_decision)
+    assert res_informal.valid is False
+    assert validator.E01_INVALID_DECISION in res_informal.reason_codes
+    assert validator.E01_STATUS_DECISION_MISMATCH in res_informal.reason_codes
 
-    # `PENDING_HUMAN_REVIEW` não pode carregar `decision="APPROVE"`
-    pending_with_approve = dict(template)
+    pending_with_approve = _load_template()
     pending_with_approve["decision"] = "APPROVE"
-    res_pending = validate_operator_review(pending_with_approve, frozen_template=template)
-    assert res_pending.ok is False
-    assert res_pending.is_approved is False
-    assert ERR_STATUS_DECISION_MISMATCH in res_pending.errors
+    res_pending = validator.validate_operator_review(pending_with_approve, allow_pending=True)
+    assert res_pending.valid is False
+    assert validator.E01_STATUS_DECISION_MISMATCH in res_pending.reason_codes
 
-    # `APPROVED` não pode carregar `decision="REJECT"`
-    approved_with_reject = _make_explicit_approval_record()
+    approved_with_reject = _make_valid_approved_record()
     approved_with_reject["decision"] = "REJECT"
-    res_mismatch = validate_operator_review(approved_with_reject, frozen_template=template)
-    assert res_mismatch.ok is False
-    assert res_mismatch.is_approved is False
-    assert ERR_STATUS_DECISION_MISMATCH in res_mismatch.errors
+    res_mismatch = validator.validate_operator_review(approved_with_reject)
+    assert res_mismatch.valid is False
+    assert validator.E01_STATUS_DECISION_MISMATCH in res_mismatch.reason_codes
 
-    # Todos os códigos de erro emitidos pertencem ao catálogo canônico
-    for res in (res_coerced, res_pending, res_mismatch):
-        assert set(res.errors).issubset(ERROR_CODES)
+    for res in (res_informal, res_pending, res_mismatch):
+        assert set(res.reason_codes).issubset(validator.REJECTION_CODES)
 
 
 def load_tests(
@@ -564,7 +351,6 @@ def load_tests(
     tests: unittest.TestSuite,
     pattern: str | None,
 ) -> unittest.TestSuite:
-    """Expõe as funções `test_*` ao `unittest.TestLoader` (paridade com o CI)."""
     del loader, tests, pattern
     suite = unittest.TestSuite()
     for name, obj in sorted(globals().items()):
