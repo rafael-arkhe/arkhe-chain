@@ -60,6 +60,7 @@ from arkhe_runtime.universal_systems_foundry_mvp_contracts import (
     UsfSchemaValidationError,
     canonicalize_raw_json_usf_canon_1,
     canonicalize_usf_canon_1,
+    parse_json_strict,
     sha256_bytes,
     validate_usf_schema,
 )
@@ -635,6 +636,29 @@ def test_adv_12_canonicalization_nfc_jcs_fail_closed() -> None:
     _, d1 = canonicalize_raw_json_usf_canon_1('{"b": 2, "a": "ação"}')
     _, d2 = canonicalize_raw_json_usf_canon_1('{"a": "ação", "b": 2}')
     assert d1 == d2
+
+
+def test_parse_json_strict_and_canonicalize_reject_f01_vectors() -> None:
+    """`parse_json_strict` e `canonicalize_raw_json_usf_canon_1` rejeitam vetores F0.1 fail-closed."""
+    for raw_vector in (
+        '{"x": NaN}',
+        '{"x": Infinity}',
+        '{"x": 1e309}',
+        '{"a": "\\ud800"}',
+    ):
+        with pytest.raises(UsfCanonicalizationError) as exc_invalid:
+            parse_json_strict(raw_vector)
+        assert exc_invalid.value.reason_code == "INVALID_JSON"
+
+    # Colisão de chaves após normalização Unicode NFC (`café` composto vs decomposto)
+    with pytest.raises(UsfCanonicalizationError) as exc_nfc_collision:
+        parse_json_strict('{"caf\\u00e9": 1, "cafe\\u0301": 2}')
+    assert exc_nfc_collision.value.reason_code == "DUPLICATE_JSON_KEY"
+
+    # Surrogate isolado deve levantar UsfCanonicalizationError (nunca UnicodeEncodeError)
+    with pytest.raises(UsfCanonicalizationError) as exc_surrogate:
+        canonicalize_raw_json_usf_canon_1('{"a": "\\ud800"}')
+    assert exc_surrogate.value.reason_code == "INVALID_JSON"
 
 
 # =============================================================================

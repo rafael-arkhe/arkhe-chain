@@ -229,7 +229,7 @@ RESET_LOCK_TIMEOUT_RE = re.compile(
     re.IGNORECASE,
 )
 LOCK_TIMEOUT_VALUE_RE = re.compile(
-    r"^\s*(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>us|ms|s|min|h|d)?\s*$",
+    r"^\s*(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>us|ms|s|min)?\s*$",
     re.IGNORECASE,
 )
 _LOCK_TIMEOUT_UNIT_MS: dict[str, Decimal] = {
@@ -237,8 +237,6 @@ _LOCK_TIMEOUT_UNIT_MS: dict[str, Decimal] = {
     "ms": Decimal("1"),
     "s": Decimal("1000"),
     "min": Decimal("60000"),
-    "h": Decimal("3600000"),
-    "d": Decimal("86400000"),
 }
 DDL_STATEMENT_RE = re.compile(
     r"\b(?:ALTER\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX|CREATE\s+TABLE|DROP\s+TABLE|TRUNCATE)\b",
