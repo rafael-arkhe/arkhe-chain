@@ -1186,7 +1186,7 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
         default=None,
         help=(
             "Caminho para arquivo JSON contendo SignedAdversarialResultsAttestation assinada "
-            "em Ed25519 com H-173..H-184 e as 16 fronteiras canônicas de persistência."
+            f"em Ed25519 com H-173..H-184 e as {len(CANONICAL_FAULT_BOUNDARY_IDS)} fronteiras canônicas de persistência."
         ),
     )
     parser.add_argument(
@@ -1347,7 +1347,7 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
                 "validada via --adversarial-results."
             ),
             "G2": (
-                f"Matriz canônica de falhas ({len(fault_outcomes)}/16 fronteiras reais) e "
+                f"Matriz canônica de falhas ({len(fault_outcomes)}/{len(CANONICAL_FAULT_BOUNDARY_IDS)} fronteiras reais) e "
                 "concorrência multiprocesso validadas (H-180, H-183)."
             ),
             "G3": g3_detail,

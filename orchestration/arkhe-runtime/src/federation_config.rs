@@ -1,6 +1,7 @@
 //! Contratos de configuração, erros fail-closed e tipos públicos da federação L10 (`arkhe-runtime`).
 
 use crate::emergent_aggregator::EmergentPolicyBudget;
+use crate::federation_wal::{DurabilityPolicyError, DurabilityProfile, ENV_DURABILITY_PROFILE};
 use arkhe_core::formal_proof::AuthorityToken as CoreAuthorityToken;
 use arkhe_federation_proto::{
     validate_workload_identity_against_trusted, validate_workload_identity_binding,
@@ -101,6 +102,8 @@ pub struct FederationConfig {
     pub local_workload_identity: Option<WorkloadIdentityBinding>,
     /// Lista fechada de identidades de workload confiáveis aceitas pelo hub em modo fail-closed.
     pub trusted_workloads: Vec<WorkloadIdentityBinding>,
+    /// Perfil de durabilidade explícito do coordenador (`None` resolve via `ARKHE_DURABILITY_PROFILE`).
+    pub durability_profile: Option<DurabilityProfile>,
 }
 
 /// Fail-closed errors returned when any layer of the federated pipeline rejects or fails.
@@ -547,6 +550,16 @@ impl FederationConfig {
         Ok(())
     }
 
+    /// Resolve o [`DurabilityProfile`] efetivo do coordenador em modo fail-closed:
+    /// usa `self.durability_profile` quando configurado explicitamente ou delega para
+    /// [`DurabilityProfile::from_env`] (`ARKHE_DURABILITY_PROFILE`).
+    pub fn resolved_durability_profile(&self) -> Result<DurabilityProfile, DurabilityPolicyError> {
+        match self.durability_profile {
+            Some(profile) => Ok(profile),
+            None => DurabilityProfile::from_env(),
+        }
+    }
+
     /// Valida em modo fail-closed a atestação de workload obrigatória para execução em produção.
     ///
     /// Exige:
@@ -820,6 +833,12 @@ impl FederationConfig {
             }
             _ => DEFAULT_CASCADE_REVOCATION_SLA_MS,
         };
+        let durability_profile = match env::var(ENV_DURABILITY_PROFILE) {
+            Ok(raw) if !raw.trim().is_empty() => {
+                Some(DurabilityProfile::parse_str(&raw).map_err(|e| e.to_string())?)
+            }
+            _ => None,
+        };
         let quorum_n = regional_hubs.len();
         let cfg = Self {
             instance_id,
@@ -842,6 +861,7 @@ impl FederationConfig {
             cascade_revocation_sla_ms,
             local_workload_identity: Some(local_workload_identity),
             trusted_workloads,
+            durability_profile,
         };
         cfg.validate().map_err(|e| e.to_string())?;
         cfg.validate_production_workload_attestation()?;
@@ -1330,6 +1350,7 @@ mod tests {
             cascade_revocation_sla_ms: DEFAULT_CASCADE_REVOCATION_SLA_MS,
             local_workload_identity: None,
             trusted_workloads: vec![],
+            durability_profile: None,
         };
 
         // 1. Ausente -> Err

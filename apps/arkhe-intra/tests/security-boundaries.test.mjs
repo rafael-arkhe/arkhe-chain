@@ -962,4 +962,378 @@ test('test_api_and_login_rate_limit_fail_closed_returns_429_with_retry_after_and
   }
 });
 
+test('GET /api/usf/snapshot: owner-gated 403, fail-closed 503, rate limit 429 com Retry-After e auditoria estruturada em acessos negados', async () => {
+  const { existsSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const credentialsPath = join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json');
+  if (!existsSync(credentialsPath)) {
+    execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/setup.mjs', import.meta.url))], {
+      env: process.env,
+      stdio: 'pipe',
+    });
+  }
+  const { login } = await import('../lib/auth.mjs');
+  const { db, events } = await import('../lib/store.mjs');
+  const { configureAuthProtection, resetAuthProtection } = await import('../lib/auth-protection.mjs');
+
+  db().exec('DELETE FROM login_attempts');
+  const credentials = JSON.parse(readFileSync(credentialsPath));
+  const authorCred = credentials.find(c => c.email === 'author@arkhe.local');
+  const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
+  const authorSession = await login(authorCred.email, authorCred.password);
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
+
+  let nowMs = 1_760_000_000_000;
+  const prevDevRoot = process.env.ARKHE_DEVELOPMENT_ROOT;
+  const brokenRoot = mkdtempSync(join(tmpdir(), 'arkhe-usf-broken-'));
+
+  try {
+    configureAuthProtection({
+      now: () => nowMs,
+      policies: {
+        apiSensitive: { name: 'api-sensitive', windowMs: 30_000, maxRequests: 2, maxEntries: 64 },
+      },
+    });
+
+    await withRealIntraHttpServer(async baseUrl => {
+      // 1. Sem sessão -> 401 + evento estruturado de auditoria
+      const unauthRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: { 'X-Forwarded-For': '198.51.100.11' },
+      });
+      assert.equal(unauthRes.status, 401, 'GET /api/usf/snapshot sem sessão deve retornar 401');
+
+      // 2. Papel não-owner (author) -> 403 owner-gated + UsfApiErrorPayload + auditoria estruturada
+      const forbiddenRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${authorSession.token}`,
+          'X-Forwarded-For': '198.51.100.12',
+        },
+      });
+      assert.equal(forbiddenRes.status, 403, 'GET /api/usf/snapshot para author deve retornar 403');
+      const forbiddenBody = await forbiddenRes.json();
+      assert.equal(forbiddenBody.code, 'USF_FORBIDDEN');
+      assert.equal(forbiddenBody.status, 403);
+      assert.equal(forbiddenBody.ui_authority, 'Sem autoridade de segurança');
+      assert.equal(forbiddenBody.authority_engine, 'USF-FND-003');
+      assert.equal(forbiddenBody.freeze_gate, 'NOT_AUTHORIZED');
+      assert.equal(forbiddenBody.original_rc4_source_127ed848, 'NOT_RECOVERED');
+      assert.match(forbiddenBody.error, /owner|governança/i);
+
+      // 3. Indisponibilidade fail-closed (503): registry ausente, network_fetch_allowed=true e digest corrompido
+      process.env.ARKHE_DEVELOPMENT_ROOT = brokenRoot;
+      const missingRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.13',
+        },
+      });
+      assert.equal(missingRes.status, 503, 'registry.json ausente deve falhar fechado com 503');
+      const missingBody = await missingRes.json();
+      assert.equal(missingBody.code, 'USF_SNAPSHOT_UNAVAILABLE');
+      assert.equal(missingBody.status, 503);
+      assert.equal(missingBody.ui_authority, 'Sem autoridade de segurança');
+      assert.equal(missingBody.authority_engine, 'USF-FND-003');
+      assert.equal(missingBody.freeze_gate, 'NOT_AUTHORIZED');
+      assert.equal(missingBody.original_rc4_source_127ed848, 'NOT_RECOVERED');
+      assert.ok(!missingBody.error.includes(brokenRoot), 'Erro 503 não deve vazar caminho interno do servidor');
+
+      mkdirSync(join(brokenRoot, 'schemas', 'usf'), { recursive: true });
+      writeFileSync(
+        join(brokenRoot, 'schemas', 'usf', 'registry.json'),
+        JSON.stringify({ network_fetch_allowed: true, schemas: [] }),
+      );
+      const netAllowedRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.14',
+        },
+      });
+      assert.equal(netAllowedRes.status, 503, 'network_fetch_allowed=true deve falhar fechado com 503');
+      const netAllowedBody = await netAllowedRes.json();
+      assert.equal(netAllowedBody.code, 'USF_SNAPSHOT_UNAVAILABLE');
+      assert.match(netAllowedBody.error, /network_fetch_allowed=false/i);
+
+      writeFileSync(join(brokenRoot, 'schemas', 'usf', 'dummy.schema.json'), '{"type":"object"}');
+      writeFileSync(
+        join(brokenRoot, 'schemas', 'usf', 'registry.json'),
+        JSON.stringify({
+          network_fetch_allowed: false,
+          schemas: [
+            {
+              id: 'dummy',
+              file: 'dummy.schema.json',
+              title: 'Dummy',
+              role: 'test',
+              sha256: `sha256:${'0'.repeat(64)}`,
+            },
+          ],
+        }),
+      );
+      const badDigestRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.15',
+        },
+      });
+      assert.equal(badDigestRes.status, 503, 'divergência SHA-256 deve falhar fechado com 503');
+      const badDigestBody = await badDigestRes.json();
+      assert.equal(badDigestBody.code, 'USF_SNAPSHOT_UNAVAILABLE');
+      assert.match(badDigestBody.error, /SHA-256/i);
+
+      // Restaura raiz válida do repositório para validar 200 e rate limit 429
+      if (prevDevRoot === undefined) delete process.env.ARKHE_DEVELOPMENT_ROOT;
+      else process.env.ARKHE_DEVELOPMENT_ROOT = prevDevRoot;
+
+      // 4. Rate limit 429 com Retry-After e auditoria estruturada
+      for (let i = 0; i < 2; i += 1) {
+        const okRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+          headers: {
+            Cookie: `arkhe_session=${ownerSession.token}`,
+            'X-Forwarded-For': '198.51.100.20',
+          },
+        });
+        assert.equal(okRes.status, 200, `requisição owner ${i + 1} dentro da cota deve retornar 200`);
+        const okBody = await okRes.json();
+        assert.equal(okBody.ui_authority, 'Sem autoridade de segurança');
+        assert.equal(okBody.authority_engine, 'USF-FND-003');
+        assert.equal(okBody.freeze_gate, 'NOT_AUTHORIZED');
+        assert.equal(okBody.original_rc4_source_127ed848, 'NOT_RECOVERED');
+      }
+
+      const limitedRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.20',
+        },
+      });
+      assert.equal(limitedRes.status, 429, 'exceder cota de GET /api/usf/snapshot deve retornar 429');
+      const retryAfter = Number(limitedRes.headers.get('retry-after'));
+      assert.ok(Number.isInteger(retryAfter) && retryAfter >= 1, 'cabeçalho Retry-After deve ser inteiro >= 1');
+      assert.equal(limitedRes.headers.get('x-ratelimit-remaining'), '0');
+      const limitedBody = await limitedRes.json();
+      assert.equal(limitedBody.code, 'USF_RATE_LIMITED');
+      assert.equal(limitedBody.status, 429);
+      assert.equal(limitedBody.retryAfterSeconds, retryAfter);
+      assert.equal(limitedBody.ui_authority, 'Sem autoridade de segurança');
+      assert.equal(limitedBody.authority_engine, 'USF-FND-003');
+      assert.equal(limitedBody.freeze_gate, 'NOT_AUTHORIZED');
+      assert.equal(limitedBody.original_rc4_source_127ed848, 'NOT_RECOVERED');
+      assert.match(limitedBody.error, /Muitas requisições/i);
+
+      // 5. Verifica trilha estruturada de auditoria persistida em SQLite (events) para 401, 403 e 429
+      const deniedEvents = events()
+        .map(row => row.event)
+        .filter(ev => ev.action === 'usf_snapshot_access_denied');
+      assert.ok(
+        deniedEvents.some(ev => ev.details?.status === 401 && ev.details?.reason === 'unauthenticated'),
+        'Auditoria deve registrar acesso não autenticado (401) a GET /api/usf/snapshot',
+      );
+      assert.ok(
+        deniedEvents.some(
+          ev =>
+            ev.details?.status === 403 &&
+            ev.details?.reason === 'non_owner' &&
+            ev.details?.actorRole === 'author' &&
+            ev.details?.freeze_gate === 'NOT_AUTHORIZED' &&
+            ev.details?.authority_engine === 'USF-FND-003',
+        ),
+        'Auditoria deve registrar acesso negado não-owner (403) a GET /api/usf/snapshot',
+      );
+      assert.ok(
+        deniedEvents.some(
+          ev =>
+            ev.details?.status === 429 &&
+            ev.details?.reason === 'rate_limited' &&
+            ev.details?.code === 'USF_RATE_LIMITED',
+        ),
+        'Auditoria deve registrar bloqueio por rate limit (429) em GET /api/usf/snapshot',
+      );
+    });
+  } finally {
+    if (prevDevRoot === undefined) delete process.env.ARKHE_DEVELOPMENT_ROOT;
+    else process.env.ARKHE_DEVELOPMENT_ROOT = prevDevRoot;
+    rmSync(brokenRoot, { recursive: true, force: true });
+    resetAuthProtection();
+  }
+});
+
+test('GET /api/usf/snapshot: telemetria viva UsfAcMatrixTelemetryV1 fail-closed (VERIFIED, FAIL_CLOSED_MISSING, FAIL_CLOSED_EXPIRED, FAIL_CLOSED_INVALID)', async () => {
+  const { existsSync, rmSync, writeFileSync } = await import('node:fs');
+  const credentialsPath = join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json');
+  if (!existsSync(credentialsPath)) {
+    execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/setup.mjs', import.meta.url))], {
+      env: process.env,
+      stdio: 'pipe',
+    });
+  }
+  const { login } = await import('../lib/auth.mjs');
+  const { db } = await import('../lib/store.mjs');
+  const { resetAuthProtection } = await import('../lib/auth-protection.mjs');
+  const { computeUsfAcMatrixJcsSha256, canonicalizeUsfJcs } = await import('../lib/development.mjs');
+  const {
+    CANONICAL_USF_AC_MATRIX,
+    CANONICAL_USF_LAB_CATALOG,
+    SCHEMA_USF_AC_MATRIX_TELEMETRY_V1,
+    USF_AC_MATRIX_AUTHORITY_NOTICE,
+    USF_AC_MATRIX_FREEZE_GATE_LABEL,
+    USF_AC_MATRIX_ORIGINAL_RC4_STATUS_LABEL,
+    USF_POLICY_ENGINE_ID,
+  } = await import('../lib/usf-studio.ts');
+
+  db().exec('DELETE FROM login_attempts');
+  const credentials = JSON.parse(readFileSync(credentialsPath));
+  const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
+
+  const telemetryDir = mkdtempSync(join(tmpdir(), 'arkhe-usf-telemetry-'));
+  const prevTelemetryPath = process.env.ARKHE_USF_AC_MATRIX_TELEMETRY_PATH;
+
+  function buildSealedSnapshot(measuredAtUtc, maxAgeSeconds = 900) {
+    const base = {
+      schema_version: SCHEMA_USF_AC_MATRIX_TELEMETRY_V1,
+      measured_at_utc: measuredAtUtc,
+      max_age_seconds: maxAgeSeconds,
+      status: 'VERIFIED',
+      normative_gates: {
+        freeze_gate: USF_AC_MATRIX_FREEZE_GATE_LABEL,
+        authority_notice: USF_AC_MATRIX_AUTHORITY_NOTICE,
+        policy_authority_ref: USF_POLICY_ENGINE_ID,
+        original_rc4_source_127ed848: USF_AC_MATRIX_ORIGINAL_RC4_STATUS_LABEL,
+      },
+      ac_gates: CANONICAL_USF_AC_MATRIX.map((spec, idx) => ({
+        ac_id: spec.id,
+        criterion: spec.criterion,
+        expected_evidence: spec.expected_evidence,
+        test_symbol: spec.test_symbol,
+        verdict: 'PASS',
+        evidence_digest: `sha256:${String(idx + 1).padStart(64, 'a')}`,
+        summary_pt_br: `Critério ${spec.id} verificado em sonda determinística.`,
+      })),
+      labs: CANONICAL_USF_LAB_CATALOG.map(([labId, domain], idx) => {
+        const declaredOnly = labId === 'LAB-08' || labId === 'LAB-19';
+        return {
+          lab_id: labId,
+          domain,
+          implemented: !declaredOnly,
+          epistemic_claim: declaredOnly ? 'DECLARED' : 'VERIFIED',
+          verdict: declaredOnly ? 'NOT_RUN' : 'PASS',
+          probe_digest: `sha256:${String(idx + 1).padStart(64, 'b')}`,
+          summary_pt_br: declaredOnly
+            ? `${labId} declarado no catálogo sem execução runtime.`
+            : `${labId} implementado e verificado com sonda determinística.`,
+        };
+      }),
+    };
+    return {
+      ...base,
+      jcs_sha256: computeUsfAcMatrixJcsSha256(base),
+    };
+  }
+
+  try {
+    resetAuthProtection();
+    await withRealIntraHttpServer(async baseUrl => {
+      // 1. FAIL_CLOSED_MISSING: arquivo ausente nunca sintetiza PASS nem 25 labs
+      process.env.ARKHE_USF_AC_MATRIX_TELEMETRY_PATH = join(telemetryDir, 'missing.json');
+      const missingRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.31',
+        },
+      });
+      assert.equal(missingRes.status, 200);
+      const missingBody = await missingRes.json();
+      assert.equal(missingBody.ac_matrix_telemetry.status, 'FAIL_CLOSED_MISSING');
+      assert.equal(missingBody.ac_matrix_telemetry.snapshot, null);
+      assert.equal(missingBody.ac_matrix_telemetry.summary, null);
+      assert.equal(missingBody.canonical_labs_count, null);
+      assert.equal(missingBody.freeze_gate, 'NOT_AUTHORIZED');
+      assert.equal(missingBody.original_rc4_source_127ed848, 'NOT_RECOVERED');
+
+      // 2. VERIFIED: snapshot selado RFC 8785 JCS dentro do TTL
+      const verifiedPath = join(telemetryDir, 'verified.json');
+      const verifiedSnap = buildSealedSnapshot(new Date(Date.now() - 10_000).toISOString(), 900);
+      writeFileSync(verifiedPath, canonicalizeUsfJcs(verifiedSnap));
+      process.env.ARKHE_USF_AC_MATRIX_TELEMETRY_PATH = verifiedPath;
+      const okRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.32',
+        },
+      });
+      assert.equal(okRes.status, 200);
+      const okBody = await okRes.json();
+      assert.equal(okBody.ac_matrix_telemetry.status, 'VERIFIED');
+      assert.equal(okBody.ac_matrix_telemetry.status_label_pt_br, 'VERIFICADO');
+      assert.equal(okBody.canonical_labs_count, 25);
+      assert.equal(okBody.ac_matrix_telemetry.summary.passed_ac_gates, 16);
+      assert.equal(okBody.ac_matrix_telemetry.summary.implemented_labs, 23);
+      assert.equal(okBody.ac_matrix_telemetry.summary.declared_or_not_run_labs, 2);
+      assert.equal(okBody.ac_matrix_telemetry.snapshot.jcs_sha256, verifiedSnap.jcs_sha256);
+
+      // 3. FAIL_CLOSED_EXPIRED: snapshot íntegro porém além do TTL
+      const expiredPath = join(telemetryDir, 'expired.json');
+      const expiredSnap = buildSealedSnapshot(new Date(Date.now() - 3_600_000).toISOString(), 60);
+      writeFileSync(expiredPath, canonicalizeUsfJcs(expiredSnap));
+      process.env.ARKHE_USF_AC_MATRIX_TELEMETRY_PATH = expiredPath;
+      const expiredRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.33',
+        },
+      });
+      assert.equal(expiredRes.status, 200);
+      const expiredBody = await expiredRes.json();
+      assert.equal(expiredBody.ac_matrix_telemetry.status, 'FAIL_CLOSED_EXPIRED');
+      assert.equal(expiredBody.ac_matrix_telemetry.snapshot, null);
+      assert.equal(expiredBody.ac_matrix_telemetry.summary, null);
+      assert.equal(expiredBody.canonical_labs_count, null);
+
+      // 4a. FAIL_CLOSED_INVALID: jcs_sha256 adulterado
+      const tamperedDigestPath = join(telemetryDir, 'tampered-digest.json');
+      const tamperedDigestSnap = {
+        ...verifiedSnap,
+        jcs_sha256: `sha256:${'f'.repeat(64)}`,
+      };
+      writeFileSync(tamperedDigestPath, JSON.stringify(tamperedDigestSnap));
+      process.env.ARKHE_USF_AC_MATRIX_TELEMETRY_PATH = tamperedDigestPath;
+      const tamperedDigestRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.34',
+        },
+      });
+      assert.equal(tamperedDigestRes.status, 200);
+      const tamperedDigestBody = await tamperedDigestRes.json();
+      assert.equal(tamperedDigestBody.ac_matrix_telemetry.status, 'FAIL_CLOSED_INVALID');
+      assert.equal(tamperedDigestBody.ac_matrix_telemetry.snapshot, null);
+      assert.equal(tamperedDigestBody.canonical_labs_count, null);
+
+      // 4b. FAIL_CLOSED_INVALID: campo extra não permitido em schema fechado
+      const extraFieldPath = join(telemetryDir, 'extra-field.json');
+      writeFileSync(
+        extraFieldPath,
+        JSON.stringify({ ...verifiedSnap, unexpected_extra_field: true }),
+      );
+      process.env.ARKHE_USF_AC_MATRIX_TELEMETRY_PATH = extraFieldPath;
+      const extraFieldRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.35',
+        },
+      });
+      assert.equal(extraFieldRes.status, 200);
+      const extraFieldBody = await extraFieldRes.json();
+      assert.equal(extraFieldBody.ac_matrix_telemetry.status, 'FAIL_CLOSED_INVALID');
+      assert.equal(extraFieldBody.ac_matrix_telemetry.snapshot, null);
+      assert.equal(extraFieldBody.canonical_labs_count, null);
+    });
+  } finally {
+    if (prevTelemetryPath === undefined) delete process.env.ARKHE_USF_AC_MATRIX_TELEMETRY_PATH;
+    else process.env.ARKHE_USF_AC_MATRIX_TELEMETRY_PATH = prevTelemetryPath;
+    rmSync(telemetryDir, { recursive: true, force: true });
+    resetAuthProtection();
+  }
+});
+
+
 

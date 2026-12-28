@@ -87,6 +87,15 @@ ADVERSARIAL_ATTESTATION_KEYS: frozenset[str] = frozenset(
 )
 H173_H184_CHECK_IDS: tuple[str, ...] = tuple(f"H-{idx}" for idx in range(173, 185))
 CANONICAL_H173_H184_IDS: frozenset[str] = frozenset(H173_H184_CHECK_IDS)
+# Invariante contratual de base de sequência contígua (`base_segment_id >= 0`):
+# - Ledgers nativos (`REGISTERED_CLEAN`) ou recuperados do segmento 0 preservam
+#   `base_segment_id == 0`, rejeitando cabeçalho `SegmentCheckpoint` no segmento 0
+#   e exigindo segmentos arquivados contíguos `0..M-1`.
+# - Ledgers recuperados de segmentos rotacionados (`CLEAN_VERIFIED` / `APPROVED`
+#   com `SegmentCheckpoint` herdado de `source_ledger_id` e `segment_id = K >= 1`)
+#   mantêm sequência contígua `base_segment_id .. base_segment_id + M` (sem lacunas),
+#   com o primeiro segmento preservando `source_ledger_id` e todos os segmentos
+#   subsequentes (`seg_idx >= 1`) vinculados exclusivamente a `anchor_entry["ledger_id"]`.
 CANONICAL_FAULT_BOUNDARY_IDS: frozenset[str] = frozenset(
     {
         "recovery:AFTER_STARTED",
@@ -105,6 +114,9 @@ CANONICAL_FAULT_BOUNDARY_IDS: frozenset[str] = frozenset(
         "tx:DURING_APPEND_FSYNC_ERROR",
         "tx:AFTER_EVENT_APPENDED",
         "tx:AFTER_ANCHOR_HEAD_UPDATED",
+        "rotation:AFTER_ROTATION_INTENT",
+        "rotation:AFTER_ARCHIVE_WRITTEN",
+        "rotation:AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR",
     }
 )
 
@@ -174,7 +186,16 @@ APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH = "APPROVED_RESUME_CURRENT_COMMITMEN
 WITNESS_REQUIRED_FOR_NCA001_CONTROLLED = "WITNESS_REQUIRED_FOR_NCA001_CONTROLLED"
 WITNESS_DIRECTORY_NOT_DISJOINT = "WITNESS_DIRECTORY_NOT_DISJOINT"
 CLI_EVIDENCE_EXECUTION_REQUIRED = "CLI_EVIDENCE_EXECUTION_REQUIRED"
-REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT: int = 16
+REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT: int = 19
+# Re-segmentação / re-ancoragem fail-closed de segmentos rotacionados recuperados (Rank 2):
+# - Na recuperação de um segmento rotacionado (`segment_id = K >= 1`), a autoridade re-ancora o
+#   `SegmentCheckpoint` para `segment_id = 0` e `ledger_id = recovered_ledger_id` preservando a
+#   proveniência imutável do segmento anterior (`prev_segment_file_sha256`, `base_sequence`,
+#   `state_digest`, `anchor_epoch`).
+# - Caso uma rotação seja invocada em segmento recuperado legado sem base 0 (`segment_id > 0`
+#   sem cadeia arquivada contígua `0..segment_id-1`), `_rotate_segment_unlocked()` falha fechado
+#   com `V0617_ROTATION_REQUIRES_RESEGMENTATION` antes de escrever `.rotation_intent.json`.
+V0617_ROTATION_REQUIRES_RESEGMENTATION = "V0617_ROTATION_REQUIRES_RESEGMENTATION"
 PRINCIPAL_REVOKED_REUSE_FORBIDDEN = "PRINCIPAL_REVOKED_REUSE_FORBIDDEN"
 PRINCIPAL_ALREADY_REGISTERED = "PRINCIPAL_ALREADY_REGISTERED"
 PRINCIPAL_ALREADY_REVOKED = "PRINCIPAL_ALREADY_REVOKED"
@@ -578,8 +599,8 @@ class SignedAdversarialResultsAttestation:
     Substitui JSONs não assinados e contagens permissivas (`len(fault_matrix) >= 16`)
     por um envelope criptográfico vinculado a `commit_sha`, `domain_tag` dedicado
     (`ADVERSARIAL_ATTESTATION_DOMAIN_TAG`), conjunto exato `CANONICAL_H173_H184_IDS`
-    (12 checks) e conjunto fechado `CANONICAL_FAULT_BOUNDARY_IDS` (16 fronteiras reais
-    de persistência).
+    (12 checks) e conjunto fechado `CANONICAL_FAULT_BOUNDARY_IDS` (19 fronteiras reais
+    de persistência, incluindo as 3 fronteiras de rotação de segmento).
     """
 
     commit_sha: str
@@ -1188,7 +1209,16 @@ class AnchorAuthorityServiceProtocol(Protocol):
 
 @runtime_checkable
 class LedgerV0616Protocol(Protocol):
-    """Contrato operacional público do LedgerV0616 (H-172)."""
+    """Contrato operacional público do LedgerV0616 (H-172).
+
+    Invariante de encadeamento multi-segmento:
+      - Ledgers nativos mantêm base de sequência `base_segment_id = 0` (`0..M`).
+      - Ledgers recuperados de segmentos rotacionados (`segment_id = K >= 1`,
+        status `CLEAN_VERIFIED` / `APPROVED`) mantêm base contígua explícita
+        `base_segment_id .. base_segment_id + M`, validando o `SegmentCheckpoint`
+        inicial herdado (`source_ledger_id`) e exigindo `anchor_entry["ledger_id"]`
+        nos segmentos rotacionados subsequentes sem lacunas.
+    """
 
     persist_path: str
     max_events_per_segment: int
@@ -1591,6 +1621,7 @@ __all__ = [
     "TX_INTENT_SCHEMA",
     "V0617ManifestFailureReason",
     "V0617ManifestVerificationResult",
+    "V0617_ROTATION_REQUIRES_RESEGMENTATION",
     "VALID_ROLES",
     "WITNESS_DIRECTORY_NOT_DISJOINT",
     "WITNESS_REQUIRED_FOR_NCA001_CONTROLLED",
