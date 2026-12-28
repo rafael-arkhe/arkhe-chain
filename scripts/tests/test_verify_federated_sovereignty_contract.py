@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import json
@@ -10,6 +11,7 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = ROOT / "scripts"
@@ -445,6 +447,65 @@ class FederatedSovereigntyContractTests(unittest.TestCase):
         self.assertEqual(parsed["verdict"], "PASS")
         self.assertTrue(parsed["ok"])
         self.assertGreaterEqual(len(parsed["negative_probes"]), 8)
+
+    def test_script_enforces_strict_json_f01_and_run_self_check(self) -> None:
+        """Verifica conformidade AACA/F0.1 (`allow_nan=False`, sem `json.loads` nu) e `run_self_check()`."""
+        script_path = SCRIPTS_DIR / "verify_federated_sovereignty_contract.py"
+        tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
+
+        bare_loads_lines: list[int] = []
+        permissive_dumps_lines: list[int] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if not (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "json"
+            ):
+                continue
+            if func.attr in {"loads", "load"}:
+                bare_loads_lines.append(node.lineno)
+            elif func.attr in {"dumps", "dump"}:
+                allow_nan_kw = next((kw for kw in node.keywords if kw.arg == "allow_nan"), None)
+                is_strict_false = (
+                    allow_nan_kw is not None
+                    and isinstance(allow_nan_kw.value, ast.Constant)
+                    and allow_nan_kw.value.value is False
+                )
+                if not is_strict_false:
+                    permissive_dumps_lines.append(node.lineno)
+
+        self.assertEqual(
+            bare_loads_lines,
+            [],
+            f"Chamadas `json.loads`/`json.load` nuas proibidas por AACA/F0.1: {bare_loads_lines}",
+        )
+        self.assertEqual(
+            permissive_dumps_lines,
+            [],
+            f"Chamadas `json.dumps`/`json.dump` sem `allow_nan=False`: {permissive_dumps_lines}",
+        )
+
+        report = vfsc.run_self_check()
+        self.assertTrue(report["ok"], msg=report)
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertGreaterEqual(len(report["negative_probes"]), 8)
+        self.assertTrue(
+            all(probe["rejected_fail_closed"] for probe in report["negative_probes"]),
+            msg=report["negative_probes"],
+        )
+
+        with (
+            mock.patch.object(
+                vfsc,
+                "run_self_check",
+                return_value={"ok": True, "verdict": "PASS", "invalid_float": float("nan")},
+            ),
+            self.assertRaises(ValueError),
+        ):
+            vfsc.main(["--self-check", "--json"])
 
 
 if __name__ == "__main__":

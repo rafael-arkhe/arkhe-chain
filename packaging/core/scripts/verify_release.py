@@ -99,7 +99,12 @@ def verify_no_secrets(kit: Path) -> None:
         if path.name.endswith(".secret") or ".secret." in path.name:
             raise RuntimeError(f"Nome de arquivo com segredo privado encontrado no kit: {path}")
         if path.suffix.lower() == ".json":
-            data = strict_json_loads(path.read_text(encoding="utf-8"))
+            try:
+                data = strict_json_loads(path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"JSON inválido ou ambíguo encontrado no kit (fail-closed): {path}: {exc}"
+                ) from exc
             if isinstance(data, dict) and (
                 data.get("schema") == "arkhe-secret/v1" or "seed_hex" in data
             ):
@@ -461,7 +466,12 @@ def run_gate0_checks(kit: Path) -> list[dict[str, Any]]:
             raise RuntimeError(
                 f"Caso {name}: código de saída esperado {expected_exit}, obtido {proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}"
             )
-        verdict = strict_json_loads(proc.stdout)
+        try:
+            verdict = strict_json_loads(proc.stdout)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Caso {name}: saída JSON inválida ou ambígua do verificador: {exc}"
+            ) from exc
         if verdict.get("overall") != expected_overall:
             raise RuntimeError(
                 f"Caso {name}: esperado overall={expected_overall}, obtido {verdict.get('overall')}"

@@ -20,7 +20,7 @@ import { AccessibleSelect } from '../shared/accessible-form-controls';
     }
   `,
   template: `
-    <header class="melodic-sticky-header border-b border-slate-800 bg-slate-950/80 backdrop-blur-md z-40">
+    <header class="melodic-sticky-header border-b border-slate-800 bg-slate-950/95 z-40">
       <div class="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 min-h-16 py-2 flex flex-wrap items-center justify-between gap-2">
         <!-- Logo and Title -->
         <div class="flex items-center space-x-3 min-w-0 max-w-full">
