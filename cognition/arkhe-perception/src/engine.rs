@@ -23,6 +23,8 @@ use arkhe_metacognition::{
     AccessMarker, BroadcastEvent, BroadcastToMetacognition, TauEpistemicStatus, NOISE_THRESHOLD,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -719,12 +721,9 @@ impl DualTierPerceptionEngine {
             Ok(cloud) => {
                 let summary = cloud.summary();
                 self.shared.depth_bus.publish(&summary);
-                let mut guard = self
-                    .shared
-                    .latest_point_cloud
-                    .lock()
-                    .expect("lock da nuvem de pontos 3D");
-                *guard = Some(cloud.clone());
+                if let Ok(mut guard) = self.shared.latest_point_cloud.lock() {
+                    *guard = Some(cloud.clone());
+                }
                 self.shared
                     .depth_frames_processed
                     .fetch_add(1, Ordering::Release);
@@ -744,8 +743,8 @@ impl DualTierPerceptionEngine {
         self.shared
             .latest_point_cloud
             .lock()
-            .expect("lock da nuvem de pontos 3D")
-            .clone()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
     /// Altera o modo de injeção de falha da câmera em tempo de execução sem bloquear nenhum tier.
     pub fn set_camera_fault(&self, fault: CameraFaultMode) {
@@ -841,8 +840,8 @@ impl DualTierPerceptionEngine {
         self.shared
             .vision_fault_records
             .lock()
-            .expect("lock de registros de falha de visão")
-            .clone()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     /// Costura determinística de injeção de `PoisonError` nos mutexes internos para testes
@@ -891,12 +890,7 @@ impl DualTierPerceptionEngine {
 
         let duration_s = (duration_ns as f64 / 1_000_000_000.0).max(1e-6);
         let ekf_effective_hz = proprio.cycles as f64 / duration_s;
-        let vision_fault_records = self
-            .shared
-            .vision_fault_records
-            .lock()
-            .expect("lock de registros de falha de visão")
-            .clone();
+        let vision_fault_records = self.vision_fault_records();
 
         EngineRunMetrics {
             duration_ns,
@@ -1136,16 +1130,34 @@ fn run_proprioceptive_loop(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn push_bounded_sample(window: &mut VecDeque<u64>, sample: u64) {
+    if window.len() == VISION_LATENCY_SAMPLE_CAPACITY {
+        let _ = window.pop_front();
+    }
+    window.push_back(sample);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn record_vision_fault(shared: &SharedBusState, record: WorkerExecutionRecord) {
+    if let Ok(mut records) = shared.vision_fault_records.lock() {
+        if records.len() < 64 {
+            records.push(record);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn run_vision_loop(
     shared: Arc<SharedBusState>,
     config: DualTierConfig,
     pipeline: VisionPipeline,
     mut camera: Box<dyn StereoFrameSource>,
 ) -> VisionThreadReport {
-    let mut capture_to_timestamp_ns = Vec::with_capacity(512);
-    let mut pipeline_latencies_ns = Vec::with_capacity(512);
+    let mut capture_to_timestamp_ns = VecDeque::with_capacity(VISION_LATENCY_SAMPLE_CAPACITY);
+    let mut pipeline_latencies_ns = VecDeque::with_capacity(VISION_LATENCY_SAMPLE_CAPACITY);
     let mut frames_processed = 0u64;
-    let period = std::time::Duration::from_millis(config.vision_period_ms.max(5));
+    let period = std::time::Duration::from_millis(config.vision_period_ms);
 
     while shared.running.load(Ordering::Acquire) {
         let fault = decode_fault_mode(&shared);
@@ -1157,8 +1169,14 @@ fn run_vision_loop(
                 match pipeline.process_frame_checked(&frame, &shared.clock) {
                     Ok(snapshot) => {
                         shared.vision_bus.publish(&snapshot);
-                        capture_to_timestamp_ns.push(frame.timing.capture_to_timestamp_ns);
-                        pipeline_latencies_ns.push(snapshot.pipeline_latency_ns);
+                        push_bounded_sample(
+                            &mut capture_to_timestamp_ns,
+                            frame.timing.capture_to_timestamp_ns,
+                        );
+                        push_bounded_sample(
+                            &mut pipeline_latencies_ns,
+                            snapshot.pipeline_latency_ns,
+                        );
                         frames_processed += 1;
                     }
                     Err(err) => {
@@ -1169,13 +1187,7 @@ fn run_vision_loop(
                             reason: err.to_string(),
                         };
                         let record = camera_fault_worker_record(&cap_err, now_ns);
-                        let mut records = shared
-                            .vision_fault_records
-                            .lock()
-                            .expect("lock de registros de falha de visão");
-                        if records.len() < 64 {
-                            records.push(record);
-                        }
+                        record_vision_fault(&shared, record);
                     }
                 }
             }
@@ -1183,30 +1195,26 @@ fn run_vision_loop(
                 let now_ns = shared.clock.now_ns();
                 shared.camera_fault_count.fetch_add(1, Ordering::Release);
                 let record = camera_fault_worker_record(&err, now_ns);
-                let mut records = shared
-                    .vision_fault_records
-                    .lock()
-                    .expect("lock de registros de falha de visão");
-                if records.len() < 64 {
-                    records.push(record);
-                }
+                record_vision_fault(&shared, record);
             }
         }
 
         // Espera interruptível até o próximo frame de visão.
-        let deadline = shared
-            .clock
-            .now_ns()
-            .saturating_add(period.as_nanos() as u64);
-        while shared.running.load(Ordering::Acquire) && shared.clock.now_ns() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        if !period.is_zero() {
+            let deadline = shared
+                .clock
+                .now_ns()
+                .saturating_add(period.as_nanos() as u64);
+            while shared.running.load(Ordering::Acquire) && shared.clock.now_ns() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
     }
 
     VisionThreadReport {
         frames_processed,
-        capture_to_timestamp_ns,
-        pipeline_latencies_ns,
+        capture_to_timestamp_ns: Vec::from(capture_to_timestamp_ns),
+        pipeline_latencies_ns: Vec::from(pipeline_latencies_ns),
     }
 }
 
