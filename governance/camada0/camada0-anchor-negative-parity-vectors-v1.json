@@ -1,0 +1,86 @@
+{
+  "schema": "arkhe.governance.camada0_anchor_negative_parity_vectors/1",
+  "description": "Vetores negativos compartilhados de paridade F0.1 para Camada0ConstitutionAnchor executados em pytest (operational_governance.py) e cargo test (arkhe-metacognition/src/gate.rs).",
+  "vectors": [
+    {
+      "id": "missing_jurisdictions",
+      "reason": "Ausência de statements.jurisdictions deve falhar fechado sob F0.1.",
+      "raw_json": "{\"payload\":{\"policy_id\":\"arkhe-constitution\",\"statements\":{\"schema\":\"arkhe.governance.constitution/1\",\"effects\":[\"run_tests\"],\"reserved\":[\"sign_constitution\"]}},\"version\":1}"
+    },
+    {
+      "id": "null_jurisdictions",
+      "reason": "statements.jurisdictions nulo deve falhar fechado sob F0.1.",
+      "raw_json": "{\"payload\":{\"policy_id\":\"arkhe-constitution\",\"statements\":{\"schema\":\"arkhe.governance.constitution/1\",\"effects\":[\"run_tests\"],\"reserved\":[\"sign_constitution\"],\"jurisdictions\":null}},\"version\":1}"
+    },
+    {
+      "id": "empty_jurisdictions",
+      "reason": "statements.jurisdictions vazio deve falhar fechado sob F0.1.",
+      "raw_json": "{\"payload\":{\"policy_id\":\"arkhe-constitution\",\"statements\":{\"schema\":\"arkhe.governance.constitution/1\",\"effects\":[\"run_tests\"],\"reserved\":[\"sign_constitution\"],\"jurisdictions\":[]}},\"version\":1}"
+    },
+    {
+      "id": "duplicate_jurisdictions",
+      "reason": "statements.jurisdictions com código ISO-3166-1 alpha-2 duplicado deve falhar fechado.",
+      "raw_json": "{\"payload\":{\"policy_id\":\"arkhe-constitution\",\"statements\":{\"schema\":\"arkhe.governance.constitution/1\",\"effects\":[\"run_tests\"],\"reserved\":[\"sign_constitution\"],\"jurisdictions\":[\"BR\",\"BR\"]}},\"version\":1}"
+    },
+    {
+      "id": "lowercase_jurisdictions",
+      "reason": "statements.jurisdictions em minúsculas deve falhar fechado.",
+      "raw_json": "{\"payload\":{\"policy_id\":\"arkhe-constitution\",\"statements\":{\"schema\":\"arkhe.governance.constitution/1\",\"effects\":[\"run_tests\"],\"reserved\":[\"sign_constitution\"],\"jurisdictions\":[\"br\"]}},\"version\":1}"
+    },
+    {
+      "id": "three_letter_jurisdictions",
+      "reason": "statements.jurisdictions com 3 letras (não alpha-2) deve falhar fechado.",
+      "raw_json": "{\"payload\":{\"policy_id\":\"arkhe-constitution\",\"statements\":{\"schema\":\"arkhe.governance.constitution/1\",\"effects\":[\"run_tests\"],\"reserved\":[\"sign_constitution\"],\"jurisdictions\":[\"BRA\"]}},\"version\":1}"
+    },
+    {
+      "id": "non_alpha_jurisdictions",
+      "reason": "statements.jurisdictions com caractere não alfabético deve falhar fechado.",
+      "raw_json": "{\"payload\":{\"policy_id\":\"arkhe-constitution\",\"statements\":{\"schema\":\"arkhe.governance.constitution/1\",\"effects\":[\"run_tests\"],\"reserved\":[\"sign_constitution\"],\"jurisdictions\":[\"B1\"]}},\"version\":1}"
+    },
+    {
+      "id": "effect_reserved_case_whitespace_overlap",
+      "reason": "Sobreposição entre effects com espaços/maiúsculas e reserved deve falhar fechado após normalização.",
+      "raw_json": "{\"payload\":{\"policy_id\":\"arkhe-constitution\",\"statements\":{\"schema\":\"arkhe.governance.constitution/1\",\"effects\":[\"run_tests\",\"  MODIFY_CONSTITUTION  \"],\"reserved\":[\"modify_constitution\"],\"jurisdictions\":[\"BR\"]}},\"version\":1}"
+    },
+    {
+      "id": "reserved_whitespace_effect_case_overlap",
+      "reason": "Sobreposição entre reserved com espaços e effects com caixa mista deve falhar fechado após normalização.",
+      "raw_json": "{\"payload\":{\"policy_id\":\"arkhe-constitution\",\"statements\":{\"schema\":\"arkhe.governance.constitution/1\",\"effects\":[\"Sign_Constitution\"],\"reserved\":[\"  sign_constitution  \"],\"jurisdictions\":[\"BR\"]}},\"version\":1}"
+    },
+    {
+      "id": "blank_effect_entry",
+      "reason": "Entrada em branco em statements.effects deve falhar fechado.",
+      "raw_json": "{\"payload\":{\"policy_id\":\"arkhe-constitution\",\"statements\":{\"schema\":\"arkhe.governance.constitution/1\",\"effects\":[\"run_tests\",\"   \"],\"reserved\":[\"sign_constitution\"],\"jurisdictions\":[\"BR\"]}},\"version\":1}"
+    },
+    {
+      "id": "blank_reserved_entry",
+      "reason": "Entrada em branco em statements.reserved deve falhar fechado.",
+      "raw_json": "{\"payload\":{\"policy_id\":\"arkhe-constitution\",\"statements\":{\"schema\":\"arkhe.governance.constitution/1\",\"effects\":[\"run_tests\"],\"reserved\":[\"sign_constitution\",\"\\t  \"],\"jurisdictions\":[\"BR\"]}},\"version\":1}"
+    },
+    {
+      "id": "duplicate_json_key_effects",
+      "reason": "Chave JSON duplicada effects em statements deve falhar fechado sob F0.1.",
+      "raw_json": "{\"payload\":{\"policy_id\":\"arkhe-constitution\",\"statements\":{\"schema\":\"arkhe.governance.constitution/1\",\"effects\":[\"run_tests\"],\"effects\":[\"simulate\"],\"reserved\":[\"sign_constitution\"],\"jurisdictions\":[\"BR\"]}},\"version\":1}"
+    },
+    {
+      "id": "duplicate_json_key_jurisdictions",
+      "reason": "Chave JSON duplicada jurisdictions em statements deve falhar fechado sob F0.1.",
+      "raw_json": "{\"payload\":{\"policy_id\":\"arkhe-constitution\",\"statements\":{\"schema\":\"arkhe.governance.constitution/1\",\"effects\":[\"run_tests\"],\"reserved\":[\"sign_constitution\"],\"jurisdictions\":[\"BR\"],\"jurisdictions\":[\"US\"]}},\"version\":1}"
+    },
+    {
+      "id": "zero_version",
+      "reason": "version == 0 deve falhar fechado sob F0.1.",
+      "raw_json": "{\"payload\":{\"policy_id\":\"arkhe-constitution\",\"statements\":{\"schema\":\"arkhe.governance.constitution/1\",\"effects\":[\"run_tests\"],\"reserved\":[\"sign_constitution\"],\"jurisdictions\":[\"BR\"]}},\"version\":0}"
+    },
+    {
+      "id": "zero_min_version",
+      "reason": "min_version == 0 deve falhar fechado sob F0.1.",
+      "raw_json": "{\"payload\":{\"policy_id\":\"arkhe-constitution\",\"statements\":{\"schema\":\"arkhe.governance.constitution/1\",\"effects\":[\"run_tests\"],\"reserved\":[\"sign_constitution\"],\"jurisdictions\":[\"BR\"]}},\"version\":1,\"min_version\":0}"
+    },
+    {
+      "id": "blank_ceilings_currency",
+      "reason": "statements.ceilings.currency em branco deve falhar fechado sob F0.1.",
+      "raw_json": "{\"payload\":{\"policy_id\":\"arkhe-constitution\",\"statements\":{\"schema\":\"arkhe.governance.constitution/1\",\"effects\":[\"run_tests\"],\"reserved\":[\"sign_constitution\"],\"ceilings\":{\"currency\":\"   \",\"per_action_minor\":100,\"daily_minor\":1000},\"jurisdictions\":[\"BR\"]}},\"version\":1}"
+    }
+  ]
+}
