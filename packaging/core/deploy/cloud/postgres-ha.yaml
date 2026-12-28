@@ -38,6 +38,7 @@ spec:
         inheritFromIAMRole: true
       wal:
         compression: gzip
+        encryption: AES256
         maxParallel: 4
       data:
         compression: gzip

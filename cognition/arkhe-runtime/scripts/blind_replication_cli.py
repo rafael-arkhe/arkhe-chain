@@ -513,27 +513,48 @@ def _empty_failed_divergence_report(
     return payload
 
 
+_NON_FINITE_METRIC_ERROR_REASON: str = "non_finite_json_constant"
+
+
+def _coerce_finite_metric(val: Any, *, metric_name: str, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise AssurancePreconditionError(
+            f"F6: métrica '{metric_name}' em {label} deve ser numérica.",
+            reason=f"invalid_{label}_metric",
+        )
+    try:
+        metric_value = float(val)
+    except OverflowError as exc:
+        raise AssurancePreconditionError(
+            f"F6: métrica '{metric_name}' em {label} excede limite finito IEEE-754 "
+            f"({_NON_FINITE_METRIC_ERROR_REASON}).",
+            reason=_NON_FINITE_METRIC_ERROR_REASON,
+        ) from exc
+    if not math.isfinite(metric_value):
+        raise AssurancePreconditionError(
+            f"F6: métrica '{metric_name}' em {label} deve ser finita (não NaN/Infinity/-Infinity): {val!r}.",
+            reason=_NON_FINITE_METRIC_ERROR_REASON,
+        )
+    return metric_value
+
+
 def _load_seed_metrics_file(path: Path, *, label: str) -> dict[str, dict[str, float]]:
+    """Carrega métricas por seed de arquivo JSON estrito, rejeitando valores não finitos.
+
+    Contrato de erro local: rejeita literais numéricos não finitos (incluindo overflow
+    IEEE-754 `1e309`/`-1e309`) com
+    `AssurancePreconditionError(..., reason=_NON_FINITE_METRIC_ERROR_REASON)`.
+    """
     data = _load_json_object(path, label=label)
     if not data:
         return {}
     if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in data.values()):
-        flat_map: dict[str, float] = {}
-        for k, v in data.items():
-            try:
-                fval = float(v)
-            except OverflowError as exc:
-                raise AssurancePreconditionError(
-                    f"F6: métrica '{k}' em {label} excede o domínio finito IEEE-754.",
-                    reason=f"invalid_{label}_metric",
-                ) from exc
-            if not math.isfinite(fval):
-                raise AssurancePreconditionError(
-                    f"F6: métrica '{k}' em {label} deve ser numérica finita.",
-                    reason=f"invalid_{label}_metric",
-                )
-            flat_map[str(k)] = fval
-        return {"default": flat_map}
+        return {
+            "default": {
+                str(k): _coerce_finite_metric(v, metric_name=str(k), label=label)
+                for k, v in data.items()
+            }
+        }
     parsed: dict[str, dict[str, float]] = {}
     for seed_key, metrics in data.items():
         if not isinstance(metrics, Mapping):
@@ -543,24 +564,11 @@ def _load_seed_metrics_file(path: Path, *, label: str) -> dict[str, dict[str, fl
             )
         seed_map: dict[str, float] = {}
         for metric_name, val in metrics.items():
-            if isinstance(val, bool) or not isinstance(val, (int, float)):
-                raise AssurancePreconditionError(
-                    f"F6: métrica '{metric_name}' em {label} deve ser numérica.",
-                    reason=f"invalid_{label}_metric",
-                )
-            try:
-                fval = float(val)
-            except OverflowError as exc:
-                raise AssurancePreconditionError(
-                    f"F6: métrica '{metric_name}' em {label} excede o domínio finito IEEE-754.",
-                    reason=f"invalid_{label}_metric",
-                ) from exc
-            if not math.isfinite(fval):
-                raise AssurancePreconditionError(
-                    f"F6: métrica '{metric_name}' em {label} deve ser numérica finita.",
-                    reason=f"invalid_{label}_metric",
-                )
-            seed_map[str(metric_name)] = fval
+            seed_map[str(metric_name)] = _coerce_finite_metric(
+                val,
+                metric_name=str(metric_name),
+                label=label,
+            )
         parsed[str(seed_key)] = seed_map
     return parsed
 

@@ -1022,8 +1022,8 @@
       "repo": "arkhe-chain",
       "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
       "zero_trust_boundary": "RAG & Cognition Boundary",
-      "path": "orchestration/arkhe-broker-daemon/src/ap2_payment.rs",
-      "symbol": "ChannelRiskBudget",
+      "path": "orchestration/arkhe-broker-daemon/src/queue.rs",
+      "symbol": "PersistentRiskLedger",
       "symbol_kind": "type"
     },
     {
