@@ -62,6 +62,7 @@ pub const REJECTED_LEAN_BRIDGE_ERROR: &str = "REJECTED_LEAN_BRIDGE_ERROR";
 pub const REJECTED_PHI_C_OUT_OF_BAND: &str = "REJECTED_PHI_C_OUT_OF_BAND";
 pub const REJECTED_PHI_C_INCONCLUSIVE: &str = "REJECTED_PHI_C_INCONCLUSIVE";
 pub const REJECTED_NON_PREDATORY_VIOLATION: &str = "REJECTED_NON_PREDATORY_VIOLATION";
+pub const REJECTED_JURISDICTION_VIOLATION: &str = "REJECTED_JURISDICTION_VIOLATION";
 
 /// Limite inferior exclusivo da banda constitucional Gap-1
 /// (alinhado a `formal/lean-llm-agi/Percolation.lean`: `gap1_lower = 0.577350`).
@@ -190,6 +191,9 @@ pub struct ConstitutionalTransitionCheck {
     pub declared_effect: String,
     /// Escopo ou alvo opcional da transição, inspecionado contra decisões reservadas e padrões predatórios.
     pub target_scope: Option<String>,
+    /// Jurisdição alvo opcional (ISO-3166-1 alpha-2 em caixa alta), validada contra `jurisdictions` da Camada 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_jurisdiction: Option<String>,
 }
 
 /// Contrato discreto de avaliação da banda constitucional `Φ_C` (`0.577350 < Φ_C <= 0.999900`)
@@ -1087,6 +1091,9 @@ pub struct GateProposal {
     /// Efeito constitucional declarado contra `governance/camada0/CONSTITUTION-v1.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_effect: Option<String>,
+    /// Jurisdição alvo opcional (ISO-3166-1 alpha-2 em caixa alta) validada contra a Camada 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_jurisdiction: Option<String>,
 }
 
 /// Decisão imutável emitida pelo gate com `proof_hash` SHA-256 (MG-7) e atestação formal AGI.
@@ -1771,6 +1778,20 @@ impl MetacognitiveGate {
                         false,
                     );
                 }
+                if let Some(jurisdiction) = proposal.target_jurisdiction.as_deref() {
+                    if anchor.check_jurisdiction(jurisdiction).verdict != PhiCBoundaryVerdict::Pass
+                    {
+                        return self.finalize(
+                            proposal,
+                            false,
+                            REJECTED_JURISDICTION_VIOLATION,
+                            None,
+                            proposal.model_hash_before.clone(),
+                            None,
+                            false,
+                        );
+                    }
+                }
             }
             Err(err) => {
                 self.constitutional_boundary.last_phi_c_verdict = PhiCBoundaryVerdict::Inconclusive;
@@ -2449,14 +2470,23 @@ impl PhiCBoundaryEvaluator for MetacognitiveGate {
         let ethical_verdict = self
             .check_non_predatory(&check.declared_effect, check.target_scope.as_deref())
             .verdict;
-        match (phi_verdict, ethical_verdict) {
-            (PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass) => PhiCBoundaryVerdict::Pass,
-            (PhiCBoundaryVerdict::Fail, _) | (_, PhiCBoundaryVerdict::Fail) => {
-                PhiCBoundaryVerdict::Fail
+        let jurisdiction_verdict = match check.target_jurisdiction.as_deref() {
+            None => PhiCBoundaryVerdict::Pass,
+            Some(jurisdiction) => match &self.constitutional_boundary.anchor {
+                Ok(anchor) => anchor.check_jurisdiction(jurisdiction).verdict,
+                Err(_) => PhiCBoundaryVerdict::Inconclusive,
+            },
+        };
+        match (phi_verdict, ethical_verdict, jurisdiction_verdict) {
+            (PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass) => {
+                PhiCBoundaryVerdict::Pass
             }
-            (PhiCBoundaryVerdict::Inconclusive, _) | (_, PhiCBoundaryVerdict::Inconclusive) => {
-                PhiCBoundaryVerdict::Inconclusive
-            }
+            (PhiCBoundaryVerdict::Fail, _, _)
+            | (_, PhiCBoundaryVerdict::Fail, _)
+            | (_, _, PhiCBoundaryVerdict::Fail) => PhiCBoundaryVerdict::Fail,
+            (PhiCBoundaryVerdict::Inconclusive, _, _)
+            | (_, PhiCBoundaryVerdict::Inconclusive, _)
+            | (_, _, PhiCBoundaryVerdict::Inconclusive) => PhiCBoundaryVerdict::Inconclusive,
         }
     }
 }
@@ -3611,6 +3641,7 @@ mod tests {
             preference_consistency: None,
             phi_c: Some(0.75),
             declared_effect: Some("run_tests".into()),
+            target_jurisdiction: None,
         };
         let drift_decision = gate.evaluate_proposal(&drift_proposal);
         assert!(!drift_decision.approved);
@@ -3647,6 +3678,7 @@ mod tests {
             preference_consistency: None,
             phi_c: Some(0.75),
             declared_effect: Some("run_tests".into()),
+            target_jurisdiction: None,
         };
         let pref_decision = gate.evaluate_proposal(&pref_proposal);
         assert!(!pref_decision.approved);
@@ -3682,6 +3714,7 @@ mod tests {
             preference_consistency: None,
             phi_c: Some(0.75),
             declared_effect: Some("run_tests".into()),
+            target_jurisdiction: None,
         };
         let ok_decision = gate.evaluate_proposal(&ok_proposal);
         assert!(ok_decision.approved);
@@ -3893,6 +3926,7 @@ mod tests {
             preference_consistency: None,
             phi_c: None,
             declared_effect: Some("run_tests".to_string()),
+            target_jurisdiction: None,
         };
         let decision_missing = gate.evaluate_proposal(&missing_phi_c);
         assert!(!decision_missing.approved);

@@ -8,7 +8,13 @@ import { generateKeyPairSync, sign } from 'node:crypto';
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-workflow-quality-'));
 const { events, auditIntegrity } = await import('../lib/store.mjs');
 const { allowed, createDocument, updateDocument, challenge, transition, summary } = await import('../lib/documents.mjs');
-const { computeRevisionDiff, MAX_LCS_LINES } = await import('../lib/revision-diff.mjs');
+const {
+  collectUniqueRevisions,
+  computeRevisionDiff,
+  MAX_LCS_LINES,
+  resolveRevisionPair,
+  swapRevisionSelection,
+} = await import('../lib/revision-diff.mjs');
 function user(id, role) {
   const key = generateKeyPairSync('ed25519');
   return { id, role, publicKey: key.publicKey.export({ type: 'spki', format: 'pem' }), privateKey: key.privateKey };
@@ -251,4 +257,42 @@ test('revision diff: line hunks, metadata change flags, and paragraph fallback a
   assert.equal(largeDiff.removedCount, 1);
   assert.equal(largeDiff.addedCount, 1);
   assert.ok(elapsedMs < 2000, `paragraph fallback took too long: ${elapsedMs}ms`);
+});
+
+test('revision comparator helpers: inversão de revisões, lookup O(1) via Map e deduplicação O(k)', () => {
+  // Inversão pura e involução (swap(swap(a, b)) === (a, b))
+  const swapped = swapRevisionSelection(1, 3);
+  assert.deepEqual(swapped, { baseRevision: 3, targetRevision: 1 });
+  assert.deepEqual(swapRevisionSelection(swapped.baseRevision, swapped.targetRevision), {
+    baseRevision: 1,
+    targetRevision: 3,
+  });
+
+  // Lookup O(1) com Map e fallback seguro quando revisão não existe
+  const v1 = { revision: 1, digest: 'd1' };
+  const v2 = { revision: 2, digest: 'd2' };
+  const v3 = { revision: 3, digest: 'd3' };
+  const index = new Map([
+    [v1.revision, v1],
+    [v2.revision, v2],
+    [v3.revision, v3],
+  ]);
+
+  assert.deepEqual(resolveRevisionPair(index, 1, 3, 2, 3), {
+    effectiveBaseRev: 1,
+    effectiveTargetRev: 3,
+    baseEntry: v1,
+    targetEntry: v3,
+  });
+  assert.deepEqual(resolveRevisionPair(index, 99, 100, 2, 3), {
+    effectiveBaseRev: 2,
+    effectiveTargetRev: 3,
+    baseEntry: v2,
+    targetEntry: v3,
+  });
+
+  // Deduplicação O(k) preservando primeira ocorrência e ignorando nulos/indefinidos
+  assert.deepEqual(collectUniqueRevisions([v1, null, v2, undefined, v1, v3, v2]), [v1, v2, v3]);
+  assert.deepEqual(collectUniqueRevisions([v2, v2]), [v2]);
+  assert.deepEqual(collectUniqueRevisions([null, undefined]), []);
 });

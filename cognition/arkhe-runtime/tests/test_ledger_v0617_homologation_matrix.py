@@ -31,6 +31,9 @@ from arkhe_runtime.ledger_v0616 import (
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     BENCHMARK_K1_K24_IDS,
     DEFAULT_MAX_JSON_BYTES,
+    HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA,
+    HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES,
+    HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED,
     JSON_DOS_LIMIT_EXCEEDED,
     NCA_001_CONTROLLED_PROFILE,
     PLATFORM_J1_J12_IDS,
@@ -1879,6 +1882,261 @@ def test_homologation_cli_rejects_forged_adversarial_coverage_report_probe_3a(
     # 7. Relatório autêntico gerado por evaluate_adversarial_coverage() continua sendo aceito
     valid_loaded = hom_mod._load_adversarial_coverage_report_dict(one_pass_report.to_dict())
     assert valid_loaded == one_pass_report
+
+
+def test_homologation_cli_rejects_symlink_artifacts(tmp_path: Path) -> None:
+    """Guardrail #1: CLI rejeita symlinks em arquivos, diretórios e ancestrais (CWE-59)."""
+    real_dir = tmp_path / "real_artifacts"
+    real_dir.mkdir(parents=True, exist_ok=True)
+    bench_report = _make_benchmark_report(quadratic_regression_detected=False)
+    real_bench_file = real_dir / "benchmarks_k1_k24_report.json"
+    write_atomic_replace(str(real_bench_file), canonical_bytes(bench_report.to_dict()))
+
+    # 1. Arquivo symlink dentro de --artifacts-dir falha fechado
+    art_with_symlink = tmp_path / "artifacts_with_symlink"
+    art_with_symlink.mkdir(parents=True, exist_ok=True)
+    symlink_file = art_with_symlink / "benchmarks_link.json"
+    os.symlink(real_bench_file, symlink_file)
+
+    out_dir_1 = tmp_path / "out_symlink_1"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(art_with_symlink),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dir_1),
+            ]
+        )
+    assert not (out_dir_1 / "homologation_matrix_report.json").exists()
+
+    # 2. Diretório symlink passado diretamente em --artifacts-dir falha fechado
+    symlink_dir = tmp_path / "symlink_artifacts_dir"
+    os.symlink(real_dir, symlink_dir)
+    out_dir_2 = tmp_path / "out_symlink_2"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(symlink_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dir_2),
+            ]
+        )
+    assert not (out_dir_2 / "homologation_matrix_report.json").exists()
+
+    # 3. Arquivo symlink passado em --benchmarks-k1-k24 falha fechado
+    out_dir_3 = tmp_path / "out_symlink_3"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod.main(
+            [
+                "--benchmarks-k1-k24",
+                str(symlink_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dir_3),
+            ]
+        )
+    assert not (out_dir_3 / "homologation_matrix_report.json").exists()
+
+    # 4. Diretório contendo symlink passado em --benchmarks-k1-k24 (_resolve_artifact_file) falha fechado
+    out_dir_4 = tmp_path / "out_symlink_4"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod.main(
+            [
+                "--benchmarks-k1-k24",
+                str(art_with_symlink),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dir_4),
+            ]
+        )
+    assert not (out_dir_4 / "homologation_matrix_report.json").exists()
+
+    # 5. Diretório ancestral symlink no caminho do artefato falha fechado
+    nested_real = real_dir / "nested"
+    nested_real.mkdir(parents=True, exist_ok=True)
+    nested_bench = nested_real / "bench.json"
+    write_atomic_replace(str(nested_bench), canonical_bytes(bench_report.to_dict()))
+    ancestor_via_symlink = symlink_dir / "nested" / "bench.json"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod.main(
+            [
+                "--benchmarks-k1-k24",
+                str(ancestor_via_symlink),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "out_symlink_5"),
+            ]
+        )
+
+
+def test_homologation_cli_rejects_duplicate_schema_shadowing(tmp_path: Path) -> None:
+    """Guardrail #1: rejeita shadowing silencioso de schemas duplicados em diretórios e flags."""
+    pass_bench = _make_benchmark_report(quadratic_regression_detected=False)
+    fail_bench = _make_benchmark_report(quadratic_regression_detected=True)
+
+    # 1. Mesmo --artifacts-dir com a_pass_bench.json e z_fail_bench.json falha fechado
+    dup_bench_dir = tmp_path / "dup_bench_dir"
+    dup_bench_dir.mkdir(parents=True, exist_ok=True)
+    write_atomic_replace(
+        str(dup_bench_dir / "a_pass_bench.json"),
+        canonical_bytes(pass_bench.to_dict()),
+    )
+    write_atomic_replace(
+        str(dup_bench_dir / "z_fail_bench.json"),
+        canonical_bytes(fail_bench.to_dict()),
+    )
+
+    out_dup_1 = tmp_path / "out_dup_1"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(dup_bench_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dup_1),
+            ]
+        )
+    assert not (out_dup_1 / "homologation_matrix_report.json").exists()
+
+    # 2. _resolve_artifact_file via --benchmarks-k1-k24 <dir> também rejeita schema duplicado
+    out_dup_2 = tmp_path / "out_dup_2"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA):
+        hom_mod.main(
+            [
+                "--benchmarks-k1-k24",
+                str(dup_bench_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dup_2),
+            ]
+        )
+    assert not (out_dup_2 / "homologation_matrix_report.json").exists()
+
+    # 3. Duplicidade de ADVERSARIAL_CATALOG_SCHEMA entre múltiplos --artifacts-dir falha fechado
+    adv_pass = evaluate_adversarial_coverage(
+        [
+            AdversarialExecutionResult(
+                test_id=tid,
+                state=AdversarialTestState.TESTED_PASS,
+                executed_real=True,
+                used_mocks=False,
+                evidence_sha256=_sha(f"dup-adv-{tid}"),
+            )
+            for tid in ADVERSARIAL_CATALOG_IDS
+        ]
+    )
+    adv_empty = evaluate_adversarial_coverage([])
+
+    dir_a = tmp_path / "artifacts_dir_a"
+    dir_b = tmp_path / "artifacts_dir_b"
+    dir_a.mkdir(parents=True, exist_ok=True)
+    dir_b.mkdir(parents=True, exist_ok=True)
+    write_atomic_replace(
+        str(dir_a / "a_adversarial_pass.json"),
+        canonical_bytes(adv_pass.to_dict()),
+    )
+    write_atomic_replace(
+        str(dir_b / "z_adversarial_empty.json"),
+        canonical_bytes(adv_empty.to_dict()),
+    )
+
+    out_dup_3 = tmp_path / "out_dup_3"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(dir_a),
+                "--artifacts-dir",
+                str(dir_b),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dup_3),
+            ]
+        )
+    assert not (out_dup_3 / "homologation_matrix_report.json").exists()
+
+
+def test_homologation_cli_rejects_oversized_artifact_before_full_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail #1: artefato acima de DEFAULT_MAX_JSON_BYTES falha via fstat antes de ler RAM."""
+    oversized_dir = tmp_path / "oversized_artifacts"
+    oversized_dir.mkdir(parents=True, exist_ok=True)
+    oversized_file = oversized_dir / "oversized_bench.json"
+    with open(oversized_file, "wb") as fh:
+        fh.truncate(DEFAULT_MAX_JSON_BYTES + 1)
+
+    read_calls: list[int] = []
+    real_os_read = os.read
+
+    def _spy_os_read(fd: int, n: int) -> bytes:
+        read_calls.append(n)
+        return real_os_read(fd, n)
+
+    monkeypatch.setattr(hom_mod.os, "read", _spy_os_read)
+
+    # 1. Flag direta --benchmarks-k1-k24 falha antes de qualquer os.read()
+    out_over_1 = tmp_path / "out_over_1"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES):
+        hom_mod.main(
+            [
+                "--benchmarks-k1-k24",
+                str(oversized_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_over_1),
+            ]
+        )
+    assert read_calls == []
+    assert not (out_over_1 / "homologation_matrix_report.json").exists()
+
+    # 2. Varredura --artifacts-dir falha antes de qualquer os.read()
+    out_over_2 = tmp_path / "out_over_2"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(oversized_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_over_2),
+            ]
+        )
+    assert read_calls == []
+    assert not (out_over_2 / "homologation_matrix_report.json").exists()
+
+    # 3. Proteção pós-fstat: mesmo que st_size reporte 0, leitura é limitada a max_bytes + 1
+    growing_file = tmp_path / "growing_payload.json"
+    growing_file.write_bytes(b'{"schema":"x","pad":"' + (b"a" * 200) + b'"}')
+
+    real_fstat = os.fstat
+
+    class _ZeroSizeStat:
+        def __init__(self, st: os.stat_result) -> None:
+            self.st_mode = st.st_mode
+            self.st_size = 0
+
+    monkeypatch.setattr(hom_mod.os, "fstat", lambda fd: _ZeroSizeStat(real_fstat(fd)))
+    read_calls.clear()
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES):
+        hom_mod._read_strict_json_object(str(growing_file), max_bytes=64)
+    assert sum(read_calls) <= 65
 
 
 def test_homologation_read_strict_json_rejects_symlink_non_regular_and_oversized_file(

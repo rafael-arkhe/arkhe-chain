@@ -498,7 +498,7 @@ export function EnterpriseDashboard() {
               <div className="ent-records">
                 {value.documents.slice(0, 6).map(doc => {
                   const fullDigest = typeof doc.digest === 'string' ? doc.digest.trim() : '';
-                  const truncatedDigest = formatShortDigest(fullDigest) || '—';
+                  const truncatedDigest = formatShortDigest(fullDigest) || '-';
                   return (
                     <article key={doc.id} className="ent-record">
                       <div className="ent-record-icon">
@@ -571,7 +571,7 @@ export function EnterpriseDashboard() {
               </h2>
             </div>
             <div className="ent-coverage">
-              <strong>{value ? `${coverage}%` : '—'}</strong>
+              <strong>{value ? `${coverage}%` : '-'}</strong>
               <span>{coverageSummary}</span>
             </div>
             <progress
