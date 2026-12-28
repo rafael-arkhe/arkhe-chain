@@ -63,6 +63,14 @@ Guardrail "Se eu deletar isto, qual teste falha?":
   `pull_request` omitindo/ignorando qualquer artefato rastreado em `config/release-manifest.json`,
   `test_pr_ci_workflow_runs_unified_release_manifest_check_for_all_tracked_artifacts` falha
   imediatamente.
+- Se `packaging/core/crates/arkhe-provenance-mcp/Cargo.toml` perder cobertura no filtro `files:`
+  do hook `unified-release-manifest-check` em `.pre-commit-config.yaml`, se
+  `verify_release_manifest_checksums`/`check_manifest_paths` deixarem de reportar a família afetada
+  (`cli`, `mcp_server`) em `[RELEASE_MANIFEST_SHA256_MISMATCH]`, ou se o diagnóstico de drift
+  (commit e seção `[dev-dependencies]` vs. build) deixar de ser emitido em `stderr` mantendo o
+  SHA-256 bruto fail-closed,
+  `test_provenance_mcp_cargo_drift_reports_families_and_cargo_section_diagnostics` falha
+  imediatamente.
 """
 
 from __future__ import annotations
@@ -1563,6 +1571,202 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
                     linux_build.verify_linux_packages(out_dir)
             self.assertIn("FAIL_CLOSED", str(ctx.exception))
             self.assertIn("dpkg-deb", str(ctx.exception))
+
+    def test_provenance_mcp_cargo_drift_reports_families_and_cargo_section_diagnostics(
+        self,
+    ) -> None:
+        """Falha se provenance-mcp Cargo.toml perder cobertura, família no mismatch ou diagnóstico de seção/commit."""
+        target_rel = "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml"
+
+        # 1. Cobertura explícita no filtro `files:` do hook `unified-release-manifest-check`.
+        hook_fields = _load_precommit_hook_fields(PRECOMMIT_HOOK_ID)
+        self.assertIsNotNone(hook_fields)
+        assert hook_fields is not None
+        files_regex = hook_fields.get("files", "")
+        self.assertIsNotNone(
+            re.compile(files_regex).search(target_rel),
+            msg=(
+                f"O filtro `files:` do hook `{PRECOMMIT_HOOK_ID}` em `.pre-commit-config.yaml` "
+                f"deve cobrir `{target_rel}`."
+            ),
+        )
+
+        # 2. Mutação de SHA-256 em `packaging/core/crates/arkhe-provenance-mcp/Cargo.toml` deve
+        # reportar as famílias afetadas (`cli` e `mcp_server`) em `[RELEASE_MANIFEST_SHA256_MISMATCH]`.
+        manifest = _load_manifest()
+        drifted = copy.deepcopy(manifest)
+        mutated_families: list[str] = []
+        for iface in drifted["interfaces"]:
+            for art in iface.get("artifacts", []):
+                if art.get("path") == target_rel:
+                    orig = art["sha256"]
+                    art["sha256"] = ("f" if orig[0] != "f" else "e") + orig[1:]
+                    mutated_families.append(iface["family"])
+        self.assertEqual(
+            set(mutated_families),
+            {"cli", "mcp_server"},
+            msg=f"`{target_rel}` deve estar rastreado nas famílias `cli` e `mcp_server`.",
+        )
+
+        verification = verify_release_manifest_checksums(drifted, root=ROOT)
+        self.assertFalse(verification.ok)
+        self.assertIn(ERR_RELEASE_MANIFEST_SHA256_MISMATCH, verification.error_codes)
+        mismatch_errors = [
+            err for err in verification.errors if f"[{ERR_RELEASE_MANIFEST_SHA256_MISMATCH}]" in err
+        ]
+        self.assertEqual(len(mismatch_errors), 2, msg="\n".join(mismatch_errors))
+        for expected_family in ("cli", "mcp_server"):
+            self.assertTrue(
+                any(
+                    target_rel in err and f"família={expected_family}" in err
+                    for err in mismatch_errors
+                ),
+                msg=(
+                    f"`verify_release_manifest_checksums` deve reportar `família={expected_family}` "
+                    f"em `[RELEASE_MANIFEST_SHA256_MISMATCH]`; erros obtidos:\n"
+                    + "\n".join(mismatch_errors)
+                ),
+            )
+
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+        path_check = unified.check_manifest_paths([target_rel], drifted, root=ROOT)
+        self.assertFalse(path_check.ok)
+        self.assertIn(ERR_RELEASE_MANIFEST_SHA256_MISMATCH, path_check.error_codes)
+        path_mismatches = [
+            err for err in path_check.errors if f"[{ERR_RELEASE_MANIFEST_SHA256_MISMATCH}]" in err
+        ]
+        self.assertEqual(len(path_mismatches), 2, msg="\n".join(path_mismatches))
+        for expected_family in ("cli", "mcp_server"):
+            self.assertTrue(
+                any(
+                    target_rel in err and f"família={expected_family}" in err
+                    for err in path_mismatches
+                ),
+                msg=(
+                    f"`check_manifest_paths` deve reportar `família={expected_family}` "
+                    f"em `[RELEASE_MANIFEST_SHA256_MISMATCH]`; erros obtidos:\n"
+                    + "\n".join(path_mismatches)
+                ),
+            )
+
+        # 3. Classificação de seções Cargo.toml (`[dev-dependencies]` vs. build).
+        dev_only_diff = (
+            "@@ -1,6 +1,7 @@\n"
+            " [package]\n"
+            ' name = "arkhe-provenance-mcp"\n'
+            " [dependencies]\n"
+            ' serde = "1"\n'
+            " [dev-dependencies]\n"
+            '+arkhe-platform = { path = "../arkhe-platform", features = ["http", "test-support"] }\n'
+        )
+        self.assertEqual(
+            unified.classify_cargo_toml_drift_sections(dev_only_diff),
+            ("dev-dependencies", ("dev-dependencies",)),
+        )
+
+        build_only_diff = (
+            "@@ -1,5 +1,6 @@\n"
+            " [package]\n"
+            ' name = "arkhe-provenance-mcp"\n'
+            " [dependencies]\n"
+            '+tokio = "1"\n'
+            " [dev-dependencies]\n"
+            ' serde = "1"\n'
+        )
+        self.assertEqual(
+            unified.classify_cargo_toml_drift_sections(build_only_diff),
+            ("build", ("dependencies",)),
+        )
+
+        mixed_diff = (
+            "@@ -1,5 +1,7 @@\n"
+            " [package]\n"
+            ' name = "arkhe-provenance-mcp"\n'
+            " [dependencies]\n"
+            '+tokio = "1"\n'
+            " [dev-dependencies]\n"
+            '+proptest = "1"\n'
+        )
+        self.assertEqual(
+            unified.classify_cargo_toml_drift_sections(mixed_diff),
+            ("build+dev-dependencies", ("dependencies", "dev-dependencies")),
+        )
+
+        # 4. Execução CLI `--check` e `--check-paths` em manifesto com drift deve falhar fechado
+        # (exit 1) destacando família, commit e seção `[dev-dependencies]` / build em stderr.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            drifted_manifest_path = Path(tmp_dir) / "drifted-provenance-manifest.json"
+            drifted_manifest_path.write_text(
+                json.dumps(drifted, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            check_stderr = io.StringIO()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(check_stderr),
+            ):
+                rc_check = unified.main(["--check", "--manifest", str(drifted_manifest_path)])
+            self.assertEqual(rc_check, 1)
+            check_err_text = check_stderr.getvalue()
+            self.assertIn("família=cli", check_err_text)
+            self.assertIn("família=mcp_server", check_err_text)
+            self.assertIn("Diagnóstico de drift", check_err_text)
+            self.assertIn("fail-closed", check_err_text)
+            self.assertIn("[dev-dependencies]", check_err_text)
+
+            paths_stderr = io.StringIO()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(paths_stderr),
+            ):
+                rc_paths = unified.main(
+                    [
+                        "--manifest",
+                        str(drifted_manifest_path),
+                        "--check-paths",
+                        target_rel,
+                    ]
+                )
+            self.assertEqual(rc_paths, 1)
+            paths_err_text = paths_stderr.getvalue()
+            self.assertIn("família=cli", paths_err_text)
+            self.assertIn("família=mcp_server", paths_err_text)
+            self.assertIn("Diagnóstico de drift", paths_err_text)
+            self.assertIn("[dev-dependencies]", paths_err_text)
+
+        # 5. Repositório git sintético: alteração não commitada em `[dev-dependencies]` vs. build.
+        with tempfile.TemporaryDirectory() as tmp_repo_str:
+            tmp_repo = Path(tmp_repo_str)
+            cargo_file = tmp_repo / "Cargo.toml"
+            cargo_file.write_text(
+                '[package]\nname = "demo"\nversion = "0.1.0"\n\n'
+                '[dependencies]\nserde = "1"\n\n'
+                "[dev-dependencies]\n",
+                encoding="utf-8",
+            )
+            for git_cmd in (
+                ["git", "init"],
+                ["git", "config", "user.email", "test@arkhe.local"],
+                ["git", "config", "user.name", "Arkhe Test"],
+                ["git", "add", "Cargo.toml"],
+                ["git", "commit", "-m", "chore: initial cargo"],
+            ):
+                proc = subprocess.run(
+                    git_cmd, cwd=tmp_repo, capture_output=True, text=True, check=False
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+            # Alteração somente em [dev-dependencies] no working tree.
+            cargo_file.write_text(
+                cargo_file.read_text(encoding="utf-8") + 'proptest = "1"\n',
+                encoding="utf-8",
+            )
+            diag_lines = unified.diagnose_manifest_drift(["Cargo.toml"], root=tmp_repo)
+            self.assertEqual(len(diag_lines), 1)
+            self.assertIn("working-tree", diag_lines[0])
+            self.assertIn("escopo=dev-dependencies", diag_lines[0])
+            self.assertIn("[dev-dependencies]", diag_lines[0])
+            self.assertIn("fail-closed", diag_lines[0])
 
 
 if __name__ == "__main__":
