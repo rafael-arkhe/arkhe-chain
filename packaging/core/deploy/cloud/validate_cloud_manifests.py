@@ -327,6 +327,23 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
             errors.append(
                 "postgres-ha.yaml Cluster.spec.affinity.podAntiAffinityType must be required"
             )
+        cluster_spec = cluster.get("spec")
+        backup = cluster_spec.get("backup") if isinstance(cluster_spec, dict) else None
+        barman = backup.get("barmanObjectStore") if isinstance(backup, dict) else None
+        wal_cfg = barman.get("wal") if isinstance(barman, dict) else None
+        data_cfg = barman.get("data") if isinstance(barman, dict) else None
+        wal_encryption = wal_cfg.get("encryption") if isinstance(wal_cfg, dict) else None
+        data_encryption = data_cfg.get("encryption") if isinstance(data_cfg, dict) else None
+        if wal_encryption != "AES256":
+            errors.append(
+                "postgres-ha.yaml Cluster.spec.backup.barmanObjectStore.wal.encryption "
+                f"must be AES256 (got: {wal_encryption!r})"
+            )
+        if data_encryption != "AES256":
+            errors.append(
+                "postgres-ha.yaml Cluster.spec.backup.barmanObjectStore.data.encryption "
+                f"must be AES256 (got: {data_encryption!r})"
+            )
 
     pooler = by_kind.get("Pooler")
     if not isinstance(pooler, dict):
