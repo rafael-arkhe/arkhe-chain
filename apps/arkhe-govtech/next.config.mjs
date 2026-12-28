@@ -1,5 +1,6 @@
 export default {
   output: 'standalone',
+  productionBrowserSourceMaps: false,
   serverExternalPackages: ['node:sqlite'],
   transpilePackages: ['@arkhe/ui'],
   poweredByHeader: false,
