@@ -10,6 +10,7 @@ use arkhe_runtime::{
         derive_quarantine_ledger_path, DurabilityProfile, FederationConfig, FederationCoordinator,
         RegionalHubEndpoint, WalQuarantineLedgerStore, DEFAULT_CASCADE_REVOCATION_SLA_MS,
     },
+    federation_pool::{EwmaHubHealthTracker, HubHealthTracker},
     fleet_quarantine::{
         CredentialIsolationManifest, DefaultCredentialIsolator, DiscreteVerdict,
         FleetQuarantineError, FleetQuarantineRequest, IFleetQuarantine, QuarantineController,
@@ -367,4 +368,61 @@ fn l10_quarantine_persists_committed_seam_s7_across_restart_and_avoids_prefix_co
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_l10_poisoned_credential_isolator_and_hub_health_fail_closed() {
+    // 1. DefaultCredentialIsolator: nominalmente não revogado; após PoisonError, falha fechado (true).
+    let isolator = DefaultCredentialIsolator::new();
+    assert!(!isolator.is_p2p_revoked("12D3KooW-healthy"));
+    assert!(!isolator.is_mcp_revoked("mcp-healthy"));
+    assert!(!isolator.is_onchain_revoked("0xsigner-healthy"));
+
+    isolator.poison_locks_for_test();
+
+    assert!(
+        isolator.is_p2p_revoked("12D3KooW-healthy"),
+        "is_p2p_revoked deve falhar fechado (true) quando o mutex estiver envenenado"
+    );
+    assert!(
+        isolator.is_mcp_revoked("mcp-healthy"),
+        "is_mcp_revoked deve falhar fechado (true) quando o mutex estiver envenenado"
+    );
+    assert!(
+        isolator.is_onchain_revoked("0xsigner-healthy"),
+        "is_onchain_revoked deve falhar fechado (true) quando o mutex estiver envenenado"
+    );
+
+    // 2. EwmaHubHealthTracker: nominalmente fechado; após PoisonError, falha fechado (circuit_open = true).
+    let tracker = EwmaHubHealthTracker::default();
+    tracker.record_success("hub-a", Duration::from_millis(12));
+    assert!(!tracker.is_circuit_open("hub-a"));
+    assert!(!tracker.is_circuit_open("hub-unknown"));
+    assert!(!tracker.snapshot("hub-a").circuit_open);
+    assert!(!tracker.snapshot("hub-unknown").circuit_open);
+    assert_eq!(tracker.rank_hub_indices(&["hub-a", "hub-b"]), vec![0, 1]);
+
+    tracker.poison_lock_for_test();
+
+    assert!(
+        tracker.is_circuit_open("hub-a"),
+        "is_circuit_open deve falhar fechado (true) quando RwLock estiver envenenado"
+    );
+    assert!(
+        tracker.is_circuit_open("hub-unknown"),
+        "is_circuit_open para hub desconhecido também deve falhar fechado (true) sob PoisonError"
+    );
+    assert!(
+        tracker.snapshot("hub-a").circuit_open,
+        "snapshot deve reportar circuit_open = true quando RwLock estiver envenenado"
+    );
+    assert!(
+        tracker.snapshot("hub-unknown").circuit_open,
+        "snapshot para hub desconhecido deve reportar circuit_open = true sob PoisonError"
+    );
+    assert_eq!(
+        tracker.rank_hub_indices(&["hub-a", "hub-b"]),
+        vec![0, 1],
+        "rank_hub_indices deve preservar ordenação determinística sob PoisonError"
+    );
 }

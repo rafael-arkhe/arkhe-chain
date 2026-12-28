@@ -51,6 +51,10 @@ pub struct HubHealthSnapshot {
 }
 
 /// Interface de rastreamento de saúde EWMA e circuit-breaker por hub regional.
+///
+/// Semântica **fail-closed**: caso o estado interno de saúde esteja corrompido ou com lock
+/// envenenado (`PoisonError`), as consultas (`is_circuit_open`, `snapshot` e `rank_hub_indices`)
+/// devem considerar `circuit_open = true`.
 pub trait HubHealthTracker: Send + Sync {
     /// Registra uma chamada bem-sucedida ao hub, atualizando a latência EWMA e fechando o circuito.
     fn record_success(&self, hub_id: &str, latency: Duration);
@@ -59,13 +63,20 @@ pub trait HubHealthTracker: Send + Sync {
     fn record_failure(&self, hub_id: &str, latency: Duration);
 
     /// Informa se o circuit-breaker do hub está aberto no instante atual.
+    ///
+    /// Deve falhar fechado (`true`) em caso de lock interno envenenado (`PoisonError`).
     fn is_circuit_open(&self, hub_id: &str) -> bool;
 
     /// Ordena os índices dos hubs candidatos priorizando hubs saudáveis de menor latência EWMA
     /// e desempatando deterministicamente pela ordem original de configuração.
+    ///
+    /// Em caso de lock interno envenenado (`PoisonError`), todos os hubs são tratados com
+    /// `circuit_open = true`, preservando o desempate determinístico pela ordem original.
     fn rank_hub_indices(&self, hub_ids: &[&str]) -> Vec<usize>;
 
     /// Retorna o snapshot atual de saúde para `hub_id`.
+    ///
+    /// Em caso de lock interno envenenado (`PoisonError`), retorna `circuit_open = true`.
     fn snapshot(&self, hub_id: &str) -> HubHealthSnapshot;
 
     /// Retorna snapshots de todos os hubs atualmente rastreados.
@@ -128,6 +139,21 @@ impl EwmaHubHealthTracker {
             config,
             entries: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Envenena deliberadamente o `RwLock` interno para testes de semântica `fail-closed`.
+    #[doc(hidden)]
+    pub fn poison_lock_for_test(&self) {
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _guard = self.entries.write().expect("write lock entries");
+                    panic!(
+                        "envenenamento intencional de EwmaHubHealthTracker para teste fail-closed"
+                    );
+                })
+                .join();
+        });
     }
 }
 
