@@ -2,10 +2,40 @@
 
 static void check_compress_ratios(const std::vector<int> &compress_ratios, int32_t block_size) {
     for (int n : compress_ratios) {
+        TORCH_CHECK(block_size > 0, "FAIL_CLOSED: block_size must be positive when compress_ratios is non-empty, got ", block_size);
         TORCH_CHECK_GT(n, 0) << "compress ratio must be positive";
         TORCH_CHECK_EQ(block_size % n, 0) << "block size doesn't divide by compress ratio (block_size=" << block_size << ", ratio=" << n
                                           << ")";
     }
+}
+
+static void validate_v4_inputs(const PrepareArgs &args) {
+    TORCH_CHECK(args.swa_block_size > 0, "FAIL_CLOSED: swa_block_size must be positive, got ", args.swa_block_size);
+    TORCH_CHECK(args.window_size >= 0, "FAIL_CLOSED: window_size must be non-negative, got ", args.window_size);
+    for (size_t i_seq = 0; i_seq < args.seq_metadata_list.size(); ++i_seq) {
+        const auto *p_seq = args.seq_metadata_list[i_seq];
+        TORCH_CHECK(p_seq != nullptr, "FAIL_CLOSED: seq_metadata_list[", i_seq, "] is null");
+        TORCH_CHECK(p_seq->seqlen_q >= 0, "FAIL_CLOSED: seq_metadata_list[", i_seq, "]->seqlen_q must be >= 0, got ", p_seq->seqlen_q);
+        TORCH_CHECK(p_seq->seqlen_k >= p_seq->seqlen_q, "FAIL_CLOSED: seq_metadata_list[", i_seq, "]->seqlen_k (", p_seq->seqlen_k,
+            ") must be >= seqlen_q (", p_seq->seqlen_q, ")");
+        TORCH_CHECK(p_seq->state_id >= 0, "FAIL_CLOSED: seq_metadata_list[", i_seq, "]->state_id must be >= 0, got ", p_seq->state_id);
+    }
+}
+
+static int32_t checked_block_table_at(const std::vector<int> &block_table, int32_t block_idx, size_t seq_idx) {
+    TORCH_CHECK(block_idx >= 0 && static_cast<size_t>(block_idx) < block_table.size(), "FAIL_CLOSED: seq_metadata_list[", seq_idx,
+        "]->block_table index out of bounds: block_idx=", block_idx, ", block_table.size()=", block_table.size());
+    return block_table[static_cast<size_t>(block_idx)];
+}
+
+static int32_t checked_swa_ring_slot(int32_t state_id, int32_t pos, int32_t swa_block_size) {
+    TORCH_CHECK(swa_block_size > 0, "FAIL_CLOSED: swa_block_size must be positive, got ", swa_block_size);
+    TORCH_CHECK(state_id >= 0, "FAIL_CLOSED: state_id must be non-negative, got ", state_id);
+    TORCH_CHECK(pos >= 0, "FAIL_CLOSED: swa ring position must be non-negative, got ", pos);
+    const int64_t slot = static_cast<int64_t>(state_id) * static_cast<int64_t>(swa_block_size) + static_cast<int64_t>(pos % swa_block_size);
+    TORCH_CHECK(slot <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()), "FAIL_CLOSED: swa ring slot overflows int32 (state_id=",
+        state_id, ", swa_block_size=", swa_block_size, ", pos=", pos, ")");
+    return static_cast<int32_t>(slot);
 }
 
 static py::dict get_or_create_dict(py::dict &result, bool has_out, const py::str &name) {
@@ -24,6 +54,7 @@ static py::dict get_or_create_dict(py::dict &result, bool has_out, const py::str
  *  2. 否则：从零构建张量并写入 result。
  */
 static void update_common_v4(const PrepareArgs &args, const std::vector<int> &compress_ratios, py::dict &result) {
+    validate_v4_inputs(args);
     bool has_out = args.out.has_value();
     const auto &seq_metadata_list = args.seq_metadata_list;
     int32_t block_size = args.block_size;
@@ -54,10 +85,12 @@ static void update_common_v4(const PrepareArgs &args, const std::vector<int> &co
             auto p_slot_st = ContiguousCpuSpan<int32_t>::from_tensor(slot_st);
 
             int32_t i_cq = 0;
-            for (auto p_seq : seq_metadata_list) {
+            for (size_t i_seq = 0; i_seq < seq_metadata_list.size(); ++i_seq) {
+                auto p_seq = seq_metadata_list[i_seq];
                 for (int32_t j = (p_seq->seqlen_k - p_seq->seqlen_q) / n; j < p_seq->seqlen_k / n; ++j, ++i_cq) {
                     p_pos[i_cq] = j * n;
-                    p_slot_st[i_cq] = (p_seq->block_table[j / compressed_block_size] * compressed_block_size) + (j % compressed_block_size);
+                    const int32_t block_id = checked_block_table_at(p_seq->block_table, j / compressed_block_size, i_seq);
+                    p_slot_st[i_cq] = (block_id * compressed_block_size) + (j % compressed_block_size);
                 }
                 // pad to at least 1 element for each sequence
                 if (p_seq->seqlen_k / n - (p_seq->seqlen_k - p_seq->seqlen_q) / n == 0) {
@@ -75,15 +108,16 @@ static void update_common_v4(const PrepareArgs &args, const std::vector<int> &co
             auto p_slot_st = ContiguousCpuSpan<int32_t>::from_tensor(slot_st);
 
             int32_t i_q = 0;
-            for (auto p_seq : seq_metadata_list) {
+            for (size_t i_seq = 0; i_seq < seq_metadata_list.size(); ++i_seq) {
+                auto p_seq = seq_metadata_list[i_seq];
                 for (int32_t j = 0; j < p_seq->seqlen_q; ++j, ++i_q) {
                     int32_t orig_pos = p_seq->seqlen_k - p_seq->seqlen_q + j;
                     int32_t compressed_idx = orig_pos / n; // compressed token index
                     if ((orig_pos + 1) % n == 0) {
                         // 产生一个新的 compressed token
                         p_pos[i_q] = compressed_idx * n;
-                        p_slot_st[i_q] = (p_seq->block_table[compressed_idx / compressed_block_size] * compressed_block_size) +
-                                         (compressed_idx % compressed_block_size);
+                        const int32_t block_id = checked_block_table_at(p_seq->block_table, compressed_idx / compressed_block_size, i_seq);
+                        p_slot_st[i_q] = (block_id * compressed_block_size) + (compressed_idx % compressed_block_size);
                     } else {
                         // pad: 不产生新 compressed token
                         p_pos[i_q] = 0;
@@ -101,7 +135,7 @@ static void update_common_v4(const PrepareArgs &args, const std::vector<int> &co
     for (auto p_seq : seq_metadata_list) {
         for (int32_t j = 0; j < p_seq->seqlen_q; ++j, ++i_q) {
             if (p_seq->seqlen_q - j <= swa_block_size)
-                p_slot_mapping_store_swa[i_q] = p_seq->state_id * swa_block_size + (p_seq->seqlen_k - p_seq->seqlen_q + j) % swa_block_size;
+                p_slot_mapping_store_swa[i_q] = checked_swa_ring_slot(p_seq->state_id, p_seq->seqlen_k - p_seq->seqlen_q + j, swa_block_size);
             else
                 p_slot_mapping_store_swa[i_q] = -1;
         }
@@ -216,6 +250,8 @@ static void fill_yoco_truncation_metadata(const PrepareArgs &args, py::dict &res
     p_cu_c[0] = 0;
     for (int i_seq = 0, full_base = 0; i_seq < n_seq; ++i_seq) {
         auto p_seq = seq_metadata_list[i_seq];
+        TORCH_CHECK(p_seq != nullptr, "FAIL_CLOSED: seq_metadata_list[", i_seq, "] is null");
+        TORCH_CHECK(p_seq->seq_data != nullptr, "FAIL_CLOSED: seq_metadata_list[", i_seq, "]->seq_data is null");
         int32_t q_len = p_seq->seqlen_q;
         int32_t q_start = p_seq->seqlen_k - q_len;
         int32_t data_len = p_seq->seq_data->get_len();
@@ -266,7 +302,7 @@ static void fill_yoco_truncation_metadata(const PrepareArgs &args, py::dict &res
                 // 占位 token 不写 ring；其余保留 token 的 ring slot。由绝对位置决定。
                 bool in_rect = pos >= data_len - keep_tokens;
                 if (in_rect && q_len - j <= swa_block_size)
-                    p_slot_c[i_qc] = p_seq->state_id * swa_block_size + pos % swa_block_size;
+                    p_slot_c[i_qc] = checked_swa_ring_slot(p_seq->state_id, pos, swa_block_size);
                 else
                     p_slot_c[i_qc] = -1;
             }
@@ -372,10 +408,11 @@ static BlockLoadPlan make_swa_block_load_plan(const PrepareArgs &args) {
 
     BlockLoadPlanBuilder builder(swa_block_size);
     for (auto p_seq : args.seq_metadata_list) {
-        TORCH_CHECK(p_seq != nullptr);
+        TORCH_CHECK(p_seq != nullptr, "FAIL_CLOSED: seq_metadata_list contains null entry");
         TORCH_CHECK_GE(p_seq->seqlen_q, 0);
         TORCH_CHECK_GE(p_seq->seqlen_k, p_seq->seqlen_q);
         TORCH_CHECK_GE(p_seq->swa_valid_start, 0);
+        TORCH_CHECK(p_seq->state_id >= 0, "FAIL_CLOSED: state_id must be non-negative, got ", p_seq->state_id);
 
         const int32_t history_end = p_seq->seqlen_k - p_seq->seqlen_q;
         const int32_t history_begin = history_end - window_size;
@@ -391,6 +428,7 @@ static BlockLoadPlan make_swa_block_load_plan(const PrepareArgs &args) {
 }
 
 py::dict prepare_prompt_v4(const PrepareArgs &args) {
+    validate_v4_inputs(args);
     const std::vector<int> compress_ratios = args.sorted_merged_compress_ratios();
     check_compress_ratios(compress_ratios, args.block_size);
 
@@ -564,6 +602,7 @@ py::dict prepare_prompt_v4(const PrepareArgs &args) {
 }
 
 py::dict prepare_decode_v4(const PrepareArgs &args) {
+    validate_v4_inputs(args);
     const std::vector<int> compress_ratios = args.sorted_merged_compress_ratios();
     TORCH_CHECK_GT(compress_ratios.size(), size_t(0)) << "dense_compress_ratios and sparse_compress_ratios are both empty";
     check_compress_ratios(compress_ratios, args.block_size);
@@ -650,7 +689,7 @@ py::dict prepare_decode_v4(const PrepareArgs &args) {
             // 长度为 window_size，但不超过可用的 token 数量
             int real_window_size = std::min(current_offset + 1, window_size);
             auto row = p_kv_swa_index_offset_len.row(static_cast<size_t>(i_q), 2);
-            row[0] = p_seq->state_id * swa_block_size + (current_offset - real_window_size + 1) % swa_block_size;
+            row[0] = checked_swa_ring_slot(p_seq->state_id, current_offset - real_window_size + 1, swa_block_size);
             row[1] = real_window_size;
         }
     }

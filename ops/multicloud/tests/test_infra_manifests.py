@@ -3597,6 +3597,16 @@ class InfraManifestTests(unittest.TestCase):
             barman.get("s3Credentials", {}).get("inheritFromIAMRole") is True,
             "postgres-ha.yaml deve configurar s3Credentials.inheritFromIAMRole: true",
         )
+        self.assertEqual(
+            barman.get("wal", {}).get("encryption"),
+            "AES256",
+            "postgres-ha.yaml deve configurar barmanObjectStore.wal.encryption: AES256",
+        )
+        self.assertEqual(
+            barman.get("data", {}).get("encryption"),
+            "AES256",
+            "postgres-ha.yaml deve configurar barmanObjectStore.data.encryption: AES256",
+        )
 
         sched = by_kind["ScheduledBackup"]
         self.assertEqual(
@@ -3751,6 +3761,21 @@ class InfraManifestTests(unittest.TestCase):
             [],
             "deployment.yaml não deve conflitar com HorizontalPodAutoscaler em hpa-pdb.yaml",
         )
+        self.assertEqual(
+            val_mod.check_deployment_graceful_shutdown(deploy_path),
+            [],
+            "deployment.yaml deve atender ao contrato fail-closed de encerramento gracioso (terminationGracePeriodSeconds e preStop.sleep)",
+        )
+        deploy_pod_spec = deploy["spec"]["template"]["spec"]
+        term_grace = deploy_pod_spec.get("terminationGracePeriodSeconds")
+        self.assertIsInstance(term_grace, int)
+        self.assertGreaterEqual(term_grace, 15)
+        prestop_sleep = (
+            verify_container.get("lifecycle", {}).get("preStop", {}).get("sleep", {}).get("seconds")
+        )
+        self.assertIsInstance(prestop_sleep, int)
+        self.assertGreaterEqual(prestop_sleep, 1)
+        self.assertLess(prestop_sleep, term_grace)
 
         # Testes negativos/consumidor (fail-closed) para regressões de HA e HPA
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -3835,6 +3860,55 @@ class InfraManifestTests(unittest.TestCase):
                     f"Esperado erro ao reintroduzir spec.replicas com HPA ativo, obtido: {errs}",
                 )
 
+            with self.subTest("deployment_missing_termination_grace_period_fails"):
+                mutated_deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
+                mutated_deploy["spec"]["template"]["spec"].pop(
+                    "terminationGracePeriodSeconds", None
+                )
+                no_grace_path = tmp / "deployment-no-grace.yaml"
+                no_grace_path.write_text(
+                    yaml.safe_dump(mutated_deploy, sort_keys=False),
+                    encoding="utf-8",
+                )
+                errs = val_mod.check_deployment_graceful_shutdown(no_grace_path)
+                self.assertTrue(
+                    any("terminationGracePeriodSeconds" in e for e in errs),
+                    f"Esperado erro ao omitir terminationGracePeriodSeconds, obtido: {errs}",
+                )
+
+            with self.subTest("deployment_missing_prestop_sleep_fails"):
+                mutated_deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
+                for container in mutated_deploy["spec"]["template"]["spec"]["containers"]:
+                    if container.get("name") == "verify":
+                        container.pop("lifecycle", None)
+                no_prestop_path = tmp / "deployment-no-prestop.yaml"
+                no_prestop_path.write_text(
+                    yaml.safe_dump(mutated_deploy, sort_keys=False),
+                    encoding="utf-8",
+                )
+                errs = val_mod.check_deployment_graceful_shutdown(no_prestop_path)
+                self.assertTrue(
+                    any("preStop" in e for e in errs),
+                    f"Esperado erro ao omitir lifecycle.preStop.sleep, obtido: {errs}",
+                )
+
+            with self.subTest("deployment_prestop_ge_termination_grace_fails"):
+                mutated_deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
+                mutated_deploy["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] = 15
+                for container in mutated_deploy["spec"]["template"]["spec"]["containers"]:
+                    if container.get("name") == "verify":
+                        container["lifecycle"] = {"preStop": {"sleep": {"seconds": 15}}}
+                bad_window_path = tmp / "deployment-bad-grace-window.yaml"
+                bad_window_path.write_text(
+                    yaml.safe_dump(mutated_deploy, sort_keys=False),
+                    encoding="utf-8",
+                )
+                errs = val_mod.check_deployment_graceful_shutdown(bad_window_path)
+                self.assertTrue(
+                    any("strictly less than" in e for e in errs),
+                    f"Esperado erro quando preStop.sleep.seconds >= terminationGracePeriodSeconds, obtido: {errs}",
+                )
+
             with self.subTest("pooler_missing_seccomp_profile_fails"):
                 mutated_pg_docs = [
                     d
@@ -3853,6 +3927,52 @@ class InfraManifestTests(unittest.TestCase):
                 self.assertTrue(
                     any("seccompProfile" in e for e in errs),
                     f"Esperado erro ao omitir seccompProfile do Pooler, obtido: {errs}",
+                )
+
+            with self.subTest("wal_missing_encryption_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if d.get("kind") == "Cluster":
+                        (
+                            d.get("spec", {})
+                            .get("backup", {})
+                            .get("barmanObjectStore", {})
+                            .get("wal", {})
+                            .pop("encryption", None)
+                        )
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-wal-enc.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("wal.encryption" in e for e in errs),
+                    f"Esperado erro ao omitir barmanObjectStore.wal.encryption, obtido: {errs}",
+                )
+
+            with self.subTest("data_missing_encryption_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if d.get("kind") == "Cluster":
+                        (
+                            d.get("spec", {})
+                            .get("backup", {})
+                            .get("barmanObjectStore", {})
+                            .get("data", {})
+                            .pop("encryption", None)
+                        )
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-data-enc.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("data.encryption" in e for e in errs),
+                    f"Esperado erro ao omitir barmanObjectStore.data.encryption, obtido: {errs}",
                 )
 
         # 5. validate_cloud_manifests.py executa sem falhas
@@ -4212,6 +4332,217 @@ class InfraManifestTests(unittest.TestCase):
                     any("/readyz" in e for e in errs),
                     f"Esperado erro ao omitir /readyz no Ingress, obtido: {errs}",
                 )
+
+    def test_arkhe_service_and_cloud_deployment_graceful_shutdown_contract(self):
+        deploy_path = ROOT / "packaging/core/deploy/cloud/deployment.yaml"
+        validator_path = ROOT / "packaging/core/deploy/cloud/validate_cloud_manifests.py"
+
+        for path in (
+            ARKHE_SERVICE_SCHEMA,
+            ARKHE_SERVICE_VALUES,
+            ARKHE_SERVICE_WORKLOAD,
+            deploy_path,
+            validator_path,
+        ):
+            self.assertTrue(
+                path.is_file(), f"Arquivo obrigatório ausente: {path.relative_to(ROOT)}"
+            )
+            self.assertNotIn(
+                b"\r\n",
+                path.read_bytes(),
+                f"Arquivo contém terminadores CRLF: {path.relative_to(ROOT)}",
+            )
+
+        # 1. Contrato JSON Schema fechado para `lifecycle` em values.schema.json
+        schema = json.loads(ARKHE_SERVICE_SCHEMA.read_text(encoding="utf-8"))
+        self.assertIn(
+            "lifecycle",
+            schema.get("required", []),
+            "values.schema.json deve exigir o bloco `lifecycle` na raiz",
+        )
+        lifecycle_schema = schema.get("properties", {}).get("lifecycle")
+        self.assertIsInstance(
+            lifecycle_schema,
+            dict,
+            "values.schema.json deve declarar properties.lifecycle",
+        )
+        self.assertIs(
+            lifecycle_schema.get("additionalProperties"),
+            False,
+            "values.schema.json properties.lifecycle deve ser objeto fechado (additionalProperties: false)",
+        )
+        self.assertEqual(
+            set(lifecycle_schema.get("required", [])),
+            {"terminationGracePeriodSeconds", "preStopSleepSeconds"},
+        )
+
+        term_prop = lifecycle_schema["properties"]["terminationGracePeriodSeconds"]
+        self.assertEqual(term_prop.get("type"), "integer")
+        self.assertEqual(term_prop.get("minimum"), 15)
+        self.assertEqual(term_prop.get("maximum"), 300)
+
+        sleep_prop = lifecycle_schema["properties"]["preStopSleepSeconds"]
+        self.assertEqual(sleep_prop.get("type"), "integer")
+        self.assertEqual(sleep_prop.get("minimum"), 1)
+        self.assertEqual(sleep_prop.get("maximum"), 60)
+
+        # 2. Defaults em values.yaml e validação positiva/negativa no schema completo
+        values = yaml.safe_load(ARKHE_SERVICE_VALUES.read_text(encoding="utf-8"))
+        aws_values = yaml.safe_load(ARKHE_SERVICE_VALUES_AWS.read_text(encoding="utf-8"))
+        lifecycle_values = values.get("lifecycle")
+        self.assertIsInstance(
+            lifecycle_values,
+            dict,
+            "values.yaml deve declarar o bloco padrão `lifecycle`",
+        )
+        self.assertEqual(lifecycle_values.get("terminationGracePeriodSeconds"), 35)
+        self.assertEqual(lifecycle_values.get("preStopSleepSeconds"), 5)
+
+        valid_doc = {
+            **values,
+            "admissionPolicy": aws_values["admissionPolicy"],
+        }
+        jsonschema.validate(instance=valid_doc, schema=schema)
+
+        # Fronteiras válidas onde terminationGracePeriodSeconds > preStopSleepSeconds
+        for valid_lifecycle in (
+            {"terminationGracePeriodSeconds": 15, "preStopSleepSeconds": 14},
+            {"terminationGracePeriodSeconds": 61, "preStopSleepSeconds": 60},
+            {"terminationGracePeriodSeconds": 300, "preStopSleepSeconds": 60},
+        ):
+            with self.subTest(valid_lifecycle=valid_lifecycle):
+                jsonschema.validate(instance=valid_lifecycle, schema=lifecycle_schema)
+
+        # Casos negativos (fail-closed) no schema
+        without_lifecycle = {k: v for k, v in valid_doc.items() if k != "lifecycle"}
+        with self.assertRaises(jsonschema.ValidationError):
+            jsonschema.validate(instance=without_lifecycle, schema=schema)
+
+        invalid_lifecycles = (
+            {"terminationGracePeriodSeconds": 14, "preStopSleepSeconds": 5},
+            {"terminationGracePeriodSeconds": 301, "preStopSleepSeconds": 5},
+            {"terminationGracePeriodSeconds": 35, "preStopSleepSeconds": 0},
+            {"terminationGracePeriodSeconds": 35, "preStopSleepSeconds": 61},
+            {"terminationGracePeriodSeconds": 15, "preStopSleepSeconds": 15},
+            {"terminationGracePeriodSeconds": 20, "preStopSleepSeconds": 25},
+            {"terminationGracePeriodSeconds": 60, "preStopSleepSeconds": 60},
+            {
+                "terminationGracePeriodSeconds": 35,
+                "preStopSleepSeconds": 5,
+                "unexpectedField": True,
+            },
+        )
+        for bad_lifecycle in invalid_lifecycles:
+            with self.subTest(invalid_lifecycle=bad_lifecycle):
+                with self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(instance=bad_lifecycle, schema=lifecycle_schema)
+
+        # 3. Template arkhe-service/templates/workload.yaml: PodSpec + preStop.sleep em service e pgbouncer
+        workload_tpl = ARKHE_SERVICE_WORKLOAD.read_text(encoding="utf-8")
+        self.assertIn(
+            "terminationGracePeriodSeconds: {{ $termGrace }}",
+            workload_tpl,
+            "workload.yaml deve emitir terminationGracePeriodSeconds no PodSpec",
+        )
+        self.assertIn(
+            "ge $preStopSleep $termGrace",
+            workload_tpl,
+            "workload.yaml deve falhar fechado quando preStopSleepSeconds >= terminationGracePeriodSeconds",
+        )
+        self.assertGreaterEqual(
+            workload_tpl.count("seconds: {{ $preStopSleep }}"),
+            2,
+            "workload.yaml deve emitir lifecycle.preStop.sleep.seconds tanto no container service quanto no sidecar pgbouncer",
+        )
+        self.assertNotIn(
+            "preStop:\n          exec:",
+            workload_tpl,
+            "workload.yaml deve usar preStop.sleep nativo (compatível com imagens distroless), não exec",
+        )
+
+        # Renderização real via helm template quando disponível no ambiente
+        helm = shutil.which("helm")
+        if helm:
+            chart_dir = ROOT / "ops/multicloud/charts/arkhe-service"
+            dummy_digest = "sha256:" + "a" * 64
+            base_args = [
+                helm,
+                "template",
+                "arkhe-graceful",
+                str(chart_dir),
+                "-f",
+                str(ARKHE_SERVICE_VALUES_AWS),
+                "--set",
+                "image.repository=ghcr.io/rafael-arkhe/arkhe-provenance-mcp",
+                "--set",
+                f"image.digest={dummy_digest}",
+                "--set",
+                "configSecret=arkhe-runtime",
+                "--set",
+                "pgbouncer.enabled=true",
+                "--set",
+                f"pgbouncer.image.digest={dummy_digest}",
+                "--set",
+                "pgbouncer.dbHost=arkhe-postgres-rw",
+                "--set",
+                "pgbouncer.dbSecretName=arkhe-pg-creds",
+            ]
+            res = subprocess.run(base_args, capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            rendered_docs = [d for d in yaml.safe_load_all(res.stdout) if isinstance(d, dict)]
+            dep = next(d for d in rendered_docs if d.get("kind") == "Deployment")
+            pod_spec = dep["spec"]["template"]["spec"]
+            self.assertEqual(pod_spec.get("terminationGracePeriodSeconds"), 35)
+            by_name = {c["name"]: c for c in pod_spec["containers"]}
+            self.assertEqual(by_name["service"]["lifecycle"]["preStop"]["sleep"]["seconds"], 5)
+            self.assertEqual(by_name["pgbouncer"]["lifecycle"]["preStop"]["sleep"]["seconds"], 5)
+
+            bad_res = subprocess.run(
+                [
+                    *base_args,
+                    "--set",
+                    "lifecycle.terminationGracePeriodSeconds=15",
+                    "--set",
+                    "lifecycle.preStopSleepSeconds=15",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                bad_res.returncode,
+                0,
+                "helm template deve falhar quando preStopSleepSeconds >= terminationGracePeriodSeconds",
+            )
+
+        # 4. Manifesto cloud deployment.yaml e validador fail-closed
+        deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
+        cloud_pod_spec = deploy["spec"]["template"]["spec"]
+        self.assertEqual(cloud_pod_spec.get("terminationGracePeriodSeconds"), 35)
+        verify_container = next(
+            c for c in cloud_pod_spec["containers"] if c.get("name") == "verify"
+        )
+        self.assertEqual(
+            verify_container.get("lifecycle", {})
+            .get("preStop", {})
+            .get("sleep", {})
+            .get("seconds"),
+            5,
+        )
+
+        val_spec = importlib.util.spec_from_file_location(
+            "validate_cloud_manifests_graceful_shutdown", validator_path
+        )
+        self.assertIsNotNone(val_spec)
+        self.assertIsNotNone(val_spec.loader)
+        val_mod = importlib.util.module_from_spec(val_spec)
+        sys.modules[val_spec.name] = val_mod
+        try:
+            val_spec.loader.exec_module(val_mod)
+        finally:
+            sys.modules.pop(val_spec.name, None)
+
+        self.assertEqual(val_mod.check_deployment_graceful_shutdown(deploy_path), [])
 
 
 if __name__ == "__main__":
