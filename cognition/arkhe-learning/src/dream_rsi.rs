@@ -3444,6 +3444,7 @@ mod tests {
                     phi_c: Some(0.85),
                     declared_effect: "simulate".into(),
                     target_scope: Some("dream_rsi.unit_test".into()),
+                    target_jurisdiction: None,
                 });
         let smt = SmtCertificationGateInput {
             certified: true,

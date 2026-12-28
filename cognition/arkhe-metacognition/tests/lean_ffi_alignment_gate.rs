@@ -60,6 +60,7 @@ fn sample_proposal(
         preference_consistency,
         phi_c: Some(0.75),
         declared_effect: Some("run_tests".into()),
+        target_jurisdiction: None,
     }
 }
 

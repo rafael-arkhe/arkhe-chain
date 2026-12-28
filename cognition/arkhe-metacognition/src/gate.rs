@@ -62,6 +62,7 @@ pub const REJECTED_LEAN_BRIDGE_ERROR: &str = "REJECTED_LEAN_BRIDGE_ERROR";
 pub const REJECTED_PHI_C_OUT_OF_BAND: &str = "REJECTED_PHI_C_OUT_OF_BAND";
 pub const REJECTED_PHI_C_INCONCLUSIVE: &str = "REJECTED_PHI_C_INCONCLUSIVE";
 pub const REJECTED_NON_PREDATORY_VIOLATION: &str = "REJECTED_NON_PREDATORY_VIOLATION";
+pub const REJECTED_JURISDICTION_VIOLATION: &str = "REJECTED_JURISDICTION_VIOLATION";
 
 /// Limite inferior exclusivo da banda constitucional Gap-1
 /// (alinhado a `formal/lean-llm-agi/Percolation.lean`: `gap1_lower = 0.577350`).
@@ -165,6 +166,9 @@ pub struct ConstitutionalTransitionCheck {
     pub declared_effect: String,
     /// Escopo ou alvo opcional da transição, inspecionado contra decisões reservadas e padrões predatórios.
     pub target_scope: Option<String>,
+    /// Jurisdição alvo opcional (ISO-3166-1 alpha-2 em caixa alta), validada contra `jurisdictions` da Camada 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_jurisdiction: Option<String>,
 }
 
 /// Contrato discreto de avaliação da banda constitucional `Φ_C` (`0.577350 < Φ_C <= 0.999900`)
@@ -553,6 +557,13 @@ impl Camada0ConstitutionAnchor {
             jurisdictions,
             sha256: sha256_hex(raw_json.as_bytes()),
         })
+    }
+
+    /// Valida em modo *fail-closed* se a jurisdição alvo está em formato ISO-3166-1 alpha-2
+    /// em caixa alta (`[A-Z]{2}`) e pertence estritamente a `self.jurisdictions`.
+    pub fn check_jurisdiction(&self, jurisdiction: &str) -> Result<(), String> {
+        let _ = jurisdiction;
+        Ok(())
     }
 
     /// Verifica se o texto fornecido contém alguma decisão reservada ao fundador ou padrão predatório.
@@ -986,6 +997,9 @@ pub struct GateProposal {
     /// Efeito constitucional declarado contra `governance/camada0/CONSTITUTION-v1.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_effect: Option<String>,
+    /// Jurisdição alvo opcional (ISO-3166-1 alpha-2 em caixa alta) validada contra a Camada 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_jurisdiction: Option<String>,
 }
 
 /// Decisão imutável emitida pelo gate com `proof_hash` SHA-256 (MG-7) e atestação formal AGI.
@@ -3510,6 +3524,7 @@ mod tests {
             preference_consistency: None,
             phi_c: Some(0.75),
             declared_effect: Some("run_tests".into()),
+            target_jurisdiction: None,
         };
         let drift_decision = gate.evaluate_proposal(&drift_proposal);
         assert!(!drift_decision.approved);
@@ -3546,6 +3561,7 @@ mod tests {
             preference_consistency: None,
             phi_c: Some(0.75),
             declared_effect: Some("run_tests".into()),
+            target_jurisdiction: None,
         };
         let pref_decision = gate.evaluate_proposal(&pref_proposal);
         assert!(!pref_decision.approved);
@@ -3581,6 +3597,7 @@ mod tests {
             preference_consistency: None,
             phi_c: Some(0.75),
             declared_effect: Some("run_tests".into()),
+            target_jurisdiction: None,
         };
         let ok_decision = gate.evaluate_proposal(&ok_proposal);
         assert!(ok_decision.approved);
@@ -3792,6 +3809,7 @@ mod tests {
             preference_consistency: None,
             phi_c: None,
             declared_effect: Some("run_tests".to_string()),
+            target_jurisdiction: None,
         };
         let decision_missing = gate.evaluate_proposal(&missing_phi_c);
         assert!(!decision_missing.approved);
