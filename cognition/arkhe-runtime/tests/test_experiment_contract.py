@@ -4543,3 +4543,79 @@ def test_run_pretraining_steps_gradient_accumulation_equivalence_and_rank_shardi
     assert summary_r0.loss_history != summary_r1.loss_history
     assert summary_r0.rank == 0 and summary_r0.world_size == 2
     assert summary_r1.rank == 1 and summary_r1.world_size == 2
+
+
+@pytest.mark.parametrize(
+    "bad_hex64",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "aa" + ("\r" * 60) + "bb",
+    ],
+)
+def test_strict_hex_validators_reject_internal_whitespace_bypass(bad_hex64: str) -> None:
+    """Regra F0.1: validadores hexadecimais devem rejeitar whitespace interno (bypass bytes.fromhex)."""
+    from dataclasses import replace
+
+    from arkhe_runtime.experiment_contract import _require_hex
+    from arkhe_runtime.f01_jcs_core import is_strict_hex, is_strict_sha256_hex
+    from arkhe_runtime.finetuning_pipeline import (
+        FineTuningPipelineError,
+    )
+    from arkhe_runtime.finetuning_pipeline import (
+        _require_non_zero_hex as ft_require_non_zero_hex,
+    )
+    from arkhe_runtime.inference_envelope import (
+        _abi_address,
+        _abi_bytes32,
+        normalize_bytes32_strict,
+        normalize_evm_address_strict,
+    )
+    from arkhe_runtime.isoflop_scaling_fitter import (
+        IsoFlopEmpiricalRunReport,
+        IsoFlopScalingError,
+        verify_isoflop_empirical_report,
+    )
+    from arkhe_runtime.pretraining_arch_contract import (
+        PretrainingArchContractError,
+        _require_hex64,
+    )
+
+    assert not is_strict_hex(bad_hex64, length=64)
+    assert not is_strict_sha256_hex(bad_hex64)
+
+    with pytest.raises(ExperimentContractError) as exc_exp:
+        _require_hex(bad_hex64, 64, "digest")
+    assert exc_exp.value.reason == "invalid_digest"
+
+    with pytest.raises(PretrainingArchContractError) as exc_pre:
+        _require_hex64(bad_hex64, "weights_sha256")
+    assert exc_pre.value.reason == "invalid_weights_sha256"
+
+    with pytest.raises(FineTuningPipelineError) as exc_ft:
+        ft_require_non_zero_hex(bad_hex64, "dataset_digest")
+    assert exc_ft.value.reason == "invalid_dataset_digest"
+
+    report = IsoFlopEmpiricalRunReport.from_measurement(
+        predicted_loss=2.15,
+        actual_loss=2.18,
+        forecast_id="isoflop-whitespace-test",
+    )
+    tampered_report = replace(report, evidence_digest=bad_hex64)
+    with pytest.raises(IsoFlopScalingError) as exc_iso:
+        verify_isoflop_empirical_report(tampered_report)
+    assert exc_iso.value.reason == "invalid_isoflop_empirical_report_digest"
+
+    assert normalize_bytes32_strict(bad_hex64) is None
+    assert normalize_bytes32_strict("0x" + bad_hex64) is None
+
+    bad_hex40 = bad_hex64[:2] + bad_hex64[2:38] + bad_hex64[-2:]
+    assert len(bad_hex40) == 40
+    assert normalize_evm_address_strict(bad_hex40) is None
+    assert normalize_evm_address_strict("0x" + bad_hex40) is None
+
+    with pytest.raises(ValueError):
+        _abi_bytes32("0x" + ("00" * 32) + " ")
+    with pytest.raises(ValueError):
+        _abi_address("0x" + ("11" * 20) + " ")

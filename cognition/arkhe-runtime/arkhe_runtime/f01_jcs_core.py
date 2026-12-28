@@ -19,10 +19,12 @@ import hashlib
 import json
 import math
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 JCS_MAX_SAFE_INT = 9_007_199_254_740_991
+STRICT_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+STRICT_HEX_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
 
 
 class F01JcsCanonicalizationError(ValueError):
@@ -244,6 +246,44 @@ def strict_json_loads(raw: str) -> Any:
     return parsed
 
 
+def is_strict_hex(
+    value: Any,
+    *,
+    length: int | None = None,
+    allowed_lengths: Collection[int] | None = None,
+    lowercase_only: bool = True,
+    even_length: bool = True,
+    allow_empty: bool = False,
+) -> bool:
+    """Valida string hexadecimal estrita sob disciplina F0.1, rejeitando qualquer whitespace."""
+    if not isinstance(value, str):
+        return False
+    if not allow_empty and not value:
+        return False
+    if length is not None and len(value) != length:
+        return False
+    if allowed_lengths is not None and len(value) not in allowed_lengths:
+        return False
+    if even_length and len(value) % 2 != 0:
+        return False
+    charset = STRICT_HEX_LOWER_CHARS if lowercase_only else STRICT_HEX_CHARS
+    return all(ch in charset for ch in value)
+
+
+def is_strict_sha256_hex(
+    value: Any,
+    *,
+    allow_zero: bool = True,
+    lowercase_only: bool = True,
+) -> bool:
+    """Valida digest SHA-256 hexadecimal estrito de 64 caracteres, rejeitando whitespace interno."""
+    if not is_strict_hex(value, length=64, lowercase_only=lowercase_only):
+        return False
+    if not allow_zero and value == "0" * 64:
+        return False
+    return True
+
+
 def sha256_jcs_canonical(payload: Any) -> str:
     """Calcula digest SHA-256 (64 hex minúsculos) sobre `UTF-8 -> NFC -> JCS` (RFC 8785) fail-closed."""
     return hashlib.sha256(jcs_canonical_bytes(payload)).hexdigest()
@@ -251,7 +291,11 @@ def sha256_jcs_canonical(payload: Any) -> str:
 
 __all__ = [
     "JCS_MAX_SAFE_INT",
+    "STRICT_HEX_CHARS",
+    "STRICT_HEX_LOWER_CHARS",
     "F01JcsCanonicalizationError",
+    "is_strict_hex",
+    "is_strict_sha256_hex",
     "jcs_canonical_bytes",
     "normalize_utf8_nfc",
     "sha256_jcs_canonical",

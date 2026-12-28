@@ -2720,3 +2720,25 @@ def test_read_records_and_mlflow_rest_reject_duplicate_json_keys(tmp_path: Path)
                     )
     assert loads_checked > 0, "Anti-vacuidade: nenhuma chamada json.loads encontrada."
     assert not violations, "\n".join(violations)
+
+
+@pytest.mark.parametrize(
+    "bad_hex64",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "aa" + ("\r" * 60) + "bb",
+    ],
+)
+def test_mlops_tracking_hex_validator_rejects_internal_whitespace(bad_hex64: str) -> None:
+    """Validador _require_non_zero_hex em mlops_tracking deve rejeitar whitespace interno."""
+    from arkhe_runtime.mlops_tracking import MlopsTrackingError, _require_non_zero_hex
+
+    with pytest.raises(MlopsTrackingError) as exc:
+        _require_non_zero_hex(bad_hex64, "eval_digest")
+    assert exc.value.reason == "invalid_eval_digest"
+
+    with pytest.raises(MlopsTrackingError) as exc_prefixed:
+        _require_non_zero_hex("0x" + bad_hex64, "eval_digest")
+    assert exc_prefixed.value.reason == "invalid_eval_digest"
