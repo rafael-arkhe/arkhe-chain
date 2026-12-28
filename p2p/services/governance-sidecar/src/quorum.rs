@@ -462,7 +462,8 @@ impl GovernanceEngine {
             config.human_quorum_threshold,
             replay_store,
         )?
-        .with_gateway_policy(config.gateway_policy.clone());
+        .with_gateway_policy(config.gateway_policy.clone())
+        .try_with_memory_limits(PipelineMemoryLimits::default())?;
 
         let gate = L4GovernanceGate::with_full_policy(
             policy.convergence_bounds,
