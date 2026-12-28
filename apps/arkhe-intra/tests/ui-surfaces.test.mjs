@@ -7467,3 +7467,92 @@ test('PWA manifest (app/manifest.ts), ícones em public/icons/ e degradação of
   );
 });
 
+test('UsfAgiStudio: propaga isOnline de app/usf/page.tsx e degrada VERIFIED -> HOLD (CONEXAO_OFFLINE_DADOS_EM_CACHE) ao disparar evento offline sem promover EXPIRED/INVALID/MISSING', () => {
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+
+  // Contrato de interface: UsfAgiStudioProps aceita isOnline?: boolean com default true
+  assert.match(
+    agiStudioSrc,
+    /interface UsfAgiStudioProps[\s\S]*?readonly isOnline\?: boolean/,
+    'UsfAgiStudioProps deve declarar readonly isOnline?: boolean',
+  );
+  assert.match(
+    agiStudioSrc,
+    /isOnline\s*=\s*true/,
+    'UsfAgiStudio deve assumir default isOnline = true',
+  );
+
+  // Propagacao de isOnline do shell USF P7 para <UsfAgiStudio />
+  assert.match(
+    usfPageSrc,
+    /<UsfAgiStudio[\s\S]*?isOnline=\{isOnline\}/,
+    'apps/arkhe-intra/app/usf/page.tsx deve propagar isOnline={isOnline} para <UsfAgiStudio />',
+  );
+
+  // Degradacao deterministica O(1) no subpainel AGI
+  assert.ok(
+    agiStudioSrc.includes('resolveUsfConnectivityTauState'),
+    'components/usf-agi-studio.tsx deve importar e consumir resolveUsfConnectivityTauState',
+  );
+  assert.match(
+    agiStudioSrc,
+    /resolveUsfConnectivityTauState\(\s*isOnline\s*,\s*telemetryStatus\s*\)/,
+    'components/usf-agi-studio.tsx deve derivar agiConnectivityTau via resolveUsfConnectivityTauState(isOnline, telemetryStatus)',
+  );
+  assert.ok(
+    agiStudioSrc.includes('agiConnectivityTau.degradedToHold'),
+    'components/usf-agi-studio.tsx deve rebaixar badges/KPIs/exportacao quando agiConnectivityTau.degradedToHold === true',
+  );
+  assert.ok(
+    agiStudioSrc.includes('role="status"'),
+    'components/usf-agi-studio.tsx deve renderizar aviso acessivel role="status" quando offline',
+  );
+  assert.equal(
+    agiStudioSrc.includes('usf-badge--ok'),
+    false,
+    'components/usf-agi-studio.tsx nao deve emitir classe usf-badge--ok',
+  );
+
+  // Simulacao de window.dispatchEvent(new Event('offline')) sobre snapshot AGI VERIFIED e estados falhos
+  const fakeWindow = new EventTarget();
+  let observedOnline = true;
+  const onOffline = () => {
+    observedOnline = false;
+  };
+  const onOnline = () => {
+    observedOnline = true;
+  };
+  fakeWindow.addEventListener('offline', onOffline);
+  fakeWindow.addEventListener('online', onOnline);
+
+  const beforeOffline = resolveUsfConnectivityTauState(observedOnline, 'VERIFIED');
+  assert.equal(beforeOffline.status, 'VERIFIED');
+  assert.equal(beforeOffline.degradedToHold, false);
+
+  fakeWindow.dispatchEvent(new Event('offline'));
+  const afterOffline = resolveUsfConnectivityTauState(observedOnline, 'VERIFIED');
+  assert.equal(afterOffline.status, 'HOLD');
+  assert.equal(afterOffline.reasonCode, 'CONEXAO_OFFLINE_DADOS_EM_CACHE');
+  assert.equal(afterOffline.degradedToHold, true);
+
+  for (const nonVerified of ['EXPIRED', 'INVALID', 'MISSING']) {
+    const offlineState = resolveUsfConnectivityTauState(observedOnline, nonVerified);
+    assert.equal(offlineState.status, nonVerified);
+    assert.notEqual(offlineState.status, 'VERIFIED');
+    assert.equal(offlineState.degradedToHold, false);
+  }
+
+  fakeWindow.dispatchEvent(new Event('online'));
+  for (const nonVerified of ['EXPIRED', 'INVALID', 'MISSING']) {
+    const onlineState = resolveUsfConnectivityTauState(observedOnline, nonVerified);
+    assert.equal(onlineState.status, nonVerified);
+    assert.notEqual(onlineState.status, 'VERIFIED');
+    assert.equal(onlineState.degradedToHold, false);
+  }
+
+  fakeWindow.removeEventListener('offline', onOffline);
+  fakeWindow.removeEventListener('online', onOnline);
+});
+
+

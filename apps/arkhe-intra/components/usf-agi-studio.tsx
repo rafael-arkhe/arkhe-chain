@@ -52,6 +52,7 @@ import { SlideOverDialog } from '@/components/slide-over-dialog';
 export interface UsfAgiStudioProps {
   readonly agiTelemetry: UsfAgiTelemetryEvaluation | null;
   readonly repositorySnapshot: UsfP7RepositorySnapshot | null;
+  readonly isOnline?: boolean;
 }
 
 export type AgiExportFeedback = {
@@ -98,7 +99,12 @@ function toneForTau(tau: UsfAgiTauLabel | 'MISSING'): 'success' | 'warn' | 'dang
   return 'danger';
 }
 
-export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioProps) {
+export function UsfAgiStudio({
+  agiTelemetry,
+  repositorySnapshot,
+  isOnline = true,
+}: UsfAgiStudioProps) {
+  void isOnline;
   const [activeView, setActiveView] = useState<UsfAgiViewId>('cognition');
   const [activeModal, setActiveModal] = useState<UsfAgiModalId | null>(null);
   const [busyModal, setBusyModal] = useState(false);
