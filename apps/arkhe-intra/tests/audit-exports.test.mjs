@@ -273,9 +273,14 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
     assert.equal(tamperedEventResult.integrity, 'FAIL');
     assert.equal(tamperedEventResult.verdict, 'FAIL');
 
-    // Tamper 1 byte in raw value -> FAIL
+    // Tamper 1 byte in raw value -> FAIL (seleciona deterministicamente o evento 'created',
+    // imune a eventos anteriores como security-suspicious-activity em 00:00–05:59 UTC)
     const tamperedValue = structuredClone(signedBundle);
-    tamperedValue.events[0].value = tamperedValue.events[0].value.replace('created', 'edited');
+    const targetIdx = tamperedValue.events.findIndex(e => e.value.includes('created'));
+    assert.notEqual(targetIdx, -1, 'Expected bundle to contain a document created event');
+    const originalRawValue = tamperedValue.events[targetIdx].value;
+    tamperedValue.events[targetIdx].value = originalRawValue.replace('created', 'edited');
+    assert.notEqual(tamperedValue.events[targetIdx].value, originalRawValue);
     const tamperedValueResult = await verifyBundle(tamperedValue, trust, wasm);
     assert.equal(tamperedValueResult.integrity, 'FAIL');
     assert.equal(tamperedValueResult.verdict, 'FAIL');

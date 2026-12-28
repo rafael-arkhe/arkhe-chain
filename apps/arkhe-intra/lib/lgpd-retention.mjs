@@ -118,7 +118,8 @@ export function assertWellFormedUtf8String(value, context = 'string') {
 
 /**
  * Valida fail-closed que um objeto plano contém apenas chaves pertencentes ao conjunto
- * fechado `allowedKeys` e não apresenta colisões de chaves após normalização Unicode NFC.
+ * fechado `allowedKeys`, rejeita surrogates UTF-16 isolados e não apresenta colisões de
+ * chaves após normalização Unicode NFC.
  *
  * @param {Record<string, unknown>} obj
  * @param {Iterable<string>} allowedKeys
@@ -137,11 +138,11 @@ export function assertClosedKeys(obj, allowedKeys, context = 'objeto') {
     if (typeof key !== 'string') {
       throw new TypeError(`FAIL_CLOSED: chave permitida não textual em ${context}.`);
     }
-    allowedSet.add(key.normalize('NFC'));
+    allowedSet.add(assertWellFormedUtf8String(key, `${context}.allowedKeys`).normalize('NFC'));
   }
   const seenKeys = new Set();
   for (const rawKey of Object.keys(obj)) {
-    const nfcKey = rawKey.normalize('NFC');
+    const nfcKey = assertWellFormedUtf8String(rawKey, context).normalize('NFC');
     if (seenKeys.has(nfcKey)) {
       throw new Error(`FAIL_CLOSED: colisão de chaves pós-NFC detectada em ${context}: "${nfcKey}".`);
     }
@@ -154,8 +155,9 @@ export function assertClosedKeys(obj, allowedKeys, context = 'objeto') {
 
 /**
  * Canonicaliza recursivamente um valor segundo o pipeline `UTF-8 -> NFC -> JCS` (RFC 8785),
- * rejeitando fail-closed números não finitos (`NaN`, `±Infinity`), tipos não-JSON
- * (`undefined`, `bigint`, `symbol`, `function`), referências cíclicas e colisões de chaves pós-NFC.
+ * rejeitando fail-closed surrogates UTF-16 isolados (`U+D800..U+DFFF`), números não finitos
+ * (`NaN`, `±Infinity`), tipos não-JSON (`undefined`, `bigint`, `symbol`, `function`),
+ * referências cíclicas e colisões de chaves pós-NFC.
  *
  * @param {unknown} value
  * @param {WeakSet<object>} [seen]
@@ -165,7 +167,7 @@ export function canonicalizeJcsValue(value, seen = new WeakSet()) {
   if (value === null) return null;
   const kind = typeof value;
   if (kind === 'boolean') return value;
-  if (kind === 'string') return value.normalize('NFC');
+  if (kind === 'string') return assertWellFormedUtf8String(value, 'canonicalizeJcsValue').normalize('NFC');
   if (kind === 'number') {
     if (!Number.isFinite(value)) {
       throw new RangeError('FAIL_CLOSED: número não finito (NaN/Infinity) rejeitado na canonicalização JCS.');
@@ -203,7 +205,7 @@ export function canonicalizeJcsValue(value, seen = new WeakSet()) {
   try {
     const normalizedEntries = new Map();
     for (const rawKey of Object.keys(value)) {
-      const nfcKey = rawKey.normalize('NFC');
+      const nfcKey = assertWellFormedUtf8String(rawKey, 'canonicalizeJcsValue.key').normalize('NFC');
       if (normalizedEntries.has(nfcKey)) {
         throw new Error(`FAIL_CLOSED: colisão de chaves pós-NFC detectada na canonicalização JCS: "${nfcKey}".`);
       }
@@ -316,7 +318,7 @@ function assertNonPlaceholderString(value, fieldName, context) {
   if (typeof value !== 'string') {
     throw new TypeError(`FAIL_CLOSED: campo textual obrigatório inválido (${fieldName}) em ${context}.`);
   }
-  const normalized = value.normalize('NFC').trim();
+  const normalized = assertWellFormedUtf8String(value, `${context}.${fieldName}`).normalize('NFC').trim();
   if (!normalized || PLACEHOLDER_VALUE_RE.test(normalized)) {
     throw new RangeError(`FAIL_CLOSED: valor vazio ou placeholder rejeitado (${fieldName}) em ${context}.`);
   }
