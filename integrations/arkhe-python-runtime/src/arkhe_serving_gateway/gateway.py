@@ -230,6 +230,39 @@ def _reject_non_finite_json_constant(constant: str) -> Any:
     )
 
 
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal float JSON garantindo finitude IEEE-754 (rejeita overflow como `1e309`/`-1e309`)."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(
+            "FAIL_CLOSED: valor numérico JSON não finito (overflow IEEE-754) proibido "
+            f"em payload do gateway: {token!r}"
+        )
+    return value
+
+
+def _reject_lone_surrogates(value: Any) -> Any:
+    """Valida UTF-8 estrito em todas as chaves e strings decodificadas, rejeitando surrogates isolados."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                f"FAIL_CLOSED: string JSON inválida em UTF-8 estrito (surrogate isolado) no gateway: {exc}"
+            ) from exc
+        return value
+    if isinstance(value, list):
+        for item in value:
+            _reject_lone_surrogates(item)
+        return value
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _reject_lone_surrogates(key)
+            _reject_lone_surrogates(item)
+        return value
+    return value
+
+
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """Rejeita chaves JSON duplicadas exatas ou colisões após normalização Unicode NFC em fail-closed."""
     obj: dict[str, Any] = {}
