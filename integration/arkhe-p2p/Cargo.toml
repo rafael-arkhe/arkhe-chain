@@ -24,7 +24,13 @@ aes-gcm = "=0.10.3"
 hkdf = "0.12"
 bech32 = "0.11"
 arkhe-openclaw.workspace = true
+arkhe-telemetry.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
 k256.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+tracing.workspace = true
+tracing-opentelemetry.workspace = true
+tracing-subscriber.workspace = true

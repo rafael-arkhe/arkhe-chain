@@ -648,6 +648,9 @@ function classifyApiRoutePolicy(path, method) {
   ) {
     return { bucket: 'authPublic', routeGroup: path };
   }
+  if (path === 'usf/snapshot' || path.startsWith('usf/')) {
+    return { bucket: 'apiSensitive', routeGroup: path === 'usf/snapshot' ? 'usf/snapshot' : 'usf' };
+  }
   if (
     path === 'assistant' ||
     path.startsWith('credentials') ||

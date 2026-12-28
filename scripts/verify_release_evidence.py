@@ -4360,13 +4360,15 @@ def validate_pol_g1_bundle(
                         )
                         continue
                     dim_val = dimensions[dim]
-                    if not _is_strict_bps_int(dim_val):
+                    if not _is_strict_bps_int(dim_val) or dim_val == 0:
                         _add_error(
                             errors,
                             EVIDENCE_POL_G1_BPS_OUT_OF_RANGE,
                             f"{prefix}.dimensions.{dim}",
-                            f"{dim} deve ser inteiro em [0, {POL_G1_BPS_MAX}] (obtido {dim_val!r})",
+                            f"{dim} deve ser inteiro em [1, {POL_G1_BPS_MAX}] (obtido {dim_val!r})",
                         )
+                        if _is_strict_bps_int(dim_val):
+                            parsed_dims[dim] = dim_val
                         continue
                     parsed_dims[dim] = dim_val
                     threshold_key = f"max_{dim}"
@@ -4414,13 +4416,16 @@ def validate_pol_g1_bundle(
                         continue
                     invalid_share = False
                     for s_idx, share_val in enumerate(shares):
-                        if not _is_strict_bps_int(share_val):
+                        if not _is_strict_bps_int(share_val) or share_val == 0:
                             invalid_share = True
                             _add_error(
                                 errors,
                                 EVIDENCE_POL_G1_BPS_OUT_OF_RANGE,
                                 f"{prefix}.participant_shares_bps.{dim}[{s_idx}]",
-                                f"Participação bps inválida: {share_val!r}",
+                                (
+                                    f"Participação bps inválida: esperado inteiro em "
+                                    f"1..={POL_G1_BPS_MAX} (obtido {share_val!r})"
+                                ),
                             )
                     if not invalid_share:
                         total_bps = sum(shares)
@@ -4456,14 +4461,29 @@ def validate_pol_g1_bundle(
                                     ),
                                 )
                             dim_hhi_by_dim[dim] = _compute_pol_g1_hhi_bps(shares)
+                            max_share_bps = max(shares)
+                            threshold_key = f"max_{dim}"
+                            if (
+                                threshold_key in valid_thresholds
+                                and max_share_bps > valid_thresholds[threshold_key]
+                            ):
+                                _add_error(
+                                    errors,
+                                    EVIDENCE_POL_G1_THRESHOLD_EXCEEDED,
+                                    f"{prefix}.participant_shares_bps.{dim}",
+                                    (
+                                        f"Participante dominante em {dim}={max_share_bps} bps "
+                                        f"excede limiar {threshold_key}={valid_thresholds[threshold_key]} bps"
+                                    ),
+                                )
 
             hhi_bps = seg.get("hhi_bps")
-            if not _is_strict_bps_int(hhi_bps):
+            if not _is_strict_bps_int(hhi_bps) or hhi_bps == 0:
                 _add_error(
                     errors,
                     EVIDENCE_POL_G1_BPS_OUT_OF_RANGE,
                     f"{prefix}.hhi_bps",
-                    f"hhi_bps deve ser inteiro em [0, {POL_G1_BPS_MAX}] (obtido {hhi_bps!r})",
+                    f"hhi_bps deve ser inteiro em [1, {POL_G1_BPS_MAX}] (obtido {hhi_bps!r})",
                 )
             else:
                 recomputed_max_hhi: int | None = None

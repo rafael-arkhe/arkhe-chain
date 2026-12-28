@@ -382,11 +382,27 @@ fn rag_chaff_spam_and_duplicate_flood_fail_closed() {
         .expect("lote legitimo no indice");
     assert!(!index.search("cost harvesting", 2).is_empty());
 
-    // 7) Contador Prometheus arkhe_rag_chaff_rejections_total foi incrementado
+    // 7) Contador Prometheus arkhe_rag_chaff_rejections_total foi incrementado (global e por tenant)
     assert!(
         rag_chaff_rejections_total() >= before + 5,
         "esperado incremento do contador arkhe_rag_chaff_rejections_total"
     );
+    let by_tenant: std::collections::BTreeMap<String, u64> =
+        arkhe_rag::rag_chaff_rejections_by_tenant()
+            .into_iter()
+            .collect();
+    for expected_tenant in [
+        "tenant-spam",
+        "tenant-near",
+        "tenant-chaff",
+        "tenant-density",
+        "tenant-quota",
+    ] {
+        assert!(
+            by_tenant.get(expected_tenant).copied().unwrap_or(0) >= 1,
+            "esperado contador por tenant `{expected_tenant}` em rag_chaff_rejections_by_tenant(), obtido: {by_tenant:?}"
+        );
+    }
 }
 
 #[test]

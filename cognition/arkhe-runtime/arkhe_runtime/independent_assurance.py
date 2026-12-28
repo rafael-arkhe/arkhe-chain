@@ -362,6 +362,7 @@ REASON_V6_RECOVERY_VERIFICATION_FAILED = "v6_recovery_verification_failed"
 MISSING_EST001_EV14_RECEIPT = "missing_est001_ev14_receipt"
 EV14_MATRIX_ADV_DIGEST_MISMATCH = "ev14_matrix_adv_digest_mismatch"
 EV14_MANIFEST_RECEIPT_DIGEST_MISMATCH = "ev14_manifest_receipt_digest_mismatch"
+EV05_MANIFEST_CALIBRATION_DIGEST_MISMATCH = "ev05_manifest_calibration_digest_mismatch"
 
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
@@ -4861,15 +4862,41 @@ def sign_blind_replication_attestation(
     return BlindReplicationAttestation(**{**draft.__dict__, "signature_hex": signature_hex})
 
 
+_NON_FINITE_JSON_ERROR_REASON: str = "non_finite_json_constant"
+
+
+def _assert_finite_assurance_json_numbers(value: Any) -> None:
+    """Rejeita em modo fail-closed floats não finitos pós-parse (ex.: overflow 1e309/-1e309)."""
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, float):
+            if not math.isfinite(current):
+                raise AssurancePreconditionError(
+                    "F6: valor numérico JSON não finito rejeitado em modo fail-closed "
+                    f"(invalid_jcs_non_finite_number): {current!r}",
+                    reason=_NON_FINITE_JSON_ERROR_REASON,
+                )
+        elif isinstance(current, Mapping):
+            stack.extend(current.values())
+        elif isinstance(current, (list, tuple)):
+            stack.extend(current)
+
+
 def _load_strict_assurance_json(raw: str, *, error_reason: str) -> Any:
-    """Decodifica JSON estritamente sob disciplina F0.1 (`strict_json_loads`), fail-closed."""
+    """Decodifica JSON estritamente sob disciplina F0.1 (`strict_json_loads`), fail-closed.
+
+    Contrato de erro local: rejeita constantes não finitas (`NaN`, `Infinity`, `-Infinity`)
+    e literais numéricos de overflow IEEE-754 (`1e309`, `-1e309`) com
+    `AssurancePreconditionError(..., reason=_NON_FINITE_JSON_ERROR_REASON)`.
+    """
     try:
-        return strict_json_loads(raw)
+        parsed = strict_json_loads(raw)
     except ExperimentContractError as exc:
         if exc.reason == "invalid_jcs_non_finite_number":
             raise AssurancePreconditionError(
                 f"F6: constante JSON não finita rejeitada em modo fail-closed ({exc.reason}): {exc}",
-                reason="non_finite_json_constant",
+                reason=_NON_FINITE_JSON_ERROR_REASON,
             ) from exc
         if exc.reason == "jcs_duplicate_key":
             raise AssurancePreconditionError(
@@ -4886,6 +4913,8 @@ def _load_strict_assurance_json(raw: str, *, error_reason: str) -> Any:
             f"F6: JSON inválido sob disciplina F0.1 ({exc.reason}): {exc}",
             reason=error_reason,
         ) from exc
+    _assert_finite_assurance_json_numbers(parsed)
+    return parsed
 
 
 def serialize_blind_replication_package(package: BlindReplicationPackage) -> bytes:
@@ -6313,8 +6342,9 @@ class AGIValidationGate:
         bloqueando qualquer ausência de item (`355/355` `B0–B15`, `30/30` `ASI-A/B/C`
         para `ASI`), teste adversarial (`18/18` `ADV`), recibo adversarial `EV-14`
         verificado e reconciliado contra `matrix.adv_tests`, portão (`EST-G0..EST-G6`),
-        invariante (`EST-I01..EST-I12`) ou prontidão quantitativa/manifesto
-        (`metrics_snapshot` + `evidence_manifest` via `evaluate_est001_gate_readiness`).
+        invariante (`EST-I01..EST-I12`) ou prontidão quantitativa/manifesto com
+        reconciliação ponta a ponta de `metrics_snapshot` + `EV-05` + `EV-14`
+        (via `evaluate_est001_gate_readiness`).
         """
         from arkhe_runtime.aaca_est001_contracts import (
             AacaEst001Error,
@@ -6323,6 +6353,8 @@ class AGIValidationGate:
         )
         from arkhe_runtime.aaca_est001_metrics import evaluate_est001_gate_readiness
         from arkhe_runtime.aaca_est001_metrics_contracts import (
+            EV05_CALIBRATION_DIGEST_MISMATCH,
+            MISSING_CALIBRATION_AUDIT_DIGEST,
             Est001EvidenceManifest,
             Est001MetricsContractError,
         )
@@ -6496,6 +6528,24 @@ class AGIValidationGate:
                     est_metadata["est001_metrics_evaluation_jcs_sha256"] = (
                         readiness.evaluation_jcs_sha256
                     )
+                    manifest_ev05 = evidence_manifest.get_artifact(EvidenceClassId.EV_05)
+                    est_metadata["est001_ev05_manifest_digest"] = (
+                        manifest_ev05.sha256_digest if manifest_ev05 is not None else None
+                    )
+                    est_metadata["est001_ev05_calibration_digest"] = (
+                        metrics_snapshot.calibration_audit_digest
+                    )
+                    ev05_mismatch = (
+                        EV05_CALIBRATION_DIGEST_MISMATCH in readiness.reasons
+                        or MISSING_CALIBRATION_AUDIT_DIGEST in readiness.reasons
+                    )
+                    est_metadata["est001_ev05_manifest_bound"] = (
+                        manifest_ev05 is not None
+                        and metrics_snapshot.calibration_audit_digest is not None
+                        and not ev05_mismatch
+                    )
+                    if ev05_mismatch:
+                        hard_failure_reasons.append(EV05_MANIFEST_CALIBRATION_DIGEST_MISMATCH)
                     if not readiness.eligible_for_established:
                         if readiness.status == "HOLD_THRESHOLD_PENDING_VALIDATION":
                             hold_reasons.extend((readiness.status, *readiness.reasons))

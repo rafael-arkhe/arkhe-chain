@@ -406,9 +406,9 @@ impl RemoteProviderConfig {
             ));
         }
         let host = unbracket_host(host_raw);
-        if host.parse::<IpAddr>().is_ok_and(is_blocked_ip) {
+        if is_blocked_metadata_hostname(host) || host.parse::<IpAddr>().is_ok_and(is_blocked_ip) {
             return Err(ModelProviderError::InvalidRequest(
-                "base_url não pode apontar para endereços link-local, metadata ou indefinidos"
+                "base_url não pode apontar para endereços privados, link-local, metadata, multicast, reservados ou indefinidos"
                     .into(),
             ));
         }
@@ -487,17 +487,58 @@ fn unbracket_host(host: &str) -> &str {
         .unwrap_or(host)
 }
 
+fn is_blocked_metadata_hostname(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.');
+    normalized.is_empty()
+        || normalized.eq_ignore_ascii_case("metadata")
+        || normalized.eq_ignore_ascii_case("metadata.google.internal")
+        || normalized.eq_ignore_ascii_case("metadata.goog")
+        || normalized.eq_ignore_ascii_case("instance-data")
+        || normalized.eq_ignore_ascii_case("metadata.aws.internal")
+        || normalized.eq_ignore_ascii_case("metadata.azure.internal")
+}
+
 fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
-    ip.is_link_local() || ip.is_unspecified()
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+    let is_reserved = octets[0] >= 240;
+    ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_private()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || is_cgnat
+        || is_reserved
 }
 
 fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_ipv4(v4),
         IpAddr::V6(v6) => {
-            v6.is_unspecified()
-                || v6.is_unicast_link_local()
-                || v6.to_ipv4_mapped().is_some_and(is_blocked_ipv4)
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ipv4(mapped);
+            }
+            let segs = v6.segments();
+            let is_v4_compatible = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0
+                && (segs[6] != 0 || segs[7] > 1);
+            if is_v4_compatible {
+                let compat_v4 = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_blocked_ipv4(compat_v4);
+            }
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            v6.is_unspecified() || v6.is_multicast() || is_link_local || is_ula || is_aws_imds_v6
         }
     }
 }

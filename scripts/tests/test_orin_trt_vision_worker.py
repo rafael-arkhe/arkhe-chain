@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import mmap
+import os
 import struct
 import sys
 import tempfile
@@ -230,6 +232,209 @@ class TestShmProtocolStdlib(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             worker.read_shm_slot_bytes(memoryview(buf), 0, len(buf))
+
+    def test_open_shm_mapping_rejects_traversal_symlink_and_truncated_size(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shm_dir = Path(tmpdir)
+            valid_size = worker.SHM_HEADER_BYTES + 128
+
+            # 1. Travessia de caminho e nomes POSIX SHM malformados devem falhar fechado.
+            invalid_names = [
+                "",
+                "/",
+                ".",
+                "..",
+                "/..",
+                "../etc/passwd",
+                "/../etc/passwd",
+                "//etc/passwd",
+                "sub/segment",
+                "sub\\segment",
+                "arkhe..vis",
+                "arkhe\x00vis",
+                "arkhe vis",
+                "a" * (worker.SHM_NAME_MAX_LEN + 1),
+            ]
+            for bad_name in invalid_names:
+                with self.subTest(bad_name=bad_name):
+                    with self.assertRaises(ValueError):
+                        worker.open_shm_mapping(bad_name, valid_size, shm_dir=shm_dir)
+
+            # 2. Tamanho inválido (<= 0, bool ou < SHM_HEADER_BYTES) deve falhar fechado.
+            for bad_size in (0, -1, True, worker.SHM_HEADER_BYTES - 1):
+                with self.subTest(bad_size=bad_size):
+                    with self.assertRaises(ValueError):
+                        worker.open_shm_mapping("/arkhe_vis_real_0", bad_size, shm_dir=shm_dir)
+
+            # 3. Symlink deve ser rejeitado via O_NOFOLLOW (OSError/ELOOP).
+            target_file = shm_dir / "arkhe_vis_real_0"
+            target_file.write_bytes(b"\x00" * valid_size)
+            symlink_file = shm_dir / "arkhe_vis_link_0"
+            os.symlink(target_file, symlink_file)
+            with self.assertRaises(OSError):
+                worker.open_shm_mapping("/arkhe_vis_link_0", valid_size, shm_dir=shm_dir)
+
+            # 4. Arquivo não regular (diretório) deve ser rejeitado via fstat (S_ISREG).
+            subdir = shm_dir / "arkhe_vis_dir_0"
+            subdir.mkdir()
+            with self.assertRaises(ValueError):
+                worker.open_shm_mapping("/arkhe_vis_dir_0", valid_size, shm_dir=shm_dir)
+
+            # 5. Arquivo truncado (st_size < shm_size) deve falhar fechado.
+            truncated_file = shm_dir / "arkhe_vis_trunc_0"
+            truncated_file.write_bytes(b"\x00" * (valid_size - 1))
+            with self.assertRaises(ValueError):
+                worker.open_shm_mapping("/arkhe_vis_trunc_0", valid_size, shm_dir=shm_dir)
+
+            # 6. Arquivo regular válido com tamanho suficiente deve mapear zero-copy com sucesso.
+            fd, mm = worker.open_shm_mapping("/arkhe_vis_real_0", valid_size, shm_dir=shm_dir)
+            try:
+                self.assertEqual(len(mm), valid_size)
+            finally:
+                mm.close()
+                os.close(fd)
+
+    def test_unpack_shm_header_and_slot_reject_nonfinite_and_oob_slot(self) -> None:
+        width, height = 4, 4
+        frame_len = width * height
+        slot_stride = worker.SHM_HEADER_BYTES + frame_len * 2
+        buf = bytearray(slot_stride * 2)
+
+        def _pack_slot(
+            slot_idx: int,
+            *,
+            slot_count: int = 2,
+            stride: int = slot_stride,
+            focal_px: float = 520.0,
+            baseline_m: float = 0.12,
+            header_slot: int | None = None,
+        ) -> None:
+            worker.SHM_HEADER_STRUCT.pack_into(
+                buf,
+                slot_idx * slot_stride,
+                worker.SHM_MAGIC,
+                worker.SHM_PROTOCOL_VERSION,
+                slot_count,
+                stride,
+                42,
+                width,
+                height,
+                focal_px,
+                baseline_m,
+                frame_len,
+                frame_len,
+                slot_idx if header_slot is None else header_slot,
+                0,
+                0,
+                0,
+                0,
+            )
+
+        # 1. Calibração não-finita ou não-positiva deve ser rejeitada em unpack_shm_header e read_shm_slot_bytes.
+        for bad_focal in (float("nan"), float("inf"), float("-inf"), 0.0, -520.0):
+            with self.subTest(bad_focal=bad_focal):
+                _pack_slot(0, focal_px=bad_focal)
+                with self.assertRaises(ValueError):
+                    worker.unpack_shm_header(buf, 0)
+                with self.assertRaises(ValueError):
+                    worker.read_shm_slot_bytes(memoryview(buf), 0, slot_stride)
+
+        for bad_baseline in (float("nan"), float("inf"), float("-inf"), 0.0, -0.12):
+            with self.subTest(bad_baseline=bad_baseline):
+                _pack_slot(0, baseline_m=bad_baseline)
+                with self.assertRaises(ValueError):
+                    worker.unpack_shm_header(buf, 0)
+                with self.assertRaises(ValueError):
+                    worker.read_shm_slot_bytes(memoryview(buf), 0, slot_stride)
+
+        # 2. Metadados de slot inválidos no cabeçalho (slot_count == 0, header_slot >= slot_count, stride curto).
+        _pack_slot(0, slot_count=0)
+        with self.assertRaises(ValueError):
+            worker.unpack_shm_header(buf, 0)
+
+        _pack_slot(0, slot_count=2, header_slot=2)
+        with self.assertRaises(ValueError):
+            worker.unpack_shm_header(buf, 0)
+
+        _pack_slot(0, stride=worker.SHM_HEADER_BYTES + frame_len)
+        with self.assertRaises(ValueError):
+            worker.unpack_shm_header(buf, 0)
+
+        # 3. Limites de slot_index (negativo, OOB, stride inválido/divergente, divergência de slot_index).
+        _pack_slot(0)
+        _pack_slot(1)
+        for bad_slot in (-1, 2, 99):
+            with self.subTest(bad_slot=bad_slot):
+                with self.assertRaises(ValueError):
+                    worker.read_shm_slot_bytes(memoryview(buf), bad_slot, slot_stride)
+
+        with self.assertRaises(ValueError):
+            worker.read_shm_slot_bytes(memoryview(buf), 0, worker.SHM_HEADER_BYTES - 1)
+        with self.assertRaises(ValueError):
+            worker.read_shm_slot_bytes(memoryview(buf), 0, slot_stride + 16)
+
+        # slot_index 1 dentro do buffer, mas slot_count do cabeçalho declara apenas 1 slot.
+        _pack_slot(1, slot_count=1, header_slot=0)
+        with self.assertRaises(ValueError):
+            worker.read_shm_slot_bytes(memoryview(buf), 1, slot_stride)
+
+        # Divergência entre slot_index requisitado (0) e header_slot (1).
+        _pack_slot(0, slot_count=2, header_slot=1)
+        with self.assertRaises(ValueError):
+            worker.read_shm_slot_bytes(memoryview(buf), 0, slot_stride)
+
+        # Offset fora dos limites em unpack_shm_header.
+        with self.assertRaises(ValueError):
+            worker.unpack_shm_header(buf, -1)
+        with self.assertRaises(ValueError):
+            worker.unpack_shm_header(buf, len(buf) - worker.SHM_HEADER_BYTES + 1)
+
+        # Verifica que read_shm_slot também aplica os mesmos limites quando numpy está presente.
+        prev_np = worker.np
+        worker.np = types.SimpleNamespace(
+            uint8="u1",
+            frombuffer=lambda *args, **kwargs: None,
+        )
+        try:
+            with self.assertRaises(ValueError):
+                worker.read_shm_slot(memoryview(buf), -1, slot_stride)
+            with self.assertRaises(ValueError):
+                worker.read_shm_slot(memoryview(buf), 2, slot_stride)
+        finally:
+            worker.np = prev_np
+
+    def test_verify_engine_sha256_rejects_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            engine_path = tmp_dir / "yolov8n.engine"
+            payload = b"arkhe-tensorrt-engine-bytes" * 4096
+            engine_path.write_bytes(payload)
+            expected = hashlib.sha256(payload).hexdigest()
+
+            # Digest exato (e maiúsculo com prefixo 0x) deve ser aceito.
+            self.assertEqual(worker.verify_engine_sha256(engine_path, expected), expected)
+            self.assertEqual(
+                worker.verify_engine_sha256(engine_path, f"0x{expected.upper()}"), expected
+            )
+
+            # Digest divergente deve falhar fechado em verify_engine_sha256 e em _load_trt_and_cuda.
+            wrong = ("a" if expected[0] != "a" else "b") + expected[1:]
+            with self.assertRaises(ValueError):
+                worker.verify_engine_sha256(engine_path, wrong)
+            with self.assertRaises(ValueError):
+                worker._load_trt_and_cuda(engine_path, wrong)
+
+            # Digests malformados ou todo-zero devem falhar fechado.
+            for bad_digest in ("", "1234", "z" * 64, "0" * 64):
+                with self.subTest(bad_digest=bad_digest):
+                    with self.assertRaises(ValueError):
+                        worker.verify_engine_sha256(engine_path, bad_digest)
+
+            # Symlink para .engine deve ser rejeitado por O_NOFOLLOW.
+            symlink_engine = tmp_dir / "symlink.engine"
+            symlink_engine.symlink_to(engine_path)
+            with self.assertRaises(OSError):
+                worker.verify_engine_sha256(symlink_engine, expected)
 
 
 @unittest.skipIf(np is None, "optional hardware dependency 'numpy' not installed")

@@ -605,6 +605,11 @@ pub enum McapReplayError {
     FileTooLarge { actual: u64, max: u64 },
     #[error("caminho MCAP não aponta para um arquivo regular (fail-closed)")]
     NonRegularFile,
+    #[error("registro MCAP fora de ordem ou duplicado (opcode=0x{opcode:02x}) na seção esperada '{expected_section}' (fail-closed)")]
+    OutOfOrderRecord {
+        opcode: u8,
+        expected_section: &'static str,
+    },
 }
 
 /// Contrato de gravador determinístico de episódios robóticos em formato MCAP/Foxglove.
@@ -620,8 +625,14 @@ pub trait DeterministicMcapWriter {
 }
 
 /// Contrato de leitor/reprodutor offline determinístico de episódios em formato MCAP/Foxglove.
+///
+/// Invariante estrutural de sequência de seções (fail-closed):
+/// `Header` (0x01) -> seção `Data` (`Schema`/`Channel`/`Message`) -> `DataEnd` (0x0F) ->
+/// seção `Summary` (`Statistics`) -> `Footer` (0x02) -> magic final (`EOF`).
+/// Qualquer registro fora de ordem, duplicado ou injetado após `DataEnd`/`Footer` deve ser
+/// rejeitado com [`McapReplayError::OutOfOrderRecord`].
 pub trait DeterministicMcapReader {
-    /// Valida integridade estrutural, CRC32 e monotonicidade, reproduzindo todos os quadros e o resumo.
+    /// Valida integridade estrutural, ordem de seções, CRC32 e monotonicidade, reproduzindo todos os quadros e o resumo.
     fn replay_frames(
         &self,
     ) -> Result<(Vec<RoboticsTelemetryFrame>, McapReplaySummary), McapReplayError>;

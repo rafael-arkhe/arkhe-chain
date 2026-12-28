@@ -2297,3 +2297,81 @@ def test_priority_adversarial_suite_t010_to_t114_fail_closed(tmp_path: Path) -> 
     assert serialized["tested_pass_count"] == 69
     assert serialized["not_started_count"] == 46
     assert "AGI_NOT_DEMONSTRATED" in serialized["epistemic_boundary"]
+
+
+def test_adversarial_coverage_report_from_dict_rejects_tampering() -> None:
+    """Guardrail #1: AdversarialCoverageReport.from_dict() e __post_init__() rejeitam qualquer adulteração."""
+    sample_results = [
+        AdversarialExecutionResult(
+            test_id=tid,
+            state=AdversarialTestState.TESTED_PASS,
+            executed_real=True,
+            used_mocks=False,
+            evidence_sha256=sha256_json({"tamper_suite": tid}),
+        )
+        for tid in PRIORITY_SUITE_I_IDS
+    ]
+    report = evaluate_adversarial_coverage(sample_results)
+    serialized = report.to_dict()
+
+    # Round-trip canônico válido preserva igualdade e digest determinístico
+    restored = AdversarialCoverageReport.from_dict(serialized)
+    assert restored == report
+    assert restored.compute_report_sha256() == report.report_sha256
+
+    # Tipo inválido na raiz falha fechado
+    with pytest.raises(IntegrityError, match="ADVERSARIAL_COVERAGE_REPORT_MUST_BE_DICT"):
+        AdversarialCoverageReport.from_dict(["not", "a", "dict"])  # type: ignore[arg-type]
+
+    # 1. Adulteração de results_by_id contra tuplas (Probe 3a) -> ADVERSARIAL_TUPLES_MISMATCH
+    tampered_results = copy.deepcopy(serialized)
+    tampered_results["results_by_id"] = {
+        tid: AdversarialTestState.NOT_STARTED.value for tid in ADVERSARIAL_CATALOG_IDS
+    }
+    with pytest.raises(IntegrityError, match=catalog_mod.ADVERSARIAL_TUPLES_MISMATCH):
+        AdversarialCoverageReport.from_dict(tampered_results)
+
+    # 2. Adulteração da ordem canônica de passed_ids -> ADVERSARIAL_TUPLES_MISMATCH
+    tampered_order = copy.deepcopy(serialized)
+    tampered_order["passed_ids"] = list(reversed(tampered_order["passed_ids"]))
+    with pytest.raises(IntegrityError, match=catalog_mod.ADVERSARIAL_TUPLES_MISMATCH):
+        AdversarialCoverageReport.from_dict(tampered_order)
+
+    # 3. Adulteração de priority_pass_count -> ADVERSARIAL_PRIORITY_PASS_MISMATCH
+    tampered_priority = copy.deepcopy(serialized)
+    tampered_priority["priority_pass_count"] = 11
+    with pytest.raises(IntegrityError, match=catalog_mod.ADVERSARIAL_PRIORITY_PASS_MISMATCH):
+        AdversarialCoverageReport.from_dict(tampered_priority)
+
+    # 4. Adulteração de coverage_ratio -> ADVERSARIAL_COVERAGE_RATIO_MISMATCH
+    tampered_ratio = copy.deepcopy(serialized)
+    tampered_ratio["coverage_ratio"] = 0.999999
+    with pytest.raises(IntegrityError, match=catalog_mod.ADVERSARIAL_COVERAGE_RATIO_MISMATCH):
+        AdversarialCoverageReport.from_dict(tampered_ratio)
+
+    # 5. Adulteração de report_sha256 -> ADVERSARIAL_REPORT_SHA256_MISMATCH
+    tampered_sha = copy.deepcopy(serialized)
+    tampered_sha["report_sha256"] = "0" * 64
+    with pytest.raises(IntegrityError, match=catalog_mod.ADVERSARIAL_REPORT_SHA256_MISMATCH):
+        AdversarialCoverageReport.from_dict(tampered_sha)
+
+    # 6. Construção direta também falha fechado para report_sha256 adulterado
+    with pytest.raises(IntegrityError, match=catalog_mod.ADVERSARIAL_REPORT_SHA256_MISMATCH):
+        AdversarialCoverageReport(
+            total_catalog_cases=report.total_catalog_cases,
+            executed_real_count=report.executed_real_count,
+            tested_pass_count=report.tested_pass_count,
+            tested_fail_count=report.tested_fail_count,
+            blocked_count=report.blocked_count,
+            not_started_count=report.not_started_count,
+            priority_total_count=report.priority_total_count,
+            priority_pass_count=report.priority_pass_count,
+            results_by_id=dict(report.results_by_id),
+            passed_ids=report.passed_ids,
+            failed_ids=report.failed_ids,
+            blocked_ids=report.blocked_ids,
+            not_started_ids=report.not_started_ids,
+            coverage_ratio=report.coverage_ratio,
+            report_sha256="f" * 64,
+            epistemic_boundary=report.epistemic_boundary,
+        )
