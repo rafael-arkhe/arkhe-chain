@@ -225,6 +225,7 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
         "orchestration/arkhe-attestation-daemon/src/verifier.rs::IsolatedAttestationService",
         "p2p/crates/l4-governance/arkhe-governance-journal/src/lib.rs::verify_and_record_slh_dsa_contingency_atomic",
         "p2p/services/l4-governance-gateway/src/service.rs::with_slh_dsa_trust_policy",
+        "cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/homologation.py::verify_g12_approval",
         "cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/nca001_adapter.py::verify_v0617_sha256_manifest",
         "kernel/arkhe-chain/src/audit_bundle.rs",
         "kernel/arkhe-chain/src/replay_log.rs"
@@ -238,6 +239,7 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
         "orchestration/arkhe-attestation-daemon/tests/ipc_strict_schema.rs::rejects_unknown_fields_in_attestation_ipc_command",
         "p2p/crates/l4-governance/arkhe-governance-journal/src/lib.rs::test_slh_dsa_contingency_journal_blocks_replay_across_restarts",
         "p2p/services/l4-governance-gateway/tests/gateway_integration.rs",
+        "cognition/arkhe-runtime/tests/test_ledger_v0617_homologation_matrix.py::test_g12_rejects_unsigned_or_forged_approval_for_frozen",
         "cognition/arkhe-runtime/tests/test_ledger_v0617_adversarial_and_nca001_gates.py::test_verify_v0617_manifest_rejects_parent_traversal_and_symlinks",
         "kernel/arkhe-chain/tests/audit_bundle.rs",
         "kernel/arkhe-chain/tests/replay_log.rs"
@@ -327,12 +329,14 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
         "governance/arkhe-governance/src/policy_bundle.rs::GovernanceTrustRegistry",
         "governance/arkhe-governance/src/mandate.rs::mandate_within_constitution",
         "kernel/arkhe-kernel/src/constitutional.rs::GovernanceGateVerifier",
+        "p2p/services/governance-sidecar/src/quorum.rs::GovernanceEngine",
         "orchestration/arkhe-safety-gateway/src/relayer.rs",
         "contracts/cosmwasm/xclock-heartbeat-supervisor/src/contract.rs"
       ],
       "verification_test": [
         "governance/arkhe-governance/tests/camada0.rs::the_committed_constitution_verifies_under_the_production_posture",
         "governance/arkhe-governance/tests/camada0.rs::the_committed_mandates_verify_and_stay_inside_the_constitution",
+        "p2p/services/governance-sidecar/tests/sidecar_integration.rs::test_governance_engine_rejects_duplicate_human_verifying_key",
         "kernel/arkhe-chain/tests/validity_bridge.rs",
         "kernel/arkhe-kernel/tests/constitutional_enforcement.rs::inv_arkhe_17_enforces_phi_c_gap1_band_and_camada0_non_predatory_fail_closed",
         "kernel/arkhe-kernel/tests/constitutional_enforcement.rs::test_m0_authority_snapshot_rejects_mandate_widening_and_binds_workload_identity",

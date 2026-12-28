@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "11661af6ca3699d72f6e32473fa2212217b32f419e885faf8ae3de871a6ed27f"
+    "manifest_content_sha256": "ec12b8d65aa9ad73d207fb1e34f3f9854b3b28b34e755359c8bad5de4121ba21"
   },
   "interfaces": [
     {
@@ -127,8 +127,8 @@
           "id": "linux-deb-appimage-recipe",
           "path": "packaging/linux/build.py",
           "kind": "packaging-script",
-          "sha256": "a1a673f04042fe1d97a934614efe66ae8afead344a38907d2740b744ef447eda",
-          "size_bytes": 17701
+          "sha256": "c6f5cebfd2e315391157ea899a381f1eedf478dbe2f0f76449cd2e9e1bfea73f",
+          "size_bytes": 23231
         }
       ],
       "smoke_test": {

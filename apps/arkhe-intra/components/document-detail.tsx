@@ -74,7 +74,7 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
 
   useEffect(() => {
     resetLinkCopy({ clearAnnouncement: true });
-  }, [id, resetLinkCopy]);
+  }, [id, receipt, resetLinkCopy]);
 
   const revisionHistory = doc.data?.revisionHistory;
   const history = useMemo(
@@ -85,7 +85,7 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
 
   async function handleCopyDocumentLink() {
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
-    const shareUrl = buildDocumentShareUrl(origin, id);
+    const shareUrl = buildDocumentShareUrl(origin, id, { receipt });
     if (!shareUrl) return;
     await copyDocumentLink(shareUrl);
   }

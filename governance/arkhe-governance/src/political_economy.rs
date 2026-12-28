@@ -453,7 +453,7 @@ pub fn is_allowed_sector(sector: &str) -> bool {
 /// Calcula o índice Herfindahl-Hirschman (HHI) em inteiros `bps` (`0..=10_000`).
 ///
 /// Fórmula exata em aritmética inteira com arredondamento half-up:
-/// `HHI_bps = round(sum(s_i^2) / 10_000)` para `s_i` em `[0, 10_000]` com `sum(s_i) == 10_000`.
+/// `HHI_bps = round(sum(s_i^2) / 10_000)` para `s_i` em `[1, 10_000]` com `sum(s_i) == 10_000`.
 pub fn compute_hhi_bps(shares_bps: &[u32]) -> Result<u32, PoliticalEconomyError> {
     if shares_bps.is_empty() {
         return Err(PoliticalEconomyError::EmptyShares);
@@ -462,7 +462,7 @@ pub fn compute_hhi_bps(shares_bps: &[u32]) -> Result<u32, PoliticalEconomyError>
     let mut total: u64 = 0;
     let mut sum_sq: u128 = 0;
     for &share in shares_bps {
-        if share > POL_G1_BPS_SCALE {
+        if share == 0 || share > POL_G1_BPS_SCALE {
             return Err(PoliticalEconomyError::OutOfRangeBps {
                 field: "shares_bps".to_string(),
                 value: share,
@@ -680,6 +680,19 @@ mod tests {
                 field: "shares_bps".to_string(),
                 value: 10_001,
             })
+        );
+    }
+
+    #[test]
+    fn hhi_integer_bps_rejects_zero_share_participant() {
+        let expected_err = PoliticalEconomyError::OutOfRangeBps {
+            field: "shares_bps".to_string(),
+            value: 0,
+        };
+        assert_eq!(compute_hhi_bps(&[10_000, 0]), Err(expected_err.clone()));
+        assert_eq!(
+            DimensionConcentration::from_shares(PowerDimension::Market, &[10_000, 0]),
+            Err(expected_err)
         );
     }
 

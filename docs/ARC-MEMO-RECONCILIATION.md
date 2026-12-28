@@ -69,9 +69,11 @@ em Testnet; nenhuma fatura é um documento comercial real.
 
 ## Evidências e limites
 
-[Resultados do experimento](../output/arc-memo-rust-01/results.json),
-[observação derivada](../output/arc-memo-rust-01/observation.json) e
-[saída de testes locais](../output/arc-memo-rust-01/tests.log) são retidos.
+> **Nota de escopo/arquivo:** os caminhos abaixo sob `output/` referem-se a artefatos locais efêmeros gerados durante o experimento e não versionados neste repositório; mantidos como referência em texto (`code span`) para rastreabilidade histórica sem links relativos quebrados.
+
+Resultados do experimento (`output/arc-memo-rust-01/results.json`),
+observação derivada (`output/arc-memo-rust-01/observation.json`) e
+saída de testes locais (`output/arc-memo-rust-01/tests.log`) foram retidos localmente na execução original.
 
 Consumo de resposta bruta, derivação determinística de referência e reconciliação estão
 implementados. Identidade da origem, assinaturas de consenso, ancestralidade/atualidade da cabeça,

@@ -19,6 +19,14 @@ use std::time::Duration;
 /// Limite máximo de bytes aceito para respostas JSON do provedor Azure OpenAI.
 pub const MAX_AZURE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Limite máximo de bytes aceito para o prompt enviado ao provedor Azure OpenAI (32 KiB).
+pub const MAX_AZURE_PROMPT_BYTES: usize = 32 * 1024;
+
+/// Orçamento padrão de janela de contexto (tokens) assumido para o provedor Azure OpenAI.
+pub const DEFAULT_AZURE_CONTEXT_TOKENS: u32 = 8_192;
+
+const AZURE_MAX_OUTPUT_TOKENS: u32 = 512;
+
 #[derive(Clone)]
 pub struct AzureOpenAiProvider {
     client: Client,
@@ -27,6 +35,7 @@ pub struct AzureOpenAiProvider {
     embedding_deployment: String,
     api_version: String,
     api_key: String,
+    max_context_tokens: u32,
 }
 
 #[derive(Serialize)]
@@ -57,11 +66,68 @@ struct ChatResponse {
 #[derive(Deserialize)]
 struct Choice {
     message: ResponseMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct ResponseMessage {
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<serde_json::Value>,
+}
+
+/// Valida `finish_reason` do provedor Azure OpenAI em modo fail-closed.
+///
+/// Aceita apenas ausência (`None`) ou `"stop"`; rejeita `"length"`, `"content_filter"` e
+/// qualquer outro valor presente.
+fn validate_azure_finish_reason(finish_reason: Option<&str>) -> Result<(), String> {
+    match finish_reason {
+        None | Some("stop") => Ok(()),
+        Some("content_filter") => Err("azure: resposta bloqueada por filtro de conteúdo".into()),
+        Some("length") => {
+            Err("azure: geração truncada por limite de tokens (finish_reason=length)".into())
+        }
+        Some(other) => Err(format!(
+            "azure: finish_reason não permitido em inferência grounded: {other}"
+        )),
+    }
+}
+
+/// Estima tokens de entrada de forma conservadora em `O(n)` tempo e `O(1)` espaço.
+fn estimate_prompt_tokens(system: &str, user: &str) -> u32 {
+    let char_count = system.chars().count().saturating_add(user.chars().count());
+    let word_count = system
+        .split_whitespace()
+        .count()
+        .saturating_add(user.split_whitespace().count());
+    let estimated = char_count.div_ceil(4).max(word_count);
+    u32::try_from(estimated).unwrap_or(u32::MAX)
+}
+
+/// Valida teto de bytes (32 KiB) e orçamento de contexto KV antes do envio HTTP ao Azure OpenAI.
+fn validate_azure_prompt_budget(
+    system: &str,
+    user: &str,
+    max_output_tokens: u32,
+    max_context_tokens: u32,
+) -> Result<(), String> {
+    if system.len().saturating_add(user.len()) > MAX_AZURE_PROMPT_BYTES {
+        return Err("azure: prompt excede limite de 32 KiB".into());
+    }
+    if max_output_tokens >= max_context_tokens {
+        return Err(format!(
+            "azure: max_output_tokens ({max_output_tokens}) deve ser menor que max_context_tokens ({max_context_tokens})"
+        ));
+    }
+    let estimated_input_tokens = estimate_prompt_tokens(system, user);
+    if estimated_input_tokens.saturating_add(max_output_tokens) > max_context_tokens {
+        return Err(format!(
+            "azure: orçamento de contexto KV excedido (entrada estimada {estimated_input_tokens} + max_tokens {max_output_tokens} > max_context_tokens {max_context_tokens})"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -116,6 +182,7 @@ impl AzureOpenAiProvider {
             embedding_deployment: deployment.into(),
             api_version: api_version.into(),
             api_key: api_key.into(),
+            max_context_tokens: DEFAULT_AZURE_CONTEXT_TOKENS,
         })
     }
 
@@ -150,6 +217,17 @@ impl AzureOpenAiProvider {
     pub fn with_embedding_deployment(mut self, deployment: &str) -> Self {
         self.embedding_deployment = deployment.into();
         self
+    }
+
+    /// Configura o teto de janela de contexto (em tokens) usado na validação de orçamento KV.
+    pub fn with_max_context_tokens(mut self, max_context_tokens: u32) -> Self {
+        self.max_context_tokens = max_context_tokens;
+        self
+    }
+
+    /// Retorna o teto de janela de contexto configurado (em tokens).
+    pub fn max_context_tokens(&self) -> u32 {
+        self.max_context_tokens
     }
 
     fn url(&self, path: &str) -> String {
@@ -188,7 +266,7 @@ impl AzureOpenAiProvider {
             return Err(format!("upstream status {status}"));
         }
         let raw = crate::custody_client::read_bounded_body(resp, MAX_AZURE_RESPONSE_BYTES).await?;
-        serde_json::from_slice(&raw).map_err(|e| format!("parse: {e}"))
+        arkhe_rag::from_strict_json_slice(&raw).map_err(|e| format!("parse: {e}"))
     }
 }
 
@@ -204,6 +282,12 @@ impl LlmProvider for AzureOpenAiProvider {
                       [{\"text\": string, \"evidence_id\": string}]}. Every claim must cite one of \
                       the provided chunk ids. Use only facts present in the context.";
         let user = format!("Context:\n{context}\n\nQuestion: {query}");
+        validate_azure_prompt_budget(
+            system,
+            &user,
+            AZURE_MAX_OUTPUT_TOKENS,
+            self.max_context_tokens,
+        )?;
         let body = ChatRequest {
             messages: vec![
                 Message {
@@ -216,19 +300,27 @@ impl LlmProvider for AzureOpenAiProvider {
                 },
             ],
             temperature: 0.0,
-            max_tokens: 512,
+            max_tokens: AZURE_MAX_OUTPUT_TOKENS,
             response_format: ResponseFormat {
                 kind: "json_object",
             },
         };
         let parsed: ChatResponse = self.post_json(&self.url("chat/completions"), &body).await?;
-        let content = parsed
-            .choices
-            .into_iter()
-            .next()
-            .ok_or("no choices")?
+        let choice = parsed.choices.into_iter().next().ok_or("no choices")?;
+        validate_azure_finish_reason(choice.finish_reason.as_deref())?;
+        if choice
             .message
-            .content;
+            .tool_calls
+            .as_ref()
+            .is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty()))
+        {
+            return Err("azure: tool_calls não permitidos em inferência grounded".into());
+        }
+        let content = choice
+            .message
+            .content
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "azure: message.content ausente ou vazio".to_string())?;
         let answer: AnswerJson =
             arkhe_rag::from_strict_json_str(&content).map_err(|e| format!("answer json: {e}"))?;
         if answer.claims.is_empty() {
