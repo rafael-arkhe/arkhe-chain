@@ -2791,7 +2791,23 @@ class LedgerV0616:
             return checkpoint
 
     def verify_chain(self) -> dict:
-        """Valida toda a cadeia de segmentos arquivados, checkpoints assinados e segmento ativo."""
+        """Valida toda a cadeia de segmentos arquivados, checkpoints assinados e segmento ativo.
+
+        Contrato fail-closed de estados de âncora e sidecars:
+          - Valida os 6 estados fechados (`REGISTERED_CLEAN`, `CLEAN_VERIFIED`, `APPROVED`,
+            `PENDING`, `RESERVED`, `QUARANTINED_SUPERSEDED`) e seus sidecars
+            (`pending_marker`, `manifest_sidecar`, `approval_record`) antes do replay da cadeia
+            (`H-130`, `H-157`, `H-165`).
+          - `REGISTERED_CLEAN`: proíbe qualquer sidecar (`H-157`).
+          - `CLEAN_VERIFIED`: exige apenas `manifest_sidecar` com `tail_integrity_failed=False`.
+          - `APPROVED`: exige `manifest_sidecar` (`tail_integrity_failed=True`) e `approval_record`
+            assinado via Ed25519 com `approval_digest` idêntico ao da âncora (`H-157`/`H-165`).
+          - `PENDING`: exige `pending_marker` com SHA-256 igual ao `manifest_digest` (`H-130`),
+            `manifest_sidecar` (`tail_integrity_failed=True`) e ausência de `approval_record`,
+            permitindo verificação somente-leitura inclusive de segmento `0` re-ancorado.
+          - `RESERVED` e `QUARANTINED_SUPERSEDED`: falham fechado como estados não-encadeáveis
+            (`I-1`) após validação de sidecars.
+        """
         with KernelFileLock(self.lock_path, self.lock_timeout_sec):
             self._invalidate_active_segment_cache()
             assert_safe_path_no_symlinks(self.persist_path, self.allowed_root, "persist_path")
