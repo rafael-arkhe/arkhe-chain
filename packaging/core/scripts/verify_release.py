@@ -34,6 +34,27 @@ for _candidate in (_SCRIPT_DIR, _SCRIPT_DIR.parent / "sdk"):
         break
 
 
+def strict_json_loads(raw: str) -> Any:
+    """Parse JSON strictly, rejecting duplicate keys and NaN/Infinity constants."""
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            obj[k] = v
+        return obj
+
+    def _reject_nonstandard_constant(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant: {token}")
+
+    return json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_nonstandard_constant,
+    )
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:

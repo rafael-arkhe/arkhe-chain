@@ -90,6 +90,27 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 PLACEHOLDER_RE = re.compile(r"^[_.\-\s`]+$|^YYYY-MM-DD")
 
 
+def strict_json_loads(raw: str) -> Any:
+    """Parse JSON strictly, rejecting duplicate keys and NaN/Infinity constants."""
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            obj[k] = v
+        return obj
+
+    def _reject_nonstandard_constant(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant: {token}")
+
+    return json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_nonstandard_constant,
+    )
+
+
 def parse_checksums_file(path: Path) -> dict[str, str]:
     mapping: dict[str, str] = {}
     for raw in path.read_text(encoding="utf-8").splitlines():

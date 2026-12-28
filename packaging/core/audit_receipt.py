@@ -16,6 +16,7 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 _SDK_DIR = str(Path(__file__).resolve().parent / "sdk")
 if _SDK_DIR not in sys.path:
@@ -25,6 +26,27 @@ from arkhe_l10n import t  # noqa: E402
 DOMAIN = b"ARKHE-RECEIPT-V1\n"
 LEAF_PROFILE = "arkhe-storage-leaf/v1"
 AXIOM = "llm_output_unverified"
+
+
+def strict_json_loads(raw: str) -> Any:
+    """Parse JSON strictly, rejecting duplicate keys and NaN/Infinity constants."""
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            obj[k] = v
+        return obj
+
+    def _reject_nonstandard_constant(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant: {token}")
+
+    return json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_nonstandard_constant,
+    )
 
 
 def sha256(data: bytes) -> str:
