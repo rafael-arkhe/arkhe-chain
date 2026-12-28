@@ -24,7 +24,7 @@ use arkhe_ann_spec::{
 use arkhe_core::Digest32;
 use arkhe_crypto::{GatewayTrustPolicy, MlDsa65KeyPair, RsiAdmissionCertificate};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Capacidade padrão do ring buffer de telemetria observacional de peers em
 /// [`L4GovernancePipeline`].
@@ -63,7 +63,7 @@ pub struct L4GovernancePipeline<S: ReplayProtectionStore = InMemoryReplayStore> 
     rsi_policy: RsiVerificationPolicy,
     admitted_proposals: HashMap<Digest32, (SelfImprovementProposal, RsiEvidenceBundle)>,
     applied_reputation_proofs: HashSet<Digest32>,
-    peer_telemetry: Vec<PeerTelemetrySample>,
+    peer_telemetry: VecDeque<PeerTelemetrySample>,
     max_peer_telemetry_samples: usize,
     dropped_peer_telemetry_samples: u64,
 }
@@ -128,7 +128,7 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
             rsi_policy,
             admitted_proposals: HashMap::new(),
             applied_reputation_proofs: HashSet::new(),
-            peer_telemetry: Vec::new(),
+            peer_telemetry: VecDeque::new(),
             max_peer_telemetry_samples: DEFAULT_MAX_PEER_TELEMETRY_SAMPLES,
             dropped_peer_telemetry_samples: 0,
         })
@@ -167,6 +167,11 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
             });
         }
         self.max_peer_telemetry_samples = max_samples;
+        while self.peer_telemetry.len() > max_samples {
+            self.peer_telemetry.pop_front();
+            self.dropped_peer_telemetry_samples =
+                self.dropped_peer_telemetry_samples.saturating_add(1);
+        }
         Ok(self)
     }
 
@@ -232,16 +237,21 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
     }
 
     /// Registra telemetria observacional de peer (não assinada) apenas para
-    /// observabilidade operacional.
+    /// observabilidade operacional, em ring buffer limitado com evicção FIFO `O(1)`.
     ///
     /// Este caminho é estritamente isolado de [`AgentReputationTracker`] e **jamais**
     /// altera `reputation_bps` ou a elegibilidade anti-Sybil de validadores.
     pub fn observe_peer_telemetry(&mut self, sample: PeerTelemetrySample) {
-        self.peer_telemetry.push(sample);
+        if self.peer_telemetry.len() >= self.max_peer_telemetry_samples {
+            self.peer_telemetry.pop_front();
+            self.dropped_peer_telemetry_samples =
+                self.dropped_peer_telemetry_samples.saturating_add(1);
+        }
+        self.peer_telemetry.push_back(sample);
     }
 
-    /// Retorna as amostras observacionais de telemetria registradas no pipeline.
-    pub fn peer_telemetry(&self) -> &[PeerTelemetrySample] {
+    /// Retorna as amostras observacionais de telemetria retidas no ring buffer do pipeline.
+    pub fn peer_telemetry(&self) -> &VecDeque<PeerTelemetrySample> {
         &self.peer_telemetry
     }
 
@@ -498,8 +508,9 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
 
     /// Avança o pipeline para `epoch + 1`, rotacionando `ValidatorSet` (via
     /// `next_epoch_validator_set`) e `HumanQuorumRegistry`, limpando `admitted_proposals`
-    /// sem redefinir o estado de [`AgentReputationTracker`] (preservando cauções, cortes por
-    /// equivocação e prazos probatórios).
+    /// e `applied_reputation_proofs` da época encerrada sem redefinir o estado de
+    /// [`AgentReputationTracker`] (preservando cauções, cortes por equivocação e prazos
+    /// probatórios).
     ///
     /// Preserva o piso mais restritivo de `min_active_validators` no
     /// [`BftOperationalEnvelope`] (`prev_min.max(floor)`), entrando deterministamente em
@@ -516,6 +527,7 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
         self.bft.rotate_epoch(byzantine_nodes)?;
         self.human_registry = next_registry;
         self.admitted_proposals.clear();
+        self.applied_reputation_proofs.clear();
         Ok(self.bft.validator_set())
     }
 
