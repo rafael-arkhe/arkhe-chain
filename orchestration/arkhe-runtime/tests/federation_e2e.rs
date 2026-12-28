@@ -6895,6 +6895,21 @@ async fn cascade_revoke_seam_s7_fails_closed_when_authority_store_errors() {
     struct CorruptedSeamS7AuthorityStore;
 
     impl SeamS7AuthorityStore for CorruptedSeamS7AuthorityStore {
+        fn record_pending(
+            &self,
+            _authority: PublishedSeamS7Authority,
+        ) -> Result<(), SeamS7AuthorityStoreError> {
+            Ok(())
+        }
+
+        fn abort_pending(
+            &self,
+            _token_id: &str,
+            _reason: &str,
+        ) -> Result<(), SeamS7AuthorityStoreError> {
+            Ok(())
+        }
+
         fn record_published(
             &self,
             _authority: PublishedSeamS7Authority,

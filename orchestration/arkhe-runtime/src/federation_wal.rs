@@ -1216,6 +1216,14 @@ impl WalSeamS7AuthorityStore {
                 ))
             })?;
             match record {
+                SeamS7AuthorityWalRecord::Pending { authority } => {
+                    if authority.token_id.trim().is_empty() {
+                        return Err(SeamS7AuthorityStoreError::CorruptedWal(format!(
+                            "linha {line_no}: registro Pending com token_id vazio"
+                        )));
+                    }
+                    active.insert(authority.token_id.clone(), authority);
+                }
                 SeamS7AuthorityWalRecord::Published { authority } => {
                     if authority.token_id.trim().is_empty() {
                         return Err(SeamS7AuthorityStoreError::CorruptedWal(format!(
@@ -1223,6 +1231,14 @@ impl WalSeamS7AuthorityStore {
                         )));
                     }
                     active.insert(authority.token_id.clone(), authority);
+                }
+                SeamS7AuthorityWalRecord::Aborted { token_id, .. } => {
+                    if token_id.trim().is_empty() {
+                        return Err(SeamS7AuthorityStoreError::CorruptedWal(format!(
+                            "linha {line_no}: registro Aborted com token_id vazio"
+                        )));
+                    }
+                    active.remove(&token_id);
                 }
                 SeamS7AuthorityWalRecord::Revoked { token_id, .. } => {
                     if token_id.trim().is_empty() {
@@ -1248,6 +1264,56 @@ impl Drop for WalSeamS7AuthorityStore {
 }
 
 impl SeamS7AuthorityStore for WalSeamS7AuthorityStore {
+    fn record_pending(
+        &self,
+        authority: PublishedSeamS7Authority,
+    ) -> Result<(), SeamS7AuthorityStoreError> {
+        if authority.token_id.trim().is_empty() {
+            return Err(SeamS7AuthorityStoreError::InvalidField {
+                field: "token_id",
+                reason: "token_id do AuthorityToken Pending não pode ser vazio".into(),
+            });
+        }
+        let mut file = self
+            .writer
+            .lock()
+            .map_err(|_| SeamS7AuthorityStoreError::LockPoisoned)?;
+        let record = SeamS7AuthorityWalRecord::Pending {
+            authority: authority.clone(),
+        };
+        Self::append_records_fsync(&mut file, &[record])?;
+        let mut guard = self
+            .active
+            .write()
+            .map_err(|_| SeamS7AuthorityStoreError::LockPoisoned)?;
+        guard.insert(authority.token_id.clone(), authority);
+        Ok(())
+    }
+
+    fn abort_pending(&self, token_id: &str, reason: &str) -> Result<(), SeamS7AuthorityStoreError> {
+        if token_id.trim().is_empty() {
+            return Err(SeamS7AuthorityStoreError::InvalidField {
+                field: "token_id",
+                reason: "token_id para abort_pending não pode ser vazio".into(),
+            });
+        }
+        let mut file = self
+            .writer
+            .lock()
+            .map_err(|_| SeamS7AuthorityStoreError::LockPoisoned)?;
+        let record = SeamS7AuthorityWalRecord::Aborted {
+            token_id: token_id.to_owned(),
+            reason: reason.to_owned(),
+        };
+        Self::append_records_fsync(&mut file, &[record])?;
+        let mut guard = self
+            .active
+            .write()
+            .map_err(|_| SeamS7AuthorityStoreError::LockPoisoned)?;
+        guard.remove(token_id);
+        Ok(())
+    }
+
     fn record_published(
         &self,
         authority: PublishedSeamS7Authority,
@@ -1453,6 +1519,81 @@ mod tests {
             let reopened = WalSeamS7AuthorityStore::open(wal_path.clone()).unwrap();
             assert_eq!(reopened.list_active().unwrap(), vec![valid]);
         }
+        let _ = std::fs::remove_file(&wal_path);
+    }
+
+    #[test]
+    fn wal_seam_s7_authority_store_persists_pending_promotes_to_published_and_handles_abort_across_reopen(
+    ) {
+        let wal_path = env::temp_dir().join(format!(
+            "arkhe-seam-s7-pending-{}-{}.seam_s7.wal.ndjson",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let mut pending_confirm = sample_authority("tok-s7-pending-confirm", 10_000);
+        pending_confirm.tx_hash = String::new();
+        let mut confirmed = pending_confirm.clone();
+        confirmed.tx_hash = "0xconfirmed01".into();
+
+        let mut pending_abort = sample_authority("tok-s7-pending-abort", 10_000);
+        pending_abort.tx_hash = String::new();
+
+        {
+            let store = WalSeamS7AuthorityStore::open(wal_path.clone()).unwrap();
+            // Validação fail-closed de token_id vazio.
+            let mut empty_id = pending_confirm.clone();
+            empty_id.token_id = "   ".into();
+            assert!(matches!(
+                store.record_pending(empty_id),
+                Err(SeamS7AuthorityStoreError::InvalidField {
+                    field: "token_id",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                store.abort_pending(" ", "rpc_failed"),
+                Err(SeamS7AuthorityStoreError::InvalidField {
+                    field: "token_id",
+                    ..
+                })
+            ));
+
+            // 1. Grava ambos como Pending antes de publicar on-chain.
+            store.record_pending(pending_confirm.clone()).unwrap();
+            store.record_pending(pending_abort.clone()).unwrap();
+            assert_eq!(
+                store.list_active().unwrap(),
+                vec![pending_abort.clone(), pending_confirm.clone()]
+            );
+        }
+
+        // 2. Simula reinício/crash antes da confirmação: ambos os Pending permanecem visíveis.
+        {
+            let reopened = WalSeamS7AuthorityStore::open(wal_path.clone()).unwrap();
+            assert_eq!(
+                reopened.list_active().unwrap(),
+                vec![pending_abort.clone(), pending_confirm.clone()]
+            );
+            // Promove o primeiro para Published e aborta o segundo.
+            reopened.record_published(confirmed.clone()).unwrap();
+            reopened
+                .abort_pending(&pending_abort.token_id, "onchain_rpc_error")
+                .unwrap();
+            assert_eq!(reopened.list_active().unwrap(), vec![confirmed.clone()]);
+        }
+
+        // 3. Reidratação após promoção + abort preserva apenas o confirmado com tx_hash final.
+        {
+            let reopened_final = WalSeamS7AuthorityStore::open(wal_path.clone()).unwrap();
+            assert_eq!(reopened_final.list_active().unwrap(), vec![confirmed]);
+        }
+
+        // 4. Disciplina F0.1: deny_unknown_fields rejeita campos desconhecidos em Pending e Aborted.
+        assert!(serde_json::from_str::<SeamS7AuthorityWalRecord>(
+            r#"{"kind":"aborted","token_id":"tok-1","reason":"err","extra":true}"#
+        )
+        .is_err());
+
         let _ = std::fs::remove_file(&wal_path);
     }
 
