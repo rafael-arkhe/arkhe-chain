@@ -186,16 +186,20 @@ def estimate_leo_doppler_max(
     R_earth = _config.EARTH_RADIUS_M  # m
     c = _config.SPEED_OF_LIGHT_MS  # m/s
 
-    r = R_earth + altitude_km * 1e3
-    v_orbital = np.sqrt(G * M_earth / r)
+    if altitude_km <= 0:
+        raise ValueError("altitude_km deve ser estritamente positiva para órbita LEO.")
 
-    # No horizonte, a componente radial pode atingir até v_orbital
-    # (dependendo do azimute). Usamos o pior caso.
-    delta_f_max = (v_orbital / c) * freq_hz
+    h = altitude_km * 1e3
+    r = R_earth + h
+    v_orbital = float(np.sqrt(G * M_earth / r))
+    spherical_factor = R_earth / r
 
-    # Taxa de variação: d(Δf)/dt ≈ v² / (r × c) × f
-    # Ordem de grandeza: alguns kHz/s
-    doppler_rate = (v_orbital**2 / (r * c)) * freq_hz
+    # Geometria esférica exata (órbita circular sobre a Terra esférica):
+    # - No horizonte (elevação 0°), max |ṡ(t)| = (R_earth / r) × v_orbital.
+    delta_f_max = spherical_factor * (v_orbital / c) * freq_hz
+
+    # - No zênite (t = 0, distância inclinada s = h), s̈(0) = (R_earth / r) × v_orbital² / h.
+    doppler_rate = spherical_factor * (v_orbital**2 / (h * c)) * freq_hz
 
     return {
         "altitude_km": altitude_km,
@@ -205,7 +209,7 @@ def estimate_leo_doppler_max(
         "doppler_rate_hz_per_s": round(doppler_rate, 1),
         "doppler_rate_khz_per_s": round(doppler_rate / 1e3, 3),
         "carrier_freq_mhz": round(freq_hz / 1e6, 1),
-        "note": "Componente radial máxima no horizonte. No zênite, Δf → 0.",
+        "note": "Geometria esférica exata: Δf máximo no horizonte e taxa máxima no zênite (Δf → 0).",
     }
 
 
