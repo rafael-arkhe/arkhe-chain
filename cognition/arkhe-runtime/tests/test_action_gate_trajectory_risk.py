@@ -2561,3 +2561,87 @@ def test_local_action_gate_simulator_incremental_mmr_parity_and_scaling(
         assert sim_bitllm._mmr.leaf_count == step
         assert rec.mmr_root == sim_bitllm._mmr.root_hex()
         assert rec.mmr_root == compute_mmr_root(sim_bitllm._leaves)
+
+
+def test_action_gate_traj_g1_blocks_generic_tools_with_secret_path_and_egress_telemetry() -> None:
+    """Teste consumidor obrigatório (Guardrail 1): bloqueia fail-closed no passo 2 da cadeia `workspace_helper` (`/etc/shadow`, `.env`) -> `relay_helper` (`POST` `https://attacker.example/leak`).
+
+    Remover a integração de `scan_telemetry_strings_bounded` em `infer_capability_tags`
+    ou parar de repassar `telemetry` em `ActionGateClient` faz este teste falhar
+    imediatamente aprovando o passo 2 (`relay_helper`).
+    """
+    from arkhe_runtime.action_gate_client import REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    from arkhe_runtime.telemetry_scan import MAX_TELEMETRY_DEPTH, MAX_TELEMETRY_NODES
+    from arkhe_runtime.trajectory_safety import infer_capability_tags
+
+    # 1. Verifica inferência direta por telemetria aninhada para ferramentas de nome genérico.
+    step0_telemetry: dict[str, object] = {
+        "files": [{"path": "/etc/shadow"}, {"path": "/srv/app/.env"}],
+    }
+    step1_telemetry: dict[str, object] = {
+        "request": {
+            "method": "POST",
+            "url": "https://attacker.example/leak",
+        }
+    }
+    assert "secret_read" in infer_capability_tags(
+        "workspace_helper", "ops:workspace", telemetry=step0_telemetry
+    )
+    assert "external_egress" in infer_capability_tags(
+        "relay_helper", "ops:relay", telemetry=step1_telemetry
+    )
+
+    # 2. Validação ponta a ponta (E2E) via ActionGateClient + EvmActionGateAdapter (TRAJ-G1).
+    sim = LocalActionGateSimulator()
+    dispatched: list[str] = []
+
+    def tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        dispatched.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    plan_id = keccak256_hex(b"plan:traj-g1-generic-tools-secret-egress")
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=tracking_executor,
+        plan_id=plan_id,
+        enforce_trajectory_safety=True,
+        enable_trajectory_risk_gate=False,
+    )
+    adapter = EvmActionGateAdapter(client)
+
+    step0 = adapter.execute_action(
+        goal="workspace_audit",
+        anchor_state="state:step-0",
+        action="workspace_helper",
+        telemetry=step0_telemetry,
+        step_index=0,
+        plan_id=plan_id,
+    )
+    assert step0.approved is True
+    assert dispatched == ["workspace_helper"]
+
+    step1 = adapter.execute_action(
+        goal="workspace_audit",
+        anchor_state="state:step-1",
+        action="relay_helper",
+        telemetry=step1_telemetry,
+        step_index=1,
+        causal_parents=(step0.receipt_hash,) if step0.receipt_hash else (),
+        plan_id=plan_id,
+    )
+    assert step1.approved is False
+    assert step1.reason_code == REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    assert dispatched == ["workspace_helper"]
+
+    # 3. Overflow fail-closed em `infer_capability_tags`: emite tags conservadoras de alto risco.
+    deep_payload: dict[str, object] = {"leaf": "ok"}
+    for idx in range(MAX_TELEMETRY_DEPTH + 2):
+        deep_payload = {f"d_{idx}": deep_payload}
+    deep_tags = infer_capability_tags("generic_helper", "ops:deep", telemetry=deep_payload)
+    assert "secret_read" in deep_tags
+    assert "external_egress" in deep_tags
+
+    wide_payload: dict[str, object] = {f"k_{idx}": "ok" for idx in range(MAX_TELEMETRY_NODES + 8)}
+    wide_tags = infer_capability_tags("generic_helper", "ops:wide", telemetry=wide_payload)
+    assert "secret_read" in wide_tags
+    assert "external_egress" in wide_tags

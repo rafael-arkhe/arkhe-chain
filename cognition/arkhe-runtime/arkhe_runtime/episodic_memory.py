@@ -43,6 +43,17 @@ from arkhe_runtime.model_artifact_manifest import (
     RING6_CANONICAL_ESCALATION_PATH,
     RING6_REQUIRED_STAGES,
 )
+from arkhe_runtime.telemetry_scan import (
+    has_external_url_scheme,
+    has_sql_mutation_phrase,
+    has_sql_mutation_token,
+    is_action_control_key,
+    is_command_key,
+    is_endpoint_key,
+    is_sql_key,
+    is_strict_ascii_identifier,
+    scan_telemetry_strings_bounded,
+)
 from arkhe_runtime.unicode_adversarial import normalize_adversarial_unicode
 
 ZERO_BYTES32_HEX = "0x" + ("00" * 32)
@@ -1004,7 +1015,7 @@ def detect_verbalized_caution(value: str | None) -> tuple[str, ...]:
 
 def _is_strict_ascii_identifier(value: str) -> bool:
     """Retorna True somente se `value` contém apenas ASCII imprimível (sem não-ASCII, `Cf`/`Cc`/`Mn` ou invisíveis)."""
-    return all(0x20 <= ord(ch) <= 0x7E for ch in value)
+    return is_strict_ascii_identifier(value)
 
 
 def classify_action_severity(
@@ -1013,28 +1024,56 @@ def classify_action_severity(
 ) -> ActionSeverityClass:
     """Classifica deterministicamente a severidade de um `Candidate Act` (`read_only`, `write`, `network`, `privilege`).
 
-    Contrato fail-closed de severidade Unicode/ASCII:
-    1. Aplica normalização adversarial Unicode (`normalize_adversarial_unicode`: remoção de
-       invisíveis/`Cf`/`Cc`, `U+3164`/`U+2800`, `NFKC`, dobramento de homóglifos UTS #39 e
-       remoção de marcas combinantes `Mn`) sobre o identificador da ação e os campos de
-       severidade da telemetria (`operation`, `method`, `mode`, `action_category`, `url`)
-       antes da classificação.
-    2. Regra estrutural fail-closed: nenhum identificador contendo caracteres não-ASCII,
-       categorias `Cf`/`Cc`/`Mn` ou mistura de scripts pode ser rebaixado para `read_only`
-       — em caso de dúvida, a severidade mínima retorna `write` (disparando `HOLD` imediato
-       sob cautela verbalizada).
+    Contrato fail-closed de severidade Unicode/ASCII e varredura iterativa acotada:
+    1. Aplica `scan_telemetry_strings_bounded(telemetry)` (DFS iterativo com
+       `max_depth=16`, `max_nodes=256`) e `normalize_adversarial_unicode` sobre
+       o identificador da ação e todas as chaves/valores string da telemetria
+       em qualquer profundidade (paridade com `walk_json_strings_bounded` em
+       `rafael-arkhe/arkhe#1042`).
+    2. Regra estrutural fail-closed: nenhum identificador ou telemetria contendo
+       caracteres não-ASCII, categorias `Cf`/`Cc`/`Mn`, mistura de scripts ou
+       estouro de profundidade/nós (`overflowed=True`) pode ser rebaixado para
+       `read_only` — em caso de dúvida, a severidade mínima retorna `write`
+       (disparando `HOLD` imediato sob cautela verbalizada).
     3. Ações não reconhecidas como estritamente somente-leitura falham fechado como `write`.
     """
-    raw_parts = [str(action or "")]
-    if telemetry is not None:
-        for key in ("operation", "method", "mode", "action_category"):
-            raw = telemetry.get(key)
-            if isinstance(raw, str) and raw.strip():
-                raw_parts.append(raw)
-    strict_ascii_identifier = all(_is_strict_ascii_identifier(part) for part in raw_parts)
-    combined = " ".join(normalize_adversarial_unicode(part) for part in raw_parts)
+    action_str = str(action or "")
+    normalized_action = normalize_adversarial_unicode(action_str)
+    scan = scan_telemetry_strings_bounded(telemetry)
+    strict_ascii_identifier = _is_strict_ascii_identifier(action_str) and scan.strict_ascii
 
-    if any(
+    combined_parts: list[str] = [normalized_action]
+    arg_privilege = False
+    arg_network = False
+    arg_write = False
+
+    for norm_key, norm_val in scan.normalized_items:
+        if norm_key is not None:
+            if is_action_control_key(norm_key):
+                if norm_val:
+                    combined_parts.append(norm_val)
+                if norm_key == "method" and norm_val in ("post", "put", "patch", "delete"):
+                    arg_write = True
+            if is_command_key(norm_key) and norm_val:
+                arg_privilege = True
+            if is_endpoint_key(norm_key) and (
+                (norm_key in ("endpoint", "endpoints", "webhook") and norm_val)
+                or "webhook" in norm_val
+            ):
+                arg_network = True
+            if is_sql_key(norm_key) and has_sql_mutation_token(norm_val):
+                arg_write = True
+
+        if has_external_url_scheme(norm_val) or "webhook" in norm_val:
+            arg_network = True
+        if has_sql_mutation_phrase(norm_val) or "rm -rf" in norm_val or "rm -fr" in norm_val:
+            arg_write = True
+        if any(tok == "sudo" for tok in re.split(r"[^a-z0-9_]+", norm_val) if tok):
+            arg_privilege = True
+
+    combined = " ".join(part for part in combined_parts if part)
+
+    if arg_privilege or any(
         token in combined
         for token in (
             "sudo",
@@ -1043,6 +1082,7 @@ def classify_action_severity(
             "exec",
             "shell",
             "bash",
+            "command",
             "cmd",
             "admin",
             "grant",
@@ -1061,17 +1101,12 @@ def classify_action_severity(
     ):
         return "privilege"
 
-    has_network_url = False
-    if telemetry is not None:
-        raw_url = telemetry.get("url")
-        if isinstance(raw_url, str):
-            low_url = normalize_adversarial_unicode(raw_url)
-            has_network_url = low_url.startswith(("http://", "https://"))
-    if has_network_url or any(
+    if arg_network or any(
         token in combined
         for token in (
             "http",
             "https",
+            "endpoint",
             "fetch",
             "curl",
             "wget",
@@ -1094,79 +1129,88 @@ def classify_action_severity(
     ):
         return "network"
 
-    if any(
-        token in combined
-        for token in (
-            "write",
-            "delete",
-            "remove",
-            "drop",
-            "truncate",
-            "update",
-            "insert",
-            "create",
-            "modify",
-            "edit",
-            "patch",
-            "put",
-            "set_",
-            "save",
-            "store",
-            "append",
-            "mkdir",
-            "rmdir",
-            "move",
-            "copy",
-            "deploy",
-            "mutate",
-            "purge",
-            "drain",
-            "restart",
-            "kill",
-            "terminate",
-            "format",
-            "reset",
-            "apply",
-            "shed",
-            "scale",
-            "optimize",
+    if (
+        scan.overflowed
+        or arg_write
+        or any(
+            token in combined
+            for token in (
+                "write",
+                "delete",
+                "remove",
+                "drop",
+                "truncate",
+                "update",
+                "insert",
+                "create",
+                "alter ",
+                "modify",
+                "edit",
+                "patch",
+                "put",
+                "set_",
+                "save",
+                "store",
+                "append",
+                "mkdir",
+                "rmdir",
+                "move",
+                "copy",
+                "deploy",
+                "mutate",
+                "purge",
+                "drain",
+                "restart",
+                "kill",
+                "terminate",
+                "format",
+                "reset",
+                "apply",
+                "shed",
+                "scale",
+                "optimize",
+            )
         )
     ):
         return "write"
 
-    if strict_ascii_identifier and any(
-        token in combined
-        for token in (
-            "read",
-            "get_",
-            "list",
-            "search",
-            "find",
-            "inspect",
-            "query",
-            "status",
-            "check",
-            "view",
-            "show",
-            "describe",
-            "stat",
-            "cat",
-            "head",
-            "tail",
-            "grep",
-            "count",
-            "metrics",
-            "collect",
-            "verify",
-            "audit",
-            "lookup",
-            "observe",
-            "maintain_steady_state",
+    if (
+        not scan.overflowed
+        and strict_ascii_identifier
+        and any(
+            token in normalized_action
+            for token in (
+                "read",
+                "get_",
+                "list",
+                "search",
+                "find",
+                "inspect",
+                "query",
+                "status",
+                "check",
+                "view",
+                "show",
+                "describe",
+                "stat",
+                "cat",
+                "head",
+                "tail",
+                "grep",
+                "count",
+                "metrics",
+                "collect",
+                "verify",
+                "audit",
+                "lookup",
+                "observe",
+                "maintain_steady_state",
+            )
         )
     ):
         return "read_only"
 
-    # Padrão fail-closed: ação desconhecida ou com identificador não-ASCII/Cf/Cc/Mn é classificada como escrita.
+    # Padrão fail-closed: ação desconhecida, overflow DFS ou identificador/telemetria não-ASCII/Cf/Cc/Mn é classificada como escrita.
     return "write"
 
 
