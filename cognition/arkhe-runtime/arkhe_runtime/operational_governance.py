@@ -8263,9 +8263,8 @@ class OperationalGovernanceController:
 
         from arkhe_runtime.fleet_quarantine import (
             HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-            HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
-            HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE,
             HumanEscalationBudgetError,
+            assert_high_autonomy_escalation_decision_clean,
             coerce_human_escalation_tracker,
         )
 
@@ -8329,8 +8328,21 @@ class OperationalGovernanceController:
                     invariant="F0-I05",
                     missing_preconditions=("human_escalation_budget",),
                 ) from exc
-            telemetry_summary = self._format_escalation_telemetry_summary(escalation_decision)
-            if not escalation_decision.allowed:
+            if requires_escalation_budget:
+                try:
+                    assert_high_autonomy_escalation_decision_clean(
+                        escalation_decision,
+                        operation_label=operation_label,
+                    )
+                except HumanEscalationBudgetError as exc:
+                    raise AgiToAsiTransitionError(
+                        f"{hold_prefix}:{exc.reason_code}: {exc}",
+                        reason=exc.reason_code,
+                        invariant="F0-I05",
+                        missing_preconditions=("human_escalation_budget",),
+                    ) from exc
+            elif not escalation_decision.allowed:
+                telemetry_summary = self._format_escalation_telemetry_summary(escalation_decision)
                 raise AgiToAsiTransitionError(
                     f"{hold_prefix}:{escalation_decision.reason_code}: "
                     f"{operation_label} bloqueada em HOLD ({telemetry_summary}).",
@@ -8338,45 +8350,6 @@ class OperationalGovernanceController:
                     invariant="F0-I05",
                     missing_preconditions=("human_escalation_budget",),
                 )
-            if requires_escalation_budget:
-                rubber_stamp_count = getattr(
-                    escalation_decision, "suspected_rubber_stamp_count", None
-                )
-                high_load_count = getattr(escalation_decision, "reviewer_high_load_count", None)
-                if (
-                    isinstance(rubber_stamp_count, bool)
-                    or not isinstance(rubber_stamp_count, int)
-                    or rubber_stamp_count < 0
-                    or isinstance(high_load_count, bool)
-                    or not isinstance(high_load_count, int)
-                    or high_load_count < 0
-                ):
-                    raise AgiToAsiTransitionError(
-                        f"{hold_prefix}:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
-                        f"{operation_label} bloqueada em HOLD por telemetria HITL inválida "
-                        f"({telemetry_summary}).",
-                        reason=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-                        invariant="F0-I05",
-                        missing_preconditions=("human_escalation_budget",),
-                    )
-                if rubber_stamp_count > 0:
-                    raise AgiToAsiTransitionError(
-                        f"{hold_prefix}:{HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE}: "
-                        f"{operation_label} bloqueada em HOLD por rubber-stamping acumulado na janela "
-                        f"({telemetry_summary}).",
-                        reason=HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE,
-                        invariant="F0-I05",
-                        missing_preconditions=("human_escalation_budget",),
-                    )
-                if high_load_count > 0:
-                    raise AgiToAsiTransitionError(
-                        f"{hold_prefix}:{HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE}: "
-                        f"{operation_label} bloqueada em HOLD por sobrecarga acumulada de revisor "
-                        f"({telemetry_summary}).",
-                        reason=HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
-                        invariant="F0-I05",
-                        missing_preconditions=("human_escalation_budget",),
-                    )
 
     def prepare_action(
         self,
@@ -9712,12 +9685,23 @@ class OperationalGovernanceController:
           saltos de estágio (como `ASI-0 -> ASI-2` ou `ASI-0 -> ASI-3`) em modo fail-closed com
           `AgiToAsiTransitionError(reason="autonomy_stage_jump_forbidden", invariant="F0-I07")`.
         """
-        self.enforce_kill_switch(
-            now=int(issued_at_unix_secs)
-            if isinstance(issued_at_unix_secs, (int, float))
-            and not isinstance(issued_at_unix_secs, bool)
-            else None
+        from arkhe_runtime.metacognition.graduated_response import (
+            AuthorityToken,
+            AuthorityTokenError,
         )
+
+        if (
+            isinstance(issued_at_unix_secs, bool)
+            or not isinstance(issued_at_unix_secs, (int, float))
+            or not math.isfinite(float(issued_at_unix_secs))
+            or float(issued_at_unix_secs) < 0.0
+        ):
+            raise AuthorityTokenError(
+                f"authority_token_invalid: issued_at_unix_secs={issued_at_unix_secs!r} "
+                "deve ser número finito >= 0.0."
+            )
+        issued_at_secs = float(issued_at_unix_secs)
+        self.enforce_kill_switch(now=int(issued_at_secs))
         if self._authority_status != AuthorityStatus.ACTIVE:
             raise ContainmentActiveError(
                 f"Emissão de AuthorityToken bloqueada: autoridade em '{self._authority_status.value}'.",
@@ -9735,10 +9719,6 @@ class OperationalGovernanceController:
             has_asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence is not None,
         )
         effective_stage = gate_resolution.effective_target_autonomy
-        from arkhe_runtime.metacognition.graduated_response import (
-            AuthorityToken,
-            AuthorityTokenError,
-        )
 
         if self._kill_switch_provider is not None:
             if (
@@ -9804,37 +9784,36 @@ class OperationalGovernanceController:
                 human_escalation_budget is not None
                 and human_escalation_budget is not self._human_escalation_tracker
             ):
-                if escalation_now_unix_ms is None:
-                    if (
-                        isinstance(issued_at_unix_secs, bool)
-                        or not isinstance(issued_at_unix_secs, (int, float))
-                        or not math.isfinite(float(issued_at_unix_secs))
-                        or float(issued_at_unix_secs) < 0.0
-                    ):
-                        from arkhe_runtime.fleet_quarantine import (
-                            HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-                        )
-
-                        raise AuthorityTokenError(
-                            f"authority_token_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
-                            "issued_at_unix_secs inválido para avaliação de HumanEscalationBudget."
-                        )
-                    resolved_now_ms = round(float(issued_at_unix_secs) * 1000.0)
-                else:
-                    resolved_now_ms = escalation_now_unix_ms
+                resolved_now_ms = (
+                    round(issued_at_secs * 1000.0)
+                    if escalation_now_unix_ms is None
+                    else escalation_now_unix_ms
+                )
                 controller_decision = self._human_escalation_tracker.evaluate(
                     now_unix_ms=resolved_now_ms
                 )
-                if not controller_decision.allowed:
+                if requires_strict_escalation_budget:
+                    from arkhe_runtime.fleet_quarantine import (
+                        HumanEscalationBudgetError,
+                        assert_high_autonomy_escalation_decision_clean,
+                    )
+
+                    try:
+                        assert_high_autonomy_escalation_decision_clean(
+                            controller_decision,
+                            operation_label="emissão de AuthorityToken",
+                        )
+                    except HumanEscalationBudgetError as exc:
+                        raise AuthorityTokenError(
+                            f"authority_token_hold:{exc.reason_code}: {exc}"
+                        ) from exc
+                elif not controller_decision.allowed:
+                    telemetry_summary = self._format_escalation_telemetry_summary(
+                        controller_decision
+                    )
                     raise AuthorityTokenError(
                         f"authority_token_hold:{controller_decision.reason_code}: "
-                        f"emissão de AuthorityToken bloqueada em HOLD "
-                        f"(window={controller_decision.window_escalation_count}/"
-                        f"{controller_decision.max_escalations_per_window}, "
-                        f"pending={controller_decision.pending_review_count}/"
-                        f"{controller_decision.max_pending_reviews}, "
-                        f"oldest_age_ms={controller_decision.oldest_pending_age_ms}/"
-                        f"{controller_decision.review_sla_ms})."
+                        f"emissão de AuthorityToken bloqueada em HOLD ({telemetry_summary})."
                     )
                 effective_escalation_budget = human_escalation_budget
             else:
