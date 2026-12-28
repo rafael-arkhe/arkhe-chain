@@ -13,6 +13,23 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
 
 SPEC_REL = "docs/specs/AACA-EST-001-CANONICAL.md"
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+REQUIRED_MANIFEST_PATHS: frozenset[str] = frozenset(
+    {
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/README.md",
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/B0-DOSSIER.md",
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/THRESHOLD-RESOLUTION-MATRIX.md",
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/threshold-matrix.json",
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/AUDITOR-REPORT-TEMPLATE.md",
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/verify_handoff.py",
+        "docs/specs/AACA-EST-001-CANONICAL.md",
+        "config/release-gates.json",
+        "config/capability-status.json",
+        "formal/constitutional_invariants.json",
+    }
+)
+VALID_HUMAN_APPROVAL_STATES: frozenset[str] = frozenset({"PENDING", "APPROVED"})
+ALLOWED_UNMANIFESTED_HANDOFF_NAMES: frozenset[str] = frozenset({"MANIFEST.sha256", "__pycache__"})
 FORBIDDEN_PATTERNS = (
     ("forbidden_marker", re.compile(r"\b(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\b")),
     ("null_sha256", re.compile(r"\b0{64}\b")),
@@ -78,6 +95,43 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+class HandoffVerificationError(Exception):
+    """Exceção tipada levantada quando a verificação fail-closed do handoff falha."""
+
+    def __init__(self, errors: list[str] | tuple[str, ...]) -> None:
+        self.errors: tuple[str, ...] = tuple(errors)
+        super().__init__("; ".join(self.errors))
+
+
+def verify_manifest_file(
+    manifest_path: Path,
+    repo_root: Path,
+    handoff_dir: Path | None = None,
+) -> tuple[bool, list[str]]:
+    """Valida MANIFEST.sha256, caminhos obrigatórios e ausência de arquivos não manifestados."""
+    raise NotImplementedError("Contrato declarado em Commit 1; implementação em Commit 2")
+
+
+def verify_threshold_matrix_payload(
+    matrix: Any,
+    spec_sha256: str,
+    spec_line_count: int,
+    spec_occ_count: int,
+) -> tuple[bool, list[str]]:
+    """Valida payload de threshold-matrix.json com enum fechado e recomputação independente."""
+    raise NotImplementedError("Contrato declarado em Commit 1; implementação em Commit 2")
+
+
+def verify_handoff_directory(
+    handoff_dir: Path,
+    repo_root: Path,
+    *,
+    raise_on_error: bool = False,
+) -> tuple[bool, list[str]]:
+    """Executa todas as verificações fail-closed sobre o diretório do handoff sem sys.exit()."""
+    raise NotImplementedError("Contrato declarado em Commit 1; implementação em Commit 2")
 
 
 def fail(msg: str) -> None:
