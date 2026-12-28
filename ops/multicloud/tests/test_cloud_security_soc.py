@@ -459,28 +459,34 @@ def test_soc_ai_atlas_scrape_and_alertmanager_tenant_grouping() -> None:
             "telemetry-blindspot"
         )
 
-    # Contrato do produtor: arkhe_rag_chaff_rejections_total (arkhe-ask) não emite label tenant_id.
-    # ArkheSocRagChaffPoisoningSpike não deve interpolar labels ausentes no produtor nem depender
-    # de labels sintéticos inexistentes nos fixtures promtool.
+    # Contrato do produtor: arkhe_rag_chaff_rejections_total (arkhe-ask) emite label limitado
+    # tenant_id (teto MAX_TRACKED_CHAFF_TENANTS + "__other__"). ArkheSocRagChaffPoisoningSpike
+    # deve interpolar $labels.tenant_id e manter paridade exata nos fixtures promtool.
     assert "ArkheSocRagChaffPoisoningSpike" in alerts_by_name, (
         "Alerta obrigatório `ArkheSocRagChaffPoisoningSpike` ausente em soc-security-rules.yml."
     )
     chaff_rule = alerts_by_name["ArkheSocRagChaffPoisoningSpike"]
     chaff_annotations = chaff_rule.get("annotations") or {}
     for ann_key, ann_val in chaff_annotations.items():
-        assert "$labels.tenant_id" not in str(ann_val), (
-            f"Anotação `{ann_key}` de `ArkheSocRagChaffPoisoningSpike` não deve interpolar "
-            "`$labels.tenant_id` (label ausente no produtor `arkhe_rag_chaff_rejections_total`)."
+        assert "$labels.instance" not in str(ann_val), (
+            f"Anotação `{ann_key}` de `ArkheSocRagChaffPoisoningSpike` não deve usar "
+            "`$labels.instance` legado; usar `$labels.tenant_id` emitido pelo produtor."
         )
     chaff_summary = str(chaff_annotations.get("summary") or "")
     chaff_description = str(chaff_annotations.get("description") or "")
-    assert "{{ $labels.instance }}" in chaff_summary, (
-        "Anotação `summary` de `ArkheSocRagChaffPoisoningSpike` deve interpolar "
-        "`{{ $labels.instance }}` compatível com o scrape real de `arkhe-ask`."
+    assert chaff_summary == (
+        "Pico de rejeições anti-chaff / RAG Poisoning ({{ $labels.tenant_id }})"
+    ), (
+        "Anotação `summary` de `ArkheSocRagChaffPoisoningSpike` deve restaurar "
+        "`Pico de rejeições anti-chaff / RAG Poisoning ({{ $labels.tenant_id }})`."
     )
-    assert "logs estruturados de ingestão" in chaff_description.lower(), (
-        "Anotação `description` de `ArkheSocRagChaffPoisoningSpike` deve orientar a consulta "
-        "aos logs estruturados de ingestão para identificação do tenant."
+    assert "{{ $labels.tenant_id }}" in chaff_description, (
+        "Anotação `description` de `ArkheSocRagChaffPoisoningSpike` deve referenciar "
+        "o tenant atribuído `{{ $labels.tenant_id }}`."
+    )
+    assert "FS -> H5 + V1" in chaff_description, (
+        "Anotação `description` de `ArkheSocRagChaffPoisoningSpike` deve referenciar "
+        "a trilha imutável `FS -> H5 + V1`."
     )
 
     promtool_test_doc = yaml.safe_load(
@@ -497,13 +503,13 @@ def test_soc_ai_atlas_scrape_and_alertmanager_tenant_grouping() -> None:
             series_expr = str(item.get("series") or "")
             if series_expr.startswith("arkhe_rag_chaff_rejections_total"):
                 chaff_series_found = True
-                assert "tenant_id=" not in series_expr, (
-                    "Fixture promtool de `arkhe_rag_chaff_rejections_total` não deve usar "
-                    f"label sintético `tenant_id`: {series_expr}"
+                assert "tenant_id=" in series_expr, (
+                    "Fixture promtool de `arkhe_rag_chaff_rejections_total` deve declarar "
+                    f"label `tenant_id` compatível com o produtor Rust: {series_expr}"
                 )
-                assert 'instance="arkhe-ask:3000"' in series_expr, (
-                    "Fixture promtool de `arkhe_rag_chaff_rejections_total` deve usar "
-                    f'`instance="arkhe-ask:3000"` compatível com prometheus.yml: {series_expr}'
+                assert "instance=" not in series_expr, (
+                    "Fixture promtool de `arkhe_rag_chaff_rejections_total` não deve usar "
+                    f"label legado `instance` no lugar de `tenant_id`: {series_expr}"
                 )
         for case in test_block.get("alert_rule_test") or []:
             if not isinstance(case, dict) or case.get("alertname") != (
@@ -516,14 +522,20 @@ def test_soc_ai_atlas_scrape_and_alertmanager_tenant_grouping() -> None:
                 chaff_exp_alert_found = True
                 exp_labels = exp_alert.get("exp_labels") or {}
                 exp_annotations = exp_alert.get("exp_annotations") or {}
-                assert "tenant_id" not in exp_labels, (
-                    "`exp_labels` de `ArkheSocRagChaffPoisoningSpike` não deve conter `tenant_id`."
+                assert exp_labels.get("tenant_id") == "tenant-abuse", (
+                    "`exp_labels` de `ArkheSocRagChaffPoisoningSpike` deve conter "
+                    '`tenant_id: "tenant-abuse"`.'
                 )
-                assert exp_labels.get("instance") == "arkhe-ask:3000"
+                assert "instance" not in exp_labels, (
+                    "`exp_labels` de `ArkheSocRagChaffPoisoningSpike` não deve conter "
+                    "`instance` legado."
+                )
                 assert exp_annotations.get("summary") == chaff_summary.replace(
-                    "{{ $labels.instance }}", "arkhe-ask:3000"
+                    "{{ $labels.tenant_id }}", "tenant-abuse"
                 )
-                assert exp_annotations.get("description") == chaff_description
+                assert exp_annotations.get("description") == chaff_description.replace(
+                    "{{ $labels.tenant_id }}", "tenant-abuse"
+                )
     assert chaff_series_found, (
         "Série `arkhe_rag_chaff_rejections_total` ausente em ops/prometheus/soc-security-rules.test.yml."
     )
