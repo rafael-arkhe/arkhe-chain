@@ -1511,6 +1511,7 @@ dependencies = [
 name = "arkhe-observability"
 version = "0.1.0"
 dependencies = [
+ "arkhe-governance",
  "axum 0.8.9",
  "http-body-util",
  "metrics",
@@ -1660,9 +1661,11 @@ dependencies = [
  "blake3",
  "ciborium",
  "hex",
+ "libc",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
