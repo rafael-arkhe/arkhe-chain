@@ -2785,7 +2785,17 @@ class AutonomousStateManager:
         max_state_depth: int | None = None,
         max_self_reference_depth: int | None = None,
     ) -> WorkingMemorySnapshot:
-        """Restaura snapshot cross-instância com validação fail-closed e rollback determinístico."""
+        """Restaura snapshot cross-instância com validação fail-closed e rollback determinístico.
+
+        Contrato fail-closed de transição monotônica (`O(L)`):
+        - Rejeita `target_instance_id` já presente em `validated_env.lineage_instances`
+          (`FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE`).
+        - Quando `self._last_self_reference` está estabelecido, valida a transição monotônica
+          via `validate_monotonic_self_reference_transition` com `context="asm_restore_snapshot"`
+          e `target_instance_id=clean_target`, rejeitando regressão de `recursion_depth`
+          (`FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION`), reset de prefixo de linhagem
+          (`FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN`) e ciclos cross-instância.
+        """
         from arkhe_runtime.episodic_memory import (
             WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION,
             SelfReferenceContinuityError,
