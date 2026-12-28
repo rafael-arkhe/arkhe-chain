@@ -171,6 +171,21 @@ fn read_bounded_to_string(path: &Path, max_bytes: usize) -> TeeResult<String> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static SYNCED_PARENT_DIRS: std::cell::RefCell<Vec<(PathBuf, Vec<String>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn take_synced_parent_dirs() -> Vec<(PathBuf, Vec<String>)> {
+    SYNCED_PARENT_DIRS.with(|dirs| std::mem::take(&mut *dirs.borrow_mut()))
+}
+
+fn sync_parent_dir(_parent: &Path) -> TeeResult<()> {
+    Ok(())
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> TeeResult<()> {
     let file_name = path
         .file_name()
@@ -212,6 +227,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> TeeResult<()> {
             source: e,
         });
     }
+
+    sync_parent_dir(parent)?;
 
     Ok(())
 }
@@ -1009,5 +1026,47 @@ mod tests {
 
         let file_stamp_extra = r#"{"len":10,"modified_secs":1,"modified_nanos":2,"extra":true}"#;
         assert!(serde_json::from_str::<FileStamp>(file_stamp_extra).is_err());
+    }
+
+    #[test]
+    fn write_atomic_syncs_parent_directory_after_rename() {
+        let scratch = Scratch::new("parent-dir-sync");
+        let target = scratch.path().join("collateral-durability.json");
+        let payload = br#"{"durability":"committed-implies-recoverable"}"#;
+
+        let _ = take_synced_parent_dirs();
+        write_atomic(&target, payload).expect("write_atomic deve persistir o arquivo");
+        assert_eq!(std::fs::read(&target).unwrap(), payload);
+
+        #[cfg(unix)]
+        {
+            let synced = take_synced_parent_dirs();
+            let matching = synced
+                .iter()
+                .find(|(dir, _)| dir == scratch.path())
+                .expect("write_atomic deve sincronizar o diretório-pai após std::fs::rename");
+            assert!(
+                matching
+                    .1
+                    .iter()
+                    .any(|name| name == "collateral-durability.json"),
+                "sync_parent_dir deve executar após rename (entradas observadas: {:?})",
+                matching.1
+            );
+            assert!(
+                !matching.1.iter().any(|name| name.contains(".tmp.")),
+                "nenhum arquivo temporário pode restar no diretório-pai no momento do sync: {:?}",
+                matching.1
+            );
+
+            let missing = scratch.path().join("diretorio-inexistente");
+            assert!(
+                matches!(
+                    sync_parent_dir(&missing),
+                    Err(TeeError::CacheIo { path, .. }) if path == missing
+                ),
+                "sync_parent_dir deve falhar fechado com TeeError::CacheIo quando o diretório-pai não pode ser aberto"
+            );
+        }
     }
 }
