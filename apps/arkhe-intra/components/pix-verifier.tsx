@@ -7,6 +7,7 @@ import {
   api,
   buildPixVerificationExportFilename,
   classifyPixOutcome,
+  formatUiError,
   normalizeHexPublicKey,
   type PixOutcomeInput,
   validatePixReceiptFileSize,
@@ -96,7 +97,7 @@ export function PixVerifier({ enterprise = false }: { enterprise?: boolean }) {
       }
     } catch (cause) {
       setResult(null);
-      setError(cause instanceof Error ? cause.message : 'Não verificável.');
+      setError(formatUiError(cause, 'Falha ao verificar recibo Pix.'));
     } finally {
       setBusy(false);
     }
@@ -193,7 +194,11 @@ export function PixVerifier({ enterprise = false }: { enterprise?: boolean }) {
         >Limpar</button>
       </div>
       {busy ? <p role="status">Verificando…</p> : null}
-      {error ? <Notice error>Não verificável. {error}</Notice> : null}
+      {error ? (
+        <Notice error>
+          {error.startsWith('Não verificável.') ? error : `Não verificável. ${error}`}
+        </Notice>
+      ) : null}
       {result && outcome ? (
         <>
           <Notice error={outcome.isError}>{outcome.message}</Notice>

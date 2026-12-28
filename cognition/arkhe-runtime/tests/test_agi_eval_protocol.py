@@ -4632,3 +4632,68 @@ def test_patchwork_aaca_bundle_deserializer_rejects_coerced_primitives_f02() -> 
             _deserialize_aaca_bundle(tampered, item_id="A1")
         assert exc_info.value.reason == "invalid_aaca_evidence_bundle"
 
+
+def test_patchwork_audit_local_isfinite_guard_rejects_ieee754_overflow(tmp_path: Path) -> None:
+    """Consumidor F0.1 fail-closed: _load_strict_patchwork_json() e loaders Patchwork rejeitam overflow IEEE-754 (1e309/-1e309)."""
+    import json
+
+    from arkhe_runtime.patchwork_audit import (
+        _NON_FINITE_JSON_ERROR_REASON,
+        PatchworkAuditError,
+        _load_strict_patchwork_json,
+        build_default_execution_receipts,
+        load_aaca_bundles_file,
+        load_execution_receipts_file,
+        load_patchwork_evidence_manifest_file,
+    )
+
+    # Controle positivo: valores finitos permanecem aceitos.
+    assert _load_strict_patchwork_json(
+        '{"score": 0.91, "items": [1.0, {"ece": 0.02}]}',
+        error_reason="invalid_patchwork_manifest_payload",
+    ) == {"score": 0.91, "items": [1.0, {"ece": 0.02}]}
+
+    default_receipts = build_default_execution_receipts()
+    valid_receipt_json = json.dumps(default_receipts[0].to_dict(), sort_keys=True)
+
+    for idx, token in enumerate(("1e309", "-1e309")):
+        # 1. Rejeição direta em _load_strict_patchwork_json() (escalar, objeto e lista aninhada)
+        for raw_payload in (
+            token,
+            f'{{"score": {token}}}',
+            f'{{"receipts": [{{"metrics": [{token}]}}]}}',
+        ):
+            with pytest.raises(PatchworkAuditError) as exc_direct:
+                _load_strict_patchwork_json(
+                    raw_payload,
+                    error_reason="invalid_patchwork_manifest_payload",
+                )
+            assert exc_direct.value.reason == _NON_FINITE_JSON_ERROR_REASON
+
+        # 2. Consumidores reais de arquivo em patchwork_audit
+        receipts_path = tmp_path / f"overflow_receipts_{idx}.json"
+        receipts_path.write_text(
+            f'{{"receipts": [{valid_receipt_json}], "extra": {token}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_receipts:
+            load_execution_receipts_file(receipts_path)
+        assert exc_receipts.value.reason == _NON_FINITE_JSON_ERROR_REASON
+
+        manifest_path = tmp_path / f"overflow_manifest_{idx}.json"
+        manifest_path.write_text(
+            f'{{"schema_version": "arkhe.patchwork.evidence-manifest.v1", "extra": [{token}]}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_manifest:
+            load_patchwork_evidence_manifest_file(manifest_path)
+        assert exc_manifest.value.reason == _NON_FINITE_JSON_ERROR_REASON
+
+        aaca_path = tmp_path / f"overflow_aaca_{idx}.json"
+        aaca_path.write_text(
+            f'{{"aaca_bundles_by_item": {{}}, "extra": {{"nested": {token}}}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_aaca:
+            load_aaca_bundles_file(aaca_path)
+        assert exc_aaca.value.reason == _NON_FINITE_JSON_ERROR_REASON

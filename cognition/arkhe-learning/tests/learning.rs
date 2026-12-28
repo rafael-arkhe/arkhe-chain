@@ -720,3 +720,139 @@ fn meta_learning_ood_gates_enforce_expert_evidence_integrity_and_distribution_sh
         Err(MetaLearningGateError::DistributionShiftBlocked { .. })
     ));
 }
+
+/// Teste consumidor (`META-G1`/`META-G3`): documenta a invariante de complemento entre
+/// `max_causal_similarity_bps` e `distribution_distance.min_causal_distance_bps` em
+/// `evaluate_meta_learning_ood_gates` sobre múltiplos embeddings de treino (in-distribution e OOD).
+#[test]
+fn meta_learning_ood_gate_similarity_equals_complement_of_min_causal_distance() {
+    use arkhe_learning::{
+        evaluate_meta_learning_ood_gates, CausalTaskEmbedding, EvidenceItem,
+        MetaLearningGateConfig, OodAdaptationRequest, TrainingTaskDistribution,
+    };
+    use arkhe_world_model::{CausalEdge, CausalGraph};
+
+    let make_chain_graph = |w_ab: i32, w_bc: i32| CausalGraph {
+        nodes: vec!["A".into(), "B".into(), "C".into()],
+        edges: vec![
+            CausalEdge {
+                from: "A".into(),
+                to: "B".into(),
+                weight_bps: w_ab,
+            },
+            CausalEdge {
+                from: "B".into(),
+                to: "C".into(),
+                weight_bps: w_bc,
+            },
+        ],
+    };
+
+    let train_far = CausalTaskEmbedding::from_causal_graph(
+        "train-far",
+        &make_chain_graph(4_000, 4_000),
+        vec![5_000, 5_000],
+    )
+    .expect("embedding de treino distante válido");
+    let train_near = CausalTaskEmbedding::from_causal_graph(
+        "train-near",
+        &make_chain_graph(8_000, 6_000),
+        vec![7_000, 6_000],
+    )
+    .expect("embedding de treino próximo válido");
+
+    let dist = TrainingTaskDistribution::new(
+        "dist-complement-v1",
+        vec![train_far.clone(), train_near.clone()],
+    )
+    .expect("distribuição de treino válida");
+    let cfg = MetaLearningGateConfig::default();
+
+    // Caso 1 (in-distribution): distância mínima 1_000 bps -> similaridade máxima 9_000 bps.
+    let target_id = CausalTaskEmbedding::from_causal_graph(
+        "target-id",
+        &make_chain_graph(8_000, 8_000),
+        vec![7_000, 7_000],
+    )
+    .expect("embedding alvo in-distribution válido");
+
+    let expected_max_sim_id = dist
+        .causal_embeddings
+        .iter()
+        .map(|emb| emb.causal_similarity_bps(&target_id))
+        .max()
+        .expect("distribuição não vazia");
+
+    let id_req = OodAdaptationRequest {
+        training_distribution: dist.clone(),
+        target_embedding: target_id,
+        baseline_ood_score_bps: 7_000,
+        adapted_ood_score_bps: 7_500,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![],
+    };
+
+    let (id_outcome, _) = evaluate_meta_learning_ood_gates(&id_req, &cfg)
+        .expect("adaptação in-distribution deve ser admitida");
+    assert!(id_outcome.admitted);
+    assert!(!id_outcome.distribution_distance.is_ood);
+    assert_eq!(
+        id_outcome.distribution_distance.min_causal_distance_bps,
+        1_000
+    );
+    assert_eq!(id_outcome.max_causal_similarity_bps, expected_max_sim_id);
+    assert_eq!(
+        id_outcome.max_causal_similarity_bps,
+        10_000u16.saturating_sub(id_outcome.distribution_distance.min_causal_distance_bps)
+    );
+
+    // Caso 2 (OOD admitido com EvidenceItem íntegro): distância mínima 2_600 bps -> similaridade máxima 7_400 bps.
+    let target_ood = CausalTaskEmbedding::from_causal_graph(
+        "target-ood-admitted",
+        &make_chain_graph(6_800, 10_000),
+        vec![6_500, 8_000],
+    )
+    .expect("embedding alvo OOD válido");
+
+    let expected_max_sim_ood = dist
+        .causal_embeddings
+        .iter()
+        .map(|emb| emb.causal_similarity_bps(&target_ood))
+        .max()
+        .expect("distribuição não vazia");
+
+    let expert_ev = EvidenceItem::record_expert_causal_judgment(
+        "ev-complement-ood-1",
+        "expert:dr-causal",
+        "target-ood-admitted",
+        "Mecanismo A->B->C preserva direção causal sob deslocamento moderado de peso",
+        target_ood.causal_graph_digest,
+        vec![train_near.embedding_digest],
+    )
+    .expect("EvidenceItem íntegro");
+
+    let ood_req = OodAdaptationRequest {
+        training_distribution: dist,
+        target_embedding: target_ood,
+        baseline_ood_score_bps: 6_500,
+        adapted_ood_score_bps: 7_000,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![expert_ev],
+    };
+
+    let (ood_outcome, _) = evaluate_meta_learning_ood_gates(&ood_req, &cfg)
+        .expect("adaptação OOD dentro do limite com evidência de especialista deve ser admitida");
+    assert!(ood_outcome.admitted);
+    assert!(ood_outcome.distribution_distance.is_ood);
+    assert_eq!(
+        ood_outcome.distribution_distance.min_causal_distance_bps,
+        2_600
+    );
+    assert_eq!(ood_outcome.max_causal_similarity_bps, expected_max_sim_ood);
+    assert_eq!(
+        ood_outcome.max_causal_similarity_bps,
+        10_000u16.saturating_sub(ood_outcome.distribution_distance.min_causal_distance_bps)
+    );
+}
