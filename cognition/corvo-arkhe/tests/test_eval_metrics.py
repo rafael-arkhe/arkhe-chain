@@ -11,12 +11,15 @@ import json
 import os
 import sys
 
+import pytest
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "eval"))
 sys.path.insert(0, os.path.join(ROOT, "pipeline"))
 
 import lexicon  # noqa: E402
 import metrics  # noqa: E402
+import score_blind  # noqa: E402
 
 
 def _write_minimal_lexicon(out_dir, negacao: dict[str, int]) -> None:
@@ -146,3 +149,48 @@ def test_lexicon_zero_denominator_returns_none(tmp_path):
     persisted = json.loads((tmp_path / "persona" / "lexicon.json").read_text(encoding="utf-8"))
     assert persisted["reducoes"]["que"]["preferencia_reduzido_pct"] is None
     assert persisted["acentuacao"]["nao"]["mantem_acento_pct"] is None
+
+
+def test_score_blind_rejects_systematic_inversion_below_lower_bound():
+    """Acurácia abaixo do limite inferior (`acc < lo`) deve reportar inversão sistemática, não chute."""
+    # Para n=60: half ~= 0.1265, logo lo ~= 0.3735 (37.3%) e hi ~= 0.6265 (62.7%).
+    zero_acc = score_blind.classify_blind_accuracy(0, 60)
+    assert zero_acc["acc"] < zero_acc["lo"]
+    assert zero_acc["verdict"] == "inversao_sistematica"
+    assert zero_acc["indistinguishable"] is False
+    assert "inversao sistematica" in " ".join(zero_acc["lines"]).lower()
+
+    below_lo = score_blind.classify_blind_accuracy(22, 60)
+    assert below_lo["acc"] < below_lo["lo"]
+    assert below_lo["verdict"] == "inversao_sistematica"
+    assert below_lo["indistinguishable"] is False
+
+    within_lo = score_blind.classify_blind_accuracy(23, 60)
+    assert within_lo["lo"] <= within_lo["acc"] <= within_lo["hi"]
+    assert within_lo["verdict"] == "indistinguivel_do_chute"
+    assert within_lo["indistinguishable"] is True
+
+    midpoint = score_blind.classify_blind_accuracy(30, 60)
+    assert midpoint["verdict"] == "indistinguivel_do_chute"
+    assert midpoint["indistinguishable"] is True
+
+    within_hi = score_blind.classify_blind_accuracy(37, 60)
+    assert within_hi["lo"] <= within_hi["acc"] <= within_hi["hi"]
+    assert within_hi["verdict"] == "indistinguivel_do_chute"
+    assert within_hi["indistinguishable"] is True
+
+    above_hi = score_blind.classify_blind_accuracy(38, 60)
+    assert above_hi["acc"] > above_hi["hi"]
+    assert above_hi["verdict"] == "acima_do_chute"
+    assert above_hi["indistinguishable"] is False
+
+    clear_sep = score_blind.classify_blind_accuracy(46, 60)
+    assert clear_sep["verdict"] == "separacao_clara"
+    assert clear_sep["indistinguishable"] is False
+
+    with pytest.raises(ValueError):
+        score_blind.classify_blind_accuracy(0, 0)
+    with pytest.raises(ValueError):
+        score_blind.classify_blind_accuracy(-1, 60)
+    with pytest.raises(ValueError):
+        score_blind.classify_blind_accuracy(61, 60)
