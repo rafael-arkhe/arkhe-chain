@@ -49,13 +49,10 @@ try:
 except ImportError:  # pragma: no cover
     QISKIT_AVAILABLE = False
 
-_FEATURE_MAX = np.pi / 2.0  # mapeia embeddings para (-π/2, π/2)
-
 
 def _wrap_transform(emb: np.ndarray) -> np.ndarray:
-    """Leva coordenadas PCA para a faixa de fase dos feature maps."""
-    mx = np.max(np.abs(emb)) + 1e-9
-    return emb * (_FEATURE_MAX / mx)
+    """Mapeia coordenadas PCA ponto-a-ponto para (-π/2, π/2) sem depender do lote."""
+    return np.arctan(np.asarray(emb, dtype=float))
 
 
 class QuantumKernel:
@@ -70,7 +67,7 @@ class QuantumKernel:
     def __init__(self, n_qubits: int = 8, reps: int = 2, seed: int = 0):
         if not QISKIT_AVAILABLE:
             raise ImportError("qiskit necessário. `pip install 'arkhe-rf[quantum]'`")
-        np.random.seed(seed)
+        self._rng = np.random.default_rng(seed)
         self.n_qubits = int(n_qubits)
         self.reps = int(reps)
         # API funcional Qiskit 2.x (a classe ZZFeatureMap é deprecada).
@@ -124,7 +121,7 @@ class QuantumSVMPipeline:
         seed: int = 0,
         svc_c: float = 1.0,
     ):
-        np.random.seed(seed)
+        self._rng = np.random.default_rng(seed)
         self.kernel_obj = QuantumKernel(n_qubits=n_qubits, reps=reps, seed=seed)
         self.embed_dim = int(n_qubits)
         self.scaler = StandardScaler()
@@ -186,13 +183,13 @@ class VQClassifier:
     def __init__(self, n_qubits: int = 4, reps: int = 1, seed: int = 0):
         if not QISKIT_AVAILABLE:
             raise ImportError("qiskit necessário. `pip install 'arkhe-rf[quantum]'`")
-        np.random.seed(seed)
+        self._rng = np.random.default_rng(seed)
         self.n_qubits = int(n_qubits)
         self.feature_map = zz_feature_map(feature_dimension=self.n_qubits, reps=1)
         self._data_params = list(self.feature_map.parameters)
         self.ansatz = real_amplitudes(self.n_qubits, reps=int(reps))
         self._theta_params = list(self.ansatz.parameters)
-        self.theta_ = np.random.uniform(-np.pi, np.pi, len(self._theta_params))
+        self.theta_ = self._rng.uniform(-np.pi, np.pi, len(self._theta_params))
         self.fitted_ = False
 
     def _state(self, x: np.ndarray, theta: np.ndarray) -> Statevector:
