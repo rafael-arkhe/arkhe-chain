@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections import deque
 from dataclasses import asdict, dataclass, field
@@ -137,6 +138,23 @@ CANONICAL_JOINT_IDS: tuple[str, ...] = (
 DOF_COUNT = len(CANONICAL_JOINT_IDS)
 
 
+def _validate_positive_finite_float(name: str, value: float) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} deve ser um número finito > 0.0, recebido {value!r}")
+    if value <= 0.0:
+        raise ValueError(f"{name} deve ser > 0.0, recebido {value!r}")
+
+
+def _validate_finite_float(name: str, value: float) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} deve ser um número finito, recebido {value!r}")
+
+
+def _validate_non_negative_int(name: str, value: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} deve ser um inteiro >= 0, recebido {value!r}")
+
+
 @dataclass(frozen=True)
 class PerturbationConfig:
     """Perturbações Sim-to-Real de massa, atrito, latência e falhas injetadas."""
@@ -148,6 +166,18 @@ class PerturbationConfig:
     hardware_estop_at_tick: int | None = None
     over_torque_command_nm: float | None = None
     over_torque_start_tick: int = 0
+
+    def __post_init__(self) -> None:
+        _validate_positive_finite_float("mass_scale", self.mass_scale)
+        _validate_positive_finite_float("friction_scale", self.friction_scale)
+        _validate_non_negative_int("latency_ms", self.latency_ms)
+        if self.heartbeat_dropout_at_tick is not None:
+            _validate_non_negative_int("heartbeat_dropout_at_tick", self.heartbeat_dropout_at_tick)
+        if self.hardware_estop_at_tick is not None:
+            _validate_non_negative_int("hardware_estop_at_tick", self.hardware_estop_at_tick)
+        if self.over_torque_command_nm is not None:
+            _validate_finite_float("over_torque_command_nm", self.over_torque_command_nm)
+        _validate_non_negative_int("over_torque_start_tick", self.over_torque_start_tick)
 
 
 @dataclass
@@ -234,13 +264,6 @@ class MujocoHilRunner:
             qpos_adr = int(model.jnt_qposadr[joint_id])
             dof_adr = int(model.jnt_dofadr[joint_id])
             joint_addresses.append((qpos_adr, dof_adr))
-
-        if perturbation.mass_scale <= 0.0:
-            raise ValueError("mass_scale deve ser > 0.0")
-        if perturbation.friction_scale <= 0.0:
-            raise ValueError("friction_scale deve ser > 0.0")
-        if perturbation.latency_ms < 0:
-            raise ValueError("latency_ms deve ser >= 0")
 
         # Perturbação de massa em todos os corpos dinâmicos (exclui worldbody=0).
         if perturbation.mass_scale != 1.0:
