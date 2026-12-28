@@ -57,6 +57,11 @@
         "Manter a fronteira fail-closed na integração (não desabilitar ActionGate, SafetyPlane, filtros ACL/RLS ou privateRagEnabled=false sem evidência de red-team e aprovação).",
         "Configurar retenção de logs operacionais, gestão de consentimento LGPD/GDPR, supervisão humana efetiva e resposta local a incidentes reportados pelo provedor."
       ],
+      "downstream_handoff_boundary": "O repositório rafael-arkhe/arkhe-chain entrega evidência técnica verificável e documentação de integração no papel de provider técnico GPAI (TECHNICAL_EVIDENCE_ONLY); não certifica conformidade jurídica nem assume o papel de deployer ou controlador em casos de uso regulados de alto risco.",
+      "reference_docs": [
+        "docs/AI-SECURITY-CONTROLS.md",
+        "docs/REGULATORY-ALIGNMENT-2026-10-24.md"
+      ],
       "boundary_references": [
         "docs/AI-SECURITY-CONTROLS.md",
         "docs/REGULATORY-ALIGNMENT-2026-10-24.md",
@@ -260,6 +265,11 @@
         "Adulteração ou remoção de logs de auditoria/evidências V1/H5 (PB-IR-06) ou comprometimento de integridade/assinatura de artefatos de modelo em produção.",
         "Interrupção grave e irreversível de infraestrutura crítica ou dano à saúde, segurança ou propriedade causado por falha de controle do modelo GPAI."
       ],
+      "authority_targets": [
+        "AI Office (Comissão Europeia — EU AI Act Art. 55(1)(c))",
+        "Autoridade Nacional Competente do Estado-Membro da UE",
+        "ANPD e Controlador (quando houver incidente envolvendo dados pessoais sob LGPD)"
+      ],
       "notification_sla_hours": 24,
       "authority_channel": "Portal oficial do EU AI Office e autoridade nacional competente de vigilância de mercado designada pelo Jurídico/DPO (notificação inicial sem demora injustificada em <= 24h após confirmação SEV-1, seguida de relatório técnico complementar conforme Art. 55(1)(c) e Art. 73).",
       "downstream_notification_procedure": "Após triagem e contenção fail-closed (<= 5m em SEV-1), o Incident Commander aciona Jurídico/DPO e publica comunicado técnico sanitizado (sem segredos/PII) em <= 24h aos implantadores downstream via Security Advisory e canal contratual, informando escopo afetado, digests revogados, medidas de mitigação imediata e trilha de verificação forense.",
@@ -269,10 +279,21 @@
         "SRE / Platform On-Call (oncall-sre): executa isolamento de rede, revogação de digests/credenciais e reconstrução imutável.",
         "Jurídico / DPO: valida enquadramento regulatório Art. 55(1)(c)/LGPD e submete notificação formal ao EU AI Office e autoridades competentes."
       ],
+      "runbook_path": "ops/runbooks/ir-playbooks.md",
+      "runbook_section": "PB-IR-08: Notificação Regulatória de Incidentes Graves (G-06)",
       "last_verified_drill_ref": "ops/runbooks/ir-playbooks.md#pb-ir-08-notificação-regulatória-de-incidentes-graves-g-06",
+      "drill_test_paths": [
+        "ops/multicloud/tests/test_ir_tabletop_chaos.py",
+        "scripts/security_recovery_drill.py"
+      ],
       "executable_drill_refs": [
         "scripts/security_recovery_drill.py",
         "ops/multicloud/tests/test_ir_tabletop_chaos.py"
+      ],
+      "evidence_preservation_requirements": [
+        "Pacote forense com cadeia de custódia SHA-256 validado via ops/multicloud/scripts/ir_quarantine_forensics.py --verify-bundle.",
+        "Linha do tempo verificável de MTTD, contenção automática fail-closed e MTTR completo sem exposição de PII ou segredos literais.",
+        "Preservação de trilha imutável V1/H5, recibos AFiR/WormGraph e registro de medidas corretivas na revisão blameless em até 48h úteis."
       ]
     },
     "artifacts": [
