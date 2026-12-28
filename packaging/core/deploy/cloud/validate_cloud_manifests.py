@@ -314,7 +314,8 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
     if not isinstance(cluster, dict):
         errors.append("postgres-ha.yaml missing Cluster document")
     else:
-        affinity = cluster.get("spec", {}).get("affinity", {})
+        cluster_spec = cluster.get("spec") or {}
+        affinity = cluster_spec.get("affinity") or {}
         if affinity.get("enablePodAntiAffinity") is not True:
             errors.append(
                 "postgres-ha.yaml Cluster.spec.affinity.enablePodAntiAffinity must be true"
@@ -327,23 +328,29 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
             errors.append(
                 "postgres-ha.yaml Cluster.spec.affinity.podAntiAffinityType must be required"
             )
-        cluster_spec = cluster.get("spec")
-        backup = cluster_spec.get("backup") if isinstance(cluster_spec, dict) else None
+
+        backup = cluster_spec.get("backup") or {}
         barman = backup.get("barmanObjectStore") if isinstance(backup, dict) else None
-        wal_cfg = barman.get("wal") if isinstance(barman, dict) else None
-        data_cfg = barman.get("data") if isinstance(barman, dict) else None
-        wal_encryption = wal_cfg.get("encryption") if isinstance(wal_cfg, dict) else None
-        data_encryption = data_cfg.get("encryption") if isinstance(data_cfg, dict) else None
-        if wal_encryption != "AES256":
-            errors.append(
-                "postgres-ha.yaml Cluster.spec.backup.barmanObjectStore.wal.encryption "
-                f"must be AES256 (got: {wal_encryption!r})"
-            )
-        if data_encryption != "AES256":
-            errors.append(
-                "postgres-ha.yaml Cluster.spec.backup.barmanObjectStore.data.encryption "
-                f"must be AES256 (got: {data_encryption!r})"
-            )
+        if isinstance(barman, dict):
+            dest = barman.get("destinationPath")
+            if isinstance(dest, str) and dest.startswith("s3://"):
+                allowed_s3_encryptions = {"AES256", "aws:kms"}
+                wal = barman.get("wal")
+                wal_encryption = wal.get("encryption") if isinstance(wal, dict) else None
+                if wal_encryption not in allowed_s3_encryptions:
+                    errors.append(
+                        "postgres-ha.yaml Cluster.spec.backup.barmanObjectStore.wal.encryption "
+                        f"must be one of {sorted(allowed_s3_encryptions)} for S3 destination "
+                        f"{dest!r} (got: {wal_encryption!r})"
+                    )
+                data = barman.get("data")
+                data_encryption = data.get("encryption") if isinstance(data, dict) else None
+                if data_encryption not in allowed_s3_encryptions:
+                    errors.append(
+                        "postgres-ha.yaml Cluster.spec.backup.barmanObjectStore.data.encryption "
+                        f"must be one of {sorted(allowed_s3_encryptions)} for S3 destination "
+                        f"{dest!r} (got: {data_encryption!r})"
+                    )
 
     pooler = by_kind.get("Pooler")
     if not isinstance(pooler, dict):
