@@ -1866,7 +1866,7 @@ def parse_growth_certificate_dict(data: Mapping[str, Any]) -> GrowthCertificate:
 
 
 def parse_growth_certificate_json(raw_json: str) -> GrowthCertificate:
-    """Desserializa `GrowthCertificate` de JSON estrito (sem `NaN`/`±Inf` e sem campos extras)."""
+    """Desserializa `GrowthCertificate` de JSON estrito F0.1 (sem `NaN`/`±Inf`, overflow IEEE-754, chaves duplicadas, colisões Unicode NFC, surrogates UTF-16 ou campos extras)."""
     if not isinstance(raw_json, str) or not raw_json.strip():
         raise GrowthCertificateValidationError(
             "Entrada JSON de GrowthCertificate deve ser string não vazia.",
@@ -2421,7 +2421,7 @@ def parse_transformation_contract_dict(data: Mapping[str, Any]) -> Transformatio
 
 
 def parse_transformation_contract_json(raw_json: str) -> TransformationContract:
-    """Desserializa `TransformationContract` de JSON estrito (sem `NaN`/`±Inf` e sem campos extras)."""
+    """Desserializa `TransformationContract` de JSON estrito F0.1 (sem `NaN`/`±Inf`, overflow IEEE-754, chaves duplicadas, colisões Unicode NFC, surrogates UTF-16 ou campos extras)."""
     if not isinstance(raw_json, str) or not raw_json.strip():
         raise TransformationContractValidationError(
             "Entrada JSON de TransformationContract deve ser string não vazia.",

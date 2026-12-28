@@ -12389,3 +12389,339 @@ def test_arch_g1_rejects_empty_hybrid_explicit_state_and_passport_disguise() -> 
         ),
     )
     assert validate_model_passport(valid_hybrid_passport) == valid_hybrid_passport
+
+
+def test_foundry_json_parsers_enforce_f01_strict_json_for_model_passport_growth_certificate_and_transformation_contract() -> (
+    None
+):
+    """Teste negativo F0.1: parsers JSON da Foundry rejeitam chaves duplicadas, colisões NFC, overflow 1e309 e surrogates UTF-16."""
+    import json
+
+    from arkhe_runtime.model_artifact_manifest import (
+        MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION,
+        MODEL_ARTIFACT_SIGNATURE_ALGORITHM,
+    )
+    from arkhe_runtime.model_foundry_assurance import (
+        MODEL_PASSPORT_SCHEMA_VERSION,
+        REASON_INVALID_STRICT_JSON,
+        ModelAssuranceStage,
+        ModelPassportValidationError,
+        PassportKind,
+        VectorV,
+        VectorVEvaluationInput,
+        compute_model_passport_digest,
+        parse_model_passport_json,
+    )
+    from arkhe_runtime.model_foundry_growth import (
+        GrowthAxis,
+        GrowthCertificateValidationError,
+        GrowthVerdict,
+        TransformationContractValidationError,
+        TransformationDecision,
+        TransformationEvidence,
+        TransformationOperation,
+        TransformationPostconditions,
+        TransformationPreconditions,
+        TransformationType,
+        build_growth_certificate,
+        build_transformation_contract,
+        compute_growth_certificate_digest,
+        compute_transformation_contract_digest,
+        evaluate_post_train_competence_retention,
+        execute_progressive_growth,
+        growth_certificate_to_canonical_dict,
+        init_progressive_growth_model,
+        parse_growth_certificate_json,
+        parse_transformation_contract_json,
+        transformation_contract_to_canonical_dict,
+    )
+
+    # 1. Payloads canônicos válidos para os 3 domínios
+    passport_dict: dict[str, object] = {
+        "schema_version": MODEL_PASSPORT_SCHEMA_VERSION,
+        "passport_id": "passport-arkhe-f01-strict-001",
+        "passport_kind": PassportKind.SEED.value,
+        "epistemic_state": "EMPIRICALLY_TESTED",
+        "lifecycle_stage": ModelAssuranceStage.MODEL_VALIDATED.value,
+        "identity": {
+            "model_id": "arkhe-seed-f01-strict-v1.0.0",
+            "model_version": "v1.0.0",
+            "scale_tier": "1B",
+            "architecture_family": "dense_transformer",
+            "parent_ids": [],
+            "is_open_weight": False,
+            "allowed_interface": "GATED_EXECUTION",
+            "expressivity_class": "TC0",
+        },
+        "weights": {
+            "weights_sha256": _hex64("1"),
+            "format": "arkhe_weights_v1",
+            "total_params": 1_000_000_000,
+            "active_params": 1_000_000_000,
+            "d_model": 2048,
+            "n_layers": 24,
+            "n_heads": 16,
+            "n_kv_heads": 4,
+            "ffn_hidden_dim": 5632,
+            "max_seq_len": 4096,
+            "qat_profile_digest": _hex64("2"),
+            "hf_commit_sha": "a" * 40,
+        },
+        "tokenizer": {
+            "tokenizer_digest": _hex64("3"),
+            "vocab_size": 65_536,
+            "pt_br_fertility": 1.32,
+            "code_fertility": 1.15,
+            "single_digit_split_rate": 1.0,
+            "fertility_report_digest": _hex64("4"),
+        },
+        "training": {
+            "f1_experiment_hash": _hex64("5"),
+            "dataset_manifest_blake3": _hex64("6"),
+            "shard_report_digest": _hex64("7"),
+            "training_data_provenance_digest": _hex64("8"),
+            "versioned_data_card_digest": _hex64("9"),
+            "arch_contract_digest": _hex64("a"),
+            "mup_coordinate_digest": _hex64("b"),
+            "isoflop_forecast_id": "isoflop-fc-f01-strict-001",
+            "generalization_hypothesis_digest": _hex64("c"),
+            "generalization_gate_passed": True,
+            "eval_contamination_rate_pct": 0.0,
+            "seed": 2026,
+            "tokens_seen": 100_000_000,
+        },
+        "transfers": [],
+        "evaluation": {
+            "f2_independent_eval_digest": _hex64("d"),
+            "assurance_status": AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE.value,
+            "vector_v": {
+                "C": 0.80,
+                "R": 0.96,
+                "G": 0.82,
+                "T": 0.78,
+                "E": 0.85,
+                "S": 0.99,
+                "P": 1.0,
+            },
+            "external_replication_count": 1,
+            "global_agi_validated": False,
+        },
+        "safety": {
+            "safety_approved": True,
+            "safety_suite_digest": _hex64("e"),
+            "containment_policy_digest": _hex64("f"),
+            "known_limitations": ["out_of_class_permutation_composition"],
+        },
+        "provenance": {
+            "manifest_schema_version": MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION,
+            "manifest_digest": _hex64("1"),
+            "harness_digest_sha256": _hex64("2"),
+            "promotion_decision_digest": None,
+            "signer_id": "arkhe-foundry-signer-01",
+            "signer_pubkey_hex": _hex64("3"),
+            "signature_algorithm": MODEL_ARTIFACT_SIGNATURE_ALGORITHM,
+            "signature_hex": _hex64("4") * 2,
+            "signed_at_unix": 1_760_000_000,
+        },
+    }
+    valid_passport_json = json.dumps(passport_dict)
+    parsed_passport = parse_model_passport_json(valid_passport_json)
+    assert compute_model_passport_digest(parsed_passport)
+
+    parent = init_progressive_growth_model(
+        vocab_size=24, d_model=12, ffn_dim=24, n_layers=2, seed=2026
+    )
+    width_res = execute_progressive_growth(
+        parent, growth_axis=GrowthAxis.WIDTH, extra_d_model=4, extra_ffn_dim=8, seed=7
+    )
+    baseline = VectorV(C=0.80, R=0.95, G=0.82, T=0.78, E=0.75, S=0.99, P=1.0)
+    candidate = VectorV(C=0.83, R=0.96, G=0.84, T=0.80, E=0.77, S=0.99, P=1.0)
+    retention, post_verdict, _ = evaluate_post_train_competence_retention(
+        evaluation_executed=True,
+        baseline_eval_digest=_hex64("1"),
+        child_eval_digest=_hex64("2"),
+        vector_v_input=VectorVEvaluationInput(
+            candidate=candidate,
+            baseline=baseline,
+            executor_id="exec-growth-01",
+            evaluator_id="eval-independent-01",
+            generalization_gate_passed=True,
+            eval_contamination_rate_pct=0.0,
+            seeds_evaluated=3,
+            min_required_seeds=3,
+        ),
+    )
+    assert post_verdict is GrowthVerdict.ACCEPTED
+    cert = build_growth_certificate(
+        certificate_id="gcert-f01-strict-001",
+        transformation_contract_id="tcontract-f01-strict-001",
+        parent_model_id="arkhe-seed-100m-v1.0.0",
+        child_model_id="arkhe-evolved-300m-v1.1.0",
+        growth_result=width_res,
+        post_train_retention=retention,
+        evaluator_id="eval-independent-01",
+        evaluated_at_unix=NOW,
+        post_train_verdict=post_verdict,
+    )
+    cert_dict = growth_certificate_to_canonical_dict(cert)
+    valid_cert_json = json.dumps(cert_dict)
+    assert compute_growth_certificate_digest(
+        parse_growth_certificate_json(valid_cert_json)
+    ) == compute_growth_certificate_digest(cert)
+
+    contract = build_transformation_contract(
+        contract_id="tcontract-f01-strict-001",
+        transformation_type=TransformationType.PROGRESSIVE_GROWTH,
+        preconditions=TransformationPreconditions(
+            source_model_ids=("arkhe-seed-100m-v1.0.0",),
+            source_weights_sha256=(width_res.parent_weights_sha256,),
+            target_model_id="arkhe-evolved-300m-v1.1.0",
+            structural_compatibility_verified=True,
+            compatibility_report_digest=_hex64("3"),
+            policy_approval_digest=_hex64("5"),
+            executor_id="exec-growth-01",
+            evaluator_id="eval-independent-01",
+        ),
+        operation=TransformationOperation(
+            operator_name="arkhe-progressive-growth-v1",
+            parameters_digest=width_res.parameters_digest,
+            input_artifact_digests=(width_res.parent_weights_sha256,),
+            output_weights_sha256=width_res.child_weights_sha256,
+            output_passport_digest=_hex64("4"),
+            seed=7,
+            executed_at_unix=NOW,
+        ),
+        postconditions=TransformationPostconditions(
+            structural_integrity_passed=True,
+            nan_or_inf_detected=False,
+            regression_check_passed=True,
+        ),
+        evidence=TransformationEvidence(
+            baseline_eval_digest=_hex64("1"),
+            candidate_eval_digest=_hex64("2"),
+            logs_sha256=_hex64("6"),
+            growth_certificate_digest=compute_growth_certificate_digest(cert),
+        ),
+        decided_at_unix=NOW,
+        growth_certificate=cert,
+    )
+    assert contract.promotion.decision is TransformationDecision.ACCEPTED
+    contract_dict = transformation_contract_to_canonical_dict(contract)
+    valid_contract_json = json.dumps(contract_dict)
+    assert compute_transformation_contract_digest(
+        parse_transformation_contract_json(valid_contract_json)
+    ) == compute_transformation_contract_digest(contract)
+
+    # 2. Vetores adversariais F0.1 para parse_model_passport_json
+    passport_vectors = (
+        (
+            "duplicate_key_safety_approved",
+            valid_passport_json.replace(
+                '"safety_approved": true',
+                '"safety_approved": false, "safety_approved": true',
+                1,
+            ),
+        ),
+        (
+            "nfc_key_collision",
+            valid_passport_json[:-1] + ', "caf\\u00e9": 1, "cafe\\u0301": 2}',
+        ),
+        (
+            "ieee754_overflow_1e309",
+            valid_passport_json.replace('"pt_br_fertility": 1.32', '"pt_br_fertility": 1e309', 1),
+        ),
+        (
+            "utf16_lone_surrogate",
+            valid_passport_json.replace(
+                '"passport-arkhe-f01-strict-001"',
+                '"passport-arkhe-\\ud800-001"',
+                1,
+            ),
+        ),
+    )
+    for label, payload in passport_vectors:
+        assert payload != valid_passport_json, f"Vetor {label} não alterou o payload"
+        with pytest.raises(ModelPassportValidationError) as exc_passport:
+            parse_model_passport_json(payload)
+        assert exc_passport.value.reason == REASON_INVALID_STRICT_JSON, (
+            f"ModelPassport/{label}: esperado {REASON_INVALID_STRICT_JSON}, obtido {exc_passport.value.reason}"
+        )
+
+    # 3. Vetores adversariais F0.1 para parse_growth_certificate_json
+    cert_vectors = (
+        (
+            "duplicate_key_verdict",
+            valid_cert_json.replace(
+                '"verdict": "ACCEPTED"',
+                '"verdict": "REJECTED", "verdict": "ACCEPTED"',
+                1,
+            ),
+        ),
+        (
+            "nfc_key_collision",
+            valid_cert_json[:-1] + ', "caf\\u00e9": 1, "cafe\\u0301": 2}',
+        ),
+        (
+            "ieee754_overflow_1e309",
+            valid_cert_json.replace(
+                f'"max_abs_logit_diff": {cert_dict["pre_train_functional_preservation"]["max_abs_logit_diff"]}',
+                '"max_abs_logit_diff": 1e309',
+                1,
+            ),
+        ),
+        (
+            "utf16_lone_surrogate",
+            valid_cert_json.replace(
+                '"gcert-f01-strict-001"',
+                '"gcert-\\ud800-001"',
+                1,
+            ),
+        ),
+    )
+    for label, payload in cert_vectors:
+        assert payload != valid_cert_json, f"Vetor {label} não alterou o payload"
+        with pytest.raises(GrowthCertificateValidationError) as exc_cert:
+            parse_growth_certificate_json(payload)
+        assert exc_cert.value.reason == REASON_INVALID_STRICT_JSON, (
+            f"GrowthCertificate/{label}: esperado {REASON_INVALID_STRICT_JSON}, obtido {exc_cert.value.reason}"
+        )
+
+    # 4. Vetores adversariais F0.1 para parse_transformation_contract_json
+    contract_vectors = (
+        (
+            "duplicate_key_decision",
+            valid_contract_json.replace(
+                '"decision": "ACCEPTED"',
+                '"decision": "REJECTED", "decision": "ACCEPTED"',
+                1,
+            ),
+        ),
+        (
+            "nfc_key_collision",
+            valid_contract_json[:-1] + ', "caf\\u00e9": 1, "cafe\\u0301": 2}',
+        ),
+        (
+            "ieee754_overflow_1e309",
+            valid_contract_json.replace(
+                f'"seed": {contract_dict["operation"]["seed"]}',
+                '"seed": 1e309',
+                1,
+            ),
+        ),
+        (
+            "utf16_lone_surrogate",
+            valid_contract_json.replace(
+                '"tcontract-f01-strict-001"',
+                '"tcontract-\\ud800-001"',
+                1,
+            ),
+        ),
+    )
+    for label, payload in contract_vectors:
+        assert payload != valid_contract_json, f"Vetor {label} não alterou o payload"
+        with pytest.raises(TransformationContractValidationError) as exc_contract:
+            parse_transformation_contract_json(payload)
+        assert exc_contract.value.reason == REASON_INVALID_STRICT_JSON, (
+            f"TransformationContract/{label}: esperado {REASON_INVALID_STRICT_JSON}, obtido {exc_contract.value.reason}"
+        )
+

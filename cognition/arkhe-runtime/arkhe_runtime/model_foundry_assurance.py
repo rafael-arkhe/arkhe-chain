@@ -926,7 +926,7 @@ def parse_model_passport_dict(data: Mapping[str, Any]) -> ModelPassport:
 
 
 def parse_model_passport_json(raw_json: str) -> ModelPassport:
-    """Desserializa `ModelPassport` de JSON estrito (sem `NaN`/`±Inf` e sem campos extras)."""
+    """Desserializa `ModelPassport` de JSON estrito F0.1 (sem `NaN`/`±Inf`, overflow IEEE-754, chaves duplicadas, colisões Unicode NFC, surrogates UTF-16 ou campos extras)."""
     if not isinstance(raw_json, str) or not raw_json.strip():
         raise ModelPassportValidationError(
             "Entrada JSON do ModelPassport deve ser string não vazia.",
