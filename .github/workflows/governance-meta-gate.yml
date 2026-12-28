@@ -76,6 +76,8 @@ jobs:
         run: python3 scripts/check_l2_manifest_audit.py
       - name: Verify release gate manifest and docs/STATUS.md drift
         run: python3 scripts/check_release_gates.py --check
+      - name: Verify unified release manifest checksums (SHA-256)
+        run: python3 scripts/unified_release_packaging.py --check
       - name: Verify NIST AI RMF 1.0 & AI 600-1 governance matrix
         run: python3 scripts/check_nist_ai_rmf_matrix.py
       - name: Verify canonical architecture registry and isolated zkVM guest manifest

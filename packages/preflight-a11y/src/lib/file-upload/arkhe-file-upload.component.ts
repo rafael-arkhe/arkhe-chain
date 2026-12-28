@@ -75,10 +75,10 @@ export function matchesArkheFileAccept(
         (dragover)="onDragOver($event)"
         (dragleave)="onDragLeave($event)"
         (drop)="onDrop($event)"
-        class="arkhe-file-upload-dropzone rounded-2xl backdrop-blur-md px-5 py-3 flex flex-col sm:flex-row items-center justify-between gap-4 transition-colors"
+        class="arkhe-file-upload-dropzone rounded-2xl px-5 py-3 flex flex-col sm:flex-row items-center justify-between gap-4 transition-colors"
         [class.arkhe-file-upload-dragging]="isDragging()"
         [class.bg-cyan-950/30]="isDragging()"
-        [class.bg-slate-900/60]="!isDragging()">
+        [class.bg-slate-900/95]="!isDragging()">
         <div class="flex items-center gap-3.5 min-w-0">
           <div class="w-9 h-9 rounded-lg bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shrink-0">
             <ng-content select="[arkheDropzoneIcon]" />
@@ -88,7 +88,7 @@ export function matchesArkheFileAccept(
               {{ isDragging() ? draggingHint() : dropHint() }}
             </p>
             @if (formatHint()) {
-              <span class="text-[11px] font-mono text-slate-300 bg-slate-950/80 border border-slate-700/70 px-2 py-0.5 rounded-lg w-fit shrink-0">
+              <span class="text-[13px] font-mono text-slate-300 bg-slate-950/80 border border-slate-700/70 px-2 py-0.5 rounded-lg w-fit shrink-0">
                 {{ formatHint() }}
               </span>
             }

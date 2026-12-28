@@ -58,6 +58,11 @@ Guardrail "Se eu deletar isto, qual teste falha?":
 - Se `scripts/release_governance_contract.py` mantiver chamadas `json.loads(...)`/`json.load(...)`
   nuas (incluindo os 6 loaders de schema),
   `test_release_governance_contract_ast_forbids_bare_json_loads` falha imediatamente.
+- Se o workflow de CI de PR (`.github/workflows/governance-meta-gate.yml`) deixar de executar
+  `python3 scripts/unified_release_packaging.py --check` em modo fail-closed ou passar a filtrar
+  `pull_request` omitindo/ignorando qualquer artefato rastreado em `config/release-manifest.json`,
+  `test_pr_ci_workflow_runs_unified_release_manifest_check_for_all_tracked_artifacts` falha
+  imediatamente.
 """
 
 from __future__ import annotations
@@ -104,6 +109,7 @@ from release_governance_contract import (  # noqa: E402
 
 RELEASE_GOVERNANCE_CONTRACT_REL = "scripts/release_governance_contract.py"
 GUARDRAIL_PREFLIGHT_SCRIPT_REL = "tools/scripts/guardrail_preflight.py"
+GOVERNANCE_META_GATE_WORKFLOW_REL = ".github/workflows/governance-meta-gate.yml"
 PRECOMMIT_HOOK_ID = "unified-release-manifest-check"
 
 
@@ -141,6 +147,198 @@ def _load_precommit_hook_fields(hook_id: str) -> dict[str, str] | None:
             value = value[1:-1]
         hook_fields[key.strip()] = value
     return hook_fields
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Converte um glob estilo GitHub Actions (`paths`/`paths-ignore`) em regex ancorada."""
+    cleaned = pattern.strip().strip("'\"")
+    parts: list[str] = ["^"]
+    idx = 0
+    length = len(cleaned)
+    while idx < length:
+        if cleaned[idx : idx + 3] == "**/":
+            parts.append("(?:.*/)?")
+            idx += 3
+        elif cleaned[idx : idx + 2] == "**":
+            parts.append(".*")
+            idx += 2
+        elif cleaned[idx] == "*":
+            parts.append("[^/]*")
+            idx += 1
+        elif cleaned[idx] == "?":
+            parts.append("[^/]")
+            idx += 1
+        else:
+            parts.append(re.escape(cleaned[idx]))
+            idx += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def _extract_pull_request_path_filters(
+    workflow_text: str,
+) -> tuple[bool, list[str], list[str]]:
+    """Extrai `(has_pull_request, paths, paths_ignore)` do bloco `on:` sem depender de PyYAML."""
+    lines = workflow_text.splitlines()
+    in_on = False
+    on_indent = 0
+    has_pr = False
+    in_pr = False
+    pr_indent = 0
+    active_list_key: str | None = None
+    active_list_indent = 0
+    paths_filter: list[str] = []
+    paths_ignore: list[str] = []
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if not in_on:
+            if re.match(r"^on\s*:", stripped):
+                in_on = True
+                on_indent = indent
+            continue
+
+        if indent <= on_indent:
+            break
+
+        if in_pr and indent <= pr_indent:
+            in_pr = False
+            active_list_key = None
+
+        if not in_pr:
+            if re.match(r"^pull_request\s*:", stripped):
+                has_pr = True
+                in_pr = True
+                pr_indent = indent
+            continue
+
+        if active_list_key is not None and indent <= active_list_indent:
+            if not stripped.startswith("-"):
+                active_list_key = None
+
+        if re.match(r"^paths\s*:", stripped):
+            _, _, tail = stripped.partition(":")
+            tail = tail.strip()
+            if tail.startswith("[") and tail.endswith("]"):
+                for item in tail[1:-1].split(","):
+                    val = item.strip().strip("'\"")
+                    if val:
+                        paths_filter.append(val)
+                active_list_key = None
+            else:
+                active_list_key = "paths"
+                active_list_indent = indent
+            continue
+
+        if re.match(r"^paths-ignore\s*:", stripped):
+            _, _, tail = stripped.partition(":")
+            tail = tail.strip()
+            if tail.startswith("[") and tail.endswith("]"):
+                for item in tail[1:-1].split(","):
+                    val = item.strip().strip("'\"")
+                    if val:
+                        paths_ignore.append(val)
+                active_list_key = None
+            else:
+                active_list_key = "paths-ignore"
+                active_list_indent = indent
+            continue
+
+        if active_list_key is not None and stripped.startswith("- "):
+            val = stripped[2:].split(" #", 1)[0].strip().strip("'\"")
+            if val:
+                if active_list_key == "paths":
+                    paths_filter.append(val)
+                else:
+                    paths_ignore.append(val)
+
+    return has_pr, paths_filter, paths_ignore
+
+
+def _validate_pr_workflow_release_manifest_check(
+    workflow_text: str,
+    tracked_paths: set[str],
+) -> list[str]:
+    """Valida que um workflow de PR executa `unified_release_packaging.py --check` fail-closed para todo caminho rastreado."""
+    errors: list[str] = []
+    has_pr, paths_filter, paths_ignore = _extract_pull_request_path_filters(workflow_text)
+    if not has_pr:
+        errors.append("Workflow de CI deve declarar gatilho `pull_request:` em `on:`.")
+        return errors
+
+    if paths_filter:
+        include_res = [_glob_to_regex(pat) for pat in paths_filter]
+        uncovered = sorted(
+            path for path in tracked_paths if not any(rx.match(path) for rx in include_res)
+        )
+        if uncovered:
+            errors.append(
+                "Filtro `pull_request.paths` omite artefatos rastreados no manifesto de release: "
+                f"{uncovered}"
+            )
+
+    if paths_ignore:
+        ignore_res = [_glob_to_regex(pat) for pat in paths_ignore]
+        ignored = sorted(path for path in tracked_paths if any(rx.match(path) for rx in ignore_res))
+        if ignored:
+            errors.append(
+                "Filtro `pull_request.paths-ignore` exclui artefatos rastreados no manifesto de "
+                f"release: {ignored}"
+            )
+
+    expected_cmd = f"python3 {UNIFIED_RELEASE_PACKAGING_SCRIPT_REL} --check"
+    steps_blocks: list[list[str]] = []
+    current_step: list[str] | None = None
+    step_indent: int | None = None
+
+    for raw_line in workflow_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if re.match(r"^-\s+(?:name|id|uses|run)\s*:", stripped):
+            if current_step is not None:
+                steps_blocks.append(current_step)
+            current_step = [stripped]
+            step_indent = indent
+        elif current_step is not None and step_indent is not None:
+            if indent > step_indent:
+                current_step.append(stripped)
+            else:
+                steps_blocks.append(current_step)
+                current_step = None
+                step_indent = None
+    if current_step is not None:
+        steps_blocks.append(current_step)
+
+    matching_steps = [
+        block for block in steps_blocks if any(expected_cmd in line for line in block)
+    ]
+    if not matching_steps:
+        errors.append(f"Workflow de PR não possui step executando `{expected_cmd}`.")
+        return errors
+
+    fail_closed_step_found = False
+    for block in matching_steps:
+        has_continue_on_error = any(
+            re.match(r"^continue-on-error\s*:\s*true\b", line, re.IGNORECASE) for line in block
+        )
+        has_conditional_if = any(re.match(r"^if\s*:", line) for line in block)
+        if not has_continue_on_error and not has_conditional_if:
+            fail_closed_step_found = True
+            break
+
+    if not fail_closed_step_found:
+        errors.append(
+            f"Step `{expected_cmd}` no workflow de PR deve ser incondicional e fail-closed "
+            "(sem `continue-on-error: true` e sem `if:` condicional)."
+        )
+
+    return errors
 
 
 def _import_module(module_name: str, rel_path: str):
@@ -513,6 +711,105 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
         self.assertEqual(
             step_cmd,
             [sys.executable, UNIFIED_RELEASE_PACKAGING_SCRIPT_REL, "--check"],
+        )
+
+    def test_pr_ci_workflow_runs_unified_release_manifest_check_for_all_tracked_artifacts(
+        self,
+    ) -> None:
+        """Falha se o workflow de PR deixar de rodar `unified_release_packaging.py --check` para qualquer artefato rastreado."""
+        workflow_path = ROOT / GOVERNANCE_META_GATE_WORKFLOW_REL
+        self.assertTrue(
+            workflow_path.is_file(),
+            msg=f"Workflow de CI de PR ausente: {workflow_path}",
+        )
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+
+        manifest = _load_manifest()
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+        tracked_paths = unified.collect_tracked_manifest_paths(manifest) | {
+            RELEASE_MANIFEST_REL,
+            UNIFIED_RELEASE_PACKAGING_SCRIPT_REL,
+            RELEASE_GOVERNANCE_CONTRACT_REL,
+            "Cargo.toml",
+        }
+        self.assertIn("packaging/core/crates/arkhe-provenance-mcp/Cargo.toml", tracked_paths)
+        self.assertIn("packaging/core/sdk/arkhe_sdk.py", tracked_paths)
+
+        # 1. Validação positiva no workflow real de PR.
+        errors = _validate_pr_workflow_release_manifest_check(workflow_text, tracked_paths)
+        self.assertEqual(
+            errors,
+            [],
+            msg=(
+                f"`{GOVERNANCE_META_GATE_WORKFLOW_REL}` deve executar "
+                f"`python3 {UNIFIED_RELEASE_PACKAGING_SCRIPT_REL} --check` em modo fail-closed "
+                f"para todos os artefatos rastreados no manifesto:\n" + "\n".join(errors)
+            ),
+        )
+
+        # 2. Anti-vacuidade: remover o step `--check` deve falhar imediatamente.
+        expected_cmd = f"python3 {UNIFIED_RELEASE_PACKAGING_SCRIPT_REL} --check"
+        without_step = workflow_text.replace(expected_cmd, "echo skipped")
+        self.assertNotEqual(without_step, workflow_text)
+        removed_errors = _validate_pr_workflow_release_manifest_check(without_step, tracked_paths)
+        self.assertTrue(
+            removed_errors,
+            msg="Validador deve falhar quando o step `unified_release_packaging.py --check` é removido.",
+        )
+
+        # 3. Anti-vacuidade: adicionar `continue-on-error: true` ao step deve falhar fechado.
+        weakened_step = workflow_text.replace(
+            f"run: {expected_cmd}",
+            f"continue-on-error: true\n        run: {expected_cmd}",
+            1,
+        )
+        self.assertNotEqual(weakened_step, workflow_text)
+        weakened_errors = _validate_pr_workflow_release_manifest_check(weakened_step, tracked_paths)
+        self.assertTrue(
+            weakened_errors,
+            msg="Validador deve rejeitar `continue-on-error: true` no step do manifesto de release.",
+        )
+
+        # 4. Anti-vacuidade: filtrar `pull_request.paths` omitindo artefatos rastreados deve falhar.
+        narrow_pr_workflow = (
+            "name: synthetic-narrow\n"
+            "on:\n"
+            "  pull_request:\n"
+            "    paths:\n"
+            "      - 'docs/**'\n"
+            "jobs:\n"
+            "  gate:\n"
+            "    steps:\n"
+            "      - name: Check manifest\n"
+            f"        run: {expected_cmd}\n"
+        )
+        narrow_errors = _validate_pr_workflow_release_manifest_check(
+            narrow_pr_workflow, tracked_paths
+        )
+        self.assertTrue(
+            narrow_errors,
+            msg="Validador deve falhar se `pull_request.paths` omitir artefatos rastreados.",
+        )
+
+        # 5. Anti-vacuidade: ignorar um artefato rastreado via `paths-ignore` deve falhar.
+        ignored_pr_workflow = (
+            "name: synthetic-ignored\n"
+            "on:\n"
+            "  pull_request:\n"
+            "    paths-ignore:\n"
+            "      - 'packaging/core/crates/**'\n"
+            "jobs:\n"
+            "  gate:\n"
+            "    steps:\n"
+            "      - name: Check manifest\n"
+            f"        run: {expected_cmd}\n"
+        )
+        ignored_errors = _validate_pr_workflow_release_manifest_check(
+            ignored_pr_workflow, tracked_paths
+        )
+        self.assertTrue(
+            ignored_errors,
+            msg="Validador deve falhar se `pull_request.paths-ignore` excluir artefatos rastreados.",
         )
 
     def test_check_rejects_duplicate_json_keys_and_non_finite_constants_and_emits_remediation_hint(
