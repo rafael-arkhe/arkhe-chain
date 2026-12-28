@@ -1628,6 +1628,7 @@ dependencies = [
  "aes-gcm",
  "arkhe-core",
  "arkhe-openclaw",
+ "arkhe-telemetry",
  "bao",
  "bech32",
  "blake3",
@@ -1637,6 +1638,8 @@ dependencies = [
  "hkdf 0.12.4",
  "k256",
  "nostr",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "reqwest 0.12.28",
  "serde_json",
  "sha2 0.10.9",
@@ -1644,6 +1647,9 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber 0.3.23",
  "url",
 ]
 
