@@ -6828,6 +6828,33 @@ test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos 
     baseCss.includes('.digest-compact') && baseCss.includes('.digest-compact .digest'),
     'app/base.css deve estilizar .digest-compact para células de tabela estreitas e KPIs',
   );
+  const digestCompactMatch = baseCss.match(/\.digest-compact\s+\.digest\s*\{([^}]+)\}/);
+  assert.ok(
+    digestCompactMatch,
+    'app/base.css deve declarar o bloco CSS .digest-compact .digest',
+  );
+  const digestCompactBody = digestCompactMatch[1];
+  for (const fontDecl of digestCompactBody.matchAll(/font-size\s*:\s*([^;]+)/gi)) {
+    for (const pxMatch of fontDecl[1].matchAll(/(\d+(?:\.\d+)?)px/gi)) {
+      const px = Number(pxMatch[1]);
+      assert.ok(
+        px >= 13,
+        `.digest-compact .digest em app/base.css não pode usar font-size < 13px (encontrado: ${fontDecl[0].trim()})`,
+      );
+    }
+  }
+  for (const spacingDecl of digestCompactBody.matchAll(
+    /\b(?:padding(?:-(?:top|right|bottom|left))?|gap|margin(?:-(?:top|right|bottom|left))?)\s*:\s*([^;]+)/gi,
+  )) {
+    for (const pxMatch of spacingDecl[1].matchAll(/(\d+(?:\.\d+)?)px/gi)) {
+      const px = Number(pxMatch[1]);
+      assert.equal(
+        px % 4,
+        0,
+        `.digest-compact .digest em app/base.css não pode usar espaçamento fora de múltiplos de 4px (encontrado: ${spacingDecl[0].trim()})`,
+      );
+    }
+  }
 
   const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
   assert.match(
