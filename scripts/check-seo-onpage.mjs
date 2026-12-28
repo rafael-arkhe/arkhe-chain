@@ -3,8 +3,8 @@
  * Verificador determinístico e fail-closed de SEO on-page para todos os apps web do monorepo.
  *
  * Cobre:
- * - Apps HTML/SPA/Angular SSR: `site/`, `apps/melodic-lab/`, `apps/preflight/`
- * - Apps Next.js: `apps/arkhe-intra/`, `apps/arkhe-enterprise/`, `apps/arkhe-govtech/`
+ * - Apps HTML/Angular SSR: `apps/melodic-lab/`, `apps/preflight/`
+ * - Apps Next.js: `apps/arkhe-intra/` (incluindo landing SSR `/arkhe-chain`), `apps/arkhe-enterprise/`, `apps/arkhe-govtech/`
  *
  * Regras verificadas:
  * - `<html lang="pt-BR">`
@@ -489,12 +489,6 @@ export function checkNextApp({ name, appDir, rootDir = DEFAULT_ROOT_DIR }) {
 
 export function auditSeoOnPage(rootDir = DEFAULT_ROOT_DIR) {
   const htmlTargets = [
-    {
-      name: 'site',
-      indexHtmlPath: path.join(rootDir, 'site', 'index.html'),
-      robotsPath: path.join(rootDir, 'site', 'public', 'robots.txt'),
-      sitemapPath: path.join(rootDir, 'site', 'public', 'sitemap.xml'),
-    },
     {
       name: 'melodic-lab',
       indexHtmlPath: path.join(rootDir, 'apps', 'melodic-lab', 'src', 'index.html'),

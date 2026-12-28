@@ -1648,165 +1648,383 @@ def validate_instrumentation_evolution(
 
 
 class OrganicSeoGateStatus(str, Enum):
-    """Status fail-closed do portão de aquisição orgânica e SEO técnico (SSR/indexação)."""
+    """Status fail-closed do portão de SEO orgânico do funil SSR."""
 
     APPROVED_ORGANIC_SEO_GATE = "APPROVED_ORGANIC_SEO_GATE"
-    REJECTED_INVALID_SPEC = "REJECTED_INVALID_SPEC"
-    REJECTED_PURE_CSR_WITHOUT_SSR = "REJECTED_PURE_CSR_WITHOUT_SSR"
+    REJECTED_LEGACY_CSR_SITE_PRESENT = "REJECTED_LEGACY_CSR_SITE_PRESENT"
+    REJECTED_NON_SSR_LANDING = "REJECTED_NON_SSR_LANDING"
+    REJECTED_CANONICAL_DIVERGENCE = "REJECTED_CANONICAL_DIVERGENCE"
+    REJECTED_MISSING_ROUTE_METADATA = "REJECTED_MISSING_ROUTE_METADATA"
+    REJECTED_NOINDEX_ON_FUNNEL_ROUTE = "REJECTED_NOINDEX_ON_FUNNEL_ROUTE"
+    REJECTED_MISSING_SITEMAP_COVERAGE = "REJECTED_MISSING_SITEMAP_COVERAGE"
+    REJECTED_MISSING_SEARCH_VERIFICATION = "REJECTED_MISSING_SEARCH_VERIFICATION"
     REJECTED_MISSING_SOCIAL_META = "REJECTED_MISSING_SOCIAL_META"
     REJECTED_MISSING_JSON_LD = "REJECTED_MISSING_JSON_LD"
     REJECTED_BROKEN_LINKS = "REJECTED_BROKEN_LINKS"
-    REJECTED_ACCIDENTAL_NOINDEX = "REJECTED_ACCIDENTAL_NOINDEX"
-    REJECTED_SITEMAP_NOT_SUBMITTED = "REJECTED_SITEMAP_NOT_SUBMITTED"
+
+
+DEFAULT_REQUIRED_ORGANIC_FUNNEL_PATHS: tuple[str, ...] = (
+    "/",
+    "/faturamento",
+    "/registro",
+)
 
 
 @dataclass(frozen=True)
-class OrganicFunnelSeoSpec:
-    """Contrato imutável de verificação SEO/SSR do funil de aquisição orgânica."""
+class OrganicRouteSeoSpec:
+    """Contrato de metadados e indexabilidade de uma rota do funil orgânico."""
 
-    route: str
-    ssr_html_present: bool
-    has_og_and_x_cards: bool
-    has_json_ld: bool
-    broken_link_count: int
-    accidental_noindex: bool
-    gsc_sitemap_submitted: bool
-    bing_sitemap_submitted: bool
+    path: str
+    title: str
+    description: str
+    canonical: str
+    ssr_rendered: bool = True
+    robots_index: bool = True
+    in_sitemap: bool = True
+    has_og_and_x_cards: bool = True
+    has_json_ld: bool = True
+    broken_link_count: int = 0
 
     def __post_init__(self) -> None:
-        if not isinstance(self.route, str):
+        cleaned_path = _require_non_empty_str(self.path, "path", invariant="M-SEO-1")
+        if not cleaned_path.startswith("/"):
             raise GrowthCroGateError(
-                "Campo 'route' deve ser string.",
-                reason="invalid_route",
-                invariant="SEO-G1",
+                f"Campo 'path' deve iniciar com '/'; recebido {self.path!r}.",
+                reason="invalid_route_path",
+                invariant="M-SEO-1",
             )
-        for field_name in (
-            "ssr_html_present",
+        if not isinstance(self.title, str):
+            raise GrowthCroGateError(
+                "Campo 'title' deve ser string.",
+                reason="invalid_title",
+                invariant="M-SEO-2",
+            )
+        if not isinstance(self.description, str):
+            raise GrowthCroGateError(
+                "Campo 'description' deve ser string.",
+                reason="invalid_description",
+                invariant="M-SEO-2",
+            )
+        if not isinstance(self.canonical, str):
+            raise GrowthCroGateError(
+                "Campo 'canonical' deve ser string.",
+                reason="invalid_canonical",
+                invariant="M-SEO-1",
+            )
+        for flag_name in (
+            "ssr_rendered",
+            "robots_index",
+            "in_sitemap",
             "has_og_and_x_cards",
             "has_json_ld",
-            "accidental_noindex",
-            "gsc_sitemap_submitted",
-            "bing_sitemap_submitted",
         ):
-            if not isinstance(getattr(self, field_name), bool):
+            if not isinstance(getattr(self, flag_name), bool):
                 raise GrowthCroGateError(
-                    f"Campo '{field_name}' deve ser booleano explícito.",
-                    reason=f"invalid_{field_name}",
-                    invariant="SEO-G1",
+                    f"Campo '{flag_name}' deve ser booleano explícito.",
+                    reason=f"invalid_{flag_name}",
+                    invariant="M-SEO-2",
                 )
         _require_int(
             self.broken_link_count,
             "broken_link_count",
             min_value=0,
-            invariant="SEO-G1",
+            invariant="M-SEO-2",
         )
-        object.__setattr__(self, "route", self.route.strip())
+        object.__setattr__(self, "path", cleaned_path)
+        object.__setattr__(self, "title", self.title.strip())
+        object.__setattr__(self, "description", self.description.strip())
+        object.__setattr__(self, "canonical", self.canonical.strip())
+
+
+@dataclass(frozen=True)
+class OrganicFunnelSeoSpec:
+    """Contrato do portão fail-closed de SEO orgânico para landing SSR e funil de conversão."""
+
+    canonical_origin: str
+    landing_route: str
+    routes: tuple[OrganicRouteSeoSpec, ...]
+    legacy_csr_site_present: bool = False
+    google_site_verification: str | None = None
+    bing_site_verification: str | None = None
+    require_search_verification: bool = False
+    required_funnel_paths: tuple[str, ...] = DEFAULT_REQUIRED_ORGANIC_FUNNEL_PATHS
+
+    def __post_init__(self) -> None:
+        cleaned_origin = _require_non_empty_str(
+            self.canonical_origin,
+            "canonical_origin",
+            invariant="M-SEO-1",
+        )
+        cleaned_landing = _require_non_empty_str(
+            self.landing_route,
+            "landing_route",
+            invariant="M-SEO-1",
+        )
+        if not cleaned_landing.startswith("/"):
+            raise GrowthCroGateError(
+                f"Campo 'landing_route' deve iniciar com '/'; recebido {self.landing_route!r}.",
+                reason="invalid_landing_route",
+                invariant="M-SEO-1",
+            )
+        if not isinstance(self.routes, tuple) or not all(
+            isinstance(r, OrganicRouteSeoSpec) for r in self.routes
+        ):
+            raise GrowthCroGateError(
+                "Campo 'routes' deve ser tupla de OrganicRouteSeoSpec.",
+                reason="invalid_routes",
+                invariant="M-SEO-2",
+            )
+        if not isinstance(self.legacy_csr_site_present, bool):
+            raise GrowthCroGateError(
+                "Campo 'legacy_csr_site_present' deve ser booleano explícito.",
+                reason="invalid_legacy_csr_site_present",
+                invariant="M-SEO-1",
+            )
+        if not isinstance(self.require_search_verification, bool):
+            raise GrowthCroGateError(
+                "Campo 'require_search_verification' deve ser booleano explícito.",
+                reason="invalid_require_search_verification",
+                invariant="M-SEO-4",
+            )
+        if not isinstance(self.required_funnel_paths, tuple) or not self.required_funnel_paths:
+            raise GrowthCroGateError(
+                "Campo 'required_funnel_paths' deve ser tupla não vazia de caminhos.",
+                reason="invalid_required_funnel_paths",
+                invariant="M-SEO-2",
+            )
+        normalized_required: list[str] = []
+        for req_path in self.required_funnel_paths:
+            cleaned_req = _require_non_empty_str(
+                req_path,
+                "required_funnel_paths[]",
+                invariant="M-SEO-2",
+            )
+            if not cleaned_req.startswith("/"):
+                raise GrowthCroGateError(
+                    f"Caminho obrigatório '{req_path}' deve iniciar com '/'.",
+                    reason="invalid_required_funnel_path",
+                    invariant="M-SEO-2",
+                )
+            normalized_required.append(cleaned_req)
+        object.__setattr__(self, "canonical_origin", cleaned_origin.rstrip("/"))
+        object.__setattr__(self, "landing_route", cleaned_landing)
+        object.__setattr__(self, "required_funnel_paths", tuple(normalized_required))
 
 
 @dataclass(frozen=True)
 class OrganicSeoGateVerdict:
-    """Veredito fail-closed do portão de aquisição orgânica e SEO técnico."""
+    """Veredito fail-closed do portão de SEO orgânico do funil SSR."""
 
     passed: bool
     status: OrganicSeoGateStatus
-    route: str
+    canonical_origin: str
+    landing_route: str
+    checked_paths: tuple[str, ...]
     reason: str
     violated_invariants: tuple[str, ...] = ()
 
 
+def _build_expected_canonical(canonical_origin: str, route_path: str) -> str:
+    """Constrói a URL canônica esperada a partir da origem e do caminho de rota."""
+    base = canonical_origin.rstrip("/")
+    if route_path == "/":
+        return f"{base}/"
+    return f"{base}/{route_path.lstrip('/')}"
+
+
+def _canonical_matches(declared: str, expected: str, route_path: str) -> bool:
+    """Compara canonical declarada (absoluta ou relativa) com o destino esperado sem divergência de subpath."""
+    cleaned = declared.strip()
+    if not cleaned:
+        return False
+    if cleaned.startswith("/"):
+        normalized_declared = "/" if cleaned == "/" else cleaned.rstrip("/")
+        normalized_route = "/" if route_path == "/" else route_path.rstrip("/")
+        return normalized_declared == normalized_route
+    parsed_declared = urlsplit(cleaned)
+    parsed_expected = urlsplit(expected)
+    if parsed_declared.scheme != "https" or parsed_declared.netloc != parsed_expected.netloc:
+        return False
+    decl_path = "/" if parsed_declared.path in ("", "/") else parsed_declared.path.rstrip("/")
+    exp_path = "/" if parsed_expected.path in ("", "/") else parsed_expected.path.rstrip("/")
+    return decl_path == exp_path and not parsed_declared.query and not parsed_declared.fragment
+
+
 def evaluate_organic_funnel_seo_gate(spec: OrganicFunnelSeoSpec) -> OrganicSeoGateVerdict:
-    """Avalia de forma fail-closed se uma rota do funil orgânico cumpre SSR, SEO e indexação."""
+    """Avalia fail-closed o contrato de SEO orgânico da landing SSR e do funil de conversão."""
     if not isinstance(spec, OrganicFunnelSeoSpec):
         raise GrowthCroGateError(
-            f"spec inválido: esperado OrganicFunnelSeoSpec, recebido {type(spec).__name__}.",
+            "spec deve ser instância de OrganicFunnelSeoSpec.",
             reason="invalid_organic_seo_spec",
-            invariant="SEO-G1",
+            invariant="M-SEO-1",
         )
 
-    if not spec.route:
+    checked_paths = tuple(route.path for route in spec.routes)
+
+    if spec.legacy_csr_site_present:
         return OrganicSeoGateVerdict(
             passed=False,
-            status=OrganicSeoGateStatus.REJECTED_INVALID_SPEC,
-            route="",
-            reason="rota obrigatória ausente ou vazia na especificação do funil orgânico",
-            violated_invariants=("SEO-G1",),
+            status=OrganicSeoGateStatus.REJECTED_LEGACY_CSR_SITE_PRESENT,
+            canonical_origin=spec.canonical_origin,
+            landing_route=spec.landing_route,
+            checked_paths=checked_paths,
+            reason=(
+                "pacote legado Vite CSR (site/) ainda presente; "
+                "aposente site/ e consolide a landing em SSR Next.js"
+            ),
+            violated_invariants=("M-SEO-1",),
         )
 
-    failures: list[tuple[OrganicSeoGateStatus, str, str]] = []
-    if not spec.ssr_html_present:
-        failures.append(
-            (
-                OrganicSeoGateStatus.REJECTED_PURE_CSR_WITHOUT_SSR,
-                "SEO-SSR",
-                "CSR puro sem HTML pré-renderizado (SSR ausente)",
-            )
-        )
-    if spec.accidental_noindex:
-        failures.append(
-            (
-                OrganicSeoGateStatus.REJECTED_ACCIDENTAL_NOINDEX,
-                "SEO-INDEX",
-                "diretiva noindex acidental bloqueando indexação orgânica",
-            )
-        )
-    if spec.broken_link_count > 0:
-        failures.append(
-            (
-                OrganicSeoGateStatus.REJECTED_BROKEN_LINKS,
-                "SEO-LINKS",
-                f"{spec.broken_link_count} link(s) quebrado(s) detectado(s) na rota '{spec.route}'",
-            )
-        )
-    if not spec.has_og_and_x_cards:
-        failures.append(
-            (
-                OrganicSeoGateStatus.REJECTED_MISSING_SOCIAL_META,
-                "SEO-SOCIAL",
-                "metadados Open Graph e X Cards obrigatórios ausentes",
-            )
-        )
-    if not spec.has_json_ld:
-        failures.append(
-            (
-                OrganicSeoGateStatus.REJECTED_MISSING_JSON_LD,
-                "SEO-JSONLD",
-                "dados estruturados JSON-LD ausentes",
-            )
-        )
-    if not spec.gsc_sitemap_submitted or not spec.bing_sitemap_submitted:
-        missing_engines: list[str] = []
-        if not spec.gsc_sitemap_submitted:
-            missing_engines.append("Google Search Console")
-        if not spec.bing_sitemap_submitted:
-            missing_engines.append("Bing Webmaster Tools")
-        failures.append(
-            (
-                OrganicSeoGateStatus.REJECTED_SITEMAP_NOT_SUBMITTED,
-                "SEO-SITEMAP",
-                f"sitemap.xml não submetido em: {', '.join(missing_engines)}",
-            )
-        )
-
-    if failures:
-        primary_status = failures[0][0]
-        violated = tuple(item[1] for item in failures)
-        reason = "; ".join(item[2] for item in failures)
+    parsed_origin = urlsplit(spec.canonical_origin)
+    if (
+        parsed_origin.scheme != "https"
+        or not parsed_origin.netloc
+        or parsed_origin.path not in ("", "/")
+        or parsed_origin.query
+        or parsed_origin.fragment
+    ):
         return OrganicSeoGateVerdict(
             passed=False,
-            status=primary_status,
-            route=spec.route,
-            reason=reason,
-            violated_invariants=violated,
+            status=OrganicSeoGateStatus.REJECTED_CANONICAL_DIVERGENCE,
+            canonical_origin=spec.canonical_origin,
+            landing_route=spec.landing_route,
+            checked_paths=checked_paths,
+            reason=(
+                f"canonical_origin '{spec.canonical_origin}' inválido ou com subpath divergente "
+                "(exigido esquema https sem subpath/query/fragmento)"
+            ),
+            violated_invariants=("M-SEO-1",),
+        )
+
+    routes_by_path: dict[str, OrganicRouteSeoSpec] = {route.path: route for route in spec.routes}
+    required_paths: list[str] = list(
+        dict.fromkeys((*spec.required_funnel_paths, spec.landing_route))
+    )
+
+    missing_paths = [p for p in required_paths if p not in routes_by_path]
+    if missing_paths:
+        return OrganicSeoGateVerdict(
+            passed=False,
+            status=OrganicSeoGateStatus.REJECTED_MISSING_ROUTE_METADATA,
+            canonical_origin=spec.canonical_origin,
+            landing_route=spec.landing_route,
+            checked_paths=checked_paths,
+            reason=f"rotas obrigatórias ausentes na especificação de SEO: {', '.join(missing_paths)}",
+            violated_invariants=("M-SEO-2",),
+        )
+
+    landing_spec = routes_by_path[spec.landing_route]
+    if not landing_spec.ssr_rendered:
+        return OrganicSeoGateVerdict(
+            passed=False,
+            status=OrganicSeoGateStatus.REJECTED_NON_SSR_LANDING,
+            canonical_origin=spec.canonical_origin,
+            landing_route=spec.landing_route,
+            checked_paths=checked_paths,
+            reason=f"landing pública '{spec.landing_route}' exige renderização SSR nativa (ssr_rendered=True)",
+            violated_invariants=("M-SEO-1",),
+        )
+
+    for path in required_paths:
+        route = routes_by_path[path]
+        if not route.title or not route.description:
+            return OrganicSeoGateVerdict(
+                passed=False,
+                status=OrganicSeoGateStatus.REJECTED_MISSING_ROUTE_METADATA,
+                canonical_origin=spec.canonical_origin,
+                landing_route=spec.landing_route,
+                checked_paths=checked_paths,
+                reason=f"rota '{path}' sem metadados obrigatórios (title/description)",
+                violated_invariants=("M-SEO-2",),
+            )
+        if not route.robots_index:
+            return OrganicSeoGateVerdict(
+                passed=False,
+                status=OrganicSeoGateStatus.REJECTED_NOINDEX_ON_FUNNEL_ROUTE,
+                canonical_origin=spec.canonical_origin,
+                landing_route=spec.landing_route,
+                checked_paths=checked_paths,
+                reason=f"rota orgânica '{path}' bloqueada com noindex (robots_index=False)",
+                violated_invariants=("M-SEO-2",),
+            )
+        if route.broken_link_count > 0:
+            return OrganicSeoGateVerdict(
+                passed=False,
+                status=OrganicSeoGateStatus.REJECTED_BROKEN_LINKS,
+                canonical_origin=spec.canonical_origin,
+                landing_route=spec.landing_route,
+                checked_paths=checked_paths,
+                reason=f"{route.broken_link_count} link(s) quebrado(s) detectado(s) na rota '{path}'",
+                violated_invariants=("M-SEO-2",),
+            )
+        if not route.has_og_and_x_cards:
+            return OrganicSeoGateVerdict(
+                passed=False,
+                status=OrganicSeoGateStatus.REJECTED_MISSING_SOCIAL_META,
+                canonical_origin=spec.canonical_origin,
+                landing_route=spec.landing_route,
+                checked_paths=checked_paths,
+                reason=f"metadados Open Graph e X Cards obrigatórios ausentes na rota '{path}'",
+                violated_invariants=("M-SEO-2",),
+            )
+        if not route.has_json_ld:
+            return OrganicSeoGateVerdict(
+                passed=False,
+                status=OrganicSeoGateStatus.REJECTED_MISSING_JSON_LD,
+                canonical_origin=spec.canonical_origin,
+                landing_route=spec.landing_route,
+                checked_paths=checked_paths,
+                reason=f"dados estruturados JSON-LD ausentes na rota '{path}'",
+                violated_invariants=("M-SEO-2",),
+            )
+        expected_canonical = _build_expected_canonical(spec.canonical_origin, path)
+        if not _canonical_matches(route.canonical, expected_canonical, path):
+            return OrganicSeoGateVerdict(
+                passed=False,
+                status=OrganicSeoGateStatus.REJECTED_CANONICAL_DIVERGENCE,
+                canonical_origin=spec.canonical_origin,
+                landing_route=spec.landing_route,
+                checked_paths=checked_paths,
+                reason=(
+                    f"canonical divergente na rota '{path}': declarado {route.canonical!r}, "
+                    f"esperado {expected_canonical!r} ou '{path}'"
+                ),
+                violated_invariants=("M-SEO-1",),
+            )
+        if not route.in_sitemap:
+            return OrganicSeoGateVerdict(
+                passed=False,
+                status=OrganicSeoGateStatus.REJECTED_MISSING_SITEMAP_COVERAGE,
+                canonical_origin=spec.canonical_origin,
+                landing_route=spec.landing_route,
+                checked_paths=checked_paths,
+                reason=f"rota orgânica '{path}' ausente do sitemap.xml",
+                violated_invariants=("M-SEO-3",),
+            )
+
+    google_token = (spec.google_site_verification or "").strip()
+    bing_token = (spec.bing_site_verification or "").strip()
+    if spec.require_search_verification and not (google_token or bing_token):
+        return OrganicSeoGateVerdict(
+            passed=False,
+            status=OrganicSeoGateStatus.REJECTED_MISSING_SEARCH_VERIFICATION,
+            canonical_origin=spec.canonical_origin,
+            landing_route=spec.landing_route,
+            checked_paths=checked_paths,
+            reason=(
+                "verificação de mecanismos de busca (GSC/Bing) obrigatória não configurada "
+                "via variáveis de ambiente"
+            ),
+            violated_invariants=("M-SEO-4",),
         )
 
     return OrganicSeoGateVerdict(
         passed=True,
         status=OrganicSeoGateStatus.APPROVED_ORGANIC_SEO_GATE,
-        route=spec.route,
-        reason=(
-            "funil orgânico aprovado em SSR, Open Graph/X Cards, JSON-LD, "
-            "integridade de links e sitemaps GSC/Bing"
-        ),
+        canonical_origin=spec.canonical_origin,
+        landing_route=spec.landing_route,
+        checked_paths=tuple(required_paths),
+        reason="funil orgânico SSR, canonicals, sitemap, OG/X Cards, JSON-LD e metadados aprovados sem noindex",
         violated_invariants=(),
     )
 
@@ -1816,6 +2034,7 @@ __all__ = [
     "CAPI_EVENT_ID_DOMAIN",
     "DEFAULT_CAPI_DEDUP_WINDOW_SECONDS",
     "DEFAULT_MIN_ICP_EVIDENCE_COUNT",
+    "DEFAULT_REQUIRED_ORGANIC_FUNNEL_PATHS",
     "GROWTH_CRO_GATES_SCHEMA_VERSION",
     "MAX_PMF_ANNUAL_CHURN_RATE",
     "MAX_PMF_MONTHLY_CHURN_RATE",
@@ -1836,6 +2055,7 @@ __all__ = [
     "GtmMotionDeclaration",
     "MvpKillCriteriaSpec",
     "OrganicFunnelSeoSpec",
+    "OrganicRouteSeoSpec",
     "OrganicSeoGateStatus",
     "OrganicSeoGateVerdict",
     "PmfDiscoveryGate",
