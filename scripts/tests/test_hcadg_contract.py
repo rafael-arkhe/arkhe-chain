@@ -38,6 +38,7 @@ except ImportError:
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONTRACT_PATH = REPO_ROOT / "docs" / "specs" / "AACA-HCADG-LOOP-CONTRACT-v1.0-draft.md"
 DOMAIN_REG_PATH = REPO_ROOT / "config" / "hcadg-domain-registry.json"
+FAMILY_K_ACCEPTANCE_CARDS_PATH = REPO_ROOT / "config" / "hcadg-family-k-acceptance-cards.json"
 INV_REG_PATH = REPO_ROOT / "config" / "hcadg-invariant-registry.json"
 SCHEMA_PATH = REPO_ROOT / "schemas" / "cognitive-gap-record-v1.schema.json"
 HUMAN_FACTORS_REPERTOIRE_PATH = REPO_ROOT / "docs" / "specs" / "HUMAN-FACTORS-REPERTOIRE-v1.md"
@@ -2089,8 +2090,8 @@ def _run_family_k_and_anti_anthropomorphism_checks() -> None:
         dom = domains_by_id[did]
         assert dom["family_id"] == "K"
         assert dom["epistemic_status"] == "UNASSESSED"
-        assert dom["acceptance_card_status"] == "PENDING"
-        assert dom["applicable"] is None
+        assert dom["acceptance_card_status"] == "SPECIFIED"
+        assert dom["applicable"] is True
         assert dom["name"].strip()
         assert dom["research_question"].strip()
 
@@ -2180,6 +2181,285 @@ def _run_family_k_and_anti_anthropomorphism_checks() -> None:
 def test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants() -> None:
     """Teste consumidor fail-closed para Família K (H81-H88) e invariantes HCADG-I08..I14."""
     _run_family_k_and_anti_anthropomorphism_checks()
+
+
+def validate_family_k_acceptance_cards_catalog(
+    catalog: dict[str, Any],
+    *,
+    domain_reg: dict[str, Any],
+    schema: dict[str, Any],
+    repertoire_reg: dict[str, Any],
+) -> dict[str, str]:
+    """Validador fail-closed dos 8 Acceptance Cards canônicos da Família K (H81-H88)."""
+    if not isinstance(catalog, dict):
+        raise ValueError("Catálogo de Acceptance Cards da Família K deve ser um objeto JSON")
+    if catalog.get("schema") != "arkhe-hcadg-family-k-acceptance-cards/v1":
+        raise ValueError(f"schema inválido no catálogo da Família K: {catalog.get('schema')!r}")
+    if catalog.get("contract_version") != "1.0-draft":
+        raise ValueError(
+            f"contract_version inválido no catálogo da Família K: {catalog.get('contract_version')!r}"
+        )
+    if catalog.get("authority") is not False or catalog.get("frozen") is not False:
+        raise ValueError("Catálogo da Família K deve manter authority=False e frozen=False")
+    if catalog.get("family_id") != "K":
+        raise ValueError(f"family_id inválido: {catalog.get('family_id')!r}")
+    if catalog.get("card_count") != 8:
+        raise ValueError(f"card_count deve ser 8, obtido: {catalog.get('card_count')!r}")
+
+    cards = catalog.get("cards")
+    if not isinstance(cards, list) or len(cards) != 8:
+        raise ValueError(
+            f"Catálogo da Família K deve conter exatamente 8 Acceptance Cards (H81-H88), "
+            f"obtido: {len(cards) if isinstance(cards, list) else type(cards).__name__}"
+        )
+
+    # Mapa inverso domínio -> tópicos HF-0X e suas fontes primárias em HUMAN-FACTORS-REPERTOIRE-v1.md
+    domain_to_hf_sources: dict[str, set[str]] = {}
+    for topic in repertoire_reg.get("topics", []):
+        topic_sources = {
+            _normalize_text(src)
+            for src in topic.get("primary_sources", [])
+            if isinstance(src, str) and src.strip()
+        }
+        for did in topic.get("hcadg_domain_ids", []):
+            if did in FAMILY_K_DOMAIN_IDS:
+                domain_to_hf_sources.setdefault(did, set()).update(topic_sources)
+
+    domains_by_id = {d["domain_id"]: d for d in domain_reg["domains"]}
+    allowed_hf_domains = set(schema["$defs"]["human_factors_domain_id"]["enum"])
+    seen_domains: set[str] = set()
+    canonical_digests: dict[str, str] = {}
+
+    for card in cards:
+        if not isinstance(card, dict):
+            raise ValueError("Cada Acceptance Card da Família K deve ser um objeto JSON")
+        validate_record_semantic(card, schema)
+
+        card_domains = card.get("domain_ids", [])
+        family_k_domains = [did for did in card_domains if did in FAMILY_K_DOMAIN_IDS]
+        if len(card_domains) != 1 or len(family_k_domains) != 1:
+            raise ValueError(
+                f"Cada Acceptance Card da Família K deve cobrir exatamente 1 domínio H81-H88, "
+                f"obtido: {card_domains!r}"
+            )
+        did = family_k_domains[0]
+        if did in seen_domains:
+            raise ValueError(f"Domínio duplicado no catálogo da Família K: {did}")
+        seen_domains.add(did)
+
+        # Disciplina epistêmica HCADG-I57: especificação não infla para VERIFIED_IN_SCOPE
+        if card.get("epistemic_status") != "SPECIFIED":
+            raise ValueError(
+                f"HCADG-I57 violado em {did}: Acceptance Card especificado deve manter "
+                f"epistemic_status='SPECIFIED', obtido {card.get('epistemic_status')!r}"
+            )
+        if card.get("promotion_decision") != "NOT_REQUESTED":
+            raise ValueError(
+                f"HCADG-I57 violado em {did}: Acceptance Card especificado deve manter "
+                f"promotion_decision='NOT_REQUESTED', obtido {card.get('promotion_decision')!r}"
+            )
+        if card.get("observed_result") is not None:
+            raise ValueError(
+                f"HCADG-I57 violado em {did}: Acceptance Card em SPECIFIED não deve declarar observed_result"
+            )
+
+        # Paridade com config/hcadg-domain-registry.json
+        reg_dom = domains_by_id.get(did)
+        if not isinstance(reg_dom, dict):
+            raise ValueError(f"Domínio {did} ausente em config/hcadg-domain-registry.json")
+        if reg_dom.get("acceptance_card_status") != "SPECIFIED":
+            raise ValueError(
+                f"config/hcadg-domain-registry.json deve marcar {did} com acceptance_card_status='SPECIFIED'"
+            )
+        if reg_dom.get("applicable") is not True:
+            raise ValueError(
+                f"config/hcadg-domain-registry.json deve marcar {did} com applicable=true"
+            )
+        if reg_dom.get("epistemic_status") not in {"UNASSESSED", "SPECIFIED"}:
+            raise ValueError(
+                f"HCADG-I57 violado no registry para {did}: epistemic_status inválido "
+                f"({reg_dom.get('epistemic_status')!r})"
+            )
+
+        # human_factors_context obrigatório e linked_domain_ids coerente com o domínio do card
+        hfc = card.get("human_phenomenon", {}).get("human_factors_context")
+        if not isinstance(hfc, dict):
+            raise ValueError(
+                f"Acceptance Card {did} exige human_phenomenon.human_factors_context preenchido"
+            )
+        linked = hfc.get("linked_domain_ids")
+        if not isinstance(linked, list) or not linked or did not in linked:
+            raise ValueError(
+                f"linked_domain_ids incoerente em {did}: deve conter o próprio domínio {did!r}, "
+                f"obtido {linked!r}"
+            )
+        if any(ldid not in allowed_hf_domains for ldid in linked):
+            raise ValueError(
+                f"linked_domain_ids em {did} contém domínio fora do escopo permitido: {linked!r}"
+            )
+
+        # Paridade com HUMAN-FACTORS-REPERTOIRE-v1.md: ao menos uma fonte primária ancorada no tópico HF-0X
+        expected_sources = domain_to_hf_sources.get(did, set())
+        card_sources = {
+            _normalize_text(str(src.get("reference", "")))
+            for src in card.get("source_evidence", [])
+            if isinstance(src, dict) and str(src.get("reference", "")).strip()
+        }
+        if not expected_sources or not card_sources.intersection(expected_sources):
+            raise ValueError(
+                f"Paridade quebrada em {did}: source_evidence deve ancorar ao menos uma fonte "
+                "primária do tópico correspondente em HUMAN-FACTORS-REPERTOIRE-v1.md"
+            )
+
+        canonical_digests[did] = compute_hcadg_record_canonical_sha256(card)
+
+    missing_domains = sorted(set(FAMILY_K_DOMAIN_IDS) - seen_domains)
+    if missing_domains:
+        raise ValueError(f"Domínios da Família K ausentes nos Acceptance Cards: {missing_domains}")
+
+    return canonical_digests
+
+
+def _run_family_k_acceptance_cards_checks() -> None:
+    """Valida os 8 Acceptance Cards da Família K (H81-H88) e casos negativos fail-closed."""
+    assert FAMILY_K_ACCEPTANCE_CARDS_PATH.is_file(), (
+        f"Catálogo canônico da Família K ausente: {FAMILY_K_ACCEPTANCE_CARDS_PATH}"
+    )
+    raw_text = FAMILY_K_ACCEPTANCE_CARDS_PATH.read_text(encoding="utf-8")
+    assert raw_text == unicodedata.normalize("NFC", raw_text), (
+        "config/hcadg-family-k-acceptance-cards.json deve estar normalizado em UTF-8 NFC (AACA-F0.1)"
+    )
+    catalog = json.loads(
+        raw_text,
+        parse_constant=lambda c: (_ for _ in ()).throw(
+            ValueError(f"AACA-F0.1 violado: constante JSON não finita {c!r}")
+        ),
+    )
+    domain_reg = json.loads(DOMAIN_REG_PATH.read_text(encoding="utf-8"))
+    inv_reg = json.loads(INV_REG_PATH.read_text(encoding="utf-8"))
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    repertoire_text = HUMAN_FACTORS_REPERTOIRE_PATH.read_text(encoding="utf-8")
+    repertoire_reg = validate_human_factors_repertoire(
+        repertoire_text,
+        repo_root=REPO_ROOT,
+        valid_domain_ids={d["domain_id"] for d in domain_reg["domains"]},
+        valid_invariant_ids={inv["invariant_id"] for inv in inv_reg["invariants"]},
+    )
+
+    # 1. Positivo: todos os 8 cards H81-H88 passam validate_record_semantic() e paridade
+    digests = validate_family_k_acceptance_cards_catalog(
+        catalog,
+        domain_reg=domain_reg,
+        schema=schema,
+        repertoire_reg=repertoire_reg,
+    )
+    assert set(digests.keys()) == set(FAMILY_K_DOMAIN_IDS)
+    assert len(set(digests.values())) == 8
+
+    # Verificar vínculos operacionais explícitos exigidos na especificação
+    cards_by_domain = {c["domain_ids"][0]: c for c in catalog["cards"]}
+    assert "fleet_quarantine.py" in cards_by_domain["H82"]["algorithmic_mechanism"]["component"]
+    assert "POL-G3" in (
+        f"{cards_by_domain['H84']['algorithmic_mechanism']['description']} "
+        f"{cards_by_domain['H84']['gap_description']}"
+    )
+    assert "HumanEscalationBudget" in (
+        f"{cards_by_domain['H88']['algorithmic_mechanism']['description']} "
+        f"{cards_by_domain['H88']['gap_description']}"
+    )
+
+    # 2. Negativo 1 (fail-closed): card faltando (7 de 8)
+    missing_card_catalog = json.loads(json.dumps(catalog))
+    missing_card_catalog["cards"] = missing_card_catalog["cards"][:-1]
+    try:
+        validate_family_k_acceptance_cards_catalog(
+            missing_card_catalog,
+            domain_reg=domain_reg,
+            schema=schema,
+            repertoire_reg=repertoire_reg,
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Catálogo com card faltando deveria ser rejeitado")
+
+    # 3. Negativo 2 (fail-closed): linked_domain_ids incoerente com o domínio do card
+    bad_linked_catalog = json.loads(json.dumps(catalog))
+    bad_linked_catalog["cards"][0]["human_phenomenon"]["human_factors_context"][
+        "linked_domain_ids"
+    ] = ["H88"]
+    try:
+        validate_family_k_acceptance_cards_catalog(
+            bad_linked_catalog,
+            domain_reg=domain_reg,
+            schema=schema,
+            repertoire_reg=repertoire_reg,
+        )
+    except ValueError as exc:
+        assert "linked_domain_ids" in str(exc)
+    else:
+        raise AssertionError("Card com linked_domain_ids incoerente deveria ser rejeitado")
+
+    # 4. Negativo 3 (fail-closed): promoção indevida para VERIFIED_IN_SCOPE sem observed_result
+    inflated_catalog = json.loads(json.dumps(catalog))
+    inflated_catalog["cards"][0]["epistemic_status"] = "VERIFIED_IN_SCOPE"
+    try:
+        validate_family_k_acceptance_cards_catalog(
+            inflated_catalog,
+            domain_reg=domain_reg,
+            schema=schema,
+            repertoire_reg=repertoire_reg,
+        )
+    except ValueError as exc:
+        assert "HCADG-I63" in str(exc) or "HCADG-I57" in str(exc)
+    else:
+        raise AssertionError("Promoção para VERIFIED_IN_SCOPE sem observed_result deveria falhar")
+
+    # 5. Negativo 4 (fail-closed): human_factors_context nulo ou ausente
+    null_hfc_catalog = json.loads(json.dumps(catalog))
+    null_hfc_catalog["cards"][2]["human_phenomenon"]["human_factors_context"] = None
+    try:
+        validate_family_k_acceptance_cards_catalog(
+            null_hfc_catalog,
+            domain_reg=domain_reg,
+            schema=schema,
+            repertoire_reg=repertoire_reg,
+        )
+    except ValueError as exc:
+        assert "human_factors_context" in str(exc)
+    else:
+        raise AssertionError("Card da Família K sem human_factors_context deveria ser rejeitado")
+
+    # 6. Negativo 5 (fail-closed): fonte primária desconectada de HUMAN-FACTORS-REPERTOIRE-v1.md
+    unanchored_catalog = json.loads(json.dumps(catalog))
+    unanchored_catalog["cards"][0]["source_evidence"] = [
+        {
+            "source_id": "SRC-UNANCHORED-001",
+            "source_type": "PEER_REVIEWED",
+            "reference": "Autor Ficticio (2024). Estudo fora do repertorio canonico. Journal X, 1(1), 1-10.",
+            "claim_supported": "Alegação sem vínculo ao repertório canônico.",
+            "publication_year": 2024,
+            "evidence_limitations": ["Fonte não registrada no repertório canônico."],
+        }
+    ]
+    try:
+        validate_family_k_acceptance_cards_catalog(
+            unanchored_catalog,
+            domain_reg=domain_reg,
+            schema=schema,
+            repertoire_reg=repertoire_reg,
+        )
+    except ValueError as exc:
+        assert "HUMAN-FACTORS-REPERTOIRE-v1.md" in str(exc)
+    else:
+        raise AssertionError(
+            "Card sem fonte ancorada em HUMAN-FACTORS-REPERTOIRE-v1.md deveria falhar"
+        )
+
+
+def test_family_k_acceptance_cards_conform_to_hcadg_contract() -> None:
+    """Teste consumidor fail-closed dos 8 Acceptance Cards da Família K (H81-H88)."""
+    _run_family_k_acceptance_cards_checks()
 
 
 def _run_group_i_scientific_rigor_and_repertoire_family_k_sync() -> None:
@@ -3581,6 +3861,9 @@ class TestHcadgContract(unittest.TestCase):
     ) -> None:
         _run_family_k_and_anti_anthropomorphism_checks()
 
+    def test_family_k_acceptance_cards_conform_to_hcadg_contract(self) -> None:
+        _run_family_k_acceptance_cards_checks()
+
     def test_group_i_scientific_rigor_and_repertoire_family_k_sync(self) -> None:
         _run_group_i_scientific_rigor_and_repertoire_family_k_sync()
 
@@ -3603,7 +3886,13 @@ class TestHcadgContract(unittest.TestCase):
         _run_group_ix_epistemic_boundaries_and_promotion_checks()
 
     def test_ac_d10_no_forbidden_markers_or_pt_pt(self) -> None:
-        for path in (CONTRACT_PATH, DOMAIN_REG_PATH, INV_REG_PATH, SCHEMA_PATH):
+        for path in (
+            CONTRACT_PATH,
+            DOMAIN_REG_PATH,
+            FAMILY_K_ACCEPTANCE_CARDS_PATH,
+            INV_REG_PATH,
+            SCHEMA_PATH,
+        ):
             text = path.read_text(encoding="utf-8")
             for label, pat in FORBIDDEN_PATTERNS:
                 m = pat.search(text)
