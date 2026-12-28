@@ -249,6 +249,15 @@ ALTER_COLUMN_TYPE_RE = re.compile(
     r"\bALTER\s+(?:COLUMN\s+)?(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s+(?:SET\s+DATA\s+)?TYPE\b",
     re.IGNORECASE,
 )
+DROP_COLUMN_RE = re.compile(
+    r"\bDROP\s+(?:"
+    r"COLUMN\b(?:\s+IF\s+EXISTS)?\s+(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)"
+    r"|(?!CONSTRAINT\b|DEFAULT\b|NOT\s+NULL\b|EXPRESSION\b|IDENTITY\b)"
+    r"(?:IF\s+EXISTS\s+)?(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)"
+    r")",
+    re.IGNORECASE,
+)
+SINGLE_QUOTED_LITERAL_RE = re.compile(r"'(?:''|[^'])*'")
 DEFAULT_CLAUSE_RE = re.compile(r"\bDEFAULT\b", re.IGNORECASE)
 CREATE_ROUTINE_RE = re.compile(
     r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE|TRIGGER)\b",
@@ -676,6 +685,25 @@ def lint_migration_text(
                         "`ALTER TABLE ... ALTER [COLUMN] ... [SET DATA] TYPE` adquire ACCESS "
                         "EXCLUSIVE e pode reescrever a tabela; aplique expand-and-contract com "
                         "nova coluna e backfill em lotes."
+                    ),
+                )
+            )
+
+        if (
+            RULE_UNSAFE_DROP_COLUMN not in allowed
+            and ALTER_TABLE_RE.search(text)
+            and DROP_COLUMN_RE.search(SINGLE_QUOTED_LITERAL_RE.sub("''", text))
+        ):
+            findings.append(
+                LintFinding(
+                    file=filename,
+                    line=stmt.start_line,
+                    rule=RULE_UNSAFE_DROP_COLUMN,
+                    message=(
+                        "`ALTER TABLE ... DROP [COLUMN]` adquire ACCESS EXCLUSIVE e quebra "
+                        "instâncias da aplicação que ainda leiam ou escrevam a coluna; confirme a "
+                        "conclusão da fase expand-and-contract e declare "
+                        "`-- zero-downtime-allow: UNSAFE_DROP_COLUMN` para prosseguir."
                     ),
                 )
             )
