@@ -117,6 +117,7 @@ GROUP_IX_CONSUMER_TEST_NODE_ID = (
 FALSIFIABILITY_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(29, 36))
 SAFE_MODIFICATION_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(36, 43))
 EXPERIMENTAL_RIGOR_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(43, 50))
+SECURITY_GOVERNANCE_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(50, 57))
 GROUP_V_CONSUMER_TEST_NODE_ID = (
     "scripts/tests/test_hcadg_contract.py::test_group_v_falsifiability_and_hypothesis_invariants"
 )
@@ -127,6 +128,10 @@ GROUP_VI_CONSUMER_TEST_NODE_ID = (
 GROUP_VII_CONSUMER_TEST_NODE_ID = (
     "scripts/tests/test_hcadg_contract.py::"
     "test_group_vii_experimental_rigor_and_oracle_isolation_invariants"
+)
+GROUP_VIII_CONSUMER_TEST_NODE_ID = (
+    "scripts/tests/test_hcadg_contract.py::"
+    "test_group_viii_security_and_governance_invariants"
 )
 EXPECTED_FAMILY_K_REPERTOIRE_MAPPING: dict[str, tuple[str, ...]] = {
     "HF-01": ("H88",),
@@ -1813,6 +1818,13 @@ def validate_group_vii_experimental_rigor(record: dict[str, Any]) -> None:
         raise ValueError(
             "HCADG-I49 violado: resultados devem ser reproduzíveis dentro das tolerâncias e condições declaradas"
         )
+
+
+def validate_group_viii_security_governance(record: dict[str, Any]) -> None:
+    """Contrato fail-closed para os invariantes do Grupo VIII (HCADG-I50..I56)."""
+    raise NotImplementedError(
+        "validate_group_viii_security_governance será implementado no commit 2"
+    )
 
 
 def validate_group_ix_epistemic_boundaries(record: dict[str, Any]) -> None:
