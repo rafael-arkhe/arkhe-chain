@@ -2999,6 +2999,27 @@ def _require_cli_commit_sha_match(
         )
 
 
+def _require_cli_adversarial_commit_sha_match(
+    *,
+    doc: Mapping[str, Any],
+    expected_commit_sha: str,
+    artifact_path: str,
+) -> None:
+    raw_commit_sha = doc.get("commit_sha")
+    if not isinstance(raw_commit_sha, str) or not _is_valid_commit_sha(raw_commit_sha):
+        raise IntegrityError(
+            f"{HOMOLOGATION_CLI_ADVERSARIAL_COMMIT_SHA_MISSING} "
+            f"(artifact=adversarial_coverage, expected={expected_commit_sha!r}, "
+            f"got={raw_commit_sha!r}, path={artifact_path!r})"
+        )
+    _require_cli_commit_sha_match(
+        artifact_kind="adversarial_coverage",
+        artifact_commit_sha=raw_commit_sha,
+        expected_commit_sha=expected_commit_sha,
+        artifact_path=artifact_path,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI reproduzível para consolidar artefatos locais na matriz ``G0–G12``.
 
@@ -3106,6 +3127,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"existing={adversarial_path!r}, duplicate={full_path!r})"
                     )
                 adversarial_report = _load_adversarial_coverage_report_dict(doc)
+                _require_cli_adversarial_commit_sha_match(
+                    doc=doc,
+                    expected_commit_sha=args.commit_sha,
+                    artifact_path=full_path,
+                )
                 adversarial_path = full_path
             elif schema == BENCHMARK_K1_K24_SCHEMA:
                 if benchmark_report is not None:
@@ -3144,8 +3170,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.adversarial_coverage is not None:
         adv_file = _resolve_artifact_file(args.adversarial_coverage, ADVERSARIAL_CATALOG_SCHEMA)
-        adversarial_report = _load_adversarial_coverage_report_dict(
-            _read_strict_json_object(adv_file)
+        adv_doc = _read_strict_json_object(adv_file)
+        adversarial_report = _load_adversarial_coverage_report_dict(adv_doc)
+        _require_cli_adversarial_commit_sha_match(
+            doc=adv_doc,
+            expected_commit_sha=args.commit_sha,
+            artifact_path=adv_file,
         )
         adversarial_path = adv_file
 

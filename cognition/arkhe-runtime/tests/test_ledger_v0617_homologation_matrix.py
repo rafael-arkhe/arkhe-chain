@@ -1614,7 +1614,7 @@ def test_homologation_cli_main_consolidates_real_artifacts_and_writes_valid_mani
     adv_report = evaluate_adversarial_coverage(adv_results)
     write_atomic_replace(
         str(art_dir / "adversarial_coverage_report.json"),
-        canonical_bytes(adv_report.to_dict()),
+        canonical_bytes({**adv_report.to_dict(), "commit_sha": _COMMIT_SHA}),
     )
 
     write_v0617_sha256_manifest(str(art_dir))
@@ -1903,7 +1903,7 @@ def test_homologation_cli_blocks_cross_commit_benchmark_artifact(tmp_path: Path)
     adv_report = evaluate_adversarial_coverage(adv_results)
     write_atomic_replace(
         str(art_dir / "adversarial_coverage_report.json"),
-        canonical_bytes(adv_report.to_dict()),
+        canonical_bytes({**adv_report.to_dict(), "commit_sha": _COMMIT_SHA}),
     )
 
     write_v0617_sha256_manifest(str(art_dir))
@@ -2301,11 +2301,11 @@ def test_homologation_cli_rejects_duplicate_schema_shadowing(tmp_path: Path) -> 
     dir_b.mkdir(parents=True, exist_ok=True)
     write_atomic_replace(
         str(dir_a / "a_adversarial_pass.json"),
-        canonical_bytes(adv_pass.to_dict()),
+        canonical_bytes({**adv_pass.to_dict(), "commit_sha": _COMMIT_SHA}),
     )
     write_atomic_replace(
         str(dir_b / "z_adversarial_empty.json"),
-        canonical_bytes(adv_empty.to_dict()),
+        canonical_bytes({**adv_empty.to_dict(), "commit_sha": _COMMIT_SHA}),
     )
 
     out_dup_3 = tmp_path / "out_dup_3"
