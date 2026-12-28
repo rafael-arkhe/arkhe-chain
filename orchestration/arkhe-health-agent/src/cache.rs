@@ -102,9 +102,31 @@ pub async fn run_probe_cycle(probers: &[Arc<dyn Prober>], cache_ttl_ms: u64) -> 
     }
 
     let mut indexed: Vec<(usize, ProbeResult)> = Vec::with_capacity(probers.len());
+    let mut seen = vec![false; probers.len()];
     while let Some(joined) = join_set.join_next().await {
         if let Ok(item) = joined {
+            if let Some(slot) = seen.get_mut(item.0) {
+                *slot = true;
+            }
             indexed.push(item);
+        }
+    }
+    let checked_at = unix_now_secs();
+    // Garante falha fechada (fail-closed) caso alguma tarefa de sonda entre em pânico ou seja cancelada.
+    for (idx, prober) in probers.iter().enumerate() {
+        if !seen[idx] {
+            indexed.push((
+                idx,
+                ProbeResult {
+                    name: prober.name().to_owned(),
+                    kind: prober.kind().to_owned(),
+                    scope: prober.scope(),
+                    ok: false,
+                    latency_ms: 0,
+                    checked_at,
+                    detail: "sonda interrompida por falha interna (fail-closed)".to_owned(),
+                },
+            ));
         }
     }
     indexed.sort_by_key(|(idx, _)| *idx);
@@ -112,7 +134,7 @@ pub async fn run_probe_cycle(probers: &[Arc<dyn Prober>], cache_ttl_ms: u64) -> 
     ProbeSnapshot {
         initialized: true,
         shutting_down: false,
-        checked_at: unix_now_secs(),
+        checked_at,
         cache_ttl_ms,
         results: indexed.into_iter().map(|(_, r)| r).collect(),
     }

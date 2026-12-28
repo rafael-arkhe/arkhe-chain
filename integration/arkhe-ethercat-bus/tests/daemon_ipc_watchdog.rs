@@ -1199,12 +1199,230 @@ fn ipc_daemon_rejects_oversized_frame_without_newline_fail_closed() {
 #[cfg(feature = "sim-test-only")]
 #[test]
 fn concurrent_submit_timeout_and_step_budget_never_leaks_slots_or_races() {
+    use arkhe_ethercat_bus::daemon::SimIpcCommandPool;
+    use arkhe_ethercat_bus::{MAX_CONTROL_SLOTS_PER_TICK, MAX_STEP_ACTIONS_PER_TICK};
+    use arkhe_safety_mcu::{CanFdCommandKind, CanFdIntentFrame};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    #[cfg(target_os = "linux")]
+    let _guard = ALLOC_TRACKER_LOCK.lock().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("pool_stress.sock");
+    let signing_key = SigningKey::from_bytes(&[93u8; 32]);
+    let sample_auth = build_signed_auth(&sock, &signing_key, 5_000, 20_000);
+
+    let pool = Arc::new(SimIpcCommandPool::new());
+    let stop_rt = Arc::new(AtomicBool::new(false));
+    let rt_ready = Arc::new(AtomicBool::new(false));
+    let drained_total = Arc::new(AtomicU64::new(0));
+    let drained_steps = Arc::new(AtomicU64::new(0));
+
+    #[cfg(target_os = "linux")]
+    {
+        RT_ALLOC_COUNT.store(0, Ordering::SeqCst);
+        RT_DEALLOC_COUNT.store(0, Ordering::SeqCst);
+        TRACKED_RT_TID.store(0, Ordering::SeqCst);
+    }
+
+    let pool_rt = Arc::clone(&pool);
+    let stop_rt_bg = Arc::clone(&stop_rt);
+    let rt_ready_bg = Arc::clone(&rt_ready);
+    let drained_total_bg = Arc::clone(&drained_total);
+    let drained_steps_bg = Arc::clone(&drained_steps);
+
+    let rt_thread = thread::spawn(move || {
+        #[cfg(target_os = "linux")]
+        {
+            let tid = unsafe { libc::pthread_self() } as u64;
+            TRACKED_RT_TID.store(tid, Ordering::SeqCst);
+        }
+        rt_ready_bg.store(true, Ordering::Release);
+
+        let mut cursor = 0usize;
+        while !stop_rt_bg.load(Ordering::Acquire) {
+            let drained = pool_rt.drain_bounded(
+                &mut cursor,
+                MAX_CONTROL_SLOTS_PER_TICK,
+                MAX_STEP_ACTIONS_PER_TICK,
+                |is_step| {
+                    if is_step {
+                        drained_steps_bg.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // Pequeno atraso sem alocação para ampliar a janela de corrida em `SLOT_PROCESSING`.
+                    let spin_until = Instant::now() + Duration::from_micros(25);
+                    while Instant::now() < spin_until {
+                        std::hint::spin_loop();
+                    }
+                },
+            );
+            if drained > 0 {
+                drained_total_bg.fetch_add(drained as u64, Ordering::Relaxed);
+            } else {
+                thread::sleep(Duration::from_micros(50));
+            }
+        }
+
+        // Dreno final para garantir que nenhum slot em andamento fique pendente antes do encerramento.
+        let _ = pool_rt.drain_bounded(
+            &mut cursor,
+            MAX_CONTROL_SLOTS_PER_TICK,
+            MAX_STEP_ACTIONS_PER_TICK,
+            |_| {},
+        );
+
+        #[cfg(target_os = "linux")]
+        TRACKED_RT_TID.store(0, Ordering::SeqCst);
+    });
+
+    while !rt_ready.load(Ordering::Acquire) {
+        std::hint::spin_loop();
+    }
+
+    let ok_count = Arc::new(AtomicU64::new(0));
+    let timeout_or_closed_count = Arc::new(AtomicU64::new(0));
+
+    let frame = CanFdIntentFrame {
+        kind: CanFdCommandKind::Actuate33Dof,
+        sequence: 1,
+        intent_digest: [0x22; 32],
+        proceed_token: None,
+    };
+    let cmds = [JointCommand::default(); DOF_COUNT];
+
+    // Fase 1: múltiplos produtores concorrentes com timeouts curtos e StepAction acima de `max_step_actions`.
+    let mut phase1_handles = Vec::new();
+    for worker_id in 0..10usize {
+        let p = Arc::clone(&pool);
+        let ok_c = Arc::clone(&ok_count);
+        let cancel_c = Arc::clone(&timeout_or_closed_count);
+        let auth_template = sample_auth.clone();
+        phase1_handles.push(thread::spawn(move || {
+            for iter in 0..80u64 {
+                let timeout =
+                    Duration::from_micros(15 + ((iter * 17 + worker_id as u64 * 13) % 90));
+                let res = match worker_id % 3 {
+                    0 => p.submit_step_action(frame, cmds, timeout),
+                    1 => p.submit_heartbeat(timeout),
+                    _ => p.submit_authorize(Box::new(auth_template.clone()), timeout),
+                };
+                match res {
+                    Ok(()) => {
+                        ok_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err("rt_timeout" | "rt_pool_full") => {
+                        cancel_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(other) => panic!("erro inesperado na fase 1 do pool IPC: {other}"),
+                }
+            }
+        }));
+    }
+
+    for h in phase1_handles {
+        h.join().unwrap();
+    }
+
+    // Aguarda um breve intervalo para o laço RT concluir qualquer slot abandonado em voo.
+    let settle_deadline = Instant::now() + Duration::from_millis(250);
+    while pool.busy_slots() != 0 && Instant::now() < settle_deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        pool.busy_slots(),
+        0,
+        "nenhum slot deve permanecer preso após timeouts concorrentes na fase 1"
+    );
+
+    // Fase 2: estresse concorrente interrompido por `close()` em voo (testa `self.closed` sob
+    // `SLOT_PENDING`, `SLOT_PROCESSING` e `SLOT_DONE`, garantindo zero `SLOT_DONE` órfão).
+    let mut phase2_handles = Vec::new();
+    for worker_id in 0..8usize {
+        let p = Arc::clone(&pool);
+        let ok_c = Arc::clone(&ok_count);
+        let cancel_c = Arc::clone(&timeout_or_closed_count);
+        let auth_template = sample_auth.clone();
+        phase2_handles.push(thread::spawn(move || {
+            for iter in 0..60u64 {
+                let timeout =
+                    Duration::from_micros(30 + ((iter * 11 + worker_id as u64 * 7) % 120));
+                let res = match worker_id % 3 {
+                    0 => p.submit_step_action(frame, cmds, timeout),
+                    1 => p.submit_heartbeat(timeout),
+                    _ => p.submit_authorize(Box::new(auth_template.clone()), timeout),
+                };
+                match res {
+                    Ok(()) => {
+                        ok_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err("rt_timeout" | "rt_pool_full" | "daemon_unavailable") => {
+                        cancel_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(other) => panic!("erro inesperado na fase 2 do pool IPC: {other}"),
+                }
+            }
+        }));
+    }
+
+    thread::sleep(Duration::from_millis(2));
+    pool.close();
+
+    for h in phase2_handles {
+        h.join().unwrap();
+    }
+
+    // Deixa a thread RT reciclar eventuais slots `SLOT_ABANDONED` antes de encerrar.
+    let close_settle_deadline = Instant::now() + Duration::from_millis(250);
+    while pool.busy_slots() != 0 && Instant::now() < close_settle_deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    stop_rt.store(true, Ordering::Release);
+    rt_thread.join().unwrap();
+
+    assert_eq!(
+        pool.busy_slots(),
+        0,
+        "todos os slots do pool IPC devem voltar para SLOT_FREE após encerramento"
+    );
+    assert!(
+        ok_count.load(Ordering::Relaxed) > 0,
+        "o teste deve exercitar respostas concluídas com sucesso"
+    );
+    assert!(
+        timeout_or_closed_count.load(Ordering::Relaxed) > 0,
+        "o teste deve exercitar cancelamentos/abandonos por timeout ou fechamento"
+    );
+    assert!(
+        drained_total.load(Ordering::Relaxed) > 0 && drained_steps.load(Ordering::Relaxed) > 0,
+        "o consumidor RT deve drenar comandos gerais e StepAction sob contenção"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let rt_allocs = RT_ALLOC_COUNT.load(Ordering::SeqCst);
+        let rt_deallocs = RT_DEALLOC_COUNT.load(Ordering::SeqCst);
+        assert_eq!(
+            rt_allocs, 0,
+            "thread RT executou {rt_allocs} alocações no heap sob estresse de timeout/abandono"
+        );
+        assert_eq!(
+            rt_deallocs, 0,
+            "thread RT executou {rt_deallocs} desalocações no heap (auth_staging não deve ser descartado na thread RT)"
+        );
+    }
+}
+
+#[cfg(feature = "sim-test-only")]
+#[test]
+fn concurrent_daemon_step_budget_and_heartbeat_never_leaks_slots() {
     #[cfg(target_os = "linux")]
     let _guard = ALLOC_TRACKER_LOCK.lock().unwrap();
 
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("concurrent_step_budget_no_leak.sock");
-    let signing_key = SigningKey::from_bytes(&[93u8; 32]);
+    let signing_key = SigningKey::from_bytes(&[94u8; 32]);
     let verifying_key = signing_key.verifying_key().to_bytes();
 
     let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
@@ -1231,8 +1449,7 @@ fn concurrent_submit_timeout_and_step_budget_never_leaks_slots_or_races() {
     }; DOF_COUNT];
 
     // Múltiplas threads saturam o orçamento `MAX_STEP_ACTIONS_PER_TICK` (1 por tick de 1 ms),
-    // forçando devoluções `SLOT_PROCESSING -> SLOT_PENDING` enquanto Heartbeat e GetSnapshot
-    // competem pelos mesmos slots do pool fixo de 64 entradas.
+    // enquanto Heartbeat compete pelos mesmos slots do pool fixo de 64 entradas.
     let mut workers = Vec::new();
     for worker_idx in 0..4usize {
         let sock_clone = sock.clone();

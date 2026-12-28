@@ -33,6 +33,7 @@ use crate::evidential_persistence::{
     EvidentialPersistenceActor, PersistAppendPayload, MAX_MLDSA65_KEY_FILE_BYTES,
 };
 pub use crate::evidential_persistence::{AnchorPersistence, FileAnchorStore};
+use crate::ledger::SqliteDurabilityPolicy;
 
 /// Contexto canônico de separação de domínio FIPS 204 para recibos IPC evidenciais
 /// com `WorkloadIdentity` vinculada obrigatoriamente.
@@ -554,8 +555,11 @@ impl EvidentialService {
         .await
     }
 
-    /// Abre (ou cria) o serviço evidencial com WAL SQLite dedicado, reidrata `WormGraph`
-    /// e aplica o [`EvidentialPersistenceEnvelope`] explícito em modo fail-closed.
+    /// Abre (ou cria) o serviço evidencial com WAL SQLite dedicado, aplica e verifica a política
+    /// de durabilidade via [`crate::ledger::SqliteDurabilityPolicy::apply_and_verify`], reidrata
+    /// o `WormGraph` com validação fail-closed de integridade (`record_hash`, `mmr_root`,
+    /// `leaf_index`, `workload_identity_json` e `anchor_ref`) e aplica o
+    /// [`EvidentialPersistenceEnvelope`] explícito em modo fail-closed.
     pub async fn open_with_envelope(
         db_path: &Path,
         signing_key: EvidentialSigningKey,
@@ -584,11 +588,13 @@ impl EvidentialService {
             let conn = Connection::open(&db_path_owned).map_err(|e| {
                 EvidentialError::WalSqlite(format!("falha ao abrir WAL SQLite: {e}"))
             })?;
+            SqliteDurabilityPolicy::apply_and_verify(&conn).map_err(|e| {
+                EvidentialError::WalSqlite(format!(
+                    "política de durabilidade SQLite WAL violada: {e}"
+                ))
+            })?;
             conn.execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA synchronous = FULL;
-                 PRAGMA foreign_keys = ON;
-                 CREATE TABLE IF NOT EXISTS evidential_records (
+                "CREATE TABLE IF NOT EXISTS evidential_records (
                      seq INTEGER PRIMARY KEY AUTOINCREMENT,
                      record_hash TEXT UNIQUE NOT NULL,
                      envelope_json TEXT NOT NULL,
@@ -610,33 +616,109 @@ impl EvidentialService {
                 })?;
             }
 
-            let mut persisted_envelopes: Vec<EvidenceEnvelope> = Vec::new();
+            struct PersistedEvidentialRow {
+                record_hash: String,
+                envelope: EvidenceEnvelope,
+                mmr_root: String,
+                leaf_index: usize,
+            }
+
+            let mut persisted_rows: Vec<PersistedEvidentialRow> = Vec::new();
             {
                 let mut stmt = conn
-                    .prepare("SELECT envelope_json FROM evidential_records ORDER BY seq ASC")
+                    .prepare(
+                        "SELECT record_hash, envelope_json, workload_identity_json, mmr_root, leaf_index, anchor_ref
+                         FROM evidential_records
+                         ORDER BY seq ASC",
+                    )
                     .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
                 let rows = stmt
-                    .query_map([], |row| row.get::<_, String>(0))
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, i64>(4)?,
+                            row.get::<_, String>(5)?,
+                        ))
+                    })
                     .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
                 for row in rows {
-                    let raw = row.map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
-                    let env: EvidenceEnvelope = serde_json::from_str(&raw).map_err(|e| {
-                        EvidentialError::WalSqlite(format!("envelope corrompido no WAL: {e}"))
+                    let (
+                        record_hash,
+                        raw_envelope_json,
+                        raw_workload_identity_json,
+                        mmr_root,
+                        raw_leaf_index,
+                        anchor_ref,
+                    ) = row.map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
+                    let leaf_index = usize::try_from(raw_leaf_index).map_err(|_| {
+                        EvidentialError::WalSqlite(format!(
+                            "leaf_index inválido no WAL evidencial: {raw_leaf_index}"
+                        ))
                     })?;
-                    persisted_envelopes.push(env);
+                    let envelope: EvidenceEnvelope = serde_json::from_str(&raw_envelope_json)
+                        .map_err(|e| {
+                            EvidentialError::WalSqlite(format!("envelope corrompido no WAL: {e}"))
+                        })?;
+                    let workload_identity: WorkloadIdentity =
+                        serde_json::from_str(&raw_workload_identity_json).map_err(|e| {
+                            EvidentialError::WalSqlite(format!(
+                                "WorkloadIdentity corrompida no WAL: {e}"
+                            ))
+                        })?;
+                    workload_identity.validate().map_err(|e| {
+                        EvidentialError::WalSqlite(format!("WorkloadIdentity inválida no WAL: {e}"))
+                    })?;
+                    if anchor_ref.trim().is_empty() || anchor_ref == "PENDING_ANCHOR" {
+                        return Err(EvidentialError::WalSqlite(format!(
+                            "anchor_ref inválido ou pendente no WAL evidencial (leaf_index={leaf_index})"
+                        )));
+                    }
+                    persisted_rows.push(PersistedEvidentialRow {
+                        record_hash,
+                        envelope,
+                        mmr_root,
+                        leaf_index,
+                    });
                 }
             }
-            Ok::<_, EvidentialError>((conn, persisted_envelopes))
+            Ok::<_, EvidentialError>((conn, persisted_rows))
         })
         .await
         .map_err(|_| EvidentialError::PersistenceActorUnavailable)??;
 
         let graph = WormGraph::new();
-        for env in persisted_envelopes {
+        for (expected_leaf_index, row) in persisted_envelopes.into_iter().enumerate() {
+            if row.leaf_index != expected_leaf_index {
+                return Err(EvidentialError::WalSqlite(format!(
+                    "leaf_index divergente na reidratação do WAL evidencial (esperado={expected_leaf_index}, armazenado={})",
+                    row.leaf_index
+                )));
+            }
+            let canonical_hash = WormGraph::compute_record_hash(&row.envelope);
+            if row.envelope.record_hash != canonical_hash
+                || row.record_hash != row.envelope.record_hash.to_hex()
+            {
+                return Err(EvidentialError::WalSqlite(format!(
+                    "record_hash divergente na reidratação do WAL evidencial (leaf_index={expected_leaf_index}, armazenado={}, envelope={}, canônico={})",
+                    row.record_hash,
+                    row.envelope.record_hash.to_hex(),
+                    canonical_hash.to_hex()
+                )));
+            }
             graph
-                .append_verified(env)
+                .append_verified(row.envelope)
                 .await
                 .map_err(EvidentialError::WormGraph)?;
+            let actual_mmr_root = graph.mmr_root().await.to_hex();
+            if row.mmr_root != actual_mmr_root {
+                return Err(EvidentialError::WalSqlite(format!(
+                    "mmr_root divergente na reidratação do WAL evidencial (leaf_index={expected_leaf_index}, armazenado={}, esperado={actual_mmr_root})",
+                    row.mmr_root
+                )));
+            }
         }
 
         let committed_leaf_count = graph.mmr_len().await;
@@ -762,6 +844,21 @@ impl EvidentialService {
                 return Err(EvidentialError::WorkloadIdentityMismatch);
             }
             let mmr_len = self.graph.mmr_len().await;
+            if leaf_index >= mmr_len {
+                return Err(EvidentialError::WalSqlite(format!(
+                    "leaf_index fora de faixa sob retry idempotente (leaf_index={leaf_index}, mmr_len={mmr_len})"
+                )));
+            }
+            if leaf_index + 1 == mmr_len {
+                let tip_root = self.graph.mmr_root().await;
+                if mmr_root != tip_root {
+                    return Err(EvidentialError::WalSqlite(format!(
+                        "mmr_root divergente no topo do WormGraph sob retry idempotente (armazenado={}, esperado={})",
+                        mmr_root.to_hex(),
+                        tip_root.to_hex()
+                    )));
+                }
+            }
             return self.sign_receipt(id, mmr_root, mmr_len, leaf_index, anchor_ref, persisted_wi);
         }
 
