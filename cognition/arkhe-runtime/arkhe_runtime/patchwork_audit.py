@@ -1547,8 +1547,22 @@ def _parse_junit_xml_passing_testcases(
 ) -> tuple[tuple[str, str, str], ...]:
     """Lê e valida fail-closed um relatório JUnit XML (`xml.etree.ElementTree` stdlib).
 
-    Rejeita XML malformado, declarações DOCTYPE/ENTITY, suíte vazia (`tests=0`) e qualquer
-    `<failure>`, `<error>` ou `<skipped>` em nível de `<testsuite>` ou `<testcase>`.
+    Contrato fail-closed em passagem única ``O(E)`` em tempo e ``O(T)`` em espaço:
+    - Rejeita XML malformado, declarações ``<!DOCTYPE``/``<!ENTITY`` e raiz fora de
+      ``<testsuites>``/``<testsuite>`` (``reason="invalid_junit_xml"``).
+    - Verifica ``failures``, ``errors``, ``skipped`` e ``disabled`` tanto no elemento raiz
+      ``<testsuites>`` quanto em todos os ``<testsuite>``, rejeitando qualquer valor ``> 0``
+      (``reason="junit_xml_contains_failures_or_skipped"``).
+    - Proíbe globalmente qualquer elemento descendente na árvore com tag local em
+      ``{"failure", "error", "skipped"}`` — inclusive fora de ``<testcase>``, como erros de
+      coleta sob ``<testsuite>`` ou ``<testsuites>``
+      (``reason="junit_xml_contains_failures_or_skipped"``).
+    - Exige integridade de contagem ``tests``: para cada ``<testsuite>`` folha (sem
+      ``<testsuite>`` aninhado) que declare ``tests``, exige ``declared_tests == len(direct_testcases)``;
+      para ``<testsuites>`` que declare ``tests``, exige ``declared_tests == len(all_testcases)``,
+      rejeitando truncamento ou divergência (``reason="invalid_junit_xml"``).
+    - Rejeita suíte vazia (sem ``<testsuite>``, ``tests=0`` ou nenhum ``<testcase>``)
+      (``reason="empty_junit_testsuite"``).
     """
     try:
         raw_xml = Path(junit_xml_path).read_text(encoding="utf-8")
