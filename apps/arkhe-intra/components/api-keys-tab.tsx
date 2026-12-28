@@ -668,6 +668,15 @@ export function ApiKeysTab() {
                   />
                   <span>Ocultar revogadas</span>
                 </label>
+                {hasActiveApiKeyFilters(filters) ? (
+                  <button
+                    type="button"
+                    className="button secondary"
+                    onClick={clearFilters}
+                  >
+                    Limpar filtros
+                  </button>
+                ) : null}
               </div>
               <span className="api-keys-count" aria-live="polite">
                 Exibindo {filteredKeys.length} de {keys.length} {keys.length === 1 ? 'chave' : 'chaves'}
