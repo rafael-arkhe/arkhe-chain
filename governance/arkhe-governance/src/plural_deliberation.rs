@@ -17,10 +17,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// Versão canônica do schema de atestado de deliberação plural (`P-04`).
-pub const PLURAL_DELIBERATION_SCHEMA_VERSION: &str = "arkhe.p04.plural_deliberation.v1";
+pub const PLURAL_DELIBERATION_SCHEMA_VERSION: &str = "arkhe.p04.plural_deliberation.v2";
 
 /// Domínio de separação canônico compartilhado entre Rust e Solidity.
-pub const PLURAL_DELIBERATION_DOMAIN_TAG: &[u8] = b"ARKHE:P04:PLURAL_DELIBERATION:v1";
+pub const PLURAL_DELIBERATION_DOMAIN_TAG: &[u8] = b"ARKHE:P04:PLURAL_DELIBERATION:v2";
 
 /// Domínio de separação canônico para derivação determinística de `proposal_id`
 /// a partir de `parameters_digest` e `proposal_salt`.
@@ -47,6 +47,7 @@ pub struct PluralDeliberationAttestation {
     pub schema_version: String,
     pub proposal_id: [u8; 32],
     pub policy_digest: [u8; 32],
+    pub execution_digest: [u8; 32],
     pub bridging_score_bps: u16,
     pub group_count: u16,
     pub min_group_support_bps: u16,
@@ -63,10 +64,11 @@ impl PluralDeliberationAttestation {
     /// e `DataCoalitionTreasury.sol`.
     pub fn compute_digest(&self) -> [u8; 32] {
         let domain_hash: [u8; 32] = Keccak256::digest(PLURAL_DELIBERATION_DOMAIN_TAG).into();
-        let mut encoded = Vec::with_capacity(11 * 32);
+        let mut encoded = Vec::with_capacity(12 * 32);
         encoded.extend_from_slice(&domain_hash);
         encoded.extend_from_slice(&self.proposal_id);
         encoded.extend_from_slice(&self.policy_digest);
+        encoded.extend_from_slice(&self.execution_digest);
         push_abi_u64(&mut encoded, u64::from(self.bridging_score_bps));
         push_abi_u64(&mut encoded, u64::from(self.group_count));
         push_abi_u64(&mut encoded, u64::from(self.min_group_support_bps));
@@ -134,6 +136,8 @@ pub enum PluralDeliberationError {
     ProposalMismatch,
     ProposalPreimageMismatch,
     PolicyDigestMismatch,
+    ZeroExecutionDigest,
+    ExecutionDigestMismatch,
     DigestMismatch,
     UnknownKeyId(String),
     InvalidSignature,
@@ -166,6 +170,15 @@ impl fmt::Display for PluralDeliberationError {
             }
             Self::PolicyDigestMismatch => {
                 write!(f, "FAIL_CLOSED: policy_digest diverge do PolicyBinding ativo")
+            }
+            Self::ZeroExecutionDigest => {
+                write!(f, "FAIL_CLOSED: execution_digest ausente (zero)")
+            }
+            Self::ExecutionDigestMismatch => {
+                write!(
+                    f,
+                    "FAIL_CLOSED: execution_digest diverge do parameters_digest do WorkIntent"
+                )
             }
             Self::DigestMismatch => {
                 write!(f, "FAIL_CLOSED: attestation_digest adulterado ou inconsistente")
@@ -233,6 +246,7 @@ pub fn derive_proposal_id(parameters_digest: Digest32, proposal_salt: [u8; 32]) 
 pub fn verify_signed_attestation(
     signed: &SignedPluralDeliberationAttestation,
     expected_proposal: Digest32,
+    expected_execution_digest: Digest32,
     binding: &PolicyBinding,
     requirement: &PluralDeliberationRequirement,
     trust_store: &TrustStore,
@@ -249,6 +263,12 @@ pub fn verify_signed_attestation(
     }
     if att.policy_digest != binding.policy_digest.0 {
         return Err(PluralDeliberationError::PolicyDigestMismatch);
+    }
+    if att.execution_digest == [0u8; 32] || expected_execution_digest.0 == [0u8; 32] {
+        return Err(PluralDeliberationError::ZeroExecutionDigest);
+    }
+    if att.execution_digest != expected_execution_digest.0 {
+        return Err(PluralDeliberationError::ExecutionDigestMismatch);
     }
     if att.bridging_score_bps > BPS_SCALE || att.min_group_support_bps > BPS_SCALE {
         return Err(PluralDeliberationError::InvalidBpsBounds);
@@ -417,6 +437,7 @@ impl PolicyResolver for DataCoalitionPolicyResolver {
             return match verify_signed_attestation(
                 &entry.signed,
                 expected_proposal,
+                intent.parameters_digest,
                 binding,
                 &self.requirement,
                 &self.trust_store,
@@ -448,6 +469,7 @@ mod tests {
             schema_version: PLURAL_DELIBERATION_SCHEMA_VERSION.to_string(),
             proposal_id: [0x11u8; 32],
             policy_digest: [0x22u8; 32],
+            execution_digest: [0x44u8; 32],
             bridging_score_bps: 7_500,
             group_count: 3,
             min_group_support_bps: 6_500,
@@ -461,7 +483,7 @@ mod tests {
         let digest = att.compute_digest();
         assert_eq!(
             hex::encode(digest),
-            "8369672e7b8955586e6ab8c493f7916220947ad355883c2fb0795a8b8a662eed"
+            "0929a2da8e9527184d6bdab31e46346009f0c9720ef7f2f4bccfe7f17c83e909"
         );
     }
 }
