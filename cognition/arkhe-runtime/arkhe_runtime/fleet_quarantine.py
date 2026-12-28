@@ -1106,7 +1106,16 @@ class HumanEscalationDecision:
 
 
 class HumanEscalationWindowTracker:
-    """Rastreador determinístico fail-closed de `HumanEscalationBudget` por janela temporal e SLA."""
+    """Rastreador determinístico fail-closed de `HumanEscalationBudget` por janela temporal e SLA.
+
+    Contrato de complexidade (índices auxiliares incrementais sob `self._lock`):
+    - `_window_telemetry_counts_locked()` e `resolve_escalation()`: `O(1)` em tempo e espaço
+      via contadores incrementais indexados por janela e `(window_id, scope)`.
+    - `_evaluate_locked()`, `_build_resolution_hold_decision_locked()` e `pending_escalations()`:
+      `O(P)` em tempo, onde `P` é o número de escalações pendentes ativas (`P <= max_pending_reviews`),
+      evitando scan linear `O(R)` sobre o histórico completo `self._records`.
+    - `self._records` permanece íntegro e imutável após resolução (*write-once*) para auditoria forense.
+    """
 
     def __init__(self, budget: HumanEscalationBudget) -> None:
         if not isinstance(budget, HumanEscalationBudget):
