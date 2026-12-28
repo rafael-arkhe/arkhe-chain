@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub const KMS_KEYRING_SCHEMA: &str = "arkhe-kms-keyring/v1";
 pub const OIDC_CONFIG_SCHEMA: &str = "arkhe-oidc-config/v1";
@@ -548,32 +548,78 @@ struct Bucket {
 pub struct TenantRateLimiter {
     capacity: f64,
     refill_per_second: f64,
+    max_buckets: usize,
     buckets: Mutex<HashMap<String, Bucket>>,
 }
 
 impl TenantRateLimiter {
+    /// Limite padrão de buckets mantidos em memória antes de aplicar evicção por idade.
+    pub const DEFAULT_MAX_BUCKETS: usize = 10_000;
+
     pub fn new(capacity: u64, refill_per_second: u64) -> anyhow::Result<Self> {
+        Self::with_max_buckets(capacity, refill_per_second, Self::DEFAULT_MAX_BUCKETS)
+    }
+
+    /// Cria um limitador de taxa por tenant com limite explícito de buckets em memória.
+    pub fn with_max_buckets(
+        capacity: u64,
+        refill_per_second: u64,
+        max_buckets: usize,
+    ) -> anyhow::Result<Self> {
         if capacity == 0 || refill_per_second == 0 {
             anyhow::bail!("rate limit capacity and refill_per_second must be >= 1");
+        }
+        if max_buckets == 0 {
+            anyhow::bail!("rate limit max_buckets must be >= 1");
         }
         Ok(Self {
             capacity: capacity as f64,
             refill_per_second: refill_per_second as f64,
+            max_buckets,
             buckets: Mutex::new(HashMap::new()),
         })
     }
 
+    fn lock_buckets(&self) -> MutexGuard<'_, HashMap<String, Bucket>> {
+        self.buckets.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn refilled_tokens(&self, bucket: &Bucket, now_ms: u64) -> f64 {
+        if now_ms > bucket.last_refill_ms {
+            let elapsed_secs = (now_ms - bucket.last_refill_ms) as f64 / 1000.0;
+            (bucket.tokens + elapsed_secs * self.refill_per_second).min(self.capacity)
+        } else {
+            bucket.tokens
+        }
+    }
+
     /// Consume 1 token for `tenant_key` at `now_ms` (milliseconds since epoch).
     pub fn check_at(&self, tenant_key: &str, now_ms: u64) -> RateLimitDecision {
-        let mut guard = self.buckets.lock().expect("rate limiter lock");
+        let mut guard = self.lock_buckets();
+        if !guard.contains_key(tenant_key) && guard.len() >= self.max_buckets {
+            guard.retain(|_, bucket| self.refilled_tokens(bucket, now_ms) < self.capacity);
+            while guard.len() >= self.max_buckets {
+                let Some(oldest_key) = guard
+                    .iter()
+                    .min_by(|(key_a, bucket_a), (key_b, bucket_b)| {
+                        bucket_a
+                            .last_refill_ms
+                            .cmp(&bucket_b.last_refill_ms)
+                            .then_with(|| key_a.cmp(key_b))
+                    })
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                guard.remove(&oldest_key);
+            }
+        }
         let bucket = guard.entry(tenant_key.to_string()).or_insert(Bucket {
             tokens: self.capacity,
             last_refill_ms: now_ms,
         });
         if now_ms > bucket.last_refill_ms {
-            let elapsed_secs = (now_ms - bucket.last_refill_ms) as f64 / 1000.0;
-            bucket.tokens =
-                (bucket.tokens + elapsed_secs * self.refill_per_second).min(self.capacity);
+            bucket.tokens = self.refilled_tokens(bucket, now_ms);
             bucket.last_refill_ms = now_ms;
         }
         if bucket.tokens >= 1.0 {
@@ -785,6 +831,65 @@ mod tests {
 
         // After 1000ms, tenant A refills 1 token.
         assert!(limiter.check_at("tenant-a", 2_000).allowed);
+    }
+
+    #[test]
+    fn rate_limiter_evicts_fully_refilled_first_then_oldest_bucket() {
+        assert!(TenantRateLimiter::with_max_buckets(2, 1, 0).is_err());
+
+        let limiter = TenantRateLimiter::with_max_buckets(2, 1, 2).unwrap();
+
+        // tenant-a consome 2 tokens em t=1_000 (fica vazio; só recarrega totalmente em t=3_000).
+        assert!(limiter.check_at("tenant-a", 1_000).allowed);
+        assert!(limiter.check_at("tenant-a", 1_000).allowed);
+        assert!(!limiter.check_at("tenant-a", 1_000).allowed);
+
+        // tenant-b consome 1 token em t=1_200 (recarrega totalmente em t=2_200).
+        assert!(limiter.check_at("tenant-b", 1_200).allowed);
+
+        // Em t=2_500, tenant-b já recarregou totalmente enquanto tenant-a ainda não.
+        // Ao entrar tenant-c, tenant-b deve ser removido primeiro, preservando tenant-a.
+        assert!(limiter.check_at("tenant-c", 2_500).allowed);
+        {
+            let guard = limiter.lock_buckets();
+            assert_eq!(guard.len(), 2);
+            assert!(guard.contains_key("tenant-a"));
+            assert!(!guard.contains_key("tenant-b"));
+            assert!(guard.contains_key("tenant-c"));
+        }
+
+        // Em t=2_600, nem tenant-a (last_refill_ms=1_000, 1.6 tokens) nem tenant-c
+        // (last_refill_ms=2_500, 1.1 tokens) estão totalmente recarregados.
+        // Ao entrar tenant-d, deve remover o bucket com menor last_refill_ms (tenant-a).
+        assert!(limiter.check_at("tenant-d", 2_600).allowed);
+        {
+            let guard = limiter.lock_buckets();
+            assert_eq!(guard.len(), 2);
+            assert!(!guard.contains_key("tenant-a"));
+            assert!(guard.contains_key("tenant-c"));
+            assert!(guard.contains_key("tenant-d"));
+        }
+    }
+
+    #[test]
+    fn rate_limiter_recovers_from_poisoned_mutex() {
+        let limiter = std::sync::Arc::new(TenantRateLimiter::with_max_buckets(2, 1, 4).unwrap());
+        assert!(limiter.check_at("tenant-before-panic", 1_000).allowed);
+
+        let cloned = std::sync::Arc::clone(&limiter);
+        let _ = std::thread::spawn(move || {
+            let _guard = cloned.buckets.lock().unwrap();
+            panic!("simulated panic while holding rate limiter lock");
+        })
+        .join();
+
+        assert!(limiter.buckets.is_poisoned());
+        // O limitador deve continuar operando sem panic após o lock ser envenenado.
+        let decision_same = limiter.check_at("tenant-before-panic", 1_000);
+        assert!(decision_same.allowed);
+        assert_eq!(decision_same.remaining, 0);
+        assert!(!limiter.check_at("tenant-before-panic", 1_000).allowed);
+        assert!(limiter.check_at("tenant-after-panic", 1_000).allowed);
     }
 
     #[test]
