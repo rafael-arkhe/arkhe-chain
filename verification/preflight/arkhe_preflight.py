@@ -201,6 +201,15 @@ def _normalize_nfc(obj):
 
 
 def canonical_bytes(obj) -> bytes:
+    """Serializa `obj` em bytes UTF-8 canônicos conforme V-01 / F0-I03 (`UTF-8 -> NFC -> RFC 8785 JCS`).
+
+    Conformidade obrigatória com ou sem o pacote opcional `rfc8785` instalado:
+    - Normalização Unicode NFC com rejeição fail-closed de UTF-8 inválido e colisões pós-NFC;
+    - Formatação numérica ECMAScript `Number::toString` (RFC 8785 §3.2.2.3, ex.: `1.0 -> 1`, `-0.0 -> 0`);
+    - Ordenação de chaves de objetos por code units UTF-16 big-endian (RFC 8785 §3.2.3);
+    - Preservação de tuplas como arrays JSON e rejeição fail-closed de `NaN`/`Infinity` e inteiros
+      fora da faixa segura IEEE-754 (`±9_007_199_254_740_991`).
+    """
     normalized = _normalize_nfc(obj)
     if rfc8785 is not None:
         return rfc8785.dumps(normalized)
