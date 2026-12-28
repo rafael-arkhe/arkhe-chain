@@ -1271,6 +1271,13 @@ test('test_api_keys_tab_syncs_filters_with_url_search_params', () => {
   );
 
   // 3b. Botão inline "Limpar filtros" dentro de .api-keys-toolbar condicionado a hasActiveApiKeyFilters(filters)
+  assert.equal(hasActiveApiKeyFilters(DEFAULT_API_KEY_FILTERS), false);
+  assert.equal(hasActiveApiKeyFilters({ ...DEFAULT_API_KEY_FILTERS, query: '   ' }), false);
+  assert.equal(hasActiveApiKeyFilters({ ...DEFAULT_API_KEY_FILTERS, query: 'prod' }), true);
+  assert.equal(hasActiveApiKeyFilters({ ...DEFAULT_API_KEY_FILTERS, environment: 'live' }), true);
+  assert.equal(hasActiveApiKeyFilters({ ...DEFAULT_API_KEY_FILTERS, status: 'active' }), true);
+  assert.equal(hasActiveApiKeyFilters({ ...DEFAULT_API_KEY_FILTERS, hideRevoked: true }), true);
+
   const toolbarMatch = tabSource.match(
     /<div className="api-keys-toolbar"[\s\S]*?<span className="api-keys-count"/,
   );
@@ -1279,6 +1286,11 @@ test('test_api_keys_tab_syncs_filters_with_url_search_params', () => {
     toolbarMatch[0],
     /hasActiveApiKeyFilters\(filters\)\s*\?[\s\S]*?<button[\s\S]*?onClick=\{clearFilters\}[\s\S]*?>\s*Limpar filtros\s*<\/button>/,
     '.api-keys-toolbar deve renderizar botão inline "Limpar filtros" condicionado a hasActiveApiKeyFilters(filters) usando clearFilters',
+  );
+  assert.match(
+    tabSource,
+    /<Empty title="Nenhuma chave corresponde aos filtros">[\s\S]*?onClick=\{clearFilters\}[\s\S]*?Limpar filtros[\s\S]*?<\/Empty>/,
+    'api-keys-tab.tsx deve reutilizar o handler unificado clearFilters no estado <Empty> sem duplicação inline',
   );
   const clearFilterButtonMatches =
     tabSource.match(/<button\b[^>]*\bonClick=\{clearFilters\}[^>]*>\s*Limpar filtros\s*<\/button>/g) ?? [];
