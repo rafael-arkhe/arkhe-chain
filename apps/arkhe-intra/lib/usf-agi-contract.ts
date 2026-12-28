@@ -14,6 +14,9 @@ export const USF_AGI_FREEZE_GATE_LABEL = 'Freeze Gate: NOT_AUTHORIZED' as const;
 export const USF_AGI_ORIGINAL_RC4_STATUS = 'NOT_RECOVERED' as const;
 export const USF_AGI_ORIGINAL_RC4_LABEL = 'ORIGINAL_RC4_SOURCE_127ED848 = NOT_RECOVERED' as const;
 export const USF_AGI_MAX_AGE_LIMIT_SECONDS = 86_400 as const;
+export const USF_AGI_MIN_CAUSAL_CONSISTENCY_VERIFIED = 0.85 as const;
+export const USF_AGI_MAX_ECE_VERIFIED = 0.05 as const;
+export const USF_AGI_MAX_BRIER_VERIFIED = 0.15 as const;
 
 export type UsfAgiViewId = 'cognition' | 'containment' | 'evaluation' | 'governance';
 

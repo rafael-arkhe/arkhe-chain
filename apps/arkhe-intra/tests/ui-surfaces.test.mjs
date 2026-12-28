@@ -6844,6 +6844,221 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     'INVALID',
   );
 
+  // Lacuna 1 (fail-closed): ECE/Brier acima do limiar ou jagged_frontier_detected=true com abstention_tau=VERIFIED
+  const badEceVerified = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 0 ? { ...dim, ece: agi.USF_AGI_MAX_ECE_VERIFIED + 0.05, abstention_tau: 'VERIFIED' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badEceVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dimensão com ECE acima de USF_AGI_MAX_ECE_VERIFIED e abstention_tau=VERIFIED deve retornar INVALID',
+  );
+
+  const badBrierVerified = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 1 ? { ...dim, brier: agi.USF_AGI_MAX_BRIER_VERIFIED + 0.05, abstention_tau: 'VERIFIED' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badBrierVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dimensão com Brier acima de USF_AGI_MAX_BRIER_VERIFIED e abstention_tau=VERIFIED deve retornar INVALID',
+  );
+
+  const badJaggedVerified = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 2 ? { ...dim, jagged_frontier_detected: true, abstention_tau: 'VERIFIED' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badJaggedVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dimensão com jagged_frontier_detected=true e abstention_tau=VERIFIED deve retornar INVALID',
+  );
+
+  // Controle positivo: jagged_frontier_detected=true com abstention_tau=HOLD é honesto e aceito
+  const honestJaggedHold = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 2 ? { ...dim, jagged_frontier_detected: true, ece: 0.12, abstention_tau: 'HOLD' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(honestJaggedHold), '2026-12-28T03:05:00Z').status,
+    'VERIFIED',
+    'dimensão degradada com abstention_tau=HOLD deve permanecer válida',
+  );
+
+  // Lacuna 2 (fail-closed): promoção (status=PROMOTED) sob quarentena L10, sem BN254 verificado ou sem tee_workload_id
+  const badPromotedQuarantine = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        {
+          ...validSnap.governance.model_registry[0],
+          operation: 'promote',
+          status: 'PROMOTED',
+          l10_quarantine: true,
+        },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badPromotedQuarantine), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'modelo PROMOTED sob l10_quarantine=true deve retornar INVALID',
+  );
+
+  const badPromotedNoBn254 = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        {
+          ...validSnap.governance.model_registry[0],
+          operation: 'promote',
+          status: 'PROMOTED',
+          bn254_proof_verified: false,
+        },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badPromotedNoBn254), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'modelo PROMOTED com bn254_proof_verified=false deve retornar INVALID',
+  );
+
+  const badPromotedNoTee = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        {
+          ...validSnap.governance.model_registry[0],
+          operation: 'promote',
+          status: 'PROMOTED',
+          tee_workload_id: '   ',
+        },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badPromotedNoTee), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'modelo PROMOTED com tee_workload_id vazio deve retornar INVALID',
+  );
+
+  // Controle positivo: PROMOTED com BN254 verificado, TEE preenchido e sem quarentena L10
+  const validPromoted = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        {
+          ...validSnap.governance.model_registry[0],
+          operation: 'promote',
+          status: 'PROMOTED',
+          l10_quarantine: false,
+          bn254_proof_verified: true,
+          tee_workload_id: 'wavs-sgx-workload-01',
+        },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(validPromoted), '2026-12-28T03:05:00Z').status,
+    'VERIFIED',
+    'modelo PROMOTED sem quarentena L10 e com BN254 + TEE válidos deve ser aceito',
+  );
+
+  // Lacuna 3 (fail-closed): orçamento negativo ou acima do limite no SafetyPlane
+  const badNegativeBudget = makeValidAgiSnapshot({
+    containment: {
+      ...validSnap.containment,
+      safety_plane: {
+        ...validSnap.containment.safety_plane,
+        budget_remaining_units: -1,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badNegativeBudget), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'safety_plane com budget_remaining_units negativo deve retornar INVALID',
+  );
+
+  const badExcessBudget = makeValidAgiSnapshot({
+    containment: {
+      ...validSnap.containment,
+      safety_plane: {
+        ...validSnap.containment.safety_plane,
+        budget_remaining_units: validSnap.containment.safety_plane.budget_limit_units + 1,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badExcessBudget), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'safety_plane com budget_remaining_units acima de budget_limit_units deve retornar INVALID',
+  );
+
+  // Lacuna 4 (fail-closed): consistência causal contrafactual abaixo do limiar com VERIFIED ou fora de [0, 1]
+  const badCausalVerified = makeValidAgiSnapshot({
+    cognition: {
+      ...validSnap.cognition,
+      dream_rsi: {
+        ...validSnap.cognition.dream_rsi,
+        consolidation_tau: 'VERIFIED',
+        causal_counterfactual_consistency: agi.USF_AGI_MIN_CAUSAL_CONSISTENCY_VERIFIED - 0.1,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badCausalVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dream_rsi com causal_counterfactual_consistency abaixo do limiar e consolidation_tau=VERIFIED deve retornar INVALID',
+  );
+
+  const badCausalOutOfRange = makeValidAgiSnapshot({
+    cognition: {
+      ...validSnap.cognition,
+      dream_rsi: {
+        ...validSnap.cognition.dream_rsi,
+        consolidation_tau: 'HOLD',
+        causal_counterfactual_consistency: 1.25,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badCausalOutOfRange), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dream_rsi com causal_counterfactual_consistency fora de [0, 1] deve retornar INVALID',
+  );
+
+  // Controle positivo: consistência causal baixa com consolidation_tau=HOLD é honesta e aceita
+  const honestCausalHold = makeValidAgiSnapshot({
+    cognition: {
+      ...validSnap.cognition,
+      dream_rsi: {
+        ...validSnap.cognition.dream_rsi,
+        consolidation_tau: 'HOLD',
+        causal_counterfactual_consistency: 0.6,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(honestCausalHold), '2026-12-28T03:05:00Z').status,
+    'VERIFIED',
+    'dream_rsi com consistência causal baixa e consolidation_tau=HOLD deve permanecer válido',
+  );
+
   // 2. Validadores fail-closed dos modais
   const dispatchBlockedFreeze = agi.validateAgiDispatchAction({
     actionScope: 'usf://agi/cognition/eval',
