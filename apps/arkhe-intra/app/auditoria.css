@@ -787,6 +787,35 @@
   outline-offset: 2px;
 }
 
+.comparator-swap-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 8px 12px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--arkhe-input-border);
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.comparator-swap-btn:hover:not(:disabled) {
+  background: var(--arkhe-surface-low);
+}
+
+.comparator-swap-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.comparator-swap-btn:focus-visible {
+  outline: 3px solid var(--arkhe-focus-ring);
+  outline-offset: 2px;
+}
+
 .comparator-layout-tabs {
   display: inline-flex;
   border: 1px solid var(--arkhe-input-border);

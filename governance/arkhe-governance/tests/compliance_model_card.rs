@@ -468,13 +468,41 @@ fn pol_g1_concentration_card_fails_closed_on_missing_dimension() {
         );
     }
 
-    // Fail-closed: região fora da allowlist e bps acima de 10_000 devem ser rejeitados.
+    assert_eq!(
+        compute_hhi_bps(&[10_000, 0]),
+        Err(PoliticalEconomyError::OutOfRangeBps {
+            field: "shares_bps".to_string(),
+            value: 0,
+        })
+    );
+
+    // Fail-closed: região fora da allowlist e bps fora de 1..=10_000 devem ser rejeitados.
     let mut bad_region = valid_snapshot.clone();
     bad_region.region = "unlisted-region-tenant-42".to_string();
     assert_eq!(
         SignedConcentrationCard::issue(&bad_region, "gov-key-v1", &signing_key),
         Err(PoliticalEconomyError::UnlistedRegion {
             region: "unlisted-region-tenant-42".to_string(),
+        })
+    );
+
+    let mut zero_hhi = valid_snapshot.clone();
+    zero_hhi.dimensions[0].hhi_bps = 0;
+    assert_eq!(
+        SignedConcentrationCard::issue(&zero_hhi, "gov-key-v1", &signing_key),
+        Err(PoliticalEconomyError::OutOfRangeBps {
+            field: "market.hhi_bps".to_string(),
+            value: 0,
+        })
+    );
+
+    let mut zero_top_share = valid_snapshot.clone();
+    zero_top_share.dimensions[0].top_actor_share_bps = 0;
+    assert_eq!(
+        SignedConcentrationCard::issue(&zero_top_share, "gov-key-v1", &signing_key),
+        Err(PoliticalEconomyError::OutOfRangeBps {
+            field: "market.top_actor_share_bps".to_string(),
+            value: 0,
         })
     );
 

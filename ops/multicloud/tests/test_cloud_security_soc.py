@@ -459,6 +459,79 @@ def test_soc_ai_atlas_scrape_and_alertmanager_tenant_grouping() -> None:
             "telemetry-blindspot"
         )
 
+    # Contrato do produtor: arkhe_rag_chaff_rejections_total (arkhe-ask) não emite label tenant_id.
+    # ArkheSocRagChaffPoisoningSpike não deve interpolar labels ausentes no produtor nem depender
+    # de labels sintéticos inexistentes nos fixtures promtool.
+    assert "ArkheSocRagChaffPoisoningSpike" in alerts_by_name, (
+        "Alerta obrigatório `ArkheSocRagChaffPoisoningSpike` ausente em soc-security-rules.yml."
+    )
+    chaff_rule = alerts_by_name["ArkheSocRagChaffPoisoningSpike"]
+    chaff_annotations = chaff_rule.get("annotations") or {}
+    for ann_key, ann_val in chaff_annotations.items():
+        assert "$labels.tenant_id" not in str(ann_val), (
+            f"Anotação `{ann_key}` de `ArkheSocRagChaffPoisoningSpike` não deve interpolar "
+            "`$labels.tenant_id` (label ausente no produtor `arkhe_rag_chaff_rejections_total`)."
+        )
+    chaff_summary = str(chaff_annotations.get("summary") or "")
+    chaff_description = str(chaff_annotations.get("description") or "")
+    assert "{{ $labels.instance }}" in chaff_summary, (
+        "Anotação `summary` de `ArkheSocRagChaffPoisoningSpike` deve interpolar "
+        "`{{ $labels.instance }}` compatível com o scrape real de `arkhe-ask`."
+    )
+    assert "logs estruturados de ingestão" in chaff_description.lower(), (
+        "Anotação `description` de `ArkheSocRagChaffPoisoningSpike` deve orientar a consulta "
+        "aos logs estruturados de ingestão para identificação do tenant."
+    )
+
+    promtool_test_doc = yaml.safe_load(
+        (PROMETHEUS / "soc-security-rules.test.yml").read_text(encoding="utf-8")
+    )
+    chaff_series_found = False
+    chaff_exp_alert_found = False
+    for test_block in promtool_test_doc.get("tests") or []:
+        if not isinstance(test_block, dict):
+            continue
+        for item in test_block.get("input_series") or []:
+            if not isinstance(item, dict):
+                continue
+            series_expr = str(item.get("series") or "")
+            if series_expr.startswith("arkhe_rag_chaff_rejections_total"):
+                chaff_series_found = True
+                assert "tenant_id=" not in series_expr, (
+                    "Fixture promtool de `arkhe_rag_chaff_rejections_total` não deve usar "
+                    f"label sintético `tenant_id`: {series_expr}"
+                )
+                assert 'instance="arkhe-ask:3000"' in series_expr, (
+                    "Fixture promtool de `arkhe_rag_chaff_rejections_total` deve usar "
+                    f'`instance="arkhe-ask:3000"` compatível com prometheus.yml: {series_expr}'
+                )
+        for case in test_block.get("alert_rule_test") or []:
+            if not isinstance(case, dict) or case.get("alertname") != (
+                "ArkheSocRagChaffPoisoningSpike"
+            ):
+                continue
+            for exp_alert in case.get("exp_alerts") or []:
+                if not isinstance(exp_alert, dict):
+                    continue
+                chaff_exp_alert_found = True
+                exp_labels = exp_alert.get("exp_labels") or {}
+                exp_annotations = exp_alert.get("exp_annotations") or {}
+                assert "tenant_id" not in exp_labels, (
+                    "`exp_labels` de `ArkheSocRagChaffPoisoningSpike` não deve conter `tenant_id`."
+                )
+                assert exp_labels.get("instance") == "arkhe-ask:3000"
+                assert exp_annotations.get("summary") == chaff_summary.replace(
+                    "{{ $labels.instance }}", "arkhe-ask:3000"
+                )
+                assert exp_annotations.get("description") == chaff_description
+    assert chaff_series_found, (
+        "Série `arkhe_rag_chaff_rejections_total` ausente em ops/prometheus/soc-security-rules.test.yml."
+    )
+    assert chaff_exp_alert_found, (
+        "Caso positivo de `ArkheSocRagChaffPoisoningSpike` ausente em "
+        "ops/prometheus/soc-security-rules.test.yml."
+    )
+
     runbooks = ROOT / "ops/runbooks"
 
     # Negativo 1: remover job arkhe-serving-gateway ou arkhe-ask deve falhar fail-closed
