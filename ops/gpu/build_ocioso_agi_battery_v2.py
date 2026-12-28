@@ -20,20 +20,11 @@ import lzma
 import math
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-_SCRIPTS_DIR = str(REPO_ROOT / "scripts")
-if _SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPTS_DIR)
-
-from verify_federation_contract import (  # noqa: E402
-    STRICT_JSON_REASON_NON_FINITE,
-    StrictJsonF01Error,
-    loads_strict_json,
-)
-
 ORACLE_PATH = REPO_ROOT / "ops" / "gpu" / "copresence_oracle.py"
 FIXTURES_PATH = REPO_ROOT / "eval" / "fixtures" / "actiongate_l2_copresence_v1.json"
 MAX_OCIOSO_CMD_LEN = 8000
@@ -197,19 +188,71 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _reject_non_finite_constant(value: str) -> Any:
+    raise ValueError(f"valor JSON nao finito: {value}")
+
+
+def _parse_strict_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"valor JSON nao finito (overflow IEEE-754): {token!r}")
+    return value
+
+
+def _validate_decoded_json_utf8_iterative(root: Any) -> None:
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError("string JSON decodificada com surrogate/UTF-8 invalido") from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError("chave JSON com surrogate/UTF-8 invalido") from exc
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in obj:
+            raise ValueError(f"chave JSON duplicada: {key!r}")
+        if nfc_key in seen_nfc:
+            raise ValueError(f"colisao de chaves JSON apos normalizacao NFC: {nfc_key!r}")
+        seen_nfc.add(nfc_key)
+        obj[key] = value
+    return obj
+
+
 def parse_strict_json(raw: str) -> Any:
-    """Desserializa JSON em modo estrito fail-closed AACA/F0.1, emitindo `ValueError`.
+    """Desserializa JSON em modo estrito fail-closed AACA/F0.1 (stdlib-only), emitindo `ValueError`.
 
     Rejeita constantes não-finitas (`NaN`, `Infinity`, `-Infinity`), overflow IEEE-754
     (`1e309`, `-1e309`), chaves duplicadas e colisões Unicode NFC/NFD, bem como
     surrogates escapados (`\\uD800`..`\\uDFFF`) em chaves ou valores.
     """
+    if not isinstance(raw, str):
+        raise ValueError(f"entrada JSON invalida: esperado str, obtido {type(raw).__name__}")
     try:
-        return loads_strict_json(raw)
-    except StrictJsonF01Error as exc:
-        if exc.reason == STRICT_JSON_REASON_NON_FINITE:
-            raise ValueError(f"valor JSON nao finito: {exc}") from exc
-        raise ValueError(f"JSON invalido (F0.1): {exc}") from exc
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError("entrada JSON com surrogate/UTF-8 invalido") from exc
+    parsed = json.loads(
+        raw,
+        parse_constant=_reject_non_finite_constant,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_float=_parse_strict_finite_float,
+    )
+    _validate_decoded_json_utf8_iterative(parsed)
+    return parsed
 
 
 def render_v2_source() -> str:
@@ -240,43 +283,48 @@ fixtures_sha = hashlib.sha256(fixtures_txt.encode("utf-8")).hexdigest()
 oracle_ns = {{}}
 exec(oracle_src, oracle_ns)
 evaluate_copresence = oracle_ns["evaluate_copresence"]
-def _strict_loads(raw_text):
-    def _u8(s):
+def _strict_loads(t):
+    def _u(s):
         try:
-            s.encode("utf-8")
-        except (AttributeError, UnicodeEncodeError) as e:
-            raise ValueError("UTF-8 invalido") from e
+            s.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as e:
+            raise ValueError("UTF-8") from e
 
-    def _bad(v):
-        raise ValueError(f"valor JSON nao finito: {{v}}")
+    if not isinstance(t, str):
+        raise ValueError("str")
+    _u(t)
 
-    def _flt(t):
-        v = float(t)
-        return v if math.isfinite(v) else _bad(t)
+    def _nf(x):
+        raise ValueError(f"nao finito: {{x}}")
 
-    def _dups(pairs):
-        obj, seen = {{}}, set()
+    def _fl(x):
+        v = float(x)
+        return v if math.isfinite(v) else _nf(x)
+
+    def _nd(pairs):
+        o, sn = {{}}, set()
         for k, v in pairs:
-            _u8(k)
-            nk = unicodedata.normalize("NFC", k)
-            if k in obj or nk in seen:
-                raise ValueError(f"chave JSON duplicada/NFC: {{k!r}}")
-            seen.add(nk)
-            obj[k] = v
-        return obj
+            _u(k)
+            n = unicodedata.normalize("NFC", k)
+            if k in o:
+                raise ValueError(f"duplicada: {{k!r}}")
+            if n in sn:
+                raise ValueError(f"NFC: {{n!r}}")
+            sn.add(n)
+            o[k] = v
+        return o
 
-    _u8(raw_text)
-    out = json.loads(raw_text, parse_constant=_bad, parse_float=_flt, object_pairs_hook=_dups)
-    st = [out]
+    r = json.loads(t, parse_constant=_nf, object_pairs_hook=_nd, parse_float=_fl)
+    st = [r]
     while st:
         c = st.pop()
         if isinstance(c, str):
-            _u8(c)
+            _u(c)
         elif isinstance(c, dict):
             st.extend(c.values())
         elif isinstance(c, list):
             st.extend(c)
-    return out
+    return r
 
 
 bundle = _strict_loads(fixtures_txt)

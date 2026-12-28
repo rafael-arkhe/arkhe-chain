@@ -117,3 +117,32 @@
     padding: 12px;
   }
 }
+
+/* =====================================================================
+   Digest compacto para KPIs e células de tabela estreitas (WCAG 2.2)
+   Mantém alvo >= 24px (SC 2.5.8) e preserva contraste/cor do .digest
+   ===================================================================== */
+
+.digest-compact {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  justify-self: start;
+}
+
+.digest-compact .digest {
+  min-height: 28px;
+  padding: 4px 8px;
+  gap: 4px;
+  font-size: var(--craft-font-size-min, 13px);
+  line-height: 1.2;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.digest-compact .digest span {
+  font-size: inherit;
+  color: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
