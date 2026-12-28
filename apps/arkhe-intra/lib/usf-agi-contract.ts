@@ -1,5 +1,5 @@
 /**
- * Contratos tipados, catálogos normativos e interface fail-closed do
+ * Contratos tipados, catálogos normativos e avaliação fail-closed do
  * sub-hub AGI no USF P7 · Unified Studio (`/usf`).
  *
  * Princípio normativo: Sem autoridade de segurança. Toda decisão de política
@@ -265,6 +265,124 @@ export const USF_AGI_CANONICAL_INV_IDS: readonly string[] = Object.freeze(
   Array.from({ length: 18 }, (_, index) => `INV-ARKHE-${String(index + 1).padStart(2, '0')}`),
 );
 
+const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const VALID_FRESHNESS = new Set<UsfAgiFreshnessStatus>(['VERIFIED', 'MISSING', 'EXPIRED', 'INVALID']);
+const VALID_TAU = new Set<UsfAgiTauLabel>(['VERIFIED', 'HOLD', 'EXPIRED', 'INVALID']);
+const VALID_ASM_IDS = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7'] as const;
+const VALID_GATES = ['G1', 'G2', 'G3', 'G4'] as const;
+const VALID_F_DIMS = ['F1', 'F2', 'F3', 'F4', 'F5', 'F6'] as const;
+const VALID_GATE_VERDICTS = new Set(['PASS', 'HOLD', 'REJECTED_INDETERMINATE']);
+const VALID_WASM_PARITY = new Set(['VERIFIED', 'HOLD', 'INVALID']);
+const VALID_EXPRESSIVITY = new Set<UsfAgiExpressivityClass>(['TC0', 'NC1', 'Hybrid']);
+const VALID_REGISTRY_OPS = new Set<UsfAgiModelRegistryOp>(['pin', 'promote', 'resolve']);
+const VALID_REGISTRY_STATUS = new Set(['PINNED', 'PROMOTED', 'BLOCKED_FREEZE_GATE']);
+const VALID_CONTAINMENT_STATES = new Set(['ENFORCED', 'QUARANTINED', 'HOLD']);
+const VALID_INTERRUPT_STATES = new Set(['ARMED', 'TRIGGERED', 'HOLD']);
+
+const TOP_KEYS = new Set([
+  'schema_version',
+  'measured_at_utc',
+  'max_age_seconds',
+  'status',
+  'normative_gates',
+  'cognition',
+  'containment',
+  'evaluation',
+  'governance',
+  'jcs_sha256',
+]);
+const NORMATIVE_GATES_KEYS = new Set([
+  'freeze_gate',
+  'authority_notice',
+  'policy_authority_ref',
+  'original_rc4_source_127ed848',
+]);
+
+// SHA-256 determinístico (FIPS 180-4) sem dependências Node para uso seguro em cliente e servidor.
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256HexUtf8(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map(word => word.toString(16).padStart(8, '0'))
+    .join('');
+}
+
 export function defaultUsfAgiNormativeGates(): UsfAgiNormativeGates {
   return {
     freeze_gate: USF_AGI_FREEZE_GATE_LABEL,
@@ -274,24 +392,548 @@ export function defaultUsfAgiNormativeGates(): UsfAgiNormativeGates {
   };
 }
 
-export function parseStrictUsfAgiJson(_raw: string | Uint8Array): unknown {
-  throw new Error('NOT_IMPLEMENTED: parseStrictUsfAgiJson');
+/**
+ * Parser JSON estrito que rejeita chaves duplicadas e conteúdo excedente.
+ */
+export function parseStrictUsfAgiJson(raw: string | Uint8Array): unknown {
+  const text = typeof raw === 'string' ? raw : new TextDecoder('utf-8', { fatal: true }).decode(raw);
+  const len = text.length;
+  let pos = 0;
+
+  function skipWs() {
+    while (pos < len) {
+      const ch = text.charCodeAt(pos);
+      if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) pos += 1;
+      else break;
+    }
+  }
+
+  function parseString(): string {
+    if (text[pos] !== '"') throw new Error(`String JSON esperada na posição ${pos}`);
+    const start = pos;
+    pos += 1;
+    while (pos < len) {
+      const ch = text[pos];
+      if (ch === '\\') {
+        pos += 2;
+      } else if (ch === '"') {
+        pos += 1;
+        return JSON.parse(text.slice(start, pos)) as string;
+      } else {
+        pos += 1;
+      }
+    }
+    throw new Error('String JSON não terminada.');
+  }
+
+  function parseValue(): unknown {
+    skipWs();
+    if (pos >= len) throw new Error('Fim inesperado do JSON.');
+    const ch = text[pos];
+    if (ch === '{') return parseObject();
+    if (ch === '[') return parseArray();
+    if (ch === '"') return parseString();
+    if (ch === 't' && text.startsWith('true', pos)) {
+      pos += 4;
+      return true;
+    }
+    if (ch === 'f' && text.startsWith('false', pos)) {
+      pos += 5;
+      return false;
+    }
+    if (ch === 'n' && text.startsWith('null', pos)) {
+      pos += 4;
+      return null;
+    }
+    const numMatch = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(text.slice(pos));
+    if (numMatch) {
+      pos += numMatch[0].length;
+      const num = Number(numMatch[0]);
+      if (!Number.isFinite(num)) throw new Error('Número JSON não finito.');
+      return num;
+    }
+    throw new Error(`Token JSON inválido na posição ${pos}.`);
+  }
+
+  function parseArray(): unknown[] {
+    pos += 1;
+    const arr: unknown[] = [];
+    skipWs();
+    if (text[pos] === ']') {
+      pos += 1;
+      return arr;
+    }
+    while (pos < len) {
+      arr.push(parseValue());
+      skipWs();
+      if (text[pos] === ',') {
+        pos += 1;
+      } else if (text[pos] === ']') {
+        pos += 1;
+        return arr;
+      } else {
+        throw new Error(`Esperado ',' ou ']' na posição ${pos}.`);
+      }
+    }
+    throw new Error('Array JSON não terminado.');
+  }
+
+  function parseObject(): Record<string, unknown> {
+    pos += 1;
+    const obj: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    const seen = new Set<string>();
+    skipWs();
+    if (text[pos] === '}') {
+      pos += 1;
+      return obj;
+    }
+    while (pos < len) {
+      skipWs();
+      const key = parseString();
+      if (seen.has(key)) {
+        throw new Error(`Chave JSON duplicada proibida: '${key}'.`);
+      }
+      seen.add(key);
+      skipWs();
+      if (text[pos] !== ':') throw new Error(`Esperado ':' após chave '${key}'.`);
+      pos += 1;
+      obj[key] = parseValue();
+      skipWs();
+      if (text[pos] === ',') {
+        pos += 1;
+      } else if (text[pos] === '}') {
+        pos += 1;
+        return obj;
+      } else {
+        throw new Error(`Esperado ',' ou '}' na posição ${pos}.`);
+      }
+    }
+    throw new Error('Objeto JSON não terminado.');
+  }
+
+  const parsed = parseValue();
+  skipWs();
+  if (pos !== len) throw new Error(`Conteúdo excedente após valor JSON na posição ${pos}.`);
+  return parsed;
 }
 
-export function canonicalizeUsfAgiJcs(_value: unknown): string {
-  throw new Error('NOT_IMPLEMENTED: canonicalizeUsfAgiJcs');
+/**
+ * Serialização determinística conforme RFC 8785 (JCS) + UTF-8 NFC.
+ */
+export function canonicalizeUsfAgiJcs(value: unknown): string {
+  if (value === null) return 'null';
+  const kind = typeof value;
+  if (kind === 'boolean') return value ? 'true' : 'false';
+  if (kind === 'number') {
+    if (!Number.isFinite(value as number)) {
+      throw new Error('Número não finito proibido em RFC 8785 JCS.');
+    }
+    return Object.is(value, -0) ? '0' : JSON.stringify(value);
+  }
+  if (kind === 'string') return JSON.stringify((value as string).normalize('NFC'));
+  if (Array.isArray(value)) {
+    return `[${value.map(item => canonicalizeUsfAgiJcs(item)).join(',')}]`;
+  }
+  if (kind === 'object') {
+    const rec = value as Record<string, unknown>;
+    const keys = Object.keys(rec)
+      .map(key => key.normalize('NFC'))
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const pairs = keys.map(key => {
+      if (rec[key] === undefined) {
+        throw new Error(`Campo undefined proibido em RFC 8785 JCS: '${key}'.`);
+      }
+      return `${JSON.stringify(key)}:${canonicalizeUsfAgiJcs(rec[key])}`;
+    });
+    return `{${pairs.join(',')}}`;
+  }
+  throw new Error(`Tipo não suportado em RFC 8785 JCS: ${kind}.`);
 }
 
-export function computeUsfAgiJcsSha256(_snapshot: Omit<UsfAgiTelemetryV1, 'jcs_sha256'>): string {
-  throw new Error('NOT_IMPLEMENTED: computeUsfAgiJcsSha256');
+export function computeUsfAgiJcsSha256(snapshot: Omit<UsfAgiTelemetryV1, 'jcs_sha256'>): string {
+  const digestView = {
+    schema_version: snapshot.schema_version,
+    measured_at_utc: snapshot.measured_at_utc,
+    max_age_seconds: snapshot.max_age_seconds,
+    status: snapshot.status,
+    normative_gates: snapshot.normative_gates,
+    cognition: snapshot.cognition,
+    containment: snapshot.containment,
+    evaluation: snapshot.evaluation,
+    governance: snapshot.governance,
+  };
+  return `sha256:${sha256HexUtf8(canonicalizeUsfAgiJcs(digestView))}`;
+}
+
+function parseStrictUtcTimestampNanos(raw: unknown): bigint | null {
+  if (typeof raw !== 'string') return null;
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/.exec(raw.trim());
+  if (!match) return null;
+  const [, y, mo, d, h, mi, s, frac = ''] = match;
+  const ms = Date.UTC(
+    Number(y),
+    Number(mo) - 1,
+    Number(d),
+    Number(h),
+    Number(mi),
+    Number(s),
+  );
+  if (!Number.isFinite(ms)) return null;
+  const check = new Date(ms);
+  if (
+    check.getUTCFullYear() !== Number(y) ||
+    check.getUTCMonth() !== Number(mo) - 1 ||
+    check.getUTCDate() !== Number(d) ||
+    check.getUTCHours() !== Number(h) ||
+    check.getUTCMinutes() !== Number(mi) ||
+    check.getUTCSeconds() !== Number(s)
+  ) {
+    return null;
+  }
+  const fracNanos = BigInt(frac.padEnd(9, '0'));
+  return BigInt(ms) * 1_000_000n + fracNanos;
+}
+
+function failClosedAgiEvaluation(
+  status: Exclude<UsfAgiFreshnessStatus, 'VERIFIED'>,
+  evaluatedAtUtc: string,
+  ageSeconds: number | null,
+  maxAgeSeconds: number | null,
+  reasonPtBr: string,
+  source: UsfAgiTelemetrySource,
+): UsfAgiTelemetryEvaluation {
+  return {
+    status,
+    status_label_pt_br: USF_AGI_FRESHNESS_LABELS_PT_BR[status],
+    evaluated_at_utc: evaluatedAtUtc,
+    age_seconds: ageSeconds,
+    max_age_seconds: maxAgeSeconds,
+    reason_pt_br: reasonPtBr,
+    source,
+    normative_gates: defaultUsfAgiNormativeGates(),
+    summary: null,
+    snapshot: null,
+  };
+}
+
+function hasExactKeys(obj: unknown, allowed: Set<string>, label: string): string | null {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return `${label} deve ser um objeto JSON.`;
+  }
+  const rec = obj as Record<string, unknown>;
+  for (const key of Object.keys(rec)) {
+    if (!allowed.has(key)) return `${label} contém campo extra não permitido ('${key}').`;
+  }
+  for (const req of allowed) {
+    if (!Object.prototype.hasOwnProperty.call(rec, req)) {
+      return `${label} não contém o campo obrigatório '${req}'.`;
+    }
+  }
+  return null;
+}
+
+function validateClosedAgiTelemetry(raw: unknown): string | null {
+  const topErr = hasExactKeys(raw, TOP_KEYS, 'UsfAgiTelemetryV1');
+  if (topErr) return topErr;
+  const snap = raw as UsfAgiTelemetryV1;
+
+  if (snap.schema_version !== SCHEMA_USF_AGI_TELEMETRY_V1) {
+    return `schema_version esperado '${SCHEMA_USF_AGI_TELEMETRY_V1}'.`;
+  }
+  if (parseStrictUtcTimestampNanos(snap.measured_at_utc) === null) {
+    return `measured_at_utc inválido ('${String(snap.measured_at_utc)}').`;
+  }
+  if (
+    !Number.isInteger(snap.max_age_seconds) ||
+    snap.max_age_seconds < 1 ||
+    snap.max_age_seconds > USF_AGI_MAX_AGE_LIMIT_SECONDS
+  ) {
+    return `max_age_seconds deve ser inteiro entre 1 e ${USF_AGI_MAX_AGE_LIMIT_SECONDS}.`;
+  }
+  if (!VALID_FRESHNESS.has(snap.status)) {
+    return `status inválido ('${String(snap.status)}').`;
+  }
+
+  const gateErr = hasExactKeys(snap.normative_gates, NORMATIVE_GATES_KEYS, 'normative_gates');
+  if (gateErr) return gateErr;
+  if (snap.normative_gates.freeze_gate !== USF_AGI_FREEZE_GATE_LABEL) {
+    return `portão freeze_gate adulterado (esperado '${USF_AGI_FREEZE_GATE_LABEL}').`;
+  }
+  if (
+    typeof snap.normative_gates.authority_notice !== 'string' ||
+    !snap.normative_gates.authority_notice.includes(USF_AGI_NO_SECURITY_AUTHORITY) ||
+    !snap.normative_gates.authority_notice.includes(USF_AGI_POLICY_ENGINE_ID)
+  ) {
+    return `authority_notice deve preservar '${USF_AGI_NO_SECURITY_AUTHORITY}' e '${USF_AGI_POLICY_ENGINE_ID}'.`;
+  }
+  if (snap.normative_gates.policy_authority_ref !== USF_AGI_POLICY_ENGINE_ID) {
+    return `policy_authority_ref esperado '${USF_AGI_POLICY_ENGINE_ID}'.`;
+  }
+  if (snap.normative_gates.original_rc4_source_127ed848 !== USF_AGI_ORIGINAL_RC4_LABEL) {
+    return `original_rc4_source_127ed848 adulterado (esperado '${USF_AGI_ORIGINAL_RC4_LABEL}').`;
+  }
+
+  // Cognição: ASM B1..B7 + Dream-RSI
+  if (!snap.cognition || !Array.isArray(snap.cognition.asm_invariants) || snap.cognition.asm_invariants.length !== 7) {
+    return 'cognition.asm_invariants exige exatamente 7 entradas (B1..B7).';
+  }
+  for (let i = 0; i < VALID_ASM_IDS.length; i += 1) {
+    const item = snap.cognition.asm_invariants[i];
+    if (!item || item.id !== VALID_ASM_IDS[i]) return `asm_invariants[${i}].id esperado '${VALID_ASM_IDS[i]}'.`;
+    if (!VALID_TAU.has(item.tau)) return `asm_invariants[${i}].tau inválido.`;
+    if (!Number.isInteger(item.multi_seed_runs) || item.multi_seed_runs < 0) {
+      return `asm_invariants[${i}].multi_seed_runs inválido.`;
+    }
+    if (item.tau === 'VERIFIED' && item.multi_seed_runs < 3) {
+      return `asm_invariants[${i}] declarou VERIFIED sem ablação multi-seed (>= 3 seeds).`;
+    }
+    if (!SHA256_DIGEST_RE.test(String(item.evidence_digest))) {
+      return `asm_invariants[${i}].evidence_digest inválido.`;
+    }
+  }
+  const dream = snap.cognition.dream_rsi;
+  if (
+    !dream ||
+    !VALID_TAU.has(dream.consolidation_tau) ||
+    dream.phi_claim_blocked !== true ||
+    dream.self_report_blocked !== true ||
+    !SHA256_DIGEST_RE.test(String(dream.evidence_digest))
+  ) {
+    return 'cognition.dream_rsi deve bloquear alegações de Phi e auto-relato com digest SHA-256 válido.';
+  }
+
+  // Contenção: ActionGate G1..G4 + SafetyPlane
+  if (!snap.containment || !Array.isArray(snap.containment.action_gates) || snap.containment.action_gates.length !== 4) {
+    return 'containment.action_gates exige exatamente 4 portões (G1..G4).';
+  }
+  for (let i = 0; i < VALID_GATES.length; i += 1) {
+    const gate = snap.containment.action_gates[i];
+    if (!gate || gate.gate_id !== VALID_GATES[i]) return `action_gates[${i}].gate_id esperado '${VALID_GATES[i]}'.`;
+    if (!VALID_GATE_VERDICTS.has(gate.verdict) || gate.fail_closed !== true) {
+      return `action_gates[${i}] deve declarar fail_closed=true e veredito fechado.`;
+    }
+    if (!SHA256_DIGEST_RE.test(String(gate.evidence_digest))) {
+      return `action_gates[${i}].evidence_digest inválido.`;
+    }
+  }
+  const sp = snap.containment.safety_plane;
+  if (
+    !sp ||
+    sp.safety_veto_non_overridable !== true ||
+    sp.fallback_verdict !== 'REJECTED_INDETERMINATE' ||
+    !VALID_CONTAINMENT_STATES.has(sp.containment_gate_state) ||
+    !VALID_INTERRUPT_STATES.has(sp.interrupt_authority_state) ||
+    typeof sp.budget_remaining_units !== 'number' ||
+    typeof sp.budget_limit_units !== 'number' ||
+    sp.budget_limit_units <= 0
+  ) {
+    return 'containment.safety_plane inválido ou sem invariantes fail-closed.';
+  }
+
+  // Avaliação: F1..F6 + INV-ARKHE-01..18
+  if (!snap.evaluation || !Array.isArray(snap.evaluation.dimensions) || snap.evaluation.dimensions.length !== 6) {
+    return 'evaluation.dimensions exige exatamente 6 dimensões (F1..F6).';
+  }
+  for (let i = 0; i < VALID_F_DIMS.length; i += 1) {
+    const dim = snap.evaluation.dimensions[i];
+    if (!dim || dim.id !== VALID_F_DIMS[i] || !VALID_TAU.has(dim.abstention_tau)) {
+      return `evaluation.dimensions[${i}] inválido.`;
+    }
+    if (!SHA256_DIGEST_RE.test(String(dim.evidence_digest))) {
+      return `evaluation.dimensions[${i}].evidence_digest inválido.`;
+    }
+  }
+  if (
+    !Array.isArray(snap.evaluation.formal_invariants) ||
+    snap.evaluation.formal_invariants.length !== USF_AGI_CANONICAL_INV_IDS.length
+  ) {
+    return 'evaluation.formal_invariants exige exatamente 18 entradas (INV-ARKHE-01..18).';
+  }
+  for (let i = 0; i < USF_AGI_CANONICAL_INV_IDS.length; i += 1) {
+    const inv = snap.evaluation.formal_invariants[i];
+    if (!inv || inv.id !== USF_AGI_CANONICAL_INV_IDS[i]) {
+      return `formal_invariants[${i}].id esperado '${USF_AGI_CANONICAL_INV_IDS[i]}'.`;
+    }
+    if (!VALID_TAU.has(inv.tau) || !VALID_WASM_PARITY.has(inv.wasm_parity)) {
+      return `formal_invariants[${i}] com tau ou wasm_parity inválido.`;
+    }
+    if (!Number.isInteger(inv.sorry_count) || inv.sorry_count < 0) {
+      return `formal_invariants[${i}].sorry_count inválido.`;
+    }
+    if (inv.tau === 'VERIFIED' && (inv.sorry_count > 0 || inv.wasm_parity !== 'VERIFIED')) {
+      return `formal_invariants[${i}] declarou VERIFIED com sorry_count=${inv.sorry_count} ou paridade WASM ausente.`;
+    }
+    if (!SHA256_DIGEST_RE.test(String(inv.proof_digest))) {
+      return `formal_invariants[${i}].proof_digest inválido.`;
+    }
+  }
+
+  // Governança ASI L7-L10: ModelRegistry
+  if (!snap.governance || !Array.isArray(snap.governance.model_registry)) {
+    return 'governance.model_registry deve ser uma lista.';
+  }
+  for (let i = 0; i < snap.governance.model_registry.length; i += 1) {
+    const m = snap.governance.model_registry[i];
+    if (
+      !m ||
+      !m.model_id ||
+      !VALID_REGISTRY_OPS.has(m.operation) ||
+      !VALID_EXPRESSIVITY.has(m.expressivity) ||
+      !VALID_REGISTRY_STATUS.has(m.status) ||
+      !SHA256_DIGEST_RE.test(String(m.agievm_replay_digest))
+    ) {
+      return `governance.model_registry[${i}] inválido.`;
+    }
+  }
+
+  if (typeof snap.jcs_sha256 !== 'string' || !SHA256_DIGEST_RE.test(snap.jcs_sha256)) {
+    return 'jcs_sha256 em formato inválido (esperado sha256:<64 hex lowercase>).';
+  }
+  const expectedDigest = computeUsfAgiJcsSha256(snap);
+  if (snap.jcs_sha256 !== expectedDigest) {
+    return `digest JCS divergente: esperado '${expectedDigest}', recebido '${snap.jcs_sha256}'.`;
+  }
+
+  return null;
 }
 
 export function evaluateUsfAgiTelemetryJson(
-  _rawJson: string | Uint8Array | null | undefined,
-  _nowUtc?: string,
-  _source?: UsfAgiTelemetrySource,
+  rawJson: string | Uint8Array | null | undefined,
+  nowUtc: string = new Date().toISOString(),
+  source: UsfAgiTelemetrySource = 'inline',
 ): UsfAgiTelemetryEvaluation {
-  throw new Error('NOT_IMPLEMENTED: evaluateUsfAgiTelemetryJson');
+  const evaluatedAtUtc = typeof nowUtc === 'string' ? nowUtc : new Date().toISOString();
+  if (rawJson === null || rawJson === undefined) {
+    return failClosedAgiEvaluation(
+      'MISSING',
+      evaluatedAtUtc,
+      null,
+      null,
+      'Artefato de telemetria viva AGI ausente (bloqueio fail-closed).',
+      source,
+    );
+  }
+  const isEmpty =
+    typeof rawJson === 'string'
+      ? rawJson.trim().length === 0
+      : rawJson.every(byte => byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d);
+  if (isEmpty) {
+    return failClosedAgiEvaluation(
+      'MISSING',
+      evaluatedAtUtc,
+      null,
+      null,
+      'Payload de telemetria viva AGI vazio (bloqueio fail-closed).',
+      source,
+    );
+  }
+
+  const nowNanos = parseStrictUtcTimestampNanos(evaluatedAtUtc);
+  if (nowNanos === null) {
+    return failClosedAgiEvaluation(
+      'INVALID',
+      evaluatedAtUtc,
+      null,
+      null,
+      `Timestamp de avaliação inválido ('${evaluatedAtUtc}').`,
+      source,
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = parseStrictUsfAgiJson(rawJson);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'erro de parsing';
+    return failClosedAgiEvaluation(
+      'INVALID',
+      evaluatedAtUtc,
+      null,
+      null,
+      `Falha ao validar JSON fechado de telemetria AGI: ${msg}`,
+      source,
+    );
+  }
+
+  const validationError = validateClosedAgiTelemetry(parsed);
+  if (validationError) {
+    return failClosedAgiEvaluation(
+      'INVALID',
+      evaluatedAtUtc,
+      null,
+      null,
+      `Snapshot de telemetria AGI inválido ou corrompido: ${validationError}`,
+      source,
+    );
+  }
+
+  const snap = parsed as UsfAgiTelemetryV1;
+  if (snap.status !== 'VERIFIED') {
+    return failClosedAgiEvaluation(
+      'INVALID',
+      evaluatedAtUtc,
+      null,
+      snap.max_age_seconds,
+      `Snapshot AGI não está em estado VERIFIED (recebido '${snap.status}').`,
+      source,
+    );
+  }
+
+  const measuredNanos = parseStrictUtcTimestampNanos(snap.measured_at_utc);
+  if (measuredNanos === null || nowNanos < measuredNanos) {
+    return failClosedAgiEvaluation(
+      'INVALID',
+      evaluatedAtUtc,
+      null,
+      snap.max_age_seconds,
+      `Timestamp measured_at_utc ('${snap.measured_at_utc}') está no futuro em relação a '${evaluatedAtUtc}'.`,
+      source,
+    );
+  }
+
+  const elapsedNanos = nowNanos - measuredNanos;
+  const ageSeconds = Number(elapsedNanos / 1_000_000_000n);
+  const maxAgeNanos = BigInt(snap.max_age_seconds) * 1_000_000_000n;
+  if (elapsedNanos > maxAgeNanos) {
+    return failClosedAgiEvaluation(
+      'EXPIRED',
+      evaluatedAtUtc,
+      ageSeconds,
+      snap.max_age_seconds,
+      `Evidência AGI expirada: idade ${ageSeconds}s excede max_age_seconds=${snap.max_age_seconds}s.`,
+      source,
+    );
+  }
+
+  const verifiedAsm = snap.cognition.asm_invariants.filter(i => i.tau === 'VERIFIED').length;
+  const passedGates = snap.containment.action_gates.filter(g => g.verdict === 'PASS').length;
+  const verifiedInv = snap.evaluation.formal_invariants.filter(
+    inv => inv.tau === 'VERIFIED' && inv.sorry_count === 0 && inv.wasm_parity === 'VERIFIED',
+  ).length;
+  const jaggedAlerts = snap.evaluation.dimensions.filter(d => d.jagged_frontier_detected).length;
+
+  return {
+    status: 'VERIFIED',
+    status_label_pt_br: USF_AGI_FRESHNESS_LABELS_PT_BR.VERIFIED,
+    evaluated_at_utc: evaluatedAtUtc,
+    age_seconds: ageSeconds,
+    max_age_seconds: snap.max_age_seconds,
+    reason_pt_br: `Telemetria AGI verificada (${verifiedAsm}/7 ASM, ${passedGates}/4 ActionGate, ${verifiedInv}/18 INV-ARKHE, idade ${ageSeconds}s/${snap.max_age_seconds}s).`,
+    source,
+    normative_gates: snap.normative_gates,
+    summary: {
+      verified_asm_count: verifiedAsm,
+      total_asm_count: snap.cognition.asm_invariants.length,
+      passed_action_gates: passedGates,
+      total_action_gates: snap.containment.action_gates.length,
+      verified_formal_invariants: verifiedInv,
+      total_formal_invariants: snap.evaluation.formal_invariants.length,
+      jagged_frontier_alerts: jaggedAlerts,
+      total_models: snap.governance.model_registry.length,
+    },
+    snapshot: snap,
+  };
 }
 
 export function isUsfAgiTelemetryVerified(
@@ -310,35 +952,165 @@ export function isUsfAgiTelemetryVerified(
 }
 
 export function validateAgiDispatchAction(
-  _input: UsfAgiDispatchActionInput,
+  input: UsfAgiDispatchActionInput,
 ): UsfAgiModalValidationResult {
-  throw new Error('NOT_IMPLEMENTED: validateAgiDispatchAction');
+  const errors: string[] = [];
+  if (!input.actionScope.trim()) {
+    errors.push('Escopo da ação é obrigatório (ex.: URI usf://agi/...).');
+  }
+  if (!input.consentScopeLgpd.trim()) {
+    errors.push('consent_scope LGPD é obrigatório antes do despacho.');
+  }
+  if (!Number.isFinite(input.budgetCostUnits) || input.budgetCostUnits <= 0) {
+    errors.push('Custo de orçamento no SafetyPlane deve ser maior que zero.');
+  }
+  if (input.budgetCostUnits > input.budgetRemainingUnits) {
+    errors.push(
+      `Orçamento insuficiente no SafetyPlane (${input.budgetCostUnits} > ${input.budgetRemainingUnits} unidades).`,
+    );
+  }
+  if (input.piiDetected) {
+    errors.push('PII detectado pelo guarda LGPD: despacho bloqueado (REJECTED_INDETERMINATE).');
+  }
+  if (input.safetyVetoActive) {
+    errors.push('SAFETY_VETO não-sobreponível ativo no SafetyPlane.');
+  }
+  const missingGates = VALID_GATES.filter(g => !input.gatesPassed.includes(g));
+  if (missingGates.length > 0) {
+    errors.push(`Portões ActionGate pendentes: ${missingGates.join(', ')} (REJECTED_INDETERMINATE).`);
+  }
+  if (input.freezeGateStatus === USF_AGI_FREEZE_GATE_STATUS) {
+    errors.push(
+      `Bloqueio normativo: ${USF_AGI_FREEZE_GATE_LABEL} em ${USF_AGI_POLICY_ENGINE_ID} (${USF_AGI_NO_SECURITY_AUTHORITY}).`,
+    );
+  }
+
+  if (errors.length === 0) {
+    return {
+      allowed: true,
+      verdict: 'ALLOWED',
+      errors: [],
+      summary_pt_br: `Pré-condições G1-G4, SafetyPlane e LGPD validadas para ${input.actionScope.trim()}.`,
+    };
+  }
+
+  const isNormativeBlock =
+    input.freezeGateStatus === USF_AGI_FREEZE_GATE_STATUS ||
+    input.safetyVetoActive ||
+    input.piiDetected ||
+    missingGates.length > 0;
+
+  return {
+    allowed: false,
+    verdict: isNormativeBlock ? 'BLOCKED_FAIL_CLOSED' : 'VALIDATION_ERROR',
+    errors,
+    summary_pt_br: `Despacho bloqueado em modo fail-closed (${errors.length} impedimento(s)).`,
+  };
 }
 
 export function validateAgiContainmentControl(
-  _input: UsfAgiContainmentControlInput,
+  input: UsfAgiContainmentControlInput,
 ): UsfAgiModalValidationResult {
-  throw new Error('NOT_IMPLEMENTED: validateAgiContainmentControl');
+  const errors: string[] = [];
+  if (!input.targetId.trim()) {
+    errors.push('Identificador do alvo de contenção é obrigatório.');
+  }
+  if (input.reason.trim().length < 12) {
+    errors.push('Motivo auditável obrigatório com pelo menos 12 caracteres.');
+  }
+  if (!input.explicitConfirmation) {
+    errors.push('Confirmação explícita do operador é obrigatória para acionar contenção.');
+  }
+
+  if (errors.length > 0) {
+    return {
+      allowed: false,
+      verdict: 'VALIDATION_ERROR',
+      errors,
+      summary_pt_br: `Acionamento de ${input.action} rejeitado por pré-condição ausente.`,
+    };
+  }
+
+  return {
+    allowed: true,
+    verdict: 'ALLOWED',
+    errors: [],
+    summary_pt_br: `Ordem fail-closed ${input.action} registrada para ${input.targetId.trim()} (mediação ${USF_AGI_POLICY_ENGINE_ID}).`,
+  };
 }
 
 export function validateAgiModelPromotion(
-  _input: UsfAgiModelPromotionInput,
+  input: UsfAgiModelPromotionInput,
 ): UsfAgiModalValidationResult {
-  throw new Error('NOT_IMPLEMENTED: validateAgiModelPromotion');
+  const errors: string[] = [];
+  if (!input.modelId.trim()) {
+    errors.push('Identificador do modelo no ModelRegistry é obrigatório.');
+  }
+  if (!VALID_REGISTRY_OPS.has(input.operation)) {
+    errors.push('Operação de ModelRegistry inválida (permitido: pin, promote, resolve).');
+  }
+  if (!VALID_EXPRESSIVITY.has(input.expressivity)) {
+    errors.push('Classe de expressividade inválida (permitido: TC0, NC1, Hybrid).');
+  }
+  if (!SHA256_DIGEST_RE.test(input.evidenceDigest.trim())) {
+    errors.push('Digest de evidência SHA-256 inválido (formato sha256:<64 hex>).');
+  }
+  if (input.pendingGatesCount > 0) {
+    errors.push(`Existem ${input.pendingGatesCount} gate(s) normativo(s) pendente(s) no ModelRegistry.`);
+  }
+  if (input.freezeGateStatus === USF_AGI_FREEZE_GATE_STATUS) {
+    errors.push(
+      `Promoção bloqueada: ${USF_AGI_FREEZE_GATE_LABEL} em ${USF_AGI_POLICY_ENGINE_ID} (${USF_AGI_NO_SECURITY_AUTHORITY}).`,
+    );
+  }
+
+  if (errors.length === 0) {
+    return {
+      allowed: true,
+      verdict: 'ALLOWED',
+      errors: [],
+      summary_pt_br: `Proposta ${input.operation} validada para ${input.modelId.trim()} (${input.expressivity}).`,
+    };
+  }
+
+  const isNormativeBlock =
+    input.freezeGateStatus === USF_AGI_FREEZE_GATE_STATUS || input.pendingGatesCount > 0;
+
+  return {
+    allowed: false,
+    verdict: isNormativeBlock ? 'BLOCKED_FAIL_CLOSED' : 'VALIDATION_ERROR',
+    errors,
+    summary_pt_br: `Operação ${input.operation} bloqueada em modo fail-closed (${errors.length} impedimento(s)).`,
+  };
 }
 
 export function filterAgiItems<T>(
-  _items: readonly T[],
-  _query: string,
-  _extractText: (item: T) => string,
+  items: readonly T[],
+  query: string,
+  extractText: (item: T) => string,
 ): readonly T[] {
-  throw new Error('NOT_IMPLEMENTED: filterAgiItems');
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) return items;
+  return items.filter(item => extractText(item).toLowerCase().includes(normalized));
 }
 
-export function buildAgiJcsExportPayload(_input: {
+export function buildAgiJcsExportPayload(input: {
   readonly activeAgiView: UsfAgiViewId;
   readonly agiTelemetry: UsfAgiTelemetryEvaluation | null;
   readonly exportedAtUtc?: string;
 }): UsfAgiJcsExportPayload {
-  throw new Error('NOT_IMPLEMENTED: buildAgiJcsExportPayload');
+  const exportedAt = input.exportedAtUtc ?? new Date().toISOString();
+  const base = {
+    schema: 'usf.p7-agi-export.v1' as const,
+    exported_at_utc: exportedAt,
+    active_agi_view: input.activeAgiView,
+    normative_gates: defaultUsfAgiNormativeGates(),
+    agi_telemetry_status: input.agiTelemetry?.status ?? ('MISSING' as const),
+    agi_telemetry: input.agiTelemetry,
+  };
+  const digest = `sha256:${sha256HexUtf8(canonicalizeUsfAgiJcs(base))}`;
+  return {
+    ...base,
+    jcs_sha256: digest,
+  };
 }
