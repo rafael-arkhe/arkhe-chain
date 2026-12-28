@@ -1196,6 +1196,33 @@ class EgressDlpScanner:
         return "\n".join(lines) + "\n"
 
 
+def _normalize_ws_origin(raw_origin: str) -> str:
+    """Normaliza e valida um cabeçalho `Origin` HTTP/HTTPS em modo fail-closed (sem curingas/path)."""
+    cleaned = raw_origin.strip()
+    if not cleaned or cleaned == "*" or cleaned.lower() == "null":
+        raise ValueError(f"FAIL_CLOSED: Origin WebSocket inválido ou proibido: {raw_origin!r}")
+    if cleaned.endswith("/"):
+        cleaned = cleaned[:-1]
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(
+            f"FAIL_CLOSED: Origin WebSocket deve usar esquema http/https com host explícito: {raw_origin!r}"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"FAIL_CLOSED: Origin WebSocket não pode conter credenciais: {raw_origin!r}")
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        raise ValueError(
+            f"FAIL_CLOSED: Origin WebSocket não pode conter path, query ou fragment: {raw_origin!r}"
+        )
+    hostname = (parsed.hostname or "").lower()
+    if not hostname or "*" in hostname:
+        raise ValueError(f"FAIL_CLOSED: Origin WebSocket com host inválido ou curinga: {raw_origin!r}")
+    port_suffix = f":{parsed.port}" if parsed.port is not None else ""
+    host_rendered = f"[{hostname}]" if ":" in hostname else hostname
+    return f"{scheme}://{host_rendered}{port_suffix}"
+
+
 @dataclass(frozen=True)
 class GatewayConfig:
     """Configuração explícita do gateway de serving FastAPI."""
@@ -1236,6 +1263,8 @@ class GatewayConfig:
     upstream_max_keepalive_connections: int = 20
     upstream_keepalive_expiry_seconds: float = 30.0
     allow_private_upstreams: bool = False
+    allowed_ws_origins: tuple[str, ...] = ()
+    max_ws_message_bytes: int = 262_144
 
     def __post_init__(self) -> None:
         validate_upstream_url(
@@ -1319,6 +1348,14 @@ class GatewayConfig:
                 "FAIL_CLOSED: api_bearer_token é obrigatório por padrão "
                 "(defina allow_insecure_unauthenticated=True apenas em dev/test)."
             )
+        if self.max_ws_message_bytes < 1:
+            raise ValueError("FAIL_CLOSED: max_ws_message_bytes deve ser >= 1.")
+        if isinstance(self.allowed_ws_origins, str):
+            raise ValueError(
+                "FAIL_CLOSED: allowed_ws_origins deve ser uma coleção de origens, não string única."
+            )
+        normalized_origins = tuple(_normalize_ws_origin(origin) for origin in self.allowed_ws_origins)
+        object.__setattr__(self, "allowed_ws_origins", normalized_origins)
 
     def to_tenant_budget_policy(self) -> TenantBudgetPolicy:
         """Converte a configuração dual-epoch do gateway em política tipada GOV1."""
