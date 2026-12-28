@@ -52,8 +52,9 @@ except ImportError:  # pragma: no cover
 _FEATURE_MAX = np.pi / 2.0  # mapeia embeddings para (-π/2, π/2)
 
 
-def _wrap_transform(emb: np.ndarray) -> np.ndarray:
+def _wrap_transform(emb: np.ndarray, *, scale: float | None = None) -> np.ndarray:
     """Leva coordenadas PCA para a faixa de fase dos feature maps."""
+    _ = scale
     mx = np.max(np.abs(emb)) + 1e-9
     return emb * (_FEATURE_MAX / mx)
 
@@ -130,6 +131,7 @@ class QuantumSVMPipeline:
         self.scaler = StandardScaler()
         self.pca = PCA(n_components=self.embed_dim, random_state=seed)
         self.svc = SVC(kernel="precomputed", C=float(svc_c))
+        self.embed_scale_: float | None = None
         self.train_emb_: np.ndarray | None = None
 
     def _embed(self, X: np.ndarray) -> np.ndarray:
