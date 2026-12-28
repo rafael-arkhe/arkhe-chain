@@ -694,10 +694,11 @@ def test_agi_validation_gate_blocks_established_when_any_predicate_or_item_missi
         ),
     )
     dup_hash = _adv_evidence_hash("ADV-01")
-    duplicate_hash_ev14 = build_ev14_adversarial_receipt(
+    duplicate_hash_ev14 = _reseal_consumer_forged(
         run_id="ev14-consumer-duplicate-hash",
-        seed=20260401,
-        results=tuple(replace(item, evidence_hash=dup_hash) for item in valid_ev14_receipt.results),
+        forged_results=tuple(
+            replace(item, evidence_hash=dup_hash) for item in valid_ev14_receipt.results
+        ),
     )
     for forged_ev14, expected_reason in (
         (
