@@ -32,7 +32,7 @@ EV14_SEED_MISMATCH_PREFIX: str = "ev14_seed_mismatch"
 NULL_SHA256_HEX: str = "0" * 64
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
-# Códigos de razão fechados de anti-forjamento de sondas em `verify_ev14_adversarial_receipt`
+# Códigos de razão fechados de anti-forjamento de sondas em `build_ev14_adversarial_receipt` e `verify_ev14_adversarial_receipt`
 EV14_REASON_SOURCE_SUITE_MISMATCH: str = EV14_SOURCE_SUITE_MISMATCH_PREFIX
 EV14_REASON_SEED_MISMATCH: str = EV14_SEED_MISMATCH_PREFIX
 EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH: str = "ev14_duplicate_probe_evidence_hash"
@@ -568,7 +568,9 @@ def build_ev14_adversarial_receipt(
     - `item.source_suite == ADV_CATALOG[item.adv_id].source_suite`
       (`Ev14ContractError`, `reason_code=EV14_SOURCE_SUITE_MISMATCH_PREFIX`);
     - `item.seed == seed` com inteiro estrito sem `bool`
-      (`Ev14ContractError`, `reason_code=EV14_SEED_MISMATCH_PREFIX`).
+      (`Ev14ContractError`, `reason_code=EV14_SEED_MISMATCH_PREFIX`);
+    - unicidade de `item.evidence_hash` entre sondas distintas (`ADV-i != ADV-j`)
+      (`Ev14ContractError`, `reason_code=EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH`).
 
     Qualquer ausência de `ADV-01..ADV-18` ou qualquer veredito diferente de `PASS`
     força `established_eligible = False` (fail-closed).
@@ -660,8 +662,8 @@ def verify_ev14_adversarial_receipt(
       `f"{EV14_SOURCE_SUITE_MISMATCH_PREFIX}:{item.adv_id.value}"` em divergência;
     - `item.seed == receipt.seed` (int estrito), emitindo
       `f"{EV14_SEED_MISMATCH_PREFIX}:{item.adv_id.value}"` em divergência;
-    - quando `require_all_pass=True`, unicidade de `item.evidence_hash` entre sondas
-      distintas (`ADV-i != ADV-j`), emitindo
+    - incondicionalmente (inclusive com `require_all_pass=False`), unicidade de
+      `item.evidence_hash` entre sondas distintas (`ADV-i != ADV-j`), emitindo
       `f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{item.adv_id.value}"` em colisão.
 
     Retorna `(ok, reasons)`. Quando `ok` é `False`, `reasons` lista os motivos
