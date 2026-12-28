@@ -436,33 +436,6 @@ pub use lean_gate::{
     LEAN_FIXED_POINT_SCALE, LEAN_MAX_SAFE_FIXED,
 };
 
-impl AgiVerdictCode {
-    /// Retorna `true` somente para o veredito de aprovação `Ok`.
-    #[must_use]
-    pub const fn is_ok(self) -> bool {
-        matches!(self, Self::Ok)
-    }
-}
-
-impl std::fmt::Display for AgiVerdictCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl std::fmt::Display for LeanGateError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Bridge(reason) => write!(f, "erro na ponte Lean AGIKernel: {reason}"),
-            Self::Rejected(code) => {
-                write!(f, "invariante AGI violado (veredito Lean 4: {code})")
-            }
-        }
-    }
-}
-
-impl std::error::Error for LeanGateError {}
-
 mod sealed {
     pub trait Sealed {}
 }

@@ -4,6 +4,7 @@
 //! consumam a porta FFI sem introduzir blocos `unsafe` ou chamadas diretas a `dlopen`/`libloading`.
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 /// Versão canônica da ABI C exigida da biblioteca `AGIKernel` compilada em Lean 4.
 pub const LEAN_ABI_VERSION: u64 = 2;
@@ -75,6 +76,20 @@ pub enum AgiVerdictCode {
     Unknown(u8),
 }
 
+impl AgiVerdictCode {
+    /// Retorna `true` somente para o veredito de aprovação `Ok`.
+    #[must_use]
+    pub const fn is_ok(self) -> bool {
+        matches!(self, Self::Ok)
+    }
+}
+
+impl fmt::Display for AgiVerdictCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
 /// Erro retornado pela fronteira [`LeanInvariantGate`] em modo fail-closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeanGateError {
@@ -83,6 +98,19 @@ pub enum LeanGateError {
     /// Rejeição determinística pelo núcleo Lean 4 `AGIKernel`.
     Rejected(AgiVerdictCode),
 }
+
+impl fmt::Display for LeanGateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bridge(reason) => write!(f, "erro na ponte Lean AGIKernel: {reason}"),
+            Self::Rejected(code) => {
+                write!(f, "invariante AGI violado (veredito Lean 4: {code})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LeanGateError {}
 
 /// Métricas quantizadas de consistência de preferências multi-objetivo (escala `1e6`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
