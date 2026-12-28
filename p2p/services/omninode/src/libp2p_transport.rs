@@ -600,7 +600,12 @@ mod tests {
         let valid_key_path = dir.join("valid.key");
         let _ = load_or_create_persistent_keypair(&valid_key_path).expect("criar chave 0600");
 
-        // 1. Arquivo de chave acima de MAX_LIBP2P_KEYFILE_BYTES deve falhar fechado mesmo em 0600.
+        // 1. Diretório (não-regular) deve falhar fechado com InvalidInput.
+        let dir_err = load_persistent_keypair(&dir)
+            .expect_err("diretório não pode ser aceito como arquivo de chave");
+        assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
+
+        // 2. Arquivo de chave acima de MAX_LIBP2P_KEYFILE_BYTES deve falhar fechado mesmo em 0600.
         let oversized_path = dir.join("oversized.key");
         let oversized_file = std::fs::File::create(&oversized_path).unwrap();
         oversized_file
@@ -615,8 +620,14 @@ mod tests {
         let oversized_err = load_persistent_keypair(&oversized_path)
             .expect_err("arquivo de chave acima do limite deve ser rejeitado");
         assert_eq!(oversized_err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            oversized_err
+                .to_string()
+                .contains(&MAX_LIBP2P_KEYFILE_BYTES.to_string()),
+            "mensagem de erro deve mencionar o limite MAX_LIBP2P_KEYFILE_BYTES, obtido: {oversized_err}"
+        );
 
-        // 2. Symlink para chave válida deve falhar fechado atomicamente via O_NOFOLLOW.
+        // 3. Symlink para chave válida deve falhar fechado atomicamente via O_NOFOLLOW.
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;

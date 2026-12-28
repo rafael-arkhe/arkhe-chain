@@ -3963,3 +3963,200 @@ fn dual_tier_vision_loop_mantem_janela_deslizante_limitada_e_sobrevive_a_mutex_e
         "stop() deve preservar registro explícito de degradação sob PoisonError"
     );
 }
+
+#[test]
+fn calibrated_stereo_dataset_reader_rejeita_path_traversal_symlink_e_leitura_ilimitada() {
+    use arkhe_perception::{
+        CalibratedStereoDatasetReader, StereoCalibration, MAX_STEREO_DATASET_FRAMES,
+        MAX_STEREO_MANIFEST_BYTES, MAX_STEREO_PGM_HEADER_BYTES,
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "arkhe-perception-stereo-hardening-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let dataset_dir = root.join("dataset");
+    let outside_dir = root.join("outside");
+    std::fs::create_dir_all(&dataset_dir).expect("criar diretório de dataset");
+    std::fs::create_dir_all(&outside_dir).expect("criar diretório externo");
+
+    let write_manifest = |left_path: &str, right_path: &str, cal_json: &str| {
+        let json = format!(
+            r#"{{
+                "calibration": {cal_json},
+                "frames": [{{ "left_path": "{left_path}", "right_path": "{right_path}" }}]
+            }}"#
+        );
+        std::fs::write(dataset_dir.join("dataset_manifest.json"), json)
+            .expect("gravar dataset_manifest.json");
+    };
+
+    let valid_cal_json = r#"{"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true}"#;
+    let valid_pgm_left = b"P5\n# quadro esquerdo calibrado\n2 2\n255\n\x10\x20\x30\x40";
+    let valid_pgm_right = b"P5\n2 2\n255\n\x11\x21\x31\x41";
+    std::fs::write(dataset_dir.join("left.pgm"), valid_pgm_left).expect("gravar left.pgm");
+    std::fs::write(dataset_dir.join("right.pgm"), valid_pgm_right).expect("gravar right.pgm");
+    std::fs::write(outside_dir.join("fora.pgm"), valid_pgm_left).expect("gravar fora.pgm");
+
+    // Controle positivo: PGM P5 válido com comentário carrega exatamente os 4 bytes de payload.
+    write_manifest("left.pgm", "right.pgm", valid_cal_json);
+    let mut reader = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect("dataset PGM P5 válido e confinado deve carregar");
+    assert_eq!(reader.frame_count(), 1);
+    let clock = MonotonicClock::new();
+    let frame = arkhe_perception::StereoFrameSource::next_frame(
+        &mut reader,
+        &clock,
+        CameraFaultMode::Nominal,
+    )
+    .expect("leitura do quadro PGM P5 válido");
+    assert_eq!(frame.left_luma, vec![0x10, 0x20, 0x30, 0x40]);
+    assert_eq!(frame.right_luma, vec![0x11, 0x21, 0x31, 0x41]);
+
+    // (a) Path traversal (`../fora.pgm`) e caminho absoluto (`/etc/hosts`) devem falhar fechado.
+    write_manifest("../outside/fora.pgm", "right.pgm", valid_cal_json);
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("path traversal ../outside/fora.pgm deve falhar fechado");
+
+    write_manifest("/etc/hosts", "right.pgm", valid_cal_json);
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("caminho absoluto /etc/hosts deve falhar fechado");
+
+    // (b) Symlink apontando para fora de `dataset_dir` deve falhar fechado.
+    #[cfg(unix)]
+    {
+        let escaped_link = dataset_dir.join("escape_link.pgm");
+        std::os::unix::fs::symlink(outside_dir.join("fora.pgm"), &escaped_link)
+            .expect("criar symlink externo");
+        write_manifest("escape_link.pgm", "right.pgm", valid_cal_json);
+        CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+            .expect_err("symlink apontando para fora de dataset_dir deve falhar fechado");
+        let _ = std::fs::remove_file(&escaped_link);
+    }
+
+    // (c) Manifesto válido acima de MAX_STEREO_MANIFEST_BYTES deve falhar fechado.
+    let max_manifest_bytes = MAX_STEREO_MANIFEST_BYTES as usize;
+    let valid_manifest_body = format!(
+        r#"{{"calibration": {valid_cal_json}, "frames": [{{"left_path": "left.pgm", "right_path": "right.pgm"}}]}}"#
+    );
+    let mut oversized_manifest = String::with_capacity(max_manifest_bytes + 256);
+    oversized_manifest.push_str(&valid_manifest_body);
+    oversized_manifest.push_str(&" ".repeat(max_manifest_bytes + 16));
+    std::fs::write(
+        dataset_dir.join("dataset_manifest.json"),
+        &oversized_manifest,
+    )
+    .expect("gravar manifesto acima do teto");
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("manifesto acima de MAX_STEREO_MANIFEST_BYTES deve falhar fechado");
+
+    // (c.2) Quadro acima de expected_len + MAX_STEREO_PGM_HEADER_BYTES deve falhar fechado.
+    let mut oversized_frame = Vec::with_capacity(4 + MAX_STEREO_PGM_HEADER_BYTES + 64);
+    oversized_frame.extend_from_slice(b"P5\n2 2\n255\n");
+    oversized_frame.resize(4 + MAX_STEREO_PGM_HEADER_BYTES + 32, 0xAA);
+    std::fs::write(dataset_dir.join("oversized.pgm"), &oversized_frame)
+        .expect("gravar quadro acima do teto");
+    write_manifest("oversized.pgm", "right.pgm", valid_cal_json);
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir).expect_err(
+        "quadro acima de expected_len + MAX_STEREO_PGM_HEADER_BYTES deve falhar fechado",
+    );
+
+    // (d) StereoCalibration inválida deve falhar fechado em validate(), from_in_memory() e from_directory().
+    let invalid_calibrations = [
+        StereoCalibration {
+            width: 0,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            height: 0,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            baseline_m: 0.0,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            baseline_m: -0.05,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            focal_px: f32::NAN,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            focal_px: f32::INFINITY,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            cx_px: -1.0,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            cy_px: 999.0,
+            ..StereoCalibration::default()
+        },
+    ];
+    for cal in invalid_calibrations {
+        cal.validate()
+            .expect_err("calibração inválida deve falhar em StereoCalibration::validate");
+        let len = usize::from(cal.width) * usize::from(cal.height);
+        CalibratedStereoDatasetReader::from_in_memory(cal, vec![(vec![0u8; len], vec![0u8; len])])
+            .expect_err("from_in_memory deve rejeitar StereoCalibration inválida");
+    }
+
+    // Limite de quantidade de quadros em from_in_memory.
+    let tiny_cal = StereoCalibration {
+        width: 1,
+        height: 1,
+        baseline_m: 0.12,
+        focal_px: 100.0,
+        cx_px: 0.5,
+        cy_px: 0.5,
+        rectified: true,
+    };
+    let too_many_frames = vec![(vec![1u8], vec![1u8]); MAX_STEREO_DATASET_FRAMES + 1];
+    CalibratedStereoDatasetReader::from_in_memory(tiny_cal, too_many_frames)
+        .expect_err("from_in_memory deve rejeitar acima de MAX_STEREO_DATASET_FRAMES");
+
+    // Calibração inválida no manifesto em disco (`width == 0`, `baseline_m <= 0.0`).
+    write_manifest(
+        "left.pgm",
+        "right.pgm",
+        r#"{"width":0,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":0.0,"cy_px":1.0,"rectified":true}"#,
+    );
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("manifesto com width == 0 deve falhar fechado");
+
+    write_manifest(
+        "left.pgm",
+        "right.pgm",
+        r#"{"width":2,"height":2,"baseline_m":0.0,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true}"#,
+    );
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("manifesto com baseline_m <= 0.0 deve falhar fechado");
+
+    // (e) PGM P5 estrito: dimensões divergentes, maxval != 255 e bytes excedentes devem falhar fechado.
+    let bad_pgm_cases: &[(&str, &[u8])] = &[
+        (
+            "pgm-dimensoes-divergentes",
+            b"P5\n4 1\n255\n\x10\x20\x30\x40",
+        ),
+        ("pgm-maxval-divergente", b"P5\n2 2\n65535\n\x10\x20\x30\x40"),
+        (
+            "pgm-bytes-excedentes",
+            b"P5\n2 2\n255\n\x10\x20\x30\x40\x50\x60",
+        ),
+        ("pgm-payload-truncado", b"P5\n2 2\n255\n\x10\x20\x30"),
+    ];
+    for (name, bytes) in bad_pgm_cases {
+        let fname = format!("{name}.pgm");
+        std::fs::write(dataset_dir.join(&fname), bytes).expect("gravar PGM P5 inválido");
+        write_manifest(&fname, "right.pgm", valid_cal_json);
+        CalibratedStereoDatasetReader::from_directory(&dataset_dir).expect_err(&format!(
+            "caso {name} deve falhar fechado no parser PGM P5 estrito"
+        ));
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

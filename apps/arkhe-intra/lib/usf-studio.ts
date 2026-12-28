@@ -1482,6 +1482,27 @@ export function filterUsfLabs(
 }
 
 /**
+ * Filtra os vetores negativos UCC (NEG-001..035) por grupo (`bucket` ou `ALL`) e termo de busca.
+ * Complexidade: Tempo O(n), Espaço O(n), sem mutação da entrada.
+ */
+export function filterUsfNegVectors(
+  vectors: readonly UsfNegVector[],
+  bucket: UsfNegBucket | 'ALL',
+  search: string,
+): readonly UsfNegVector[] {
+  const normalized = search.trim().toLowerCase();
+  return vectors.filter(vector => {
+    if (bucket !== 'ALL' && vector.bucket !== bucket) return false;
+    if (!normalized) return true;
+    return (
+      vector.id.toLowerCase().includes(normalized) ||
+      vector.group.toLowerCase().includes(normalized) ||
+      vector.description.toLowerCase().includes(normalized)
+    );
+  });
+}
+
+/**
  * Detecta ciclos direcionados no grafo de dependências (arestas `lab.down`) via DFS em 3 cores.
  */
 export function detectDependencyCycles(labs: readonly UsfLab[]): UsfCycleDetectionResult {

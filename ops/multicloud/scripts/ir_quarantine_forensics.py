@@ -107,6 +107,7 @@ QUARANTINE_LABEL_PATCH_TARGET_MISMATCH_CODE = "QUARANTINE_LABEL_PATCH_TARGET_MIS
 RUNTIME_HALT_SESSION_REVOCATION_INVALID_CODE = "RUNTIME_HALT_SESSION_REVOCATION_INVALID"
 RUNTIME_SESSION_REVOCATION_ACTION = "revoke_all_active_sessions"
 TENANT_CONTAINMENT_ACTIONS_INVALID_CODE = "TENANT_CONTAINMENT_ACTIONS_INVALID"
+TENANT_CONTAINMENT_ACTIONS_MISSING_CODE = "TENANT_CONTAINMENT_ACTIONS_MISSING"
 RUNTIME_HALT_TARGET_INSTANCE_MISMATCH_CODE = "RUNTIME_HALT_TARGET_INSTANCE_MISMATCH"
 RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_CODE = "RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME"
 REQUIRED_TENANT_CONTAINMENT_ACTIONS: frozenset[str] = frozenset(
@@ -117,6 +118,7 @@ REQUIRED_TENANT_CONTAINMENT_ACTIONS: frozenset[str] = frozenset(
 )
 FORENSIC_MODE_MISMATCH_CODE = "FORENSIC_MODE_MISMATCH"
 TIMELINE_SLA_FLAG_MISMATCH_CODE = "TIMELINE_SLA_FLAG_MISMATCH"
+MANDATORY_L5_SEVERITIES: frozenset[str] = frozenset({"critical", "high", "sev-1", "p0"})
 CANONICAL_JSON_PROFILE = "F0.1:UTF-8->NFC->RFC8785-JCS"
 
 VALID_TRACE_LEVELS: frozenset[str] = frozenset({"L2", "L3", "L4", "L5"})
@@ -433,6 +435,7 @@ SEVERITY_TO_SEV_LEVEL: dict[str, str] = {
     "sev-1": "SEV-1",
     "sev1": "SEV-1",
     "high": "SEV-1",
+    "p0": "SEV-1",
     "warning": "SEV-2",
     "sev-2": "SEV-2",
     "sev2": "SEV-2",
@@ -553,9 +556,12 @@ class AlertContext:
         )
 
     def to_dict(self) -> dict[str, Any]:
+        effective_severity = self.severity
+        if self.requires_l5 and effective_severity.strip().lower() not in MANDATORY_L5_SEVERITIES:
+            effective_severity = "critical"
         payload: dict[str, Any] = {
             "alertname": self.alertname,
-            "severity": self.severity,
+            "severity": effective_severity,
             "severity_level": self.severity_level,
             "category": self.category,
             "target_scope": self.target_scope.value,
@@ -1436,7 +1442,7 @@ def _verify_target_containment_entry(
         if not REQUIRED_TENANT_CONTAINMENT_ACTIONS.issubset(action_names):
             findings.append(
                 VerificationFinding(
-                    code="TENANT_CONTAINMENT_ACTIONS_MISSING",
+                    code=TENANT_CONTAINMENT_ACTIONS_MISSING_CODE,
                     path=rel,
                     message=(
                         f"{context_prefix}Plano em escopo 'tenant' deve registrar ações TRACE L2/L3 "
@@ -1755,9 +1761,7 @@ def _verify_target_containment_entry(
                 )
             if mode == "runtime":
                 rh_planned_only = runtime_halt.get("planned_only")
-                if rh_planned_only is not None and (
-                    not isinstance(rh_planned_only, bool) or rh_planned_only is True
-                ):
+                if rh_planned_only is not False:
                     findings.append(
                         VerificationFinding(
                             code=RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_CODE,
@@ -1996,7 +2000,7 @@ def _validate_alert_meta_dict(
         not isinstance(alertname, str)
         or not alertname.strip()
         or not isinstance(severity, str)
-        or not severity.strip()
+        or severity.strip().lower() not in SEVERITY_TO_SEV_LEVEL
         or not isinstance(severity_level, str)
         or severity_level.strip().upper() not in PLAYBOOK_CONTAINMENT_CEILING_SECONDS
     ):
@@ -2252,6 +2256,20 @@ def _expected_playbook_ceiling_for_alerts(
                             f"category={item.get('category')!r}, "
                             f"tripwire={item.get('tripwire')!r}) viola piso SEV-1 "
                             f"(severity_level={item.get('severity_level')!r})."
+                        ),
+                    )
+                )
+            if meta_severity not in MANDATORY_L5_SEVERITIES:
+                findings.append(
+                    VerificationFinding(
+                        code=L5_SEVERITY_FLOOR_VIOLATION_CODE,
+                        path="incident-metadata.json",
+                        message=(
+                            f"Alerta obrigatório TRACE L5 ({item.get('alertname')!r}, "
+                            f"category={item.get('category')!r}, "
+                            f"tripwire={item.get('tripwire')!r}) viola piso de severidade L5 "
+                            f"(severity={item.get('severity')!r}; "
+                            f"permitidos: {sorted(MANDATORY_L5_SEVERITIES)})."
                         ),
                     )
                 )

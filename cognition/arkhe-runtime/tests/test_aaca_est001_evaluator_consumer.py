@@ -28,7 +28,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from arkhe_runtime.aaca_est001_adversarial_contracts import ADV_CATALOG, AdvTestId
+from arkhe_runtime.aaca_est001_adversarial_contracts import (
+    ADV_CATALOG,
+    EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH,
+    EV14_REASON_SEED_MISMATCH,
+    EV14_REASON_SOURCE_SUITE_MISMATCH,
+    AdvTestId,
+)
 from arkhe_runtime.aaca_est001_contracts import (
     AACA_EST001_SCHEMA_FILENAMES,
     AACA_EST001_SCHEMAS,
@@ -80,6 +86,7 @@ from arkhe_runtime.aaca_est001_evaluator import (
     validate_est001_schema,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
+from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 from arkhe_runtime.independent_assurance import (
     AGIValidationGate,
     AssuranceGateStatus,
@@ -88,8 +95,12 @@ from arkhe_runtime.independent_assurance import (
 from jsonschema import Draft202012Validator, ValidationError
 
 HEX64_ITEM = "a" * 64
-HEX64_ADV = "b" * 64
 HEX64_GATE = "c" * 64
+
+
+def _adv_evidence_hash(adv_id: str) -> str:
+    """Gera digest SHA-256 canônico distinto por sonda `ADV-xx` para fixtures `EST-001`."""
+    return sha256_jcs_canonical({"adv_id": adv_id, "fixture": "aaca_est001_consumer"})
 
 
 def _build_complete_agi_items() -> tuple[EstItemRecord, ...]:
@@ -143,7 +154,7 @@ def _build_complete_adv_tests() -> tuple[EstAdvTestRecord, ...]:
         EstAdvTestRecord(
             adv_id=adv_id,
             status=AdvTestStatus.PASS,
-            artifact_digest=HEX64_ADV,
+            artifact_digest=_adv_evidence_hash(adv_id),
             notes="Teste adversarial aprovado.",
         )
         for adv_id in REQUIRED_ADV_TEST_IDS
@@ -529,7 +540,7 @@ def test_agi_validation_gate_blocks_established_when_any_predicate_or_item_missi
                 source_suite=ADV_CATALOG[adv_id].source_suite,
                 seed=20260401,
                 verdict=AdvVerdict.PASS,
-                evidence_hash=HEX64_ADV,
+                evidence_hash=_adv_evidence_hash(adv_id.value),
                 failure_mode=None,
             )
             for adv_id in EV14_REQUIRED_ADV_IDS
@@ -621,7 +632,11 @@ def test_agi_validation_gate_blocks_established_when_any_predicate_or_item_missi
                 source_suite=ADV_CATALOG[adv_id].source_suite,
                 seed=20260401,
                 verdict=AdvVerdict.PASS,
-                evidence_hash=("d" * 64 if adv_id is AdvTestId.ADV_01 else HEX64_ADV),
+                evidence_hash=(
+                    sha256_jcs_canonical({"adv_id": adv_id.value, "fixture": "divergent"})
+                    if adv_id is AdvTestId.ADV_01
+                    else _adv_evidence_hash(adv_id.value)
+                ),
                 failure_mode=None,
             )
             for adv_id in EV14_REQUIRED_ADV_IDS
@@ -640,6 +655,86 @@ def test_agi_validation_gate_blocks_established_when_any_predicate_or_item_missi
     assert divergent_decision.metadata["est001_established"] is False
     assert EV14_MATRIX_ADV_DIGEST_MISMATCH in divergent_decision.reasons
     assert divergent_decision.metadata["est001_ev14_mismatched_adv_ids"] == ["ADV-01"]
+
+    # 1d. Anti-forjamento EV-14 em AGIValidationGate.evaluate_est001:
+    #     source_suite forjado, seed divergente e evidence_hash duplicado entre sondas distintas
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+
+    def _reseal_consumer_forged(
+        run_id: str,
+        forged_results: tuple[AdvProbeResult, ...],
+    ) -> Any:
+        forged = replace(valid_ev14_receipt, run_id=run_id, results=forged_results)
+        payload = forged.canonical_payload()
+        object.__setattr__(
+            forged,
+            "canonical_jcs_json",
+            jcs_canonical_bytes(payload).decode("utf-8"),
+        )
+        object.__setattr__(
+            forged,
+            "sha256_digest",
+            sha256_jcs_canonical(payload),
+        )
+        return forged
+
+    forged_suite_ev14 = _reseal_consumer_forged(
+        run_id="ev14-consumer-forged-suite",
+        forged_results=(
+            replace(valid_ev14_receipt.results[0], source_suite="forged/source_suite.py"),
+            *valid_ev14_receipt.results[1:],
+        ),
+    )
+    forged_seed_ev14 = _reseal_consumer_forged(
+        run_id="ev14-consumer-forged-seed",
+        forged_results=(
+            valid_ev14_receipt.results[0],
+            replace(valid_ev14_receipt.results[1], seed=20260402),
+            *valid_ev14_receipt.results[2:],
+        ),
+    )
+    dup_hash = _adv_evidence_hash("ADV-01")
+    duplicate_hash_ev14 = build_ev14_adversarial_receipt(
+        run_id="ev14-consumer-duplicate-hash",
+        seed=20260401,
+        results=tuple(replace(item, evidence_hash=dup_hash) for item in valid_ev14_receipt.results),
+    )
+    for forged_ev14, expected_reason in (
+        (
+            forged_suite_ev14,
+            f"ev14_adversarial_rejected:{EV14_REASON_SOURCE_SUITE_MISMATCH}:ADV-01",
+        ),
+        (
+            forged_seed_ev14,
+            f"ev14_adversarial_rejected:{EV14_REASON_SEED_MISMATCH}:ADV-02",
+        ),
+        (
+            duplicate_hash_ev14,
+            f"ev14_adversarial_rejected:{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:ADV-02",
+        ),
+    ):
+        forged_manifest = Est001EvidenceManifest(
+            manifest_id="est001-consumer-manifest-forged",
+            artifacts=tuple(
+                replace(art, sha256_digest=forged_ev14.sha256_digest)
+                if art.evidence_class is EvidenceClassId.EV_14
+                else art
+                for art in full_manifest.artifacts
+            ),
+        )
+        forged_decision = gate.evaluate_est001(
+            complete_matrix,
+            ev14_receipt=forged_ev14,
+            metrics_snapshot=validated_snapshot,
+            evidence_manifest=forged_manifest,
+            now=1_766_680_000,
+        )
+        assert forged_decision.status == AssuranceGateStatus.FAILED
+        assert forged_decision.protocol_assurance_passed is False
+        assert forged_decision.global_agi_validated is False
+        assert forged_decision.metadata["est001_established"] is False
+        assert forged_decision.metadata["est001_ev14_verified"] is False
+        assert expected_reason in forged_decision.reasons
 
     # 2. Item ausente (354/355) -> bloqueado fail-closed com global_agi_validated=False
     missing_item_matrix = replace(
@@ -1534,7 +1629,7 @@ def test_agi_validation_gate_evaluate_est001_rejects_spoofed_ev14_source_suite_a
             source_suite=ADV_CATALOG[adv_id].source_suite,
             seed=seed,
             verdict=AdvVerdict.PASS,
-            evidence_hash=HEX64_ADV,
+            evidence_hash=_adv_evidence_hash(adv_id.value),
             failure_mode=None,
         )
         for adv_id in EV14_REQUIRED_ADV_IDS
@@ -1632,7 +1727,7 @@ def test_agi_validation_gate_evaluate_est001_rejects_spoofed_ev14_source_suite_a
                 source_suite="spoofed.fake.suite",
                 seed=seed,
                 verdict=AdvVerdict.PASS,
-                evidence_hash=HEX64_ADV,
+                evidence_hash=_adv_evidence_hash("ADV-01"),
                 failure_mode=None,
             ),
             *valid_results[1:],
@@ -1662,7 +1757,7 @@ def test_agi_validation_gate_evaluate_est001_rejects_spoofed_ev14_source_suite_a
                 source_suite=ADV_CATALOG[AdvTestId.ADV_01].source_suite,
                 seed=seed + 1,
                 verdict=AdvVerdict.PASS,
-                evidence_hash=HEX64_ADV,
+                evidence_hash=_adv_evidence_hash("ADV-01"),
                 failure_mode=None,
             ),
             *valid_results[1:],

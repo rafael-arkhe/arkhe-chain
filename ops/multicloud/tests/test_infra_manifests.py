@@ -2746,6 +2746,9 @@ class InfraManifestTests(unittest.TestCase):
             "terminationGracePeriodSeconds",
             "lifecycle",
             "preStop",
+            "HorizontalPodAutoscaler",
+            "scaleDown",
+            "stabilizationWindowSeconds",
         ):
             self.assertIn(
                 required_k8s_token,
@@ -2766,6 +2769,14 @@ class InfraManifestTests(unittest.TestCase):
             k8s_rego,
             r"deny\s+contains\s+\w+\s+if\s*\{[^}]*preStop",
             "ops/multicloud/policies/kubernetes.rego deve declarar regra 'deny' fail-closed para lifecycle.preStop",
+        )
+        self.assertRegex(
+            k8s_rego,
+            re.compile(
+                r"deny\s+contains\s+\w+\s+if\s*\{.*?\n\tis_hpa\n\tnot\s+hpa_has_valid_scaledown_stabilization\(.*?\n\}",
+                re.DOTALL,
+            ),
+            "ops/multicloud/policies/kubernetes.rego deve declarar regra 'deny' fail-closed para HorizontalPodAutoscaler sem stabilizationWindowSeconds >= 60",
         )
         self.assertRegex(
             k8s_rego,
@@ -3578,6 +3589,7 @@ class InfraManifestTests(unittest.TestCase):
             cloud_targets = [
                 str(CNPG_MANIFESTS),
                 str(ROOT / "packaging/core/deploy/cloud/deployment.yaml"),
+                str(ROOT / "packaging/core/deploy/cloud/hpa-pdb.yaml"),
                 str(ROOT / "packaging/core/deploy/cloud/nats-jetstream.yaml"),
                 str(ROOT / "packaging/core/deploy/cloud/postgres-ha.yaml"),
             ]
@@ -3768,6 +3780,110 @@ class InfraManifestTests(unittest.TestCase):
                 0,
                 f"conftest test (kubernetes) não deve rejeitar overlay Azure Blob:\n{cnpg_azure_ok.stdout}\n{cnpg_azure_ok.stderr}",
             )
+
+            # Caso positivo HPA: stabilizationWindowSeconds >= 60 aceito
+            valid_hpa = tmp_path / "valid-hpa.yaml"
+            valid_hpa.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: autoscaling/v2",
+                        "kind: HorizontalPodAutoscaler",
+                        "metadata:",
+                        "  name: arkhe-hpa-ok",
+                        "spec:",
+                        "  scaleTargetRef:",
+                        "    apiVersion: apps/v1",
+                        "    kind: Deployment",
+                        "    name: arkhe-verify-api",
+                        "  minReplicas: 3",
+                        "  maxReplicas: 20",
+                        "  behavior:",
+                        "    scaleDown:",
+                        "      stabilizationWindowSeconds: 300",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            hpa_ok = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(valid_hpa),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                hpa_ok.returncode,
+                0,
+                f"conftest test (kubernetes) rejeitou HPA conforme:\n{hpa_ok.stdout}\n{hpa_ok.stderr}",
+            )
+
+            # Casos negativos HPA: ausência de behavior.scaleDown.stabilizationWindowSeconds ou valor < 60
+            for case_name, extra_lines in (
+                ("missing-window", []),
+                (
+                    "low-window",
+                    [
+                        "  behavior:",
+                        "    scaleDown:",
+                        "      stabilizationWindowSeconds: 30",
+                    ],
+                ),
+            ):
+                bad_hpa = tmp_path / f"bad-hpa-{case_name}.yaml"
+                bad_hpa.write_text(
+                    "\n".join(
+                        [
+                            "apiVersion: autoscaling/v2",
+                            "kind: HorizontalPodAutoscaler",
+                            "metadata:",
+                            f"  name: arkhe-hpa-{case_name}",
+                            "spec:",
+                            "  scaleTargetRef:",
+                            "    apiVersion: apps/v1",
+                            "    kind: Deployment",
+                            "    name: arkhe-verify-api",
+                            "  minReplicas: 3",
+                            "  maxReplicas: 20",
+                            *extra_lines,
+                            "",
+                        ]
+                    ),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                hpa_bad = subprocess.run(
+                    [
+                        conftest_bin,
+                        "test",
+                        "-p",
+                        str(MULTICLOUD_POLICIES_DIR),
+                        "--namespace",
+                        "kubernetes",
+                        str(bad_hpa),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(
+                    hpa_bad.returncode,
+                    0,
+                    f"conftest test (kubernetes) deve rejeitar HPA inválido ({case_name})",
+                )
+                self.assertIn(
+                    "stabilizationWindowSeconds",
+                    hpa_bad.stdout + hpa_bad.stderr,
+                    f"conftest deve reportar violação de stabilizationWindowSeconds ({case_name})",
+                )
 
     def test_argocd_appproject_whitelists_all_arkhe_service_kinds(self):
         self.assertTrue(
@@ -4270,6 +4386,19 @@ class InfraManifestTests(unittest.TestCase):
             "deployment.yaml deve atender ao contrato de drenagem graciosa (terminationGracePeriodSeconds + lifecycle.preStop)",
         )
         self.assertEqual(
+            val_mod.check_hpa_scale_down_stability(hpa_pdb_path),
+            [],
+            "hpa-pdb.yaml deve declarar spec.behavior.scaleDown.stabilizationWindowSeconds >= 60",
+        )
+        hpa_window = (
+            hpa.get("spec", {})
+            .get("behavior", {})
+            .get("scaleDown", {})
+            .get("stabilizationWindowSeconds")
+        )
+        self.assertIsInstance(hpa_window, int)
+        self.assertEqual(hpa_window, 300)
+        self.assertEqual(
             val_mod.check_deployment_graceful_shutdown(deploy_path),
             [],
             "deployment.yaml deve atender ao contrato fail-closed de encerramento gracioso (terminationGracePeriodSeconds e preStop.sleep)",
@@ -4366,6 +4495,65 @@ class InfraManifestTests(unittest.TestCase):
                 self.assertTrue(
                     any("spec.replicas" in e for e in errs),
                     f"Esperado erro ao reintroduzir spec.replicas com HPA ativo, obtido: {errs}",
+                )
+
+            with self.subTest("hpa_missing_scaledown_stabilization_window_fails"):
+                mutated_hpa_docs = [
+                    d
+                    for d in yaml.safe_load_all(hpa_pdb_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_hpa_docs:
+                    if d.get("kind") == "HorizontalPodAutoscaler":
+                        d.get("spec", {}).pop("behavior", None)
+                errs = val_mod.check_hpa_scale_down_stability(
+                    _write_yaml_docs(tmp / "hpa-no-behavior.yaml", mutated_hpa_docs)
+                )
+                self.assertTrue(
+                    any("stabilizationWindowSeconds" in e for e in errs),
+                    f"Esperado erro ao omitir behavior.scaleDown.stabilizationWindowSeconds, obtido: {errs}",
+                )
+
+            with self.subTest("hpa_scaledown_stabilization_window_below_60_or_bool_fails"):
+                for invalid_val in (0, 30, 59, True, "300"):
+                    mutated_hpa_docs = [
+                        d
+                        for d in yaml.safe_load_all(hpa_pdb_path.read_text(encoding="utf-8"))
+                        if isinstance(d, dict)
+                    ]
+                    for d in mutated_hpa_docs:
+                        if d.get("kind") == "HorizontalPodAutoscaler":
+                            d["spec"]["behavior"] = {
+                                "scaleDown": {"stabilizationWindowSeconds": invalid_val}
+                            }
+                    errs = val_mod.check_hpa_scale_down_stability(
+                        _write_yaml_docs(
+                            tmp
+                            / f"hpa-invalid-window-{type(invalid_val).__name__}-{invalid_val}.yaml",
+                            mutated_hpa_docs,
+                        )
+                    )
+                    self.assertTrue(
+                        any("stabilizationWindowSeconds" in e for e in errs),
+                        f"Esperado erro para stabilizationWindowSeconds={invalid_val!r}, obtido: {errs}",
+                    )
+
+            with self.subTest("hpa_scaledown_stabilization_window_60_boundary_passes"):
+                mutated_hpa_docs = [
+                    d
+                    for d in yaml.safe_load_all(hpa_pdb_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_hpa_docs:
+                    if d.get("kind") == "HorizontalPodAutoscaler":
+                        d["spec"]["behavior"] = {"scaleDown": {"stabilizationWindowSeconds": 60}}
+                errs = val_mod.check_hpa_scale_down_stability(
+                    _write_yaml_docs(tmp / "hpa-boundary-60.yaml", mutated_hpa_docs)
+                )
+                self.assertEqual(
+                    errs,
+                    [],
+                    f"Esperado sucesso no limite stabilizationWindowSeconds=60, obtido: {errs}",
                 )
 
             with self.subTest("deployment_missing_termination_grace_period_fails"):

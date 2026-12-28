@@ -1298,7 +1298,11 @@ def check_deployment_hpa_replicas_conflict(deploy_path: Path, hpa_path: Path) ->
     return errors
 
 
-def check_hpa_scale_down_stability(hpa_path: Path) -> list[str]:
+def check_hpa_scale_down_stability(
+    hpa_path: Path,
+    min_window_seconds: int = 60,
+    max_window_seconds: int = 3600,
+) -> list[str]:
     """Fail closed if any HorizontalPodAutoscaler omits spec.behavior.scaleDown.stabilizationWindowSeconds in [60, 3600]."""
     errors: list[str] = []
     if not hpa_path.is_file():
@@ -1331,23 +1335,24 @@ def check_hpa_scale_down_stability(hpa_path: Path) -> list[str]:
             if not match:
                 errors.append(
                     f"{hpa_path.name} HorizontalPodAutoscaler #{idx} must declare "
-                    "spec.behavior.scaleDown.stabilizationWindowSeconds as an integer in [60, 3600]"
+                    f"spec.behavior.scaleDown.stabilizationWindowSeconds as an integer in "
+                    f"[{min_window_seconds}, {max_window_seconds}]"
                 )
                 continue
             raw_val = match.group(match.lastindex or 3).strip()
             if not re.fullmatch(r"-?\d+", raw_val):
                 errors.append(
                     f"{hpa_path.name} HorizontalPodAutoscaler #{idx} "
-                    "spec.behavior.scaleDown.stabilizationWindowSeconds must be an integer in [60, 3600] "
-                    f"(got: {raw_val!r})"
+                    f"spec.behavior.scaleDown.stabilizationWindowSeconds must be an integer in "
+                    f"[{min_window_seconds}, {max_window_seconds}] (got: {raw_val!r})"
                 )
                 continue
             val = int(raw_val)
-            if val < 60 or val > 3600:
+            if val < min_window_seconds or val > max_window_seconds:
                 errors.append(
                     f"{hpa_path.name} HorizontalPodAutoscaler #{idx} "
-                    "spec.behavior.scaleDown.stabilizationWindowSeconds must be in [60, 3600] "
-                    f"(got: {val})"
+                    f"spec.behavior.scaleDown.stabilizationWindowSeconds must be in "
+                    f"[{min_window_seconds}, {max_window_seconds}] (got: {val})"
                 )
         return errors
 
@@ -1366,13 +1371,15 @@ def check_hpa_scale_down_stability(hpa_path: Path) -> list[str]:
         )
 
         window_valid = (
-            not isinstance(window, bool) and isinstance(window, int) and 60 <= window <= 3600
+            not isinstance(window, bool)
+            and isinstance(window, int)
+            and min_window_seconds <= window <= max_window_seconds
         )
         if not window_valid:
             errors.append(
                 f"{hpa_path.name} HorizontalPodAutoscaler/{name} must declare "
-                "spec.behavior.scaleDown.stabilizationWindowSeconds as an integer in [60, 3600] "
-                f"(got: {window!r})"
+                f"spec.behavior.scaleDown.stabilizationWindowSeconds as an integer in "
+                f"[{min_window_seconds}, {max_window_seconds}] (got: {window!r})"
             )
 
     return errors

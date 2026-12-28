@@ -32,6 +32,18 @@ EV14_SEED_MISMATCH_PREFIX: str = "ev14_seed_mismatch"
 NULL_SHA256_HEX: str = "0" * 64
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
+# Códigos de razão fechados de anti-forjamento de sondas em `verify_ev14_adversarial_receipt`
+EV14_REASON_SOURCE_SUITE_MISMATCH: str = EV14_SOURCE_SUITE_MISMATCH_PREFIX
+EV14_REASON_SEED_MISMATCH: str = EV14_SEED_MISMATCH_PREFIX
+EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH: str = "ev14_duplicate_probe_evidence_hash"
+EV14_ANTI_FORGERY_REASON_CODES: frozenset[str] = frozenset(
+    {
+        EV14_REASON_SOURCE_SUITE_MISMATCH,
+        EV14_REASON_SEED_MISMATCH,
+        EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH,
+    }
+)
+
 
 # =============================================================================
 # Exceção Tipada Fail-Closed
@@ -647,7 +659,10 @@ def verify_ev14_adversarial_receipt(
     - `item.source_suite == ADV_CATALOG[item.adv_id].source_suite`, emitindo
       `f"{EV14_SOURCE_SUITE_MISMATCH_PREFIX}:{item.adv_id.value}"` em divergência;
     - `item.seed == receipt.seed` (int estrito), emitindo
-      `f"{EV14_SEED_MISMATCH_PREFIX}:{item.adv_id.value}"` em divergência.
+      `f"{EV14_SEED_MISMATCH_PREFIX}:{item.adv_id.value}"` em divergência;
+    - quando `require_all_pass=True`, unicidade de `item.evidence_hash` entre sondas
+      distintas (`ADV-i != ADV-j`), emitindo
+      `f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{item.adv_id.value}"` em colisão.
 
     Retorna `(ok, reasons)`. Quando `ok` é `False`, `reasons` lista os motivos
     determinísticos de rejeição.
@@ -678,6 +693,7 @@ def verify_ev14_adversarial_receipt(
 
     seen_ids: list[AdvTestId] = []
     seen_set: set[AdvTestId] = set()
+    seen_hashes: dict[str, AdvTestId] = {}
     receipt_seed_valid = not isinstance(receipt.seed, bool) and isinstance(receipt.seed, int)
     for item in receipt.results:
         if item.adv_id in seen_set:
@@ -700,6 +716,12 @@ def verify_ev14_adversarial_receipt(
             reasons.append(f"ev14_invalid_probe_evidence_hash:{item.adv_id.value}")
         elif item.evidence_hash == NULL_SHA256_HEX:
             reasons.append(f"ev14_null_probe_evidence_hash:{item.adv_id.value}")
+        elif require_all_pass:
+            first_adv = seen_hashes.get(item.evidence_hash)
+            if first_adv is None:
+                seen_hashes[item.evidence_hash] = item.adv_id
+            elif first_adv != item.adv_id:
+                reasons.append(f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{item.adv_id.value}")
         seen_set.add(item.adv_id)
         seen_ids.append(item.adv_id)
 
@@ -771,6 +793,10 @@ __all__ = [
     "ADV13_REQUIRED_FAST_VECTORS",
     "ADV13_REQUIRED_TEST_NAMES",
     "ADV_CATALOG",
+    "EV14_ANTI_FORGERY_REASON_CODES",
+    "EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH",
+    "EV14_REASON_SEED_MISMATCH",
+    "EV14_REASON_SOURCE_SUITE_MISMATCH",
     "EV14_RECEIPT_DOMAIN",
     "EV14_SCHEMA_VERSION",
     "EV14_SEED_MISMATCH_PREFIX",

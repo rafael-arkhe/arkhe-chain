@@ -1244,11 +1244,14 @@ def test_self_model_longitudinal_history_persists_across_wal_restore(tmp_path: P
     assert restored_bounded.longitudinal_history == bounded.longitudinal_history
     assert restored_bounded.max_history_entries == 4
 
-    # Controle negativo fail-closed: histórico adulterado na restauração é rejeitado sem rasgar estado.
-    pre_tamper_state = restored_bounded.capture_state()
+    # Controle negativo fail-closed: histórico adulterado na restauração é rejeitado
+    # sem rasgar nenhum atributo de estado prévio (execução atômica).
+    state_before_tamper = restored_bounded.capture_state()
     tampered_snap = dict(bounded_snap)
     tampered_snap["step_index"] = 999
     tampered_snap["attention_schema_active"] = False
+    tampered_snap["noise_threshold"] = 0.5
+    tampered_snap["workspace"] = [{"kind": "corrupted", "value": "bad"}]
     tampered_snap["longitudinal_history"] = [
         {
             "run_index": 0,
@@ -1261,7 +1264,38 @@ def test_self_model_longitudinal_history_persists_across_wal_restore(tmp_path: P
     ]
     with pytest.raises(ValueError, match="state_digest"):
         restored_bounded.restore_state(tampered_snap)
-    assert restored_bounded.capture_state() == pre_tamper_state
+    assert restored_bounded.capture_state() == state_before_tamper
+
+    # Controles negativos fail-closed: flags ACAL, limiar de ruído, NaN, transição e contadores.
+    invalid_mutations: list[dict[str, object]] = [
+        {"attention_schema_active": "false"},
+        {"process_self_model_active": "false"},
+        {"broadcast_active": "false"},
+        {"metacognition_active": "false"},
+        {"broadcast_active": 0},
+        {"noise_threshold": 0.0},
+        {"noise_threshold": -0.1},
+        {"noise_threshold": float("nan")},
+        {"estimated_focus_share_bps": float("nan")},
+        {"estimated_competition_bps": 10_000.5},
+        {"unregulated_noise_drift": float("inf")},
+        {"last_effective_noise": -0.01},
+        {"estimated_transition": "InvalidTransition"},
+        {"step_index": -1},
+        {"last_process_confidence_bps": 10_001},
+        {"observed_task_schemas": {"domain-a": 123}},
+        {"workspace": "not-a-list"},
+    ]
+    for mutation in invalid_mutations:
+        bad_snap = dict(bounded_snap)
+        bad_snap.update(mutation)
+        with pytest.raises(ValueError):
+            restored_bounded.restore_state(bad_snap)
+        assert restored_bounded.capture_state() == state_before_tamper
+
+    with pytest.raises(ValueError):
+        restored_bounded.restore_state("not-a-dict")  # type: ignore[arg-type]
+    assert restored_bounded.capture_state() == state_before_tamper
 
 
 def test_self_model_history_digest_enforces_utf8_nfc_jcs() -> None:

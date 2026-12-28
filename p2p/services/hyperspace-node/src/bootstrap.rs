@@ -684,7 +684,37 @@ mod tests {
         HyperspaceBootstrapConfig::from_file(&valid_path)
             .expect("manifesto regular válido dentro do limite deve ser aceito");
 
-        // 1. Manifesto acima de MAX_BOOTSTRAP_CONFIG_BYTES deve falhar fechado.
+        let val_1 = MlDsa65KeyPair::generate();
+        let valid_committee_json = serde_json::json!({
+            "val-1": hex::encode(&val_1.public.key_bytes)
+        })
+        .to_string();
+        let valid_committee_path = dir.join("committee.json");
+        std::fs::write(&valid_committee_path, &valid_committee_json).unwrap();
+
+        // 1. Diretório (não-regular) deve falhar fechado com Io(InvalidInput).
+        let dir_err = HyperspaceBootstrapConfig::from_file(&dir)
+            .expect_err("diretório não pode ser aceito como manifesto de bootstrap");
+        assert!(
+            matches!(
+                dir_err,
+                BootstrapConfigError::Io { ref source, .. }
+                    if source.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "esperado BootstrapConfigError::Io(InvalidInput) para diretório, obtido {dir_err:?}"
+        );
+        let dir_committee_err = CommitteeManifest::from_file(&dir)
+            .expect_err("diretório não pode ser aceito como manifesto de comitê");
+        assert!(
+            matches!(
+                dir_committee_err,
+                BootstrapConfigError::Io { ref source, .. }
+                    if source.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "esperado BootstrapConfigError::Io(InvalidInput) para diretório de comitê, obtido {dir_committee_err:?}"
+        );
+
+        // 2. Manifesto acima de MAX_BOOTSTRAP_CONFIG_BYTES deve falhar fechado.
         let oversized_path = dir.join("oversized.json");
         let oversized_file = std::fs::File::create(&oversized_path).unwrap();
         oversized_file
@@ -711,7 +741,7 @@ mod tests {
             "esperado BootstrapConfigError::Io(InvalidData), obtido {oversized_committee_err:?}"
         );
 
-        // 2. Symlink para manifesto válido deve falhar fechado via O_NOFOLLOW.
+        // 3. Symlink para manifesto válido deve falhar fechado via O_NOFOLLOW.
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
@@ -726,6 +756,19 @@ mod tests {
                         if source.kind() == std::io::ErrorKind::InvalidInput
                 ),
                 "esperado BootstrapConfigError::Io(InvalidInput), obtido {sym_err:?}"
+            );
+
+            let sym_committee = dir.join("committee-link.json");
+            symlink(&valid_committee_path, &sym_committee).expect("criar symlink de comitê");
+            let committee_sym_err = CommitteeManifest::from_file(&sym_committee)
+                .expect_err("symlink de manifesto de comitê deve ser rejeitado por O_NOFOLLOW");
+            assert!(
+                matches!(
+                    committee_sym_err,
+                    BootstrapConfigError::Io { ref source, .. }
+                        if source.kind() == std::io::ErrorKind::InvalidInput
+                ),
+                "esperado BootstrapConfigError::Io(InvalidInput) para symlink de comitê, obtido {committee_sym_err:?}"
             );
         }
 
