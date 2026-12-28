@@ -516,17 +516,11 @@ def test_canonical_sha256_produces_identical_digest_for_nfc_and_nfd() -> None:
     assert arkhe_preflight.canonical_sha256(obj_nfc) == arkhe_preflight.canonical_sha256(obj_nfd)
 
 
-def test_canonical_sha256_nfc_nfd_parity_and_rejects_non_finite(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_canonical_sha256_nfc_nfd_parity_and_rejects_non_finite() -> None:
     """canonical_sha256 deve produzir digest idêntico para NFC/NFD e rejeitar NaN/Infinity e colisão NFC."""
     nfc_obj = {"caf\u00e9": "a\u00e7\u00e3o", "nested": [{"\u00e9": "\u00f4"}]}
     nfd_obj = {"cafe\u0301": "ac\u0327a\u0303o", "nested": [{"e\u0301": "o\u0302"}]}
 
-    # Testa no caminho padrão e também com fallback stdlib (`rfc8785=None`).
-    assert arkhe_preflight.canonical_sha256(nfc_obj) == arkhe_preflight.canonical_sha256(nfd_obj)
-
-    monkeypatch.setattr(arkhe_preflight, "rfc8785", None)
     assert arkhe_preflight.canonical_sha256(nfc_obj) == arkhe_preflight.canonical_sha256(nfd_obj)
     assert arkhe_preflight.canonical_bytes(nfc_obj) == arkhe_preflight.canonical_bytes(nfd_obj)
 
@@ -536,6 +530,46 @@ def test_canonical_sha256_nfc_nfd_parity_and_rejects_non_finite(
 
     with pytest.raises(ValueError, match="FAIL_CLOSED"):
         arkhe_preflight.canonical_sha256({"caf\u00e9": 1, "cafe\u0301": 2})
+
+
+def test_canonical_bytes_fails_closed_without_rfc8785(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """canonical_bytes deve falhar fechado com RuntimeError quando rfc8785 is None (sem fallback json.dumps)."""
+    float_poc = {"a": 1.0, "b": -0.0}
+    utf16_poc = {"\ue000": 1, "\U00010000": 2}
+
+    # Com rfc8785 disponível, valida conformidade estrita RFC 8785 (JCS).
+    assert arkhe_preflight.rfc8785 is not None
+    assert arkhe_preflight.canonical_bytes(float_poc) == b'{"a":1,"b":0}'
+    assert arkhe_preflight.canonical_bytes(utf16_poc) == b'{"\xf0\x90\x80\x80":2,"\xee\x80\x80":1}'
+
+    # Sem rfc8785, deve falhar fechado (nunca cair em json.dumps silencioso).
+    monkeypatch.setattr(arkhe_preflight, "rfc8785", None)
+    for payload in ({"ok": 1}, float_poc, utf16_poc):
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED.*rfc8785"):
+            arkhe_preflight.canonical_bytes(payload)
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED.*rfc8785"):
+            arkhe_preflight.canonical_sha256(payload)
+
+    # Consumidor: check_report_hash deve registrar I2 = FAIL quando rfc8785 está ausente.
+    covered_fields = {
+        field_name: "ok"
+        for field_name in arkhe_preflight.CONTENT_FIELDS[arkhe_preflight.SCHEMA_VERSION]
+    }
+    ledger = SimpleNamespace(
+        schema_version=arkhe_preflight.SCHEMA_VERSION,
+        content_hash="a" * 64,
+        model_dump=lambda: dict(covered_fields),
+    )
+    result = arkhe_preflight.PreflightResult()
+    arkhe_preflight.check_report_hash(result, ledger)
+
+    i2_checks = [c for c in result.checks if c.id == "I2"]
+    assert len(i2_checks) == 1
+    assert i2_checks[0].result == arkhe_preflight.FAIL
+    assert "FAIL_CLOSED" in i2_checks[0].detail
+    assert "rfc8785" in i2_checks[0].detail
 
 
 @pytest.mark.parametrize(
