@@ -245,11 +245,18 @@ export function SolanaSwapVerifier() {
 
   function downloadResultJson() {
     if (!formattedResult) return;
-    triggerBlobDownload(
+    const downloaded = triggerBlobDownload(
       `${formattedResult}\n`,
       'application/json',
       buildSolanaSwapExportFilename(receiptId),
     );
+    if (!downloaded) {
+      setError(
+        'Não foi possível exportar o resultado JSON da verificação Solana Swap neste ambiente.',
+      );
+      return;
+    }
+    setError('');
   }
 
   async function runWasmCompile() {

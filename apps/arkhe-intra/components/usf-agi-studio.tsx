@@ -1329,6 +1329,7 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
               value={activeEvidenceRecord.payloadJson}
               label="Copiar recibo JCS"
               copiedLabel="Recibo JCS copiado"
+              copiedAnnouncement={`Recibo JCS ${activeEvidenceRecord.id} copiado para a área de transferência.`}
               failedAnnouncement={`Não foi possível copiar o recibo JCS ${activeEvidenceRecord.id}. Confira a permissão da área de transferência.`}
               onCopySuccess={() =>
                 setEvidenceCopyFeedback({
@@ -1347,6 +1348,7 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
               value={activeEvidenceRecord.digest}
               label="Copiar SHA-256"
               copiedLabel="SHA-256 copiado"
+              copiedAnnouncement="Digest SHA-256 copiado para a área de transferência."
               failedAnnouncement="Não foi possível copiar o digest SHA-256. Confira a permissão da área de transferência."
               onCopySuccess={() =>
                 setEvidenceCopyFeedback({
