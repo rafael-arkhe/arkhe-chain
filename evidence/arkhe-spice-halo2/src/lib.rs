@@ -50,6 +50,11 @@ pub const MAX_HALO2_VK_BYTES: usize = 4 * 1024 * 1024;
 /// Tamanho máximo permitido (1 MiB) para o payload SNARK bruto de uma prova Halo2-KZG.
 pub const MAX_HALO2_PROOF_BYTES: usize = 1024 * 1024;
 
+/// Tamanho máximo permitido para o payload JSON de um envelope v2 (`ARKHE-HALO2-KZG-v2:`)
+/// antes do parse via `serde_json`, comportando o pior caso de serialização de
+/// `MAX_HALO2_PROOF_BYTES` mais metadados do envelope.
+pub const MAX_HALO2_V2_ENVELOPE_BYTES: usize = 4 * MAX_HALO2_PROOF_BYTES + 4096;
+
 /// Número máximo de colunas fixas aceitas no cabeçalho da `VerifyingKey` antes da alocação.
 const MAX_HALO2_FIXED_COLUMNS: u32 = 1024;
 
@@ -62,6 +67,7 @@ fn default_halo2_envelope_version() -> u8 {
 
 /// Envelope versionado v2 para provas SNARK Halo2-KZG BN256.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Halo2KzgProofEnvelope {
     #[serde(default = "default_halo2_envelope_version")]
     pub version: u8,
@@ -212,6 +218,7 @@ fn expected_srs_byte_len(k: u32, format: SerdeFormat) -> Result<usize, ZkmlError
 
 /// Configuração de confiança para um modelo auditado compilado externamente em Halo2-KZG BN256.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Halo2ModelArtifact {
     pub model_commitment: Digest32,
     pub vk_digest: Digest32,
@@ -1464,6 +1471,123 @@ mod tests {
             Err(ZkmlError::UnimplementedProofSystem {
                 proof_system: "Unknown-ZKP".into(),
             })
+        );
+    }
+
+    #[test]
+    fn halo2_v2_envelope_rejects_oversized_json_before_parse_and_unknown_fields() {
+        use halo2_test_fixture::{
+            ExternalFixture, QuantizedLinearLayerCircuit, QuantizedLinearParams,
+        };
+
+        let fixture = ExternalFixture::new(0x55);
+        let model_params = QuantizedLinearParams::default();
+        let (artifact, pk) = fixture.compile_model(model_params.clone());
+        let (proof_v2, in_d, out_d) = fixture.prove_v2(&model_params, &artifact, &pk, [1, 2, 3, 4]);
+
+        let srs = Halo2CeremonySrs::from_bytes(&fixture.srs_bytes, fixture.srs_digest)
+            .expect("SRS de cerimônia válido deve carregar");
+        let registry = Halo2ModelRegistry::from_artifacts::<QuantizedLinearLayerCircuit>(
+            std::slice::from_ref(&artifact),
+            model_params,
+        )
+        .expect("registro de artefatos válido");
+        let verifier = halo2_zkml_verifier(srs, registry).expect("backend Halo2 deve inicializar");
+
+        let valid_json = proof_v2
+            .proof_bytes
+            .strip_prefix(HALO2_KZG_V2_MAGIC)
+            .expect("prova v2 deve conter prefixo mágico v2");
+
+        // 1. Envelope v2 válido acolchoado com espaços até ultrapassar MAX_HALO2_V2_ENVELOPE_BYTES
+        // deve ser rejeitado antes de serde_json::from_slice (sem o teto, serde_json ignoraria
+        // os espaços e a verificação retornaria Ok(())).
+        let pad_len = MAX_HALO2_V2_ENVELOPE_BYTES + 1 - valid_json.len();
+        let mut oversized_valid_bytes =
+            Vec::with_capacity(HALO2_KZG_V2_MAGIC.len() + MAX_HALO2_V2_ENVELOPE_BYTES + 1);
+        oversized_valid_bytes.extend_from_slice(HALO2_KZG_V2_MAGIC);
+        oversized_valid_bytes.resize(HALO2_KZG_V2_MAGIC.len() + pad_len, b' ');
+        oversized_valid_bytes.extend_from_slice(valid_json);
+        let oversized_valid_proof = ZkmlProof {
+            proof_system: HALO2_PROOF_SYSTEM.into(),
+            model_commitment: artifact.model_commitment,
+            proof_bytes: oversized_valid_bytes,
+        };
+        let err = verifier
+            .verify(&oversized_valid_proof, &in_d, &out_d)
+            .expect_err("envelope v2 acima do teto pré-parse deve ser rejeitado");
+        assert!(
+            matches!(
+                &err,
+                ZkmlError::VerificationFailed { reason }
+                    if reason.contains(&MAX_HALO2_V2_ENVELOPE_BYTES.to_string())
+            ),
+            "esperado erro de limite pré-parse ({MAX_HALO2_V2_ENVELOPE_BYTES}), obtido: {err:?}"
+        );
+
+        // 2. JSON malformado acima do teto também deve falhar pelo teto pré-parse (e não no parser).
+        let mut oversized_malformed_bytes =
+            Vec::with_capacity(HALO2_KZG_V2_MAGIC.len() + MAX_HALO2_V2_ENVELOPE_BYTES + 1);
+        oversized_malformed_bytes.extend_from_slice(HALO2_KZG_V2_MAGIC);
+        oversized_malformed_bytes.resize(
+            HALO2_KZG_V2_MAGIC.len() + MAX_HALO2_V2_ENVELOPE_BYTES + 1,
+            b'{',
+        );
+        let oversized_malformed_proof = ZkmlProof {
+            proof_system: HALO2_PROOF_SYSTEM.into(),
+            model_commitment: artifact.model_commitment,
+            proof_bytes: oversized_malformed_bytes,
+        };
+        let err = verifier
+            .verify(&oversized_malformed_proof, &in_d, &out_d)
+            .expect_err("JSON malformado acima do teto deve ser rejeitado antes do parse");
+        assert!(
+            matches!(
+                &err,
+                ZkmlError::VerificationFailed { reason }
+                    if reason.contains(&MAX_HALO2_V2_ENVELOPE_BYTES.to_string())
+            ),
+            "esperado erro de limite pré-parse antes do serde_json, obtido: {err:?}"
+        );
+
+        // 3. Campo desconhecido em Halo2KzgProofEnvelope é rejeitado (F0.1 / deny_unknown_fields).
+        let mut env_value: serde_json::Value =
+            serde_json::from_slice(valid_json).expect("JSON v2 válido");
+        env_value
+            .as_object_mut()
+            .expect("envelope v2 deve ser objeto JSON")
+            .insert("unexpected_field".to_string(), serde_json::json!(true));
+        let mut unknown_field_bytes = HALO2_KZG_V2_MAGIC.to_vec();
+        unknown_field_bytes.extend_from_slice(&serde_json::to_vec(&env_value).unwrap());
+        let unknown_field_proof = ZkmlProof {
+            proof_system: HALO2_PROOF_SYSTEM.into(),
+            model_commitment: artifact.model_commitment,
+            proof_bytes: unknown_field_bytes,
+        };
+        let err = verifier
+            .verify(&unknown_field_proof, &in_d, &out_d)
+            .expect_err("campo desconhecido em Halo2KzgProofEnvelope deve ser rejeitado");
+        assert!(
+            matches!(
+                &err,
+                ZkmlError::VerificationFailed { reason } if reason.contains("unknown field")
+            ),
+            "esperado erro de campo desconhecido em Halo2KzgProofEnvelope, obtido: {err:?}"
+        );
+
+        // 4. Campo desconhecido em Halo2ModelArtifact é rejeitado (F0.1 / deny_unknown_fields).
+        let mut artifact_value =
+            serde_json::to_value(&artifact).expect("serialização de Halo2ModelArtifact");
+        artifact_value
+            .as_object_mut()
+            .expect("artefato deve ser objeto JSON")
+            .insert("unexpected_field".to_string(), serde_json::json!(true));
+        let artifact_json = serde_json::to_vec(&artifact_value).unwrap();
+        let artifact_err = serde_json::from_slice::<Halo2ModelArtifact>(&artifact_json)
+            .expect_err("campo desconhecido em Halo2ModelArtifact deve ser rejeitado");
+        assert!(
+            artifact_err.to_string().contains("unknown field"),
+            "esperado erro de campo desconhecido em Halo2ModelArtifact, obtido: {artifact_err}"
         );
     }
 }
