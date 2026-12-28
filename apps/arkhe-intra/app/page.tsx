@@ -17,11 +17,17 @@ import {
   Users,
 } from 'lucide-react';
 import { api } from '@/lib/client';
-import { resolveHomeViewState } from '@/lib/home-view-state.mjs';
+import { buildHomeMetricCards, resolveHomeViewState } from '@/lib/home-view-state.mjs';
 import type { Dashboard, User } from '@/lib/types';
 import { canAccessRoute, stateNames } from '@/lib/types';
 import { Badge, Empty, LoadingCards, QueryPanelState } from '@/components/ui';
 import { DocumentCard } from '@/components/document-list';
+
+const HOME_METRIC_DETAILS = {
+  documents: 'No repositório',
+  published: 'Com recibo verificado',
+  tasks: 'Ações pendentes',
+} as const;
 
 export default function Home() {
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
@@ -36,6 +42,17 @@ export default function Home() {
     data: dashboard.data,
   });
   const data = viewState.kind === 'ready' ? dashboard.data : undefined;
+  const publishedCount = data
+    ? typeof data.counts?.published === 'number'
+      ? data.counts.published
+      : data.documents.reduce((acc, doc) => acc + (doc.state === 'published' ? 1 : 0), 0)
+    : undefined;
+  const metricCards = buildHomeMetricCards({
+    viewKind: viewState.kind,
+    documentsCount: data?.counts.documents,
+    publishedCount,
+    tasksCount: data?.counts.pending,
+  });
   const isOwner = user.data?.role === 'owner';
   const team = data?.team;
   const showOnboarding = Boolean(
@@ -112,21 +129,31 @@ export default function Home() {
           </p>
         </div>
         <div className="metrics">
-          <div>
-            <span>DOCUMENTOS</span>
-            <strong>{data?.counts.documents ?? '–'}</strong>
-            <small>No repositório</small>
-          </div>
-          <div>
-            <span>PUBLICADOS</span>
-            <strong className="text-primary">{data?.counts.published ?? '–'}</strong>
-            <small>Com recibo verificado</small>
-          </div>
-          <div>
-            <span>PARA VOCÊ</span>
-            <strong>{data?.counts.pending ?? '–'}</strong>
-            <small>Ações pendentes</small>
-          </div>
+          {metricCards.map(card => {
+            const content = (
+              <>
+                <span>{card.label}</span>
+                <strong className={card.id === 'published' ? 'text-primary' : undefined}>
+                  {card.value}
+                </strong>
+                <small>{HOME_METRIC_DETAILS[card.id]}</small>
+              </>
+            );
+            return card.interactive ? (
+              <Link
+                key={card.id}
+                href={card.href}
+                className="metric-card metric-card--interactive"
+                aria-label={card.ariaLabel}
+              >
+                {content}
+              </Link>
+            ) : (
+              <div key={card.id} className="metric-card metric-card--static">
+                {content}
+              </div>
+            );
+          })}
         </div>
       </div>
 
@@ -311,7 +338,7 @@ export default function Home() {
         </div>
 
         <aside className="right-column">
-          <section className="panel">
+          <section className="panel" id="minhas-tarefas">
             <div className="section-heading">
               <h2>
                 <ListTodo size={21} />

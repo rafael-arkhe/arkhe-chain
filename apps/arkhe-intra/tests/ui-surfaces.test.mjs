@@ -5327,6 +5327,57 @@ test('buildHomeMetricCards fail-closed contract across loading, error and ready 
     ],
     'contadores inválidos em ready devem falhar fechados para "–"',
   );
+
+  // 4. Consumidor apps/arkhe-intra/app/page.tsx: importa e consome buildHomeMetricCards com <Link> condicional
+  const homeSrc = readFileSync(join(root, 'app/page.tsx'), 'utf8');
+  assert.match(
+    homeSrc,
+    /import\s*\{[^}]*\bbuildHomeMetricCards\b[^}]*\}\s*from\s*['"]@\/lib\/home-view-state\.mjs['"]/,
+    'app/page.tsx deve importar buildHomeMetricCards de @/lib/home-view-state.mjs',
+  );
+  assert.match(
+    homeSrc,
+    /const\s+metricCards\s*=\s*buildHomeMetricCards\(\s*\{[\s\S]*?viewKind:\s*viewState\.kind[\s\S]*?documentsCount:[\s\S]*?publishedCount[\s\S]*?tasksCount:[\s\S]*?\}\s*\)/,
+    'app/page.tsx deve derivar metricCards via buildHomeMetricCards({ viewKind: viewState.kind, ... })',
+  );
+  assert.match(
+    homeSrc,
+    /card\.interactive\s*\?\s*\(\s*<Link[\s\S]*?href=\{card\.href\}[\s\S]*?className="metric-card metric-card--interactive"[\s\S]*?aria-label=\{card\.ariaLabel\}/,
+    'app/page.tsx deve renderizar <Link> acionável com href e aria-label quando card.interactive for verdadeiro',
+  );
+  assert.match(
+    homeSrc,
+    /<div\s+key=\{card\.id\}\s+className="metric-card metric-card--static">/,
+    'app/page.tsx deve renderizar <div> estático não-interativo (sem aria-label proibido em generic) quando card.interactive for falso',
+  );
+  assert.doesNotMatch(
+    homeSrc,
+    /<span>DOCUMENTOS<\/span>/,
+    'app/page.tsx não deve manter os <div> estáticos inline legados em .metrics',
+  );
+  assert.match(
+    homeSrc,
+    /<section\s+className="panel"\s+id="minhas-tarefas">/,
+    'app/page.tsx deve expor id="minhas-tarefas" para o destino #minhas-tarefas do card PARA VOCÊ',
+  );
+
+  // 5. Estilos acessíveis em apps/arkhe-intra/app/base.css (:hover, :focus-visible e alvo >= 24px)
+  const intraBaseCss = readFileSync(join(root, 'app/base.css'), 'utf8');
+  assert.match(
+    intraBaseCss,
+    /\.metrics\s*>\s*a\.metric-card:hover\s*\{[^}]*border-color:\s*var\(--arkhe-primary\)/,
+    'app/base.css deve estilizar .metrics > a.metric-card:hover com token contratado de contraste',
+  );
+  assert.match(
+    intraBaseCss,
+    /\.metrics\s*>\s*a\.metric-card:focus-visible\s*\{[^}]*outline:\s*3px\s+solid\s+var\(--arkhe-focus-ring\)/,
+    'app/base.css deve declarar outline: 3px solid var(--arkhe-focus-ring) em .metrics > a.metric-card:focus-visible',
+  );
+  assert.match(
+    intraBaseCss,
+    /\.metrics\s*>\s*\.metric-card\s*\{[^}]*min-height:\s*(?:2[4-9]|[3-9]\d)px/,
+    'app/base.css deve garantir alvo mínimo >= 24px em .metrics > .metric-card',
+  );
 });
 
 test('home dashboard error suppresses false empty states and pending Rekor status', () => {
