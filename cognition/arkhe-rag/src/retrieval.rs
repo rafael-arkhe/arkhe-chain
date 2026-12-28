@@ -880,7 +880,6 @@ pub fn reciprocal_rank_fusion(
     if k == 0 {
         return Ok(Vec::new());
     }
-
     let rankings = [lexical, dense];
     // Unifica score acumulado, menor rank 1-based e tag do último ranker visto por ID sem clonar Strings.
     let mut stats: BTreeMap<&str, (f64, usize, usize)> = BTreeMap::new();
