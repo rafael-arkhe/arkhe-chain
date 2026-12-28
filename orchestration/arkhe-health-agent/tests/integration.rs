@@ -756,7 +756,7 @@ impl Prober for PanickingProber {
     }
 
     async fn check(&self) -> ProbeOutcome {
-        panic!("falha simulada na sonda")
+        panic!("segredo-interno-panico-nao-deve-vazar");
     }
 }
 
@@ -785,14 +785,16 @@ async fn panicking_probe_transitions_readyz_and_healthz_to_503_fail_closed() {
 
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    // /readyz deve falhar fechado (HTTP 503) preservando a ordem deterministica dos slots.
+    // /readyz deve falhar fechado (HTTP 503) preservando a ordem deterministica dos slots e sem vazar o panico.
     let ready = client
         .get(format!("http://{addr}/readyz"))
         .send()
         .await
         .unwrap();
     assert_eq!(ready.status(), 503);
-    let ready_body: HealthResponse = serde_json::from_str(&ready.text().await.unwrap()).unwrap();
+    let ready_text = ready.text().await.unwrap();
+    assert!(!ready_text.contains("segredo-interno-panico-nao-deve-vazar"));
+    let ready_body: HealthResponse = serde_json::from_str(&ready_text).unwrap();
     assert_eq!(ready_body.status, "not_ready");
     assert_eq!(ready_body.checks.len(), 2);
     assert_eq!(ready_body.checks[0].name, "panicking-probe");
@@ -801,14 +803,16 @@ async fn panicking_probe_transitions_readyz_and_healthz_to_503_fail_closed() {
     assert_eq!(ready_body.checks[1].name, "counting-probe");
     assert!(ready_body.checks[1].ok);
 
-    // /healthz tambem deve falhar fechado (HTTP 503) com a sonda abortada em checks[0].
+    // /healthz tambem deve falhar fechado (HTTP 503) com a sonda abortada em checks[0] e sem vazar o panico.
     let live = client
         .get(format!("http://{addr}/healthz"))
         .send()
         .await
         .unwrap();
     assert_eq!(live.status(), 503);
-    let live_body: HealthResponse = serde_json::from_str(&live.text().await.unwrap()).unwrap();
+    let live_text = live.text().await.unwrap();
+    assert!(!live_text.contains("segredo-interno-panico-nao-deve-vazar"));
+    let live_body: HealthResponse = serde_json::from_str(&live_text).unwrap();
     assert_eq!(live_body.status, "unhealthy");
     assert_eq!(live_body.checks.len(), 1);
     assert_eq!(live_body.checks[0].name, "panicking-probe");
