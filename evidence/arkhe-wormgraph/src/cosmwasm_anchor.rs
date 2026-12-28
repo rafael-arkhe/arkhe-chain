@@ -437,4 +437,87 @@ mod tests {
             .await;
         assert!(mismatch.is_err());
     }
+
+    #[test]
+    fn cosmwasm_anchor_schemas_reject_unknown_fields() {
+        fn assert_rejects_unknown<T>(label: &str, mut value: serde_json::Value)
+        where
+            T: serde::de::DeserializeOwned + std::fmt::Debug,
+        {
+            serde_json::from_value::<T>(value.clone())
+                .unwrap_or_else(|e| panic!("{label}: payload válido deve desserializar: {e}"));
+            value
+                .as_object_mut()
+                .unwrap_or_else(|| panic!("{label}: esperado objeto JSON"))
+                .insert("unexpected_field".to_string(), serde_json::json!(true));
+            let err = serde_json::from_value::<T>(value).expect_err(&format!(
+                "{label}: campo desconhecido deve ser rejeitado (fail-closed)"
+            ));
+            assert!(
+                err.to_string().contains("unknown field"),
+                "{label}: erro esperado contendo 'unknown field', obtido: {err}"
+            );
+        }
+
+        let trust = AxelarTrustBounds::canonical("axelar-dojo-1");
+        assert_rejects_unknown::<AxelarTrustBounds>(
+            "AxelarTrustBounds",
+            serde_json::to_value(&trust).unwrap(),
+        );
+
+        let cfg = CosmWasmAnchorConfig::new(
+            "https://lcd.uni.junonetwork.io",
+            "uni-7",
+            "juno1contract0000000000000000000000000000000",
+            "axelar-testnet-lisbon-3",
+        )
+        .unwrap();
+        assert_rejects_unknown::<CosmWasmAnchorConfig>(
+            "CosmWasmAnchorConfig",
+            serde_json::to_value(&cfg).unwrap(),
+        );
+
+        // Valida também o caminho com campos #[serde(default)] omitidos no JSON LCD.
+        let receipt_without_defaults = serde_json::json!({
+            "source_chain": "arbitrum",
+            "receipt_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "parent_hash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "sequence": 1,
+            "mmr_root": "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "emitter_address": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "timestamp": 1_765_000_000u64,
+            "anchored_at": 1_765_000_005u64,
+            "signature": "AAAA"
+        });
+        assert_rejects_unknown::<CosmWasmAnchoredReceipt>(
+            "CosmWasmAnchoredReceipt",
+            receipt_without_defaults,
+        );
+
+        let state = CosmWasmAnchorState {
+            sequence: 1,
+            latest_receipt_hash:
+                "0x1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+            mmr_root: "0x1111111111111111111111111111111111111111111111111111111111111111"
+                .to_string(),
+            max_peak_height: 0,
+        };
+        assert_rejects_unknown::<CosmWasmAnchorState>(
+            "CosmWasmAnchorState",
+            serde_json::to_value(&state).unwrap(),
+        );
+
+        let expected = ExpectedJunoReceipt {
+            source_chain: "arbitrum".to_string(),
+            receipt_hash: "0x1111111111111111111111111111111111111111111111111111111111111111"
+                .to_string(),
+            expected_parent_hash: None,
+            expected_sequence: Some(1),
+            expected_mmr_root: None,
+        };
+        assert_rejects_unknown::<ExpectedJunoReceipt>(
+            "ExpectedJunoReceipt",
+            serde_json::to_value(&expected).unwrap(),
+        );
+    }
 }
