@@ -33,6 +33,7 @@ from .contracts import (
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     BLOCKED_NETWORK_FILESYSTEM_PREFIXES,
     BLOCKED_NETWORK_FILESYSTEM_TYPES,
+    DEFAULT_MAX_JSON_BYTES,
     G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION,
     PLATFORM_ATTESTATION_OS_NAMES,
     POLICY_VERSION,
@@ -2731,13 +2732,37 @@ def inspect_ledger_v0616_baseline(
 # Carregadores fail-closed e CLI reproduzível de consolidação da matriz
 # ---------------------------------------------------------------------------
 
+HOMOLOGATION_ARTIFACT_MAX_BYTES: int = DEFAULT_MAX_JSON_BYTES
+HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED: str = "SYMLINK_COMPONENT_REJECTED"
+HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE: str = "HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE"
+HOMOLOGATION_ARTIFACT_TOO_LARGE: str = "HOMOLOGATION_ARTIFACT_TOO_LARGE"
 
-def _read_strict_json_object(path: str) -> dict[str, Any]:
+
+def _read_strict_json_object(
+    path: str,
+    *,
+    max_bytes: int = HOMOLOGATION_ARTIFACT_MAX_BYTES,
+) -> dict[str, Any]:
+    """Lê um objeto JSON estrito de artefato local sob contrato fail-closed.
+
+    Contrato de segurança e erros esperados (``IntegrityError``):
+      - ``INVALID_PATH_STRING``: caminho ausente, vazio ou contendo byte NUL.
+      - ``SYMLINK_COMPONENT_REJECTED`` (``HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED``):
+        alvo ou qualquer diretório ancestral é symlink (verificado via
+        ``assert_safe_path_no_symlinks()`` e abertura com ``os.O_NOFOLLOW`` / ``ELOOP``).
+      - ``HOMOLOGATION_ARTIFACT_FILE_NOT_FOUND``: arquivo inexistente.
+      - ``HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE``: descritor aberto não é arquivo
+        regular (``not stat.S_ISREG(st.st_mode)`` — ex.: diretório, FIFO ou dispositivo).
+      - ``JSON_DOS_LIMIT_EXCEEDED: HOMOLOGATION_ARTIFACT_TOO_LARGE``: tamanho do arquivo
+        ou bytes lidos excedem ``max_bytes`` (padrão ``DEFAULT_MAX_JSON_BYTES`` = 1 MiB)
+        ou ``max_bytes`` é inválido (``INVALID_JSON_MAX_BYTES``).
+      - ``HOMOLOGATION_ARTIFACT_MUST_BE_JSON_OBJECT``: JSON válido cuja raiz não é ``dict``.
+    """
     abs_path = os.path.abspath(path)
     if not os.path.isfile(abs_path):
         raise IntegrityError(f"HOMOLOGATION_ARTIFACT_FILE_NOT_FOUND ({abs_path!r})")
     with open(abs_path, encoding="utf-8") as fh:
-        parsed = strict_json_loads(fh.read())
+        parsed = strict_json_loads(fh.read(), max_bytes=max_bytes)
     if not isinstance(parsed, dict):
         raise IntegrityError(f"HOMOLOGATION_ARTIFACT_MUST_BE_JSON_OBJECT ({abs_path!r})")
     return parsed
