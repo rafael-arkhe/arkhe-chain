@@ -50,14 +50,29 @@ from strict_io import (  # noqa: E402
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_RECOVERY_DRILL_SCRIPT = ROOT / "scripts/security_recovery_drill.py"
 SCHEMA_VERSION = "1.0.0"
-QUARANTINE_PLAN_SCHEMA_VERSION = "1.1.0"
+QUARANTINE_PLAN_SCHEMA_VERSION = "1.2.0"
 SUPPORTED_QUARANTINE_PLAN_SCHEMA_VERSIONS: frozenset[str] = frozenset(
-    {SCHEMA_VERSION, QUARANTINE_PLAN_SCHEMA_VERSION}
+    {SCHEMA_VERSION, "1.1.0", QUARANTINE_PLAN_SCHEMA_VERSION}
 )
 QUARANTINE_LABEL_KEY = "arkhe.io/quarantine"
 QUARANTINE_LABEL_VALUE = "true"
 SERVICE_SELECTOR_LABEL_KEY = "app.kubernetes.io/name"
 QUARANTINED_APP_LABEL_KEY = "arkhe.io/quarantined-app"
+HOST_ISOLATION_ALERTNAMES: frozenset[str] = frozenset(
+    {
+        "ArkheSocFalcoPrivilegeEscalation",
+        "ArkheSocFalcoSystemBinaryWrite",
+        "ArkheSocFalcoExporterDown",
+    }
+)
+HOST_QUARANTINE_TAINT_KEY = "arkhe.io/endpoint-quarantine"
+HOST_QUARANTINE_TAINT_VALUE = "true:NoSchedule"
+HOST_ISOLATION_MISSING = "HOST_ISOLATION_MISSING"
+HOST_ISOLATION_MISSING_CODE = HOST_ISOLATION_MISSING
+HOST_ISOLATION_INVALID = "HOST_ISOLATION_INVALID"
+HOST_ISOLATION_INVALID_CODE = HOST_ISOLATION_INVALID
+HOST_NODE_NAME_INVALID = "HOST_NODE_NAME_INVALID"
+HOST_NODE_NAME_INVALID_CODE = HOST_NODE_NAME_INVALID
 SHA256SUMS_FILENAME = "SHA256SUMS.json"
 AUDIT_ANCHOR_FS_H5_V1 = "FS -> H5 + V1"
 MANDATORY_L5_ALERTNAMES: frozenset[str] = frozenset(
@@ -171,6 +186,7 @@ ALERT_META_ALLOWED_KEYS: frozenset[str] = frozenset(
         "tenant_id",
         "k8s_ns_name",
         "k8s_pod_name",
+        "k8s_node_name",
         "startsAt",
         "summary",
         "description",
@@ -191,6 +207,7 @@ QUARANTINE_PLAN_ALLOWED_KEYS: frozenset[str] = frozenset(
         "network_policy",
         "commands",
         "containment_actions",
+        "host_isolation",
         "runtime_halt",
         "tenant_containment",
         "additional_targets",
@@ -213,6 +230,7 @@ QUARANTINE_PLAN_ADDITIONAL_TARGET_ALLOWED_KEYS: frozenset[str] = frozenset(
         "network_policy",
         "commands",
         "containment_actions",
+        "host_isolation",
         "runtime_halt",
         "tenant_containment",
         "trace_level",
@@ -225,8 +243,19 @@ QUARANTINE_TARGET_ALLOWED_KEYS: frozenset[str] = frozenset(
         "scope",
         "namespace",
         "pod",
+        "node_name",
         "instance",
         "tenant_id",
+    }
+)
+HOST_ISOLATION_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "node_name",
+        "cordon_command",
+        "taint_command",
+        "taint",
+        "preserve_forensics_before_drain",
+        "applied",
     }
 )
 QUARANTINE_CONTAINMENT_ACTION_ALLOWED_KEYS: frozenset[str] = frozenset(
@@ -245,6 +274,9 @@ QUARANTINE_CONTAINMENT_ACTION_ALLOWED_KEYS: frozenset[str] = frozenset(
         "label",
         "removed_label",
         "quarantined_app_label",
+        "node_name",
+        "taint",
+        "preserve_forensics_before_drain",
     }
 )
 QUARANTINE_NETWORK_POLICY_ALLOWED_KEYS: frozenset[str] = frozenset(
@@ -370,15 +402,19 @@ SHA256SUMS_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset(
 )
 SHA256SUMS_FILE_ENTRY_ALLOWED_KEYS: frozenset[str] = SHA256SUMS_ENTRY_ALLOWED_KEYS
 _K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+_K8S_NODE_RFC1123_RE = re.compile(
+    r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$"
+)
 _INSTANCE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 class AlertTargetScope(str, Enum):
-    """Escopo normalizado do alvo de um alerta SOC/IR (pod Kubernetes, instância ou tenant)."""
+    """Escopo normalizado do alvo de um alerta SOC/IR (pod Kubernetes, host/nó, instância ou tenant)."""
 
     KUBERNETES_POD = "kubernetes_pod"
+    HOST_ENDPOINT = "host_endpoint"
     RUNTIME_INSTANCE = "runtime_instance"
     TENANT = "tenant"
 
@@ -542,6 +578,7 @@ class AlertContext:
     decision: str = ""
     tenant_id: str = ""
     tripwire: str = ""
+    k8s_node_name: str = ""
     firing_alerts_count: int = 1
     resolved_alerts_ignored: int = 0
     suppressed_alerts_count: int = 0
@@ -578,6 +615,8 @@ class AlertContext:
             payload["decision"] = self.decision
         if self.tripwire:
             payload["tripwire"] = self.tripwire
+        if self.k8s_node_name:
+            payload["k8s_node_name"] = self.k8s_node_name
         return payload
 
 
@@ -1093,6 +1132,7 @@ def _target_identity_key_from_parts(
     *,
     namespace: str = "",
     pod: str = "",
+    node_name: str = "",
     instance: str = "",
     tenant_id: str = "",
 ) -> tuple[str, str, str]:
@@ -1101,6 +1141,8 @@ def _target_identity_key_from_parts(
         return (AlertTargetScope.TENANT.value, tenant_id, "")
     if target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
         return (AlertTargetScope.RUNTIME_INSTANCE.value, instance, "")
+    if target_scope == AlertTargetScope.HOST_ENDPOINT.value:
+        return (AlertTargetScope.HOST_ENDPOINT.value, node_name, "")
     return (AlertTargetScope.KUBERNETES_POD.value, namespace, pod)
 
 
@@ -1109,6 +1151,7 @@ def _alert_target_key(alert: AlertContext) -> tuple[str, str, str]:
         alert.target_scope.value,
         namespace=alert.k8s_ns_name,
         pod=alert.k8s_pod_name,
+        node_name=alert.k8s_node_name,
         instance=alert.instance,
         tenant_id=alert.tenant_id,
     )
@@ -1120,6 +1163,7 @@ def _alert_meta_target_key(alert_meta: dict[str, Any]) -> tuple[str, str, str]:
         scope,
         namespace=str(alert_meta.get("k8s_ns_name") or ""),
         pod=str(alert_meta.get("k8s_pod_name") or ""),
+        node_name=str(alert_meta.get("k8s_node_name") or ""),
         instance=str(alert_meta.get("instance") or ""),
         tenant_id=str(alert_meta.get("tenant_id") or ""),
     )
@@ -1132,6 +1176,7 @@ def _plan_entry_target_key(entry: dict[str, Any]) -> tuple[str, str, str]:
         scope,
         namespace=str(target_obj.get("namespace") or ""),
         pod=str(target_obj.get("pod") or ""),
+        node_name=str(target_obj.get("node_name") or ""),
         instance=str(target_obj.get("instance") or ""),
         tenant_id=str(target_obj.get("tenant_id") or ""),
     )
@@ -1204,6 +1249,213 @@ def _verify_label_patch_entry(
         )
 
 
+def _verify_host_isolation_entry(
+    entry: dict[str, Any],
+    findings: list[VerificationFinding],
+    *,
+    mode: Any,
+    rel: str,
+    entry_path_prefix: str,
+    context_prefix: str,
+    requires_host_isolation: bool,
+    expected_node_name: str,
+) -> None:
+    """Valida fail-closed o bloco ``host_isolation`` e ações de cordon/taint de nó."""
+    host_isolation = entry.get("host_isolation")
+    if host_isolation is None:
+        if requires_host_isolation:
+            findings.append(
+                VerificationFinding(
+                    code=HOST_ISOLATION_MISSING,
+                    path=rel,
+                    message=(
+                        f"{context_prefix}Plano exige 'host_isolation' (Endpoint Isolation) "
+                        "para alerta SEV-1 com host/nó ou escopo 'host_endpoint'."
+                    ),
+                )
+            )
+        return
+
+    if not isinstance(host_isolation, dict):
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}Campo 'host_isolation' deve ser objeto JSON válido "
+                    f"(obtido: {type(host_isolation).__name__})."
+                ),
+            )
+        )
+        return
+
+    _check_closed_keys(
+        host_isolation,
+        HOST_ISOLATION_ALLOWED_KEYS,
+        f"{entry_path_prefix}:host_isolation",
+        findings,
+    )
+
+    raw_node = host_isolation.get("node_name")
+    validated_node = ""
+    if not isinstance(raw_node, str):
+        findings.append(
+            VerificationFinding(
+                code=HOST_NODE_NAME_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}host_isolation.node_name deve ser string RFC 1123 "
+                    f"(obtido: {raw_node!r})."
+                ),
+            )
+        )
+    else:
+        try:
+            validated_node = _validate_k8s_node_name(raw_node)
+        except ValueError as exc:
+            findings.append(
+                VerificationFinding(
+                    code=HOST_NODE_NAME_INVALID,
+                    path=rel,
+                    message=f"{context_prefix}host_isolation.node_name inválido: {exc}",
+                )
+            )
+
+    if expected_node_name and validated_node and validated_node != expected_node_name:
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}host_isolation.node_name ({validated_node!r}) diverge "
+                    f"do nó esperado ({expected_node_name!r})."
+                ),
+            )
+        )
+
+    expected_taint = f"{HOST_QUARANTINE_TAINT_KEY}={HOST_QUARANTINE_TAINT_VALUE}"
+    if host_isolation.get("taint") != expected_taint:
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}host_isolation.taint inválido "
+                    f"({host_isolation.get('taint')!r}); esperado {expected_taint!r}."
+                ),
+            )
+        )
+
+    if host_isolation.get("preserve_forensics_before_drain") is not True:
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}host_isolation.preserve_forensics_before_drain deve ser "
+                    "True para preservar evidências forenses antes de qualquer drenagem."
+                ),
+            )
+        )
+
+    expected_applied = mode == "kubernetes"
+    actual_applied = host_isolation.get("applied")
+    if not isinstance(actual_applied, bool) or actual_applied is not expected_applied:
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}host_isolation.applied ({actual_applied!r}) incompatível "
+                    f"com mode={mode!r} (esperado: {expected_applied!r})."
+                ),
+            )
+        )
+
+    if not validated_node:
+        return
+
+    expected_cordon = ["kubectl", "cordon", validated_node]
+    expected_taint_cmd = [
+        "kubectl",
+        "taint",
+        "nodes",
+        validated_node,
+        expected_taint,
+        "--overwrite",
+    ]
+    if host_isolation.get("cordon_command") != expected_cordon:
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}host_isolation.cordon_command inválido "
+                    f"({host_isolation.get('cordon_command')!r}); esperado {expected_cordon!r}."
+                ),
+            )
+        )
+    if host_isolation.get("taint_command") != expected_taint_cmd:
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}host_isolation.taint_command inválido "
+                    f"({host_isolation.get('taint_command')!r}); esperado {expected_taint_cmd!r}."
+                ),
+            )
+        )
+
+    commands = entry.get("commands")
+    if mode in {"dry-run", "kubernetes"} and (
+        not isinstance(commands, list)
+        or expected_cordon not in commands
+        or expected_taint_cmd not in commands
+    ):
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}commands deve incluir {expected_cordon!r} e "
+                    f"{expected_taint_cmd!r} para isolamento de host/nó."
+                ),
+            )
+        )
+
+    containment_actions = entry.get("containment_actions")
+    has_cordon_action = isinstance(containment_actions, list) and any(
+        isinstance(item, dict)
+        and item.get("action") == "cordon_host_node"
+        and item.get("node_name") == validated_node
+        and item.get("command") == expected_cordon
+        and item.get("preserve_forensics_before_drain") is True
+        for item in containment_actions
+    )
+    has_taint_action = isinstance(containment_actions, list) and any(
+        isinstance(item, dict)
+        and item.get("action") == "taint_host_node_quarantine"
+        and item.get("node_name") == validated_node
+        and item.get("taint") == expected_taint
+        and item.get("command") == expected_taint_cmd
+        and item.get("preserve_forensics_before_drain") is True
+        for item in containment_actions
+    )
+    if not has_cordon_action or not has_taint_action:
+        findings.append(
+            VerificationFinding(
+                code=HOST_ISOLATION_INVALID,
+                path=rel,
+                message=(
+                    f"{context_prefix}containment_actions deve registrar ações "
+                    "'cordon_host_node' e 'taint_host_node_quarantine' consistentes com "
+                    "host_isolation."
+                ),
+            )
+        )
+
+
 def _verify_target_containment_entry(
     entry: dict[str, Any],
     findings: list[VerificationFinding],
@@ -1235,6 +1487,7 @@ def _verify_target_containment_entry(
     target_scope = entry.get("target_scope", AlertTargetScope.KUBERNETES_POD.value)
     if target_scope not in {
         AlertTargetScope.KUBERNETES_POD.value,
+        AlertTargetScope.HOST_ENDPOINT.value,
         AlertTargetScope.RUNTIME_INSTANCE.value,
         AlertTargetScope.TENANT.value,
     }:
@@ -1375,13 +1628,20 @@ def _verify_target_containment_entry(
         target_obj = entry.get("target") if isinstance(entry.get("target"), dict) else {}
         plan_node = str(target_obj.get("node") or "")
         meta_node = str(alert_meta.get("node") or "")
+        plan_node_name = str(target_obj.get("node_name") or "")
+        meta_node_name = str(alert_meta.get("k8s_node_name") or "")
         target_scope_field = target_obj.get("scope")
         scope_field_mismatch = (
             isinstance(target_scope_field, str)
             and bool(target_scope_field)
             and target_scope_field != target_scope
         )
-        if plan_key != meta_key or plan_node != meta_node or scope_field_mismatch:
+        if (
+            plan_key != meta_key
+            or plan_node != meta_node
+            or plan_node_name != meta_node_name
+            or scope_field_mismatch
+        ):
             findings.append(
                 VerificationFinding(
                     code=QUARANTINE_TARGET_MISMATCH_CODE,
@@ -1557,6 +1817,21 @@ def _verify_target_containment_entry(
                     ),
                 )
             )
+    elif target_scope == AlertTargetScope.HOST_ENDPOINT.value:
+        raw_target_node = target_entry.get("node_name") if isinstance(target_entry, dict) else ""
+        try:
+            _validate_k8s_node_name(str(raw_target_node or ""))
+        except ValueError:
+            findings.append(
+                VerificationFinding(
+                    code=HOST_NODE_NAME_INVALID,
+                    path=rel,
+                    message=(
+                        f"{context_prefix}Plano em escopo 'host_endpoint' deve registrar "
+                        f"target.node_name RFC 1123 válido (obtido: {raw_target_node!r})."
+                    ),
+                )
+            )
     elif mode in {"dry-run", "kubernetes", "runtime"}:
         _verify_label_patch_entry(
             entry.get("label_patch"),
@@ -1695,9 +1970,40 @@ def _verify_target_containment_entry(
                             )
                         )
 
-    if target_scope != AlertTargetScope.TENANT.value and (
-        mode == "runtime" or target_scope == AlertTargetScope.RUNTIME_INSTANCE.value
-    ):
+    effective_alertname = (
+        alert_meta.get("alertname") if isinstance(alert_meta, dict) else None
+    ) or entry.get("alertname")
+    meta_node_name = alert_meta.get("k8s_node_name") if isinstance(alert_meta, dict) else None
+    target_node_name = target_entry.get("node_name") if isinstance(target_entry, dict) else None
+    has_node_hint = (isinstance(meta_node_name, str) and bool(meta_node_name.strip())) or (
+        isinstance(target_node_name, str) and bool(target_node_name.strip())
+    )
+    requires_host_isolation = target_scope == AlertTargetScope.HOST_ENDPOINT.value or (
+        effective_alertname in HOST_ISOLATION_ALERTNAMES and has_node_hint
+    )
+    _verify_host_isolation_entry(
+        entry,
+        findings,
+        mode=mode,
+        rel=rel,
+        entry_path_prefix=entry_path_prefix,
+        context_prefix=context_prefix,
+        requires_host_isolation=requires_host_isolation,
+        expected_node_name=(
+            meta_node_name.strip()
+            if isinstance(meta_node_name, str) and meta_node_name.strip()
+            else (
+                target_node_name.strip()
+                if isinstance(target_node_name, str) and target_node_name.strip()
+                else ""
+            )
+        ),
+    )
+
+    if target_scope not in {
+        AlertTargetScope.TENANT.value,
+        AlertTargetScope.HOST_ENDPOINT.value,
+    } and (mode == "runtime" or target_scope == AlertTargetScope.RUNTIME_INSTANCE.value):
         runtime_halt = entry.get("runtime_halt")
         if not isinstance(runtime_halt, dict) or runtime_halt.get("emergency_halt") is not True:
             findings.append(
@@ -2049,6 +2355,7 @@ def _validate_alert_meta_dict(
     target_scope = alert_obj.get("target_scope", AlertTargetScope.KUBERNETES_POD.value)
     valid_scopes = {
         AlertTargetScope.KUBERNETES_POD.value,
+        AlertTargetScope.HOST_ENDPOINT.value,
         AlertTargetScope.RUNTIME_INSTANCE.value,
         AlertTargetScope.TENANT.value,
     }
@@ -2064,6 +2371,33 @@ def _validate_alert_meta_dict(
             )
         )
         return None
+
+    if "k8s_node_name" in alert_obj:
+        node_val = alert_obj.get("k8s_node_name")
+        if not isinstance(node_val, str):
+            findings.append(
+                VerificationFinding(
+                    code=HOST_NODE_NAME_INVALID,
+                    path=rel,
+                    message=(
+                        f"Campo '{field_label}.k8s_node_name' inválido em incident-metadata.json: "
+                        f"{node_val!r}."
+                    ),
+                )
+            )
+            return None
+        if node_val.strip():
+            try:
+                _validate_k8s_node_name(node_val)
+            except ValueError as exc:
+                findings.append(
+                    VerificationFinding(
+                        code=HOST_NODE_NAME_INVALID,
+                        path=rel,
+                        message=f"Campo '{field_label}.k8s_node_name' inválido: {exc}",
+                    )
+                )
+                return None
 
     if target_scope == AlertTargetScope.KUBERNETES_POD.value:
         ns_val = alert_obj.get("k8s_ns_name")
@@ -2082,6 +2416,31 @@ def _validate_alert_meta_dict(
                         f"Campo '{field_label}' em escopo 'kubernetes_pod' deve declarar "
                         "'k8s_ns_name' e 'k8s_pod_name' não vazios."
                     ),
+                )
+            )
+            return None
+    elif target_scope == AlertTargetScope.HOST_ENDPOINT.value:
+        node_val = alert_obj.get("k8s_node_name")
+        if not isinstance(node_val, str) or not node_val.strip():
+            findings.append(
+                VerificationFinding(
+                    code=HOST_NODE_NAME_INVALID,
+                    path=rel,
+                    message=(
+                        f"Campo '{field_label}' em escopo 'host_endpoint' deve declarar "
+                        "'k8s_node_name' RFC 1123 não vazio."
+                    ),
+                )
+            )
+            return None
+        try:
+            _validate_k8s_node_name(node_val)
+        except ValueError as exc:
+            findings.append(
+                VerificationFinding(
+                    code=HOST_NODE_NAME_INVALID,
+                    path=rel,
+                    message=f"Campo '{field_label}.k8s_node_name' inválido: {exc}",
                 )
             )
             return None
@@ -2593,6 +2952,7 @@ def _verify_process_socket_snapshot(
 
     valid_scopes = {
         AlertTargetScope.KUBERNETES_POD.value,
+        AlertTargetScope.HOST_ENDPOINT.value,
         AlertTargetScope.RUNTIME_INSTANCE.value,
         AlertTargetScope.TENANT.value,
     }
@@ -2627,6 +2987,7 @@ def _verify_process_socket_snapshot(
                 snap_scope,
                 namespace=str(target.get("namespace") or ""),
                 pod=str(target.get("pod") or ""),
+                node_name=str(target.get("node_name") or ""),
                 instance=str(target.get("instance") or ""),
                 tenant_id=str(target.get("tenant_id") or ""),
             )
@@ -3074,6 +3435,22 @@ def _validate_k8s_name(value: str, field_name: str) -> str:
     return cleaned
 
 
+def _validate_k8s_node_name(value: str) -> str:
+    """Valida fail-closed um nome de nó Kubernetes conforme RFC 1123 estrito (subdomínio DNS)."""
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or len(cleaned) > 253
+        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+        or not _K8S_NODE_RFC1123_RE.fullmatch(cleaned)
+    ):
+        raise ValueError(
+            f"{HOST_NODE_NAME_INVALID}: Nome de nó Kubernetes fora do padrão RFC 1123 estrito: "
+            f"{value!r}."
+        )
+    return cleaned
+
+
 def _validate_instance_target(value: str) -> str:
     """Valida fail-closed um alvo Prometheus ``instance`` no formato ``host:port``."""
     cleaned = value.strip()
@@ -3183,8 +3560,10 @@ def _parse_single_alert(
 
     raw_ns = str(labels.get("k8s_ns_name", "")).strip()
     raw_pod = str(labels.get("k8s_pod_name", "")).strip()
+    raw_node = str(labels.get("k8s_node_name", "")).strip()
     raw_instance = str(labels.get("instance", "")).strip()
     raw_tenant_id = str(labels.get("tenant_id", "")).strip()
+    k8s_node = _validate_k8s_node_name(raw_node) if raw_node else ""
 
     if raw_ns or raw_pod:
         k8s_ns = _validate_k8s_name(raw_ns, "k8s_ns_name")
@@ -3192,6 +3571,12 @@ def _parse_single_alert(
         instance = _validate_instance_target(raw_instance) if raw_instance else ""
         tenant_id = _validate_tenant_id(raw_tenant_id) if raw_tenant_id else ""
         target_scope = AlertTargetScope.KUBERNETES_POD
+    elif k8s_node:
+        instance = _validate_instance_target(raw_instance) if raw_instance else ""
+        tenant_id = _validate_tenant_id(raw_tenant_id) if raw_tenant_id else ""
+        k8s_ns = "host-endpoint"
+        k8s_pod = "arkhe-host-endpoint"
+        target_scope = AlertTargetScope.HOST_ENDPOINT
     elif mode == "kubernetes":
         k8s_ns = _validate_k8s_name(raw_ns, "k8s_ns_name")
         k8s_pod = _validate_k8s_name(raw_pod, "k8s_pod_name")
@@ -3218,7 +3603,8 @@ def _parse_single_alert(
         target_scope = AlertTargetScope.RUNTIME_INSTANCE
     else:
         raise ValueError(
-            "Payload de alerta deve informar ('k8s_ns_name' e 'k8s_pod_name'), 'instance' ou 'tenant_id' válido."
+            "Payload de alerta deve informar ('k8s_ns_name' e 'k8s_pod_name'), 'k8s_node_name', "
+            "'instance' ou 'tenant_id' válido."
         )
 
     summary = redact_secrets(str(annotations.get("summary", payload.get("summary", ""))).strip())
@@ -3242,6 +3628,7 @@ def _parse_single_alert(
         decision=decision,
         tenant_id=tenant_id,
         tripwire=tripwire,
+        k8s_node_name=k8s_node,
     )
 
 
@@ -3386,7 +3773,7 @@ def _infer_quarantined_app_name(alert: AlertContext) -> str:
 
 def _execute_kubernetes_containment(
     alert: AlertContext,
-    network_policy: dict[str, Any],
+    network_policy: dict[str, Any] | None,
     commands: list[list[str]],
 ) -> None:
     kubectl = shutil.which("kubectl")
@@ -3395,9 +3782,13 @@ def _execute_kubernetes_containment(
 
     for cmd in commands:
         exec_cmd = [kubectl, *cmd[1:]]
-        stdin_payload = (
-            json.dumps(network_policy, allow_nan=False) if "-f" in cmd and "-" in cmd else None
-        )
+        stdin_payload: str | None = None
+        if "-f" in cmd and "-" in cmd:
+            if network_policy is None:
+                raise RuntimeError(
+                    "Manifesto NetworkPolicy ausente para comando 'kubectl apply -f -'."
+                )
+            stdin_payload = json.dumps(network_policy, allow_nan=False)
         res = subprocess.run(
             exec_cmd,
             input=stdin_payload,
@@ -3614,7 +4005,7 @@ def _capture_redacted_logs(
         raw_text = log_source.read_text(encoding="utf-8")
         return redact_secrets(raw_text)
 
-    if mode == "kubernetes":
+    if mode == "kubernetes" and alert.target_scope == AlertTargetScope.KUBERNETES_POD:
         kubectl = shutil.which("kubectl")
         if kubectl:
             proc = subprocess.run(
@@ -3630,6 +4021,8 @@ def _capture_redacted_logs(
         target_ref = f"tenant_id={alert.tenant_id}"
     elif alert.target_scope == AlertTargetScope.RUNTIME_INSTANCE and alert.instance:
         target_ref = f"instance={alert.instance}"
+    elif alert.target_scope == AlertTargetScope.HOST_ENDPOINT and alert.k8s_node_name:
+        target_ref = f"node={alert.k8s_node_name}"
     else:
         target_ref = f"{alert.k8s_ns_name}/{alert.k8s_pod_name}"
     fixture_lines = [
@@ -3651,8 +4044,37 @@ def _capture_process_socket_snapshot(alert: AlertContext, *, mode: str) -> dict[
         target_doc["instance"] = alert.instance
     if alert.tenant_id:
         target_doc["tenant_id"] = alert.tenant_id
+    if alert.k8s_node_name:
+        target_doc["node_name"] = alert.k8s_node_name
 
     if mode == "dry-run":
+        if alert.target_scope == AlertTargetScope.HOST_ENDPOINT:
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "source": "dry-run-fixture",
+                "captured_at": alert.starts_at,
+                "target": target_doc,
+                "processes": [
+                    {
+                        "pid": 1,
+                        "user": "root",
+                        "cmdline": "/usr/bin/kubelet (simulated-tabletop)",
+                    },
+                    {
+                        "pid": 2,
+                        "user": "root",
+                        "cmdline": "/usr/bin/falco (simulated-tabletop)",
+                    },
+                ],
+                "sockets": [
+                    {
+                        "proto": "tcp",
+                        "local": "127.0.0.1:10250",
+                        "remote": "0.0.0.0:*",
+                        "state": "LISTEN",
+                    }
+                ],
+            }
         if alert.target_scope == AlertTargetScope.TENANT:
             return {
                 "schema_version": SCHEMA_VERSION,
@@ -3745,6 +4167,48 @@ def _capture_process_socket_snapshot(alert: AlertContext, *, mode: str) -> dict[
     )
 
 
+def _build_host_isolation_contract(node_name: str, *, applied: bool) -> dict[str, Any]:
+    """Constrói contrato fail-closed ``host_isolation`` com cordon + taint (sem drenagem prévia)."""
+    validated_node = _validate_k8s_node_name(node_name)
+    taint_spec = f"{HOST_QUARANTINE_TAINT_KEY}={HOST_QUARANTINE_TAINT_VALUE}"
+    cordon_command = ["kubectl", "cordon", validated_node]
+    taint_command = [
+        "kubectl",
+        "taint",
+        "nodes",
+        validated_node,
+        taint_spec,
+        "--overwrite",
+    ]
+    return {
+        "node_name": validated_node,
+        "cordon_command": cordon_command,
+        "taint_command": taint_command,
+        "taint": taint_spec,
+        "preserve_forensics_before_drain": True,
+        "applied": applied,
+    }
+
+
+def _build_host_isolation_actions(host_isolation: dict[str, Any]) -> list[dict[str, Any]]:
+    """Constrói itens estruturados de ``containment_actions`` para isolamento de host/nó."""
+    return [
+        {
+            "action": "cordon_host_node",
+            "node_name": host_isolation["node_name"],
+            "command": list(host_isolation["cordon_command"]),
+            "preserve_forensics_before_drain": True,
+        },
+        {
+            "action": "taint_host_node_quarantine",
+            "node_name": host_isolation["node_name"],
+            "taint": host_isolation["taint"],
+            "command": list(host_isolation["taint_command"]),
+            "preserve_forensics_before_drain": True,
+        },
+    ]
+
+
 def _build_target_containment_plan(
     alert: AlertContext,
     *,
@@ -3757,8 +4221,13 @@ def _build_target_containment_plan(
     """Constrói e (em modos ativos) aplica o plano de contenção fail-closed para um alvo."""
     is_runtime_instance = alert.target_scope == AlertTargetScope.RUNTIME_INSTANCE
     is_tenant_scope = alert.target_scope == AlertTargetScope.TENANT
+    is_host_endpoint = alert.target_scope == AlertTargetScope.HOST_ENDPOINT
+    requires_host_isolation = is_host_endpoint or (
+        alert.alertname in HOST_ISOLATION_ALERTNAMES and bool(alert.k8s_node_name)
+    )
     network_policy: dict[str, Any] | None = None
     label_patch: dict[str, Any] | None = None
+    host_isolation: dict[str, Any] | None = None
     commands: list[list[str]] = []
     containment_actions: list[dict[str, Any]] = []
 
@@ -3804,6 +4273,16 @@ def _build_target_containment_plan(
                 "cg7_loopback_only": True,
             },
         ]
+    elif is_host_endpoint:
+        host_isolation = _build_host_isolation_contract(
+            alert.k8s_node_name,
+            applied=(mode == "kubernetes"),
+        )
+        commands = [
+            list(host_isolation["cordon_command"]),
+            list(host_isolation["taint_command"]),
+        ]
+        containment_actions = _build_host_isolation_actions(host_isolation)
     else:
         network_policy = build_quarantine_network_policy(alert)
         quarantined_app = _infer_quarantined_app_name(alert)
@@ -3868,12 +4347,24 @@ def _build_target_containment_plan(
             },
         ]
 
+    if requires_host_isolation and host_isolation is None:
+        host_isolation = _build_host_isolation_contract(
+            alert.k8s_node_name,
+            applied=(mode == "kubernetes"),
+        )
+        commands.extend(
+            [
+                list(host_isolation["cordon_command"]),
+                list(host_isolation["taint_command"]),
+            ]
+        )
+        containment_actions.extend(_build_host_isolation_actions(host_isolation))
+
     applied = False
     runtime_halt: dict[str, Any] | None = None
     tenant_containment: dict[str, Any] | None = None
 
     if mode == "kubernetes":
-        assert network_policy is not None
         _execute_kubernetes_containment(alert, network_policy, commands)
         applied = True
     elif mode == "runtime":
@@ -3919,6 +4410,8 @@ def _build_target_containment_plan(
         "namespace": alert.k8s_ns_name,
         "pod": alert.k8s_pod_name,
     }
+    if alert.k8s_node_name:
+        plan_target["node_name"] = alert.k8s_node_name
     if alert.instance:
         plan_target["instance"] = alert.instance
     if alert.tenant_id:
@@ -3939,15 +4432,25 @@ def _build_target_containment_plan(
         else [],
         "containment_actions": (
             containment_actions
-            if (is_tenant_scope or is_runtime_instance or mode in {"dry-run", "kubernetes"})
+            if (
+                is_tenant_scope
+                or is_runtime_instance
+                or is_host_endpoint
+                or host_isolation is not None
+                or mode in {"dry-run", "kubernetes"}
+            )
             else []
         ),
         "runtime_halt": runtime_halt,
         "tenant_containment": tenant_containment,
     }
+    if host_isolation is not None:
+        entry["host_isolation"] = host_isolation
     if alert.tripwire:
         entry["tripwire"] = alert.tripwire
-    if _requires_l5_containment(alert) or (not is_tenant_scope and mode == "runtime"):
+    if _requires_l5_containment(alert) or (
+        not is_tenant_scope and not is_host_endpoint and mode == "runtime"
+    ):
         entry["trace_level"] = _runtime_trace_level(alert)
         entry["audit_anchor"] = AUDIT_ANCHOR_FS_H5_V1
         entry["v1_h5_integrity_check"] = _build_v1_h5_integrity_check(alert)
@@ -4042,6 +4545,7 @@ def execute_incident_response(
 
     is_runtime_instance = alert.target_scope == AlertTargetScope.RUNTIME_INSTANCE
     is_tenant_scope = alert.target_scope == AlertTargetScope.TENANT
+    is_host_endpoint = alert.target_scope == AlertTargetScope.HOST_ENDPOINT
     if is_tenant_scope:
         incident_key = (
             f"{alert.alertname}|{alert.target_scope.value}|{alert.tenant_id}|{alert.starts_at}"
@@ -4049,6 +4553,10 @@ def execute_incident_response(
     elif is_runtime_instance:
         incident_key = (
             f"{alert.alertname}|{alert.target_scope.value}|{alert.instance}|{alert.starts_at}"
+        )
+    elif is_host_endpoint:
+        incident_key = (
+            f"{alert.alertname}|{alert.target_scope.value}|{alert.k8s_node_name}|{alert.starts_at}"
         )
     else:
         incident_key = (
@@ -4095,7 +4603,13 @@ def execute_incident_response(
         "tenant_containment": primary_entry["tenant_containment"],
         "additional_targets": additional_entries,
     }
-    for optional_key in ("tripwire", "trace_level", "audit_anchor", "v1_h5_integrity_check"):
+    for optional_key in (
+        "host_isolation",
+        "tripwire",
+        "trace_level",
+        "audit_anchor",
+        "v1_h5_integrity_check",
+    ):
         if optional_key in primary_entry:
             plan_doc_raw[optional_key] = primary_entry[optional_key]
 
