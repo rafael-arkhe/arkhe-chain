@@ -22,6 +22,10 @@ pub const PLURAL_DELIBERATION_SCHEMA_VERSION: &str = "arkhe.p04.plural_deliberat
 /// Domínio de separação canônico compartilhado entre Rust e Solidity.
 pub const PLURAL_DELIBERATION_DOMAIN_TAG: &[u8] = b"ARKHE:P04:PLURAL_DELIBERATION:v1";
 
+/// Domínio de separação canônico para derivação determinística de `proposal_id`
+/// a partir de `parameters_digest` e `proposal_salt`.
+pub const PROPOSAL_PREIMAGE_DOMAIN_TAG: &[u8] = b"ARKHE:P06:DATA_COALITION_PROPOSAL:v1";
+
 /// Domínio de separação aplicado antes da assinatura Ed25519 do atestado.
 pub const PLURAL_DELIBERATION_ED25519_DOMAIN: &[u8] = b"ARKHE:P04:ED25519:v1:";
 
@@ -128,6 +132,7 @@ pub enum PluralDeliberationError {
     MissingAttestation,
     InvalidSchemaVersion(String),
     ProposalMismatch,
+    ProposalPreimageMismatch,
     PolicyDigestMismatch,
     DigestMismatch,
     UnknownKeyId(String),
@@ -152,6 +157,12 @@ impl fmt::Display for PluralDeliberationError {
             }
             Self::ProposalMismatch => {
                 write!(f, "FAIL_CLOSED: proposal_id diverge do alvo do WorkIntent")
+            }
+            Self::ProposalPreimageMismatch => {
+                write!(
+                    f,
+                    "FAIL_CLOSED: proposal_id não corresponde à pré-imagem de parameters_digest e proposal_salt"
+                )
             }
             Self::PolicyDigestMismatch => {
                 write!(f, "FAIL_CLOSED: policy_digest diverge do PolicyBinding ativo")
@@ -204,6 +215,17 @@ impl std::error::Error for PluralDeliberationError {}
 /// Deriva o identificador canônico `bytes32` de uma proposta textual via `keccak256`.
 pub fn proposal_id_hash(proposal_id: &str) -> [u8; 32] {
     Keccak256::digest(proposal_id.as_bytes()).into()
+}
+
+/// Deriva `proposal_id` deterministicamente a partir de `parameters_digest` e `proposal_salt`
+/// via `keccak256(abi.encode(keccak256(PROPOSAL_PREIMAGE_DOMAIN_TAG), parameters_digest, proposal_salt))`.
+pub fn derive_proposal_id(parameters_digest: Digest32, proposal_salt: [u8; 32]) -> [u8; 32] {
+    let domain_hash: [u8; 32] = Keccak256::digest(PROPOSAL_PREIMAGE_DOMAIN_TAG).into();
+    let mut encoded = Vec::with_capacity(3 * 32);
+    encoded.extend_from_slice(&domain_hash);
+    encoded.extend_from_slice(&parameters_digest.0);
+    encoded.extend_from_slice(&proposal_salt);
+    Keccak256::digest(&encoded).into()
 }
 
 /// Verifica um [`SignedPluralDeliberationAttestation`] de forma fail-closed contra
@@ -297,6 +319,13 @@ fn push_abi_u64(buf: &mut Vec<u8>, value: u64) {
     buf.extend_from_slice(&value.to_be_bytes());
 }
 
+#[derive(Debug, Clone)]
+struct RegisteredAttestation {
+    signed: SignedPluralDeliberationAttestation,
+    #[allow(dead_code)]
+    proposal_salt: [u8; 32],
+}
+
 /// Resolvedor de política para Data Coalitions (`P-06`) que reaproveita
 /// [`PolicyBinding`] e [`PolicyResolver`], exigindo atestado criptográfico
 /// de deliberação plural (`P-04`) para aprovar `SignContract` e `ApproveExpense`.
@@ -304,7 +333,7 @@ fn push_abi_u64(buf: &mut Vec<u8>, value: u64) {
 pub struct DataCoalitionPolicyResolver {
     requirement: PluralDeliberationRequirement,
     trust_store: TrustStore,
-    attestations: BTreeMap<Digest32, SignedPluralDeliberationAttestation>,
+    attestations: BTreeMap<Digest32, RegisteredAttestation>,
     now_unix: u64,
 }
 
@@ -322,10 +351,21 @@ impl DataCoalitionPolicyResolver {
         }
     }
 
-    /// Registra um atestado `P-04` assinado indexado por `proposal_id` (`WorkIntent.target`).
-    pub fn register_attestation(&mut self, signed: SignedPluralDeliberationAttestation) {
+    /// Registra um atestado `P-04` assinado indexado por `proposal_id` (`WorkIntent.target`)
+    /// juntamente com o `proposal_salt` da pré-imagem de derivação.
+    pub fn register_attestation(
+        &mut self,
+        signed: SignedPluralDeliberationAttestation,
+        proposal_salt: [u8; 32],
+    ) {
         let key = Digest32(signed.attestation.proposal_id);
-        self.attestations.insert(key, signed);
+        self.attestations.insert(
+            key,
+            RegisteredAttestation {
+                signed,
+                proposal_salt,
+            },
+        );
     }
 
     /// Atualiza o relógio lógico de avaliação (Unix seconds).
@@ -356,13 +396,13 @@ impl PolicyResolver for DataCoalitionPolicyResolver {
 
     fn resolve(&self, intent: &WorkIntent, binding: &PolicyBinding) -> PolicyVerdict {
         if Self::requires_plural_gate(intent) {
-            let Some(signed) = self.attestations.get(&intent.target) else {
+            let Some(entry) = self.attestations.get(&intent.target) else {
                 return PolicyVerdict::Deny(
                     PluralDeliberationError::MissingAttestation.to_string(),
                 );
             };
             return match verify_signed_attestation(
-                signed,
+                &entry.signed,
                 intent.target,
                 binding,
                 &self.requirement,
