@@ -93,20 +93,24 @@ function isPlainObject(value) {
 }
 
 /**
- * Valida fail-closed que o valor é uma string UTF-16 bem-formada (sem surrogates isolados),
- * impedindo substituição silenciosa por U+FFFD no pipeline `UTF-8 -> NFC -> JCS`.
+ * Valida fail-closed que uma string é UTF-16 bem-formada (conversível sem perdas para UTF-8),
+ * rejeitando surrogates UTF-16 isolados (`U+D800..U+DFFF`) antes da normalização Unicode NFC
+ * e serialização JCS (RFC 8785 / disciplina F0.1), impedindo substituição silenciosa por U+FFFD.
+ *
+ * Complexidade: $O(L)$ sobre o comprimento da string (com fast-path $O(1)$ para strings
+ * ASCII/Latin1 no V8 via `String.prototype.isWellFormed()`).
  *
  * @param {unknown} value
  * @param {string} [context]
  * @returns {string}
  */
-export function assertWellFormedUtf8String(value, context = 'canonicalização JCS') {
+export function assertWellFormedUtf8String(value, context = 'string') {
   if (typeof value !== 'string') {
     throw new TypeError(`FAIL_CLOSED: valor não textual rejeitado em ${context}.`);
   }
   if (!value.isWellFormed()) {
-    throw new TypeError(
-      `FAIL_CLOSED: string com surrogate UTF-16 isolado (UTF-8 inválido) rejeitada em ${context}.`,
+    throw new RangeError(
+      `FAIL_CLOSED: string malformada (surrogate UTF-16 isolado, UTF-8 inválido) rejeitada em ${context}.`,
     );
   }
   return value;
@@ -134,7 +138,7 @@ export function assertClosedKeys(obj, allowedKeys, context = 'objeto') {
     if (typeof key !== 'string') {
       throw new TypeError(`FAIL_CLOSED: chave permitida não textual em ${context}.`);
     }
-    allowedSet.add(assertWellFormedUtf8String(key, context).normalize('NFC'));
+    allowedSet.add(assertWellFormedUtf8String(key, `${context}.allowedKeys`).normalize('NFC'));
   }
   const seenKeys = new Set();
   for (const rawKey of Object.keys(obj)) {
@@ -151,9 +155,9 @@ export function assertClosedKeys(obj, allowedKeys, context = 'objeto') {
 
 /**
  * Canonicaliza recursivamente um valor segundo o pipeline `UTF-8 -> NFC -> JCS` (RFC 8785),
- * rejeitando fail-closed surrogates UTF-16 isolados, números não finitos (`NaN`, `±Infinity`),
- * tipos não-JSON (`undefined`, `bigint`, `symbol`, `function`), referências cíclicas e colisões
- * de chaves pós-NFC.
+ * rejeitando fail-closed surrogates UTF-16 isolados (`U+D800..U+DFFF`), números não finitos
+ * (`NaN`, `±Infinity`), tipos não-JSON (`undefined`, `bigint`, `symbol`, `function`),
+ * referências cíclicas e colisões de chaves pós-NFC.
  *
  * @param {unknown} value
  * @param {WeakSet<object>} [seen]
@@ -201,7 +205,7 @@ export function canonicalizeJcsValue(value, seen = new WeakSet()) {
   try {
     const normalizedEntries = new Map();
     for (const rawKey of Object.keys(value)) {
-      const nfcKey = assertWellFormedUtf8String(rawKey, 'canonicalizeJcsValue').normalize('NFC');
+      const nfcKey = assertWellFormedUtf8String(rawKey, 'canonicalizeJcsValue.key').normalize('NFC');
       if (normalizedEntries.has(nfcKey)) {
         throw new Error(`FAIL_CLOSED: colisão de chaves pós-NFC detectada na canonicalização JCS: "${nfcKey}".`);
       }

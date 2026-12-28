@@ -787,39 +787,54 @@ test('buildPurgeReceipt enforces NFC-JCS canonicalization, rejects NaN/negative 
     /placeholder/i,
   );
 
-  // 5. Rejeição fail-closed de surrogates UTF-16 isolados (\ud800 / \udfff) em assertWellFormedUtf8String,
-  //    canonicalizeJcsValue, sha256Canonical, assertClosedKeys e buildPurgeReceipt
-  const loneSurrogates = ['prefix-\ud800', '\udfff-suffix', 'mid-\ud800-val', '\udfff\ud800'];
+  // 5. Rejeição fail-closed de surrogates UTF-16 isolados (U+D800..U+DFFF) em assertWellFormedUtf8String,
+  //    canonicalizeJcsValue, sha256Canonical, assertClosedKeys e buildPurgeReceipt antes de NFC/JCS
+  const loneSurrogates = [
+    '\ud800',
+    '\udfff',
+    'prefix-\ud800',
+    '\udfff-suffix',
+    'prefix-\ud800-suffix',
+    'prefix-\udfff-suffix',
+    '\udfff\ud800',
+  ];
   for (const malformed of loneSurrogates) {
-    assert.throws(() => assertWellFormedUtf8String(malformed), /FAIL_CLOSED.*surrogate/i);
-    assert.throws(() => canonicalizeJcsValue(malformed), /FAIL_CLOSED.*surrogate/i);
-    assert.throws(() => canonicalizeJcsValue({ [malformed]: 1 }), /FAIL_CLOSED.*surrogate/i);
-    assert.throws(() => sha256Canonical({ value: malformed }), /FAIL_CLOSED.*surrogate/i);
-    assert.throws(() => sha256Canonical({ [malformed]: 'ok' }), /FAIL_CLOSED.*surrogate/i);
-    assert.throws(() => assertClosedKeys({ [malformed]: 1 }, [malformed]), /FAIL_CLOSED.*surrogate/i);
-    assert.throws(() => assertClosedKeys({ [malformed]: 1 }, ['scope']), /FAIL_CLOSED.*surrogate/i);
+    assert.throws(() => assertWellFormedUtf8String(malformed), /FAIL_CLOSED[\s\S]*surrogate/i);
+    assert.throws(() => assertWellFormedUtf8String(malformed, 'teste'), /FAIL_CLOSED[\s\S]*surrogate/i);
+    assert.throws(() => canonicalizeJcsValue(malformed), /FAIL_CLOSED[\s\S]*surrogate/i);
+    assert.throws(() => canonicalizeJcsValue({ [malformed]: 'ok' }), /FAIL_CLOSED[\s\S]*surrogate/i);
+    assert.throws(() => canonicalizeJcsValue({ key: malformed }), /FAIL_CLOSED[\s\S]*surrogate/i);
+    assert.throws(() => sha256Canonical({ [malformed]: 1 }), /FAIL_CLOSED[\s\S]*surrogate/i);
+    assert.throws(() => sha256Canonical({ key: malformed }), /FAIL_CLOSED[\s\S]*surrogate/i);
+    assert.throws(() => assertClosedKeys({ [malformed]: 1 }, [malformed]), /FAIL_CLOSED[\s\S]*surrogate/i);
+    assert.throws(
+      () => assertClosedKeys({ [malformed]: 1 }, ['scope'], 'teste'),
+      /FAIL_CLOSED[\s\S]*surrogate/i,
+    );
     assert.throws(
       () =>
         buildPurgeReceipt({
-          scope: malformed,
+          scope: `enterprise-${malformed}`,
           nowMs,
           tables: [],
         }),
-      /FAIL_CLOSED.*surrogate/i,
+      /FAIL_CLOSED[\s\S]*surrogate/i,
     );
     assert.throws(
       () =>
         buildPurgeReceipt({
           scope: 'enterprise-operational',
           nowMs,
-          tables: [{ table: malformed, deleted: 1 }],
+          tables: [{ table: `tbl_${malformed}`, deleted: 0 }],
         }),
-      /FAIL_CLOSED.*surrogate/i,
+      /FAIL_CLOSED[\s\S]*surrogate/i,
     );
   }
-  // Pares de surrogates válidos (plano suplementar Unicode, ex.: U+1F600) continuam aceitos
+  // Pares surrogates válidos (plano suplementar Unicode, ex.: U+1F600) permanecem aceitos no pipeline UTF-8 -> NFC -> JCS
+  assert.equal(assertWellFormedUtf8String('escopo-ok-\uD83D\uDE00', 'teste'), 'escopo-ok-😀');
   assert.equal(assertWellFormedUtf8String('ok-\ud83d\ude00'), 'ok-\ud83d\ude00');
   assert.equal(canonicalizeJcsValue('ok-\ud83d\ude00'), 'ok-\ud83d\ude00');
+  assert.match(sha256Canonical({ emoji: '😀' }), /^[a-f0-9]{64}$/);
 });
 
 test('enterprise tables caches schema DDL per connection and handles rollback', () => {
