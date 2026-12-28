@@ -2494,8 +2494,8 @@ def test_local_action_gate_simulator_incremental_mmr_parity_and_scaling(
             monkeypatch.setattr(episodic_memory_mod, "keccak256", orig_keccak256)
         assert receipt.approved is True
         assert receipt.sequence == step
-        assert sim._mmr_accumulator.leaf_count == step
-        assert receipt.mmr_root == sim._mmr_accumulator.root_hex()
+        assert sim._mmr.leaf_count == step
+        assert receipt.mmr_root == sim._mmr.root_hex()
         if step in (1, 2, 3, 7, 8, 15, 16, 31, 32, 63, 64):
             assert receipt.mmr_root == compute_mmr_root(sim._leaves)
 
@@ -2558,6 +2558,6 @@ def test_local_action_gate_simulator_incremental_mmr_parity_and_scaling(
         )
         assert rec.approved is True
         assert rec.sequence == step
-        assert sim_bitllm._mmr_accumulator.leaf_count == step
-        assert rec.mmr_root == sim_bitllm._mmr_accumulator.root_hex()
+        assert sim_bitllm._mmr.leaf_count == step
+        assert rec.mmr_root == sim_bitllm._mmr.root_hex()
         assert rec.mmr_root == compute_mmr_root(sim_bitllm._leaves)
