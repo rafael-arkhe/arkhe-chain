@@ -104,20 +104,43 @@ pub async fn run_probe_cycle(probers: &[Arc<dyn Prober>], cache_ttl_ms: u64) -> 
         });
     }
 
-    let mut indexed: Vec<(usize, ProbeResult)> = Vec::with_capacity(probers.len());
+    let mut slots: Vec<Option<ProbeResult>> = vec![None; probers.len()];
     while let Some(joined) = join_set.join_next().await {
-        if let Ok(item) = joined {
-            indexed.push(item);
+        match joined {
+            Ok((idx, result)) => {
+                if let Some(slot) = slots.get_mut(idx) {
+                    *slot = Some(result);
+                }
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "tarefa de sonda abortada (panic ou cancelamento)");
+            }
         }
     }
-    indexed.sort_by_key(|(idx, _)| *idx);
+
+    let checked_at = unix_now_secs();
+    let results = slots
+        .into_iter()
+        .zip(probers.iter())
+        .map(|(slot, prober)| {
+            slot.unwrap_or_else(|| ProbeResult {
+                name: prober.name().to_owned(),
+                kind: prober.kind().to_owned(),
+                scope: prober.scope(),
+                ok: false,
+                latency_ms: 0,
+                checked_at,
+                detail: PROBE_ABORTED_DETAIL.to_owned(),
+            })
+        })
+        .collect();
 
     ProbeSnapshot {
         initialized: true,
         shutting_down: false,
-        checked_at: unix_now_secs(),
+        checked_at,
         cache_ttl_ms,
-        results: indexed.into_iter().map(|(_, r)| r).collect(),
+        results,
     }
 }
 
