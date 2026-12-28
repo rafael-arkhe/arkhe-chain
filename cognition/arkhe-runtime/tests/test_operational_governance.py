@@ -10677,7 +10677,7 @@ def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
                 "schema": canonical_obj["payload"]["statements"]["schema"],
                 "effects": list(canonical_obj["payload"]["statements"]["effects"]),
                 "reserved": list(canonical_obj["payload"]["statements"]["reserved"]),
-                "jurisdictions": ["BR"],
+                "jurisdictions": list(canonical_obj["payload"]["statements"]["jurisdictions"]),
             },
         },
         "version": 1,
@@ -10827,7 +10827,7 @@ def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
 def test_camada0_anchor_rejects_missing_jurisdictions_and_case_whitespace_effect_reserved_overlap() -> (
     None
 ):
-    """Guardrail 1: falha se jurisdictions voltar a ser opcional ou se disjunção/matching deixar de aplicar .strip().lower()."""
+    """Guardrail 1: valida tabela compartilhada de vetores negativos F0.1, contrato obrigatório de jurisdictions e normalização strip/lower."""
     import copy
     import json
 
@@ -10836,6 +10836,19 @@ def test_camada0_anchor_rejects_missing_jurisdictions_and_case_whitespace_effect
         PhiCBoundaryVerdict,
         _default_camada0_constitution_path,
     )
+
+    # 0. Tabela compartilhada de vetores negativos F0.1 (executada em paridade com gate.rs).
+    vectors_path = (
+        _default_camada0_constitution_path().parent
+        / "camada0-anchor-negative-parity-vectors-v1.json"
+    )
+    vectors_doc = json.loads(vectors_path.read_text(encoding="utf-8"))
+    vectors = vectors_doc["vectors"]
+    assert len(vectors) >= 10
+
+    for vector in vectors:
+        with pytest.raises(ValueError, match="CONSTITUTION-v1.json"):
+            Camada0ConstitutionAnchor.from_json(vector["raw_json"])
 
     canonical_raw = _default_camada0_constitution_path().read_text(encoding="utf-8")
     canonical_obj = json.loads(canonical_raw)
@@ -10851,7 +10864,7 @@ def test_camada0_anchor_rejects_missing_jurisdictions_and_case_whitespace_effect
             sha256="0" * 64,
         )
 
-    # 2. Ausência ou null em `statements.jurisdictions` falha fechado (paridade gate.rs:417-428).
+    # 2. Ausência ou null em `statements.jurisdictions` falha fechado (paridade gate.rs).
     missing_jurisdictions = copy.deepcopy(canonical_obj)
     del missing_jurisdictions["payload"]["statements"]["jurisdictions"]
     with pytest.raises(ValueError, match="jurisdictions"):
@@ -10862,7 +10875,7 @@ def test_camada0_anchor_rejects_missing_jurisdictions_and_case_whitespace_effect
     with pytest.raises(ValueError, match="jurisdictions"):
         Camada0ConstitutionAnchor.from_json(json.dumps(null_jurisdictions))
 
-    # 3. Disjunção normalizada `effects ∩ reserved` rejeita colisão com caixa/espaços (paridade gate.rs:519-544).
+    # 3. Disjunção normalizada `effects ∩ reserved` rejeita colisão com caixa/espaços (paridade gate.rs).
     overlap_effect_ws_case = copy.deepcopy(canonical_obj)
     overlap_effect_ws_case["payload"]["statements"]["effects"] = ["  MODIFY_CONSTITUTION  "]
     overlap_effect_ws_case["payload"]["statements"]["reserved"] = ["modify_constitution"]
