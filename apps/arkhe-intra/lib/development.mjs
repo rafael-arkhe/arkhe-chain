@@ -352,3 +352,105 @@ export function decideRun(user, id, input) {
 export function rejectRun(user, id) { owner(user); const run = getRun(id); demand(['passed','failed'].includes(run.state), 409, 'Execução ainda não concluída ou já decidida.'); run.state = 'rejected'; save(run); appendEvent(user.id, 'development_rejected', 'development:' + id); return run; }
 export function readRun(user, id) { owner(user); return getRun(id); }
 
+const EXPECTED_RC4_RECONSTRUCTED_PROTO_SHA256 =
+  '3e0464ea6d6d8a17735ebda9018a3e4447c0e8ce53b0cdc19a1252cba512efa4';
+
+function parseUsfArchitectureRegistryCrates(rootDir) {
+  const registryPath = resolve(rootDir, 'architecture-registry.toml');
+  if (!fs.existsSync(registryPath)) return [];
+  const text = fs.readFileSync(registryPath, 'utf8');
+  const crates = [];
+  const sectionPattern = /^\[(reserved_crates|domain_crates)\.([^\]]+)\]\s*\r?\n([\s\S]*?)(?=^\[|(?![\s\S]))/gm;
+  let match;
+  while ((match = sectionPattern.exec(text)) !== null) {
+    const [, sectionName, crateName, body] = match;
+    if (!crateName.toLowerCase().includes('usf')) continue;
+    const canonicalPath = body.match(/^canonical_path\s*=\s*"([^"]+)"\s*$/m)?.[1] || '';
+    const layer = body.match(/^layer\s*=\s*"([^"]+)"\s*$/m)?.[1] || sectionName;
+    crates.push({ crate_name: crateName, canonical_path: canonicalPath, layer });
+  }
+  return crates.sort((a, b) => a.crate_name.localeCompare(b.crate_name));
+}
+
+export function usfRepositorySnapshot(user, rootDir = sourceRoot) {
+  owner(user);
+  const schemaDir = resolve(rootDir, 'schemas/usf');
+  const registryPath = resolve(schemaDir, 'registry.json');
+  demand(fs.existsSync(registryPath), 503, 'Registro schemas/usf/registry.json indisponível.');
+  const rawRegistry = JSON.parse(fs.readFileSync(registryPath, 'utf8'));
+  demand(Array.isArray(rawRegistry.schemas), 503, 'Formato inválido em schemas/usf/registry.json.');
+  demand(
+    rawRegistry.network_fetch_allowed === false,
+    503,
+    'Registro USF deve impor network_fetch_allowed=false.',
+  );
+
+  const entries = rawRegistry.schemas.map(item => {
+    const relFile = String(item.file || '');
+    const expectedSha = String(item.sha256 || '');
+    const fullPath = resolve(schemaDir, relFile);
+    demand(
+      fullPath.startsWith(schemaDir + (schemaDir.endsWith('/') ? '' : '/')) ||
+        fullPath.startsWith(schemaDir + '\\'),
+      403,
+      'Caminho de schema fora de schemas/usf.',
+    );
+    demand(fs.existsSync(fullPath), 503, `Schema USF ausente: ${relFile}`);
+    const actualSha = `sha256:${sha(fs.readFileSync(fullPath))}`;
+    return {
+      id: String(item.id || ''),
+      file: relFile,
+      title: String(item.title || ''),
+      role: String(item.role || ''),
+      expected_sha256: expectedSha,
+      actual_sha256: actualSha,
+      verified: actualSha === expectedSha,
+    };
+  });
+  const allVerified = entries.every(entry => entry.verified);
+  demand(allVerified, 503, 'Falha de integridade SHA-256 em schemas/usf/registry.json.');
+
+  const rc4Dir = resolve(schemaDir, 'canon_v1_rc4');
+  const profilePath = resolve(rc4Dir, 'usf_canon_v1_rc4_normative_profile.json');
+  const reconProtoPath = resolve(rc4Dir, 'usf_canon_v1_rc4_reconstructed.proto');
+  demand(fs.existsSync(profilePath), 503, 'Perfil normativo RC4 ausente.');
+  demand(fs.existsSync(reconProtoPath), 503, 'Proto RC4 reconstruído ausente.');
+  const profile = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
+  const reconSha = sha(fs.readFileSync(reconProtoPath));
+  const reconMatches = reconSha === EXPECTED_RC4_RECONSTRUCTED_PROTO_SHA256;
+  demand(reconMatches, 503, 'SHA-256 do proto RC4 reconstruído diverge do esperado.');
+
+  const payload = {
+    schema_version: 'usf.p7-repo-snapshot.v1',
+    ui_authority: 'Sem autoridade de segurança',
+    authority_engine: 'USF-FND-003',
+    freeze_gate: 'NOT_AUTHORIZED',
+    original_rc4_source_127ed848: 'NOT_RECOVERED',
+    canonical_labs_count: 25,
+    schema_registry: {
+      registry_version: String(rawRegistry.registry_version || ''),
+      draft: String(rawRegistry.draft || ''),
+      offline_resolution_mode: String(rawRegistry.offline_resolution_mode || ''),
+      network_fetch_allowed: false,
+      contract_schema_count: Number(rawRegistry.contract_schema_count || 0),
+      total_schemas: entries.length,
+      all_digests_verified: allVerified,
+      entries,
+    },
+    rc4_canon: {
+      profile_version: String(profile.profile_version || 'usf.canon.v1.rc4'),
+      message_count: Array.isArray(profile.messages) ? profile.messages.length : 0,
+      enum_count: Array.isArray(profile.enums) ? profile.enums.length : 0,
+      reconstructed_proto_sha256: reconSha,
+      reconstructed_proto_matches_expected: reconMatches,
+      original_rc4_source_127ed848: 'NOT_RECOVERED',
+      freeze_gate: 'NOT_AUTHORIZED',
+    },
+    architecture_registry_crates: parseUsfArchitectureRegistryCrates(rootDir),
+  };
+  return {
+    ...payload,
+    snapshot_digest: `sha256:${sha(JSON.stringify(payload))}`,
+  };
+}
+
