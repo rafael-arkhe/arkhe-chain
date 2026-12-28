@@ -1569,6 +1569,26 @@ def coerce_human_escalation_tracker(
     )
 
 
+def assert_high_autonomy_escalation_decision_clean(
+    decision: Any,
+    *,
+    operation_label: str = "operação de alta autonomia",
+) -> None:
+    """Valida em `O(1)` tempo/espaço que uma decisão HITL de alta autonomia está limpa (`INV-ARKHE-02`).
+
+    Contrato fail-closed único para consumidores de alta autonomia (`ASI-2+` / `C2 >= 2`),
+    incluindo `OperationalGovernanceController._enforce_human_escalation_budget()`,
+    `OperationalGovernanceController.issue_authority_token()` e `AuthorityToken.sign()`:
+    - rejeita decisão ausente ou com `allowed` não-booleano (`HUMAN_ESCALATION_INVALID_BUDGET_CODE`);
+    - rejeita `allowed is False` preservando `decision.reason_code`;
+    - rejeita `suspected_rubber_stamp_count` ou `reviewer_high_load_count` não-inteiro estrito
+      (como `bool`, `float`, `None`) ou negativo (`HUMAN_ESCALATION_INVALID_BUDGET_CODE`);
+    - rejeita `suspected_rubber_stamp_count > 0` (`HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE`);
+    - rejeita `reviewer_high_load_count > 0` (`HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE`).
+    """
+    raise NotImplementedError("Contrato assert_high_autonomy_escalation_decision_clean pendente.")
+
+
 def _is_strict_int(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, int)
 
@@ -2904,6 +2924,7 @@ __all__ = [
     "ShadowPromotionRequest",
     "VirtaxKvmExecutionEnvelope",
     "WalFleetEffectLedger",
+    "assert_high_autonomy_escalation_decision_clean",
     "coerce_human_escalation_tracker",
     "validate_eval_deployment_divergence",
     "validate_inner_probe_telemetry",
