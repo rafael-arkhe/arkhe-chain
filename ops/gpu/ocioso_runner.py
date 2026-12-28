@@ -23,6 +23,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS_DIR = str(REPO_ROOT / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import (  # noqa: E402
+    STRICT_JSON_REASON_NON_FINITE,
+    StrictJsonF01Error,
+    loads_strict_json,
+)
+
 DEFAULT_BASE_URL = "https://ocioso.genesisinnovation.io"
 TOKEN_REDACT_RE = re.compile(r"\boc_[A-Za-z0-9_\-]{6,}\b")
 TERMINAL_STATES = frozenset({"concluida", "falhou", "cancelada", "erro", "timeout", "encerrada"})
@@ -64,19 +75,6 @@ def write_strict_json(path: Path, data: Any) -> None:
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
 
 
-def _reject_non_finite_constant(value: str) -> Any:
-    raise OciosoError(f"valor JSON nao finito: {value}")
-
-
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in obj:
-            raise OciosoError(f"chave JSON duplicada: {key!r}")
-        obj[key] = value
-    return obj
-
-
 def parse_strict_json(raw: str, *, context: str = "payload JSON") -> Any:
     """Desserializa JSON em modo estrito fail-closed AACA/F0.1, emitindo `OciosoError`.
 
@@ -85,11 +83,11 @@ def parse_strict_json(raw: str, *, context: str = "payload JSON") -> Any:
     surrogates escapados (`\\uD800`..`\\uDFFF`) em chaves ou valores.
     """
     try:
-        return json.loads(
-            raw,
-            parse_constant=_reject_non_finite_constant,
-            object_pairs_hook=_reject_duplicate_keys,
-        )
+        return loads_strict_json(raw)
+    except StrictJsonF01Error as exc:
+        if exc.reason == STRICT_JSON_REASON_NON_FINITE:
+            raise OciosoError(f"valor JSON nao finito em {context}: {exc}") from exc
+        raise OciosoError(f"resposta JSON invalida de {context}: {exc}") from exc
     except json.JSONDecodeError as exc:
         raise OciosoError(f"resposta nao-JSON de {context}: {exc}") from exc
 
