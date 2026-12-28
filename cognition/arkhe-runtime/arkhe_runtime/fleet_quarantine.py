@@ -1126,7 +1126,12 @@ class HumanEscalationWindowTracker:
         self.budget = budget
         self._lock = threading.Lock()
         self._records: dict[str, HumanEscalationRecord] = {}
+        self._pending_records: dict[str, HumanEscalationRecord] = {}
         self._window_counts: dict[int, int] = {}
+        self._window_rubber_stamp_counts: dict[int, int] = {}
+        self._window_rubber_stamp_by_scope: dict[tuple[int, str], int] = {}
+        self._window_high_load_counts: dict[int, int] = {}
+        self._window_high_load_by_scope: dict[tuple[int, str], int] = {}
         self._reviewer_window_counts: dict[tuple[int, str], int] = {}
         self._last_seen_unix_ms: int | None = None
 
@@ -1136,20 +1141,16 @@ class HumanEscalationWindowTracker:
         window_id: int,
         scope: str | None,
     ) -> tuple[int, int]:
-        rubber_stamp_count = 0
-        high_load_count = 0
-        for rec in self._records.values():
-            if not rec.is_resolved or rec.resolved_at_unix_ms is None:
-                continue
-            if scope is not None and rec.scope != scope:
-                continue
-            if (rec.resolved_at_unix_ms // self.budget.window_duration_ms) != window_id:
-                continue
-            if rec.suspected_rubber_stamp:
-                rubber_stamp_count += 1
-            if rec.reviewer_high_load:
-                high_load_count += 1
-        return rubber_stamp_count, high_load_count
+        if scope is None:
+            return (
+                self._window_rubber_stamp_counts.get(window_id, 0),
+                self._window_high_load_counts.get(window_id, 0),
+            )
+        scope_key = (window_id, scope)
+        return (
+            self._window_rubber_stamp_by_scope.get(scope_key, 0),
+            self._window_high_load_by_scope.get(scope_key, 0),
+        )
 
     def _build_decision(
         self,
@@ -1243,11 +1244,13 @@ class HumanEscalationWindowTracker:
                     reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
                 )
             self._last_seen_unix_ms = now_unix_ms
-            self._records[cleaned_id] = HumanEscalationRecord(
+            record = HumanEscalationRecord(
                 escalation_id=cleaned_id,
                 scope=cleaned_scope,
                 submitted_at_unix_ms=now_unix_ms,
             )
+            self._records[cleaned_id] = record
+            self._pending_records[cleaned_id] = record
             self._window_counts[window_id] = self._window_counts.get(window_id, 0) + 1
             return self._evaluate_locked(now_unix_ms=now_unix_ms, scope=None)
 
@@ -1260,12 +1263,11 @@ class HumanEscalationWindowTracker:
     ) -> HumanEscalationDecision:
         window_id = now_unix_ms // self.budget.window_duration_ms
         window_count = self._window_counts.get(window_id, 0)
-        pending_records = [rec for rec in self._records.values() if not rec.is_resolved]
-        pending_count = len(pending_records)
+        pending_count = len(self._pending_records)
         oldest_age = max(
             (
                 now_unix_ms - rec.submitted_at_unix_ms
-                for rec in pending_records
+                for rec in self._pending_records.values()
                 if now_unix_ms >= rec.submitted_at_unix_ms
             ),
             default=0,
@@ -1406,6 +1408,22 @@ class HumanEscalationWindowTracker:
                 reviewer_high_load=(reviewer_cap is not None and reviewer_count > reviewer_cap),
             )
             self._records[cleaned_id] = resolved
+            self._pending_records.pop(cleaned_id, None)
+            scope_key = (resolution_window_id, resolved.scope)
+            if resolved.suspected_rubber_stamp:
+                self._window_rubber_stamp_counts[resolution_window_id] = (
+                    self._window_rubber_stamp_counts.get(resolution_window_id, 0) + 1
+                )
+                self._window_rubber_stamp_by_scope[scope_key] = (
+                    self._window_rubber_stamp_by_scope.get(scope_key, 0) + 1
+                )
+            if resolved.reviewer_high_load:
+                self._window_high_load_counts[resolution_window_id] = (
+                    self._window_high_load_counts.get(resolution_window_id, 0) + 1
+                )
+                self._window_high_load_by_scope[scope_key] = (
+                    self._window_high_load_by_scope.get(scope_key, 0) + 1
+                )
             return resolved
 
     def _evaluate_locked(
@@ -1433,11 +1451,11 @@ class HumanEscalationWindowTracker:
             window_id=window_id,
             scope=scope,
         )
-        pending_records = [
-            rec
-            for rec in self._records.values()
-            if (not rec.is_resolved) and (scope is None or rec.scope == scope)
-        ]
+        pending_records = (
+            self._pending_records.values()
+            if scope is None
+            else [rec for rec in self._pending_records.values() if rec.scope == scope]
+        )
         pending_count = len(pending_records)
 
         if self._last_seen_unix_ms is not None and now_unix_ms < self._last_seen_unix_ms:
@@ -1554,7 +1572,7 @@ class HumanEscalationWindowTracker:
 
     def pending_escalations(self) -> tuple[HumanEscalationRecord, ...]:
         with self._lock:
-            return tuple(rec for rec in self._records.values() if not rec.is_resolved)
+            return tuple(self._pending_records.values())
 
     def resolved_escalations(self) -> tuple[HumanEscalationRecord, ...]:
         with self._lock:
