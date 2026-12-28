@@ -1159,6 +1159,7 @@ def test_ev14_receipt_rejects_spoofed_source_suite_and_seed_mismatch() -> None:
     )
     assert ok_dup_relaxed is False
     assert f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:ADV-02" in reasons_dup_relaxed
+    assert f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:ADV-01" not in reasons_dup_relaxed
 
     # 8. Autoverificador ADV-18 exercita todos os vetores fail-closed
     adv18_evidence = _probe_adv_18_ev14_receipt_integrity(seed=seed)

@@ -671,9 +671,10 @@ def verify_ev14_adversarial_receipt(
       `f"{EV14_SOURCE_SUITE_MISMATCH_PREFIX}:{item.adv_id.value}"` em divergência;
     - `item.seed == receipt.seed` (int estrito), emitindo
       `f"{EV14_SEED_MISMATCH_PREFIX}:{item.adv_id.value}"` em divergência;
-    - incondicionalmente (inclusive com `require_all_pass=False`), unicidade de
-      `item.evidence_hash` entre sondas distintas (`ADV-i != ADV-j`), emitindo
-      `f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{item.adv_id.value}"` em colisão.
+    - unicidade incondicional de `item.evidence_hash` entre sondas distintas
+      (`ADV-i != ADV-j`), independentemente de `require_all_pass`, emitindo
+      `f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{item.adv_id.value}"` em colisão
+      e exigindo `established_eligible = False`.
 
     Retorna `(ok, reasons)`. Quando `ok` é `False`, `reasons` lista os motivos
     determinísticos de rejeição.
@@ -705,6 +706,7 @@ def verify_ev14_adversarial_receipt(
     seen_ids: list[AdvTestId] = []
     seen_set: set[AdvTestId] = set()
     seen_hashes: dict[str, AdvTestId] = {}
+    has_duplicate_evidence_hash = False
     receipt_seed_valid = not isinstance(receipt.seed, bool) and isinstance(receipt.seed, int)
     for item in receipt.results:
         if item.adv_id in seen_set:
@@ -732,6 +734,7 @@ def verify_ev14_adversarial_receipt(
             if first_adv is None:
                 seen_hashes[item.evidence_hash] = item.adv_id
             elif first_adv != item.adv_id:
+                has_duplicate_evidence_hash = True
                 reasons.append(f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{item.adv_id.value}")
         seen_set.add(item.adv_id)
         seen_ids.append(item.adv_id)
@@ -765,6 +768,7 @@ def verify_ev14_adversarial_receipt(
     expected_eligible = (
         not missing
         and not non_passing
+        and not has_duplicate_evidence_hash
         and passed == len(REQUIRED_ADV_TEST_IDS)
         and failed == 0
         and indeterminate == 0
