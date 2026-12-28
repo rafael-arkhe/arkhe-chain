@@ -105,6 +105,13 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
   const reviewer = await login('reviewer');
   const owner = await login('owner');
 
+  // Regressão determinística independente do relógio UTC: garante um evento anterior ao 'created'
+  // (equivalente ao alerta anomalous_login_time emitido automaticamente entre 00:00 e 05:59 UTC)
+  appendEvent(author.id, 'security-suspicious-activity', 'auth', {
+    reason: 'anomalous_login_time',
+    simulatedUtcHour: 2,
+  });
+
   // Seed realistic workflow including request_changes and formula-like payload
   const created = await request('documents', {
     method: 'POST',

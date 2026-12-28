@@ -26,7 +26,13 @@ const { handle } = await import('../lib/http.mjs');
 const { db, auditIntegrity, events } = await import('../lib/store.mjs');
 const { ENTERPRISE_TTL_MS, enterpriseTables, purgeExpiredEnterpriseRecords, tables } = await import('../lib/enterprise.mjs');
 const { suggestSector, resolveSector, CNAE_PRIORITY, enterpriseOperationalPolicies } = await import('../lib/enterprise-catalog.mjs');
-const { buildPurgeReceipt, sha256Canonical, canonicalizeJcsValue } = await import('../lib/lgpd-retention.mjs');
+const {
+  assertClosedKeys,
+  assertWellFormedUtf8String,
+  buildPurgeReceipt,
+  sha256Canonical,
+  canonicalizeJcsValue,
+} = await import('../lib/lgpd-retention.mjs');
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
 const bootstrapPath = join(process.env.ARKHE_INTRA_DATA_DIR, 'accounts.json');
 const bootstrap = JSON.parse(readFileSync(bootstrapPath));
@@ -780,6 +786,41 @@ test('buildPurgeReceipt enforces NFC-JCS canonicalization, rejects NaN/negative 
       }),
     /placeholder/i,
   );
+
+  // 5. Rejeição fail-closed de surrogates UTF-16 isolados (U+D800..U+DFFF) antes de NFC/JCS
+  assert.equal(assertWellFormedUtf8String('escopo-ok-\uD83D\uDE00', 'teste'), 'escopo-ok-😀');
+  for (const malformed of ['\ud800', '\udfff', 'prefix-\ud800-suffix', 'prefix-\udfff-suffix', '\udfff\ud800']) {
+    assert.throws(() => assertWellFormedUtf8String(malformed, 'teste'), /FAIL_CLOSED[\s\S]*surrogate/i);
+    assert.throws(() => canonicalizeJcsValue(malformed), /FAIL_CLOSED[\s\S]*surrogate/i);
+    assert.throws(() => canonicalizeJcsValue({ [malformed]: 'ok' }), /FAIL_CLOSED[\s\S]*surrogate/i);
+    assert.throws(() => canonicalizeJcsValue({ key: malformed }), /FAIL_CLOSED[\s\S]*surrogate/i);
+    assert.throws(() => sha256Canonical({ [malformed]: 1 }), /FAIL_CLOSED[\s\S]*surrogate/i);
+    assert.throws(() => sha256Canonical({ key: malformed }), /FAIL_CLOSED[\s\S]*surrogate/i);
+    assert.throws(
+      () => assertClosedKeys({ [malformed]: 1 }, ['scope'], 'teste'),
+      /FAIL_CLOSED[\s\S]*surrogate/i,
+    );
+    assert.throws(
+      () =>
+        buildPurgeReceipt({
+          scope: `enterprise-${malformed}`,
+          nowMs,
+          tables: [],
+        }),
+      /FAIL_CLOSED[\s\S]*surrogate/i,
+    );
+    assert.throws(
+      () =>
+        buildPurgeReceipt({
+          scope: 'enterprise-operational',
+          nowMs,
+          tables: [{ table: `tbl_${malformed}`, deleted: 0 }],
+        }),
+      /FAIL_CLOSED[\s\S]*surrogate/i,
+    );
+  }
+  // Pares surrogates válidos (caracteres fora do BMP) permanecem aceitos no pipeline UTF-8 -> NFC -> JCS
+  assert.match(sha256Canonical({ emoji: '😀' }), /^[a-f0-9]{64}$/);
 });
 
 test('enterprise tables caches schema DDL per connection and handles rollback', () => {
