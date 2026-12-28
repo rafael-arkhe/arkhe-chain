@@ -9,7 +9,7 @@ use std::sync::{mpsc, Arc, Mutex};
 
 use arkhe_core::{Digest32, WorkloadIdentity};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::evidential::EvidentialError;
@@ -271,6 +271,18 @@ struct AnchorRecordLine<'a> {
     mmr_root: &'a str,
     leaf_index: usize,
     anchor_ref: &'a str,
+}
+
+/// Linha JSONL deserializada em modo estrito F0.1 (`#[serde(deny_unknown_fields)]`)
+/// para reconciliação fail-closed em [`FileAnchorStore::reconcile_with_wal_tip`].
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnchorRecordLineOwned {
+    record_hash: String,
+    mmr_root: String,
+    leaf_index: u64,
+    anchor_ref: String,
 }
 
 /// Persistência de âncora em arquivo dedicado fora do banco SQLite WAL.

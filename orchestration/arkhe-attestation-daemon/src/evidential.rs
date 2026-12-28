@@ -554,8 +554,11 @@ impl EvidentialService {
         .await
     }
 
-    /// Abre (ou cria) o serviço evidencial com WAL SQLite dedicado, reidrata `WormGraph`
-    /// e aplica o [`EvidentialPersistenceEnvelope`] explícito em modo fail-closed.
+    /// Abre (ou cria) o serviço evidencial com WAL SQLite dedicado, aplica e verifica a política
+    /// de durabilidade via [`crate::ledger::SqliteDurabilityPolicy::apply_and_verify`], reidrata
+    /// o `WormGraph` com validação fail-closed de integridade (`record_hash`, `mmr_root`,
+    /// `leaf_index`, `workload_identity_json` e `anchor_ref`) e aplica o
+    /// [`EvidentialPersistenceEnvelope`] explícito em modo fail-closed.
     pub async fn open_with_envelope(
         db_path: &Path,
         signing_key: EvidentialSigningKey,
