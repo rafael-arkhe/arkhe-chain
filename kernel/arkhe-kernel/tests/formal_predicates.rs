@@ -190,6 +190,7 @@ fn sign_test_attestation(
         issued_at: now,
         expires_at: now + 300,
         compute_receipt_digest: None,
+        model_attestation_digest: None,
     };
     arkhe_kernel::SignedConstitutionalAttestation::sign(payload, &test_attestation_key())
         .expect("sign test constitutional attestation")
