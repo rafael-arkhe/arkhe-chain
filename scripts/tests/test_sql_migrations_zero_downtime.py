@@ -1074,11 +1074,12 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
                 [linter.RULE_UNSAFE_DROP_COLUMN],
             )
 
-        # 2. Múltiplas cláusulas em um único ALTER TABLE + DROP COLUMN IF EXISTS + DROP sem palavra COLUMN.
+        # 2. Múltiplas cláusulas em um único ALTER TABLE + DROP COLUMN IF EXISTS + ONLY + DROP sem palavra COLUMN.
         multi_sql = """
         SET lock_timeout = '2s';
         ALTER TABLE users DROP COLUMN a, DROP COLUMN IF EXISTS b;
         ALTER TABLE public."users" DROP IF EXISTS legacy_flag CASCADE;
+        ALTER TABLE ONLY public.users DROP COLUMN IF EXISTS "email" RESTRICT;
         """
         multi_findings = linter.lint_migration_text("20261228000002_drop_multi.sql", multi_sql)
         self.assertEqual(
@@ -1087,10 +1088,11 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
                 linter.RULE_UNSAFE_DROP_COLUMN,
                 linter.RULE_UNSAFE_DROP_COLUMN,
                 linter.RULE_UNSAFE_DROP_COLUMN,
+                linter.RULE_UNSAFE_DROP_COLUMN,
             ],
         )
         combined_msgs = " ".join(f.message for f in multi_findings)
-        for col in ("a", "b", "legacy_flag"):
+        for col in ("a", "b", "legacy_flag", "email"):
             self.assertIn(col, combined_msgs)
 
         # 3. Pragma incompleto (sem justificativa ou sem evidência da fase contract/expand) permanece bloqueado.
@@ -1132,6 +1134,7 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         SET lock_timeout = '2s';
         ALTER TABLE users
             ADD COLUMN note TEXT DEFAULT 'DROP COLUMN email',
+            ADD COLUMN note_box TEXT DEFAULT 'drop box',
             ADD COLUMN doc TEXT DEFAULT $$ALTER TABLE users DROP COLUMN email$$,
             ADD COLUMN drop TEXT,
             DROP CONSTRAINT IF EXISTS users_legacy_chk,

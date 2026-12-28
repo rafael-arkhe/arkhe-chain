@@ -256,7 +256,7 @@ DROP_COLUMN_ACTION_RE = re.compile(
     r"|"
     r"(?!CONSTRAINT\b|DEFAULT\b|NOT\s+NULL\b|EXPRESSION\b|IDENTITY\b)"
     r"(?:IF\s+EXISTS\s+)?(?P<col_implicit>\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)"
-    r")\b",
+    r")(?=\s|$)",
     re.IGNORECASE,
 )
 ADD_CONSTRAINT_RE = re.compile(r"\bADD\s+CONSTRAINT\b", re.IGNORECASE)

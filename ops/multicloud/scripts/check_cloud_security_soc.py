@@ -2763,6 +2763,132 @@ def audit_security_boundaries_manifest(root: Path, *, base: Path | None = None) 
     return findings
 
 
+def audit_host_isolation_contract(
+    root: Path = ROOT,
+    *,
+    base: Path | None = None,
+) -> list[Finding]:
+    """Audita o contrato fail-closed de Endpoint Isolation e CiliumClusterwideNetworkPolicy de host."""
+    base_dir = base or root
+    findings: list[Finding] = []
+
+    cilium_tpl = root / "ops/multicloud/charts/arkhe-service/templates/cilium-network-policy.yaml"
+    if not cilium_tpl.is_file():
+        findings.append(
+            Finding(
+                "HOST_ISOLATION_CCNP_TEMPLATE_MISSING",
+                _rel(cilium_tpl, base_dir),
+                "Template Cilium obrigatório (cilium-network-policy.yaml) ausente.",
+            )
+        )
+    else:
+        tpl_text = cilium_tpl.read_text(encoding="utf-8")
+        for marker, desc in (
+            (
+                "kind: CiliumClusterwideNetworkPolicy",
+                "kind: CiliumClusterwideNetworkPolicy ausente",
+            ),
+            ("host-quarantine-", "nome canônico host-quarantine-<node> ausente"),
+            ("nodeSelector:", "nodeSelector de quarentena de host ausente"),
+            ("kubernetes.io/hostname:", "seletor kubernetes.io/hostname ausente"),
+            ("ingress: []", "bloqueio total de ingress no host (`ingress: []`) ausente"),
+            (
+                "kube-apiserver",
+                "preservação explícita de plano de controle (`kube-apiserver`) ausente",
+            ),
+            ("arkhe.io/host-quarantine", "label `arkhe.io/host-quarantine` ausente"),
+        ):
+            if marker not in tpl_text:
+                findings.append(
+                    Finding(
+                        "HOST_ISOLATION_CCNP_TEMPLATE_INCOMPLETE",
+                        _rel(cilium_tpl, base_dir),
+                        f"Contrato de quarentena de host incompleto em cilium-network-policy.yaml: {desc}.",
+                    )
+                )
+
+    values_path = root / "ops/multicloud/charts/arkhe-service/values.yaml"
+    if values_path.is_file():
+        try:
+            values_doc = strict_yaml_safe_load(values_path, source=_rel(values_path, base_dir))
+        except (OSError, StrictParseError) as exc:
+            findings.append(
+                Finding(
+                    "HOST_ISOLATION_VALUES_INVALID",
+                    _rel(values_path, base_dir),
+                    f"YAML inválido em values.yaml ao auditar hostQuarantine: {exc}",
+                )
+            )
+        else:
+            hq_cfg = (
+                (values_doc.get("ciliumL7") or {}).get("hostQuarantine")
+                if isinstance(values_doc, dict)
+                else None
+            )
+            if not isinstance(hq_cfg, dict) or hq_cfg.get("enabled") is not False:
+                findings.append(
+                    Finding(
+                        "HOST_ISOLATION_VALUES_MISSING",
+                        _rel(values_path, base_dir),
+                        "values.yaml deve declarar ciliumL7.hostQuarantine com enabled: false por padrão.",
+                    )
+                )
+
+    ir_script = root / "ops/multicloud/scripts/ir_quarantine_forensics.py"
+    must_check_ir_script = (
+        root.resolve() == ROOT.resolve() or (root / "ops/multicloud/scripts").exists()
+    )
+    if must_check_ir_script and not ir_script.is_file():
+        findings.append(
+            Finding(
+                "HOST_ISOLATION_IR_SCRIPT_MISSING",
+                _rel(ir_script, base_dir),
+                "Script ir_quarantine_forensics.py ausente.",
+            )
+        )
+    elif ir_script.is_file():
+        ir_text = ir_script.read_text(encoding="utf-8")
+        for marker, desc in (
+            ('QUARANTINE_PLAN_SCHEMA_VERSION = "1.2.0"', "schema 1.2.0 ausente"),
+            (
+                "build_host_quarantine_cilium_policy",
+                "gerador build_host_quarantine_cilium_policy ausente",
+            ),
+            ("host_isolation", "campo host_isolation ausente"),
+            ("host_network_policy", "campo host_network_policy ausente"),
+            ("kube-apiserver", "preservação de kube-apiserver ausente"),
+        ):
+            if marker not in ir_text:
+                findings.append(
+                    Finding(
+                        "HOST_ISOLATION_IR_CONTRACT_INCOMPLETE",
+                        _rel(ir_script, base_dir),
+                        f"Contrato de Endpoint Isolation incompleto em ir_quarantine_forensics.py: {desc}.",
+                    )
+                )
+
+    playbook_path = root / "ops/runbooks/ir-playbooks.md"
+    if playbook_path.is_file():
+        pb_text = playbook_path.read_text(encoding="utf-8")
+        for marker, desc in (
+            (
+                "CiliumClusterwideNetworkPolicy",
+                "referência a CiliumClusterwideNetworkPolicy ausente",
+            ),
+            ("host-quarantine-", "referência a host-quarantine-<node> ausente"),
+        ):
+            if marker not in pb_text:
+                findings.append(
+                    Finding(
+                        "HOST_ISOLATION_PLAYBOOK_INCOMPLETE",
+                        _rel(playbook_path, base_dir),
+                        f"Playbook IR deve documentar isolamento de host: {desc}.",
+                    )
+                )
+
+    return findings
+
+
 def _extract_host_isolation_alertnames(script_source: str) -> set[str] | None:
     """Extrai via AST o conjunto literal atribuído a ``HOST_ISOLATION_ALERTNAMES``."""
     try:
@@ -2953,6 +3079,7 @@ def run_all_checks(root: Path = ROOT, *, run_helm: bool = True) -> list[Finding]
         )
     )
     findings.extend(audit_soc_producer_label_parity(root, base=root))
+    findings.extend(audit_host_isolation_contract(root, base=root))
     findings.extend(audit_endpoint_isolation_coverage(root, base=root))
     findings.extend(audit_zero_trust_matrix(root, base=root))
     findings.extend(audit_security_boundaries_manifest(root, base=root))

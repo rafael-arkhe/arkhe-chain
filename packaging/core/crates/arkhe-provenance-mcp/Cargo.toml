@@ -34,6 +34,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 arkhe-anonymize = { path = "../arkhe-anonymize" }
+arkhe-platform = { path = "../arkhe-platform", features = ["http", "test-support"] }
 arkhe-pqc-core = { workspace = true, features = ["std", "verify-only", "ml-dsa-65"] }
 ed25519-dalek.workspace = true
 
