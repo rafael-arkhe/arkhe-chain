@@ -7682,6 +7682,82 @@ test('PWA manifest (app/manifest.ts), ícones em public/icons/ e degradação of
   );
 });
 
+test('UsfAgiStudio encapsula conectividade online/offline via useUsfConnectivityState sem prop isOnline e degrada VERIFIED -> HOLD', () => {
+  const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+
+  // 1. Assinatura de props preservada sem isOnline (encapsulamento local)
+  const propsMatch = agiStudioSrc.match(/export interface UsfAgiStudioProps\s*\{[\s\S]*?\}/);
+  assert.ok(propsMatch, 'components/usf-agi-studio.tsx deve declarar UsfAgiStudioProps');
+  assert.equal(
+    propsMatch[0].includes('isOnline'),
+    false,
+    'UsfAgiStudioProps não deve exigir prop isOnline',
+  );
+  const mountMatch = usfPageSrc.match(/<UsfAgiStudio[\s\S]*?\/>/);
+  assert.ok(mountMatch, 'app/usf/page.tsx deve montar <UsfAgiStudio ... />');
+  assert.equal(
+    mountMatch[0].includes('isOnline'),
+    false,
+    'app/usf/page.tsx não deve passar isOnline por props para UsfAgiStudio',
+  );
+
+  // 2. Hook local useUsfConnectivityState com navigator.onLine, add/removeEventListener e resolveUsfConnectivityTauState
+  assert.ok(
+    agiStudioSrc.includes('function useUsfConnectivityState'),
+    'components/usf-agi-studio.tsx deve encapsular conectividade no hook local useUsfConnectivityState',
+  );
+  assert.ok(
+    agiStudioSrc.includes('navigator.onLine'),
+    'components/usf-agi-studio.tsx deve ler navigator.onLine',
+  );
+  assert.ok(
+    agiStudioSrc.includes('resolveUsfConnectivityTauState'),
+    'components/usf-agi-studio.tsx deve aplicar resolveUsfConnectivityTauState',
+  );
+  assert.match(
+    agiStudioSrc,
+    /addEventListener\(\s*['"]online['"]/,
+    'components/usf-agi-studio.tsx deve registrar listener de evento online',
+  );
+  assert.match(
+    agiStudioSrc,
+    /addEventListener\(\s*['"]offline['"]/,
+    'components/usf-agi-studio.tsx deve registrar listener de evento offline',
+  );
+  assert.match(
+    agiStudioSrc,
+    /removeEventListener\(\s*['"]online['"]/,
+    'components/usf-agi-studio.tsx deve remover listener online no cleanup do useEffect',
+  );
+  assert.match(
+    agiStudioSrc,
+    /removeEventListener\(\s*['"]offline['"]/,
+    'components/usf-agi-studio.tsx deve remover listener offline no cleanup do useEffect',
+  );
+  assert.ok(
+    agiStudioSrc.includes('role="status"') &&
+      agiStudioSrc.includes('usf-agi-connectivity-status-banner') &&
+      agiStudioSrc.includes('connectivityTauState.reasonCode'),
+    'components/usf-agi-studio.tsx deve renderizar banner acessível role="status" expondo connectivityTauState.reasonCode',
+  );
+
+  // 3. Mapeamento consumidor dos status AGI (VERIFIED, MISSING -> FAIL_CLOSED_MISSING, EXPIRED, INVALID)
+  const agiOfflineVerified = resolveUsfConnectivityTauState(false, 'VERIFIED');
+  assert.equal(agiOfflineVerified.status, 'HOLD');
+  assert.equal(agiOfflineVerified.reasonCode, USF_OFFLINE_HOLD_REASON_CODE);
+  assert.equal(agiOfflineVerified.degradedToHold, true);
+
+  for (const status of ['FAIL_CLOSED_MISSING', 'EXPIRED', 'INVALID']) {
+    for (const online of [true, false]) {
+      const res = resolveUsfConnectivityTauState(online, /** @type {any} */ (status));
+      assert.equal(res.status, status);
+      assert.equal(res.degradedToHold, false);
+      assert.notEqual(res.status, 'VERIFIED');
+    }
+  }
+});
+
 test('downloadPrivateKey delega para triggerBlobDownload retornando boolean e /registro + /recuperar são fail-closed', () => {
   const credKeysSrc = readFileSync(join(root, 'lib/credential-keys.ts'), 'utf8');
   assert.doesNotMatch(
@@ -7740,5 +7816,3 @@ test('downloadPrivateKey delega para triggerBlobDownload retornando boolean e /r
     'apps/arkhe-intra/app/recuperar/page.tsx deve verificar ok = downloadPrivateKey(signingKey.privatePem), emitir erro pt-BR em setError quando false e só chamar setSaved(true) quando true',
   );
 });
-
-
