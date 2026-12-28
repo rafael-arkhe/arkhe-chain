@@ -34,11 +34,36 @@ import math
 import os
 import re
 import sys
+from collections.abc import Iterator
+from typing import Any
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "pipeline"))
 
+import contracts as C  # noqa: E402
+
 WORD = re.compile(r"[0-9A-Za-zÀ-ÿ']+")
+
+
+def _read_strict_json_file(path: str) -> Any:
+    """Lê e decodifica um arquivo JSON sob disciplina estrita F0.1."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read()
+    except UnicodeDecodeError as exc:
+        raise C.SchemaValidationError(f"UTF-8 inválido em {path}: {exc}") from exc
+    return C.loads_strict_json(raw)
+
+
+def _iter_strict_jsonl_file(path: str) -> Iterator[Any]:
+    """Itera linhas JSONL decodificadas sob disciplina estrita F0.1 com fechamento garantido."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                yield C.loads_strict_json(line)
+    except UnicodeDecodeError as exc:
+        raise C.SchemaValidationError(f"UTF-8 inválido em {path}: {exc}") from exc
+
 
 # O tokenizador TEM de ser o mesmo que construiu o indice (pipeline/atoms.py
 # usa P.index_tokens). Se este import falhar, a busca degrada em silencio:
