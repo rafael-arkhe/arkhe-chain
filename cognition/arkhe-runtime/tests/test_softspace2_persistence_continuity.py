@@ -1918,15 +1918,38 @@ def test_resume_session_with_replay_token_handles_empty_root_lineage_without_ind
     assert token_empty_lineage.self_reference["recursion_depth"] == 0
     assert token_empty_lineage.self_reference["lineage_hashes"] == []
 
-    # Destino já possui _last_self_reference preenchido com linhagem prévia distinta do anchor_hash.
-    wg_s2 = EpisodicMemoryWormGraphAdapter(
+    # Destino com _last_self_reference na mesma profundidade raiz (0) aceita retomada sem IndexError.
+    wg_s2_valid = EpisodicMemoryWormGraphAdapter(
         memory,
         verify=True,
         storage_dir=storage_dir,
         session_id="session-root-2",
         replay_secret=replay_secret,
     )
-    wg_s2._last_self_reference = SelfReferenceEnvelope(
+    wg_s2_valid._last_self_reference = root_env
+    resumed = wg_s2_valid.resume_session_with_replay_token(
+        token_empty_lineage,
+        session_id="session-root-2",
+        now_unix=2_060,
+    )
+    assert resumed == anchor_1
+    assert wg_s2_valid._last_self_reference == root_env
+
+    # Destino com _last_self_reference em profundidade superior (1) rejeita regressão 1 -> 0 sem IndexError.
+    token_empty_regressed = wg_s1.issue_continuity_replay_token(
+        target_session_id="session-root-2b",
+        now_unix=2_065,
+        ttl_secs=120,
+        self_reference=root_env,
+    )
+    wg_s2 = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-root-2b",
+        replay_secret=replay_secret,
+    )
+    prior_depth1_env = SelfReferenceEnvelope(
         recursion_depth=1,
         lineage_hashes=(f"session-prior:0x{'a' * 64}",),
         phi_c=0.85,
@@ -1935,37 +1958,18 @@ def test_resume_session_with_replay_token_handles_empty_root_lineage_without_ind
         constitution_sha256=receipt.constitution_sha256,
         target_scope=receipt.target_scope,
     )
-
-    # Sem a guarda de tupla vazia, lineage_hashes[-1] lança IndexError: tuple index out of range.
-    # Com a validação unificada fail-closed contra pre_recovery_self_ref (depth 1 -> 0),
-    # a regressão de profundidade é bloqueada atomicamente sem IndexError.
-    prior_ref = wg_s2._last_self_reference
+    wg_s2._last_self_reference = prior_depth1_env
     with pytest.raises(
         SelfReferenceContinuityError,
         match="FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION",
     ):
         wg_s2.resume_session_with_replay_token(
-            token_empty_lineage,
-            session_id="session-root-2",
-            now_unix=2_060,
+            token_empty_regressed,
+            session_id="session-root-2b",
+            now_unix=2_066,
         )
-    assert wg_s2._last_self_reference == prior_ref
-
-    # Instância limpa (sem baseline mais profundo) retoma token com lineage_hashes=() sem IndexError.
-    wg_s2_fresh = EpisodicMemoryWormGraphAdapter(
-        memory,
-        verify=True,
-        storage_dir=storage_dir,
-        session_id="session-root-2",
-        replay_secret=replay_secret,
-    )
-    resumed = wg_s2_fresh.resume_session_with_replay_token(
-        token_empty_lineage,
-        session_id="session-root-2",
-        now_unix=2_060,
-    )
-    assert resumed == anchor_1
-    assert wg_s2_fresh._last_self_reference == root_env
+    assert wg_s2._last_self_reference == prior_depth1_env
+    assert token_empty_regressed.token_id not in wg_s2._used_replay_tokens
 
     # Controle negativo: mesmo com lineage_hashes vazio, se anchor_hash já estiver em prior_lineage, bloqueia ciclo.
     token_cycle = wg_s1.issue_continuity_replay_token(
@@ -2923,6 +2927,7 @@ def test_resume_session_with_replay_token_rejects_depth_regression_against_persi
             now_unix=8_020,
         )
     assert wg_fresh._last_self_reference is None
+    assert "crt-reg-1" not in wg_fresh._used_replay_tokens
 
     with pytest.raises(
         SelfReferenceContinuityError,
@@ -2934,6 +2939,7 @@ def test_resume_session_with_replay_token_rejects_depth_regression_against_persi
             now_unix=8_020,
         )
     assert wg_fresh._last_self_reference is None
+    assert "crt-rst-1" not in wg_fresh._used_replay_tokens
 
     # 2. Composição multi-baseline: token válido contra recovered_self_ref (depth 3 -> 4),
     # mas regressivo contra pre_recovery_self_ref (depth 5 -> 4), preservando rollback atômico.
@@ -2977,6 +2983,7 @@ def test_resume_session_with_replay_token_rejects_depth_regression_against_persi
             now_unix=8_040,
         )
     assert wg_with_prerecovery._last_self_reference == pre_recovery_env
+    assert token_valid_from_persisted.token_id not in wg_with_prerecovery._used_replay_tokens
 
     # 3. Contrato direto do helper com múltiplos baselines e detecção de anchor_hash já visitado.
     valid_candidate = SelfReferenceEnvelope(

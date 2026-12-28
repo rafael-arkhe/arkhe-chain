@@ -168,26 +168,18 @@ PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT = "PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT
 PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT = "PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT"
 FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING = "FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING"
 FALCO_PMATCH_GLOB_INVALID = "FALCO_PMATCH_GLOB_INVALID"
-
-FALCO_PATH_BASED_SYSCALLS: tuple[str, ...] = (
-    "unlink",
-    "unlinkat",
-    "rename",
-    "renameat",
-    "renameat2",
-    "truncate",
-)
 FALCO_REQUIRED_PATH_FIELDS: tuple[str, ...] = (
     "fs.path.name",
     "fs.path.source",
     "fs.path.target",
 )
-_FALCO_MAX_MACRO_EXPANSION_DEPTH = 8
-_FALCO_PMATCH_RE = re.compile(r"\bpmatch\s*\(([^)]*)\)")
-_FALCO_MACRO_TOKEN_RE = re.compile(r"(?<![.\w])([a-zA-Z_][a-zA-Z0-9_]*)(?![.\w])")
 
 _INTERPOLATED_LABEL_RE = re.compile(r"\$labels\.([a-zA-Z_][a-zA-Z0-9_]*)")
 _PROMQL_SERIES_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"([^"]*)"')
+_FALCO_PMATCH_RE = re.compile(r"\bpmatch\s*\(([^)]*)\)")
+_FALCO_GLOB_CHARS: frozenset[str] = frozenset({"*", "?", "[", "]"})
+_FALCO_SINGLE_PATH_SYSCALL_RE = re.compile(r"\b(?:unlink|unlinkat|truncate)\b")
+_FALCO_RENAME_SYSCALL_RE = re.compile(r"\b(?:rename|renameat|renameat2)\b")
 
 REQUIRED_MITRE_ATLAS_TACTICS: tuple[str, ...] = (
     "collection",
@@ -1532,127 +1524,185 @@ def audit_soc_producer_label_parity(
     return findings
 
 
-def _expand_falco_macros(
+def _falco_has_field(condition: str, field_name: str) -> bool:
+    """Verifica se a condição Falco referencia exatamente `field_name`."""
+    pattern = rf"(?<![a-zA-Z0-9_.]){re.escape(field_name)}(?![a-zA-Z0-9_.])"
+    return re.search(pattern, condition) is not None
+
+
+def _expand_falco_condition(
     condition: str,
     macros_by_name: dict[str, str],
     *,
-    max_depth: int = _FALCO_MAX_MACRO_EXPANSION_DEPTH,
-    _visited: frozenset[str] = frozenset(),
+    max_depth: int = 8,
 ) -> str:
-    """Expande macros Falco de forma determinística (profundidade <= 8, sem ciclos)."""
-    if max_depth <= 0 or not macros_by_name:
-        return condition
+    """Expande macros Falco referenciadas em uma condição com proteção contra ciclos."""
+    expanded = condition
+    if not macros_by_name:
+        return expanded
+    macro_names = sorted(macros_by_name.keys(), key=len, reverse=True)
+    macro_re = re.compile(
+        r"(?<![a-zA-Z0-9_.])("
+        + "|".join(re.escape(name) for name in macro_names)
+        + r")(?![a-zA-Z0-9_.])"
+    )
+    for _ in range(max_depth):
+        next_expanded = macro_re.sub(lambda m: f"({macros_by_name[m.group(1)]})", expanded)
+        if next_expanded == expanded:
+            break
+        expanded = next_expanded
+    return expanded
 
-    def _replace(match: re.Match[str]) -> str:
-        token = match.group(1)
-        if token not in macros_by_name or token in _visited:
-            return token
-        expanded = _expand_falco_macros(
-            macros_by_name[token],
-            macros_by_name,
-            max_depth=max_depth - 1,
-            _visited=_visited | {token},
-        )
-        return f"({expanded})"
 
-    return _FALCO_MACRO_TOKEN_RE.sub(_replace, condition)
+def _resolve_falco_list_items(
+    list_name: str,
+    lists_by_name: dict[str, list[str]],
+    visited: set[str] | None = None,
+) -> list[str]:
+    """Resolve itens de uma lista Falco, expandindo referências aninhadas sem ciclos."""
+    seen = set() if visited is None else set(visited)
+    if list_name in seen:
+        return []
+    seen.add(list_name)
+    resolved: list[str] = []
+    for raw_item in lists_by_name.get(list_name, []):
+        item = str(raw_item).strip().strip("\"'")
+        if item in lists_by_name:
+            resolved.extend(_resolve_falco_list_items(item, lists_by_name, seen))
+        else:
+            resolved.append(item)
+    return resolved
 
 
-def _audit_falco_indicator_removal_semantics(
-    falco_entries: list[dict[str, Any]],
+def _audit_falco_pmatch_globs(
+    falco_entries: list[Any],
     falco_path: Path,
     base: Path,
 ) -> list[Finding]:
-    """Audita semântica fail-closed da regra `Arkhe Audit Log or Evidence Tampering` e listas `pmatch`."""
+    """Bloqueia globs (`*`, `?`, `[`, `]`) em expressões `pmatch` ou listas usadas por `pmatch`."""
     findings: list[Finding] = []
-    rel_path = _rel(falco_path, base)
-
     lists_by_name: dict[str, list[str]] = {}
+    for entry in falco_entries:
+        if isinstance(entry, dict) and "list" in entry:
+            list_name = str(entry.get("list", "")).strip()
+            items = entry.get("items")
+            if list_name and isinstance(items, list):
+                lists_by_name[list_name] = [str(it) for it in items]
+
+    reported: set[tuple[str, str]] = set()
+    for entry in falco_entries:
+        if not isinstance(entry, dict):
+            continue
+        cond = entry.get("condition")
+        if not isinstance(cond, str) or "pmatch" not in cond:
+            continue
+        entry_label = (
+            f"rule `{entry['rule']}`"
+            if "rule" in entry
+            else f"macro `{entry.get('macro', '<desconhecida>')}`"
+        )
+        for match in _FALCO_PMATCH_RE.finditer(cond):
+            raw_args = match.group(1)
+            for token in raw_args.split(","):
+                item = token.strip().strip("\"'")
+                if not item:
+                    continue
+                if item in lists_by_name:
+                    candidates = [
+                        (f"lista `{item}`", resolved_item)
+                        for resolved_item in _resolve_falco_list_items(item, lists_by_name)
+                    ]
+                else:
+                    candidates = [(entry_label, item)]
+                for source_label, candidate in candidates:
+                    if any(ch in _FALCO_GLOB_CHARS for ch in candidate):
+                        dedup_key = (source_label, candidate)
+                        if dedup_key in reported:
+                            continue
+                        reported.add(dedup_key)
+                        findings.append(
+                            Finding(
+                                FALCO_PMATCH_GLOB_INVALID,
+                                _rel(falco_path, base),
+                                (
+                                    f"Glob inválido `{candidate}` detectado em `pmatch` "
+                                    f"({source_label}); `pmatch` aceita apenas prefixos de "
+                                    "caminho sem curingas (`*`, `?`, `[`, `]`)."
+                                ),
+                            )
+                        )
+    return findings
+
+
+def _audit_falco_indicator_removal_path_fields(
+    falco_entries: list[Any],
+    falco_path: Path,
+    base: Path,
+) -> list[Finding]:
+    """Garante cobertura de campos path-based (`fs.path.*` ou `evt.arg.*path`) em Indicator Removal."""
+    findings: list[Finding] = []
     macros_by_name: dict[str, str] = {}
-    rules_by_name: dict[str, dict[str, Any]] = {}
+    target_rule_name = REQUIRED_INDICATOR_REMOVAL_ALERT[1]
+    target_rule: dict[str, Any] | None = None
 
     for entry in falco_entries:
-        if "list" in entry and isinstance(entry.get("list"), str):
-            raw_items = entry.get("items")
-            if isinstance(raw_items, list):
-                lists_by_name[entry["list"].strip()] = [str(item) for item in raw_items]
-        elif "macro" in entry and isinstance(entry.get("macro"), str):
-            macro_cond = entry.get("condition")
-            if isinstance(macro_cond, str):
-                macros_by_name[entry["macro"].strip()] = macro_cond
-        elif "rule" in entry and isinstance(entry.get("rule"), str):
-            rules_by_name[entry["rule"].strip()] = entry
-
-    target_rule_name = REQUIRED_INDICATOR_REMOVAL_ALERT[1]
-    reported_pmatch_globs: set[tuple[str, str]] = set()
-
-    for rule_name, rule_entry in rules_by_name.items():
-        raw_condition = rule_entry.get("condition")
-        if not isinstance(raw_condition, str) or not raw_condition.strip():
+        if not isinstance(entry, dict):
             continue
-        expanded = _expand_falco_macros(raw_condition, macros_by_name)
+        if "macro" in entry and isinstance(entry.get("condition"), str):
+            macro_name = str(entry.get("macro", "")).strip()
+            if macro_name:
+                macros_by_name[macro_name] = entry["condition"]
+        elif entry.get("rule") == target_rule_name:
+            target_rule = entry
 
-        # 1. Validar listas passadas a `pmatch (...)`: não podem conter curingas `*`
-        for pmatch_match in _FALCO_PMATCH_RE.finditer(expanded):
-            raw_args = pmatch_match.group(1)
-            for raw_arg in raw_args.split(","):
-                arg = raw_arg.strip().strip('"').strip("'")
-                if not arg:
-                    continue
-                if arg in lists_by_name:
-                    invalid_items = [item for item in lists_by_name[arg] if "*" in item]
-                    if invalid_items and (rule_name, arg) not in reported_pmatch_globs:
-                        reported_pmatch_globs.add((rule_name, arg))
-                        findings.append(
-                            Finding(
-                                FALCO_PMATCH_GLOB_INVALID,
-                                rel_path,
-                                (
-                                    f"Lista `{arg}` passada a `pmatch (...)` na regra Falco "
-                                    f"`{rule_name}` contém curingas `*` inválidos: {invalid_items}."
-                                ),
-                            )
-                        )
-                elif rule_name == target_rule_name and "*" in arg:
-                    key = (rule_name, arg)
-                    if key not in reported_pmatch_globs:
-                        reported_pmatch_globs.add(key)
-                        findings.append(
-                            Finding(
-                                FALCO_PMATCH_GLOB_INVALID,
-                                rel_path,
-                                (
-                                    f"Expressão `pmatch (...)` na regra Falco `{rule_name}` "
-                                    f"contém curinga `*` inválido: `{arg}`."
-                                ),
-                            )
-                        )
+    if target_rule is None or not isinstance(target_rule.get("condition"), str):
+        return findings
 
-        # 2. Validar pareamento path-based vs fs.path.* em `Arkhe Audit Log or Evidence Tampering`
-        if rule_name != target_rule_name:
-            continue
+    expanded = _expand_falco_condition(target_rule["condition"], macros_by_name)
+    has_single_path_syscalls = _FALCO_SINGLE_PATH_SYSCALL_RE.search(expanded) is not None
+    has_rename_syscalls = _FALCO_RENAME_SYSCALL_RE.search(expanded) is not None
+    uses_modern_fs_path = any(_falco_has_field(expanded, f) for f in FALCO_REQUIRED_PATH_FIELDS)
 
-        present_path_syscalls = [
-            sc for sc in FALCO_PATH_BASED_SYSCALLS if re.search(rf"\b{re.escape(sc)}\b", expanded)
-        ]
-        if present_path_syscalls:
-            missing_path_fields = [
-                field
-                for field in FALCO_REQUIRED_PATH_FIELDS
-                if not re.search(rf"(?<![.\w]){re.escape(field)}(?![.\w])", expanded)
-            ]
-            if missing_path_fields:
-                findings.append(
-                    Finding(
-                        FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING,
-                        rel_path,
-                        (
-                            f"Regra Falco `{rule_name}` referencia syscalls baseadas em caminho "
-                            f"{present_path_syscalls}, mas a condição expandida não cobre os "
-                            f"campos obrigatórios {missing_path_fields}."
-                        ),
-                    )
+    if has_single_path_syscalls:
+        covers_modern = _falco_has_field(expanded, "fs.path.name")
+        covers_legacy = _falco_has_field(expanded, "evt.arg.path")
+        if (uses_modern_fs_path and not covers_modern) or (
+            not uses_modern_fs_path and not covers_legacy
+        ):
+            findings.append(
+                Finding(
+                    FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING,
+                    _rel(falco_path, base),
+                    (
+                        f"Regra Falco `{target_rule_name}` monitora syscalls path-based "
+                        "(`unlink`/`unlinkat`/`truncate`) sem cobertura completa de `fs.path.name` "
+                        "ou fallback legado `evt.arg.path`."
+                    ),
                 )
+            )
+
+    if has_rename_syscalls:
+        covers_modern_rename = _falco_has_field(expanded, "fs.path.source") and _falco_has_field(
+            expanded, "fs.path.target"
+        )
+        covers_legacy_rename = _falco_has_field(expanded, "evt.arg.oldpath") and _falco_has_field(
+            expanded, "evt.arg.newpath"
+        )
+        if (uses_modern_fs_path and not covers_modern_rename) or (
+            not uses_modern_fs_path and not covers_legacy_rename
+        ):
+            findings.append(
+                Finding(
+                    FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING,
+                    _rel(falco_path, base),
+                    (
+                        f"Regra Falco `{target_rule_name}` monitora syscalls de renomeação "
+                        "(`rename`/`renameat`/`renameat2`) sem cobertura completa de "
+                        "`fs.path.source`/`fs.path.target` ou fallback legado "
+                        "`evt.arg.oldpath`/`evt.arg.newpath`."
+                    ),
+                )
+            )
 
     return findings
 
@@ -1785,12 +1835,9 @@ def audit_falco_and_prometheus_soc(
                         )
                     )
 
+            findings.extend(_audit_falco_pmatch_globs(falco_entries, falco_path, base))
             findings.extend(
-                _audit_falco_indicator_removal_semantics(
-                    [entry for entry in falco_entries if isinstance(entry, dict)],
-                    falco_path,
-                    base,
-                )
+                _audit_falco_indicator_removal_path_fields(falco_entries, falco_path, base)
             )
 
     # 2. Alertas Prometheus SOC

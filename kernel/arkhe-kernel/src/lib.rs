@@ -422,16 +422,16 @@ impl Default for PhotonicCapacityLimits {
 }
 
 /// Conjunto anti-replay com capacidade máxima explícita e comportamento *fail-closed*
-/// (`HashSet<String>` + `VecDeque<String>`).
+/// (`HashSet<String>`).
 ///
-/// - Inserção e lookup em `O(1)` amortizado, espaço estritamente limitado em `O(C)`.
+/// - Inserção, lookup e remoção (`remove()`) em `O(1)` amortizado, espaço estritamente
+///   limitado em `O(C)` sem duplicação de chaves em heap.
 /// - Nunca evicta silenciosamente um `nonce` ou `handle_id` dentro da mesma `policy_epoch`;
 ///   quando o teto `max_entries` é atingido, novas reservas falham fechado com
 ///   [`PhotonicRejectionCode::RejectedReplay`] até que ocorra rotação monotônica de `policy_epoch`.
 #[derive(Debug)]
 struct BoundedReplaySet {
     entries: HashSet<String>,
-    order: VecDeque<String>,
     max_entries: usize,
     active_policy_epoch: Option<u64>,
 }
@@ -440,7 +440,6 @@ impl BoundedReplaySet {
     fn new(max_entries: usize) -> Self {
         Self {
             entries: HashSet::new(),
-            order: VecDeque::new(),
             max_entries,
             active_policy_epoch: None,
         }
@@ -461,7 +460,6 @@ impl BoundedReplaySet {
                 // Rotação monotônica de policy_epoch limpa a janela anterior com segurança
                 // (atos de épocas antigas já são bloqueados por RejectedStalePolicy).
                 self.entries.clear();
-                self.order.clear();
                 self.active_policy_epoch = Some(policy_epoch);
             }
             None => {
@@ -487,20 +485,12 @@ impl BoundedReplaySet {
             ));
         }
 
-        let owned = key.to_string();
-        self.entries.insert(owned.clone());
-        self.order.push_back(owned);
+        self.entries.insert(key.to_string());
         Ok(())
     }
 
     fn remove(&mut self, key: &str) {
-        if self.entries.remove(key) {
-            if self.order.back().map(String::as_str) == Some(key) {
-                self.order.pop_back();
-            } else if let Some(pos) = self.order.iter().rposition(|entry| entry == key) {
-                self.order.remove(pos);
-            }
-        }
+        self.entries.remove(key);
     }
 }
 
@@ -602,7 +592,6 @@ pub struct ContainmentGate<R: PolicyResolver> {
     photonic_evidence_signer: Option<Arc<ed25519_dalek::SigningKey>>,
     photonic_mmr_frontier: Arc<Mutex<arkhe_verify_core::rbb::mmr::Frontier>>,
     photonic_evidence_records: Arc<Mutex<VecDeque<PhotonicEvidenceRecord>>>,
-    photonic_replay_capacity: usize,
     consumed_photonic_handles: Arc<Mutex<BoundedReplaySet>>,
     consumed_photonic_nonces: Arc<Mutex<BoundedReplaySet>>,
     ring6_photonic_escalations: Arc<Mutex<VecDeque<PhotonicRing6Escalation>>>,
@@ -674,7 +663,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 arkhe_verify_core::rbb::mmr::Frontier::default(),
             )),
             photonic_evidence_records: Arc::new(Mutex::new(VecDeque::new())),
-            photonic_replay_capacity: MAX_PHOTONIC_REPLAY_ENTRIES,
             consumed_photonic_handles: Arc::new(Mutex::new(BoundedReplaySet::new(
                 MAX_PHOTONIC_REPLAY_ENTRIES,
             ))),
@@ -689,7 +677,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     /// Configura a capacidade máxima explícita do cache anti-replay fotônico (`handle_id` e `nonce`)
     /// por `policy_epoch` em modo fail-closed.
     pub fn with_photonic_replay_capacity(mut self, max_entries: usize) -> Self {
-        self.photonic_replay_capacity = max_entries;
         self.photonic_capacity_limits.max_consumed_handles = max_entries;
         self.photonic_capacity_limits.max_consumed_nonces = max_entries;
         if let Ok(mut handles) = self.consumed_photonic_handles.lock() {
@@ -703,7 +690,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
 
     /// Retorna a capacidade máxima configurada para o cache anti-replay fotônico por `policy_epoch`.
     pub fn photonic_replay_capacity(&self) -> usize {
-        self.photonic_replay_capacity
+        self.photonic_capacity_limits
+            .max_consumed_handles
+            .min(self.photonic_capacity_limits.max_consumed_nonces)
     }
 
     /// Configura a chave pública Ed25519 do serviço verificador isolado usada para
@@ -862,7 +851,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     /// anti-replay e filas de evidência/Ring 6 fotônicos.
     pub fn with_photonic_capacity_limits(mut self, limits: PhotonicCapacityLimits) -> Self {
         self.photonic_capacity_limits = limits;
-        self.photonic_replay_capacity = limits.max_consumed_handles.min(limits.max_consumed_nonces);
         if let Ok(mut handles) = self.consumed_photonic_handles.lock() {
             handles.set_max_entries(limits.max_consumed_handles);
         }
@@ -1925,7 +1913,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 arkhe_verify_core::rbb::mmr::Frontier::default(),
             )),
             photonic_evidence_records: Arc::new(Mutex::new(VecDeque::new())),
-            photonic_replay_capacity: MAX_PHOTONIC_REPLAY_ENTRIES,
             consumed_photonic_handles: Arc::new(Mutex::new(BoundedReplaySet::new(
                 MAX_PHOTONIC_REPLAY_ENTRIES,
             ))),
@@ -1973,7 +1960,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 arkhe_verify_core::rbb::mmr::Frontier::default(),
             )),
             photonic_evidence_records: Arc::new(Mutex::new(VecDeque::new())),
-            photonic_replay_capacity: MAX_PHOTONIC_REPLAY_ENTRIES,
             consumed_photonic_handles: Arc::new(Mutex::new(BoundedReplaySet::new(
                 MAX_PHOTONIC_REPLAY_ENTRIES,
             ))),

@@ -27,9 +27,12 @@ import {
   filterUsfLabs,
   filterUsfNegVectors,
   filterXcfFindings,
+  formatTelemetryFreshnessLabelPtBr,
   hasActiveUsfListFilters,
+  isUsfAcMatrixTelemetryVerified,
   reconcileQuarantineRecord,
   resolveUsfViewId,
+  SCHEMA_USF_AC_MATRIX_TELEMETRY_V1,
   simulateAtomicPublish,
   simulateExecutionEscape,
   simulateRpcCrashUnknown,
@@ -181,6 +184,7 @@ function UsfUnifiedStudioContent() {
 
   const [activeView, setActiveView] = useState<UsfViewId>(requestedView);
   const [liveMessage, setLiveMessage] = useState('');
+  const [telemetryViewMode, setTelemetryViewMode] = useState<'ac' | 'labs'>('ac');
 
   useEffect(() => {
     setActiveView(requestedView);
@@ -389,6 +393,14 @@ function UsfUnifiedStudioContent() {
       ),
     [activeView, conformanceReport, repoSnapshot.data],
   );
+  const telemetryEvaluation = repoSnapshot.data?.ac_matrix_telemetry ?? null;
+  const verifiedTelemetry = isUsfAcMatrixTelemetryVerified(telemetryEvaluation)
+    ? telemetryEvaluation
+    : null;
+  const telemetryStatusCode = telemetryEvaluation?.status ?? 'FAIL_CLOSED_MISSING';
+  const telemetryStatusLabel = telemetryEvaluation
+    ? telemetryEvaluation.status_label_pt_br
+    : formatTelemetryFreshnessLabelPtBr('FAIL_CLOSED_MISSING');
   const currentRpcEnvelope = USF_RPC_ENVELOPES[rpcPreset];
 
   const labFiltersActive = hasActiveUsfListFilters(labFamily, labSearch);
@@ -531,6 +543,192 @@ function UsfUnifiedStudioContent() {
             ) : null}
           </section>
 
+          <section
+            className="panel"
+            aria-label="Telemetria viva da matriz AC-01..AC-16 e 25 laboratórios"
+          >
+            <div className="usf-toolbar">
+              <div>
+                <h2>Telemetria Viva · Matriz AC-01..AC-16 (LAB-01..LAB-25)</h2>
+                <p>
+                  Contrato fechado <code>{SCHEMA_USF_AC_MATRIX_TELEMETRY_V1}</code> validado com
+                  digest determinístico RFC 8785 (JCS) e janela TTL em modo estritamente{' '}
+                  <strong>fail-closed</strong>.
+                </p>
+              </div>
+              <div className="usf-context-pills">
+                <span
+                  className="usf-pill"
+                  data-tone={verifiedTelemetry ? 'success' : 'danger'}
+                >
+                  {telemetryStatusLabel}
+                </span>
+                <span className="usf-pill" data-tone="info">
+                  Estado: {telemetryStatusCode}
+                </span>
+              </div>
+            </div>
+
+            {repoSnapshot.isPending ? (
+              <LoadingCards />
+            ) : verifiedTelemetry ? (
+              <>
+                <div className="usf-kpi-grid">
+                  <div className="usf-kpi">
+                    <small>Critérios AC-01..AC-16</small>
+                    <strong>
+                      {verifiedTelemetry.summary.passed_ac_gates} /{' '}
+                      {verifiedTelemetry.summary.total_ac_gates} PASS
+                    </strong>
+                    <span>Matriz executável verificada</span>
+                  </div>
+                  <div className="usf-kpi">
+                    <small>Laboratórios (LAB-01..LAB-25)</small>
+                    <strong>
+                      {verifiedTelemetry.summary.implemented_labs} /{' '}
+                      {verifiedTelemetry.summary.total_labs} implementados
+                    </strong>
+                    <span>
+                      {verifiedTelemetry.summary.verified_labs} verificados ·{' '}
+                      {verifiedTelemetry.summary.declared_or_not_run_labs} DECLARED/NOT_RUN
+                    </span>
+                  </div>
+                  <div className="usf-kpi">
+                    <small>Frescor / TTL</small>
+                    <strong>
+                      {verifiedTelemetry.age_seconds ?? 0}s /{' '}
+                      {verifiedTelemetry.max_age_seconds ?? 0}s
+                    </strong>
+                    <span>Medido em {verifiedTelemetry.snapshot.measured_at_utc}</span>
+                  </div>
+                  <div className="usf-kpi">
+                    <small>Integridade RFC 8785 (JCS)</small>
+                    <strong className="usf-mono">
+                      {verifiedTelemetry.snapshot.jcs_sha256.slice(0, 22)}…
+                    </strong>
+                    <span>{verifiedTelemetry.normative_gates.freeze_gate}</span>
+                  </div>
+                </div>
+
+                <div
+                  className="usf-filters"
+                  role="group"
+                  aria-label="Alternar visualização da telemetria viva"
+                  style={{ marginTop: 12 }}
+                >
+                  <button
+                    type="button"
+                    className="catalog-pill"
+                    aria-pressed={telemetryViewMode === 'ac'}
+                    onClick={() => setTelemetryViewMode('ac')}
+                  >
+                    Critérios AC-01..AC-16 ({verifiedTelemetry.snapshot.ac_gates.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="catalog-pill"
+                    aria-pressed={telemetryViewMode === 'labs'}
+                    onClick={() => setTelemetryViewMode('labs')}
+                  >
+                    Laboratórios LAB-01..LAB-25 ({verifiedTelemetry.snapshot.labs.length})
+                  </button>
+                </div>
+
+                {telemetryViewMode === 'ac' ? (
+                  <div className="usf-table-wrap" style={{ marginTop: 12 }}>
+                    <table className="usf-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">ID</th>
+                          <th scope="col">Critério Arquitetural</th>
+                          <th scope="col">Veredito</th>
+                          <th scope="col">Digest de Evidência</th>
+                          <th scope="col">Resumo</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {verifiedTelemetry.snapshot.ac_gates.map(gate => (
+                          <tr key={gate.ac_id}>
+                            <td className="usf-mono">{gate.ac_id}</td>
+                            <td>
+                              <strong>{gate.criterion}</strong>
+                              <div>
+                                <small>{gate.expected_evidence}</small>
+                              </div>
+                            </td>
+                            <td>
+                              <span
+                                className="usf-pill"
+                                data-tone={gate.verdict === 'PASS' ? 'success' : 'danger'}
+                              >
+                                {gate.verdict}
+                              </span>
+                            </td>
+                            <td className="usf-mono">{gate.evidence_digest.slice(0, 23)}…</td>
+                            <td>{gate.summary_pt_br}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="usf-table-wrap" style={{ marginTop: 12 }}>
+                    <table className="usf-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">ID</th>
+                          <th scope="col">Domínio</th>
+                          <th scope="col">Implementação</th>
+                          <th scope="col">Nível Epistêmico</th>
+                          <th scope="col">Veredito</th>
+                          <th scope="col">Resumo</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {verifiedTelemetry.snapshot.labs.map(lab => (
+                          <tr key={lab.lab_id}>
+                            <td className="usf-mono">{lab.lab_id}</td>
+                            <td>{lab.domain}</td>
+                            <td>
+                              <span
+                                className="usf-pill"
+                                data-tone={lab.implemented ? 'success' : 'warn'}
+                              >
+                                {lab.implemented ? 'IMPLEMENTADO' : 'DECLARED / NOT_RUN'}
+                              </span>
+                            </td>
+                            <td className="usf-mono">{lab.epistemic_claim}</td>
+                            <td>
+                              <span
+                                className="usf-pill"
+                                data-tone={lab.verdict === 'PASS' ? 'success' : 'warn'}
+                              >
+                                {lab.verdict}
+                              </span>
+                            </td>
+                            <td>{lab.summary_pt_br}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </>
+            ) : (
+              <Notice>
+                <strong>{telemetryStatusLabel}</strong> ({telemetryStatusCode}):{' '}
+                {telemetryEvaluation?.reason_pt_br ??
+                  'Telemetria viva AC-01..AC-16 indisponível em modo fail-closed.'}{' '}
+                Nenhum status <code>PASS</code> ou contagem estática de laboratórios é sintetizado
+                na ausência de evidência válida. Portões preservados:{' '}
+                <code>Freeze Gate: {USF_FREEZE_GATE_STATUS}</code> ·{' '}
+                <code>{USF_NO_SECURITY_AUTHORITY_LABEL}</code> ·{' '}
+                <code>{USF_POLICY_ENGINE_ID}</code> ·{' '}
+                <code>ORIGINAL_RC4_SOURCE_127ED848 = {USF_ORIGINAL_RC4_SOURCE_STATUS}</code>.
+              </Notice>
+            )}
+          </section>
+
           <div
             className="usf-view-tabs"
             role="tablist"
@@ -593,9 +791,17 @@ function UsfUnifiedStudioContent() {
 
               <div className="usf-kpi-grid">
                 <div className="usf-kpi">
-                  <small>Laboratórios USF</small>
-                  <strong>{USF_LABS.length} labs</strong>
-                  <span>Famílias A–F canônicas</span>
+                  <small>Telemetria Viva (LAB-01..LAB-25)</small>
+                  <strong>
+                    {verifiedTelemetry
+                      ? `${verifiedTelemetry.summary.implemented_labs} / ${verifiedTelemetry.summary.total_labs} labs`
+                      : telemetryStatusCode}
+                  </strong>
+                  <span>
+                    {verifiedTelemetry
+                      ? `${verifiedTelemetry.summary.passed_ac_gates}/${verifiedTelemetry.summary.total_ac_gates} AC PASS · ${verifiedTelemetry.summary.declared_or_not_run_labs} DECLARED/NOT_RUN`
+                      : telemetryStatusLabel}
+                  </span>
                 </div>
                 <div className="usf-kpi">
                   <small>Execuções Confinadas</small>
@@ -809,9 +1015,17 @@ function UsfUnifiedStudioContent() {
 
               <div className="usf-kpi-grid">
                 <div className="usf-kpi">
-                  <small>Nós do Grafo</small>
-                  <strong>{USF_LABS.length} labs</strong>
-                  <span>6 famílias ordenadas</span>
+                  <small>Nós do Grafo (Telemetria Viva)</small>
+                  <strong>
+                    {verifiedTelemetry
+                      ? `${verifiedTelemetry.summary.implemented_labs} / ${verifiedTelemetry.summary.total_labs} labs`
+                      : telemetryStatusCode}
+                  </strong>
+                  <span>
+                    {verifiedTelemetry
+                      ? '6 famílias ordenadas · evidência verificada'
+                      : telemetryStatusLabel}
+                  </span>
                 </div>
                 <div className="usf-kpi">
                   <small>Ciclos Detectados</small>
