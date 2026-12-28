@@ -17,10 +17,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// Versão canônica do schema de atestado de deliberação plural (`P-04`).
-pub const PLURAL_DELIBERATION_SCHEMA_VERSION: &str = "arkhe.p04.plural_deliberation.v1";
+pub const PLURAL_DELIBERATION_SCHEMA_VERSION: &str = "arkhe.p04.plural_deliberation.v2";
 
 /// Domínio de separação canônico compartilhado entre Rust e Solidity.
-pub const PLURAL_DELIBERATION_DOMAIN_TAG: &[u8] = b"ARKHE:P04:PLURAL_DELIBERATION:v1";
+pub const PLURAL_DELIBERATION_DOMAIN_TAG: &[u8] = b"ARKHE:P04:PLURAL_DELIBERATION:v2";
 
 /// Domínio de separação aplicado antes da assinatura Ed25519 do atestado.
 pub const PLURAL_DELIBERATION_ED25519_DOMAIN: &[u8] = b"ARKHE:P04:ED25519:v1:";
@@ -43,6 +43,7 @@ pub struct PluralDeliberationAttestation {
     pub schema_version: String,
     pub proposal_id: [u8; 32],
     pub policy_digest: [u8; 32],
+    pub execution_digest: [u8; 32],
     pub bridging_score_bps: u16,
     pub group_count: u16,
     pub min_group_support_bps: u16,
@@ -129,6 +130,8 @@ pub enum PluralDeliberationError {
     InvalidSchemaVersion(String),
     ProposalMismatch,
     PolicyDigestMismatch,
+    ZeroExecutionDigest,
+    ExecutionDigestMismatch,
     DigestMismatch,
     UnknownKeyId(String),
     InvalidSignature,
@@ -155,6 +158,15 @@ impl fmt::Display for PluralDeliberationError {
             }
             Self::PolicyDigestMismatch => {
                 write!(f, "FAIL_CLOSED: policy_digest diverge do PolicyBinding ativo")
+            }
+            Self::ZeroExecutionDigest => {
+                write!(f, "FAIL_CLOSED: execution_digest ausente (zero)")
+            }
+            Self::ExecutionDigestMismatch => {
+                write!(
+                    f,
+                    "FAIL_CLOSED: execution_digest diverge do parameters_digest do WorkIntent"
+                )
             }
             Self::DigestMismatch => {
                 write!(f, "FAIL_CLOSED: attestation_digest adulterado ou inconsistente")
@@ -211,6 +223,7 @@ pub fn proposal_id_hash(proposal_id: &str) -> [u8; 32] {
 pub fn verify_signed_attestation(
     signed: &SignedPluralDeliberationAttestation,
     expected_proposal: Digest32,
+    _expected_execution_digest: Digest32,
     binding: &PolicyBinding,
     requirement: &PluralDeliberationRequirement,
     trust_store: &TrustStore,
@@ -364,6 +377,7 @@ impl PolicyResolver for DataCoalitionPolicyResolver {
             return match verify_signed_attestation(
                 signed,
                 intent.target,
+                intent.parameters_digest,
                 binding,
                 &self.requirement,
                 &self.trust_store,
@@ -395,6 +409,7 @@ mod tests {
             schema_version: PLURAL_DELIBERATION_SCHEMA_VERSION.to_string(),
             proposal_id: [0x11u8; 32],
             policy_digest: [0x22u8; 32],
+            execution_digest: [0x44u8; 32],
             bridging_score_bps: 7_500,
             group_count: 3,
             min_group_support_bps: 6_500,
