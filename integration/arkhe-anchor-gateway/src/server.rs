@@ -355,7 +355,10 @@ pub fn build_health_registry(
     Arc::new(registry)
 }
 
-/// Constrói apenas as rotas de API autenticadas do `arkhe-anchor-gateway` (sem `/healthz` e `/readyz`).
+/// Constrói o roteador Axum autenticado apenas com as rotas de negócio da API do
+/// `arkhe-anchor-gateway` (sem acoplar `/healthz` nem `/readyz`), permitindo que
+/// consumidores como `arkhe_supervisor::serve_http_with_lifecycle` montem as sondas
+/// de prontidão sem colisão de rotas.
 pub fn build_api_router(gateway: Arc<AnchorGateway>, auth: GatewayAuth) -> Router {
     let state = AppState { gateway, auth };
     Router::new()
