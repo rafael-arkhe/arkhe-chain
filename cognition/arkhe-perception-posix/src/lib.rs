@@ -296,11 +296,22 @@ mod unix_impl {
         }
         std::thread::sleep(Duration::from_nanos(duration_ns));
     }
+
+    /// Abre um arquivo local somente leitura com `O_NOFOLLOW | O_CLOEXEC` (fail-closed contra symlinks e vazamento de descritores).
+    pub fn open_readonly_nofollow_cloexec(path: &std::path::Path) -> io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+    }
 }
 
 #[cfg(unix)]
 pub use unix_impl::{
-    configure_low_timer_slack, read_exact_with_timeout, sleep_monotonic_nanos, PosixShmRegion,
+    configure_low_timer_slack, open_readonly_nofollow_cloexec, read_exact_with_timeout,
+    sleep_monotonic_nanos, PosixShmRegion,
 };
 
 #[cfg(not(unix))]
@@ -384,6 +395,18 @@ mod fallback_impl {
         stdout.read_exact(buf)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_readonly_nofollow_cloexec(path: &std::path::Path) -> io::Result<std::fs::File> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "symlink rejeitado em modo fail-closed",
+            ));
+        }
+        std::fs::File::open(path)
+    }
+
     pub fn configure_low_timer_slack() -> bool {
         false
     }
@@ -397,10 +420,10 @@ mod fallback_impl {
     }
 }
 
-#[cfg(all(not(unix), not(target_arch = "wasm32")))]
-pub use fallback_impl::read_exact_with_timeout;
 #[cfg(not(unix))]
 pub use fallback_impl::{configure_low_timer_slack, sleep_monotonic_nanos, PosixShmRegion};
+#[cfg(all(not(unix), not(target_arch = "wasm32")))]
+pub use fallback_impl::{open_readonly_nofollow_cloexec, read_exact_with_timeout};
 
 #[cfg(all(test, unix))]
 mod tests {

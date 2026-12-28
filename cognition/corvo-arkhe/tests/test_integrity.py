@@ -613,6 +613,14 @@ def test_corvo_contracts_reject_unknown_keys_and_emit_nfc_jcs_digest(tmp_path):
     assert manifest_bytes == emitted.to_canonical_json().encode("utf-8")
     assert hashlib.sha256(manifest_bytes).hexdigest() == emitted.manifest_sha256()
 
+    mirror_md = (out_dir / "persona" / "mode-mirror.md").read_text(encoding="utf-8")
+    advisor_md = (out_dir / "persona" / "mode-advisor.md").read_text(encoding="utf-8")
+    assert "None%" not in mirror_md
+    assert "None%" not in advisor_md
+    assert "indefinido (sem ocorrências)" in mirror_md
+    assert "indefinido (0 ocorrências)" in mirror_md
+    assert "indefinido (sem ocorrências)" in advisor_md
+
 
 def test_refuse_certainty_matches_num_and_nao():
     """Alinha REASONING_RE['refuse_certainty'] ao contrato de reasoning.py (`num sei`, `num manjo`)."""

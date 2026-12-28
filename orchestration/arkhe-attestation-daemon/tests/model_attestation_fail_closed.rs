@@ -1684,6 +1684,296 @@ async fn ipc_attest_rejects_compute_receipt_model_digest_mismatch_with_model_att
 }
 
 #[tokio::test]
+async fn ipc_attest_binds_model_attestation_digest_in_signed_constitutional_payload() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let expected_model = digest_byte(0x7c);
+    let signer = SigningKey::from_bytes(&[0x73u8; 32]);
+    let att = valid_model_attestation(expected_model, &signer);
+    let expected_att_digest = Digest32(att.digest().to_array());
+
+    // Servidor 1: com `--expected-model-digest`, exige e vincula `model_attestation_digest`.
+    let db_path_1 = tmp.path().join("bind_model_att_digest.sqlite");
+    let socket_path_1 = tmp.path().join("bind_model_att_digest.sock");
+    let service_1 = build_service_with_expected_model(&db_path_1, expected_model);
+
+    let (shutdown_tx_1, shutdown_rx_1) = oneshot::channel::<()>();
+    let sock_srv_1 = socket_path_1.clone();
+    let svc_srv_1 = Arc::clone(&service_1);
+    let server_1 = tokio::spawn(async move {
+        serve_unix_socket_with_shutdown(
+            &sock_srv_1,
+            svc_srv_1,
+            async move {
+                let _ = shutdown_rx_1.await;
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    });
+
+    wait_for_socket(&socket_path_1).await;
+
+    let req_with_att = build_request_with_model(
+        b"ipc-bind-model-att-digest-1",
+        1_000,
+        1_010,
+        Some(att.clone()),
+    );
+    let header_1 = build_valid_third_party_header(&req_with_att);
+    let policy_1 = req_with_att.policy.policy_digest;
+    let resp_1 = send_ipc_command(
+        &socket_path_1,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(req_with_att.clone()),
+            third_party_header: Some(header_1),
+            policy_version_digest: policy_1,
+        },
+    )
+    .await
+    .expect("resposta IPC com ModelAttestation válido");
+    assert!(
+        resp_1.ok,
+        "atestação com ModelAttestation válido deve ser aceita; erro: {:?}",
+        resp_1.error
+    );
+
+    let signed = resp_1
+        .attestation
+        .expect("SignedConstitutionalAttestation deve ser retornado via IPC");
+    assert_eq!(
+        signed.payload.model_attestation_digest,
+        Some(expected_att_digest),
+        "model_attestation_digest no payload assinado deve coincidir com ModelAttestation::digest()"
+    );
+
+    // Auditoria offline: assinatura Ed25519 aprova o payload com model_attestation_digest.
+    signed
+        .verify(
+            &service_1.verifying_key(),
+            &req_with_att.intent,
+            &req_with_att.worker,
+            &req_with_att.policy,
+            1_010,
+            DEFAULT_WINDOW_SECS,
+        )
+        .expect("verificação offline Ed25519 deve aprovar payload com model_attestation_digest");
+    signed
+        .verify_with_expected_model_attestation_digest(
+            &service_1.verifying_key(),
+            &req_with_att.intent,
+            &req_with_att.worker,
+            &req_with_att.policy,
+            1_010,
+            DEFAULT_WINDOW_SECS,
+            Some(expected_att_digest),
+        )
+        .expect("verificação com digest esperado coincidente deve aprovar");
+
+    // Adulterar model_attestation_digest (valor divergente ou None) invalida a assinatura Ed25519.
+    let mut tampered = signed.clone();
+    tampered.payload.model_attestation_digest = Some(Digest32([0xee; 32]));
+    let err = tampered
+        .verify(
+            &service_1.verifying_key(),
+            &req_with_att.intent,
+            &req_with_att.worker,
+            &req_with_att.policy,
+            1_010,
+            DEFAULT_WINDOW_SECS,
+        )
+        .expect_err("adulteração de model_attestation_digest deve invalidar assinatura Ed25519");
+    assert!(
+        matches!(err, arkhe_kernel::AttestationError::InvalidSignature(_)),
+        "esperado InvalidSignature após adulteração de model_attestation_digest, obtido: {err:?}"
+    );
+
+    let mut stripped = signed.clone();
+    stripped.payload.model_attestation_digest = None;
+    let err = stripped
+        .verify(
+            &service_1.verifying_key(),
+            &req_with_att.intent,
+            &req_with_att.worker,
+            &req_with_att.policy,
+            1_010,
+            DEFAULT_WINDOW_SECS,
+        )
+        .expect_err("remoção de model_attestation_digest deve invalidar assinatura Ed25519");
+    assert!(
+        matches!(err, arkhe_kernel::AttestationError::InvalidSignature(_)),
+        "esperado InvalidSignature após remoção de model_attestation_digest, obtido: {err:?}"
+    );
+
+    // Divergência de digest esperado ou Digest32::ZERO deve falhar fechado com BindingMismatch.
+    let err = signed
+        .verify_with_expected_model_attestation_digest(
+            &service_1.verifying_key(),
+            &req_with_att.intent,
+            &req_with_att.worker,
+            &req_with_att.policy,
+            1_010,
+            DEFAULT_WINDOW_SECS,
+            Some(Digest32([0xdd; 32])),
+        )
+        .expect_err("divergência com expected_model_attestation_digest deve falhar fechado");
+    assert!(
+        matches!(err, arkhe_kernel::AttestationError::BindingMismatch(_)),
+        "esperado BindingMismatch para digest divergente, obtido: {err:?}"
+    );
+
+    let err = signed
+        .verify_with_expected_model_attestation_digest(
+            &service_1.verifying_key(),
+            &req_with_att.intent,
+            &req_with_att.worker,
+            &req_with_att.policy,
+            1_010,
+            DEFAULT_WINDOW_SECS,
+            Some(Digest32::ZERO),
+        )
+        .expect_err("expected_model_attestation_digest nulo deve falhar fechado");
+    assert!(
+        matches!(err, arkhe_kernel::AttestationError::BindingMismatch(_)),
+        "esperado BindingMismatch para digest esperado nulo, obtido: {err:?}"
+    );
+
+    // Payload assinado com model_attestation_digest == Some(Digest32::ZERO) deve falhar fechado.
+    let mut zero_digest_payload = signed.payload.clone();
+    zero_digest_payload.model_attestation_digest = Some(Digest32::ZERO);
+    let zero_digest_signed = arkhe_kernel::SignedConstitutionalAttestation::sign(
+        zero_digest_payload,
+        &SigningKey::from_bytes(&[0x42u8; 32]),
+    )
+    .expect("assinar payload de teste com digest nulo");
+    let err = zero_digest_signed
+        .verify(
+            &service_1.verifying_key(),
+            &req_with_att.intent,
+            &req_with_att.worker,
+            &req_with_att.policy,
+            1_010,
+            DEFAULT_WINDOW_SECS,
+        )
+        .expect_err("model_attestation_digest == Some(Digest32::ZERO) deve falhar fechado");
+    assert!(
+        matches!(err, arkhe_kernel::AttestationError::BindingMismatch(_)),
+        "esperado BindingMismatch para model_attestation_digest nulo, obtido: {err:?}"
+    );
+
+    let _ = shutdown_tx_1.send(());
+    server_1
+        .await
+        .expect("task do servidor 1")
+        .expect("encerramento gracioso do servidor 1");
+
+    // Servidor 2: sem `--expected-model-digest` e requisição sem `model_attestation` ->
+    // `model_attestation_digest` permanece `None` e assinatura continua válida, mas exigir
+    // um digest esperado na verificação falha fechado.
+    let db_path_2 = tmp.path().join("bind_model_att_none.sqlite");
+    let socket_path_2 = tmp.path().join("bind_model_att_none.sock");
+    let ledger_2 = AttestationLedger::open(&db_path_2).expect("abrir ledger SQLite 2");
+    ledger_2
+        .seed_genesis_if_empty(
+            "default",
+            PersistedFormalState {
+                state: AttestedAgiState {
+                    safety_e6: 920_000,
+                    utility_e6: 860_000,
+                    capability_e6: 500_000,
+                },
+                violations: 0,
+                committed_at: 1_000,
+            },
+        )
+        .expect("semear estado gênese 2");
+    let service_2 = Arc::new(
+        IsolatedAttestationService::new(
+            SigningKey::from_bytes(&[0x43u8; 32]),
+            ledger_2,
+            DEFAULT_WINDOW_SECS,
+        )
+        .with_agi_gate(AgiGateBinding::embedded_wasm()),
+    );
+
+    let (shutdown_tx_2, shutdown_rx_2) = oneshot::channel::<()>();
+    let sock_srv_2 = socket_path_2.clone();
+    let svc_srv_2 = Arc::clone(&service_2);
+    let server_2 = tokio::spawn(async move {
+        serve_unix_socket_with_shutdown(
+            &sock_srv_2,
+            svc_srv_2,
+            async move {
+                let _ = shutdown_rx_2.await;
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    });
+
+    wait_for_socket(&socket_path_2).await;
+
+    let req_without_att =
+        build_request_with_model(b"ipc-bind-model-att-digest-none", 1_000, 1_010, None);
+    let header_2 = build_valid_third_party_header(&req_without_att);
+    let policy_2 = req_without_att.policy.policy_digest;
+    let resp_2 = send_ipc_command(
+        &socket_path_2,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(req_without_att.clone()),
+            third_party_header: Some(header_2),
+            policy_version_digest: policy_2,
+        },
+    )
+    .await
+    .expect("resposta IPC sem ModelAttestation");
+    assert!(
+        resp_2.ok,
+        "atestação sem ModelAttestation deve ser aceita sem expected_model_digest; erro: {:?}",
+        resp_2.error
+    );
+    let signed_none = resp_2
+        .attestation
+        .expect("SignedConstitutionalAttestation deve ser retornado via IPC");
+    assert_eq!(
+        signed_none.payload.model_attestation_digest, None,
+        "model_attestation_digest deve permanecer None quando model_attestation está ausente"
+    );
+    signed_none
+        .verify(
+            &service_2.verifying_key(),
+            &req_without_att.intent,
+            &req_without_att.worker,
+            &req_without_att.policy,
+            1_010,
+            DEFAULT_WINDOW_SECS,
+        )
+        .expect(
+            "verificação offline Ed25519 deve aprovar payload com model_attestation_digest == None",
+        );
+    let err = signed_none
+        .verify_with_expected_model_attestation_digest(
+            &service_2.verifying_key(),
+            &req_without_att.intent,
+            &req_without_att.worker,
+            &req_without_att.policy,
+            1_010,
+            DEFAULT_WINDOW_SECS,
+            Some(expected_att_digest),
+        )
+        .expect_err("ausência de model_attestation_digest quando digest esperado é exigido deve falhar fechado");
+    assert!(
+        matches!(err, arkhe_kernel::AttestationError::BindingMismatch(_)),
+        "esperado BindingMismatch quando model_attestation_digest está ausente mas exigido, obtido: {err:?}"
+    );
+
+    let _ = shutdown_tx_2.send(());
+    server_2
+        .await
+        .expect("task do servidor 2")
+        .expect("encerramento gracioso do servidor 2");
+}
+
+#[tokio::test]
 async fn ipc_and_ledger_expose_and_persist_model_attestation_digest_atomically() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let db_path = tmp.path().join("model_digest_ipc.sqlite");

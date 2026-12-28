@@ -565,6 +565,7 @@ impl IsolatedAttestationService {
             issued_at: now_epoch,
             expires_at,
             compute_receipt_digest,
+            model_attestation_digest,
         };
         let signed = SignedConstitutionalAttestation::sign(payload, &self.signing_key)
             .map_err(|err| VerifierError::Signing(err.to_string()))?;
@@ -585,7 +586,7 @@ impl IsolatedAttestationService {
         Ok(req
             .model_attestation
             .as_ref()
-            .map(|att| Digest32(*att.digest().as_bytes())))
+            .map(|att| Digest32(att.digest().to_array())))
     }
 
     /// Valida `ComputeMeteringReceipt` (`COMP-G1..G4`) e impõe vínculo cruzado fail-closed de
