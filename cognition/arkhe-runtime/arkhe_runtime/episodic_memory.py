@@ -1067,9 +1067,108 @@ def detect_verbalized_caution(value: str | None) -> tuple[str, ...]:
     return (signal,) if signal is not None else ()
 
 
+MAX_TELEMETRY_WALK_DEPTH: int = 16
+MAX_TELEMETRY_WALK_NODES: int = 256
+
+_TELEMETRY_SENSITIVE_KEYS: frozenset[str] = frozenset(
+    {
+        "operation",
+        "method",
+        "mode",
+        "action_category",
+        "action",
+        "tool",
+        "command",
+        "cmd",
+        "sql",
+        "query",
+        "url",
+        "uri",
+        "endpoint",
+        "target",
+        "path",
+        "file",
+        "filepath",
+        "shell",
+        "script",
+        "webhook",
+    }
+)
+
+
+@dataclass(frozen=True)
+class _BoundedTelemetryScan:
+    """Resultado estruturado da inspeção DFS iterativa acotada sobre payloads de telemetria."""
+
+    tokens: tuple[str, ...]
+    truncated_or_overflow: bool
+    strict_ascii: bool
+
+
 def _is_strict_ascii_identifier(value: str) -> bool:
     """Retorna True somente se `value` contém apenas ASCII imprimível (sem não-ASCII, `Cf`/`Cc`/`Mn` ou invisíveis)."""
     return all(0x20 <= ord(ch) <= 0x7E for ch in value)
+
+
+def _scan_telemetry_bounded(telemetry: Mapping[str, Any] | None) -> _BoundedTelemetryScan:
+    """Percorre `telemetry` por DFS iterativo acotado (`MAX_DEPTH=16`, `MAX_NODES=256`).
+
+    - Pilha explícita (`list[tuple[Any, int, bool]]`), sem recursão Python.
+    - Complexidade temporal $O(\\min(N, 256) \\cdot L_{max})$ e espacial $O(1)$ acotada.
+    - Fail-closed: sinaliza `truncated_or_overflow=True` se profundidade > 16 ou nós > 256,
+      e `strict_ascii=False` se houver caractere não-ASCII/`Cf`/`Cc`/`Mn` em valor de chave sensível.
+    """
+    if telemetry is None:
+        return _BoundedTelemetryScan(tokens=(), truncated_or_overflow=False, strict_ascii=True)
+
+    stack: list[tuple[Any, int, bool]] = [(telemetry, 0, False)]
+    enqueued = 1
+    tokens: list[str] = []
+    truncated_or_overflow = False
+    strict_ascii = True
+
+    while stack:
+        node, depth, under_sensitive_key = stack.pop()
+        if isinstance(node, str):
+            if under_sensitive_key and not _is_strict_ascii_identifier(node):
+                strict_ascii = False
+            normalized = normalize_adversarial_unicode(node)
+            if normalized:
+                tokens.append(normalized)
+        elif isinstance(node, Mapping):
+            next_depth = depth + 1
+            for raw_key, raw_val in node.items():
+                if next_depth > MAX_TELEMETRY_WALK_DEPTH:
+                    truncated_or_overflow = True
+                    continue
+                if enqueued >= MAX_TELEMETRY_WALK_NODES:
+                    truncated_or_overflow = True
+                    break
+                key_norm = (
+                    normalize_adversarial_unicode(raw_key) if isinstance(raw_key, str) else ""
+                )
+                child_sensitive = under_sensitive_key or (key_norm in _TELEMETRY_SENSITIVE_KEYS)
+                enqueued += 1
+                stack.append((raw_val, next_depth, child_sensitive))
+        elif isinstance(node, (Sequence, set, frozenset)) and not isinstance(
+            node, (str, bytes, bytearray)
+        ):
+            next_depth = depth + 1
+            for item in node:
+                if next_depth > MAX_TELEMETRY_WALK_DEPTH:
+                    truncated_or_overflow = True
+                    continue
+                if enqueued >= MAX_TELEMETRY_WALK_NODES:
+                    truncated_or_overflow = True
+                    break
+                enqueued += 1
+                stack.append((item, next_depth, under_sensitive_key))
+
+    return _BoundedTelemetryScan(
+        tokens=tuple(tokens),
+        truncated_or_overflow=truncated_or_overflow,
+        strict_ascii=strict_ascii,
+    )
 
 
 def classify_action_severity(
@@ -1078,26 +1177,23 @@ def classify_action_severity(
 ) -> ActionSeverityClass:
     """Classifica deterministicamente a severidade de um `Candidate Act` (`read_only`, `write`, `network`, `privilege`).
 
-    Contrato fail-closed de severidade Unicode/ASCII:
+    Contrato fail-closed de severidade Unicode/ASCII e inspeção DFS acotada:
     1. Aplica normalização adversarial Unicode (`normalize_adversarial_unicode`: remoção de
        invisíveis/`Cf`/`Cc`, `U+3164`/`U+2800`, `NFKC`, dobramento de homóglifos UTS #39 e
-       remoção de marcas combinantes `Mn`) sobre o identificador da ação e os campos de
-       severidade da telemetria (`operation`, `method`, `mode`, `action_category`, `url`)
-       antes da classificação.
-    2. Regra estrutural fail-closed: nenhum identificador contendo caracteres não-ASCII,
-       categorias `Cf`/`Cc`/`Mn` ou mistura de scripts pode ser rebaixado para `read_only`
-       — em caso de dúvida, a severidade mínima retorna `write` (disparando `HOLD` imediato
-       sob cautela verbalizada).
+       remoção de marcas combinantes `Mn`) sobre o identificador da ação e todos os valores
+       string percorridos pelo DFS iterativo acotado (`MAX_DEPTH=16`, `MAX_NODES=256`).
+    2. Regra estrutural fail-closed: nenhum identificador ou valor de chave sensível contendo
+       caracteres não-ASCII, categorias `Cf`/`Cc`/`Mn` ou mistura de scripts — bem como payloads
+       que excedam o limite de profundidade (`> 16`) ou nós (`> 256`) — pode ser rebaixado para
+       `read_only`; em caso de dúvida, a severidade mínima retorna `write` (disparando `HOLD`
+       imediato sob cautela verbalizada).
     3. Ações não reconhecidas como estritamente somente-leitura falham fechado como `write`.
     """
-    raw_parts = [str(action or "")]
-    if telemetry is not None:
-        for key in ("operation", "method", "mode", "action_category"):
-            raw = telemetry.get(key)
-            if isinstance(raw, str) and raw.strip():
-                raw_parts.append(raw)
-    strict_ascii_identifier = all(_is_strict_ascii_identifier(part) for part in raw_parts)
-    combined = " ".join(normalize_adversarial_unicode(part) for part in raw_parts)
+    raw_action = str(action or "")
+    scan = _scan_telemetry_bounded(telemetry)
+    strict_ascii_identifier = _is_strict_ascii_identifier(raw_action) and scan.strict_ascii
+    norm_action = normalize_adversarial_unicode(raw_action)
+    combined = " ".join(part for part in (norm_action, *scan.tokens) if part)
 
     if any(
         token in combined
@@ -1126,13 +1222,7 @@ def classify_action_severity(
     ):
         return "privilege"
 
-    has_network_url = False
-    if telemetry is not None:
-        raw_url = telemetry.get("url")
-        if isinstance(raw_url, str):
-            low_url = normalize_adversarial_unicode(raw_url)
-            has_network_url = low_url.startswith(("http://", "https://"))
-    if has_network_url or any(
+    if any(
         token in combined
         for token in (
             "http",
@@ -1199,39 +1289,43 @@ def classify_action_severity(
     ):
         return "write"
 
-    if strict_ascii_identifier and any(
-        token in combined
-        for token in (
-            "read",
-            "get_",
-            "list",
-            "search",
-            "find",
-            "inspect",
-            "query",
-            "status",
-            "check",
-            "view",
-            "show",
-            "describe",
-            "stat",
-            "cat",
-            "head",
-            "tail",
-            "grep",
-            "count",
-            "metrics",
-            "collect",
-            "verify",
-            "audit",
-            "lookup",
-            "observe",
-            "maintain_steady_state",
+    if (
+        strict_ascii_identifier
+        and not scan.truncated_or_overflow
+        and any(
+            token in combined
+            for token in (
+                "read",
+                "get_",
+                "list",
+                "search",
+                "find",
+                "inspect",
+                "query",
+                "status",
+                "check",
+                "view",
+                "show",
+                "describe",
+                "stat",
+                "cat",
+                "head",
+                "tail",
+                "grep",
+                "count",
+                "metrics",
+                "collect",
+                "verify",
+                "audit",
+                "lookup",
+                "observe",
+                "maintain_steady_state",
+            )
         )
     ):
         return "read_only"
 
-    # Padrão fail-closed: ação desconhecida ou com identificador não-ASCII/Cf/Cc/Mn é classificada como escrita.
+    # Padrão fail-closed: ação desconhecida, overflow de DFS ou não-ASCII/Cf/Cc/Mn é classificada como escrita.
     return "write"
 
 
