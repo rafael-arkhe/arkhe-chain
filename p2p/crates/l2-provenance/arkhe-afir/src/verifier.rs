@@ -68,20 +68,33 @@ struct SessionNonceWindow {
     seen: HashSet<[u8; 16]>,
 }
 
+/// Delta de reversão `O(1)` para desfazer um registro recém-efetuado em [`AfirReplayGuard`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AfirReplayRecordDelta {
+    pub session_id: String,
+    pub nonce: [u8; 16],
+    created_session: bool,
+    evicted_nonce: Option<[u8; 16]>,
+    evicted_session: Option<(String, Vec<[u8; 16]>)>,
+}
+
 impl SessionNonceWindow {
     fn contains(&self, nonce: &[u8; 16]) -> bool {
         self.seen.contains(nonce)
     }
 
-    fn insert(&mut self, nonce: [u8; 16], max_entries: usize) {
+    fn insert(&mut self, nonce: [u8; 16], max_entries: usize) -> Option<[u8; 16]> {
+        let mut evicted = None;
         if self.seen.insert(nonce) {
             self.order.push_back(nonce);
             while self.order.len() > max_entries {
-                if let Some(evicted) = self.order.pop_front() {
-                    self.seen.remove(&evicted);
+                if let Some(removed) = self.order.pop_front() {
+                    self.seen.remove(&removed);
+                    evicted = Some(removed);
                 }
             }
         }
+        evicted
     }
 }
 
@@ -149,6 +162,16 @@ impl AfirReplayGuard {
         receipt: &AfirReceipt,
         now_unix_secs: u64,
     ) -> Result<(), VerificationError> {
+        self.check_and_record_with_delta(receipt, now_unix_secs)
+            .map(|_| ())
+    }
+
+    /// Verifica e registra o nonce retornando um [`AfirReplayRecordDelta`] para rollback `O(1)`.
+    pub fn check_and_record_with_delta(
+        &mut self,
+        receipt: &AfirReceipt,
+        now_unix_secs: u64,
+    ) -> Result<AfirReplayRecordDelta, VerificationError> {
         self.policy.validate()?;
         self.check_timestamp(receipt.timestamp, now_unix_secs)?;
 
@@ -160,10 +183,18 @@ impl AfirReplayGuard {
             }
         }
 
+        let mut created_session = false;
+        let mut evicted_session = None;
+
         if !self.sessions.contains_key(&receipt.session_id) {
             while self.sessions.len() >= self.policy.max_sessions {
-                if let Some(evicted_session) = self.session_order.pop_front() {
-                    self.sessions.remove(&evicted_session);
+                if let Some(evicted_id) = self.session_order.pop_front() {
+                    if let Some(removed_window) = self.sessions.remove(&evicted_id) {
+                        evicted_session = Some((
+                            evicted_id,
+                            removed_window.order.into_iter().collect::<Vec<_>>(),
+                        ));
+                    }
                 } else {
                     break;
                 }
@@ -171,13 +202,62 @@ impl AfirReplayGuard {
             self.session_order.push_back(receipt.session_id.clone());
             self.sessions
                 .insert(receipt.session_id.clone(), SessionNonceWindow::default());
+            created_session = true;
         }
 
-        if let Some(window) = self.sessions.get_mut(&receipt.session_id) {
-            window.insert(receipt.nonce, self.policy.max_nonces_per_session);
+        let evicted_nonce = self
+            .sessions
+            .get_mut(&receipt.session_id)
+            .and_then(|window| window.insert(receipt.nonce, self.policy.max_nonces_per_session));
+
+        Ok(AfirReplayRecordDelta {
+            session_id: receipt.session_id.clone(),
+            nonce: receipt.nonce,
+            created_session,
+            evicted_nonce,
+            evicted_session,
+        })
+    }
+
+    /// Desfaz em `O(1)` o último registro capturado por [`Self::check_and_record_with_delta`].
+    ///
+    /// Retorna `false` (fail-closed) se o estado atual da janela de nonces divergir do delta.
+    pub fn rollback_recorded_delta(&mut self, delta: AfirReplayRecordDelta) -> bool {
+        let Some(window) = self.sessions.get_mut(&delta.session_id) else {
+            return false;
+        };
+        if window.order.back() != Some(&delta.nonce) {
+            return false;
+        }
+        window.order.pop_back();
+        window.seen.remove(&delta.nonce);
+
+        if let Some(prev_nonce) = delta.evicted_nonce {
+            if window.seen.insert(prev_nonce) {
+                window.order.push_front(prev_nonce);
+            }
         }
 
-        Ok(())
+        if delta.created_session && window.order.is_empty() {
+            if self.session_order.back().map(String::as_str) != Some(delta.session_id.as_str()) {
+                return false;
+            }
+            self.session_order.pop_back();
+            self.sessions.remove(&delta.session_id);
+        }
+
+        if let Some((evicted_id, evicted_nonces)) = delta.evicted_session {
+            if !self.sessions.contains_key(&evicted_id) {
+                let mut restored = SessionNonceWindow::default();
+                for nonce in evicted_nonces {
+                    restored.insert(nonce, self.policy.max_nonces_per_session);
+                }
+                self.session_order.push_front(evicted_id.clone());
+                self.sessions.insert(evicted_id, restored);
+            }
+        }
+
+        true
     }
 
     /// Captura um instantâneo serializável dos nonces vistos por sessão.

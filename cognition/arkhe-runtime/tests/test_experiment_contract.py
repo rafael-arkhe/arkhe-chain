@@ -2828,7 +2828,7 @@ def test_f1_arch_expressivity_contract_rejects_missing_or_disguised_hybrid_arch_
     """ARCH-G1: ArchitectureSpec e ArchExpressivityDeclaration bloqueiam expressivity_class ausente ou híbrido disfarçado."""
     from arkhe_runtime.arch_expressivity_contract import (
         REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
-        REASON_EMPTY_HYBRID_EXPLICIT_STATE,
+        REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS,
         REASON_INVALID_EXPRESSIVITY_CLASS,
         REASON_MISSING_EXPRESSIVITY_CLASS,
         ArchExpressivityContractError,
@@ -2888,7 +2888,7 @@ def test_f1_arch_expressivity_contract_rejects_missing_or_disguised_hybrid_arch_
                 external_capabilities=(),
             )
         )
-    assert exc_empty_hybrid.value.reason == REASON_EMPTY_HYBRID_EXPLICIT_STATE
+    assert exc_empty_hybrid.value.reason == REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS
 
     # Híbrido declarado explicitamente como HYBRID_EXPLICIT_STATE -> aceito
     hybrid_arch = replace(

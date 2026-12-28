@@ -6813,7 +6813,7 @@ def test_arch_g1_rejects_empty_hybrid_explicit_state_and_passport_disguise() -> 
     from arkhe_runtime.arch_expressivity_contract import (
         REASON_ARCH_G1_OUT_OF_CLASS_REJECTED,
         REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
-        REASON_EMPTY_HYBRID_EXPLICIT_STATE,
+        REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS,
     )
     from arkhe_runtime.model_foundry_assurance import (
         ModelPassportValidationError,
@@ -6866,7 +6866,7 @@ def test_arch_g1_rejects_empty_hybrid_explicit_state_and_passport_disguise() -> 
     )
     assert dec_empty.eligible is False
     assert dec_empty.status is AssuranceGateStatus.FAILED
-    assert REASON_EMPTY_HYBRID_EXPLICIT_STATE in dec_empty.reasons
+    assert REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS in dec_empty.reasons
 
     # 2. validate_model_passport() e pin() rejeitam ssm_melhorado/rag_tool_agent com TC0, OUT_OF_CLASS e HYBRID vazio
     registry = PretrainingModelRegistry(key_registry=key_registry)
@@ -6874,7 +6874,11 @@ def test_arch_g1_rejects_empty_hybrid_explicit_state_and_passport_disguise() -> 
         ("ssm_melhorado", "TC0", REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS),
         ("rag_tool_agent", "TC0", REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS),
         ("dense_transformer", "OUT_OF_CLASS", REASON_ARCH_G1_OUT_OF_CLASS_REJECTED),
-        ("dense_transformer", "HYBRID_EXPLICIT_STATE", REASON_EMPTY_HYBRID_EXPLICIT_STATE),
+        (
+            "dense_transformer",
+            "HYBRID_EXPLICIT_STATE",
+            REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS,
+        ),
     ):
         bad_passport = copy.deepcopy(valid_passport_dict)
         bad_passport["identity"]["architecture_family"] = bad_family

@@ -61,6 +61,23 @@ inline size_t checked_round_up_page_size(size_t sz, size_t page_size, size_t max
     return ((sz + page_size - 1) / page_size) * page_size;
 }
 
+/// Fail-closed bounds-checked indexing into a sequence block table.
+/// Preconditions:
+/// - 0 <= index < block_table.size()
+inline int32_t checked_block_table_at(const std::vector<int> &block_table, int64_t index, const char *name = "block_table") {
+    TORCH_CHECK(index >= 0 && static_cast<size_t>(index) < block_table.size(), "FAIL_CLOSED: ", name,
+        " index out of bounds: index=", index, ", size=", block_table.size());
+    return static_cast<int32_t>(block_table[static_cast<size_t>(index)]);
+}
+
+/// Fail-closed signed 32-bit integer addition with overflow/underflow protection.
+inline int32_t checked_add_i32(int32_t a, int32_t b, const char *name = "int32_t") {
+    const int64_t sum = static_cast<int64_t>(a) + static_cast<int64_t>(b);
+    TORCH_CHECK(sum >= std::numeric_limits<int32_t>::min() && sum <= std::numeric_limits<int32_t>::max(), "FAIL_CLOSED: ", name,
+        " int32_t addition overflow: ", a, " + ", b);
+    return static_cast<int32_t>(sum);
+}
+
 /// Validates that a caller-supplied output tensor is defined, on CPU, contiguous,
 /// and matches the expected shape and dtype before any raw pointer write.
 /// Fails closed with TORCH_CHECK on any violation.
@@ -265,10 +282,32 @@ inline pybind11::array_t<T> make_owned_py_array(std::vector<T> &&vec) {
     owner.release();
     return pybind11::array_t<T>({count}, {static_cast<pybind11::ssize_t>(sizeof(T))}, data_ptr, std::move(deleter));
 }
+
+/// Transfers ownership of `std::vector<T>` into a 2D C-contiguous `py::array_t<T>` of shape
+/// `[rows, cols]` whose capsule deleter frees the vector when NumPy releases the array.
+template <typename T>
+inline pybind11::array_t<T> make_owned_py_array(std::vector<T> &&vec, pybind11::ssize_t rows, pybind11::ssize_t cols) {
+    TORCH_CHECK(rows >= 0 && cols >= 0, "FAIL_CLOSED: make_owned_py_array requires non-negative shape, got [", rows, ", ", cols, "]");
+    constexpr pybind11::ssize_t kItemSize = static_cast<pybind11::ssize_t>(sizeof(T));
+    TORCH_CHECK(cols <= std::numeric_limits<pybind11::ssize_t>::max() / kItemSize,
+        "FAIL_CLOSED: make_owned_py_array row stride overflow for cols=", cols);
+    const bool size_ok = (cols == 0)
+                             ? vec.empty()
+                             : (static_cast<size_t>(rows) <= vec.size() / static_cast<size_t>(cols) &&
+                                   static_cast<size_t>(rows) * static_cast<size_t>(cols) == vec.size());
+    TORCH_CHECK(size_ok, "FAIL_CLOSED: make_owned_py_array 2D shape [", rows, ", ", cols, "] mismatches vec.size()=", vec.size());
+    auto owner = std::make_unique<std::vector<T>>(std::move(vec));
+    T *data_ptr = owner->empty() ? nullptr : owner->data();
+    pybind11::capsule deleter(owner.get(), [](void *p) { delete static_cast<std::vector<T> *>(p); });
+    owner.release();
+    return pybind11::array_t<T>({rows, cols}, {cols * kItemSize, kItemSize}, data_ptr, std::move(deleter));
+}
 #endif
 
 } // namespace deepinfer
 
+using deepinfer::checked_add_i32;
+using deepinfer::checked_block_table_at;
 using deepinfer::checked_round_up_page_size;
 using deepinfer::ContiguousCpuSpan;
 #if DEEPINFER_HAS_PYBIND11_NUMPY

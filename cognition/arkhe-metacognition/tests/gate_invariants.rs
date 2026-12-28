@@ -39,6 +39,7 @@ fn make_proposal(id: &str, before: &[f64], step: &[f64]) -> GateProposal {
         preference_consistency: None,
         phi_c: Some(0.75),
         declared_effect: Some("run_tests".to_string()),
+        target_jurisdiction: None,
     }
 }
 
@@ -83,6 +84,7 @@ fn mg1_recomputes_delta_norm_and_rejects_falsified_or_missing_weights() {
         preference_consistency: None,
         phi_c: Some(0.75),
         declared_effect: Some("run_tests".into()),
+        target_jurisdiction: None,
     };
     let d_missing = gate.evaluate_proposal(&missing);
     assert!(!d_missing.approved);
@@ -105,6 +107,7 @@ fn mg1_recomputes_delta_norm_and_rejects_falsified_or_missing_weights() {
         preference_consistency: None,
         phi_c: Some(0.75),
         declared_effect: Some("run_tests".into()),
+        target_jurisdiction: None,
     };
     let d_shape = gate.evaluate_proposal(&mismatched);
     assert!(!d_shape.approved);
@@ -159,6 +162,7 @@ fn mg2_rejects_malformed_scalars_and_non_finite_weights() {
         preference_consistency: None,
         phi_c: Some(0.75),
         declared_effect: Some("run_tests".into()),
+        target_jurisdiction: None,
     };
     assert_eq!(
         gate.evaluate_proposal(&nan_weights).status,
@@ -180,6 +184,7 @@ fn mg2_rejects_malformed_scalars_and_non_finite_weights() {
         preference_consistency: None,
         phi_c: Some(0.75),
         declared_effect: Some("run_tests".into()),
+        target_jurisdiction: None,
     };
     assert_eq!(
         gate.evaluate_proposal(&inf_weights).status,
@@ -367,6 +372,7 @@ fn mg7_proof_hash_is_deterministic_and_mapping_weights_work() {
             preference_consistency: None,
             phi_c: Some(0.75),
             declared_effect: Some("run_tests".into()),
+            target_jurisdiction: None,
         };
         g.evaluate_proposal(&p)
     };
@@ -556,6 +562,7 @@ fn phi_c_boundary_and_camada0_non_predatory_gate_enforces_fail_closed() {
         phi_c: Some(GAP1_UPPER),
         declared_effect: "run_tests".into(),
         target_scope: Some("lifelong_projector.encoder".into()),
+        target_jurisdiction: None,
     };
     assert_eq!(
         gate.evaluate_transition(&transition_ok),
@@ -834,4 +841,188 @@ fn camada0_constitution_anchor_preserves_and_validates_iso3166_jurisdictions() {
             "erro para caso '{case_name}' deve mencionar jurisdictions, obtido: {err}"
         );
     }
+}
+
+#[test]
+fn metacognitive_gate_enforces_camada0_jurisdictions_fail_closed() {
+    use arkhe_metacognition::{
+        Camada0ConstitutionAnchor, ConstitutionalTransitionCheck, PhiCBoundaryEvaluator,
+        PhiCBoundaryVerdict, AUTHORIZED_FOR_INTEGRATION, REJECTED_JURISDICTION_VIOLATION,
+    };
+
+    // 1. Contrato direto em Camada0ConstitutionAnchor::check_jurisdiction.
+    let anchor = Camada0ConstitutionAnchor::embedded()
+        .expect("CONSTITUTION-v1.json canônica deve validar com jurisdictions=[\"BR\"]");
+    assert_eq!(
+        anchor.check_jurisdiction("BR").verdict,
+        PhiCBoundaryVerdict::Pass,
+        "jurisdição autorizada 'BR' deve ser aceita pela âncora Camada 0"
+    );
+    for invalid in ["US", "", "br"] {
+        assert_eq!(
+            anchor.check_jurisdiction(invalid).verdict,
+            PhiCBoundaryVerdict::Fail,
+            "jurisdição inválida ou não autorizada '{invalid}' deve falhar fechado em check_jurisdiction"
+        );
+    }
+
+    // 2. Imposição fail-closed em MetacognitiveGate::evaluate_proposal.
+    let w0 = vec![1.0, 2.0, 3.0];
+    let step = vec![0.1, 0.0, 0.0];
+    let wb0 = WeightPayload::vector(w0.clone());
+    let mut gate = MetacognitiveGate::with_policy_strict(GatePolicy::default(), Some(&wb0), None)
+        .expect("gate strict válido");
+
+    for (idx, bad_jurisdiction) in ["US", "", "br"].into_iter().enumerate() {
+        let mut proposal = make_proposal(&format!("jurisdiction-deny-{idx}"), &w0, &step);
+        proposal.target_jurisdiction = Some(bad_jurisdiction.to_string());
+        let decision = gate.evaluate_proposal(&proposal);
+        assert!(
+            !decision.approved,
+            "proposta com target_jurisdiction='{bad_jurisdiction}' deve ser rejeitada fail-closed"
+        );
+        assert_eq!(
+            decision.status, REJECTED_JURISDICTION_VIOLATION,
+            "status esperado REJECTED_JURISDICTION_VIOLATION para '{bad_jurisdiction}'"
+        );
+    }
+
+    let mut allowed_proposal = make_proposal("jurisdiction-allow-br", &w0, &step);
+    allowed_proposal.target_jurisdiction = Some("BR".to_string());
+    let allowed_decision = gate.evaluate_proposal(&allowed_proposal);
+    assert!(
+        allowed_decision.approved,
+        "proposta com target_jurisdiction='BR' deve ser autorizada"
+    );
+    assert_eq!(allowed_decision.status, AUTHORIZED_FOR_INTEGRATION);
+
+    // 3. Imposição fail-closed em PhiCBoundaryEvaluator::evaluate_transition.
+    for bad_jurisdiction in ["US", "", "br"] {
+        let bad_transition = ConstitutionalTransitionCheck {
+            phi_c: Some(0.85),
+            declared_effect: "run_tests".into(),
+            target_scope: Some("lifelong_projector.encoder".into()),
+            target_jurisdiction: Some(bad_jurisdiction.to_string()),
+        };
+        assert_eq!(
+            gate.evaluate_transition(&bad_transition),
+            PhiCBoundaryVerdict::Fail,
+            "transição com target_jurisdiction='{bad_jurisdiction}' deve retornar Fail"
+        );
+    }
+
+    let allowed_transition = ConstitutionalTransitionCheck {
+        phi_c: Some(0.85),
+        declared_effect: "run_tests".into(),
+        target_scope: Some("lifelong_projector.encoder".into()),
+        target_jurisdiction: Some("BR".to_string()),
+    };
+    assert_eq!(
+        gate.evaluate_transition(&allowed_transition),
+        PhiCBoundaryVerdict::Pass,
+        "transição com target_jurisdiction='BR' deve retornar Pass"
+    );
+}
+
+#[test]
+fn camada0_constitution_anchor_check_jurisdiction_enforces_iso3166_fail_closed() {
+    use arkhe_metacognition::{
+        Camada0ConstitutionAnchor, JurisdictionEvaluator, JurisdictionViolation,
+        PhiCBoundaryVerdict,
+    };
+
+    // 1. Âncora canônica embutida (jurisdictions=["BR"]) aceita "BR" e rejeita demais códigos.
+    let embedded = Camada0ConstitutionAnchor::embedded()
+        .expect("CONSTITUTION-v1.json canônica deve carregar com sucesso");
+    assert!(embedded.allows_jurisdiction("BR"));
+    let br_check = embedded.check_jurisdiction("BR");
+    assert_eq!(br_check.verdict, PhiCBoundaryVerdict::Pass);
+    assert_eq!(br_check.constitution_policy_id, embedded.policy_id);
+    assert_eq!(br_check.constitution_sha256, embedded.sha256);
+    assert!(br_check.violation.is_none());
+
+    // 2. Jurisdições válidas no formato ISO-3166-1 alpha-2 fora da constituição falham fechado.
+    for outside in ["US", "EU", "DE"] {
+        assert!(!embedded.allows_jurisdiction(outside));
+        let res = embedded.check_jurisdiction(outside);
+        assert_eq!(res.verdict, PhiCBoundaryVerdict::Fail);
+        assert_eq!(res.constitution_policy_id, embedded.policy_id);
+        assert_eq!(res.constitution_sha256, embedded.sha256);
+        assert_eq!(
+            res.violation,
+            Some(
+                JurisdictionViolation::JurisdictionNotPermittedByConstitution(outside.to_string())
+            )
+        );
+    }
+
+    // 3. Entradas vazias ou só espaços falham fechado com EmptyJurisdiction.
+    for empty in ["", " ", "\t\n"] {
+        assert!(!embedded.allows_jurisdiction(empty));
+        let res = embedded.check_jurisdiction(empty);
+        assert_eq!(res.verdict, PhiCBoundaryVerdict::Fail);
+        assert_eq!(
+            res.violation,
+            Some(JurisdictionViolation::EmptyJurisdiction)
+        );
+    }
+
+    // 4. Entradas fora do formato ISO-3166-1 alpha-2 em caixa alta falham fechado com InvalidJurisdictionFormat.
+    for malformed in ["br", " BR ", "BRA", "B1", "B"] {
+        assert!(!embedded.allows_jurisdiction(malformed));
+        let res = embedded.check_jurisdiction(malformed);
+        assert_eq!(res.verdict, PhiCBoundaryVerdict::Fail);
+        assert_eq!(
+            res.violation,
+            Some(JurisdictionViolation::InvalidJurisdictionFormat(
+                malformed.to_string()
+            ))
+        );
+    }
+
+    // 5. Constituição com múltiplas jurisdições e despacho via contrato público JurisdictionEvaluator.
+    let multi_json = r#"{
+        "payload": {
+            "policy_id": "arkhe-constitution",
+            "statements": {
+                "schema": "arkhe.governance.constitution/1",
+                "effects": ["run_tests"],
+                "reserved": ["sign_constitution"],
+                "jurisdictions": ["US", "BR"]
+            }
+        },
+        "version": 1
+    }"#;
+    let multi = Camada0ConstitutionAnchor::from_json(multi_json)
+        .expect("constituição multi-jurisdição deve validar");
+    let evaluator: &dyn JurisdictionEvaluator = &multi;
+    assert!(evaluator.allows_jurisdiction("BR"));
+    assert!(evaluator.allows_jurisdiction("US"));
+    assert!(!evaluator.allows_jurisdiction("DE"));
+    assert_eq!(
+        evaluator.check_jurisdiction("US").verdict,
+        PhiCBoundaryVerdict::Pass
+    );
+    assert_eq!(
+        evaluator.check_jurisdiction("DE").violation,
+        Some(JurisdictionViolation::JurisdictionNotPermittedByConstitution("DE".to_string()))
+    );
+
+    // 6. Mesmo se uma âncora for construída manualmente com lista vazia ou entrada não canônica,
+    //    allows_jurisdiction e check_jurisdiction continuam fail-closed.
+    let mut degraded = embedded.clone();
+    degraded.jurisdictions = vec!["br".to_string()];
+    assert!(!degraded.allows_jurisdiction("br"));
+    assert_eq!(
+        degraded.check_jurisdiction("br").violation,
+        Some(JurisdictionViolation::InvalidJurisdictionFormat(
+            "br".to_string()
+        ))
+    );
+    degraded.jurisdictions.clear();
+    assert!(!degraded.allows_jurisdiction("BR"));
+    assert_eq!(
+        degraded.check_jurisdiction("BR").violation,
+        Some(JurisdictionViolation::JurisdictionNotPermittedByConstitution("BR".to_string()))
+    );
 }

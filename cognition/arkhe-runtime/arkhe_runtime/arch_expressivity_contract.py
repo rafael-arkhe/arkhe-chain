@@ -55,7 +55,7 @@ DISGUISED_HYBRID_FAMILY_TOKENS: frozenset[str] = frozenset(
 REASON_MISSING_EXPRESSIVITY_CLASS = "missing_expressivity_class"
 REASON_INVALID_EXPRESSIVITY_CLASS = "invalid_expressivity_class"
 REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS = "disguised_hybrid_expressivity_class"
-REASON_EMPTY_HYBRID_EXPLICIT_STATE = "empty_hybrid_explicit_state"
+REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS = "empty_hybrid_expressivity_class"
 REASON_EXPRESSIVITY_CLASS_MISMATCH = "expressivity_class_mismatch"
 REASON_INVALID_ARCHITECTURE_FAMILY = "invalid_architecture_family"
 REASON_FRONTIER_MOE_REQUIRES_MOE_FAMILY = "frontier_moe_requires_moe_family"
@@ -354,7 +354,7 @@ def validate_arch_expressivity_declaration(
       `has_disguised_hybrid_signals(...) == True` — ao menos um sinal explícito de
       ferramenta, memória externa, scratchpad, `external_capabilities` ou família
       híbrida em `architecture_family` (caso contrário,
-      `REASON_EMPTY_HYBRID_EXPLICIT_STATE`).
+      `REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS`).
     """
     if not isinstance(declaration, ArchExpressivityDeclaration):
         raise ArchExpressivityContractError(
@@ -393,9 +393,9 @@ def validate_arch_expressivity_declaration(
     if parsed_class is ExpressivityClass.HYBRID_EXPLICIT_STATE and not has_hybrid_signals:
         raise ArchExpressivityContractError(
             "ARCH-G1: expressivity_class='HYBRID_EXPLICIT_STATE' exige ao menos um sinal "
-            "explícito de ferramenta, memória externa, scratchpad, external_capabilities "
-            "ou família híbrida em architecture_family.",
-            reason=REASON_EMPTY_HYBRID_EXPLICIT_STATE,
+            "explícito de ferramenta externa, memória externa, scratchpad de estado explícito, "
+            "external_capabilities ou família híbrida em architecture_family.",
+            reason=REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS,
         )
     return declaration
 
@@ -417,7 +417,7 @@ def validate_expressivity_fields_for_promotion(
     - `has_disguised_hybrid_signals(...) == True` exige `HYBRID_EXPLICIT_STATE`
       (`REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS`).
     - `HYBRID_EXPLICIT_STATE` exige `has_disguised_hybrid_signals(...) == True`
-      (`REASON_EMPTY_HYBRID_EXPLICIT_STATE`).
+      (`REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS`).
     """
     reasons: list[str] = []
     parsed_class: ExpressivityClass | None = None
@@ -463,7 +463,7 @@ def validate_expressivity_fields_for_promotion(
         if has_hybrid_signals and parsed_class is not ExpressivityClass.HYBRID_EXPLICIT_STATE:
             reasons.append(REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS)
         if parsed_class is ExpressivityClass.HYBRID_EXPLICIT_STATE and not has_hybrid_signals:
-            reasons.append(REASON_EMPTY_HYBRID_EXPLICIT_STATE)
+            reasons.append(REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS)
 
     if expected_expressivity_class is not None:
         try:
@@ -487,7 +487,7 @@ __all__ = [
     "REASON_ARCH_G1_DIGEST_MISMATCH",
     "REASON_ARCH_G1_OUT_OF_CLASS_REJECTED",
     "REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS",
-    "REASON_EMPTY_HYBRID_EXPLICIT_STATE",
+    "REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS",
     "REASON_EXPRESSIVITY_CLASS_MISMATCH",
     "REASON_FRONTIER_MOE_REQUIRES_MOE_FAMILY",
     "REASON_INVALID_ARCHITECTURE_FAMILY",

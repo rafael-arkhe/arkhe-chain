@@ -2879,6 +2879,76 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
                 self.assertFalse(res["ok"])
                 self.assertIn(rgc.POL_G1_HHI_MISMATCH, res["error_codes"])
 
+    def test_pol_g1_rejects_zero_bps_ghost_participant_share(self) -> None:
+        """Falha fechado quando participant_shares_bps[dim] injeta participante fantasma com 0 bps."""
+        import copy
+
+        schema_dir = ROOT / "schemas" / "release-evidence"
+        schema_doc = json.loads(
+            (schema_dir / "political-economy-concentration.v1.schema.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        tcb_schema = json.loads(
+            (schema_dir / "trusted-base-manifest.v1.schema.json").read_text(encoding="utf-8")
+        )
+        sig_schema = json.loads(
+            (schema_dir / "signature-envelope.v1.schema.json").read_text(encoding="utf-8")
+        )
+
+        # Validação estrutural do contrato Draft 2020-12 (sempre ativa, inclusive em stdlib).
+        defs = schema_doc.get("$defs", {})
+        self.assertEqual(
+            defs.get("positive_bps_value"),
+            {"type": "integer", "minimum": 1, "maximum": 10000},
+        )
+        self.assertEqual(
+            defs.get("bps_share_list", {}).get("items"),
+            {"$ref": "#/$defs/positive_bps_value"},
+        )
+
+        validator = None
+        validation_error_cls = None
+        try:
+            import jsonschema
+            import referencing
+            import referencing.jsonschema
+
+            resources = [
+                (
+                    doc["$id"],
+                    referencing.Resource.from_contents(
+                        doc, default_specification=referencing.jsonschema.DRAFT202012
+                    ),
+                )
+                for doc in (tcb_schema, sig_schema, schema_doc)
+            ]
+            registry = referencing.Registry().with_resources(resources)
+            jsonschema.Draft202012Validator.check_schema(schema_doc)
+            validator = jsonschema.Draft202012Validator(schema_doc, registry=registry)
+            validation_error_cls = jsonschema.ValidationError
+        except ImportError:
+            pass
+
+        for dim in rgc.POL_G1_REQUIRED_DIMENSIONS:
+            with self.subTest(dimension=dim):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                seg = payload["segments"][0]
+                seg["participant_shares_bps"][dim] = [4000, 1500, 1500, 1500, 1500, 0]
+                seg["dimensions"][dim] = 0
+                seg["hhi_bps"] = 2500
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G1_BPS_OUT_OF_RANGE, res["error_codes"])
+
+                if validator is not None and validation_error_cls is not None:
+                    with self.assertRaises(validation_error_cls):
+                        validator.validate(signed)
+
     def test_pol_g1_rejects_whitespace_padded_region_and_sector(self) -> None:
         """Falha fechado quando region_code ou sector_code possui espaços, tabs ou quebras de linha nas bordas."""
         import copy
@@ -3509,6 +3579,7 @@ def _extract_rust_const_str_slice(rust_path: Path, const_name: str) -> tuple[str
 def test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na() -> None:
     """Garante paridade exata de allowlist POL-G1 entre Rust e Python, rejeitando global/na e slugs livres."""
     import copy
+    import re
 
     gov_rs = ROOT / "governance" / "arkhe-governance" / "src" / "political_economy.rs"
     obs_rs = ROOT / "probes" / "arkhe-observability" / "src" / "lib.rs"
@@ -3569,6 +3640,23 @@ def test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na() -> None:
         errors = []
         ev.validate_pol_g1_bundle(payload, errors)
         assert any(e["code"] == rgc.EVIDENCE_POL_G1_SEGMENT_INVALID for e in errors), bad_sector
+
+    # 5. Fonte única de cálculo HHI: arkhe-observability delega para arkhe_governance::political_economy::compute_hhi_bps
+    # sem duplicar o laço aritmético `sum_sq`.
+    obs_src = obs_rs.read_text(encoding="utf-8")
+    hhi_fn_match = re.search(
+        r"pub fn compute_pol_g1_hhi_bps\b.*?^\}",
+        obs_src,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert hhi_fn_match is not None, f"compute_pol_g1_hhi_bps não encontrada em {obs_rs}"
+    hhi_fn_body = hhi_fn_match.group(0)
+    assert "arkhe_governance::political_economy::compute_hhi_bps" in hhi_fn_body, (
+        "compute_pol_g1_hhi_bps deve delegar para a fonte única em arkhe-governance"
+    )
+    assert "sum_sq" not in hhi_fn_body, (
+        "compute_pol_g1_hhi_bps não deve duplicar o laço aritmético de HHI em arkhe-observability"
+    )
 
 
 def test_pol_g2_canonical_schema_enforces_four_dimensions_f0_i08_and_tcb() -> None:
