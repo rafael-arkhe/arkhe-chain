@@ -15,7 +15,6 @@ from __future__ import annotations
 import decimal
 import hashlib
 import hmac
-import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -31,6 +30,7 @@ from arkhe_runtime.arch_expressivity_contract import (
     validate_arch_expressivity_declaration,
 )
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+from arkhe_runtime.f01_jcs_core import F01JcsCanonicalizationError, strict_json_loads
 from arkhe_runtime.independent_assurance import AssuranceGateStatus
 from arkhe_runtime.model_artifact_manifest import (
     ALLOWED_AGENCY_THRESHOLDS,
@@ -531,14 +531,6 @@ def _sha256_domain(domain: bytes, payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(domain + jcs_canonical_bytes(payload)).hexdigest()
 
 
-def _reject_non_finite_json_constant(constant: str) -> Any:
-    raise ModelPassportValidationError(
-        f"JSON estrito proíbe constante não finita: {constant!r}.",
-        reason=REASON_INVALID_STRICT_JSON,
-        invariant="ARK-M10",
-    )
-
-
 def _check_closed_keys(
     data: Mapping[str, Any],
     *,
@@ -933,13 +925,12 @@ def parse_model_passport_json(raw_json: str) -> ModelPassport:
             reason=REASON_INVALID_STRICT_JSON,
         )
     try:
-        parsed = json.loads(raw_json, parse_constant=_reject_non_finite_json_constant)
-    except ModelPassportValidationError:
-        raise
-    except (ValueError, TypeError) as exc:
+        parsed = strict_json_loads(raw_json)
+    except F01JcsCanonicalizationError as exc:
         raise ModelPassportValidationError(
-            f"JSON inválido para ModelPassport: {exc}",
+            f"JSON estrito F0.1 inválido para ModelPassport: {exc}",
             reason=REASON_INVALID_STRICT_JSON,
+            invariant="ARK-M10",
         ) from exc
     if not isinstance(parsed, Mapping):
         raise ModelPassportValidationError(

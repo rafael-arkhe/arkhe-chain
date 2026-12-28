@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import math
 import struct
 from collections.abc import Mapping, Sequence
@@ -28,6 +27,7 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+from arkhe_runtime.f01_jcs_core import F01JcsCanonicalizationError, strict_json_loads
 from arkhe_runtime.independent_assurance import AssuranceGateStatus
 from arkhe_runtime.model_artifact_manifest import (
     FORBIDDEN_PLACEHOLDER_TOKENS,
@@ -741,22 +741,6 @@ class TransformationContractValidatorProtocol(Protocol):
 
 def _sha256_domain(domain: bytes, payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(domain + jcs_canonical_bytes(payload)).hexdigest()
-
-
-def _reject_non_finite_json_constant(constant: str) -> Any:
-    raise GrowthCertificateValidationError(
-        f"JSON estrito proíbe constante não finita: {constant!r}.",
-        reason=REASON_INVALID_STRICT_JSON,
-        invariant="ARK-M10",
-    )
-
-
-def _reject_non_finite_contract_json_constant(constant: str) -> Any:
-    raise TransformationContractValidationError(
-        f"JSON estrito proíbe constante não finita: {constant!r}.",
-        reason=REASON_INVALID_STRICT_JSON,
-        invariant="ARK-M10",
-    )
 
 
 def _check_closed_keys(
@@ -1873,13 +1857,12 @@ def parse_growth_certificate_json(raw_json: str) -> GrowthCertificate:
             reason=REASON_INVALID_STRICT_JSON,
         )
     try:
-        parsed = json.loads(raw_json, parse_constant=_reject_non_finite_json_constant)
-    except GrowthCertificateValidationError:
-        raise
-    except (ValueError, TypeError) as exc:
+        parsed = strict_json_loads(raw_json)
+    except F01JcsCanonicalizationError as exc:
         raise GrowthCertificateValidationError(
-            f"JSON inválido para GrowthCertificate: {exc}",
+            f"JSON estrito F0.1 inválido para GrowthCertificate: {exc}",
             reason=REASON_INVALID_STRICT_JSON,
+            invariant="ARK-M10",
         ) from exc
     if not isinstance(parsed, Mapping):
         raise GrowthCertificateValidationError(
@@ -2428,13 +2411,12 @@ def parse_transformation_contract_json(raw_json: str) -> TransformationContract:
             reason=REASON_INVALID_STRICT_JSON,
         )
     try:
-        parsed = json.loads(raw_json, parse_constant=_reject_non_finite_contract_json_constant)
-    except TransformationContractValidationError:
-        raise
-    except (ValueError, TypeError) as exc:
+        parsed = strict_json_loads(raw_json)
+    except F01JcsCanonicalizationError as exc:
         raise TransformationContractValidationError(
-            f"JSON inválido para TransformationContract: {exc}",
+            f"JSON estrito F0.1 inválido para TransformationContract: {exc}",
             reason=REASON_INVALID_STRICT_JSON,
+            invariant="ARK-M10",
         ) from exc
     if not isinstance(parsed, Mapping):
         raise TransformationContractValidationError(

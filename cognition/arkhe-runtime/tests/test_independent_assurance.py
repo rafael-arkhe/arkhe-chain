@@ -12724,4 +12724,3 @@ def test_foundry_json_parsers_enforce_f01_strict_json_for_model_passport_growth_
         assert exc_contract.value.reason == REASON_INVALID_STRICT_JSON, (
             f"TransformationContract/{label}: esperado {REASON_INVALID_STRICT_JSON}, obtido {exc_contract.value.reason}"
         )
-
