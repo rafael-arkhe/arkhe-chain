@@ -32,6 +32,7 @@ DEPENDÊNCIAS:
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import re
@@ -40,6 +41,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from types import ModuleType
 
 _VERIFICATION_ROOT = str(Path(__file__).resolve().parent.parent)
 if _VERIFICATION_ROOT not in sys.path:
@@ -58,6 +60,38 @@ try:
     import rfc8785
 except ImportError:
     rfc8785 = None
+
+
+def _load_f01_jcs_core() -> ModuleType | None:
+    """Carrega o núcleo stdlib compartilhado F0.1 B27 sem exigir dependências opcionais."""
+    try:
+        import arkhe_runtime.f01_jcs_core as core
+
+        return core
+    except ImportError:
+        core_path = (
+            Path(__file__).resolve().parents[2]
+            / "cognition"
+            / "arkhe-runtime"
+            / "arkhe_runtime"
+            / "f01_jcs_core.py"
+        )
+        if not core_path.is_file():
+            return None
+        module_name = "_arkhe_f01_jcs_core"
+        cached = sys.modules.get(module_name)
+        if cached is not None:
+            return cached
+        spec = importlib.util.spec_from_file_location(module_name, core_path)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        return module
+
+
+_F01_JCS_CORE = _load_f01_jcs_core()
 
 try:
     import requests
@@ -213,13 +247,11 @@ def canonical_bytes(obj) -> bytes:
     normalized = _normalize_nfc(obj)
     if rfc8785 is not None:
         return rfc8785.dumps(normalized)
-    return json.dumps(
-        normalized,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
+    if _F01_JCS_CORE is not None:
+        return _F01_JCS_CORE.jcs_canonical_bytes(normalized)
+    raise RuntimeError(
+        "FAIL_CLOSED: encoder RFC 8785 JCS indisponível (nem rfc8785 nem arkhe_runtime.f01_jcs_core)"
+    )
 
 
 def canonical_sha256(obj) -> str:
