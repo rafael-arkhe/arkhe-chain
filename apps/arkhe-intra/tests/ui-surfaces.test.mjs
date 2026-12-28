@@ -49,6 +49,7 @@ import {
   evaluateTemporaryCleanup,
   filterUsfLabs,
   filterXcfFindings,
+  hasActiveUsfListFilters,
   reconcileQuarantineRecord,
   resolveUsfViewId,
   simulateAtomicPublish,
@@ -5825,6 +5826,11 @@ test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos can
   assert.equal(USF_RPC_IDEM_STEPS.length, 8, 'Máquina de idempotência deve declarar 8 etapas');
 
   // Filtros e DAG acíclico + detecção de ciclo (Invariante I5)
+  assert.equal(hasActiveUsfListFilters('ALL', ''), false, 'Sem filtro de categoria nem busca deve retornar false');
+  assert.equal(hasActiveUsfListFilters('ALL', '   '), false, 'Busca apenas com espaços não deve ativar filtros');
+  assert.equal(hasActiveUsfListFilters('D', ''), true, 'Filtro de categoria diferente de ALL deve ativar filtros');
+  assert.equal(hasActiveUsfListFilters('ALL', 'USF-SYS-002'), true, 'Termo de busca preenchido deve ativar filtros');
+  assert.equal(hasActiveUsfListFilters('BLOCKER', 'XCF-001'), true, 'Categoria e busca combinadas devem ativar filtros');
   assert.equal(filterUsfLabs(USF_LABS, 'D', '').length, 5, 'Família D deve ter 5 laboratórios');
   assert.equal(detectDependencyCycles(USF_LABS).hasCycle, false, 'DAG canônico não pode conter ciclos');
   assert.equal(validateInterfaceContractI5('USF-SYS-002', USF_LABS).verdict, 'PASS');
