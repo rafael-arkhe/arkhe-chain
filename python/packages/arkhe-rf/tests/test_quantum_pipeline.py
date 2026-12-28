@@ -12,6 +12,7 @@ from arkhe_rf.quantum_pipeline import (  # noqa: E402
     QuantumKernel,
     QuantumSVMPipeline,
     VQClassifier,
+    _wrap_transform,
     compare_quantum_classical,
 )
 
@@ -103,28 +104,77 @@ def test_compare_accepts_rf_elf_shape():
     assert rep["n_qubits"] == 4
 
 
-def test_qkm_predict_invariant_batch_vs_singleton():
-    """Predição em lote e singleton devem ser idênticas com embed_scale_ congelado no fit()."""
-    X_tr, y_tr = _labeled_binary(n=24, dim=6, seed=0)
-    X_te, _ = _labeled_binary(n=8, dim=6, seed=99)
+def test_qkm_batch_vs_singleton_invariance_and_self_kernel():
+    """Garante invariância lote-vs-singleton em predict() e K(x, x) == 1.0."""
+    X_all, y_all = _labeled_binary(n=32, dim=6, seed=0)
+    X_tr, y_tr = X_all[:24], y_all[:24]
+    X_te = X_all[24:]
 
     q = QuantumSVMPipeline(n_qubits=4, reps=1, seed=0)
     q.fit(X_tr, y_tr)
-
-    assert q.embed_scale_ is not None
-    assert q.embed_scale_ > 0.0
     assert q.train_emb_ is not None
 
-    pred_batch = q.predict(X_tr)
-    pred_single = np.array([q.predict(X_tr[i : i + 1])[0] for i in range(len(X_tr))])
-    assert np.array_equal(pred_batch, pred_single)
-
-    self_kernel = q.kernel_obj.kernel_row(q._embed(X_tr[:1])[0], q.train_emb_[:1])[0]
-    assert np.isclose(self_kernel, 1.0, atol=1e-9)
+    pred_tr_batch = q.predict(X_tr)
+    pred_tr_single = np.array([q.predict(X_tr[i : i + 1])[0] for i in range(len(X_tr))])
+    assert np.array_equal(pred_tr_batch, pred_tr_single)
 
     pred_te_batch = q.predict(X_te)
     pred_te_single = np.array([q.predict(X_te[i : i + 1])[0] for i in range(len(X_te))])
     assert np.array_equal(pred_te_batch, pred_te_single)
+
+    # K(x_i, x_i) deve permanecer 1.0 mesmo quando x_i é embutido como singleton.
+    for i in range(len(X_tr)):
+        emb_single = q._embed(X_tr[i : i + 1])[0]
+        assert np.allclose(emb_single, q.train_emb_[i], atol=1e-12)
+        k_self = q.kernel_obj.kernel_row(emb_single, q.train_emb_)[i]
+        assert k_self == pytest.approx(1.0, abs=1e-9)
+
+
+def test_wrap_transform_strict_bounds_with_outliers():
+    """Garante imagem estritamente em (-π/2, π/2) mesmo sob outliers 1e6 e sem dependência de lote."""
+    outliers = np.array(
+        [
+            [0.0, 1.0, -1.0, 2.5],
+            [1e6, -1e6, 1e6, -1e6],
+            [-1e6, 0.25, -0.25, 1e6],
+        ],
+        dtype=float,
+    )
+    wrapped_batch = _wrap_transform(outliers)
+    assert np.all(np.isfinite(wrapped_batch))
+    assert np.all(wrapped_batch > -np.pi / 2.0)
+    assert np.all(wrapped_batch < np.pi / 2.0)
+
+    for i in range(len(outliers)):
+        wrapped_single = _wrap_transform(outliers[i : i + 1])[0]
+        assert np.allclose(wrapped_batch[i], wrapped_single, atol=1e-12)
+
+    X_tr, y_tr = _labeled_binary(n=24, dim=6, seed=11)
+    q = QuantumSVMPipeline(n_qubits=4, reps=1, seed=11)
+    q.fit(X_tr, y_tr)
+    X_out = np.array([[1e6, -1e6, 1e6, -1e6, 1e6, -1e6]], dtype=float)
+    emb_out = q._embed(X_out)
+    assert np.all(np.isfinite(emb_out))
+    assert np.all(emb_out > -np.pi / 2.0)
+    assert np.all(emb_out < np.pi / 2.0)
+
+
+def test_quantum_classes_preserve_global_numpy_rng_state():
+    """Garante que QuantumKernel, QuantumSVMPipeline e VQClassifier não mutam np.random global."""
+    np.random.seed(12345)
+    expected = np.random.random(5)
+
+    np.random.seed(12345)
+    QuantumKernel(n_qubits=4, reps=1, seed=99)
+    QuantumSVMPipeline(n_qubits=4, reps=1, seed=99)
+    v1 = VQClassifier(n_qubits=3, reps=1, seed=99)
+    observed = np.random.random(5)
+
+    assert np.array_equal(observed, expected)
+
+    # Determinismo local preservado via default_rng(seed).
+    v2 = VQClassifier(n_qubits=3, reps=1, seed=99)
+    assert np.array_equal(v1.theta_, v2.theta_)
 
 
 def test_quantum_classes_do_not_mutate_global_numpy_rng():

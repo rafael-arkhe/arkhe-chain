@@ -477,6 +477,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
         <strong>Arkhe-Intra</strong>
         <span>Espaço de trabalho digital · Evidência antes da autoridade</span>
         <Link href="/verificar">Verificador offline</Link>
+        {canAccessRoute('/usf', user.data.role) ? (
+          <Link href="/usf">USF P7 Studio</Link>
+        ) : null}
         <span>v0.1.0 · Local</span>
       </footer>
     </>

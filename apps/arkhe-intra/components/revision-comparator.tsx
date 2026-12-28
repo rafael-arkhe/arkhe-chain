@@ -1,14 +1,29 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Columns2, FileDiff, Rows3, ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-react';
+import {
+  ArrowLeftRight,
+  Columns2,
+  FileDiff,
+  Rows3,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldQuestion,
+} from 'lucide-react';
 import type {
   Document,
   RevisionComparatorEntry,
   SnapshotVerificationStatus,
 } from '@/lib/types';
-import { canonicalDocumentBytes, computeRevisionDiff } from '@/lib/revision-diff.mjs';
-import { Badge, Notice } from './ui';
+import {
+  canonicalDocumentBytes,
+  collectUniqueRevisions,
+  computeRevisionDiff,
+  formatUnifiedDiffText,
+  resolveRevisionPair,
+  swapRevisionSelection,
+} from '@/lib/revision-diff.mjs';
+import { Badge, CopyButton, Notice } from './ui';
 
 type DiffLayout = 'unified' | 'split';
 
@@ -103,9 +118,16 @@ function VerificationPill({
         <Icon size={14} aria-hidden="true" />
         {statusText}
       </Badge>
-      <span className="mono comparator-digest-short" title={entry.digest}>
-        {entry.digest.slice(0, 12)}…
-      </span>
+      <CopyButton
+        value={entry.digest}
+        label={`${entry.digest.slice(0, 12)}…`}
+        copiedLabel="Digest copiado"
+        className="comparator-digest-copy mono"
+        title={`Copiar digest BLAKE3 completo da revisão v${entry.revision}: ${entry.digest}`}
+        ariaLabel={`Copiar digest BLAKE3 da revisão v${entry.revision} (${label})`}
+        copiedAnnouncement={`Digest BLAKE3 da revisão v${entry.revision} copiado para a área de transferência.`}
+        failedAnnouncement={`Não foi possível copiar o digest BLAKE3 da revisão v${entry.revision}.`}
+      />
     </div>
   );
 }
@@ -122,18 +144,24 @@ export function RevisionComparator({ document }: { document: Document }) {
   const [verificationMap, setVerificationMap] = useState<Record<number, SnapshotVerificationStatus>>({});
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
-  const effectiveBaseRev = entries.some(e => e.revision === baseRevision) ? baseRevision : defaultBase;
-  const effectiveTargetRev = entries.some(e => e.revision === targetRevision) ? targetRevision : defaultTarget;
+  const entryByRevision = useMemo(
+    () => new Map<number, RevisionComparatorEntry>(entries.map(entry => [entry.revision, entry])),
+    [entries],
+  );
 
-  const baseEntry = entries.find(e => e.revision === effectiveBaseRev) ?? entries[0];
-  const targetEntry = entries.find(e => e.revision === effectiveTargetRev) ?? entries[entries.length - 1];
+  const {
+    effectiveBaseRev,
+    effectiveTargetRev,
+    baseEntry: resolvedBaseEntry,
+    targetEntry: resolvedTargetEntry,
+  } = resolveRevisionPair(entryByRevision, baseRevision, targetRevision, defaultBase, defaultTarget);
+
+  const baseEntry = resolvedBaseEntry ?? entries[0];
+  const targetEntry = resolvedTargetEntry ?? entries[entries.length - 1];
 
   useEffect(() => {
     let cancelled = false;
-    const toVerify = [baseEntry, targetEntry].filter(
-      (entry, idx, list): entry is RevisionComparatorEntry =>
-        Boolean(entry) && list.findIndex(item => item?.revision === entry.revision) === idx,
-    );
+    const toVerify = collectUniqueRevisions([baseEntry, targetEntry]);
 
     const initial: Record<number, SnapshotVerificationStatus> = {};
     for (const entry of toVerify) {
@@ -179,7 +207,23 @@ export function RevisionComparator({ document }: { document: Document }) {
     });
   }, [baseEntry, targetEntry, changedOnly]);
 
+  const unifiedDiffText = useMemo(
+    () =>
+      formatUnifiedDiffText(diff, {
+        baseRev: baseEntry?.revision,
+        targetRev: targetEntry?.revision,
+        documentTitle: document.title,
+      }),
+    [diff, baseEntry?.revision, targetEntry?.revision, document.title],
+  );
+
   if (entries.length < 2 || !baseEntry || !targetEntry) return null;
+
+  function handleSwapRevisions() {
+    const next = swapRevisionSelection(effectiveBaseRev, effectiveTargetRev);
+    setBaseRevision(next.baseRevision);
+    setTargetRevision(next.targetRevision);
+  }
 
   function handleLayoutKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, index: number) {
     const tabs: DiffLayout[] = ['unified', 'split'];
@@ -232,6 +276,17 @@ export function RevisionComparator({ document }: { document: Document }) {
               ))}
             </select>
           </label>
+
+          <button
+            type="button"
+            className="button secondary comparator-swap-btn"
+            onClick={handleSwapRevisions}
+            disabled={effectiveBaseRev === effectiveTargetRev}
+            title={`Inverter revisões (v${effectiveTargetRev} como base e v${effectiveBaseRev} como alvo)`}
+          >
+            <ArrowLeftRight size={15} aria-hidden="true" />
+            Inverter revisões
+          </button>
 
           <label className="comparator-select-field" htmlFor="comparator-target-select">
             <span>Revisão alvo</span>
@@ -292,6 +347,22 @@ export function RevisionComparator({ document }: { document: Document }) {
             />
             Somente alterações
           </label>
+
+          <CopyButton
+            value={unifiedDiffText}
+            label="Copiar diff"
+            copiedLabel="Diff copiado"
+            className="button secondary comparator-copy-diff-btn"
+            disabled={!unifiedDiffText}
+            title={
+              unifiedDiffText
+                ? `Copiar diff unificado entre v${baseEntry.revision} e v${targetEntry.revision}`
+                : 'Nenhuma alteração de corpo disponível para copiar'
+            }
+            ariaLabel={`Copiar diff unificado entre v${baseEntry.revision} e v${targetEntry.revision}`}
+            copiedAnnouncement={`Diff unificado entre v${baseEntry.revision} e v${targetEntry.revision} copiado para a área de transferência.`}
+            failedAnnouncement="Não foi possível copiar o diff unificado."
+          />
         </div>
       </div>
 
