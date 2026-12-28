@@ -1082,15 +1082,99 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Lê um arquivo local e calcula seu digest SHA-256 hexadecimal minúsculo.
+fn open_artifact_readonly_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(all(feature = "posix-ipc", not(target_arch = "wasm32")))]
+    {
+        arkhe_perception_posix::open_readonly_nofollow_cloexec(path)
+    }
+    #[cfg(not(all(feature = "posix-ipc", not(target_arch = "wasm32"))))]
+    {
+        let sym_meta = std::fs::symlink_metadata(path)?;
+        if sym_meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "symlink rejeitado em modo fail-closed",
+            ));
+        }
+        std::fs::File::open(path)
+    }
+}
+
+/// Lê um arquivo regular local em streaming de 64 KiB (`O(B)` tempo, `O(1)` espaço)
+/// com `O_NOFOLLOW | O_CLOEXEC`, validação `is_file()` no descritor aberto e teto
+/// `MAX_TENSORRT_ENGINE_BYTES`, retornando seu digest SHA-256 hexadecimal minúsculo.
 pub fn compute_file_sha256_hex(path: &Path) -> Result<String, VisionBackendError> {
-    let bytes = std::fs::read(path).map_err(|err| {
+    compute_file_sha256_hex_with_limit(path, MAX_TENSORRT_ENGINE_BYTES)
+}
+
+fn compute_file_sha256_hex_with_limit(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<String, VisionBackendError> {
+    use std::io::Read as _;
+
+    let mut file = open_artifact_readonly_nofollow(path).map_err(|err| {
         VisionBackendError::HardwareUnavailable(format!(
-            "FAIL_CLOSED: falha ao ler artefato TensorRT '{}': {err} ({RING6_CANONICAL_ESCALATION_PATH})",
+            "FAIL_CLOSED: falha ao abrir artefato TensorRT '{}': {err} ({RING6_CANONICAL_ESCALATION_PATH})",
             path.display()
         ))
     })?;
-    Ok(sha256_hex(&bytes))
+
+    let metadata = file.metadata().map_err(|err| {
+        VisionBackendError::HardwareUnavailable(format!(
+            "FAIL_CLOSED: falha ao inspecionar metadados do artefato TensorRT '{}': {err} ({RING6_CANONICAL_ESCALATION_PATH})",
+            path.display()
+        ))
+    })?;
+
+    if !metadata.is_file() {
+        return Err(VisionBackendError::HardwareUnavailable(format!(
+            "FAIL_CLOSED: artefato TensorRT '{}' não é arquivo regular ({RING6_CANONICAL_ESCALATION_PATH})",
+            path.display()
+        )));
+    }
+
+    if metadata.len() > max_bytes {
+        return Err(VisionBackendError::HardwareUnavailable(format!(
+            "FAIL_CLOSED: artefato TensorRT '{}' excede o limite máximo de {max_bytes} bytes (tamanho: {} bytes) ({RING6_CANONICAL_ESCALATION_PATH})",
+            path.display(),
+            metadata.len()
+        )));
+    }
+
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; SHA256_STREAM_CHUNK_BYTES];
+    let mut total_read: u64 = 0;
+
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(VisionBackendError::HardwareUnavailable(format!(
+                    "FAIL_CLOSED: falha ao ler artefato TensorRT '{}': {err} ({RING6_CANONICAL_ESCALATION_PATH})",
+                    path.display()
+                )));
+            }
+        };
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > max_bytes {
+            return Err(VisionBackendError::HardwareUnavailable(format!(
+                "FAIL_CLOSED: artefato TensorRT '{}' excedeu o limite máximo de {max_bytes} bytes durante streaming ({RING6_CANONICAL_ESCALATION_PATH})",
+                path.display()
+            )));
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
 }
 
 /// Configuração do backend TensorRT YOLOv8 + GPU stereo para Jetson Orin HIL.
