@@ -27,7 +27,11 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes
-from arkhe_runtime.f01_jcs_core import F01JcsCanonicalizationError, strict_json_loads
+from arkhe_runtime.f01_jcs_core import (
+    F01JcsCanonicalizationError,
+    is_strict_sha256_hex,
+    strict_json_loads,
+)
 from arkhe_runtime.independent_assurance import AssuranceGateStatus
 from arkhe_runtime.model_artifact_manifest import (
     FORBIDDEN_PLACEHOLDER_TOKENS,
@@ -824,13 +828,11 @@ def _require_sha256_hex(
             f"Campo '{field_name}' deve cumprir ^[0-9a-f]{{64}}$ não nulo; recebido {value!r}.",
             reason=f"invalid_{field_name}",
         )
-    try:
-        bytes.fromhex(cleaned)
-    except ValueError as exc:
+    if not is_strict_sha256_hex(cleaned, allow_zero=False, lowercase_only=True):
         raise error_cls(
             f"Campo '{field_name}' contém caracteres hexadecimais inválidos.",
             reason=f"invalid_{field_name}",
-        ) from exc
+        )
     return cleaned
 
 

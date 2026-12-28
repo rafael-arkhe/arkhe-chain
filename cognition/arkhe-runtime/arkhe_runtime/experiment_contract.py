@@ -109,6 +109,7 @@ from arkhe_runtime.f01_jcs_core import (
 )
 from arkhe_runtime.f01_jcs_core import (
     F01JcsCanonicalizationError,
+    is_strict_hex,
 )
 from arkhe_runtime.f01_jcs_core import (
     jcs_canonical_bytes as _core_jcs_canonical_bytes,
@@ -523,14 +524,12 @@ def _require_hex(value: Any, length: int, field_name: str) -> str:
             reason=f"invalid_{field_name}",
             invariant="F0-I03",
         )
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
+    if not is_strict_hex(value, length=length, lowercase_only=True):
         raise ExperimentContractError(
             f"Campo '{field_name}' contém bytes hexadecimais inválidos.",
             reason=f"invalid_{field_name}",
             invariant="F0-I03",
-        ) from exc
+        )
     return value
 
 

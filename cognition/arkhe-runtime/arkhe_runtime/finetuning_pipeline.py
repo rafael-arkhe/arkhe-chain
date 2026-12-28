@@ -74,6 +74,7 @@ from arkhe_runtime.experiment_contract import (
     validate_finetuning_dataset_contamination,
     validate_gpai_training_data_provenance,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 from arkhe_runtime.independent_assurance import (
     ALLOWED_NEURAL_PROMOTION_ALGORITHM_IDS,
     ALLOWED_PROMOTION_DERIVED_EPISTEMIC_STATES,
@@ -183,13 +184,11 @@ def _require_non_zero_hex(
             f"Campo '{field_name}' deve ter {expected} dígitos hexadecimais; recebido {len(cleaned)}.",
             reason=f"invalid_{field_name}",
         )
-    try:
-        bytes.fromhex(cleaned)
-    except ValueError as exc:
+    if not is_strict_hex(cleaned, allowed_lengths=allowed_lengths, lowercase_only=True):
         raise FineTuningPipelineError(
             f"Campo '{field_name}' contém hexadecimal inválido.",
             reason=f"invalid_{field_name}",
-        ) from exc
+        )
     if cleaned == "0" * len(cleaned):
         raise FineTuningPipelineError(
             f"Campo '{field_name}' não pode ser o digest nulo (all-zeros).",
