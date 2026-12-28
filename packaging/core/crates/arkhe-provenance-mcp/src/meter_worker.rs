@@ -936,6 +936,7 @@ impl HttpWebhookAlertNotifier {
             self.resolve_and_validate_target(target_url).await?;
 
         let client = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(self.timeout)
             .resolve_to_addrs(&host_str, &validated_addrs)
