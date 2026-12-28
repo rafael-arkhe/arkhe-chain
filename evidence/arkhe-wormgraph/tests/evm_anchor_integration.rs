@@ -359,3 +359,115 @@ async fn live_anvil_json_rpc_anchor_and_verify_roundtrip() {
         .expect_err("tampered root must be rejected against live Anvil contract");
     assert!(err.0.contains("mmr_root mismatch"));
 }
+
+#[test]
+fn anchor_schemas_reject_unknown_fields() {
+    use arkhe_wormgraph::anchor::EvmAnchorConfig;
+    use arkhe_wormgraph::cosmwasm_anchor::{
+        AxelarTrustBounds, CosmWasmAnchorConfig, CosmWasmAnchorState, CosmWasmAnchoredReceipt,
+        ExpectedJunoReceipt,
+    };
+
+    fn assert_rejects_unknown<T>(label: &str, sample: &T)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let valid_val = serde_json::to_value(sample)
+            .unwrap_or_else(|e| panic!("{label}: falha ao serializar fixture válida: {e}"));
+        let roundtrip: T = serde_json::from_value(valid_val.clone())
+            .unwrap_or_else(|e| panic!("{label}: fixture válida deve desserializar: {e}"));
+        assert_eq!(
+            &roundtrip, sample,
+            "{label}: roundtrip deve preservar valor"
+        );
+
+        let mut tampered = valid_val;
+        tampered
+            .as_object_mut()
+            .unwrap_or_else(|| panic!("{label}: payload esperado como objeto JSON"))
+            .insert("unexpected_field".to_string(), serde_json::json!(true));
+        let err = serde_json::from_value::<T>(tampered).expect_err(&format!(
+            "{label}: campo desconhecido deve ser rejeitado (fail-closed)"
+        ));
+        assert!(
+            err.to_string().contains("unknown field"),
+            "{label}: erro esperado contendo 'unknown field', obtido: {err}"
+        );
+    }
+
+    let binding = sample_binding(2);
+
+    // 3 structs de ancoragem EVM (`evm_anchor.rs`).
+    let evm_cfg = EvmAnchorConfig::new(
+        "https://rpc.arkhe.test/",
+        "0x1111111111111111111111111111111111111111",
+    )
+    .expect("EvmAnchorConfig válido");
+    assert_rejects_unknown("EvmAnchorConfig", &evm_cfg);
+
+    let onchain_record = OnChainCheckpointRecord {
+        leaf_count: binding.leaf_count,
+        mmr_size: binding.mmr_size,
+        mmr_root: binding.root,
+        profile_digest: binding.profile_digest,
+        covered_up_to: binding.covered_up_to,
+        action_gate_receipt_hash: leaf(0xDD),
+        anchored_at: 1_765_000_000,
+        submitter: [0x22; 20],
+    };
+    assert_rejects_unknown("OnChainCheckpointRecord", &onchain_record);
+
+    let submission = EvmAnchorSubmission {
+        tx_hash: format!("0x{:064x}", 9u64),
+        block_number: Some(123),
+        newly_anchored: true,
+    };
+    assert_rejects_unknown("EvmAnchorSubmission", &submission);
+
+    // 5 structs de ancoragem CosmWasm (`cosmwasm_anchor.rs`).
+    let trust = AxelarTrustBounds::canonical("axelar-dojo-1");
+    assert_rejects_unknown("AxelarTrustBounds", &trust);
+
+    let cw_cfg = CosmWasmAnchorConfig::new(
+        "https://lcd.uni.junonetwork.io",
+        "uni-7",
+        "juno1contract0000000000000000000000000000000",
+        "axelar-testnet-lisbon-3",
+    )
+    .expect("CosmWasmAnchorConfig válido");
+    assert_rejects_unknown("CosmWasmAnchorConfig", &cw_cfg);
+
+    let cw_receipt = CosmWasmAnchoredReceipt {
+        source_chain: "arbitrum".to_string(),
+        receipt_hash: format!("0x{:064x}", 1u64),
+        parent_hash: format!("0x{:064x}", 0u64),
+        sequence: 1,
+        mmr_root: format!("0x{:064x}", 1u64),
+        emitter_address: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+            .to_string(),
+        timestamp: 1_765_000_000,
+        anchored_at: 1_765_000_005,
+        signature: "AAAA".to_string(),
+        model_id: None,
+        chat_seed: None,
+        axelar_source_address: Some("1234567890abcdef1234567890abcdef12345678".to_string()),
+    };
+    assert_rejects_unknown("CosmWasmAnchoredReceipt", &cw_receipt);
+
+    let cw_state = CosmWasmAnchorState {
+        sequence: 1,
+        latest_receipt_hash: format!("0x{:064x}", 1u64),
+        mmr_root: format!("0x{:064x}", 1u64),
+        max_peak_height: 0,
+    };
+    assert_rejects_unknown("CosmWasmAnchorState", &cw_state);
+
+    let expected_juno = ExpectedJunoReceipt {
+        source_chain: "arbitrum".to_string(),
+        receipt_hash: format!("0x{:064x}", 1u64),
+        expected_parent_hash: Some(format!("0x{:064x}", 0u64)),
+        expected_sequence: Some(1),
+        expected_mmr_root: Some(format!("0x{:064x}", 1u64)),
+    };
+    assert_rejects_unknown("ExpectedJunoReceipt", &expected_juno);
+}
