@@ -14,6 +14,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
+import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
 import { api, resolveGovernanceAccessState } from '@/lib/client';
 import type { User } from '@/lib/types';
 import {
@@ -31,6 +32,7 @@ import {
   hasActiveUsfListFilters,
   isUsfAcMatrixTelemetryVerified,
   reconcileQuarantineRecord,
+  resolveNextUsfTabIndex,
   resolveUsfViewId,
   SCHEMA_USF_AC_MATRIX_TELEMETRY_V1,
   simulateAtomicPublish,
@@ -53,6 +55,7 @@ import {
   USF_INITIAL_QUARANTINE,
   USF_INITIAL_SYSCALL_TRACE,
   USF_INITIAL_WORM_RECORDS,
+  USF_LAB_BY_ID,
   USF_LABS,
   USF_LOGICAL_HIERARCHY,
   USF_NEG_VECTORS,
@@ -71,7 +74,9 @@ import {
   USF_RPC_TRANSFER_CONTRACT,
   USF_TRUST_CRITERIA,
   USF_TRUST_DOMAINS,
+  USF_VIEW_BY_ID,
   USF_VIEWS,
+  USF_XCF_BY_ID,
   USF_XCF_FINDINGS,
   validateInterfaceContractI5,
   type UsfArtifactRecord,
@@ -184,11 +189,19 @@ function UsfUnifiedStudioContent() {
 
   const [activeView, setActiveView] = useState<UsfViewId>(requestedView);
   const [liveMessage, setLiveMessage] = useState('');
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [telemetryViewMode, setTelemetryViewMode] = useState<'ac' | 'labs'>('ac');
 
   useEffect(() => {
     setActiveView(requestedView);
   }, [requestedView]);
+
+  function selectView(viewId: UsfViewId) {
+    setActiveView(viewId);
+    router.replace(buildUsfViewHref(viewId), { scroll: false });
+    const title = USF_VIEW_BY_ID.get(viewId)?.title ?? viewId;
+    setLiveMessage(`Visão alterada para ${title}.`);
+  }
 
   // Visão 1: Workspace (25 Labs)
   const [labFamily, setLabFamily] = useState<UsfFamilyCode | 'ALL'>('ALL');
@@ -327,15 +340,9 @@ function UsfUnifiedStudioContent() {
     () => filterUsfLabs(USF_LABS, labFamily, labSearch),
     [labFamily, labSearch],
   );
-  const selectedLab = useMemo(
-    () => USF_LABS.find(l => l.id === selectedLabId) ?? USF_LABS[0],
-    [selectedLabId],
-  );
+  const selectedLab = USF_LAB_BY_ID.get(selectedLabId) ?? USF_LABS[0];
   const cycleStatus = useMemo(() => detectDependencyCycles(USF_LABS), []);
-  const graphSelectedLab = useMemo(
-    () => USF_LABS.find(l => l.id === graphSelectedId) ?? USF_LABS[5],
-    [graphSelectedId],
-  );
+  const graphSelectedLab = USF_LAB_BY_ID.get(graphSelectedId) ?? USF_LABS[5];
   const filteredFhs = useMemo(
     () => USF_FHS_MATRIX.filter(item => fhsFilter === 'ALL' || item.category === fhsFilter),
     [fhsFilter],
@@ -368,18 +375,12 @@ function UsfUnifiedStudioContent() {
     () => filterXcfFindings(USF_XCF_FINDINGS, xcfSeverity, xcfSearch),
     [xcfSeverity, xcfSearch],
   );
-  const activeXcf = useMemo(
-    () => USF_XCF_FINDINGS.find(f => f.id === xcfSelectedId) ?? null,
-    [xcfSelectedId],
-  );
+  const activeXcf = (xcfSelectedId ? USF_XCF_BY_ID.get(xcfSelectedId) : undefined) ?? null;
   const xcfSummaryJson = useMemo(
     () => buildXcfReviewSummaryJson(USF_XCF_FINDINGS, xcfReviewedIds),
     [xcfReviewedIds],
   );
-  const currentViewMeta = useMemo(
-    () => USF_VIEWS.find(v => v.id === activeView) ?? USF_VIEWS[0],
-    [activeView],
-  );
+  const currentViewMeta = USF_VIEW_BY_ID.get(activeView) ?? USF_VIEWS[0];
   const auditBundleJson = useMemo(
     () =>
       JSON.stringify(
@@ -442,13 +443,17 @@ function UsfUnifiedStudioContent() {
   }
 
   function handleExportXcfJson() {
-    const blob = new Blob([xcfSummaryJson], { type: 'application/json;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'usf-xcf-review-summary.json';
-    link.click();
-    URL.revokeObjectURL(url);
+    const downloaded = triggerBlobDownload(
+      xcfSummaryJson,
+      'application/json;charset=utf-8',
+      'usf-xcf-review-summary.json',
+    );
+    if (!downloaded) {
+      setLiveMessage(
+        'Não foi possível exportar o resumo JSON da revisão XCF-001..009 neste ambiente.',
+      );
+      return;
+    }
     setLiveMessage('Resumo JSON da revisão XCF-001..009 exportado.');
   }
 
@@ -734,19 +739,26 @@ function UsfUnifiedStudioContent() {
             role="tablist"
             aria-label="Navegação entre as 9 visões do USF P7 Unified Studio"
           >
-            {USF_VIEWS.map(view => (
+            {USF_VIEWS.map((view, idx) => (
               <button
                 key={view.id}
+                ref={el => {
+                  tabRefs.current[idx] = el;
+                }}
                 type="button"
                 role="tab"
                 id={`usf-tab-${view.id}`}
+                tabIndex={activeView === view.id ? 0 : -1}
                 aria-selected={activeView === view.id}
                 aria-controls={`usf-panel-${view.id}`}
                 className="usf-tab"
-                onClick={() => {
-                  setActiveView(view.id);
-                  router.replace(buildUsfViewHref(view.id), { scroll: false });
-                  setLiveMessage(`Visão alterada para ${view.title}.`);
+                onClick={() => selectView(view.id)}
+                onKeyDown={event => {
+                  const nextIdx = resolveNextUsfTabIndex(idx, event.key, USF_VIEWS.length);
+                  if (nextIdx === null) return;
+                  event.preventDefault();
+                  selectView(USF_VIEWS[nextIdx].id);
+                  tabRefs.current[nextIdx]?.focus();
                 }}
               >
                 {view.shortLabel}
@@ -3471,7 +3483,7 @@ function UsfUnifiedStudioContent() {
               if (!open) setEvidenceTarget(null);
             }}
             eyebrow="CONTRATO DE EVIDÊNCIA"
-            title={`Contrato de Evidência — ${evidenceTarget?.id ?? ''}`}
+            title={`Contrato de Evidência: ${evidenceTarget?.id ?? ''}`}
             description={evidenceTarget?.description}
           >
             {evidenceTarget ? (

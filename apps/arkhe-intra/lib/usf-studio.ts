@@ -2,7 +2,7 @@
  * Contratos normativos, catálogos canônicos e funções puras do
  * USF P7 · Unified Studio (`/usf`) em `apps/arkhe-intra`.
  *
- * Princípio normativo: Sem autoridade de segurança — toda decisão
+ * Princípio normativo: Sem autoridade de segurança; toda decisão
  * de política e congelamento é atribuída exclusivamente a `USF-FND-003`.
  */
 
@@ -1781,9 +1781,9 @@ export function buildConformanceReport(
       profileId === 'USF-C5-INDEPENDENT'
         ? [
             'Reprodução independente pendente de auditor externo (7 dimensões · XCF-006)',
-            'UI sem autoridade de segurança — Freeze Gate permanece NOT_AUTHORIZED',
+            'UI sem autoridade de segurança: Freeze Gate permanece NOT_AUTHORIZED',
           ]
-        : ['Execução simulada na UI sem autoridade própria — mediação obrigatória em USF-FND-003'],
+        : ['Execução simulada na UI sem autoridade própria: mediação obrigatória em USF-FND-003'],
     executor_principal: 'usf://execution/EXECUTOR/USF-EXEC-001',
     verifier_principal:
       profileId === 'USF-C5-INDEPENDENT'
@@ -2335,7 +2335,18 @@ export type UsfAuditArtifactBundle = {
   readonly repository_snapshot: UsfP7RepositorySnapshot | null;
 };
 
-const VALID_USF_VIEW_IDS: ReadonlySet<UsfViewId> = new Set(USF_VIEWS.map(view => view.id));
+/**
+ * Índices imutáveis O(1) amortizado pré-construídos na carga do módulo (tempo/espaço O(k)).
+ */
+export const USF_VIEW_BY_ID: ReadonlyMap<UsfViewId, UsfViewMeta> = new Map(
+  USF_VIEWS.map(view => [view.id, view]),
+);
+export const USF_LAB_BY_ID: ReadonlyMap<string, UsfLab> = new Map(
+  USF_LABS.map(lab => [lab.id, lab]),
+);
+export const USF_XCF_BY_ID: ReadonlyMap<string, UsfXcfFinding> = new Map(
+  USF_XCF_FINDINGS.map(finding => [finding.id, finding]),
+);
 
 /**
  * Resolve o parâmetro `?view=` de `/usf` de forma fechada (fallback para `'workspace'`).
@@ -2343,7 +2354,7 @@ const VALID_USF_VIEW_IDS: ReadonlySet<UsfViewId> = new Set(USF_VIEWS.map(view =>
 export function resolveUsfViewId(raw?: string | null): UsfViewId {
   if (!raw) return 'workspace';
   const normalized = raw.trim().toLowerCase() as UsfViewId;
-  return VALID_USF_VIEW_IDS.has(normalized) ? normalized : 'workspace';
+  return USF_VIEW_BY_ID.has(normalized) ? normalized : 'workspace';
 }
 
 /**
@@ -2351,6 +2362,24 @@ export function resolveUsfViewId(raw?: string | null): UsfViewId {
  */
 export function buildUsfViewHref(view: UsfViewId): string {
   return view === 'workspace' ? '/usf' : `/usf?view=${encodeURIComponent(view)}`;
+}
+
+/**
+ * Resolve o próximo índice de aba WAI-ARIA (roving tabindex) em tempo O(1) e espaço O(1).
+ * Fail-closed: retorna `null` para tecla não mapeada, `total <= 0` ou índice inválido.
+ */
+export function resolveNextUsfTabIndex(
+  currentIndex: number,
+  key: string,
+  total: number,
+): number | null {
+  if (!Number.isInteger(total) || total <= 0) return null;
+  if (!Number.isInteger(currentIndex) || currentIndex < 0 || currentIndex >= total) return null;
+  if (key === 'ArrowRight') return (currentIndex + 1) % total;
+  if (key === 'ArrowLeft') return (currentIndex - 1 + total) % total;
+  if (key === 'Home') return 0;
+  if (key === 'End') return total - 1;
+  return null;
 }
 
 /**

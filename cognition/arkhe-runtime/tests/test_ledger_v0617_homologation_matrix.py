@@ -1263,6 +1263,7 @@ def _make_benchmark_report(
     *,
     quadratic_regression_detected: bool = False,
     failing_case_id: str | None = None,
+    commit_sha: str = _COMMIT_SHA,
 ) -> BenchmarkK1K24Report:
     cases = tuple(
         BenchmarkCaseMetric(
@@ -1283,7 +1284,7 @@ def _make_benchmark_report(
     return BenchmarkK1K24Report.build(
         cases=cases,
         quadratic_regression_detected=quadratic_regression_detected,
-        commit_sha=_COMMIT_SHA,
+        commit_sha=commit_sha,
         verifier_id="verificador-bench-k1-k24",
     )
 
@@ -1778,6 +1779,147 @@ def test_homologation_cli_main_rejects_cross_commit_benchmark_and_probe_artifact
     )
     assert rc == 0
     assert (out_ok / "homologation_matrix_report.json").is_file()
+
+
+def test_evaluate_homologation_matrix_blocks_cross_commit_evidence_and_benchmark() -> None:
+    """Guardrail #1: evidências e BenchmarkK1K24Report de outro commit falham fechado em G0–G11."""
+    foreign_commit_sha = "1" * 40
+    evidence: list[EvidenceRecord] = []
+    for gid in PREREQUISITE_GATE_IDS:
+        desc = GATE_CATALOG[gid]
+        if gid is GateId.G0:
+            evidence.append(
+                EvidenceRecord(
+                    evidence_id="ev-g0-cross-commit",
+                    gate_id=GateId.G0,
+                    claimed_state=ChecklistItemState.TESTED_PASS,
+                    artifact_sha256=_sha("g0-cross-commit"),
+                    artifact_path="artifacts/g0_cross_commit.json",
+                    commit_sha=foreign_commit_sha,
+                    verifier_id="verificador-independente-ci",
+                    command="pytest -v -k g0",
+                    summary="Evidência de outro commit em G0.",
+                    checklist_id=desc.checklist_id,
+                    manifest_ids=desc.manifest_ids,
+                )
+            )
+        elif gid is GateId.G1:
+            evidence.append(
+                EvidenceRecord(
+                    evidence_id="ev-g1-fail-cross-commit",
+                    gate_id=GateId.G1,
+                    claimed_state=ChecklistItemState.TESTED_FAIL,
+                    artifact_sha256=_sha("g1-fail-cross-commit"),
+                    artifact_path="artifacts/g1_fail_cross_commit.json",
+                    commit_sha=foreign_commit_sha,
+                    verifier_id="verificador-independente-ci",
+                    command="pytest -v -k g1",
+                    summary="Falha real de outro commit em G1.",
+                    checklist_id=desc.checklist_id,
+                    manifest_ids=desc.manifest_ids,
+                )
+            )
+        else:
+            evidence.append(_valid_evidence(gid))
+
+    cross_commit_bench = _make_benchmark_report(
+        quadratic_regression_detected=False,
+        commit_sha=foreign_commit_sha,
+    )
+
+    report = evaluate_homologation_matrix(
+        evidence,
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        trust_store=_DEFAULT_TRUST_STORE,
+        expected_commit_sha=_COMMIT_SHA,
+        benchmark_report=cross_commit_bench,
+    )
+
+    assert report.gates[GateId.G0].state is ChecklistItemState.BLOCKED
+    assert (
+        "EVIDENCE_COMMIT_SHA_MISMATCH:ev-g0-cross-commit"
+        in report.gates[GateId.G0].blocking_reasons
+    )
+    assert report.gates[GateId.G1].state is ChecklistItemState.TESTED_FAIL
+    assert (
+        "EVIDENCE_COMMIT_SHA_MISMATCH:ev-g1-fail-cross-commit"
+        in report.gates[GateId.G1].blocking_reasons
+    )
+    assert report.gates[GateId.G2].state is ChecklistItemState.TESTED_PASS
+    assert report.gates[GateId.G11].state is ChecklistItemState.BLOCKED
+    assert "G11_BENCHMARK_COMMIT_SHA_MISMATCH" in report.gates[GateId.G11].blocking_reasons
+    assert report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert report.g12_homologated is False
+    assert report.frozen_allowed is False
+    assert report.agi_status == AGI_STATUS_NOT_DEMONSTRATED
+
+    # Preserva TESTED_FAIL em G11 quando benchmark estrangeiro também falha
+    failing_cross_bench = _make_benchmark_report(
+        quadratic_regression_detected=False,
+        failing_case_id="K1",
+        commit_sha=foreign_commit_sha,
+    )
+    fail_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        trust_store=_DEFAULT_TRUST_STORE,
+        expected_commit_sha=_COMMIT_SHA,
+        benchmark_report=failing_cross_bench,
+    )
+    assert fail_report.gates[GateId.G11].state is ChecklistItemState.TESTED_FAIL
+    assert "G11_BENCHMARK_K1_K24_FAILED" in fail_report.gates[GateId.G11].blocking_reasons
+    assert "G11_BENCHMARK_COMMIT_SHA_MISMATCH" in fail_report.gates[GateId.G11].blocking_reasons
+
+
+def test_homologation_cli_blocks_cross_commit_benchmark_artifact(tmp_path: Path) -> None:
+    """Guardrail #1: homologation.main() falha fechado na fronteira CLI ao receber benchmark de outro commit."""
+    foreign_commit_sha = "1" * 40
+    art_dir = tmp_path / "artifacts_cross_commit"
+    art_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = tmp_path / "homologation_out_cross_commit"
+
+    bench_report = run_benchmarks_k1_k24(
+        str(tmp_path / "work_bench_foreign"),
+        commit_sha=foreign_commit_sha,
+        verifier_id="cli-cross-commit-bench",
+    )
+    write_atomic_replace(
+        str(art_dir / "benchmarks_k1_k24_report.json"),
+        canonical_bytes(bench_report.to_dict()),
+    )
+
+    adv_results = [
+        AdversarialExecutionResult(
+            test_id=tid,
+            state=AdversarialTestState.TESTED_PASS,
+            executed_real=True,
+            used_mocks=False,
+            evidence_sha256=_sha(f"cli-cross-adv-{tid}"),
+        )
+        for tid in ADVERSARIAL_CATALOG_IDS
+    ]
+    adv_report = evaluate_adversarial_coverage(adv_results)
+    write_atomic_replace(
+        str(art_dir / "adversarial_coverage_report.json"),
+        canonical_bytes(adv_report.to_dict()),
+    )
+
+    write_v0617_sha256_manifest(str(art_dir))
+
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(art_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
+
+    assert not (out_dir / "homologation_matrix_report.json").exists()
 
 
 def test_adversarial_coverage_report_rejects_forged_results_and_sha256(

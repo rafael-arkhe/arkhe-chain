@@ -462,12 +462,16 @@ def _write_mirror(pdir, core, lex, prof, exemplars):
     L.append("## Como ele raciocina em voz alta")
     L.append("")
     cal = prof["calibracao"]
+    cov = cal["cobertura_de_movimento"]
+    cov_fmt = f"{100 * cov:.1f}%" if cov is not None else "indefinido"
+    hedge = cal["hedge_entre_linhas_que_raciocinam"]
+    hedge_fmt = f"{100 * hedge:.0f}%" if hedge is not None else "indefinido"
     L.append(
         f"Marcador explicito de raciocinio aparece em "
-        f"**{100 * cal['cobertura_de_movimento']:.1f}%** das linhas — a maioria "
+        f"**{cov_fmt}** das linhas — a maioria "
         f"da conversa e casual. Mas quando o assunto exige argumento, o "
         f"movimento dominante e **modalidade**: "
-        f"**{100 * cal['hedge_entre_linhas_que_raciocinam']:.0f}%** das linhas "
+        f"**{hedge_fmt}** das linhas "
         f"que raciocinam carregam `acho que`, `parece`, `deve ser`, "
         f"`capaz que`, `talvez`, `será que`."
     )
@@ -580,9 +584,11 @@ def _write_advisor(pdir, core, lex, prof, allow, by_kind):
     L.append("## Como ele pensa, e o que isso exige de voce")
     L.append("")
     cal = prof["calibracao"]
+    hedge = cal["hedge_entre_linhas_que_raciocinam"]
+    hedge_fmt = f"{100 * hedge:.0f}%" if hedge is not None else "indefinido"
     L.append(
         f"O movimento dominante dele e modalidade explicita: "
-        f"**{100 * cal['hedge_entre_linhas_que_raciocinam']:.0f}%** das linhas "
+        f"**{hedge_fmt}** das linhas "
         f"em que ele argumenta marcam incerteza antes de afirmar, e ele "
         f"declara ignorancia abertamente {cal['recusa_de_certeza_linhas']} "
         f"vezes no corpus."
