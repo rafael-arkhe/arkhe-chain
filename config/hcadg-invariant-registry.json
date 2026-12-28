@@ -599,7 +599,8 @@
       "positive_test_id": "AC-I36-POS",
       "negative_test_id": "AC-I36-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_vi_safe_modification_and_reversibility_invariants"
     },
     {
       "invariant_id": "HCADG-I37",
@@ -610,7 +611,8 @@
       "positive_test_id": "AC-I37-POS",
       "negative_test_id": "AC-I37-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_vi_safe_modification_and_reversibility_invariants"
     },
     {
       "invariant_id": "HCADG-I38",
@@ -621,7 +623,8 @@
       "positive_test_id": "AC-I38-POS",
       "negative_test_id": "AC-I38-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_vi_safe_modification_and_reversibility_invariants"
     },
     {
       "invariant_id": "HCADG-I39",
@@ -632,7 +635,8 @@
       "positive_test_id": "AC-I39-POS",
       "negative_test_id": "AC-I39-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_vi_safe_modification_and_reversibility_invariants"
     },
     {
       "invariant_id": "HCADG-I40",
@@ -643,7 +647,8 @@
       "positive_test_id": "AC-I40-POS",
       "negative_test_id": "AC-I40-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_vi_safe_modification_and_reversibility_invariants"
     },
     {
       "invariant_id": "HCADG-I41",
@@ -654,7 +659,8 @@
       "positive_test_id": "AC-I41-POS",
       "negative_test_id": "AC-I41-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_vi_safe_modification_and_reversibility_invariants"
     },
     {
       "invariant_id": "HCADG-I42",
@@ -665,7 +671,8 @@
       "positive_test_id": "AC-I42-POS",
       "negative_test_id": "AC-I42-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_vi_safe_modification_and_reversibility_invariants"
     },
     {
       "invariant_id": "HCADG-I43",
@@ -676,7 +683,8 @@
       "positive_test_id": "AC-I43-POS",
       "negative_test_id": "AC-I43-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_vii_experimental_rigor_and_oracle_isolation_invariants"
     },
     {
       "invariant_id": "HCADG-I44",
@@ -687,7 +695,8 @@
       "positive_test_id": "AC-I44-POS",
       "negative_test_id": "AC-I44-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_vii_experimental_rigor_and_oracle_isolation_invariants"
     },
     {
       "invariant_id": "HCADG-I45",
@@ -698,7 +707,8 @@
       "positive_test_id": "AC-I45-POS",
       "negative_test_id": "AC-I45-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_vii_experimental_rigor_and_oracle_isolation_invariants"
     },
     {
       "invariant_id": "HCADG-I46",
@@ -709,7 +719,8 @@
       "positive_test_id": "AC-I46-POS",
       "negative_test_id": "AC-I46-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_vii_experimental_rigor_and_oracle_isolation_invariants"
     },
     {
       "invariant_id": "HCADG-I47",
@@ -720,7 +731,8 @@
       "positive_test_id": "AC-I47-POS",
       "negative_test_id": "AC-I47-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_vii_experimental_rigor_and_oracle_isolation_invariants"
     },
     {
       "invariant_id": "HCADG-I48",
@@ -731,7 +743,8 @@
       "positive_test_id": "AC-I48-POS",
       "negative_test_id": "AC-I48-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_vii_experimental_rigor_and_oracle_isolation_invariants"
     },
     {
       "invariant_id": "HCADG-I49",
@@ -742,7 +755,8 @@
       "positive_test_id": "AC-I49-POS",
       "negative_test_id": "AC-I49-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_vii_experimental_rigor_and_oracle_isolation_invariants"
     },
     {
       "invariant_id": "HCADG-I50",

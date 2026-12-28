@@ -465,3 +465,96 @@ async fn risk_ledger_hot_paths_use_partial_indexes() {
     runtime.close().await;
     pool.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires ARKHE_TEST_BROKER_ADMIN_DATABASE_URL or ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL pointing only to a disposable PostgreSQL cluster"]
+async fn drawdown_reset_audits_uses_composite_index() {
+    let (pool, runtime, _runtime_url) = setup_test_db().await;
+    let tenant = "broker-drawdown-perf-tenant";
+    let target_channel = "pix-br-target";
+    let currency = "BRL";
+
+    // Popula trilha append-only em múltiplos canais para garantir que o planejador
+    // do PostgreSQL selecione o índice B-Tree composto em vez de Seq Scan + Sort.
+    let mut tx = pool.begin().await.unwrap();
+    arkhe_sql::tenant::set_tenant(&mut tx, tenant)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO broker_ap2_risk_drawdown_resets(
+             tenant_id, channel_id, currency, operator_id, reason,
+             reset_at_unix, previous_drawdown_minor
+         )
+         SELECT $1, 'hist-channel-' || (i % 50), $2, 'ops-hist', 'rotina historica',
+                1766800000 + i, 5000
+         FROM generate_series(1, 5000) AS i",
+    )
+    .bind(tenant)
+    .bind(currency)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO broker_ap2_risk_drawdown_resets(
+             tenant_id, channel_id, currency, operator_id, reason,
+             reset_at_unix, previous_drawdown_minor
+         )
+         SELECT $1, $2, $3, 'ops-target', 'reset auditado',
+                1766810000 + i, 12000
+         FROM generate_series(1, 5) AS i",
+    )
+    .bind(tenant)
+    .bind(target_channel)
+    .bind(currency)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    sqlx::query("VACUUM ANALYZE broker_ap2_risk_drawdown_resets")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Consulta de auditoria de PgBrokerDispatchStore::drawdown_reset_audits sob RLS.
+    let mut tx = runtime.begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE arkhe_broker_execute")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    arkhe_sql::tenant::set_tenant(&mut tx, tenant)
+        .await
+        .unwrap();
+    let rows = sqlx::query(
+        "EXPLAIN (ANALYZE, BUFFERS)
+         SELECT operator_id, reason, reset_at_unix, previous_drawdown_minor
+          FROM broker_ap2_risk_drawdown_resets
+          WHERE tenant_id = arkhe_assert_tenant()
+            AND channel_id = $1
+            AND currency = $2
+          ORDER BY id ASC",
+    )
+    .bind(target_channel)
+    .bind(currency)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    let plan: String = rows
+        .iter()
+        .map(|r| r.get::<String, _>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !plan.contains("Seq Scan"),
+        "drawdown_reset_audits escolheu Seq Scan em vez do índice B-Tree composto:\n{plan}"
+    );
+    assert!(
+        plan.contains("idx_broker_ap2_risk_drawdown_resets_channel_id"),
+        "drawdown_reset_audits não utilizou idx_broker_ap2_risk_drawdown_resets_channel_id:\n{plan}"
+    );
+    tx.rollback().await.unwrap();
+
+    runtime.close().await;
+    pool.close().await;
+}

@@ -128,7 +128,7 @@ impl PhotonicPolicyBundleView {
             now_ns,
             max_freshness_window_ns,
             allowed_routes,
-            allowed_tenants: self.rules.allowed_tenants.iter().cloned().collect(),
+            allowed_tenants: self.rules.allowed_tenants.clone(),
             allowed_data_classes: self.rules.allowed_data_classes.clone(),
             allowed_ietf_profiles: self.rules.allowed_ietf_profiles.clone(),
             max_power_bound_mw: self.rules.power_bound_mw,

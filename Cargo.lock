@@ -1009,6 +1009,7 @@ name = "arkhe-evm-governance-hub"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-telemetry",
  "axum 0.8.9",
  "hex",
  "reqwest 0.12.28",
@@ -1017,6 +1018,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -6172,6 +6174,7 @@ name = "hyperspace-node-service"
 version = "0.1.0"
 dependencies = [
  "arkhe-afir",
+ "arkhe-consensus-core",
  "arkhe-crypto",
  "arkhe-health",
  "arkhe-hyperspace-sdk",

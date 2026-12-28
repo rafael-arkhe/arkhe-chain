@@ -21,6 +21,7 @@ import {
   formatEnterpriseError,
   formatEvidenceJson,
   formatProfileStatusNote,
+  formatShortDigest,
   mergeIntermediateFiles,
   mergeIntermediatePems,
   parseProfilesSearchQuery,
@@ -2354,4 +2355,115 @@ test('EnterpriseDashboard renders clickable KPI drill-down links and CopyButton 
     false,
     'enterprise-a11y.css não pode conter cores hex cruas',
   );
+});
+
+test('EnterpriseDashboard exposes CopyButton for recent record digests', async () => {
+  // 1. Contrato unitário O(1) e fail-closed de formatShortDigest.
+  const fullDigest = 'blake3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  assert.equal(formatShortDigest(fullDigest), `${fullDigest.slice(0, 20)}…`);
+  assert.equal(formatShortDigest(`  ${fullDigest}\n`), `${fullDigest.slice(0, 20)}…`);
+  assert.equal(formatShortDigest('0123456789abcdef0123'), '0123456789abcdef0123');
+  assert.equal(formatShortDigest('abc123'), 'abc123');
+  assert.equal(formatShortDigest(fullDigest, 12), `${fullDigest.slice(0, 12)}…`);
+  assert.equal(formatShortDigest(fullDigest, 0), `${fullDigest.slice(0, 20)}…`);
+  assert.equal(formatShortDigest(fullDigest, -5), `${fullDigest.slice(0, 20)}…`);
+  assert.equal(formatShortDigest(fullDigest, Number.NaN), `${fullDigest.slice(0, 20)}…`);
+  assert.equal(formatShortDigest(''), '');
+  assert.equal(formatShortDigest('   \t\n '), '');
+  assert.equal(formatShortDigest(null), '');
+  assert.equal(formatShortDigest(undefined), '');
+  assert.equal(formatShortDigest(/** @type {any} */ (42)), '');
+
+  // 2. Contrato de consumidor em EnterpriseDashboard (components/enterprise-dashboard.tsx).
+  const dashboardSrc = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  assert.match(
+    dashboardSrc,
+    /import\s*\{[^}]*\bformatShortDigest\b[^}]*\}\s*from\s*['"]@\/lib\/onboarding-draft['"]/,
+    'enterprise-dashboard.tsx deve importar formatShortDigest de @/lib/onboarding-draft',
+  );
+  assert.match(
+    dashboardSrc,
+    /export\s*\{[\s\S]*\bformatShortDigest\b[\s\S]*\}/,
+    'enterprise-dashboard.tsx deve reexportar formatShortDigest',
+  );
+
+  const dashboardSection = dashboardSrc.slice(
+    dashboardSrc.indexOf('export function EnterpriseDashboard'),
+  );
+
+  // Delete first: o <code>{doc.digest.slice(0, 20)}…</code> isolado não pode mais existir.
+  assert.equal(
+    dashboardSection.includes('doc.digest.slice(0, 20)'),
+    false,
+    'EnterpriseDashboard deve remover o <code>{doc.digest.slice(0, 20)}…</code> inline isolado',
+  );
+  assert.equal(
+    dashboardSection.includes('navigator.clipboard'),
+    false,
+    'EnterpriseDashboard deve delegar cópia para CopyButton sem chamar navigator.clipboard diretamente',
+  );
+
+  // O par truncado + CopyButton deve renderizar dentro da lista de registros recentes (.ent-records).
+  const recordsSection = dashboardSection.slice(
+    dashboardSection.indexOf('className="ent-records"'),
+    dashboardSection.indexOf('<aside>'),
+  );
+  assert.match(
+    recordsSection,
+    /formatShortDigest\(/,
+    'Lista de registros recentes deve formatar o digest truncado via formatShortDigest',
+  );
+  assert.match(
+    recordsSection,
+    /<code\s+title=\{fullDigest\s*\|\|\s*undefined\}>\{truncatedDigest\}<\/code>/,
+    'Lista de registros recentes deve exibir o digest truncado em <code>',
+  );
+  assert.match(
+    recordsSection,
+    /<CopyButton[\s\S]*?value=\{fullDigest\}[\s\S]*?label="Copiar digest"[\s\S]*?copiedLabel="Digest copiado"[\s\S]*?failedLabel="Falha ao copiar"[\s\S]*?ariaLabel=\{`Copiar digest completo de \$\{doc\.title\}`\}[\s\S]*?copiedAnnouncement=\{`Digest completo de \$\{doc\.title\} copiado para a área de transferência\.`\}[\s\S]*?failedAnnouncement=\{`Não foi possível copiar o digest de \$\{doc\.title\}\.`\}[\s\S]*?disabled=\{!fullDigest\}[\s\S]*?stopPropagation[\s\S]*?\/>/,
+    'Lista de registros recentes deve expor CopyButton vinculado ao digest completo (fullDigest), com rótulos/anúncios pt-BR, guarda disabled={!fullDigest} e stopPropagation',
+  );
+
+  // 3. Verificação funcional O(1) e fail-closed de copyTextToClipboard e contrato role="status" de CopyButton/useClipboardCopy.
+  const copyButtonSrc = readFileSync(
+    join(repoRoot, 'apps/arkhe-intra/components/copy-button.tsx'),
+    'utf8',
+  );
+  assert.match(
+    copyButtonSrc,
+    /useClipboardCopy/,
+    'CopyButton deve reutilizar useClipboardCopy',
+  );
+  assert.match(
+    copyButtonSrc,
+    /\{\.\.\.liveRegionProps\}/,
+    'CopyButton deve expor a região live de useClipboardCopy',
+  );
+  const clipboardHookSrc = readFileSync(
+    join(repoRoot, 'apps/arkhe-intra/lib/use-clipboard-copy.ts'),
+    'utf8',
+  );
+  assert.match(
+    clipboardHookSrc,
+    /role:\s*'status'[\s\S]*?'aria-live':\s*'polite'/,
+    'useClipboardCopy deve anunciar status fail-closed em role="status" com aria-live="polite"',
+  );
+
+  const { copyTextToClipboard } = await import('../../arkhe-intra/lib/client.ts');
+  let copiedText = null;
+  const okResult = await copyTextToClipboard(fullDigest, {
+    writeText: async text => {
+      copiedText = text;
+    },
+  });
+  assert.equal(okResult.ok, true);
+  assert.equal(copiedText, fullDigest);
+  assert.notEqual(copiedText, formatShortDigest(fullDigest));
+
+  const failResult = await copyTextToClipboard(fullDigest, {
+    writeText: async () => {
+      throw new Error('ClipboardDenied');
+    },
+  });
+  assert.equal(failResult.ok, false);
 });
