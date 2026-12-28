@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import math
 import re
 import shutil
@@ -1096,6 +1097,225 @@ def test_verify_handoff_rejects_duplicate_json_keys_nan_and_doc_count_drift() ->
             assert doc_name in drift_proc.stderr
 
 
+def test_verify_handoff_strict_modular_fail_closed_controls() -> None:
+    """Valida via importação direta e via subprocesso as barreiras fail-closed modulares.
+
+    Falha imediatamente se `REQUIRED_MANIFEST_PATHS`, rejeição de duplicatas/path traversal/
+    hex inválido, detecção de arquivo extra não manifestado, `VALID_HUMAN_APPROVAL_STATES` ou
+    recomputação independente de `pending_count`/`approved_count`/`est_i12_blocks_promotion`
+    forem removidos de `verify_handoff.py`.
+    """
+    spec = importlib.util.spec_from_file_location(
+        "arkhe_external_audit_verify_handoff_modular", HANDOFF_VERIFIER_PATH
+    )
+    assert spec is not None and spec.loader is not None
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+
+    handoff_src_dir = HANDOFF_VERIFIER_PATH.parent
+    handoff_rel = handoff_src_dir.relative_to(REPO_ROOT)
+
+    def _run_subprocess(temp_handoff_dir: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(temp_handoff_dir / "verify_handoff.py")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def _prepare_temp_handoff(tmp_root: Path) -> Path:
+        dst_handoff = tmp_root / handoff_rel
+        dst_handoff.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(
+            handoff_src_dir,
+            dst_handoff,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        for rel in (
+            "docs/specs/AACA-EST-001-CANONICAL.md",
+            "config/release-gates.json",
+            "config/capability-status.json",
+            "formal/constitutional_invariants.json",
+        ):
+            dst = tmp_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO_ROOT / rel, dst)
+        return dst_handoff
+
+    # 0. Importação direta: diretório íntegro (incluindo __pycache__ permitido) passa sem sys.exit
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        pycache_dir = temp_handoff / "__pycache__"
+        pycache_dir.mkdir(exist_ok=True)
+        (pycache_dir / "verify_handoff.cpython-311.pyc").write_bytes(b"bytecode")
+
+        ok, errors = verifier.verify_handoff_directory(temp_handoff, temp_root, raise_on_error=True)
+        assert ok is True and errors == []
+
+    # 1. MANIFEST.sha256 vazio (apenas comentário) falha fechado (direto + subprocesso)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        (temp_handoff / "MANIFEST.sha256").write_text("# vazio\n", encoding="utf-8")
+
+        ok, errors = verifier.verify_manifest_file(
+            temp_handoff / "MANIFEST.sha256", temp_root, handoff_dir=temp_handoff
+        )
+        assert ok is False
+        assert any("MANIFEST.sha256 vazio" in err for err in errors)
+        proc = _run_subprocess(temp_handoff)
+        assert proc.returncode != 0
+        assert "MANIFEST.sha256 vazio" in proc.stderr
+
+    # 2. Artefato obrigatório ausente no manifesto falha fechado (direto + subprocesso)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        manifest_path = temp_handoff / "MANIFEST.sha256"
+        filtered_lines = [
+            line
+            for line in manifest_path.read_text(encoding="utf-8").splitlines()
+            if "config/release-gates.json" not in line
+        ]
+        manifest_path.write_text("\n".join(filtered_lines) + "\n", encoding="utf-8")
+
+        ok, errors = verifier.verify_manifest_file(
+            manifest_path, temp_root, handoff_dir=temp_handoff
+        )
+        assert ok is False
+        assert any(
+            "artefato obrigatório ausente" in err and "config/release-gates.json" in err
+            for err in errors
+        )
+        proc = _run_subprocess(temp_handoff)
+        assert proc.returncode != 0
+        assert "artefato obrigatório ausente" in proc.stderr
+
+    # 3. Arquivo extra não manifestado no diretório do handoff falha fechado (direto + subprocesso)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        (temp_handoff / "clandestine-note.txt").write_text("extra\n", encoding="utf-8")
+
+        ok, errors = verifier.verify_manifest_file(
+            temp_handoff / "MANIFEST.sha256", temp_root, handoff_dir=temp_handoff
+        )
+        assert ok is False
+        assert any("não manifestado" in err and "clandestine-note.txt" in err for err in errors)
+        try:
+            verifier.verify_handoff_directory(temp_handoff, temp_root, raise_on_error=True)
+            raise AssertionError("deveria lançar HandoffVerificationError")
+        except verifier.HandoffVerificationError as exc:
+            assert any("clandestine-note.txt" in err for err in exc.errors)
+
+        proc = _run_subprocess(temp_handoff)
+        assert proc.returncode != 0
+        assert "não manifestado" in proc.stderr
+
+    # 4. Path traversal, duplicata e hash hex inválido em MANIFEST.sha256 falham fechado
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        manifest_path = temp_handoff / "MANIFEST.sha256"
+        base_manifest = manifest_path.read_text(encoding="utf-8")
+        valid_hex = "a" * 64
+
+        # 4a. Path traversal
+        manifest_path.write_text(
+            base_manifest + f"{valid_hex}  ../outside.txt\n",
+            encoding="utf-8",
+        )
+        ok, errors = verifier.verify_manifest_file(
+            manifest_path, temp_root, handoff_dir=temp_handoff
+        )
+        assert ok is False
+        assert any("path traversal" in err for err in errors)
+        proc = _run_subprocess(temp_handoff)
+        assert proc.returncode != 0
+        assert "path traversal" in proc.stderr
+
+        # 4b. Caminho duplicado
+        first_entry = next(
+            line
+            for line in base_manifest.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        )
+        manifest_path.write_text(base_manifest + first_entry + "\n", encoding="utf-8")
+        ok, errors = verifier.verify_manifest_file(
+            manifest_path, temp_root, handoff_dir=temp_handoff
+        )
+        assert ok is False
+        assert any("caminho duplicado" in err for err in errors)
+
+        # 4c. Hash hex inválido (caracteres não hexadecimais)
+        bad_hex = "z" * 64
+        manifest_path.write_text(
+            base_manifest + f"{bad_hex}  docs/specs/extra.md\n",
+            encoding="utf-8",
+        )
+        ok, errors = verifier.verify_manifest_file(
+            manifest_path, temp_root, handoff_dir=temp_handoff
+        )
+        assert ok is False
+        assert any("hash SHA-256 inválido" in err for err in errors)
+
+    # 5. Recomputação independente: pending_count forjado falha fechado (direto + subprocesso)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        matrix_path = temp_handoff / "threshold-matrix.json"
+        matrix_data = json.loads(matrix_path.read_text(encoding="utf-8"))
+        matrix_data["pending_count"] = 0
+        matrix_data["est_i12_blocks_promotion"] = False
+        matrix_path.write_text(
+            json.dumps(matrix_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        _reseal_temp_manifest(temp_root, temp_handoff)
+
+        spec_sha = verifier.sha256_file(temp_root / verifier.SPEC_REL)
+        ok, errors = verifier.verify_threshold_matrix_payload(
+            matrix_data,
+            spec_sha256=spec_sha,
+            spec_line_count=matrix_data["lines_with_marker"],
+            spec_occ_count=matrix_data["total_marker_occurrences"],
+        )
+        assert ok is False
+        assert any("pending_count divergente" in err for err in errors)
+        assert any("EST-I12 violado" in err for err in errors)
+
+        proc = _run_subprocess(temp_handoff)
+        assert proc.returncode != 0
+        assert "pending_count divergente" in proc.stderr
+        assert "EST-I12 violado" in proc.stderr
+
+    # 6. human_approval fora do enum fechado VALID_HUMAN_APPROVAL_STATES falha fechado (direto + subprocesso)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        matrix_path = temp_handoff / "threshold-matrix.json"
+        matrix_data = json.loads(matrix_path.read_text(encoding="utf-8"))
+        matrix_data["entries"][0]["human_approval"] = "WAIVED_UNILATERALLY"
+        matrix_path.write_text(
+            json.dumps(matrix_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        _reseal_temp_manifest(temp_root, temp_handoff)
+
+        spec_sha = verifier.sha256_file(temp_root / verifier.SPEC_REL)
+        ok, errors = verifier.verify_threshold_matrix_payload(
+            matrix_data,
+            spec_sha256=spec_sha,
+            spec_line_count=matrix_data["lines_with_marker"],
+            spec_occ_count=matrix_data["total_marker_occurrences"],
+        )
+        assert ok is False
+        assert any("human_approval fora do enum fechado" in err for err in errors)
+
+        proc = _run_subprocess(temp_handoff)
+        assert proc.returncode != 0
+        assert "human_approval fora do enum fechado" in proc.stderr
+
+
 class TestAacaEst001CanonicalSpec(unittest.TestCase):
     """Compatibilidade com descoberta padrão `python3 -m unittest discover -s scripts/tests`."""
 
@@ -1120,6 +1340,9 @@ class TestAacaEst001CanonicalSpec(unittest.TestCase):
 
     def test_verify_handoff_rejects_duplicate_json_keys_nan_and_doc_count_drift(self) -> None:
         test_verify_handoff_rejects_duplicate_json_keys_nan_and_doc_count_drift()
+
+    def test_verify_handoff_strict_modular_fail_closed_controls(self) -> None:
+        test_verify_handoff_strict_modular_fail_closed_controls()
 
 
 if __name__ == "__main__":
