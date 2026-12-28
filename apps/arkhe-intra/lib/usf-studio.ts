@@ -1781,9 +1781,9 @@ export function buildConformanceReport(
       profileId === 'USF-C5-INDEPENDENT'
         ? [
             'Reprodução independente pendente de auditor externo (7 dimensões · XCF-006)',
-            'UI sem autoridade de segurança; Freeze Gate permanece NOT_AUTHORIZED',
+            'UI sem autoridade de segurança: Freeze Gate permanece NOT_AUTHORIZED',
           ]
-        : ['Execução simulada na UI sem autoridade própria; mediação obrigatória em USF-FND-003'],
+        : ['Execução simulada na UI sem autoridade própria: mediação obrigatória em USF-FND-003'],
     executor_principal: 'usf://execution/EXECUTOR/USF-EXEC-001',
     verifier_principal:
       profileId === 'USF-C5-INDEPENDENT'
