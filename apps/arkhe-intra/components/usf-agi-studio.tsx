@@ -53,6 +53,16 @@ export interface UsfAgiStudioProps {
   readonly repositorySnapshot: UsfP7RepositorySnapshot | null;
 }
 
+export type AgiExportFeedback = {
+  readonly kind: 'ok' | 'err';
+  readonly message: string;
+} | null;
+
+export type CopyFeedbackState = {
+  readonly kind: 'idle' | 'ok' | 'err';
+  readonly message: string;
+};
+
 type InspectedEvidence = {
   readonly id: string;
   readonly kind: string;
