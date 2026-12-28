@@ -1,11 +1,11 @@
 use crate::{
     config::ProbeScope,
-    probers::{ProbeOutcome, Prober, MAX_HEARTBEAT_FILE_BYTES, MAX_HEARTBEAT_FUTURE_SKEW_SECS},
+    probers::{ProbeOutcome, Prober, MAX_HEARTBEAT_FILE_BYTES},
 };
 use async_trait::async_trait;
 use chrono::DateTime;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncReadExt;
+use tokio::{fs::File, io::AsyncReadExt};
 
 pub struct HeartbeatProber {
     name: String,
@@ -13,6 +13,7 @@ pub struct HeartbeatProber {
     timeout: Duration,
     path: String,
     max_age_secs: u64,
+    max_future_skew_secs: u64,
 }
 
 impl HeartbeatProber {
@@ -22,6 +23,7 @@ impl HeartbeatProber {
         timeout: Duration,
         path: String,
         max_age_secs: u64,
+        max_future_skew_secs: u64,
     ) -> Self {
         Self {
             name,
@@ -29,6 +31,7 @@ impl HeartbeatProber {
             timeout,
             path,
             max_age_secs,
+            max_future_skew_secs,
         }
     }
 }
@@ -78,7 +81,7 @@ impl Prober for HeartbeatProber {
     }
 
     async fn check(&self) -> ProbeOutcome {
-        let file = match tokio::fs::File::open(&self.path).await {
+        let file = match File::open(&self.path).await {
             Ok(f) => f,
             Err(err) => {
                 return ProbeOutcome::fail(format!(
@@ -113,11 +116,8 @@ impl Prober for HeartbeatProber {
         }
 
         let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_HEARTBEAT_FILE_BYTES));
-        if let Err(err) = file
-            .take((MAX_HEARTBEAT_FILE_BYTES + 1) as u64)
-            .read_to_end(&mut buf)
-            .await
-        {
+        let mut limited = file.take((MAX_HEARTBEAT_FILE_BYTES + 1) as u64);
+        if let Err(err) = limited.read_to_end(&mut buf).await {
             return ProbeOutcome::fail(format!(
                 "falha ao ler arquivo de heartbeat {}: {err}",
                 self.path
@@ -143,10 +143,15 @@ impl Prober for HeartbeatProber {
 
         let ts = if content.trim().is_empty() {
             match meta.modified() {
-                Ok(mtime) => mtime
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0),
+                Ok(mtime) => match mtime.duration_since(UNIX_EPOCH) {
+                    Ok(d) => d.as_secs() as i64,
+                    Err(err) => {
+                        return ProbeOutcome::fail(format!(
+                            "mtime do heartbeat {} anterior a UNIX_EPOCH: {err}",
+                            self.path
+                        ));
+                    }
+                },
                 Err(err) => {
                     return ProbeOutcome::fail(format!(
                         "falha ao ler mtime do heartbeat {}: {err}",
@@ -157,21 +162,28 @@ impl Prober for HeartbeatProber {
         } else {
             match parse_heartbeat_timestamp(&content) {
                 Some(t) => t,
-                None => return ProbeOutcome::fail("timestamp de heartbeat invalido"),
+                None => {
+                    return ProbeOutcome::fail(format!(
+                        "conteudo de heartbeat invalido em {}",
+                        self.path
+                    ));
+                }
             }
         };
 
         let now = unix_now_secs();
-        if ts > now.saturating_add(MAX_HEARTBEAT_FUTURE_SKEW_SECS) {
+        let max_future_skew = i64::try_from(self.max_future_skew_secs).unwrap_or(i64::MAX);
+        if ts > now.saturating_add(max_future_skew) {
+            let skew = ts.saturating_sub(now);
             return ProbeOutcome::fail(format!(
-                "timestamp de heartbeat no futuro alem da tolerancia ({}s > {}s)",
-                ts.saturating_sub(now),
-                MAX_HEARTBEAT_FUTURE_SKEW_SECS
+                "heartbeat no futuro em {skew}s (tolerancia {}s)",
+                self.max_future_skew_secs
             ));
         }
 
-        let age = now.saturating_sub(ts);
-        if age > self.max_age_secs as i64 {
+        let age = now.saturating_sub(ts).max(0);
+        let max_age = i64::try_from(self.max_age_secs).unwrap_or(i64::MAX);
+        if age > max_age {
             return ProbeOutcome::fail(format!(
                 "heartbeat obsoleto ha {age}s (limite {}s)",
                 self.max_age_secs
@@ -209,6 +221,7 @@ mod tests {
             Duration::from_secs(1),
             dir.path().display().to_string(),
             5,
+            5,
         );
         let dir_outcome = dir_prober.check().await;
         assert!(!dir_outcome.ok);
@@ -220,6 +233,7 @@ mod tests {
             ProbeScope::Readiness,
             Duration::from_secs(1),
             invalid_utf8_path.display().to_string(),
+            5,
             5,
         );
         let utf8_outcome = utf8_prober.check().await;

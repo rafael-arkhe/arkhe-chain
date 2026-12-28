@@ -787,3 +787,35 @@ def test_page_out_deterministic_min_heap_parity_and_subquadratic_scaling() -> No
         "(acima do orçamento subquadrático de 1.0s)"
     )
     assert ctrl_scale.verify_invariants().passed is True
+
+
+def test_f01_sha256_hex_rejects_internal_whitespace_and_uppercase_hex() -> None:
+    """Regra F0.1: digests SHA-256 em KvBlockId e Phase0ClosureGate exigem 64 hex ASCII minúsculos."""
+    malformed_digests: tuple[object, ...] = (
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "aa" + ("\r" * 60) + "bb",
+        "A" * 64,
+        "a" * 63 + "F",
+        123,
+    )
+
+    for bad_digest in malformed_digests:
+        bad_block = KvBlockId(
+            block_id="blk-bad-digest",
+            tenant_id="tenant-alpha",
+            epoch=1,
+            layer_index=0,
+            sequence_slot=0,
+            content_digest=bad_digest,  # type: ignore[arg-type]
+        )
+        with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:.*SS-I3"):
+            bad_block.validate()
+
+        bad_gate = Phase0ClosureGate(
+            closed_decisions=frozenset(PHASE0_OPEN_DECISIONS),
+            closure_manifest_sha256=bad_digest,  # type: ignore[arg-type]
+        )
+        with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:.*SS-I1"):
+            bad_gate.validate()

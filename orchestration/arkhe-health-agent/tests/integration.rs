@@ -167,6 +167,7 @@ async fn http_tcp_and_heartbeat_probes_transition_to_503_when_stale() {
                 target: ProbeTarget::Heartbeat {
                     path: hb_path.display().to_string(),
                     max_age_secs: 5,
+                    max_future_skew_secs: 5,
                 },
             },
         ],
@@ -223,7 +224,7 @@ async fn http_tcp_and_heartbeat_probes_transition_to_503_when_stale() {
 }
 
 #[tokio::test]
-async fn heartbeat_probe_rejects_oversized_corrupted_and_future_timestamps_fail_closed() {
+async fn heartbeat_probe_transitions_to_503_on_oversized_corrupted_and_future_payloads() {
     let dir = tempfile::tempdir().unwrap();
     let hb_path = dir.path().join("worker.heartbeat");
     std::fs::write(&hb_path, format!("{}\n", unix_now_secs())).unwrap();
@@ -240,6 +241,7 @@ async fn heartbeat_probe_rejects_oversized_corrupted_and_future_timestamps_fail_
             target: ProbeTarget::Heartbeat {
                 path: hb_path.display().to_string(),
                 max_age_secs: 5,
+                max_future_skew_secs: 5,
             },
         }],
     };
@@ -918,4 +920,167 @@ async fn panicking_probe_transitions_readyz_and_healthz_to_503_fail_closed() {
     let _ = shutdown_tx.send(true);
     let _ = runner_handle.await;
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn heartbeat_probe_rejects_oversized_corrupted_and_future_timestamps_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = unix_now_secs();
+
+    // 1. Arquivo > MAX_HEARTBEAT_FILE_BYTES (mesmo com timestamp valido no inicio).
+    let oversized_path = dir.path().join("oversized.heartbeat");
+    let oversized_content = format!("{now}\n{}", " ".repeat(MAX_HEARTBEAT_FILE_BYTES));
+    assert!(oversized_content.len() > MAX_HEARTBEAT_FILE_BYTES);
+    std::fs::write(&oversized_path, oversized_content).unwrap();
+
+    // 2. Conteudo nao-vazio corrompido (nao pode cair em fallback silencioso para mtime).
+    let corrupted_text_path = dir.path().join("corrupted-text.heartbeat");
+    std::fs::write(&corrupted_text_path, "nao-e-um-timestamp-valido\n").unwrap();
+
+    // 3. Bytes UTF-8 invalidos.
+    let corrupted_utf8_path = dir.path().join("corrupted-utf8.heartbeat");
+    std::fs::write(&corrupted_utf8_path, [0xff_u8, 0xfe, 0xfd]).unwrap();
+
+    // 4. Timestamp futuro acima de max_future_skew_secs (now + 30 com tolerancia 5s).
+    let future_path = dir.path().join("future.heartbeat");
+    std::fs::write(&future_path, format!("{}\n", now + 30)).unwrap();
+
+    // 5. Caminho que nao e arquivo regular (diretorio).
+    let dir_target = dir.path().join("not-a-regular-file");
+    std::fs::create_dir(&dir_target).unwrap();
+
+    let fail_cfg = AgentConfig {
+        service: "heartbeat-fail-closed".into(),
+        listen: "127.0.0.1:0".into(),
+        probe_interval_ms: 150,
+        shutdown_grace_ms: 0,
+        probes: vec![
+            ProbeSpec {
+                name: "hb-oversized".into(),
+                scope: ProbeScope::Readiness,
+                timeout_ms: 1000,
+                target: ProbeTarget::Heartbeat {
+                    path: oversized_path.display().to_string(),
+                    max_age_secs: 15,
+                    max_future_skew_secs: 5,
+                },
+            },
+            ProbeSpec {
+                name: "hb-corrupted-text".into(),
+                scope: ProbeScope::Readiness,
+                timeout_ms: 1000,
+                target: ProbeTarget::Heartbeat {
+                    path: corrupted_text_path.display().to_string(),
+                    max_age_secs: 15,
+                    max_future_skew_secs: 5,
+                },
+            },
+            ProbeSpec {
+                name: "hb-corrupted-utf8".into(),
+                scope: ProbeScope::Readiness,
+                timeout_ms: 1000,
+                target: ProbeTarget::Heartbeat {
+                    path: corrupted_utf8_path.display().to_string(),
+                    max_age_secs: 15,
+                    max_future_skew_secs: 5,
+                },
+            },
+            ProbeSpec {
+                name: "hb-future".into(),
+                scope: ProbeScope::Readiness,
+                timeout_ms: 1000,
+                target: ProbeTarget::Heartbeat {
+                    path: future_path.display().to_string(),
+                    max_age_secs: 15,
+                    max_future_skew_secs: 5,
+                },
+            },
+            ProbeSpec {
+                name: "hb-directory".into(),
+                scope: ProbeScope::Readiness,
+                timeout_ms: 1000,
+                target: ProbeTarget::Heartbeat {
+                    path: dir_target.display().to_string(),
+                    max_age_secs: 15,
+                    max_future_skew_secs: 5,
+                },
+            },
+        ],
+    };
+    fail_cfg.validate().unwrap();
+
+    let (fail_base_url, fail_shutdown, fail_runner, fail_server) = spawn_agent_http(fail_cfg).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let res = client
+        .get(format!("{fail_base_url}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 503);
+    let body: HealthResponse = serde_json::from_str(&res.text().await.unwrap()).unwrap();
+    assert_eq!(body.status, "not_ready");
+    assert_eq!(body.checks.len(), 5);
+    for check in &body.checks {
+        assert!(
+            !check.ok,
+            "sonda '{}' deveria falhar fechado, mas retornou ok ({})",
+            check.name, check.detail
+        );
+    }
+
+    let _ = fail_shutdown.send(true);
+    let _ = fail_runner.await;
+    fail_server.abort();
+
+    // Controle positivo: timestamp futuro dentro da tolerancia configurada e arquivo vazio (mtime) passam.
+    let tolerated_future_path = dir.path().join("tolerated-future.heartbeat");
+    std::fs::write(&tolerated_future_path, format!("{}\n", now + 2)).unwrap();
+    let empty_touch_path = dir.path().join("empty-touch.heartbeat");
+    std::fs::write(&empty_touch_path, "").unwrap();
+
+    let ok_cfg = AgentConfig {
+        service: "heartbeat-valid-boundaries".into(),
+        listen: "127.0.0.1:0".into(),
+        probe_interval_ms: 150,
+        shutdown_grace_ms: 0,
+        probes: vec![
+            ProbeSpec {
+                name: "hb-tolerated-future".into(),
+                scope: ProbeScope::Readiness,
+                timeout_ms: 1000,
+                target: ProbeTarget::Heartbeat {
+                    path: tolerated_future_path.display().to_string(),
+                    max_age_secs: 15,
+                    max_future_skew_secs: 5,
+                },
+            },
+            ProbeSpec {
+                name: "hb-empty-touch".into(),
+                scope: ProbeScope::Readiness,
+                timeout_ms: 1000,
+                target: ProbeTarget::Heartbeat {
+                    path: empty_touch_path.display().to_string(),
+                    max_age_secs: 15,
+                    max_future_skew_secs: 5,
+                },
+            },
+        ],
+    };
+    ok_cfg.validate().unwrap();
+
+    let (ok_base_url, ok_shutdown, ok_runner, ok_server) = spawn_agent_http(ok_cfg).await;
+    let ok_res = client
+        .get(format!("{ok_base_url}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), 200);
+    let ok_body: HealthResponse = serde_json::from_str(&ok_res.text().await.unwrap()).unwrap();
+    assert_eq!(ok_body.status, "ok");
+    assert!(ok_body.checks.iter().all(|c| c.ok));
+
+    let _ = ok_shutdown.send(true);
+    let _ = ok_runner.await;
+    ok_server.abort();
 }

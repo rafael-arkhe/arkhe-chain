@@ -375,7 +375,11 @@ def build_and_smoke_unified_release(
 
     dockerfile_text = dockerfile_dst.read_text(encoding="utf-8")
     compose_text = compose_dst.read_text(encoding="utf-8")
-    if "USER nobody" not in dockerfile_text or "FROM rust:" not in dockerfile_text:
+    has_nonroot_user = any(
+        token in dockerfile_text
+        for token in ("USER nonroot:nonroot", "USER 65532:65532", "USER nobody")
+    )
+    if not has_nonroot_user or "FROM rust:" not in dockerfile_text:
         raise RuntimeError("Smoke test Docker falhou: Dockerfile fora do perfil endurecido.")
     if "internal: true" not in compose_text or "healthcheck:" not in compose_text:
         raise RuntimeError("Smoke test Compose falhou: compose.yaml sem rede interna/healthcheck.")

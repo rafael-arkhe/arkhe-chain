@@ -322,3 +322,41 @@ def test_local_serving_contract_binding_validates_optional_optimization_profile(
     wrong_type_binding = replace(valid_binding, optimization_profile={"invalid": True})  # type: ignore[arg-type]
     with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:.*SS-I8"):
         wrong_type_binding.validate()
+
+
+def test_f01_sha256_digest_rejects_internal_whitespace_and_uppercase_hex() -> None:
+    """Regra F0.1: digests SHA-256 devem ter exatamente 64 hex ASCII minúsculos, sem whitespace interno."""
+    base = _valid_full_profile()
+    malformed_digests: tuple[object, ...] = (
+        "sha256:aa" + (" " * 60) + "bb",
+        "aa" + (" " * 60) + "bb",
+        "sha256:aa" + ("\t" * 60) + "bb",
+        "sha256:aa" + ("\n" * 60) + "bb",
+        "sha256:aa" + ("\r" * 60) + "bb",
+        "sha256:" + ("A" * 64),
+        "A" * 64,
+        123,
+    )
+
+    for bad_digest in malformed_digests:
+        bad_profile = replace(
+            base,
+            speculative_decoding=replace(
+                base.speculative_decoding,
+                draft_model_digest=bad_digest,  # type: ignore[arg-type]
+            ),
+        )
+        with pytest.raises(ServingOptimizationContractError, match="FAIL_CLOSED:"):
+            bad_profile.validate(context_tokens=8192, backend="vllm")
+
+        bad_binding = LocalServingContractBinding(
+            backend="vllm",
+            model_id="qwen2.5-27b-4bit",
+            model_profile="27b-4bit",
+            model_digest="sha256:" + ("a" * 64),
+            context_tokens=8192,
+            max_output_tokens=1024,
+            optimization_profile=bad_profile,
+        )
+        with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:.*SS-I8"):
+            bad_binding.validate()

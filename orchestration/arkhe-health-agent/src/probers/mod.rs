@@ -17,11 +17,8 @@ pub const MAX_HTTP_PROBE_BODY_BYTES: usize = 64 * 1024;
 /// Limite maximo (64 KiB) para leitura de resposta em sondas de socket Unix (*fail-closed*).
 pub const MAX_UNIX_PROBE_RESPONSE_BYTES: usize = 64 * 1024;
 
-/// Limite maximo (4 KiB) para leitura do arquivo de heartbeat (*fail-closed*).
+/// Limite maximo (4 KiB) para leitura de arquivos de heartbeat (*fail-closed*).
 pub const MAX_HEARTBEAT_FILE_BYTES: usize = 4 * 1024;
-
-/// Tolerancia maxima (em segundos) para clock skew futuro em timestamps de heartbeat.
-pub const MAX_HEARTBEAT_FUTURE_SKEW_SECS: i64 = 5;
 
 /// Resultado retornado por um `Prober` individual antes de receber metadados de latencia.
 #[derive(Debug, Clone)]
@@ -120,15 +117,18 @@ pub fn build_probers(specs: &[ProbeSpec]) -> Result<Vec<Arc<dyn Prober>>, String
                 dsn_env.clone(),
                 query.clone(),
             )?),
-            ProbeTarget::Heartbeat { path, max_age_secs } => {
-                Arc::new(heartbeat::HeartbeatProber::new(
-                    spec.name.clone(),
-                    spec.scope,
-                    timeout,
-                    path.clone(),
-                    *max_age_secs,
-                ))
-            }
+            ProbeTarget::Heartbeat {
+                path,
+                max_age_secs,
+                max_future_skew_secs,
+            } => Arc::new(heartbeat::HeartbeatProber::new(
+                spec.name.clone(),
+                spec.scope,
+                timeout,
+                path.clone(),
+                *max_age_secs,
+                *max_future_skew_secs,
+            )),
         };
         out.push(prober);
     }
