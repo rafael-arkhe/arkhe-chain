@@ -21,6 +21,7 @@ pub const MAX_MLDSA65_KEY_FILE_BYTES: usize = 16 * 1024;
 pub const MAX_ED25519_KEY_FILE_BYTES: usize = 256;
 
 static SECRET_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static RECONCILE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Sincroniza o descritor do diretório pai (`fsync`) para garantir durabilidade de arquivos
 /// recém-criados ou substituídos atomicamente.
@@ -275,7 +276,6 @@ struct AnchorRecordLine<'a> {
 
 /// Linha JSONL deserializada em modo estrito F0.1 (`#[serde(deny_unknown_fields)]`)
 /// para reconciliação fail-closed em [`FileAnchorStore::reconcile_with_wal_tip`].
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AnchorRecordLineOwned {
@@ -436,24 +436,39 @@ impl AnchorPersistence for FileAnchorStore {
         let mut reconciled_orphans: usize = 0;
 
         for (idx, line) in non_empty.iter().enumerate() {
-            let parsed: Result<serde_json::Value, _> = serde_json::from_str(line);
-            match parsed
-                .ok()
-                .and_then(|v| v.get("leaf_index").and_then(|n| n.as_u64()))
-            {
-                Some(leaf_idx) => {
-                    if (leaf_idx as usize) < committed_leaf_count {
+            match serde_json::from_str::<AnchorRecordLineOwned>(line) {
+                Ok(record) => {
+                    if record.record_hash.trim().is_empty()
+                        || record.mmr_root.trim().is_empty()
+                        || record.anchor_ref.trim().is_empty()
+                        || record.anchor_ref == "PENDING_ANCHOR"
+                    {
+                        return Err(format!(
+                            "registro de âncora inválido na linha {} de '{}' (fail-closed)",
+                            idx + 1,
+                            self.path.display()
+                        ));
+                    }
+                    let leaf_idx = usize::try_from(record.leaf_index).map_err(|_| {
+                        format!(
+                            "leaf_index fora de faixa ({}) na linha {} de '{}' (fail-closed)",
+                            record.leaf_index,
+                            idx + 1,
+                            self.path.display()
+                        )
+                    })?;
+                    if leaf_idx < committed_leaf_count {
                         retained.push(line);
                     } else {
                         reconciled_orphans = reconciled_orphans.saturating_add(1);
                     }
                 }
-                None => {
-                    if idx + 1 == total {
+                Err(err) => {
+                    if idx + 1 == total && err.is_eof() {
                         reconciled_orphans = reconciled_orphans.saturating_add(1);
                     } else {
                         return Err(format!(
-                            "registro de âncora corrompido na linha {} de '{}' (fail-closed)",
+                            "registro de âncora corrompido ou fora do esquema F0.1 na linha {} de '{}' (fail-closed): {err}",
                             idx + 1,
                             self.path.display()
                         ));
@@ -463,46 +478,66 @@ impl AnchorPersistence for FileAnchorStore {
         }
 
         if reconciled_orphans > 0 {
-            let tmp_name = format!(
-                "{}.reconcile.{}.tmp",
-                self.path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("anchor"),
-                std::process::id()
-            );
-            let tmp_path = self.path.with_file_name(tmp_name);
-            {
+            let base_name = self
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "FAIL_CLOSED: caminho de âncora '{}' sem nome de arquivo válido",
+                        self.path.display()
+                    )
+                })?;
+
+            let mut opened: Option<(PathBuf, File)> = None;
+            for _ in 0..16 {
+                let seq = RECONCILE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let tmp_name = format!(".{base_name}.reconcile.{}.{seq}.tmp", std::process::id());
+                let tmp_path = self.path.with_file_name(tmp_name);
                 let mut tmp_options = OpenOptions::new();
-                tmp_options.create(true).write(true).truncate(true);
+                tmp_options.write(true).create_new(true);
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::OpenOptionsExt;
                     tmp_options.mode(0o600);
                 }
-                let mut tmp_file = tmp_options.open(&tmp_path).map_err(|e| {
-                    format!(
-                        "falha ao criar arquivo temporário de reconciliação '{}': {e}",
-                        tmp_path.display()
-                    )
-                })?;
-                for line in &retained {
-                    tmp_file
-                        .write_all(line.as_bytes())
-                        .and_then(|_| tmp_file.write_all(b"\n"))
-                        .map_err(|e| {
-                            format!(
-                                "falha ao gravar arquivo temporário de reconciliação '{}': {e}",
-                                tmp_path.display()
-                            )
-                        })?;
+                match tmp_options.open(&tmp_path) {
+                    Ok(file) => {
+                        opened = Some((tmp_path, file));
+                        break;
+                    }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        return Err(format!(
+                            "falha ao criar arquivo temporário de reconciliação '{}': {e}",
+                            tmp_path.display()
+                        ));
+                    }
                 }
-                tmp_file.sync_all().map_err(|e| {
-                    format!(
-                        "falha ao sincronizar arquivo temporário de reconciliação '{}': {e}",
-                        tmp_path.display()
-                    )
-                })?;
+            }
+
+            let (tmp_path, mut tmp_file) = opened.ok_or_else(|| {
+                format!(
+                    "FAIL_CLOSED: esgotadas tentativas para criar arquivo temporário de reconciliação de '{}'",
+                    self.path.display()
+                )
+            })?;
+
+            let write_and_sync = (|| -> Result<(), std::io::Error> {
+                for line in &retained {
+                    tmp_file.write_all(line.as_bytes())?;
+                    tmp_file.write_all(b"\n")?;
+                }
+                tmp_file.sync_all()
+            })();
+            drop(tmp_file);
+            if let Err(e) = write_and_sync {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "falha ao gravar/sincronizar arquivo temporário de reconciliação '{}': {e}",
+                    tmp_path.display()
+                ));
             }
             std::fs::rename(&tmp_path, &self.path).map_err(|e| {
                 let _ = std::fs::remove_file(&tmp_path);
@@ -685,6 +720,12 @@ fn execute_persist_append_blocking(
     anchor: &dyn AnchorPersistence,
     payload: PersistAppendPayload,
 ) -> Result<String, EvidentialError> {
+    let leaf_index_i64 = i64::try_from(payload.next_leaf_index).map_err(|_| {
+        EvidentialError::WalSqlite(format!(
+            "overflow de leaf_index ao persistir no WAL evidencial: {}",
+            payload.next_leaf_index
+        ))
+    })?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
@@ -699,7 +740,7 @@ fn execute_persist_append_blocking(
             payload.envelope_json,
             payload.workload_identity_json,
             payload.mmr_root_hex,
-            i64::try_from(payload.next_leaf_index).unwrap_or(i64::MAX),
+            leaf_index_i64,
             "PENDING_ANCHOR",
         ],
     )
@@ -755,7 +796,15 @@ fn execute_load_persisted_meta_blocking(
     workload_identity
         .validate()
         .map_err(|e| EvidentialError::InvalidWorkloadIdentity(e.to_string()))?;
-    let leaf_index = usize::try_from(leaf_idx).unwrap_or(0);
+    let leaf_index = usize::try_from(leaf_idx).map_err(|_| {
+        EvidentialError::WalSqlite(format!("leaf_index inválido no WAL evidencial: {leaf_idx}"))
+    })?;
+    if anchor_ref.trim().is_empty() || anchor_ref == "PENDING_ANCHOR" {
+        return Err(EvidentialError::WalSqlite(format!(
+            "anchor_ref inválido ou pendente no WAL evidencial para record_hash={}",
+            record_hash.to_hex()
+        )));
+    }
     Ok((
         Digest32(root_arr),
         leaf_index,

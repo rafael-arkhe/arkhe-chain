@@ -680,3 +680,197 @@ fn ledger_rejects_out_of_range_u64_and_negative_sqlite_integers_fail_closed() {
         Some(genesis)
     );
 }
+
+#[tokio::test]
+async fn evidential_service_open_rejects_tampered_mmr_root_leaf_index_or_pending_anchor_fail_closed(
+) {
+    use std::sync::Arc;
+
+    use arkhe_attestation_daemon::{
+        EvidentialError, EvidentialService, EvidentialSigningKey, FileAnchorStore,
+    };
+    use arkhe_core::{WorkloadAttestationKind, WorkloadIdentity};
+    use arkhe_wormgraph::WormGraph;
+
+    let tmp = tempfile::tempdir().expect("criar diretório temporário");
+    let db_path = tmp.path().join("evidential_tamper.sqlite");
+    let key_path = tmp.path().join("evidential_tamper.mldsa65");
+    let anchor_path = tmp.path().join("evidential_tamper.anchor.jsonl");
+
+    let wi = WorkloadIdentity::new(
+        "spiffe://arkhe.local/ns/evidential/sa/tamper-check".to_string(),
+        make_digest(b"EV:WI:BIN", b"tamper-check"),
+        Some(make_digest(b"EV:WI:MODEL", b"tamper-check")),
+        WorkloadAttestationKind::Tee,
+        make_digest(b"EV:WI:QUOTE", b"tamper-check"),
+    )
+    .expect("WorkloadIdentity válida");
+
+    let env_1 = WormGraph::build_canonical_envelope(
+        "evidential.wal.check",
+        make_digest(b"EV:SUBJECT", b"subject-1"),
+        make_digest(b"EV:PAYLOAD", b"record-1"),
+        None,
+        Vec::new(),
+    );
+    let env_2 = WormGraph::build_canonical_envelope(
+        "evidential.wal.check",
+        make_digest(b"EV:SUBJECT", b"subject-2"),
+        make_digest(b"EV:PAYLOAD", b"record-2"),
+        None,
+        vec![env_1.record_hash],
+    );
+
+    {
+        let key = EvidentialSigningKey::load_or_create(&key_path)
+            .expect("gerar chave ML-DSA-65 de teste");
+        let anchor = Arc::new(FileAnchorStore::new(anchor_path.clone()));
+        let service = EvidentialService::open(&db_path, key, anchor)
+            .await
+            .expect("abrir EvidentialService inicial");
+        let r1 = service
+            .append(env_1.clone(), Some(wi.clone()))
+            .await
+            .expect("persistir registro evidencial 1");
+        let r2 = service
+            .append(env_2.clone(), Some(wi.clone()))
+            .await
+            .expect("persistir registro evidencial 2");
+        assert_eq!(r1.leaf_index, 0);
+        assert_eq!(r2.leaf_index, 1);
+    }
+
+    let raw_conn = Connection::open(&db_path).expect("abrir SQLite evidencial direto");
+    let (seq_2, orig_record_hash, orig_mmr_root, orig_leaf_index, orig_anchor_ref): (
+        i64,
+        String,
+        String,
+        i64,
+        String,
+    ) = raw_conn
+        .query_row(
+            "SELECT seq, record_hash, mmr_root, leaf_index, anchor_ref FROM evidential_records ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .expect("ler segunda linha persistida");
+
+    let expect_open_wal_err = |case: &'static str| {
+        let db_path = db_path.clone();
+        let key_path = key_path.clone();
+        let anchor_path = anchor_path.clone();
+        Box::pin(async move {
+            let key = EvidentialSigningKey::load_or_create(&key_path).expect("recarregar chave");
+            let anchor = Arc::new(FileAnchorStore::new(anchor_path));
+            let err = match EvidentialService::open(&db_path, key, anchor).await {
+                Ok(_) => panic!("{case} deve falhar fechado na abertura"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, EvidentialError::WalSqlite(_)),
+                "esperado EvidentialError::WalSqlite para {case}, obtido: {err:?}"
+            );
+        })
+    };
+
+    // 1. Bit-flip em mmr_root deve falhar fechado com EvidentialError::WalSqlite.
+    let mut flipped_root = orig_mmr_root.clone().into_bytes();
+    flipped_root[0] = if flipped_root[0] == b'0' { b'1' } else { b'0' };
+    let flipped_root = String::from_utf8(flipped_root).expect("hex válido");
+    raw_conn
+        .execute(
+            "UPDATE evidential_records SET mmr_root = ?1 WHERE seq = ?2",
+            rusqlite::params![flipped_root, seq_2],
+        )
+        .expect("injetar bit-flip em mmr_root");
+    expect_open_wal_err("bit-flip em mmr_root").await;
+
+    // 2. Restaura mmr_root e injeta leaf_index = -1.
+    raw_conn
+        .execute(
+            "UPDATE evidential_records SET mmr_root = ?1, leaf_index = -1 WHERE seq = ?2",
+            rusqlite::params![orig_mmr_root, seq_2],
+        )
+        .expect("injetar leaf_index negativo");
+    expect_open_wal_err("leaf_index = -1").await;
+
+    // 3. Restaura leaf_index e injeta anchor_ref = 'PENDING_ANCHOR'.
+    raw_conn
+        .execute(
+            "UPDATE evidential_records SET leaf_index = ?1, anchor_ref = 'PENDING_ANCHOR' WHERE seq = ?2",
+            rusqlite::params![orig_leaf_index, seq_2],
+        )
+        .expect("injetar PENDING_ANCHOR");
+    expect_open_wal_err("anchor_ref = 'PENDING_ANCHOR'").await;
+
+    // 4. Restaura anchor_ref e injeta divergência em record_hash.
+    let mut flipped_rec = orig_record_hash.clone().into_bytes();
+    flipped_rec[0] = if flipped_rec[0] == b'0' { b'1' } else { b'0' };
+    let flipped_rec = String::from_utf8(flipped_rec).expect("hex válido");
+    raw_conn
+        .execute(
+            "UPDATE evidential_records SET anchor_ref = ?1, record_hash = ?2 WHERE seq = ?3",
+            rusqlite::params![orig_anchor_ref, flipped_rec, seq_2],
+        )
+        .expect("injetar divergência em record_hash");
+    expect_open_wal_err("record_hash divergente").await;
+
+    // 5. Restaura record_hash original e comprova que a reabertura volta a passar.
+    raw_conn
+        .execute(
+            "UPDATE evidential_records SET record_hash = ?1 WHERE seq = ?2",
+            rusqlite::params![orig_record_hash, seq_2],
+        )
+        .expect("restaurar record_hash original");
+    drop(raw_conn);
+
+    let reopened_len = Box::pin(async {
+        let key = EvidentialSigningKey::load_or_create(&key_path).expect("recarregar chave");
+        let anchor = Arc::new(FileAnchorStore::new(anchor_path));
+        let reopened = EvidentialService::open(&db_path, key, anchor)
+            .await
+            .expect("reabertura após restauração do WAL íntegro deve passar");
+        reopened.mmr_state().await.1
+    })
+    .await;
+    assert_eq!(reopened_len, 2);
+}
+
+#[test]
+fn file_anchor_store_reconcile_rejects_unknown_json_fields_fail_closed() {
+    use arkhe_attestation_daemon::{AnchorPersistence, FileAnchorStore};
+
+    let tmp = tempfile::tempdir().expect("criar diretório temporário de âncoras");
+    let anchor_path = tmp.path().join("f01_strict.anchor.jsonl");
+    let store = FileAnchorStore::new(anchor_path.clone());
+
+    for leaf_idx in 0..3usize {
+        let rec = make_digest(b"F01:REC", format!("leaf-{leaf_idx}").as_bytes());
+        let root = make_digest(b"F01:ROOT", format!("root-{leaf_idx}").as_bytes());
+        store
+            .persist_anchor(rec, root, leaf_idx)
+            .expect("persistir linha válida de âncora");
+    }
+
+    // Injeta campo extra F0.1 em linha intermediária do arquivo .anchor.
+    let original = fs::read_to_string(&anchor_path).expect("ler arquivo de âncora");
+    let mut lines: Vec<String> = original.lines().map(String::from).collect();
+    assert_eq!(lines.len(), 3);
+    let mut middle: serde_json::Value =
+        serde_json::from_str(&lines[1]).expect("parse da linha intermediária");
+    middle
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("unexpected_f01_field".to_string(), serde_json::json!(true));
+    lines[1] = serde_json::to_string(&middle).expect("serializar linha adulterada");
+    fs::write(&anchor_path, format!("{}\n", lines.join("\n")))
+        .expect("gravar arquivo de âncora com campo desconhecido");
+
+    let err = store
+        .reconcile_with_wal_tip(2)
+        .expect_err("campo extra F0.1 em linha intermediária deve ser rejeitado fail-closed");
+    assert!(
+        err.contains("fail-closed") && err.contains("unexpected_f01_field"),
+        "esperado erro fail-closed mencionando campo desconhecido F0.1, obtido: {err}"
+    );
+}
