@@ -6816,6 +6816,38 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     assert.ok(agiStudioSrc.includes(token), `components/usf-agi-studio.tsx deve conter "${token}"`);
   }
 
+  // 7. Paridade cirúrgica com app/usf/page.tsx: tipos discriminados, triggerBlobDownload fail-closed e onCopyError obrigatório
+  assert.match(
+    agiStudioSrc,
+    /export\s+type\s+AgiExportFeedback\s*=/,
+    'components/usf-agi-studio.tsx deve declarar o tipo discriminado AgiExportFeedback',
+  );
+  assert.match(
+    agiStudioSrc,
+    /export\s+type\s+CopyFeedbackState\s*=/,
+    'components/usf-agi-studio.tsx deve declarar o tipo discriminado CopyFeedbackState',
+  );
+  assert.match(
+    agiStudioSrc,
+    /function\s+handleExportAgiJcs\s*\(\)\s*\{[\s\S]*?const\s+downloaded\s*=\s*triggerBlobDownload\([\s\S]*?if\s*\(\s*!downloaded\s*\)\s*\{[\s\S]*?setAgiExportFeedback\(\s*\{\s*kind:\s*'err'[\s\S]*?setLiveMessage\([\s\S]*?return;/,
+    'handleExportAgiJcs deve verificar o retorno booleano de triggerBlobDownload e emitir erro explícito em pt-BR sem anunciar sucesso quando false',
+  );
+  assert.ok(
+    agiStudioSrc.includes('role="alert"'),
+    'components/usf-agi-studio.tsx deve renderizar alerta visível com role="alert" para falhas de exportação e área de transferência',
+  );
+  const copyButtonBlocks = agiStudioSrc.match(/<CopyButton\b[\s\S]*?\/>/g) ?? [];
+  assert.ok(
+    copyButtonBlocks.length >= 2,
+    'components/usf-agi-studio.tsx deve renderizar os dois <CopyButton> no Inspetor de Evidência',
+  );
+  for (const [idx, block] of copyButtonBlocks.entries()) {
+    assert.ok(
+      block.includes('onCopyError='),
+      `CopyButton #${idx + 1} em components/usf-agi-studio.tsx não pode omitir onCopyError`,
+    );
+  }
+
   const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
   assert.ok(usfPageSrc.includes('UsfAgiStudio'), 'app/usf/page.tsx deve montar UsfAgiStudio');
 });
@@ -6898,6 +6930,33 @@ test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos 
     usfPageSrc,
     /<Digest\s+value=\{gate\.evidence_digest\}\s+compact\s*\/>/,
     'app/usf/page.tsx deve renderizar evidence_digest com <Digest value={gate.evidence_digest} compact />',
+  );
+
+  const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+  assert.match(
+    agiStudioSrc,
+    /import\s*\{[\s\S]*?\bDigest\b[\s\S]*?\}\s*from\s*'@\/components\/ui'/,
+    'components/usf-agi-studio.tsx deve importar Digest de @/components/ui',
+  );
+  assert.equal(
+    /evidence_digest\.slice\([^)]*\)\s*\}\.\.\./.test(agiStudioSrc),
+    false,
+    'components/usf-agi-studio.tsx não pode truncar evidence_digest com .slice(...) seguido de reticências literais',
+  );
+  assert.equal(
+    /agievm_replay_digest\.slice\([^)]*\)\s*\}\.\.\./.test(agiStudioSrc),
+    false,
+    'components/usf-agi-studio.tsx não pode truncar agievm_replay_digest com .slice(...) seguido de reticências literais',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{gate\.evidence_digest\}\s+compact\s*\/>/,
+    'components/usf-agi-studio.tsx deve renderizar evidence_digest com <Digest value={gate.evidence_digest} compact />',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{m\.agievm_replay_digest\}\s+compact\s*\/>/,
+    'components/usf-agi-studio.tsx deve renderizar agievm_replay_digest com <Digest value={m.agievm_replay_digest} compact />',
   );
 });
 
