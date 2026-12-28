@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ipaddress
 import math
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -50,13 +51,6 @@ FORBIDDEN_IP_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
     ipaddress.IPv6Network("::ffff:0:0/96"),  # IPv4-mapped IPv6
     ipaddress.IPv6Network("64:ff9b::/96"),  # NAT64 (RFC 6052)
     ipaddress.IPv6Network("fd00:ec2::254/128"),  # AWS IMDSv2 IPv6
-)
-_BLOCKED_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = frozenset(
-    {
-        ipaddress.ip_address("169.254.169.254"),
-        ipaddress.ip_address("fd00:ec2::254"),
-        ipaddress.ip_address("100.100.100.200"),
-    }
 )
 
 
@@ -134,13 +128,48 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _parse_ip(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    candidate = hostname.split("%", 1)[0]
     try:
-        ip = ipaddress.ip_address(hostname)
+        return ipaddress.ip_address(candidate)
     except ValueError:
         return None
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return ip.ipv4_mapped
-    return ip
+
+
+def _is_forbidden_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_loopback: bool,
+) -> bool:
+    if any(ip.version == net.version and ip in net for net in FORBIDDEN_IP_NETWORKS):
+        return True
+    if ip.is_loopback:
+        return not allow_loopback
+    return (
+        ip.is_private or ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved
+    )
+
+
+def _resolve_host_ips(
+    host: str,
+    port: int,
+    resolver: DnsResolver | None,
+) -> tuple[str, ...]:
+    try:
+        if resolver is None:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            raw_ips: Iterable[str] = (str(info[4][0]) for info in infos)
+        else:
+            raw_ips = resolver(host, port)
+        deduped = tuple(dict.fromkeys(str(addr).strip() for addr in raw_ips if str(addr).strip()))
+    except OSError as exc:
+        raise HttpEgressError(
+            f"FAIL_CLOSED: falha na resolução DNS para o destino de egress {host!r}: {exc}"
+        ) from exc
+    if not deduped:
+        raise HttpEgressError(
+            f"FAIL_CLOSED: resolução DNS retornou lista vazia para o destino de egress {host!r}"
+        )
+    return deduped
 
 
 def validate_egress_url(
@@ -167,7 +196,6 @@ def validate_egress_url(
     - `http://` fora de loopback (ou qualquer loopback quando
       `allow_loopback_http=False`).
     """
-    del resolver
     if not isinstance(url, str) or not url.strip():
         raise HttpEgressError("FAIL_CLOSED: URL de egress ausente ou vazia")
     if any(ch in url for ch in ("\r", "\n", "\x00")):
@@ -187,9 +215,10 @@ def validate_egress_url(
         raise HttpEgressError("FAIL_CLOSED: URL de egress sem hostname válido")
 
     try:
-        _ = parsed.port
+        parsed_port = parsed.port
     except ValueError as exc:
         raise HttpEgressError(f"FAIL_CLOSED: porta inválida na URL de egress: {exc}") from exc
+    port = parsed_port if parsed_port is not None else (443 if scheme == "https" else 80)
 
     host = raw_host.rstrip(".").lower()
     if host in _BLOCKED_METADATA_HOSTS:
@@ -198,19 +227,30 @@ def validate_egress_url(
         )
 
     ip = _parse_ip(host)
-    if ip is not None:
-        if ip in _BLOCKED_METADATA_IPS or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
-            raise HttpEgressError(
-                f"FAIL_CLOSED: endereço IP bloqueado pela política de egress: {raw_host!r}"
-            )
-
-    is_loopback = (
+    is_explicit_loopback = (
         host == "localhost" or host.endswith(".localhost") or (ip is not None and ip.is_loopback)
     )
-    if scheme == "http" and not (allow_loopback_http and is_loopback):
+    if scheme == "http" and not (allow_loopback_http and is_explicit_loopback):
         raise HttpEgressError(
             f"FAIL_CLOSED: HTTP em texto claro fora de loopback é proibido: {raw_host!r}"
         )
+
+    if ip is not None:
+        if _is_forbidden_ip(ip, allow_loopback=allow_loopback_http):
+            raise HttpEgressError(
+                f"FAIL_CLOSED: endereço IP bloqueado pela política de egress: {raw_host!r}"
+            )
+    else:
+        resolved_addrs = _resolve_host_ips(host, port, resolver)
+        allow_loopback_for_host = allow_loopback_http and is_explicit_loopback
+        for addr in resolved_addrs:
+            resolved_ip = _parse_ip(addr)
+            if resolved_ip is None or _is_forbidden_ip(
+                resolved_ip, allow_loopback=allow_loopback_for_host
+            ):
+                raise HttpEgressError(
+                    f"FAIL_CLOSED: DNS para {raw_host!r} resolveu para endereço IP proibido: {addr!r}"
+                )
 
     return url
 
@@ -244,7 +284,7 @@ def fetch_bounded_bytes(
     url = request.full_url if isinstance(request, urllib.request.Request) else str(request)
     validate_egress_url(url, allow_loopback_http=allow_loopback_http, resolver=resolver)
 
-    opener = urllib.request.build_opener(NoRedirectHandler)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler)
     with opener.open(request, timeout=timeout_secs) as response:
         status = int(getattr(response, "status", 200))
         payload = read_bounded_bytes(response, max_bytes=max_bytes)
