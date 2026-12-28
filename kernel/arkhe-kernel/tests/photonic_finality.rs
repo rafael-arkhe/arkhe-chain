@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 
 struct StaticAllowPolicy;
@@ -1781,6 +1781,64 @@ fn workspace_root() -> PathBuf {
         .expect("deve resolver raiz do workspace Cargo")
 }
 
+#[allow(dead_code)]
+fn external_verifier_bin() -> &'static Path {
+    static EXTERNAL_VERIFIER_BIN: OnceLock<PathBuf> = OnceLock::new();
+    EXTERNAL_VERIFIER_BIN
+        .get_or_init(|| {
+            let root = workspace_root();
+            let manifest_path = root.join("verification/crates/photonic-h5-verifier/Cargo.toml");
+            assert!(
+                manifest_path.is_file(),
+                "manifesto do verificador externo ausente em {}",
+                manifest_path.display()
+            );
+
+            let output = Command::new(env!("CARGO"))
+                .current_dir(&root)
+                .args([
+                    "build",
+                    "-p",
+                    "photonic-h5-verifier",
+                    "--locked",
+                    "--message-format=json",
+                ])
+                .output()
+                .expect("falha ao invocar cargo build -p photonic-h5-verifier");
+            assert!(
+                output.status.success(),
+                "falha ao compilar o binário independente photonic-h5-verifier: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            let stdout =
+                String::from_utf8(output.stdout).expect("saída JSON do cargo deve ser UTF-8");
+            for line in stdout.lines() {
+                if let Ok(msg) = serde_json::from_str::<Value>(line) {
+                    if msg.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
+                        && msg
+                            .get("target")
+                            .and_then(|t| t.get("name"))
+                            .and_then(Value::as_str)
+                            == Some("photonic-h5-verifier")
+                    {
+                        if let Some(exe) = msg.get("executable").and_then(Value::as_str) {
+                            let bin_path = PathBuf::from(exe);
+                            assert!(
+                                bin_path.is_file(),
+                                "binário compilado photonic-h5-verifier não encontrado em {}",
+                                bin_path.display()
+                            );
+                            return bin_path;
+                        }
+                    }
+                }
+            }
+            panic!("cargo build não retornou o caminho do executável photonic-h5-verifier");
+        })
+        .as_path()
+}
+
 fn compile_and_locate_external_verifier() -> PathBuf {
     let root = workspace_root();
     let manifest_path = root.join("verification/crates/photonic-h5-verifier/Cargo.toml");
@@ -1838,7 +1896,7 @@ fn invoke_photonic_h5_verifier(
     extra_args: &[&str],
 ) -> (bool, Value) {
     let mut cmd = Command::new(verifier_bin);
-    cmd.args(["--bundle", "-", "--verdict-json"]);
+    cmd.args(["--bundle", "-"]);
     for arg in extra_args {
         cmd.arg(arg);
     }
@@ -1848,12 +1906,15 @@ fn invoke_photonic_h5_verifier(
         .stderr(Stdio::piped())
         .spawn()
         .expect("invocar binário canônico photonic-h5-verifier");
-    {
+    if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write as _;
-        let stdin = child.stdin.as_mut().expect("stdin do verificador");
-        stdin
-            .write_all(payload.as_bytes())
-            .expect("escrever bundle H5 no stdin");
+        if let Err(err) = stdin.write_all(payload.as_bytes()) {
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "erro inesperado ao escrever bundle H5 no stdin: {err}"
+            );
+        }
     }
     let output = child.wait_with_output().expect("aguardar verificador H5");
     let stdout = String::from_utf8_lossy(&output.stdout);

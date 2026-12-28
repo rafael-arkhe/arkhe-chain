@@ -3124,4 +3124,121 @@ mod tests {
         assert_eq!(persisted["status"], "PASS");
         let _ = fs::remove_file(&writable_path);
     }
+
+    #[test]
+    fn write_atomic_file_rejects_preexisting_tmp_collision_and_handles_concurrent_writers() {
+        let pid = std::process::id();
+        let test_dir = env::temp_dir().join(format!("photonic-h5-atomic-concurrency-{pid}"));
+        let _ = fs::remove_dir_all(&test_dir);
+        fs::create_dir_all(&test_dir).expect("criar diretório temporário de teste");
+
+        // 1. Pré-existência de `{target}.tmp.{pid}` não pode ser sobrescrita nem removida
+        //    por `write_atomic_file`, garantindo sufixo único (pid + contador atômico).
+        let legacy_target = test_dir.join("legacy-target.json");
+        let legacy_target_str = legacy_target.to_string_lossy().into_owned();
+        let legacy_tmp = format!("{legacy_target_str}.tmp.{pid}");
+        fs::write(&legacy_tmp, b"sentinel-preexisting-tmp")
+            .expect("criar sentinela pré-existente .tmp.<pid>");
+
+        write_atomic_file(&legacy_target_str, b"{\"status\":\"PASS\"}\n")
+            .expect("write_atomic_file deve concluir sem colidir com .tmp.<pid> pré-existente");
+        assert_eq!(
+            fs::read_to_string(&legacy_tmp).expect("sentinela .tmp.<pid> deve permanecer intacta"),
+            "sentinel-preexisting-tmp",
+            "write_atomic_file não deve sobrescrever nem remover arquivo temporário pré-existente"
+        );
+        let _ = fs::remove_file(&legacy_tmp);
+
+        // 2. Escritores concorrentes no mesmo processo gravando `--verdict-json` em arquivo
+        //    compartilhado e em arquivos distintos não podem colidir nem deixar `.tmp.*` órfãos.
+        let (bundle, pubkey) = build_valid_bundle("IETF-204", [77u8; 32]);
+        let bundle_raw = bundle.to_string();
+        let shared_verdict_path = test_dir.join("shared-verdict.json");
+        let shared_verdict_str = shared_verdict_path.to_string_lossy().into_owned();
+
+        let thread_count = 8usize;
+        let iterations = 12usize;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(thread_count);
+            for tid in 0..thread_count {
+                let bundle_ref = bundle_raw.as_str();
+                let pubkey_ref = pubkey.as_str();
+                let shared_ref = shared_verdict_str.as_str();
+                let distinct_path = test_dir
+                    .join(format!("distinct-verdict-{tid}.json"))
+                    .to_string_lossy()
+                    .into_owned();
+                handles.push(scope.spawn(move || {
+                    for _ in 0..iterations {
+                        let shared_args: Vec<String> = vec![
+                            "--bundle".into(),
+                            "-".into(),
+                            "--trusted-pubkey-hex".into(),
+                            pubkey_ref.to_string(),
+                            "--verdict-json".into(),
+                            shared_ref.to_string(),
+                        ];
+                        let (verdict_shared, exit_shared) =
+                            evaluate_cli(&shared_args, bundle_ref.as_bytes());
+                        assert_eq!(
+                            exit_shared,
+                            ExitCode::SUCCESS,
+                            "escrita concorrente compartilhada falhou na thread {tid}: {verdict_shared}"
+                        );
+                        assert_eq!(verdict_shared["status"], "PASS");
+
+                        let distinct_args: Vec<String> = vec![
+                            "--bundle".into(),
+                            "-".into(),
+                            "--trusted-pubkey-hex".into(),
+                            pubkey_ref.to_string(),
+                            "--verdict-json".into(),
+                            distinct_path.clone(),
+                        ];
+                        let (verdict_distinct, exit_distinct) =
+                            evaluate_cli(&distinct_args, bundle_ref.as_bytes());
+                        assert_eq!(
+                            exit_distinct,
+                            ExitCode::SUCCESS,
+                            "escrita concorrente distinta falhou na thread {tid}: {verdict_distinct}"
+                        );
+                        assert_eq!(verdict_distinct["status"], "PASS");
+                    }
+                }));
+            }
+            for handle in handles {
+                handle
+                    .join()
+                    .expect("thread de escrita concorrente não deve entrar em pânico");
+            }
+        });
+
+        let shared_persisted: Value = serde_json::from_str(
+            &fs::read_to_string(&shared_verdict_path).expect("ler veredito compartilhado"),
+        )
+        .expect("veredito compartilhado deve conter JSON íntegro");
+        assert_eq!(shared_persisted["status"], "PASS");
+
+        for tid in 0..thread_count {
+            let distinct_path = test_dir.join(format!("distinct-verdict-{tid}.json"));
+            let distinct_persisted: Value = serde_json::from_str(
+                &fs::read_to_string(&distinct_path).expect("ler veredito distinto"),
+            )
+            .expect("veredito distinto deve conter JSON íntegro");
+            assert_eq!(distinct_persisted["status"], "PASS");
+        }
+
+        let leftover_tmps: Vec<String> = fs::read_dir(&test_dir)
+            .expect("listar diretório temporário de teste")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "nenhum arquivo temporário .tmp.* pode restar após escritas concorrentes: {leftover_tmps:?}"
+        );
+
+        let _ = fs::remove_dir_all(&test_dir);
+    }
 }
