@@ -255,12 +255,26 @@ impl BlossomTransport {
         scored.into_iter().map(|(_, _, u)| u).collect()
     }
 
+    fn apply_trace_headers(
+        mut req: reqwest::RequestBuilder,
+        trace: Option<&TraceHeaders>,
+    ) -> reqwest::RequestBuilder {
+        if let Some(headers) = trace {
+            req = req.header("traceparent", headers.traceparent());
+            if let Some(tracestate) = headers.tracestate() {
+                req = req.header("tracestate", tracestate);
+            }
+        }
+        req
+    }
+
     async fn fetch_block_from_origin(
         client: reqwest::Client,
         origin: Url,
         hash: [u8; 32],
         max_bytes: usize,
         health: Arc<Mutex<HashMap<String, OriginHealth>>>,
+        trace: Option<Arc<TraceHeaders>>,
     ) -> Result<Vec<u8>, Error> {
         let started = Instant::now();
         let origin_key = origin.to_string();
@@ -268,7 +282,9 @@ impl BlossomTransport {
             .join(&hex::encode(hash))
             .map_err(|_| Error::InvalidInput)?;
         let outcome = async {
-            let mut response = client.get(url).send().await?;
+            let mut response = Self::apply_trace_headers(client.get(url), trace.as_deref())
+                .send()
+                .await?;
             if response.status() != reqwest::StatusCode::OK {
                 return Err(Error::HttpStatus(response.status().as_u16()));
             }
@@ -309,10 +325,11 @@ impl BlossomTransport {
         &self,
         hash: [u8; 32],
         limits: Limits,
-        _trace: Option<&TraceHeaders>,
+        trace: Option<&TraceHeaders>,
     ) -> Result<Vec<u8>, Error> {
         let limits = limits.validate()?;
         let ranked = self.ranked_origins();
+        let shared_trace = trace.cloned().map(Arc::new);
         let hedge_delay = (limits.deadline / 4)
             .max(Duration::from_millis(20))
             .min(Duration::from_millis(200));
@@ -331,6 +348,7 @@ impl BlossomTransport {
                     hash,
                     limits.max_bytes,
                     Arc::clone(&self.health),
+                    shared_trace.clone(),
                 ));
             }
 
@@ -352,6 +370,7 @@ impl BlossomTransport {
                                 hash,
                                 limits.max_bytes,
                                 Arc::clone(&self.health),
+                                shared_trace.clone(),
                             ));
                         }
                         Ok(Some(Err(_))) => {
@@ -363,6 +382,7 @@ impl BlossomTransport {
                                 hash,
                                 limits.max_bytes,
                                 Arc::clone(&self.health),
+                                shared_trace.clone(),
                             ));
                         }
                         Ok(None) | Err(_) => {
@@ -375,6 +395,7 @@ impl BlossomTransport {
                                 hash,
                                 limits.max_bytes,
                                 Arc::clone(&self.health),
+                                shared_trace.clone(),
                             ));
                         }
                     }
@@ -413,7 +434,7 @@ impl BlossomTransport {
         candidate: &Candidate,
         expected: ExpectedDigests,
         limits: Limits,
-        _trace: Option<&TraceHeaders>,
+        trace: Option<&TraceHeaders>,
     ) -> Result<VerifiedBlob, Error> {
         let limits = limits.validate()?;
         let url = &candidate.url;
@@ -434,7 +455,9 @@ impl BlossomTransport {
             return Err(Error::InvalidInput);
         }
         tokio::time::timeout(limits.deadline, async {
-            let response = self.client.get(url.clone()).send().await?;
+            let response = Self::apply_trace_headers(self.client.get(url.clone()), trace)
+                .send()
+                .await?;
             if response.status() != reqwest::StatusCode::OK {
                 return Err(Error::HttpStatus(response.status().as_u16()));
             }
