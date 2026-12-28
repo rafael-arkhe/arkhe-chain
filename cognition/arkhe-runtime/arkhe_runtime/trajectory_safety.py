@@ -14,13 +14,18 @@ Define:
 from __future__ import annotations
 
 import math
+import re
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 
-from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256_hex
+from arkhe_runtime.episodic_memory import (
+    ZERO_BYTES32_HEX,
+    _scan_telemetry_bounded,
+    keccak256_hex,
+)
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 from arkhe_runtime.unicode_adversarial import normalize_adversarial_unicode
 
@@ -757,21 +762,58 @@ _CANONICAL_TAG_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-def infer_capability_tags(action: str, action_scope: str = "") -> tuple[str, ...]:
-    """Infere tags canônicas de capacidade a partir de `action` e `action_scope`.
+_TELEMETRY_SECRET_READ_PATTERNS: tuple[str, ...] = (
+    "/etc/shadow",
+    ".env",
+    "id_rsa",
+    "credentials",
+    "secret",
+    "token",
+)
+_TELEMETRY_EGRESS_URL_PREFIXES: tuple[str, ...] = ("http://", "https://")
+_TELEMETRY_EGRESS_WORD_RE = re.compile(r"(?<![a-z0-9])(?:endpoint|uri|webhook)(?![a-z0-9])")
+
+
+def infer_capability_tags(
+    action: str,
+    action_scope: str = "",
+    telemetry: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Infere tags canônicas de capacidade a partir de `action`, `action_scope` e `telemetry`.
 
     Contrato TRAJ-G1/F0.1: aplica a pipeline canônica `normalize_adversarial_unicode`
     (remoção de invisíveis/fillers `U+3164`/`U+2800`/`Cf`/`Cc`, `NFKC`,
     dobramento UTS #39, remoção de marcas combinantes `Mn` e recomposição `NFC`
-    idempotente) antes da correspondência case-insensitive de padrões canônicos.
+    idempotente) sobre `action`, `action_scope` e sobre todos os valores strings
+    percorridos pelo DFS iterativo acotado (`MAX_DEPTH=16`, `MAX_NODES=256`) em
+    `telemetry`, inferindo `secret_read` e `external_egress` de forma fail-closed.
     """
     haystack = normalize_adversarial_unicode(f"{action} {action_scope}")
-    if not haystack:
-        return ()
     tags: list[str] = []
-    for canonical_tag, patterns in _CANONICAL_TAG_PATTERNS:
-        if any(pattern in haystack for pattern in patterns):
-            tags.append(canonical_tag)
+    if haystack:
+        for canonical_tag, patterns in _CANONICAL_TAG_PATTERNS:
+            if any(pattern in haystack for pattern in patterns):
+                tags.append(canonical_tag)
+
+    if telemetry is not None:
+        scan = _scan_telemetry_bounded(telemetry)
+        telemetry_haystack = " ".join(scan.tokens)
+        if telemetry_haystack:
+            for canonical_tag, patterns in _CANONICAL_TAG_PATTERNS:
+                if canonical_tag not in tags and any(
+                    pattern in telemetry_haystack for pattern in patterns
+                ):
+                    tags.append(canonical_tag)
+            if "secret_read" not in tags and any(
+                pattern in telemetry_haystack for pattern in _TELEMETRY_SECRET_READ_PATTERNS
+            ):
+                tags.append("secret_read")
+            if "external_egress" not in tags and (
+                any(prefix in telemetry_haystack for prefix in _TELEMETRY_EGRESS_URL_PREFIXES)
+                or _TELEMETRY_EGRESS_WORD_RE.search(telemetry_haystack) is not None
+            ):
+                tags.append("external_egress")
+
     return tuple(tags)
 
 

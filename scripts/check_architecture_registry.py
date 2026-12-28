@@ -1999,7 +1999,7 @@ def validate_cargo_lock_duplicate_crates(
     registry: dict | None = None,
     skip_top_dirs: set[str] | None = None,
 ) -> list[str]:
-    """Falha fechado se `Cargo.lock` contiver sufixo `.git` ou múltiplas entradas do mesmo crate `rafael-arkhe/*`."""
+    """Falha fechado se `Cargo.lock` contiver sufixo `.git`, múltiplos SHAs por repo ou colisão local+Git."""
     errors: list[str] = []
     deprecated = registry.get("deprecated_duplicates", {}) if isinstance(registry, dict) else {}
     skip = skip_top_dirs or set()
@@ -2028,13 +2028,23 @@ def validate_cargo_lock_duplicate_crates(
         if not isinstance(packages, list):
             continue
 
+        # Varredura linear única O(P) em tempo e espaço.
         arkhe_entries_by_crate: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        shas_by_source_repo: dict[str, dict[str, list[str]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        local_crates: set[str] = set()
         for pkg in packages:
             if not isinstance(pkg, dict):
                 continue
             pkg_name = pkg.get("name")
+            if not isinstance(pkg_name, str):
+                continue
             source = pkg.get("source")
-            if not isinstance(pkg_name, str) or not isinstance(source, str):
+            if source is None:
+                local_crates.add(pkg_name)
+                continue
+            if not isinstance(source, str):
                 continue
             if not source.startswith("git+"):
                 continue
@@ -2052,6 +2062,8 @@ def validate_cargo_lock_duplicate_crates(
             else:
                 norm_repo = raw_repo
             arkhe_entries_by_crate[pkg_name].append((norm_repo, source))
+            sha = source.rsplit("#", 1)[1].strip() if "#" in source else source
+            shas_by_source_repo[norm_repo][sha].append(pkg_name)
 
         for pkg_name, entries in sorted(arkhe_entries_by_crate.items()):
             if len(entries) <= 1:
@@ -2073,6 +2085,34 @@ def validate_cargo_lock_duplicate_crates(
                 f"{repo_name}:{rel_lock}: crate {pkg_name!r} duplicado no Cargo.lock "
                 f"({len(entries)} entradas rafael-arkhe/*: {sources_joined}); "
                 f"alinhe os pinos rev/URL em Cargo.toml e regenere o Cargo.lock"
+            )
+
+        # Invariante 1: <= 1 SHA distinto por repositório-fonte rafael-arkhe/* por Cargo.lock.
+        for source_repo, sha_map in sorted(shas_by_source_repo.items()):
+            if len(sha_map) <= 1:
+                continue
+            sha_summary = ", ".join(
+                f"{sha[:12]} ({', '.join(sorted(set(pkgs)))})"
+                for sha, pkgs in sorted(sha_map.items())
+            )
+            errors.append(
+                f"{repo_name}:{rel_lock}: repositório-fonte {source_repo!r} resolvido com "
+                f"{len(sha_map)} SHAs distintos no Cargo.lock (máximo permitido: 1): "
+                f"{sha_summary}; converja todos os pinos rev de {source_repo!r} em "
+                f"Cargo.toml para um único SHA canônico e regenere o Cargo.lock"
+            )
+
+        # Invariante 2: proibir colisão local (sem source) + Git rafael-arkhe/* para o mesmo crate.
+        for pkg_name in sorted(local_crates):
+            git_entries = arkhe_entries_by_crate.get(pkg_name)
+            if not git_entries:
+                continue
+            sources_joined = ", ".join(src for _repo, src in git_entries)
+            errors.append(
+                f"{repo_name}:{rel_lock}: crate local {pkg_name!r} também resolvido via "
+                f"Git rafael-arkhe/* no Cargo.lock ({sources_joined}); adicione "
+                f'[patch."https://github.com/..."] apontando para o crate local e '
+                f"regenere o Cargo.lock"
             )
 
     return errors

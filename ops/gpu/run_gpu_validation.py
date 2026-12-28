@@ -35,6 +35,16 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS_DIR = str(REPO_ROOT / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import (  # noqa: E402
+    STRICT_JSON_REASON_NON_FINITE,
+    StrictJsonF01Error,
+    loads_strict_json,
+)
+
 ALLOWED_MODES = ("dry-run", "probe", "run", "profile", "kernel-parity")
 CUDA_KERNEL_PATH = Path(__file__).resolve().parent / "kernels" / "tiled_matmul.cu"
 TRITON_MATMUL_PATH = Path(__file__).resolve().parent / "kernels" / "triton_matmul.py"
@@ -238,26 +248,14 @@ class ValidationError(RuntimeError):
     """Erro fail-closed emitido durante validacao de manifesto, hardware ou modelo."""
 
 
-def _reject_non_finite_constant(value: str) -> Any:
-    raise ValidationError(f"valor JSON nao finito: {value}")
-
-
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValidationError(f"chave JSON duplicada: {key!r}")
-        obj[key] = value
-    return obj
-
-
 def parse_strict_json(raw: str) -> Any:
+    """Desserializa JSON estritamente via helper compartilhado F0.1 de `verify_federation_contract`."""
     try:
-        return json.loads(
-            raw,
-            parse_constant=_reject_non_finite_constant,
-            object_pairs_hook=_reject_duplicate_keys,
-        )
+        return loads_strict_json(raw)
+    except StrictJsonF01Error as exc:
+        if exc.reason == STRICT_JSON_REASON_NON_FINITE:
+            raise ValidationError(f"valor JSON nao finito: {exc}") from exc
+        raise ValidationError(f"manifesto JSON invalido: {exc}") from exc
     except json.JSONDecodeError as exc:
         raise ValidationError(f"manifesto JSON invalido: {exc}") from exc
 
