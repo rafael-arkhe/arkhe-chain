@@ -37,7 +37,7 @@ import {
   UI_ERROR_FALLBACK,
   validateRecoveryPasswordPair,
 } from '../lib/client.ts';
-import { resolveHomeViewState } from '../lib/home-view-state.mjs';
+import { HOME_METRIC_ROUTES, resolveHomeViewState } from '../lib/home-view-state.mjs';
 import { canAccessRoute, ROUTE_ACCESS } from '../lib/types.ts';
 import {
   advanceRpcIdempotencyStep,
@@ -5248,6 +5248,67 @@ test('resolveHomeViewState fail-closed under dashboard error', () => {
     homeSrc,
     /dashboard\.isPending\s*\?\s*\(\s*<p\s+className="thinking"/,
     'app/page.tsx não deve manter o ramo aberto dashboard.isPending para a seção de tarefas',
+  );
+
+  // 7. Contrato HOME_METRIC_ROUTES congelado (O(1)) e consumo fail-closed em .metrics
+  assert.equal(
+    Object.isFrozen(HOME_METRIC_ROUTES),
+    true,
+    'HOME_METRIC_ROUTES deve ser congelado via Object.freeze',
+  );
+  assert.deepEqual(
+    HOME_METRIC_ROUTES,
+    {
+      documents: '/documentos',
+      published: '/documentos?state=published',
+      pending: '#minhas-tarefas',
+    },
+    'HOME_METRIC_ROUTES deve mapear os 3 destinos canônicos da Home',
+  );
+  assert.match(
+    homeSrc,
+    /import\s*\{[^}]*\bHOME_METRIC_ROUTES\b[^}]*\}\s*from\s*['"]@\/lib\/home-view-state\.mjs['"]/,
+    'app/page.tsx deve importar HOME_METRIC_ROUTES de @/lib/home-view-state.mjs',
+  );
+  const metricsBlockMatch = homeSrc.match(
+    /<div\s+className="metrics">([\s\S]*?)<\/div>\s*<\/div>/,
+  );
+  assert.ok(
+    metricsBlockMatch,
+    'app/page.tsx deve renderizar o bloco .metrics dentro de .welcome',
+  );
+  const metricsTernaryMatch = metricsBlockMatch[1].match(
+    /viewState\.kind\s*===\s*'ready'\s*\?\s*\(([\s\S]*?)\)\s*:\s*\(([\s\S]*?)\)\s*\}/,
+  );
+  assert.ok(
+    metricsTernaryMatch,
+    'bloco .metrics em app/page.tsx deve condicionar os links estritamente a viewState.kind === "ready"',
+  );
+  const [, readyMetricsBranch, nonReadyMetricsBranch] = metricsTernaryMatch;
+  assert.match(
+    readyMetricsBranch,
+    /<Link\b[^>]*href=\{HOME_METRIC_ROUTES\.documents\}[\s\S]*?DOCUMENTOS/,
+    'ramo ready de .metrics deve envolver DOCUMENTOS em <Link href={HOME_METRIC_ROUTES.documents}>',
+  );
+  assert.match(
+    readyMetricsBranch,
+    /<Link\b[^>]*href=\{HOME_METRIC_ROUTES\.published\}[\s\S]*?PUBLICADOS/,
+    'ramo ready de .metrics deve envolver PUBLICADOS em <Link href={HOME_METRIC_ROUTES.published}>',
+  );
+  assert.match(
+    readyMetricsBranch,
+    /<Link\b[^>]*href=\{HOME_METRIC_ROUTES\.pending\}[\s\S]*?PARA VOCÊ/,
+    'ramo ready de .metrics deve envolver PARA VOCÊ em <Link href={HOME_METRIC_ROUTES.pending}>',
+  );
+  assert.equal(
+    nonReadyMetricsBranch.includes('<Link'),
+    false,
+    'bloco .metrics não deve renderizar <Link> fora de viewState.kind === "ready" (fail-closed)',
+  );
+  assert.match(
+    homeSrc,
+    /<section\s+id="minhas-tarefas"\s+className="panel">/,
+    'app/page.tsx deve declarar id="minhas-tarefas" na seção Minhas tarefas para o destino HOME_METRIC_ROUTES.pending',
   );
 });
 
