@@ -266,6 +266,7 @@ def verify_threshold_matrix_payload(
 
     recomputed_pending = 0
     recomputed_approved = 0
+    recomputed_rejected = 0
     for idx, entry in enumerate(entries, start=1):
         if not isinstance(entry, dict):
             errors.append(f"entrada inválida em threshold-matrix.json no índice #{idx}")
@@ -280,12 +281,17 @@ def verify_threshold_matrix_payload(
         if approval in ("PENDING", "REJECTED"):
             if approval == "PENDING":
                 recomputed_pending += 1
+            else:
+                recomputed_rejected += 1
             if entry.get("approved_value") is not None:
                 errors.append(f"valor fabricado detectado para item {approval} #{entry_id}")
         elif approval == "APPROVED":
             recomputed_approved += 1
-            if entry.get("approved_value") is None:
-                errors.append(f"item APPROVED sem approved_value em #{entry_id}")
+            approved_val = entry.get("approved_value")
+            if not _is_valid_approved_value(approved_val):
+                errors.append(
+                    f"item APPROVED sem approved_value válido em #{entry_id}: {approved_val!r}"
+                )
 
     declared_pending = matrix.get("pending_count")
     if not _is_strict_int(declared_pending) or declared_pending != recomputed_pending:
@@ -301,14 +307,21 @@ def verify_threshold_matrix_payload(
             f"recomputado={recomputed_approved}"
         )
 
-    expected_blocks_promotion = recomputed_pending > 0
+    expected_blocks_promotion = (
+        recomputed_approved < len(entries) or recomputed_pending > 0 or recomputed_rejected > 0
+    )
     declared_blocks_promotion = matrix.get("est_i12_blocks_promotion")
     if (
         not isinstance(declared_blocks_promotion, bool)
         or declared_blocks_promotion is not expected_blocks_promotion
     ):
         if expected_blocks_promotion:
-            errors.append("EST-I12 violado: pending_count > 0 exige est_i12_blocks_promotion=true")
+            errors.append(
+                "EST-I12 violado: entradas não aprovadas "
+                f"(approved={recomputed_approved}/{len(entries)}, "
+                f"pending={recomputed_pending}, rejected={recomputed_rejected}) "
+                "exigem est_i12_blocks_promotion=true"
+            )
         else:
             errors.append(
                 f"est_i12_blocks_promotion divergente: declarado={declared_blocks_promotion!r}, "
