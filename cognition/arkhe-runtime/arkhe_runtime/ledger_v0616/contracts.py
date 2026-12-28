@@ -105,6 +105,9 @@ CANONICAL_FAULT_BOUNDARY_IDS: frozenset[str] = frozenset(
         "tx:DURING_APPEND_FSYNC_ERROR",
         "tx:AFTER_EVENT_APPENDED",
         "tx:AFTER_ANCHOR_HEAD_UPDATED",
+        "rotation:AFTER_ROTATION_INTENT",
+        "rotation:AFTER_ARCHIVE_WRITTEN",
+        "rotation:AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR",
     }
 )
 
@@ -174,7 +177,16 @@ APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH = "APPROVED_RESUME_CURRENT_COMMITMEN
 WITNESS_REQUIRED_FOR_NCA001_CONTROLLED = "WITNESS_REQUIRED_FOR_NCA001_CONTROLLED"
 WITNESS_DIRECTORY_NOT_DISJOINT = "WITNESS_DIRECTORY_NOT_DISJOINT"
 CLI_EVIDENCE_EXECUTION_REQUIRED = "CLI_EVIDENCE_EXECUTION_REQUIRED"
-REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT: int = 16
+REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT: int = 19
+# Re-segmentação / re-ancoragem fail-closed de segmentos rotacionados recuperados (Rank 2):
+# - Na recuperação de um segmento rotacionado (`segment_id = K >= 1`), a autoridade re-ancora o
+#   `SegmentCheckpoint` para `segment_id = 0` e `ledger_id = recovered_ledger_id` preservando a
+#   proveniência imutável do segmento anterior (`prev_segment_file_sha256`, `base_sequence`,
+#   `state_digest`, `anchor_epoch`).
+# - Caso uma rotação seja invocada em segmento recuperado legado sem base 0 (`segment_id > 0`
+#   sem cadeia arquivada contígua `0..segment_id-1`), `_rotate_segment_unlocked()` falha fechado
+#   com `V0617_ROTATION_REQUIRES_RESEGMENTATION` antes de escrever `.rotation_intent.json`.
+V0617_ROTATION_REQUIRES_RESEGMENTATION = "V0617_ROTATION_REQUIRES_RESEGMENTATION"
 PRINCIPAL_REVOKED_REUSE_FORBIDDEN = "PRINCIPAL_REVOKED_REUSE_FORBIDDEN"
 PRINCIPAL_ALREADY_REGISTERED = "PRINCIPAL_ALREADY_REGISTERED"
 PRINCIPAL_ALREADY_REVOKED = "PRINCIPAL_ALREADY_REVOKED"
@@ -578,8 +590,8 @@ class SignedAdversarialResultsAttestation:
     Substitui JSONs não assinados e contagens permissivas (`len(fault_matrix) >= 16`)
     por um envelope criptográfico vinculado a `commit_sha`, `domain_tag` dedicado
     (`ADVERSARIAL_ATTESTATION_DOMAIN_TAG`), conjunto exato `CANONICAL_H173_H184_IDS`
-    (12 checks) e conjunto fechado `CANONICAL_FAULT_BOUNDARY_IDS` (16 fronteiras reais
-    de persistência).
+    (12 checks) e conjunto fechado `CANONICAL_FAULT_BOUNDARY_IDS` (19 fronteiras reais
+    de persistência, incluindo as 3 fronteiras de rotação de segmento).
     """
 
     commit_sha: str
@@ -1591,6 +1603,7 @@ __all__ = [
     "TX_INTENT_SCHEMA",
     "V0617ManifestFailureReason",
     "V0617ManifestVerificationResult",
+    "V0617_ROTATION_REQUIRES_RESEGMENTATION",
     "VALID_ROLES",
     "WITNESS_DIRECTORY_NOT_DISJOINT",
     "WITNESS_REQUIRED_FOR_NCA001_CONTROLLED",

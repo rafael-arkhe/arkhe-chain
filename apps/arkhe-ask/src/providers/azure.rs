@@ -21,8 +21,12 @@ use std::time::Duration;
 
 /// Limite máximo de bytes aceito para respostas JSON do provedor Azure OpenAI.
 pub const MAX_AZURE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Limite máximo de bytes aceito para o prompt enviado ao provedor Azure OpenAI (32 KiB).
+pub const MAX_AZURE_PROMPT_BYTES: usize = 32 * 1024;
+/// Orçamento padrão de janela de contexto (tokens) assumido para o provedor Azure OpenAI.
+pub const DEFAULT_AZURE_CONTEXT_TOKENS: u32 = 8_192;
 /// Janela de contexto padrão (Stage 3 KV) em tokens para o provedor Azure OpenAI.
-pub const DEFAULT_AZURE_MAX_CONTEXT_TOKENS: u32 = 8_192;
+pub const DEFAULT_AZURE_MAX_CONTEXT_TOKENS: u32 = DEFAULT_AZURE_CONTEXT_TOKENS;
 /// Limite padrão de tokens de saída em respostas do provedor Azure OpenAI.
 pub const DEFAULT_AZURE_MAX_OUTPUT_TOKENS: u32 = 512;
 
@@ -65,13 +69,16 @@ struct ChatResponse {
 
 #[derive(Deserialize)]
 struct Choice {
-    finish_reason: Option<String>,
     message: ResponseMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct ResponseMessage {
+    #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
     tool_calls: Option<serde_json::Value>,
 }
 
@@ -165,12 +172,16 @@ impl AzureOpenAiProvider {
         self
     }
 
-    /// Configura o limite máximo de janela de contexto KV (Stage 3) em tokens.
+    /// Configura o teto de janela de contexto (em tokens) usado na validação de orçamento KV.
     pub fn with_max_context_tokens(mut self, max_context_tokens: u32) -> Self {
         self.max_context_tokens = max_context_tokens;
         self
     }
 
+    /// Retorna o teto de janela de contexto configurado (em tokens).
+    pub fn max_context_tokens(&self) -> u32 {
+        self.max_context_tokens
+    }
     fn url(&self, path: &str) -> String {
         let deployment = if path == "embeddings" {
             &self.embedding_deployment

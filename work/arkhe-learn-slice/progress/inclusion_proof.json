@@ -38,20 +38,27 @@
       "feynman_passed": true,
       "consolidated": true
     },
-    "node_id": "ec71a9f2f67d036deb6e0e84adb21fca84074127539deb24ff51f4af5fc62bbd"
+    "memorization_cue": {
+      "error_class": "limite trocado",
+      "chunk_cue": "Fronteira inclusiva vs estrita (<= vs <, >= vs >)",
+      "invariant": "Elementos exatamente na fronteira do intervalo ou laço devem permanecer alcançáveis.",
+      "minimal_counterexample": "binary_search([2], 2): esperado 0, observado -1 com 'while lo < hi'"
+    },
+    "curiosity_hypothesis": null,
+    "node_id": "0fc6e9d8de8a3a87fd6efa5838ed52a40d1cc281d1f00c8fd330ff9d41857d9a"
   },
   "proof": {
     "profile": "AKG-MMR-v2",
     "leaf_index": 7,
     "total_leaves": 80,
     "hashes": [
-      "1f502287401661ab7f36c7439519842c984e3cd8471f38cf7463d17dc3ebca7d",
-      "65daae4c60e5fa507734f57bc0b6266826a81c75c5e86d420ccc5ca9ae12bd58",
-      "1ad93d613c09a04a17b484c8cea57617db6776089da88cbca4231c820ecc98ee",
-      "b14f1237cf13dff4c12d3cfc3c9e419bb5b21d3cc25857ae5521140ca9b6afad",
-      "4058347b34bdf56cd46aa0e16cdf498c62e561435aa052fc50385a5e9c64551f",
-      "d95fa7bc63ba3b3c0458abf861ce55139b696b88ae6171b01b352e4f0ce49a1a",
-      "2b75a469687b5b34bf35cd144ffe717c34b276ca8911abf0f69609eed8862eda"
+      "b13bd75c6f55e80aef8a730c5e3e52734bc643e8f56777c3398ef7bedd3720fe",
+      "59c1dd4f3b635bc34fa48c2e6bd8fa31f40c4dc3383a4ae2b16b863149f32370",
+      "cdde662c133659140ce952db1faf68d733fadbe734f0966fec83528b209059a8",
+      "760f26e4b933ba56b2015d6ce79e8bffae0197ee2cd03fb99056db7f3e28e3a0",
+      "98c101e2d3b7c21a2e17e8d3e9592646dced028a90413d68cb569f75d4faa519",
+      "a3abb9f1d7a2a6f315996e05e34d544135cf7ce8068d1d633384de04a721bfd3",
+      "7f1e2fd13fa868030e91014563f7077c5aa965be405b1b12a642096e3c775238"
     ],
     "directions": [
       "left",
@@ -63,6 +70,6 @@
       "bag_peak_1"
     ]
   },
-  "mmr_root": "b9491b79363ec3b23eb4796dae6b2696c1c660037d80d764f529ff2e0107d5f5",
+  "mmr_root": "ce11dfdd5aed2da4a45e5336e77e34118e17896678d59fa4bbcf24935d071c83",
   "verifica": true
 }

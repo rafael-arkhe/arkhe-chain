@@ -26,7 +26,7 @@ pub use clock::{
 };
 pub use depth::{
     DepthCloudSummary, DepthFilterConfig, DepthFrame, DepthIntrinsics, Point3D, PointCloud3D,
-    DEPTH_CLOUD_SUMMARY_WORDS, MAX_INVALID_DEPTH_RATIO,
+    DEPTH_CLOUD_SUMMARY_WORDS, MAX_INVALID_DEPTH_RATIO, MIN_VOXEL_SIZE_M,
 };
 pub use encoder::{
     EncodingError, FeatureEncoder, FeatureVector, StatisticalFeatureEncoder,

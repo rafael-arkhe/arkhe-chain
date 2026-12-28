@@ -345,6 +345,8 @@ async fn azure_provider_rejects_duplicate_json_keys_truncated_finish_reason_tool
     // 4 -> finish_reason="tool_calls" (valor não permitido em inferência grounded)
     // 5 -> message.tool_calls não vazio (com content preenchido)
     // 6 -> message.tool_calls não vazio (com content null, formato padrão OpenAI)
+    // 7 -> chave JSON duplicada em campo extra ignorado por serde ("id")
+    // 8 -> controle positivo: finish_reason="stop" e tool_calls=[] dentro do orçamento
     //
     // Modos de embeddings:
     // 0 -> chave JSON duplicada no envelope HTTP
@@ -392,7 +394,13 @@ async fn azure_provider_rejects_duplicate_json_keys_truncated_finish_reason_tool
                         5 => format!(
                             "{{\"choices\":[{{\"finish_reason\":\"stop\",\"message\":{{\"content\":{escaped_content},\"tool_calls\":[{{\"id\":\"call_1\",\"type\":\"function\",\"function\":{{\"name\":\"lookup\",\"arguments\":\"{{}}\"}}}}]}}}}]}}"
                         ),
-                        _ => "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]}}]}".to_string(),
+                        6 => "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]}}]}".to_string(),
+                        7 => format!(
+                            "{{\"id\":\"chatcmpl-1\",\"id\":\"chatcmpl-2\",\"choices\":[{{\"finish_reason\":\"stop\",\"message\":{{\"content\":{escaped_content}}}}}]}}"
+                        ),
+                        _ => format!(
+                            "{{\"choices\":[{{\"finish_reason\":\"stop\",\"message\":{{\"content\":{escaped_content},\"tool_calls\":[]}}}}]}}"
+                        ),
                     };
                     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
                 },
@@ -490,6 +498,15 @@ async fn azure_provider_rejects_duplicate_json_keys_truncated_finish_reason_tool
         "nenhuma chamada HTTP ao Azure pode ocorrer para prompt > 32 KiB"
     );
 
+    // Controle positivo: finish_reason="stop" e tool_calls=[] dentro do orçamento deve passar.
+    chat_mode.store(8, Ordering::SeqCst);
+    let ok_result = provider
+        .answer("capital of Australia", &chunks())
+        .await
+        .expect("resposta válida com finish_reason=stop e tool_calls=[] deve suceder");
+    assert_eq!(ok_result.claims[0].evidence_id, "e1");
+    assert_eq!(chat_calls.load(Ordering::SeqCst), 1);
+
     // (a), (b), (c) Rejeição fail-closed em chat/completions para F0.1, finish_reason e tool_calls.
     for (m, label, expected_substr) in [
         (0, "chat chave JSON duplicada (F0.1)", "parse:"),
@@ -502,6 +519,11 @@ async fn azure_provider_rejects_duplicate_json_keys_truncated_finish_reason_tool
             6,
             "message.tool_calls não vazio com content=null",
             "tool_calls",
+        ),
+        (
+            7,
+            "chat chave JSON duplicada em campo extra ignorado (F0.1)",
+            "parse:",
         ),
     ] {
         chat_mode.store(m, Ordering::SeqCst);
