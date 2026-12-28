@@ -181,6 +181,8 @@ RULE_UNPAGINATED_UPDATE = "UNPAGINATED_UPDATE"
 RULE_DUPLICATE_INDEX_DEFINITION = "DUPLICATE_INDEX_DEFINITION"
 RULE_UNKNOWN_ALLOW_PRAGMA = "UNKNOWN_ALLOW_PRAGMA"
 RULE_MISSING_MIGRATIONS_DIR = "MISSING_MIGRATIONS_DIR"
+RULE_FINANCIAL_FLOAT_TYPE = "FINANCIAL_FLOAT_TYPE"
+RULE_MV_MISSING_UNIQUE_INDEX = "MV_MISSING_UNIQUE_INDEX"
 
 KNOWN_RULES: frozenset[str] = frozenset(
     {
@@ -196,6 +198,8 @@ KNOWN_RULES: frozenset[str] = frozenset(
         RULE_DUPLICATE_INDEX_DEFINITION,
         RULE_UNKNOWN_ALLOW_PRAGMA,
         RULE_MISSING_MIGRATIONS_DIR,
+        RULE_FINANCIAL_FLOAT_TYPE,
+        RULE_MV_MISSING_UNIQUE_INDEX,
     }
 )
 RULE_ENUM: frozenset[str] = KNOWN_RULES
@@ -310,6 +314,42 @@ TOP_LEVEL_DML_RE = re.compile(
 )
 PAGINATION_GUARD_RE = re.compile(
     r"\b(?:LIMIT\s+\d+|ctid\b|FOR\s+UPDATE\s+SKIP\s+LOCKED|FETCH\s+FIRST\s+\d+\s+ROWS\s+ONLY)\b",
+    re.IGNORECASE,
+)
+CREATE_TABLE_NAME_RE = re.compile(
+    r"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\.\s*)?"
+    r"(?P<name>\"?[A-Za-z_][A-Za-z0-9_]*\"?)\b",
+    re.IGNORECASE,
+)
+ALTER_TABLE_NAME_RE = re.compile(
+    r"^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?"
+    r"(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\.\s*)?"
+    r"(?P<name>\"?[A-Za-z_][A-Za-z0-9_]*\"?)\b",
+    re.IGNORECASE,
+)
+CREATE_MV_NAME_RE = re.compile(
+    r"^\s*CREATE\s+MATERIALIZED\s+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\.\s*)?"
+    r"(?P<name>\"?[A-Za-z_][A-Za-z0-9_]*\"?)\b",
+    re.IGNORECASE,
+)
+CREATE_UNIQUE_INDEX_TARGET_RE = re.compile(
+    r"\bCREATE\s+UNIQUE\s+INDEX\s+"
+    r"(?:CONCURRENTLY\s+)?"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?\.)?\"?[A-Za-z_][A-Za-z0-9_]*\"?\s+)?"
+    r"ON\s+(?:ONLY\s+)?"
+    r"(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\.\s*)?"
+    r"(?P<target>\"?[A-Za-z_][A-Za-z0-9_]*\"?)\b",
+    re.IGNORECASE,
+)
+FINANCIAL_TABLE_NAME_RE = re.compile(
+    r"(?:billing|revenue|invoice|payout|fee|mrr|subscription|scd2|charge|payment|pricing)",
+    re.IGNORECASE,
+)
+FINANCIAL_FLOAT_TYPE_RE = re.compile(
+    r"\b(?:DOUBLE\s+PRECISION|FLOAT8|FLOAT4|FLOAT|DOUBLE|REAL)\b",
     re.IGNORECASE,
 )
 DOLLAR_TAG_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
@@ -728,6 +768,10 @@ def lint_migration_text(
     lock_timeout_active = False
     reported_missing_lock_timeout = False
 
+    created_mvs: dict[str, int] = {}
+    unique_index_targets: set[str] = set()
+    is_cloud_billing_migration = "deploy/cloud/migrations" in filename
+
     for stmt in statements:
         text = stmt.text
 
@@ -762,6 +806,35 @@ def lint_migration_text(
                 )
             )
             reported_missing_lock_timeout = True
+
+        mv_match = CREATE_MV_NAME_RE.search(text)
+        if mv_match:
+            mv_name = _normalize_index_name(mv_match.group("name"))
+            created_mvs[mv_name] = stmt.start_line
+
+        uniq_target_match = CREATE_UNIQUE_INDEX_TARGET_RE.search(text)
+        if uniq_target_match:
+            unique_index_targets.add(_normalize_index_name(uniq_target_match.group("target")))
+
+        if RULE_FINANCIAL_FLOAT_TYPE not in allowed:
+            table_match = CREATE_TABLE_NAME_RE.search(text) or ALTER_TABLE_NAME_RE.search(text)
+            if table_match:
+                table_name = _normalize_index_name(table_match.group("name"))
+                if is_cloud_billing_migration or FINANCIAL_TABLE_NAME_RE.search(table_name):
+                    masked_stmt = _mask_string_literals(text)
+                    float_match = FINANCIAL_FLOAT_TYPE_RE.search(masked_stmt)
+                    if float_match:
+                        findings.append(
+                            LintFinding(
+                                file=filename,
+                                line=stmt.start_line,
+                                rule=RULE_FINANCIAL_FLOAT_TYPE,
+                                message=(
+                                    f"Tabela financeira `{table_name}` declara tipo de ponto flutuante "
+                                    f"`{float_match.group(0)}`; use valores inteiros em centavos (`bigint`)."
+                                ),
+                            )
+                        )
 
         if (
             RULE_NON_CONCURRENT_INDEX not in allowed
@@ -925,6 +998,21 @@ def lint_migration_text(
                     ),
                 )
             )
+
+    if RULE_MV_MISSING_UNIQUE_INDEX not in allowed:
+        for mv_name, mv_line in created_mvs.items():
+            if mv_name not in unique_index_targets:
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=mv_line,
+                        rule=RULE_MV_MISSING_UNIQUE_INDEX,
+                        message=(
+                            f"Materialized View `{mv_name}` não possui `CREATE UNIQUE INDEX` "
+                            "obrigatório para `REFRESH MATERIALIZED VIEW CONCURRENTLY` (ADR-026)."
+                        ),
+                    )
+                )
 
     return findings
 

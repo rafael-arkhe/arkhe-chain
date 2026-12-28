@@ -5,7 +5,7 @@ use arkhe_platform::{
     ChurnReason, LedgerMeterEvent, MeterOutcome, MetricDefinitionVersion, SaasGovernanceError,
     SettledInvoice, TenantBillingAccount,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::collections::{BTreeMap, HashSet};
@@ -190,6 +190,35 @@ WHERE tenant_id = $1 \
   AND (COALESCE(settled_at, updated_at), stripe_invoice_id) < ($2, $3) \
 ORDER BY COALESCE(settled_at, updated_at) DESC, stripe_invoice_id DESC \
 LIMIT $4";
+
+pub const SQL_SELECT_SUBSCRIPTION_SCD2_HISTORY: &str = "\
+SELECT version_id, tenant_id, stripe_customer_id, stripe_subscription_id, \
+       plan_tier, status, churn_kind, definition_version, source_event_id, \
+       source_event_type, valid_from, valid_to, is_current, created_at \
+FROM dim_tenant_subscription_scd2 \
+WHERE tenant_id = $1 \
+ORDER BY valid_from DESC, version_id DESC \
+LIMIT $2";
+
+pub const SQL_SELECT_TENANT_MRR_MONTHLY: &str = "\
+SELECT tenant_id, revenue_month, currency, plan_tier, definition_version, \
+       paid_event_count, gross_mrr_minor, total_psp_fees_minor, total_taxes_minor, \
+       total_ai_inference_cost_minor, contribution_mrr_minor \
+FROM v_tenant_mrr_monthly \
+WHERE tenant_id = $1 \
+  AND revenue_month >= $2 \
+  AND revenue_month < $3 \
+ORDER BY revenue_month ASC, currency ASC, plan_tier ASC, definition_version ASC";
+
+pub const SQL_SELECT_RETENTION_COHORT_MONTHLY: &str = "\
+SELECT cohort_month, activity_month, month_offset, plan_tier, definition_version, \
+       total_tenants, retained_tenants, voluntary_churn_tenants, involuntary_churn_tenants \
+FROM mv_tenant_retention_cohort_monthly \
+WHERE cohort_month >= $1 \
+  AND cohort_month < $2 \
+ORDER BY cohort_month ASC, activity_month ASC, plan_tier ASC, definition_version ASC";
+
+pub const SQL_REFRESH_REVENUE_ANALYTICS_MVS: &str = "SELECT arkhe_refresh_revenue_analytics_mvs()";
 
 /// Aggregated metered usage bucket for a UTC day (`YYYY-MM-DD`) or month (`YYYY-MM`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1628,4 +1657,171 @@ pub async fn pg_record_tenant_quota_alert_deliveries(
         .iter()
         .map(|d| inserted_keys.remove(&d.idempotency_key))
         .collect())
+}
+
+/// Linha histórica SCD Type 2 de `dim_tenant_subscription_scd2` sob `FORCE ROW LEVEL SECURITY`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TenantSubscriptionScd2Row {
+    pub version_id: i64,
+    pub tenant_id: String,
+    pub stripe_customer_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stripe_subscription_id: Option<String>,
+    pub plan_tier: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub churn_kind: Option<String>,
+    pub definition_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_event_type: Option<String>,
+    pub valid_from: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<DateTime<Utc>>,
+    pub is_current: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Agregado mensal de MRR e margem de contribuição projetado de `v_tenant_mrr_monthly` (em centavos `i64`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TenantMrrMonthlyRow {
+    pub tenant_id: String,
+    pub revenue_month: NaiveDate,
+    pub currency: String,
+    pub plan_tier: String,
+    pub definition_version: String,
+    pub paid_event_count: i64,
+    pub gross_mrr_minor: i64,
+    pub total_psp_fees_minor: i64,
+    pub total_taxes_minor: i64,
+    pub total_ai_inference_cost_minor: i64,
+    pub contribution_mrr_minor: i64,
+}
+
+/// Agregado mensal de retenção por coorte e separação de churn (voluntário vs involuntário)
+/// projetado de `mv_tenant_retention_cohort_monthly`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RetentionCohortMonthlyRow {
+    pub cohort_month: NaiveDate,
+    pub activity_month: NaiveDate,
+    pub month_offset: i32,
+    pub plan_tier: String,
+    pub definition_version: String,
+    pub total_tenants: i64,
+    pub retained_tenants: i64,
+    pub voluntary_churn_tenants: i64,
+    pub involuntary_churn_tenants: i64,
+}
+
+/// Lista o histórico SCD Type 2 de assinaturas de `tenant_id` sob `SET LOCAL app.tenant_id`.
+pub async fn pg_list_subscription_scd2_history(
+    pool: &PgPool,
+    tenant_id: &str,
+    limit: i64,
+) -> Result<Vec<TenantSubscriptionScd2Row>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(SQL_SET_LOCAL_TENANT)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    let rows = sqlx::query(SQL_SELECT_SUBSCRIPTION_SCD2_HISTORY)
+        .bind(tenant_id)
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| TenantSubscriptionScd2Row {
+            version_id: r.get("version_id"),
+            tenant_id: r.get("tenant_id"),
+            stripe_customer_id: r.get("stripe_customer_id"),
+            stripe_subscription_id: r.get("stripe_subscription_id"),
+            plan_tier: r.get("plan_tier"),
+            status: r.get("status"),
+            churn_kind: r.get("churn_kind"),
+            definition_version: r.get("definition_version"),
+            source_event_id: r.get("source_event_id"),
+            source_event_type: r.get("source_event_type"),
+            valid_from: r.get("valid_from"),
+            valid_to: r.get("valid_to"),
+            is_current: r.get("is_current"),
+            created_at: r.get("created_at"),
+        })
+        .collect())
+}
+
+/// Consulta séries mensais de MRR e margem de contribuição de `tenant_id` via view
+/// `SECURITY INVOKER` `v_tenant_mrr_monthly` sob `SET LOCAL app.tenant_id`.
+pub async fn pg_query_tenant_mrr_monthly(
+    pool: &PgPool,
+    tenant_id: &str,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<Vec<TenantMrrMonthlyRow>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(SQL_SET_LOCAL_TENANT)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    let rows = sqlx::query(SQL_SELECT_TENANT_MRR_MONTHLY)
+        .bind(tenant_id)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| TenantMrrMonthlyRow {
+            tenant_id: r.get("tenant_id"),
+            revenue_month: r.get("revenue_month"),
+            currency: r.get("currency"),
+            plan_tier: r.get("plan_tier"),
+            definition_version: r.get("definition_version"),
+            paid_event_count: r.get("paid_event_count"),
+            gross_mrr_minor: r.get("gross_mrr_minor"),
+            total_psp_fees_minor: r.get("total_psp_fees_minor"),
+            total_taxes_minor: r.get("total_taxes_minor"),
+            total_ai_inference_cost_minor: r.get("total_ai_inference_cost_minor"),
+            contribution_mrr_minor: r.get("contribution_mrr_minor"),
+        })
+        .collect())
+}
+
+/// Consulta séries agregadas de retenção por coorte e churn em `mv_tenant_retention_cohort_monthly`.
+pub async fn pg_query_retention_cohort_monthly(
+    pool: &PgPool,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<Vec<RetentionCohortMonthlyRow>, sqlx::Error> {
+    let rows = sqlx::query(SQL_SELECT_RETENTION_COHORT_MONTHLY)
+        .bind(from)
+        .bind(to)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| RetentionCohortMonthlyRow {
+            cohort_month: r.get("cohort_month"),
+            activity_month: r.get("activity_month"),
+            month_offset: r.get("month_offset"),
+            plan_tier: r.get("plan_tier"),
+            definition_version: r.get("definition_version"),
+            total_tenants: r.get("total_tenants"),
+            retained_tenants: r.get("retained_tenants"),
+            voluntary_churn_tenants: r.get("voluntary_churn_tenants"),
+            involuntary_churn_tenants: r.get("involuntary_churn_tenants"),
+        })
+        .collect())
+}
+
+/// Atualiza concorrentemente as Materialized Views analíticas (`mv_tenant_mrr_monthly` e
+/// `mv_tenant_retention_cohort_monthly`) via `arkhe_refresh_revenue_analytics_mvs()`.
+pub async fn pg_refresh_revenue_analytics_mvs(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(SQL_REFRESH_REVENUE_ANALYTICS_MVS)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
