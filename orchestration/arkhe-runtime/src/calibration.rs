@@ -45,7 +45,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     time::Duration,
 };
@@ -223,6 +223,58 @@ pub struct ProjectionAssessment {
 
 type ReconcileFuture = Pin<Box<dyn Future<Output = Result<(), CalibrationError>> + Send>>;
 type ReconcileFn = Arc<dyn Fn(Digest32) -> ReconcileFuture + Send + Sync>;
+type CohortLockMap = Arc<Mutex<HashMap<Digest32, Weak<tokio::sync::Mutex<()>>>>>;
+
+/// Guard RAII que mantém a referência forte do mutex por coorte e remove a chave
+/// do mapa em `O(1)` no `Drop` assim que o último portador libera o lock.
+#[cfg_attr(not(test), allow(dead_code))]
+struct CohortLockEntry {
+    cohort_digest: Digest32,
+    locks: CohortLockMap,
+    mutex: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl CohortLockEntry {
+    fn acquire(locks: &CohortLockMap, cohort_digest: Digest32) -> Self {
+        let mutex = {
+            let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&cohort_digest).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                map.insert(cohort_digest, Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        Self {
+            cohort_digest,
+            locks: Arc::clone(locks),
+            mutex: Some(mutex),
+        }
+    }
+
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.mutex
+            .as_ref()
+            .expect("mutex de CohortLockEntry presente até o Drop")
+            .lock()
+            .await
+    }
+}
+
+impl Drop for CohortLockEntry {
+    fn drop(&mut self) {
+        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.mutex.take());
+        if map
+            .get(&self.cohort_digest)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            map.remove(&self.cohort_digest);
+        }
+    }
+}
 
 struct SchedulerState {
     dirty: HashMap<Digest32, tokio::time::Instant>,
@@ -1829,6 +1881,51 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         scheduler.shutdown().await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn scheduler_prunes_idle_cohort_locks_after_reconciliation() {
+        const COHORT_COUNT: usize = 200;
+        let cohort_locks: CohortLockMap = Arc::new(Mutex::new(HashMap::new()));
+        let reconciled = Arc::new(AtomicUsize::new(0));
+
+        let worker_locks = Arc::clone(&cohort_locks);
+        let worker_reconciled = Arc::clone(&reconciled);
+
+        let scheduler = make_test_scheduler(
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+            8,
+            Arc::new(move |cohort| {
+                let locks = Arc::clone(&worker_locks);
+                let reconciled = Arc::clone(&worker_reconciled);
+                Box::pin(async move {
+                    let lock = CohortLockEntry::acquire(&locks, cohort);
+                    let _guard = lock.lock().await;
+                    reconciled.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            }),
+        );
+
+        for i in 0..COHORT_COUNT {
+            let cohort = cohort_digest_for_id(&format!("prune-cohort-{i}")).unwrap();
+            scheduler.enqueue(cohort);
+        }
+
+        scheduler
+            .wait_for_idle(Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(reconciled.load(Ordering::SeqCst), COHORT_COUNT);
+        assert_eq!(
+            cohort_locks.lock().unwrap().len(),
+            0,
+            "todos os locks ociosos devem ser podados em O(1) após a reconciliação"
+        );
+
+        scheduler.shutdown().await.unwrap();
+        assert_eq!(cohort_locks.lock().unwrap().len(), 0);
     }
 
     #[test]
