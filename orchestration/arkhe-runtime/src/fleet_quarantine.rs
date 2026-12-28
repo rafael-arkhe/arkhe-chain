@@ -423,6 +423,10 @@ pub const DEFAULT_MAX_REVOKED_ENTRIES: usize = 16_384;
 
 /// Implementação determinística de [`CredentialIsolator`] que registra credenciais
 /// revogadas em memória e permite simular falha parcial por plano para testes de reconciliação.
+///
+/// Semântica **fail-closed**: em caso de `PoisonError` nos mutexes internos, as consultas
+/// `is_p2p_revoked`, `is_mcp_revoked` e `is_onchain_revoked` retornam `true` (tratando a
+/// credencial como revogada).
 #[derive(Debug)]
 pub struct DefaultCredentialIsolator {
     revoked_p2p: Mutex<BTreeSet<String>>,
@@ -509,7 +513,7 @@ impl DefaultCredentialIsolator {
         });
     }
 
-    /// Retorna `true` se o peer P2P informado já foi isolado (ou fail-closed sob lock envenenado).
+    /// Retorna `true` se o peer P2P informado já foi isolado ou se o lock interno estiver envenenado (`fail-closed`).
     #[must_use]
     pub fn is_p2p_revoked(&self, peer_id: &str) -> bool {
         self.revoked_p2p
@@ -518,7 +522,7 @@ impl DefaultCredentialIsolator {
             .unwrap_or(true)
     }
 
-    /// Retorna `true` se a sessão MCP informada já foi revogada (ou fail-closed sob lock envenenado).
+    /// Retorna `true` se a sessão MCP informada já foi revogada ou se o lock interno estiver envenenado (`fail-closed`).
     #[must_use]
     pub fn is_mcp_revoked(&self, session_id: &str) -> bool {
         self.revoked_mcp
@@ -527,7 +531,7 @@ impl DefaultCredentialIsolator {
             .unwrap_or(true)
     }
 
-    /// Retorna `true` se a chave on-chain informada já foi revogada (ou fail-closed sob lock envenenado).
+    /// Retorna `true` se a chave on-chain informada já foi revogada ou se o lock interno estiver envenenado (`fail-closed`).
     #[must_use]
     pub fn is_onchain_revoked(&self, signer_key: &str) -> bool {
         self.revoked_onchain

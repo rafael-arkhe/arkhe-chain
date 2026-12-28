@@ -46,6 +46,18 @@ Guardrail "Se eu deletar isto, qual teste falha?":
   `test_verify_linux_packages_rejects_symlinks_traversal_extra_and_secret_files`,
   `test_verify_linux_packages_requires_strict_parity_between_sums_txt_and_json` e
   `test_verify_linux_packages_fails_closed_when_dpkg_deb_unavailable` falham imediatamente.
+- Se `loads_strict_json` em `scripts/release_governance_contract.py` perder a delegação canônica
+  para `verify_federation_contract.loads_strict_json`, o `parse_float` finito `O(1)`
+  (`1e309`/`-1e309`/`1e1000`) ou a validação iterativa pós-decode `O(N)` contra surrogates UTF-8
+  (`\ud800`/`\udfff`),
+  `test_strict_json_rejects_overflow_and_surrogates_in_parser_and_manifest_verification` falha
+  imediatamente.
+- Se `_matches_json_type` perder `math.isfinite()` para valores `number` em
+  `validate_gate0_payload_v2()`, `test_validate_gate0_payload_v2_rejects_non_finite_floats` falha
+  imediatamente.
+- Se `scripts/release_governance_contract.py` mantiver chamadas `json.loads(...)`/`json.load(...)`
+  nuas (incluindo os 6 loaders de schema),
+  `test_release_governance_contract_ast_forbids_bare_json_loads` falha imediatamente.
 """
 
 from __future__ import annotations
@@ -78,10 +90,12 @@ from release_governance_contract import (  # noqa: E402
     ERR_RELEASE_MANIFEST_SHA256_INVALID,
     ERR_RELEASE_MANIFEST_SHA256_MISMATCH,
     ERR_RELEASE_MANIFEST_SHA256_VALIDATION_DISABLED,
+    GATE0_V2_SCHEMA_REL,
     LINUX_PACKAGING_BUILD_REL,
     RELEASE_MANIFEST_REL,
     REQUIRED_RELEASE_INTERFACE_FAMILIES,
     UNIFIED_RELEASE_PACKAGING_SCRIPT_REL,
+    load_gate0_v2_schema,
     loads_strict_json,
     validate_gate0_payload_v2,
     validate_release_manifest_contract,
@@ -643,15 +657,42 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
         self,
     ) -> None:
         """Falha se `loads_strict_json` ou a verificação do manifesto aceitar overflow IEEE-754 ou surrogates."""
-        for literal in ("1e309", "-1e309"):
+        for literal in ("1e309", "-1e309", "1e1000"):
             with self.subTest(overflow_literal=literal):
                 with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
                     loads_strict_json(f'{{"value": {literal}}}')
 
-        for surrogate_escape in ("\\ud800", "\\udfff"):
-            with self.subTest(surrogate_escape=surrogate_escape):
+        for label, payload in (
+            ("dict_value_high", '{"msg": "\\ud800"}'),
+            ("dict_value_low", '{"msg": "\\udfff"}'),
+            ("nested_list", '{"items": [{"nested": ["ok", "\\udc00"]}]}'),
+            ("dict_key", '{"\\ud800": 1}'),
+            ("root_string", '"\\ud800"'),
+        ):
+            with self.subTest(surrogate_case=label):
                 with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
-                    loads_strict_json(f'{{"text": "{surrogate_escape}"}}')
+                    loads_strict_json(payload)
+
+        # Par substituto válido (`\ud83d\ude00` -> 😀) e floats finitos permanecem aceitos.
+        self.assertEqual(
+            loads_strict_json('{"emoji": "\\ud83d\\ude00", "score": 0.25}'),
+            {"emoji": "\U0001f600", "score": 0.25},
+        )
+
+        # Validação iterativa O(N) em payload profundamente aninhado sem RecursionError.
+        depth = 400
+        nested_payload = "[" * depth + '"\\ud800"' + "]" * depth
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+            loads_strict_json(nested_payload)
+
+        # Loader de schema migrado deve herdar o mesmo bloqueio fail-closed.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            schema_file = tmp_root / GATE0_V2_SCHEMA_REL
+            schema_file.parent.mkdir(parents=True, exist_ok=True)
+            schema_file.write_text('{"type": "object", "x": 1e309}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                load_gate0_v2_schema(tmp_root)
 
         unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
         with tempfile.TemporaryDirectory() as tmp_dir:

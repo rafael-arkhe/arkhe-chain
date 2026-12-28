@@ -10,6 +10,7 @@ use arkhe_runtime::{
         derive_quarantine_ledger_path, DurabilityProfile, FederationConfig, FederationCoordinator,
         RegionalHubEndpoint, WalQuarantineLedgerStore, DEFAULT_CASCADE_REVOCATION_SLA_MS,
     },
+    federation_pool::{EwmaHubHealthTracker, HubHealthTracker},
     fleet_quarantine::{
         CredentialIsolationManifest, DefaultCredentialIsolator, DiscreteVerdict,
         FleetQuarantineError, FleetQuarantineRequest, IFleetQuarantine, QuarantineController,
@@ -371,7 +372,7 @@ fn l10_quarantine_persists_committed_seam_s7_across_restart_and_avoids_prefix_co
 
 #[test]
 fn test_l10_poisoned_credential_isolator_and_hub_health_fail_closed() {
-    use arkhe_runtime::federation_pool::{EwmaHubHealthTracker, HubHealthConfig, HubHealthTracker};
+    use arkhe_runtime::federation_pool::HubHealthConfig;
     use arkhe_runtime::fleet_quarantine::CredentialIsolator;
 
     // 1. DefaultCredentialIsolator: sob lock envenenado, consultas de revogação devem falhar fechado (true).
@@ -429,8 +430,11 @@ fn test_l10_poisoned_credential_isolator_and_hub_health_fail_closed() {
 
     // 3. EwmaHubHealthTracker: sob lock envenenado, circuit-breaker deve abrir fail-closed.
     let poisoned_tracker = EwmaHubHealthTracker::default();
+    poisoned_tracker.record_success("hub-a", Duration::from_millis(12));
     assert!(!poisoned_tracker.is_circuit_open("hub-a"));
+    assert!(!poisoned_tracker.is_circuit_open("hub-unknown"));
     assert!(!poisoned_tracker.snapshot("hub-a").circuit_open);
+    assert!(!poisoned_tracker.snapshot("hub-unknown").circuit_open);
 
     poisoned_tracker.poison_lock_for_test();
     assert!(
@@ -438,8 +442,16 @@ fn test_l10_poisoned_credential_isolator_and_hub_health_fail_closed() {
         "FAIL_CLOSED: lock envenenado em EwmaHubHealthTracker deve abrir circuit-breaker"
     );
     assert!(
+        poisoned_tracker.is_circuit_open("hub-unknown"),
+        "FAIL_CLOSED: hub desconhecido também deve abrir circuit-breaker sob PoisonError"
+    );
+    assert!(
         poisoned_tracker.snapshot("hub-a").circuit_open,
         "FAIL_CLOSED: snapshot sob PoisonError deve retornar circuit_open=true"
+    );
+    assert!(
+        poisoned_tracker.snapshot("hub-unknown").circuit_open,
+        "FAIL_CLOSED: snapshot para hub desconhecido sob PoisonError deve retornar circuit_open=true"
     );
     assert_eq!(
         poisoned_tracker.rank_hub_indices(&["hub-a", "hub-b"]),
