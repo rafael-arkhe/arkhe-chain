@@ -150,7 +150,7 @@ def _parse_strict_finite_float(token: str) -> float:
     value = float(token)
     if not math.isfinite(value):
         raise CanonicalJcsError(
-            f"Literal numérico JSON não finito (overflow IEEE-754) proibido (RFC 8259 / F0-I03): "
+            "Literal numérico JSON não finito (overflow IEEE-754) proibido (RFC 8259 / F0-I03): "
             f"{token!r}",
             reason="invalid_jcs_non_finite_number",
         )
@@ -185,12 +185,12 @@ def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     seen_nfc: dict[str, str] = {}
     for key, value in pairs:
         normalized_key = _jcs_normalize_utf8_nfc(key)
-        if key in result:
-            raise CanonicalJcsError(
-                f"Chave JSON duplicada proibida (RFC 8785 / F0-I03): {key!r}",
-                reason="json_duplicate_key",
-            )
         if normalized_key in seen_nfc:
+            if seen_nfc[normalized_key] == key:
+                raise CanonicalJcsError(
+                    f"Chave JSON duplicada proibida (RFC 8785 / F0-I03): {key!r}",
+                    reason="json_duplicate_key",
+                )
             raise CanonicalJcsError(
                 f"Colisão de chaves JSON após normalização NFC (RFC 8785 / F0-I03): "
                 f"{seen_nfc[normalized_key]!r} vs {key!r} -> {normalized_key!r}",

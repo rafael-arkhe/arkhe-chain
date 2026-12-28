@@ -384,6 +384,7 @@ class TestJaxSidecar(unittest.TestCase):
             '{"external_goal": "\udfff"}',
             '{"external_goal": "\\ud800"}',
             b'{"external_goal": "\\udfff"}',
+            '{"\\udc00": 1}',
             '["\\udc00"]',
             '"\\ud800"',
         ):
@@ -400,6 +401,11 @@ class TestJaxSidecar(unittest.TestCase):
         self.assertEqual(nfd_parsed["external_goal"], "cafe\u0301")
         self.assertNotEqual(nfd_parsed["external_goal"], nfc_parsed["external_goal"])
         self.assertEqual(canonical_jcs_bytes(nfd_parsed), canonical_jcs_bytes(nfc_parsed))
+
+        # Duplicata literal em NFD continua levantando json_duplicate_key (não colisão pós-NFC).
+        with self.assertRaises(CanonicalJcsError) as dup_ctx:
+            strict_json_loads('{"cafe\\u0301": 1, "cafe\\u0301": 2}')
+        self.assertEqual(dup_ctx.exception.reason, "json_duplicate_key")
 
         # 4. Integração real via Unix Domain Socket no sidecar: rejeição na fronteira de entrada.
         with tempfile.TemporaryDirectory(prefix="arkhe-sidecar-overflow-surrogate-") as tmpdir:
@@ -427,7 +433,7 @@ class TestJaxSidecar(unittest.TestCase):
                         raw_client.connect(str(sock_path))
                         raw_client.sendall(raw_req.encode("utf-8"))
                         raw_resp = raw_client.recv(65536).decode("utf-8").strip()
-                    parsed_resp = json.loads(raw_resp)
+                    parsed_resp = strict_json_loads(raw_resp)
                     self.assertIn("error", parsed_resp)
                     self.assertIn("overflow IEEE-754", parsed_resp["error"])
                     self.assertNotIn("worker_execution_record", parsed_resp)
@@ -445,7 +451,7 @@ class TestJaxSidecar(unittest.TestCase):
                         raw_client.connect(str(sock_path))
                         raw_client.sendall(raw_req.encode("utf-8"))
                         raw_resp = raw_client.recv(65536).decode("utf-8").strip()
-                    parsed_resp = json.loads(raw_resp)
+                    parsed_resp = strict_json_loads(raw_resp)
                     self.assertIn("error", parsed_resp)
                     self.assertIn("UTF-8", parsed_resp["error"])
                     self.assertNotIn("worker_execution_record", parsed_resp)
