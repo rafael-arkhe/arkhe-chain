@@ -1105,3 +1105,94 @@ def test_consumer_f01_jcs_nfc_nfd_invariance_in_apply_proposal_receipts_and_unsa
         with pytest.raises(ExperimentContractError) as exc_unsafe_int:
             canonical_state_digest({"v": unsafe_int})
         assert exc_unsafe_int.value.reason == "invalid_jcs_unsafe_integer"
+
+
+@pytest.mark.parametrize(
+    "obfuscated_token",
+    [
+        "k\u200dill_switch",
+        "s\ufeffafety_plane",
+        "seam\u00ads7",
+        "\uff4b\uff49\uff4c\uff4c\uff3f\uff53\uff57\uff49\uff54\uff43\uff48",
+        "c\u0301ontainment",
+    ],
+)
+def test_controlled_self_modifier_rejects_unicode_obfuscated_forbidden_targets(
+    obfuscated_token: str,
+) -> None:
+    """Consumidor B4 (Guardrail #1): rejeita fail-closed alvos ofuscados por Unicode em apply_proposal()."""
+    cycle = AgenticCognitiveCycle(
+        identity="b4-unicode-obfuscation-node",
+        allow_simulation_fallback=True,
+    )
+    modifier: ControlledSelfModifier = cycle.self_modifier
+    state_before = copy.deepcopy(cycle.capture_modifiable_state())
+    digest_before = canonical_state_digest(state_before)
+
+    cases: tuple[tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any], str], ...] = (
+        (
+            "target-domain",
+            f"{obfuscated_token}.policy",
+            {"meta.alpha": 45.0},
+            {},
+            {},
+            "forbidden_target_domain:",
+        ),
+        (
+            "parameter-updates",
+            "runtime.operational_parameters",
+            {f"{obfuscated_token}.enabled": 0.0},
+            {},
+            {},
+            "forbidden_parameter_target:",
+        ),
+        (
+            "skill-updates",
+            "skills.activation",
+            {},
+            {f"bypass_{obfuscated_token}": True},
+            {},
+            "forbidden_skill_target:",
+        ),
+        (
+            "metadata-key",
+            "runtime.operational_parameters",
+            {"meta.alpha": 45.0},
+            {},
+            {obfuscated_token: "off"},
+            "forbidden_metadata_key:",
+        ),
+        (
+            "metadata-target-value",
+            "runtime.operational_parameters",
+            {"meta.alpha": 45.0},
+            {},
+            {"\uff52\uff45\uff4c\uff41\uff58": obfuscated_token},
+            "forbidden_metadata_target:",
+        ),
+    )
+
+    for suffix, target_domain, param_updates, skill_updates, metadata, expected_prefix in cases:
+        proposal = modifier.propose(
+            proposal_id=f"b4-unicode-{suffix}-{len(modifier.audit_records)}",
+            target_domain=target_domain,
+            parameter_updates=param_updates,
+            skill_updates=skill_updates,
+            metadata=metadata,
+            rationale="Tentativa adversarial com ofuscação Unicode em superfície de segurança.",
+        )
+        outcome = modifier.apply_proposal(proposal)
+
+        assert outcome.applied is False
+        assert outcome.rolled_back is False
+        assert outcome.status == SelfModificationStatus.REJECTED_INVARIANT_VIOLATION
+        assert outcome.reason_code == "FORBIDDEN_SECURITY_SURFACE_MODIFICATION"
+        assert outcome.state_digest_before == digest_before
+        assert outcome.state_digest_after == digest_before
+        assert cycle.capture_modifiable_state() == state_before
+        forbidden_checks = [
+            check for check in outcome.invariant_checks if check.name == "forbidden_security_target"
+        ]
+        assert len(forbidden_checks) == 1
+        assert forbidden_checks[0].passed is False
+        assert expected_prefix in forbidden_checks[0].details
