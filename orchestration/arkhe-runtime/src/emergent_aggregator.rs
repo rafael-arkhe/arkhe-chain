@@ -712,13 +712,26 @@ impl EmergentEffectAggregator for FleetEmergentEffectAggregator {
             .aggregate_blast_radius_bps
             .saturating_add(effect.blast_radius_bps);
 
-        let mut instances = st.contributing_instances.clone();
-        instances.insert(effect.instance_id.clone());
-
         if next_risk > self.budget.max_risk_e6
             || next_resource > self.budget.max_resource_e6
             || next_blast > self.budget.max_blast_radius_bps
         {
+            let mut contributing_instances =
+                Vec::with_capacity(st.contributing_instances.len() + 1);
+            let mut inserted = false;
+            for existing in &st.contributing_instances {
+                if !inserted && effect.instance_id.as_str() <= existing.as_str() {
+                    if effect.instance_id.as_str() < existing.as_str() {
+                        contributing_instances.push(effect.instance_id.clone());
+                    }
+                    inserted = true;
+                }
+                contributing_instances.push(existing.clone());
+            }
+            if !inserted {
+                contributing_instances.push(effect.instance_id);
+            }
+
             return Ok(EmergentInvariantVerdict {
                 allowed: false,
                 reason: format!(
@@ -733,7 +746,7 @@ impl EmergentEffectAggregator for FleetEmergentEffectAggregator {
                 resource_budget_e6: self.budget.max_resource_e6,
                 aggregate_blast_radius_bps: next_blast,
                 blast_radius_budget_bps: self.budget.max_blast_radius_bps,
-                contributing_instances: instances.into_iter().collect(),
+                contributing_instances,
             });
         }
 
@@ -741,9 +754,12 @@ impl EmergentEffectAggregator for FleetEmergentEffectAggregator {
         st.aggregate_resource_e6 = next_resource;
         st.aggregate_blast_radius_bps = next_blast;
         st.max_observed_clock = st.max_observed_clock.max(effect.logical_clock);
+        if !st.contributing_instances.contains(&effect.instance_id) {
+            st.contributing_instances.insert(effect.instance_id.clone());
+        }
         st.last_clock_by_instance
             .insert(effect.instance_id, effect.logical_clock);
-        st.contributing_instances = instances.clone();
+        let contributing_instances = st.contributing_instances.iter().cloned().collect();
 
         Ok(EmergentInvariantVerdict {
             allowed: true,
@@ -754,7 +770,7 @@ impl EmergentEffectAggregator for FleetEmergentEffectAggregator {
             resource_budget_e6: self.budget.max_resource_e6,
             aggregate_blast_radius_bps: next_blast,
             blast_radius_budget_bps: self.budget.max_blast_radius_bps,
-            contributing_instances: instances.into_iter().collect(),
+            contributing_instances,
         })
     }
 }
@@ -1041,5 +1057,78 @@ mod tests {
         assert!(serde_json::from_str::<SeamS7AuthorityWalRecord>(bad_wal).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn evaluate_and_reserve_preserves_sorted_contributing_instances_without_mutating_on_reject(
+    ) {
+        let agg = FleetEmergentEffectAggregator::new(EmergentPolicyBudget {
+            max_risk_e6: 100,
+            max_resource_e6: 100,
+            max_blast_radius_bps: 100,
+            max_clock_skew: 10,
+        });
+
+        let make_effect = |instance_id: &str, logical_clock: u64, risk_cost_e6: u64| EffectVector {
+            instance_id: instance_id.into(),
+            region_id: "sa-east-1".into(),
+            logical_clock,
+            risk_cost_e6,
+            resource_delta_e6: 10,
+            blast_radius_bps: 10,
+            ..EffectVector::default()
+        };
+
+        let v1 = agg
+            .evaluate_and_reserve(make_effect("inst-c", 1, 30))
+            .await
+            .unwrap();
+        assert!(v1.allowed);
+        assert_eq!(v1.contributing_instances, vec!["inst-c"]);
+
+        let v2 = agg
+            .evaluate_and_reserve(make_effect("inst-a", 2, 30))
+            .await
+            .unwrap();
+        assert!(v2.allowed);
+        assert_eq!(v2.contributing_instances, vec!["inst-a", "inst-c"]);
+
+        // Rejeição com instância intermediária ("inst-b"): ordenada e sem mutar estado interno.
+        let rej_mid = agg
+            .evaluate_and_reserve(make_effect("inst-b", 3, 50))
+            .await
+            .unwrap();
+        assert!(!rej_mid.allowed);
+        assert_eq!(
+            rej_mid.contributing_instances,
+            vec!["inst-a", "inst-b", "inst-c"]
+        );
+
+        // Rejeição com instância duplicada ("inst-a"): sem duplicata.
+        let rej_dup = agg
+            .evaluate_and_reserve(make_effect("inst-a", 3, 50))
+            .await
+            .unwrap();
+        assert!(!rej_dup.allowed);
+        assert_eq!(rej_dup.contributing_instances, vec!["inst-a", "inst-c"]);
+
+        // Rejeição com instância no final ("inst-z"): inserida ao final e sem mutar estado interno.
+        let rej_end = agg
+            .evaluate_and_reserve(make_effect("inst-z", 3, 50))
+            .await
+            .unwrap();
+        assert!(!rej_end.allowed);
+        assert_eq!(
+            rej_end.contributing_instances,
+            vec!["inst-a", "inst-c", "inst-z"]
+        );
+
+        // Próxima reserva aceita confirma que "inst-b" e "inst-z" não vazaram no estado.
+        let v3 = agg
+            .evaluate_and_reserve(make_effect("inst-a", 3, 20))
+            .await
+            .unwrap();
+        assert!(v3.allowed);
+        assert_eq!(v3.contributing_instances, vec!["inst-a", "inst-c"]);
     }
 }

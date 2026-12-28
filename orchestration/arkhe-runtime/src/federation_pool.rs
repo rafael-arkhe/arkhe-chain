@@ -195,25 +195,26 @@ impl HubHealthTracker for EwmaHubHealthTracker {
 
     fn is_circuit_open(&self, hub_id: &str) -> bool {
         let now = Instant::now();
-        self.entries
-            .read()
-            .ok()
-            .and_then(|map| map.get(hub_id).map(|entry| entry.is_open_at(now)))
-            .unwrap_or(false)
+        match self.entries.read() {
+            Ok(map) => map.get(hub_id).is_some_and(|entry| entry.is_open_at(now)),
+            Err(_) => true,
+        }
     }
 
     fn rank_hub_indices(&self, hub_ids: &[&str]) -> Vec<usize> {
         let now = Instant::now();
-        let guard = self.entries.read().ok();
+        let guard = self.entries.read();
         let mut scored: Vec<(bool, f64, usize)> = hub_ids
             .iter()
             .enumerate()
             .map(|(idx, hub_id)| {
-                let (open, score) = guard
-                    .as_ref()
-                    .and_then(|map| map.get(*hub_id))
-                    .map(|entry| (entry.is_open_at(now), entry.ewma_latency_ms))
-                    .unwrap_or((false, self.config.initial_latency_ms));
+                let (open, score) = match &guard {
+                    Ok(map) => map
+                        .get(*hub_id)
+                        .map(|entry| (entry.is_open_at(now), entry.ewma_latency_ms))
+                        .unwrap_or((false, self.config.initial_latency_ms)),
+                    Err(_) => (true, self.config.initial_latency_ms),
+                };
                 (open, score, idx)
             })
             .collect();
@@ -229,25 +230,35 @@ impl HubHealthTracker for EwmaHubHealthTracker {
 
     fn snapshot(&self, hub_id: &str) -> HubHealthSnapshot {
         let now = Instant::now();
-        if let Ok(map) = self.entries.read() {
-            if let Some(entry) = map.get(hub_id) {
-                return HubHealthSnapshot {
+        match self.entries.read() {
+            Ok(map) => {
+                if let Some(entry) = map.get(hub_id) {
+                    return HubHealthSnapshot {
+                        hub_id: hub_id.to_string(),
+                        ewma_latency_ms: entry.ewma_latency_ms,
+                        consecutive_failures: entry.consecutive_failures,
+                        total_successes: entry.total_successes,
+                        total_failures: entry.total_failures,
+                        circuit_open: entry.is_open_at(now),
+                    };
+                }
+                HubHealthSnapshot {
                     hub_id: hub_id.to_string(),
-                    ewma_latency_ms: entry.ewma_latency_ms,
-                    consecutive_failures: entry.consecutive_failures,
-                    total_successes: entry.total_successes,
-                    total_failures: entry.total_failures,
-                    circuit_open: entry.is_open_at(now),
-                };
+                    ewma_latency_ms: self.config.initial_latency_ms,
+                    consecutive_failures: 0,
+                    total_successes: 0,
+                    total_failures: 0,
+                    circuit_open: false,
+                }
             }
-        }
-        HubHealthSnapshot {
-            hub_id: hub_id.to_string(),
-            ewma_latency_ms: self.config.initial_latency_ms,
-            consecutive_failures: 0,
-            total_successes: 0,
-            total_failures: 0,
-            circuit_open: false,
+            Err(_) => HubHealthSnapshot {
+                hub_id: hub_id.to_string(),
+                ewma_latency_ms: self.config.initial_latency_ms,
+                consecutive_failures: 0,
+                total_successes: 0,
+                total_failures: 0,
+                circuit_open: true,
+            },
         }
     }
 

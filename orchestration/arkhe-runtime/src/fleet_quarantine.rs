@@ -460,7 +460,7 @@ impl DefaultCredentialIsolator {
         self.revoked_p2p
             .lock()
             .map(|g| g.contains(peer_id))
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     /// Retorna `true` se a sessão MCP informada já foi revogada ou se o lock interno estiver envenenado (`fail-closed`).
@@ -469,7 +469,7 @@ impl DefaultCredentialIsolator {
         self.revoked_mcp
             .lock()
             .map(|g| g.contains(session_id))
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     /// Retorna `true` se a chave on-chain informada já foi revogada ou se o lock interno estiver envenenado (`fail-closed`).
@@ -478,7 +478,7 @@ impl DefaultCredentialIsolator {
         self.revoked_onchain
             .lock()
             .map(|g| g.contains(signer_key))
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     /// Envenena deliberadamente os mutexes internos para testes de semântica `fail-closed`.
