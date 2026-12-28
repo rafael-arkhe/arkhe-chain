@@ -1,12 +1,14 @@
 use arkhe_anchor_gateway::{
-    build_api_router, AnchorGateway, BitcoinRpcQuorum, GatewayAuth, LocalEd25519WitnessSigner,
-    LocalRfc3161TsaProvider, RpcQuorumConfig, WitnessQuorumCollector, WitnessSigner,
+    build_api_router, build_health_registry, AnchorGateway, BitcoinRpcQuorum, GatewayAuth,
+    LocalEd25519WitnessSigner, LocalRfc3161TsaProvider, RpcQuorumConfig, WitnessQuorumCollector,
+    WitnessSigner,
 };
 use arkhe_supervisor::{serve_http_with_lifecycle, ShutdownToken};
 use arkhe_verify_core::anchor_attestation::AnchorTrustPolicy;
-use axum::{routing::post, Json, Router};
+use axum::{http::StatusCode, routing::post, Json, Router};
 use ed25519_dalek::SigningKey;
 use serde_json::json;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -14,7 +16,8 @@ use tokio::net::TcpListener;
 async fn spawn_mock_btc_rpc() -> (String, tokio::task::JoinHandle<()>) {
     let app = Router::new().route(
         "/",
-        post(|| async { Json(json!({ "jsonrpc": "2.0", "id": 1, "result": 850000 })) }),
+        post(|| async { Json(json!({ "jsonrpc": "2.0", "id": 1, "result": 850000 })) })
+            .head(|| async { StatusCode::OK }),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -29,10 +32,14 @@ async fn anchor_gateway_readyz_reflects_rpc_and_witness_quorum_and_drains_cleanl
     let (rpc1_url, rpc1_handle) = spawn_mock_btc_rpc().await;
     let (rpc2_url, rpc2_handle) = spawn_mock_btc_rpc().await;
 
-    let witness_key = SigningKey::from_bytes(&[0x42u8; 32]);
-    let witness_pk = witness_key.verifying_key().to_bytes();
-    let signer: Arc<dyn WitnessSigner> =
+    let witness_key_1 = SigningKey::from_bytes(&[0x42u8; 32]);
+    let witness_pk_1 = witness_key_1.verifying_key().to_bytes();
+    let witness_key_2 = SigningKey::from_bytes(&[0x43u8; 32]);
+    let witness_pk_2 = witness_key_2.verifying_key().to_bytes();
+    let signer_1: Arc<dyn WitnessSigner> =
         Arc::new(LocalEd25519WitnessSigner::from_bytes(&[0x42u8; 32]));
+    let signer_2: Arc<dyn WitnessSigner> =
+        Arc::new(LocalEd25519WitnessSigner::from_bytes(&[0x43u8; 32]));
 
     let tsa = LocalRfc3161TsaProvider::new(
         "test-tsa",
@@ -56,17 +63,20 @@ async fn anchor_gateway_readyz_reflects_rpc_and_witness_quorum_and_drains_cleanl
         solana_rpc: None,
         timestamp_provider: Arc::new(tsa),
         witness_collector: WitnessQuorumCollector {
-            signers: vec![signer],
+            signers: vec![signer_1, signer_2],
         },
         trust_policy: AnchorTrustPolicy {
-            witness_public_keys: vec![witness_pk],
-            witness_threshold: 1,
+            witness_public_keys: vec![witness_pk_1, witness_pk_2],
+            witness_threshold: 2,
             pinned_tsa_root_certs_der_hex: vec![],
             allow_rekor: false,
         },
     });
 
-    let health = gateway.build_health_registry();
+    let health = Arc::unwrap_or_clone(build_health_registry(
+        Arc::clone(&gateway),
+        Arc::new(AtomicBool::new(false)),
+    ));
     let app = build_api_router(
         gateway,
         GatewayAuth {

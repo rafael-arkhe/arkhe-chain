@@ -374,15 +374,7 @@ pub fn router_with_health(
     auth: GatewayAuth,
     health_registry: Arc<HealthRegistry>,
 ) -> Router {
-    let state = AppState { gateway, auth };
-    let router = Router::new()
-        .route("/v1/anchor", post(handle_anchor))
-        .route(
-            "/v1/timestamp-and-cosign",
-            post(handle_timestamp_and_cosign),
-        )
-        .with_state(state)
-        .merge(arkhe_health::axum::router(health_registry));
+    let router = build_api_router(gateway, auth).merge(arkhe_health::axum::router(health_registry));
     arkhe_telemetry::bootstrap_router(arkhe_observability::bootstrap_http_router(
         router,
         "arkhe-anchor-gateway",
