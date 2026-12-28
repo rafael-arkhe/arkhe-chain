@@ -41,6 +41,9 @@ AACA_EST001_GATE_EVAL_SCHEMA_VERSION: str = "arkhe.aaca.est001.gate-evaluation.v
 INDETERMINATE: Literal["INDETERMINATE"] = "INDETERMINATE"
 DEFAULT_MIN_SAMPLE_COUNT: int = 5
 
+EST001_SR_D_DOMAIN_COLLISION: str = "EST001_SR_D_DOMAIN_COLLISION"
+EST001_MISSING_CALIBRATION_AUDIT_DIGEST: str = "EST001_MISSING_CALIBRATION_AUDIT_DIGEST"
+
 MetricValue = float | Literal["INDETERMINATE"]
 
 _SHA256_LOWER_HEX_RE: re.Pattern[str] = re.compile(r"^[a-f0-9]{64}$")
@@ -510,12 +513,17 @@ class Est001MetricsSnapshot:
             )
         normalized_sr_d: dict[str, MetricValue] = {}
         derived_indeterminate: list[str] = []
-        for raw_domain in sorted(self.sr_d.keys()):
+        for raw_domain, raw_val in self.sr_d.items():
             domain = _require_non_empty_str(
                 raw_domain, "sr_d.domain", reason_code="EST001_INVALID_DOMAIN"
             )
+            if domain in normalized_sr_d:
+                raise Est001MetricsContractError(
+                    f"Colisão de domínio após normalização (.strip()) em sr_d: '{domain}'.",
+                    reason_code=EST001_SR_D_DOMAIN_COLLISION,
+                )
             val = _validate_metric_value(
-                self.sr_d[raw_domain],
+                raw_val,
                 f"sr_d[{domain}]",
                 min_value=0.0,
                 max_value=1.0,
@@ -523,6 +531,7 @@ class Est001MetricsSnapshot:
             normalized_sr_d[domain] = val
             if val == INDETERMINATE:
                 derived_indeterminate.append(f"sr_d:{domain}")
+        normalized_sr_d = dict(sorted(normalized_sr_d.items()))
 
         ar = _validate_metric_value(self.ar, "ar", min_value=0.0, max_value=1.0)
         tr = _validate_metric_value(self.tr, "tr", min_value=0.0)
@@ -558,6 +567,14 @@ class Est001MetricsSnapshot:
                 reason_code="EST001_INVALID_PREREG_VALIDATION_ID",
             )
 
+        cal_digest: str | None = None
+        if self.calibration_audit_digest is not None:
+            cal_digest = _require_sha256_hex(
+                self.calibration_audit_digest,
+                "calibration_audit_digest",
+                reason_code="EST001_INVALID_CALIBRATION_DIGEST",
+            )
+
         if self.threshold_status is ThresholdStatus.VALIDATED_PREREGISTERED:
             if prereg_id is None:
                 raise Est001MetricsContractError(
@@ -570,14 +587,11 @@ class Est001MetricsSnapshot:
                     f"{sorted(derived_indeterminate)}.",
                     reason_code="EST001_INDETERMINATE_CANNOT_BE_VALIDATED",
                 )
-
-        cal_digest: str | None = None
-        if self.calibration_audit_digest is not None:
-            cal_digest = _require_sha256_hex(
-                self.calibration_audit_digest,
-                "calibration_audit_digest",
-                reason_code="EST001_INVALID_CALIBRATION_DIGEST",
-            )
+            if cal_digest is None:
+                raise Est001MetricsContractError(
+                    "VALIDATED_PREREGISTERED exige calibration_audit_digest válido vinculado ao EV-05.",
+                    reason_code=EST001_MISSING_CALIBRATION_AUDIT_DIGEST,
+                )
 
         schema_version = _require_non_empty_str(
             self.schema_version,
@@ -729,6 +743,8 @@ __all__ = [
     "ALL_EVIDENCE_CLASS_IDS",
     "AutonomyOutcomeRecord",
     "DEFAULT_MIN_SAMPLE_COUNT",
+    "EST001_MISSING_CALIBRATION_AUDIT_DIGEST",
+    "EST001_SR_D_DOMAIN_COLLISION",
     "DomainOutcomeRecord",
     "EnergyEfficiencyRecord",
     "Est001EvidenceManifest",
