@@ -2732,14 +2732,14 @@ class PretrainingDataTokenizerContract:
                     invariant="F0-I03",
                 )
             canonical_prov = []
-            for entry in self.training_data_provenance:
-                if not isinstance(entry, TrainingDataProvenanceRecord):
+            for prov_entry in self.training_data_provenance:
+                if not isinstance(prov_entry, TrainingDataProvenanceRecord):
                     raise ExperimentContractError(
                         "Cada entrada de training_data_provenance deve ser TrainingDataProvenanceRecord.",
                         reason="invalid_training_data_provenance_record",
                         invariant="F0-I03",
                     )
-                canonical_prov.append(entry.to_canonical_dict())
+                canonical_prov.append(prov_entry.to_canonical_dict())
             canonical_prov.sort(key=lambda item: (item["source"], item["license"]))
             result["training_data_provenance"] = canonical_prov
         if self.data_card is not None:
