@@ -145,6 +145,16 @@ def _reject_json_constant(constant: str) -> Any:
     )
 
 
+def _parse_strict_finite_float(token: str) -> float:
+    """Contrato fail-closed: converte literal float JSON rejeitando overflow IEEE-754."""
+    raise NotImplementedError("Contrato _parse_strict_finite_float pendente de implementação")
+
+
+def _validate_strict_utf8_tree(value: Any) -> None:
+    """Contrato fail-closed: valida UTF-8 estrito em O(N) tempo / O(D) espaço preservando NFD."""
+    raise NotImplementedError("Contrato _validate_strict_utf8_tree pendente de implementação")
+
+
 def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """Rejeita chaves duplicadas literais e colisões após normalização Unicode NFC."""
     result: dict[str, Any] = {}
