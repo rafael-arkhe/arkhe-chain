@@ -290,6 +290,7 @@ async fn valid_human_review_and_budget_proof_are_both_required() {
             },
             invariant_outcomes,
             compute_receipt_digest: None,
+            model_attestation_digest: None,
         },
         &signing_key,
     )

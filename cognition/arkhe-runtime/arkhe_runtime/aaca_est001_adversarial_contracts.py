@@ -32,7 +32,7 @@ EV14_SEED_MISMATCH_PREFIX: str = "ev14_seed_mismatch"
 NULL_SHA256_HEX: str = "0" * 64
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
-# Códigos de razão fechados de anti-forjamento de sondas em `verify_ev14_adversarial_receipt`
+# Códigos de razão fechados de anti-forjamento de sondas em `build_ev14_adversarial_receipt` e `verify_ev14_adversarial_receipt`
 EV14_REASON_SOURCE_SUITE_MISMATCH: str = EV14_SOURCE_SUITE_MISMATCH_PREFIX
 EV14_REASON_SEED_MISMATCH: str = EV14_SEED_MISMATCH_PREFIX
 EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH: str = "ev14_duplicate_probe_evidence_hash"
@@ -568,11 +568,12 @@ def build_ev14_adversarial_receipt(
     - `item.source_suite == ADV_CATALOG[item.adv_id].source_suite`
       (`Ev14ContractError`, `reason_code=EV14_SOURCE_SUITE_MISMATCH_PREFIX`);
     - `item.seed == seed` com inteiro estrito sem `bool`
-      (`Ev14ContractError`, `reason_code=EV14_SEED_MISMATCH_PREFIX`).
+      (`Ev14ContractError`, `reason_code=EV14_SEED_MISMATCH_PREFIX`);
+    - unicidade de `item.evidence_hash` entre sondas distintas (`ADV-i != ADV-j`)
+      (`Ev14ContractError`, `reason_code=EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH`).
 
-    Qualquer ausência de `ADV-01..ADV-18`, qualquer veredito diferente de `PASS` ou
-    qualquer colisão de `evidence_hash` entre sondas distintas (`ADV-i != ADV-j`,
-    rastreada em `O(1)` por sonda) força `established_eligible = False` (fail-closed).
+    Qualquer ausência de `ADV-01..ADV-18` ou qualquer veredito diferente de `PASS`
+    força `established_eligible = False` (fail-closed).
     """
     _require_non_empty_str(run_id, "run_id")
     _require_strict_int(seed, "seed")
@@ -580,7 +581,6 @@ def build_ev14_adversarial_receipt(
     ordered = tuple(sorted(results, key=lambda item: item.adv_id.value))
     seen_ids: set[AdvTestId] = set()
     seen_hashes: dict[str, AdvTestId] = {}
-    has_duplicate_evidence_hash = False
     for item in ordered:
         if not isinstance(item, AdvProbeResult):
             raise Ev14ContractError(
@@ -606,10 +606,13 @@ def build_ev14_adversarial_receipt(
                 reason_code=EV14_SEED_MISMATCH_PREFIX,
             )
         first_adv = seen_hashes.get(item.evidence_hash)
-        if first_adv is None:
-            seen_hashes[item.evidence_hash] = item.adv_id
-        elif first_adv != item.adv_id:
-            has_duplicate_evidence_hash = True
+        if first_adv is not None and first_adv != item.adv_id:
+            raise Ev14ContractError(
+                f"evidence_hash duplicado entre sondas distintas no recibo EV-14: "
+                f"{item.adv_id.value} reutiliza o digest de {first_adv.value}.",
+                reason_code=EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH,
+            )
+        seen_hashes[item.evidence_hash] = item.adv_id
         seen_ids.add(item.adv_id)
 
     passed_count = sum(1 for item in ordered if item.verdict == AdvVerdict.PASS)
@@ -620,7 +623,6 @@ def build_ev14_adversarial_receipt(
     all_required_present = seen_ids == set(REQUIRED_ADV_TEST_IDS)
     established_eligible = (
         all_required_present
-        and not has_duplicate_evidence_hash
         and passed_count == len(REQUIRED_ADV_TEST_IDS)
         and failed_count == 0
         and indeterminate_count == 0

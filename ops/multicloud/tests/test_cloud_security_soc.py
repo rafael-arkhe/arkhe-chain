@@ -1871,8 +1871,7 @@ def test_soc_interpolated_labels_and_rag_chaff_producer_parity() -> None:
         )
 
     # Negativo 2: reverter apps/arkhe-ask/src/telemetry.rs para emissão sem label `tenant_id`
-    # deve falhar fail-closed com PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT mesmo com o alerta
-    # ancorado em `{{ $labels.instance }}`.
+    # deve falhar fail-closed com PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT.
     with tempfile.TemporaryDirectory() as tmp:
         tmp_root = Path(tmp)
         (tmp_root / "ops/prometheus").mkdir(parents=True, exist_ok=True)

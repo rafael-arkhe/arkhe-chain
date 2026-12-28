@@ -609,7 +609,24 @@ function UsfUnifiedStudioContent() {
                   </div>
                   <div className="usf-kpi">
                     <small>Integridade RFC 8785 (JCS)</small>
-                    <Digest value={verifiedTelemetry.snapshot.jcs_sha256} compact />
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                      }}
+                      title={verifiedTelemetry.snapshot.jcs_sha256}
+                    >
+                      <Digest value={verifiedTelemetry.snapshot.jcs_sha256} compact />
+                      <CopyButton
+                        value={verifiedTelemetry.snapshot.jcs_sha256}
+                        label="Copiar digest JCS"
+                        copiedLabel="Digest JCS copiado"
+                        copiedAnnouncement="Digest JCS (RFC 8785) copiado para a área de transferência."
+                        failedAnnouncement="Não foi possível copiar o digest JCS. Confira a permissão do navegador."
+                      />
+                    </div>
                     <span>{verifiedTelemetry.normative_gates.freeze_gate}</span>
                   </div>
                 </div>
@@ -669,7 +686,24 @@ function UsfUnifiedStudioContent() {
                               </span>
                             </td>
                             <td className="usf-mono">
-                              <Digest value={gate.evidence_digest} compact />
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 8,
+                                  flexWrap: 'wrap',
+                                }}
+                                title={gate.evidence_digest}
+                              >
+                                <Digest value={gate.evidence_digest} compact />
+                                <CopyButton
+                                  value={gate.evidence_digest}
+                                  label={`Copiar digest ${gate.ac_id}`}
+                                  copiedLabel={`Digest ${gate.ac_id} copiado`}
+                                  copiedAnnouncement={`Digest de evidência ${gate.ac_id} copiado para a área de transferência.`}
+                                  failedAnnouncement={`Não foi possível copiar o digest de evidência ${gate.ac_id}. Confira a permissão do navegador.`}
+                                />
+                              </div>
                             </td>
                             <td>{gate.summary_pt_br}</td>
                           </tr>

@@ -15,11 +15,18 @@ import hashlib
 import json
 import math
 import re
+import sys
 import unicodedata
 from collections.abc import Mapping
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, NamedTuple
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import loads_strict_json  # noqa: E402
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -879,8 +886,10 @@ def _matches_json_type(value: Any, expected_type: str) -> bool:
     if expected_type == "integer":
         return isinstance(value, int) and not isinstance(value, bool)
     if expected_type == "number":
-        return not isinstance(value, bool) and (
-            isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and (isinstance(value, int) or math.isfinite(value))
         )
     if expected_type == "string":
         return isinstance(value, str)
@@ -1009,81 +1018,6 @@ class ReleaseManifestVerificationResult(NamedTuple):
     checked_artifacts: int
     error_codes: tuple[str, ...]
     errors: tuple[str, ...]
-
-
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Constrói objeto JSON em O(N) rejeitando chaves duplicadas (inclusive colisões NFC)."""
-    obj: dict[str, Any] = {}
-    seen_nfc: set[str] = set()
-    for key, value in pairs:
-        try:
-            key.encode("utf-8", errors="strict")
-        except UnicodeEncodeError as exc:
-            raise ValueError(
-                "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida em modo estrito."
-            ) from exc
-        nfc_key = unicodedata.normalize("NFC", key)
-        if key in obj or nfc_key in seen_nfc:
-            raise ValueError(f"FAIL_CLOSED: chave JSON duplicada detectada: {key!r}")
-        seen_nfc.add(nfc_key)
-        obj[key] = value
-    return obj
-
-
-def _reject_non_finite_json_constant(constant: str) -> Any:
-    """Rejeita constantes JSON não finitas (`NaN`, `Infinity`, `-Infinity`)."""
-    raise ValueError(f"FAIL_CLOSED: constante JSON não finita proibida: {constant!r}")
-
-
-def _parse_strict_finite_float(token: str) -> float:
-    """Converte literal numérico JSON em `float` O(1), rejeitando overflow IEEE-754 não finito."""
-    value = float(token)
-    if not math.isfinite(value):
-        raise ValueError(
-            f"FAIL_CLOSED: literal numérico JSON não finito (overflow IEEE-754) proibido: {token!r}"
-        )
-    return value
-
-
-def _validate_decoded_json_utf8_iterative(root: Any) -> None:
-    """Valida iterativamente em O(N) que toda string decodificada é UTF-8 válida (sem surrogates)."""
-    stack: list[Any] = [root]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, str):
-            try:
-                current.encode("utf-8", errors="strict")
-            except UnicodeEncodeError as exc:
-                raise ValueError(
-                    "FAIL_CLOSED: string JSON decodificada com surrogate/UTF-8 inválido "
-                    "proibida em modo estrito."
-                ) from exc
-        elif isinstance(current, dict):
-            stack.extend(current.values())
-        elif isinstance(current, list):
-            stack.extend(current)
-
-
-def loads_strict_json(raw_text: str) -> Any:
-    """Desserializa JSON em modo estrito fail-closed (sem chaves duplicadas, NaN/Infinity, overflow ou surrogates)."""
-    if not isinstance(raw_text, str):
-        raise ValueError(
-            f"FAIL_CLOSED: entrada JSON estrita deve ser str, obtido {type(raw_text).__name__}"
-        )
-    try:
-        raw_text.encode("utf-8", errors="strict")
-    except UnicodeEncodeError as exc:
-        raise ValueError(
-            "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida em modo estrito."
-        ) from exc
-    parsed = json.loads(
-        raw_text,
-        object_pairs_hook=_reject_duplicate_json_keys,
-        parse_constant=_reject_non_finite_json_constant,
-        parse_float=_parse_strict_finite_float,
-    )
-    _validate_decoded_json_utf8_iterative(parsed)
-    return parsed
 
 
 def load_release_manifest_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
