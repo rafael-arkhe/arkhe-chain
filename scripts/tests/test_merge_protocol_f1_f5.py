@@ -1,4 +1,5 @@
 """Suite F5 hardened: validacao real Draft 2020-12 + testes dos 7 bloqueadores da auditoria."""
+
 from __future__ import annotations
 
 import importlib.util
@@ -139,7 +140,9 @@ class TestMergeProtocolF1F5Hardened(unittest.TestCase):
         with self.assertRaises(ValidationError):
             Draft202012Validator(auth_schema).validate(bad_auth_extra)
 
-        bad_auth_missing_sha = {k: v for k, v in ctx["authorization"].items() if k != "candidate_sha"}
+        bad_auth_missing_sha = {
+            k: v for k, v in ctx["authorization"].items() if k != "candidate_sha"
+        }
         with self.assertRaises(ValidationError):
             Draft202012Validator(auth_schema).validate(bad_auth_missing_sha)
 
@@ -182,7 +185,11 @@ class TestMergeProtocolF1F5Hardened(unittest.TestCase):
                 "scope": "PR#2469",
             },
             "merge_result": {"status": "NOT_MERGED", "merge_commit_sha": None, "timestamp": None},
-            "post_merge_observation": {"status": "NOT_STARTED", "plan_ref": None, "result_ref": None},
+            "post_merge_observation": {
+                "status": "NOT_STARTED",
+                "plan_ref": None,
+                "result_ref": None,
+            },
             "epistemic_status": "NOT_VERIFIED",
         }
         Draft202012Validator(d_schema).validate(valid_decision)
@@ -199,7 +206,9 @@ class TestMergeProtocolF1F5Hardened(unittest.TestCase):
         self.assertTrue(res["human_approval_verified"])
         self.assertFalse(res["executes_merge"])
         self.assertFalse(res["capability_promotion"])
-        self.assertEqual(res["signature_verification_mode"], "DECLARATION_ONLY_NOT_CRYPTOGRAPHICALLY_VERIFIED")
+        self.assertEqual(
+            res["signature_verification_mode"], "DECLARATION_ONLY_NOT_CRYPTOGRAPHICALLY_VERIFIED"
+        )
 
     # Blocker 2: authorization scope binding
     def test_blocker2_authorization_scope_mismatch_blocked(self) -> None:
@@ -212,7 +221,9 @@ class TestMergeProtocolF1F5Hardened(unittest.TestCase):
             ctx = make_valid_context()
             ctx["authorization"][field] = bad_val
             res = ag.evaluate_merge_gate(**ctx)
-            self.assertFalse(res["eligible_for_human_merge"], f"deveria bloquear {field} divergente")
+            self.assertFalse(
+                res["eligible_for_human_merge"], f"deveria bloquear {field} divergente"
+            )
             self.assertIn("I-04", res["failed_gates"])
 
     # Blocker 3: 3-way actor separation
@@ -273,7 +284,9 @@ class TestMergeProtocolF1F5Hardened(unittest.TestCase):
         ctx = make_valid_context()
         ctx["invariant_matrix"]["entries"][0]["applicability"] = "AFFECTED"
         ctx["invariant_matrix"]["entries"][0]["review_status"] = "PENDING"
-        ctx["invariant_matrix"]["matrix_digest"] = ag.canonical_sha256(ctx["invariant_matrix"], "matrix_digest")
+        ctx["invariant_matrix"]["matrix_digest"] = ag.canonical_sha256(
+            ctx["invariant_matrix"], "matrix_digest"
+        )
         ctx["manifest"]["invariant_matrix_digest"] = ctx["invariant_matrix"]["matrix_digest"]
         ctx["manifest"]["manifest_digest"] = ag.canonical_sha256(ctx["manifest"], "manifest_digest")
         res = ag.evaluate_merge_gate(**ctx)
@@ -308,7 +321,9 @@ class TestMergeProtocolF1F5Hardened(unittest.TestCase):
     def test_round2_matrix_candidate_sha_mismatch_blocked(self) -> None:
         ctx = make_valid_context()
         ctx["invariant_matrix"]["candidate_sha"] = SHA_OLD
-        ctx["invariant_matrix"]["matrix_digest"] = ag.canonical_sha256(ctx["invariant_matrix"], "matrix_digest")
+        ctx["invariant_matrix"]["matrix_digest"] = ag.canonical_sha256(
+            ctx["invariant_matrix"], "matrix_digest"
+        )
         ctx["manifest"]["invariant_matrix_digest"] = ctx["invariant_matrix"]["matrix_digest"]
         ctx["manifest"]["manifest_digest"] = ag.canonical_sha256(ctx["manifest"], "manifest_digest")
         res = ag.evaluate_merge_gate(**ctx)
@@ -432,7 +447,11 @@ class TestMergeProtocolF1F5Hardened(unittest.TestCase):
                 "scope": "PR#2471",
             },
             "merge_result": {"status": "NOT_MERGED", "merge_commit_sha": None, "timestamp": None},
-            "post_merge_observation": {"status": "NOT_STARTED", "plan_ref": None, "result_ref": None},
+            "post_merge_observation": {
+                "status": "NOT_STARTED",
+                "plan_ref": None,
+                "result_ref": None,
+            },
             "epistemic_status": "NOT_VERIFIED",
         }
         Draft202012Validator(d_schema).validate(base_decision)
@@ -449,7 +468,9 @@ class TestMergeProtocolF1F5Hardened(unittest.TestCase):
             ctx = make_valid_context()
             ctx["authorization"]["authorized_at"] = bad_ts
             res = ag.evaluate_merge_gate(**ctx)
-            self.assertFalse(res["eligible_for_human_merge"], f"deveria bloquear authorized_at={bad_ts!r}")
+            self.assertFalse(
+                res["eligible_for_human_merge"], f"deveria bloquear authorized_at={bad_ts!r}"
+            )
 
         # Explicit offset (non-Z) preserved as valid in merge gate
         ctx_offset = make_valid_context()
@@ -480,7 +501,9 @@ class TestMergeProtocolF1F5Hardened(unittest.TestCase):
                 branch_name="stitch/old-merged",
                 now_utc=NOW,
             )
-            self.assertFalse(res_del["eligible_for_human_delete"], f"deveria bloquear authorized_at={bad_ts!r}")
+            self.assertFalse(
+                res_del["eligible_for_human_delete"], f"deveria bloquear authorized_at={bad_ts!r}"
+            )
 
     # Round-3 residual 2: ahead_by_main must be strict int (bool excluded) equal to 0
     def test_round3_ahead_by_main_rejects_bool(self) -> None:
@@ -504,7 +527,9 @@ class TestMergeProtocolF1F5Hardened(unittest.TestCase):
                 branch_name="stitch/old-merged",
                 now_utc=NOW,
             )
-            self.assertFalse(res["eligible_for_human_delete"], f"deveria bloquear ahead_by_main={bad_val!r}")
+            self.assertFalse(
+                res["eligible_for_human_delete"], f"deveria bloquear ahead_by_main={bad_val!r}"
+            )
 
         # Positive preservation: strict int 0 with explicit offset timestamp passes
         ok = ag.evaluate_delete_gate(
@@ -521,8 +546,13 @@ class TestMergeProtocolF1F5Hardened(unittest.TestCase):
     def test_single_canonical_merge_gate_and_no_root_schema_duplicates(self) -> None:
         duplicate_gate = REPO_ROOT / "ops" / "merge_gate" / "action_gate.py"
         duplicate_tests = REPO_ROOT / "scripts" / "tests" / "test_aaca_merge_action_gate.py"
-        self.assertFalse(duplicate_gate.exists(), "duplicata ops/merge_gate/action_gate.py nao deve existir")
-        self.assertFalse(duplicate_tests.exists(), "duplicata scripts/tests/test_aaca_merge_action_gate.py nao deve existir")
+        self.assertFalse(
+            duplicate_gate.exists(), "duplicata ops/merge_gate/action_gate.py nao deve existir"
+        )
+        self.assertFalse(
+            duplicate_tests.exists(),
+            "duplicata scripts/tests/test_aaca_merge_action_gate.py nao deve existir",
+        )
 
         py_modules = sorted(p.name for p in (REPO_ROOT / "ops" / "merge_gate").glob("*.py"))
         self.assertEqual(py_modules, ["readonly_actiongate.py"])
@@ -588,7 +618,9 @@ class TestMergeProtocolF1F5(unittest.TestCase):
         if isinstance(manifest, dict):
             manifest["manifest_digest"] = ag.canonical_sha256(manifest, "manifest_digest")
 
-    def test_evaluate_merge_gate_rejects_schema_bypass_on_manifest_and_empty_invariant_matrix(self) -> None:
+    def test_evaluate_merge_gate_rejects_schema_bypass_on_manifest_and_empty_invariant_matrix(
+        self,
+    ) -> None:
         # (a) manifest sem campos obrigatorios (changed_files, test_report_refs, limitations)
         for missing_field in ("changed_files", "test_report_refs", "limitations"):
             ctx = make_valid_context()
@@ -600,7 +632,9 @@ class TestMergeProtocolF1F5(unittest.TestCase):
             )
             res = ag.evaluate_merge_gate(**ctx)
             self.assertEqual(res["decision"], "BLOCKED")
-            self.assertFalse(res["eligible_for_human_merge"], f"deveria bloquear manifesto sem {missing_field}")
+            self.assertFalse(
+                res["eligible_for_human_merge"], f"deveria bloquear manifesto sem {missing_field}"
+            )
             self.assertIn("AG-03", res["failed_gates"])
 
         # manifest com propriedade extra (additionalProperties: false)
@@ -682,7 +716,9 @@ class TestMergeProtocolF1F5(unittest.TestCase):
 
         self.assertTrue(ag.validate_invariant_impact_matrix(["not-a-dict"]))  # type: ignore[arg-type]
 
-    def test_load_merge_protocol_schema_rejects_duplicate_keys_and_non_standard_constants(self) -> None:
+    def test_load_merge_protocol_schema_rejects_duplicate_keys_and_non_standard_constants(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             dup_schema = (
@@ -704,8 +740,14 @@ class TestMergeProtocolF1F5(unittest.TestCase):
                         ag._load_merge_protocol_schema("manifest")
                     with self.assertRaises(ValueError):
                         ag._load_merge_protocol_schema("invariant_matrix")
-                    self.assertTrue(ag.validate_merge_readiness_manifest(make_valid_context()["manifest"]))
-                    self.assertTrue(ag.validate_invariant_impact_matrix(make_valid_context()["invariant_matrix"]))
+                    self.assertTrue(
+                        ag.validate_merge_readiness_manifest(make_valid_context()["manifest"])
+                    )
+                    self.assertTrue(
+                        ag.validate_invariant_impact_matrix(
+                            make_valid_context()["invariant_matrix"]
+                        )
+                    )
             finally:
                 ag._load_merge_protocol_schema.cache_clear()
                 ag._merge_protocol_validator.cache_clear()
@@ -716,8 +758,14 @@ class TestMergeProtocolF1F5(unittest.TestCase):
         self.assertEqual(ag.CANONICALIZATION_PROFILE, "AACA-F0.1-B27-NFC-JCS-SHA256")
 
         # Equivalencia exata entre strings NFC e NFD (em valores e chaves)
-        payload_nfc = {"descri\u00e7\u00e3o": "Revis\u00e3o de seguran\u00e7a", "manifest_digest": "ignore-me"}
-        payload_nfd = {"descric\u0327a\u0303o": "Revisa\u0303o de seguranc\u0327a", "manifest_digest": "other"}
+        payload_nfc = {
+            "descri\u00e7\u00e3o": "Revis\u00e3o de seguran\u00e7a",
+            "manifest_digest": "ignore-me",
+        }
+        payload_nfd = {
+            "descric\u0327a\u0303o": "Revisa\u0303o de seguranc\u0327a",
+            "manifest_digest": "other",
+        }
         digest_nfc = ag.canonical_sha256(payload_nfc, "manifest_digest")
         digest_nfd = ag.canonical_sha256(payload_nfd, "manifest_digest")
         self.assertEqual(digest_nfc, digest_nfd)
@@ -797,6 +845,67 @@ class TestMergeProtocolF1F5(unittest.TestCase):
             ag.strict_json_loads('{"x": Infinity}')
         with self.assertRaises(ValueError):
             ag.strict_json_loads('{"x": -Infinity}')
+
+    def test_canonical_sha256_and_strict_json_loads_delegate_to_shared_f01_core(self) -> None:
+        """Contrato de paridade F0.1 B27 e guarda de zero duplicacao em readonly_actiongate."""
+        # 1. Zero duplicacao local: helpers JCS/NFC/JSON duplicados devem ter sido removidos
+        for forbidden_local in (
+            "_normalize_nfc",
+            "_jcs_encode",
+            "_reject_duplicate_keys",
+            "_reject_non_finite_constant",
+        ):
+            self.assertFalse(
+                hasattr(ag, forbidden_local),
+                f"helper duplicado {forbidden_local!r} deve ser removido de readonly_actiongate.py",
+            )
+        self.assertTrue(
+            ag.strict_json_loads.__module__.endswith("f01_jcs_core"),
+            f"strict_json_loads deve delegar ao nucleo compartilhado f01_jcs_core, obtido {ag.strict_json_loads.__module__!r}",
+        )
+        self.assertTrue(
+            ag.sha256_jcs_canonical.__module__.endswith("f01_jcs_core"),
+            f"sha256_jcs_canonical deve delegar ao nucleo compartilhado f01_jcs_core, obtido {ag.sha256_jcs_canonical.__module__!r}",
+        )
+
+        # 2. Paridade exata com vetores dourados RFC 8785 / F0.1 B27 (incluindo 1.0->1, -0.0->0, 1e-7, 1e+21)
+        golden_path = REPO_ROOT / "tests" / "vectors" / "prereg_jcs_v1.json"
+        golden = json.loads(golden_path.read_text(encoding="utf-8"))
+
+        cross = golden["prereg_integer_utf16_cross_language"]
+        cross_with_excluded = dict(cross["payload"], manifest_digest="ignored")
+        self.assertEqual(
+            ag.canonical_sha256(cross_with_excluded, "manifest_digest"),
+            cross["sha256_hex"],
+        )
+
+        edge = golden["jcs_edge_cases"]
+        edge_payload = dict(edge["payload"])
+        edge_payload["zero_neg"] = -0.0
+        edge_payload["whole_float"] = 1.0
+        edge_payload["manifest_digest"] = "ignored"
+        self.assertEqual(
+            ag.canonical_sha256(edge_payload, "manifest_digest"),
+            edge["sha256_hex"],
+        )
+
+        # 3. Endurecimento F0.1 B27 herdado: inteiros inseguros, surrogates UTF-8, overflow float e colisao NFC
+        with self.assertRaises(ValueError):
+            ag.canonical_sha256({"unsafe_int": 9_007_199_254_740_992}, "digest")
+        with self.assertRaises(ValueError):
+            ag.canonical_sha256({"surrogate": "\ud800"}, "digest")
+
+        for bad_raw in (
+            '{"x": 1e309}',
+            '{"x": -1e309}',
+            '{"e\u0301": 1, "\u00e9": 2}',
+            '{"texto": "\\ud800"}',
+        ):
+            with self.assertRaises(ValueError):
+                ag.strict_json_loads(bad_raw)
+
+        parsed_nfd = ag.strict_json_loads('{"descric\u0327a\u0303o": "ok"}')
+        self.assertEqual(parsed_nfd, {"descri\u00e7\u00e3o": "ok"})
 
 
 if __name__ == "__main__":
