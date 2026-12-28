@@ -213,15 +213,9 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         self.step_1khz_cycle_unverified(intent_frame, requested)
     }
 
-    fn step_1khz_cycle_unverified(
-        &mut self,
-        intent_frame: Option<&CanFdIntentFrame>,
+    fn build_mcu_requests(
         requested: &[JointCommand; DOF_COUNT],
-    ) -> Result<SafetyMcuCycleReport, SafetyMcuBusError> {
-        // 1. Hardware timer tick (independent of host SoC).
-        let _ = self.mcu.on_timer_1khz_isr();
-
-        // 2. Convert 33-DOF requests to no_std MCU actuation structs.
+    ) -> [JointActuationCommand; DOF_COUNT] {
         let mut mcu_req = [JointActuationCommand::default(); DOF_COUNT];
         for i in 0..DOF_COUNT {
             mcu_req[i] = JointActuationCommand {
@@ -231,30 +225,15 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
                 position_rad: f64::from(requested[i].target_position_rad),
             };
         }
+        mcu_req
+    }
 
-        // 3. Execute MCU safety plane pre-PWM clamps + E-stop + watchdog.
-        let outcome =
-            match self
-                .mcu
-                .execute_33dof_cycle(intent_frame, &mcu_req, &mut self.clamped_scratch)
-            {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    // Fail-closed: immediately command STO on the redundant EtherCAT ring.
-                    if self.mcu.estop_state() == HardwareEStopState::Tripped
-                        || !self.mcu.is_contactor_energized()
-                    {
-                        self.master.trigger_barrier_preemption(
-                            "mcu-safety-veto",
-                            SafeStopMode::SafeTorqueOff,
-                            "safety MCU vetoed actuation before PWM",
-                        );
-                    }
-                    return Err(SafetyMcuBusError::McuRejected(err));
-                }
-            };
-
-        // 4. Apply pre-PWM clamped commands to EtherCAT master or de-energize on contactor open.
+    fn finalize_1khz_cycle(
+        &mut self,
+        outcome: CycleOutcome,
+        requested: &[JointCommand; DOF_COUNT],
+    ) -> Result<SafetyMcuCycleReport, SafetyMcuBusError> {
+        // Aplica comandos clampeados pré-PWM ao mestre EtherCAT ou desenergiza se o contator abrir.
         self.master.set_watchdog_stage(outcome.stage);
         if outcome.stage == WatchdogStage::DeEnergized || !outcome.contactor_energized {
             if !self.deenergized_preempted {
@@ -279,7 +258,6 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
             self.master.set_commands(clamped_ethercat)?;
         }
 
-        // 5. Exchange PDO frames across the redundant 33-DOF EtherCAT ring.
         // Em falha dupla de enlace, retém a escalação hierárquica no MCU (10 ms / 500 ms / 2000 ms)
         // em vez de saltar diretamente para SafeTorqueOff.
         let ring_report = match self.master.run_pdo_cycle() {
@@ -296,6 +274,37 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
             clamped_commands: self.clamped_scratch,
             ring_report,
         })
+    }
+
+    fn step_1khz_cycle_unverified(
+        &mut self,
+        intent_frame: Option<&CanFdIntentFrame>,
+        requested: &[JointCommand; DOF_COUNT],
+    ) -> Result<SafetyMcuCycleReport, SafetyMcuBusError> {
+        let _ = self.mcu.on_timer_1khz_isr();
+        let mcu_req = Self::build_mcu_requests(requested);
+
+        let outcome =
+            match self
+                .mcu
+                .execute_33dof_cycle(intent_frame, &mcu_req, &mut self.clamped_scratch)
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    if self.mcu.estop_state() == HardwareEStopState::Tripped
+                        || !self.mcu.is_contactor_energized()
+                    {
+                        self.master.trigger_barrier_preemption(
+                            "mcu-safety-veto",
+                            SafeStopMode::SafeTorqueOff,
+                            "safety MCU vetoed actuation before PWM",
+                        );
+                    }
+                    return Err(SafetyMcuBusError::McuRejected(err));
+                }
+            };
+
+        self.finalize_1khz_cycle(outcome, requested)
     }
 
     /// Simulate host SoC power loss / freeze for `elapsed_ms` 1 kHz hardware timer ticks
@@ -344,16 +353,7 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         requested: &[JointCommand; DOF_COUNT],
     ) -> Result<(SafetyMcuCycleReport, DualChannelAdmitReceipt), SafetyMcuBusError> {
         let _ = self.mcu.on_timer_1khz_isr();
-
-        let mut mcu_req = [JointActuationCommand::default(); DOF_COUNT];
-        for i in 0..DOF_COUNT {
-            mcu_req[i] = JointActuationCommand {
-                joint_index: i as u8,
-                torque_nm: f64::from(requested[i].target_torque_nm),
-                velocity_radps: f64::from(requested[i].target_velocity_rad_s),
-                position_rad: f64::from(requested[i].target_position_rad),
-            };
-        }
+        let mcu_req = Self::build_mcu_requests(requested);
 
         let (outcome, admit_receipt) = match self.mcu.verify_dual_channel_and_execute_33dof_cycle(
             brake_state,
@@ -374,35 +374,8 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
             }
         };
 
-        if outcome.stage == WatchdogStage::DeEnergized || !outcome.contactor_energized {
-            self.master.trigger_barrier_preemption(
-                "mcu-watchdog-deenergized",
-                SafeStopMode::SafeTorqueOff,
-                "safety MCU watchdog de-energized safety contactor",
-            );
-        } else {
-            let mut clamped_ethercat = [JointCommand::default(); DOF_COUNT];
-            for i in 0..DOF_COUNT {
-                clamped_ethercat[i] = JointCommand {
-                    target_position_rad: self.clamped_scratch[i].position_rad as f32,
-                    target_velocity_rad_s: self.clamped_scratch[i].velocity_radps as f32,
-                    target_torque_nm: self.clamped_scratch[i].torque_nm as f32,
-                    mode: requested[i].mode,
-                };
-            }
-            self.master.set_commands(clamped_ethercat)?;
-        }
-
-        let ring_report = self.master.run_pdo_cycle()?;
-
-        Ok((
-            SafetyMcuCycleReport {
-                mcu_outcome: outcome,
-                clamped_commands: self.clamped_scratch,
-                ring_report,
-            },
-            admit_receipt,
-        ))
+        let report = self.finalize_1khz_cycle(outcome, requested)?;
+        Ok((report, admit_receipt))
     }
 }
 
