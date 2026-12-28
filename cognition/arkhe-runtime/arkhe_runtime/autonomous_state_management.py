@@ -2803,7 +2803,7 @@ class AutonomousStateManager:
             _load_self_reference_primitives,
             deserialize_self_reference_envelope,
             serialize_self_reference_envelope,
-            validate_monotonic_self_reference_transition,
+            validate_cross_instance_handoff_transition,
             validate_state_recursion_guard,
         )
 
@@ -2947,20 +2947,13 @@ class AutonomousStateManager:
                         "FAIL_CLOSED:SELF_REFERENCE_LINEAGE_PREFIX_MISMATCH"
                     )
 
-            if clean_target in validated_env.lineage_instances:
-                raise SelfReferenceContinuityError(
-                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
-                    f"instance_already_in_lineage:{clean_target}"
-                )
-
-            if self._last_self_reference is not None:
-                validate_monotonic_self_reference_transition(
-                    self._last_self_reference,
-                    validated_env,
-                    context="asm_restore_snapshot",
-                    max_depth=eff_ref_depth,
-                    target_instance_id=clean_target,
-                )
+            validate_cross_instance_handoff_transition(
+                validated_env,
+                baselines=(self._last_self_reference,),
+                target_instance_id=clean_target,
+                context="restore_snapshot",
+                max_depth=eff_ref_depth,
+            )
 
             serialized_env = serialize_self_reference_envelope(
                 validated_env,
