@@ -77,6 +77,7 @@ def _load_f01_jcs_core() -> ModuleType:
 
 
 _F01_JCS_CORE = _load_f01_jcs_core()
+JCS_MAX_SAFE_INT = _F01_JCS_CORE.JCS_MAX_SAFE_INT
 jcs_canonical_bytes = _F01_JCS_CORE.jcs_canonical_bytes
 sha256_jcs_canonical = _F01_JCS_CORE.sha256_jcs_canonical
 strict_json_loads = _F01_JCS_CORE.strict_json_loads
