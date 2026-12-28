@@ -10,9 +10,10 @@ use crate::lockfree::FixedWords;
 use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::io::Read;
 #[cfg(all(feature = "posix-ipc", not(target_arch = "wasm32")))]
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 #[cfg(all(feature = "posix-ipc", not(target_arch = "wasm32")))]
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
@@ -283,20 +284,45 @@ pub struct CalibratedStereoDatasetReader {
 impl CalibratedStereoDatasetReader {
     /// Carrega um dataset estéreo calibrado a partir de `<dataset_dir>/dataset_manifest.json`.
     pub fn from_directory(dataset_dir: &Path) -> Result<Self, String> {
-        let manifest_path = dataset_dir.join("dataset_manifest.json");
-        let raw = std::fs::read_to_string(&manifest_path)
-            .map_err(|err| format!("falha ao ler {}: {err}", manifest_path.display()))?;
-        let manifest: StereoDatasetManifest = crate::parse_json_str_strict(&raw)
+        let canonical_root = std::fs::canonicalize(dataset_dir).map_err(|err| {
+            format!(
+                "falha ao resolver diretório de dataset {}: {err}",
+                dataset_dir.display()
+            )
+        })?;
+        if !canonical_root.is_dir() {
+            return Err(format!(
+                "caminho de dataset {} não é um diretório válido",
+                canonical_root.display()
+            ));
+        }
+        let manifest_path =
+            resolve_confined_dataset_path(&canonical_root, "dataset_manifest.json")?;
+        let raw_bytes = read_bounded_regular_file(
+            &manifest_path,
+            MAX_STEREO_MANIFEST_BYTES,
+            "manifesto estéreo",
+        )?;
+        let manifest: StereoDatasetManifest = crate::parse_json_slice_strict(&raw_bytes)
             .map_err(|err| format!("manifesto estéreo inválido: {err}"))?;
+        manifest.calibration.validate()?;
         if manifest.frames.is_empty() {
             return Err("dataset estéreo calibrado não contém frames".into());
+        }
+        if manifest.frames.len() > MAX_STEREO_DATASET_FRAMES {
+            return Err(format!(
+                "dataset estéreo calibrado excede o teto de {MAX_STEREO_DATASET_FRAMES} frames (recebido {})",
+                manifest.frames.len()
+            ));
         }
         let expected_len =
             usize::from(manifest.calibration.width) * usize::from(manifest.calibration.height);
         let mut loaded = Vec::with_capacity(manifest.frames.len());
         for entry in &manifest.frames {
-            let left = load_luma_file(&dataset_dir.join(&entry.left_path), expected_len)?;
-            let right = load_luma_file(&dataset_dir.join(&entry.right_path), expected_len)?;
+            let left_path = resolve_confined_dataset_path(&canonical_root, &entry.left_path)?;
+            let right_path = resolve_confined_dataset_path(&canonical_root, &entry.right_path)?;
+            let left = load_luma_file(&left_path, manifest.calibration, expected_len)?;
+            let right = load_luma_file(&right_path, manifest.calibration, expected_len)?;
             loaded.push((left, right));
         }
         Ok(Self {
@@ -312,8 +338,15 @@ impl CalibratedStereoDatasetReader {
         calibration: StereoCalibration,
         frames: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<Self, String> {
+        calibration.validate()?;
         if frames.is_empty() {
             return Err("lista de quadros estéreo vazia".into());
+        }
+        if frames.len() > MAX_STEREO_DATASET_FRAMES {
+            return Err(format!(
+                "lista de quadros estéreo excede o teto de {MAX_STEREO_DATASET_FRAMES} frames (recebido {})",
+                frames.len()
+            ));
         }
         let expected_len = usize::from(calibration.width) * usize::from(calibration.height);
         for (idx, (l, r)) in frames.iter().enumerate() {
@@ -380,38 +413,193 @@ impl StereoFrameSource for CalibratedStereoDatasetReader {
     }
 }
 
-fn load_luma_file(path: &Path, expected_len: usize) -> Result<Vec<u8>, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|err| format!("falha ao ler quadro {}: {err}", path.display()))?;
-    if bytes.len() == expected_len {
-        return Ok(bytes);
+fn resolve_confined_dataset_path(
+    canonical_root: &Path,
+    relative_path: &str,
+) -> Result<PathBuf, String> {
+    if relative_path.trim().is_empty() || relative_path.contains('\0') {
+        return Err("caminho relativo de dataset estéreo inválido ou vazio".into());
     }
-    // Suporte a PGM binário (P5) para imagens estéreo calibradas reais.
-    if bytes.starts_with(b"P5") {
-        let mut idx = 2usize;
-        let mut tokens = 0u8;
-        while idx < bytes.len() && tokens < 3 {
-            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+    let rel = Path::new(relative_path);
+    let mut has_normal_component = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => has_normal_component = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "caminho fora do confinamento do dataset rejeitado: '{relative_path}'"
+                ));
+            }
+        }
+    }
+    if !has_normal_component {
+        return Err(format!(
+            "caminho relativo de dataset sem arquivo alvo: '{relative_path}'"
+        ));
+    }
+    let candidate = canonical_root.join(rel);
+    let canonical_target = std::fs::canonicalize(&candidate)
+        .map_err(|err| format!("falha ao resolver caminho '{}': {err}", relative_path))?;
+    if !canonical_target.starts_with(canonical_root) {
+        return Err(format!(
+            "caminho resolvido escapa do diretório do dataset: '{relative_path}'"
+        ));
+    }
+    Ok(canonical_target)
+}
+
+fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("falha ao abrir {label} {}: {err}", path.display()))?;
+    let metadata = file.metadata().map_err(|err| {
+        format!(
+            "falha ao inspecionar metadados de {label} {}: {err}",
+            path.display()
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "{label} {} não é um arquivo regular",
+            path.display()
+        ));
+    }
+    let max_u64 = max_bytes as u64;
+    if metadata.len() > max_u64 {
+        return Err(format!(
+            "{label} {} excede o teto de {max_bytes} bytes ({} bytes)",
+            path.display(),
+            metadata.len()
+        ));
+    }
+    let initial_cap = usize::try_from(metadata.len())
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut buf = Vec::with_capacity(initial_cap);
+    file.take(max_u64.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("falha ao ler {label} {}: {err}", path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "{label} {} excedeu o teto de {max_bytes} bytes durante leitura limitada",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+fn parse_strict_pgm_p5(
+    path: &Path,
+    bytes: &[u8],
+    calibration: StereoCalibration,
+    expected_len: usize,
+) -> Result<Vec<u8>, String> {
+    let header_limit = bytes.len().min(MAX_PGM_HEADER_BYTES);
+    if header_limit < 3
+        || &bytes[..2] != b"P5"
+        || !(bytes[2].is_ascii_whitespace() || bytes[2] == b'#')
+    {
+        return Err(format!("cabeçalho PGM P5 inválido em {}", path.display()));
+    }
+
+    let mut idx = 2usize;
+    let mut header_values = [0u16; 3];
+    for slot in &mut header_values {
+        loop {
+            while idx < header_limit && bytes[idx].is_ascii_whitespace() {
                 idx += 1;
             }
-            if idx < bytes.len() && bytes[idx] == b'#' {
-                while idx < bytes.len() && bytes[idx] != b'\n' {
+            if idx < header_limit && bytes[idx] == b'#' {
+                while idx < header_limit && bytes[idx] != b'\n' {
+                    idx += 1;
+                }
+                if idx < header_limit {
                     idx += 1;
                 }
                 continue;
             }
-            while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
-                idx += 1;
-            }
-            tokens += 1;
+            break;
         }
-        if idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        let token_start = idx;
+        while idx < header_limit && !bytes[idx].is_ascii_whitespace() && bytes[idx] != b'#' {
+            if !bytes[idx].is_ascii_digit() {
+                return Err(format!(
+                    "token não numérico no cabeçalho PGM P5 de {}",
+                    path.display()
+                ));
+            }
             idx += 1;
         }
-        let payload = &bytes[idx..];
-        if payload.len() >= expected_len {
-            return Ok(payload[..expected_len].to_vec());
+        if idx == token_start {
+            return Err(format!(
+                "cabeçalho PGM P5 incompleto ou acima de {MAX_PGM_HEADER_BYTES} bytes em {}",
+                path.display()
+            ));
         }
+        let token = std::str::from_utf8(&bytes[token_start..idx])
+            .map_err(|_| format!("cabeçalho PGM P5 não ASCII em {}", path.display()))?;
+        *slot = token.parse::<u16>().map_err(|_| {
+            format!(
+                "valor numérico fora de faixa no cabeçalho PGM P5 de {}: '{token}'",
+                path.display()
+            )
+        })?;
+    }
+
+    if idx >= header_limit || !bytes[idx].is_ascii_whitespace() {
+        return Err(format!(
+            "separador de cabeçalho PGM P5 ausente ou acima de {MAX_PGM_HEADER_BYTES} bytes em {}",
+            path.display()
+        ));
+    }
+    idx += 1;
+
+    let [pgm_width, pgm_height, pgm_maxval] = header_values;
+    if pgm_width != calibration.width || pgm_height != calibration.height {
+        return Err(format!(
+            "dimensões PGM P5 divergentes em {} ({pgm_width}x{pgm_height}; esperado {}x{})",
+            path.display(),
+            calibration.width,
+            calibration.height
+        ));
+    }
+    if pgm_maxval != 255 {
+        return Err(format!(
+            "maxval PGM P5 inválido em {} ({pgm_maxval}; esperado 255)",
+            path.display()
+        ));
+    }
+
+    let payload = &bytes[idx..];
+    if payload.len() != expected_len {
+        return Err(format!(
+            "payload PGM P5 de {} com tamanho divergente ({} bytes; esperado exatamente {expected_len})",
+            path.display(),
+            payload.len()
+        ));
+    }
+    Ok(payload.to_vec())
+}
+
+fn load_luma_file(
+    path: &Path,
+    calibration: StereoCalibration,
+    expected_len: usize,
+) -> Result<Vec<u8>, String> {
+    let max_file_bytes = expected_len
+        .checked_add(MAX_PGM_HEADER_BYTES)
+        .ok_or_else(|| "overflow ao calcular limite de leitura do quadro de luma".to_string())?;
+    let bytes = read_bounded_regular_file(path, max_file_bytes, "quadro de luma")?;
+    if bytes.len() == expected_len {
+        return Ok(bytes);
+    }
+    // Suporte estrito a PGM binário (P5) para imagens estéreo calibradas reais.
+    if bytes.starts_with(b"P5") {
+        return parse_strict_pgm_p5(path, &bytes, calibration, expected_len);
     }
     Err(format!(
         "arquivo de luma {} com tamanho inválido ({} bytes; esperado {expected_len})",
