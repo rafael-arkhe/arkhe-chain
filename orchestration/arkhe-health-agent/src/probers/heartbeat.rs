@@ -12,6 +12,8 @@ pub struct HeartbeatProber {
     timeout: Duration,
     path: String,
     max_age_secs: u64,
+    #[allow(dead_code)]
+    max_future_skew_secs: u64,
 }
 
 impl HeartbeatProber {
@@ -21,6 +23,7 @@ impl HeartbeatProber {
         timeout: Duration,
         path: String,
         max_age_secs: u64,
+        max_future_skew_secs: u64,
     ) -> Self {
         Self {
             name,
@@ -28,6 +31,7 @@ impl HeartbeatProber {
             timeout,
             path,
             max_age_secs,
+            max_future_skew_secs,
         }
     }
 }

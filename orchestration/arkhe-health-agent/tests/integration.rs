@@ -167,6 +167,7 @@ async fn http_tcp_and_heartbeat_probes_transition_to_503_when_stale() {
                 target: ProbeTarget::Heartbeat {
                     path: hb_path.display().to_string(),
                     max_age_secs: 5,
+                    max_future_skew_secs: 5,
                 },
             },
         ],
