@@ -543,6 +543,7 @@ dependencies = [
  "arkhe-ollama",
  "arkhe-rag",
  "arkhe-runtime",
+ "arkhe-sql",
  "arkhe-supervisor",
  "arkhe-telemetry",
  "arkhe-verify-core",
@@ -2389,6 +2390,7 @@ name = "arkhe-sql-migrate"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arkhe-sql",
  "clap",
  "hex",
  "serde",
