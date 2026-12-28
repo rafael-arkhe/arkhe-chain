@@ -78,7 +78,7 @@ export function matchesArkheFileAccept(
         class="arkhe-file-upload-dropzone rounded-2xl px-5 py-3 flex flex-col sm:flex-row items-center justify-between gap-4 transition-colors"
         [class.arkhe-file-upload-dragging]="isDragging()"
         [class.bg-cyan-950/30]="isDragging()"
-        [class.bg-slate-900/60]="!isDragging()">
+        [class.bg-slate-900/95]="!isDragging()">
         <div class="flex items-center gap-3.5 min-w-0">
           <div class="w-9 h-9 rounded-lg bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shrink-0">
             <ng-content select="[arkheDropzoneIcon]" />

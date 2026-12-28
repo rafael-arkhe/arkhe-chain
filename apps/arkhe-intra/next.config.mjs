@@ -15,6 +15,7 @@ export default {
   serverExternalPackages: ['node:sqlite'],
   transpilePackages: ['@arkhe/ui'],
   poweredByHeader: false,
+  productionBrowserSourceMaps: false,
   experimental: { cpus: 2 },
   webpack(config, { dev }) {
     if (dev && typeof config.devtool === 'string' && config.devtool.includes('eval')) {

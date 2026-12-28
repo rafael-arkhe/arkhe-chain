@@ -1686,6 +1686,112 @@ test('apps/arkhe-enterprise mantém ratchet zerado (micro_text === 0, off_scale_
   assert.match(res.stdout, /type_scale_ok:\s*true\b/, 'apps/arkhe-enterprise deve atingir type_scale_ok: true');
 });
 
+test('slop-gate.mjs fecha 3 pontos cegos (shorthand font:<13px, animate-pulse/bounce SLOP-I17 e backdrop-blur-md) e consumidores ativos estão limpos', () => {
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  // (a) Fixture sintética garante detecção de shorthand font:<13px, animate-pulse/bounce em .ts/.html e backdrop-blur-md
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-blind-spots-'));
+  try {
+    writeFileSync(
+      join(fixtureDir, 'shorthand.css'),
+      [
+        '.a { font: 12px var(--arkhe-font-mono); }',
+        '.b { font: 500 11px/18px sans-serif; }',
+        '.ok { font: 500 13px/20px var(--arkhe-font-mono); }',
+        '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'skeleton.ts'),
+      'export const tpl = `<div class="backdrop-blur-md motion-safe:animate-pulse"></div>`;\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'banner.html'),
+      '<section class="animate-bounce">Carregando</section>\n',
+      'utf8',
+    );
+
+    const strictRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${fixtureDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    const combined = `${strictRes.stdout}\n${strictRes.stderr}`;
+    assert.notEqual(
+      strictRes.status,
+      0,
+      `slop-gate --strict deve falhar na fixture com shorthand font:<13px, animate-pulse/bounce e backdrop-blur-md; stdout=${strictRes.stdout} stderr=${strictRes.stderr}`,
+    );
+    assert.match(strictRes.stdout, /micro_text:\s*2\b/, 'slop-gate deve detectar 2 declarações shorthand font:<13px em micro_text');
+    assert.match(strictRes.stdout, /layout_animations:\s*2\b/, 'slop-gate deve detectar animate-pulse em .ts e animate-bounce em .html em layout_animations');
+    assert.match(strictRes.stdout, /backdrop_blur:\s*1\b/, 'slop-gate deve detectar backdrop-blur-md em backdrop_blur');
+    assert.match(combined, /REJECTED_MOTION_VIOLATION/, 'animate-pulse/bounce deve acionar REJECTED_MOTION_VIOLATION (SLOP-I17/G4)');
+    assert.match(combined, /REJECTED_STRUCTURE_SLOP/, 'backdrop-blur-md deve acionar REJECTED_STRUCTURE_SLOP (G3)');
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+
+  // (b) apps/arkhe-intra/app/credentials.css tem 0 shorthands font: < 13px
+  const credentialsCss = readFileSync(join(repoRoot, 'apps/arkhe-intra/app/credentials.css'), 'utf8');
+  const credentialShorthandHits = [
+    ...credentialsCss.matchAll(/(?<![a-z0-9_-])font\s*:\s*(?:[a-z0-9-]+\s+)*(\d+(?:\.\d+)?)px\b/gi),
+  ]
+    .filter((m) => Number(m[1]) > 0 && Number(m[1]) < 13)
+    .map((m) => m[0]);
+  assert.deepEqual(
+    credentialShorthandHits,
+    [],
+    `apps/arkhe-intra/app/credentials.css deve ter 0 shorthands font: < 13px, encontrado: ${credentialShorthandHits.join(', ')}`,
+  );
+
+  // (c) apps/melodic-lab/src/app/shared/async-state-primitives.ts tem 0 animate-pulse e expõe .craft-loading-panel/.craft-skeleton
+  const asyncPrimitivesTs = readFileSync(
+    join(repoRoot, 'apps/melodic-lab/src/app/shared/async-state-primitives.ts'),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    asyncPrimitivesTs,
+    /\banimate-(?:pulse|bounce)\b/,
+    'apps/melodic-lab/src/app/shared/async-state-primitives.ts deve ter 0 ocorrências de animate-pulse/animate-bounce',
+  );
+  assert.ok(
+    asyncPrimitivesTs.includes('data-loading-state'),
+    'DeferredPanelSkeleton deve expor data-loading-state',
+  );
+  assert.ok(
+    asyncPrimitivesTs.includes('craft-loading-panel') && asyncPrimitivesTs.includes('craft-skeleton'),
+    'DeferredPanelSkeleton deve expor .craft-loading-panel e .craft-skeleton',
+  );
+
+  // (d) arkhe-file-upload.component.ts e header.ts não usam backdrop-blur-md (e arkhe-file-upload sem text-[11px])
+  const fileUploadTs = readFileSync(
+    join(repoRoot, 'packages/preflight-a11y/src/lib/file-upload/arkhe-file-upload.component.ts'),
+    'utf8',
+  );
+  const melodicHeaderTs = readFileSync(
+    join(repoRoot, 'apps/melodic-lab/src/app/components/header.ts'),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    fileUploadTs,
+    /\bbackdrop-blur-md\b/,
+    'packages/preflight-a11y/src/lib/file-upload/arkhe-file-upload.component.ts não deve usar backdrop-blur-md',
+  );
+  assert.doesNotMatch(
+    fileUploadTs,
+    /\btext-\[11px\]/,
+    'packages/preflight-a11y/src/lib/file-upload/arkhe-file-upload.component.ts não deve usar text-[11px]',
+  );
+  assert.doesNotMatch(
+    melodicHeaderTs,
+    /\bbackdrop-blur-md\b/,
+    'apps/melodic-lab/src/app/components/header.ts não deve usar backdrop-blur-md',
+  );
+});
+
 test('ratchet permanente: --all-apps audita packages/preflight-a11y com 0 regressões, bloqueia text-[<13px] (G6:REJECTED_RATCHET_REGRESSION) e valida Rank 1 (font:<13px, animate-pulse, backdrop-blur-md)', () => {
   const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
   const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
@@ -1838,7 +1944,7 @@ test('ratchet permanente: --all-apps audita packages/preflight-a11y com 0 regres
 
   // (d) Asserções Rank 1 nos 4 arquivos reais corrigidos
   const credentialsCss = readFileSync(join(repoRoot, 'apps/arkhe-intra/app/credentials.css'), 'utf8');
-  const credentialsShorthandMicro = [...credentialsCss.matchAll(/\bfont\s*:[^;{}]*?\b(\d+(?:\.\d+)?)px/gi)]
+  const credentialsShorthandMicro = [...credentialsCss.matchAll(/(?<![a-z0-9_-])font\s*:\s*(?:[a-z0-9-]+\s+)*(\d+(?:\.\d+)?)px\b/gi)]
     .filter((m) => Number(m[1]) > 0 && Number(m[1]) < 13)
     .map((m) => m[0]);
   assert.deepEqual(

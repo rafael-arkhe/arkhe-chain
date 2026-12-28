@@ -5,6 +5,9 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -12,12 +15,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = ROOT / "packaging" / "core" / "scripts" / "verify_gate0_report.py"
+VERIFY_RELEASE_PATH = ROOT / "packaging" / "core" / "scripts" / "verify_release.py"
+AUDIT_RECEIPT_PATH = ROOT / "packaging" / "core" / "audit_receipt.py"
+GATE0_FIXTURES_DIR = ROOT / "packaging" / "core" / "fixtures" / "gate0"
 TEMPLATE_PATH = ROOT / "docs" / "evidence" / "2026-11-25-gate0-handoff" / "GATE0-REPORT-TEMPLATE.md"
 
 SPEC = importlib.util.spec_from_file_location("verify_gate0_report", SCRIPT_PATH)
 assert SPEC and SPEC.loader
 MOD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MOD)
+
+VR_SPEC = importlib.util.spec_from_file_location("verify_release", VERIFY_RELEASE_PATH)
+assert VR_SPEC and VR_SPEC.loader
+VERIFY_RELEASE = importlib.util.module_from_spec(VR_SPEC)
+VR_SPEC.loader.exec_module(VERIFY_RELEASE)
 
 VALID_LINUX_ARCHIVE = "arkhe-verify-gate0-x86_64-unknown-linux-gnu.zip"
 VALID_LINUX_SHA256 = "75b5f3bf13bce601aacc851d4966eef6739d48c03ddffbed68babd62776ae812"
@@ -222,6 +233,178 @@ class Gate0ReportVerifyTests(unittest.TestCase):
             )
             self.assertTrue(
                 any("Linha #1 esperava exit_code=0" in e for e in res_bad_row["errors"])
+            )
+
+    def test_verify_no_secrets_rejects_duplicate_keys_and_nan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = Path(tmp)
+            dup_file = kit / "dup.json"
+            dup_file.write_text(
+                '{"schema":"arkhe-secret/v1","schema":"benign","note":"ok"}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError):
+                VERIFY_RELEASE.verify_no_secrets(kit)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = Path(tmp)
+            nan_file = kit / "nan.json"
+            nan_file.write_text('{"note": NaN}', encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                VERIFY_RELEASE.verify_no_secrets(kit)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = Path(tmp)
+            inf_file = kit / "inf.json"
+            inf_file.write_text('{"note": Infinity}', encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                VERIFY_RELEASE.verify_no_secrets(kit)
+
+    def test_verify_attestation_bundle_rejects_duplicate_keys_and_nan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Duplicate mediaType key in outer Sigstore bundle
+            valid_statement = {
+                "_type": "https://in-toto.io/Statement/v1",
+                "subject": [
+                    {"name": VALID_LINUX_ARCHIVE, "digest": {"sha256": VALID_LINUX_SHA256}}
+                ],
+                "predicateType": "https://slsa.dev/provenance/v1",
+                "predicate": {},
+            }
+            valid_b64 = base64.b64encode(json.dumps(valid_statement).encode("utf-8")).decode(
+                "ascii"
+            )
+            dup_bundle = root / "dup-bundle.json"
+            dup_bundle.write_text(
+                "{"
+                '"mediaType":"application/vnd.evil",'
+                '"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json",'
+                '"verificationMaterial":{"certificate":{"rawBytes":""}},'
+                '"dsseEnvelope":{"payloadType":"application/vnd.in-toto+json",'
+                f'"payload":"{valid_b64}","signatures":[]}}'
+                "}",
+                encoding="utf-8",
+            )
+            errs_dup_bundle, _ = MOD.verify_attestation_bundle_detailed(
+                dup_bundle, VALID_LINUX_ARCHIVE, VALID_LINUX_SHA256
+            )
+            self.assertTrue(errs_dup_bundle, "duplicate mediaType in bundle must fail")
+
+            # 2. NaN constant in outer Sigstore bundle
+            nan_bundle = root / "nan-bundle.json"
+            nan_bundle.write_text(
+                "{"
+                '"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json",'
+                '"verificationMaterial":{"certificate":{"rawBytes":""}},'
+                '"score":NaN,'
+                '"dsseEnvelope":{"payloadType":"application/vnd.in-toto+json",'
+                f'"payload":"{valid_b64}","signatures":[]}}'
+                "}",
+                encoding="utf-8",
+            )
+            errs_nan_bundle, _ = MOD.verify_attestation_bundle_detailed(
+                nan_bundle, VALID_LINUX_ARCHIVE, VALID_LINUX_SHA256
+            )
+            self.assertTrue(errs_nan_bundle, "NaN in bundle must fail")
+
+            # 3. Duplicate subject key in base64-decoded DSSE payload
+            dup_stmt_raw = (
+                '{"_type":"https://in-toto.io/Statement/v1",'
+                '"subject":[{"name":"evil.zip","digest":{"sha256":"' + "0" * 64 + '"}}],'
+                f'"subject":[{{"name":"{VALID_LINUX_ARCHIVE}","digest":{{"sha256":"{VALID_LINUX_SHA256}"}}}}],'
+                '"predicateType":"https://slsa.dev/provenance/v1","predicate":{}}'
+            )
+            dup_stmt_b64 = base64.b64encode(dup_stmt_raw.encode("utf-8")).decode("ascii")
+            dup_dsse_bundle = root / "dup-dsse.json"
+            dup_dsse_bundle.write_text(
+                json.dumps(
+                    {
+                        "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+                        "verificationMaterial": {"certificate": {"rawBytes": ""}},
+                        "dsseEnvelope": {
+                            "payloadType": "application/vnd.in-toto+json",
+                            "payload": dup_stmt_b64,
+                            "signatures": [],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            errs_dup_dsse, _ = MOD.verify_attestation_bundle_detailed(
+                dup_dsse_bundle, VALID_LINUX_ARCHIVE, VALID_LINUX_SHA256
+            )
+            self.assertTrue(errs_dup_dsse, "duplicate subject in DSSE payload must fail")
+
+            # 4. NaN constant in base64-decoded DSSE payload
+            nan_stmt_raw = (
+                '{"_type":"https://in-toto.io/Statement/v1",'
+                f'"subject":[{{"name":"{VALID_LINUX_ARCHIVE}","digest":{{"sha256":"{VALID_LINUX_SHA256}"}}}}],'
+                '"predicateType":"https://slsa.dev/provenance/v1","predicate":{"x":NaN}}'
+            )
+            nan_stmt_b64 = base64.b64encode(nan_stmt_raw.encode("utf-8")).decode("ascii")
+            nan_dsse_bundle = root / "nan-dsse.json"
+            nan_dsse_bundle.write_text(
+                json.dumps(
+                    {
+                        "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+                        "verificationMaterial": {"certificate": {"rawBytes": ""}},
+                        "dsseEnvelope": {
+                            "payloadType": "application/vnd.in-toto+json",
+                            "payload": nan_stmt_b64,
+                            "signatures": [],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            errs_nan_dsse, _ = MOD.verify_attestation_bundle_detailed(
+                nan_dsse_bundle, VALID_LINUX_ARCHIVE, VALID_LINUX_SHA256
+            )
+            self.assertTrue(errs_nan_dsse, "NaN in DSSE payload must fail")
+
+    def test_audit_receipt_rejects_duplicate_keys_and_nan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Path(tmp) / "gate0"
+            shutil.copytree(GATE0_FIXTURES_DIR, fx)
+            admission_path = fx / "admission.json"
+            raw = admission_path.read_text(encoding="utf-8")
+            # Inject duplicate "signer" key before the existing "signer" key
+            self.assertIn('"signer":', raw)
+            tampered_dup = raw.replace('"signer":', '"signer": "0000", "signer":', 1)
+            admission_path.write_text(tampered_dup, encoding="utf-8")
+
+            proc_dup = subprocess.run(
+                [sys.executable, str(AUDIT_RECEIPT_PATH), str(fx)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                proc_dup.returncode,
+                0,
+                f"duplicate signer key must fail audit_receipt.py; stdout={proc_dup.stdout}",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Path(tmp) / "gate0"
+            shutil.copytree(GATE0_FIXTURES_DIR, fx)
+            admission_path = fx / "admission.json"
+            raw = admission_path.read_text(encoding="utf-8")
+            tampered_nan = raw.replace('"signer":', '"nan_probe": NaN, "signer":', 1)
+            admission_path.write_text(tampered_nan, encoding="utf-8")
+
+            proc_nan = subprocess.run(
+                [sys.executable, str(AUDIT_RECEIPT_PATH), str(fx)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                proc_nan.returncode,
+                0,
+                f"NaN in admission.json must fail audit_receipt.py; stdout={proc_nan.stdout}",
             )
 
 

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,6 +18,7 @@ import {
   DEFAULT_GOVTECH_FILTER_ALL,
   DEFAULT_GOVTECH_TAB,
   DEFAULT_GOV_BLOB_REVOKE_DELAY_MS,
+  GOV_BLOB_EXPORT_UNAVAILABLE_ERROR,
   GOV_CASE_CURSOR_MAX_PAGES,
   GOV_CASE_DRAFT_DEBOUNCE_MS,
   GOV_CASE_DRAFT_STORAGE_KEY,
@@ -37,6 +38,7 @@ import {
   canClearGovVerifyState,
   clearGovCaseDraft,
   createEmptyGovVerifyState,
+  exportGovBlobWithFeedback,
   filterGovEvidenceEvents,
   filterGovExecutionReceipts,
   formatGovCasesCsv,
@@ -1161,11 +1163,17 @@ test('test_govtech_forms_disable_fields_while_busy', () => {
 });
 
 test('GovTech usa triggerBlobDownload compartilhado com revogação assíncrona e sem vazamento de <a> órfãos', () => {
+  const tabsSrc = readFileSync(resolve(root, 'lib/govtech-tabs.ts'), 'utf8');
   const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
   assert.match(
-    appSrc,
+    tabsSrc,
     /from\s+['"]@arkhe\/offline-web-policy\/blob-download['"]/,
-    'components/govtech-app.tsx deve importar triggerBlobDownload do pacote compartilhado',
+    'lib/govtech-tabs.ts deve importar triggerBlobDownload do pacote compartilhado',
+  );
+  assert.match(
+    appSrc,
+    /\bexportGovBlobWithFeedback\b/,
+    'components/govtech-app.tsx deve delegar exportação ao helper exportGovBlobWithFeedback de @/lib/govtech-tabs',
   );
   assert.doesNotMatch(
     appSrc,
@@ -1448,7 +1456,7 @@ test('triggerGovBlobDownload delegates to shared helper and revokes object URL a
   assert.deepEqual(revoked, ['blob:gov-1'], 'URL.revokeObjectURL deve ser chamado 1 vez após 1000ms');
 
   const opsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
-  assert.match(opsSrc, /triggerGovBlobDownload\(/, 'components/govtech-operations.tsx deve usar triggerGovBlobDownload');
+  assert.match(opsSrc, /exportGovBlobWithFeedback\(/, 'components/govtech-operations.tsx deve usar exportGovBlobWithFeedback');
   assert.doesNotMatch(
     opsSrc,
     /URL\.revokeObjectURL\(/,
@@ -2725,8 +2733,8 @@ test('test_govtech_execution_filters_csv_map_lookup_and_copy_controls', () => {
   );
   assert.match(
     govExecSrc,
-    /triggerGovBlobDownload\([\s\S]*?'arkhe-govtech-execucoes\.csv'/,
-    'GovExecution deve exportar arkhe-govtech-execucoes.csv via triggerGovBlobDownload',
+    /exportGovBlobWithFeedback\([\s\S]*?'arkhe-govtech-execucoes\.csv'/,
+    'GovExecution deve exportar arkhe-govtech-execucoes.csv via exportGovBlobWithFeedback',
   );
   assert.match(
     govExecSrc,
@@ -3805,5 +3813,173 @@ test('govtech_filtered_empty_states_expose_clear_filters_cta', () => {
     govExecSrc,
     /\{!receipts\.length && <div className="gov-empty"><Fingerprint size=\{30\} \/><h3>O journal aguarda a primeira operação<\/h3><p>Revise e autorize uma proposta antes da execução local\.<\/p><\/div>\}/,
     'Empty state inicial de Execuções (sem recibos) não deve renderizar CTA Limpar filtros',
+  );
+});
+
+test('test_govtech_blob_export_discriminated_result_and_checked_consumers', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  const revoked = [];
+  const successes = [];
+  const errors = [];
+  let clicked = 0;
+
+  const mockEnv = {
+    Blob: class MockBlob {
+      constructor(parts, opts) {
+        this.parts = parts;
+        this.opts = opts;
+      }
+    },
+    URL: {
+      createObjectURL() {
+        return 'blob:govtech-export-1';
+      },
+      revokeObjectURL(url) {
+        revoked.push(url);
+      },
+    },
+    document: {
+      body: {
+        appendChild() {},
+      },
+      createElement() {
+        return {
+          style: {},
+          click() {
+            clicked += 1;
+          },
+          remove() {},
+        };
+      },
+    },
+  };
+
+  // 1. Caminho de sucesso retorna { ok: true }, chama apenas onSuccess e revoga ObjectURL assincronamente
+  const okResult = exportGovBlobWithFeedback(
+    'id,title\n1,Merenda',
+    'text/csv;charset=utf-8',
+    'arkhe-govtech-processos.csv',
+    {
+      env: mockEnv,
+      successMessage: '1 processos exportados em CSV.',
+      onSuccess: msg => successes.push(msg),
+      onError: err => errors.push(err),
+    },
+  );
+  assert.deepEqual(okResult, { ok: true });
+  assert.equal(clicked, 1);
+  assert.deepEqual(successes, ['1 processos exportados em CSV.']);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(revoked, []);
+
+  t.mock.timers.tick(DEFAULT_GOV_BLOB_REVOKE_DELAY_MS);
+  assert.deepEqual(revoked, ['blob:govtech-export-1']);
+
+  // 2. Ambiente sem suporte a Blob ou ObjectURL retorna { ok: false, error } e chama apenas onError
+  const noBlobSuccesses = [];
+  const noBlobErrors = [];
+  const noBlobResult = exportGovBlobWithFeedback(
+    'id,title\n1,Merenda',
+    'text/csv;charset=utf-8',
+    'arkhe-govtech-processos.csv',
+    {
+      env: { URL: mockEnv.URL, document: mockEnv.document },
+      successMessage: 'Não deve ser anunciado',
+      onSuccess: msg => noBlobSuccesses.push(msg),
+      onError: err => noBlobErrors.push(err),
+    },
+  );
+  assert.deepEqual(noBlobResult, { ok: false, error: GOV_BLOB_EXPORT_UNAVAILABLE_ERROR });
+  assert.deepEqual(noBlobSuccesses, []);
+  assert.deepEqual(noBlobErrors, [GOV_BLOB_EXPORT_UNAVAILABLE_ERROR]);
+
+  const noUrlResult = exportGovBlobWithFeedback(
+    '{"id":"c1"}',
+    'application/json',
+    'arkhe-govtech-c1.json',
+    { env: {} },
+  );
+  assert.deepEqual(noUrlResult, { ok: false, error: GOV_BLOB_EXPORT_UNAVAILABLE_ERROR });
+
+  // 3. Exceção síncrona em createObjectURL ou click() falha fechado com { ok: false, error }
+  const throwingErrors = [];
+  const throwingResult = exportGovBlobWithFeedback(
+    '# Plano',
+    'text/markdown;charset=utf-8',
+    'arkhe-govtech-plano-piloto.md',
+    {
+      env: {
+        ...mockEnv,
+        URL: {
+          createObjectURL() {
+            throw new Error('QuotaExceededError');
+          },
+          revokeObjectURL() {},
+        },
+      },
+      errorMessage: 'Falha ao exportar plano.',
+      onError: err => throwingErrors.push(err),
+    },
+  );
+  assert.deepEqual(throwingResult, { ok: false, error: 'Falha ao exportar plano.' });
+  assert.deepEqual(throwingErrors, ['Falha ao exportar plano.']);
+
+  // 4. Guardrail estático: nenhum componente em components/ chama triggerBlobDownload ou triggerGovBlobDownload diretamente
+  const componentsDir = resolve(root, 'components');
+  const componentFiles = readdirSync(componentsDir).filter(name => /\.(?:ts|tsx|js|jsx|mjs)$/.test(name));
+  assert.ok(componentFiles.length > 0, 'components/ deve conter arquivos de componentes');
+  for (const fileName of componentFiles) {
+    const src = readFileSync(resolve(componentsDir, fileName), 'utf8');
+    assert.doesNotMatch(
+      src,
+      /\btriggerBlobDownload\b/,
+      `components/${fileName} não deve importar ou chamar triggerBlobDownload diretamente`,
+    );
+    assert.doesNotMatch(
+      src,
+      /\btriggerGovBlobDownload\b/,
+      `components/${fileName} não deve chamar triggerGovBlobDownload diretamente sem resultado discriminado`,
+    );
+  }
+
+  // 5. Todos os 5 pontos de exportação em govtech-app.tsx e govtech-operations.tsx usam exportGovBlobWithFeedback com tratamento de erro
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  const opsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+
+  assert.match(
+    appSrc,
+    /exportGovBlobWithFeedback\([\s\S]*?`arkhe-govtech-\$\{c\.id\}\.json`[\s\S]*?if\s*\(!result\.ok\)/,
+    'download(c) em govtech-app.tsx deve usar exportGovBlobWithFeedback e verificar !result.ok',
+  );
+  assert.match(
+    appSrc,
+    /exportGovBlobWithFeedback\([\s\S]*?'arkhe-govtech-evidencias\.csv'[\s\S]*?onError:/,
+    'exportEvidenceCsv em govtech-app.tsx deve usar exportGovBlobWithFeedback com onError',
+  );
+  assert.match(
+    appSrc,
+    /exportGovBlobWithFeedback\([\s\S]*?'arkhe-govtech-processos\.csv'[\s\S]*?onError:/,
+    'exportCasesCsv em govtech-app.tsx deve usar exportGovBlobWithFeedback com onError',
+  );
+  assert.match(
+    opsSrc,
+    /exportGovBlobWithFeedback\([\s\S]*?'arkhe-govtech-execucoes\.csv'[\s\S]*?onError:/,
+    'exportExecutionCsv em govtech-operations.tsx deve usar exportGovBlobWithFeedback com onError',
+  );
+  assert.match(
+    opsSrc,
+    /exportGovBlobWithFeedback\([\s\S]*?'arkhe-govtech-plano-piloto\.md'[\s\S]*?onError:/,
+    'report() em govtech-operations.tsx deve usar exportGovBlobWithFeedback com onError',
+  );
+  assert.match(
+    appSrc,
+    /<GovExecution[\s\S]*?onExportError=\{handleExportError\}[\s\S]*?\/>/,
+    'GovtechApp deve conectar onExportError em GovExecution',
+  );
+  assert.match(
+    appSrc,
+    /<GovPilotScreen[\s\S]*?onExportError=\{handleExportError\}[\s\S]*?\/>/,
+    'GovtechApp deve conectar onExportError em GovPilotScreen',
   );
 });
