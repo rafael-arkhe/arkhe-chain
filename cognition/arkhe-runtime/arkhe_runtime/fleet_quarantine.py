@@ -95,6 +95,7 @@ HUMAN_ESCALATION_APPROVED_CODE: str = "HUMAN_ESCALATION_WITHIN_BUDGET"
 HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE: str = "HUMAN_ESCALATION_BUDGET_EXCEEDED"
 HUMAN_ESCALATION_SLA_EXCEEDED_CODE: str = "HUMAN_ESCALATION_SLA_EXCEEDED"
 HUMAN_ESCALATION_CLOCK_REGRESSION_CODE: str = "HUMAN_ESCALATION_CLOCK_REGRESSION"
+HUMAN_ESCALATION_COOLDOWN_ACTIVE_CODE: str = "HUMAN_ESCALATION_COOLDOWN_ACTIVE"
 HUMAN_ESCALATION_INVALID_BUDGET_CODE: str = "HUMAN_ESCALATION_INVALID_BUDGET"
 HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE: str = "HUMAN_ESCALATION_RUBBER_STAMP_DETECTED"
 HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE: str = "HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT"
@@ -945,6 +946,7 @@ class HumanEscalationBudget:
         DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW
     )
     enforcement_mode: HumanEscalationEnforcementMode = "ENFORCE"
+    post_rejection_cooldown_ms: int = 0
 
     def __post_init__(self) -> None:
         if not _is_strict_int(self.window_duration_ms) or self.window_duration_ms <= 0:
@@ -995,6 +997,14 @@ class HumanEscalationBudget:
         ):
             raise HumanEscalationBudgetError(
                 "FAIL_CLOSED: enforcement_mode deve ser 'OBSERVE' ou 'ENFORCE'.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        if (
+            not _is_strict_int(self.post_rejection_cooldown_ms)
+            or self.post_rejection_cooldown_ms < 0
+        ):
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: post_rejection_cooldown_ms deve ser inteiro estrito >= 0.",
                 reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
             )
 
@@ -1050,6 +1060,7 @@ class HumanEscalationBudget:
                 else int(self.max_resolutions_per_reviewer_per_window)
             ),
             "min_deliberation_ms": int(self.min_deliberation_ms),
+            "post_rejection_cooldown_ms": int(self.post_rejection_cooldown_ms),
             "review_sla_ms": int(self.review_sla_ms),
             "window_duration_ms": int(self.window_duration_ms),
         }
@@ -2843,6 +2854,7 @@ __all__ = [
     "HUMAN_ESCALATION_BUDGET_DOMAIN",
     "HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE",
     "HUMAN_ESCALATION_CLOCK_REGRESSION_CODE",
+    "HUMAN_ESCALATION_COOLDOWN_ACTIVE_CODE",
     "HUMAN_ESCALATION_DECISION_DOMAIN",
     "HUMAN_ESCALATION_ENFORCEMENT_MODES",
     "HUMAN_ESCALATION_INVALID_BUDGET_CODE",
