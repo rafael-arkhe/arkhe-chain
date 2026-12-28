@@ -249,9 +249,9 @@ impl LockFreePhotonicSnapshotBuffer {
     /// Publica uma nova amostra imutável no próximo slot inativo e promove-a atomicamente.
     pub fn publish(&self, sample: PhotonicCollectorSample) {
         let encoded = encode_sample_words(&sample);
-        let mut cursor = match self.write_guard.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
+        let Ok(mut cursor) = self.write_guard.lock() else {
+            self.record_source_error("write_guard mutex envenenado (fail-closed)");
+            return;
         };
         let slot_idx = *cursor % SNAPSHOT_BUFFER_SLOTS;
         *cursor = cursor.wrapping_add(1);
@@ -636,5 +636,69 @@ impl Drop for PhotonicTelemetryCollector {
         if let Some(handle) = self.worker.take() {
             handle.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_collector_snapshot() -> PhotonicCollectorSample {
+        PhotonicCollectorSample {
+            sequence: 1,
+            cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+            sampled_at_ns: 9_990_000_000,
+            pre_fec_ber_e12: 12,
+            baseline_ber_e12: 10,
+            observation_window_secs: 86_400,
+            tfln_bias_drift_mv: 2,
+            measured_power_mw: 220,
+            measured_temp_c: 62,
+            hardware_fingerprint: Digest32::blake3(b"test:photonic:hw", b"pkg-01"),
+            observed_egress_digest: Digest32::blake3(b"test:photonic:egress", b"route-01"),
+        }
+    }
+
+    #[test]
+    fn publish_fails_closed_on_poisoned_write_guard() {
+        let buffer = Arc::new(LockFreePhotonicSnapshotBuffer::new());
+        let poison_target = Arc::clone(&buffer);
+        let join = std::thread::spawn(move || {
+            let _guard = poison_target
+                .write_guard
+                .lock()
+                .expect("adquirir write_guard antes do pânico simulado");
+            panic!("envenenamento intencional do write_guard para validar fail-closed");
+        });
+        assert!(join.join().is_err());
+
+        buffer.publish(sample_collector_snapshot());
+
+        assert!(
+            !buffer.is_healthy(),
+            "publish deve marcar o buffer como não saudável (fail-closed) sob write_guard envenenado"
+        );
+        assert_eq!(
+            buffer
+                .telemetry()
+                .published_snapshots
+                .load(Ordering::Relaxed),
+            0,
+            "nenhum snapshot deve ser publicado quando write_guard está envenenado"
+        );
+        assert!(
+            buffer.telemetry().source_errors.load(Ordering::Relaxed) >= 1,
+            "erro de fonte deve ser contabilizado quando write_guard está envenenado"
+        );
+        let err = buffer
+            .read_latest()
+            .expect_err("leitura após write_guard envenenado deve falhar fechado");
+        assert_eq!(err.code, PhotonicRejectionCode::RejectedTelemetryMissing);
+        assert!(
+            err.detail
+                .contains("write_guard mutex envenenado (fail-closed)"),
+            "detalhe esperado de envenenamento ausente: {}",
+            err.detail
+        );
     }
 }

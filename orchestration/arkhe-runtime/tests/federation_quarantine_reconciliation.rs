@@ -31,8 +31,8 @@ use arkhe_runtime::{
     effect_ledger::{EffectLedgerState, QuarantineLedgerError, QuarantineLedgerStore},
     emergent_aggregator::EmergentPolicyBudget,
     federation::{
-        derive_quarantine_ledger_path, FederationConfig, FederationCoordinator, FederationError,
-        RegionalHubEndpoint, WalQuarantineLedgerStore,
+        derive_quarantine_ledger_path, DurabilityProfile, FederationConfig, FederationCoordinator,
+        FederationError, RegionalHubEndpoint, WalQuarantineLedgerStore,
     },
     readiness_barrier::{
         health_and_readyz_router, PostCrashReconciliationBarrier, PostCrashReconciliationSource,
@@ -625,7 +625,11 @@ fn test_wal_quarantine_ledger_enforces_canonical_transitions_and_rejects_corrupt
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let wal_path = tmp_dir.join("quarantine.wal.ndjson");
 
-    let store = WalQuarantineLedgerStore::open(wal_path.clone()).unwrap();
+    let store = WalQuarantineLedgerStore::open_with_profile(
+        wal_path.clone(),
+        DurabilityProfile::SingleNodeDev,
+    )
+    .unwrap();
     let snapshot = QuarantineOrderSnapshot {
         protocol_version: PROTOCOL_VERSION.into(),
         order_id: "q-contract-1".into(),
@@ -696,7 +700,8 @@ fn test_wal_quarantine_ledger_enforces_canonical_transitions_and_rejects_corrupt
         .open(&wal_path)
         .and_then(|mut f| std::io::Write::write_all(&mut f, b"{corrupted-json\n"))
         .unwrap();
-    let reopen = WalQuarantineLedgerStore::open(wal_path);
+    let reopen =
+        WalQuarantineLedgerStore::open_with_profile(wal_path, DurabilityProfile::SingleNodeDev);
     assert!(matches!(
         reopen,
         Err(QuarantineLedgerError::CorruptedWal(_))
@@ -971,7 +976,13 @@ async fn test_wal_quarantine_ledger_async_wrappers_persist_concurrently_without_
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let wal_path = tmp_dir.join("quarantine_async.wal.ndjson");
 
-    let store = Arc::new(WalQuarantineLedgerStore::open(wal_path.clone()).unwrap());
+    let store = Arc::new(
+        WalQuarantineLedgerStore::open_with_profile(
+            wal_path.clone(),
+            DurabilityProfile::SingleNodeDev,
+        )
+        .unwrap(),
+    );
 
     let make_snapshot = |order_id: &str| QuarantineOrderSnapshot {
         protocol_version: PROTOCOL_VERSION.into(),
@@ -1103,7 +1114,9 @@ async fn test_wal_quarantine_ledger_async_wrappers_persist_concurrently_without_
 
     // 3. Reabertura a partir do disco reidrata todas as 9 entradas com fences intactos.
     drop(store);
-    let reopened = WalQuarantineLedgerStore::open(wal_path).unwrap();
+    let reopened =
+        WalQuarantineLedgerStore::open_with_profile(wal_path, DurabilityProfile::SingleNodeDev)
+            .unwrap();
     let entries = reopened.list_entries().unwrap();
     assert_eq!(entries.len(), 9);
     let lifecycle = reopened.get("q-async-lifecycle").unwrap().unwrap();
@@ -1340,8 +1353,11 @@ async fn quarantine_fanout_reuses_persistent_mtls_pool_and_retries_transient_pee
     assert_eq!(coord_a.client_registry().handshake_count(), 1);
     assert_eq!(coord_a.client_registry().cached_channel_count(), 1);
 
-    let ledger_store =
-        WalQuarantineLedgerStore::open(derive_quarantine_ledger_path(&audit_path_a)).unwrap();
+    let ledger_store = WalQuarantineLedgerStore::open_with_profile(
+        derive_quarantine_ledger_path(&audit_path_a),
+        DurabilityProfile::SingleNodeDev,
+    )
+    .unwrap();
     let entry1 = ledger_store
         .get(&ack1.order_id)
         .unwrap()

@@ -13,7 +13,9 @@ pub mod view_change;
 
 pub use bft_commit::{bft_commit, total_validator_power, CommitVerdict};
 pub use canonical_vote::{CanonicalVote, VoteType, CANONICAL_CHAIN_ID};
-pub use quorum_cert::{CertifiedVote, ConsensusCoreError, QuorumCertificate, ValidatorSet};
+pub use quorum_cert::{
+    bft_quorum_threshold, CertifiedVote, ConsensusCoreError, QuorumCertificate, ValidatorSet,
+};
 pub use registry::{
     BondedValidator, EquivocationEvidence, SlashRecord, ValidatorRegistry,
     CONSERVATIVE_INITIAL_REPUTATION_BPS, MAX_REPUTATION_BPS,

@@ -161,6 +161,9 @@ class MessageSpec:
     oneofs: tuple[str, ...]
     fields_by_number: dict[int, FieldSpec]
     fields_by_name: dict[str, FieldSpec]
+    ordered_fields: tuple[FieldSpec, ...] = ()
+    field_names: frozenset[str] = frozenset()
+    oneof_members: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -217,11 +220,23 @@ class Rc4NormativeProfile:
                 )
                 by_num[spec.number] = spec
                 by_name[spec.name] = spec
+            ordered_fields = tuple(by_num[num] for num in sorted(by_num))
+            oneofs = tuple(m["oneofs"])
+            oneof_members = tuple(
+                (
+                    oneof_name,
+                    tuple(fspec.name for fspec in ordered_fields if fspec.oneof == oneof_name),
+                )
+                for oneof_name in oneofs
+            )
             self.messages[str(m["name"])] = MessageSpec(
                 name=str(m["name"]),
-                oneofs=tuple(m["oneofs"]),
+                oneofs=oneofs,
                 fields_by_number=by_num,
                 fields_by_name=by_name,
+                ordered_fields=ordered_fields,
+                field_names=frozenset(by_name),
+                oneof_members=oneof_members,
             )
 
     def is_enum(self, type_name: str) -> bool:
@@ -398,22 +413,21 @@ class StrictProtoWireCodec:
         require_rc4(isinstance(data, dict), "TYPE_MISMATCH", "esperado dict para mensagem", path)
         mspec = self.profile.messages[message_name]
 
-        unknown_keys = set(data.keys()) - set(mspec.fields_by_name.keys())
-        require_rc4(
-            not unknown_keys,
-            "UNKNOWN_FIELD_NAME",
-            f"campos desconhecidos em {message_name}: {sorted(unknown_keys)}",
-            path,
-        )
+        if not (data.keys() <= mspec.field_names):
+            unknown_keys = sorted(data.keys() - mspec.field_names)
+            raise Rc4ValidationError(
+                "UNKNOWN_FIELD_NAME",
+                f"campos desconhecidos em {message_name}: {unknown_keys}",
+                path,
+            )
 
         seen_oneofs: dict[str, str] = {}
         out = bytearray()
 
-        for fnum in sorted(mspec.fields_by_number.keys()):
-            fspec = mspec.fields_by_number[fnum]
-            if fspec.name not in data or data[fspec.name] is None:
+        for fspec in mspec.ordered_fields:
+            val = data.get(fspec.name)
+            if val is None:
                 continue
-            val = data[fspec.name]
             fpath = f"{path}.{fspec.name}"
 
             if fspec.oneof is not None:
@@ -812,9 +826,7 @@ class UsfCanon1Rc4Projector:
         mspec = self.profile.messages[message_name]
         out: dict[str, Any] = {}
 
-        for fnum in sorted(mspec.fields_by_number.keys()):
-            fspec = mspec.fields_by_number[fnum]
-            fpath = f"{path}.{fspec.name}"
+        for fspec in mspec.ordered_fields:
             proj = fspec.preimage_projection
 
             if proj == "NEVER":
@@ -822,7 +834,8 @@ class UsfCanon1Rc4Projector:
             if proj == "DUAL_NEVER_ID_ALWAYS_SIG" and projection_mode == "evidence_id":
                 continue
 
-            present = fspec.name in data and data[fspec.name] is not None
+            val = data.get(fspec.name)
+            present = val is not None
             if proj == "WHEN_PRESENT":
                 if not present:
                     continue
@@ -837,7 +850,7 @@ class UsfCanon1Rc4Projector:
                     raise Rc4ValidationError(
                         "CONDITIONAL_FIELD_MISSING",
                         f"campo condicional obrigatório ausente quando predicado é verdadeiro: {fspec.name}",
-                        fpath,
+                        f"{path}.{fspec.name}",
                     )
             else:
                 # ALWAYS (or DUAL in signature mode)
@@ -845,23 +858,31 @@ class UsfCanon1Rc4Projector:
                     if not present:
                         continue
                 elif fspec.label == "repeated":
-                    val_list = data.get(fspec.name) if present else []
-                    require_rc4(isinstance(val_list, list), "TYPE_MISMATCH", "esperado list", fpath)
-                    out[fspec.name] = [
-                        self._project_single_value(fspec.field_type, item, f"{fpath}[{i}]")
-                        for i, item in enumerate(val_list)
-                    ]
+                    val_list = val if present else []
+                    if not isinstance(val_list, list):
+                        raise Rc4ValidationError(
+                            "TYPE_MISMATCH", "esperado list", f"{path}.{fspec.name}"
+                        )
+                    if val_list:
+                        fpath = f"{path}.{fspec.name}"
+                        out[fspec.name] = [
+                            self._project_single_value(fspec.field_type, item, f"{fpath}[{i}]")
+                            for i, item in enumerate(val_list)
+                        ]
+                    else:
+                        out[fspec.name] = []
                     continue
                 elif not present:
                     raise Rc4ValidationError(
                         "MISSING_REQUIRED_FIELD",
                         f"campo obrigatório ausente na projeção canônica: {fspec.name}",
-                        fpath,
+                        f"{path}.{fspec.name}",
                     )
 
-            val = data[fspec.name]
+            fpath = f"{path}.{fspec.name}"
             if fspec.label == "repeated":
-                require_rc4(isinstance(val, list), "TYPE_MISMATCH", "esperado list", fpath)
+                if not isinstance(val, list):
+                    raise Rc4ValidationError("TYPE_MISMATCH", "esperado list", fpath)
                 out[fspec.name] = [
                     self._project_single_value(fspec.field_type, item, f"{fpath}[{i}]")
                     for i, item in enumerate(val)
@@ -969,21 +990,17 @@ class UsfRc4SemanticGateVerifier:
         require_rc4(isinstance(data, dict), "TYPE_MISMATCH", "esperado dict", path)
         mspec = self.profile.messages[message_name]
 
-        extra = set(data.keys()) - set(mspec.fields_by_name.keys())
-        require_rc4(
-            not extra,
-            "UNKNOWN_FIELD_NAME",
-            f"campos extras proibidos em {message_name}: {sorted(extra)}",
-            path,
-        )
+        if not (data.keys() <= mspec.field_names):
+            extra = sorted(data.keys() - mspec.field_names)
+            raise Rc4ValidationError(
+                "UNKNOWN_FIELD_NAME",
+                f"campos extras proibidos em {message_name}: {extra}",
+                path,
+            )
 
         # 1. Oneof presence & exclusivity
-        for oneof_name in mspec.oneofs:
-            active = [
-                f.name
-                for f in mspec.fields_by_number.values()
-                if f.oneof == oneof_name and data.get(f.name) is not None
-            ]
+        for oneof_name, member_names in mspec.oneof_members:
+            active = [name for name in member_names if data.get(name) is not None]
             require_rc4(
                 len(active) != 0,
                 "MISSING_REQUIRED_ONEOF",
@@ -998,65 +1015,67 @@ class UsfRc4SemanticGateVerifier:
             )
 
         # 2. Per-field presence, cardinality, type, NFC, enum, and digest validation
-        for fnum in sorted(mspec.fields_by_number.keys()):
-            fspec = mspec.fields_by_number[fnum]
-            fpath = f"{path}.{fspec.name}"
-            present = fspec.name in data and data[fspec.name] is not None
+        for fspec in mspec.ordered_fields:
+            fname = fspec.name
+            val = data.get(fname)
+            present = val is not None
 
             if fspec.oneof is not None:
                 if present:
                     self._validate_single_field_value(
-                        fspec, data[fspec.name], quorum_k=quorum_k, path=fpath
+                        fspec, val, quorum_k=quorum_k, path=path, field_name=fname
                     )
                 continue
 
             if fspec.label == "repeated":
-                items = data.get(fspec.name) if present else []
-                require_rc4(isinstance(items, list), "TYPE_MISMATCH", "esperado list", fpath)
+                items = val if present else []
+                if not isinstance(items, list):
+                    raise Rc4ValidationError("TYPE_MISMATCH", "esperado list", f"{path}.{fname}")
+                fpath = f"{path}.{fname}"
                 self._validate_repeated_cardinality(
                     message_name, fspec, items, data, quorum_k=quorum_k, path=fpath
                 )
                 for idx, item in enumerate(items):
                     self._validate_single_field_value(
-                        fspec, item, quorum_k=quorum_k, path=f"{fpath}[{idx}]"
+                        fspec, item, quorum_k=quorum_k, path=fpath, item_index=idx
                     )
                 continue
 
             if fspec.presence_class == "REQ":
-                require_rc4(
-                    present,
-                    "MISSING_REQUIRED_FIELD",
-                    f"campo REQ ausente: {fspec.name}",
-                    fpath,
-                )
+                if not present:
+                    raise Rc4ValidationError(
+                        "MISSING_REQUIRED_FIELD",
+                        f"campo REQ ausente: {fname}",
+                        f"{path}.{fname}",
+                    )
                 self._validate_single_field_value(
-                    fspec, data[fspec.name], quorum_k=quorum_k, path=fpath
+                    fspec, val, quorum_k=quorum_k, path=path, field_name=fname
                 )
             elif fspec.presence_class == "OPT":
                 if present:
                     self._validate_single_field_value(
-                        fspec, data[fspec.name], quorum_k=quorum_k, path=fpath
+                        fspec, val, quorum_k=quorum_k, path=path, field_name=fname
                     )
             elif fspec.presence_class == "COND":
-                cond_true = self.projector.evaluate_condition(message_name, fspec.name, data, path)
+                cond_true = self.projector.evaluate_condition(message_name, fname, data, path)
                 forbid_when_false = bool(
                     (fspec.condition_predicate or {}).get("forbid_when_false", False)
                 )
                 if cond_true:
-                    require_rc4(
-                        present,
-                        "CONDITIONAL_FIELD_MISSING",
-                        f"campo COND obrigatório ausente: {fspec.name}",
-                        fpath,
-                    )
+                    if not present:
+                        raise Rc4ValidationError(
+                            "CONDITIONAL_FIELD_MISSING",
+                            f"campo COND obrigatório ausente: {fname}",
+                            f"{path}.{fname}",
+                        )
                     self._validate_single_field_value(
-                        fspec, data[fspec.name], quorum_k=quorum_k, path=fpath
+                        fspec, val, quorum_k=quorum_k, path=path, field_name=fname
                     )
                 elif forbid_when_false and present:
                     raise Rc4ValidationError(
                         "CONDITIONAL_FIELD_FORBIDDEN",
-                        f"campo COND proibido quando predicado é falso: {fspec.name}",
-                        fpath,
+                        f"campo COND proibido quando predicado é falso: {fname}",
+                        f"{path}.{fname}",
                     )
 
         # 3. Cross-field domain invariants within message
@@ -1128,85 +1147,138 @@ class UsfRc4SemanticGateVerifier:
                     path,
                 )
 
+    @staticmethod
+    def _format_field_path(
+        path: str, field_name: str | None = None, item_index: int | None = None
+    ) -> str:
+        base = f"{path}.{field_name}" if field_name is not None else path
+        return f"{base}[{item_index}]" if item_index is not None else base
+
     def _validate_single_field_value(
-        self, fspec: FieldSpec, val: Any, *, quorum_k: int, path: str
+        self,
+        fspec: FieldSpec,
+        val: Any,
+        *,
+        quorum_k: int,
+        path: str,
+        field_name: str | None = None,
+        item_index: int | None = None,
     ) -> None:
         ft = fspec.field_type
         if ft == "string":
-            validate_strict_nfc(val, path)
+            if (
+                isinstance(val, str)
+                and unicodedata.is_normalized("NFC", val)
+                and len(val.strip()) > 0
+            ):
+                if fspec.digest_constraint == "OCI_SHA256_PREFIXED_LOWER_HEX_STRING":
+                    m = OCI_SHA256_RE.match(val)
+                    if m is None or m.group(1) == "0" * 64:
+                        raise Rc4ValidationError(
+                            "INVALID_DIGEST_FORMAT",
+                            "esperado formato 'sha256:<64-hex-minúsculo-não-nulo>'",
+                            self._format_field_path(path, field_name, item_index),
+                        )
+                return
+            fpath = self._format_field_path(path, field_name, item_index)
+            validate_strict_nfc(val, fpath)
             require_rc4(
                 len(val.strip()) > 0,
                 "EMPTY_REQUIRED_STRING_OR_BYTES",
                 "string não pode ser vazia ou apenas espaços",
-                path,
+                fpath,
             )
-            if fspec.digest_constraint == "OCI_SHA256_PREFIXED_LOWER_HEX_STRING":
-                m = OCI_SHA256_RE.match(val)
-                require_rc4(
-                    m is not None and m.group(1) != "0" * 64,
-                    "INVALID_DIGEST_FORMAT",
-                    "esperado formato 'sha256:<64-hex-minúsculo-não-nulo>'",
-                    path,
-                )
             return
 
         if ft == "bytes":
-            require_rc4(
-                isinstance(val, (bytes, bytearray)), "TYPE_MISMATCH", "esperado bytes", path
-            )
-            raw = bytes(val)
-            require_rc4(
-                len(raw) > 0,
-                "EMPTY_REQUIRED_STRING_OR_BYTES",
-                "bytes não pode ser vazio",
-                path,
-            )
-            if fspec.digest_constraint == "RAW_SHA256_32_BYTES_NONZERO":
-                require_rc4(
-                    len(raw) == 32 and raw != b"\x00" * 32,
-                    "INVALID_DIGEST_FORMAT",
-                    "digest SHA-256 em bytes deve ter exatamente 32 bytes não nulos",
-                    path,
+            if isinstance(val, (bytes, bytearray)):
+                if len(val) > 0:
+                    if fspec.digest_constraint == "RAW_SHA256_32_BYTES_NONZERO":
+                        if len(val) != 32 or val == b"\x00" * 32:
+                            raise Rc4ValidationError(
+                                "INVALID_DIGEST_FORMAT",
+                                "digest SHA-256 em bytes deve ter exatamente 32 bytes não nulos",
+                                self._format_field_path(path, field_name, item_index),
+                            )
+                    return
+                raise Rc4ValidationError(
+                    "EMPTY_REQUIRED_STRING_OR_BYTES",
+                    "bytes não pode ser vazio",
+                    self._format_field_path(path, field_name, item_index),
                 )
-            return
+            raise Rc4ValidationError(
+                "TYPE_MISMATCH",
+                "esperado bytes",
+                self._format_field_path(path, field_name, item_index),
+            )
 
         if ft == "bool":
-            require_rc4(isinstance(val, bool), "BOOL_TYPE_VIOLATION", "esperado bool", path)
-            return
+            if isinstance(val, bool):
+                return
+            raise Rc4ValidationError(
+                "BOOL_TYPE_VIOLATION",
+                "esperado bool",
+                self._format_field_path(path, field_name, item_index),
+            )
 
         if ft == "uint32":
-            require_rc4(
-                _is_strict_int(val) and 0 <= val <= UINT32_MAX,
+            if _is_strict_int(val) and 0 <= val <= UINT32_MAX:
+                return
+            raise Rc4ValidationError(
                 "UINT32_OUT_OF_RANGE",
                 f"uint32 inválido: {val!r}",
-                path,
+                self._format_field_path(path, field_name, item_index),
             )
-            return
 
         if ft == "uint64":
-            require_rc4(
-                _is_strict_int(val) and 0 <= val <= UINT64_MAX,
+            if _is_strict_int(val) and 0 <= val <= UINT64_MAX:
+                return
+            raise Rc4ValidationError(
                 "UINT64_OUT_OF_RANGE",
                 f"uint64 inválido: {val!r}",
-                path,
+                self._format_field_path(path, field_name, item_index),
             )
-            return
 
         if self.profile.is_enum(ft):
+            espec = self.profile.enums[ft]
+            if isinstance(val, str):
+                num = espec.name_to_number.get(val)
+                if (
+                    num is not None
+                    and num != 0
+                    and (self.allow_provisional_enums or num not in espec.provisional_numbers)
+                ):
+                    return
+            elif _is_strict_int(val):
+                if (
+                    val in espec.number_to_name
+                    and val != 0
+                    and (self.allow_provisional_enums or val not in espec.provisional_numbers)
+                ):
+                    return
             self.codec.resolve_enum_to_name(
                 ft,
                 val,
-                path,
+                self._format_field_path(path, field_name, item_index),
                 allow_unspecified=False,
                 allow_provisional_enums=self.allow_provisional_enums,
             )
             return
 
         if self.profile.is_message(ft):
-            self.validate_message(ft, val, quorum_k=quorum_k, path=path)
+            self.validate_message(
+                ft,
+                val,
+                quorum_k=quorum_k,
+                path=self._format_field_path(path, field_name, item_index),
+            )
             return
 
-        raise Rc4ValidationError("SCHEMA_UNSUPPORTED_TYPE", ft, path)
+        raise Rc4ValidationError(
+            "SCHEMA_UNSUPPORTED_TYPE",
+            ft,
+            self._format_field_path(path, field_name, item_index),
+        )
 
     def _validate_intra_message_semantics(
         self, message_name: str, data: dict[str, Any], path: str

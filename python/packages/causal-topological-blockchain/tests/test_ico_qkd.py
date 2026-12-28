@@ -77,12 +77,20 @@ def test_detection_probability_monotonic_in_eve_strength():
     assert probs[0] == pytest.approx(qkd.p_detect_honest, rel=1e-12, abs=1e-12)
     for p in probs:
         assert qkd.p_detect_honest <= p <= 1.0
-    for earlier, later in zip(probs, probs[1:]):
+    for earlier, later in zip(probs, probs[1:], strict=False):
         assert earlier < later, f"Esperado estritamente crescente: {probs}"
 
 
+@pytest.mark.parametrize("bad_strength", [-0.01, 1.01, float("nan")])
+def test_detection_probability_rejects_invalid_eve_strength(bad_strength: float):
+    """eve_strength fora de [0.0, 1.0] deve falhar fechado com ValueError."""
+    qkd = ICOQKDProtocol(n_qubits=100, p_detect_honest=0.05)
+    with pytest.raises(ValueError, match="eve_strength"):
+        qkd._detection_probability(has_eve=True, eve_strength=bad_strength)
+
+
 def test_run_session_reproducible_with_seed():
-    """run_session com a mesma seed deve ser bit-a-bit reproduzível."""
+    """run_session com a mesma seed ou rng deve ser bit-a-bit reproduzível."""
     qkd_a = ICOQKDProtocol(n_qubits=256, p_detect_honest=0.001)
     qkd_b = ICOQKDProtocol(n_qubits=256, p_detect_honest=0.001)
     qkd_a.calibrate_threshold(alpha=0.01)
@@ -104,6 +112,17 @@ def test_run_session_reproducible_with_seed():
     assert qkd_init_1.run_session(has_eve=True, eve_intercept_prob=0.2) == (
         qkd_init_2.run_session(has_eve=True, eve_intercept_prob=0.2)
     )
+
+    # Reprodutibilidade via instância explícita de np.random.Generator
+    res_g1 = qkd_a.run_session(has_eve=False, rng=np.random.default_rng(777))
+    res_g2 = qkd_b.run_session(has_eve=False, rng=np.random.default_rng(777))
+    assert res_g1 == res_g2
+
+    # Falha fechada quando seed e rng são fornecidos simultaneamente
+    with pytest.raises(ValueError, match="seed"):
+        ICOQKDProtocol(seed=1, rng=np.random.default_rng(1))
+    with pytest.raises(ValueError, match="seed"):
+        qkd_a.run_session(seed=1, rng=np.random.default_rng(1))
 
 
 def test_run_session_does_not_mutate_global_numpy_rng():

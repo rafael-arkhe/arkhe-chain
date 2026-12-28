@@ -1147,3 +1147,44 @@ test('auditoria normaliza erros de exportação e assinatura Ed25519 via formatU
     `app/auditoria/page.tsx deve normalizar os 4 fluxos de erro (auto-assinatura, criação, retry e assinatura manual) com formatUiError(error, ...); encontrado: ${formatUiErrorCalls.length}`,
   );
 });
+
+test('audit_export_jobs queue and expiration cleanup queries use indexes without SCAN or USE TEMP B-TREE', () => {
+  const connection = db();
+  const cases = [
+    {
+      label: 'audit_export_jobs queued FIFO dequeue',
+      indexName: 'audit_export_jobs_status_created',
+      sql: "SELECT * FROM audit_export_jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1",
+      params: [],
+    },
+    {
+      label: 'audit_export_jobs expired file cleanup',
+      indexName: 'audit_export_jobs_expires_file',
+      sql: 'SELECT id, file_path FROM audit_export_jobs WHERE expires_at <= ? AND file_path IS NOT NULL',
+      params: [Date.now()],
+    },
+  ];
+
+  for (const { label, indexName, sql, params } of cases) {
+    const plan = connection
+      .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+      .all(...params)
+      .map(row => row.detail)
+      .join('\n');
+    assert.equal(
+      /\bSCAN\b/.test(plan),
+      false,
+      `expected ${label} to avoid table SCAN, got:\n${plan}`,
+    );
+    assert.equal(
+      plan.includes('USE TEMP B-TREE'),
+      false,
+      `expected ${label} to avoid USE TEMP B-TREE, got:\n${plan}`,
+    );
+    assert.ok(
+      plan.includes(indexName),
+      `expected ${label} to use index ${indexName}, got:\n${plan}`,
+    );
+  }
+});
+

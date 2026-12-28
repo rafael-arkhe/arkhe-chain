@@ -4633,6 +4633,31 @@ def test_patchwork_aaca_bundle_deserializer_rejects_coerced_primitives_f02() -> 
         assert exc_info.value.reason == "invalid_aaca_evidence_bundle"
 
 
+def test_strict_json_loaders_reject_ieee754_float_overflow_f01(tmp_path: Path) -> None:
+    """Consumidor F0.1 fail-closed: rejeita overflow IEEE-754 (1e309/-1e309) em patchwork_audit e agi_eval_protocol."""
+    from arkhe_runtime.agi_eval_protocol import (
+        OOD_PREREG_INVALID_FILE_REASON,
+        OodPreregistrationError,
+        _loads_ood_prereg_json_strict,
+    )
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        _load_strict_patchwork_json,
+    )
+
+    dummy_path = tmp_path / "prereg_overflow.json"
+    for payload in ('{"x": 1e309}', '{"x": -1e309}'):
+        with pytest.raises(PatchworkAuditError) as exc_pw:
+            _load_strict_patchwork_json(payload, error_reason="invalid_patchwork_json")
+        assert exc_pw.value.reason == "invalid_patchwork_manifest_payload"
+        assert "invalid_jcs_non_finite_number" in str(exc_pw.value)
+
+        with pytest.raises(OodPreregistrationError) as exc_ood:
+            _loads_ood_prereg_json_strict(payload, path=dummy_path)
+        assert exc_ood.value.reason == OOD_PREREG_INVALID_FILE_REASON
+        assert "invalid_jcs_non_finite_number" in str(exc_ood.value)
+
+
 def test_patchwork_audit_local_isfinite_guard_rejects_ieee754_overflow(tmp_path: Path) -> None:
     """Consumidor F0.1 fail-closed: _load_strict_patchwork_json() e loaders Patchwork rejeitam overflow IEEE-754 (1e309/-1e309)."""
     import json
