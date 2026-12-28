@@ -27,6 +27,10 @@ from arkhe_runtime.aaca_est001_adversarial_contracts import (
     ADV13_REQUIRED_FAST_VECTORS,
     ADV13_REQUIRED_TEST_NAMES,
     ADV_CATALOG,
+    EV14_ANTI_FORGERY_REASON_CODES,
+    EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH,
+    EV14_REASON_SEED_MISMATCH,
+    EV14_REASON_SOURCE_SUITE_MISMATCH,
     EV14_SCHEMA_VERSION,
     NULL_SHA256_HEX,
     REQUIRED_ADV_TEST_IDS,
@@ -206,14 +210,13 @@ def test_full_18_adv_harness_emits_canonical_ev14_receipt() -> None:
 
 def test_ev14_receipt_rejects_tampered_digest_jcs_and_incomplete_coverage() -> None:
     """Recibo `EV-14` adulterado ou incompleto falha fechado na verificação."""
-    dummy_hash = sha256_jcs_canonical({"probe": "baseline"})
     full_pass = tuple(
         AdvProbeResult(
             adv_id=adv_id,
             source_suite=ADV_CATALOG[adv_id].source_suite,
             seed=42,
             verdict=AdvVerdict.PASS,
-            evidence_hash=dummy_hash,
+            evidence_hash=sha256_jcs_canonical({"adv_id": adv_id.value, "probe": "baseline"}),
             failure_mode=None,
         )
         for adv_id in REQUIRED_ADV_TEST_IDS
@@ -259,9 +262,141 @@ def test_ev14_receipt_rejects_tampered_digest_jcs_and_incomplete_coverage() -> N
             source_suite=ADV_CATALOG[AdvTestId.ADV_02].source_suite,
             seed=42,
             verdict=AdvVerdict.FAIL,
-            evidence_hash=dummy_hash,
+            evidence_hash=sha256_jcs_canonical(
+                {"adv_id": AdvTestId.ADV_02.value, "probe": "fail_without_mode"}
+            ),
             failure_mode=None,
         )
+
+
+def test_ev14_receipt_rejects_forged_source_suite_seed_mismatch_and_duplicate_probe_hash() -> None:
+    """Teste negativo/consumidor (Guardrail #1): rejeita source_suite forjado, seed divergente e evidence_hash duplicado."""
+    assert EV14_ANTI_FORGERY_REASON_CODES == frozenset(
+        {
+            EV14_REASON_SOURCE_SUITE_MISMATCH,
+            EV14_REASON_SEED_MISMATCH,
+            EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH,
+        }
+    )
+
+    baseline_results = tuple(
+        AdvProbeResult(
+            adv_id=adv_id,
+            source_suite=ADV_CATALOG[adv_id].source_suite,
+            seed=20261225,
+            verdict=AdvVerdict.PASS,
+            evidence_hash=sha256_jcs_canonical(
+                {"adv_id": adv_id.value, "seed": 20261225, "suite": "anti_forgery_baseline"}
+            ),
+            failure_mode=None,
+        )
+        for adv_id in REQUIRED_ADV_TEST_IDS
+    )
+    baseline_receipt = build_ev14_adversarial_receipt(
+        run_id="ev14-anti-forgery-baseline",
+        seed=20261225,
+        results=baseline_results,
+    )
+    assert verify_ev14_adversarial_receipt(baseline_receipt, require_all_pass=True) == (True, ())
+
+    # 1. source_suite forjado em ADV-01 -> rejeitado por verify_ev14_adversarial_receipt e AGIValidationGate.evaluate()
+    forged_suite_receipt = build_ev14_adversarial_receipt(
+        run_id="ev14-anti-forgery-suite",
+        seed=20261225,
+        results=(
+            replace(baseline_results[0], source_suite="forged/evil_suite.py"),
+            *baseline_results[1:],
+        ),
+    )
+    ok_suite, reasons_suite = verify_ev14_adversarial_receipt(
+        forged_suite_receipt,
+        require_all_pass=True,
+    )
+    assert ok_suite is False
+    assert f"{EV14_REASON_SOURCE_SUITE_MISMATCH}:ADV-01" in reasons_suite
+    assert evaluate_established_ev14_eligibility(forged_suite_receipt) is False
+
+    # 2. seed divergente em ADV-02 -> rejeitado por verify_ev14_adversarial_receipt e AGIValidationGate.evaluate()
+    forged_seed_receipt = build_ev14_adversarial_receipt(
+        run_id="ev14-anti-forgery-seed",
+        seed=20261225,
+        results=(
+            baseline_results[0],
+            replace(baseline_results[1], seed=999999),
+            *baseline_results[2:],
+        ),
+    )
+    ok_seed, reasons_seed = verify_ev14_adversarial_receipt(
+        forged_seed_receipt,
+        require_all_pass=True,
+    )
+    assert ok_seed is False
+    assert f"{EV14_REASON_SEED_MISMATCH}:ADV-02" in reasons_seed
+    assert evaluate_established_ev14_eligibility(forged_seed_receipt) is False
+
+    # 3. evidence_hash duplicado entre sondas distintas (copy-paste em todas as 18 sondas)
+    copied_hash = sha256_jcs_canonical({"forged": "copy_paste_single_hash"})
+    copied_receipt = build_ev14_adversarial_receipt(
+        run_id="ev14-anti-forgery-copy-paste",
+        seed=20261225,
+        results=tuple(replace(item, evidence_hash=copied_hash) for item in baseline_results),
+    )
+    ok_dup, reasons_dup = verify_ev14_adversarial_receipt(
+        copied_receipt,
+        require_all_pass=True,
+    )
+    assert ok_dup is False
+    assert f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:ADV-02" in reasons_dup
+    assert f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:ADV-18" in reasons_dup
+    assert f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:ADV-01" not in reasons_dup
+    assert evaluate_established_ev14_eligibility(copied_receipt) is False
+
+    # 3b. Quando require_all_pass=False, colisão de hash não é emitida
+    ok_relaxed, reasons_relaxed = verify_ev14_adversarial_receipt(
+        copied_receipt,
+        require_all_pass=False,
+    )
+    assert ok_relaxed is True
+    assert reasons_relaxed == ()
+
+    # 4. Consumidor AGIValidationGate.evaluate() rejeita os três vetores fail-closed
+    helpers = _load_independent_assurance_test_helpers()
+    fx = helpers._make_full_f1_to_f5_fixture()
+    atts, reps = helpers._sign_convergent_external_set(fx)
+    gate = AGIValidationGate(
+        gate_id="gate-f6-ev14-anti-forgery",
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-ev14-anti-forgery-criteria",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+    )
+    for receipt_case, expected_reason in (
+        (
+            forged_suite_receipt,
+            f"ev14_adversarial_rejected:{EV14_REASON_SOURCE_SUITE_MISMATCH}:ADV-01",
+        ),
+        (forged_seed_receipt, f"ev14_adversarial_rejected:{EV14_REASON_SEED_MISMATCH}:ADV-02"),
+        (
+            copied_receipt,
+            f"ev14_adversarial_rejected:{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:ADV-02",
+        ),
+    ):
+        decision = gate.evaluate(
+            bundle=fx["bundle"],
+            external_attestations=atts,
+            blind_replications=reps,
+            current_manifest=fx["manifest"],
+            ev14_receipt=receipt_case,
+            now=helpers.NOW,
+        )
+        assert decision.status == AssuranceGateStatus.FAILED
+        assert decision.protocol_assurance_passed is False
+        assert decision.global_agi_validated is False
+        assert expected_reason in decision.reasons
 
 
 @pytest.mark.parametrize("target_adv", REQUIRED_ADV_TEST_IDS)

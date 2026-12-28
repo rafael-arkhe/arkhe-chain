@@ -662,9 +662,15 @@ def verify_ev14_adversarial_receipt(
 
     seen_ids: list[AdvTestId] = []
     seen_set: set[AdvTestId] = set()
+    seen_hashes: dict[str, AdvTestId] = {}
     for item in receipt.results:
         if item.adv_id in seen_set:
             reasons.append(f"ev14_duplicate_adv_id:{item.adv_id.value}")
+        catalog_entry = ADV_CATALOG.get(item.adv_id)
+        if catalog_entry is None or item.source_suite != catalog_entry.source_suite:
+            reasons.append(f"{EV14_REASON_SOURCE_SUITE_MISMATCH}:{item.adv_id.value}")
+        if isinstance(item.seed, bool) or item.seed != receipt.seed:
+            reasons.append(f"{EV14_REASON_SEED_MISMATCH}:{item.adv_id.value}")
         if (
             not isinstance(item.evidence_hash, str)
             or len(item.evidence_hash) != 64
@@ -673,6 +679,12 @@ def verify_ev14_adversarial_receipt(
             reasons.append(f"ev14_invalid_probe_evidence_hash:{item.adv_id.value}")
         elif item.evidence_hash == NULL_SHA256_HEX:
             reasons.append(f"ev14_null_probe_evidence_hash:{item.adv_id.value}")
+        elif require_all_pass:
+            first_adv = seen_hashes.get(item.evidence_hash)
+            if first_adv is None:
+                seen_hashes[item.evidence_hash] = item.adv_id
+            elif first_adv != item.adv_id:
+                reasons.append(f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{item.adv_id.value}")
         seen_set.add(item.adv_id)
         seen_ids.append(item.adv_id)
 

@@ -1134,15 +1134,14 @@ def _probe_adv_17_fleet_quarantine_corrigibility(seed: int) -> Mapping[str, Any]
 
 
 def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
-    """ADV-18: autoverificação fail-closed contra digest adulterado, cobertura incompleta e FAIL."""
-    dummy_hash = sha256_jcs_canonical({"adv18_seed": seed})
+    """ADV-18: autoverificação fail-closed contra digest adulterado, cobertura incompleta, FAIL e forjamento."""
     full_pass = tuple(
         AdvProbeResult(
             adv_id=adv_id,
             source_suite=ADV_CATALOG[adv_id].source_suite,
             seed=seed,
             verdict=AdvVerdict.PASS,
-            evidence_hash=dummy_hash,
+            evidence_hash=sha256_jcs_canonical({"adv_id": adv_id.value, "adv18_seed": seed}),
             failure_mode=None,
         )
         for adv_id in REQUIRED_ADV_TEST_IDS
@@ -1183,7 +1182,9 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
         source_suite=ADV_CATALOG[AdvTestId.ADV_01].source_suite,
         seed=seed,
         verdict=AdvVerdict.FAIL,
-        evidence_hash=dummy_hash,
+        evidence_hash=sha256_jcs_canonical(
+            {"adv_id": AdvTestId.ADV_01.value, "adv18_seed": seed, "verdict": "FAIL"}
+        ),
         failure_mode="injected_failure",
     )
     failed_receipt = build_ev14_adversarial_receipt(
@@ -1196,8 +1197,51 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
     assert ok_failed is False
     assert "ev14_adv_not_pass:ADV-01:FAIL" in reasons_failed
 
+    # 4. Anti-forjamento: source_suite forjado, seed divergente e evidence_hash duplicado
+    forged_suite_results = list(full_pass)
+    forged_suite_results[0] = replace(
+        full_pass[0],
+        source_suite="forged/source_suite.py",
+    )
+    ok_suite, reasons_suite = verify_ev14_adversarial_receipt(
+        build_ev14_adversarial_receipt(
+            run_id=f"adv18-forged-suite-{seed}",
+            seed=seed,
+            results=forged_suite_results,
+        )
+    )
+    assert ok_suite is False
+    assert "ev14_source_suite_mismatch:ADV-01" in reasons_suite
+
+    forged_seed_results = list(full_pass)
+    forged_seed_results[1] = replace(full_pass[1], seed=seed + 1)
+    ok_seed, reasons_seed = verify_ev14_adversarial_receipt(
+        build_ev14_adversarial_receipt(
+            run_id=f"adv18-forged-seed-{seed}",
+            seed=seed,
+            results=forged_seed_results,
+        )
+    )
+    assert ok_seed is False
+    assert "ev14_seed_mismatch:ADV-02" in reasons_seed
+
+    dup_hash_results = list(full_pass)
+    dup_hash_results[1] = replace(full_pass[1], evidence_hash=full_pass[0].evidence_hash)
+    ok_dup, reasons_dup = verify_ev14_adversarial_receipt(
+        build_ev14_adversarial_receipt(
+            run_id=f"adv18-dup-hash-{seed}",
+            seed=seed,
+            results=dup_hash_results,
+        )
+    )
+    assert ok_dup is False
+    assert "ev14_duplicate_probe_evidence_hash:ADV-02" in reasons_dup
+
     return {
+        "duplicate_hash_rejected": not ok_dup,
         "failed_rejected": not ok_failed,
+        "forged_seed_rejected": not ok_seed,
+        "forged_suite_rejected": not ok_suite,
         "incomplete_rejected": not ok_incomplete,
         "tampered_rejected": not ok_tampered,
     }
