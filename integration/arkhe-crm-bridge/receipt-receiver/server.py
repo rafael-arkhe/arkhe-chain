@@ -151,10 +151,29 @@ def _strict_json_loads(raw: str) -> Any:
 
 
 _BLOCKED_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "instance-data"})
+_BLOCKED_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
+)
+_BLOCKED_IP_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("100.64.0.0/10"),  # CGNAT (RFC 6598)
+    ipaddress.ip_network("fc00::/7"),  # IPv6 ULA (RFC 4193)
+)
+
+
+def _is_blocked_webhook_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Retorna True em O(1) se o IP literal pertencer a metadata/IMDSv6, link-local, privado, CGNAT ou ULA."""
+    if ip in _BLOCKED_METADATA_IPS or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return True
+    if not ip.is_loopback and ip.is_private:
+        return True
+    return any(ip in network for network in _BLOCKED_IP_NETWORKS)
 
 
 def validate_webhook_url(url: str) -> str:
-    """Validate dead-letter webhook URL against SSRF, link-local/metadata targets, and embedded credentials."""
+    """Validate dead-letter webhook URL against SSRF, private/CGNAT/ULA/metadata IP literals, and embedded credentials."""
     cleaned = url.strip()
     if not cleaned:
         raise ValueError("Webhook URL must not be empty.")
@@ -178,17 +197,12 @@ def validate_webhook_url(url: str) -> str:
         is_loopback = host_clean == "localhost"
     else:
         mapped = getattr(ip, "ipv4_mapped", None)
-        if (
-            ip.is_link_local
-            or ip.is_unspecified
-            or ip.is_multicast
-            or (
-                mapped is not None
-                and (mapped.is_link_local or mapped.is_unspecified or mapped.is_multicast)
+        target_ip = mapped if mapped is not None else ip
+        if _is_blocked_webhook_ip(target_ip):
+            raise ValueError(
+                f"Webhook URL targets blocked link-local, private, or reserved IP: {ip}"
             )
-        ):
-            raise ValueError(f"Webhook URL targets blocked link-local or reserved IP: {ip}")
-        is_loopback = ip.is_loopback or (mapped is not None and mapped.is_loopback)
+        is_loopback = target_ip.is_loopback
 
     if not is_loopback and parsed.scheme != "https":
         raise ValueError("Non-loopback webhook URLs must use https://.")
@@ -707,7 +721,9 @@ class ReceiptReceiverApp:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            opener = urllib.request.build_opener(_NoRedirectHandler())
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), _NoRedirectHandler()
+            )
             try:
                 with opener.open(req, timeout=5):
                     pass

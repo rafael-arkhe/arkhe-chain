@@ -1,0 +1,257 @@
+"""Testes de contrato F0.1 (JSON estrito fail-closed) para `loader/corvo_memory.py`.
+
+Cobre todos os 5 pontos de leitura JSON/JSONL (`_load`/atoms/restricted/recall,
+`index`, `exemplars`, `identity` e `verify`) e as 2 serializações CLI (`stats`
+e `verify`) contra payloads adversariais:
+- chaves duplicadas (ex.: `verdict` duplicado `Allow`/`Reject`);
+- colisões pós-NFC (`café` vs `cafe\\u0301`);
+- constantes não finitas (`NaN`, `Infinity`, `-Infinity`) e overflow IEEE-754
+  (`1e309`, `-1e309`);
+- surrogates UTF-8 isolados (`\\ud800`);
+- violações de schema `AtomRecord` (chaves desconhecidas, `verdict` inválido,
+  `support` vazio).
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "pipeline"))
+sys.path.insert(0, os.path.join(ROOT, "loader"))
+
+import corvo_memory  # noqa: E402
+
+import contracts  # noqa: E402
+
+
+def _valid_atom(
+    atom_id: str = "atom-001",
+    *,
+    claim: str = "transparencia em contrato publico verificavel",
+    tier: str = "public",
+    salience: float = 0.85,
+) -> dict:
+    return {
+        "atom_id": atom_id,
+        "kind": "analysis",
+        "claim": claim,
+        "topics": ["arkhe_govtech"],
+        "moves": ["claim"],
+        "epoch_first": 1,
+        "epoch_last": 5,
+        "support": [10, 20],
+        "support_n": 2,
+        "salience": salience,
+        "verdict": "Allow",
+        "reject_reason": None,
+        "tier": tier,
+    }
+
+
+def _seed_valid_out_dir(out_dir: Path) -> None:
+    """Cria estrutura mínima válida de `out/` para exercitar `CorvoMemory`."""
+    mem_dir = out_dir / "memory"
+    persona_dir = out_dir / "persona"
+    attest_dir = out_dir / "attest"
+    mem_dir.mkdir(parents=True, exist_ok=True)
+    persona_dir.mkdir(parents=True, exist_ok=True)
+    attest_dir.mkdir(parents=True, exist_ok=True)
+
+    pub_atom = _valid_atom("pub-001")
+    res_atom = _valid_atom(
+        "res-001",
+        claim="registro restrito de auditoria medica",
+        tier="restricted",
+        salience=0.65,
+    )
+    (mem_dir / "atoms.jsonl").write_text(
+        contracts.dumps_strict_json(pub_atom) + "\n", encoding="utf-8"
+    )
+    (mem_dir / "atoms.restricted.jsonl").write_text(
+        contracts.dumps_strict_json(res_atom) + "\n", encoding="utf-8"
+    )
+    (mem_dir / "index.json").write_text(
+        contracts.dumps_strict_json(
+            {"index": {"transparencia": ["pub-001"], "contrato": ["pub-001"]}}
+        ),
+        encoding="utf-8",
+    )
+    (persona_dir / "exemplars.jsonl").write_text(
+        contracts.dumps_strict_json(
+            {"funcao": "analise", "ln": 10, "text": "transparencia exige trilha verificavel"}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (attest_dir / "identity.json").write_text(
+        contracts.dumps_strict_json({"agent_identity": "a" * 64, "nodes": 2}),
+        encoding="utf-8",
+    )
+    (attest_dir / "ovb.json").write_text(
+        contracts.dumps_strict_json({"agent_identity": "a" * 64, "wormgraph_nodes": []}),
+        encoding="utf-8",
+    )
+
+
+def test_corvo_memory_rejects_duplicate_verdict_nan_overflow_nfc_collision_and_surrogates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Falha imediatamente se qualquer leitura de `CorvoMemory` voltar a usar `json.load`/`json.loads` cru."""
+    attest_called = False
+
+    def _fake_verify(_ovb):
+        nonlocal attest_called
+        attest_called = True
+        return {"ok": True}
+
+    fake_attest = types.SimpleNamespace(verify=_fake_verify)
+    monkeypatch.setitem(sys.modules, "attest", fake_attest)
+
+    # 1) atoms.jsonl + recall() — duplicata de `verdict`, colisão NFC, NaN/Inf/1e309, surrogate e schema
+    atom_payloads = [
+        # Chave duplicada (`verdict` Allow -> Reject)
+        '{"atom_id":"dup-1","kind":"analysis","claim":"transparencia publica","verdict":"Allow","verdict":"Reject","reject_reason":null,"support":[1],"topics":[],"moves":[],"epoch_last":1,"support_n":1,"salience":0.5,"tier":"public"}\n',
+        # Colisão de chaves pós-NFC (`café` vs `cafe\u0301`)
+        '{"atom_id":"nfc-1","kind":"analysis","claim":"transparencia publica","verdict":"Allow","reject_reason":null,"support":[1],"caf\u00e9":1,"cafe\u0301":2}\n',
+        # Constantes não finitas e overflow IEEE-754 em `salience`
+        '{"atom_id":"nan-1","kind":"analysis","claim":"transparencia publica","verdict":"Allow","reject_reason":null,"support":[1],"salience":NaN}\n',
+        '{"atom_id":"inf-1","kind":"analysis","claim":"transparencia publica","verdict":"Allow","reject_reason":null,"support":[1],"salience":Infinity}\n',
+        '{"atom_id":"ninf-1","kind":"analysis","claim":"transparencia publica","verdict":"Allow","reject_reason":null,"support":[1],"salience":-Infinity}\n',
+        '{"atom_id":"ovf-1","kind":"analysis","claim":"transparencia publica","verdict":"Allow","reject_reason":null,"support":[1],"salience":1e309}\n',
+        '{"atom_id":"novf-1","kind":"analysis","claim":"transparencia publica","verdict":"Allow","reject_reason":null,"support":[1],"salience":-1e309}\n',
+        # Surrogate UTF-8 isolado escapado
+        '{"atom_id":"sur-1","kind":"analysis","claim":"texto-\\ud800-invalido","verdict":"Allow","reject_reason":null,"support":[1]}\n',
+        # Violação de contrato AtomRecord (chave desconhecida / verdict inválido / support vazio)
+        '{"atom_id":"unk-1","kind":"analysis","claim":"transparencia publica","verdict":"Allow","reject_reason":null,"support":[1],"campo_desconhecido":true}\n',
+        '{"atom_id":"badv-1","kind":"analysis","claim":"transparencia publica","verdict":"Maybe","reject_reason":null,"support":[1]}\n',
+        '{"atom_id":"bads-1","kind":"analysis","claim":"transparencia publica","verdict":"Allow","reject_reason":null,"support":[]}\n',
+    ]
+
+    for idx, bad_line in enumerate(atom_payloads):
+        out_dir = tmp_path / f"atoms_case_{idx}"
+        _seed_valid_out_dir(out_dir)
+        (out_dir / "memory" / "atoms.jsonl").write_text(bad_line, encoding="utf-8")
+
+        mem = corvo_memory.CorvoMemory(str(out_dir))
+        with pytest.raises(contracts.SchemaValidationError):
+            _ = mem.atoms
+
+        mem_recall = corvo_memory.CorvoMemory(str(out_dir))
+        with pytest.raises(contracts.SchemaValidationError):
+            mem_recall.recall("transparencia")
+
+    # 1b) atoms.restricted.jsonl também é validado fail-closed
+    res_dir = tmp_path / "restricted_nan"
+    _seed_valid_out_dir(res_dir)
+    (res_dir / "memory" / "atoms.restricted.jsonl").write_text(
+        '{"atom_id":"rnan-1","kind":"state","claim":"dado restrito","verdict":"Allow","reject_reason":null,"support":[2],"salience":NaN}\n',
+        encoding="utf-8",
+    )
+    mem_res = corvo_memory.CorvoMemory(str(res_dir))
+    with pytest.raises(contracts.SchemaValidationError):
+        _ = mem_res.restricted
+
+    # Payloads adversariais genéricos para index.json, exemplars.jsonl, identity.json e ovb.json
+    generic_adversarial = [
+        # Chave duplicada
+        '{"index":{"a":["1"]},"index":{"b":["2"]}}',
+        # Colisão NFC
+        '{"caf\u00e9":1,"cafe\u0301":2}',
+        # NaN / Infinity / overflow 1e309
+        '{"score":NaN}',
+        '{"score":Infinity}',
+        '{"score":1e309}',
+        '{"score":-1e309}',
+        # Surrogate UTF-8 isolado
+        '{"text":"invalido-\\ud800-fim"}',
+    ]
+
+    # 2) CorvoMemory.index
+    for idx, bad_json in enumerate(generic_adversarial):
+        out_dir = tmp_path / f"index_case_{idx}"
+        _seed_valid_out_dir(out_dir)
+        (out_dir / "memory" / "index.json").write_text(bad_json, encoding="utf-8")
+        mem = corvo_memory.CorvoMemory(str(out_dir))
+        with pytest.raises(contracts.SchemaValidationError):
+            _ = mem.index
+
+    # 3) CorvoMemory.exemplars
+    for idx, bad_json in enumerate(generic_adversarial):
+        out_dir = tmp_path / f"exemplars_case_{idx}"
+        _seed_valid_out_dir(out_dir)
+        (out_dir / "persona" / "exemplars.jsonl").write_text(bad_json + "\n", encoding="utf-8")
+        mem = corvo_memory.CorvoMemory(str(out_dir))
+        with pytest.raises(contracts.SchemaValidationError):
+            mem.exemplars()
+
+    # 4) CorvoMemory.identity
+    for idx, bad_json in enumerate(generic_adversarial):
+        out_dir = tmp_path / f"identity_case_{idx}"
+        _seed_valid_out_dir(out_dir)
+        (out_dir / "attest" / "identity.json").write_text(bad_json, encoding="utf-8")
+        mem = corvo_memory.CorvoMemory(str(out_dir))
+        with pytest.raises(contracts.SchemaValidationError):
+            mem.identity()
+
+    # 5) CorvoMemory.verify (deve falhar na leitura estrita antes de chamar attest.verify)
+    for idx, bad_json in enumerate(generic_adversarial):
+        out_dir = tmp_path / f"verify_case_{idx}"
+        _seed_valid_out_dir(out_dir)
+        (out_dir / "attest" / "ovb.json").write_text(bad_json, encoding="utf-8")
+        mem = corvo_memory.CorvoMemory(str(out_dir))
+        with pytest.raises(contracts.SchemaValidationError):
+            mem.verify()
+
+    if attest_called:
+        raise AssertionError("attest.verify não deve ser chamado quando ovb.json viola F0.1")
+
+
+def test_corvo_memory_happy_path_nfc_normalization_and_cli_strict_serialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Valida caminho feliz, normalização NFC e rejeição de NaN na serialização CLI."""
+    out_dir = tmp_path / "valid_out"
+    _seed_valid_out_dir(out_dir)
+
+    # Grava átomo com texto NFD para verificar normalização NFC transparente na carga
+    nfd_atom_line = (
+        '{"atom_id":"pub-nfc","kind":"analysis","claim":"transparencia em afirmac\\u0327a\\u0303o publica",'
+        '"topics":["arkhe_govtech"],"moves":["claim"],"epoch_first":1,"epoch_last":6,'
+        '"support":[12],"support_n":1,"salience":0.9,"verdict":"Allow","reject_reason":null,"tier":"public"}\n'
+    )
+    (out_dir / "memory" / "atoms.jsonl").write_text(nfd_atom_line, encoding="utf-8")
+    (out_dir / "memory" / "index.json").write_text(
+        contracts.dumps_strict_json({"index": {"transparencia": ["pub-nfc"]}}),
+        encoding="utf-8",
+    )
+
+    mem = corvo_memory.CorvoMemory(str(out_dir))
+    assert mem.atoms["pub-nfc"]["claim"] == "transparencia em afirma\u00e7\u00e3o publica"
+
+    hits = mem.recall("transparencia", k=5)
+    assert len(hits) == 1
+    assert hits[0]["atom_id"] == "pub-nfc"
+    assert hits[0]["tier"] == "public"
+    assert mem.exemplars(funcao="analise", k=5)[0]["ln"] == 10
+    assert mem.identity()["nodes"] == 2
+
+    # CLI `stats` emite JSON estrito válido
+    corvo_memory.main(["--out", str(out_dir), "stats"])
+    stats_out = contracts.loads_strict_json(capsys.readouterr().out)
+    assert stats_out["atomos_publicos_admitidos"] == 1
+    assert stats_out["atomos_restritos_admitidos"] == 1
+
+    # CLI `verify` rejeita payload não finito na serialização (`dumps_strict_json` com allow_nan=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "attest",
+        types.SimpleNamespace(verify=lambda _ovb: {"ok": True, "score": float("nan")}),
+    )
+    with pytest.raises(contracts.SchemaValidationError, match="não finito"):
+        corvo_memory.main(["--out", str(out_dir), "verify"])
