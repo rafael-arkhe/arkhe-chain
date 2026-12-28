@@ -592,6 +592,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
                 linter.RULE_UNSAFE_ADD_NOT_NULL,
                 linter.RULE_BLOCKING_SET_NOT_NULL,
                 linter.RULE_BLOCKING_ALTER_COLUMN_TYPE,
+                linter.RULE_UNSAFE_DROP_COLUMN,
                 linter.RULE_UNPAGINATED_UPDATE,
                 linter.RULE_DUPLICATE_INDEX_DEFINITION,
                 linter.RULE_UNKNOWN_ALLOW_PRAGMA,
@@ -1037,6 +1038,112 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
                 f"SHA-256 de {path.name} ausente ou divergente em config/migrations.lock.json",
             )
             self.assertEqual(path.parent, storage_dir)
+
+
+class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
+    """Testes de contrato para a regra fail-closed UNSAFE_DROP_COLUMN (expand-and-contract)."""
+
+    def test_blocks_drop_column_without_expand_contract_guard(self) -> None:
+        # 1. Caso mínimo via CLI e API: DROP COLUMN sem guarda contract falha fechado.
+        probe_sql = "SET lock_timeout = '2s';\nALTER TABLE users DROP COLUMN email;\n"
+        findings = linter.lint_migration_text("20261228000001_drop_email.sql", probe_sql)
+        self.assertEqual([f.rule for f in findings], [linter.RULE_UNSAFE_DROP_COLUMN])
+        self.assertIn("email", findings[0].message)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            (tmp_path / "20261228000001_drop_email.sql").write_text(probe_sql, encoding="utf-8")
+            cli_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/check_sql_migrations_zero_downtime.py"),
+                    "--migrations-dir",
+                    str(tmp_path),
+                    "--format",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(cli_res.returncode, 0)
+            payload = json.loads(cli_res.stdout)
+            self.assertEqual(payload["status"], "failed")
+            self.assertEqual(
+                [v["rule"] for v in payload["violations"]],
+                [linter.RULE_UNSAFE_DROP_COLUMN],
+            )
+
+        # 2. Múltiplas cláusulas em um único ALTER TABLE + DROP COLUMN IF EXISTS + DROP sem palavra COLUMN.
+        multi_sql = """
+        SET lock_timeout = '2s';
+        ALTER TABLE users DROP COLUMN a, DROP COLUMN IF EXISTS b;
+        ALTER TABLE public."users" DROP IF EXISTS legacy_flag CASCADE;
+        """
+        multi_findings = linter.lint_migration_text("20261228000002_drop_multi.sql", multi_sql)
+        self.assertEqual(
+            [f.rule for f in multi_findings],
+            [
+                linter.RULE_UNSAFE_DROP_COLUMN,
+                linter.RULE_UNSAFE_DROP_COLUMN,
+                linter.RULE_UNSAFE_DROP_COLUMN,
+            ],
+        )
+        combined_msgs = " ".join(f.message for f in multi_findings)
+        for col in ("a", "b", "legacy_flag"):
+            self.assertIn(col, combined_msgs)
+
+        # 3. Pragma incompleto (sem justificativa ou sem evidência da fase contract/expand) permanece bloqueado.
+        for incomplete_pragma in (
+            "-- zero-downtime-allow: UNSAFE_DROP_COLUMN",
+            "-- zero-downtime-allow: UNSAFE_DROP_COLUMN ()",
+            "-- zero-downtime-allow: UNSAFE_DROP_COLUMN (limpeza rápida)",
+            "-- zero-downtime-allow: UNSAFE_DROP_COLUMN (contract)",
+        ):
+            incomplete_sql = f"{incomplete_pragma}\nSET lock_timeout = '2s';\nALTER TABLE users DROP COLUMN email;\n"
+            incomplete_findings = linter.lint_migration_text(
+                "20261228000003_incomplete_pragma.sql", incomplete_sql
+            )
+            self.assertEqual(
+                [f.rule for f in incomplete_findings],
+                [linter.RULE_UNSAFE_DROP_COLUMN],
+                f"pragma incompleto não deve liberar DROP COLUMN: {incomplete_pragma}",
+            )
+
+    def test_allows_drop_column_with_explicit_contract_pragma(self) -> None:
+        # 1. Pragma completo com evidência explícita da fase contract/expand libera o DROP COLUMN.
+        contract_sql = """
+        -- zero-downtime-allow: UNSAFE_DROP_COLUMN (fase contract: expand concluída em 20261220000010_users_email_v2.sql; sem referências ativas no código)
+        SET lock_timeout = '2s';
+        ALTER TABLE users DROP COLUMN IF EXISTS email, DROP COLUMN legacy_email;
+        """
+        self.assertEqual(
+            linter.lint_migration_text("20261228000004_contract_drop.sql", contract_sql),
+            [],
+        )
+
+        # 2. Casos de borda que NÃO devem gerar falso positivo:
+        #    DROP dentro de strings literais (simples e dollar-quoted), comentários,
+        #    DROP CONSTRAINT, ALTER COLUMN ... DROP NOT NULL/DEFAULT/EXPRESSION/IDENTITY,
+        #    e coluna chamada `drop` em ADD COLUMN.
+        no_false_positive_sql = """
+        -- ALTER TABLE users DROP COLUMN email;
+        /* ALTER TABLE users DROP COLUMN other_col; */
+        SET lock_timeout = '2s';
+        ALTER TABLE users
+            ADD COLUMN note TEXT DEFAULT 'DROP COLUMN email',
+            ADD COLUMN doc TEXT DEFAULT $$ALTER TABLE users DROP COLUMN email$$,
+            ADD COLUMN drop TEXT,
+            DROP CONSTRAINT IF EXISTS users_legacy_chk,
+            ALTER COLUMN email DROP NOT NULL,
+            ALTER COLUMN email DROP DEFAULT,
+            ALTER COLUMN computed_col DROP EXPRESSION IF EXISTS,
+            ALTER COLUMN id DROP IDENTITY IF EXISTS;
+        """
+        self.assertEqual(
+            linter.lint_migration_text("20261228000005_no_fp.sql", no_false_positive_sql),
+            [],
+        )
 
 
 def test_rejects_blocking_index_and_missing_lock_timeout() -> None:
