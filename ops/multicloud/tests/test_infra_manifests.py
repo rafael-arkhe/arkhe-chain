@@ -3728,13 +3728,13 @@ class InfraManifestTests(unittest.TestCase):
             {"Cluster", "ScheduledBackup", "Pooler", "NetworkPolicy"},
             "packaging/core/deploy/cloud/postgres-ha.yaml deve declarar Cluster, ScheduledBackup, Pooler e NetworkPolicy",
         )
-        pg_netpol_names = {
-            doc.get("metadata", {}).get("name")
+        pg_netpols_by_name = {
+            doc.get("metadata", {}).get("name"): doc
             for doc in docs
             if doc.get("kind") == "NetworkPolicy"
         }
         self.assertEqual(
-            pg_netpol_names,
+            set(pg_netpols_by_name.keys()),
             {"arkhe-postgres-pooler-netpol", "arkhe-postgres-cluster-netpol"},
             "packaging/core/deploy/cloud/postgres-ha.yaml deve declarar NetworkPolicies arkhe-postgres-pooler-netpol e arkhe-postgres-cluster-netpol",
         )
@@ -3847,9 +3847,35 @@ class InfraManifestTests(unittest.TestCase):
             "deployment.yaml deve manter ARKHE_PG_TRANSACTION_POOLING='true'",
         )
 
-        # 3. networkpolicy.yaml restringe egress ao Pooler (TCP 6432) sem acesso direto à porta 5432
-        netpol = yaml.safe_load(netpol_path.read_text(encoding="utf-8"))
-        egress_rules = netpol.get("spec", {}).get("egress", [])
+        # 3. networkpolicy.yaml declara default-deny namespace-wide e restringe egress da API ao Pooler (TCP 6432) sem porta 5432
+        netpol_docs = [
+            doc
+            for doc in yaml.safe_load_all(netpol_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and doc.get("kind") == "NetworkPolicy"
+        ]
+        netpols_by_name = {doc.get("metadata", {}).get("name"): doc for doc in netpol_docs}
+        self.assertIn(
+            "arkhe-verify-cloud-default-deny",
+            netpols_by_name,
+            "networkpolicy.yaml deve declarar NetworkPolicy/arkhe-verify-cloud-default-deny",
+        )
+        self.assertIn(
+            "arkhe-verify-api-netpol",
+            netpols_by_name,
+            "networkpolicy.yaml deve declarar NetworkPolicy/arkhe-verify-api-netpol",
+        )
+        default_deny = netpols_by_name["arkhe-verify-cloud-default-deny"]
+        self.assertEqual(default_deny.get("metadata", {}).get("namespace"), "arkhe-verify-cloud")
+        self.assertEqual(default_deny.get("spec", {}).get("podSelector"), {})
+        self.assertEqual(
+            set(default_deny.get("spec", {}).get("policyTypes", [])),
+            {"Ingress", "Egress"},
+        )
+        self.assertEqual(default_deny.get("spec", {}).get("ingress"), [])
+        self.assertEqual(default_deny.get("spec", {}).get("egress"), [])
+
+        api_netpol = netpols_by_name["arkhe-verify-api-netpol"]
+        egress_rules = api_netpol.get("spec", {}).get("egress", [])
         pooler_egress_ok = False
         for rule in egress_rules:
             ports = [p.get("port") for p in rule.get("ports", [])]
@@ -3913,8 +3939,37 @@ class InfraManifestTests(unittest.TestCase):
         self.assertEqual(
             val_mod.check_postgres_ha_multi_az_parity(pg_ha_path),
             [],
-            "postgres-ha.yaml deve atender ao contrato HA multi-AZ e seccompProfile",
+            "postgres-ha.yaml deve atender ao contrato HA multi-AZ, seccompProfile e NetworkPolicies CNPG",
         )
+        # Cobertura explícita de Ingress/Egress para todos os workloads do namespace sob default-deny
+        nats_docs = [
+            d
+            for d in yaml.safe_load_all(nats_path.read_text(encoding="utf-8"))
+            if isinstance(d, dict) and d.get("kind") == "NetworkPolicy"
+        ]
+        all_workload_netpols = {
+            d.get("metadata", {}).get("name"): d
+            for d in [*netpol_docs, *nats_docs, *pg_netpols_by_name.values()]
+        }
+        expected_workload_selectors = {
+            "arkhe-verify-api-netpol": {"app": "arkhe-verify-api"},
+            "arkhe-nats-netpol": {"app": "arkhe-nats"},
+            "arkhe-postgres-pooler-netpol": {"cnpg.io/poolerName": "arkhe-postgres-pooler-rw"},
+            "arkhe-postgres-cluster-netpol": {"cnpg.io/cluster": "arkhe-postgres"},
+        }
+        for np_name, expected_labels in expected_workload_selectors.items():
+            self.assertIn(np_name, all_workload_netpols)
+            np_spec = all_workload_netpols[np_name].get("spec", {})
+            self.assertEqual(
+                np_spec.get("podSelector", {}).get("matchLabels"),
+                expected_labels,
+                f"NetworkPolicy/{np_name} deve cobrir o seletor {expected_labels}",
+            )
+            self.assertEqual(set(np_spec.get("policyTypes", [])), {"Ingress", "Egress"})
+            self.assertTrue(
+                np_spec.get("ingress"), f"NetworkPolicy/{np_name} deve declarar ingress"
+            )
+            self.assertTrue(np_spec.get("egress"), f"NetworkPolicy/{np_name} deve declarar egress")
         self.assertEqual(
             val_mod.check_nats_jetstream_ha(nats_path),
             [],
@@ -4515,7 +4570,23 @@ class InfraManifestTests(unittest.TestCase):
             "ingress-tls-waf.yaml deve expor /readyz (Exact) e não expor /health",
         )
 
-        netpol_doc = yaml.safe_load(netpol_path.read_text(encoding="utf-8"))
+        netpol_docs = [
+            doc
+            for doc in yaml.safe_load_all(netpol_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and doc.get("kind") == "NetworkPolicy"
+        ]
+        netpols_by_name = {doc.get("metadata", {}).get("name"): doc for doc in netpol_docs}
+        self.assertIn(
+            "arkhe-verify-cloud-default-deny",
+            netpols_by_name,
+            "networkpolicy.yaml deve declarar NetworkPolicy/arkhe-verify-cloud-default-deny",
+        )
+        self.assertIn(
+            "arkhe-verify-api-netpol",
+            netpols_by_name,
+            "networkpolicy.yaml deve declarar NetworkPolicy/arkhe-verify-api-netpol",
+        )
+        netpol_doc = netpols_by_name["arkhe-verify-api-netpol"]
         egress_rules = netpol_doc.get("spec", {}).get("egress", [])
         self.assertTrue(egress_rules, "networkpolicy.yaml deve declarar spec.egress não-vazio")
         for idx, rule in enumerate(egress_rules):
@@ -4564,13 +4635,66 @@ class InfraManifestTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
 
+            def _load_netpol_docs() -> list[dict]:
+                return [
+                    doc
+                    for doc in yaml.safe_load_all(netpol_path.read_text(encoding="utf-8"))
+                    if isinstance(doc, dict)
+                ]
+
+            with self.subTest("default_deny_removed_fails"):
+                mutated_docs = [
+                    doc
+                    for doc in _load_netpol_docs()
+                    if doc.get("metadata", {}).get("name") != "arkhe-verify-cloud-default-deny"
+                ]
+                mutated_path = tmp / "netpol-no-default-deny.yaml"
+                mutated_path.write_text(
+                    yaml.safe_dump_all(mutated_docs, sort_keys=False), encoding="utf-8"
+                )
+                errs = val_mod.check_networkpolicy_egress(mutated_path)
+                self.assertTrue(
+                    any("arkhe-verify-cloud-default-deny" in e for e in errs),
+                    f"Esperado erro ao remover arkhe-verify-cloud-default-deny, obtido: {errs}",
+                )
+
+            with self.subTest("api_egress_direct_5432_bypass_fails"):
+                mutated_docs = _load_netpol_docs()
+                for doc in mutated_docs:
+                    if doc.get("metadata", {}).get("name") == "arkhe-verify-api-netpol":
+                        doc["spec"]["egress"].append(
+                            {
+                                "to": [
+                                    {
+                                        "podSelector": {
+                                            "matchLabels": {"cnpg.io/cluster": "arkhe-postgres"}
+                                        }
+                                    }
+                                ],
+                                "ports": [{"protocol": "TCP", "port": 5432}],
+                            }
+                        )
+                mutated_path = tmp / "netpol-api-5432-bypass.yaml"
+                mutated_path.write_text(
+                    yaml.safe_dump_all(mutated_docs, sort_keys=False), encoding="utf-8"
+                )
+                errs = val_mod.check_networkpolicy_egress(mutated_path)
+                self.assertTrue(
+                    any("5432" in e for e in errs),
+                    f"Esperado erro ao adicionar egress direto :5432 na API, obtido: {errs}",
+                )
+
             with self.subTest("egress_rule_omitting_to_fails"):
-                mutated = yaml.safe_load(netpol_path.read_text(encoding="utf-8"))
-                for rule in mutated["spec"]["egress"]:
-                    if any(p.get("port") == 443 for p in rule.get("ports", [])):
-                        rule.pop("to", None)
+                mutated_docs = _load_netpol_docs()
+                for doc in mutated_docs:
+                    if doc.get("metadata", {}).get("name") == "arkhe-verify-api-netpol":
+                        for rule in doc["spec"]["egress"]:
+                            if any(p.get("port") == 443 for p in rule.get("ports", [])):
+                                rule.pop("to", None)
                 mutated_path = tmp / "netpol-no-to.yaml"
-                mutated_path.write_text(yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8")
+                mutated_path.write_text(
+                    yaml.safe_dump_all(mutated_docs, sort_keys=False), encoding="utf-8"
+                )
                 errs = val_mod.check_networkpolicy_egress(mutated_path)
                 self.assertTrue(
                     any("'to'" in e for e in errs),
@@ -4579,19 +4703,21 @@ class InfraManifestTests(unittest.TestCase):
 
             for blocked_cidr in sorted(required_except):
                 with self.subTest(missing_except_cidr=blocked_cidr):
-                    mutated = yaml.safe_load(netpol_path.read_text(encoding="utf-8"))
-                    for rule in mutated["spec"]["egress"]:
-                        if any(p.get("port") == 443 for p in rule.get("ports", [])):
-                            for peer in rule.get("to", []):
-                                if "ipBlock" in peer:
-                                    peer["ipBlock"]["except"] = [
-                                        c
-                                        for c in peer["ipBlock"].get("except", [])
-                                        if c != blocked_cidr
-                                    ]
+                    mutated_docs = _load_netpol_docs()
+                    for doc in mutated_docs:
+                        if doc.get("metadata", {}).get("name") == "arkhe-verify-api-netpol":
+                            for rule in doc["spec"]["egress"]:
+                                if any(p.get("port") == 443 for p in rule.get("ports", [])):
+                                    for peer in rule.get("to", []):
+                                        if "ipBlock" in peer:
+                                            peer["ipBlock"]["except"] = [
+                                                c
+                                                for c in peer["ipBlock"].get("except", [])
+                                                if c != blocked_cidr
+                                            ]
                     mutated_path = tmp / f"netpol-missing-{blocked_cidr.replace('/', '_')}.yaml"
                     mutated_path.write_text(
-                        yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8"
+                        yaml.safe_dump_all(mutated_docs, sort_keys=False), encoding="utf-8"
                     )
                     errs = val_mod.check_networkpolicy_egress(mutated_path)
                     self.assertTrue(
