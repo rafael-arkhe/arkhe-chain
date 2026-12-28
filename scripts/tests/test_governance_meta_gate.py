@@ -708,6 +708,50 @@ class EuAiActGpaiComplianceTests(unittest.TestCase):
                     msg=f"Esperava rejeição fail-closed para {token}: {v_nf}",
                 )
 
+    def test_validate_package_file_rejects_float_overflow_and_decoded_surrogates(self) -> None:
+        """Teste consumidor fail-first (F0.1): validate_package_file delega ao helper compartilhado e rejeita 1e309 e surrogates."""
+        package_raw = (ROOT / ceag.DEFAULT_PACKAGE_REL).read_text(encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            # 1. Overflow IEEE-754 (1e309, -1e309) -> ERR_JSON_NON_FINITE_CONSTANT
+            for literal in ("1e309", "-1e309"):
+                overflow_raw = package_raw.replace(
+                    f'"schema_version": "{ceag.EU_AI_ACT_GPAI_SCHEMA_VERSION}"',
+                    (
+                        f'"schema_version": "{ceag.EU_AI_ACT_GPAI_SCHEMA_VERSION}", '
+                        f'"_overflow_probe": {literal}'
+                    ),
+                    1,
+                )
+                overflow_file = td_path / f"overflow_{literal.replace('-', 'neg_')}.json"
+                overflow_file.write_text(overflow_raw, encoding="utf-8")
+                violations, _ = ceag.validate_package_file(overflow_file, repo_root=ROOT)
+                self.assertEqual(
+                    [v.code for v in violations],
+                    [ceag.ERR_JSON_NON_FINITE_CONSTANT],
+                    msg=f"Esperava rejeição fail-closed para {literal}: {violations}",
+                )
+
+            # 2. Surrogate isolado via escape JSON (\\ud800) -> ERR_INVALID_JSON
+            surrogate_raw = package_raw.replace(
+                f'"schema_version": "{ceag.EU_AI_ACT_GPAI_SCHEMA_VERSION}"',
+                (
+                    f'"schema_version": "{ceag.EU_AI_ACT_GPAI_SCHEMA_VERSION}", '
+                    '"_surrogate_probe": "\\ud800"'
+                ),
+                1,
+            )
+            surrogate_file = td_path / "surrogate_value.json"
+            surrogate_file.write_text(surrogate_raw, encoding="utf-8")
+            v_surrogate, _ = ceag.validate_package_file(surrogate_file, repo_root=ROOT)
+            self.assertEqual(
+                [v.code for v in v_surrogate],
+                [ceag.ERR_INVALID_JSON],
+                msg=f"Esperava rejeição fail-closed para surrogate decodificado: {v_surrogate}",
+            )
+
 
 class NistAiRmfMatrixTests(unittest.TestCase):
     """Testes de contrato e consumidor fail-closed para NIST AI RMF 1.0 e AI 600-1."""

@@ -5176,7 +5176,8 @@ def test_serving_gateway_rejects_duplicate_and_nfc_colliding_json_keys() -> None
     )
     from arkhe_serving_gateway.gateway import RedisJobQueue, _loads_strict_json
 
-    # 1. _loads_strict_json rejeita chaves duplicadas exatas, aninhadas, colisões NFC, overflow IEEE-754 e surrogates.
+    # 1. _loads_strict_json rejeita chaves duplicadas exatas, aninhadas, colisões NFC,
+    #    overflow IEEE-754 (1e309/-1e309), surrogates isolados (\uD800..\uDFFF) e bytes inválidos.
     assert _loads_strict_json(b'{"ok": 1.5}') == {"ok": 1.5}
     for bad_payload in (
         '{"a": 1, "a": 2}',
@@ -5184,14 +5185,15 @@ def test_serving_gateway_rejects_duplicate_and_nfc_colliding_json_keys() -> None
         '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
         b'{"a": 1, "a": 2}',
         b'{"caf\\u00e9": 1, "cafe\\u0301": 2}',
-        '{"overflow": 1e309}',
-        '{"overflow": -1e309}',
-        b'{"overflow": 1e309}',
-        b'{"overflow": -1e309}',
-        '{"surrogate": "\ud800"}',
-        '{"surrogate": "\\ud800"}',
-        b'{"surrogate": "\\ud800"}',
+        '{"x": 1e309}',
+        '{"x": -1e309}',
+        b'{"x": 1e309}',
+        b'{"x": -1e309}',
+        '{"s": "\\ud800"}',
+        '{"s": "\ud800"}',
+        b'{"s": "\\ud800"}',
         '{"\\ud800": 1}',
+        '{"nested": ["ok", "\\udfff"]}',
     ):
         with pytest.raises(ValueError, match="FAIL_CLOSED"):
             _loads_strict_json(bad_payload)
@@ -5224,8 +5226,8 @@ def test_serving_gateway_rejects_duplicate_and_nfc_colliding_json_keys() -> None
         for bad_sse in (
             'data: {"choices": [{"delta": {"content": "ok", "content": "evil"}}]}',
             'data: {"caf\\u00e9": 1, "cafe\\u0301": 2, "choices": []}',
-            'data: {"usage": {"score": 1e309}, "choices": []}',
-            'data: {"usage": {"score": -1e309}, "choices": []}',
+            'data: {"choices": [], "score": 1e309}',
+            'data: {"choices": [], "score": -1e309}',
             'data: {"choices": [{"delta": {"content": "\\ud800"}}]}',
         ):
             resp = _FakeLineResponse([bad_sse])
@@ -5295,7 +5297,7 @@ def test_serving_gateway_rejects_duplicate_and_nfc_colliding_json_keys() -> None
 
 
 def test_serving_gateway_ast_forbids_permissive_json_calls() -> None:
-    """Guarda AST estática: proíbe `json.loads` sem `parse_constant` e `object_pairs_hook`, e `json.dumps` sem `allow_nan=False`."""
+    """Guarda AST estática: proíbe `json.loads` sem `parse_constant`, `parse_float` e `object_pairs_hook`, e `json.dumps` sem `allow_nan=False`."""
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "arkhe_serving_gateway"
     py_files = sorted(pkg_dir.rglob("*.py"))
     assert py_files, f"Nenhum arquivo Python encontrado em {pkg_dir}"

@@ -629,10 +629,27 @@ def test_portable_validator_rejects_duplicate_nfc_keys_and_non_finite_json_fail_
     assert mtok_nfc_verdict.passed is False
     assert mtok_nfc_verdict.reason == "mtok_invalid_json"
 
-    # (c.1) Overflow IEEE-754 (1e309 / -1e309) e surrogates (\uD800) em vocab.json, .mtok e .keras
+    # (c2) Overflow IEEE-754 (1e309 / -1e309) e lone surrogates (\ud800) em .keras, vocab.json e .mtok
+    for bad_cfg in (
+        b'{"class_name": "Dense", "lr": 1e309}',
+        b'{"class_name": "Dense", "lr": -1e309}',
+        b'{"class_name": "Dense", "note": "\\ud800"}',
+    ):
+        keras_bad_buf = io.BytesIO()
+        with zipfile.ZipFile(keras_bad_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("config.json", bad_cfg)
+            zf.writestr("metadata.json", b'{"keras_version": "3.0.0"}')
+            zf.writestr("model.weights.h5", HDF5_MAGIC_BYTES + bytes([0]) + b"\x00" * 47)
+        keras_bad_verdict = validate_portable_artifact(
+            keras_bad_buf.getvalue(), artifact_name="f01_bad.keras", raise_on_failure=False
+        )
+        assert keras_bad_verdict.passed is False
+        assert keras_bad_verdict.reason == "keras_invalid_config_json"
+
     for bad_vocab in (
-        b'{"ok": 0, "overflow_pos": 1e309}',
+        b'{"ok": 0, "overflow": 1e309}',
         b'{"ok": 0, "overflow_neg": -1e309}',
+        b'{"ok": 0, "bad": "\\ud800"}',
         b'{"\\ud800": 0}',
     ):
         vocab_bad_verdict = validate_portable_artifact(
@@ -651,22 +668,6 @@ def test_portable_validator_rejects_duplicate_nfc_keys_and_non_finite_json_fail_
         )
         assert mtok_bad_verdict.passed is False
         assert mtok_bad_verdict.reason == "mtok_invalid_json"
-
-    for bad_keras_cfg in (
-        b'{"class_name": "Sequential", "lr": 1e309}',
-        b'{"class_name": "Sequential", "lr": -1e309}',
-        b'{"class_name": "Sequential", "name": "\\ud800"}',
-    ):
-        keras_f01_buf = io.BytesIO()
-        with zipfile.ZipFile(keras_f01_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("config.json", bad_keras_cfg)
-            zf.writestr("metadata.json", b'{"keras_version": "3.0.0"}')
-            zf.writestr("model.weights.h5", HDF5_MAGIC_BYTES + bytes([0]) + b"\x00" * 47)
-        keras_f01_verdict = validate_portable_artifact(
-            keras_f01_buf.getvalue(), artifact_name="f01.keras", raise_on_failure=False
-        )
-        assert keras_f01_verdict.passed is False
-        assert keras_f01_verdict.reason == "keras_invalid_config_json"
 
     # (d) Guarda AST: nenhum json.loads nos validadores pode omitir parse_constant, parse_float ou object_pairs_hook
     target_modules = (

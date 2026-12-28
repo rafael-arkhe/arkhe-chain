@@ -572,32 +572,32 @@ def test_artifact_security_validator_rejects_non_finite_and_nfc_colliding_json_f
     assert _is_valid_json_bytes(b'{"caf\\u00e9": 0, "cafe\\u0301": 1}') is False
     assert _is_valid_json_bytes(b'{"ok": 1}') is True
 
-    # validate_vocab_json / validate_mtok / validate_keras: overflow IEEE-754 (1e309/-1e309) e surrogates (\uD800)
+    # Overflow IEEE-754 (1e309/-1e309) e surrogates isolados (\ud800) em vocab.json, .mtok e .keras
     for overflow_vocab in (b'{"tok": 1e309}', b'{"tok": -1e309}'):
-        with pytest.raises(TokenizerValidationError) as exc_vocab_overflow:
+        with pytest.raises(TokenizerValidationError) as exc_vocab_ov:
             validate_vocab_json(overflow_vocab)
-        assert exc_vocab_overflow.value.reason == "non_finite_json_constant"
+        assert exc_vocab_ov.value.reason == "non_finite_json_constant"
 
-    with pytest.raises(TokenizerValidationError) as exc_vocab_surrogate:
+    with pytest.raises(TokenizerValidationError) as exc_vocab_sur:
         validate_vocab_json(b'{"\\ud800": 0}')
-    assert exc_vocab_surrogate.value.reason == "invalid_json"
+    assert exc_vocab_sur.value.reason == "invalid_utf8_surrogate"
 
     for overflow_mtok in (
         b'{"version": 1, "tokens": ["a"], "scale": 1e309}',
         b'{"version": 1, "tokens": ["a"], "scale": -1e309}',
     ):
-        with pytest.raises(TokenizerValidationError) as exc_mtok_overflow:
+        with pytest.raises(TokenizerValidationError) as exc_mtok_ov:
             validate_mtok(overflow_mtok)
-        assert exc_mtok_overflow.value.reason == "non_finite_json_constant"
+        assert exc_mtok_ov.value.reason == "non_finite_json_constant"
 
-    with pytest.raises(TokenizerValidationError) as exc_mtok_surrogate:
+    with pytest.raises(TokenizerValidationError) as exc_mtok_sur:
         validate_mtok(b'{"version": 1, "tokens": ["\\ud800"]}')
-    assert exc_mtok_surrogate.value.reason == "invalid_json"
+    assert exc_mtok_sur.value.reason == "invalid_utf8_surrogate"
 
     for bad_keras_cfg, expected_reason in (
         (b'{"class_name": "Sequential", "lr": 1e309}', "non_finite_json_constant"),
         (b'{"class_name": "Sequential", "lr": -1e309}', "non_finite_json_constant"),
-        (b'{"class_name": "Sequential", "name": "\\ud800"}', "invalid_json"),
+        (b'{"class_name": "Sequential", "note": "\\ud800"}', "invalid_utf8_surrogate"),
     ):
         keras_f01_buf = io.BytesIO()
         with zipfile.ZipFile(keras_f01_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:

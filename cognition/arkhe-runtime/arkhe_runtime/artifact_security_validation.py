@@ -659,7 +659,7 @@ def _is_valid_json_bytes(data: bytes) -> bool:
             parse_float=_parse_strict_finite_float,
             object_pairs_hook=_reject_duplicate_json_keys,
         )
-        _validate_strict_utf8_json_value(parsed)
+        _reject_lone_surrogates(parsed)
         return True
     except (UnicodeDecodeError, ValueError):
         return False
@@ -834,16 +834,16 @@ def _reject_non_finite_json_constant(token: str) -> Any:
     raise ValueError(f"non_finite_json_constant:{token}")
 
 
-def _parse_strict_finite_float(raw_number: str) -> float:
-    """Converte literal float JSON rejeitando overflow IEEE-754 (ex.: `1e309`, `-1e309`)."""
-    value = float(raw_number)
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal float JSON garantindo finitude IEEE-754 (rejeita overflow como `1e309`/`-1e309`)."""
+    value = float(token)
     if not math.isfinite(value):
-        raise ValueError(f"non_finite_json_constant:{raw_number}")
+        raise ValueError(f"non_finite_json_constant:{token}")
     return value
 
 
-def _validate_strict_utf8_json_value(value: Any) -> Any:
-    """Valida UTF-8 estrito (rejeita surrogates isolados como `\\ud800`) em chaves e strings decodificadas."""
+def _reject_lone_surrogates(value: Any) -> Any:
+    """Valida UTF-8 estrito em todas as chaves e strings decodificadas, rejeitando surrogates isolados."""
     if isinstance(value, str):
         try:
             value.encode("utf-8", errors="strict")
@@ -851,12 +851,14 @@ def _validate_strict_utf8_json_value(value: Any) -> Any:
             raise ValueError(f"invalid_utf8_surrogate:{exc}") from exc
         return value
     if isinstance(value, list):
-        return [_validate_strict_utf8_json_value(item) for item in value]
+        for item in value:
+            _reject_lone_surrogates(item)
+        return value
     if isinstance(value, dict):
-        return {
-            _validate_strict_utf8_json_value(key): _validate_strict_utf8_json_value(item)
-            for key, item in value.items()
-        }
+        for key, item in value.items():
+            _reject_lone_surrogates(key)
+            _reject_lone_surrogates(item)
+        return value
     return value
 
 
@@ -876,17 +878,13 @@ def _json_loads_no_duplicate_keys(
     text: str, *, error_cls: type[ArtifactValidationError], artifact_format: ArtifactFormat
 ) -> Any:
     try:
-        try:
-            text.encode("utf-8", errors="strict")
-        except UnicodeEncodeError as exc:
-            raise ValueError(f"invalid_utf8_surrogate:{exc}") from exc
         parsed = json.loads(
             text,
             parse_constant=_reject_non_finite_json_constant,
             parse_float=_parse_strict_finite_float,
             object_pairs_hook=_reject_duplicate_json_keys,
         )
-        return _validate_strict_utf8_json_value(parsed)
+        return _reject_lone_surrogates(parsed)
     except ArtifactValidationError:
         raise
     except json.JSONDecodeError as exc:
@@ -901,6 +899,12 @@ def _json_loads_no_duplicate_keys(
             raise error_cls(
                 f"FAIL_CLOSED: constante JSON não finita rejeitada ({msg}).",
                 reason="non_finite_json_constant",
+                artifact_format=artifact_format,
+            ) from exc
+        if msg.startswith("invalid_utf8_surrogate:"):
+            raise error_cls(
+                f"FAIL_CLOSED: surrogate UTF-8 isolado rejeitado ({msg}).",
+                reason="invalid_utf8_surrogate",
                 artifact_format=artifact_format,
             ) from exc
         if msg.startswith("duplicate_json_key:"):

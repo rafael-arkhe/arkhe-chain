@@ -230,34 +230,36 @@ def _reject_non_finite_json_constant(constant: str) -> Any:
     )
 
 
-def _parse_strict_finite_float(raw_number: str) -> float:
-    """Converte literal float JSON rejeitando overflow IEEE-754 (ex.: `1e309`, `-1e309`)."""
-    value = float(raw_number)
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal float JSON garantindo finitude IEEE-754 (rejeita overflow como `1e309`/`-1e309`)."""
+    value = float(token)
     if not math.isfinite(value):
         raise ValueError(
-            "FAIL_CLOSED: literal numérico JSON não finito (overflow IEEE-754) proibido em payload do gateway: "
-            f"{raw_number!r}"
+            "FAIL_CLOSED: valor numérico JSON não finito (overflow IEEE-754) proibido "
+            f"em payload do gateway: {token!r}"
         )
     return value
 
 
-def _validate_strict_utf8_json_value(value: Any) -> Any:
-    """Valida UTF-8 estrito (rejeita surrogates isolados como `\\ud800`) em todas as chaves e strings decodificadas."""
+def _reject_lone_surrogates(value: Any) -> Any:
+    """Valida UTF-8 estrito em todas as chaves e strings decodificadas, rejeitando surrogates isolados."""
     if isinstance(value, str):
         try:
             value.encode("utf-8", errors="strict")
         except UnicodeEncodeError as exc:
             raise ValueError(
-                f"FAIL_CLOSED: surrogate UTF-8 isolado proibido em payload JSON do gateway: {exc}"
+                f"FAIL_CLOSED: string JSON inválida em UTF-8 estrito (surrogate isolado) no gateway: {exc}"
             ) from exc
         return value
     if isinstance(value, list):
-        return [_validate_strict_utf8_json_value(item) for item in value]
+        for item in value:
+            _reject_lone_surrogates(item)
+        return value
     if isinstance(value, dict):
-        return {
-            _validate_strict_utf8_json_value(key): _validate_strict_utf8_json_value(item)
-            for key, item in value.items()
-        }
+        for key, item in value.items():
+            _reject_lone_surrogates(key)
+            _reject_lone_surrogates(item)
+        return value
     return value
 
 
@@ -282,7 +284,7 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
-    """Desserializa JSON estrito em modo fail-closed (F0.1): rejeita constantes não finitas, overflow IEEE-754, surrogates e chaves duplicadas/NFC."""
+    """Desserializa JSON estrito em modo fail-closed (F0.1): rejeita não finitos, overflow IEEE-754, surrogates e chaves duplicadas/NFC."""
     if isinstance(raw, (bytes, bytearray)):
         try:
             text = raw.decode("utf-8", errors="strict")
@@ -292,19 +294,13 @@ def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
             ) from exc
     else:
         text = raw
-        try:
-            text.encode("utf-8", errors="strict")
-        except UnicodeEncodeError as exc:
-            raise ValueError(
-                f"FAIL_CLOSED: payload JSON contém surrogate UTF-8 inválido no gateway: {exc}"
-            ) from exc
     parsed = json.loads(
         text,
         object_pairs_hook=_reject_duplicate_json_keys,
         parse_constant=_reject_non_finite_json_constant,
         parse_float=_parse_strict_finite_float,
     )
-    return _validate_strict_utf8_json_value(parsed)
+    return _reject_lone_surrogates(parsed)
 
 
 def _compute_strong_etag(payload_bytes: bytes) -> str:
