@@ -449,31 +449,16 @@ pub fn evaluate_meta_learning_ood_gates(
         ));
     }
 
-    // META-G1 / META-G3: validar integridade da distribuição de treino e do embedding alvo.
-    request
-        .training_distribution
-        .verify_integrity()
-        .map_err(|e| MetaLearningGateError::InvalidCausalEmbedding(e.to_string()))?;
-    request
-        .target_embedding
-        .verify_integrity()
-        .map_err(|e| MetaLearningGateError::InvalidCausalEmbedding(e.to_string()))?;
-
-    let mut max_causal_similarity_bps = 0u16;
-    for train_emb in &request.training_distribution.causal_embeddings {
-        let sim = train_emb.causal_similarity_bps(&request.target_embedding);
-        if sim > max_causal_similarity_bps {
-            max_causal_similarity_bps = sim;
-        }
-    }
-
-    // META-G3: calcular distância distribucional declarada entre treino e alvo.
+    // META-G1 / META-G3: validar integridade da distribuição de treino e do embedding alvo
+    // e calcular a distância distribucional declarada em uma única passagem.
     let distribution_distance = DistributionDistance::compute(
         &request.training_distribution,
         &request.target_embedding,
         config.ood_distance_threshold_bps,
     )
     .map_err(|e| MetaLearningGateError::InvalidCausalEmbedding(e.to_string()))?;
+    let max_causal_similarity_bps =
+        10_000u16.saturating_sub(distribution_distance.min_causal_distance_bps);
 
     // META-G2: validar julgamentos causais de especialistas registrados como EvidenceItem.
     let mut verified_expert_evidence_refs = Vec::with_capacity(request.expert_judgments.len());
