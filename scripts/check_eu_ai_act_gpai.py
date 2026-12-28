@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from collections.abc import Mapping
@@ -119,6 +120,7 @@ REQUIRED_ART_53_1_A_B_FIELDS: tuple[str, ...] = (
     "compute_budget_flops",
     "usage_limits",
     "empirical_evaluation",
+    "provider_deployer_boundary",
     "artifacts",
     "scripts",
     "tests",
@@ -145,10 +147,29 @@ REQUIRED_ART_55_FIELDS: tuple[str, ...] = (
     "ring_0_6",
     "mitre_atlas_redteam",
     "incident_response",
+    "serious_incident_notification",
     "artifacts",
     "scripts",
     "tests",
 )
+
+REQUIRED_PROVIDER_DEPLOYER_BOUNDARY_FIELDS: tuple[str, ...] = (
+    "provider_responsibilities",
+    "deployer_responsibilities",
+    "downstream_handoff_boundary",
+    "reference_docs",
+)
+
+REQUIRED_SERIOUS_INCIDENT_NOTIFICATION_FIELDS: tuple[str, ...] = (
+    "authority_targets",
+    "notification_sla_hours",
+    "runbook_path",
+    "runbook_section",
+    "drill_test_paths",
+    "evidence_preservation_requirements",
+)
+
+MAX_SERIOUS_INCIDENT_NOTIFICATION_SLA_HOURS: float = 72.0
 
 REQUIRED_GOVERNANCE_INTEGRATION_FIELDS: tuple[str, ...] = (
     "compliance_model_card",
@@ -202,6 +223,73 @@ ERR_MISSING_VERSIONED_DATA_CARD = "EU_AI_ACT_MISSING_VERSIONED_DATA_CARD"
 ERR_INVALID_VERSIONED_DATA_CARD = "EU_AI_ACT_INVALID_VERSIONED_DATA_CARD"
 ERR_MISSING_DATA_CARD = "EU_AI_ACT_MISSING_DATA_CARD"
 ERR_PROVENANCE_DATA_CARD_MISMATCH = "EU_AI_ACT_PROVENANCE_DATA_CARD_MISMATCH"
+ERR_MISSING_PROVIDER_DEPLOYER_BOUNDARY = "EU_AI_ACT_MISSING_PROVIDER_DEPLOYER_BOUNDARY"
+ERR_INVALID_PROVIDER_DEPLOYER_BOUNDARY = "EU_AI_ACT_INVALID_PROVIDER_DEPLOYER_BOUNDARY"
+ERR_MISSING_SERIOUS_INCIDENT_NOTIFICATION = "EU_AI_ACT_MISSING_SERIOUS_INCIDENT_NOTIFICATION"
+ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION = "EU_AI_ACT_INVALID_SERIOUS_INCIDENT_NOTIFICATION"
+ERR_RUNBOOK_SECTION_MISSING = "EU_AI_ACT_RUNBOOK_SECTION_MISSING"
+
+PROVIDER_DEPLOYER_BOUNDARY_SCHEMA: dict[str, Any] = {
+    "title": "ProviderDeployerBoundary",
+    "description": (
+        "Fronteira verificável de responsabilidades entre provider GPAI e deployer "
+        "(EU AI Act Art. 53(1)(b) / G-03), ancorada em documentação do repositório."
+    ),
+    "type": "object",
+    "required": list(REQUIRED_PROVIDER_DEPLOYER_BOUNDARY_FIELDS),
+    "properties": {
+        "provider_responsibilities": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1},
+        },
+        "deployer_responsibilities": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1},
+        },
+        "downstream_handoff_boundary": {"type": "string", "minLength": 1},
+        "reference_docs": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1},
+        },
+    },
+}
+
+SERIOUS_INCIDENT_NOTIFICATION_SCHEMA: dict[str, Any] = {
+    "title": "SeriousIncidentNotification",
+    "description": (
+        "Procedimento testado e fail-closed de notificação de incidentes graves "
+        "(EU AI Act Art. 55(1)(c) / G-06), ancorado em runbook canônico e ensaios executáveis."
+    ),
+    "type": "object",
+    "required": list(REQUIRED_SERIOUS_INCIDENT_NOTIFICATION_FIELDS),
+    "properties": {
+        "authority_targets": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1},
+        },
+        "notification_sla_hours": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": MAX_SERIOUS_INCIDENT_NOTIFICATION_SLA_HOURS,
+        },
+        "runbook_path": {"type": "string", "minLength": 1},
+        "runbook_section": {"type": "string", "minLength": 1},
+        "drill_test_paths": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1},
+        },
+        "evidence_preservation_requirements": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1},
+        },
+    },
+}
 
 TRAINING_DATA_PROVENANCE_RECORD_SCHEMA: dict[str, Any] = {
     "title": "TrainingDataProvenanceRecord",
@@ -301,6 +389,9 @@ EU_AI_ACT_GPAI_SCHEMA: dict[str, Any] = {
         "art_53_1_a_b_technical_dossier": {
             "type": "object",
             "required": list(REQUIRED_ART_53_1_A_B_FIELDS),
+            "properties": {
+                "provider_deployer_boundary": PROVIDER_DEPLOYER_BOUNDARY_SCHEMA,
+            },
         },
         "art_53_1_c_d_training_data_and_copyright": {
             "type": "object",
@@ -325,6 +416,9 @@ EU_AI_ACT_GPAI_SCHEMA: dict[str, Any] = {
         "art_55_systemic_risk_mitigation": {
             "type": "object",
             "required": list(REQUIRED_ART_55_FIELDS),
+            "properties": {
+                "serious_incident_notification": SERIOUS_INCIDENT_NOTIFICATION_SCHEMA,
+            },
         },
         "governance_integration": {
             "type": "object",
@@ -425,7 +519,217 @@ def _is_non_empty_str(value: Any) -> bool:
 
 
 def _is_positive_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
+def _is_non_empty_str_list(value: Any) -> bool:
+    return (
+        isinstance(value, list) and bool(value) and all(_is_non_empty_str(item) for item in value)
+    )
+
+
+def _validate_provider_deployer_boundary(
+    art53_ab: Mapping[str, Any],
+    *,
+    repo_root: Path,
+    violations: list[ComplianceViolation],
+    checked_paths: set[str],
+) -> None:
+    """Valida fail-closed a fronteira provider/deployer (EU AI Act Art. 53(1)(b) / G-03)."""
+    base_field = "art_53_1_a_b_technical_dossier.provider_deployer_boundary"
+    raw_boundary = art53_ab.get("provider_deployer_boundary")
+    if "provider_deployer_boundary" not in art53_ab or raw_boundary is None:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_MISSING_PROVIDER_DEPLOYER_BOUNDARY,
+                field=base_field,
+                message=(
+                    "Campo obrigatório 'provider_deployer_boundary' (G-03 / Art. 53(1)(b)) "
+                    "ausente em art_53_1_a_b_technical_dossier."
+                ),
+            )
+        )
+        return
+
+    if not isinstance(raw_boundary, Mapping):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_PROVIDER_DEPLOYER_BOUNDARY,
+                field=base_field,
+                message="provider_deployer_boundary deve ser um objeto JSON não vazio.",
+            )
+        )
+        return
+
+    for list_key in ("provider_responsibilities", "deployer_responsibilities"):
+        if not _is_non_empty_str_list(raw_boundary.get(list_key)):
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_PROVIDER_DEPLOYER_BOUNDARY,
+                    field=f"{base_field}.{list_key}",
+                    message=(
+                        f"Campo '{base_field}.{list_key}' deve ser uma lista não vazia de "
+                        "responsabilidades verificáveis."
+                    ),
+                )
+            )
+
+    if not _is_non_empty_str(raw_boundary.get("downstream_handoff_boundary")):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_PROVIDER_DEPLOYER_BOUNDARY,
+                field=f"{base_field}.downstream_handoff_boundary",
+                message=(
+                    f"Campo '{base_field}.downstream_handoff_boundary' deve ser uma string "
+                    "não vazia descrevendo a fronteira de transferência ao deployer."
+                ),
+            )
+        )
+
+    _validate_path_list(
+        raw_boundary,
+        section_name=base_field,
+        key="reference_docs",
+        repo_root=repo_root,
+        violations=violations,
+        checked_paths=checked_paths,
+    )
+
+
+def _validate_serious_incident_notification(
+    art55: Mapping[str, Any],
+    *,
+    repo_root: Path,
+    violations: list[ComplianceViolation],
+    checked_paths: set[str],
+) -> None:
+    """Valida fail-closed o procedimento de notificação de incidentes graves (Art. 55(1)(c) / G-06)."""
+    base_field = "art_55_systemic_risk_mitigation.serious_incident_notification"
+    raw_notif = art55.get("serious_incident_notification")
+    if "serious_incident_notification" not in art55 or raw_notif is None:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_MISSING_SERIOUS_INCIDENT_NOTIFICATION,
+                field=base_field,
+                message=(
+                    "Campo obrigatório 'serious_incident_notification' (G-06 / Art. 55(1)(c)) "
+                    "ausente em art_55_systemic_risk_mitigation."
+                ),
+            )
+        )
+        return
+
+    if not isinstance(raw_notif, Mapping):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION,
+                field=base_field,
+                message="serious_incident_notification deve ser um objeto JSON não vazio.",
+            )
+        )
+        return
+
+    for list_key in ("authority_targets", "evidence_preservation_requirements"):
+        if not _is_non_empty_str_list(raw_notif.get(list_key)):
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION,
+                    field=f"{base_field}.{list_key}",
+                    message=(
+                        f"Campo '{base_field}.{list_key}' deve ser uma lista não vazia de strings."
+                    ),
+                )
+            )
+
+    sla_hours = raw_notif.get("notification_sla_hours")
+    if (
+        not _is_positive_number(sla_hours)
+        or float(sla_hours) > MAX_SERIOUS_INCIDENT_NOTIFICATION_SLA_HOURS
+    ):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION,
+                field=f"{base_field}.notification_sla_hours",
+                message=(
+                    f"notification_sla_hours deve ser número estritamente positivo <= "
+                    f"{int(MAX_SERIOUS_INCIDENT_NOTIFICATION_SLA_HOURS)} horas: obtido {sla_hours!r}."
+                ),
+            )
+        )
+
+    before_runbook = len(violations)
+    runbook_rel = raw_notif.get("runbook_path")
+    _validate_repo_relative_path(
+        runbook_rel,
+        field=f"{base_field}.runbook_path",
+        repo_root=repo_root,
+        violations=violations,
+        checked_paths=checked_paths,
+    )
+    runbook_path_valid = len(violations) == before_runbook and isinstance(runbook_rel, str)
+
+    runbook_section = raw_notif.get("runbook_section")
+    if not _is_non_empty_str(runbook_section):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION,
+                field=f"{base_field}.runbook_section",
+                message=(
+                    f"Campo '{base_field}.runbook_section' deve indicar o título da seção "
+                    "canônica no runbook de incidentes."
+                ),
+            )
+        )
+    elif runbook_path_valid:
+        assert isinstance(runbook_rel, str)
+        runbook_file = (repo_root.resolve() / runbook_rel.strip()).resolve()
+        runbook_text = runbook_file.read_text(encoding="utf-8")
+        heading_pattern = re.compile(rf"(?m)^#{{1,6}}\s+{re.escape(runbook_section.strip())}\s*$")
+        if not heading_pattern.search(runbook_text):
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_RUNBOOK_SECTION_MISSING,
+                    field=f"{base_field}.runbook_section",
+                    path=runbook_rel.strip(),
+                    message=(
+                        f"Seção canônica '{runbook_section.strip()}' não encontrada como "
+                        f"título Markdown em '{runbook_rel.strip()}'."
+                    ),
+                )
+            )
+
+    if runbook_path_valid:
+        assert isinstance(runbook_rel, str)
+        inc_resp = art55.get("incident_response")
+        runbooks_list = (
+            inc_resp.get("runbooks_and_controls") if isinstance(inc_resp, Mapping) else None
+        )
+        if isinstance(runbooks_list, list) and runbook_rel.strip() not in runbooks_list:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION,
+                    field=f"{base_field}.runbook_path",
+                    path=runbook_rel.strip(),
+                    message=(
+                        f"runbook_path '{runbook_rel.strip()}' deve constar em "
+                        "art_55_systemic_risk_mitigation.incident_response.runbooks_and_controls."
+                    ),
+                )
+            )
+
+    _validate_path_list(
+        raw_notif,
+        section_name=base_field,
+        key="drill_test_paths",
+        repo_root=repo_root,
+        violations=violations,
+        checked_paths=checked_paths,
+    )
 
 
 def _is_non_zero_sha256_hex(value: Any) -> bool:
@@ -1402,6 +1706,12 @@ def _validate_package_internal(
                 violations=violations,
                 checked_paths=checked_paths,
             )
+        _validate_provider_deployer_boundary(
+            art53_ab,
+            repo_root=repo_root,
+            violations=violations,
+            checked_paths=checked_paths,
+        )
         for ref_key in ("artifacts", "scripts", "tests"):
             if ref_key in art53_ab:
                 _validate_path_list(
@@ -1517,6 +1827,12 @@ def _validate_package_internal(
                     violations=violations,
                     checked_paths=checked_paths,
                 )
+        _validate_serious_incident_notification(
+            art55,
+            repo_root=repo_root,
+            violations=violations,
+            checked_paths=checked_paths,
+        )
         for ref_key in ("artifacts", "scripts", "tests"):
             if ref_key in art55:
                 _validate_path_list(

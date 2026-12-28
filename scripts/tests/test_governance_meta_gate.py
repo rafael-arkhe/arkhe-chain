@@ -752,6 +752,82 @@ class EuAiActGpaiComplianceTests(unittest.TestCase):
                 msg=f"Esperava rejeição fail-closed para surrogate decodificado: {v_surrogate}",
             )
 
+    def test_fails_closed_when_provider_deployer_boundary_or_serious_incident_notification_missing(
+        self,
+    ) -> None:
+        """Teste consumidor fail-closed (G-03 / G-06): exige provider_deployer_boundary e serious_incident_notification."""
+        self.assertIn("provider_deployer_boundary", ceag.REQUIRED_ART_53_1_A_B_FIELDS)
+        self.assertIn("serious_incident_notification", ceag.REQUIRED_ART_55_FIELDS)
+        self.assertIn("reference_docs", ceag.REQUIRED_PROVIDER_DEPLOYER_BOUNDARY_FIELDS)
+        self.assertIn("runbook_path", ceag.REQUIRED_SERIOUS_INCIDENT_NOTIFICATION_FIELDS)
+        self.assertIn("runbook_section", ceag.REQUIRED_SERIOUS_INCIDENT_NOTIFICATION_FIELDS)
+        self.assertIn("drill_test_paths", ceag.REQUIRED_SERIOUS_INCIDENT_NOTIFICATION_FIELDS)
+
+        art53_ab_schema = ceag.EU_AI_ACT_GPAI_SCHEMA["properties"]["art_53_1_a_b_technical_dossier"]
+        art55_schema = ceag.EU_AI_ACT_GPAI_SCHEMA["properties"]["art_55_systemic_risk_mitigation"]
+        self.assertIn("provider_deployer_boundary", art53_ab_schema["required"])
+        self.assertIn("serious_incident_notification", art55_schema["required"])
+
+        package_path = ROOT / ceag.DEFAULT_PACKAGE_REL
+        base_payload = json.loads(package_path.read_text(encoding="utf-8"))
+
+        # Pacote real deve passar completo antes das mutações negativas
+        baseline_violations = ceag.validate_package_structure(base_payload, repo_root=ROOT)
+        self.assertEqual(baseline_violations, [], msg=baseline_violations)
+
+        # 1. Remoção de provider_deployer_boundary (G-03 / Art. 53(1)(b)) -> falha fechado
+        no_boundary = json.loads(json.dumps(base_payload))
+        no_boundary["art_53_1_a_b_technical_dossier"].pop("provider_deployer_boundary", None)
+        v_no_boundary = ceag.validate_package_structure(no_boundary, repo_root=ROOT)
+        self.assertTrue(
+            any(v.code == ceag.ERR_MISSING_PROVIDER_DEPLOYER_BOUNDARY for v in v_no_boundary),
+            msg=v_no_boundary,
+        )
+
+        # 2. Listas vazias ou reference_docs inexistente em provider_deployer_boundary -> falha fechado
+        bad_boundary = json.loads(json.dumps(base_payload))
+        bad_boundary["art_53_1_a_b_technical_dossier"]["provider_deployer_boundary"][
+            "deployer_responsibilities"
+        ] = []
+        bad_boundary["art_53_1_a_b_technical_dossier"]["provider_deployer_boundary"][
+            "reference_docs"
+        ] = ["docs/NAO_EXISTE_G03.md"]
+        v_bad_boundary = ceag.validate_package_structure(bad_boundary, repo_root=ROOT)
+        self.assertTrue(
+            any(v.code == ceag.ERR_INVALID_PROVIDER_DEPLOYER_BOUNDARY for v in v_bad_boundary),
+            msg=v_bad_boundary,
+        )
+        self.assertTrue(
+            any(v.code == ceag.ERR_REFERENCED_PATH_MISSING for v in v_bad_boundary),
+            msg=v_bad_boundary,
+        )
+
+        # 3. Remoção de serious_incident_notification (G-06 / Art. 55(1)(c)) -> falha fechado
+        no_notif = json.loads(json.dumps(base_payload))
+        no_notif["art_55_systemic_risk_mitigation"].pop("serious_incident_notification", None)
+        v_no_notif = ceag.validate_package_structure(no_notif, repo_root=ROOT)
+        self.assertTrue(
+            any(v.code == ceag.ERR_MISSING_SERIOUS_INCIDENT_NOTIFICATION for v in v_no_notif),
+            msg=v_no_notif,
+        )
+
+        # 4. Seção inexistente no runbook, SLA acima do teto e drill_test_paths vazio -> falha fechado
+        bad_notif = json.loads(json.dumps(base_payload))
+        bad_notif["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
+            "notification_sla_hours"
+        ] = 999
+        bad_notif["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
+            "runbook_section"
+        ] = "Seção Inexistente No Runbook"
+        bad_notif["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
+            "drill_test_paths"
+        ] = []
+        v_bad_notif = ceag.validate_package_structure(bad_notif, repo_root=ROOT)
+        codes_bad_notif = {v.code for v in v_bad_notif}
+        self.assertIn(ceag.ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION, codes_bad_notif)
+        self.assertIn(ceag.ERR_RUNBOOK_SECTION_MISSING, codes_bad_notif)
+        self.assertIn(ceag.ERR_EMPTY_REFERENCE_LIST, codes_bad_notif)
+
 
 class NistAiRmfMatrixTests(unittest.TestCase):
     """Testes de contrato e consumidor fail-closed para NIST AI RMF 1.0 e AI 600-1."""
@@ -831,6 +907,86 @@ class NistAiRmfMatrixTests(unittest.TestCase):
             any(v.code == nist_rmf.ERR_PATH_TRAVERSAL for v in violations_traversal),
             msg=violations_traversal,
         )
+
+
+class GovernanceCrossFrameworkParityTests(unittest.TestCase):
+    """Testes de consistência cruzada entre NIST AI RMF 1.0 e EU AI Act GPAI (G-03 / G-06)."""
+
+    def test_nist_and_eu_ai_act_share_provider_deployer_and_incident_refs(self) -> None:
+        eu_pkg = json.loads((ROOT / ceag.DEFAULT_PACKAGE_REL).read_text(encoding="utf-8"))
+        nist_matrix = json.loads((ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8"))
+
+        govern_by_id = {
+            entry["category_id"]: entry for entry in nist_matrix["nist_ai_rmf_1_0"]["Govern"]
+        }
+        manage_by_id = {
+            entry["category_id"]: entry for entry in nist_matrix["nist_ai_rmf_1_0"]["Manage"]
+        }
+        govern_1 = govern_by_id["GOVERN 1"]
+        manage_4 = manage_by_id["MANAGE 4"]
+        genai_ir = nist_matrix["nist_ai_600_1_genai_profile"]["incident_response"]
+
+        # G-03: fronteira provider/deployer (EU AI Act Art. 53(1)(b) <-> NIST GOVERN 1)
+        boundary = eu_pkg["art_53_1_a_b_technical_dossier"].get("provider_deployer_boundary")
+        self.assertIsInstance(
+            boundary,
+            dict,
+            msg="provider_deployer_boundary ausente em eu-ai-act-gpai-package.json.",
+        )
+        assert isinstance(boundary, dict)
+        boundary_docs = set(boundary.get("reference_docs", []))
+        self.assertIn("docs/AI-SECURITY-CONTROLS.md", boundary_docs)
+        govern_1_artifacts = set(govern_1["local_artifacts"])
+        self.assertTrue(
+            boundary_docs.issubset(govern_1_artifacts),
+            msg=(
+                f"GOVERN 1 deve espelhar todas as reference_docs de provider_deployer_boundary: "
+                f"faltando {sorted(boundary_docs - govern_1_artifacts)}"
+            ),
+        )
+        self.assertIn(ceag.DEFAULT_PACKAGE_REL, govern_1_artifacts)
+        self.assertIn("scripts/check_eu_ai_act_gpai.py", govern_1_artifacts)
+        self.assertIn("provider/deployer", govern_1["description"].lower())
+
+        # G-06: notificação de incidentes graves (EU AI Act Art. 55(1)(c) <-> NIST MANAGE 4)
+        notif = eu_pkg["art_55_systemic_risk_mitigation"].get("serious_incident_notification")
+        self.assertIsInstance(
+            notif,
+            dict,
+            msg="serious_incident_notification ausente em eu-ai-act-gpai-package.json.",
+        )
+        assert isinstance(notif, dict)
+        runbook_path = notif.get("runbook_path")
+        self.assertEqual(runbook_path, "ops/runbooks/ir-playbooks.md")
+        self.assertIn(
+            runbook_path,
+            eu_pkg["art_55_systemic_risk_mitigation"]["incident_response"]["runbooks_and_controls"],
+        )
+
+        manage_4_artifacts = set(manage_4["local_artifacts"])
+        manage_4_all_refs = manage_4_artifacts | set(manage_4["verification_tests"])
+        self.assertIn(runbook_path, manage_4_artifacts)
+        self.assertIn(runbook_path, set(genai_ir["local_artifacts"]))
+        self.assertIn(ceag.DEFAULT_PACKAGE_REL, manage_4_artifacts)
+        self.assertIn("scripts/check_eu_ai_act_gpai.py", manage_4_artifacts)
+        self.assertIn("incidentes graves", manage_4["description"].lower())
+
+        drill_paths = set(notif.get("drill_test_paths", []))
+        self.assertTrue(drill_paths, msg="drill_test_paths não pode ser vazio.")
+        self.assertTrue(
+            drill_paths.issubset(manage_4_all_refs),
+            msg=(
+                f"MANAGE 4 deve espelhar todos os drill_test_paths de serious_incident_notification: "
+                f"faltando {sorted(drill_paths - manage_4_all_refs)}"
+            ),
+        )
+
+        # Fonte única ancorada em ops/runbooks/ir-playbooks.md com procedimento e ensaio
+        ir_text = (ROOT / runbook_path).read_text(encoding="utf-8")
+        self.assertIn(notif["runbook_section"], ir_text)
+        self.assertIn("Art. 55(1)(c)", ir_text)
+        self.assertIn("test_ir_tabletop_chaos.py", ir_text)
+        self.assertIn("security_recovery_drill.py", ir_text)
 
 
 if __name__ == "__main__":
