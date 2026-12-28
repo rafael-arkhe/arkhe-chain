@@ -653,11 +653,13 @@ def _is_valid_json_bytes(data: bytes) -> bool:
     if not stripped or stripped[0] not in (ord("{"), ord("[")):
         return False
     try:
-        json.loads(
+        parsed = json.loads(
             stripped.decode("utf-8"),
             parse_constant=_reject_non_finite_json_constant,
+            parse_float=_parse_strict_finite_float,
             object_pairs_hook=_reject_duplicate_json_keys,
         )
+        _validate_strict_utf8_json_value(parsed)
         return True
     except (UnicodeDecodeError, ValueError):
         return False
@@ -874,11 +876,17 @@ def _json_loads_no_duplicate_keys(
     text: str, *, error_cls: type[ArtifactValidationError], artifact_format: ArtifactFormat
 ) -> Any:
     try:
-        return json.loads(
+        try:
+            text.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"invalid_utf8_surrogate:{exc}") from exc
+        parsed = json.loads(
             text,
             parse_constant=_reject_non_finite_json_constant,
+            parse_float=_parse_strict_finite_float,
             object_pairs_hook=_reject_duplicate_json_keys,
         )
+        return _validate_strict_utf8_json_value(parsed)
     except ArtifactValidationError:
         raise
     except json.JSONDecodeError as exc:

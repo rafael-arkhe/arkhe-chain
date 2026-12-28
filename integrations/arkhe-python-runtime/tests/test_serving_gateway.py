@@ -5357,9 +5357,7 @@ def test_serving_gateway_ast_forbids_permissive_json_calls() -> None:
                     violations.append(
                         f"{rel_path}:{node.lineno}: json.loads sem parse_constant fail-closed"
                     )
-                parse_float_kw = next(
-                    (kw for kw in node.keywords if kw.arg == "parse_float"), None
-                )
+                parse_float_kw = next((kw for kw in node.keywords if kw.arg == "parse_float"), None)
                 if parse_float_kw is None or (
                     isinstance(parse_float_kw.value, ast.Constant)
                     and parse_float_kw.value.value is None
