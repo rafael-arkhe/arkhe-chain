@@ -402,7 +402,7 @@ def test_pipeline_schema_pii_redaction_and_chained_lineage(tmp_path, monkeypatch
     with pytest.raises(contracts.SchemaValidationError, match="duplicada"):
         attest.run(str(bad_out))
 
-    # 5c. NaN, Infinity e overflow float (1e309/-1e309) em salience devem falhar fail-closed
+    # 5c. NaN, Infinity e overflow IEEE-754 (1e309/-1e309) em salience devem falhar fail-closed
     for non_finite in ("NaN", "Infinity", "-Infinity", "1e309", "-1e309"):
         (bad_mem / "atoms.jsonl").write_text(
             f'{{"atom_id":"nf-01","kind":"analysis","claim":"salience nao finita","verdict":"Allow","reject_reason":null,"support":[1],"salience":{non_finite}}}\n',
@@ -411,7 +411,15 @@ def test_pipeline_schema_pii_redaction_and_chained_lineage(tmp_path, monkeypatch
         with pytest.raises(contracts.SchemaValidationError, match="não finita"):
             attest.run(str(bad_out))
 
-    # 5d. Strings NFD em atoms.jsonl devem ser normalizadas em NFC na fronteira loads_strict_json
+    # 5d. Surrogate isolado escapado em atoms.jsonl deve falhar fail-closed na fronteira de entrada
+    (bad_mem / "atoms.jsonl").write_text(
+        '{"atom_id":"sur-01","kind":"analysis","claim":"texto-\\ud800-invalido","verdict":"Allow","reject_reason":null,"support":[1]}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(contracts.SchemaValidationError, match="UTF-8"):
+        attest.run(str(bad_out))
+
+    # 5e. Strings NFD em atoms.jsonl devem ser normalizadas em NFC na fronteira loads_strict_json
     nfd_out = tmp_path / "nfd_out"
     nfd_mem = nfd_out / "memory"
     nfd_mem.mkdir(parents=True)
@@ -545,8 +553,16 @@ def test_corvo_contracts_reject_unknown_keys_and_emit_nfc_jcs_digest(tmp_path):
     ):
         with pytest.raises(contracts.SchemaValidationError, match="não finita"):
             contracts.loads_strict_json(bad_json)
-    with pytest.raises(contracts.SchemaValidationError, match="UTF-8"):
-        contracts.loads_strict_json('{"claim": "\\ud800"}')
+    for bad_surrogate_json in ('{"claim": "\ud800"}', '{"claim": "\\ud800"}'):
+        with pytest.raises(contracts.SchemaValidationError, match="UTF-8"):
+            contracts.loads_strict_json(bad_surrogate_json)
+    decoded_nfc = contracts.loads_strict_json(
+        '{"cafe\u0301": "normalizac\u0327a\u0303o", "itens": ["cafe\u0301", {"texto": "versa\u0303o"}]}'
+    )
+    assert decoded_nfc == {
+        "caf\u00e9": "normaliza\u00e7\u00e3o",
+        "itens": ["caf\u00e9", {"texto": "vers\u00e3o"}],
+    }
     normalized_loaded = contracts.loads_strict_json(
         '{"claim": "cafe\\u0301", "nested": ["normalizac\\u0327a\\u0303o", {"k": "a\\u0303"}], "salience": 0.75}'
     )

@@ -99,7 +99,7 @@ O repositório consolida um workspace Cargo unificado na raiz (`127` crates memb
 | [`plugins/paybox/`](plugins/paybox/) | Pacote isolado com contrato, toolchain e lockfile próprios preservados (fora do workspace `pnpm` da raiz). |
 | [`specs/`](specs/), [`docs/`](docs/), [`design/`](design/), [`config/`](config/), [`scripts/`](scripts/) | Especificações normativas, documentação, referências visuais, registros canônicos (`architecture-registry.toml`, `config/architecture.json`) e scripts de verificação/operação. |
 
-Referências estruturais: [Arquitetura e limites](docs/ARCHITECTURE.md) · [Estado verificado](docs/STATUS.md) · [Registro de componentes](config/architecture.json) · [Registro canônico cross-repo](architecture-registry.toml) · [Mapa da reorganização](docs/architecture/moves.json).
+Referências estruturais: [Mapa da documentação](docs/INDEX.md) · [Arquitetura e limites](docs/ARCHITECTURE.md) · [Estado verificado](docs/STATUS.md) · [Registro de componentes](config/architecture.json) · [Registro canônico cross-repo](architecture-registry.toml) · [Mapa da reorganização](docs/architecture/moves.json).
 
 ---
 

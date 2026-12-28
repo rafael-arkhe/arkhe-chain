@@ -391,7 +391,9 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
                 self.end_headers()
                 self.wfile.write(b'{"status":{"code":0,"msg":"Spoofed"}}')
             elif self.mode == "ok":
-                body = b'{"status":{"code":0,"msg":"Success"}}'
+                body = (
+                    b'{"status":{"code":0,"msg":"Success","version":"1.0"},"metadata":{"music":[]}}'
+                )
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -427,10 +429,10 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
         oversize_resp = json.loads(recognizer.recognize_by_filebuffer(b"RIFF\x00\x00\x00\x00WAVE"))
         assert oversize_resp["status"]["code"] != 0
 
-        # 3b. Proxy de ambiente (HTTP_PROXY/HTTPS_PROXY) nunca intercepta token Bearer
+        # 3b. Ignora HTTP_PROXY/HTTPS_PROXY em recognizer.py (não vaza Authorization: Bearer)
         proxy_hits: list[tuple[str, str, str | None]] = []
 
-        class _ProxySpyHandler(BaseHTTPRequestHandler):
+        class _ProxyTrapHandler(BaseHTTPRequestHandler):
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
                 if length:
@@ -452,10 +454,15 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
                 self.end_headers()
                 self.wfile.write(body)
 
+            def do_CONNECT(self):
+                proxy_hits.append(("CONNECT", self.path, self.headers.get("Authorization")))
+                self.send_response(403)
+                self.end_headers()
+
             def log_message(self, format, *args):
                 return
 
-        proxy_server = ThreadingHTTPServer(("127.0.0.1", 0), _ProxySpyHandler)
+        proxy_server = ThreadingHTTPServer(("127.0.0.1", 0), _ProxyTrapHandler)
         proxy_port = proxy_server.server_address[1]
         proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)
         proxy_thread.start()
@@ -468,12 +475,20 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
             monkeypatch.delenv("NO_PROXY", raising=False)
             monkeypatch.delenv("no_proxy", raising=False)
 
+            opener = rec_mod._build_egress_opener()
+            proxy_handlers = [
+                handler
+                for handler in opener.handlers
+                if isinstance(handler, rec_mod.urllib.request.ProxyHandler)
+            ]
+            assert all(handler.proxies == {} for handler in proxy_handlers)
+
             _RedirectAndOversizeHandler.mode = "ok"
-            direct_resp = json.loads(
+            no_proxy_resp = json.loads(
                 recognizer.recognize_by_filebuffer(b"RIFF\x00\x00\x00\x00WAVE")
             )
-            assert direct_resp["status"]["code"] == 0
-            assert direct_resp["status"]["msg"] == "Success"
+            assert no_proxy_resp["status"]["code"] == 0
+            assert no_proxy_resp["status"]["msg"] == "Success"
             assert proxy_hits == [], f"Proxy de ambiente interceptou token Bearer: {proxy_hits}"
         finally:
             proxy_server.shutdown()
@@ -514,19 +529,14 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
             return False
 
     fake_response_holder = {"resp": _FakeResponse(302, [b'{"status":{"code":0}}'])}
+    created_sessions: list[object] = []
     fallback_proxy_leaks: list[dict] = []
 
     class _FakeSession:
         def __init__(self):
             self.trust_env = True
             self.closed = False
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            self.closed = True
-            return False
+            created_sessions.append(self)
 
         def post(self, url, **kwargs):
             if self.trust_env and (os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY")):
@@ -539,32 +549,43 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
             calls.append({"url": url, "kwargs": kwargs, "trust_env": self.trust_env})
             return fake_response_holder["resp"]
 
+        def close(self):
+            self.closed = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self.close()
+            return False
+
     class _FakeRequests:
         Session = _FakeSession
 
         @staticmethod
         def post(url, **kwargs):
-            with _FakeSession() as session:
-                return session.post(url, **kwargs)
+            raise AssertionError("Chamada bare requests.post com trust_env=True é proibida")
 
     monkeypatch.setattr(pipeline, "requests", _FakeRequests)
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
 
-    # 4a. Host SSRF no fallback não pode disparar requests.post
+    # 4a. Host SSRF no fallback não pode disparar sessão HTTP
     monkeypatch.setitem(pipeline.CONFIG, "acrcloud_host", "http://169.254.169.254")
     ssrf_fb = pipeline.acrcloud_identify(sample_wav, cache=None)
     assert ssrf_fb.status == "error"
     assert calls == []
 
-    # 4b. Redirect 302 no fallback exige allow_redirects=False, trust_env=False e falha fechado
+    # 4b. Redirect 302 no fallback exige Session(trust_env=False), allow_redirects=False e falha fechado
     monkeypatch.setitem(pipeline.CONFIG, "acrcloud_host", "api.acrcloud.com")
     redirect_fb = pipeline.acrcloud_identify(sample_wav, cache=None)
     assert redirect_fb.status == "error"
     assert len(calls) == 1
+    assert calls[0]["trust_env"] is False
     assert calls[0]["kwargs"].get("allow_redirects") is False
     assert calls[0]["kwargs"].get("stream") is True
-    assert calls[0]["trust_env"] is False
+    assert calls[0]["kwargs"].get("headers") == {"Authorization": "Bearer SECRET_TOKEN_TEST"}
+    assert created_sessions[-1].closed is True
     assert fallback_proxy_leaks == []
 
     # 4c. Resposta > 2 MiB no fallback falha fechado
@@ -635,26 +656,28 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
             self.trust_env = True
             self.closed = False
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            self.closed = True
-            return False
-
         def get(self, url, **kwargs):
             if self.trust_env and (os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY")):
                 deezer_proxy_leaks.append(url)
             deezer_calls.append({"url": url, "kwargs": kwargs, "trust_env": self.trust_env})
             return deezer_resp_holder["resp"]
 
+        def close(self):
+            self.closed = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self.close()
+            return False
+
     class _FakeDeezerRequests:
         Session = _FakeDeezerSession
 
         @staticmethod
         def get(url, **kwargs):
-            with _FakeDeezerSession() as session:
-                return session.get(url, **kwargs)
+            raise AssertionError("Chamada bare requests.get com trust_env=True é proibida")
 
     monkeypatch.setattr(pipeline, "requests", _FakeDeezerRequests)
     monkeypatch.setattr(pipeline.LIMITER, "min_interval", 0.0)
@@ -669,14 +692,14 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
     assert pipeline.lookup_deezer_isrc("BRABC7200001", cache=None) is None
     assert deezer_calls == []
 
-    # 5c. Redirect 302 exige allow_redirects=False, stream=True, trust_env=False e falha fechado
+    # 5c. Redirect 302 exige Session(trust_env=False), allow_redirects=False, stream=True e falha fechado
     monkeypatch.setitem(pipeline.CONFIG, "deezer_base", "https://api.deezer.com")
     deezer_resp_holder["resp"] = _FakeResponse(302, [b'{"id":1}'])
     assert pipeline.lookup_deezer_isrc("BRABC7200001", cache=None) is None
     assert len(deezer_calls) == 1
+    assert deezer_calls[0]["trust_env"] is False
     assert deezer_calls[0]["kwargs"].get("allow_redirects") is False
     assert deezer_calls[0]["kwargs"].get("stream") is True
-    assert deezer_calls[0]["trust_env"] is False
     assert deezer_proxy_leaks == []
     assert deezer_resp_holder["resp"].closed is True
 
@@ -985,24 +1008,28 @@ def test_lookup_deezer_isrc_blocks_ssrf_invalid_isrc_redirects_and_oversized_res
     class _FakeSession:
         def __init__(self):
             self.trust_env = True
+            self.closed = False
+
+        def get(self, url, **kwargs):
+            calls.append({"url": url, "kwargs": kwargs, "trust_env": self.trust_env})
+            return fake_holder["resp"]
+
+        def close(self):
+            self.closed = True
 
         def __enter__(self):
             return self
 
         def __exit__(self, exc_type, exc, tb):
+            self.close()
             return False
-
-        def get(self, url, **kwargs):
-            calls.append({"url": url, "kwargs": kwargs, "trust_env": self.trust_env})
-            return fake_holder["resp"]
 
     class _FakeRequests:
         Session = _FakeSession
 
         @staticmethod
         def get(url, **kwargs):
-            with _FakeSession() as session:
-                return session.get(url, **kwargs)
+            raise AssertionError("Chamada bare requests.get com trust_env=True é proibida")
 
     monkeypatch.setattr(pipeline, "requests", _FakeRequests)
 
@@ -1014,9 +1041,10 @@ def test_lookup_deezer_isrc_blocks_ssrf_invalid_isrc_redirects_and_oversized_res
     assert pipeline.lookup_deezer_isrc("../evil?a=1", cache=None) is None
     assert calls == []
 
-    # 4. Redirect 302 exige allow_redirects=False + stream=True e falha fechado
+    # 4. Redirect 302 exige Session(trust_env=False), allow_redirects=False + stream=True e falha fechado
     assert pipeline.lookup_deezer_isrc("USRC17607839", cache=None) is None
     assert len(calls) == 1
+    assert calls[0]["trust_env"] is False
     assert calls[0]["url"] == "https://api.deezer.com/track/isrc:USRC17607839"
     assert calls[0]["kwargs"].get("allow_redirects") is False
     assert calls[0]["kwargs"].get("stream") is True
@@ -1133,9 +1161,13 @@ def test_strict_f01_json_blocks_nan_and_duplicate_keys_in_progress_and_acrcloud(
 
     resp_holder = {"resp": _FakeResponse(b'{"status":{"code":0},"score":NaN}')}
 
-    class _FakeSession:
+    class _FakeF01Session:
         def __init__(self):
             self.trust_env = True
+
+        def post(self, _url, **_kwargs):
+            assert self.trust_env is False
+            return resp_holder["resp"]
 
         def __enter__(self):
             return self
@@ -1143,16 +1175,12 @@ def test_strict_f01_json_blocks_nan_and_duplicate_keys_in_progress_and_acrcloud(
         def __exit__(self, exc_type, exc, tb):
             return False
 
-        def post(self, _url, **_kwargs):
-            return resp_holder["resp"]
-
     class _FakeRequests:
-        Session = _FakeSession
+        Session = _FakeF01Session
 
         @staticmethod
         def post(_url, **_kwargs):
-            with _FakeSession() as session:
-                return session.post(_url, **_kwargs)
+            raise AssertionError("Chamada bare requests.post com trust_env=True é proibida")
 
     monkeypatch.setattr(pipeline, "requests", _FakeRequests)
     for bad_http_json in (

@@ -26,6 +26,14 @@ Guardrail "Se eu deletar isto, qual teste falha?":
 - Se a flag `--check-paths` ou a indexação `O(F)` / consulta `O(k)` via `set` de caminhos
   rastreados for removida ou deixar de detectar drift em artefatos alterados,
   `test_check_paths_detects_tracked_drift_in_ok_and_ignores_untracked` falha imediatamente.
+- Se qualquer controle fail-closed de `packaging/linux/build.py::verify_linux_packages` (JSON
+  estrito/schema/digest em `SHA256SUMS.json`, rejeição de symlinks/path traversal/arquivos
+  extras/segredos, igualdade estrita entre `SHA256SUMS` e `SHA256SUMS.json`, ou falha fechada
+  sem `dpkg-deb`) for removido ou enfraquecido, os testes
+  `test_verify_linux_packages_rejects_malformed_or_non_strict_checksums_json`,
+  `test_verify_linux_packages_rejects_symlinks_traversal_extra_and_secret_files`,
+  `test_verify_linux_packages_requires_strict_parity_between_sums_txt_and_json` e
+  `test_verify_linux_packages_fails_closed_when_dpkg_deb_unavailable` falham imediatamente.
 """
 
 from __future__ import annotations
@@ -41,6 +49,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = ROOT / "scripts"
@@ -617,6 +626,214 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             self.assertIn(f"[{ERR_RELEASE_MANIFEST_SHA256_MISMATCH}]", drift_err_text)
             self.assertIn(tracked_cargo, drift_err_text)
             self.assertIn(expected_remediation_cmd, drift_err_text)
+
+    def test_verify_linux_packages_rejects_malformed_or_non_strict_checksums_json(self) -> None:
+        """Falha se `verify_linux_packages` aceitar chaves duplicadas, NaN/Infinity, schema ou digest inválidos."""
+        linux_build = _import_module("arkhe_linux_build", LINUX_PACKAGING_BUILD_REL)
+
+        def _build_fixture(tmp_dir: str) -> Path:
+            out_dir = Path(tmp_dir) / "dist"
+            linux_build.build_linux_packages(
+                version="0.1.0",
+                out_dir=out_dir,
+                source_date_epoch=1760000000,
+            )
+            return out_dir
+
+        # 1. Chave JSON duplicada em SHA256SUMS.json deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = _build_fixture(tmp_dir)
+            sums_json_path = out_dir / "SHA256SUMS.json"
+            raw_json = sums_json_path.read_text(encoding="utf-8")
+            dup_json = raw_json.replace(
+                '  "schema": "arkhe-linux-checksums/v1",',
+                '  "schema": "arkhe-linux-checksums/v1",\n  "schema": "arkhe-linux-checksums/v1",',
+                1,
+            )
+            self.assertNotEqual(dup_json, raw_json)
+            sums_json_path.write_text(dup_json, encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx:
+                linux_build.verify_linux_packages(out_dir)
+            self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+        # 2. Constantes JSON não finitas (NaN, Infinity, -Infinity) devem falhar fechado.
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(non_finite_constant=constant):
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    out_dir = _build_fixture(tmp_dir)
+                    sums_json_path = out_dir / "SHA256SUMS.json"
+                    raw_json = sums_json_path.read_text(encoding="utf-8")
+                    bad_json = re.sub(
+                        r'"source_date_epoch":\s*\d+',
+                        f'"source_date_epoch": {constant}',
+                        raw_json,
+                        count=1,
+                    )
+                    self.assertIn(f'"source_date_epoch": {constant}', bad_json)
+                    sums_json_path.write_text(bad_json, encoding="utf-8")
+                    with self.assertRaises(RuntimeError) as ctx:
+                        linux_build.verify_linux_packages(out_dir)
+                    self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+        # 3. Schema diferente de "arkhe-linux-checksums/v1" deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = _build_fixture(tmp_dir)
+            sums_json_path = out_dir / "SHA256SUMS.json"
+            payload = json.loads(sums_json_path.read_text(encoding="utf-8"))
+            payload["schema"] = "arkhe-linux-checksums/v2"
+            sums_json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx:
+                linux_build.verify_linux_packages(out_dir)
+            self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+        # 4. Digest fora de ^[0-9a-f]{64}$ (ex.: maiúsculas ou comprimento inválido) deve falhar fechado.
+        for bad_digest_case in ("uppercase", "short"):
+            with self.subTest(bad_digest_case=bad_digest_case):
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    out_dir = _build_fixture(tmp_dir)
+                    sums_json_path = out_dir / "SHA256SUMS.json"
+                    payload = json.loads(sums_json_path.read_text(encoding="utf-8"))
+                    first_name = next(iter(payload["files"]))
+                    valid_digest = payload["files"][first_name]
+                    payload["files"][first_name] = (
+                        valid_digest.upper() if bad_digest_case == "uppercase" else "abc123"
+                    )
+                    sums_json_path.write_text(
+                        json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+                    )
+                    with self.assertRaises(RuntimeError) as ctx:
+                        linux_build.verify_linux_packages(out_dir)
+                    self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+    def test_verify_linux_packages_rejects_symlinks_traversal_extra_and_secret_files(self) -> None:
+        """Falha se `verify_linux_packages` permitir symlinks, path traversal, arquivos extras ou segredos."""
+        linux_build = _import_module("arkhe_linux_build", LINUX_PACKAGING_BUILD_REL)
+
+        def _build_fixture(tmp_dir: str) -> Path:
+            out_dir = Path(tmp_dir) / "dist"
+            linux_build.build_linux_packages(
+                version="0.1.0",
+                out_dir=out_dir,
+                source_date_epoch=1760000000,
+            )
+            return out_dir
+
+        # 1. Symlink em artefato (mesmo apontando para arquivo dentro do diretório e listado nos checksums) deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = _build_fixture(tmp_dir)
+            deb_file = next(out_dir.glob("*.deb"))
+            deb_sha = linux_build.sha256_file(deb_file)
+            symlink_name = "arkhe-alias.bin"
+            (out_dir / symlink_name).symlink_to(deb_file.name)
+            sums_txt = out_dir / "SHA256SUMS"
+            sums_txt.write_text(
+                sums_txt.read_text(encoding="utf-8") + f"{deb_sha}  {symlink_name}\n",
+                encoding="utf-8",
+            )
+            sums_json_path = out_dir / "SHA256SUMS.json"
+            payload = json.loads(sums_json_path.read_text(encoding="utf-8"))
+            payload["files"][symlink_name] = deb_sha
+            sums_json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx:
+                linux_build.verify_linux_packages(out_dir)
+            self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+        # 2. Path traversal em SHA256SUMS / SHA256SUMS.json deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = _build_fixture(tmp_dir)
+            outside = Path(tmp_dir) / "outside.txt"
+            outside.write_text("fora\n", encoding="utf-8")
+            outside_sha = linux_build.sha256_file(outside)
+            traversal_name = "../outside.txt"
+            sums_txt = out_dir / "SHA256SUMS"
+            sums_txt.write_text(
+                sums_txt.read_text(encoding="utf-8") + f"{outside_sha}  {traversal_name}\n",
+                encoding="utf-8",
+            )
+            sums_json_path = out_dir / "SHA256SUMS.json"
+            payload = json.loads(sums_json_path.read_text(encoding="utf-8"))
+            payload["files"][traversal_name] = outside_sha
+            sums_json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx:
+                linux_build.verify_linux_packages(out_dir)
+            self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+        # 3. Arquivo extra não listado no diretório de saída deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = _build_fixture(tmp_dir)
+            (out_dir / "unexpected-extra.bin").write_bytes(b"extra")
+            with self.assertRaises(RuntimeError) as ctx:
+                linux_build.verify_linux_packages(out_dir)
+            self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+        # 4. Arquivo sensível no diretório de saída (mesmo listado em SHA256SUMS/JSON) deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = _build_fixture(tmp_dir)
+            secret_file = out_dir / "credentials.json"
+            secret_file.write_text('{"token":"segredo"}\n', encoding="utf-8")
+            secret_sha = linux_build.sha256_file(secret_file)
+            sums_txt = out_dir / "SHA256SUMS"
+            sums_txt.write_text(
+                sums_txt.read_text(encoding="utf-8") + f"{secret_sha}  credentials.json\n",
+                encoding="utf-8",
+            )
+            sums_json_path = out_dir / "SHA256SUMS.json"
+            payload = json.loads(sums_json_path.read_text(encoding="utf-8"))
+            payload["files"]["credentials.json"] = secret_sha
+            sums_json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx:
+                linux_build.verify_linux_packages(out_dir)
+            self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+    def test_verify_linux_packages_requires_strict_parity_between_sums_txt_and_json(self) -> None:
+        """Falha se `verify_linux_packages` aceitar divergência ou duplicidade entre `SHA256SUMS` e `SHA256SUMS.json`."""
+        linux_build = _import_module("arkhe_linux_build", LINUX_PACKAGING_BUILD_REL)
+
+        def _build_fixture(tmp_dir: str) -> Path:
+            out_dir = Path(tmp_dir) / "dist"
+            linux_build.build_linux_packages(
+                version="0.1.0",
+                out_dir=out_dir,
+                source_date_epoch=1760000000,
+            )
+            return out_dir
+
+        # 1. Linha duplicada em SHA256SUMS deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = _build_fixture(tmp_dir)
+            sums_txt = out_dir / "SHA256SUMS"
+            lines = sums_txt.read_text(encoding="utf-8").splitlines()
+            sums_txt.write_text("\n".join(lines + [lines[0]]) + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx:
+                linux_build.verify_linux_packages(out_dir)
+            self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+        # 2. Entrada extra presente em SHA256SUMS.json['files'] mas ausente em SHA256SUMS deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = _build_fixture(tmp_dir)
+            sums_json_path = out_dir / "SHA256SUMS.json"
+            payload = json.loads(sums_json_path.read_text(encoding="utf-8"))
+            payload["files"]["ghost.tar.gz"] = "a" * 64
+            sums_json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx:
+                linux_build.verify_linux_packages(out_dir)
+            self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+    def test_verify_linux_packages_fails_closed_when_dpkg_deb_unavailable(self) -> None:
+        """Falha se `verify_linux_packages` pular silenciosamente a verificação `.deb` quando `dpkg-deb` faltar no PATH."""
+        linux_build = _import_module("arkhe_linux_build", LINUX_PACKAGING_BUILD_REL)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir) / "dist"
+            linux_build.build_linux_packages(
+                version="0.1.0",
+                out_dir=out_dir,
+                source_date_epoch=1760000000,
+            )
+            with mock.patch.object(linux_build.shutil, "which", return_value=None):
+                with self.assertRaises(RuntimeError) as ctx:
+                    linux_build.verify_linux_packages(out_dir)
+            self.assertIn("FAIL_CLOSED", str(ctx.exception))
+            self.assertIn("dpkg-deb", str(ctx.exception))
 
 
 if __name__ == "__main__":

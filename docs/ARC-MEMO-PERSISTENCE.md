@@ -106,13 +106,15 @@ modificados. Bancos de dados isolados de auditoria são retidos para inspeção.
 
 ## Evidências retidas
 
-- [Resumo final da auditoria](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/summary.json).
-- [Saída real do teste de queda/recuperação PostgreSQL](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/crash-and-recovery.log).
-- [Verificação offline após reconstrução do banco](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/offline-verify.log).
-- [Prova durável exportada](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/export/export.json).
-- [Auditoria de checksum](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/checksum-verify.log),
-  [auditoria RLS](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/rls-audit.log),
-  [auditoria somente-acréscimo](../output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/append-only-audit.log).
+> **Nota de escopo/arquivo:** os caminhos abaixo sob `output/` referem-se a artefatos locais efêmeros gerados durante a auditoria PostgreSQL e não versionados neste repositório; mantidos como referência em texto (`code span`) para rastreabilidade histórica sem links relativos quebrados.
+
+- Resumo final da auditoria: `output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/summary.json`.
+- Saída real do teste de queda/recuperação PostgreSQL: `output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/crash-and-recovery.log`.
+- Verificação offline após reconstrução do banco: `output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/offline-verify.log`.
+- Prova durável exportada: `output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/export/export.json`.
+- Auditoria de checksum (`output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/checksum-verify.log`),
+  auditoria RLS (`output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/rls-audit.log`),
+  auditoria somente-acréscimo (`output/memo-postgres-audit-8cfd83aa088742daac03a176160a3713/append-only-audit.log`).
 
 O memo capturado é evidência real de RPC em Testnet; sua fatura permanece sintética.
 Ancoragem externa, captura autenticada de origem, validação fiscal, distribuição independente

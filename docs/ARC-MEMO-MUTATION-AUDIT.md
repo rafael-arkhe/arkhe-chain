@@ -50,13 +50,15 @@ a suíte de testes foi reforçada.
 
 ## Evidências retidas
 
-- [Onze execuções iniciais e hashes de código-fonte](../output/arc-memo-mutation/7250c818157a4533ac5f380301d36d09/summary.json).
-- [Sobrevivente de teste positivo capturado pela suíte completa](../output/arc-memo-mutation/7250c818157a4533ac5f380301d36d09/bypass-memo-layer-on-positive-test-whole-memo-suite.log).
-- [Resultados direcionados refinados e hashes de código-fonte](../output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/summary.json).
-- [Falha na mutação de unicidade](../output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/skip-log-index-uniqueness.log).
-- [Falha na mutação de limite de tamanho](../output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/skip-evidence-size-bound.log).
-- [Suíte de memo restaurada](../output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/restored.log).
-- [Suíte completa do crate após refinamento](../output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/full-suite.log).
+> **Nota de escopo/arquivo:** os caminhos abaixo sob `output/` referem-se a artefatos locais efêmeros gerados durante o experimento e não versionados neste repositório; mantidos como referência em texto (`code span`) para rastreabilidade histórica sem links relativos quebrados.
+
+- Onze execuções iniciais e hashes de código-fonte: `output/arc-memo-mutation/7250c818157a4533ac5f380301d36d09/summary.json`.
+- Sobrevivente de teste positivo capturado pela suíte completa: `output/arc-memo-mutation/7250c818157a4533ac5f380301d36d09/bypass-memo-layer-on-positive-test-whole-memo-suite.log`.
+- Resultados direcionados refinados e hashes de código-fonte: `output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/summary.json`.
+- Falha na mutação de unicidade: `output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/skip-log-index-uniqueness.log`.
+- Falha na mutação de limite de tamanho: `output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/skip-evidence-size-bound.log`.
+- Suíte de memo restaurada: `output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/restored.log`.
+- Suíte completa do crate após refinamento: `output/arc-memo-mutation/0299c77b084942e58c02570c2c2601d5/full-suite.log`.
 
 O executor é `output/arc-memo-mutation/run.py`. Ele classifica falhas de compilação ou
 testes selecionados ausentes como inconclusivos, não como mutantes abatidos, e repete toda a
