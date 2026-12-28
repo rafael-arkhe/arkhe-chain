@@ -8,6 +8,8 @@ pub const DEFAULT_PROBE_INTERVAL_MS: u64 = 5_000;
 pub const MIN_PROBE_INTERVAL_MS: u64 = 100;
 pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 2_000;
 pub const DEFAULT_HEARTBEAT_MAX_AGE_SECS: u64 = 15;
+pub const DEFAULT_HEARTBEAT_MAX_FUTURE_SKEW_SECS: u64 = 5;
+pub const MAX_HEARTBEAT_FUTURE_SKEW_SECS: u64 = 60;
 pub const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 1_000;
 
 /// Escopo em que uma sonda e avaliada.
@@ -85,6 +87,10 @@ fn default_heartbeat_max_age_secs() -> u64 {
     DEFAULT_HEARTBEAT_MAX_AGE_SECS
 }
 
+fn default_max_future_skew_secs() -> u64 {
+    DEFAULT_HEARTBEAT_MAX_FUTURE_SKEW_SECS
+}
+
 /// Especificacao declarativa de uma sonda individual.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeSpec {
@@ -137,6 +143,8 @@ pub enum ProbeTarget {
         path: String,
         #[serde(default = "default_heartbeat_max_age_secs")]
         max_age_secs: u64,
+        #[serde(default = "default_max_future_skew_secs")]
+        max_future_skew_secs: u64,
     },
 }
 
@@ -239,7 +247,11 @@ impl AgentConfig {
                     validate_readonly_sql_query(query)
                         .map_err(|e| format!("sonda Postgres '{}': {e}", probe.name))?;
                 }
-                ProbeTarget::Heartbeat { path, max_age_secs } => {
+                ProbeTarget::Heartbeat {
+                    path,
+                    max_age_secs,
+                    max_future_skew_secs,
+                } => {
                     if path.trim().is_empty() {
                         return Err(format!(
                             "sonda Heartbeat '{}' requer campo 'path'",
@@ -249,6 +261,12 @@ impl AgentConfig {
                     if *max_age_secs == 0 {
                         return Err(format!(
                             "sonda Heartbeat '{}' requer max_age_secs > 0",
+                            probe.name
+                        ));
+                    }
+                    if *max_future_skew_secs > MAX_HEARTBEAT_FUTURE_SKEW_SECS {
+                        return Err(format!(
+                            "sonda Heartbeat '{}' requer max_future_skew_secs <= {MAX_HEARTBEAT_FUTURE_SKEW_SECS}",
                             probe.name
                         ));
                     }
@@ -349,5 +367,71 @@ probes:
         assert!(validate_readonly_sql_query("SELECT 1").is_ok());
         assert!(validate_readonly_sql_query("DELETE FROM users").is_err());
         assert!(validate_readonly_sql_query("SELECT 1; DROP TABLE x").is_err());
+    }
+
+    #[test]
+    fn heartbeat_max_future_skew_secs_defaults_and_rejects_above_ceiling() {
+        let default_toml = r#"
+service = "arkhe-ask"
+
+[[probes]]
+name = "hb-default"
+type = "heartbeat"
+path = "/tmp/arkhe.heartbeat"
+"#;
+        let cfg = AgentConfig::parse_toml(default_toml).expect("valid default heartbeat toml");
+        cfg.validate().expect("default heartbeat config is valid");
+        match &cfg.probes[0].target {
+            ProbeTarget::Heartbeat {
+                max_age_secs,
+                max_future_skew_secs,
+                ..
+            } => {
+                assert_eq!(*max_age_secs, DEFAULT_HEARTBEAT_MAX_AGE_SECS);
+                assert_eq!(
+                    *max_future_skew_secs,
+                    DEFAULT_HEARTBEAT_MAX_FUTURE_SKEW_SECS
+                );
+            }
+            other => panic!("esperava ProbeTarget::Heartbeat, obteve {other:?}"),
+        }
+
+        for allowed in [0u64, 5, MAX_HEARTBEAT_FUTURE_SKEW_SECS] {
+            let valid_toml = format!(
+                r#"
+service = "arkhe-ask"
+
+[[probes]]
+name = "hb-boundary"
+type = "heartbeat"
+path = "/tmp/arkhe.heartbeat"
+max_future_skew_secs = {allowed}
+"#
+            );
+            let cfg = AgentConfig::parse_toml(&valid_toml).expect("valid boundary toml");
+            cfg.validate()
+                .unwrap_or_else(|e| panic!("max_future_skew_secs={allowed} deve ser aceito: {e}"));
+        }
+
+        let invalid_toml = format!(
+            r#"
+service = "arkhe-ask"
+
+[[probes]]
+name = "hb-excessive-skew"
+type = "heartbeat"
+path = "/tmp/arkhe.heartbeat"
+max_future_skew_secs = {}
+"#,
+            MAX_HEARTBEAT_FUTURE_SKEW_SECS + 1
+        );
+        let invalid_cfg = AgentConfig::parse_toml(&invalid_toml).expect("parses toml");
+        let err = invalid_cfg
+            .validate()
+            .expect_err("max_future_skew_secs > 60 deve ser rejeitado");
+        assert!(
+            err.contains("max_future_skew_secs"),
+            "mensagem de erro inesperada: {err}"
+        );
     }
 }

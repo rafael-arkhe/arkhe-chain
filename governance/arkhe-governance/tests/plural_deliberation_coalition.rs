@@ -12,9 +12,9 @@ use arkhe_core::{
 };
 use arkhe_governance::{
     plural_deliberation::{
-        proposal_id_hash, DataCoalitionPolicyResolver, PluralDeliberationAttestation,
-        PluralDeliberationRequirement, SignedPluralDeliberationAttestation,
-        PLURAL_DELIBERATION_SCHEMA_VERSION,
+        derive_proposal_id, proposal_id_hash, DataCoalitionPolicyResolver,
+        PluralDeliberationAttestation, PluralDeliberationRequirement,
+        SignedPluralDeliberationAttestation, PLURAL_DELIBERATION_SCHEMA_VERSION,
     },
     policy_bundle::TrustStore,
     PolicyBinding, PolicyResolver, PolicyVerdict,
@@ -22,6 +22,7 @@ use arkhe_governance::{
 use ed25519_dalek::SigningKey;
 
 const NOW_UNIX: u64 = 1_700_000_100;
+const SAMPLE_PARAMS_DIGEST: Digest32 = Digest32([0x55u8; 32]);
 
 fn sample_binding() -> PolicyBinding {
     PolicyBinding {
@@ -31,17 +32,25 @@ fn sample_binding() -> PolicyBinding {
     }
 }
 
-fn sample_intent(intent_type: WorkIntentType, proposal_id: [u8; 32]) -> WorkIntent {
+fn sample_intent_with_params(
+    intent_type: WorkIntentType,
+    proposal_id: [u8; 32],
+    parameters_digest: Digest32,
+) -> WorkIntent {
     WorkIntent {
         requested_by: "coalition-operator".to_string(),
         intent_type,
         target: Digest32(proposal_id),
-        parameters_digest: Digest32([0x55u8; 32]),
+        parameters_digest,
         context: vec![],
         context_refs: vec![],
         request_identity: RequestIdentity(Digest32([0x77u8; 32])),
         claimed_created_at: NOW_UNIX as i64,
     }
+}
+
+fn sample_intent(intent_type: WorkIntentType, proposal_id: [u8; 32]) -> WorkIntent {
+    sample_intent_with_params(intent_type, proposal_id, SAMPLE_PARAMS_DIGEST)
 }
 
 fn sample_bridged_attestation(
@@ -80,7 +89,8 @@ fn build_resolver(signing_key: &SigningKey) -> DataCoalitionPolicyResolver {
 fn policy_resolver_allows_bridged_p04_attestation_with_dissent_hash() {
     let key = SigningKey::from_bytes(&[7u8; 32]);
     let binding = sample_binding();
-    let proposal_id = proposal_id_hash("COALITION-LIC-001");
+    let salt = proposal_id_hash("COALITION-LIC-001");
+    let proposal_id = derive_proposal_id(SAMPLE_PARAMS_DIGEST, salt);
     let intent = sample_intent(WorkIntentType::SignContract, proposal_id);
 
     let att = sample_bridged_attestation(
@@ -91,7 +101,7 @@ fn policy_resolver_allows_bridged_p04_attestation_with_dissent_hash() {
     let signed = SignedPluralDeliberationAttestation::sign(att, "arkhe-reputation-p04-v1", &key);
 
     let mut resolver = build_resolver(&key);
-    resolver.register_attestation(signed);
+    resolver.register_attestation(signed, salt);
 
     assert!(resolver
         .required_plural_deliberation(&intent, &binding)
@@ -107,10 +117,59 @@ fn policy_resolver_allows_bridged_p04_attestation_with_dissent_hash() {
 }
 
 #[test]
+fn policy_resolver_rejects_mismatched_parameters_digest() {
+    let key = SigningKey::from_bytes(&[7u8; 32]);
+    let binding = sample_binding();
+    let salt = proposal_id_hash("COALITION-LIC-PREIMAGE");
+    let proposal_id = derive_proposal_id(SAMPLE_PARAMS_DIGEST, salt);
+
+    let att =
+        sample_bridged_attestation(proposal_id, binding.policy_digest.0, SAMPLE_PARAMS_DIGEST.0);
+    let signed = SignedPluralDeliberationAttestation::sign(att, "arkhe-reputation-p04-v1", &key);
+
+    let mut resolver = build_resolver(&key);
+    resolver.register_attestation(signed, salt);
+
+    // Adulteração de parameters_digest mantendo o mesmo intent.target (proposal_id) DEVE falhar fechado.
+    let tampered_intent = sample_intent_with_params(
+        WorkIntentType::ApproveExpense,
+        proposal_id,
+        Digest32([0x99u8; 32]),
+    );
+    match resolver.resolve(&tampered_intent, &binding) {
+        PolicyVerdict::Deny(reason) => {
+            assert!(
+                reason.contains("pré-imagem"),
+                "motivo de recusa inesperado: {reason}"
+            );
+        }
+        other => {
+            panic!("parameters_digest divergente deveria ser negado fail-closed, obtido {other:?}")
+        }
+    }
+
+    // parameters_digest zerado também DEVE falhar fechado mesmo se proposal_id derivasse de zero.
+    let zero_params = Digest32([0u8; 32]);
+    let zero_proposal_id = derive_proposal_id(zero_params, salt);
+    let zero_att =
+        sample_bridged_attestation(zero_proposal_id, binding.policy_digest.0, zero_params.0);
+    let zero_signed =
+        SignedPluralDeliberationAttestation::sign(zero_att, "arkhe-reputation-p04-v1", &key);
+    resolver.register_attestation(zero_signed, salt);
+    let zero_intent =
+        sample_intent_with_params(WorkIntentType::SignContract, zero_proposal_id, zero_params);
+    assert!(matches!(
+        resolver.resolve(&zero_intent, &binding),
+        PolicyVerdict::Deny(_)
+    ));
+}
+
+#[test]
 fn policy_resolver_rejects_polarized_attestation_without_bridging() {
     let key = SigningKey::from_bytes(&[7u8; 32]);
     let binding = sample_binding();
-    let proposal_id = proposal_id_hash("COALITION-POLARIZED");
+    let salt = proposal_id_hash("COALITION-POLARIZED");
+    let proposal_id = derive_proposal_id(SAMPLE_PARAMS_DIGEST, salt);
     let intent = sample_intent(WorkIntentType::SignContract, proposal_id);
 
     let mut polarized = sample_bridged_attestation(
@@ -124,7 +183,7 @@ fn policy_resolver_rejects_polarized_attestation_without_bridging() {
         SignedPluralDeliberationAttestation::sign(polarized, "arkhe-reputation-p04-v1", &key);
 
     let mut resolver = build_resolver(&key);
-    resolver.register_attestation(signed);
+    resolver.register_attestation(signed, salt);
 
     match resolver.resolve(&intent, &binding) {
         PolicyVerdict::Deny(reason) => {
@@ -141,7 +200,8 @@ fn policy_resolver_rejects_polarized_attestation_without_bridging() {
 fn policy_resolver_rejects_missing_dissent_log_hash() {
     let key = SigningKey::from_bytes(&[7u8; 32]);
     let binding = sample_binding();
-    let proposal_id = proposal_id_hash("COALITION-NO-DISSENT-HASH");
+    let salt = proposal_id_hash("COALITION-NO-DISSENT-HASH");
+    let proposal_id = derive_proposal_id(SAMPLE_PARAMS_DIGEST, salt);
     let intent = sample_intent(WorkIntentType::ApproveExpense, proposal_id);
 
     let mut omitted = sample_bridged_attestation(
@@ -154,7 +214,7 @@ fn policy_resolver_rejects_missing_dissent_log_hash() {
         SignedPluralDeliberationAttestation::sign(omitted, "arkhe-reputation-p04-v1", &key);
 
     let mut resolver = build_resolver(&key);
-    resolver.register_attestation(signed);
+    resolver.register_attestation(signed, salt);
 
     match resolver.resolve(&intent, &binding) {
         PolicyVerdict::Deny(reason) => {
@@ -172,18 +232,18 @@ fn policy_resolver_rejects_policy_binding_mismatch_expired_and_tampered_attestat
     let key = SigningKey::from_bytes(&[7u8; 32]);
     let rogue_key = SigningKey::from_bytes(&[9u8; 32]);
     let binding = sample_binding();
-    let proposal_id = proposal_id_hash("COALITION-SECURITY");
+    let salt = proposal_id_hash("COALITION-SECURITY");
+    let proposal_id = derive_proposal_id(SAMPLE_PARAMS_DIGEST, salt);
     let intent = sample_intent(WorkIntentType::SignContract, proposal_id);
 
     // 1. PolicyBinding divergente
     let wrong_policy =
         sample_bridged_attestation(proposal_id, [0x99u8; 32], intent.parameters_digest.0);
     let mut resolver = build_resolver(&key);
-    resolver.register_attestation(SignedPluralDeliberationAttestation::sign(
-        wrong_policy,
-        "arkhe-reputation-p04-v1",
-        &key,
-    ));
+    resolver.register_attestation(
+        SignedPluralDeliberationAttestation::sign(wrong_policy, "arkhe-reputation-p04-v1", &key),
+        salt,
+    );
     assert!(matches!(
         resolver.resolve(&intent, &binding),
         PolicyVerdict::Deny(_)
@@ -196,11 +256,14 @@ fn policy_resolver_rejects_policy_binding_mismatch_expired_and_tampered_attestat
         intent.parameters_digest.0,
     );
     let mut resolver_rogue = build_resolver(&key);
-    resolver_rogue.register_attestation(SignedPluralDeliberationAttestation::sign(
-        valid_att.clone(),
-        "arkhe-reputation-p04-v1",
-        &rogue_key,
-    ));
+    resolver_rogue.register_attestation(
+        SignedPluralDeliberationAttestation::sign(
+            valid_att.clone(),
+            "arkhe-reputation-p04-v1",
+            &rogue_key,
+        ),
+        salt,
+    );
     assert!(matches!(
         resolver_rogue.resolve(&intent, &binding),
         PolicyVerdict::Deny(_)
@@ -210,11 +273,10 @@ fn policy_resolver_rejects_policy_binding_mismatch_expired_and_tampered_attestat
     let mut expired_att = valid_att.clone();
     expired_att.expires_at = NOW_UNIX - 1;
     let mut resolver_expired = build_resolver(&key);
-    resolver_expired.register_attestation(SignedPluralDeliberationAttestation::sign(
-        expired_att,
-        "arkhe-reputation-p04-v1",
-        &key,
-    ));
+    resolver_expired.register_attestation(
+        SignedPluralDeliberationAttestation::sign(expired_att, "arkhe-reputation-p04-v1", &key),
+        salt,
+    );
     assert!(matches!(
         resolver_expired.resolve(&intent, &binding),
         PolicyVerdict::Deny(_)
@@ -225,7 +287,7 @@ fn policy_resolver_rejects_policy_binding_mismatch_expired_and_tampered_attestat
         SignedPluralDeliberationAttestation::sign(valid_att, "arkhe-reputation-p04-v1", &key);
     tampered.attestation.bridging_score_bps = 9_999;
     let mut resolver_tampered = build_resolver(&key);
-    resolver_tampered.register_attestation(tampered);
+    resolver_tampered.register_attestation(tampered, salt);
     assert!(matches!(
         resolver_tampered.resolve(&intent, &binding),
         PolicyVerdict::Deny(_)
@@ -233,64 +295,63 @@ fn policy_resolver_rejects_policy_binding_mismatch_expired_and_tampered_attestat
 }
 
 #[test]
-fn policy_resolver_rejects_mismatched_parameters_digest() {
+fn policy_resolver_rejects_mismatched_or_zero_execution_digest() {
     let key = SigningKey::from_bytes(&[7u8; 32]);
     let binding = sample_binding();
-    let proposal_id = proposal_id_hash("COALITION-EXEC-BINDING");
+    let salt = proposal_id_hash("COALITION-EXEC-BINDING");
+    let proposal_id = derive_proposal_id(SAMPLE_PARAMS_DIGEST, salt);
     let intent = sample_intent(WorkIntentType::ApproveExpense, proposal_id);
 
-    // 1. Atestado assinado para `parameters_digest` original, mas WorkIntent adulterado.
-    let att = sample_bridged_attestation(
-        proposal_id,
-        binding.policy_digest.0,
-        intent.parameters_digest.0,
+    // 1. Atestado assinado para `execution_digest` divergente de `WorkIntent.parameters_digest`
+    //    mesmo quando a pré-imagem de `proposal_id` coincide.
+    let mismatched_att =
+        sample_bridged_attestation(proposal_id, binding.policy_digest.0, [0x99u8; 32]);
+    let signed = SignedPluralDeliberationAttestation::sign(
+        mismatched_att.clone(),
+        "arkhe-reputation-p04-v1",
+        &key,
     );
-    let signed =
-        SignedPluralDeliberationAttestation::sign(att.clone(), "arkhe-reputation-p04-v1", &key);
     let mut resolver = build_resolver(&key);
-    resolver.register_attestation(signed);
+    resolver.register_attestation(signed, salt);
 
-    let mut tampered_intent = intent.clone();
-    tampered_intent.parameters_digest = Digest32([0x99u8; 32]);
-    match resolver.resolve(&tampered_intent, &binding) {
+    match resolver.resolve(&intent, &binding) {
         PolicyVerdict::Deny(reason) => {
             assert!(
                 reason.contains("execution_digest"),
                 "motivo de recusa inesperado: {reason}"
             );
         }
-        other => panic!("parameters_digest divergente deveria ser negado, obtido {other:?}"),
+        other => panic!("execution_digest divergente deveria ser negado, obtido {other:?}"),
     }
 
-    // 2. Atacante altera `execution_digest` no atestado após assinatura para casar com o intent adulterado.
+    // 2. Atacante altera `execution_digest` no atestado após assinatura para casar com o intent.
     let mut forged =
-        SignedPluralDeliberationAttestation::sign(att, "arkhe-reputation-p04-v1", &key);
-    forged.attestation.execution_digest = tampered_intent.parameters_digest.0;
+        SignedPluralDeliberationAttestation::sign(mismatched_att, "arkhe-reputation-p04-v1", &key);
+    forged.attestation.execution_digest = intent.parameters_digest.0;
     let mut resolver_forged = build_resolver(&key);
-    resolver_forged.register_attestation(forged);
+    resolver_forged.register_attestation(forged, salt);
     assert!(
         matches!(
-            resolver_forged.resolve(&tampered_intent, &binding),
+            resolver_forged.resolve(&intent, &binding),
             PolicyVerdict::Deny(_)
         ),
         "alterar execution_digest após assinatura deve invalidar o digest assinado"
     );
 
-    // 3. `execution_digest` nulo (`[0u8; 32]`) deve falhar fechado mesmo se o intent também for zero.
+    // 3. `execution_digest` nulo (`[0u8; 32]`) deve falhar fechado mesmo com pré-imagem válida.
     let zero_att = sample_bridged_attestation(proposal_id, binding.policy_digest.0, [0u8; 32]);
     let mut resolver_zero = build_resolver(&key);
-    resolver_zero.register_attestation(SignedPluralDeliberationAttestation::sign(
-        zero_att,
-        "arkhe-reputation-p04-v1",
-        &key,
-    ));
-    let mut zero_intent = intent;
-    zero_intent.parameters_digest = Digest32([0u8; 32]);
-    assert!(
-        matches!(
-            resolver_zero.resolve(&zero_intent, &binding),
-            PolicyVerdict::Deny(_)
-        ),
-        "execution_digest zero deve falhar fechado"
+    resolver_zero.register_attestation(
+        SignedPluralDeliberationAttestation::sign(zero_att, "arkhe-reputation-p04-v1", &key),
+        salt,
     );
+    match resolver_zero.resolve(&intent, &binding) {
+        PolicyVerdict::Deny(reason) => {
+            assert!(
+                reason.contains("execution_digest"),
+                "motivo de recusa inesperado: {reason}"
+            );
+        }
+        other => panic!("execution_digest zero deveria falhar fechado, obtido {other:?}"),
+    }
 }

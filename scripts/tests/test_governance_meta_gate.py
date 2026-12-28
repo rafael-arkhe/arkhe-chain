@@ -967,6 +967,64 @@ class EuAiActGpaiComplianceTests(unittest.TestCase):
             msg=v_drill_file,
         )
 
+    def test_fails_closed_when_drill_test_paths_lack_executable_pb_ir_08_coverage(self) -> None:
+        """Teste consumidor fail-closed (PB-IR-08): rejeita drill_test_paths sem símbolo executável pb_ir_08."""
+        package_path = ROOT / ceag.DEFAULT_PACKAGE_REL
+        base_payload = json.loads(package_path.read_text(encoding="utf-8"))
+
+        # Pacote real preserva disciplina epistêmica e passa com cobertura executável PB-IR-08
+        self.assertIs(base_payload["epistemic_scope"]["legal_certification_claimed"], False)
+        self.assertEqual(base_payload["epistemic_scope"]["status"], "TECHNICAL_EVIDENCE_ONLY")
+        self.assertEqual(ceag.validate_package_structure(base_payload, repo_root=ROOT), [])
+
+        # 1. drill_test_paths apontando apenas para arquivo existente sem símbolo pb_ir_08 -> falha fechado
+        no_pb08_drills = json.loads(json.dumps(base_payload))
+        no_pb08_drills["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
+            "drill_test_paths"
+        ] = ["scripts/security_recovery_drill.py"]
+        v_no_pb08 = ceag.validate_package_structure(no_pb08_drills, repo_root=ROOT)
+        self.assertTrue(
+            any(
+                v.code == ceag.ERR_PB_IR_08_EXECUTABLE_EVIDENCE_MISSING
+                and "drill_test_paths" in v.field
+                for v in v_no_pb08
+            ),
+            msg=v_no_pb08,
+        )
+
+        # 2. executable_drill_refs sem símbolo executável pb_ir_08 -> falha fechado
+        no_pb08_exec = json.loads(json.dumps(base_payload))
+        no_pb08_exec["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
+            "executable_drill_refs"
+        ] = ["scripts/security_recovery_drill.py"]
+        v_no_pb08_exec = ceag.validate_package_structure(no_pb08_exec, repo_root=ROOT)
+        self.assertTrue(
+            any(
+                v.code == ceag.ERR_PB_IR_08_EXECUTABLE_EVIDENCE_MISSING
+                and "executable_drill_refs" in v.field
+                for v in v_no_pb08_exec
+            ),
+            msg=v_no_pb08_exec,
+        )
+
+        # 3. Arquivo Python apenas com comentário contendo 'pb_ir_08' (sem def executável) -> falha fechado
+        with tempfile.TemporaryDirectory() as td:
+            comment_only = Path(td) / "comment_only_drill.py"
+            comment_only.write_text(
+                "# pb_ir_08 serious_incident_notification apenas em comentário\nVALUE = 1\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(ceag._file_has_executable_pb_ir_08_coverage(comment_only))
+
+            valid_exec = Path(td) / "valid_pb_ir_08_drill.py"
+            valid_exec.write_text(
+                "def test_pb_ir_08_packet() -> None:\n"
+                "    marker = 'serious_incident_notification.json'\n"
+                "    assert marker\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(ceag._file_has_executable_pb_ir_08_coverage(valid_exec))
+
 
 class NistAiRmfMatrixTests(unittest.TestCase):
     """Testes de contrato e consumidor fail-closed para NIST AI RMF 1.0 e AI 600-1."""

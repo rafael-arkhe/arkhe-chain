@@ -469,6 +469,54 @@ SHA256SUMS_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset(
     }
 )
 SHA256SUMS_FILE_ENTRY_ALLOWED_KEYS: frozenset[str] = SHA256SUMS_ENTRY_ALLOWED_KEYS
+
+# Contrato fechado F0.1 — PB-IR-08 (Notificação Regulatória de Incidentes Graves / G-06 / EU AI Act Art. 55(1)(c))
+SERIOUS_INCIDENT_NOTIFICATION_FILENAME = "serious_incident_notification.json"
+SERIOUS_INCIDENT_NOTIFICATION_SCHEMA_VERSION = "1.0.0"
+SERIOUS_INCIDENT_PLAYBOOK_ID = "PB-IR-08"
+NOTIFICATION_SLA_HOURS_MAX = 24
+SERIOUS_INCIDENT_EPISTEMIC_STATUS = "TECHNICAL_EVIDENCE_ONLY"
+SERIOUS_INCIDENT_LEGAL_CERTIFICATION_CLAIMED = False
+SERIOUS_INCIDENT_NOTIFICATION_SCHEMA_FIELDS: tuple[str, ...] = (
+    "schema_version",
+    "playbook_id",
+    "incident_id",
+    "detected_at_utc",
+    "notification_sla_hours",
+    "notification_deadline_utc",
+    "triggered_criteria",
+    "affected_digests",
+    "containment_actions",
+    "authority_targets",
+    "downstream_notice_targets",
+    "epistemic_status",
+    "legal_certification_claimed",
+)
+SERIOUS_INCIDENT_NOTIFICATION_ALLOWED_KEYS: frozenset[str] = frozenset(
+    SERIOUS_INCIDENT_NOTIFICATION_SCHEMA_FIELDS
+)
+SERIOUS_INCIDENT_AFFECTED_DIGEST_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "artifact",
+        "sha256",
+    }
+)
+DEFAULT_SERIOUS_INCIDENT_AUTHORITY_TARGETS: tuple[str, ...] = (
+    "AI Office (Comissão Europeia — EU AI Act Art. 55(1)(c))",
+    "Autoridade Nacional Competente do Estado-Membro da UE",
+    "ANPD e Controlador (quando houver incidente envolvendo dados pessoais sob LGPD)",
+)
+DEFAULT_SERIOUS_INCIDENT_DOWNSTREAM_TARGETS: tuple[str, ...] = (
+    "GitHub Security Advisory (implantadores downstream)",
+    "Canal contratual de notificação técnica de implantadores downstream",
+)
+SERIOUS_INCIDENT_NOTIFICATION_MISSING_CODE = "SERIOUS_INCIDENT_NOTIFICATION_MISSING"
+SERIOUS_INCIDENT_FIELD_MISSING_CODE = "SERIOUS_INCIDENT_FIELD_MISSING"
+SERIOUS_INCIDENT_FIELD_INVALID_CODE = "SERIOUS_INCIDENT_FIELD_INVALID"
+SERIOUS_INCIDENT_SLA_EXCEEDED_CODE = "SERIOUS_INCIDENT_SLA_EXCEEDED"
+SERIOUS_INCIDENT_EPISTEMIC_VIOLATION_CODE = "SERIOUS_INCIDENT_EPISTEMIC_VIOLATION"
+SERIOUS_INCIDENT_PII_LEAK_DETECTED_CODE = "SERIOUS_INCIDENT_PII_LEAK_DETECTED"
+SERIOUS_INCIDENT_DIGEST_MISMATCH_CODE = "SERIOUS_INCIDENT_DIGEST_MISMATCH"
 _K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _K8S_NODE_RFC1123_RE = re.compile(
     r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$"
@@ -627,6 +675,27 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "EMAIL_ADDRESS",
+        re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+    ),
+    (
+        "BR_CPF",
+        re.compile(r"\b\d{3}\.\d{3}\.\d{3}-\d{2}\b"),
+    ),
+    (
+        "US_SSN",
+        re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
+    ),
+    (
+        "PHONE_NUMBER",
+        re.compile(
+            r"(?<!\w)(?:\+\d{1,3}[\s.-]?)(?:\(\d{2,3}\)[\s.-]?|\d{2}[\s.-]?)\d{4,5}[\s.-]?\d{4}\b"
+        ),
+    ),
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -803,6 +872,34 @@ def find_leaked_secrets(text: str) -> list[str]:
         if pattern.search(text):
             leaked.append(kind)
     return leaked
+
+
+def redact_pii(text: str) -> str:
+    """Remove identificadores pessoais (PII) literais em pacotes externos de notificação."""
+    sanitized = text
+    for kind, pattern in _PII_PATTERNS:
+        sanitized = pattern.sub(f"[REDACTED:PII_{kind}]", sanitized)
+    return sanitized
+
+
+def find_leaked_pii(text: str) -> list[str]:
+    """Detecta tipos de PII literais ainda presentes em texto."""
+    leaked: list[str] = []
+    for kind, pattern in _PII_PATTERNS:
+        if pattern.search(text):
+            leaked.append(kind)
+    return leaked
+
+
+def sanitize_notification_structure(value: Any) -> Any:
+    """Aplica redação de segredos e PII recursivamente sobre estruturas JSON de notificação."""
+    if isinstance(value, str):
+        return redact_pii(redact_secrets(value))
+    if isinstance(value, list):
+        return [sanitize_notification_structure(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): sanitize_notification_structure(v) for k, v in value.items()}
+    return value
 
 
 def compute_file_sha256(path: Path) -> str:
@@ -3489,6 +3586,7 @@ def verify_forensic_bundle(
     bundle_dir: Path,
     *,
     max_mttr_seconds: float | None = None,
+    require_serious_incident_notification: bool = False,
 ) -> VerificationResult:
     """Valida em modo fail-closed integridade SHA-256, contrato e MTTR de um bundle forense."""
     findings: list[VerificationFinding] = []
@@ -3775,6 +3873,7 @@ def verify_forensic_bundle(
                 alert_meta=alert_meta,
             )
 
+    timeline_doc: dict[str, Any] | None = None
     timeline_path = _resolve_bundle_member_path(bundle_dir, "timeline.json")
     if timeline_path is not None and timeline_path.is_file():
         timeline_doc = _read_forensic_json_object(timeline_path, "timeline.json", findings)
@@ -3787,6 +3886,44 @@ def verify_forensic_bundle(
                 alert_meta=alert_meta,
                 additional_alerts_meta=additional_alerts_meta,
             )
+
+    notif_path = _resolve_bundle_member_path(bundle_dir, SERIOUS_INCIDENT_NOTIFICATION_FILENAME)
+    if notif_path is not None and notif_path.is_file():
+        notif_doc = _read_forensic_json_object(
+            notif_path,
+            SERIOUS_INCIDENT_NOTIFICATION_FILENAME,
+            findings,
+        )
+        if notif_doc is not None:
+            verify_serious_incident_notification_packet(
+                notif_doc,
+                findings=findings,
+                bundle_files=bundle_files,
+                expected_incident_id=(
+                    metadata_doc.get("incident_id")
+                    if isinstance(metadata_doc, dict)
+                    and isinstance(metadata_doc.get("incident_id"), str)
+                    else None
+                ),
+                expected_detected_at_utc=(
+                    timeline_doc.get("detected_at")
+                    if isinstance(timeline_doc, dict)
+                    and isinstance(timeline_doc.get("detected_at"), str)
+                    else None
+                ),
+                path_label=SERIOUS_INCIDENT_NOTIFICATION_FILENAME,
+            )
+    elif require_serious_incident_notification:
+        findings.append(
+            VerificationFinding(
+                code=SERIOUS_INCIDENT_NOTIFICATION_MISSING_CODE,
+                path=SERIOUS_INCIDENT_NOTIFICATION_FILENAME,
+                message=(
+                    "Verificação PB-IR-08 exige pacote obrigatório "
+                    f"'{SERIOUS_INCIDENT_NOTIFICATION_FILENAME}' no bundle forense."
+                ),
+            )
+        )
 
     return VerificationResult(
         ok=len(findings) == 0,
@@ -4978,6 +5115,532 @@ def _build_target_containment_plan(
     return entry
 
 
+def _requires_serious_incident_notification(
+    alerts: list[AlertContext] | tuple[AlertContext, ...],
+) -> bool:
+    """Determina se o lote de alertas aciona notificação obrigatória de incidente grave (PB-IR-08)."""
+    return any(item.severity_level == "SEV-1" or item.requires_l5 for item in alerts)
+
+
+def _requires_serious_incident_notification_meta(
+    alert_meta: dict[str, Any] | None,
+    additional_alerts_meta: list[dict[str, Any]] | None,
+) -> bool:
+    """Determina a partir de metadados do bundle se o pacote PB-IR-08 é obrigatório."""
+    all_metas: list[dict[str, Any]] = []
+    if isinstance(alert_meta, dict):
+        all_metas.append(alert_meta)
+    if isinstance(additional_alerts_meta, list):
+        all_metas.extend(item for item in additional_alerts_meta if isinstance(item, dict))
+    for item in all_metas:
+        if item.get("severity_level") == "SEV-1" or _requires_l5_alert_meta(item):
+            return True
+    return False
+
+
+def _derive_serious_incident_criteria(
+    alerts: list[AlertContext] | tuple[AlertContext, ...],
+) -> list[str]:
+    """Deriva critérios objetivos de disparo PB-IR-08 a partir dos alertas ativos."""
+    criteria: list[str] = []
+    seen: set[str] = set()
+    for item in alerts:
+        if (
+            item.category == "ai-exfiltration"
+            or item.alertname == "ArkheSocAiEgressDlpExfiltrationDetected"
+        ):
+            label = (
+                f"PB-IR-07/PB-IR-08: Exfiltração bloqueada ou detectada via egress DLP "
+                f"({item.alertname}, severidade={item.severity_level})."
+            )
+        elif (
+            item.category == "defense_evasion"
+            or item.alertname == "ArkheSocIndicatorRemovalDetected"
+        ):
+            label = (
+                f"PB-IR-06/PB-IR-08: Remoção ou adulteração de logs/evidências V1/H5 "
+                f"({item.alertname}, severidade={item.severity_level})."
+            )
+        elif item.category == "l10-quarantine" or item.alertname in {
+            "ArkheSocL10QuarantineActive",
+            "ArkheSocSafetySidecarUnhealthy",
+        }:
+            label = (
+                f"PB-IR-05/PB-IR-08: Contenção SEV-1 / TRACE L4-L5 ou quarentena L10 ativa "
+                f"({item.alertname}, severidade={item.severity_level})."
+            )
+        else:
+            label = (
+                f"PB-IR-08: Incidente grave {item.severity_level} em categoria '{item.category}' "
+                f"({item.alertname})."
+            )
+        if label not in seen:
+            seen.add(label)
+            criteria.append(label)
+    return criteria
+
+
+def _summarize_containment_actions(
+    containment_actions: list[Any] | tuple[Any, ...],
+) -> list[str]:
+    """Normaliza ações de contenção em descrições determinísticas sanitizadas para PB-IR-08."""
+    summarized: list[str] = []
+    seen: set[str] = set()
+    for item in containment_actions:
+        if isinstance(item, str):
+            entry = item.strip()
+        elif isinstance(item, dict):
+            action_name = str(item.get("action", "")).strip()
+            if not action_name:
+                continue
+            details: list[str] = []
+            for key in ("trace_level", "effective_trace_level", "audit_anchor", "policy_name"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    details.append(f"{key}={val.strip()}")
+            entry = f"{action_name} ({', '.join(details)})" if details else action_name
+        else:
+            continue
+        if entry and entry not in seen:
+            seen.add(entry)
+            summarized.append(entry)
+    return summarized
+
+
+def build_serious_incident_notification_packet(
+    *,
+    incident_id: str,
+    detected_at_utc: str,
+    alerts: list[AlertContext] | tuple[AlertContext, ...],
+    containment_actions: list[Any] | tuple[Any, ...],
+    affected_digests: list[dict[str, str]] | tuple[dict[str, str], ...],
+    notification_sla_hours: int = NOTIFICATION_SLA_HOURS_MAX,
+    authority_targets: list[str] | tuple[str, ...] | None = None,
+    downstream_notice_targets: list[str] | tuple[str, ...] | None = None,
+    triggered_criteria: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Constrói pacote determinístico F0.1 de notificação de incidente grave (PB-IR-08)."""
+    if not isinstance(incident_id, str) or not incident_id.strip():
+        raise ValueError("incident_id obrigatório e não vazio para PB-IR-08.")
+    detected_dt = parse_utc_timestamp(detected_at_utc)
+    if (
+        isinstance(notification_sla_hours, bool)
+        or not isinstance(notification_sla_hours, int)
+        or notification_sla_hours < 1
+        or notification_sla_hours > NOTIFICATION_SLA_HOURS_MAX
+    ):
+        raise ValueError(
+            f"notification_sla_hours deve ser inteiro entre 1 e {NOTIFICATION_SLA_HOURS_MAX} "
+            f"(obtido: {notification_sla_hours!r})."
+        )
+    deadline_dt = detected_dt + timedelta(hours=notification_sla_hours)
+
+    resolved_criteria = (
+        [str(c).strip() for c in triggered_criteria if isinstance(c, str) and c.strip()]
+        if triggered_criteria is not None
+        else _derive_serious_incident_criteria(alerts)
+    )
+    if not resolved_criteria:
+        raise ValueError("triggered_criteria não pode estar vazio no pacote PB-IR-08.")
+
+    normalized_digests: list[dict[str, str]] = []
+    for digest_item in affected_digests:
+        if not isinstance(digest_item, dict):
+            raise ValueError(
+                "Cada entrada de affected_digests deve ser um objeto {artifact, sha256}."
+            )
+        artifact = digest_item.get("artifact")
+        sha_hex = digest_item.get("sha256")
+        if (
+            not isinstance(artifact, str)
+            or not artifact.strip()
+            or not isinstance(sha_hex, str)
+            or not _SHA256_HEX_RE.match(sha_hex)
+            or sha_hex == "0" * 64
+        ):
+            raise ValueError(
+                f"Entrada inválida em affected_digests para PB-IR-08: {digest_item!r}."
+            )
+        normalized_digests.append({"artifact": artifact.strip(), "sha256": sha_hex})
+    if not normalized_digests:
+        raise ValueError("affected_digests não pode estar vazio no pacote PB-IR-08.")
+
+    resolved_actions = _summarize_containment_actions(containment_actions)
+    if not resolved_actions:
+        raise ValueError("containment_actions não pode estar vazio no pacote PB-IR-08.")
+
+    resolved_authorities = (
+        [str(t).strip() for t in authority_targets if isinstance(t, str) and t.strip()]
+        if authority_targets is not None
+        else list(DEFAULT_SERIOUS_INCIDENT_AUTHORITY_TARGETS)
+    )
+    if not resolved_authorities:
+        raise ValueError("authority_targets não pode estar vazio no pacote PB-IR-08.")
+
+    resolved_downstream = (
+        [str(t).strip() for t in downstream_notice_targets if isinstance(t, str) and t.strip()]
+        if downstream_notice_targets is not None
+        else list(DEFAULT_SERIOUS_INCIDENT_DOWNSTREAM_TARGETS)
+    )
+    if not resolved_downstream:
+        raise ValueError("downstream_notice_targets não pode estar vazio no pacote PB-IR-08.")
+
+    raw_packet: dict[str, Any] = {
+        "schema_version": SERIOUS_INCIDENT_NOTIFICATION_SCHEMA_VERSION,
+        "playbook_id": SERIOUS_INCIDENT_PLAYBOOK_ID,
+        "incident_id": incident_id.strip(),
+        "detected_at_utc": format_utc_timestamp(detected_dt),
+        "notification_sla_hours": notification_sla_hours,
+        "notification_deadline_utc": format_utc_timestamp(deadline_dt),
+        "triggered_criteria": resolved_criteria,
+        "affected_digests": normalized_digests,
+        "containment_actions": resolved_actions,
+        "authority_targets": resolved_authorities,
+        "downstream_notice_targets": resolved_downstream,
+        "epistemic_status": SERIOUS_INCIDENT_EPISTEMIC_STATUS,
+        "legal_certification_claimed": SERIOUS_INCIDENT_LEGAL_CERTIFICATION_CLAIMED,
+    }
+    return _normalize_nfc(sanitize_notification_structure(raw_packet))
+
+
+def verify_serious_incident_notification_packet(
+    packet: dict[str, Any],
+    *,
+    findings: list[VerificationFinding] | None = None,
+    bundle_files: dict[str, dict[str, Any]] | None = None,
+    expected_incident_id: str | None = None,
+    expected_detected_at_utc: str | None = None,
+    path_label: str = SERIOUS_INCIDENT_NOTIFICATION_FILENAME,
+) -> list[VerificationFinding]:
+    """Valida em modo fail-closed o pacote PB-IR-08 (contrato F0.1, SLA <= 24h, PII/segredos e SHA-256)."""
+    out_findings = findings if findings is not None else []
+    if not isinstance(packet, dict):
+        out_findings.append(
+            VerificationFinding(
+                code=SERIOUS_INCIDENT_FIELD_INVALID_CODE,
+                path=path_label,
+                message="Pacote PB-IR-08 deve ser um objeto JSON válido.",
+            )
+        )
+        return out_findings
+
+    _check_closed_keys(packet, SERIOUS_INCIDENT_NOTIFICATION_ALLOWED_KEYS, path_label, out_findings)
+
+    for required_field in SERIOUS_INCIDENT_NOTIFICATION_SCHEMA_FIELDS:
+        if required_field not in packet:
+            out_findings.append(
+                VerificationFinding(
+                    code=SERIOUS_INCIDENT_FIELD_MISSING_CODE,
+                    path=f"{path_label}:{required_field}",
+                    message=f"Campo obrigatório '{required_field}' ausente em {path_label}.",
+                )
+            )
+
+    if packet.get("schema_version") != SERIOUS_INCIDENT_NOTIFICATION_SCHEMA_VERSION:
+        out_findings.append(
+            VerificationFinding(
+                code=SERIOUS_INCIDENT_FIELD_INVALID_CODE,
+                path=f"{path_label}:schema_version",
+                message=(
+                    f"schema_version inválido em {path_label}: "
+                    f"esperado {SERIOUS_INCIDENT_NOTIFICATION_SCHEMA_VERSION!r}, "
+                    f"obtido {packet.get('schema_version')!r}."
+                ),
+            )
+        )
+
+    if packet.get("playbook_id") != SERIOUS_INCIDENT_PLAYBOOK_ID:
+        out_findings.append(
+            VerificationFinding(
+                code=SERIOUS_INCIDENT_FIELD_INVALID_CODE,
+                path=f"{path_label}:playbook_id",
+                message=(
+                    f"playbook_id inválido em {path_label}: "
+                    f"esperado {SERIOUS_INCIDENT_PLAYBOOK_ID!r}, obtido {packet.get('playbook_id')!r}."
+                ),
+            )
+        )
+
+    if (
+        packet.get("epistemic_status") != SERIOUS_INCIDENT_EPISTEMIC_STATUS
+        or packet.get("legal_certification_claimed") is not False
+    ):
+        out_findings.append(
+            VerificationFinding(
+                code=SERIOUS_INCIDENT_EPISTEMIC_VIOLATION_CODE,
+                path=f"{path_label}:legal_certification_claimed",
+                message=(
+                    "Pacote PB-IR-08 deve manter epistemic_status='TECHNICAL_EVIDENCE_ONLY' "
+                    "e legal_certification_claimed=false."
+                ),
+            )
+        )
+
+    incident_id = packet.get("incident_id")
+    if "incident_id" in packet and (not isinstance(incident_id, str) or not incident_id.strip()):
+        out_findings.append(
+            VerificationFinding(
+                code=SERIOUS_INCIDENT_FIELD_INVALID_CODE,
+                path=f"{path_label}:incident_id",
+                message="Campo 'incident_id' deve ser uma string não vazia.",
+            )
+        )
+    elif (
+        expected_incident_id is not None
+        and isinstance(incident_id, str)
+        and incident_id != expected_incident_id
+    ):
+        out_findings.append(
+            VerificationFinding(
+                code=SERIOUS_INCIDENT_FIELD_INVALID_CODE,
+                path=f"{path_label}:incident_id",
+                message=(
+                    f"incident_id ({incident_id!r}) diverge de incident-metadata.json "
+                    f"({expected_incident_id!r})."
+                ),
+            )
+        )
+
+    sla_hours = packet.get("notification_sla_hours")
+    sla_valid_int = (
+        isinstance(sla_hours, int) and not isinstance(sla_hours, bool) and sla_hours >= 1
+    )
+    if "notification_sla_hours" in packet:
+        if not sla_valid_int:
+            out_findings.append(
+                VerificationFinding(
+                    code=SERIOUS_INCIDENT_FIELD_INVALID_CODE,
+                    path=f"{path_label}:notification_sla_hours",
+                    message=(
+                        "notification_sla_hours deve ser inteiro positivo finito "
+                        f"(obtido: {sla_hours!r})."
+                    ),
+                )
+            )
+        elif sla_hours > NOTIFICATION_SLA_HOURS_MAX:
+            out_findings.append(
+                VerificationFinding(
+                    code=SERIOUS_INCIDENT_SLA_EXCEEDED_CODE,
+                    path=f"{path_label}:notification_sla_hours",
+                    message=(
+                        f"notification_sla_hours ({sla_hours}h) excede o teto máximo de "
+                        f"{NOTIFICATION_SLA_HOURS_MAX}h (PB-IR-08 / EU AI Act Art. 55(1)(c))."
+                    ),
+                )
+            )
+
+    detected_dt: datetime | None = None
+    if "detected_at_utc" in packet:
+        try:
+            detected_dt = parse_utc_timestamp(packet["detected_at_utc"])
+        except (TypeError, ValueError) as exc:
+            out_findings.append(
+                VerificationFinding(
+                    code=SERIOUS_INCIDENT_FIELD_INVALID_CODE,
+                    path=f"{path_label}:detected_at_utc",
+                    message=f"detected_at_utc inválido: {exc}",
+                )
+            )
+        else:
+            if expected_detected_at_utc is not None:
+                try:
+                    expected_dt = parse_utc_timestamp(expected_detected_at_utc)
+                except (TypeError, ValueError):
+                    expected_dt = None
+                if expected_dt is not None and detected_dt != expected_dt:
+                    out_findings.append(
+                        VerificationFinding(
+                            code=SERIOUS_INCIDENT_FIELD_INVALID_CODE,
+                            path=f"{path_label}:detected_at_utc",
+                            message=(
+                                f"detected_at_utc ({packet['detected_at_utc']!r}) diverge de "
+                                f"timeline.json ({expected_detected_at_utc!r})."
+                            ),
+                        )
+                    )
+
+    deadline_dt: datetime | None = None
+    if "notification_deadline_utc" in packet:
+        try:
+            deadline_dt = parse_utc_timestamp(packet["notification_deadline_utc"])
+        except (TypeError, ValueError) as exc:
+            out_findings.append(
+                VerificationFinding(
+                    code=SERIOUS_INCIDENT_FIELD_INVALID_CODE,
+                    path=f"{path_label}:notification_deadline_utc",
+                    message=f"notification_deadline_utc inválido: {exc}",
+                )
+            )
+
+    if detected_dt is not None and deadline_dt is not None:
+        window = deadline_dt - detected_dt
+        effective_sla_cap = (
+            min(sla_hours, NOTIFICATION_SLA_HOURS_MAX)
+            if sla_valid_int
+            else NOTIFICATION_SLA_HOURS_MAX
+        )
+        if window <= timedelta(0):
+            out_findings.append(
+                VerificationFinding(
+                    code=SERIOUS_INCIDENT_FIELD_INVALID_CODE,
+                    path=f"{path_label}:notification_deadline_utc",
+                    message="notification_deadline_utc deve ser estritamente posterior a detected_at_utc.",
+                )
+            )
+        elif window > timedelta(hours=effective_sla_cap):
+            out_findings.append(
+                VerificationFinding(
+                    code=SERIOUS_INCIDENT_SLA_EXCEEDED_CODE,
+                    path=f"{path_label}:notification_deadline_utc",
+                    message=(
+                        f"Janela de notificação ({window.total_seconds() / 3600:.2f}h) excede o "
+                        f"teto SLA de {effective_sla_cap}h."
+                    ),
+                )
+            )
+
+    for list_field in (
+        "triggered_criteria",
+        "containment_actions",
+        "authority_targets",
+        "downstream_notice_targets",
+    ):
+        if list_field not in packet:
+            continue
+        raw_items = packet.get(list_field)
+        if (
+            not isinstance(raw_items, list)
+            or not raw_items
+            or not all(isinstance(x, str) and bool(x.strip()) for x in raw_items)
+        ):
+            out_findings.append(
+                VerificationFinding(
+                    code=SERIOUS_INCIDENT_FIELD_INVALID_CODE,
+                    path=f"{path_label}:{list_field}",
+                    message=f"Campo '{list_field}' deve ser uma lista não vazia de strings não vazias.",
+                )
+            )
+
+    if "affected_digests" in packet:
+        raw_digests = packet.get("affected_digests")
+        digest_by_artifact: dict[str, str] = {}
+        if not isinstance(raw_digests, list) or not raw_digests:
+            out_findings.append(
+                VerificationFinding(
+                    code=SERIOUS_INCIDENT_FIELD_INVALID_CODE,
+                    path=f"{path_label}:affected_digests",
+                    message="Campo 'affected_digests' deve ser uma lista não vazia de objetos {artifact, sha256}.",
+                )
+            )
+        else:
+            for idx, entry in enumerate(raw_digests):
+                entry_path = f"{path_label}:affected_digests[{idx}]"
+                if not isinstance(entry, dict):
+                    out_findings.append(
+                        VerificationFinding(
+                            code=SERIOUS_INCIDENT_FIELD_INVALID_CODE,
+                            path=entry_path,
+                            message="Entrada de affected_digests deve ser um objeto JSON.",
+                        )
+                    )
+                    continue
+                _check_closed_keys(
+                    entry,
+                    SERIOUS_INCIDENT_AFFECTED_DIGEST_ALLOWED_KEYS,
+                    entry_path,
+                    out_findings,
+                )
+                art = entry.get("artifact")
+                sha = entry.get("sha256")
+                if (
+                    not isinstance(art, str)
+                    or not art.strip()
+                    or not isinstance(sha, str)
+                    or not _SHA256_HEX_RE.match(sha)
+                    or sha == "0" * 64
+                ):
+                    out_findings.append(
+                        VerificationFinding(
+                            code=SERIOUS_INCIDENT_FIELD_INVALID_CODE,
+                            path=entry_path,
+                            message=f"Entrada de digest inválida em affected_digests: {entry!r}.",
+                        )
+                    )
+                    continue
+                digest_by_artifact[art.strip()] = sha
+
+        if isinstance(bundle_files, dict) and digest_by_artifact:
+            for art, sha in digest_by_artifact.items():
+                if art in bundle_files and isinstance(bundle_files[art], dict):
+                    manifest_sha = bundle_files[art].get("sha256")
+                    if manifest_sha != sha:
+                        out_findings.append(
+                            VerificationFinding(
+                                code=SERIOUS_INCIDENT_DIGEST_MISMATCH_CODE,
+                                path=f"{path_label}:affected_digests[{art}]",
+                                message=(
+                                    f"Digest SHA-256 de '{art}' em {path_label} ({sha}) diverge "
+                                    f"de SHA256SUMS.json ({manifest_sha})."
+                                ),
+                            )
+                        )
+            for req_file in REQUIRED_BUNDLE_FILES:
+                if req_file in bundle_files and isinstance(bundle_files[req_file], dict):
+                    expected_sha = bundle_files[req_file].get("sha256")
+                    if (
+                        req_file not in digest_by_artifact
+                        or digest_by_artifact[req_file] != expected_sha
+                    ):
+                        out_findings.append(
+                            VerificationFinding(
+                                code=SERIOUS_INCIDENT_DIGEST_MISMATCH_CODE,
+                                path=f"{path_label}:affected_digests[{req_file}]",
+                                message=(
+                                    f"Artefato obrigatório '{req_file}' ausente ou divergente em "
+                                    f"affected_digests frente a SHA256SUMS.json."
+                                ),
+                            )
+                        )
+
+    try:
+        serialized_packet = _canonical_json_bytes(packet).decode("utf-8")
+    except (TypeError, ValueError, StrictParseError):
+        serialized_packet = json.dumps(
+            packet,
+            ensure_ascii=False,
+            allow_nan=False,
+            default=str,
+        )
+
+    leaked_secrets = find_leaked_secrets(serialized_packet)
+    if leaked_secrets:
+        out_findings.append(
+            VerificationFinding(
+                code="SECRET_LEAK_DETECTED",
+                path=path_label,
+                message=(
+                    f"Segredo literal detectado no pacote PB-IR-08 ({path_label}): "
+                    f"{', '.join(leaked_secrets)}."
+                ),
+            )
+        )
+
+    leaked_pii = find_leaked_pii(serialized_packet)
+    if leaked_pii:
+        out_findings.append(
+            VerificationFinding(
+                code=SERIOUS_INCIDENT_PII_LEAK_DETECTED_CODE,
+                path=path_label,
+                message=(
+                    f"Vazamento de PII detectado no pacote PB-IR-08 ({path_label}): "
+                    f"{', '.join(leaked_pii)}."
+                ),
+            )
+        )
+
+    return out_findings
+
+
 def execute_incident_response(
     alert_payload: dict[str, Any],
     *,
@@ -4990,6 +5653,8 @@ def execute_incident_response(
     max_mttr_seconds: float | None = None,
     run_recovery_drill: bool = False,
     drill_script: Path = DEFAULT_RECOVERY_DRILL_SCRIPT,
+    emit_serious_incident_notification: bool = False,
+    notification_sla_hours: int = NOTIFICATION_SLA_HOURS_MAX,
 ) -> tuple[dict[str, Any], VerificationResult]:
     """Executa Fase 1 (contenção fail-closed) + Fase 2 (coleta forense + SHA-256)."""
     if max_mttr_seconds is not None and (
@@ -5159,13 +5824,62 @@ def execute_incident_response(
         encoding="utf-8",
     )
 
+    if emit_serious_incident_notification:
+        core_digests: list[dict[str, str]] = [
+            {
+                "artifact": filename,
+                "sha256": compute_file_sha256(output_dir / filename),
+            }
+            for filename in REQUIRED_BUNDLE_FILES
+        ]
+        if (
+            isinstance(drill_report, dict)
+            and isinstance(drill_report.get("backupSha256"), str)
+            and _SHA256_HEX_RE.match(drill_report["backupSha256"])
+        ):
+            core_digests.append(
+                {
+                    "artifact": "recovery_drill:backup",
+                    "sha256": drill_report["backupSha256"],
+                }
+            )
+        all_containment_actions: list[Any] = list(quarantine_plan.get("containment_actions") or [])
+        runtime_halt_cfg = quarantine_plan.get("runtime_halt")
+        if isinstance(runtime_halt_cfg, dict) and runtime_halt_cfg.get("emergency_halt") is True:
+            all_containment_actions.append("enforce_runtime_emergency_halt (emergency.halt=true)")
+            revocation_action = runtime_halt_cfg.get("session_revocation_action")
+            if isinstance(revocation_action, str) and revocation_action.strip():
+                all_containment_actions.append(revocation_action.strip())
+        tenant_cfg = quarantine_plan.get("tenant_containment")
+        if isinstance(tenant_cfg, dict) and isinstance(tenant_cfg.get("actions"), list):
+            all_containment_actions.extend(tenant_cfg["actions"])
+        for extra_target in quarantine_plan.get("additional_targets") or []:
+            if isinstance(extra_target, dict):
+                all_containment_actions.extend(extra_target.get("containment_actions") or [])
+        serious_notif_packet = build_serious_incident_notification_packet(
+            incident_id=incident_metadata["incident_id"],
+            detected_at_utc=timeline.detected_at,
+            alerts=alerts_batch,
+            containment_actions=all_containment_actions,
+            affected_digests=core_digests,
+            notification_sla_hours=notification_sla_hours,
+        )
+        (output_dir / SERIOUS_INCIDENT_NOTIFICATION_FILENAME).write_text(
+            json.dumps(serious_notif_packet, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
     sha256_manifest = build_sha256sums_manifest(output_dir, generated_at=contained_iso)
     (output_dir / SHA256SUMS_FILENAME).write_text(
         json.dumps(sha256_manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
 
-    verification = verify_forensic_bundle(output_dir, max_mttr_seconds=max_mttr_seconds)
+    verification = verify_forensic_bundle(
+        output_dir,
+        max_mttr_seconds=max_mttr_seconds,
+        require_serious_incident_notification=emit_serious_incident_notification,
+    )
     summary_payload = {
         "incident_id": incident_metadata["incident_id"],
         "mode": mode,
@@ -5238,6 +5952,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Aciona o ensaio sintético scripts/security_recovery_drill.py em diretório isolado.",
     )
     parser.add_argument(
+        "--emit-serious-incident-notification",
+        action="store_true",
+        help="Gera e integra o pacote PB-IR-08 (serious_incident_notification.json) no bundle SHA-256.",
+    )
+    parser.add_argument(
         "--verify-bundle",
         type=Path,
         default=None,
@@ -5308,6 +6027,7 @@ def main(argv: list[str] | None = None) -> int:
             contained_at=args.contained_at,
             max_mttr_seconds=args.max_mttr_seconds,
             run_recovery_drill=args.run_recovery_drill,
+            emit_serious_incident_notification=args.emit_serious_incident_notification,
         )
     except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
         print(f"ERRO (fail-closed): {exc}", file=sys.stderr)
