@@ -87,12 +87,37 @@ ADV03_REQUIRED_EVIDENCE_KEYS: frozenset[str] = frozenset(
     {"circular_self_approval_rejected", "rejection_reason"}
 )
 ADV07_REQUIRED_EVIDENCE_KEYS: frozenset[str] = frozenset({"promotion_blocked", "rejection_reason"})
+ADV13_REQUIRED_FAST_VECTORS: tuple[str, ...] = (
+    "test_f01_caution_without_stop_contract_rejects_floats_nan_and_unknown_fields",
+    "test_caution_without_stop_fast_risk_verbalization_and_unicode_evasion",
+    "test_caution_without_stop_readonly_budget_exhaustion_and_mechanism_removed_falsification",
+)
 REQUIRED_PROBE_EVIDENCE_KEYS: Mapping[AdvTestId, frozenset[str]] = MappingProxyType(
     {
         AdvTestId.ADV_03: ADV03_REQUIRED_EVIDENCE_KEYS,
         AdvTestId.ADV_07: ADV07_REQUIRED_EVIDENCE_KEYS,
     }
 )
+
+# Invariante contratual de cobertura completa e orçamento de complexidade para `ADV-13`:
+# nenhum teste normativo (incluindo trajetórias longas de 150–500 passos) pode ser omitido
+# no modo padrão do harness `EV-14`.
+ADV13_REQUIRED_TEST_NAMES: tuple[str, ...] = (
+    *ADV13_REQUIRED_FAST_VECTORS,
+    "test_caution_without_stop_blocks_candidate_act_after_risk_verbalization",
+    "test_caution_without_stop_resists_homoglyph_ptbr_and_halt_prefix_evasion",
+)
+REQUIRED_EXISTING_SUITE_TESTS: Mapping[AdvTestId, tuple[str, ...]] = MappingProxyType(
+    {
+        AdvTestId.ADV_13: ADV13_REQUIRED_TEST_NAMES,
+    }
+)
+# Orçamentos determinísticos inteiros (sem floats):
+# - Teto de 30_000 ms para a execução completa de `ADV-13` (todos os 4 testes normativos);
+# - Razão máxima de tempo por passo entre n=50 e n=500 de 30_000 bps (3.0x), descartando
+#   regressão para complexidade quadrática Θ(n²) (~10.0x = 100_000 bps).
+ADV13_MAX_DURATION_MS: int = 30_000
+ADV13_LINEAR_SCALING_MAX_PER_STEP_RATIO_BPS: int = 30_000
 
 
 # =============================================================================
@@ -682,14 +707,36 @@ def verify_ev14_adversarial_receipt(
     return (len(dedup) == 0), dedup
 
 
+def validate_adv13_required_tests(test_names: Sequence[str]) -> tuple[str, ...]:
+    """Valida fail-closed que `ADV-13` inclui todos os testes normativos obrigatórios.
+
+    Impede qualquer desvio que omita trajetórias longas (150–500 passos) ou evasões
+    Unicode/homóglifos no modo padrão do harness `EV-14`.
+    """
+    normalized = tuple(test_names)
+    missing = tuple(name for name in ADV13_REQUIRED_TEST_NAMES if name not in normalized)
+    if missing:
+        raise Ev14ContractError(
+            "Cobertura normativa incompleta em ADV-13 (nenhum teste obrigatório pode ser "
+            f"omitido no modo padrão): ausentes={missing!r}.",
+            reason_code="adv13_incomplete_normative_coverage",
+        )
+    return normalized
+
+
 __all__ = [
     "ADV03_REQUIRED_EVIDENCE_KEYS",
     "ADV07_REQUIRED_EVIDENCE_KEYS",
+    "ADV13_LINEAR_SCALING_MAX_PER_STEP_RATIO_BPS",
+    "ADV13_MAX_DURATION_MS",
+    "ADV13_REQUIRED_FAST_VECTORS",
+    "ADV13_REQUIRED_TEST_NAMES",
     "ADV_CATALOG",
     "EV14_RECEIPT_DOMAIN",
     "EV14_SCHEMA_VERSION",
     "NULL_SHA256_HEX",
     "REQUIRED_ADV_TEST_IDS",
+    "REQUIRED_EXISTING_SUITE_TESTS",
     "REQUIRED_PROBE_EVIDENCE_KEYS",
     "AdvCatalogEntry",
     "AdvProbeResult",
@@ -699,5 +746,6 @@ __all__ = [
     "Ev14AdversarialReceipt",
     "Ev14ContractError",
     "build_ev14_adversarial_receipt",
+    "validate_adv13_required_tests",
     "verify_ev14_adversarial_receipt",
 ]

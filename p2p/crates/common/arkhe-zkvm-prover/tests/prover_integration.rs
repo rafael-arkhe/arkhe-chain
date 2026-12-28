@@ -1142,3 +1142,130 @@ async fn test_bonsai_client_rejects_ssrf_presigned_url_302_and_oversized_body() 
         server.await.unwrap();
     }
 }
+
+#[cfg(feature = "bonsai")]
+#[tokio::test]
+async fn bonsai_responses_reject_unknown_fields() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let batch = build_sdk_settlement_batch();
+    let prover_preflight = EmbeddedZkvmProver::new(ProverConfig::local()).unwrap();
+    let expected_journal = prover_preflight
+        .preflight(&GuestRequest::SettlementBatch(batch.clone()))
+        .unwrap();
+
+    // Testa injeção de campo desconhecido em cada um dos 6 schemas Deserialize de bonsai.rs:
+    // 0: UploadRes, 1: CreateSessionRes, 2: SessionStatusRes,
+    // 3: SnarkStatusRes, 4: SnarkReceiptPayload, 5: Groth16SealJson.
+    for stage in 0..6usize {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_for_server = base_url.clone();
+        let journal_for_server = expected_journal.clone();
+
+        let expected_reqs = match stage {
+            0 => 2, // GET /images/upload + GET /inputs/upload (UploadRes)
+            1 => 4, // + PUT /put-input + POST /sessions/create (CreateSessionRes)
+            2 => 5, // + GET /sessions/status/sess-1 (SessionStatusRes)
+            _ => 7, // + POST /snark/create + GET /snark/status/snark-1 (SnarkStatusRes / SnarkReceiptPayload / Groth16SealJson)
+        };
+
+        let server = tokio::spawn(async move {
+            for _ in 0..expected_reqs {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or_default();
+
+                let (status, body) = if first_line.starts_with("GET /images/upload/") {
+                    ("204 No Content", String::new())
+                } else if first_line.starts_with("GET /inputs/upload") {
+                    let mut obj = serde_json::json!({
+                        "url": format!("{base_for_server}/put-input"),
+                        "uuid": "inp-1"
+                    });
+                    if stage == 0 {
+                        obj["unexpected_field"] = serde_json::json!("injected");
+                    }
+                    ("200 OK", obj.to_string())
+                } else if first_line.starts_with("PUT /put-input") {
+                    ("200 OK", String::new())
+                } else if first_line.starts_with("POST /sessions/create") {
+                    let mut obj = serde_json::json!({ "uuid": "sess-1" });
+                    if stage == 1 {
+                        obj["unexpected_field"] = serde_json::json!("injected");
+                    }
+                    ("200 OK", obj.to_string())
+                } else if first_line.starts_with("GET /sessions/status/sess-1") {
+                    let mut obj = serde_json::json!({ "status": "SUCCEEDED" });
+                    if stage == 2 {
+                        obj["unexpected_field"] = serde_json::json!("injected");
+                    }
+                    ("200 OK", obj.to_string())
+                } else if first_line.starts_with("POST /snark/create") {
+                    (
+                        "200 OK",
+                        serde_json::json!({ "uuid": "snark-1" }).to_string(),
+                    )
+                } else if first_line.starts_with("GET /snark/status/snark-1") {
+                    let word = vec![1u8; 32];
+                    let mut snark = serde_json::json!({
+                        "a": [word, word],
+                        "b": [[word, word], [word, word]],
+                        "c": [word, word]
+                    });
+                    if stage == 5 {
+                        snark["unexpected_field"] = serde_json::json!("injected");
+                    }
+                    let mut output = serde_json::json!({
+                        "snark": snark,
+                        "journal": journal_for_server
+                    });
+                    if stage == 4 {
+                        output["unexpected_field"] = serde_json::json!("injected");
+                    }
+                    let mut root = serde_json::json!({
+                        "status": "SUCCEEDED",
+                        "output": output
+                    });
+                    if stage == 3 {
+                        root["unexpected_field"] = serde_json::json!("injected");
+                    }
+                    ("200 OK", root.to_string())
+                } else {
+                    ("404 Not Found", String::new())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut cfg = ProverConfig::bonsai(&base_url, "test-api-key");
+        if let arkhe_zkvm_prover::ProverBackend::Bonsai {
+            ref mut poll_interval_ms,
+            ..
+        } = cfg.backend
+        {
+            *poll_interval_ms = 10;
+        }
+        let prover = EmbeddedZkvmProver::new(cfg).unwrap();
+        let err = prover
+            .prove_settlement_batch(batch.clone())
+            .await
+            .expect_err(&format!(
+                "resposta Bonsai com campo desconhecido no estágio {stage} deve falhar fail-closed"
+            ));
+        assert!(
+            matches!(err, ProverError::BonsaiHttp(ref msg) if msg.contains("unknown field")),
+            "esperado BonsaiHttp com 'unknown field' no estágio {stage}, obtido: {err:?}"
+        );
+        server.await.unwrap();
+    }
+}
