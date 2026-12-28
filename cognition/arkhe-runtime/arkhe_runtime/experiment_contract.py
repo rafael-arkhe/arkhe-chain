@@ -12,10 +12,8 @@ avaliação independente e evidência verificável sob uma única fonte canônic
 
 from __future__ import annotations
 
-import decimal
 import hashlib
 import hmac
-import json
 import math
 import os
 import re
@@ -25,7 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 if TYPE_CHECKING:
     from arkhe_runtime.aaca_algorithm_card import AlgorithmCardV1
@@ -106,11 +104,25 @@ from arkhe_runtime.eval_receipt import (
 from arkhe_runtime.eval_receipt import (
     verify_numeric_within_tolerance as verify_numeric_within_tolerance,
 )
+from arkhe_runtime.f01_jcs_core import (
+    JCS_MAX_SAFE_INT as JCS_MAX_SAFE_INT,
+)
+from arkhe_runtime.f01_jcs_core import (
+    F01JcsCanonicalizationError,
+)
+from arkhe_runtime.f01_jcs_core import (
+    jcs_canonical_bytes as _core_jcs_canonical_bytes,
+)
+from arkhe_runtime.f01_jcs_core import (
+    sha256_jcs_canonical as _core_sha256_jcs_canonical,
+)
+from arkhe_runtime.f01_jcs_core import (
+    strict_json_loads as _core_strict_json_loads,
+)
 
 EXPERIMENT_CONTRACT_SCHEMA_VERSION = "arkhe.f1.experiment-contract.v1"
 COGNITIVE_PREREG_SCHEMA_VERSION = "arkhe.f1.cognitive-prereg.v1"
 PREREG_JCS_GOLDEN_VECTOR_SCHEMA_VERSION = "arkhe.f1.prereg-jcs-golden-vector.v1"
-JCS_MAX_SAFE_INT = 9_007_199_254_740_991
 HARNESS_ATTRIBUTION_SCHEMA_VERSION = "arkhe.f1.harness-attribution-summary.v1"
 HARNESS_EVOLUTION_CONTRACT_SCHEMA_VERSION = "arkhe.f1.harness-evolution-contract.v1"
 HARNESS_SELECTION_VERDICT_SCHEMA_VERSION = "arkhe.f1.harness-selection-verdict.v1"
@@ -668,232 +680,36 @@ def _normalize_prereg_thresholds(thresholds: Mapping[str, float]) -> dict[str, f
     return normalized
 
 
-def _jcs_encode_number(value: int | float) -> str:
-    """Serializa número JSON segundo ECMAScript `Number::toString` (RFC 8785 §3.2.2.3)."""
-    if isinstance(value, bool):
-        raise ExperimentContractError(
-            f"Booleano não é número JCS válido: {value!r}",
-            reason="unsupported_jcs_value_type",
-            invariant="F0-I03",
-        )
-    if isinstance(value, int):
-        if abs(value) > JCS_MAX_SAFE_INT:
-            raise ExperimentContractError(
-                f"Inteiro fora da faixa segura IEEE-754 (±{JCS_MAX_SAFE_INT}) em JCS: {value!r}",
-                reason="invalid_jcs_unsafe_integer",
-                invariant="F0-I03",
-            )
-        return str(value)
-    if not math.isfinite(value):
-        raise ExperimentContractError(
-            f"Valor numérico não finito (NaN/Inf) proibido em JCS (RFC 8785): {value!r}",
-            reason="invalid_jcs_non_finite_number",
-            invariant="F0-I03",
-        )
-    if value == 0.0:
-        return "0"
-    sign = "-" if value < 0.0 else ""
-    _, digit_tuple, exp = decimal.Decimal(repr(abs(value))).as_tuple()
-    if not isinstance(exp, int):
-        raise ExperimentContractError(
-            f"Valor numérico não finito proibido em JCS (RFC 8785): {value!r}",
-            reason="invalid_jcs_non_finite_number",
-            invariant="F0-I03",
-        )
-    raw_digits = "".join(str(d) for d in digit_tuple)
-    digits = raw_digits.rstrip("0")
-    exp += len(raw_digits) - len(digits)
-    k = len(digits)
-    n = k + exp
-    if k <= n <= 21:
-        return sign + digits + ("0" * (n - k))
-    if 0 < n <= 21:
-        return sign + digits[:n] + "." + digits[n:]
-    if -6 < n <= 0:
-        return sign + "0." + ("0" * (-n)) + digits
-    e = n - 1
-    mantissa = digits if k == 1 else f"{digits[0]}.{digits[1:]}"
-    return f"{sign}{mantissa}e{'+' if e > 0 else '-'}{abs(e)}"
-
-
-def _jcs_normalize_utf8_nfc(text: str) -> str:
-    """Valida codificação UTF-8 estrita e normaliza string em Unicode NFC (UTF-8 -> NFC -> JCS)."""
-    try:
-        text.encode("utf-8", errors="strict")
-    except UnicodeEncodeError as exc:
-        raise ExperimentContractError(
-            f"String inválida em UTF-8 proibida em JCS (RFC 8785): {text!r}",
-            reason="invalid_jcs_utf8_string",
-            invariant="F0-I03",
-        ) from exc
-    return unicodedata.normalize("NFC", text)
-
-
-def _jcs_encode_value(value: Any) -> str:
-    """Serializa valor JSON sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785) com semântica fechada.
-
-    Contrato normativo (`F0-I03`):
-    - Toda string (chave ou valor) deve ser UTF-8 válida e normalizada em Unicode NFC
-      antes da ordenação UTF-16 das chaves e emissão JSON literal;
-    - Colisões de chaves após normalização NFC falham fechado (`ExperimentContractError`);
-    - Objetos não tipados ou placeholders não JSON falham fechado (`unsupported_jcs_value_type`).
-    """
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float)):
-        return _jcs_encode_number(value)
-    if isinstance(value, str):
-        return json.dumps(_jcs_normalize_utf8_nfc(value), ensure_ascii=False)
-    if isinstance(value, (list, tuple)):
-        return "[" + ",".join(_jcs_encode_value(item) for item in value) + "]"
-    if isinstance(value, Mapping):
-        normalized_items: dict[str, Any] = {}
-        for key, item_value in value.items():
-            if not isinstance(key, str):
-                raise ExperimentContractError(
-                    f"Chave de objeto JCS deve ser string: {key!r}",
-                    reason="invalid_jcs_object_key",
-                    invariant="F0-I03",
-                )
-            normalized_key = _jcs_normalize_utf8_nfc(key)
-            if normalized_key in normalized_items:
-                raise ExperimentContractError(
-                    f"Colisão de chaves após normalização NFC em JCS (RFC 8785): {normalized_key!r}",
-                    reason="jcs_nfc_key_collision",
-                    invariant="F0-I03",
-                )
-            normalized_items[normalized_key] = item_value
-        sorted_keys = sorted(normalized_items, key=lambda k: k.encode("utf-16-be"))
-        members = [
-            f"{json.dumps(k, ensure_ascii=False)}:{_jcs_encode_value(normalized_items[k])}"
-            for k in sorted_keys
-        ]
-        return "{" + ",".join(members) + "}"
+def _raise_as_experiment_contract_error(exc: F01JcsCanonicalizationError) -> NoReturn:
     raise ExperimentContractError(
-        f"Tipo não suportado para serialização JCS (RFC 8785): {type(value).__name__}",
-        reason="unsupported_jcs_value_type",
-        invariant="F0-I03",
-    )
+        str(exc),
+        reason=exc.reason,
+        invariant=exc.invariant or "F0-I03",
+    ) from exc
 
 
 def jcs_canonical_bytes(payload: Any) -> bytes:
     """Serializa payload em bytes UTF-8 canônicos sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785)."""
-    return _jcs_encode_value(payload).encode("utf-8")
-
-
-def _validate_strict_json_utf8(value: Any) -> None:
-    """Valida recursivamente que toda string decodificada de JSON é UTF-8 estrita (sem surrogates)."""
-    if isinstance(value, str):
-        try:
-            value.encode("utf-8", errors="strict")
-        except UnicodeEncodeError as exc:
-            raise ExperimentContractError(
-                f"String inválida em UTF-8 proibida na desserialização F0.1: {value!r}",
-                reason="invalid_jcs_utf8_string",
-                invariant="F0-I03",
-            ) from exc
-    elif isinstance(value, list):
-        for item in value:
-            _validate_strict_json_utf8(item)
-    elif isinstance(value, dict):
-        for item in value.values():
-            _validate_strict_json_utf8(item)
+    try:
+        return _core_jcs_canonical_bytes(payload)
+    except F01JcsCanonicalizationError as exc:
+        _raise_as_experiment_contract_error(exc)
 
 
 def strict_json_loads(raw: str) -> Any:
-    """Desserializa JSON estritamente sob disciplina F0.1 (`UTF-8 -> NFC -> JCS`), fail-closed.
-
-    Rejeita com `ExperimentContractError` (`F0-I03`):
-    - entradas que não sejam `str` ou contenham UTF-8 inválido / surrogates isolados;
-    - constantes não finitas (`NaN`, `Infinity`, `-Infinity`) via `parse_constant`;
-    - literais numéricos de overflow IEEE-754 (`1e309`, `-1e309` -> `inf`/`-inf`) via
-      `parse_float` com `reason="invalid_jcs_non_finite_number"` (alinhado ao vetor
-      `TC-166` / `ERR_B22_P06_NON_FINITE` do verificador normativo F0.2 e a
-      `jcs_canonical_bytes()`);
-    - chaves duplicadas exatas ou colisões de chave após normalização Unicode NFC
-      via `object_pairs_hook`;
-    - sintaxe JSON inválida (`json.JSONDecodeError`).
-    """
-    if not isinstance(raw, str):
-        raise ExperimentContractError(
-            f"Entrada JSON estrita F0.1 deve ser str, obtido {type(raw).__name__}",
-            reason="invalid_strict_json_input",
-            invariant="F0-I03",
-        )
+    """Desserializa JSON estritamente sob disciplina F0.1 (`UTF-8 -> NFC -> JCS`), fail-closed."""
     try:
-        raw.encode("utf-8", errors="strict")
-    except UnicodeEncodeError as exc:
-        raise ExperimentContractError(
-            "Entrada JSON inválida em UTF-8 proibida sob disciplina F0.1",
-            reason="invalid_jcs_utf8_string",
-            invariant="F0-I03",
-        ) from exc
-
-    def _reject_non_finite_constant(token: str) -> Any:
-        raise ExperimentContractError(
-            f"Constante JSON não finita proibida sob disciplina F0.1: {token!r}",
-            reason="invalid_jcs_non_finite_number",
-            invariant="F0-I03",
-        )
-
-    def _parse_strict_finite_float(token: str) -> float:
-        val = float(token)
-        if not math.isfinite(val):
-            raise ExperimentContractError(
-                "Literal numérico JSON não finito (overflow IEEE-754) proibido sob disciplina F0.1: "
-                f"{token!r}",
-                reason="invalid_jcs_non_finite_number",
-                invariant="F0-I03",
-            )
-        return val
-
-    def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        seen_raw_keys: set[str] = set()
-        for key, value in pairs:
-            normalized_key = _jcs_normalize_utf8_nfc(key)
-            if key in seen_raw_keys:
-                raise ExperimentContractError(
-                    f"Chave JSON duplicada proibida sob disciplina F0.1: {key!r}",
-                    reason="jcs_duplicate_key",
-                    invariant="F0-I03",
-                )
-            if normalized_key in result:
-                raise ExperimentContractError(
-                    "Colisão de chaves JSON após normalização NFC proibida sob disciplina F0.1: "
-                    f"{normalized_key!r}",
-                    reason="jcs_nfc_key_collision",
-                    invariant="F0-I03",
-                )
-            seen_raw_keys.add(key)
-            result[normalized_key] = value
-        return result
-
-    try:
-        parsed = json.loads(
-            raw,
-            parse_constant=_reject_non_finite_constant,
-            parse_float=_parse_strict_finite_float,
-            object_pairs_hook=_strict_object_pairs_hook,
-        )
-    except ExperimentContractError:
-        raise
-    except json.JSONDecodeError as exc:
-        raise ExperimentContractError(
-            f"JSON inválido sob disciplina F0.1: {exc}",
-            reason="invalid_json_syntax",
-            invariant="F0-I03",
-        ) from exc
-
-    _validate_strict_json_utf8(parsed)
-    return parsed
+        return _core_strict_json_loads(raw)
+    except F01JcsCanonicalizationError as exc:
+        _raise_as_experiment_contract_error(exc)
 
 
 def sha256_jcs_canonical(payload: Any) -> str:
     """Calcula digest SHA-256 (64 hex minúsculos) sobre `UTF-8 -> NFC -> JCS` (RFC 8785) fail-closed."""
-    return hashlib.sha256(jcs_canonical_bytes(payload)).hexdigest()
+    try:
+        return _core_sha256_jcs_canonical(payload)
+    except F01JcsCanonicalizationError as exc:
+        _raise_as_experiment_contract_error(exc)
 
 
 def verify_prereg_jcs_digest(

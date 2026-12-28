@@ -56,12 +56,36 @@
 .auditoria-search input {
   width: 100%;
   margin: 0;
-  padding: 8px 12px 8px 36px;
+  padding: 8px 38px 8px 36px;
   min-height: 38px;
   border-radius: var(--radius-lg);
   background: var(--arkhe-surface-lowest);
   border: 1px solid var(--arkhe-input-border);
   font-size: 13px;
+}
+
+.auditoria-search-clear {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: var(--radius-md);
+  color: var(--arkhe-on-surface-variant);
+  cursor: pointer;
+}
+
+.auditoria-search-clear:hover {
+  color: var(--arkhe-on-surface);
+  background: var(--arkhe-surface-low);
+}
+
+.auditoria-search-clear:focus-visible {
+  outline: 3px solid var(--arkhe-focus-ring);
+  outline-offset: 1px;
+  box-shadow: 0 0 0 2px var(--arkhe-focus-halo);
 }
 
 .auditoria-filter-field {
@@ -759,6 +783,35 @@
 .comparator-select-field select:focus-visible,
 .comparator-layout-tabs button:focus-visible,
 .comparator-changed-only input:focus-visible {
+  outline: 3px solid var(--arkhe-focus-ring);
+  outline-offset: 2px;
+}
+
+.comparator-swap-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 8px 12px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--arkhe-input-border);
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.comparator-swap-btn:hover:not(:disabled) {
+  background: var(--arkhe-surface-low);
+}
+
+.comparator-swap-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.comparator-swap-btn:focus-visible {
   outline: 3px solid var(--arkhe-focus-ring);
   outline-offset: 2px;
 }
