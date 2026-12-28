@@ -17,6 +17,7 @@ Cobre integralmente e de forma fail-closed:
 
 from __future__ import annotations
 
+import json
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -46,6 +47,7 @@ from arkhe_runtime.aaca_f02_verifier import (
     discover_rust_f02_cli_binary,
     serialize_matrix_canonical_bytes,
 )
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -210,6 +212,9 @@ def test_f02_canonicalization_b22_b27_parity_between_python_and_rust() -> None:
         b'{"x":1e-400}',
         b'{"x":1e309}',
         b'{"x":9007199254740992}',
+        b'{"x":9007199254740993}',
+        b'{"x":1e16}',
+        b'{"x":1e20}',
         b"\xff\xfe",
         b'{"bad":"\\uD800"}',
     ]
@@ -608,3 +613,112 @@ def test_f02_validates_all_five_aaca_f0_v1_schema_contracts_with_parity() -> Non
         assert all(
             (not r.ok) and r.rejection_code == "ERR_F00_SCHEMA_VIOLATION" for r in results
         ), f"Vetor inválido {label} deveria falhar fechado em todos os verificadores: {results}"
+
+
+def test_f02_exact_binary64_floats_1e16_to_1e20_idempotent_across_verifiers_and_experiment_contract() -> (
+    None
+):
+    """Teste consumidor obrigatório (P8/P13): os três verificadores F0.2 (Python Reference,
+    Clean-Room e Rust Independent) devem aceitar floats 1e16..1e20 e literais inteiros exatos em
+    binary64 de forma idempotente e idêntica a `experiment_contract.jcs_canonical_bytes()`,
+    rejeitando inteiros não-exatos (ex.: 9007199254740993) com `ERR_B22_P08_UNSAFE_INTEGER` e
+    rejeitando valores > 2^53 - 1 em campos `SafeUInt53` F0.0 com `ERR_F00_SCHEMA_VIOLATION`.
+    """
+    verifiers: tuple[F02VerifierProtocol, ...] = (
+        PythonReferenceF02Verifier(),
+        IsolatedCleanRoomF02Verifier(),
+        RustIndependentF02Verifier(_require_rust_f02_cli_binary()),
+    )
+
+    exact_cases: tuple[tuple[bytes, float], ...] = (
+        (b'{"v":1e16}', 1e16),
+        (b'{"v":10000000000000000}', 1e16),
+        (b'{"v":1e17}', 1e17),
+        (b'{"v":1e18}', 1e18),
+        (b'{"v":1e19}', 1e19),
+        (b'{"v":1e20}', 1e20),
+        (b'{"v":100000000000000000000}', 1e20),
+        (b'{"v":-1e16}', -1e16),
+        (b'{"v":-100000000000000000000}', -1e20),
+        (b'{"v":2.5e18}', 2.5e18),
+        (b'{"v":9007199254740992}', float(2**53)),
+        (b'{"v":9007199254740992.0}', float(2**53)),
+    )
+
+    for raw, py_val in exact_cases:
+        expected_jcs = jcs_canonical_bytes({"v": py_val}).decode("utf-8")
+        results = [v.canonicalize_json_bytes(raw) for v in verifiers]
+        for v, res in zip(verifiers, results, strict=True):
+            assert res.ok is True, (
+                f"Verificador {v.verifier_id} rejeitou literal binary64 exato {raw!r}: {res}"
+            )
+            assert res.canonical_jcs_utf8 == expected_jcs, (
+                f"Divergência JCS vs experiment_contract em {v.verifier_id} para {raw!r}: "
+                f"{res.canonical_jcs_utf8!r} != {expected_jcs!r}"
+            )
+            # Re-parse explícito P13 sobre a saída canônica
+            reparsed = v.canonicalize_json_bytes(expected_jcs.encode("utf-8"))
+            assert reparsed == res, (
+                f"Falha de idempotência P13 em {v.verifier_id} para {expected_jcs!r}: "
+                f"{reparsed} != {res}"
+            )
+        assert len(set(results)) == 1, f"Divergência entre verificadores para {raw!r}: {results}"
+
+    # Inteiros não-exatos em binary64 DEVEM falhar fechado com ERR_B22_P08_UNSAFE_INTEGER
+    non_exact_cases: tuple[bytes, ...] = (
+        b'{"v":9007199254740993}',
+        b'{"v":-9007199254740993}',
+        b'{"v":10000000000000001}',
+        b'{"v":100000000000000000001}',
+    )
+    for raw in non_exact_cases:
+        results = [v.canonicalize_json_bytes(raw) for v in verifiers]
+        for v, res in zip(verifiers, results, strict=True):
+            assert res.ok is False and res.rejection_code == "ERR_B22_P08_UNSAFE_INTEGER", (
+                f"Verificador {v.verifier_id} deveria rejeitar inteiro não-exato {raw!r} "
+                f"com ERR_B22_P08_UNSAFE_INTEGER, obtido: {res}"
+            )
+        assert len(set(results)) == 1
+
+    # Overflow inteiro (> 1.7976931348623157e+308) DEVE falhar fechado com ERR_B22_P06_NON_FINITE
+    overflow_raw = ('{"v":1' + ("0" * 309) + "}").encode("utf-8")
+    overflow_results = [v.canonicalize_json_bytes(overflow_raw) for v in verifiers]
+    for v, res in zip(verifiers, overflow_results, strict=True):
+        assert res.ok is False and res.rejection_code == "ERR_B22_P06_NON_FINITE", (
+            f"Verificador {v.verifier_id} deveria rejeitar overflow inteiro com "
+            f"ERR_B22_P06_NON_FINITE, obtido: {res}"
+        )
+
+    # Em campos SafeUInt53 do schema F0.0, 2^53 (9007199254740992) e 1e16 DEVEM ser rejeitados
+    hex_a = "a" * 64
+    hex_b = "b" * 64
+    hex_c = "c" * 64
+    cause_base = {
+        "schema_version": "arkhe.aaca.cause-resolution-event.v1",
+        "event_id": "123e4567-e89b-42d3-a456-426614174000",
+        "cause_id": "cause-p8-safeuint53",
+        "immutable": True,
+        "introduced_index": 0,
+        "resolved_index": 1,
+        "causal_delta": 1,
+        "tree_size": 9007199254740992,
+        "subject_digest": {
+            "subject_type": "cause_event",
+            "domain_tag": "AACA:SUBJECT:CAUSE_EVENT:v1",
+            "algorithm": "SHA-256",
+            "digest_hex": hex_a,
+        },
+        "prev_state_root": hex_b,
+        "transition_digest": hex_c,
+        "recorded_at_utc": "2026-12-24T12:00:00Z",
+    }
+    for unsafe_tree_size in (9007199254740992, 10000000000000000):
+        f00_raw = json.dumps({**cause_base, "tree_size": unsafe_tree_size}).encode("utf-8")
+        f00_results = [
+            v.canonicalize_json_bytes(f00_raw, validate_f00_schema=True) for v in verifiers
+        ]
+        for v, res in zip(verifiers, f00_results, strict=True):
+            assert res.ok is False and res.rejection_code == "ERR_F00_SCHEMA_VIOLATION", (
+                f"Verificador {v.verifier_id} deveria rejeitar SafeUInt53={unsafe_tree_size} "
+                f"em contrato F0.0 com ERR_F00_SCHEMA_VIOLATION, obtido: {res}"
+            )
