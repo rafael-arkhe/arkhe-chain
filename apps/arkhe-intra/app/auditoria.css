@@ -39,29 +39,9 @@
 }
 
 .auditoria-search {
-  position: relative;
   flex: 1 1 220px;
   min-width: 200px;
-}
-
-.auditoria-search-icon {
-  position: absolute;
-  left: 11px;
-  top: 50%;
-  transform: translateY(-50%);
-  color: var(--arkhe-on-surface-variant);
-  pointer-events: none;
-}
-
-.auditoria-search input {
-  width: 100%;
   margin: 0;
-  padding: 8px 12px 8px 36px;
-  min-height: 38px;
-  border-radius: var(--radius-lg);
-  background: var(--arkhe-surface-lowest);
-  border: 1px solid var(--arkhe-input-border);
-  font-size: 13px;
 }
 
 .auditoria-filter-field {

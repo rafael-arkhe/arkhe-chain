@@ -631,3 +631,60 @@ test('hasActiveAuditFilters evaluates searchInput before debounce and all filter
   assert.equal(hasActiveAuditFilters({ from: '2026-12-01' }), true);
   assert.equal(hasActiveAuditFilters({ to: '2026-12-27' }), true);
 });
+
+test('test_auditoria_uses_search_filter_field_and_has_active_audit_filters', () => {
+  const pageSource = readFileSync(new URL('../app/auditoria/page.tsx', import.meta.url), 'utf8');
+  const cssSource = readFileSync(new URL('../app/auditoria.css', import.meta.url), 'utf8');
+
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bhasActiveAuditFilters\b[^}]*\}\s*from\s*['"]@\/lib\/audit-client['"]/,
+    'app/auditoria/page.tsx deve importar hasActiveAuditFilters de @/lib/audit-client',
+  );
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bSearchFilterField\b[^}]*\}\s*from\s*['"]@\/components\/(?:ui|search-filter-field)['"]/,
+    'app/auditoria/page.tsx deve importar SearchFilterField de @/components/ui ou @/components/search-filter-field',
+  );
+  assert.equal(
+    pageSource.includes('<div className="auditoria-search">'),
+    false,
+    'app/auditoria/page.tsx não deve manter <div className="auditoria-search"> artesanal',
+  );
+  assert.equal(
+    pageSource.includes('auditoria-search-icon'),
+    false,
+    'app/auditoria/page.tsx não deve referenciar auditoria-search-icon legado',
+  );
+  assert.equal(
+    cssSource.includes('.auditoria-search-icon'),
+    false,
+    'app/auditoria.css não deve manter .auditoria-search-icon órfão',
+  );
+  assert.match(
+    pageSource,
+    /const\s+hasFilters\s*=\s*hasActiveAuditFilters\(\s*\{[\s\S]*?\bsearchInput\b[\s\S]*?\bdebouncedSearch\b[\s\S]*?\}\s*\)/,
+    'app/auditoria/page.tsx deve calcular hasFilters via hasActiveAuditFilters considerando searchInput e debouncedSearch',
+  );
+  assert.match(
+    pageSource,
+    /<SearchFilterField[\s\S]*?value=\{searchInput\}[\s\S]*?onChange=\{handleSearchChange\}[\s\S]*?ariaLabel="Buscar evento, recurso ou digest"/,
+    'app/auditoria/page.tsx deve renderizar SearchFilterField canônico vinculado a searchInput e handleSearchChange',
+  );
+
+  const searchHandlerMatch = pageSource.match(
+    /function handleSearchChange\s*\([^)]*\)\s*\{([\s\S]*?)\n  \}/,
+  );
+  assert.ok(searchHandlerMatch, 'app/auditoria/page.tsx deve definir handleSearchChange');
+  const searchHandlerBody = searchHandlerMatch[1];
+  assert.match(
+    searchHandlerBody,
+    /setSearchInput\(nextValue\)/,
+    'handleSearchChange deve atualizar searchInput',
+  );
+  assert.match(
+    searchHandlerBody,
+    /nextValue\.trim\(\)\s*===\s*['"]['"][\s\S]*?setDebouncedSearch\(['"]['"]\)[\s\S]*?setPage\(1\)/,
+    'handleSearchChange deve zerar debouncedSearch e página imediatamente ao limpar a busca',
+  );
+});
