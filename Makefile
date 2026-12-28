@@ -165,9 +165,10 @@ check-hub-drift:
 			--repos rafael-arkhe/arkhe-chain; \
 	fi
 
-# Verificação fail-closed da superfície, núcleo e paridade cross-repo USF P7 (schemas/usf, canon_v1_rc4 e tríade F5)
+# Verificação fail-closed da superfície, núcleo, paridade cross-repo e Checklist AGI 48/O-06 USF P7 (schemas/usf, canon_v1_rc4 e tríade F5)
 verify-usf-p7:
 	PYTHONPATH=python $(PYTEST) python/usf_mvp/tests -q
 	PYTHONPATH=python python3 -O -m pytest python/usf_mvp/tests -q
 	PYTHONPATH=python python3 -m usf_mvp.mvp_runner --verify-p7
 	PYTHONPATH=python python3 -m usf_mvp.mvp_runner --verify-cross-repo-parity
+	PYTHONPATH=python python3 -m usf_mvp.mvp_runner --verify-agi-checklist-o06
