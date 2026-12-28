@@ -164,6 +164,22 @@ REQUIRED_AI_ATLAS_BLINDSPOT_ALERTS: tuple[tuple[str, str], ...] = (
 
 SOC_MITRE_ATLAS_TACTIC_MISSING = "SOC_MITRE_ATLAS_TACTIC_MISSING"
 AM_SOC_INHIBIT_SUPPRESSION = "AM_SOC_INHIBIT_SUPPRESSION"
+PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT = "PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT"
+PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT = "PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT"
+FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING = "FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING"
+FALCO_PMATCH_GLOB_INVALID = "FALCO_PMATCH_GLOB_INVALID"
+FALCO_REQUIRED_PATH_FIELDS: tuple[str, ...] = (
+    "fs.path.name",
+    "fs.path.source",
+    "fs.path.target",
+)
+
+_INTERPOLATED_LABEL_RE = re.compile(r"\$labels\.([a-zA-Z_][a-zA-Z0-9_]*)")
+_PROMQL_SERIES_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"([^"]*)"')
+_FALCO_PMATCH_RE = re.compile(r"\bpmatch\s*\(([^)]*)\)")
+_FALCO_GLOB_CHARS: frozenset[str] = frozenset({"*", "?", "[", "]"})
+_FALCO_SINGLE_PATH_SYSCALL_RE = re.compile(r"\b(?:unlink|unlinkat|truncate)\b")
+_FALCO_RENAME_SYSCALL_RE = re.compile(r"\b(?:rename|renameat|renameat2)\b")
 
 REQUIRED_MITRE_ATLAS_TACTICS: tuple[str, ...] = (
     "collection",
@@ -1260,6 +1276,437 @@ def _find_soc_routes(route_obj: dict[str, Any]) -> list[dict[str, Any]]:
     return matched
 
 
+def _extract_interpolated_labels(annotations: Any) -> set[str]:
+    """Extrai nomes de labels interpolados via `$labels.<nome>` nas annotations de um alerta."""
+    if not isinstance(annotations, dict):
+        return set()
+    found: set[str] = set()
+    for val in annotations.values():
+        if isinstance(val, str):
+            found.update(_INTERPOLATED_LABEL_RE.findall(val))
+    return found
+
+
+def _parse_promql_series_labels(series_spec: str) -> dict[str, str]:
+    """Extrai pares `label="valor"` declarados em uma série de `input_series` do promtool."""
+    brace_start = series_spec.find("{")
+    brace_end = series_spec.rfind("}")
+    if brace_start == -1 or brace_end <= brace_start:
+        return {}
+    body = series_spec[brace_start + 1 : brace_end]
+    return {m.group(1): m.group(2) for m in _PROMQL_SERIES_LABEL_RE.finditer(body)}
+
+
+def _audit_soc_interpolated_label_test_parity(
+    found_alert_rules_by_name: dict[str, dict[str, Any]],
+    soc_test_path: Path,
+    base: Path,
+) -> list[Finding]:
+    """Valida paridade entre `$labels.<label>` interpolados e fixtures em `soc-security-rules.test.yml`."""
+    findings: list[Finding] = []
+    if not soc_test_path.is_file():
+        return [
+            Finding(
+                PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT,
+                _rel(soc_test_path, base),
+                "Suíte promtool `ops/prometheus/soc-security-rules.test.yml` ausente para validar paridade de labels interpolados.",
+            )
+        ]
+
+    try:
+        test_doc = strict_yaml_safe_load(soc_test_path, source=_rel(soc_test_path, base))
+    except (OSError, StrictParseError) as exc:
+        return [
+            Finding(
+                PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT,
+                _rel(soc_test_path, base),
+                f"YAML inválido em soc-security-rules.test.yml: {exc}",
+            )
+        ]
+
+    if not isinstance(test_doc, dict) or not isinstance(test_doc.get("tests"), list):
+        return [
+            Finding(
+                PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT,
+                _rel(soc_test_path, base),
+                "soc-security-rules.test.yml deve declarar lista `tests`.",
+            )
+        ]
+
+    positive_cases_by_alert: dict[str, list[tuple[list[dict[str, str]], list[dict[str, Any]]]]] = {}
+    for block in test_doc.get("tests") or []:
+        if not isinstance(block, dict):
+            continue
+        series_label_maps = [
+            _parse_promql_series_labels(str(entry.get("series", "")))
+            for entry in (block.get("input_series") or [])
+            if isinstance(entry, dict)
+        ]
+        for case in block.get("alert_rule_test") or []:
+            if not isinstance(case, dict):
+                continue
+            alert_name = str(case.get("alertname", "")).strip()
+            exp_alerts = case.get("exp_alerts")
+            if alert_name and isinstance(exp_alerts, list) and exp_alerts:
+                positive_cases_by_alert.setdefault(alert_name, []).append(
+                    (series_label_maps, exp_alerts)
+                )
+
+    for alert_name, rule_obj in found_alert_rules_by_name.items():
+        if not isinstance(rule_obj, dict):
+            continue
+        static_labels = {
+            str(k)
+            for k in (rule_obj.get("labels") or {}).keys()
+            if isinstance(rule_obj.get("labels"), dict)
+        }
+        interpolated = _extract_interpolated_labels(rule_obj.get("annotations")) - static_labels
+        if not interpolated:
+            continue
+
+        cases = positive_cases_by_alert.get(alert_name) or []
+        if not cases:
+            findings.append(
+                Finding(
+                    PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT,
+                    _rel(soc_test_path, base),
+                    (
+                        f"Alerta `{alert_name}` interpola labels {sorted(interpolated)} em "
+                        "`annotations`, mas não possui caso positivo com `exp_alerts` em "
+                        "soc-security-rules.test.yml."
+                    ),
+                )
+            )
+            continue
+
+        for label_name in sorted(interpolated):
+            for series_label_maps, exp_alerts in cases:
+                in_input_series = any(
+                    bool(str(lbls.get(label_name, "")).strip()) for lbls in series_label_maps
+                )
+                in_exp_labels = all(
+                    isinstance(exp, dict)
+                    and isinstance(exp.get("exp_labels"), dict)
+                    and bool(str(exp["exp_labels"].get(label_name, "")).strip())
+                    for exp in exp_alerts
+                )
+                if not in_input_series or not in_exp_labels:
+                    findings.append(
+                        Finding(
+                            PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT,
+                            _rel(soc_test_path, base),
+                            (
+                                f"Deriva de paridade de label: alerta `{alert_name}` interpola "
+                                f"`$labels.{label_name}`, mas o fixture em soc-security-rules.test.yml "
+                                "não fornece esse label em `input_series` e `exp_labels`."
+                            ),
+                        )
+                    )
+                    break
+
+    return findings
+
+
+def audit_soc_producer_label_parity(
+    root: Path, *, base: Path | None = None, require_sources: bool | None = None
+) -> list[Finding]:
+    """Audita paridade entre `$labels.tenant_id` em `ArkheSocRagChaffPoisoningSpike` e o produtor Rust."""
+    if yaml is None:
+        raise RuntimeError("PyYAML é obrigatório para auditar paridade de produtor SOC.")
+    base_dir = root if base is None else base
+    findings: list[Finding] = []
+    soc_rules_path = root / "ops/prometheus/soc-security-rules.yml"
+    telemetry_path = root / "apps/arkhe-ask/src/telemetry.rs"
+    retrieval_path = root / "cognition/arkhe-rag/src/retrieval.rs"
+
+    if not soc_rules_path.is_file():
+        return findings
+
+    must_check_sources = (
+        require_sources
+        if require_sources is not None
+        else (
+            root.resolve() == ROOT.resolve()
+            or (root / "apps").exists()
+            or (root / "cognition").exists()
+        )
+    )
+    if not must_check_sources:
+        return findings
+
+    try:
+        soc_doc = strict_yaml_safe_load(soc_rules_path, source=_rel(soc_rules_path, base_dir))
+    except (OSError, StrictParseError):
+        return findings
+
+    chaff_rule: dict[str, Any] | None = None
+    if isinstance(soc_doc, dict):
+        for grp in soc_doc.get("groups") or []:
+            if not isinstance(grp, dict):
+                continue
+            for rule in grp.get("rules") or []:
+                if isinstance(rule, dict) and rule.get("alert") == "ArkheSocRagChaffPoisoningSpike":
+                    chaff_rule = rule
+                    break
+
+    if chaff_rule is None:
+        return findings
+
+    interpolated = _extract_interpolated_labels(chaff_rule.get("annotations"))
+    if "tenant_id" not in interpolated:
+        return findings
+
+    if not telemetry_path.is_file():
+        findings.append(
+            Finding(
+                PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT,
+                _rel(telemetry_path, base_dir),
+                "Produtor `apps/arkhe-ask/src/telemetry.rs` ausente para validar exportação de `tenant_id` em `arkhe_rag_chaff_rejections_total`.",
+            )
+        )
+    else:
+        telemetry_text = telemetry_path.read_text(encoding="utf-8")
+        has_labeled_export = bool(
+            re.search(
+                r'metrics::counter!\s*\(\s*arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL\s*,\s*"tenant_id"\s*=>',
+                telemetry_text,
+                flags=re.DOTALL,
+            )
+        )
+        has_unlabeled_export = bool(
+            re.search(
+                r"metrics::counter!\s*\(\s*arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL\s*\)\s*\.absolute\s*\(",
+                telemetry_text,
+                flags=re.DOTALL,
+            )
+        )
+        if not has_labeled_export or has_unlabeled_export:
+            findings.append(
+                Finding(
+                    PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT,
+                    _rel(telemetry_path, base_dir),
+                    (
+                        "Deriva produtor/alerta: `ArkheSocRagChaffPoisoningSpike` interpola "
+                        "`$labels.tenant_id`, mas `apps/arkhe-ask/src/telemetry.rs` não exporta "
+                        '`arkhe_rag_chaff_rejections_total` com o label `"tenant_id"` '
+                        "(ou mantém emissão sem labels)."
+                    ),
+                )
+            )
+
+    if not retrieval_path.is_file():
+        findings.append(
+            Finding(
+                PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT,
+                _rel(retrieval_path, base_dir),
+                "Módulo `cognition/arkhe-rag/src/retrieval.rs` ausente para validar registro limitado por tenant.",
+            )
+        )
+    else:
+        retrieval_text = retrieval_path.read_text(encoding="utf-8")
+        for required_symbol in (
+            "pub fn rag_chaff_rejections_by_tenant",
+            "pub const MAX_TRACKED_CHAFF_TENANTS",
+            '"__other__"',
+        ):
+            if required_symbol not in retrieval_text:
+                findings.append(
+                    Finding(
+                        PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT,
+                        _rel(retrieval_path, base_dir),
+                        (
+                            "Contrato de cardinalidade anti-chaff incompleto em "
+                            f"`cognition/arkhe-rag/src/retrieval.rs`: símbolo `{required_symbol}` ausente."
+                        ),
+                    )
+                )
+
+    return findings
+
+
+def _falco_has_field(condition: str, field_name: str) -> bool:
+    """Verifica se a condição Falco referencia exatamente `field_name`."""
+    pattern = rf"(?<![a-zA-Z0-9_.]){re.escape(field_name)}(?![a-zA-Z0-9_.])"
+    return re.search(pattern, condition) is not None
+
+
+def _expand_falco_condition(
+    condition: str,
+    macros_by_name: dict[str, str],
+    *,
+    max_depth: int = 8,
+) -> str:
+    """Expande macros Falco referenciadas em uma condição com proteção contra ciclos."""
+    expanded = condition
+    if not macros_by_name:
+        return expanded
+    macro_names = sorted(macros_by_name.keys(), key=len, reverse=True)
+    macro_re = re.compile(
+        r"(?<![a-zA-Z0-9_.])("
+        + "|".join(re.escape(name) for name in macro_names)
+        + r")(?![a-zA-Z0-9_.])"
+    )
+    for _ in range(max_depth):
+        next_expanded = macro_re.sub(lambda m: f"({macros_by_name[m.group(1)]})", expanded)
+        if next_expanded == expanded:
+            break
+        expanded = next_expanded
+    return expanded
+
+
+def _resolve_falco_list_items(
+    list_name: str,
+    lists_by_name: dict[str, list[str]],
+    visited: set[str] | None = None,
+) -> list[str]:
+    """Resolve itens de uma lista Falco, expandindo referências aninhadas sem ciclos."""
+    seen = set() if visited is None else set(visited)
+    if list_name in seen:
+        return []
+    seen.add(list_name)
+    resolved: list[str] = []
+    for raw_item in lists_by_name.get(list_name, []):
+        item = str(raw_item).strip().strip("\"'")
+        if item in lists_by_name:
+            resolved.extend(_resolve_falco_list_items(item, lists_by_name, seen))
+        else:
+            resolved.append(item)
+    return resolved
+
+
+def _audit_falco_pmatch_globs(
+    falco_entries: list[Any],
+    falco_path: Path,
+    base: Path,
+) -> list[Finding]:
+    """Bloqueia globs (`*`, `?`, `[`, `]`) em expressões `pmatch` ou listas usadas por `pmatch`."""
+    findings: list[Finding] = []
+    lists_by_name: dict[str, list[str]] = {}
+    for entry in falco_entries:
+        if isinstance(entry, dict) and "list" in entry:
+            list_name = str(entry.get("list", "")).strip()
+            items = entry.get("items")
+            if list_name and isinstance(items, list):
+                lists_by_name[list_name] = [str(it) for it in items]
+
+    reported: set[tuple[str, str]] = set()
+    for entry in falco_entries:
+        if not isinstance(entry, dict):
+            continue
+        cond = entry.get("condition")
+        if not isinstance(cond, str) or "pmatch" not in cond:
+            continue
+        entry_label = (
+            f"rule `{entry['rule']}`"
+            if "rule" in entry
+            else f"macro `{entry.get('macro', '<desconhecida>')}`"
+        )
+        for match in _FALCO_PMATCH_RE.finditer(cond):
+            raw_args = match.group(1)
+            for token in raw_args.split(","):
+                item = token.strip().strip("\"'")
+                if not item:
+                    continue
+                if item in lists_by_name:
+                    candidates = [
+                        (f"lista `{item}`", resolved_item)
+                        for resolved_item in _resolve_falco_list_items(item, lists_by_name)
+                    ]
+                else:
+                    candidates = [(entry_label, item)]
+                for source_label, candidate in candidates:
+                    if any(ch in _FALCO_GLOB_CHARS for ch in candidate):
+                        dedup_key = (source_label, candidate)
+                        if dedup_key in reported:
+                            continue
+                        reported.add(dedup_key)
+                        findings.append(
+                            Finding(
+                                FALCO_PMATCH_GLOB_INVALID,
+                                _rel(falco_path, base),
+                                (
+                                    f"Glob inválido `{candidate}` detectado em `pmatch` "
+                                    f"({source_label}); `pmatch` aceita apenas prefixos de "
+                                    "caminho sem curingas (`*`, `?`, `[`, `]`)."
+                                ),
+                            )
+                        )
+    return findings
+
+
+def _audit_falco_indicator_removal_path_fields(
+    falco_entries: list[Any],
+    falco_path: Path,
+    base: Path,
+) -> list[Finding]:
+    """Garante cobertura de campos path-based (`fs.path.*` ou `evt.arg.*path`) em Indicator Removal."""
+    findings: list[Finding] = []
+    macros_by_name: dict[str, str] = {}
+    target_rule_name = REQUIRED_INDICATOR_REMOVAL_ALERT[1]
+    target_rule: dict[str, Any] | None = None
+
+    for entry in falco_entries:
+        if not isinstance(entry, dict):
+            continue
+        if "macro" in entry and isinstance(entry.get("condition"), str):
+            macro_name = str(entry.get("macro", "")).strip()
+            if macro_name:
+                macros_by_name[macro_name] = entry["condition"]
+        elif entry.get("rule") == target_rule_name:
+            target_rule = entry
+
+    if target_rule is None or not isinstance(target_rule.get("condition"), str):
+        return findings
+
+    expanded = _expand_falco_condition(target_rule["condition"], macros_by_name)
+    has_single_path_syscalls = _FALCO_SINGLE_PATH_SYSCALL_RE.search(expanded) is not None
+    has_rename_syscalls = _FALCO_RENAME_SYSCALL_RE.search(expanded) is not None
+    uses_modern_fs_path = any(_falco_has_field(expanded, f) for f in FALCO_REQUIRED_PATH_FIELDS)
+
+    if has_single_path_syscalls:
+        covers_modern = _falco_has_field(expanded, "fs.path.name")
+        covers_legacy = _falco_has_field(expanded, "evt.arg.path")
+        if (uses_modern_fs_path and not covers_modern) or (
+            not uses_modern_fs_path and not covers_legacy
+        ):
+            findings.append(
+                Finding(
+                    FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING,
+                    _rel(falco_path, base),
+                    (
+                        f"Regra Falco `{target_rule_name}` monitora syscalls path-based "
+                        "(`unlink`/`unlinkat`/`truncate`) sem cobertura completa de `fs.path.name` "
+                        "ou fallback legado `evt.arg.path`."
+                    ),
+                )
+            )
+
+    if has_rename_syscalls:
+        covers_modern_rename = _falco_has_field(expanded, "fs.path.source") and _falco_has_field(
+            expanded, "fs.path.target"
+        )
+        covers_legacy_rename = _falco_has_field(expanded, "evt.arg.oldpath") and _falco_has_field(
+            expanded, "evt.arg.newpath"
+        )
+        if (uses_modern_fs_path and not covers_modern_rename) or (
+            not uses_modern_fs_path and not covers_legacy_rename
+        ):
+            findings.append(
+                Finding(
+                    FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING,
+                    _rel(falco_path, base),
+                    (
+                        f"Regra Falco `{target_rule_name}` monitora syscalls de renomeação "
+                        "(`rename`/`renameat`/`renameat2`) sem cobertura completa de "
+                        "`fs.path.source`/`fs.path.target` ou fallback legado "
+                        "`evt.arg.oldpath`/`evt.arg.newpath`."
+                    ),
+                )
+            )
+
+    return findings
+
+
 def audit_falco_and_prometheus_soc(
     prometheus_dir: Path,
     *,
@@ -1387,6 +1834,11 @@ def audit_falco_and_prometheus_soc(
                             f"Regra Falco obrigatória ausente: `{req_rule}`.",
                         )
                     )
+
+            findings.extend(_audit_falco_pmatch_globs(falco_entries, falco_path, base))
+            findings.extend(
+                _audit_falco_indicator_removal_path_fields(falco_entries, falco_path, base)
+            )
 
     # 2. Alertas Prometheus SOC
     soc_alerts: list[dict[str, str]] = []
@@ -1743,6 +2195,14 @@ def audit_falco_and_prometheus_soc(
                                 ),
                             )
                         )
+
+            findings.extend(
+                _audit_soc_interpolated_label_test_parity(
+                    found_alert_rules_by_name,
+                    prometheus_dir / "soc-security-rules.test.yml",
+                    base,
+                )
+            )
 
     # 3. Wiring no prometheus.yml
     if not prom_path.is_file():
@@ -2311,6 +2771,7 @@ def run_all_checks(root: Path = ROOT, *, run_helm: bool = True) -> list[Finding]
             base=root,
         )
     )
+    findings.extend(audit_soc_producer_label_parity(root, base=root))
     findings.extend(audit_zero_trust_matrix(root, base=root))
     findings.extend(audit_security_boundaries_manifest(root, base=root))
     findings.extend(audit_pr_security_template(root, base=root))

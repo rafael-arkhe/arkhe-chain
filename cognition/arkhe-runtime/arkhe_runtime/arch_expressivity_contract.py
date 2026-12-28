@@ -55,6 +55,7 @@ DISGUISED_HYBRID_FAMILY_TOKENS: frozenset[str] = frozenset(
 REASON_MISSING_EXPRESSIVITY_CLASS = "missing_expressivity_class"
 REASON_INVALID_EXPRESSIVITY_CLASS = "invalid_expressivity_class"
 REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS = "disguised_hybrid_expressivity_class"
+REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS = "empty_hybrid_expressivity_class"
 REASON_EXPRESSIVITY_CLASS_MISMATCH = "expressivity_class_mismatch"
 REASON_INVALID_ARCHITECTURE_FAMILY = "invalid_architecture_family"
 REASON_FRONTIER_MOE_REQUIRES_MOE_FAMILY = "frontier_moe_requires_moe_family"
@@ -343,7 +344,18 @@ def compute_arch_g1_digest(
 def validate_arch_expressivity_declaration(
     declaration: ArchExpressivityDeclaration,
 ) -> ArchExpressivityDeclaration:
-    """Valida em modo fail-closed `ArchExpressivityDeclaration` e aplica regra anti-disfarce."""
+    """Valida em modo fail-closed `ArchExpressivityDeclaration` e aplica regra anti-disfarce.
+
+    Contrato bidirecional ARCH-G1:
+    - Sinais de runtime híbrido (`has_disguised_hybrid_signals(...) == True`) exigem
+      `expressivity_class == HYBRID_EXPLICIT_STATE` (caso contrário,
+      `REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS`).
+    - `expressivity_class == HYBRID_EXPLICIT_STATE` exige
+      `has_disguised_hybrid_signals(...) == True` — ao menos um sinal explícito de
+      ferramenta, memória externa, scratchpad, `external_capabilities` ou família
+      híbrida em `architecture_family` (caso contrário,
+      `REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS`).
+    """
     if not isinstance(declaration, ArchExpressivityDeclaration):
         raise ArchExpressivityContractError(
             "ARCH-G1: declaração deve ser instância válida de ArchExpressivityDeclaration.",
@@ -364,21 +376,26 @@ def validate_arch_expressivity_declaration(
     )
     capabilities = _normalize_external_capabilities(declaration.external_capabilities)
 
-    if (
-        has_disguised_hybrid_signals(
-            architecture_family=family,
-            uses_external_tools=uses_tools,
-            uses_external_memory=uses_memory,
-            uses_explicit_state_scratchpad=uses_scratchpad,
-            external_capabilities=capabilities,
-        )
-        and parsed_class is not ExpressivityClass.HYBRID_EXPLICIT_STATE
-    ):
+    has_hybrid_signals = has_disguised_hybrid_signals(
+        architecture_family=family,
+        uses_external_tools=uses_tools,
+        uses_external_memory=uses_memory,
+        uses_explicit_state_scratchpad=uses_scratchpad,
+        external_capabilities=capabilities,
+    )
+    if has_hybrid_signals and parsed_class is not ExpressivityClass.HYBRID_EXPLICIT_STATE:
         raise ArchExpressivityContractError(
             "ARCH-G1: arquitetura híbrida com ferramentas, memória externa ou estado explícito "
             f"não pode declarar expressivity_class={parsed_class.value!r}; "
             f"exige '{ExpressivityClass.HYBRID_EXPLICIT_STATE.value}'.",
             reason=REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
+        )
+    if parsed_class is ExpressivityClass.HYBRID_EXPLICIT_STATE and not has_hybrid_signals:
+        raise ArchExpressivityContractError(
+            "ARCH-G1: expressivity_class='HYBRID_EXPLICIT_STATE' exige ao menos um sinal "
+            "explícito de ferramenta externa, memória externa, scratchpad de estado explícito, "
+            "external_capabilities ou família híbrida em architecture_family.",
+            reason=REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS,
         )
     return declaration
 
@@ -393,7 +410,15 @@ def validate_expressivity_fields_for_promotion(
     external_capabilities: Sequence[str] = (),
     expected_expressivity_class: ExpressivityClass | str | None = None,
 ) -> list[str]:
-    """Valida campos ARCH-G1 para promoção fail-closed e retorna reason codes canônicos."""
+    """Valida campos ARCH-G1 para promoção fail-closed e retorna reason codes canônicos.
+
+    Contrato bidirecional ARCH-G1:
+    - `OUT_OF_CLASS` é rejeitado com `REASON_ARCH_G1_OUT_OF_CLASS_REJECTED`.
+    - `has_disguised_hybrid_signals(...) == True` exige `HYBRID_EXPLICIT_STATE`
+      (`REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS`).
+    - `HYBRID_EXPLICIT_STATE` exige `has_disguised_hybrid_signals(...) == True`
+      (`REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS`).
+    """
     reasons: list[str] = []
     parsed_class: ExpressivityClass | None = None
 
@@ -428,17 +453,17 @@ def validate_expressivity_fields_for_promotion(
     if parsed_class is not None and valid_bools:
         if parsed_class is ExpressivityClass.OUT_OF_CLASS:
             reasons.append(REASON_ARCH_G1_OUT_OF_CLASS_REJECTED)
-        if (
-            has_disguised_hybrid_signals(
-                architecture_family=clean_family,
-                uses_external_tools=uses_external_tools,
-                uses_external_memory=uses_external_memory,
-                uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
-                external_capabilities=normalized_caps,
-            )
-            and parsed_class is not ExpressivityClass.HYBRID_EXPLICIT_STATE
-        ):
+        has_hybrid_signals = has_disguised_hybrid_signals(
+            architecture_family=clean_family,
+            uses_external_tools=uses_external_tools,
+            uses_external_memory=uses_external_memory,
+            uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+            external_capabilities=normalized_caps,
+        )
+        if has_hybrid_signals and parsed_class is not ExpressivityClass.HYBRID_EXPLICIT_STATE:
             reasons.append(REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS)
+        if parsed_class is ExpressivityClass.HYBRID_EXPLICIT_STATE and not has_hybrid_signals:
+            reasons.append(REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS)
 
     if expected_expressivity_class is not None:
         try:
@@ -462,6 +487,7 @@ __all__ = [
     "REASON_ARCH_G1_DIGEST_MISMATCH",
     "REASON_ARCH_G1_OUT_OF_CLASS_REJECTED",
     "REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS",
+    "REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS",
     "REASON_EXPRESSIVITY_CLASS_MISMATCH",
     "REASON_FRONTIER_MOE_REQUIRES_MOE_FAMILY",
     "REASON_INVALID_ARCHITECTURE_FAMILY",

@@ -269,7 +269,7 @@ mod tests {
     #[tokio::test]
     async fn readyz_state_store_check_is_non_blocking_under_write_contention_and_tracks_failure() {
         use crate::consensus::{
-            ConsensusStateError, ConsensusStateSnapshot, ConsensusStateStore,
+            AnchoredRootEntry, ConsensusStateError, ConsensusStateSnapshot, ConsensusStateStore,
             FramePersistenceBatch, SelfImprovementProposal, SqliteConsensusStateStore,
         };
         use crate::p2p::{sign_frame, HyperspaceMessage, HyperspaceResponse};
@@ -335,6 +335,13 @@ mod tests {
                 proposal: &SelfImprovementProposal,
             ) -> Result<(), ConsensusStateError> {
                 self.inner.put_admitted_proposal(proposal)
+            }
+            fn delete_uncommitted_anchor(
+                &self,
+                block_hash: &Digest32,
+                root: &AnchoredRootEntry,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner.delete_uncommitted_anchor(block_hash, root)
             }
             fn persist_frame_atomic(
                 &self,

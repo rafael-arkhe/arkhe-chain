@@ -49,6 +49,7 @@ impl ConstitutionalReplayStore for GovernanceReplayJournal {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuardrailPolicyDelta {
     pub previous_required_invariants: BTreeSet<String>,
     pub proposed_required_invariants: BTreeSet<String>,
@@ -58,6 +59,7 @@ pub struct GuardrailPolicyDelta {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConstitutionalEnvelope {
     pub max_weight_delta_bps: u32,
     pub observed_weight_delta_bps: u32,
@@ -67,6 +69,7 @@ pub struct ConstitutionalEnvelope {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConstitutionalValidationEvidence {
     pub update_hash: [u8; 32],
     pub report_hash: [u8; 32],
@@ -77,6 +80,7 @@ pub struct ConstitutionalValidationEvidence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConstitutionalUpdatePackage {
     pub changes_weights: bool,
     pub changes_constitution: bool,
@@ -385,5 +389,84 @@ mod tests {
             .verify_package(&pkg, &mut failing_store, 1_770_000_000)
             .unwrap_err();
         assert!(err.contains("Falha simulada de persistência SQLite WAL"));
+    }
+
+    #[test]
+    fn test_constitutional_structs_deny_unknown_fields() {
+        let mut invs = BTreeSet::new();
+        invs.insert("INV-ARKHE-14".to_string());
+        let delta = GuardrailPolicyDelta {
+            previous_required_invariants: invs.clone(),
+            proposed_required_invariants: invs,
+            previous_min_quorum: 2,
+            proposed_min_quorum: 2,
+            weakens_rejecting_guardrail: false,
+        };
+        let mut delta_val = serde_json::to_value(&delta).unwrap();
+        delta_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_delta_field".to_string(), serde_json::json!(1));
+        assert!(
+            serde_json::from_value::<GuardrailPolicyDelta>(delta_val).is_err(),
+            "GuardrailPolicyDelta deve rejeitar campos desconhecidos"
+        );
+
+        let mut caps = BTreeSet::new();
+        caps.insert("lifelong_projector.encoder".to_string());
+        let envelope = ConstitutionalEnvelope {
+            max_weight_delta_bps: 500,
+            observed_weight_delta_bps: 100,
+            allowed_capability_scope: caps.clone(),
+            requested_capability_scope: caps,
+            within_constitutional_bounds: true,
+        };
+        let mut env_val = serde_json::to_value(&envelope).unwrap();
+        env_val.as_object_mut().unwrap().insert(
+            "unknown_envelope_field".to_string(),
+            serde_json::json!(true),
+        );
+        assert!(
+            serde_json::from_value::<ConstitutionalEnvelope>(env_val).is_err(),
+            "ConstitutionalEnvelope deve rejeitar campos desconhecidos"
+        );
+
+        let evidence = ConstitutionalValidationEvidence {
+            update_hash: [0x11; 32],
+            report_hash: [0x22; 32],
+            verifier_signature: vec![0x33; 64],
+            verifier_public_key: [0x44; 32],
+            epoch: 1,
+            approved: true,
+        };
+        let mut ev_val = serde_json::to_value(&evidence).unwrap();
+        ev_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_evidence_field".to_string(), serde_json::json!("x"));
+        assert!(
+            serde_json::from_value::<ConstitutionalValidationEvidence>(ev_val).is_err(),
+            "ConstitutionalValidationEvidence deve rejeitar campos desconhecidos"
+        );
+
+        let pkg = ConstitutionalUpdatePackage {
+            changes_weights: true,
+            changes_constitution: false,
+            description: "teste contrato estrito".to_string(),
+            package_hash: [0x55; 32],
+            package_bytes: vec![1, 2, 3],
+            evidences: vec![evidence],
+            guardrail_delta: delta,
+            envelope,
+        };
+        let mut pkg_val = serde_json::to_value(&pkg).unwrap();
+        pkg_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_package_field".to_string(), serde_json::json!(42));
+        assert!(
+            serde_json::from_value::<ConstitutionalUpdatePackage>(pkg_val).is_err(),
+            "ConstitutionalUpdatePackage deve rejeitar campos desconhecidos"
+        );
     }
 }

@@ -158,3 +158,26 @@ def test_mvp_f5_end_to_end_triad_pipeline(tmp_path: Path) -> None:
     assert report["lifecycle"]["final_state"] == ComponentLifecycleState.VERIFIED.value
     assert report["event_ledger"]["chain_valid"] is True
     assert report["evidence"]["verified"] is True
+
+
+def test_usf_p7_repository_snapshot_is_deterministic_and_preserves_normative_gates() -> None:
+    """Ponte USF P7 conecta schemas/usf, canon_v1_rc4 e architecture-registry.toml sem autorizar freeze."""
+    from usf_mvp.mvp_runner import build_usf_p7_repository_snapshot
+
+    snap_a = build_usf_p7_repository_snapshot()
+    snap_b = build_usf_p7_repository_snapshot()
+    assert snap_a.snapshot_digest == snap_b.snapshot_digest
+    assert snap_a.snapshot_digest.startswith("sha256:")
+    assert snap_a.ui_authority == "Sem autoridade de segurança"
+    assert snap_a.authority_engine == "USF-FND-003"
+    assert snap_a.freeze_gate == "NOT_AUTHORIZED"
+    assert snap_a.original_rc4_source_127ed848 == "NOT_RECOVERED"
+    assert snap_a.canonical_labs_count == 25
+    assert snap_a.schema_registry.all_digests_verified is True
+    assert snap_a.schema_registry.contract_schema_count == 9
+    assert snap_a.rc4_canon.reconstructed_proto_matches_expected is True
+    assert snap_a.rc4_canon.message_count > 0
+    assert snap_a.rc4_canon.enum_count > 0
+    crate_names = {c["crate_name"] for c in snap_a.architecture_registry_crates}
+    assert "usf-contracts" in crate_names
+    assert "arkhe-usf" in crate_names
