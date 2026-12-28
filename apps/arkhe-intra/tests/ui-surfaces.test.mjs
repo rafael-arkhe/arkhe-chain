@@ -7002,15 +7002,10 @@ test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos 
     /import\s*\{[\s\S]*?\bDigest\b[\s\S]*?\}\s*from\s*'@\/components\/ui'/,
     'app/usf/page.tsx deve importar Digest de @/components/ui',
   );
-  assert.equal(
-    usfPageSrc.includes('jcs_sha256.slice(0, 22)'),
-    false,
-    'app/usf/page.tsx não pode truncar jcs_sha256 manualmente com .slice(0, 22)',
-  );
-  assert.equal(
-    usfPageSrc.includes('evidence_digest.slice(0, 23)'),
-    false,
-    'app/usf/page.tsx não pode truncar evidence_digest manualmente com .slice(0, 23)',
+  assert.deepEqual(
+    auditIntraSurfaceContracts(usfPageSrc, 'app/usf/page.tsx').filter(v => v.rule === 'digestSlice'),
+    [],
+    'app/usf/page.tsx não pode truncar digests manualmente com .slice(...)...',
   );
   assert.match(
     usfPageSrc,
@@ -7093,5 +7088,82 @@ test('USF P7 (/usf): 6 sub-abas migradas para @radix-ui/react-tabs e :focus-visi
     /\.usf-dag-node:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);[^}]*outline-offset:\s*2px/,
     'apps/arkhe-intra/app/development.css deve definir .usf-dag-node:focus-visible com outline: 3px solid var(--arkhe-focus-ring) e outline-offset: 2px',
   );
+});
+
+test('arkhe-intra: todas as chamadas a triggerBlobDownload verificam retorno booleano e digests usam <Digest compact>', () => {
+  // 1. Auto-verificação negativa do helper estático (garante que regressões reais falham)
+  const syntheticBad = [
+    'function badExport() {',
+    "  triggerBlobDownload('{}', 'application/json', 'bad.json');",
+    '}',
+    '<CopyButton value="x" onCopySuccess={() => setAnn("ok")} />',
+    '<td>{gate.evidence_digest.slice(0, 22)}...</td>',
+  ].join('\n');
+  const syntheticViolations = auditIntraSurfaceContracts(syntheticBad, 'synthetic.tsx');
+  assert.deepEqual(
+    syntheticViolations.map(v => v.rule).sort(),
+    ['copyButtonError', 'digestSlice', 'triggerBlobDownload'],
+    'auditIntraSurfaceContracts deve detectar chamadas sem retorno, CopyButton sem onCopyError e digest.slice(...)...',
+  );
+
+  // 2. Varredura transversal em toda a árvore apps/arkhe-intra/{app,components}
+  const tsxFiles = [...collectTsx(join(root, 'app')), ...collectTsx(join(root, 'components'))];
+  assert.ok(tsxFiles.length > 0, 'apps/arkhe-intra deve conter arquivos .tsx em app/ e components/');
+
+  const allViolations = [];
+  for (const file of tsxFiles) {
+    const relPath = file.slice(root.length + 1);
+    const src = readFileSync(file, 'utf8');
+    allViolations.push(...auditIntraSurfaceContracts(src, relPath));
+  }
+
+  assert.deepEqual(
+    allViolations,
+    [],
+    `Violações de contrato de superfície em apps/arkhe-intra:\n${allViolations
+      .map(v => `- [${v.rule}] ${v.file}:${v.line} -> ${v.snippet}`)
+      .join('\n')}`,
+  );
+
+  // 3. Verificações específicas de UsfAgiStudio (exportFeedback, <Digest compact>, onCopyError)
+  const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+  assert.match(
+    agiStudioSrc,
+    /export\s+type\s+ExportFeedback\s*=/,
+    'usf-agi-studio.tsx deve exportar o tipo ExportFeedback',
+  );
+  assert.match(
+    agiStudioSrc,
+    /const\s+downloaded\s*=\s*triggerBlobDownload\(/,
+    'handleExportAgiJcs em usf-agi-studio.tsx deve capturar e verificar o booleano retornado por triggerBlobDownload',
+  );
+  assert.match(
+    agiStudioSrc,
+    /if\s*\(\s*!downloaded\s*\)[\s\S]*?setExportFeedback\(\s*\{\s*status:\s*'error'/,
+    'handleExportAgiJcs deve sinalizar erro fail-closed em exportFeedback quando triggerBlobDownload retornar false',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{gate\.evidence_digest\}\s+compact\s*\/>/,
+    'Tabela ActionGate em usf-agi-studio.tsx deve usar <Digest value={gate.evidence_digest} compact />',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{m\.agievm_replay_digest\}\s+compact\s*\/>/,
+    'Tabela ModelRegistry em usf-agi-studio.tsx deve usar <Digest value={m.agievm_replay_digest} compact />',
+  );
+  const agiCopyButtons = extractCopyButtonTags(agiStudioSrc);
+  assert.equal(
+    agiCopyButtons.length,
+    2,
+    'Inspetor de Evidência em usf-agi-studio.tsx deve renderizar 2 CopyButton',
+  );
+  for (const { tag, line } of agiCopyButtons) {
+    assert.match(
+      tag,
+      /\bonCopyError\s*=\s*\{[\s\S]*?setEvidenceCopyAnnouncement\(/,
+      `CopyButton em usf-agi-studio.tsx:${line} deve atualizar evidenceCopyAnnouncement em onCopyError`,
+    );
+  }
 });
 

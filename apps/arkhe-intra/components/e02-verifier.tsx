@@ -175,11 +175,16 @@ export function E02Verifier() {
 
   function download() {
     if (!result || !formattedReport) return;
-    triggerBlobDownload(
+    const downloaded = triggerBlobDownload(
       `${formattedReport}\n`,
       'application/json',
       'laudo-e02.json',
     );
+    if (!downloaded) {
+      setError('Não foi possível exportar o laudo E02 em JSON neste ambiente.');
+      return;
+    }
+    setError('');
   }
 
   return (

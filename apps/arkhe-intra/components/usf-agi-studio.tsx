@@ -41,6 +41,7 @@ import type { UsfP7RepositorySnapshot } from '@/lib/usf-studio';
 import {
   Badge,
   CopyButton,
+  Digest,
   Empty,
   LiveStatus,
   Notice,
@@ -92,6 +93,7 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
   const [activeModal, setActiveModal] = useState<UsfAgiModalId | null>(null);
   const [busyModal, setBusyModal] = useState(false);
   const [liveMessage, setLiveMessage] = useState('');
+  const [exportFeedback, setExportFeedback] = useState<ExportFeedback | null>(null);
 
   // Filtros das 4 visões AGI
   const [asmQuery, setAsmQuery] = useState('');
@@ -232,12 +234,21 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
 
   function handleExportAgiJcs() {
     const canonicalJson = canonicalizeUsfAgiJcs(activeExportPayload);
-    triggerBlobDownload(
+    const downloaded = triggerBlobDownload(
       canonicalJson,
       'application/json;charset=utf-8',
       `usf-p7-agi-${activeView}-jcs.json`,
     );
-    setLiveMessage(`Snapshot AGI (${activeView}) exportado em RFC 8785 JCS.`);
+    if (!downloaded) {
+      const errorMessage =
+        'Não foi possível exportar o snapshot AGI (RFC 8785 JCS) neste ambiente.';
+      setExportFeedback({ status: 'error', message: errorMessage });
+      setLiveMessage(errorMessage);
+      return;
+    }
+    const successMessage = `Snapshot AGI (${activeView}) exportado em RFC 8785 JCS.`;
+    setExportFeedback({ status: 'success', message: successMessage });
+    setLiveMessage(successMessage);
   }
 
   function handleSubmitDispatch(event: React.FormEvent<HTMLFormElement>) {
@@ -389,6 +400,12 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
           <Download size={15} aria-hidden="true" /> Exportar Snapshot AGI (JCS)
         </button>
       </div>
+
+      {exportFeedback ? (
+        <div style={{ marginBottom: 16 }}>
+          <Notice error={exportFeedback.status === 'error'}>{exportFeedback.message}</Notice>
+        </div>
+      ) : null}
 
       {!verified ? (
         <div style={{ marginBottom: 16 }}>
@@ -702,7 +719,9 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
                           {gate.verdict}
                         </span>
                       </td>
-                      <td className="usf-mono">{gate.evidence_digest.slice(0, 22)}...</td>
+                      <td className="usf-mono">
+                        <Digest value={gate.evidence_digest} compact />
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -1055,7 +1074,9 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
                           {m.l10_quarantine ? 'QUARENTENA' : 'NOMINAL'}
                         </small>
                       </td>
-                      <td className="usf-mono">{m.agievm_replay_digest.slice(0, 20)}...</td>
+                      <td className="usf-mono">
+                        <Digest value={m.agievm_replay_digest} compact />
+                      </td>
                       <td className="usf-mono">
                         <div>{m.juno_receipt_anchor}</div>
                         <small>
@@ -1297,9 +1318,16 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
               value={activeEvidenceRecord.payloadJson}
               label="Copiar recibo JCS"
               copiedLabel="Recibo JCS copiado"
+              copiedAnnouncement={`Recibo JCS ${activeEvidenceRecord.id} copiado para a área de transferência.`}
+              failedAnnouncement="Não foi possível copiar o recibo JCS. Confira a permissão do navegador."
               onCopySuccess={() =>
                 setEvidenceCopyAnnouncement(
                   `Recibo JCS ${activeEvidenceRecord.id} copiado para a área de transferência.`,
+                )
+              }
+              onCopyError={() =>
+                setEvidenceCopyAnnouncement(
+                  'Não foi possível copiar o recibo JCS. Confira a permissão do navegador.',
                 )
               }
             />
@@ -1307,8 +1335,15 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
               value={activeEvidenceRecord.digest}
               label="Copiar SHA-256"
               copiedLabel="SHA-256 copiado"
+              copiedAnnouncement="Digest SHA-256 copiado para a área de transferência."
+              failedAnnouncement="Não foi possível copiar o digest SHA-256. Confira a permissão do navegador."
               onCopySuccess={() =>
                 setEvidenceCopyAnnouncement('Digest SHA-256 copiado para a área de transferência.')
+              }
+              onCopyError={() =>
+                setEvidenceCopyAnnouncement(
+                  'Não foi possível copiar o digest SHA-256. Confira a permissão do navegador.',
+                )
               }
             />
           </div>
