@@ -1637,6 +1637,82 @@ impl SafetyLayer {
             });
         }
 
+        // Steps 2..5: Dual-channel ADR-001 validation, cross-check, divergence, and limits.
+        self.verify_frame_joints(frame)?;
+
+        // Step 6: Reject stale or future-skewed samples exceeding MAX_SAMPLE_AGE_US (TOCTOU).
+        if frame.plc_timestamp_us > now_us {
+            return Err(SafetyVerifyError::StaleSampleToctou {
+                joint_index: 0xFF,
+                age_us: u64::MAX,
+                max_age_us: self.max_sample_age_us,
+            });
+        }
+        let frame_age_us = now_us - frame.plc_timestamp_us;
+        if frame_age_us > self.max_sample_age_us {
+            return Err(SafetyVerifyError::StaleSampleToctou {
+                joint_index: 0xFF,
+                age_us: frame_age_us,
+                max_age_us: self.max_sample_age_us,
+            });
+        }
+        for (idx, joint) in frame.joints.iter().enumerate() {
+            if joint.sample_timestamp_us > now_us {
+                return Err(SafetyVerifyError::StaleSampleToctou {
+                    joint_index: idx as u8,
+                    age_us: u64::MAX,
+                    max_age_us: self.max_sample_age_us,
+                });
+            }
+            let age_us = now_us - joint.sample_timestamp_us;
+            if age_us > self.max_sample_age_us {
+                return Err(SafetyVerifyError::StaleSampleToctou {
+                    joint_index: idx as u8,
+                    age_us,
+                    max_age_us: self.max_sample_age_us,
+                });
+            }
+        }
+
+        // Step 7: Compute deterministic receipt_hash over physical readings before releasing ADMIT.
+        let receipt_hash = frame.compute_physical_receipt_hash();
+
+        Ok(SafetyAdmitReceipt {
+            decision: SafetyAdmitDecision::Admit,
+            frame_seq: frame.frame_seq,
+            verified_at_us: now_us,
+            verified_joints: DOF_COUNT,
+            receipt_hash,
+        })
+    }
+
+    /// Validação estrita fail-closed de um frame FSoE durante parada ativa (`ActiveStop`).
+    ///
+    /// Diferente de [`Self::verify`] (admissão nominal de atuação), durante a parada ativa o
+    /// E-stop físico pode estar acionado (`Tripped`) e o freio SBC pode estar engajado (`Engaged`)
+    /// ou ainda em transição (`Released`), mas `SbcBrakeState::Fault` continua bloqueado.
+    ///
+    /// Sequência obrigatória fail-closed:
+    /// 0. Autenticar o MAC do frame FSoE com `plc_auth_key`.
+    /// 1. Rejeitar `SbcBrakeState::Fault`.
+    /// 2. Validar canal primário, canal secundário independente (ADR-001), cruzamento de sinais,
+    ///    tolerância de divergência, finitude e `SafetyLimits` imutáveis em todas as 33 juntas.
+    pub fn verify_active_stop_frame(
+        &self,
+        frame: &FsoeSafetyFrame,
+    ) -> Result<(), SafetyVerifyError> {
+        if !frame.verify_mac(&self.plc_auth_key) {
+            return Err(SafetyVerifyError::UnauthenticatedFsoeFrame);
+        }
+        if frame.sbc_brake == SbcBrakeState::Fault {
+            return Err(SafetyVerifyError::SbcBrakeNotReleased {
+                state: SbcBrakeState::Fault,
+            });
+        }
+        self.verify_frame_joints(frame)
+    }
+
+    fn verify_frame_joints(&self, frame: &FsoeSafetyFrame) -> Result<(), SafetyVerifyError> {
         // Step 2: Validate primary torque channel for all 33 joints (ADR-001).
         for (idx, joint) in frame.joints.iter().enumerate() {
             let expected_primary = joint.topology.expected_primary_channel();
@@ -1731,51 +1807,7 @@ impl SafetyLayer {
                 });
             }
         }
-
-        // Step 6: Reject stale or future-skewed samples exceeding MAX_SAMPLE_AGE_US (TOCTOU).
-        if frame.plc_timestamp_us > now_us {
-            return Err(SafetyVerifyError::StaleSampleToctou {
-                joint_index: 0xFF,
-                age_us: u64::MAX,
-                max_age_us: self.max_sample_age_us,
-            });
-        }
-        let frame_age_us = now_us - frame.plc_timestamp_us;
-        if frame_age_us > self.max_sample_age_us {
-            return Err(SafetyVerifyError::StaleSampleToctou {
-                joint_index: 0xFF,
-                age_us: frame_age_us,
-                max_age_us: self.max_sample_age_us,
-            });
-        }
-        for (idx, joint) in frame.joints.iter().enumerate() {
-            if joint.sample_timestamp_us > now_us {
-                return Err(SafetyVerifyError::StaleSampleToctou {
-                    joint_index: idx as u8,
-                    age_us: u64::MAX,
-                    max_age_us: self.max_sample_age_us,
-                });
-            }
-            let age_us = now_us - joint.sample_timestamp_us;
-            if age_us > self.max_sample_age_us {
-                return Err(SafetyVerifyError::StaleSampleToctou {
-                    joint_index: idx as u8,
-                    age_us,
-                    max_age_us: self.max_sample_age_us,
-                });
-            }
-        }
-
-        // Step 7: Compute deterministic receipt_hash over physical readings before releasing ADMIT.
-        let receipt_hash = frame.compute_physical_receipt_hash();
-
-        Ok(SafetyAdmitReceipt {
-            decision: SafetyAdmitDecision::Admit,
-            frame_seq: frame.frame_seq,
-            verified_at_us: now_us,
-            verified_joints: DOF_COUNT,
-            receipt_hash,
-        })
+        Ok(())
     }
 
     /// Executa a verificação fail-closed obrigatória em 7 estágios sobre amostras brutas
@@ -2763,5 +2795,58 @@ mod tests {
                 .expect("caminho nominal deve admitir com mesmos limites");
             assert_eq!(nominal, full);
         }
+    }
+
+    #[test]
+    fn verify_active_stop_frame_enforces_mac_sbc_fault_and_dual_channel_integrity() {
+        let plc_key = [0xABu8; 32];
+        let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
+        let joints = core::array::from_fn(|idx| {
+            if idx < UPPER_DOF_COUNT {
+                DualChannelJointSample::nominal_qdd(idx as u8, 12.0, 12.1, 0.0, 0.02, 10_000)
+            } else {
+                DualChannelJointSample::nominal_sea(idx as u8, 15.0, 15.1, 0.0, 0.02, 10_000)
+            }
+        });
+        let mut frame = FsoeSafetyFrame {
+            frame_seq: 1,
+            plc_timestamp_us: 10_000,
+            estop_state: HardwareEStopState::Tripped,
+            sbc_brake: SbcBrakeState::Engaged,
+            joints,
+            plc_mac: [0u8; 32],
+        };
+        frame.authenticate_in_place(&plc_key);
+
+        // Frame autenticado com E-stop acionado e freio SBC engajado é aceito em parada ativa.
+        assert_eq!(layer.verify_active_stop_frame(&frame), Ok(()));
+
+        // MAC adulterado deve falhar fechado.
+        let mut forged = frame;
+        forged.plc_mac[0] ^= 0xFF;
+        assert_eq!(
+            layer.verify_active_stop_frame(&forged),
+            Err(SafetyVerifyError::UnauthenticatedFsoeFrame)
+        );
+
+        // Falha física no freio SBC deve falhar fechado.
+        let mut fault_sbc = frame;
+        fault_sbc.sbc_brake = SbcBrakeState::Fault;
+        fault_sbc.authenticate_in_place(&plc_key);
+        assert_eq!(
+            layer.verify_active_stop_frame(&fault_sbc),
+            Err(SafetyVerifyError::SbcBrakeNotReleased {
+                state: SbcBrakeState::Fault,
+            })
+        );
+
+        // Velocidade não finita deve falhar fechado.
+        let mut nan_vel = frame;
+        nan_vel.joints[3].velocity_radps = f64::NAN;
+        nan_vel.authenticate_in_place(&plc_key);
+        assert_eq!(
+            layer.verify_active_stop_frame(&nan_vel),
+            Err(SafetyVerifyError::JointLimitExceeded { joint_index: 3 })
+        );
     }
 }

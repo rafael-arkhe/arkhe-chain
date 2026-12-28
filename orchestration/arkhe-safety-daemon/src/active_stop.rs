@@ -10,9 +10,57 @@ use arkhe_kernel::kill_switch_model::{
     decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome, ACTIVE_STOP_BUDGET_MS,
 };
 use arkhe_safety_core::{
-    FsoeCommand, FsoePlcBridge, SafetyLayer, SbcBrakeState, DOF_COUNT, WATCHDOG_DE_ENERGIZED_MS,
+    FsoeBridgeError, FsoeCommand, FsoePlcBridge, SafetyLayer, SafetyVerifyError, SbcBrakeState,
+    DOF_COUNT, WATCHDOG_DE_ENERGIZED_MS,
 };
 use serde::{Deserialize, Serialize};
+
+/// Erro tipado fail-closed retornado por [`ActiveStopController::monitor_active_stop`].
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum ActiveStopError {
+    /// Falha de autenticação MAC do frame FSoE recebido do Safety PLC.
+    #[error("frame FSoE não autenticado pelo SafetyLayer")]
+    UnauthenticatedFrame,
+    /// Divergência ou falha no estado do freio físico SBC entre o frame FSoE e a ponte do Safety PLC.
+    #[error("divergência ou falha no freio físico SBC (frame={frame:?}, bridge={bridge:?})")]
+    SbcMismatch {
+        frame: SbcBrakeState,
+        bridge: SbcBrakeState,
+    },
+    /// Telemetria não finita (`NaN`/`Inf`) detectada em junta monitorada durante parada ativa.
+    #[error("telemetria não finita detectada na junta {joint_index}")]
+    NonFiniteTelemetry { joint_index: u8 },
+    /// Comando FSoE (`QuickStop` ou `SafeTorqueOff`) não confirmado pelo Safety PLC.
+    #[error("falha de confirmação ACK do comando FSoE {command:?}: {reason}")]
+    CommandAckFailed {
+        command: FsoeCommand,
+        reason: String,
+    },
+    /// Falha de transporte/leitura ao consultar frame FSoE no Safety PLC.
+    #[error("falha ao consultar frame FSoE no Safety PLC: {error:?}")]
+    FsoePollFailed { error: FsoeBridgeError },
+    /// Rejeição adicional de integridade ou canal duplo pelo `SafetyLayer`.
+    #[error("validação estrita do SafetyLayer rejeitou frame de parada ativa: {error:?}")]
+    SafetyLayerRejected { error: SafetyVerifyError },
+    /// `SafetyLayer` ou ponte FSoE indisponível no driver de hardware configurado.
+    #[error("SafetyLayer ou ponte FSoE indisponível no driver de hardware")]
+    SafetyLayerUnavailable,
+}
+
+impl ActiveStopError {
+    /// Código de auditoria explícito emitido no canal IPC e no diário assinado em caso de falha.
+    pub const fn audit_code(&self) -> &'static str {
+        match self {
+            Self::UnauthenticatedFrame => "ACTIVE_STOP_UNAUTHENTICATED_FRAME",
+            Self::SbcMismatch { .. } => "ACTIVE_STOP_SBC_MISMATCH",
+            Self::NonFiniteTelemetry { .. } => "ACTIVE_STOP_NON_FINITE_TELEMETRY",
+            Self::CommandAckFailed { .. } => "ACTIVE_STOP_COMMAND_ACK_FAILED",
+            Self::FsoePollFailed { .. } => "ACTIVE_STOP_FSOE_POLL_FAILED",
+            Self::SafetyLayerRejected { .. } => "ACTIVE_STOP_SAFETY_LAYER_REJECTED",
+            Self::SafetyLayerUnavailable => "ACTIVE_STOP_SAFETY_LAYER_UNAVAILABLE",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JointMotionState {
