@@ -5,7 +5,7 @@ use arkhe_p2p::{
     hashtree::{
         child_links, verify_block, DirBlockSource, HashtreeCid, HashtreeVerifier, TreeLimits,
     },
-    transport::BlossomTransport,
+    transport::{BlossomTransport, TraceHeaders},
     verify::ExpectedDigests,
     EndpointPolicy, Limits,
 };
@@ -13,7 +13,8 @@ use std::{collections::HashSet, path::Path, time::Duration};
 use url::Url;
 
 const USAGE: &str = "usage: htree-mirror <origin> <nhash | root_hex:key_hex> <new-dir> \
-                     [--expected expected.json] [--allow-loopback]";
+                     [--expected expected.json] [--allow-loopback] \
+                     [--traceparent <w3c>] [--tracestate <value>]";
 
 #[tokio::main]
 async fn main() {
@@ -33,6 +34,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let loopback = take_flag(&mut args, "--allow-loopback");
     let expected = take_value(&mut args, "--expected")?;
+    let traceparent = take_value(&mut args, "--traceparent")?
+        .or_else(|| std::env::var("TRACEPARENT").ok().filter(|v| !v.is_empty()));
+    let tracestate = take_value(&mut args, "--tracestate")?
+        .or_else(|| std::env::var("TRACESTATE").ok().filter(|v| !v.is_empty()));
+    let trace = match (traceparent.as_deref(), tracestate.as_deref()) {
+        (Some(tp), ts) => Some(TraceHeaders::from_parts(tp, ts)?),
+        (None, Some(_)) => return Err("--tracestate requer --traceparent".into()),
+        (None, None) => None,
+    };
     let [origin, root, out] = <[String; 3]>::try_from(args).map_err(|_| USAGE)?;
     let root = match root.split_once(':') {
         Some((hash, key)) => HashtreeCid {
@@ -65,7 +75,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if seen.len() > limits.max_blocks {
             return Err("block limit exceeded".into());
         }
-        let stored = transport.fetch_block(hash, per_block).await?;
+        let stored = transport
+            .fetch_block_with_headers(hash, per_block, trace.as_ref())
+            .await?;
         total += stored.len();
         if total > limits.max_fetched_bytes {
             return Err("byte limit exceeded".into());

@@ -6,6 +6,7 @@ RUN useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin arkhe \
 
 WORKDIR /opt/arkhe-receipt-receiver
 COPY server.py /opt/arkhe-receipt-receiver/server.py
+COPY receiver_security.py /opt/arkhe-receipt-receiver/receiver_security.py
 
 USER 10001:10001
 EXPOSE 8443

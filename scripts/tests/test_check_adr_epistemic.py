@@ -15,12 +15,16 @@ from check_adr_epistemic import (  # noqa: E402
     ADR_TEMPLATE_REL_PATH,
     DEFAULT_MAX_INCOMPLETE,
     DEFAULT_MAX_STUBS,
+    GEOPOLITICAL_POWER_SECTION_LABEL,
     LEGACY_EPISTEMIC_EXEMPT_ADRS,
+    REQUIRED_GEOPOLITICAL_AXES,
     SEALED_ADR_COMPANION_DOCS,
     STUB_BYTE_THRESHOLD,
     check_adr_epistemic,
     evaluate_adr_epistemic,
     extract_sealed_adr_addendum,
+    has_institutional_strategic_scope,
+    missing_geopolitical_axes,
     validate_adr_template,
 )
 
@@ -245,6 +249,107 @@ class AdrEpistemicValidatorTests(unittest.TestCase):
                 item.is_complete,
                 msg=f"{item.rel_path} deveria estar 100% completo: {item}",
             )
+
+    def test_institutional_adr_requires_geopolitical_power_context_section(self) -> None:
+        """ADR com strategic_scope: institutional falha fechado sem seção geopolítica substantiva."""
+        base_adr = _complete_epistemic_adr("ADR-032 — Decisão Institucional")
+        institutional_without_geo = base_adr.replace(
+            "Escopo: GLOBAL\n",
+            "Escopo: GLOBAL\nstrategic_scope: institutional\n",
+        )
+        self.assertTrue(has_institutional_strategic_scope(institutional_without_geo))
+        self.assertEqual(len(REQUIRED_GEOPOLITICAL_AXES), 4)
+
+        # 1. Ausência da seção geopolítica falha fechado em evaluate_adr_epistemic e check_adr_epistemic.
+        missing_res = evaluate_adr_epistemic(
+            "docs/adr/ADR-032-institucional.md", institutional_without_geo
+        )
+        self.assertTrue(missing_res.is_institutional)
+        self.assertIn(GEOPOLITICAL_POWER_SECTION_LABEL, missing_res.missing_clauses)
+        self.assertFalse(missing_res.is_complete)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs" / "adr").mkdir(parents=True, exist_ok=True)
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                (ROOT / ADR_TEMPLATE_REL_PATH).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            rel = "docs/adr/ADR-032-institucional.md"
+            (root / rel).write_text(institutional_without_geo, encoding="utf-8")
+            report = check_adr_epistemic(
+                root,
+                legacy_exempt=frozenset(),
+                max_stubs=0,
+                max_incomplete=0,
+            )
+            self.assertEqual(report.complete_adrs, 0)
+            self.assertTrue(
+                any(GEOPOLITICAL_POWER_SECTION_LABEL in err for err in report.errors),
+                msg=f"esperado erro para seção geopolítica ausente, obtido: {report.errors}",
+            )
+
+        # 2. Seção geopolítica vazia falha fechado.
+        institutional_empty_geo = institutional_without_geo.replace(
+            "## Decisão\n",
+            f"## {GEOPOLITICAL_POWER_SECTION_LABEL}\n\n<!-- pendente -->\n\n## Decisão\n",
+        )
+        empty_res = evaluate_adr_epistemic(
+            "docs/adr/ADR-032-institucional-vazio.md", institutional_empty_geo
+        )
+        self.assertIn(GEOPOLITICAL_POWER_SECTION_LABEL, empty_res.empty_clauses)
+        self.assertFalse(empty_res.is_complete)
+
+        # 3. Seção geopolítica sem os 4 eixos obrigatórios falha fechado.
+        partial_geo_section = (
+            f"## {GEOPOLITICAL_POWER_SECTION_LABEL}\n\n"
+            "1. **Exposição geopolítica e conflito de leis:** mitigação de sanções entre BR e EU.\n\n"
+        )
+        institutional_partial_geo = institutional_without_geo.replace(
+            "## Decisão\n",
+            f"{partial_geo_section}## Decisão\n",
+        )
+        partial_res = evaluate_adr_epistemic(
+            "docs/adr/ADR-032-institucional-parcial.md", institutional_partial_geo
+        )
+        self.assertFalse(partial_res.is_complete)
+        self.assertEqual(len(partial_res.missing_geopolitical_axes), 3)
+
+        # 4. Seção geopolítica substantiva com os 4 eixos obrigatórios passa.
+        full_geo_section = (
+            f"## {GEOPOLITICAL_POWER_SECTION_LABEL}\n\n"
+            "1. **Exposição geopolítica e conflito de leis:** analisa sanções, controles de "
+            "exportação e conflitos normativos entre jurisdições BR, EU e US.\n"
+            "2. **Filosofia política e sistemas de poder:** explicita poder de veto, separação "
+            "de poderes e mitigação contra captura institucional.\n"
+            "3. **Precedentes históricos:** incorpora lições da história militar e da história "
+            "econômica sobre infraestruturas críticas e dependência de trajetória.\n"
+            "4. **Dinâmica sociológica e antropológica:** avalia incentivos organizacionais, "
+            "deriva principal-agente e preservação de confiança institucional.\n\n"
+        )
+        self.assertEqual(missing_geopolitical_axes(full_geo_section), ())
+        institutional_complete = institutional_without_geo.replace(
+            "## Decisão\n",
+            f"{full_geo_section}## Decisão\n",
+        )
+        complete_res = evaluate_adr_epistemic(
+            "docs/adr/ADR-032-institucional-completo.md", institutional_complete
+        )
+        self.assertTrue(complete_res.is_institutional)
+        self.assertEqual(complete_res.missing_clauses, ())
+        self.assertEqual(complete_res.empty_clauses, ())
+        self.assertEqual(complete_res.missing_geopolitical_axes, ())
+        self.assertTrue(complete_res.is_complete)
+
+        # 5. ADR com strategic_scope: local não exige seção geopolítica.
+        local_adr = base_adr.replace(
+            "Escopo: GLOBAL\n",
+            "Escopo: GLOBAL\nstrategic_scope: local\n",
+        )
+        self.assertFalse(has_institutional_strategic_scope(local_adr))
+        local_res = evaluate_adr_epistemic("docs/adr/ADR-033-local.md", local_adr)
+        self.assertFalse(local_res.is_institutional)
+        self.assertTrue(local_res.is_complete)
 
 
 class TestAdrEpistemic(unittest.TestCase):

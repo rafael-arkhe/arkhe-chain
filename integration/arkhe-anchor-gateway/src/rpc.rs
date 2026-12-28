@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
+use tracing::Instrument;
 
 /// Configuração de quórum de endpoints RPC independentes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,12 +64,24 @@ impl RpcQuorumConfig {
         for endpoint in &self.endpoints {
             let client = client.clone();
             let endpoint = endpoint.clone();
-            set.spawn(async move {
-                match client.head(&endpoint).send().await {
-                    Ok(resp) => !resp.status().is_server_error() && !resp.status().is_redirection(),
-                    Err(_) => false,
+            set.spawn(
+                async move {
+                    match arkhe_telemetry::apply_w3c_trace_headers(
+                        client.head(&endpoint),
+                        |_, _| false,
+                        |req, name, value| req.header(name, value),
+                    )
+                    .send()
+                    .await
+                    {
+                        Ok(resp) => {
+                            !resp.status().is_server_error() && !resp.status().is_redirection()
+                        }
+                        Err(_) => false,
+                    }
                 }
-            });
+                .in_current_span(),
+            );
         }
         let mut healthy = 0usize;
         while let Some(res) = set.join_next().await {
@@ -95,11 +108,14 @@ impl RpcQuorumConfig {
             let client = client.clone();
             let endpoint = endpoint.clone();
             let method = method.to_string();
-            set.spawn(async move {
-                json_rpc_call(&client, &endpoint, &method, json!([]))
-                    .await
-                    .is_ok()
-            });
+            set.spawn(
+                async move {
+                    json_rpc_call(&client, &endpoint, &method, json!([]))
+                        .await
+                        .is_ok()
+                }
+                .in_current_span(),
+            );
         }
         let mut healthy = 0usize;
         while let Some(res) = set.join_next().await {

@@ -1292,6 +1292,8 @@ const ENTERPRISE_METRIC_SLOTS: ReadonlyArray<{
   },
 ];
 
+const METRIC_UNAVAILABLE_DISPLAY = '-';
+
 function resolveSafeMetricCoreUrl(coreUrl?: string | null): string {
   const resolved = resolveEnterpriseCoreUrl({ core: coreUrl });
   return /^https?:\/\/.+/i.test(resolved) ? resolved : DEFAULT_ENTERPRISE_CORE_URL;
@@ -1322,7 +1324,7 @@ export function buildEnterpriseMetricCards(
       typeof rawValue === 'number' && Number.isFinite(rawValue) && rawValue >= 0
         ? rawValue
         : null;
-    const displayValue = value !== null ? String(value) : '—';
+    const displayValue = value !== null ? String(value) : METRIC_UNAVAILABLE_DISPLAY;
     const href = buildDocumentsDeepLink(safeCoreUrl, slot.filter);
     const ariaLabel =
       value !== null
@@ -1392,4 +1394,18 @@ export function buildExecutiveFocusRows(
     });
   }
   return rows;
+}
+
+export const DEFAULT_SHORT_DIGEST_LENGTH = 20;
+
+export function formatShortDigest(
+  digest?: string | null,
+  maxLength: number = DEFAULT_SHORT_DIGEST_LENGTH,
+): string {
+  if (typeof digest !== 'string') return '';
+  const normalized = digest.trim();
+  if (normalized.length === 0) return '';
+  const limit = Number.isInteger(maxLength) && maxLength > 0 ? maxLength : DEFAULT_SHORT_DIGEST_LENGTH;
+  if (normalized.length <= limit) return normalized;
+  return `${normalized.slice(0, limit)}…`;
 }

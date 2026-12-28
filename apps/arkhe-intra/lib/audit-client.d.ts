@@ -21,6 +21,19 @@ export type AuditDateRange = {
   to: string;
 };
 
+export type AuditActiveFilterState = {
+  q?: string | null;
+  search?: string | null;
+  searchInput?: string | null;
+  debouncedSearch?: string | null;
+  actor?: string | null;
+  action?: string | null;
+  from?: string | null;
+  to?: string | null;
+};
+
+export type ActiveAuditFilterState = AuditActiveFilterState;
+
 export type AuditFilters = {
   search?: string;
   actor?: string;
@@ -80,6 +93,7 @@ export function parseAuditQueryParams(
   searchParams?: URLSearchParams | string | { get(name: string): string | null } | null,
 ): AuditQueryState;
 export function buildAuditQueryParams(state?: Partial<AuditQueryState> | null): URLSearchParams;
+export function hasActiveAuditFilters(state?: AuditActiveFilterState | null): boolean;
 export function resolveAuditDatePreset(preset: AuditDatePreset, now?: Date | string | number): AuditDateRange;
 
 export function getAuditActionLabel(action: string | null | undefined): string;

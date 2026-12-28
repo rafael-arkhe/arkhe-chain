@@ -181,6 +181,49 @@ class TestGpuRentalKit(unittest.TestCase):
                 runner.load_strict_manifest(p_dup_nested)
             self.assertIn("duplicada", str(ctx.exception))
 
+    def test_manifest_and_parser_reject_f01_overflow_nfc_and_surrogates(self) -> None:
+        """Teste consumidor fail-first (F0.1): run_gpu_validation delega ao helper compartilhado sem duplicar hooks locais."""
+        for removed_helper in ("_reject_non_finite_constant", "_reject_duplicate_keys"):
+            self.assertFalse(
+                hasattr(runner, removed_helper),
+                f"helper JSON F0.1 duplicado ainda presente em run_gpu_validation.py: {removed_helper}",
+            )
+
+        raw_example = MANIFEST_EXAMPLE.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Overflow IEEE-754 (1e309, -1e309)
+            for literal in ("1e309", "-1e309"):
+                overflow_raw = raw_example.replace('"seed": 42,', f'"seed": {literal},', 1)
+                p_overflow = tmp_path / f"overflow_{literal.replace('-', 'neg_')}.json"
+                p_overflow.write_text(overflow_raw, encoding="utf-8")
+                with self.assertRaises(runner.ValidationError):
+                    runner.load_strict_manifest(p_overflow)
+
+            # 2. Colisão Unicode NFC vs NFD ("caf\u00e9" vs "cafe\u0301")
+            nfc_raw = raw_example.replace(
+                '"seed": 42,',
+                '"seed": 42,\n  "caf\\u00e9": 1,\n  "cafe\\u0301": 2,',
+                1,
+            )
+            p_nfc = tmp_path / "nfc_collision.json"
+            p_nfc.write_text(nfc_raw, encoding="utf-8")
+            with self.assertRaises(runner.ValidationError) as nfc_ctx:
+                runner.load_strict_manifest(p_nfc)
+            self.assertIn("NFC", str(nfc_ctx.exception))
+
+            # 3. Surrogate isolado via escape JSON (\\ud800)
+            surrogate_raw = raw_example.replace(
+                '"seed": 42,',
+                '"seed": 42,\n  "note": "\\ud800",',
+                1,
+            )
+            p_surrogate = tmp_path / "surrogate.json"
+            p_surrogate.write_text(surrogate_raw, encoding="utf-8")
+            with self.assertRaises(runner.ValidationError):
+                runner.load_strict_manifest(p_surrogate)
+
     def test_kernel_parity_contract_rejects_unverified_or_divergent_results(self) -> None:
         valid_record = {
             "schema": "arkhe-gpu-kernel-parity/v1",
