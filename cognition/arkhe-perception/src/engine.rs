@@ -49,10 +49,14 @@ const SPIN_MARGIN_DECAY_DIVISOR: u64 = 16;
 const MIN_SPIN_MARGIN_DECAY_STEP_NS: u64 = 1_000;
 /// Limite de períodos compensáveis após atrasos curtos no loop proprioceptivo.
 const MAX_CATCHUP_PERIODS: u64 = 16;
+/// Teto de registros `WorkerExecutionRecord` de falha de visão retidos em memória.
+const MAX_VISION_FAULT_RECORDS: usize = 64;
 
 /// Capacidade do canal ring buffer entregue ao MCU central (potência de 2).
 pub const MCU_RING_CAPACITY: usize = 1024;
-/// Capacidade máxima da janela deslizante circular de amostras de latência do tier de visão.
+/// Teto explícito de amostras de latência coletadas no tier proprioceptivo (alocação única pré-loop).
+pub const PROPRIO_LATENCY_SAMPLE_CAPACITY: usize = 16_384;
+/// Capacidade máxima da janela deslizante circular (`VecDeque`) de amostras de latência do tier de visão.
 pub const VISION_LATENCY_SAMPLE_CAPACITY: usize = 4_096;
 
 /// Perfil explícito de temporização do loop proprioceptivo de 1 kHz.
@@ -719,11 +723,21 @@ impl DualTierPerceptionEngine {
         let now_ns = self.shared.clock.now_ns();
         match frame.to_point_cloud(now_ns, &self.shared.depth_filter) {
             Ok(cloud) => {
+                let mut guard = match self.shared.latest_point_cloud.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        self.shared
+                            .depth_frames_rejected
+                            .fetch_add(1, Ordering::Release);
+                        return Err(SensorFusionError::LockPoisoned(
+                            "mutex latest_point_cloud envenenado".into(),
+                        ));
+                    }
+                };
                 let summary = cloud.summary();
+                *guard = Some(cloud.clone());
+                drop(guard);
                 self.shared.depth_bus.publish(&summary);
-                if let Ok(mut guard) = self.shared.latest_point_cloud.lock() {
-                    *guard = Some(cloud.clone());
-                }
                 self.shared
                     .depth_frames_processed
                     .fetch_add(1, Ordering::Release);
@@ -739,6 +753,7 @@ impl DualTierPerceptionEngine {
     }
 
     /// Retorna a última nuvem de pontos 3D válida ingerida (fora do loop crítico de 1 kHz).
+    /// Degrada fail-closed retornando `None` se o mutex estiver envenenado.
     pub fn latest_point_cloud(&self) -> Option<PointCloud3D> {
         self.shared
             .latest_point_cloud
@@ -836,31 +851,44 @@ impl DualTierPerceptionEngine {
     }
 
     /// Retorna uma cópia dos registros `WorkerExecutionRecord` de falhas de câmera.
+    /// Em caso de mutex envenenado, degrada fail-closed emitindo registro explícito de degradação.
     pub fn vision_fault_records(&self) -> Vec<WorkerExecutionRecord> {
-        self.shared
-            .vision_fault_records
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+        read_vision_fault_records_fail_closed(
+            &self.shared.vision_fault_records,
+            self.shared.clock.now_ns(),
+        )
     }
 
-    /// Costura determinística de injeção de `PoisonError` nos mutexes internos para testes
+    /// Injeta envenenamento determinístico no `Mutex` de `latest_point_cloud` para testes
     /// de conformidade fail-closed.
     #[doc(hidden)]
-    pub fn poison_mutexes_for_conformance_test(&self) {
-        let shared_cloud = Arc::clone(&self.shared);
+    pub fn poison_latest_point_cloud_mutex_for_test(&self) {
+        let shared = Arc::clone(&self.shared);
         let _ = std::thread::spawn(move || {
-            let _guard = shared_cloud.latest_point_cloud.lock();
-            panic!("injeção controlada de PoisonError em latest_point_cloud");
+            let _guard = shared.latest_point_cloud.lock();
+            panic!("injeção determinística de PoisonError em latest_point_cloud");
         })
         .join();
+    }
 
-        let shared_faults = Arc::clone(&self.shared);
+    /// Injeta envenenamento determinístico no `Mutex` de `vision_fault_records` para testes
+    /// de conformidade fail-closed.
+    #[doc(hidden)]
+    pub fn poison_vision_fault_records_mutex_for_test(&self) {
+        let shared = Arc::clone(&self.shared);
         let _ = std::thread::spawn(move || {
-            let _guard = shared_faults.vision_fault_records.lock();
-            panic!("injeção controlada de PoisonError em vision_fault_records");
+            let _guard = shared.vision_fault_records.lock();
+            panic!("injeção determinística de PoisonError em vision_fault_records");
         })
         .join();
+    }
+
+    /// Costura determinística de injeção de `PoisonError` em ambos os mutexes internos para
+    /// testes de conformidade fail-closed.
+    #[doc(hidden)]
+    pub fn poison_mutexes_for_conformance_test(&self) {
+        self.poison_latest_point_cloud_mutex_for_test();
+        self.poison_vision_fault_records_mutex_for_test();
     }
 
     /// Encerra ambas as threads de forma limpa e retorna todas as métricas de latência e taxa.
@@ -934,6 +962,38 @@ fn decode_fault_mode(shared: &SharedBusState) -> CameraFaultMode {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn poisoned_vision_fault_record(now_ns: u64) -> WorkerExecutionRecord {
+    let err = CameraCaptureError::DatasetIoError {
+        frame_attempt: 0,
+        reason: "FAIL_CLOSED: mutex vision_fault_records envenenado".into(),
+    };
+    camera_fault_worker_record(&err, now_ns)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn push_vision_fault_fail_closed(
+    records_lock: &Mutex<Vec<WorkerExecutionRecord>>,
+    record: WorkerExecutionRecord,
+) {
+    if let Ok(mut records) = records_lock.lock() {
+        if records.len() < MAX_VISION_FAULT_RECORDS {
+            records.push(record);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_vision_fault_records_fail_closed(
+    records_lock: &Mutex<Vec<WorkerExecutionRecord>>,
+    now_ns: u64,
+) -> Vec<WorkerExecutionRecord> {
+    match records_lock.lock() {
+        Ok(records) => records.clone(),
+        Err(_) => vec![poisoned_vision_fault_record(now_ns)],
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn run_proprioceptive_loop(
     shared: Arc<SharedBusState>,
     config: DualTierConfig,
@@ -943,7 +1003,7 @@ fn run_proprioceptive_loop(
 ) -> ProprioThreadReport {
     let mut ekf = ProprioceptiveEkf::new();
     // Pré-alocação fora do caminho crítico para evitar alocações durante a malha de 1 kHz.
-    let capacity = 16_384;
+    let capacity = PROPRIO_LATENCY_SAMPLE_CAPACITY;
     let mut capture_to_timestamp_ns = Vec::with_capacity(capacity);
     let mut cycle_latencies_ns = Vec::with_capacity(capacity);
 
@@ -1139,21 +1199,15 @@ fn push_bounded_sample(window: &mut VecDeque<u64>, sample: u64) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn record_vision_fault(shared: &SharedBusState, record: WorkerExecutionRecord) {
-    if let Ok(mut records) = shared.vision_fault_records.lock() {
-        if records.len() < 64 {
-            records.push(record);
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn run_vision_loop(
     shared: Arc<SharedBusState>,
     config: DualTierConfig,
     pipeline: VisionPipeline,
     mut camera: Box<dyn StereoFrameSource>,
 ) -> VisionThreadReport {
+    // Pré-alocação única com janela deslizante circular `VecDeque` de capacidade fixa
+    // `VISION_LATENCY_SAMPLE_CAPACITY` (4.096 amostras), eliminando crescimento O(T) ilimitado
+    // em execuções de longa duração e preservando sempre as amostras mais recentes em O(1).
     let mut capture_to_timestamp_ns = VecDeque::with_capacity(VISION_LATENCY_SAMPLE_CAPACITY);
     let mut pipeline_latencies_ns = VecDeque::with_capacity(VISION_LATENCY_SAMPLE_CAPACITY);
     let mut frames_processed = 0u64;
@@ -1187,7 +1241,7 @@ fn run_vision_loop(
                             reason: err.to_string(),
                         };
                         let record = camera_fault_worker_record(&cap_err, now_ns);
-                        record_vision_fault(&shared, record);
+                        push_vision_fault_fail_closed(&shared.vision_fault_records, record);
                     }
                 }
             }
@@ -1195,12 +1249,12 @@ fn run_vision_loop(
                 let now_ns = shared.clock.now_ns();
                 shared.camera_fault_count.fetch_add(1, Ordering::Release);
                 let record = camera_fault_worker_record(&err, now_ns);
-                record_vision_fault(&shared, record);
+                push_vision_fault_fail_closed(&shared.vision_fault_records, record);
             }
         }
 
-        // Espera interruptível até o próximo frame de visão.
         if !period.is_zero() {
+            // Espera interruptível até o próximo frame de visão.
             let deadline = shared
                 .clock
                 .now_ns()
