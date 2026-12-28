@@ -1,14 +1,27 @@
 """Contrato e validador fail-closed para registros de revisão de operador E01.
 
-Define a interface pública (`ReviewValidationResult`, `validate_operator_review` e
-códigos determinísticos de rejeição) para validar registros derivados de
-`config/e01-operator-review-template.json`.
+Valida registros derivados de `config/e01-operator-review-template.json` contra:
+1. Aprovação implícita por subtexto (notas favoráveis sem decisão explícita,
+   `tutorial_read is not True`, `reviewed_at` ausente ou sem fuso ISO-8601,
+   `expected_hash_source` vazio/nulo ou `decision` nulo tratado como aprovação).
+2. Conflito de papéis / falsa independência (`independent_review is True` quando
+   `operator == reviewer` ou `observer == reviewer` após normalização).
+3. Verificação de entendimento e limites explícitos (`observations` substantivas
+   >= 20 caracteres sem placeholders para decisões finais e bloqueio de promoção
+   implícita de revisão documental para aprovação de ensaio técnico ou
+   certificação de segurança).
 """
 
 from __future__ import annotations
 
+import argparse
+import json
+import re
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 # Códigos determinísticos de rejeição fail-closed.
@@ -82,6 +95,64 @@ REQUIRED_FIELDS: tuple[str, ...] = (
     "human_record_reference",
 )
 
+MIN_OBSERVATIONS_LENGTH = 20
+
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_PLACEHOLDER_EXACT: frozenset[str] = frozenset(
+    {
+        "todo",
+        "tbd",
+        "n/a",
+        "na",
+        "ok",
+        "lgtm",
+        "none",
+        "null",
+        "placeholder",
+        "sem observações",
+        "sem observacoes",
+        "nenhuma",
+        "nenhum",
+        "a definir",
+        "pendente",
+        "teste",
+        "test",
+        "...",
+        "---",
+    }
+)
+_PLACEHOLDER_PREFIX_RE = re.compile(
+    r"^(?:todo|tbd|placeholder|wip|preencher|a\s+definir)\b",
+    re.IGNORECASE,
+)
+_FAVORABLE_SUBTEXT_RE = re.compile(
+    r"\b(?:"
+    r"favor[áa]vel|parece\s+(?:bom|[óo]timo|correto|adequado)|"
+    r"muito\s+bom|excelente|lgtm|tudo\s+(?:certo|ok|bem)|"
+    r"sem\s+obje[çc][õo]es|aprov[áa]vel|looks\s+good|"
+    r"claro\s+e\s+completo|bom\s+trabalho|aparenta\s+estar\s+correto"
+    r")\b",
+    re.IGNORECASE,
+)
+_SCOPE_PROMOTION_RE = re.compile(
+    r"(?:"
+    r"certifica(?:[çc][ãa]o|do|da|r)?\s+(?:a\s+|de\s+)?seguran[çc]a|"
+    r"security\s+certifi(?:cation|ed)|"
+    r"certified\s+secure|"
+    r"aprova(?:[çc][ãa]o|do|da|r)?\s+(?:o\s+|do\s+)?ensaio\s+t[ée]cnico|"
+    r"ensaio\s+t[ée]cnico\s+aprovado|"
+    r"aprova(?:[çc][ãa]o|do|da|r)?\s+(?:a\s+|da\s+)?instala[çc][ãa]o\s+limpa|"
+    r"technical\s+trial\s+approved|"
+    r"clean[- ]install\s+approved|"
+    r"promov(?:e|ido|ida|er)\s+(?:para\s+)?(?:certifica[çc][ãa]o|ensaio\s+t[ée]cnico|aprova[çc][ãa]o\s+t[ée]cnica)"
+    r")",
+    re.IGNORECASE,
+)
+_NEGATION_CUE_RE = re.compile(
+    r"\b(?:n[ãa]o|nem|sem|jamais|nunca|not|never|without|does\s+not|do\s+not)\b",
+    re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True)
 class ReviewValidationResult:
@@ -106,18 +177,463 @@ class ReviewValidationResult:
         }
 
 
+def _normalize_role(value: str) -> str:
+    return re.sub(r"\s+", " ", value.strip()).casefold()
+
+
+def _is_non_empty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_placeholder_text(value: str) -> bool:
+    stripped = re.sub(r"\s+", " ", value.strip()).casefold()
+    if not stripped:
+        return True
+    if stripped in _PLACEHOLDER_EXACT:
+        return True
+    if _PLACEHOLDER_PREFIX_RE.search(stripped):
+        return True
+    compact = re.sub(r"\s+", "", stripped)
+    if len(set(compact)) <= 3:
+        return True
+    return False
+
+
+def _is_valid_iso8601_with_tz(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    raw = value.strip()
+    if not raw or ("T" not in raw and "t" not in raw and " " not in raw):
+        return False
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None and parsed.utcoffset() is not None
+
+
+def _has_favorable_subtext(value: Any) -> bool:
+    return isinstance(value, str) and bool(_FAVORABLE_SUBTEXT_RE.search(value))
+
+
+def _has_unnegated_scope_promotion(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    clauses = re.split(r"[.;!?\n]+", value)
+    for clause in clauses:
+        for match in _SCOPE_PROMOTION_RE.finditer(clause):
+            prefix = clause[: match.start()]
+            if not _NEGATION_CUE_RE.search(prefix):
+                return True
+    return False
+
+
+def _record_issue(
+    codes: list[str],
+    errors: list[str],
+    code: str,
+    message: str,
+) -> None:
+    if code not in codes:
+        codes.append(code)
+    errors.append(message)
+
+
 def validate_operator_review(
     record: Mapping[str, Any],
     *,
     allow_pending: bool = False,
 ) -> ReviewValidationResult:
-    """Valida um registro de revisão de operador E01 em modo fail-closed.
+    """Valida um registro de revisão de operador E01 em modo fail-closed."""
+    codes: list[str] = []
+    errors: list[str] = []
 
-    A implementação das regras de validação é entregue no commit seguinte.
-    """
-    raise NotImplementedError("Implementação das regras fail-closed pendente no commit seguinte.")
+    if not isinstance(record, Mapping):
+        _record_issue(
+            codes,
+            errors,
+            E01_INVALID_SCHEMA,
+            "O registro deve ser um objeto JSON (mapeamento chave-valor).",
+        )
+        return ReviewValidationResult(
+            valid=False,
+            status=None,
+            decision=None,
+            is_pending=False,
+            reason_codes=tuple(codes),
+            errors=tuple(errors),
+        )
+
+    missing = [field for field in REQUIRED_FIELDS if field not in record]
+    if missing:
+        _record_issue(
+            codes,
+            errors,
+            E01_MISSING_REQUIRED_FIELDS,
+            f"Campos obrigatórios ausentes no registro: {', '.join(missing)}.",
+        )
+
+    if not _is_strict_int(record.get("schema_version")) or record.get("schema_version") != 1:
+        _record_issue(
+            codes,
+            errors,
+            E01_INVALID_SCHEMA,
+            "O campo 'schema_version' deve ser o inteiro 1.",
+        )
+
+    if record.get("record_type") != "operator_review":
+        _record_issue(
+            codes,
+            errors,
+            E01_INVALID_SCHEMA,
+            "O campo 'record_type' deve ser exatamente 'operator_review'.",
+        )
+
+    for str_field in ("cohort", "operator", "observer", "reviewer", "kit_version"):
+        if str_field in record and not _is_non_empty_str(record.get(str_field)):
+            _record_issue(
+                codes,
+                errors,
+                E01_INVALID_SCHEMA,
+                f"O campo '{str_field}' deve ser uma string não vazia.",
+            )
+
+    if "kit_revision" in record and (
+        not _is_strict_int(record.get("kit_revision")) or record["kit_revision"] < 1
+    ):
+        _record_issue(
+            codes,
+            errors,
+            E01_INVALID_SCHEMA,
+            "O campo 'kit_revision' deve ser um inteiro >= 1.",
+        )
+
+    kit_sha256 = record.get("kit_sha256")
+    if not isinstance(kit_sha256, str) or not _SHA256_RE.match(kit_sha256):
+        _record_issue(
+            codes,
+            errors,
+            E01_INVALID_KIT_SHA256,
+            "O campo 'kit_sha256' deve conter exatamente 64 caracteres hexadecimais.",
+        )
+
+    independent_review = record.get("independent_review")
+    if not isinstance(independent_review, bool):
+        _record_issue(
+            codes,
+            errors,
+            E01_INVALID_SCHEMA,
+            "O campo 'independent_review' deve ser um booleano estrito (true/false).",
+        )
+    elif independent_review is True:
+        operator = record.get("operator")
+        observer = record.get("observer")
+        reviewer = record.get("reviewer")
+        if _is_non_empty_str(reviewer):
+            norm_reviewer = _normalize_role(reviewer)
+            conflicts: list[str] = []
+            if _is_non_empty_str(operator) and _normalize_role(operator) == norm_reviewer:
+                conflicts.append("operator == reviewer")
+            if _is_non_empty_str(observer) and _normalize_role(observer) == norm_reviewer:
+                conflicts.append("observer == reviewer")
+            if conflicts:
+                _record_issue(
+                    codes,
+                    errors,
+                    E01_SPOOFED_INDEPENDENT_REVIEW,
+                    "Falsa declaração de independência ('independent_review=true') com "
+                    f"conflito de papéis: {', '.join(conflicts)}.",
+                )
+
+    raw_status = record.get("status")
+    status = raw_status if isinstance(raw_status, str) else None
+    if status not in ALLOWED_STATUSES:
+        _record_issue(
+            codes,
+            errors,
+            E01_INVALID_STATUS,
+            f"Status inválido: {raw_status!r}. Valores permitidos: "
+            f"{', '.join(sorted(ALLOWED_STATUSES))}.",
+        )
+
+    raw_decision = record.get("decision")
+    decision = raw_decision if isinstance(raw_decision, str) else None
+    if raw_decision is not None and (
+        not isinstance(raw_decision, str) or raw_decision not in ALLOWED_FINAL_DECISIONS
+    ):
+        _record_issue(
+            codes,
+            errors,
+            E01_INVALID_DECISION,
+            f"Decisão inválida: {raw_decision!r}. Valores permitidos: null, "
+            f"{', '.join(sorted(ALLOWED_FINAL_DECISIONS))}.",
+        )
+
+    is_pending = status == PENDING_STATUS
+    observations = record.get("observations")
+    reviewed_at = record.get("reviewed_at")
+    tutorial_read = record.get("tutorial_read")
+    expected_hash_source = record.get("expected_hash_source")
+    tutorial_reference = record.get("tutorial_reference")
+    human_record_reference = record.get("human_record_reference")
+
+    if is_pending:
+        if raw_decision is not None:
+            _record_issue(
+                codes,
+                errors,
+                E01_STATUS_DECISION_MISMATCH,
+                "Registro com status 'PENDING_HUMAN_REVIEW' não pode conter 'decision' preenchida.",
+            )
+        if tutorial_read is not None and not isinstance(tutorial_read, bool):
+            _record_issue(
+                codes,
+                errors,
+                E01_UNCONFIRMED_TUTORIAL_READ,
+                "O campo 'tutorial_read' deve ser booleano ou null enquanto pendente.",
+            )
+        if reviewed_at is not None and not _is_valid_iso8601_with_tz(reviewed_at):
+            _record_issue(
+                codes,
+                errors,
+                E01_MISSING_OR_INVALID_REVIEWED_AT,
+                "O campo 'reviewed_at' deve usar ISO-8601 com fuso horário explícito.",
+            )
+        if _has_unnegated_scope_promotion(observations):
+            _record_issue(
+                codes,
+                errors,
+                E01_SCOPE_PROMOTION_BLOCKED,
+                "Observações tentam promover revisão documental para aprovação de ensaio técnico "
+                "ou certificação de segurança.",
+            )
+        if not allow_pending:
+            _record_issue(
+                codes,
+                errors,
+                E01_PENDING_NOT_ALLOWED,
+                "Registro permanece em 'PENDING_HUMAN_REVIEW'; em modo fail-closed "
+                "(sem --allow-pending), estados pendentes são rejeitados.",
+            )
+            if _has_favorable_subtext(observations):
+                _record_issue(
+                    codes,
+                    errors,
+                    E01_IMPLICIT_APPROVAL_SUBTEXT,
+                    "Observações favoráveis sem decisão explícita não podem ser convertidas "
+                    "em aprovação implícita.",
+                )
+    else:
+        # Transição para decisão final (ou tentativa inválida de status final).
+        is_approval_attempt = status == "APPROVED" or decision == "APPROVE"
+
+        if status in DECISION_BY_STATUS and decision != DECISION_BY_STATUS[status]:
+            _record_issue(
+                codes,
+                errors,
+                E01_STATUS_DECISION_MISMATCH,
+                f"Inconsistência entre status={status!r} e decision={raw_decision!r}; "
+                f"esperado decision={DECISION_BY_STATUS[status]!r}.",
+            )
+            if status == "APPROVED" and raw_decision is None:
+                _record_issue(
+                    codes,
+                    errors,
+                    E01_IMPLICIT_APPROVAL_SUBTEXT,
+                    "Campo 'decision' nulo não pode ser tratado como aprovação em status 'APPROVED'.",
+                )
+        elif decision in STATUS_BY_DECISION and status != STATUS_BY_DECISION[decision]:
+            _record_issue(
+                codes,
+                errors,
+                E01_STATUS_DECISION_MISMATCH,
+                f"Inconsistência entre decision={decision!r} e status={raw_status!r}; "
+                f"esperado status={STATUS_BY_DECISION[decision]!r}.",
+            )
+
+        if is_approval_attempt:
+            if tutorial_read is not True:
+                _record_issue(
+                    codes,
+                    errors,
+                    E01_UNCONFIRMED_TUTORIAL_READ,
+                    "Aprovação exige confirmação booleana explícita 'tutorial_read: true'.",
+                )
+                _record_issue(
+                    codes,
+                    errors,
+                    E01_IMPLICIT_APPROVAL_SUBTEXT,
+                    "Bloqueada aprovação implícita sem confirmação explícita de leitura do tutorial.",
+                )
+            if not _is_non_empty_str(tutorial_reference) or _is_placeholder_text(
+                tutorial_reference
+            ):
+                _record_issue(
+                    codes,
+                    errors,
+                    E01_MISSING_REFERENCES,
+                    "Aprovação exige 'tutorial_reference' preenchido e sem placeholders.",
+                )
+            if not _is_non_empty_str(human_record_reference) or _is_placeholder_text(
+                human_record_reference
+            ):
+                _record_issue(
+                    codes,
+                    errors,
+                    E01_MISSING_REFERENCES,
+                    "Aprovação exige 'human_record_reference' vinculando a evidência humana.",
+                )
+        elif not isinstance(tutorial_read, bool):
+            _record_issue(
+                codes,
+                errors,
+                E01_UNCONFIRMED_TUTORIAL_READ,
+                "Decisões finais exigem 'tutorial_read' booleano explícito (true ou false).",
+            )
+
+        if not _is_valid_iso8601_with_tz(reviewed_at):
+            _record_issue(
+                codes,
+                errors,
+                E01_MISSING_OR_INVALID_REVIEWED_AT,
+                "Decisões finais exigem 'reviewed_at' em ISO-8601 com fuso horário explícito "
+                "(ex.: '2026-10-21T15:30:00Z').",
+            )
+            if is_approval_attempt:
+                _record_issue(
+                    codes,
+                    errors,
+                    E01_IMPLICIT_APPROVAL_SUBTEXT,
+                    "Bloqueada aprovação sem carimbo temporal ISO-8601 com fuso explícito.",
+                )
+
+        if not _is_non_empty_str(expected_hash_source) or _is_placeholder_text(
+            expected_hash_source
+        ):
+            _record_issue(
+                codes,
+                errors,
+                E01_MISSING_EXPECTED_HASH_SOURCE,
+                "Decisões finais exigem 'expected_hash_source' não vazio e sem placeholders.",
+            )
+            if is_approval_attempt:
+                _record_issue(
+                    codes,
+                    errors,
+                    E01_IMPLICIT_APPROVAL_SUBTEXT,
+                    "Bloqueada aprovação sem origem explícita do hash esperado ('expected_hash_source').",
+                )
+
+        if (
+            not _is_non_empty_str(observations)
+            or len(observations.strip()) < MIN_OBSERVATIONS_LENGTH
+            or _is_placeholder_text(observations)
+        ):
+            _record_issue(
+                codes,
+                errors,
+                E01_INSUFFICIENT_OBSERVATIONS,
+                f"Decisões finais exigem 'observations' substantivas (>= {MIN_OBSERVATIONS_LENGTH} "
+                "caracteres úteis e sem placeholders).",
+            )
+        elif _has_unnegated_scope_promotion(observations):
+            _record_issue(
+                codes,
+                errors,
+                E01_SCOPE_PROMOTION_BLOCKED,
+                "Revisão documental não pode ser promovida implicitamente para aprovação do "
+                "ensaio técnico ou certificação de segurança.",
+            )
+
+        if _has_unnegated_scope_promotion(human_record_reference):
+            _record_issue(
+                codes,
+                errors,
+                E01_SCOPE_PROMOTION_BLOCKED,
+                "Referência humana tenta promover revisão documental para aprovação de ensaio "
+                "técnico ou certificação de segurança.",
+            )
+
+    return ReviewValidationResult(
+        valid=not codes,
+        status=status,
+        decision=decision,
+        is_pending=is_pending,
+        reason_codes=tuple(codes),
+        errors=tuple(errors),
+    )
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Validador fail-closed de registros de revisão de operador E01 "
+            "(config/e01-operator-review-template.json)."
+        )
+    )
+    parser.add_argument(
+        "review_path",
+        type=Path,
+        help="Caminho para o arquivo JSON do registro de revisão de operador E01.",
+    )
+    parser.add_argument(
+        "--allow-pending",
+        action="store_true",
+        help=(
+            "Permite registros ainda em PENDING_HUMAN_REVIEW (ex.: o modelo congelado), "
+            "sem promover aprovação e mantendo validação estrutural e de conflito de papéis."
+        ),
+    )
+    parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emite o resultado estruturado em JSON na saída padrão.",
+    )
+    return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Ponto de entrada CLI do validador de revisão de operador E01."""
-    raise NotImplementedError("Implementação da CLI pendente no commit seguinte.")
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        raw_text = args.review_path.read_text(encoding="utf-8")
+        payload = json.loads(raw_text)
+    except (OSError, json.JSONDecodeError) as exc:
+        result = ReviewValidationResult(
+            valid=False,
+            status=None,
+            decision=None,
+            is_pending=False,
+            reason_codes=(E01_INVALID_SCHEMA,),
+            errors=(f"Falha ao ler ou interpretar JSON em '{args.review_path}': {exc}",),
+        )
+    else:
+        result = validate_operator_review(payload, allow_pending=args.allow_pending)
+
+    if args.as_json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    elif result.valid:
+        state_label = "PENDENTE (permitido por --allow-pending)" if result.is_pending else "VÁLIDO"
+        print(
+            f"[OK] Registro E01 {state_label}: status={result.status}, decision={result.decision}"
+        )
+    else:
+        print(
+            f"[ERRO] Registro E01 rejeitado (fail-closed): códigos={', '.join(result.reason_codes)}",
+            file=sys.stderr,
+        )
+        for err in result.errors:
+            print(f"  - {err}", file=sys.stderr)
+
+    return 0 if result.valid else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
