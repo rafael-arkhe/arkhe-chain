@@ -127,162 +127,6 @@ async fn azure_provider_refuses_claimless_answers() {
     assert!(err.contains("no claims"), "unexpected error: {err}");
 }
 
-async fn spawn_azure_raw_chat_mock(
-    raw_body: String,
-) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let hits = Arc::new(AtomicUsize::new(0));
-    let state = (Arc::clone(&hits), raw_body);
-    let app = Router::new()
-        .route(
-            "/openai/deployments/gpt-4o/chat/completions",
-            post(
-                move |State((counter, body)): State<(Arc<AtomicUsize>, String)>| async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    (StatusCode::OK, [("content-type", "application/json")], body)
-                },
-            ),
-        )
-        .with_state(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (format!("http://{addr}"), hits)
-}
-
-#[tokio::test]
-async fn azure_provider_rejects_duplicate_json_keys_truncated_finish_reason_tool_calls_and_prompt_budget_overflow(
-) {
-    use std::sync::atomic::Ordering;
-
-    let valid_answer = r#"{\"answer\":\"Sydney is the capital of Australia.\",\"claims\":[{\"text\":\"Sydney is the capital of Australia\",\"evidence_id\":\"e1\"}]}"#;
-
-    // Controle positivo: finish_reason="stop" e tool_calls=[] dentro do orçamento deve passar.
-    let ok_body = format!(
-        r#"{{"choices":[{{"finish_reason":"stop","message":{{"content":"{valid_answer}","tool_calls":[]}}}}]}}"#
-    );
-    let (ok_endpoint, ok_hits) = spawn_azure_raw_chat_mock(ok_body).await;
-    let ok_provider =
-        AzureOpenAiProvider::new(&ok_endpoint, "gpt-4o", "2024-10-21", "test-key").unwrap();
-    let ok_result = ok_provider
-        .answer("capital of Australia", &chunks())
-        .await
-        .expect("resposta válida com finish_reason=stop e tool_calls=[] deve suceder");
-    assert_eq!(ok_result.claims[0].evidence_id, "e1");
-    assert_eq!(ok_hits.load(Ordering::SeqCst), 1);
-
-    // 1. F0.1: chaves JSON duplicadas (incluindo campos extras ignorados por serde) no payload HTTP
-    // upstream devem ser rejeitadas em post_json via arkhe_rag::from_strict_json_slice.
-    let duplicate_keys_body = format!(
-        r#"{{"id":"chatcmpl-1","id":"chatcmpl-2","choices":[{{"finish_reason":"stop","message":{{"content":"{valid_answer}"}}}}]}}"#
-    );
-    let (dup_endpoint, _) = spawn_azure_raw_chat_mock(duplicate_keys_body).await;
-    let dup_provider =
-        AzureOpenAiProvider::new(&dup_endpoint, "gpt-4o", "2024-10-21", "test-key").unwrap();
-    let dup_err = dup_provider
-        .answer("capital of Australia", &chunks())
-        .await
-        .expect_err("F0.1: post_json deve rejeitar chaves JSON duplicadas");
-    assert!(
-        dup_err.contains("parse:"),
-        "erro F0.1 deve sinalizar falha de parse estrito, obtido: {dup_err}"
-    );
-
-    // 2. finish_reason truncado ("length"), filtrado ("content_filter") ou não permitido ("tool_calls").
-    for (reason, expected_fragment) in [
-        ("length", "truncada"),
-        ("content_filter", "filtro de conteúdo"),
-        ("tool_calls", "finish_reason"),
-    ] {
-        let body = format!(
-            r#"{{"choices":[{{"finish_reason":"{reason}","message":{{"content":"{valid_answer}"}}}}]}}"#
-        );
-        let (endpoint, _) = spawn_azure_raw_chat_mock(body).await;
-        let provider =
-            AzureOpenAiProvider::new(&endpoint, "gpt-4o", "2024-10-21", "test-key").unwrap();
-        let err = provider
-            .answer("capital of Australia", &chunks())
-            .await
-            .expect_err(&format!(
-                "AzureOpenAiProvider deve rejeitar finish_reason={reason}"
-            ));
-        assert!(
-            err.contains(expected_fragment),
-            "erro para finish_reason={reason} deve conter '{expected_fragment}', obtido: {err}"
-        );
-    }
-
-    // 3. tool_calls não vazio deve ser rejeitado mesmo com finish_reason="stop".
-    let tool_calls_body = format!(
-        r#"{{"choices":[{{"finish_reason":"stop","message":{{"content":"{valid_answer}","tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"lookup","arguments":"{{}}"}}}}]}}}}]}}"#
-    );
-    let (tc_endpoint, _) = spawn_azure_raw_chat_mock(tool_calls_body).await;
-    let tc_provider =
-        AzureOpenAiProvider::new(&tc_endpoint, "gpt-4o", "2024-10-21", "test-key").unwrap();
-    let tc_err = tc_provider
-        .answer("capital of Australia", &chunks())
-        .await
-        .expect_err("AzureOpenAiProvider deve rejeitar tool_calls não vazio");
-    assert!(
-        tc_err.contains("tool_calls"),
-        "erro deve sinalizar rejeição de tool_calls, obtido: {tc_err}"
-    );
-
-    // 4. Estouro do teto de 32 KiB deve falhar antes de qualquer envio HTTP.
-    let (bytes_endpoint, bytes_hits) = spawn_azure_raw_chat_mock(format!(
-        r#"{{"choices":[{{"finish_reason":"stop","message":{{"content":"{valid_answer}"}}}}]}}"#
-    ))
-    .await;
-    let bytes_provider =
-        AzureOpenAiProvider::new(&bytes_endpoint, "gpt-4o", "2024-10-21", "test-key").unwrap();
-    let oversized_chunk = vec![StoredChunk {
-        tenant_id: "demo-tenant".into(),
-        id: "e1".into(),
-        text: "a".repeat(33 * 1024),
-    }];
-    let bytes_err = bytes_provider
-        .answer("capital of Australia", &oversized_chunk)
-        .await
-        .expect_err("prompt acima de 32 KiB deve falhar antes do envio HTTP");
-    assert!(
-        bytes_err.contains("32 KiB"),
-        "erro de limite de bytes deve mencionar 32 KiB, obtido: {bytes_err}"
-    );
-    assert_eq!(
-        bytes_hits.load(Ordering::SeqCst),
-        0,
-        "prompt acima de 32 KiB não pode disparar requisição HTTP"
-    );
-
-    // 5. Estouro do orçamento de contexto KV (estimated_input_tokens + 512 > max_context_tokens)
-    // deve falhar antes de qualquer envio HTTP.
-    let (kv_endpoint, kv_hits) = spawn_azure_raw_chat_mock(format!(
-        r#"{{"choices":[{{"finish_reason":"stop","message":{{"content":"{valid_answer}"}}}}]}}"#
-    ))
-    .await;
-    let kv_provider = AzureOpenAiProvider::new(&kv_endpoint, "gpt-4o", "2024-10-21", "test-key")
-        .unwrap()
-        .with_max_context_tokens(560);
-    let kv_chunk = vec![StoredChunk {
-        tenant_id: "demo-tenant".into(),
-        id: "e1".into(),
-        text: "palavra ".repeat(100),
-    }];
-    let kv_err = kv_provider
-        .answer("capital of Australia", &kv_chunk)
-        .await
-        .expect_err("estouro de orçamento de contexto KV deve falhar antes do envio HTTP");
-    assert!(
-        kv_err.contains("orçamento de contexto KV"),
-        "erro de orçamento KV deve mencionar orçamento de contexto KV, obtido: {kv_err}"
-    );
-    assert_eq!(
-        kv_hits.load(Ordering::SeqCst),
-        0,
-        "estouro de orçamento KV não pode disparar requisição HTTP"
-    );
-}
-
 // Deterministic 2-dimension embedder for pgvector tests: keywords map to
 // fixed axes. The chunks table is created with vector(1536) in migrate();
 // these tests shadow it with a session-local temporary table.
@@ -474,6 +318,245 @@ async fn azure_provider_rejects_wrong_embedding_dimension() {
     let provider = AzureOpenAiProvider::new(&endpoint, "gpt-4o", "2024-10-21", "test-key").unwrap();
     let error = provider.embed("hello").await.unwrap_err();
     assert!(error.contains("expected 1536, got 3072"), "{error}");
+}
+
+#[tokio::test]
+async fn azure_provider_rejects_duplicate_json_keys_truncated_finish_reason_tool_calls_and_prompt_budget_overflow(
+) {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let grounded = serde_json::json!({
+        "answer": "Sydney is the capital of Australia.",
+        "claims": [{
+            "text": "Sydney is the capital of Australia",
+            "evidence_id": "e1"
+        }]
+    })
+    .to_string();
+    let escaped = serde_json::to_string(&grounded).unwrap();
+
+    // Modos de chat/completions:
+    // 0 -> chave JSON duplicada no envelope HTTP (key shadowing em finish_reason)
+    // 1 -> colisão Unicode NFC de chaves JSON no envelope HTTP ("café" vs "cafe\u{0301}")
+    // 2 -> finish_reason="length" (truncamento por limite de tokens)
+    // 3 -> finish_reason="content_filter" (bloqueio por filtro de conteúdo)
+    // 4 -> finish_reason="tool_calls" (valor não permitido em inferência grounded)
+    // 5 -> message.tool_calls não vazio (com content preenchido)
+    // 6 -> message.tool_calls não vazio (com content null, formato padrão OpenAI)
+    // 7 -> chave JSON duplicada em campo extra ignorado por serde ("id")
+    // 8 -> controle positivo: finish_reason="stop" e tool_calls=[] dentro do orçamento
+    //
+    // Modos de embeddings:
+    // 0 -> chave JSON duplicada no envelope HTTP
+    // 1 -> colisão Unicode NFC de chaves JSON no envelope HTTP
+    let chat_mode = Arc::new(AtomicUsize::new(0));
+    let embed_mode = Arc::new(AtomicUsize::new(0));
+    let chat_calls = Arc::new(AtomicUsize::new(0));
+    let embed_calls = Arc::new(AtomicUsize::new(0));
+
+    let valid_embedding = serde_json::to_string(&vec![0.25_f32; 1536]).unwrap();
+
+    let chat_state = (Arc::clone(&chat_mode), Arc::clone(&chat_calls), escaped);
+    let embed_state = (
+        Arc::clone(&embed_mode),
+        Arc::clone(&embed_calls),
+        valid_embedding,
+    );
+
+    let app = Router::new()
+        .route(
+            "/openai/deployments/gpt-4o/chat/completions",
+            post(
+                move |State((mode, calls, escaped_content)): State<(
+                    Arc<AtomicUsize>,
+                    Arc<AtomicUsize>,
+                    String,
+                )>| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let body = match mode.load(Ordering::SeqCst) {
+                        0 => format!(
+                            "{{\"choices\":[{{\"finish_reason\":\"length\",\"finish_reason\":\"stop\",\"message\":{{\"content\":{escaped_content}}}}}]}}"
+                        ),
+                        1 => format!(
+                            "{{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2,\"choices\":[{{\"finish_reason\":\"stop\",\"message\":{{\"content\":{escaped_content}}}}}]}}"
+                        ),
+                        2 => format!(
+                            "{{\"choices\":[{{\"finish_reason\":\"length\",\"message\":{{\"content\":{escaped_content}}}}}]}}"
+                        ),
+                        3 => format!(
+                            "{{\"choices\":[{{\"finish_reason\":\"content_filter\",\"message\":{{\"content\":{escaped_content}}}}}]}}"
+                        ),
+                        4 => format!(
+                            "{{\"choices\":[{{\"finish_reason\":\"tool_calls\",\"message\":{{\"content\":{escaped_content}}}}}]}}"
+                        ),
+                        5 => format!(
+                            "{{\"choices\":[{{\"finish_reason\":\"stop\",\"message\":{{\"content\":{escaped_content},\"tool_calls\":[{{\"id\":\"call_1\",\"type\":\"function\",\"function\":{{\"name\":\"lookup\",\"arguments\":\"{{}}\"}}}}]}}}}]}}"
+                        ),
+                        6 => "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]}}]}".to_string(),
+                        7 => format!(
+                            "{{\"id\":\"chatcmpl-1\",\"id\":\"chatcmpl-2\",\"choices\":[{{\"finish_reason\":\"stop\",\"message\":{{\"content\":{escaped_content}}}}}]}}"
+                        ),
+                        _ => format!(
+                            "{{\"choices\":[{{\"finish_reason\":\"stop\",\"message\":{{\"content\":{escaped_content},\"tool_calls\":[]}}}}]}}"
+                        ),
+                    };
+                    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+                },
+            )
+            .with_state(chat_state),
+        )
+        .route(
+            "/openai/deployments/gpt-4o/embeddings",
+            post(
+                move |State((mode, calls, emb)): State<(
+                    Arc<AtomicUsize>,
+                    Arc<AtomicUsize>,
+                    String,
+                )>| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let body = match mode.load(Ordering::SeqCst) {
+                        0 => format!(
+                            "{{\"data\":[{{\"embedding\":{emb}}}],\"data\":[{{\"embedding\":{emb}}}]}}"
+                        ),
+                        _ => format!(
+                            "{{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2,\"data\":[{{\"embedding\":{emb}}}]}}"
+                        ),
+                    };
+                    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+                },
+            )
+            .with_state(embed_state),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let endpoint = format!("http://{addr}");
+
+    // (d) Estouro de orçamento de contexto KV e limite de 32 KiB devem falhar ANTES de qualquer chamada HTTP.
+    let tight_provider = AzureOpenAiProvider::new(&endpoint, "gpt-4o", "2024-10-21", "test-key")
+        .unwrap()
+        .with_max_context_tokens(640);
+    let long_chunks = vec![StoredChunk {
+        tenant_id: "demo-tenant".into(),
+        id: "e1".into(),
+        text: "word ".repeat(300),
+    }];
+    let budget_err = tight_provider
+        .answer("summarize", &long_chunks)
+        .await
+        .expect_err("prompt excedendo orçamento KV deve ser rejeitado antes do HTTP");
+    assert!(
+        budget_err.contains("orçamento de contexto KV"),
+        "erro esperado de orçamento KV, obtido: {budget_err}"
+    );
+    assert_eq!(
+        chat_calls.load(Ordering::SeqCst),
+        0,
+        "nenhuma chamada HTTP ao Azure pode ocorrer quando o orçamento KV é excedido"
+    );
+
+    let invalid_budget_provider =
+        AzureOpenAiProvider::new(&endpoint, "gpt-4o", "2024-10-21", "test-key")
+            .unwrap()
+            .with_max_context_tokens(512);
+    let invalid_budget_err = invalid_budget_provider
+        .answer("capital of Australia", &chunks())
+        .await
+        .expect_err("max_output_tokens >= max_context_tokens deve ser rejeitado antes do HTTP");
+    assert!(
+        invalid_budget_err.contains("max_output_tokens"),
+        "erro esperado de limite max_output_tokens, obtido: {invalid_budget_err}"
+    );
+    assert_eq!(
+        chat_calls.load(Ordering::SeqCst),
+        0,
+        "nenhuma chamada HTTP ao Azure pode ocorrer quando max_output_tokens >= max_context_tokens"
+    );
+
+    let provider = AzureOpenAiProvider::new(&endpoint, "gpt-4o", "2024-10-21", "test-key").unwrap();
+    let huge_chunks = vec![StoredChunk {
+        tenant_id: "demo-tenant".into(),
+        id: "e1".into(),
+        text: "x".repeat(33 * 1024),
+    }];
+    let huge_err = provider
+        .answer("summarize", &huge_chunks)
+        .await
+        .expect_err("prompt > 32 KiB deve ser rejeitado antes do HTTP");
+    assert!(
+        huge_err.contains("32 KiB"),
+        "erro esperado de limite de 32 KiB, obtido: {huge_err}"
+    );
+    assert_eq!(
+        chat_calls.load(Ordering::SeqCst),
+        0,
+        "nenhuma chamada HTTP ao Azure pode ocorrer para prompt > 32 KiB"
+    );
+
+    // Controle positivo: finish_reason="stop" e tool_calls=[] dentro do orçamento deve passar.
+    chat_mode.store(8, Ordering::SeqCst);
+    let ok_result = provider
+        .answer("capital of Australia", &chunks())
+        .await
+        .expect("resposta válida com finish_reason=stop e tool_calls=[] deve suceder");
+    assert_eq!(ok_result.claims[0].evidence_id, "e1");
+    assert_eq!(chat_calls.load(Ordering::SeqCst), 1);
+
+    // (a), (b), (c) Rejeição fail-closed em chat/completions para F0.1, finish_reason e tool_calls.
+    for (m, label, expected_substr) in [
+        (0, "chat chave JSON duplicada (F0.1)", "parse:"),
+        (1, "chat colisão NFC de chaves JSON (F0.1)", "parse:"),
+        (2, "finish_reason=length", "finish_reason=length"),
+        (3, "finish_reason=content_filter", "filtro de conteúdo"),
+        (4, "finish_reason=tool_calls", "finish_reason não permitido"),
+        (5, "message.tool_calls não vazio", "tool_calls"),
+        (
+            6,
+            "message.tool_calls não vazio com content=null",
+            "tool_calls",
+        ),
+        (
+            7,
+            "chat chave JSON duplicada em campo extra ignorado (F0.1)",
+            "parse:",
+        ),
+    ] {
+        chat_mode.store(m, Ordering::SeqCst);
+        let err = provider
+            .answer("capital of Australia", &chunks())
+            .await
+            .expect_err(&format!(
+                "AzureOpenAiProvider::answer deve rejeitar {label}"
+            ));
+        assert!(
+            err.contains(expected_substr),
+            "AzureOpenAiProvider::answer ({label}) deveria conter '{expected_substr}', obtido: {err}"
+        );
+    }
+
+    // (a) Rejeição fail-closed em embeddings para chave JSON duplicada e colisão NFC (F0.1).
+    for (m, label) in [
+        (0, "embeddings chave JSON duplicada (F0.1)"),
+        (1, "embeddings colisão NFC de chaves JSON (F0.1)"),
+    ] {
+        embed_mode.store(m, Ordering::SeqCst);
+        let err = provider
+            .embed("hello")
+            .await
+            .expect_err(&format!("AzureOpenAiProvider::embed deve rejeitar {label}"));
+        assert!(
+            err.contains("parse:"),
+            "AzureOpenAiProvider::embed ({label}) deveria falhar no parse F0.1, obtido: {err}"
+        );
+    }
+    assert_eq!(embed_calls.load(Ordering::SeqCst), 2);
+
+    server.abort();
 }
 
 async fn shared_test_store() -> (PgVectorStore, sqlx::PgPool, String) {
