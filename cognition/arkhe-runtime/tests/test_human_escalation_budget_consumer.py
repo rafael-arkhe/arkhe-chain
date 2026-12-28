@@ -434,6 +434,7 @@ def test_issue_authority_token_asi2_requires_human_escalation_budget_fail_closed
         AGI_TRANSITION_PRECONDITION_KEYS,
         AacaTransitionEvidence,
         AgiToAsiPreconditionSnapshot,
+        AutonomyStage,
         CascadeRevocationSlaEvidence,
         ConstitutionalTransitionCheck,
         OperationalGovernanceController,
@@ -455,6 +456,8 @@ def test_issue_authority_token_asi2_requires_human_escalation_budget_fail_closed
         ),
         key_registry=EvaluatorKeyRegistry(trusted_pubkeys={authority_pub}),
     )
+    # Posiciona no estágio ASI-1 para testar a emissão stepwise de ASI-2 sem violar progressão de 1 degrau.
+    controller._autonomy_stage = AutonomyStage.ASI_1
 
     aaca_evidence = AacaTransitionEvidence(
         receipt_ref=AacaCompetenceReceiptRef(

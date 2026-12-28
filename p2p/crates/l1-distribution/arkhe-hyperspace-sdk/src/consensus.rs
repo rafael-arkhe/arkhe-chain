@@ -1,5 +1,5 @@
 use arkhe_consensus_core::{
-    ConsensusCoreError, EquivocationEvidence, ValidatorRegistry, ValidatorSet,
+    bft_quorum_threshold, ConsensusCoreError, EquivocationEvidence, ValidatorRegistry, ValidatorSet,
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::{
@@ -17,6 +17,17 @@ pub const DAG_BLOCK_PQC_OVERHEAD_BYTES: usize = MLDSA65_PUBLIC_KEY_LEN + MLDSA65
 /// Maximum gossip serialized size budget per DAG block, explicitly accounting for
 /// [`DAG_BLOCK_PQC_OVERHEAD_BYTES`] plus header metadata and parent references.
 pub const MAX_DAG_BLOCK_GOSSIP_BYTES: usize = 64 * 1024;
+
+/// Calcula o número mínimo de confirmações (ACKs) de peers remotos necessárias para
+/// atingir quórum BFT estrito (`> 2/3 * N`, isto é, `N * 2 / 3 + 1`) em um cluster
+/// de `N = total_peers + 1` nós (incluindo o nó coordenador local).
+pub const fn required_remote_acks_for_peers(total_peers: usize) -> usize {
+    if total_peers == 0 {
+        return 0;
+    }
+    let total_nodes = total_peers.saturating_add(1);
+    bft_quorum_threshold(total_nodes).saturating_sub(1)
+}
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum ConsensusError {
@@ -317,14 +328,9 @@ impl MysticetiDagState {
         Self::with_validators(validators, trust_roots)
     }
 
-    /// Returns the BFT quorum threshold `2f + 1` where `f = (n - 1) / 3`.
+    /// Retorna o limiar estrito de quórum BFT (`floor(2N / 3) + 1` para `N >= 1`, `0` para `N == 0`).
     pub fn quorum_threshold(&self) -> usize {
-        let n = self.ordered_validators.len();
-        if n == 0 {
-            return 0;
-        }
-        let f = (n - 1) / 3;
-        2 * f + 1
+        bft_quorum_threshold(self.ordered_validators.len())
     }
 
     /// Deterministically selects the leader for 1-indexed `wave`, excluding jailed validators.
@@ -777,5 +783,164 @@ mod tests {
             dag.insert_block(bad_r2),
             Err(ConsensusError::MissingParent(missing_parent))
         );
+    }
+
+    #[test]
+    fn test_mysticeti_quorum_threshold_enforces_bft_intersection_for_all_committee_sizes() {
+        assert_eq!(MysticetiDagState::new().quorum_threshold(), 0);
+        assert_eq!(required_remote_acks_for_peers(0), 0);
+
+        let all_validators: Vec<(String, MlDsa65KeyPair)> = (1..=12)
+            .map(|i| (format!("val{i:02}"), MlDsa65KeyPair::generate()))
+            .collect();
+
+        // Verifica o limiar estrito BFT (> 2/3 * N) e a interseção bizantina (2q - N >= f + 1)
+        // para todos os tamanhos de comitê N = 1..=12, bem como o helper de ACKs remotos.
+        for n in 1..=12usize {
+            let committee: BTreeMap<String, MlDsa65PublicKey> = all_validators[..n]
+                .iter()
+                .map(|(id, kp)| (id.clone(), kp.public.clone()))
+                .collect();
+            let dag = MysticetiDagState::from_committee(committee).unwrap();
+            let expected_quorum = bft_quorum_threshold(n);
+            let f = (n - 1) / 3;
+            let q = dag.quorum_threshold();
+
+            assert_eq!(
+                q, expected_quorum,
+                "quorum_threshold incorreto para N={n}: esperado {expected_quorum}, obtido {q}"
+            );
+            assert!(
+                2 * q - n > f,
+                "interseção BFT violada para N={n} (f={f}, q={q}): 2q - N = {} <= f",
+                2 * q - n
+            );
+            assert_eq!(
+                required_remote_acks_for_peers(n - 1),
+                expected_quorum - 1,
+                "required_remote_acks_for_peers incorreto para total_peers={} (N={n})",
+                n - 1
+            );
+        }
+
+        // Caso crítico N=5 (f=1, quórum BFT estrito = 4): rejeita finalização com 3/5 votos
+        // e só finaliza quando atinge 4/5 votos e certificados.
+        {
+            let validators = &all_validators[..5];
+            let committee: BTreeMap<String, MlDsa65PublicKey> = validators
+                .iter()
+                .map(|(id, kp)| (id.clone(), kp.public.clone()))
+                .collect();
+            let mut dag = MysticetiDagState::from_committee(committee).unwrap();
+            assert_eq!(dag.quorum_threshold(), 4);
+
+            let mut r1_hashes = Vec::new();
+            for (id, kp) in validators {
+                let block = DagBlock::new_signed(1, id.clone(), vec![], b"n5-r1", kp);
+                r1_hashes.push(block.block_hash);
+                dag.insert_block(block).unwrap();
+            }
+            let leader_hash = r1_hashes[0];
+
+            // Apenas 3/5 votos na rodada 2 e 3/5 certificados na rodada 3 NÃO podem finalizar.
+            let mut r2_hashes = Vec::new();
+            for (id, kp) in &validators[..3] {
+                let block = DagBlock::new_signed(2, id.clone(), r1_hashes.clone(), b"n5-r2", kp);
+                r2_hashes.push(block.block_hash);
+                dag.insert_block(block).unwrap();
+            }
+            for (id, kp) in &validators[..3] {
+                let block = DagBlock::new_signed(3, id.clone(), r2_hashes.clone(), b"n5-r3", kp);
+                dag.insert_block(block).unwrap();
+            }
+            assert!(
+                !dag.is_finalized(&leader_hash),
+                "onda N=5 não pode finalizar com apenas 3/5 votos/certificados"
+            );
+            assert!(!dag.committed_waves().contains_key(&1));
+        }
+
+        // Caso crítico N=6 (f=1, quórum BFT estrito = 5): rejeita finalização com 3/6 votos
+        // (que permitia dois quóruns disjuntos na fórmula antiga 2f+1=3).
+        {
+            let validators = &all_validators[..6];
+            let committee: BTreeMap<String, MlDsa65PublicKey> = validators
+                .iter()
+                .map(|(id, kp)| (id.clone(), kp.public.clone()))
+                .collect();
+            let mut dag = MysticetiDagState::from_committee(committee).unwrap();
+            assert_eq!(dag.quorum_threshold(), 5);
+
+            let mut r1_hashes = Vec::new();
+            for (id, kp) in validators {
+                let block = DagBlock::new_signed(1, id.clone(), vec![], b"n6-r1", kp);
+                r1_hashes.push(block.block_hash);
+                dag.insert_block(block).unwrap();
+            }
+            let leader_hash = r1_hashes[0];
+
+            let mut r2_hashes = Vec::new();
+            for (id, kp) in &validators[..3] {
+                let block = DagBlock::new_signed(2, id.clone(), r1_hashes.clone(), b"n6-r2", kp);
+                r2_hashes.push(block.block_hash);
+                dag.insert_block(block).unwrap();
+            }
+            for (id, kp) in &validators[..3] {
+                let block = DagBlock::new_signed(3, id.clone(), r2_hashes.clone(), b"n6-r3", kp);
+                dag.insert_block(block).unwrap();
+            }
+            assert!(
+                !dag.is_finalized(&leader_hash),
+                "onda N=6 não pode finalizar com apenas 3/6 votos/certificados"
+            );
+            assert!(!dag.committed_waves().contains_key(&1));
+
+            // 4/6 votos ainda é sub-quórum (< 5/6) e também não deve finalizar.
+            let (id4, kp4) = &validators[3];
+            let r2_4 = DagBlock::new_signed(2, id4.clone(), r1_hashes.clone(), b"n6-r2-4", kp4);
+            r2_hashes.push(r2_4.block_hash);
+            dag.insert_block(r2_4).unwrap();
+            let r3_4 = DagBlock::new_signed(3, id4.clone(), r2_hashes.clone(), b"n6-r3-4", kp4);
+            dag.insert_block(r3_4).unwrap();
+            assert!(
+                !dag.is_finalized(&leader_hash),
+                "onda N=6 não pode finalizar com apenas 4/6 votos/certificados"
+            );
+            assert!(!dag.committed_waves().contains_key(&1));
+        }
+
+        // Confirma finalização válida com 4/5 em N=5 (quórum BFT estrito).
+        {
+            let validators = &all_validators[..5];
+            let committee: BTreeMap<String, MlDsa65PublicKey> = validators
+                .iter()
+                .map(|(id, kp)| (id.clone(), kp.public.clone()))
+                .collect();
+            let mut dag = MysticetiDagState::from_committee(committee).unwrap();
+
+            let mut r1_hashes = Vec::new();
+            for (id, kp) in validators {
+                let block = DagBlock::new_signed(1, id.clone(), vec![], b"n5-ok-r1", kp);
+                r1_hashes.push(block.block_hash);
+                dag.insert_block(block).unwrap();
+            }
+            let leader_hash = r1_hashes[0];
+
+            let mut r2_hashes = Vec::new();
+            for (id, kp) in &validators[..4] {
+                let block = DagBlock::new_signed(2, id.clone(), r1_hashes.clone(), b"n5-ok-r2", kp);
+                r2_hashes.push(block.block_hash);
+                dag.insert_block(block).unwrap();
+            }
+            for (id, kp) in &validators[..4] {
+                let block = DagBlock::new_signed(3, id.clone(), r2_hashes.clone(), b"n5-ok-r3", kp);
+                dag.insert_block(block).unwrap();
+            }
+            assert!(
+                dag.is_finalized(&leader_hash),
+                "onda N=5 deve finalizar com 4/5 votos e certificados"
+            );
+            assert!(dag.committed_waves().contains_key(&1));
+        }
     }
 }

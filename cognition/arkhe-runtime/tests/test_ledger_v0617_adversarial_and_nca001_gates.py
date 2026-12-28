@@ -444,15 +444,16 @@ def run_fault_injection_matrix(work_dir: str) -> dict[str, FaultRecoveryStatus]:
         "AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR",
     )
     for idx, fp in enumerate(rot_points):
-        rot_p = os.path.join(work_dir, f"fm_rot_{idx}.jsonl")
-        register_new_ledger(rot_p, anc, ledger_id=f"led-fm-rot-{idx}")
-        led_rot = LedgerV0616(rot_p, anc, max_events_per_segment=4, auto_rotate_segments=False)
-        led_rot.transition("c0", "H-ROT-BASE", "CREATE", "INIT", signer=signers["orchestrator"])
+        rot_led_p = os.path.join(work_dir, f"fm_rot_{idx}.jsonl")
+        register_new_ledger(rot_led_p, anc, ledger_id=f"led-fm-rot-{idx}")
+        led_rot = LedgerV0616(rot_led_p, anc, max_events_per_segment=4, auto_rotate_segments=False)
+        led_rot.transition("r0", "H-ROT-BASE", "CREATE", "INIT", signer=signers["orchestrator"])
 
         assert _expect_err(
             lambda: led_rot.rotate_segment(fault_at=fp),
             exc_types=(FaultInjectedError,),
         )
+        assert os.path.exists(rotation_intent_journal_path(rot_led_p))
         assert _expect_err(
             lambda: led_rot.verify_writable_state(),
             substr="UNCOMMITTED_ROTATION_INTENT",
@@ -1079,23 +1080,6 @@ def test_fault_injection_matrix_all_persistence_boundaries_consistent_or_fail_cl
     assert outcomes["approval:BETWEEN_PUBLISH_AND_JOURNAL_UPDATE"] is FaultRecoveryStatus.CONSISTENT
     for fp in ROTATION_FAULT_POINTS:
         assert outcomes[f"rotation:{fp}"] is FaultRecoveryStatus.CONSISTENT
-
-
-def test_canonical_fault_boundary_ids_include_rotation_boundaries() -> None:
-    """Guardrail 1 (teste consumidor do contrato): falha se qualquer fronteira `rotation:*`
-    for removida de `CANONICAL_FAULT_BOUNDARY_IDS`."""
-    expected_rotation_boundaries = frozenset(
-        {
-            "rotation:AFTER_ROTATION_INTENT",
-            "rotation:AFTER_ARCHIVE_WRITTEN",
-            "rotation:AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR",
-        }
-    )
-    assert expected_rotation_boundaries == frozenset(
-        f"rotation:{fp}" for fp in ROTATION_FAULT_POINTS
-    )
-    assert expected_rotation_boundaries.issubset(CANONICAL_FAULT_BOUNDARY_IDS)
-    assert len(CANONICAL_FAULT_BOUNDARY_IDS) == 19
 
 
 def test_windows_posix_matrix_explicit_partial_and_nfs_rejection(tmp_path: Path) -> None:
@@ -2815,6 +2799,7 @@ def test_cli_rejects_unsigned_adversarial_results_and_fictitious_boundaries(
     assert isinstance(canonical_att, SignedAdversarialResultsAttestation)
     assert CANONICAL_H173_H184_IDS == frozenset(H173_H184_CHECK_IDS)
     assert len(CANONICAL_FAULT_BOUNDARY_IDS) == 19
+    assert len(CANONICAL_FAULT_BOUNDARY_IDS) == REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT
     canonical_att_path = tmp_path / "canonical_adv_att.json"
     canonical_att_path.write_text(canonical_json(canonical_att.to_dict()), encoding="utf-8")
 
@@ -3171,6 +3156,47 @@ def test_segment_rotation_crash_recovery_reconciles_all_persistence_boundaries(
         cold.reconcile_in_flight_tx()
     os.unlink(rot_p)
     assert cold.reconcile_in_flight_tx()["status"] == "NO_IN_FLIGHT_TX"
+
+
+def test_canonical_fault_boundary_ids_include_rotation_boundaries() -> None:
+    """Guardrail #1: CANONICAL_FAULT_BOUNDARY_IDS deve registrar as 3 fronteiras de rotação e SignedAdversarialResultsAttestation deve rejeitar matriz sem elas."""
+    expected_rotation_boundaries = frozenset(
+        {
+            "rotation:AFTER_ROTATION_INTENT",
+            "rotation:AFTER_ARCHIVE_WRITTEN",
+            "rotation:AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR",
+        }
+    )
+    assert expected_rotation_boundaries == frozenset(
+        f"rotation:{point}" for point in ROTATION_FAULT_POINTS
+    )
+    assert expected_rotation_boundaries.issubset(CANONICAL_FAULT_BOUNDARY_IDS)
+    assert len(CANONICAL_FAULT_BOUNDARY_IDS) == 19
+    assert REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT == len(CANONICAL_FAULT_BOUNDARY_IDS)
+
+    signers, _ = _make_real_pki()
+    commit_sha = "d" * 40
+    full_matrix = _make_canonical_fault_matrix()
+    att = sign_adversarial_results_attestation(
+        commit_sha=commit_sha,
+        h173_h184_results={c: True for c in H173_H184_CHECK_IDS},
+        fault_matrix=full_matrix,
+        signer=signers["m4_gate"],
+    )
+    assert expected_rotation_boundaries.issubset(frozenset(att.fault_matrix.keys()))
+
+    # Remover as 3 fronteiras de rotação DEVE falhar fechado no contrato de atestação
+    legacy_16_matrix = {
+        k: v for k, v in full_matrix.items() if k not in expected_rotation_boundaries
+    }
+    assert len(legacy_16_matrix) == 16
+    with pytest.raises(IntegrityError, match="ADVERSARIAL_ATTESTATION_FAULT_MATRIX_NON_CANONICAL"):
+        sign_adversarial_results_attestation(
+            commit_sha=commit_sha,
+            h173_h184_results={c: True for c in H173_H184_CHECK_IDS},
+            fault_matrix=legacy_16_matrix,
+            signer=signers["m4_gate"],
+        )
 
 
 def run_v0617_evidence_bundle(output_dir: str) -> dict[str, Any]:

@@ -10,11 +10,11 @@ Nenhuma migração de banco de dados nem caminho de admissão/pagamento foi alte
 - `logIndex` global: `3418197865`; índice de prova do shard: `3296293603`.
 - Tamanho da árvore do checkpoint assinado: `3296294542`; tempo integrado assinado: `1792753326`.
 - SHA-256 do artefato: `e8cc818b9edee7b12e6eb358a361394708513f74613cd3cf61fc15120b089442`.
-- [Pacote](../output/arc-memo-rekor-01/bundle.json),
-  [resposta bruta](../output/arc-memo-rekor-01/rekor-create-response.json),
-  [relatório](../output/arc-memo-rekor-01/report.json),
-  [testes offline](../output/arc-memo-rekor-01/offline-tests.log),
-  [auditoria de arquitetura](../output/arc-memo-rekor-01/architecture.log).
+- Artefatos locais efêmeros da execução original (fora do controle de versão; mantidos como referência em texto/`code span`): pacote (`output/arc-memo-rekor-01/bundle.json`),
+  resposta bruta (`output/arc-memo-rekor-01/rekor-create-response.json`),
+  relatório (`output/arc-memo-rekor-01/report.json`),
+  testes offline (`output/arc-memo-rekor-01/offline-tests.log`),
+  auditoria de arquitetura (`output/arc-memo-rekor-01/architecture.log`).
 
 Origem: exportação PostgreSQL de `memo-postgres-audit-8cfd83aa088742daac03a176160a3713`.
 Contém um memo real da Arc Testnet e uma **fatura sintética**. O resultado é

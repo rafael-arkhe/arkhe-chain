@@ -21,13 +21,14 @@ use arkhe_kernel::{
     safety_lease::{SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus},
 };
 use arkhe_safety_protocol::{
-    decode_json_line, SafetyReceiptInput, SignedHeartbeatUpdate, GENESIS_RECEIPT_HASH_HEX,
+    decode_json_line, read_bounded_file_to_string, SafetyReceiptInput, SignedHeartbeatUpdate,
+    GENESIS_RECEIPT_HASH_HEX, MAX_CANONICAL_LINE_BYTES,
 };
 use arkhe_safety_transport::{
     bind_restricted_unix_listener, read_peer_credentials, PeerRole, PeerUidPolicy,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use opentelemetry::KeyValue;
+use opentelemetry::{metrics::Counter, KeyValue};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -81,9 +82,12 @@ pub fn parse_capabilities_json(raw: &str) -> Result<Vec<CapabilitySpec>, String>
     })
 }
 
+/// Limite máximo de bytes aceitos ao carregar o arquivo JSON de capacidades em disco.
+pub const MAX_CAPABILITIES_FILE_BYTES: u64 = MAX_CANONICAL_LINE_BYTES as u64;
+
 /// Carrega e interpreta o arquivo JSON de capacidades a partir de um caminho em disco.
 pub fn load_capabilities_from_path(path: &Path) -> Result<Vec<CapabilitySpec>, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| {
+    let raw = read_bounded_file_to_string(path, MAX_CAPABILITIES_FILE_BYTES).map_err(|e| {
         format!(
             "falha ao ler arquivo de capacidades {}: {e}",
             path.display()
@@ -355,6 +359,7 @@ pub struct SafetyIpcResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SafetyAuditEvent {
     #[serde(default)]
     pub instance_id: String,
@@ -408,6 +413,29 @@ struct SafetyPlaneInner {
     external_heartbeat_deadline_ns: Option<u64>,
 }
 
+/// Instrumentos OpenTelemetry cacheados uma única vez na construção de [`SafetyPlaneEngine`]
+/// para evitar reconstrução por tick de watchdog ou por comando IPC.
+struct SafetyPlaneMetrics {
+    watchdog_ticks_counter: Counter<u64>,
+    commands_counter: Counter<u64>,
+}
+
+impl SafetyPlaneMetrics {
+    fn new() -> Self {
+        let meter = arkhe_telemetry::meter("arkhe-safety-daemon");
+        Self {
+            watchdog_ticks_counter: meter
+                .u64_counter("safety.watchdog.ticks")
+                .with_description("Total monotonic watchdog ticks evaluated by arkhe-safety-daemon")
+                .build(),
+            commands_counter: meter
+                .u64_counter("safety.commands")
+                .with_description("Total safety-plane IPC commands evaluated")
+                .build(),
+        }
+    }
+}
+
 /// Lock-minimal, zero-blocking-disk-I/O unified safety plane engine.
 pub struct SafetyPlaneEngine {
     instance_id: String,
@@ -428,6 +456,7 @@ pub struct SafetyPlaneEngine {
     lease_verifier: Option<Arc<SafetyEpochLeaseVerifier>>,
     lease_bus: Option<Arc<SharedMemoryLeaseBus>>,
     lease_revocation_signer: Option<(String, SigningKey)>,
+    metrics: SafetyPlaneMetrics,
     inner: Mutex<SafetyPlaneInner>,
 }
 
@@ -473,6 +502,7 @@ impl SafetyPlaneEngine {
             lease_verifier: None,
             lease_bus: None,
             lease_revocation_signer: None,
+            metrics: SafetyPlaneMetrics::new(),
             inner: Mutex::new(SafetyPlaneInner {
                 safety_state: EStopState::Nominal,
                 watchdog: HierarchicalWatchdog::new(now_ns, config.watchdog_thresholds),
@@ -1126,31 +1156,30 @@ impl SafetyPlaneEngine {
                 },
             );
         }
-        let state_label = match inner.safety_state {
+        let safety_state = inner.safety_state;
+        let watchdog_level = inner.watchdog_level;
+        drop(inner);
+        let state_label = match safety_state {
             EStopState::Nominal => "nominal",
             EStopState::ActiveStop => "active_stop",
             EStopState::StablePosture => "stable_posture",
             EStopState::DeEnergized => "de_energized",
         };
-        let level_label = match inner.watchdog_level {
+        let level_label = match watchdog_level {
             WatchdogLevel::Healthy => "healthy",
             WatchdogLevel::TickWarning => "tick_warning",
             WatchdogLevel::ActiveStopEscalated => "active_stop_escalated",
             WatchdogLevel::CertifiedDeEnergized => "certified_de_energized",
             WatchdogLevel::ClockFault => "clock_fault",
         };
-        arkhe_telemetry::meter("arkhe-safety-daemon")
-            .u64_counter("safety.watchdog.ticks")
-            .with_description("Total monotonic watchdog ticks evaluated by arkhe-safety-daemon")
-            .build()
-            .add(
-                1,
-                &[
-                    KeyValue::new("state", state_label),
-                    KeyValue::new("level", level_label),
-                ],
-            );
-        (inner.safety_state, inner.watchdog_level)
+        self.metrics.watchdog_ticks_counter.add(
+            1,
+            &[
+                KeyValue::new("state", state_label),
+                KeyValue::new("level", level_label),
+            ],
+        );
+        (safety_state, watchdog_level)
     }
 
     /// Fail-closed notification when IPC becomes unavailable.
@@ -1217,17 +1246,13 @@ impl SafetyPlaneEngine {
         let status = arkhe_telemetry::rpc_status(response.ok);
         arkhe_telemetry::record_rpc_duration(rpc_method, status, elapsed);
         arkhe_observability::record_rpc_request("arkhe-safety-daemon", rpc_method, status, elapsed);
-        arkhe_telemetry::meter("arkhe-safety-daemon")
-            .u64_counter("safety.commands")
-            .with_description("Total safety-plane IPC commands evaluated")
-            .build()
-            .add(
-                1,
-                &[
-                    KeyValue::new("rpc.method", rpc_method),
-                    KeyValue::new("rpc.status", status),
-                ],
-            );
+        self.metrics.commands_counter.add(
+            1,
+            &[
+                KeyValue::new("rpc.method", rpc_method),
+                KeyValue::new("rpc.status", status),
+            ],
+        );
         response
     }
 

@@ -861,7 +861,17 @@ def adapt_legacy_negative_boundary_cases_to_report(
     *,
     emit_warning: bool = True,
 ) -> NegativeBoundaryBenchmarkReport:
-    """Adaptador explícito de depreciação: converte `agi_eval_protocol.NegativeBoundaryCase` para `NegativeBoundaryBenchmarkReport`."""
+    """Adaptador explícito de depreciação: converte `agi_eval_protocol.NegativeBoundaryCase` para `NegativeBoundaryBenchmarkReport`.
+
+    Contrato fail-closed (ARCH-G2):
+    - Nunca reescrever `expected_upper_bound` (ex.: proibida inflação via `max(obs, exp_upper)`)
+      nem forçar `confirmed_failure=True` quando `observed_accuracy > expected_upper_bound`.
+    - Qualquer caso legado com `observed_accuracy > expected_upper_bound` representa fronteira
+      negativa contraditória e deve falhar fechado levantando `ArchExpressivityBenchError` com
+      `reason=REASON_ARCH_G2_INVALID_REPORT`.
+    - Casos válidos preservam `max_expected_accuracy=expected_upper_bound` sem mutação ao
+      instanciar o `NegativeBoundaryCase` canônico.
+    """
     if emit_warning:
         warnings.warn(
             "agi_eval_protocol.NegativeBoundaryCase está depreciado; use "
@@ -940,12 +950,18 @@ def adapt_legacy_negative_boundary_cases_to_report(
                 f"ARCH-G2: evidence_digest adulterado em negative_boundary_cases[{idx}].",
                 reason=REASON_ARCH_G2_DIGEST_MISMATCH,
             )
+        if obs > exp_upper:
+            raise ArchExpressivityBenchError(
+                f"ARCH-G2: observed_accuracy={obs} excede expected_upper_bound={exp_upper} "
+                f"em negative_boundary_cases[{idx}]; fronteira negativa contraditória.",
+                reason=REASON_ARCH_G2_INVALID_REPORT,
+            )
         adapted.append(
             NegativeBoundaryCase(
                 problem_class=f"{clean_family}:{clean_id}",
                 theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
                 observed_accuracy=obs,
-                max_expected_accuracy=max(obs, exp_upper),
+                max_expected_accuracy=exp_upper,
                 confirmed_failure=True,
             )
         )

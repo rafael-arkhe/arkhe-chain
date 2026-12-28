@@ -186,7 +186,16 @@ APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH = "APPROVED_RESUME_CURRENT_COMMITMEN
 WITNESS_REQUIRED_FOR_NCA001_CONTROLLED = "WITNESS_REQUIRED_FOR_NCA001_CONTROLLED"
 WITNESS_DIRECTORY_NOT_DISJOINT = "WITNESS_DIRECTORY_NOT_DISJOINT"
 CLI_EVIDENCE_EXECUTION_REQUIRED = "CLI_EVIDENCE_EXECUTION_REQUIRED"
-REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT: int = 16
+REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT: int = 19
+# Re-segmentação / re-ancoragem fail-closed de segmentos rotacionados recuperados (Rank 2):
+# - Na recuperação de um segmento rotacionado (`segment_id = K >= 1`), a autoridade re-ancora o
+#   `SegmentCheckpoint` para `segment_id = 0` e `ledger_id = recovered_ledger_id` preservando a
+#   proveniência imutável do segmento anterior (`prev_segment_file_sha256`, `base_sequence`,
+#   `state_digest`, `anchor_epoch`).
+# - Caso uma rotação seja invocada em segmento recuperado legado sem base 0 (`segment_id > 0`
+#   sem cadeia arquivada contígua `0..segment_id-1`), `_rotate_segment_unlocked()` falha fechado
+#   com `V0617_ROTATION_REQUIRES_RESEGMENTATION` antes de escrever `.rotation_intent.json`.
+V0617_ROTATION_REQUIRES_RESEGMENTATION = "V0617_ROTATION_REQUIRES_RESEGMENTATION"
 PRINCIPAL_REVOKED_REUSE_FORBIDDEN = "PRINCIPAL_REVOKED_REUSE_FORBIDDEN"
 PRINCIPAL_ALREADY_REGISTERED = "PRINCIPAL_ALREADY_REGISTERED"
 PRINCIPAL_ALREADY_REVOKED = "PRINCIPAL_ALREADY_REVOKED"
@@ -1612,6 +1621,7 @@ __all__ = [
     "TX_INTENT_SCHEMA",
     "V0617ManifestFailureReason",
     "V0617ManifestVerificationResult",
+    "V0617_ROTATION_REQUIRES_RESEGMENTATION",
     "VALID_ROLES",
     "WITNESS_DIRECTORY_NOT_DISJOINT",
     "WITNESS_REQUIRED_FOR_NCA001_CONTROLLED",
