@@ -87,6 +87,21 @@ SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 PROTO_BREAKING_SCHEMA_VERSION = "arkhe-proto-breaking-v1"
 BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
 
+STRICT_JSON_REASON_INVALID_INPUT = "invalid_strict_json_input"
+STRICT_JSON_REASON_INVALID_UTF8 = "invalid_jcs_utf8_string"
+STRICT_JSON_REASON_NON_FINITE = "invalid_jcs_non_finite_number"
+STRICT_JSON_REASON_DUPLICATE_KEY = "jcs_duplicate_key"
+STRICT_JSON_REASON_NFC_KEY_COLLISION = "jcs_nfc_key_collision"
+STRICT_JSON_REASON_NON_OBJECT_ROOT = "non_object_json_root"
+
+
+class StrictJsonF01Error(ValueError):
+    """Erro determinístico fail-closed para violações do parser JSON estrito AACA/F0.1."""
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
 
 def _reject_non_finite_json_constant(token: str) -> NoReturn:
     """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
