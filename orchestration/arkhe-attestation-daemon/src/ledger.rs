@@ -210,6 +210,10 @@ impl AttestationLedger {
         scope: &str,
         genesis: PersistedFormalState,
     ) -> Result<bool, LedgerError> {
+        let safety_e6 = Self::checked_u64_to_i64(genesis.state.safety_e6, "safety_e6")?;
+        let utility_e6 = Self::checked_u64_to_i64(genesis.state.utility_e6, "utility_e6")?;
+        let capability_e6 = Self::checked_u64_to_i64(genesis.state.capability_e6, "capability_e6")?;
+        let violations = Self::checked_u64_to_i64(genesis.violations, "violations")?;
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let existing: Option<i64> = conn
             .query_row(
@@ -228,10 +232,10 @@ impl AttestationLedger {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 scope,
-                i64::try_from(genesis.state.safety_e6).unwrap_or(i64::MAX),
-                i64::try_from(genesis.state.utility_e6).unwrap_or(i64::MAX),
-                i64::try_from(genesis.state.capability_e6).unwrap_or(i64::MAX),
-                i64::try_from(genesis.violations).unwrap_or(i64::MAX),
+                safety_e6,
+                utility_e6,
+                capability_e6,
+                violations,
                 digest.to_hex(),
                 genesis.committed_at,
             ],
@@ -239,39 +243,55 @@ impl AttestationLedger {
         Ok(true)
     }
 
-    /// Lê o último [`PersistedFormalState`] confirmado para `scope`.
+    /// Lê o último [`PersistedFormalState`] confirmado para `scope`, validando de forma
+    /// fail-closed os limites inteiros (`i64 -> u64`) e o `state_digest` BLAKE3 persistido.
     pub fn latest_formal_state(
         &self,
         scope: &str,
     ) -> Result<Option<PersistedFormalState>, LedgerError> {
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
-        let row = conn
+        let row: Option<(i64, i64, i64, i64, String, i64)> = conn
             .query_row(
-                "SELECT safety_e6, utility_e6, capability_e6, violations, committed_at
+                "SELECT safety_e6, utility_e6, capability_e6, violations, state_digest, committed_at
                  FROM committed_formal_state
                  WHERE scope = ?1
                  ORDER BY id DESC
                  LIMIT 1",
                 params![scope],
                 |r| {
-                    let safety: i64 = r.get(0)?;
-                    let utility: i64 = r.get(1)?;
-                    let capability: i64 = r.get(2)?;
-                    let violations: i64 = r.get(3)?;
-                    let committed_at: i64 = r.get(4)?;
-                    Ok(PersistedFormalState {
-                        state: AttestedAgiState {
-                            safety_e6: u64::try_from(safety).unwrap_or(0),
-                            utility_e6: u64::try_from(utility).unwrap_or(0),
-                            capability_e6: u64::try_from(capability).unwrap_or(0),
-                        },
-                        violations: u64::try_from(violations).unwrap_or(0),
-                        committed_at,
-                    })
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
                 },
             )
             .optional()?;
-        Ok(row)
+        let Some((safety, utility, capability, violations, stored_digest, committed_at)) = row
+        else {
+            return Ok(None);
+        };
+        let persisted = PersistedFormalState {
+            state: AttestedAgiState {
+                safety_e6: Self::checked_i64_to_u64(safety, "safety_e6")?,
+                utility_e6: Self::checked_i64_to_u64(utility, "utility_e6")?,
+                capability_e6: Self::checked_i64_to_u64(capability, "capability_e6")?,
+            },
+            violations: Self::checked_i64_to_u64(violations, "violations")?,
+            committed_at,
+        };
+        let expected_digest = Self::state_digest(scope, &persisted).to_hex();
+        if stored_digest != expected_digest {
+            return Err(LedgerError::StateIntegrityViolation {
+                scope: scope.to_string(),
+                expected: expected_digest,
+                actual: stored_digest,
+            });
+        }
+        Ok(Some(persisted))
     }
 
     /// Verifica se `operation_id` já foi consumido no diário durável (`INV-ARKHE-07`).
@@ -301,6 +321,12 @@ impl AttestationLedger {
         expires_at: i64,
         next_state: PersistedFormalState,
     ) -> Result<(), LedgerError> {
+        let safety_e6 = Self::checked_u64_to_i64(next_state.state.safety_e6, "safety_e6")?;
+        let utility_e6 = Self::checked_u64_to_i64(next_state.state.utility_e6, "utility_e6")?;
+        let capability_e6 =
+            Self::checked_u64_to_i64(next_state.state.capability_e6, "capability_e6")?;
+        let violations = Self::checked_u64_to_i64(next_state.violations, "violations")?;
+
         let mut conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let tx = conn.transaction()?;
         let op_hex = operation_id.to_hex();
@@ -335,10 +361,10 @@ impl AttestationLedger {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 scope,
-                i64::try_from(next_state.state.safety_e6).unwrap_or(i64::MAX),
-                i64::try_from(next_state.state.utility_e6).unwrap_or(i64::MAX),
-                i64::try_from(next_state.state.capability_e6).unwrap_or(i64::MAX),
-                i64::try_from(next_state.violations).unwrap_or(i64::MAX),
+                safety_e6,
+                utility_e6,
+                capability_e6,
+                violations,
                 digest.to_hex(),
                 next_state.committed_at,
             ],
@@ -346,6 +372,14 @@ impl AttestationLedger {
 
         tx.commit()?;
         Ok(())
+    }
+
+    fn checked_u64_to_i64(value: u64, field: &'static str) -> Result<i64, LedgerError> {
+        i64::try_from(value).map_err(|_| LedgerError::IntegerRangeViolation { field })
+    }
+
+    fn checked_i64_to_u64(value: i64, field: &'static str) -> Result<u64, LedgerError> {
+        u64::try_from(value).map_err(|_| LedgerError::IntegerRangeViolation { field })
     }
 
     fn state_digest(scope: &str, state: &PersistedFormalState) -> Digest32 {

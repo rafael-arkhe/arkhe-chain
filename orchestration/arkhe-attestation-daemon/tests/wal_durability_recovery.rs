@@ -434,3 +434,204 @@ fn file_anchor_store_reuses_fd_preserves_jsonl_schema_and_recovers_after_rotatio
     assert_jsonl_line(final_lines[0], rec_0_new, root_0_new, 0, &ref_0_new);
     assert_jsonl_line(final_lines[1], rec_1_post, root_1_post, 1, &ref_1_post);
 }
+
+#[test]
+fn ledger_latest_formal_state_rejects_bit_flip_tampering_fail_closed() {
+    let tmp = tempfile::tempdir().expect("criar diretório temporário para teste DB-T01");
+    let db_path = tmp.path().join("tampered_state.sqlite");
+
+    let ledger = AttestationLedger::open(&db_path).expect("abrir AttestationLedger em disco");
+    let genesis = make_state(950_000, 900_000, 800_000, 0, 1_770_000_000);
+    assert!(ledger
+        .seed_genesis_if_empty("default", genesis)
+        .expect("semear estado gênese"));
+
+    let committed = make_state(960_000, 910_000, 825_000, 1, 1_770_000_100);
+    ledger
+        .commit_attestation_atomically(
+            "default",
+            make_digest(b"DB-T01:OP", b"op-1"),
+            make_digest(b"DB-T01:REQ", b"req-1"),
+            make_digest(b"DB-T01:INTENT", b"intent-1"),
+            1_770_000_100,
+            1_770_000_400,
+            committed,
+        )
+        .expect("persistir estado formal íntegro");
+
+    assert_eq!(
+        ledger
+            .latest_formal_state("default")
+            .expect("leitura de estado íntegro deve ter sucesso"),
+        Some(committed)
+    );
+
+    // 1. Adulteração de 1 bit em `safety_e6` diretamente no SQLite.
+    let raw_conn = Connection::open(&db_path).expect("abrir conexão direta ao SQLite");
+    let (row_id, original_safety, original_digest): (i64, i64, String) = raw_conn
+        .query_row(
+            "SELECT id, safety_e6, state_digest
+             FROM committed_formal_state
+             WHERE scope = 'default'
+             ORDER BY id DESC
+             LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("ler registro mais recente diretamente do SQLite");
+
+    raw_conn
+        .execute(
+            "UPDATE committed_formal_state SET safety_e6 = ?1 WHERE id = ?2",
+            rusqlite::params![original_safety ^ 1, row_id],
+        )
+        .expect("aplicar bit-flip em safety_e6 diretamente no SQLite");
+
+    let safety_err = ledger
+        .latest_formal_state("default")
+        .expect_err("bit-flip em safety_e6 deve falhar fechado na leitura do estado formal");
+    match &safety_err {
+        LedgerError::StateIntegrityViolation {
+            scope,
+            expected,
+            actual,
+        } => {
+            assert_eq!(scope, "default");
+            assert_eq!(actual, &original_digest);
+            assert_ne!(expected, actual);
+        }
+        other => panic!("esperado LedgerError::StateIntegrityViolation, obtido: {other:?}"),
+    }
+    assert!(
+        safety_err.to_string().contains("FAIL_CLOSED"),
+        "mensagem de erro deve conter FAIL_CLOSED: {safety_err}"
+    );
+
+    // 2. Restaura `safety_e6` e inverte 1 bit no `state_digest` diretamente no SQLite.
+    let mut digest_bytes = original_digest.as_bytes().to_vec();
+    digest_bytes[0] = if digest_bytes[0] == b'0' { b'1' } else { b'0' };
+    let tampered_digest =
+        String::from_utf8(digest_bytes).expect("digest adulterado permanece ASCII válido");
+    assert_ne!(tampered_digest, original_digest);
+
+    raw_conn
+        .execute(
+            "UPDATE committed_formal_state SET safety_e6 = ?1, state_digest = ?2 WHERE id = ?3",
+            rusqlite::params![original_safety, &tampered_digest, row_id],
+        )
+        .expect("aplicar bit-flip em state_digest diretamente no SQLite");
+
+    let digest_err = ledger
+        .latest_formal_state("default")
+        .expect_err("bit-flip em state_digest deve falhar fechado na leitura do estado formal");
+    match &digest_err {
+        LedgerError::StateIntegrityViolation {
+            scope,
+            expected,
+            actual,
+        } => {
+            assert_eq!(scope, "default");
+            assert_eq!(expected, &original_digest);
+            assert_eq!(actual, &tampered_digest);
+        }
+        other => panic!("esperado LedgerError::StateIntegrityViolation, obtido: {other:?}"),
+    }
+    assert!(
+        digest_err.to_string().contains("FAIL_CLOSED"),
+        "mensagem de erro deve conter FAIL_CLOSED: {digest_err}"
+    );
+}
+
+#[test]
+fn ledger_rejects_out_of_range_u64_and_negative_sqlite_integers_fail_closed() {
+    let tmp = tempfile::tempdir().expect("criar diretório temporário para teste de faixa inteira");
+    let db_path = tmp.path().join("range_violation.sqlite");
+
+    let ledger = AttestationLedger::open(&db_path).expect("abrir AttestationLedger em disco");
+    let overflow_u64 = (i64::MAX as u64) + 1;
+
+    // 1. `seed_genesis_if_empty` deve rejeitar u64 > i64::MAX sem gravar no banco.
+    let invalid_genesis = make_state(overflow_u64, 900_000, 800_000, 0, 1_770_000_000);
+    let genesis_err = ledger
+        .seed_genesis_if_empty("default", invalid_genesis)
+        .expect_err("seed_genesis_if_empty deve rejeitar safety_e6 > i64::MAX");
+    assert!(
+        matches!(
+            genesis_err,
+            LedgerError::IntegerRangeViolation { field: "safety_e6" }
+        ),
+        "esperado IntegerRangeViolation(safety_e6), obtido: {genesis_err:?}"
+    );
+    assert!(genesis_err.to_string().contains("FAIL_CLOSED"));
+    assert_eq!(
+        ledger
+            .latest_formal_state("default")
+            .expect("razão deve permanecer vazio após rejeição de gênese"),
+        None
+    );
+
+    // 2. Semeia gênese válido e verifica rejeição em `commit_attestation_atomically` sem poluir replay_journal.
+    let valid_genesis = make_state(950_000, 900_000, 800_000, 0, 1_770_000_000);
+    assert!(ledger
+        .seed_genesis_if_empty("default", valid_genesis)
+        .expect("semear gênese válido"));
+
+    let rejected_op = make_digest(b"DB-T01:RANGE-OP", b"overflow-violations");
+    let invalid_next = make_state(960_000, 910_000, 825_000, overflow_u64, 1_770_000_100);
+    let commit_err = ledger
+        .commit_attestation_atomically(
+            "default",
+            rejected_op,
+            make_digest(b"DB-T01:RANGE-REQ", b"req-overflow"),
+            make_digest(b"DB-T01:RANGE-INTENT", b"intent-overflow"),
+            1_770_000_100,
+            1_770_000_400,
+            invalid_next,
+        )
+        .expect_err("commit_attestation_atomically deve rejeitar violations > i64::MAX");
+    assert!(
+        matches!(
+            commit_err,
+            LedgerError::IntegerRangeViolation {
+                field: "violations"
+            }
+        ),
+        "esperado IntegerRangeViolation(violations), obtido: {commit_err:?}"
+    );
+    assert!(commit_err.to_string().contains("FAIL_CLOSED"));
+    assert!(
+        !ledger
+            .has_replayed(rejected_op)
+            .expect("consulta ao replay_journal após erro de faixa"),
+        "operation_id rejeitado por violação de faixa não pode ser persistido no replay_journal"
+    );
+    assert_eq!(
+        ledger
+            .latest_formal_state("default")
+            .expect("estado formal deve permanecer no gênese válido"),
+        Some(valid_genesis)
+    );
+
+    // 3. Inteiro negativo adulterado diretamente no SQLite deve falhar fechado em `latest_formal_state`.
+    let raw_conn = Connection::open(&db_path).expect("abrir conexão direta ao SQLite");
+    raw_conn
+        .execute(
+            "UPDATE committed_formal_state SET utility_e6 = -1 WHERE scope = 'default'",
+            [],
+        )
+        .expect("injetar inteiro negativo em utility_e6 no SQLite");
+
+    let negative_err = ledger
+        .latest_formal_state("default")
+        .expect_err("inteiro negativo adulterado no SQLite deve falhar fechado");
+    assert!(
+        matches!(
+            negative_err,
+            LedgerError::IntegerRangeViolation {
+                field: "utility_e6"
+            }
+        ),
+        "esperado IntegerRangeViolation(utility_e6), obtido: {negative_err:?}"
+    );
+    assert!(negative_err.to_string().contains("FAIL_CLOSED"));
+}
