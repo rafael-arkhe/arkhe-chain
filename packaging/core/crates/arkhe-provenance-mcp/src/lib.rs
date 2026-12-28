@@ -2070,12 +2070,22 @@ async fn verify_http(
                             .into_response();
                     }
                 }
+            } else if let Some(ledger) = &state.cloud.billing_ledger {
+                match ledger.get_account(&tid) {
+                    Ok(acc) => acc,
+                    Err(err) => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({
+                                "code": "BILLING_LEDGER_UNAVAILABLE",
+                                "error": format!("billing ledger unavailable: {err}")
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
             } else {
-                state
-                    .cloud
-                    .billing_ledger
-                    .as_ref()
-                    .and_then(|ledger| ledger.get_account(&tid))
+                None
             };
             match account {
                 Some(acc) if matches!(acc.status.as_str(), "active" | "trialing") => {}
@@ -2279,12 +2289,22 @@ async fn verify_http(
                         .fetch_add(1, Ordering::Relaxed);
                 }
                 Err(error) => {
+                    let raw = error.to_string();
+                    if raw.contains("poisoned") {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({
+                                "code": "BILLING_LEDGER_UNAVAILABLE",
+                                "error": format!("falha ao registrar medição no ledger de faturamento: {raw}")
+                            })),
+                        )
+                            .into_response();
+                    }
                     state
                         .cloud
                         .metrics
                         .meter_conflict
                         .fetch_add(1, Ordering::Relaxed);
-                    let raw = error.to_string();
                     let status = if raw.contains("another receipt") {
                         StatusCode::CONFLICT
                     } else {
@@ -2328,12 +2348,22 @@ async fn verify_http(
                     .fetch_add(1, Ordering::Relaxed);
             }
             Err(error) => {
+                let raw = error.to_string();
+                if raw.contains("poisoned") {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({
+                            "code": "METER_INDEX_UNAVAILABLE",
+                            "error": format!("falha ao registrar evento de medição: {raw}")
+                        })),
+                    )
+                        .into_response();
+                }
                 state
                     .cloud
                     .metrics
                     .meter_conflict
                     .fetch_add(1, Ordering::Relaxed);
-                let raw = error.to_string();
                 let status = if raw.contains("another receipt") {
                     StatusCode::CONFLICT
                 } else {

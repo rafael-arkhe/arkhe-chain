@@ -131,6 +131,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
     pathname === '/documentos' ? (searchParams.get('q') ?? '') : '',
   );
   const publicAccess =
+    pathname === '/arkhe-chain' ||
     pathname === '/login' ||
     pathname === '/registro' ||
     pathname === '/recuperar' ||

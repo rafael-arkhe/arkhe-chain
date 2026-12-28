@@ -3,7 +3,6 @@ name: JS/TS Lint & Typecheck
 on:
   pull_request:
     paths:
-      - 'site/**'
       - 'apps/**'
       - 'plugins/paybox/**'
       - 'packages/**'
@@ -15,7 +14,6 @@ on:
     branches:
       - main
     paths:
-      - 'site/**'
       - 'apps/**'
       - 'plugins/paybox/**'
       - 'packages/**'
@@ -33,16 +31,6 @@ permissions:
   contents: read
 
 jobs:
-  site-biome:
-    name: Biome Lint & Format (site)
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
-    with:
-      working_directory: site
-      package_manager: npm
-      node_version: "24"
-      lint_command: npm run lint
-      format_check_command: npm run format:check
-
   melodic-lab-ng-lint:
     name: Angular ESLint, E2E Trusted Types & XSS-Gate (apps/melodic-lab)
     runs-on: ubuntu-latest

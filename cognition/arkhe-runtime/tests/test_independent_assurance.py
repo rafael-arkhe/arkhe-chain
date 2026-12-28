@@ -12394,7 +12394,7 @@ def test_arch_g1_rejects_empty_hybrid_explicit_state_and_passport_disguise() -> 
 def test_model_foundry_parsers_reject_f01_strict_json_vectors() -> None:
     """Garante disciplina F0.1 (`strict_json_loads`) nos 3 parsers JSON de `model_foundry_*`.
 
-    Rejeita fail-closed com `REASON_INVALID_STRICT_JSON`:
+    Rejeita fail-closed com `REASON_INVALID_STRICT_JSON` e `invariant="ARK-M10"`:
     - chaves duplicadas exatas (`safety_approved`, `verdict`, `decision`);
     - colisões de chaves após normalização Unicode NFC/NFD;
     - overflow numérico IEEE-754 (`1e309`) e constantes não finitas (`NaN`, `Infinity`);
@@ -12402,6 +12402,10 @@ def test_model_foundry_parsers_reject_f01_strict_json_vectors() -> None:
     """
     import json
 
+    from arkhe_runtime.model_artifact_manifest import (
+        MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION,
+        MODEL_ARTIFACT_SIGNATURE_ALGORITHM,
+    )
     from arkhe_runtime.model_foundry_assurance import (
         MODEL_PASSPORT_SCHEMA_VERSION,
         REASON_INVALID_STRICT_JSON,
@@ -12418,6 +12422,7 @@ def test_model_foundry_parsers_reject_f01_strict_json_vectors() -> None:
         GrowthCertificateValidationError,
         GrowthVerdict,
         TransformationContractValidationError,
+        TransformationDecision,
         TransformationEvidence,
         TransformationOperation,
         TransformationPostconditions,
@@ -12436,7 +12441,7 @@ def test_model_foundry_parsers_reject_f01_strict_json_vectors() -> None:
         transformation_contract_to_canonical_dict,
     )
 
-    passport_dict = {
+    passport_dict: dict[str, object] = {
         "schema_version": MODEL_PASSPORT_SCHEMA_VERSION,
         "passport_id": "passport-arkhe-f01-strict-v1.0.0",
         "passport_kind": PassportKind.SEED.value,
@@ -12512,13 +12517,13 @@ def test_model_foundry_parsers_reject_f01_strict_json_vectors() -> None:
             "known_limitations": ["TC0 sem composicao de permutacao S5 sem estado externo"],
         },
         "provenance": {
-            "manifest_schema_version": "arkhe.w3.model-artifact-manifest.v1",
+            "manifest_schema_version": MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION,
             "manifest_digest": _hex64("1"),
             "harness_digest_sha256": _hex64("2"),
             "promotion_decision_digest": None,
             "signer_id": "arkhe-foundry-signer-01",
             "signer_pubkey_hex": "1" * 64,
-            "signature_algorithm": "Ed25519",
+            "signature_algorithm": MODEL_ARTIFACT_SIGNATURE_ALGORITHM,
             "signature_hex": "2" * 128,
             "signed_at_unix": NOW,
         },
@@ -12596,6 +12601,7 @@ def test_model_foundry_parsers_reject_f01_strict_json_vectors() -> None:
         decided_at_unix=NOW,
         growth_certificate=cert,
     )
+    assert contract.promotion.decision is TransformationDecision.ACCEPTED
     contract_dict = transformation_contract_to_canonical_dict(contract)
 
     # Controles positivos: JSON válido canônico continua aceito pelos 3 parsers
@@ -12616,89 +12622,152 @@ def test_model_foundry_parsers_reject_f01_strict_json_vectors() -> None:
     nfd_key = "cafe\u0301"
     nfc_collision_json = f'{{"{nfc_key}": 1, "{nfd_key}": 2}}'
 
-    # 1) ModelPassport: chaves duplicadas, NFC, overflow 1e309 e surrogates UTF-16
+    # 1) ModelPassport: chaves duplicadas, NFC, overflow 1e309, NaN e surrogates UTF-16
     passport_vectors = (
-        valid_passport_json.replace(
-            '"safety_approved": true',
-            '"safety_approved": false, "safety_approved": true',
-            1,
+        (
+            "duplicate_key_safety_approved",
+            valid_passport_json.replace(
+                '"safety_approved": true',
+                '"safety_approved": false, "safety_approved": true',
+                1,
+            ),
         ),
-        nfc_collision_json,
-        valid_passport_json.replace('"pt_br_fertility": 1.38', '"pt_br_fertility": 1e309', 1),
-        valid_passport_json.replace('"pt_br_fertility": 1.38', '"pt_br_fertility": NaN', 1),
-        valid_passport_json.replace(
-            '"passport-arkhe-f01-strict-v1.0.0"',
-            '"passport-arkhe-\\ud800"',
-            1,
+        ("nfc_key_collision_standalone", nfc_collision_json),
+        (
+            "nfc_key_collision_embedded",
+            valid_passport_json[:-1] + ', "caf\\u00e9": 1, "cafe\\u0301": 2}',
         ),
-        valid_passport_json.replace(
-            '"passport-arkhe-f01-strict-v1.0.0"',
-            '"passport-arkhe-\ud800"',
-            1,
+        (
+            "ieee754_overflow_1e309",
+            valid_passport_json.replace('"pt_br_fertility": 1.38', '"pt_br_fertility": 1e309', 1),
+        ),
+        (
+            "non_finite_nan",
+            valid_passport_json.replace('"pt_br_fertility": 1.38', '"pt_br_fertility": NaN', 1),
+        ),
+        (
+            "utf16_escaped_surrogate",
+            valid_passport_json.replace(
+                '"passport-arkhe-f01-strict-v1.0.0"',
+                '"passport-arkhe-\\ud800"',
+                1,
+            ),
+        ),
+        (
+            "utf16_literal_surrogate",
+            valid_passport_json.replace(
+                '"passport-arkhe-f01-strict-v1.0.0"',
+                '"passport-arkhe-\ud800"',
+                1,
+            ),
         ),
     )
-    for bad_payload in passport_vectors:
+    for label, bad_payload in passport_vectors:
+        assert bad_payload != valid_passport_json, f"Vetor {label} não alterou o payload"
         with pytest.raises(ModelPassportValidationError) as exc_passport:
             parse_model_passport_json(bad_payload)
-        assert exc_passport.value.reason == REASON_INVALID_STRICT_JSON
+        assert exc_passport.value.reason == REASON_INVALID_STRICT_JSON, (
+            f"ModelPassport/{label}: esperado {REASON_INVALID_STRICT_JSON}, obtido {exc_passport.value.reason}"
+        )
+        assert exc_passport.value.invariant == "ARK-M10"
 
     # 2) GrowthCertificate: chaves duplicadas, NFC, overflow 1e309 e surrogates UTF-16
     cert_vectors = (
-        valid_cert_json.replace(
-            '"verdict": "ACCEPTED"',
-            '"verdict": "REJECTED", "verdict": "ACCEPTED"',
-            1,
+        (
+            "duplicate_key_verdict",
+            valid_cert_json.replace(
+                '"verdict": "ACCEPTED"',
+                '"verdict": "REJECTED", "verdict": "ACCEPTED"',
+                1,
+            ),
         ),
-        nfc_collision_json,
-        valid_cert_json.replace(
-            f'"max_abs_logit_diff": {cert_dict["pre_train_functional_preservation"]["max_abs_logit_diff"]}',
-            '"max_abs_logit_diff": 1e309',
-            1,
+        ("nfc_key_collision_standalone", nfc_collision_json),
+        (
+            "nfc_key_collision_embedded",
+            valid_cert_json[:-1] + ', "caf\\u00e9": 1, "cafe\\u0301": 2}',
         ),
-        valid_cert_json.replace(
-            '"gcert-f01-strict-001"',
-            '"gcert-\\ud800"',
-            1,
+        (
+            "ieee754_overflow_1e309",
+            valid_cert_json.replace(
+                f'"max_abs_logit_diff": {cert_dict["pre_train_functional_preservation"]["max_abs_logit_diff"]}',
+                '"max_abs_logit_diff": 1e309',
+                1,
+            ),
         ),
-        valid_cert_json.replace(
-            '"gcert-f01-strict-001"',
-            '"gcert-\ud800"',
-            1,
+        (
+            "utf16_escaped_surrogate",
+            valid_cert_json.replace(
+                '"gcert-f01-strict-001"',
+                '"gcert-\\ud800"',
+                1,
+            ),
+        ),
+        (
+            "utf16_literal_surrogate",
+            valid_cert_json.replace(
+                '"gcert-f01-strict-001"',
+                '"gcert-\ud800"',
+                1,
+            ),
         ),
     )
-    for bad_payload in cert_vectors:
+    for label, bad_payload in cert_vectors:
+        assert bad_payload != valid_cert_json, f"Vetor {label} não alterou o payload"
         with pytest.raises(GrowthCertificateValidationError) as exc_cert:
             parse_growth_certificate_json(bad_payload)
-        assert exc_cert.value.reason == REASON_INVALID_STRICT_JSON
+        assert exc_cert.value.reason == REASON_INVALID_STRICT_JSON, (
+            f"GrowthCertificate/{label}: esperado {REASON_INVALID_STRICT_JSON}, obtido {exc_cert.value.reason}"
+        )
+        assert exc_cert.value.invariant == "ARK-M10"
 
     # 3) TransformationContract: chaves duplicadas, NFC, overflow 1e309 e surrogates UTF-16
     contract_vectors = (
-        valid_contract_json.replace(
-            '"decision": "ACCEPTED"',
-            '"decision": "REJECTED", "decision": "ACCEPTED"',
-            1,
+        (
+            "duplicate_key_decision",
+            valid_contract_json.replace(
+                '"decision": "ACCEPTED"',
+                '"decision": "REJECTED", "decision": "ACCEPTED"',
+                1,
+            ),
         ),
-        nfc_collision_json,
-        valid_contract_json.replace(
-            f'"seed": {contract_dict["operation"]["seed"]}',
-            '"seed": 1e309',
-            1,
+        ("nfc_key_collision_standalone", nfc_collision_json),
+        (
+            "nfc_key_collision_embedded",
+            valid_contract_json[:-1] + ', "caf\\u00e9": 1, "cafe\\u0301": 2}',
         ),
-        valid_contract_json.replace(
-            '"tcontract-f01-strict-001"',
-            '"tcontract-\\ud800"',
-            1,
+        (
+            "ieee754_overflow_1e309",
+            valid_contract_json.replace(
+                f'"seed": {contract_dict["operation"]["seed"]}',
+                '"seed": 1e309',
+                1,
+            ),
         ),
-        valid_contract_json.replace(
-            '"tcontract-f01-strict-001"',
-            '"tcontract-\ud800"',
-            1,
+        (
+            "utf16_escaped_surrogate",
+            valid_contract_json.replace(
+                '"tcontract-f01-strict-001"',
+                '"tcontract-\\ud800"',
+                1,
+            ),
+        ),
+        (
+            "utf16_literal_surrogate",
+            valid_contract_json.replace(
+                '"tcontract-f01-strict-001"',
+                '"tcontract-\ud800"',
+                1,
+            ),
         ),
     )
-    for bad_payload in contract_vectors:
+    for label, bad_payload in contract_vectors:
+        assert bad_payload != valid_contract_json, f"Vetor {label} não alterou o payload"
         with pytest.raises(TransformationContractValidationError) as exc_contract:
             parse_transformation_contract_json(bad_payload)
-        assert exc_contract.value.reason == REASON_INVALID_STRICT_JSON
+        assert exc_contract.value.reason == REASON_INVALID_STRICT_JSON, (
+            f"TransformationContract/{label}: esperado {REASON_INVALID_STRICT_JSON}, obtido {exc_contract.value.reason}"
+        )
+        assert exc_contract.value.invariant == "ARK-M10"
 
 
 def test_model_foundry_modules_forbid_raw_json_loads() -> None:

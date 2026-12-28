@@ -685,6 +685,46 @@ mod tests {
             "erro esperado contendo 'unknown field', obtido: {err}"
         );
     }
+
+    #[test]
+    fn softspace2_scoped_manifest_tracks_akg_mmr_sha256() {
+        use sha2::{Digest, Sha256};
+
+        const TARGET_REL_PATH: &str = "evidence/arkhe-wormgraph/src/akg_mmr.rs";
+        const RESEAL_CMD: &str = "python3 scripts/source_manifest.py --scope softspace2 --write";
+
+        let source_path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/akg_mmr.rs");
+        let manifest_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/contracts/SOFTSPACE2-MANIFEST.sha256"
+        );
+
+        let source_bytes = std::fs::read(source_path)
+            .unwrap_or_else(|err| panic!("falha ao ler {source_path}: {err}"));
+        let actual_digest = hex::encode(Sha256::digest(&source_bytes));
+
+        let manifest_text = std::fs::read_to_string(manifest_path)
+            .unwrap_or_else(|err| panic!("falha ao ler {manifest_path}: {err}"));
+
+        let mut matching_digests = manifest_text.lines().filter_map(|line| {
+            let (digest, rel_path) = line.split_once("  ")?;
+            (rel_path == TARGET_REL_PATH).then_some(digest)
+        });
+
+        let sealed_digest = matching_digests.next().unwrap_or_else(|| {
+            panic!("entrada '{TARGET_REL_PATH}' ausente em {manifest_path}; execute `{RESEAL_CMD}`")
+        });
+        assert!(
+            matching_digests.next().is_none(),
+            "entrada duplicada '{TARGET_REL_PATH}' em {manifest_path}; execute `{RESEAL_CMD}`"
+        );
+
+        assert_eq!(
+            actual_digest, sealed_digest,
+            "SHA-256 de {TARGET_REL_PATH} divergiu de docs/contracts/SOFTSPACE2-MANIFEST.sha256; \
+             execute `{RESEAL_CMD}` antes do commit"
+        );
+    }
 }
 
 #[cfg(kani)]

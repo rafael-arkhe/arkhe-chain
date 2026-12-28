@@ -216,3 +216,277 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* =====================================================================
+   Landing pública SSR consolidada (/arkhe-chain) — tokens WCAG 2.2
+   ===================================================================== */
+
+.public-landing {
+  min-height: 100dvh;
+  background: var(--arkhe-surface);
+  color: var(--arkhe-on-surface);
+}
+
+.public-landing-container {
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: 0 24px;
+}
+
+.public-landing-header {
+  border-bottom: 1px solid var(--arkhe-outline-variant, var(--arkhe-outline));
+  background: var(--arkhe-surface-lowest);
+  padding: 20px 0 48px;
+}
+
+.public-landing-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 32px;
+}
+
+.public-landing-brand {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--arkhe-primary);
+  text-decoration: none;
+}
+
+.public-landing-nav-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.public-landing-nav-link {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--arkhe-on-surface);
+  text-decoration: none;
+}
+
+.public-landing-nav-link:hover {
+  color: var(--arkhe-primary);
+  text-decoration: underline;
+}
+
+.public-landing-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+  gap: 32px;
+  align-items: center;
+}
+
+.public-landing-hero h1 {
+  margin: 12px 0 0;
+  font-size: clamp(2rem, 4vw, 2.85rem);
+  line-height: 1.12;
+  letter-spacing: -0.02em;
+}
+
+.public-landing-lead {
+  margin: 16px 0 0;
+  font-size: 16px;
+  line-height: 1.6;
+  color: var(--arkhe-on-surface-variant);
+}
+
+.public-landing-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 24px;
+}
+
+.public-landing-visual {
+  padding: 16px;
+}
+
+.public-landing-hero-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.public-landing-main {
+  padding-top: 40px;
+  padding-bottom: 56px;
+}
+
+.public-landing-section {
+  padding-top: 36px;
+  margin-top: 36px;
+  border-top: 1px solid var(--arkhe-outline-variant, var(--arkhe-outline));
+}
+
+.public-landing-section:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+
+.public-landing-section-summary {
+  margin: 10px 0 0;
+  max-width: 68ch;
+  color: var(--arkhe-on-surface-variant);
+}
+
+.public-landing-details {
+  margin-top: 20px;
+  border: 1px solid var(--arkhe-outline);
+  border-radius: var(--radius-md);
+  background: var(--arkhe-surface-lowest);
+}
+
+.public-landing-details summary {
+  cursor: pointer;
+  padding: 12px 16px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.public-landing-details-body,
+.public-landing-meta-grid {
+  border-top: 1px solid var(--arkhe-outline-variant, var(--arkhe-outline));
+  padding: 14px 16px;
+  margin: 0;
+  font-size: 13px;
+  color: var(--arkhe-on-surface-variant);
+}
+
+.public-landing-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.public-landing-meta-grid dt {
+  font-weight: 600;
+  color: var(--arkhe-on-surface);
+}
+
+.public-landing-meta-grid dd {
+  margin: 4px 0 0;
+}
+
+.public-landing-gates-grid {
+  display: grid;
+  gap: 12px;
+  margin-top: 24px;
+}
+
+.public-landing-gate-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+}
+
+.public-landing-gate-row p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--arkhe-on-surface-variant);
+}
+
+.public-landing-gate-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.public-landing-gate-id {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--arkhe-primary);
+}
+
+.public-landing-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--arkhe-outline);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.public-landing-badge[data-tone="verified"] {
+  background: var(--status-verified-bg);
+  color: var(--status-verified-fg);
+  border-color: var(--status-verified-border);
+}
+
+.public-landing-badge[data-tone="partial"] {
+  background: var(--status-partial-bg);
+  color: var(--status-partial-fg);
+  border-color: var(--status-partial-border);
+}
+
+.public-landing-badge[data-tone="pending"] {
+  background: var(--status-pending-bg);
+  color: var(--status-pending-fg);
+  border-color: var(--status-pending-border);
+}
+
+.public-landing-mirrors {
+  display: grid;
+  gap: 16px;
+  margin: 20px 0 0;
+}
+
+.public-landing-mirrors dt {
+  font-size: 12px;
+  color: var(--arkhe-on-surface-variant);
+}
+
+.public-landing-mirrors dd {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.public-landing-note {
+  display: block;
+  margin-top: 4px;
+  font-family: var(--font-sans, system-ui, sans-serif);
+  font-size: 13px;
+  color: var(--arkhe-on-surface-variant);
+}
+
+.public-landing-list {
+  margin: 16px 0 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 10px;
+  color: var(--arkhe-on-surface-variant);
+}
+
+.public-landing-docs {
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+}
+
+.public-landing-footer {
+  border-top: 1px solid var(--arkhe-outline-variant, var(--arkhe-outline));
+  padding: 24px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--arkhe-on-surface-variant);
+}
+
+@media (max-width: 860px) {
+  .public-landing-hero {
+    grid-template-columns: 1fr;
+  }
+}

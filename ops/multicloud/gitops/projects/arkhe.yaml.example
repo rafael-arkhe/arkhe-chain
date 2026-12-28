@@ -12,6 +12,7 @@ spec:
   clusterResourceWhitelist:
     - { group: "", kind: Namespace }
     - { group: policy.sigstore.dev, kind: ClusterImagePolicy }
+    - { group: cilium.io, kind: CiliumClusterwideNetworkPolicy }
   namespaceResourceWhitelist:
     - { group: "", kind: ServiceAccount }
     - { group: "", kind: Service }

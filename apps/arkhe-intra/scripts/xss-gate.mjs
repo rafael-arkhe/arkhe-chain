@@ -72,6 +72,7 @@ export const TELEMETRY_EXPORT_ERROR_CODES = Object.freeze({
  *   readonly telemetryRelPath: string;
  *   readonly requiredTrustedTypesPolicies: readonly string[];
  *   readonly allowedStaticSvgBypassFiles?: readonly string[];
+ *   readonly allowedStaticJsonLdFiles?: readonly string[];
  * }} AppProfile
  */
 export const SUPPORTED_APP_PROFILES = Object.freeze({
@@ -88,6 +89,7 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
     evidenceRelPath: path.join('test-results', 'trusted-types-evidence.json'),
     telemetryRelPath: path.join('test-results', 'trusted-types-telemetry-7d.json'),
     requiredTrustedTypesPolicies: Object.freeze(['nextjs', 'nextjs#bundler', 'app-html']),
+    allowedStaticJsonLdFiles: Object.freeze(['components/static-json-ld.tsx']),
   }),
   'arkhe-enterprise': Object.freeze({
     appScope: 'arkhe-enterprise',
@@ -102,6 +104,7 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
     evidenceRelPath: path.join('test-results', 'trusted-types-evidence.json'),
     telemetryRelPath: path.join('test-results', 'trusted-types-telemetry-7d.json'),
     requiredTrustedTypesPolicies: Object.freeze(['nextjs', 'nextjs#bundler']),
+    allowedStaticJsonLdFiles: Object.freeze(['components/static-json-ld.tsx']),
   }),
   'arkhe-govtech': Object.freeze({
     appScope: 'arkhe-govtech',
@@ -116,6 +119,7 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
     evidenceRelPath: path.join('test-results', 'trusted-types-evidence.json'),
     telemetryRelPath: path.join('test-results', 'trusted-types-telemetry-7d.json'),
     requiredTrustedTypesPolicies: Object.freeze(['nextjs', 'nextjs#bundler']),
+    allowedStaticJsonLdFiles: Object.freeze(['components/static-json-ld.tsx']),
   }),
   'melodic-lab': Object.freeze({
     appScope: 'melodic-lab',
@@ -804,6 +808,47 @@ function isAllowlistedStaticSvgBypass(text) {
   return true;
 }
 
+/**
+ * Valida em modo fail-closed o componente Server-only `StaticJsonLd`.
+ * Permite exatamente um `dangerouslySetInnerHTML` em `<script type="application/ld+json">`
+ * alimentado exclusivamente por objeto JSON estático validado e escapado (nunca string de usuário).
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isAllowlistedStaticJsonLd(text) {
+  if (typeof text !== 'string' || text.trim().length === 0) return false;
+  if (/^\s*['"]use client['"]\s*;?/m.test(text)) return false;
+  if (!/typeof\s+window\s*!==\s*['"]undefined['"]/.test(text)) return false;
+
+  const escapeHatchCalls = [...text.matchAll(/\bdangerouslySetInnerHTML\b/g)];
+  if (escapeHatchCalls.length !== 1) return false;
+
+  const scriptTagMatch = text.match(
+    /<script\b[^>]*\btype\s*=\s*["']application\/ld\+json["'][^>]*\bdangerouslySetInnerHTML\s*=\s*\{\{\s*__html\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\}\}\s*\/>/s,
+  );
+  if (!scriptTagMatch) return false;
+
+  const serializedIdent = scriptTagMatch[1];
+  const assignedFromSerializer = new RegExp(
+    `\\bconst\\s+${serializedIdent}\\s*=\\s*serializeStaticJsonLd\\s*\\(`,
+  ).test(text);
+  if (!assignedFromSerializer) return false;
+
+  const hasSerializerFn = /\bexport\s+function\s+serializeStaticJsonLd\s*\(/.test(text);
+  const hasPlainObjectCheck = /\bObject\.getPrototypeOf\s*\(/.test(text);
+  const hasSchemaContextCheck = /\[['"]@context['"]\]\s*!==\s*['"]https:\/\/schema\.org['"]/.test(text);
+  const hasJsonStringify = /\bJSON\.stringify\s*\(/.test(text);
+  const hasLtEscape = /\.replace\(\s*\/<\/g\s*,\s*['"]\\\\u003c['"]\s*\)/.test(text);
+  if (!hasSerializerFn || !hasPlainObjectCheck || !hasSchemaContextCheck || !hasJsonStringify || !hasLtEscape) {
+    return false;
+  }
+
+  if (/\b(?:eval|Function)\s*\(|<foreignobject\b|javascript:|\bon[a-z]+\s*=/i.test(text)) {
+    return false;
+  }
+  return true;
+}
+
 export function scanSourceText(text, file = '<synthetic>', options = {}) {
   const violations = [];
   let sinksMapped = 0;
@@ -887,8 +932,12 @@ export function scanSourceText(text, file = '<synthetic>', options = {}) {
 
   // G5: framework escape hatches & dangerous URL schemes
   const staticSvgAllowed = Boolean(options.allowStaticSvgBypass) && isAllowlistedStaticSvgBypass(text);
+  const staticJsonLdAllowed = Boolean(options.allowStaticJsonLd) && isAllowlistedStaticJsonLd(text);
   for (const m of text.matchAll(/\b(?:dangerouslySetInnerHTML|bypassSecurityTrust\w*|unsafeHTML)\b/g)) {
     if (staticSvgAllowed && m[0] === 'bypassSecurityTrustHtml') {
+      continue;
+    }
+    if (staticJsonLdAllowed && m[0] === 'dangerouslySetInnerHTML') {
       continue;
     }
     escapeHatchHits++;
@@ -1328,11 +1377,13 @@ export function run(options = {}) {
   let dompurifyConfigHits = 0;
 
   const allowedSvgBypassSet = new Set(profile.allowedStaticSvgBypassFiles ?? []);
+  const allowedJsonLdSet = new Set(profile.allowedStaticJsonLdFiles ?? []);
   for (const file of srcFiles) {
     const text = fs.readFileSync(file, 'utf8');
     const r = rel(file, appRoot);
     const scan = scanSourceText(text, r, {
       allowStaticSvgBypass: allowedSvgBypassSet.has(r),
+      allowStaticJsonLd: allowedJsonLdSet.has(r),
     });
     violations.push(...scan.violations);
     sinksMapped += scan.sinksMapped;

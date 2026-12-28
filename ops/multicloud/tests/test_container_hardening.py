@@ -835,12 +835,14 @@ class ContainerHardeningTests(unittest.TestCase):
                     "0123456789abcdef0123456789abcdef",
                 ),
                 {
-                    service_name: {
+                    svc_name: {
                         "cap_drop": ("ALL",),
                         "read_only": True,
                         "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
                     }
-                    for service_name in (
+                    for svc_name in (
+                        "cert-init",
                         "arkhe-cognition",
                         "arkhe-lean-verifier",
                         "arkhe-evidence-anchor",
@@ -1322,6 +1324,38 @@ class ContainerHardeningTests(unittest.TestCase):
                         "tmpfs": ("/tmp",),
                         "bounded_tmpfs": ("/tmp",),
                     },
+                },
+            ),
+            (
+                "deploy/federation/docker-compose.yml",
+                [
+                    docker,
+                    "compose",
+                    "-f",
+                    str(FEDERATION_COMPOSE_FILE),
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                {
+                    "ARKHE_FEDERATION_POSTGRES_PASSWORD": "ci-federation-pg-secret",
+                    "ARKHE_API_TOKEN": "ci-federation-api-token",
+                },
+                {
+                    svc_name: {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    }
+                    for svc_name in (
+                        "cert-init",
+                        "arkhe-cognition",
+                        "arkhe-lean-verifier",
+                        "arkhe-evidence-anchor",
+                        "arkhe-runtime",
+                        "arkhe-safety-gateway",
+                    )
                 },
             ),
         )
