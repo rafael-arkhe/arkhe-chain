@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = "1.0"
@@ -844,6 +846,108 @@ def validate_matrix_payload(payload: Any, repo_root: Path) -> list[MatrixViolati
     return violations
 
 
+class _StrictJsonMatrixError(ValueError):
+    """Erro determinístico fail-closed para violações JSON estritas F0.1 na matriz NIST."""
+
+    def __init__(self, message: str, *, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _reject_non_finite_constant(token: str) -> NoReturn:
+    """Rejeita constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise _StrictJsonMatrixError(
+        f"FAIL_CLOSED: constante JSON não-finita proibida pela disciplina F0.1: {token}",
+        code=ERR_MATRIX_JSON_NON_FINITE_CONSTANT,
+    )
+
+
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal numérico JSON em `float`, rejeitando overflow IEEE-754 não-finito."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise _StrictJsonMatrixError(
+            "FAIL_CLOSED: literal numérico JSON não-finito (overflow IEEE-754) "
+            f"proibido pela disciplina F0.1: {token!r}",
+            code=ERR_MATRIX_JSON_NON_FINITE_CONSTANT,
+        )
+    return value
+
+
+def _validate_decoded_json_utf8_iterative(root: Any) -> None:
+    """Valida iterativamente em O(N) que todas as strings decodificadas são UTF-8 válidas (sem surrogates)."""
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise _StrictJsonMatrixError(
+                    "FAIL_CLOSED: string JSON decodificada com surrogate/UTF-8 inválido "
+                    "proibida pela disciplina F0.1",
+                    code=ERR_MATRIX_INVALID_JSON,
+                ) from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+
+
+def _reject_duplicate_and_nfc_collision_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita chaves JSON duplicadas, colisões após normalização NFC e chaves com surrogates."""
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise _StrictJsonMatrixError(
+                "FAIL_CLOSED: chave JSON com surrogate/UTF-8 inválido proibida pela disciplina F0.1",
+                code=ERR_MATRIX_INVALID_JSON,
+            ) from exc
+        if key in result:
+            raise _StrictJsonMatrixError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina F0.1: {key!r}",
+                code=ERR_MATRIX_JSON_DUPLICATE_KEY,
+            )
+        nfc_key = unicodedata.normalize("NFC", key)
+        if nfc_key in seen_nfc:
+            raise _StrictJsonMatrixError(
+                "FAIL_CLOSED: colisão de chaves JSON após normalização NFC "
+                f"proibida pela disciplina F0.1: {nfc_key!r}",
+                code=ERR_MATRIX_JSON_NFC_KEY_COLLISION,
+            )
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def _loads_strict_matrix_json(raw_text: str) -> Any:
+    """Desserializa JSON da matriz NIST AI RMF em modo estrito fail-closed (F0.1).
+
+    Rejeita chaves duplicadas exatas, colisões Unicode NFC/NFD, constantes e literais
+    numéricos não-finitos (`NaN`, `Infinity`, `-Infinity`, `1e309`) e surrogates UTF-16
+    isolados em chaves ou valores decodificados.
+    """
+    try:
+        raw_text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise _StrictJsonMatrixError(
+            "FAIL_CLOSED: entrada JSON com surrogate/UTF-8 inválido proibida pela disciplina F0.1",
+            code=ERR_MATRIX_INVALID_JSON,
+        ) from exc
+
+    parsed = json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_parse_strict_finite_float,
+        object_pairs_hook=_reject_duplicate_and_nfc_collision_keys,
+    )
+    _validate_decoded_json_utf8_iterative(parsed)
+    return parsed
+
+
 def validate_matrix_file(matrix_path: Path, repo_root: Path) -> list[MatrixViolation]:
     """Carrega e valida um arquivo JSON de matriz NIST AI RMF 1.0 + AI 600-1."""
     if not matrix_path.is_file():
@@ -855,7 +959,15 @@ def validate_matrix_file(matrix_path: Path, repo_root: Path) -> list[MatrixViola
             )
         ]
     try:
-        payload = json.loads(matrix_path.read_text(encoding="utf-8"))
+        payload = _loads_strict_matrix_json(matrix_path.read_text(encoding="utf-8"))
+    except _StrictJsonMatrixError as exc:
+        return [
+            MatrixViolation(
+                code=exc.code,
+                path="$",
+                message=f"Violação JSON estrita F0.1 na matriz NIST AI RMF: {exc}",
+            )
+        ]
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return [
             MatrixViolation(
