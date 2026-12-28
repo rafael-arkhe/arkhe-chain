@@ -196,6 +196,19 @@ pub const CASCADE_REVOCATION_SLA_PROFILE_FEDERATED: &str = "federated";
 /// Perfil operacional físico/humanoide (budget máximo de `100 ms`).
 pub const CASCADE_REVOCATION_SLA_PROFILE_PHYSICAL: &str = "physical";
 
+/// Teto fixo de instâncias rastreadas em `instance_calibration_errors_e6` para limitar
+/// memória (`O(1024)`) e varredura `O(K)` em `report_coherence`.
+pub const MAX_TRACKED_CALIBRATION_INSTANCES: usize = 1024;
+
+/// Capacidade fixa do ring buffer (`VecDeque<u64>`) de amostras de latência de revogação
+/// em cascata Seam S7 (`O(4096)` memória, `O(1)` inserção).
+pub const MAX_CASCADE_LATENCY_SAMPLES: usize = 4096;
+
+/// Mensagem canônica de erro fail-closed (`Status::internal`) retornada por `report_coherence`
+/// quando o lock de `instance_calibration_errors_e6` está envenenado (`PoisonError`).
+pub const FAIL_CLOSED_CALIBRATION_LOCK_POISONED_MSG: &str =
+    "FAIL_CLOSED: instance_calibration_errors_e6 lock poisoned";
+
 /// Resumo estruturado de percentis de latência (`p50`/`p95`/`p99` + contagem de amostras)
 /// da revogação em cascata Seam S7, serializável diretamente em JSON canônico F0.1.
 ///
