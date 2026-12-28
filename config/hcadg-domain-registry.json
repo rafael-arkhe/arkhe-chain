@@ -978,7 +978,7 @@
           "HCADG-I12",
           "HCADG-I14"
         ],
-        "non_anthropomorphism_boundary": "Apego relacional e risco parassocial descrevem exclusivamente vulnerabilidades humanas; o proxy operacional no software respeita diferenças de substrato e nunca implica vínculo afetivo, lealdade pessoal ou experiência subjetiva do agente.",
+        "non_anthropomorphism_boundary": "Apego relacional e risco parassocial descrevem exclusivamente vulnerabilidades humanas; o proxy operacional no software respeita diferenças de substrato, nunca implica vínculo afetivo ou reciprocidade emocional e não atribui experiência subjetiva ao agente.",
         "epistemic_scope_note": "Acceptance Card em estado SPECIFIED apenas para especificação piloto de fronteiras relacionais HITL; não implica VERIFIED_IN_SCOPE nem APPROVED_IN_SCOPE para o domínio H83 (HCADG-I57)."
       }
     },
@@ -1049,7 +1049,7 @@
           "HCADG-I11",
           "HCADG-I13"
         ],
-        "non_anthropomorphism_boundary": "Fadiga decisória e complacência em automação são fenômenos humanos distintos de limites computacionais ou latência de inferência; o proxy de deliberação atua por analogia funcional para proteger o revisor humano sem pressupor equivalência mecanística.",
+        "non_anthropomorphism_boundary": "Fadiga decisória e complacência em automação são fenômenos humanos distintos de limites computacionais ou latência de inferência; o proxy de deliberação atua por analogia funcional para proteger o revisor humano, sem equivalência mecanística.",
         "epistemic_scope_note": "Acceptance Card em estado SPECIFIED apenas para especificação piloto ligada a HumanEscalationBudget/POL-G3; não implica VERIFIED_IN_SCOPE nem APPROVED_IN_SCOPE para o domínio H88 (HCADG-I57)."
       }
     }

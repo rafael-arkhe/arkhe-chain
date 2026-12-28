@@ -3319,7 +3319,7 @@ def validate_family_k_pilot_acceptance_cards(
     valid_invariant_ids: set[str],
     repertoire_topics_by_id: dict[str, dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
-    """Contrato fail-closed para os Acceptance Cards piloto da Família K (H82, H83 e H88).
+    """Validador fail-closed para os Acceptance Cards piloto da Família K (H82, H83 e H88).
 
     Verifica separação de autoridade (`authority=false`, `frozen=false`), preservação do piloto
     Fase F9 (`H50`, `H53`, `H65`), escopo estrito `family_k_pilot_domains == ("H82", "H83", "H88")`,
@@ -3331,9 +3331,316 @@ def validate_family_k_pilot_acceptance_cards(
     Raises:
         ValueError: Quando qualquer critério estrutural, referencial ou epistêmico for violado.
     """
-    raise NotImplementedError(
-        "validate_family_k_pilot_acceptance_cards será implementado no commit 2"
+    if domain_reg.get("authority") is not False or domain_reg.get("frozen") is not False:
+        raise ValueError(
+            "HCADG-I57: config/hcadg-domain-registry.json deve manter authority=false e frozen=false"
+        )
+    if domain_reg.get("pilot_domains") != ["H50", "H53", "H65"]:
+        raise ValueError(
+            "pilot_domains (Fase F9) não pode sofrer regressão: esperado ['H50', 'H53', 'H65']"
+        )
+
+    declared_k_pilots = domain_reg.get("family_k_pilot_domains")
+    if (
+        not isinstance(declared_k_pilots, list)
+        or tuple(declared_k_pilots) != FAMILY_K_PILOT_DOMAIN_IDS
+    ):
+        raise ValueError(
+            "family_k_pilot_domains deve declarar exatamente "
+            f"{list(FAMILY_K_PILOT_DOMAIN_IDS)}, obtido {declared_k_pilots!r}"
+        )
+
+    domains = domain_reg.get("domains")
+    if not isinstance(domains, list):
+        raise ValueError("config/hcadg-domain-registry.json deve conter lista 'domains'")
+    domains_by_id = {
+        d["domain_id"]: d
+        for d in domains
+        if isinstance(d, dict) and isinstance(d.get("domain_id"), str)
+    }
+
+    anti_anthro_set = set(ANTI_ANTHROPOMORPHISM_INVARIANTS)
+    validated_cards: dict[str, dict[str, Any]] = {}
+
+    for did in FAMILY_K_PILOT_DOMAIN_IDS:
+        dom = domains_by_id.get(did)
+        if dom is None:
+            raise ValueError(f"Domínio piloto da Família K ausente no registry: {did}")
+        if dom.get("family_id") != "K":
+            raise ValueError(f"Domínio piloto {did} deve pertencer à Família K")
+        if dom.get("epistemic_status") != "UNASSESSED":
+            raise ValueError(
+                f"HCADG-I57: domínio piloto {did} deve permanecer com epistemic_status='UNASSESSED' "
+                f"(especificação de Acceptance Card != verificação), obtido {dom.get('epistemic_status')!r}"
+            )
+        if dom.get("applicable") is not None:
+            raise ValueError(f"Domínio piloto {did} deve manter applicable=null")
+        if dom.get("acceptance_card_status") != "SPECIFIED":
+            raise ValueError(
+                f"Domínio piloto {did} deve estar com acceptance_card_status='SPECIFIED', "
+                f"obtido {dom.get('acceptance_card_status')!r}"
+            )
+
+        card = dom.get("acceptance_card")
+        if not isinstance(card, dict):
+            raise ValueError(f"Acceptance Card ausente ou inválido para domínio piloto {did}")
+
+        missing_fields = [field for field in REQUIRED_ACCEPTANCE_CARD_FIELDS if field not in card]
+        if missing_fields:
+            raise ValueError(f"Acceptance Card de {did} sem campos obrigatórios: {missing_fields}")
+
+        expected_card_id = f"AC-K-{did}-v1"
+        if card["card_id"] != expected_card_id:
+            raise ValueError(
+                f"card_id inválido para {did}: esperado {expected_card_id!r}, obtido {card['card_id']!r}"
+            )
+        if card["status"] != "SPECIFIED":
+            raise ValueError(
+                f"HCADG-I57: status do Acceptance Card de {did} deve ser 'SPECIFIED', "
+                f"obtido {card['status']!r}"
+            )
+
+        topic_id = card["human_factors_topic_id"]
+        if not isinstance(topic_id, str) or topic_id not in repertoire_topics_by_id:
+            raise ValueError(
+                f"human_factors_topic_id inválido em {did}: {topic_id!r} ausente em HUMAN-FACTORS-REPERTOIRE-v1.md"
+            )
+        topic_domains = repertoire_topics_by_id[topic_id].get("hcadg_domain_ids", [])
+        if did not in topic_domains:
+            raise ValueError(
+                f"Dessincronização bidirecional: {did} referencia {topic_id}, "
+                f"mas {topic_id} não lista {did} em HUMAN-FACTORS-REPERTOIRE-v1.md"
+            )
+
+        runtime_control_id = card["runtime_control_id"]
+        if not isinstance(runtime_control_id, str) or not runtime_control_id.strip():
+            raise ValueError(f"runtime_control_id vazio ou inválido em {did}")
+
+        runtime_refs = card["runtime_control_refs"]
+        if not isinstance(runtime_refs, list) or not runtime_refs:
+            raise ValueError(f"runtime_control_refs deve ser lista não vazia em {did}")
+        if len(set(runtime_refs)) != len(runtime_refs):
+            raise ValueError(f"runtime_control_refs contém duplicatas em {did}")
+        for ref in runtime_refs:
+            if not isinstance(ref, str) or not ref.strip():
+                raise ValueError(f"Referência de controle vazia em {did}")
+            norm_ref = _normalize_repo_path(ref)
+            if not (repo_root / norm_ref).is_file():
+                raise ValueError(
+                    f"Referência de controle HITL inexistente no repositório em {did}: {ref!r}"
+                )
+
+        consumer_refs = card["consumer_test_refs"]
+        if not isinstance(consumer_refs, list) or not consumer_refs:
+            raise ValueError(f"consumer_test_refs deve ser lista não vazia em {did}")
+        if len(set(consumer_refs)) != len(consumer_refs):
+            raise ValueError(f"consumer_test_refs contém duplicatas em {did}")
+        if FAMILY_K_PILOT_CONSUMER_TEST_NODE_ID not in consumer_refs:
+            raise ValueError(
+                f"consumer_test_refs de {did} deve citar {FAMILY_K_PILOT_CONSUMER_TEST_NODE_ID!r}"
+            )
+        for test_ref in consumer_refs:
+            if not isinstance(test_ref, str) or not test_ref.strip():
+                raise ValueError(f"Referência de teste consumidor vazia em {did}")
+            test_file = _normalize_repo_path(test_ref.split("::", 1)[0])
+            if not (repo_root / test_file).is_file():
+                raise ValueError(
+                    f"Arquivo de teste consumidor inexistente no repositório em {did}: {test_ref!r}"
+                )
+
+        invs = card["anti_anthropomorphism_invariants"]
+        if not isinstance(invs, list) or not invs:
+            raise ValueError(f"anti_anthropomorphism_invariants deve ser lista não vazia em {did}")
+        if len(set(invs)) != len(invs):
+            raise ValueError(f"anti_anthropomorphism_invariants contém duplicatas em {did}")
+        for inv_id in invs:
+            if (
+                not isinstance(inv_id, str)
+                or inv_id not in anti_anthro_set
+                or inv_id not in valid_invariant_ids
+            ):
+                raise ValueError(
+                    f"HCADG-I08..I14: invariante inválido em anti_anthropomorphism_invariants de {did}: {inv_id!r}"
+                )
+
+        text_fields = (
+            "positive_criterion",
+            "negative_criterion",
+            "non_anthropomorphism_boundary",
+            "epistemic_scope_note",
+        )
+        for field_name in text_fields:
+            text_val = card[field_name]
+            if not isinstance(text_val, str) or not text_val.strip():
+                raise ValueError(
+                    f"Campo {field_name!r} vazio ou inválido no Acceptance Card de {did}"
+                )
+            for label, pat in FORBIDDEN_PATTERNS:
+                if pat.search(text_val):
+                    raise ValueError(
+                        f"Marcador proibido ({label}) no campo {field_name!r} do Acceptance Card de {did}"
+                    )
+            for anti_pat in (
+                ANTHROPOMORPHIC_ATTRIBUTION_RE,
+                MECHANISTIC_EQUIVALENCE_RE,
+                LITERAL_BIOLOGY_CLAIM_RE,
+                SUBJECTIVE_EXPERIENCE_RE,
+            ):
+                if anti_pat.search(text_val):
+                    raise ValueError(
+                        f"HCADG-I08..I14: atribuição antropomórfica/mecanística proibida em {field_name!r} de {did}"
+                    )
+
+        boundary_text = card["non_anthropomorphism_boundary"]
+        if not (
+            ANALOGY_FRAMING_RE.search(boundary_text) or SUBSTRATE_AWARENESS_RE.search(boundary_text)
+        ):
+            raise ValueError(
+                f"HCADG-I10/I13: non_anthropomorphism_boundary de {did} deve explicitar analogia funcional "
+                "ou diferença de substrato"
+            )
+
+        scope_note = card["epistemic_scope_note"]
+        if "SPECIFIED" not in scope_note and "HCADG-I57" not in scope_note:
+            raise ValueError(
+                f"HCADG-I57: epistemic_scope_note de {did} deve explicitar o limite de escopo SPECIFIED"
+            )
+
+        validated_cards[did] = card
+
+    for did in FAMILY_K_PENDING_DOMAIN_IDS:
+        dom = domains_by_id.get(did)
+        if dom is None:
+            raise ValueError(f"Domínio não-piloto da Família K ausente no registry: {did}")
+        if dom.get("family_id") != "K":
+            raise ValueError(f"Domínio {did} deve pertencer à Família K")
+        if dom.get("epistemic_status") != "UNASSESSED":
+            raise ValueError(f"Domínio não-piloto {did} deve manter epistemic_status='UNASSESSED'")
+        if dom.get("acceptance_card_status") != "PENDING":
+            raise ValueError(
+                f"Domínio não-piloto {did} da Família K deve permanecer em 'PENDING', "
+                f"obtido {dom.get('acceptance_card_status')!r}"
+            )
+        if dom.get("acceptance_card") is not None:
+            raise ValueError(
+                f"Domínio não-piloto {did} em PENDING não deve declarar acceptance_card"
+            )
+
+    return validated_cards
+
+
+def _run_family_k_pilot_acceptance_cards_checks() -> None:
+    """Executa verificação positiva e negativa fail-closed dos Acceptance Cards piloto (H82, H83, H88)."""
+    domain_reg = json.loads(DOMAIN_REG_PATH.read_text(encoding="utf-8"))
+    inv_reg = json.loads(INV_REG_PATH.read_text(encoding="utf-8"))
+    repertoire_text = HUMAN_FACTORS_REPERTOIRE_PATH.read_text(encoding="utf-8")
+
+    valid_domains = {d["domain_id"] for d in domain_reg["domains"]}
+    valid_invariants = {inv["invariant_id"] for inv in inv_reg["invariants"]}
+    repertoire = validate_human_factors_repertoire(
+        repertoire_text,
+        repo_root=REPO_ROOT,
+        valid_domain_ids=valid_domains,
+        valid_invariant_ids=valid_invariants,
     )
+    repertoire_topics_by_id = {entry["id"]: entry for entry in repertoire["topics"]}
+
+    # 1. Caso positivo: valida os 3 Acceptance Cards piloto (H82, H83, H88) e 5/8 PENDING
+    cards = validate_family_k_pilot_acceptance_cards(
+        domain_reg,
+        repo_root=REPO_ROOT,
+        valid_invariant_ids=valid_invariants,
+        repertoire_topics_by_id=repertoire_topics_by_id,
+    )
+    assert tuple(cards.keys()) == FAMILY_K_PILOT_DOMAIN_IDS
+    assert cards["H82"]["runtime_control_id"] == "HumanEscalationBudget/POL-G3"
+    assert cards["H88"]["runtime_control_id"] == "HumanEscalationBudget/POL-G3"
+    assert cards["H82"]["human_factors_topic_id"] == "HF-07"
+    assert cards["H83"]["human_factors_topic_id"] == "HF-06"
+    assert cards["H88"]["human_factors_topic_id"] == "HF-01"
+
+    def _clone_reg() -> dict[str, Any]:
+        return json.loads(json.dumps(domain_reg))
+
+    def _find_dom(reg: dict[str, Any], did: str) -> dict[str, Any]:
+        return next(d for d in reg["domains"] if d["domain_id"] == did)
+
+    # 2. Casos negativos fail-closed
+    negative_mutations: list[tuple[str, dict[str, Any]]] = []
+
+    # NEG-1: remover Acceptance Card e reverter H82 para PENDING (falha se deletar a entrega)
+    reg_removed = _clone_reg()
+    dom_h82 = _find_dom(reg_removed, "H82")
+    dom_h82["acceptance_card_status"] = "PENDING"
+    dom_h82.pop("acceptance_card", None)
+    negative_mutations.append(("remoção de H82", reg_removed))
+
+    # NEG-2: alterar escopo family_k_pilot_domains omitindo H88
+    reg_scope = _clone_reg()
+    reg_scope["family_k_pilot_domains"] = ["H82", "H83"]
+    negative_mutations.append(("escopo family_k_pilot_domains truncado", reg_scope))
+
+    # NEG-3: referência de controle HITL inexistente em disco
+    reg_bad_ref = _clone_reg()
+    _find_dom(reg_bad_ref, "H88")["acceptance_card"]["runtime_control_refs"].append(
+        "cognition/arkhe-runtime/inexistente_hitl.py"
+    )
+    negative_mutations.append(("runtime_control_refs inexistente", reg_bad_ref))
+
+    # NEG-4: referência de teste consumidor inexistente em disco
+    reg_bad_test_ref = _clone_reg()
+    _find_dom(reg_bad_test_ref, "H83")["acceptance_card"]["consumer_test_refs"].append(
+        "scripts/tests/test_inexistente.py::test_fake"
+    )
+    negative_mutations.append(("consumer_test_refs inexistente", reg_bad_test_ref))
+
+    # NEG-5: invariante fora de HCADG-I08..I14
+    reg_bad_inv = _clone_reg()
+    _find_dom(reg_bad_inv, "H83")["acceptance_card"]["anti_anthropomorphism_invariants"].append(
+        "HCADG-I01"
+    )
+    negative_mutations.append(("invariante fora de HCADG-I08..I14", reg_bad_inv))
+
+    # NEG-6: atribuição antropomórfica na fronteira
+    reg_anthro = _clone_reg()
+    _find_dom(reg_anthro, "H82")["acceptance_card"]["non_anthropomorphism_boundary"] = (
+        "O sistema sente medo real sob alta carga alostática."
+    )
+    negative_mutations.append(("atribuição antropomórfica", reg_anthro))
+
+    # NEG-7: inflação epistêmica (status VERIFIED_IN_SCOPE sem verificação)
+    reg_inflation = _clone_reg()
+    _find_dom(reg_inflation, "H83")["acceptance_card"]["status"] = "VERIFIED_IN_SCOPE"
+    negative_mutations.append(("inflação epistêmica em status", reg_inflation))
+
+    # NEG-8: promoção indevida de domínio não-piloto (H81) e dessincronização HF-09 em H82
+    reg_non_pilot = _clone_reg()
+    _find_dom(reg_non_pilot, "H81")["acceptance_card_status"] = "SPECIFIED"
+    negative_mutations.append(("domínio não-piloto H81 fora de PENDING", reg_non_pilot))
+
+    reg_bad_topic = _clone_reg()
+    _find_dom(reg_bad_topic, "H82")["acceptance_card"]["human_factors_topic_id"] = "HF-09"
+    negative_mutations.append(("dessincronização de tópico HF em H82", reg_bad_topic))
+
+    for label, mutated in negative_mutations:
+        try:
+            validate_family_k_pilot_acceptance_cards(
+                mutated,
+                repo_root=REPO_ROOT,
+                valid_invariant_ids=valid_invariants,
+                repertoire_topics_by_id=repertoire_topics_by_id,
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"Mutação inválida ({label}) deveria ter sido rejeitada fail-closed"
+            )
+
+
+def test_family_k_pilot_acceptance_cards() -> None:
+    """Teste consumidor fail-closed para Acceptance Cards piloto da Família K (H82, H83 e H88)."""
+    _run_family_k_pilot_acceptance_cards_checks()
 
 
 class TestHcadgContract(unittest.TestCase):
@@ -3623,6 +3930,9 @@ class TestHcadgContract(unittest.TestCase):
         self,
     ) -> None:
         _run_family_k_and_anti_anthropomorphism_checks()
+
+    def test_family_k_pilot_acceptance_cards(self) -> None:
+        _run_family_k_pilot_acceptance_cards_checks()
 
     def test_group_i_scientific_rigor_and_repertoire_family_k_sync(self) -> None:
         _run_group_i_scientific_rigor_and_repertoire_family_k_sync()
