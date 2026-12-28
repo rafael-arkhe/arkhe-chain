@@ -4,7 +4,8 @@ import rego.v1
 
 # Políticas declarativas OPA/Rego (Conftest) para manifestos Kubernetes e templates Helm renderizados.
 # Cobrem execução não-root (runAsNonRoot), filesystem raiz somente leitura (readOnlyRootFilesystem),
-# redução de privilégios, perfil seccomp (seccompProfile) e pinagem imutável de imagens por digest @sha256:.
+# redução de privilégios, perfil seccomp (seccompProfile), pinagem imutável de imagens por digest @sha256:,
+# limites em emptyDir e drenagem graciosa (terminationGracePeriodSeconds + lifecycle.preStop) em Deployment/Rollout.
 
 workload_kinds := {
 	"Deployment",
@@ -155,11 +156,47 @@ deny contains msg if {
 
 # --- 5. Endurecimento de CRDs CloudNativePG (Cluster e Pooler) ---
 
+allowed_cnpg_s3_encryptions := {"AES256", "aws:kms"}
+
+cnpg_s3_wal_encrypted(barman) if {
+	wal := object.get(barman, "wal", {})
+	is_object(wal)
+	object.get(wal, "encryption", "") in allowed_cnpg_s3_encryptions
+}
+
+cnpg_s3_data_encrypted(barman) if {
+	data_cfg := object.get(barman, "data", {})
+	is_object(data_cfg)
+	object.get(data_cfg, "encryption", "") in allowed_cnpg_s3_encryptions
+}
+
 deny contains msg if {
 	is_cnpg_cluster
 	img := object.get(object.get(input, "spec", {}), "imageName", "")
 	not regex.match("@sha256:[a-f0-9]{64}$", img)
 	msg := sprintf("Cluster/%s spec.imageName deve usar imagem pinada por digest imutável @sha256:<64-hex> (obtido: %q)", [input.metadata.name, img])
+}
+
+deny contains msg if {
+	is_cnpg_cluster
+	barman := object.get(object.get(object.get(input, "spec", {}), "backup", {}), "barmanObjectStore", {})
+	is_object(barman)
+	dest := object.get(barman, "destinationPath", "")
+	is_string(dest)
+	startswith(dest, "s3://")
+	not cnpg_s3_wal_encrypted(barman)
+	msg := sprintf("Cluster/%s com destino S3 (%q) deve definir spec.backup.barmanObjectStore.wal.encryption em AES256 ou aws:kms", [input.metadata.name, dest])
+}
+
+deny contains msg if {
+	is_cnpg_cluster
+	barman := object.get(object.get(object.get(input, "spec", {}), "backup", {}), "barmanObjectStore", {})
+	is_object(barman)
+	dest := object.get(barman, "destinationPath", "")
+	is_string(dest)
+	startswith(dest, "s3://")
+	not cnpg_s3_data_encrypted(barman)
+	msg := sprintf("Cluster/%s com destino S3 (%q) deve definir spec.backup.barmanObjectStore.data.encryption em AES256 ou aws:kms", [input.metadata.name, dest])
 }
 
 deny contains msg if {
@@ -212,4 +249,91 @@ deny contains msg if {
 	some entry in container_with_pod_spec
 	not container_has_valid_seccomp_profile(entry.container, entry.pod_spec)
 	msg := sprintf("%s/%s container %q deve definir securityContext.seccompProfile.type como RuntimeDefault ou Localhost", [input.kind, input.metadata.name, entry.container.name])
+}
+
+# --- 8. Drenagem graciosa em Deployment e Rollout ---
+
+is_graceful_drain_workload if {
+	input.kind in {"Deployment", "Rollout"}
+}
+
+sidecar_container_names := {"arkhe-health-agent", "pgbouncer"}
+
+drain_pod_spec := object.get(object.get(object.get(input, "spec", {}), "template", {}), "spec", {})
+
+service_containers contains container if {
+	is_graceful_drain_workload
+	some container in object.get(drain_pod_spec, "containers", [])
+	not container.name in sidecar_container_names
+}
+
+pod_has_valid_termination_grace_period(spec) if {
+	grace := object.get(spec, "terminationGracePeriodSeconds", 0)
+	is_number(grace)
+	grace >= 15
+}
+
+container_has_valid_prestop(container) if {
+	pre_stop := object.get(object.get(container, "lifecycle", {}), "preStop", {})
+	is_object(pre_stop)
+	sleep_cfg := object.get(pre_stop, "sleep", {})
+	is_object(sleep_cfg)
+	seconds := object.get(sleep_cfg, "seconds", 0)
+	is_number(seconds)
+	seconds >= 1
+}
+
+container_has_valid_prestop(container) if {
+	pre_stop := object.get(object.get(container, "lifecycle", {}), "preStop", {})
+	is_object(pre_stop)
+	exec_cfg := object.get(pre_stop, "exec", {})
+	is_object(exec_cfg)
+	cmd := object.get(exec_cfg, "command", [])
+	is_array(cmd)
+	count(cmd) > 0
+}
+
+container_has_valid_prestop(container) if {
+	pre_stop := object.get(object.get(container, "lifecycle", {}), "preStop", {})
+	is_object(pre_stop)
+	http_get := object.get(pre_stop, "httpGet", {})
+	is_object(http_get)
+	count(http_get) > 0
+}
+
+deny contains msg if {
+	is_graceful_drain_workload
+	not pod_has_valid_termination_grace_period(drain_pod_spec)
+	msg := sprintf("%s/%s deve definir spec.template.spec.terminationGracePeriodSeconds >= 15 para drenagem graciosa", [input.kind, input.metadata.name])
+}
+
+deny contains msg if {
+	is_graceful_drain_workload
+	some container in service_containers
+	not container_has_valid_prestop(container)
+	msg := sprintf("%s/%s container %q deve definir lifecycle.preStop (ex.: sleep.seconds >= 1) para drenagem graciosa", [input.kind, input.metadata.name, container.name])
+}
+
+# --- 9. Janela de estabilização de scaleDown em HorizontalPodAutoscaler ---
+
+is_hpa if {
+	input.kind == "HorizontalPodAutoscaler"
+}
+
+hpa_has_valid_scaledown_stabilization(spec) if {
+	is_object(spec)
+	behavior := object.get(spec, "behavior", {})
+	is_object(behavior)
+	scale_down := object.get(behavior, "scaleDown", {})
+	is_object(scale_down)
+	window := object.get(scale_down, "stabilizationWindowSeconds", -1)
+	is_number(window)
+	window >= 60
+	floor(window) == window
+}
+
+deny contains msg if {
+	is_hpa
+	not hpa_has_valid_scaledown_stabilization(object.get(input, "spec", {}))
+	msg := sprintf("HorizontalPodAutoscaler/%s deve definir spec.behavior.scaleDown.stabilizationWindowSeconds >= 60 para evitar flapping de scale-down", [object.get(object.get(input, "metadata", {}), "name", "<sem-nome>")])
 }

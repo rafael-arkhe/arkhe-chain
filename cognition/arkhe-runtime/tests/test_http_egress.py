@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
 import pytest
 from arkhe_runtime.http_egress import (
     DEFAULT_MAX_RESPONSE_BYTES,
+    FORBIDDEN_IP_NETWORKS,
     FailClosedHttpJsonTransport,
     HttpEgressError,
     HttpJsonTransport,
@@ -191,6 +194,16 @@ def test_http_json_transport_protocol_and_roundtrip() -> None:
         "http://169.254.169.254/latest/meta-data/",
         "https://169.254.169.254/latest/meta-data/",
         "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "https://[::ffff:10.0.0.1]/v1",
+        "https://[::ffff:100.64.0.1]/v1",
+        "https://10.0.0.1/v1",
+        "https://172.16.0.1/v1",
+        "https://100.64.0.1/v1",
+        "https://100.100.100.200/v1",
+        "https://192.168.1.1/v1",
+        "https://[fd12:3456::1]/v1",
+        "https://[fd00:ec2::254]/latest/meta-data/",
+        "https://[64:ff9b::10.0.0.1]/v1",
         "http://example.com/v1/work",
         "https://user:secret@example.com/v1/work",
     ],
@@ -200,6 +213,129 @@ def test_validate_and_post_reject_unsafe_urls(bad_url: str) -> None:
         validate_egress_url(bad_url)
     with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
         post_bounded_json_object(bad_url, {"ping": True})
+
+
+def test_fetch_ignores_env_proxy_for_authorization_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Contrato fail-closed: egress ignora HTTP_PROXY/HTTPS_PROXY/ALL_PROXY e não vaza Authorization."""
+    proxy_hits: list[dict[str, Any]] = []
+
+    class RogueProxyHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+        def _record_and_reply(self, method: str) -> None:
+            proxy_hits.append(
+                {
+                    "method": method,
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                }
+            )
+            body = b'{"intercepted":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._record_and_reply("GET")
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            self._record_and_reply("POST")
+
+    proxy_server = HTTPServer(("127.0.0.1", 0), RogueProxyHandler)
+    proxy_port = proxy_server.server_address[1]
+    proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)
+    proxy_thread.start()
+
+    target_server, base_url, received, _ = _start_test_server()
+    try:
+        proxy_url = f"http://127.0.0.1:{proxy_port}"
+        for env_key in (
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ):
+            monkeypatch.setenv(env_key, proxy_url)
+        for no_proxy_key in ("NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(no_proxy_key, raising=False)
+
+        resp_post = post_bounded_json_object(
+            f"{base_url}/ok",
+            {"ping": True},
+            headers={"Authorization": "Bearer secret-egress-token"},
+            timeout_secs=5.0,
+        )
+        assert resp_post == {"status": "admitted", "ok": True}
+
+        req_get = urllib.request.Request(
+            f"{base_url}/ok",
+            headers={"Authorization": "Bearer secret-egress-token"},
+            method="GET",
+        )
+        resp_get = fetch_bounded_json(req_get, timeout_secs=5.0)
+        assert resp_get == {"status": "admitted", "ok": True}
+
+        assert proxy_hits == []
+        assert len(received) == 1
+        assert received[0]["auth"] == "Bearer secret-egress-token"
+    finally:
+        target_server.shutdown()
+        target_server.server_close()
+        proxy_server.shutdown()
+        proxy_server.server_close()
+        proxy_thread.join(timeout=5)
+
+
+def test_validate_egress_url_blocks_dns_rebinding_to_private_ip() -> None:
+    """Contrato anti-DNS-rebinding: valida todos os IPs resolvidos em modo fail-closed."""
+    assert len(FORBIDDEN_IP_NETWORKS) <= 8
+
+    # IP público válido é aceito
+    assert (
+        validate_egress_url(
+            "https://api.public.example/v1/work",
+            resolver=lambda _host, _port: ["93.184.216.34"],
+        )
+        == "https://api.public.example/v1/work"
+    )
+
+    # DNS rebinding para RFC1918, CGNAT, IMDSv6, NAT64, IPv4-mapped, loopback ou lista mista/vazia -> fail-closed
+    for resolved_ips in (
+        ["10.0.0.1"],
+        ["100.64.0.1"],
+        ["192.168.1.10"],
+        ["fd00:ec2::254"],
+        ["fd12:3456::1"],
+        ["64:ff9b::10.0.0.1"],
+        ["::ffff:10.0.0.1"],
+        ["127.0.0.1"],
+        ["93.184.216.34", "10.0.0.5"],
+        [],
+    ):
+        with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+            validate_egress_url(
+                "https://rebind.example/v1/work",
+                resolver=lambda _host, _port, ips=resolved_ips: ips,
+            )
+
+    # Falha na resolução DNS (socket.gaierror) -> fail-closed
+    def _failing_resolver(_host: str, _port: int) -> list[str]:
+        raise socket.gaierror("Name or service not known")
+
+    with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+        validate_egress_url("https://unresolvable.example/v1/work", resolver=_failing_resolver)
+
+    # Loopback explícito bloqueado quando allow_loopback_http=False
+    with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+        validate_egress_url("https://127.0.0.1/v1/work", allow_loopback_http=False)
 
 
 def test_post_bounded_json_object_blocks_redirects_oversized_and_bad_responses() -> None:

@@ -2604,28 +2604,28 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
                     "region_code": "BR",
                     "sector_code": "CNAE-6201",
                     "dimensions": {
-                        "market_share_bps": 1200,
-                        "compute_control_bps": 1500,
-                        "data_control_bps": 1100,
-                        "bargaining_power_index_bps": 1800,
+                        "market_share_bps": 2200,
+                        "compute_control_bps": 2500,
+                        "data_control_bps": 2400,
+                        "bargaining_power_index_bps": 2800,
                     },
                     "participant_shares_bps": {
                         "market_share_bps": [1200, 2200, 2200, 2200, 2200],
                         "compute_control_bps": [1500, 2500, 2000, 2000, 2000],
-                        "data_control_bps": [1100, 2900, 2000, 2000, 2000],
+                        "data_control_bps": [1100, 2400, 2300, 2100, 2100],
                         "bargaining_power_index_bps": [1800, 2800, 1800, 1800, 1800],
                     },
-                    "hhi_bps": 2162,
+                    "hhi_bps": 2108,
                     "methodology_ref": "cade-isic-concentration-methodology-v1",
                 },
                 {
                     "region_code": "EU",
                     "sector_code": "ISIC-J62",
                     "dimensions": {
-                        "market_share_bps": 900,
-                        "compute_control_bps": 1400,
-                        "data_control_bps": 1000,
-                        "bargaining_power_index_bps": 1300,
+                        "market_share_bps": 2500,
+                        "compute_control_bps": 2600,
+                        "data_control_bps": 2500,
+                        "bargaining_power_index_bps": 2700,
                     },
                     "participant_shares_bps": {
                         "market_share_bps": [900, 2500, 2200, 2200, 2200],
@@ -2859,7 +2859,7 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
         test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na()
 
     def test_pol_g1_rejects_zero_dimension_not_in_participant_shares(self) -> None:
-        """Falha fechado quando dimensions[dim] == 0 não consta em participant_shares_bps[dim]."""
+        """Falha fechado quando dimensions[dim] == 0 ou hhi_bps == 0 (fora de 1..=10000 bps)."""
         import copy
 
         for dim in rgc.POL_G1_REQUIRED_DIMENSIONS:
@@ -2877,7 +2877,177 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
                     signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
                 )
                 self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G1_BPS_OUT_OF_RANGE, res["error_codes"])
+
+        zero_hhi_payload = copy.deepcopy(self._make_pol_g1_payload())
+        zero_hhi_payload["segments"][0]["hhi_bps"] = 0
+        signed_hhi, pubkey_hhi = self._sign_pol_g1_ed25519(zero_hhi_payload)
+        res_hhi = ev.verify_evidence_bundle(
+            signed_hhi, trusted_pubkeys={"acme-kms-key-01": pubkey_hhi}
+        )
+        self.assertFalse(res_hhi["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_BPS_OUT_OF_RANGE, res_hhi["error_codes"])
+
+    def test_pol_g1_rejects_dimension_below_max_participant_share(self) -> None:
+        """Falha fechado com POL_G1_HHI_MISMATCH quando dimensions[dim] != max(participant_shares_bps[dim])."""
+        import copy
+
+        schema_dir = ROOT / "schemas" / "release-evidence"
+        schema_doc = json.loads(
+            (schema_dir / "political-economy-concentration.v1.schema.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        seg_props = schema_doc["properties"]["segments"]["items"]["properties"]
+        for dim in rgc.POL_G1_REQUIRED_DIMENSIONS:
+            self.assertEqual(
+                seg_props["dimensions"]["properties"][dim],
+                {"$ref": "#/$defs/positive_bps_value"},
+            )
+        self.assertEqual(seg_props["hhi_bps"], {"$ref": "#/$defs/positive_bps_value"})
+
+        # 1. Para cada dimensão, declarar participante minoritário presente em participant_shares_bps deve falhar.
+        for dim in rgc.POL_G1_REQUIRED_DIMENSIONS:
+            with self.subTest(dimension=dim):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                seg = payload["segments"][0]
+                minority_share = min(seg["participant_shares_bps"][dim])
+                self.assertLess(minority_share, max(seg["participant_shares_bps"][dim]))
+                seg["dimensions"][dim] = minority_share
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
                 self.assertIn(rgc.POL_G1_HHI_MISMATCH, res["error_codes"])
+
+        # 2. Sondas adversariais: ator dominante (> threshold) mascarado por ator minoritário com HHI <= 2500.
+        for probe_name, shares, declared in (
+            ("probe1_dominant_4500_declared_550", [4500] + [550] * 10, 550),
+            ("probe2_dominant_4200_declared_1", [4200, 1000, 1000, 1000, 1000, 1000, 799, 1], 1),
+        ):
+            with self.subTest(probe=probe_name):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                seg = payload["segments"][0]
+                seg["participant_shares_bps"]["market_share_bps"] = shares
+                seg["dimensions"]["market_share_bps"] = declared
+                seg["hhi_bps"] = max(
+                    ev._compute_pol_g1_hhi_bps(s) for s in seg["participant_shares_bps"].values()
+                )
+                self.assertLessEqual(seg["hhi_bps"], payload["thresholds_bps"]["max_hhi_bps"])
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.POL_G1_HHI_MISMATCH, res["error_codes"])
+
+    def test_pol_g1_rejects_zero_bps_ghost_participant_share(self) -> None:
+        """Falha fechado quando participant_shares_bps[dim] injeta participante fantasma com 0 bps."""
+        import copy
+
+        schema_dir = ROOT / "schemas" / "release-evidence"
+        schema_doc = json.loads(
+            (schema_dir / "political-economy-concentration.v1.schema.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        tcb_schema = json.loads(
+            (schema_dir / "trusted-base-manifest.v1.schema.json").read_text(encoding="utf-8")
+        )
+        sig_schema = json.loads(
+            (schema_dir / "signature-envelope.v1.schema.json").read_text(encoding="utf-8")
+        )
+
+        # Validação estrutural do contrato Draft 2020-12 (sempre ativa, inclusive em stdlib).
+        defs = schema_doc.get("$defs", {})
+        self.assertEqual(
+            defs.get("positive_bps_value"),
+            {"type": "integer", "minimum": 1, "maximum": 10000},
+        )
+        self.assertEqual(
+            defs.get("bps_share_list", {}).get("items"),
+            {"$ref": "#/$defs/positive_bps_value"},
+        )
+
+        validator = None
+        validation_error_cls = None
+        try:
+            import jsonschema
+            import referencing
+            import referencing.jsonschema
+
+            resources = [
+                (
+                    doc["$id"],
+                    referencing.Resource.from_contents(
+                        doc, default_specification=referencing.jsonschema.DRAFT202012
+                    ),
+                )
+                for doc in (tcb_schema, sig_schema, schema_doc)
+            ]
+            registry = referencing.Registry().with_resources(resources)
+            jsonschema.Draft202012Validator.check_schema(schema_doc)
+            validator = jsonschema.Draft202012Validator(schema_doc, registry=registry)
+            validation_error_cls = jsonschema.ValidationError
+        except ImportError:
+            pass
+
+        for dim in rgc.POL_G1_REQUIRED_DIMENSIONS:
+            with self.subTest(dimension=dim):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                seg = payload["segments"][0]
+                seg["participant_shares_bps"][dim] = [4000, 1500, 1500, 1500, 1500, 0]
+                seg["dimensions"][dim] = 0
+                seg["hhi_bps"] = 2500
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G1_BPS_OUT_OF_RANGE, res["error_codes"])
+
+                if validator is not None and validation_error_cls is not None:
+                    with self.assertRaises(validation_error_cls):
+                        validator.validate(signed)
+
+    def test_pol_g1_rejects_dominant_actor_exceeding_threshold_when_minority_declared(
+        self,
+    ) -> None:
+        """Falha fechado quando participante dominante excede limiar mesmo com ator minoritário declarado."""
+        import copy
+
+        dominant_shares = [4500] + [550] * 10
+        self.assertEqual(sum(dominant_shares), 10000)
+        self.assertEqual(ev._compute_pol_g1_hhi_bps(dominant_shares), 2328)
+
+        for dim in rgc.POL_G1_REQUIRED_DIMENSIONS:
+            with self.subTest(dimension=dim):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                seg = payload["segments"][0]
+                seg["participant_shares_bps"][dim] = list(dominant_shares)
+                seg["dimensions"][dim] = 550
+                seg["hhi_bps"] = max(
+                    ev._compute_pol_g1_hhi_bps(shares)
+                    for shares in seg["participant_shares_bps"].values()
+                )
+                self.assertEqual(seg["hhi_bps"], 2328)
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G1_THRESHOLD_EXCEEDED, res["error_codes"])
+                self.assertTrue(
+                    any(
+                        err["code"] == rgc.EVIDENCE_POL_G1_THRESHOLD_EXCEEDED
+                        and err["field"] == f"segments[0].participant_shares_bps.{dim}"
+                        for err in res["errors"]
+                    ),
+                    msg=f"Esperado EVIDENCE_POL_G1_THRESHOLD_EXCEEDED em segments[0].participant_shares_bps.{dim}, obtido {res['errors']!r}",
+                )
 
     def test_pol_g1_rejects_whitespace_padded_region_and_sector(self) -> None:
         """Falha fechado quando region_code ou sector_code possui espaços, tabs ou quebras de linha nas bordas."""
@@ -3346,6 +3516,34 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
                 )
                 self.assertIn(bundle["trusted_base_manifest"]["gate_id"], tcb_gate_enum)
 
+        # Contrato POL-G1 Draft 2020-12 e verificador devem rejeitar 0 bps em hhi_bps e dimensions.*.
+        pol_g1_schema = loaded_root_schemas["political-economy-concentration.v1.schema.json"]
+        pol_g1_seg_props = pol_g1_schema["properties"]["segments"]["items"]["properties"]
+        self.assertEqual(pol_g1_seg_props["hhi_bps"], {"$ref": "#/$defs/positive_bps_value"})
+        for dim in rgc.POL_G1_REQUIRED_DIMENSIONS:
+            self.assertEqual(
+                pol_g1_seg_props["dimensions"]["properties"][dim],
+                {"$ref": "#/$defs/positive_bps_value"},
+            )
+
+        zero_hhi_payload = copy.deepcopy(self._make_pol_g1_payload())
+        zero_hhi_payload["segments"][0]["hhi_bps"] = 0
+        zero_hhi_signed, zero_hhi_pubkey = self._sign_pol_g1_ed25519(zero_hhi_payload)
+        res_zero_hhi = ev.verify_evidence_bundle(
+            zero_hhi_signed, trusted_pubkeys={"acme-kms-key-01": zero_hhi_pubkey}
+        )
+        self.assertFalse(res_zero_hhi["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_BPS_OUT_OF_RANGE, res_zero_hhi["error_codes"])
+
+        zero_dim_payload = copy.deepcopy(self._make_pol_g1_payload())
+        zero_dim_payload["segments"][0]["dimensions"]["market_share_bps"] = 0
+        zero_dim_signed, zero_dim_pubkey = self._sign_pol_g1_ed25519(zero_dim_payload)
+        res_zero_dim = ev.verify_evidence_bundle(
+            zero_dim_signed, trusted_pubkeys={"acme-kms-key-01": zero_dim_pubkey}
+        )
+        self.assertFalse(res_zero_dim["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_BPS_OUT_OF_RANGE, res_zero_dim["error_codes"])
+
         try:
             import jsonschema
             import referencing
@@ -3375,6 +3573,14 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
                 tampered["trusted_base_manifest"]["gate_id"] = "POL-G99-INVALID"
                 with self.assertRaises(jsonschema.ValidationError):
                     validator.validate(tampered)
+
+        pol_g1_validator = jsonschema.Draft202012Validator(pol_g1_schema, registry=registry)
+        with self.subTest(gate="POL-G1", check="draft202012_rejects_zero_hhi_bps"):
+            with self.assertRaises(jsonschema.ValidationError):
+                pol_g1_validator.validate(zero_hhi_signed)
+        with self.subTest(gate="POL-G1", check="draft202012_rejects_zero_market_share_bps"):
+            with self.assertRaises(jsonschema.ValidationError):
+                pol_g1_validator.validate(zero_dim_signed)
 
 
 def test_pol_g2_rejects_legacy_schema_and_requires_tcb() -> None:
@@ -3509,6 +3715,7 @@ def _extract_rust_const_str_slice(rust_path: Path, const_name: str) -> tuple[str
 def test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na() -> None:
     """Garante paridade exata de allowlist POL-G1 entre Rust e Python, rejeitando global/na e slugs livres."""
     import copy
+    import re
 
     gov_rs = ROOT / "governance" / "arkhe-governance" / "src" / "political_economy.rs"
     obs_rs = ROOT / "probes" / "arkhe-observability" / "src" / "lib.rs"
@@ -3569,6 +3776,23 @@ def test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na() -> None:
         errors = []
         ev.validate_pol_g1_bundle(payload, errors)
         assert any(e["code"] == rgc.EVIDENCE_POL_G1_SEGMENT_INVALID for e in errors), bad_sector
+
+    # 5. Fonte única de cálculo HHI: arkhe-observability delega para arkhe_governance::political_economy::compute_hhi_bps
+    # sem duplicar o laço aritmético `sum_sq`.
+    obs_src = obs_rs.read_text(encoding="utf-8")
+    hhi_fn_match = re.search(
+        r"pub fn compute_pol_g1_hhi_bps\b.*?^\}",
+        obs_src,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert hhi_fn_match is not None, f"compute_pol_g1_hhi_bps não encontrada em {obs_rs}"
+    hhi_fn_body = hhi_fn_match.group(0)
+    assert "arkhe_governance::political_economy::compute_hhi_bps" in hhi_fn_body, (
+        "compute_pol_g1_hhi_bps deve delegar para a fonte única em arkhe-governance"
+    )
+    assert "sum_sq" not in hhi_fn_body, (
+        "compute_pol_g1_hhi_bps não deve duplicar o laço aritmético de HHI em arkhe-observability"
+    )
 
 
 def test_pol_g2_canonical_schema_enforces_four_dimensions_f0_i08_and_tcb() -> None:

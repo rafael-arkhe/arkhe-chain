@@ -1629,6 +1629,7 @@ async fn inv_arkhe_17_enforces_phi_c_gap1_band_and_camada0_non_predatory_fail_cl
             phi_c: None,
             declared_effect: "prepare_release".into(),
             target_scope: None,
+            target_jurisdiction: None,
         }),
         VerificationOutcome::Inconclusive
     );
@@ -1637,6 +1638,7 @@ async fn inv_arkhe_17_enforces_phi_c_gap1_band_and_camada0_non_predatory_fail_cl
             phi_c: Some(0.75),
             declared_effect: "sign_constitution".into(),
             target_scope: None,
+            target_jurisdiction: None,
         }),
         VerificationOutcome::Fail
     );
@@ -1645,6 +1647,7 @@ async fn inv_arkhe_17_enforces_phi_c_gap1_band_and_camada0_non_predatory_fail_cl
             phi_c: Some(0.75),
             declared_effect: "prepare_release".into(),
             target_scope: None,
+            target_jurisdiction: None,
         }),
         VerificationOutcome::Pass
     );

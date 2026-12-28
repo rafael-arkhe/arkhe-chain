@@ -365,6 +365,7 @@ fn build_test_federation_config(
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: None,
         trusted_workloads: Vec::new(),
+        durability_profile: None,
     }
 }
 
