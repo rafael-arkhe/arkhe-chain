@@ -1,4 +1,5 @@
 use arkhe_omninode_client::CidV1;
+use arkhe_spice::InferenceStepNode;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,41 @@ pub enum ChunkStorageError {
 /// Par `(chain_cbor, replay_cbor)` serializado em CBOR canônico no SQLite WAL.
 pub type PersistedRouterStateBytes = (Vec<u8>, Vec<u8>);
 
+/// Registro incremental de um passo da `InferenceChain` persistido em `omninode_chain_steps`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedStepRecord {
+    pub step_index: u64,
+    pub input_digest: [u8; 32],
+    pub output_digest: [u8; 32],
+    pub step_hash: [u8; 32],
+}
+
+impl PersistedStepRecord {
+    /// Constrói um [`PersistedStepRecord`] a partir de um [`InferenceStepNode`].
+    pub fn from_step_node(node: &InferenceStepNode) -> Self {
+        Self {
+            step_index: node.step_index(),
+            input_digest: *node.input_digest().as_bytes(),
+            output_digest: *node.output_digest().as_bytes(),
+            step_hash: *node.step_hash().as_bytes(),
+        }
+    }
+}
+
+/// Registro incremental de nonce visto do `AfirReplayGuard` persistido em `omninode_replay_nonces`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedReplayNonce {
+    pub session_id: String,
+    pub nonce: [u8; 16],
+}
+
+/// Estado incremental carregado das tabelas append-only `omninode_chain_steps` e `omninode_replay_nonces`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PersistedIncrementalRouterState {
+    pub steps: Vec<PersistedStepRecord>,
+    pub replay_nonces: Vec<PersistedReplayNonce>,
+}
+
 /// Contrato de persistência de chunks endereçados por CIDv1 e do estado durável do roteador.
 pub trait ChunkStore: Send + Sync {
     fn put_chunk(&self, cid: &str, data: &[u8]) -> Result<(), ChunkStorageError>;
@@ -62,6 +98,49 @@ pub trait ChunkStore: Send + Sync {
     ) -> Result<(), ChunkStorageError> {
         Err(ChunkStorageError::Persistence(
             "backend ChunkStore não implementa save_router_state".to_string(),
+        ))
+    }
+
+    /// Persiste incrementalmente um único passo da `InferenceChain` e, opcionalmente, o nonce
+    /// AFiR associado em transação durável `O(log N)` (append-only).
+    /// Implementações que não suportam persistência incremental falham de forma fechada.
+    fn append_router_step(
+        &self,
+        _step: &PersistedStepRecord,
+        _nonce: Option<&PersistedReplayNonce>,
+    ) -> Result<(), ChunkStorageError> {
+        Err(ChunkStorageError::Persistence(
+            "backend ChunkStore não implementa append_router_step".to_string(),
+        ))
+    }
+
+    /// Carrega todos os passos e nonces persistidos nas tabelas incrementais na inicialização.
+    fn load_incremental_router_state(
+        &self,
+    ) -> Result<Option<PersistedIncrementalRouterState>, ChunkStorageError> {
+        Err(ChunkStorageError::Persistence(
+            "backend ChunkStore não implementa load_incremental_router_state".to_string(),
+        ))
+    }
+
+    /// Lê apenas a linha legada em `omninode_router_state` para migração única no boot.
+    fn load_legacy_router_state(
+        &self,
+    ) -> Result<Option<PersistedRouterStateBytes>, ChunkStorageError> {
+        Err(ChunkStorageError::Persistence(
+            "backend ChunkStore não implementa load_legacy_router_state".to_string(),
+        ))
+    }
+
+    /// Migra atomicamente passos e nonces validados do formato legado para as tabelas
+    /// incrementais e remove a linha legada em `omninode_router_state`.
+    fn migrate_legacy_router_state(
+        &self,
+        _steps: &[PersistedStepRecord],
+        _nonces: &[PersistedReplayNonce],
+    ) -> Result<(), ChunkStorageError> {
+        Err(ChunkStorageError::Persistence(
+            "backend ChunkStore não implementa migrate_legacy_router_state".to_string(),
         ))
     }
 }
@@ -377,6 +456,55 @@ impl ChunkStorage {
                     "falha na tarefa bloqueante de persistência de estado do roteador: {err}"
                 ))
             })?
+    }
+
+    /// Persiste incrementalmente um único passo da `InferenceChain` e nonce opcional no SQLite WAL.
+    pub fn append_router_step(
+        &self,
+        step: &PersistedStepRecord,
+        nonce: Option<&PersistedReplayNonce>,
+    ) -> Result<(), ChunkStorageError> {
+        self.store.append_router_step(step, nonce)
+    }
+
+    /// Persiste incrementalmente um único passo da `InferenceChain` e nonce opcional de forma
+    /// assíncrona via `spawn_blocking`, sem bloquear workers Tokio nem reter travas do roteador.
+    pub async fn append_router_step_async(
+        &self,
+        step: PersistedStepRecord,
+        nonce: Option<PersistedReplayNonce>,
+    ) -> Result<(), ChunkStorageError> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.append_router_step(&step, nonce.as_ref()))
+            .await
+            .map_err(|err| {
+                ChunkStorageError::Persistence(format!(
+                    "falha na tarefa bloqueante de persistência incremental do roteador: {err}"
+                ))
+            })?
+    }
+
+    /// Carrega o estado incremental persistido nas tabelas `omninode_chain_steps` e `omninode_replay_nonces`.
+    pub fn load_incremental_router_state(
+        &self,
+    ) -> Result<Option<PersistedIncrementalRouterState>, ChunkStorageError> {
+        self.store.load_incremental_router_state()
+    }
+
+    /// Carrega apenas a linha legada em `omninode_router_state` para migração única na inicialização.
+    pub fn load_legacy_router_state(
+        &self,
+    ) -> Result<Option<PersistedRouterStateBytes>, ChunkStorageError> {
+        self.store.load_legacy_router_state()
+    }
+
+    /// Migra atomicamente o estado legado validado para as tabelas incrementais.
+    pub fn migrate_legacy_router_state(
+        &self,
+        steps: &[PersistedStepRecord],
+        nonces: &[PersistedReplayNonce],
+    ) -> Result<(), ChunkStorageError> {
+        self.store.migrate_legacy_router_state(steps, nonces)
     }
 
     /// Lê um chunk por CID de forma assíncrona via `spawn_blocking`,

@@ -129,6 +129,22 @@ impl InferenceStepNode {
         }
     }
 
+    /// Reconstrói um [`InferenceStepNode`] a partir de campos persistidos sem recalcular
+    /// `step_hash`, permitindo que `verify_steps_integrity()` detecte adulteração em disco.
+    pub fn from_parts(
+        step_index: u64,
+        input_digest: Digest32,
+        output_digest: Digest32,
+        step_hash: Digest32,
+    ) -> Self {
+        Self {
+            step_index,
+            input_digest,
+            output_digest,
+            step_hash,
+        }
+    }
+
     pub fn step_index(&self) -> u64 {
         self.step_index
     }
@@ -176,6 +192,84 @@ impl InferenceChain {
             steps: Vec::new(),
             frontier: Vec::new(),
         }
+    }
+
+    /// Constrói uma [`InferenceChain`] a partir de passos carregados de armazenamento
+    /// sem validar integridade nem popular a fronteira (chame `verify_steps_integrity()`
+    /// e `rebuild_frontier()` antes de uso em produção).
+    pub fn from_steps_unverified(steps: Vec<InferenceStepNode>) -> Self {
+        Self {
+            steps,
+            frontier: Vec::new(),
+        }
+    }
+
+    /// Reconstrói a fronteira Merkle incremental (`O(N)`) uma única vez após boot ou
+    /// desserialização para que consultas subsequentes a [`Self::cached_root`] rodem em `O(log N)`.
+    pub fn rebuild_frontier(&mut self) {
+        self.frontier = Self::build_frontier(&self.steps);
+    }
+
+    /// Captura uma cópia leve (`<= ceil(log2(N + 1))` posições) da fronteira Merkle atual
+    /// para suportar rollback `O(log N)` via [`Self::pop_last_step_with_frontier`].
+    pub fn frontier_snapshot(&self) -> Vec<Option<Digest32>> {
+        if self.frontier.is_empty() && !self.steps.is_empty() {
+            Self::build_frontier(&self.steps)
+        } else {
+            self.frontier.clone()
+        }
+    }
+
+    /// Retorna a raiz Merkle atual em `O(log N)` dobrando a fronteira incremental.
+    ///
+    /// Caso a cadeia tenha sido desserializada sem `rebuild_frontier()`, calcula a fronteira
+    /// sob demanda a partir dos passos recomputados para garantir equivalência exata com
+    /// [`Self::compute_root`].
+    pub fn cached_root(&self) -> Digest32 {
+        if self.steps.is_empty() {
+            return Digest32::ZERO;
+        }
+        if self.frontier.is_empty() {
+            let frontier = Self::build_frontier(&self.steps);
+            return Self::fold_frontier(self.steps.len() as u64, &frontier);
+        }
+        Self::fold_frontier(self.steps.len() as u64, &self.frontier)
+    }
+
+    /// Remove o último passo inserido e restaura a fronteira Merkle anterior em `O(log N)`
+    /// (modo fail-closed: valida que a máscara de bits de `prev_frontier` corresponde ao
+    /// novo comprimento `self.steps.len() - 1` antes de mutar).
+    pub fn pop_last_step_with_frontier(
+        &mut self,
+        prev_frontier: Vec<Option<Digest32>>,
+    ) -> Result<InferenceStepNode, InferenceChainError> {
+        if self.steps.is_empty() {
+            return Err(InferenceChainError::EmptyChain);
+        }
+
+        let new_len = (self.steps.len() - 1) as u64;
+        let mut bitmask = 0u64;
+        for (bit, slot) in prev_frontier.iter().enumerate() {
+            if slot.is_some() {
+                if bit >= 64 {
+                    return Err(InferenceChainError::InvalidProof {
+                        reason: "fronteira de rollback excede 64 níveis".to_string(),
+                    });
+                }
+                bitmask |= 1u64 << bit;
+            }
+        }
+        if bitmask != new_len {
+            return Err(InferenceChainError::InvalidProof {
+                reason: format!(
+                    "fronteira de rollback incompatível com novo comprimento: esperado {new_len}, máscara {bitmask}"
+                ),
+            });
+        }
+
+        let popped = self.steps.pop().ok_or(InferenceChainError::EmptyChain)?;
+        self.frontier = prev_frontier;
+        Ok(popped)
     }
 
     pub fn steps(&self) -> &[InferenceStepNode] {

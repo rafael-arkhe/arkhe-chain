@@ -2,15 +2,16 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_afir::verifier::{
-    AfirReplayGuard, AfirReplaySnapshot, AfirVerifier, ReplayPolicy,
+    AfirReplayGuard, AfirReplayRecordDelta, AfirReplaySnapshot, AfirVerifier, ReplayPolicy,
     VerificationError as AfirVerificationError,
 };
 use arkhe_afir::AfirReceipt;
 use arkhe_core::Digest32;
 use arkhe_crypto::MlDsa65PublicKey;
 use arkhe_spice::{
-    InferenceChain, InferenceChainError, TeeQuote, TeeQuoteVerifier, TeeVerificationError,
-    TeeVerifierBackend, VerifiedTeeAttestation, ZkmlError, ZkmlProof, ZkmlVerifier,
+    InferenceChain, InferenceChainError, InferenceStepNode, TeeQuote, TeeQuoteVerifier,
+    TeeVerificationError, TeeVerifierBackend, VerifiedTeeAttestation, ZkmlError, ZkmlProof,
+    ZkmlVerifier,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -113,6 +114,9 @@ pub enum RoutingError {
 
     #[error("Estado persistido da InferenceChain corrompido ou adulterado: {0}")]
     CorruptedPersistedChain(#[from] InferenceChainError),
+
+    #[error("Falha fail-closed ao reverter delta em memória do roteador: {reason}")]
+    RollbackFailed { reason: String },
 }
 
 /// Estado persistível do [`SemanticInferenceRouter`] combinando os passos da `InferenceChain`
@@ -144,6 +148,29 @@ impl PreparedVerification {
     /// Retorna a raiz candidata `inference_root` calculada no momento da preparação.
     pub fn candidate_root(&self) -> Digest32 {
         self.candidate_root
+    }
+}
+
+/// Delta incremental capturado por [`SemanticInferenceRouter::commit_verified_delta`]
+/// para persistência append-only `O(1)` e rollback `O(log N)` em caso de falha de disco.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouterCommitDelta {
+    step: InferenceStepNode,
+    previous_frontier: Vec<Option<Digest32>>,
+    replay_delta: Option<AfirReplayRecordDelta>,
+}
+
+impl RouterCommitDelta {
+    /// Retorna o passo recém-inserido na `InferenceChain`.
+    pub fn step(&self) -> &InferenceStepNode {
+        &self.step
+    }
+
+    /// Retorna `(session_id, nonce)` registrado no `AfirReplayGuard`, quando aplicável.
+    pub fn replay_nonce(&self) -> Option<(&str, [u8; 16])> {
+        self.replay_delta
+            .as_ref()
+            .map(|d| (d.session_id.as_str(), d.nonce))
     }
 }
 
@@ -379,6 +406,20 @@ impl SemanticInferenceRouter {
         output_digest: Digest32,
         verified: VerifiedInference,
     ) -> Result<RoutedInferenceEnvelope, RoutingError> {
+        self.commit_verified_delta(expected_chain_len, input_digest, output_digest, verified)
+            .map(|(envelope, _)| envelope)
+    }
+
+    /// Confirma atomicamente uma inferência verificada retornando o envelope e um
+    /// [`RouterCommitDelta`] (`O(log N)` de fronteira + `O(1)` de passo/nonce) para
+    /// persistência incremental e rollback fail-closed.
+    pub fn commit_verified_delta(
+        &self,
+        expected_chain_len: usize,
+        input_digest: Digest32,
+        output_digest: Digest32,
+        verified: VerifiedInference,
+    ) -> Result<(RoutedInferenceEnvelope, RouterCommitDelta), RoutingError> {
         let is_root_bound = verified.proof.is_root_bound();
         let mut state = self.write_state();
 
@@ -389,21 +430,71 @@ impl SemanticInferenceRouter {
             });
         }
 
+        let mut replay_delta = None;
         if let VerifiedProofArtifact::Afir(ref receipt) = verified.proof {
             if let Some(ref mut guard) = state.replay_guard {
                 let now_secs = (self.clock)();
-                guard.check_and_record(receipt, now_secs)?;
+                replay_delta = Some(guard.check_and_record_with_delta(receipt, now_secs)?);
             }
         }
 
+        let previous_frontier = state.chain.frontier_snapshot();
         let committed_root = state.chain.append_step(input_digest, output_digest);
+        let step = state
+            .chain
+            .steps()
+            .last()
+            .cloned()
+            .expect("InferenceChain acabou de receber um passo");
 
-        Ok(RoutedInferenceEnvelope {
-            route: verified.route,
-            session_id: verified.session_id,
-            inference_root: committed_root,
-            proof: verified.proof,
-        })
+        Ok((
+            RoutedInferenceEnvelope {
+                route: verified.route,
+                session_id: verified.session_id,
+                inference_root: committed_root,
+                proof: verified.proof,
+            },
+            RouterCommitDelta {
+                step,
+                previous_frontier,
+                replay_delta,
+            },
+        ))
+    }
+
+    /// Reverte em `O(log N)` o último passo e o nonce AFiR capturados por
+    /// [`Self::commit_verified_delta`] em modo fail-closed.
+    pub fn rollback_commit_delta(&self, delta: RouterCommitDelta) -> Result<(), RoutingError> {
+        let mut state = self.write_state();
+
+        if state.chain.steps().last() != Some(&delta.step) {
+            return Err(RoutingError::RollbackFailed {
+                reason: format!(
+                    "cauda da InferenceChain diverge do passo {} esperado no delta de rollback",
+                    delta.step.step_index()
+                ),
+            });
+        }
+
+        state
+            .chain
+            .pop_last_step_with_frontier(delta.previous_frontier)?;
+
+        if let Some(replay_delta) = delta.replay_delta {
+            let Some(ref mut guard) = state.replay_guard else {
+                return Err(RoutingError::RollbackFailed {
+                    reason: "AfirReplayGuard ausente durante reversão de nonce".to_string(),
+                });
+            };
+            if !guard.rollback_recorded_delta(replay_delta) {
+                return Err(RoutingError::RollbackFailed {
+                    reason: "janela de nonces do AfirReplayGuard divergiu durante rollback"
+                        .to_string(),
+                });
+            }
+        }
+
+        Ok(())
     }
 
     fn commit_verified_step(
