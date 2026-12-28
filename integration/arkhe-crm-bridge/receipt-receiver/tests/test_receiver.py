@@ -807,5 +807,137 @@ class ReceiptReceiverTests(unittest.TestCase):
         self.assertIn("access_token", json.loads(body_json))
 
 
+def test_validate_webhook_url_blocks_imds_v6_and_private_literals() -> None:
+    """Contrato fail-closed: validate_webhook_url bloqueia IMDSv6, RFC1918, CGNAT e ULA e ignora proxy de ambiente."""
+    for blocked_url in (
+        "https://[fd00:ec2::254]/hook",
+        "https://10.0.0.1/hook",
+        "https://172.16.0.1/hook",
+        "https://192.168.1.1/hook",
+        "https://100.64.0.1/hook",
+        "https://[fd12::1]/hook",
+        "https://[::ffff:10.0.0.1]/hook",
+        "https://[::ffff:100.64.0.1]/hook",
+    ):
+        try:
+            receiver.validate_webhook_url(blocked_url)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"validate_webhook_url deveria rejeitar {blocked_url}")
+
+    # Loopback e destinos públicos HTTPS continuam permitidos.
+    assert (
+        receiver.validate_webhook_url("http://127.0.0.1:8080/hook") == "http://127.0.0.1:8080/hook"
+    )
+    assert receiver.validate_webhook_url("http://[::1]:8080/hook") == "http://[::1]:8080/hook"
+    assert (
+        receiver.validate_webhook_url(
+            "https://alerts.external.example/hook",
+            resolver=lambda _host, _port: ["93.184.216.34"],
+        )
+        == "https://alerts.external.example/hook"
+    )
+
+    # emit_dead_letter_alert deve ignorar HTTP_PROXY/HTTPS_PROXY herdados do ambiente.
+    proxy_hits: list[str] = []
+    webhook_hits: list[str] = []
+
+    class _RogueProxyHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            proxy_hits.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            del fmt, args
+
+    class _TargetWebhookHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            webhook_hits.append(self.path)
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            del fmt, args
+
+    proxy_srv = HTTPServer(("127.0.0.1", 0), _RogueProxyHandler)
+    proxy_port = proxy_srv.server_address[1]
+    proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+    proxy_thread.start()
+
+    target_srv = HTTPServer(("127.0.0.1", 0), _TargetWebhookHandler)
+    target_port = target_srv.server_address[1]
+    target_thread = threading.Thread(target=target_srv.serve_forever, daemon=True)
+    target_thread.start()
+
+    env_keys = (
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    )
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    tmp = tempfile.TemporaryDirectory()
+    try:
+        proxy_url = f"http://127.0.0.1:{proxy_port}"
+        for key in (
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ):
+            os.environ[key] = proxy_url
+        for key in ("NO_PROXY", "no_proxy"):
+            os.environ.pop(key, None)
+
+        cfg = receiver.load_vault_config(
+            db_path=Path(tmp.name) / "receipts.sqlite",
+            clients_json=json.dumps(
+                {
+                    "sf-outbox-prod": {
+                        "secret": "sf-vault-client-secret-01",
+                        "scopes": ["receipts:write"],
+                    }
+                }
+            ),
+            signing_secret="vault-hmac-signing-secret-at-least-32-bytes-long",
+            dead_letter_webhook_url=f"http://127.0.0.1:{target_port}/alert",
+        )
+        logger = logging.getLogger(f"test.receiver.proxy.{id(cfg)}")
+        logger.handlers = [ListLogHandler()]
+        logger.propagate = False
+        app = receiver.ReceiptReceiverApp(cfg, logger=logger)
+        app.emit_dead_letter_alert("receipt_hash_conflict", event_id="evt-proxy-test")
+        assert proxy_hits == []
+        assert webhook_hits == ["/alert"]
+    finally:
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        tmp.cleanup()
+        target_srv.shutdown()
+        target_srv.server_close()
+        target_thread.join(timeout=5)
+        proxy_srv.shutdown()
+        proxy_srv.server_close()
+        proxy_thread.join(timeout=5)
+
+
 if __name__ == "__main__":
     unittest.main()

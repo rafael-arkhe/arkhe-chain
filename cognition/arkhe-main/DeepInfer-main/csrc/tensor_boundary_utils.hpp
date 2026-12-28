@@ -61,6 +61,23 @@ inline size_t checked_round_up_page_size(size_t sz, size_t page_size, size_t max
     return ((sz + page_size - 1) / page_size) * page_size;
 }
 
+/// Fail-closed bounds-checked indexing into a sequence block table.
+/// Preconditions:
+/// - 0 <= index < block_table.size()
+inline int32_t checked_block_table_at(const std::vector<int> &block_table, int64_t index, const char *name = "block_table") {
+    TORCH_CHECK(index >= 0 && static_cast<size_t>(index) < block_table.size(), "FAIL_CLOSED: ", name,
+        " index out of bounds: index=", index, ", size=", block_table.size());
+    return static_cast<int32_t>(block_table[static_cast<size_t>(index)]);
+}
+
+/// Fail-closed signed 32-bit integer addition with overflow/underflow protection.
+inline int32_t checked_add_i32(int32_t a, int32_t b, const char *name = "int32_t") {
+    const int64_t sum = static_cast<int64_t>(a) + static_cast<int64_t>(b);
+    TORCH_CHECK(sum >= std::numeric_limits<int32_t>::min() && sum <= std::numeric_limits<int32_t>::max(), "FAIL_CLOSED: ", name,
+        " int32_t addition overflow: ", a, " + ", b);
+    return static_cast<int32_t>(sum);
+}
+
 /// Validates that a caller-supplied output tensor is defined, on CPU, contiguous,
 /// and matches the expected shape and dtype before any raw pointer write.
 /// Fails closed with TORCH_CHECK on any violation.
@@ -289,6 +306,8 @@ inline pybind11::array_t<T> make_owned_py_array(std::vector<T> &&vec, pybind11::
 
 } // namespace deepinfer
 
+using deepinfer::checked_add_i32;
+using deepinfer::checked_block_table_at;
 using deepinfer::checked_round_up_page_size;
 using deepinfer::ContiguousCpuSpan;
 #if DEEPINFER_HAS_PYBIND11_NUMPY

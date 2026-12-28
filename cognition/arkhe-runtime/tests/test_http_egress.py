@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
@@ -194,12 +195,14 @@ def test_http_json_transport_protocol_and_roundtrip() -> None:
         "https://169.254.169.254/latest/meta-data/",
         "http://[::ffff:169.254.169.254]/latest/meta-data/",
         "https://[::ffff:10.0.0.1]/v1",
+        "https://[::ffff:100.64.0.1]/v1",
         "https://10.0.0.1/v1",
+        "https://172.16.0.1/v1",
         "https://100.64.0.1/v1",
         "https://100.100.100.200/v1",
         "https://192.168.1.1/v1",
         "https://[fd12:3456::1]/v1",
-        "https://[fd00:ec2::254]/v1",
+        "https://[fd00:ec2::254]/latest/meta-data/",
         "https://[64:ff9b::10.0.0.1]/v1",
         "http://example.com/v1/work",
         "https://user:secret@example.com/v1/work",
@@ -212,65 +215,83 @@ def test_validate_and_post_reject_unsafe_urls(bad_url: str) -> None:
         post_bounded_json_object(bad_url, {"ping": True})
 
 
-def test_fetch_ignores_env_proxy_for_authorization_headers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contrato anti-vazamento: `fetch_bounded_bytes` ignora HTTP_PROXY/HTTPS_PROXY/ALL_PROXY."""
-    proxy_hits: list[dict[str, str | None]] = []
+def test_fetch_ignores_env_proxy_for_authorization_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Contrato fail-closed: egress ignora HTTP_PROXY/HTTPS_PROXY/ALL_PROXY e não vaza Authorization."""
+    proxy_hits: list[dict[str, Any]] = []
 
-    class ProxyTrapHandler(BaseHTTPRequestHandler):
+    class RogueProxyHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             del format, args
 
-        def do_POST(self) -> None:  # noqa: N802
+        def _record_and_reply(self, method: str) -> None:
             proxy_hits.append(
                 {
+                    "method": method,
                     "path": self.path,
                     "auth": self.headers.get("Authorization"),
                 }
             )
-            body = b'{"status":"hijacked-by-proxy"}'
+            body = b'{"intercepted":true}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
-    proxy_srv = HTTPServer(("127.0.0.1", 0), ProxyTrapHandler)
-    proxy_port = proxy_srv.server_address[1]
-    proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        def do_GET(self) -> None:  # noqa: N802
+            self._record_and_reply("GET")
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            self._record_and_reply("POST")
+
+    proxy_server = HTTPServer(("127.0.0.1", 0), RogueProxyHandler)
+    proxy_port = proxy_server.server_address[1]
+    proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)
     proxy_thread.start()
 
-    target_srv, base_url, received, _ = _start_test_server()
+    target_server, base_url, received, _ = _start_test_server()
     try:
         proxy_url = f"http://127.0.0.1:{proxy_port}"
-        for env_var in (
+        for env_key in (
             "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
             "http_proxy",
+            "HTTPS_PROXY",
             "https_proxy",
+            "ALL_PROXY",
             "all_proxy",
         ):
-            monkeypatch.setenv(env_var, proxy_url)
-        monkeypatch.delenv("NO_PROXY", raising=False)
-        monkeypatch.delenv("no_proxy", raising=False)
+            monkeypatch.setenv(env_key, proxy_url)
+        for no_proxy_key in ("NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(no_proxy_key, raising=False)
 
-        resp = post_bounded_json_object(
+        resp_post = post_bounded_json_object(
             f"{base_url}/ok",
             {"ping": True},
-            headers={"Authorization": "Bearer super-secret-token"},
-            timeout_secs=3.0,
+            headers={"Authorization": "Bearer secret-egress-token"},
+            timeout_secs=5.0,
         )
-        assert resp == {"status": "admitted", "ok": True}
+        assert resp_post == {"status": "admitted", "ok": True}
+
+        req_get = urllib.request.Request(
+            f"{base_url}/ok",
+            headers={"Authorization": "Bearer secret-egress-token"},
+            method="GET",
+        )
+        resp_get = fetch_bounded_json(req_get, timeout_secs=5.0)
+        assert resp_get == {"status": "admitted", "ok": True}
+
         assert proxy_hits == []
         assert len(received) == 1
-        assert received[0]["auth"] == "Bearer super-secret-token"
+        assert received[0]["auth"] == "Bearer secret-egress-token"
     finally:
-        target_srv.shutdown()
-        target_srv.server_close()
-        proxy_srv.shutdown()
-        proxy_srv.server_close()
+        target_server.shutdown()
+        target_server.server_close()
+        proxy_server.shutdown()
+        proxy_server.server_close()
+        proxy_thread.join(timeout=5)
 
 
 def test_validate_egress_url_blocks_dns_rebinding_to_private_ip() -> None:

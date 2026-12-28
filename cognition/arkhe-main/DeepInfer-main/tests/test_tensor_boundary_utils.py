@@ -3120,6 +3120,988 @@ def test_prepare_v4_block_table_and_swa_guards(tmp_path: Path) -> None:
     assert res_run.returncode == 0, f"Harness prepare_tensor_input_v4 falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"
 
 
+_V4_ZOS_TORCH_EXTENSION_H = r"""
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <initializer_list>
+#include <memory>
+#include <optional>
+#include <ostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <sys/types.h>
+#include <tuple>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace deepinfer_v4_stub {
+
+template <typename T>
+inline void append_check_arg(std::ostringstream &oss, const T &arg) {
+    oss << arg;
+}
+
+inline void append_check_arg(std::ostringstream &oss, const std::vector<int64_t> &v) {
+    oss << "[";
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i) oss << ", ";
+        oss << v[i];
+    }
+    oss << "]";
+}
+
+inline std::string format_check_msg() { return "TORCH_CHECK failed"; }
+
+template <typename... Args>
+inline std::string format_check_msg(Args &&...args) {
+    std::ostringstream oss;
+    (append_check_arg(oss, std::forward<Args>(args)), ...);
+    return oss.str();
+}
+
+struct CheckStream {
+    bool ok;
+    std::ostringstream oss;
+    explicit CheckStream(bool condition, const char *expr) : ok(condition) {
+        if (!ok) {
+            oss << expr << ": ";
+        }
+    }
+    CheckStream(const CheckStream &) = delete;
+    template <typename T>
+    CheckStream &operator<<(const T &val) {
+        if (!ok) {
+            oss << val;
+        }
+        return *this;
+    }
+    ~CheckStream() noexcept(false) {
+        if (!ok) {
+            throw std::runtime_error(oss.str());
+        }
+    }
+};
+
+} // namespace deepinfer_v4_stub
+
+#define TORCH_CHECK(cond, ...)                                                                      \
+    do {                                                                                            \
+        if (!(cond)) {                                                                              \
+            throw std::runtime_error(::deepinfer_v4_stub::format_check_msg(__VA_ARGS__));           \
+        }                                                                                           \
+    } while (0)
+
+#define TORCH_CHECK_EQ(a, b) ::deepinfer_v4_stub::CheckStream((a) == (b), "TORCH_CHECK_EQ failed")
+#define TORCH_CHECK_NE(a, b) ::deepinfer_v4_stub::CheckStream((a) != (b), "TORCH_CHECK_NE failed")
+#define TORCH_CHECK_GT(a, b) ::deepinfer_v4_stub::CheckStream((a) > (b), "TORCH_CHECK_GT failed")
+#define TORCH_CHECK_GE(a, b) ::deepinfer_v4_stub::CheckStream((a) >= (b), "TORCH_CHECK_GE failed")
+#define TORCH_CHECK_LT(a, b) ::deepinfer_v4_stub::CheckStream((a) < (b), "TORCH_CHECK_LT failed")
+#define TORCH_CHECK_LE(a, b) ::deepinfer_v4_stub::CheckStream((a) <= (b), "TORCH_CHECK_LE failed")
+
+inline int PyGILState_Check() { return 0; }
+
+namespace c10 {
+
+template <typename T>
+using optional = std::optional<T>;
+inline constexpr std::nullopt_t nullopt = std::nullopt;
+
+enum class DeviceType { CPU, CUDA, PrivateUse1 };
+
+struct Device {
+    DeviceType type = DeviceType::CPU;
+    Device(DeviceType t = DeviceType::CPU) : type(t) {}
+    bool is_cpu() const { return type == DeviceType::CPU; }
+    bool is_cuda() const { return type == DeviceType::CUDA; }
+};
+
+inline std::ostream &operator<<(std::ostream &os, const Device &d) {
+    return os << (d.type == DeviceType::CPU ? "cpu" : (d.type == DeviceType::CUDA ? "cuda" : "privateuse1"));
+}
+
+enum class ScalarType { Bool, Byte, Int, Long, Float, Double, UInt64 };
+
+inline std::ostream &operator<<(std::ostream &os, ScalarType st) {
+    switch (st) {
+        case ScalarType::Bool: return os << "bool";
+        case ScalarType::Byte: return os << "uint8";
+        case ScalarType::Int: return os << "int32";
+        case ScalarType::Long: return os << "int64";
+        case ScalarType::Float: return os << "float32";
+        case ScalarType::Double: return os << "float64";
+        case ScalarType::UInt64: return os << "uint64";
+    }
+    return os << "unknown";
+}
+
+template <typename T>
+struct CppTypeToScalarType;
+template <> struct CppTypeToScalarType<bool> { static constexpr ScalarType value = ScalarType::Bool; };
+template <> struct CppTypeToScalarType<uint8_t> { static constexpr ScalarType value = ScalarType::Byte; };
+template <> struct CppTypeToScalarType<int32_t> { static constexpr ScalarType value = ScalarType::Int; };
+template <> struct CppTypeToScalarType<int64_t> { static constexpr ScalarType value = ScalarType::Long; };
+template <> struct CppTypeToScalarType<float> { static constexpr ScalarType value = ScalarType::Float; };
+template <> struct CppTypeToScalarType<double> { static constexpr ScalarType value = ScalarType::Double; };
+template <> struct CppTypeToScalarType<uint64_t> { static constexpr ScalarType value = ScalarType::UInt64; };
+
+} // namespace c10
+
+namespace at {
+
+using c10::Device;
+using c10::DeviceType;
+using c10::ScalarType;
+using IntArrayRef = std::vector<int64_t>;
+
+inline std::ostream &operator<<(std::ostream &os, const IntArrayRef &v) {
+    os << "[";
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i) os << ", ";
+        os << v[i];
+    }
+    return os << "]";
+}
+
+struct TensorOptions {
+    Device dev = Device(DeviceType::CPU);
+    ScalarType dt = ScalarType::Int;
+    TensorOptions() = default;
+    explicit TensorOptions(ScalarType t) : dt(t) {}
+    TensorOptions &device(Device d) { dev = d; return *this; }
+    TensorOptions &device(DeviceType d) { dev = Device(d); return *this; }
+    TensorOptions &dtype(ScalarType t) { dt = t; return *this; }
+    TensorOptions &pinned_memory(bool) { return *this; }
+};
+
+template <typename T, size_t N>
+struct TensorAccessor {
+    T *ptr_ = nullptr;
+    const int64_t *sizes_ = nullptr;
+    const int64_t *strides_ = nullptr;
+    TensorAccessor(T *p, const int64_t *s, const int64_t *st) : ptr_(p), sizes_(s), strides_(st) {}
+    T &operator[](int64_t i) const { return ptr_[i]; }
+};
+
+template <typename T>
+struct TensorAccessor<T, 2> {
+    T *ptr_ = nullptr;
+    const int64_t *sizes_ = nullptr;
+    const int64_t *strides_ = nullptr;
+    TensorAccessor(T *p, const int64_t *s, const int64_t *st) : ptr_(p), sizes_(s), strides_(st) {}
+    T *operator[](int64_t i) const { return ptr_ + i * (strides_ ? strides_[0] : 1); }
+};
+
+inline size_t scalar_itemsize(ScalarType st) {
+    switch (st) {
+        case ScalarType::Bool: return sizeof(bool);
+        case ScalarType::Byte: return sizeof(uint8_t);
+        case ScalarType::Int: return sizeof(int32_t);
+        case ScalarType::Long: return sizeof(int64_t);
+        case ScalarType::Float: return sizeof(float);
+        case ScalarType::Double: return sizeof(double);
+        case ScalarType::UInt64: return sizeof(uint64_t);
+    }
+    return 1;
+}
+
+class Tensor {
+public:
+    Tensor() = default;
+
+    static Tensor make(std::vector<int64_t> sizes, ScalarType dtype, Device dev = Device(DeviceType::CPU), bool contiguous = true) {
+        Tensor t;
+        t.defined_ = true;
+        t.sizes_ = std::move(sizes);
+        t.dtype_ = dtype;
+        t.device_ = dev;
+        t.contiguous_ = contiguous;
+        int64_t n = 1;
+        for (int64_t s : t.sizes_) n *= s;
+        t.numel_ = t.sizes_.empty() ? 0 : n;
+        t.storage_ = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(std::max<int64_t>(t.numel_, 1)) * scalar_itemsize(dtype), 0);
+        return t;
+    }
+
+    bool defined() const { return defined_; }
+    Device device() const { return device_; }
+    bool is_contiguous() const { return contiguous_; }
+    ScalarType scalar_type() const { return dtype_; }
+    int64_t dim() const { return static_cast<int64_t>(sizes_.size()); }
+    const std::vector<int64_t> &sizes() const { return sizes_; }
+    int64_t size(int64_t d) const { return sizes_.at(static_cast<size_t>(d)); }
+    int64_t numel() const { return numel_; }
+    size_t nbytes() const { return static_cast<size_t>(numel_) * scalar_itemsize(dtype_); }
+
+    void *data_ptr() const { return storage_ ? storage_->data() : nullptr; }
+    template <typename T>
+    T *data_ptr() const {
+        return reinterpret_cast<T *>(data_ptr());
+    }
+    template <typename T>
+    const T *const_data_ptr() const {
+        return reinterpret_cast<const T *>(data_ptr());
+    }
+    template <typename T>
+    T *mutable_data_ptr() {
+        return reinterpret_cast<T *>(data_ptr());
+    }
+    template <typename T, size_t N>
+    TensorAccessor<T, N> accessor() const {
+        return TensorAccessor<T, N>(data_ptr<T>(), sizes_.data(), nullptr);
+    }
+    template <typename T>
+    T item() const {
+        return *data_ptr<T>();
+    }
+    Tensor operator[](int64_t) const { return *this; }
+    Tensor &zero_() {
+        if (storage_) {
+            std::memset(storage_->data(), 0, nbytes());
+        }
+        return *this;
+    }
+
+private:
+    bool defined_ = false;
+    std::vector<int64_t> sizes_;
+    ScalarType dtype_ = ScalarType::Int;
+    Device device_ = Device(DeviceType::CPU);
+    bool contiguous_ = true;
+    int64_t numel_ = 0;
+    std::shared_ptr<std::vector<uint8_t>> storage_;
+};
+
+} // namespace at
+
+namespace torch {
+
+using at::Device;
+using at::IntArrayRef;
+using at::ScalarType;
+using at::Tensor;
+using at::TensorOptions;
+
+inline constexpr c10::DeviceType kCPU = c10::DeviceType::CPU;
+inline constexpr c10::DeviceType kCUDA = c10::DeviceType::CUDA;
+inline constexpr c10::DeviceType kPrivateUse1 = c10::DeviceType::PrivateUse1;
+inline constexpr ScalarType kBool = ScalarType::Bool;
+inline constexpr ScalarType kByte = ScalarType::Byte;
+inline constexpr ScalarType kInt32 = ScalarType::Int;
+inline constexpr ScalarType kInt64 = ScalarType::Long;
+inline constexpr ScalarType kFloat32 = ScalarType::Float;
+
+inline Tensor empty(const IntArrayRef &sizes, const TensorOptions &opts = TensorOptions()) {
+    return Tensor::make(sizes, opts.dt, opts.dev, true);
+}
+
+template <typename T>
+inline Tensor full(const IntArrayRef &sizes, T fill_value, const TensorOptions &opts = TensorOptions()) {
+    Tensor t = Tensor::make(sizes, opts.dt, opts.dev, true);
+    if (opts.dt == ScalarType::Int) {
+        std::fill_n(t.mutable_data_ptr<int32_t>(), t.numel(), static_cast<int32_t>(fill_value));
+    }
+    return t;
+}
+
+template <typename T>
+inline Tensor tensor(T v, const TensorOptions &opts) {
+    Tensor t = Tensor::make({1}, opts.dt, opts.dev, true);
+    *t.mutable_data_ptr<T>() = v;
+    return t;
+}
+
+template <typename Deleter>
+inline Tensor from_blob(void *, at::IntArrayRef, Deleter, const TensorOptions &) {
+    return Tensor{};
+}
+
+} // namespace torch
+
+namespace c10d {
+enum class ReduceOp { MIN, MAX, SUM };
+struct AllreduceOptions { ReduceOp reduceOp = ReduceOp::MIN; };
+struct Work { void wait() {} };
+struct ProcessGroup {
+    std::string getBackendName() const { return "gloo"; }
+    int getSize() const { return 1; }
+    int getRank() const { return 0; }
+    std::shared_ptr<Work> allreduce(std::vector<at::Tensor> &, const AllreduceOptions &) { return std::make_shared<Work>(); }
+};
+} // namespace c10d
+
+namespace pybind11 {
+
+using ssize_t = ::ssize_t;
+
+struct gil_scoped_release {};
+struct gil_scoped_acquire {};
+
+struct capsule {
+    std::shared_ptr<void> owner_;
+    capsule() = default;
+    template <typename F>
+    explicit capsule(F &&) {}
+    capsule(void *ptr, void (*deleter)(void *)) : owner_(ptr, deleter) {}
+};
+
+enum class return_value_policy { reference };
+
+struct buffer_info {
+    void *ptr = nullptr;
+    ssize_t itemsize = 0;
+    ssize_t size = 0;
+    ssize_t ndim = 0;
+    std::vector<ssize_t> shape;
+    std::vector<ssize_t> strides;
+};
+
+struct array {
+    static constexpr int c_style = 1;
+    static constexpr int forcecast = 2;
+    array() = default;
+    array(const buffer_info &, const capsule &) {}
+};
+
+struct bytes {
+    std::string raw;
+    bytes() = default;
+    bytes(const char *d, size_t n) : raw(d, n) {}
+    const bytes *ptr() const { return this; }
+};
+
+struct module {
+    template <typename... Args>
+    module &def(const char *, Args &&...) { return *this; }
+};
+
+struct str {
+    std::string value;
+    str() = default;
+    str(const char *s) : value(s ? s : "") {}
+    str(std::string s) : value(std::move(s)) {}
+};
+
+struct dict;
+
+struct object {
+    bool none_ = true;
+    std::shared_ptr<void> payload_;
+    void *raw_ptr_ = nullptr;
+    std::unordered_map<std::string, int> int_attrs_;
+    std::unordered_map<std::string, bool> bool_attrs_;
+    std::unordered_map<std::string, float> float_attrs_;
+    std::unordered_map<std::string, std::string> str_attrs_;
+    std::optional<torch::Tensor> tensor_val_;
+    std::shared_ptr<std::unordered_map<std::string, object>> dict_val_;
+    int64_t int_val_ = 0;
+
+    object() = default;
+    explicit object(bool is_none) : none_(is_none) {}
+    object(const torch::Tensor &t) : none_(false), tensor_val_(t) {}
+    object(int32_t v) : none_(false), int_val_(v) {}
+    object(int64_t v) : none_(false), int_val_(v) {}
+
+    bool is_none() const { return none_; }
+
+    object attr(const char *name) const {
+        object res(false);
+        std::string k(name);
+        if (auto it = int_attrs_.find(k); it != int_attrs_.end()) res.int_attrs_["__val__"] = it->second;
+        if (auto it = bool_attrs_.find(k); it != bool_attrs_.end()) res.bool_attrs_["__val__"] = it->second;
+        if (auto it = float_attrs_.find(k); it != float_attrs_.end()) res.float_attrs_["__val__"] = it->second;
+        if (auto it = str_attrs_.find(k); it != str_attrs_.end()) res.str_attrs_["__val__"] = it->second;
+        return res;
+    }
+
+    object operator()() const { return object(true); }
+
+    template <typename T>
+    T cast() const;
+};
+
+struct dict : object {
+    dict() : object(false) { dict_val_ = std::make_shared<std::unordered_map<std::string, object>>(); }
+    explicit dict(std::shared_ptr<std::unordered_map<std::string, object>> m) : object(false) { dict_val_ = std::move(m); }
+
+    bool empty() const { return !dict_val_ || dict_val_->empty(); }
+    bool contains(const char *k) const { return dict_val_ && dict_val_->find(k) != dict_val_->end(); }
+    object &operator[](const char *k) const { return (*dict_val_)[k]; }
+    object &operator[](const str &k) const { return (*dict_val_)[k.value]; }
+};
+
+template <typename T>
+T object::cast() const {
+    if constexpr (std::is_same_v<T, object>) {
+        return *this;
+    } else if constexpr (std::is_same_v<T, torch::Tensor>) {
+        return tensor_val_.value_or(torch::Tensor{});
+    } else if constexpr (std::is_same_v<T, dict>) {
+        return dict(dict_val_ ? dict_val_ : std::make_shared<std::unordered_map<std::string, object>>());
+    } else if constexpr (std::is_pointer_v<T>) {
+        return static_cast<T>(raw_ptr_);
+    } else if constexpr (std::is_same_v<T, bool>) {
+        auto it = bool_attrs_.find("__val__");
+        return it != bool_attrs_.end() ? it->second : false;
+    } else if constexpr (std::is_same_v<T, int>) {
+        auto it = int_attrs_.find("__val__");
+        return it != int_attrs_.end() ? it->second : static_cast<int>(int_val_);
+    } else if constexpr (std::is_same_v<T, int64_t>) {
+        auto it = int_attrs_.find("__val__");
+        return it != int_attrs_.end() ? static_cast<int64_t>(it->second) : int_val_;
+    } else if constexpr (std::is_same_v<T, uint64_t>) {
+        auto it = int_attrs_.find("__val__");
+        return it != int_attrs_.end() ? static_cast<uint64_t>(it->second) : static_cast<uint64_t>(int_val_);
+    } else if constexpr (std::is_same_v<T, float>) {
+        auto it = float_attrs_.find("__val__");
+        return it != float_attrs_.end() ? it->second : 0.0f;
+    } else if constexpr (std::is_same_v<T, double>) {
+        auto it = float_attrs_.find("__val__");
+        return it != float_attrs_.end() ? static_cast<double>(it->second) : 0.0;
+    } else if constexpr (std::is_same_v<T, std::string>) {
+        auto it = str_attrs_.find("__val__");
+        return it != str_attrs_.end() ? it->second : std::string{};
+    } else {
+        return T{};
+    }
+}
+
+inline object none() { return object(true); }
+
+struct list : object {
+    std::vector<object> items;
+    list() : object(false) {}
+    explicit list(size_t n) : object(false), items(n) {}
+    object &operator[](size_t i) { return items[i]; }
+    const object &operator[](size_t i) const { return items[i]; }
+    size_t size() const { return items.size(); }
+};
+
+struct tuple : object {
+    std::vector<std::shared_ptr<void>> items;
+    tuple() : object(false) {}
+    template <typename T>
+    const T &get(size_t i) const {
+        return *static_cast<const T *>(items.at(i).get());
+    }
+};
+
+template <typename... Args>
+inline tuple make_tuple(Args &&...args) {
+    tuple t;
+    (t.items.push_back(std::make_shared<std::decay_t<Args>>(std::forward<Args>(args))), ...);
+    return t;
+}
+
+struct iterable : object {
+    std::vector<object> items;
+    auto begin() { return items.begin(); }
+    auto end() { return items.end(); }
+};
+
+template <typename T>
+inline object cast(T *ptr, return_value_policy) {
+    object obj(false);
+    obj.raw_ptr_ = ptr;
+    return obj;
+}
+
+template <typename T, int ExtraFlags = 0>
+class array_t : public object {
+public:
+    array_t() : object(false) {}
+    array_t(std::vector<ssize_t>, std::vector<ssize_t>, const T *, capsule = capsule()) : object(false) {}
+    struct UncheckedView {
+        const T *ptr = nullptr;
+        ssize_t n = 0;
+        ssize_t shape(ssize_t) const { return n; }
+        const T *data(ssize_t) const { return ptr; }
+        T operator()(ssize_t) const { return T{}; }
+        T operator()(ssize_t, ssize_t) const { return T{}; }
+    };
+    template <ssize_t>
+    UncheckedView unchecked() const {
+        return UncheckedView{nullptr, 0};
+    }
+    ssize_t ndim() const { return 1; }
+    ssize_t shape(ssize_t) const { return 0; }
+    const ssize_t *shape() const {
+        static constexpr ssize_t kZeroShape[2] = {0, 0};
+        return kZeroShape;
+    }
+    buffer_info request() const { return buffer_info{}; }
+    size_t size() const { return 0; }
+    explicit operator bool() const { return false; }
+    static array_t ensure(const object &) { return array_t{}; }
+};
+
+} // namespace pybind11
+
+namespace py = pybind11;
+
+namespace deepinfer::cuda::utils {
+inline void cuda_copy_async(void *, void *, size_t, uint64_t) {}
+} // namespace deepinfer::cuda::utils
+"""
+
+_V4_ZOS_HARNESS_CPP = r"""
+#include <cstdint>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "engine/input_metadata/block_load_plan.hpp"
+#include "engine/input_metadata/prepare_tensor_input.hpp"
+#include "engine/scheduler.hpp"
+#include "engine/zos.hpp"
+#include "tensor_boundary_utils.hpp"
+
+static void expect_fail_closed(const std::string &label, const std::function<void()> &fn) {
+    bool threw = false;
+    std::string msg;
+    try {
+        fn();
+    } catch (const std::runtime_error &e) {
+        threw = true;
+        msg = e.what();
+    }
+    if (!threw) {
+        std::cerr << "EXPECTED FAIL_CLOSED exception for " << label << " but succeeded\n";
+        std::exit(1);
+    }
+    if (msg.find("FAIL_CLOSED") == std::string::npos) {
+        std::cerr << "EXPECTED FAIL_CLOSED prefix for " << label << ", got: " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+static py::object make_sampling_params() {
+    py::object sp(false);
+    sp.float_attrs_["temperature"] = 0.0f;
+    sp.float_attrs_["top_p"] = 1.0f;
+    sp.int_attrs_["top_k"] = -1;
+    sp.int_attrs_["seq_seed"] = 1;
+    sp.int_attrs_["top_logprobs"] = 0;
+    sp.bool_attrs_["prompt_logprobs"] = false;
+    sp.int_attrs_["first_n_token_no_eos"] = 0;
+    sp.int_attrs_["eos_id"] = 2;
+    sp.bool_attrs_["ignore_eos"] = false;
+    sp.int_attrs_["max_tokens"] = 16;
+    return sp;
+}
+
+static std::unique_ptr<SequenceMetadata> make_seq_meta(int64_t seq_id, bool is_prompt, SequenceData *seq_data,
+    SequenceData *compressed_seq_data, std::vector<int> block_table, int seqlen_q, int seqlen_k, int state_id = 0,
+    std::vector<int> draft_tokens = {}, std::string request_id = "req") {
+    // SequenceMetadata ctor dereferences seq_data when is_prompt=true; construct with is_prompt=false then set is_prompt.
+    auto meta = std::make_unique<SequenceMetadata>(std::move(request_id), seq_id, /*is_prompt=*/false, seq_data, compressed_seq_data,
+        py::none(), make_sampling_params(), std::move(block_table), seqlen_q, seqlen_k, /*last_output_token=*/0, std::vector<int>{},
+        std::move(draft_tokens), /*mtp_info_write_slot=*/0, state_id);
+    meta->is_prompt = is_prompt;
+    return meta;
+}
+
+int main() {
+    // 1. Direct contract checks for checked_block_table_at and checked_add_i32.
+    {
+        std::vector<int> bt = {10, 20, 30};
+        if (checked_block_table_at(bt, 0) != 10 || checked_block_table_at(bt, 2) != 30) {
+            std::cerr << "checked_block_table_at positive check failed\n";
+            return 1;
+        }
+        expect_fail_closed("checked_block_table_at(-1)", [&] { (void)checked_block_table_at(bt, -1); });
+        expect_fail_closed("checked_block_table_at(size)", [&] { (void)checked_block_table_at(bt, 3); });
+        expect_fail_closed("checked_block_table_at(empty)", [] {
+            std::vector<int> empty_bt;
+            (void)checked_block_table_at(empty_bt, 0);
+        });
+
+        constexpr int32_t kI32Max = std::numeric_limits<int32_t>::max();
+        constexpr int32_t kI32Min = std::numeric_limits<int32_t>::min();
+        if (checked_add_i32(100, 200) != 300 || checked_add_i32(kI32Max, 0) != kI32Max) {
+            std::cerr << "checked_add_i32 positive check failed\n";
+            return 1;
+        }
+        expect_fail_closed("checked_add_i32(INT32_MAX, 1)", [] { (void)checked_add_i32(kI32Max, 1); });
+        expect_fail_closed("checked_add_i32(INT32_MIN, -1)", [] { (void)checked_add_i32(kI32Min, -1); });
+    }
+
+    // 2. BlockLoadPlanBuilder: source_block_size <= 0, short block_table, INT32_MAX overflow, and positive build().
+    {
+        expect_fail_closed("BlockLoadPlanBuilder(0)", [] { BlockLoadPlanBuilder b(0); (void)b; });
+        expect_fail_closed("BlockLoadPlanBuilder(-4)", [] { BlockLoadPlanBuilder b(-4); (void)b; });
+
+        expect_fail_closed("BlockLoadPlanBuilder::append_paged_range short block_table", [] {
+            BlockLoadPlanBuilder b(4);
+            std::vector<int> short_bt = {7};
+            b.append_paged_range(short_bt, 0, 5);
+        });
+
+        // total_k_ near INT32_MAX must fail closed without signed integer overflow (UBSan-clean).
+        expect_fail_closed("BlockLoadPlanBuilder total_k_ overflow near INT32_MAX", [] {
+            BlockLoadPlanBuilder b(1 << 20);
+            b.append_zero_fill(std::numeric_limits<int32_t>::max() - 10);
+            b.append_ring_range(/*src_block_id=*/0, /*token_begin=*/0, /*token_end=*/11);
+        });
+
+        // Positive build() test using ContiguousCpuSpan<int32_t>.
+        BlockLoadPlanBuilder ok_builder(4);
+        ok_builder.append_zero_fill(2);
+        std::vector<int> bt = {11, 22};
+        ok_builder.append_paged_range(bt, 0, 6);
+        auto plan = ok_builder.build();
+        if (plan.total_k != 8 || plan.segments.sizes() != std::vector<int64_t>{3, 4}) {
+            std::cerr << "BlockLoadPlanBuilder positive build() mismatch\n";
+            return 1;
+        }
+        auto span = ContiguousCpuSpan<const int32_t>::from_tensor(plan.segments);
+        // Row 0: zero-fill [-1, 0, 2, 0]
+        // Row 1: block 11  [11, 0, 4, 2]
+        // Row 2: block 22  [22, 0, 2, 6]
+        if (span[0] != -1 || span[2] != 2 || span[3] != 0 ||
+            span[4] != 11 || span[6] != 4 || span[7] != 2 ||
+            span[8] != 22 || span[10] != 2 || span[11] != 6) {
+            std::cerr << "BlockLoadPlanBuilder positive segment contents mismatch\n";
+            return 1;
+        }
+    }
+
+    // 3. prepare_tensor_input_v4.cpp: OOB block_table, swa_block_size==0, block_size==0, nullptr seq/seq_data, state_id<0, positive flows.
+    {
+        SequenceData sd({10, 11, 12, 13, 14, 15, 16, 17});
+        SequenceData csd({1, 2, 3, 4, 5, 6, 7, 8});
+
+        auto make_valid_prompt_args = [&](SequenceMetadata *meta) {
+            PrepareArgs args;
+            args.seq_metadata_list = {meta};
+            args.block_size = 4;
+            args.swa_block_size = 4;
+            args.window_size = 4;
+            args.is_prompt = true;
+            args.dense_compress_ratios = {2};
+            args.sparse_compress_ratios = {2};
+            return args;
+        };
+
+        // 3a. Prompt with short block_table (needs 2 blocks for 4 compressed tokens at compressed_block_size=2, only 1 provided).
+        {
+            auto short_bt_seq = make_seq_meta(1, true, &sd, &csd, /*block_table=*/{5}, /*seqlen_q=*/8, /*seqlen_k=*/8, /*state_id=*/0);
+            auto args = make_valid_prompt_args(short_bt_seq.get());
+            expect_fail_closed("prepare_prompt_v4 short block_table OOB", [&] { (void)prepare_prompt_v4(args); });
+        }
+
+        // 3b. Decode with short block_table (needs block index 1 for orig_pos=7 -> compressed_idx=3 -> block 1, only 1 block provided).
+        {
+            auto short_bt_dec = make_seq_meta(2, false, &sd, &csd, /*block_table=*/{5}, /*seqlen_q=*/1, /*seqlen_k=*/8, /*state_id=*/0);
+            PrepareArgs args;
+            args.seq_metadata_list = {short_bt_dec.get()};
+            args.block_size = 4;
+            args.max_num_blocks = 4;
+            args.swa_block_size = 4;
+            args.window_size = 4;
+            args.is_prompt = false;
+            args.dense_compress_ratios = {2};
+            args.sparse_compress_ratios = {2};
+            expect_fail_closed("prepare_decode_v4 short block_table OOB", [&] { (void)prepare_decode_v4(args); });
+        }
+
+        // 3c. swa_block_size == 0 (division/modulo by zero guard).
+        {
+            auto seq = make_seq_meta(3, true, &sd, &csd, {5, 6}, 8, 8, 0);
+            auto args = make_valid_prompt_args(seq.get());
+            args.swa_block_size = 0;
+            expect_fail_closed("prepare_prompt_v4 swa_block_size == 0", [&] { (void)prepare_prompt_v4(args); });
+
+            auto dec_seq = make_seq_meta(4, false, &sd, &csd, {5, 6}, 1, 8, 0);
+            PrepareArgs dec_args;
+            dec_args.seq_metadata_list = {dec_seq.get()};
+            dec_args.block_size = 4;
+            dec_args.max_num_blocks = 4;
+            dec_args.swa_block_size = 0;
+            dec_args.window_size = 4;
+            dec_args.is_prompt = false;
+            dec_args.dense_compress_ratios = {2};
+            expect_fail_closed("prepare_decode_v4 swa_block_size == 0", [&] { (void)prepare_decode_v4(dec_args); });
+        }
+
+        // 3d. block_size == 0 (compressed_block_size == 0 guard).
+        {
+            auto seq = make_seq_meta(5, true, &sd, &csd, {5, 6}, 8, 8, 0);
+            auto args = make_valid_prompt_args(seq.get());
+            args.block_size = 0;
+            expect_fail_closed("prepare_prompt_v4 block_size == 0", [&] { (void)prepare_prompt_v4(args); });
+        }
+
+        // 3e. seq_metadata_list containing nullptr, seq_data == nullptr, state_id < 0, seqlen_k < seqlen_q.
+        {
+            auto seq = make_seq_meta(6, true, &sd, &csd, {5, 6}, 8, 8, 0);
+            auto args = make_valid_prompt_args(seq.get());
+            args.seq_metadata_list = {nullptr};
+            expect_fail_closed("prepare_prompt_v4 seq_metadata_list nullptr", [&] { (void)prepare_prompt_v4(args); });
+
+            auto null_sd_seq = make_seq_meta(7, true, nullptr, &csd, {5, 6}, 8, 8, 0);
+            auto args_null_sd = make_valid_prompt_args(null_sd_seq.get());
+            expect_fail_closed("prepare_prompt_v4 seq_data == nullptr", [&] { (void)prepare_prompt_v4(args_null_sd); });
+
+            auto neg_state_seq = make_seq_meta(8, true, &sd, &csd, {5, 6}, 8, 8, /*state_id=*/-1);
+            auto args_neg_state = make_valid_prompt_args(neg_state_seq.get());
+            expect_fail_closed("prepare_prompt_v4 state_id < 0", [&] { (void)prepare_prompt_v4(args_neg_state); });
+
+            auto bad_len_seq = make_seq_meta(9, true, &sd, &csd, {5, 6}, /*seqlen_q=*/8, /*seqlen_k=*/4, 0);
+            auto args_bad_len = make_valid_prompt_args(bad_len_seq.get());
+            expect_fail_closed("prepare_prompt_v4 seqlen_k < seqlen_q", [&] { (void)prepare_prompt_v4(args_bad_len); });
+        }
+
+        // 3f. Positive prepare_prompt_v4 and prepare_decode_v4.
+        {
+            auto seq = make_seq_meta(10, true, &sd, &csd, {5, 6}, 8, 8, /*state_id=*/1);
+            auto args = make_valid_prompt_args(seq.get());
+            py::dict out = prepare_prompt_v4(args);
+            auto slot_ca = out["slot_mapping_store_ca"].cast<py::dict>()["2"].cast<torch::Tensor>();
+            auto slot_ca_span = ContiguousCpuSpan<const int32_t>::from_tensor(slot_ca);
+            // compressed_block_size = 4/2 = 2; block_table = {5, 6} -> slots [10, 11, 12, 13]
+            if (slot_ca_span.size() != 4 || slot_ca_span[0] != 10 || slot_ca_span[1] != 11 ||
+                slot_ca_span[2] != 12 || slot_ca_span[3] != 13) {
+                std::cerr << "prepare_prompt_v4 positive slot_mapping_store_ca mismatch\n";
+                return 1;
+            }
+
+            auto dec_seq = make_seq_meta(11, false, &sd, &csd, {5, 6}, 1, 8, /*state_id=*/1);
+            PrepareArgs dec_args;
+            dec_args.seq_metadata_list = {dec_seq.get()};
+            dec_args.block_size = 4;
+            dec_args.max_num_blocks = 4;
+            dec_args.swa_block_size = 4;
+            dec_args.window_size = 4;
+            dec_args.is_prompt = false;
+            dec_args.dense_compress_ratios = {2};
+            dec_args.sparse_compress_ratios = {2};
+            py::dict dec_out = prepare_decode_v4(dec_args);
+            auto dec_slot_ca = dec_out["slot_mapping_store_ca"].cast<py::dict>()["2"].cast<torch::Tensor>();
+            auto dec_slot_ca_span = ContiguousCpuSpan<const int32_t>::from_tensor(dec_slot_ca);
+            // orig_pos=7 -> (7+1)%2==0 -> compressed_idx=3 -> block_table[1]=6 -> 6*2 + 1 = 13
+            if (dec_slot_ca_span.size() != 1 || dec_slot_ca_span[0] != 13) {
+                std::cerr << "prepare_decode_v4 positive slot_mapping_store_ca mismatch\n";
+                return 1;
+            }
+        }
+    }
+
+    // 4. zos.cpp: nullptr SequenceMetadata*, nullptr seq_data, nullptr compressed_seq_data, non-contiguous tensor, and positive flows.
+    {
+        SequenceData sd({100, 101, 102, 103});
+        SequenceData csd({10, 11, 12, 13});
+        auto valid_seq = make_seq_meta(42, false, &sd, &csd, {3, 4}, /*seqlen_q=*/2, /*seqlen_k=*/5, /*state_id=*/1,
+            /*draft_tokens=*/{201});
+
+        // 4a. prepare_zos_inputs rejects nullptr in seq_metadata_list and prev_seq_metadata_list.
+        expect_fail_closed("prepare_zos_inputs nullptr in seq_metadata_list", [&] {
+            (void)deepinfer::engine::prepare_zos_inputs({nullptr}, {valid_seq.get()}, 1, 1);
+        });
+        expect_fail_closed("prepare_zos_inputs nullptr in prev_seq_metadata_list", [&] {
+            (void)deepinfer::engine::prepare_zos_inputs({valid_seq.get()}, {nullptr}, 1, 1);
+        });
+
+        // 4b. prepare_decode_zos_inputs rejects nullptr seq, nullptr seq_data, nullptr compressed_seq_data (no overlap & overlap).
+        auto make_zos_args = [&](std::vector<SequenceMetadata *> list, int max_ngram_size = 2) {
+            PrepareArgs args;
+            args.seq_metadata_list = std::move(list);
+            args.block_size = 4;
+            args.max_num_blocks = 4;
+            args.max_ngram_size = max_ngram_size;
+            args.engram_compressed_pad_token = -1;
+            args.image_sentinel = -99;
+            return args;
+        };
+
+        expect_fail_closed("prepare_decode_zos_inputs nullptr seq", [&] {
+            auto args = make_zos_args({nullptr}, 0);
+            (void)deepinfer::engine::prepare_decode_zos_inputs(args, std::nullopt, true, 2, 1);
+        });
+
+        {
+            auto null_sd = make_seq_meta(43, false, nullptr, &csd, {3, 4}, 2, 5, 1, {201});
+            auto args = make_zos_args({null_sd.get()}, 0);
+            expect_fail_closed("prepare_decode_zos_inputs seq_data == nullptr (no overlap)", [&] {
+                (void)deepinfer::engine::prepare_decode_zos_inputs(args, std::nullopt, true, 2, 1);
+            });
+            auto remap_fresh = torch::full({1}, -1, torch::TensorOptions(torch::kInt32));
+            expect_fail_closed("prepare_decode_zos_inputs seq_data == nullptr (overlap fresh)", [&] {
+                (void)deepinfer::engine::prepare_decode_zos_inputs(args, remap_fresh, false, 2, 1);
+            });
+        }
+
+        {
+            auto null_csd = make_seq_meta(44, false, &sd, nullptr, {3, 4}, 2, 5, 1, {201});
+            auto args = make_zos_args({null_csd.get()}, /*max_ngram_size=*/2);
+            expect_fail_closed("prepare_decode_zos_inputs compressed_seq_data == nullptr (no overlap)", [&] {
+                (void)deepinfer::engine::prepare_decode_zos_inputs(args, std::nullopt, true, 2, 1);
+            });
+            auto remap_fresh = torch::full({1}, -1, torch::TensorOptions(torch::kInt32));
+            expect_fail_closed("prepare_decode_zos_inputs compressed_seq_data == nullptr (overlap)", [&] {
+                (void)deepinfer::engine::prepare_decode_zos_inputs(args, remap_fresh, false, 2, 1);
+            });
+        }
+
+        // 4c. update_metadata_for_sampling_zos rejects nullptr metadata, nullptr scheduled_seq, and non-contiguous tensor.
+        {
+            SequenceInit init;
+            init.request.seq_id = 42;
+            init.generation.params = make_sampling_params();
+            init.cache.num_tokens = 3;
+            auto host_seq = std::make_shared<Sequence>(std::move(init));
+            std::vector<int> empty_ints;
+            SchedulerOutputs so(std::vector<SequencePtr>{host_seq}, /*prompt_run=*/false, /*num_batched_tokens=*/2,
+                std::vector<SequencePtr>{}, std::vector<SequencePtr>{}, std::vector<int>{2}, /*mtp_dummy_cnt=*/0, empty_ints,
+                empty_ints, empty_ints);
+            auto seqlens_q = torch::full({1}, 2, torch::TensorOptions(torch::kInt32));
+            auto remap = torch::full({1}, 0, torch::TensorOptions(torch::kInt32));
+
+            expect_fail_closed("update_metadata_for_sampling_zos nullptr metadata", [&] {
+                deepinfer::engine::update_metadata_for_sampling_zos(so, {nullptr}, seqlens_q, remap, 1);
+            });
+
+            SchedulerOutputs so_null_seq(std::vector<SequencePtr>{nullptr}, /*prompt_run=*/false, /*num_batched_tokens=*/2,
+                std::vector<SequencePtr>{}, std::vector<SequencePtr>{}, std::vector<int>{2}, /*mtp_dummy_cnt=*/0, empty_ints,
+                empty_ints, empty_ints);
+            expect_fail_closed("update_metadata_for_sampling_zos nullptr scheduled_seq", [&] {
+                deepinfer::engine::update_metadata_for_sampling_zos(so_null_seq, {valid_seq.get()}, seqlens_q, remap, 1);
+            });
+
+            auto non_contig = torch::Tensor::make({1}, torch::kInt32, torch::kCPU, /*contiguous=*/false);
+            expect_fail_closed("update_metadata_for_sampling_zos non-contiguous seqlens_q", [&] {
+                deepinfer::engine::update_metadata_for_sampling_zos(so, {valid_seq.get()}, non_contig, remap, 1);
+            });
+
+            // Positive update_metadata_for_sampling_zos.
+            deepinfer::engine::update_metadata_for_sampling_zos(so, {valid_seq.get()}, seqlens_q, remap, 1);
+            if (valid_seq->seqlen_q != 2 || valid_seq->seqlen_k != 5) {
+                std::cerr << "update_metadata_for_sampling_zos positive update mismatch\n";
+                return 1;
+            }
+        }
+
+        // 4d. Positive prepare_zos_inputs and prepare_decode_zos_inputs (both no-overlap and overlap with ngram).
+        {
+            auto [remap_opt, sq_opt, sk_opt, has_overlap] =
+                deepinfer::engine::prepare_zos_inputs({valid_seq.get()}, {valid_seq.get()}, 2, 1);
+            if (!has_overlap || !remap_opt.has_value() || !sq_opt.has_value() || !sk_opt.has_value()) {
+                std::cerr << "prepare_zos_inputs positive overlap failed\n";
+                return 1;
+            }
+            auto remap_span = ContiguousCpuSpan<const int32_t>::from_tensor(*remap_opt);
+            if (remap_span[0] != 0 || remap_span[1] != -1) {
+                std::cerr << "prepare_zos_inputs positive remap mismatch\n";
+                return 1;
+            }
+
+            auto args = make_zos_args({valid_seq.get()}, /*max_ngram_size=*/2);
+            auto dec_no_overlap = deepinfer::engine::prepare_decode_zos_inputs(args, std::nullopt, true, 2, 1);
+            auto input_ids_opt = std::get<7>(dec_no_overlap);
+            if (!input_ids_opt.has_value()) {
+                std::cerr << "prepare_decode_zos_inputs positive no-overlap missing input_ids\n";
+                return 1;
+            }
+            auto in_span = ContiguousCpuSpan<const int32_t>::from_tensor(*input_ids_opt);
+            if (in_span.size() != 2 || in_span[0] != 103 || in_span[1] != 201) {
+                std::cerr << "prepare_decode_zos_inputs positive no-overlap input_ids mismatch\n";
+                return 1;
+            }
+
+            auto remap_fresh = torch::full({1}, -1, torch::TensorOptions(torch::kInt32));
+            auto dec_overlap = deepinfer::engine::prepare_decode_zos_inputs(args, remap_fresh, false, 2, 1);
+            auto fresh_opt = std::get<8>(dec_overlap);
+            if (!fresh_opt.has_value()) {
+                std::cerr << "prepare_decode_zos_inputs positive overlap missing fresh_input_ids\n";
+                return 1;
+            }
+            auto fresh_span = ContiguousCpuSpan<const int32_t>::from_tensor(*fresh_opt);
+            if (fresh_span.size() != 2 || fresh_span[0] != 103 || fresh_span[1] != 201) {
+                std::cerr << "prepare_decode_zos_inputs positive overlap fresh_input_ids mismatch\n";
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+"""
+
+
+def test_prepare_v4_zos_and_block_load_plan_boundaries(tmp_path: Path) -> None:
+    """Compila e executa `prepare_tensor_input_v4.cpp`, `zos.cpp` e `block_load_plan.cpp` com ASan+UBSan.
+
+    Valida fail-closed contra:
+    - `block_table` curto (OOB) via `checked_block_table_at`;
+    - `swa_block_size == 0` e `block_size == 0` (divisão/módulo por zero);
+    - `seq_metadata_list` com `nullptr`, `seq_data == nullptr` e `compressed_seq_data == nullptr`;
+    - overflow `int32_t` em `BlockLoadPlanBuilder::total_k_` próximo de `INT32_MAX` via `checked_add_i32`;
+    - escrita segura via `ContiguousCpuSpan<int32_t>` nos três módulos.
+    """
+    compiler = _find_cxx_compiler()
+    stub_inc = tmp_path / "stubs"
+    (stub_inc / "torch" / "csrc" / "distributed" / "c10d").mkdir(parents=True)
+    (stub_inc / "pybind11").mkdir(parents=True)
+
+    (stub_inc / "torch" / "extension.h").write_text(_V4_ZOS_TORCH_EXTENSION_H, encoding="utf-8")
+    (stub_inc / "torch" / "torch.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
+    (stub_inc / "torch" / "types.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
+    (stub_inc / "torch" / "csrc" / "distributed" / "c10d" / "ProcessGroup.hpp").write_text(
+        "#pragma once\n#include <torch/extension.h>\n",
+        encoding="utf-8",
+    )
+    (stub_inc / "pybind11" / "pybind11.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
+    (stub_inc / "pybind11" / "numpy.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
+
+    harness = tmp_path / "v4_zos_block_load_plan_harness.cpp"
+    harness.write_text(_V4_ZOS_HARNESS_CPP, encoding="utf-8")
+    binary = tmp_path / "v4_zos_block_load_plan_harness"
+
+    cmd = [
+        compiler,
+        "-std=c++20",
+        "-O1",
+        "-g",
+        "-fno-omit-frame-pointer",
+        "-fsanitize=address,undefined",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-I",
+        str(stub_inc),
+        "-I",
+        str(_CSRC_DIR),
+        "-I",
+        str(_CSRC_DIR / "engine"),
+        "-I",
+        str(_CSRC_DIR / "engine" / "input_metadata"),
+        str(_CSRC_DIR / "engine" / "input_metadata" / "block_load_plan.cpp"),
+        str(_CSRC_DIR / "engine" / "input_metadata" / "prepare_tensor_input_base.cpp"),
+        str(_CSRC_DIR / "engine" / "input_metadata" / "prepare_tensor_input_v4.cpp"),
+        str(_CSRC_DIR / "engine" / "zos.cpp"),
+        str(harness),
+        "-o",
+        str(binary),
+    ]
+    res_compile = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert res_compile.returncode == 0, f"Falha ao compilar prepare_tensor_input_v4/zos/block_load_plan:\n{res_compile.stderr}"
+
+    res_run = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
+    assert res_run.returncode == 0, (
+        f"Harness prepare_v4/zos/block_load_plan (ASan+UBSan) falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"
+    )
+
+
 _BLOCK_MANAGER_EXCEPTION_SAFETY_HARNESS_CPP = r"""
 #include <cerrno>
 #include <iostream>
