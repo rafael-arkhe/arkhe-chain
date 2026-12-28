@@ -21,6 +21,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
+from arkhe_runtime.f01_jcs_core import F01JcsCanonicalizationError, strict_json_loads
+
 # =============================================================================
 # Constantes Canônicas (`USF-I05` / `USF-CANON-1`)
 # =============================================================================
@@ -304,18 +306,6 @@ def _validate_nfc_string(value: str) -> None:
         )
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, val in pairs:
-        if key in result:
-            raise CanonicalizationError(
-                f"Chave JSON duplicada detectada: {key!r}.",
-                error_code="ERR_DUPLICATE_JSON_KEY",
-            )
-        result[key] = val
-    return result
-
-
 def _jcs_serialize_value(value: Any) -> str:
     """Serializa valor JSON segundo RFC 8785 (JCS) + validações estritas `USF-CANON-1`."""
     if value is None:
@@ -409,6 +399,7 @@ def canonicalize_content(content: bytes | str | Any, mode: CanonicalizationMode)
 
     # CanonicalizationMode.UTF8_NFC_RFC8785_JCS
     parsed: Any
+    text_json: str | None = None
     if isinstance(content, (bytes, bytearray, memoryview)):
         raw = bytes(content)
         if raw.startswith(UTF8_BOM_BYTES):
@@ -423,32 +414,32 @@ def canonicalize_content(content: bytes | str | Any, mode: CanonicalizationMode)
                 f"JSON em bytes inválidos UTF-8: {exc}.",
                 error_code="ERR_INVALID_UTF8",
             ) from exc
-        try:
-            parsed = json.loads(text_json, object_pairs_hook=_reject_duplicate_json_keys)
-        except CanonicalizationError:
-            raise
-        except json.JSONDecodeError as exc:
-            raise CanonicalizationError(
-                f"JSON inválido para canonicalização JCS: {exc}.",
-                error_code="ERR_INVALID_JSON",
-            ) from exc
     elif isinstance(content, str):
         if content.startswith(UTF8_BOM_STR):
             raise CanonicalizationError(
                 "BOM UTF-8 é proibido em UTF8_NFC_RFC8785_JCS.",
                 error_code="ERR_UTF8_BOM_FORBIDDEN",
             )
-        try:
-            parsed = json.loads(content, object_pairs_hook=_reject_duplicate_json_keys)
-        except CanonicalizationError:
-            raise
-        except json.JSONDecodeError as exc:
-            raise CanonicalizationError(
-                f"JSON inválido para canonicalização JCS: {exc}.",
-                error_code="ERR_INVALID_JSON",
-            ) from exc
+        text_json = content
     else:
         parsed = content
+
+    if text_json is not None:
+        try:
+            parsed = strict_json_loads(text_json)
+        except F01JcsCanonicalizationError as exc:
+            if exc.reason in {"jcs_duplicate_key", "jcs_nfc_key_collision"}:
+                error_code = "ERR_DUPLICATE_JSON_KEY"
+            elif exc.reason == "invalid_jcs_non_finite_number":
+                error_code = "ERR_NON_FINITE_FLOAT"
+            elif exc.reason == "invalid_jcs_utf8_string":
+                error_code = "ERR_INVALID_UTF8"
+            else:
+                error_code = "ERR_INVALID_JSON"
+            raise CanonicalizationError(
+                f"JSON inválido para canonicalização JCS: {exc}.",
+                error_code=error_code,
+            ) from exc
 
     serialized = _jcs_serialize_value(parsed)
     return serialized.encode("utf-8")
