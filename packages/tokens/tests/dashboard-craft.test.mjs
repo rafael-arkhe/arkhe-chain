@@ -899,6 +899,14 @@ test('apps preflight, melodic-lab e chladni-dashboard passam no slop-gate --stri
         );
       }
 
+      if (target === 'apps/preflight' || target === 'apps/melodic-lab') {
+        assert.match(
+          output,
+          /reduced_motion_ok:\s*true\b/,
+          `${target} deve ter reduced_motion_ok: true (SLOP-G4/I18)`,
+        );
+      }
+
       if (target === 'apps/preflight') {
         assert.match(
           output,
@@ -914,6 +922,60 @@ test('apps preflight, melodic-lab e chladni-dashboard passam no slop-gate --stri
     } finally {
       if (existsSync(tmpReport)) unlinkSync(tmpReport);
     }
+  }
+
+  // Fixture sintética garante que slop-gate.mjs --strict rejeita Tailwind transition-all em .ts e .html
+  const transitionFixtureDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-transition-all-'));
+  try {
+    writeFileSync(
+      join(transitionFixtureDir, 'widget.ts'),
+      'export const template = `<button class="px-3 py-2 transition-all">Ação</button>`;\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(transitionFixtureDir, 'panel.html'),
+      '<div class="rounded border transition-all">Painel</div>\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(transitionFixtureDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+
+    const strictFixtureRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${transitionFixtureDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: { ...process.env, SLOP_GATE_IN_G0: '1' } },
+    );
+    const combinedOutput = `${strictFixtureRes.stdout}\n${strictFixtureRes.stderr}`;
+    assert.notEqual(
+      strictFixtureRes.status,
+      0,
+      `slop-gate --strict deve falhar diante de transition-all em .ts/.html; stdout=${strictFixtureRes.stdout} stderr=${strictFixtureRes.stderr}`,
+    );
+    assert.match(
+      combinedOutput,
+      /REJECTED_MOTION_VIOLATION/,
+      'Fixture com transition-all em .ts/.html deve acionar REJECTED_MOTION_VIOLATION (SLOP-G4)',
+    );
+    assert.match(
+      strictFixtureRes.stdout,
+      /transition_all:\s*2\b/,
+      'Fixture com transition-all em .ts e .html deve contabilizar transition_all: 2',
+    );
+    assert.match(
+      strictFixtureRes.stdout,
+      /D5 .*widget\.ts: Tailwind transition-all banned/,
+      'slop-gate deve registrar nota D5 para transition-all em .ts',
+    );
+    assert.match(
+      strictFixtureRes.stdout,
+      /D5 .*panel\.html: Tailwind transition-all banned/,
+      'slop-gate deve registrar nota D5 para transition-all em .html',
+    );
+  } finally {
+    rmSync(transitionFixtureDir, { recursive: true, force: true });
   }
 });
 
@@ -1031,12 +1093,12 @@ test('pnpm run slop:gate bloqueia regressões reais acima de slop_baseline.json 
     );
     writeFileSync(
       join(fixtureDir, 'regression.ts'),
-      'export const cls = "px-2 transition-all";\n',
+      'export const cls = "border transition-all";\n',
       'utf8',
     );
     writeFileSync(
       join(fixtureDir, 'regression.html'),
-      '<div class="rounded transition-all">Template</div>\n',
+      '<section class="p-4 transition-all">Regressão HTML</section>\n',
       'utf8',
     );
     const fixtureBaselinePath = join(fixtureDir, 'slop_baseline.json');
@@ -1091,6 +1153,26 @@ test('pnpm run slop:gate bloqueia regressões reais acima de slop_baseline.json 
       regRes.stdout,
       /transition_all:\s*3\b/,
       'slop-gate.mjs deve detectar transition-all em .ts, .tsx e .html (3 ocorrências)',
+    );
+    assert.match(
+      `${regRes.stdout}\n${regRes.stderr}`,
+      /transition_all:0->3\b/,
+      'Saída da regressão deve acusar transition_all:0->3 para .ts, .tsx e .html',
+    );
+    assert.match(
+      regRes.stdout,
+      /D5 .*regression\.ts: Tailwind transition-all banned/,
+      'Ratchet deve registrar nota D5 para transition-all em .ts',
+    );
+    assert.match(
+      regRes.stdout,
+      /D5 .*regression\.tsx: Tailwind transition-all banned/,
+      'Ratchet deve registrar nota D5 para transition-all em .tsx',
+    );
+    assert.match(
+      regRes.stdout,
+      /D5 .*regression\.html: Tailwind transition-all banned/,
+      'Ratchet deve registrar nota D5 para transition-all em .html',
     );
 
     // Regra imutável: --update-baseline NUNCA pode elevar o baseline em caso de regressão
@@ -1147,6 +1229,16 @@ test('pnpm run slop:gate bloqueia regressões reais acima de slop_baseline.json 
     assert.ok(
       allAppsRes.stdout.includes(`target: "${appRel}"`),
       `Saída de slop:gate --all-apps deve cobrir ${appRel}`,
+    );
+  }
+  const appReports = allAppsRes.stdout.split(/^---$/m);
+  for (const reducedMotionApp of ['apps/preflight', 'apps/melodic-lab']) {
+    const appBlock = appReports.find((block) => block.includes(`target: "${reducedMotionApp}"`));
+    assert.ok(appBlock, `Relatório --all-apps deve conter bloco para ${reducedMotionApp}`);
+    assert.match(
+      appBlock,
+      /reduced_motion_ok:\s*true\b/,
+      `${reducedMotionApp} deve reportar reduced_motion_ok: true em slop:gate --all-apps`,
     );
   }
 });

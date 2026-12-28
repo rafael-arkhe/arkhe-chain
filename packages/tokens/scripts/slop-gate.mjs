@@ -75,7 +75,7 @@ const IGNORED_DIRS = new Set([
   'tests',
   '__tests__',
 ]);
-const TEST_FILE_RE = /\.(?:spec|test)\.tsx?$/i;
+const TEST_FILE_RE = /\.(?:spec|test)\.(?:tsx?|html)$/i;
 
 function walk(dir, exts, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -165,10 +165,9 @@ function auditTarget(targetSpec, shared) {
   }
 
   const cssFiles = walk(targetDir, ['.css']);
-  const tsxFiles = walk(targetDir, ['.tsx', '.ts']).filter(
+  const tsxFiles = walk(targetDir, ['.tsx', '.ts', '.html']).filter(
     f => !f.endsWith('.d.ts') && !TEST_FILE_RE.test(f),
   );
-  const htmlFiles = walk(targetDir, ['.html']);
 
   const uncontractedHex = new Set();
   let appBannedPaletteHits = 0;
@@ -250,6 +249,10 @@ function auditTarget(targetSpec, shared) {
         notes.push(`D2/D3 ${r}: banned class ${cls}`);
       }
     }
+    for (const _m of text.matchAll(/\btransition-all\b/g)) {
+      transitionAllHits++;
+      notes.push(`D5 ${r}: Tailwind transition-all banned`);
+    }
     for (const _m of text.matchAll(/<(?:div|span)\b[^>]*\bonClick\s*=/g)) {
       interactiveDivHits++;
       notes.push(`D6 ${r}: interactive div/span with onClick`);
@@ -258,21 +261,8 @@ function auditTarget(targetSpec, shared) {
       sparkleHits++;
       notes.push(`D8 ${r}: Sparkles icon`);
     }
-    for (const _m of text.matchAll(/\btransition-all\b/g)) {
-      transitionAllHits++;
-      notes.push(`D5 ${r}: transition-all banned`);
-    }
-    if (/—/.test(text)) emDashHits++;
+    if (!file.endsWith('.html') && /—/.test(text)) emDashHits++;
     if (/>\s*[^<{]{1,40}→\s*</.test(text)) arrowLabelHits++;
-  }
-
-  for (const file of htmlFiles) {
-    const text = fs.readFileSync(file, 'utf8');
-    const r = rel(file);
-    for (const _m of text.matchAll(/\btransition-all\b/g)) {
-      transitionAllHits++;
-      notes.push(`D5 ${r}: transition-all banned`);
-    }
   }
 
   if (!reducedMotionOk) {
