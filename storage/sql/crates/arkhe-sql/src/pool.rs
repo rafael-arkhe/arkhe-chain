@@ -20,6 +20,9 @@ pub const ENV_PG_STATEMENT_CACHE_CAPACITY: &str = "ARKHE_PG_STATEMENT_CACHE_CAPA
 /// Variável de ambiente que define o ambiente de execução para validação fail-closed de `DATABASE_URL`.
 pub const ENV_ARKHE_ENV: &str = "ARKHE_ENV";
 
+/// Variável de ambiente opcional para a URL PostgreSQL dedicada a leituras (`Pooler` `type: ro`).
+pub const ENV_DATABASE_READ_URL: &str = "DATABASE_READ_URL";
+
 /// Ambiente de execução resolvido a partir de `ARKHE_ENV` (padrão fail-closed: [`Self::Production`]).
 ///
 /// Segue a convenção fail-closed de `arkhe-barrier`: valores ausentes, vazios ou desconhecidos
@@ -247,6 +250,13 @@ where
         .unwrap_or(DEFAULT_PG_STATEMENT_CACHE_CAPACITY)
 }
 
+/// Par de pools PostgreSQL segregados para escrita (`rw`) e leitura (`ro`).
+#[derive(Clone, Debug)]
+pub struct PgReadWritePools {
+    pub write: PgPool,
+    pub read: PgPool,
+}
+
 /// Contrato de configuração do pool PostgreSQL compatível com PgBouncer `poolMode: transaction`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PgPoolConfig {
@@ -339,6 +349,51 @@ impl PgPoolConfig {
             pool_opts = pool_opts.acquire_timeout(timeout);
         }
         Ok(pool_opts.connect_lazy_with(opts))
+    }
+
+    /// Abre um par de [`PgPool`] (`write` e `read`) validando ambas as URLs fail-closed
+    /// com [`validate_database_url_environment`] antes de estabelecer qualquer conexão.
+    pub async fn connect_read_write(
+        &self,
+        write_database_url: &str,
+        read_database_url: &str,
+    ) -> Result<PgReadWritePools, sqlx::Error> {
+        let write_opts = self.connect_options(write_database_url)?;
+        let read_opts = self.connect_options(read_database_url)?;
+
+        let mut write_pool_opts = PgPoolOptions::new().max_connections(self.max_connections);
+        let mut read_pool_opts = PgPoolOptions::new().max_connections(self.max_connections);
+        if let Some(timeout) = self.acquire_timeout {
+            write_pool_opts = write_pool_opts.acquire_timeout(timeout);
+            read_pool_opts = read_pool_opts.acquire_timeout(timeout);
+        }
+
+        let write = write_pool_opts.connect_with(write_opts).await?;
+        let read = read_pool_opts.connect_with(read_opts).await?;
+        Ok(PgReadWritePools { write, read })
+    }
+
+    /// Cria um par de [`PgPool`] lazy (`write` e `read`) validando ambas as URLs fail-closed
+    /// com [`validate_database_url_environment`].
+    pub fn connect_read_write_lazy(
+        &self,
+        write_database_url: &str,
+        read_database_url: &str,
+    ) -> Result<PgReadWritePools, sqlx::Error> {
+        let write_opts = self.connect_options(write_database_url)?;
+        let read_opts = self.connect_options(read_database_url)?;
+
+        let mut write_pool_opts = PgPoolOptions::new().max_connections(self.max_connections);
+        let mut read_pool_opts = PgPoolOptions::new().max_connections(self.max_connections);
+        if let Some(timeout) = self.acquire_timeout {
+            write_pool_opts = write_pool_opts.acquire_timeout(timeout);
+            read_pool_opts = read_pool_opts.acquire_timeout(timeout);
+        }
+
+        Ok(PgReadWritePools {
+            write: write_pool_opts.connect_lazy_with(write_opts),
+            read: read_pool_opts.connect_lazy_with(read_opts),
+        })
     }
 }
 
@@ -512,5 +567,116 @@ mod tests {
             "postgres://arkhe_dev:secret@127.0.0.1:5432/arkhe_test",
         )
         .expect("Development deve permitir banco local/de teste");
+    }
+
+    #[tokio::test]
+    async fn connect_read_write_lazy_validates_both_urls_fail_closed() {
+        assert_eq!(ENV_DATABASE_READ_URL, "DATABASE_READ_URL");
+
+        let prod_cfg = PgPoolConfig::from_env_with(8, |_| None);
+        assert_eq!(prod_cfg.runtime_env, RuntimeDbEnv::Production);
+
+        let valid_prod_rw = "postgres://arkhe:secret@arkhe-postgres-pooler-rw:6432/arkhe";
+        let valid_prod_ro = "postgres://arkhe:secret@arkhe-postgres-pooler-ro:6432/arkhe";
+
+        // Production rejeita URL de leitura com staging ou localhost mesmo com escrita válida
+        for bad_read_url in [
+            "postgres://arkhe:secret@pg-staging.arkhe.internal:6432/arkhe",
+            "postgres://arkhe:secret@localhost:6432/arkhe",
+        ] {
+            let err = prod_cfg
+                .connect_read_write_lazy(valid_prod_rw, bad_read_url)
+                .expect_err(&format!(
+                    "Production deve rejeitar read_url não produtiva: {bad_read_url}"
+                ));
+            assert!(
+                err.to_string().contains("FAIL_CLOSED"),
+                "erro esperado deve sinalizar FAIL_CLOSED, obtido: {err}"
+            );
+        }
+
+        // Production rejeita URL de escrita não produtiva mesmo com leitura válida
+        let err = prod_cfg
+            .connect_read_write_lazy(
+                "postgres://arkhe:secret@localhost:6432/arkhe",
+                valid_prod_ro,
+            )
+            .expect_err("Production deve rejeitar write_url localhost");
+        assert!(err.to_string().contains("FAIL_CLOSED"));
+
+        // Staging rejeita URL produtiva tanto na escrita quanto na leitura
+        let staging_cfg = PgPoolConfig::from_env_with(8, |k| match k {
+            ENV_ARKHE_ENV => Some("staging".to_string()),
+            _ => None,
+        });
+        let valid_staging_rw = "postgres://arkhe:secret@pg-staging-rw.arkhe.internal:6432/arkhe";
+        let valid_staging_ro = "postgres://arkhe:secret@pg-staging-ro.arkhe.internal:6432/arkhe";
+        let prod_url = "postgres://arkhe:secret@pg-prod.arkhe.internal:6432/arkhe";
+
+        assert!(
+            staging_cfg
+                .connect_read_write_lazy(valid_staging_rw, prod_url)
+                .is_err(),
+            "Staging deve rejeitar read_url produtiva"
+        );
+        assert!(
+            staging_cfg
+                .connect_read_write_lazy(prod_url, valid_staging_ro)
+                .is_err(),
+            "Staging deve rejeitar write_url produtiva"
+        );
+
+        // Par produtivo válido (rw + ro) cria PgReadWritePools lazy com sucesso
+        let pools = prod_cfg
+            .connect_read_write_lazy(valid_prod_rw, valid_prod_ro)
+            .expect("Par produtivo rw + ro válido deve criar PgReadWritePools lazy");
+        let _write_pool: &PgPool = &pools.write;
+        let _read_pool: &PgPool = &pools.read;
+    }
+
+    #[tokio::test]
+    async fn connect_read_write_rejects_mismatched_env_urls_before_network() {
+        let prod_cfg = PgPoolConfig::from_env_with(4, |_| None);
+        let valid_prod_rw = "postgres://arkhe:secret@arkhe-postgres-pooler-rw:6432/arkhe";
+        let valid_prod_ro = "postgres://arkhe:secret@arkhe-postgres-pooler-ro:6432/arkhe";
+
+        // Production rejeita staging/localhost na URL de leitura e na de escrita antes de conectar
+        for (rw_url, ro_url) in [
+            (
+                valid_prod_rw,
+                "postgres://arkhe:secret@pg-staging.arkhe.internal:6432/arkhe",
+            ),
+            (
+                valid_prod_rw,
+                "postgres://arkhe:secret@localhost:6432/arkhe",
+            ),
+            (
+                "postgres://arkhe:secret@pg-staging.arkhe.internal:6432/arkhe",
+                valid_prod_ro,
+            ),
+        ] {
+            let err = prod_cfg
+                .connect_read_write(rw_url, ro_url)
+                .await
+                .expect_err("Production deve rejeitar fail-closed antes de abrir conexão");
+            assert!(
+                err.to_string().contains("FAIL_CLOSED"),
+                "erro esperado FAIL_CLOSED, obtido: {err}"
+            );
+        }
+
+        // Staging rejeita URL prod antes de abrir conexão
+        let staging_cfg = PgPoolConfig::from_env_with(4, |k| match k {
+            ENV_ARKHE_ENV => Some("staging".to_string()),
+            _ => None,
+        });
+        let err = staging_cfg
+            .connect_read_write(
+                "postgres://arkhe:secret@pg-staging-rw.arkhe.internal:6432/arkhe",
+                "postgres://arkhe:secret@pg-prod.arkhe.internal:6432/arkhe",
+            )
+            .await
+            .expect_err("Staging deve rejeitar read_url prod fail-closed");
+        assert!(err.to_string().contains("FAIL_CLOSED"));
     }
 }

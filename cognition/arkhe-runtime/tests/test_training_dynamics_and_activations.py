@@ -629,3 +629,48 @@ def test_pretraining_arch_contract_except_branches_preserve_explicit_invariant(
         validate_arch_optimizer_contract(dynamics_contract)
     assert exc.value.reason == "sim_custom_dynamics"
     assert exc.value.invariant == "F0-CUSTOM"
+
+
+def test_pretraining_arch_contract_error_normalizes_none_invariant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PretrainingArchContractError normaliza invariant=None para F0-I03 na construção e usa fallback por domínio na propagação."""
+    err = PretrainingArchContractError("msg", invariant=None)
+    assert err.invariant == "F0-I03"
+
+    err_explicit = PretrainingArchContractError("msg", invariant="ARCH-G1")
+    assert err_explicit.invariant == "ARCH-G1"
+
+    def _raise_dynamics_without_invariant(_spec: TrainingDynamicsSpec) -> None:
+        exc = TrainingDynamicsContractError("falha de dinâmica sem invariante", reason="dyn_none")
+        exc.invariant = None
+        raise exc
+
+    monkeypatch.setattr(
+        pretraining_arch_contract,
+        "validate_training_dynamics",
+        _raise_dynamics_without_invariant,
+    )
+    contract = _build_contract_with_dynamics(TrainingDynamicsSpec())
+    with pytest.raises(PretrainingArchContractError) as exc_dyn:
+        validate_arch_optimizer_contract(contract)
+    assert exc_dyn.value.reason == "dyn_none"
+    assert exc_dyn.value.invariant == TRAINING_DYNAMICS_INVARIANT
+
+    def _raise_arch_without_invariant(_decl: object) -> None:
+        exc = ArchExpressivityContractError(
+            "falha de expressividade sem invariante",
+            reason="arch_none",
+        )
+        exc.invariant = None
+        raise exc
+
+    monkeypatch.setattr(
+        pretraining_arch_contract,
+        "validate_arch_expressivity_declaration",
+        _raise_arch_without_invariant,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_arch:
+        contract.architecture.validate()
+    assert exc_arch.value.reason == "arch_none"
+    assert exc_arch.value.invariant == ARCH_G1_INVARIANT
