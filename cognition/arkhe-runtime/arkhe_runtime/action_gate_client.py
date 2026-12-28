@@ -2468,7 +2468,11 @@ class ActionGateClient:
             verdict.effective_containment_level,
         )
 
-    def _is_model_open_weight_advisory_only(self) -> bool:
+    def _is_model_open_weight_advisory_only(
+        self,
+        *,
+        model_registry: ModelWeightsRegistryProtocol | None = None,
+    ) -> bool:
         """Retorna True se o modelo alvo for open-weight ou restrito a `ADVISORY_ONLY`."""
         if self.is_open_weight:
             return True
@@ -2476,8 +2480,9 @@ class ActionGateClient:
             return True
         if self.model_id in self.advisory_only_models:
             return True
-        registry = self.model_registry
-        if registry is not None:
+        for registry in (self.model_registry, model_registry):
+            if registry is None:
+                continue
             checker = getattr(registry, "is_open_weight_advisory_only", None)
             if callable(checker) and bool(checker(self.model_id)):
                 return True
@@ -3969,6 +3974,21 @@ class ActionGateClient:
             )
         )
 
+        # Bloqueio OW-G2 fail-closed para modelos open-weight em ADVISORY_ONLY antes do gateway/executor.
+        if self._is_model_open_weight_advisory_only(model_registry=model_registry):
+            return self._rejected_bitllm_receipt(
+                reason_code=REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX,
+                proposal_hash=resolved_proposal,
+                nonce=candidate_nonce,
+                prompt=prompt,
+                action=action,
+                resolved_scope=resolved_scope,
+                resolved_plan_id=resolved_plan_id,
+                resolved_step_index=resolved_step_index,
+                resolved_parent_receipt=resolved_parent_receipt,
+                resolved_parents=resolved_parents,
+            )
+
         # Orçamento de escalação humana / SLA fail-closed antes de invocar gateway BitLLM ou executor.
         rejected_escalation = self._enforce_human_escalation_budget_before_exec(
             escalation_now_unix_ms=escalation_now_unix_ms,
@@ -4451,11 +4471,16 @@ class ActionGateClient:
         parent_receipt_hash: str | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold | None = None,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
+        capability_flags: int | None = None,
     ) -> ActionGateReceipt:
         """Executa um `StateCandidateAct` de ASM no `ActionGate` em modo fail-closed.
 
         Rejeita imediatamente qualquer decisão de estado sem `StateCandidateAct` válido
         ou com digest divergente, sem invocar o executor ou emitir `receipt_hash`.
+        Propaga `ActionType.STATE_TRANSITION` e os parâmetros de contenção OW-G2.
         """
         if not isinstance(candidate_act, StateCandidateAct):
             return ActionGateReceipt(
@@ -4520,6 +4545,11 @@ class ActionGateClient:
             parent_receipt_hash=parent_receipt_hash,
             aaca_competence_receipt=aaca_competence_receipt,
             containment_level=containment_level,
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
+            action_type=ActionType.STATE_TRANSITION,
+            capability_flags=capability_flags,
         )
 
 
@@ -5359,6 +5389,10 @@ class EvmActionGateAdapter:
         parent_receipt_hash: str | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold | None = None,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
+        capability_flags: int | None = None,
     ) -> ActionGateExecutionResult:
         """Encaminha um `StateCandidateAct` ao `ActionGateClient` e registra metadados no `WormGraph` L3."""
         receipt = self.client.execute_state_candidate_act(
@@ -5368,6 +5402,10 @@ class EvmActionGateAdapter:
             parent_receipt_hash=parent_receipt_hash,
             aaca_competence_receipt=aaca_competence_receipt,
             containment_level=containment_level,
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
+            capability_flags=capability_flags,
         )
         self.history.append(receipt)
         if receipt.approved and self.episodic_memory is not None and candidate_act is not None:
