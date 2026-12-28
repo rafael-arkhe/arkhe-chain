@@ -445,13 +445,64 @@ pub async fn pg_upsert_billing_account(
 /// Retorna `Ok(true)` quando uma nova versão SCD2 foi gravada, ou `Ok(false)` quando o estado
 /// corrente já coincide com `account` e `metadata`.
 pub async fn pg_tx_upsert_subscription_scd2(
-    _tx: &mut Transaction<'_, Postgres>,
-    _account: &TenantBillingAccount,
-    _source_event_id: &str,
-    _source_event_type: &str,
-    _metadata: &SubscriptionScd2Metadata,
+    tx: &mut Transaction<'_, Postgres>,
+    account: &TenantBillingAccount,
+    source_event_id: &str,
+    source_event_type: &str,
+    metadata: &SubscriptionScd2Metadata,
 ) -> Result<bool, sqlx::Error> {
-    Ok(false)
+    let current = sqlx::query(SQL_SELECT_CURRENT_SUBSCRIPTION_SCD2)
+        .bind(&account.tenant_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+    let desired_churn = metadata.churn_kind_sql();
+    let mut effective_subscription_id = account.stripe_subscription_id.clone();
+
+    if let Some(row) = current {
+        let cur_customer: String = row.get("stripe_customer_id");
+        let cur_sub: Option<String> = row.get("stripe_subscription_id");
+        let cur_plan: String = row.get("plan_tier");
+        let cur_status: String = row.get("status");
+        let cur_churn: Option<String> = row.get("churn_kind");
+        let cur_def_ver: String = row.get("definition_version");
+
+        if effective_subscription_id.is_none() {
+            effective_subscription_id = cur_sub.clone();
+        }
+
+        if cur_customer == account.stripe_customer_id
+            && cur_sub == effective_subscription_id
+            && cur_plan == account.plan_tier
+            && cur_status == account.status
+            && cur_churn.as_deref() == desired_churn
+            && cur_def_ver == metadata.definition_version
+        {
+            return Ok(false);
+        }
+
+        sqlx::query(SQL_CLOSE_CURRENT_SUBSCRIPTION_SCD2)
+            .bind(&account.tenant_id)
+            .bind(account.updated_at)
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    sqlx::query(SQL_INSERT_SUBSCRIPTION_SCD2)
+        .bind(&account.tenant_id)
+        .bind(&account.stripe_customer_id)
+        .bind(&effective_subscription_id)
+        .bind(&account.plan_tier)
+        .bind(&account.status)
+        .bind(desired_churn)
+        .bind(&metadata.definition_version)
+        .bind(source_event_id)
+        .bind(source_event_type)
+        .bind(account.updated_at)
+        .fetch_one(&mut **tx)
+        .await?;
+
+    Ok(true)
 }
 
 /// Persiste um evento analítico imutável em `fact_billing_revenue_events` dentro da mesma
@@ -459,14 +510,51 @@ pub async fn pg_tx_upsert_subscription_scd2(
 ///
 /// Retorna `Ok(true)` se inserido pela primeira vez ou `Ok(false)` se ignorado por idempotência.
 pub async fn pg_tx_record_fact_revenue_event(
-    _tx: &mut Transaction<'_, Postgres>,
-    _event_id: &str,
-    _event_type: &str,
-    _account: Option<&TenantBillingAccount>,
-    _invoice: Option<&SettledInvoice>,
-    _metadata: &SubscriptionScd2Metadata,
+    tx: &mut Transaction<'_, Postgres>,
+    event_id: &str,
+    event_type: &str,
+    account: Option<&TenantBillingAccount>,
+    invoice: Option<&SettledInvoice>,
+    metadata: &SubscriptionScd2Metadata,
 ) -> Result<bool, sqlx::Error> {
-    Ok(false)
+    let Some(inv) = invoice else {
+        return Ok(false);
+    };
+    let plan_tier = account
+        .map(|acc| acc.plan_tier.as_str())
+        .unwrap_or("starter");
+    let stripe_subscription_id = account.and_then(|acc| acc.stripe_subscription_id.as_deref());
+    let currency_upper = inv.currency.trim().to_ascii_uppercase();
+    let currency = if currency_upper.len() == 3 {
+        currency_upper
+    } else {
+        "USD".to_string()
+    };
+    let occurred_at = inv
+        .settled_at
+        .or_else(|| account.map(|acc| acc.updated_at))
+        .unwrap_or_else(Utc::now);
+
+    let inserted = sqlx::query(SQL_INSERT_FACT_REVENUE_EVENT)
+        .bind(&inv.tenant_id)
+        .bind(event_id)
+        .bind(event_type)
+        .bind(&inv.stripe_invoice_id)
+        .bind(stripe_subscription_id)
+        .bind(plan_tier)
+        .bind(&inv.status)
+        .bind(&currency)
+        .bind(inv.total_minor.max(0))
+        .bind(metadata.psp_fees_minor.max(0))
+        .bind(metadata.taxes_minor.max(0))
+        .bind(metadata.ai_inference_cost_minor.max(0))
+        .bind(metadata.churn_kind_sql())
+        .bind(&metadata.definition_version)
+        .bind(occurred_at)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+    Ok(inserted.is_some())
 }
 
 /// Variante explícita de [`pg_record_webhook_and_account`] que recebe metadados SCD Type 2
@@ -478,56 +566,7 @@ pub async fn pg_record_webhook_and_account_with_metadata(
     event_type: &str,
     payload_sha256: &str,
     account: Option<&TenantBillingAccount>,
-    _metadata: Option<&SubscriptionScd2Metadata>,
-) -> anyhow::Result<bool> {
-    pg_record_webhook_and_account(
-        pool,
-        stripe_event_id,
-        tenant_id,
-        event_type,
-        payload_sha256,
-        account,
-    )
-    .await
-}
-
-/// Variante explícita de [`pg_record_webhook_atomically`] que recebe metadados SCD Type 2
-/// e deduções de margem de contribuição diretamente da camada de aplicação.
-#[allow(clippy::too_many_arguments)]
-pub async fn pg_record_webhook_atomically_with_metadata(
-    pool: &PgPool,
-    stripe_event_id: &str,
-    tenant_id: &str,
-    event_type: &str,
-    payload_sha256: &str,
-    account: Option<&TenantBillingAccount>,
-    invoice: Option<&SettledInvoice>,
-    _metadata: Option<&SubscriptionScd2Metadata>,
-) -> Result<bool, PersistWebhookError> {
-    pg_record_webhook_atomically(
-        pool,
-        stripe_event_id,
-        tenant_id,
-        event_type,
-        payload_sha256,
-        account,
-        invoice,
-    )
-    .await
-}
-
-/// Persist a verified Stripe webhook audit record (`stripe_webhook_events`) and optionally
-/// upsert `tenant_billing_accounts` in a single transaction scoped by `SET LOCAL app.tenant_id`.
-///
-/// Returns `Ok(true)` if the webhook event was newly inserted, or `Ok(false)` if it was a
-/// duplicate replay (`ON CONFLICT DO NOTHING`).
-pub async fn pg_record_webhook_and_account(
-    pool: &PgPool,
-    stripe_event_id: &str,
-    tenant_id: &str,
-    event_type: &str,
-    payload_sha256: &str,
-    account: Option<&TenantBillingAccount>,
+    metadata: Option<&SubscriptionScd2Metadata>,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
     sqlx::query(SQL_SET_LOCAL_TENANT)
@@ -546,7 +585,7 @@ pub async fn pg_record_webhook_and_account(
         return Ok(false);
     }
     if let Some(acc) = account {
-        sqlx::query(SQL_UPSERT_BILLING_ACCOUNT)
+        let row = sqlx::query(SQL_UPSERT_BILLING_ACCOUNT)
             .bind(&acc.tenant_id)
             .bind(&acc.stripe_customer_id)
             .bind(&acc.stripe_subscription_id)
@@ -554,17 +593,34 @@ pub async fn pg_record_webhook_and_account(
             .bind(&acc.status)
             .fetch_one(&mut *tx)
             .await?;
+        let persisted = TenantBillingAccount {
+            tenant_id: row.get("tenant_id"),
+            stripe_customer_id: row.get("stripe_customer_id"),
+            stripe_subscription_id: row.get("stripe_subscription_id"),
+            plan_tier: row.get("plan_tier"),
+            status: row.get("status"),
+            updated_at: row.get::<DateTime<Utc>, _>("updated_at"),
+        };
+        let resolved_meta = metadata.cloned().unwrap_or_else(|| {
+            SubscriptionScd2Metadata::from_webhook_context(event_type, &persisted.status, None)
+        });
+        pg_tx_upsert_subscription_scd2(
+            &mut tx,
+            &persisted,
+            stripe_event_id,
+            event_type,
+            &resolved_meta,
+        )
+        .await?;
     }
     tx.commit().await?;
     Ok(true)
 }
 
-/// Atomically persist a verified Stripe webhook audit record (`stripe_webhook_events`)
-/// along with any updated `tenant_billing_accounts` and/or `stripe_invoices` rows inside
-/// a single PostgreSQL transaction scoped by `SET LOCAL app.tenant_id`.
-///
-/// Returns `Ok(true)` if newly inserted, or `Ok(false)` on duplicate replay.
-pub async fn pg_record_webhook_atomically(
+/// Variante explícita de [`pg_record_webhook_atomically`] que recebe metadados SCD Type 2
+/// e deduções de margem de contribuição diretamente da camada de aplicação.
+#[allow(clippy::too_many_arguments)]
+pub async fn pg_record_webhook_atomically_with_metadata(
     pool: &PgPool,
     stripe_event_id: &str,
     tenant_id: &str,
@@ -572,6 +628,7 @@ pub async fn pg_record_webhook_atomically(
     payload_sha256: &str,
     account: Option<&TenantBillingAccount>,
     invoice: Option<&SettledInvoice>,
+    metadata: Option<&SubscriptionScd2Metadata>,
 ) -> Result<bool, PersistWebhookError> {
     let mut tx = pool.begin().await.map_err(PersistWebhookError::Database)?;
     sqlx::query(SQL_SET_LOCAL_TENANT)
@@ -592,6 +649,7 @@ pub async fn pg_record_webhook_atomically(
         return Ok(false);
     }
 
+    let mut resolved_account_meta: Option<SubscriptionScd2Metadata> = None;
     if let Some(acc) = account {
         let res = sqlx::query(SQL_UPSERT_BILLING_ACCOUNT_STRICT)
             .bind(&acc.tenant_id)
@@ -618,6 +676,14 @@ pub async fn pg_record_webhook_atomically(
             }
             Err(err) => return Err(PersistWebhookError::Database(err)),
         }
+
+        let scd2_meta = metadata.cloned().unwrap_or_else(|| {
+            SubscriptionScd2Metadata::from_webhook_context(event_type, &acc.status, None)
+        });
+        pg_tx_upsert_subscription_scd2(&mut tx, acc, stripe_event_id, event_type, &scd2_meta)
+            .await
+            .map_err(PersistWebhookError::Database)?;
+        resolved_account_meta = Some(scd2_meta);
     }
 
     if let Some(inv) = invoice {
@@ -636,10 +702,80 @@ pub async fn pg_record_webhook_atomically(
             .execute(&mut *tx)
             .await
             .map_err(PersistWebhookError::Database)?;
+
+        let fact_meta = resolved_account_meta
+            .or_else(|| metadata.cloned())
+            .unwrap_or_else(|| {
+                SubscriptionScd2Metadata::from_webhook_context(event_type, &inv.status, None)
+            });
+        pg_tx_record_fact_revenue_event(
+            &mut tx,
+            stripe_event_id,
+            event_type,
+            account,
+            Some(inv),
+            &fact_meta,
+        )
+        .await
+        .map_err(PersistWebhookError::Database)?;
     }
 
     tx.commit().await.map_err(PersistWebhookError::Database)?;
     Ok(true)
+}
+
+/// Persist a verified Stripe webhook audit record (`stripe_webhook_events`) and optionally
+/// upsert `tenant_billing_accounts` (along with explicit SCD Type 2 versioning in
+/// `dim_tenant_subscription_scd2`) in a single transaction scoped by `SET LOCAL app.tenant_id`.
+///
+/// Returns `Ok(true)` if the webhook event was newly inserted, or `Ok(false)` if it was a
+/// duplicate replay (`ON CONFLICT DO NOTHING`).
+pub async fn pg_record_webhook_and_account(
+    pool: &PgPool,
+    stripe_event_id: &str,
+    tenant_id: &str,
+    event_type: &str,
+    payload_sha256: &str,
+    account: Option<&TenantBillingAccount>,
+) -> anyhow::Result<bool> {
+    pg_record_webhook_and_account_with_metadata(
+        pool,
+        stripe_event_id,
+        tenant_id,
+        event_type,
+        payload_sha256,
+        account,
+        None,
+    )
+    .await
+}
+
+/// Atomically persist a verified Stripe webhook audit record (`stripe_webhook_events`)
+/// along with any updated `tenant_billing_accounts`, explicit SCD Type 2 versioning in
+/// `dim_tenant_subscription_scd2`, `stripe_invoices`, and `fact_billing_revenue_events`
+/// inside a single PostgreSQL transaction scoped by `SET LOCAL app.tenant_id`.
+///
+/// Returns `Ok(true)` if newly inserted, or `Ok(false)` on duplicate replay.
+pub async fn pg_record_webhook_atomically(
+    pool: &PgPool,
+    stripe_event_id: &str,
+    tenant_id: &str,
+    event_type: &str,
+    payload_sha256: &str,
+    account: Option<&TenantBillingAccount>,
+    invoice: Option<&SettledInvoice>,
+) -> Result<bool, PersistWebhookError> {
+    pg_record_webhook_atomically_with_metadata(
+        pool,
+        stripe_event_id,
+        tenant_id,
+        event_type,
+        payload_sha256,
+        account,
+        invoice,
+        None,
+    )
+    .await
 }
 
 /// Persist one verification meter event into `billing_meter_events` under `SET LOCAL app.tenant_id`.

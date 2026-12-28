@@ -1935,6 +1935,46 @@ def main() -> int:
                     f"20261201000003_api_keys_rls.sql missing required security invariant: {token}"
                 )
 
+    sql_analytics_path = (
+        CLOUD_DIR / "migrations" / "20261228000012_revenue_analytics_scd2_and_mvs.sql"
+    )
+    if not sql_analytics_path.is_file():
+        errors.append("missing migration: 20261228000012_revenue_analytics_scd2_and_mvs.sql")
+    else:
+        sql_analytics = sql_analytics_path.read_text(encoding="utf-8")
+        for token in [
+            "dim_tenant_subscription_scd2",
+            "fact_billing_revenue_events",
+            "mv_tenant_mrr_monthly",
+            "mv_tenant_retention_cohort_monthly",
+            "valid_from",
+            "valid_to",
+            "is_current",
+            "churn_kind",
+            "definition_version",
+            "CREATE MATERIALIZED VIEW",
+            "arkhe_assert_tenant()",
+            "arkhe_reject_mutation()",
+            "ENABLE ROW LEVEL SECURITY",
+            "FORCE ROW LEVEL SECURITY",
+            "REVOKE ALL ON",
+        ]:
+            if token not in sql_analytics:
+                errors.append(
+                    "20261228000012_revenue_analytics_scd2_and_mvs.sql missing required "
+                    f"analytics/security invariant: {token}"
+                )
+        if "ON TENANT_BILLING_ACCOUNTS" in sql_analytics.upper():
+            errors.append(
+                "20261228000012_revenue_analytics_scd2_and_mvs.sql must keep SCD2 explicit "
+                "in the application layer (no SQL trigger on tenant_billing_accounts)"
+            )
+        if "GRANT BYPASSRLS" in sql_analytics.upper() or "ALTER ROLE" in sql_analytics.upper():
+            errors.append(
+                "20261228000012_revenue_analytics_scd2_and_mvs.sql must not grant BYPASSRLS "
+                "or alter roles"
+            )
+
     migrations_dir = CLOUD_DIR / "migrations"
     errors.extend(check_migration_prefixes(migrations_dir))
     actual_checksums: dict[str, str] = {}
