@@ -76,6 +76,9 @@ ALLOWED_CONTROL_STATUSES: frozenset[str] = frozenset({"IMPLEMENTED", "PARTIAL", 
 
 ERR_MATRIX_MISSING = "NIST_MATRIX_MISSING"
 ERR_MATRIX_INVALID_JSON = "NIST_MATRIX_INVALID_JSON"
+ERR_MATRIX_JSON_DUPLICATE_KEY = "NIST_MATRIX_JSON_DUPLICATE_KEY"
+ERR_MATRIX_JSON_NFC_KEY_COLLISION = "NIST_MATRIX_JSON_NFC_KEY_COLLISION"
+ERR_MATRIX_JSON_NON_FINITE_CONSTANT = "NIST_MATRIX_JSON_NON_FINITE_CONSTANT"
 ERR_MATRIX_SCHEMA_VIOLATION = "NIST_MATRIX_SCHEMA_VIOLATION"
 ERR_RMF_FUNCTION_MISSING = "NIST_RMF_FUNCTION_MISSING"
 ERR_RMF_CATEGORY_MISSING = "NIST_RMF_CATEGORY_MISSING"
@@ -842,7 +845,15 @@ def validate_matrix_payload(payload: Any, repo_root: Path) -> list[MatrixViolati
 
 
 def validate_matrix_file(matrix_path: Path, repo_root: Path) -> list[MatrixViolation]:
-    """Carrega e valida um arquivo JSON de matriz NIST AI RMF 1.0 + AI 600-1."""
+    """Carrega e valida um arquivo JSON de matriz NIST AI RMF 1.0 + AI 600-1.
+
+    Aplica o contrato JSON estrito AACA/F0.1 em modo fail-closed, emitindo os códigos
+    de violação estáveis:
+    - `NIST_MATRIX_JSON_DUPLICATE_KEY`: chave duplicada no objeto JSON.
+    - `NIST_MATRIX_JSON_NFC_KEY_COLLISION`: colisão de chaves após normalização NFC.
+    - `NIST_MATRIX_JSON_NON_FINITE_CONSTANT`: constante/overflow não-finito (`NaN`, `Infinity`, `1e309`).
+    - `NIST_MATRIX_INVALID_JSON`: JSON malformado, erro de leitura/UTF-8 ou surrogate isolado.
+    """
     if not matrix_path.is_file():
         return [
             MatrixViolation(

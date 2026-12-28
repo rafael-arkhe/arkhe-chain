@@ -832,6 +832,89 @@ class NistAiRmfMatrixTests(unittest.TestCase):
             msg=violations_traversal,
         )
 
+    def test_validate_matrix_file_rejects_f01_strict_json_violations(self) -> None:
+        """Teste consumidor fail-first (F0.1): validate_matrix_file rejeita duplicata, NFC/NFD, não-finitos e surrogates."""
+        matrix_raw = (ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8")
+        anchor = f'"schema_version": "{nist_rmf.SCHEMA_VERSION}"'
+        self.assertIn(anchor, matrix_raw)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            # 1. Chave "status" duplicada -> NIST_MATRIX_JSON_DUPLICATE_KEY e exit code != 0
+            dup_raw = matrix_raw.replace(
+                anchor,
+                f'{anchor}, "status": "PLANNED", "status": "IMPLEMENTED"',
+                1,
+            )
+            self.assertNotEqual(dup_raw, matrix_raw)
+            dup_file = td_path / "dup_status.json"
+            dup_file.write_text(dup_raw, encoding="utf-8")
+            v_dup = nist_rmf.validate_matrix_file(dup_file, ROOT)
+            self.assertEqual(
+                [v.code for v in v_dup],
+                [nist_rmf.ERR_MATRIX_JSON_DUPLICATE_KEY],
+                msg=f"Esperava rejeição fail-closed para chave 'status' duplicada: {v_dup}",
+            )
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc_dup = nist_rmf.main(["--root", str(ROOT), "--matrix", str(dup_file)])
+            self.assertNotEqual(rc_dup, 0)
+
+            # 2. Colisão Unicode NFC/NFD ("ref_e\u0301" vs "ref_\u00e9") -> NIST_MATRIX_JSON_NFC_KEY_COLLISION
+            nfc_raw = matrix_raw.replace(
+                anchor,
+                f'{anchor}, "ref_e\\u0301": 1, "ref_\\u00e9": 2',
+                1,
+            )
+            nfc_file = td_path / "nfc_collision.json"
+            nfc_file.write_text(nfc_raw, encoding="utf-8")
+            v_nfc = nist_rmf.validate_matrix_file(nfc_file, ROOT)
+            self.assertEqual(
+                [v.code for v in v_nfc],
+                [nist_rmf.ERR_MATRIX_JSON_NFC_KEY_COLLISION],
+                msg=f"Esperava rejeição fail-closed para colisão NFC/NFD: {v_nfc}",
+            )
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc_nfc = nist_rmf.main(["--root", str(ROOT), "--matrix", str(nfc_file)])
+            self.assertNotEqual(rc_nfc, 0)
+
+            # 3. Constantes não-finitas e overflow IEEE-754 -> NIST_MATRIX_JSON_NON_FINITE_CONSTANT
+            for token in ("NaN", "Infinity", "-Infinity", "1e309"):
+                nf_raw = matrix_raw.replace(
+                    anchor,
+                    f'{anchor}, "_non_finite_probe": {token}',
+                    1,
+                )
+                nf_file = td_path / f"non_finite_{token.replace('-', 'neg_')}.json"
+                nf_file.write_text(nf_raw, encoding="utf-8")
+                v_nf = nist_rmf.validate_matrix_file(nf_file, ROOT)
+                self.assertEqual(
+                    [v.code for v in v_nf],
+                    [nist_rmf.ERR_MATRIX_JSON_NON_FINITE_CONSTANT],
+                    msg=f"Esperava rejeição fail-closed para {token}: {v_nf}",
+                )
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc_nf = nist_rmf.main(["--root", str(ROOT), "--matrix", str(nf_file)])
+                self.assertNotEqual(rc_nf, 0)
+
+            # 4. Surrogate isolado ("\ud800") -> NIST_MATRIX_INVALID_JSON e exit code != 0
+            surrogate_raw = matrix_raw.replace(
+                anchor,
+                f'{anchor}, "_surrogate_probe": "\\ud800"',
+                1,
+            )
+            surrogate_file = td_path / "isolated_surrogate.json"
+            surrogate_file.write_text(surrogate_raw, encoding="utf-8")
+            v_surrogate = nist_rmf.validate_matrix_file(surrogate_file, ROOT)
+            self.assertEqual(
+                [v.code for v in v_surrogate],
+                [nist_rmf.ERR_MATRIX_INVALID_JSON],
+                msg=f"Esperava rejeição fail-closed para surrogate isolado: {v_surrogate}",
+            )
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc_surrogate = nist_rmf.main(["--root", str(ROOT), "--matrix", str(surrogate_file)])
+            self.assertNotEqual(rc_surrogate, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
