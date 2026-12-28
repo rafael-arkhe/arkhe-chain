@@ -3,6 +3,7 @@ export default {
   serverExternalPackages: ['node:sqlite'],
   transpilePackages: ['@arkhe/ui'],
   poweredByHeader: false,
+  productionBrowserSourceMaps: false,
   experimental: { cpus: 2, externalDir: true },
   async headers() {
     return [
