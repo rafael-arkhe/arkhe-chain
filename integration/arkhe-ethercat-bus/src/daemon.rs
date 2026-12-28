@@ -203,7 +203,14 @@ pub(crate) struct FixedIpcCommandPool {
 // SAFETY: O acesso exclusivo aos campos `UnsafeCell` de cada `CommandSlot` é estritamente
 // sincronizado pela máquina de estados atômica `state` (`Acquire`/`Release`):
 // - Produtor IPC detém acesso exclusivo durante `SLOT_WRITING` e após `SLOT_DONE`.
-// - Consumidor único RT detém acesso exclusivo durante `SLOT_PROCESSING`.
+// - Consumidor único RT detém acesso exclusivo durante `SLOT_PROCESSING`, somente após
+//   vencer `compare_exchange(SLOT_PENDING, SLOT_PROCESSING)`.
+// - Transição reversível: se o orçamento `max_step_actions` estiver saturado após reivindicar
+//   `SLOT_PROCESSING`, o RT devolve o slot via `compare_exchange(SLOT_PROCESSING, SLOT_PENDING)`
+//   (ou libera para `SLOT_FREE` caso o produtor já tenha marcado `SLOT_ABANDONED`).
+// - Cancelamento/abandono por timeout no produtor usa CAS estrito (`SLOT_PENDING -> SLOT_WRITING
+//   -> SLOT_FREE`, `SLOT_PROCESSING -> SLOT_ABANDONED`, ou coleta de `SLOT_DONE -> SLOT_FREE`),
+//   nunca `swap` incondicional, preservando a consistência da devolução reversível.
 unsafe impl Send for FixedIpcCommandPool {}
 unsafe impl Sync for FixedIpcCommandPool {}
 
@@ -284,48 +291,73 @@ impl FixedIpcCommandPool {
             if self.closed.load(Ordering::Acquire) {
                 if slot
                     .state
-                    .compare_exchange(SLOT_PENDING, SLOT_FREE, Ordering::AcqRel, Ordering::Acquire)
+                    .compare_exchange(
+                        SLOT_PENDING,
+                        SLOT_WRITING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
                     .is_ok()
                 {
-                    unsafe {
-                        *slot.auth_staging.get() = None;
-                    }
-                }
-                return Err("daemon_unavailable");
-            }
-            if Instant::now() >= deadline {
-                // Tenta cancelar antes do RT processar; se já estiver em processamento, marca abandonado.
-                if slot
-                    .state
-                    .compare_exchange(SLOT_PENDING, SLOT_FREE, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    unsafe {
-                        *slot.auth_staging.get() = None;
-                    }
-                    return Err("rt_timeout");
-                }
-                if slot
-                    .state
-                    .compare_exchange(SLOT_DONE, SLOT_FREE, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    let reply = unsafe { *slot.reply.get() };
-                    unsafe {
-                        *slot.auth_staging.get() = None;
-                    }
-                    return Ok(reply);
-                }
-                let prev = slot.state.swap(SLOT_ABANDONED, Ordering::AcqRel);
-                if prev == SLOT_DONE {
-                    let reply = unsafe { *slot.reply.get() };
+                    // SAFETY: Produtor recuperou propriedade exclusiva em `SLOT_WRITING`.
                     unsafe {
                         *slot.auth_staging.get() = None;
                     }
                     slot.state.store(SLOT_FREE, Ordering::Release);
-                    return Ok(reply);
                 }
-                return Err("rt_timeout");
+                return Err("daemon_unavailable");
+            }
+            if Instant::now() >= deadline {
+                // Tenta cancelar antes do RT processar; se já estiver em processamento, marca
+                // abandonado via CAS estrito (`SLOT_PROCESSING -> SLOT_ABANDONED`) para respeitar
+                // a transição reversível `SLOT_PROCESSING -> SLOT_PENDING`.
+                loop {
+                    match slot.state.load(Ordering::Acquire) {
+                        SLOT_PENDING => {
+                            if slot
+                                .state
+                                .compare_exchange(
+                                    SLOT_PENDING,
+                                    SLOT_WRITING,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok()
+                            {
+                                // SAFETY: Produtor recuperou propriedade exclusiva em `SLOT_WRITING`.
+                                unsafe {
+                                    *slot.auth_staging.get() = None;
+                                }
+                                slot.state.store(SLOT_FREE, Ordering::Release);
+                                return Err("rt_timeout");
+                            }
+                        }
+                        SLOT_PROCESSING => {
+                            if slot
+                                .state
+                                .compare_exchange(
+                                    SLOT_PROCESSING,
+                                    SLOT_ABANDONED,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok()
+                            {
+                                return Err("rt_timeout");
+                            }
+                        }
+                        SLOT_DONE => {
+                            // SAFETY: RT publicou `reply` com `Ordering::Release` antes de gravar `SLOT_DONE`.
+                            let reply = unsafe { *slot.reply.get() };
+                            unsafe {
+                                *slot.auth_staging.get() = None;
+                            }
+                            slot.state.store(SLOT_FREE, Ordering::Release);
+                            return Ok(reply);
+                        }
+                        _ => std::hint::spin_loop(),
+                    }
+                }
             }
             if spins < 64 {
                 std::hint::spin_loop();
