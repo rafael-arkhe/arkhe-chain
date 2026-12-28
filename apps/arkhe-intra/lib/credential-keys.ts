@@ -24,8 +24,9 @@ export async function importRegistrationKey(value: string): Promise<LocalSigning
 export async function signPossession(key: CryptoKey, statement: string) {
   return base64(await crypto.subtle.sign('Ed25519', key, new TextEncoder().encode(statement)));
 }
-export function downloadPrivateKey(value: string) {
+export function downloadPrivateKey(value: string): boolean {
   const url = URL.createObjectURL(new Blob([value], { type: 'application/x-pem-file' }));
   const link = document.createElement('a'); link.href = url; link.download = 'arkhe-signing-key.private.pem'; link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return true;
 }
