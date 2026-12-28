@@ -96,6 +96,7 @@ check-contracts:
 	python3 contracts/agievm/scripts/export_abis.py --check-breaking $(BASE_REF)
 	python3 contracts/agi-n1/scripts/export_abis.py --check-breaking $(BASE_REF)
 	python3 scripts/verify_federation_contract.py --check-breaking $(BASE_REF)
+	python3 scripts/verify_federated_sovereignty_contract.py --self-check
 	python3 scripts/check_openapi_breaking.py --check-breaking $(BASE_REF)
 	python3 -m unittest scripts/tests/test_failure_modes_table_parity.py -v
 	npm run test:load:budgets

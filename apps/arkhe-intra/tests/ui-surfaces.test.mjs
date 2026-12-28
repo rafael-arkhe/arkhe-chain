@@ -6974,6 +6974,85 @@ test('USF P7 (/usf): 6 sub-abas migradas para @radix-ui/react-tabs e :focus-visi
   );
 });
 
+test('Contrato SEO: todas as rotas em sitemap.ts têm metadata própria (canonical autorreferente, title <= 60) e index.html publica JSON-LD WebApplication', () => {
+  const sitemapSrc = readFileSync(join(root, 'app/sitemap.ts'), 'utf8');
+  const sitemapRoutes = [...sitemapSrc.matchAll(/\$\{BASE_URL\}(\/[^`'"\s}]*)/g)].map(m => m[1]);
+  assert.ok(sitemapRoutes.length >= 2, 'app/sitemap.ts deve declarar rotas indexáveis');
+
+  function extractRouteMetadataSource(routePath) {
+    const dir = routePath === '/' ? join(root, 'app') : join(root, 'app', routePath.slice(1));
+    const candidates = [join(dir, 'page.tsx'), join(dir, 'layout.tsx')].filter(p => existsSync(p));
+    for (const candidate of candidates) {
+      const src = readFileSync(candidate, 'utf8');
+      if (/export\s+const\s+metadata\b/.test(src)) {
+        return { file: candidate, src };
+      }
+    }
+    return null;
+  }
+
+  for (const routePath of sitemapRoutes) {
+    const meta = extractRouteMetadataSource(routePath);
+    assert.ok(meta, `Rota ${routePath} de sitemap.ts deve exportar metadata própria em page.tsx ou layout.tsx`);
+
+    const canonicalMatch = meta.src.match(/alternates\s*:\s*\{\s*canonical\s*:\s*['"]([^'"]+)['"]/);
+    assert.ok(canonicalMatch, `Rota ${routePath} (${meta.file}) deve declarar alternates.canonical`);
+    const canonical = canonicalMatch[1];
+    assert.equal(
+      canonical,
+      routePath,
+      `Rota ${routePath} (${meta.file}) deve declarar alternates.canonical autorreferente igual a '${routePath}', obtido '${canonical}'`,
+    );
+    if (routePath !== '/') {
+      assert.notEqual(
+        canonical,
+        '/',
+        `Sub-rota ${routePath} (${meta.file}) não pode reutilizar canonical '/'`,
+      );
+    }
+
+    const stringTitleMatch = meta.src.match(/\btitle\s*:\s*['"]([^'"]+)['"]/);
+    const objectTitleMatch = meta.src.match(/\btitle\s*:\s*\{[^}]*\bdefault\s*:\s*['"]([^'"]+)['"]/s);
+    const resolvedTitle = stringTitleMatch?.[1] ?? objectTitleMatch?.[1] ?? '';
+    assert.ok(resolvedTitle.length > 0, `Rota ${routePath} (${meta.file}) deve declarar title não vazio`);
+    assert.ok(
+      resolvedTitle.length <= 60,
+      `Rota ${routePath} (${meta.file}) deve manter title <= 60 chars (atual: ${resolvedTitle.length}: "${resolvedTitle}")`,
+    );
+
+    assert.match(
+      meta.src,
+      /\bdescription\s*:\s*['"][^'"]+['"]/,
+      `Rota ${routePath} (${meta.file}) deve declarar description específica`,
+    );
+  }
+
+  for (const relHtml of ['apps/melodic-lab/src/index.html', 'apps/preflight/src/index.html']) {
+    const html = readFileSync(join(repoRoot, relHtml), 'utf8');
+    const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
+    assert.ok(titleMatch, `${relHtml} deve declarar tag <title>`);
+    const titleText = titleMatch[1].trim();
+    assert.ok(
+      titleText.length > 0 && titleText.length < 60,
+      `${relHtml} deve manter <title> com < 60 caracteres (atual: ${titleText.length}: "${titleText}")`,
+    );
+
+    const jsonLdMatch = html.match(
+      /<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/i,
+    );
+    assert.ok(jsonLdMatch, `${relHtml} deve publicar bloco estático <script type="application/ld+json">`);
+    const jsonLd = JSON.parse(jsonLdMatch[1].trim());
+    assert.equal(jsonLd['@context'], 'https://schema.org', `${relHtml}: JSON-LD @context deve ser https://schema.org`);
+    assert.equal(jsonLd['@type'], 'WebApplication', `${relHtml}: JSON-LD @type deve ser WebApplication`);
+    assert.ok(typeof jsonLd.name === 'string' && jsonLd.name.length > 0, `${relHtml}: JSON-LD deve declarar name`);
+    assert.ok(typeof jsonLd.url === 'string' && jsonLd.url.startsWith('https://'), `${relHtml}: JSON-LD deve declarar url`);
+    assert.ok(
+      typeof jsonLd.description === 'string' && jsonLd.description.length > 0,
+      `${relHtml}: JSON-LD deve declarar description`,
+    );
+  }
+});
+
 test('USF P7 conectividade: tabela verdade O(1) de resolveUsfConnectivityTauState degrada VERIFIED -> HOLD offline sem promover estados falhos', () => {
   assert.equal(USF_OFFLINE_HOLD_REASON_CODE, 'CONEXAO_OFFLINE_DADOS_EM_CACHE');
 
