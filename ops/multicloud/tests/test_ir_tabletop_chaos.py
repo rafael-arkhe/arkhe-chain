@@ -2241,6 +2241,10 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
         """Gera host_isolation + CCNP host-quarantine-<node> e valida falha fechada no verificador."""
         test_host_isolation_generates_ccnp_preserving_control_plane_and_verifies_fail_closed()
 
+    def test_pb_ir_08_serious_incident_notification_packet_sla_and_sanitization(self) -> None:
+        """PB-IR-08: gera e valida fail-closed o pacote serious_incident_notification.json (SLA <= 24h, PII/segredos e SHA-256)."""
+        test_pb_ir_08_serious_incident_notification_packet_sla_and_sanitization()
+
 
 def test_multi_alert_emits_quarantine_actions_for_all_firing_targets() -> None:
     """Falha se alertas firing secundários deixarem de gerar ações de contenção em quarantine-plan.json."""
@@ -5610,6 +5614,242 @@ def test_verify_bundle_fails_closed_when_host_isolation_missing_or_tampered() ->
         res = ir.verify_forensic_bundle(bundle_dir)
         assert not res.ok
         assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore()
+
+
+def test_pb_ir_08_serious_incident_notification_packet_sla_and_sanitization() -> None:
+    """Teste consumidor fail-closed para PB-IR-08 (serious_incident_notification.json, SLA <= 24h, PII/segredos e SHA-256)."""
+    # 0. Contrato fechado F0.1 e disciplina epistêmica (τ)
+    assert ir.NOTIFICATION_SLA_HOURS_MAX == 24
+    assert ir.SERIOUS_INCIDENT_LEGAL_CERTIFICATION_CLAIMED is False
+    assert ir.SERIOUS_INCIDENT_EPISTEMIC_STATUS == "TECHNICAL_EVIDENCE_ONLY"
+    required_contract_fields = {
+        "incident_id",
+        "detected_at_utc",
+        "notification_sla_hours",
+        "notification_deadline_utc",
+        "triggered_criteria",
+        "affected_digests",
+        "containment_actions",
+        "authority_targets",
+        "downstream_notice_targets",
+        "epistemic_status",
+        "legal_certification_claimed",
+    }
+    assert required_contract_fields.issubset(set(ir.SERIOUS_INCIDENT_NOTIFICATION_SCHEMA_FIELDS))
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    rule = soc_rules["ArkheSocAiEgressDlpExfiltrationDetected"]
+    webhook = _build_tenant_alertmanager_webhook(
+        rule,
+        tenant_id="tenant-pb-ir-08",
+        starts_at="2026-12-28T10:00:15Z",
+        siem="arkhe-dlp-gateway",
+        mitre_atlas="AML.T0024",
+        reason="egress_dlp_secret_and_pii_blocked",
+    )
+    # Injetar PII e segredo literal na descrição do alerta para validar sanitização no pacote PB-IR-08
+    synthetic_email = "titular.teste@exemplo.org.br"
+    synthetic_cpf = "123.456.789-00"
+    synthetic_secret = "ghp_PbIr08SyntheticTokenValue1234567890"
+    webhook["alerts"][0]["annotations"]["description"] = (
+        f"Exfiltração bloqueada contendo {synthetic_email}, CPF {synthetic_cpf} "
+        f"e token {synthetic_secret}."
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb-ir-08-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, verification = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-28T10:00:00Z",
+            contained_at="2026-12-28T10:00:45Z",
+            emit_serious_incident_notification=True,
+        )
+        assert verification.ok, f"Bundle PB-IR-08 válido falhou: {verification.findings}"
+
+        packet_path = bundle_dir / ir.SERIOUS_INCIDENT_NOTIFICATION_FILENAME
+        assert packet_path.is_file(), (
+            "execute_incident_response deve gerar serious_incident_notification.json para incidentes graves (PB-IR-08)."
+        )
+
+        orig_packet_raw = packet_path.read_text(encoding="utf-8")
+        orig_sums_raw = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+        packet = json.loads(orig_packet_raw)
+        sums_doc = json.loads(orig_sums_raw)
+
+        # Garantir integração no manifesto SHA256SUMS.json
+        assert ir.SERIOUS_INCIDENT_NOTIFICATION_FILENAME in sums_doc["bundle_files"]
+        assert sums_doc["bundle_files"][ir.SERIOUS_INCIDENT_NOTIFICATION_FILENAME][
+            "sha256"
+        ] == ir.compute_file_sha256(packet_path)
+
+        # Garantir campos obrigatórios, SLA <= 24h e disciplina epistêmica (τ)
+        for key in required_contract_fields:
+            assert key in packet, f"Campo obrigatório PB-IR-08 ausente: {key}"
+        assert packet["playbook_id"] == "PB-IR-08"
+        assert packet["legal_certification_claimed"] is False
+        assert packet["epistemic_status"] == "TECHNICAL_EVIDENCE_ONLY"
+        assert isinstance(packet["notification_sla_hours"], int)
+        assert not isinstance(packet["notification_sla_hours"], bool)
+        assert 1 <= packet["notification_sla_hours"] <= ir.NOTIFICATION_SLA_HOURS_MAX
+        assert packet["detected_at_utc"] == "2026-12-28T10:00:00Z"
+        assert packet["notification_deadline_utc"] == "2026-12-29T10:00:00Z"
+        assert packet["triggered_criteria"]
+        assert packet["affected_digests"]
+        assert packet["containment_actions"]
+        assert packet["authority_targets"]
+        assert packet["downstream_notice_targets"]
+
+        # Nenhum PII nem segredo literal pode persistir em serious_incident_notification.json
+        assert synthetic_email not in orig_packet_raw
+        assert synthetic_cpf not in orig_packet_raw
+        assert synthetic_secret not in orig_packet_raw
+
+        # Validação direta da função verify_serious_incident_notification_packet
+        direct_findings = ir.verify_serious_incident_notification_packet(
+            packet,
+            bundle_files=sums_doc["bundle_files"],
+            expected_incident_id=packet["incident_id"],
+            expected_detected_at_utc=packet["detected_at_utc"],
+        )
+        assert direct_findings == [], f"Pacote PB-IR-08 válido retornou achados: {direct_findings}"
+
+        def _rewrite_packet_and_rehash(mutated: dict[str, Any]) -> None:
+            packet_path.write_text(
+                json.dumps(mutated, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(
+                bundle_dir,
+                generated_at=sums_doc["generated_at"],
+            )
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        def _restore() -> None:
+            packet_path.write_text(orig_packet_raw, encoding="utf-8")
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums_raw, encoding="utf-8")
+
+        # 1. Omissão de cada campo obrigatório deve falhar fail-closed
+        for omitted_field in (
+            "incident_id",
+            "detected_at_utc",
+            "notification_deadline_utc",
+            "triggered_criteria",
+            "affected_digests",
+            "containment_actions",
+            "authority_targets",
+            "downstream_notice_targets",
+        ):
+            mutated = json.loads(orig_packet_raw)
+            mutated.pop(omitted_field, None)
+            _rewrite_packet_and_rehash(mutated)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, f"Verificador aceitou omissão de '{omitted_field}' em PB-IR-08."
+            assert ir.SERIOUS_INCIDENT_FIELD_MISSING_CODE in {f.code for f in res.findings}, (
+                f"Esperava {ir.SERIOUS_INCIDENT_FIELD_MISSING_CODE} para omissão de '{omitted_field}': {res.findings}"
+            )
+            _restore()
+
+        # 2. SLA excedendo 24h (notification_sla_hours=25 ou deadline além de 24h) -> SERIOUS_INCIDENT_SLA_EXCEEDED
+        mutated = json.loads(orig_packet_raw)
+        mutated["notification_sla_hours"] = 25
+        mutated["notification_deadline_utc"] = "2026-12-29T11:00:00Z"
+        _rewrite_packet_and_rehash(mutated)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.SERIOUS_INCIDENT_SLA_EXCEEDED_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 3. Deadline excedendo janela declarada (mesmo com notification_sla_hours=24) -> SERIOUS_INCIDENT_SLA_EXCEEDED
+        mutated = json.loads(orig_packet_raw)
+        mutated["notification_deadline_utc"] = "2026-12-29T10:00:01Z"
+        _rewrite_packet_and_rehash(mutated)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.SERIOUS_INCIDENT_SLA_EXCEEDED_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 4. Violação epistêmica (legal_certification_claimed=True) -> SERIOUS_INCIDENT_EPISTEMIC_VIOLATION
+        mutated = json.loads(orig_packet_raw)
+        mutated["legal_certification_claimed"] = True
+        _rewrite_packet_and_rehash(mutated)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.SERIOUS_INCIDENT_EPISTEMIC_VIOLATION_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 5. Vazamento de PII (e-mail/CPF) -> SERIOUS_INCIDENT_PII_LEAK_DETECTED
+        mutated = json.loads(orig_packet_raw)
+        mutated["triggered_criteria"] = [
+            f"Incidente envolvendo {synthetic_email} e CPF {synthetic_cpf}"
+        ]
+        _rewrite_packet_and_rehash(mutated)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.SERIOUS_INCIDENT_PII_LEAK_DETECTED_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 6. Vazamento de segredo literal -> SECRET_LEAK_DETECTED
+        mutated = json.loads(orig_packet_raw)
+        mutated["containment_actions"] = [f"revoked token {synthetic_secret}"]
+        _rewrite_packet_and_rehash(mutated)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert "SECRET_LEAK_DETECTED" in {f.code for f in res.findings}
+        _restore()
+
+        # 7. Divergência de affected_digests em relação ao manifesto SHA256SUMS.json -> SERIOUS_INCIDENT_DIGEST_MISMATCH
+        mutated = json.loads(orig_packet_raw)
+        mutated["affected_digests"][0]["sha256"] = "a" * 64
+        _rewrite_packet_and_rehash(mutated)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.SERIOUS_INCIDENT_DIGEST_MISMATCH_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 8. Adulteração direta de serious_incident_notification.json sem atualizar SHA256SUMS.json -> SHA256_MISMATCH
+        mutated = json.loads(orig_packet_raw)
+        mutated["triggered_criteria"].append("criterio-adulterado-sem-rehash")
+        packet_path.write_text(
+            json.dumps(mutated, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert "SHA256_MISMATCH" in {f.code for f in res.findings}
+        _restore()
+
+        # 9. Chave desconhecida (F0.1 fechado) -> FORENSIC_UNKNOWN_FIELD
+        mutated = json.loads(orig_packet_raw)
+        mutated["unexpected_extra_field"] = "forbidden"
+        _rewrite_packet_and_rehash(mutated)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 10. Remoção de serious_incident_notification.json em incidente SEV-1 -> SERIOUS_INCIDENT_NOTIFICATION_MISSING
+        packet_path.unlink()
+        recomputed_without_notif = ir.build_sha256sums_manifest(
+            bundle_dir,
+            generated_at=sums_doc["generated_at"],
+        )
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed_without_notif, indent=2, ensure_ascii=False, allow_nan=False)
+            + "\n",
+            encoding="utf-8",
+        )
+        res = ir.verify_forensic_bundle(
+            bundle_dir,
+            require_serious_incident_notification=True,
+        )
+        assert not res.ok
+        assert ir.SERIOUS_INCIDENT_NOTIFICATION_MISSING_CODE in {f.code for f in res.findings}
         _restore()
 
 

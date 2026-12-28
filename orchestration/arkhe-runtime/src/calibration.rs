@@ -361,6 +361,15 @@ impl CoalescedCohortScheduler {
         CohortLockEntry::acquire(&self.inner.cohort_locks, cohort_digest)
     }
 
+    #[cfg(test)]
+    fn active_cohort_lock_count(&self) -> usize {
+        self.inner
+            .cohort_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
     fn record_execution(&self) {
         self.inner
             .reconcile_executions
@@ -1874,7 +1883,7 @@ mod tests {
         let worker_locks = Arc::clone(&cohort_locks);
         let worker_reconciled = Arc::clone(&reconciled);
 
-        let scheduler = CoalescedCohortScheduler::new(
+        let scheduler = Arc::new(CoalescedCohortScheduler::new(
             Duration::from_millis(5),
             Duration::from_millis(20),
             8,
@@ -1890,7 +1899,7 @@ mod tests {
                     Ok(())
                 })
             }),
-        );
+        ));
 
         for i in 0..COHORT_COUNT {
             let cohort = cohort_digest_for_id(&format!("prune-cohort-{i}")).unwrap();
@@ -1903,7 +1912,7 @@ mod tests {
             .unwrap();
         assert_eq!(reconciled.load(Ordering::SeqCst), COHORT_COUNT);
         assert_eq!(
-            cohort_locks.lock().unwrap().len(),
+            scheduler.active_cohort_lock_count(),
             0,
             "todos os locks ociosos devem ser podados em O(1) após a reconciliação"
         );
@@ -1913,14 +1922,14 @@ mod tests {
         let shared_cohort = cohort_digest_for_id("prune-cohort-contended").unwrap();
         let first = scheduler.cohort_lock(shared_cohort);
         let second = scheduler.cohort_lock(shared_cohort);
-        assert_eq!(cohort_locks.lock().unwrap().len(), 1);
+        assert_eq!(scheduler.active_cohort_lock_count(), 1);
         {
             let _guard = first.lock().await;
-            assert_eq!(cohort_locks.lock().unwrap().len(), 1);
+            assert_eq!(scheduler.active_cohort_lock_count(), 1);
         }
         drop(first);
         assert_eq!(
-            cohort_locks.lock().unwrap().len(),
+            scheduler.active_cohort_lock_count(),
             1,
             "lock ainda possui um portador ativo e não pode ser podado prematuramente"
         );
@@ -1929,10 +1938,35 @@ mod tests {
         }
         drop(second);
         assert_eq!(
-            cohort_locks.lock().unwrap().len(),
+            scheduler.active_cohort_lock_count(),
             0,
             "lock deve ser removido imediatamente após o último portador soltar"
         );
+
+        // Garante exclusão mútua concorrente no mesmo coorte entre múltiplos chamadores
+        // diretos e poda imediata após a conclusão das tarefas.
+        let concurrent_cohort = cohort_digest_for_id("prune-cohort-concurrent").unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let sched = Arc::clone(&scheduler);
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            handles.push(tokio::spawn(async move {
+                let lock = sched.cohort_lock(concurrent_cohort);
+                let _guard = lock.lock().await;
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        assert_eq!(scheduler.active_cohort_lock_count(), 0);
 
         scheduler.shutdown().await.unwrap();
         assert_eq!(cohort_locks.lock().unwrap().len(), 0);

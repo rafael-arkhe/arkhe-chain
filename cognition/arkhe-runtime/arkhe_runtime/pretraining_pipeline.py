@@ -183,7 +183,7 @@ _ADAMW_WEIGHT_NAMES: frozenset[str] = frozenset(
 
 
 def _normalize_digest_hex(value: Any) -> str | None:
-    """Normaliza digest hexadecimal de 64 caracteres não-nulo (com prefixo `0x` opcional)."""
+    """Normaliza digest SHA-256 (regra F0.1): 64 hex ASCII minúsculos não-nulos, sem whitespace interno."""
     if not isinstance(value, str):
         return None
     cleaned = value.strip().lower()
@@ -191,9 +191,7 @@ def _normalize_digest_hex(value: Any) -> str | None:
         cleaned = cleaned[2:]
     if len(cleaned) != 64 or cleaned == "0" * 64:
         return None
-    try:
-        bytes.fromhex(cleaned)
-    except ValueError:
+    if not all(ch in "0123456789abcdef" for ch in cleaned):
         return None
     return cleaned
 

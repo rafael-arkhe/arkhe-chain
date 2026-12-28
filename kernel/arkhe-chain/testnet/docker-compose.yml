@@ -12,6 +12,9 @@ name: arkhe-testnet
 x-node: &node
   image: ${ARKHE_RUNTIME_IMAGE:-debian:bookworm-slim}
   security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
+  read_only: true
+  tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
   working_dir: /workspace
   volumes:
     - ../../../../:/workspace:rw

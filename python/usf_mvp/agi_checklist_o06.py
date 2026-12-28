@@ -1261,7 +1261,74 @@ _WORKSPACE_PROBES: dict[str, _EvidenceProbeSpec] = {
     ),
     "P-04": _EvidenceProbeSpec(
         "P-04",
-        (("rafael-arkhe/arkhe-chain", "cognition/arkhe-runtime/arkhe_runtime/social.py"),),
+        (
+            (
+                "rafael-arkhe/arkhe-chain",
+                "governance/arkhe-governance/src/plural_deliberation.rs",
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/arkhe-reputation/src/governance.rs",
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/arkhe-reputation/src/bridging.rs",
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/arkhe-reputation/tests/bridging_integration.rs",
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-allo/src/DataCoalitionRoyaltyTreasury.sol",
+            ),
+        ),
+        required_symbols=(
+            (
+                "rafael-arkhe/arkhe-chain",
+                "governance/arkhe-governance/src/plural_deliberation.rs",
+                (
+                    "PluralDeliberationAttestation",
+                    "SignedPluralDeliberationAttestation",
+                    "verify_signed_attestation",
+                ),
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/arkhe-reputation/src/governance.rs",
+                (
+                    "PluralDeliberationAttestation",
+                    "compute_bridging_metrics",
+                    "compute_dissent_log_hash",
+                ),
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/arkhe-reputation/src/bridging.rs",
+                (
+                    "BridgingEvaluator",
+                    "BridgingPolicy",
+                    "DeliberationOutcome",
+                    "evaluate_bridging",
+                ),
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/arkhe-reputation/tests/bridging_integration.rs",
+                (
+                    "polarizing_majority_fails_bridging_while_cross_group_statement_passes_and_preserves_dissent",
+                ),
+            ),
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-allo/src/DataCoalitionRoyaltyTreasury.sol",
+                (
+                    "contract DataCoalitionRoyaltyTreasury",
+                    "IPluralDeliberationVerifier",
+                    "anchorBridgingApproval",
+                ),
+            ),
+        ),
     ),
     "P-05": _EvidenceProbeSpec(
         "P-05",
