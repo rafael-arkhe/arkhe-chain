@@ -3815,6 +3815,7 @@ mod probe_tests {
                 cascade_revocation_sla_ms: crate::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
                 local_workload_identity: None,
                 trusted_workloads: Vec::new(),
+                durability_profile: None,
             })
             .expect("valid test federation config"),
         )

@@ -845,6 +845,7 @@ async fn spawn_mesh_with_options(
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: Some(local_workload.clone()),
         trusted_workloads: vec![local_workload],
+        durability_profile: None,
     };
     (cfg, gateway_key, cog_key, ver_keys, rt_key, cog_addr)
 }
@@ -1496,6 +1497,7 @@ async fn multiprocess_cross_repo_binaries_e2e() {
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: None,
         trusted_workloads: Vec::new(),
+        durability_profile: None,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -1850,6 +1852,7 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: None,
         trusted_workloads: Vec::new(),
+        durability_profile: None,
     };
     assert!(FederationCoordinator::try_new(bad_cfg.clone()).is_err());
     bad_cfg.quorum_k = 4;
@@ -1882,6 +1885,7 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: None,
         trusted_workloads: Vec::new(),
+        durability_profile: None,
     };
     let coordinator = Arc::new(FederationCoordinator::try_new(cfg).unwrap());
     let gate = test_gate();
@@ -2071,6 +2075,7 @@ async fn federated_work_blocks_fail_closed_on_emergent_effect_violation() {
         max_resource_e6: 1_500_000,
         max_blast_radius_bps: 6_000,
         max_clock_skew: 64,
+        ..EmergentPolicyBudget::default()
     }));
     let heavy_profile = EffectProfile {
         risk_cost_e6: 900_000,
@@ -2289,6 +2294,7 @@ async fn federated_work_hedges_slow_cognition_and_fans_out_quorum_over_warm_chan
         initial_latency_ms: 50.0,
         failure_threshold: 2,
         circuit_open_duration: Duration::from_millis(40),
+        ..HubHealthConfig::default()
     });
     assert_eq!(tracker.rank_hub_indices(&["h0", "h1", "h2"]), vec![0, 1, 2]);
     tracker.record_failure("h0", Duration::from_millis(200));
@@ -2565,6 +2571,7 @@ async fn federated_work_hedges_slow_cognition_and_fans_out_quorum_over_warm_chan
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: None,
         trusted_workloads: Vec::new(),
+        durability_profile: None,
     };
     let coordinator = FederationCoordinator::try_new(cfg)
         .unwrap()
@@ -2822,6 +2829,7 @@ async fn runtime_binary_wires_quarantine_fanout_and_durable_audit() {
         max_resource_e6: 1_000_000,
         max_blast_radius_bps: 5_000,
         max_clock_skew: 64,
+        ..EmergentPolicyBudget::default()
     };
     let shared_agg = Arc::new(FleetEmergentEffectAggregator::new(shared_budget.clone()));
     let coord_b = FederationCoordinator::try_new_production(cfg_b, Some(shared_agg.clone()))
@@ -3466,6 +3474,7 @@ async fn federated_work_reaches_quorum_concurrently_despite_stalled_hub() {
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: None,
         trusted_workloads: Vec::new(),
+        durability_profile: None,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -3714,6 +3723,7 @@ async fn federated_work_reuses_mtls_channels_across_requests() {
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: None,
         trusted_workloads: Vec::new(),
+        durability_profile: None,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -4951,6 +4961,191 @@ async fn test_l9_commit_publishes_seam_s7_authority_and_cascades_revocation() {
     rpc_server.abort();
     let _ = std::fs::remove_file(&audit_path_ok);
     let _ = std::fs::remove_file(&audit_path_fail);
+}
+
+#[tokio::test]
+async fn test_seam_s7_not_published_when_containment_or_emergent_gate_rejects() {
+    use arkhe_lease_distributor::{keccak256_bytes, EvmJsonRpcSeamS7AuthorityPublisher};
+    use arkhe_runtime::{
+        emergent_aggregator::{EmergentPolicyBudget, FleetEmergentEffectAggregator},
+        federation::{EffectProfile, SeamS7EnvelopeConfig},
+    };
+    use axum::{extract::State, routing::post, Json, Router};
+
+    #[derive(Clone)]
+    struct MockSeamS7RpcState {
+        captured_calldata: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    async fn handle_rpc(
+        State(state): State<MockSeamS7RpcState>,
+        Json(req): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
+        let req_id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+        let data_hex = req["params"][0]["data"]
+            .as_str()
+            .expect("missing calldata in eth_sendTransaction");
+        let raw = hex::decode(data_hex.strip_prefix("0x").unwrap_or(data_hex))
+            .expect("valid hex calldata");
+        let idx = {
+            let mut guard = state.captured_calldata.lock().unwrap();
+            guard.push(raw);
+            guard.len()
+        };
+        Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": format!("0x{:064x}", idx)
+        }))
+    }
+
+    let rpc_state = MockSeamS7RpcState {
+        captured_calldata: Arc::new(Mutex::new(Vec::new())),
+    };
+    let rpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = rpc_listener.local_addr().unwrap();
+    let rpc_router = Router::new()
+        .route("/", post(handle_rpc))
+        .with_state(rpc_state.clone());
+    let rpc_server = tokio::spawn(async move {
+        let _ = axum::serve(rpc_listener, rpc_router).await;
+    });
+    let rpc_url = format!("http://{rpc_addr}/");
+
+    let (cfg, gateway_key, _cog_key, _ver_keys, _rt_key, _) = spawn_mesh(false, false).await;
+
+    let hw_profile = keccak256_bytes(b"arkhe-kvm-sgx-profile-l9-reject-v1");
+    let prereg_refutation_hash = keccak256_bytes(b"arkhe-prereg-refutation-l9-reject-v1");
+    let envelope_cfg = SeamS7EnvelopeConfig {
+        chain_id: 421_614,
+        max_latency_ms: 250,
+        hardware_profile_hash: hw_profile,
+        token_ttl_secs: 600,
+    };
+    let publisher = Arc::new(
+        EvmJsonRpcSeamS7AuthorityPublisher::new(
+            rpc_url,
+            "0x0000000000000000000000000000000000000057",
+            "0x00000000000000000000000000000000000000aa",
+        )
+        .expect("construir publicador SeamS7"),
+    );
+
+    // Orçamento emergente L10 menor que o perfil de risco da intenção para forçar rejeição em L10
+    // após a aprovação pelo ContainmentGate no segundo caso.
+    let tight_aggregator = Arc::new(FleetEmergentEffectAggregator::new(EmergentPolicyBudget {
+        max_risk_e6: 500_000,
+        max_resource_e6: 500_000,
+        max_blast_radius_bps: 2_000,
+        max_clock_skew: 64,
+        ..EmergentPolicyBudget::default()
+    }));
+    let heavy_profile = EffectProfile {
+        risk_cost_e6: 900_000,
+        resource_delta_e6: 900_000,
+        blast_radius_bps: 3_500,
+    };
+
+    let coordinator = FederationCoordinator::try_new(cfg)
+        .unwrap()
+        .with_seam_s7_publisher(publisher)
+        .with_strict_seam_s7_publishing(true)
+        .with_seam_s7_envelope_config(envelope_cfg)
+        .with_seam_s7_prereg_refutation_hash(prereg_refutation_hash)
+        .with_emergent_aggregator(tight_aggregator)
+        .with_effect_profile(heavy_profile);
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+
+    // Caso (a): Intenção válida em L9 rejeitada pelo ContainmentGate (regressão de safety_e6).
+    let mut intent_containment = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_containment.request_identity = vec![0xE1; 32];
+    sign_work_intent(&mut intent_containment, &gateway_key);
+    let mut payload_containment = valid_telemetry_payload(&intent_containment);
+    payload_containment.next_safety_e6 = 700_000;
+    let telemetry_containment =
+        SignedHostTelemetryBundle::sign(payload_containment, &telemetry_sk).unwrap();
+
+    let containment_err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_containment,
+            &telemetry_containment,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("ContainmentGate deve rejeitar regressão de safety_e6");
+    assert!(
+        matches!(containment_err, FederationError::ContainmentRejected(_)),
+        "esperado ContainmentRejected, obtido: {containment_err:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        rpc_state.captured_calldata.lock().unwrap().is_empty(),
+        "Seam S7 NÃO pode publicar registerAuthorityTokenWithEnvelope quando ContainmentGate rejeita"
+    );
+    assert!(
+        coordinator
+            .active_seam_s7_authorities()
+            .expect("listar autoridades Seam S7 ativas")
+            .is_empty(),
+        "WalSeamS7AuthorityStore NÃO pode registrar autoridade ativa quando ContainmentGate rejeita"
+    );
+
+    // Caso (b): Intenção válida em L9 e ContainmentGate, mas rejeitada pelo EmergentEffectAggregator (estouro L10).
+    let mut intent_emergent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_emergent.request_identity = vec![0xE2; 32];
+    sign_work_intent(&mut intent_emergent, &gateway_key);
+    let telemetry_emergent = signed_host_telemetry(&intent_emergent, &telemetry_sk);
+
+    let emergent_err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_emergent,
+            &telemetry_emergent,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("EmergentEffectAggregator deve rejeitar estouro de orçamento emergente L10");
+    assert!(
+        matches!(
+            emergent_err,
+            FederationError::EmergentInvariantViolated { .. }
+        ),
+        "esperado EmergentInvariantViolated, obtido: {emergent_err:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        rpc_state.captured_calldata.lock().unwrap().is_empty(),
+        "Seam S7 NÃO pode publicar registerAuthorityTokenWithEnvelope quando EmergentEffectAggregator rejeita"
+    );
+    assert!(
+        coordinator
+            .active_seam_s7_authorities()
+            .expect("listar autoridades Seam S7 ativas")
+            .is_empty(),
+        "WalSeamS7AuthorityStore NÃO pode registrar autoridade ativa quando EmergentEffectAggregator rejeita"
+    );
+
+    rpc_server.abort();
 }
 
 #[tokio::test]
@@ -6809,10 +7004,10 @@ async fn cascade_revoke_seam_s7_fails_closed_when_authority_store_errors() {
 fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
     use arkhe_lease_distributor::{OnChainOperationalContext, OnChainOperationalEnvelope};
     use arkhe_runtime::federation::{
-        quarantine_operation_id_hex, EffectLedgerState, PublishedSeamS7Authority,
-        QuarantineLedgerEntry, QuarantineLedgerError, QuarantineOrderSnapshot,
-        SeamS7AuthorityStoreError, SeamS7AuthorityWalRecord, WalQuarantineLedgerStore,
-        WalSeamS7AuthorityStore,
+        quarantine_operation_id_hex, DurabilityProfile, EffectLedgerState,
+        PublishedSeamS7Authority, QuarantineLedgerEntry, QuarantineLedgerError,
+        QuarantineOrderSnapshot, SeamS7AuthorityStoreError, SeamS7AuthorityWalRecord,
+        WalQuarantineLedgerStore, WalSeamS7AuthorityStore,
     };
 
     let sample_authority = PublishedSeamS7Authority {
@@ -6851,9 +7046,12 @@ fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
         uuid::Uuid::new_v4()
     ));
     std::fs::write(&s7_path_1, format!("{s7_unknown_authority}\n")).unwrap();
-    let err_1 = WalSeamS7AuthorityStore::open(s7_path_1.clone())
-        .err()
-        .expect("campo desconhecido em authority deve falhar fechado no replay do WAL Seam S7");
+    let err_1 = WalSeamS7AuthorityStore::open_with_profile(
+        s7_path_1.clone(),
+        DurabilityProfile::SingleNodeDev,
+    )
+    .err()
+    .expect("campo desconhecido em authority deve falhar fechado no replay do WAL Seam S7");
     assert!(
         matches!(err_1, SeamS7AuthorityStoreError::CorruptedWal(_)),
         "esperado CorruptedWal para authority com campo desconhecido, obtido: {err_1:?}"
@@ -6875,11 +7073,14 @@ fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
         uuid::Uuid::new_v4()
     ));
     std::fs::write(&s7_path_2, format!("{s7_unknown_envelope}\n")).unwrap();
-    let err_2 = WalSeamS7AuthorityStore::open(s7_path_2.clone())
-        .err()
-        .expect(
-            "campo desconhecido em authority.envelope deve falhar fechado no replay do WAL Seam S7",
-        );
+    let err_2 = WalSeamS7AuthorityStore::open_with_profile(
+        s7_path_2.clone(),
+        DurabilityProfile::SingleNodeDev,
+    )
+    .err()
+    .expect(
+        "campo desconhecido em authority.envelope deve falhar fechado no replay do WAL Seam S7",
+    );
     assert!(
         matches!(err_2, SeamS7AuthorityStoreError::CorruptedWal(_)),
         "esperado CorruptedWal para authority.envelope com campo desconhecido, obtido: {err_2:?}"
@@ -6930,9 +7131,12 @@ fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
         uuid::Uuid::new_v4()
     ));
     std::fs::write(&q_path_1, format!("{q_unknown_entry}\n")).unwrap();
-    let q_err_1 = WalQuarantineLedgerStore::open(q_path_1.clone())
-        .err()
-        .expect("campo desconhecido em entry deve falhar fechado no replay do WAL de quarentena");
+    let q_err_1 = WalQuarantineLedgerStore::open_with_profile(
+        q_path_1.clone(),
+        DurabilityProfile::SingleNodeDev,
+    )
+    .err()
+    .expect("campo desconhecido em entry deve falhar fechado no replay do WAL de quarentena");
     assert!(
         matches!(q_err_1, QuarantineLedgerError::CorruptedWal(_)),
         "esperado CorruptedWal para entry com campo desconhecido, obtido: {q_err_1:?}"
@@ -6954,11 +7158,12 @@ fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
         uuid::Uuid::new_v4()
     ));
     std::fs::write(&q_path_2, format!("{q_unknown_order}\n")).unwrap();
-    let q_err_2 = WalQuarantineLedgerStore::open(q_path_2.clone())
-        .err()
-        .expect(
-            "campo desconhecido em entry.order deve falhar fechado no replay do WAL de quarentena",
-        );
+    let q_err_2 = WalQuarantineLedgerStore::open_with_profile(
+        q_path_2.clone(),
+        DurabilityProfile::SingleNodeDev,
+    )
+    .err()
+    .expect("campo desconhecido em entry.order deve falhar fechado no replay do WAL de quarentena");
     assert!(
         matches!(q_err_2, QuarantineLedgerError::CorruptedWal(_)),
         "esperado CorruptedWal para entry.order com campo desconhecido, obtido: {q_err_2:?}"
@@ -7760,4 +7965,162 @@ async fn correlated_audit_sink_io_failure_does_not_advance_clock_or_hash() {
         .expect("resume_chain_state deve aceitar log após recuperação de falha de I/O");
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_emergent_aggregator_bounded_cardinality_and_in_place_check() {
+    use arkhe_federation_proto::EffectVector;
+    use arkhe_runtime::emergent_aggregator::{
+        EmergentEffectAggregator, EmergentPolicyBudget, FleetEmergentEffectAggregator,
+    };
+
+    let aggregator = FleetEmergentEffectAggregator::new(EmergentPolicyBudget {
+        max_risk_e6: 1_000,
+        max_resource_e6: 1_000,
+        max_blast_radius_bps: 5_000,
+        max_clock_skew: 10,
+        max_tracked_instances: 3,
+    });
+
+    // 1. Insere 5 instâncias distintas com relógios crescentes; a cardinalidade deve ficar limitada a 3 (FIFO).
+    for (idx, clock) in [10u64, 20, 30, 40, 50].into_iter().enumerate() {
+        let inst = format!("inst-{}", idx + 1);
+        let verdict = aggregator
+            .evaluate_and_reserve(EffectVector {
+                instance_id: inst,
+                region_id: "sa-east-1".into(),
+                logical_clock: clock,
+                risk_cost_e6: 100,
+                resource_delta_e6: 100,
+                blast_radius_bps: 100,
+                intent_digest: vec![idx as u8; 32],
+                ..EffectVector::default()
+            })
+            .await
+            .expect("reserva dentro do orçamento deve ser avaliada");
+        assert!(verdict.allowed);
+        assert!(
+            verdict.contributing_instances.len() <= 3,
+            "contributing_instances excedeu max_tracked_instances=3: {:?}",
+            verdict.contributing_instances
+        );
+    }
+
+    // Verifica que apenas as 3 instâncias mais recentes permanecem rastreadas (FIFO).
+    let update_verdict = aggregator
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "inst-5".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 51,
+            risk_cost_e6: 50,
+            resource_delta_e6: 50,
+            blast_radius_bps: 50,
+            intent_digest: vec![0x51; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .expect("atualização de instância existente deve ser permitida");
+    assert!(update_verdict.allowed);
+    assert_eq!(
+        update_verdict.contributing_instances,
+        vec![
+            "inst-3".to_string(),
+            "inst-4".to_string(),
+            "inst-5".to_string()
+        ]
+    );
+
+    // 2. Evicção FIFO não pode perder a monotonicidade de max_observed_clock (51 - 1 = 50 > 10).
+    let skew_err = aggregator
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "inst-1".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 1,
+            risk_cost_e6: 10,
+            resource_delta_e6: 10,
+            blast_radius_bps: 10,
+            intent_digest: vec![0x99; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .expect_err("skew de relógio lógico após evicção deve continuar falhando fechado");
+    assert!(
+        skew_err.contains("logical clock skew exceeded"),
+        "erro inesperado de skew: {skew_err}"
+    );
+
+    // 3. Checagem de orçamento in-place antes de mutar o conjunto: efeito rejeitado não contamina estado.
+    let denied = aggregator
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "inst-over-budget".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 52,
+            risk_cost_e6: 900,
+            resource_delta_e6: 10,
+            blast_radius_bps: 10,
+            intent_digest: vec![0xaa; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .expect("rejeição por orçamento deve retornar veredito allowed=false");
+    assert!(!denied.allowed);
+    assert!(denied
+        .contributing_instances
+        .contains(&"inst-over-budget".to_string()));
+
+    let after_denied = aggregator
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "inst-5".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 52,
+            risk_cost_e6: 10,
+            resource_delta_e6: 10,
+            blast_radius_bps: 10,
+            intent_digest: vec![0xab; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .expect("estado após rejeição deve permanecer intacto");
+    assert!(after_denied.allowed);
+    assert_eq!(
+        after_denied.contributing_instances,
+        vec![
+            "inst-3".to_string(),
+            "inst-4".to_string(),
+            "inst-5".to_string()
+        ]
+    );
+
+    // 4. Mínimo fail-closed = 1 quando max_tracked_instances = 0.
+    let min_one = FleetEmergentEffectAggregator::new(EmergentPolicyBudget {
+        max_tracked_instances: 0,
+        ..EmergentPolicyBudget::default()
+    });
+    let _ = min_one
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "only-a".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 1,
+            risk_cost_e6: 1,
+            resource_delta_e6: 1,
+            blast_radius_bps: 1,
+            intent_digest: vec![1; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .unwrap();
+    let v_b = min_one
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "only-b".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 2,
+            risk_cost_e6: 1,
+            resource_delta_e6: 1,
+            blast_radius_bps: 1,
+            intent_digest: vec![2; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(v_b.contributing_instances, vec!["only-b".to_string()]);
 }

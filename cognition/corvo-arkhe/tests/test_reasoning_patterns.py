@@ -123,3 +123,67 @@ def test_reasoning_pipeline_counts_refuse_certainty_and_steelman(tmp_path):
     persisted_moves = {entry["move"]: entry["linhas"] for entry in persisted["movimentos"]}
     assert persisted_moves.get("steelman") == 3
     assert "`steelman` | 3 |" in profile_md_path.read_text(encoding="utf-8")
+
+
+def test_reasoning_zero_denominator_returns_none_and_updates_steelman_note(tmp_path):
+    """Denominador zero deve emitir `None` (regra #24) e nota de `steelman` deve refletir `patterns.py`."""
+    # Caso A: 0 linhas de sinal -> todos os 4 ratios de calibracao indefinidos (None)
+    empty_out = tmp_path / "empty_out"
+    corpus_dir = empty_out / "corpus"
+    corpus_dir.mkdir(parents=True, exist_ok=True)
+    (corpus_dir / "normalized.jsonl").write_text("", encoding="utf-8")
+    (corpus_dir / "stats.json").write_text(
+        contracts.dumps_strict_json({"total_lines": 0, "topic_hits": {}}),
+        encoding="utf-8",
+    )
+
+    profile = reasoning.run(str(empty_out))
+    cal = profile["calibracao"]
+    assert cal["hedge_ratio_afirmacoes"] is None
+    assert cal["hedge_ratio_primeira_pessoa"] is None
+    assert cal["cobertura_de_movimento"] is None
+    assert cal["hedge_entre_linhas_que_raciocinam"] is None
+    assert "N/A (sem ocorrencias)" in cal["leitura"]
+
+    persisted = contracts.loads_strict_json(
+        (empty_out / "reasoning" / "profile.json").read_text(encoding="utf-8")
+    )
+    assert persisted["calibracao"]["hedge_ratio_afirmacoes"] is None
+    assert persisted["calibracao"]["hedge_ratio_primeira_pessoa"] is None
+    assert persisted["calibracao"]["cobertura_de_movimento"] is None
+    assert persisted["calibracao"]["hedge_entre_linhas_que_raciocinam"] is None
+
+    md = (empty_out / "reasoning" / "profile.md").read_text(encoding="utf-8")
+    assert "N/A (sem ocorrencias)" in md
+    assert "estreito demais" not in md
+    assert '"o lado dele"' not in md
+    assert "conjunto anotado" in md
+
+    # Caso B: linha de sinal sem afirmacao, sem 1a pessoa e sem movimento de raciocinio
+    no_moves_out = tmp_path / "no_moves_out"
+    corpus_dir_b = no_moves_out / "corpus"
+    corpus_dir_b.mkdir(parents=True, exist_ok=True)
+    record = {
+        "ln": 1,
+        "epoch": 0,
+        "text": "bora testar amanha",
+        "moves": [],
+        "topics": [],
+        "fp": False,
+        "sens": False,
+    }
+    (corpus_dir_b / "normalized.jsonl").write_text(
+        contracts.dumps_strict_json(record) + "\n",
+        encoding="utf-8",
+    )
+    (corpus_dir_b / "stats.json").write_text(
+        contracts.dumps_strict_json({"total_lines": 1, "topic_hits": {}}),
+        encoding="utf-8",
+    )
+
+    profile_b = reasoning.run(str(no_moves_out))
+    cal_b = profile_b["calibracao"]
+    assert cal_b["cobertura_de_movimento"] == 0.0
+    assert cal_b["hedge_ratio_afirmacoes"] is None
+    assert cal_b["hedge_ratio_primeira_pessoa"] is None
+    assert cal_b["hedge_entre_linhas_que_raciocinam"] is None

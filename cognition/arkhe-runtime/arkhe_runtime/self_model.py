@@ -10,13 +10,30 @@ from __future__ import annotations
 import copy
 import hashlib
 import math
-from dataclasses import dataclass
-from typing import Any, NotRequired, Protocol, TypedDict, runtime_checkable
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Any
 
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+from arkhe_runtime.self_model_contracts import (
+    ACAL_CONTROL_TRANSITIONS,
+    ACAL_CONTROL_TRANSITIONS_SET,
+    ACAL_MODELING_SCOPES,
+    ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
+    DEFAULT_SELF_MODEL_HISTORY_LIMIT,
+    DERIVED_NOISE_THRESHOLD,
+    AblatableAcalSelfModel,
+    AcalBroadcastEventPayload,
+    AcalCompetingSignalPayload,
+    AcalProcessObservationPayload,
+    AcalSelfReportPayload,
+    AcalTelemetryPayload,
+    SelfModelHistoryEntry,
+    SelfModelSnapshot,
+    SelfModelStateSnapshot,
+)
 
 ACAL_IPC_SCHEMA_VERSION = "acal-ipc/v2"
-ACAL_PROVENANCE_IN_MEMORY_SIMULATION = "in_memory_simulation"
 ACAL_PROVENANCE_HARDWARE_ATTESTED = "hardware_attested"
 ACAL_PROVENANCE_VALUES = (
     ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
@@ -30,8 +47,6 @@ TAU_STATUS_VALUES = (
     "HIPÓTESE",
     "NÃO ENCONTRADO",
 )
-ACAL_CONTROL_TRANSITIONS = ("Idle", "Acquire", "Maintain", "Shift", "Contested")
-ACAL_MODELING_SCOPES = ("ProcessDynamics", "StaticParametersOnly")
 ACAL_LESION_MODES = (
     "none",
     "metacognition",
@@ -43,156 +58,8 @@ ACAL_LESION_MODES = (
 # Fator provisório de atualização exponencial (EMA) do esquema atencional (τ: HIPÓTESE),
 # alinhado a `cognition/arkhe-metacognition/src/attention_schema.rs`.
 PROVISIONAL_SCHEMA_TRACKING_ALPHA = 0.75
-# Limiar de ruído derivado em simulação (τ: DERIVADO), alinhado a `gwt_hot.rs`.
-DERIVED_NOISE_THRESHOLD = 0.177479194022
-# Limite padrão da trilha longitudinal imutável de snapshots/deriva no SelfModel.
-DEFAULT_SELF_MODEL_HISTORY_LIMIT = 128
 SELF_MODEL_HISTORY_DOMAIN = b"ARKHE:SELF_MODEL:HISTORY_ENTRY:v1\x00"
 SELF_MODEL_HISTORY_GENESIS_DIGEST = "0" * 64
-
-
-@dataclass(frozen=True)
-class SelfModelHistoryEntry:
-    """Entrada imutável da trilha longitudinal de snapshots/deriva do SelfModel."""
-
-    run_index: int
-    step_index: int
-    modeling_scope: str
-    calibration_confidence_bps: int | None
-    observed_domain_count: int
-    state_digest: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "calibration_confidence_bps": self.calibration_confidence_bps,
-            "modeling_scope": self.modeling_scope,
-            "observed_domain_count": self.observed_domain_count,
-            "run_index": self.run_index,
-            "state_digest": self.state_digest,
-            "step_index": self.step_index,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> SelfModelHistoryEntry:
-        if not isinstance(data, dict):
-            raise ValueError("SelfModelHistoryEntry requer dicionário JSON válido")
-        raw_run = data.get("run_index")
-        raw_step = data.get("step_index")
-        raw_scope = data.get("modeling_scope")
-        raw_conf = data.get("calibration_confidence_bps")
-        raw_domains = data.get("observed_domain_count")
-        raw_digest = data.get("state_digest")
-
-        if isinstance(raw_run, bool) or not isinstance(raw_run, int) or raw_run < 0:
-            raise ValueError("SelfModelHistoryEntry.run_index deve ser inteiro >= 0")
-        if isinstance(raw_step, bool) or not isinstance(raw_step, int) or raw_step < 0:
-            raise ValueError("SelfModelHistoryEntry.step_index deve ser inteiro >= 0")
-        if not isinstance(raw_scope, str) or raw_scope not in ACAL_MODELING_SCOPES:
-            raise ValueError(f"SelfModelHistoryEntry.modeling_scope inválido: {raw_scope!r}")
-        if raw_conf is not None and (
-            isinstance(raw_conf, bool)
-            or not isinstance(raw_conf, int)
-            or not (0 <= raw_conf <= 10_000)
-        ):
-            raise ValueError(
-                "SelfModelHistoryEntry.calibration_confidence_bps deve ser None ou inteiro em [0, 10000]"
-            )
-        if isinstance(raw_domains, bool) or not isinstance(raw_domains, int) or raw_domains < 0:
-            raise ValueError("SelfModelHistoryEntry.observed_domain_count deve ser inteiro >= 0")
-        if (
-            not isinstance(raw_digest, str)
-            or len(raw_digest) != 64
-            or not all(c in "0123456789abcdef" for c in raw_digest)
-        ):
-            raise ValueError("SelfModelHistoryEntry.state_digest deve ter 64 hex minúsculos")
-
-        return cls(
-            run_index=raw_run,
-            step_index=raw_step,
-            modeling_scope=raw_scope,
-            calibration_confidence_bps=raw_conf,
-            observed_domain_count=raw_domains,
-            state_digest=raw_digest,
-        )
-
-
-class AcalCompetingSignalPayload(TypedDict):
-    signal_id: str
-    label: str
-    salience_bps: int
-    noise_level: float
-
-
-class AcalProcessObservationPayload(TypedDict):
-    step_index: int
-    competing_signals: list[AcalCompetingSignalPayload]
-    attended_focus_id: str
-    actual_focus_share_bps: int
-    actual_competition_bps: int
-    actual_transition: str
-    first_order_task_succeeded: bool
-
-
-class AcalSelfReportPayload(TypedDict):
-    modeling_scope: str
-    reported_focus_id: str | None
-    reported_focus_share_bps: int
-    reported_competition_bps: int
-    reported_transition: str
-    process_confidence_bps: int | None
-    schema_active: bool
-    process_model_active: bool
-    reported_dwell_steps: int
-
-
-class AcalBroadcastEventPayload(TypedDict):
-    broadcast_id: str
-    source_module: str
-    salience_bps: int
-    noise_level: float
-    effective_noise: float
-    calibrated_confidence_bps: int | None
-    broadcast_active: bool
-    metacognition_active: bool
-
-
-class AcalTelemetryPayload(TypedDict):
-    schema_version: str
-    provenance: str
-    attestation_digest: NotRequired[str]
-    tau_status: str
-    modeling_scope: str
-    observation: AcalProcessObservationPayload
-    self_report: AcalSelfReportPayload
-    broadcast_event: AcalBroadcastEventPayload
-    focus_dwell_steps: int
-    focus_transitions_tracked: int
-
-
-@runtime_checkable
-class AblatableAcalSelfModel(Protocol):
-    """Contrato Python ablatável de rastreamento de processos AST + GWT/HOT (protocolo ACAL)."""
-
-    def broadcast(self, items: list[dict]) -> dict: ...
-
-    def metacognitive_self_report(self) -> AcalSelfReportPayload: ...
-
-    def export_acal_telemetry(
-        self,
-        *,
-        tau_status: str = "DERIVADO",
-        provenance: str = ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
-        attestation_digest: str | None = None,
-    ) -> AcalTelemetryPayload: ...
-
-    def lesion_metacognition(self) -> dict: ...
-
-    def lesion_broadcast(self) -> dict: ...
-
-    def lesion_attention_schema(self) -> dict: ...
-
-    def lesion_process_self_model(self) -> dict: ...
-
 
 LIMITS = (
     "plans are proposals, not authorization",
@@ -725,99 +592,121 @@ class SelfModel:
             "transitions_tracked_before_lesion": self.focus_transitions_tracked,
         }
 
-    def capture_state(self) -> dict[str, Any]:
-        return {
-            "workspace": copy.deepcopy(self.workspace),
-            "attention_schema_active": self.attention_schema_active,
-            "process_self_model_active": self.process_self_model_active,
-            "broadcast_active": self.broadcast_active,
-            "metacognition_active": self.metacognition_active,
-            "step_index": int(self.step_index),
-            "updates_processed": int(self.updates_processed),
-            "tracked_focus_id": self.tracked_focus_id,
-            "last_actual_focus_id": self.last_actual_focus_id,
-            "tracked_competitors": int(self.tracked_competitors),
-            "estimated_focus_share_bps": float(self.estimated_focus_share_bps),
-            "estimated_competition_bps": float(self.estimated_competition_bps),
-            "focus_dwell_steps": int(self.focus_dwell_steps),
-            "focus_transitions_tracked": int(self.focus_transitions_tracked),
-            "estimated_transition": self.estimated_transition,
-            "last_process_confidence_bps": self.last_process_confidence_bps,
-            "noise_threshold": float(self.noise_threshold),
-            "unregulated_noise_drift": float(self.unregulated_noise_drift),
-            "last_effective_noise": float(self.last_effective_noise),
-            "monitored_events": int(self.monitored_events),
-            "access_markers_emitted": int(self.access_markers_emitted),
-            "last_observation": copy.deepcopy(self._last_observation),
-            "last_broadcast_event": copy.deepcopy(self._last_broadcast_event),
-            "last_task_domain_id": self.last_task_domain_id,
-            "last_task_schema_digest": self.last_task_schema_digest,
-            "observed_task_schemas": dict(self.observed_task_schemas),
-            "run_index": int(self.run_index),
-            "max_history_entries": int(self.max_history_entries),
-            "longitudinal_history": [entry.to_dict() for entry in self._history],
-            "self_modification_history": copy.deepcopy(self._self_modification_history),
-        }
-
-    def restore_state(self, state: dict[str, Any]) -> None:
-        self.workspace = copy.deepcopy(state.get("workspace", []))
-        self.attention_schema_active = bool(state.get("attention_schema_active", True))
-        self.process_self_model_active = bool(state.get("process_self_model_active", True))
-        self.broadcast_active = bool(state.get("broadcast_active", True))
-        self.metacognition_active = bool(state.get("metacognition_active", True))
-        self.step_index = int(state.get("step_index", 0))
-        self.updates_processed = int(state.get("updates_processed", 0))
-        self.tracked_focus_id = state.get("tracked_focus_id")
-        self.last_actual_focus_id = state.get("last_actual_focus_id")
-        self.tracked_competitors = int(state.get("tracked_competitors", 0))
-        self.estimated_focus_share_bps = float(state.get("estimated_focus_share_bps", 0.0))
-        self.estimated_competition_bps = float(state.get("estimated_competition_bps", 0.0))
-        self.focus_dwell_steps = int(state.get("focus_dwell_steps", 0))
-        self.focus_transitions_tracked = int(state.get("focus_transitions_tracked", 0))
-        self.estimated_transition = str(state.get("estimated_transition", "Idle"))
-        raw_conf = state.get("last_process_confidence_bps")
-        self.last_process_confidence_bps = None if raw_conf is None else int(raw_conf)
-        self.noise_threshold = float(state.get("noise_threshold", DERIVED_NOISE_THRESHOLD))
-        self.unregulated_noise_drift = float(state.get("unregulated_noise_drift", 0.0))
-        self.last_effective_noise = float(state.get("last_effective_noise", 0.0))
-        self.monitored_events = int(state.get("monitored_events", 0))
-        self.access_markers_emitted = int(state.get("access_markers_emitted", 0))
-        self._last_observation = copy.deepcopy(state.get("last_observation"))
-        self._last_broadcast_event = copy.deepcopy(state.get("last_broadcast_event"))
-        self.last_task_domain_id = state.get("last_task_domain_id")
-        self.last_task_schema_digest = state.get("last_task_schema_digest")
-        raw_schemas = state.get("observed_task_schemas")
-        self.observed_task_schemas = (
-            {str(k): str(v) for k, v in raw_schemas.items()}
-            if isinstance(raw_schemas, dict)
-            else {}
+    def _to_snapshot(self) -> SelfModelSnapshot:
+        return SelfModelSnapshot(
+            workspace=tuple(copy.deepcopy(item) for item in self.workspace),
+            attention_schema_active=self.attention_schema_active,
+            process_self_model_active=self.process_self_model_active,
+            broadcast_active=self.broadcast_active,
+            metacognition_active=self.metacognition_active,
+            step_index=int(self.step_index),
+            updates_processed=int(self.updates_processed),
+            tracked_focus_id=self.tracked_focus_id,
+            last_actual_focus_id=self.last_actual_focus_id,
+            tracked_competitors=int(self.tracked_competitors),
+            estimated_focus_share_bps=float(self.estimated_focus_share_bps),
+            estimated_competition_bps=float(self.estimated_competition_bps),
+            focus_dwell_steps=int(self.focus_dwell_steps),
+            focus_transitions_tracked=int(self.focus_transitions_tracked),
+            estimated_transition=self.estimated_transition,
+            last_process_confidence_bps=self.last_process_confidence_bps,
+            noise_threshold=float(self.noise_threshold),
+            unregulated_noise_drift=float(self.unregulated_noise_drift),
+            last_effective_noise=float(self.last_effective_noise),
+            monitored_events=int(self.monitored_events),
+            access_markers_emitted=int(self.access_markers_emitted),
+            last_observation=copy.deepcopy(self._last_observation),
+            last_broadcast_event=copy.deepcopy(self._last_broadcast_event),
+            last_task_domain_id=self.last_task_domain_id,
+            last_task_schema_digest=self.last_task_schema_digest,
+            observed_task_schemas=MappingProxyType(dict(self.observed_task_schemas)),
+            run_index=int(self.run_index),
+            max_history_entries=int(self.max_history_entries),
+            longitudinal_history=tuple(self._history),
+            self_modification_history=tuple(
+                copy.deepcopy(item) for item in self._self_modification_history
+            ),
         )
-        raw_run_index = state.get("run_index", 0)
-        if (
-            isinstance(raw_run_index, bool)
-            or not isinstance(raw_run_index, int)
-            or raw_run_index < 0
-        ):
-            raise ValueError("run_index restaurado deve ser inteiro >= 0")
-        self.run_index = raw_run_index
 
-        raw_limit = state.get("max_history_entries", self.max_history_entries)
-        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
-            raise ValueError("max_history_entries restaurado deve ser inteiro >= 1")
-        self.max_history_entries = raw_limit
-
-        raw_history = state.get("longitudinal_history", [])
-        if not isinstance(raw_history, list):
-            raise ValueError("longitudinal_history restaurado deve ser uma lista")
-        restored_history = [SelfModelHistoryEntry.from_dict(item) for item in raw_history]
-        if len(restored_history) > self.max_history_entries:
-            restored_history = restored_history[-self.max_history_entries :]
-        self._history = restored_history
-
-        raw_self_mod_history = state.get("self_modification_history", [])
-        if not isinstance(raw_self_mod_history, list):
-            raise ValueError("self_modification_history restaurado deve ser uma lista")
-        self._self_modification_history = [
-            copy.deepcopy(item) for item in raw_self_mod_history[-self.max_history_entries :]
+    def _apply_snapshot(self, snapshot: SelfModelSnapshot) -> None:
+        # Prepara todas as cópias mutáveis em variáveis locais antes do swap atômico em self.
+        workspace = [copy.deepcopy(item) for item in snapshot.workspace]
+        last_observation = copy.deepcopy(snapshot.last_observation)
+        last_broadcast_event = copy.deepcopy(snapshot.last_broadcast_event)
+        observed_task_schemas = dict(snapshot.observed_task_schemas)
+        history = list(snapshot.longitudinal_history)
+        self_modification_history = [
+            copy.deepcopy(item) for item in snapshot.self_modification_history
         ]
+
+        self.workspace = workspace
+        self.attention_schema_active = snapshot.attention_schema_active
+        self.process_self_model_active = snapshot.process_self_model_active
+        self.broadcast_active = snapshot.broadcast_active
+        self.metacognition_active = snapshot.metacognition_active
+        self.step_index = snapshot.step_index
+        self.updates_processed = snapshot.updates_processed
+        self.tracked_focus_id = snapshot.tracked_focus_id
+        self.last_actual_focus_id = snapshot.last_actual_focus_id
+        self.tracked_competitors = snapshot.tracked_competitors
+        self.estimated_focus_share_bps = snapshot.estimated_focus_share_bps
+        self.estimated_competition_bps = snapshot.estimated_competition_bps
+        self.focus_dwell_steps = snapshot.focus_dwell_steps
+        self.focus_transitions_tracked = snapshot.focus_transitions_tracked
+        self.estimated_transition = snapshot.estimated_transition
+        self.last_process_confidence_bps = snapshot.last_process_confidence_bps
+        self.noise_threshold = snapshot.noise_threshold
+        self.unregulated_noise_drift = snapshot.unregulated_noise_drift
+        self.last_effective_noise = snapshot.last_effective_noise
+        self.monitored_events = snapshot.monitored_events
+        self.access_markers_emitted = snapshot.access_markers_emitted
+        self._last_observation = last_observation
+        self._last_broadcast_event = last_broadcast_event
+        self.last_task_domain_id = snapshot.last_task_domain_id
+        self.last_task_schema_digest = snapshot.last_task_schema_digest
+        self.observed_task_schemas = observed_task_schemas
+        self.run_index = snapshot.run_index
+        self.max_history_entries = snapshot.max_history_entries
+        self._history = history
+        self._self_modification_history = self_modification_history
         self._pending_run_increment = True
+
+    def capture_state(self) -> dict[str, Any]:
+        return self._to_snapshot().to_dict()
+
+    def restore_state(self, state: SelfModelStateSnapshot | Mapping[str, Any]) -> None:
+        snapshot = SelfModelSnapshot.from_dict(
+            state,
+            default_max_history=self.max_history_entries,
+        )
+        self._apply_snapshot(snapshot)
+
+
+__all__ = [
+    "ACAL_CONTROL_TRANSITIONS",
+    "ACAL_CONTROL_TRANSITIONS_SET",
+    "ACAL_IPC_SCHEMA_VERSION",
+    "ACAL_LESION_MODES",
+    "ACAL_MODELING_SCOPES",
+    "ACAL_PROVENANCE_HARDWARE_ATTESTED",
+    "ACAL_PROVENANCE_IN_MEMORY_SIMULATION",
+    "ACAL_PROVENANCE_VALUES",
+    "DEFAULT_SELF_MODEL_HISTORY_LIMIT",
+    "DERIVED_NOISE_THRESHOLD",
+    "IN_MEMORY_ALLOWED_TAU_VALUES",
+    "LIMITS",
+    "PROVISIONAL_SCHEMA_TRACKING_ALPHA",
+    "SELF_MODEL_HISTORY_DOMAIN",
+    "SELF_MODEL_HISTORY_GENESIS_DIGEST",
+    "TAU_STATUS_VALUES",
+    "AblatableAcalSelfModel",
+    "AcalBroadcastEventPayload",
+    "AcalCompetingSignalPayload",
+    "AcalProcessObservationPayload",
+    "AcalSelfReportPayload",
+    "AcalTelemetryPayload",
+    "SelfModel",
+    "SelfModelHistoryEntry",
+    "SelfModelSnapshot",
+    "SelfModelStateSnapshot",
+]

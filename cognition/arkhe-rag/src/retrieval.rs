@@ -10,7 +10,7 @@ use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use unicode_normalization::UnicodeNormalization;
 
@@ -405,11 +405,95 @@ pub struct ChaffGuardReport {
     pub pii_redaction: PiiRedactionReceipt,
 }
 
+/// Limite máximo determinístico de tenants distintos rastreados na métrica
+/// `arkhe_rag_chaff_rejections_total` para prevenir explosão de cardinalidade (DoS de séries temporais).
+pub const MAX_TRACKED_CHAFF_TENANTS: usize = 256;
+
+/// Bucket canônico de agregação para tenants excedentes acima de [`MAX_TRACKED_CHAFF_TENANTS`].
+pub const CHAFF_TENANT_OVERFLOW_BUCKET: &str = "__other__";
+
+/// Bucket canônico de sanitização quando `tenant_id` está vazio ou contém apenas espaços.
+pub const CHAFF_TENANT_UNKNOWN_BUCKET: &str = "unknown";
+
 static RAG_CHAFF_REJECTIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+struct TenantChaffRejectionCounters {
+    max_tracked: usize,
+    counts: BTreeMap<String, u64>,
+}
+
+impl TenantChaffRejectionCounters {
+    fn new(max_tracked: usize) -> Self {
+        Self {
+            max_tracked,
+            counts: BTreeMap::new(),
+        }
+    }
+
+    fn record(&mut self, tenant: &str) {
+        let trimmed = tenant.trim();
+        let key = if trimmed.is_empty() {
+            CHAFF_TENANT_UNKNOWN_BUCKET
+        } else {
+            trimmed
+        };
+
+        if key == CHAFF_TENANT_OVERFLOW_BUCKET {
+            *self
+                .counts
+                .entry(CHAFF_TENANT_OVERFLOW_BUCKET.to_string())
+                .or_insert(0) += 1;
+            return;
+        }
+
+        if let Some(count) = self.counts.get_mut(key) {
+            *count += 1;
+            return;
+        }
+
+        let tracked_count =
+            self.counts.len() - usize::from(self.counts.contains_key(CHAFF_TENANT_OVERFLOW_BUCKET));
+        if tracked_count < self.max_tracked {
+            self.counts.insert(key.to_string(), 1);
+        } else {
+            *self
+                .counts
+                .entry(CHAFF_TENANT_OVERFLOW_BUCKET.to_string())
+                .or_insert(0) += 1;
+        }
+    }
+
+    fn snapshot(&self) -> Vec<(String, u64)> {
+        self.counts
+            .iter()
+            .map(|(tenant, &count)| (tenant.clone(), count))
+            .collect()
+    }
+}
+
+static RAG_CHAFF_REJECTIONS_BY_TENANT: OnceLock<Mutex<TenantChaffRejectionCounters>> =
+    OnceLock::new();
+
+fn rag_chaff_rejections_store() -> &'static Mutex<TenantChaffRejectionCounters> {
+    RAG_CHAFF_REJECTIONS_BY_TENANT
+        .get_or_init(|| Mutex::new(TenantChaffRejectionCounters::new(MAX_TRACKED_CHAFF_TENANTS)))
+}
 
 /// Retorna o valor acumulado do contador `arkhe_rag_chaff_rejections_total`.
 pub fn rag_chaff_rejections_total() -> u64 {
     RAG_CHAFF_REJECTIONS_TOTAL.load(Ordering::Relaxed)
+}
+
+/// Retorna a contagem acumulada de rejeições anti-chaff agrupada por `tenant_id` em ordem
+/// determinística, limitada a [`MAX_TRACKED_CHAFF_TENANTS`] tenants distintos com overflow
+/// agregado em [`CHAFF_TENANT_OVERFLOW_BUCKET`] (`"__other__"`) e tenant vazio sanitizado para
+/// [`CHAFF_TENANT_UNKNOWN_BUCKET`] (`"unknown"`).
+pub fn rag_chaff_rejections_by_tenant() -> Vec<(String, u64)> {
+    rag_chaff_rejections_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .snapshot()
 }
 
 fn record_chaff_rejection(
@@ -418,6 +502,10 @@ fn record_chaff_rejection(
     detail: String,
 ) -> ChaffGuardError {
     RAG_CHAFF_REJECTIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    rag_chaff_rejections_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .record(tenant);
     ChaffGuardError {
         tenant: tenant.to_string(),
         reason,
@@ -877,33 +965,63 @@ pub fn reciprocal_rank_fusion(
     if lexical.is_err() && dense.is_err() {
         return Err("both retrieval rankers failed".into());
     }
-    let mut scores = BTreeMap::<String, f64>::new();
-    let mut first_rank = BTreeMap::<String, usize>::new();
-    for ranking in [lexical, dense].into_iter().flatten() {
-        let mut seen = BTreeSet::new();
+    if k == 0 {
+        return Ok(Vec::new());
+    }
+    let rankings = [lexical, dense];
+    // Unifica score acumulado, menor rank 1-based e tag do último ranker visto por ID sem clonar Strings.
+    let mut stats: BTreeMap<&str, (f64, usize, usize)> = BTreeMap::new();
+    let rank_const_f64 = f64::from(rank_constant);
+
+    for (ranker_idx, ranking) in rankings.iter().enumerate() {
+        let Ok(ranking) = ranking else {
+            continue;
+        };
+        let ranker_tag = ranker_idx + 1;
+        let mut rank: usize = 0;
         for id in ranking {
-            if seen.insert(id.clone()) {
-                let rank = seen.len();
-                *scores.entry(id.clone()).or_default() +=
-                    1.0 / (f64::from(rank_constant) + rank as f64);
-                first_rank
-                    .entry(id)
-                    .and_modify(|r| *r = (*r).min(rank))
-                    .or_insert(rank);
+            match stats.entry(id.as_str()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    rank += 1;
+                    let contrib = 1.0 / (rank_const_f64 + rank as f64);
+                    slot.insert((contrib, rank, ranker_tag));
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let entry = slot.get_mut();
+                    if entry.2 != ranker_tag {
+                        rank += 1;
+                        entry.0 += 1.0 / (rank_const_f64 + rank as f64);
+                        entry.1 = entry.1.min(rank);
+                        entry.2 = ranker_tag;
+                    }
+                }
             }
         }
     }
-    let mut hits: Vec<_> = scores
+
+    let mut ranked: Vec<(&str, f64, usize)> = stats
         .into_iter()
-        .map(|(id, score)| Hit { id, score })
+        .map(|(id, (score, min_rank, _))| (id, score, min_rank))
         .collect();
-    hits.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| first_rank[&a.id].cmp(&first_rank[&b.id]))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    hits.truncate(k);
+    let cmp = |a: &(&str, f64, usize), b: &(&str, f64, usize)| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(b.0))
+    };
+
+    if k < ranked.len() {
+        ranked.select_nth_unstable_by(k, cmp);
+        ranked.truncate(k);
+    }
+    ranked.sort_unstable_by(cmp);
+
+    let hits = ranked
+        .into_iter()
+        .map(|(id, score, _)| Hit {
+            id: id.to_owned(),
+            score,
+        })
+        .collect();
     Ok(hits)
 }
 
@@ -939,14 +1057,55 @@ pub trait AsyncReranker: Send + Sync {
 pub struct OverlapReranker;
 impl Reranker for OverlapReranker {
     fn rerank(&self, query: &str, hits: Vec<Hit>, index: &Bm25Index) -> Result<Vec<Hit>, String> {
-        let terms: BTreeSet<_> = tokenize(query).into_iter().collect();
+        let query_tokens = tokenize(query);
+        let terms: BTreeSet<&str> = query_tokens.iter().map(String::as_str).collect();
         let mut scored = Vec::with_capacity(hits.len());
+        let mut token_buf = String::with_capacity(64);
+        let mut matched: BTreeSet<&str> = BTreeSet::new();
+
         for hit in hits {
             let document = index
                 .document(&hit.id)
                 .ok_or("reranker received unknown document")?;
-            let tokens: BTreeSet<_> = tokenize(&document.text).into_iter().collect();
-            let overlap = terms.intersection(&tokens).count();
+            let overlap = if terms.is_empty() {
+                0
+            } else {
+                matched.clear();
+                for raw in document
+                    .text
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|s| !s.is_empty())
+                {
+                    let token: &str =
+                        if raw.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+                            raw
+                        } else if raw.is_ascii() {
+                            token_buf.clear();
+                            token_buf.push_str(raw);
+                            token_buf.make_ascii_lowercase();
+                            token_buf.as_str()
+                        } else if !raw.contains('Σ') {
+                            token_buf.clear();
+                            for ch in raw.chars() {
+                                for lc in ch.to_lowercase() {
+                                    token_buf.push(lc);
+                                }
+                            }
+                            token_buf.as_str()
+                        } else {
+                            token_buf.clear();
+                            token_buf.push_str(&raw.to_lowercase());
+                            token_buf.as_str()
+                        };
+                    if let Some(&term) = terms.get(token) {
+                        matched.insert(term);
+                        if matched.len() == terms.len() {
+                            break;
+                        }
+                    }
+                }
+                matched.len()
+            };
             scored.push((hit, overlap));
         }
         scored.sort_by_key(|entry| std::cmp::Reverse(entry.1));
@@ -2700,6 +2859,27 @@ mod tests {
         assert!(
             err_msg.contains("loopback") || err_msg.contains("https") || err_msg.contains("bearer"),
             "erro deve indicar rejeição de política de transporte/bearer (não erro genérico de rede), obteve: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn chaff_rejection_counters_bound_cardinality_and_sanitize_empty_tenant() {
+        let mut counters = TenantChaffRejectionCounters::new(2);
+        counters.record("");
+        counters.record("   ");
+        counters.record("tenant-b");
+        counters.record(" tenant-b ");
+        counters.record("tenant-overflow-1");
+        counters.record("tenant-overflow-2");
+        counters.record("tenant-b");
+
+        assert_eq!(
+            counters.snapshot(),
+            vec![
+                (CHAFF_TENANT_OVERFLOW_BUCKET.to_string(), 2),
+                ("tenant-b".to_string(), 3),
+                (CHAFF_TENANT_UNKNOWN_BUCKET.to_string(), 2),
+            ]
         );
     }
 }

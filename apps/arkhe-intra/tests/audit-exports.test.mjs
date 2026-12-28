@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
@@ -36,6 +36,16 @@ const {
 
 const origin = 'http://127.0.0.1:3003';
 const cookies = {};
+// Relógio determinístico às 12:00 UTC (fora da janela anômala 00:00–05:59 UTC de auth-security.mjs)
+const DETERMINISTIC_UTC_NOW = Date.UTC(2026, 6, 15, 12, 0, 0);
+
+before(() => {
+  mock.timers.enable({ apis: ['Date'], now: DETERMINISTIC_UTC_NOW });
+});
+
+after(() => {
+  mock.timers.reset();
+});
 
 async function request(pathWithQuery, { method = 'GET', data, user, raw = false } = {}) {
   const [pathOnly] = pathWithQuery.split('?');
@@ -104,6 +114,13 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
   const author = await login('author');
   const reviewer = await login('reviewer');
   const owner = await login('owner');
+
+  // Regressão determinística independente do relógio UTC: garante um evento anterior ao 'created'
+  // (equivalente ao alerta anomalous_login_time emitido automaticamente entre 00:00 e 05:59 UTC)
+  appendEvent(author.id, 'security-suspicious-activity', 'auth', {
+    reason: 'anomalous_login_time',
+    simulatedUtcHour: 2,
+  });
 
   // Seed realistic workflow including request_changes and formula-like payload
   const created = await request('documents', {
@@ -266,9 +283,14 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
     assert.equal(tamperedEventResult.integrity, 'FAIL');
     assert.equal(tamperedEventResult.verdict, 'FAIL');
 
-    // Tamper 1 byte in raw value -> FAIL
+    // Tamper 1 byte in raw value -> FAIL (seleciona deterministicamente o evento 'created',
+    // imune a eventos anteriores como security-suspicious-activity em 00:00–05:59 UTC)
     const tamperedValue = structuredClone(signedBundle);
-    tamperedValue.events[0].value = tamperedValue.events[0].value.replace('created', 'edited');
+    const targetIdx = tamperedValue.events.findIndex(e => e.value.includes('created'));
+    assert.notEqual(targetIdx, -1, 'Expected bundle to contain a document created event');
+    const originalRawValue = tamperedValue.events[targetIdx].value;
+    tamperedValue.events[targetIdx].value = originalRawValue.replace('created', 'edited');
+    assert.notEqual(tamperedValue.events[targetIdx].value, originalRawValue);
     const tamperedValueResult = await verifyBundle(tamperedValue, trust, wasm);
     assert.equal(tamperedValueResult.integrity, 'FAIL');
     assert.equal(tamperedValueResult.verdict, 'FAIL');
@@ -1147,3 +1169,44 @@ test('auditoria normaliza erros de exportação e assinatura Ed25519 via formatU
     `app/auditoria/page.tsx deve normalizar os 4 fluxos de erro (auto-assinatura, criação, retry e assinatura manual) com formatUiError(error, ...); encontrado: ${formatUiErrorCalls.length}`,
   );
 });
+
+test('audit_export_jobs queue and expiration cleanup queries use indexes without SCAN or USE TEMP B-TREE', () => {
+  const connection = db();
+  const cases = [
+    {
+      label: 'audit_export_jobs queued FIFO dequeue',
+      indexName: 'audit_export_jobs_status_created',
+      sql: "SELECT * FROM audit_export_jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1",
+      params: [],
+    },
+    {
+      label: 'audit_export_jobs expired file cleanup',
+      indexName: 'audit_export_jobs_expires_file',
+      sql: 'SELECT id, file_path FROM audit_export_jobs WHERE expires_at <= ? AND file_path IS NOT NULL',
+      params: [Date.now()],
+    },
+  ];
+
+  for (const { label, indexName, sql, params } of cases) {
+    const plan = connection
+      .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+      .all(...params)
+      .map(row => row.detail)
+      .join('\n');
+    assert.equal(
+      /\bSCAN\b/.test(plan),
+      false,
+      `expected ${label} to avoid table SCAN, got:\n${plan}`,
+    );
+    assert.equal(
+      plan.includes('USE TEMP B-TREE'),
+      false,
+      `expected ${label} to avoid USE TEMP B-TREE, got:\n${plan}`,
+    );
+    assert.ok(
+      plan.includes(indexName),
+      `expected ${label} to use index ${indexName}, got:\n${plan}`,
+    );
+  }
+});
+
