@@ -504,7 +504,7 @@ pub enum PolG1ValidationError {
     UnlistedRegion { region: String },
     /// Setor fora da allowlist estrita [`POL_G1_ALLOWED_SECTORS`].
     UnlistedSector { sector: String },
-    /// Valor em `bps` fora do intervalo fechado `[0, 10_000]`.
+    /// Valor em `bps` fora do intervalo fechado `[1, 10_000]`.
     OutOfRangeBps { field: &'static str, value: u32 },
     /// Soma das participações individuais em `bps` difere de `10_000`.
     InvalidSharesSum { expected: u32, actual: u64 },
@@ -538,7 +538,7 @@ impl std::fmt::Display for PolG1ValidationError {
             Self::OutOfRangeBps { field, value } => {
                 write!(
                     f,
-                    "valor em bps fora do intervalo [0, {POL_G1_BPS_MAX}] em {field}: {value}"
+                    "valor em bps fora do intervalo [1, {POL_G1_BPS_MAX}] em {field}: {value}"
                 )
             }
             Self::InvalidSharesSum { expected, actual } => {
@@ -564,26 +564,26 @@ pub struct PolG1MetricSnapshot {
     pub region: String,
     /// Setor canônico pertencente a [`POL_G1_ALLOWED_SECTORS`].
     pub sector: String,
-    /// Índice HHI de mercado em inteiros `bps` (`0..=10_000`).
+    /// Índice HHI de mercado em inteiros `bps` (`1..=10_000`).
     pub market_hhi_bps: u32,
-    /// Índice HHI de compute em inteiros `bps` (`0..=10_000`).
+    /// Índice HHI de compute em inteiros `bps` (`1..=10_000`).
     pub compute_hhi_bps: u32,
-    /// Índice HHI de dados em inteiros `bps` (`0..=10_000`).
+    /// Índice HHI de dados em inteiros `bps` (`1..=10_000`).
     pub data_hhi_bps: u32,
-    /// Índice HHI de poder de barganha em inteiros `bps` (`0..=10_000`).
+    /// Índice HHI de poder de barganha em inteiros `bps` (`1..=10_000`).
     pub bargaining_power_hhi_bps: u32,
-    /// Participação do maior ator em mercado em inteiros `bps` (`0..=10_000`).
+    /// Participação do maior ator em mercado em inteiros `bps` (`1..=10_000`).
     pub market_top_share_bps: u32,
-    /// Participação do maior ator em compute em inteiros `bps` (`0..=10_000`).
+    /// Participação do maior ator em compute em inteiros `bps` (`1..=10_000`).
     pub compute_top_share_bps: u32,
-    /// Participação do maior ator em dados em inteiros `bps` (`0..=10_000`).
+    /// Participação do maior ator em dados em inteiros `bps` (`1..=10_000`).
     pub data_top_share_bps: u32,
-    /// Participação do maior ator em poder de barganha em inteiros `bps` (`0..=10_000`).
+    /// Participação do maior ator em poder de barganha em inteiros `bps` (`1..=10_000`).
     pub bargaining_power_top_share_bps: u32,
 }
 
 impl PolG1MetricSnapshot {
-    /// Valida de forma fail-closed allowlists de `region`/`sector` e limites `0..=10_000` em `bps`.
+    /// Valida de forma fail-closed allowlists de `region`/`sector` e limites `1..=10_000` em `bps`.
     pub fn validate(&self) -> Result<(&'static str, &'static str), PolG1ValidationError> {
         let region = validate_pol_g1_region(&self.region)?;
         let sector = validate_pol_g1_sector(&self.sector)?;
@@ -601,7 +601,7 @@ impl PolG1MetricSnapshot {
                 self.bargaining_power_top_share_bps,
             ),
         ] {
-            if value > POL_G1_BPS_MAX {
+            if value == 0 || value > POL_G1_BPS_MAX {
                 return Err(PolG1ValidationError::OutOfRangeBps { field, value });
             }
         }
@@ -645,13 +645,13 @@ impl PolG1OtlpInstruments {
             hhi_bps: meter
                 .u64_gauge(POL_G1_HHI_BPS_METRIC)
                 .with_description(
-                    "Índice HHI POL-G1 em inteiros bps [0, 10000], rotulado por service, region, sector e dimension.",
+                    "Índice HHI POL-G1 em inteiros bps [1, 10000], rotulado por service, region, sector e dimension.",
                 )
                 .build(),
             top_share_bps: meter
                 .u64_gauge(POL_G1_TOP_SHARE_BPS_METRIC)
                 .with_description(
-                    "Participação do maior ator POL-G1 em inteiros bps [0, 10000], rotulada por service, region, sector e dimension.",
+                    "Participação do maior ator POL-G1 em inteiros bps [1, 10000], rotulada por service, region, sector e dimension.",
                 )
                 .build(),
             snapshot_rejections_total: meter
@@ -737,7 +737,7 @@ pub fn validate_pol_g1_sector(sector: &str) -> Result<&'static str, PolG1Validat
         })
 }
 
-/// Calcula o índice HHI em inteiros `bps` (`0..=10_000`) a partir de participações em `bps`.
+/// Calcula o índice HHI em inteiros `bps` (`1..=10_000`) a partir de participações em `bps` (`1..=10_000`).
 pub fn compute_pol_g1_hhi_bps(shares_bps: &[u32]) -> Result<u32, PolG1ValidationError> {
     if shares_bps.is_empty() {
         return Err(PolG1ValidationError::EmptyShares);
@@ -746,7 +746,7 @@ pub fn compute_pol_g1_hhi_bps(shares_bps: &[u32]) -> Result<u32, PolG1Validation
     let mut total: u64 = 0;
     let mut sum_sq: u128 = 0;
     for &share in shares_bps {
-        if share > POL_G1_BPS_MAX {
+        if share == 0 || share > POL_G1_BPS_MAX {
             return Err(PolG1ValidationError::OutOfRangeBps {
                 field: "shares_bps",
                 value: share,
