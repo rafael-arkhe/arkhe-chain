@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import math
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, NotRequired, Protocol, TypedDict, runtime_checkable
 
@@ -31,6 +32,7 @@ TAU_STATUS_VALUES = (
     "NÃO ENCONTRADO",
 )
 ACAL_CONTROL_TRANSITIONS = ("Idle", "Acquire", "Maintain", "Shift", "Contested")
+ACAL_CONTROL_TRANSITIONS_SET = frozenset(ACAL_CONTROL_TRANSITIONS)
 ACAL_MODELING_SCOPES = ("ProcessDynamics", "StaticParametersOnly")
 ACAL_LESION_MODES = (
     "none",
@@ -167,6 +169,301 @@ class AcalTelemetryPayload(TypedDict):
     broadcast_event: AcalBroadcastEventPayload
     focus_dwell_steps: int
     focus_transitions_tracked: int
+
+
+class SelfModelStateSnapshot(TypedDict, total=False):
+    """Contrato serializado de snapshot aceito por `SelfModel.restore_state`."""
+
+    workspace: list[Any]
+    attention_schema_active: bool
+    process_self_model_active: bool
+    broadcast_active: bool
+    metacognition_active: bool
+    step_index: int
+    updates_processed: int
+    tracked_focus_id: str | None
+    last_actual_focus_id: str | None
+    tracked_competitors: int
+    estimated_focus_share_bps: float
+    estimated_competition_bps: float
+    focus_dwell_steps: int
+    focus_transitions_tracked: int
+    estimated_transition: str
+    last_process_confidence_bps: int | None
+    noise_threshold: float
+    unregulated_noise_drift: float
+    last_effective_noise: float
+    monitored_events: int
+    access_markers_emitted: int
+    last_observation: AcalProcessObservationPayload | None
+    last_broadcast_event: AcalBroadcastEventPayload | None
+    last_task_domain_id: str | None
+    last_task_schema_digest: str | None
+    observed_task_schemas: dict[str, str]
+    run_index: int
+    max_history_entries: int
+    longitudinal_history: list[dict[str, Any]]
+    self_modification_history: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class _ValidatedSelfModelState:
+    """Staging imutável pronto para commit atômico em `SelfModel.restore_state`."""
+
+    workspace: list[Any]
+    attention_schema_active: bool
+    process_self_model_active: bool
+    broadcast_active: bool
+    metacognition_active: bool
+    step_index: int
+    updates_processed: int
+    tracked_focus_id: str | None
+    last_actual_focus_id: str | None
+    tracked_competitors: int
+    estimated_focus_share_bps: float
+    estimated_competition_bps: float
+    focus_dwell_steps: int
+    focus_transitions_tracked: int
+    estimated_transition: str
+    last_process_confidence_bps: int | None
+    noise_threshold: float
+    unregulated_noise_drift: float
+    last_effective_noise: float
+    monitored_events: int
+    access_markers_emitted: int
+    last_observation: Any
+    last_broadcast_event: Any
+    last_task_domain_id: str | None
+    last_task_schema_digest: str | None
+    observed_task_schemas: dict[str, str]
+    run_index: int
+    max_history_entries: int
+    history: list[SelfModelHistoryEntry]
+    self_modification_history: list[dict[str, Any]]
+
+
+def _require_strict_bool(state: dict[str, Any], key: str, default: bool) -> bool:
+    if key not in state:
+        return default
+    value = state[key]
+    if type(value) is not bool:
+        raise ValueError(
+            f"{key} restaurado deve ser bool estrito (recebido {type(value).__name__})"
+        )
+    return value
+
+
+def _require_non_negative_int(state: dict[str, Any], key: str, default: int = 0) -> int:
+    if key not in state:
+        return default
+    value = state[key]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{key} restaurado deve ser inteiro >= 0")
+    return value
+
+
+def _require_finite_float(
+    state: dict[str, Any],
+    key: str,
+    default: float,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    strictly_positive: bool = False,
+) -> float:
+    if key not in state:
+        return default
+    raw = state[key]
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"{key} restaurado deve ser número finito (int ou float)")
+    try:
+        value = float(raw)
+    except OverflowError as exc:
+        raise ValueError(f"{key} restaurado excede limite finito de float") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"{key} restaurado deve ser finito")
+    if strictly_positive and value <= 0.0:
+        raise ValueError(f"{key} restaurado deve ser > 0.0")
+    if min_value is not None and value < min_value:
+        raise ValueError(f"{key} restaurado deve ser >= {min_value}")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{key} restaurado deve ser <= {max_value}")
+    return value
+
+
+def _require_optional_str(state: dict[str, Any], key: str) -> str | None:
+    if key not in state or state[key] is None:
+        return None
+    value = state[key]
+    if not isinstance(value, str):
+        raise ValueError(f"{key} restaurado deve ser str ou None")
+    return value
+
+
+def _require_optional_dict(state: dict[str, Any], key: str) -> dict[str, Any] | None:
+    if key not in state or state[key] is None:
+        return None
+    value = state[key]
+    if not isinstance(value, dict):
+        raise ValueError(f"{key} restaurado deve ser dict ou None")
+    return copy.deepcopy(value)
+
+
+def _validate_self_model_state(
+    state: Any,
+    default_max_history: int,
+) -> _ValidatedSelfModelState:
+    """Valida e materializa em staging todo o snapshot de `SelfModel` (fail-closed)."""
+    if not isinstance(state, dict):
+        raise ValueError("state restaurado deve ser um dicionário válido")
+
+    raw_workspace = state.get("workspace", []) if "workspace" in state else []
+    if not isinstance(raw_workspace, list):
+        raise ValueError("workspace restaurado deve ser uma lista")
+    workspace = copy.deepcopy(raw_workspace)
+
+    attention_schema_active = _require_strict_bool(state, "attention_schema_active", True)
+    process_self_model_active = _require_strict_bool(state, "process_self_model_active", True)
+    broadcast_active = _require_strict_bool(state, "broadcast_active", True)
+    metacognition_active = _require_strict_bool(state, "metacognition_active", True)
+
+    step_index = _require_non_negative_int(state, "step_index", 0)
+    updates_processed = _require_non_negative_int(state, "updates_processed", 0)
+    tracked_competitors = _require_non_negative_int(state, "tracked_competitors", 0)
+    focus_dwell_steps = _require_non_negative_int(state, "focus_dwell_steps", 0)
+    focus_transitions_tracked = _require_non_negative_int(state, "focus_transitions_tracked", 0)
+    monitored_events = _require_non_negative_int(state, "monitored_events", 0)
+    access_markers_emitted = _require_non_negative_int(state, "access_markers_emitted", 0)
+    run_index = _require_non_negative_int(state, "run_index", 0)
+
+    tracked_focus_id = _require_optional_str(state, "tracked_focus_id")
+    last_actual_focus_id = _require_optional_str(state, "last_actual_focus_id")
+    last_task_domain_id = _require_optional_str(state, "last_task_domain_id")
+    last_task_schema_digest = _require_optional_str(state, "last_task_schema_digest")
+
+    estimated_focus_share_bps = _require_finite_float(
+        state,
+        "estimated_focus_share_bps",
+        0.0,
+        min_value=0.0,
+        max_value=10_000.0,
+    )
+    estimated_competition_bps = _require_finite_float(
+        state,
+        "estimated_competition_bps",
+        0.0,
+        min_value=0.0,
+        max_value=10_000.0,
+    )
+    noise_threshold = _require_finite_float(
+        state,
+        "noise_threshold",
+        DERIVED_NOISE_THRESHOLD,
+        strictly_positive=True,
+    )
+    unregulated_noise_drift = _require_finite_float(
+        state,
+        "unregulated_noise_drift",
+        0.0,
+        min_value=0.0,
+    )
+    last_effective_noise = _require_finite_float(
+        state,
+        "last_effective_noise",
+        0.0,
+        min_value=0.0,
+    )
+
+    if "estimated_transition" in state:
+        raw_transition = state["estimated_transition"]
+        if (
+            not isinstance(raw_transition, str)
+            or raw_transition not in ACAL_CONTROL_TRANSITIONS_SET
+        ):
+            raise ValueError(f"estimated_transition restaurado inválido: {raw_transition!r}")
+        estimated_transition = raw_transition
+    else:
+        estimated_transition = "Idle"
+
+    raw_conf = state.get("last_process_confidence_bps")
+    if raw_conf is not None and (
+        isinstance(raw_conf, bool) or not isinstance(raw_conf, int) or not (0 <= raw_conf <= 10_000)
+    ):
+        raise ValueError(
+            "last_process_confidence_bps restaurado deve ser None ou inteiro em [0, 10000]"
+        )
+
+    last_observation = _require_optional_dict(state, "last_observation")
+    last_broadcast_event = _require_optional_dict(state, "last_broadcast_event")
+
+    observed_task_schemas: dict[str, str] = {}
+    if "observed_task_schemas" in state:
+        raw_schemas = state["observed_task_schemas"]
+        if not isinstance(raw_schemas, dict):
+            raise ValueError("observed_task_schemas restaurado deve ser dict[str, str]")
+        for k, v in raw_schemas.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise ValueError("observed_task_schemas restaurado exige chaves e valores str")
+            observed_task_schemas[k] = v
+
+    raw_limit = (
+        state["max_history_entries"] if "max_history_entries" in state else default_max_history
+    )
+    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+        raise ValueError("max_history_entries restaurado deve ser inteiro >= 1")
+    max_history_entries = raw_limit
+
+    raw_history = state["longitudinal_history"] if "longitudinal_history" in state else []
+    if not isinstance(raw_history, list):
+        raise ValueError("longitudinal_history restaurado deve ser uma lista")
+    history_window: deque[SelfModelHistoryEntry] = deque(maxlen=max_history_entries)
+    for item in raw_history:
+        history_window.append(SelfModelHistoryEntry.from_dict(item))
+
+    raw_self_mod_history = (
+        state["self_modification_history"] if "self_modification_history" in state else []
+    )
+    if not isinstance(raw_self_mod_history, list):
+        raise ValueError("self_modification_history restaurado deve ser uma lista")
+    self_mod_window: deque[dict[str, Any]] = deque(maxlen=max_history_entries)
+    for item in raw_self_mod_history:
+        if not isinstance(item, dict):
+            raise ValueError("self_modification_history restaurado exige dicionários válidos")
+        self_mod_window.append(item)
+    self_modification_history = [copy.deepcopy(item) for item in self_mod_window]
+
+    return _ValidatedSelfModelState(
+        workspace=workspace,
+        attention_schema_active=attention_schema_active,
+        process_self_model_active=process_self_model_active,
+        broadcast_active=broadcast_active,
+        metacognition_active=metacognition_active,
+        step_index=step_index,
+        updates_processed=updates_processed,
+        tracked_focus_id=tracked_focus_id,
+        last_actual_focus_id=last_actual_focus_id,
+        tracked_competitors=tracked_competitors,
+        estimated_focus_share_bps=estimated_focus_share_bps,
+        estimated_competition_bps=estimated_competition_bps,
+        focus_dwell_steps=focus_dwell_steps,
+        focus_transitions_tracked=focus_transitions_tracked,
+        estimated_transition=estimated_transition,
+        last_process_confidence_bps=raw_conf,
+        noise_threshold=noise_threshold,
+        unregulated_noise_drift=unregulated_noise_drift,
+        last_effective_noise=last_effective_noise,
+        monitored_events=monitored_events,
+        access_markers_emitted=access_markers_emitted,
+        last_observation=last_observation,
+        last_broadcast_event=last_broadcast_event,
+        last_task_domain_id=last_task_domain_id,
+        last_task_schema_digest=last_task_schema_digest,
+        observed_task_schemas=observed_task_schemas,
+        run_index=run_index,
+        max_history_entries=max_history_entries,
+        history=list(history_window),
+        self_modification_history=self_modification_history,
+    )
 
 
 @runtime_checkable

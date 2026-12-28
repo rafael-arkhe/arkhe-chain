@@ -125,3 +125,49 @@ def test_registry_capture_layers_and_requires_capture_state():
         registry.restore_layers({"layer_a": {"step": 1}, "legacy": {"step": 2}})
     assert layer_a.restore_calls == 0
     assert layer_a.state == {"step": 3}
+
+
+def test_registry_restore_layers_preserves_self_model_state_on_failure():
+    """Consumidor multi-camada: falha em SelfModel.restore_state não deixa estado rasgado."""
+    from arkhe_runtime.self_model import SelfModel
+
+    layer_a = StatefulLayer({"step": 10})
+    self_model = SelfModel(identity="registry-atomic-node", max_history_entries=4)
+    self_model.broadcast(
+        [
+            {
+                "kind": "telemetry",
+                "value": "baseline",
+                "salience": 0.8,
+                "noise_level": 0.08,
+            }
+        ]
+    )
+    baseline_self_model_state = self_model.capture_state()
+
+    registry = Registry()
+    registry.register("layer_a", layer_a)
+    registry.register("self_model", self_model)
+
+    tampered_self_model = copy.deepcopy(baseline_self_model_state)
+    tampered_self_model["step_index"] = 777
+    tampered_self_model["attention_schema_active"] = False
+    tampered_self_model["broadcast_active"] = False
+    tampered_self_model["noise_threshold"] = 0.5
+    tampered_self_model["longitudinal_history"] = [
+        {
+            "run_index": 0,
+            "step_index": 0,
+            "modeling_scope": "ProcessDynamics",
+            "calibration_confidence_bps": 5000,
+            "observed_domain_count": 0,
+            "state_digest": "invalid-digest",
+        }
+    ]
+
+    with pytest.raises(ValueError, match="state_digest"):
+        registry.restore_layers({"layer_a": {"step": 99}, "self_model": tampered_self_model})
+
+    # Camada anterior compensada pelo Registry e própria camada self_model sem torn state.
+    assert layer_a.state["step"] == 10
+    assert self_model.capture_state() == baseline_self_model_state
