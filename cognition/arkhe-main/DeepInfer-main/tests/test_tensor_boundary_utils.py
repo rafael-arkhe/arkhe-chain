@@ -13,10 +13,10 @@ Compila os headers e fontes C++20 reais (`csrc/tensor_boundary_utils.hpp`, `csrc
   fatiado/não-contíguo ou 2D, retornando arrays NumPy donos da própria memória;
 - `Scheduler::process_outputs` rejeita `accepted_token_ids`/`output_token_ids` não-contíguos, CUDA,
   `dtype` incompatível e `num_output_tokens > scheduled_seqs.size()`;
-- `SchedulerOutputs` (`scheduler.hpp` + `pybind_scheduler.cpp`) possui vetores próprios
-  `clone_states`/`clone_blocks`/`zero_states` e retorna arrays NumPy donos da memória via
-  `make_owned_py_array` que sobrevivem a novo `schedule()` e à destruição de `SchedulerOutputs`
-  sob ASan+UBSan sem UAF nem clobber;
+- `SchedulerOutputs` (`csrc/engine/scheduler.hpp` + `csrc/engine/pybind_scheduler.cpp`) retém
+  snapshots imutáveis via `std::shared_ptr<const std::vector<int>>` em `py::capsule` com views
+  `py::array_t<int>` read-only zero-copy que sobrevivem sob ASAN após `del SchedulerOutputs` e após
+  `clear()`/destruição do `Scheduler`;
 - `Scheduler::fork_seq` exige `py::array_t<int32_t, c_style | forcecast>` 1D, rejeita arrays 2D ou
   buffers inválidos/nulos e copia com segurança arrays strided 1D após materialização C-contiguous;
 - `clone_and_zero_states_and_blocks` rejeita `states`/`blocks` não-contíguos e `src`/`dst` fora de
@@ -650,20 +650,41 @@ enum class return_value_policy { reference };
 struct buffer_info {
     void *ptr = nullptr;
     ssize_t itemsize = 0;
+    std::string format;
     ssize_t size = 0;
     ssize_t ndim = 0;
     std::vector<ssize_t> shape;
     std::vector<ssize_t> strides;
+    bool readonly = false;
 
     buffer_info() = default;
     template <typename T>
-    buffer_info(T *p, size_t n, bool = false)
+    buffer_info(T *p, size_t n, bool ro = false)
         : ptr(const_cast<std::remove_const_t<T> *>(p)),
           itemsize(sizeof(T)),
           size(static_cast<ssize_t>(n)),
           ndim(1),
           shape{static_cast<ssize_t>(n)},
-          strides{static_cast<ssize_t>(sizeof(T))} {}
+          strides{static_cast<ssize_t>(sizeof(T))},
+          readonly(ro) {}
+    buffer_info(const void *p, ssize_t item_sz, std::string fmt, ssize_t dims, std::vector<ssize_t> sh, std::vector<ssize_t> st,
+        bool ro = true)
+        : ptr(const_cast<void *>(p)),
+          itemsize(item_sz),
+          format(std::move(fmt)),
+          ndim(dims),
+          shape(std::move(sh)),
+          strides(std::move(st)),
+          readonly(ro) {
+        ssize_t total = shape.empty() ? 0 : 1;
+        for (ssize_t d : shape) total *= d;
+        size = total;
+    }
+};
+
+template <typename T>
+struct format_descriptor {
+    static std::string format() { return "i"; }
 };
 
 struct array {
@@ -824,6 +845,20 @@ public:
           uses_external_(true),
           external_ptr_(ptr),
           base_(std::move(base)) {}
+    array_t(const buffer_info &info, capsule base)
+        : object(false),
+          shape_(info.shape),
+          strides_(info.strides),
+          valid_(true),
+          uses_external_(true),
+          external_ptr_(static_cast<const T *>(info.ptr)),
+          readonly_(info.readonly),
+          base_(std::move(base)) {}
+    explicit array_t(std::vector<ssize_t> shape)
+        : object(false),
+          shape_(std::move(shape)),
+          strides_(default_c_strides(shape_)),
+          valid_(true) {}
 
     template <int OtherFlags, std::enable_if_t<OtherFlags != ExtraFlags, int> = 0>
     array_t(const array_t<T, OtherFlags> &other)
@@ -836,6 +871,7 @@ public:
           custom_info_(other.custom_info_),
           uses_external_(other.uses_external_),
           external_ptr_(other.external_ptr_),
+          readonly_(other.readonly_),
           base_(other.base_) {}
 
     static array_t make_strided(std::vector<T> backing, std::vector<ssize_t> shape, std::vector<ssize_t> strides) {
@@ -874,7 +910,12 @@ public:
     explicit operator bool() const { return valid_; }
 
     const T *data() const { return uses_external_ ? external_ptr_ : data_.data(); }
-    T *mutable_data() { return uses_external_ ? const_cast<T *>(external_ptr_) : data_.data(); }
+    T *mutable_data() {
+        TORCH_CHECK(!readonly_, "FAIL_CLOSED: cannot obtain mutable_data() on read-only array");
+        return uses_external_ ? const_cast<T *>(external_ptr_) : data_.data();
+    }
+    bool writeable() const { return !readonly_; }
+    bool has_capsule_owner() const { return static_cast<bool>(base_.owner_); }
     ssize_t size() const {
         if (has_custom_info_ || uses_external_ || !strides_.empty()) {
             if (shape_.empty()) return 0;
@@ -899,6 +940,7 @@ public:
         info.ndim = static_cast<ssize_t>(shape_.size());
         info.shape = shape_;
         info.strides = strides_.empty() ? default_c_strides(shape_) : strides_;
+        info.readonly = readonly_;
         return info;
     }
 
@@ -926,6 +968,7 @@ private:
     buffer_info custom_info_{};
     bool uses_external_ = false;
     const T *external_ptr_ = nullptr;
+    bool readonly_ = false;
     capsule base_{};
 };
 
@@ -953,15 +996,14 @@ struct arg {
     }
 };
 
-template <typename T, typename Holder = std::unique_ptr<T>>
+template <typename T>
+struct PropertyRegistry {
+    static inline std::unordered_map<std::string, std::function<array_t<int>(const T &)>> int_array_getters;
+};
+
+template <typename T, typename... Options>
 class class_ {
 public:
-    using ArrayIntGetter = std::function<array_t<int>(const T &)>;
-    static std::unordered_map<std::string, ArrayIntGetter> &array_int_getters() {
-        static std::unordered_map<std::string, ArrayIntGetter> reg;
-        return reg;
-    }
-
     class_(module &, const char *) {}
 
     template <typename... Args>
@@ -987,7 +1029,7 @@ public:
     template <typename Getter, typename... Extra>
     class_ &def_property_readonly(const char *name, Getter &&getter, Extra &&...) {
         if constexpr (std::is_invocable_r_v<array_t<int>, Getter, const T &>) {
-            array_int_getters()[name] = ArrayIntGetter(std::forward<Getter>(getter));
+            PropertyRegistry<T>::int_array_getters[name] = std::forward<Getter>(getter);
         }
         return *this;
     }
@@ -4278,67 +4320,26 @@ def test_block_manager_mutex_acquire_exception_safety(tmp_path: Path) -> None:
     assert "int unlock_nothrow_() noexcept" in lockable_src
 
 
-_SCHEDULER_OUTPUTS_OWNED_HARNESS_CPP = r"""
+_SCHEDULER_OUTPUTS_CAPSULE_HARNESS_CPP = r"""
 #include <cstdint>
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <vector>
 
 #include "engine/scheduler.hpp"
 #include "engine/zos.hpp"
 
-static_assert(!std::is_reference_v<decltype(SchedulerOutputs::clone_states)>,
-    "SchedulerOutputs::clone_states must be an owned std::vector<int>, not a borrowed reference");
-static_assert(!std::is_reference_v<decltype(SchedulerOutputs::clone_blocks)>,
-    "SchedulerOutputs::clone_blocks must be an owned std::vector<int>, not a borrowed reference");
-static_assert(!std::is_reference_v<decltype(SchedulerOutputs::zero_states)>,
-    "SchedulerOutputs::zero_states must be an owned std::vector<int>, not a borrowed reference");
-
 namespace deepinfer::engine {
+
 void pybind_engine_scheduler(pybind11::module &engine);
+
 void update_metadata_for_sampling_zos(::SchedulerOutputs &, const std::vector<::SequenceMetadata *> &, const torch::Tensor &,
     const torch::Tensor &, int) {}
+
 } // namespace deepinfer::engine
-
-static SequencePtr make_prompted_seq(int64_t seq_id, const std::string &req_id, std::vector<int> blocks, int state_id) {
-    SequenceInit init;
-    init.request.request_id = req_id;
-    init.request.seq_id = seq_id;
-    init.request.arrival_time = 1.0;
-    init.input.tokens = SequenceData(std::vector<int>{10, 20, 30});
-    init.input.compressed_tokens = SequenceData(std::vector<int>{1, 2, 3});
-    init.cache.block_size = 16;
-    init.cache.block_table = std::move(blocks);
-    init.cache.state_id = state_id;
-    init.schedule.schedulable = true;
-    init.generation.params = py::object(false);
-    init.generation.params.int_attrs_["max_tokens"] = 16;
-    init.generation.params.int_attrs_["top_logprobs"] = 0;
-    init.generation.params.bool_attrs_["ignore_eos"] = false;
-    init.generation.params.bool_attrs_["prompt_logprobs"] = false;
-    auto seq = std::make_shared<Sequence>(std::move(init));
-    seq->schedule.status = SequenceStatus::WAITING;
-    seq->cache.num_tokens = 2;
-    return seq;
-}
-
-static py::object make_sched_cfg() {
-    py::object cfg(false);
-    cfg.int_attrs_["max_model_len"] = 128;
-    cfg.int_attrs_["runtime_max_model_len"] = 128;
-    cfg.int_attrs_["max_num_batched_tokens"] = 64;
-    cfg.int_attrs_["max_num_seqs"] = 8;
-    cfg.bool_attrs_["stop_preempted_request"] = true;
-    cfg.bool_attrs_["chunked_prefill"] = false;
-    cfg.int_attrs_["engine_type"] = static_cast<int>(EngineType::COMPLETION);
-    cfg.int_attrs_["prefill_attempt_interval"] = 1;
-    cfg.int_attrs_["prefill_any_attempt_interval"] = 1;
-    return cfg;
-}
 
 static void expect_fail_closed(const std::string &label, const std::function<void()> &fn) {
     bool threw = false;
@@ -4349,166 +4350,191 @@ static void expect_fail_closed(const std::string &label, const std::function<voi
         threw = true;
         msg = e.what();
     }
-    if (!threw || msg.find("FAIL_CLOSED") == std::string::npos) {
-        std::cerr << "EXPECTED FAIL_CLOSED for " << label << ", got threw=" << threw << " msg=" << msg << "\n";
+    if (!threw) {
+        std::cerr << "EXPECTED FAIL_CLOSED exception for " << label << " but succeeded\n";
+        std::exit(1);
+    }
+    if (msg.find("FAIL_CLOSED") == std::string::npos) {
+        std::cerr << "EXPECTED FAIL_CLOSED in exception for " << label << ", got: " << msg << "\n";
         std::exit(1);
     }
 }
 
+static py::object make_scheduler_config() {
+    py::object cfg(false);
+    cfg.int_attrs_["max_model_len"] = 128;
+    cfg.int_attrs_["runtime_max_model_len"] = 128;
+    cfg.int_attrs_["max_num_batched_tokens"] = 64;
+    cfg.int_attrs_["max_num_seqs"] = 8;
+    cfg.bool_attrs_["stop_preempted_request"] = false;
+    cfg.bool_attrs_["chunked_prefill"] = false;
+    cfg.int_attrs_["engine_type"] = 0;
+    cfg.int_attrs_["prefill_attempt_interval"] = 1;
+    cfg.int_attrs_["prefill_any_attempt_interval"] = 1;
+    return cfg;
+}
+
 int main() {
-    pybind11::class_<SchedulerOutputs>::array_int_getters().clear();
-    pybind11::module mod;
+    // 1. Register real pybind_scheduler.cpp bindings and verify all three properties are registered.
+    py::PropertyRegistry<SchedulerOutputs>::int_array_getters.clear();
+    py::module mod;
     deepinfer::engine::pybind_engine_scheduler(mod);
 
-    const auto &getters = pybind11::class_<SchedulerOutputs>::array_int_getters();
+    auto &getters = py::PropertyRegistry<SchedulerOutputs>::int_array_getters;
     for (const char *prop : {"clone_states", "clone_blocks", "zero_states"}) {
         if (getters.find(prop) == getters.end()) {
-            std::cerr << "pybind_scheduler.cpp did not register owned array_t<int> property: " << prop << "\n";
+            std::cerr << "missing registered SchedulerOutputs property: " << prop << "\n";
             return 1;
         }
     }
-    const auto &get_clone_states = getters.at("clone_states");
-    const auto &get_clone_blocks = getters.at("clone_blocks");
-    const auto &get_zero_states = getters.at("zero_states");
 
-    // 1. Real Scheduler::schedule() step 1 produces non-empty clone_states & clone_blocks;
-    //    retain arrays across step 2 schedule() AND destruction of SchedulerOutputs (checked under ASan+UBSan).
-    auto bm = std::make_shared<BlockManager>(16);
-    auto sm = std::make_shared<BlockManager>(16);
-    auto pg = std::make_shared<c10d::ProcessGroup>();
-    std::vector<int> engram_tbl;
-    Scheduler sched(16, bm, sm, /*eos=*/2, pg, make_sched_cfg(), /*truncate_len=*/0, /*lookahead=*/0,
-        /*prefill_max_sum_seqlen_k=*/128, nullptr, engram_tbl, /*cp_size=*/1, /*vocab_size=*/100, /*log_stats=*/false);
-    sched.nextn = 0;
-
-    auto blks = bm->allocate_nolock(1);
-    bm->pin_blocks(blks); // ref_count == 2 -> forces copy-on-write clone_blocks in _schedule_decode
-    auto sts = sm->allocate_nolock(1);
-    sm->pin_blocks(sts); // ref_count == 2 -> forces _clone_state_for_seq in _schedule_decode
-
-    auto seq1 = make_prompted_seq(1, "req-clone-1", blks, sts[0]);
-    sched.prompted.emplace_back(seq1, true);
-
-    SequenceMetadataPool pool;
-    py::array_t<int> retained_clone_states;
-    py::array_t<int> retained_clone_blocks;
-    py::array_t<int> retained_zero_states;
-    int expected_state_src = sts[0];
-    int expected_state_dst = -1;
-    int expected_block_src = blks[0];
-    int expected_block_dst = -1;
-
+    // 2. Non-empty snapshots: verify zero-copy pointer identity, read-only flag, refcount bump,
+    //    survival after `del SchedulerOutputs` + Scheduler clear/destruction under ASAN, and clean release.
+    std::weak_ptr<const std::vector<int>> weak_clone_states;
+    std::weak_ptr<const std::vector<int>> weak_clone_blocks;
+    std::weak_ptr<const std::vector<int>> weak_zero_states;
     {
-        auto tup1 = sched.schedule(&pool);
-        const auto &out1_ptr = tup1.get<std::unique_ptr<SchedulerOutputs>>(1);
-        const SchedulerOutputs &out1 = *out1_ptr;
+        py::array_t<int> arr_clone_states;
+        py::array_t<int> arr_clone_blocks;
+        py::array_t<int> arr_zero_states;
+        {
+            auto bm = std::make_shared<BlockManager>(16);
+            auto sm = std::make_shared<BlockManager>(16);
+            auto pg = std::make_shared<c10d::ProcessGroup>();
+            std::vector<int> engram_tbl;
+            Scheduler sched(16, bm, sm, /*eos=*/2, pg, make_scheduler_config(), /*truncate_len=*/0, /*lookahead=*/0,
+                /*prefill_max_sum_seqlen_k=*/128, nullptr, engram_tbl, /*cp_size=*/1, /*vocab_size=*/100, /*log_stats=*/false);
 
-        if (out1.clone_states.size() != 2 || out1.clone_blocks.size() != 2) {
-            std::cerr << "expected step 1 to populate clone_states and clone_blocks, got sizes "
-                      << out1.clone_states.size() << ", " << out1.clone_blocks.size() << "\n";
-            return 1;
-        }
-        expected_state_dst = out1.clone_states[1];
-        expected_block_dst = out1.clone_blocks[1];
+            sched.clone_states = {1, 2, 3, 0};
+            sched.clone_blocks = {2, 3, 1, 0};
+            sched.zero_states = {0, 2, 3};
 
-        // Extract arrays via real pybind_scheduler.cpp property lambdas.
-        retained_clone_states = get_clone_states(out1);
-        retained_clone_blocks = get_clone_blocks(out1);
-        retained_zero_states = get_zero_states(out1);
+            auto outputs = sched._make_outputs({}, /*prompt_run=*/false, /*num_batched_tokens=*/0, {}, {}, {}, 0);
+            weak_clone_states = outputs->clone_states;
+            weak_clone_blocks = outputs->clone_blocks;
+            weak_zero_states = outputs->zero_states;
 
-        // Execute a second schedule() call (clears & reuses Scheduler's internal scratch vectors).
-        auto tup2 = sched.schedule(&pool);
-        const auto &out2_ptr = tup2.get<std::unique_ptr<SchedulerOutputs>>(1);
-        if (!out2_ptr->clone_states.empty() || !out2_ptr->clone_blocks.empty()) {
-            std::cerr << "expected step 2 to have empty clone_states/clone_blocks after COW\n";
-            return 1;
-        }
+            // Mutate/clear Scheduler scratch vectors (simulating next schedule() step) before accessing properties.
+            sched.clone_states.assign(64, 999);
+            sched.clone_states.clear();
+            sched.clone_states.shrink_to_fit();
+            sched.clone_blocks.assign(64, 888);
+            sched.clone_blocks.clear();
+            sched.clone_blocks.shrink_to_fit();
+            sched.zero_states.assign(64, 777);
+            sched.zero_states.clear();
+            sched.zero_states.shrink_to_fit();
 
-        // Verify out1 itself was NOT clobbered by step 2 schedule().
-        auto re_read_states = get_clone_states(out1);
-        auto re_read_blocks = get_clone_blocks(out1);
-        if (re_read_states.ndim() != 2 || re_read_states.shape()[0] != 1 || re_read_states.shape()[1] != 2 ||
-            re_read_states.data()[0] != expected_state_src || re_read_states.data()[1] != expected_state_dst) {
-            std::cerr << "SchedulerOutputs::clone_states was clobbered by subsequent schedule()\n";
-            return 1;
-        }
-        if (re_read_blocks.ndim() != 2 || re_read_blocks.shape()[0] != 1 || re_read_blocks.shape()[1] != 2 ||
-            re_read_blocks.data()[0] != expected_block_src || re_read_blocks.data()[1] != expected_block_dst) {
-            std::cerr << "SchedulerOutputs::clone_blocks was clobbered by subsequent schedule()\n";
-            return 1;
-        }
+            const int *expected_cs_ptr = outputs->clone_states->data();
+            const int *expected_cb_ptr = outputs->clone_blocks->data();
+            const int *expected_zs_ptr = outputs->zero_states->data();
 
-        // Release pooled SequenceMetadata instances cleanly.
-        for (const auto &tup : {tup1, tup2}) {
-            const auto &meta_list = tup.get<py::list>(0);
-            py::iterable batch;
-            for (const auto &item : meta_list.items) batch.items.push_back(item);
-            pool.release(batch);
-            for (const auto &item : meta_list.items) {
-                ::operator delete(item.cast<SequenceMetadata *>());
+            arr_clone_states = getters.at("clone_states")(*outputs);
+            arr_clone_blocks = getters.at("clone_blocks")(*outputs);
+            arr_zero_states = getters.at("zero_states")(*outputs);
+
+            // Zero-copy pointer equality against SchedulerOutputs snapshot storage.
+            if (arr_clone_states.data() != expected_cs_ptr || arr_clone_blocks.data() != expected_cb_ptr ||
+                arr_zero_states.data() != expected_zs_ptr) {
+                std::cerr << "SchedulerOutputs arrays are not zero-copy views of shared_ptr snapshots!\n";
+                return 1;
             }
+
+            // Read-only flag enforced on both array and buffer_info; mutable_data() must fail closed.
+            if (arr_clone_states.writeable() || arr_clone_blocks.writeable() || arr_zero_states.writeable()) {
+                std::cerr << "SchedulerOutputs arrays must be read-only (writeable == false)!\n";
+                return 1;
+            }
+            if (!arr_clone_states.request().readonly || !arr_clone_blocks.request().readonly || !arr_zero_states.request().readonly) {
+                std::cerr << "buffer_info.readonly must be true for SchedulerOutputs arrays!\n";
+                return 1;
+            }
+            expect_fail_closed("clone_states mutable_data on read-only array", [&] { (void)arr_clone_states.mutable_data(); });
+            expect_fail_closed("clone_blocks mutable_data on read-only array", [&] { (void)arr_clone_blocks.mutable_data(); });
+            expect_fail_closed("zero_states mutable_data on read-only array", [&] { (void)arr_zero_states.mutable_data(); });
+
+            // Capsule must retain shared_ptr ownership (use_count >= 2 while SchedulerOutputs is still alive).
+            if (!arr_clone_states.has_capsule_owner() || !arr_clone_blocks.has_capsule_owner() || !arr_zero_states.has_capsule_owner()) {
+                std::cerr << "SchedulerOutputs arrays are missing an owning py::capsule!\n";
+                return 1;
+            }
+            if (outputs->clone_states.use_count() < 2 || outputs->clone_blocks.use_count() < 2 || outputs->zero_states.use_count() < 2) {
+                std::cerr << "py::capsule did not increment shared_ptr refcount!\n";
+                return 1;
+            }
+
+            // Simulate `del SchedulerOutputs` explicitly before leaving inner scope.
+            outputs.reset();
         }
-    } // tup1 & SchedulerOutputs destroyed here!
 
-    // Read retained arrays AFTER SchedulerOutputs destruction -> catches UAF under ASan!
-    if (retained_clone_states.ndim() != 2 || retained_clone_states.shape()[0] != 1 || retained_clone_states.shape()[1] != 2 ||
-        retained_clone_states.data()[0] != expected_state_src || retained_clone_states.data()[1] != expected_state_dst) {
-        std::cerr << "retained clone_states corrupted after SchedulerOutputs destruction\n";
-        return 1;
-    }
-    if (retained_clone_blocks.ndim() != 2 || retained_clone_blocks.shape()[0] != 1 || retained_clone_blocks.shape()[1] != 2 ||
-        retained_clone_blocks.data()[0] != expected_block_src || retained_clone_blocks.data()[1] != expected_block_dst) {
-        std::cerr << "retained clone_blocks corrupted after SchedulerOutputs destruction\n";
-        return 1;
-    }
-    if (retained_zero_states.ndim() != 1 || retained_zero_states.shape()[0] != 0) {
-        std::cerr << "empty zero_states expected shape (0,), got ndim=" << retained_zero_states.ndim()
-                  << " size=" << retained_zero_states.size() << "\n";
-        return 1;
-    }
-
-    // 2. Non-empty clone_states, clone_blocks, and zero_states all survive SchedulerOutputs dtor.
-    py::array_t<int> owned_cs;
-    py::array_t<int> owned_cb;
-    py::array_t<int> owned_zs;
-    {
-        auto out = std::make_unique<SchedulerOutputs>(std::vector<SequencePtr>{}, false, 0, std::vector<SequencePtr>{},
-            std::vector<SequencePtr>{}, std::vector<int>{}, 0, std::vector<int>{1, 2, 3, 4}, std::vector<int>{5, 6, 7, 0},
-            std::vector<int>{11, 22, 33});
-        owned_cs = get_clone_states(*out);
-        owned_cb = get_clone_blocks(*out);
-        owned_zs = get_zero_states(*out);
-    } // out destroyed here; heap memory freed and poisoned by ASan!
-
-    if (owned_cs.ndim() != 2 || owned_cs.shape()[0] != 2 || owned_cs.shape()[1] != 2 ||
-        owned_cs.data()[0] != 1 || owned_cs.data()[1] != 2 || owned_cs.data()[2] != 3 || owned_cs.data()[3] != 4) {
-        std::cerr << "owned clone_states mismatch after SchedulerOutputs dtor\n";
-        return 1;
-    }
-    if (owned_cb.ndim() != 2 || owned_cb.shape()[0] != 2 || owned_cb.shape()[1] != 2 ||
-        owned_cb.data()[0] != 5 || owned_cb.data()[1] != 6 || owned_cb.data()[2] != 7 || owned_cb.data()[3] != 0) {
-        std::cerr << "owned clone_blocks mismatch after SchedulerOutputs dtor\n";
-        return 1;
-    }
-    if (owned_zs.ndim() != 1 || owned_zs.shape()[0] != 3 ||
-        owned_zs.data()[0] != 11 || owned_zs.data()[1] != 22 || owned_zs.data()[2] != 33) {
-        std::cerr << "owned zero_states mismatch after SchedulerOutputs dtor\n";
-        return 1;
-    }
-
-    // 3. Empty clone_states/clone_blocks return shape (0, 2) and odd length fails closed.
-    {
-        SchedulerOutputs empty_out({}, false, 0, {}, {}, {}, 0, {}, {}, {});
-        auto ecs = get_clone_states(empty_out);
-        auto ecb = get_clone_blocks(empty_out);
-        if (ecs.ndim() != 2 || ecs.shape()[0] != 0 || ecs.shape()[1] != 2 ||
-            ecb.ndim() != 2 || ecb.shape()[0] != 0 || ecb.shape()[1] != 2) {
-            std::cerr << "empty clone_states/clone_blocks expected shape (0, 2)\n";
+        // Both Scheduler AND SchedulerOutputs are now destroyed!
+        // Under ASAN, reading these views immediately triggers heap-use-after-free if the capsule failed to retain ownership.
+        if (weak_clone_states.expired() || weak_clone_blocks.expired() || weak_zero_states.expired()) {
+            std::cerr << "shared_ptr snapshot expired after del SchedulerOutputs while NumPy views are still alive!\n";
             return 1;
         }
-        SchedulerOutputs odd_out({}, false, 0, {}, {}, {}, 0, {1}, {2}, {});
-        expect_fail_closed("odd clone_states length", [&] { (void)get_clone_states(odd_out); });
-        expect_fail_closed("odd clone_blocks length", [&] { (void)get_clone_blocks(odd_out); });
+        auto cs = arr_clone_states.unchecked<2>();
+        auto cb = arr_clone_blocks.unchecked<2>();
+        auto zs = arr_zero_states.unchecked<1>();
+        if (arr_clone_states.ndim() != 2 || arr_clone_states.shape()[0] != 2 || arr_clone_states.shape()[1] != 2 ||
+            cs(0, 0) != 1 || cs(0, 1) != 2 || cs(1, 0) != 3 || cs(1, 1) != 0) {
+            std::cerr << "clone_states data corrupted after del SchedulerOutputs!\n";
+            return 1;
+        }
+        if (arr_clone_blocks.ndim() != 2 || arr_clone_blocks.shape()[0] != 2 || arr_clone_blocks.shape()[1] != 2 ||
+            cb(0, 0) != 2 || cb(0, 1) != 3 || cb(1, 0) != 1 || cb(1, 1) != 0) {
+            std::cerr << "clone_blocks data corrupted after del SchedulerOutputs!\n";
+            return 1;
+        }
+        if (arr_zero_states.ndim() != 1 || arr_zero_states.shape()[0] != 3 || zs(0) != 0 || zs(1) != 2 || zs(2) != 3) {
+            std::cerr << "zero_states data corrupted after del SchedulerOutputs!\n";
+            return 1;
+        }
+
+        // Consumer integration: clone_and_zero_states_and_blocks consumes the read-only views post-del SchedulerOutputs.
+        deepinfer_engine_stub::reset_copy_calls();
+        auto states_t = torch::Tensor::make({4, 8}, torch::kFloat32, torch::Device(torch::kCUDA), true);
+        auto blocks_t = torch::Tensor::make({4, 16}, torch::kFloat32, torch::Device(torch::kCUDA), true);
+        auto rel = clone_and_zero_states_and_blocks(states_t, blocks_t, arr_clone_states, arr_clone_blocks, arr_zero_states);
+        const auto &rel_states = rel.get<py::array_t<int>>(0);
+        const auto &rel_blocks = rel.get<py::array_t<int>>(1);
+        if (rel_states.size() != 2 || rel_states.data()[0] != 1 || rel_states.data()[1] != 3 ||
+            rel_blocks.size() != 2 || rel_blocks.data()[0] != 2 || rel_blocks.data()[1] != 1) {
+            std::cerr << "clone_and_zero_states_and_blocks consumer mismatch on retained read-only views!\n";
+            return 1;
+        }
+    }
+
+    // Once all NumPy views are destroyed, the capsule deleters must have released all three snapshots (zero leak).
+    if (!weak_clone_states.expired() || !weak_clone_blocks.expired() || !weak_zero_states.expired()) {
+        std::cerr << "shared_ptr snapshot leaked after NumPy views were destroyed!\n";
+        return 1;
+    }
+
+    // 3. Empty snapshots must also be read-only with shapes [0, 2], [0, 2], [0].
+    {
+        SchedulerOutputs empty_out({}, false, 0, {}, {}, {}, 0, nullptr, nullptr, nullptr);
+        auto ecs = getters.at("clone_states")(empty_out);
+        auto ecb = getters.at("clone_blocks")(empty_out);
+        auto ezs = getters.at("zero_states")(empty_out);
+        if (ecs.writeable() || ecb.writeable() || ezs.writeable()) {
+            std::cerr << "empty SchedulerOutputs views must be read-only!\n";
+            return 1;
+        }
+        if (ecs.ndim() != 2 || ecs.shape()[0] != 0 || ecs.shape()[1] != 2 ||
+            ecb.ndim() != 2 || ecb.shape()[0] != 0 || ecb.shape()[1] != 2 ||
+            ezs.ndim() != 1 || ezs.shape()[0] != 0) {
+            std::cerr << "empty SchedulerOutputs view shapes mismatch!\n";
+            return 1;
+        }
+    }
+
+    // 4. Fail-closed on malformed odd-length pair snapshots.
+    {
+        auto odd_vec = std::make_shared<const std::vector<int>>(std::vector<int>{1, 2, 3});
+        SchedulerOutputs bad_out({}, false, 0, {}, {}, {}, 0, odd_vec, odd_vec, SchedulerOutputs::empty_shared_vec());
+        expect_fail_closed("odd-length clone_states", [&] { (void)getters.at("clone_states")(bad_out); });
+        expect_fail_closed("odd-length clone_blocks", [&] { (void)getters.at("clone_blocks")(bad_out); });
     }
 
     return 0;
@@ -4516,11 +4542,12 @@ int main() {
 """
 
 
-def test_scheduler_outputs_owned_arrays_survive_reschedule_and_dtor(tmp_path: Path) -> None:
-    """Compila `scheduler.hpp` e `pybind_scheduler.cpp` reais com ASan+UBSan validando ownership.
+def test_scheduler_outputs_shared_capsule_readonly_and_lifetime(tmp_path: Path) -> None:
+    """Compila e executa `csrc/engine/pybind_scheduler.cpp` real sob ASAN/UBSAN.
 
-    Retém `clone_states`/`clone_blocks`/`zero_states`, executa nova chamada `schedule()` e destrói
-    `SchedulerOutputs`, verificando integridade sem UAF nem clobber sob `-fsanitize=address,undefined`.
+    Valida que `SchedulerOutputs.{clone_states,clone_blocks,zero_states}` expõem views zero-copy
+    read-only retidas por `py::capsule` sobre `std::shared_ptr<const std::vector<int>>`, sobrevivendo
+    a `del SchedulerOutputs` e ao `clear()`/destruição do `Scheduler` sem heap-use-after-free nem vazamentos.
     """
     compiler = _find_cxx_compiler()
     stub_inc = tmp_path / "stubs"
@@ -4536,9 +4563,9 @@ def test_scheduler_outputs_owned_arrays_survive_reschedule_and_dtor(tmp_path: Pa
     (stub_inc / "pybind11" / "pybind11.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
     (stub_inc / "pybind11" / "numpy.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
 
-    harness = tmp_path / "scheduler_outputs_owned_harness.cpp"
-    harness.write_text(_SCHEDULER_OUTPUTS_OWNED_HARNESS_CPP, encoding="utf-8")
-    binary = tmp_path / "scheduler_outputs_owned_harness"
+    harness = tmp_path / "scheduler_outputs_capsule_harness.cpp"
+    harness.write_text(_SCHEDULER_OUTPUTS_CAPSULE_HARNESS_CPP, encoding="utf-8")
+    binary = tmp_path / "scheduler_outputs_capsule_harness"
 
     cmd = [
         compiler,
@@ -4560,21 +4587,20 @@ def test_scheduler_outputs_owned_arrays_survive_reschedule_and_dtor(tmp_path: Pa
         str(binary),
     ]
     res_compile = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    assert res_compile.returncode == 0, f"Falha ao compilar pybind_scheduler.cpp com ASan/UBSan:\n{res_compile.stderr}"
+    assert res_compile.returncode == 0, f"Falha ao compilar pybind_scheduler.cpp sob ASAN:\n{res_compile.stderr}"
 
     res_run = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
-    assert res_run.returncode == 0, (
-        f"Harness SchedulerOutputs owned arrays (ASan+UBSan) falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"
-    )
+    assert res_run.returncode == 0, f"Harness ASAN SchedulerOutputs falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"
 
-    # Verifica que py::capsule([]() {}) e docstrings obsoletas de buffer emprestado foram removidos.
+    # Garantia estrutural (delete first, then add): nenhum py::capsule vazio remanescente e docstrings sincronizadas.
     pybind_src = (_CSRC_DIR / "engine" / "pybind_scheduler.cpp").read_text(encoding="utf-8")
     assert "py::capsule([]() {})" not in pybind_src
     assert "零拷贝借用" not in pybind_src
 
-    pyi_src = (_DEEPINFER_ROOT / "deepinfer" / "_C" / "engine.pyi").read_text(encoding="utf-8")
-    assert "零拷贝借用" not in pyi_src
-    assert "def zero_states(self) -> numpy.typing.NDArray[numpy.int32]:" in pyi_src
+    engine_pyi = (_DEEPINFER_ROOT / "deepinfer" / "_C" / "engine.pyi").read_text(encoding="utf-8")
+    assert "零拷贝借用进程级静态缓冲" not in engine_pyi
+    assert "零拷贝借用 Scheduler 的内部存储" not in engine_pyi
+    assert "def zero_states(self) -> numpy.typing.NDArray[numpy.int32]:" in engine_pyi
 
 
 _REMAINING_BOUNDARIES_TORCH_EXTENSION_H = r"""
