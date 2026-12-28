@@ -660,20 +660,18 @@ class ContainerHardeningTests(unittest.TestCase):
                 self.assertIsInstance(
                     cap_drop,
                     list,
-                    f"Serviço '{service_name}' deve declarar `cap_drop` como lista.",
+                    f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar `cap_drop` como lista.",
                 )
                 self.assertIn(
                     "ALL",
                     cap_drop,
-                    f"Serviço '{service_name}' deve declarar `cap_drop: [\"ALL\"]`.",
+                    f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar `cap_drop: [\"ALL\"]`.",
                 )
-
                 self.assertIs(
                     svc.get("read_only"),
                     True,
-                    f"Serviço '{service_name}' deve declarar `read_only: true`.",
+                    f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar `read_only: true`.",
                 )
-
                 raw_tmpfs = svc.get("tmpfs", [])
                 tmpfs_entries = (
                     [raw_tmpfs]
@@ -686,18 +684,21 @@ class ContainerHardeningTests(unittest.TestCase):
                 self.assertIn(
                     "/tmp",
                     tmpfs_by_target,
-                    f"Serviço '{service_name}' deve declarar `tmpfs` limitado para `/tmp` (encontrado: {raw_tmpfs!r}).",
+                    f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar "
+                    f"`tmpfs` limitado para '/tmp' (encontrado: {raw_tmpfs!r}).",
                 )
                 tmp_opts = tmpfs_by_target["/tmp"]
                 for required_opt in ("nosuid", "nodev"):
                     self.assertIn(
                         required_opt,
                         tmp_opts,
-                        f"Serviço '{service_name}' deve declarar `{required_opt}` no `tmpfs` de `/tmp` (encontrado: {raw_tmpfs!r}).",
+                        f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar "
+                        f"`{required_opt}` no `tmpfs` de '/tmp' (encontrado: {raw_tmpfs!r}).",
                     )
                 self.assertTrue(
                     _has_positive_tmpfs_size(tmp_opts),
-                    f"Serviço '{service_name}' deve declarar `size=<limite>` explícito no `tmpfs` de `/tmp` (encontrado: {raw_tmpfs!r}).",
+                    f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar "
+                    f"`size=<limite>` explícito no `tmpfs` de '/tmp' (encontrado: {raw_tmpfs!r}).",
                 )
 
                 env_map = svc.get("environment", {})
@@ -809,13 +810,13 @@ class ContainerHardeningTests(unittest.TestCase):
                 self.assertIn("no-new-privileges:true", svc.get("security_opt", []))
                 self.assertIn("ALL", svc.get("cap_drop", []))
                 self.assertIs(svc.get("read_only"), True)
-                tmpfs_by_target = dict(
+                rendered_tmpfs = dict(
                     _parse_tmpfs_spec(str(item)) for item in svc.get("tmpfs", [])
                 )
-                self.assertIn("/tmp", tmpfs_by_target)
-                self.assertIn("nosuid", tmpfs_by_target["/tmp"])
-                self.assertIn("nodev", tmpfs_by_target["/tmp"])
-                self.assertTrue(_has_positive_tmpfs_size(tmpfs_by_target["/tmp"]))
+                self.assertIn("/tmp", rendered_tmpfs)
+                self.assertIn("nosuid", rendered_tmpfs["/tmp"])
+                self.assertIn("nodev", rendered_tmpfs["/tmp"])
+                self.assertTrue(_has_positive_tmpfs_size(rendered_tmpfs["/tmp"]))
 
     def test_operational_compose_hardening_and_loopback_binds(self) -> None:
         compose_specs = (
@@ -920,19 +921,36 @@ class ContainerHardeningTests(unittest.TestCase):
                 ),
                 ("change-me-local-only",),
                 {
-                    svc_name: {
+                    "solana-swap-gateway": {
                         "cap_drop": ("ALL",),
                         "read_only": True,
                         "tmpfs": ("/tmp",),
                         "bounded_tmpfs": ("/tmp",),
-                    }
-                    for svc_name in (
-                        "solana-swap-gateway",
-                        "arkhe-intra",
-                        "otel-collector",
-                        "prometheus",
-                        "grafana",
-                    )
+                    },
+                    "arkhe-intra": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                    "otel-collector": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                    "prometheus": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/prometheus"),
+                        "bounded_tmpfs": ("/tmp", "/prometheus"),
+                    },
+                    "grafana": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/var/lib/grafana"),
+                        "bounded_tmpfs": ("/tmp", "/var/lib/grafana"),
+                    },
                 },
                 (),
                 False,
@@ -970,33 +988,99 @@ class ContainerHardeningTests(unittest.TestCase):
                 "ops/jobplan/docker-compose.yml",
                 JOBPLAN_COMPOSE_FILE,
                 {},
-                (),
-                (),
+                (
+                    (
+                        "postgres",
+                        "POSTGRES_PASSWORD",
+                        "ARKHE_JOBPLAN_POSTGRES_PASSWORD",
+                        True,
+                    ),
+                    (
+                        "pgbouncer",
+                        "DB_PASSWORD",
+                        "ARKHE_JOBPLAN_POSTGRES_PASSWORD",
+                        True,
+                    ),
+                    (
+                        "keycloak",
+                        "KC_BOOTSTRAP_ADMIN_PASSWORD",
+                        "ARKHE_JOBPLAN_KC_ADMIN_PASSWORD",
+                        True,
+                    ),
+                    (
+                        "postgres-exporter",
+                        "DATA_SOURCE_NAME",
+                        "ARKHE_JOBPLAN_POSTGRES_PASSWORD",
+                        False,
+                    ),
+                    (
+                        "grafana",
+                        "GF_SECURITY_ADMIN_PASSWORD",
+                        "ARKHE_JOBPLAN_GRAFANA_PASSWORD",
+                        True,
+                    ),
+                    (
+                        "ask",
+                        "DATABASE_URL",
+                        "ARKHE_JOBPLAN_POSTGRES_PASSWORD",
+                        False,
+                    ),
+                ),
+                ("arkhe-dev", "admin-dev", "local-dev-only"),
                 {
-                    **{
-                        svc_name: {
-                            "cap_drop": ("ALL",),
-                            "read_only": True,
-                            "tmpfs": ("/tmp",),
-                            "bounded_tmpfs": ("/tmp",),
-                        }
-                        for svc_name in (
-                            "ask",
-                            "otel-collector",
-                            "prometheus",
-                            "postgres-exporter",
-                            "grafana",
-                        )
+                    "postgres": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/var/run/postgresql"),
+                        "bounded_tmpfs": ("/tmp", "/var/run/postgresql"),
                     },
-                    **{
-                        svc_name: {
-                            "cap_drop": ("ALL",),
-                        }
-                        for svc_name in (
-                            "pgbouncer",
-                            "keycloak",
-                            "kafka",
-                        )
+                    "pgbouncer": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/etc/pgbouncer", "/var/run/pgbouncer"),
+                        "bounded_tmpfs": ("/tmp", "/etc/pgbouncer", "/var/run/pgbouncer"),
+                    },
+                    "keycloak": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/opt/keycloak/data"),
+                        "bounded_tmpfs": ("/tmp", "/opt/keycloak/data"),
+                    },
+                    "kafka": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                    "postgres-exporter": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                    "grafana": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/var/lib/grafana"),
+                        "bounded_tmpfs": ("/tmp", "/var/lib/grafana"),
+                    },
+                    "otel-collector": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                    "prometheus": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/prometheus"),
+                        "bounded_tmpfs": ("/tmp", "/prometheus"),
+                    },
+                    "ask": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
                     },
                 },
                 (),
@@ -1298,6 +1382,33 @@ class ContainerHardeningTests(unittest.TestCase):
                 "POSTGRES_PASSWORD",
                 {},
             ),
+            (
+                "ops/jobplan/docker-compose.yml",
+                JOBPLAN_COMPOSE_FILE,
+                "ARKHE_JOBPLAN_POSTGRES_PASSWORD",
+                {
+                    "ARKHE_JOBPLAN_KC_ADMIN_PASSWORD": "ci-jobplan-kc-secret",
+                    "ARKHE_JOBPLAN_GRAFANA_PASSWORD": "ci-jobplan-grafana-secret",
+                },
+            ),
+            (
+                "ops/jobplan/docker-compose.yml",
+                JOBPLAN_COMPOSE_FILE,
+                "ARKHE_JOBPLAN_KC_ADMIN_PASSWORD",
+                {
+                    "ARKHE_JOBPLAN_POSTGRES_PASSWORD": "ci-jobplan-pg-secret",
+                    "ARKHE_JOBPLAN_GRAFANA_PASSWORD": "ci-jobplan-grafana-secret",
+                },
+            ),
+            (
+                "ops/jobplan/docker-compose.yml",
+                JOBPLAN_COMPOSE_FILE,
+                "ARKHE_JOBPLAN_GRAFANA_PASSWORD",
+                {
+                    "ARKHE_JOBPLAN_POSTGRES_PASSWORD": "ci-jobplan-pg-secret",
+                    "ARKHE_JOBPLAN_KC_ADMIN_PASSWORD": "ci-jobplan-kc-secret",
+                },
+            ),
         )
 
         for rel_path, compose_path, required_var, extra_env in dynamic_checks:
@@ -1472,7 +1583,7 @@ class ContainerHardeningTests(unittest.TestCase):
                 ],
                 {
                     "ARKHE_SOLANA_SWAP_TOKEN": "ci-solana-swap-token",
-                    "GRAFANA_ADMIN_PASSWORD": "ci-grafana-secret",
+                    "GRAFANA_ADMIN_PASSWORD": "ci-solana-grafana-secret",
                 },
                 {
                     svc_name: {
@@ -1501,33 +1612,29 @@ class ContainerHardeningTests(unittest.TestCase):
                     "--format",
                     "json",
                 ],
-                {},
                 {
-                    **{
-                        svc_name: {
-                            "cap_drop": ("ALL",),
-                            "read_only": True,
-                            "tmpfs": ("/tmp",),
-                            "bounded_tmpfs": ("/tmp",),
-                        }
-                        for svc_name in (
-                            "ask",
-                            "otel-collector",
-                            "prometheus",
-                            "postgres-exporter",
-                            "grafana",
-                        )
-                    },
-                    **{
-                        svc_name: {
-                            "cap_drop": ("ALL",),
-                        }
-                        for svc_name in (
-                            "pgbouncer",
-                            "keycloak",
-                            "kafka",
-                        )
-                    },
+                    "ARKHE_JOBPLAN_POSTGRES_PASSWORD": "ci-jobplan-pg-secret",
+                    "ARKHE_JOBPLAN_KC_ADMIN_PASSWORD": "ci-jobplan-kc-secret",
+                    "ARKHE_JOBPLAN_GRAFANA_PASSWORD": "ci-jobplan-grafana-secret",
+                },
+                {
+                    svc_name: {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    }
+                    for svc_name in (
+                        "postgres",
+                        "pgbouncer",
+                        "keycloak",
+                        "kafka",
+                        "postgres-exporter",
+                        "grafana",
+                        "otel-collector",
+                        "prometheus",
+                        "ask",
+                    )
                 },
             ),
             (

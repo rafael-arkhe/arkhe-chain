@@ -91,7 +91,9 @@ services:
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     read_only: true
-    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,nodev,size=64m"
+      - "/prometheus:rw,noexec,nosuid,nodev,size=256m"
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--enable-feature=exemplar-storage"
@@ -101,7 +103,6 @@ services:
       solana-swap-gateway:
         condition: service_healthy
     volumes:
-      - prometheus_data:/prometheus
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ../prometheus/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro
       - ../local:/etc/prometheus/targets:ro
@@ -118,7 +119,9 @@ services:
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     read_only: true
-    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,nodev,size=64m"
+      - "/var/lib/grafana:rw,noexec,nosuid,nodev,size=128m"
     depends_on:
       - prometheus
     environment:
@@ -126,7 +129,6 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Defina GRAFANA_ADMIN_PASSWORD para iniciar o Grafana}
       GF_AUTH_ANONYMOUS_ENABLED: "false"
     volumes:
-      - grafana_data:/var/lib/grafana
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
@@ -137,8 +139,6 @@ services:
 volumes:
   solana_firewall_data:
   arkhe_intra_data:
-  prometheus_data:
-  grafana_data:
 
 networks:
   arkhe-firewall:

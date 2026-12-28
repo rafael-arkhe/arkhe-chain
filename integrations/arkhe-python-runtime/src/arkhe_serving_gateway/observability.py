@@ -226,6 +226,7 @@ class ServingMetricsRegistry:
         self._ttft_seconds: dict[tuple[str, str], _HistogramSeries] = {}
         self._tpot_seconds: dict[tuple[str, str], _HistogramSeries] = {}
         self._context_limit_rejections_total: dict[tuple[str, str], int] = {}
+        self._ws_rejections_total: dict[tuple[str, str], int] = {}
 
     def observe_request(
         self,
@@ -274,6 +275,12 @@ class ServingMetricsRegistry:
             self._context_limit_rejections_total[key] = (
                 self._context_limit_rejections_total.get(key, 0) + 1
             )
+
+    def inc_ws_rejection(self, *, route: str, reason: str) -> None:
+        """Incrementa o contador de rejeições fail-closed da guarda de borda WebSocket."""
+        key = (route, reason)
+        with self._lock:
+            self._ws_rejections_total[key] = self._ws_rejections_total.get(key, 0) + 1
 
     def inc_upstream_error(self, *, backend: str, error_code: str) -> None:
         """Incrementa o contador de erros upstream (vLLM, Ollama, arkhe-ask, Redis, etc.)."""
@@ -355,6 +362,15 @@ class ServingMetricsRegistry:
             for (route, reason), count in sorted(self._context_limit_rejections_total.items()):
                 labels = _format_prom_labels((("route", route), ("reason", reason)))
                 lines.append(f"arkhe_serving_context_limit_rejections_total{labels} {count}")
+
+            lines.append(
+                "# HELP arkhe_serving_ws_rejections_total "
+                "Total de rejeições fail-closed na borda WebSocket do serving gateway."
+            )
+            lines.append("# TYPE arkhe_serving_ws_rejections_total counter")
+            for (route, reason), count in sorted(self._ws_rejections_total.items()):
+                labels = _format_prom_labels((("route", route), ("reason", reason)))
+                lines.append(f"arkhe_serving_ws_rejections_total{labels} {count}")
 
             lines.append(
                 "# HELP arkhe_serving_upstream_errors_total Total de falhas em backends upstream e fila."

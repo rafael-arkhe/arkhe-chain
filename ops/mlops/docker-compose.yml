@@ -34,7 +34,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     read_only: true
-    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=128m"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     command:
       - "mlflow"
       - "server"

@@ -15,10 +15,15 @@ services:
     image: docker.io/pgvector/pgvector:pg16
     container_name: arkhe-jobplan-postgres
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    read_only: true
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,nodev,size=64m"
+      - "/var/run/postgresql:rw,noexec,nosuid,nodev,size=16m"
     environment:
       POSTGRES_DB: arkhe
       POSTGRES_USER: arkhe
-      POSTGRES_PASSWORD: ${ARKHE_JOBPLAN_POSTGRES_PASSWORD:-arkhe-dev}
+      POSTGRES_PASSWORD: ${ARKHE_JOBPLAN_POSTGRES_PASSWORD:?Defina ARKHE_JOBPLAN_POSTGRES_PASSWORD para iniciar o jobplan}
     ports:
       - "127.0.0.1:${ARKHE_JOBPLAN_POSTGRES_PORT:-55433}:5432"
     volumes:
@@ -36,11 +41,16 @@ services:
     container_name: arkhe-jobplan-pgbouncer
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
+    read_only: true
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,nodev,size=64m"
+      - "/etc/pgbouncer:rw,noexec,nosuid,nodev,size=16m"
+      - "/var/run/pgbouncer:rw,noexec,nosuid,nodev,size=16m"
     environment:
       DB_HOST: postgres
       DB_PORT: "5432"
       DB_USER: arkhe
-      DB_PASSWORD: ${ARKHE_JOBPLAN_POSTGRES_PASSWORD:-arkhe-dev}
+      DB_PASSWORD: ${ARKHE_JOBPLAN_POSTGRES_PASSWORD:?Defina ARKHE_JOBPLAN_POSTGRES_PASSWORD para iniciar o jobplan}
       DB_NAME: arkhe
       LISTEN_PORT: "6432"
       AUTH_TYPE: scram-sha-256
@@ -66,12 +76,16 @@ services:
     container_name: arkhe-jobplan-keycloak
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
+    read_only: true
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,nodev,size=128m"
+      - "/opt/keycloak/data:rw,noexec,nosuid,nodev,size=128m"
     # start-dev: no TLS, bootstrap admin from env; health on management :9000
     command: ["start-dev", "--health-enabled=true", "--import-realm"]
     environment:
       KC_HOSTNAME: http://keycloak:8080
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
-      KC_BOOTSTRAP_ADMIN_PASSWORD: ${ARKHE_JOBPLAN_KC_ADMIN_PASSWORD:-admin-dev}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${ARKHE_JOBPLAN_KC_ADMIN_PASSWORD:?Defina ARKHE_JOBPLAN_KC_ADMIN_PASSWORD para iniciar o Keycloak}
     volumes:
       - ./keycloak:/opt/keycloak/data/import:ro
     ports:
@@ -95,6 +109,8 @@ services:
     container_name: arkhe-jobplan-kafka
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=128m"]
     ports:
       - "127.0.0.1:${ARKHE_JOBPLAN_KAFKA_PORT:-59092}:9094"
     environment:
@@ -126,9 +142,9 @@ services:
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     read_only: true
-    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     environment:
-      DATA_SOURCE_NAME: postgres://arkhe:${ARKHE_JOBPLAN_POSTGRES_PASSWORD:-arkhe-dev}@postgres:5432/arkhe?sslmode=disable
+      DATA_SOURCE_NAME: postgres://arkhe:${ARKHE_JOBPLAN_POSTGRES_PASSWORD:?Defina ARKHE_JOBPLAN_POSTGRES_PASSWORD para iniciar o jobplan}@postgres:5432/arkhe?sslmode=disable
       PG_EXPORTER_EXTEND_QUERY_PATH: /etc/postgres-exporter/queries.yaml
     volumes:
       - ./telemetry/postgres-queries.yaml:/etc/postgres-exporter/queries.yaml:ro
@@ -142,14 +158,15 @@ services:
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     read_only: true
-    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,nodev,size=64m"
+      - "/var/lib/grafana:rw,noexec,nosuid,nodev,size=128m"
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
       GF_AUTH_DISABLE_LOGIN_FORM: "true"
-      GF_SECURITY_ADMIN_PASSWORD: ${ARKHE_JOBPLAN_GRAFANA_PASSWORD:-local-dev-only}
+      GF_SECURITY_ADMIN_PASSWORD: ${ARKHE_JOBPLAN_GRAFANA_PASSWORD:?Defina ARKHE_JOBPLAN_GRAFANA_PASSWORD para iniciar o Grafana}
     volumes:
-      - grafana_data:/var/lib/grafana
       - ./telemetry/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./telemetry/grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
@@ -182,12 +199,13 @@ services:
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     read_only: true
-    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,nodev,size=64m"
+      - "/prometheus:rw,noexec,nosuid,nodev,size=256m"
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--enable-feature=exemplar-storage"
     volumes:
-      - prometheus_data:/prometheus
       - ./telemetry/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ../prometheus/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro
       - ../local:/etc/prometheus/targets:ro
@@ -227,7 +245,7 @@ services:
       AZURE_OPENAI_EMBEDDING_DEPLOYMENT: ${AZURE_OPENAI_EMBEDDING_DEPLOYMENT:-}
       AZURE_OPENAI_API_VERSION: ${AZURE_OPENAI_API_VERSION:-2024-10-21}
       AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
-      DATABASE_URL: postgres://arkhe:${ARKHE_JOBPLAN_POSTGRES_PASSWORD:-arkhe-dev}@pgbouncer:6432/arkhe
+      DATABASE_URL: postgres://arkhe:${ARKHE_JOBPLAN_POSTGRES_PASSWORD:?Defina ARKHE_JOBPLAN_POSTGRES_PASSWORD para iniciar o jobplan}@pgbouncer:6432/arkhe
       ARKHE_PG_TRANSACTION_POOLING: "true"
     ports:
       - "127.0.0.1:${ARKHE_JOBPLAN_ASK_PORT:-3000}:3000"
@@ -246,5 +264,3 @@ services:
 volumes:
   kafkadata:
   pgdata:
-  prometheus_data:
-  grafana_data:
