@@ -182,6 +182,39 @@ fn take_synced_parent_dirs() -> Vec<(PathBuf, Vec<String>)> {
     SYNCED_PARENT_DIRS.with(|dirs| std::mem::take(&mut *dirs.borrow_mut()))
 }
 
+#[cfg(all(test, unix))]
+fn record_parent_dir_sync(parent: &Path) {
+    let mut entries = std::fs::read_dir(parent)
+        .ok()
+        .map(|iter| {
+            iter.filter_map(|entry| {
+                entry
+                    .ok()
+                    .and_then(|e| e.file_name().to_str().map(str::to_owned))
+            })
+            .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    entries.sort();
+    SYNCED_PARENT_DIRS.with(|dirs| dirs.borrow_mut().push((parent.to_path_buf(), entries)));
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(parent: &Path) -> TeeResult<()> {
+    let dir = File::open(parent).map_err(|e| TeeError::CacheIo {
+        path: parent.to_path_buf(),
+        source: e,
+    })?;
+    dir.sync_all().map_err(|e| TeeError::CacheIo {
+        path: parent.to_path_buf(),
+        source: e,
+    })?;
+    #[cfg(test)]
+    record_parent_dir_sync(parent);
+    Ok(())
+}
+
+#[cfg(not(unix))]
 fn sync_parent_dir(_parent: &Path) -> TeeResult<()> {
     Ok(())
 }
@@ -197,7 +230,10 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> TeeResult<()> {
                 "cache path has no valid file name",
             ),
         })?;
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     let counter = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!("{file_name}.tmp.{}.{counter}", std::process::id()));
 
@@ -419,7 +455,9 @@ impl CachedCollateral {
     /// return the path written.
     ///
     /// Uses an atomic write (`<file>.tmp.<pid>.<counter>` + `sync_all` +
-    /// `rename`) so concurrent readers never observe a partially written file.
+    /// `rename` + `sync_parent_dir`) so concurrent readers never observe a
+    /// partially written file and committed entries remain recoverable after
+    /// power loss on Unix filesystems.
     pub fn save(&self, dir: &Path) -> TeeResult<PathBuf> {
         std::fs::create_dir_all(dir).map_err(|e| TeeError::CacheIo {
             path: dir.to_path_buf(),
