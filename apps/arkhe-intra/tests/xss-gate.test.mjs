@@ -24,6 +24,7 @@ import {
   auditSecurityHeaders,
   checkAngularServerRenderMode,
   exportTelemetry7d,
+  isAllowlistedStaticJsonLd,
   parseCliArgs,
   resolveAppProfile,
   run,
@@ -1714,3 +1715,86 @@ test('exportTelemetry7d falha fechado quando ARKHE_CSP_REPORT_DB_PATH aponta par
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('G5 StaticJsonLd: aceita apenas componente Server-only allowlisted com objeto JSON estático validado e falha fechado em bypasses', () => {
+  const nextAppDirs = [
+    path.resolve(APP_ROOT, 'components', 'static-json-ld.tsx'),
+    path.resolve(APP_ROOT, '..', 'arkhe-enterprise', 'components', 'static-json-ld.tsx'),
+    path.resolve(APP_ROOT, '..', 'arkhe-govtech', 'components', 'static-json-ld.tsx'),
+  ];
+
+  for (const filePath of nextAppDirs) {
+    assert.ok(fs.existsSync(filePath), `StaticJsonLd ausente em ${filePath}`);
+    const src = fs.readFileSync(filePath, 'utf8');
+    assert.equal(
+      isAllowlistedStaticJsonLd(src),
+      true,
+      `isAllowlistedStaticJsonLd deve aceitar o componente Server-only canônico em ${filePath}`,
+    );
+
+    const allowedScan = scanSourceText(src, 'components/static-json-ld.tsx', {
+      allowStaticJsonLd: true,
+    });
+    assert.equal(
+      allowedScan.violations.length,
+      0,
+      `scanSourceText com allowStaticJsonLd=true não deve reportar violações em ${filePath}: ${JSON.stringify(allowedScan.violations)}`,
+    );
+
+    const nonAllowlistedScan = scanSourceText(src, 'components/outro-arquivo.tsx', {
+      allowStaticJsonLd: false,
+    });
+    assert.ok(
+      nonAllowlistedScan.violations.some((v) => v.gate === 'G5' && v.code === 'REJECTED_ESCAPE_HATCH'),
+      'scanSourceText deve falhar fechado quando allowStaticJsonLd=false (arquivo fora da allowlist)',
+    );
+  }
+
+  const validSrc = fs.readFileSync(nextAppDirs[0], 'utf8');
+
+  // 1) 'use client' -> falha fechado
+  const clientVariant = `'use client';\n${validSrc}`;
+  assert.equal(isAllowlistedStaticJsonLd(clientVariant), false);
+  assert.ok(
+    scanSourceText(clientVariant, 'components/static-json-ld.tsx', { allowStaticJsonLd: true }).violations.some(
+      (v) => v.gate === 'G5' && v.code === 'REJECTED_ESCAPE_HATCH',
+    ),
+    'StaticJsonLd com "use client" deve ser rejeitado em modo fail-closed',
+  );
+
+  // 2) String crua de usuário passada direto em dangerouslySetInnerHTML -> falha fechado
+  const rawStringVariant = validSrc.replace(
+    'dangerouslySetInnerHTML={{ __html: serialized }}',
+    'dangerouslySetInnerHTML={{ __html: String(data) }}',
+  );
+  assert.equal(isAllowlistedStaticJsonLd(rawStringVariant), false);
+  assert.ok(
+    scanSourceText(rawStringVariant, 'components/static-json-ld.tsx', { allowStaticJsonLd: true }).violations.some(
+      (v) => v.gate === 'G5' && v.code === 'REJECTED_ESCAPE_HATCH',
+    ),
+    'StaticJsonLd que injeta string crua sem serializeStaticJsonLd deve ser rejeitado',
+  );
+
+  // 3) Tag diferente de <script type="application/ld+json"> -> falha fechado
+  const wrongTagVariant = validSrc.replace(
+    'type="application/ld+json"',
+    'type="text/javascript"',
+  );
+  assert.equal(isAllowlistedStaticJsonLd(wrongTagVariant), false);
+
+  // 4) Remoção do escape de `<` (\u003c) -> falha fechado
+  const unescapedVariant = validSrc.replace(".replace(/</g, '\\\\u003c')", '');
+  assert.equal(isAllowlistedStaticJsonLd(unescapedVariant), false);
+
+  // 5) Remoção do guard server-only (`typeof window !== 'undefined'`) -> falha fechado
+  const noServerGuardVariant = validSrc.replace(
+    "typeof window !== 'undefined'",
+    'false',
+  );
+  assert.equal(isAllowlistedStaticJsonLd(noServerGuardVariant), false);
+
+  // 6) Múltiplos dangerouslySetInnerHTML no mesmo arquivo -> falha fechado
+  const doubleSinkVariant = `${validSrc}\nexport function Extra({ html }: { html: string }) { return <div dangerouslySetInnerHTML={{ __html: html }} />; }`;
+  assert.equal(isAllowlistedStaticJsonLd(doubleSinkVariant), false);
+});
+

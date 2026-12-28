@@ -2,10 +2,22 @@ import type { Metadata } from 'next';
 import type { ReactNode } from 'react';
 
 export const metadata: Metadata = {
-  title: 'USF P7 · Unified Studio',
+  title: 'USF P7 Studio',
   description:
-    'Estúdio normativo USF P7 com 9 visões, laboratórios de conformidade, matriz de isolamento e telemetria verificável no Arkhe-Intra.',
+    'Estúdio interativo de conformidade, confinamento, projeções e evidências verificáveis do protocolo USF P7 no Arkhe-Intra.',
   alternates: { canonical: '/usf' },
+  openGraph: {
+    title: 'USF P7 Studio | Arkhe-Intra',
+    description:
+      'Estúdio interativo de conformidade, confinamento, projeções e evidências verificáveis do protocolo USF P7 no Arkhe-Intra.',
+    url: '/usf',
+  },
+  twitter: {
+    card: 'summary',
+    title: 'USF P7 Studio | Arkhe-Intra',
+    description:
+      'Estúdio interativo de conformidade, confinamento, projeções e evidências verificáveis do protocolo USF P7 no Arkhe-Intra.',
+  },
 };
 
 export default function UsfLayout({ children }: Readonly<{ children: ReactNode }>) {
