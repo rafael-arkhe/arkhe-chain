@@ -174,19 +174,19 @@ def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     seen_nfc: dict[str, str] = {}
     for key, value in pairs:
         normalized_key = _jcs_normalize_utf8_nfc(key)
-        if key in result:
-            raise CanonicalJcsError(
-                f"Chave JSON duplicada proibida (RFC 8785 / F0-I03): {key!r}",
-                reason="json_duplicate_key",
-            )
         if normalized_key in seen_nfc:
+            if seen_nfc[normalized_key] == key:
+                raise CanonicalJcsError(
+                    f"Chave JSON duplicada proibida (RFC 8785 / F0-I03): {key!r}",
+                    reason="json_duplicate_key",
+                )
             raise CanonicalJcsError(
                 f"Colisão de chaves JSON após normalização NFC (RFC 8785 / F0-I03): "
                 f"{seen_nfc[normalized_key]!r} vs {key!r} -> {normalized_key!r}",
                 reason="jcs_nfc_key_collision",
             )
         seen_nfc[normalized_key] = key
-        result[key] = value
+        result[normalized_key] = value
     return result
 
 
@@ -215,16 +215,25 @@ def strict_json_loads(raw: str | bytes | bytearray) -> Any:
                 reason="invalid_jcs_utf8_string",
             ) from exc
     elif isinstance(raw, str):
+        try:
+            raw.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise CanonicalJcsError(
+                f"Payload JSON inválido em UTF-8 estrito: {exc}",
+                reason="invalid_jcs_utf8_string",
+            ) from exc
         text = raw
     else:
         raise TypeError(
             f"strict_json_loads espera str, bytes ou bytearray, recebido {type(raw).__name__}"
         )
-    return json.loads(
+    parsed = json.loads(
         text,
         object_pairs_hook=_strict_object_pairs_hook,
         parse_constant=_reject_json_constant,
+        parse_float=_parse_strict_finite_float,
     )
+    return _normalize_strict_utf8_value(parsed)
 
 
 __all__ = [
