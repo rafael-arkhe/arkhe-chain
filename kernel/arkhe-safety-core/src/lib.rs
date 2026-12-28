@@ -2818,6 +2818,60 @@ mod tests {
     }
 
     #[test]
+    fn verify_active_stop_frame_enforces_mac_sbc_fault_and_dual_channel_integrity() {
+        let plc_key = [0xABu8; 32];
+        let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
+        let now_us = 10_000;
+        let joints = core::array::from_fn(|idx| {
+            if idx < UPPER_DOF_COUNT {
+                DualChannelJointSample::nominal_qdd(idx as u8, 12.0, 12.1, 0.0, 0.02, now_us)
+            } else {
+                DualChannelJointSample::nominal_sea(idx as u8, 15.0, 15.1, 0.0, 0.02, now_us)
+            }
+        });
+        let mut frame = FsoeSafetyFrame {
+            frame_seq: 1,
+            plc_timestamp_us: now_us,
+            estop_state: HardwareEStopState::Tripped,
+            sbc_brake: SbcBrakeState::Engaged,
+            joints,
+            plc_mac: [0u8; 32],
+        };
+        frame.authenticate_in_place(&plc_key);
+
+        // Frame autenticado com E-stop acionado e freio SBC engajado é aceito em parada ativa.
+        assert_eq!(layer.verify_active_stop_frame(&frame, now_us), Ok(()));
+
+        // MAC adulterado deve falhar fechado.
+        let mut forged = frame;
+        forged.plc_mac[0] ^= 0xFF;
+        assert_eq!(
+            layer.verify_active_stop_frame(&forged, now_us),
+            Err(SafetyVerifyError::UnauthenticatedFsoeFrame)
+        );
+
+        // Falha física no freio SBC deve falhar fechado.
+        let mut fault_sbc = frame;
+        fault_sbc.sbc_brake = SbcBrakeState::Fault;
+        fault_sbc.authenticate_in_place(&plc_key);
+        assert_eq!(
+            layer.verify_active_stop_frame(&fault_sbc, now_us),
+            Err(SafetyVerifyError::SbcBrakeNotReleased {
+                state: SbcBrakeState::Fault,
+            })
+        );
+
+        // Velocidade não finita deve falhar fechado.
+        let mut nan_vel = frame;
+        nan_vel.joints[3].velocity_radps = f64::NAN;
+        nan_vel.authenticate_in_place(&plc_key);
+        assert_eq!(
+            layer.verify_active_stop_frame(&nan_vel, now_us),
+            Err(SafetyVerifyError::JointLimitExceeded { joint_index: 3 })
+        );
+    }
+
+    #[test]
     fn verify_active_stop_frame_accepts_engaged_and_tripped_but_fails_closed_on_faults() {
         let plc_key = [0xA5u8; 32];
         let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);

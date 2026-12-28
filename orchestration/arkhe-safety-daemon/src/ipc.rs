@@ -5,7 +5,10 @@
 //! and 10 ms monotonic watchdog path.
 
 use crate::{
-    active_stop::{ActiveStopConfig, ActiveStopController, ActiveStopTelemetry, JointMotionState},
+    active_stop::{
+        ActiveStopConfig, ActiveStopController, ActiveStopError, ActiveStopTelemetry,
+        JointMotionState,
+    },
     audit::{sign_safety_receipt, AuditJournalHandle},
     clamp::{evaluate_actuator_command, ActuatorCommand, CommandEvaluation, JointLimits},
     hardware::{EtherCatHardwareEStopAdapter, HardwareEStopDriver, HardwareStopCommand},
@@ -1798,81 +1801,75 @@ impl SafetyPlaneEngine {
                     .hardware_driver
                     .command_stop(HardwareStopCommand::QuickStop, &reason)
                     .err();
-                let fallback_bridge = arkhe_ethercat_types::barrier::FailClosedFsoePlcBridge;
-                let bridge_holder = self.hardware_driver.fsoe_bridge();
-                let fsoe_ref: &dyn arkhe_safety_core::FsoePlcBridge = match bridge_holder.as_deref()
-                {
-                    Some(b) => b,
-                    None => &fallback_bridge,
+                let active_stop_result = if let Some(hw_err) = quick_stop_hw_err {
+                    Err(ActiveStopError::CommandAckFailed {
+                        command: arkhe_safety_core::FsoeCommand::QuickStop,
+                        reason: hw_err,
+                    })
+                } else {
+                    match (
+                        self.hardware_driver.fsoe_bridge(),
+                        self.hardware_driver.safety_layer(),
+                    ) {
+                        (Some(bridge), Some(safety_layer)) => self.active_stop.monitor_active_stop(
+                            inner.safety_state,
+                            bridge.as_ref(),
+                            safety_layer,
+                            &*self.clock,
+                        ),
+                        _ => Err(ActiveStopError::SafetyLayerUnavailable),
+                    }
                 };
-                let (mut final_state, mut telemetry) = match self.hardware_driver.safety_layer() {
-                    Some(safety_layer) => self.active_stop.monitor_active_stop(
-                        inner.safety_state,
-                        fsoe_ref,
-                        safety_layer,
-                        &*self.clock,
-                    ),
-                    None => {
-                        let triggered_at_ns = self.clock.now_ns();
-                        let mut state_sequence = vec![inner.safety_state];
-                        let next_state = match decide_estop_transition(
+
+                let (ok, audit_code, response_telemetry, err_msg) = match active_stop_result {
+                    Ok((final_state, telemetry)) => {
+                        if final_state == EStopState::DeEnergized {
+                            match self
+                                .hardware_driver
+                                .command_stop(HardwareStopCommand::SafeTorqueOff, &reason)
+                            {
+                                Ok(()) => {
+                                    inner.safety_state = final_state;
+                                    inner.watchdog_stage = WatchdogStage::DeEnergized;
+                                    inner.last_active_stop = Some(telemetry.clone());
+                                    (true, "OK".to_string(), Some(telemetry), None)
+                                }
+                                Err(hw_err) => {
+                                    inner.safety_state = EStopState::StablePosture;
+                                    let err = ActiveStopError::CommandAckFailed {
+                                        command: arkhe_safety_core::FsoeCommand::SafeTorqueOff,
+                                        reason: hw_err,
+                                    };
+                                    let code = err.audit_code().to_string();
+                                    (false, code, Some(telemetry), Some(err.to_string()))
+                                }
+                            }
+                        } else {
+                            inner.safety_state = final_state;
+                            inner.last_active_stop = Some(telemetry.clone());
+                            (true, "OK".to_string(), Some(telemetry), None)
+                        }
+                    }
+                    Err(err) => {
+                        inner.safety_state = match decide_estop_transition(
                             inner.safety_state,
                             EStopEvent::TriggerEStop,
                         ) {
                             EStopTransitionOutcome::Transitioned { next, .. } => next,
-                            _ => EStopState::ActiveStop,
+                            _ if inner.safety_state == EStopState::Nominal => {
+                                EStopState::ActiveStop
+                            }
+                            _ => inner.safety_state,
                         };
-                        if state_sequence.last() != Some(&next_state) {
-                            state_sequence.push(next_state);
-                        }
-                        let telemetry = ActiveStopTelemetry {
-                            triggered_at_ns,
-                            stable_posture_at_ns: triggered_at_ns,
-                            de_energized_at_ns: triggered_at_ns,
-                            transition_latency_us: 0,
-                            transition_latency_ms: 0.0,
-                            within_500ms_budget: false,
-                            peak_stabilizing_torque_nm: f64::NAN,
-                            final_max_velocity_rad_s: f64::INFINITY,
-                            control_steps: 0,
-                            state_sequence,
-                            sbc_brake_engaged: false,
-                            monitored_joints: arkhe_safety_core::DOF_COUNT,
-                            fsoe_frames_processed: 0,
-                            watchdog_2s_triggered: false,
-                            fsoe_frames_rejected: 0,
-                            last_frame_rejection: Some("safety_layer_unavailable".into()),
-                            quick_stop_command_error: quick_stop_hw_err.clone(),
-                            sto_command_error: None,
-                        };
-                        (next_state, telemetry)
+                        let code = err.audit_code().to_string();
+                        (
+                            false,
+                            code,
+                            inner.last_active_stop.clone(),
+                            Some(err.to_string()),
+                        )
                     }
                 };
-                if let Some(err) = quick_stop_hw_err {
-                    if telemetry.quick_stop_command_error.is_none() {
-                        telemetry.quick_stop_command_error = Some(err);
-                    }
-                    if final_state == EStopState::DeEnergized {
-                        final_state = EStopState::ActiveStop;
-                        telemetry.within_500ms_budget = false;
-                    }
-                }
-                if final_state == EStopState::DeEnergized {
-                    match self
-                        .hardware_driver
-                        .command_stop(HardwareStopCommand::SafeTorqueOff, &reason)
-                    {
-                        Ok(()) => {
-                            inner.watchdog_stage = WatchdogStage::DeEnergized;
-                        }
-                        Err(err) => {
-                            telemetry.sto_command_error = Some(err);
-                            final_state = EStopState::StablePosture;
-                        }
-                    }
-                }
-                inner.safety_state = final_state;
-                inner.last_active_stop = Some(telemetry.clone());
                 let current_state = inner.safety_state;
                 self.emit_audit(
                     &mut inner,
@@ -1886,7 +1883,7 @@ impl SafetyPlaneEngine {
                         peer_pid,
                         role,
                         action: format!("trigger_estop:{reason}"),
-                        code: "OK".into(),
+                        code: audit_code.clone(),
                         safety_state: current_state,
                         clamps_active: true,
                     },
@@ -1905,14 +1902,14 @@ impl SafetyPlaneEngine {
                 );
                 self.build_response(
                     &inner,
-                    true,
-                    "OK".into(),
+                    ok,
+                    audit_code,
                     Some(peer_uid),
                     None,
-                    Some(telemetry),
+                    response_telemetry,
                     None,
                     Some(receipt),
-                    None,
+                    err_msg,
                 )
             }
             SafetyIpcCommand::DisableSafety { reason } => {

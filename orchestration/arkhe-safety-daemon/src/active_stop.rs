@@ -10,7 +10,8 @@ use arkhe_kernel::kill_switch_model::{
     decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome, ACTIVE_STOP_BUDGET_MS,
 };
 use arkhe_safety_core::{
-    FsoeCommand, FsoePlcBridge, SafetyLayer, SbcBrakeState, DOF_COUNT, WATCHDOG_DE_ENERGIZED_MS,
+    FsoeBridgeError, FsoeCommand, FsoePlcBridge, SafetyLayer, SafetyVerifyError, SbcBrakeState,
+    DOF_COUNT, WATCHDOG_DE_ENERGIZED_MS,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -19,6 +20,53 @@ where
     D: Deserializer<'de>,
 {
     Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(f64::INFINITY))
+}
+
+/// Erro tipado fail-closed retornado por [`ActiveStopController::monitor_active_stop`].
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum ActiveStopError {
+    /// Falha de autenticação MAC do frame FSoE recebido do Safety PLC.
+    #[error("frame FSoE não autenticado pelo SafetyLayer")]
+    UnauthenticatedFrame,
+    /// Divergência ou falha no estado do freio físico SBC entre o frame FSoE e a ponte do Safety PLC.
+    #[error("divergência ou falha no freio físico SBC (frame={frame:?}, bridge={bridge:?})")]
+    SbcMismatch {
+        frame: SbcBrakeState,
+        bridge: SbcBrakeState,
+    },
+    /// Telemetria não finita (`NaN`/`Inf`) detectada em junta monitorada durante parada ativa.
+    #[error("telemetria não finita detectada na junta {joint_index}")]
+    NonFiniteTelemetry { joint_index: u8 },
+    /// Comando FSoE (`QuickStop` ou `SafeTorqueOff`) não confirmado pelo Safety PLC.
+    #[error("falha de confirmação ACK do comando FSoE {command:?}: {reason}")]
+    CommandAckFailed {
+        command: FsoeCommand,
+        reason: String,
+    },
+    /// Falha de transporte/leitura ao consultar frame FSoE no Safety PLC.
+    #[error("falha ao consultar frame FSoE no Safety PLC: {error:?}")]
+    FsoePollFailed { error: FsoeBridgeError },
+    /// Rejeição adicional de integridade ou canal duplo pelo `SafetyLayer`.
+    #[error("validação estrita do SafetyLayer rejeitou frame de parada ativa: {error:?}")]
+    SafetyLayerRejected { error: SafetyVerifyError },
+    /// `SafetyLayer` ou ponte FSoE indisponível no driver de hardware configurado.
+    #[error("SafetyLayer ou ponte FSoE indisponível no driver de hardware")]
+    SafetyLayerUnavailable,
+}
+
+impl ActiveStopError {
+    /// Código de auditoria explícito emitido no canal IPC e no diário assinado em caso de falha.
+    pub const fn audit_code(&self) -> &'static str {
+        match self {
+            Self::UnauthenticatedFrame => "ACTIVE_STOP_UNAUTHENTICATED_FRAME",
+            Self::SbcMismatch { .. } => "ACTIVE_STOP_SBC_MISMATCH",
+            Self::NonFiniteTelemetry { .. } => "ACTIVE_STOP_NON_FINITE_TELEMETRY",
+            Self::CommandAckFailed { .. } => "ACTIVE_STOP_COMMAND_ACK_FAILED",
+            Self::FsoePollFailed { .. } => "ACTIVE_STOP_FSOE_POLL_FAILED",
+            Self::SafetyLayerRejected { .. } => "ACTIVE_STOP_SAFETY_LAYER_REJECTED",
+            Self::SafetyLayerUnavailable => "ACTIVE_STOP_SAFETY_LAYER_UNAVAILABLE",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -96,16 +144,17 @@ impl ActiveStopController {
     /// Monitor a real active stop driven by the certified Safety PLC over FSoE across all 33 DOFs.
     ///
     /// Commands `FsoeCommand::QuickStop` (`0x0002`), consumes real 33-joint dual-channel telemetry
-    /// and physical SBC brake status from `fsoe_bridge`, transitions to `StablePosture` only when
-    /// all 33 joints settle below `stable_velocity_threshold_rad_s` with `SbcBrakeState::Engaged`,
-    /// and never fabricates `WatchdogTimeout2s` at 500 ms (only when real elapsed time >= 2000 ms).
+    /// authenticated by [`SafetyLayer::verify_active_stop_frame`] and physical SBC brake status
+    /// from `fsoe_bridge`, transitions to `StablePosture` only when all 33 joints settle below
+    /// `stable_velocity_threshold_rad_s` with consistent `SbcBrakeState::Engaged`, and requires
+    /// confirmed Safety PLC ACKs for both `QuickStop` and `SafeTorqueOff` without silencing errors.
     pub fn monitor_active_stop(
         &self,
         initial_state: EStopState,
         fsoe_bridge: &dyn FsoePlcBridge,
         safety_layer: &SafetyLayer,
         clock: &dyn MonotonicClock,
-    ) -> (EStopState, ActiveStopTelemetry) {
+    ) -> Result<(EStopState, ActiveStopTelemetry), ActiveStopError> {
         let triggered_at_ns = clock.now_ns();
         let mut state_sequence = vec![initial_state];
         let mut state = match decide_estop_transition(initial_state, EStopEvent::TriggerEStop) {
@@ -116,115 +165,53 @@ impl ActiveStopController {
             state_sequence.push(state);
         }
 
-        // Command QuickStop (0x0002) to the certified Safety PLC so SBC brakes engage.
-        let mut quick_stop_command_error: Option<String> = None;
-        match fsoe_bridge
-            .send_safety_command(FsoeCommand::QuickStop, FsoeCommand::QuickStop.controlword())
-        {
-            Ok(ack) if ack.confirmed && ack.command == FsoeCommand::QuickStop => {}
-            Ok(ack) => {
-                quick_stop_command_error = Some(format!(
-                    "quick_stop_ack_unconfirmed:confirmed={},cmd={:?}",
-                    ack.confirmed, ack.command
-                ));
-            }
-            Err(err) => {
-                quick_stop_command_error = Some(format!("quick_stop_command_failed:{err:?}"));
-            }
-        }
+        // Command QuickStop (0x0002) to the certified Safety PLC and require confirmed ACK.
+        Self::send_and_confirm_command(fsoe_bridge, FsoeCommand::QuickStop)?;
 
         let max_polls = (self.config.budget_ms / self.config.control_dt_ms.max(1)).max(1);
         let mut peak_torque: f64 = 0.0;
-        let mut final_max_velocity: f64 = f64::INFINITY;
+        let mut final_max_velocity: f64 = 0.0;
         let mut fsoe_frames_processed: u64 = 0;
-        let mut fsoe_frames_rejected: u64 = 0;
-        let mut last_frame_rejection: Option<String> = None;
         let mut sbc_brake_engaged = false;
         let mut stabilized = false;
 
         if state == EStopState::ActiveStop {
             for _ in 0..max_polls {
-                match fsoe_bridge.poll_fsoe_frame() {
-                    Ok(frame) => {
-                        let now_us = clock.now_ns() / 1_000;
-                        if let Err(err) = safety_layer.verify_active_stop_frame(&frame, now_us) {
-                            fsoe_frames_rejected = fsoe_frames_rejected.saturating_add(1);
-                            last_frame_rejection = Some(format!("{err:?}"));
-                            for joint in &frame.joints {
-                                if !joint.primary.torque_nm.is_finite() {
-                                    peak_torque = joint.primary.torque_nm;
-                                } else if !joint.secondary.torque_nm.is_finite() {
-                                    peak_torque = joint.secondary.torque_nm;
-                                }
-                                if !joint.velocity_radps.is_finite() {
-                                    final_max_velocity = f64::INFINITY;
-                                }
-                            }
-                            sbc_brake_engaged = false;
-                            let elapsed_ms =
-                                clock.now_ns().saturating_sub(triggered_at_ns) / 1_000_000;
-                            if elapsed_ms >= self.config.budget_ms {
-                                break;
-                            }
-                            continue;
-                        }
+                let frame = fsoe_bridge.poll_fsoe_frame().map_err(|error| match error {
+                    FsoeBridgeError::UnauthenticatedFrame => ActiveStopError::UnauthenticatedFrame,
+                    other => ActiveStopError::FsoePollFailed { error: other },
+                })?;
 
-                        fsoe_frames_processed = fsoe_frames_processed.saturating_add(1);
-                        let mut frame_max_v: f64 = 0.0;
-                        let mut frame_has_non_finite_torque = false;
-                        for joint in &frame.joints {
-                            if !joint.primary.torque_nm.is_finite() {
-                                peak_torque = joint.primary.torque_nm;
-                                frame_has_non_finite_torque = true;
-                            } else if !joint.secondary.torque_nm.is_finite() {
-                                peak_torque = joint.secondary.torque_nm;
-                                frame_has_non_finite_torque = true;
-                            } else if peak_torque.is_finite() {
-                                let joint_torque = joint
-                                    .primary
-                                    .torque_nm
-                                    .abs()
-                                    .max(joint.secondary.torque_nm.abs());
-                                peak_torque = peak_torque.max(joint_torque);
-                            }
-                            let v = if joint.velocity_radps.is_finite() {
-                                joint.velocity_radps.abs()
-                            } else {
-                                f64::INFINITY
-                            };
-                            frame_max_v = frame_max_v.max(v);
-                        }
-                        final_max_velocity = frame_max_v;
-                        let frame_sbc_engaged = frame.sbc_brake == SbcBrakeState::Engaged;
-                        let bridge_sbc_state = fsoe_bridge.sbc_brake_state();
-                        let bridge_sbc_engaged = bridge_sbc_state == SbcBrakeState::Engaged;
-                        sbc_brake_engaged = frame_sbc_engaged && bridge_sbc_engaged;
-                        if frame_sbc_engaged != bridge_sbc_engaged {
-                            last_frame_rejection = Some(format!(
-                                "sbc_brake_state_mismatch:frame={:?},bridge={:?}",
-                                frame.sbc_brake, bridge_sbc_state
-                            ));
-                        }
+                let now_us = clock.now_ns() / 1_000;
+                Self::verify_active_stop_frame_strict(&frame, now_us, safety_layer, fsoe_bridge)?;
 
-                        if quick_stop_command_error.is_none()
-                            && !frame_has_non_finite_torque
-                            && peak_torque.is_finite()
-                            && final_max_velocity.is_finite()
-                            && final_max_velocity <= self.config.stable_velocity_threshold_rad_s
-                            && sbc_brake_engaged
-                        {
-                            stabilized = true;
-                            break;
-                        }
+                fsoe_frames_processed = fsoe_frames_processed.saturating_add(1);
+                let mut frame_max_v: f64 = 0.0;
+                for (idx, joint) in frame.joints.iter().enumerate() {
+                    if !joint.primary.torque_nm.is_finite()
+                        || !joint.secondary.torque_nm.is_finite()
+                        || !joint.velocity_radps.is_finite()
+                        || !joint.position_rad.is_finite()
+                    {
+                        return Err(ActiveStopError::NonFiniteTelemetry {
+                            joint_index: idx as u8,
+                        });
                     }
-                    Err(err) => {
-                        // FSoE link lost: fail closed, do not fabricate stabilized posture.
-                        fsoe_frames_rejected = fsoe_frames_rejected.saturating_add(1);
-                        last_frame_rejection = Some(format!("fsoe_poll_failed:{err:?}"));
-                        sbc_brake_engaged = false;
-                        break;
-                    }
+                    let p_t = joint.primary.torque_nm.abs();
+                    let s_t = joint.secondary.torque_nm.abs();
+                    peak_torque = peak_torque.max(p_t.max(s_t));
+                    frame_max_v = frame_max_v.max(joint.velocity_radps.abs());
                 }
+                final_max_velocity = frame_max_v;
+                sbc_brake_engaged = frame.sbc_brake == SbcBrakeState::Engaged;
+
+                if final_max_velocity <= self.config.stable_velocity_threshold_rad_s
+                    && sbc_brake_engaged
+                {
+                    stabilized = true;
+                    break;
+                }
+
                 let elapsed_ms = clock.now_ns().saturating_sub(triggered_at_ns) / 1_000_000;
                 if elapsed_ms >= self.config.budget_ms {
                     break;
@@ -236,7 +223,7 @@ impl ActiveStopController {
         let wall_elapsed_ns = stable_posture_at_ns.saturating_sub(triggered_at_ns);
         let wall_elapsed_ms = wall_elapsed_ns / 1_000_000;
 
-        if state == EStopState::ActiveStop && stabilized && quick_stop_command_error.is_none() {
+        if state == EStopState::ActiveStop && stabilized {
             if let EStopTransitionOutcome::Transitioned { next, .. } = decide_estop_transition(
                 state,
                 EStopEvent::PostureStabilized {
@@ -251,57 +238,25 @@ impl ActiveStopController {
         // Only emit CertifyDeEnergize after confirmed StablePosture, or WatchdogTimeout2s
         // ONLY when real elapsed time has genuinely reached >= 2000 ms (never fabricated at 500 ms).
         let mut watchdog_2s_triggered = false;
-        let mut sto_command_error: Option<String> = None;
-        if state == EStopState::StablePosture && quick_stop_command_error.is_none() {
+        if state == EStopState::StablePosture {
             if let EStopTransitionOutcome::Transitioned { next, .. } =
                 decide_estop_transition(state, EStopEvent::CertifyDeEnergize)
             {
-                match fsoe_bridge.send_safety_command(
-                    FsoeCommand::SafeTorqueOff,
-                    FsoeCommand::SafeTorqueOff.controlword(),
-                ) {
-                    Ok(ack) if ack.confirmed && ack.command == FsoeCommand::SafeTorqueOff => {
-                        state = next;
-                        if state_sequence.last() != Some(&state) {
-                            state_sequence.push(state);
-                        }
-                    }
-                    Ok(ack) => {
-                        sto_command_error = Some(format!(
-                            "sto_ack_unconfirmed:confirmed={},cmd={:?}",
-                            ack.confirmed, ack.command
-                        ));
-                    }
-                    Err(err) => {
-                        sto_command_error = Some(format!("sto_command_failed:{err:?}"));
-                    }
+                Self::send_and_confirm_command(fsoe_bridge, FsoeCommand::SafeTorqueOff)?;
+                state = next;
+                if state_sequence.last() != Some(&state) {
+                    state_sequence.push(state);
                 }
             }
-        } else if wall_elapsed_ms >= WATCHDOG_DE_ENERGIZED_MS && quick_stop_command_error.is_none()
-        {
+        } else if wall_elapsed_ms >= WATCHDOG_DE_ENERGIZED_MS {
             watchdog_2s_triggered = true;
             if let EStopTransitionOutcome::Transitioned { next, .. } =
                 decide_estop_transition(state, EStopEvent::WatchdogTimeout2s)
             {
-                match fsoe_bridge.send_safety_command(
-                    FsoeCommand::SafeTorqueOff,
-                    FsoeCommand::SafeTorqueOff.controlword(),
-                ) {
-                    Ok(ack) if ack.confirmed && ack.command == FsoeCommand::SafeTorqueOff => {
-                        state = next;
-                        if state_sequence.last() != Some(&state) {
-                            state_sequence.push(state);
-                        }
-                    }
-                    Ok(ack) => {
-                        sto_command_error = Some(format!(
-                            "sto_ack_unconfirmed:confirmed={},cmd={:?}",
-                            ack.confirmed, ack.command
-                        ));
-                    }
-                    Err(err) => {
-                        sto_command_error = Some(format!("sto_command_failed:{err:?}"));
-                    }
+                Self::send_and_confirm_command(fsoe_bridge, FsoeCommand::SafeTorqueOff)?;
+                state = next;
+                if state_sequence.last() != Some(&state) {
+                    state_sequence.push(state);
                 }
             }
         }
@@ -328,12 +283,79 @@ impl ActiveStopController {
             monitored_joints: DOF_COUNT,
             fsoe_frames_processed,
             watchdog_2s_triggered,
-            fsoe_frames_rejected,
-            last_frame_rejection,
-            quick_stop_command_error,
-            sto_command_error,
+            fsoe_frames_rejected: 0,
+            last_frame_rejection: None,
+            quick_stop_command_error: None,
+            sto_command_error: None,
         };
-        (state, telemetry)
+        Ok((state, telemetry))
+    }
+
+    fn send_and_confirm_command(
+        fsoe_bridge: &dyn FsoePlcBridge,
+        command: FsoeCommand,
+    ) -> Result<(), ActiveStopError> {
+        let ack = fsoe_bridge
+            .send_safety_command(command, command.controlword())
+            .map_err(|error| ActiveStopError::CommandAckFailed {
+                command,
+                reason: format!("fsoe_bridge_error:{error:?}"),
+            })?;
+        if !ack.confirmed || ack.command != command {
+            return Err(ActiveStopError::CommandAckFailed {
+                command,
+                reason: format!(
+                    "ack_not_confirmed:confirmed={},ack_command={:?}",
+                    ack.confirmed, ack.command
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn verify_active_stop_frame_strict(
+        frame: &arkhe_safety_core::FsoeSafetyFrame,
+        now_us: u64,
+        safety_layer: &SafetyLayer,
+        fsoe_bridge: &dyn FsoePlcBridge,
+    ) -> Result<(), ActiveStopError> {
+        if let Err(err) = safety_layer.verify_active_stop_frame(frame, now_us) {
+            return match err {
+                SafetyVerifyError::UnauthenticatedFsoeFrame => {
+                    Err(ActiveStopError::UnauthenticatedFrame)
+                }
+                SafetyVerifyError::SbcBrakeNotReleased { state } => {
+                    Err(ActiveStopError::SbcMismatch {
+                        frame: state,
+                        bridge: fsoe_bridge.sbc_brake_state(),
+                    })
+                }
+                SafetyVerifyError::PrimaryChannelFault { joint_index }
+                | SafetyVerifyError::SecondaryChannelFault { joint_index }
+                | SafetyVerifyError::JointLimitExceeded { joint_index } => {
+                    if let Some(joint) = frame.joints.get(joint_index as usize) {
+                        if !joint.primary.torque_nm.is_finite()
+                            || !joint.secondary.torque_nm.is_finite()
+                            || !joint.velocity_radps.is_finite()
+                            || !joint.position_rad.is_finite()
+                        {
+                            return Err(ActiveStopError::NonFiniteTelemetry { joint_index });
+                        }
+                    }
+                    Err(ActiveStopError::SafetyLayerRejected { error: err })
+                }
+                other => Err(ActiveStopError::SafetyLayerRejected { error: other }),
+            };
+        }
+
+        let bridge_sbc = fsoe_bridge.sbc_brake_state();
+        if bridge_sbc == SbcBrakeState::Fault || frame.sbc_brake != bridge_sbc {
+            return Err(ActiveStopError::SbcMismatch {
+                frame: frame.sbc_brake,
+                bridge: bridge_sbc,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -361,8 +383,9 @@ mod tests {
                 j.secondary.torque_nm = 14.1;
             }
         });
-        let (state, telemetry) =
-            ctrl.monitor_active_stop(EStopState::Nominal, &settled_bridge, &layer, &clock);
+        let (state, telemetry) = ctrl
+            .monitor_active_stop(EStopState::Nominal, &settled_bridge, &layer, &clock)
+            .expect("parada ativa nominal deve concluir com Ok");
         assert_eq!(state, EStopState::DeEnergized);
         assert_eq!(telemetry.monitored_joints, DOF_COUNT);
         assert!(telemetry.sbc_brake_engaged);
@@ -386,8 +409,9 @@ mod tests {
                 j.velocity_radps = 3.5;
             }
         });
-        let (unsettled_state, unsettled_tel) =
-            ctrl.monitor_active_stop(EStopState::Nominal, &moving_bridge, &layer, &clock);
+        let (unsettled_state, unsettled_tel) = ctrl
+            .monitor_active_stop(EStopState::Nominal, &moving_bridge, &layer, &clock)
+            .expect("movimento ainda em desaceleração dentro do orçamento retorna Ok(ActiveStop)");
         assert_eq!(unsettled_state, EStopState::ActiveStop);
         assert!(!unsettled_tel.within_500ms_budget);
         assert!(!unsettled_tel.watchdog_2s_triggered);

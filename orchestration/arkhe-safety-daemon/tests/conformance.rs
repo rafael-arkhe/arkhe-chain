@@ -7,10 +7,11 @@ use arkhe_kernel::kill_switch_model::{
     EStopTransitionOutcome, REJECTED_AUTHORITY_VIOLATION,
 };
 use arkhe_safety_daemon::{
-    active_stop::{ActiveStopConfig, ActiveStopController},
+    active_stop::{ActiveStopConfig, ActiveStopController, ActiveStopError},
     affinity::{available_cpus, pin_current_thread_to_cpu, verify_disjoint_cpu_sets},
     audit::{AuditJournalHandle, DEFAULT_AUDIT_QUEUE_CAPACITY},
     clamp::{evaluate_actuator_command, ActuatorCommand, JointLimits, TokenVerdict},
+    hardware::EtherCatHardwareEStopAdapter,
     ipc::{
         send_ipc_command, serve_unix_socket, CapabilityCheckResult, CapabilitySpec,
         SafetyIpcCommand, SafetyPlaneConfig, SafetyPlaneEngine,
@@ -368,8 +369,9 @@ fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
             plc_key,
             clock: &clock,
         };
-        let (final_state, telemetry) =
-            ctrl.monitor_active_stop(EStopState::Nominal, &bridge, &safety_layer, &clock);
+        let (final_state, telemetry) = ctrl
+            .monitor_active_stop(EStopState::Nominal, &bridge, &safety_layer, &clock)
+            .expect("parada ativa nominal deve retornar Ok");
         assert_eq!(final_state, EStopState::DeEnergized);
         assert!(telemetry.within_500ms_budget);
         assert!(telemetry.sbc_brake_engaged);
@@ -395,50 +397,31 @@ fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
     );
 }
 
-/// CG-5 & CG-6 (fail-closed): quadro FSoE não autenticado/expirado, divergência de freio SBC,
-/// torque não finito (`NaN`/`Infinity`), erro em `QuickStop`/`SafeTorqueOff` e chave divergente
-/// em `TriggerEStop` nunca podem certificar `StablePosture`/`DeEnergized` nem coagir para `0.0`.
+/// CG-5 & CG-6 (fail-closed): `monitor_active_stop` NUNCA silencia falhas FSoE/STO,
+/// frames não autenticados/expirados, divergência/falha SBC ou telemetria não finita.
 #[test]
-fn cg5_cg6_active_stop_fails_closed_on_unauth_frame_sbc_mismatch_nan_and_sto_error() {
+fn cg5_cg6_active_stop_fails_closed_with_typed_errors_on_plc_fault_or_divergence() {
     use arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge;
     use arkhe_safety_core::{
         FsoeAck, FsoeBridgeError, FsoeCommand, FsoePlcBridge, FsoeSafetyFrame, HardwareEStopState,
-        SafetyLayer, SafetyLimits, SbcBrakeState, MAX_SAMPLE_AGE_US,
+        SafetyLayer, SafetyLimits, SafetyVerifyError, SbcBrakeState, MAX_SAMPLE_AGE_US,
     };
-    use arkhe_safety_daemon::hardware::EtherCatHardwareEStopAdapter;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
-    struct FaultInjectingFsoeBridge {
+    struct StoRejectingBridge {
         inner: SimulatedFsoePlcBridge,
-        fail_quick_stop: AtomicBool,
-        fail_sto: AtomicBool,
-        override_bridge_sbc: std::sync::Mutex<Option<SbcBrakeState>>,
     }
 
-    impl FaultInjectingFsoeBridge {
-        fn new(inner: SimulatedFsoePlcBridge) -> Self {
-            Self {
-                inner,
-                fail_quick_stop: AtomicBool::new(false),
-                fail_sto: AtomicBool::new(false),
-                override_bridge_sbc: std::sync::Mutex::new(None),
-            }
-        }
-    }
-
-    impl FsoePlcBridge for FaultInjectingFsoeBridge {
+    impl FsoePlcBridge for StoRejectingBridge {
         fn send_safety_command(
             &self,
             command: FsoeCommand,
             reason_code: u16,
         ) -> Result<FsoeAck, FsoeBridgeError> {
-            if command == FsoeCommand::QuickStop && self.fail_quick_stop.load(Ordering::Acquire) {
-                return Err(FsoeBridgeError::LinkLost);
+            let mut ack = self.inner.send_safety_command(command, reason_code)?;
+            if command == FsoeCommand::SafeTorqueOff {
+                ack.confirmed = false;
             }
-            if command == FsoeCommand::SafeTorqueOff && self.fail_sto.load(Ordering::Acquire) {
-                return Err(FsoeBridgeError::LinkLost);
-            }
-            self.inner.send_safety_command(command, reason_code)
+            Ok(ack)
         }
 
         fn poll_fsoe_frame(&self) -> Result<FsoeSafetyFrame, FsoeBridgeError> {
@@ -462,9 +445,6 @@ fn cg5_cg6_active_stop_fails_closed_on_unauth_frame_sbc_mismatch_nan_and_sto_err
         }
 
         fn sbc_brake_state(&self) -> SbcBrakeState {
-            if let Some(state) = *self.override_bridge_sbc.lock().expect("sbc lock") {
-                return state;
-            }
             self.inner.sbc_brake_state()
         }
 
@@ -473,147 +453,114 @@ fn cg5_cg6_active_stop_fails_closed_on_unauth_frame_sbc_mismatch_nan_and_sto_err
         }
     }
 
-    let plc_key = [0x7Au8; 32];
+    let plc_key = [0x5Au8; 32];
     let now_us = 250_000u64;
     let clock = MockMonotonicClock::new(now_us * 1_000);
-    let ctrl = ActiveStopController::new(ActiveStopConfig {
-        control_dt_ms: 50,
-        budget_ms: 200,
-        ..ActiveStopConfig::default()
-    });
+    let ctrl = ActiveStopController::new(ActiveStopConfig::default());
     let safety_layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
 
-    let make_settled_bridge = |ts_us: u64| {
-        let bridge = SimulatedFsoePlcBridge::new(plc_key, ts_us);
-        bridge.update_frame_with(true, |frame| {
-            frame.sbc_brake = SbcBrakeState::Engaged;
-            for j in &mut frame.joints {
-                j.velocity_radps = 0.01;
-                j.primary.torque_nm = 12.0;
-                j.secondary.torque_nm = 12.1;
-            }
-        });
-        bridge
-    };
-
-    // 1a. Frame FSoE com MAC inválido nunca libera StablePosture/DeEnergized.
-    let bad_mac_bridge = make_settled_bridge(now_us);
-    bad_mac_bridge.update_frame_with(false, |frame| {
-        frame.plc_mac[0] ^= 0xFF;
+    // 1a. Frame FSoE não autenticado (MAC adulterado / sem reautenticação) -> UnauthenticatedFrame.
+    let unauth_bridge = SimulatedFsoePlcBridge::new(plc_key, now_us);
+    unauth_bridge.update_frame_with(false, |frame| {
+        frame.sbc_brake = SbcBrakeState::Engaged;
+        frame.plc_mac[0] ^= 0xAA;
     });
-    let (state_bad_mac, tel_bad_mac) =
-        ctrl.monitor_active_stop(EStopState::Nominal, &bad_mac_bridge, &safety_layer, &clock);
-    assert_eq!(
-        state_bad_mac,
-        EStopState::ActiveStop,
-        "quadro com MAC inválido não pode avançar para StablePosture/DeEnergized"
-    );
-    assert!(!tel_bad_mac.within_500ms_budget);
-    assert!(tel_bad_mac.fsoe_frames_rejected > 0);
-    assert!(tel_bad_mac
-        .last_frame_rejection
-        .as_deref()
-        .is_some_and(|r| r.contains("UnauthenticatedFsoeFrame")));
+    assert!(matches!(
+        ctrl.monitor_active_stop(EStopState::Nominal, &unauth_bridge, &safety_layer, &clock),
+        Err(ActiveStopError::UnauthenticatedFrame)
+    ));
 
-    // 1b. Frame FSoE com timestamp expirado (> MAX_SAMPLE_AGE_US) nunca libera StablePosture/DeEnergized.
-    let stale_bridge = make_settled_bridge(now_us - MAX_SAMPLE_AGE_US - 1);
-    let (state_stale, tel_stale) =
-        ctrl.monitor_active_stop(EStopState::Nominal, &stale_bridge, &safety_layer, &clock);
-    assert_eq!(
-        state_stale,
-        EStopState::ActiveStop,
-        "quadro expirado (> MAX_SAMPLE_AGE_US) não pode liberar StablePosture/DeEnergized"
-    );
-    assert!(!tel_stale.within_500ms_budget);
-    assert!(tel_stale.fsoe_frames_rejected > 0);
-    assert!(tel_stale
-        .last_frame_rejection
-        .as_deref()
-        .is_some_and(|r| r.contains("StaleSampleToctou")));
+    // 1b. Frame FSoE com timestamp expirado (> MAX_SAMPLE_AGE_US) -> SafetyLayerRejected(StaleSampleToctou).
+    let stale_bridge = SimulatedFsoePlcBridge::new(plc_key, now_us - MAX_SAMPLE_AGE_US - 1);
+    stale_bridge.update_frame_with(true, |frame| {
+        frame.sbc_brake = SbcBrakeState::Engaged;
+    });
+    assert!(matches!(
+        ctrl.monitor_active_stop(EStopState::Nominal, &stale_bridge, &safety_layer, &clock),
+        Err(ActiveStopError::SafetyLayerRejected {
+            error: SafetyVerifyError::StaleSampleToctou { .. }
+        })
+    ));
 
-    // 2. Divergência frame.sbc_brake == Released com fsoe_bridge.sbc_brake_state() == Engaged
-    //    impede sbc_brake_engaged = true e impede StablePosture/DeEnergized.
-    let sbc_mismatch_inner = make_settled_bridge(now_us);
-    sbc_mismatch_inner.update_frame_with(true, |frame| {
+    // 2. Divergência SBC: frame reporta Released enquanto a ponte reporta Engaged após QuickStop -> SbcMismatch.
+    let mismatch_bridge = SimulatedFsoePlcBridge::new(plc_key, now_us);
+    mismatch_bridge.update_frame_with(true, |frame| {
         frame.sbc_brake = SbcBrakeState::Released;
+        for j in &mut frame.joints {
+            j.velocity_radps = 0.01;
+        }
     });
-    let sbc_mismatch_bridge = FaultInjectingFsoeBridge::new(sbc_mismatch_inner);
-    *sbc_mismatch_bridge
-        .override_bridge_sbc
-        .lock()
-        .expect("sbc lock") = Some(SbcBrakeState::Engaged);
-    let (state_sbc, tel_sbc) = ctrl.monitor_active_stop(
-        EStopState::Nominal,
-        &sbc_mismatch_bridge,
-        &safety_layer,
-        &clock,
-    );
-    assert_eq!(
-        state_sbc,
-        EStopState::ActiveStop,
-        "divergência SBC (frame Released vs bridge Engaged) deve manter ActiveStop"
-    );
-    assert!(
-        !tel_sbc.sbc_brake_engaged,
-        "sbc_brake_engaged deve ser false quando frame.sbc_brake != Engaged"
-    );
-    assert!(!tel_sbc.within_500ms_budget);
+    assert!(matches!(
+        ctrl.monitor_active_stop(EStopState::Nominal, &mismatch_bridge, &safety_layer, &clock),
+        Err(ActiveStopError::SbcMismatch {
+            frame: SbcBrakeState::Released,
+            bridge: SbcBrakeState::Engaged,
+        })
+    ));
 
-    // 3. Torque f64::NAN e f64::INFINITY impede stabilized = true e não é coagido para 0.0.
-    for non_finite in [f64::NAN, f64::INFINITY] {
-        let non_finite_bridge = make_settled_bridge(now_us);
-        non_finite_bridge.update_frame_with(true, |frame| {
-            frame.joints[0].primary.torque_nm = non_finite;
-        });
-        let (state_nf, tel_nf) = ctrl.monitor_active_stop(
+    // 2b. Falha física SBC no frame -> SbcMismatch.
+    let fault_sbc_bridge = SimulatedFsoePlcBridge::new(plc_key, now_us);
+    fault_sbc_bridge.update_frame_with(true, |frame| {
+        frame.sbc_brake = SbcBrakeState::Fault;
+    });
+    assert!(matches!(
+        ctrl.monitor_active_stop(
             EStopState::Nominal,
-            &non_finite_bridge,
+            &fault_sbc_bridge,
             &safety_layer,
-            &clock,
-        );
-        assert_eq!(
-            state_nf,
-            EStopState::ActiveStop,
-            "torque {non_finite:?} deve impedir estabilização e manter ActiveStop"
-        );
-        assert!(!tel_nf.within_500ms_budget);
-        assert!(
-            !tel_nf.peak_stabilizing_torque_nm.is_finite()
-                && tel_nf.peak_stabilizing_torque_nm != 0.0,
-            "torque {non_finite:?} não pode ser coagido para 0.0 na telemetria: {}",
-            tel_nf.peak_stabilizing_torque_nm
-        );
-    }
+            &clock
+        ),
+        Err(ActiveStopError::SbcMismatch {
+            frame: SbcBrakeState::Fault,
+            ..
+        })
+    ));
 
-    // 4a. Erro em send_safety_command(QuickStop) impede certificação de DeEnergized.
-    let qs_err_bridge = FaultInjectingFsoeBridge::new(make_settled_bridge(now_us));
-    qs_err_bridge.fail_quick_stop.store(true, Ordering::Release);
-    let (state_qs_err, tel_qs_err) =
-        ctrl.monitor_active_stop(EStopState::Nominal, &qs_err_bridge, &safety_layer, &clock);
-    assert_ne!(
-        state_qs_err,
-        EStopState::DeEnergized,
-        "erro em send_safety_command(QuickStop) deve impedir DeEnergized"
-    );
-    assert!(tel_qs_err.quick_stop_command_error.is_some());
+    // 3. Telemetria não finita (NaN em velocidade e Infinity em torque) -> NonFiniteTelemetry.
+    let nan_vel_bridge = SimulatedFsoePlcBridge::new(plc_key, now_us);
+    nan_vel_bridge.update_frame_with(true, |frame| {
+        frame.sbc_brake = SbcBrakeState::Engaged;
+        frame.joints[2].velocity_radps = f64::NAN;
+    });
+    assert!(matches!(
+        ctrl.monitor_active_stop(EStopState::Nominal, &nan_vel_bridge, &safety_layer, &clock),
+        Err(ActiveStopError::NonFiniteTelemetry { joint_index: 2 })
+    ));
 
-    // 4b. Erro em send_safety_command(SafeTorqueOff) impede certificação de DeEnergized.
-    let sto_err_bridge = FaultInjectingFsoeBridge::new(make_settled_bridge(now_us));
-    sto_err_bridge.fail_sto.store(true, Ordering::Release);
-    let (state_sto_err, tel_sto_err) =
-        ctrl.monitor_active_stop(EStopState::Nominal, &sto_err_bridge, &safety_layer, &clock);
-    assert_eq!(
-        state_sto_err,
-        EStopState::StablePosture,
-        "erro em send_safety_command(SafeTorqueOff) deve impedir DeEnergized"
-    );
-    assert!(tel_sto_err.sto_command_error.is_some());
+    let inf_torque_bridge = SimulatedFsoePlcBridge::new(plc_key, now_us);
+    inf_torque_bridge.update_frame_with(true, |frame| {
+        frame.sbc_brake = SbcBrakeState::Engaged;
+        frame.joints[5].primary.torque_nm = f64::INFINITY;
+    });
+    assert!(matches!(
+        ctrl.monitor_active_stop(
+            EStopState::Nominal,
+            &inf_torque_bridge,
+            &safety_layer,
+            &clock
+        ),
+        Err(ActiveStopError::NonFiniteTelemetry { joint_index: 5 })
+    ));
 
-    // 5. TriggerEStop via SafetyPlaneEngine usa hardware_driver.safety_layer() (chave [0x7A; 32])
-    //    e rejeita quadro assinado com a antiga chave hardcoded [0x42; 32].
-    let forged_key = [0x42u8; 32];
-    let forged_bridge = Arc::new(SimulatedFsoePlcBridge::new(forged_key, now_us));
-    forged_bridge.update_frame_with(true, |frame| {
+    // 4. Falha de confirmação ACK em QuickStop -> CommandAckFailed.
+    let reject_ack_bridge = SimulatedFsoePlcBridge::new(plc_key, now_us);
+    reject_ack_bridge.set_reject_acks(true);
+    assert!(matches!(
+        ctrl.monitor_active_stop(
+            EStopState::Nominal,
+            &reject_ack_bridge,
+            &safety_layer,
+            &clock
+        ),
+        Err(ActiveStopError::CommandAckFailed {
+            command: FsoeCommand::QuickStop,
+            ..
+        })
+    ));
+
+    // 4b. Falha de confirmação ACK em SafeTorqueOff após estabilização -> CommandAckFailed.
+    let inner_settled = SimulatedFsoePlcBridge::new(plc_key, now_us);
+    inner_settled.update_frame_with(true, |frame| {
         frame.sbc_brake = SbcBrakeState::Engaged;
         for j in &mut frame.joints {
             j.velocity_radps = 0.01;
@@ -621,50 +568,97 @@ fn cg5_cg6_active_stop_fails_closed_on_unauth_frame_sbc_mismatch_nan_and_sto_err
             j.secondary.torque_nm = 10.1;
         }
     });
-    let adapter = Arc::new(EtherCatHardwareEStopAdapter::with_fsoe_bridge(
-        forged_bridge,
-        safety_layer,
+    let sto_reject_bridge = StoRejectingBridge {
+        inner: inner_settled,
+    };
+    assert!(matches!(
+        ctrl.monitor_active_stop(
+            EStopState::Nominal,
+            &sto_reject_bridge,
+            &safety_layer,
+            &clock
+        ),
+        Err(ActiveStopError::CommandAckFailed {
+            command: FsoeCommand::SafeTorqueOff,
+            ..
+        })
     ));
-    let ipc_clock = Arc::new(MockMonotonicClock::new(now_us * 1_000));
-    let (key, journal, _writer, dir) = spawn_test_audit_journal("cg5-cg6-ipc", 0x56);
+}
+
+/// IPC `TriggerEStop` deve usar o `SafetyLayer` do `HardwareEStopDriver` (sem chave hardcoded)
+/// e emitir código de auditoria explícito quando `monitor_active_stop` retornar `Err`.
+#[test]
+fn cg5_cg6_ipc_trigger_estop_emits_explicit_audit_code_on_active_stop_error() {
+    use arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge;
+    use arkhe_safety_core::{SafetyLayer, SafetyLimits, SbcBrakeState};
+
+    let uid = current_uid();
+    let now_us = 10_000u64;
+    let clock = Arc::new(MockMonotonicClock::new(now_us * 1_000));
+    let (key, journal, _writer, dir) = spawn_test_audit_journal("cg5-ipc-err", 0x61);
+
+    // Assina o frame com a antiga chave hardcoded [0x42; 32] enquanto o driver usa [0xC3; 32]
+    // para provar que `ipc.rs` consome o SafetyLayer do driver e rejeita a chave antiga.
+    let forged_key = [0x42u8; 32];
+    let custom_plc_key = [0xC3u8; 32];
+    let bridge = Arc::new(SimulatedFsoePlcBridge::new(forged_key, now_us));
+    bridge.update_frame_with(true, |frame| {
+        frame.sbc_brake = SbcBrakeState::Engaged;
+        for j in &mut frame.joints {
+            j.velocity_radps = 0.01;
+            j.primary.torque_nm = 10.0;
+            j.secondary.torque_nm = 10.1;
+        }
+    });
+    let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), custom_plc_key);
+    let driver = Arc::new(EtherCatHardwareEStopAdapter::with_fsoe_bridge(
+        bridge, layer,
+    ));
+
     let engine = SafetyPlaneEngine::new(
         SafetyPlaneConfig {
-            arkhe_uids: vec![1000],
-            operator_uids: vec![0],
+            arkhe_uids: vec![uid],
+            operator_uids: vec![uid.saturating_add(1)],
             limits: sample_limits(),
             initial_joints: vec![],
             verifying_key: None,
             watchdog_thresholds: WatchdogThresholds::default(),
-            active_stop_config: ActiveStopConfig {
-                control_dt_ms: 50,
-                budget_ms: 200,
-                ..ActiveStopConfig::default()
-            },
-            pinned_cpu: Some(0),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
             capabilities: Vec::new(),
         },
-        ipc_clock,
+        clock,
         key,
         journal,
     )
     .expect("SafetyPlaneEngine::new")
-    .with_hardware_driver(adapter);
+    .with_hardware_driver(driver);
+
     let resp = engine.handle_command(
-        0,
+        uid,
         None,
         SafetyIpcCommand::TriggerEStop {
-            reason: "cg5-cg6-auth-check".into(),
+            reason: "tampered_plc_frame_drill".into(),
         },
     );
+
+    assert!(!resp.ok, "TriggerEStop deve retornar ok=false em erro FSoE");
     assert_eq!(
-        resp.safety_state,
-        EStopState::ActiveStop,
-        "TriggerEStop deve rejeitar quadro assinado com chave [0x42; 32] quando safety_layer usa [0x7A; 32]"
+        resp.code,
+        ActiveStopError::UnauthenticatedFrame.audit_code()
     );
-    let ipc_tel = resp
-        .active_stop_telemetry
-        .expect("active_stop_telemetry presente");
-    assert!(ipc_tel.fsoe_frames_rejected > 0);
+    assert_eq!(resp.safety_state, EStopState::ActiveStop);
+    assert!(resp.error.is_some());
+
+    let audit = engine.audit_log();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(
+        audit[0].code,
+        ActiveStopError::UnauthenticatedFrame.audit_code()
+    );
+    assert_eq!(audit[0].safety_state, EStopState::ActiveStop);
+    assert!(audit[0].clamps_active);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

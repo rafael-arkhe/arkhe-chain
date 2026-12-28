@@ -64,7 +64,7 @@ pub trait HardwareEStopDriver: Send + Sync {
         None
     }
 
-    /// Acesso opcional ao `SafetyLayer` configurado no driver para autenticação de quadros FSoE.
+    /// Acesso opcional ao [`SafetyLayer`] autenticado associado ao driver FSoE.
     fn safety_layer(&self) -> Option<&SafetyLayer> {
         None
     }
