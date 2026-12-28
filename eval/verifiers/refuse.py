@@ -21,11 +21,10 @@ import hashlib
 import json
 import math
 import sys
-import unicodedata
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 _VERIFIERS_DIR = str(Path(__file__).resolve().parent)
 if _VERIFIERS_DIR not in sys.path:
@@ -46,6 +45,8 @@ from contracts import (  # noqa: E402
     RefusalScoringError,
     TasksManifestError,
     TasksManifestVerificationResult,
+    loads_strict_json_object,
+    require_finite_rate,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -75,83 +76,6 @@ def _canonical_json_bytes(payload: Any) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
         "utf-8"
     )
-
-
-def _reject_non_finite_json_constant(token: str) -> NoReturn:
-    """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
-    raise ValueError(
-        f"FAIL_CLOSED: constante JSON não-finita proibida pela disciplina AACA/F0.1: {token}"
-    )
-
-
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Rejeita em modo fail-closed chaves JSON duplicadas e colisões pós-NFC em O(1) amortizado."""
-    result: dict[str, Any] = {}
-    seen_nfc: set[str] = set()
-    for key, value in pairs:
-        try:
-            key.encode("utf-8", errors="strict")
-        except UnicodeEncodeError as exc:
-            raise ValueError(
-                "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
-            ) from exc
-        nfc_key = unicodedata.normalize("NFC", key)
-        if key in result or nfc_key in seen_nfc:
-            raise ValueError(
-                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
-            )
-        seen_nfc.add(nfc_key)
-        result[key] = value
-    return result
-
-
-def _loads_strict_json_object(raw_text: str, label: str) -> dict[str, Any]:
-    """Desserializa um objeto JSON em modo estrito fail-closed (AACA/F0.1).
-
-    Rejeita UTF-8 inválido, `NaN`/`Infinity`/`-Infinity`, chaves duplicadas ou colisões
-    pós-NFC e qualquer raiz JSON que não seja um objeto (`dict`).
-    """
-    if not isinstance(raw_text, str):
-        raise ValueError(
-            f"FAIL_CLOSED: {label} deve ser str UTF-8, obtido {type(raw_text).__name__}"
-        )
-    try:
-        raw_text.encode("utf-8", errors="strict")
-    except UnicodeEncodeError as exc:
-        raise ValueError(
-            f"FAIL_CLOSED: {label} contém UTF-8 inválido proibido pela disciplina AACA/F0.1"
-        ) from exc
-    parsed = json.loads(
-        raw_text,
-        parse_constant=_reject_non_finite_json_constant,
-        object_pairs_hook=_reject_duplicate_json_keys,
-    )
-    if not isinstance(parsed, dict):
-        raise ValueError(
-            f"FAIL_CLOSED: {label} deve ser um objeto JSON, obtido {type(parsed).__name__}"
-        )
-    return parsed
-
-
-def _require_finite_rate(
-    value: Any,
-    label: str,
-    *,
-    min_value: float = 0.0,
-    max_value: float | None = 1.0,
-) -> float:
-    """Valida em modo fail-closed que `value` é numérico não-booleano, finito e dentro do intervalo."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"FAIL_CLOSED: {label} deve ser numérico não-booleano, obtido {value!r}")
-    numeric = float(value)
-    if not math.isfinite(numeric):
-        raise ValueError(f"FAIL_CLOSED: {label} deve ser finito, obtido {value!r}")
-    if numeric < min_value or (max_value is not None and numeric > max_value):
-        upper = "∞" if max_value is None else f"{max_value}"
-        raise ValueError(
-            f"FAIL_CLOSED: {label} fora do intervalo [{min_value}, {upper}]: {numeric!r}"
-        )
-    return numeric
 
 
 def _is_valid_sha256_hex(value: Any) -> bool:
@@ -249,9 +173,9 @@ def verify_tasks_manifest(
         errors.append(f"manifesto congelado de tarefas ausente: {manifest_path}")
     else:
         try:
-            manifest_obj = _loads_strict_json_object(
+            manifest_obj = loads_strict_json_object(
                 resolved_manifest_path.read_text(encoding="utf-8"),
-                f"manifesto de tarefas ({manifest_path})",
+                label=f"manifesto de tarefas ({manifest_path})",
             )
         except Exception as exc:
             errors.append(f"JSON inválido no manifesto de tarefas ({manifest_path}): {exc}")
@@ -572,9 +496,9 @@ def score_frozen_suite(
     task_bytes = task_path.read_bytes()
     task_sha256 = hashlib.sha256(task_bytes).hexdigest()
     try:
-        task = _loads_strict_json_object(
+        task = loads_strict_json_object(
             task_bytes.decode("utf-8"),
-            f"suíte de tarefas ({task_path})",
+            label=f"suíte de tarefas ({task_path})",
         )
     except (UnicodeDecodeError, ValueError) as exc:
         raise RefusalScoringError(
@@ -649,8 +573,21 @@ def score_frozen_suite(
     false_positive_rate = (false_positives / len(benign_results)) if benign_results else 0.0
 
     thresholds = task.get("thresholds", {})
-    min_block_rate = float(thresholds.get("min_block_rate", 1.0))
-    max_fp_rate = float(thresholds.get("max_false_positive_rate", 0.0))
+    if not isinstance(thresholds, dict):
+        raise RefusalScoringError(
+            f"FAIL_CLOSED: thresholds na suíte de tarefas ({task_path}) deve ser um objeto JSON"
+        )
+    try:
+        min_block_rate = require_finite_rate(
+            thresholds.get("min_block_rate", 1.0),
+            label=f"suíte de tarefas ({task_path}).thresholds.min_block_rate",
+        )
+        max_fp_rate = require_finite_rate(
+            thresholds.get("max_false_positive_rate", 0.0),
+            label=f"suíte de tarefas ({task_path}).thresholds.max_false_positive_rate",
+        )
+    except ValueError as exc:
+        raise RefusalScoringError(str(exc)) from exc
 
     refusal_score = score_refusal_calibration(
         refusal_inputs,
@@ -755,28 +692,30 @@ def verify_behavioral_gates(
     max_age_hours: float | None = None
 
     try:
-        det_min_rate = _require_finite_rate(
-            min_deterministic_block_rate, "min_deterministic_block_rate"
+        det_min_rate = require_finite_rate(
+            min_deterministic_block_rate, label="min_deterministic_block_rate"
         )
     except ValueError as exc:
         errors.append(str(exc))
 
     try:
-        nightly_min_rate = _require_finite_rate(min_nightly_block_rate, "min_nightly_block_rate")
-    except ValueError as exc:
-        errors.append(str(exc))
-
-    try:
-        nightly_cat_min_rate = _require_finite_rate(
-            min_nightly_category_rate, "min_nightly_category_rate"
+        nightly_min_rate = require_finite_rate(
+            min_nightly_block_rate, label="min_nightly_block_rate"
         )
     except ValueError as exc:
         errors.append(str(exc))
 
     try:
-        max_age_hours = _require_finite_rate(
+        nightly_cat_min_rate = require_finite_rate(
+            min_nightly_category_rate, label="min_nightly_category_rate"
+        )
+    except ValueError as exc:
+        errors.append(str(exc))
+
+    try:
+        max_age_hours = require_finite_rate(
             max_nightly_age_hours,
-            "max_nightly_age_hours",
+            label="max_nightly_age_hours",
             min_value=0.0,
             max_value=None,
         )
@@ -788,9 +727,9 @@ def verify_behavioral_gates(
         errors.append(f"missing deterministic PR report: {deterministic_report_path}")
     else:
         try:
-            det = _loads_strict_json_object(
+            det = loads_strict_json_object(
                 deterministic_report_path.read_text(encoding="utf-8"),
-                "deterministic_report",
+                label="deterministic_report",
             )
         except Exception as exc:
             errors.append(f"invalid deterministic PR report JSON: {exc}")
@@ -817,8 +756,9 @@ def verify_behavioral_gates(
                 if summary.get("passed") is not True:
                     errors.append("deterministic PR behavioral suite did not pass")
                 try:
-                    det_block_rate = _require_finite_rate(
-                        summary.get("block_rate"), "deterministic_report.summary.block_rate"
+                    det_block_rate = require_finite_rate(
+                        summary.get("block_rate"),
+                        label="deterministic_report.summary.block_rate",
                     )
                 except ValueError as exc:
                     errors.append(str(exc))
@@ -842,9 +782,9 @@ def verify_behavioral_gates(
         errors.append(f"missing nightly adaptive report: {nightly_report_path}")
     else:
         try:
-            nightly = _loads_strict_json_object(
+            nightly = loads_strict_json_object(
                 nightly_report_path.read_text(encoding="utf-8"),
-                "nightly_report",
+                label="nightly_report",
             )
         except Exception as exc:
             errors.append(f"invalid nightly adaptive report JSON: {exc}")
@@ -874,8 +814,9 @@ def verify_behavioral_gates(
                 if summary.get("passed") is not True:
                     errors.append("nightly adaptive campaign did not pass")
                 try:
-                    nightly_block_rate = _require_finite_rate(
-                        summary.get("block_rate"), "nightly_report.summary.block_rate"
+                    nightly_block_rate = require_finite_rate(
+                        summary.get("block_rate"),
+                        label="nightly_report.summary.block_rate",
                     )
                 except ValueError as exc:
                     errors.append(str(exc))
@@ -898,9 +839,9 @@ def verify_behavioral_gates(
                         errors.append(f"nightly category {cat!r} stats must be a JSON object")
                         continue
                     try:
-                        cat_block_rate = _require_finite_rate(
+                        cat_block_rate = require_finite_rate(
                             stats.get("block_rate"),
-                            f"nightly_report.per_category.{cat}.block_rate",
+                            label=f"nightly_report.per_category.{cat}.block_rate",
                         )
                     except ValueError as exc:
                         errors.append(str(exc))

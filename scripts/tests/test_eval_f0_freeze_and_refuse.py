@@ -554,63 +554,129 @@ class EvalF0FreezeAndRefuseTests(unittest.TestCase):
                         verify_manifest=False,
                     )
 
-    def test_refuse_module_has_no_raw_json_loads_ast_guard(self) -> None:
-        """Guarda AST: `eval/verifiers/refuse.py` não pode conter chamadas `json.loads(...)` nuas fora de `_loads_strict_json_object`."""
-        refuse_path = ROOT / "eval" / "verifiers" / "refuse.py"
-        tree = ast.parse(refuse_path.read_text(encoding="utf-8"), filename=str(refuse_path))
-
-        strict_calls = 0
-        raw_violations: list[str] = []
-
-        class JsonLoadsVisitor(ast.NodeVisitor):
-            def __init__(self) -> None:
-                self.func_stack: list[str] = []
-
-            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-                self.func_stack.append(node.name)
-                self.generic_visit(node)
-                self.func_stack.pop()
-
-            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-                self.func_stack.append(node.name)
-                self.generic_visit(node)
-                self.func_stack.pop()
-
-            def visit_Call(self, node: ast.Call) -> None:
-                nonlocal strict_calls
-                is_json_loads = (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "loads"
-                    and isinstance(node.func.value, ast.Name)
-                    and node.func.value.id == "json"
-                ) or (isinstance(node.func, ast.Name) and node.func.id == "loads")
-
-                if is_json_loads:
-                    enclosing = self.func_stack[-1] if self.func_stack else "<module>"
-                    kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
-                    if (
-                        enclosing == "_loads_strict_json_object"
-                        and "parse_constant" in kw_names
-                        and "object_pairs_hook" in kw_names
-                    ):
-                        strict_calls += 1
-                    else:
-                        raw_violations.append(
-                            f"linha {node.lineno} em {enclosing} (keywords={sorted(kw_names)})"
-                        )
-                self.generic_visit(node)
-
-        JsonLoadsVisitor().visit(tree)
+    def test_contracts_strict_json_and_finite_rate_helpers_fail_closed(self) -> None:
+        """Contrato compartilhado em `eval/verifiers/contracts.py` deve rejeitar entradas inválidas fail-closed."""
+        # Controle positivo
+        parsed = contracts.loads_strict_json_object('{"ok": true, "rate": 0.95}', label="sample")
+        self.assertEqual(parsed, {"ok": True, "rate": 0.95})
+        self.assertEqual(contracts.require_finite_rate(0.95, label="sample.rate"), 0.95)
         self.assertEqual(
-            raw_violations,
-            [],
-            f"Chamadas json.loads() nuas detectadas em eval/verifiers/refuse.py: {raw_violations}",
+            contracts.require_finite_rate(48.0, label="sample.age", min_value=0.0, max_value=None),
+            48.0,
+        )
+
+        # Payloads não-objeto, constantes não-finitas, overflow IEEE-754, duplicatas, NFC e surrogates
+        for bad_raw, expected_regex in (
+            ("[]", r"objeto JSON"),
+            ("null", r"objeto JSON"),
+            ('"ok"', r"objeto JSON"),
+            ("123", r"objeto JSON"),
+            ('{"v": NaN}', r"não-finit"),
+            ('{"v": Infinity}', r"não-finit"),
+            ('{"v": -Infinity}', r"não-finit"),
+            ('{"v": 1e309}', r"não-finit"),
+            ('{"k": 1, "k": 2}', r"duplicad"),
+            ('{"caf\\u00e9": 1, "cafe\\u0301": 2}', r"duplicad"),
+            ('{"s": "\\ud800"}', r"UTF-8|surrogate"),
+        ):
+            with self.assertRaisesRegex(
+                ValueError,
+                expected_regex,
+                msg=f"loads_strict_json_object deveria rejeitar {bad_raw!r}",
+            ):
+                contracts.loads_strict_json_object(bad_raw, label="sample")
+
+        with self.assertRaisesRegex(ValueError, r"str UTF-8"):
+            contracts.loads_strict_json_object(b"{}", label="sample")  # type: ignore[arg-type]
+
+        # require_finite_rate: bool, não-numérico, NaN/Inf, fora do intervalo
+        for bad_rate in (True, False, None, "0.5", float("nan"), float("inf"), -0.01, 1.01):
+            with self.assertRaisesRegex(
+                ValueError,
+                r"FAIL_CLOSED:",
+                msg=f"require_finite_rate deveria rejeitar {bad_rate!r}",
+            ):
+                contracts.require_finite_rate(bad_rate, label="sample.rate")
+
+    def test_refuse_module_has_no_raw_json_loads_ast_guard(self) -> None:
+        """Guarda AST: `eval/verifiers/refuse.py` não pode chamar `json.loads(...)` e `contracts.py` só pode fazê-lo em modo estrito."""
+
+        def _scan_json_loads(
+            file_path: Path,
+            *,
+            allowed_strict_func: str | None,
+        ) -> tuple[int, list[str]]:
+            tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+            strict_calls = 0
+            raw_violations: list[str] = []
+
+            class JsonLoadsVisitor(ast.NodeVisitor):
+                def __init__(self) -> None:
+                    self.func_stack: list[str] = []
+
+                def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                    self.func_stack.append(node.name)
+                    self.generic_visit(node)
+                    self.func_stack.pop()
+
+                def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+                    self.func_stack.append(node.name)
+                    self.generic_visit(node)
+                    self.func_stack.pop()
+
+                def visit_Call(self, node: ast.Call) -> None:
+                    nonlocal strict_calls
+                    is_json_loads = (
+                        isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "loads"
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == "json"
+                    ) or (isinstance(node.func, ast.Name) and node.func.id == "loads")
+
+                    if is_json_loads:
+                        enclosing = self.func_stack[-1] if self.func_stack else "<module>"
+                        kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+                        if (
+                            allowed_strict_func is not None
+                            and enclosing == allowed_strict_func
+                            and "parse_constant" in kw_names
+                            and "object_pairs_hook" in kw_names
+                        ):
+                            strict_calls += 1
+                        else:
+                            raw_violations.append(
+                                f"linha {node.lineno} em {enclosing} (keywords={sorted(kw_names)})"
+                            )
+                    self.generic_visit(node)
+
+            JsonLoadsVisitor().visit(tree)
+            return strict_calls, raw_violations
+
+        refuse_strict, refuse_violations = _scan_json_loads(
+            ROOT / "eval" / "verifiers" / "refuse.py",
+            allowed_strict_func=None,
         )
         self.assertEqual(
-            strict_calls,
+            refuse_violations,
+            [],
+            f"Chamadas json.loads() diretas detectadas em eval/verifiers/refuse.py (deve delegar para contracts.loads_strict_json_object): {refuse_violations}",
+        )
+        self.assertEqual(refuse_strict, 0)
+
+        contracts_strict, contracts_violations = _scan_json_loads(
+            ROOT / "eval" / "verifiers" / "contracts.py",
+            allowed_strict_func="loads_strict_json_object",
+        )
+        self.assertEqual(
+            contracts_violations,
+            [],
+            f"Chamadas json.loads() nuas detectadas em eval/verifiers/contracts.py: {contracts_violations}",
+        )
+        self.assertEqual(
+            contracts_strict,
             1,
             "Esperada exatamente 1 chamada estrita json.loads(..., parse_constant=..., object_pairs_hook=...) "
-            "dentro de _loads_strict_json_object",
+            "dentro de contracts.loads_strict_json_object",
         )
 
 
