@@ -39,6 +39,7 @@ import {
   createEmptyGovVerifyState,
   filterGovEvidenceEvents,
   filterGovExecutionReceipts,
+  formatGovCasesCsv,
   formatGovDraftSavedTime,
   formatGovEvidenceCsv,
   formatGovExecutionCsv,
@@ -59,6 +60,7 @@ import {
   readGovVerifyBundle,
   resolveCaseByCursor,
   resolveGovTechSelectedCaseState,
+  summarizeGovMetrics,
   triggerGovBlobDownload,
   writeGovCaseDraft,
 } from '../lib/govtech-tabs.ts';
@@ -3474,5 +3476,334 @@ test('test_govtech_queue_local_filters_and_linear_grouping', () => {
     govQueueSrc,
     /data\.cases\.filter\(|data\.cases\.some\(|data\.agencies\.find\(/,
     'GovQueue não deve usar data.cases.filter/some nem data.agencies.find inline',
+  );
+});
+
+test('formatGovCasesCsv neutralizes formula injection and summarizeGovMetrics aggregates in single pass', () => {
+  const agenciesById = new Map([
+    ['semed', 'SEMED'],
+    ['sesau', { short: 'SESAU', name: 'Secretaria de Saúde' }],
+    ['inj', { short: '=HYPERLINK("https://evil.example","x")' }],
+  ]);
+  const kindsById = new Map([
+    ['purchase', { name: 'Compra direta', target: 'Simulador' }],
+    ['bidding', 'Licitação, "lote 1"'],
+    ['tabkind', { name: '\tModalidade tab' }],
+  ]);
+
+  const sampleCases = Object.freeze([
+    {
+      id: 'case-1',
+      reference: 'PROC-2026-001',
+      title: '=SUM(A1:A2)',
+      agency: 'semed',
+      kind: 'purchase',
+      status: 'review',
+      revision: 2,
+      createdAt: '2026-05-01T10:00:00Z',
+      items: [{ amount: 15000 }, { amount: 25000 }],
+    },
+    {
+      id: 'case-2',
+      reference: '+2026-002',
+      title: '-Ajuste, "orçamentário"',
+      agency: 'sesau',
+      kind: 'bidding',
+      status: 'authorized',
+      revision: 3,
+      createdAt: '2026-05-02T11:00:00Z',
+      items: [{ amount: 50000 }],
+    },
+    {
+      id: 'case-3',
+      reference: '@REF-003',
+      title: '\rInjeção CR',
+      agency: 'inj',
+      kind: 'tabkind',
+      status: 'revalidation_required',
+      revision: 1,
+      createdAt: '2026-05-03T12:00:00Z',
+      items: [],
+    },
+    {
+      id: 'case-4',
+      reference: 'PROC-004',
+      title: '  +Formula com espaco',
+      agency: 'orgao-desconhecido',
+      kind: 'modalidade-desconhecida',
+      status: 'executed',
+      revision: 4,
+      createdAt: '2026-05-04T13:00:00Z',
+      items: [{ amount: 1000 }, { amount: Number.NaN }],
+    },
+  ]);
+
+  assert.equal(
+    formatGovCasesCsv([], agenciesById, kindsById),
+    'id,reference,title,agency,kind,status,total,revision,createdAt',
+  );
+
+  const csv = formatGovCasesCsv(sampleCases, agenciesById, kindsById);
+  const lines = csv.split('\n');
+  assert.equal(lines.length, 5);
+  assert.equal(lines[0], 'id,reference,title,agency,kind,status,total,revision,createdAt');
+  assert.equal(
+    lines[1],
+    "case-1,PROC-2026-001,'=SUM(A1:A2),SEMED,Compra direta,review,40000,2,2026-05-01T10:00:00Z",
+  );
+  assert.equal(
+    lines[2],
+    `case-2,'+2026-002,"'-Ajuste, ""orçamentário""",SESAU,"Licitação, ""lote 1""",authorized,50000,3,2026-05-02T11:00:00Z`,
+  );
+  assert.equal(
+    lines[3],
+    `case-3,'@REF-003,"'\rInjeção CR","'=HYPERLINK(""https://evil.example"",""x"")",'\tModalidade tab,revalidation_required,0,1,2026-05-03T12:00:00Z`,
+  );
+  assert.equal(
+    lines[4],
+    "case-4,PROC-004,'  +Formula com espaco,orgao-desconhecido,modalidade-desconhecida,executed,1000,4,2026-05-04T13:00:00Z",
+  );
+
+  // summarizeGovMetrics em passagem única O(C + R)
+  assert.deepEqual(summarizeGovMetrics([], []), {
+    totalCases: 0,
+    draft: 0,
+    review: 0,
+    revalidationRequired: 0,
+    authorized: 0,
+    executed: 0,
+    rejected: 0,
+    receiptCount: 0,
+    receiptTotal: 0,
+    externalEffect: 0,
+  });
+
+  const summary = summarizeGovMetrics(
+    [
+      { status: 'draft' },
+      { status: 'review' },
+      { status: 'review' },
+      { status: 'revalidation_required' },
+      { status: 'authorized' },
+      { status: 'authorized' },
+      { status: 'authorized' },
+      { status: 'executed' },
+      { status: 'rejected' },
+      { status: '__proto__' },
+      { status: 'constructor' },
+      { status: 'desconhecido' },
+    ],
+    [
+      { total: 12000, externalEffect: false },
+      { total: 35000, externalEffect: true },
+      { total: Number.NaN, externalEffect: false },
+      { total: 3000, externalEffect: true },
+    ],
+  );
+
+  assert.deepEqual(summary, {
+    totalCases: 12,
+    draft: 1,
+    review: 2,
+    revalidationRequired: 1,
+    authorized: 3,
+    executed: 1,
+    rejected: 1,
+    receiptCount: 4,
+    receiptTotal: 50000,
+    externalEffect: 2,
+  });
+});
+
+test('govtech_cases_evidence_execution_expose_csv_and_empty_clear_filters', () => {
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+
+  // 1. GovtechApp importa e consome formatGovCasesCsv + summarizeGovMetrics sem count() redundante
+  assert.match(
+    appSrc,
+    /import\s*\{[^}]*\bformatGovCasesCsv\b[^}]*\bsummarizeGovMetrics\b[^}]*\}\s*from\s*'@\/lib\/govtech-tabs'/,
+    'govtech-app.tsx deve importar formatGovCasesCsv e summarizeGovMetrics de @/lib/govtech-tabs',
+  );
+  assert.match(
+    appSrc,
+    /const metrics = summarizeGovMetrics\(\s*loadedCases\s*,\s*data\.journal\s*\)/,
+    'govtech-app.tsx deve calcular métricas em passagem única via summarizeGovMetrics(loadedCases, data.journal)',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /const count = \(s: string\) => loadedCases\.filter\(/,
+    'govtech-app.tsx não deve manter helper redundante count = (s) => loadedCases.filter(...)',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /data\.journal\.some\(/,
+    'govtech-app.tsx deve ler metrics.externalEffect em vez de varrer data.journal.some(...)',
+  );
+  assert.match(
+    appSrc,
+    /value:\s*metrics\.review/,
+    'govtech-app.tsx deve usar metrics.review na métrica Aguardando revisão',
+  );
+  assert.match(
+    appSrc,
+    /value:\s*metrics\.executed/,
+    'govtech-app.tsx deve usar metrics.executed na métrica Execuções locais',
+  );
+
+  // 2. Aba Processos: botão Exportar CSV desabilitado quando cases.length === 0 e conectado a formatGovCasesCsv
+  assert.match(
+    appSrc,
+    /formatGovCasesCsv\(\s*cases\s*,\s*agencyShortById\s*,\s*kindById\s*\)/,
+    'exportCasesCsv deve delegar para formatGovCasesCsv(cases, agencyShortById, kindById)',
+  );
+  const casesTabMatch = appSrc.match(/\{tab === 'cases' && !activeCase && !creating[\s\S]*?<\/section><\/\>}/);
+  assert.ok(casesTabMatch, 'Bloco da aba Processos deve existir em govtech-app.tsx');
+  assert.match(
+    casesTabMatch[0],
+    /<button[^>]*type="button"[^>]*disabled=\{cases\.length === 0\}[^>]*onClick=\{exportCasesCsv\}[^>]*>[\s\S]*?Exportar CSV<\/button>/,
+    'Aba Processos deve expor botão Exportar CSV desabilitado quando cases.length === 0',
+  );
+
+  // 3. list(): botão Limpar filtros dentro de .gov-empty quando loadedCases.length > 0 && hasCaseFilters
+  const listMatch = appSrc.match(/const list = \(limit\?: number\) => \{[\s\S]*?\n  return <div className="gov-app">/);
+  assert.ok(listMatch, 'list() deve existir em govtech-app.tsx');
+  assert.match(
+    listMatch[0],
+    /<div className="gov-empty">[\s\S]*?loadedCases\.length > 0 && hasCaseFilters && <button[^>]*type="button"[^>]*onClick=\{clearCaseFilters\}[^>]*>[\s\S]*?Limpar filtros<\/button>[\s\S]*?<\/div>/,
+    'list() deve expor botão Limpar filtros dentro de .gov-empty quando loadedCases.length > 0 && hasCaseFilters',
+  );
+
+  // 4. Aba Evidências: botão Limpar filtros dentro de .gov-empty quando filtrado sem resultados
+  const evidenceTabMatch = appSrc.match(/\{tab === 'evidence' && <>[\s\S]*?\{tab === 'connectors'/);
+  assert.ok(evidenceTabMatch, 'Bloco da aba Evidências deve existir em govtech-app.tsx');
+  assert.match(
+    evidenceTabMatch[0],
+    /!filteredEvents\.length && <div className="gov-empty">[\s\S]*?data\.events\.length > 0 && hasEvidenceFilters && <button[^>]*type="button"[^>]*onClick=\{\(\) => updateQuery\(\{ tab: 'evidence', evQ: '', evAction: DEFAULT_GOVTECH_FILTER_ALL \}, 'replace'\)\}[^>]*>[\s\S]*?Limpar filtros<\/button>[\s\S]*?<\/div>/,
+    'Aba Evidências deve expor botão Limpar filtros dentro de .gov-empty quando filtrado sem resultados',
+  );
+
+  // 5. GovExecution em govtech-operations.tsx: summarizeGovMetrics em passagem única e Limpar filtros em .gov-empty
+  const execStart = operationsSrc.indexOf('export function GovExecution');
+  const pilotStart = operationsSrc.indexOf('export function GovPilotScreen');
+  assert.ok(execStart !== -1 && pilotStart > execStart, 'GovExecution deve existir antes de GovPilotScreen');
+  const govExecutionSrc = operationsSrc.slice(execStart, pilotStart);
+
+  assert.match(
+    operationsSrc,
+    /import\s*\{[^}]*\bsummarizeGovMetrics\b[^}]*\}\s*from\s*'@\/lib\/govtech-tabs'/,
+    'govtech-operations.tsx deve importar summarizeGovMetrics de @/lib/govtech-tabs',
+  );
+  assert.match(
+    govExecutionSrc,
+    /const metrics = summarizeGovMetrics\(\s*data\.cases\s*,\s*receipts\s*\)/,
+    'GovExecution deve usar summarizeGovMetrics(data.cases, receipts) em passagem única',
+  );
+  assert.doesNotMatch(
+    govExecutionSrc,
+    /receipts\.reduce\(|data\.cases\.filter\(|receipts\.filter\(/,
+    'GovExecution não deve manter varreduras .filter()/.reduce() redundantes sobre cases ou receipts',
+  );
+  assert.match(
+    govExecutionSrc,
+    /money\(metrics\.receiptTotal\)/,
+    'GovExecution deve ler metrics.receiptTotal',
+  );
+  assert.match(
+    govExecutionSrc,
+    /<strong>\{metrics\.authorized\}<\/strong>/,
+    'GovExecution deve ler metrics.authorized',
+  );
+  assert.match(
+    govExecutionSrc,
+    /metrics\.revalidationRequired/,
+    'GovExecution deve ler metrics.revalidationRequired',
+  );
+  assert.match(
+    govExecutionSrc,
+    /<strong>\{metrics\.externalEffect\}<\/strong>/,
+    'GovExecution deve ler metrics.externalEffect',
+  );
+  assert.match(
+    govExecutionSrc,
+    /receipts\.length > 0 && !filteredReceipts\.length && <div className="gov-empty">[\s\S]*?hasExecutionFilter && <button[^>]*type="button"[^>]*onClick=\{clearExecutionFilters\}[^>]*>[\s\S]*?Limpar filtros<\/button>[\s\S]*?<\/div>/,
+    'GovExecution deve expor botão Limpar filtros dentro de .gov-empty quando filtrado sem resultados',
+  );
+});
+
+test('govtech_filtered_empty_states_expose_clear_filters_cta', () => {
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+
+  // 1. Contrato de callback onClearFilters em GovExecution com fallback O(1) para onQueryChange?.('')
+  const execStart = operationsSrc.indexOf('export function GovExecution');
+  const controlsStart = operationsSrc.indexOf('const controls =');
+  assert.ok(execStart !== -1 && controlsStart > execStart, 'GovExecution deve existir antes de controls em govtech-operations.tsx');
+  const govExecSrc = operationsSrc.slice(execStart, controlsStart);
+
+  assert.match(
+    govExecSrc,
+    /onClearFilters\?:\s*\(\)\s*=>\s*void/,
+    'GovExecution deve declarar callback opcional onClearFilters?: () => void',
+  );
+  assert.match(
+    govExecSrc,
+    /const clearExecutionFilters = \(\) => \{[\s\S]*?if \(onClearFilters\)\s*\{[\s\S]*?onClearFilters\(\);[\s\S]*?return;[\s\S]*?\}[\s\S]*?onQueryChange\?\.\(''\);[\s\S]*?\};/,
+    "GovExecution deve definir clearExecutionFilters delegando para onClearFilters com fallback onQueryChange?.('')",
+  );
+  assert.match(
+    appSrc,
+    /<GovExecution[\s\S]*?onClearFilters=\{\(\) => updateQuery\(\{\s*tab:\s*'execution',\s*execQ:\s*''\s*\},\s*'replace'\)\}[\s\S]*?\/>/,
+    'GovtechApp deve passar onClearFilters para GovExecution limpando execQ com replace',
+  );
+
+  // 2. Processos (govtech-app.tsx): empty state filtrado expõe botão Limpar filtros via clearCaseFilters
+  const listMatch = appSrc.match(/const list = \(limit\?: number\) => \{[\s\S]*?\n  return <div className="gov-app">/);
+  assert.ok(listMatch, 'list() deve existir em components/govtech-app.tsx');
+  const listSrc = listMatch[0];
+
+  assert.match(
+    appSrc,
+    /const clearCaseFilters = \(\) => updateQuery\(\{\s*tab:\s*'cases',\s*q:\s*'',\s*agency:\s*DEFAULT_GOVTECH_FILTER_ALL,\s*status:\s*DEFAULT_GOVTECH_FILTER_ALL\s*\},\s*'replace'\);/,
+    'GovtechApp deve definir clearCaseFilters reutilizando updateQuery com replace',
+  );
+  assert.match(
+    listSrc,
+    /<div className="gov-empty">[\s\S]*?loadedCases\.length > 0 && hasCaseFilters && <button type="button" className="gov-secondary" onClick=\{clearCaseFilters\}><X size=\{14\} aria-hidden="true" \/>Limpar filtros<\/button>[\s\S]*?<\/div>/,
+    'Empty state filtrado de Processos deve renderizar botão Limpar filtros condicionado a loadedCases.length > 0 && hasCaseFilters',
+  );
+
+  // 3. Evidências (govtech-app.tsx): empty state filtrado substitui texto estático sem CTA por botão Limpar filtros
+  const evidenceStart = appSrc.indexOf("{tab === 'evidence'");
+  const connectorsStart = appSrc.indexOf("{tab === 'connectors'");
+  assert.ok(evidenceStart !== -1 && connectorsStart > evidenceStart, 'Aba evidence deve existir antes de connectors em govtech-app.tsx');
+  const evidenceSrc = appSrc.slice(evidenceStart, connectorsStart);
+
+  assert.match(
+    evidenceSrc,
+    /\{!filteredEvents\.length && <div className="gov-empty"><p>\{data\.events\.length \? 'Nenhum evento corresponde aos filtros aplicados\.' : 'A primeira proposta inicia sua trilha de evidência\.'\}<\/p>\{data\.events\.length > 0 && hasEvidenceFilters && <button type="button" className="gov-secondary" onClick=\{\(\) => updateQuery\(\{\s*tab:\s*'evidence',\s*evQ:\s*'',\s*evAction:\s*DEFAULT_GOVTECH_FILTER_ALL\s*\},\s*'replace'\)\}><X size=\{14\} aria-hidden="true" \/>Limpar filtros<\/button>\}<\/div>\}/,
+    'Empty state filtrado de Evidências deve renderizar botão Limpar filtros condicionado a data.events.length > 0 && hasEvidenceFilters',
+  );
+  assert.doesNotMatch(
+    evidenceSrc,
+    /<div className="gov-empty">\{data\.events\.length \? 'Nenhum evento corresponde aos filtros aplicados\.' : 'A primeira proposta inicia sua trilha de evidência\.'\}<\/div>/,
+    'Empty state de Evidências não deve manter texto estático sem CTA Limpar filtros',
+  );
+
+  // 4. Execuções (govtech-operations.tsx): empty state filtrado expõe botão Limpar filtros sem afetar o empty state inicial
+  assert.match(
+    govExecSrc,
+    /\{receipts\.length > 0 && !filteredReceipts\.length && <div className="gov-empty"><Fingerprint size=\{30\} \/><h3>Nenhum recibo corresponde aos filtros aplicados<\/h3><p>Ajuste ou limpe a busca para visualizar os recibos do journal local\.<\/p>\{hasExecutionFilter && <button type="button" className="gov-secondary" onClick=\{clearExecutionFilters\}><X size=\{14\} aria-hidden="true" \/>Limpar filtros<\/button>\}<\/div>\}/,
+    'Empty state filtrado de Execuções deve renderizar botão Limpar filtros via clearExecutionFilters',
+  );
+  assert.doesNotMatch(
+    govExecSrc,
+    /<h3>Nenhum recibo corresponde aos filtros aplicados<\/h3><p>Ajuste ou limpe a busca para visualizar os recibos do journal local\.<\/p><\/div>/,
+    'Empty state filtrado de Execuções não deve encerrar sem o CTA Limpar filtros',
+  );
+  assert.match(
+    govExecSrc,
+    /\{!receipts\.length && <div className="gov-empty"><Fingerprint size=\{30\} \/><h3>O journal aguarda a primeira operação<\/h3><p>Revise e autorize uma proposta antes da execução local\.<\/p><\/div>\}/,
+    'Empty state inicial de Execuções (sem recibos) não deve renderizar CTA Limpar filtros',
   );
 });
