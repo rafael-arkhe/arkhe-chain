@@ -53,9 +53,23 @@ test('UI pt-BR: rótulos do verificador de swap e LiveStatus do shell não expõ
   assert.equal(comp.includes('Browser · arkhe-verify-wasm'), false);
   assert.equal(comp.includes('Health &amp; Contadores'), false);
   assert.equal(comp.includes('Receipt ID'), false);
+  assert.match(
+    comp,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'SolanaSwapVerifier deve importar formatUiError de lib/client',
+  );
+  assert.equal(
+    comp.includes('cause instanceof Error ? cause.message : String(cause)'),
+    false,
+    'SolanaSwapVerifier não deve expor cause.message cru nem String(cause)',
+  );
+  assert.ok(
+    (comp.match(/\bformatUiError\(\s*cause\s*,/g) || []).length >= 4,
+    'SolanaSwapVerifier deve normalizar os 4 blocos catch (cause) com formatUiError',
+  );
 
   const shell = readFileSync(resolve(ROOT, 'components/shell.tsx'), 'utf8');
-  assert.ok(shell.includes('resolveShellStatusBannerState'));
+  assert.ok(shell.includes('resolveShellStatusBannerState('));
   assert.ok(shell.includes('<LiveStatus message={bannerState.liveMessage}>'));
   assert.ok(shell.includes('<Badge verdict={bannerState.verdict} />'));
   assert.ok(shell.includes('ESPAÇO DE TRABALHO FIDUCIÁRIO'));
@@ -90,6 +104,7 @@ test('UI pt-BR: rótulos do verificador de swap e LiveStatus do shell não expõ
 
   const loadingBanner = resolveShellStatusBannerState({ data: null, isError: false });
   assert.equal(loadingBanner.verdict, 'INCONCLUSIVE');
+  assert.ok(loadingBanner.liveMessage.includes('Consultando…'));
   assert.equal(loadingBanner.liveMessage.includes('INCONCLUSIVE'), false);
 });
 

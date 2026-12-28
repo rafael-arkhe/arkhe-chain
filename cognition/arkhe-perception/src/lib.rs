@@ -26,7 +26,7 @@ pub use clock::{
 };
 pub use depth::{
     DepthCloudSummary, DepthFilterConfig, DepthFrame, DepthIntrinsics, Point3D, PointCloud3D,
-    DEPTH_CLOUD_SUMMARY_WORDS, MAX_INVALID_DEPTH_RATIO,
+    DEPTH_CLOUD_SUMMARY_WORDS, MAX_INVALID_DEPTH_RATIO, MIN_VOXEL_SIZE_M,
 };
 pub use encoder::{
     EncodingError, FeatureEncoder, FeatureVector, StatisticalFeatureEncoder,
@@ -37,7 +37,7 @@ pub use engine::DualTierPerceptionEngine;
 pub use engine::{
     default_realtime_pacer, DualTierConfig, EngineRunMetrics, FusedPerceptionSnapshot,
     HybridSpinPacer, PacerProfile, PosixRealTimePacer, RealTimePacer, SensoryAnomalySignal,
-    MCU_RING_CAPACITY,
+    MCU_RING_CAPACITY, PROPRIO_LATENCY_SAMPLE_CAPACITY, VISION_LATENCY_SAMPLE_CAPACITY,
 };
 pub use lockfree::{AtomicSnapshotBus, FixedWords, McuStateRing};
 pub use pc5::{

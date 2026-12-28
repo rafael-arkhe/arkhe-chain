@@ -33,9 +33,10 @@ public:
     // - os 12 vetores por camada extraídos de metadata e shared_layer_metadata
     //   devem ter tamanho >= static_cast<size_t>(n_layer);
     // - ratio > 0 sempre que packed[i], local_index, add_pairs(...) ou
-    //   kproj_coefs[ratio] forem usados;
+    //   kproj_coefs[ratio] forem usados (incluindo ratio * candidate_block_size);
     // - index_candidate_block_size[i] > 0 quando index_candidate_blocks[i] > 0;
-    // - floor_prefix(n, ratio) e calc_kproj_flops(...) exigem ratio > 0.
+    // - floor_prefix(n, ratio) e calc_kproj_flops(...) aplicam TORCH_CHECK_GT(ratio, 0)
+    //   fail-closed para impedir SIGFPE por divisão por zero.
     FlopsEstimator(const py::object &metadata, const std::string &yoco_mode = "off", int keep_tokens = 0)
         : compact(yoco_mode == "compact"), keep_tokens(keep_tokens) {
         init_attention(metadata, yoco_mode != "off");
@@ -285,6 +286,7 @@ private:
 
     // Sum floor(t / ratio), t=1..n: compressed query-key pairs without a cap.
     // Used for dense core attention and full-context index attention.
+    // Precondition: ratio > 0 (enforced via TORCH_CHECK_GT(ratio, 0)).
     static int64_t floor_prefix(int64_t n, int64_t ratio) {
         TORCH_CHECK_GT(ratio, 0);
         const int64_t blocks = n / ratio;
@@ -339,6 +341,8 @@ private:
         return rows * logits_per_row;
     }
 
+    // Precondition: every compression ratio in kproj_terms satisfies ratio > 0
+    // (enforced via TORCH_CHECK_GT(ratio, 0)).
     int64_t calc_kproj_flops(const QueryRange &full, bool is_prompt) const {
         // Decode projects all q rows, including zeros at incomplete compression blocks.
         if (!is_prompt)

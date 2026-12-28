@@ -38,20 +38,27 @@
       "feynman_passed": true,
       "consolidated": true
     },
-    "node_id": "ec71a9f2f67d036deb6e0e84adb21fca84074127539deb24ff51f4af5fc62bbd"
+    "memorization_cue": {
+      "error_class": "limite trocado",
+      "chunk_cue": "Fronteira inclusiva vs estrita (<= vs <, >= vs >)",
+      "invariant": "Elementos exatamente na fronteira do intervalo ou laço devem permanecer alcançáveis.",
+      "minimal_counterexample": "binary_search([2], 2): esperado 0, observado -1 com 'while lo < hi'"
+    },
+    "curiosity_hypothesis": null,
+    "node_id": "4b28326737c6c1315c691b2ac022e6e23cb54035ca042ab7009feca248d7d756"
   },
   "proof": {
     "profile": "AKG-MMR-v2",
     "leaf_index": 7,
     "total_leaves": 80,
     "hashes": [
-      "1f502287401661ab7f36c7439519842c984e3cd8471f38cf7463d17dc3ebca7d",
-      "65daae4c60e5fa507734f57bc0b6266826a81c75c5e86d420ccc5ca9ae12bd58",
-      "1ad93d613c09a04a17b484c8cea57617db6776089da88cbca4231c820ecc98ee",
-      "b14f1237cf13dff4c12d3cfc3c9e419bb5b21d3cc25857ae5521140ca9b6afad",
-      "4058347b34bdf56cd46aa0e16cdf498c62e561435aa052fc50385a5e9c64551f",
-      "d95fa7bc63ba3b3c0458abf861ce55139b696b88ae6171b01b352e4f0ce49a1a",
-      "2b75a469687b5b34bf35cd144ffe717c34b276ca8911abf0f69609eed8862eda"
+      "e10a30ea50db80d04e08c0972f84d7bde881c66f7cf83cd9efddfc1b26b6fc6a",
+      "cdaf678acc5f7b0dfe972b27b4d29dfb16fc1993d2158a0f906277783a9b942b",
+      "f58e0a3f0b24a039b7409f9c373cf0e02a55fadb43440155b9a10b31803b8d9b",
+      "f6d8861e8fc84148e9565c93e931820d944e203ac8b51f00a134aee58b4e39fc",
+      "b854dc9d7d896bce88d6575b1c914900cd2f13f0cc2c100e70eabbd3ddfe046a",
+      "da9687276ce04395f87bd821b020489712fec93d39cf6d612b7310e5ffac3259",
+      "539dcf2a205a8e19763783fd64b467b43186287bc4abadcc95f2f37f7be5f068"
     ],
     "directions": [
       "left",
@@ -63,6 +70,6 @@
       "bag_peak_1"
     ]
   },
-  "mmr_root": "b9491b79363ec3b23eb4796dae6b2696c1c660037d80d764f529ff2e0107d5f5",
+  "mmr_root": "a3f05151869dc08debefc8275361109a63c77bb4a837506c4b5c45db00cdd2dd",
   "verifica": true
 }

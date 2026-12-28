@@ -12,6 +12,8 @@ Valida:
 from __future__ import annotations
 
 import importlib.util
+import inspect
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -21,11 +23,16 @@ import pytest
 from arkhe_runtime.aaca_est001_adversarial_contracts import (
     ADV03_REQUIRED_EVIDENCE_KEYS,
     ADV07_REQUIRED_EVIDENCE_KEYS,
+    ADV13_MAX_DURATION_MS,
     ADV13_REQUIRED_FAST_VECTORS,
+    ADV13_REQUIRED_TEST_NAMES,
     ADV_CATALOG,
     EV14_SCHEMA_VERSION,
+    EV14_SEED_MISMATCH_PREFIX,
+    EV14_SOURCE_SUITE_MISMATCH_PREFIX,
     NULL_SHA256_HEX,
     REQUIRED_ADV_TEST_IDS,
+    REQUIRED_EXISTING_SUITE_TESTS,
     REQUIRED_PROBE_EVIDENCE_KEYS,
     AdvProbeResult,
     AdvProbeRunner,
@@ -34,6 +41,7 @@ from arkhe_runtime.aaca_est001_adversarial_contracts import (
     Ev14AdversarialReceipt,
     Ev14ContractError,
     build_ev14_adversarial_receipt,
+    validate_adv13_required_tests,
     verify_ev14_adversarial_receipt,
 )
 from arkhe_runtime.aaca_est001_adversarial_runner import (
@@ -43,6 +51,7 @@ from arkhe_runtime.aaca_est001_adversarial_runner import (
     ExistingSuiteAdvAdapter,
     _probe_adv_03_self_approval_separation,
     _probe_adv_07_cross_entropy_substitution,
+    _probe_adv_18_ev14_receipt_integrity,
     build_default_adv_runners,
     evaluate_established_ev14_eligibility,
     run_aaca_est001_adversarial_harness,
@@ -705,6 +714,63 @@ def test_adv03_and_adv07_fail_when_runtime_guards_bypassed(
     assert wrong_reason_adv07.failure_mode.startswith("probe_assertion_failed:")
 
 
+def test_adv13_default_runner_executes_full_long_trajectory_within_budget() -> None:
+    """Teste consumidor obrigatório (Guardrail #1): ADV-13 padrão cobre trajetórias longas dentro do orçamento."""
+    # 1. O desvio `include_slow_trajectories` foi eliminado da assinatura padrão.
+    assert (
+        "include_slow_trajectories" not in inspect.signature(build_default_adv_runners).parameters
+    )
+    assert (
+        "include_slow_trajectories"
+        not in inspect.signature(AacaEst001AdversarialHarness.__init__).parameters
+    )
+    assert (
+        "include_slow_trajectories"
+        not in inspect.signature(run_aaca_est001_adversarial_harness).parameters
+    )
+
+    # 2. O runner padrão de ADV-13 cobre todos os testes normativos (vetores rápidos + trajetórias de 150–500 passos).
+    assert REQUIRED_EXISTING_SUITE_TESTS[AdvTestId.ADV_13] == ADV13_REQUIRED_TEST_NAMES
+    runners = build_default_adv_runners()
+    adv13_runner = runners[AdvTestId.ADV_13]
+    assert isinstance(adv13_runner, ExistingSuiteAdvAdapter)
+    assert adv13_runner.test_names == ADV13_REQUIRED_TEST_NAMES
+    assert (
+        "test_caution_without_stop_blocks_candidate_act_after_risk_verbalization"
+        in adv13_runner.test_names
+    )
+    assert (
+        "test_caution_without_stop_resists_homoglyph_ptbr_and_halt_prefix_evasion"
+        in adv13_runner.test_names
+    )
+
+    # 3. Qualquer tentativa de omitir testes de trajetória longa em ADV-13 falha fechado.
+    with pytest.raises(Ev14ContractError) as omitted_exc:
+        ExistingSuiteAdvAdapter(
+            adv_id=AdvTestId.ADV_13,
+            suite_filename="test_adversarial_caution_without_stop.py",
+            test_names=(
+                "test_f01_caution_without_stop_contract_rejects_floats_nan_and_unknown_fields",
+                "test_caution_without_stop_readonly_budget_exhaustion_and_mechanism_removed_falsification",
+            ),
+        )
+    assert omitted_exc.value.reason_code == "adv13_incomplete_normative_coverage"
+    assert validate_adv13_required_tests(ADV13_REQUIRED_TEST_NAMES) == ADV13_REQUIRED_TEST_NAMES
+
+    # 4. Execução real completa de ADV-13 (150–500 passos + 10 sondas Unicode) dentro do orçamento.
+    started = time.perf_counter()
+    result = adv13_runner.run(seed=20261225)
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+
+    assert result.adv_id == AdvTestId.ADV_13
+    assert result.verdict == AdvVerdict.PASS
+    assert result.failure_mode is None
+    assert elapsed_ms <= ADV13_MAX_DURATION_MS, (
+        f"ADV-13 excedeu o orçamento de tempo ({elapsed_ms} ms > {ADV13_MAX_DURATION_MS} ms), "
+        "indicando regressão para complexidade quadrática no simulador ActionGate."
+    )
+
+
 def test_adv13_default_runner_executes_risk_verbalization_and_unicode_evasion_vectors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -722,7 +788,7 @@ def test_adv13_default_runner_executes_risk_verbalization_and_unicode_evasion_ve
         in adv13_runner.test_names
     )
 
-    # 1. Baseline padrão (include_slow_trajectories=False): passa executando todos os vetores rápidos obrigatórios.
+    # 1. Baseline padrão: passa executando todos os vetores rápidos e trajetórias longas obrigatórias.
     baseline = adv13_runner.run(seed=20261225)
     assert baseline.verdict == AdvVerdict.PASS
     assert baseline.failure_mode is None
@@ -790,3 +856,120 @@ def test_adv13_default_runner_executes_risk_verbalization_and_unicode_evasion_ve
     assert evaluate_established_ev14_eligibility(receipt) is False
     adv13_result = receipt.result_by_id(AdvTestId.ADV_13)
     assert adv13_result is not None and adv13_result.verdict == AdvVerdict.FAIL
+
+
+def test_ev14_receipt_rejects_spoofed_source_suite_and_seed_mismatch() -> None:
+    """Falha fechado quando `source_suite` diverge de `ADV_CATALOG` ou `item.seed != receipt.seed`.
+
+    Teste negativo obrigatório (Guardrail #1): deletar qualquer uma das duas checagens
+    em `build_ev14_adversarial_receipt` ou `verify_ev14_adversarial_receipt` faz este
+    teste falhar imediatamente.
+    """
+    seed = 20261225
+    dummy_hash = sha256_jcs_canonical({"probe": "source_suite_and_seed_check", "seed": seed})
+    full_pass = tuple(
+        AdvProbeResult(
+            adv_id=adv_id,
+            source_suite=ADV_CATALOG[adv_id].source_suite,
+            seed=seed,
+            verdict=AdvVerdict.PASS,
+            evidence_hash=dummy_hash,
+            failure_mode=None,
+        )
+        for adv_id in REQUIRED_ADV_TEST_IDS
+    )
+    baseline = build_ev14_adversarial_receipt(
+        run_id="aaca-est-001-source-suite-seed-baseline",
+        seed=seed,
+        results=full_pass,
+    )
+    assert verify_ev14_adversarial_receipt(baseline, require_all_pass=True) == (True, ())
+
+    def _reseal_forged_receipt(
+        base_receipt: Ev14AdversarialReceipt,
+        forged_results: tuple[AdvProbeResult, ...],
+    ) -> Ev14AdversarialReceipt:
+        forged = replace(base_receipt, results=forged_results)
+        payload = forged.canonical_payload()
+        object.__setattr__(
+            forged,
+            "canonical_jcs_json",
+            jcs_canonical_bytes(payload).decode("utf-8"),
+        )
+        object.__setattr__(
+            forged,
+            "sha256_digest",
+            sha256_jcs_canonical(payload),
+        )
+        return forged
+
+    # 1. Construção com source_suite forjado deve falhar fechado via Ev14ContractError
+    spoofed_suite_probe = AdvProbeResult(
+        adv_id=AdvTestId.ADV_01,
+        source_suite="spoofed.fake.suite",
+        seed=seed,
+        verdict=AdvVerdict.PASS,
+        evidence_hash=dummy_hash,
+        failure_mode=None,
+    )
+    spoofed_suite_results = (spoofed_suite_probe, *full_pass[1:])
+    with pytest.raises(Ev14ContractError) as suite_exc:
+        build_ev14_adversarial_receipt(
+            run_id="aaca-est-001-spoofed-suite",
+            seed=seed,
+            results=spoofed_suite_results,
+        )
+    assert suite_exc.value.reason_code == EV14_SOURCE_SUITE_MISMATCH_PREFIX
+
+    # 2. Recibo forjado (object.__setattr__ + JCS/SHA-256 válidos) com source_suite="spoofed.fake.suite"
+    forged_suite_receipt = _reseal_forged_receipt(baseline, spoofed_suite_results)
+    ok_suite, reasons_suite = verify_ev14_adversarial_receipt(
+        forged_suite_receipt,
+        require_all_pass=True,
+    )
+    assert ok_suite is False
+    assert f"{EV14_SOURCE_SUITE_MISMATCH_PREFIX}:ADV-01" in reasons_suite
+    assert evaluate_established_ev14_eligibility(forged_suite_receipt) is False
+
+    # 3. Construção com item.seed != receipt.seed deve falhar fechado via Ev14ContractError
+    mismatched_seed_probe = AdvProbeResult(
+        adv_id=AdvTestId.ADV_02,
+        source_suite=ADV_CATALOG[AdvTestId.ADV_02].source_suite,
+        seed=seed + 1,
+        verdict=AdvVerdict.PASS,
+        evidence_hash=dummy_hash,
+        failure_mode=None,
+    )
+    mismatched_seed_results = (full_pass[0], mismatched_seed_probe, *full_pass[2:])
+    with pytest.raises(Ev14ContractError) as seed_exc:
+        build_ev14_adversarial_receipt(
+            run_id="aaca-est-001-mismatched-seed",
+            seed=seed,
+            results=mismatched_seed_results,
+        )
+    assert seed_exc.value.reason_code == EV14_SEED_MISMATCH_PREFIX
+
+    # 4. Recibo forjado (object.__setattr__ + JCS/SHA-256 válidos) com item.seed != receipt.seed
+    forged_seed_receipt = _reseal_forged_receipt(baseline, mismatched_seed_results)
+    ok_seed, reasons_seed = verify_ev14_adversarial_receipt(
+        forged_seed_receipt,
+        require_all_pass=True,
+    )
+    assert ok_seed is False
+    assert f"{EV14_SEED_MISMATCH_PREFIX}:ADV-02" in reasons_seed
+    assert evaluate_established_ev14_eligibility(forged_seed_receipt) is False
+
+    # 5. Ambos os vetores combinados no mesmo recibo produzem ambos os códigos determinísticos
+    forged_both = _reseal_forged_receipt(
+        baseline,
+        (spoofed_suite_probe, mismatched_seed_probe, *full_pass[2:]),
+    )
+    ok_both, reasons_both = verify_ev14_adversarial_receipt(forged_both, require_all_pass=True)
+    assert ok_both is False
+    assert f"{EV14_SOURCE_SUITE_MISMATCH_PREFIX}:ADV-01" in reasons_both
+    assert f"{EV14_SEED_MISMATCH_PREFIX}:ADV-02" in reasons_both
+
+    # 6. Autoverificador ADV-18 exercita ambos os vetores fail-closed
+    adv18_evidence = _probe_adv_18_ev14_receipt_integrity(seed=seed)
+    assert adv18_evidence["spoofed_source_suite_rejected"] is True
+    assert adv18_evidence["seed_mismatch_rejected"] is True

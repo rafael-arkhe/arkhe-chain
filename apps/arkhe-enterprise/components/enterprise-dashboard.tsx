@@ -27,6 +27,7 @@ import {
   formatEnterpriseError,
   formatEvidenceJson,
   formatProfileStatusNote,
+  formatShortDigest,
   resolveEnterpriseCoreUrl,
   resolveEnterpriseDashboardViewState,
   resolveEvidenceDialogViewState,
@@ -48,6 +49,7 @@ export {
   describeEvidenceVerdict,
   formatEvidenceJson,
   formatProfileStatusNote,
+  formatShortDigest,
   resolveEnterpriseDashboardViewState,
   resolveEvidenceDialogViewState,
   type EnterpriseDashboardQueryState,
@@ -496,9 +498,7 @@ export function EnterpriseDashboard() {
               <div className="ent-records">
                 {value.documents.slice(0, 6).map(doc => {
                   const fullDigest = typeof doc.digest === 'string' ? doc.digest.trim() : '';
-                  const truncatedDigest = fullDigest
-                    ? `${fullDigest.slice(0, 20)}${fullDigest.length > 20 ? '…' : ''}`
-                    : '—';
+                  const truncatedDigest = formatShortDigest(fullDigest) || '—';
                   return (
                     <article key={doc.id} className="ent-record">
                       <div className="ent-record-icon">
@@ -516,8 +516,8 @@ export function EnterpriseDashboard() {
                           <code title={fullDigest || undefined}>{truncatedDigest}</code>
                           <CopyButton
                             value={fullDigest}
-                            label="Copiar"
-                            copiedLabel="Copiado"
+                            label="Copiar digest"
+                            copiedLabel="Digest copiado"
                             failedLabel="Falha ao copiar"
                             ariaLabel={`Copiar digest completo de ${doc.title}`}
                             copiedAnnouncement={`Digest completo de ${doc.title} copiado para a área de transferência.`}
@@ -525,6 +525,7 @@ export function EnterpriseDashboard() {
                             className="ent-record-copy"
                             iconSize={13}
                             disabled={!fullDigest}
+                            stopPropagation
                             onCopySuccess={() => setRecordCopyError(null)}
                             onCopyError={error =>
                               setRecordCopyError(

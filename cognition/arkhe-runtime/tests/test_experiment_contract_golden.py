@@ -214,12 +214,18 @@ def test_strict_json_loads_f01_contract_fail_closed() -> None:
     assert parsed == {nfc_key: [1, 2.5, True, None, "ok"]}
     assert ec.strict_json_loads("[1, 2, 3]") == [1, 2, 3]
 
-    # 2. Constantes não finitas (NaN, Infinity, -Infinity) devem falhar fechado
+    # 2. Constantes não finitas (NaN, Infinity, -Infinity) e overflow IEEE-754 (1e309, -1e309) devem falhar fechado
     for bad_const in ("NaN", "Infinity", "-Infinity"):
         with pytest.raises(ExperimentContractError) as exc_nf:
             ec.strict_json_loads(f'{{"drift": {bad_const}}}')
         assert exc_nf.value.reason == "invalid_jcs_non_finite_number"
         assert exc_nf.value.invariant == "F0-I03"
+
+    for overflow_payload in ('{"x": 1e309}', '{"x": -1e309}'):
+        with pytest.raises(ExperimentContractError) as exc_ovf:
+            ec.strict_json_loads(overflow_payload)
+        assert exc_ovf.value.reason == "invalid_jcs_non_finite_number"
+        assert exc_ovf.value.invariant == "F0-I03"
 
     # 3. Chaves duplicadas exatas (topo e aninhadas) devem falhar fechado
     for dup_payload in (
@@ -358,3 +364,59 @@ def test_rvf_rvqs_golden_vectors_cross_language_fail_closed() -> None:
     for neg in doc["negative_rvf_vectors"]:
         err = _verify_rvf_container_py(bytes.fromhex(neg["bytes_hex"]))
         assert err == neg["expected_error"], neg["id"]
+
+
+def test_f01_jcs_core_stdlib_only_and_cross_consumer_parity() -> None:
+    """Garante núcleo stdlib compartilhado F0.1 B27 sem deps externas e paridade com readonly_actiongate."""
+    import ast
+    import importlib
+    import importlib.util
+    import sys
+
+    f01_core = importlib.import_module("arkhe_runtime.f01_jcs_core")
+
+    # 1. Módulo compartilhado deve usar exclusivamente stdlib (zero dependências externas)
+    core_path = Path(f01_core.__file__).resolve()
+    tree = ast.parse(core_path.read_text(encoding="utf-8"))
+    imported_roots: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_roots.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_roots.add(node.module.split(".")[0])
+    non_stdlib = imported_roots - set(sys.stdlib_module_names)
+    assert not non_stdlib, f"f01_jcs_core deve ser 100% stdlib, encontrou: {sorted(non_stdlib)}"
+
+    # 2. Paridade byte-a-byte entre f01_jcs_core, experiment_contract e readonly_actiongate
+    gate_path = (
+        Path(__file__).resolve().parents[3] / "ops" / "merge_gate" / "readonly_actiongate.py"
+    )
+    spec = importlib.util.spec_from_file_location("_test_readonly_actiongate_parity", gate_path)
+    assert spec and spec.loader
+    ag_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ag_mod)
+
+    doc = _load_golden_vectors()
+    edge = doc["jcs_edge_cases"]
+    edge_payload = dict(edge["payload"])
+    edge_payload["zero_neg"] = -0.0
+    edge_payload["whole_float"] = 1.0
+
+    assert f01_core.jcs_canonical_bytes(edge_payload) == ec.jcs_canonical_bytes(edge_payload)
+    assert f01_core.sha256_jcs_canonical(edge_payload) == ec.sha256_jcs_canonical(edge_payload)
+    assert (
+        ag_mod.canonical_sha256(dict(edge_payload, digest="ignore"), "digest") == edge["sha256_hex"]
+    )
+    assert f01_core.JCS_MAX_SAFE_INT == ec.JCS_MAX_SAFE_INT
+
+    # 3. experiment_contract preserva ExperimentContractError com reason e invariant F0-I03
+    with pytest.raises(ExperimentContractError) as exc_nf:
+        ec.strict_json_loads('{"x": 1e309}')
+    assert exc_nf.value.reason == "invalid_jcs_non_finite_number"
+    assert exc_nf.value.invariant == "F0-I03"
+
+    with pytest.raises(f01_core.F01JcsCanonicalizationError) as exc_core:
+        f01_core.strict_json_loads('{"x": 1e309}')
+    assert exc_core.value.reason == "invalid_jcs_non_finite_number"
+    assert exc_core.value.invariant == "F0-I03"

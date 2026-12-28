@@ -2911,3 +2911,372 @@ fn proprioceptive_ekf_rejeita_encoder_timestamp_zero_e_regressivo_nos_primeiros_
     assert!(recovered.joint_positions_rad[0] > baseline.joint_positions_rad[0]);
     assert!(recovered.joint_positions_rad[0] < 1.0);
 }
+
+#[test]
+fn depth_cloud_summary_stays_finite_on_empty_cloud_and_rejects_voxel_key_overflow() {
+    use arkhe_perception::{
+        DepthCloudSummary, DepthFilterConfig, DepthFrame, DepthIntrinsics, PointCloud3D,
+        SensorFusionError, SensorModality, DEPTH_CLOUD_SUMMARY_WORDS, MIN_VOXEL_SIZE_M,
+    };
+
+    // 1. Nuvem vazia gera DepthCloudSummary finito (sem f32::INFINITY) e preserva
+    //    serialização lock-free em AtomicSnapshotBus de 7 palavras u64.
+    let empty_cloud = PointCloud3D {
+        frame_id: 77,
+        captured_at_ns: 9_000_000,
+        voxel_size_m: MIN_VOXEL_SIZE_M,
+        total_pixels: 16,
+        valid_pixels: 0,
+        invalid_pixels: 16,
+        points: Vec::new(),
+    };
+    let empty_summary = empty_cloud.summary();
+    assert_eq!(empty_summary.point_count, 0);
+    assert!(!empty_summary.has_points());
+    assert!(
+        empty_summary.nearest_point_m.is_finite(),
+        "nearest_point_m nunca pode ser infinito em nuvem vazia"
+    );
+    assert_eq!(empty_summary.nearest_point_m, 0.0);
+    assert_eq!(empty_summary.nearest_point_m_checked(), None);
+
+    let bus = AtomicSnapshotBus::<DEPTH_CLOUD_SUMMARY_WORDS>::new();
+    bus.publish(&empty_summary);
+    let (_seq, bus_summary) = bus
+        .latest::<DepthCloudSummary>()
+        .expect("barramento lock-free deve devolver DepthCloudSummary publicado");
+    assert_eq!(bus_summary, empty_summary);
+    assert!(bus_summary.nearest_point_m.is_finite());
+    assert!(!bus_summary.has_points());
+    assert_eq!(bus_summary.nearest_point_m_checked(), None);
+
+    // 2. Configuração com voxel_size_m < MIN_VOXEL_SIZE_M é rejeitada fail-closed.
+    let invalid_voxel_cfg = DepthFilterConfig {
+        voxel_size_m: MIN_VOXEL_SIZE_M * 0.25,
+        ..DepthFilterConfig::default()
+    };
+    let probe_frame = DepthFrame {
+        frame_id: 78,
+        width: 2,
+        height: 2,
+        captured_at_ns: 10_000_000,
+        intrinsics: DepthIntrinsics {
+            fx: 500.0,
+            fy: 500.0,
+            cx: 1.0,
+            cy: 1.0,
+        },
+        depth_m: vec![1.0, 1.2, 1.4, 1.6],
+    };
+    assert!(matches!(
+        probe_frame.to_point_cloud(10_500_000, &invalid_voxel_cfg),
+        Err(SensorFusionError::InvalidDepthConfig(_))
+    ));
+
+    // 3. Consumidor DualTierPerceptionEngine rejeita fail-closed overflow de VoxelKey
+    //    sem sobrescrever o último DepthCloudSummary válido publicado no barramento.
+    let engine_cfg = DualTierConfig {
+        depth_filter: DepthFilterConfig {
+            z_min_m: 0.20,
+            z_max_m: 10.0,
+            voxel_size_m: MIN_VOXEL_SIZE_M,
+            max_age_ns: 100_000_000,
+            max_skew_ns: 5_000_000,
+            max_invalid_ratio: 0.50,
+        },
+        ..DualTierConfig::default()
+    };
+    let camera = Box::new(StereoCameraCaptureAdapter::new(
+        engine_cfg.frame_width,
+        engine_cfg.frame_height,
+        0.12,
+        320.0,
+    ));
+    let engine = DualTierPerceptionEngine::start_with_pacer(
+        engine_cfg,
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        camera,
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
+
+    let valid_frame = DepthFrame {
+        frame_id: 79,
+        width: 2,
+        height: 2,
+        captured_at_ns: engine.now_ns(),
+        intrinsics: DepthIntrinsics {
+            fx: 500.0,
+            fy: 500.0,
+            cx: 1.0,
+            cy: 1.0,
+        },
+        depth_m: vec![2.0, 2.1, 2.2, 2.3],
+    };
+    let valid_cloud = engine
+        .ingest_depth_frame(&valid_frame)
+        .expect("DepthFrame nominal com voxel_size_m == MIN_VOXEL_SIZE_M deve ser aceito");
+    let valid_summary = valid_cloud.summary();
+    assert!(valid_summary.has_points());
+    assert!(valid_summary.nearest_point_m_checked().is_some());
+
+    // u=1, cx=0, z=5.0, fx=1e-5 => x = 500_000 m => x / 1e-4 = 5e9 > i32::MAX (overflow).
+    let overflow_frame = DepthFrame {
+        frame_id: 80,
+        width: 2,
+        height: 1,
+        captured_at_ns: engine.now_ns(),
+        intrinsics: DepthIntrinsics {
+            fx: 1e-5,
+            fy: 500.0,
+            cx: 0.0,
+            cy: 0.0,
+        },
+        depth_m: vec![1.0, 5.0],
+    };
+    let overflow_err = engine
+        .ingest_depth_frame(&overflow_frame)
+        .expect_err("overflow de chave de voxel deve falhar fechado no consumidor");
+    assert!(
+        matches!(
+            overflow_err,
+            SensorFusionError::OutOfPhysicalBounds {
+                modality: SensorModality::DepthCloud,
+                ..
+            }
+        ),
+        "esperado OutOfPhysicalBounds para overflow de VoxelKey, obtido: {overflow_err:?}"
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let snap = loop {
+        if let Some(snap) = engine.latest_fused_snapshot() {
+            break snap;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "snapshot fundido deve permanecer disponível após rejeição"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(
+        snap.depth_cloud,
+        Some(valid_summary),
+        "overflow de chave de voxel não pode sobrescrever o último DepthCloudSummary válido"
+    );
+    assert_eq!(snap.depth_rejections_total, 1);
+
+    let metrics = engine.stop();
+    assert_eq!(metrics.depth_frames_processed, 1);
+    assert_eq!(metrics.depth_frames_rejected, 1);
+}
+
+#[test]
+fn dual_tier_vision_loop_respeita_teto_de_amostras_e_nao_panica_em_mutex_envenenado() {
+    use arkhe_perception::{
+        CameraCaptureError, DepthFrame, DepthIntrinsics, SensorFusionError, StereoFrame,
+        StereoFrameSource, PROPRIO_LATENCY_SAMPLE_CAPACITY, VISION_LATENCY_SAMPLE_CAPACITY,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    struct FastBurstStereoSource {
+        emitted: Arc<AtomicU64>,
+        width: u16,
+        height: u16,
+        luma_template: Vec<u8>,
+    }
+
+    impl FastBurstStereoSource {
+        fn new(emitted: Arc<AtomicU64>, width: u16, height: u16) -> Self {
+            let len = usize::from(width) * usize::from(height);
+            Self {
+                emitted,
+                width,
+                height,
+                luma_template: vec![128u8; len],
+            }
+        }
+    }
+
+    impl StereoFrameSource for FastBurstStereoSource {
+        fn next_frame(
+            &mut self,
+            clock: &MonotonicClock,
+            fault: CameraFaultMode,
+        ) -> Result<StereoFrame, CameraCaptureError> {
+            let frame_id = self.emitted.fetch_add(1, Ordering::AcqRel) + 1;
+            match fault {
+                CameraFaultMode::Offline => Err(CameraCaptureError::Offline {
+                    frame_attempt: frame_id,
+                }),
+                CameraFaultMode::Delayed { delay_ms } => {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    Ok(StereoFrame {
+                        frame_id,
+                        width: self.width,
+                        height: self.height,
+                        baseline_m: 0.12,
+                        focal_px: 320.0,
+                        left_luma: self.luma_template.clone(),
+                        right_luma: self.luma_template.clone(),
+                        timing: clock.stamp_capture(),
+                    })
+                }
+                CameraFaultMode::Nominal => Ok(StereoFrame {
+                    frame_id,
+                    width: self.width,
+                    height: self.height,
+                    baseline_m: 0.12,
+                    focal_px: 320.0,
+                    left_luma: self.luma_template.clone(),
+                    right_luma: self.luma_template.clone(),
+                    timing: clock.stamp_capture(),
+                }),
+            }
+        }
+    }
+
+    // 1. Teto explícito VISION_LATENCY_SAMPLE_CAPACITY (4.096) com > 4.500 quadros processados.
+    let target_frames: u64 = 4_500;
+    assert!(target_frames as usize > VISION_LATENCY_SAMPLE_CAPACITY);
+    let emitted = Arc::new(AtomicU64::new(0));
+    let burst_cfg = DualTierConfig {
+        vision_period_ms: 0,
+        frame_width: 8,
+        frame_height: 8,
+        ..DualTierConfig::default()
+    };
+    let burst_engine = DualTierPerceptionEngine::start_with_pacer(
+        burst_cfg,
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        Box::new(FastBurstStereoSource::new(Arc::clone(&emitted), 8, 8)),
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
+    let burst_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while emitted.load(Ordering::Acquire) < target_frames + 32 {
+        assert!(
+            std::time::Instant::now() < burst_deadline,
+            "fonte rápida de visão não atingiu {} quadros dentro de 10s (emitidos={})",
+            target_frames,
+            emitted.load(Ordering::Acquire)
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let burst_metrics = burst_engine.stop();
+    assert!(
+        burst_metrics.vision_frames_processed >= target_frames,
+        "esperado >= {target_frames} quadros de visão processados, obtido {}",
+        burst_metrics.vision_frames_processed
+    );
+    assert!(
+        burst_metrics.vision_pipeline_ns.len() <= VISION_LATENCY_SAMPLE_CAPACITY,
+        "buffer de latência de visão excedeu teto VISION_LATENCY_SAMPLE_CAPACITY ({}): obtido {}",
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        burst_metrics.vision_pipeline_ns.len()
+    );
+    assert_eq!(
+        burst_metrics.vision_pipeline_ns.len(),
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        "buffer de latência de visão deve preencher exatamente até o teto configurado"
+    );
+    assert!(
+        burst_metrics.capture_to_timestamp_ns.len()
+            <= PROPRIO_LATENCY_SAMPLE_CAPACITY + VISION_LATENCY_SAMPLE_CAPACITY,
+        "buffer combinado capture_to_timestamp_ns excedeu soma dos tetos proprioceptivo e de visão"
+    );
+
+    // 2. Degradação fail-closed sem pânico em Mutex envenenado (latest_point_cloud e vision_fault_records).
+    let fault_emitted = Arc::new(AtomicU64::new(0));
+    let poison_cfg = DualTierConfig {
+        vision_period_ms: 5,
+        frame_width: 8,
+        frame_height: 8,
+        ..DualTierConfig::default()
+    };
+    let poison_engine = DualTierPerceptionEngine::start_with_pacer(
+        poison_cfg,
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        Box::new(FastBurstStereoSource::new(Arc::clone(&fault_emitted), 8, 8)),
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
+
+    poison_engine.poison_latest_point_cloud_mutex_for_test();
+    poison_engine.poison_vision_fault_records_mutex_for_test();
+
+    // latest_point_cloud() deve degradar fail-closed retornando None sem pânico.
+    assert_eq!(
+        poison_engine.latest_point_cloud(),
+        None,
+        "latest_point_cloud() com mutex envenenado deve retornar None"
+    );
+
+    // ingest_depth_frame() deve rejeitar fail-closed com SensorFusionError::LockPoisoned sem pânico.
+    let valid_depth = DepthFrame {
+        frame_id: 900,
+        width: 2,
+        height: 2,
+        captured_at_ns: poison_engine.now_ns(),
+        intrinsics: DepthIntrinsics {
+            fx: 500.0,
+            fy: 500.0,
+            cx: 1.0,
+            cy: 1.0,
+        },
+        depth_m: vec![1.5, 1.6, 1.7, 1.8],
+    };
+    let ingest_err = poison_engine
+        .ingest_depth_frame(&valid_depth)
+        .expect_err("ingest_depth_frame() com mutex envenenado deve retornar Err(LockPoisoned)");
+    assert!(
+        matches!(ingest_err, SensorFusionError::LockPoisoned(_)),
+        "esperado SensorFusionError::LockPoisoned, obtido: {ingest_err:?}"
+    );
+
+    // vision_fault_records() deve emitir registro de degradação sem pânico.
+    let degraded_records = poison_engine.vision_fault_records();
+    assert!(
+        !degraded_records.is_empty(),
+        "vision_fault_records() com mutex envenenado deve retornar registro explícito de degradação"
+    );
+    assert!(
+        degraded_records[0]
+            .uncertainty_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("envenenado"),
+        "registro de degradação deve documentar envenenamento do mutex: {:?}",
+        degraded_records[0].uncertainty_note
+    );
+
+    // Falha de câmera na thread de visão com vision_fault_records envenenado não pode derrubar a thread.
+    poison_engine.set_camera_fault(CameraFaultMode::Offline);
+    let fault_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while poison_engine
+        .latest_fused_snapshot()
+        .is_none_or(|snap| snap.camera_fault_count == 0)
+    {
+        assert!(
+            std::time::Instant::now() < fault_deadline,
+            "falha de câmera não foi contabilizada durante envenenamento do mutex"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // stop() deve finalizar ambas as threads sem pânico e preservar o registro de degradação.
+    let poison_metrics = poison_engine.stop();
+    assert!(poison_metrics.camera_fault_count >= 1);
+    assert_eq!(poison_metrics.depth_frames_processed, 0);
+    assert!(poison_metrics.depth_frames_rejected >= 1);
+    assert!(!poison_metrics.vision_fault_records.is_empty());
+    assert!(poison_metrics.vision_fault_records[0]
+        .uncertainty_note
+        .as_deref()
+        .unwrap_or("")
+        .contains("envenenado"));
+}
