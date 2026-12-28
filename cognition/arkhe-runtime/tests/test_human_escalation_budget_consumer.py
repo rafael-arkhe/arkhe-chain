@@ -2273,6 +2273,154 @@ def test_authority_token_rejects_observe_budget_and_requires_sla_digest_for_c2_g
         )
 
 
+def test_escalation_tracker_incremental_indices_match_full_history_and_avoid_quadratic_scan(
+    tmp_path: Path,
+) -> None:
+    """Guardrail #1: valida equivalência exata dos índices incrementais após 5.000 resoluções e ausência de scan O(R)."""
+    window_duration_ms = 60_000
+    budget = HumanEscalationBudget(
+        window_duration_ms=window_duration_ms,
+        max_escalations_per_window=10_000,
+        review_sla_ms=30_000,
+        max_pending_reviews=16,
+        min_deliberation_ms=500,
+        max_resolutions_per_reviewer_per_window=2,
+        enforcement_mode="OBSERVE",
+    )
+    tracker = HumanEscalationWindowTracker(budget)
+    controller = _make_l10_controller(tmp_path, tracker)
+
+    scopes = ("scope:alpha", "scope:beta")
+    total_resolved = 5_000
+    now_ms = 1_000_000
+
+    # Popula 5.000 resoluções históricas atravessando múltiplas janelas e escopos,
+    # exercitando tanto suspected_rubber_stamp=True quanto reviewer_high_load=True.
+    for idx in range(total_resolved):
+        scope = scopes[idx % len(scopes)]
+        esc_id = f"esc-hist-{idx:05d}"
+        if idx > 0 and idx % 250 == 0:
+            now_ms += window_duration_ms
+        else:
+            now_ms += 10
+        submitted_ms = now_ms
+        tracker.record_escalation(esc_id, scope=scope, now_unix_ms=submitted_ms)
+        # Alterna deliberações rápidas (< 500ms -> rubber stamp) e normais (>= 500ms).
+        deliberation = 100 if (idx % 3 == 0) else 600
+        now_ms = submitted_ms + deliberation
+        reviewer = "rev-hot" if (idx % 4 != 0) else f"rev-alt-{idx % 10}"
+        tracker.resolve_escalation(esc_id, reviewer_id=reviewer, now_unix_ms=now_ms)
+
+    # Mantém 3 escalações pendentes ativas na janela corrente (2 em scope:alpha, 1 em scope:beta).
+    pending_specs = (
+        ("esc-pend-1", "scope:alpha", now_ms + 1_000),
+        ("esc-pend-2", "scope:beta", now_ms + 2_000),
+        ("esc-pend-3", "scope:alpha", now_ms + 3_000),
+    )
+    for esc_id, scope, ts_ms in pending_specs:
+        controller.record_human_escalation(esc_id, scope=scope, now_unix_ms=ts_ms)
+    eval_now_ms = now_ms + 4_000
+    eval_window_id = eval_now_ms // window_duration_ms
+
+    # Referência de histórico completo a partir de tracker._records (auditoria forense preservada).
+    all_records = tuple(tracker._records.values())
+    assert len(all_records) == total_resolved + len(pending_specs)
+    assert len(tracker.resolved_escalations()) == total_resolved
+
+    def _reference_counts(scope_filter: str | None) -> tuple[int, int, int, int]:
+        pending = [
+            rec
+            for rec in all_records
+            if (not rec.is_resolved) and (scope_filter is None or rec.scope == scope_filter)
+        ]
+        oldest_age = max((eval_now_ms - rec.submitted_at_unix_ms for rec in pending), default=0)
+        rubber = sum(
+            1
+            for rec in all_records
+            if rec.is_resolved
+            and rec.resolved_at_unix_ms is not None
+            and (rec.resolved_at_unix_ms // window_duration_ms) == eval_window_id
+            and (scope_filter is None or rec.scope == scope_filter)
+            and rec.suspected_rubber_stamp
+        )
+        high_load = sum(
+            1
+            for rec in all_records
+            if rec.is_resolved
+            and rec.resolved_at_unix_ms is not None
+            and (rec.resolved_at_unix_ms // window_duration_ms) == eval_window_id
+            and (scope_filter is None or rec.scope == scope_filter)
+            and rec.reviewer_high_load
+        )
+        return len(pending), oldest_age, rubber, high_load
+
+    # Instrumenta tracker._records para detectar qualquer scan linear O(R) em .values()/__iter__().
+    class _ScanCountingDict(dict[str, Any]):
+        def __init__(self, initial: dict[str, Any]) -> None:
+            super().__init__(initial)
+            self.full_scan_calls = 0
+
+        def values(self) -> Any:
+            self.full_scan_calls += 1
+            return super().values()
+
+        def items(self) -> Any:
+            self.full_scan_calls += 1
+            return super().items()
+
+        def __iter__(self) -> Any:
+            self.full_scan_calls += 1
+            return super().__iter__()
+
+    counting_records = _ScanCountingDict(tracker._records)
+    tracker._records = counting_records  # type: ignore[assignment]
+
+    # 1. Equivalência exata com scope=None, escopos existentes e escopo inexistente, sem scan O(R).
+    for scope_filter in (None, "scope:alpha", "scope:beta", "scope:unknown"):
+        expected_pending, expected_oldest, expected_rubber, expected_high = _reference_counts(
+            scope_filter
+        )
+        decision = tracker.evaluate(now_unix_ms=eval_now_ms, scope=scope_filter)
+        assert decision.pending_review_count == expected_pending
+        assert decision.oldest_pending_age_ms == expected_oldest
+        assert decision.suspected_rubber_stamp_count == expected_rubber
+        assert decision.reviewer_high_load_count == expected_high
+
+    # Verifica também via consumidor L10 (QuarantineController) e pending_escalations().
+    l10_decision = controller.evaluate_human_escalation_budget(now_unix_ms=eval_now_ms)
+    exp_p, exp_old, exp_rub, exp_hi = _reference_counts(None)
+    assert l10_decision.pending_review_count == exp_p
+    assert l10_decision.oldest_pending_age_ms == exp_old
+    assert l10_decision.suspected_rubber_stamp_count == exp_rub
+    assert l10_decision.reviewer_high_load_count == exp_hi
+    assert exp_rub > 0
+    assert exp_hi > 0
+    assert tuple(rec.escalation_id for rec in tracker.pending_escalations()) == (
+        "esc-pend-1",
+        "esc-pend-2",
+        "esc-pend-3",
+    )
+
+    # 2. Novo record_escalation() e caminho de rejeição (_build_resolution_hold_decision_locked)
+    # também não podem varrer self._records em O(R).
+    d_new = tracker.record_escalation(
+        "esc-pend-4", scope="scope:beta", now_unix_ms=eval_now_ms + 100
+    )
+    assert d_new.pending_review_count == 4
+    with pytest.raises(HumanEscalationBudgetError) as exc_dup:
+        tracker.resolve_escalation(
+            "esc-hist-00000", reviewer_id="rev-dup", now_unix_ms=eval_now_ms + 200
+        )
+    assert exc_dup.value.reason_code == HUMAN_ESCALATION_ALREADY_RESOLVED_CODE
+    assert exc_dup.value.decision is not None
+    assert exc_dup.value.decision.pending_review_count == 4
+    assert exc_dup.value.decision.suspected_rubber_stamp_count == exp_rub
+    assert exc_dup.value.decision.reviewer_high_load_count == exp_hi
+
+    # Invariante determinístico: 0 scans completos sobre self._records durante todas as operações acima.
+    assert counting_records.full_scan_calls == 0
+
+
 def test_issue_authority_token_and_sign_reject_accumulated_rubber_stamp_and_fatigue_fail_closed() -> (
     None
 ):
@@ -2280,7 +2428,8 @@ def test_issue_authority_token_and_sign_reject_accumulated_rubber_stamp_and_fati
     `evaluate_for_high_autonomy()`, `AuthorityToken.sign()` e
     `OperationalGovernanceController.issue_authority_token()` rejeitam em `HOLD`
     quando há `suspected_rubber_stamp_count > 0` ou `reviewer_high_load_count > 0`
-    acumulados na janela para operações não-shadow em `ASI-2`/`ASI-3` (`C2 >= 2`).
+    acumulados na janela para operações não-shadow em `ASI-2`/`ASI-3` (`C2 >= 2`),
+    mesmo quando `evaluate()` retorna `decision.allowed=True`.
     """
     import hashlib
 
@@ -2386,7 +2535,7 @@ def test_issue_authority_token_and_sign_reject_accumulated_rubber_stamp_and_fati
         enforcement_mode="OBSERVE",
     )
 
-    # 1. Tracker com suspected_rubber_stamp_count == 1 acumulado na janela.
+    # 1. Tracker com suspected_rubber_stamp_count == 1 acumulado na janela e decision.allowed=True.
     rs_tracker = HumanEscalationWindowTracker(observe_budget)
     rs_tracker.record_escalation("esc-rs-tok-1", scope="asi2.actuate", now_unix_ms=win_start_ms)
     rs_tracker.resolve_escalation(
@@ -2397,6 +2546,7 @@ def test_issue_authority_token_and_sign_reject_accumulated_rubber_stamp_and_fati
     rs_base = rs_tracker.evaluate(now_unix_ms=win_start_ms + 400)
     assert rs_base.allowed is True
     assert rs_base.suspected_rubber_stamp_count == 1
+    assert rs_base.reviewer_high_load_count == 0
 
     rs_high = rs_tracker.evaluate_for_high_autonomy(now_unix_ms=win_start_ms + 400)
     assert rs_high.allowed is False
@@ -2411,7 +2561,7 @@ def test_issue_authority_token_and_sign_reject_accumulated_rubber_stamp_and_fati
     with pytest.raises(
         AuthorityTokenError,
         match=f"authority_token_hold:{HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE}",
-    ):
+    ) as exc_sign_rs:
         AuthorityToken.sign(
             token_id="tok-sign-rs-blocked",
             subject_did="did:arkhe:agent-asi2",
@@ -2427,6 +2577,7 @@ def test_issue_authority_token_and_sign_reject_accumulated_rubber_stamp_and_fati
             human_escalation_budget=rs_tracker,
             escalation_now_unix_ms=win_start_ms + 500,
         )
+    assert "suspected_rubber_stamp_count=1" in str(exc_sign_rs.value)
 
     # 1b. OperationalGovernanceController.issue_authority_token() rejeita quando o tracker
     # contaminado está no controlador (mesmo recebendo um human_escalation_budget limpo).
@@ -2481,6 +2632,11 @@ def test_issue_authority_token_and_sign_reject_accumulated_rubber_stamp_and_fati
     )
     fatigue_tracker.budget = strict_budget
 
+    fat_base = fatigue_tracker.evaluate(now_unix_ms=win_start_ms + 6_000)
+    assert fat_base.allowed is True
+    assert fat_base.suspected_rubber_stamp_count == 0
+    assert fat_base.reviewer_high_load_count == 1
+
     fat_high = fatigue_tracker.evaluate_for_high_autonomy(now_unix_ms=win_start_ms + 6_000)
     assert fat_high.allowed is False
     assert fat_high.terminal_state == "HOLD"
@@ -2491,7 +2647,7 @@ def test_issue_authority_token_and_sign_reject_accumulated_rubber_stamp_and_fati
     with pytest.raises(
         AuthorityTokenError,
         match=f"authority_token_hold:{HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE}",
-    ):
+    ) as exc_sign_fat:
         AuthorityToken.sign(
             token_id="tok-sign-fatigue-blocked",
             subject_did="did:arkhe:agent-asi2",
@@ -2507,9 +2663,10 @@ def test_issue_authority_token_and_sign_reject_accumulated_rubber_stamp_and_fati
             human_escalation_budget=fatigue_tracker,
             escalation_now_unix_ms=win_start_ms + 6_200,
         )
+    assert "reviewer_high_load_count=1" in str(exc_sign_fat.value)
 
-    # 2b. OperationalGovernanceController.issue_authority_token() rejeita quando o tracker
-    # contaminado por fadiga é fornecido via human_escalation_budget.
+    # 2b. OperationalGovernanceController.issue_authority_token() rejeita tanto quando o tracker
+    # contaminado por fadiga é fornecido via human_escalation_budget quanto no controlador interno.
     ctrl_clean = OperationalGovernanceController(
         root_policy=root_policy,
         key_registry=EvaluatorKeyRegistry(trusted_pubkeys={authority_pub}),
@@ -2535,6 +2692,32 @@ def test_issue_authority_token_and_sign_reject_accumulated_rubber_stamp_and_fati
             escalation_now_unix_ms=win_start_ms + 6_500,
         )
 
+    ctrl_fat = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=EvaluatorKeyRegistry(trusted_pubkeys={authority_pub}),
+        human_escalation_budget=fatigue_tracker,
+    )
+    ctrl_fat._autonomy_stage = AutonomyStage.ASI_1
+    with pytest.raises(
+        AuthorityTokenError,
+        match=f"authority_token_hold:{HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE}",
+    ):
+        ctrl_fat.issue_authority_token(
+            token_id="tok-ctrl-internal-fatigue-blocked",
+            subject_did="did:arkhe:agent-asi2",
+            capability_scope="asi2.actuate",
+            epoch_id=root_policy.kill_switch_epoch,
+            issued_at_unix_secs=float(now_sec),
+            ttl_secs=120.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_2,
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=clean_tracker,
+            escalation_now_unix_ms=win_start_ms + 7_000,
+        )
+
     # 3. Controle positivo: na janela limpa seguinte (contadores == 0), a emissão é aprovada.
     tok_clean = ctrl_clean.issue_authority_token(
         token_id="tok-ctrl-next-window-clean",
@@ -2557,14 +2740,15 @@ def test_issue_authority_token_and_sign_reject_accumulated_rubber_stamp_and_fati
         required_scope="asi2.actuate",
         now_unix_secs=float(now_sec + 65),
         require_non_shadow=True,
+        required_min_c2_level=2,
     )
 
 
 def test_issue_authority_token_rejects_non_finite_issued_at_with_authority_token_error() -> None:
     """Teste consumidor fail-closed (Guardrail #1):
-    `OperationalGovernanceController.issue_authority_token()` rejeita `issued_at_unix_secs`
-    não-finito (`nan`, `inf`, `-inf`) com `AuthorityTokenError`, sem levantar `ValueError`
-    ou `OverflowError` em `int(issued_at_unix_secs)` antes da guarda `math.isfinite()`.
+    `OperationalGovernanceController.issue_authority_token()` rejeita `NaN`, `+Inf`,
+    `-Inf` e valores negativos em `issued_at_unix_secs` com `AuthorityTokenError("authority_token_invalid: ...")`
+    antes de `int(issued_at_unix_secs)` / `enforce_kill_switch(...)`, sem vazar `ValueError` ou `OverflowError`.
     """
     from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
     from arkhe_runtime.operational_governance import (
@@ -2596,8 +2780,8 @@ def test_issue_authority_token_rejects_non_finite_issued_at_with_authority_token
         human_escalation_budget=HumanEscalationWindowTracker(strict_budget),
     )
 
-    for bad_ts in (float("nan"), float("inf"), float("-inf")):
-        with pytest.raises(AuthorityTokenError):
+    for bad_ts in (float("nan"), float("inf"), float("-inf"), -1.0):
+        with pytest.raises(AuthorityTokenError, match=r"authority_token_invalid:"):
             controller.issue_authority_token(
                 token_id="tok-non-finite-with-budget",
                 subject_did="did:arkhe:agent-shadow",
@@ -2610,7 +2794,7 @@ def test_issue_authority_token_rejects_non_finite_issued_at_with_authority_token
                 human_escalation_budget=HumanEscalationWindowTracker(strict_budget),
             )
 
-        with pytest.raises(AuthorityTokenError):
+        with pytest.raises(AuthorityTokenError, match=r"authority_token_invalid:"):
             controller.issue_authority_token(
                 token_id="tok-non-finite-no-budget",
                 subject_did="did:arkhe:agent-shadow",

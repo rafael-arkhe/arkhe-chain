@@ -1547,8 +1547,22 @@ def _parse_junit_xml_passing_testcases(
 ) -> tuple[tuple[str, str, str], ...]:
     """Lê e valida fail-closed um relatório JUnit XML (`xml.etree.ElementTree` stdlib).
 
-    Rejeita XML malformado, declarações DOCTYPE/ENTITY, suíte vazia (`tests=0`) e qualquer
-    `<failure>`, `<error>` ou `<skipped>` em nível de `<testsuite>` ou `<testcase>`.
+    Contrato fail-closed em passagem única ``O(E)`` em tempo e ``O(T)`` em espaço:
+    - Rejeita XML malformado, declarações ``<!DOCTYPE``/``<!ENTITY`` e raiz fora de
+      ``<testsuites>``/``<testsuite>`` (``reason="invalid_junit_xml"``).
+    - Verifica ``failures``, ``errors``, ``skipped`` e ``disabled`` tanto no elemento raiz
+      ``<testsuites>`` quanto em todos os ``<testsuite>``, rejeitando qualquer valor ``> 0``
+      (``reason="junit_xml_contains_failures_or_skipped"``).
+    - Proíbe globalmente qualquer elemento descendente na árvore com tag local em
+      ``{"failure", "error", "skipped"}`` — inclusive fora de ``<testcase>``, como erros de
+      coleta sob ``<testsuite>`` ou ``<testsuites>``
+      (``reason="junit_xml_contains_failures_or_skipped"``).
+    - Exige integridade de contagem ``tests``: para cada ``<testsuite>`` folha (sem
+      ``<testsuite>`` aninhado) que declare ``tests``, exige ``declared_tests == len(direct_testcases)``;
+      para ``<testsuites>`` que declare ``tests``, exige ``declared_tests == len(all_testcases)``,
+      rejeitando truncamento ou divergência (``reason="invalid_junit_xml"``).
+    - Rejeita suíte vazia (sem ``<testsuite>``, ``tests=0`` ou nenhum ``<testcase>``)
+      (``reason="empty_junit_testsuite"``).
     """
     try:
         raw_xml = Path(junit_xml_path).read_text(encoding="utf-8")
@@ -1578,66 +1592,104 @@ def _parse_junit_xml_passing_testcases(
             reason="invalid_junit_xml",
         )
 
-    suites = [elem for elem in root.iter() if _xml_local_tag(elem.tag) == "testsuite"]
-    if not suites:
+    suites_count = 0
+    root_declared_tests: int | None = None
+    has_empty_leaf_suite = False
+    first_leaf_count_mismatch: tuple[int, int] | None = None
+    parsed_cases: list[tuple[str, str, str]] = []
+
+    for elem in root.iter():
+        tag = _xml_local_tag(elem.tag)
+        if tag in {"failure", "error", "skipped"}:
+            raise PatchworkAuditError(
+                f"relatório JUnit XML '{junit_xml_path}' da suíte '{suite_name}' contém <{tag}> (modo fail-closed)",
+                reason="junit_xml_contains_failures_or_skipped",
+            )
+        if tag in {"testsuites", "testsuite"}:
+            for bad_attr in ("failures", "errors", "skipped", "disabled"):
+                count = _parse_non_negative_junit_int(
+                    elem.attrib.get(bad_attr),
+                    attr_name=bad_attr,
+                    suite_name=suite_name,
+                )
+                if count > 0:
+                    raise PatchworkAuditError(
+                        f"elemento <{tag}> da suíte JUnit '{suite_name}' em '{junit_xml_path}' reportou {bad_attr}={count}",
+                        reason="junit_xml_contains_failures_or_skipped",
+                    )
+            if tag == "testsuites":
+                if elem is root and "tests" in elem.attrib:
+                    root_declared_tests = _parse_non_negative_junit_int(
+                        elem.attrib.get("tests"),
+                        attr_name="tests",
+                        suite_name=suite_name,
+                    )
+            else:
+                suites_count += 1
+                has_nested_suites = False
+                direct_testcase_count = 0
+                for child in elem:
+                    child_tag = _xml_local_tag(child.tag)
+                    if child_tag == "testsuite":
+                        has_nested_suites = True
+                    elif child_tag == "testcase":
+                        direct_testcase_count += 1
+                if "tests" in elem.attrib:
+                    declared_tests = _parse_non_negative_junit_int(
+                        elem.attrib.get("tests"),
+                        attr_name="tests",
+                        suite_name=suite_name,
+                    )
+                    if not has_nested_suites:
+                        if declared_tests != direct_testcase_count:
+                            if first_leaf_count_mismatch is None:
+                                first_leaf_count_mismatch = (declared_tests, direct_testcase_count)
+                        elif declared_tests == 0:
+                            has_empty_leaf_suite = True
+        elif tag == "testcase":
+            tc_name = (elem.attrib.get("name") or "").strip()
+            if not tc_name:
+                raise PatchworkAuditError(
+                    f"<testcase> sem atributo 'name' válido em '{junit_xml_path}'",
+                    reason="invalid_junit_xml",
+                )
+            classname = (elem.attrib.get("classname") or "").strip()
+            file_attr = (elem.attrib.get("file") or "").strip().replace("\\", "/")
+            parsed_cases.append((file_attr, classname, tc_name))
+
+    if suites_count == 0:
         raise PatchworkAuditError(
             f"relatório JUnit XML '{junit_xml_path}' não contém elementos <testsuite>",
             reason="empty_junit_testsuite",
         )
 
-    for suite in suites:
-        for bad_attr in ("failures", "errors", "skipped"):
-            count = _parse_non_negative_junit_int(
-                suite.attrib.get(bad_attr),
-                attr_name=bad_attr,
-                suite_name=suite_name,
-            )
-            if count > 0:
-                raise PatchworkAuditError(
-                    f"suíte JUnit '{suite_name}' em '{junit_xml_path}' reportou {bad_attr}={count}",
-                    reason="junit_xml_contains_failures_or_skipped",
-                )
-        if "tests" in suite.attrib:
-            declared_tests = _parse_non_negative_junit_int(
-                suite.attrib.get("tests"),
-                attr_name="tests",
-                suite_name=suite_name,
-            )
-            has_nested_suites = any(
-                _xml_local_tag(child.tag) == "testsuite" for child in list(suite)
-            )
-            if declared_tests == 0 and not has_nested_suites:
-                raise PatchworkAuditError(
-                    f"suíte JUnit vazia (tests=0) em '{junit_xml_path}' ('{suite_name}')",
-                    reason="empty_junit_testsuite",
-                )
+    if first_leaf_count_mismatch is not None:
+        declared_tests, direct_count = first_leaf_count_mismatch
+        raise PatchworkAuditError(
+            f"suíte JUnit '{suite_name}' em '{junit_xml_path}' declarou tests={declared_tests}, "
+            f"mas contém {direct_count} elemento(s) <testcase> direto(s)",
+            reason="invalid_junit_xml",
+        )
 
-    testcases = [elem for elem in root.iter() if _xml_local_tag(elem.tag) == "testcase"]
-    if not testcases:
+    if has_empty_leaf_suite:
+        raise PatchworkAuditError(
+            f"suíte JUnit vazia (tests=0) em '{junit_xml_path}' ('{suite_name}')",
+            reason="empty_junit_testsuite",
+        )
+
+    if root_declared_tests is not None and root_declared_tests != len(parsed_cases):
+        raise PatchworkAuditError(
+            f"raiz <testsuites> da suíte JUnit '{suite_name}' em '{junit_xml_path}' declarou "
+            f"tests={root_declared_tests}, mas contém {len(parsed_cases)} elemento(s) <testcase>",
+            reason="invalid_junit_xml",
+        )
+
+    if not parsed_cases:
         raise PatchworkAuditError(
             f"suíte JUnit vazia (nenhum <testcase>) em '{junit_xml_path}' ('{suite_name}')",
             reason="empty_junit_testsuite",
         )
 
-    parsed_cases: list[tuple[str, str, str]] = []
-    for testcase in testcases:
-        for child in list(testcase):
-            child_tag = _xml_local_tag(child.tag)
-            if child_tag in {"failure", "error", "skipped"}:
-                tc_label = testcase.attrib.get("name", "<sem-nome>")
-                raise PatchworkAuditError(
-                    f"caso de teste {tc_label!r} em '{junit_xml_path}' contém <{child_tag}> (modo fail-closed)",
-                    reason="junit_xml_contains_failures_or_skipped",
-                )
-        tc_name = (testcase.attrib.get("name") or "").strip()
-        if not tc_name:
-            raise PatchworkAuditError(
-                f"<testcase> sem atributo 'name' válido em '{junit_xml_path}'",
-                reason="invalid_junit_xml",
-            )
-        classname = (testcase.attrib.get("classname") or "").strip()
-        file_attr = (testcase.attrib.get("file") or "").strip().replace("\\", "/")
-        parsed_cases.append((file_attr, classname, tc_name))
     return tuple(parsed_cases)
 
 
