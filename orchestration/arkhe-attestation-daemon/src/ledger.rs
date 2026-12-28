@@ -115,17 +115,15 @@ pub enum LedgerError {
     #[error("FAIL_CLOSED: política de durabilidade SQLite violada ({0})")]
     DurabilityViolation(String),
     #[error(
-        "FAIL_CLOSED: violação de integridade criptográfica do estado formal para scope={scope} (digest esperado={expected}, encontrado={actual})"
+        "FAIL_CLOSED: violação de integridade do state_digest BLAKE3 para scope={scope} (armazenado={stored}, esperado={expected})"
     )]
     StateIntegrityViolation {
         scope: String,
+        stored: String,
         expected: String,
-        actual: String,
     },
-    #[error(
-        "FAIL_CLOSED: valor inteiro fora da faixa suportada pelo razão SQLite para campo={field}"
-    )]
-    IntegerRangeViolation { field: &'static str },
+    #[error("FAIL_CLOSED: violação de faixa de inteiro no campo {field} (valor={value})")]
+    IntegerRangeViolation { field: &'static str, value: String },
 }
 
 /// Razão durável SQLite pertencente exclusivamente ao serviço verificador isolado.
@@ -210,10 +208,11 @@ impl AttestationLedger {
         scope: &str,
         genesis: PersistedFormalState,
     ) -> Result<bool, LedgerError> {
-        let safety_e6 = Self::checked_u64_to_i64(genesis.state.safety_e6, "safety_e6")?;
-        let utility_e6 = Self::checked_u64_to_i64(genesis.state.utility_e6, "utility_e6")?;
-        let capability_e6 = Self::checked_u64_to_i64(genesis.state.capability_e6, "capability_e6")?;
-        let violations = Self::checked_u64_to_i64(genesis.violations, "violations")?;
+        let safety_e6 = Self::u64_to_sqlite_i64("safety_e6", genesis.state.safety_e6)?;
+        let utility_e6 = Self::u64_to_sqlite_i64("utility_e6", genesis.state.utility_e6)?;
+        let capability_e6 = Self::u64_to_sqlite_i64("capability_e6", genesis.state.capability_e6)?;
+        let violations = Self::u64_to_sqlite_i64("violations", genesis.violations)?;
+
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let existing: Option<i64> = conn
             .query_row(
@@ -244,13 +243,13 @@ impl AttestationLedger {
     }
 
     /// Lê o último [`PersistedFormalState`] confirmado para `scope`, validando de forma
-    /// fail-closed os limites inteiros (`i64 -> u64`) e o `state_digest` BLAKE3 persistido.
+    /// fail-closed a faixa de inteiros SQLite e a integridade do `state_digest` BLAKE3.
     pub fn latest_formal_state(
         &self,
         scope: &str,
     ) -> Result<Option<PersistedFormalState>, LedgerError> {
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
-        let row: Option<(i64, i64, i64, i64, String, i64)> = conn
+        let raw_row = conn
             .query_row(
                 "SELECT safety_e6, utility_e6, capability_e6, violations, state_digest, committed_at
                  FROM committed_formal_state
@@ -259,38 +258,48 @@ impl AttestationLedger {
                  LIMIT 1",
                 params![scope],
                 |r| {
+                    let safety: i64 = r.get(0)?;
+                    let utility: i64 = r.get(1)?;
+                    let capability: i64 = r.get(2)?;
+                    let violations: i64 = r.get(3)?;
+                    let stored_digest: String = r.get(4)?;
+                    let committed_at: i64 = r.get(5)?;
                     Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
+                        safety,
+                        utility,
+                        capability,
+                        violations,
+                        stored_digest,
+                        committed_at,
                     ))
                 },
             )
             .optional()?;
-        let Some((safety, utility, capability, violations, stored_digest, committed_at)) = row
+
+        let Some((safety, utility, capability, violations, stored_digest, committed_at)) = raw_row
         else {
             return Ok(None);
         };
+
         let persisted = PersistedFormalState {
             state: AttestedAgiState {
-                safety_e6: Self::checked_i64_to_u64(safety, "safety_e6")?,
-                utility_e6: Self::checked_i64_to_u64(utility, "utility_e6")?,
-                capability_e6: Self::checked_i64_to_u64(capability, "capability_e6")?,
+                safety_e6: Self::sqlite_i64_to_u64("safety_e6", safety)?,
+                utility_e6: Self::sqlite_i64_to_u64("utility_e6", utility)?,
+                capability_e6: Self::sqlite_i64_to_u64("capability_e6", capability)?,
             },
-            violations: Self::checked_i64_to_u64(violations, "violations")?,
+            violations: Self::sqlite_i64_to_u64("violations", violations)?,
             committed_at,
         };
+
         let expected_digest = Self::state_digest(scope, &persisted).to_hex();
         if stored_digest != expected_digest {
             return Err(LedgerError::StateIntegrityViolation {
                 scope: scope.to_string(),
+                stored: stored_digest,
                 expected: expected_digest,
-                actual: stored_digest,
             });
         }
+
         Ok(Some(persisted))
     }
 
@@ -321,11 +330,11 @@ impl AttestationLedger {
         expires_at: i64,
         next_state: PersistedFormalState,
     ) -> Result<(), LedgerError> {
-        let safety_e6 = Self::checked_u64_to_i64(next_state.state.safety_e6, "safety_e6")?;
-        let utility_e6 = Self::checked_u64_to_i64(next_state.state.utility_e6, "utility_e6")?;
+        let safety_e6 = Self::u64_to_sqlite_i64("safety_e6", next_state.state.safety_e6)?;
+        let utility_e6 = Self::u64_to_sqlite_i64("utility_e6", next_state.state.utility_e6)?;
         let capability_e6 =
-            Self::checked_u64_to_i64(next_state.state.capability_e6, "capability_e6")?;
-        let violations = Self::checked_u64_to_i64(next_state.violations, "violations")?;
+            Self::u64_to_sqlite_i64("capability_e6", next_state.state.capability_e6)?;
+        let violations = Self::u64_to_sqlite_i64("violations", next_state.violations)?;
 
         let mut conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let tx = conn.transaction()?;
@@ -374,12 +383,18 @@ impl AttestationLedger {
         Ok(())
     }
 
-    fn checked_u64_to_i64(value: u64, field: &'static str) -> Result<i64, LedgerError> {
-        i64::try_from(value).map_err(|_| LedgerError::IntegerRangeViolation { field })
+    fn u64_to_sqlite_i64(field: &'static str, value: u64) -> Result<i64, LedgerError> {
+        i64::try_from(value).map_err(|_| LedgerError::IntegerRangeViolation {
+            field,
+            value: value.to_string(),
+        })
     }
 
-    fn checked_i64_to_u64(value: i64, field: &'static str) -> Result<u64, LedgerError> {
-        u64::try_from(value).map_err(|_| LedgerError::IntegerRangeViolation { field })
+    fn sqlite_i64_to_u64(field: &'static str, value: i64) -> Result<u64, LedgerError> {
+        u64::try_from(value).map_err(|_| LedgerError::IntegerRangeViolation {
+            field,
+            value: value.to_string(),
+        })
     }
 
     fn state_digest(scope: &str, state: &PersistedFormalState) -> Digest32 {

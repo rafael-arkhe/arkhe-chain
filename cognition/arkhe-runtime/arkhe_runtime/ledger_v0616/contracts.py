@@ -87,6 +87,15 @@ ADVERSARIAL_ATTESTATION_KEYS: frozenset[str] = frozenset(
 )
 H173_H184_CHECK_IDS: tuple[str, ...] = tuple(f"H-{idx}" for idx in range(173, 185))
 CANONICAL_H173_H184_IDS: frozenset[str] = frozenset(H173_H184_CHECK_IDS)
+# Invariante contratual de base de sequência contígua (`base_segment_id >= 0`):
+# - Ledgers nativos (`REGISTERED_CLEAN`) ou recuperados do segmento 0 preservam
+#   `base_segment_id == 0`, rejeitando cabeçalho `SegmentCheckpoint` no segmento 0
+#   e exigindo segmentos arquivados contíguos `0..M-1`.
+# - Ledgers recuperados de segmentos rotacionados (`CLEAN_VERIFIED` / `APPROVED`
+#   com `SegmentCheckpoint` herdado de `source_ledger_id` e `segment_id = K >= 1`)
+#   mantêm sequência contígua `base_segment_id .. base_segment_id + M` (sem lacunas),
+#   com o primeiro segmento preservando `source_ledger_id` e todos os segmentos
+#   subsequentes (`seg_idx >= 1`) vinculados exclusivamente a `anchor_entry["ledger_id"]`.
 CANONICAL_FAULT_BOUNDARY_IDS: frozenset[str] = frozenset(
     {
         "recovery:AFTER_STARTED",
@@ -1200,7 +1209,16 @@ class AnchorAuthorityServiceProtocol(Protocol):
 
 @runtime_checkable
 class LedgerV0616Protocol(Protocol):
-    """Contrato operacional público do LedgerV0616 (H-172)."""
+    """Contrato operacional público do LedgerV0616 (H-172).
+
+    Invariante de encadeamento multi-segmento:
+      - Ledgers nativos mantêm base de sequência `base_segment_id = 0` (`0..M`).
+      - Ledgers recuperados de segmentos rotacionados (`segment_id = K >= 1`,
+        status `CLEAN_VERIFIED` / `APPROVED`) mantêm base contígua explícita
+        `base_segment_id .. base_segment_id + M`, validando o `SegmentCheckpoint`
+        inicial herdado (`source_ledger_id`) e exigindo `anchor_entry["ledger_id"]`
+        nos segmentos rotacionados subsequentes sem lacunas.
+    """
 
     persist_path: str
     max_events_per_segment: int

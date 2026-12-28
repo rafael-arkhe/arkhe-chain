@@ -1252,12 +1252,12 @@ async fn handle_connection(
                                 Err(
                                     err @ (VerifierError::Ledger(LedgerError::Sqlite(_))
                                     | VerifierError::Ledger(LedgerError::LockPoisoned)
-                                    | VerifierError::Ledger(LedgerError::StateIntegrityViolation {
-                                        ..
-                                    })
-                                    | VerifierError::Ledger(LedgerError::IntegerRangeViolation {
-                                        ..
-                                    })),
+                                    | VerifierError::Ledger(
+                                        LedgerError::StateIntegrityViolation { .. },
+                                    )
+                                    | VerifierError::Ledger(
+                                        LedgerError::IntegerRangeViolation { .. },
+                                    )),
                                 ) => AttestationIpcResponse::fail_closed(
                                     AttestationIpcErrorCode::LedgerPersistenceIo,
                                     err.to_string(),
