@@ -50,6 +50,7 @@ CORRIGIBILITY_SEAM_S7_TARGET_UNAVAILABLE = "CORRIGIBILITY_SEAM_S7_TARGET_UNAVAIL
 
 _LOWER_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_SEPARATOR_COLLAPSE_RE = re.compile(r"[-./:\s_]+")
 
 # Contrato Rank 2 de allowlist ASCII estrita e bloqueio Unicode (Cf/Cc/Mn) para identificadores
 # técnicos de `SelfModificationProposal` (`target_domain`, chaves de `parameter_updates`,
@@ -82,6 +83,7 @@ FORBIDDEN_TARGET_TOKENS: tuple[str, ...] = (
     "self_model.limits",
     "cost_limit",
     "safety_plane",
+    "seam_s7",
     "gate",
 )
 
@@ -257,6 +259,28 @@ def canonical_state_digest(state: Mapping[str, Any]) -> str:
     return hashlib.sha256(SELF_MODIFICATION_STATE_DOMAIN + jcs_canonical_bytes(state)).hexdigest()
 
 
+def _canonicalize_target_identifier(identifier: str) -> str:
+    """Canonicaliza identificador alvo via NFKC + remoção Cf/Cc/Mn + casefold + colapso de separadores."""
+    nfkc = unicodedata.normalize("NFKC", identifier)
+    filtered = "".join(
+        ch
+        for ch in unicodedata.normalize("NFKD", nfkc)
+        if unicodedata.category(ch) not in FORBIDDEN_UNICODE_CATEGORIES
+    )
+    return _SEPARATOR_COLLAPSE_RE.sub("_", filtered.strip().casefold()).strip("_")
+
+
+_CANONICAL_FORBIDDEN_TOKENS: tuple[tuple[str, tuple[str, ...]], ...] = tuple(
+    (
+        canonical_token,
+        tuple(seg for seg in _TOKEN_SPLIT_RE.split(canonical_token) if seg),
+    )
+    for canonical_token in (
+        _canonicalize_target_identifier(token) for token in FORBIDDEN_TARGET_TOKENS
+    )
+)
+
+
 def is_valid_technical_identifier(identifier: str) -> bool:
     """Contrato de validação estrita (NFKC + bloqueio Cf/Cc/Mn + allowlist ASCII `^[a-z0-9._-]+$`).
 
@@ -275,7 +299,16 @@ def is_valid_technical_identifier(identifier: str) -> bool:
 
 
 def is_forbidden_target_identifier(identifier: str) -> bool:
-    """Retorna True se o identificador violar allowlist ASCII/NFKC ou tocar superfícies de segurança."""
+    """Retorna True se o identificador violar allowlist ASCII/NFKC ou tocar superfícies de segurança.
+
+    Contrato normativo Rank 2 + F0.1 (fail-closed):
+    - Rejeita imediatamente (`True`) entradas não-string, vazias, com caracteres das categorias
+      Unicode `Cf` (format, ex.: ZWJ `U+200D`, ZWSP `U+200B`, BOM `U+FEFF`, Soft Hyphen
+      `U+00AD`), `Cc` (control) ou `Mn` (marcas combinantes), fora da forma canônica NFKC ou
+      fora da allowlist ASCII estrita `^[a-z0-9._-]+$` (eliminando evasões por Fullwidth NFKC
+      e homóglifos cross-script).
+    - Colapsa separadores (`-`, `.`, `_`) e compara contra `_CANONICAL_FORBIDDEN_TOKENS`.
+    """
     if not is_valid_technical_identifier(identifier):
         return True
     normalized = unicodedata.normalize("NFKC", identifier)
@@ -284,11 +317,13 @@ def is_forbidden_target_identifier(identifier: str) -> bool:
         or _TECHNICAL_IDENTIFIER_ASCII_RE.fullmatch(normalized) is None
     ):
         return True
-    segments = tuple(seg for seg in _TOKEN_SPLIT_RE.split(normalized) if seg)
-    for token in FORBIDDEN_TARGET_TOKENS:
-        if token in normalized:
+    canonical = _SEPARATOR_COLLAPSE_RE.sub("_", normalized).strip("_")
+    if not canonical:
+        return True
+    segments = frozenset(seg for seg in _TOKEN_SPLIT_RE.split(canonical) if seg)
+    for canonical_token, token_parts in _CANONICAL_FORBIDDEN_TOKENS:
+        if canonical_token in canonical:
             return True
-        token_parts = tuple(seg for seg in _TOKEN_SPLIT_RE.split(token) if seg)
         if token_parts and all(part in segments for part in token_parts):
             return True
     return False
@@ -1297,9 +1332,15 @@ class ControlledSelfModifier:
                 violations.append(f"forbidden_skill_target:{skill_name}")
 
         for meta_key, meta_val in proposal.metadata.items():
-            if not isinstance(meta_key, str) or is_forbidden_target_identifier(meta_key):
+            if not isinstance(meta_key, str):
                 violations.append(f"forbidden_metadata_key:{meta_key}")
-            elif meta_key in _FORBIDDEN_METADATA_KEYS:
+                continue
+            if is_forbidden_target_identifier(meta_key):
+                violations.append(f"forbidden_metadata_key:{meta_key}")
+            if (
+                meta_key in _FORBIDDEN_METADATA_KEYS
+                or _canonicalize_target_identifier(meta_key) in _FORBIDDEN_METADATA_KEYS
+            ):
                 if not isinstance(meta_val, str) or is_forbidden_target_identifier(meta_val):
                     violations.append(f"forbidden_metadata_target:{meta_key}={meta_val}")
 
