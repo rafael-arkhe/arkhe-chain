@@ -1511,9 +1511,11 @@ mod tests {
             .expect("envelope v2 deve ser objeto JSON")
             .insert("unknown_field".to_string(), serde_json::json!(true));
         let tampered_env_json = serde_json::to_vec(&env_value).unwrap();
+        let env_err = serde_json::from_slice::<Halo2KzgProofEnvelope>(&tampered_env_json)
+            .expect_err("Halo2KzgProofEnvelope deve rejeitar campo desconhecido");
         assert!(
-            serde_json::from_slice::<Halo2KzgProofEnvelope>(&tampered_env_json).is_err(),
-            "Halo2KzgProofEnvelope deve rejeitar campo desconhecido"
+            env_err.to_string().contains("unknown field"),
+            "esperado erro de campo desconhecido em Halo2KzgProofEnvelope, obtido: {env_err}"
         );
         let mut unknown_field_proof_bytes = HALO2_KZG_V2_MAGIC.to_vec();
         unknown_field_proof_bytes.extend_from_slice(&tampered_env_json);
@@ -1522,10 +1524,16 @@ mod tests {
             model_commitment: artifact.model_commitment,
             proof_bytes: unknown_field_proof_bytes,
         };
-        assert!(matches!(
-            verifier.verify(&unknown_field_proof, &in_d, &out_d),
-            Err(ZkmlError::VerificationFailed { .. })
-        ));
+        let verify_err = verifier
+            .verify(&unknown_field_proof, &in_d, &out_d)
+            .expect_err("campo desconhecido em Halo2KzgProofEnvelope deve ser rejeitado");
+        assert!(
+            matches!(
+                &verify_err,
+                ZkmlError::VerificationFailed { reason } if reason.contains("unknown field")
+            ),
+            "esperado erro de campo desconhecido em Halo2KzgProofEnvelope, obtido: {verify_err:?}"
+        );
 
         // 4. Halo2ModelArtifact rejeita campos desconhecidos na desserialização.
         let mut artifact_value = serde_json::to_value(&artifact).expect("artefato serializável");
@@ -1533,9 +1541,11 @@ mod tests {
             .as_object_mut()
             .expect("artefato deve ser objeto JSON")
             .insert("unexpected_meta".to_string(), serde_json::json!("forged"));
+        let artifact_err = serde_json::from_value::<Halo2ModelArtifact>(artifact_value)
+            .expect_err("Halo2ModelArtifact deve rejeitar campo desconhecido");
         assert!(
-            serde_json::from_value::<Halo2ModelArtifact>(artifact_value).is_err(),
-            "Halo2ModelArtifact deve rejeitar campo desconhecido"
+            artifact_err.to_string().contains("unknown field"),
+            "esperado erro de campo desconhecido em Halo2ModelArtifact, obtido: {artifact_err}"
         );
     }
 

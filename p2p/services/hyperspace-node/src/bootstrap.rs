@@ -13,10 +13,12 @@ use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+
+/// Tamanho máximo aceito para manifestos JSON de bootstrap e comitê (1 MiB).
+pub const MAX_BOOTSTRAP_CONFIG_BYTES: usize = 1024 * 1024;
 
 /// Nome padrão da variável de ambiente para o caminho do manifesto JSON de bootstrap P2P.
 pub const BOOTSTRAP_CONFIG_PATH_ENV: &str = "HYPERSPACE_BOOTSTRAP_CONFIG_PATH";
@@ -212,11 +214,17 @@ impl HyperspaceBootstrapConfig {
     /// Lê e valida um manifesto de bootstrap JSON a partir de `path` (comportamento fail-closed).
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, BootstrapConfigError> {
         let path_ref = path.as_ref();
-        let content = fs::read_to_string(path_ref).map_err(|source| BootstrapConfigError::Io {
+        let bytes =
+            arkhe_core::read_regular_file_bounded(path_ref, MAX_BOOTSTRAP_CONFIG_BYTES, false)
+                .map_err(|source| BootstrapConfigError::Io {
+                    path: path_ref.to_path_buf(),
+                    source,
+                })?;
+        let content = std::str::from_utf8(&bytes).map_err(|err| BootstrapConfigError::Io {
             path: path_ref.to_path_buf(),
-            source,
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
         })?;
-        Self::from_json_str(&content)
+        Self::from_json_str(content)
     }
 
     /// Faz o parsing e a validação estrita de um manifesto de bootstrap JSON.
@@ -354,11 +362,17 @@ impl CommitteeManifest {
     /// Lê e valida um manifesto JSON de comitê Mysticeti a partir de `path` (comportamento fail-closed).
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, BootstrapConfigError> {
         let path_ref = path.as_ref();
-        let content = fs::read_to_string(path_ref).map_err(|source| BootstrapConfigError::Io {
+        let bytes =
+            arkhe_core::read_regular_file_bounded(path_ref, MAX_BOOTSTRAP_CONFIG_BYTES, false)
+                .map_err(|source| BootstrapConfigError::Io {
+                    path: path_ref.to_path_buf(),
+                    source,
+                })?;
+        let content = std::str::from_utf8(&bytes).map_err(|err| BootstrapConfigError::Io {
             path: path_ref.to_path_buf(),
-            source,
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
         })?;
-        Self::from_json_str(&content)
+        Self::from_json_str(content)
     }
 
     /// Faz o parsing e a validação estrita de um mapa JSON `node_id -> mldsa65_pubkey_hex`.
@@ -649,5 +663,72 @@ mod tests {
             HyperspaceBootstrapConfig::from_json_str(&dup_list_json.to_string()),
             Err(BootstrapConfigError::InvalidValidator { .. })
         ));
+    }
+
+    #[test]
+    fn test_bootstrap_from_file_rejects_symlink_and_oversized_manifest() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-hyperspace-bootstrap-bounded-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let valid_path = dir.join("bootstrap.json");
+        std::fs::write(&valid_path, r#"{}"#).unwrap();
+        HyperspaceBootstrapConfig::from_file(&valid_path)
+            .expect("manifesto regular válido dentro do limite deve ser aceito");
+
+        // 1. Manifesto acima de MAX_BOOTSTRAP_CONFIG_BYTES deve falhar fechado.
+        let oversized_path = dir.join("oversized.json");
+        let oversized_file = std::fs::File::create(&oversized_path).unwrap();
+        oversized_file
+            .set_len((MAX_BOOTSTRAP_CONFIG_BYTES as u64) + 1)
+            .unwrap();
+        let oversized_err = HyperspaceBootstrapConfig::from_file(&oversized_path)
+            .expect_err("manifesto de bootstrap acima do limite deve ser rejeitado");
+        assert!(
+            matches!(
+                oversized_err,
+                BootstrapConfigError::Io { ref source, .. }
+                    if source.kind() == std::io::ErrorKind::InvalidData
+            ),
+            "esperado BootstrapConfigError::Io(InvalidData), obtido {oversized_err:?}"
+        );
+        let oversized_committee_err = CommitteeManifest::from_file(&oversized_path)
+            .expect_err("manifesto de comitê acima do limite deve ser rejeitado");
+        assert!(
+            matches!(
+                oversized_committee_err,
+                BootstrapConfigError::Io { ref source, .. }
+                    if source.kind() == std::io::ErrorKind::InvalidData
+            ),
+            "esperado BootstrapConfigError::Io(InvalidData), obtido {oversized_committee_err:?}"
+        );
+
+        // 2. Symlink para manifesto válido deve falhar fechado via O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_path = dir.join("bootstrap-link.json");
+            symlink(&valid_path, &sym_path).unwrap();
+            let sym_err = HyperspaceBootstrapConfig::from_file(&sym_path)
+                .expect_err("symlink de manifesto deve ser rejeitado");
+            assert!(
+                matches!(
+                    sym_err,
+                    BootstrapConfigError::Io { ref source, .. }
+                        if source.kind() == std::io::ErrorKind::InvalidInput
+                ),
+                "esperado BootstrapConfigError::Io(InvalidInput), obtido {sym_err:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

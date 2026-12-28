@@ -9,6 +9,8 @@
 export const USF_NO_SECURITY_AUTHORITY_LABEL = 'Sem autoridade de segurança' as const;
 export const USF_POLICY_ENGINE_ID = 'USF-FND-003' as const;
 export const USF_FREEZE_GATE_STATUS = 'NOT_AUTHORIZED' as const;
+export const USF_ORIGINAL_RC4_SOURCE_STATUS = 'NOT_RECOVERED' as const;
+export const USF_P7_BRIDGE_SCHEMA_VERSION = 'usf.p7-repo-snapshot.v1' as const;
 export const USF_CONTRACT_VERSION = 'USF-FILESYSTEM-HIERARCHY-CONTRACT-v0.2-draft' as const;
 export const USF_CONFORMANCE_SUITE_VERSION = 'USF-UCC-CONFORMANCE-TESTPLAN-v0.1' as const;
 export const USF_HYBRID_SIG_PROFILE = 'USF-HYBRID-SIG-01' as const;
@@ -1452,6 +1454,14 @@ export const USF_RPC_CRITERIA: readonly UsfRpcCriterion[] = [
 ] as const;
 
 /**
+ * Indica em tempo/espaço constantes se há filtro de categoria ativo (diferente de 'ALL')
+ * ou termo de busca não vazio nas listagens do USF Studio.
+ */
+export function hasActiveUsfListFilters(categoryFilter: string, search: string): boolean {
+  return categoryFilter !== 'ALL' || /\S/.test(search);
+}
+
+/**
  * Filtra os 25 laboratórios canônicos por família (A–F ou ALL) e termo de busca.
  */
 export function filterUsfLabs(
@@ -1878,5 +1888,105 @@ export function simulateRpcValidation(scenario: UsfRpcValidationScenario): UsfRp
     accepted: false,
     code: 'RPC_IDEMPOTENCY_CONFLICT',
     message: 'REJECT · RPC_IDEMPOTENCY_CONFLICT (RPC-007): payload_digest diverge do registro durável.',
+  };
+}
+
+export type UsfSchemaRegistryItem = {
+  readonly id: string;
+  readonly file: string;
+  readonly title: string;
+  readonly role: string;
+  readonly expected_sha256: string;
+  readonly actual_sha256: string;
+  readonly verified: boolean;
+};
+
+export type UsfArchitectureCrateRef = {
+  readonly crate_name: string;
+  readonly canonical_path: string;
+  readonly layer: string;
+};
+
+export type UsfP7RepositorySnapshot = {
+  readonly schema_version: typeof USF_P7_BRIDGE_SCHEMA_VERSION;
+  readonly ui_authority: typeof USF_NO_SECURITY_AUTHORITY_LABEL;
+  readonly authority_engine: typeof USF_POLICY_ENGINE_ID;
+  readonly freeze_gate: typeof USF_FREEZE_GATE_STATUS;
+  readonly original_rc4_source_127ed848: typeof USF_ORIGINAL_RC4_SOURCE_STATUS;
+  readonly canonical_labs_count: number;
+  readonly schema_registry: {
+    readonly registry_version: string;
+    readonly draft: string;
+    readonly offline_resolution_mode: string;
+    readonly network_fetch_allowed: boolean;
+    readonly contract_schema_count: number;
+    readonly total_schemas: number;
+    readonly all_digests_verified: boolean;
+    readonly entries: readonly UsfSchemaRegistryItem[];
+  };
+  readonly rc4_canon: {
+    readonly profile_version: string;
+    readonly message_count: number;
+    readonly enum_count: number;
+    readonly reconstructed_proto_sha256: string;
+    readonly reconstructed_proto_matches_expected: boolean;
+    readonly original_rc4_source_127ed848: typeof USF_ORIGINAL_RC4_SOURCE_STATUS;
+    readonly freeze_gate: typeof USF_FREEZE_GATE_STATUS;
+  };
+  readonly architecture_registry_crates: readonly UsfArchitectureCrateRef[];
+  readonly snapshot_digest: string;
+};
+
+export type UsfAuditArtifactBundle = {
+  readonly schema: 'usf.p7-audit-artifact.v1';
+  readonly ui_authority: typeof USF_NO_SECURITY_AUTHORITY_LABEL;
+  readonly authority_engine: typeof USF_POLICY_ENGINE_ID;
+  readonly freeze_gate: typeof USF_FREEZE_GATE_STATUS;
+  readonly original_rc4_source_127ed848: typeof USF_ORIGINAL_RC4_SOURCE_STATUS;
+  readonly contract_version: typeof USF_CONTRACT_VERSION;
+  readonly active_view: UsfViewId;
+  readonly canonical_labs_count: number;
+  readonly conformance_report: UsfConformanceReport;
+  readonly repository_snapshot: UsfP7RepositorySnapshot | null;
+};
+
+const VALID_USF_VIEW_IDS: ReadonlySet<UsfViewId> = new Set(USF_VIEWS.map(view => view.id));
+
+/**
+ * Resolve o parâmetro `?view=` de `/usf` de forma fechada (fallback para `'workspace'`).
+ */
+export function resolveUsfViewId(raw?: string | null): UsfViewId {
+  if (!raw) return 'workspace';
+  const normalized = raw.trim().toLowerCase() as UsfViewId;
+  return VALID_USF_VIEW_IDS.has(normalized) ? normalized : 'workspace';
+}
+
+/**
+ * Constrói o caminho canônico de deep-link para uma das 9 visões do USF P7 Studio.
+ */
+export function buildUsfViewHref(view: UsfViewId): string {
+  return view === 'workspace' ? '/usf' : `/usf?view=${encodeURIComponent(view)}`;
+}
+
+/**
+ * Constrói o pacote JSON determinístico de auditoria USF P7 para exportação no Arkhe-Intra,
+ * preservando estritamente todos os portões normativos ativos.
+ */
+export function buildUsfAuditArtifactBundle(input: {
+  readonly activeView: UsfViewId;
+  readonly conformanceReport: UsfConformanceReport;
+  readonly repositorySnapshot: UsfP7RepositorySnapshot | null;
+}): UsfAuditArtifactBundle {
+  return {
+    schema: 'usf.p7-audit-artifact.v1',
+    ui_authority: USF_NO_SECURITY_AUTHORITY_LABEL,
+    authority_engine: USF_POLICY_ENGINE_ID,
+    freeze_gate: USF_FREEZE_GATE_STATUS,
+    original_rc4_source_127ed848: USF_ORIGINAL_RC4_SOURCE_STATUS,
+    contract_version: USF_CONTRACT_VERSION,
+    active_view: input.activeView,
+    canonical_labs_count: USF_LABS.length,
+    conformance_report: input.conformanceReport,
+    repository_snapshot: input.repositorySnapshot,
   };
 }
