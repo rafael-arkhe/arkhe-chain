@@ -264,6 +264,8 @@ jobs:
         run: pnpm install --frozen-lockfile --filter @arkhe/tokens... --filter @arkhe/intra...
       - name: Run ESLint and TypeScript typecheck (@arkhe/intra)
         run: pnpm --filter @arkhe/intra run lint && pnpm --filter @arkhe/intra typecheck
+      - name: Run Playwright determinism lint (e2e)
+        run: pnpm test:e2e:lint
       - name: Build workspace prerequisites and @arkhe/intra
         run: |
           pnpm --filter @arkhe/tokens build

@@ -39,6 +39,9 @@ spec:
         - podSelector:
             matchLabels:
               cnpg.io/poolerName: arkhe-postgres-pooler-rw
+        - podSelector:
+            matchLabels:
+              cnpg.io/poolerName: arkhe-postgres-pooler-ro
       ports:
         - protocol: TCP
           port: 6432
