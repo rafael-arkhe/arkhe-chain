@@ -2589,4 +2589,3 @@ def test_issue_authority_token_rejects_non_finite_issued_at_with_authority_token
                 private_key_hex=l8_priv,
                 shadow_only=True,
             )
-
