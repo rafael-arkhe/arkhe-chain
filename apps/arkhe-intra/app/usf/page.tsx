@@ -1,7 +1,7 @@
 'use client';
 
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import {
   Download,
@@ -20,6 +20,7 @@ import {
   advanceRpcIdempotencyStep,
   buildConformanceReport,
   buildUsfAuditArtifactBundle,
+  buildUsfViewHref,
   buildXcfReviewSummaryJson,
   detectDependencyCycles,
   evaluateTemporaryCleanup,
@@ -163,6 +164,7 @@ const LAB_FAMILIES: ReadonlyArray<{ code: UsfFamilyCode; title: string }> = [
 ];
 
 function UsfUnifiedStudioContent() {
+  const router = useRouter();
   const searchParams = useSearchParams();
   const requestedView = resolveUsfViewId(searchParams.get('view'));
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
@@ -527,6 +529,7 @@ function UsfUnifiedStudioContent() {
                 className="usf-tab"
                 onClick={() => {
                   setActiveView(view.id);
+                  router.replace(buildUsfViewHref(view.id), { scroll: false });
                   setLiveMessage(`Visão alterada para ${view.title}.`);
                 }}
               >
