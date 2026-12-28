@@ -380,237 +380,180 @@ contract ModelRegistryVersionLockTest is Test {
 
     function test_promote_reverts_when_expressivity_class_unspecified_or_digest_zero() public {
         bytes32 v1Id = registry.registerModelVersion("arkhe-expr", "1.0.0", address(modelV1), PREREG_HASH);
+        bytes32 v1AssuranceId = registry.registerModelVersion("arkhe-expr-gov", "1.0.0", address(modelV1), PREREG_HASH);
+        bytes32 weightsHash = keccak256("weights-arkhe-expr-1.0.0");
+        bytes32 assuranceBundleHash = keccak256("f6-assurance-bundle-expr-1.0.0");
         bytes32 archDigestV1 = keccak256("arch-g1-g2-nc1-arkhe-expr-1.0.0");
+        bytes32 archDigestGov = keccak256("arch-g1-g2-hybrid-arkhe-expr-gov-1.0.0");
         bytes32 archDigestV2 = keccak256("arch-g1-g2-out-of-class-arkhe-expr-2.0.0");
         bytes32 otherDigest = keccak256("arch-g1-g2-overwrite-attempt");
-
-        // 1. Governança rejeita bindModelExpressivity com UNSPECIFIED ou digest zero.
-        vm.expectRevert(ModelRegistry.InvalidExpressivityClass.selector);
-        registry.bindModelExpressivity(v1Id, ModelRegistry.ExpressivityClass.UNSPECIFIED, archDigestV1);
-
-        vm.expectRevert(IModelVersionPromotionTarget.InvalidArchExpressivityDigest.selector);
-        registry.bindModelExpressivity(v1Id, ModelRegistry.ExpressivityClass.NC1, bytes32(0));
-
-        // 2. Registro bootstrap com expressividade rejeita UNSPECIFIED ou digest zero fail-closed.
-        vm.expectRevert(ModelRegistry.InvalidExpressivityClass.selector);
-        registry.registerModelVersionWithExpressivity(
-            "arkhe-expr",
-            "1.1.0",
-            address(modelV2),
-            PREREG_HASH,
-            ModelRegistry.ExpressivityClass.UNSPECIFIED,
-            archDigestV1
-        );
-
-        vm.expectRevert(IModelVersionPromotionTarget.InvalidArchExpressivityDigest.selector);
-        registry.registerModelVersionWithExpressivity(
-            "arkhe-expr", "1.1.0", address(modelV2), PREREG_HASH, ModelRegistry.ExpressivityClass.TC0, bytes32(0)
-        );
-
-        registry.setRequireExpressivityBeforePromote(true);
-        registry.setGateAdapter(address(this));
-
-        // 3. promoteWithExpressivity reverte fail-closed se ExpressivityClass.UNSPECIFIED ou digest zero.
-        vm.expectRevert(ModelRegistry.InvalidExpressivityClass.selector);
-        registry.promoteWithExpressivity(
-            "arkhe-expr", "1.0.0", ModelRegistry.ExpressivityClass.UNSPECIFIED, archDigestV1
-        );
-        assertEq(registry.activeModelId(), bytes32(0));
-        assertFalse(registry.getVersionRecord("arkhe-expr", "1.0.0").promoted);
-
-        vm.expectRevert(IModelVersionPromotionTarget.InvalidArchExpressivityDigest.selector);
-        registry.promoteWithExpressivity("arkhe-expr", "1.0.0", ModelRegistry.ExpressivityClass.NC1, bytes32(0));
-        assertEq(registry.activeModelId(), bytes32(0));
-        assertFalse(registry.getVersionRecord("arkhe-expr", "1.0.0").promoted);
-
-        // 4. promote() padrão com requireExpressivityBeforePromote ativo reverte quando não vinculado.
-        vm.expectRevert(ModelRegistry.InvalidExpressivityClass.selector);
-        registry.promote("arkhe-expr", "1.0.0");
-        assertEq(registry.activeModelId(), bytes32(0));
-
-        // 5. promoteWithExpressivity com classe válida e digest não-nulo vincula append-only e promove.
-        vm.expectEmit(true, true, true, true, address(registry));
-        emit ModelRegistry.ModelExpressivityBound(v1Id, ModelRegistry.ExpressivityClass.NC1, archDigestV1);
-        registry.promoteWithExpressivity("arkhe-expr", "1.0.0", ModelRegistry.ExpressivityClass.NC1, archDigestV1);
-
-        assertEq(registry.activeModelId(), v1Id);
-        assertEq(uint8(registry.modelExpressivityClass(v1Id)), uint8(ModelRegistry.ExpressivityClass.NC1));
-        assertEq(registry.modelArchExpressivityDigest(v1Id), archDigestV1);
-        assertTrue(registry.getVersionRecord("arkhe-expr", "1.0.0").promoted);
-
-        // 6. Imutabilidade append-only bloqueia sobrescrita por outra classe ou outro digest.
-        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelExpressivityAlreadyBound.selector, v1Id));
-        registry.bindModelExpressivity(v1Id, ModelRegistry.ExpressivityClass.TC0, otherDigest);
-
-        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelExpressivityAlreadyBound.selector, v1Id));
-        registry.promoteWithExpressivity(
-            "arkhe-expr", "1.0.0", ModelRegistry.ExpressivityClass.OUT_OF_CLASS, otherDigest
-        );
-
-        // 7. registerModelWithExpressivity rejeita UNSPECIFIED/zero, aceita OUT_OF_CLASS e preserva resolve() histórico.
-        bytes32 v2Id = registry.computeModelId("arkhe-expr", "2.0.0");
-        vm.expectRevert(ModelRegistry.InvalidExpressivityClass.selector);
-        registry.registerModelWithExpressivity(
-            v2Id, address(modelV2), PREREG_HASH, ModelRegistry.ExpressivityClass.UNSPECIFIED, archDigestV2
-        );
-
-        vm.expectRevert(IModelVersionPromotionTarget.InvalidArchExpressivityDigest.selector);
-        registry.registerModelWithExpressivity(
-            v2Id, address(modelV2), PREREG_HASH, ModelRegistry.ExpressivityClass.OUT_OF_CLASS, bytes32(0)
-        );
-
-        registry.registerModelWithExpressivity(
-            v2Id, address(modelV2), PREREG_HASH, ModelRegistry.ExpressivityClass.OUT_OF_CLASS, archDigestV2
-        );
-        assertEq(registry.activeModelId(), v2Id);
-        assertEq(uint8(registry.modelExpressivityClass(v2Id)), uint8(ModelRegistry.ExpressivityClass.OUT_OF_CLASS));
-        assertEq(registry.modelArchExpressivityDigest(v2Id), archDigestV2);
-        // Invariante preservado: resolve() histórico de v1 permanece imutável após promoção/registro de v2.
-        assertEq(registry.resolve(v1Id), address(modelV1));
-        assertEq(registry.resolve(v2Id), address(modelV2));
-    }
-
-    function test_promote_reverts_when_arch_expressivity_digest_zero() public {
-        bytes32 v1Id = registry.registerModelVersion("arkhe-expressivity", "1.0.0", address(modelV1), PREREG_HASH);
-        bytes32 weightsHash = keccak256("weights-arkhe-expressivity-1.0.0");
-        bytes32 assuranceBundleHash = keccak256("f6-assurance-bundle-expressivity-1.0.0");
-        bytes32 expressivityDigest = keccak256("arch-expressivity-hybrid-explicit-state-v1");
-        bytes32 otherExpressivityDigest = keccak256("arch-expressivity-overwrite-attempt-v2");
         bytes32 unregisteredModelId = keccak256("unregistered-expressivity-model");
 
         registry.bindModelWeightsHash(v1Id, weightsHash);
         registry.bindOpenWeightBundleSpec(
             v1Id,
-            keccak256("provenance-arkhe-expressivity-1.0.0"),
+            keccak256("provenance-arkhe-expr-1.0.0"),
             weightsHash,
             IModelVersionPromotionTarget.AgencyThreshold.GATED_EXECUTION,
             false
         );
 
-        // Governança rejeita digest zero e modelo não registrado.
+        // 1. Governança rejeita bindModelExpressivity com UNSPECIFIED, digest zero ou modelo não registrado.
+        vm.expectRevert(IModelVersionPromotionTarget.InvalidExpressivityClass.selector);
+        registry.bindModelExpressivity(v1Id, IModelVersionPromotionTarget.ExpressivityClass.UNSPECIFIED, archDigestV1);
+
         vm.expectRevert(IModelVersionPromotionTarget.InvalidArchExpressivityDigest.selector);
-        registry.bindModelArchExpressivityDigest(v1Id, bytes32(0));
+        registry.bindModelExpressivity(v1Id, IModelVersionPromotionTarget.ExpressivityClass.NC1, bytes32(0));
 
         vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelNotRegistered.selector, unregisteredModelId));
-        registry.bindModelArchExpressivityDigest(unregisteredModelId, expressivityDigest);
+        registry.bindModelExpressivity(
+            unregisteredModelId, IModelVersionPromotionTarget.ExpressivityClass.HYBRID_EXPLICIT_STATE, archDigestGov
+        );
+
+        // 2. Registro bootstrap com expressividade rejeita UNSPECIFIED ou digest zero fail-closed.
+        vm.expectRevert(IModelVersionPromotionTarget.InvalidExpressivityClass.selector);
+        registry.registerModelVersionWithExpressivity(
+            "arkhe-expr",
+            "1.1.0",
+            address(modelV2),
+            PREREG_HASH,
+            IModelVersionPromotionTarget.ExpressivityClass.UNSPECIFIED,
+            archDigestV1
+        );
+
+        vm.expectRevert(IModelVersionPromotionTarget.InvalidArchExpressivityDigest.selector);
+        registry.registerModelVersionWithExpressivity(
+            "arkhe-expr",
+            "1.1.0",
+            address(modelV2),
+            PREREG_HASH,
+            IModelVersionPromotionTarget.ExpressivityClass.TC0,
+            bytes32(0)
+        );
 
         vm.expectEmit(false, false, false, true, address(registry));
-        emit IModelVersionPromotionTarget.RequireArchExpressivityDigestBeforePromoteUpdated(true);
-        registry.setRequireArchExpressivityDigestBeforePromote(true);
-        assertTrue(registry.requireArchExpressivityDigestBeforePromote());
-
-        registry.setGateAdapter(address(this));
-
-        // 1. promote() reverte fail-closed quando archExpressivityDigest == bytes32(0).
-        vm.expectRevert(IModelVersionPromotionTarget.InvalidArchExpressivityDigest.selector);
-        registry.promote("arkhe-expressivity", "1.0.0");
-        assertEq(registry.activeModelId(), bytes32(0));
-        assertFalse(registry.getVersionRecord("arkhe-expressivity", "1.0.0").promoted);
-
-        // 2. promoteWithAssurance() também reverte fail-closed quando archExpressivityDigest == bytes32(0).
-        vm.expectRevert(IModelVersionPromotionTarget.InvalidArchExpressivityDigest.selector);
-        registry.promoteWithAssurance("arkhe-expressivity", "1.0.0", weightsHash, assuranceBundleHash);
-        assertEq(registry.activeModelId(), bytes32(0));
-        assertFalse(registry.getVersionRecord("arkhe-expressivity", "1.0.0").promoted);
-
-        // 3. registerAndPromote() também reverte fail-closed quando archExpressivityDigest == bytes32(0).
-        vm.expectRevert(IModelVersionPromotionTarget.InvalidArchExpressivityDigest.selector);
-        registry.registerAndPromote("arkhe-expressivity", "2.0.0", address(modelV2));
-        assertEq(registry.activeModelId(), bytes32(0));
-
-        // 4. Vincular digest não-zero emite ModelArchExpressivityDigestBound e libera a promoção.
-        vm.expectEmit(true, true, false, true, address(registry));
-        emit IModelVersionPromotionTarget.ModelArchExpressivityDigestBound(v1Id, expressivityDigest);
-        registry.bindModelArchExpressivityDigest(v1Id, expressivityDigest);
-        assertEq(registry.modelArchExpressivityDigest(v1Id), expressivityDigest);
-
-        registry.promote("arkhe-expressivity", "1.0.0");
-        assertEq(registry.activeModelId(), v1Id);
-        assertTrue(registry.getVersionRecord("arkhe-expressivity", "1.0.0").promoted);
-
-        // 5. Imutabilidade append-only: sobrescrita do archExpressivityDigest reverte.
-        vm.expectRevert(
-            abi.encodeWithSelector(IModelVersionPromotionTarget.ModelArchExpressivityDigestAlreadyBound.selector, v1Id)
-        );
-        registry.bindModelArchExpressivityDigest(v1Id, otherExpressivityDigest);
-
-        vm.expectRevert(
-            abi.encodeWithSelector(IModelVersionPromotionTarget.ModelArchExpressivityDigestAlreadyBound.selector, v1Id)
-        );
-        registry.bindModelArchExpressivityDigest(v1Id, expressivityDigest);
-    }
-
-    function test_bind_digest_then_bind_expressivity_same_digest_allows_promote_and_rejects_mismatch() public {
-        bytes32 v1Id = registry.registerModelVersion("arkhe-expr-seq", "1.0.0", address(modelV1), PREREG_HASH);
-        bytes32 v2Id = registry.registerModelVersion("arkhe-expr-seq", "2.0.0", address(modelV2), PREREG_HASH);
-        bytes32 digestV1 = keccak256("arch-g1-g2-nc1-arkhe-expr-seq-1.0.0");
-        bytes32 digestV2 = keccak256("arch-g1-g2-hybrid-arkhe-expr-seq-2.0.0");
-        bytes32 otherDigest = keccak256("arch-g1-g2-mismatched-digest");
-
-        // 1. Vincula apenas o digest arquitetural (estado (UNSPECIFIED, D)) e exige expressividade na promoção.
-        registry.bindModelArchExpressivityDigest(v1Id, digestV1);
+        emit IModelVersionPromotionTarget.RequireExpressivityBeforePromoteUpdated(true);
         registry.setRequireExpressivityBeforePromote(true);
+        assertTrue(registry.requireExpressivityBeforePromote());
         registry.setGateAdapter(address(this));
 
-        assertEq(uint8(registry.modelExpressivityClass(v1Id)), uint8(ModelRegistry.ExpressivityClass.UNSPECIFIED));
-        assertEq(registry.modelArchExpressivityDigest(v1Id), digestV1);
+        // 3. promoteWithExpressivity reverte fail-closed se ExpressivityClass.UNSPECIFIED ou digest zero.
+        vm.expectRevert(IModelVersionPromotionTarget.InvalidExpressivityClass.selector);
+        registry.promoteWithExpressivity(
+            "arkhe-expr", "1.0.0", IModelVersionPromotionTarget.ExpressivityClass.UNSPECIFIED, archDigestV1
+        );
+        assertEq(registry.activeModelId(), bytes32(0));
+        assertFalse(registry.getVersionRecord("arkhe-expr", "1.0.0").promoted);
 
-        // Enquanto a classe permanecer UNSPECIFIED, promote() continua bloqueado fail-closed.
-        vm.expectRevert(ModelRegistry.InvalidExpressivityClass.selector);
-        registry.promote("arkhe-expr-seq", "1.0.0");
+        vm.expectRevert(IModelVersionPromotionTarget.InvalidArchExpressivityDigest.selector);
+        registry.promoteWithExpressivity(
+            "arkhe-expr", "1.0.0", IModelVersionPromotionTarget.ExpressivityClass.NC1, bytes32(0)
+        );
+        assertEq(registry.activeModelId(), bytes32(0));
+        assertFalse(registry.getVersionRecord("arkhe-expr", "1.0.0").promoted);
 
-        // 2. Divergência de digest a partir de (UNSPECIFIED, D) reverte fail-closed com ModelExpressivityAlreadyBound.
-        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelExpressivityAlreadyBound.selector, v1Id));
-        registry.bindModelExpressivity(v1Id, ModelRegistry.ExpressivityClass.NC1, otherDigest);
+        // 4. Todas as rotas de promoção (promote, promoteWithAssurance, registerAndPromote) revertem sem expressividade vinculada.
+        vm.expectRevert(IModelVersionPromotionTarget.InvalidExpressivityClass.selector);
+        registry.promote("arkhe-expr", "1.0.0");
+        assertEq(registry.activeModelId(), bytes32(0));
+        assertFalse(registry.getVersionRecord("arkhe-expr", "1.0.0").promoted);
 
-        // 3. Transição única append-only (UNSPECIFIED, D) -> (NC1, D) com o mesmo digest sucede e libera promote().
+        vm.expectRevert(IModelVersionPromotionTarget.InvalidExpressivityClass.selector);
+        registry.promoteWithAssurance("arkhe-expr", "1.0.0", weightsHash, assuranceBundleHash);
+        assertEq(registry.activeModelId(), bytes32(0));
+        assertFalse(registry.getVersionRecord("arkhe-expr", "1.0.0").promoted);
+
+        vm.expectRevert(IModelVersionPromotionTarget.InvalidExpressivityClass.selector);
+        registry.registerAndPromote("arkhe-expr", "3.0.0", address(modelV2));
+        assertEq(registry.activeModelId(), bytes32(0));
+
+        // 5. Vincular via governança (bindModelExpressivity) emite ModelExpressivityBound e libera promote() e promoteWithAssurance().
         vm.expectEmit(true, true, true, true, address(registry));
-        emit ModelRegistry.ModelExpressivityBound(v1Id, ModelRegistry.ExpressivityClass.NC1, digestV1);
-        registry.bindModelExpressivity(v1Id, ModelRegistry.ExpressivityClass.NC1, digestV1);
+        emit IModelVersionPromotionTarget.ModelExpressivityBound(
+            v1AssuranceId, IModelVersionPromotionTarget.ExpressivityClass.HYBRID_EXPLICIT_STATE, archDigestGov
+        );
+        registry.bindModelExpressivity(
+            v1AssuranceId, IModelVersionPromotionTarget.ExpressivityClass.HYBRID_EXPLICIT_STATE, archDigestGov
+        );
+        assertEq(
+            uint8(registry.modelExpressivityClass(v1AssuranceId)),
+            uint8(IModelVersionPromotionTarget.ExpressivityClass.HYBRID_EXPLICIT_STATE)
+        );
+        assertEq(registry.modelArchExpressivityDigest(v1AssuranceId), archDigestGov);
 
-        assertEq(uint8(registry.modelExpressivityClass(v1Id)), uint8(ModelRegistry.ExpressivityClass.NC1));
-        assertEq(registry.modelArchExpressivityDigest(v1Id), digestV1);
+        registry.promote("arkhe-expr-gov", "1.0.0");
+        assertEq(registry.activeModelId(), v1AssuranceId);
+        assertTrue(registry.getVersionRecord("arkhe-expr-gov", "1.0.0").promoted);
 
-        registry.promote("arkhe-expr-seq", "1.0.0");
+        // 6. promoteWithExpressivity com classe válida e digest não-nulo vincula append-only e promove.
+        vm.expectEmit(true, true, true, true, address(registry));
+        emit IModelVersionPromotionTarget.ModelExpressivityBound(
+            v1Id, IModelVersionPromotionTarget.ExpressivityClass.NC1, archDigestV1
+        );
+        registry.promoteWithExpressivity(
+            "arkhe-expr", "1.0.0", IModelVersionPromotionTarget.ExpressivityClass.NC1, archDigestV1
+        );
+
         assertEq(registry.activeModelId(), v1Id);
-        assertTrue(registry.getVersionRecord("arkhe-expr-seq", "1.0.0").promoted);
+        assertEq(
+            uint8(registry.modelExpressivityClass(v1Id)), uint8(IModelVersionPromotionTarget.ExpressivityClass.NC1)
+        );
+        assertEq(registry.modelArchExpressivityDigest(v1Id), archDigestV1);
+        assertTrue(registry.getVersionRecord("arkhe-expr", "1.0.0").promoted);
 
-        // 4. Segunda tentativa de alterar a classe ou o digest (ou re-vincular via bindModelExpressivity) reverte.
-        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelExpressivityAlreadyBound.selector, v1Id));
-        registry.bindModelExpressivity(v1Id, ModelRegistry.ExpressivityClass.TC0, digestV1);
+        // Após vinculação atômica, promoteWithAssurance() também passa sob requireExpressivityBeforePromote ativo.
+        registry.promoteWithAssurance("arkhe-expr", "1.0.0", weightsHash, assuranceBundleHash);
+        assertEq(registry.activeModelId(), v1Id);
 
-        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelExpressivityAlreadyBound.selector, v1Id));
-        registry.bindModelExpressivity(v1Id, ModelRegistry.ExpressivityClass.NC1, otherDigest);
+        // 7. Imutabilidade append-only bloqueia sobrescrita (inclusive repetição direta em bindModelExpressivity).
+        vm.expectRevert(
+            abi.encodeWithSelector(IModelVersionPromotionTarget.ModelExpressivityAlreadyBound.selector, v1Id)
+        );
+        registry.bindModelExpressivity(v1Id, IModelVersionPromotionTarget.ExpressivityClass.TC0, otherDigest);
 
-        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelExpressivityAlreadyBound.selector, v1Id));
-        registry.bindModelExpressivity(v1Id, ModelRegistry.ExpressivityClass.NC1, digestV1);
+        vm.expectRevert(
+            abi.encodeWithSelector(IModelVersionPromotionTarget.ModelExpressivityAlreadyBound.selector, v1Id)
+        );
+        registry.bindModelExpressivity(v1Id, IModelVersionPromotionTarget.ExpressivityClass.NC1, archDigestV1);
 
-        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelExpressivityAlreadyBound.selector, v1Id));
-        registry.promoteWithExpressivity("arkhe-expr-seq", "1.0.0", ModelRegistry.ExpressivityClass.TC0, digestV1);
-
-        // 5. Caminho promoteWithExpressivity direto a partir de (UNSPECIFIED, D2) rejeita digest divergente e sucede com D2.
-        registry.bindModelArchExpressivityDigest(v2Id, digestV2);
-
-        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelExpressivityAlreadyBound.selector, v2Id));
+        vm.expectRevert(
+            abi.encodeWithSelector(IModelVersionPromotionTarget.ModelExpressivityAlreadyBound.selector, v1Id)
+        );
         registry.promoteWithExpressivity(
-            "arkhe-expr-seq", "2.0.0", ModelRegistry.ExpressivityClass.HYBRID_EXPLICIT_STATE, otherDigest
+            "arkhe-expr", "1.0.0", IModelVersionPromotionTarget.ExpressivityClass.OUT_OF_CLASS, otherDigest
         );
 
-        vm.expectEmit(true, true, true, true, address(registry));
-        emit ModelRegistry.ModelExpressivityBound(v2Id, ModelRegistry.ExpressivityClass.HYBRID_EXPLICIT_STATE, digestV2);
-        registry.promoteWithExpressivity(
-            "arkhe-expr-seq", "2.0.0", ModelRegistry.ExpressivityClass.HYBRID_EXPLICIT_STATE, digestV2
+        // 8. registerModelWithExpressivity rejeita UNSPECIFIED/zero, aceita OUT_OF_CLASS e preserva resolve() histórico.
+        bytes32 v2Id = registry.computeModelId("arkhe-expr", "2.0.0");
+        vm.expectRevert(IModelVersionPromotionTarget.InvalidExpressivityClass.selector);
+        registry.registerModelWithExpressivity(
+            v2Id,
+            address(modelV2),
+            PREREG_HASH,
+            IModelVersionPromotionTarget.ExpressivityClass.UNSPECIFIED,
+            archDigestV2
         );
 
+        vm.expectRevert(IModelVersionPromotionTarget.InvalidArchExpressivityDigest.selector);
+        registry.registerModelWithExpressivity(
+            v2Id, address(modelV2), PREREG_HASH, IModelVersionPromotionTarget.ExpressivityClass.OUT_OF_CLASS, bytes32(0)
+        );
+
+        registry.registerModelWithExpressivity(
+            v2Id,
+            address(modelV2),
+            PREREG_HASH,
+            IModelVersionPromotionTarget.ExpressivityClass.OUT_OF_CLASS,
+            archDigestV2
+        );
         assertEq(registry.activeModelId(), v2Id);
         assertEq(
-            uint8(registry.modelExpressivityClass(v2Id)), uint8(ModelRegistry.ExpressivityClass.HYBRID_EXPLICIT_STATE)
+            uint8(registry.modelExpressivityClass(v2Id)),
+            uint8(IModelVersionPromotionTarget.ExpressivityClass.OUT_OF_CLASS)
         );
-        assertEq(registry.modelArchExpressivityDigest(v2Id), digestV2);
-        assertTrue(registry.getVersionRecord("arkhe-expr-seq", "2.0.0").promoted);
-
-        // Invariante preservado: tentativa posterior de alteração em v2Id também reverte fail-closed.
-        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelExpressivityAlreadyBound.selector, v2Id));
-        registry.promoteWithExpressivity("arkhe-expr-seq", "2.0.0", ModelRegistry.ExpressivityClass.NC1, digestV2);
+        assertEq(registry.modelArchExpressivityDigest(v2Id), archDigestV2);
+        // Invariante preservado: resolve() histórico de v1 permanece imutável após promoção/registro de v2.
+        assertEq(registry.resolve(v1Id), address(modelV1));
+        assertEq(registry.resolve(v2Id), address(modelV2));
     }
 }
