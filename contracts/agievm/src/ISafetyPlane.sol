@@ -299,3 +299,99 @@ interface ISafetyPlaneV3 is ISafetyPlaneV2 {
     /// @notice Retorna o bundle `AtomicPolicyEpoch` atualmente ativo.
     function getActivePolicyEpoch() external view returns (AtomicPolicyEpoch memory);
 }
+
+/// @title ISafetyPlaneV4
+/// @notice Extensão retrocompatível de `ISafetyPlaneV3` com verificação on-chain `EP-QUORUM`
+///         (2-HIGH / 3-CRITICAL, janela `approval_window` de 24h a 72h e ordenação estrita `requires_order`),
+///         consumível via RPC pelo sidecar off-chain e opcionalmente aplicada em `isActionAllowed`.
+interface ISafetyPlaneV4 is ISafetyPlaneV3 {
+    /// @notice Nível de risco EP-QUORUM (`HIGH` exige quórum mínimo 2; `CRITICAL` exige quórum mínimo 3).
+    enum EpQuorumRiskTier {
+        NONE,
+        HIGH,
+        CRITICAL
+    }
+
+    /// @notice Snapshot imutável/auditável de uma solicitação de quórum EP-QUORUM.
+    struct EpQuorumState {
+        bool exists;
+        bool revoked;
+        EpQuorumRiskTier riskTier;
+        uint8 requiredApprovals;
+        uint8 approvalCount;
+        uint64 approvalWindow;
+        uint64 openedAt;
+        uint64 expiresAt;
+        bool requiresOrder;
+        uint64 policyEpochId;
+    }
+
+    /// @notice Emitido quando a aplicação obrigatória de EP-QUORUM em `isActionAllowed` é alternada.
+    event EpQuorumEnforcedUpdated(bool enforced);
+
+    /// @notice Emitido quando um aprovador EP-QUORUM é autorizado ou revogado.
+    event EpQuorumApproverUpdated(address indexed approver, bool allowed);
+
+    /// @notice Emitido quando uma solicitação EP-QUORUM é aberta para uma proposta.
+    event EpQuorumRequestOpened(
+        bytes32 indexed proposalHash,
+        EpQuorumRiskTier indexed riskTier,
+        uint8 requiredApprovals,
+        uint64 approvalWindow,
+        uint64 expiresAt,
+        bool requiresOrder,
+        address indexed opener
+    );
+
+    /// @notice Emitido quando um aprovador elegível registra aprovação em uma solicitação EP-QUORUM.
+    event EpQuorumApprovalRecorded(
+        bytes32 indexed proposalHash,
+        address indexed approver,
+        uint8 approvalCount,
+        uint8 requiredApprovals,
+        uint8 sequenceIndex
+    );
+
+    /// @notice Emitido quando uma solicitação EP-QUORUM é revogada em modo fail-closed.
+    event EpQuorumRevoked(bytes32 indexed proposalHash, address indexed actor, bytes32 reasonCode);
+
+    /// @notice Retorna verdadeiro quando o `SafetyPlane` impõe EP-QUORUM em `isActionAllowed` para políticas HIGH/CRITICAL.
+    function epQuorumEnforced() external view returns (bool);
+
+    /// @notice Retorna verdadeiro se `account` é um aprovador elegível para EP-QUORUM (Warden ou aprovador registrado).
+    function isEpQuorumApprover(address account) external view returns (bool);
+
+    /// @notice Abre uma solicitação EP-QUORUM para `proposalHash` com nível de risco (`HIGH`=2, `CRITICAL`=3),
+    ///         janela `approvalWindow` (24h..72h), flag `requiresOrder` e lista opcional/obrigatória de aprovadores.
+    function openEpQuorumRequest(
+        bytes32 proposalHash,
+        EpQuorumRiskTier riskTier,
+        uint64 approvalWindow,
+        bool requiresOrder,
+        address[] calldata approvers
+    ) external;
+
+    /// @notice Registra a aprovação do chamador para uma solicitação EP-QUORUM ativa dentro da janela.
+    function approveEpQuorum(bytes32 proposalHash) external;
+
+    /// @notice Revoga imediatamente uma solicitação EP-QUORUM em modo fail-closed.
+    function revokeEpQuorum(bytes32 proposalHash, bytes32 reasonCode) external;
+
+    /// @notice Verifica em modo somente-leitura (consumível via RPC) se `proposalHash` satisfaz o quórum EP-QUORUM.
+    function verifyEpQuorum(bytes32 proposalHash) external view returns (bool satisfied, bytes32 reasonCode);
+
+    /// @notice Verifica em modo somente-leitura se `proposalHash` satisfaz EP-QUORUM com nível mínimo `minRiskTier`.
+    function verifyEpQuorumForTier(bytes32 proposalHash, EpQuorumRiskTier minRiskTier)
+        external
+        view
+        returns (bool satisfied, bytes32 reasonCode);
+
+    /// @notice Retorna o estado completo da solicitação EP-QUORUM para `proposalHash`.
+    function getEpQuorumState(bytes32 proposalHash) external view returns (EpQuorumState memory);
+
+    /// @notice Retorna a lista configurada de aprovadores (ordenada quando `requiresOrder == true`).
+    function getEpQuorumApprovers(bytes32 proposalHash) external view returns (address[] memory);
+
+    /// @notice Retorna a sequência efetiva de endereços que aprovaram `proposalHash`.
+    function getEpQuorumApprovalOrder(bytes32 proposalHash) external view returns (address[] memory);
+}
