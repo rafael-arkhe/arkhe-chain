@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 import {AegisPolicyRegistry} from "./AegisPolicyRegistry.sol";
 import {IGuardianHierarchy} from "./IGuardianHierarchy.sol";
-import {ISafetyPlane, ISafetyPlaneV2, ISafetyPlaneV3, ISafetyPlaneV4} from "./ISafetyPlane.sol";
+import {ISafetyPlane, ISafetyPlaneV2, ISafetyPlaneV3, ISafetyPlaneV4, ISafetyPlaneV5} from "./ISafetyPlane.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
@@ -13,7 +13,7 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 ///      Avalia vetos assinados irreversíveis (SAFETY_VETO), disjuntor global, estado ternário HOLD,
 ///      Guardian AIs tipados (ALPHA/BETA/GAMMA), quórum 2-de-3 do Warden Triumvirate,
 ///      versão ativa de política Aegis, lista de permissão de modelos e orçamento de ações por janela.
-contract SafetyPlane is ISafetyPlaneV4 {
+contract SafetyPlane is ISafetyPlaneV5 {
     error Unauthorized();
     error ZeroAddress();
     error PolicyNotActive(bytes32 reasonCode);
@@ -46,6 +46,10 @@ contract SafetyPlane is ISafetyPlaneV4 {
     error EpQuorumApproverNotEligible(bytes32 proposalHash, address approver);
     error EpQuorumAlreadyApproved(bytes32 proposalHash, address approver);
     error EpQuorumOutOfOrder(bytes32 proposalHash, address expectedApprover, address actualApprover);
+    error InvalidLeashFullChainProof(bytes32 proposalHash);
+    error InvalidZombieBoundMetadata(bytes32 proposalHash);
+    error EpQuorumLeashAnchorNotFound(bytes32 proposalHash);
+    error EpQuorumLeashAnchorRevoked(bytes32 proposalHash);
 
     event AuthorizedGateUpdated(address indexed gate);
     event SignatureVerifierUpdated(address indexed verifier);
@@ -141,11 +145,14 @@ contract SafetyPlane is ISafetyPlaneV4 {
     bytes32 public constant RECOVERY_SET_CONSENT_SCOPE = keccak256("SET_CONSENT_SCOPE");
     bytes32 public constant RECOVERY_SET_EP_QUORUM_ENFORCED = keccak256("SET_EP_QUORUM_ENFORCED");
     bytes32 public constant RECOVERY_SET_EP_QUORUM_APPROVER = keccak256("SET_EP_QUORUM_APPROVER");
+    bytes32 public constant RECOVERY_SET_EP_QUORUM_LEASH_ENFORCED = keccak256("SET_EP_QUORUM_LEASH_ENFORCED");
 
     uint8 public constant EP_QUORUM_HIGH_THRESHOLD = 2;
     uint8 public constant EP_QUORUM_CRITICAL_THRESHOLD = 3;
     uint64 public constant EP_QUORUM_MIN_WINDOW = 24 hours;
     uint64 public constant EP_QUORUM_MAX_WINDOW = 72 hours;
+    uint64 public constant EP_QUORUM_MAX_ZOMBIE_TTL = 60;
+    uint32 public constant EP_QUORUM_MAX_ZOMBIE_PROCESSES = 16;
 
     struct RecoveryApprovalState {
         uint64 round;
@@ -216,14 +223,16 @@ contract SafetyPlane is ISafetyPlaneV4 {
     mapping(bytes32 => bool) public override prohibitedPiiScopes;
     mapping(address => bool) public authorizedAttendants;
 
-    // Extensão EP-QUORUM (2-HIGH / 3-CRITICAL, janela 24h-72h, approval_window e requires_order).
+    // Extensão EP-QUORUM (2-HIGH / 3-CRITICAL, janela 24h-72h, approval_window, requires_order e R-I36..R-I37).
     bool public override epQuorumEnforced;
+    bool public override epQuorumLeashEnforced;
     mapping(address => bool) public epQuorumApprovers;
     mapping(bytes32 => EpQuorumState) private _epQuorumRequests;
     mapping(bytes32 => address[]) private _epQuorumApprovers;
     mapping(bytes32 => mapping(address => bool)) private _epQuorumEligible;
     mapping(bytes32 => mapping(address => bool)) private _epQuorumApproved;
     mapping(bytes32 => address[]) private _epQuorumApprovalOrder;
+    mapping(bytes32 => EpQuorumLeashZombieAnchor) private _epQuorumLeashAnchors;
 
     constructor(AegisPolicyRegistry policyRegistry_) {
         if (address(policyRegistry_) == address(0)) revert ZeroAddress();
@@ -474,6 +483,15 @@ contract SafetyPlane is ISafetyPlaneV4 {
         _authorizeAdminOrQuorum(RECOVERY_SET_EP_QUORUM_ENFORCED, keccak256(abi.encode(enabled)));
         epQuorumEnforced = enabled;
         emit EpQuorumEnforcedUpdated(enabled);
+    }
+
+    /// @notice Habilita ou desabilita a exigência de prova `LEASH full-chain` (`R-I36`) e bound `Zombie` (`R-I37`)
+    ///         para solicitações `EP-QUORUM` de risco `CRITICAL`.
+    /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
+    function setEpQuorumLeashEnforced(bool enabled) external {
+        _authorizeAdminOrQuorum(RECOVERY_SET_EP_QUORUM_LEASH_ENFORCED, keccak256(abi.encode(enabled)));
+        epQuorumLeashEnforced = enabled;
+        emit EpQuorumLeashEnforcedUpdated(enabled);
     }
 
     /// @notice Autoriza ou revoga um aprovador adicional para solicitações EP-QUORUM.
@@ -741,6 +759,41 @@ contract SafetyPlane is ISafetyPlaneV4 {
     /// @inheritdoc ISafetyPlaneV4
     function getEpQuorumApprovalOrder(bytes32 proposalHash) external view override returns (address[] memory) {
         return _epQuorumApprovalOrder[proposalHash];
+    }
+
+    /// @inheritdoc ISafetyPlaneV5
+    function anchorEpQuorumLeashAndZombie(
+        bytes32 proposalHash,
+        LeashFullChainProof calldata leashProof,
+        ZombieBoundMetadata calldata zombieBound
+    ) external override {
+        // Stub Commit 1: validação on-chain R-I36..R-I37 será implementada no Commit 2.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        _epQuorumLeashAnchors[proposalHash] = EpQuorumLeashZombieAnchor({
+            anchored: true,
+            revoked: false,
+            leashProof: leashProof,
+            zombieBound: zombieBound,
+            anchoredBy: msg.sender,
+            anchoredAt: uint64(block.timestamp)
+        });
+    }
+
+    /// @inheritdoc ISafetyPlaneV5
+    function revokeEpQuorumLeashAnchor(bytes32 proposalHash, bytes32 reasonCode) external override {
+        // Stub Commit 1: validação on-chain R-I36..R-I37 será implementada no Commit 2.
+        _epQuorumLeashAnchors[proposalHash].revoked = true;
+        emit EpQuorumLeashZombieRevoked(proposalHash, msg.sender, reasonCode);
+    }
+
+    /// @inheritdoc ISafetyPlaneV5
+    function getEpQuorumLeashZombieAnchor(bytes32 proposalHash)
+        external
+        view
+        override
+        returns (EpQuorumLeashZombieAnchor memory)
+    {
+        return _epQuorumLeashAnchors[proposalHash];
     }
 
     function _thresholdForTier(EpQuorumRiskTier riskTier) private pure returns (uint8) {

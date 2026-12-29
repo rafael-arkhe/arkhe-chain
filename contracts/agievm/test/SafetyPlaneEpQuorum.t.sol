@@ -5,7 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
-import {ISafetyPlane, ISafetyPlaneV4} from "../src/ISafetyPlane.sol";
+import {ISafetyPlane, ISafetyPlaneV4, ISafetyPlaneV5} from "../src/ISafetyPlane.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 
@@ -100,6 +100,50 @@ contract SafetyPlaneEpQuorumTest is Test {
         _approveQuorumAction(safetyPlane.RECOVERY_SET_EP_QUORUM_ENFORCED(), keccak256(abi.encode(enabled)));
         vm.prank(warden1);
         safetyPlane.setEpQuorumEnforced(enabled);
+    }
+
+    function _enableEpQuorumLeashEnforced(bool enabled) internal {
+        _approveQuorumAction(safetyPlane.RECOVERY_SET_EP_QUORUM_LEASH_ENFORCED(), keccak256(abi.encode(enabled)));
+        vm.prank(warden1);
+        safetyPlane.setEpQuorumLeashEnforced(enabled);
+    }
+
+    function _commitCriticalPolicyEpoch(uint64 epochId) internal {
+        ISafetyPlane.AtomicPolicyEpoch memory nextEpoch = ISafetyPlane.AtomicPolicyEpoch({
+            epochId: epochId,
+            policyId: POLICY_CRITICAL,
+            policyVersion: 1,
+            requireRegisteredClaim: false,
+            requireActionScope: false,
+            policyBundleHash: keccak256("bundle-critical"),
+            activatedAt: 0
+        });
+        _approveQuorumAction(safetyPlane.RECOVERY_SET_ACTIVE_POLICY(), keccak256(abi.encode(nextEpoch)));
+        vm.prank(warden1);
+        safetyPlane.commitAtomicPolicyEpoch(nextEpoch);
+    }
+
+    function _validLeashProof() internal view returns (ISafetyPlaneV5.LeashFullChainProof memory) {
+        return ISafetyPlaneV5.LeashFullChainProof({
+            rootBeaconHash: keccak256("leash-root-beacon-001"),
+            tipBeaconHash: keccak256("leash-tip-beacon-004"),
+            chainCommitmentHash: keccak256("leash-full-chain-commit-001"),
+            chainDepth: 4,
+            leashEpoch: 7,
+            attestedAt: uint64(block.timestamp),
+            expiresAt: uint64(block.timestamp + 1 hours),
+            fullChainVerified: true
+        });
+    }
+
+    function _validZombieBound() internal pure returns (ISafetyPlaneV5.ZombieBoundMetadata memory) {
+        return ISafetyPlaneV5.ZombieBoundMetadata({
+            maxZombieTtlSecs: 30,
+            observedZombieCount: 0,
+            maxZombieProcesses: 4,
+            boundCommitmentHash: keccak256("zombie-bound-commit-001"),
+            failClosedReaperArmed: true
+        });
     }
 
     /// 1. 2-HIGH quorum unordered: requires 2 distinct approvers within 24h..72h window.
@@ -366,5 +410,98 @@ contract SafetyPlaneEpQuorumTest is Test {
         safetyPlane.openEpQuorumRequest(
             keccak256("outsider-prop"), ISafetyPlaneV4.EpQuorumRiskTier.HIGH, 24 hours, false, emptyApprovers
         );
+    }
+
+    /// 7. R-I36 + R-I37 (TR-33): CRITICAL EP-QUORUM rejeita ausência/invalidez de prova LEASH full-chain
+    ///    e violações de metadados do bound Zombie; aprova somente após ancoragem íntegra e vigente.
+    function test_tr33_safety_plane_rejects_critical_without_full_chain_leash() public {
+        _commitCriticalPolicyEpoch(2);
+        _enableEpQuorumEnforced(true);
+        _enableEpQuorumLeashEnforced(true);
+        assertTrue(safetyPlane.epQuorumLeashEnforced());
+
+        bytes32 critProposal = keccak256("proposal-tr33-critical-leash-001");
+        address[] memory emptyApprovers = new address[](0);
+
+        vm.prank(warden1);
+        safetyPlane.openEpQuorumRequest(
+            critProposal, ISafetyPlaneV4.EpQuorumRiskTier.CRITICAL, 48 hours, false, emptyApprovers
+        );
+        vm.prank(warden1);
+        safetyPlane.approveEpQuorum(critProposal);
+        vm.prank(warden2);
+        safetyPlane.approveEpQuorum(critProposal);
+        vm.prank(warden3);
+        safetyPlane.approveEpQuorum(critProposal);
+
+        // Mesmo com quórum 3/3 satisfeito, CRITICAL sem prova LEASH full-chain (R-I36) falha fechado.
+        (bool quorumOkMissing, bytes32 quorumReasonMissing) =
+            safetyPlane.verifyEpQuorumForTier(critProposal, ISafetyPlaneV4.EpQuorumRiskTier.CRITICAL);
+        assertFalse(quorumOkMissing);
+        assertEq(quorumReasonMissing, ReasonCodes.REJECTED_EP_QUORUM_LEASH_REQUIRED);
+
+        (bool actionOkMissing, bytes32 actionReasonMissing) = safetyPlane.isActionAllowed(critProposal, MODEL_ID);
+        assertFalse(actionOkMissing);
+        assertEq(actionReasonMissing, ReasonCodes.REJECTED_EP_QUORUM_LEASH_REQUIRED);
+
+        // Prova LEASH parcial (fullChainVerified == false) reverte em modo fail-closed.
+        ISafetyPlaneV5.LeashFullChainProof memory partialLeash = _validLeashProof();
+        partialLeash.fullChainVerified = false;
+        ISafetyPlaneV5.ZombieBoundMetadata memory validZombie = _validZombieBound();
+        vm.prank(warden1);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.InvalidLeashFullChainProof.selector, critProposal));
+        safetyPlane.anchorEpQuorumLeashAndZombie(critProposal, partialLeash, validZombie);
+
+        // Metadados Zombie com TTL fora do limite (> 60s) ou reaper desarmado revertem fail-closed (R-I37).
+        ISafetyPlaneV5.LeashFullChainProof memory validLeash = _validLeashProof();
+        ISafetyPlaneV5.ZombieBoundMetadata memory invalidZombieTtl = _validZombieBound();
+        invalidZombieTtl.maxZombieTtlSecs = safetyPlane.EP_QUORUM_MAX_ZOMBIE_TTL() + 1;
+        vm.prank(warden1);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.InvalidZombieBoundMetadata.selector, critProposal));
+        safetyPlane.anchorEpQuorumLeashAndZombie(critProposal, validLeash, invalidZombieTtl);
+
+        ISafetyPlaneV5.ZombieBoundMetadata memory disarmedReaper = _validZombieBound();
+        disarmedReaper.failClosedReaperArmed = false;
+        vm.prank(warden1);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.InvalidZombieBoundMetadata.selector, critProposal));
+        safetyPlane.anchorEpQuorumLeashAndZombie(critProposal, validLeash, disarmedReaper);
+
+        ISafetyPlaneV5.ZombieBoundMetadata memory exceededZombies = _validZombieBound();
+        exceededZombies.observedZombieCount = exceededZombies.maxZombieProcesses + 1;
+        vm.prank(warden1);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.InvalidZombieBoundMetadata.selector, critProposal));
+        safetyPlane.anchorEpQuorumLeashAndZombie(critProposal, validLeash, exceededZombies);
+
+        // Outsider não pode ancorar prova LEASH/Zombie.
+        vm.prank(OUTSIDER);
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.anchorEpQuorumLeashAndZombie(critProposal, validLeash, validZombie);
+
+        // Ancoragem válida de LEASH full-chain (R-I36) + Zombie bound (R-I37) libera verificação e ação.
+        vm.prank(warden1);
+        safetyPlane.anchorEpQuorumLeashAndZombie(critProposal, validLeash, validZombie);
+
+        (bool quorumOkAnchored, bytes32 quorumReasonAnchored) =
+            safetyPlane.verifyEpQuorumForTier(critProposal, ISafetyPlaneV4.EpQuorumRiskTier.CRITICAL);
+        assertTrue(quorumOkAnchored);
+        assertEq(quorumReasonAnchored, ReasonCodes.APPROVED);
+
+        (bool actionOkAnchored, bytes32 actionReasonAnchored) = safetyPlane.isActionAllowed(critProposal, MODEL_ID);
+        assertTrue(actionOkAnchored);
+        assertEq(actionReasonAnchored, ReasonCodes.APPROVED);
+
+        // Expiração da prova LEASH rejeita imediatamente em modo fail-closed.
+        vm.warp(uint256(validLeash.expiresAt) + 1);
+        (bool okExpired, bytes32 reasonExpired) = safetyPlane.isActionAllowed(critProposal, MODEL_ID);
+        assertFalse(okExpired);
+        assertEq(reasonExpired, ReasonCodes.REJECTED_EP_QUORUM_LEASH_EXPIRED);
+
+        // Revogação explícita da ancoragem LEASH pelo Guardian BETA também falha fechado.
+        vm.warp(uint256(validLeash.attestedAt) + 10);
+        vm.prank(GUARDIAN_BETA);
+        safetyPlane.revokeEpQuorumLeashAnchor(critProposal, bytes32(0));
+        (bool okRevoked, bytes32 reasonRevoked) = safetyPlane.isActionAllowed(critProposal, MODEL_ID);
+        assertFalse(okRevoked);
+        assertEq(reasonRevoked, ReasonCodes.REJECTED_EP_QUORUM_LEASH_INVALID);
     }
 }
