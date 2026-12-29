@@ -2,6 +2,7 @@
 //! No uploads, DHT, or E02 profile changes.
 pub mod discovery;
 pub mod hashtree;
+pub mod p4_aead;
 pub mod transport;
 pub mod verify;
 
