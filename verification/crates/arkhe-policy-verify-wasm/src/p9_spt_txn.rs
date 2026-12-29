@@ -12,6 +12,7 @@
 //! - Recibos `SPT-Txn` provam apenas avaliação determinística de política sobre as
 //!   entradas apresentadas (`tau_level = "PROPOSAL"`), nunca liquidação financeira externa.
 
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -44,6 +45,7 @@ pub const MAX_P9_JSON_DEPTH: u32 = 32;
 pub const DOMAIN_P9_POLICY: &[u8] = b"AKG:P9:POLICY:RULES:v1\0";
 pub const DOMAIN_P9_REQUEST: &[u8] = b"AKG:P9:SPT_TXN:REQUEST:v1\0";
 pub const DOMAIN_P9_RECEIPT: &[u8] = b"AKG:P9:SPT_TXN:RECEIPT:v1\0";
+pub const DOMAIN_P9_STATUS_LIST: &[u8] = b"AKG:P9:STATUS_LIST:SNAPSHOT:v1\0";
 
 /// Códigos determinísticos de rejeição *fail-closed* da política P9.
 pub const ERR_P9_INPUT_TOO_LARGE: &str = "ERR_P9_INPUT_TOO_LARGE";
@@ -65,6 +67,23 @@ pub const ERR_P9_TTL_EXCEEDED: &str = "ERR_P9_TTL_EXCEEDED";
 pub const ERR_P9_INVALID_NONCE: &str = "ERR_P9_INVALID_NONCE";
 pub const ERR_P9_HUMAN_APPROVAL_REQUIRED: &str = "ERR_P9_HUMAN_APPROVAL_REQUIRED";
 pub const ERR_P9_INVALID_POLICY: &str = "ERR_P9_INVALID_POLICY";
+pub const ERR_P9_NON_MONOTONIC_TTL: &str = "R-I34:NON_MONOTONIC_TTL";
+pub const ERR_P9_GRANT_REVOKED: &str = "R-I35:GRANT_REVOKED";
+pub const ERR_P9_MISSING_STATUS_LIST: &str = "R-I35:MISSING_STATUS_LIST_SNAPSHOT";
+pub const ERR_P9_INVALID_STATUS_LIST: &str = "R-I35:INVALID_STATUS_LIST_SNAPSHOT";
+
+/// Snapshot assinado da `status-list` recebido no input confiável do guest WASM (`R-I35`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedStatusListSnapshot {
+    pub list_id: String,
+    pub sequence: u64,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub revoked_grants: BTreeSet<String>,
+    pub issuer_pubkey_hex: String,
+    pub signature_hex: String,
+}
 
 /// Política P9 mantida pelo host (default-deny).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +100,10 @@ pub struct P9Policy {
     pub allowed_counterparties: BTreeSet<String>,
     pub allowed_capabilities: BTreeSet<String>,
     pub allowed_principals: BTreeSet<String>,
+    #[serde(default)]
+    pub trusted_status_list_pubkey_hex: Option<String>,
+    #[serde(default)]
+    pub min_status_list_sequence: u64,
 }
 
 /// Requisição transacional P9 associada a um Scoped Payment Token (`SPT`).
@@ -104,6 +127,12 @@ pub struct P9TxnRequest {
     pub human_approval_digest: Option<String>,
     #[serde(default)]
     pub metadata_digest: Option<String>,
+    #[serde(default)]
+    pub delegation_depth: u32,
+    #[serde(default)]
+    pub parent_expires_at: Option<i64>,
+    #[serde(default)]
+    pub parent_ttl_secs: Option<i64>,
 }
 
 /// Contexto confiável fornecido exclusivamente pelo host (nunca pelo agente).
@@ -113,6 +142,8 @@ pub struct P9TrustedContext {
     pub policy: P9Policy,
     pub host_now: i64,
     pub cumulative_spent_cents: u64,
+    #[serde(default)]
+    pub status_list_snapshot: Option<SignedStatusListSnapshot>,
 }
 
 /// Recibo determinístico `SPT-Txn` emitido somente quando a política P9 aprova a requisição.
@@ -232,6 +263,82 @@ pub fn scan_json_nesting_depth(bytes: &[u8], max_depth: u32) -> Result<u32, &'st
     Ok(observed_max)
 }
 
+impl SignedStatusListSnapshot {
+    /// Serializa o payload canônico com separador de domínio para verificação Ed25519 (`R-I35`).
+    pub fn canonical_signing_payload(&self) -> Vec<u8> {
+        let mut out = DOMAIN_P9_STATUS_LIST.to_vec();
+        push_field(&mut out, self.list_id.as_bytes());
+        out.extend_from_slice(&self.sequence.to_be_bytes());
+        out.extend_from_slice(&self.issued_at.to_be_bytes());
+        out.extend_from_slice(&self.expires_at.to_be_bytes());
+        out.extend_from_slice(&(self.revoked_grants.len() as u64).to_be_bytes());
+        for grant in &self.revoked_grants {
+            push_field(&mut out, grant.as_bytes());
+        }
+        push_field(&mut out, self.issuer_pubkey_hex.as_bytes());
+        out
+    }
+
+    /// Verifica assinatura Ed25519 (`verify_strict`), chave pinada, anti-rollback,
+    /// frescor temporal e revogação do grant/token (`R-I35`).
+    pub fn verify_against_trust(
+        &self,
+        trusted_issuer_pubkey_hex: &str,
+        min_sequence: u64,
+        host_now: i64,
+        grant_id: &str,
+    ) -> Result<(), &'static str> {
+        if !is_non_empty_bounded_id(&self.list_id, 128) {
+            return Err(ERR_P9_INVALID_STATUS_LIST);
+        }
+        if !is_strict_lower_hex(trusted_issuer_pubkey_hex, 64, 64)
+            || self.issuer_pubkey_hex != trusted_issuer_pubkey_hex
+        {
+            return Err(ERR_P9_INVALID_STATUS_LIST);
+        }
+        if self.sequence < min_sequence {
+            return Err(ERR_P9_INVALID_STATUS_LIST);
+        }
+        if self.expires_at <= self.issued_at
+            || host_now < self.issued_at
+            || host_now >= self.expires_at
+        {
+            return Err(ERR_P9_INVALID_STATUS_LIST);
+        }
+        if !is_strict_lower_hex(&self.signature_hex, 128, 128) {
+            return Err(ERR_P9_INVALID_STATUS_LIST);
+        }
+
+        let Ok(pk_bytes) = hex::decode(&self.issuer_pubkey_hex) else {
+            return Err(ERR_P9_INVALID_STATUS_LIST);
+        };
+        let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
+            return Err(ERR_P9_INVALID_STATUS_LIST);
+        };
+        let Ok(verifying_key) = VerifyingKey::from_bytes(&pk_arr) else {
+            return Err(ERR_P9_INVALID_STATUS_LIST);
+        };
+
+        let Ok(sig_bytes) = hex::decode(&self.signature_hex) else {
+            return Err(ERR_P9_INVALID_STATUS_LIST);
+        };
+        let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
+            return Err(ERR_P9_INVALID_STATUS_LIST);
+        };
+        let signature = Signature::from_bytes(&sig_arr);
+        let payload = self.canonical_signing_payload();
+        if verifying_key.verify_strict(&payload, &signature).is_err() {
+            return Err(ERR_P9_INVALID_STATUS_LIST);
+        }
+
+        if self.revoked_grants.contains(grant_id) {
+            return Err(ERR_P9_GRANT_REVOKED);
+        }
+
+        Ok(())
+    }
+}
+
 impl P9Policy {
     /// Valida invariantes estruturais da política P9 em modo *fail-closed*.
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -271,6 +378,11 @@ impl P9Policy {
         {
             return Err(ERR_P9_INVALID_POLICY);
         }
+        if let Some(ref pk) = self.trusted_status_list_pubkey_hex {
+            if !is_strict_lower_hex(pk, 64, 64) {
+                return Err(ERR_P9_INVALID_POLICY);
+            }
+        }
         Ok(())
     }
 
@@ -296,6 +408,8 @@ impl P9Policy {
                 push_field(&mut out, item.as_bytes());
             }
         }
+        push_opt_field(&mut out, self.trusted_status_list_pubkey_hex.as_deref());
+        out.extend_from_slice(&self.min_status_list_sequence.to_be_bytes());
         sha256_hex(&out)
     }
 }
@@ -319,6 +433,21 @@ impl P9TxnRequest {
         push_field(&mut out, self.nonce.as_bytes());
         push_opt_field(&mut out, self.human_approval_digest.as_deref());
         push_opt_field(&mut out, self.metadata_digest.as_deref());
+        out.extend_from_slice(&self.delegation_depth.to_be_bytes());
+        match self.parent_expires_at {
+            Some(v) => {
+                out.push(1);
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            None => out.push(0),
+        }
+        match self.parent_ttl_secs {
+            Some(v) => {
+                out.push(1);
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            None => out.push(0),
+        }
         sha256_hex(&out)
     }
 }
@@ -476,6 +605,59 @@ pub fn evaluate_p9(request: &P9TxnRequest, ctx: &P9TrustedContext) -> P9Evaluati
     if ttl > ctx.policy.max_ttl_secs {
         return deny(
             ERR_P9_TTL_EXCEEDED,
+            Some(policy_digest),
+            Some(request_digest),
+        );
+    }
+    // R-I34: atenuação monotônica de TTL em cadeias de delegação.
+    if request.delegation_depth > 0
+        && request.parent_expires_at.is_none()
+        && request.parent_ttl_secs.is_none()
+    {
+        return deny(
+            ERR_P9_NON_MONOTONIC_TTL,
+            Some(policy_digest),
+            Some(request_digest),
+        );
+    }
+    if let Some(parent_exp) = request.parent_expires_at {
+        if request.expires_at > parent_exp {
+            return deny(
+                ERR_P9_NON_MONOTONIC_TTL,
+                Some(policy_digest),
+                Some(request_digest),
+            );
+        }
+    }
+    if let Some(parent_ttl) = request.parent_ttl_secs {
+        if parent_ttl <= 0 || ttl > parent_ttl {
+            return deny(
+                ERR_P9_NON_MONOTONIC_TTL,
+                Some(policy_digest),
+                Some(request_digest),
+            );
+        }
+    }
+    // R-I35: verificação fail-closed de revogação via snapshot assinado da status-list.
+    if let Some(ref trusted_pk) = ctx.policy.trusted_status_list_pubkey_hex {
+        let Some(ref snapshot) = ctx.status_list_snapshot else {
+            return deny(
+                ERR_P9_MISSING_STATUS_LIST,
+                Some(policy_digest),
+                Some(request_digest),
+            );
+        };
+        if let Err(code) = snapshot.verify_against_trust(
+            trusted_pk,
+            ctx.policy.min_status_list_sequence,
+            ctx.host_now,
+            &request.spt_token_id,
+        ) {
+            return deny(code, Some(policy_digest), Some(request_digest));
+        }
+    } else if ctx.status_list_snapshot.is_some() {
+        return deny(
+            ERR_P9_INVALID_STATUS_LIST,
             Some(policy_digest),
             Some(request_digest),
         );
@@ -651,6 +833,8 @@ mod tests {
             allowed_counterparties: BTreeSet::from(["merchant-acme".into()]),
             allowed_capabilities: BTreeSet::from(["spt.checkout.pay".into()]),
             allowed_principals: BTreeSet::from(["agent-alpha".into()]),
+            trusted_status_list_pubkey_hex: None,
+            min_status_list_sequence: 0,
         }
     }
 
@@ -659,6 +843,7 @@ mod tests {
             policy,
             host_now: 1_760_000_100,
             cumulative_spent_cents: 25_000,
+            status_list_snapshot: None,
         }
     }
 
@@ -679,6 +864,9 @@ mod tests {
             nonce: "0123456789abcdef0123456789abcdef".into(),
             human_approval_digest: None,
             metadata_digest: None,
+            delegation_depth: 0,
+            parent_expires_at: None,
+            parent_ttl_secs: None,
         }
     }
 
