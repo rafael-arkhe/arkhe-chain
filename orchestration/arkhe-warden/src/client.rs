@@ -1,10 +1,12 @@
 //! Cliente IPC Unix fail-closed para o daemon `arkhe-warden`.
 
 use crate::protocol::{
-    decode_warden_line, encode_warden_line, CheckGrantRequest, GrantCheckDecision,
-    RevokedGrantRecord, WardenClient, WardenCommand, WardenError, WardenHaltState, WardenResponse,
-    CODE_OPERATOR_REQUIRED, CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID,
-    DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
+    decode_warden_line, encode_warden_line, AuthorityRole, CheckGrantRequest, GrantCheckDecision,
+    KillHookOutcomeV42, OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, WardenClient,
+    WardenCommand, WardenError, WardenHaltState, WardenResponse,
+    CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OPERATOR_REQUIRED, CODE_UNAUTHORIZED_PEER_PID,
+    CODE_UNAUTHORIZED_PEER_UID, CODE_WORKER_CANNOT_REPORT_UNKNOWN, DEFAULT_WARDEN_IPC_TIMEOUT,
+    MAX_WARDEN_IPC_LINE_BYTES,
 };
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
@@ -104,6 +106,10 @@ impl UnixSocketWardenClient {
             CODE_OPERATOR_REQUIRED => WardenError::OperatorRoleRequired {
                 uid: resp.peer_uid.unwrap_or(u32::MAX),
             },
+            CODE_WORKER_CANNOT_REPORT_UNKNOWN => WardenError::WorkerCannotReportUnknown,
+            CODE_NON_OPERATOR_AUTHORITY_REQUIRED => {
+                WardenError::NonOperatorAuthorityRequired { role: None }
+            }
             _ => WardenError::Protocol(msg),
         }
     }
@@ -163,9 +169,19 @@ impl WardenClient for UnixSocketWardenClient {
     }
 
     async fn reset(&self, reason: &str) -> Result<WardenHaltState, WardenError> {
+        self.reset_with_authority(AuthorityRole::SafetyOfficer, reason)
+            .await
+    }
+
+    async fn reset_with_authority(
+        &self,
+        authority_role: AuthorityRole,
+        reason: &str,
+    ) -> Result<WardenHaltState, WardenError> {
         let resp = self
             .send_command(&WardenCommand::Reset {
                 reason: reason.to_owned(),
+                authority_role: Some(authority_role),
             })
             .await?;
         if !resp.ok {
@@ -173,6 +189,31 @@ impl WardenClient for UnixSocketWardenClient {
         }
         resp.state.ok_or_else(|| {
             WardenError::Protocol("resposta W4 sem campo state (fail-closed)".into())
+        })
+    }
+
+    async fn record_outcome(
+        &self,
+        order_id: &str,
+        target_address: &str,
+        outcome: KillHookOutcomeV42,
+        origin: OutcomeOrigin,
+        detail: &str,
+    ) -> Result<OutcomeReportRecord, WardenError> {
+        let resp = self
+            .send_command(&WardenCommand::RecordOutcome {
+                order_id: order_id.to_owned(),
+                target_address: target_address.to_owned(),
+                outcome,
+                origin,
+                detail: detail.to_owned(),
+            })
+            .await?;
+        if !resp.ok {
+            return Err(Self::map_response_error(&resp));
+        }
+        resp.outcome_report.ok_or_else(|| {
+            WardenError::Protocol("resposta W4 sem campo outcome_report (fail-closed)".into())
         })
     }
 

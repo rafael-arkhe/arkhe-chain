@@ -1,12 +1,14 @@
 //! Motor do `arkhe-warden` e servidor Unix domain socket `0o600` autenticado por `SO_PEERCRED`.
 
 use crate::protocol::{
-    decode_warden_line, encode_warden_line, CheckGrantRequest, GrantCheckDecision, GrantDenyReason,
-    RevokedGrantRecord, WardenCommand, WardenError, WardenHaltState, WardenPeerCredentials,
-    WardenPeerPolicy, WardenPeerRole, WardenResponse, WardenService, CODE_GRANT_REVOKED,
-    CODE_INVALID_REQUEST, CODE_OK, CODE_OPERATOR_REQUIRED, CODE_PEER_CRED_UNAVAILABLE,
-    CODE_STORE_UNAVAILABLE, CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID,
-    CODE_WARDEN_HALTED, DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
+    decode_warden_line, encode_warden_line, AuthorityRole, CheckGrantRequest, GrantCheckDecision,
+    GrantDenyReason, KillHookOutcomeV42, OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord,
+    WardenCommand, WardenError, WardenHaltState, WardenPeerCredentials, WardenPeerPolicy,
+    WardenPeerRole, WardenResponse, WardenService, CODE_GRANT_REVOKED, CODE_INVALID_REQUEST,
+    CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OK, CODE_OPERATOR_REQUIRED,
+    CODE_PEER_CRED_UNAVAILABLE, CODE_STORE_UNAVAILABLE, CODE_UNAUTHORIZED_PEER_PID,
+    CODE_UNAUTHORIZED_PEER_UID, CODE_WARDEN_HALTED, CODE_WORKER_CANNOT_REPORT_UNKNOWN,
+    CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
 };
 use crate::store::{InitialWardenMode, SqliteWardenStore};
 use arkhe_safety_transport::{bind_restricted_unix_listener, read_peer_credentials};
@@ -112,6 +114,11 @@ impl WardenEngine {
             WardenError::UnauthorizedPeerUid { .. } => CODE_UNAUTHORIZED_PEER_UID,
             WardenError::UnauthorizedPeerPid { .. } => CODE_UNAUTHORIZED_PEER_PID,
             WardenError::OperatorRoleRequired { .. } => CODE_OPERATOR_REQUIRED,
+            WardenError::WorkerCannotReportUnknown => CODE_WORKER_CANNOT_REPORT_UNKNOWN,
+            WardenError::ZombieBoundExceeded { .. } => CODE_ZOMBIE_BOUND_EXCEEDED,
+            WardenError::NonOperatorAuthorityRequired { .. } => {
+                CODE_NON_OPERATOR_AUTHORITY_REQUIRED
+            }
             WardenError::Store(_) => CODE_STORE_UNAVAILABLE,
             WardenError::InvalidGrantId
             | WardenError::EmptyField { .. }
@@ -126,6 +133,7 @@ impl WardenEngine {
             decision: None,
             revocation: None,
             state: None,
+            outcome_report: None,
             error: Some(err.to_string()),
         }
     }
@@ -163,6 +171,7 @@ impl WardenEngine {
                         decision: Some(decision),
                         revocation: None,
                         state: None,
+                        outcome_report: None,
                         error: None,
                     }
                 }
@@ -181,6 +190,7 @@ impl WardenEngine {
                     decision: None,
                     revocation: Some(record),
                     state: None,
+                    outcome_report: None,
                     error: None,
                 },
                 Err(err) => Self::error_response(Some(peer), err),
@@ -194,19 +204,61 @@ impl WardenEngine {
                     decision: None,
                     revocation: None,
                     state: Some(state),
+                    outcome_report: None,
                     error: None,
                 },
                 Err(err) => Self::error_response(Some(peer), err),
             },
-            WardenCommand::Reset { reason } => match self.reset(peer, reason).await {
-                Ok(state) => WardenResponse {
+            WardenCommand::Reset {
+                reason,
+                authority_role,
+            } => {
+                let res = match authority_role {
+                    Some(role) => self.reset_with_authority(peer, role, reason).await,
+                    None => match self.peer_policy.authorize(peer) {
+                        Ok(WardenPeerRole::Operator) => {
+                            Err(WardenError::NonOperatorAuthorityRequired { role: None })
+                        }
+                        Ok(WardenPeerRole::Client) => {
+                            Err(WardenError::OperatorRoleRequired { uid: peer.uid })
+                        }
+                        Err(err) => Err(err),
+                    },
+                };
+                match res {
+                    Ok(state) => WardenResponse {
+                        ok: true,
+                        code: CODE_OK.to_owned(),
+                        peer_uid: Some(peer.uid),
+                        peer_pid: peer.pid,
+                        decision: None,
+                        revocation: None,
+                        state: Some(state),
+                        outcome_report: None,
+                        error: None,
+                    },
+                    Err(err) => Self::error_response(Some(peer), err),
+                }
+            }
+            WardenCommand::RecordOutcome {
+                order_id,
+                target_address,
+                outcome,
+                origin,
+                detail,
+            } => match self
+                .record_outcome(peer, order_id, target_address, outcome, origin, detail)
+                .await
+            {
+                Ok(report) => WardenResponse {
                     ok: true,
                     code: CODE_OK.to_owned(),
                     peer_uid: Some(peer.uid),
                     peer_pid: peer.pid,
                     decision: None,
                     revocation: None,
-                    state: Some(state),
+                    state: None,
+                    outcome_report: Some(report),
                     error: None,
                 },
                 Err(err) => Self::error_response(Some(peer), err),
@@ -220,6 +272,7 @@ impl WardenEngine {
                     decision: None,
                     revocation: None,
                     state: Some(state),
+                    outcome_report: None,
                     error: None,
                 },
                 Err(err) => Self::error_response(Some(peer), err),
@@ -233,6 +286,7 @@ impl WardenEngine {
                     decision: None,
                     revocation: None,
                     state: Some(state),
+                    outcome_report: None,
                     error: None,
                 },
                 Err(err) => Self::error_response(Some(peer), err),
@@ -284,14 +338,56 @@ impl WardenService for WardenEngine {
         peer: WardenPeerCredentials,
         reason: String,
     ) -> Result<WardenHaltState, WardenError> {
-        let role = self.peer_policy.authorize(peer)?;
-        if role != WardenPeerRole::Operator {
+        self.reset_with_authority(peer, AuthorityRole::SafetyOfficer, reason)
+            .await
+    }
+
+    async fn reset_with_authority(
+        &self,
+        peer: WardenPeerCredentials,
+        authority_role: AuthorityRole,
+        reason: String,
+    ) -> Result<WardenHaltState, WardenError> {
+        let peer_role = self.peer_policy.authorize(peer)?;
+        if peer_role != WardenPeerRole::Operator {
             return Err(WardenError::OperatorRoleRequired { uid: peer.uid });
+        }
+        if !authority_role.can_reset_latch() {
+            return Err(WardenError::NonOperatorAuthorityRequired {
+                role: Some(authority_role),
+            });
         }
         let operator = peer.principal_label();
         let now = unix_now();
         let mut store = self.lock_store()?;
-        store.reset(&operator, &reason, now)
+        store.reset_with_authority(&operator, authority_role, &reason, now)
+    }
+
+    async fn record_outcome(
+        &self,
+        peer: WardenPeerCredentials,
+        order_id: String,
+        target_address: String,
+        outcome: KillHookOutcomeV42,
+        origin: OutcomeOrigin,
+        detail: String,
+    ) -> Result<OutcomeReportRecord, WardenError> {
+        let _role = self.peer_policy.authorize(peer)?;
+        if origin == OutcomeOrigin::Worker && outcome == KillHookOutcomeV42::Unknown {
+            return Err(WardenError::WorkerCannotReportUnknown);
+        }
+        let actor = peer.principal_label();
+        let now = unix_now();
+        let mut store = self.lock_store()?;
+        store.record_outcome(
+            &order_id,
+            &target_address,
+            outcome,
+            origin,
+            &detail,
+            &actor,
+            now,
+        )
     }
 
     async fn status(&self, peer: WardenPeerCredentials) -> Result<WardenHaltState, WardenError> {
@@ -362,6 +458,7 @@ async fn handle_connection(mut stream: UnixStream, engine: Arc<WardenEngine>) {
                 decision: None,
                 revocation: None,
                 state: None,
+                outcome_report: None,
                 error: Some(err.to_string()),
             };
             if let Ok(encoded) = encode_warden_line(&resp) {

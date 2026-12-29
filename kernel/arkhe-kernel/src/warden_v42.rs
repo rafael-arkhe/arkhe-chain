@@ -11,9 +11,10 @@
 //! a monotonicidade irrevogável de grants revogados (`R-I28`).
 
 use crate::warden::{
-    CallToken, KillHookOutcomeState, OutcomeReportProducer, SignedWardenOrder,
-    ValidatedWardenOrder, WardenCheckAddress, WardenError, WardenOrderKind, WardenStateSnapshot,
-    WardenSubsystem, WARDEN_FREEZE_STATUS, WARDEN_GLOBAL_ADDRESS,
+    CallToken, KillHookOutcomeV42 as KernelKillHookOutcomeV42, OutcomeOrigin,
+    OutcomeReportProducer, SignedWardenOrder, ValidatedWardenOrder, WardenCheckAddress,
+    WardenError, WardenOrderKind, WardenStateSnapshot, WardenSubsystem, WARDEN_FREEZE_STATUS,
+    WARDEN_GLOBAL_ADDRESS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,6 +74,17 @@ pub enum WardenV42Error {
 // ============================================================================
 // Estados de Outcome v4.2 (`KillHookOutcomeV42`)
 // ============================================================================
+
+/// Estados legados v4.0 (`ACKNOWLEDGED | STOPPING | STOPPED | UNCONFIRMED`) preservados
+/// para tradução determinística de métricas e consumidores externos legados.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum KillHookOutcomeState {
+    Acknowledged,
+    Stopping,
+    Stopped,
+    Unconfirmed,
+}
 
 /// Estados canônicos do ciclo de vida do kill-hook em Warden v4.2.
 ///
@@ -690,22 +702,41 @@ impl WardenV42Adapter {
             KillHookOutcomeV42::Acknowledged => {}
         }
 
-        // Espelhamento determinístico no contrato v4.0 (`WardenSubsystem::outcome_producer`).
+        // Espelhamento determinístico no produtor W4 do núcleo (`WardenSubsystem::outcome_producer`),
+        // respeitando R-I38 (7 outcomes) e R-I39 (`Unknown` exclusivo do `Warden`).
         if current.is_none() && legacy_state == KillHookOutcomeState::Unconfirmed {
-            // O contrato v4.0 exige início em `Acknowledged` antes de `Unconfirmed`.
-            self.inner.outcome_producer.record_transition(
-                order_id,
-                target_address,
-                KillHookOutcomeState::Acknowledged,
-                recorded_at,
-                "entrada sintetizada pela tradução determinística warden_v42 -> v4.0",
-            )?;
             self.increment_legacy_metric(KillHookOutcomeState::Acknowledged)?;
         }
+        let (mirrored_state, mirrored_origin) = match next_state {
+            KillHookOutcomeV42::Acknowledged => {
+                (KernelKillHookOutcomeV42::Partial, OutcomeOrigin::Worker)
+            }
+            KillHookOutcomeV42::Stopping => (
+                KernelKillHookOutcomeV42::Indeterminate,
+                OutcomeOrigin::Worker,
+            ),
+            KillHookOutcomeV42::Stopped => {
+                (KernelKillHookOutcomeV42::Undone, OutcomeOrigin::Worker)
+            }
+            KillHookOutcomeV42::Unconfirmed
+                if current == Some(KillHookOutcomeV42::Acknowledged) =>
+            {
+                (
+                    KernelKillHookOutcomeV42::Indeterminate,
+                    OutcomeOrigin::Worker,
+                )
+            }
+            KillHookOutcomeV42::WorkerUnknown
+            | KillHookOutcomeV42::ZombieBoundExceeded
+            | KillHookOutcomeV42::Unconfirmed => {
+                (KernelKillHookOutcomeV42::Unknown, OutcomeOrigin::Warden)
+            }
+        };
         self.inner.outcome_producer.record_transition(
             order_id,
             target_address,
-            legacy_state,
+            mirrored_state,
+            mirrored_origin,
             recorded_at,
             detail,
         )?;

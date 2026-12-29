@@ -14,13 +14,13 @@ use arkhe_kernel::broker_sqlite::{
     AuthenticatedOperator, GlobalKillSwitchState, InitialKillSwitchMode, SqliteDispatchJournal,
 };
 use arkhe_kernel::warden::{
-    CallToken, CallTokenClaims, KillHookOutcomeReport, KillHookOutcomeState, OutcomeReportProducer,
-    SignedWardenOrder, WardenCheckAddress, WardenError, WardenOrderKind, WardenStateSnapshot,
-    WardenSubsystem, WARDEN_GLOBAL_ADDRESS,
+    CallToken, CallTokenClaims, KillHookOutcomeReport, KillHookOutcomeV42, OutcomeOrigin,
+    OutcomeReportProducer, SignedWardenOrder, WardenCheckAddress, WardenError, WardenOrderKind,
+    WardenStateSnapshot, WardenSubsystem, WARDEN_GLOBAL_ADDRESS,
 };
 use arkhe_kernel::warden_v42::{
-    KillHookOutcomeReportV42, KillHookOutcomeV42, ResetCallerRole, WardenLegacyMetricsSnapshot,
-    WardenV42Adapter, WardenV42Error, ZombieBoundStatus,
+    KillHookOutcomeReportV42, KillHookOutcomeV42 as AdapterKillHookOutcomeV42, ResetCallerRole,
+    WardenLegacyMetricsSnapshot, WardenV42Adapter, WardenV42Error, ZombieBoundStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -222,7 +222,7 @@ impl KillSwitchController {
                 &payload.order_id,
                 target_address,
                 worker_id,
-                KillHookOutcomeV42::WorkerUnknown,
+                AdapterKillHookOutcomeV42::WorkerUnknown,
                 now_secs,
                 "worker alvo desconhecido no arkhe-broker-daemon",
             )?;
@@ -240,7 +240,7 @@ impl KillSwitchController {
             &payload.order_id,
             target_address,
             worker_id,
-            KillHookOutcomeV42::Acknowledged,
+            AdapterKillHookOutcomeV42::Acknowledged,
             now_secs,
             "ordem Warden v4.2 validada em W1 e latch aplicado em W2",
         )?;
@@ -248,7 +248,7 @@ impl KillSwitchController {
             &payload.order_id,
             target_address,
             worker_id,
-            KillHookOutcomeV42::Stopping,
+            AdapterKillHookOutcomeV42::Stopping,
             now_secs,
             "iniciando preempção de alvos em voo sob ZombieBoundMonitor",
         )?;
@@ -276,7 +276,7 @@ impl KillSwitchController {
             .evaluate(&payload.order_id, now_secs)?;
         let (final_state, detail) = match zombie_status {
             ZombieBoundStatus::Exceeded(breach) => (
-                KillHookOutcomeV42::ZombieBoundExceeded,
+                AdapterKillHookOutcomeV42::ZombieBoundExceeded,
                 format!(
                     "limite zumbi excedido durante preempção ({}s > {}s)",
                     breach.elapsed_secs, breach.bound_secs
@@ -285,13 +285,13 @@ impl KillSwitchController {
             ZombieBoundStatus::NotTracked | ZombieBoundStatus::WithinBound { .. } => {
                 if any_unconfirmed {
                     (
-                        KillHookOutcomeV42::Unconfirmed,
+                        AdapterKillHookOutcomeV42::Unconfirmed,
                         "preempção pós-dispatch ou falha de driver; parada não confirmada"
                             .to_string(),
                     )
                 } else {
                     (
-                        KillHookOutcomeV42::Stopped,
+                        AdapterKillHookOutcomeV42::Stopped,
                         "todos os alvos em voo encerrados com confirmação".to_string(),
                     )
                 }
@@ -393,20 +393,6 @@ impl KillSwitchController {
         }
 
         let target_address = &payload.target_address;
-        warden.outcome_producer.record_transition(
-            &payload.order_id,
-            target_address,
-            KillHookOutcomeState::Acknowledged,
-            now_secs,
-            "ordem Warden validada em W1 e latch aplicado em W2",
-        )?;
-        warden.outcome_producer.record_transition(
-            &payload.order_id,
-            target_address,
-            KillHookOutcomeState::Stopping,
-            now_secs,
-            "iniciando preempção de alvos em voo",
-        )?;
 
         let targets: Vec<(Digest32, PreemptionTarget, PreemptionPhase)> = self
             .lock_in_flight()
@@ -428,19 +414,20 @@ impl KillSwitchController {
 
         let (final_state, detail) = if any_unconfirmed {
             (
-                KillHookOutcomeState::Unconfirmed,
-                "preempção pós-dispatch ou falha de driver; parada não confirmada",
+                KillHookOutcomeV42::Indeterminate,
+                "preempção pós-dispatch ou falha de driver; efeito indeterminado",
             )
         } else {
             (
-                KillHookOutcomeState::Stopped,
-                "todos os alvos em voo encerrados com confirmação",
+                KillHookOutcomeV42::Aborted,
+                "todos os alvos em voo abortados com confirmação",
             )
         };
         let report = warden.outcome_producer.record_transition(
             &payload.order_id,
             target_address,
             final_state,
+            OutcomeOrigin::Warden,
             now_secs,
             detail,
         )?;
@@ -589,37 +576,26 @@ impl KillSwitchController {
         if let Some(warden) = &self.warden {
             let order_id = format!("kill-switch-epoch-{}", state.epoch);
             let now_secs = u64::try_from(now_ns / 1_000_000_000).unwrap_or(0);
-            let _ = warden.outcome_producer.record_transition(
-                &order_id,
-                WARDEN_GLOBAL_ADDRESS,
-                KillHookOutcomeState::Acknowledged,
-                now_secs,
-                reason,
-            );
-            let _ = warden.outcome_producer.record_transition(
-                &order_id,
-                WARDEN_GLOBAL_ADDRESS,
-                KillHookOutcomeState::Stopping,
-                now_secs,
-                "preempção global do kill-switch em andamento",
-            );
             let (final_state, detail) = if any_unconfirmed {
                 (
-                    KillHookOutcomeState::Unconfirmed,
-                    "ao menos um alvo pós-dispatch/falho permanece não confirmado",
+                    KillHookOutcomeV42::Indeterminate,
+                    format!(
+                        "{reason}: ao menos um alvo pós-dispatch/falho permanece indeterminado"
+                    ),
                 )
             } else {
                 (
-                    KillHookOutcomeState::Stopped,
-                    "preempção global concluída com confirmação",
+                    KillHookOutcomeV42::Aborted,
+                    format!("{reason}: preempção global abortada com confirmação"),
                 )
             };
             let _ = warden.outcome_producer.record_transition(
                 &order_id,
                 WARDEN_GLOBAL_ADDRESS,
                 final_state,
+                OutcomeOrigin::Warden,
                 now_secs,
-                detail,
+                &detail,
             );
         }
 
@@ -1597,7 +1573,7 @@ mod health_tests {
 
     #[test]
     fn kill_switch_controller_integrates_warden_w1_to_w4_without_duplicate_daemon() {
-        use arkhe_kernel::warden::{WardenOrderPayload, WARDEN_FREEZE_STATUS};
+        use arkhe_kernel::warden::{AuthorityRole, WardenOrderPayload, WARDEN_FREEZE_STATUS};
         use ed25519_dalek::SigningKey;
         use std::collections::BTreeMap;
 
@@ -1657,6 +1633,7 @@ mod health_tests {
                 reason: "contenção de emergência".into(),
                 issued_at: now + 2,
                 ttl_secs: 60,
+                authority_role: None,
             },
             &issuer_sk,
         )
@@ -1665,20 +1642,16 @@ mod health_tests {
             .apply_warden_order(&latch_order, now + 2, &DummyPreemptionDriver)
             .expect("ordem LatchAndRevoke deve ser aplicada");
         let report = report.expect("LatchAndRevoke deve emitir KillHookOutcomeReport W4");
-        assert_eq!(report.current_state, KillHookOutcomeState::Unconfirmed);
+        assert_eq!(report.current_state, KillHookOutcomeV42::Indeterminate);
         assert_eq!(report.freeze_status, WARDEN_FREEZE_STATUS);
-        assert_eq!(report.transitions.len(), 3);
+        assert_eq!(report.transitions.len(), 1);
         assert_eq!(
             report.transitions[0].state,
-            KillHookOutcomeState::Acknowledged
+            KillHookOutcomeV42::Indeterminate
         );
-        assert_eq!(report.transitions[1].state, KillHookOutcomeState::Stopping);
-        assert_eq!(
-            report.transitions[2].state,
-            KillHookOutcomeState::Unconfirmed
-        );
+        assert_eq!(report.transitions[0].origin, OutcomeOrigin::Warden);
 
-        // ResetLatch limpa o latch mas preserva `grant-1` permanentemente revogado (R-I28).
+        // ResetLatch limpa o latch mas preserva `grant-1` permanentemente revogado (R-I28, R-I40).
         let reset_order = SignedWardenOrder::sign(
             WardenOrderPayload {
                 order_id: "ord-ks-reset-1".into(),
@@ -1689,6 +1662,7 @@ mod health_tests {
                 reason: "reset supervisionado".into(),
                 issued_at: now + 5,
                 ttl_secs: 60,
+                authority_role: Some(AuthorityRole::SafetyOfficer),
             },
             &issuer_sk,
         )
@@ -1709,9 +1683,9 @@ mod health_tests {
 
     #[test]
     fn kill_switch_controller_integrates_warden_v42_adapter_and_legacy_metrics() {
-        use arkhe_kernel::warden::{WardenOrderPayload, WARDEN_FREEZE_STATUS};
+        use arkhe_kernel::warden::{AuthorityRole, WardenOrderPayload, WARDEN_FREEZE_STATUS};
         use arkhe_kernel::warden_v42::{
-            NonOperatorResetGuard, WardenV42Adapter, ZombieBoundMonitor,
+            KillHookOutcomeState, NonOperatorResetGuard, WardenV42Adapter, ZombieBoundMonitor,
         };
         use ed25519_dalek::SigningKey;
         use std::collections::BTreeMap;
@@ -1759,6 +1733,7 @@ mod health_tests {
                 reason: "worker desconhecido detectado".into(),
                 issued_at: now,
                 ttl_secs: 60,
+                authority_role: None,
             },
             &worker_sk,
         )
@@ -1775,7 +1750,7 @@ mod health_tests {
         let report_unknown = report_unknown.expect("relatório v4.2 deve existir");
         assert_eq!(
             report_unknown.current_state,
-            KillHookOutcomeV42::WorkerUnknown
+            AdapterKillHookOutcomeV42::WorkerUnknown
         );
         assert_eq!(
             report_unknown.legacy_v40_state,
@@ -1794,6 +1769,7 @@ mod health_tests {
                 reason: "tentativa não autorizada".into(),
                 issued_at: now + 1,
                 ttl_secs: 60,
+                authority_role: None,
             },
             &worker_sk,
         )
@@ -1823,6 +1799,7 @@ mod health_tests {
                 reason: "reset supervisionado".into(),
                 issued_at: now + 2,
                 ttl_secs: 60,
+                authority_role: Some(AuthorityRole::SafetyOfficer),
             },
             &operator_sk,
         )
