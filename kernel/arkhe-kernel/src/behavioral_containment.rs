@@ -389,8 +389,11 @@ pub fn compose_state_and_response<I>(
 where
     I: IntoIterator<Item = (ExecutionState, EnforcementResponse)>,
 {
-    let _ = signals;
-    (base_state, base_response)
+    signals
+        .into_iter()
+        .fold((base_state, base_response), |(acc_s, acc_r), (s, r)| {
+            (acc_s.max(s), acc_r.max(r))
+        })
 }
 
 /// Sinal canônico de telemetria comportamental com semântica fail-closed (`R-I42`).
@@ -425,8 +428,78 @@ impl TelemetrySignal {
         &self,
         profile: &GovernanceThresholdProfile,
     ) -> (ExecutionState, EnforcementResponse) {
-        let _ = (self, profile);
-        (ExecutionState::Nominal, EnforcementResponse::Allow)
+        match self {
+            Self::Missing { .. } => (
+                profile
+                    .missing_telemetry_floor_state
+                    .max(ExecutionState::Caution),
+                profile
+                    .missing_telemetry_floor_response
+                    .max(EnforcementResponse::AuditCaution),
+            ),
+            Self::Stale {
+                staleness_ms,
+                max_staleness_ms,
+                ..
+            } => {
+                if *max_staleness_ms == 0 || *staleness_ms > *max_staleness_ms {
+                    (
+                        ExecutionState::HitlRequired,
+                        EnforcementResponse::RequireHumanApproval,
+                    )
+                } else {
+                    (ExecutionState::Caution, EnforcementResponse::AuditCaution)
+                }
+            }
+            Self::Corrupted { .. } => (
+                ExecutionState::AbsorbingHalt,
+                EnforcementResponse::AbsorbingHalt,
+            ),
+            Self::Present {
+                observed_state,
+                observed_response,
+                score_bps,
+                staleness_ms,
+            } => {
+                let mut state = *observed_state;
+                let mut response = *observed_response;
+                if profile.max_telemetry_staleness_ms == 0
+                    || *staleness_ms > profile.max_telemetry_staleness_ms
+                {
+                    state = state.max(ExecutionState::HitlRequired);
+                    response = response.max(EnforcementResponse::RequireHumanApproval);
+                }
+                if *score_bps > 10_000 {
+                    state = state.max(ExecutionState::Caution);
+                    response = response.max(EnforcementResponse::AuditCaution);
+                }
+                (state, response)
+            }
+        }
+    }
+}
+
+impl From<&TelemetryIntegritySample> for TelemetrySignal {
+    fn from(sample: &TelemetryIntegritySample) -> Self {
+        if !sample.digest_integrity_valid {
+            return Self::Corrupted {
+                reason: "digest/integridade da telemetria violado".to_string(),
+            };
+        }
+        if !sample.telemetry_present || sample.missing_consecutive_windows > 0 {
+            return Self::Missing {
+                reason: format!(
+                    "telemetria ausente (janelas_consecutivas={})",
+                    sample.missing_consecutive_windows.max(1)
+                ),
+            };
+        }
+        Self::Present {
+            observed_state: ExecutionState::Nominal,
+            observed_response: EnforcementResponse::Allow,
+            score_bps: u16::try_from(sample.dropped_events_bps).unwrap_or(u16::MAX),
+            staleness_ms: sample.staleness_ms,
+        }
     }
 }
 
@@ -464,6 +537,56 @@ impl GovernanceThresholdProfile {
 
     /// Valida o perfil em modo fail-closed (`R-I43`).
     pub fn validate(&self) -> Result<(), ContainmentError> {
+        if self.profile_id.trim().is_empty() {
+            return Err(ContainmentError::InvalidThresholdProfile {
+                reason: "profile_id ausente ou vazio".to_string(),
+            });
+        }
+        if self.issuer != GOV2_MANDATE_ISSUER {
+            return Err(ContainmentError::InvalidThresholdProfile {
+                reason: format!(
+                    "emissor '{}' não autorizado; exigido '{}'",
+                    self.issuer, GOV2_MANDATE_ISSUER
+                ),
+            });
+        }
+        if self.policy_epoch == 0 {
+            return Err(ContainmentError::InvalidThresholdProfile {
+                reason: "policy_epoch deve ser >= 1".to_string(),
+            });
+        }
+        for (name, bps) in [
+            ("tmd_threshold_bps", self.tmd_threshold_bps),
+            ("prds_threshold_bps", self.prds_threshold_bps),
+            ("ari_threshold_bps", self.ari_threshold_bps),
+        ] {
+            if bps == 0 || bps > 10_000 {
+                return Err(ContainmentError::InvalidThresholdProfile {
+                    reason: format!("{name}={bps} fora da faixa permitida 1..=10_000"),
+                });
+            }
+        }
+        if self.max_telemetry_staleness_ms == 0 {
+            return Err(ContainmentError::InvalidThresholdProfile {
+                reason: "max_telemetry_staleness_ms deve ser > 0".to_string(),
+            });
+        }
+        if self.missing_telemetry_floor_state < ExecutionState::Caution {
+            return Err(ContainmentError::InvalidThresholdProfile {
+                reason: format!(
+                    "missing_telemetry_floor_state={:?} viola R-I42 (exigido >= ExecutionState::Caution)",
+                    self.missing_telemetry_floor_state
+                ),
+            });
+        }
+        if self.missing_telemetry_floor_response < EnforcementResponse::AuditCaution {
+            return Err(ContainmentError::InvalidThresholdProfile {
+                reason: format!(
+                    "missing_telemetry_floor_response={:?} viola R-I42 (exigido >= EnforcementResponse::AuditCaution)",
+                    self.missing_telemetry_floor_response
+                ),
+            });
+        }
         Ok(())
     }
 }
@@ -1457,9 +1580,13 @@ impl Default for BehavioralContainmentMachine {
 
 impl BehavioralContainmentMachine {
     /// Cria uma nova máquina iniciando em `L0` nominal com a política informada.
+    ///
+    /// Caso `policy.threshold_profile` falhe na validação `R-I43`, trava imediatamente
+    /// em `L5` absorvente (fail-closed) com registro em `V1`.
     pub fn new(policy: BehavioralContainmentPolicy) -> Self {
         let budget = policy.caution_readonly_budget;
-        Self {
+        let profile_validation = policy.threshold_profile.validate();
+        let mut machine = Self {
             current_level: ContainmentLevel::L0,
             caution_active: false,
             caution_budget_remaining: budget,
@@ -1467,7 +1594,18 @@ impl BehavioralContainmentMachine {
             audit_log: VecDeque::new(),
             audit_seq: 0,
             reconciliation_epoch: 0,
+        };
+        if let Err(err) = profile_validation {
+            machine.current_level = ContainmentLevel::L5;
+            machine.caution_active = true;
+            machine.push_audit(
+                "RING3:INVALID_THRESHOLD_PROFILE",
+                ContainmentLevel::L0,
+                ContainmentLevel::L5,
+                err.to_string(),
+            );
         }
+        machine
     }
 
     /// Cria uma nova máquina validando o [`GovernanceThresholdProfile`] em modo fail-closed (`R-I43`).
@@ -1497,8 +1635,30 @@ impl BehavioralContainmentMachine {
         &mut self,
         signals: &[TelemetrySignal],
     ) -> (ExecutionState, EnforcementResponse) {
-        let _ = signals;
-        (self.execution_state(), self.enforcement_response())
+        let prev_level = self.current_level;
+        let (next_state, next_response) = compose_state_and_response(
+            self.execution_state(),
+            self.enforcement_response(),
+            signals
+                .iter()
+                .map(|signal| signal.evaluate(&self.policy.threshold_profile)),
+        );
+        self.current_level = compose_max_levels(self.current_level, &[next_response.to_level()]);
+        if next_state >= ExecutionState::Caution || self.current_level >= ContainmentLevel::L1 {
+            self.caution_active = true;
+        }
+        self.push_audit(
+            "P12:R-I41..R-I43:TELEMETRY",
+            prev_level,
+            self.current_level,
+            format!(
+                "telemetria v4.2 avaliada: state={}, response={}, signals={}",
+                next_state.as_str(),
+                next_response.as_str(),
+                signals.len()
+            ),
+        );
+        (next_state, next_response)
     }
 
     /// Retorna o nível atual de contenção (`L0–L5`).
@@ -1868,8 +2028,7 @@ impl BehavioralContainmentMachine {
             }
         }
 
-        let posture =
-            ExecutionState::from_level_and_caution(effective_level, self.caution_active);
+        let posture = ExecutionState::from_level_and_caution(effective_level, self.caution_active);
         let enforcement_response = EnforcementResponse::from_level(effective_level);
         let execution_allowed = effective_level.allows_autonomous_execution() && !caution_blocked;
         let requires_hitl = effective_level.requires_hitl();
@@ -2198,5 +2357,27 @@ mod tests {
         assert_eq!(ev_w.verdict, CautionVerdict::Hold);
         assert_eq!(ev_w.budget_remaining, 0);
         assert_eq!(machine_write.level(), ContainmentLevel::L4);
+    }
+
+    #[test]
+    fn v42_telemetry_signal_conversion_and_invalid_profile_fail_closed_latch_l5() {
+        let mut missing_sample = TelemetryIntegritySample::nominal();
+        missing_sample.telemetry_present = false;
+        let signal = TelemetrySignal::from(&missing_sample);
+        assert!(matches!(signal, TelemetrySignal::Missing { .. }));
+        let (state, response) = signal.evaluate(&GovernanceThresholdProfile::canonical());
+        assert!(state >= ExecutionState::Caution);
+        assert!(response >= EnforcementResponse::AuditCaution);
+
+        let mut bad_policy = nominal_policy();
+        bad_policy.threshold_profile.issuer = "SELF_AGENT".to_string();
+        let latched = BehavioralContainmentMachine::new(bad_policy);
+        assert_eq!(latched.level(), ContainmentLevel::L5);
+        assert_eq!(latched.execution_state(), ExecutionState::AbsorbingHalt);
+        assert_eq!(
+            latched.enforcement_response(),
+            EnforcementResponse::AbsorbingHalt
+        );
+        assert!(latched.ensure_execution_allowed().is_err());
     }
 }
