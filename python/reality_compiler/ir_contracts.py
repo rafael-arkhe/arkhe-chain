@@ -934,6 +934,132 @@ def _combine_div_label(left_label: str, right_label: str, dim: DimensionVector) 
 
 
 @dataclass(frozen=True)
+class SIUnitSpec:
+    """Especificação de unidade SI ou derivada com fator linear e offset (RC-M02, RC-M07)."""
+
+    symbol: str
+    dimension: DimensionVector
+    scale_to_si: float = 1.0
+    offset_to_si: float = 0.0
+    is_absolute_temperature: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.symbol.strip():
+            raise DimensionalMismatchError("Símbolo de unidade SI não pode ser vazio.")
+        if not math.isfinite(self.scale_to_si) or self.scale_to_si <= 0.0:
+            raise DimensionalMismatchError(
+                f"scale_to_si inválido para unidade {self.symbol!r}: {self.scale_to_si!r}."
+            )
+        if not math.isfinite(self.offset_to_si):
+            raise DimensionalMismatchError(
+                f"offset_to_si não finito para unidade {self.symbol!r}: {self.offset_to_si!r}."
+            )
+        if self.is_absolute_temperature and self.dimension != DIM_TEMPERATURE:
+            raise DimensionalMismatchError(
+                f"Unidade '{self.symbol}' marcada como temperatura absoluta exige DIM_TEMPERATURE."
+            )
+
+
+class SIUnitRegistry:
+    """Registro de unidades SI com conversão dimensional e semântica de temperatura (RC-M02/M07)."""
+
+    def __init__(self, specs: Sequence[SIUnitSpec] = ()) -> None:
+        self._specs: dict[str, SIUnitSpec] = {}
+        for spec in specs:
+            self.register(spec)
+
+    def register(self, spec: SIUnitSpec) -> None:
+        self._specs[spec.symbol] = spec
+
+    def resolve(self, unit_symbol: str) -> SIUnitSpec:
+        spec = self._specs.get(unit_symbol)
+        if spec is None:
+            raise DimensionalMismatchError(f"Unidade desconhecida no registro SI: {unit_symbol!r}.")
+        return spec
+
+    def quantity(
+        self,
+        value: float,
+        unit_symbol: str,
+        *,
+        uncertainty: float = 0.0,
+        resolution: float | None = None,
+        calibration: CalibrationMetadata | None = None,
+    ) -> MeasurementQuantity:
+        spec = self.resolve(unit_symbol)
+        return MeasurementQuantity(
+            value=value,
+            uncertainty=uncertainty,
+            dimension=spec.dimension,
+            unit_label=spec.symbol,
+            resolution=resolution,
+            calibration=calibration,
+            is_absolute_temperature=spec.is_absolute_temperature,
+            scale_to_si=spec.scale_to_si,
+            offset_to_si=spec.offset_to_si,
+        )
+
+    def convert(self, quantity: MeasurementQuantity, target_unit: str) -> MeasurementQuantity:
+        src = self.resolve(quantity.unit_label)
+        dst = self.resolve(target_unit)
+        if src.dimension != dst.dimension:
+            raise DimensionalMismatchError(
+                f"Conversão dimensional incompatível: '{src.symbol}' -> '{dst.symbol}'."
+            )
+        if src.is_absolute_temperature != dst.is_absolute_temperature:
+            raise DimensionalMismatchError(
+                f"Conversão inválida entre temperatura absoluta e diferença de temperatura: "
+                f"'{src.symbol}' -> '{dst.symbol}'."
+            )
+        si_val = quantity.value * src.scale_to_si + src.offset_to_si
+        dst_val = (si_val - dst.offset_to_si) / dst.scale_to_si
+        dst_unc = (quantity.uncertainty * src.scale_to_si) / dst.scale_to_si
+        return MeasurementQuantity(
+            value=dst_val,
+            uncertainty=dst_unc,
+            dimension=dst.dimension,
+            unit_label=dst.symbol,
+            resolution=quantity.resolution,
+            calibration=quantity.calibration,
+            is_absolute_temperature=dst.is_absolute_temperature,
+            scale_to_si=dst.scale_to_si,
+            offset_to_si=dst.offset_to_si,
+        )
+
+
+def build_default_si_unit_registry() -> SIUnitRegistry:
+    """Constrói registro SI canônico com unidades base, derivadas e escalas de temperatura."""
+    return SIUnitRegistry(
+        (
+            SIUnitSpec("1", DIMENSIONLESS, 1.0),
+            SIUnitSpec("kg", DIM_MASS, 1.0),
+            SIUnitSpec("g", DIM_MASS, 1e-3),
+            SIUnitSpec("m", DIM_LENGTH, 1.0),
+            SIUnitSpec("km", DIM_LENGTH, 1e3),
+            SIUnitSpec("cm", DIM_LENGTH, 1e-2),
+            SIUnitSpec("s", DIM_TIME, 1.0),
+            SIUnitSpec("ms", DIM_TIME, 1e-3),
+            SIUnitSpec("A", DIM_CURRENT, 1.0),
+            SIUnitSpec("K", DIM_TEMPERATURE, 1.0, offset_to_si=0.0, is_absolute_temperature=True),
+            SIUnitSpec(
+                "degC", DIM_TEMPERATURE, 1.0, offset_to_si=273.15, is_absolute_temperature=True
+            ),
+            SIUnitSpec("dK", DIM_TEMPERATURE, 1.0, offset_to_si=0.0, is_absolute_temperature=False),
+            SIUnitSpec(
+                "ddegC", DIM_TEMPERATURE, 1.0, offset_to_si=0.0, is_absolute_temperature=False
+            ),
+            SIUnitSpec("mol", DIM_AMOUNT, 1.0),
+            SIUnitSpec("cd", DIM_LUMINOSITY, 1.0),
+            SIUnitSpec("m/s", DIM_VELOCITY, 1.0),
+            SIUnitSpec("m/s^2", DIM_ACCELERATION, 1.0),
+            SIUnitSpec("N", DIM_FORCE, 1.0),
+            SIUnitSpec("J", DIM_ENERGY, 1.0),
+            SIUnitSpec("W", DIM_POWER, 1.0),
+        )
+    )
+
+
+@dataclass(frozen=True)
 class MeasurementQuantity:
     """Grandeza física com incerteza (``sigma >= 0``), resolução, calibração e dimensão SI (RC-M02)."""
 
@@ -943,6 +1069,9 @@ class MeasurementQuantity:
     unit_label: str = "1"
     resolution: float | None = None
     calibration: CalibrationMetadata | None = None
+    is_absolute_temperature: bool = False
+    scale_to_si: float = 1.0
+    offset_to_si: float = 0.0
 
     def __post_init__(self) -> None:
         if isinstance(self.value, bool) or not math.isfinite(float(self.value)):
@@ -958,10 +1087,25 @@ class MeasurementQuantity:
                 raise ValueError(f"Resolução deve ser >= 0; recebido {self.resolution!r}.")
         if not isinstance(self.dimension, DimensionVector):
             raise DimensionalMismatchError("dimension deve ser uma instância de DimensionVector.")
+        if self.is_absolute_temperature and self.dimension != DIM_TEMPERATURE:
+            raise DimensionalMismatchError(
+                "is_absolute_temperature=True exige dimensão DIM_TEMPERATURE."
+            )
+        if not math.isfinite(self.scale_to_si) or self.scale_to_si <= 0.0:
+            raise DimensionalMismatchError(f"scale_to_si inválido: {self.scale_to_si!r}.")
+        if not math.isfinite(self.offset_to_si):
+            raise DimensionalMismatchError(f"offset_to_si inválido: {self.offset_to_si!r}.")
         object.__setattr__(self, "value", float(self.value))
         object.__setattr__(self, "uncertainty", float(self.uncertainty))
+        object.__setattr__(self, "scale_to_si", float(self.scale_to_si))
+        object.__setattr__(self, "offset_to_si", float(self.offset_to_si))
         if self.resolution is not None:
             object.__setattr__(self, "resolution", float(self.resolution))
+
+    def _align_same_dimension(self, other: MeasurementQuantity) -> tuple[float, float]:
+        """Converte valor e incerteza de `other` para a escala linear de `self`."""
+        factor = other.scale_to_si / self.scale_to_si
+        return other.value * factor, other.uncertainty * factor
 
     def add(self, other: MeasurementQuantity) -> MeasurementQuantity:
         """Soma duas grandezas de mesma dimensão com propagação em quadratura gaussiana."""
@@ -972,11 +1116,33 @@ class MeasurementQuantity:
                 f"Incompatibilidade dimensional na soma: {self.unit_label} "
                 f"{self.dimension.to_dict()} != {other.unit_label} {other.dimension.to_dict()}."
             )
+        if self.is_absolute_temperature and other.is_absolute_temperature:
+            raise DimensionalMismatchError(
+                "Soma de duas temperaturas absolutas é fisicamente inválida; "
+                "some uma diferença de temperatura (dK/ddegC)."
+            )
+        if self.is_absolute_temperature and not other.is_absolute_temperature:
+            delta_val, delta_unc = self._align_same_dimension(other)
+            return MeasurementQuantity(
+                value=self.value + delta_val,
+                uncertainty=math.hypot(self.uncertainty, delta_unc),
+                dimension=self.dimension,
+                unit_label=self.unit_label,
+                is_absolute_temperature=True,
+                scale_to_si=self.scale_to_si,
+                offset_to_si=self.offset_to_si,
+            )
+        if not self.is_absolute_temperature and other.is_absolute_temperature:
+            return other.add(self)
+
+        other_val, other_unc = self._align_same_dimension(other)
         return MeasurementQuantity(
-            value=self.value + other.value,
-            uncertainty=math.hypot(self.uncertainty, other.uncertainty),
+            value=self.value + other_val,
+            uncertainty=math.hypot(self.uncertainty, other_unc),
             dimension=self.dimension,
             unit_label=self.unit_label,
+            scale_to_si=self.scale_to_si,
+            offset_to_si=self.offset_to_si,
         )
 
     def sub(self, other: MeasurementQuantity) -> MeasurementQuantity:
@@ -988,17 +1154,55 @@ class MeasurementQuantity:
                 f"Incompatibilidade dimensional na subtração: {self.unit_label} "
                 f"{self.dimension.to_dict()} != {other.unit_label} {other.dimension.to_dict()}."
             )
+        if self.is_absolute_temperature and other.is_absolute_temperature:
+            left_k = self.value * self.scale_to_si + self.offset_to_si
+            right_k = other.value * other.scale_to_si + other.offset_to_si
+            left_unc_k = self.uncertainty * self.scale_to_si
+            right_unc_k = other.uncertainty * other.scale_to_si
+            return MeasurementQuantity(
+                value=left_k - right_k,
+                uncertainty=math.hypot(left_unc_k, right_unc_k),
+                dimension=DIM_TEMPERATURE,
+                unit_label="dK",
+                is_absolute_temperature=False,
+                scale_to_si=1.0,
+                offset_to_si=0.0,
+            )
+        if self.is_absolute_temperature and not other.is_absolute_temperature:
+            delta_val, delta_unc = self._align_same_dimension(other)
+            return MeasurementQuantity(
+                value=self.value - delta_val,
+                uncertainty=math.hypot(self.uncertainty, delta_unc),
+                dimension=self.dimension,
+                unit_label=self.unit_label,
+                is_absolute_temperature=True,
+                scale_to_si=self.scale_to_si,
+                offset_to_si=self.offset_to_si,
+            )
+        if not self.is_absolute_temperature and other.is_absolute_temperature:
+            raise DimensionalMismatchError(
+                "Não é permitido subtrair uma temperatura absoluta de uma diferença de temperatura."
+            )
+
+        other_val, other_unc = self._align_same_dimension(other)
         return MeasurementQuantity(
-            value=self.value - other.value,
-            uncertainty=math.hypot(self.uncertainty, other.uncertainty),
+            value=self.value - other_val,
+            uncertainty=math.hypot(self.uncertainty, other_unc),
             dimension=self.dimension,
             unit_label=self.unit_label,
+            scale_to_si=self.scale_to_si,
+            offset_to_si=self.offset_to_si,
         )
 
     def mul(self, other: MeasurementQuantity) -> MeasurementQuantity:
         """Multiplica duas grandezas propagando dimensão e incerteza em primeira ordem."""
         if not isinstance(other, MeasurementQuantity):
             raise DimensionalMismatchError("Operando inválido para multiplicação dimensional.")
+        if self.offset_to_si != 0.0 or other.offset_to_si != 0.0:
+            raise DimensionalMismatchError(
+                "Multiplicação com escala de temperatura com offset (ex.: degC) exige "
+                "conversão explícita para Kelvin (K) ou diferença (dK)."
+            )
         result_dim = self.dimension.mul(other.dimension)
         result_val = self.value * other.value
         result_sigma = math.hypot(
@@ -1016,6 +1220,11 @@ class MeasurementQuantity:
         """Divide duas grandezas propagando dimensão e incerteza em primeira ordem."""
         if not isinstance(other, MeasurementQuantity):
             raise DimensionalMismatchError("Operando inválido para divisão dimensional.")
+        if self.offset_to_si != 0.0 or other.offset_to_si != 0.0:
+            raise DimensionalMismatchError(
+                "Divisão com escala de temperatura com offset (ex.: degC) exige "
+                "conversão explícita para Kelvin (K) ou diferença (dK)."
+            )
         if other.value == 0.0:
             raise ZeroDivisionError("Divisão por grandeza física de valor zero.")
         result_dim = self.dimension.div(other.dimension)

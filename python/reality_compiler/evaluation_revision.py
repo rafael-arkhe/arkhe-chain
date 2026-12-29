@@ -11,6 +11,8 @@ import hashlib
 import json
 import math
 import random
+import re
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -26,8 +28,59 @@ _UNFALSIFIABLE_PHENOMENAL_MARKERS: tuple[str, ...] = (
     " ".join(("consciência", "fenomenal")),
     " ".join(("consciencia", "fenomenal")),
     "phenomenal consciousness",
+    "phenomenal experience",
+    "experiencia fenomenal",
     "what it is like",
+    "sentience",
+    "senciencia",
+    "sentient",
+    "senciente",
+    "inner feeling",
+    "sentimento interno",
+    "felt experience",
+    "integrated information theory",
+    "teoria da informacao integrada",
+    "iit",
+    "φ",
 )
+
+_FORBIDDEN_PHI_ASSIGNMENT_RE: re.Pattern[str] = re.compile(r"\bphi\s*[:=]")
+
+
+def normalize_epistemic_claim_text(raw: str) -> str:
+    """Normaliza texto em tempo linear O(L) removendo ofuscação Unicode (zero-width/Cf/Mn).
+
+    Pipeline determinístico: NFKC -> remoção de caracteres de formatação invisíveis (`Cf`,
+    como U+200B zero-width space) -> decomposição NFD sem marcas combinantes (`Mn`) ->
+    `casefold().strip()`.
+    """
+    nfkc = unicodedata.normalize("NFKC", str(raw))
+    no_cf = "".join(ch for ch in nfkc if unicodedata.category(ch) != "Cf")
+    nfd = unicodedata.normalize("NFD", no_cf)
+    no_mn = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    return no_mn.casefold().strip()
+
+
+_NORMALIZED_PHENOMENAL_MARKERS: tuple[str, ...] = tuple(
+    dict.fromkeys(normalize_epistemic_claim_text(m) for m in _UNFALSIFIABLE_PHENOMENAL_MARKERS)
+)
+
+
+def detect_phenomenal_markers(text: str) -> tuple[str, ...]:
+    """Detecta marcadores de alegações fenomenais ou IIT Phi mesmo sob ofuscação zero-width."""
+    normalized = normalize_epistemic_claim_text(text)
+    found: list[str] = []
+    for marker in _NORMALIZED_PHENOMENAL_MARKERS:
+        if not marker:
+            continue
+        if marker == "iit":
+            if re.search(r"\biit\b", normalized):
+                found.append(marker)
+        elif marker in normalized:
+            found.append(marker)
+    if _FORBIDDEN_PHI_ASSIGNMENT_RE.search(normalized):
+        found.append("phi_assignment")
+    return tuple(dict.fromkeys(found))
 
 
 # ---------------------------------------------------------------------------
@@ -952,12 +1005,15 @@ class ConsciousnessResearchExtension:
                 "previsões funcionais/comportamentais falsificáveis (RC-I16)."
             )
 
-        lowered_statement = claim.statement.lower()
-        for marker in _UNFALSIFIABLE_PHENOMENAL_MARKERS:
-            if marker in lowered_statement:
+        for field_name, field_value in (
+            ("statement", claim.statement),
+            ("functional_prediction", claim.functional_prediction),
+        ):
+            markers = detect_phenomenal_markers(field_value)
+            if markers:
                 raise UnfalsifiableConsciousnessClaimError(
                     "FAIL_CLOSED: alegação fenomenal não falsificável detectada "
-                    f"('{marker}') sob disciplina epistêmica tau (RC-I16)."
+                    f"em '{field_name}' ({', '.join(markers)}) sob disciplina epistêmica tau (RC-T015/RC-AC23)."
                 )
 
         if not claim.tau_observable:
