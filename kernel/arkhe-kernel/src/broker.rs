@@ -878,6 +878,9 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             provenance: scope_context.provenance.clone(),
             delegation_depth: scope_context.delegation_depth,
             evaluated_at_unix: scope_context.evaluated_at_unix,
+            grant_id: scope_context.grant_id.clone(),
+            grant_ttl: scope_context.grant_ttl.clone(),
+            status_list_snapshot: scope_context.status_list_snapshot.clone(),
         };
         let outcome = scope_enforcer.evaluate(scope_policy, &request);
         let spt_txn_receipt = match verify_consumer_scope_outcome(scope_policy, &request, outcome) {
@@ -1360,6 +1363,9 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
             provenance: scope_context.provenance.clone(),
             delegation_depth: scope_context.delegation_depth,
             evaluated_at_unix: scope_context.evaluated_at_unix,
+            grant_id: scope_context.grant_id.clone(),
+            grant_ttl: scope_context.grant_ttl.clone(),
+            status_list_snapshot: scope_context.status_list_snapshot.clone(),
         };
         let outcome = scope_enforcer.evaluate(scope_policy, &request);
         let spt_txn_receipt = match verify_consumer_scope_outcome(scope_policy, &request, outcome) {

@@ -1,10 +1,17 @@
 //! Testes de integração *fail-closed* do verificador WASM (`wasmi`) da política P9 e recibos `SPT-Txn`.
 
-use arkhe_kernel::p9_policy_wasm::{
-    P9Policy, P9PolicyWasmError, P9PolicyWasmVerifier, P9TrustedContext, P9TxnRequest,
-    EMBEDDED_P9_POLICY_WASM_BYTES, P9_TXN_REQUEST_SCHEMA, PINNED_P9_POLICY_WASM_SHA256,
-    SPT_TXN_RECEIPT_SCHEMA,
+use arkhe_kernel::{
+    p9_policy_wasm::{
+        P9Policy, P9PolicyWasmError, P9PolicyWasmVerifier, P9TrustedContext, P9TxnRequest,
+        SignedStatusListSnapshot, EMBEDDED_P9_POLICY_WASM_BYTES, P9_TXN_REQUEST_SCHEMA,
+        PINNED_P9_POLICY_WASM_SHA256, SPT_TXN_RECEIPT_SCHEMA,
+    },
+    scope_enforcement::{
+        DecisionProvenance, DeterministicScopeEnforcer, GrantTtlSpec, InverseActionSpec,
+        ScopeDecisionKind, ScopeEnforcer, ScopeEvaluationRequest, ScopePolicy, ScopeTier,
+    },
 };
+use ed25519_dalek::SigningKey;
 use std::collections::BTreeSet;
 
 fn sample_policy() -> P9Policy {
@@ -20,6 +27,8 @@ fn sample_policy() -> P9Policy {
         allowed_counterparties: BTreeSet::from(["merchant-acme".into()]),
         allowed_capabilities: BTreeSet::from(["spt.checkout.pay".into()]),
         allowed_principals: BTreeSet::from(["agent-alpha".into()]),
+        trusted_status_list_pubkey_hex: None,
+        min_status_list_sequence: 0,
     }
 }
 
@@ -28,6 +37,7 @@ fn sample_context(policy: P9Policy) -> P9TrustedContext {
         policy,
         host_now: 1_760_000_100,
         cumulative_spent_cents: 25_000,
+        status_list_snapshot: None,
     }
 }
 
@@ -48,6 +58,9 @@ fn sample_request(policy_digest: String) -> P9TxnRequest {
         nonce: "0123456789abcdef0123456789abcdef".into(),
         human_approval_digest: None,
         metadata_digest: None,
+        delegation_depth: 0,
+        parent_expires_at: None,
+        parent_ttl_secs: None,
     }
 }
 
@@ -177,4 +190,196 @@ fn wasmi_enforces_all_p9_fail_closed_denial_codes_without_receipt() {
     assert_eq!(out.verdict, "DENY");
     assert_eq!(out.rejection_code.as_deref(), Some("ERR_P9_MAX_DEPTH"));
     assert!(out.receipt.is_none());
+}
+
+/// T-R-32 (`R-I34..R-I35`): prova paridade estrita entre o avaliador WASM (`wasmi`)
+/// e o núcleo Rust (`DeterministicScopeEnforcer` / `CapabilityBroker`) rejeitando
+/// TTL não monotônico (`R-I34`) e grant revogado via snapshot assinado da `status-list` (`R-I35`).
+#[test]
+fn test_tr32_wasm_and_broker_reject_non_monotonic_ttl_and_revoked_grant() {
+    let verifier = P9PolicyWasmVerifier::new_embedded().unwrap();
+    let enforcer = DeterministicScopeEnforcer;
+    let status_list_key = SigningKey::from_bytes(&[0x77u8; 32]);
+    let trusted_pk_hex = hex::encode(status_list_key.verifying_key().to_bytes());
+
+    let mut wasm_policy = sample_policy();
+    wasm_policy.trusted_status_list_pubkey_hex = Some(trusted_pk_hex.clone());
+    wasm_policy.min_status_list_sequence = 10;
+    let policy_digest = verifier.compute_policy_digest(&wasm_policy).unwrap();
+
+    let kernel_policy = ScopePolicy {
+        deny_list: vec![],
+        allow_list: vec!["spt.checkout.pay:ApproveExpense".into()],
+        allowed_tiers: vec![ScopeTier::Standard],
+        max_delegation_depth: 3,
+        max_ttl_secs: Some(300),
+        trusted_status_list_pubkey_hex: Some(trusted_pk_hex),
+        min_status_list_sequence: 10,
+    };
+
+    let active_snapshot = SignedStatusListSnapshot::sign_with_key(
+        "arkhe-status-list-p9",
+        10,
+        1_760_000_000,
+        1_760_000_600,
+        BTreeSet::from(["spt_tok_revoked_999".to_string()]),
+        &status_list_key,
+    );
+
+    let make_kernel_request = |grant_id: &str,
+                               grant_ttl: GrantTtlSpec,
+                               snapshot: Option<SignedStatusListSnapshot>| {
+        ScopeEvaluationRequest {
+            principal: "agent-alpha".into(),
+            action: "ApproveExpense".into(),
+            target_scope: "spt.checkout.pay".into(),
+            operation_id: "op-tr32-0001".into(),
+            scope_tier: Some(ScopeTier::Standard),
+            raw_scope_tier: None,
+            reversible: true,
+            inverse_action: Some(InverseActionSpec {
+                action_id: "revert_checkout".into(),
+                target_scope: "spt.checkout.pay".into(),
+                parameters_digest: "c".repeat(64),
+                timeout_secs: 60,
+            }),
+            explicit_elevation: false,
+            provenance: Some(DecisionProvenance {
+                capability_version_hash: "a".repeat(64),
+                model_hash: "b".repeat(64),
+                playbook_version: "playbook-v2.0.0".into(),
+            }),
+            delegation_depth: 1,
+            evaluated_at_unix: 1_760_000_100,
+            grant_id: Some(grant_id.into()),
+            grant_ttl: Some(grant_ttl),
+            status_list_snapshot: snapshot,
+        }
+    };
+
+    // 1. Caso nominal válido (TTL monotônico + grant ativo no snapshot assinado): ambos ALLOW.
+    let mut valid_ctx = sample_context(wasm_policy.clone());
+    valid_ctx.status_list_snapshot = Some(active_snapshot.clone());
+    let mut valid_req = sample_request(policy_digest.clone());
+    valid_req.delegation_depth = 1;
+    valid_req.parent_expires_at = Some(1_760_000_300);
+    valid_req.parent_ttl_secs = Some(300);
+
+    let wasm_allow = verifier
+        .evaluate_and_issue_spt_txn(&valid_req, &valid_ctx)
+        .unwrap();
+    let kernel_allow = enforcer.evaluate(
+        &kernel_policy,
+        &make_kernel_request(
+            &valid_req.spt_token_id,
+            GrantTtlSpec {
+                not_before: valid_req.not_before,
+                expires_at: valid_req.expires_at,
+                parent_expires_at: valid_req.parent_expires_at,
+                parent_ttl_secs: valid_req.parent_ttl_secs,
+            },
+            Some(active_snapshot.clone()),
+        ),
+    );
+    assert_eq!(wasm_allow.verdict, "ALLOW");
+    assert!(wasm_allow.receipt.is_some());
+    assert_eq!(kernel_allow.decision, ScopeDecisionKind::Allow);
+
+    // 2. R-I34: TTL não monotônico (expires_at > parent_expires_at) -> ambos rejeitam com R-I34:NON_MONOTONIC_TTL.
+    let mut non_mono_req = valid_req.clone();
+    non_mono_req.expires_at = 1_760_000_280;
+    non_mono_req.parent_expires_at = Some(1_760_000_250);
+
+    let wasm_r34 = verifier
+        .evaluate_and_issue_spt_txn(&non_mono_req, &valid_ctx)
+        .unwrap();
+    let kernel_r34 = enforcer.evaluate(
+        &kernel_policy,
+        &make_kernel_request(
+            &non_mono_req.spt_token_id,
+            GrantTtlSpec {
+                not_before: non_mono_req.not_before,
+                expires_at: non_mono_req.expires_at,
+                parent_expires_at: non_mono_req.parent_expires_at,
+                parent_ttl_secs: non_mono_req.parent_ttl_secs,
+            },
+            Some(active_snapshot.clone()),
+        ),
+    );
+    assert_eq!(wasm_r34.verdict, "DENY");
+    assert_eq!(
+        wasm_r34.rejection_code.as_deref(),
+        Some("R-I34:NON_MONOTONIC_TTL")
+    );
+    assert!(wasm_r34.receipt.is_none());
+    assert_eq!(kernel_r34.decision, ScopeDecisionKind::Deny);
+    assert_eq!(
+        kernel_r34.deny_reason.as_ref().map(|r| r.code()),
+        Some("R-I34:NON_MONOTONIC_TTL")
+    );
+
+    // 3. R-I35: grant revogado no snapshot assinado -> ambos rejeitam com R-I35:GRANT_REVOKED.
+    let mut revoked_req = valid_req.clone();
+    revoked_req.spt_token_id = "spt_tok_revoked_999".into();
+
+    let wasm_r35 = verifier
+        .evaluate_and_issue_spt_txn(&revoked_req, &valid_ctx)
+        .unwrap();
+    let kernel_r35 = enforcer.evaluate(
+        &kernel_policy,
+        &make_kernel_request(
+            &revoked_req.spt_token_id,
+            GrantTtlSpec {
+                not_before: revoked_req.not_before,
+                expires_at: revoked_req.expires_at,
+                parent_expires_at: revoked_req.parent_expires_at,
+                parent_ttl_secs: revoked_req.parent_ttl_secs,
+            },
+            Some(active_snapshot.clone()),
+        ),
+    );
+    assert_eq!(wasm_r35.verdict, "DENY");
+    assert_eq!(
+        wasm_r35.rejection_code.as_deref(),
+        Some("R-I35:GRANT_REVOKED")
+    );
+    assert!(wasm_r35.receipt.is_none());
+    assert_eq!(kernel_r35.decision, ScopeDecisionKind::Deny);
+    assert_eq!(
+        kernel_r35.deny_reason.as_ref().map(|r| r.code()),
+        Some("R-I35:GRANT_REVOKED")
+    );
+
+    // 4. R-I35: assinatura adulterada no snapshot da status-list -> ambos rejeitam fail-closed.
+    let mut forged_snapshot = active_snapshot;
+    forged_snapshot.revoked_grants.clear();
+    let mut forged_ctx = valid_ctx.clone();
+    forged_ctx.status_list_snapshot = Some(forged_snapshot.clone());
+
+    let wasm_forged = verifier
+        .evaluate_and_issue_spt_txn(&revoked_req, &forged_ctx)
+        .unwrap();
+    let kernel_forged = enforcer.evaluate(
+        &kernel_policy,
+        &make_kernel_request(
+            &revoked_req.spt_token_id,
+            GrantTtlSpec {
+                not_before: revoked_req.not_before,
+                expires_at: revoked_req.expires_at,
+                parent_expires_at: revoked_req.parent_expires_at,
+                parent_ttl_secs: revoked_req.parent_ttl_secs,
+            },
+            Some(forged_snapshot),
+        ),
+    );
+    assert_eq!(wasm_forged.verdict, "DENY");
+    assert_eq!(
+        wasm_forged.rejection_code.as_deref(),
+        Some("R-I35:INVALID_STATUS_LIST_SNAPSHOT")
+    );
+    assert_eq!(kernel_forged.decision, ScopeDecisionKind::Deny);
+    assert_eq!(
+        kernel_forged.deny_reason.as_ref().map(|r| r.code()),
+        Some("R-I35:INVALID_STATUS_LIST_SNAPSHOT")
+    );
 }

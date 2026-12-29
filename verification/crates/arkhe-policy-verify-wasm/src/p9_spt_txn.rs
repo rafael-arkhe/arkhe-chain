@@ -44,6 +44,7 @@ pub const MAX_P9_JSON_DEPTH: u32 = 32;
 pub const DOMAIN_P9_POLICY: &[u8] = b"AKG:P9:POLICY:RULES:v1\0";
 pub const DOMAIN_P9_REQUEST: &[u8] = b"AKG:P9:SPT_TXN:REQUEST:v1\0";
 pub const DOMAIN_P9_RECEIPT: &[u8] = b"AKG:P9:SPT_TXN:RECEIPT:v1\0";
+pub const DOMAIN_P9_STATUS_LIST: &[u8] = b"AKG:P9:STATUS_LIST:SNAPSHOT:v1\0";
 
 /// Códigos determinísticos de rejeição *fail-closed* da política P9.
 pub const ERR_P9_INPUT_TOO_LARGE: &str = "ERR_P9_INPUT_TOO_LARGE";
@@ -65,6 +66,23 @@ pub const ERR_P9_TTL_EXCEEDED: &str = "ERR_P9_TTL_EXCEEDED";
 pub const ERR_P9_INVALID_NONCE: &str = "ERR_P9_INVALID_NONCE";
 pub const ERR_P9_HUMAN_APPROVAL_REQUIRED: &str = "ERR_P9_HUMAN_APPROVAL_REQUIRED";
 pub const ERR_P9_INVALID_POLICY: &str = "ERR_P9_INVALID_POLICY";
+pub const ERR_P9_NON_MONOTONIC_TTL: &str = "R-I34:NON_MONOTONIC_TTL";
+pub const ERR_P9_GRANT_REVOKED: &str = "R-I35:GRANT_REVOKED";
+pub const ERR_P9_MISSING_STATUS_LIST: &str = "R-I35:MISSING_STATUS_LIST_SNAPSHOT";
+pub const ERR_P9_INVALID_STATUS_LIST: &str = "R-I35:INVALID_STATUS_LIST_SNAPSHOT";
+
+/// Snapshot assinado da `status-list` recebido no input confiável do guest WASM (`R-I35`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedStatusListSnapshot {
+    pub list_id: String,
+    pub sequence: u64,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub revoked_grants: BTreeSet<String>,
+    pub issuer_pubkey_hex: String,
+    pub signature_hex: String,
+}
 
 /// Política P9 mantida pelo host (default-deny).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +99,10 @@ pub struct P9Policy {
     pub allowed_counterparties: BTreeSet<String>,
     pub allowed_capabilities: BTreeSet<String>,
     pub allowed_principals: BTreeSet<String>,
+    #[serde(default)]
+    pub trusted_status_list_pubkey_hex: Option<String>,
+    #[serde(default)]
+    pub min_status_list_sequence: u64,
 }
 
 /// Requisição transacional P9 associada a um Scoped Payment Token (`SPT`).
@@ -104,6 +126,12 @@ pub struct P9TxnRequest {
     pub human_approval_digest: Option<String>,
     #[serde(default)]
     pub metadata_digest: Option<String>,
+    #[serde(default)]
+    pub delegation_depth: u32,
+    #[serde(default)]
+    pub parent_expires_at: Option<i64>,
+    #[serde(default)]
+    pub parent_ttl_secs: Option<i64>,
 }
 
 /// Contexto confiável fornecido exclusivamente pelo host (nunca pelo agente).
@@ -113,6 +141,8 @@ pub struct P9TrustedContext {
     pub policy: P9Policy,
     pub host_now: i64,
     pub cumulative_spent_cents: u64,
+    #[serde(default)]
+    pub status_list_snapshot: Option<SignedStatusListSnapshot>,
 }
 
 /// Recibo determinístico `SPT-Txn` emitido somente quando a política P9 aprova a requisição.
@@ -651,6 +681,8 @@ mod tests {
             allowed_counterparties: BTreeSet::from(["merchant-acme".into()]),
             allowed_capabilities: BTreeSet::from(["spt.checkout.pay".into()]),
             allowed_principals: BTreeSet::from(["agent-alpha".into()]),
+            trusted_status_list_pubkey_hex: None,
+            min_status_list_sequence: 0,
         }
     }
 
@@ -659,6 +691,7 @@ mod tests {
             policy,
             host_now: 1_760_000_100,
             cumulative_spent_cents: 25_000,
+            status_list_snapshot: None,
         }
     }
 
@@ -679,6 +712,9 @@ mod tests {
             nonce: "0123456789abcdef0123456789abcdef".into(),
             human_approval_digest: None,
             metadata_digest: None,
+            delegation_depth: 0,
+            parent_expires_at: None,
+            parent_ttl_secs: None,
         }
     }
 

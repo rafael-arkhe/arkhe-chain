@@ -1,20 +1,28 @@
 //! Avaliador determinístico **P9 Scope Enforcement** (`R-I01..R-I03`, `R-I13..R-I15`,
-//! `R-I19..R-I21`) para o `CapabilityBroker` do `arkhe-kernel`.
+//! `R-I19..R-I21`, `R-I34..R-I35`) para o `CapabilityBroker` do `arkhe-kernel`.
 //!
-//! Contratos de interface (Commit 1):
-//! - [`ScopePolicy`] (`deny_list`, `allow_list`, `allowed_tiers`, `max_delegation_depth`);
+//! Contratos de interface:
+//! - [`ScopePolicy`] (`deny_list`, `allow_list`, `allowed_tiers`, `max_delegation_depth`,
+//!   `max_ttl_secs`, `trusted_status_list_pubkey_hex`, `min_status_list_sequence`);
 //! - [`ScopeTier`];
 //! - [`InverseActionSpec`];
 //! - [`DecisionProvenance`] (`capability_version_hash`, `model_hash`, `playbook_version`);
+//! - [`GrantTtlSpec`] (atenuação monotônica de TTL em delegações, `R-I34`);
+//! - [`SignedStatusListSnapshot`] (snapshot assinado da `status-list` para revogação, `R-I35`);
 //! - [`SptTxnReceipt`] (RFC 8785 JCS + SHA-256);
 //! - Trait [`ScopeEnforcer`] e tipo canônico [`DeterministicScopeEnforcer`].
 
+use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use thiserror::Error;
 
 /// Versão canônica do schema de recibo `SPT-Txn` (`R-I19`).
 pub const SPT_TXN_SCHEMA_VERSION: &str = "SPT-Txn/v1";
+
+/// Separador de domínio canônico para assinatura Ed25519 do snapshot da `status-list` (`R-I35`).
+pub const DOMAIN_P9_STATUS_LIST: &[u8] = b"AKG:P9:STATUS_LIST:SNAPSHOT:v1\0";
 
 /// Nível explícito de escopo/privilégio exigido para avaliação P9 (`R-I01..R-I03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -63,7 +71,7 @@ impl ScopeTier {
     }
 }
 
-/// Política declarativa de escopo P9 (`R-I01..R-I03`, `R-I21`).
+/// Política declarativa de escopo P9 (`R-I01..R-I03`, `R-I21`, `R-I34..R-I35`).
 ///
 /// `deny_list` é avaliada estritamente antes de `allow_list` e nunca pode ser
 /// sobreposta por regras em `allow_list`.
@@ -78,6 +86,100 @@ pub struct ScopePolicy {
     pub allowed_tiers: Vec<ScopeTier>,
     /// Profundidade máxima permitida para cadeias de delegação (`R-I21`).
     pub max_delegation_depth: u32,
+    /// TTL máximo permitido (em segundos) para um grant (`R-I34`).
+    #[serde(default)]
+    pub max_ttl_secs: Option<i64>,
+    /// Chave pública Ed25519 pinada (64 hex minúsculos) do emissor da `status-list` (`R-I35`).
+    #[serde(default)]
+    pub trusted_status_list_pubkey_hex: Option<String>,
+    /// Número de sequência mínimo aceito no snapshot da `status-list` (anti-rollback, `R-I35`).
+    #[serde(default)]
+    pub min_status_list_sequence: u64,
+}
+
+/// Limites temporais de um grant e de seu grant pai para enforçamento monotônico de TTL (`R-I34`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantTtlSpec {
+    /// Início de validade do grant atual (segundos Unix).
+    pub not_before: i64,
+    /// Expiração do grant atual (segundos Unix).
+    pub expires_at: i64,
+    /// Expiração do grant pai na cadeia de delegação (obrigatório quando `delegation_depth > 0`).
+    #[serde(default)]
+    pub parent_expires_at: Option<i64>,
+    /// TTL máximo (em segundos) do grant pai (`ttl <= parent_ttl_secs`).
+    #[serde(default)]
+    pub parent_ttl_secs: Option<i64>,
+}
+
+/// Snapshot assinado da `status-list` para verificação *fail-closed* de revogação de grants (`R-I35`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedStatusListSnapshot {
+    /// Identificador canônico da lista de status.
+    pub list_id: String,
+    /// Número de sequência monotônico (anti-rollback).
+    pub sequence: u64,
+    /// Timestamp Unix de emissão do snapshot.
+    pub issued_at: i64,
+    /// Timestamp Unix de expiração do snapshot.
+    pub expires_at: i64,
+    /// Conjunto determinístico de `grant_id` / `spt_token_id` revogados.
+    pub revoked_grants: BTreeSet<String>,
+    /// Chave pública Ed25519 do emissor em hex minúsculo (64 chars = 32 bytes).
+    pub issuer_pubkey_hex: String,
+    /// Assinatura Ed25519 em hex minúsculo (128 chars = 64 bytes) sobre o payload canônico.
+    pub signature_hex: String,
+}
+
+impl SignedStatusListSnapshot {
+    /// Serializa o payload canônico com separador de domínio para assinatura/verificação Ed25519 (`R-I35`).
+    #[must_use]
+    pub fn canonical_signing_payload(&self) -> Vec<u8> {
+        let mut out = DOMAIN_P9_STATUS_LIST.to_vec();
+        push_len_prefixed(&mut out, self.list_id.as_bytes());
+        out.extend_from_slice(&self.sequence.to_be_bytes());
+        out.extend_from_slice(&self.issued_at.to_be_bytes());
+        out.extend_from_slice(&self.expires_at.to_be_bytes());
+        out.extend_from_slice(&(self.revoked_grants.len() as u64).to_be_bytes());
+        for grant in &self.revoked_grants {
+            push_len_prefixed(&mut out, grant.as_bytes());
+        }
+        push_len_prefixed(&mut out, self.issuer_pubkey_hex.as_bytes());
+        out
+    }
+
+    /// Constrói e assina um [`SignedStatusListSnapshot`] com uma chave Ed25519 (`R-I35`).
+    #[must_use]
+    pub fn sign_with_key(
+        list_id: impl Into<String>,
+        sequence: u64,
+        issued_at: i64,
+        expires_at: i64,
+        revoked_grants: BTreeSet<String>,
+        signing_key: &SigningKey,
+    ) -> Self {
+        let issuer_pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let mut snapshot = Self {
+            list_id: list_id.into(),
+            sequence,
+            issued_at,
+            expires_at,
+            revoked_grants,
+            issuer_pubkey_hex,
+            signature_hex: String::new(),
+        };
+        let payload = snapshot.canonical_signing_payload();
+        let sig = signing_key.sign(&payload);
+        snapshot.signature_hex = hex::encode(sig.to_bytes());
+        snapshot
+    }
+}
+
+fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    out.extend_from_slice(bytes);
 }
 
 /// Especificação obrigatória de ação inversa/compensatória para operações reversíveis
@@ -151,6 +253,14 @@ pub enum ScopeDenyReason {
     MissingSptTxnReceipt,
     #[error("FAIL_CLOSED: R-I19: recibo SPT-Txn inválido ou adulterado: {detail}")]
     InvalidSptTxnReceipt { detail: String },
+    #[error("FAIL_CLOSED: R-I34: TTL não monotônico ou fora da janela válida: {detail}")]
+    NonMonotonicTtl { detail: String },
+    #[error("FAIL_CLOSED: R-I35: grant '{grant_id}' revogado na status-list assinada")]
+    GrantRevoked { grant_id: String },
+    #[error("FAIL_CLOSED: R-I35: snapshot assinado da status-list ausente")]
+    MissingStatusListSnapshot,
+    #[error("FAIL_CLOSED: R-I35: snapshot da status-list inválido ou expirado: {detail}")]
+    InvalidStatusListSnapshot { detail: String },
 }
 
 impl ScopeDenyReason {
@@ -172,6 +282,10 @@ impl ScopeDenyReason {
             Self::DelegationDepthExceeded { .. } => "R-I21:DELEGATION_DEPTH_EXCEEDED",
             Self::MissingSptTxnReceipt => "R-I19:MISSING_SPT_TXN_RECEIPT",
             Self::InvalidSptTxnReceipt { .. } => "R-I19:INVALID_SPT_TXN_RECEIPT",
+            Self::NonMonotonicTtl { .. } => "R-I34:NON_MONOTONIC_TTL",
+            Self::GrantRevoked { .. } => "R-I35:GRANT_REVOKED",
+            Self::MissingStatusListSnapshot => "R-I35:MISSING_STATUS_LIST_SNAPSHOT",
+            Self::InvalidStatusListSnapshot { .. } => "R-I35:INVALID_STATUS_LIST_SNAPSHOT",
         }
     }
 }
@@ -234,6 +348,12 @@ pub struct ScopeEvaluationRequest {
     pub provenance: Option<DecisionProvenance>,
     pub delegation_depth: u32,
     pub evaluated_at_unix: i64,
+    /// Identificador do grant/token submetido à verificação de revogação (`R-I35`).
+    pub grant_id: Option<String>,
+    /// Especificação temporal do grant e do grant pai para atenuação monotônica (`R-I34`).
+    pub grant_ttl: Option<GrantTtlSpec>,
+    /// Snapshot assinado da `status-list` para verificação de revogação (`R-I35`).
+    pub status_list_snapshot: Option<SignedStatusListSnapshot>,
 }
 
 /// Contexto P9 anexado a um despacho no `CapabilityBroker`.
@@ -247,6 +367,12 @@ pub struct ScopeDispatchContext {
     pub provenance: Option<DecisionProvenance>,
     pub delegation_depth: u32,
     pub evaluated_at_unix: i64,
+    /// Identificador do grant/token submetido à verificação de revogação (`R-I35`).
+    pub grant_id: Option<String>,
+    /// Especificação temporal do grant e do grant pai para atenuação monotônica (`R-I34`).
+    pub grant_ttl: Option<GrantTtlSpec>,
+    /// Snapshot assinado da `status-list` para verificação de revogação (`R-I35`).
+    pub status_list_snapshot: Option<SignedStatusListSnapshot>,
 }
 
 /// Resultado de avaliação retornado por [`ScopeEnforcer::evaluate`].

@@ -9,6 +9,7 @@
 //! - orçamento limitado de combustível (`fuel`) e memória linear (`StoreLimits`);
 //! - instância isolada (`Store`) por invocação, sem vazamento de estado entre chamadas.
 
+pub use crate::scope_enforcement::{SignedStatusListSnapshot, DOMAIN_P9_STATUS_LIST};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
@@ -52,6 +53,14 @@ pub const MAX_P9_WASM_MEMORY_BYTES: usize = 4 * 1024 * 1024;
 /// Capacidade padrão do buffer de saída serializado no guest WASM (64 KiB).
 pub const DEFAULT_P9_OUTPUT_BUFFER_BYTES: usize = 65_536;
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Política transacional P9 controlada exclusivamente pelo host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +76,12 @@ pub struct P9Policy {
     pub allowed_counterparties: BTreeSet<String>,
     pub allowed_capabilities: BTreeSet<String>,
     pub allowed_principals: BTreeSet<String>,
+    /// Chave pública Ed25519 pinada (64 hex minúsculos) do emissor da `status-list` (`R-I35`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_status_list_pubkey_hex: Option<String>,
+    /// Número de sequência mínimo aceito no snapshot da `status-list` (`R-I35`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub min_status_list_sequence: u64,
 }
 
 /// Requisição transacional P9 associada a um Scoped Payment Token (`SPT`).
@@ -90,6 +105,15 @@ pub struct P9TxnRequest {
     pub human_approval_digest: Option<String>,
     #[serde(default)]
     pub metadata_digest: Option<String>,
+    /// Profundidade da cadeia de delegação (`R-I21`, `R-I34`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub delegation_depth: u32,
+    /// Expiração do grant pai na cadeia de delegação (`R-I34`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_expires_at: Option<i64>,
+    /// TTL máximo (em segundos) do grant pai na cadeia de delegação (`R-I34`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_ttl_secs: Option<i64>,
 }
 
 /// Contexto confiável fornecido pelo host para avaliação P9.
@@ -99,6 +123,9 @@ pub struct P9TrustedContext {
     pub policy: P9Policy,
     pub host_now: i64,
     pub cumulative_spent_cents: u64,
+    /// Snapshot assinado da `status-list` injetado pelo host no guest WASM (`R-I35`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_list_snapshot: Option<SignedStatusListSnapshot>,
 }
 
 /// Recibo determinístico `SPT-Txn` emitido pela política P9 em `ALLOW`.
