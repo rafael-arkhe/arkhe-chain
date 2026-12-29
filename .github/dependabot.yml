@@ -57,6 +57,7 @@ updates:
       - "/deploy/federation"
       - "/integration/arkhe-crm-bridge/receipt-receiver/deploy"
       - "/kernel/arkhe-chain/testnet/docker"
+      - "/ops/aerial-sim"
       - "/ops/gpu"
       - "/ops/health-agent"
       - "/ops/mcp"

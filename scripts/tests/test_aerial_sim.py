@@ -1,0 +1,346 @@
+"""Testes de contrato, hardening container e integração 3D de simulação aérea (`ops/aerial-sim`)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+AERIAL_SIM_DIR = REPO_ROOT / "ops" / "aerial-sim"
+DOCKERFILE_PATH = AERIAL_SIM_DIR / "Dockerfile.aerial-sim"
+COMPOSE_PATH = AERIAL_SIM_DIR / "docker-compose.aerial-sim.yml"
+CONTRACT_PATH = AERIAL_SIM_DIR / "contract.py"
+RUNNER_PATH = AERIAL_SIM_DIR / "run_episode.py"
+SCHEMA_PATH = AERIAL_SIM_DIR / "episode-contract.schema.json"
+
+_CONTRACT_SPEC = importlib.util.spec_from_file_location("aerial_sim_contract", CONTRACT_PATH)
+assert _CONTRACT_SPEC is not None and _CONTRACT_SPEC.loader is not None
+contract_mod: Any = importlib.util.module_from_spec(_CONTRACT_SPEC)
+sys.modules["aerial_sim_contract"] = contract_mod
+sys.modules["contract"] = contract_mod
+_CONTRACT_SPEC.loader.exec_module(contract_mod)
+
+_RUNNER_SPEC = importlib.util.spec_from_file_location("aerial_sim_runner", RUNNER_PATH)
+assert _RUNNER_SPEC is not None and _RUNNER_SPEC.loader is not None
+runner_mod: Any = importlib.util.module_from_spec(_RUNNER_SPEC)
+sys.modules["aerial_sim_runner"] = runner_mod
+_RUNNER_SPEC.loader.exec_module(runner_mod)
+
+try:
+    import gym_pybullet_drones  # noqa: F401
+    import pybullet  # noqa: F401
+
+    HAS_GYM_PYBULLET_DRONES = True
+except ModuleNotFoundError:
+    HAS_GYM_PYBULLET_DRONES = False
+
+
+class _DeterministicPointMassBackend:
+    """Backend físico 3D determinístico em stdlib para validar o contrato e corte de empuxo sem PyBullet."""
+
+    backend_name = "stdlib-deterministic-3d-test-backend"
+
+    def __init__(self) -> None:
+        self._pos = [0.0, 0.0, 0.5]
+        self._vel = [0.0, 0.0, 0.0]
+        self._rpy = [0.0, 0.0, 0.0]
+        self._dt = 1.0 / 48.0
+        self._hover_rpm = 14_500.0
+
+    def _snapshot(self) -> Any:
+        return runner_mod.DroneState(
+            position_m=(self._pos[0], self._pos[1], self._pos[2]),
+            quaternion_xyzw=(0.0, 0.0, 0.0, 1.0),
+            rpy_rad=(self._rpy[0], self._rpy[1], self._rpy[2]),
+            velocity_mps=(self._vel[0], self._vel[1], self._vel[2]),
+            ang_vel_radps=(0.0, 0.0, 0.0),
+        )
+
+    def reset(self, contract: Any) -> Any:
+        self._pos = list(contract.initial_xyz)
+        self._vel = [0.0, 0.0, 0.0]
+        self._rpy = [0.0, 0.0, 0.0]
+        self._dt = 1.0 / float(contract.ctrl_freq_hz)
+        return self._snapshot()
+
+    def compute_nominal_rpm(
+        self,
+        *,
+        contract: Any,
+        state: Any,
+        target_pos: tuple[float, float, float],
+        target_vel: tuple[float, float, float],
+        ctrl_dt: float,
+    ) -> tuple[float, float, float, float]:
+        del target_vel, ctrl_dt
+        err_z = target_pos[2] - state.position_m[2]
+        vz = state.velocity_mps[2]
+        rpm = max(5000.0, min(21_000.0, self._hover_rpm + 2500.0 * err_z - 1200.0 * vz))
+        return (rpm, rpm, rpm, rpm)
+
+    def step(self, commanded_rpm: tuple[float, float, float, float]) -> Any:
+        mean_rpm = sum(commanded_rpm) / 4.0
+        gravity = 9.81
+        thrust_accel = gravity * ((mean_rpm / self._hover_rpm) ** 2)
+        az = thrust_accel - gravity
+        self._vel[2] += az * self._dt
+        self._pos[2] = max(0.0, self._pos[2] + self._vel[2] * self._dt)
+        if self._pos[2] == 0.0 and self._vel[2] < 0.0:
+            self._vel[2] = 0.0
+        return self._snapshot()
+
+    def close(self) -> None:
+        return None
+
+
+class TestAerialSimContainerHardening(unittest.TestCase):
+    """Valida pinagem por digest SHA-256, non-root, ausência de segredos e hardening Compose."""
+
+    def test_dockerfile_pins_all_from_stages_by_sha256_and_enforces_non_root(self) -> None:
+        text = DOCKERFILE_PATH.read_text(encoding="utf-8")
+        from_lines = [
+            line.strip() for line in text.splitlines() if line.strip().upper().startswith("FROM ")
+        ]
+        self.assertGreaterEqual(
+            len(from_lines), 2, "Esperado build multi-stage em Dockerfile.aerial-sim"
+        )
+        digest_re = re.compile(r"@sha256:[0-9a-f]{64}\b")
+        for line in from_lines:
+            with self.subTest(from_line=line):
+                self.assertRegex(
+                    line,
+                    digest_re,
+                    f"Instrução FROM deve estar pinada por digest SHA-256 imutável: {line}",
+                )
+
+        # Commit SHA-40 do gym-pybullet-drones
+        self.assertRegex(text, r"ARG\s+GYM_PYBULLET_DRONES_SHA=[0-9a-f]{40}\b")
+        # Usuário não-root e HEALTHCHECK obrigatórios
+        self.assertRegex(text, r"(?m)^USER\s+arkhe\s*$")
+        self.assertNotRegex(text, r"(?m)^USER\s+root\s*$")
+        self.assertRegex(text, r"(?m)^HEALTHCHECK\s+")
+
+    def test_dockerfile_and_compose_contain_no_secrets_and_enforce_hardening(self) -> None:
+        secret_pattern = re.compile(
+            r"(?i)(?:api[_-]?key|secret[_-]?key|private[_-]?key|password|bearer\s+[a-z0-9._-]+|ghp_[a-z0-9]+)"
+        )
+        for path in (DOCKERFILE_PATH, COMPOSE_PATH):
+            content = path.read_text(encoding="utf-8")
+            with self.subTest(file=path.name):
+                self.assertIsNone(
+                    secret_pattern.search(content),
+                    f"Possível segredo encontrado em {path}",
+                )
+
+        compose_text = COMPOSE_PATH.read_text(encoding="utf-8")
+        self.assertIn("no-new-privileges:true", compose_text)
+        self.assertIn("read_only: true", compose_text)
+        self.assertIn("cap_drop:", compose_text)
+        self.assertIn("- ALL", compose_text)
+        self.assertIn('user: "10001:10001"', compose_text)
+        self.assertIn("127.0.0.1:", compose_text)
+
+    def test_json_schema_file_is_valid_json(self) -> None:
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(schema["$defs"]["EpisodeInputContract"]["additionalProperties"], False)
+        self.assertEqual(schema["$defs"]["EpisodeOutputContract"]["additionalProperties"], False)
+
+
+class TestEpisodeContractFailClosed(unittest.TestCase):
+    """Testes negativos e fail-closed do contrato de entrada/saída de episódio."""
+
+    def test_default_input_contract_roundtrip_and_deterministic_hash(self) -> None:
+        c1 = contract_mod.EpisodeInputContract()
+        c2 = contract_mod.EpisodeInputContract.from_dict(c1.to_dict())
+        self.assertEqual(c1, c2)
+        self.assertEqual(
+            contract_mod.compute_payload_sha256(c1.to_dict()),
+            contract_mod.compute_payload_sha256(c2.to_dict()),
+        )
+
+    def test_rejects_unknown_fields_and_invalid_parameters_fail_closed(self) -> None:
+        base = contract_mod.EpisodeInputContract().to_dict()
+        invalid_cases: list[dict[str, Any]] = [
+            {**base, "unexpected_field": 123},
+            {**base, "seed": -1},
+            {**base, "seed": True},
+            {**base, "control_mode": "acro"},
+            {**base, "trajectory": "flip"},
+            {**base, "sim_freq_hz": 250, "ctrl_freq_hz": 48},
+            {**base, "steps": 0},
+            {**base, "link_loss_step": base["steps"]},
+            {**base, "link_loss_step": -5},
+            {**base, "target_altitude_m": float("nan")},
+            {**base, "max_tilt_rad": float("inf")},
+            {**base, "initial_xyz": [0.0, 0.0, 0.01]},
+        ]
+        for payload in invalid_cases:
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValueError):
+                    contract_mod.EpisodeInputContract.from_dict(payload)
+
+    def test_parse_strict_json_object_rejects_nan_and_duplicate_keys(self) -> None:
+        for bad_raw in ('{"seed": NaN}', '{"seed": 1, "seed": 2}', '["not-object"]'):
+            with self.subTest(raw=bad_raw):
+                with self.assertRaises(ValueError):
+                    contract_mod.parse_strict_json_object(bad_raw, source="unit-test")
+
+
+class TestDeterministicEpisodeRunnerStdlib(unittest.TestCase):
+    """Testes determinísticos do executor de episódio e corte de empuxo sem dependência de PyBullet."""
+
+    def test_fixed_seed_produces_identical_episode_digest(self) -> None:
+        cfg = contract_mod.EpisodeInputContract(
+            seed=42,
+            control_mode="pid",
+            trajectory="hover",
+            steps=60,
+            link_loss_step=30,
+        )
+        r1 = runner_mod.run_deterministic_episode(cfg, backend=_DeterministicPointMassBackend())
+        r2 = runner_mod.run_deterministic_episode(cfg, backend=_DeterministicPointMassBackend())
+        self.assertEqual(r1.episode_sha256, r2.episode_sha256)
+        self.assertEqual(r1.to_dict(), r2.to_dict())
+
+    def test_link_loss_injection_cuts_thrust_immediately_and_latches_fail_closed(self) -> None:
+        cfg = contract_mod.EpisodeInputContract(
+            seed=7,
+            control_mode="angle",
+            trajectory="hover",
+            steps=80,
+            initial_xyz=(0.0, 0.0, 1.0),
+            target_altitude_m=1.2,
+            link_loss_step=32,
+        )
+        report = runner_mod.run_deterministic_episode(cfg, backend=_DeterministicPointMassBackend())
+
+        self.assertTrue(report.failsafe.injected)
+        self.assertTrue(report.failsafe.thrust_cutoff_verified)
+        self.assertEqual(report.failsafe.first_cutoff_step, 32)
+        self.assertEqual(report.failsafe.cutoff_latency_steps, 0)
+        self.assertEqual(report.failsafe.max_rpm_after_link_loss, 0.0)
+        self.assertGreater(report.failsafe.altitude_drop_m, 0.2)
+
+        for sample in report.telemetry:
+            if sample.step < 32:
+                self.assertTrue(sample.link_active)
+                self.assertFalse(sample.failsafe_triggered)
+                self.assertGreater(min(sample.commanded_rpm), 0.0)
+            else:
+                self.assertFalse(sample.link_active)
+                self.assertTrue(sample.failsafe_triggered)
+                self.assertEqual(sample.commanded_rpm, (0.0, 0.0, 0.0, 0.0))
+
+    def test_contract_json_file_roundtrip_and_missing_pybullet_fails_closed(self) -> None:
+        cfg = contract_mod.EpisodeInputContract(seed=99, steps=20, link_loss_step=10)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            input_path = Path(tmpdir) / "episode-input.json"
+            input_path.write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
+            loaded = contract_mod.EpisodeInputContract.from_json_file(input_path)
+            self.assertEqual(loaded, cfg)
+
+        if not HAS_GYM_PYBULLET_DRONES:
+            with self.assertRaises(RuntimeError):
+                runner_mod.run_deterministic_episode(cfg)
+
+
+@unittest.skipUnless(
+    HAS_GYM_PYBULLET_DRONES,
+    "Requer gym-pybullet-drones + pybullet (executado no container Dockerfile.aerial-sim).",
+)
+class TestGymPyBulletDrones3DIntegration(unittest.TestCase):
+    """Testes de integração 3D reais sobre `learnsyslab/gym-pybullet-drones`."""
+
+    def test_3d_pybullet_episode_determinism_with_fixed_seed(self) -> None:
+        cfg = contract_mod.EpisodeInputContract(
+            seed=42,
+            control_mode="pid",
+            trajectory="hover",
+            steps=48,
+            initial_xyz=(0.0, 0.0, 0.5),
+            target_altitude_m=1.0,
+            link_loss_step=24,
+        )
+        run_a = runner_mod.run_deterministic_episode(cfg)
+        run_b = runner_mod.run_deterministic_episode(cfg)
+
+        self.assertEqual(run_a.episode_sha256, run_b.episode_sha256)
+        self.assertEqual(run_a.final_position_m, run_b.final_position_m)
+        self.assertEqual(run_a.failsafe, run_b.failsafe)
+
+    def test_3d_pybullet_nominal_pid_and_angle_control_track_trajectory(self) -> None:
+        for mode, traj in (("pid", "circle"), ("angle", "hover")):
+            with self.subTest(control_mode=mode, trajectory=traj):
+                cfg = contract_mod.EpisodeInputContract(
+                    seed=123,
+                    control_mode=mode,
+                    trajectory=traj,
+                    steps=72,
+                    initial_xyz=(0.0, 0.0, 0.6),
+                    target_altitude_m=1.0,
+                    max_tilt_rad=0.35,
+                    link_loss_step=None,
+                )
+                report = runner_mod.run_deterministic_episode(cfg)
+                self.assertEqual(report.steps_executed, 72)
+                self.assertFalse(report.failsafe.injected)
+                self.assertFalse(report.failsafe.thrust_cutoff_verified)
+                self.assertGreater(report.final_position_m[2], 0.5)
+                self.assertTrue(math.isfinite(report.mean_position_error_m))
+                # Em voo nominal, todos os motores mantêm empuxo positivo.
+                self.assertTrue(
+                    all(min(s.commanded_rpm) > 0.0 for s in report.telemetry),
+                    "Motores não devem zerar empuxo em episódio nominal sem falha de enlace.",
+                )
+
+    def test_3d_pybullet_link_loss_enforces_immediate_thrust_cutoff_and_descent(self) -> None:
+        cfg = contract_mod.EpisodeInputContract(
+            seed=42,
+            control_mode="pid",
+            trajectory="hover",
+            steps=96,
+            initial_xyz=(0.0, 0.0, 0.8),
+            target_altitude_m=1.2,
+            link_loss_step=48,
+        )
+        report = runner_mod.run_deterministic_episode(cfg)
+
+        self.assertTrue(report.failsafe.injected)
+        self.assertTrue(report.failsafe.thrust_cutoff_verified)
+        self.assertEqual(report.failsafe.link_loss_step, 48)
+        self.assertEqual(report.failsafe.first_cutoff_step, 48)
+        self.assertEqual(report.failsafe.cutoff_latency_steps, 0)
+        self.assertEqual(report.failsafe.max_rpm_after_link_loss, 0.0)
+        self.assertIsNotNone(report.failsafe.altitude_drop_m)
+        assert report.failsafe.altitude_drop_m is not None
+        self.assertGreater(
+            report.failsafe.altitude_drop_m,
+            0.15,
+            "Após corte total de empuxo em física 3D, a altitude deve cair sob gravidade.",
+        )
+
+        # Pré-falha: enlace ativo e motores acionados
+        pre_loss = [s for s in report.telemetry if s.step < 48]
+        post_loss = [s for s in report.telemetry if s.step >= 48]
+        self.assertEqual(len(pre_loss), 48)
+        self.assertEqual(len(post_loss), 48)
+        self.assertTrue(all(s.link_active and not s.failsafe_triggered for s in pre_loss))
+        self.assertTrue(all(min(s.commanded_rpm) > 0.0 for s in pre_loss))
+
+        # Pós-falha: corte total e travado (RPM == 0 nos 4 motores em todos os passos)
+        self.assertTrue(all(not s.link_active and s.failsafe_triggered for s in post_loss))
+        self.assertTrue(
+            all(s.commanded_rpm == (0.0, 0.0, 0.0, 0.0) for s in post_loss),
+            "Corte de empuxo falhou: detectado RPM > 0 após perda de enlace.",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

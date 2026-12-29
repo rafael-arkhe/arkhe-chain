@@ -377,6 +377,14 @@ license = "AGPL-3.0-only"
 depends_on = ["usf-contracts"]
 description = "Runtime OS da Universal Systems Foundry (USF) no Arkhe OS (ArtifactStore, BuildOrchestrator, PolicyEngine, ExecutionBroker, FhsMountPolicy, sec_hardening, fs_hierarchy e LAB-01..25), delegando primitivas puras/WASM (USF-CANON-1 JCS/NFC, PrincipalId e estados de observação/mutação) ao SSOT usf-contracts"
 
+[domain_crates.arkhe-fpv-gate]
+owner_repo = "rafael-arkhe/arkhe-os"
+canonical_path = "crates/arkhe-fpv-gate"
+min_rev = "ffe668ba03a96a5f8007d2fce24d1eeb2a51fe34"
+license = "AGPL-3.0-only"
+depends_on = ["usf-contracts"]
+description = "Validador fail-closed das 8 etapas e 6 travas obrigatórias de segurança FPV em Rust (F0.1 USF-CANON-1, deny_unknown_fields e binário CLI)"
+
 [workspaces."rafael-arkhe/rbb-arkhe"]
 root = "arkhe/protocol"
 ci_workflows = [".github/workflows/arkhe-tests.yml"]

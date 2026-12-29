@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/flight-config/flight-profile-bundle.v1.schema.json",
+  "title": "Pacote Integrado de Configuração de Voo e Rádio FPV",
+  "description": "Schema JSON normativo fechado (fail-closed) que acopla o perfil do controlador de voo (Betaflight/iNav), o perfil de rádio (EdgeTX/ExpressLRS) e as travas obrigatórias de segurança de bancada.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "flight_controller",
+    "radio",
+    "bench_safety"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "arkhe.flight-config.bundle.v1",
+      "description": "Versão canônica do pacote integrado de configuração de voo."
+    },
+    "flight_controller": {
+      "$ref": "flight-controller-profile.v1.schema.json"
+    },
+    "radio": {
+      "$ref": "radio-profile.v1.schema.json"
+    },
+    "bench_safety": {
+      "$ref": "#/$defs/bench_safety_checklist"
+    }
+  },
+  "$defs": {
+    "bench_safety_checklist": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "props_removed",
+        "smoke_stopper_used",
+        "vtx_antenna_connected",
+        "failsafe_bench_verified"
+      ],
+      "properties": {
+        "props_removed": {
+          "type": "boolean",
+          "const": true,
+          "description": "Confirmação obrigatória de que as hélices foram removidas durante testes de bancada."
+        },
+        "smoke_stopper_used": {
+          "type": "boolean",
+          "const": true,
+          "description": "Confirmação de uso de smoke stopper na primeira energização."
+        },
+        "vtx_antenna_connected": {
+          "type": "boolean",
+          "const": true,
+          "description": "Confirmação de antena conectada ao VTX antes da alimentação."
+        },
+        "failsafe_bench_verified": {
+          "type": "boolean",
+          "const": true,
+          "description": "Confirmação de teste de failsafe em bancada com desligamento do rádio."
+        }
+      }
+    }
+  }
+}

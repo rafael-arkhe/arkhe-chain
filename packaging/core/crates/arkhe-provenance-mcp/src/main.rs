@@ -820,4 +820,82 @@ mod tests {
             "erro deve indicar rejeição fail-closed por excesso de tamanho, obteve: {msg}"
         );
     }
+
+    #[test]
+    fn stripe_startup_rejects_test_key_in_production() {
+        use std::collections::HashMap;
+
+        let build_env = |arkhe_env: Option<&str>, secret_key: &str| {
+            let mut vars = HashMap::from([
+                ("ARKHE_STRIPE_SECRET_KEY", secret_key.to_string()),
+                ("ARKHE_STRIPE_PRICE_STARTER", "price_1QkStarterReal".into()),
+                ("ARKHE_STRIPE_PRICE_PRO", "price_1QkProReal".into()),
+                (
+                    "ARKHE_STRIPE_PRICE_ENTERPRISE",
+                    "price_1QkEnterpriseReal".into(),
+                ),
+            ]);
+            if let Some(env_val) = arkhe_env {
+                vars.insert("ARKHE_ENV", env_val.to_string());
+            }
+            vars
+        };
+
+        // Em produção (explícita `production`/`prod` ou ausente fail-closed), chaves de teste e pk_* falham.
+        for env_val in [Some("production"), Some("prod"), None] {
+            for bad_key in [
+                "sk_test_51abc",
+                "rk_test_51abc",
+                "pk_test_51abc",
+                "pk_live_51abc",
+            ] {
+                let vars = build_env(env_val, bad_key);
+                let err = arkhe_provenance_mcp::load_stripe_checkout_config_from_lookup(|k| {
+                    vars.get(k).cloned()
+                })
+                .expect_err("startup em produção deve rejeitar chave Stripe não-live/pk_*");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("FAIL_CLOSED"),
+                    "startup em produção ({env_val:?}) com '{bad_key}' deve retornar FAIL_CLOSED, obteve: {msg}"
+                );
+            }
+
+            // Chaves live válidas são aceitas em produção.
+            for live_key in ["sk_live_51prod", "rk_live_51prod"] {
+                let vars = build_env(env_val, live_key);
+                assert!(
+                    arkhe_provenance_mcp::load_stripe_checkout_config_from_lookup(|k| {
+                        vars.get(k).cloned()
+                    })
+                    .expect("startup em produção deve aceitar chave live")
+                    .is_some(),
+                    "esperava StripeCheckoutConfig preenchida para '{live_key}'"
+                );
+            }
+        }
+
+        // Em desenvolvimento/staging, chaves de teste continuam aceitas, mas pk_* segue bloqueada.
+        for dev_env in ["development", "staging"] {
+            for test_key in ["sk_test_51dev", "rk_test_51dev"] {
+                let vars = build_env(Some(dev_env), test_key);
+                assert!(
+                    arkhe_provenance_mcp::load_stripe_checkout_config_from_lookup(|k| {
+                        vars.get(k).cloned()
+                    })
+                    .expect("startup não-produtivo deve aceitar chave de teste")
+                    .is_some()
+                );
+            }
+
+            let vars_pk = build_env(Some(dev_env), "pk_test_51dev");
+            assert!(
+                arkhe_provenance_mcp::load_stripe_checkout_config_from_lookup(|k| {
+                    vars_pk.get(k).cloned()
+                })
+                .is_err(),
+                "startup em {dev_env} deve rejeitar chave publicável pk_test_ como secret_key"
+            );
+        }
+    }
 }
