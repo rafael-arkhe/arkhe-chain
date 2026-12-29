@@ -37,6 +37,7 @@ __all__ = [
     "QuantumSVMPipeline",
     "VQClassifier",
     "compare_quantum_classical",
+    "split_train_test_indices",
 ]
 
 
@@ -259,7 +260,7 @@ def _validate_split_vector(
     return arr
 
 
-def _split_train_test_indices(
+def split_train_test_indices(
     X: np.ndarray,
     y: np.ndarray,
     *,
@@ -268,7 +269,11 @@ def _split_train_test_indices(
     groups: np.ndarray | Sequence[Any] | None = None,
     timestamps: np.ndarray | Sequence[Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, str]:
-    """Seleciona índices treino/teste com suporte a split por grupo e/ou temporal fail-closed."""
+    """Seleciona índices treino/teste com suporte a split por grupo e/ou temporal fail-closed.
+
+    Contrato independente de ``qiskit``: requer apenas ``numpy``, ``elt_contract`` e
+    ``scikit-learn`` (extra ``analytics``).
+    """
     from sklearn.model_selection import GroupShuffleSplit, train_test_split
 
     n_samples = len(y)
@@ -334,6 +339,9 @@ def _split_train_test_indices(
     return np.asarray(train_idx, dtype=int), np.asarray(test_idx, dtype=int), "group"
 
 
+_split_train_test_indices = split_train_test_indices
+
+
 def compare_quantum_classical(
     X: np.ndarray,
     y: np.ndarray,
@@ -356,7 +364,7 @@ def compare_quantum_classical(
     """
     X = np.atleast_2d(np.asarray(X, float))
     y = np.asarray(y)
-    train_idx, test_idx, split_strategy = _split_train_test_indices(
+    train_idx, test_idx, split_strategy = split_train_test_indices(
         X,
         y,
         test_size=test_size,

@@ -91,6 +91,12 @@ cathedral-arkhe = { workspace = true }
 catedral-os = { workspace = true }
 sophia-v5 = { workspace = true }
 arkhe-rf = { workspace = true }
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
