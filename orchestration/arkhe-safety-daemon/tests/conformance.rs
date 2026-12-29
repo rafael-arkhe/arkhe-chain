@@ -1466,7 +1466,8 @@ fn composite_hardware_estop_operator_reset_clears_sto_latch_after_quick_stop() {
         .command_stop(HardwareStopCommand::SafeTorqueOff, "watchdog_2000ms")
         .expect("SafeTorqueOff deve ser confirmado");
     let deadline = std::time::Instant::now() + Duration::from_millis(500);
-    while !sink.is_estop_active() && std::time::Instant::now() < deadline {
+    while (!sink.is_estop_active() || !estop_file.exists()) && std::time::Instant::now() < deadline
+    {
         std::thread::yield_now();
     }
     assert!(
