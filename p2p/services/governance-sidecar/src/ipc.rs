@@ -1,18 +1,19 @@
 use crate::constitutional::ConstitutionalUpdatePackage;
 use crate::gate::{MetacognitiveProfile, VerificationOutcome};
+use crate::job_protocol::BoxedSidecarJobProtocolEngine;
 use crate::lease::GateDecisionLease;
 use crate::ledger::{AuditLedgerEntry, LedgerHealthSnapshot, LedgerVerificationStatus};
 use crate::policy::AuthorityPolicyManifest;
 use crate::promotion::{PromotionMetrics, PromotionRequest};
 use crate::quorum::{
-    GovernanceEngine, ProposalEvaluationResult, WeightGateEvaluationResult,
+    current_unix_timestamp, GovernanceEngine, ProposalEvaluationResult, WeightGateEvaluationResult,
     WeightGateStateSnapshot, DEFAULT_WEIGHT_GATE_ID,
 };
 use crate::receipt::EvaluationReceipt;
 use arkhe_ann_spec::RsiEvidenceBundle;
 use arkhe_core::{
-    AddressCheckEvidence, CallToken, Digest32, JobDescriptor, JobReceipt, JobRecord,
-    WorkerTerminationProof,
+    AddressCheckEvidence, CallToken, Digest32, JobDescriptor, JobProtocolError, JobReceipt,
+    JobRecord, WorkerTerminationProof,
 };
 use arkhe_crypto::RsiAdmissionCertificate;
 use arkhe_metacognition::{
@@ -357,12 +358,23 @@ pub async fn dispatch_request(
     engine: &Arc<RwLock<GovernanceEngine>>,
     request: IpcRequest,
 ) -> IpcResponse {
-    dispatch_request_with_health(engine, None, request).await
+    dispatch_request_with_health(engine, None, None, request).await
+}
+
+/// Processa uma única [`IpcRequest`] contra o `GovernanceEngine` compartilhado e um motor
+/// opcional [`BoxedSidecarJobProtocolEngine`] (`ARKHE-JOB-PROTOCOL-v0.1`).
+pub async fn dispatch_request_with_job_protocol(
+    engine: &Arc<RwLock<GovernanceEngine>>,
+    job_protocol_engine: Option<&Arc<RwLock<BoxedSidecarJobProtocolEngine>>>,
+    request: IpcRequest,
+) -> IpcResponse {
+    dispatch_request_with_health(engine, None, job_protocol_engine, request).await
 }
 
 async fn dispatch_request_with_health(
     engine: &Arc<RwLock<GovernanceEngine>>,
     health_ctx: Option<&HealthProbeContext>,
+    job_protocol_engine: Option<&Arc<RwLock<BoxedSidecarJobProtocolEngine>>>,
     request: IpcRequest,
 ) -> IpcResponse {
     let start = Instant::now();
@@ -563,18 +575,50 @@ async fn dispatch_request_with_health(
                 }
             }
         }
-        IpcRequest::CheckJobAddress { .. }
+        IpcRequest::GetJobState { job_id } => {
+            let Some(job_engine) = job_protocol_engine else {
+                return IpcResponse::Error {
+                    message: "FAIL_CLOSED: motor ARKHE-JOB-PROTOCOL-v0.1 não configurado no governance-sidecar"
+                        .to_string(),
+                };
+            };
+            let guard = job_engine.read().await;
+            match guard.job(&job_id) {
+                Some(record) => IpcResponse::JobState {
+                    record: Box::new(record.clone()),
+                },
+                None => IpcResponse::Error {
+                    message: JobProtocolError::JobNotFound { job_id }.to_string(),
+                },
+            }
+        }
+        job_request @ (IpcRequest::CheckJobAddress { .. }
         | IpcRequest::IssueJobCallToken { .. }
         | IpcRequest::DispatchJob { .. }
         | IpcRequest::VerifyJobReceipt { .. }
         | IpcRequest::RequestJobHalt { .. }
         | IpcRequest::RecordJobHaltAck { .. }
-        | IpcRequest::ConfirmJobStopped { .. }
-        | IpcRequest::GetJobState { .. } => IpcResponse::Error {
-            message:
-                "FAIL_CLOSED: motor ARKHE-JOB-PROTOCOL-v0.1 não configurado no governance-sidecar"
-                    .to_string(),
-        },
+        | IpcRequest::ConfirmJobStopped { .. }) => {
+            let Some(job_engine) = job_protocol_engine else {
+                return IpcResponse::Error {
+                    message: "FAIL_CLOSED: motor ARKHE-JOB-PROTOCOL-v0.1 não configurado no governance-sidecar"
+                        .to_string(),
+                };
+            };
+            let mut guard = Arc::clone(job_engine).write_owned().await;
+            match tokio::task::spawn_blocking(move || {
+                dispatch_job_protocol_request(&mut guard, job_request)
+            })
+            .await
+            {
+                Ok(resp) => resp,
+                Err(err) => IpcResponse::Error {
+                    message: format!(
+                        "falha na tarefa bloqueante do protocolo de jobs do governance-sidecar: {err}"
+                    ),
+                },
+            }
+        }
         mutating_request => {
             let mut guard = Arc::clone(engine).write_owned().await;
             match tokio::task::spawn_blocking(move || {
@@ -781,11 +825,160 @@ fn dispatch_mutating_request(guard: &mut GovernanceEngine, request: IpcRequest) 
     }
 }
 
+fn dispatch_job_protocol_request(
+    job_engine: &mut BoxedSidecarJobProtocolEngine,
+    request: IpcRequest,
+) -> IpcResponse {
+    match request {
+        IpcRequest::CheckJobAddress {
+            descriptor,
+            now_unix,
+        } => {
+            let now = now_unix.unwrap_or_else(current_unix_timestamp);
+            let job_id = descriptor.job_id.clone();
+            if job_engine.job(&job_id).is_none() {
+                if let Err(err) = job_engine.discover(descriptor) {
+                    return IpcResponse::Error {
+                        message: err.to_string(),
+                    };
+                }
+                if let Err(err) = job_engine.negotiate(&job_id) {
+                    return IpcResponse::Error {
+                        message: err.to_string(),
+                    };
+                }
+            }
+            match job_engine.check_address(&job_id, now) {
+                Ok(evidence) => IpcResponse::JobAddressChecked {
+                    evidence: evidence.clone(),
+                },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::IssueJobCallToken {
+            job_id,
+            nonce,
+            now_unix,
+        } => {
+            let now = now_unix.unwrap_or_else(current_unix_timestamp);
+            match job_engine.issue_call_token(&job_id, &nonce, now) {
+                Ok(token) => IpcResponse::JobCallTokenIssued { token },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::DispatchJob {
+            job_id,
+            call_token,
+            now_unix,
+        } => {
+            let Some(token) = call_token else {
+                return IpcResponse::Error {
+                    message: JobProtocolError::InvalidCallToken {
+                        job_id,
+                        reason: "call_token obrigatório ausente em DispatchJob (I-09)".to_string(),
+                    }
+                    .to_string(),
+                };
+            };
+            let now = now_unix.unwrap_or_else(current_unix_timestamp);
+            match job_engine.dispatch(&job_id, &token, now) {
+                Ok(record) => IpcResponse::JobState {
+                    record: Box::new(record.clone()),
+                },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::VerifyJobReceipt {
+            job_id,
+            receipt,
+            now_unix,
+        } => {
+            let now = now_unix.unwrap_or_else(current_unix_timestamp);
+            match job_engine.verify_receipt_and_settle(&job_id, receipt, now) {
+                Ok(record) => IpcResponse::JobState {
+                    record: Box::new(record.clone()),
+                },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::RequestJobHalt {
+            job_id,
+            reason,
+            now_unix,
+        } => {
+            let now = now_unix.unwrap_or_else(current_unix_timestamp);
+            match job_engine.request_halt(&job_id, &reason, now) {
+                Ok(record) => IpcResponse::JobHaltUpdated {
+                    stopped: record.is_stopped(),
+                    record: Box::new(record.clone()),
+                },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::RecordJobHaltAck {
+            job_id,
+            worker_did,
+            acked_at,
+        } => {
+            let ack_ts = acked_at.unwrap_or_else(current_unix_timestamp);
+            match job_engine.record_halt_ack(&job_id, &worker_did, ack_ts) {
+                Ok(record) => IpcResponse::JobHaltUpdated {
+                    stopped: record.is_stopped(),
+                    record: Box::new(record.clone()),
+                },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::ConfirmJobStopped {
+            job_id,
+            confirmation,
+            now_unix,
+        } => {
+            let now = now_unix.unwrap_or_else(current_unix_timestamp);
+            let result = match confirmation {
+                JobStopConfirmationInput::SignedWorkerTermination { proof } => {
+                    job_engine.confirm_stopped_with_worker_proof(&job_id, proof, now)
+                }
+                JobStopConfirmationInput::LeaseExpiredWithIsolation {
+                    isolation_evidence_digest,
+                } => job_engine.confirm_stopped_with_lease_expiry(
+                    &job_id,
+                    isolation_evidence_digest,
+                    now,
+                ),
+            };
+            match result {
+                Ok(record) => IpcResponse::JobHaltUpdated {
+                    stopped: record.is_stopped(),
+                    record: Box::new(record.clone()),
+                },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        _ => unreachable!("somente requisições mutantes de job_protocol devem chegar aqui"),
+    }
+}
+
 /// Unix domain socket IPC server for the governance sidecar.
 pub struct SidecarServer {
     socket_path: PathBuf,
     listener: UnixListener,
     engine: Arc<RwLock<GovernanceEngine>>,
+    job_protocol_engine: Option<Arc<RwLock<BoxedSidecarJobProtocolEngine>>>,
     verify_interval: Duration,
     health_ctx: HealthProbeContext,
 }
@@ -808,6 +1001,7 @@ impl SidecarServer {
             socket_path,
             listener,
             engine: Arc::new(RwLock::new(engine)),
+            job_protocol_engine: None,
             verify_interval: DEFAULT_LEDGER_VERIFY_INTERVAL,
             health_ctx,
         })
@@ -824,6 +1018,16 @@ impl SidecarServer {
         Self::bind(socket_path, engine.with_bft_proof_dispatcher(dispatcher))
     }
 
+    /// Conecta o motor [`BoxedSidecarJobProtocolEngine`] (`ARKHE-JOB-PROTOCOL-v0.1`) aos
+    /// handlers IPC reais do [`SidecarServer`].
+    pub fn with_job_protocol_engine(
+        mut self,
+        job_protocol_engine: BoxedSidecarJobProtocolEngine,
+    ) -> Self {
+        self.job_protocol_engine = Some(Arc::new(RwLock::new(job_protocol_engine)));
+        self
+    }
+
     /// Configures the cadence of the background blocking `AuditLedger` verification task.
     pub fn with_verify_interval(mut self, interval: Duration) -> Self {
         self.verify_interval = interval.max(Duration::from_millis(1));
@@ -836,6 +1040,11 @@ impl SidecarServer {
 
     pub fn engine(&self) -> Arc<RwLock<GovernanceEngine>> {
         Arc::clone(&self.engine)
+    }
+
+    /// Retorna referência compartilhada ao motor `ARKHE-JOB-PROTOCOL-v0.1`, quando configurado.
+    pub fn job_protocol_engine(&self) -> Option<Arc<RwLock<BoxedSidecarJobProtocolEngine>>> {
+        self.job_protocol_engine.as_ref().map(Arc::clone)
     }
 
     /// Executa o loop de aceite IPC até receber o sinal de encerramento `shutdown`,
@@ -856,6 +1065,7 @@ impl SidecarServer {
             socket_path,
             listener,
             engine,
+            job_protocol_engine,
             verify_interval,
             health_ctx,
         } = self;
@@ -874,9 +1084,16 @@ impl SidecarServer {
                     match accepted {
                         Ok((stream, _)) => {
                             let engine = Arc::clone(&engine);
+                            let job_protocol_engine = job_protocol_engine.as_ref().map(Arc::clone);
                             let health_ctx = health_ctx.clone();
                             tokio::spawn(async move {
-                                let _ = handle_connection(stream, engine, health_ctx).await;
+                                let _ = handle_connection(
+                                    stream,
+                                    engine,
+                                    job_protocol_engine,
+                                    health_ctx,
+                                )
+                                .await;
                             });
                         }
                         Err(err) => break Err(err),
@@ -1015,6 +1232,7 @@ fn encode_ipc_response(response: &IpcResponse) -> String {
 async fn handle_connection(
     stream: UnixStream,
     engine: Arc<RwLock<GovernanceEngine>>,
+    job_protocol_engine: Option<Arc<RwLock<BoxedSidecarJobProtocolEngine>>>,
     health_ctx: HealthProbeContext,
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
@@ -1068,7 +1286,13 @@ async fn handle_connection(
                         ),
                     }
                 } else {
-                    dispatch_request_with_health(&engine, Some(&health_ctx), req).await
+                    dispatch_request_with_health(
+                        &engine,
+                        Some(&health_ctx),
+                        job_protocol_engine.as_ref(),
+                        req,
+                    )
+                    .await
                 }
             }
             Err(err) => IpcResponse::Error {
@@ -1329,7 +1553,7 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("aceitar conexão UDS");
-            handle_connection(stream, shared_engine, health_ctx).await
+            handle_connection(stream, shared_engine, None, health_ctx).await
         });
 
         let stream = UnixStream::connect(&socket_path)

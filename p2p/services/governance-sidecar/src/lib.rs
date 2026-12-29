@@ -33,14 +33,15 @@ pub use gate::{
     VerificationOutcome,
 };
 pub use ipc::{
-    dispatch_request, IpcRequest, IpcResponse, JobStopConfirmationInput, SidecarIpcClient,
-    SidecarServer, DEFAULT_IPC_CLIENT_TIMEOUT, MAX_IPC_FRAME_BYTES, MAX_WEIGHT_PAYLOAD_BYTES,
+    dispatch_request, dispatch_request_with_job_protocol, IpcRequest, IpcResponse,
+    JobStopConfirmationInput, SidecarIpcClient, SidecarServer, DEFAULT_IPC_CLIENT_TIMEOUT,
+    MAX_IPC_FRAME_BYTES, MAX_WEIGHT_PAYLOAD_BYTES,
 };
 #[cfg(unix)]
 pub use job_protocol::WardenIpcJobGate;
 pub use job_protocol::{
-    build_sidecar_job_engine, AllowlistAddressChecker, Ed25519JobProtocolCrypto,
-    SidecarJobProtocolEngine, SqliteWardenJobGate,
+    build_sidecar_job_engine, AllowlistAddressChecker, BoxedSidecarJobProtocolEngine,
+    BoxedWardenGate, Ed25519JobProtocolCrypto, SidecarJobProtocolEngine, SqliteWardenJobGate,
 };
 pub use lease::{
     verify_ed25519_hex, verifying_key_from_hex, GateDecisionLease, HumanQuorumCertificate,
