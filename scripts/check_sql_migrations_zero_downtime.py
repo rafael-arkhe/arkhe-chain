@@ -37,7 +37,9 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+LockTimeoutScope = Literal["none", "local", "session"]
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = "2"
@@ -222,7 +224,11 @@ SET_LOCK_TIMEOUT_RE = re.compile(
     re.IGNORECASE,
 )
 SET_LOCK_TIMEOUT_STMT_RE = re.compile(
-    r"^\s*SET\s+(?:(?:LOCAL|SESSION)\s+)?\"?lock_timeout\"?\s*(?:=|TO)\s*(?P<value>.+?)\s*$",
+    r"^\s*SET\s+(?:(?P<scope>LOCAL|SESSION)\s+)?\"?lock_timeout\"?\s*(?:=|TO)\s*(?P<value>.+?)\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+SET_LOCK_TIMEOUT_INLINE_RE = re.compile(
+    r"\bSET\s+(?:(?P<scope>LOCAL|SESSION)\s+)?\"?lock_timeout\"?\s*(?:=|TO)\s*(?P<value>[^;]+?)\s*$",
     re.IGNORECASE | re.DOTALL,
 )
 SET_CONFIG_LOCK_TIMEOUT_RE = re.compile(
@@ -233,6 +239,14 @@ SET_CONFIG_LOCK_TIMEOUT_RE = re.compile(
 )
 RESET_LOCK_TIMEOUT_RE = re.compile(
     r"^\s*RESET\s+(?:\"?lock_timeout\"?|ALL)\b",
+    re.IGNORECASE,
+)
+ROLLBACK_TO_SAVEPOINT_RE = re.compile(
+    r"^\s*ROLLBACK\s+(?:(?:WORK|TRANSACTION)\s+)?TO\b",
+    re.IGNORECASE,
+)
+TRANSACTION_END_RE = re.compile(
+    r"^\s*(?:COMMIT|END|ROLLBACK)(?:\s+(?:WORK|TRANSACTION))?(?:\s+AND\s+(?:NO\s+)?CHAIN)?\s*$",
     re.IGNORECASE,
 )
 LOCK_TIMEOUT_VALUE_RE = re.compile(
@@ -281,6 +295,15 @@ ALTER_TABLE_HEADER_RE = re.compile(
     r"(?:\s*\*)?\s+",
     re.IGNORECASE,
 )
+ALTER_TABLE_SEARCH_RE = re.compile(
+    r"\bALTER\s+TABLE\s+"
+    r"(?:IF\s+EXISTS\s+)?"
+    r"(?:ONLY\s+)?"
+    r"(?:(?:\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)\s*\.\s*)?"
+    r"(?:\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)"
+    r"(?:\s*\*)?\s+",
+    re.IGNORECASE,
+)
 DROP_COLUMN_ACTION_RE = re.compile(
     r"^DROP\s+"
     r"(?:"
@@ -311,6 +334,12 @@ CREATE_ROUTINE_RE = re.compile(
     re.IGNORECASE,
 )
 DO_BLOCK_RE = re.compile(r"^\s*DO\b", re.IGNORECASE)
+DO_BLOCK_PREFIX_RE = re.compile(
+    r"^\s*DO\s+(?:LANGUAGE\s+(?:\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)\s+)?",
+    re.IGNORECASE,
+)
+EXECUTE_STMT_RE = re.compile(r"\bEXECUTE\b", re.IGNORECASE)
+FORMAT_PLACEHOLDER_RE = re.compile(r"%(?:\d+\$)?[IsL]")
 TOP_LEVEL_DML_RE = re.compile(
     r"^\s*(?:WITH\b[\s\S]*?\b)?(?:UPDATE\s+(?:ONLY\s+)?[A-Za-z_\"][A-Za-z0-9_.\"]*[\s\S]*?\bSET\b|DELETE\s+FROM\s+[A-Za-z_\"][A-Za-z0-9_.\"]*\b)",
     re.IGNORECASE,
@@ -728,17 +757,148 @@ def _parse_lock_timeout_duration_ms(raw_value: str) -> int | None:
     return ms_int if ms_int > 0 else None
 
 
-def _parse_positive_lock_timeout_ms(stmt_text: str) -> int | None:
-    """Extrai duração estritamente positiva (> 0ms) de SET lock_timeout ou set_config('lock_timeout', ...)."""
-    set_match = SET_LOCK_TIMEOUT_STMT_RE.match(stmt_text)
+def _parse_positive_lock_timeout(
+    stmt_text: str,
+    *,
+    allow_inline: bool = False,
+) -> tuple[int, LockTimeoutScope] | None:
+    """Extrai (duração em ms > 0, escopo 'local'|'session') de SET lock_timeout ou set_config."""
+    set_match = (
+        SET_LOCK_TIMEOUT_INLINE_RE.search(stmt_text)
+        if allow_inline
+        else SET_LOCK_TIMEOUT_STMT_RE.match(stmt_text)
+    )
     if set_match:
-        return _parse_lock_timeout_duration_ms(set_match.group("value"))
+        ms = _parse_lock_timeout_duration_ms(set_match.group("value"))
+        if ms is None:
+            return None
+        raw_scope = (set_match.group("scope") or "SESSION").upper()
+        scope: LockTimeoutScope = "local" if raw_scope == "LOCAL" else "session"
+        return ms, scope
 
     config_matches = list(SET_CONFIG_LOCK_TIMEOUT_RE.finditer(stmt_text))
     if config_matches:
-        return _parse_lock_timeout_duration_ms(config_matches[-1].group("value"))
+        last_match = config_matches[-1]
+        ms = _parse_lock_timeout_duration_ms(last_match.group("value"))
+        if ms is None:
+            return None
+        is_local_token = last_match.group("is_local").strip().strip("'").lower()
+        scope = "local" if is_local_token in {"true", "t"} else "session"
+        return ms, scope
 
     return None
+
+
+def _parse_positive_lock_timeout_ms(stmt_text: str) -> int | None:
+    """Extrai duração estritamente positiva (> 0ms) de SET lock_timeout ou set_config('lock_timeout', ...)."""
+    parsed = _parse_positive_lock_timeout(stmt_text)
+    return parsed[0] if parsed is not None else None
+
+
+def _is_transaction_end(stmt_text: str) -> bool:
+    """Retorna True se a sentença encerra uma transação PostgreSQL (exceto ROLLBACK TO SAVEPOINT)."""
+    if ROLLBACK_TO_SAVEPOINT_RE.match(stmt_text):
+        return False
+    return bool(TRANSACTION_END_RE.match(stmt_text))
+
+
+def _extract_do_block_body(stmt_text: str) -> str | None:
+    """Extrai o corpo literal ($tag$...$tag$ ou '...') de um bloco PostgreSQL DO."""
+    prefix = DO_BLOCK_PREFIX_RE.match(stmt_text)
+    if not prefix:
+        return None
+    pos = prefix.end()
+    n = len(stmt_text)
+    while pos < n and stmt_text[pos].isspace():
+        pos += 1
+    if pos >= n:
+        return None
+
+    if stmt_text[pos] == "$":
+        tag_match = DOLLAR_TAG_RE.match(stmt_text, pos)
+        if not tag_match:
+            return None
+        tag = tag_match.group(0)
+        body_start = pos + len(tag)
+        body_end = stmt_text.find(tag, body_start)
+        if body_end == -1:
+            return stmt_text[body_start:]
+        return stmt_text[body_start:body_end]
+
+    if stmt_text[pos] == "'":
+        chars: list[str] = []
+        i = pos + 1
+        while i < n:
+            if stmt_text[i] == "'" and i + 1 < n and stmt_text[i + 1] == "'":
+                chars.append("'")
+                i += 2
+                continue
+            if stmt_text[i] == "'":
+                break
+            chars.append(stmt_text[i])
+            i += 1
+        return "".join(chars)
+
+    return None
+
+
+def _extract_string_literals(sql: str) -> list[str]:
+    """Extrai o conteúdo decodificado de literais SQL ('...' e $tag$...$tag$)."""
+    literals: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            chars: list[str] = []
+            i += 1
+            while i < n:
+                if sql[i] == "'" and i + 1 < n and sql[i + 1] == "'":
+                    chars.append("'")
+                    i += 2
+                    continue
+                if sql[i] == "'":
+                    i += 1
+                    break
+                chars.append(sql[i])
+                i += 1
+            literals.append("".join(chars))
+            continue
+        if ch == "$":
+            tag_match = DOLLAR_TAG_RE.match(sql, i)
+            if tag_match:
+                tag = tag_match.group(0)
+                body_start = i + len(tag)
+                body_end = sql.find(tag, body_start)
+                if body_end == -1:
+                    literals.append(sql[body_start:])
+                    break
+                literals.append(sql[body_start:body_end])
+                i = body_end + len(tag)
+                continue
+        i += 1
+    return literals
+
+
+def _extract_execute_sql_fragments(stmt_text: str) -> list[str]:
+    """Extrai fragmentos SQL de sentenças dinâmicas `EXECUTE ...` dentro de blocos PL/pgSQL."""
+    masked = _mask_string_literals(stmt_text)
+    exec_match = EXECUTE_STMT_RE.search(masked)
+    if not exec_match:
+        return []
+    # Localiza o mesmo EXECUTE no texto original (posições preservadas para prefixo não-literal ou busca segura).
+    raw_exec_match = EXECUTE_STMT_RE.search(stmt_text)
+    if not raw_exec_match:
+        return []
+    tail = stmt_text[raw_exec_match.end() :]
+    tail_masked = _mask_string_literals(tail)
+    literals = _extract_string_literals(tail)
+    if not literals:
+        return []
+    fragments = [lit for lit in literals if lit.strip()]
+    if len(fragments) >= 2 and "||" in tail_masked:
+        fragments.append(" __dyn_expr__ ".join(fragments))
+    return fragments
 
 
 def _update_active_indexes(

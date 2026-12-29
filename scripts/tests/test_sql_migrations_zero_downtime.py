@@ -1462,6 +1462,245 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
                 f"declaração válida de lock_timeout antes do DDL não deve falhar: {stmt}",
             )
 
+    def test_set_local_lock_timeout_expires_after_commit(self) -> None:
+        # SET LOCAL lock_timeout e set_config(..., true) expiram ao encerrar a transação (COMMIT / END).
+        for label, setup_stmt, end_stmt in (
+            ("set_local_commit", "SET LOCAL lock_timeout = '2s';", "COMMIT;"),
+            ("set_local_commit_work", "SET LOCAL lock_timeout = '2s';", "COMMIT WORK;"),
+            ("set_local_end", "SET LOCAL lock_timeout = '2s';", "END;"),
+            ("set_local_end_tx", "SET LOCAL lock_timeout = '2s';", "END TRANSACTION;"),
+            (
+                "set_config_local_commit",
+                "SELECT set_config('lock_timeout', '2s', true);",
+                "COMMIT;",
+            ),
+        ):
+            with self.subTest(vector=label):
+                sql = (
+                    "BEGIN;\n"
+                    f"{setup_stmt}\n"
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS safe_col TEXT;\n"
+                    f"{end_stmt}\n"
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS post_commit_col TEXT;\n"
+                )
+                findings = linter.lint_migration_text(f"20261228000030_{label}.sql", sql)
+                self.assertEqual(
+                    [f.rule for f in findings],
+                    [linter.RULE_MISSING_LOCK_TIMEOUT],
+                    f"{label} deve expirar escopo local após término de transação",
+                )
+                self.assertEqual(findings[0].line, 5)
+
+    def test_set_local_lock_timeout_expires_after_rollback(self) -> None:
+        # ROLLBACK encerra a transação e expira escopo local; ROLLBACK TO SAVEPOINT preserva escopo local.
+        for label, setup_stmt, end_stmt in (
+            ("set_local_rollback", "SET LOCAL lock_timeout = '2s';", "ROLLBACK;"),
+            (
+                "set_local_rollback_tx",
+                "SET LOCAL lock_timeout = '2s';",
+                "ROLLBACK TRANSACTION;",
+            ),
+            (
+                "set_config_local_rollback",
+                "SELECT set_config('lock_timeout', '2s', true);",
+                "ROLLBACK;",
+            ),
+        ):
+            with self.subTest(vector=label):
+                sql = (
+                    "BEGIN;\n"
+                    f"{setup_stmt}\n"
+                    f"{end_stmt}\n"
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS post_rollback_col TEXT;\n"
+                )
+                findings = linter.lint_migration_text(f"20261228000031_{label}.sql", sql)
+                self.assertEqual(
+                    [f.rule for f in findings],
+                    [linter.RULE_MISSING_LOCK_TIMEOUT],
+                    f"{label} deve expirar escopo local após ROLLBACK",
+                )
+                self.assertEqual(findings[0].line, 4)
+
+        savepoint_sql = (
+            "BEGIN;\n"
+            "SET LOCAL lock_timeout = '2s';\n"
+            "SAVEPOINT sp_before_ddl;\n"
+            "ROLLBACK TO SAVEPOINT sp_before_ddl;\n"
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS still_protected_col TEXT;\n"
+            "COMMIT;\n"
+        )
+        self.assertEqual(
+            linter.lint_migration_text("20261228000032_savepoint.sql", savepoint_sql),
+            [],
+        )
+
+    def test_set_session_lock_timeout_persists_across_commit(self) -> None:
+        # SET [SESSION] lock_timeout e set_config(..., false) persistem através de COMMIT e ROLLBACK.
+        for label, setup_stmt, end_stmt in (
+            ("set_default_session_commit", "SET lock_timeout = '2s';", "COMMIT;"),
+            ("set_session_commit", "SET SESSION lock_timeout = '2s';", "COMMIT;"),
+            ("set_session_rollback", "SET SESSION lock_timeout = '2s';", "ROLLBACK;"),
+            (
+                "set_config_session_commit",
+                "SELECT set_config('lock_timeout', '2s', false);",
+                "COMMIT;",
+            ),
+        ):
+            with self.subTest(vector=label):
+                sql = (
+                    "BEGIN;\n"
+                    f"{setup_stmt}\n"
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS first_col TEXT;\n"
+                    f"{end_stmt}\n"
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS second_col TEXT;\n"
+                )
+                self.assertEqual(
+                    linter.lint_migration_text(f"20261228000033_{label}.sql", sql),
+                    [],
+                    f"{label} não deve gerar falso positivo para escopo de sessão",
+                )
+
+    def test_do_block_ddl_requires_lock_timeout(self) -> None:
+        # 1. DDL direto em bloco DO $$ sem lock_timeout falha fechado.
+        direct_do_sql = """
+        DO $$
+        BEGIN
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS hidden_col TEXT;
+        END $$;
+        """
+        direct_findings = linter.lint_migration_text(
+            "20261228000034_do_direct_ddl.sql", direct_do_sql
+        )
+        self.assertEqual([f.rule for f in direct_findings], [linter.RULE_MISSING_LOCK_TIMEOUT])
+
+        # 2. DDL dinâmico via EXECUTE em bloco DO $$ sem lock_timeout falha fechado.
+        execute_do_sql = """
+        DO $$
+        BEGIN
+            EXECUTE 'CREATE INDEX CONCURRENTLY idx_users_hidden ON users (id)';
+        END $$;
+        """
+        execute_findings = linter.lint_migration_text(
+            "20261228000035_do_execute_ddl.sql", execute_do_sql
+        )
+        self.assertEqual([f.rule for f in execute_findings], [linter.RULE_MISSING_LOCK_TIMEOUT])
+
+        # 3. Bloco DO $$ após SET LOCAL expirado por COMMIT também exige novo lock_timeout.
+        expired_do_sql = """
+        BEGIN;
+        SET LOCAL lock_timeout = '2s';
+        COMMIT;
+        DO $$
+        BEGIN
+            EXECUTE format('ALTER TABLE %I ADD COLUMN IF NOT EXISTS late_col TEXT', 'users');
+        END $$;
+        """
+        expired_findings = linter.lint_migration_text(
+            "20261228000036_do_expired_lt.sql", expired_do_sql
+        )
+        self.assertEqual([f.rule for f in expired_findings], [linter.RULE_MISSING_LOCK_TIMEOUT])
+
+        # 4. Bloco DO $$ com lock_timeout ativo antes (ou sem DDL) passa sem falsos positivos.
+        safe_do_sql = """
+        SET LOCAL lock_timeout = '2s';
+        DO $$
+        BEGIN
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS guarded_col TEXT;
+            EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', 'users');
+        END $$;
+        """
+        self.assertEqual(
+            linter.lint_migration_text("20261228000037_do_safe.sql", safe_do_sql),
+            [],
+        )
+
+        no_ddl_do_sql = """
+        DO $$
+        BEGIN
+            RAISE NOTICE 'ALTER TABLE users ADD COLUMN fake TEXT';
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'arkhe_test_role') THEN
+                CREATE ROLE arkhe_test_role NOLOGIN;
+            END IF;
+        END $$;
+        """
+        self.assertEqual(
+            linter.lint_migration_text("20261228000038_do_no_ddl.sql", no_ddl_do_sql),
+            [],
+        )
+
+    def test_do_block_execute_drop_column_requires_expand_contract(self) -> None:
+        # 1. DROP COLUMN dinâmico via EXECUTE em bloco DO $$ sem marcador expand-and-contract falha fechado.
+        exec_drop_sql = """
+        SET lock_timeout = '2s';
+        DO $$
+        BEGIN
+            EXECUTE 'ALTER TABLE users DROP COLUMN IF EXISTS legacy_email';
+        END $$;
+        """
+        exec_findings = linter.lint_migration_text(
+            "20261228000039_do_exec_drop_col.sql", exec_drop_sql
+        )
+        self.assertEqual([f.rule for f in exec_findings], [linter.RULE_UNSAFE_DROP_COLUMN])
+        self.assertIn("legacy_email", exec_findings[0].message)
+
+        # 2. DROP COLUMN via EXECUTE format(...) em bloco DO $$ falha fechado.
+        fmt_drop_sql = """
+        SET lock_timeout = '2s';
+        DO $$
+        BEGIN
+            EXECUTE format('ALTER TABLE %I DROP COLUMN %I', 'users', 'legacy_token');
+        END $$;
+        """
+        fmt_findings = linter.lint_migration_text(
+            "20261228000040_do_fmt_drop_col.sql", fmt_drop_sql
+        )
+        self.assertEqual([f.rule for f in fmt_findings], [linter.RULE_UNSAFE_DROP_COLUMN])
+
+        # 3. DROP COLUMN direto em bloco DO $$ sem marcador falha fechado.
+        direct_drop_sql = """
+        SET lock_timeout = '2s';
+        DO $$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM information_schema.columns WHERE column_name = 'legacy_flag') THEN
+                ALTER TABLE users DROP COLUMN legacy_flag;
+            END IF;
+        END $$;
+        """
+        direct_findings = linter.lint_migration_text(
+            "20261228000041_do_direct_drop_col.sql", direct_drop_sql
+        )
+        self.assertEqual([f.rule for f in direct_findings], [linter.RULE_UNSAFE_DROP_COLUMN])
+        self.assertIn("legacy_flag", direct_findings[0].message)
+
+        # 4. Com marcador explícito expand-and-contract (fase contract), o DROP COLUMN em DO $$ é permitido.
+        allowed_drop_sql = """
+        -- zero-downtime-allow: UNSAFE_DROP_COLUMN (fase contract: expand concluída em 20261220000010_users_email_v2.sql)
+        SET lock_timeout = '2s';
+        DO $$
+        BEGIN
+            EXECUTE 'ALTER TABLE users DROP COLUMN IF EXISTS legacy_email';
+        END $$;
+        """
+        self.assertEqual(
+            linter.lint_migration_text("20261228000042_do_allowed_drop_col.sql", allowed_drop_sql),
+            [],
+        )
+
+        # 5. DROP CONSTRAINT via EXECUTE dentro de DO $$ não gera falso positivo de UNSAFE_DROP_COLUMN.
+        safe_drop_constraint_sql = """
+        SET lock_timeout = '2s';
+        DO $$
+        BEGIN
+            EXECUTE 'ALTER TABLE users DROP CONSTRAINT IF EXISTS users_old_chk';
+        END $$;
+        """
+        self.assertEqual(
+            linter.lint_migration_text(
+                "20261228000043_do_drop_constraint.sql", safe_drop_constraint_sql
+            ),
+            [],
+        )
+
 
 def test_rejects_blocking_index_and_missing_lock_timeout() -> None:
     """Ponto de entrada compatível com pytest (::test_rejects_blocking_index_and_missing_lock_timeout)."""
