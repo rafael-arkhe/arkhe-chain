@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
 
-from usf_mvp.contracts import UsfError, strict_json_loads
+from usf_mvp.contracts import ErrorCode, UsfError, strict_json_loads
 
 WAL_MAGIC = b"UWAL"
 WAL_HEADER_FMT = "<4sQQBII"
@@ -78,22 +78,22 @@ class WalDatabase:
     def _load_snapshot(self) -> int:
         if not self._snapshot_path.exists():
             return 0
-        try:
-            raw = strict_json_loads(self._snapshot_path.read_text(encoding="utf-8"))
-        except (OSError, UsfError) as exc:
-            raise WalCorruptionError(
-                f"Snapshot JSON inválido ou corrompido ({self._snapshot_path}): {exc}"
-            ) from exc
+        raw = strict_json_loads(self._snapshot_path.read_text(encoding="utf-8"))
         if (
             not isinstance(raw, dict)
             or "base_lsn" not in raw
             or not isinstance(raw.get("state"), dict)
         ):
-            raise WalCorruptionError(
-                f"Estrutura inválida no snapshot ({self._snapshot_path}): "
-                "esperado objeto JSON com 'base_lsn' e 'state'."
+            raise UsfError(
+                ErrorCode.ARTIFACT_INTEGRITY_FAILURE,
+                f"Snapshot LAB-02 inválido em {self._snapshot_path}: objeto com base_lsn e state obrigatório.",
             )
-        base_lsn = int(raw["base_lsn"])
+        base_lsn_raw = raw["base_lsn"]
+        if isinstance(base_lsn_raw, bool) or not isinstance(base_lsn_raw, int):
+            raise ValueError(
+                f"base_lsn inválido no snapshot LAB-02 ({self._snapshot_path}): {base_lsn_raw!r}"
+            )
+        base_lsn = int(base_lsn_raw)
         for k, v_b64 in raw["state"].items():
             self._state[k] = base64.b64decode(v_b64.encode("ascii"))
         return base_lsn

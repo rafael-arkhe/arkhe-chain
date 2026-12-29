@@ -22,8 +22,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from usf_mvp.contracts import ErrorCode, UsfError
-from usf_mvp.contracts import strict_json_loads as _contracts_strict_json_loads
+from usf_mvp.contracts import ErrorCode, UsfError, strict_json_loads
 from usf_mvp.rc4_canon_validator import serialize_rfc8785_jcs
 
 AGI_CHECKLIST_48_SCHEMA_VERSION = "usf.agi-checklist-48-o06.v1"
@@ -204,18 +203,6 @@ def canonical_jcs_digest(payload: Any) -> str:
     """Calcula ``sha256:<hex>`` sobre a forma canônica RFC 8785 (JCS)."""
     jcs_bytes = serialize_rfc8785_jcs(payload)
     return "sha256:" + hashlib.sha256(jcs_bytes).hexdigest()
-
-
-def strict_json_loads(raw: str) -> Any:
-    """Desserializa JSON estritamente sob disciplina F0.1 (fail-closed), delegando a `contracts.strict_json_loads`."""
-    try:
-        return _contracts_strict_json_loads(raw)
-    except UsfError as exc:
-        raise UsfError(
-            exc.code,
-            exc.message,
-            details={**exc.details, "checklist_code": ChecklistErrorCode.STRICT_JSON_ERROR.value},
-        ) from exc
 
 
 @dataclass(frozen=True)
