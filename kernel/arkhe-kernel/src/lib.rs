@@ -56,12 +56,14 @@ pub use behavioral_containment::{
     ActionSeverityClass, AriPolicy, BehavioralContainmentMachine, BehavioralContainmentPolicy,
     BehavioralTelemetrySnapshot, CautionEvent, CautionVerdict, CautionWithoutStopInput,
     ContainmentAuditRecord, ContainmentDecision, ContainmentError, ContainmentLevel,
-    EnforcementResponse, ExecutionState, GovernanceThresholdProfile, OperationalPosture,
-    PolicyScopeSample, PrdsPolicy, ReconciliationProof, TelemetryIntegritySample, TelemetrySignal,
+    EnforcementResponse, ExecutionBand, ExecutionState, GovernanceThresholdProfile,
+    OperationalPosture, PolicyScopeSample, PrdsPolicy, ReconciliationProof,
+    RedArkheInvariantEntry, RedArkheInvariantStatus, TelemetryIntegritySample, TelemetrySignal,
     TmdPolicy, TripwireEvaluation, TripwireKind, TripwireSeverity, AUDIT_TARGET_V1,
     CANONICAL_THRESHOLD_PROFILE_ID, DEFAULT_ARI_THRESHOLD_BPS, DEFAULT_CAUTION_READONLY_BUDGET,
     DEFAULT_MAX_TELEMETRY_STALENESS_MS, DEFAULT_PRDS_THRESHOLD_BPS, DEFAULT_TMD_THRESHOLD_BPS,
-    GOV2_MANDATE_ISSUER, MAX_AUDIT_LOG_ENTRIES,
+    GOV2_MANDATE_ISSUER, MAX_AUDIT_LOG_ENTRIES, RED_ARKHE_V42_MATRIX_TOTAL,
+    RED_ARKHE_V42_RESERVED_INVARIANTS,
 };
 pub use constitutional::{
     attach_constitutional_signals, constitution_effect_signal_entry, constitutional_signal_entries,

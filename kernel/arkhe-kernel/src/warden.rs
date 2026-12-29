@@ -76,6 +76,9 @@ pub enum WardenError {
     #[error("FAIL_CLOSED: call_token ausente no receptor/dispatch (R-I27)")]
     MissingCallToken,
 
+    #[error("FAIL_CLOSED: status-list de revogação obrigatória não configurada no CapabilityBroker (R-I35)")]
+    RevocationStatusListMissing,
+
     #[error("FAIL_CLOSED: assinatura Ed25519 do call_token inválida ({reason})")]
     InvalidCallTokenSignature { reason: String },
 

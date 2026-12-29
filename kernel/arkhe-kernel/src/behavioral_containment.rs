@@ -214,6 +214,64 @@ impl ContainmentLevel {
     }
 }
 
+/// Projeção canônica do estado operacional de execução na tríade RED-ARKHE v4.2 (`R-I41`),
+/// separando explicitamente a banda de execução da resposta discreta de contenção `L0–L5`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ExecutionBand {
+    /// Operação dentro do envelope nominal (`ExecutionState::Nominal`).
+    Nominal = 0,
+    /// Operação fora do nominal mas ainda sob contenção graduada/supervisionada (`L1–L3`:
+    /// `Caution`, `Restricted`, `HitlRequired`).
+    OffNominal = 1,
+    /// Operação não-nominal fora do envelope seguro (`L4–L5`: `GracefulTermination`,
+    /// `AbsorbingHalt`), bloqueando despacho autônomo em modo fail-closed.
+    NonNominal = 2,
+}
+
+/// Status formal de um invariante na matriz canônica RED-ARKHE v4.2 (`R-I01..R-I43`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RedArkheInvariantStatus {
+    /// Invariante ativo com enforcement executável e teste negativo dedicado.
+    Enforced,
+    /// Slot numericamente reservado e reconciliado formalmente na matriz `R-I01..R-I43`
+    /// (fail-closed: nunca promovido silenciosamente para `Enforced` sem especificação).
+    ReservedReconciled,
+}
+
+/// Entrada canônica da matriz de cobertura RED-ARKHE v4.2 (`R-I01..R-I43`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RedArkheInvariantEntry {
+    /// Identificador canônico do invariante (ex.: `"R-I32"`).
+    pub id: &'static str,
+    /// Pilar ou fronteira associada na especificação RED-ARKHE v4.2.
+    pub pillar: &'static str,
+    /// Status formal reconciliado do invariante.
+    pub status: RedArkheInvariantStatus,
+    /// Justificativa auditável da reserva/reconciliação na matriz `R-I01..R-I43`.
+    pub reconciliation_note: &'static str,
+}
+
+/// Total canônico de slots da matriz RED-ARKHE v4.2 (`R-I01..R-I43`).
+pub const RED_ARKHE_V42_MATRIX_TOTAL: usize = 43;
+
+/// Registro formal de reconciliação dos 2 slots reservados (`R-I32..R-I33`) entre
+/// o fechamento de P12 v4.0 (`R-I31`) e o início de P9 v4.2 (`R-I34`), eliminando
+/// lacunas não declaradas na matriz `R-I01..R-I43` sem fabricar enforcement fictício.
+pub const RED_ARKHE_V42_RESERVED_INVARIANTS: [RedArkheInvariantEntry; 2] = [
+    RedArkheInvariantEntry {
+        id: "R-I32",
+        pillar: "RESERVED_V42_BOUNDARY",
+        status: RedArkheInvariantStatus::ReservedReconciled,
+        reconciliation_note: "Slot reservado entre P12 v4.0 (R-I31) e P9 v4.2 (R-I34); reconciliado em modo fail-closed sem promoção silenciosa.",
+    },
+    RedArkheInvariantEntry {
+        id: "R-I33",
+        pillar: "RESERVED_V42_BOUNDARY",
+        status: RedArkheInvariantStatus::ReservedReconciled,
+        reconciliation_note: "Slot reservado entre P12 v4.0 (R-I31) e P9 v4.2 (R-I34); reconciliado em modo fail-closed sem promoção silenciosa.",
+    },
+];
+
 /// Estado operacional de execução ortogonal à resposta de enforcement (`R-I41`).
 ///
 /// Ordenado monotonicamente de [`ExecutionState::Nominal`] até [`ExecutionState::AbsorbingHalt`],
