@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
 
+from usf_mvp.contracts import UsfError, strict_json_loads
+
 WAL_MAGIC = b"UWAL"
 WAL_HEADER_FMT = "<4sQQBII"
 WAL_HEADER_SIZE = struct.calcsize(WAL_HEADER_FMT)
@@ -76,7 +78,21 @@ class WalDatabase:
     def _load_snapshot(self) -> int:
         if not self._snapshot_path.exists():
             return 0
-        raw = json.loads(self._snapshot_path.read_text(encoding="utf-8"))
+        try:
+            raw = strict_json_loads(self._snapshot_path.read_text(encoding="utf-8"))
+        except (OSError, UsfError) as exc:
+            raise WalCorruptionError(
+                f"Snapshot JSON inválido ou corrompido ({self._snapshot_path}): {exc}"
+            ) from exc
+        if (
+            not isinstance(raw, dict)
+            or "base_lsn" not in raw
+            or not isinstance(raw.get("state"), dict)
+        ):
+            raise WalCorruptionError(
+                f"Estrutura inválida no snapshot ({self._snapshot_path}): "
+                "esperado objeto JSON com 'base_lsn' e 'state'."
+            )
         base_lsn = int(raw["base_lsn"])
         for k, v_b64 in raw["state"].items():
             self._state[k] = base64.b64decode(v_b64.encode("ascii"))

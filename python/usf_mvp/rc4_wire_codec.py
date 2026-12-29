@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import functools
 import hashlib
-import json
 import re
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from .contracts import UsfError, strict_json_loads
 
 DOMAIN_SEP_EVIDENCE_ID = b"USF-CANON-1-EVIDENCE-V1\x00"
 DOMAIN_SEP_SIGNATURE_PREFIX = b"USF-CANON-1-SIG-V1\x00"
@@ -221,7 +222,20 @@ class Rc4NormativeProfile:
 def _load_rc4_normative_profile_cached(
     resolved_path: str, st_mtime_ns: int, st_size: int
 ) -> Rc4NormativeProfile:
-    raw = json.loads(Path(resolved_path).read_text(encoding="utf-8"))
+    try:
+        raw = strict_json_loads(Path(resolved_path).read_text(encoding="utf-8"))
+    except UsfError as exc:
+        raise Rc4ValidationError(
+            "INVALID_PROFILE_JSON",
+            f"perfil normativo RC4 rejeitado sob disciplina F0.1: {exc.message}",
+            resolved_path,
+        ) from exc
+    require_rc4(
+        isinstance(raw, dict),
+        "INVALID_PROFILE_JSON",
+        "perfil normativo RC4 deve ser um objeto JSON",
+        resolved_path,
+    )
     return Rc4NormativeProfile(raw)
 
 
