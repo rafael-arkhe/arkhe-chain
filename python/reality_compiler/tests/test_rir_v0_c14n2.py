@@ -496,6 +496,7 @@ def test_digest_and_json_value_fail_closed_checks() -> None:
 def test_browser_bridge_payload_matches_rir_v0_c14n2_digest() -> None:
     """Teste consumidor cross-runtime: Node.js (AB-M17) == Python stdlib (RIR-C14N-2) + /reality-compiler/v1."""
     import subprocess
+
     from reality_compiler.service_cli import API_PREFIX, ApiRequest, RealityCompilerService
 
     repo_root = Path(__file__).resolve().parents[3]
@@ -586,4 +587,3 @@ def test_browser_bridge_payload_matches_rir_v0_c14n2_digest() -> None:
     assert response.body["epistemic_category"] == "OBSERVATION"
     assert response.body["is_synthetic"] is False
     assert len(response.body["raw_digest_sha256"]) == 64
-

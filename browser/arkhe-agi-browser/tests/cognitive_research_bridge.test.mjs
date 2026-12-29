@@ -517,7 +517,12 @@ test("AB-T017 (AB-M17 RealityCompilerBridge): converte CapturedPage -> Observati
     title: "Benchmark Público",
   });
 
-  assert.equal(obs.schema_version, "RC-M01..M12/v0.1");
+  assert.equal(obs.schema_version, "arkhe.reality_ir.v0");
+  assert.equal(obs.canonicalization_profile, "RIR-C14N-2");
+  assert.equal(obs.reality_ir_document.format, "arkhe.reality-ir");
+  assert.equal(obs.reality_ir_document.format_version, "0");
+  assert.equal(obs.artifact_sha256, obs.rir_c14n_2_digest.hex);
+  assert.equal(obs.rir_c14n_2_digest.domain_separator, "arkhe.reality-ir.v0:RIR-C14N-2");
   assert.equal(obs.node_type, KnowledgeNodeType.OBSERVATION);
   assert.equal(obs.epistemic_status, EpistemicStatus.UNVERIFIED_OBSERVATION);
   assert.equal(obs.can_authorize_browser_action, false);
@@ -527,6 +532,9 @@ test("AB-T017 (AB-M17 RealityCompilerBridge): converte CapturedPage -> Observati
     statement: "A latência p99 observada na captura foi de 42ms.",
   });
 
+  assert.equal(claim.schema_version, "arkhe.reality_ir.v0");
+  assert.equal(claim.canonicalization_profile, "RIR-C14N-2");
+  assert.equal(claim.artifact_sha256, claim.rir_c14n_2_digest.hex);
   assert.equal(claim.node_type, KnowledgeNodeType.CANDIDATE_CLAIM);
   assert.equal(claim.epistemic_status, EpistemicStatus.CANDIDATE_CLAIM);
   assert.equal(claim.can_authorize_browser_action, false);
