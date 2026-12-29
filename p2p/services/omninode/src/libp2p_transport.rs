@@ -1,35 +1,53 @@
-//! Transporte unificado `libp2p` (TCP + Noise + Yamux + CBOR) do `omninode`.
+//! Transporte unificado multi-transporte `libp2p` do `omninode` (`I-05`, `P2P-AC09..AC12`).
 //!
-//! Serve simultaneamente os protocolos `/arkhe/omninode/rpc/1.0.0` (`OmniNodeRequest`) e
-//! `/arkhe/omninode/chunk/1.0.0` (`ChunkRequest`) sob um único swarm protegido por
-//! `connection_limits::Behaviour`, `PeerAdmissionPolicy`, `TokenBucketRateLimiter<PeerId>`
-//! e `BoundedWorkerPool`.
+//! Suporta simultaneamente TCP + Noise + Yamux, QUIC v1 / WebTransport (com validação de
+//! `/certhash/...`), WebRTC (`libp2p-webrtc` `/webrtc-direct/certhash/...`) e
+//! `Circuit Relay v2` autenticado (`libp2p-relay`) com `AutoNAT` e `DCUtR`, servindo
+//! `/arkhe/omninode/rpc/1.0.0` (`OmniNodeRequest`) e `/arkhe/omninode/chunk/1.0.0`
+//! (`ChunkRequest`) sob `connection_limits::Behaviour`, `PeerAdmissionPolicy`,
+//! `TokenBucketRateLimiter<PeerId>`, `BoundedWorkerPool` e [`BrowserTransportPolicy`].
 
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use arkhe_omninode_client::{ChunkRequest, ChunkResponse, CHUNK_FETCH_PROTOCOL};
 use arkhe_p2p_guard::{connection_limits_behaviour, BoundedWorkerPool, TokenBucketRateLimiter};
+use futures::future::Either;
 use futures::StreamExt;
+use libp2p_autonat as autonat;
 use libp2p_connection_limits as connection_limits;
-use libp2p_core::{upgrade, Multiaddr, Transport};
+use libp2p_core::muxing::StreamMuxerBox;
+use libp2p_core::transport::{Boxed, OrTransport};
+use libp2p_core::{upgrade, ConnectedPoint, Multiaddr, Transport};
+use libp2p_dcutr as dcutr;
+use libp2p_identify as identify;
 use libp2p_identity::{Keypair, PeerId};
 use libp2p_noise as noise;
+use libp2p_quic as quic;
+use libp2p_relay as relay;
 use libp2p_request_response::{self as request_response, ProtocolSupport};
 use libp2p_swarm::dial_opts::DialOpts;
 use libp2p_swarm::{self as swarm, NetworkBehaviour, StreamProtocol, Swarm, SwarmEvent};
 use libp2p_tcp as tcp;
+use libp2p_webrtc as webrtc;
 use libp2p_yamux as yamux;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::browser_transport::{
+    relay_server_config_from_guard, BrowserTransportError, BrowserTransportPolicy,
+    ExplicitNatRelayRecord, NatReachability, StrictBrowserTransportPolicy,
+};
 use crate::health::OmniNodeHealthMonitor;
 use crate::server::{OmniNodeRequest, OmniNodeResponse, OmniNodeServer, MAX_REQUEST_BYTES};
 
 /// Protocolo `libp2p` request-response CBOR para chamadas RPC do `omninode`.
 pub const OMNINODE_RPC_PROTOCOL: &str = "/arkhe/omninode/rpc/1.0.0";
 
+const OMNINODE_IDENTIFY_PROTOCOL: &str = "/arkhe/omninode/1.0.0";
 const DEFAULT_RPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 mod behaviour {
@@ -40,6 +58,11 @@ mod behaviour {
     #[behaviour(prelude = "libp2p_swarm::derive_prelude")]
     pub(super) struct OmniNodeBehaviour {
         pub(super) connection_limits: connection_limits::Behaviour,
+        pub(super) identify: identify::Behaviour,
+        pub(super) relay_server: relay::Behaviour,
+        pub(super) relay_client: relay::client::Behaviour,
+        pub(super) autonat: autonat::Behaviour,
+        pub(super) dcutr: dcutr::Behaviour,
         pub(super) rpc: request_response::Behaviour<
             request_response::cbor::codec::Codec<OmniNodeRequest, OmniNodeResponse>,
         >,
@@ -47,9 +70,23 @@ mod behaviour {
             request_response::cbor::codec::Codec<ChunkRequest, ChunkResponse>,
         >,
     }
+
+    #[derive(NetworkBehaviour)]
+    #[behaviour(prelude = "libp2p_swarm::derive_prelude")]
+    pub(super) struct OmniNodeClientBehaviour {
+        pub(super) identify: identify::Behaviour,
+        pub(super) relay_client: relay::client::Behaviour,
+        pub(super) dcutr: dcutr::Behaviour,
+        pub(super) rpc: request_response::Behaviour<
+            request_response::cbor::codec::Codec<OmniNodeRequest, OmniNodeResponse>,
+        >,
+    }
 }
 
-use behaviour::{OmniNodeBehaviour, OmniNodeBehaviourEvent};
+use behaviour::{
+    OmniNodeBehaviour, OmniNodeBehaviourEvent, OmniNodeClientBehaviour,
+    OmniNodeClientBehaviourEvent,
+};
 
 enum OutboundReply {
     Rpc(
@@ -74,19 +111,70 @@ fn bounded_chunk_codec() -> request_response::cbor::codec::Codec<ChunkRequest, C
         .set_response_size_maximum(MAX_REQUEST_BYTES as u64)
 }
 
-fn build_tcp_swarm<B: NetworkBehaviour>(
-    identity: Keypair,
-    behaviour: B,
-    idle_connection_timeout: Duration,
-) -> io::Result<Swarm<B>> {
-    let peer_id = identity.public().to_peer_id();
-    let noise_cfg =
-        noise::Config::new(&identity).map_err(|err| io::Error::other(err.to_string()))?;
-    let transport = tcp::tokio::Transport::new(tcp::Config::default())
+fn build_unified_transport(
+    identity: &Keypair,
+    relay_transport: relay::client::Transport,
+) -> io::Result<Boxed<(PeerId, StreamMuxerBox)>> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let tcp_noise =
+        noise::Config::new(identity).map_err(|err| io::Error::other(err.to_string()))?;
+    let tcp_transport = tcp::tokio::Transport::new(tcp::Config::default())
         .upgrade(upgrade::Version::V1Lazy)
-        .authenticate(noise_cfg)
+        .authenticate(tcp_noise)
         .multiplex(yamux::Config::default())
+        .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
+
+    let relay_noise =
+        noise::Config::new(identity).map_err(|err| io::Error::other(err.to_string()))?;
+    let relay_transport = relay_transport
+        .upgrade(upgrade::Version::V1Lazy)
+        .authenticate(relay_noise)
+        .multiplex(yamux::Config::default())
+        .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
+
+    let quic_transport = quic::tokio::Transport::new(quic::Config::new(identity))
+        .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
+
+    let webrtc_cert = webrtc::tokio::Certificate::generate(&mut rand::thread_rng())
+        .map_err(|err| io::Error::other(format!("falha ao gerar certificado WebRTC: {err}")))?;
+    let webrtc_transport = webrtc::tokio::Transport::new(identity.clone(), webrtc_cert)
+        .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
+
+    let tcp_or_relay = OrTransport::new(tcp_transport, relay_transport).map(|out, _| match out {
+        Either::Left(v) => v,
+        Either::Right(v) => v,
+    });
+    let quic_or_webrtc =
+        OrTransport::new(quic_transport, webrtc_transport).map(|out, _| match out {
+            Either::Left(v) => v,
+            Either::Right(v) => v,
+        });
+    let unified = OrTransport::new(quic_or_webrtc, tcp_or_relay)
+        .map(|out, _| match out {
+            Either::Left(v) => v,
+            Either::Right(v) => v,
+        })
         .boxed();
+
+    Ok(unified)
+}
+
+/// Construtor unificado multi-transporte `libp2p` (QUIC/WebTransport, WebRTC, Circuit Relay v2
+/// autenticado e TCP+Noise+Yamux) que substitui o antigo construtor TCP-only.
+fn build_unified_swarm<B, F>(
+    identity: Keypair,
+    behaviour_fn: F,
+    idle_connection_timeout: Duration,
+) -> io::Result<Swarm<B>>
+where
+    B: NetworkBehaviour,
+    F: FnOnce(relay::client::Behaviour) -> B,
+{
+    let peer_id = identity.public().to_peer_id();
+    let (relay_transport, relay_client) = relay::client::new(peer_id);
+    let transport = build_unified_transport(&identity, relay_transport)?;
+    let behaviour = behaviour_fn(relay_client);
     let config =
         swarm::Config::with_tokio_executor().with_idle_connection_timeout(idle_connection_timeout);
     Ok(Swarm::new(transport, behaviour, peer_id, config))
@@ -197,6 +285,49 @@ pub async fn serve_libp2p_with_health_and_shutdown<F>(
 where
     F: std::future::Future<Output = ()>,
 {
+    let (multi_tx, multi_rx) = oneshot::channel::<(PeerId, Vec<Multiaddr>)>();
+    let forward = async move {
+        if let (Some(tx), Ok((peer_id, addrs))) = (bound_tx, multi_rx.await) {
+            if let Some(first) = addrs.into_iter().next() {
+                let _ = tx.send((peer_id, first));
+            }
+        }
+    };
+    let forward_handle = tokio::spawn(forward);
+    let result = serve_libp2p_multiaddr_with_health_and_shutdown(
+        server,
+        Vec::new(),
+        Arc::new(StrictBrowserTransportPolicy::strict_default()),
+        None,
+        shutdown,
+        health,
+        Some(multi_tx),
+    )
+    .await;
+    let _ = forward_handle.await;
+    result
+}
+
+/// Executa o swarm `libp2p` multi-transporte do `OmniNodeServer` escutando o endereço primário
+/// e endereços adicionais browser-compatíveis (ex.: `/webrtc-direct`, `/quic-v1`, `/p2p-circuit`),
+/// aplicando [`BrowserTransportPolicy`] e registrando modo NAT/relay explícito sem *spoofing*.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_libp2p_multiaddr_with_health_and_shutdown<F>(
+    server: &OmniNodeServer,
+    extra_listen_addrs: Vec<Multiaddr>,
+    browser_policy: Arc<dyn BrowserTransportPolicy>,
+    nat_relay_records: Option<Arc<RwLock<Vec<ExplicitNatRelayRecord>>>>,
+    shutdown: F,
+    health: &OmniNodeHealthMonitor,
+    bound_addrs_tx: Option<oneshot::Sender<(PeerId, Vec<Multiaddr>)>>,
+) -> io::Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    browser_policy
+        .validate_policy()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+
     tokio::pin!(shutdown);
     let guard_policy = server.guard_policy().clone();
     let admission_policy = server.admission_policy();
@@ -208,10 +339,22 @@ where
         .max(16);
     let (reply_tx, mut reply_rx) = mpsc::channel::<OutboundReply>(reply_capacity);
 
-    let mut swarm = build_tcp_swarm(
-        server.identity().clone(),
-        OmniNodeBehaviour {
+    let identity = server.identity().clone();
+    let local_peer_id = identity.public().to_peer_id();
+    let relay_config = relay_server_config_from_guard(&guard_policy);
+
+    let mut swarm = build_unified_swarm(
+        identity.clone(),
+        move |relay_client| OmniNodeBehaviour {
             connection_limits: connection_limits_behaviour(&guard_policy),
+            identify: identify::Behaviour::new(identify::Config::new(
+                OMNINODE_IDENTIFY_PROTOCOL.to_string(),
+                identity.public(),
+            )),
+            relay_server: relay::Behaviour::new(local_peer_id, relay_config),
+            relay_client,
+            autonat: autonat::Behaviour::new(local_peer_id, autonat::Config::default()),
+            dcutr: dcutr::Behaviour::new(local_peer_id),
             rpc: request_response::Behaviour::with_codec(
                 bounded_rpc_codec(),
                 [(
@@ -232,20 +375,35 @@ where
         Duration::from_secs(30),
     )?;
 
-    let local_peer_id = *swarm.local_peer_id();
-    swarm
-        .listen_on(server.listen_addr().clone())
-        .map_err(|err| io::Error::other(err.to_string()))?;
+    let mut listen_targets = Vec::with_capacity(1 + extra_listen_addrs.len());
+    listen_targets.push(server.listen_addr().clone());
+    listen_targets.extend(extra_listen_addrs);
 
-    let bound_addr = loop {
+    let expected_listeners = listen_targets.len();
+    for addr in listen_targets {
+        swarm
+            .listen_on(addr)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+    }
+
+    let mut bound_addrs = Vec::with_capacity(expected_listeners);
+    while bound_addrs.len() < expected_listeners {
         match swarm.select_next_some().await {
-            SwarmEvent::NewListenAddr { address, .. } => break address,
+            SwarmEvent::NewListenAddr { address, .. } => {
+                if !address
+                    .iter()
+                    .any(|proto| matches!(proto, libp2p_core::multiaddr::Protocol::P2pCircuit))
+                {
+                    swarm.add_external_address(address.clone());
+                }
+                bound_addrs.push(address);
+            }
             SwarmEvent::ListenerError { error, .. } => {
                 return Err(io::Error::other(error.to_string()));
             }
             _ => {}
         }
-    };
+    }
 
     let _guard = health.loop_exit_guard();
     health.set_listener_ready(true);
@@ -254,14 +412,16 @@ where
     tracing::info!(
         service = "omninode",
         peer_id = %local_peer_id,
-        listen = %bound_addr,
-        "Servidor OmniNode libp2p escutando (Noise + Yamux + CBOR)"
+        listeners = ?bound_addrs,
+        "Servidor OmniNode libp2p multi-transporte escutando (QUIC + WebRTC + Circuit Relay v2 + AutoNAT + DCUtR + TCP/Noise/Yamux)"
     );
 
-    if let Some(tx) = bound_tx {
-        let _ = tx.send((local_peer_id, bound_addr));
+    if let Some(tx) = bound_addrs_tx {
+        let _ = tx.send((local_peer_id, bound_addrs));
     }
 
+    let mut nat_reachability = NatReachability::Unknown;
+    let mut dcutr_upgraded_peers: HashSet<PeerId> = HashSet::new();
     let mut heartbeat_ticker = tokio::time::interval(health.heartbeat_interval());
     heartbeat_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -286,7 +446,7 @@ where
             event = swarm.select_next_some() => {
                 health.beat();
                 match event {
-                    SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                    SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
                         if let Err(reason) = admission_policy.check_peer(&peer_id) {
                             tracing::warn!(
                                 service = "omninode",
@@ -295,6 +455,96 @@ where
                                 "Conexão rejeitada pela política fail-closed de admissão"
                             );
                             let _ = swarm.disconnect_peer_id(peer_id);
+                            continue;
+                        }
+                        let mut observed_addr = match &endpoint {
+                            ConnectedPoint::Dialer { address, .. } => address.clone(),
+                            ConnectedPoint::Listener {
+                                local_addr,
+                                send_back_addr,
+                            } => {
+                                if send_back_addr.iter().any(|p| {
+                                    matches!(p, libp2p_core::multiaddr::Protocol::P2pCircuit)
+                                }) {
+                                    send_back_addr.clone()
+                                } else if local_addr.iter().any(|p| {
+                                    matches!(
+                                        p,
+                                        libp2p_core::multiaddr::Protocol::P2pCircuit
+                                            | libp2p_core::multiaddr::Protocol::WebRTCDirect
+                                            | libp2p_core::multiaddr::Protocol::WebTransport
+                                    )
+                                }) {
+                                    local_addr.clone()
+                                } else {
+                                    send_back_addr.clone()
+                                }
+                            }
+                        };
+                        if observed_addr.iter().any(|p| {
+                            matches!(p, libp2p_core::multiaddr::Protocol::P2pCircuit)
+                        }) {
+                            let has_peer_after_circuit = observed_addr
+                                .iter()
+                                .skip_while(|p| {
+                                    !matches!(p, libp2p_core::multiaddr::Protocol::P2pCircuit)
+                                })
+                                .skip(1)
+                                .any(|p| matches!(p, libp2p_core::multiaddr::Protocol::P2p(_)));
+                            if !has_peer_after_circuit {
+                                observed_addr.push(libp2p_core::multiaddr::Protocol::P2p(peer_id));
+                            }
+                        }
+                        if let Ok(route) = browser_policy.classify_multiaddr(&observed_addr) {
+                            let upgraded = dcutr_upgraded_peers.contains(&peer_id);
+                            if let Ok(record) = browser_policy.verify_nat_relay_mode(
+                                route,
+                                &observed_addr,
+                                nat_reachability,
+                                upgraded,
+                            ) {
+                                tracing::info!(
+                                    service = "omninode",
+                                    peer_id = %peer_id,
+                                    route = ?record.route,
+                                    mode = ?record.mode,
+                                    "Rota browser/relay registrada explicitamente sem spoofing"
+                                );
+                                if let Some(sink) = &nat_relay_records {
+                                    if let Ok(mut guard) = sink.write() {
+                                        guard.push(record);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    SwarmEvent::Behaviour(OmniNodeBehaviourEvent::Autonat(
+                        autonat::Event::StatusChanged { new, .. }
+                    )) => {
+                        nat_reachability = match new {
+                            autonat::NatStatus::Public(_) => NatReachability::Public,
+                            autonat::NatStatus::Private => NatReachability::Private,
+                            autonat::NatStatus::Unknown => NatReachability::Unknown,
+                        };
+                    }
+                    SwarmEvent::Behaviour(OmniNodeBehaviourEvent::Dcutr(
+                        dcutr::Event { remote_peer_id, result }
+                    )) => {
+                        if result.is_ok() {
+                            dcutr_upgraded_peers.insert(remote_peer_id);
+                        }
+                    }
+                    SwarmEvent::Behaviour(OmniNodeBehaviourEvent::RelayServer(
+                        relay::Event::ReservationReqAccepted { src_peer_id, .. }
+                    )) => {
+                        if let Err(reason) = admission_policy.check_peer(&src_peer_id) {
+                            tracing::warn!(
+                                service = "omninode",
+                                peer_id = %src_peer_id,
+                                reason = %reason,
+                                "Reserva Circuit Relay v2 desconectada por falha na política de admissão"
+                            );
+                            let _ = swarm.disconnect_peer_id(src_peer_id);
                         }
                     }
                     SwarmEvent::Behaviour(OmniNodeBehaviourEvent::Rpc(
@@ -468,27 +718,59 @@ where
     Ok(())
 }
 
-/// Cliente `libp2p` autenticado para enviar uma requisição `OmniNodeRequest` sobre
-/// TCP + Noise + Yamux + CBOR (`/arkhe/omninode/rpc/1.0.0`), usando identidade persistente
-/// do cliente e autenticando o `PeerId` remoto no handshake Noise.
+/// Cliente `libp2p` multi-transporte autenticado para enviar uma requisição `OmniNodeRequest`
+/// sobre TCP/Noise/Yamux, QUIC/WebTransport, WebRTC (`/webrtc-direct/certhash/...`) ou
+/// `Circuit Relay v2` autenticado (`/p2p/<relay>/p2p-circuit/p2p/<destino>`).
 pub async fn send_request(
     client_identity: &Keypair,
     remote_peer_id: PeerId,
     remote_addr: Multiaddr,
     request: &OmniNodeRequest,
 ) -> io::Result<OmniNodeResponse> {
-    let mut swarm = build_tcp_swarm(
-        client_identity.clone(),
-        request_response::Behaviour::with_codec(
-            bounded_rpc_codec(),
-            [(
-                StreamProtocol::new(OMNINODE_RPC_PROTOCOL),
-                ProtocolSupport::Outbound,
-            )],
-            request_response::Config::default().with_request_timeout(DEFAULT_RPC_CLIENT_TIMEOUT),
-        ),
+    let identity = client_identity.clone();
+    let local_peer_id = identity.public().to_peer_id();
+    let mut swarm = build_unified_swarm(
+        identity.clone(),
+        move |relay_client| OmniNodeClientBehaviour {
+            identify: identify::Behaviour::new(identify::Config::new(
+                OMNINODE_IDENTIFY_PROTOCOL.to_string(),
+                identity.public(),
+            )),
+            relay_client,
+            dcutr: dcutr::Behaviour::new(local_peer_id),
+            rpc: request_response::Behaviour::with_codec(
+                bounded_rpc_codec(),
+                [(
+                    StreamProtocol::new(OMNINODE_RPC_PROTOCOL),
+                    ProtocolSupport::Outbound,
+                )],
+                request_response::Config::default()
+                    .with_request_timeout(DEFAULT_RPC_CLIENT_TIMEOUT),
+            ),
+        },
         DEFAULT_RPC_CLIENT_TIMEOUT,
     )?;
+
+    let needs_webrtc_listener = remote_addr
+        .iter()
+        .any(|proto| matches!(proto, libp2p_core::multiaddr::Protocol::WebRTCDirect));
+    if needs_webrtc_listener {
+        let local_webrtc: Multiaddr = "/ip4/127.0.0.1/udp/0/webrtc-direct"
+            .parse()
+            .expect("multiaddr WebRTC local válido");
+        swarm
+            .listen_on(local_webrtc)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        loop {
+            match swarm.select_next_some().await {
+                SwarmEvent::NewListenAddr { .. } => break,
+                SwarmEvent::ListenerError { error, .. } => {
+                    return Err(io::Error::other(error.to_string()));
+                }
+                _ => {}
+            }
+        }
+    }
 
     let dial_opts = DialOpts::peer_id(remote_peer_id)
         .addresses(vec![remote_addr])
@@ -509,9 +791,12 @@ pub async fn send_request(
                     request_sent = true;
                     swarm
                         .behaviour_mut()
+                        .rpc
                         .send_request(&remote_peer_id, payload.clone());
                 }
-                SwarmEvent::OutgoingConnectionError { error, .. } => {
+                SwarmEvent::OutgoingConnectionError { peer_id, error, .. }
+                    if peer_id.is_none() || peer_id == Some(remote_peer_id) =>
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionRefused,
                         format!("falha ao conectar ao OmniNode: {error}"),
@@ -523,15 +808,17 @@ pub async fn send_request(
                         "conexão encerrada pelo OmniNode (par não admitido ou desconectado)",
                     ));
                 }
-                SwarmEvent::Behaviour(request_response::Event::Message {
-                    message: request_response::Message::Response { response, .. },
-                    ..
-                }) => {
+                SwarmEvent::Behaviour(OmniNodeClientBehaviourEvent::Rpc(
+                    request_response::Event::Message {
+                        message: request_response::Message::Response { response, .. },
+                        ..
+                    },
+                )) => {
                     return Ok(response);
                 }
-                SwarmEvent::Behaviour(request_response::Event::OutboundFailure {
-                    error, ..
-                }) => {
+                SwarmEvent::Behaviour(OmniNodeClientBehaviourEvent::Rpc(
+                    request_response::Event::OutboundFailure { error, .. },
+                )) => {
                     return Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         format!("falha na requisição libp2p ao OmniNode: {error}"),
@@ -550,6 +837,27 @@ pub async fn send_request(
                 "tempo limite excedido aguardando resposta do OmniNode",
             )
         })?
+}
+
+/// Cliente browser-compatível fail-closed: valida `remote_addr` contra [`BrowserTransportPolicy`]
+/// antes de discar, executa a chamada RPC real e retorna o registro explícito de modo NAT/relay
+/// sem *spoofing*.
+pub async fn send_request_with_policy(
+    client_identity: &Keypair,
+    remote_peer_id: PeerId,
+    remote_addr: Multiaddr,
+    request: &OmniNodeRequest,
+    policy: &dyn BrowserTransportPolicy,
+    nat_reachability: NatReachability,
+) -> Result<(OmniNodeResponse, ExplicitNatRelayRecord), BrowserTransportError> {
+    let route = policy.validate_dial_addr(&remote_addr)?;
+    let record = policy.verify_nat_relay_mode(route, &remote_addr, nat_reachability, false)?;
+    let response = send_request(client_identity, remote_peer_id, remote_addr, request)
+        .await
+        .map_err(|err| BrowserTransportError::TransportNotSupported {
+            address: format!("erro de transporte ao discar {remote_peer_id}: {err}"),
+        })?;
+    Ok((response, record))
 }
 
 #[cfg(test)]

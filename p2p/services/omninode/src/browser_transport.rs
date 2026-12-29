@@ -6,12 +6,45 @@
 //! [`StrictBrowserTransportPolicy`].
 
 use std::collections::HashSet;
+use std::num::NonZeroU32;
+use std::time::Duration;
 
+use arkhe_p2p_guard::P2pGuardPolicy;
 use libp2p_core::multiaddr::Protocol;
 use libp2p_core::Multiaddr;
 use libp2p_identity::PeerId;
+use libp2p_relay as relay;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Duração máxima de cada circuito `Circuit Relay v2` servido pelo `omninode` (em segundos).
+pub const DEFAULT_RELAY_MAX_CIRCUIT_DURATION_SECS: u64 = 120;
+
+/// Limite mínimo de bytes por circuito `Circuit Relay v2` (4 MiB, alinhado a `MAX_REQUEST_BYTES`).
+pub const DEFAULT_RELAY_MAX_CIRCUIT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Constrói a configuração do servidor `Circuit Relay v2` (`libp2p-relay`) herdando
+/// quotas diretamente da política [`P2pGuardPolicy`] de `arkhe-p2p-guard`.
+pub fn relay_server_config_from_guard(policy: &P2pGuardPolicy) -> relay::Config {
+    let max_reservations = (policy.max_established_incoming.max(1)) as usize;
+    let max_reservations_per_peer = (policy.max_established_per_peer.max(1)) as usize;
+    let max_circuits = (policy.max_established_total.max(1)) as usize;
+    let max_circuits_per_peer = (policy.max_established_per_peer.max(1)) as usize;
+    let per_peer_rate =
+        NonZeroU32::new(policy.rate_limit_capacity.clamp(1, 1024)).unwrap_or(NonZeroU32::MIN);
+
+    relay::Config {
+        max_reservations,
+        max_reservations_per_peer,
+        max_circuits,
+        max_circuits_per_peer,
+        max_circuit_duration: Duration::from_secs(DEFAULT_RELAY_MAX_CIRCUIT_DURATION_SECS),
+        max_circuit_bytes: DEFAULT_RELAY_MAX_CIRCUIT_BYTES,
+        ..relay::Config::default()
+    }
+    .reservation_rate_per_peer(per_peer_rate, Duration::from_secs(60))
+    .circuit_src_per_peer(per_peer_rate, Duration::from_secs(60))
+}
 
 /// Rota ativa de transporte browser-compatível observada no swarm do `omninode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
