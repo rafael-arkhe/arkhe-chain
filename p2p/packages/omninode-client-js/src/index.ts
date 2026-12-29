@@ -29,12 +29,31 @@ export const BLAKE3_DIGEST_HEX_LEN = 64 as const;
 /** Limite padrão de tamanho de chunk (4 MiB), alinhado a `MAX_CHUNK_FRAME_BYTES`. */
 export const DEFAULT_MAX_CHUNK_BYTES = 4 * 1024 * 1024;
 
+/** Algoritmo AEAD canônico da Fase 4A (XChaCha20-Poly1305). */
+export const AEAD_ALGORITHM_XCHACHA20_POLY1305 = "xchacha20-poly1305" as const;
+
+/** Versão canônica do envelope criptografado client-side. */
+export const ENCRYPTED_ENVELOPE_VERSION = 1 as const;
+
+/** Domínio canônico vinculado ao AAD em todas as operações AEAD v1. */
+export const ENVELOPE_AAD_DOMAIN_V1 = "arkhe-p2p:aead:v1:xchacha20-poly1305" as const;
+
+/** Tamanho em bytes da chave simétrica XChaCha20-Poly1305. */
+export const AEAD_KEY_BYTES = 32 as const;
+
+/** Tamanho em bytes do nonce XChaCha20-Poly1305 (192 bits). */
+export const AEAD_NONCE_BYTES = 24 as const;
+
+/** Tamanho em bytes da tag Poly1305 (128 bits). */
+export const AEAD_TAG_BYTES = 16 as const;
+
 const STRICT_HEX_64_RE = /^[0-9a-f]{64}$/;
 const ANY_CASE_HEX_64_RE = /^[0-9a-fA-F]{64}$/;
 const CANONICAL_CID_RE = /^bafk2-blake3-([0-9a-f]{64})$/;
 
 /**
- * Códigos de erro tipados para verificação criptográfica fail-closed de chunks OmniNode.
+ * Códigos de erro tipados para verificação criptográfica fail-closed de chunks OmniNode,
+ * envelopes AEAD client-side, pinning IPFS Kubo e verificação fail-closed de deals Filecoin.
  */
 export type ChunkVerificationErrorCode =
   | "MALFORMED_CID"
@@ -44,7 +63,15 @@ export type ChunkVerificationErrorCode =
   | "NOT_FOUND"
   | "HTTP_ERROR"
   | "TRANSPORT_ERROR"
-  | "INVALID_CONFIG";
+  | "INVALID_CONFIG"
+  | "INVALID_ENVELOPE"
+  | "AEAD_ENCRYPTION_FAILED"
+  | "AEAD_AUTHENTICATION_FAILED"
+  | "CIPHERTEXT_BLAKE3_MISMATCH"
+  | "PLAINTEXT_BLAKE3_MISMATCH"
+  | "IPFS_PINNING_FAILED"
+  | "FILECOIN_VERIFIER_NOT_CONFIGURED"
+  | "UNVERIFIED_FILECOIN_DEAL";
 
 export interface ChunkVerificationErrorDetails {
   cid?: string;
@@ -121,6 +148,94 @@ export interface ContentAddressedChunkClient {
   computeCidV1(data: Uint8Array): string;
   verifyChunkBytes(cid: string, data: Uint8Array): ParsedCidV1;
   fetchChunk(cid: string): Promise<Uint8Array>;
+}
+
+/**
+ * Envelope criptografado client-side (Fase 4A: XChaCha20-Poly1305 + BLAKE3).
+ */
+export interface EncryptedBlobEnvelope {
+  readonly version: typeof ENCRYPTED_ENVELOPE_VERSION;
+  readonly algorithm: typeof AEAD_ALGORITHM_XCHACHA20_POLY1305;
+  readonly nonce: Uint8Array;
+  readonly ciphertext: Uint8Array;
+  readonly ciphertextBlake3: string;
+  readonly plaintextBlake3: string;
+  readonly plaintextLen: number;
+  readonly aad: Uint8Array;
+}
+
+/**
+ * Descritor de verificação sem payload de ciphertext embutido, usado para recuperar e
+ * decifrar um CID previamente pinado no IPFS Kubo.
+ */
+export interface EncryptedBlobDescriptor {
+  readonly version: typeof ENCRYPTED_ENVELOPE_VERSION;
+  readonly algorithm: typeof AEAD_ALGORITHM_XCHACHA20_POLY1305;
+  readonly nonce: Uint8Array;
+  readonly ciphertextBlake3: string;
+  readonly plaintextBlake3: string;
+  readonly plaintextLen: number;
+  readonly ciphertextLen: number;
+  readonly aad: Uint8Array;
+}
+
+/** Recibo verificável de pinning no IPFS Kubo. */
+export interface IpfsPinReceipt {
+  readonly cid: string;
+  readonly pinned: boolean;
+  readonly ciphertextBlake3: string;
+  readonly plaintextBlake3: string;
+  readonly ciphertextLen: number;
+  readonly plaintextLen: number;
+}
+
+/** Resultado de upload cifrado + pinning confirmado no IPFS Kubo. */
+export interface PinnedEncryptedBlob {
+  readonly receipt: IpfsPinReceipt;
+  readonly descriptor: EncryptedBlobDescriptor;
+}
+
+/**
+ * Porta de escrita/leitura cifrada e pinning em IPFS Kubo (Invariantes I-07 e I-08).
+ * Não expõe nenhum caminho de escrita em plaintext.
+ */
+export interface IpfsPinningPort {
+  uploadAndPinPlaintext(
+    plaintext: Uint8Array,
+    key: Uint8Array,
+    aad?: Uint8Array
+  ): Promise<PinnedEncryptedBlob>;
+  pinEncryptedBlob(envelope: EncryptedBlobEnvelope): Promise<IpfsPinReceipt>;
+  fetchAndDecrypt(
+    cid: string,
+    descriptor: EncryptedBlobDescriptor,
+    key: Uint8Array
+  ): Promise<Uint8Array>;
+}
+
+/** Requisição de verificação de deal Filecoin (Fase 4B — Lotus/Boost). */
+export interface FilecoinDealVerificationRequest {
+  readonly cid: string;
+  readonly dealId: string;
+  readonly pieceCid: string;
+}
+
+/** Recibo de verificação criptográfica de deal Filecoin. */
+export interface FilecoinDealVerificationReceipt {
+  readonly cid: string;
+  readonly dealId: string;
+  readonly pieceCid: string;
+  readonly verifiedEpoch: number;
+  readonly dealVerified: boolean;
+}
+
+/**
+ * Porta de verificação de deals Filecoin.
+ * Na Fase 4A permanece estritamente fail-closed (P2P-AC18) até a integração Lotus/Boost (Fase 4B).
+ */
+export interface FilecoinDealVerifierPort {
+  ensureConfigured(): void;
+  verifyDeal(request: FilecoinDealVerificationRequest): FilecoinDealVerificationReceipt;
 }
 
 /** Formata um digest BLAKE3-256 hexadecimal (64 chars) como CIDv1 canônico (`bafk2-blake3-<hex>`). */
