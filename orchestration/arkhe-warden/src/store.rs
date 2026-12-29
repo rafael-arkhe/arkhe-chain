@@ -1,0 +1,532 @@
+//! Store SQLite WAL estritamente *append-only* para o `arkhe-warden`.
+//!
+//! Invariantes duráveis:
+//! - `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`.
+//! - `fsync` do diretório pai na criação do arquivo SQLite.
+//! - A tabela `revoked_grants` e o log `warden_audit_log` são protegidos por triggers SQLite
+//!   `BEFORE UPDATE` e `BEFORE DELETE` (`RAISE(ABORT, ...)`), tornando impossível reverter ou
+//!   apagar revogações mesmo em acessos diretos ao banco.
+//! - A operação `W4` (`reset`) limpa apenas o latch `warden_halt_state.halted` e registra auditoria,
+//!   preservando integralmente todas as linhas de `revoked_grants`.
+
+use crate::protocol::{
+    CheckGrantRequest, GrantCheckDecision, GrantDenyReason, RevokedGrantRecord, WardenError,
+    WardenHaltState,
+};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Modo inicial do latch de parada global ao criar um novo banco SQLite do Warden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitialWardenMode {
+    /// Inicialização conservadora fail-closed (`halted = 1`): recusa concessões até que um operador
+    /// autenticado via `SO_PEERCRED` execute `W4` (`reset`).
+    Halted,
+    /// Inicialização aberta (`halted = 0`), destinada a ambientes de teste ou bootstrap explicitamente autorizado.
+    Open,
+}
+
+fn sync_parent_dir(path: &Path) -> Result<(), std::io::Error> {
+    #[cfg(unix)]
+    {
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let dir = File::open(dir_path)?;
+        dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Store SQLite WAL append-only do `arkhe-warden`.
+pub struct SqliteWardenStore {
+    path: PathBuf,
+    conn: Connection,
+}
+
+impl SqliteWardenStore {
+    /// Abre ou cria o store em modo conservador fail-closed (`InitialWardenMode::Halted`).
+    pub fn open_halted(path: &Path) -> Result<Self, WardenError> {
+        Self::open_with_mode(path, InitialWardenMode::Halted)
+    }
+
+    /// Abre ou cria o store SQLite WAL append-only com modo inicial explícito.
+    pub fn open_with_mode(
+        path: &Path,
+        initial_mode: InitialWardenMode,
+    ) -> Result<Self, WardenError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    WardenError::Store(format!(
+                        "falha ao criar diretório do store {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        let existed = path.exists();
+        let conn = Connection::open(path).map_err(|e| {
+            WardenError::Store(format!("falha ao abrir SQLite {}: {e}", path.display()))
+        })?;
+        conn.busy_timeout(Duration::from_secs(5)).map_err(|e| {
+            WardenError::Store(format!("falha ao configurar busy_timeout SQLite: {e}"))
+        })?;
+
+        let journal_mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+            .map_err(|e| {
+                WardenError::Store(format!("falha ao ativar PRAGMA journal_mode = WAL: {e}"))
+            })?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Err(WardenError::Store(format!(
+                "PRAGMA journal_mode não ativou modo WAL (obtido '{journal_mode}')"
+            )));
+        }
+
+        conn.execute_batch(
+            "PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;
+
+             CREATE TABLE IF NOT EXISTS warden_halt_state (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 halted INTEGER NOT NULL CHECK (halted IN (0, 1)),
+                 epoch INTEGER NOT NULL CHECK (epoch >= 0),
+                 reason TEXT NOT NULL,
+                 updated_by TEXT NOT NULL,
+                 updated_at_unix INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS revoked_grants (
+                 grant_id TEXT PRIMARY KEY,
+                 principal TEXT NOT NULL,
+                 reason TEXT NOT NULL,
+                 revoked_by TEXT NOT NULL,
+                 revoked_at_unix INTEGER NOT NULL,
+                 epoch INTEGER NOT NULL CHECK (epoch >= 0)
+             );
+
+             CREATE TRIGGER IF NOT EXISTS trg_revoked_grants_no_update
+             BEFORE UPDATE ON revoked_grants
+             BEGIN
+                 SELECT RAISE(ABORT, 'revoked_grants is append-only');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_revoked_grants_no_delete
+             BEFORE DELETE ON revoked_grants
+             BEGIN
+                 SELECT RAISE(ABORT, 'revoked_grants is append-only');
+             END;
+
+             CREATE TABLE IF NOT EXISTS warden_audit_log (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 op TEXT NOT NULL,
+                 epoch INTEGER NOT NULL CHECK (epoch >= 0),
+                 actor TEXT NOT NULL,
+                 detail TEXT NOT NULL,
+                 created_at_unix INTEGER NOT NULL
+             );
+
+             CREATE TRIGGER IF NOT EXISTS trg_warden_audit_log_no_update
+             BEFORE UPDATE ON warden_audit_log
+             BEGIN
+                 SELECT RAISE(ABORT, 'warden_audit_log is append-only');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_warden_audit_log_no_delete
+             BEFORE DELETE ON warden_audit_log
+             BEGIN
+                 SELECT RAISE(ABORT, 'warden_audit_log is append-only');
+             END;",
+        )
+        .map_err(|e| {
+            WardenError::Store(format!(
+                "falha ao inicializar esquema SQLite do Warden: {e}"
+            ))
+        })?;
+
+        let (initial_halted, initial_reason) = match initial_mode {
+            InitialWardenMode::Halted => (1_i64, "initial_conservative_halt"),
+            InitialWardenMode::Open => (0_i64, "initial_open"),
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO warden_halt_state
+             (id, halted, epoch, reason, updated_by, updated_at_unix)
+             VALUES (1, ?1, 0, ?2, 'system:bootstrap', 0)",
+            params![initial_halted, initial_reason],
+        )
+        .map_err(|e| {
+            WardenError::Store(format!("falha ao semear estado singleton do Warden: {e}"))
+        })?;
+
+        if !existed {
+            sync_parent_dir(path).map_err(|e| {
+                WardenError::Store(format!(
+                    "falha ao sincronizar diretório pai {}: {e}",
+                    path.display()
+                ))
+            })?;
+        }
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            conn,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// `W1`: verifica fail-closed se uma concessão está permitida.
+    ///
+    /// Nega permanentemente se `grant_id` constar em `revoked_grants` (mesmo após `W4` `reset`),
+    /// ou se o Warden estiver em estado `halted`.
+    pub fn check_grant(
+        &mut self,
+        request: &CheckGrantRequest,
+    ) -> Result<GrantCheckDecision, WardenError> {
+        request.validate()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| WardenError::Store(format!("falha ao abrir transação W1: {e}")))?;
+
+        let (halted, epoch, halt_reason) = read_halt_row(&tx)?;
+
+        let revoked: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT reason, revoked_at_unix FROM revoked_grants WHERE grant_id = ?1",
+                params![&request.grant_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                WardenError::Store(format!("falha ao consultar revoked_grants em W1: {e}"))
+            })?;
+
+        if let Some((reason, revoked_at_unix)) = revoked {
+            return Ok(GrantCheckDecision::Deny {
+                reason: GrantDenyReason::GrantRevoked,
+                detail: format!(
+                    "concessão '{}' revogada irreversivelmente: {reason}",
+                    request.grant_id
+                ),
+                epoch,
+                revoked_at_unix: Some(revoked_at_unix),
+            });
+        }
+
+        if halted {
+            return Ok(GrantCheckDecision::Deny {
+                reason: GrantDenyReason::WardenHalted,
+                detail: format!("warden em estado halted: {halt_reason}"),
+                epoch,
+                revoked_at_unix: None,
+            });
+        }
+
+        Ok(GrantCheckDecision::Allow {
+            epoch,
+            checked_at_unix: request.now_unix,
+        })
+    }
+
+    /// `W2`: revoga irreversivelmente uma concessão na tabela append-only `revoked_grants`.
+    ///
+    /// Se `grant_id` já tiver sido revogado, retorna o registro imutável existente de forma
+    /// idempotente sem tentar `UPDATE` nem `DELETE`.
+    pub fn revoke_grant(
+        &mut self,
+        grant_id: &str,
+        principal: &str,
+        reason: &str,
+        actor: &str,
+        now_unix: i64,
+    ) -> Result<RevokedGrantRecord, WardenError> {
+        if grant_id.trim().is_empty() {
+            return Err(WardenError::InvalidGrantId);
+        }
+        if principal.trim().is_empty() {
+            return Err(WardenError::EmptyField { field: "principal" });
+        }
+        if actor.trim().is_empty() {
+            return Err(WardenError::EmptyField { field: "actor" });
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| WardenError::Store(format!("falha ao abrir transação W2: {e}")))?;
+
+        let existing: Option<RevokedGrantRecord> = tx
+            .query_row(
+                "SELECT grant_id, principal, reason, revoked_by, revoked_at_unix, epoch
+                 FROM revoked_grants WHERE grant_id = ?1",
+                params![grant_id],
+                |row| {
+                    let epoch_i64: i64 = row.get(5)?;
+                    Ok(RevokedGrantRecord {
+                        grant_id: row.get(0)?,
+                        principal: row.get(1)?,
+                        reason: row.get(2)?,
+                        revoked_by: row.get(3)?,
+                        revoked_at_unix: row.get(4)?,
+                        epoch: u64::try_from(epoch_i64).unwrap_or(0),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| WardenError::Store(format!("falha ao consultar revoked_grants: {e}")))?;
+
+        if let Some(record) = existing {
+            return Ok(record);
+        }
+
+        let (_, current_epoch, _) = read_halt_row(&tx)?;
+        let next_epoch = current_epoch.saturating_add(1);
+        let next_epoch_i64 = i64::try_from(next_epoch)
+            .map_err(|_| WardenError::Store("overflow de época monotônica em W2".into()))?;
+
+        tx.execute(
+            "UPDATE warden_halt_state SET epoch = ?1 WHERE id = 1",
+            params![next_epoch_i64],
+        )
+        .map_err(|e| WardenError::Store(format!("falha ao avançar época em W2: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO revoked_grants
+             (grant_id, principal, reason, revoked_by, revoked_at_unix, epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![grant_id, principal, reason, actor, now_unix, next_epoch_i64],
+        )
+        .map_err(|e| WardenError::Store(format!("falha ao inserir em revoked_grants: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO warden_audit_log (op, epoch, actor, detail, created_at_unix)
+             VALUES ('W2:revoke_grant', ?1, ?2, ?3, ?4)",
+            params![
+                next_epoch_i64,
+                actor,
+                format!("grant_id={grant_id};principal={principal};reason={reason}"),
+                now_unix
+            ],
+        )
+        .map_err(|e| WardenError::Store(format!("falha ao gravar auditoria W2: {e}")))?;
+
+        tx.commit()
+            .map_err(|e| WardenError::Store(format!("falha no commit W2: {e}")))?;
+
+        Ok(RevokedGrantRecord {
+            grant_id: grant_id.to_owned(),
+            principal: principal.to_owned(),
+            reason: reason.to_owned(),
+            revoked_by: actor.to_owned(),
+            revoked_at_unix: now_unix,
+            epoch: next_epoch,
+        })
+    }
+
+    /// `W3`: aciona a parada global (`halted = 1`) incrementando a época monotônica.
+    pub fn engage_halt(
+        &mut self,
+        actor: &str,
+        reason: &str,
+        now_unix: i64,
+    ) -> Result<WardenHaltState, WardenError> {
+        if actor.trim().is_empty() {
+            return Err(WardenError::EmptyField { field: "actor" });
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| WardenError::Store(format!("falha ao abrir transação W3: {e}")))?;
+
+        let (_, current_epoch, _) = read_halt_row(&tx)?;
+        let next_epoch = current_epoch.saturating_add(1);
+        let next_epoch_i64 = i64::try_from(next_epoch)
+            .map_err(|_| WardenError::Store("overflow de época monotônica em W3".into()))?;
+
+        tx.execute(
+            "UPDATE warden_halt_state
+             SET halted = 1, epoch = ?1, reason = ?2, updated_by = ?3, updated_at_unix = ?4
+             WHERE id = 1",
+            params![next_epoch_i64, reason, actor, now_unix],
+        )
+        .map_err(|e| WardenError::Store(format!("falha ao atualizar halt state em W3: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO warden_audit_log (op, epoch, actor, detail, created_at_unix)
+             VALUES ('W3:engage_halt', ?1, ?2, ?3, ?4)",
+            params![next_epoch_i64, actor, reason, now_unix],
+        )
+        .map_err(|e| WardenError::Store(format!("falha ao gravar auditoria W3: {e}")))?;
+
+        let state = read_full_state(&tx)?;
+        tx.commit()
+            .map_err(|e| WardenError::Store(format!("falha no commit W3: {e}")))?;
+        Ok(state)
+    }
+
+    /// `W4`: reset supervisionado do latch de parada global (`halted = 0`).
+    ///
+    /// **Invariante obrigatória**: esta operação NUNCA apaga, limpa ou altera linhas de
+    /// `revoked_grants`. Toda concessão revogada via `W2` permanece revogada após `reset`.
+    pub fn reset(
+        &mut self,
+        operator: &str,
+        reason: &str,
+        now_unix: i64,
+    ) -> Result<WardenHaltState, WardenError> {
+        if operator.trim().is_empty() {
+            return Err(WardenError::EmptyField { field: "operator" });
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| WardenError::Store(format!("falha ao abrir transação W4: {e}")))?;
+
+        let (_, current_epoch, _) = read_halt_row(&tx)?;
+        let next_epoch = current_epoch.saturating_add(1);
+        let next_epoch_i64 = i64::try_from(next_epoch)
+            .map_err(|_| WardenError::Store("overflow de época monotônica em W4".into()))?;
+
+        tx.execute(
+            "UPDATE warden_halt_state
+             SET halted = 0, epoch = ?1, reason = ?2, updated_by = ?3, updated_at_unix = ?4
+             WHERE id = 1",
+            params![next_epoch_i64, reason, operator, now_unix],
+        )
+        .map_err(|e| WardenError::Store(format!("falha ao atualizar halt state em W4: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO warden_audit_log (op, epoch, actor, detail, created_at_unix)
+             VALUES ('W4:reset', ?1, ?2, ?3, ?4)",
+            params![next_epoch_i64, operator, reason, now_unix],
+        )
+        .map_err(|e| WardenError::Store(format!("falha ao gravar auditoria W4: {e}")))?;
+
+        let state = read_full_state(&tx)?;
+        tx.commit()
+            .map_err(|e| WardenError::Store(format!("falha no commit W4: {e}")))?;
+        Ok(state)
+    }
+
+    /// Consulta somente-leitura do estado atual do Warden.
+    pub fn status(&self) -> Result<WardenHaltState, WardenError> {
+        read_full_state(&self.conn)
+    }
+
+    /// Sonda a integridade básica do store SQLite WAL e retorna o estado atual.
+    pub fn probe_health(&self) -> Result<WardenHaltState, WardenError> {
+        let check: String = self
+            .conn
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+            .map_err(|e| WardenError::Store(format!("falha em PRAGMA quick_check: {e}")))?;
+        if !check.eq_ignore_ascii_case("ok") {
+            return Err(WardenError::Store(format!(
+                "PRAGMA quick_check falhou (fail-closed): {check}"
+            )));
+        }
+        read_full_state(&self.conn)
+    }
+
+    /// Verifica diretamente se um `grant_id` consta em `revoked_grants`.
+    pub fn is_grant_revoked(&self, grant_id: &str) -> Result<bool, WardenError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM revoked_grants WHERE grant_id = ?1)",
+                params![grant_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| WardenError::Store(format!("falha ao consultar revoked_grants: {e}")))
+    }
+}
+
+fn read_halt_row(conn: &Connection) -> Result<(bool, u64, String), WardenError> {
+    let row: Option<(i64, i64, String)> = conn
+        .query_row(
+            "SELECT halted, epoch, reason FROM warden_halt_state WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| WardenError::Store(format!("falha ao ler warden_halt_state: {e}")))?;
+
+    let Some((raw_halted, raw_epoch, reason)) = row else {
+        return Err(WardenError::Store(
+            "linha singleton warden_halt_state ausente (fail-closed)".into(),
+        ));
+    };
+    let halted = match raw_halted {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(WardenError::Store(format!(
+                "valor corrompido em warden_halt_state.halted: {other}"
+            )));
+        }
+    };
+    let epoch = u64::try_from(raw_epoch).map_err(|_| {
+        WardenError::Store(format!(
+            "valor negativo corrompido em warden_halt_state.epoch: {raw_epoch}"
+        ))
+    })?;
+    Ok((halted, epoch, reason))
+}
+
+fn read_full_state(conn: &Connection) -> Result<WardenHaltState, WardenError> {
+    let row: Option<(i64, i64, String, String, i64)> = conn
+        .query_row(
+            "SELECT halted, epoch, reason, updated_by, updated_at_unix
+             FROM warden_halt_state WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|e| WardenError::Store(format!("falha ao ler warden_halt_state: {e}")))?;
+
+    let Some((raw_halted, raw_epoch, reason, updated_by, updated_at_unix)) = row else {
+        return Err(WardenError::Store(
+            "linha singleton warden_halt_state ausente (fail-closed)".into(),
+        ));
+    };
+    let halted = match raw_halted {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(WardenError::Store(format!(
+                "valor corrompido em warden_halt_state.halted: {other}"
+            )));
+        }
+    };
+    let epoch = u64::try_from(raw_epoch).map_err(|_| {
+        WardenError::Store(format!(
+            "valor negativo corrompido em warden_halt_state.epoch: {raw_epoch}"
+        ))
+    })?;
+    let revoked_count_i64: i64 = conn
+        .query_row("SELECT COUNT(*) FROM revoked_grants", [], |r| r.get(0))
+        .map_err(|e| WardenError::Store(format!("falha ao contar revoked_grants: {e}")))?;
+    let revoked_grants_count = u64::try_from(revoked_count_i64).unwrap_or(0);
+
+    Ok(WardenHaltState {
+        halted,
+        epoch,
+        reason,
+        updated_by,
+        updated_at_unix,
+        revoked_grants_count,
+    })
+}
