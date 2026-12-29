@@ -37,6 +37,10 @@ pub const BLAKE3_DIGEST_BYTES: usize = 32;
 /// Limite padrão de payload cifrado por operação (16 MiB).
 pub const DEFAULT_MAX_STORAGE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Limite padrão para respostas JSON de controle (Kubo `/api/v0/add`, `/api/v0/pin/add` e
+/// Lotus `Filecoin.StateMarketStorageDeal`) em modo *fail-closed* (1 MiB).
+pub const DEFAULT_MAX_CONTROL_RESPONSE_BYTES: usize = 1024 * 1024;
+
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MERKLE_NODE_DOMAIN: &[u8] = b"arkhe-p4-merkle-node-v1";
@@ -539,6 +543,31 @@ struct KuboAddResponse {
 struct KuboPinAddResponse {
     #[serde(rename = "Pins")]
     pins: Option<Vec<String>>,
+}
+
+#[allow(dead_code)]
+async fn read_bounded_bytes(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, P4StorageError> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(P4StorageError::PayloadTooLarge { max_bytes });
+        }
+    }
+    let mut stream = resp.bytes_stream();
+    let mut collected = Vec::new();
+    while let Some(chunk) = stream
+        .try_next()
+        .await
+        .map_err(|e| P4StorageError::Transport(e.to_string()))?
+    {
+        if chunk.len() > max_bytes.saturating_sub(collected.len()) {
+            return Err(P4StorageError::PayloadTooLarge { max_bytes });
+        }
+        collected.extend_from_slice(&chunk);
+    }
+    Ok(collected)
 }
 
 /// Cliente HTTP real para a API RPC do IPFS Kubo (`/api/v0/add`, `/api/v0/pin/add`, `/api/v0/cat`).
