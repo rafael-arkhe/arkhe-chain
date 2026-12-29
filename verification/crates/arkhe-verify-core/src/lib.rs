@@ -128,3 +128,28 @@ pub mod types;
 pub mod verification;
 #[cfg(feature = "full")]
 pub mod zkagent;
+
+/// Faz parsing estrito de bytes JSON em `serde_json::Value`, rejeitando
+/// qualquer objeto com chaves duplicadas em qualquer profundidade (V-01 / RFC 7515 §4).
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+#[allow(dead_code)]
+pub(crate) fn parse_json_value_no_duplicate_keys(
+    bytes: &[u8],
+) -> Result<serde_json::Value, String> {
+    serde_json::from_slice(bytes).map_err(|e| e.to_string())
+}
+
+/// Wrapper `&str` para [`parse_json_value_no_duplicate_keys`].
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+#[allow(dead_code)]
+pub(crate) fn parse_json_str_no_duplicate_keys(s: &str) -> Result<serde_json::Value, String> {
+    parse_json_value_no_duplicate_keys(s.as_bytes())
+}

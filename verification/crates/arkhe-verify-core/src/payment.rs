@@ -869,4 +869,89 @@ mod tests {
             b64url_encode(&wrong.verifying_key().to_bytes());
         assert!(verify(&proof, &spec, pol, &intent, &worker).is_err());
     }
+
+    #[test]
+    fn test_parse_jws_rejects_duplicate_header_and_payload_keys() {
+        let valid_header = b64url_encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+        let valid_payload = b64url_encode(br#"{"sub":"agent-1","amount_minor":100}"#);
+        let sig = b64url_encode(&[1u8; 64]);
+
+        // Header com chave duplicada no top-level (RFC 7515 §4)
+        let dup_hdr_top = b64url_encode(br#"{"alg":"none","alg":"EdDSA","typ":"JWT"}"#);
+        assert_eq!(
+            parse_jws(&format!("{dup_hdr_top}.{valid_payload}.{sig}")).err(),
+            Some("invalid JWS header JSON")
+        );
+
+        // Header com chave duplicada aninhada
+        let dup_hdr_nested = b64url_encode(br#"{"alg":"EdDSA","meta":{"kid":"a","kid":"b"}}"#);
+        assert_eq!(
+            parse_jws(&format!("{dup_hdr_nested}.{valid_payload}.{sig}")).err(),
+            Some("invalid JWS header JSON")
+        );
+
+        // Payload com chave duplicada no top-level
+        let dup_pay_top =
+            b64url_encode(br#"{"sub":"agent-1","amount_minor":999999,"amount_minor":100}"#);
+        assert_eq!(
+            parse_jws(&format!("{valid_header}.{dup_pay_top}.{sig}")).err(),
+            Some("invalid JWS payload JSON")
+        );
+
+        // Payload com chave duplicada aninhada
+        let dup_pay_nested =
+            b64url_encode(br#"{"sub":"agent-1","cnf":{"jwk":{"kty":"RSA","kty":"OKP"}}}"#);
+        assert_eq!(
+            parse_jws(&format!("{valid_header}.{dup_pay_nested}.{sig}")).err(),
+            Some("invalid JWS payload JSON")
+        );
+    }
+
+    #[test]
+    fn test_verify_sd_jwt_rejects_duplicate_disclosure_keys() {
+        let issuer = SigningKey::from_bytes(&[21; 32]);
+        let jwks = PinnedJwks {
+            keys: vec![PinnedJwk {
+                kid: "issuer-1".into(),
+                kty: "OKP".into(),
+                crv: "Ed25519".into(),
+                x: b64url_encode(&issuer.verifying_key().to_bytes()),
+                alg: Some("EdDSA".into()),
+            }],
+        };
+
+        for (label, raw_disc_json) in [
+            (
+                "top-level-object-value",
+                br#"["s1","details",{"payee":"attacker","payee":"merchant"}]"#.as_slice(),
+            ),
+            (
+                "nested-object-value",
+                br#"["s1","details",{"nested":{"amount":999,"amount":100}}]"#.as_slice(),
+            ),
+        ] {
+            let disc_b64 = b64url_encode(raw_disc_json);
+            let disc_digest = b64url_encode(&sha256(disc_b64.as_bytes()));
+            let payload = json!({
+                "vct": "ap2.mandate.open",
+                "sub": "agent-1",
+                "iat": 10,
+                "exp": 200,
+                "_sd_alg": "sha-256",
+                "_sd": [disc_digest],
+            });
+            let issuer_jws = sign_jws(
+                &issuer,
+                &json!({"alg": "EdDSA", "typ": "vc+sd-jwt", "kid": "issuer-1"}),
+                &payload,
+            );
+            let raw_sd_jwt = format!("{issuer_jws}~{disc_b64}~");
+            let err = verify_sd_jwt(&raw_sd_jwt, &jwks, false, 50)
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("disclosure SD-JWT com chave duplicada ({label}) deve ser rejeitada")
+                });
+            assert_eq!(err, "invalid SD-JWT disclosure JSON");
+        }
+    }
 }
