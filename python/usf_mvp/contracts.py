@@ -723,8 +723,8 @@ def load_usf_schema_registry(schema_dir: Path | None = None) -> dict[str, Any]:
             f"Registro de schemas USF ausente: {registry_path}",
         )
     try:
-        raw = json.loads(registry_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = strict_json_loads(registry_path.read_text(encoding="utf-8"))
+    except (OSError, UsfError) as exc:
         raise UsfError(
             ErrorCode.ARTIFACT_INTEGRITY_FAILURE,
             f"Falha ao ler registro de schemas USF: {exc}",
