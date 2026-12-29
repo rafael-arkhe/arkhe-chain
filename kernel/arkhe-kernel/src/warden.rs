@@ -69,6 +69,11 @@ pub enum WardenError {
     GrantPermanentlyRevoked { grant_id: String },
 
     #[error(
+        "FAIL_CLOSED: status-list de revogação indisponível ou não configurada ({reason}) (R-I35)"
+    )]
+    StatusListUnavailable { reason: String },
+
+    #[error(
         "FAIL_CLOSED: consulta check_address pré-tool obrigatória ausente para '{address}' (R-I26)"
     )]
     MissingCheckAddress { address: String },
