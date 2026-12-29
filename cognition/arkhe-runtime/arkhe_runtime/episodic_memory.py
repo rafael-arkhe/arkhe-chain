@@ -1822,14 +1822,19 @@ def decode_receipt_anchored_log(log: Mapping[str, Any]) -> AnchoredReceipt:
     parent_hash = _normalize_hex32(str(topics[2]))
     model_id = _normalize_hex32(str(topics[3]))
 
-    data_hex = str(log.get("data", ""))
-    if data_hex.startswith("0x"):
-        data_hex = data_hex[2:]
-    if len(data_hex) != 192:
+    raw_data_field = log.get("data", "")
+    if not isinstance(raw_data_field, str) or not is_strict_hex(
+        raw_data_field,
+        expected_len=192,
+        lowercase_only=False,
+        allow_0x_prefix=True,
+    ):
         raise EpisodicMemoryVerificationError(
-            f"campo data inválido em ReceiptAnchored (esperados 96 bytes / 192 hex chars, obtido {len(data_hex)})"
+            "campo data inválido em ReceiptAnchored "
+            "(esperados 96 bytes / 192 hex chars estritos sem whitespace)"
         )
 
+    data_hex = raw_data_field[2:] if raw_data_field.startswith("0x") else raw_data_field
     raw_data = bytes.fromhex(data_hex)
     chat_seed = "0x" + raw_data[0:32].hex()
     sequence = int.from_bytes(raw_data[32:64], "big")
@@ -2762,11 +2767,29 @@ class EpisodicMemoryWormGraphAdapter:
                 ExperimentContractError,
             ) as exc:
                 raise PersistenceContinuityError(f"FAIL_CLOSED:KEY_VAULT_CORRUPTION:{exc}") from exc
+            if not isinstance(raw_keys, dict):
+                raise PersistenceContinuityError("FAIL_CLOSED:KEY_VAULT_CORRUPTION:invalid_schema")
             active = raw_keys.get("active_keys") or {}
             shredded = raw_keys.get("shredded_subjects") or {}
-            self._subject_keys = {
-                str(k): bytearray(bytes.fromhex(str(v))) for k, v in active.items()
-            }
+            if not isinstance(active, dict) or not isinstance(shredded, dict):
+                raise PersistenceContinuityError("FAIL_CLOSED:KEY_VAULT_CORRUPTION:invalid_schema")
+            loaded_subject_keys: dict[str, bytearray] = {}
+            for k, v in active.items():
+                if not isinstance(v, str) or not is_strict_hex(
+                    v,
+                    expected_len=64,
+                    lowercase_only=False,
+                ):
+                    raise PersistenceContinuityError(
+                        f"FAIL_CLOSED:KEY_VAULT_CORRUPTION:invalid_dek_hex:{k}"
+                    )
+                try:
+                    loaded_subject_keys[str(k)] = bytearray(bytes.fromhex(v))
+                except (TypeError, ValueError) as exc:
+                    raise PersistenceContinuityError(
+                        f"FAIL_CLOSED:KEY_VAULT_CORRUPTION:{exc}"
+                    ) from exc
+            self._subject_keys = loaded_subject_keys
             self._shredded_subjects = {str(k): dict(v) for k, v in shredded.items()}
         else:
             self._subject_keys = {}
@@ -3707,9 +3730,28 @@ class EpisodicMemoryWormGraphAdapter:
                 f"FAIL_CLOSED:LGPD_TOMBSTONE_SHREDDED:KEY_DESTROYED:{subject_id_hash}"
             )
 
+        nonce_hex = envelope.get("nonce_hex")
+        if not isinstance(nonce_hex, str) or not is_strict_hex(
+            nonce_hex,
+            expected_len=24,
+            lowercase_only=False,
+        ):
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED:PII_DECRYPT_INTEGRITY_ERROR:invalid_nonce_hex"
+            )
+        ciphertext_hex = envelope.get("ciphertext_hex")
+        if not isinstance(ciphertext_hex, str) or not is_strict_hex(
+            ciphertext_hex,
+            lowercase_only=False,
+            even_length=True,
+        ):
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED:PII_DECRYPT_INTEGRITY_ERROR:invalid_ciphertext_hex"
+            )
+
         aesgcm = self._get_aesgcm_cls()(bytes(dek))
-        nonce = bytes.fromhex(str(envelope["nonce_hex"]))
-        ciphertext = bytes.fromhex(str(envelope["ciphertext_hex"]))
+        nonce = bytes.fromhex(nonce_hex)
+        ciphertext = bytes.fromhex(ciphertext_hex)
         aad = f"{key_hash}|{subject_id_hash}".encode()
         try:
             plaintext = aesgcm.decrypt(nonce, ciphertext, aad)
