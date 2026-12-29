@@ -10,6 +10,9 @@ use crate::quorum::{
 };
 use crate::receipt::EvaluationReceipt;
 use arkhe_ann_spec::RsiEvidenceBundle;
+use arkhe_core::{
+    AddressCheckEvidence, CallToken, JobDescriptor, JobReceipt, JobRecord, StopConfirmation,
+};
 use arkhe_crypto::RsiAdmissionCertificate;
 use arkhe_metacognition::{
     GatePolicy as WeightGatePolicy, GateProposal as WeightGateProposal, WeightPayload,
@@ -145,6 +148,47 @@ pub enum IpcRequest {
         #[serde(default)]
         verify_full: bool,
     },
+    CheckJobAddress {
+        descriptor: JobDescriptor,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    IssueJobCallToken {
+        job_id: String,
+        nonce: String,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    DispatchJob {
+        job_id: String,
+        call_token: CallToken,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    VerifyJobReceipt {
+        job_id: String,
+        receipt: JobReceipt,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    RequestJobHalt {
+        job_id: String,
+        reason: String,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    AckJobHalt {
+        job_id: String,
+        worker_did: String,
+        #[serde(default)]
+        acked_at: Option<u64>,
+    },
+    ConfirmJobStopped {
+        job_id: String,
+        confirmation: StopConfirmation,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -205,6 +249,29 @@ pub enum IpcResponse {
     },
     WeightGateState {
         state: WeightGateStateSnapshot,
+    },
+    JobAddressChecked {
+        evidence: AddressCheckEvidence,
+        record: JobRecord,
+    },
+    JobCallTokenIssued {
+        token: CallToken,
+        record: JobRecord,
+    },
+    JobDispatched {
+        record: JobRecord,
+    },
+    JobReceiptVerified {
+        record: JobRecord,
+    },
+    JobHaltRequested {
+        record: JobRecord,
+    },
+    JobHaltAcked {
+        record: JobRecord,
+    },
+    JobStoppedConfirmed {
+        record: JobRecord,
     },
     Error {
         message: String,
@@ -300,6 +367,13 @@ async fn dispatch_request_with_health(
         IpcRequest::EvaluateWeightProposal { .. } => "evaluate_weight_proposal",
         IpcRequest::GetWeightGateState { .. } => "get_weight_gate_state",
         IpcRequest::GetAuditLedger { .. } => "get_audit_ledger",
+        IpcRequest::CheckJobAddress { .. } => "check_job_address",
+        IpcRequest::IssueJobCallToken { .. } => "issue_job_call_token",
+        IpcRequest::DispatchJob { .. } => "dispatch_job",
+        IpcRequest::VerifyJobReceipt { .. } => "verify_job_receipt",
+        IpcRequest::RequestJobHalt { .. } => "request_job_halt",
+        IpcRequest::AckJobHalt { .. } => "ack_job_halt",
+        IpcRequest::ConfirmJobStopped { .. } => "confirm_job_stopped",
     };
     let response = match request {
         IpcRequest::Health => {
@@ -662,6 +736,16 @@ fn dispatch_mutating_request(guard: &mut GovernanceEngine, request: IpcRequest) 
             Err(err) => IpcResponse::Error {
                 message: err.to_string(),
             },
+        },
+        IpcRequest::CheckJobAddress { .. }
+        | IpcRequest::IssueJobCallToken { .. }
+        | IpcRequest::DispatchJob { .. }
+        | IpcRequest::VerifyJobReceipt { .. }
+        | IpcRequest::RequestJobHalt { .. }
+        | IpcRequest::AckJobHalt { .. }
+        | IpcRequest::ConfirmJobStopped { .. } => IpcResponse::Error {
+            message: "FAIL_CLOSED: motor ARKHE-JOB-PROTOCOL-v0.1 não configurado no SidecarServer"
+                .to_string(),
         },
         IpcRequest::Health
         | IpcRequest::GetPolicyManifest
@@ -1096,6 +1180,23 @@ mod tests {
             serde_json::from_str::<IpcResponse>(resp_unknown).is_err(),
             "IpcResponse deve rejeitar campos desconhecidos"
         );
+
+        // 2b. Rejeita campos desconhecidos nas variantes do protocolo de jobs (ARKHE-JOB-PROTOCOL-v0.1).
+        for unknown_job_req in [
+            r#"{"type":"check_job_address","descriptor":{"job_id":"j1","requester_did":"did:a","provider_did":"did:b","provider_address":"/ip4/10.0.0.1/tcp/4001","scope_digest":"0000000000000000000000000000000000000000000000000000000000000000","lease_ttl_secs":60},"extra":true}"#,
+            r#"{"type":"issue_job_call_token","job_id":"j1","nonce":"n1","extra":1}"#,
+            r#"{"type":"dispatch_job","job_id":"j1","call_token":{"token_id":"t1","job_id":"j1","provider_did":"did:b","scope_digest":"0000000000000000000000000000000000000000000000000000000000000000","nonce":"n1","issued_at":1,"expires_at":2,"issuer_id":"s","issuer_signature_hex":""},"extra":1}"#,
+            r#"{"type":"verify_job_receipt","job_id":"j1","receipt":{"receipt_id":"r1","job_id":"j1","token_id":"t1","provider_did":"did:b","scope_digest":"0000000000000000000000000000000000000000000000000000000000000000","result_digest":"0000000000000000000000000000000000000000000000000000000000000000","issued_at":1,"provider_signature_hex":""},"extra":1}"#,
+            r#"{"type":"request_job_halt","job_id":"j1","reason":"halt","extra":1}"#,
+            r#"{"type":"ack_job_halt","job_id":"j1","worker_did":"did:b","extra":1}"#,
+            r#"{"type":"confirm_job_stopped","job_id":"j1","confirmation":{"kind":"signed_worker_termination","job_id":"j1","token_id":"t1","worker_did":"did:b","terminated_at":2,"signature_hex":""},"extra":1}"#,
+        ] {
+            assert!(
+                arkhe_core::from_strict_json_slice::<IpcRequest>(unknown_job_req.as_bytes())
+                    .is_err(),
+                "IpcRequest de job protocol deve rejeitar campo desconhecido: {unknown_job_req}"
+            );
+        }
 
         // 3. Cliente limita leitura da resposta a MAX_IPC_FRAME_BYTES e falha fechado com InvalidData.
         let socket_path = unique_test_socket_path("oversized");
