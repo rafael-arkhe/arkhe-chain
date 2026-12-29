@@ -1780,6 +1780,98 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             self.assertIn("[dev-dependencies]", diag_lines[0])
             self.assertIn("fail-closed", diag_lines[0])
 
+    def test_python_sdk_drift_check_paths_fails_closed(self) -> None:
+        """Falha se alterações em `packaging/core/sdk/arkhe_sdk.py` sem ressincronização passarem por `--check-paths`."""
+        target_rel = "packaging/core/sdk/arkhe_sdk.py"
+
+        # 1. Cobertura explícita no filtro `files:` do hook `unified-release-manifest-check`.
+        hook_fields = _load_precommit_hook_fields(PRECOMMIT_HOOK_ID)
+        self.assertIsNotNone(hook_fields)
+        if hook_fields is None:
+            self.fail(f"Hook `{PRECOMMIT_HOOK_ID}` ausente em `.pre-commit-config.yaml`.")
+        files_regex = hook_fields.get("files", "")
+        self.assertIsNotNone(
+            re.compile(files_regex).search(target_rel),
+            msg=(
+                f"O filtro `files:` do hook `{PRECOMMIT_HOOK_ID}` em `.pre-commit-config.yaml` "
+                f"deve cobrir `{target_rel}`."
+            ),
+        )
+
+        # 2. O manifesto canônico do repositório deve estar sincronizado com `packaging/core/sdk/arkhe_sdk.py`.
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+        sync_stderr = io.StringIO()
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(sync_stderr),
+        ):
+            rc_sync = unified.main(["--check-paths", target_rel])
+        self.assertEqual(
+            rc_sync,
+            0,
+            msg=(
+                f"`unified_release_packaging.py --check-paths {target_rel}` falhou "
+                f"(exit={rc_sync}); ressincronize `config/release-manifest.json`:\n"
+                f"{sync_stderr.getvalue()}"
+            ),
+        )
+
+        # 3. Mutação de SHA-256 em `packaging/core/sdk/arkhe_sdk.py` sem ressincronização deve
+        # ser rejeitada fail-closed por `check_manifest_paths` e pela CLI `--check-paths`
+        # com `[RELEASE_MANIFEST_SHA256_MISMATCH]` e família `sdks`.
+        manifest = _load_manifest()
+        drifted = copy.deepcopy(manifest)
+        mutated_families: list[str] = []
+        for iface in drifted["interfaces"]:
+            for art in iface.get("artifacts", []):
+                if art.get("path") == target_rel:
+                    orig = art["sha256"]
+                    art["sha256"] = ("f" if orig[0] != "f" else "e") + orig[1:]
+                    mutated_families.append(iface["family"])
+        self.assertEqual(
+            mutated_families,
+            ["sdks"],
+            msg=f"`{target_rel}` deve estar rastreado na família `sdks`.",
+        )
+
+        path_check = unified.check_manifest_paths([target_rel], drifted, root=ROOT)
+        self.assertFalse(path_check.ok)
+        self.assertIn(ERR_RELEASE_MANIFEST_SHA256_MISMATCH, path_check.error_codes)
+        path_mismatches = [
+            err for err in path_check.errors if f"[{ERR_RELEASE_MANIFEST_SHA256_MISMATCH}]" in err
+        ]
+        self.assertEqual(len(path_mismatches), 1, msg="\n".join(path_mismatches))
+        self.assertIn(target_rel, path_mismatches[0])
+        self.assertIn("família=sdks", path_mismatches[0])
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            drifted_manifest_path = Path(tmp_dir) / "drifted-sdk-manifest.json"
+            drifted_manifest_path.write_text(
+                json.dumps(drifted, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            paths_stderr = io.StringIO()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(paths_stderr),
+            ):
+                rc_paths = unified.main(
+                    [
+                        "--manifest",
+                        str(drifted_manifest_path),
+                        "--check-paths",
+                        target_rel,
+                    ]
+                )
+            self.assertEqual(rc_paths, 1)
+            paths_err_text = paths_stderr.getvalue()
+            self.assertIn(f"[{ERR_RELEASE_MANIFEST_SHA256_MISMATCH}]", paths_err_text)
+            self.assertIn(target_rel, paths_err_text)
+            self.assertIn("família=sdks", paths_err_text)
+            self.assertIn("Diagnóstico de drift", paths_err_text)
+            self.assertIn("fail-closed", paths_err_text)
+            self.assertIn("unified_release_packaging.py --generate --check", paths_err_text)
+
 
 if __name__ == "__main__":
     unittest.main()
