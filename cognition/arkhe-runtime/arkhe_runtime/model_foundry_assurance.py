@@ -275,7 +275,12 @@ class ModelPassportValidationError(ModelArtifactManifestError):
         reasons: tuple[str, ...] | None = None,
         invariant: str | None = MODEL_ARTIFACT_INVARIANT,
     ) -> None:
-        super().__init__(message, reason=reason, invariant=invariant)
+        resolved_invariant = (
+            invariant.strip()
+            if isinstance(invariant, str) and invariant.strip()
+            else MODEL_ARTIFACT_INVARIANT
+        )
+        super().__init__(message, reason=reason, invariant=resolved_invariant)
         self.reasons = reasons if reasons is not None else (reason,)
 
 
@@ -1183,7 +1188,7 @@ def validate_model_passport(
         raise ModelPassportValidationError(
             str(exc),
             reason=exc.reason,
-            invariant=exc.invariant,
+            invariant=exc.invariant or "ARCH-G1",
         ) from exc
     if parsed_expressivity is ExpressivityClass.OUT_OF_CLASS:
         raise ModelPassportValidationError(
