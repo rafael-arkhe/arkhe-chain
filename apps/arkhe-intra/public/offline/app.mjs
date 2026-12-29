@@ -6,6 +6,7 @@ import {
   parseOfflineJsonFile,
   verifyBundle,
 } from './verify.mjs';
+import { triggerBlobDownload } from './blob-download.mjs';
 
 const status = document.querySelector('#status');
 const evidenceInput = document.querySelector('#evidence');
@@ -94,12 +95,15 @@ form.addEventListener('submit', async event => {
 
 document.querySelector('#download').onclick = () => {
   if (!result) return;
-  const url = URL.createObjectURL(new Blob([JSON.stringify(result, null, 2)], { type: 'application/json' }));
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'arkhe-laudo-offline.json';
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const ok = triggerBlobDownload(
+    JSON.stringify(result, null, 2),
+    'application/json',
+    'arkhe-laudo-offline.json',
+  );
+  if (!ok && status) {
+    status.dataset.state = 'error';
+    status.textContent = 'Não foi possível iniciar o download do laudo JSON neste navegador.';
+  }
 };
 document.querySelector('#print').onclick = () => window.print();
 

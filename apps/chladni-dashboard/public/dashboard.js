@@ -14,6 +14,7 @@ import {
   DEFAULT_MAX_METRIC_DIVERGENCE,
 } from './protocol.js';
 import {filterLiveEvents,LiveStreamBuffer} from './event-filter.mjs';
+import {triggerBlobDownload} from './blob-download.mjs';
 import {
   SHORTCUTS_STORAGE_KEY,
   SUBSTRATES,
@@ -2467,7 +2468,7 @@ if (hasDom) {
 // ═══════════════════════════════════════════════════════════════
 // UTILITIES: export, copy, theme
 // ═══════════════════════════════════════════════════════════════
-function exportState() {
+export function exportState() {
   const snapshot = {
     schema: 'arkhe-dashboard-observation-v27',
     authority: 'none',
@@ -2487,14 +2488,17 @@ function exportState() {
       goalShifts: state.goalShiftMarkers,
     },
   };
-  const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `arkhe-dashboard-state-${Date.now()}.json`;
-  document.body.appendChild(a);a.click();a.remove();
-  setTimeout(()=>URL.revokeObjectURL(url),1000);
+  const downloaded = triggerBlobDownload(
+    JSON.stringify(snapshot, null, 2),
+    'application/json',
+    `arkhe-dashboard-state-${Date.now()}.json`,
+  );
+  if (!downloaded) {
+    toast(t('chladni.runtime.export_failed'), 'error', 2000);
+    return false;
+  }
   toast(t('chladni.runtime.export_success'), 'success', 2000);
+  return true;
 }
 
 /**
