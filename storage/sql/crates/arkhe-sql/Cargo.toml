@@ -26,3 +26,7 @@ postgres-integration = []
 [[test]]
 name = "rls_isolation"
 required-features = ["postgres-integration"]
+
+[[test]]
+name = "uuidv7_idempotency"
+required-features = ["postgres-integration"]

@@ -1,5 +1,5 @@
-import { parseStrictJsonF01 } from "../utils/strict-json";
 import { loadWasmVerifier, WasmMobileVerifier } from "../utils/wasm";
+import { parseStrictJsonF01 } from "../utils/strict-json";
 
 export interface VerifyAfirResult {
   valid: boolean;
@@ -22,7 +22,7 @@ function resolveTrustedKeysJson(options?: VerifyAfirOptions): string | null {
     if (!Array.isArray(parsed) || parsed.length === 0) {
       return null;
     }
-    return options.trustedKeysJson;
+    return JSON.stringify(parsed);
   }
   if (Array.isArray(options.trustedKeys) && options.trustedKeys.length > 0) {
     return JSON.stringify(options.trustedKeys);
@@ -73,7 +73,11 @@ export async function verifyAfirTool(
       };
     }
 
-    const rawVerdict = verifier.verify_afir_receipt_json(receiptJson, trustedKeysJson);
+    const canonicalReceiptJson = JSON.stringify(parsed);
+    const rawVerdict = verifier.verify_afir_receipt_json(
+      canonicalReceiptJson,
+      trustedKeysJson
+    );
     const verdict: unknown = parseStrictJsonF01(rawVerdict);
     if (
       typeof verdict !== "object" ||

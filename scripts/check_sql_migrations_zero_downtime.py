@@ -18,7 +18,8 @@ Bloqueia novas migrações em ``apps/arkhe-ask/migrations/``,
 9. ``UNPAGINATED_UPDATE``: ``UPDATE``/``DELETE`` de nível superior sem paginação (``LIMIT``/lote por ``ctid``);
 10. ``DUPLICATE_INDEX_DEFINITION``: ``CREATE [UNIQUE] INDEX`` redeclarando nome de índice já ativo na mesma migração ou em migração anterior sem ``DROP INDEX`` intermediário;
 11. ``UNKNOWN_ALLOW_PRAGMA``: diretiva ``-- zero-downtime-allow: <TOKEN>`` fora do enum fechado ``KNOWN_RULES`` / ``LEGACY_RULE_ALIASES``;
-12. ``MISSING_MIGRATIONS_DIR``: diretório configurado em ``--migrations-dir`` ausente ou inacessível.
+12. ``MISSING_MIGRATIONS_DIR``: diretório configurado em ``--migrations-dir`` ausente ou inacessível;
+13. ``UUID_V4_DEFAULT``: ``DEFAULT gen_random_uuid()`` ou ``DEFAULT uuid_generate_v4()`` em novas migrações (use ``arkhe_uuidv7()`` para evitar fragmentação B-Tree).
 
 Migrações históricas imutáveis já seladas antes da introdução deste gate são
 isoladas na allowlist congelada (``HISTORICAL_MIGRATIONS_ALLOWLIST`` /
@@ -183,6 +184,7 @@ RULE_UNKNOWN_ALLOW_PRAGMA = "UNKNOWN_ALLOW_PRAGMA"
 RULE_MISSING_MIGRATIONS_DIR = "MISSING_MIGRATIONS_DIR"
 RULE_FINANCIAL_FLOAT_TYPE = "FINANCIAL_FLOAT_TYPE"
 RULE_MV_MISSING_UNIQUE_INDEX = "MV_MISSING_UNIQUE_INDEX"
+RULE_UUID_V4_DEFAULT = "UUID_V4_DEFAULT"
 
 KNOWN_RULES: frozenset[str] = frozenset(
     {
@@ -200,6 +202,7 @@ KNOWN_RULES: frozenset[str] = frozenset(
         RULE_MISSING_MIGRATIONS_DIR,
         RULE_FINANCIAL_FLOAT_TYPE,
         RULE_MV_MISSING_UNIQUE_INDEX,
+        RULE_UUID_V4_DEFAULT,
     }
 )
 RULE_ENUM: frozenset[str] = KNOWN_RULES
@@ -350,6 +353,10 @@ FINANCIAL_TABLE_NAME_RE = re.compile(
 )
 FINANCIAL_FLOAT_TYPE_RE = re.compile(
     r"\b(?:DOUBLE\s+PRECISION|FLOAT8|FLOAT4|FLOAT|DOUBLE|REAL)\b",
+    re.IGNORECASE,
+)
+UUID_V4_DEFAULT_RE = re.compile(
+    r"\bDEFAULT\s+(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\.\s*)?(?:gen_random_uuid|uuid_generate_v4)\s*\(\s*\)",
     re.IGNORECASE,
 )
 DOLLAR_TAG_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
@@ -835,6 +842,24 @@ def lint_migration_text(
                                 ),
                             )
                         )
+
+        if RULE_UUID_V4_DEFAULT not in allowed and (
+            CREATE_TABLE_NAME_RE.search(text) or ALTER_TABLE_RE.search(text)
+        ):
+            masked_stmt = _mask_string_literals(text)
+            uuid_v4_match = UUID_V4_DEFAULT_RE.search(masked_stmt)
+            if uuid_v4_match:
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=stmt.start_line,
+                        rule=RULE_UUID_V4_DEFAULT,
+                        message=(
+                            f"Coluna declara `{uuid_v4_match.group(0)}` (UUIDv4 aleatório), "
+                            "que fragmenta índices B-Tree; utilize `DEFAULT arkhe_uuidv7()`."
+                        ),
+                    )
+                )
 
         if (
             RULE_NON_CONCURRENT_INDEX not in allowed

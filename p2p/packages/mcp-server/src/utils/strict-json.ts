@@ -16,13 +16,32 @@ const MAX_ARRAY_ELEMENTS = 4_096;
 const MAX_STRING_BYTES = 65_536;
 const MAX_TOTAL_NODES = 16_384;
 
-export class StrictJsonF01Error extends Error {
+export class StrictJsonF01Error extends SyntaxError {
   public readonly code: string;
 
   constructor(code: string, message: string) {
     super(`F0.1 (${code}): ${message}`);
     this.name = "StrictJsonF01Error";
     this.code = code;
+  }
+}
+
+/**
+ * Erro lançado pelo parser estrito F0.1 ao detectar chave JSON duplicada
+ * ou colisão Unicode NFC em qualquer profundidade do documento.
+ */
+export class DuplicateJsonKeyError extends StrictJsonF01Error {
+  public readonly key: string;
+  public readonly path: string;
+
+  constructor(key: string, path: string) {
+    super(
+      "ERR_B22_P03_DUPLICATE_KEY",
+      `Chave JSON duplicada ou colisão NFC rejeitada: ${JSON.stringify(key)} em ${path}`
+    );
+    this.name = "DuplicateJsonKeyError";
+    this.key = key;
+    this.path = path;
   }
 }
 
@@ -42,7 +61,7 @@ class StrictJsonParser {
     if (this.pos >= this.len) {
       throw new StrictJsonF01Error("ERR_B22_P04_INVALID_JSON", "Payload JSON vazio");
     }
-    const value = this.parseValue(1);
+    const value = this.parseValue("$", 1);
     this.skipWhitespace();
     if (this.pos !== this.len) {
       throw new StrictJsonF01Error(
@@ -74,11 +93,11 @@ class StrictJsonParser {
     }
   }
 
-  private parseValue(depth: number): unknown {
+  private parseValue(path: string, depth: number): unknown {
     if (depth > MAX_JSON_DEPTH) {
       throw new StrictJsonF01Error(
         "ERR_B22_P09_MAX_DEPTH",
-        `Profundidade de aninhamento JSON excede o limite (${MAX_JSON_DEPTH})`
+        `Profundidade de aninhamento JSON excede o limite (${MAX_JSON_DEPTH}) em ${path}`
       );
     }
     this.bumpNodeCount();
@@ -86,16 +105,16 @@ class StrictJsonParser {
     if (this.pos >= this.len) {
       throw new StrictJsonF01Error(
         "ERR_B22_P04_INVALID_JSON",
-        "Fim inesperado da entrada ao esperar valor JSON"
+        `Fim inesperado da entrada ao esperar valor JSON em ${path}`
       );
     }
 
     const ch = this.input.charCodeAt(this.pos);
     switch (ch) {
       case 0x7b: // '{'
-        return this.parseObject(depth);
+        return this.parseObject(path, depth);
       case 0x5b: // '['
-        return this.parseArray(depth);
+        return this.parseArray(path, depth);
       case 0x22: // '"'
         return this.parseString();
       case 0x74: // 't'
@@ -110,7 +129,7 @@ class StrictJsonParser {
         }
         throw new StrictJsonF01Error(
           "ERR_B22_P04_INVALID_JSON",
-          `Caractere inesperado '${this.input[this.pos]}' na posição ${this.pos}`
+          `Caractere inesperado '${this.input[this.pos]}' na posição ${this.pos} em ${path}`
         );
     }
   }
@@ -126,7 +145,7 @@ class StrictJsonParser {
     );
   }
 
-  private parseObject(depth: number): Record<string, unknown> {
+  private parseObject(path: string, depth: number): Record<string, unknown> {
     this.pos += 1; // '{'
     this.skipWhitespace();
 
@@ -144,18 +163,16 @@ class StrictJsonParser {
       if (this.pos >= this.len || this.input.charCodeAt(this.pos) !== 0x22) {
         throw new StrictJsonF01Error(
           "ERR_B22_P04_INVALID_JSON",
-          `Esperada chave string em objeto JSON na posição ${this.pos}`
+          `Esperada chave string em objeto JSON na posição ${this.pos} em ${path}`
         );
       }
 
       const rawKey = this.parseString();
       const normKey = rawKey.normalize("NFC");
+      const keyPath = `${path}.${normKey}`;
 
       if (seenNfcKeys.has(normKey)) {
-        throw new StrictJsonF01Error(
-          "ERR_B22_P03_DUPLICATE_KEY",
-          `Chave JSON duplicada ou colisão NFC rejeitada: ${JSON.stringify(normKey)}`
-        );
+        throw new DuplicateJsonKeyError(normKey, keyPath);
       }
       seenNfcKeys.add(normKey);
 
@@ -171,13 +188,13 @@ class StrictJsonParser {
       if (this.pos >= this.len || this.input.charCodeAt(this.pos) !== 0x3a) {
         throw new StrictJsonF01Error(
           "ERR_B22_P04_INVALID_JSON",
-          `Esperado ':' após chave na posição ${this.pos}`
+          `Esperado ':' após chave na posição ${this.pos} em ${path}`
         );
       }
       this.pos += 1; // ':'
 
       this.skipWhitespace();
-      const value = this.parseValue(depth + 1);
+      const value = this.parseValue(keyPath, depth + 1);
       Object.defineProperty(obj, rawKey, {
         value,
         writable: true,
@@ -189,7 +206,7 @@ class StrictJsonParser {
       if (this.pos >= this.len) {
         throw new StrictJsonF01Error(
           "ERR_B22_P04_INVALID_JSON",
-          "Objeto JSON não fechado"
+          `Objeto JSON não fechado em ${path}`
         );
       }
 
@@ -201,14 +218,14 @@ class StrictJsonParser {
       if (sep !== 0x2c) {
         throw new StrictJsonF01Error(
           "ERR_B22_P04_INVALID_JSON",
-          `Esperado ',' ou '}' em objeto JSON na posição ${this.pos}`
+          `Esperado ',' ou '}' em objeto JSON na posição ${this.pos} em ${path}`
         );
       }
       this.pos += 1; // ','
     }
   }
 
-  private parseArray(depth: number): unknown[] {
+  private parseArray(path: string, depth: number): unknown[] {
     this.pos += 1; // '['
     this.skipWhitespace();
 
@@ -218,9 +235,11 @@ class StrictJsonParser {
       return arr;
     }
 
+    let index = 0;
     while (true) {
       this.skipWhitespace();
-      const item = this.parseValue(depth + 1);
+      const item = this.parseValue(`${path}[${index}]`, depth + 1);
+      index += 1;
       arr.push(item);
       if (arr.length > MAX_ARRAY_ELEMENTS) {
         throw new StrictJsonF01Error(
@@ -233,7 +252,7 @@ class StrictJsonParser {
       if (this.pos >= this.len) {
         throw new StrictJsonF01Error(
           "ERR_B22_P04_INVALID_JSON",
-          "Array JSON não fechado"
+          `Array JSON não fechado em ${path}`
         );
       }
 
@@ -245,7 +264,7 @@ class StrictJsonParser {
       if (sep !== 0x2c) {
         throw new StrictJsonF01Error(
           "ERR_B22_P04_INVALID_JSON",
-          `Esperado ',' ou ']' em array JSON na posição ${this.pos}`
+          `Esperado ',' ou ']' em array JSON na posição ${this.pos} em ${path}`
         );
       }
       this.pos += 1; // ','
@@ -540,7 +559,8 @@ class StrictJsonParser {
 }
 
 /**
- * Decodifica uma string JSON em modo estrito AACA-F0.1 (fail-closed).
+ * Decodifica uma string JSON em modo estrito AACA-F0.1 (fail-closed, sem dependências externas).
+ * Rejeita qualquer objeto JSON com chaves duplicadas ou colisões Unicode NFC em qualquer profundidade.
  */
 export function parseStrictJsonF01<T = unknown>(raw: string): T {
   if (typeof raw !== "string") {

@@ -1146,16 +1146,15 @@ def _validate_serious_incident_notification(
         )
 
 
+_STRICT_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+
+
 def _is_non_zero_sha256_hex(value: Any) -> bool:
-    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+    if not isinstance(value, str) or len(value) != 64:
         return False
     if value == "0" * 64:
         return False
-    try:
-        raw = bytes.fromhex(value)
-    except ValueError:
-        return False
-    return len(raw) == 32
+    return all(ch in _STRICT_HEX_LOWER_CHARS for ch in value)
 
 
 def _validate_training_data_provenance_and_datacard(

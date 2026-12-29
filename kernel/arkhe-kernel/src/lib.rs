@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 pub mod attestation;
+pub mod behavioral_containment;
 pub mod constitutional;
 pub mod domain_evidence;
 pub mod mcu_bridge;
@@ -48,6 +49,16 @@ pub use attestation::{
     SignedConstitutionalAttestation, CONSTITUTIONAL_ATTESTATION_DOMAIN,
     DEFAULT_ATTESTATION_WINDOW_SECS,
 };
+pub use behavioral_containment::{
+    compose_max_levels, detect_verbalized_caution, evaluate_ari, evaluate_prds, evaluate_tmd,
+    max_containment_level, ActionRateAnomalySample, ActionSeverityClass, AriPolicy,
+    BehavioralContainmentMachine, BehavioralContainmentPolicy, BehavioralTelemetrySnapshot,
+    CautionEvent, CautionVerdict, CautionWithoutStopInput, ContainmentAuditRecord,
+    ContainmentDecision, ContainmentError, ContainmentLevel, OperationalPosture, PolicyScopeSample,
+    PrdsPolicy, ReconciliationProof, TelemetryIntegritySample, TmdPolicy, TripwireEvaluation,
+    TripwireKind, TripwireSeverity, AUDIT_TARGET_V1, DEFAULT_CAUTION_READONLY_BUDGET,
+    GOV2_MANDATE_ISSUER, MAX_AUDIT_LOG_ENTRIES,
+};
 pub use constitutional::{
     attach_constitutional_signals, constitution_effect_signal_entry, constitutional_signal_entries,
     default_constitutional_enforcer, evaluate_phi_c_boundary, phi_c_signal_entry,
@@ -89,6 +100,12 @@ pub use safety_lease::{
     SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS,
     DEFAULT_SAFETY_LEASE_BUS_PATH, EVM_HEARTBEAT_PROOF_DOMAIN, GOLDEN_VECTORS_V2_JSON,
     SAFETY_EPOCH_LEASE_DOMAIN, SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
+};
+pub use scope_enforcement::{
+    DecisionProvenance, DeterministicScopeEnforcer, InverseActionSpec, ScopeDecisionKind,
+    ScopeDenyReason, ScopeDispatchContext, ScopeEnforcer, ScopeEvaluationOutcome,
+    ScopeEvaluationRequest, ScopePolicy, ScopeTier, SptTxnPayload, SptTxnReceipt,
+    SPT_TXN_SCHEMA_VERSION,
 };
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::{
@@ -695,6 +712,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     consumed_photonic_nonces: Arc<Mutex<BoundedReplaySet>>,
     ring6_photonic_escalations: Arc<Mutex<BoundedSlotPool<PhotonicRing6Escalation>>>,
     photonic_capacity_limits: PhotonicCapacityLimits,
+    behavioral_containment: behavioral_containment::BehavioralContainmentMachine,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -770,7 +788,44 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             ))),
             ring6_photonic_escalations: Arc::new(Mutex::new(BoundedSlotPool::new())),
             photonic_capacity_limits: PhotonicCapacityLimits::default(),
+            behavioral_containment: behavioral_containment::BehavioralContainmentMachine::default(),
         }
+    }
+
+    /// Configura explicitamente a máquina de contenção comportamental (`L0–L5`, `CAUTION` e tripwires `TMD/PRDS/ARI`).
+    pub fn with_behavioral_containment(
+        mut self,
+        machine: behavioral_containment::BehavioralContainmentMachine,
+    ) -> Self {
+        self.behavioral_containment = machine;
+        self
+    }
+
+    /// Retorna referência imutável à máquina de contenção comportamental vinculada ao portão.
+    pub fn behavioral_containment(&self) -> &behavioral_containment::BehavioralContainmentMachine {
+        &self.behavioral_containment
+    }
+
+    /// Retorna referência mutável à máquina de contenção comportamental vinculada ao portão.
+    pub fn behavioral_containment_mut(
+        &mut self,
+    ) -> &mut behavioral_containment::BehavioralContainmentMachine {
+        &mut self.behavioral_containment
+    }
+
+    /// Avalia telemetria comportamental (`TMD`, `PRDS`, `ARI`, `CAUTION`) aplicando composição `max(levels)`.
+    pub fn evaluate_behavioral_telemetry(
+        &mut self,
+        snapshot: &behavioral_containment::BehavioralTelemetrySnapshot,
+    ) -> behavioral_containment::ContainmentDecision {
+        self.behavioral_containment.evaluate_telemetry(snapshot)
+    }
+
+    /// Verifica em modo fail-closed se a contenção comportamental permite execução autônoma (`L0–L3`).
+    pub fn ensure_behavioral_containment_allowed(
+        &self,
+    ) -> Result<(), behavioral_containment::ContainmentError> {
+        self.behavioral_containment.ensure_execution_allowed()
     }
 
     /// Configura a capacidade máxima explícita do cache anti-replay fotônico (`handle_id` e `nonce`)
@@ -1999,6 +2054,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             ))),
             ring6_photonic_escalations: Arc::new(Mutex::new(BoundedSlotPool::new())),
             photonic_capacity_limits: PhotonicCapacityLimits::default(),
+            behavioral_containment: behavioral_containment::BehavioralContainmentMachine::default(),
         }
     }
 
@@ -2046,6 +2102,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             ))),
             ring6_photonic_escalations: Arc::new(Mutex::new(BoundedSlotPool::new())),
             photonic_capacity_limits: PhotonicCapacityLimits::default(),
+            behavioral_containment: behavioral_containment::BehavioralContainmentMachine::default(),
         }
     }
 
@@ -2172,7 +2229,11 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             Resolution::Unavailable { .. } => None,
         };
         let (reason, rule_id) = match resolution {
-            _ if self.emergency_stop => (DecisionReason::EmergencyStop, None),
+            _ if self.emergency_stop
+                || !self.behavioral_containment.allows_autonomous_execution() =>
+            {
+                (DecisionReason::EmergencyStop, None)
+            }
             Resolution::Rule {
                 rule_id, action, ..
             } => (
@@ -4251,7 +4312,9 @@ pub mod photonic_policy;
 #[cfg(feature = "sqlite-broker")]
 pub mod rt_frame_shm;
 pub mod safety_client;
+pub mod p9_policy_wasm;
 pub mod safety_lease;
+pub mod scope_enforcement;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
 pub mod wasm_verifier;

@@ -54,6 +54,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     sha256_jcs_canonical,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_sha256_hex
 from arkhe_runtime.model_artifact_manifest import (
     FORBIDDEN_PLACEHOLDER_TOKENS,
     REASON_FORBIDDEN_PLACEHOLDER_VALUE,
@@ -347,14 +348,7 @@ def _require_hex64(value: Any, field_name: str) -> str:
             f"Campo '{field_name}' deve ser SHA-256 hexadecimal minúsculo de 64 caracteres.",
             reason=f"invalid_{field_name}",
         )
-    try:
-        raw = bytes.fromhex(value)
-    except ValueError as exc:
-        raise PretrainingArchContractError(
-            f"Campo '{field_name}' contém hexadecimal inválido.",
-            reason=f"invalid_{field_name}",
-        ) from exc
-    if len(raw) != 32:
+    if not is_strict_sha256_hex(value, allow_zero=True, lowercase_only=True):
         raise PretrainingArchContractError(
             f"Campo '{field_name}' contém hexadecimal inválido.",
             reason=f"invalid_{field_name}",
