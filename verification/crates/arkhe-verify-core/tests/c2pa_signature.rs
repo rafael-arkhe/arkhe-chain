@@ -657,3 +657,159 @@ fn in_process_c2pa_asset_binding_enforces_claim_digest_and_tamper_resistance() {
     assert_eq!(tampered_res.c2pa_standard_validation, "INVALID");
     assert!(!tampered_res.authority);
 }
+
+#[test]
+fn test_c2pa_envelope_rejects_duplicate_json_keys() {
+    use arkhe_verify_core::c2pa::signature::STANDARD_PROFILE;
+    use arkhe_verify_core::error::VerifyError;
+
+    // Caso 1: chave `profile` duplicada no top-level do envelope (despacho de perfil)
+    let dup_profile_envelope = format!(
+        r#"{{"schema":1,"profile":"other-profile","profile":"{STANDARD_PROFILE}","claim":{{}},"cose_sign1_hex":"00"}}"#
+    );
+    let err_profile = verify(&dup_profile_envelope, "{}")
+        .expect_err("envelope C2PA com chave profile duplicada deve falhar fechado");
+    assert!(
+        matches!(err_profile, VerifyError::InvalidInput(_)),
+        "esperado InvalidInput para chave profile duplicada, obtido: {err_profile:?}"
+    );
+
+    // Caso 2: chave duplicada aninhada em `claim` (mesmo com assinatura válida para o valor last-key-wins)
+    let valid_claim = claim();
+    let signature = signed(&valid_claim, "signer-1", "arkhe.test", "Ed25519");
+    let dup_claim_envelope = format!(
+        r#"{{"schema":1,"profile":"{PROFILE}","claim":{{"instanceID":"urn:arkhe:shadow","instanceID":"urn:arkhe:test","claim_generator_info":[],"signature":"sha256","created_assertions":[]}},"signer":{{"kid":"signer-1","issuer":"arkhe.test","alg":"Ed25519"}},"signature_hex":"{signature}"}}"#
+    );
+    let err_claim = verify(&dup_claim_envelope, &roots(active_root()))
+        .expect_err("envelope C2PA com chave duplicada em claim deve falhar fechado");
+    assert!(
+        matches!(err_claim, VerifyError::InvalidInput(_)),
+        "esperado InvalidInput para chave duplicada em claim, obtido: {err_claim:?}"
+    );
+}
+
+#[test]
+fn test_dsse_statement_rejects_duplicate_json_keys() {
+    use arkhe_verify_core::c2pa::claim::canonicalize_claim_v2;
+    use arkhe_verify_core::c2pa::signature::{verify_with_sidecar_verdict, SIDECAR_PROFILE};
+    use arkhe_verify_core::error::VerifyError;
+    use sha2::{Digest, Sha256};
+
+    const IN_TOTO_DSSE_PAYLOAD_TYPE: &str = "application/vnd.in-toto+json";
+    const IN_TOTO_STATEMENT_TYPE: &str = "https://in-toto.io/Statement/v1";
+    const SIDECAR_PREDICATE_TYPE: &str = "https://arkhe.dev/attestations/c2pa-sidecar-verdict/v1";
+
+    fn b64_std(data: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn dsse_pae(payload_type: &str, payload: &[u8]) -> Vec<u8> {
+        let header = format!(
+            "DSSEv1 {} {} {} ",
+            payload_type.len(),
+            payload_type,
+            payload.len()
+        );
+        let mut out = Vec::with_capacity(header.len() + payload.len());
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    let claim_val = claim();
+    let sig = signed(&claim_val, "signer-1", "arkhe.test", "Ed25519");
+    let env_json = envelope(&claim_val, "signer-1", "arkhe.test", "Ed25519", &sig);
+    let env_roots = roots(active_root());
+    let canonical = canonicalize_claim_v2(&claim_val).unwrap();
+    let claim_sha = hex::encode(Sha256::digest(&canonical));
+
+    let sidecar_key = SigningKey::from_bytes(&[0x44u8; 32]);
+    let sidecar_roots = serde_json::to_string(&TrustRoots {
+        schema: 1,
+        profile: SIDECAR_PROFILE.into(),
+        roots: vec![TrustRoot {
+            kid: "sidecar-1".into(),
+            issuer: "arkhe.sidecar".into(),
+            public_key_hex: hex::encode(sidecar_key.verifying_key().to_bytes()),
+            status: "active".into(),
+        }],
+    })
+    .unwrap();
+
+    let asset_sha = "ab".repeat(32);
+    let anchors_sha = "cd".repeat(32);
+
+    // Caso 1: chave duplicada no top-level do statement DSSE (`predicateType`)
+    let dup_top_stmt = format!(
+        r#"{{"_type":"{IN_TOTO_STATEMENT_TYPE}","subject":[{{"name":"asset","digest":{{"sha256":"{asset_sha}"}}}}],"predicateType":"https://evil.example/v1","predicateType":"{SIDECAR_PREDICATE_TYPE}","predicate":{{"profile":"{SIDECAR_PROFILE}","c2pa_standard_validation":"VALID","provenance_verification":"VERIFIED","claim_canonical_sha256":"{claim_sha}","manifest_label":"urn:c2pa:test","trust_anchors_sha256":"{anchors_sha}","ocsp_network_disabled":true,"authority":false}}}}"#
+    );
+    // Caso 2: chave duplicada aninhada em `predicate` (`authority`: true seguido de false)
+    let dup_nested_stmt = format!(
+        r#"{{"_type":"{IN_TOTO_STATEMENT_TYPE}","subject":[{{"name":"asset","digest":{{"sha256":"{asset_sha}"}}}}],"predicateType":"{SIDECAR_PREDICATE_TYPE}","predicate":{{"profile":"{SIDECAR_PROFILE}","c2pa_standard_validation":"VALID","provenance_verification":"VERIFIED","claim_canonical_sha256":"{claim_sha}","manifest_label":"urn:c2pa:test","trust_anchors_sha256":"{anchors_sha}","ocsp_network_disabled":true,"authority":true,"authority":false}}}}"#
+    );
+
+    for (label, stmt_raw) in [
+        ("top-level", dup_top_stmt),
+        ("nested-predicate", dup_nested_stmt),
+    ] {
+        let stmt_bytes = stmt_raw.as_bytes();
+        let pae = dsse_pae(IN_TOTO_DSSE_PAYLOAD_TYPE, stmt_bytes);
+        let dsse_sig = sidecar_key.sign(&pae);
+        let verdict = json!({
+            "schema": 1,
+            "profile": SIDECAR_PROFILE,
+            "status": "C2PA_STANDARD_VALID",
+            "c2pa_standard_validation": "VALID",
+            "provenance_verification": "VERIFIED",
+            "asset_sha256": asset_sha,
+            "trust_anchors_sha256": anchors_sha,
+            "claim_canonical_sha256": claim_sha,
+            "manifest_label": "urn:c2pa:test",
+            "trust_chain_valid": true,
+            "ocsp_network_disabled": true,
+            "dsse_receipt": {
+                "payloadType": IN_TOTO_DSSE_PAYLOAD_TYPE,
+                "payload": b64_std(stmt_bytes),
+                "signatures": [{"keyid": "sidecar-1", "sig": b64_std(&dsse_sig.to_bytes())}]
+            },
+            "authority": false,
+            "findings": []
+        })
+        .to_string();
+
+        let err = verify_with_sidecar_verdict(
+            &env_json,
+            &env_roots,
+            Some(&verdict),
+            Some(&sidecar_roots),
+        )
+        .expect_err(&format!(
+            "statement DSSE com chave duplicada ({label}) deve falhar fechado"
+        ));
+        assert!(
+            matches!(err, VerifyError::InvalidInput(_)),
+            "esperado InvalidInput para DSSE ({label}), obtido: {err:?}"
+        );
+    }
+}
