@@ -742,7 +742,7 @@ impl CustodyService {
 
         let bundle = MultiRailCustodyBundle {
             version: 1,
-            receipt_id: uuid::Uuid::new_v4().to_string(),
+            receipt_id: uuid::Uuid::now_v7().to_string(),
             created_at_unix: chrono::Utc::now().timestamp(),
             commitment_digest_hex,
             query_digest_hex: req.query_digest_hex,

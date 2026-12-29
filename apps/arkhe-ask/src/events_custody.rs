@@ -31,7 +31,7 @@ impl VerifiedEvent {
     pub fn new(proof: CitationProof) -> Self {
         Self {
             version: 1,
-            event_id: uuid::Uuid::new_v4().to_string(),
+            event_id: uuid::Uuid::now_v7().to_string(),
             proof,
         }
     }
@@ -639,7 +639,7 @@ impl AskCustodyConfig {
                 )
             })?;
 
-        let batch_checkpoint_id = uuid::Uuid::new_v4().to_string();
+        let batch_checkpoint_id = uuid::Uuid::now_v7().to_string();
         let policy_digest_hex = self.policy_digest.to_hex();
         let mut results = Vec::with_capacity(envelopes.len());
         for (envelope, mmr_inclusion_proof) in envelopes.into_iter().zip(inclusion_proofs) {
