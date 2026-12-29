@@ -25,6 +25,7 @@ from arkhe_rf.elt_contract import (
     TabularFeatureSpec,
     canonical_jcs_bytes,
     compute_file_sha256,
+    split_train_test_indices,
 )
 from arkhe_rf.elt_duckdb import DuckDBTabularFeatureExtractor
 from arkhe_rf.etl_pipeline import FeatureValidationStage, build_default_rf_etl_pipeline
@@ -761,30 +762,10 @@ def test_elt_duckdb_rejects_group_and_temporal_leakage_and_fits_stats_on_train_o
         )
 
 
-def test_quantum_pipeline_respects_group_and_temporal_split(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Valida split por grupo, corte temporal determinístico e rejeição de vazamento no comparador."""
-    captured: list[dict[str, np.ndarray]] = []
-
-    class _SpyQuantumSVM:
-        def __init__(self, n_qubits: int = 6, reps: int = 2, seed: int = 0, svc_c: float = 1.0) -> None:
-            self.n_qubits = n_qubits
-            self.seed = seed
-            self._majority = 0
-
-        def fit(self, X_tr: np.ndarray, y_tr: np.ndarray) -> _SpyQuantumSVM:
-            captured.append({"X_tr": X_tr.copy(), "y_tr": y_tr.copy()})
-            self._majority = int(np.mean(y_tr) >= 0.5)
-            return self
-
-        def score(self, X_te: np.ndarray, y_te: np.ndarray) -> float:
-            captured[-1]["X_te"] = X_te.copy()
-            captured[-1]["y_te"] = y_te.copy()
-            preds = np.full(len(y_te), self._majority, dtype=int)
-            return float(np.mean(preds == y_te))
-
-    monkeypatch.setattr(quantum_pipeline, "QuantumSVMPipeline", _SpyQuantumSVM)
+def test_quantum_pipeline_respects_group_and_temporal_split() -> None:
+    """Valida split por grupo, corte temporal determinístico e rejeição de vazamento sem sklearn/qiskit."""
+    # `quantum_pipeline` deve importar sem sklearn/qiskit e delegar ao contrato único em `elt_contract`.
+    assert quantum_pipeline.split_train_test_indices is split_train_test_indices
 
     rng = np.random.default_rng(123)
     n_samples = 40
@@ -795,14 +776,22 @@ def test_quantum_pipeline_respects_group_and_temporal_split(
     groups = np.array([f"sessao_{i // 10}" for i in range(n_samples)])
     timestamps = np.arange(1000, 1000 + n_samples, dtype=int)
 
+    # 0) Split estratificado padrão (NumPy puro, determinístico, sem grupos/timestamps).
+    tr_strat, te_strat, strat_name = split_train_test_indices(X, y, test_size=0.25, seed=7)
+    assert strat_name == "stratified_random"
+    assert len(tr_strat) == 30
+    assert len(te_strat) == 10
+    assert set(tr_strat.tolist()).isdisjoint(set(te_strat.tolist()))
+    assert set(tr_strat.tolist()) | set(te_strat.tolist()) == set(range(n_samples))
+    assert set(y[tr_strat].tolist()) == {0, 1}
+    assert set(y[te_strat].tolist()) == {0, 1}
+
     # 1) Split exclusivamente por grupo: nenhuma sessão pode aparecer em treino e teste.
-    rep_group = quantum_pipeline.compare_quantum_classical(
-        X, y, n_qubits=2, test_size=0.25, seed=7, groups=groups
-    )
-    assert rep_group["split_strategy"] == "group"
-    assert rep_group["n_train"] + rep_group["n_test"] == n_samples
-    tr_idx = captured[-1]["X_tr"][:, 0].astype(int)
-    te_idx = captured[-1]["X_te"][:, 0].astype(int)
+    tr_grp, te_grp, grp_strategy = split_train_test_indices(X, y, test_size=0.25, seed=7, groups=groups)
+    assert grp_strategy == "group"
+    assert len(tr_grp) + len(te_grp) == n_samples
+    tr_idx = X[tr_grp, 0].astype(int)
+    te_idx = X[te_grp, 0].astype(int)
     assert set(groups[tr_idx].tolist()).isdisjoint(set(groups[te_idx].tolist()))
 
     # 2) Split temporal determinístico mesmo com linhas embaralhadas na entrada.
@@ -812,23 +801,23 @@ def test_quantum_pipeline_respects_group_and_temporal_split(
     groups_shuf = groups[perm]
     ts_shuf = timestamps[perm]
 
-    rep_temporal = quantum_pipeline.compare_quantum_classical(
-        X_shuf, y_shuf, n_qubits=2, test_size=0.25, seed=7, timestamps=ts_shuf
+    tr_tmp, te_tmp, tmp_strategy = split_train_test_indices(
+        X_shuf, y_shuf, test_size=0.25, seed=7, timestamps=ts_shuf
     )
-    assert rep_temporal["split_strategy"] == "temporal"
-    assert rep_temporal["n_train"] == 30
-    assert rep_temporal["n_test"] == 10
-    tr_idx = captured[-1]["X_tr"][:, 0].astype(int)
-    te_idx = captured[-1]["X_te"][:, 0].astype(int)
+    assert tmp_strategy == "temporal"
+    assert len(tr_tmp) == 30
+    assert len(te_tmp) == 10
+    tr_idx = X_shuf[tr_tmp, 0].astype(int)
+    te_idx = X_shuf[te_tmp, 0].astype(int)
     assert int(timestamps[tr_idx].max()) <= int(timestamps[te_idx].min())
 
     # 3) Split combinado temporal + grupo válido (grupos disjuntos no tempo).
-    rep_both = quantum_pipeline.compare_quantum_classical(
-        X_shuf, y_shuf, n_qubits=2, test_size=0.25, seed=7, groups=groups_shuf, timestamps=ts_shuf
+    tr_both, te_both, both_strategy = split_train_test_indices(
+        X_shuf, y_shuf, test_size=0.25, seed=7, groups=groups_shuf, timestamps=ts_shuf
     )
-    assert rep_both["split_strategy"] == "temporal_group"
-    tr_idx = captured[-1]["X_tr"][:, 0].astype(int)
-    te_idx = captured[-1]["X_te"][:, 0].astype(int)
+    assert both_strategy == "temporal_group"
+    tr_idx = X_shuf[tr_both, 0].astype(int)
+    te_idx = X_shuf[te_both, 0].astype(int)
     assert int(timestamps[tr_idx].max()) <= int(timestamps[te_idx].min())
     assert set(groups[tr_idx].tolist()).isdisjoint(set(groups[te_idx].tolist()))
 
@@ -836,15 +825,23 @@ def test_quantum_pipeline_respects_group_and_temporal_split(
     leaky_groups = groups.copy()
     leaky_groups[5] = "sessao_3"  # mistura grupo do bloco final (teste) no início do treino
     with pytest.raises(ELTContractError, match=REASON_REJECTED_LEAKAGE):
-        quantum_pipeline.compare_quantum_classical(
+        split_train_test_indices(
             X_shuf,
             y_shuf,
-            n_qubits=2,
             test_size=0.25,
             seed=7,
             groups=leaky_groups[perm],
             timestamps=ts_shuf,
         )
+
+    # 5) Vetor auxiliar degenerado (grupo único ou NaN em timestamps) falha fechado.
+    with pytest.raises(ELTContractError, match=REASON_REJECTED_LEAKAGE):
+        split_train_test_indices(X, y, test_size=0.25, seed=7, groups=["unico"] * n_samples)
+
+    bad_ts = timestamps.astype(float)
+    bad_ts[0] = float("nan")
+    with pytest.raises(ELTContractError, match=REASON_REJECTED_LEAKAGE):
+        split_train_test_indices(X, y, test_size=0.25, seed=7, timestamps=bad_ts)
 
 
 def test_parquet_manifest_rejects_nan_and_normalizes_nfc_jcs() -> None:
