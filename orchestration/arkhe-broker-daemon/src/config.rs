@@ -120,6 +120,13 @@ pub struct BrokerDaemonConfig {
     /// Host kernel isolation policy (Linux Landlock LSM or Firecracker microVM).
     #[serde(default)]
     pub host_isolation: Option<HostIsolationPolicy>,
+    /// Optional Unix domain socket path for the isolated `arkhe-warden` daemon (`W1–W4`).
+    /// When configured, every broker dispatch checks `W1` (`check_grant`) fail-closed over IPC.
+    #[serde(default)]
+    pub warden_socket: Option<PathBuf>,
+    /// IPC timeout in milliseconds for `arkhe-warden` calls (defaults to 1000ms).
+    #[serde(default = "default_warden_timeout_ms")]
+    pub warden_timeout_ms: u64,
 }
 
 fn default_true() -> bool {
@@ -146,12 +153,32 @@ fn default_reconcile_batch_limit() -> usize {
     crate::reconciler::DEFAULT_RECONCILE_BATCH_LIMIT
 }
 
+fn default_warden_timeout_ms() -> u64 {
+    1_000
+}
+
 impl BrokerDaemonConfig {
     /// Construct the fail-closed [`arkhe_gate::Gate`] from configured capabilities.
     pub fn build_gate(&self) -> Gate {
         Gate {
             capabilities: self.capabilities.iter().map(Capability::from).collect(),
         }
+    }
+
+    /// Construct the fail-closed [`arkhe_warden::UnixSocketWardenClient`] when `warden_socket` is configured.
+    pub fn build_warden_client(&self) -> Option<std::sync::Arc<dyn arkhe_warden::WardenClient>> {
+        let path = self.warden_socket.clone()?;
+        let timeout_ms = if self.warden_timeout_ms == 0 {
+            default_warden_timeout_ms()
+        } else {
+            self.warden_timeout_ms
+        };
+        Some(std::sync::Arc::new(
+            arkhe_warden::UnixSocketWardenClient::new(
+                path,
+                std::time::Duration::from_millis(timeout_ms),
+            ),
+        ))
     }
 
     /// Verify the operator-pinned sealed [`BarrierQualification`] digest when configured.

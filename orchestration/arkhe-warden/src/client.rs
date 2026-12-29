@@ -1,0 +1,198 @@
+//! Cliente IPC Unix fail-closed para o daemon `arkhe-warden`.
+
+use crate::protocol::{
+    decode_warden_line, encode_warden_line, CheckGrantRequest, GrantCheckDecision,
+    RevokedGrantRecord, WardenClient, WardenCommand, WardenError, WardenHaltState, WardenResponse,
+    CODE_OPERATOR_REQUIRED, CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID,
+    DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
+};
+use async_trait::async_trait;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+/// Cliente IPC sobre Unix domain socket (`SO_PEERCRED`) para o `arkhe-warden`.
+#[derive(Debug, Clone)]
+pub struct UnixSocketWardenClient {
+    socket_path: PathBuf,
+    timeout: Duration,
+}
+
+impl UnixSocketWardenClient {
+    /// Cria um cliente apontando para `socket_path` com timeout explícito (fail-closed se `timeout == 0`).
+    pub fn new(socket_path: PathBuf, timeout: Duration) -> Self {
+        let effective_timeout = if timeout.is_zero() {
+            DEFAULT_WARDEN_IPC_TIMEOUT
+        } else {
+            timeout
+        };
+        Self {
+            socket_path,
+            timeout: effective_timeout,
+        }
+    }
+
+    pub fn with_default_timeout(socket_path: PathBuf) -> Self {
+        Self::new(socket_path, DEFAULT_WARDEN_IPC_TIMEOUT)
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Envia um comando [`WardenCommand`] e retorna a [`WardenResponse`] bruta validada.
+    pub async fn send_command(&self, cmd: &WardenCommand) -> Result<WardenResponse, WardenError> {
+        let encoded = encode_warden_line(cmd)?;
+        let timeout = self.timeout;
+        let path = self.socket_path.clone();
+
+        tokio::time::timeout(timeout, async move {
+            let mut stream = UnixStream::connect(&path).await.map_err(|e| {
+                WardenError::Transport(format!(
+                    "falha ao conectar ao socket do Warden {}: {e}",
+                    path.display()
+                ))
+            })?;
+
+            stream.write_all(&encoded).await.map_err(|e| {
+                WardenError::Transport(format!("falha ao enviar comando ao Warden: {e}"))
+            })?;
+            stream.flush().await.map_err(|e| {
+                WardenError::Transport(format!("falha ao descarregar escrita IPC do Warden: {e}"))
+            })?;
+
+            let mut limited =
+                BufReader::new(stream.take((MAX_WARDEN_IPC_LINE_BYTES + 1) as u64));
+            let mut buf = Vec::new();
+            let n = limited.read_until(b'\n', &mut buf).await.map_err(|e| {
+                WardenError::Transport(format!("falha ao ler resposta IPC do Warden: {e}"))
+            })?;
+            if n == 0 {
+                return Err(WardenError::Protocol(
+                    "socket do Warden fechou conexão sem responder (fail-closed)".into(),
+                ));
+            }
+            if n > MAX_WARDEN_IPC_LINE_BYTES || !buf.ends_with(b"\n") {
+                return Err(WardenError::Protocol(format!(
+                    "resposta IPC do Warden excedeu {MAX_WARDEN_IPC_LINE_BYTES} bytes ou sem delimitador '\\n'"
+                )));
+            }
+            let line = String::from_utf8(buf).map_err(|e| {
+                WardenError::Protocol(format!("UTF-8 inválido na resposta do Warden: {e}"))
+            })?;
+            decode_warden_line::<WardenResponse>(&line)
+        })
+        .await
+        .map_err(|_| WardenError::Timeout)?
+    }
+
+    fn map_response_error(resp: &WardenResponse) -> WardenError {
+        let msg = resp
+            .error
+            .clone()
+            .unwrap_or_else(|| format!("erro fail-closed do Warden: {}", resp.code));
+        match resp.code.as_str() {
+            CODE_UNAUTHORIZED_PEER_UID => WardenError::UnauthorizedPeerUid {
+                uid: resp.peer_uid.unwrap_or(u32::MAX),
+            },
+            CODE_UNAUTHORIZED_PEER_PID => WardenError::UnauthorizedPeerPid { pid: resp.peer_pid },
+            CODE_OPERATOR_REQUIRED => WardenError::OperatorRoleRequired {
+                uid: resp.peer_uid.unwrap_or(u32::MAX),
+            },
+            _ => WardenError::Protocol(msg),
+        }
+    }
+}
+
+#[async_trait]
+impl WardenClient for UnixSocketWardenClient {
+    async fn check_grant(
+        &self,
+        request: &CheckGrantRequest,
+    ) -> Result<GrantCheckDecision, WardenError> {
+        request.validate()?;
+        let resp = self
+            .send_command(&WardenCommand::CheckGrant(request.clone()))
+            .await?;
+        if !resp.ok {
+            return Err(Self::map_response_error(&resp));
+        }
+        resp.decision.ok_or_else(|| {
+            WardenError::Protocol("resposta W1 sem campo decision (fail-closed)".into())
+        })
+    }
+
+    async fn revoke_grant(
+        &self,
+        grant_id: &str,
+        principal: &str,
+        reason: &str,
+    ) -> Result<RevokedGrantRecord, WardenError> {
+        let resp = self
+            .send_command(&WardenCommand::RevokeGrant {
+                grant_id: grant_id.to_owned(),
+                principal: principal.to_owned(),
+                reason: reason.to_owned(),
+            })
+            .await?;
+        if !resp.ok {
+            return Err(Self::map_response_error(&resp));
+        }
+        resp.revocation.ok_or_else(|| {
+            WardenError::Protocol("resposta W2 sem campo revocation (fail-closed)".into())
+        })
+    }
+
+    async fn engage_halt(&self, reason: &str) -> Result<WardenHaltState, WardenError> {
+        let resp = self
+            .send_command(&WardenCommand::EngageHalt {
+                reason: reason.to_owned(),
+            })
+            .await?;
+        if !resp.ok {
+            return Err(Self::map_response_error(&resp));
+        }
+        resp.state.ok_or_else(|| {
+            WardenError::Protocol("resposta W3 sem campo state (fail-closed)".into())
+        })
+    }
+
+    async fn reset(&self, reason: &str) -> Result<WardenHaltState, WardenError> {
+        let resp = self
+            .send_command(&WardenCommand::Reset {
+                reason: reason.to_owned(),
+            })
+            .await?;
+        if !resp.ok {
+            return Err(Self::map_response_error(&resp));
+        }
+        resp.state.ok_or_else(|| {
+            WardenError::Protocol("resposta W4 sem campo state (fail-closed)".into())
+        })
+    }
+
+    async fn status(&self) -> Result<WardenHaltState, WardenError> {
+        let resp = self.send_command(&WardenCommand::Status {}).await?;
+        if !resp.ok {
+            return Err(Self::map_response_error(&resp));
+        }
+        resp.state.ok_or_else(|| {
+            WardenError::Protocol("resposta Status sem campo state (fail-closed)".into())
+        })
+    }
+
+    async fn health(&self) -> Result<WardenHaltState, WardenError> {
+        let resp = self.send_command(&WardenCommand::Health {}).await?;
+        if !resp.ok {
+            return Err(Self::map_response_error(&resp));
+        }
+        resp.state.ok_or_else(|| {
+            WardenError::Protocol("resposta Health sem campo state (fail-closed)".into())
+        })
+    }
+}

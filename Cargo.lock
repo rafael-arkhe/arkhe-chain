@@ -655,6 +655,7 @@ dependencies = [
  "arkhe-state",
  "arkhe-supervisor",
  "arkhe-telemetry",
+ "arkhe-warden",
  "async-trait",
  "blake3",
  "clap",
@@ -1237,6 +1238,7 @@ dependencies = [
  "arkhe-safety-protocol",
  "arkhe-safety-transport",
  "arkhe-verify-core",
+ "arkhe-warden",
  "async-trait",
  "base64 0.22.1",
  "blake3",
@@ -2652,6 +2654,24 @@ dependencies = [
  "hex",
  "serde_json",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "arkhe-warden"
+version = "0.1.0"
+dependencies = [
+ "arkhe-safety-protocol",
+ "arkhe-safety-transport",
+ "arkhe-telemetry",
+ "async-trait",
+ "clap",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

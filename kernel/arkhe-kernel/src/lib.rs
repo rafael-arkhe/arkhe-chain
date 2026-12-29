@@ -8,6 +8,7 @@ pub mod mcu_bridge;
 pub mod motion_control;
 pub mod photonic_telemetry_collector;
 pub mod semantic_evidence;
+pub mod warden_client;
 use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
@@ -94,6 +95,10 @@ pub use safety_client::{
     from_protocol_estop_state, to_protocol_estop_state, PreDispatchActuatorCommand,
     PreDispatchClampResult, SafetyClientError, SafetyPlaneClient, SafetyPlaneStatus,
     SignedSafetyReceipt, UnixSocketSafetyPlaneClient, MAX_SAFETY_IPC_RESPONSE_BYTES,
+};
+pub use warden_client::{
+    UnixSocketWardenClient, WardenCapabilityChecker, WardenClient, DEFAULT_WARDEN_IPC_TIMEOUT_MS,
+    WARDEN_SOCKET_ENV, WARDEN_TIMEOUT_MS_ENV,
 };
 pub use safety_lease::{
     derive_evm_proof_hash, encode_canonical_signing_bytes_v2, LeaseSignature, SafetyEpochLease,

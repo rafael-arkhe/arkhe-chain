@@ -68,6 +68,7 @@ members = [
   "orchestration/arkhe-heartbeat-bridge",
   "orchestration/arkhe-health-agent",
   "orchestration/arkhe-host-dispatch",
+  "orchestration/arkhe-warden",
 
   # Storage (SQL)
   "storage/sql/crates/arkhe-sql",
@@ -186,6 +187,7 @@ arkhe-supervisor = { path = "orchestration/arkhe-supervisor" }
 arkhe-runtime-client = { path = "orchestration/arkhe-runtime-client" }
 arkhe-observability = { path = "probes/arkhe-observability" }
 arkhe-telemetry = { path = "orchestration/arkhe-telemetry" }
+arkhe-warden = { path = "orchestration/arkhe-warden" }
 arkhe-p2p-guard = { path = "kernel/arkhe-p2p-guard" }
 arkhe-safety-protocol = { path = "kernel/arkhe-safety-protocol" }
 arkhe-pix-receipt = { path = "integration/arkhe-pix/crates/arkhe-pix-receipt" }

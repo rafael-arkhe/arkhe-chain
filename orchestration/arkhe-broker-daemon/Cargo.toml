@@ -20,6 +20,7 @@ arkhe-observability = { path = "../../probes/arkhe-observability", default-featu
 arkhe-runtime = { path = "../arkhe-runtime", default-features = false }
 arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
 arkhe-telemetry.workspace = true
+arkhe-warden.workspace = true
 arkhe-supervisor = { path = "../arkhe-supervisor" }
 async-trait.workspace = true
 blake3.workspace = true
