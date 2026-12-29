@@ -1952,3 +1952,28 @@ def test_pretraining_mup_runner_emits_verified_coordinate_check_for_pipeline() -
             current_manifest=tampered_manifest,
         )
     assert exc_tampered.value.reason == "invalid_evidence_digest"
+
+
+@pytest.mark.parametrize(
+    "bad_hex",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "0xaa" + (" " * 60) + "bb",
+        "A" * 64,
+    ],
+)
+def test_cognitive_candidate_pipeline_hex_validators_reject_whitespace_and_uppercase(
+    bad_hex: str,
+) -> None:
+    """Validadores hex de cognitive_candidate_pipeline devem rejeitar whitespace e hex maiúsculo."""
+    from arkhe_runtime.cognitive_candidate_pipeline import (
+        CognitivePipelineError,
+        _is_non_zero_hex64,
+        _require_hex64,
+    )
+
+    assert _is_non_zero_hex64(bad_hex) is False
+    with pytest.raises(CognitivePipelineError):
+        _require_hex64(bad_hex, "digest")

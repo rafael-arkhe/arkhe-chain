@@ -25,6 +25,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from arkhe_runtime.f01_jcs_core import (
     F01JcsCanonicalizationError,
+    is_strict_sha256_hex,
     jcs_canonical_bytes,
     normalize_utf8_nfc,
     sha256_jcs_canonical,
@@ -376,15 +377,7 @@ def _parse_enum(enum_cls: type[Enum], value: Any, *, field_name: str) -> Any:
 
 
 def _is_valid_sha256_hex(value: Any) -> bool:
-    if not isinstance(value, str) or len(value) != 64:
-        return False
-    if value != value.lower():
-        return False
-    try:
-        bytes.fromhex(value)
-    except ValueError:
-        return False
-    return True
+    return is_strict_sha256_hex(value)
 
 
 @dataclass(frozen=True)

@@ -23,6 +23,7 @@ from collections.abc import Mapping
 from typing import Any
 
 JCS_MAX_SAFE_INT = 9_007_199_254_740_991
+_LOWER_HEX_DIGITS = frozenset("0123456789abcdef")
 
 
 class F01JcsCanonicalizationError(ValueError):
@@ -249,9 +250,51 @@ def sha256_jcs_canonical(payload: Any) -> str:
     return hashlib.sha256(jcs_canonical_bytes(payload)).hexdigest()
 
 
+def is_strict_hex(
+    value: Any,
+    expected_len: int | None = None,
+    *,
+    allow_0x_prefix: bool = False,
+    allow_sha256_prefix: bool = False,
+) -> bool:
+    """Valida string hexadecimal ASCII minúscula estrita por comprimento (sem whitespace)."""
+    if not isinstance(value, str):
+        return False
+    body = value
+    if allow_sha256_prefix and body.startswith("sha256:"):
+        body = body[7:]
+    elif allow_0x_prefix and body.startswith("0x"):
+        body = body[2:]
+    if expected_len is not None:
+        if isinstance(expected_len, bool) or not isinstance(expected_len, int) or expected_len <= 0:
+            return False
+        if len(body) != expected_len:
+            return False
+    elif not body or (len(body) % 2) != 0:
+        return False
+    return all(ch in _LOWER_HEX_DIGITS for ch in body)
+
+
+def is_strict_sha256_hex(
+    value: Any,
+    *,
+    allow_0x_prefix: bool = False,
+    allow_sha256_prefix: bool = False,
+) -> bool:
+    """Valida digest SHA-256 estrito (64 dígitos hexadecimais ASCII minúsculos, sem whitespace)."""
+    return is_strict_hex(
+        value,
+        expected_len=64,
+        allow_0x_prefix=allow_0x_prefix,
+        allow_sha256_prefix=allow_sha256_prefix,
+    )
+
+
 __all__ = [
     "JCS_MAX_SAFE_INT",
     "F01JcsCanonicalizationError",
+    "is_strict_hex",
+    "is_strict_sha256_hex",
     "jcs_canonical_bytes",
     "normalize_utf8_nfc",
     "sha256_jcs_canonical",
