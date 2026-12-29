@@ -403,22 +403,43 @@ mod js_bindings {
         hex::encode(arkhe_verify_core::hash::blake3_256(input))
     }
 
+    pub(super) fn canonicalize_gguf_json_inner(json: &str) -> Result<String, String> {
+        let v =
+            arkhe_verify_core::parse_json_str_no_duplicate_keys(json).map_err(|e| e.to_string())?;
+        let bytes = arkhe_verify_core::gguf::canonical::canonicalize_metadata(&v)
+            .map_err(|e| e.to_string())?;
+        Ok(hex::encode(bytes))
+    }
+
     #[wasm_bindgen]
     pub fn canonicalize_gguf_json(json: &str) -> Result<String, JsValue> {
-        let v: serde_json::Value =
-            serde_json::from_str(json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let bytes = arkhe_verify_core::gguf::canonical::canonicalize_metadata(&v)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        canonicalize_gguf_json_inner(json).map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub(super) fn canonicalize_c2pa_json_inner(json: &str) -> Result<String, String> {
+        let v =
+            arkhe_verify_core::parse_json_str_no_duplicate_keys(json).map_err(|e| e.to_string())?;
+        let bytes =
+            arkhe_verify_core::c2pa::claim::canonicalize_claim_v2(&v).map_err(|e| e.to_string())?;
         Ok(hex::encode(bytes))
     }
 
     #[wasm_bindgen]
     pub fn canonicalize_c2pa_json(json: &str) -> Result<String, JsValue> {
-        let v: serde_json::Value =
-            serde_json::from_str(json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let bytes = arkhe_verify_core::c2pa::claim::canonicalize_claim_v2(&v)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        Ok(hex::encode(bytes))
+        canonicalize_c2pa_json_inner(json).map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub(super) fn c2pa_claim_signing_payload_inner(
+        claim_json: &str,
+        kid: &str,
+        issuer: &str,
+        alg: &str,
+    ) -> Result<String, String> {
+        let claim = arkhe_verify_core::parse_json_str_no_duplicate_keys(claim_json)
+            .map_err(|e| e.to_string())?;
+        let payload = arkhe_verify_core::c2pa::signature::signing_payload(&claim, kid, issuer, alg)
+            .map_err(|e| e.to_string())?;
+        Ok(hex::encode(payload))
     }
 
     /// Build the exact hex payload an Arkhe C2PA claim signer must sign. This only
@@ -430,11 +451,8 @@ mod js_bindings {
         issuer: &str,
         alg: &str,
     ) -> Result<String, JsValue> {
-        let claim: serde_json::Value =
-            serde_json::from_str(claim_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let payload = arkhe_verify_core::c2pa::signature::signing_payload(&claim, kid, issuer, alg)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        Ok(hex::encode(payload))
+        c2pa_claim_signing_payload_inner(claim_json, kid, issuer, alg)
+            .map_err(|e| JsValue::from_str(&e))
     }
 
     /// Verify an Arkhe C2PA claim signature (either the legacy `arkhe-c2pa-claim-signature-v1`
@@ -828,7 +846,7 @@ mod js_bindings {
         if request_json.len() > 262_144 {
             return Err("solana swap compile input too large".to_string());
         }
-        let val: serde_json::Value = serde_json::from_str(request_json)
+        let val = arkhe_verify_core::parse_json_str_no_duplicate_keys(request_json)
             .map_err(|e| format!("invalid compile request JSON: {e}"))?;
         let payer = val
             .get("payer")
@@ -868,7 +886,7 @@ mod js_bindings {
         if request_json.len() > 262_144 {
             return Err("solana swap reconcile input too large".to_string());
         }
-        let val: serde_json::Value = serde_json::from_str(request_json)
+        let val = arkhe_verify_core::parse_json_str_no_duplicate_keys(request_json)
             .map_err(|e| format!("invalid reconcile request JSON: {e}"))?;
         let policy_val = val
             .get("policy")
@@ -1324,5 +1342,85 @@ mod absence_tests {
         bad_profile.profile = "arkhe-mmr@1".to_string();
         let bad_profile_json = serde_json::to_string(&bad_profile).expect("serialize");
         assert!(verify_mmr_inner(&leaves[2], &bad_profile_json, &root).is_err());
+    }
+
+    #[test]
+    fn wasm_json_boundaries_reject_duplicate_keys_fail_closed() {
+        use super::js_bindings::{
+            c2pa_claim_signing_payload_inner, canonicalize_c2pa_json_inner,
+            canonicalize_gguf_json_inner, compile_solana_swap_inner, reconcile_solana_swap_inner,
+        };
+
+        // 1. canonicalize_gguf_json: aceita JSON válido e rejeita chave duplicada (raiz e aninhada).
+        let valid_gguf = r#"{"general.architecture":"llama","nested":{"k":1}}"#;
+        assert!(canonicalize_gguf_json_inner(valid_gguf).is_ok());
+
+        let dup_gguf_root = r#"{"general.architecture":"llama","general.architecture":"evil"}"#;
+        let err = canonicalize_gguf_json_inner(dup_gguf_root).unwrap_err();
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava rejeição de chave duplicada na raiz em canonicalize_gguf_json, obtido: {err}"
+        );
+
+        let dup_gguf_nested = r#"{"general.architecture":"llama","nested":{"k":1,"k":2}}"#;
+        let err = canonicalize_gguf_json_inner(dup_gguf_nested).unwrap_err();
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava rejeição de chave duplicada aninhada em canonicalize_gguf_json, obtido: {err}"
+        );
+
+        // 2. canonicalize_c2pa_json: aceita claim válido e rejeita chave duplicada.
+        let valid_c2pa = r#"{"instanceID":"id-1","claim_generator_info":[{"name":"arkhe"}],"signature":"sig","created_assertions":[]}"#;
+        assert!(canonicalize_c2pa_json_inner(valid_c2pa).is_ok());
+
+        let dup_c2pa = r#"{"instanceID":"id-1","instanceID":"id-2","claim_generator_info":[{"name":"arkhe"}],"signature":"sig","created_assertions":[]}"#;
+        let err = canonicalize_c2pa_json_inner(dup_c2pa).unwrap_err();
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava rejeição de chave duplicada em canonicalize_c2pa_json, obtido: {err}"
+        );
+
+        // 3. c2pa_claim_signing_payload: aceita claim válido e rejeita chave duplicada.
+        assert!(
+            c2pa_claim_signing_payload_inner(valid_c2pa, "kid-1", "arkhe-issuer", "Ed25519")
+                .is_ok()
+        );
+        let err = c2pa_claim_signing_payload_inner(dup_c2pa, "kid-1", "arkhe-issuer", "Ed25519")
+            .unwrap_err();
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava rejeição de chave duplicada em c2pa_claim_signing_payload, obtido: {err}"
+        );
+
+        // 4. compile_solana_swap_inner: rejeita chave duplicada na raiz e aninhada.
+        let dup_compile =
+            r#"{"payer":"a","payer":"b","recentBlockhash":"x","swapInstructionsPayload":{}}"#;
+        let err = compile_solana_swap_inner(dup_compile).unwrap_err();
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava rejeição de chave duplicada em compile_solana_swap_inner, obtido: {err}"
+        );
+
+        let dup_compile_nested = r#"{"payer":"a","recentBlockhash":"x","swapInstructionsPayload":{"network":"solana-mainnet-beta","network":"evil"}}"#;
+        let err = compile_solana_swap_inner(dup_compile_nested).unwrap_err();
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava rejeição de chave duplicada aninhada em compile_solana_swap_inner, obtido: {err}"
+        );
+
+        // 5. reconcile_solana_swap_inner: rejeita chave duplicada na raiz e aninhada.
+        let dup_reconcile = r#"{"authorizedSha256":"a","authorizedSha256":"b","authorizedBlake3":"c","policy":{},"evidence":{}}"#;
+        let err = reconcile_solana_swap_inner(dup_reconcile).unwrap_err();
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava rejeição de chave duplicada em reconcile_solana_swap_inner, obtido: {err}"
+        );
+
+        let dup_reconcile_nested = r#"{"authorizedSha256":"a","authorizedBlake3":"c","policy":{"policyId":"p1","policyId":"p2"},"evidence":{}}"#;
+        let err = reconcile_solana_swap_inner(dup_reconcile_nested).unwrap_err();
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava rejeição de chave duplicada aninhada em reconcile_solana_swap_inner, obtido: {err}"
+        );
     }
 }
