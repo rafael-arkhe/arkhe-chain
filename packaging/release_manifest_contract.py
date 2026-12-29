@@ -28,7 +28,7 @@ INTERFACE_FAMILIES: tuple[str, ...] = (
     "mcp-sdks",
 )
 
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
 FORBIDDEN_SECRET_FILENAMES = frozenset(
     {
