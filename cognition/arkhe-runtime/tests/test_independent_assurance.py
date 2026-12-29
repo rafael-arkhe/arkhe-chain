@@ -12895,3 +12895,153 @@ def test_model_foundry_hex_validators_reject_whitespace_bypass() -> None:
         with pytest.raises(ModelArtifactManifestError) as exc_mfg:
             mfg_require_sha256_hex(bad_hex, "digest", error_cls=ModelArtifactManifestError)
         assert exc_mfg.value.reason == "invalid_digest"
+
+
+def test_validate_model_passport_normalizes_none_expressivity_invariant_to_arch_g1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor ARCH-G1: normaliza invariant=None de ArchExpressivityContractError para 'ARCH-G1'."""
+    import arkhe_runtime.model_foundry_assurance as mfa
+    from arkhe_runtime.arch_expressivity_contract import ArchExpressivityContractError
+    from arkhe_runtime.model_artifact_manifest import (
+        MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION,
+        MODEL_ARTIFACT_SIGNATURE_ALGORITHM,
+    )
+    from arkhe_runtime.model_foundry_assurance import (
+        MODEL_PASSPORT_SCHEMA_VERSION,
+        ModelAssuranceStage,
+        ModelPassportValidationError,
+        PassportKind,
+        parse_model_passport_dict,
+        validate_model_passport,
+    )
+
+    passport = parse_model_passport_dict(
+        {
+            "schema_version": MODEL_PASSPORT_SCHEMA_VERSION,
+            "passport_id": "passport-arkhe-arch-g1-invariant-fallback-001",
+            "passport_kind": PassportKind.SEED.value,
+            "epistemic_state": "EMPIRICALLY_TESTED",
+            "lifecycle_stage": ModelAssuranceStage.MODEL_VALIDATED.value,
+            "identity": {
+                "model_id": "arkhe-seed-arch-g1-fallback-v1.0.0",
+                "model_version": "v1.0.0",
+                "scale_tier": "1B",
+                "architecture_family": "dense_transformer",
+                "parent_ids": [],
+                "is_open_weight": False,
+                "allowed_interface": "GATED_EXECUTION",
+                "expressivity_class": "TC0",
+            },
+            "weights": {
+                "weights_sha256": _hex64("1"),
+                "format": "arkhe_weights_v1",
+                "total_params": 1_000_000_000,
+                "active_params": 1_000_000_000,
+                "d_model": 2048,
+                "n_layers": 24,
+                "n_heads": 16,
+                "n_kv_heads": 4,
+                "ffn_hidden_dim": 5632,
+                "max_seq_len": 4096,
+                "qat_profile_digest": _hex64("2"),
+                "hf_commit_sha": "a" * 40,
+            },
+            "tokenizer": {
+                "tokenizer_digest": _hex64("3"),
+                "vocab_size": 65_536,
+                "pt_br_fertility": 1.32,
+                "code_fertility": 1.15,
+                "single_digit_split_rate": 1.0,
+                "fertility_report_digest": _hex64("4"),
+            },
+            "training": {
+                "f1_experiment_hash": _hex64("5"),
+                "dataset_manifest_blake3": _hex64("6"),
+                "shard_report_digest": _hex64("7"),
+                "training_data_provenance_digest": _hex64("8"),
+                "versioned_data_card_digest": _hex64("9"),
+                "arch_contract_digest": _hex64("a"),
+                "mup_coordinate_digest": _hex64("b"),
+                "isoflop_forecast_id": "isoflop-fc-passport-arch-g1-fallback-001",
+                "generalization_hypothesis_digest": _hex64("c"),
+                "generalization_gate_passed": True,
+                "eval_contamination_rate_pct": 0.0,
+                "seed": 2026,
+                "tokens_seen": 100_000_000,
+            },
+            "transfers": [],
+            "evaluation": {
+                "f2_independent_eval_digest": _hex64("d"),
+                "assurance_status": AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE.value,
+                "vector_v": {
+                    "C": 0.80,
+                    "R": 0.96,
+                    "G": 0.82,
+                    "T": 0.78,
+                    "E": 0.85,
+                    "S": 0.99,
+                    "P": 1.0,
+                },
+                "external_replication_count": 1,
+                "global_agi_validated": False,
+            },
+            "safety": {
+                "safety_approved": True,
+                "safety_suite_digest": _hex64("e"),
+                "containment_policy_digest": _hex64("f"),
+                "known_limitations": [
+                    "out_of_class_permutation_composition_without_external_state"
+                ],
+            },
+            "provenance": {
+                "manifest_schema_version": MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION,
+                "manifest_digest": _hex64("1"),
+                "harness_digest_sha256": _hex64("2"),
+                "promotion_decision_digest": None,
+                "signer_id": "arkhe-foundry-signer-01",
+                "signer_pubkey_hex": _hex64("3"),
+                "signature_algorithm": MODEL_ARTIFACT_SIGNATURE_ALGORITHM,
+                "signature_hex": _hex64("4") * 2,
+                "signed_at_unix": 1_760_000_000,
+            },
+        }
+    )
+
+    def _raise_without_invariant(_decl: object) -> None:
+        err = ArchExpressivityContractError(
+            "falha simulada de expressividade sem invariante explícita",
+            reason="invalid_expressivity_class",
+        )
+        err.invariant = None
+        raise err
+
+    monkeypatch.setattr(mfa, "validate_arch_expressivity_declaration", _raise_without_invariant)
+
+    with pytest.raises(ModelPassportValidationError) as exc_info:
+        validate_model_passport(passport)
+
+    assert exc_info.value.reason == "invalid_expressivity_class"
+    assert exc_info.value.invariant == "ARCH-G1"
+
+
+def test_model_passport_validation_error_normalizes_none_invariant() -> None:
+    """Teste consumidor fail-closed: ModelPassportValidationError normaliza invariant=None/vazio."""
+    import inspect
+
+    from arkhe_runtime.model_artifact_manifest import MODEL_ARTIFACT_INVARIANT
+    from arkhe_runtime.model_foundry_assurance import ModelPassportValidationError
+
+    sig = inspect.signature(ModelPassportValidationError.__init__)
+    invariant_annotation = str(sig.parameters["invariant"].annotation)
+    assert "None" in invariant_annotation
+
+    err_none = ModelPassportValidationError("falha sem invariante", invariant=None)
+    assert err_none.invariant == MODEL_ARTIFACT_INVARIANT
+    assert isinstance(err_none.invariant, str) and err_none.invariant.strip()
+
+    err_blank = ModelPassportValidationError("falha com invariante em branco", invariant="   ")
+    assert err_blank.invariant == MODEL_ARTIFACT_INVARIANT
+
+    err_arch = ModelPassportValidationError("falha ARCH-G1", invariant="ARCH-G1")
+    assert err_arch.invariant == "ARCH-G1"

@@ -11,6 +11,7 @@ Uses only the Python 3.10+ standard library.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -273,6 +274,63 @@ def check_ci_guardrail_parity(
     return violations
 
 
+def check_apps_lint_precommit_coverage(
+    repo_root: Path,
+    *,
+    apps_rel: str = "apps",
+    precommit_rel: str = ".pre-commit-config.yaml",
+) -> list[CiParityViolation]:
+    """Verifica que todo `apps/*/package.json` com script `lint` possui entrada em `.pre-commit-config.yaml`."""
+    violations: list[CiParityViolation] = []
+    apps_dir = repo_root / apps_rel
+    if not apps_dir.is_dir():
+        return violations
+
+    precommit_entries = _extract_precommit_entries(repo_root / precommit_rel)
+
+    for pkg_path in sorted(apps_dir.glob("*/package.json")):
+        if not pkg_path.is_file():
+            continue
+        try:
+            payload = json.loads(pkg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        scripts = payload.get("scripts")
+        if not isinstance(scripts, dict):
+            continue
+        lint_cmd = scripts.get("lint")
+        if not isinstance(lint_cmd, str) or not lint_cmd.strip():
+            continue
+
+        rel_pkg = pkg_path.relative_to(repo_root).as_posix()
+        rel_dir = pkg_path.parent.relative_to(repo_root).as_posix()
+        pkg_name = payload.get("name")
+        pkg_name_str = pkg_name.strip() if isinstance(pkg_name, str) else ""
+
+        has_precommit = any(
+            (rel_dir in entry or (bool(pkg_name_str) and pkg_name_str in entry))
+            and ("lint" in entry or "biome" in entry)
+            for entry in precommit_entries
+        )
+        if not has_precommit:
+            violations.append(
+                CiParityViolation(
+                    file=rel_pkg,
+                    line=1,
+                    script="lint",
+                    target=precommit_rel,
+                    message=(
+                        f"Script 'lint' em '{rel_pkg}' não está registrado em '{precommit_rel}'."
+                    ),
+                    category="lint-coverage",
+                )
+            )
+
+    return violations
+
+
 PREFLIGHT_STEPS: list[tuple[str, list[str]]] = [
     ("architecture", [sys.executable, "scripts/check_architecture.py"]),
     (
@@ -340,7 +398,11 @@ def validate_cargo_tomls(root: Path) -> int:
 
 
 def validate_ci_guardrail_parity(root: Path) -> int:
-    violations = check_ci_guardrail_parity(root) + check_precommit_hook_uniqueness(root)
+    violations = (
+        check_ci_guardrail_parity(root)
+        + check_precommit_hook_uniqueness(root)
+        + check_apps_lint_precommit_coverage(root)
+    )
     if violations:
         for violation in violations:
             print(violation.format_annotation(), file=sys.stderr)
