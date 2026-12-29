@@ -77,6 +77,100 @@ pub const MAX_MCP_HEADER_LINE_BYTES: usize = 8_192;
 /// Limite máximo de linhas de cabeçalho MCP stdio por frame.
 pub const MAX_MCP_HEADER_LINES: usize = 64;
 
+/// Faz parsing estrito (F0.1) de bytes JSON em `T`, rejeitando chaves duplicadas
+/// em qualquer profundidade via [`arkhe_verify_core::parse_json_value_no_duplicate_keys`].
+pub fn parse_strict_json_slice<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
+    let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(bytes).map_err(|err| {
+        anyhow::anyhow!("FAIL_CLOSED: JSON inválido ou com chaves duplicadas (F0.1): {err}")
+    })?;
+    serde_json::from_value(value).map_err(Into::into)
+}
+
+/// Extrator Axum estrito (F0.1) que rejeita chaves JSON duplicadas em qualquer
+/// profundidade retornando HTTP `400 Bad Request` antes de desserializar `T`.
+pub struct StrictJson<T>(pub T);
+
+impl<S, T> axum::extract::FromRequest<S> for StrictJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned,
+{
+    type Rejection = http_error::HttpApiError;
+
+    async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
+        let locale = http_error::resolve_locale(req.headers());
+        let traceparent = arkhe_telemetry::current_traceparent();
+        let make_err = |status: StatusCode, code: &'static str, message: String| {
+            let mut err = http_error::HttpApiError::with_message(status, locale, code, message);
+            if let Some(tp) = traceparent.as_deref() {
+                err = err.with_header("traceparent", tp);
+            }
+            err
+        };
+
+        let is_json_ct = req
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| {
+                let essence = ct.split(';').next().unwrap_or("").trim();
+                essence.eq_ignore_ascii_case("application/json")
+                    || (essence
+                        .get(..12)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("application/"))
+                        && essence
+                            .rsplit_once('+')
+                            .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("json")))
+            })
+            .unwrap_or(false);
+        if !is_json_ct {
+            return Err(make_err(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "UNSUPPORTED_MEDIA_TYPE",
+                "FAIL_CLOSED: Content-Type deve ser application/json".to_string(),
+            ));
+        }
+
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|rej| {
+                make_err(
+                    rej.status(),
+                    "INVALID_REQUEST_BODY",
+                    format!(
+                        "FAIL_CLOSED: falha ao ler corpo da requisição: {}",
+                        rej.body_text()
+                    ),
+                )
+            })?;
+
+        let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(&bytes).map_err(
+            |err| match err {
+                arkhe_verify_core::StrictJsonParseError::DuplicateKey(msg) => make_err(
+                    StatusCode::BAD_REQUEST,
+                    "DUPLICATE_JSON_KEY",
+                    format!("FAIL_CLOSED: chave JSON duplicada rejeitada (F0.1): {msg}"),
+                ),
+                arkhe_verify_core::StrictJsonParseError::Syntax(msg) => make_err(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_JSON",
+                    format!("FAIL_CLOSED: JSON inválido: {msg}"),
+                ),
+            },
+        )?;
+
+        let parsed = serde_json::from_value::<T>(value).map_err(|err| {
+            make_err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_JSON_PAYLOAD",
+                format!("FAIL_CLOSED: falha ao desserializar payload JSON: {err}"),
+            )
+        })?;
+
+        Ok(Self(parsed))
+    }
+}
+
 /// Per-tenant trust rosters (P-05).
 ///
 /// Each tenant maps to one or more allowed [`Trust`] rosters so key rotation
@@ -7132,6 +7226,69 @@ mod tests {
         assert!(
             err.to_string().contains("FAIL_CLOSED"),
             "erro inesperado para excesso de cabeçalhos: {err}"
+        );
+    }
+
+    #[test]
+    fn read_frame_rejects_duplicate_json_keys_fail_closed() {
+        use std::io::Cursor;
+
+        let dup_body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call"}"#;
+        let dup_frame = format!(
+            "Content-Length: {}\r\n\r\n{}",
+            dup_body.len(),
+            std::str::from_utf8(dup_body).unwrap()
+        );
+        let mut cursor = Cursor::new(dup_frame.into_bytes());
+        let err = read_frame(&mut cursor).expect_err(
+            "frame MCP com chave JSON duplicada deve ser rejeitado em modo fail-closed",
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("duplicate JSON object key") || msg.contains("chaves duplicadas"),
+            "erro inesperado para chave JSON duplicada no frame MCP: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_http_rejects_duplicate_json_keys_with_400() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router_with(AppState::default()))
+                .await
+                .unwrap();
+        });
+
+        let dup_payload = br#"{"tenant":"a","tenant":"b","receipt":{},"trust":{}}"#;
+        let (st, raw) = raw_http_request(addr, "POST", "/v1/verify", &[], dup_payload).await;
+        assert_eq!(
+            st, 400,
+            "POST /v1/verify deve rejeitar chave JSON duplicada com HTTP 400: {raw}"
+        );
+        assert!(
+            raw.contains("DUPLICATE_JSON_KEY") || raw.contains("duplicate JSON object key"),
+            "resposta HTTP 400 deve sinalizar chave duplicada F0.1: {raw}"
+        );
+    }
+
+    #[test]
+    fn tenant_rosters_load_rejects_duplicate_keys() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("arkhe-rosters-dup-{stamp}.json"));
+        let dup_rosters = r#"{"schema":"arkhe-tenant-rosters/v1","tenants":{"acme":[],"acme":[]}}"#;
+        std::fs::write(&path, dup_rosters).unwrap();
+
+        let err = TenantRosters::load(&path)
+            .expect_err("TenantRosters::load deve rejeitar chave de tenant duplicada (F0.1)");
+        let _ = std::fs::remove_file(&path);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("duplicate JSON object key") || msg.contains("chaves duplicadas"),
+            "erro inesperado para chave duplicada em TenantRosters::load: {msg}"
         );
     }
 }

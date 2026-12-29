@@ -835,4 +835,24 @@ mod tests {
             "erro: {framed_err}"
         );
     }
+
+    #[test]
+    fn zkagent_parse_rejects_duplicate_keys() {
+        let dup_schema_json =
+            br#"{"schema":"arkhe-zkagent-bundle/v1","schema":"arkhe-zkagent/v1"}"#;
+
+        let bundle_err = parse_zkagent_bundle_bytes(dup_schema_json)
+            .expect_err("parse_zkagent_bundle_bytes deve rejeitar chave `schema` duplicada (F0.1)");
+        assert!(
+            bundle_err.contains("duplicate JSON object key"),
+            "parse_zkagent_bundle_bytes deve falhar por chave duplicada F0.1, recebido: {bundle_err}"
+        );
+
+        let input_err = parse_zkagent_input(dup_schema_json)
+            .expect_err("parse_zkagent_input deve rejeitar chave `schema` duplicada (F0.1)");
+        assert!(
+            input_err.contains("duplicate JSON object key"),
+            "parse_zkagent_input deve falhar por chave duplicada F0.1, recebido: {input_err}"
+        );
+    }
 }
