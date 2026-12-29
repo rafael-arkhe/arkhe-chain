@@ -1772,6 +1772,110 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
             [],
         )
 
+    def test_rust_uuid_v4_static_check_rejects_unjustified_and_allows_security_token(self) -> None:
+        unsafe_rust = """
+        pub fn build_ids() -> (String, String) {
+            let receipt_id = uuid::Uuid::new_v4().to_string();
+            // uuidv4-allow: pk (não é token de segurança)
+            let batch_id = Uuid::new_v4().to_string();
+            // uuidv4-allow: security-token ()
+            let empty_reason = uuid::Uuid::new_v4().to_string();
+            (receipt_id, format!("{batch_id}-{empty_reason}"))
+        }
+        """
+        findings = linter.lint_rust_uuid_v4_text("apps/arkhe-custody/src/sample.rs", unsafe_rust)
+        self.assertEqual(
+            [f.rule for f in findings],
+            [
+                linter.RULE_RUST_UUID_V4_UNJUSTIFIED,
+                linter.RULE_RUST_UUID_V4_UNJUSTIFIED,
+                linter.RULE_RUST_UUID_V4_UNJUSTIFIED,
+            ],
+        )
+
+        safe_rust = """
+        pub fn build_safe_ids() -> (String, String, String) {
+            // Uuid::new_v4() em comentário não deve gerar falso positivo
+            let note = "uuid::Uuid::new_v4() em literal não deve gerar falso positivo";
+            let pk_id = uuid::Uuid::now_v7().to_string();
+            // uuidv4-allow: security-token (token opaco de lease/fencing não usado como PK B-Tree)
+            let claim_token = uuid::Uuid::new_v4().to_string();
+            let inline_token = Uuid::new_v4().to_string(); // uuidv4-allow: security-token (nonce efêmero)
+            (pk_id, claim_token, format!("{note}-{inline_token}"))
+        }
+        """
+        self.assertEqual(
+            linter.lint_rust_uuid_v4_text("apps/arkhe-ask/src/sample.rs", safe_rust),
+            [],
+        )
+
+    def test_cli_check_rust_uuid_v4_enforces_persistence_modules(self) -> None:
+        # 1. Repositório real deve passar limpo com --check-rust-uuid-v4 após migração para UUIDv7.
+        repo_proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts/check_sql_migrations_zero_downtime.py"),
+                "--check-rust-uuid-v4",
+                "--format",
+                "json",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            repo_proc.returncode,
+            0,
+            f"gate --check-rust-uuid-v4 falhou no repositório real: {repo_proc.stdout}\n{repo_proc.stderr}",
+        )
+        repo_payload = json.loads(repo_proc.stdout)
+        self.assertEqual(repo_payload["status"], "ok")
+        self.assertEqual(repo_payload["violations"], [])
+
+        # 2. Diretório temporário com uso não justificado de Uuid::new_v4() deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            mig_dir = repo / "migrations"
+            mig_dir.mkdir(parents=True)
+            (mig_dir / "20261229000001_ok.sql").write_text(
+                "SET lock_timeout = '2s';\nCREATE TABLE ok_v7 (id uuid PRIMARY KEY DEFAULT arkhe_uuidv7());\n",
+                encoding="utf-8",
+            )
+            rust_dir = repo / "apps/sample/src"
+            rust_dir.mkdir(parents=True)
+            (rust_dir / "repo.rs").write_text(
+                "pub fn next_pk() -> String { uuid::Uuid::new_v4().to_string() }\n",
+                encoding="utf-8",
+            )
+
+            fail_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/check_sql_migrations_zero_downtime.py"),
+                    "--repo-root",
+                    str(repo),
+                    "--migrations-dir",
+                    "migrations",
+                    "--check-rust-uuid-v4",
+                    "--rust-persistence-dir",
+                    "apps/sample/src",
+                    "--format",
+                    "json",
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(fail_proc.returncode, 1)
+            fail_payload = json.loads(fail_proc.stdout)
+            self.assertEqual(fail_payload["status"], "failed")
+            self.assertEqual(
+                [v["rule"] for v in fail_payload["violations"]],
+                [linter.RULE_RUST_UUID_V4_UNJUSTIFIED],
+            )
+
     def test_do_block_propagates_lock_timeout_scope_after_commit_rollback_and_reset(self) -> None:
         # 1. COMMIT/ROLLBACK em DO $$ expira SET LOCAL lock_timeout para DDL subsequente fora do bloco.
         for label, inner_stmt in (

@@ -1245,6 +1245,7 @@ impl PgProofJournal {
         publisher: &dyn EventPublisher,
         limit: usize,
     ) -> Result<OutboxBatchOutcome, String> {
+        // uuidv4-allow: security-token (token opaco de lease/fencing não usado como PK B-Tree)
         let claim_token = uuid::Uuid::new_v4().to_string();
         self.relay_batch_with_lease(
             publisher,
@@ -1282,6 +1283,7 @@ impl PgProofJournal {
         publisher: &dyn EventPublisher,
         lease_duration: Duration,
     ) -> Result<bool, String> {
+        // uuidv4-allow: security-token (token opaco de lease/fencing não usado como PK B-Tree)
         let claim_token = uuid::Uuid::new_v4().to_string();
 
         // Step 1: Short transaction to claim a single unleased/expired row.
