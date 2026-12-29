@@ -150,6 +150,7 @@ from release_governance_contract import (  # noqa: E402
     compute_pol_g3_atrophy_audit_digest,
     compute_pol_g3_delta_bps,
     compute_pol_g3_residual_claims_audit_digest,
+    decode_strict_hex,
 )
 from verify_federation_contract import (  # noqa: E402
     loads_strict_json,
@@ -1392,12 +1393,10 @@ def verify_ed25519_envelope(
         return False, "ed25519-detached-v1 requires public_key_id"
 
     sig_hex = signature.get("signature_hex")
-    if not isinstance(sig_hex, str) or len(sig_hex) != 128 or sig_hex != sig_hex.lower():
-        return False, "ed25519-detached-v1 requires 128-char lowercase hex signature_hex"
     try:
-        sig_bytes = bytes.fromhex(sig_hex)
+        sig_bytes = decode_strict_hex(sig_hex, expected_bytes=64, require_lowercase=True)
     except ValueError:
-        return False, "ed25519-detached-v1 signature_hex is not valid hexadecimal"
+        return False, "ed25519-detached-v1 requires 128-char lowercase hex signature_hex"
     if sig_bytes == b"\x00" * 64:
         return False, "All-zero Ed25519 signature_hex is forbidden"
 
@@ -1409,7 +1408,7 @@ def verify_ed25519_envelope(
         pub_bytes = raw_pubkey
     elif isinstance(raw_pubkey, str):
         try:
-            pub_bytes = bytes.fromhex(raw_pubkey.strip())
+            pub_bytes = decode_strict_hex(raw_pubkey, expected_bytes=32, require_lowercase=True)
         except ValueError:
             return False, f"Trusted Ed25519 public key for {key_id!r} is not valid hexadecimal"
     else:
@@ -1985,12 +1984,9 @@ def validate_prereg_manifest_ref(
 
     if "signature_hex" in ref:
         sig_hex = ref.get("signature_hex")
-        if (
-            not isinstance(sig_hex, str)
-            or len(sig_hex) != 128
-            or sig_hex != sig_hex.lower()
-            or sig_hex == "0" * 128
-        ):
+        try:
+            sig_bytes = decode_strict_hex(sig_hex, expected_bytes=64, require_lowercase=True)
+        except ValueError:
             _add_error(
                 errors,
                 EVIDENCE_PREREG_SIGNATURE_MISSING,
@@ -1998,14 +1994,12 @@ def validate_prereg_manifest_ref(
                 "prereg_manifest_ref.signature_hex must be a non-zero 128-char lowercase hex signature",
             )
         else:
-            try:
-                bytes.fromhex(sig_hex)
-            except ValueError:
+            if sig_bytes == b"\x00" * 64:
                 _add_error(
                     errors,
                     EVIDENCE_PREREG_SIGNATURE_MISSING,
                     f"{PREREG_MANIFEST_REF_KEY}.signature_hex",
-                    "prereg_manifest_ref.signature_hex is not valid hexadecimal",
+                    "prereg_manifest_ref.signature_hex must be a non-zero 128-char lowercase hex signature",
                 )
 
     if "cosign_bundle_path" in ref:

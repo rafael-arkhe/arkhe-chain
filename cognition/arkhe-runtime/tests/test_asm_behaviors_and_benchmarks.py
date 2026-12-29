@@ -1017,3 +1017,26 @@ def test_asm_d04_behaviors_require_candidate_act_receipt_and_block_on_gate_deny(
             epistemic_classification=ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE,
             global_agi_validated=False,
         )
+
+
+@pytest.mark.parametrize(
+    "bad_bytes32",
+    [
+        "aa" + (" " * 60) + "bb",
+        "0xaa" + (" " * 60) + "bb",
+        "0xaa" + ("\t" * 60) + "bb",
+        "0xaa" + ("\n" * 60) + "bb",
+        "A" * 64,
+        "0x" + ("A" * 64),
+    ],
+)
+def test_asm_normalize_bytes32_rejects_whitespace_and_uppercase(bad_bytes32: str) -> None:
+    """WormGraphAsmStateManager._normalize_bytes32 deve rejeitar whitespace interno e hex maiúsculo."""
+    from arkhe_runtime.autonomous_state_management import WormGraphAsmStateManager
+    from arkhe_runtime.episodic_memory import keccak256_hex
+
+    fallback_seed = "asm-strict-hex-fallback-seed"
+    expected_fallback = keccak256_hex(fallback_seed.encode("utf-8"))
+    assert (
+        WormGraphAsmStateManager._normalize_bytes32(bad_bytes32, fallback_seed) == expected_fallback
+    )

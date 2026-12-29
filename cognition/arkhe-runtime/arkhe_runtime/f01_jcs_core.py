@@ -248,26 +248,40 @@ def strict_json_loads(raw: str) -> Any:
 
 def is_strict_hex(
     value: Any,
+    expected_len: int | None = None,
     *,
     length: int | None = None,
     allowed_lengths: Collection[int] | None = None,
     lowercase_only: bool = True,
     even_length: bool = True,
     allow_empty: bool = False,
+    allow_0x_prefix: bool = False,
+    allow_sha256_prefix: bool = False,
 ) -> bool:
     """Valida string hexadecimal estrita sob disciplina F0.1, rejeitando qualquer whitespace."""
     if not isinstance(value, str):
         return False
-    if not allow_empty and not value:
+    body = value
+    if allow_sha256_prefix and body.startswith("sha256:"):
+        body = body[7:]
+    elif allow_0x_prefix and body.startswith("0x"):
+        body = body[2:]
+    if expected_len is not None and length is not None and expected_len != length:
         return False
-    if length is not None and len(value) != length:
+    target_len = expected_len if expected_len is not None else length
+    if target_len is not None:
+        if isinstance(target_len, bool) or not isinstance(target_len, int) or target_len <= 0:
+            return False
+        if len(body) != target_len:
+            return False
+    if allowed_lengths is not None and len(body) not in allowed_lengths:
         return False
-    if allowed_lengths is not None and len(value) not in allowed_lengths:
+    if not allow_empty and not body:
         return False
-    if even_length and len(value) % 2 != 0:
+    if target_len is None and even_length and (len(body) % 2) != 0:
         return False
     charset = STRICT_HEX_LOWER_CHARS if lowercase_only else STRICT_HEX_CHARS
-    return all(ch in charset for ch in value)
+    return all(ch in charset for ch in body)
 
 
 def is_strict_sha256_hex(
@@ -275,12 +289,26 @@ def is_strict_sha256_hex(
     *,
     allow_zero: bool = True,
     lowercase_only: bool = True,
+    allow_0x_prefix: bool = False,
+    allow_sha256_prefix: bool = False,
 ) -> bool:
     """Valida digest SHA-256 hexadecimal estrito de 64 caracteres, rejeitando whitespace interno."""
-    if not is_strict_hex(value, length=64, lowercase_only=lowercase_only):
+    if not is_strict_hex(
+        value,
+        expected_len=64,
+        lowercase_only=lowercase_only,
+        allow_0x_prefix=allow_0x_prefix,
+        allow_sha256_prefix=allow_sha256_prefix,
+    ):
         return False
-    if not allow_zero and value == "0" * 64:
-        return False
+    if not allow_zero:
+        body = value
+        if allow_sha256_prefix and body.startswith("sha256:"):
+            body = body[7:]
+        elif allow_0x_prefix and body.startswith("0x"):
+            body = body[2:]
+        if body == "0" * 64:
+            return False
     return True
 
 

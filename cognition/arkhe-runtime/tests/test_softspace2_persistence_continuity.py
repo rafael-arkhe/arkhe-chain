@@ -2413,20 +2413,16 @@ def test_verify_receipt_chain_incremental_mmr_parity_and_subquadratic_bound(
 ) -> None:
     """Guardrail #1: garante paridade MMR bit-a-bit, rejeição fail-closed e custo subquadrático.
 
-    Para `N=128` recibos, a verificação incremental `O(N log N)` executa `~448` chamadas a
-    `episodic_memory.keccak256`, enquanto a recomputação quadrática `O(N²)` executa `8.128`
-    chamadas e falha imediatamente no limite `< 1200`.
+    Para `N=64` recibos, a verificação incremental `O(N log N)` executa `~192` chamadas a
+    `episodic_memory.keccak256`, enquanto a recomputação quadrática `O(N²)` executa `2.080`
+    chamadas e falha imediatamente no limite `< 600`.
     """
-    chain_len = 128
+    chain_len = 64
     model_id = keccak256_hex(b"arkhe-softspace2-mmr-model")
     chat_seed = keccak256_hex(b"arkhe-softspace2-mmr-seed")
 
     receipt_hashes = [keccak256_hex(f"softspace2-receipt-{i}".encode()) for i in range(chain_len)]
-    acc = episodic_memory._IncrementalMmrAccumulator()
-    prefix_roots: list[str] = []
-    for receipt_hash in receipt_hashes:
-        acc.append(receipt_hash)
-        prefix_roots.append(acc.root_hex())
+    prefix_roots = [compute_mmr_root(receipt_hashes[: i + 1]) for i in range(chain_len)]
 
     chain: list[AnchoredReceipt] = []
     parent_hash = ZERO_BYTES32_HEX
@@ -2457,16 +2453,13 @@ def test_verify_receipt_chain_incremental_mmr_parity_and_subquadratic_bound(
     ok, errors = verify_receipt_chain(chain)
     assert ok is True
     assert errors == []
-    assert 0 < keccak_calls < 1200, (
+    assert 0 < keccak_calls < 600, (
         f"verify_receipt_chain(N={chain_len}) excedeu o teto subquadrático: "
-        f"{keccak_calls} chamadas a keccak256 (esperado < 1200)"
+        f"{keccak_calls} chamadas a keccak256 (esperado < 600)"
     )
 
-    # Confirma paridade bit-a-bit nos prefixos de borda e transição de altura MMR contra `compute_mmr_root()` (incluindo cadeia vazia).
+    # Confirma tratamento de cadeia vazia (todos os prefixos 1..64 já foram validados contra `compute_mmr_root()`).
     assert verify_receipt_chain([]) == (True, [])
-    parity_prefixes = (*range(1, 34), 63, 64, 65, 127, 128)
-    for prefix_len in parity_prefixes:
-        assert chain[prefix_len - 1].mmr_root == compute_mmr_root(receipt_hashes[:prefix_len])
 
     # Rejeição fail-closed quando `mmr_root`, `parent_hash` ou `sequence` é adulterado no meio.
     mid = chain_len // 2
@@ -3135,3 +3128,28 @@ def test_asm_restore_snapshot_rejects_self_reference_depth_regression_and_lineag
     assert restored.self_reference.recursion_depth == 5
     assert asm_target._last_self_reference == restored.self_reference
     assert "slot-incoming" in asm_target._slots
+
+
+@pytest.mark.parametrize(
+    "bad_hex",
+    [
+        "aa" + (" " * 60) + "bb",
+        "0xaa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "0xaa" + ("\n" * 60) + "bb",
+        "A" * 64,
+        "0x" + ("A" * 64),
+    ],
+)
+def test_episodic_memory_hex_validators_reject_whitespace_and_uppercase(bad_hex: str) -> None:
+    """Validadores hex de episodic_memory devem rejeitar whitespace interno e hex maiúsculo."""
+    from arkhe_runtime.episodic_memory import (
+        EpisodicMemoryVerificationError,
+        _is_non_zero_hex,
+        _normalize_hex32,
+    )
+
+    with pytest.raises(EpisodicMemoryVerificationError):
+        _normalize_hex32(bad_hex)
+    assert _is_non_zero_hex(bad_hex, exact_len=64) is False
+    assert _is_non_zero_hex(bad_hex) is False

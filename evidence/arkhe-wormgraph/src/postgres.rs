@@ -1398,6 +1398,45 @@ impl EvidenceReader for PgWormGraph {
         }
         Ok(results)
     }
+
+    async fn find_by_policy_digest(
+        &self,
+        kind: &str,
+        subject: Digest32,
+        policy_digest: Digest32,
+    ) -> Result<Option<EvidenceEnvelope>, String> {
+        let subject_json = serde_json::to_value(subject).map_err(|e| e.to_string())?;
+        let policy_json = serde_json::to_value(policy_digest).map_err(|e| e.to_string())?;
+        let mut tx = self.begin("arkhe_read").await?;
+        let row = sqlx::query(
+            "SELECT record_hash, envelope
+             FROM wormgraph_records
+             WHERE tenant_id = $1
+               AND envelope->>'kind' = $2
+               AND envelope->'subject' = $3
+               AND envelope->'policy_digest' = $4
+             ORDER BY append_sequence ASC
+             LIMIT 1",
+        )
+        .bind(&self.tenant)
+        .bind(kind)
+        .bind(&subject_json)
+        .bind(&policy_json)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        let envelope = row.as_ref().map(envelope_from_row).transpose()?;
+        if let Some(ref env) = envelope {
+            if env.kind != kind
+                || env.subject != subject
+                || env.policy_digest != Some(policy_digest)
+            {
+                return Err("stored envelope does not match policy_digest lookup".into());
+            }
+        }
+        Ok(envelope)
+    }
 }
 #[async_trait]
 impl EvidenceCommitter for PgWormGraph {

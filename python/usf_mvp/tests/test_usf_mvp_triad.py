@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from usf_mvp.contracts import ComponentLifecycleState
+from usf_mvp.contracts import ComponentLifecycleState, UsfError
 from usf_mvp.labs.lab02_database import WalCorruptionError, WalDatabase
 from usf_mvp.labs.lab06_compiler import CompilationError, Lab06Compiler
 from usf_mvp.labs.lab11_cpu_emulator import CpuTrap, Lab11CpuEmulator
@@ -181,3 +181,56 @@ def test_usf_p7_repository_snapshot_is_deterministic_and_preserves_normative_gat
     crate_names = {c["crate_name"] for c in snap_a.architecture_registry_crates}
     assert "usf-contracts" in crate_names
     assert "arkhe-usf" in crate_names
+
+
+@pytest.mark.parametrize(
+    ("case_id", "raw_snapshot_json"),
+    [
+        ("duplicate_key", '{"base_lsn": 1, "base_lsn": 2, "state": {}}'),
+        (
+            "duplicate_state_key",
+            '{"base_lsn": 1, "state": {"k": "djE=", "k": "djI="}}',
+        ),
+        (
+            "nfc_key_collision",
+            '{"base_lsn": 1, "state": {"caf\\u00e9": "djE=", "cafe\\u0301": "djI="}}',
+        ),
+        ("nan_constant", '{"base_lsn": 1, "state": {}, "metric": NaN}'),
+        ("infinity_constant", '{"base_lsn": 1, "state": {}, "metric": Infinity}'),
+        ("lone_surrogate", '{"base_lsn": 1, "state": {}, "label": "\\ud800"}'),
+    ],
+)
+def test_lab02_snapshot_rejects_non_strict_json_f01(
+    tmp_path: Path,
+    case_id: str,
+    raw_snapshot_json: str,
+) -> None:
+    """F0.1: `WalDatabase._load_snapshot` falha fechado com `UsfError` em JSON não estrito."""
+    db_dir = tmp_path / f"lab02_f01_{case_id}"
+    db_dir.mkdir(parents=True)
+    (db_dir / "snapshot.json").write_text(raw_snapshot_json, encoding="utf-8")
+
+    with pytest.raises(UsfError):
+        WalDatabase(db_dir)
+
+
+def test_lab02_snapshot_rejects_duplicate_base_lsn_and_non_finite_json(tmp_path: Path) -> None:
+    """LAB-02: snapshot.json com chave duplicada (base_lsn) ou NaN/Infinity deve falhar fechado."""
+    dup_dir = tmp_path / "lab02_dup_snapshot"
+    dup_dir.mkdir()
+    (dup_dir / "snapshot.json").write_text(
+        '{"base_lsn": 999, "base_lsn": 1, "state": {}}',
+        encoding="utf-8",
+    )
+    with pytest.raises((UsfError, ValueError)):
+        WalDatabase(dup_dir)
+
+    for bad_num in ("NaN", "Infinity", "-Infinity"):
+        nan_dir = tmp_path / f"lab02_nan_snapshot_{bad_num}"
+        nan_dir.mkdir()
+        (nan_dir / "snapshot.json").write_text(
+            f'{{"base_lsn": 1, "metric": {bad_num}, "state": {{}}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises((UsfError, ValueError)):
+            WalDatabase(nan_dir)

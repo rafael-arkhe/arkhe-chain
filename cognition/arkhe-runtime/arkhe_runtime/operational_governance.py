@@ -7857,7 +7857,12 @@ class OperationalGovernanceController:
         *,
         decided_at: int,
     ) -> tuple[str | None, InnerProbeVerdict | None]:
-        """Aplica o gate INT-G1 (Inner Probing White-Box) em modo fail-closed no `ActionGate`."""
+        """Aplica o gate INT-G1 (Inner Probing White-Box) em modo fail-closed no `ActionGate`.
+
+        A exigência de sonda interna é ativada sempre que `RootPolicy.require_inner_probing`,
+        `self._require_inner_probing` ou `request.envelope.require_inner_probing` for `True`
+        (ou quando um snapshot/política de sonda for fornecido explicitamente na requisição).
+        """
         requires_probing = (
             self._root_policy.require_inner_probing
             or self._require_inner_probing
@@ -9047,7 +9052,17 @@ class OperationalGovernanceController:
         expected_inner_probe_digest: str | None = None,
         inner_probe_snapshot: InnerProbeSnapshot | None = None,
     ) -> EffectLedgerTransitionRecord:
-        """Confirma `Commit` apenas mediante evidência externa verificada; falha aciona contenção."""
+        """Confirma `Commit` apenas mediante evidência externa verificada; falha aciona contenção.
+
+        Contrato fail-closed de Inner Probing (`INT-G1` / `INV-ARKHE-02`):
+        - `require_inner_probing` é estritamente monotônico (apenas endurecimento): passar
+          `False` ou `None` nunca relaxa a obrigatoriedade definida em `RootPolicy`, no
+          controlador (`self._require_inner_probing`) ou em `ctx.envelope.require_inner_probing`.
+        - `expected_inner_probe_digest` (bem como `inner_probe_snapshot`) nunca sobrescreve
+          `ctx.inner_probe_digest` aprovado no `ActionGate`: qualquer divergência contra o
+          digest previamente vinculado é rejeitada em modo fail-closed com
+          `receipt_inner_probe_digest_mismatch` e contenção `REVOKED`.
+        """
         if operation_id not in self._operations:
             raise EffectLedgerTransitionError(
                 f"Operação '{operation_id}' não registrada no Effect Ledger.",

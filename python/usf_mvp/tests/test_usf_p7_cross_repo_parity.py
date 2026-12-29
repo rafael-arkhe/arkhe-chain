@@ -28,6 +28,8 @@ from usf_mvp.contracts import (
     USF_POLICY_ENGINE_ID,
     ErrorCode,
     UsfError,
+    load_usf_schema_registry,
+    strict_json_loads,
 )
 from usf_mvp.cross_repo_parity import (
     AGI_VERIFIABLE_CHECKLIST_BY_ID,
@@ -47,6 +49,7 @@ from usf_mvp.cross_repo_parity import (
     build_ssot_cross_repo_parity_spec,
     canonical_jcs_digest,
     evaluate_freeze_gate_o06,
+    extract_arkhe_projection,
     load_projection_from_json,
     verify_cross_repo_parity,
     verify_workspace_cross_repo_parity,
@@ -549,3 +552,247 @@ def test_freeze_gate_o06_fails_closed_when_any_domain_removed(removed_domain: st
             fail_closed=True,
         )
     assert exc_removed_scope.value.code == ErrorCode.POLICY_DENIED
+
+
+@pytest.mark.parametrize(
+    ("case_id", "raw_registry_json"),
+    [
+        (
+            "duplicate_key",
+            '{"network_fetch_allowed": false, "network_fetch_allowed": false, "schemas": []}',
+        ),
+        (
+            "nfc_key_collision",
+            '{"network_fetch_allowed": false, "schemas": [], "caf\\u00e9": 1, "cafe\\u0301": 2}',
+        ),
+        (
+            "nan_constant",
+            '{"network_fetch_allowed": false, "schemas": [], "metric": NaN}',
+        ),
+        (
+            "infinity_constant",
+            '{"network_fetch_allowed": false, "schemas": [], "metric": Infinity}',
+        ),
+        (
+            "lone_surrogate",
+            '{"network_fetch_allowed": false, "schemas": [], "label": "\\ud800"}',
+        ),
+    ],
+)
+def test_load_usf_schema_registry_rejects_non_strict_json_f01(
+    tmp_path: Path,
+    case_id: str,
+    raw_registry_json: str,
+) -> None:
+    """F0.1: `load_usf_schema_registry` falha fechado para chaves duplicadas, NFC, NaN/Inf e surrogate."""
+    schema_dir = tmp_path / f"registry_{case_id}"
+    schema_dir.mkdir(parents=True)
+    (schema_dir / "registry.json").write_text(raw_registry_json, encoding="utf-8")
+
+    with pytest.raises(UsfError) as exc_info:
+        load_usf_schema_registry(schema_dir)
+    assert exc_info.value.code == ErrorCode.ARTIFACT_INTEGRITY_FAILURE
+
+
+@pytest.mark.parametrize(
+    ("case_id", "inject_fragment"),
+    [
+        ("duplicate_key", '"repo_id": "rafael-arkhe/arkhe", "repo_id": "rafael-arkhe/arkhe"'),
+        ("nfc_key_collision", '"caf\\u00e9": 1, "cafe\\u0301": 2'),
+        ("nan_constant", '"source_path": NaN'),
+        ("infinity_constant", '"source_path": Infinity'),
+        ("lone_surrogate", '"source_path": "\\ud800"'),
+    ],
+)
+def test_load_projection_from_json_rejects_non_strict_json_f01(
+    tmp_path: Path,
+    case_id: str,
+    inject_fragment: str,
+) -> None:
+    """F0.1: `load_projection_from_json` rejeita JSON não estrito com CONTRACT_PARSE_ERROR."""
+    spec = build_ssot_cross_repo_parity_spec()
+    base_fields = {
+        "views": list(spec.views),
+        "normative_gates": spec.normative_gates.to_dict(),
+        "canonical_lab_ids": list(spec.canonical_lab_ids),
+    }
+    if case_id != "duplicate_key":
+        base_fields["repo_id"] = "rafael-arkhe/arkhe"
+    body = json.dumps(base_fields, ensure_ascii=False)
+    raw_json = "{" + inject_fragment + ", " + body[1:]
+
+    proj_path = tmp_path / f"projection_{case_id}.json"
+    proj_path.write_text(raw_json, encoding="utf-8")
+
+    with pytest.raises(UsfError) as exc_info:
+        load_projection_from_json(proj_path)
+    assert exc_info.value.code == ErrorCode.CONTRACT_MISMATCH
+    assert exc_info.value.details.get("parity_code") == ParityErrorCode.CONTRACT_PARSE_ERROR.value
+
+
+@pytest.mark.parametrize(
+    ("case_id", "inject_fragment"),
+    [
+        (
+            "duplicate_key",
+            '"schema_version": "usf-p7-contract/v1", "schema_version": "usf-p7-contract/v1"',
+        ),
+        ("nfc_key_collision", '"caf\\u00e9": 1, "cafe\\u0301": 2'),
+        ("nan_constant", '"extra_metric": NaN'),
+        ("infinity_constant", '"extra_metric": Infinity'),
+        ("lone_surrogate", '"extra_label": "\\ud800"'),
+    ],
+)
+def test_extract_arkhe_projection_rejects_non_strict_json_f01(
+    tmp_path: Path,
+    case_id: str,
+    inject_fragment: str,
+) -> None:
+    """F0.1: `extract_arkhe_projection` rejeita JSON não estrito em governance/usf-p7-contract.v1.json."""
+    spec = build_ssot_cross_repo_parity_spec()
+    arkhe_root, _, _ = _create_mock_sibling_repos(tmp_path / f"arkhe_{case_id}", spec)
+    contract_path = arkhe_root / "governance" / "usf-p7-contract.v1.json"
+    valid_text = contract_path.read_text(encoding="utf-8").strip()
+    if case_id == "duplicate_key":
+        # Remove schema_version from valid_text via dict and re-inject duplicate key
+        valid_dict = json.loads(valid_text)
+        valid_dict.pop("schema_version", None)
+        valid_text = json.dumps(valid_dict, ensure_ascii=False)
+    raw_json = "{" + inject_fragment + ", " + valid_text[1:]
+    contract_path.write_text(raw_json, encoding="utf-8")
+
+    with pytest.raises(UsfError) as exc_info:
+        extract_arkhe_projection(arkhe_root, spec)
+    assert exc_info.value.code == ErrorCode.CONTRACT_MISMATCH
+    assert exc_info.value.details.get("parity_code") == ParityErrorCode.CONTRACT_PARSE_ERROR.value
+
+
+def test_strict_json_loads_canonical_export_and_boundaries_reject_shadowing_and_non_finite(
+    tmp_path: Path,
+) -> None:
+    """Testes negativos fail-closed: chaves duplicadas e NaN/Infinity nas fronteiras JSON."""
+    import usf_mvp
+    from usf_mvp import agi_checklist_o06
+
+    # 1. Ponto canônico único em contracts.py, preservando re-exports sem duplicação
+    assert usf_mvp.strict_json_loads is strict_json_loads
+    assert agi_checklist_o06.strict_json_loads is strict_json_loads
+
+    spec = build_ssot_cross_repo_parity_spec()
+    views_json = json.dumps(list(spec.views))
+    labs_json = json.dumps(list(spec.canonical_lab_ids))
+
+    # 2. Fronteira cross_repo_parity.load_projection_from_json:
+    #    chave duplicada sombreando freeze_gate e literais NaN/Infinity
+    dup_projection = tmp_path / "dup_projection.json"
+    dup_projection.write_text(
+        (
+            '{"repo_id": "rafael-arkhe/arkhe", '
+            f'"views": {views_json}, '
+            '"normative_gates": {'
+            '"freeze_gate": "AUTHORIZED", '
+            f'"freeze_gate": "{USF_FREEZE_GATE_STATUS}", '
+            f'"ui_authority": "{USF_NO_SECURITY_AUTHORITY_LABEL}", '
+            f'"authority_engine": "{USF_POLICY_ENGINE_ID}", '
+            f'"original_rc4_source_127ed848": "{ORIGINAL_RC4_SOURCE_127ED848_STATUS}"'
+            "}, "
+            f'"canonical_lab_ids": {labs_json}}}'
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(UsfError) as exc_dup_proj:
+        load_projection_from_json(dup_projection)
+    assert exc_dup_proj.value.code == ErrorCode.CONTRACT_MISMATCH
+    assert exc_dup_proj.value.details.get("parity_code") == (
+        ParityErrorCode.CONTRACT_PARSE_ERROR.value
+    )
+
+    for bad_num in ("NaN", "Infinity", "-Infinity"):
+        nan_projection = tmp_path / f"nan_projection_{bad_num}.json"
+        nan_projection.write_text(
+            (
+                '{"repo_id": "rafael-arkhe/arkhe", '
+                f'"views": {views_json}, '
+                '"normative_gates": {'
+                f'"freeze_gate": "{USF_FREEZE_GATE_STATUS}", '
+                f'"ui_authority": "{USF_NO_SECURITY_AUTHORITY_LABEL}", '
+                f'"authority_engine": "{USF_POLICY_ENGINE_ID}", '
+                f'"original_rc4_source_127ed848": "{ORIGINAL_RC4_SOURCE_127ED848_STATUS}"'
+                "}, "
+                f'"canonical_lab_ids": {labs_json}, '
+                f'"schema_version": {bad_num}}}'
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(UsfError) as exc_nan_proj:
+            load_projection_from_json(nan_projection)
+        assert exc_nan_proj.value.code == ErrorCode.CONTRACT_MISMATCH
+        assert exc_nan_proj.value.details.get("parity_code") == (
+            ParityErrorCode.CONTRACT_PARSE_ERROR.value
+        )
+
+    # 3. Fronteira cross_repo_parity.extract_arkhe_projection:
+    #    chave duplicada sombreando freeze_gate_status e literais NaN/Infinity
+    arkhe_dup_root = tmp_path / "arkhe_dup"
+    (arkhe_dup_root / "governance").mkdir(parents=True)
+    (arkhe_dup_root / "governance" / "usf-p7-contract.v1.json").write_text(
+        (
+            f'{{"views": {views_json}, '
+            '"authority_banner": {'
+            f'"security_authority_label": "{USF_NO_SECURITY_AUTHORITY_LABEL}", '
+            '"freeze_gate_status": "AUTHORIZED", '
+            f'"freeze_gate_status": "{USF_FREEZE_GATE_STATUS}"'
+            "}, "
+            '"fail_closed_policy": {'
+            '"ui_has_security_authority": false, '
+            '"allow_freeze_gate_override": false'
+            "}, "
+            f'"policy_engine_id": "{USF_POLICY_ENGINE_ID}", '
+            f'"original_rc4_source_127ed848": "{ORIGINAL_RC4_SOURCE_127ED848_STATUS}", '
+            f'"canonical_labs": {labs_json}}}'
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(UsfError) as exc_dup_arkhe:
+        extract_arkhe_projection(arkhe_dup_root, spec)
+    assert exc_dup_arkhe.value.code == ErrorCode.CONTRACT_MISMATCH
+    assert exc_dup_arkhe.value.details.get("parity_code") == (
+        ParityErrorCode.CONTRACT_PARSE_ERROR.value
+    )
+
+    for bad_num in ("NaN", "Infinity"):
+        arkhe_nan_root = tmp_path / f"arkhe_nan_{bad_num}"
+        (arkhe_nan_root / "governance").mkdir(parents=True)
+        (arkhe_nan_root / "governance" / "usf-p7-contract.v1.json").write_text(
+            f'{{"views": {views_json}, "extra_metric": {bad_num}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(UsfError) as exc_nan_arkhe:
+            extract_arkhe_projection(arkhe_nan_root, spec)
+        assert exc_nan_arkhe.value.code == ErrorCode.CONTRACT_MISMATCH
+        assert exc_nan_arkhe.value.details.get("parity_code") == (
+            ParityErrorCode.CONTRACT_PARSE_ERROR.value
+        )
+
+    # 4. Fronteira contracts.load_usf_schema_registry:
+    #    chave duplicada sombreando network_fetch_allowed e literais NaN/Infinity
+    reg_dup_dir = tmp_path / "reg_dup"
+    reg_dup_dir.mkdir()
+    (reg_dup_dir / "registry.json").write_text(
+        '{"network_fetch_allowed": true, "network_fetch_allowed": false, "schemas": []}',
+        encoding="utf-8",
+    )
+    with pytest.raises(UsfError) as exc_dup_reg:
+        load_usf_schema_registry(reg_dup_dir)
+    assert exc_dup_reg.value.code == ErrorCode.ARTIFACT_INTEGRITY_FAILURE
+
+    for bad_num in ("NaN", "Infinity"):
+        reg_nan_dir = tmp_path / f"reg_nan_{bad_num}"
+        reg_nan_dir.mkdir()
+        (reg_nan_dir / "registry.json").write_text(
+            f'{{"network_fetch_allowed": false, "contract_schema_count": {bad_num}, "schemas": []}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(UsfError) as exc_nan_reg:
+            load_usf_schema_registry(reg_nan_dir)
+        assert exc_nan_reg.value.code == ErrorCode.ARTIFACT_INTEGRITY_FAILURE

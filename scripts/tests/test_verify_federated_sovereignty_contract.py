@@ -8,6 +8,7 @@ import hashlib
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -251,6 +252,34 @@ class FederatedSovereigntyContractTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertTrue(any("sha-256" in err.lower() for err in result.errors), msg=result.errors)
 
+    def test_p02_rejects_non_strict_payload_hex(self) -> None:
+        raw_bytes = b'{"record":"strict-hex-check"}'
+        raw_hex = raw_bytes.hex()
+        raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        empty_sha256 = hashlib.sha256(b"").hexdigest()
+
+        bad_cases = [
+            ("internal_space", raw_hex[:8] + "  " + raw_hex[8:], raw_sha256),
+            ("internal_tab_newline", raw_hex[:8] + "\t\n" + raw_hex[8:], raw_sha256),
+            ("uppercase", raw_hex.upper(), raw_sha256),
+            ("spaces_decoding_to_empty", "    ", empty_sha256),
+        ]
+        for label, bad_payload_hex, matching_sha256 in bad_cases:
+            with self.subTest(case=label):
+                doc = _build_valid_p02()
+                doc["blocks"][0]["payload_hex"] = bad_payload_hex
+                doc["blocks"][0]["sha256"] = matching_sha256
+                doc["car_manifest_digest"] = vfsc.compute_p02_car_manifest_digest(doc)
+                result = vfsc.verify_credible_exit_car_bundle(doc, signing_key=TEST_P02_KEY)
+                self.assertFalse(
+                    result.ok,
+                    msg=f"payload_hex={bad_payload_hex!r} deveria ser rejeitado fail-closed",
+                )
+                self.assertTrue(
+                    any("payload_hex" in err for err in result.errors),
+                    msg=result.errors,
+                )
+
     def test_p02_rejects_non_monotonic_service_endpoint_transition(self) -> None:
         doc = _build_valid_p02()
         doc["endpoint_transition"]["sequence"] = doc["endpoint_transition"]["previous_sequence"]
@@ -448,6 +477,73 @@ class FederatedSovereigntyContractTests(unittest.TestCase):
         self.assertTrue(parsed["ok"])
         self.assertGreaterEqual(len(parsed["negative_probes"]), 8)
 
+    def test_cli_rejects_whitespace_in_p02_and_p03_key_hex(self) -> None:
+        ctx = _build_valid_p05_context()
+        bundle = {
+            "schema_version": vfsc.SCHEMA_VERSION_BUNDLE,
+            "p01_identity_binding": _build_valid_p01(),
+            "p02_credible_exit": _build_valid_p02(),
+            "p03_portable_attestation": _build_valid_p03(),
+            "p05_context_manifest": ctx,
+            "p05_action_envelope": _build_valid_p05_action(ctx),
+        }
+        p02_valid_hex = TEST_P02_KEY.hex()
+        p03_valid_hex = TEST_P03_KEY.hex()
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            bundle_path = Path(tmp_dir) / "bundle.json"
+            bundle_path.write_text(
+                json.dumps(bundle, ensure_ascii=False, allow_nan=False),
+                encoding="utf-8",
+            )
+
+            # Sanidade: CLI com chaves estritas passa.
+            self.assertEqual(
+                vfsc.main(
+                    [
+                        "--bundle",
+                        str(bundle_path),
+                        "--p02-key-hex",
+                        p02_valid_hex,
+                        "--p03-key-hex",
+                        p03_valid_hex,
+                        "--now-unix",
+                        str(TEST_NOW_UNIX),
+                    ]
+                ),
+                0,
+            )
+
+            bad_key_cases = [
+                ("p02_space", p02_valid_hex[:8] + " " + p02_valid_hex[8:], p03_valid_hex),
+                ("p02_tab", p02_valid_hex[:8] + "\t" + p02_valid_hex[8:], p03_valid_hex),
+                ("p02_newline", p02_valid_hex[:8] + "\n" + p02_valid_hex[8:], p03_valid_hex),
+                ("p02_only_spaces", "    ", p03_valid_hex),
+                ("p03_space", p02_valid_hex, p03_valid_hex[:8] + " " + p03_valid_hex[8:]),
+                ("p03_tab", p02_valid_hex, p03_valid_hex[:8] + "\t" + p03_valid_hex[8:]),
+                ("p03_newline", p02_valid_hex, p03_valid_hex[:8] + "\n" + p03_valid_hex[8:]),
+                ("p03_only_spaces", p02_valid_hex, "    "),
+            ]
+            for label, p02_arg, p03_arg in bad_key_cases:
+                with self.subTest(case=label):
+                    rc = vfsc.main(
+                        [
+                            "--bundle",
+                            str(bundle_path),
+                            "--p02-key-hex",
+                            p02_arg,
+                            "--p03-key-hex",
+                            p03_arg,
+                            "--now-unix",
+                            str(TEST_NOW_UNIX),
+                        ]
+                    )
+                    self.assertEqual(
+                        rc,
+                        1,
+                        msg=f"CLI deveria rejeitar chave com whitespace no caso {label}",
+                    )
+
     def test_script_enforces_strict_json_f01_and_run_self_check(self) -> None:
         """Verifica conformidade AACA/F0.1 (`allow_nan=False`, sem `json.loads` nu) e `run_self_check()`."""
         script_path = SCRIPTS_DIR / "verify_federated_sovereignty_contract.py"
@@ -506,6 +602,88 @@ class FederatedSovereigntyContractTests(unittest.TestCase):
             self.assertRaises(ValueError),
         ):
             vfsc.main(["--self-check", "--json"])
+
+    def test_p02_rejects_whitespace_and_uppercase_payload_hex(self) -> None:
+        """Garante rejeição fail-closed de payload_hex com espaços, somente espaços ou maiúsculo."""
+        base_p02 = _build_valid_p02()
+        valid_hex = base_p02["blocks"][0]["payload_hex"]
+        valid_sha = base_p02["blocks"][0]["sha256"]
+        empty_sha = hashlib.sha256(b"").hexdigest()
+
+        cases = [
+            ("whitespace_only", "    ", empty_sha),
+            ("internal_whitespace", f"{valid_hex[:4]}  {valid_hex[4:]}", valid_sha),
+            ("uppercase_hex", valid_hex.upper(), valid_sha),
+        ]
+        for label, bad_payload_hex, matching_sha in cases:
+            with self.subTest(case=label):
+                p02 = copy.deepcopy(base_p02)
+                p02["blocks"][0]["payload_hex"] = bad_payload_hex
+                p02["blocks"][0]["sha256"] = matching_sha
+                p02["car_manifest_digest"] = vfsc.compute_p02_car_manifest_digest(p02)
+                report = vfsc.verify_credible_exit_car_bundle(p02, signing_key=TEST_P02_KEY)
+                self.assertFalse(report.ok, msg=f"Caso {label} deveria falhar fechado")
+                self.assertEqual(report.verdict, "FAIL_CLOSED")
+                self.assertTrue(
+                    any("payload_hex" in e and "hexadecimal" in e for e in report.errors),
+                    msg=report.errors,
+                )
+
+    def test_cli_rejects_whitespace_and_uppercase_key_hex(self) -> None:
+        """Garante rejeição fail-closed de --p02-key-hex e --p03-key-hex com espaços ou maiúsculo."""
+        p01 = _build_valid_p01()
+        p02 = _build_valid_p02()
+        p03 = _build_valid_p03()
+        ctx = _build_valid_p05_context()
+        act = _build_valid_p05_action(ctx)
+        bundle = {
+            "schema_version": vfsc.SCHEMA_VERSION_BUNDLE,
+            "p01_identity_binding": p01,
+            "p02_credible_exit": p02,
+            "p03_portable_attestation": p03,
+            "p05_context_manifest": ctx,
+            "p05_action_envelope": act,
+        }
+        p02_hex = TEST_P02_KEY.hex()
+        p03_hex = TEST_P03_KEY.hex()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bundle_path = Path(tmpdir) / "bundle.json"
+            bundle_path.write_text(json.dumps(bundle, allow_nan=False), encoding="utf-8")
+
+            bad_cases = [
+                ("p02_whitespace_only", "    ", p03_hex),
+                ("p02_internal_whitespace", f"{p02_hex[:4]}  {p02_hex[4:]}", p03_hex),
+                ("p02_uppercase", p02_hex.upper(), p03_hex),
+                ("p03_whitespace_only", p02_hex, "    "),
+                ("p03_internal_whitespace", p02_hex, f"{p03_hex[:4]}  {p03_hex[4:]}"),
+                ("p03_uppercase", p02_hex, p03_hex.upper()),
+            ]
+            for label, k2, k3 in bad_cases:
+                with self.subTest(case=label):
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(SCRIPTS_DIR / "verify_federated_sovereignty_contract.py"),
+                            "--bundle",
+                            str(bundle_path),
+                            "--p02-key-hex",
+                            k2,
+                            "--p03-key-hex",
+                            k3,
+                            "--now-unix",
+                            str(TEST_NOW_UNIX),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        1,
+                        msg=f"Caso {label} deveria retornar 1 (stdout={proc.stdout!r}, stderr={proc.stderr!r})",
+                    )
+                    self.assertIn("chave hexadecimal inválida", proc.stderr)
 
 
 if __name__ == "__main__":
