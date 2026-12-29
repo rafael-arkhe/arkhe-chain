@@ -13023,3 +13023,25 @@ def test_validate_model_passport_normalizes_none_expressivity_invariant_to_arch_
 
     assert exc_info.value.reason == "invalid_expressivity_class"
     assert exc_info.value.invariant == "ARCH-G1"
+
+
+def test_model_passport_validation_error_normalizes_none_invariant() -> None:
+    """Teste consumidor fail-closed: ModelPassportValidationError normaliza invariant=None/vazio."""
+    import inspect
+
+    from arkhe_runtime.model_artifact_manifest import MODEL_ARTIFACT_INVARIANT
+    from arkhe_runtime.model_foundry_assurance import ModelPassportValidationError
+
+    sig = inspect.signature(ModelPassportValidationError.__init__)
+    invariant_annotation = str(sig.parameters["invariant"].annotation)
+    assert "None" in invariant_annotation
+
+    err_none = ModelPassportValidationError("falha sem invariante", invariant=None)
+    assert err_none.invariant == MODEL_ARTIFACT_INVARIANT
+    assert isinstance(err_none.invariant, str) and err_none.invariant.strip()
+
+    err_blank = ModelPassportValidationError("falha com invariante em branco", invariant="   ")
+    assert err_blank.invariant == MODEL_ARTIFACT_INVARIANT
+
+    err_arch = ModelPassportValidationError("falha ARCH-G1", invariant="ARCH-G1")
+    assert err_arch.invariant == "ARCH-G1"
