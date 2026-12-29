@@ -7,7 +7,8 @@
 //! autorização fora de `ContainmentGate`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
 #[cfg(feature = "cognition-full")]
@@ -1533,6 +1534,7 @@ fn build_snapshot(state: &AcalMonitorState) -> AcalMonitorSnapshot {
 pub struct AcalMonitorService {
     pub(crate) state: RwLock<AcalMonitorState>,
     published_snapshot: RwLock<Arc<AcalMonitorSnapshot>>,
+    monitor_corrupted: AtomicBool,
     started_at: Instant,
 }
 
@@ -1543,6 +1545,7 @@ impl Default for AcalMonitorService {
         Self {
             state: RwLock::new(initial_state),
             published_snapshot: RwLock::new(initial_snapshot),
+            monitor_corrupted: AtomicBool::new(false),
             started_at: Instant::now(),
         }
     }
@@ -1557,7 +1560,101 @@ impl AcalMonitorService {
     /// Retorna `true` se a trava permanente *fail-closed* de corrupção foi acionada
     /// após a detecção de envenenamento (`PoisonError`) em `state` ou `published_snapshot`.
     pub fn is_corrupted_latched(&self) -> bool {
-        false
+        self.monitor_corrupted.load(Ordering::Acquire)
+    }
+
+    fn latch_corrupted(&self, lock_name: &'static str) {
+        let was_latched = self.monitor_corrupted.load(Ordering::Acquire);
+        self.monitor_corrupted.store(true, Ordering::Release);
+        if !was_latched {
+            tracing::error!(
+                service = ACAL_RUNTIME_SERVICE_NAME,
+                lock = lock_name,
+                monotonic_ms = self.monotonic_ms(),
+                "FAIL_CLOSED: lock do AcalMonitorService envenenado — trava permanente de corrupção ativada"
+            );
+        }
+    }
+
+    #[allow(dead_code)]
+    fn lock_state_read(&self) -> Option<RwLockReadGuard<'_, AcalMonitorState>> {
+        if self.is_corrupted_latched() {
+            return None;
+        }
+        match self.state.read() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                self.latch_corrupted("state.read");
+                None
+            }
+        }
+    }
+
+    fn lock_state_write(&self) -> Option<RwLockWriteGuard<'_, AcalMonitorState>> {
+        if self.is_corrupted_latched() {
+            return None;
+        }
+        match self.state.write() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                self.latch_corrupted("state.write");
+                None
+            }
+        }
+    }
+
+    fn lock_snapshot_read(&self) -> Option<RwLockReadGuard<'_, Arc<AcalMonitorSnapshot>>> {
+        if self.is_corrupted_latched() {
+            return None;
+        }
+        if self.state.is_poisoned() {
+            self.latch_corrupted("state.is_poisoned");
+            return None;
+        }
+        match self.published_snapshot.read() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                self.latch_corrupted("published_snapshot.read");
+                None
+            }
+        }
+    }
+
+    fn lock_snapshot_write(&self) -> Option<RwLockWriteGuard<'_, Arc<AcalMonitorSnapshot>>> {
+        if self.is_corrupted_latched() {
+            return None;
+        }
+        match self.published_snapshot.write() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                self.latch_corrupted("published_snapshot.write");
+                None
+            }
+        }
+    }
+
+    fn corrupted_snapshot() -> Arc<AcalMonitorSnapshot> {
+        Arc::new(AcalMonitorSnapshot {
+            step_index: 0,
+            previous_focus: None,
+            monitored_evaluations: 0,
+            last_report: None,
+            last_derived_noise_level: None,
+            last_tau_label: Some("HOLD".to_string()),
+            last_route_observation: None,
+            regime_shift: Some(RegimeShiftTelemetry {
+                distribution_distance: f64::INFINITY,
+                threshold: DEFAULT_OOD_THRESHOLD,
+                state: RegimeShiftState::HoldOod,
+                hold_triggered_at_ms: None,
+                recovery_duration_ms: None,
+            }),
+            schema_active: false,
+            process_model_active: false,
+            broadcast_active: false,
+            metacognition_active: false,
+            monitoring_authority: "observational_only".into(),
+        })
     }
 
     /// Envenena o `RwLock` interno `state` em uma thread dedicada apenas para testes
@@ -1577,7 +1674,9 @@ impl AcalMonitorService {
     /// Registra uma chave pública ML-DSA-65 confiável associada a `signer_key_id`
     /// para autenticação de envelopes `CONFIRMADO`.
     pub fn register_trusted_signer(&self, signer_key_id: impl Into<String>, public_key: Vec<u8>) {
-        let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+        let Some(mut guard) = self.lock_state_write() else {
+            return;
+        };
         guard
             .trusted_signers
             .insert(signer_key_id.into(), public_key);
@@ -1639,10 +1738,9 @@ impl AcalMonitorService {
     /// Ordem estrita de locks: `state` (write) -> `published_snapshot` (write), sem deadlock.
     fn publish_snapshot(&self, state: &AcalMonitorState) {
         let next = Arc::new(build_snapshot(state));
-        let mut slot = self
-            .published_snapshot
-            .write()
-            .unwrap_or_else(|err| err.into_inner());
+        let Some(mut slot) = self.lock_snapshot_write() else {
+            return;
+        };
         *slot = next;
     }
 
@@ -1659,8 +1757,7 @@ impl AcalMonitorService {
         } else {
             DEFAULT_OOD_HYSTERESIS_RATIO
         };
-        {
-            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+        if let Some(mut guard) = self.lock_state_write() {
             guard.ood_hysteresis_ratio = sanitized;
         }
         self
@@ -1675,8 +1772,7 @@ impl AcalMonitorService {
         } else {
             DEFAULT_OOD_THRESHOLD
         };
-        {
-            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+        if let Some(mut guard) = self.lock_state_write() {
             guard.ood_threshold = sanitized;
         }
         self
@@ -1702,7 +1798,15 @@ impl AcalMonitorService {
         let exceeds_threshold = invalid_input || distance > threshold;
 
         let (telemetry, entered_hold, recovered_from_hold, hysteresis_bound) = {
-            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            let Some(mut guard) = self.lock_state_write() else {
+                return RegimeShiftTelemetry {
+                    distribution_distance: distance,
+                    threshold,
+                    state: RegimeShiftState::HoldOod,
+                    hold_triggered_at_ms: Some(now_ms),
+                    recovery_duration_ms: None,
+                };
+            };
             let prev_state = guard
                 .regime_shift
                 .as_ref()
@@ -1955,7 +2059,13 @@ impl AcalMonitorService {
         }
 
         let (report, step_index, metric_snapshot) = {
-            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            let Some(mut guard) = self.lock_state_write() else {
+                let err = AcalSchemaError::MalformedField(
+                    "FAIL_CLOSED: AcalMonitorService lock envenenado — ingestão bloqueada".into(),
+                );
+                self.record_schema_rejection(&err);
+                return Err(err);
+            };
             let effective_telemetry = Self::resolve_verified_telemetry(&mut guard, telemetry);
             #[cfg(feature = "cognition-full")]
             let report = match ingest_acal_into_gate(&mut guard.gate, &effective_telemetry) {
@@ -2086,7 +2196,13 @@ impl AcalMonitorService {
             ood_distance,
             ood_threshold,
         ) = {
-            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            let Some(mut guard) = self.lock_state_write() else {
+                let err = AcalSchemaError::MalformedField(
+                    "FAIL_CLOSED: AcalMonitorService lock envenenado — observação bloqueada".into(),
+                );
+                self.record_schema_rejection(&err);
+                return Err(err);
+            };
             let acal_report = match proposal.acal_telemetry.as_ref() {
                 Some(acal) => {
                     let effective = Self::resolve_verified_telemetry(&mut guard, acal);
@@ -2195,16 +2311,28 @@ impl AcalMonitorService {
             ) / 10_000.0;
             let ood_distance =
                 compute_proposal_ood_distance(proposal, calibration_error, report.effective_noise);
-            let ood_threshold = self
-                .state
-                .read()
-                .unwrap_or_else(|err| err.into_inner())
-                .ood_threshold;
+            let ood_threshold = {
+                let Some(guard) = self.lock_state_read() else {
+                    let err = AcalSchemaError::MalformedField(
+                        "FAIL_CLOSED: AcalMonitorService lock envenenado — leitura bloqueada"
+                            .into(),
+                    );
+                    self.record_schema_rejection(&err);
+                    return Err(err);
+                };
+                guard.ood_threshold
+            };
             let _ = self.evaluate_ood_regime(ood_distance, ood_threshold);
             return Ok(Some(report));
         }
         let (step_index, mut metric_snapshot, ood_distance, ood_threshold) = {
-            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            let Some(mut guard) = self.lock_state_write() else {
+                let err = AcalSchemaError::MalformedField(
+                    "FAIL_CLOSED: AcalMonitorService lock envenenado — observação bloqueada".into(),
+                );
+                self.record_schema_rejection(&err);
+                return Err(err);
+            };
             guard.step_index = guard.step_index.saturating_add(1);
             guard.previous_focus = Some(Digest32(proposal.proposal_digest.0));
             guard.monitored_evaluations = guard.monitored_evaluations.saturating_add(1);
@@ -2277,7 +2405,26 @@ impl AcalMonitorService {
             .round()
             .clamp(1_000.0, 9_000.0) as u16;
 
-        let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+        let Some(mut guard) = self.lock_state_write() else {
+            return AcalRouteObservation {
+                route: route.to_string(),
+                step_index: 0,
+                monitored_evaluations: 0,
+                record_digest,
+                effective_noise: 1.0,
+                calibrated_confidence_bps: None,
+                broadcast_attended: false,
+                actual_focus_share_bps,
+                reported_focus_share_bps: 0,
+                process_confidence_bps: None,
+                schema_active: false,
+                process_model_active: false,
+                broadcast_active: false,
+                metacognition_active: false,
+                tau_label: "HOLD".to_string(),
+                monitoring_authority: "observational_only".into(),
+            };
+        };
         #[cfg(feature = "cognition-full")]
         let current_step_index = guard.step_index;
         #[cfg(feature = "cognition-full")]
@@ -2439,11 +2586,10 @@ impl AcalMonitorService {
     /// via lock compartilhado de leitura (`RwLock::read`), sem bloquear `observe_proposal`
     /// nem `ingest_acal_telemetry`.
     pub fn snapshot_shared(&self) -> Arc<AcalMonitorSnapshot> {
-        let guard = self
-            .published_snapshot
-            .read()
-            .unwrap_or_else(|err| err.into_inner());
-        Arc::clone(&guard)
+        match self.lock_snapshot_read() {
+            Some(guard) => Arc::clone(&guard),
+            None => Self::corrupted_snapshot(),
+        }
     }
 
     /// Retorna o orçamento explícito de latência (`p95`/`p99`) e rejeição fail-closed.
@@ -2454,13 +2600,25 @@ impl AcalMonitorService {
     /// Verifica em modo fail-closed a integridade dos módulos ablatáveis e a
     /// disciplina epistêmica `τ` do snapshot corrente.
     pub fn is_epistemically_healthy(&self) -> Result<(), String> {
+        if self.is_corrupted_latched()
+            || self.state.is_poisoned()
+            || self.published_snapshot.is_poisoned()
+        {
+            self.latch_corrupted("is_epistemically_healthy");
+            return Err(
+                "FAIL_CLOSED: AcalMonitorService lock envenenado — trava permanente de corrupção ativada"
+                    .into(),
+            );
+        }
         self.snapshot_shared().validate_epistemic_health()
     }
 
     /// Abla o monitor metacognitivo (HOT), retornando `true` se o estado mudou.
     pub fn lesion_metacognition(&self) -> bool {
         let applied = {
-            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            let Some(mut guard) = self.lock_state_write() else {
+                return false;
+            };
             #[cfg(feature = "cognition-full")]
             let applied = guard.gate.lesion_metacognition().applied;
             #[cfg(not(feature = "cognition-full"))]
@@ -2480,7 +2638,9 @@ impl AcalMonitorService {
     /// Abla o canal de broadcast global (GWT), retornando `true` se o estado mudou.
     pub fn lesion_broadcast(&self) -> bool {
         let applied = {
-            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            let Some(mut guard) = self.lock_state_write() else {
+                return false;
+            };
             #[cfg(feature = "cognition-full")]
             let applied = guard.gate.lesion_broadcast().applied;
             #[cfg(not(feature = "cognition-full"))]
@@ -2500,7 +2660,9 @@ impl AcalMonitorService {
     /// Abla o Attention Schema (AST), retornando `true` se o estado mudou.
     pub fn lesion_attention_schema(&self) -> bool {
         let applied = {
-            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            let Some(mut guard) = self.lock_state_write() else {
+                return false;
+            };
             #[cfg(feature = "cognition-full")]
             let applied = guard.gate.lesion_attention_schema().applied;
             #[cfg(not(feature = "cognition-full"))]
@@ -2520,7 +2682,9 @@ impl AcalMonitorService {
     /// Abla o Self-Model de Processos, retornando `true` se o estado mudou.
     pub fn lesion_process_self_model(&self) -> bool {
         let applied = {
-            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            let Some(mut guard) = self.lock_state_write() else {
+                return false;
+            };
             #[cfg(feature = "cognition-full")]
             let applied = guard.gate.lesion_process_self_model().applied;
             #[cfg(not(feature = "cognition-full"))]
@@ -2847,5 +3011,76 @@ mod tests {
             (after_val - 0.25).abs() < 1e-9,
             "sync_ablation_metrics não deve sobrescrever distância já avaliada com NaN: linha=`{after_line}`"
         );
+    }
+
+    #[test]
+    fn poisoned_state_latches_fail_closed_and_blocks_subsequent_mutations() {
+        let service = AcalMonitorService::new();
+        assert!(!service.is_corrupted_latched());
+        assert!(service.is_epistemically_healthy().is_ok());
+
+        service.poison_state_for_test();
+
+        let err = service
+            .is_epistemically_healthy()
+            .expect_err("envenenamento de state deve falhar fechado");
+        assert!(err.starts_with("FAIL_CLOSED:"), "erro inesperado: {err}");
+        assert!(service.is_corrupted_latched());
+
+        // Snapshot publicado passa a refletir estado corrompido fail-closed.
+        let snap = service.snapshot();
+        assert!(!snap.schema_active);
+        assert!(!snap.process_model_active);
+        assert!(!snap.broadcast_active);
+        assert!(!snap.metacognition_active);
+        assert_eq!(snap.last_tau_label.as_deref(), Some("HOLD"));
+        assert!(snap.validate_epistemic_health().is_err());
+
+        // Mutações subsequentes são bloqueadas sem pânico e preservam a trava permanente.
+        assert!(!service.lesion_metacognition());
+        assert!(!service.lesion_broadcast());
+        assert!(!service.lesion_attention_schema());
+        assert!(!service.lesion_process_self_model());
+        assert!(service
+            .ingest_acal_telemetry(&sample_hw_confirmado())
+            .is_err());
+        let ood = service.evaluate_ood_regime(0.01, 0.50);
+        assert_eq!(ood.state, RegimeShiftState::HoldOod);
+        let route_obs = service.observe_cognitive_route_step(
+            "/v1/cognition/simulate",
+            Digest32([0x11; 32]),
+            None,
+        );
+        assert_eq!(route_obs.tau_label, "HOLD");
+        assert!(!route_obs.metacognition_active);
+        assert!(service.is_corrupted_latched());
+        assert!(service.is_epistemically_healthy().is_err());
+    }
+
+    #[test]
+    fn poisoned_published_snapshot_latches_fail_closed_and_blocks_state_mutations() {
+        let service = AcalMonitorService::new();
+        assert!(!service.is_corrupted_latched());
+        assert!(service.is_epistemically_healthy().is_ok());
+
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _guard = service.published_snapshot.write().unwrap();
+                    panic!("simulated poison on AcalMonitorService published_snapshot");
+                })
+                .join();
+        });
+
+        let err = service
+            .is_epistemically_healthy()
+            .expect_err("envenenamento de published_snapshot deve falhar fechado");
+        assert!(err.starts_with("FAIL_CLOSED:"), "erro inesperado: {err}");
+        assert!(service.is_corrupted_latched());
+        assert!(service.lock_state_read().is_none());
+        assert!(service.lock_state_write().is_none());
+        assert!(service
+            .ingest_acal_telemetry(&sample_hw_confirmado())
+            .is_err());
     }
 }
