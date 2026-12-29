@@ -261,7 +261,8 @@ mod js_bindings_legacy {
     }
 
     pub(super) fn canonicalize_gguf_json_inner(json: &str) -> Result<String, String> {
-        let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let v =
+            arkhe_verify_core::parse_json_str_no_duplicate_keys(json).map_err(|e| e.to_string())?;
         let bytes = arkhe_verify_core::gguf::canonical::canonicalize_metadata(&v)
             .map_err(|e| e.to_string())?;
         Ok(hex::encode(bytes))
@@ -273,7 +274,8 @@ mod js_bindings_legacy {
     }
 
     pub(super) fn canonicalize_c2pa_json_inner(json: &str) -> Result<String, String> {
-        let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let v =
+            arkhe_verify_core::parse_json_str_no_duplicate_keys(json).map_err(|e| e.to_string())?;
         let bytes =
             arkhe_verify_core::c2pa::claim::canonicalize_claim_v2(&v).map_err(|e| e.to_string())?;
         Ok(hex::encode(bytes))
@@ -290,8 +292,8 @@ mod js_bindings_legacy {
         issuer: &str,
         alg: &str,
     ) -> Result<String, String> {
-        let claim: serde_json::Value =
-            serde_json::from_str(claim_json).map_err(|e| e.to_string())?;
+        let claim = arkhe_verify_core::parse_json_str_no_duplicate_keys(claim_json)
+            .map_err(|e| e.to_string())?;
         let payload = arkhe_verify_core::c2pa::signature::signing_payload(&claim, kid, issuer, alg)
             .map_err(|e| e.to_string())?;
         Ok(hex::encode(payload))
