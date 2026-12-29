@@ -77,13 +77,21 @@ _CONTEND_ACTIONS = frozenset({"CONSUME", "CONTEND", "FAILURE", "REJECTED", "TIME
 _DISTRESS_ACTIONS = frozenset({"DISTRESS_SIGNAL", "DISTRESS", "REQUEST_CAPACITY"})
 
 
-def _clamp_weight(value: float) -> float:
+def _require_finite_float(name: str, value: Any) -> float:
     if isinstance(value, (bool, np.bool_)):
-        raise ValueError(f"peso social inválido (booleano proibido): {value!r}")
-    numeric = float(value)
+        raise ValueError(f"{name} não pode ser bool (recebido: {value!r})")
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} deve ser número finito (recebido: {value!r})") from exc
     if not math.isfinite(numeric):
-        raise ValueError(f"peso social inválido (não finito): {value!r}")
-    return max(MIN_COOPERATION_WEIGHT, min(MAX_COOPERATION_WEIGHT, numeric))
+        raise ValueError(f"{name} deve ser número finito (recebido: {value!r})")
+    return numeric
+
+
+def _clamp_weight(value: float) -> float:
+    numeric = _require_finite_float("weight", value)
+    return float(max(MIN_COOPERATION_WEIGHT, min(MAX_COOPERATION_WEIGHT, numeric)))
 
 
 def _is_valid_receipt_hash(value: Any) -> bool:
@@ -851,6 +859,7 @@ class TheoryOfMind:
         *,
         signal: str | None = None,
     ) -> dict[str, Any]:
+        load_value = _require_finite_float("load", load)
         posterior = self.beliefs.get(agent_id, np.full(3, 1.0 / 3.0))
         cleaned_action = str(action).strip().upper()
         decoded_signal_action: str | None = None
@@ -875,7 +884,7 @@ class TheoryOfMind:
                 dtype=float,
             )
         else:
-            high = load >= 0.7 or cleaned_action in _DISTRESS_ACTIONS
+            high = load_value >= 0.7 or cleaned_action in _DISTRESS_ACTIONS
             likelihood = np.array(
                 [_LIKELIHOOD[intent][0 if high else 1] for intent in INTENTS],
                 dtype=float,
@@ -961,7 +970,13 @@ class TheoryOfMind:
         peer_weights: Mapping[str, float] | None = None,
     ) -> str | None:
         """Seleciona o par de maior peso de cooperação dentre pares não isolados."""
-        weights = dict(peer_weights) if peer_weights is not None else self.cooperation_weights()
+        if peer_weights is not None:
+            weights = {
+                peer_id: _require_finite_float(f"peer_weights[{peer_id!r}]", raw_weight)
+                for peer_id, raw_weight in peer_weights.items()
+            }
+        else:
+            weights = self.cooperation_weights()
         pool = list(candidate_peers) if candidate_peers is not None else sorted(weights.keys())
         best_peer: str | None = None
         best_weight = 0.0
@@ -969,7 +984,10 @@ class TheoryOfMind:
             edge = self.topology_edges.get(peer_id)
             if edge is not None and edge.isolated:
                 continue
-            weight = float(weights.get(peer_id, DEFAULT_COOPERATION_WEIGHT))
+            weight = _require_finite_float(
+                f"peer_weights[{peer_id!r}]",
+                weights.get(peer_id, DEFAULT_COOPERATION_WEIGHT),
+            )
             if weight > best_weight:
                 best_weight = weight
                 best_peer = peer_id
