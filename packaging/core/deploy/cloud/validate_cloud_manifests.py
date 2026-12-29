@@ -2094,6 +2094,35 @@ def main() -> int:
                 "BYPASSRLS or alter roles"
             )
 
+    sql_analytics_role_rpc_path = (
+        CLOUD_DIR / "migrations" / "20261228000015_revenue_analytics_role_and_mrr_rpc.sql"
+    )
+    if not sql_analytics_role_rpc_path.is_file():
+        errors.append("missing migration: 20261228000015_revenue_analytics_role_and_mrr_rpc.sql")
+    else:
+        sql_analytics_role_rpc = sql_analytics_role_rpc_path.read_text(encoding="utf-8")
+        for token in [
+            "SET LOCAL lock_timeout",
+            "arkhe_cloud_billing_analytics_refresh",
+            "NOLOGIN NOSUPERUSER NOBYPASSRLS",
+            "REVOKE ALL ON public.mv_tenant_mrr_monthly FROM PUBLIC, arkhe_cloud_billing_app",
+            "REVOKE ALL ON public.mv_tenant_retention_cohort_monthly FROM PUBLIC, arkhe_cloud_billing_app",
+            "DROP VIEW IF EXISTS public.v_tenant_mrr_monthly",
+            "CREATE OR REPLACE FUNCTION public.arkhe_query_tenant_mrr_monthly",
+            "SECURITY DEFINER",
+            "SET search_path = pg_catalog, public",
+            "arkhe_assert_tenant()",
+            "BETWEEN p_from AND p_to",
+            "generate_series(",
+            "REVOKE ALL ON FUNCTION public.arkhe_refresh_revenue_analytics_mvs() FROM PUBLIC, arkhe_cloud_billing_app",
+            "GRANT EXECUTE ON FUNCTION public.arkhe_refresh_revenue_analytics_mvs() TO arkhe_cloud_billing_analytics_refresh",
+        ]:
+            if token not in sql_analytics_role_rpc:
+                errors.append(
+                    "20261228000015_revenue_analytics_role_and_mrr_rpc.sql missing required "
+                    f"analytics/security invariant: {token}"
+                )
+
     migrations_dir = CLOUD_DIR / "migrations"
     errors.extend(check_migration_prefixes(migrations_dir))
     actual_checksums: dict[str, str] = {}
