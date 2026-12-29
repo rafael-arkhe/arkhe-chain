@@ -743,6 +743,12 @@ contract SafetyPlane is ISafetyPlaneV5 {
             }
         }
 
+        (bool leashZombieOk, bytes32 leashZombieReason) =
+            _verifyEpQuorumLeashAndZombie(proposalHash, req.riskTier, minRiskTier);
+        if (!leashZombieOk) {
+            return (false, leashZombieReason);
+        }
+
         return (true, ReasonCodes.APPROVED);
     }
 
@@ -762,28 +768,89 @@ contract SafetyPlane is ISafetyPlaneV5 {
     }
 
     /// @inheritdoc ISafetyPlaneV5
+    /// @notice Ancora prova `LEASH full-chain` (`R-I36`) e metadados `Zombie` (`R-I37`) em modo fail-closed.
     function anchorEpQuorumLeashAndZombie(
         bytes32 proposalHash,
         LeashFullChainProof calldata leashProof,
         ZombieBoundMetadata calldata zombieBound
     ) external override {
-        // Stub Commit 1: validação on-chain R-I36..R-I37 será implementada no Commit 2.
+        if (
+            !isEpQuorumApprover(msg.sender)
+                && !canPerformContainment(msg.sender, ContainmentDomain.PROPOSAL_AND_ATTENDANT)
+                && (triumvirateConfigured || msg.sender != admin)
+        ) {
+            revert Unauthorized();
+        }
+        if (proposalHash == bytes32(0)) revert InvalidProposalHash();
+        if (permanentSafetyVeto[proposalHash]) revert SignedVetoIrreversible(proposalHash);
+
+        EpQuorumState storage req = _epQuorumRequests[proposalHash];
+        if (!req.exists) revert EpQuorumNotFound(proposalHash);
+        if (req.revoked) revert EpQuorumAlreadyRevoked(proposalHash);
+
+        if (
+            !leashProof.fullChainVerified || leashProof.rootBeaconHash == bytes32(0)
+                || leashProof.tipBeaconHash == bytes32(0) || leashProof.chainCommitmentHash == bytes32(0)
+                || leashProof.chainDepth == 0 || leashProof.leashEpoch == 0 || leashProof.attestedAt == 0
+                || leashProof.expiresAt <= leashProof.attestedAt
+        ) {
+            revert InvalidLeashFullChainProof(proposalHash);
+        }
+        // forge-lint: disable-next-line(block-timestamp)
+        if (uint256(leashProof.attestedAt) > block.timestamp + uint256(MAX_HEARTBEAT_FUTURE_SKEW_SECONDS)) {
+            revert InvalidLeashFullChainProof(proposalHash);
+        }
+        // forge-lint: disable-next-line(block-timestamp)
+        if (block.timestamp > uint256(leashProof.expiresAt)) {
+            revert InvalidLeashFullChainProof(proposalHash);
+        }
+
+        if (
+            zombieBound.maxZombieTtlSecs == 0 || zombieBound.maxZombieTtlSecs > EP_QUORUM_MAX_ZOMBIE_TTL
+                || zombieBound.maxZombieProcesses > EP_QUORUM_MAX_ZOMBIE_PROCESSES
+                || zombieBound.observedZombieCount > zombieBound.maxZombieProcesses
+                || zombieBound.boundCommitmentHash == bytes32(0) || !zombieBound.failClosedReaperArmed
+        ) {
+            revert InvalidZombieBoundMetadata(proposalHash);
+        }
+
+        // Conversão segura para uint64 (timestamp Unix).
         // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 anchoredAt = uint64(block.timestamp);
         _epQuorumLeashAnchors[proposalHash] = EpQuorumLeashZombieAnchor({
             anchored: true,
             revoked: false,
             leashProof: leashProof,
             zombieBound: zombieBound,
             anchoredBy: msg.sender,
-            anchoredAt: uint64(block.timestamp)
+            anchoredAt: anchoredAt
         });
+
+        emit EpQuorumLeashZombieAnchored(
+            proposalHash,
+            leashProof.chainCommitmentHash,
+            zombieBound.boundCommitmentHash,
+            leashProof.leashEpoch,
+            leashProof.expiresAt,
+            zombieBound.maxZombieTtlSecs,
+            msg.sender
+        );
     }
 
     /// @inheritdoc ISafetyPlaneV5
-    function revokeEpQuorumLeashAnchor(bytes32 proposalHash, bytes32 reasonCode) external override {
-        // Stub Commit 1: validação on-chain R-I36..R-I37 será implementada no Commit 2.
-        _epQuorumLeashAnchors[proposalHash].revoked = true;
-        emit EpQuorumLeashZombieRevoked(proposalHash, msg.sender, reasonCode);
+    /// @notice Revoga imediatamente a ancoragem `LEASH`/`Zombie` (fail-closed, domínio `PROPOSAL_AND_ATTENDANT`).
+    function revokeEpQuorumLeashAnchor(bytes32 proposalHash, bytes32 reasonCode)
+        external
+        override
+        onlyDomainGuardianOrWarden(ContainmentDomain.PROPOSAL_AND_ATTENDANT)
+    {
+        EpQuorumLeashZombieAnchor storage anchor = _epQuorumLeashAnchors[proposalHash];
+        if (!anchor.anchored) revert EpQuorumLeashAnchorNotFound(proposalHash);
+        if (anchor.revoked) revert EpQuorumLeashAnchorRevoked(proposalHash);
+
+        anchor.revoked = true;
+        bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.REJECTED_EP_QUORUM_LEASH_INVALID : reasonCode;
+        emit EpQuorumLeashZombieRevoked(proposalHash, msg.sender, effectiveReason);
     }
 
     /// @inheritdoc ISafetyPlaneV5
@@ -794,6 +861,50 @@ contract SafetyPlane is ISafetyPlaneV5 {
         returns (EpQuorumLeashZombieAnchor memory)
     {
         return _epQuorumLeashAnchors[proposalHash];
+    }
+
+    function _verifyEpQuorumLeashAndZombie(bytes32 proposalHash, EpQuorumRiskTier reqTier, EpQuorumRiskTier minRiskTier)
+        private
+        view
+        returns (bool, bytes32)
+    {
+        EpQuorumLeashZombieAnchor memory anchor = _epQuorumLeashAnchors[proposalHash];
+        bool requireAnchor =
+            epQuorumLeashEnforced && (reqTier == EpQuorumRiskTier.CRITICAL || minRiskTier == EpQuorumRiskTier.CRITICAL);
+        if (!requireAnchor && !anchor.anchored) {
+            return (true, ReasonCodes.APPROVED);
+        }
+        if (!anchor.anchored) {
+            return (false, ReasonCodes.REJECTED_EP_QUORUM_LEASH_REQUIRED);
+        }
+        if (anchor.revoked) {
+            return (false, ReasonCodes.REJECTED_EP_QUORUM_LEASH_INVALID);
+        }
+
+        LeashFullChainProof memory leash = anchor.leashProof;
+        if (
+            !leash.fullChainVerified || leash.rootBeaconHash == bytes32(0) || leash.tipBeaconHash == bytes32(0)
+                || leash.chainCommitmentHash == bytes32(0) || leash.chainDepth == 0 || leash.leashEpoch == 0
+                || leash.attestedAt == 0 || leash.expiresAt <= leash.attestedAt
+        ) {
+            return (false, ReasonCodes.REJECTED_EP_QUORUM_LEASH_INVALID);
+        }
+        // forge-lint: disable-next-line(block-timestamp)
+        if (block.timestamp < uint256(leash.attestedAt) || block.timestamp > uint256(leash.expiresAt)) {
+            return (false, ReasonCodes.REJECTED_EP_QUORUM_LEASH_EXPIRED);
+        }
+
+        ZombieBoundMetadata memory zombie = anchor.zombieBound;
+        if (
+            zombie.maxZombieTtlSecs == 0 || zombie.maxZombieTtlSecs > EP_QUORUM_MAX_ZOMBIE_TTL
+                || zombie.maxZombieProcesses > EP_QUORUM_MAX_ZOMBIE_PROCESSES
+                || zombie.observedZombieCount > zombie.maxZombieProcesses || zombie.boundCommitmentHash == bytes32(0)
+                || !zombie.failClosedReaperArmed
+        ) {
+            return (false, ReasonCodes.REJECTED_EP_QUORUM_ZOMBIE_BOUND_VIOLATION);
+        }
+
+        return (true, ReasonCodes.APPROVED);
     }
 
     function _thresholdForTier(EpQuorumRiskTier riskTier) private pure returns (uint8) {
