@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "23257703f6cb9fcc5766c86869acc1b0fe102c889424e6df9a07193d37bc8c11"
+    "manifest_content_sha256": "b7bb702ffe643118ae997516e8bae6f9c001f61bf1de75474ae025ee4d430aa1"
   },
   "interfaces": [
     {
@@ -368,8 +368,8 @@
           "id": "core-python-sdk",
           "path": "packaging/core/sdk/arkhe_sdk.py",
           "kind": "python-sdk",
-          "sha256": "b756922fc8f9643900d08f350bbc68df6060b5184f602831646dc00fa61a4ee6",
-          "size_bytes": 12463
+          "sha256": "11dd595b577cb7841f61268605cc830e58d042576478492fe2d5f5b6c3c12e0f",
+          "size_bytes": 13159
         },
         {
           "id": "cognition-rust-sdk",

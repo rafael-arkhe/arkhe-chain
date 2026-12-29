@@ -4039,19 +4039,33 @@ async fn federation_blocks_authority_token_when_acal_monitor_lock_poisoned() {
 
     let (cfg, gateway_key, _, _, rt_key, _) = spawn_mesh(false, false).await;
 
-    // 1. Envenena o lock interno `state` do AcalMonitorService e comprova bloqueio fail-closed.
-    let monitor_state_poisoned = Arc::new(AcalMonitorService::new());
-    monitor_state_poisoned.poison_state_lock_for_test();
-
-    let health_err = monitor_state_poisoned
-        .is_epistemically_healthy()
-        .expect_err("lock state envenenado deve falhar fechado em is_epistemically_healthy");
+    // 1. Envenena o lock interno `state` do AcalMonitorService e comprova trava permanente fail-closed.
+    let monitor = Arc::new(AcalMonitorService::new());
     assert!(
-        health_err.contains("FAIL_CLOSED"),
-        "erro de saúde epistêmica deve conter FAIL_CLOSED: {health_err}"
+        !monitor.is_corrupted_latched(),
+        "trava fail-closed deve iniciar desligada em monitor saudável"
+    );
+    assert!(
+        monitor.is_epistemically_healthy().is_ok(),
+        "monitor recém-criado deve estar epistemicamente saudável"
     );
 
-    let degraded_snap = monitor_state_poisoned.snapshot_shared();
+    // Envenena o RwLock interno `state` simulando panic durante seção crítica.
+    monitor.poison_state_for_test();
+
+    let health_err = monitor
+        .is_epistemically_healthy()
+        .expect_err("lock envenenado deve forçar is_epistemically_healthy() a falhar fechado");
+    assert!(
+        health_err.starts_with("FAIL_CLOSED:"),
+        "erro de integridade deve iniciar com prefixo FAIL_CLOSED:: {health_err}"
+    );
+    assert!(
+        monitor.is_corrupted_latched(),
+        "trava permanente monitor_corrupted deve permanecer ativa após detecção de PoisonError"
+    );
+
+    let degraded_snap = monitor.snapshot_shared();
     assert!(
         !degraded_snap.schema_active
             && !degraded_snap.process_model_active
@@ -4065,16 +4079,14 @@ async fn federation_blocks_authority_token_when_acal_monitor_lock_poisoned() {
         "snapshot_shared com lock state envenenado deve reportar HOLD"
     );
     assert!(
-        monitor_state_poisoned
-            .verify_authority_eligibility()
-            .is_err(),
+        monitor.verify_authority_eligibility().is_err(),
         "verify_authority_eligibility deve falhar fechado com lock state envenenado"
     );
 
     let audit_sink = Arc::new(InMemoryCorrelatedAuditSink::new());
     let coordinator = FederationCoordinator::try_new(cfg.clone())
         .unwrap()
-        .with_acal_monitor(monitor_state_poisoned)
+        .with_acal_monitor(monitor.clone())
         .with_audit_sink(audit_sink.clone());
 
     let gate = test_gate();
@@ -4105,15 +4117,15 @@ async fn federation_blocks_authority_token_when_acal_monitor_lock_poisoned() {
         )
         .await
         .expect_err(
-            "lock state envenenado no AcalMonitorService deve recusar AuthorityToken em modo fail-closed",
+            "lock envenenado em AcalMonitorService deve recusar emissão de AuthorityToken em modo fail-closed",
         );
 
     match err {
         FederationError::ContractRejected { stage, reason } => {
             assert_eq!(stage, "acal_monitor");
             assert!(
-                reason.contains("FAIL_CLOSED"),
-                "motivo deve indicar FAIL_CLOSED para lock envenenado: {reason}"
+                reason.contains("FAIL_CLOSED:"),
+                "motivo da rejeição deve preservar diagnóstico FAIL_CLOSED:: {reason}"
             );
         }
         other => panic!("esperava ContractRejected em acal_monitor, obteve {other:?}"),
@@ -4121,7 +4133,7 @@ async fn federation_blocks_authority_token_when_acal_monitor_lock_poisoned() {
     assert_eq!(
         exec_calls.load(Ordering::SeqCst),
         0,
-        "executor não pode ser acionado quando lock do AcalMonitorService está envenenado"
+        "executor não pode ser acionado quando AcalMonitorService está corrompido"
     );
     assert_eq!(store.kinds(), vec!["federation-blocked"]);
 
@@ -4132,13 +4144,14 @@ async fn federation_blocks_authority_token_when_acal_monitor_lock_poisoned() {
     verify_correlated_audit_record(&audit_records[0], &rt_key.verifying_key())
         .expect("CorrelatedAuditRecord emitido pelo portão ACAL deve estar assinado");
 
+    // Falha crítica de lock envenenado aciona quarentena local e impede recuperação.
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
     let active_order = coordinator
         .active_quarantine(now_unix)
-        .expect("lock ACAL envenenado deve ativar quarantine_state local");
+        .expect("envenenamento do AcalMonitorService deve ativar quarentena local");
     assert!(
         active_order.order_id.starts_with("acal-q-"),
         "ordem de quarentena ACAL deve usar prefixo acal-q-: {}",
@@ -4152,7 +4165,7 @@ async fn federation_blocks_authority_token_when_acal_monitor_lock_poisoned() {
                 ..
             })
         ),
-        "recuperação de quarentena deve falhar fechado enquanto lock do monitor permanecer envenenado"
+        "recuperação de quarentena deve falhar fechado enquanto trava permanente estiver ativa"
     );
 
     let err_subsequent = coordinator
@@ -4173,7 +4186,7 @@ async fn federation_blocks_authority_token_when_acal_monitor_lock_poisoned() {
     );
     assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
 
-    // 2. Envenena o lock interno `published_snapshot` e comprova o mesmo bloqueio fail-closed.
+    // 2. Envenena o lock interno `published_snapshot` e comprova a mesma trava permanente fail-closed.
     let monitor_pub_poisoned = Arc::new(AcalMonitorService::new());
     monitor_pub_poisoned.poison_published_snapshot_lock_for_test();
 
@@ -4181,8 +4194,12 @@ async fn federation_blocks_authority_token_when_acal_monitor_lock_poisoned() {
         "lock published_snapshot envenenado deve falhar fechado em is_epistemically_healthy",
     );
     assert!(
-        pub_health_err.contains("FAIL_CLOSED"),
-        "erro de saúde epistêmica deve conter FAIL_CLOSED: {pub_health_err}"
+        pub_health_err.starts_with("FAIL_CLOSED:"),
+        "erro de saúde epistêmica deve iniciar com FAIL_CLOSED:: {pub_health_err}"
+    );
+    assert!(
+        monitor_pub_poisoned.is_corrupted_latched(),
+        "trava permanente monitor_corrupted deve permanecer ativa após envenenamento de published_snapshot"
     );
 
     let pub_degraded_snap = monitor_pub_poisoned.snapshot_shared();
@@ -4229,8 +4246,8 @@ async fn federation_blocks_authority_token_when_acal_monitor_lock_poisoned() {
         FederationError::ContractRejected { stage, reason } => {
             assert_eq!(stage, "acal_monitor");
             assert!(
-                reason.contains("FAIL_CLOSED"),
-                "motivo deve indicar FAIL_CLOSED para published_snapshot envenenado: {reason}"
+                reason.contains("FAIL_CLOSED:"),
+                "motivo deve indicar FAIL_CLOSED: para published_snapshot envenenado: {reason}"
             );
         }
         other => panic!("esperava ContractRejected em acal_monitor, obteve {other:?}"),
