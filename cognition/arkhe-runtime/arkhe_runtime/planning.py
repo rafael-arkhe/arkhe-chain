@@ -6,6 +6,7 @@ consume these numbers and may refuse the argmax.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -56,13 +57,50 @@ def _always_allowed_for_anchor(
     return _check
 
 
+def _require_finite_float(value: object, field_name: str) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{field_name} must be a finite number, not bool")
+    if not isinstance(value, (int, float, np.number)):
+        raise ValueError(f"{field_name} must be a finite number, got {type(value).__name__}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{field_name} must be finite")
+    return fval
+
+
+def _is_finite_number(value: object) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return False
+    if not isinstance(value, (int, float, np.number)):
+        return False
+    return math.isfinite(float(value))
+
+
+def _require_finite_vector(vector: object, field_name: str) -> np.ndarray:
+    if not isinstance(vector, np.ndarray):
+        obj = np.asarray(vector, dtype=object)
+        if any(isinstance(x, (bool, np.bool_)) for x in obj.flat):
+            raise ValueError(f"{field_name} must contain finite numbers, not bool")
+    raw = np.asarray(vector)
+    if raw.dtype == np.bool_:
+        raise ValueError(f"{field_name} must contain finite numbers, not bool")
+    arr = np.asarray(raw, dtype=float)
+    if arr.size == 0 or not np.all(np.isfinite(arr)):
+        raise ValueError(f"{field_name} must be non-empty and contain only finite values")
+    return arr
+
+
 def _critical_purge_precondition(ctx: Mapping[str, Any]) -> bool:
     if ctx.get("anchor") != "CRITICAL_STRESS":
         return False
     telemetry = ctx.get("telemetry")
     if isinstance(telemetry, Mapping):
-        cpu = float(telemetry.get("cpu_usage", 100.0))
-        latency = float(telemetry.get("network_latency", 500.0))
+        raw_cpu = telemetry.get("cpu_usage", 100.0)
+        raw_latency = telemetry.get("network_latency", 500.0)
+        if not _is_finite_number(raw_cpu) or not _is_finite_number(raw_latency):
+            return False
+        cpu = float(raw_cpu)
+        latency = float(raw_latency)
         if cpu < 85.0 and latency < 300.0:
             return False
     return True
@@ -72,8 +110,13 @@ def _optimize_congestion_precondition(ctx: Mapping[str, Any]) -> bool:
     if ctx.get("anchor") not in ("NOMINAL_ACTIVE", "NOMINAL_IDLE"):
         return False
     telemetry = ctx.get("telemetry")
-    if isinstance(telemetry, Mapping) and float(telemetry.get("cpu_usage", 0.0)) >= 95.0:
-        return False
+    if isinstance(telemetry, Mapping):
+        raw_cpu = telemetry.get("cpu_usage", 0.0)
+        raw_latency = telemetry.get("network_latency", 0.0)
+        if not _is_finite_number(raw_cpu) or not _is_finite_number(raw_latency):
+            return False
+        if float(raw_cpu) >= 95.0:
+            return False
     return True
 
 
@@ -161,6 +204,7 @@ def compute_receipt_utility_adjustment(
     weight: float = 15.0,
 ) -> float:
     """Calcula ajuste de utilidade baseado nos desfechos de recibos `ReceiptAnchored` recordados."""
+    weight_val = _require_finite_float(weight, "weight")
     if not recalled_receipts:
         return 0.0
 
@@ -183,17 +227,18 @@ def compute_receipt_utility_adjustment(
         )
         outcome = str("APPROVED" if raw_outcome is None else raw_outcome).upper()
         reward = item.get("reward") if isinstance(item, Mapping) else getattr(item, "reward", None)
+        validated_reward = _require_finite_float(reward, "reward") if reward is not None else None
         if outcome == "REJECTED_BY_ACTION_GATE":
-            adjustment -= weight * 3.0
+            adjustment -= weight_val * 3.0
         elif outcome.startswith("REJECTED") or outcome in ("VETO", "VETOED", "FAILED"):
-            adjustment -= weight * 1.5
+            adjustment -= weight_val * 1.5
         elif outcome in ("APPROVED", "SUCCESS"):
-            if reward is not None:
-                rewards.append(float(reward))
+            if validated_reward is not None:
+                rewards.append(validated_reward)
 
     if rewards:
         avg_reward = sum(rewards) / len(rewards)
-        adjustment += float(np.clip(avg_reward, -1.0, 1.0)) * weight
+        adjustment += float(np.clip(avg_reward, -1.0, 1.0)) * weight_val
 
     # Aplica pequena penalidade de repetição imediata para ações exploratórias recém-ancoradas.
     last_item = recalled_receipts[-1]
@@ -203,8 +248,10 @@ def compute_receipt_utility_adjustment(
         else getattr(last_item, "action", None)
     )
     if last_action == action_name and action_name == "COLLECT_METRICS":
-        adjustment -= weight * 0.75
+        adjustment -= weight_val * 0.75
 
+    if not math.isfinite(adjustment):
+        raise ValueError("receipt utility adjustment must be finite")
     return float(adjustment)
 
 
@@ -220,14 +267,18 @@ class PlanningCore:
         )
         self._spec_by_name = {spec.name: spec for spec in self.primitive_actions}
         self.actions_pool = actions_pool or _DEFAULT_POOL
-        self.discount = float(discount)
+        self.discount = _require_finite_float(discount, "discount")
 
     @staticmethod
     def _one_step_utility(action: dict, p_stress: float) -> float:
-        p_normal = 1.0 - p_stress
-        return float(
-            p_stress * action["utility_matrix"][0] + p_normal * action["utility_matrix"][1]
-        )
+        p_stress_val = _require_finite_float(p_stress, "p_stress")
+        u_stress = _require_finite_float(action["utility_matrix"][0], "utility_matrix[0]")
+        u_normal = _require_finite_float(action["utility_matrix"][1], "utility_matrix[1]")
+        p_normal = 1.0 - p_stress_val
+        utility = float(p_stress_val * u_stress + p_normal * u_normal)
+        if not math.isfinite(utility):
+            raise ValueError("one-step utility must be finite")
+        return utility
 
     def _rollout_utility(
         self,
@@ -239,19 +290,25 @@ class PlanningCore:
         transition_model=None,
         action_embeddings: dict | None = None,
     ) -> tuple[float, float, list[float]]:
-        p_stress_0 = float(np.clip(np.mean(np.abs(latent)), 0.0, 1.0))
+        latent_arr = _require_finite_vector(latent, "latent_state_vector")
+        discount_val = _require_finite_float(discount, "discount")
+        p_stress_0 = float(np.clip(np.mean(np.abs(latent_arr)), 0.0, 1.0))
         immediate = self._one_step_utility(action, p_stress_0)
         total = immediate
         rollout_utilities = [float(immediate)]
-        cur_latent = latent
+        cur_latent = latent_arr
         cur_action_name = action["name"]
 
         for depth in range(1, horizon):
             embed = action_embeddings.get(cur_action_name) if action_embeddings else None
             if transition_model is not None:
-                cur_latent = transition_model.predict(cur_latent, action_embedding=embed)
+                cur_latent = _require_finite_vector(
+                    transition_model.predict(cur_latent, action_embedding=embed),
+                    "rollout_latent",
+                )
             else:
-                stress_bias = float(np.tanh(action["utility_matrix"][0] / 120.0))
+                u0 = _require_finite_float(action["utility_matrix"][0], "utility_matrix[0]")
+                stress_bias = float(np.tanh(u0 / 120.0))
                 scale = float(np.clip(0.95 - 0.10 * stress_bias, 0.5, 1.1))
                 cur_latent = np.clip(cur_latent * scale, -1.0, 1.0)
             p_stress = float(np.clip(np.mean(np.abs(cur_latent)), 0.0, 1.0))
@@ -261,7 +318,9 @@ class PlanningCore:
             )
             step_utility = self._one_step_utility(best_next, p_stress)
             rollout_utilities.append(float(step_utility))
-            total += (discount**depth) * step_utility
+            total += (discount_val**depth) * step_utility
+            if not math.isfinite(total):
+                raise ValueError("rollout expected utility must be finite")
             cur_action_name = best_next["name"]
 
         return float(total), float(immediate), rollout_utilities
@@ -278,10 +337,12 @@ class PlanningCore:
         telemetry: Mapping[str, Any] | None = None,
         recalled_receipts: Sequence[Any] | None = None,
     ) -> dict:
-        latent = np.asarray(latent_state_vector, dtype=float)
+        latent = _require_finite_vector(latent_state_vector, "latent_state_vector")
         latent_intensity = float(np.clip(np.mean(np.abs(latent)), 0.0, 1.0))
         effective_horizon = max(1, int(horizon))
-        effective_discount = self.discount if discount is None else float(discount)
+        effective_discount = (
+            self.discount if discount is None else _require_finite_float(discount, "discount")
+        )
 
         context: dict[str, Any] = {
             "anchor": cognitive_anchor,
@@ -324,11 +385,15 @@ class PlanningCore:
                 transition_model=transition_model,
                 action_embeddings=action_embeddings,
             )
+            expected_utility = float(expected + receipt_adj)
+            immediate_utility = float(immediate + receipt_adj)
+            if not (math.isfinite(expected_utility) and math.isfinite(immediate_utility)):
+                raise ValueError("plan utilities must be finite")
             plans.append(
                 {
                     "action": action["name"],
-                    "expected_utility": float(expected + receipt_adj),
-                    "immediate_utility": float(immediate + receipt_adj),
+                    "expected_utility": expected_utility,
+                    "immediate_utility": immediate_utility,
                     "receipt_adjustment": float(receipt_adj),
                     "precondition_met": True,
                     "probability_stress": latent_intensity,
