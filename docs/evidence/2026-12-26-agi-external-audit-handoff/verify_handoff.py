@@ -7,6 +7,7 @@ import json
 import math
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -69,9 +70,22 @@ DOC_COUNT_CROSS_CHECK_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """Constrói objeto JSON em O(1) amortizado por chave rejeitando duplicatas e colisões NFC (`unicodedata.normalize("NFC", key)`) (F0.1)."""
     obj: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
     for key, value in pairs:
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                f"chave JSON com UTF-8 inválido/surrogate proibida (F0.1): {key!r}"
+            ) from exc
+        nfc_key = unicodedata.normalize("NFC", key)
         if key in obj:
             raise ValueError(f"chave JSON duplicada detectada (F0.1): {key!r}")
+        if nfc_key in seen_nfc:
+            raise ValueError(
+                f"colisão de chaves JSON após normalização NFC detectada (F0.1): {nfc_key!r}"
+            )
+        seen_nfc.add(nfc_key)
         obj[key] = value
     return obj
 
@@ -83,21 +97,49 @@ def _reject_non_finite_json_constant(token: str) -> Any:
 
 def _parse_strict_finite_float(token: str) -> float:
     """Converte literal numérico JSON em float finito O(1), rejeitando overflow IEEE-754 (F0.1)."""
-    raise NotImplementedError("implementação pendente (F0.1)")
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(
+            f"literal numérico JSON não-finito (overflow IEEE-754) proibido (F0.1): {token!r}"
+        )
+    return val
 
 
 def _validate_decoded_utf8_iterative(value: Any) -> None:
     """Valida iterativamente em O(N) que todas as strings (chaves e valores) são UTF-8 válidas (F0.1)."""
-    raise NotImplementedError("implementação pendente (F0.1)")
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "string JSON decodificada com surrogate/UTF-8 inválido proibida (F0.1)"
+                ) from exc
+        elif isinstance(current, dict):
+            for key, val in current.items():
+                stack.append(key)
+                stack.append(val)
+        elif isinstance(current, list):
+            stack.extend(current)
 
 
 def _strict_json_loads(raw: str) -> Any:
-    """Parser JSON estrito 100% stdlib (F0.1): rejeita chaves duplicadas e NaN/Infinity."""
-    return json.loads(
+    """Parser JSON estrito 100% stdlib (F0.1): rejeita duplicatas/colisões NFC, NaN/Infinity, overflow IEEE-754 e surrogates UTF-16."""
+    try:
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError("entrada JSON com UTF-8 inválido/surrogate proibida (F0.1)") from exc
+
+    parsed = json.loads(
         raw,
         object_pairs_hook=_reject_duplicate_json_keys,
         parse_constant=_reject_non_finite_json_constant,
+        parse_float=_parse_strict_finite_float,
     )
+    _validate_decoded_utf8_iterative(parsed)
+    return parsed
 
 
 def sha256_file(path: Path) -> str:
