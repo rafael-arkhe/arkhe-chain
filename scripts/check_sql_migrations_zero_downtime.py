@@ -901,6 +901,102 @@ def _extract_execute_sql_fragments(stmt_text: str) -> list[str]:
     return fragments
 
 
+def _extract_dropped_columns_anywhere(stmt_text: str) -> list[str]:
+    """Extrai colunas removidas por `ALTER TABLE ... DROP [COLUMN]` mesmo após prefixos PL/pgSQL."""
+    masked = _mask_string_literals(stmt_text)
+    match = ALTER_TABLE_SEARCH_RE.search(masked)
+    if not match:
+        return []
+    return _extract_dropped_columns(masked[match.start() :])
+
+
+def _lint_do_block(
+    filename: str,
+    stmt: Statement,
+    *,
+    allowed: set[str],
+    lock_timeout_scope: LockTimeoutScope,
+    reported_missing_lock_timeout: bool,
+) -> tuple[list[LintFinding], bool]:
+    """Audita blocos PostgreSQL DO $$ ... $$ quanto a DDL sem lock_timeout e DROP COLUMN."""
+    body = _extract_do_block_body(stmt.text)
+    if not body:
+        return [], reported_missing_lock_timeout
+
+    findings: list[LintFinding] = []
+    inner_scope: LockTimeoutScope = lock_timeout_scope
+    reported_lt = reported_missing_lock_timeout
+
+    for inner_stmt in _strip_comments_and_split_statements(body):
+        inner_text = inner_stmt.text
+        masked_inner = _mask_string_literals(inner_text)
+
+        parsed_lt = _parse_positive_lock_timeout(inner_text, allow_inline=True)
+        if parsed_lt is not None and parsed_lt[0] > 0:
+            inner_scope = parsed_lt[1]
+            reported_lt = False
+        elif (
+            RESET_LOCK_TIMEOUT_RE.search(masked_inner)
+            or SET_LOCK_TIMEOUT_INLINE_RE.search(inner_text)
+            or SET_CONFIG_LOCK_TIMEOUT_RE.search(inner_text)
+        ):
+            inner_scope = "none"
+            reported_lt = False
+
+        has_ddl = bool(DDL_STATEMENT_RE.search(masked_inner))
+        dropped_columns: list[str] = []
+        if RULE_UNSAFE_DROP_COLUMN not in allowed and ALTER_TABLE_SEARCH_RE.search(masked_inner):
+            dropped_columns.extend(_extract_dropped_columns_anywhere(inner_text))
+
+        for frag in _extract_execute_sql_fragments(inner_text):
+            for dyn_stmt in _strip_comments_and_split_statements(frag):
+                if CREATE_ROUTINE_RE.search(dyn_stmt.text):
+                    continue
+                normalized_dyn = FORMAT_PLACEHOLDER_RE.sub("__fmt_ident__", dyn_stmt.text)
+                if DDL_STATEMENT_RE.search(_mask_string_literals(normalized_dyn)):
+                    has_ddl = True
+                if RULE_UNSAFE_DROP_COLUMN not in allowed:
+                    dropped_columns.extend(_extract_dropped_columns_anywhere(normalized_dyn))
+
+        if (
+            has_ddl
+            and inner_scope == "none"
+            and not reported_lt
+            and RULE_MISSING_LOCK_TIMEOUT not in allowed
+        ):
+            findings.append(
+                LintFinding(
+                    file=filename,
+                    line=stmt.start_line,
+                    rule=RULE_MISSING_LOCK_TIMEOUT,
+                    message=(
+                        "Bloco DO executa DDL sem 'SET [LOCAL|SESSION] lock_timeout' ou "
+                        "set_config('lock_timeout', ...) ativo com valor positivo (> 0ms) "
+                        "antes da sentença, podendo bloquear tráfego em produção."
+                    ),
+                )
+            )
+            reported_lt = True
+
+        for dropped_col in dropped_columns:
+            findings.append(
+                LintFinding(
+                    file=filename,
+                    line=stmt.start_line,
+                    rule=RULE_UNSAFE_DROP_COLUMN,
+                    message=(
+                        f"Bloco DO executa `ALTER TABLE ... DROP [COLUMN]` na coluna "
+                        f"`{dropped_col}`, exigindo evidência explícita de fase contract do ciclo "
+                        "expand-and-contract (adicione `-- zero-downtime-allow: UNSAFE_DROP_COLUMN "
+                        "(<justificativa da fase contract/expand>)` após remover todas as "
+                        "referências ativas na aplicação)."
+                    ),
+                )
+            )
+
+    return findings, reported_lt
+
+
 def _update_active_indexes(
     filename: str,
     raw_sql: str,
@@ -932,7 +1028,7 @@ def lint_migration_text(
     findings: list[LintFinding] = list(pragma_findings)
     active_indexes: dict[str, str] = dict(prior_indexes) if prior_indexes is not None else {}
 
-    lock_timeout_active = False
+    lock_timeout_scope: LockTimeoutScope = "none"
     reported_missing_lock_timeout = False
 
     created_mvs: dict[str, int] = {}
@@ -942,21 +1038,39 @@ def lint_migration_text(
     for stmt in statements:
         text = stmt.text
 
-        # Definições de funções/triggers e blocos DO $$...$$ (ex.: backfill paginado) não são DDL/DML simples de topo.
-        if CREATE_ROUTINE_RE.search(text) or DO_BLOCK_RE.search(text):
+        # Definições de funções/procedimentos/triggers não são DDL/DML simples de topo.
+        if CREATE_ROUTINE_RE.search(text):
             continue
 
-        parsed_lock_timeout_ms = _parse_positive_lock_timeout_ms(text)
-        if parsed_lock_timeout_ms is not None and parsed_lock_timeout_ms > 0:
-            lock_timeout_active = True
+        # Blocos DO $$ ... $$ são auditados quanto a DDL sem lock_timeout e DROP COLUMN (direto ou via EXECUTE).
+        if DO_BLOCK_RE.search(text):
+            do_findings, reported_missing_lock_timeout = _lint_do_block(
+                filename,
+                stmt,
+                allowed=allowed,
+                lock_timeout_scope=lock_timeout_scope,
+                reported_missing_lock_timeout=reported_missing_lock_timeout,
+            )
+            findings.extend(do_findings)
+            continue
+
+        if _is_transaction_end(text):
+            if lock_timeout_scope == "local":
+                lock_timeout_scope = "none"
+                reported_missing_lock_timeout = False
+            continue
+
+        parsed_lock_timeout = _parse_positive_lock_timeout(text)
+        if parsed_lock_timeout is not None and parsed_lock_timeout[0] > 0:
+            lock_timeout_scope = parsed_lock_timeout[1]
             reported_missing_lock_timeout = False
         elif RESET_LOCK_TIMEOUT_RE.search(text) or SET_LOCK_TIMEOUT_RE.search(text):
-            lock_timeout_active = False
+            lock_timeout_scope = "none"
             reported_missing_lock_timeout = False
 
         if (
             DDL_STATEMENT_RE.search(text)
-            and not lock_timeout_active
+            and lock_timeout_scope == "none"
             and not reported_missing_lock_timeout
             and RULE_MISSING_LOCK_TIMEOUT not in allowed
         ):
