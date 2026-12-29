@@ -199,6 +199,14 @@ impl StripeCheckoutConfig {
         Ok(())
     }
 
+    /// Valida a configuração do Stripe Checkout considerando o [`crate::RuntimeEnvironment`].
+    ///
+    /// Em [`crate::RuntimeEnvironment::Production`], rejeita fail-closed chaves de teste
+    /// (`sk_test_`, `rk_test_`, `pk_test_`) e exige chave live (`sk_live_` ou `rk_live_`).
+    pub fn validate_in(&self, env: crate::RuntimeEnvironment) -> anyhow::Result<()> {
+        self.validate_for_environment(env.is_production())
+    }
+
     /// Return the Stripe Price ID configured for a commercial tier (`starter`, `pro`, `enterprise`).
     pub fn price_id_for_tier(&self, tier: &str) -> Option<&str> {
         match tier {
@@ -2331,42 +2339,63 @@ mod tests {
             let mut cfg = base.clone();
             cfg.secret_key = live_key.into();
             assert!(
+                cfg.validate_in(crate::RuntimeEnvironment::Production)
+                    .is_ok(),
+                "esperava chave live '{live_key}' aceita em produção via validate_in"
+            );
+            assert!(
                 cfg.validate_for_environment(true).is_ok(),
-                "esperava chave live '{live_key}' aceita em produção"
+                "esperava chave live '{live_key}' aceita em produção via validate_for_environment"
             );
         }
 
-        // Chaves de teste ou sem prefixo live são bloqueadas em produção (fail-closed).
+        // Chaves de teste, publicáveis ou sem prefixo live são bloqueadas em produção (fail-closed).
         for bad_prod_key in [
             "sk_test_12345",
             "rk_test_12345",
+            "pk_test_12345",
+            "pk_live_12345",
             "whsec_12345",
             "mock_local_key",
             "sk_live_",
             "rk_live_",
+            "arbitrary_non_stripe_key",
         ] {
             let mut cfg = base.clone();
             cfg.secret_key = bad_prod_key.into();
-            let err = cfg
+            let err_in = cfg
+                .validate_in(crate::RuntimeEnvironment::Production)
+                .expect_err("chave não-live deve falhar em produção via validate_in");
+            let err_env = cfg
                 .validate_for_environment(true)
-                .expect_err("chave não-live deve falhar em produção");
-            let msg = err.to_string();
-            assert!(
-                msg.contains("FAIL_CLOSED"),
-                "erro de produção para '{bad_prod_key}' deve indicar FAIL_CLOSED, obteve: {msg}"
-            );
-            if !matches!(bad_prod_key, "sk_live_" | "rk_live_") {
+                .expect_err("chave não-live deve falhar em produção via validate_for_environment");
+            for msg in [err_in.to_string(), err_env.to_string()] {
                 assert!(
-                    !msg.contains(bad_prod_key),
-                    "mensagem de erro não deve vazar o segredo Stripe"
+                    msg.contains("FAIL_CLOSED"),
+                    "erro de produção para '{bad_prod_key}' deve indicar FAIL_CLOSED, obteve: {msg}"
                 );
+                if !matches!(bad_prod_key, "sk_live_" | "rk_live_") {
+                    assert!(
+                        !msg.contains(bad_prod_key),
+                        "mensagem de erro não deve vazar o segredo Stripe: {msg}"
+                    );
+                }
             }
         }
 
-        // Em ambiente não-produtivo, chaves de teste e mocks locais continuam aceitos.
+        // Em ambiente não-produtivo (development/staging), chaves de teste e mocks locais continuam aceitos.
         for dev_key in ["sk_test_12345", "rk_test_12345", "mock_local_key"] {
             let mut cfg = base.clone();
             cfg.secret_key = dev_key.into();
+            assert!(
+                cfg.validate_in(crate::RuntimeEnvironment::Development)
+                    .is_ok(),
+                "development deve aceitar '{dev_key}'"
+            );
+            assert!(
+                cfg.validate_in(crate::RuntimeEnvironment::Staging).is_ok(),
+                "staging deve aceitar '{dev_key}'"
+            );
             assert!(
                 cfg.validate_for_environment(false).is_ok(),
                 "esperava chave '{dev_key}' aceita fora de produção"
@@ -2405,6 +2434,16 @@ mod tests {
                 assert!(
                     !msg.contains(pk.trim()),
                     "mensagem de erro não deve vazar a chave configurada"
+                );
+            }
+            for env in [
+                crate::RuntimeEnvironment::Development,
+                crate::RuntimeEnvironment::Staging,
+                crate::RuntimeEnvironment::Production,
+            ] {
+                assert!(
+                    cfg.validate_in(env).is_err(),
+                    "validate_in({env}) também deve rejeitar chave publicável '{pk}'"
                 );
             }
             assert!(

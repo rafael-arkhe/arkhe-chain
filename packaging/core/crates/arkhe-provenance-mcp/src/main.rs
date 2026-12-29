@@ -46,54 +46,6 @@ fn load_pricing_boot_config(
     })
 }
 
-fn load_stripe_checkout_config_with<F>(
-    lookup: F,
-) -> anyhow::Result<Option<arkhe_platform::StripeCheckoutConfig>>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    match lookup("ARKHE_STRIPE_SECRET_KEY") {
-        Some(secret_key) if !secret_key.is_empty() => {
-            let allowed_redirect_origins: Vec<String> =
-                lookup("ARKHE_BILLING_ALLOWED_REDIRECT_ORIGINS")
-                    .or_else(|| lookup("ARKHE_BILLING_ALLOWED_ORIGINS"))
-                    .unwrap_or_default()
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
-            let require_price = |env_name: &str| -> anyhow::Result<String> {
-                lookup(env_name)
-                    .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "{env_name} is required when ARKHE_STRIPE_SECRET_KEY is configured"
-                        )
-                    })
-            };
-            let cfg = arkhe_platform::StripeCheckoutConfig {
-                api_base_url: lookup("ARKHE_STRIPE_API_BASE_URL")
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or_else(|| arkhe_platform::DEFAULT_STRIPE_API_BASE_URL.into()),
-                secret_key,
-                allowed_redirect_origins,
-                starter_price_id: require_price("ARKHE_STRIPE_PRICE_STARTER")?,
-                pro_price_id: require_price("ARKHE_STRIPE_PRICE_PRO")?,
-                enterprise_price_id: require_price("ARKHE_STRIPE_PRICE_ENTERPRISE")?,
-            };
-            let pool_cfg = arkhe_provenance_mcp::PgPoolConfig::from_lookup(&lookup);
-            let runtime_env =
-                arkhe_sql::pool::RuntimeDbEnv::from_env_value(pool_cfg.runtime_env.as_deref());
-            let is_production = runtime_env == arkhe_sql::pool::RuntimeDbEnv::Production;
-            cfg.validate_for_environment(is_production)?;
-            Ok(Some(cfg))
-        }
-        _ => Ok(None),
-    }
-}
-
 #[derive(Parser)]
 #[command(name = "arkhe-provenance-mcp")]
 struct Cli {
@@ -382,7 +334,7 @@ async fn main() -> anyhow::Result<()> {
                 }
                 _ => None,
             };
-            let stripe_checkout = load_stripe_checkout_config_with(|key| std::env::var(key).ok())?;
+            let stripe_checkout = arkhe_provenance_mcp::load_stripe_checkout_config_from_env()?;
             let stripe_client: Option<std::sync::Arc<dyn arkhe_provenance_mcp::StripeApiClient>> =
                 match &stripe_checkout {
                     Some(cfg) => Some(std::sync::Arc::new(
@@ -898,8 +850,10 @@ mod tests {
                 "pk_live_51abc",
             ] {
                 let vars = build_env(env_val, bad_key);
-                let err = load_stripe_checkout_config_with(|k| vars.get(k).cloned())
-                    .expect_err("startup em produção deve rejeitar chave Stripe não-live/pk_*");
+                let err = arkhe_provenance_mcp::load_stripe_checkout_config_from_lookup(|k| {
+                    vars.get(k).cloned()
+                })
+                .expect_err("startup em produção deve rejeitar chave Stripe não-live/pk_*");
                 let msg = err.to_string();
                 assert!(
                     msg.contains("FAIL_CLOSED"),
@@ -911,9 +865,11 @@ mod tests {
             for live_key in ["sk_live_51prod", "rk_live_51prod"] {
                 let vars = build_env(env_val, live_key);
                 assert!(
-                    load_stripe_checkout_config_with(|k| vars.get(k).cloned())
-                        .expect("startup em produção deve aceitar chave live")
-                        .is_some(),
+                    arkhe_provenance_mcp::load_stripe_checkout_config_from_lookup(|k| {
+                        vars.get(k).cloned()
+                    })
+                    .expect("startup em produção deve aceitar chave live")
+                    .is_some(),
                     "esperava StripeCheckoutConfig preenchida para '{live_key}'"
                 );
             }
@@ -923,14 +879,21 @@ mod tests {
         for dev_env in ["development", "staging"] {
             for test_key in ["sk_test_51dev", "rk_test_51dev"] {
                 let vars = build_env(Some(dev_env), test_key);
-                assert!(load_stripe_checkout_config_with(|k| vars.get(k).cloned())
+                assert!(
+                    arkhe_provenance_mcp::load_stripe_checkout_config_from_lookup(|k| {
+                        vars.get(k).cloned()
+                    })
                     .expect("startup não-produtivo deve aceitar chave de teste")
-                    .is_some());
+                    .is_some()
+                );
             }
 
             let vars_pk = build_env(Some(dev_env), "pk_test_51dev");
             assert!(
-                load_stripe_checkout_config_with(|k| vars_pk.get(k).cloned()).is_err(),
+                arkhe_provenance_mcp::load_stripe_checkout_config_from_lookup(|k| {
+                    vars_pk.get(k).cloned()
+                })
+                .is_err(),
                 "startup em {dev_env} deve rejeitar chave publicável pk_test_ como secret_key"
             );
         }
