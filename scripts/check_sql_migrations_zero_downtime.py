@@ -37,7 +37,9 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+LockTimeoutScope = Literal["none", "local", "session"]
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = "2"
@@ -222,7 +224,11 @@ SET_LOCK_TIMEOUT_RE = re.compile(
     re.IGNORECASE,
 )
 SET_LOCK_TIMEOUT_STMT_RE = re.compile(
-    r"^\s*SET\s+(?:(?:LOCAL|SESSION)\s+)?\"?lock_timeout\"?\s*(?:=|TO)\s*(?P<value>.+?)\s*$",
+    r"^\s*SET\s+(?:(?P<scope>LOCAL|SESSION)\s+)?\"?lock_timeout\"?\s*(?:=|TO)\s*(?P<value>.+?)\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+SET_LOCK_TIMEOUT_INLINE_RE = re.compile(
+    r"\bSET\s+(?:(?P<scope>LOCAL|SESSION)\s+)?\"?lock_timeout\"?\s*(?:=|TO)\s*(?P<value>[^;]+?)\s*$",
     re.IGNORECASE | re.DOTALL,
 )
 SET_CONFIG_LOCK_TIMEOUT_RE = re.compile(
@@ -233,6 +239,14 @@ SET_CONFIG_LOCK_TIMEOUT_RE = re.compile(
 )
 RESET_LOCK_TIMEOUT_RE = re.compile(
     r"^\s*RESET\s+(?:\"?lock_timeout\"?|ALL)\b",
+    re.IGNORECASE,
+)
+ROLLBACK_TO_SAVEPOINT_RE = re.compile(
+    r"^\s*ROLLBACK\s+(?:(?:WORK|TRANSACTION)\s+)?TO\b",
+    re.IGNORECASE,
+)
+TRANSACTION_END_RE = re.compile(
+    r"^\s*(?:COMMIT|END|ROLLBACK)(?:\s+(?:WORK|TRANSACTION))?(?:\s+AND\s+(?:NO\s+)?CHAIN)?\s*$",
     re.IGNORECASE,
 )
 LOCK_TIMEOUT_VALUE_RE = re.compile(
@@ -315,10 +329,6 @@ DO_EXECUTE_RE = re.compile(r"\bEXECUTE\b(?!\s+(?:FUNCTION|PROCEDURE)\b)", re.IGN
 DO_FORMAT_CALL_RE = re.compile(r"^\s*format\s*\(", re.IGNORECASE)
 FORMAT_SPECIFIER_RE = re.compile(r"%(?:\d+\$)?[IsL]")
 ALTER_TABLE_INLINE_RE = re.compile(r"\bALTER\s+TABLE\b", re.IGNORECASE)
-INLINE_SET_LOCK_TIMEOUT_RE = re.compile(
-    r"\bSET\s+(?:(?:LOCAL|SESSION)\s+)?\"?lock_timeout\"?\s*(?:=|TO)\s*.+$",
-    re.IGNORECASE | re.DOTALL,
-)
 INLINE_RESET_LOCK_TIMEOUT_RE = re.compile(
     r"\bRESET\s+(?:\"?lock_timeout\"?|ALL)\b",
     re.IGNORECASE,
@@ -740,17 +750,49 @@ def _parse_lock_timeout_duration_ms(raw_value: str) -> int | None:
     return ms_int if ms_int > 0 else None
 
 
-def _parse_positive_lock_timeout_ms(stmt_text: str) -> int | None:
-    """Extrai duração estritamente positiva (> 0ms) de SET lock_timeout ou set_config('lock_timeout', ...)."""
-    set_match = SET_LOCK_TIMEOUT_STMT_RE.match(stmt_text)
+def _parse_positive_lock_timeout(
+    stmt_text: str,
+    *,
+    allow_inline: bool = False,
+) -> tuple[int, LockTimeoutScope] | None:
+    """Extrai (duração em ms > 0, escopo 'local'|'session') de SET lock_timeout ou set_config."""
+    set_match = (
+        SET_LOCK_TIMEOUT_INLINE_RE.search(stmt_text)
+        if allow_inline
+        else SET_LOCK_TIMEOUT_STMT_RE.match(stmt_text)
+    )
     if set_match:
-        return _parse_lock_timeout_duration_ms(set_match.group("value"))
+        ms = _parse_lock_timeout_duration_ms(set_match.group("value"))
+        if ms is None:
+            return None
+        raw_scope = (set_match.group("scope") or "SESSION").upper()
+        scope: LockTimeoutScope = "local" if raw_scope == "LOCAL" else "session"
+        return ms, scope
 
     config_matches = list(SET_CONFIG_LOCK_TIMEOUT_RE.finditer(stmt_text))
     if config_matches:
-        return _parse_lock_timeout_duration_ms(config_matches[-1].group("value"))
+        last_match = config_matches[-1]
+        ms = _parse_lock_timeout_duration_ms(last_match.group("value"))
+        if ms is None:
+            return None
+        is_local_token = last_match.group("is_local").strip().strip("'").lower()
+        scope = "local" if is_local_token in {"true", "t"} else "session"
+        return ms, scope
 
     return None
+
+
+def _parse_positive_lock_timeout_ms(stmt_text: str) -> int | None:
+    """Extrai duração estritamente positiva (> 0ms) de SET lock_timeout ou set_config('lock_timeout', ...)."""
+    parsed = _parse_positive_lock_timeout(stmt_text)
+    return parsed[0] if parsed is not None else None
+
+
+def _is_transaction_end(stmt_text: str) -> bool:
+    """Retorna True se a sentença encerra uma transação PostgreSQL (exceto ROLLBACK TO SAVEPOINT)."""
+    if ROLLBACK_TO_SAVEPOINT_RE.match(stmt_text):
+        return False
+    return bool(TRANSACTION_END_RE.match(stmt_text))
 
 
 def _extract_string_literal_at(text: str, start: int) -> tuple[str, int] | None:
@@ -935,47 +977,47 @@ def _extract_inline_dropped_columns(stmt_text: str) -> list[str]:
 
 def _update_do_lock_timeout_state(
     stmt_text: str,
-    lock_timeout_active: bool,
+    lock_timeout_scope: LockTimeoutScope,
     reported_missing_lock_timeout: bool,
-) -> tuple[bool, bool]:
+) -> tuple[LockTimeoutScope, bool]:
     """Atualiza o estado local de `lock_timeout` para uma sentença interna de bloco `DO $$`."""
-    parsed_ms = _parse_positive_lock_timeout_ms(stmt_text)
-    if parsed_ms is None:
-        inline_set = INLINE_SET_LOCK_TIMEOUT_RE.search(stmt_text)
-        if inline_set:
-            parsed_ms = _parse_positive_lock_timeout_ms(inline_set.group(0))
-    if parsed_ms is not None and parsed_ms > 0:
-        return True, False
+    if _is_transaction_end(stmt_text):
+        if lock_timeout_scope == "local":
+            return "none", False
+        return lock_timeout_scope, reported_missing_lock_timeout
+    parsed = _parse_positive_lock_timeout(stmt_text, allow_inline=True)
+    if parsed is not None and parsed[0] > 0:
+        return parsed[1], False
     masked = _mask_string_literals(stmt_text)
     if (
         INLINE_RESET_LOCK_TIMEOUT_RE.search(masked)
-        or INLINE_SET_LOCK_TIMEOUT_RE.search(masked)
+        or SET_LOCK_TIMEOUT_INLINE_RE.search(masked)
         or SET_LOCK_TIMEOUT_RE.search(masked)
     ):
-        return False, False
-    return lock_timeout_active, reported_missing_lock_timeout
+        return "none", False
+    return lock_timeout_scope, reported_missing_lock_timeout
 
 
 def _audit_do_block(
     *,
     filename: str,
     stmt: Statement,
-    lock_timeout_active: bool,
+    lock_timeout_scope: LockTimeoutScope,
     reported_missing_lock_timeout: bool,
     allowed: set[str],
     findings: list[LintFinding],
 ) -> bool:
     """Audita DDL sem `lock_timeout` e `DROP COLUMN` (direto ou via `EXECUTE`) dentro de blocos `DO $$`."""
     do_body, body_line_offset = _extract_do_block_body(stmt.text)
-    do_lock_timeout_active = lock_timeout_active
+    do_lock_timeout_scope: LockTimeoutScope = lock_timeout_scope
 
     for inner_stmt in _strip_comments_and_split_statements(do_body):
         inner_line = stmt.start_line + body_line_offset + inner_stmt.start_line - 1
         inner_text = inner_stmt.text
 
-        do_lock_timeout_active, reported_missing_lock_timeout = _update_do_lock_timeout_state(
+        do_lock_timeout_scope, reported_missing_lock_timeout = _update_do_lock_timeout_state(
             inner_text,
-            do_lock_timeout_active,
+            do_lock_timeout_scope,
             reported_missing_lock_timeout,
         )
 
@@ -987,10 +1029,10 @@ def _audit_do_block(
         for exec_sql in _extract_execute_sql_fragments(inner_text):
             for exec_stmt in _strip_comments_and_split_statements(exec_sql):
                 exec_text = exec_stmt.text
-                do_lock_timeout_active, reported_missing_lock_timeout = (
+                do_lock_timeout_scope, reported_missing_lock_timeout = (
                     _update_do_lock_timeout_state(
                         exec_text,
-                        do_lock_timeout_active,
+                        do_lock_timeout_scope,
                         reported_missing_lock_timeout,
                     )
                 )
@@ -1001,7 +1043,7 @@ def _audit_do_block(
         for candidate_sql in candidates:
             if (
                 DDL_STATEMENT_RE.search(candidate_sql)
-                and not do_lock_timeout_active
+                and do_lock_timeout_scope == "none"
                 and not reported_missing_lock_timeout
                 and RULE_MISSING_LOCK_TIMEOUT not in allowed
             ):
@@ -1070,7 +1112,7 @@ def lint_migration_text(
     findings: list[LintFinding] = list(pragma_findings)
     active_indexes: dict[str, str] = dict(prior_indexes) if prior_indexes is not None else {}
 
-    lock_timeout_active = False
+    lock_timeout_scope: LockTimeoutScope = "none"
     reported_missing_lock_timeout = False
 
     created_mvs: dict[str, int] = {}
@@ -1080,7 +1122,7 @@ def lint_migration_text(
     for stmt in statements:
         text = stmt.text
 
-        # Definições de funções/triggers não são DDL/DML simples de topo.
+        # Definições de funções/procedimentos/triggers não são DDL/DML simples de topo.
         if CREATE_ROUTINE_RE.search(text):
             continue
 
@@ -1089,24 +1131,30 @@ def lint_migration_text(
             reported_missing_lock_timeout = _audit_do_block(
                 filename=filename,
                 stmt=stmt,
-                lock_timeout_active=lock_timeout_active,
+                lock_timeout_scope=lock_timeout_scope,
                 reported_missing_lock_timeout=reported_missing_lock_timeout,
                 allowed=allowed,
                 findings=findings,
             )
             continue
 
-        parsed_lock_timeout_ms = _parse_positive_lock_timeout_ms(text)
-        if parsed_lock_timeout_ms is not None and parsed_lock_timeout_ms > 0:
-            lock_timeout_active = True
+        if _is_transaction_end(text):
+            if lock_timeout_scope == "local":
+                lock_timeout_scope = "none"
+                reported_missing_lock_timeout = False
+            continue
+
+        parsed_lock_timeout = _parse_positive_lock_timeout(text)
+        if parsed_lock_timeout is not None and parsed_lock_timeout[0] > 0:
+            lock_timeout_scope = parsed_lock_timeout[1]
             reported_missing_lock_timeout = False
         elif RESET_LOCK_TIMEOUT_RE.search(text) or SET_LOCK_TIMEOUT_RE.search(text):
-            lock_timeout_active = False
+            lock_timeout_scope = "none"
             reported_missing_lock_timeout = False
 
         if (
             DDL_STATEMENT_RE.search(text)
-            and not lock_timeout_active
+            and lock_timeout_scope == "none"
             and not reported_missing_lock_timeout
             and RULE_MISSING_LOCK_TIMEOUT not in allowed
         ):
