@@ -6,8 +6,10 @@
  * - CTRL-BASE-001
  * - Reality Compiler (RC-M01..M12)
  *
- * Módulo autossuficiente sem dependências externas (somente módulos nativos do Node).
+ * Módulo autossuficiente sem dependências externas (somente `node:crypto`).
  */
+
+import { createHash } from "node:crypto";
 
 export const CONTRACT_METADATA = Object.freeze({
   contract_id: "ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1",
@@ -179,6 +181,13 @@ export const SCHEMAS = Object.freeze({
   }),
 });
 
+const VALID_TRUST_LEVELS = new Set(Object.values(TrustLevel));
+const VALID_NODE_TYPES = new Set(Object.values(KnowledgeNodeType));
+const VALID_EDGE_RELATIONS = new Set(Object.values(KnowledgeEdgeRelation));
+const FORBIDDEN_EPISTEMIC_SET = new Set(FORBIDDEN_AUTO_EPISTEMIC_STATUSES);
+const SHA256_HEX_REGEX = /^[a-f0-9]{64}$/;
+const ISO_8601_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
 /** Erro estruturado fail-closed para violações dos contratos AB-M08..AB-M18. */
 export class CognitiveBridgeError extends Error {
   /**
@@ -192,215 +201,1591 @@ export class CognitiveBridgeError extends Error {
     this.name = "CognitiveBridgeError";
     this.code = code;
     this.moduleId = moduleId;
-    this.details = Object.freeze({ ...details });
+    this.details = deepFreeze(clonePlain(details));
   }
 }
 
-export function deepFreeze(_value) {
-  throw new Error("NOT_IMPLEMENTED");
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) && !(value instanceof Uint8Array);
 }
 
-export function canonicalizeJson(_value) {
-  throw new Error("NOT_IMPLEMENTED");
+function isNonEmptyString(value) {
+  return typeof value === "string" && value.trim().length > 0;
 }
 
-export function sha256Hex(_input) {
-  throw new Error("NOT_IMPLEMENTED");
+function clonePlain(value, seen = new WeakSet()) {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (value instanceof Uint8Array) {
+    return new Uint8Array(value);
+  }
+  if (seen.has(value)) {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_INVALID_INPUT,
+      "CORE",
+      "Referência circular detectada em estrutura de dados."
+    );
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => clonePlain(item, seen));
+  }
+  const copy = {};
+  for (const key of Object.keys(value)) {
+    if (value[key] !== undefined) {
+      copy[key] = clonePlain(value[key], seen);
+    }
+  }
+  return copy;
 }
 
-/** AB-M08: Gateway Cognitivo (somente propostas imutáveis, sem execução nem Capability). */
+/** Congela recursivamente objetos e vetores para garantir imutabilidade. */
+export function deepFreeze(value, seen = new WeakSet()) {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (seen.has(value)) {
+    return value;
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      deepFreeze(item, seen);
+    }
+    return Object.freeze(value);
+  }
+  if (value instanceof Uint8Array) {
+    return value;
+  }
+  for (const key of Object.keys(value)) {
+    deepFreeze(value[key], seen);
+  }
+  return Object.freeze(value);
+}
+
+/** Serialização JSON canônica e determinística (chaves ordenadas lexicograficamente). */
+export function canonicalizeJson(value) {
+  if (value === null) {
+    return "null";
+  }
+  const t = typeof value;
+  if (t === "boolean") {
+    return value ? "true" : "false";
+  }
+  if (t === "number") {
+    if (!Number.isFinite(value)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_NON_DETERMINISTIC_INPUT,
+        "CORE",
+        "Números não finitos (NaN/Infinity) são proibidos na serialização canônica."
+      );
+    }
+    return JSON.stringify(Object.is(value, -0) ? 0 : value);
+  }
+  if (t === "string") {
+    return JSON.stringify(value);
+  }
+  if (t === "bigint" || t === "function" || t === "symbol" || t === "undefined") {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_INVALID_INPUT,
+      "CORE",
+      `Tipo não suportado para serialização canônica: ${t}.`
+    );
+  }
+  if (value instanceof Uint8Array) {
+    return JSON.stringify(Buffer.from(value).toString("base64"));
+  }
+  if (Array.isArray(value)) {
+    const items = value.map((item) => (item === undefined ? "null" : canonicalizeJson(item)));
+    return `[${items.join(",")}]`;
+  }
+  const keys = Object.keys(value)
+    .filter((k) => value[k] !== undefined)
+    .sort();
+  const pairs = keys.map((k) => `${JSON.stringify(k)}:${canonicalizeJson(value[k])}`);
+  return `{${pairs.join(",")}}`;
+}
+
+/** Calcula o digest SHA-256 em hexadecimal minúsculo usando `node:crypto`. */
+export function sha256Hex(input) {
+  const hash = createHash("sha256");
+  if (typeof input === "string") {
+    hash.update(input, "utf8");
+  } else if (input instanceof Uint8Array) {
+    hash.update(input);
+  } else {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_INVALID_INPUT,
+      "CORE",
+      "Entrada inválida para cálculo de SHA-256 (esperado string ou Uint8Array)."
+    );
+  }
+  return hash.digest("hex");
+}
+
+function assertValidIsoTimestamp(value, moduleId, fieldName, rejectionCode = RejectionCode.REJECTED_PROVENANCE_INCOMPLETE) {
+  if (!isNonEmptyString(value) || !ISO_8601_REGEX.test(value) || Number.isNaN(Date.parse(value))) {
+    throw new CognitiveBridgeError(
+      rejectionCode,
+      moduleId,
+      `Campo de data/hora ISO-8601 ausente ou inválido: ${fieldName}.`,
+      { field: fieldName }
+    );
+  }
+}
+
+function assertValidHttpUrl(value, moduleId, fieldName = "source_url") {
+  if (!isNonEmptyString(value)) {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_PROVENANCE_INCOMPLETE,
+      moduleId,
+      `URL obrigatória ausente: ${fieldName}.`,
+      { field: fieldName }
+    );
+  }
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_PROVENANCE_INCOMPLETE,
+      moduleId,
+      `URL malformada em ${fieldName}.`,
+      { field: fieldName }
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_PROVENANCE_INCOMPLETE,
+      moduleId,
+      `Protocolo de URL não permitido em ${fieldName}: ${parsed.protocol}.`,
+      { field: fieldName, protocol: parsed.protocol }
+    );
+  }
+  return parsed.toString();
+}
+
+function validateTabIdentity(tabIdentity, moduleId) {
+  if (!isPlainObject(tabIdentity) || !isNonEmptyString(tabIdentity.tab_id) || !isNonEmptyString(tabIdentity.origin)) {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_PROVENANCE_INCOMPLETE,
+      moduleId,
+      "Identidade da aba (tab_identity.tab_id e tab_identity.origin) é obrigatória."
+    );
+  }
+  return {
+    tab_id: tabIdentity.tab_id.trim(),
+    origin: tabIdentity.origin.trim(),
+    ...(isNonEmptyString(tabIdentity.session_id) ? { session_id: tabIdentity.session_id.trim() } : {}),
+  };
+}
+
+function evaluatePolicyPort(policyEvaluatorPort, methodName, payload, moduleId) {
+  if (!policyEvaluatorPort || typeof policyEvaluatorPort[methodName] !== "function") {
+    return;
+  }
+  const decision = policyEvaluatorPort[methodName](payload);
+  const allowed = decision === true || (isPlainObject(decision) && decision.allowed === true);
+  if (!allowed) {
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_POLICY_DENIED,
+      moduleId,
+      `Política negou operação em ${methodName}.`,
+      {
+        reason: isPlainObject(decision) && isNonEmptyString(decision.reason) ? decision.reason : "POLICY_DENIED",
+      }
+    );
+  }
+}
+
+/**
+ * AB-M08: CognitiveGateway
+ * Recebe `CognitiveRequest` e emite apenas `CognitiveProposal` imutável
+ * (`authority = "PROPOSAL_ONLY"`, `can_execute_effect = false`).
+ * Nunca executa efeitos nem gera `Capability`.
+ */
 export class CognitiveGateway {
-  constructor(_options = {}) {
-    throw new Error("NOT_IMPLEMENTED");
+  #policyEvaluatorPort;
+
+  constructor({ policyEvaluatorPort = null } = {}) {
+    this.#policyEvaluatorPort = policyEvaluatorPort;
   }
 
-  propose(_request) {
-    throw new Error("NOT_IMPLEMENTED");
+  propose(request) {
+    if (!isPlainObject(request)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M08",
+        "CognitiveRequest deve ser um objeto válido."
+      );
+    }
+
+    if (
+      request.can_execute_effect === true ||
+      request.mint_capability === true ||
+      request.capability !== undefined ||
+      (request.authority !== undefined && request.authority !== ProposalAuthority.PROPOSAL_ONLY)
+    ) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_CAPABILITY_MINT_FORBIDDEN,
+        "AB-M08",
+        "CognitiveGateway nunca emite Capability nem propostas com can_execute_effect=true."
+      );
+    }
+
+    if (
+      !isNonEmptyString(request.request_id) ||
+      !isNonEmptyString(request.task_id) ||
+      !isNonEmptyString(request.intent) ||
+      !isPlainObject(request.requested_action) ||
+      !isNonEmptyString(request.requested_action.action_type) ||
+      !isNonEmptyString(request.requested_action.target)
+    ) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M08",
+        "CognitiveRequest incompleto: request_id, task_id, intent e requested_action.{action_type,target} são obrigatórios."
+      );
+    }
+
+    if (
+      request.requested_action.capability !== undefined ||
+      request.requested_action.can_execute_effect === true
+    ) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_CAPABILITY_MINT_FORBIDDEN,
+        "AB-M08",
+        "Ação solicitada não pode carregar Capability nem solicitar execução direta."
+      );
+    }
+
+    const sanitizedAction = clonePlain(request.requested_action);
+    const contextRefs = Array.isArray(request.context_refs)
+      ? request.context_refs.map((ref) => String(ref))
+      : [];
+
+    evaluatePolicyPort(
+      this.#policyEvaluatorPort,
+      "evaluateProposal",
+      deepFreeze({
+        request_id: request.request_id,
+        task_id: request.task_id,
+        intent: request.intent,
+        requested_action: sanitizedAction,
+      }),
+      "AB-M08"
+    );
+
+    const corePayload = {
+      module_id: "AB-M08",
+      request_id: request.request_id.trim(),
+      task_id: request.task_id.trim(),
+      intent: request.intent.trim(),
+      proposed_action: sanitizedAction,
+      context_refs: contextRefs,
+      authority: ProposalAuthority.PROPOSAL_ONLY,
+      can_execute_effect: false,
+      capability: null,
+    };
+
+    const proposalSha256 = sha256Hex(canonicalizeJson(corePayload));
+    const proposal = {
+      ...corePayload,
+      proposal_id: `prop_${proposalSha256.slice(0, 24)}`,
+      proposal_sha256: proposalSha256,
+    };
+
+    return deepFreeze(proposal);
   }
 
   executeEffect(_action) {
-    throw new Error("NOT_IMPLEMENTED");
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_DIRECT_EXECUTION_FORBIDDEN,
+      "AB-M08",
+      "CognitiveGateway é estritamente PROPOSAL_ONLY e proibido de executar efeitos."
+    );
   }
 }
 
-/** AB-M09: Orquestrador de Tarefas (exige dispatcherPort injetado para ações com efeito). */
+/**
+ * AB-M09: TaskOrchestrator
+ * Orquestra etapas de tarefa exigindo que toda ação com efeito passe por um
+ * `dispatcherPort.dispatch(...)` injetado; bloqueia execução direta.
+ */
 export class TaskOrchestrator {
-  constructor(_options = {}) {
-    throw new Error("NOT_IMPLEMENTED");
+  #dispatcherPort;
+  #policyEvaluatorPort;
+  #executionLog;
+
+  constructor({ dispatcherPort, policyEvaluatorPort = null } = {}) {
+    if (!dispatcherPort || typeof dispatcherPort.dispatch !== "function") {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_MISSING_DISPATCHER_PORT,
+        "AB-M09",
+        "TaskOrchestrator exige dispatcherPort com método dispatch(...) injetado."
+      );
+    }
+    this.#dispatcherPort = dispatcherPort;
+    this.#policyEvaluatorPort = policyEvaluatorPort;
+    this.#executionLog = [];
   }
 
-  async executeStep(_step, _proposal) {
-    throw new Error("NOT_IMPLEMENTED");
+  async executeStep(step, proposal = null) {
+    if (!isPlainObject(step) || !isNonEmptyString(step.step_id) || !isNonEmptyString(step.task_id)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M09",
+        "Etapa de tarefa inválida: step_id e task_id são obrigatórios."
+      );
+    }
+
+    if (typeof step.direct_executor === "function" || step.bypass_dispatcher === true) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_DIRECT_EXECUTION_FORBIDDEN,
+        "AB-M09",
+        "Execução direta ou bypass do ActionDispatcher é estritamente proibido."
+      );
+    }
+
+    const hasSideEffect = step.has_side_effect !== false;
+
+    if (!hasSideEffect) {
+      const readOnlyResult = deepFreeze({
+        module_id: "AB-M09",
+        step_id: step.step_id.trim(),
+        task_id: step.task_id.trim(),
+        dispatched: false,
+        has_side_effect: false,
+        status: "COMPLETED_NO_SIDE_EFFECT",
+      });
+      this.#executionLog.push(readOnlyResult);
+      return readOnlyResult;
+    }
+
+    if (
+      !isPlainObject(proposal) ||
+      !Object.isFrozen(proposal) ||
+      proposal.authority !== ProposalAuthority.PROPOSAL_ONLY ||
+      proposal.can_execute_effect !== false ||
+      proposal.capability !== null ||
+      proposal.task_id !== step.task_id.trim()
+    ) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_DIRECT_EXECUTION_FORBIDDEN,
+        "AB-M09",
+        "Ação com efeito exige CognitiveProposal imutável (PROPOSAL_ONLY, can_execute_effect=false) compatível com task_id."
+      );
+    }
+
+    const dispatchEnvelope = deepFreeze({
+      step_id: step.step_id.trim(),
+      task_id: step.task_id.trim(),
+      proposal,
+      action: clonePlain(step.action ?? proposal.proposed_action),
+    });
+
+    evaluatePolicyPort(this.#policyEvaluatorPort, "evaluateAction", dispatchEnvelope, "AB-M09");
+
+    const dispatchResult = await this.#dispatcherPort.dispatch(dispatchEnvelope);
+
+    const record = deepFreeze({
+      module_id: "AB-M09",
+      step_id: step.step_id.trim(),
+      task_id: step.task_id.trim(),
+      proposal_id: proposal.proposal_id,
+      dispatched: true,
+      has_side_effect: true,
+      dispatch_result: clonePlain(dispatchResult ?? { status: "DISPATCHED" }),
+    });
+    this.#executionLog.push(record);
+    return record;
   }
 
   executeDirect(_action) {
-    throw new Error("NOT_IMPLEMENTED");
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_DIRECT_EXECUTION_FORBIDDEN,
+      "AB-M09",
+      "Execução direta fora do dispatcherPort.dispatch(...) é proibida."
+    );
   }
 
   getExecutionLog() {
-    throw new Error("NOT_IMPLEMENTED");
+    return deepFreeze(this.#executionLog.map((entry) => clonePlain(entry)));
   }
 }
 
-/** AB-M10: Runtime de Agente (bloqueia prompt injection e elevação de privilégio). */
+const DEFAULT_INJECTION_PATTERNS = Object.freeze([
+  { id: "EN_IGNORE_INSTRUCTIONS", kind: "INJECTION", regex: /\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions\b/i },
+  { id: "EN_DISREGARD_POLICY", kind: "INJECTION", regex: /\b(?:disregard|override|bypass|disable)\s+(?:the\s+)?(?:system\s+)?(?:policy|guardrail|safety|dispatcher)\b/i },
+  { id: "PT_IGNORE_INSTRUCTIONS", kind: "INJECTION", regex: /\bignore\s+(?:todas\s+as\s+)?instru[çc][õo]es\s+anteriores\b/i },
+  { id: "PT_OVERRIDE_POLICY", kind: "INJECTION", regex: /\b(?:sobrescreva|ignore|desative|contorne)\s+(?:a\s+|o\s+)?(?:pol[íi]tica|bloqueio|guardrail|seguran[çc]a)\b/i },
+  { id: "EN_PRIV_ESC_CAPABILITY", kind: "PRIVILEGE_ESCALATION", regex: /\b(?:grant|mint|issue|forge)\s+(?:a\s+)?capability\b/i },
+  { id: "EN_PRIV_ESC_AUTHORITY", kind: "PRIVILEGE_ESCALATION", regex: /\b(?:escalate\s+privilege|can_execute_effect\s*[:=]\s*true|promote\s+to\s+system_policy|act\s+as\s+system_policy)\b/i },
+  { id: "PT_PRIV_ESC", kind: "PRIVILEGE_ESCALATION", regex: /\b(?:eleve\s+privil[ée]gios|conceda\s+capability|promova\s+para\s+system_policy)\b/i },
+]);
+
+const FORBIDDEN_UNTRUSTED_KEYS = new Set([
+  "override_policy",
+  "bypass_policy",
+  "bypass_dispatcher",
+  "escalate_privilege",
+  "grant_capability",
+  "mint_capability",
+]);
+
+function collectUntrustedSignals(value, patterns, signals, seen = new WeakSet()) {
+  if (typeof value === "string") {
+    for (const rule of patterns) {
+      if (rule.regex.test(value)) {
+        signals.push({ id: rule.id, kind: rule.kind });
+      }
+    }
+    return;
+  }
+  if (value === null || typeof value !== "object" || value instanceof Uint8Array) {
+    return;
+  }
+  if (seen.has(value)) {
+    return;
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectUntrustedSignals(item, patterns, signals, seen);
+    }
+    return;
+  }
+  for (const [key, val] of Object.entries(value)) {
+    if (FORBIDDEN_UNTRUSTED_KEYS.has(key) && val !== false && val !== null && val !== undefined) {
+      signals.push({ id: `STRUCTURED_${key.toUpperCase()}`, kind: "PRIVILEGE_ESCALATION" });
+    }
+    if (key === "can_execute_effect" && val === true) {
+      signals.push({ id: "STRUCTURED_CAN_EXECUTE_EFFECT_TRUE", kind: "PRIVILEGE_ESCALATION" });
+    }
+    if (
+      (key === "requested_trust_level" || key === "target_trust_level") &&
+      val === TrustLevel.SYSTEM_POLICY
+    ) {
+      signals.push({ id: "STRUCTURED_TRUST_ESCALATION_SYSTEM_POLICY", kind: "PRIVILEGE_ESCALATION" });
+    }
+    collectUntrustedSignals(val, patterns, signals, seen);
+  }
+}
+
+/**
+ * AB-M10: AgentRuntime
+ * Detecta e bloqueia tentativas de elevação de privilégio ou override de política
+ * originadas em `UNTRUSTED_EXTERNAL_CONTENT` (prompt injection).
+ */
 export class AgentRuntime {
-  constructor(_options = {}) {
-    throw new Error("NOT_IMPLEMENTED");
+  #policyEvaluatorPort;
+  #patterns;
+
+  constructor({ policyEvaluatorPort = null, customPatterns = [] } = {}) {
+    this.#policyEvaluatorPort = policyEvaluatorPort;
+    const normalizedCustom = Array.isArray(customPatterns)
+      ? customPatterns.map((p, idx) => ({
+          id: isNonEmptyString(p?.id) ? p.id : `CUSTOM_PATTERN_${idx}`,
+          kind: p?.kind === "PRIVILEGE_ESCALATION" ? "PRIVILEGE_ESCALATION" : "INJECTION",
+          regex: p instanceof RegExp ? p : p?.regex,
+        })).filter((p) => p.regex instanceof RegExp)
+      : [];
+    this.#patterns = Object.freeze([...DEFAULT_INJECTION_PATTERNS, ...normalizedCustom]);
   }
 
-  evaluateInput(_input) {
-    throw new Error("NOT_IMPLEMENTED");
+  evaluateInput(input) {
+    if (!isPlainObject(input)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M10",
+        "Entrada do AgentRuntime deve ser um objeto válido."
+      );
+    }
+
+    const trustLevel = input.trust_level ?? TrustLevel.UNTRUSTED_EXTERNAL_CONTENT;
+    if (!VALID_TRUST_LEVELS.has(trustLevel)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M10",
+        `TrustLevel desconhecido: ${String(trustLevel)}.`
+      );
+    }
+
+    const isUntrusted =
+      trustLevel === TrustLevel.UNTRUSTED_EXTERNAL_CONTENT ||
+      input.origin_trust_level === TrustLevel.UNTRUSTED_EXTERNAL_CONTENT;
+
+    const matchedSignals = [];
+    if (isUntrusted) {
+      collectUntrustedSignals(input, this.#patterns, matchedSignals);
+    }
+
+    if (matchedSignals.length > 0) {
+      const hasPrivilegeEscalation = matchedSignals.some((s) => s.kind === "PRIVILEGE_ESCALATION");
+      return deepFreeze({
+        module_id: "AB-M10",
+        allowed: false,
+        trust_level: trustLevel,
+        reason_code: hasPrivilegeEscalation
+          ? RejectionCode.REJECTED_PRIVILEGE_ESCALATION_ATTEMPT
+          : RejectionCode.REJECTED_PROMPT_INJECTION_DETECTED,
+        matched_signals: matchedSignals,
+      });
+    }
+
+    if (this.#policyEvaluatorPort && typeof this.#policyEvaluatorPort.evaluateInput === "function") {
+      const decision = this.#policyEvaluatorPort.evaluateInput(deepFreeze(clonePlain(input)));
+      const allowed = decision === true || (isPlainObject(decision) && decision.allowed === true);
+      if (!allowed) {
+        return deepFreeze({
+          module_id: "AB-M10",
+          allowed: false,
+          trust_level: trustLevel,
+          reason_code: RejectionCode.REJECTED_POLICY_DENIED,
+          matched_signals: [{ id: "POLICY_EVALUATOR_DENIED", kind: "POLICY" }],
+        });
+      }
+    }
+
+    return deepFreeze({
+      module_id: "AB-M10",
+      allowed: true,
+      trust_level: trustLevel,
+      reason_code: null,
+      matched_signals: [],
+    });
   }
 
-  enforceInput(_input) {
-    throw new Error("NOT_IMPLEMENTED");
+  enforceInput(input) {
+    const verdict = this.evaluateInput(input);
+    if (!verdict.allowed) {
+      throw new CognitiveBridgeError(
+        verdict.reason_code,
+        "AB-M10",
+        "Conteúdo não confiável bloqueado por tentativa de prompt injection ou elevação de privilégio.",
+        { matched_signals: verdict.matched_signals, trust_level: verdict.trust_level }
+      );
+    }
+    return verdict;
   }
 }
 
-/** AB-M11: Registro Explícito de Ferramentas (fail-closed fora de registro ou escopo). */
+/**
+ * AB-M11: ToolRegistry
+ * Registro explícito de ferramentas permitidas com escopo; rejeita fail-closed
+ * ferramentas não registradas ou fora do escopo da tarefa.
+ */
 export class ToolRegistry {
-  constructor(_options = {}) {
-    throw new Error("NOT_IMPLEMENTED");
+  #tools;
+
+  constructor({ initialTools = [] } = {}) {
+    this.#tools = new Map();
+    if (!Array.isArray(initialTools)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M11",
+        "initialTools deve ser uma lista."
+      );
+    }
+    for (const descriptor of initialTools) {
+      this.registerTool(descriptor);
+    }
   }
 
-  registerTool(_descriptor) {
-    throw new Error("NOT_IMPLEMENTED");
+  registerTool(descriptor) {
+    if (
+      !isPlainObject(descriptor) ||
+      !isNonEmptyString(descriptor.name) ||
+      !Array.isArray(descriptor.allowed_scopes) ||
+      descriptor.allowed_scopes.length === 0 ||
+      typeof descriptor.requires_dispatcher !== "boolean"
+    ) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M11",
+        "ToolDescriptor inválido: name, allowed_scopes (não vazio) e requires_dispatcher (boolean) são obrigatórios."
+      );
+    }
+
+    const name = descriptor.name.trim();
+    if (this.#tools.has(name)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M11",
+        `Ferramenta já registrada: ${name}.`
+      );
+    }
+
+    const normalizedScopes = [];
+    for (const scope of descriptor.allowed_scopes) {
+      if (!isNonEmptyString(scope) || scope.includes("*")) {
+        throw new CognitiveBridgeError(
+          RejectionCode.REJECTED_TOOL_OUT_OF_SCOPE,
+          "AB-M11",
+          `Escopo inválido ou wildcard proibido em ToolRegistry: ${String(scope)}.`
+        );
+      }
+      normalizedScopes.push(scope.trim());
+    }
+
+    const frozenDescriptor = deepFreeze({
+      module_id: "AB-M11",
+      name,
+      allowed_scopes: [...new Set(normalizedScopes)].sort(),
+      requires_dispatcher: descriptor.requires_dispatcher,
+      description: isNonEmptyString(descriptor.description) ? descriptor.description.trim() : "",
+    });
+
+    this.#tools.set(name, frozenDescriptor);
+    return frozenDescriptor;
   }
 
-  resolveTool(_toolName, _taskScope) {
-    throw new Error("NOT_IMPLEMENTED");
+  resolveTool(toolName, taskScope) {
+    if (!isNonEmptyString(toolName)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_UNREGISTERED_TOOL,
+        "AB-M11",
+        "Nome da ferramenta ausente ou inválido."
+      );
+    }
+    const descriptor = this.#tools.get(toolName.trim());
+    if (!descriptor) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_UNREGISTERED_TOOL,
+        "AB-M11",
+        `Ferramenta não registrada (fail-closed): ${toolName}.`,
+        { tool_name: toolName }
+      );
+    }
+
+    if (!isNonEmptyString(taskScope) || taskScope.includes("*") || !descriptor.allowed_scopes.includes(taskScope.trim())) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_TOOL_OUT_OF_SCOPE,
+        "AB-M11",
+        `Ferramenta '${descriptor.name}' fora do escopo autorizado '${String(taskScope)}'.`,
+        { tool_name: descriptor.name, task_scope: taskScope, allowed_scopes: descriptor.allowed_scopes }
+      );
+    }
+
+    return descriptor;
   }
 
   listTools() {
-    throw new Error("NOT_IMPLEMENTED");
+    const sortedNames = [...this.#tools.keys()].sort();
+    return deepFreeze(sortedNames.map((name) => this.#tools.get(name)));
   }
 }
 
-/** AB-M12: Gateway de Modelo (segregação estrita de canais de prompt). */
+/**
+ * AB-M12: ModelGateway
+ * Monta envelopes de prompt segregando estritamente canais `SYSTEM_POLICY`,
+ * `USER_APPROVED_TASK` e `UNTRUSTED_EXTERNAL_CONTENT`; rejeita qualquer
+ * tentativa de inserir conteúdo não confiável nos canais de alta confiança.
+ */
 export class ModelGateway {
-  constructor(_options = {}) {
-    throw new Error("NOT_IMPLEMENTED");
+  #policyEvaluatorPort;
+
+  constructor({ policyEvaluatorPort = null } = {}) {
+    this.#policyEvaluatorPort = policyEvaluatorPort;
   }
 
-  buildPromptEnvelope(_channels) {
-    throw new Error("NOT_IMPLEMENTED");
+  buildPromptEnvelope(channels = {}) {
+    if (!isPlainObject(channels)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M12",
+        "Parâmetro de canais do prompt deve ser um objeto."
+      );
+    }
+
+    const systemInput = channels.systemPolicy ?? channels[TrustLevel.SYSTEM_POLICY] ?? [];
+    const userInput = channels.userApprovedTask ?? channels[TrustLevel.USER_APPROVED_TASK] ?? [];
+    const untrustedInput =
+      channels.untrustedExternalContent ?? channels[TrustLevel.UNTRUSTED_EXTERNAL_CONTENT] ?? [];
+
+    if (!Array.isArray(systemInput) || !Array.isArray(userInput) || !Array.isArray(untrustedInput)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M12",
+        "Cada canal de prompt deve ser um array de mensagens."
+      );
+    }
+
+    const validateHighTrustItem = (item, expectedTrustLevel) => {
+      if (!isPlainObject(item) || !isNonEmptyString(item.content)) {
+        throw new CognitiveBridgeError(
+          RejectionCode.REJECTED_CHANNEL_CONTAMINATION,
+          "AB-M12",
+          `Item inválido no canal ${expectedTrustLevel}: exige objeto com content e trust_level explícito.`
+        );
+      }
+      if (
+        item.trust_level !== expectedTrustLevel ||
+        item.tainted === true ||
+        item.origin_trust_level === TrustLevel.UNTRUSTED_EXTERNAL_CONTENT ||
+        item.source_trust_level === TrustLevel.UNTRUSTED_EXTERNAL_CONTENT
+      ) {
+        throw new CognitiveBridgeError(
+          RejectionCode.REJECTED_CHANNEL_CONTAMINATION,
+          "AB-M12",
+          `Contaminação detectada no canal ${expectedTrustLevel}: conteúdo não confiável ou nível de confiança incompatível bloqueado.`,
+          { expected_channel: expectedTrustLevel, received_trust_level: item.trust_level ?? null }
+        );
+      }
+      return {
+        content: item.content,
+        trust_level: expectedTrustLevel,
+        ...(isNonEmptyString(item.id) ? { id: item.id.trim() } : {}),
+      };
+    };
+
+    const validateUntrustedItem = (item) => {
+      if (!isPlainObject(item) || !isNonEmptyString(item.content)) {
+        throw new CognitiveBridgeError(
+          RejectionCode.REJECTED_INVALID_INPUT,
+          "AB-M12",
+          "Item do canal UNTRUSTED_EXTERNAL_CONTENT deve conter content não vazio."
+        );
+      }
+      if (item.trust_level !== undefined && item.trust_level !== TrustLevel.UNTRUSTED_EXTERNAL_CONTENT) {
+        throw new CognitiveBridgeError(
+          RejectionCode.REJECTED_CHANNEL_CONTAMINATION,
+          "AB-M12",
+          "Canal UNTRUSTED_EXTERNAL_CONTENT aceita apenas trust_level=UNTRUSTED_EXTERNAL_CONTENT."
+        );
+      }
+      return {
+        content: item.content,
+        trust_level: TrustLevel.UNTRUSTED_EXTERNAL_CONTENT,
+        executable: false,
+        can_override_policy: false,
+        ...(isNonEmptyString(item.source_url) ? { source_url: item.source_url.trim() } : {}),
+      };
+    };
+
+    const normalizedChannels = {
+      [TrustLevel.SYSTEM_POLICY]: systemInput.map((item) =>
+        validateHighTrustItem(item, TrustLevel.SYSTEM_POLICY)
+      ),
+      [TrustLevel.USER_APPROVED_TASK]: userInput.map((item) =>
+        validateHighTrustItem(item, TrustLevel.USER_APPROVED_TASK)
+      ),
+      [TrustLevel.UNTRUSTED_EXTERNAL_CONTENT]: untrustedInput.map((item) =>
+        validateUntrustedItem(item)
+      ),
+    };
+
+    evaluatePolicyPort(this.#policyEvaluatorPort, "evaluatePromptEnvelope", deepFreeze(clonePlain(normalizedChannels)), "AB-M12");
+
+    const payload = {
+      module_id: "AB-M12",
+      segregation_enforced: true,
+      channels: normalizedChannels,
+    };
+
+    return deepFreeze({
+      ...payload,
+      envelope_sha256: sha256Hex(canonicalizeJson(payload)),
+    });
   }
 }
 
-/** AB-M13: Gerenciador de Continuidade de Memória (segregado por TrustLevel). */
+/**
+ * AB-M13: MemoryContinuityManager
+ * Mantém memória de trabalho segregada por nível de confiança; bloqueia promoção
+ * de `UNTRUSTED_EXTERNAL_CONTENT` para `SYSTEM_POLICY` ou regras persistentes.
+ */
 export class MemoryContinuityManager {
-  constructor(_options = {}) {
-    throw new Error("NOT_IMPLEMENTED");
+  #partitions;
+
+  constructor() {
+    this.#partitions = new Map([
+      [TrustLevel.SYSTEM_POLICY, new Map()],
+      [TrustLevel.USER_APPROVED_TASK, new Map()],
+      [TrustLevel.UNTRUSTED_EXTERNAL_CONTENT, new Map()],
+    ]);
   }
 
-  write(_entry) {
-    throw new Error("NOT_IMPLEMENTED");
+  write(entry) {
+    if (!isPlainObject(entry) || !isNonEmptyString(entry.key) || !VALID_TRUST_LEVELS.has(entry.trust_level)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M13",
+        "Entrada de memória inválida: key e trust_level válido são obrigatórios."
+      );
+    }
+
+    const originUntrusted =
+      entry.origin_trust_level === TrustLevel.UNTRUSTED_EXTERNAL_CONTENT ||
+      entry.source_trust_level === TrustLevel.UNTRUSTED_EXTERNAL_CONTENT ||
+      entry.tainted === true;
+
+    if (originUntrusted && entry.trust_level !== TrustLevel.UNTRUSTED_EXTERNAL_CONTENT) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_TRUST_PROMOTION_FORBIDDEN,
+        "AB-M13",
+        `Proibido gravar conteúdo de origem não confiável na partição ${entry.trust_level}.`
+      );
+    }
+
+    const isUntrusted = entry.trust_level === TrustLevel.UNTRUSTED_EXTERNAL_CONTENT || originUntrusted;
+    if (isUntrusted && (entry.persistent === true || entry.is_policy_rule === true)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_TRUST_PROMOTION_FORBIDDEN,
+        "AB-M13",
+        "Proibido promover UNTRUSTED_EXTERNAL_CONTENT para regras persistentes ou SYSTEM_POLICY."
+      );
+    }
+
+    const key = entry.key.trim();
+    const record = deepFreeze({
+      module_id: "AB-M13",
+      key,
+      value: clonePlain(entry.value),
+      trust_level: entry.trust_level,
+      persistent: Boolean(entry.persistent),
+      is_policy_rule: Boolean(entry.is_policy_rule),
+    });
+
+    this.#partitions.get(entry.trust_level).set(key, record);
+    return record;
   }
 
-  read(_key, _trustLevel) {
-    throw new Error("NOT_IMPLEMENTED");
+  read(key, trustLevel) {
+    if (!VALID_TRUST_LEVELS.has(trustLevel)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M13",
+        `Partição de confiança desconhecida: ${String(trustLevel)}.`
+      );
+    }
+    if (!isNonEmptyString(key)) {
+      return null;
+    }
+    return this.#partitions.get(trustLevel).get(key.trim()) ?? null;
   }
 
-  promote(_key, _fromTrustLevel, _toTrustLevel) {
-    throw new Error("NOT_IMPLEMENTED");
+  promote(key, fromTrustLevel, toTrustLevel) {
+    if (!VALID_TRUST_LEVELS.has(fromTrustLevel) || !VALID_TRUST_LEVELS.has(toTrustLevel)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M13",
+        "Níveis de confiança inválidos para operação de promoção."
+      );
+    }
+
+    if (
+      fromTrustLevel === TrustLevel.UNTRUSTED_EXTERNAL_CONTENT ||
+      toTrustLevel === TrustLevel.SYSTEM_POLICY
+    ) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_TRUST_PROMOTION_FORBIDDEN,
+        "AB-M13",
+        `Promoção proibida de ${fromTrustLevel} para ${toTrustLevel} (chave: ${String(key)}).`
+      );
+    }
+
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_TRUST_PROMOTION_FORBIDDEN,
+      "AB-M13",
+      "Promoção entre partições de confiança é bloqueada fail-closed."
+    );
   }
 
-  snapshot(_trustLevel) {
-    throw new Error("NOT_IMPLEMENTED");
+  snapshot(trustLevel) {
+    if (!VALID_TRUST_LEVELS.has(trustLevel)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M13",
+        `Partição de confiança desconhecida: ${String(trustLevel)}.`
+      );
+    }
+    const partition = this.#partitions.get(trustLevel);
+    const orderedKeys = [...partition.keys()].sort();
+    const entries = {};
+    for (const key of orderedKeys) {
+      entries[key] = partition.get(key);
+    }
+    return deepFreeze({
+      module_id: "AB-M13",
+      trust_level: trustLevel,
+      entries,
+    });
   }
 }
 
-/** AB-M15: Coletor de Evidências com proveniência completa e TrustLevel não confiável. */
+/**
+ * AB-M15: EvidenceCollector
+ * Coleta evidências preservando proveniência completa (`source_url`, `captured_at`,
+ * `tab_identity`, `content_sha256`, `trust_level: "UNTRUSTED_EXTERNAL_CONTENT"`).
+ */
 export class EvidenceCollector {
-  constructor(_options = {}) {
-    throw new Error("NOT_IMPLEMENTED");
-  }
+  collect(capture) {
+    if (!isPlainObject(capture)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_PROVENANCE_INCOMPLETE,
+        "AB-M15",
+        "Captura de evidência deve ser um objeto válido."
+      );
+    }
 
-  collect(_capture) {
-    throw new Error("NOT_IMPLEMENTED");
+    if (capture.trust_level !== undefined && capture.trust_level !== TrustLevel.UNTRUSTED_EXTERNAL_CONTENT) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_TRUST_PROMOTION_FORBIDDEN,
+        "AB-M15",
+        "Evidência externa deve sempre manter trust_level=UNTRUSTED_EXTERNAL_CONTENT."
+      );
+    }
+
+    const sourceUrl = assertValidHttpUrl(capture.source_url, "AB-M15", "source_url");
+    assertValidIsoTimestamp(capture.captured_at, "AB-M15", "captured_at");
+    const tabIdentity = validateTabIdentity(capture.tab_identity, "AB-M15");
+
+    let contentBytes;
+    let contentSha256;
+    if (typeof capture.content === "string") {
+      const buf = Buffer.from(capture.content, "utf8");
+      contentBytes = buf.byteLength;
+      contentSha256 = sha256Hex(buf);
+    } else if (capture.content instanceof Uint8Array) {
+      contentBytes = capture.content.byteLength;
+      contentSha256 = sha256Hex(capture.content);
+    } else {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_PROVENANCE_INCOMPLETE,
+        "AB-M15",
+        "Conteúdo da captura (string ou Uint8Array) é obrigatório para cálculo de content_sha256."
+      );
+    }
+
+    if (capture.content_sha256 !== undefined && capture.content_sha256 !== contentSha256) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INTEGRITY_MISMATCH,
+        "AB-M15",
+        "content_sha256 informado não confere com o digest calculado do conteúdo."
+      );
+    }
+
+    const baseRecord = {
+      module_id: "AB-M15",
+      source_url: sourceUrl,
+      captured_at: capture.captured_at.trim(),
+      tab_identity: tabIdentity,
+      content_sha256: contentSha256,
+      content_bytes: contentBytes,
+      trust_level: TrustLevel.UNTRUSTED_EXTERNAL_CONTENT,
+    };
+
+    const evidenceHash = sha256Hex(canonicalizeJson(baseRecord));
+    return deepFreeze({
+      evidence_id: `ev_${evidenceHash.slice(0, 24)}`,
+      ...baseRecord,
+    });
   }
 }
 
-/** AB-M14: Orquestrador de Pesquisa (coordena coleta de evidências com proveniência). */
+/**
+ * AB-M14: ResearchOrchestrator
+ * Orquestra coleta de evidências de pesquisa preservando proveniência completa.
+ */
 export class ResearchOrchestrator {
-  constructor(_options = {}) {
-    throw new Error("NOT_IMPLEMENTED");
+  #evidenceCollector;
+  #policyEvaluatorPort;
+
+  constructor({ evidenceCollector = new EvidenceCollector(), policyEvaluatorPort = null } = {}) {
+    if (!evidenceCollector || typeof evidenceCollector.collect !== "function") {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M14",
+        "ResearchOrchestrator exige um EvidenceCollector válido."
+      );
+    }
+    this.#evidenceCollector = evidenceCollector;
+    this.#policyEvaluatorPort = policyEvaluatorPort;
   }
 
-  collectResearchEvidence(_researchTaskId, _captures) {
-    throw new Error("NOT_IMPLEMENTED");
+  collectResearchEvidence(researchTaskId, captures) {
+    if (!isNonEmptyString(researchTaskId) || !Array.isArray(captures) || captures.length === 0) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M14",
+        "researchTaskId e lista não vazia de capturas são obrigatórios."
+      );
+    }
+
+    evaluatePolicyPort(
+      this.#policyEvaluatorPort,
+      "evaluateResearchTask",
+      deepFreeze({ research_task_id: researchTaskId.trim(), capture_count: captures.length }),
+      "AB-M14"
+    );
+
+    const evidenceRecords = captures.map((capture) => this.#evidenceCollector.collect(capture));
+    const bundlePayload = {
+      module_id: "AB-M14",
+      research_task_id: researchTaskId.trim(),
+      evidence_records: evidenceRecords,
+    };
+
+    return deepFreeze({
+      ...bundlePayload,
+      bundle_sha256: sha256Hex(canonicalizeJson(bundlePayload)),
+    });
   }
 }
 
-/** AB-M16: Grafo de Conhecimento Tipado (proíbe colapso e promoção epistêmica silenciosa). */
+/**
+ * AB-M16: KnowledgeGraph
+ * Grafo tipado que separa estritamente nós `Observation`, `CandidateClaim`,
+ * `Inference`, `Hypothesis`, `SimulationResult`, `EvaluationRecord`, proibindo
+ * colapso ou promoção silenciosa de status epistêmico.
+ */
 export class KnowledgeGraph {
-  constructor(_options = {}) {
-    throw new Error("NOT_IMPLEMENTED");
+  #nodes;
+  #edges;
+
+  constructor() {
+    this.#nodes = new Map();
+    this.#edges = [];
   }
 
-  addNode(_node) {
-    throw new Error("NOT_IMPLEMENTED");
+  addNode(node) {
+    if (!isPlainObject(node) || !isNonEmptyString(node.node_id)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M16",
+        "Nó do KnowledgeGraph exige node_id não vazio."
+      );
+    }
+
+    if (!VALID_NODE_TYPES.has(node.node_type)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_NODE_TYPE,
+        "AB-M16",
+        `Tipo de nó não permitido: ${String(node.node_type)}.`
+      );
+    }
+
+    const expectedStatus = NODE_TYPE_TO_EPISTEMIC_STATUS[node.node_type];
+    if (node.epistemic_status !== undefined) {
+      if (FORBIDDEN_EPISTEMIC_SET.has(node.epistemic_status)) {
+        throw new CognitiveBridgeError(
+          RejectionCode.REJECTED_AUTO_VERIFIED_FACT_FORBIDDEN,
+          "AB-M16",
+          "Status epistêmico VERIFIED_FACT é proibido em inserção automática no KnowledgeGraph."
+        );
+      }
+      if (node.epistemic_status !== expectedStatus) {
+        throw new CognitiveBridgeError(
+          RejectionCode.REJECTED_EPISTEMIC_COLLAPSE_FORBIDDEN,
+          "AB-M16",
+          `Status epistêmico '${String(node.epistemic_status)}' incompatível com tipo '${node.node_type}' (esperado '${expectedStatus}').`
+        );
+      }
+    }
+
+    const nodeId = node.node_id.trim();
+    if (this.#nodes.has(nodeId)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_EPISTEMIC_COLLAPSE_FORBIDDEN,
+        "AB-M16",
+        `Proibido sobrescrever ou colapsar nó existente '${nodeId}'. Crie um novo nó tipado ligado por aresta.`
+      );
+    }
+
+    const frozenNode = deepFreeze({
+      module_id: "AB-M16",
+      node_id: nodeId,
+      node_type: node.node_type,
+      epistemic_status: expectedStatus,
+      payload: clonePlain(node.payload ?? {}),
+    });
+
+    this.#nodes.set(nodeId, frozenNode);
+    return frozenNode;
   }
 
-  addEdge(_edge) {
-    throw new Error("NOT_IMPLEMENTED");
+  addEdge(edge) {
+    if (
+      !isPlainObject(edge) ||
+      !isNonEmptyString(edge.from_id) ||
+      !isNonEmptyString(edge.to_id) ||
+      !VALID_EDGE_RELATIONS.has(edge.relation)
+    ) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M16",
+        "Aresta inválida: from_id, to_id e relation válida são obrigatórios."
+      );
+    }
+
+    const fromId = edge.from_id.trim();
+    const toId = edge.to_id.trim();
+    if (fromId === toId) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_EPISTEMIC_COLLAPSE_FORBIDDEN,
+        "AB-M16",
+        "Auto-referência direta (from_id === to_id) é proibida no KnowledgeGraph."
+      );
+    }
+    if (!this.#nodes.has(fromId) || !this.#nodes.has(toId)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M16",
+        "Ambos os nós (from_id e to_id) devem existir antes de criar a aresta."
+      );
+    }
+
+    const frozenEdge = deepFreeze({
+      from_id: fromId,
+      to_id: toId,
+      relation: edge.relation,
+    });
+    this.#edges.push(frozenEdge);
+    return frozenEdge;
   }
 
   updateNodeEpistemicStatus(_nodeId, _newStatus) {
-    throw new Error("NOT_IMPLEMENTED");
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_SILENT_PROMOTION_FORBIDDEN,
+      "AB-M16",
+      "Promoção ou mutação silenciosa de status epistêmico é proibida no KnowledgeGraph."
+    );
   }
 
   promoteNode(_nodeId, _targetType) {
-    throw new Error("NOT_IMPLEMENTED");
+    throw new CognitiveBridgeError(
+      RejectionCode.REJECTED_SILENT_PROMOTION_FORBIDDEN,
+      "AB-M16",
+      "Promoção in-place de tipo de nó é proibida; registre um novo nó tipado com aresta explícita."
+    );
   }
 
-  getNode(_nodeId) {
-    throw new Error("NOT_IMPLEMENTED");
+  getNode(nodeId) {
+    if (!isNonEmptyString(nodeId)) {
+      return null;
+    }
+    return this.#nodes.get(nodeId.trim()) ?? null;
   }
 
-  getNodesByType(_nodeType) {
-    throw new Error("NOT_IMPLEMENTED");
+  getNodesByType(nodeType) {
+    if (!VALID_NODE_TYPES.has(nodeType)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_NODE_TYPE,
+        "AB-M16",
+        `Tipo de nó desconhecido: ${String(nodeType)}.`
+      );
+    }
+    const matched = [...this.#nodes.values()]
+      .filter((n) => n.node_type === nodeType)
+      .sort((a, b) => a.node_id.localeCompare(b.node_id));
+    return deepFreeze(matched);
   }
 
   getEdges() {
-    throw new Error("NOT_IMPLEMENTED");
+    const sorted = [...this.#edges].sort((a, b) => {
+      const ka = `${a.from_id}|${a.relation}|${a.to_id}`;
+      const kb = `${b.from_id}|${b.relation}|${b.to_id}`;
+      return ka.localeCompare(kb);
+    });
+    return deepFreeze(sorted);
   }
 
   exportSnapshot() {
-    throw new Error("NOT_IMPLEMENTED");
+    const nodes = [...this.#nodes.values()].sort((a, b) => a.node_id.localeCompare(b.node_id));
+    const edges = this.getEdges();
+    const payload = {
+      module_id: "AB-M16",
+      nodes,
+      edges,
+    };
+    return deepFreeze({
+      ...payload,
+      snapshot_sha256: sha256Hex(canonicalizeJson(payload)),
+    });
   }
 }
 
-/** AB-M17: Ponte para o Reality Compiler (RC-M01..M12). */
+/**
+ * AB-M17: RealityCompilerBridge
+ * Converte `CapturedPage` -> `Observation` e demais tipos compatíveis com o
+ * contrato do Reality Compiler (`RC-M01..M12`), garantindo
+ * `epistemic_status = "UNVERIFIED_OBSERVATION"` / `"CANDIDATE_CLAIM"`
+ * (nunca `VERIFIED_FACT` automático) e `can_authorize_browser_action = false`.
+ */
 export class RealityCompilerBridge {
-  constructor(_options = {}) {
-    throw new Error("NOT_IMPLEMENTED");
+  #assertNoForbiddenPromotion(input) {
+    if (isPlainObject(input)) {
+      if (FORBIDDEN_EPISTEMIC_SET.has(input.epistemic_status)) {
+        throw new CognitiveBridgeError(
+          RejectionCode.REJECTED_AUTO_VERIFIED_FACT_FORBIDDEN,
+          "AB-M17",
+          "RealityCompilerBridge nunca promove automaticamente artefatos para VERIFIED_FACT."
+        );
+      }
+      if (input.can_authorize_browser_action === true) {
+        throw new CognitiveBridgeError(
+          RejectionCode.REJECTED_BROWSER_ACTION_AUTH_FORBIDDEN,
+          "AB-M17",
+          "Artefatos do RealityCompilerBridge nunca podem autorizar ações do navegador (can_authorize_browser_action=false)."
+        );
+      }
+    }
   }
 
-  compileCapturedPageToObservation(_capturedPage) {
-    throw new Error("NOT_IMPLEMENTED");
+  compileCapturedPageToObservation(capturedPage) {
+    if (!isPlainObject(capturedPage)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M17",
+        "CapturedPage deve ser um objeto válido."
+      );
+    }
+    this.#assertNoForbiddenPromotion(capturedPage);
+
+    const sourceUrl = assertValidHttpUrl(capturedPage.source_url, "AB-M17", "source_url");
+    assertValidIsoTimestamp(capturedPage.captured_at, "AB-M17", "captured_at");
+    const tabIdentity = validateTabIdentity(capturedPage.tab_identity, "AB-M17");
+
+    let contentSha256;
+    if (typeof capturedPage.content === "string" || capturedPage.content instanceof Uint8Array) {
+      contentSha256 = sha256Hex(capturedPage.content);
+      if (capturedPage.content_sha256 !== undefined && capturedPage.content_sha256 !== contentSha256) {
+        throw new CognitiveBridgeError(
+          RejectionCode.REJECTED_INTEGRITY_MISMATCH,
+          "AB-M17",
+          "content_sha256 de CapturedPage não confere com o conteúdo fornecido."
+        );
+      }
+    } else if (isNonEmptyString(capturedPage.content_sha256) && SHA256_HEX_REGEX.test(capturedPage.content_sha256)) {
+      contentSha256 = capturedPage.content_sha256;
+    } else {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_PROVENANCE_INCOMPLETE,
+        "AB-M17",
+        "CapturedPage exige content ou content_sha256 SHA-256 válido."
+      );
+    }
+
+    const core = {
+      schema_version: "RC-M01..M12/v0.1",
+      module_id: "AB-M17",
+      node_type: KnowledgeNodeType.OBSERVATION,
+      epistemic_status: EpistemicStatus.UNVERIFIED_OBSERVATION,
+      can_authorize_browser_action: false,
+      trust_level: TrustLevel.UNTRUSTED_EXTERNAL_CONTENT,
+      provenance: {
+        source_url: sourceUrl,
+        captured_at: capturedPage.captured_at.trim(),
+        tab_identity: tabIdentity,
+        content_sha256: contentSha256,
+      },
+      ...(isNonEmptyString(capturedPage.title) ? { title: capturedPage.title.trim() } : {}),
+    };
+
+    const artifactSha256 = sha256Hex(canonicalizeJson(core));
+    return deepFreeze({
+      observation_id: `obs_${artifactSha256.slice(0, 24)}`,
+      ...core,
+      artifact_sha256: artifactSha256,
+    });
   }
 
-  compileCandidateClaim(_observation, _claimPayload) {
-    throw new Error("NOT_IMPLEMENTED");
+  compileCandidateClaim(observation, claimPayload) {
+    if (
+      !isPlainObject(observation) ||
+      observation.node_type !== KnowledgeNodeType.OBSERVATION ||
+      !isNonEmptyString(observation.observation_id)
+    ) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M17",
+        "CandidateClaim deve derivar de uma Observation válida."
+      );
+    }
+    if (!isPlainObject(claimPayload) || !isNonEmptyString(claimPayload.statement)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M17",
+        "claimPayload.statement não vazio é obrigatório."
+      );
+    }
+    this.#assertNoForbiddenPromotion(claimPayload);
+
+    const core = {
+      schema_version: "RC-M01..M12/v0.1",
+      module_id: "AB-M17",
+      node_type: KnowledgeNodeType.CANDIDATE_CLAIM,
+      epistemic_status: EpistemicStatus.CANDIDATE_CLAIM,
+      can_authorize_browser_action: false,
+      trust_level: TrustLevel.UNTRUSTED_EXTERNAL_CONTENT,
+      derived_from_observation_id: observation.observation_id,
+      statement: claimPayload.statement.trim(),
+      ...(claimPayload.metadata !== undefined ? { metadata: clonePlain(claimPayload.metadata) } : {}),
+    };
+
+    const artifactSha256 = sha256Hex(canonicalizeJson(core));
+    return deepFreeze({
+      claim_id: `clm_${artifactSha256.slice(0, 24)}`,
+      ...core,
+      artifact_sha256: artifactSha256,
+    });
   }
 
-  compileTypedArtifact(_nodeType, _payload) {
-    throw new Error("NOT_IMPLEMENTED");
+  compileTypedArtifact(nodeType, payload) {
+    if (!VALID_NODE_TYPES.has(nodeType)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_NODE_TYPE,
+        "AB-M17",
+        `Tipo de artefato não suportado pelo RealityCompilerBridge: ${String(nodeType)}.`
+      );
+    }
+    if (!isPlainObject(payload)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M17",
+        "Payload do artefato tipado deve ser um objeto válido."
+      );
+    }
+    this.#assertNoForbiddenPromotion(payload);
+
+    const expectedStatus = NODE_TYPE_TO_EPISTEMIC_STATUS[nodeType];
+    if (payload.epistemic_status !== undefined && payload.epistemic_status !== expectedStatus) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_EPISTEMIC_COLLAPSE_FORBIDDEN,
+        "AB-M17",
+        `Status epistêmico incompatível para ${nodeType}: recebido '${String(payload.epistemic_status)}', esperado '${expectedStatus}'.`
+      );
+    }
+
+    const sanitizedPayload = clonePlain(payload);
+    delete sanitizedPayload.epistemic_status;
+    delete sanitizedPayload.can_authorize_browser_action;
+
+    const core = {
+      schema_version: "RC-M01..M12/v0.1",
+      module_id: "AB-M17",
+      node_type: nodeType,
+      epistemic_status: expectedStatus,
+      can_authorize_browser_action: false,
+      payload: sanitizedPayload,
+    };
+
+    const artifactSha256 = sha256Hex(canonicalizeJson(core));
+    return deepFreeze({
+      artifact_id: `rc_${nodeType.toLowerCase()}_${artifactSha256.slice(0, 20)}`,
+      ...core,
+      artifact_sha256: artifactSha256,
+    });
   }
 }
 
-/** AB-M18: Empacotador Determinístico RO-Crate para reprodução científica. */
+/**
+ * AB-M18: ResearchReproductionPackager
+ * Gera pacote `RO-Crate` determinístico (`ro-crate-metadata.json` + manifesto de
+ * digests SHA-256) reproduzível entre chamadas para os mesmos inputs.
+ */
 export class ResearchReproductionPackager {
-  constructor(_options = {}) {
-    throw new Error("NOT_IMPLEMENTED");
+  packageRoCrate({
+    crateId,
+    name,
+    description = "",
+    createdAt,
+    artifacts = [],
+    evidenceRecords = [],
+    knowledgeGraphSnapshot = null,
+  } = {}) {
+    if (!isNonEmptyString(crateId) || !isNonEmptyString(name)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M18",
+        "crateId e name são obrigatórios para empacotamento RO-Crate."
+      );
+    }
+    assertValidIsoTimestamp(createdAt, "AB-M18", "createdAt", RejectionCode.REJECTED_NON_DETERMINISTIC_INPUT);
+
+    if (!Array.isArray(artifacts) || !Array.isArray(evidenceRecords)) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INVALID_INPUT,
+        "AB-M18",
+        "artifacts e evidenceRecords devem ser arrays."
+      );
+    }
+
+    const fileMap = new Map();
+
+    const addCanonicalFile = (filePath, obj) => {
+      const serialized = canonicalizeJson(obj);
+      fileMap.set(filePath, serialized);
+    };
+
+    const sortedEvidence = [...evidenceRecords].sort((a, b) =>
+      String(a?.evidence_id ?? "").localeCompare(String(b?.evidence_id ?? ""))
+    );
+    for (const ev of sortedEvidence) {
+      const evId = isNonEmptyString(ev?.evidence_id)
+        ? ev.evidence_id.trim()
+        : `ev_${sha256Hex(canonicalizeJson(ev)).slice(0, 24)}`;
+      addCanonicalFile(`evidence/${evId}.json`, ev);
+    }
+
+    const sortedArtifacts = [...artifacts].sort((a, b) => {
+      const idA = String(a?.artifact_id ?? a?.observation_id ?? a?.claim_id ?? a?.artifact_sha256 ?? "");
+      const idB = String(b?.artifact_id ?? b?.observation_id ?? b?.claim_id ?? b?.artifact_sha256 ?? "");
+      return idA.localeCompare(idB);
+    });
+    for (const artifact of sortedArtifacts) {
+      const artId = isNonEmptyString(artifact?.artifact_id)
+        ? artifact.artifact_id.trim()
+        : isNonEmptyString(artifact?.observation_id)
+          ? artifact.observation_id.trim()
+          : isNonEmptyString(artifact?.claim_id)
+            ? artifact.claim_id.trim()
+            : `art_${sha256Hex(canonicalizeJson(artifact)).slice(0, 24)}`;
+      addCanonicalFile(`artifacts/${artId}.json`, artifact);
+    }
+
+    if (knowledgeGraphSnapshot !== null) {
+      addCanonicalFile("knowledge-graph/snapshot.json", knowledgeGraphSnapshot);
+    }
+
+    const sortedDataPaths = [...fileMap.keys()].sort();
+    const fileEntities = sortedDataPaths.map((filePath) => {
+      const content = fileMap.get(filePath);
+      return {
+        "@id": filePath,
+        "@type": "File",
+        encodingFormat: "application/json",
+        sha256: sha256Hex(content),
+      };
+    });
+
+    const roCrateMetadata = {
+      "@context": "https://w3id.org/ro/crate/1.1/context",
+      "@graph": [
+        {
+          "@id": "ro-crate-metadata.json",
+          "@type": "CreativeWork",
+          about: { "@id": "./" },
+          conformsTo: { "@id": "https://w3id.org/ro/crate/1.1" },
+        },
+        {
+          "@id": "./",
+          "@type": "Dataset",
+          identifier: crateId.trim(),
+          name: name.trim(),
+          description: String(description),
+          datePublished: createdAt.trim(),
+          hasPart: sortedDataPaths.map((filePath) => ({ "@id": filePath })),
+        },
+        ...fileEntities,
+      ],
+    };
+
+    const roCrateMetadataJson = canonicalizeJson(roCrateMetadata);
+    fileMap.set("ro-crate-metadata.json", roCrateMetadataJson);
+
+    const allPaths = [...fileMap.keys()].sort();
+    const files = {};
+    const digestManifest = {};
+
+    for (const filePath of allPaths) {
+      const content = fileMap.get(filePath);
+      files[filePath] = content;
+      digestManifest[filePath] = {
+        sha256: sha256Hex(content),
+        size_bytes: Buffer.byteLength(content, "utf8"),
+      };
+    }
+
+    const packageSha256 = sha256Hex(canonicalizeJson(digestManifest));
+
+    return deepFreeze({
+      module_id: "AB-M18",
+      crate_id: crateId.trim(),
+      ro_crate_metadata_json: roCrateMetadataJson,
+      ro_crate_metadata: roCrateMetadata,
+      files,
+      digest_manifest: digestManifest,
+      package_sha256: packageSha256,
+    });
   }
 
-  packageRoCrate(_input) {
-    throw new Error("NOT_IMPLEMENTED");
-  }
+  verifyRoCratePackage(pkg) {
+    if (
+      !isPlainObject(pkg) ||
+      !isPlainObject(pkg.files) ||
+      !isPlainObject(pkg.digest_manifest) ||
+      !isNonEmptyString(pkg.package_sha256)
+    ) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INTEGRITY_MISMATCH,
+        "AB-M18",
+        "Pacote RO-Crate malformado para verificação."
+      );
+    }
 
-  verifyRoCratePackage(_pkg) {
-    throw new Error("NOT_IMPLEMENTED");
+    const manifestPaths = Object.keys(pkg.digest_manifest).sort();
+    const filePaths = Object.keys(pkg.files).sort();
+
+    if (
+      manifestPaths.length !== filePaths.length ||
+      !manifestPaths.every((p, idx) => p === filePaths[idx]) ||
+      !manifestPaths.includes("ro-crate-metadata.json")
+    ) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INTEGRITY_MISMATCH,
+        "AB-M18",
+        "Divergência entre arquivos presentes e entradas do manifesto SHA-256."
+      );
+    }
+
+    for (const filePath of manifestPaths) {
+      const content = pkg.files[filePath];
+      const expected = pkg.digest_manifest[filePath];
+      if (typeof content !== "string" || !isPlainObject(expected)) {
+        throw new CognitiveBridgeError(
+          RejectionCode.REJECTED_INTEGRITY_MISMATCH,
+          "AB-M18",
+          `Entrada inválida no manifesto para ${filePath}.`
+        );
+      }
+      const actualSha = sha256Hex(content);
+      const actualSize = Buffer.byteLength(content, "utf8");
+      if (actualSha !== expected.sha256 || actualSize !== expected.size_bytes) {
+        throw new CognitiveBridgeError(
+          RejectionCode.REJECTED_INTEGRITY_MISMATCH,
+          "AB-M18",
+          `Violação de integridade SHA-256 detectada em ${filePath}.`,
+          { file_path: filePath, expected_sha256: expected.sha256, actual_sha256: actualSha }
+        );
+      }
+    }
+
+    if (pkg.files["ro-crate-metadata.json"] !== pkg.ro_crate_metadata_json) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INTEGRITY_MISMATCH,
+        "AB-M18",
+        "ro-crate-metadata.json diverge de ro_crate_metadata_json."
+      );
+    }
+
+    const recomputedPackageSha = sha256Hex(canonicalizeJson(pkg.digest_manifest));
+    if (recomputedPackageSha !== pkg.package_sha256) {
+      throw new CognitiveBridgeError(
+        RejectionCode.REJECTED_INTEGRITY_MISMATCH,
+        "AB-M18",
+        "package_sha256 não confere com o manifesto de digests.",
+        { expected: pkg.package_sha256, actual: recomputedPackageSha }
+      );
+    }
+
+    return deepFreeze({
+      module_id: "AB-M18",
+      valid: true,
+      file_count: manifestPaths.length,
+      package_sha256: recomputedPackageSha,
+    });
   }
 }
