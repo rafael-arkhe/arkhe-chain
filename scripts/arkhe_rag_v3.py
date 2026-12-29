@@ -355,6 +355,8 @@ class Gateway:
             body = row["answer"] if denied is None else None
         if denied:
             raise Denied(denied)
+        if body is None:
+            raise Denied("answer_integrity_failed")
         return Release(body=body, receipt=receipt)
 
     def audit(self) -> dict:

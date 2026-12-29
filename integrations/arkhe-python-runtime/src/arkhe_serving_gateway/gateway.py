@@ -20,7 +20,7 @@ import unicodedata
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -4542,7 +4542,7 @@ def create_serving_gateway_app(
         async with AsyncExitStack() as stack:
             stack.push_async_callback(_close_shared_http_client)
             for resource in (proxy, active_verifier, active_queue, active_stt, active_tts):
-                if hasattr(resource, "__aenter__") and hasattr(resource, "__aexit__"):
+                if isinstance(resource, AbstractAsyncContextManager):
                     await stack.enter_async_context(resource)
                 elif isinstance(resource, AsyncClosableProtocol):
                     stack.push_async_callback(resource.aclose)

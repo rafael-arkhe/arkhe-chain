@@ -134,9 +134,17 @@ def validate_upstream_url(
     dns_resolver: Callable[[str, int], Sequence[tuple[Any, ...]]] | None = None,
 ) -> str:
     """Valida URLs upstream HTTP(S) rejeitando credenciais embutidas, IMDS, redes privadas e DNS rebinding."""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError(
+            f"FAIL_CLOSED: {field_name} não pode conter caracteres de controle ASCII (CR/LF/NUL/TAB)."
+        )
     normalized = url.strip()
     if not normalized:
         raise ValueError(f"FAIL_CLOSED: {field_name} não pode ser vazio.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in normalized):
+        raise ValueError(
+            f"FAIL_CLOSED: {field_name} não pode conter caracteres de controle ou espaços internos."
+        )
 
     parsed = urlsplit(normalized)
     scheme = parsed.scheme.lower()
@@ -395,9 +403,24 @@ class ServingStreamRequest(BaseModel):
     quantization: QuantizationProfile | None = Field(default=None)
     max_context_tokens: int = Field(default=4096, ge=128, le=1_048_576)
     max_tokens: int = Field(default=512, ge=1, le=32_768)
-    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
-    timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0, allow_inf_nan=False)
+    timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0, allow_inf_nan=False)
     buffer_until_verified: bool = Field(default=False)
+
+    @field_validator(
+        "max_context_tokens",
+        "max_tokens",
+        "temperature",
+        "timeout_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_numeric_fields(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(
+                "FAIL_CLOSED: campos numéricos de ServingStreamRequest não aceitam booleano."
+            )
+        return value
 
     @field_validator("quantization", mode="before")
     @classmethod
@@ -461,9 +484,16 @@ class StreamEvent(BaseModel):
     error_code: str | None = None
     detail: str | None = None
     http_status: int | None = Field(default=None, ge=200, le=599)
-    ttft_ms: float | None = Field(default=None, ge=0.0)
-    tpot_ms: float | None = Field(default=None, ge=0.0)
+    ttft_ms: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    tpot_ms: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     fail_closed: bool = Field(default=True)
+
+    @field_validator("ttft_ms", "tpot_ms", mode="before")
+    @classmethod
+    def _reject_bool_latency_metrics(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("FAIL_CLOSED: métricas numéricas de StreamEvent não aceitam booleano.")
+        return value
 
     @field_validator("algorithm_card_digest")
     @classmethod
