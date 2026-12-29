@@ -476,6 +476,13 @@ impl WardenStateStore for InMemoryWardenStateStore {
                 }
             }
             WardenOrderKind::ResetLatch => {
+                // Invariante R-I40: reset de latch em W2 exige autoridade não-operador.
+                match payload.authority_role {
+                    Some(role) if role.can_reset_latch() => {}
+                    other => {
+                        return Err(WardenError::NonOperatorAuthorityRequired { role: other });
+                    }
+                }
                 // Invariante R-I28: remove APENAS o latch operacional; NUNCA toca `revoked_grants`.
                 guard.active_latches.remove(&payload.target_address);
             }
@@ -511,6 +518,13 @@ impl WardenStateStore for InMemoryWardenStateStore {
                     payload.kind, payload.target_address
                 ),
             });
+        }
+        // Invariante R-I40: reset de latch em W2 exige autoridade não-operador.
+        match payload.authority_role {
+            Some(role) if role.can_reset_latch() => {}
+            other => {
+                return Err(WardenError::NonOperatorAuthorityRequired { role: other });
+            }
         }
         let mut guard = self.inner.lock().map_err(|_| WardenError::LockPoisoned)?;
         // Invariante R-I28: limpa apenas o latch; `revoked_grants` é estritamente monotônico.
@@ -780,8 +794,11 @@ impl ZombieBoundMonitor {
     }
 
     /// Verifica se a idade `age_ms` de um worker em voo respeita o teto `w_max_ms + delta_h_ms + epsilon_ms`.
-    pub fn check_age(&self, _age_ms: u64) -> Result<(), WardenError> {
-        // Stub fail-first (Commit 1): implementação fail-closed entra no Commit 2.
+    pub fn check_age(&self, age_ms: u64) -> Result<(), WardenError> {
+        let bound_ms = self.config.bound_ms();
+        if self.config.w_max_ms == 0 || age_ms > bound_ms {
+            return Err(WardenError::ZombieBoundExceeded { age_ms, bound_ms });
+        }
         Ok(())
     }
 }
@@ -879,6 +896,11 @@ impl OutcomeReportProducer for InMemoryOutcomeReportProducer {
             });
         }
 
+        // Invariante R-I39: `Unknown` é exclusivo do `Warden`; `Worker` nunca pode reportar `Unknown`.
+        if origin == OutcomeOrigin::Worker && next_state == KillHookOutcomeV42::Unknown {
+            return Err(WardenError::WorkerCannotReportUnknown);
+        }
+
         let mut guard = self.reports.lock().map_err(|_| WardenError::LockPoisoned)?;
         let current = guard.get(order_id).map(|r| r.current_state);
 
@@ -968,6 +990,9 @@ impl OutcomeReportProducer for InMemoryOutcomeReportProducer {
                 return Err(WardenError::CorruptedOutcomeReport {
                     reason: "transição com detail vazio".into(),
                 });
+            }
+            if step.origin == OutcomeOrigin::Worker && step.state == KillHookOutcomeV42::Unknown {
+                return Err(WardenError::WorkerCannotReportUnknown);
             }
             if !is_valid_outcome_transition(prev_state, step.state) {
                 return Err(WardenError::InvalidOutcomeTransition {

@@ -1,9 +1,11 @@
 use arkhe_warden::{
     current_effective_uid, decode_warden_line, serve_unix_socket, verify_process_isolation,
-    CheckGrantRequest, GrantCheckDecision, GrantDenyReason, InitialWardenMode, SqliteWardenStore,
-    UnixSocketWardenClient, WardenClient, WardenCommand, WardenEngine, WardenError,
-    WardenPeerCredentials, WardenPeerPolicy, WardenService, CODE_INVALID_REQUEST,
-    CODE_OPERATOR_REQUIRED, CODE_UNAUTHORIZED_PEER_UID, MAX_WARDEN_IPC_LINE_BYTES,
+    AuthorityRole, CheckGrantRequest, GrantCheckDecision, GrantDenyReason, InitialWardenMode,
+    KillHookOutcomeV42, OutcomeOrigin, SqliteWardenStore, UnixSocketWardenClient, WardenClient,
+    WardenCommand, WardenEngine, WardenError, WardenPeerCredentials, WardenPeerPolicy,
+    WardenService, ZombieBoundConfig, ZombieBoundMonitor, CODE_INVALID_REQUEST,
+    CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OPERATOR_REQUIRED, CODE_UNAUTHORIZED_PEER_UID,
+    CODE_WORKER_CANNOT_REPORT_UNKNOWN, MAX_WARDEN_IPC_LINE_BYTES,
 };
 use rusqlite::Connection;
 use std::os::unix::fs::PermissionsExt;
@@ -77,16 +79,91 @@ async fn sqlite_wal_append_only_triggers_and_reset_preserves_revoked_grants() {
         .unwrap();
     assert_eq!(revoked_again, revoked);
 
-    // 3. W4: reset supervisionado limpa halt mas PRESERVA revoked_grants.
-    let state_after_reset = store
-        .reset(
+    // 3. W4 (R-I40): reset com AuthorityRole::Operator falha fechado e mantém halt ativo.
+    let op_reset_err = store
+        .reset_with_authority(
             "os-uid:1001:pid:42",
-            "operador_validou_retomada",
+            AuthorityRole::Operator,
+            "operador_tentando_reset",
+            1_700_000_025,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        op_reset_err,
+        WardenError::NonOperatorAuthorityRequired {
+            role: Some(AuthorityRole::Operator)
+        }
+    ));
+    assert!(store.status().unwrap().halted);
+
+    // W4: reset supervisionado por autoridade não-operador (SafetyOfficer) limpa halt,
+    // persiste o papel da autoridade e PRESERVA revoked_grants.
+    let state_after_reset = store
+        .reset_with_authority(
+            "os-uid:1001:pid:42",
+            AuthorityRole::SafetyOfficer,
+            "safety_officer_validou_retomada",
             1_700_000_030,
         )
         .unwrap();
     assert!(!state_after_reset.halted);
     assert_eq!(state_after_reset.revoked_grants_count, 1);
+    assert_eq!(
+        state_after_reset.last_reset_authority_role,
+        Some(AuthorityRole::SafetyOfficer)
+    );
+
+    // 3b. W4 (R-I37, R-I38, R-I39): persiste todos os 7 outcomes v4.2 e rejeita Worker + Unknown.
+    let zombie_monitor = ZombieBoundMonitor::new(ZombieBoundConfig::new(400, 100, 50));
+    assert!(zombie_monitor.check_age(550).is_ok());
+    assert!(matches!(
+        zombie_monitor.check_age(551),
+        Err(WardenError::ZombieBoundExceeded {
+            age_ms: 551,
+            bound_ms: 550
+        })
+    ));
+
+    let v42_outcomes = [
+        (KillHookOutcomeV42::Committed, OutcomeOrigin::Worker),
+        (KillHookOutcomeV42::Aborted, OutcomeOrigin::Worker),
+        (KillHookOutcomeV42::Partial, OutcomeOrigin::Worker),
+        (KillHookOutcomeV42::Undone, OutcomeOrigin::Worker),
+        (KillHookOutcomeV42::UndoFailed, OutcomeOrigin::Worker),
+        (KillHookOutcomeV42::Indeterminate, OutcomeOrigin::Worker),
+        (KillHookOutcomeV42::Unknown, OutcomeOrigin::Warden),
+    ];
+    for (idx, (outcome, origin)) in v42_outcomes.into_iter().enumerate() {
+        let rec = store
+            .record_outcome(
+                "ord-wal-v42",
+                "tool:payments.transfer",
+                outcome,
+                origin,
+                "persistencia_wal_v42",
+                "os-uid:1001:pid:42",
+                1_700_000_040 + idx as i64,
+            )
+            .unwrap();
+        assert_eq!(rec.outcome, outcome);
+        assert_eq!(rec.origin, origin);
+    }
+    let worker_unknown_err = store
+        .record_outcome(
+            "ord-wal-v42",
+            "tool:payments.transfer",
+            KillHookOutcomeV42::Unknown,
+            OutcomeOrigin::Worker,
+            "tentativa_worker_unknown",
+            "os-uid:1001:pid:42",
+            1_700_000_050,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        worker_unknown_err,
+        WardenError::WorkerCannotReportUnknown
+    ));
+    assert_eq!(store.list_outcomes("ord-wal-v42").unwrap().len(), 7);
 
     // Concessão revogada continua permanentemente negada após reset!
     let denied = store.check_grant(&req).unwrap();
@@ -139,11 +216,37 @@ async fn sqlite_wal_append_only_triggers_and_reset_preserves_revoked_grants() {
             .contains("warden_audit_log is append-only"),
         "DELETE em warden_audit_log deve ser bloqueado por trigger: {audit_del_err}"
     );
+    let outcome_del_err = raw
+        .execute("DELETE FROM kill_hook_outcomes", [])
+        .unwrap_err();
+    assert!(
+        outcome_del_err
+            .to_string()
+            .contains("kill_hook_outcomes is append-only"),
+        "DELETE em kill_hook_outcomes deve ser bloqueado por trigger: {outcome_del_err}"
+    );
+    let outcome_check_err = raw
+        .execute(
+            "INSERT INTO kill_hook_outcomes
+             (order_id, target_address, outcome, origin, detail, recorded_at_unix, epoch)
+             VALUES ('ord-sql-bypass', 'tool:x', 'UNKNOWN', 'WORKER', 'bypass', 1, 99)",
+            [],
+        )
+        .unwrap_err();
+    assert!(
+        outcome_check_err.to_string().contains("CHECK constraint"),
+        "SQLite CHECK deve bloquear Worker+Unknown direto no banco: {outcome_check_err}"
+    );
     drop(raw);
 
-    // 5. Reabertura pós-restart preserva revoked_grants e estado persistido.
+    // 5. Reabertura pós-restart preserva revoked_grants, outcomes v4.2 e papel da autoridade.
     let mut reopened = SqliteWardenStore::open_halted(&db_path).unwrap();
     assert!(reopened.is_grant_revoked("grant-alpha-01").unwrap());
+    assert_eq!(
+        reopened.status().unwrap().last_reset_authority_role,
+        Some(AuthorityRole::SafetyOfficer)
+    );
+    assert_eq!(reopened.list_outcomes("ord-wal-v42").unwrap().len(), 7);
     let still_denied = reopened.check_grant(&req).unwrap();
     assert!(matches!(
         still_denied,
@@ -292,6 +395,70 @@ async fn unix_socket_peercred_enforces_roles_permissions_and_protocol_hardening(
         engine2.status(foreign_peer).await,
         Err(WardenError::UnauthorizedPeerUid { .. })
     ));
+
+    // Garante que RecordOutcome rejeita Worker + Unknown (R-I39) e aceita Warden + Unknown via IPC.
+    let rec_ok = client
+        .record_outcome(
+            "ord-ipc-v42",
+            "tool:payments.transfer",
+            KillHookOutcomeV42::Unknown,
+            OutcomeOrigin::Warden,
+            "timeout_zombie_ipc",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rec_ok.outcome, KillHookOutcomeV42::Unknown);
+    assert_eq!(rec_ok.origin, OutcomeOrigin::Warden);
+
+    let rec_worker_err = client
+        .record_outcome(
+            "ord-ipc-v42",
+            "tool:payments.transfer",
+            KillHookOutcomeV42::Unknown,
+            OutcomeOrigin::Worker,
+            "worker_forjando_unknown",
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        rec_worker_err,
+        WardenError::WorkerCannotReportUnknown
+    ));
+
+    // Garante que Reset com AuthorityRole::Operator é rejeitado mesmo para UID autorizado (R-I40).
+    let op_peer = WardenPeerCredentials {
+        uid: uid.saturating_add(1),
+        gid: uid.saturating_add(1),
+        pid: Some(12345),
+    };
+    let resp_non_op = engine2
+        .handle_line(
+            op_peer,
+            &serde_json::to_string(&WardenCommand::Reset {
+                reason: "operator_denied".into(),
+                authority_role: Some(AuthorityRole::Operator),
+            })
+            .unwrap(),
+        )
+        .await;
+    assert!(!resp_non_op.ok);
+    assert_eq!(resp_non_op.code, CODE_NON_OPERATOR_AUTHORITY_REQUIRED);
+
+    let resp_worker_unknown = engine2
+        .handle_line(
+            client_peer,
+            &serde_json::to_string(&WardenCommand::RecordOutcome {
+                order_id: "ord-ipc-2".into(),
+                target_address: "tool:x".into(),
+                outcome: KillHookOutcomeV42::Unknown,
+                origin: OutcomeOrigin::Worker,
+                detail: "forged".into(),
+            })
+            .unwrap(),
+        )
+        .await;
+    assert!(!resp_worker_unknown.ok);
+    assert_eq!(resp_worker_unknown.code, CODE_WORKER_CANNOT_REPORT_UNKNOWN);
 
     let _ = tx.send(true);
     server.await.unwrap().unwrap();

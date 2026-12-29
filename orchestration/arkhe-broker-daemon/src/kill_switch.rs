@@ -14,9 +14,9 @@ use arkhe_kernel::broker_sqlite::{
     AuthenticatedOperator, GlobalKillSwitchState, InitialKillSwitchMode, SqliteDispatchJournal,
 };
 use arkhe_kernel::warden::{
-    AuthorityRole, CallToken, CallTokenClaims, KillHookOutcomeReport, KillHookOutcomeV42,
-    OutcomeOrigin, OutcomeReportProducer, SignedWardenOrder, WardenCheckAddress, WardenError,
-    WardenOrderKind, WardenStateSnapshot, WardenSubsystem, WARDEN_GLOBAL_ADDRESS,
+    CallToken, CallTokenClaims, KillHookOutcomeReport, KillHookOutcomeV42, OutcomeOrigin,
+    OutcomeReportProducer, SignedWardenOrder, WardenCheckAddress, WardenError, WardenOrderKind,
+    WardenStateSnapshot, WardenSubsystem, WARDEN_GLOBAL_ADDRESS,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1397,7 +1397,7 @@ mod health_tests {
 
     #[test]
     fn kill_switch_controller_integrates_warden_w1_to_w4_without_duplicate_daemon() {
-        use arkhe_kernel::warden::{WardenOrderPayload, WARDEN_FREEZE_STATUS};
+        use arkhe_kernel::warden::{AuthorityRole, WardenOrderPayload, WARDEN_FREEZE_STATUS};
         use ed25519_dalek::SigningKey;
         use std::collections::BTreeMap;
 

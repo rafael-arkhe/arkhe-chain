@@ -215,7 +215,15 @@ impl WardenEngine {
             } => {
                 let res = match authority_role {
                     Some(role) => self.reset_with_authority(peer, role, reason).await,
-                    None => self.reset(peer, reason).await,
+                    None => match self.peer_policy.authorize(peer) {
+                        Ok(WardenPeerRole::Operator) => {
+                            Err(WardenError::NonOperatorAuthorityRequired { role: None })
+                        }
+                        Ok(WardenPeerRole::Client) => {
+                            Err(WardenError::OperatorRoleRequired { uid: peer.uid })
+                        }
+                        Err(err) => Err(err),
+                    },
                 };
                 match res {
                     Ok(state) => WardenResponse {
@@ -330,40 +338,56 @@ impl WardenService for WardenEngine {
         peer: WardenPeerCredentials,
         reason: String,
     ) -> Result<WardenHaltState, WardenError> {
-        let role = self.peer_policy.authorize(peer)?;
-        if role != WardenPeerRole::Operator {
-            return Err(WardenError::OperatorRoleRequired { uid: peer.uid });
-        }
-        let operator = peer.principal_label();
-        let now = unix_now();
-        let mut store = self.lock_store()?;
-        store.reset(&operator, &reason, now)
+        self.reset_with_authority(peer, AuthorityRole::SafetyOfficer, reason)
+            .await
     }
 
     async fn reset_with_authority(
         &self,
         peer: WardenPeerCredentials,
-        _authority_role: AuthorityRole,
+        authority_role: AuthorityRole,
         reason: String,
     ) -> Result<WardenHaltState, WardenError> {
-        // Stub fail-first (Commit 1): validação fail-closed de R-I40 entra no Commit 2.
-        self.reset(peer, reason).await
+        let peer_role = self.peer_policy.authorize(peer)?;
+        if peer_role != WardenPeerRole::Operator {
+            return Err(WardenError::OperatorRoleRequired { uid: peer.uid });
+        }
+        if !authority_role.can_reset_latch() {
+            return Err(WardenError::NonOperatorAuthorityRequired {
+                role: Some(authority_role),
+            });
+        }
+        let operator = peer.principal_label();
+        let now = unix_now();
+        let mut store = self.lock_store()?;
+        store.reset_with_authority(&operator, authority_role, &reason, now)
     }
 
     async fn record_outcome(
         &self,
         peer: WardenPeerCredentials,
-        _order_id: String,
-        _target_address: String,
-        _outcome: KillHookOutcomeV42,
-        _origin: OutcomeOrigin,
-        _detail: String,
+        order_id: String,
+        target_address: String,
+        outcome: KillHookOutcomeV42,
+        origin: OutcomeOrigin,
+        detail: String,
     ) -> Result<OutcomeReportRecord, WardenError> {
         let _role = self.peer_policy.authorize(peer)?;
-        // Stub fail-first (Commit 1): persistência SQLite WAL entra no Commit 2.
-        Err(WardenError::Store(
-            "record_outcome pendente de implementação no Commit 2".into(),
-        ))
+        if origin == OutcomeOrigin::Worker && outcome == KillHookOutcomeV42::Unknown {
+            return Err(WardenError::WorkerCannotReportUnknown);
+        }
+        let actor = peer.principal_label();
+        let now = unix_now();
+        let mut store = self.lock_store()?;
+        store.record_outcome(
+            &order_id,
+            &target_address,
+            outcome,
+            origin,
+            &detail,
+            &actor,
+            now,
+        )
     }
 
     async fn status(&self, peer: WardenPeerCredentials) -> Result<WardenHaltState, WardenError> {

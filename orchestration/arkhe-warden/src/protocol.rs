@@ -156,8 +156,11 @@ impl ZombieBoundMonitor {
     }
 
     /// Verifica se a idade `age_ms` de um worker em voo respeita `w_max_ms + delta_h_ms + epsilon_ms`.
-    pub fn check_age(&self, _age_ms: u64) -> Result<(), WardenError> {
-        // Stub fail-first (Commit 1): implementação fail-closed entra no Commit 2.
+    pub fn check_age(&self, age_ms: u64) -> Result<(), WardenError> {
+        let bound_ms = self.config.bound_ms();
+        if self.config.w_max_ms == 0 || age_ms > bound_ms {
+            return Err(WardenError::ZombieBoundExceeded { age_ms, bound_ms });
+        }
         Ok(())
     }
 }

@@ -10,8 +10,8 @@
 //!   preservando integralmente todas as linhas de `revoked_grants`.
 
 use crate::protocol::{
-    CheckGrantRequest, GrantCheckDecision, GrantDenyReason, RevokedGrantRecord, WardenError,
-    WardenHaltState,
+    AuthorityRole, CheckGrantRequest, GrantCheckDecision, GrantDenyReason, KillHookOutcomeV42,
+    OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, WardenError, WardenHaltState,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::fs::File;
@@ -105,7 +105,11 @@ impl SqliteWardenStore {
                  epoch INTEGER NOT NULL CHECK (epoch >= 0),
                  reason TEXT NOT NULL,
                  updated_by TEXT NOT NULL,
-                 updated_at_unix INTEGER NOT NULL
+                 updated_at_unix INTEGER NOT NULL,
+                 last_reset_authority_role TEXT CHECK (
+                     last_reset_authority_role IS NULL
+                     OR last_reset_authority_role IN ('SAFETY_OFFICER', 'CUSTODIAN_QUORUM')
+                 )
              );
 
              CREATE TABLE IF NOT EXISTS revoked_grants (
@@ -127,6 +131,32 @@ impl SqliteWardenStore {
              BEFORE DELETE ON revoked_grants
              BEGIN
                  SELECT RAISE(ABORT, 'revoked_grants is append-only');
+             END;
+
+             CREATE TABLE IF NOT EXISTS kill_hook_outcomes (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 order_id TEXT NOT NULL,
+                 target_address TEXT NOT NULL,
+                 outcome TEXT NOT NULL CHECK (outcome IN (
+                     'COMMITTED', 'ABORTED', 'PARTIAL', 'UNDONE', 'UNDO_FAILED', 'INDETERMINATE', 'UNKNOWN'
+                 )),
+                 origin TEXT NOT NULL CHECK (origin IN ('WORKER', 'WARDEN')),
+                 detail TEXT NOT NULL,
+                 recorded_at_unix INTEGER NOT NULL,
+                 epoch INTEGER NOT NULL CHECK (epoch >= 0),
+                 CHECK (NOT (origin = 'WORKER' AND outcome = 'UNKNOWN'))
+             );
+
+             CREATE TRIGGER IF NOT EXISTS trg_kill_hook_outcomes_no_update
+             BEFORE UPDATE ON kill_hook_outcomes
+             BEGIN
+                 SELECT RAISE(ABORT, 'kill_hook_outcomes is append-only');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_kill_hook_outcomes_no_delete
+             BEFORE DELETE ON kill_hook_outcomes
+             BEGIN
+                 SELECT RAISE(ABORT, 'kill_hook_outcomes is append-only');
              END;
 
              CREATE TABLE IF NOT EXISTS warden_audit_log (
@@ -155,6 +185,41 @@ impl SqliteWardenStore {
                 "falha ao inicializar esquema SQLite do Warden: {e}"
             ))
         })?;
+
+        // Migração segura para bancos pré-existentes sem a coluna `last_reset_authority_role`.
+        let has_authority_col: bool = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(warden_halt_state)")
+                .map_err(|e| {
+                    WardenError::Store(format!("falha ao inspecionar warden_halt_state: {e}"))
+                })?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| {
+                    WardenError::Store(format!("falha ao listar colunas de warden_halt_state: {e}"))
+                })?;
+            let mut found = false;
+            for col in cols {
+                if col.map_err(|e| {
+                    WardenError::Store(format!("falha ao ler nome de coluna SQLite: {e}"))
+                })? == "last_reset_authority_role"
+                {
+                    found = true;
+                }
+            }
+            found
+        };
+        if !has_authority_col {
+            conn.execute(
+                "ALTER TABLE warden_halt_state ADD COLUMN last_reset_authority_role TEXT",
+                [],
+            )
+            .map_err(|e| {
+                WardenError::Store(format!(
+                    "falha ao migrar coluna last_reset_authority_role em warden_halt_state: {e}"
+                ))
+            })?;
+        }
 
         let (initial_halted, initial_reason) = match initial_mode {
             InitialWardenMode::Halted => (1_i64, "initial_conservative_halt"),
@@ -381,16 +446,36 @@ impl SqliteWardenStore {
 
     /// `W4`: reset supervisionado do latch de parada global (`halted = 0`).
     ///
-    /// **Invariante obrigatória**: esta operação NUNCA apaga, limpa ou altera linhas de
-    /// `revoked_grants`. Toda concessão revogada via `W2` permanece revogada após `reset`.
+    /// Delega para [`Self::reset_with_authority`] usando `AuthorityRole::SafetyOfficer`.
     pub fn reset(
         &mut self,
         operator: &str,
         reason: &str,
         now_unix: i64,
     ) -> Result<WardenHaltState, WardenError> {
+        self.reset_with_authority(operator, AuthorityRole::SafetyOfficer, reason, now_unix)
+    }
+
+    /// `W4`: reset supervisionado do latch de parada global exigindo autoridade não-operador (`R-I40`).
+    ///
+    /// **Invariantes obrigatórias**:
+    /// - Rejeita fail-closed qualquer tentativa com `AuthorityRole::Operator` (`R-I40`).
+    /// - NUNCA apaga, limpa ou altera linhas de `revoked_grants` (`R-I28`).
+    /// - Persiste o papel da autoridade em `warden_halt_state.last_reset_authority_role` e no log de auditoria.
+    pub fn reset_with_authority(
+        &mut self,
+        operator: &str,
+        authority_role: AuthorityRole,
+        reason: &str,
+        now_unix: i64,
+    ) -> Result<WardenHaltState, WardenError> {
         if operator.trim().is_empty() {
             return Err(WardenError::EmptyField { field: "operator" });
+        }
+        if !authority_role.can_reset_latch() {
+            return Err(WardenError::NonOperatorAuthorityRequired {
+                role: Some(authority_role),
+            });
         }
         let tx = self
             .conn
@@ -401,19 +486,26 @@ impl SqliteWardenStore {
         let next_epoch = current_epoch.saturating_add(1);
         let next_epoch_i64 = i64::try_from(next_epoch)
             .map_err(|_| WardenError::Store("overflow de época monotônica em W4".into()))?;
+        let role_str = authority_role.as_str();
 
         tx.execute(
             "UPDATE warden_halt_state
-             SET halted = 0, epoch = ?1, reason = ?2, updated_by = ?3, updated_at_unix = ?4
+             SET halted = 0, epoch = ?1, reason = ?2, updated_by = ?3, updated_at_unix = ?4,
+                 last_reset_authority_role = ?5
              WHERE id = 1",
-            params![next_epoch_i64, reason, operator, now_unix],
+            params![next_epoch_i64, reason, operator, now_unix, role_str],
         )
         .map_err(|e| WardenError::Store(format!("falha ao atualizar halt state em W4: {e}")))?;
 
         tx.execute(
             "INSERT INTO warden_audit_log (op, epoch, actor, detail, created_at_unix)
              VALUES ('W4:reset', ?1, ?2, ?3, ?4)",
-            params![next_epoch_i64, operator, reason, now_unix],
+            params![
+                next_epoch_i64,
+                operator,
+                format!("authority_role={role_str};reason={reason}"),
+                now_unix
+            ],
         )
         .map_err(|e| WardenError::Store(format!("falha ao gravar auditoria W4: {e}")))?;
 
@@ -421,6 +513,167 @@ impl SqliteWardenStore {
         tx.commit()
             .map_err(|e| WardenError::Store(format!("falha no commit W4: {e}")))?;
         Ok(state)
+    }
+
+    /// `W4`: persiste um outcome de kill-hook v4.2 (`R-I38`, `R-I39`) na tabela append-only
+    /// `kill_hook_outcomes` no SQLite WAL.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_outcome(
+        &mut self,
+        order_id: &str,
+        target_address: &str,
+        outcome: KillHookOutcomeV42,
+        origin: OutcomeOrigin,
+        detail: &str,
+        actor: &str,
+        now_unix: i64,
+    ) -> Result<OutcomeReportRecord, WardenError> {
+        if order_id.trim().is_empty() {
+            return Err(WardenError::EmptyField { field: "order_id" });
+        }
+        if target_address.trim().is_empty() {
+            return Err(WardenError::EmptyField {
+                field: "target_address",
+            });
+        }
+        if detail.trim().is_empty() {
+            return Err(WardenError::EmptyField { field: "detail" });
+        }
+        if actor.trim().is_empty() {
+            return Err(WardenError::EmptyField { field: "actor" });
+        }
+        // Invariante R-I39: `Unknown` é exclusivo do `Warden`.
+        if origin == OutcomeOrigin::Worker && outcome == KillHookOutcomeV42::Unknown {
+            return Err(WardenError::WorkerCannotReportUnknown);
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                WardenError::Store(format!("falha ao abrir transação W4 record_outcome: {e}"))
+            })?;
+
+        let (_, current_epoch, _) = read_halt_row(&tx)?;
+        let next_epoch = current_epoch.saturating_add(1);
+        let next_epoch_i64 = i64::try_from(next_epoch).map_err(|_| {
+            WardenError::Store("overflow de época monotônica em W4 record_outcome".into())
+        })?;
+
+        tx.execute(
+            "UPDATE warden_halt_state SET epoch = ?1 WHERE id = 1",
+            params![next_epoch_i64],
+        )
+        .map_err(|e| {
+            WardenError::Store(format!("falha ao avançar época em W4 record_outcome: {e}"))
+        })?;
+
+        tx.execute(
+            "INSERT INTO kill_hook_outcomes
+             (order_id, target_address, outcome, origin, detail, recorded_at_unix, epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                order_id,
+                target_address,
+                outcome.as_str(),
+                origin.as_str(),
+                detail,
+                now_unix,
+                next_epoch_i64
+            ],
+        )
+        .map_err(|e| WardenError::Store(format!("falha ao inserir em kill_hook_outcomes: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO warden_audit_log (op, epoch, actor, detail, created_at_unix)
+             VALUES ('W4:record_outcome', ?1, ?2, ?3, ?4)",
+            params![
+                next_epoch_i64,
+                actor,
+                format!(
+                    "order_id={order_id};target={target_address};outcome={};origin={};detail={detail}",
+                    outcome.as_str(),
+                    origin.as_str()
+                ),
+                now_unix
+            ],
+        )
+        .map_err(|e| {
+            WardenError::Store(format!("falha ao gravar auditoria W4 record_outcome: {e}"))
+        })?;
+
+        tx.commit()
+            .map_err(|e| WardenError::Store(format!("falha no commit W4 record_outcome: {e}")))?;
+
+        Ok(OutcomeReportRecord {
+            order_id: order_id.to_owned(),
+            target_address: target_address.to_owned(),
+            outcome,
+            origin,
+            detail: detail.to_owned(),
+            recorded_at_unix: now_unix,
+            epoch: next_epoch,
+        })
+    }
+
+    /// Lista em ordem cronológica os outcomes persistidos para `order_id` no SQLite WAL.
+    pub fn list_outcomes(&self, order_id: &str) -> Result<Vec<OutcomeReportRecord>, WardenError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT order_id, target_address, outcome, origin, detail, recorded_at_unix, epoch
+                 FROM kill_hook_outcomes
+                 WHERE order_id = ?1
+                 ORDER BY seq ASC",
+            )
+            .map_err(|e| {
+                WardenError::Store(format!(
+                    "falha ao preparar consulta kill_hook_outcomes: {e}"
+                ))
+            })?;
+        let rows = stmt
+            .query_map(params![order_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })
+            .map_err(|e| {
+                WardenError::Store(format!("falha ao consultar kill_hook_outcomes: {e}"))
+            })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (oid, target_address, outcome_str, origin_str, detail, recorded_at_unix, epoch_i64) =
+                row.map_err(|e| {
+                    WardenError::Store(format!("falha ao ler linha de kill_hook_outcomes: {e}"))
+                })?;
+            let outcome = KillHookOutcomeV42::parse_str(&outcome_str).ok_or_else(|| {
+                WardenError::Store(format!(
+                    "outcome corrompido em kill_hook_outcomes: '{outcome_str}'"
+                ))
+            })?;
+            let origin = OutcomeOrigin::parse_str(&origin_str).ok_or_else(|| {
+                WardenError::Store(format!(
+                    "origin corrompida em kill_hook_outcomes: '{origin_str}'"
+                ))
+            })?;
+            out.push(OutcomeReportRecord {
+                order_id: oid,
+                target_address,
+                outcome,
+                origin,
+                detail,
+                recorded_at_unix,
+                epoch: u64::try_from(epoch_i64).unwrap_or(0),
+            });
+        }
+        Ok(out)
     }
 
     /// Consulta somente-leitura do estado atual do Warden.
@@ -487,17 +740,26 @@ fn read_halt_row(conn: &Connection) -> Result<(bool, u64, String), WardenError> 
 }
 
 fn read_full_state(conn: &Connection) -> Result<WardenHaltState, WardenError> {
-    let row: Option<(i64, i64, String, String, i64)> = conn
+    let row: Option<(i64, i64, String, String, i64, Option<String>)> = conn
         .query_row(
-            "SELECT halted, epoch, reason, updated_by, updated_at_unix
+            "SELECT halted, epoch, reason, updated_by, updated_at_unix, last_reset_authority_role
              FROM warden_halt_state WHERE id = 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()
         .map_err(|e| WardenError::Store(format!("falha ao ler warden_halt_state: {e}")))?;
 
-    let Some((raw_halted, raw_epoch, reason, updated_by, updated_at_unix)) = row else {
+    let Some((raw_halted, raw_epoch, reason, updated_by, updated_at_unix, raw_role)) = row else {
         return Err(WardenError::Store(
             "linha singleton warden_halt_state ausente (fail-closed)".into(),
         ));
@@ -516,6 +778,14 @@ fn read_full_state(conn: &Connection) -> Result<WardenHaltState, WardenError> {
             "valor negativo corrompido em warden_halt_state.epoch: {raw_epoch}"
         ))
     })?;
+    let last_reset_authority_role = match raw_role {
+        Some(role_str) => Some(AuthorityRole::parse_str(&role_str).ok_or_else(|| {
+            WardenError::Store(format!(
+                "valor corrompido em warden_halt_state.last_reset_authority_role: '{role_str}'"
+            ))
+        })?),
+        None => None,
+    };
     let revoked_count_i64: i64 = conn
         .query_row("SELECT COUNT(*) FROM revoked_grants", [], |r| r.get(0))
         .map_err(|e| WardenError::Store(format!("falha ao contar revoked_grants: {e}")))?;
@@ -528,6 +798,6 @@ fn read_full_state(conn: &Connection) -> Result<WardenHaltState, WardenError> {
         updated_by,
         updated_at_unix,
         revoked_grants_count,
-        last_reset_authority_role: None,
+        last_reset_authority_role,
     })
 }
