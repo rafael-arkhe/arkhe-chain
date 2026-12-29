@@ -260,6 +260,21 @@ SLO_ALERT_RUNBOOK_ANCHOR_MISSING = "SLO_ALERT_RUNBOOK_ANCHOR_MISSING"
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_STRICT_LOWER_HEX: frozenset[str] = frozenset("0123456789abcdef")
+
+
+def _decode_strict_lower_hex(raw: str) -> bytes:
+    """Decodifica string hexadecimal estritamente minúscula, sem espaços e de comprimento par."""
+    if (
+        not isinstance(raw, str)
+        or len(raw) == 0
+        or len(raw) % 2 != 0
+        or any(ch not in _STRICT_LOWER_HEX for ch in raw)
+    ):
+        raise ValueError("hexadecimal estrito minúsculo inválido")
+    return bytes.fromhex(raw)
+
+
 DIGITS_RE = re.compile(r"^[0-9]+$")
 SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
 SF_ORG_ID_RE = re.compile(r"^00D[A-Za-z0-9]{12,15}$")

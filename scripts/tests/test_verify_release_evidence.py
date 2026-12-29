@@ -2436,6 +2436,69 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             probe_data = json.loads(proc.stdout)
             self.assertEqual(contract_results, probe_data["results"])
 
+    def test_verify_ed25519_envelope_rejects_whitespace_and_uppercase_hex(self) -> None:
+        """Garante rejeição fail-closed de whitespace e hex maiúsculo antes de bytes.fromhex()."""
+        seed = b"arkhe-strict-hex-ed25519-seed-01"
+        pubkey_hex, sig_hex = _ed25519_sign_digest(seed, VALID_SHA256)
+        valid_sig = {"public_key_id": "acme-kms-key-01", "signature_hex": sig_hex}
+
+        # Linha de base válida deve passar.
+        ok, err = ev.verify_ed25519_envelope(
+            valid_sig, VALID_SHA256, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertTrue(ok, msg=err)
+
+        # signature_hex com whitespace interno ou somente espaços deve falhar como hex inválido.
+        for bad_sig_hex in (
+            "a" * 126 + "  ",
+            "ab " * 42 + "ab",
+            " " * 128,
+        ):
+            bad_sig = {"public_key_id": "acme-kms-key-01", "signature_hex": bad_sig_hex}
+            ok, err = ev.verify_ed25519_envelope(
+                bad_sig, VALID_SHA256, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+            )
+            self.assertFalse(ok)
+            self.assertIsNotNone(err)
+            self.assertIn("not valid hexadecimal", err or "")
+
+        # signature_hex em maiúsculo deve ser rejeitado.
+        ok, err = ev.verify_ed25519_envelope(
+            {"public_key_id": "acme-kms-key-01", "signature_hex": sig_hex.upper()},
+            VALID_SHA256,
+            trusted_pubkeys={"acme-kms-key-01": pubkey_hex},
+        )
+        self.assertFalse(ok)
+
+        # trusted_pubkeys com whitespace interno, bordas, somente espaços ou maiúsculo deve falhar.
+        for bad_pubkey in (
+            pubkey_hex[:32] + "  " + pubkey_hex[32:],
+            f" {pubkey_hex} ",
+            "    ",
+            pubkey_hex.upper(),
+        ):
+            ok, err = ev.verify_ed25519_envelope(
+                valid_sig, VALID_SHA256, trusted_pubkeys={"acme-kms-key-01": bad_pubkey}
+            )
+            self.assertFalse(ok, msg=f"pubkey inválida foi aceita: {bad_pubkey!r}")
+            self.assertIsNotNone(err)
+            self.assertIn("not valid hexadecimal", err or "")
+
+    def test_prereg_manifest_ref_signature_hex_rejects_whitespace_and_uppercase_hex(self) -> None:
+        """Garante rejeição fail-closed de whitespace e hex maiúsculo em prereg_manifest_ref.signature_hex."""
+        for bad_sig_hex in (
+            "a" * 126 + "  ",
+            "ab " * 42 + "ab",
+            " " * 128,
+            "A" * 128,
+        ):
+            payload = _make_m1_payload()
+            payload["prereg_manifest_ref"]["signature_hex"] = bad_sig_hex
+            signed = _sign_bundle(payload, signer_identity="auditor@independent-lab.org")
+            res = ev.verify_evidence_bundle(signed)
+            self.assertFalse(res["ok"], msg=f"signature_hex inválida aceita: {bad_sig_hex!r}")
+            self.assertIn(ev.EVIDENCE_PREREG_SIGNATURE_MISSING, res["error_codes"])
+
 
 def _make_pol_g2_legacy_payload(**overrides: object) -> dict:
     """Constrói payload legado do PR #2088 (`arkhe-evidence-political-economy-regime/v1`) para teste negativo."""
