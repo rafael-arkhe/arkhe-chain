@@ -615,10 +615,44 @@ impl SafetyPlaneEngine {
             {
                 inner.safety_state = next;
             }
-            let _ = self
+            let stop_res = self
                 .hardware_driver
                 .command_stop(HardwareStopCommand::SafeTorqueOff, "leash_beacon_revoked");
             self.invalidate_local_lease("leash_beacon_revoked");
+            let safety_state = inner.safety_state;
+            let (action, code) = match stop_res {
+                Ok(()) => (
+                    format!(
+                        "leash_beacon:revoked:epoch={}:seq={}",
+                        frame.epoch, frame.seq
+                    ),
+                    "LEASH_BEACON_REVOKED".to_string(),
+                ),
+                Err(stop_err) => (
+                    format!(
+                        "leash_beacon:revoked:epoch={}:seq={}:stop_err={stop_err}",
+                        frame.epoch, frame.seq
+                    ),
+                    "FAIL_CLOSED_LEASH_REVOKED_STOP_ERROR".to_string(),
+                ),
+            };
+            self.emit_audit(
+                &mut inner,
+                SafetyAuditEvent {
+                    instance_id: String::new(),
+                    region_id: String::new(),
+                    correlation_id: String::new(),
+                    logical_clock: 0,
+                    monotonic_ns: now_ns,
+                    peer_uid: 0,
+                    peer_pid: None,
+                    role: SafetyCallerRole::ExternalSafetyOperator,
+                    action,
+                    code,
+                    safety_state,
+                    clamps_active: true,
+                },
+            );
         }
         Ok(state)
     }
@@ -644,7 +678,7 @@ impl SafetyPlaneEngine {
         initial_ttl_ns: u64,
     ) -> Result<QuorumVerificationReceipt, String> {
         let receipt = quorum
-            .verify_certificate(cert, CustodianAction::RenewLeash)
+            .prepare_certificate(cert, CustodianAction::RenewLeash)
             .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
         let now_ns = self.clock.now_ns();
         let Ok(mut inner) = self.inner.lock() else {
@@ -655,6 +689,30 @@ impl SafetyPlaneEngine {
             .watchdog
             .reset_leash_with_quorum(now_ns, receipt.epoch, initial_ttl_ns)
             .map_err(|e| format!("FAIL_CLOSED_LEASH_RESET_REJECTED:{e}"))?;
+        quorum
+            .commit_epoch(receipt.epoch)
+            .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
+        let safety_state = inner.safety_state;
+        self.emit_audit(
+            &mut inner,
+            SafetyAuditEvent {
+                instance_id: String::new(),
+                region_id: String::new(),
+                correlation_id: String::new(),
+                logical_clock: 0,
+                monotonic_ns: now_ns,
+                peer_uid: 0,
+                peer_pid: None,
+                role: SafetyCallerRole::ExternalSafetyOperator,
+                action: format!(
+                    "leash_beacon:quorum_rearmed:epoch={}:ttl_ns={initial_ttl_ns}",
+                    receipt.epoch
+                ),
+                code: "LEASH_BEACON_REARMED".into(),
+                safety_state,
+                clamps_active: true,
+            },
+        );
         Ok(receipt)
     }
 
@@ -1055,9 +1113,29 @@ impl SafetyPlaneEngine {
         {
             inner.safety_state = next;
         }
-        let _ = self
+        if let Err(stop_err) = self
             .hardware_driver
-            .command_stop(HardwareStopCommand::SafeTorqueOff, reason);
+            .command_stop(HardwareStopCommand::SafeTorqueOff, reason)
+        {
+            let safety_state = inner.safety_state;
+            self.emit_audit(
+                inner,
+                SafetyAuditEvent {
+                    instance_id: String::new(),
+                    region_id: String::new(),
+                    correlation_id: String::new(),
+                    logical_clock: 0,
+                    monotonic_ns: now_ns,
+                    peer_uid: 0,
+                    peer_pid: None,
+                    role: SafetyCallerRole::ExternalSafetyOperator,
+                    action: format!("leash_beacon:{reason}:stop_err={stop_err}"),
+                    code: "FAIL_CLOSED_LEASH_STOP_ERROR".into(),
+                    safety_state,
+                    clamps_active: true,
+                },
+            );
+        }
         self.invalidate_local_lease(reason);
         if inner.watchdog_stage != prev_stage || inner.safety_state != prev_state {
             let state = inner.safety_state;

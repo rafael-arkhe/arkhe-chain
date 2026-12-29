@@ -6,6 +6,7 @@
 //! - `500 ms` (`ACTIVE_STOP_ESCALATION_NS`): escalation to `EStopState::ActiveStop`
 //! - `2 s`    (`CERTIFIED_DEENERGIZE_NS`): certified escalation to `EStopState::DeEnergized`
 
+use crate::hardware::decode_strict_ed25519_sig_hex;
 use arkhe_kernel::kill_switch_model::EStopEvent;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -334,10 +335,9 @@ impl LeashBeaconWatchdog {
             frame.ttl_ns,
             frame.revoke,
         );
-        let sig_bytes = hex::decode(frame.signature_hex.trim())
+        let sig_bytes = decode_strict_ed25519_sig_hex(&frame.signature_hex)
             .map_err(|_| LeashBeaconError::InvalidSignature)?;
-        let sig =
-            Signature::from_slice(&sig_bytes).map_err(|_| LeashBeaconError::InvalidSignature)?;
+        let sig = Signature::from_bytes(&sig_bytes);
         self.config
             .verifying_key
             .verify_strict(&digest, &sig)
@@ -400,6 +400,12 @@ impl LeashBeaconWatchdog {
             Some(deadline) if now_ns < deadline => LeashBeaconState::Armed,
             _ => LeashBeaconState::Expired,
         }
+    }
+
+    /// Avalia o estado monotônico do beacon `LEASH` em `now_ns` sem mutar o supervisor
+    /// (alias de `state_at` para leitura pura em caminhos de inspeção).
+    pub fn evaluate_at(&self, now_ns: u64) -> LeashBeaconState {
+        self.state_at(now_ns)
     }
 
     /// Avalia o estado monotônico atual do beacon `LEASH` em `now_ns`.
