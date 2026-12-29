@@ -185,7 +185,7 @@ python3 -B -m unittest discover -s tests -p "test_humanoid_conformance_gate.py" 
 
 ### TypeScript e Node (`surfaces-and-wasm`, `ptbr-localization`, `preflight-a11y` e `js-lint`)
 
-Workflows de CI: jobs `surfaces-and-wasm` e `ptbr-localization` em `.github/workflows/ci.yml`, job `build-and-test` em `.github/workflows/preflight-a11y.yml` e jobs `melodic-lab-ng-lint`, `preflight-ng-lint`, `enterprise-typecheck`, `enterprise-a11y`, `govtech-typecheck`, `intra-typecheck`, `arkhe-agi-browser-tests` e `paybox-typecheck` em `.github/workflows/js-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml`).
+Workflows de CI: jobs `surfaces-and-wasm` e `ptbr-localization` em `.github/workflows/ci.yml`, job `build-and-test` em `.github/workflows/preflight-a11y.yml` e jobs `melodic-lab-ng-lint`, `preflight-ng-lint`, `enterprise-typecheck`, `enterprise-a11y`, `govtech-typecheck`, `intra-typecheck`, `arkhe-agi-browser-tests`, `paybox-typecheck`, `omninode-client-js-typecheck` e `p2p-browser-sdk-typecheck` em `.github/workflows/js-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml`).
 
 - `apps/melodic-lab` e `apps/preflight` mantêm **Angular ESLint (`ng lint`)**, preservando as regras de acessibilidade de template (`@angular-eslint/template/*` e `arkhe-a11y/no-unpaired-outline-none`).
 - `apps/arkhe-enterprise`, `apps/arkhe-govtech`, `apps/arkhe-intra` (incluindo a landing pública SSR em `/arkhe-chain`) e `plugins/paybox` executam verificação estrita de tipos (`tsc --noEmit`).
@@ -212,6 +212,8 @@ pnpm --filter @arkhe/govtech typecheck
 pnpm --filter @arkhe/intra typecheck
 pnpm --dir plugins/paybox run typecheck
 pnpm --dir p2p run lint
+pnpm --dir p2p --filter @arkhe/omninode-client-js run typecheck
+pnpm --dir p2p --filter @arkhe/p2p-browser-sdk run typecheck
 node --test browser/arkhe-agi-browser/tests/*.test.mjs
 ```
 
