@@ -330,7 +330,71 @@ def decode_strict_hex_bytes(
     rejeitando whitespace interno/externo, prefixos não autorizados, comprimento inválido
     ou caracteres fora do conjunto permitido com `F01JcsCanonicalizationError`.
     """
-    raise NotImplementedError("decode_strict_hex_bytes pendente de implementação no Commit 2")
+    target_len: int | None = expected_len
+    if expected_bytes is not None:
+        if (
+            isinstance(expected_bytes, bool)
+            or not isinstance(expected_bytes, int)
+            or expected_bytes < 0
+            or (expected_bytes == 0 and not allow_empty)
+        ):
+            raise F01JcsCanonicalizationError(
+                f"expected_bytes inválido para {field_name}: {expected_bytes!r}",
+                reason=reason,
+                invariant="F0-I03",
+            )
+        derived_len = expected_bytes * 2
+        if target_len is not None and target_len != derived_len:
+            raise F01JcsCanonicalizationError(
+                f"Comprimento hexadecimal conflitante para {field_name}: "
+                f"expected_bytes={expected_bytes} vs expected_len={target_len}",
+                reason=reason,
+                invariant="F0-I03",
+            )
+        target_len = derived_len
+    elif target_len is not None and (
+        isinstance(target_len, bool)
+        or not isinstance(target_len, int)
+        or target_len < 0
+        or (target_len == 0 and not allow_empty)
+        or (target_len % 2) != 0
+    ):
+        raise F01JcsCanonicalizationError(
+            f"expected_len inválido para {field_name}: {target_len!r}",
+            reason=reason,
+            invariant="F0-I03",
+        )
+
+    strict_len = target_len if (target_len is not None and target_len > 0) else None
+    if not is_strict_hex(
+        value,
+        expected_len=strict_len,
+        lowercase_only=lowercase_only,
+        even_length=True,
+        allow_empty=allow_empty,
+        allow_0x_prefix=allow_0x_prefix,
+        allow_sha256_prefix=allow_sha256_prefix,
+    ):
+        raise F01JcsCanonicalizationError(
+            f"Hexadecimal estrito inválido para {field_name} (tipo={type(value).__name__})",
+            reason=reason,
+            invariant="F0-I03",
+        )
+
+    body = value
+    if allow_sha256_prefix and body.startswith("sha256:"):
+        body = body[7:]
+    elif allow_0x_prefix and body.startswith("0x"):
+        body = body[2:]
+
+    if target_len == 0 and body != "":
+        raise F01JcsCanonicalizationError(
+            f"Hexadecimal estrito inválido para {field_name}: esperado vazio",
+            reason=reason,
+            invariant="F0-I03",
+        )
+
+    return bytes.fromhex(body)
 
 
 def sha256_jcs_canonical(payload: Any) -> str:
