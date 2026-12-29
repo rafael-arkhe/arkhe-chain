@@ -8,6 +8,8 @@
 //! - `T-R-20`: validação estrita de `capability_version_hash`, `model_hash` e
 //!   `playbook_version` (`R-I20`).
 //! - `T-R-21`: enforçamento de `delegation_depth <= max_delegation_depth` no broker (`R-I21`).
+//! - `T-R-32`: enforçamento de TTL monotônico na delegação (`R-I34`) e verificação fail-closed
+//!   de `status-list` de revogação no ponto de consumo/dispatch (`R-I35`).
 
 #[path = "support/agi_test_gate.rs"]
 mod agi_test_gate;
@@ -24,10 +26,15 @@ use arkhe_kernel::{
     capability_for_intent,
     kill_switch_model::EStopState,
     scope_enforcement::{
-        DecisionProvenance, DeterministicScopeEnforcer, InverseActionSpec, ScopeDecisionKind,
-        ScopeDenyReason, ScopeDispatchContext, ScopeEnforcer, ScopeEvaluationOutcome,
+        DecisionProvenance, DelegationGrant, DeterministicScopeEnforcer,
+        InMemoryRevocationStatusList, InverseActionSpec, RevocationStatusList, ScopeDecisionKind,
+        ScopeDenyReason, ScopeDispatchContext, ScopeEnforcer, ScopeError, ScopeEvaluationOutcome,
         ScopeEvaluationRequest, ScopePolicy, ScopeTier, SptTxnPayload, SptTxnReceipt,
         SPT_TXN_SCHEMA_VERSION,
+    },
+    warden::{
+        Ed25519WardenCheckAddress, InMemoryWardenStateStore, WardenError,
+        DEFAULT_CALL_TOKEN_TTL_SECS, DEFAULT_MAX_CLOCK_SKEW_SECS,
     },
     CapabilityGate, ContainmentGate,
 };
@@ -925,4 +932,197 @@ async fn nominal_scoped_dispatch_emits_verified_canonical_jcs_spt_txn_receipt() 
         "JCS deve ordenar chaves lexicograficamente: {}",
         res.spt_txn_receipt.canonical_jcs
     );
+}
+
+/// T-R-32 (`R-I34` + `R-I35`): rejeita TTL não-monotônico na delegação
+/// (`child.expires_at > parent.expires_at`) com `ScopeError::NonMonotonicDelegationTtl` e
+/// rejeita grants revogados, `status-list` stale/indisponível ou ausente no ponto exato de
+/// consumo/dispatch (`CapabilityBroker::dispatch_tool*`) antes da execução da ferramenta.
+#[test]
+fn test_tr32_rejects_non_monotonic_ttl_and_revoked_status_list_at_dispatch() {
+    let (intent, worker, policy, _evidence, _proof, _trust) = fixture(b"t-r-32");
+    let now_secs = 1_750_000_000u64;
+
+    // 1. R-I34: delegação não-monotônica (child.expires_at > parent.expires_at) DEVE falhar
+    //    com ScopeError::NonMonotonicDelegationTtl tanto na criação quanto no dispatch.
+    let parent_grant = DelegationGrant::new("grant-parent-tr32", now_secs + 300, None)
+        .expect("grant pai válido deve ser construído");
+    let err_delegate = parent_grant
+        .delegate("grant-child-escalated", now_secs + 600)
+        .expect_err("child.expires_at > parent.expires_at deve ser rejeitado (R-I34)");
+    assert_eq!(
+        err_delegate,
+        ScopeError::NonMonotonicDelegationTtl {
+            grant_id: "grant-child-escalated".to_string(),
+            child_expires_at: now_secs + 600,
+            parent_expires_at: now_secs + 300,
+        }
+    );
+
+    let status_list = Arc::new(InMemoryRevocationStatusList::new(now_secs, 60));
+    let (broker_base, calls) = build_broker(
+        &intent,
+        &worker,
+        &policy,
+        nominal_policy(),
+        Arc::new(DeterministicScopeEnforcer),
+    );
+    let mut broker = broker_base.with_revocation_status_list(status_list.clone());
+
+    let forged_non_monotonic_grant = DelegationGrant {
+        grant_id: "grant-child-forged".to_string(),
+        parent_expires_at: Some(now_secs + 300),
+        expires_at: now_secs + 301,
+    };
+    let err_dispatch_ttl = broker
+        .dispatch_tool_with_delegation_grant(&intent, &forged_non_monotonic_grant, now_secs)
+        .expect_err("dispatch com TTL não-monotônico deve ser rejeitado (R-I34)");
+    assert_eq!(
+        err_dispatch_ttl,
+        ScopeError::NonMonotonicDelegationTtl {
+            grant_id: "grant-child-forged".to_string(),
+            child_expires_at: now_secs + 301,
+            parent_expires_at: now_secs + 300,
+        }
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "ferramenta não pode ser executada quando TTL é não-monotônico"
+    );
+
+    // 2. R-I34: grant expirado também falha fechado no dispatch.
+    let expired_child = parent_grant
+        .delegate("grant-child-expired", now_secs + 100)
+        .expect("grant filho monotônico válido");
+    let err_expired = broker
+        .dispatch_tool_with_delegation_grant(&intent, &expired_child, now_secs + 101)
+        .expect_err("grant expirado deve falhar fechado no dispatch");
+    assert_eq!(
+        err_expired,
+        ScopeError::ExpiredDelegationGrant {
+            grant_id: "grant-child-expired".to_string(),
+            expires_at: now_secs + 100,
+            now_secs: now_secs + 101,
+        }
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 3. R-I35: grant revogado na status-list DEVE ser rejeitado no exato ponto de dispatch.
+    let revocable_child = parent_grant
+        .delegate("grant-child-revoked", now_secs + 200)
+        .expect("grant filho monotônico válido");
+    status_list
+        .revoke(&revocable_child.grant_id, now_secs)
+        .expect("revogação na status-list deve suceder");
+    assert_eq!(
+        status_list.is_revoked(&revocable_child.grant_id, now_secs),
+        Ok(true)
+    );
+    let err_revoked = broker
+        .dispatch_tool_with_delegation_grant(&intent, &revocable_child, now_secs)
+        .expect_err("grant revogado na status-list deve ser bloqueado no dispatch (R-I35)");
+    assert_eq!(
+        err_revoked,
+        ScopeError::GrantRevoked {
+            grant_id: "grant-child-revoked".to_string(),
+        }
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "ferramenta não pode ser executada para grant revogado na status-list"
+    );
+
+    // 4. R-I35 em dispatch_tool_with_warden: mesmo com Warden sem revogação local em W2,
+    //    a status-list acoplada ao broker bloqueia o dispatch antes do executor.
+    let warden_key = SigningKey::from_bytes(&[77; 32]);
+    let warden_store = Arc::new(InMemoryWardenStateStore::new());
+    let warden = Arc::new(Ed25519WardenCheckAddress::new(
+        warden_store,
+        warden_key,
+        DEFAULT_CALL_TOKEN_TTL_SECS,
+        DEFAULT_MAX_CLOCK_SKEW_SECS,
+    ));
+    let (broker_warden_base, warden_calls) = build_broker(
+        &intent,
+        &worker,
+        &policy,
+        nominal_policy(),
+        Arc::new(DeterministicScopeEnforcer),
+    );
+    let mut broker_with_warden = broker_warden_base
+        .with_warden(warden)
+        .with_revocation_status_list(status_list.clone());
+    let err_warden_revoked = broker_with_warden
+        .dispatch_tool_with_warden(
+            &intent,
+            "tool:ApproveExpense",
+            &revocable_child.grant_id,
+            now_secs,
+        )
+        .expect_err("dispatch_tool_with_warden deve bloquear grant revogado na status-list");
+    assert_eq!(
+        err_warden_revoked,
+        WardenError::GrantPermanentlyRevoked {
+            grant_id: "grant-child-revoked".to_string(),
+        }
+    );
+    assert_eq!(
+        warden_calls.load(Ordering::SeqCst),
+        0,
+        "executor não pode ser chamado quando status-list indica revogação"
+    );
+
+    // 5. R-I35 fail-closed: status-list stale ou indisponível bloqueia o dispatch.
+    let valid_child = parent_grant
+        .delegate("grant-child-active", now_secs + 300)
+        .expect("grant filho com expires_at == parent.expires_at é monotônico válido");
+    let err_stale = broker
+        .dispatch_tool_with_delegation_grant(&intent, &valid_child, now_secs + 61)
+        .expect_err("status-list stale (age > max_staleness_secs) deve falhar fechado (R-I35)");
+    assert!(
+        matches!(err_stale, ScopeError::StatusListStale { .. }),
+        "esperado StatusListStale, obtido: {err_stale:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    status_list
+        .set_unavailable("timeout de rede na status-list")
+        .expect("marcar indisponibilidade deve suceder");
+    let err_unavail = broker
+        .dispatch_tool_with_delegation_grant(&intent, &valid_child, now_secs)
+        .expect_err("status-list indisponível deve falhar fechado (R-I35)");
+    assert!(
+        matches!(err_unavail, ScopeError::StatusListUnavailable { .. }),
+        "esperado StatusListUnavailable, obtido: {err_unavail:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 6. R-I35 fail-closed: broker sem status-list acoplada também falha fechado.
+    let (mut broker_no_list, no_list_calls) = build_broker(
+        &intent,
+        &worker,
+        &policy,
+        nominal_policy(),
+        Arc::new(DeterministicScopeEnforcer),
+    );
+    let err_missing_list = broker_no_list
+        .dispatch_tool_with_delegation_grant(&intent, &valid_child, now_secs)
+        .expect_err("broker sem status-list acoplada deve falhar fechado (R-I35)");
+    assert!(
+        matches!(err_missing_list, ScopeError::StatusListUnavailable { .. }),
+        "esperado StatusListUnavailable, obtido: {err_missing_list:?}"
+    );
+    assert_eq!(no_list_calls.load(Ordering::SeqCst), 0);
+
+    // 7. Fluxo nominal: status-list disponível e fresca + grant monotônico não revogado -> executa 1x.
+    status_list
+        .refresh(now_secs)
+        .expect("refresh da status-list deve restaurar disponibilidade");
+    let receipt = broker
+        .dispatch_tool_with_delegation_grant(&intent, &valid_child, now_secs)
+        .expect("grant monotônico válido e não revogado deve despachar com sucesso");
+    assert_eq!(receipt, b"p9-executed-ok");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
