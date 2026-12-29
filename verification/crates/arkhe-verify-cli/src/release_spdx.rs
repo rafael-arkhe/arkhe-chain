@@ -145,7 +145,7 @@ fn verify_sbom_sigstore_oidc(
         );
     }
 
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+    let report = arkhe_verify_core::parse_json_value_no_duplicate_keys(&output.stdout)
         .context("parse JSON report from integrations/cosign/cli.mjs")?;
     let expected_spdx_sha256 = hex::encode(arkhe_verify_core::hash::sha256(spdx_bytes));
     anyhow::ensure!(

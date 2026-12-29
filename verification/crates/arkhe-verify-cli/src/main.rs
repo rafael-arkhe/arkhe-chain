@@ -698,6 +698,22 @@ fn run_verify_rvf(
     Ok(serde_json::to_value(report)?)
 }
 
+fn run_verify_gguf(json_file: &str) -> anyhow::Result<String> {
+    use arkhe_verify_core::c2pa::signature::MAX_STANDARD_INPUT_BYTES;
+    let raw = bounded_release_read(json_file, MAX_STANDARD_INPUT_BYTES)?;
+    let v = arkhe_verify_core::parse_json_value_no_duplicate_keys(&raw)?;
+    let cbor = arkhe_verify_core::gguf::canonical::canonicalize_metadata(&v)?;
+    Ok(hex::encode(cbor))
+}
+
+fn run_verify_c2pa(json_file: &str) -> anyhow::Result<String> {
+    use arkhe_verify_core::c2pa::signature::MAX_STANDARD_INPUT_BYTES;
+    let raw = bounded_release_read(json_file, MAX_STANDARD_INPUT_BYTES)?;
+    let v = arkhe_verify_core::parse_json_value_no_duplicate_keys(&raw)?;
+    let cbor = arkhe_verify_core::c2pa::claim::canonicalize_claim_v2(&v)?;
+    Ok(hex::encode(cbor))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1497,18 +1513,4 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-fn run_verify_gguf(json_file: &str) -> anyhow::Result<String> {
-    let raw = std::fs::read_to_string(json_file).with_context(|| format!("read {json_file}"))?;
-    let v: serde_json::Value = serde_json::from_str(&raw)?;
-    let cbor = arkhe_verify_core::gguf::canonical::canonicalize_metadata(&v)?;
-    Ok(hex::encode(cbor))
-}
-
-fn run_verify_c2pa(json_file: &str) -> anyhow::Result<String> {
-    let raw = std::fs::read_to_string(json_file).with_context(|| format!("read {json_file}"))?;
-    let v: serde_json::Value = serde_json::from_str(&raw)?;
-    let cbor = arkhe_verify_core::c2pa::claim::canonicalize_claim_v2(&v)?;
-    Ok(hex::encode(cbor))
 }
