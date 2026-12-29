@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -31,6 +32,9 @@ use crate::libp2p_transport::{
     serve_libp2p_until_with_health, serve_libp2p_with_health_and_shutdown,
 };
 use crate::storage::{ChunkStorage, PersistedReplayNonce, PersistedStepRecord};
+use crate::transport_route::{
+    ActiveRouteTracker, RouteTelemetrySnapshot, TransportAntiDowngradePolicy,
+};
 
 pub use crate::libp2p_transport::{send_request, send_request_with_overlay, OMNINODE_RPC_PROTOCOL};
 
@@ -264,6 +268,9 @@ pub struct OmniNodeServer {
     pub storage: ChunkStorage,
     pub port: u16,
     listen_addr: Multiaddr,
+    webtransport_addr: Option<SocketAddr>,
+    transport_policy: TransportAntiDowngradePolicy,
+    route_tracker: Arc<ActiveRouteTracker>,
     identity: Keypair,
     inner_admission_policy: Arc<dyn PeerAdmissionPolicy>,
     admission_policy: Arc<dyn PeerAdmissionPolicy>,
@@ -373,6 +380,9 @@ impl OmniNodeServer {
             storage,
             port,
             listen_addr,
+            webtransport_addr: None,
+            transport_policy: TransportAntiDowngradePolicy::strict(),
+            route_tracker: Arc::new(ActiveRouteTracker::new()),
             identity,
             inner_admission_policy: admission_policy,
             admission_policy: guarded_admission,
@@ -421,6 +431,38 @@ impl OmniNodeServer {
     /// Retorna o `Multiaddr` de escuta `libp2p` configurado.
     pub fn listen_addr(&self) -> &Multiaddr {
         &self.listen_addr
+    }
+
+    /// Configura opcionalmente o endereço UDP de escuta `WebTransport` (HTTP/3 + QUIC + certhash Ed25519).
+    pub fn with_webtransport_addr(mut self, addr: Option<SocketAddr>) -> Self {
+        self.webtransport_addr = addr;
+        self
+    }
+
+    /// Configura a política anti-downgrade fail-closed de transporte do `OmniNodeServer`.
+    pub fn with_transport_policy(mut self, policy: TransportAntiDowngradePolicy) -> Self {
+        self.transport_policy = policy;
+        self
+    }
+
+    /// Retorna o endereço UDP configurado para o listener `WebTransport`, se habilitado.
+    pub fn webtransport_addr(&self) -> Option<SocketAddr> {
+        self.webtransport_addr
+    }
+
+    /// Retorna a política anti-downgrade fail-closed vigente neste servidor.
+    pub fn transport_policy(&self) -> &TransportAntiDowngradePolicy {
+        &self.transport_policy
+    }
+
+    /// Retorna o rastreador concorrente de telemetria honesta de rotas ativas.
+    pub fn route_tracker(&self) -> Arc<ActiveRouteTracker> {
+        Arc::clone(&self.route_tracker)
+    }
+
+    /// Retorna o snapshot determinístico de telemetria honesta de rota ativa (consumo P6).
+    pub fn route_telemetry_snapshot(&self) -> RouteTelemetrySnapshot {
+        self.route_tracker.snapshot()
     }
 
     /// Retorna a política fail-closed de admissão de pares (composta com quarentena persistente).

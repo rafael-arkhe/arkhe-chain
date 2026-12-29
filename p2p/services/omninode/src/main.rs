@@ -431,6 +431,15 @@ async fn main() {
         }
     };
 
+    let webtransport_addr: Option<SocketAddr> = std::env::var("OMNINODE_WEBTRANSPORT_ADDR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|v| {
+            v.parse()
+                .expect("OMNINODE_WEBTRANSPORT_ADDR deve ser um SocketAddr UDP válido")
+        });
+
     let admission_policy_trait: Arc<dyn PeerAdmissionPolicy> = admission_policy.clone();
     let server = OmniNodeServer::with_router(
         storage,
@@ -438,7 +447,8 @@ async fn main() {
         identity,
         router,
         admission_policy_trait,
-    );
+    )
+    .with_webtransport_addr(webtransport_addr);
     #[cfg(feature = "risc0-prover")]
     let server = match omninode_service::zk_prover::InferenceProofDispatcher::try_from_env() {
         Ok(Some(dispatcher)) => {
