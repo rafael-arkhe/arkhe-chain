@@ -4,7 +4,7 @@ use uuid::Uuid;
 /// Gera um identificador ordenável por timestamp (UUIDv7, RFC 9562) para
 /// `usage_events.request_id`.
 pub fn new_request_id() -> Uuid {
-    Uuid::new_v4()
+    Uuid::now_v7()
 }
 
 #[derive(Debug, Clone)]
