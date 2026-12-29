@@ -952,6 +952,8 @@ pub async fn connect_if_configured() -> anyhow::Result<Option<PgPool>> {
         Ok(url) if !url.is_empty() => url,
         _ => return Ok(None),
     };
+    let runtime_env = arkhe_sql::pool::RuntimeDbEnv::from_env();
+    arkhe_sql::pool::validate_database_url_environment(runtime_env, &url)?;
     let pool_cfg = PgPoolConfig::from_env();
     let connect_opts = pool_cfg
         .connect_options(&url)
