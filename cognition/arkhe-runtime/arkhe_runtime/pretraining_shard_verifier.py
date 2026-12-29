@@ -631,7 +631,7 @@ def load_shard_texts(shard_path: Path) -> tuple[str, ...]:
     )
 
 
-def load_model_pin(pin_path: Path | str) -> dict[str, Any]:
+def load_model_pin(pin_path: str | os.PathLike[str]) -> dict[str, Any]:
     """Carrega arquivo de pinagem TOML sob `models/pins/`."""
     path = Path(pin_path)
     if not path.is_file():
@@ -658,7 +658,7 @@ def load_model_pin(pin_path: Path | str) -> dict[str, Any]:
 
 
 def validate_promoted_pretraining_pin(
-    pin_path: Path | str,
+    pin_path: str | os.PathLike[str],
     *,
     manifest: ExperimentManifest | None = None,
 ) -> str:

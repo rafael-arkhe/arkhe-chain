@@ -123,3 +123,26 @@ def test_human_decision_fail_closed_when_required_n1_field_missing(missing_field
     kwargs = {missing_field: None}
     ep = _valid_human_decision(**kwargs)
     assert ep.is_valid_n1_human_decision is False
+
+
+@pytest.mark.parametrize(
+    "bad_hex",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa\t" + ("0" * 60) + "bb",
+        "0x" + "aa" + (" " * 60) + "bb",
+        "0x" + "aa\t" + ("0" * 60) + "bb",
+    ],
+)
+def test_wormgraph_normalize_bytes32_does_not_fast_path_whitespace_hex(bad_hex: str) -> None:
+    """Fail-closed: _normalize_bytes32 só aceita fast-path '0x' + raw quando raw é hex estrito."""
+    from arkhe_runtime.episodic_memory import keccak256_hex
+    from arkhe_runtime.f01_jcs_core import is_strict_hex
+    from arkhe_runtime.wormgraph_client import _normalize_bytes32
+
+    assert _normalize_bytes32("a" * 64) == "0x" + ("a" * 64)
+    assert _normalize_bytes32("0x" + ("b" * 64)) == "0x" + ("b" * 64)
+
+    normalized = _normalize_bytes32(bad_hex)
+    assert normalized == keccak256_hex(bad_hex.encode("utf-8"))
+    assert is_strict_hex(normalized, expected_len=64, allow_0x_prefix=True)

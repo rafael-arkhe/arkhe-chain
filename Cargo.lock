@@ -1962,6 +1962,7 @@ dependencies = [
  "arkhe-platform",
  "arkhe-pqc-core",
  "arkhe-runtime-client",
+ "arkhe-sql",
  "arkhe-telemetry",
  "arkhe-verify-core",
  "arkhe-verify-primitives",

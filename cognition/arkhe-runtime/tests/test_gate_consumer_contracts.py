@@ -259,6 +259,21 @@ class L8ContainmentInterfaceContractTests(unittest.TestCase):
         self.assertEqual(gate.active_epoch_id, 3)
         self.assertIs(gate.ditl_replay_registry, replay)
 
+    def test_graduated_response_is_hex_len_rejects_whitespace_bypass(self) -> None:
+        """Fail-closed: graduated_response._is_hex_len rejeita whitespace interno e prefixo 0x."""
+        from arkhe_runtime.metacognition.graduated_response import _is_hex_len
+
+        cases = (
+            ("aa" + (" " * 60) + "bb", 64),
+            ("aa\t" + ("0" * 60) + "bb", 64),
+            ("0x" + ("a" * 62), 64),
+            ("aa" + (" " * 124) + "bb", 128),
+        )
+        for bad_hex, length in cases:
+            with self.subTest(bad_hex=bad_hex, length=length):
+                self.assertTrue(_is_hex_len("a" * length, length))
+                self.assertFalse(_is_hex_len(bad_hex, length))
+
 
 if __name__ == "__main__":
     unittest.main()

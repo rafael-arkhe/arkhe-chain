@@ -20,6 +20,7 @@ Verifica de forma fail-closed:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import json
@@ -1689,6 +1690,113 @@ def test_verify_handoff_rejects_empty_manifest_traversal_and_est_i12_tampering()
             assert expected_err in proc.stderr
 
 
+def test_verify_handoff_f01_parity_with_federation_contract() -> None:
+    """Confronta `verify_handoff._strict_json_loads` com `verify_federation_contract.loads_strict_json` (F0.1).
+
+    Guardrail #1: falha imediatamente se qualquer proteção F0.1 (chaves duplicadas, colisão NFC/NFD,
+    `NaN`/`Infinity`, overflow IEEE-754 `1e309`/`-1e309`, surrogates UTF-16 isolados) ou o requisito
+    100% stdlib forem removidos de `verify_handoff.py`.
+    """
+    # 0. Garante que verify_handoff.py permanece 100% stdlib sem importar verify_federation_contract
+    source_tree = ast.parse(
+        HANDOFF_VERIFIER_PATH.read_text(encoding="utf-8"),
+        filename=str(HANDOFF_VERIFIER_PATH),
+    )
+    imported_roots: set[str] = set()
+    for node in ast.walk(source_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_roots.add(alias.name.split(".", 1)[0])
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_roots.add(node.module.split(".", 1)[0])
+    non_stdlib = sorted(imported_roots - sys.stdlib_module_names)
+    assert not non_stdlib, (
+        f"verify_handoff.py deve ser 100% stdlib, mas importou módulos externos: {non_stdlib}"
+    )
+    assert "verify_federation_contract" not in imported_roots
+
+    handoff_spec = importlib.util.spec_from_file_location(
+        "arkhe_external_audit_verify_handoff_f01_parity", HANDOFF_VERIFIER_PATH
+    )
+    assert handoff_spec is not None and handoff_spec.loader is not None
+    handoff_mod = importlib.util.module_from_spec(handoff_spec)
+    handoff_spec.loader.exec_module(handoff_mod)
+
+    fed_path = REPO_ROOT / "scripts" / "verify_federation_contract.py"
+    fed_mod_name = "arkhe_verify_federation_contract_f01_parity"
+    fed_spec = importlib.util.spec_from_file_location(fed_mod_name, fed_path)
+    assert fed_spec is not None and fed_spec.loader is not None
+    fed_mod = importlib.util.module_from_spec(fed_spec)
+    sys.modules[fed_mod_name] = fed_mod
+    try:
+        fed_spec.loader.exec_module(fed_mod)
+    finally:
+        sys.modules.pop(fed_mod_name, None)
+
+    # 1. Matriz adversarial F0.1: ambos os parsers devem rejeitar (ValueError)
+    adversarial_vectors: tuple[tuple[str, str], ...] = (
+        ("duplicate_key_root", '{"a": 1, "a": 2}'),
+        ("duplicate_key_nested", '{"outer": {"k": 1, "k": 2}}'),
+        ("nfc_nfd_collision_root", '{"\u00e9": 1, "e\u0301": 2}'),
+        ("nfc_nfd_collision_escaped", '{"\\u00e9": 1, "e\\u0301": 2}'),
+        ("nfc_nfd_collision_nested", '{"outer": {"caf\u00e9": 1, "cafe\u0301": 2}}'),
+        ("non_finite_nan", '{"v": NaN}'),
+        ("non_finite_pos_inf", '{"v": Infinity}'),
+        ("non_finite_neg_inf", '{"v": -Infinity}'),
+        ("float_overflow_pos", '{"v": 1e309}'),
+        ("float_overflow_neg", '{"v": -1e309}'),
+        ("float_overflow_nested", '{"arr": [1, 1e309]}'),
+        ("surrogate_escaped_value", '{"s": "\\ud800"}'),
+        ("surrogate_low_escaped_value", '{"s": "\\udfff"}'),
+        ("surrogate_escaped_key", '{"\\ud800": 1}'),
+        ("surrogate_escaped_nested_list", '{"nested": ["ok", "\\ud800"]}'),
+        ("surrogate_raw_input", '{"s": "\ud800"}'),
+    )
+    divergences: list[str] = []
+    for label, payload in adversarial_vectors:
+        fed_rejected = False
+        try:
+            fed_mod.loads_strict_json(payload)
+        except ValueError:
+            fed_rejected = True
+        assert fed_rejected, (
+            f"verify_federation_contract.loads_strict_json deveria rejeitar vetor {label!r}"
+        )
+
+        handoff_rejected = False
+        try:
+            handoff_mod._strict_json_loads(payload)
+        except ValueError:
+            handoff_rejected = True
+        if not handoff_rejected:
+            divergences.append(label)
+    assert not divergences, (
+        f"verify_handoff._strict_json_loads divergiu de loads_strict_json nos vetores: {divergences}"
+    )
+
+    # 2. Matriz de payloads válidos: ambos os parsers devem aceitar com saída idêntica
+    valid_vectors: tuple[tuple[str, str], ...] = (
+        ("empty_object", "{}"),
+        (
+            "primitives_and_finite_floats",
+            '{"ok": true, "n": 42, "f": 3.14, "max": 1e308, "min": -1e308, "z": 0.0, "nil": null}',
+        ),
+        ("distinct_unicode_keys", '{"caf\u00e9": 1, "cafe": 2}'),
+        ("valid_utf16_surrogate_pair_emoji", '{"emoji": "\\ud83d\\ude00"}'),
+        (
+            "nested_structures",
+            '{"items": [{"id": 1, "name": "ação"}, {"id": 2, "tags": ["a", "b"]}]}',
+        ),
+    )
+    for label, payload in valid_vectors:
+        fed_val = fed_mod.loads_strict_json(payload)
+        handoff_val = handoff_mod._strict_json_loads(payload)
+        assert handoff_val == fed_val, (
+            f"Divergência de paridade em payload válido {label!r}: "
+            f"handoff={handoff_val!r} vs federation={fed_val!r}"
+        )
+
+
 class TestAacaEst001CanonicalSpec(unittest.TestCase):
     """Compatibilidade com descoberta padrão `python3 -m unittest discover -s scripts/tests`."""
 
@@ -1719,6 +1827,9 @@ class TestAacaEst001CanonicalSpec(unittest.TestCase):
 
     def test_verify_handoff_rejects_empty_manifest_traversal_and_est_i12_tampering(self) -> None:
         test_verify_handoff_rejects_empty_manifest_traversal_and_est_i12_tampering()
+
+    def test_verify_handoff_f01_parity_with_federation_contract(self) -> None:
+        test_verify_handoff_f01_parity_with_federation_contract()
 
 
 if __name__ == "__main__":
