@@ -37,7 +37,7 @@ pub const AEAD_TAG_BYTES: usize = 16;
 
 const DEFAULT_KUBO_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CID_LEN: usize = 128;
-const MAX_CONTROL_RESPONSE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_CONTROL_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Chave simétrica de 256 bits para cifragem AEAD client-side.
 /// Redige material de chave em `Debug` e zera memória em `Drop`.
@@ -366,6 +366,8 @@ pub struct IpfsKuboConfig {
 struct KuboAddResponse {
     #[serde(rename = "Hash")]
     hash: String,
+    #[serde(rename = "Size", default)]
+    size: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -374,8 +376,48 @@ struct KuboPinAddResponse {
     pins: Vec<String>,
 }
 
+/// Resultado interno de escrita e pinning confirmado de ciphertext no IPFS Kubo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KuboPinnedObject {
+    pub(crate) cid: String,
+    pub(crate) size_bytes: u64,
+}
+
+/// Lê o corpo de uma resposta HTTP impondo teto estrito de bytes e deadline total (fail-closed).
+pub(crate) async fn read_bounded_body(
+    response: reqwest::Response,
+    max_bytes: usize,
+    deadline: Duration,
+) -> Result<Vec<u8>, Error> {
+    if let Some(len) = response.content_length() {
+        if len > max_bytes as u64 {
+            return Err(Error::TooLarge);
+        }
+    }
+    tokio::time::timeout(deadline, async {
+        let stream = response.bytes_stream().map_err(std::io::Error::other);
+        let mut reader = StreamReader::new(stream);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            if n > max_bytes.saturating_sub(out.len()) {
+                return Err(Error::TooLarge);
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|_| Error::Timeout)?
+}
+
 /// Cliente HTTP endurecido para IPFS Kubo RPC (`/api/v0/add`, `/api/v0/pin/add`, `/api/v0/cat`)
 /// com cifragem AEAD client-side obrigatória e verificação dupla BLAKE3.
+#[derive(Clone, Debug)]
 pub struct IpfsKuboClient {
     client: reqwest::Client,
     api_url: Url,
@@ -408,37 +450,6 @@ impl IpfsKuboClient {
         Ok(base)
     }
 
-    async fn read_bounded_body(
-        response: reqwest::Response,
-        max_bytes: usize,
-        deadline: Duration,
-    ) -> Result<Vec<u8>, Error> {
-        if let Some(len) = response.content_length() {
-            if len > max_bytes as u64 {
-                return Err(Error::TooLarge);
-            }
-        }
-        tokio::time::timeout(deadline, async {
-            let stream = response.bytes_stream().map_err(std::io::Error::other);
-            let mut reader = StreamReader::new(stream);
-            let mut out = Vec::new();
-            let mut buf = [0u8; 16 * 1024];
-            loop {
-                let n = reader.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                if n > max_bytes.saturating_sub(out.len()) {
-                    return Err(Error::TooLarge);
-                }
-                out.extend_from_slice(&buf[..n]);
-            }
-            Ok(out)
-        })
-        .await
-        .map_err(|_| Error::Timeout)?
-    }
-
     fn build_multipart_ciphertext_body(ciphertext: &[u8]) -> Result<(String, Vec<u8>), Error> {
         let mut boundary_rand = [0u8; 16];
         getrandom::getrandom(&mut boundary_rand).map_err(|_| Error::AeadEncryptionFailed)?;
@@ -453,6 +464,112 @@ impl IpfsKuboClient {
         body.extend_from_slice(ciphertext);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         Ok((boundary, body))
+    }
+
+    /// Envia ciphertext pré-validado para `/api/v0/add` e confirma pinning explícito em `/api/v0/pin/add`
+    /// usando cliente HTTP endurecido e leitura limitada de respostas JSON.
+    pub(crate) async fn add_and_pin_ciphertext(
+        &self,
+        ciphertext: &[u8],
+    ) -> Result<KuboPinnedObject, Error> {
+        if ciphertext.len() > self.limits.max_bytes {
+            return Err(Error::TooLarge);
+        }
+
+        // 1. POST /api/v0/add?pin=false&cid-version=1 enviando apenas o ciphertext.
+        let mut add_url = self.endpoint("/api/v0/add")?;
+        add_url
+            .query_pairs_mut()
+            .append_pair("pin", "false")
+            .append_pair("cid-version", "1");
+        let (boundary, multipart_body) = Self::build_multipart_ciphertext_body(ciphertext)?;
+
+        let add_resp = tokio::time::timeout(
+            self.limits.deadline,
+            self.client
+                .post(add_url)
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(multipart_body)
+                .send(),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
+
+        let add_status = add_resp.status();
+        if !add_status.is_success() {
+            return Err(Error::IpfsPinningFailed(format!(
+                "/api/v0/add returned HTTP {}",
+                add_status.as_u16()
+            )));
+        }
+
+        let add_bytes =
+            read_bounded_body(add_resp, MAX_CONTROL_RESPONSE_BYTES, self.limits.deadline).await?;
+        let parsed_add: KuboAddResponse = serde_json::from_slice(&add_bytes).map_err(|err| {
+            Error::IpfsPinningFailed(format!("invalid /api/v0/add JSON response: {err}"))
+        })?;
+        validate_ipfs_cid(&parsed_add.hash)?;
+
+        // 2. POST /api/v0/pin/add?arg=<cid> confirmando pinning explícito.
+        let mut pin_url = self.endpoint("/api/v0/pin/add")?;
+        pin_url
+            .query_pairs_mut()
+            .append_pair("arg", &parsed_add.hash);
+
+        let pin_resp = tokio::time::timeout(self.limits.deadline, self.client.post(pin_url).send())
+            .await
+            .map_err(|_| Error::Timeout)??;
+        let pin_status = pin_resp.status();
+        if !pin_status.is_success() {
+            return Err(Error::IpfsPinningFailed(format!(
+                "/api/v0/pin/add returned HTTP {}",
+                pin_status.as_u16()
+            )));
+        }
+
+        let pin_bytes =
+            read_bounded_body(pin_resp, MAX_CONTROL_RESPONSE_BYTES, self.limits.deadline).await?;
+        let parsed_pin: KuboPinAddResponse = serde_json::from_slice(&pin_bytes).map_err(|err| {
+            Error::IpfsPinningFailed(format!("invalid /api/v0/pin/add JSON response: {err}"))
+        })?;
+        if !parsed_pin.pins.iter().any(|p| p == &parsed_add.hash) {
+            return Err(Error::IpfsPinningFailed(format!(
+                "CID {} absent from /api/v0/pin/add confirmation",
+                parsed_add.hash
+            )));
+        }
+
+        let size_bytes = parsed_add
+            .size
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(ciphertext.len() as u64);
+
+        Ok(KuboPinnedObject {
+            cid: parsed_add.hash,
+            size_bytes,
+        })
+    }
+
+    /// Baixa o ciphertext bruto via `/api/v0/cat?arg=<cid>` com teto estrito de bytes e deadline.
+    pub(crate) async fn fetch_ciphertext(&self, cid: &str) -> Result<Vec<u8>, Error> {
+        validate_ipfs_cid(cid)?;
+
+        let mut cat_url = self.endpoint("/api/v0/cat")?;
+        cat_url.query_pairs_mut().append_pair("arg", cid);
+
+        let cat_resp = tokio::time::timeout(self.limits.deadline, self.client.post(cat_url).send())
+            .await
+            .map_err(|_| Error::Timeout)??;
+        let status = cat_resp.status();
+        if !status.is_success() {
+            return Err(Error::HttpStatus(status.as_u16()));
+        }
+
+        read_bounded_body(cat_resp, self.limits.max_bytes, self.limits.deadline).await
     }
 }
 
@@ -491,77 +608,10 @@ impl IpfsPinningPort for IpfsKuboClient {
         }
         envelope.validate_ciphertext_integrity()?;
 
-        // 1. POST /api/v0/add?pin=false&cid-version=1 enviando apenas o ciphertext.
-        let mut add_url = self.endpoint("/api/v0/add")?;
-        add_url
-            .query_pairs_mut()
-            .append_pair("pin", "false")
-            .append_pair("cid-version", "1");
-        let (boundary, multipart_body) =
-            Self::build_multipart_ciphertext_body(&envelope.ciphertext)?;
-
-        let add_resp = tokio::time::timeout(
-            self.limits.deadline,
-            self.client
-                .post(add_url)
-                .header(
-                    reqwest::header::CONTENT_TYPE,
-                    format!("multipart/form-data; boundary={boundary}"),
-                )
-                .body(multipart_body)
-                .send(),
-        )
-        .await
-        .map_err(|_| Error::Timeout)??;
-
-        let add_status = add_resp.status();
-        if !add_status.is_success() {
-            return Err(Error::IpfsPinningFailed(format!(
-                "/api/v0/add returned HTTP {}",
-                add_status.as_u16()
-            )));
-        }
-
-        let add_bytes =
-            Self::read_bounded_body(add_resp, MAX_CONTROL_RESPONSE_BYTES, self.limits.deadline)
-                .await?;
-        let parsed_add: KuboAddResponse = serde_json::from_slice(&add_bytes).map_err(|err| {
-            Error::IpfsPinningFailed(format!("invalid /api/v0/add JSON response: {err}"))
-        })?;
-        validate_ipfs_cid(&parsed_add.hash)?;
-
-        // 2. POST /api/v0/pin/add?arg=<cid> confirmando pinning explícito.
-        let mut pin_url = self.endpoint("/api/v0/pin/add")?;
-        pin_url
-            .query_pairs_mut()
-            .append_pair("arg", &parsed_add.hash);
-
-        let pin_resp = tokio::time::timeout(self.limits.deadline, self.client.post(pin_url).send())
-            .await
-            .map_err(|_| Error::Timeout)??;
-        let pin_status = pin_resp.status();
-        if !pin_status.is_success() {
-            return Err(Error::IpfsPinningFailed(format!(
-                "/api/v0/pin/add returned HTTP {}",
-                pin_status.as_u16()
-            )));
-        }
-
-        let pin_bytes =
-            Self::read_bounded_body(pin_resp, MAX_CONTROL_RESPONSE_BYTES, self.limits.deadline)
-                .await?;
-        let parsed_pin: KuboPinAddResponse = serde_json::from_slice(&pin_bytes).map_err(|err| {
-            Error::IpfsPinningFailed(format!("invalid /api/v0/pin/add JSON response: {err}"))
-        })?;
-        if !parsed_pin.pins.iter().any(|p| p == &parsed_add.hash) {
-            return Err(Error::IpfsPinningFailed(format!(
-                "CID {} absent from /api/v0/pin/add confirmation",
-                parsed_add.hash
-            )));
-        }
+        let pinned = self.add_and_pin_ciphertext(&envelope.ciphertext).await?;
 
         Ok(IpfsPinReceipt {
-            cid: parsed_add.hash,
+            cid: pinned.cid,
             pinned: true,
             ciphertext_blake3: envelope.ciphertext_blake3,
             plaintext_blake3: envelope.plaintext_blake3,
@@ -576,24 +626,11 @@ impl IpfsPinningPort for IpfsKuboClient {
         descriptor: &EncryptedBlobDescriptor,
         key: &AeadKey,
     ) -> Result<Vec<u8>, Error> {
-        validate_ipfs_cid(cid)?;
         if descriptor.ciphertext_len > self.limits.max_bytes as u64 {
             return Err(Error::TooLarge);
         }
 
-        let mut cat_url = self.endpoint("/api/v0/cat")?;
-        cat_url.query_pairs_mut().append_pair("arg", cid);
-
-        let cat_resp = tokio::time::timeout(self.limits.deadline, self.client.post(cat_url).send())
-            .await
-            .map_err(|_| Error::Timeout)??;
-        let status = cat_resp.status();
-        if !status.is_success() {
-            return Err(Error::HttpStatus(status.as_u16()));
-        }
-
-        let ciphertext =
-            Self::read_bounded_body(cat_resp, self.limits.max_bytes, self.limits.deadline).await?;
+        let ciphertext = self.fetch_ciphertext(cid).await?;
         descriptor.verify_and_decrypt(&ciphertext, key)
     }
 }
