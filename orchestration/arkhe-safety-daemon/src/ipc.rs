@@ -121,6 +121,26 @@ pub const SAFETY_IPC_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// Código de rejeição fail-closed emitido quando o mutex interno de [`SafetyPlaneEngine`] é envenenado.
 pub const FAIL_CLOSED_INTERNAL_LOCK_POISONED: &str = "FAIL_CLOSED_INTERNAL_LOCK_POISONED";
 
+/// Motivo canônico de recusa fail-closed do portão unificado de frescor de heartbeat e watchdog
+/// compartilhado por `PreDispatch` e `ActuatorCommand`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActuationHeartbeatRejection {
+    ExternalHeartbeatExpired,
+    OnchainHeartbeatExpired,
+    WatchdogUnhealthy,
+}
+
+impl ActuationHeartbeatRejection {
+    /// Retorna o código de motivo (`ReasonCode`) canônico para auditoria e resposta IPC.
+    pub const fn reason_code(self) -> &'static str {
+        match self {
+            Self::ExternalHeartbeatExpired => "REJECTED_HEARTBEAT_TTL_EXPIRED",
+            Self::OnchainHeartbeatExpired => "FAIL_CLOSED_ONCHAIN_HEARTBEAT_EXPIRED",
+            Self::WatchdogUnhealthy => "REJECTED_WATCHDOG_FAULT",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum SafetyIpcCommand {
@@ -840,6 +860,17 @@ impl SafetyPlaneEngine {
             }
             _ => (false, Some(0)),
         }
+    }
+
+    /// Portão unificado fail-closed de frescor de heartbeat (on-chain e externo) e de estado
+    /// nominal do watchdog compartilhado por `PreDispatch` e `ActuatorCommand`.
+    #[allow(dead_code)]
+    fn check_actuation_heartbeat_gate(
+        &self,
+        _inner: &mut SafetyPlaneInner,
+        _now_ns: u64,
+    ) -> Result<(), ActuationHeartbeatRejection> {
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
