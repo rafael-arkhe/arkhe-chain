@@ -1273,3 +1273,14 @@ def verify_release_manifest_checksums(
         error_codes=tuple(error_codes),
         errors=tuple(errors),
     )
+
+
+def decode_strict_hex(
+    value: object,
+    *,
+    expected_bytes: int | None = None,
+    require_lowercase: bool = True,
+    allow_empty: bool = False,
+) -> bytes:
+    """Decodifica string hexadecimal estrita sem espaços em branco (stdlib pura, fail-closed)."""
+    raise NotImplementedError("decode_strict_hex ainda não implementado")
