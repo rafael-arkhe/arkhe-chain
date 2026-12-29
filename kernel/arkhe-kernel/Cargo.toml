@@ -21,6 +21,7 @@ arkhe-safety-core = { path = "../arkhe-safety-core" }
 arkhe-safety-lease-core.workspace = true
 arkhe-safety-protocol.workspace = true
 arkhe-safety-transport.workspace = true
+arkhe-warden.workspace = true
 arkhe-safety-mcu = { path = "../../firmware/arkhe-safety-mcu" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", default-features = false, features = ["kernel-verifier", "tee-tdx"] }
