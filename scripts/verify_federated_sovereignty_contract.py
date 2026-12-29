@@ -40,6 +40,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+from release_governance_contract import decode_strict_hex  # noqa: E402
 from verify_federation_contract import (  # noqa: E402
     StrictJsonF01Error,
     canonicalize_nfc_jcs,
@@ -796,28 +797,26 @@ def verify_credible_exit_car_bundle(
                 errors.append(
                     f"FAIL_CLOSED [{label}]: sha256 deve ser hex minúsculo de 64 caracteres"
                 )
-            if (
-                not isinstance(payload_hex, str)
-                or len(payload_hex) == 0
-                or len(payload_hex) % 2 != 0
-            ):
+            try:
+                raw_bytes = decode_strict_hex(
+                    payload_hex,
+                    require_lowercase=True,
+                    allow_empty=False,
+                )
+            except ValueError:
                 errors.append(
-                    f"FAIL_CLOSED [{label}]: payload_hex deve ser string hexadecimal não vazia de comprimento par"
+                    f"FAIL_CLOSED [{label}]: payload_hex deve ser string hexadecimal minúscula "
+                    "estrita não vazia de comprimento par"
                 )
             else:
-                try:
-                    raw_bytes = bytes.fromhex(payload_hex)
-                except ValueError:
-                    errors.append(f"FAIL_CLOSED [{label}]: payload_hex contém hexadecimal inválido")
-                else:
-                    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-                    if isinstance(declared_sha, str) and not hmac.compare_digest(
-                        declared_sha, actual_sha
-                    ):
-                        errors.append(
-                            f"FAIL_CLOSED [{label}]: digest SHA-256 adulterado no bloco CAR "
-                            f"(esperado {actual_sha}, declarado {declared_sha})"
-                        )
+                actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+                if isinstance(declared_sha, str) and not hmac.compare_digest(
+                    declared_sha, actual_sha
+                ):
+                    errors.append(
+                        f"FAIL_CLOSED [{label}]: digest SHA-256 adulterado no bloco CAR "
+                        f"(esperado {actual_sha}, declarado {declared_sha})"
+                    )
 
             rec_count = block.get("record_count")
             if not _is_strict_int(rec_count) or rec_count < 0:
@@ -1572,8 +1571,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(error_report["errors"][0], file=sys.stderr)
             return 1
         try:
-            p02_key = bytes.fromhex(args.p02_key_hex) if args.p02_key_hex else b""
-            p03_key = bytes.fromhex(args.p03_key_hex) if args.p03_key_hex else b""
+            p02_key = decode_strict_hex(
+                args.p02_key_hex,
+                require_lowercase=True,
+                allow_empty=True,
+            )
+            p03_key = decode_strict_hex(
+                args.p03_key_hex,
+                require_lowercase=True,
+                allow_empty=True,
+            )
         except ValueError as exc:
             print(f"FAIL_CLOSED: chave hexadecimal inválida: {exc}", file=sys.stderr)
             return 1
