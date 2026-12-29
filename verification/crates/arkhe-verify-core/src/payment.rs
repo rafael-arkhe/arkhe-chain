@@ -193,12 +193,12 @@ fn parse_jws(compact: &str) -> Result<ParsedJws, &'static str> {
     let header_bytes = b64url_decode(parts[0])?;
     let payload_bytes = b64url_decode(parts[1])?;
     let signature_bytes = b64url_decode(parts[2])?;
-    let header: Map<String, Value> = serde_json::from_slice::<Value>(&header_bytes)
+    let header: Map<String, Value> = crate::parse_json_value_no_duplicate_keys(&header_bytes)
         .map_err(|_| "invalid JWS header JSON")?
         .as_object()
         .cloned()
         .ok_or("JWS header must be a JSON object")?;
-    let payload: Map<String, Value> = serde_json::from_slice::<Value>(&payload_bytes)
+    let payload: Map<String, Value> = crate::parse_json_value_no_duplicate_keys(&payload_bytes)
         .map_err(|_| "invalid JWS payload JSON")?
         .as_object()
         .cloned()
@@ -283,7 +283,7 @@ fn verify_sd_jwt(
             return Err("duplicate SD-JWT selective disclosure presented");
         }
         let decoded = b64url_decode(raw_disc)?;
-        let arr = serde_json::from_slice::<Value>(&decoded)
+        let arr = crate::parse_json_value_no_duplicate_keys(&decoded)
             .map_err(|_| "invalid SD-JWT disclosure JSON")?
             .as_array()
             .cloned()
