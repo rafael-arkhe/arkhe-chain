@@ -632,7 +632,10 @@ def test_load_projection_from_json_rejects_non_strict_json_f01(
 @pytest.mark.parametrize(
     ("case_id", "inject_fragment"),
     [
-        ("duplicate_key", '"schema_version": "usf-p7-contract/v1", "schema_version": "usf-p7-contract/v1"'),
+        (
+            "duplicate_key",
+            '"schema_version": "usf-p7-contract/v1", "schema_version": "usf-p7-contract/v1"',
+        ),
         ("nfc_key_collision", '"caf\\u00e9": 1, "cafe\\u0301": 2'),
         ("nan_constant", '"extra_metric": NaN'),
         ("infinity_constant", '"extra_metric": Infinity'),
@@ -661,4 +664,3 @@ def test_extract_arkhe_projection_rejects_non_strict_json_f01(
         extract_arkhe_projection(arkhe_root, spec)
     assert exc_info.value.code == ErrorCode.CONTRACT_MISMATCH
     assert exc_info.value.details.get("parity_code") == ParityErrorCode.CONTRACT_PARSE_ERROR.value
-
