@@ -1367,6 +1367,30 @@ class VerifyFederationContractTests(unittest.TestCase):
             self.assertEqual(verdict_missing["status"], "FAIL_CLOSED")
             self.assertTrue(verdict_missing["errors"], verdict_missing)
 
+            # 1b. Arquivo inexistente com --verdict-json deve persistir FAIL_CLOSED via TCB Rust.
+            verdict_missing_out = tmp_root / "verdict_missing.json"
+            stdout_missing_file = io.StringIO()
+            stderr_missing_file = io.StringIO()
+            with redirect_stdout(stdout_missing_file), redirect_stderr(stderr_missing_file):
+                rc_missing_file = photonic_wrapper.main(
+                    [
+                        "--bundle",
+                        str(missing_path),
+                        "--trusted-pubkey-hex",
+                        trusted_pk,
+                        "--verdict-json",
+                        str(verdict_missing_out),
+                    ]
+                )
+            self.assertEqual(rc_missing_file, 2)
+            self.assertTrue(verdict_missing_out.is_file())
+            persisted_missing = contract.loads_strict_json_object(
+                verdict_missing_out.read_text(encoding="utf-8").strip(),
+                context="veredito persistido arquivo ausente",
+            )
+            self.assertEqual(persisted_missing["schema"], photonic_wrapper.VERDICT_SCHEMA_V1)
+            self.assertEqual(persisted_missing["status"], "FAIL_CLOSED")
+
             # 2. Arquivo com bytes UTF-8 inválidos deve emitir FAIL_CLOSED estruturado sem traceback.
             bad_utf8_file = tmp_root / "invalido-utf8.bin"
             bad_utf8_file.write_bytes(b"\xff\xfe\x00\x80")
@@ -1383,6 +1407,30 @@ class VerifyFederationContractTests(unittest.TestCase):
             self.assertEqual(verdict_bad_file["schema"], photonic_wrapper.VERDICT_SCHEMA_V1)
             self.assertEqual(verdict_bad_file["status"], "FAIL_CLOSED")
             self.assertTrue(verdict_bad_file["errors"], verdict_bad_file)
+
+            # 2b. Arquivo UTF-8 inválido com --verdict-json deve persistir FAIL_CLOSED via TCB Rust.
+            verdict_bad_utf8_out = tmp_root / "verdict_bad_utf8.json"
+            stdout_bad_file_out = io.StringIO()
+            stderr_bad_file_out = io.StringIO()
+            with redirect_stdout(stdout_bad_file_out), redirect_stderr(stderr_bad_file_out):
+                rc_bad_file_out = photonic_wrapper.main(
+                    [
+                        "--bundle",
+                        str(bad_utf8_file),
+                        "--trusted-pubkey-hex",
+                        trusted_pk,
+                        "--verdict-json",
+                        str(verdict_bad_utf8_out),
+                    ]
+                )
+            self.assertEqual(rc_bad_file_out, 2)
+            self.assertTrue(verdict_bad_utf8_out.is_file())
+            persisted_bad_utf8 = contract.loads_strict_json_object(
+                verdict_bad_utf8_out.read_text(encoding="utf-8").strip(),
+                context="veredito persistido arquivo UTF-8 inválido",
+            )
+            self.assertEqual(persisted_bad_utf8["schema"], photonic_wrapper.VERDICT_SCHEMA_V1)
+            self.assertEqual(persisted_bad_utf8["status"], "FAIL_CLOSED")
 
         # 3. Stdin com bytes UTF-8 inválidos deve emitir FAIL_CLOSED estruturado sem traceback.
         bad_stdin = io.TextIOWrapper(io.BytesIO(b"\xff\xfe\x00\x80"), encoding="utf-8")
@@ -1428,19 +1476,29 @@ class VerifyFederationContractTests(unittest.TestCase):
         # 5. proc.returncode != 0 com stdout PASS deve ser rejeitado com VERIFIER_NONZERO_EXIT.
         fake_bin = Path("/fake/photonic-h5-verifier")
         pass_payload = b'{"schema": "arkhe-photonic-h5-verification-verdict/v1", "status": "PASS"}'
-        nonzero_pass_proc = subprocess.CompletedProcess(
-            args=[str(fake_bin)],
-            returncode=1,
-            stdout=pass_payload,
-            stderr=b"falha interna simulada",
-        )
-        with (
-            mock.patch.object(photonic_wrapper, "resolve_verifier_binary", return_value=fake_bin),
-            mock.patch.object(photonic_wrapper.subprocess, "run", return_value=nonzero_pass_proc),
-        ):
-            verdict_nonzero = photonic_wrapper.verify_bundle_json_text('{"schema": "v1"}')
-        self.assertEqual(verdict_nonzero["status"], "FAIL_CLOSED", verdict_nonzero)
-        self.assertIn("VERIFIER_NONZERO_EXIT", verdict_nonzero["rejection_codes"], verdict_nonzero)
+        for rc in (1, 2, -9):
+            with self.subTest(returncode=rc):
+                nonzero_pass_proc = subprocess.CompletedProcess(
+                    args=[str(fake_bin)],
+                    returncode=rc,
+                    stdout=pass_payload,
+                    stderr=b"falha interna simulada",
+                )
+                with (
+                    mock.patch.object(
+                        photonic_wrapper, "resolve_verifier_binary", return_value=fake_bin
+                    ),
+                    mock.patch.object(
+                        photonic_wrapper.subprocess, "run", return_value=nonzero_pass_proc
+                    ),
+                ):
+                    verdict_nonzero = photonic_wrapper.verify_bundle_json_text('{"schema": "v1"}')
+                self.assertEqual(verdict_nonzero["status"], "FAIL_CLOSED", verdict_nonzero)
+                self.assertEqual(
+                    verdict_nonzero["rejection_codes"],
+                    ["VERIFIER_NONZERO_EXIT"],
+                    verdict_nonzero,
+                )
 
         # 6. Controle: proc.returncode != 0 com status FAIL_CLOSED preserva códigos originais.
         fail_payload = (
@@ -1467,11 +1525,12 @@ class VerifyFederationContractTests(unittest.TestCase):
 
     def test_photonic_wrapper_verdict_json_rejects_symlink_tmp_and_syncs(self) -> None:
         """Garante remoção de `_write_atomic_text` e delegação segura de `--verdict-json` ao TCB Rust."""
-        # 1. Delete-first: helper Python duplicado e inseguro não deve mais existir.
-        self.assertFalse(
-            hasattr(photonic_wrapper, "_write_atomic_text"),
-            "_write_atomic_text deve ser removido em favor da delegação direta ao photonic-h5-verifier",
-        )
+        # 1. Delete-first: helpers Python duplicados não devem mais existir.
+        for removed_helper in ("_write_atomic_text", "_atomic_tmp_path", "_sync_parent_dir"):
+            self.assertFalse(
+                hasattr(photonic_wrapper, removed_helper),
+                f"{removed_helper} deve ser removido em favor da delegação direta ao photonic-h5-verifier",
+            )
 
         bundle = photonic_wrapper._SELF_TEST_FIXTURE
         trusted_pk = bundle["public_key_hex"]
