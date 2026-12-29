@@ -157,6 +157,63 @@ class C2paManifestTests(unittest.TestCase):
                 self.assertIn(constant, result.stderr)
                 self.assertNotIn("broadcast", result.stdout)
 
+    def test_duplicate_key_is_rejected_fail_closed(self) -> None:
+        raw_claim = (
+            "{"
+            '"instanceID": "urn:arkhe:test", '
+            '"claim_generator_info": [], '
+            '"signature": "self#jumbf=c2pa.signature", '
+            '"created_assertions": [], '
+            '"alg": "Ed25519", '
+            '"alg": "sha256"'
+            "}"
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "duplicate_key_claim.json"
+            path.write_text(raw_claim, encoding="utf-8")
+            result = run(str(path))
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertNotIn("canonical_cbor_hex", result.stdout)
+
+    def test_nfc_key_collision_is_rejected_fail_closed(self) -> None:
+        raw_claim = (
+            "{"
+            '"instanceID": "urn:arkhe:test", '
+            '"claim_generator_info": [], '
+            '"signature": "self#jumbf=c2pa.signature", '
+            '"created_assertions": [], '
+            '"caf\\u00e9": 1, '
+            '"cafe\\u0301": 2'
+            "}"
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "nfc_collision_claim.json"
+            path.write_text(raw_claim, encoding="utf-8")
+            result = run(str(path))
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertNotIn("canonical_cbor_hex", result.stdout)
+
+    def test_non_finite_constants_in_vector_are_rejected_fail_closed(self) -> None:
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(token=token):
+                raw_vector = (
+                    "{"
+                    '"input": {"claim_v2": {'
+                    '"instanceID": "urn:arkhe:test", '
+                    '"claim_generator_info": [], '
+                    '"signature": "self#jumbf=c2pa.signature", '
+                    '"created_assertions": []'
+                    "}}, "
+                    f'"expected_output": {{"score": {token}}}'
+                    "}"
+                )
+                with tempfile.TemporaryDirectory() as folder:
+                    path = Path(folder) / "non_finite_vector.json"
+                    path.write_text(raw_vector, encoding="utf-8")
+                    result = run(str(path), "--vector")
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertNotIn("canonical_cbor_hex", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

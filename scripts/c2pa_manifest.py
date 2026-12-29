@@ -179,6 +179,8 @@ def _loads_strict_json(raw_text: str) -> Any:
 
 def load_claim(path: Path, vector: bool) -> tuple[dict, dict | None]:
     document = _loads_strict_json(path.read_text(encoding="utf-8"))
+    if not isinstance(document, dict):
+        raise ValueError("C2PA claim must be a map")
     candidate = None
     if vector:
         claim = document["input"]["claim_v2"]
@@ -266,6 +268,8 @@ def send_manifest(manifest_hash: str, canonical: bytes, args: argparse.Namespace
         abi = _loads_strict_json(Path(abi_path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, ValueError) as error:
         raise SystemExit(f"envio recusado: ABI inválida: {error}") from error
+    if not isinstance(abi, list):
+        raise SystemExit("envio recusado: a ABI deve ser uma lista JSON")
     names = {
         item.get("name")
         for item in abi
