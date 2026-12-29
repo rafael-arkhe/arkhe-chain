@@ -9,11 +9,24 @@ import {
 export { blake3Hash, blake3Hex };
 export {
   AEAD_ALG_XCHACHA20_POLY1305,
+  DEFAULT_MAX_STORAGE_BYTES,
   ENVELOPE_VERSION,
+  hashMerklePair,
+  KuboIpfsPinningClient,
+  LotusFilecoinProofVerifier,
+  openEncryptedPayload,
+  P4EncryptedStorageClient,
   P4StorageError,
   POLY1305_TAG_BYTES,
+  rejectRawPlaintextUpload,
+  sealEncryptedPayload,
+  sealEncryptedPayloadWithNonce,
+  validateEncryptedUploadEnvelope,
+  verifyMerkleInclusionProof,
   XCHACHA20_KEY_BYTES,
   XCHACHA20_NONCE_BYTES,
+  xchacha20Poly1305Decrypt,
+  xchacha20Poly1305Encrypt,
 } from "./p4-storage";
 export type {
   DealVerdict,
@@ -22,6 +35,8 @@ export type {
   FilecoinDealQuery,
   FilecoinProofVerifier,
   IpfsPinningClient,
+  KuboIpfsClientOptions,
+  LotusFilecoinVerifierOptions,
   MerkleInclusionProof,
   MerkleSide,
   MerkleStep,
