@@ -6,6 +6,7 @@
 
 use crate::ledger::canonical_json_bytes_nfc;
 use arkhe_core::hash_blake3;
+pub use arkhe_heartbeat_bridge::leash_beacon::ZombieBoundParams;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -29,6 +30,307 @@ pub const MAX_ZOMBIE_BOUND_TTL_SECS: u64 = 60;
 
 /// Limite máximo estrito permitido para contagem concorrente de processos/leases `Zombie` (`R-I37`).
 pub const MAX_ZOMBIE_PROCESSES_CAP: u32 = 16;
+
+/// Separador de domínio BLAKE3 para assinatura Ed25519 de cada elo de [`FullChainLeashProof`] (`R-I36`).
+pub const LEASH_FULL_CHAIN_HOP_DOMAIN: &[u8] = b"ARKHE:P10:LEASH_FULL_CHAIN_HOP:v1\0";
+
+/// Digest hexadecimal de 32 bytes zerados exigido como `prev_hop_digest_hex` do elo raiz (índice 0).
+pub const LEASH_GENESIS_PREV_DIGEST_HEX: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Classificação ofensiva da operação para enforcement de `LEASH full-chain` (`R-I36`) e bound `Zombie` (`R-I37`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OffensiveTier {
+    /// Operação não classificada como `OFFENSIVE_CRITICAL`.
+    Standard,
+    /// Operação `OFFENSIVE_CRITICAL`: exige prova criptográfica `LEASH full-chain` ponta a ponta
+    /// (`R-I36`) e validação do bound `Zombie` (`R-I37`).
+    #[serde(alias = "OFFENSIVE_CRITICAL")]
+    Critical,
+}
+
+/// Elo assinado individual de uma cadeia ponta a ponta `LEASH full-chain` (`R-I36`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FullChainLeashHop {
+    /// Índice sequencial monotônico do elo na cadeia (`0` = raiz confiável).
+    pub hop_index: u32,
+    /// Época monotônica do beacon `LEASH` (`> 0`).
+    pub epoch: u64,
+    /// Timestamp de emissão do beacon em milissegundos (`> 0`, não futuro).
+    pub emitted_at_ms: u64,
+    /// Hash BLAKE3 (64 hex minúsculos) do worker/alvo vinculado à cadeia.
+    pub worker_id_hash_hex: String,
+    /// Digest BLAKE3 (64 hex minúsculos) do elo anterior (`LEASH_GENESIS_PREV_DIGEST_HEX` no elo 0).
+    pub prev_hop_digest_hex: String,
+    /// Chave pública Ed25519 (64 hex minúsculos) do assinante deste elo.
+    pub signer_pubkey_hex: String,
+    /// Chave pública Ed25519 delegada para o próximo elo (`None` apenas no elo terminal).
+    pub next_signer_pubkey_hex: Option<String>,
+    /// Digest canônico do `EpQuorumPayload` vinculado ao elo terminal (`Some` no elo terminal).
+    pub grant_digest_hex: Option<String>,
+    /// Assinatura Ed25519 (128 hex minúsculos) sobre o digest canônico do elo.
+    pub signature_hex: String,
+}
+
+impl FullChainLeashHop {
+    /// Calcula o digest BLAKE3 canônico (com separação de domínio) assinado neste elo.
+    pub fn canonical_digest_bytes(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(LEASH_FULL_CHAIN_HOP_DOMAIN);
+        hasher.update(&self.hop_index.to_le_bytes());
+        hasher.update(&self.epoch.to_le_bytes());
+        hasher.update(&self.emitted_at_ms.to_le_bytes());
+        hasher.update(self.worker_id_hash_hex.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(self.prev_hop_digest_hex.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(self.signer_pubkey_hex.as_bytes());
+        hasher.update(&[0u8]);
+        if let Some(ref next_pk) = self.next_signer_pubkey_hex {
+            hasher.update(&[1u8]);
+            hasher.update(next_pk.as_bytes());
+        } else {
+            hasher.update(&[0u8]);
+        }
+        hasher.update(&[0u8]);
+        if let Some(ref grant_digest) = self.grant_digest_hex {
+            hasher.update(&[1u8]);
+            hasher.update(grant_digest.as_bytes());
+        } else {
+            hasher.update(&[0u8]);
+        }
+        *hasher.finalize().as_bytes()
+    }
+
+    /// Retorna o digest BLAKE3 canônico deste elo em hexadecimal minúsculo (64 caracteres).
+    pub fn canonical_digest_hex(&self) -> String {
+        hex::encode(self.canonical_digest_bytes())
+    }
+
+    /// Constrói e assina um elo da cadeia `LEASH full-chain` com Ed25519.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        hop_index: u32,
+        epoch: u64,
+        emitted_at_ms: u64,
+        worker_id_hash_hex: String,
+        prev_hop_digest_hex: String,
+        next_signer_pubkey_hex: Option<String>,
+        grant_digest_hex: Option<String>,
+        signing_key: &SigningKey,
+    ) -> Self {
+        let mut hop = Self {
+            hop_index,
+            epoch,
+            emitted_at_ms,
+            worker_id_hash_hex,
+            prev_hop_digest_hex,
+            signer_pubkey_hex: hex::encode(signing_key.verifying_key().to_bytes()),
+            next_signer_pubkey_hex,
+            grant_digest_hex,
+            signature_hex: String::new(),
+        };
+        let digest = hop.canonical_digest_bytes();
+        let sig = signing_key.sign(&digest);
+        hop.signature_hex = hex::encode(sig.to_bytes());
+        hop
+    }
+}
+
+/// Prova criptográfica `LEASH full-chain` ponta a ponta exigida para `OffensiveTier::Critical` (`R-I36`).
+///
+/// Quaisquer metadados ou cabeçalhos adicionados por relayers intermediários (`relayer_headers`)
+/// são explicitamente **não confiáveis** e ignorados na decisão criptográfica.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FullChainLeashProof {
+    /// Cadeia ordenada de elos assinados ponta a ponta desde a raiz confiável até o elo terminal.
+    pub hops: Vec<FullChainLeashHop>,
+    /// Cabeçalhos opcionais de transporte/relayer intermediário (nunca confiáveis para autorização).
+    #[serde(default)]
+    pub relayer_headers: HashMap<String, String>,
+}
+
+impl FullChainLeashProof {
+    /// Verifica a cadeia ponta a ponta sem confiar em cabeçalhos de relayer intermediário (`R-I36`)
+    /// e retorna a idade observada em milissegundos desde a emissão do elo raiz (`R-I37`).
+    pub fn verify_end_to_end(
+        &self,
+        trusted_root_vk: &VerifyingKey,
+        expected_grant_digest_hex: &str,
+        now_ms: u64,
+    ) -> Result<u64, EpQuorumError> {
+        // R-I36: cabeçalhos de relayer intermediário nunca são confiáveis para autorização.
+        let _untrusted_relayer_headers = &self.relayer_headers;
+
+        if self.hops.is_empty() {
+            return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                reason: "cadeia LEASH full-chain vazia (nenhum beacon assinado)".to_string(),
+            });
+        }
+        if !is_strict_lower_hex(expected_grant_digest_hex, 64) {
+            return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                reason: "expected_grant_digest_hex inválido para vinculação LEASH".to_string(),
+            });
+        }
+
+        let mut expected_prev_digest = LEASH_GENESIS_PREV_DIGEST_HEX.to_string();
+        let mut expected_signer_pk_hex = hex::encode(trusted_root_vk.to_bytes());
+        let mut expected_worker_id_hash: Option<&str> = None;
+        let mut prev_epoch: Option<u64> = None;
+        let mut prev_emitted_at_ms: Option<u64> = None;
+
+        for (idx, hop) in self.hops.iter().enumerate() {
+            let is_last = idx + 1 == self.hops.len();
+            if hop.hop_index != idx as u32 {
+                return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!(
+                        "hop_index fora de sequência na posição {idx}: obtido {}",
+                        hop.hop_index
+                    ),
+                });
+            }
+            if hop.epoch == 0 {
+                return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!("epoch zerada no elo {idx}"),
+                });
+            }
+            if hop.emitted_at_ms == 0 {
+                return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!("emitted_at_ms zerado no elo {idx}"),
+                });
+            }
+            if hop.emitted_at_ms > now_ms {
+                return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!(
+                        "timestamp futuro rejeitado no elo {idx}: emitted_at_ms={} > now_ms={now_ms}",
+                        hop.emitted_at_ms
+                    ),
+                });
+            }
+            if !is_strict_lower_hex(&hop.worker_id_hash_hex, 64) {
+                return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!("worker_id_hash_hex inválido no elo {idx}"),
+                });
+            }
+            if !is_strict_lower_hex(&hop.prev_hop_digest_hex, 64)
+                || hop.prev_hop_digest_hex != expected_prev_digest
+            {
+                return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!(
+                        "encadeamento criptográfico quebrado no elo {idx}: prev_hop_digest_hex divergente"
+                    ),
+                });
+            }
+            if hop.signer_pubkey_hex != expected_signer_pk_hex {
+                return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!(
+                        "chave assinante não delegada ou divergente da raiz confiável no elo {idx}"
+                    ),
+                });
+            }
+            if let Some(worker) = expected_worker_id_hash {
+                if hop.worker_id_hash_hex != worker {
+                    return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                        reason: format!("worker_id_hash_hex divergente no elo {idx}"),
+                    });
+                }
+            } else {
+                expected_worker_id_hash = Some(&hop.worker_id_hash_hex);
+            }
+            if let Some(pe) = prev_epoch {
+                if hop.epoch < pe {
+                    return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                        reason: format!("epoch não monotônica no elo {idx}: {} < {pe}", hop.epoch),
+                    });
+                }
+            }
+            if let Some(pt) = prev_emitted_at_ms {
+                if hop.emitted_at_ms < pt {
+                    return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                        reason: format!(
+                            "emitted_at_ms regressivo no elo {idx}: {} < {pt}",
+                            hop.emitted_at_ms
+                        ),
+                    });
+                }
+            }
+
+            if is_last {
+                if hop.next_signer_pubkey_hex.is_some() {
+                    return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                        reason: format!(
+                            "elo terminal {idx} não pode delegar next_signer_pubkey_hex"
+                        ),
+                    });
+                }
+                if hop.grant_digest_hex.as_deref() != Some(expected_grant_digest_hex) {
+                    return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                        reason: format!(
+                            "elo terminal {idx} não está vinculado ao grant_digest_hex esperado"
+                        ),
+                    });
+                }
+            } else {
+                let Some(ref next_pk) = hop.next_signer_pubkey_hex else {
+                    return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                        reason: format!(
+                            "elo intermediário {idx} sem delegação explícita next_signer_pubkey_hex"
+                        ),
+                    });
+                };
+                if !is_strict_lower_hex(next_pk, 64) {
+                    return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                        reason: format!("next_signer_pubkey_hex inválido no elo {idx}"),
+                    });
+                }
+                if hop.grant_digest_hex.is_some() {
+                    return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                        reason: format!(
+                            "elo intermediário {idx} não deve carregar grant_digest_hex terminal"
+                        ),
+                    });
+                }
+            }
+
+            let hop_label = format!("leash-hop-{idx}");
+            let vk = parse_verifying_key(&hop_label, &hop.signer_pubkey_hex).map_err(|err| {
+                EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!("chave pública inválida no elo {idx}: {err}"),
+                }
+            })?;
+            let sig = parse_signature(&hop_label, &hop.signature_hex).map_err(|err| {
+                EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!("assinatura malformada no elo {idx}: {err}"),
+                }
+            })?;
+            let digest = hop.canonical_digest_bytes();
+            vk.verify_strict(&digest, &sig).map_err(|_| {
+                EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!("assinatura Ed25519 estrita inválida no elo {idx}"),
+                }
+            })?;
+
+            expected_prev_digest = hex::encode(digest);
+            prev_epoch = Some(hop.epoch);
+            prev_emitted_at_ms = Some(hop.emitted_at_ms);
+            if let Some(ref next_pk) = hop.next_signer_pubkey_hex {
+                expected_signer_pk_hex = next_pk.clone();
+            }
+        }
+
+        let root_emitted_at_ms = self.hops[0].emitted_at_ms;
+        now_ms.checked_sub(root_emitted_at_ms).ok_or_else(|| {
+            EpQuorumError::MissingOrInvalidFullChainLeash {
+                reason: format!(
+                    "timestamp futuro no elo raiz: emitted_at_ms={root_emitted_at_ms} > now_ms={now_ms}"
+                ),
+            }
+        })
+    }
+}
 
 /// Nível de risco da operação protegida por `EP-QUORUM` (`R-I05`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -316,6 +618,14 @@ pub enum EpQuorumError {
     MissingZombieBoundMetadata,
     #[error("Violação dos metadados do bound Zombie (R-I37): {reason}")]
     InvalidZombieBoundMetadata { reason: String },
+    #[error("Prova criptográfica LEASH full-chain ausente ou inválida para operação OFFENSIVE_CRITICAL (R-I36): {reason}")]
+    MissingOrInvalidFullChainLeash { reason: String },
+    #[error("Violação do bound temporal Zombie para operação OFFENSIVE_CRITICAL (R-I37): observed={observed_age_ms}ms > max_allowed={max_allowed_ms}ms ({reason})")]
+    ZombieBoundViolation {
+        observed_age_ms: u64,
+        max_allowed_ms: u64,
+        reason: String,
+    },
 }
 
 /// Trait de verificação fail-closed do protocolo **P10 `EP-QUORUM`**.
@@ -327,6 +637,27 @@ pub trait EpQuorumVerifier: Send + Sync {
         grant: &EpQuorumGrant,
         now_unix: u64,
     ) -> Result<VerifiedEpQuorumGrant, EpQuorumError>;
+
+    /// Verifica uma `EpQuorumGrant` aplicando enforcement `LEASH full-chain` (`R-I36`) e
+    /// bound `Zombie` (`R-I37`) quando `tier == OffensiveTier::Critical`.
+    fn verify_grant_for_offensive_tier(
+        &self,
+        grant: &EpQuorumGrant,
+        tier: OffensiveTier,
+        leash_proof: Option<&FullChainLeashProof>,
+        now_unix: u64,
+        now_ms: u64,
+    ) -> Result<VerifiedEpQuorumGrant, EpQuorumError> {
+        let _ = (leash_proof, now_ms);
+        match tier {
+            OffensiveTier::Standard => self.verify_grant(grant, now_unix),
+            OffensiveTier::Critical => Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                reason:
+                    "verificador não implementa validação LEASH full-chain para OFFENSIVE_CRITICAL (R-I36)"
+                        .to_string(),
+            }),
+        }
+    }
 }
 
 /// Valida que uma string hexadecimal possui exatamente `expected_len` caracteres em `[0-9a-f]`.
@@ -476,6 +807,8 @@ pub struct CanonicalEpQuorumVerifier {
     trusted_signers: HashMap<String, DeviceBoundSigner>,
     max_approval_window_secs: u64,
     enforce_critical_leash_and_zombie: bool,
+    trusted_leash_root_key: Option<VerifyingKey>,
+    zombie_bound_params: Option<ZombieBoundParams>,
 }
 
 impl CanonicalEpQuorumVerifier {
@@ -485,7 +818,21 @@ impl CanonicalEpQuorumVerifier {
             trusted_signers,
             max_approval_window_secs: DEFAULT_MAX_APPROVAL_WINDOW_SECS,
             enforce_critical_leash_and_zombie: false,
+            trusted_leash_root_key: None,
+            zombie_bound_params: None,
         }
+    }
+
+    /// Configura a chave pública raiz confiável para verificação ponta a ponta `LEASH full-chain` (`R-I36`).
+    pub fn with_trusted_leash_root_key(mut self, root_vk: VerifyingKey) -> Self {
+        self.trusted_leash_root_key = Some(root_vk);
+        self
+    }
+
+    /// Configura os parâmetros do bound temporal `Zombie` (`R-I37`) aplicados em `OffensiveTier::Critical`.
+    pub fn with_zombie_bound_params(mut self, params: ZombieBoundParams) -> Self {
+        self.zombie_bound_params = Some(params);
+        self
     }
 
     /// Cria um verificador vazio (fail-closed até que signatários confiáveis sejam registrados).
@@ -939,6 +1286,53 @@ impl EpQuorumVerifier for CanonicalEpQuorumVerifier {
             zombie_bound_commitment_hash,
         })
     }
+
+    fn verify_grant_for_offensive_tier(
+        &self,
+        grant: &EpQuorumGrant,
+        tier: OffensiveTier,
+        leash_proof: Option<&FullChainLeashProof>,
+        now_unix: u64,
+        now_ms: u64,
+    ) -> Result<VerifiedEpQuorumGrant, EpQuorumError> {
+        let verified = self.verify_grant(grant, now_unix)?;
+        if tier != OffensiveTier::Critical {
+            return Ok(verified);
+        }
+
+        let proof = leash_proof.ok_or_else(|| EpQuorumError::MissingOrInvalidFullChainLeash {
+            reason: "prova LEASH full-chain ausente para operação OFFENSIVE_CRITICAL (R-I36)"
+                .to_string(),
+        })?;
+        let root_vk = self.trusted_leash_root_key.as_ref().ok_or_else(|| {
+            EpQuorumError::MissingOrInvalidFullChainLeash {
+                reason:
+                    "chave raiz confiável LEASH não configurada no verificador (fail-closed R-I36)"
+                        .to_string(),
+            }
+        })?;
+        let zombie_params = self.zombie_bound_params.ok_or_else(|| {
+            EpQuorumError::MissingOrInvalidFullChainLeash {
+                reason:
+                    "parâmetros de bound Zombie não configurados no verificador (fail-closed R-I37)"
+                        .to_string(),
+            }
+        })?;
+
+        let observed_age_ms =
+            proof.verify_end_to_end(root_vk, &verified.canonical_digest_hex, now_ms)?;
+
+        if let Err(err) = zombie_params.verify_zombie_bound(observed_age_ms) {
+            let max_allowed_ms = zombie_params.max_allowed_age_ms().unwrap_or(0);
+            return Err(EpQuorumError::ZombieBoundViolation {
+                observed_age_ms,
+                max_allowed_ms,
+                reason: err.to_string(),
+            });
+        }
+
+        Ok(verified)
+    }
 }
 
 /// Consumidor fail-closed de `EpQuorumVerifier` para o portão `Warden W1` / `CapabilityBroker`.
@@ -993,5 +1387,53 @@ impl<V: EpQuorumVerifier> WardenW1CapabilityBrokerGate<V> {
             });
         }
         self.verifier.verify_grant(grant, now_unix)
+    }
+
+    /// Autoriza um despacho de capacidade aplicando `LEASH full-chain` (`R-I36`) e bound `Zombie`
+    /// (`R-I37`) quando `offensive_tier == OffensiveTier::Critical`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_offensive_dispatch(
+        &self,
+        capability_id: &str,
+        target_resource: &str,
+        required_tier: RiskTier,
+        offensive_tier: OffensiveTier,
+        grant: Option<&EpQuorumGrant>,
+        leash_proof: Option<&FullChainLeashProof>,
+        now_unix: u64,
+        now_ms: u64,
+    ) -> Result<VerifiedEpQuorumGrant, EpQuorumError> {
+        let grant = grant.ok_or(EpQuorumError::MissingGrant)?;
+        if grant.payload.action_id != capability_id {
+            return Err(EpQuorumError::ConsumerScopeMismatch {
+                reason: format!(
+                    "action_id divergente: esperado '{capability_id}', obtido '{}'",
+                    grant.payload.action_id
+                ),
+            });
+        }
+        if grant.payload.target_resource != target_resource {
+            return Err(EpQuorumError::ConsumerScopeMismatch {
+                reason: format!(
+                    "target_resource divergente: esperado '{target_resource}', obtido '{}'",
+                    grant.payload.target_resource
+                ),
+            });
+        }
+        if grant.payload.risk_tier != required_tier {
+            return Err(EpQuorumError::ConsumerScopeMismatch {
+                reason: format!(
+                    "risk_tier divergente: exigido {:?}, obtido {:?}",
+                    required_tier, grant.payload.risk_tier
+                ),
+            });
+        }
+        self.verifier.verify_grant_for_offensive_tier(
+            grant,
+            offensive_tier,
+            leash_proof,
+            now_unix,
+            now_ms,
+        )
     }
 }

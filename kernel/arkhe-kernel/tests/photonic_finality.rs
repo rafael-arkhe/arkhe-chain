@@ -160,6 +160,7 @@ impl SafetyPlaneClient for NominalPhotonicSafetyPlaneClient {
         let receipt = self.sign_receipt("pre_dispatch_clamp", &cmd.joint_id);
         Ok(PreDispatchClampResult {
             ok: self.nominal,
+            allowed: self.nominal,
             code: if self.nominal {
                 "OK".into()
             } else {

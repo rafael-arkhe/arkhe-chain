@@ -247,6 +247,8 @@ pub type PreDispatchActuatorCommand = ActuatorCommandPayload;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PreDispatchClampResult {
     pub ok: bool,
+    #[serde(default)]
+    pub allowed: bool,
     pub code: String,
     pub safety_state: EStopState,
     pub watchdog_level: String,
@@ -548,6 +550,7 @@ impl SafetyPlaneClient for UnixSocketCapabilityChecker {
 
         Ok(PreDispatchClampResult {
             ok: wire.ok,
+            allowed: wire.allowed,
             code: wire.code,
             safety_state: status.safety_state,
             watchdog_level: status.watchdog_level,
@@ -674,6 +677,7 @@ impl SafetyPlaneClient for NominalTestSafetyPlaneClient {
         self.verify_signed_receipt(&receipt)?;
         Ok(PreDispatchClampResult {
             ok: true,
+            allowed: true,
             code: "OK".into(),
             safety_state: EStopState::Nominal,
             watchdog_level: "HEALTHY".into(),

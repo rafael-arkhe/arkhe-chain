@@ -2,10 +2,10 @@
 //! e o verificador de Kill Físico 3/5 custódios (`R-I07..R-I09`) acoplados ao `Warden W2` e `Warden W4`.
 
 use arkhe_heartbeat_bridge::leash_beacon::{
-    InMemoryWardenW2Latch, InMemoryWardenW4Sink, LeashBeaconFrame, LeashChildBeaconFrame,
-    LeashError, LeashLivenessGate, OutcomeKind, PhysicalChannelFault, PhysicalCustodianShare,
-    PhysicalKillDecision, PhysicalKillError, PhysicalKillQuorum, WardenW2LatchSink,
-    LEASH_BEACON_FRAME_BYTES, LEASH_CHILD_BEACON_BYTES,
+    verify_zombie_bound, InMemoryWardenW2Latch, InMemoryWardenW4Sink, LeashBeaconFrame,
+    LeashChildBeaconFrame, LeashError, LeashLivenessGate, OutcomeKind, PhysicalChannelFault,
+    PhysicalCustodianShare, PhysicalKillDecision, PhysicalKillError, PhysicalKillQuorum,
+    WardenW2LatchSink, ZombieBoundParams, LEASH_BEACON_FRAME_BYTES, LEASH_CHILD_BEACON_BYTES,
 };
 use arkhe_safety_protocol::MonotonicTimestampNs;
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -480,4 +480,56 @@ async fn quorum_three_of_five_engages_persistent_w2_w4_and_blocks_heartbeat_brid
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `R-I37`: valida o bound temporal `Zombie` (`observed_age_ms <= Wmax + Δh + ϵ`) com semântica
+/// fail-closed em excesso, janela nula e overflow aritmético.
+#[test]
+fn r_i37_zombie_bound_fails_closed_on_excess_zero_window_and_overflow() {
+    let params = ZombieBoundParams {
+        w_max_ms: 1_000,
+        delta_h_ms: 250,
+        epsilon_ms: 50,
+    };
+
+    assert_eq!(params.max_allowed_age_ms().unwrap(), 1_300);
+    params
+        .verify_zombie_bound(0)
+        .expect("idade 0ms deve ser aceita");
+    verify_zombie_bound(&params, 1_300)
+        .expect("idade exatamente igual a Wmax + Δh + ϵ deve ser aceita");
+
+    let err = params
+        .verify_zombie_bound(1_301)
+        .expect_err("idade Wmax + Δh + ϵ + 1 deve falhar fechado (R-I37)");
+    assert_eq!(
+        err,
+        LeashError::ZombieBoundExceeded {
+            observed_age_ms: 1_301,
+            max_allowed_ms: 1_300,
+            w_max_ms: 1_000,
+            delta_h_ms: 250,
+            epsilon_ms: 50,
+        }
+    );
+
+    let zero_wmax = ZombieBoundParams {
+        w_max_ms: 0,
+        delta_h_ms: 100,
+        epsilon_ms: 10,
+    };
+    assert!(matches!(
+        zero_wmax.verify_zombie_bound(0),
+        Err(LeashError::InvalidZombieBoundParams(_))
+    ));
+
+    let overflow_params = ZombieBoundParams {
+        w_max_ms: u64::MAX,
+        delta_h_ms: 1,
+        epsilon_ms: 0,
+    };
+    assert!(matches!(
+        overflow_params.verify_zombie_bound(0),
+        Err(LeashError::InvalidZombieBoundParams(_))
+    ));
 }

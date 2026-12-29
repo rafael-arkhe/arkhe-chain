@@ -1,7 +1,8 @@
 use crate::constitutional::{ConstitutionalUpdatePackage, ConstitutionalVerifier};
 use crate::ep_quorum::{
     CanonicalEpQuorumVerifier, DeviceBoundSigner, EpQuorumError, EpQuorumGrant, EpQuorumVerifier,
-    RiskTier, VerifiedEpQuorumGrant, WardenW1CapabilityBrokerGate,
+    FullChainLeashProof, OffensiveTier, RiskTier, VerifiedEpQuorumGrant,
+    WardenW1CapabilityBrokerGate,
 };
 use crate::gate::{
     GateAction, GateDecision, L4GovernanceGate, MetacognitiveProfile, VerificationOutcome,
@@ -702,6 +703,100 @@ impl GovernanceEngine {
                         "capability_id": capability_id,
                         "target_resource": target_resource,
                         "risk_tier": required_tier,
+                        "allowed": false,
+                        "rejected_reason": err.to_string(),
+                    }),
+                    now_unix,
+                )?;
+                Err(GovernanceError::EpQuorum(err))
+            }
+        }
+    }
+
+    /// Autoriza um despacho protegido do consumidor `Warden W1` / `CapabilityBroker` com
+    /// enforcement de `LEASH full-chain` (`R-I36`) e bound `Zombie` (`R-I37`) quando
+    /// `offensive_tier == OffensiveTier::Critical`, registrando trilha fail-closed no `AuditLedger`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_warden_w1_offensive_dispatch(
+        &mut self,
+        runtime_id: &str,
+        capability_id: &str,
+        target_resource: &str,
+        required_tier: RiskTier,
+        offensive_tier: OffensiveTier,
+        grant: Option<&EpQuorumGrant>,
+        leash_proof: Option<&FullChainLeashProof>,
+        now_unix: u64,
+        now_ms: u64,
+    ) -> Result<(VerifiedEpQuorumGrant, GateDecisionLease), GovernanceError> {
+        let broker_gate = self.warden_w1_capability_broker_gate();
+        match broker_gate.authorize_offensive_dispatch(
+            capability_id,
+            target_resource,
+            required_tier,
+            offensive_tier,
+            grant,
+            leash_proof,
+            now_unix,
+            now_ms,
+        ) {
+            Ok(verified) => {
+                let ledger_entry = self.append_ledger(
+                    AuditEventType::EpQuorumAuthorization,
+                    runtime_id,
+                    json!({
+                        "consumer": "warden_w1_capability_broker",
+                        "grant_id": verified.grant_id,
+                        "capability_id": capability_id,
+                        "target_resource": target_resource,
+                        "risk_tier": required_tier,
+                        "offensive_tier": offensive_tier,
+                        "canonical_digest_hex": verified.canonical_digest_hex,
+                        "verified_signers": verified.verified_signer_ids,
+                        "expires_at_unix": verified.expires_at_unix,
+                        "allowed": true,
+                    }),
+                    now_unix,
+                )?;
+                let lease_id = self.next_lease_id(runtime_id, now_unix);
+                let lease_expires_at = now_unix
+                    .saturating_add(self.lease_ttl_secs)
+                    .min(verified.expires_at_unix);
+                let lease = GateDecisionLease::new_signed(
+                    lease_id,
+                    runtime_id.to_string(),
+                    verified.canonical_digest_hex.clone(),
+                    verified.canonical_digest_hex.clone(),
+                    GateDecision {
+                        allowed: true,
+                        action: GateAction::Continue,
+                        reason:
+                            "Despacho ofensivo Warden W1 / CapabilityBroker autorizado via P10 EP-QUORUM + LEASH full-chain."
+                                .to_string(),
+                        interrupt_signal: None,
+                        verdict: None,
+                        evidence_accumulator_hash: Some(verified.canonical_digest_hex.clone()),
+                        benchmark_suite_digest: None,
+                        evaluator_receipt_hash: None,
+                        error: None,
+                    },
+                    now_unix,
+                    lease_expires_at,
+                    ledger_entry.entry_hash,
+                    &self.signing_key,
+                )?;
+                Ok((verified, lease))
+            }
+            Err(err) => {
+                self.append_ledger(
+                    AuditEventType::EpQuorumAuthorization,
+                    runtime_id,
+                    json!({
+                        "consumer": "warden_w1_capability_broker",
+                        "capability_id": capability_id,
+                        "target_resource": target_resource,
+                        "risk_tier": required_tier,
+                        "offensive_tier": offensive_tier,
                         "allowed": false,
                         "rejected_reason": err.to_string(),
                     }),
