@@ -9,8 +9,8 @@ use arkhe_core::{
 };
 use arkhe_warden::{
     decode_warden_line, encode_warden_line, CheckGrantRequest, GrantCheckDecision, GrantDenyReason,
-    SqliteWardenStore, WardenCommand, WardenError, WardenResponse, DEFAULT_WARDEN_IPC_TIMEOUT,
-    MAX_WARDEN_IPC_LINE_BYTES,
+    InitialWardenMode, SqliteWardenStore, WardenCommand, WardenError, WardenResponse,
+    DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use std::collections::{BTreeMap, BTreeSet};
@@ -628,6 +628,98 @@ impl WardenGate for WardenIpcJobGate {
             });
         }
         Ok(())
+    }
+}
+
+/// Portão unificado do Warden para o [`SidecarJobProtocolEngine`] em runtime:
+/// suporta persistência direta em SQLite WAL (`revoked_grants`) ou acoplamento
+/// via socket Unix autenticado por `SO_PEERCRED` (`WardenIpcJobGate`).
+pub enum SidecarWardenGate {
+    /// Persistência direta em SQLite WAL append-only (`revoked_grants`).
+    Sqlite(SqliteWardenJobGate),
+    /// Acoplamento IPC Unix `SO_PEERCRED` com o daemon `arkhe-warden`.
+    #[cfg(unix)]
+    Ipc(WardenIpcJobGate),
+}
+
+impl SidecarWardenGate {
+    /// Abre um portão Warden respaldado pelo store SQLite WAL append-only (`revoked_grants`).
+    pub fn open_sqlite_wal(
+        db_path: impl AsRef<Path>,
+        actor: impl Into<String>,
+    ) -> Result<Self, WardenError> {
+        let store = SqliteWardenStore::open_with_mode(db_path.as_ref(), InitialWardenMode::Open)?;
+        Ok(Self::Sqlite(SqliteWardenJobGate::new(
+            Arc::new(Mutex::new(store)),
+            actor,
+        )))
+    }
+
+    /// Constrói um portão Warden sobre um [`SqliteWardenStore`] já aberto.
+    pub fn from_sqlite_store(
+        store: Arc<Mutex<SqliteWardenStore>>,
+        actor: impl Into<String>,
+    ) -> Self {
+        Self::Sqlite(SqliteWardenJobGate::new(store, actor))
+    }
+
+    /// Cria um portão Warden sobre socket Unix autenticado por `SO_PEERCRED`.
+    #[cfg(unix)]
+    pub fn from_warden_ipc(socket_path: impl Into<PathBuf>, timeout: Duration) -> Self {
+        Self::Ipc(WardenIpcJobGate::new(socket_path, timeout))
+    }
+}
+
+impl WardenGate for SidecarWardenGate {
+    fn check_warden_allowance(
+        &self,
+        grant_id: &str,
+        principal: &str,
+        action: &str,
+        scope: &str,
+        now_unix: u64,
+    ) -> Result<(), JobProtocolError> {
+        match self {
+            Self::Sqlite(gate) => {
+                gate.check_warden_allowance(grant_id, principal, action, scope, now_unix)
+            }
+            #[cfg(unix)]
+            Self::Ipc(gate) => {
+                gate.check_warden_allowance(grant_id, principal, action, scope, now_unix)
+            }
+        }
+    }
+
+    fn persist_token_revocation(
+        &self,
+        token_id: &str,
+        principal: &str,
+        reason: &str,
+        now_unix: u64,
+    ) -> Result<RevokedTokenRecord, JobProtocolError> {
+        match self {
+            Self::Sqlite(gate) => {
+                gate.persist_token_revocation(token_id, principal, reason, now_unix)
+            }
+            #[cfg(unix)]
+            Self::Ipc(gate) => gate.persist_token_revocation(token_id, principal, reason, now_unix),
+        }
+    }
+
+    fn is_token_revoked(&self, token_id: &str) -> Result<bool, JobProtocolError> {
+        match self {
+            Self::Sqlite(gate) => gate.is_token_revoked(token_id),
+            #[cfg(unix)]
+            Self::Ipc(gate) => gate.is_token_revoked(token_id),
+        }
+    }
+
+    fn engage_warden_halt(&self, reason: &str) -> Result<(), JobProtocolError> {
+        match self {
+            Self::Sqlite(gate) => gate.engage_warden_halt(reason),
+            #[cfg(unix)]
+            Self::Ipc(gate) => gate.engage_warden_halt(reason),
+        }
     }
 }
 

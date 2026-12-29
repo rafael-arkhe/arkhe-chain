@@ -40,7 +40,7 @@ pub use ipc::{
 pub use job_protocol::WardenIpcJobGate;
 pub use job_protocol::{
     build_sidecar_job_engine, AllowlistAddressChecker, Ed25519JobProtocolCrypto,
-    SidecarJobProtocolEngine, SqliteWardenJobGate,
+    SidecarJobProtocolEngine, SidecarWardenGate, SqliteWardenJobGate,
 };
 pub use lease::{
     verify_ed25519_hex, verifying_key_from_hex, GateDecisionLease, HumanQuorumCertificate,

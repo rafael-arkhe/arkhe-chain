@@ -735,3 +735,306 @@ fn neg_p8_worker_ack_only_must_not_transition_to_stopped_and_late_output_rejecte
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **Teste E2E de consumidor IPC (Guardrail #1):**
+/// Sobe um `SidecarServer` real em socket Unix com `SidecarJobProtocolEngine<SidecarWardenGate>`
+/// e dispara `SidecarIpcClient` validando `CHECK_ADDRESS -> CALL_TOKEN -> DISPATCH -> VERIFY_RECEIPT`,
+/// persistência WAL de revogações (`revoked_grants`) e semântica estrita `ACK != STOPPED`.
+#[tokio::test]
+async fn e2e_ipc_server_enforces_check_address_call_token_and_ack_not_stopped() {
+    use arkhe_openclaw::GatewayTrustPolicy;
+    use governance_sidecar::{
+        GovernanceConfig, GovernanceEngine, IpcRequest, IpcResponse, SidecarIpcClient,
+        SidecarServer, SidecarWardenGate,
+    };
+    use std::collections::HashMap;
+
+    let dir = unique_test_dir("e2e-ipc-sidecar");
+    let socket_path = dir.join("sidecar.sock");
+    let wal_path = dir.join("sidecar-ledger-and-warden.sqlite");
+
+    let sidecar_key = deterministic_key(101);
+    let validator_key = deterministic_key(102);
+    let operator_key = deterministic_key(103);
+    let provider_key = deterministic_key(104);
+
+    let mut validators = HashMap::new();
+    validators.insert("validator_0".to_string(), validator_key.verifying_key());
+    let mut human_operators = HashMap::new();
+    human_operators.insert("operator_0".to_string(), operator_key.verifying_key());
+
+    let gov_engine = GovernanceEngine::new(GovernanceConfig {
+        sidecar_signing_key: sidecar_key.clone(),
+        validators,
+        byzantine_nodes: 0,
+        human_operators,
+        human_quorum_threshold: 1,
+        lease_ttl_secs: 60,
+        ledger_path: Some(wal_path.clone()),
+        replay_journal_path: None,
+        trusted_telemetry_pubkeys: vec![validator_key.verifying_key().to_bytes()],
+        policy_manifest: None,
+        gateway_policy: GatewayTrustPolicy::default(),
+        allowed_weights_dir: None,
+    })
+    .expect("construir GovernanceEngine");
+
+    let mut checker = AllowlistAddressChecker::new();
+    checker.allow_provider("did:arkhe:provider-ipc-01", "/ip4/10.42.0.10/tcp/4001");
+    let mut provider_keys = BTreeMap::new();
+    provider_keys.insert(
+        "did:arkhe:provider-ipc-01".to_owned(),
+        provider_key.verifying_key(),
+    );
+    let crypto = Ed25519JobProtocolCrypto::new("sidecar-ipc-issuer", sidecar_key, provider_keys);
+    let warden_gate = SidecarWardenGate::open_sqlite_wal(&wal_path, "governance-sidecar:ipc-e2e")
+        .expect("abrir WAL SQLite compartilhado para revogações de call_token");
+    let job_engine = build_sidecar_job_engine(checker, warden_gate, crypto);
+
+    let server = SidecarServer::bind(&socket_path, gov_engine)
+        .expect("vincular SidecarServer em socket Unix")
+        .with_job_protocol_engine(job_engine);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_handle = tokio::spawn(async move { server.serve(shutdown_rx).await });
+
+    let client = SidecarIpcClient::new(&socket_path);
+
+    // 1. Tentar emitir call_token antes de CHECK_ADDRESS deve falhar fechado.
+    let err_no_check = client
+        .send(&IpcRequest::IssueJobCallToken {
+            job_id: "job-ipc-missing".to_owned(),
+            nonce: "nonce-missing".to_owned(),
+            now_unix: Some(BASE_NOW),
+        })
+        .await
+        .expect("enviar IssueJobCallToken");
+    assert!(
+        matches!(err_no_check, IpcResponse::Error { .. }),
+        "emitir call_token sem CHECK_ADDRESS deve retornar erro fail-closed, obtido: {err_no_check:?}"
+    );
+
+    // 2. Fluxo completo positivo: CHECK_ADDRESS -> CALL_TOKEN -> DISPATCH -> VERIFY_RECEIPT.
+    let desc_ok = sample_descriptor(
+        "job-ipc-ok",
+        "did:arkhe:provider-ipc-01",
+        "/ip4/10.42.0.10/tcp/4001",
+    );
+    let checked = client
+        .send(&IpcRequest::CheckJobAddress {
+            descriptor: desc_ok.clone(),
+            now_unix: Some(BASE_NOW),
+        })
+        .await
+        .expect("enviar CheckJobAddress");
+    assert!(
+        matches!(
+            checked,
+            IpcResponse::JobAddressChecked { ref record, .. } if record.state == JobState::CheckAddress
+        ),
+        "CHECK_ADDRESS válido deve avançar para CheckAddress, obtido: {checked:?}"
+    );
+
+    let token_resp = client
+        .send(&IpcRequest::IssueJobCallToken {
+            job_id: desc_ok.job_id.clone(),
+            nonce: "nonce-ipc-ok-1".to_owned(),
+            now_unix: Some(BASE_NOW + 1),
+        })
+        .await
+        .expect("enviar IssueJobCallToken");
+    let token_ok = match token_resp {
+        IpcResponse::JobCallTokenIssued { token, record } => {
+            assert_eq!(record.state, JobState::CallToken);
+            token
+        }
+        other => panic!("esperado JobCallTokenIssued, obtido: {other:?}"),
+    };
+
+    let dispatched = client
+        .send(&IpcRequest::DispatchJob {
+            job_id: desc_ok.job_id.clone(),
+            call_token: token_ok.clone(),
+            now_unix: Some(BASE_NOW + 2),
+        })
+        .await
+        .expect("enviar DispatchJob");
+    assert!(
+        matches!(
+            dispatched,
+            IpcResponse::JobDispatched { ref record } if record.state == JobState::Dispatch
+        ),
+        "DISPATCH com call_token válido deve avançar para Dispatch, obtido: {dispatched:?}"
+    );
+
+    let valid_receipt = Ed25519JobProtocolCrypto::sign_receipt(
+        JobReceipt {
+            receipt_id: "rcpt-ipc-ok-1".to_owned(),
+            job_id: desc_ok.job_id.clone(),
+            token_id: token_ok.token_id.clone(),
+            provider_did: desc_ok.provider_did.clone(),
+            scope_digest: desc_ok.scope_digest,
+            result_digest: hash_blake3(b"resultado-ipc-ok"),
+            issued_at: BASE_NOW + 5,
+            provider_signature_hex: String::new(),
+        },
+        &provider_key,
+    );
+    let settled = client
+        .send(&IpcRequest::VerifyJobReceipt {
+            job_id: desc_ok.job_id.clone(),
+            receipt: valid_receipt,
+            now_unix: Some(BASE_NOW + 6),
+        })
+        .await
+        .expect("enviar VerifyJobReceipt");
+    assert!(
+        matches!(
+            settled,
+            IpcResponse::JobReceiptVerified { ref record } if record.state == JobState::Settled
+        ),
+        "VERIFY_RECEIPT válido deve liquidar o job, obtido: {settled:?}"
+    );
+
+    // 3. Fluxo de parada via IPC: HaltRequested -> HaltAck (ACK != STOPPED) -> Stopped.
+    let desc_halt = sample_descriptor(
+        "job-ipc-halt",
+        "did:arkhe:provider-ipc-01",
+        "/ip4/10.42.0.10/tcp/4001",
+    );
+    assert!(matches!(
+        client
+            .send(&IpcRequest::CheckJobAddress {
+                descriptor: desc_halt.clone(),
+                now_unix: Some(BASE_NOW + 10),
+            })
+            .await
+            .unwrap(),
+        IpcResponse::JobAddressChecked { .. }
+    ));
+    let token_halt = match client
+        .send(&IpcRequest::IssueJobCallToken {
+            job_id: desc_halt.job_id.clone(),
+            nonce: "nonce-ipc-halt-1".to_owned(),
+            now_unix: Some(BASE_NOW + 11),
+        })
+        .await
+        .unwrap()
+    {
+        IpcResponse::JobCallTokenIssued { token, .. } => token,
+        other => panic!("esperado JobCallTokenIssued para job-ipc-halt, obtido: {other:?}"),
+    };
+    assert!(matches!(
+        client
+            .send(&IpcRequest::DispatchJob {
+                job_id: desc_halt.job_id.clone(),
+                call_token: token_halt.clone(),
+                now_unix: Some(BASE_NOW + 12),
+            })
+            .await
+            .unwrap(),
+        IpcResponse::JobDispatched { .. }
+    ));
+
+    let halt_req = client
+        .send(&IpcRequest::RequestJobHalt {
+            job_id: desc_halt.job_id.clone(),
+            reason: "parada operacional via IPC".to_owned(),
+            now_unix: Some(BASE_NOW + 13),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        halt_req,
+        IpcResponse::JobHaltRequested { ref record }
+            if record.state == JobState::Halt
+                && matches!(record.halt_state, HaltState::HaltRequested { .. })
+                && !record.is_stopped()
+    ));
+
+    // Confirma persistência durável no SQLite WAL compartilhado (revoked_grants).
+    let reopened = SqliteWardenStore::open_with_mode(&wal_path, InitialWardenMode::Open).unwrap();
+    assert!(
+        reopened.is_grant_revoked(&token_halt.token_id).unwrap(),
+        "revogação do call_token deve persistir no SQLite WAL existente"
+    );
+
+    // Worker envia apenas HALT_ACK -> NUNCA transiciona para STOPPED.
+    let halt_ack = client
+        .send(&IpcRequest::AckJobHalt {
+            job_id: desc_halt.job_id.clone(),
+            worker_did: desc_halt.provider_did.clone(),
+            acked_at: Some(BASE_NOW + 14),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        halt_ack,
+        IpcResponse::JobHaltAcked { ref record }
+            if record.state == JobState::Halt
+                && matches!(record.halt_state, HaltState::HaltAck { .. })
+                && !record.is_stopped()
+    ));
+
+    // Liquidação tardia enquanto apenas HALT_ACK deve ser rejeitada fail-closed.
+    let late_receipt = Ed25519JobProtocolCrypto::sign_receipt(
+        JobReceipt {
+            receipt_id: "rcpt-ipc-late".to_owned(),
+            job_id: desc_halt.job_id.clone(),
+            token_id: token_halt.token_id.clone(),
+            provider_did: desc_halt.provider_did.clone(),
+            scope_digest: desc_halt.scope_digest,
+            result_digest: hash_blake3(b"output-tardio-ipc"),
+            issued_at: BASE_NOW + 15,
+            provider_signature_hex: String::new(),
+        },
+        &provider_key,
+    );
+    let late_resp = client
+        .send(&IpcRequest::VerifyJobReceipt {
+            job_id: desc_halt.job_id.clone(),
+            receipt: late_receipt,
+            now_unix: Some(BASE_NOW + 16),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(late_resp, IpcResponse::Error { ref message } if message.contains("revogado") || message.contains("FAIL_CLOSED")),
+        "liquidação tardia após HALT_ACK deve falhar fechado, obtido: {late_resp:?}"
+    );
+
+    // Prova assinada do worker promove HALT_ACK -> STOPPED.
+    let term_proof = Ed25519JobProtocolCrypto::sign_termination_proof(
+        WorkerTerminationProof {
+            job_id: desc_halt.job_id.clone(),
+            token_id: token_halt.token_id.clone(),
+            worker_did: desc_halt.provider_did.clone(),
+            terminated_at: BASE_NOW + 17,
+            signature_hex: String::new(),
+        },
+        &provider_key,
+    );
+    let stopped_resp = client
+        .send(&IpcRequest::ConfirmJobStopped {
+            job_id: desc_halt.job_id.clone(),
+            confirmation: StopConfirmation::SignedWorkerTermination(term_proof),
+            now_unix: Some(BASE_NOW + 18),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        stopped_resp,
+        IpcResponse::JobStoppedConfirmed { ref record }
+            if record.is_stopped()
+                && matches!(
+                    record.halt_state,
+                    HaltState::Stopped {
+                        confirmation: StopConfirmation::SignedWorkerTermination(_),
+                        ..
+                    }
+                )
+    ));
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
