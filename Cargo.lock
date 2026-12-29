@@ -1642,6 +1642,7 @@ dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
  "futures-util",
+ "getrandom 0.2.17",
  "hex",
  "hkdf 0.12.4",
  "k256",
@@ -1662,6 +1663,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber 0.3.23",
  "url",
+ "zeroize",
 ]
 
 [[package]]
