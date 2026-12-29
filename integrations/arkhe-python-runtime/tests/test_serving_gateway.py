@@ -6369,3 +6369,97 @@ def test_serving_ws_guard_enforces_origin_strict_json_schema_and_metrics() -> No
         )
 
     asyncio.run(mock_client.aclose())
+
+
+def test_f01_contracts_reject_url_control_chars_nonfinite_metrics_and_bool_numerics() -> None:
+    """Testes negativos F0.1: rejeição fail-closed de CRLF/NUL/tab, Inf/NaN e bool em campos numéricos."""
+    malicious_urls = (
+        "http://127.0.0.1:8000\r\nX-Injected: 1",
+        "http://127.0.0.1:8000\n/v1",
+        "http://127.0.0.1:8000\r/v1",
+        "http://127.0.0.1:8000\x00/v1",
+        "http://127.0.0.1:8000\t/v1",
+        "http://127.0.0.1:8000\x7f/v1",
+        "http://127.0.0.1:8000\x01/v1",
+        "http://127.0.0.1:8000/v1 /chat",
+        "\r\nhttp://127.0.0.1:8000",
+        "http://127.0.0.1:8000\n",
+        "http://127.0.0.1:8000\x00",
+        "http://127.0.0.1:8000\t",
+    )
+    for bad_url in malicious_urls:
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_upstream_url(bad_url)
+
+    for bad_cfg_url in (
+        "http://127.0.0.1:8000\r\nX-Test: 1",
+        "http://127.0.0.1:8000\x00",
+        "http://127.0.0.1:8000\t/v1",
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            GatewayConfig(
+                vllm_base_url=bad_cfg_url,
+                allow_insecure_unauthenticated=True,
+            )
+
+    # StreamEvent deve rejeitar Inf/NaN e bool em ttft_ms / tpot_ms.
+    for metric_field in ("ttft_ms", "tpot_ms"):
+        for invalid_value in (float("inf"), float("-inf"), float("nan"), True, False):
+            with pytest.raises(ValidationError):
+                StreamEvent(
+                    event=StreamEventType.TOKEN,
+                    sequence=0,
+                    delta="ok",
+                    **{metric_field: invalid_value},
+                )
+
+    # ServingStreamRequest deve rejeitar bool em campos numéricos e Inf/NaN em floats.
+    for bool_field, bool_value in (
+        ("max_context_tokens", True),
+        ("max_context_tokens", False),
+        ("max_tokens", True),
+        ("max_tokens", False),
+        ("temperature", True),
+        ("temperature", False),
+        ("timeout_seconds", True),
+        ("timeout_seconds", False),
+    ):
+        with pytest.raises(ValidationError, match="booleano"):
+            ServingStreamRequest(
+                tenant_id="t-f01",
+                model="qwen2.5",
+                prompt="teste",
+                **{bool_field: bool_value},
+            )
+
+    for float_field in ("temperature", "timeout_seconds"):
+        for nonfinite in (float("inf"), float("-inf"), float("nan")):
+            with pytest.raises(ValidationError):
+                ServingStreamRequest(
+                    tenant_id="t-f01",
+                    model="qwen2.5",
+                    prompt="teste",
+                    **{float_field: nonfinite},
+                )
+
+    # Controle positivo: entradas válidas continuam aceitas.
+    assert validate_upstream_url("  http://127.0.0.1:8000/  ") == "http://127.0.0.1:8000"
+    ok_event = StreamEvent(
+        event=StreamEventType.TOKEN,
+        sequence=1,
+        delta="ok",
+        ttft_ms=12.5,
+        tpot_ms=3.2,
+    )
+    assert ok_event.ttft_ms == 12.5
+    assert ok_event.tpot_ms == 3.2
+    ok_req = ServingStreamRequest(
+        tenant_id="t-f01",
+        model="qwen2.5",
+        prompt="teste",
+        max_context_tokens=512,
+        max_tokens=64,
+        temperature=0.5,
+        timeout_seconds=15.0,
+    )
+    assert ok_req.max_tokens == 64
