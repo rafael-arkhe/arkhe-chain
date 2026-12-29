@@ -6,15 +6,19 @@ use arkhe_p2p_guard::{P2pGuardPolicy, PeerAllowlist};
 use libp2p_core::multiaddr::Protocol;
 use omninode_service::browser_transport::{
     relay_server_config_from_guard, ActiveTransportRoute, BrowserTransportError,
-    BrowserTransportPolicy, ExplicitNatRelayRecord, NatReachability, NatRelayMode,
-    StrictBrowserTransportPolicy,
+    BrowserTransportPolicy, DisabledWebRtcBridgeSidecar, ExplicitNatRelayRecord, NatReachability,
+    NatRelayMode, StrictBrowserTransportPolicy, WebRtcBridgeError, WebRtcBridgeForwardRequest,
+    WebRtcBridgeQualification, WebRtcBridgeSidecar, WEBRTC_BRIDGE_QUALIFICATION_STATUS,
 };
 use omninode_service::health::OmniNodeHealthMonitor;
 use omninode_service::libp2p_transport::{
-    send_request, send_request_with_browser_policy, serve_libp2p_multiaddr_with_health_and_shutdown,
+    send_request, send_request_over_webtransport, send_request_with_browser_policy,
+    serve_libp2p_multiaddr_with_health_and_shutdown, serve_libp2p_with_transport_handle,
+    BoundTransportInfo,
 };
 use omninode_service::server::{OmniNodeConfig, OmniNodeRequest, OmniNodeResponse, OmniNodeServer};
 use omninode_service::storage::ChunkStorage;
+use omninode_service::transport_route::TransportAntiDowngradePolicy;
 use omninode_service::{Libp2pKeypair, Multiaddr, PeerId};
 use tokio::sync::oneshot;
 
@@ -33,9 +37,87 @@ async fn connects_browser_peer_via_webtransport_or_webrtc() {
 
     let allowlist = Arc::new(PeerAllowlist::new([client_peer_id]));
     let listen_tcp: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().unwrap();
-    let listen_webrtc: Multiaddr = "/ip4/127.0.0.1/udp/0/webrtc-direct".parse().unwrap();
     let listen_quic: Multiaddr = "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap();
+    let policy = Arc::new(StrictBrowserTransportPolicy::strict_default());
 
+    // 1. Valida transporte browser-compatível real via WebTransport (HTTP/3 + QUIC + TLS 1.3 + certhash Ed25519),
+    // mantendo o núcleo do workspace independente de `libp2p-webrtc`.
+    let wt_server = OmniNodeServer::with_libp2p(
+        ChunkStorage::new(),
+        listen_tcp.clone(),
+        server_key.clone(),
+        SemanticInferenceRouter::new(),
+        OmniNodeConfig::default(),
+        allowlist.clone(),
+        P2pGuardPolicy::default(),
+    )
+    .with_webtransport_addr(Some("127.0.0.1:0".parse().unwrap()));
+
+    let wt_health = OmniNodeHealthMonitor::new(&wt_server);
+    let (wt_shutdown_tx, wt_shutdown_rx) = oneshot::channel();
+    let (wt_bound_tx, wt_bound_rx) = oneshot::channel::<BoundTransportInfo>();
+    let wt_srv = wt_server.clone();
+    let wt_srv_health = wt_health.clone();
+    let wt_task = tokio::spawn(async move {
+        serve_libp2p_with_transport_handle(
+            &wt_srv,
+            async move {
+                let _ = wt_shutdown_rx.await;
+            },
+            &wt_srv_health,
+            None,
+            Some(wt_bound_tx),
+        )
+        .await
+    });
+
+    let bound_info = tokio::time::timeout(Duration::from_secs(10), wt_bound_rx)
+        .await
+        .expect("timeout aguardando listener WebTransport do OmniNode")
+        .expect("canal BoundTransportInfo fechado");
+    let wt_socket_addr = bound_info
+        .webtransport_addr
+        .expect("OmniNode deve expor socket WebTransport");
+    let wt_multiaddr = bound_info
+        .webtransport_multiaddr
+        .clone()
+        .expect("OmniNode deve expor Multiaddr WebTransport com /certhash/...");
+    let wt_certhash = bound_info
+        .certhash
+        .expect("OmniNode deve expor certhash Ed25519");
+
+    let wt_record = policy
+        .verify_nat_relay_mode(
+            ActiveTransportRoute::DirectWebTransport,
+            &wt_multiaddr,
+            NatReachability::Public,
+            false,
+        )
+        .expect("Multiaddr WebTransport deve ser classificado como DirectWebTransport");
+    assert_eq!(wt_record.route, ActiveTransportRoute::DirectWebTransport);
+    assert_eq!(wt_record.mode, NatRelayMode::PublicDirect);
+
+    let wt_resp = send_request_over_webtransport(
+        client_peer_id,
+        wt_socket_addr,
+        wt_certhash,
+        &TransportAntiDowngradePolicy::strict(),
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await
+    .expect("chamada RPC sobre WebTransport com certhash pinado deve ter sucesso");
+    assert!(
+        matches!(wt_resp, OmniNodeResponse::ChainStatus { chain_len: 0, .. }),
+        "resposta RPC esperada via WebTransport: ChainStatus, obtido: {wt_resp:?}"
+    );
+
+    let _ = wt_shutdown_tx.send(());
+    wt_task
+        .await
+        .expect("task WebTransport")
+        .expect("encerramento limpo do OmniNode WebTransport");
+
+    // 2. Valida conectividade direta QUIC v1 no swarm unificado (sem libp2p-webrtc in-process).
     let server = OmniNodeServer::with_libp2p(
         ChunkStorage::new(),
         listen_tcp,
@@ -50,7 +132,6 @@ async fn connects_browser_peer_via_webtransport_or_webrtc() {
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (bound_tx, bound_rx) = oneshot::channel();
     let records = Arc::new(RwLock::new(Vec::<ExplicitNatRelayRecord>::new()));
-    let policy = Arc::new(StrictBrowserTransportPolicy::strict_default());
 
     let srv = server.clone();
     let srv_health = health.clone();
@@ -59,7 +140,7 @@ async fn connects_browser_peer_via_webtransport_or_webrtc() {
     let server_task = tokio::spawn(async move {
         serve_libp2p_multiaddr_with_health_and_shutdown(
             &srv,
-            vec![listen_webrtc, listen_quic],
+            vec![listen_quic],
             srv_policy,
             Some(srv_records),
             async move {
@@ -76,38 +157,6 @@ async fn connects_browser_peer_via_webtransport_or_webrtc() {
         .expect("timeout aguardando listeners do OmniNode")
         .expect("canal de listeners fechado");
 
-    let webrtc_addr = bound_addrs
-        .iter()
-        .find(|addr| {
-            addr.iter().any(|p| matches!(p, Protocol::WebRTCDirect))
-                && addr.iter().any(|p| matches!(p, Protocol::Certhash(_)))
-        })
-        .cloned()
-        .expect("OmniNode deve expor endereço WebRTC com /certhash/...");
-    let webrtc_dial_addr = with_p2p_suffix(webrtc_addr, server_peer_id);
-
-    let (webrtc_resp, webrtc_record) = send_request_with_browser_policy(
-        &client_key,
-        server_peer_id,
-        webrtc_dial_addr,
-        &OmniNodeRequest::ChainStatus,
-        policy.as_ref(),
-        NatReachability::Public,
-    )
-    .await
-    .expect("handshake e RPC via WebRTC (/webrtc-direct/certhash/...) devem ter sucesso");
-
-    assert!(
-        matches!(
-            webrtc_resp,
-            OmniNodeResponse::ChainStatus { chain_len: 0, .. }
-        ),
-        "resposta RPC esperada via WebRTC: ChainStatus, obtido: {webrtc_resp:?}"
-    );
-    assert_eq!(webrtc_record.route, ActiveTransportRoute::DirectWebRtc);
-    assert_eq!(webrtc_record.mode, NatRelayMode::PublicDirect);
-
-    // Também valida conectividade direta QUIC v1 no mesmo builder unificado.
     let quic_addr = bound_addrs
         .iter()
         .find(|addr| addr.iter().any(|p| matches!(p, Protocol::QuicV1)))
@@ -124,6 +173,36 @@ async fn connects_browser_peer_via_webtransport_or_webrtc() {
     assert!(matches!(
         quic_resp,
         OmniNodeResponse::ChainStatus { chain_len: 0, .. }
+    ));
+
+    // 3. Valida fronteira IPC fail-closed para o sidecar experimental WebRTC (NOT_PRODUCTION_QUALIFIED).
+    let webrtc_sidecar = DisabledWebRtcBridgeSidecar;
+    assert_eq!(
+        webrtc_sidecar.qualification(),
+        WebRtcBridgeQualification::NotProductionQualified
+    );
+    assert_eq!(
+        webrtc_sidecar.qualification().as_str(),
+        WEBRTC_BRIDGE_QUALIFICATION_STATUS
+    );
+    let sample_webrtc_addr: Multiaddr = format!(
+        "/ip4/127.0.0.1/udp/4002/webrtc-direct/certhash/uEiCrq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urqw/p2p/{server_peer_id}"
+    )
+    .parse()
+    .expect("multiaddr WebRTC de contrato válido");
+    assert_eq!(
+        webrtc_sidecar
+            .validate_webrtc_dial(&sample_webrtc_addr, policy.as_ref())
+            .expect("política deve continuar reconhecendo Multiaddr DirectWebRtc"),
+        ActiveTransportRoute::DirectWebRtc
+    );
+    assert!(matches!(
+        webrtc_sidecar.forward_cbor_rpc(WebRtcBridgeForwardRequest {
+            remote_peer_id: server_peer_id.to_string(),
+            remote_multiaddr: sample_webrtc_addr.to_string(),
+            payload_cbor: vec![0xa0],
+        }),
+        Err(WebRtcBridgeError::SidecarUnavailable { .. })
     ));
 
     let _ = shutdown_tx.send(());
