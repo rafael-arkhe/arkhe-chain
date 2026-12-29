@@ -199,6 +199,7 @@ jobs:
             --repo "${TARGET_REPO}" \
             --registry "${TOOL_ROOT}/architecture-registry.toml" \
             --constitutional-manifest "${TOOL_ROOT}/formal/constitutional_invariants.json" \
+            --upstream-repo-dir "rafael-arkhe/arkhe-chain=${TOOL_ROOT}" \
             --solc-bin "${RUNNER_TEMP}/hermetic-bin/solc" \
             --require-solc \
             "${prereg_args[@]}"

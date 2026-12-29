@@ -2290,6 +2290,29 @@ def validate_repository(
     deprecated: dict[str, dict] = registry.get("deprecated_duplicates", {})
 
     canonical_source = registry.get("registry", {}).get("canonical_source", CANONICAL_REGISTRY_REPO)
+    effective_known_repo_roots: dict[str, Path] = {}
+    if isinstance(upstream_repo_dirs, dict):
+        effective_known_repo_roots.update(upstream_repo_dirs)
+    if isinstance(known_repo_roots, dict):
+        effective_known_repo_roots.update(known_repo_roots)
+    cm = registry.get("constitutional_manifest", {})
+    canonical_repo = cm.get("canonical_repo", "") if isinstance(cm, dict) else ""
+    if (
+        isinstance(canonical_repo, str)
+        and canonical_repo.strip()
+        and canonical_repo not in effective_known_repo_roots
+        and (registry_path.parent / ".git").exists()
+    ):
+        effective_known_repo_roots[canonical_repo] = registry_path.parent
+    if (
+        isinstance(canonical_source, str)
+        and canonical_source.strip()
+        and canonical_source not in effective_known_repo_roots
+        and (registry_path.parent / ".git").exists()
+    ):
+        effective_known_repo_roots[canonical_source] = registry_path.parent
+    resolved_known_repo_roots = effective_known_repo_roots or None
+
     if repo_name != canonical_source:
         local_reg = repo_root / "architecture-registry.toml"
         if local_reg.exists() and local_reg.resolve() != registry_path.resolve():
@@ -2493,7 +2516,7 @@ def validate_repository(
             registry,
             manifest_override=manifest_override,
             parsed_manifests=parsed_manifests,
-            known_repo_roots=known_repo_roots,
+            known_repo_roots=resolved_known_repo_roots,
             ancestry_checker=ancestry_checker,
         )
     )
@@ -2583,7 +2606,7 @@ def validate_repository(
             repo_root,
             repo_name,
             parsed_manifests=parsed_manifests,
-            known_repo_roots=known_repo_roots,
+            known_repo_roots=resolved_known_repo_roots,
             ancestry_checker=ancestry_checker,
         )
     )
@@ -2595,7 +2618,7 @@ def validate_repository(
             repo_name,
             registry,
             parsed_manifests=parsed_manifests,
-            known_repo_roots=known_repo_roots,
+            known_repo_roots=resolved_known_repo_roots,
         )
     )
 
@@ -2635,9 +2658,7 @@ def validate_repository(
     errors.extend(validate_canonical_paths_and_main_reachability(repo_root, repo_name, registry))
 
     # 16. Validar workflow architecture-registry-guard.yml nos repositórios satélites.
-    canonical_repo_root = (
-        known_repo_roots.get(canonical_source) if isinstance(known_repo_roots, dict) else None
-    )
+    canonical_repo_root = effective_known_repo_roots.get(canonical_source)
     if canonical_repo_root is None and (registry_path.parent / ".git").exists():
         canonical_repo_root = registry_path.parent
     errors.extend(
