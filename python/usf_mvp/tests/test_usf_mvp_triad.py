@@ -181,3 +181,34 @@ def test_usf_p7_repository_snapshot_is_deterministic_and_preserves_normative_gat
     crate_names = {c["crate_name"] for c in snap_a.architecture_registry_crates}
     assert "usf-contracts" in crate_names
     assert "arkhe-usf" in crate_names
+
+
+@pytest.mark.parametrize(
+    ("case_id", "raw_snapshot_json"),
+    [
+        ("duplicate_key", '{"base_lsn": 1, "base_lsn": 2, "state": {}}'),
+        (
+            "duplicate_state_key",
+            '{"base_lsn": 1, "state": {"k": "djE=", "k": "djI="}}',
+        ),
+        (
+            "nfc_key_collision",
+            '{"base_lsn": 1, "state": {"caf\\u00e9": "djE=", "cafe\\u0301": "djI="}}',
+        ),
+        ("nan_constant", '{"base_lsn": 1, "state": {}, "metric": NaN}'),
+        ("infinity_constant", '{"base_lsn": 1, "state": {}, "metric": Infinity}'),
+        ("lone_surrogate", '{"base_lsn": 1, "state": {}, "label": "\\ud800"}'),
+    ],
+)
+def test_lab02_snapshot_rejects_non_strict_json_f01(
+    tmp_path: Path,
+    case_id: str,
+    raw_snapshot_json: str,
+) -> None:
+    """F0.1: `WalDatabase._load_snapshot` falha fechado com `WalCorruptionError` em JSON não estrito."""
+    db_dir = tmp_path / f"lab02_f01_{case_id}"
+    db_dir.mkdir(parents=True)
+    (db_dir / "snapshot.json").write_text(raw_snapshot_json, encoding="utf-8")
+
+    with pytest.raises(WalCorruptionError):
+        WalDatabase(db_dir)

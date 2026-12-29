@@ -1797,6 +1797,28 @@ def test_24_kahn_heap_parity_messagespec_contract_and_profile_cache() -> None:
         )
 
 
+def test_21_rc4_normative_profile_rejects_non_strict_json_f01() -> None:
+    """F0.1: `load_rc4_normative_profile` falha fechado para chaves duplicadas, NFC, NaN/Inf e surrogate."""
+    src_json = default_rc4_schema_dir() / "usf_canon_v1_rc4_normative_profile.json"
+    valid_text = src_json.read_text(encoding="utf-8").strip()
+
+    adulterated_fragments = (
+        ("duplicate_key", '"f01_dup": 1, "f01_dup": 2'),
+        ("nfc_key_collision", '"caf\\u00e9": 1, "cafe\\u0301": 2'),
+        ("nan_constant", '"f01_metric": NaN'),
+        ("infinity_constant", '"f01_metric": Infinity'),
+        ("lone_surrogate", '"f01_label": "\\ud800"'),
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        base_tmp = Path(tmp_dir)
+        for case_id, fragment in adulterated_fragments:
+            case_dir = base_tmp / case_id
+            case_dir.mkdir(parents=True)
+            dst_json = case_dir / "usf_canon_v1_rc4_normative_profile.json"
+            dst_json.write_text("{" + fragment + ", " + valid_text[1:], encoding="utf-8")
+            _expect_rc4_error("INVALID_PROFILE_JSON", load_rc4_normative_profile, case_dir)
+
+
 def run_all_rc4_checks() -> dict[str, Any]:
     """Executa toda a bateria sob `python` ou `python -O` e retorna relatório determinístico JSON."""
     test_fns = [
