@@ -344,10 +344,18 @@ class PlanningCore:
             self.discount if discount is None else _require_finite_float(discount, "discount")
         )
 
+        recalled_tuple = tuple(recalled_receipts or ())
+        for item in recalled_tuple:
+            reward = (
+                item.get("reward") if isinstance(item, Mapping) else getattr(item, "reward", None)
+            )
+            if reward is not None:
+                _require_finite_float(reward, "reward")
+
         context: dict[str, Any] = {
             "anchor": cognitive_anchor,
             "telemetry": telemetry,
-            "recalled_receipts": tuple(recalled_receipts or ()),
+            "recalled_receipts": recalled_tuple,
         }
 
         raw_available = self.actions_pool.get(
