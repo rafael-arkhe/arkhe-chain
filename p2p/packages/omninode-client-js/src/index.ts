@@ -1,3 +1,13 @@
+import {
+  blake3Hash,
+  blake3Hex,
+  bytesToHex,
+  constantTimeEqual,
+  hexToBytesStrictLower,
+} from "./blake3";
+
+export { blake3Hash, blake3Hex };
+
 /** Versão canônica CIDv1 compatível com `arkhe-omninode-client` em Rust. */
 export const CID_V1_VERSION = 1 as const;
 
@@ -19,6 +29,10 @@ export const BLAKE3_DIGEST_HEX_LEN = 64 as const;
 /** Limite padrão de tamanho de chunk (4 MiB), alinhado a `MAX_CHUNK_FRAME_BYTES`. */
 export const DEFAULT_MAX_CHUNK_BYTES = 4 * 1024 * 1024;
 
+const STRICT_HEX_64_RE = /^[0-9a-f]{64}$/;
+const ANY_CASE_HEX_64_RE = /^[0-9a-fA-F]{64}$/;
+const CANONICAL_CID_RE = /^bafk2-blake3-([0-9a-f]{64})$/;
+
 /**
  * Códigos de erro tipados para verificação criptográfica fail-closed de chunks OmniNode.
  */
@@ -30,8 +44,7 @@ export type ChunkVerificationErrorCode =
   | "NOT_FOUND"
   | "HTTP_ERROR"
   | "TRANSPORT_ERROR"
-  | "INVALID_CONFIG"
-  | "NOT_IMPLEMENTED";
+  | "INVALID_CONFIG";
 
 export interface ChunkVerificationErrorDetails {
   cid?: string;
@@ -103,7 +116,7 @@ export interface OmniNodeClientOptions {
  * Nenhum byte remoto pode ser retornado ao consumidor sem verificação criptográfica independente.
  */
 export interface ContentAddressedChunkClient {
-  formatCidV1(blake3Hex: string): string;
+  formatCidV1(blake3DigestHex: string): string;
   parseCidV1(cid: string): ParsedCidV1;
   computeCidV1(data: Uint8Array): string;
   verifyChunkBytes(cid: string, data: Uint8Array): ParsedCidV1;
@@ -111,38 +124,216 @@ export interface ContentAddressedChunkClient {
 }
 
 /** Formata um digest BLAKE3-256 hexadecimal (64 chars) como CIDv1 canônico (`bafk2-blake3-<hex>`). */
-export function formatCidV1(_blake3Hex: string): string {
-  throw new ChunkVerificationError(
-    "NOT_IMPLEMENTED",
-    "FAIL_CLOSED: formatCidV1 ainda não implementado"
-  );
+export function formatCidV1(blake3DigestHex: string): string {
+  if (typeof blake3DigestHex !== "string" || !ANY_CASE_HEX_64_RE.test(blake3DigestHex)) {
+    throw new ChunkVerificationError(
+      "MALFORMED_CID",
+      "FAIL_CLOSED: digest BLAKE3-256 inválido; esperados exatamente 64 caracteres hexadecimais"
+    );
+  }
+  return `${CID_V1_BLAKE3_PREFIX}${blake3DigestHex.toLowerCase()}`;
 }
 
 /** Valida e extrai o digest BLAKE3-256 de um CIDv1 canônico (`bafk2-blake3-<64-hex-lowercase>`). */
-export function parseCidV1(_cid: string): ParsedCidV1 {
-  throw new ChunkVerificationError(
-    "NOT_IMPLEMENTED",
-    "FAIL_CLOSED: parseCidV1 ainda não implementado"
-  );
+export function parseCidV1(cid: string): ParsedCidV1 {
+  if (typeof cid !== "string") {
+    throw new ChunkVerificationError(
+      "MALFORMED_CID",
+      "FAIL_CLOSED: CID ausente ou não textual"
+    );
+  }
+
+  const match = CANONICAL_CID_RE.exec(cid);
+  if (!match) {
+    throw new ChunkVerificationError(
+      "MALFORMED_CID",
+      `FAIL_CLOSED: CID malformado ou sem digest BLAKE3-256 verificável (esperado '${CID_V1_BLAKE3_PREFIX}<64-hex-lowercase>')`,
+      { cid }
+    );
+  }
+
+  const digestHex = match[1];
+  if (!STRICT_HEX_64_RE.test(digestHex)) {
+    throw new ChunkVerificationError(
+      "MALFORMED_CID",
+      "FAIL_CLOSED: digest BLAKE3-256 não canônico no CID",
+      { cid }
+    );
+  }
+
+  const digestBytes = hexToBytesStrictLower(digestHex);
+  if (!digestBytes || digestBytes.byteLength !== BLAKE3_DIGEST_BYTES) {
+    throw new ChunkVerificationError(
+      "MALFORMED_CID",
+      "FAIL_CLOSED: falha ao decodificar digest BLAKE3-256 de 32 bytes",
+      { cid }
+    );
+  }
+
+  return {
+    cid,
+    version: CID_V1_VERSION,
+    codec: CID_V1_CODEC_RAW,
+    multihashCode: CID_V1_MULTIHASH_BLAKE3,
+    digestHex,
+    digestBytes,
+  };
 }
 
 /** Calcula o CIDv1 BLAKE3-256 canônico diretamente a partir dos bytes de um chunk. */
-export function computeCidV1(_data: Uint8Array): string {
-  throw new ChunkVerificationError(
-    "NOT_IMPLEMENTED",
-    "FAIL_CLOSED: computeCidV1 ainda não implementado"
-  );
+export function computeCidV1(data: Uint8Array): string {
+  if (!(data instanceof Uint8Array)) {
+    throw new ChunkVerificationError(
+      "MALFORMED_CID",
+      "FAIL_CLOSED: dados do chunk devem ser uma instância de Uint8Array"
+    );
+  }
+  return `${CID_V1_BLAKE3_PREFIX}${blake3Hex(data)}`;
 }
 
 /**
  * Verifica criptograficamente em modo fail-closed que os bytes fornecidos produzem
  * exatamente o digest BLAKE3-256 codificado no CID informado.
  */
-export function verifyChunkBytes(_cid: string, _data: Uint8Array): ParsedCidV1 {
-  throw new ChunkVerificationError(
-    "NOT_IMPLEMENTED",
-    "FAIL_CLOSED: verifyChunkBytes ainda não implementado"
-  );
+export function verifyChunkBytes(cid: string, data: Uint8Array): ParsedCidV1 {
+  const parsed = parseCidV1(cid);
+
+  if (!(data instanceof Uint8Array)) {
+    throw new ChunkVerificationError(
+      "INTEGRITY_MISMATCH",
+      "FAIL_CLOSED: payload do chunk ausente ou não é Uint8Array",
+      { cid: parsed.cid, expectedDigestHex: parsed.digestHex }
+    );
+  }
+
+  const actualDigestBytes = blake3Hash(data);
+  if (!constantTimeEqual(actualDigestBytes, parsed.digestBytes)) {
+    const actualDigestHex = bytesToHex(actualDigestBytes);
+    throw new ChunkVerificationError(
+      "INTEGRITY_MISMATCH",
+      `FAIL_CLOSED: falha de integridade BLAKE3 para chunk ${parsed.cid} (esperado ${parsed.digestHex}, obtido ${actualDigestHex})`,
+      {
+        cid: parsed.cid,
+        expectedDigestHex: parsed.digestHex,
+        actualDigestHex,
+      }
+    );
+  }
+
+  return parsed;
+}
+
+function normalizeNodeUrl(nodeUrl: string): string {
+  if (typeof nodeUrl !== "string" || nodeUrl.trim().length === 0) {
+    throw new ChunkVerificationError(
+      "INVALID_CONFIG",
+      "FAIL_CLOSED: URL base do OmniNode ausente ou vazia"
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(nodeUrl);
+  } catch (err) {
+    throw new ChunkVerificationError(
+      "INVALID_CONFIG",
+      `FAIL_CLOSED: URL base do OmniNode inválida: ${nodeUrl}`,
+      { cause: err }
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ChunkVerificationError(
+      "INVALID_CONFIG",
+      `FAIL_CLOSED: esquema de URL não suportado para OmniNode: ${parsed.protocol}`
+    );
+  }
+  return nodeUrl.replace(/\/+$/, "");
+}
+
+function parseContentLengthHeader(raw: string | null): number | null {
+  if (raw === null) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    return null;
+  }
+  return parsed;
+}
+
+async function readBoundedResponseBytes(
+  res: Response,
+  cid: string,
+  maxChunkBytes: number
+): Promise<Uint8Array> {
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const parts: Uint8Array[] = [];
+    let totalBytes = 0;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        if (!(value instanceof Uint8Array)) {
+          continue;
+        }
+        totalBytes += value.byteLength;
+        if (totalBytes > maxChunkBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new ChunkVerificationError(
+            "PAYLOAD_TOO_LARGE",
+            `FAIL_CLOSED: chunk ${cid} excede o limite máximo de ${maxChunkBytes} bytes`,
+            { cid, maxChunkBytes, actualLength: totalBytes }
+          );
+        }
+        parts.push(value);
+      }
+    } catch (err) {
+      if (err instanceof ChunkVerificationError) {
+        throw err;
+      }
+      throw new ChunkVerificationError(
+        "TRANSPORT_ERROR",
+        `FAIL_CLOSED: falha ao ler fluxo HTTP do chunk ${cid}`,
+        { cid, cause: err }
+      );
+    }
+
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const part of parts) {
+      merged.set(part, offset);
+      offset += part.byteLength;
+    }
+    return merged;
+  }
+
+  let buf: ArrayBuffer;
+  try {
+    buf = await res.arrayBuffer();
+  } catch (err) {
+    throw new ChunkVerificationError(
+      "TRANSPORT_ERROR",
+      `FAIL_CLOSED: falha ao ler corpo HTTP do chunk ${cid}`,
+      { cid, cause: err }
+    );
+  }
+
+  const bytes = new Uint8Array(buf);
+  if (bytes.byteLength > maxChunkBytes) {
+    throw new ChunkVerificationError(
+      "PAYLOAD_TOO_LARGE",
+      `FAIL_CLOSED: chunk ${cid} excede o limite máximo de ${maxChunkBytes} bytes`,
+      { cid, maxChunkBytes, actualLength: bytes.byteLength }
+    );
+  }
+  return bytes;
 }
 
 /**
@@ -157,13 +348,21 @@ export class OmniNodeClientJs implements ContentAddressedChunkClient {
     nodeUrl: string = "http://localhost:9001",
     options: OmniNodeClientOptions = {}
   ) {
-    this.nodeUrl = nodeUrl;
-    this.maxChunkBytes = options.maxChunkBytes ?? DEFAULT_MAX_CHUNK_BYTES;
+    this.nodeUrl = normalizeNodeUrl(nodeUrl);
+    const maxBytes = options.maxChunkBytes ?? DEFAULT_MAX_CHUNK_BYTES;
+    if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
+      throw new ChunkVerificationError(
+        "INVALID_CONFIG",
+        "FAIL_CLOSED: maxChunkBytes deve ser um inteiro positivo seguro",
+        { maxChunkBytes: maxBytes }
+      );
+    }
+    this.maxChunkBytes = maxBytes;
     this.fetchImpl = options.fetchImpl;
   }
 
-  formatCidV1(blake3Hex: string): string {
-    return formatCidV1(blake3Hex);
+  formatCidV1(blake3DigestHex: string): string {
+    return formatCidV1(blake3DigestHex);
   }
 
   parseCidV1(cid: string): ParsedCidV1 {
@@ -178,11 +377,82 @@ export class OmniNodeClientJs implements ContentAddressedChunkClient {
     return verifyChunkBytes(cid, data);
   }
 
+  /**
+   * Busca um chunk em `/chunks/${cid}` e valida criptograficamente seu digest BLAKE3-256
+   * em modo fail-closed antes de entregar os bytes ao consumidor.
+   */
   async fetchChunk(cid: string): Promise<Uint8Array> {
-    throw new ChunkVerificationError(
-      "NOT_IMPLEMENTED",
-      "FAIL_CLOSED: fetchChunk com verificação BLAKE3 ainda não implementado",
-      { cid }
+    // 1. Fail-closed antes da rede: rejeita CID malformado ou sem digest verificável.
+    const parsed = parseCidV1(cid);
+
+    const fetchFn = this.fetchImpl ?? globalThis.fetch;
+    if (typeof fetchFn !== "function") {
+      throw new ChunkVerificationError(
+        "TRANSPORT_ERROR",
+        "FAIL_CLOSED: implementação de fetch indisponível no ambiente atual",
+        { cid: parsed.cid }
+      );
+    }
+
+    let res: Response;
+    try {
+      res = await fetchFn(`${this.nodeUrl}/chunks/${parsed.cid}`);
+    } catch (err) {
+      throw new ChunkVerificationError(
+        "TRANSPORT_ERROR",
+        `FAIL_CLOSED: erro de transporte ao buscar chunk ${parsed.cid}`,
+        { cid: parsed.cid, cause: err }
+      );
+    }
+
+    if (res.status === 404) {
+      throw new ChunkVerificationError(
+        "NOT_FOUND",
+        `FAIL_CLOSED: chunk ${parsed.cid} não encontrado no OmniNode (HTTP 404)`,
+        { cid: parsed.cid, httpStatus: res.status }
+      );
+    }
+
+    if (res.status !== 200) {
+      throw new ChunkVerificationError(
+        "HTTP_ERROR",
+        `FAIL_CLOSED: status HTTP inesperado ${res.status} ao buscar chunk ${parsed.cid}`,
+        { cid: parsed.cid, httpStatus: res.status }
+      );
+    }
+
+    const declaredLength = parseContentLengthHeader(
+      res.headers ? res.headers.get("content-length") : null
     );
+    if (declaredLength !== null && declaredLength > this.maxChunkBytes) {
+      throw new ChunkVerificationError(
+        "PAYLOAD_TOO_LARGE",
+        `FAIL_CLOSED: Content-Length (${declaredLength}) do chunk ${parsed.cid} excede o limite de ${this.maxChunkBytes} bytes`,
+        {
+          cid: parsed.cid,
+          expectedLength: declaredLength,
+          maxChunkBytes: this.maxChunkBytes,
+        }
+      );
+    }
+
+    const bytes = await readBoundedResponseBytes(res, parsed.cid, this.maxChunkBytes);
+
+    if (declaredLength !== null && bytes.byteLength !== declaredLength) {
+      throw new ChunkVerificationError(
+        "TRUNCATED_RESPONSE",
+        `FAIL_CLOSED: resposta truncada para chunk ${parsed.cid} (esperados ${declaredLength} bytes, recebidos ${bytes.byteLength} bytes)`,
+        {
+          cid: parsed.cid,
+          expectedLength: declaredLength,
+          actualLength: bytes.byteLength,
+        }
+      );
+    }
+
+    // 2. Verificação criptográfica BLAKE3 obrigatória antes de entregar bytes ao consumidor.
+    verifyChunkBytes(parsed.cid, bytes);
+
+    return bytes;
   }
 }
