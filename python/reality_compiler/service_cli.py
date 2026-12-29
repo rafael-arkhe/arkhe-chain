@@ -13,6 +13,7 @@ import hashlib
 import importlib
 import json
 import math
+import re
 import sys
 import uuid
 from collections.abc import Mapping, Sequence
@@ -20,14 +21,30 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Protocol, TextIO, runtime_checkable
 from urllib.parse import parse_qsl, urlsplit
 
 CONTRACT_VERSION: str = "v0.1-draft"
 API_PREFIX: str = "/reality-compiler/v1"
+GATE_EVIDENCE_SCHEMA_VERSION: str = "arkhe-reality-compiler-gate/v1"
 
 EXIT_OK: int = 0
 EXIT_EPISTEMIC_OR_GATE_REJECTED: int = 2
+
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_DIGEST_PREFIXES: tuple[str, ...] = ("sha256:", "blake3:", "0x")
+_ALLOWED_RC_AC21_CLAIM_KEYS: frozenset[str] = frozenset(
+    {
+        "claim_id",
+        "proof_kind",
+        "claimed_validity",
+        "provenance",
+        "tau_status",
+        "attestation_digest",
+        "lesion_mode",
+    }
+)
 
 WAVE1_SUBSYSTEM_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
@@ -214,6 +231,71 @@ _COMPLIANCE_CRITERIA_SPECS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = 
         ("evaluate_readiness",),
     ),
 )
+
+# Alinhamento 1:1 com rafael-arkhe/arkhe/scripts/check_reality_compiler_gate.py
+_SUBSYSTEM_TO_WAVE1_MODULE: dict[str, str] = {
+    "RC-M01": "reality_compiler.ir_contracts",
+    "RC-M02": "reality_compiler.ir_contracts",
+    "RC-M03": "reality_compiler.ir_contracts",
+    "RC-M04": "reality_compiler.ir_contracts",
+    "RC-M05": "reality_compiler.compiler_engine",
+    "RC-M06": "reality_compiler.ir_contracts",
+    "RC-M07": "reality_compiler.compiler_engine",
+    "RC-M08": "reality_compiler.compiler_engine",
+    "RC-M09": "reality_compiler.compiler_engine",
+    "RC-M10": "reality_compiler.compiler_engine",
+    "RC-M11": "reality_compiler.evaluation_revision",
+    "RC-M12": "reality_compiler.evaluation_revision",
+}
+
+_INVARIANT_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("RC-I01", "RC-T001", ("RC-M01", "RC-M03", "RC-M06")),
+    ("RC-I02", "RC-T002", ("RC-M04", "RC-M06", "RC-M10")),
+    ("RC-I03", "RC-T003", ("RC-M07", "RC-M09", "RC-M11")),
+    ("RC-I04", "RC-T004", ("RC-M01", "RC-M05", "RC-M12")),
+    ("RC-I05", "RC-T005", ("RC-M02", "RC-M06", "RC-M11")),
+    ("RC-I06", "RC-T006", ("RC-M08", "RC-M09")),
+    ("RC-I07", "RC-T007", ("RC-M05", "RC-M11")),
+    ("RC-I08", "RC-T008", ("RC-M05", "RC-M11")),
+    ("RC-I09", "RC-T009", ("RC-M05", "RC-M11")),
+    ("RC-I10", "RC-T010", ("RC-M11", "RC-M12")),
+    ("RC-I11", "RC-T011", ("RC-M10",)),
+    ("RC-I12", "RC-T012", ("RC-M12",)),
+    ("RC-I13", "RC-T013", ("RC-M04", "RC-M06")),
+    ("RC-I14", "RC-T014", ("RC-M08", "RC-M09")),
+    ("RC-I15", "RC-T015", ("RC-M07", "RC-M11")),
+    ("RC-I16", "RC-T016", ("RC-M09", "RC-M10")),
+)
+
+_INVARIANT_TO_TEST_ID: dict[str, str] = {inv_id: test_id for inv_id, test_id, _ in _INVARIANT_SPECS}
+
+_CRITERION_TO_INVARIANTS: dict[str, tuple[str, ...]] = {
+    "RC-AC01": ("RC-I01",),
+    "RC-AC02": ("RC-I02", "RC-I15"),
+    "RC-AC03": ("RC-I04",),
+    "RC-AC04": ("RC-I05",),
+    "RC-AC05": ("RC-I13",),
+    "RC-AC06": ("RC-I03", "RC-I06"),
+    "RC-AC07": ("RC-I01", "RC-I15"),
+    "RC-AC08": ("RC-I07",),
+    "RC-AC09": ("RC-I06",),
+    "RC-AC10": ("RC-I06", "RC-I09"),
+    "RC-AC11": ("RC-I14",),
+    "RC-AC12": ("RC-I02", "RC-I11"),
+    "RC-AC13": ("RC-I15", "RC-I16"),
+    "RC-AC14": ("RC-I09",),
+    "RC-AC15": ("RC-I08",),
+    "RC-AC16": ("RC-I10",),
+    "RC-AC17": ("RC-I04", "RC-I16"),
+    "RC-AC18": ("RC-I16",),
+    "RC-AC19": ("RC-I12",),
+    "RC-AC20": ("RC-I11",),
+    "RC-AC21": ("RC-I03", "RC-I15"),
+    "RC-AC22": ("RC-I02", "RC-I13"),
+    "RC-AC23": ("RC-I07", "RC-I15"),
+    "RC-AC24": ("RC-I09", "RC-I12"),
+    "RC-AC25": ("RC-I04", "RC-I10"),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -410,6 +492,8 @@ class SubsystemBinding:
 @dataclass(frozen=True)
 class TestExecutionEvidence:
     """Evidência comportamental de execução de um teste obrigatório RC-T001..RC-T016."""
+
+    __test__ = False
 
     test_id: str
     invariant_id: str
@@ -811,14 +895,161 @@ def discover_subsystems() -> tuple[SubsystemBinding, ...]:
     return tuple(bindings)
 
 
+def _is_valid_sha256_digest(digest: str | None) -> bool:
+    """Valida digest hexadecimal de 32 bytes (64 hex) não-zero (paridade gate Arkhe)."""
+    if not isinstance(digest, str):
+        return False
+    trimmed = digest.strip()
+    for prefix in _DIGEST_PREFIXES:
+        if trimmed.startswith(prefix):
+            trimmed = trimmed[len(prefix) :]
+            break
+    if not _HEX64_RE.match(trimmed):
+        return False
+    return any(ch != "0" for ch in trimmed)
+
+
+def _normalize_evidence_bundle(
+    evidence: EvidenceBundleInput | Mapping[str, Any] | None,
+) -> EvidenceBundleInput | None:
+    if evidence is None:
+        return None
+    if isinstance(evidence, EvidenceBundleInput):
+        return evidence
+    return EvidenceBundleInput.from_mapping(evidence)
+
+
+def _validate_test_execution_evidence(
+    test_id: str,
+    invariant_id: str,
+    entry: TestExecutionEvidence | None,
+) -> tuple[bool, bool, str | None, str | None]:
+    """Retorna (valido_para_tested, falhou_explicitamente, motivo_bloqueio, digest)."""
+    if entry is None:
+        return (
+            False,
+            False,
+            f"Evidência comportamental ausente para {test_id} ({invariant_id}).",
+            None,
+        )
+    if entry.test_id != test_id or entry.invariant_id != invariant_id:
+        return (
+            False,
+            True,
+            f"Mapeamento inconsistente em evidência de teste {test_id}/{invariant_id}.",
+            None,
+        )
+    if not entry.passed:
+        return (
+            False,
+            True,
+            f"Teste obrigatório {test_id} ({invariant_id}) reprovado (passed=False).",
+            None,
+        )
+    if not entry.positive_evidence:
+        return (
+            False,
+            False,
+            f"Teste {test_id} ({invariant_id}) sem evidência positiva obrigatória.",
+            None,
+        )
+    if not entry.negative_evidence:
+        return (
+            False,
+            False,
+            f"Teste {test_id} ({invariant_id}) sem evidência negativa/adversarial obrigatória.",
+            None,
+        )
+    if not _is_valid_sha256_digest(entry.evidence_digest_sha256):
+        return (
+            False,
+            False,
+            f"Teste {test_id} ({invariant_id}) sem digest SHA-256 hexadecimal válido de 64 caracteres.",
+            None,
+        )
+    return True, False, None, entry.evidence_digest_sha256
+
+
+def _validate_rc_lab_001_evidence(
+    lab: RcLab001Evidence | None,
+) -> tuple[bool, str | None, str | None]:
+    """Valida evidência de execução do laboratório canônico RC-LAB-001 com digest SHA-256."""
+    if lab is None:
+        return False, "Evidência de execução do laboratório RC-LAB-001 ausente.", None
+    if lab.lab_id != "RC-LAB-001":
+        return False, f"Identificador inválido em RC-LAB-001: {lab.lab_id!r}.", None
+    if lab.linear_status != "FALSIFIED" or lab.quadratic_status != "VERIFIED_IN_SCOPE":
+        return (
+            False,
+            "Evidência RC-LAB-001 não confirma linear_status='FALSIFIED' e "
+            "quadratic_status='VERIFIED_IN_SCOPE'.",
+            None,
+        )
+    if not _is_valid_sha256_digest(lab.report_sha256):
+        return (
+            False,
+            "Evidência RC-LAB-001 sem report_sha256 hexadecimal válido de 64 caracteres.",
+            None,
+        )
+    return True, None, lab.report_sha256
+
+
+def _validate_external_review_evidence(
+    review: ExternalReviewEvidence | None,
+) -> tuple[bool, str | None, str | None]:
+    """Valida revisão externa independente assinada (RC-I09)."""
+    if review is None:
+        return (
+            False,
+            "Revisão externa independente assinada ausente (obrigatória para VERIFIED_IN_SCOPE).",
+            None,
+        )
+    if review.status != "VERIFIED_IN_SCOPE":
+        return (
+            False,
+            f"Revisão externa independente em estado {review.status!r} (exige VERIFIED_IN_SCOPE).",
+            None,
+        )
+    if not review.reviewer_id.strip():
+        return False, "Revisão externa independente sem reviewer_id identificado.", None
+    if not review.generator_id.strip():
+        return False, "Revisão externa independente sem generator_id identificado.", None
+    if review.reviewer_id.strip() == review.generator_id.strip():
+        return (
+            False,
+            "Revisão externa circular rejeitada (RC-I09): reviewer_id não pode coincidir com generator_id.",
+            None,
+        )
+    if not _is_valid_sha256_digest(review.artifact_digest):
+        return (
+            False,
+            "Revisão externa independente sem artifact_digest SHA-256 válido de 64 caracteres.",
+            None,
+        )
+    if not review.signature.strip():
+        return (
+            False,
+            "Revisão externa independente sem assinatura obrigatória (signature ausente).",
+            None,
+        )
+    return True, None, review.artifact_digest
+
+
 def evaluate_readiness(
     *,
     subsystems: Sequence[SubsystemBinding] | None = None,
     backend: RealityCompilerBackend | None = None,
     evidence: EvidenceBundleInput | Mapping[str, Any] | None = None,
 ) -> ReadinessReport:
-    """Avalia fail-closed os critérios RC-AC01..RC-AC25 e emite o veredito."""
-    _ = evidence
+    """Avalia fail-closed RC-AC01..RC-AC25 separando IMPLEMENTED, TESTED e VERIFIED_IN_SCOPE.
+
+    Nunca promove critérios para TESTED, VERIFIED_IN_SCOPE ou READY_FOR_REVIEW apenas por
+    presença de módulos/símbolos via importlib + hasattr(). Mantém FREEZE_NOT_AUTHORIZED
+    sempre que faltar evidência comportamental (RC-T001..RC-T016 + RC-LAB-001 com digest
+    SHA-256) ou revisão externa independente assinada.
+    """
+    bundle = _normalize_evidence_bundle(evidence)
+
     if subsystems is not None:
         resolved_subsystems = tuple(subsystems)
     elif backend is not None:
@@ -831,8 +1062,38 @@ def evaluate_readiness(
     }
     service_globals = globals()
 
+    test_by_id: dict[str, TestExecutionEvidence] = {}
+    if bundle is not None:
+        for item in bundle.test_executions:
+            test_by_id[item.test_id] = item
+
+    blocking_reasons: list[str] = []
+    test_validation_by_inv: dict[str, tuple[bool, bool, str | None, str | None]] = {}
+    for inv_id, test_id, _ in _INVARIANT_SPECS:
+        t_valid, t_failed, t_reason, t_digest = _validate_test_execution_evidence(
+            test_id,
+            inv_id,
+            test_by_id.get(test_id),
+        )
+        test_validation_by_inv[inv_id] = (t_valid, t_failed, t_reason, t_digest)
+        if not t_valid and t_reason is not None:
+            blocking_reasons.append(t_reason)
+
+    lab_valid, lab_reason, lab_digest = _validate_rc_lab_001_evidence(
+        bundle.rc_lab_001 if bundle is not None else None
+    )
+    if not lab_valid and lab_reason is not None:
+        blocking_reasons.append(lab_reason)
+
+    review_valid, review_reason, review_digest = _validate_external_review_evidence(
+        bundle.external_independent_review if bundle is not None else None
+    )
+    if not review_valid and review_reason is not None:
+        blocking_reasons.append(review_reason)
+
     checks: list[ComplianceCheckResult] = []
     for criterion_id, title, subsystem_name, required_symbols in _COMPLIANCE_CRITERIA_SPECS:
+        symbols_ok = False
         if subsystem_name == _SERVICE_SUBSYSTEM:
             missing_local = [sym for sym in required_symbols if sym not in service_globals]
             if missing_local:
@@ -843,9 +1104,88 @@ def evaluate_readiness(
                         subsystem=subsystem_name,
                         status=ComplianceStatus.FAIL,
                         rationale=(
-                            f"Símbolos locais ausentes em {_SERVICE_SUBSYSTEM}: "
+                            f"FAIL_CLOSED: símbolos locais ausentes em {_SERVICE_SUBSYSTEM}: "
                             f"{', '.join(missing_local)}."
                         ),
+                    )
+                )
+                continue
+            symbols_ok = True
+        else:
+            binding = binding_by_name.get(subsystem_name)
+            if binding is None or (not binding.available and not binding.present_symbols):
+                detail = (
+                    binding.error if binding is not None and binding.error else "módulo ausente"
+                )
+                checks.append(
+                    ComplianceCheckResult(
+                        criterion_id=criterion_id,
+                        title=title,
+                        subsystem=subsystem_name,
+                        status=ComplianceStatus.MISSING_SUBSYSTEM,
+                        rationale=(
+                            f"FAIL_CLOSED: subsistema '{subsystem_name}' indisponível ({detail}); "
+                            f"critério {criterion_id} não pode ser promovido."
+                        ),
+                    )
+                )
+                continue
+
+            missing_req = [sym for sym in required_symbols if sym not in binding.present_symbols]
+            if missing_req or not binding.available:
+                missing_desc = ", ".join(missing_req or binding.missing_symbols)
+                checks.append(
+                    ComplianceCheckResult(
+                        criterion_id=criterion_id,
+                        title=title,
+                        subsystem=subsystem_name,
+                        status=ComplianceStatus.FAIL,
+                        rationale=(
+                            f"FAIL_CLOSED: subsistema '{subsystem_name}' incompleto; "
+                            f"símbolos ausentes: {missing_desc}."
+                        ),
+                    )
+                )
+                continue
+            symbols_ok = True
+
+        # Símbolos presentes -> no máximo IMPLEMENTED sem evidência comportamental verificável.
+        mapped_invariants = _CRITERION_TO_INVARIANTS[criterion_id]
+        inv_results = [test_validation_by_inv[inv_id] for inv_id in mapped_invariants]
+        any_test_failed = any(res[1] for res in inv_results)
+        all_mapped_tests_valid = all(res[0] for res in inv_results)
+        collected_digests: list[str] = [res[3] for res in inv_results if res[3] is not None]
+        if lab_digest is not None:
+            collected_digests.append(lab_digest)
+
+        if any_test_failed:
+            fail_details = "; ".join(res[2] for res in inv_results if res[1] and res[2])
+            checks.append(
+                ComplianceCheckResult(
+                    criterion_id=criterion_id,
+                    title=title,
+                    subsystem=subsystem_name,
+                    status=ComplianceStatus.FAIL,
+                    rationale=f"FAIL_CLOSED: falha comportamental detectada ({fail_details}).",
+                    evidence_digests=tuple(collected_digests),
+                )
+            )
+            continue
+
+        if symbols_ok and all_mapped_tests_valid and lab_valid:
+            if review_valid and review_digest is not None:
+                checks.append(
+                    ComplianceCheckResult(
+                        criterion_id=criterion_id,
+                        title=title,
+                        subsystem=subsystem_name,
+                        status=ComplianceStatus.VERIFIED_IN_SCOPE,
+                        rationale=(
+                            f"VERIFIED_IN_SCOPE: subsistema '{subsystem_name}' implementado, "
+                            f"evidência comportamental pos/neg ({', '.join(_INVARIANT_TO_TEST_ID[i] for i in mapped_invariants)} "
+                            f"+ RC-LAB-001) e revisão externa independente assinada validadas."
+                        ),
+                        evidence_digests=tuple([*collected_digests, review_digest]),
                     )
                 )
             else:
@@ -854,49 +1194,21 @@ def evaluate_readiness(
                         criterion_id=criterion_id,
                         title=title,
                         subsystem=subsystem_name,
-                        status=ComplianceStatus.IMPLEMENTED,
+                        status=ComplianceStatus.TESTED,
                         rationale=(
-                            f"Superfície {_SERVICE_SUBSYSTEM} presente com "
-                            f"{', '.join(required_symbols)}."
+                            f"TESTED (!= VERIFIED_IN_SCOPE): evidência comportamental pos/neg "
+                            f"({', '.join(_INVARIANT_TO_TEST_ID[i] for i in mapped_invariants)} + RC-LAB-001) "
+                            f"validada com SHA-256; promoção bloqueada até revisão externa independente assinada "
+                            f"({review_reason})."
                         ),
+                        evidence_digests=tuple(collected_digests),
                     )
                 )
             continue
 
-        binding = binding_by_name.get(subsystem_name)
-        if binding is None or (not binding.available and not binding.present_symbols):
-            detail = binding.error if binding is not None and binding.error else "módulo ausente"
-            checks.append(
-                ComplianceCheckResult(
-                    criterion_id=criterion_id,
-                    title=title,
-                    subsystem=subsystem_name,
-                    status=ComplianceStatus.MISSING_SUBSYSTEM,
-                    rationale=(
-                        f"FAIL_CLOSED: subsistema '{subsystem_name}' indisponível ({detail}); "
-                        f"critério {criterion_id} não pode ser promovido para VERIFIED_IN_SCOPE."
-                    ),
-                )
-            )
-            continue
-
-        missing_req = [sym for sym in required_symbols if sym not in binding.present_symbols]
-        if missing_req or not binding.available:
-            missing_desc = ", ".join(missing_req or binding.missing_symbols)
-            checks.append(
-                ComplianceCheckResult(
-                    criterion_id=criterion_id,
-                    title=title,
-                    subsystem=subsystem_name,
-                    status=ComplianceStatus.FAIL,
-                    rationale=(
-                        f"FAIL_CLOSED: subsistema '{subsystem_name}' incompleto; "
-                        f"símbolos ausentes: {missing_desc}."
-                    ),
-                )
-            )
-            continue
-
+        missing_parts: list[str] = [res[2] for res in inv_results if not res[0] and res[2]]
+        if not lab_valid and lab_reason is not None:
+            missing_parts.append(lab_reason)
         checks.append(
             ComplianceCheckResult(
                 criterion_id=criterion_id,
@@ -904,9 +1216,11 @@ def evaluate_readiness(
                 subsystem=subsystem_name,
                 status=ComplianceStatus.IMPLEMENTED,
                 rationale=(
-                    f"Subsistema '{subsystem_name}' disponível com símbolos "
-                    f"presentes: {', '.join(required_symbols)}."
+                    f"IMPLEMENTED (!= TESTED): símbolos presentes em '{subsystem_name}' "
+                    f"({', '.join(required_symbols)}), mas evidência comportamental incompleta: "
+                    f"{' '.join(missing_parts)}"
                 ),
+                evidence_digests=tuple(collected_digests),
             )
         )
 
@@ -916,16 +1230,50 @@ def evaluate_readiness(
     failing_criteria = tuple(
         chk.criterion_id
         for chk in checks
-        if chk.status in (ComplianceStatus.FAIL, ComplianceStatus.MISSING_SUBSYSTEM)
+        if chk.status
+        in (ComplianceStatus.FAIL, ComplianceStatus.BLOCKED, ComplianceStatus.MISSING_SUBSYSTEM)
     )
     pending_criteria = tuple(
         chk.criterion_id for chk in checks if chk.status is ComplianceStatus.PENDING
     )
+    implemented_criteria = tuple(
+        chk.criterion_id for chk in checks if chk.status is ComplianceStatus.IMPLEMENTED
+    )
+    tested_criteria = tuple(
+        chk.criterion_id for chk in checks if chk.status is ComplianceStatus.TESTED
+    )
+    verified_criteria = tuple(
+        chk.criterion_id for chk in checks if chk.status is ComplianceStatus.VERIFIED_IN_SCOPE
+    )
 
-    if missing_subsystems or failing_criteria or pending_criteria:
-        verdict = ReadinessVerdict.FREEZE_NOT_AUTHORIZED
-    else:
+    if missing_subsystems:
+        blocking_reasons.insert(
+            0,
+            f"Subsistemas Onda 1 indisponíveis: {', '.join(missing_subsystems)}.",
+        )
+
+    all_tests_valid = all(res[0] for res in test_validation_by_inv.values())
+    all_criteria_verified = len(verified_criteria) == len(_COMPLIANCE_CRITERIA_SPECS)
+
+    if (
+        not missing_subsystems
+        and not failing_criteria
+        and not pending_criteria
+        and not implemented_criteria
+        and not tested_criteria
+        and all_criteria_verified
+        and all_tests_valid
+        and lab_valid
+        and review_valid
+        and not blocking_reasons
+    ):
         verdict = ReadinessVerdict.READY_FOR_REVIEW
+    else:
+        verdict = ReadinessVerdict.FREEZE_NOT_AUTHORIZED
+
+    evidence_digest: str | None = None
+    if bundle is not None:
+        _, evidence_digest = _sha256_canonical(bundle.to_dict())
 
     generated_at = _utc_now_iso()
     digest_input = {
@@ -934,6 +1282,10 @@ def evaluate_readiness(
         "missing_subsystems": list(missing_subsystems),
         "failing_criteria": list(failing_criteria),
         "pending_criteria": list(pending_criteria),
+        "implemented_criteria": list(implemented_criteria),
+        "tested_criteria": list(tested_criteria),
+        "verified_criteria": list(verified_criteria),
+        "evidence_digest_sha256": evidence_digest,
         "checks": [chk.to_dict() for chk in checks],
     }
     _, report_digest = _sha256_canonical(digest_input)
@@ -948,7 +1300,147 @@ def evaluate_readiness(
         pending_criteria=pending_criteria,
         generated_at_utc=generated_at,
         report_digest_sha256=report_digest,
+        implemented_criteria=implemented_criteria,
+        tested_criteria=tested_criteria,
+        verified_criteria=verified_criteria,
+        blocking_reasons=tuple(blocking_reasons),
+        evidence_digest_sha256=evidence_digest,
     )
+
+
+def _compliance_to_gate_maturity(status: ComplianceStatus) -> str:
+    if status is ComplianceStatus.VERIFIED_IN_SCOPE:
+        return "VERIFIED_IN_SCOPE"
+    if status is ComplianceStatus.TESTED:
+        return "TESTED"
+    if status is ComplianceStatus.IMPLEMENTED:
+        return "IMPLEMENTED"
+    if status in (ComplianceStatus.FAIL, ComplianceStatus.BLOCKED):
+        return "BLOCKED"
+    return "SPECIFICATION_READY"
+
+
+def export_gate_evidence(
+    *,
+    subsystems: Sequence[SubsystemBinding] | None = None,
+    backend: RealityCompilerBackend | None = None,
+    evidence: EvidenceBundleInput | Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Emite JSON compatível com rafael-arkhe/arkhe/scripts/check_reality_compiler_gate.py --evidence."""
+    bundle = _normalize_evidence_bundle(evidence)
+    report = evaluate_readiness(subsystems=subsystems, backend=backend, evidence=bundle)
+
+    binding_by_name = {binding.module_name: binding for binding in report.subsystems}
+    test_by_id: dict[str, TestExecutionEvidence] = (
+        {item.test_id: item for item in bundle.test_executions} if bundle is not None else {}
+    )
+    lab_valid, _, lab_digest = _validate_rc_lab_001_evidence(
+        bundle.rc_lab_001 if bundle is not None else None
+    )
+    review_valid, _, _ = _validate_external_review_evidence(
+        bundle.external_independent_review if bundle is not None else None
+    )
+
+    invariants_payload: dict[str, dict[str, Any]] = {}
+    tests_payload: dict[str, str] = {}
+    inv_status_map: dict[str, str] = {}
+
+    for inv_id, test_id, sub_ids in _INVARIANT_SPECS:
+        entry = test_by_id.get(test_id)
+        t_valid, t_failed, _, t_digest = _validate_test_execution_evidence(test_id, inv_id, entry)
+        modules_ready = all(
+            (binding_by_name.get(_SUBSYSTEM_TO_WAVE1_MODULE[sid]) is not None)
+            and binding_by_name[_SUBSYSTEM_TO_WAVE1_MODULE[sid]].available
+            for sid in sub_ids
+        )
+        if t_failed:
+            maturity = "BLOCKED"
+        elif not modules_ready:
+            maturity = "SPECIFICATION_READY"
+        elif t_valid and lab_valid and review_valid:
+            maturity = "VERIFIED_IN_SCOPE"
+        elif t_valid and lab_valid:
+            maturity = "TESTED"
+        else:
+            maturity = "IMPLEMENTED"
+
+        inv_status_map[inv_id] = maturity
+        tests_payload[test_id] = maturity
+
+        inv_record: dict[str, Any] = {
+            "status": maturity,
+            "positive_evidence": list(entry.positive_evidence) if entry is not None else [],
+            "negative_evidence": list(entry.negative_evidence) if entry is not None else [],
+        }
+        note_parts: list[str] = []
+        if t_digest is not None:
+            note_parts.append(f"test_digest={t_digest}")
+        if lab_digest is not None:
+            note_parts.append(f"rc_lab_001_digest={lab_digest}")
+        if entry is not None and entry.notes:
+            note_parts.append(entry.notes)
+        if note_parts:
+            inv_record["notes"] = "; ".join(note_parts)
+        invariants_payload[inv_id] = inv_record
+
+    subsystems_payload: dict[str, str] = {}
+    for sub_id, mod_name in _SUBSYSTEM_TO_WAVE1_MODULE.items():
+        binding = binding_by_name.get(mod_name)
+        if binding is None or not binding.available:
+            subsystems_payload[sub_id] = "SPECIFICATION_READY"
+            continue
+        related_invs = [inv_id for inv_id, _, sids in _INVARIANT_SPECS if sub_id in sids]
+        related_statuses = {inv_status_map[inv_id] for inv_id in related_invs}
+        if "BLOCKED" in related_statuses:
+            subsystems_payload[sub_id] = "BLOCKED"
+        elif related_invs and related_statuses == {"VERIFIED_IN_SCOPE"}:
+            subsystems_payload[sub_id] = "VERIFIED_IN_SCOPE"
+        elif related_invs and related_statuses.issubset({"TESTED", "VERIFIED_IN_SCOPE"}):
+            subsystems_payload[sub_id] = "TESTED"
+        else:
+            subsystems_payload[sub_id] = "IMPLEMENTED"
+
+    criteria_payload: dict[str, str] = {
+        chk.criterion_id: _compliance_to_gate_maturity(chk.status) for chk in report.checks
+    }
+
+    rc_ac21_claims_payload: list[dict[str, Any]] = []
+    if bundle is not None:
+        for idx, claim in enumerate(bundle.rc_ac21_claims):
+            unknown_keys = sorted(set(claim.keys()) - _ALLOWED_RC_AC21_CLAIM_KEYS)
+            if unknown_keys:
+                raise InvalidPayloadError(
+                    f"FAIL_CLOSED: chaves desconhecidas em rc_ac21_claims[{idx}]: "
+                    + ", ".join(unknown_keys)
+                )
+            rc_ac21_claims_payload.append(dict(claim))
+
+    exported: dict[str, Any] = {
+        "schema_version": GATE_EVIDENCE_SCHEMA_VERSION,
+        "subsystems": subsystems_payload,
+        "invariants": invariants_payload,
+        "tests": tests_payload,
+        "acceptance_criteria": criteria_payload,
+        "rc_ac21_claims": rc_ac21_claims_payload,
+    }
+
+    if bundle is not None and bundle.external_independent_review is not None:
+        rev = bundle.external_independent_review
+        effective_review_status = rev.status if review_valid else "BLOCKED"
+        exported["external_independent_review"] = {
+            "status": effective_review_status,
+            "reviewer_id": rev.reviewer_id,
+            "generator_id": rev.generator_id,
+            "artifact_digest": rev.artifact_digest,
+            "summary": rev.summary
+            or (
+                "Revisão externa independente assinada validada."
+                if review_valid
+                else "Revisão externa bloqueada por falha de assinatura/independência/digest."
+            ),
+        }
+
+    return exported
 
 
 # ---------------------------------------------------------------------------
@@ -1588,6 +2080,15 @@ class RealityCompilerService:
         resolved_evidence = evidence if evidence is not None else self._evidence
         return evaluate_readiness(backend=self._backend, evidence=resolved_evidence)
 
+    def export_evidence(
+        self,
+        *,
+        evidence: EvidenceBundleInput | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Exporta JSON compatível com check_reality_compiler_gate.py --evidence."""
+        resolved_evidence = evidence if evidence is not None else self._evidence
+        return export_gate_evidence(backend=self._backend, evidence=resolved_evidence)
+
     def handle(self, request: ApiRequest) -> ApiResponse:
         """Processa uma requisição ApiRequest e retorna ApiResponse."""
         method = request.method.upper()
@@ -1938,6 +2439,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Retorna código de saída 2 se o veredito for FREEZE_NOT_AUTHORIZED.",
     )
+    p_readiness.add_argument(
+        "--evidence",
+        type=Path,
+        default=None,
+        help="Caminho opcional para arquivo JSON de EvidenceBundleInput.",
+    )
+
+    p_export = subparsers.add_parser(
+        "export-evidence",
+        help=(
+            "Emite JSON de evidências compatível com "
+            "rafael-arkhe/arkhe/scripts/check_reality_compiler_gate.py --evidence."
+        ),
+    )
+    p_export.add_argument(
+        "--evidence",
+        type=Path,
+        default=None,
+        help="Caminho opcional para arquivo JSON de EvidenceBundleInput.",
+    )
+    p_export.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Caminho opcional para gravar o JSON exportado de evidências.",
+    )
 
     p_ingest = subparsers.add_parser(
         "ingest",
@@ -2000,17 +2527,41 @@ def _load_cli_payload(raw_arg: str, stdin: TextIO) -> Mapping[str, Any]:
     return parsed
 
 
+def _load_evidence_file(evidence_path: Path | None) -> EvidenceBundleInput | None:
+    if evidence_path is None:
+        return None
+    if not evidence_path.is_file():
+        raise InvalidPayloadError(f"Arquivo de evidência não encontrado: {evidence_path}")
+    try:
+        raw_text = evidence_path.read_text(encoding="utf-8")
+        parsed = json.loads(raw_text)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise InvalidPayloadError(f"Arquivo de evidência JSON inválido: {exc}") from exc
+    if not isinstance(parsed, Mapping):
+        raise InvalidPayloadError("Arquivo de evidência deve conter um objeto JSON na raiz.")
+    return EvidenceBundleInput.from_mapping(parsed)
+
+
 def _format_readiness_text(report: ReadinessReport) -> str:
     verified_count = sum(1 for c in report.checks if c.status is ComplianceStatus.VERIFIED_IN_SCOPE)
+    tested_count = sum(1 for c in report.checks if c.status is ComplianceStatus.TESTED)
+    implemented_count = sum(1 for c in report.checks if c.status is ComplianceStatus.IMPLEMENTED)
     lines = [
         f"Reality Compiler Readiness ({report.contract_version})",
         f"Veredito: {report.verdict.value}",
-        f"Critérios verificados em escopo: {verified_count}/{len(report.checks)}",
+        (
+            f"Critérios: VERIFIED_IN_SCOPE={verified_count}/{len(report.checks)} | "
+            f"TESTED={tested_count} | IMPLEMENTED={implemented_count}"
+        ),
     ]
     if report.missing_subsystems:
         lines.append(f"Subsistemas ausentes: {', '.join(report.missing_subsystems)}")
     if report.failing_criteria:
         lines.append(f"Critérios bloqueantes: {', '.join(report.failing_criteria)}")
+    if report.blocking_reasons:
+        lines.append("Motivos de bloqueio:")
+        for reason in report.blocking_reasons:
+            lines.append(f"  - {reason}")
     for chk in report.checks:
         lines.append(f"  - {chk.criterion_id} [{chk.status.value}] {chk.title}")
     lines.append(f"Digest SHA-256: {report.report_digest_sha256}")
@@ -2035,13 +2586,36 @@ def main(
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.command == "readiness":
-        report = svc.readiness()
+        try:
+            cli_evidence = _load_evidence_file(args.evidence)
+        except RealityCompilerServiceError as exc:
+            err.write(
+                json.dumps({"error": {"code": exc.error_code, "message": exc.message}}) + "\n"
+            )
+            return EXIT_EPISTEMIC_OR_GATE_REJECTED
+        report = svc.readiness(evidence=cli_evidence)
         if args.as_json:
             out.write(json.dumps(report.to_dict(), ensure_ascii=False, indent=2) + "\n")
         else:
             out.write(_format_readiness_text(report) + "\n")
         if args.strict and report.verdict is ReadinessVerdict.FREEZE_NOT_AUTHORIZED:
             return EXIT_EPISTEMIC_OR_GATE_REJECTED
+        return EXIT_OK
+
+    if args.command == "export-evidence":
+        try:
+            cli_evidence = _load_evidence_file(args.evidence)
+            exported = svc.export_evidence(evidence=cli_evidence)
+        except RealityCompilerServiceError as exc:
+            err.write(
+                json.dumps({"error": {"code": exc.error_code, "message": exc.message}}) + "\n"
+            )
+            return EXIT_EPISTEMIC_OR_GATE_REJECTED
+        serialized = json.dumps(exported, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(serialized, encoding="utf-8")
+        out.write(serialized)
         return EXIT_OK
 
     if args.command == "ingest":

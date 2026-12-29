@@ -32,18 +32,72 @@ from reality_compiler.service_cli import (  # noqa: E402
     CONTRACT_VERSION,
     EXIT_EPISTEMIC_OR_GATE_REJECTED,
     EXIT_OK,
+    GATE_EVIDENCE_SCHEMA_VERSION,
     WAVE1_SUBSYSTEM_SPECS,
     ComplianceStatus,
+    EvidenceBundleInput,
+    ExternalReviewEvidence,
+    RcLab001Evidence,
     ReadinessVerdict,
     RealityCompilerBackend,
     RealityCompilerHTTPServer,
     RealityCompilerService,
     RealityCompilerServiceProtocol,
     SubsystemBinding,
+    TestExecutionEvidence,
     Wave1DynamicBackend,
     build_fastapi_app,
+    evaluate_readiness,
     main,
 )
+
+
+def _build_complete_test_executions() -> tuple[TestExecutionEvidence, ...]:
+    return tuple(
+        TestExecutionEvidence(
+            test_id=f"RC-T{idx:03d}",
+            invariant_id=f"RC-I{idx:02d}",
+            positive_evidence=(f"RC-T{idx:03d}:positive:conformidade comportamental verificada",),
+            negative_evidence=(
+                f"RC-T{idx:03d}:negative:entrada adversarial rejeitada fail-closed",
+            ),
+            evidence_digest_sha256=hashlib.sha256(f"rc-test-{idx:03d}".encode()).hexdigest(),
+            passed=True,
+        )
+        for idx in range(1, 17)
+    )
+
+
+def _build_complete_rc_lab_001() -> RcLab001Evidence:
+    return RcLab001Evidence(
+        lab_id="RC-LAB-001",
+        seed=42,
+        linear_status="FALSIFIED",
+        quadratic_status="VERIFIED_IN_SCOPE",
+        report_sha256=hashlib.sha256(b"rc-lab-001:42").hexdigest(),
+        holdout_commitment_sha256=hashlib.sha256(b"holdout:42").hexdigest(),
+    )
+
+
+def _build_signed_external_review() -> ExternalReviewEvidence:
+    return ExternalReviewEvidence(
+        status="VERIFIED_IN_SCOPE",
+        reviewer_id="independent-external-auditor-01",
+        generator_id="reality-compiler-engine-v0.1",
+        artifact_digest="sha256:" + hashlib.sha256(b"external-audit-artifact").hexdigest(),
+        signature="ed25519:sig-external-auditor-01-verified",
+        summary="Revisão externa independente assinada em escopo declarado.",
+    )
+
+
+def _build_complete_evidence_bundle(*, include_external_review: bool = True) -> EvidenceBundleInput:
+    return EvidenceBundleInput(
+        test_executions=_build_complete_test_executions(),
+        rc_lab_001=_build_complete_rc_lab_001(),
+        external_independent_review=(
+            _build_signed_external_review() if include_external_review else None
+        ),
+    )
 
 
 class _ReadyStubBackend(Wave1DynamicBackend):
@@ -158,16 +212,136 @@ def test_protocols_and_health_readiness_http_e2e() -> None:
             assert missing_statuses == {ComplianceStatus.MISSING_SUBSYSTEM.value}
 
 
+def test_readiness_fails_closed_when_only_symbols_exist_without_test_evidence() -> None:
+    """Teste consumidor obrigatório: presença via importlib/hasattr nunca promove para READY_FOR_REVIEW."""
+    backend = _ReadyStubBackend()
+    report = evaluate_readiness(backend=backend)
+    assert report.verdict is ReadinessVerdict.FREEZE_NOT_AUTHORIZED
+    assert report.missing_subsystems == ()
+    assert report.failing_criteria == ()
+    assert len(report.implemented_criteria) == 25
+    assert report.tested_criteria == ()
+    assert report.verified_criteria == ()
+    assert {chk.status for chk in report.checks} == {ComplianceStatus.IMPLEMENTED}
+    assert len(report.blocking_reasons) >= 18  # 16 testes + RC-LAB-001 + revisão externa
+
+    service = RealityCompilerService(backend=backend)
+    with _running_http_server(service) as server:
+        status, readiness = _http_json(server.base_url, "GET", f"{API_PREFIX}/readiness")
+        assert status == 200
+        assert readiness["verdict"] == ReadinessVerdict.FREEZE_NOT_AUTHORIZED.value
+        assert readiness["passed_criteria"] == 0
+        assert readiness["verified_criteria_count"] == 0
+        assert readiness["tested_criteria_count"] == 0
+        assert readiness["implemented_criteria_count"] == 25
+
+    out_strict = io.StringIO()
+    code_strict = main(
+        ["readiness", "--json", "--strict"],
+        service=service,
+        stdout=out_strict,
+        stderr=io.StringIO(),
+    )
+    assert code_strict == EXIT_EPISTEMIC_OR_GATE_REJECTED
+    assert (
+        json.loads(out_strict.getvalue())["verdict"] == ReadinessVerdict.FREEZE_NOT_AUTHORIZED.value
+    )
+
+
+def test_readiness_separates_tested_from_verified_in_scope_and_blocks_invalid_evidence() -> None:
+    """Valida separação IMPLEMENTED -> TESTED -> VERIFIED_IN_SCOPE e bloqueios fail-closed."""
+    backend = _ReadyStubBackend()
+
+    # 1. Evidência comportamental completa (RC-T001..T016 + RC-LAB-001) sem revisão externa -> TESTED + FREEZE_NOT_AUTHORIZED
+    tested_only = evaluate_readiness(
+        backend=backend,
+        evidence=_build_complete_evidence_bundle(include_external_review=False),
+    )
+    assert tested_only.verdict is ReadinessVerdict.FREEZE_NOT_AUTHORIZED
+    assert len(tested_only.tested_criteria) == 25
+    assert tested_only.verified_criteria == ()
+    assert tested_only.implemented_criteria == ()
+    assert {chk.status for chk in tested_only.checks} == {ComplianceStatus.TESTED}
+
+    # 2. Revisão externa circular (reviewer_id == generator_id) bloqueia promoção
+    circular_review = ExternalReviewEvidence(
+        status="VERIFIED_IN_SCOPE",
+        reviewer_id="reality-compiler-engine-v0.1",
+        generator_id="reality-compiler-engine-v0.1",
+        artifact_digest="sha256:" + "a" * 64,
+        signature="ed25519:sig-circular",
+    )
+    rep_circular = evaluate_readiness(
+        backend=backend,
+        evidence=EvidenceBundleInput(
+            test_executions=_build_complete_test_executions(),
+            rc_lab_001=_build_complete_rc_lab_001(),
+            external_independent_review=circular_review,
+        ),
+    )
+    assert rep_circular.verdict is ReadinessVerdict.FREEZE_NOT_AUTHORIZED
+    assert {chk.status for chk in rep_circular.checks} == {ComplianceStatus.TESTED}
+    assert any("circular" in reason.lower() for reason in rep_circular.blocking_reasons)
+
+    # 3. Revisão externa sem assinatura bloqueia promoção
+    unsigned_review = ExternalReviewEvidence(
+        status="VERIFIED_IN_SCOPE",
+        reviewer_id="independent-external-auditor-01",
+        generator_id="reality-compiler-engine-v0.1",
+        artifact_digest="sha256:" + "b" * 64,
+        signature="",
+    )
+    rep_unsigned = evaluate_readiness(
+        backend=backend,
+        evidence=EvidenceBundleInput(
+            test_executions=_build_complete_test_executions(),
+            rc_lab_001=_build_complete_rc_lab_001(),
+            external_independent_review=unsigned_review,
+        ),
+    )
+    assert rep_unsigned.verdict is ReadinessVerdict.FREEZE_NOT_AUTHORIZED
+    assert {chk.status for chk in rep_unsigned.checks} == {ComplianceStatus.TESTED}
+
+    # 4. Evidência negativa ausente ou digest zerado em RC-T010 impede promoção de RC-AC16/RC-AC25
+    mutated_tests = list(_build_complete_test_executions())
+    mutated_tests[9] = TestExecutionEvidence(
+        test_id="RC-T010",
+        invariant_id="RC-I10",
+        positive_evidence=("RC-T010:positive",),
+        negative_evidence=(),
+        evidence_digest_sha256="0" * 64,
+        passed=True,
+    )
+    rep_missing_neg = evaluate_readiness(
+        backend=backend,
+        evidence=EvidenceBundleInput(
+            test_executions=tuple(mutated_tests),
+            rc_lab_001=_build_complete_rc_lab_001(),
+            external_independent_review=_build_signed_external_review(),
+        ),
+    )
+    assert rep_missing_neg.verdict is ReadinessVerdict.FREEZE_NOT_AUTHORIZED
+    assert "RC-AC16" in rep_missing_neg.implemented_criteria
+    assert "RC-AC25" in rep_missing_neg.implemented_criteria
+
+
 def test_readiness_ready_for_review_with_injected_complete_backend() -> None:
-    service = RealityCompilerService(backend=_ReadyStubBackend())
+    service = RealityCompilerService(
+        backend=_ReadyStubBackend(),
+        evidence=_build_complete_evidence_bundle(include_external_review=True),
+    )
     with _running_http_server(service) as server:
         status, readiness = _http_json(server.base_url, "GET", f"{API_PREFIX}/readiness")
         assert status == 200
         assert readiness["verdict"] == ReadinessVerdict.READY_FOR_REVIEW.value
         assert readiness["passed_criteria"] == 25
+        assert readiness["verified_criteria_count"] == 25
+        assert readiness["tested_criteria_count"] == 0
+        assert readiness["implemented_criteria_count"] == 0
         assert readiness["missing_subsystems"] == []
         assert readiness["failing_criteria"] == []
         assert len(readiness["report_digest_sha256"]) == 64
+        assert len(readiness["evidence_digest_sha256"]) == 64
 
 
 def test_observations_http_canonical_digest_and_anti_laundering_fail_closed() -> None:
@@ -439,8 +613,11 @@ def test_cli_main_and_module_execution_exit_codes() -> None:
     else:
         assert code_strict == EXIT_OK
 
-    # 2. readiness --strict com backend completo -> exit 0 (READY_FOR_REVIEW)
-    ready_svc = RealityCompilerService(backend=_ReadyStubBackend())
+    # 2. readiness --strict com backend completo + evidência assinada -> exit 0 (READY_FOR_REVIEW)
+    ready_svc = RealityCompilerService(
+        backend=_ReadyStubBackend(),
+        evidence=_build_complete_evidence_bundle(include_external_review=True),
+    )
     out_ready = io.StringIO()
     code_ready = main(
         ["readiness", "--json", "--strict"],
@@ -512,11 +689,15 @@ def test_cli_main_and_module_execution_exit_codes() -> None:
     assert main(["run-lab", "--seed", "99"], service=ready_svc, stdout=out_lab_ok) == EXIT_OK
     assert json.loads(out_lab_ok.getvalue())["seed"] == 99
 
-    if parsed["verdict"] == ReadinessVerdict.FREEZE_NOT_AUTHORIZED.value:
+    if "reality_compiler.evaluation_revision" in parsed["missing_subsystems"]:
         assert (
             main(["run-lab", "--seed", "42"], stdout=io.StringIO(), stderr=io.StringIO())
             == EXIT_EPISTEMIC_OR_GATE_REJECTED
         )
+    else:
+        out_lab_default = io.StringIO()
+        assert main(["run-lab", "--seed", "42"], stdout=out_lab_default) == EXIT_OK
+        assert json.loads(out_lab_default.getvalue())["lab_id"] == "RC-LAB-001"
 
     # 6. Execução real como módulo `python -m reality_compiler.service_cli`
     env = dict(os.environ)
@@ -535,6 +716,103 @@ def test_cli_main_and_module_execution_exit_codes() -> None:
     cli_report = json.loads(proc.stdout)
     assert cli_report["contract_version"] == CONTRACT_VERSION
     assert cli_report["total_criteria"] == 25
+    assert cli_report["verdict"] == ReadinessVerdict.FREEZE_NOT_AUTHORIZED.value
+
+
+def test_export_evidence_cli_compatible_with_arkhe_gate(tmp_path: Path) -> None:
+    """Valida subcomando export-evidence com schema estrito compatível com check_reality_compiler_gate.py."""
+    # 1. Sem evidência anexada -> IMPLEMENTED / SPECIFICATION_READY, sem external_independent_review
+    out_default = io.StringIO()
+    code_default = main(
+        ["export-evidence"],
+        service=RealityCompilerService(backend=_ReadyStubBackend()),
+        stdout=out_default,
+        stderr=io.StringIO(),
+    )
+    assert code_default == EXIT_OK
+    exported_default = json.loads(out_default.getvalue())
+    assert exported_default["schema_version"] == GATE_EVIDENCE_SCHEMA_VERSION
+    assert set(exported_default.keys()) == {
+        "schema_version",
+        "subsystems",
+        "invariants",
+        "tests",
+        "acceptance_criteria",
+        "rc_ac21_claims",
+    }
+    assert len(exported_default["subsystems"]) == 12
+    assert len(exported_default["invariants"]) == 16
+    assert len(exported_default["tests"]) == 16
+    assert len(exported_default["acceptance_criteria"]) == 25
+    assert set(exported_default["subsystems"].values()) == {"IMPLEMENTED"}
+    assert set(exported_default["acceptance_criteria"].values()) == {"IMPLEMENTED"}
+
+    # 2. Com arquivo --evidence completo e --output -> VERIFIED_IN_SCOPE com chaves estritas do gate
+    evidence_input_path = tmp_path / "bundle_input.json"
+    evidence_output_path = tmp_path / "gate_evidence.json"
+    evidence_input_path.write_text(
+        json.dumps(
+            _build_complete_evidence_bundle(include_external_review=True).to_dict(),
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    out_verified = io.StringIO()
+    code_verified = main(
+        [
+            "export-evidence",
+            "--evidence",
+            str(evidence_input_path),
+            "--output",
+            str(evidence_output_path),
+        ],
+        service=RealityCompilerService(backend=_ReadyStubBackend()),
+        stdout=out_verified,
+        stderr=io.StringIO(),
+    )
+    assert code_verified == EXIT_OK
+    assert evidence_output_path.is_file()
+    exported_verified = json.loads(evidence_output_path.read_text(encoding="utf-8"))
+    assert exported_verified["schema_version"] == GATE_EVIDENCE_SCHEMA_VERSION
+    assert set(exported_verified.keys()) == {
+        "schema_version",
+        "subsystems",
+        "invariants",
+        "tests",
+        "acceptance_criteria",
+        "external_independent_review",
+        "rc_ac21_claims",
+    }
+    assert set(exported_verified["subsystems"].values()) == {"VERIFIED_IN_SCOPE"}
+    assert set(exported_verified["tests"].values()) == {"VERIFIED_IN_SCOPE"}
+    assert set(exported_verified["acceptance_criteria"].values()) == {"VERIFIED_IN_SCOPE"}
+    assert set(exported_verified["external_independent_review"].keys()) == {
+        "status",
+        "reviewer_id",
+        "generator_id",
+        "artifact_digest",
+        "summary",
+    }
+    assert exported_verified["external_independent_review"]["status"] == "VERIFIED_IN_SCOPE"
+
+    # 3. Execução via módulo `python -m reality_compiler.service_cli export-evidence`
+    env = dict(os.environ)
+    env["PYTHONPATH"] = _PYTHON_ROOT + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "reality_compiler.service_cli", "export-evidence"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=10,
+    )
+    assert proc.returncode == EXIT_OK
+    cli_exported = json.loads(proc.stdout)
+    assert cli_exported["schema_version"] == GATE_EVIDENCE_SCHEMA_VERSION
+    assert len(cli_exported["acceptance_criteria"]) == 25
 
 
 def test_build_fastapi_app_lazy_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
