@@ -329,6 +329,21 @@ DO_EXECUTE_RE = re.compile(r"\bEXECUTE\b(?!\s+(?:FUNCTION|PROCEDURE)\b)", re.IGN
 DO_FORMAT_CALL_RE = re.compile(r"^\s*format\s*\(", re.IGNORECASE)
 FORMAT_SPECIFIER_RE = re.compile(r"%(?:\d+\$)?[IsL]")
 ALTER_TABLE_INLINE_RE = re.compile(r"\bALTER\s+TABLE\b", re.IGNORECASE)
+DO_ROLLBACK_TO_SAVEPOINT_RE = re.compile(
+    r"\bROLLBACK\s+(?:(?:WORK|TRANSACTION)\s+)?TO\b",
+    re.IGNORECASE,
+)
+DO_TRANSACTION_END_RE = re.compile(
+    r"\b(?:(?:COMMIT|ROLLBACK)(?:\s+(?:WORK|TRANSACTION))?|END\s+(?:WORK|TRANSACTION))(?:\s+AND\s+(?:NO\s+)?CHAIN)?\s*$",
+    re.IGNORECASE,
+)
+INLINE_DML_RE = re.compile(
+    r"\b(?:"
+    r"UPDATE\s+(?:ONLY\s+)?(?!SET\b|ON\b|OR\b|OF\b)[A-Za-z_\"][A-Za-z0-9_.\"]*[\s\S]*?\bSET\b"
+    r"|DELETE\s+FROM\s+[A-Za-z_\"][A-Za-z0-9_.\"]*\b"
+    r")",
+    re.IGNORECASE,
+)
 INLINE_RESET_LOCK_TIMEOUT_RE = re.compile(
     r"\bRESET\s+(?:\"?lock_timeout\"?|ALL)\b",
     re.IGNORECASE,
@@ -975,13 +990,21 @@ def _extract_inline_dropped_columns(stmt_text: str) -> list[str]:
     return _extract_dropped_columns(masked[match.start() :])
 
 
+def _is_do_transaction_end(stmt_text: str) -> bool:
+    """Retorna True se a sentença interna de `DO $$` encerra a transação (ignorando `END` de bloco PL/pgSQL)."""
+    masked = _mask_string_literals(stmt_text)
+    if DO_ROLLBACK_TO_SAVEPOINT_RE.search(masked):
+        return False
+    return bool(DO_TRANSACTION_END_RE.search(masked))
+
+
 def _update_do_lock_timeout_state(
     stmt_text: str,
     lock_timeout_scope: LockTimeoutScope,
     reported_missing_lock_timeout: bool,
 ) -> tuple[LockTimeoutScope, bool]:
     """Atualiza o estado local de `lock_timeout` para uma sentença interna de bloco `DO $$`."""
-    if _is_transaction_end(stmt_text):
+    if _is_do_transaction_end(stmt_text):
         if lock_timeout_scope == "local":
             return "none", False
         return lock_timeout_scope, reported_missing_lock_timeout
@@ -1006,8 +1029,8 @@ def _audit_do_block(
     reported_missing_lock_timeout: bool,
     allowed: set[str],
     findings: list[LintFinding],
-) -> bool:
-    """Audita DDL sem `lock_timeout` e `DROP COLUMN` (direto ou via `EXECUTE`) dentro de blocos `DO $$`."""
+) -> tuple[LockTimeoutScope, bool]:
+    """Audita DDL/DML bloqueantes e propagação de `lock_timeout` (direto ou via `EXECUTE`) em blocos `DO $$`."""
     do_body, body_line_offset = _extract_do_block_body(stmt.text)
     do_lock_timeout_scope: LockTimeoutScope = lock_timeout_scope
 
@@ -1038,7 +1061,7 @@ def _audit_do_block(
                 )
                 if CREATE_ROUTINE_RE.search(exec_text):
                     continue
-                candidates.append(exec_text)
+                candidates.append(_mask_string_literals(exec_text))
 
         for candidate_sql in candidates:
             if (
@@ -1061,7 +1084,100 @@ def _audit_do_block(
                 )
                 reported_missing_lock_timeout = True
 
-            if RULE_UNSAFE_DROP_COLUMN not in allowed:
+            if (
+                RULE_NON_CONCURRENT_DROP_INDEX not in allowed
+                and DROP_INDEX_STMT_RE.search(candidate_sql)
+                and not DROP_INDEX_CONCURRENTLY_RE.search(candidate_sql)
+            ):
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=inner_line,
+                        rule=RULE_NON_CONCURRENT_DROP_INDEX,
+                        message=(
+                            "DROP INDEX sem CONCURRENTLY em bloco DO $$ adquire ACCESS EXCLUSIVE lock "
+                            "e bloqueia leituras/escritas; use DROP INDEX CONCURRENTLY."
+                        ),
+                    )
+                )
+
+            has_alter_table = bool(ALTER_TABLE_INLINE_RE.search(candidate_sql))
+
+            if (
+                RULE_BLOCKING_ADD_CONSTRAINT not in allowed
+                and has_alter_table
+                and ADD_CONSTRAINT_RE.search(candidate_sql)
+                and not NOT_VALID_RE.search(candidate_sql)
+            ):
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=inner_line,
+                        rule=RULE_BLOCKING_ADD_CONSTRAINT,
+                        message=(
+                            "ALTER TABLE ... ADD CONSTRAINT sem NOT VALID em bloco DO $$ exige varredura "
+                            "com ACCESS EXCLUSIVE; adicione NOT VALID e valide em etapa separada."
+                        ),
+                    )
+                )
+
+            if (
+                RULE_UNSAFE_ADD_NOT_NULL not in allowed
+                and has_alter_table
+                and ADD_COLUMN_NOT_NULL_RE.search(candidate_sql)
+            ):
+                for match in ADD_COLUMN_NOT_NULL_RE.finditer(candidate_sql):
+                    if not DEFAULT_CLAUSE_RE.search(match.group(0)):
+                        findings.append(
+                            LintFinding(
+                                file=filename,
+                                line=inner_line,
+                                rule=RULE_UNSAFE_ADD_NOT_NULL,
+                                message=(
+                                    "`ADD COLUMN ... NOT NULL` sem `DEFAULT` em bloco DO $$ falha em "
+                                    "tabelas não vazias ou exige rewrite; adicione nullable ou com "
+                                    "`DEFAULT` seguro."
+                                ),
+                            )
+                        )
+
+            if (
+                RULE_BLOCKING_SET_NOT_NULL not in allowed
+                and has_alter_table
+                and SET_NOT_NULL_RE.search(candidate_sql)
+            ):
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=inner_line,
+                        rule=RULE_BLOCKING_SET_NOT_NULL,
+                        message=(
+                            "`ALTER TABLE ... ALTER [COLUMN] ... SET NOT NULL` em bloco DO $$ adquire "
+                            "ACCESS EXCLUSIVE e realiza varredura completa da tabela; use CHECK (...) "
+                            "NOT VALID seguido de VALIDATE CONSTRAINT."
+                        ),
+                    )
+                )
+
+            if (
+                RULE_BLOCKING_ALTER_COLUMN_TYPE not in allowed
+                and has_alter_table
+                and ALTER_COLUMN_TYPE_RE.search(candidate_sql)
+            ):
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=inner_line,
+                        rule=RULE_BLOCKING_ALTER_COLUMN_TYPE,
+                        message=(
+                            "`ALTER TABLE ... ALTER [COLUMN] ... [SET DATA] TYPE` em bloco DO $$ adquire "
+                            "ACCESS EXCLUSIVE e pode reescrever a tabela; aplique expand-and-contract "
+                            "com nova coluna e backfill em lotes."
+                        ),
+                    )
+                )
+
+            if RULE_UNSAFE_DROP_COLUMN not in allowed and has_alter_table:
                 for dropped_col in _extract_inline_dropped_columns(candidate_sql):
                     findings.append(
                         LintFinding(
@@ -1078,7 +1194,24 @@ def _audit_do_block(
                         )
                     )
 
-    return reported_missing_lock_timeout
+            if (
+                RULE_UNPAGINATED_UPDATE not in allowed
+                and INLINE_DML_RE.search(candidate_sql)
+                and not PAGINATION_GUARD_RE.search(candidate_sql)
+            ):
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=inner_line,
+                        rule=RULE_UNPAGINATED_UPDATE,
+                        message=(
+                            "UPDATE/DELETE em bloco DO $$ sem paginação (`LIMIT` / lote por `ctid`) "
+                            "pode reter locks longos e saturar WAL/bloat em produção."
+                        ),
+                    )
+                )
+
+    return do_lock_timeout_scope, reported_missing_lock_timeout
 
 
 def _update_active_indexes(
@@ -1126,9 +1259,9 @@ def lint_migration_text(
         if CREATE_ROUTINE_RE.search(text):
             continue
 
-        # Blocos DO $$...$$ são auditados para DDL sem lock_timeout e DROP COLUMN (direto ou via EXECUTE).
+        # Blocos DO $$...$$ são auditados para DDL/DML bloqueantes e propagação de lock_timeout.
         if DO_BLOCK_RE.search(text):
-            reported_missing_lock_timeout = _audit_do_block(
+            lock_timeout_scope, reported_missing_lock_timeout = _audit_do_block(
                 filename=filename,
                 stmt=stmt,
                 lock_timeout_scope=lock_timeout_scope,
