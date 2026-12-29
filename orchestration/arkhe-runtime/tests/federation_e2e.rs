@@ -4031,6 +4031,213 @@ async fn federation_blocks_authority_token_when_acal_monitor_lesioned() {
 }
 
 #[tokio::test]
+async fn federation_blocks_authority_token_when_acal_monitor_lock_poisoned() {
+    use arkhe_federation_proto::verify_correlated_audit_record;
+    use arkhe_runtime::acal_monitor::{AcalMonitor, AcalMonitorService};
+    use arkhe_runtime::emergent_aggregator::InMemoryCorrelatedAuditSink;
+
+    let (cfg, gateway_key, _, _, rt_key, _) = spawn_mesh(false, false).await;
+
+    // 1. Envenena o lock interno `state` do AcalMonitorService e comprova bloqueio fail-closed.
+    let monitor_state_poisoned = Arc::new(AcalMonitorService::new());
+    monitor_state_poisoned.poison_state_lock_for_test();
+
+    let health_err = monitor_state_poisoned
+        .is_epistemically_healthy()
+        .expect_err("lock state envenenado deve falhar fechado em is_epistemically_healthy");
+    assert!(
+        health_err.contains("FAIL_CLOSED"),
+        "erro de saúde epistêmica deve conter FAIL_CLOSED: {health_err}"
+    );
+
+    let degraded_snap = monitor_state_poisoned.snapshot_shared();
+    assert!(
+        !degraded_snap.schema_active
+            && !degraded_snap.process_model_active
+            && !degraded_snap.broadcast_active
+            && !degraded_snap.metacognition_active,
+        "snapshot_shared com lock state envenenado deve degradar todos os módulos para false: {degraded_snap:?}"
+    );
+    assert_eq!(
+        degraded_snap.last_tau_label.as_deref(),
+        Some("HOLD"),
+        "snapshot_shared com lock state envenenado deve reportar HOLD"
+    );
+    assert!(
+        monitor_state_poisoned
+            .verify_authority_eligibility()
+            .is_err(),
+        "verify_authority_eligibility deve falhar fechado com lock state envenenado"
+    );
+
+    let audit_sink = Arc::new(InMemoryCorrelatedAuditSink::new());
+    let coordinator = FederationCoordinator::try_new(cfg.clone())
+        .unwrap()
+        .with_acal_monitor(monitor_state_poisoned)
+        .with_audit_sink(audit_sink.clone());
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-poison-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x56; 32]),
+    };
+    let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
+
+    let err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent.clone(),
+            &telemetry,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err(
+            "lock state envenenado no AcalMonitorService deve recusar AuthorityToken em modo fail-closed",
+        );
+
+    match err {
+        FederationError::ContractRejected { stage, reason } => {
+            assert_eq!(stage, "acal_monitor");
+            assert!(
+                reason.contains("FAIL_CLOSED"),
+                "motivo deve indicar FAIL_CLOSED para lock envenenado: {reason}"
+            );
+        }
+        other => panic!("esperava ContractRejected em acal_monitor, obteve {other:?}"),
+    }
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        0,
+        "executor não pode ser acionado quando lock do AcalMonitorService está envenenado"
+    );
+    assert_eq!(store.kinds(), vec!["federation-blocked"]);
+
+    let audit_records = audit_sink.snapshot();
+    assert_eq!(audit_records.len(), 1);
+    assert_eq!(audit_records[0].stage, "acal_monitor");
+    assert_eq!(audit_records[0].error_code, "CONTRACT_REJECTED");
+    verify_correlated_audit_record(&audit_records[0], &rt_key.verifying_key())
+        .expect("CorrelatedAuditRecord emitido pelo portão ACAL deve estar assinado");
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let active_order = coordinator
+        .active_quarantine(now_unix)
+        .expect("lock ACAL envenenado deve ativar quarantine_state local");
+    assert!(
+        active_order.order_id.starts_with("acal-q-"),
+        "ordem de quarentena ACAL deve usar prefixo acal-q-: {}",
+        active_order.order_id
+    );
+    assert!(
+        matches!(
+            coordinator.clear_acal_quarantine_if_recovered(),
+            Err(FederationError::ContractRejected {
+                stage: "acal_monitor",
+                ..
+            })
+        ),
+        "recuperação de quarentena deve falhar fechado enquanto lock do monitor permanecer envenenado"
+    );
+
+    let err_subsequent = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent,
+            &telemetry,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("despacho subsequente deve ser bloqueado pela quarentena ACAL local");
+    assert!(
+        matches!(err_subsequent, FederationError::NetworkQuarantined { .. }),
+        "esperava NetworkQuarantined no despacho subsequente, obteve {err_subsequent:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Envenena o lock interno `published_snapshot` e comprova o mesmo bloqueio fail-closed.
+    let monitor_pub_poisoned = Arc::new(AcalMonitorService::new());
+    monitor_pub_poisoned.poison_published_snapshot_lock_for_test();
+
+    let pub_health_err = monitor_pub_poisoned.is_epistemically_healthy().expect_err(
+        "lock published_snapshot envenenado deve falhar fechado em is_epistemically_healthy",
+    );
+    assert!(
+        pub_health_err.contains("FAIL_CLOSED"),
+        "erro de saúde epistêmica deve conter FAIL_CLOSED: {pub_health_err}"
+    );
+
+    let pub_degraded_snap = monitor_pub_poisoned.snapshot_shared();
+    assert!(
+        !pub_degraded_snap.schema_active
+            && !pub_degraded_snap.process_model_active
+            && !pub_degraded_snap.broadcast_active
+            && !pub_degraded_snap.metacognition_active,
+        "snapshot_shared com lock published_snapshot envenenado deve degradar módulos para false: {pub_degraded_snap:?}"
+    );
+    assert_eq!(
+        pub_degraded_snap.last_tau_label.as_deref(),
+        Some("HOLD"),
+        "snapshot_shared com lock published_snapshot envenenado deve reportar HOLD"
+    );
+    assert!(
+        monitor_pub_poisoned.verify_authority_eligibility().is_err(),
+        "verify_authority_eligibility deve falhar fechado com lock published_snapshot envenenado"
+    );
+
+    let pub_coordinator = FederationCoordinator::try_new(cfg)
+        .unwrap()
+        .with_acal_monitor(monitor_pub_poisoned);
+    let mut intent_pub = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_pub.request_identity = vec![0x43u8; 32];
+    sign_work_intent(&mut intent_pub, &gateway_key);
+    let telemetry_pub = signed_host_telemetry(&intent_pub, &telemetry_sk);
+
+    let err_pub = pub_coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_pub,
+            &telemetry_pub,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err(
+            "lock published_snapshot envenenado deve recusar AuthorityToken em modo fail-closed",
+        );
+    match err_pub {
+        FederationError::ContractRejected { stage, reason } => {
+            assert_eq!(stage, "acal_monitor");
+            assert!(
+                reason.contains("FAIL_CLOSED"),
+                "motivo deve indicar FAIL_CLOSED para published_snapshot envenenado: {reason}"
+            );
+        }
+        other => panic!("esperava ContractRejected em acal_monitor, obteve {other:?}"),
+    }
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_tau_violation() {
     use arkhe_cognition_bridge::{AcalBridgeIngestReport, AcalSchemaError, AcalTelemetryIpc};
     use arkhe_federation_proto::{

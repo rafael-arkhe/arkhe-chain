@@ -1554,6 +1554,32 @@ impl AcalMonitorService {
         Self::default()
     }
 
+    /// Envenena o `RwLock` interno `state` em uma thread dedicada apenas para testes de invariante fail-closed.
+    #[doc(hidden)]
+    pub fn poison_state_lock_for_test(&self) {
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _guard = self.state.write().unwrap();
+                    panic!("simulated poison on AcalMonitorService state");
+                })
+                .join();
+        });
+    }
+
+    /// Envenena o `RwLock` interno `published_snapshot` em uma thread dedicada apenas para testes de invariante fail-closed.
+    #[doc(hidden)]
+    pub fn poison_published_snapshot_lock_for_test(&self) {
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _guard = self.published_snapshot.write().unwrap();
+                    panic!("simulated poison on AcalMonitorService published_snapshot");
+                })
+                .join();
+        });
+    }
+
     /// Registra uma chave pública ML-DSA-65 confiável associada a `signer_key_id`
     /// para autenticação de envelopes `CONFIRMADO`.
     pub fn register_trusted_signer(&self, signer_key_id: impl Into<String>, public_key: Vec<u8>) {
