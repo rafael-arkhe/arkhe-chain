@@ -6,7 +6,7 @@
 //! operacional de latches (`reset_latch`) da revogação permanente de grants (`R-I28`).
 
 pub use arkhe_warden::protocol::{
-    AuthorityRole, KillHookOutcomeV42, OutcomeOrigin, ZombieBoundConfig,
+    AuthorityRole, KillHookOutcome, OutcomeOrigin, ZombieBoundConfig,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -90,8 +90,8 @@ pub enum WardenError {
 
     #[error("FAIL_CLOSED: transição de estado de OutcomeReport inválida ({from:?} -> {to:?})")]
     InvalidOutcomeTransition {
-        from: Option<KillHookOutcomeV42>,
-        to: KillHookOutcomeV42,
+        from: Option<KillHookOutcome>,
+        to: KillHookOutcome,
     },
 
     #[error("FAIL_CLOSED: worker não pode reportar outcome UNKNOWN; exclusivo do Warden (R-I39)")]
@@ -805,24 +805,24 @@ impl ZombieBoundMonitor {
 
 /// Predicado puro de transição válida de outcome v4.2 do kill-hook em W4 (`R-I38`).
 pub const fn is_valid_outcome_transition(
-    from: Option<KillHookOutcomeV42>,
-    to: KillHookOutcomeV42,
+    from: Option<KillHookOutcome>,
+    to: KillHookOutcome,
 ) -> bool {
     matches!(
         (from, to),
         (None, _)
             | (
-                Some(KillHookOutcomeV42::Partial),
-                KillHookOutcomeV42::Undone
-                    | KillHookOutcomeV42::UndoFailed
-                    | KillHookOutcomeV42::Indeterminate
-                    | KillHookOutcomeV42::Unknown
+                Some(KillHookOutcome::Partial),
+                KillHookOutcome::Undone
+                    | KillHookOutcome::UndoFailed
+                    | KillHookOutcome::Indeterminate
+                    | KillHookOutcome::Unknown
             )
             | (
-                Some(KillHookOutcomeV42::Indeterminate),
-                KillHookOutcomeV42::Undone
-                    | KillHookOutcomeV42::UndoFailed
-                    | KillHookOutcomeV42::Unknown
+                Some(KillHookOutcome::Indeterminate),
+                KillHookOutcome::Undone
+                    | KillHookOutcome::UndoFailed
+                    | KillHookOutcome::Unknown
             )
     )
 }
@@ -831,7 +831,7 @@ pub const fn is_valid_outcome_transition(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutcomeStateTransition {
-    pub state: KillHookOutcomeV42,
+    pub state: KillHookOutcome,
     pub origin: OutcomeOrigin,
     pub recorded_at: u64,
     pub detail: String,
@@ -843,7 +843,7 @@ pub struct OutcomeStateTransition {
 pub struct KillHookOutcomeReport {
     pub order_id: String,
     pub target_address: String,
-    pub current_state: KillHookOutcomeV42,
+    pub current_state: KillHookOutcome,
     pub transitions: Vec<OutcomeStateTransition>,
     pub freeze_status: String,
 }
@@ -854,7 +854,7 @@ pub trait OutcomeReportProducer: Send + Sync {
         &self,
         order_id: &str,
         target_address: &str,
-        next_state: KillHookOutcomeV42,
+        next_state: KillHookOutcome,
         origin: OutcomeOrigin,
         recorded_at: u64,
         detail: &str,
@@ -882,7 +882,7 @@ impl OutcomeReportProducer for InMemoryOutcomeReportProducer {
         &self,
         order_id: &str,
         target_address: &str,
-        next_state: KillHookOutcomeV42,
+        next_state: KillHookOutcome,
         origin: OutcomeOrigin,
         recorded_at: u64,
         detail: &str,
@@ -897,7 +897,7 @@ impl OutcomeReportProducer for InMemoryOutcomeReportProducer {
         }
 
         // Invariante R-I39: `Unknown` é exclusivo do `Warden`; `Worker` nunca pode reportar `Unknown`.
-        if origin == OutcomeOrigin::Worker && next_state == KillHookOutcomeV42::Unknown {
+        if origin == OutcomeOrigin::Worker && next_state == KillHookOutcome::Unknown {
             return Err(WardenError::WorkerCannotReportUnknown);
         }
 
@@ -983,7 +983,7 @@ impl OutcomeReportProducer for InMemoryOutcomeReportProducer {
             });
         }
 
-        let mut prev_state: Option<KillHookOutcomeV42> = None;
+        let mut prev_state: Option<KillHookOutcome> = None;
         let mut prev_ts: Option<u64> = None;
         for step in &report.transitions {
             if step.detail.trim().is_empty() {
@@ -991,7 +991,7 @@ impl OutcomeReportProducer for InMemoryOutcomeReportProducer {
                     reason: "transição com detail vazio".into(),
                 });
             }
-            if step.origin == OutcomeOrigin::Worker && step.state == KillHookOutcomeV42::Unknown {
+            if step.origin == OutcomeOrigin::Worker && step.state == KillHookOutcome::Unknown {
                 return Err(WardenError::WorkerCannotReportUnknown);
             }
             if !is_valid_outcome_transition(prev_state, step.state) {

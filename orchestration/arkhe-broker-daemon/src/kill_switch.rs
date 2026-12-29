@@ -14,13 +14,10 @@ use arkhe_kernel::broker_sqlite::{
     AuthenticatedOperator, GlobalKillSwitchState, InitialKillSwitchMode, SqliteDispatchJournal,
 };
 use arkhe_kernel::warden::{
-    CallToken, CallTokenClaims, KillHookOutcomeReport, KillHookOutcomeV42, OutcomeOrigin,
-    OutcomeReportProducer, SignedWardenOrder, WardenCheckAddress, WardenError, WardenOrderKind,
-    WardenStateSnapshot, WardenSubsystem, WARDEN_GLOBAL_ADDRESS,
-};
-use arkhe_kernel::warden_v42::{
-    KillHookOutcomeReportV42, KillHookOutcomeV42 as AdapterKillHookOutcomeV42, ResetCallerRole,
-    WardenLegacyMetricsSnapshot, WardenV42Adapter, WardenV42Error, ZombieBoundStatus,
+    AuthorityRole, CallToken, CallTokenClaims, KillHookOutcome, KillHookOutcomeReport,
+    OutcomeOrigin, OutcomeReportProducer, SignedWardenOrder, WardenCheckAddress, WardenError,
+    WardenOrderKind, WardenStateSnapshot, WardenSubsystem, ZombieBoundMonitor,
+    WARDEN_GLOBAL_ADDRESS,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -117,7 +114,7 @@ pub struct KillSwitchController {
     in_flight: Mutex<InFlightMap>,
     preempt_notify: Notify,
     warden: Option<Arc<WardenSubsystem>>,
-    warden_v42: Option<Arc<WardenV42Adapter>>,
+    zombie_bound_monitor: Option<ZombieBoundMonitor>,
 }
 
 impl KillSwitchController {
@@ -130,7 +127,7 @@ impl KillSwitchController {
             in_flight: Mutex::new(HashMap::new()),
             preempt_notify: Notify::new(),
             warden: None,
-            warden_v42: None,
+            zombie_bound_monitor: None,
         })
     }
 
@@ -141,11 +138,10 @@ impl KillSwitchController {
         self
     }
 
-    /// Anexa a camada adaptadora [`WardenV42Adapter`] ao controlador de kill-switch,
-    /// preservando em paralelo o [`WardenSubsystem`] v4.0 para consumidores legados.
-    pub fn with_warden_v42(mut self, adapter: Arc<WardenV42Adapter>) -> Self {
-        self.warden = Some(Arc::clone(adapter.inner()));
-        self.warden_v42 = Some(adapter);
+    /// Configura o monitor canônico de limite de vida zumbi em milissegundos (`R-I37`:
+    /// `w_max_ms + delta_h_ms + epsilon_ms`).
+    pub fn with_zombie_bound_monitor(mut self, monitor: ZombieBoundMonitor) -> Self {
+        self.zombie_bound_monitor = Some(monitor);
         self
     }
 
@@ -154,166 +150,42 @@ impl KillSwitchController {
         self.warden.as_ref()
     }
 
-    /// Retorna referência à camada adaptadora `warden_v42`, quando configurada.
-    pub fn warden_v42(&self) -> Option<&Arc<WardenV42Adapter>> {
-        self.warden_v42.as_ref()
+    /// Retorna o monitor de limite de vida zumbi em milissegundos (`R-I37`), quando configurado.
+    pub fn zombie_bound_monitor(&self) -> Option<ZombieBoundMonitor> {
+        self.zombie_bound_monitor
     }
 
-    /// Fotografia das métricas legadas v4.0 traduzidas deterministicamente a partir de `warden_v42`.
-    pub fn warden_v42_legacy_metrics(
+    /// Processa uma ordem Warden assinada aplicando o contrato canônico W1–W4:
+    /// - validação de reset por autoridade não-operador via [`AuthorityRole::can_reset_latch`] (`R-I40`);
+    /// - imposição de limite de vida zumbi em ms via [`ZombieBoundMonitor`] (`R-I37`);
+    /// - emissão exclusiva dos 7 outcomes canônicos [`KillHookOutcome`] com [`OutcomeOrigin::Warden`] (`R-I38`, `R-I39`).
+    pub fn apply_warden_order_with_authority(
         &self,
-    ) -> Result<Option<WardenLegacyMetricsSnapshot>, WardenV42Error> {
-        match &self.warden_v42 {
-            Some(adapter) => Ok(Some(adapter.legacy_metrics_snapshot()?)),
-            None => Ok(None),
-        }
+        _order: &SignedWardenOrder,
+        _authority_role: Option<AuthorityRole>,
+        _in_flight_age_ms: Option<u64>,
+        _now_secs: u64,
+        _driver: &dyn PreemptionDriver,
+    ) -> Result<(WardenStateSnapshot, Option<KillHookOutcomeReport>), WardenError> {
+        Err(WardenError::NotImplemented {
+            component: "apply_warden_order_with_authority",
+        })
     }
 
-    /// Consulta pré-tool via `warden_v42`, exigindo kill-switch global aberto e worker conhecido.
-    pub fn check_address_for_worker(
+    /// Registra explicitamente um outcome canônico [`KillHookOutcome`] em W4,
+    /// impondo exclusividade de [`KillHookOutcome::Unknown`] para [`OutcomeOrigin::Warden`] (`R-I38`, `R-I39`).
+    pub fn record_warden_outcome(
         &self,
-        worker_id: &str,
-        address: &str,
-        grant_id: &str,
-        operation_id: &str,
-        now_secs: u64,
-    ) -> Result<CallToken, WardenV42Error> {
-        if let Err(reason) = self.check() {
-            return Err(WardenV42Error::WardenV40(WardenError::AddressLatched {
-                address: WARDEN_GLOBAL_ADDRESS.to_string(),
-                reason,
-            }));
-        }
-        let adapter = self.warden_v42.as_ref().ok_or_else(|| {
-            WardenV42Error::WardenV40(WardenError::MissingCheckAddress {
-                address: address.to_string(),
-            })
-        })?;
-        adapter.check_address_for_worker(worker_id, address, grant_id, operation_id, now_secs)
-    }
-
-    /// Processa uma ordem Warden via adaptador `warden_v42`, aplicando `NonOperatorResetGuard`,
-    /// `ZombieBoundMonitor` e tradução determinística v4.2 -> v4.0 para métricas legadas.
-    pub fn apply_warden_order_v42(
-        &self,
-        order: &SignedWardenOrder,
-        caller_role: ResetCallerRole,
-        worker_id: &str,
-        now_secs: u64,
-        driver: &dyn PreemptionDriver,
-    ) -> Result<(WardenStateSnapshot, Option<KillHookOutcomeReportV42>), WardenV42Error> {
-        let adapter = self.warden_v42.as_ref().ok_or_else(|| {
-            WardenV42Error::WardenV40(WardenError::MissingCheckAddress {
-                address: order.payload.target_address.clone(),
-            })
-        })?;
-        let started = Instant::now();
-        let (validated, snapshot) =
-            adapter.process_order_with_role(order, caller_role, now_secs)?;
-        let payload = validated.payload();
-
-        if payload.kind != WardenOrderKind::LatchAndRevoke {
-            return Ok((snapshot, None));
-        }
-
-        let target_address = &payload.target_address;
-        if !adapter.is_worker_known(worker_id)? {
-            let report = adapter.record_outcome_v42(
-                &payload.order_id,
-                target_address,
-                worker_id,
-                AdapterKillHookOutcomeV42::WorkerUnknown,
-                now_secs,
-                "worker alvo desconhecido no arkhe-broker-daemon",
-            )?;
-            if let Ok(legacy_label) = report.current_state.legacy_metric_label() {
-                arkhe_telemetry::record_rpc_duration(
-                    "warden_v42_outcome",
-                    legacy_label,
-                    started.elapsed(),
-                );
-            }
-            return Ok((snapshot, Some(report)));
-        }
-
-        adapter.record_outcome_v42(
-            &payload.order_id,
-            target_address,
-            worker_id,
-            AdapterKillHookOutcomeV42::Acknowledged,
-            now_secs,
-            "ordem Warden v4.2 validada em W1 e latch aplicado em W2",
-        )?;
-        adapter.record_outcome_v42(
-            &payload.order_id,
-            target_address,
-            worker_id,
-            AdapterKillHookOutcomeV42::Stopping,
-            now_secs,
-            "iniciando preempção de alvos em voo sob ZombieBoundMonitor",
-        )?;
-
-        let targets: Vec<(Digest32, PreemptionTarget, PreemptionPhase)> = self
-            .lock_in_flight()
-            .map_err(|_| WardenV42Error::LockPoisoned)?
-            .iter()
-            .map(|(op, (t, p))| (*op, t.clone(), *p))
-            .collect();
-
-        let mut any_unconfirmed = false;
-        for (_op, target, phase) in targets {
-            let outcome = preempt_target(&target, phase, driver);
-            if matches!(
-                outcome,
-                Preemption::PreemptedUncertain { .. } | Preemption::Failed { .. }
-            ) {
-                any_unconfirmed = true;
-            }
-        }
-
-        let zombie_status = adapter
-            .zombie_monitor()
-            .evaluate(&payload.order_id, now_secs)?;
-        let (final_state, detail) = match zombie_status {
-            ZombieBoundStatus::Exceeded(breach) => (
-                AdapterKillHookOutcomeV42::ZombieBoundExceeded,
-                format!(
-                    "limite zumbi excedido durante preempção ({}s > {}s)",
-                    breach.elapsed_secs, breach.bound_secs
-                ),
-            ),
-            ZombieBoundStatus::NotTracked | ZombieBoundStatus::WithinBound { .. } => {
-                if any_unconfirmed {
-                    (
-                        AdapterKillHookOutcomeV42::Unconfirmed,
-                        "preempção pós-dispatch ou falha de driver; parada não confirmada"
-                            .to_string(),
-                    )
-                } else {
-                    (
-                        AdapterKillHookOutcomeV42::Stopped,
-                        "todos os alvos em voo encerrados com confirmação".to_string(),
-                    )
-                }
-            }
-        };
-
-        let report = adapter.record_outcome_v42(
-            &payload.order_id,
-            target_address,
-            worker_id,
-            final_state,
-            now_secs,
-            &detail,
-        )?;
-        if let Ok(legacy_label) = report.current_state.legacy_metric_label() {
-            arkhe_telemetry::record_rpc_duration(
-                "warden_v42_outcome",
-                legacy_label,
-                started.elapsed(),
-            );
-        }
-        Ok((snapshot, Some(report)))
+        _order_id: &str,
+        _target_address: &str,
+        _outcome: KillHookOutcome,
+        _origin: OutcomeOrigin,
+        _recorded_at: u64,
+        _detail: &str,
+    ) -> Result<KillHookOutcomeReport, WardenError> {
+        Err(WardenError::NotImplemented {
+            component: "record_warden_outcome",
+        })
     }
 
     /// Consulta pré-tool obrigatória (`R-I26`): exige kill-switch global aberto e consulta
@@ -414,12 +286,12 @@ impl KillSwitchController {
 
         let (final_state, detail) = if any_unconfirmed {
             (
-                KillHookOutcomeV42::Indeterminate,
+                KillHookOutcome::Indeterminate,
                 "preempção pós-dispatch ou falha de driver; efeito indeterminado",
             )
         } else {
             (
-                KillHookOutcomeV42::Aborted,
+                KillHookOutcome::Aborted,
                 "todos os alvos em voo abortados com confirmação",
             )
         };
@@ -578,14 +450,14 @@ impl KillSwitchController {
             let now_secs = u64::try_from(now_ns / 1_000_000_000).unwrap_or(0);
             let (final_state, detail) = if any_unconfirmed {
                 (
-                    KillHookOutcomeV42::Indeterminate,
+                    KillHookOutcome::Indeterminate,
                     format!(
                         "{reason}: ao menos um alvo pós-dispatch/falho permanece indeterminado"
                     ),
                 )
             } else {
                 (
-                    KillHookOutcomeV42::Aborted,
+                    KillHookOutcome::Aborted,
                     format!("{reason}: preempção global abortada com confirmação"),
                 )
             };
