@@ -81,13 +81,26 @@ def _reject_non_finite_json_constant(token: str) -> Any:
     raise ValueError(f"constante JSON não-finita proibida (F0.1): {token!r}")
 
 
+def _parse_strict_finite_float(token: str) -> float:
+    """Interface F0.1 para parsing estrito de floats finitos (endurecimento pendente no Commit 2)."""
+    return float(token)
+
+
+def _validate_decoded_json_utf8_iterative(root: Any) -> None:
+    """Interface F0.1 para validação iterativa de UTF-8/surrogates (endurecimento pendente no Commit 2)."""
+    _ = root
+
+
 def _strict_json_loads(raw: str) -> Any:
     """Parser JSON estrito 100% stdlib (F0.1): rejeita chaves duplicadas e NaN/Infinity."""
-    return json.loads(
+    parsed = json.loads(
         raw,
         object_pairs_hook=_reject_duplicate_json_keys,
         parse_constant=_reject_non_finite_json_constant,
+        parse_float=_parse_strict_finite_float,
     )
+    _validate_decoded_json_utf8_iterative(parsed)
+    return parsed
 
 
 def sha256_file(path: Path) -> str:
