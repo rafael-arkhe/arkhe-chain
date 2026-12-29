@@ -2,6 +2,21 @@ use crate::error::ArkheSqlError;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+const CLAIM_INSERT_SQL: &str = r#"
+        INSERT INTO idempotency_keys
+            (tenant_id, operation_type, idempotency_key, request_digest)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT (tenant_id, operation_type, idempotency_key) DO NOTHING
+        RETURNING operation_id
+        "#;
+
+/// Gera um novo `operation_id` ordenável por timestamp (UUIDv7, RFC 9562)
+/// para evitar fragmentação de índices B-Tree em `idempotency_keys`.
+pub fn new_operation_id() -> Uuid {
+    // Implementação provisória fail-first (substituída por Uuid::now_v7() no commit seguinte).
+    Uuid::new_v4()
+}
+
 /// Claims an operation-scoped idempotency key.
 ///
 /// Same key + same request_digest => replay, returns existing operation_id.
@@ -13,21 +28,13 @@ pub async fn claim(
     idempotency_key: &str,
     request_digest: &[u8],
 ) -> Result<Uuid, ArkheSqlError> {
-    let inserted: Option<Uuid> = sqlx::query_scalar(
-        r#"
-        INSERT INTO idempotency_keys
-            (tenant_id, operation_type, idempotency_key, request_digest)
-        VALUES ($1, $2, $3, $4)
-        ON CONFLICT (tenant_id, operation_type, idempotency_key) DO NOTHING
-        RETURNING operation_id
-        "#,
-    )
-    .bind(tenant_id)
-    .bind(operation_type)
-    .bind(idempotency_key)
-    .bind(request_digest)
-    .fetch_optional(&mut **tx)
-    .await?;
+    let inserted: Option<Uuid> = sqlx::query_scalar(CLAIM_INSERT_SQL)
+        .bind(tenant_id)
+        .bind(operation_type)
+        .bind(idempotency_key)
+        .bind(request_digest)
+        .fetch_optional(&mut **tx)
+        .await?;
 
     if let Some(id) = inserted {
         return Ok(id);
@@ -53,4 +60,58 @@ pub async fn claim(
     }
 
     Ok(operation_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{new_operation_id, CLAIM_INSERT_SQL};
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn new_operation_id_is_uuid_v7() {
+        let id = new_operation_id();
+        assert_eq!(id.get_version(), Some(uuid::Version::SortRand));
+        assert_eq!(id.get_variant(), uuid::Variant::RFC4122);
+    }
+
+    #[test]
+    fn new_operation_id_is_monotonic_across_timestamps() {
+        let mut previous = new_operation_id();
+        for _ in 0..4 {
+            thread::sleep(Duration::from_millis(2));
+            let current = new_operation_id();
+            assert!(
+                previous < current,
+                "esperava ordenação monotônica entre timestamps distintos: {previous} < {current}"
+            );
+            assert!(
+                previous.as_bytes() < current.as_bytes(),
+                "esperava ordenação lexicográfica dos bytes UUIDv7: {previous} < {current}"
+            );
+            previous = current;
+        }
+    }
+
+    #[test]
+    fn claim_insert_sql_passes_explicit_operation_id() {
+        let normalized: String = CLAIM_INSERT_SQL
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            normalized.contains(
+                "INSERT INTO idempotency_keys (tenant_id, operation_type, idempotency_key, request_digest, operation_id)"
+            ),
+            "query INSERT deve informar operation_id explicitamente: {normalized}"
+        );
+        assert!(
+            normalized.contains("VALUES ($1, $2, $3, $4, $5)"),
+            "query INSERT deve fazer bind de 5 parâmetros incluindo operation_id: {normalized}"
+        );
+        assert!(
+            normalized.contains("RETURNING operation_id"),
+            "query INSERT deve retornar operation_id: {normalized}"
+        );
+    }
 }
