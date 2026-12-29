@@ -261,7 +261,7 @@ repos:
         pass_filenames: false
       - id: lint-enterprise
         name: ESLint (apps/arkhe-enterprise)
-        entry: pnpm --filter @arkhe/enterprise run lint
+        entry: pnpm --filter @arkhe/enterprise lint
         language: system
         files: '^apps/arkhe-enterprise/'
         pass_filenames: false
@@ -273,7 +273,7 @@ repos:
         pass_filenames: false
       - id: lint-govtech
         name: ESLint (apps/arkhe-govtech)
-        entry: pnpm --filter @arkhe/govtech run lint
+        entry: pnpm --filter @arkhe/govtech lint
         language: system
         files: '^apps/arkhe-govtech/'
         pass_filenames: false
@@ -285,7 +285,7 @@ repos:
         pass_filenames: false
       - id: lint-intra
         name: ESLint (apps/arkhe-intra)
-        entry: pnpm --filter @arkhe/intra run lint
+        entry: pnpm --filter @arkhe/intra lint
         language: system
         files: '^apps/arkhe-intra/'
         pass_filenames: false
