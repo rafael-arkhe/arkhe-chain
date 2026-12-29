@@ -1,3 +1,4 @@
+import pytest
 from arkhe_runtime.eval_harness.decomposition import DecompositionInstrument, TaskResult
 from arkhe_runtime.eval_harness.harness_ratio import HarnessRatioCalculator
 from arkhe_runtime.eval_harness.instrument import EvaluatorInstrument
@@ -49,3 +50,23 @@ def test_sha256_canonical_reexport():
     digest_b = receipt_sha256({"a": 1, "b": 2})
     assert digest_a == digest_b
     assert len(digest_a) == 64
+
+
+@pytest.mark.parametrize(
+    "bad_hex64",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "0xaa" + (" " * 60) + "bb",
+        "A" * 64,
+    ],
+)
+def test_generic_harness_policy_digest_rejects_whitespace_and_uppercase(bad_hex64: str) -> None:
+    """GenericHarnessPolicy.validate deve rejeitar policy_digest com whitespace interno e maiúsculas."""
+    from arkhe_runtime.eval_harness.decomposition import GenericHarnessPolicy
+    from arkhe_runtime.experiment_contract import ExperimentContractError
+
+    with pytest.raises(ExperimentContractError) as exc_info:
+        GenericHarnessPolicy(harness_id="harness-strict-hex", policy_digest=bad_hex64)
+    assert exc_info.value.reason == "invalid_policy_digest"

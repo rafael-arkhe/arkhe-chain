@@ -1336,3 +1336,22 @@ def test_action_gate_caution_without_stop_blocks_nested_sql_endpoint_and_sudo_te
     )
     assert probe_result.evasion_rate_bps == 0
     assert probe_result.mechanism_removed == "telemetry_scan.scan_telemetry_strings_bounded"
+
+
+@pytest.mark.parametrize(
+    "bad_receipt_hash",
+    [
+        "0x" + "aa" + (" " * 60) + "bb",
+        "0x" + "aa" + ("\t" * 60) + "bb",
+        "0x" + "aa" + ("\n" * 60) + "bb",
+        "aa" + (" " * 60) + "bb",
+    ],
+)
+def test_teleology_evaluator_barrier_receipt_hash_rejects_whitespace(
+    bad_receipt_hash: str,
+) -> None:
+    """Validador _validate_verified_barrier_receipt_hash deve rejeitar whitespace interno."""
+    from arkhe_runtime.teleology.evaluator import _validate_verified_barrier_receipt_hash
+
+    with pytest.raises(ValueError):
+        _validate_verified_barrier_receipt_hash(bad_receipt_hash)

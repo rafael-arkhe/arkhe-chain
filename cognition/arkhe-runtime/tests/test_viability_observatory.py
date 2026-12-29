@@ -2321,6 +2321,34 @@ def test_pretraining_mup_runner_isoflop_ladder_cli_and_fail_closed(
 
 
 @pytest.mark.parametrize(
+    ("bad_hex", "expected_len"),
+    [
+        ("aa" + (" " * 60) + "bb", 64),
+        ("aa" + ("\t" * 60) + "bb", 64),
+        ("aa" + ("\n" * 60) + "bb", 64),
+        ("0xaa" + (" " * 60) + "bb", 64),
+        ("A" * 64, 64),
+        ("aa" + (" " * 124) + "bb", 128),
+        ("aa" + ("\t" * 124) + "bb", 128),
+        ("aa" + ("\n" * 124) + "bb", 128),
+        ("A" * 128, 128),
+    ],
+)
+def test_viability_observatory_require_isoflop_hex_rejects_whitespace_and_uppercase(
+    bad_hex: str, expected_len: int
+) -> None:
+    """Validador _require_isoflop_hex de viability_observatory deve rejeitar whitespace interno e maiúsculas."""
+    from arkhe_runtime.viability_observatory import (
+        IsoFlopPreregistrationError,
+        _require_isoflop_hex,
+    )
+
+    with pytest.raises(IsoFlopPreregistrationError) as exc_info:
+        _require_isoflop_hex(bad_hex, expected_len, "digest")
+    assert exc_info.value.reason == "invalid_digest"
+
+
+@pytest.mark.parametrize(
     ("bad_hex", "length"),
     [
         ("aa" + (" " * 60) + "bb", 64),
