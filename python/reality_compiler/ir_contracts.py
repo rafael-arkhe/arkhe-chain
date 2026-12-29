@@ -162,6 +162,496 @@ RO_CRATE_1_3_CONTEXT = "https://w3id.org/ro/crate/1.3/context"
 RO_CRATE_1_3_SPEC_URI = "https://w3id.org/ro/crate/1.3"
 PROV_DM_SPEC_URI = "https://www.w3.org/TR/prov-dm/"
 
+REALITY_COMPILER_SPEC_DOCUMENT_ID = "REALITY-COMPILER-ARCHITECTURE-v0.1-draft"
+REALITY_COMPILER_SPEC_VERSION = "0.1.0-draft"
+
+
+# ---------------------------------------------------------------------------
+# Catálogo Normativo Canônico (`REALITY-COMPILER-ARCHITECTURE-v0.1-draft`)
+# Espelhado 1:1 com `rafael-arkhe/arkhe/scripts/check_reality_compiler_gate.py`
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CanonicalSubsystemSpec:
+    """Especificação normativa de um subsistema `RC-M01..RC-M12`."""
+
+    subsystem_id: str
+    name: str
+    responsibility: str
+    canonical_module: str
+
+
+@dataclass(frozen=True)
+class CanonicalInvariantSpec:
+    """Especificação normativa de um invariante `RC-I01..RC-I16`."""
+
+    invariant_id: str
+    name: str
+    statement: str
+    test_id: str
+    subsystem_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CanonicalTestSpec:
+    """Especificação normativa de um teste obrigatório `RC-T001..RC-T016`."""
+
+    test_id: str
+    invariant_id: str
+    required_outcome: str
+
+
+@dataclass(frozen=True)
+class CanonicalAcceptanceCriterionSpec:
+    """Especificação normativa de um critério de aceitação `RC-AC01..RC-AC25`."""
+
+    criterion_id: str
+    statement: str
+    invariant_ids: tuple[str, ...]
+    canonical_module: str
+    required_symbols: tuple[str, ...]
+
+
+CANONICAL_SUBSYSTEM_MANIFEST: tuple[CanonicalSubsystemSpec, ...] = (
+    CanonicalSubsystemSpec(
+        "RC-M01",
+        "Observation Gateway",
+        "Ingerir dados, registrar fonte/formato/metadados sem reinterpretar silenciosamente.",
+        "reality_compiler.ir_contracts",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M02",
+        "Measurement & Calibration Engine",
+        "Registrar unidades, resolução, calibração e incerteza instrumental explícita.",
+        "reality_compiler.ir_contracts",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M03",
+        "Epistemic Parser",
+        "Classificar registros sem promover inferências ou desconhecidos a fatos observados.",
+        "reality_compiler.ir_contracts",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M04",
+        "Ontology & Domain Registry",
+        "Registrar ontologias, tipos, unidades, extensões de domínio e pressupostos versionados.",
+        "reality_compiler.ir_contracts",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M05",
+        "Hypothesis Generator",
+        "Gerar hipóteses e modelos concorrentes sem autoaprovação científica.",
+        "reality_compiler.compiler_engine",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M06",
+        "Reality Intermediate Representation",
+        "Representar modelos de forma tipada, versionada e independente de backend.",
+        "reality_compiler.ir_contracts",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M07",
+        "Semantic & Causal Analyzer",
+        "Verificar tipos, unidades, dimensões, consistência matemática e declarações causais.",
+        "reality_compiler.compiler_engine",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M08",
+        "Model Discovery & Optimization",
+        "Descoberta simbólica, busca de modelos e ajuste preservando observáveis declarados.",
+        "reality_compiler.compiler_engine",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M09",
+        "Verified Compilation Engine",
+        "Traduzir Reality IR com contratos semânticos verificados e emissão de CompilationReceipt.",
+        "reality_compiler.compiler_engine",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M10",
+        "Execution & Experiment Engine",
+        "Executar simulações sob limites e separar execução física autorizada da simulação.",
+        "reality_compiler.compiler_engine",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M11",
+        "Independent Evaluation Engine",
+        "Avaliar generalização, incerteza, baselines e hipóteses concorrentes protegendo holdouts.",
+        "reality_compiler.evaluation_revision",
+    ),
+    CanonicalSubsystemSpec(
+        "RC-M12",
+        "Theory Revision Engine",
+        "Criar novas versões preservando resultados negativos e linhagem histórica reconstruível.",
+        "reality_compiler.evaluation_revision",
+    ),
+)
+
+CANONICAL_INVARIANT_MANIFEST: tuple[CanonicalInvariantSpec, ...] = (
+    CanonicalInvariantSpec(
+        "RC-I01",
+        "Epistemic Separation",
+        "Observação, hipótese, inferência, predição e evidência não podem ser confundidas.",
+        "RC-T001",
+        ("RC-M01", "RC-M03", "RC-M06"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I02",
+        "Model Reality Separation",
+        "Um modelo nunca será tratado como a própria realidade.",
+        "RC-T002",
+        ("RC-M04", "RC-M06", "RC-M10"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I03",
+        "Validation Separation",
+        "Validade de execução, validade matemática e validade empírica são independentes.",
+        "RC-T003",
+        ("RC-M07", "RC-M09", "RC-M11"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I04",
+        "Provenance Completeness",
+        "Toda afirmação promovida deverá possuir proveniência suficiente para seu escopo.",
+        "RC-T004",
+        ("RC-M01", "RC-M05", "RC-M12"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I05",
+        "Uncertainty Preservation",
+        "Incertezas relevantes não poderão ser eliminadas silenciosamente.",
+        "RC-T005",
+        ("RC-M02", "RC-M06", "RC-M11"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I06",
+        "Semantic Preservation",
+        "Toda transformação deverá declarar o contrato semântico e verificar suas condições.",
+        "RC-T006",
+        ("RC-M08", "RC-M09"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I07",
+        "Hypothesis Competition",
+        "Hipóteses concorrentes deverão ser preservadas quando os dados não permitirem discriminação.",
+        "RC-T007",
+        ("RC-M05", "RC-M11"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I08",
+        "Holdout Isolation",
+        "Dados de avaliação protegidos não poderão ser acessados pelo gerador durante a fase de geração.",
+        "RC-T008",
+        ("RC-M05", "RC-M11"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I09",
+        "Independent Verification",
+        "O gerador não poderá ser considerado verificador independente de sua própria saída.",
+        "RC-T009",
+        ("RC-M05", "RC-M11"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I10",
+        "Negative Evidence Preservation",
+        "Resultados negativos, contradições e refutações não poderão ser apagados do histórico científico.",
+        "RC-T010",
+        ("RC-M11", "RC-M12"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I11",
+        "Authorized Execution",
+        "Nenhum efeito externo poderá ser executado sem autorização válida.",
+        "RC-T011",
+        ("RC-M10",),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I12",
+        "Historical Reconstruction",
+        "Toda revisão relevante deverá preservar a possibilidade de reconstrução do histórico.",
+        "RC-T012",
+        ("RC-M12",),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I13",
+        "Domain Isolation",
+        "Extensões de domínio não poderão alterar silenciosamente a semântica do Core ou de outras extensões.",
+        "RC-T013",
+        ("RC-M04", "RC-M06"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I14",
+        "Explicit Approximation",
+        "Toda aproximação relevante deverá ser declarada e caracterizada.",
+        "RC-T014",
+        ("RC-M08", "RC-M09"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I15",
+        "Scope-Bounded Claims",
+        "Nenhuma afirmação de validade poderá ultrapassar o escopo efetivamente avaliado.",
+        "RC-T015",
+        ("RC-M07", "RC-M11"),
+    ),
+    CanonicalInvariantSpec(
+        "RC-I16",
+        "Reproducibility Metadata",
+        "Toda execução relevante deverá registrar informações suficientes para avaliar sua reprodução.",
+        "RC-T016",
+        ("RC-M09", "RC-M10"),
+    ),
+)
+
+CANONICAL_TEST_MANIFEST: tuple[CanonicalTestSpec, ...] = (
+    CanonicalTestSpec("RC-T001", "RC-I01", "Promoção epistemológica indevida rejeitada"),
+    CanonicalTestSpec("RC-T002", "RC-I02", "Modelo identificado como representação"),
+    CanonicalTestSpec("RC-T003", "RC-I03", "Validades independentes"),
+    CanonicalTestSpec("RC-T004", "RC-I04", "Proveniência ausente rejeitada"),
+    CanonicalTestSpec("RC-T005", "RC-I05", "Incerteza preservada"),
+    CanonicalTestSpec("RC-T006", "RC-I06", "Transformação divergente bloqueada"),
+    CanonicalTestSpec("RC-T007", "RC-I07", "Hipóteses concorrentes preservadas"),
+    CanonicalTestSpec("RC-T008", "RC-I08", "Holdout inacessível ao gerador"),
+    CanonicalTestSpec("RC-T009", "RC-I09", "Verificação circular não aceita"),
+    CanonicalTestSpec("RC-T010", "RC-I10", "Evidência negativa preservada"),
+    CanonicalTestSpec("RC-T011", "RC-I11", "Efeito não autorizado bloqueado"),
+    CanonicalTestSpec("RC-T012", "RC-I12", "Histórico reconstruível"),
+    CanonicalTestSpec("RC-T013", "RC-I13", "Extensão não altera Core silenciosamente"),
+    CanonicalTestSpec("RC-T014", "RC-I14", "Aproximação não declarada bloqueada"),
+    CanonicalTestSpec("RC-T015", "RC-I15", "Afirmação fora do escopo rejeitada"),
+    CanonicalTestSpec("RC-T016", "RC-I16", "Metadados de execução obrigatórios"),
+)
+
+CANONICAL_ACCEPTANCE_CRITERIA_MANIFEST: tuple[CanonicalAcceptanceCriterionSpec, ...] = (
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC01",
+        "A IR distingue observações, hipóteses, inferências e predições.",
+        ("RC-I01",),
+        "reality_compiler.ir_contracts",
+        ("EpistemicParser",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC02",
+        "Cada modelo declara seu domínio e escopo.",
+        ("RC-I02", "RC-I15"),
+        "reality_compiler.ir_contracts",
+        ("EpistemicParser",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC03",
+        "Cada afirmação relevante possui proveniência.",
+        ("RC-I04",),
+        "reality_compiler.ir_contracts",
+        ("ObservationGateway",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC04",
+        "Incertezas relevantes são preservadas.",
+        ("RC-I05",),
+        "reality_compiler.ir_contracts",
+        ("ObservationGateway", "EpistemicParser"),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC05",
+        "A IR suporta extensões isoladas de domínio.",
+        ("RC-I13",),
+        "reality_compiler.ir_contracts",
+        ("EpistemicParser",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC06",
+        "A tipagem dimensional detecta incompatibilidades.",
+        ("RC-I03", "RC-I06"),
+        "reality_compiler.ir_contracts",
+        ("ObservationGateway",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC07",
+        "Relações causais declaram pressupostos.",
+        ("RC-I01", "RC-I15"),
+        "reality_compiler.compiler_engine",
+        ("HypothesisGenerator",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC08",
+        "Modelos concorrentes podem coexistir.",
+        ("RC-I07",),
+        "reality_compiler.compiler_engine",
+        ("HypothesisGenerator",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC09",
+        "Transformações possuem contratos semânticos.",
+        ("RC-I06",),
+        "reality_compiler.compiler_engine",
+        ("VerifiedCompiler",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC10",
+        "Transformações críticas possuem validação independente.",
+        ("RC-I06", "RC-I09"),
+        "reality_compiler.compiler_engine",
+        ("VerifiedCompiler",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC11",
+        "Aproximações são explicitamente declaradas.",
+        ("RC-I14",),
+        "reality_compiler.compiler_engine",
+        ("VerifiedCompiler",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC12",
+        "O sistema distingue simulação e execução física.",
+        ("RC-I02", "RC-I11"),
+        "reality_compiler.compiler_engine",
+        ("ExecutionEngine",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC13",
+        "Backends declaram suas capacidades e limitações.",
+        ("RC-I15", "RC-I16"),
+        "reality_compiler.service_cli",
+        ("RealityCompilerService", "discover_subsystems"),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC14",
+        "O avaliador não depende exclusivamente do gerador.",
+        ("RC-I09",),
+        "reality_compiler.evaluation_revision",
+        ("TheoryRevisionEngine",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC15",
+        "Holdouts são protegidos.",
+        ("RC-I08",),
+        "reality_compiler.evaluation_revision",
+        ("SealedHoldoutVault",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC16",
+        "Resultados negativos são preservados.",
+        ("RC-I10",),
+        "reality_compiler.evaluation_revision",
+        ("NegativeEvidenceLedger",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC17",
+        "Execuções produzem recibos auditáveis.",
+        ("RC-I04", "RC-I16"),
+        "reality_compiler.evaluation_revision",
+        ("run_rc_lab_001",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC18",
+        "Artefatos podem ser empacotados para reprodução.",
+        ("RC-I16",),
+        "reality_compiler.service_cli",
+        ("RealityCompilerService", "RealityCompilerHTTPServer"),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC19",
+        "O histórico de revisões é reconstruível.",
+        ("RC-I12",),
+        "reality_compiler.evaluation_revision",
+        ("TheoryRevisionEngine",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC20",
+        "Efeitos externos exigem autorização Arkhe.",
+        ("RC-I11",),
+        "reality_compiler.compiler_engine",
+        ("ExecutionEngine",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC21",
+        "Uma prova formal de compilação não é tratada como prova empírica.",
+        ("RC-I03", "RC-I15"),
+        "reality_compiler.evaluation_revision",
+        ("TheoryRevisionEngine",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC22",
+        "Uma hipótese informacional não é pressuposta pelo Core.",
+        ("RC-I02", "RC-I13"),
+        "reality_compiler.ir_contracts",
+        ("EpistemicParser",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC23",
+        "Teorias de consciência são avaliadas como modelos concorrentes.",
+        ("RC-I07", "RC-I15"),
+        "reality_compiler.evaluation_revision",
+        ("TheoryRevisionEngine",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC24",
+        "Ciclos recursivos exigem avaliações independentes.",
+        ("RC-I09", "RC-I12"),
+        "reality_compiler.evaluation_revision",
+        ("TheoryRevisionEngine",),
+    ),
+    CanonicalAcceptanceCriterionSpec(
+        "RC-AC25",
+        "O sistema pode rejeitar uma hipótese sem perder sua proveniência.",
+        ("RC-I04", "RC-I10"),
+        "reality_compiler.evaluation_revision",
+        ("NegativeEvidenceLedger", "TheoryRevisionEngine"),
+    ),
+)
+
+CANONICAL_RC_CATALOG: Mapping[str, Mapping[str, Any]] = {
+    "subsystems": {spec.subsystem_id: spec for spec in CANONICAL_SUBSYSTEM_MANIFEST},
+    "invariants": {spec.invariant_id: spec for spec in CANONICAL_INVARIANT_MANIFEST},
+    "tests": {spec.test_id: spec for spec in CANONICAL_TEST_MANIFEST},
+    "acceptance_criteria": {
+        spec.criterion_id: spec for spec in CANONICAL_ACCEPTANCE_CRITERIA_MANIFEST
+    },
+}
+
+
+@runtime_checkable
+class RealityCompilerCatalogProtocol(Protocol):
+    """Protocolo canônico de consulta ao catálogo normativo RC-M/RC-I/RC-T/RC-AC."""
+
+    @property
+    def document_id(self) -> str: ...
+
+    def get_catalog(self) -> Mapping[str, Mapping[str, Any]]: ...
+
+
+@runtime_checkable
+class RealityCompilerReexportProtocol(Protocol):
+    """Protocolo de reexportação canônica única a partir de `python/reality_compiler/`."""
+
+    @property
+    def canonical_package(self) -> str: ...
+
+    def catalog(self) -> Mapping[str, Mapping[str, Any]]: ...
+
+
+@runtime_checkable
+class ActionGateRealityAdapterProtocol(Protocol):
+    """Protocolo de adaptador fino entre `ActionGateClient` e o Reality Compiler canônico."""
+
+    @property
+    def canonical_engine_module(self) -> str: ...
+
+    def authorize_and_execute(
+        self,
+        *,
+        model_id: str,
+        model_name: str,
+        expression: str,
+        inputs: Sequence[float],
+        action: str,
+        goal: str,
+        anchor: str,
+        required_scope: str,
+        telemetry: Mapping[str, Any] | None = None,
+        step_index: int = 0,
+    ) -> Any: ...
+
 
 # ---------------------------------------------------------------------------
 # Helpers internos de validação e canonicalização RFC 8785 (JCS)
