@@ -1,0 +1,26 @@
+[package]
+name = "arkhe-warden"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Daemon Warden isolado sob UID próprio servindo W1–W4 via Unix domain socket 0o600 autenticado por SO_PEERCRED e store SQLite WAL append-only preservando revoked_grants."
+
+[[bin]]
+name = "arkhe-warden"
+path = "src/main.rs"
+
+[dependencies]
+arkhe-safety-protocol.workspace = true
+arkhe-safety-transport.workspace = true
+arkhe-telemetry.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
