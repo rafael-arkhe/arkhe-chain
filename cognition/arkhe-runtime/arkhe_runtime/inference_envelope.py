@@ -81,10 +81,17 @@ def _abi_bytes32(hex_value: str) -> bytes:
     return bytes.fromhex(cleaned)
 
 
+def _require_uint256(value: int, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value >= (1 << 256):
+        raise ValueError(
+            f"{field_name} deve ser inteiro uint256 estrito (0 <= v < 2**256), obtido {value!r}"
+        )
+    return value
+
+
 def _abi_uint256(value: int) -> bytes:
-    if value < 0:
-        raise ValueError(f"inteiro sem sinal negativo não permitido: {value}")
-    return int(value).to_bytes(32, "big")
+    validated = _require_uint256(value, "uint256")
+    return validated.to_bytes(32, "big")
 
 
 def _abi_address(address_hex: str) -> bytes:
@@ -128,9 +135,9 @@ def compute_sha256_hex(data: bytes) -> str:
 
 def compute_accounted_tokens(prompt_tokens: int, completion_tokens: int) -> int:
     """Calcula a fórmula canônica BitLLM: `prompt_tokens // 4 + completion_tokens`."""
-    if prompt_tokens < 0 or completion_tokens < 0:
-        raise ValueError("Contagem de tokens não pode ser negativa")
-    return (int(prompt_tokens) // 4) + int(completion_tokens)
+    prompt = _require_uint256(prompt_tokens, "prompt_tokens")
+    completion = _require_uint256(completion_tokens, "completion_tokens")
+    return _require_uint256((prompt // 4) + completion, "accounted_tokens")
 
 
 def compute_bitllm_receipt_digest(
@@ -201,24 +208,29 @@ def is_valid_hardware_quote(
       `require_tee=True`, rejeita `UNATTESTED_LOCAL` e exige cotação TEE estruturada
       (`SGX:`, `TDX:`, `WAVS:` ou hex `0x` >= 32 bytes).
     """
-    if not isinstance(hardware_quote, str):
+    if not isinstance(hardware_quote, str) or not hardware_quote:
         return False
-    quote = hardware_quote.strip()
-    if not quote:
+    if hardware_quote != hardware_quote.strip():
+        return False
+    if any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or not ch.isprintable()
+        for ch in hardware_quote
+    ):
         return False
     resolved_tier = classify_agency_tier(agency_tier)
-    if quote == UNATTESTED_LOCAL_HARDWARE_QUOTE:
+    if hardware_quote == UNATTESTED_LOCAL_HARDWARE_QUOTE:
         return (not require_tee) and (resolved_tier == AgencyTier.EPISTEMIC_ADVISORY)
     for prefix in TEE_HARDWARE_QUOTE_PREFIXES:
-        if quote.startswith(prefix) and len(quote[len(prefix) :].strip()) >= 8:
-            return True
-    if quote.startswith(("0x", "0X")) and len(quote) >= 66 and len(quote) % 2 == 0:
-        hex_body = quote[2:]
-        try:
-            raw = bytes.fromhex(hex_body)
-        except ValueError:
-            return False
-        return len(raw) * 2 == len(hex_body) and len(raw) >= 32
+        if hardware_quote.startswith(prefix):
+            payload = hardware_quote[len(prefix) :]
+            return len(payload) >= 8
+    if hardware_quote.startswith(("0x", "0X")):
+        hex_body = hardware_quote[2:]
+        return len(hex_body) >= 64 and is_strict_hex(
+            hex_body,
+            lowercase_only=False,
+            even_length=True,
+        )
     return False
 
 

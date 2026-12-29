@@ -1071,19 +1071,30 @@ def validate_inference_envelope(
             detail="SHA-256(response_bytes) diverge de response_sha256",
         )
 
-    if (
-        receipt.prompt_tokens < 0
-        or receipt.completion_tokens < 0
-        or (receipt.prompt_tokens == 0 and receipt.completion_tokens == 0)
-    ):
+    token_fields = (
+        receipt.prompt_tokens,
+        receipt.completion_tokens,
+        receipt.accounted_tokens,
+    )
+    if any(
+        isinstance(v, bool) or not isinstance(v, int) or v < 0 or v >= (1 << 256)
+        for v in token_fields
+    ) or (receipt.prompt_tokens == 0 and receipt.completion_tokens == 0):
         return EnvelopeValidationResult(
             valid=False,
             reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
             detail="contagem de tokens inválida no recibo BitLLM",
         )
 
-    expected_tokens = compute_accounted_tokens(receipt.prompt_tokens, receipt.completion_tokens)
-    if int(receipt.accounted_tokens) != expected_tokens:
+    try:
+        expected_tokens = compute_accounted_tokens(receipt.prompt_tokens, receipt.completion_tokens)
+    except ValueError:
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+            detail="contagem de tokens inválida no recibo BitLLM",
+        )
+    if receipt.accounted_tokens != expected_tokens:
         return EnvelopeValidationResult(
             valid=False,
             reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,

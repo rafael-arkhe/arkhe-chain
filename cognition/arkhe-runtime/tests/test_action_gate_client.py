@@ -4076,4 +4076,3 @@ def test_f01_hardware_quote_and_tee_anchoring_reject_control_and_whitespace(
     with pytest.raises(ModelArtifactManifestError) as exc_info:
         anchoring.validate_for_bundle(bundle)
     assert exc_info.value.reason == REASON_OPEN_WEIGHT_TEE_ANCHORING_REQUIRED
-
