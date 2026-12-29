@@ -23,6 +23,14 @@ export const COMPATIBILITY_STATUS = Object.freeze({
 });
 
 export const CONTROL_STATE = Object.freeze({
+  PLANNED: "PLANNED",
+  SPECIFIED: "SPECIFIED",
+  IMPLEMENTED_UNVERIFIED: "IMPLEMENTED_UNVERIFIED",
+  ENFORCED_VERIFIED: "ENFORCED_VERIFIED",
+  NOT_ENFORCEABLE_IN_SCOPE: "NOT_ENFORCEABLE_IN_SCOPE",
+});
+
+export const TRUST_MONITOR_BUCKET = Object.freeze({
   ENFORCED_VERIFIED: "ENFORCED_VERIFIED",
   IMPLEMENTED_UNVERIFIED: "IMPLEMENTED_UNVERIFIED",
   SPECIFIED_OR_PLANNED: "SPECIFIED_OR_PLANNED",
@@ -30,9 +38,9 @@ export const CONTROL_STATE = Object.freeze({
 });
 
 export const AUDIT_STATE = Object.freeze({
-  VERIFIED_RUNTIME: "VERIFIED_RUNTIME",
-  UNVERIFIED: "UNVERIFIED",
-  DOCUMENTARY_ONLY: "DOCUMENTARY_ONLY",
+  FAILED: "FAILED",
+  NOT_TESTED: "NOT_TESTED",
+  NOT_APPLICABLE: "NOT_APPLICABLE",
   EXTERNAL_DEPENDENCY: "EXTERNAL_DEPENDENCY",
 });
 
@@ -99,29 +107,29 @@ export const EXTENSION_ONLY_LIMIT_CATEGORIES = Object.freeze([
 ]);
 
 export const TRUST_MONITOR_BADGE_META = Object.freeze({
-  [CONTROL_STATE.ENFORCED_VERIFIED]: Object.freeze({
-    state: CONTROL_STATE.ENFORCED_VERIFIED,
+  [TRUST_MONITOR_BUCKET.ENFORCED_VERIFIED]: Object.freeze({
+    state: TRUST_MONITOR_BUCKET.ENFORCED_VERIFIED,
     label_pt_br: "Aplicado e Verificado",
     short_label_pt_br: "Verificado",
     severity: "ok",
     css_class: "arkhe-badge--enforced-verified",
   }),
-  [CONTROL_STATE.IMPLEMENTED_UNVERIFIED]: Object.freeze({
-    state: CONTROL_STATE.IMPLEMENTED_UNVERIFIED,
+  [TRUST_MONITOR_BUCKET.IMPLEMENTED_UNVERIFIED]: Object.freeze({
+    state: TRUST_MONITOR_BUCKET.IMPLEMENTED_UNVERIFIED,
     label_pt_br: "Implementado (Não Verificado)",
     short_label_pt_br: "Não Verificado",
     severity: "warn",
     css_class: "arkhe-badge--implemented-unverified",
   }),
-  [CONTROL_STATE.SPECIFIED_OR_PLANNED]: Object.freeze({
-    state: CONTROL_STATE.SPECIFIED_OR_PLANNED,
+  [TRUST_MONITOR_BUCKET.SPECIFIED_OR_PLANNED]: Object.freeze({
+    state: TRUST_MONITOR_BUCKET.SPECIFIED_OR_PLANNED,
     label_pt_br: "Especificado ou Planejado",
     short_label_pt_br: "Planejado",
     severity: "info",
     css_class: "arkhe-badge--specified-or-planned",
   }),
-  [CONTROL_STATE.NOT_ENFORCEABLE_IN_SCOPE]: Object.freeze({
-    state: CONTROL_STATE.NOT_ENFORCEABLE_IN_SCOPE,
+  [TRUST_MONITOR_BUCKET.NOT_ENFORCEABLE_IN_SCOPE]: Object.freeze({
+    state: TRUST_MONITOR_BUCKET.NOT_ENFORCEABLE_IN_SCOPE,
     label_pt_br: "Não Aplicável no Escopo da Extensão",
     short_label_pt_br: "Fora de Escopo",
     severity: "limit",
@@ -171,6 +179,16 @@ export class TrustMonitorValidationError extends Error {
 }
 
 const VALID_CONTROL_STATES = new Set(Object.values(CONTROL_STATE));
+const LEGACY_CONTROL_STATE_ALIASES = Object.freeze({
+  SPECIFIED_OR_PLANNED: CONTROL_STATE.SPECIFIED,
+});
+const OPTIONAL_AUDIT_STATES = Object.freeze({
+  VERIFIED_RUNTIME: "VERIFIED_RUNTIME",
+});
+const VALID_AUDIT_STATES = new Set([
+  ...Object.values(AUDIT_STATE),
+  ...Object.values(OPTIONAL_AUDIT_STATES),
+]);
 const VALID_COMPATIBILITY_STATUSES = new Set(Object.values(COMPATIBILITY_STATUS));
 const FORBIDDEN_PERMISSIONS_SET = new Set(FORBIDDEN_EXTENSION_PERMISSIONS);
 const ALLOWED_METHODS_SET = new Set(ALLOWED_RUNTIME_VERIFICATION_METHODS);
@@ -179,11 +197,27 @@ const EXTENSION_ONLY_LIMIT_ID_SET = new Set(EXTENSION_ONLY_LIMIT_IDS);
 const EXTENSION_ONLY_LIMIT_CATEGORY_SET = new Set(EXTENSION_ONLY_LIMIT_CATEGORIES);
 
 const CANONICAL_COUNT_KEYS = Object.freeze([
-  CONTROL_STATE.ENFORCED_VERIFIED,
-  CONTROL_STATE.IMPLEMENTED_UNVERIFIED,
-  CONTROL_STATE.SPECIFIED_OR_PLANNED,
-  CONTROL_STATE.NOT_ENFORCEABLE_IN_SCOPE,
+  TRUST_MONITOR_BUCKET.ENFORCED_VERIFIED,
+  TRUST_MONITOR_BUCKET.IMPLEMENTED_UNVERIFIED,
+  TRUST_MONITOR_BUCKET.SPECIFIED_OR_PLANNED,
+  TRUST_MONITOR_BUCKET.NOT_ENFORCEABLE_IN_SCOPE,
 ]);
+
+/**
+ * Mapeia um control_state canônico de CTRL-BASE-001 para seu bucket segregado
+ * no Trust Monitor UI (CTRL-I08), agrupando SPECIFIED e PLANNED em SPECIFIED_OR_PLANNED.
+ * @param {string} controlState
+ * @returns {string}
+ */
+function resolveTrustMonitorBucket(controlState) {
+  if (
+    controlState === CONTROL_STATE.SPECIFIED ||
+    controlState === CONTROL_STATE.PLANNED
+  ) {
+    return TRUST_MONITOR_BUCKET.SPECIFIED_OR_PLANNED;
+  }
+  return controlState;
+}
 
 const EXTENSION_ONLY_LIMITS_TEMPLATE = Object.freeze([
   Object.freeze({
@@ -754,11 +788,28 @@ export function validateControlRecordEvidence(record) {
     );
   }
 
-  const state = record.control_state;
+  const rawState = record.control_state;
+  const state = Object.prototype.hasOwnProperty.call(
+    LEGACY_CONTROL_STATE_ALIASES,
+    rawState,
+  )
+    ? LEGACY_CONTROL_STATE_ALIASES[rawState]
+    : rawState;
+
   if (!VALID_CONTROL_STATES.has(state)) {
     throw new TrustMonitorValidationError(
-      `FAIL_CLOSED: control_state inválido "${String(state)}" em ${record.control_id}.`,
+      `FAIL_CLOSED: control_state inválido "${String(rawState)}" em ${record.control_id}.`,
       "FAIL_CLOSED:INVALID_CONTROL_STATE",
+      record.control_id,
+    );
+  }
+
+  const hasAuditState =
+    record.audit_state !== undefined && record.audit_state !== null;
+  if (hasAuditState && !VALID_AUDIT_STATES.has(record.audit_state)) {
+    throw new TrustMonitorValidationError(
+      `FAIL_CLOSED: audit_state inválido "${String(record.audit_state)}" em ${record.control_id}.`,
+      "FAIL_CLOSED:INVALID_AUDIT_STATE",
       record.control_id,
     );
   }
@@ -797,30 +848,36 @@ export function validateControlRecordEvidence(record) {
     }
 
     if (
-      record.audit_state !== undefined &&
-      record.audit_state !== AUDIT_STATE.VERIFIED_RUNTIME
+      hasAuditState &&
+      (record.audit_state === AUDIT_STATE.FAILED ||
+        record.audit_state === AUDIT_STATE.NOT_TESTED)
     ) {
       throw new TrustMonitorValidationError(
-        `FAIL_CLOSED: controle ${record.control_id} em ENFORCED_VERIFIED exige audit_state="VERIFIED_RUNTIME" (recebido "${record.audit_state}").`,
+        `FAIL_CLOSED: controle ${record.control_id} em ENFORCED_VERIFIED não pode ter audit_state="${record.audit_state}" (CTRL-BASE-001).`,
         "FAIL_CLOSED:INVALID_AUDIT_STATE",
         record.control_id,
       );
     }
-  }
-
-  if (
-    state === CONTROL_STATE.NOT_ENFORCEABLE_IN_SCOPE &&
-    record.audit_state !== undefined &&
-    record.audit_state !== AUDIT_STATE.EXTERNAL_DEPENDENCY
+  } else if (
+    hasAuditState &&
+    record.audit_state === OPTIONAL_AUDIT_STATES.VERIFIED_RUNTIME
   ) {
     throw new TrustMonitorValidationError(
-      `FAIL_CLOSED: controle ${record.control_id} em NOT_ENFORCEABLE_IN_SCOPE exige audit_state="EXTERNAL_DEPENDENCY".`,
+      `FAIL_CLOSED: controle ${record.control_id} em ${state} não pode declarar audit_state="VERIFIED_RUNTIME".`,
       "FAIL_CLOSED:INVALID_AUDIT_STATE",
       record.control_id,
     );
   }
 
-  return Object.freeze({
+  const resolvedAuditState = hasAuditState
+    ? record.audit_state
+    : state === CONTROL_STATE.ENFORCED_VERIFIED
+      ? null
+      : state === CONTROL_STATE.NOT_ENFORCEABLE_IN_SCOPE
+        ? AUDIT_STATE.EXTERNAL_DEPENDENCY
+        : AUDIT_STATE.NOT_TESTED;
+
+  const normalized = {
     control_id: record.control_id.trim(),
     category: record.category ?? "general",
     title_pt_br: String(record.title_pt_br ?? record.title ?? record.control_id),
@@ -828,20 +885,29 @@ export function validateControlRecordEvidence(record) {
       record.description_pt_br ?? record.description ?? "",
     ),
     control_state: state,
-    audit_state:
-      record.audit_state ??
-      (state === CONTROL_STATE.ENFORCED_VERIFIED
-        ? AUDIT_STATE.VERIFIED_RUNTIME
-        : state === CONTROL_STATE.NOT_ENFORCEABLE_IN_SCOPE
-          ? AUDIT_STATE.EXTERNAL_DEPENDENCY
-          : state === CONTROL_STATE.SPECIFIED_OR_PLANNED
-            ? AUDIT_STATE.DOCUMENTARY_ONLY
-            : AUDIT_STATE.UNVERIFIED),
+    audit_state: resolvedAuditState,
     evidence_hash: record.evidence_hash ?? null,
     verification_method: record.verification_method ?? null,
     normative_ref: record.normative_ref ?? CONTRACT_ID,
     external_dependency_pt_br: record.external_dependency_pt_br ?? null,
-  });
+  };
+
+  if (record.enforcement_layer !== undefined) {
+    normalized.enforcement_layer = record.enforcement_layer;
+  }
+  if (record.code_location !== undefined) {
+    normalized.code_location = record.code_location;
+  }
+  if (record.verified_at !== undefined) {
+    normalized.verified_at = record.verified_at;
+  }
+  if (record.limitations !== undefined) {
+    normalized.limitations = Array.isArray(record.limitations)
+      ? [...record.limitations]
+      : record.limitations;
+  }
+
+  return deepFreeze(normalized);
 }
 
 /**
@@ -888,25 +954,26 @@ export function buildTrustMonitorSnapshot(records, options = {}) {
 
   // 4. Agrupamento e contagens estritamente separadas (PROIBIDO campo agregado misto)
   const sections = {
-    [CONTROL_STATE.ENFORCED_VERIFIED]: [],
-    [CONTROL_STATE.IMPLEMENTED_UNVERIFIED]: [],
-    [CONTROL_STATE.SPECIFIED_OR_PLANNED]: [],
-    [CONTROL_STATE.NOT_ENFORCEABLE_IN_SCOPE]: [],
+    [TRUST_MONITOR_BUCKET.ENFORCED_VERIFIED]: [],
+    [TRUST_MONITOR_BUCKET.IMPLEMENTED_UNVERIFIED]: [],
+    [TRUST_MONITOR_BUCKET.SPECIFIED_OR_PLANNED]: [],
+    [TRUST_MONITOR_BUCKET.NOT_ENFORCEABLE_IN_SCOPE]: [],
   };
 
   for (const item of validated) {
-    sections[item.control_state].push(item);
+    const bucket = resolveTrustMonitorBucket(item.control_state);
+    sections[bucket].push(item);
   }
 
   const counts = {
-    [CONTROL_STATE.ENFORCED_VERIFIED]:
-      sections[CONTROL_STATE.ENFORCED_VERIFIED].length,
-    [CONTROL_STATE.IMPLEMENTED_UNVERIFIED]:
-      sections[CONTROL_STATE.IMPLEMENTED_UNVERIFIED].length,
-    [CONTROL_STATE.SPECIFIED_OR_PLANNED]:
-      sections[CONTROL_STATE.SPECIFIED_OR_PLANNED].length,
-    [CONTROL_STATE.NOT_ENFORCEABLE_IN_SCOPE]:
-      sections[CONTROL_STATE.NOT_ENFORCEABLE_IN_SCOPE].length,
+    [TRUST_MONITOR_BUCKET.ENFORCED_VERIFIED]:
+      sections[TRUST_MONITOR_BUCKET.ENFORCED_VERIFIED].length,
+    [TRUST_MONITOR_BUCKET.IMPLEMENTED_UNVERIFIED]:
+      sections[TRUST_MONITOR_BUCKET.IMPLEMENTED_UNVERIFIED].length,
+    [TRUST_MONITOR_BUCKET.SPECIFIED_OR_PLANNED]:
+      sections[TRUST_MONITOR_BUCKET.SPECIFIED_OR_PLANNED].length,
+    [TRUST_MONITOR_BUCKET.NOT_ENFORCEABLE_IN_SCOPE]:
+      sections[TRUST_MONITOR_BUCKET.NOT_ENFORCEABLE_IN_SCOPE].length,
   };
 
   const badges = CANONICAL_COUNT_KEYS.map((state) => ({
@@ -915,7 +982,7 @@ export function buildTrustMonitorSnapshot(records, options = {}) {
   }));
 
   const extensionOnlyLimits = sections[
-    CONTROL_STATE.NOT_ENFORCEABLE_IN_SCOPE
+    TRUST_MONITOR_BUCKET.NOT_ENFORCEABLE_IN_SCOPE
   ].filter((item) => EXTENSION_ONLY_LIMIT_ID_SET.has(item.control_id));
 
   const canonicalPayload = {
@@ -959,20 +1026,23 @@ function renderStateSectionHtml(state, items, badge) {
       : items
           .map((item) => {
             const safeId = escapeHtml(item.control_id);
+            const safeItemState = escapeHtml(item.control_state);
             const safeTitle = escapeHtml(item.title_pt_br);
             const safeDesc = escapeHtml(item.description_pt_br);
-            const safeAudit = escapeHtml(item.audit_state);
+            const auditTag = item.audit_state
+              ? `<span class="arkhe-audit-tag">${escapeHtml(item.audit_state)}</span>`
+              : "";
             const evidenceLine = item.evidence_hash
               ? `<div class="arkhe-meta"><strong>SHA-256:</strong> <code>${escapeHtml(item.evidence_hash)}</code> · <strong>Método:</strong> <code>${escapeHtml(item.verification_method)}</code></div>`
               : "";
             const extDepLine = item.external_dependency_pt_br
               ? `<div class="arkhe-meta"><strong>Dependência externa:</strong> ${escapeHtml(item.external_dependency_pt_br)}</div>`
               : "";
-            return `<li class="arkhe-control-item" data-control-id="${safeId}">
+            return `<li class="arkhe-control-item" data-control-id="${safeId}" data-control-state="${safeItemState}">
               <div class="arkhe-control-header">
                 <code class="arkhe-control-id">${safeId}</code>
                 <span class="arkhe-control-title">${safeTitle}</span>
-                <span class="arkhe-audit-tag">${safeAudit}</span>
+                ${auditTag}
               </div>
               ${safeDesc ? `<p class="arkhe-control-desc">${safeDesc}</p>` : ""}
               ${evidenceLine}

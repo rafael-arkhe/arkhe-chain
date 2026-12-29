@@ -22,6 +22,7 @@ import {
   TRUST_MONITOR_CONTROL_ID,
   COMPATIBILITY_STATUS,
   CONTROL_STATE,
+  TRUST_MONITOR_BUCKET,
   AUDIT_STATE,
   EXECUTION_MODE,
   MINIMAL_EXTENSION_PERMISSIONS,
@@ -198,7 +199,7 @@ test("5. Adversarial CTRL-BASE-001: assertExtensionScopeTruth rejeita fail-close
     const promotedToEnforced = {
       ...limit,
       control_state: CONTROL_STATE.ENFORCED_VERIFIED,
-      audit_state: AUDIT_STATE.VERIFIED_RUNTIME,
+      audit_state: "VERIFIED_RUNTIME",
       evidence_hash: VALID_EVIDENCE_HASH,
       verification_method: "RUNTIME_E2E_VERIFIED",
     };
@@ -215,7 +216,7 @@ test("5. Adversarial CTRL-BASE-001: assertExtensionScopeTruth rejeita fail-close
 
     const forgedAuditState = {
       ...limit,
-      audit_state: AUDIT_STATE.VERIFIED_RUNTIME,
+      audit_state: AUDIT_STATE.NOT_APPLICABLE,
     };
     assert.throws(
       () => assertExtensionScopeTruth([forgedAuditState]),
@@ -231,7 +232,7 @@ test("5. Adversarial CTRL-BASE-001: assertExtensionScopeTruth rejeita fail-close
           control_id: "CTRL-FORGED-99",
           category: "hardware_hsm_custody",
           control_state: CONTROL_STATE.ENFORCED_VERIFIED,
-          audit_state: AUDIT_STATE.VERIFIED_RUNTIME,
+          audit_state: "VERIFIED_RUNTIME",
         },
       ]),
     ExtensionScopeViolationError,
@@ -307,7 +308,7 @@ test("7. CTRL-I08: buildTrustMonitorSnapshot separa estritamente counts, gera ba
       title_pt_br: "Validação de permissões mínimas MV3",
       description_pt_br: "Garante activeTab e storage sem <all_urls>.",
       control_state: CONTROL_STATE.ENFORCED_VERIFIED,
-      audit_state: AUDIT_STATE.VERIFIED_RUNTIME,
+      audit_state: "VERIFIED_RUNTIME",
       evidence_hash: VALID_EVIDENCE_HASH,
       verification_method: "RUNTIME_E2E_VERIFIED",
     },
@@ -321,7 +322,13 @@ test("7. CTRL-I08: buildTrustMonitorSnapshot separa estritamente counts, gera ba
       control_id: "CTRL-WEB-03",
       title_pt_br: "Atestação remota de políticas",
       description_pt_br: "Especificada na arquitetura v0.1.",
-      control_state: CONTROL_STATE.SPECIFIED_OR_PLANNED,
+      control_state: CONTROL_STATE.SPECIFIED,
+    },
+    {
+      control_id: "CTRL-WEB-04",
+      title_pt_br: "Isolamento avançado de contexto",
+      description_pt_br: "Planejado para fase seguinte.",
+      control_state: CONTROL_STATE.PLANNED,
     },
   ];
 
@@ -340,7 +347,7 @@ test("7. CTRL-I08: buildTrustMonitorSnapshot separa estritamente counts, gera ba
   ]);
   assert.equal(snapshot.counts.ENFORCED_VERIFIED, 1);
   assert.equal(snapshot.counts.IMPLEMENTED_UNVERIFIED, 1);
-  assert.equal(snapshot.counts.SPECIFIED_OR_PLANNED, 1);
+  assert.equal(snapshot.counts.SPECIFIED_OR_PLANNED, 2);
   assert.equal(snapshot.counts.NOT_ENFORCEABLE_IN_SCOPE, 6);
   assert.equal("total" in snapshot.counts, false);
   assert.equal("total_controls" in snapshot.counts, false);
@@ -377,7 +384,7 @@ test("8. CTRL-I08 + Segurança XSS: renderTrustMonitorHtml escapa payloads malic
       title_pt_br: "Assinatura de snapshot verificada",
       description_pt_br: "Validado em runtime.",
       control_state: CONTROL_STATE.ENFORCED_VERIFIED,
-      audit_state: AUDIT_STATE.VERIFIED_RUNTIME,
+      audit_state: "VERIFIED_RUNTIME",
       evidence_hash: VALID_EVIDENCE_HASH,
       verification_method: "BROWSER_INTEGRATION_TEST",
     },
@@ -396,11 +403,11 @@ test("8. CTRL-I08 + Segurança XSS: renderTrustMonitorHtml escapa payloads malic
   assert.equal(html.includes("<img src=x"), false);
   assert.ok(html.includes("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;"));
 
-  // Seções separadas para cada um dos 4 estados
-  for (const state of Object.values(CONTROL_STATE)) {
+  // Seções separadas para cada um dos 4 buckets do Trust Monitor (CTRL-I08)
+  for (const bucket of Object.values(TRUST_MONITOR_BUCKET)) {
     assert.ok(
-      html.includes(`data-control-state="${state}"`),
-      `HTML deve conter seção dedicada para ${state}`,
+      html.includes(`data-control-state="${bucket}"`),
+      `HTML deve conter seção dedicada para ${bucket}`,
     );
   }
 
@@ -411,4 +418,181 @@ test("8. CTRL-I08 + Segurança XSS: renderTrustMonitorHtml escapa payloads malic
       `HTML deve listar explicitamente o limite ${limitId}`,
     );
   }
+});
+
+test("9. CTRL-BASE-001: paridade normativa dos 5 CONTROL_STATE, 4 AUDIT_STATE e preservação dos campos canônicos de ControlRecord", () => {
+  // 5 estados canônicos em CONTROL_STATE
+  assert.deepEqual(Object.values(CONTROL_STATE).sort(), [
+    "ENFORCED_VERIFIED",
+    "IMPLEMENTED_UNVERIFIED",
+    "NOT_ENFORCEABLE_IN_SCOPE",
+    "PLANNED",
+    "SPECIFIED",
+  ]);
+
+  // 4 estados canônicos em AUDIT_STATE
+  assert.deepEqual(Object.values(AUDIT_STATE).sort(), [
+    "EXTERNAL_DEPENDENCY",
+    "FAILED",
+    "NOT_APPLICABLE",
+    "NOT_TESTED",
+  ]);
+
+  // Todos os 5 CONTROL_STATE e 4 AUDIT_STATE canônicos passam na validação e preservam campos canônicos
+  const canonicalRecords = [
+    {
+      control_id: "CTRL-CANON-01",
+      title_pt_br: "Controle planejado",
+      control_state: CONTROL_STATE.PLANNED,
+      audit_state: AUDIT_STATE.NOT_TESTED,
+      enforcement_layer: "browser_extension",
+      code_location: "browser/arkhe-agi-browser/extension_webext.mjs:1",
+      verified_at: null,
+      limitations: ["Aguardando implementação inicial"],
+    },
+    {
+      control_id: "CTRL-CANON-02",
+      title_pt_br: "Controle especificado",
+      control_state: CONTROL_STATE.SPECIFIED,
+      audit_state: AUDIT_STATE.NOT_APPLICABLE,
+      enforcement_layer: "browser_extension",
+      code_location: "docs/browser/security-contract.md",
+      verified_at: null,
+      limitations: ["Apenas especificação normativa"],
+    },
+    {
+      control_id: "CTRL-CANON-03",
+      title_pt_br: "Controle implementado com falha de auditoria",
+      control_state: CONTROL_STATE.IMPLEMENTED_UNVERIFIED,
+      audit_state: AUDIT_STATE.FAILED,
+      enforcement_layer: "browser_extension",
+      code_location: "browser/arkhe-agi-browser/extension_webext.mjs:400",
+      verified_at: null,
+      limitations: ["Falha detectada no teste de regressão"],
+    },
+    {
+      control_id: "CTRL-CANON-04",
+      title_pt_br: "Controle aplicado e verificado sem audit_state explícito",
+      control_state: CONTROL_STATE.ENFORCED_VERIFIED,
+      evidence_hash: VALID_EVIDENCE_HASH,
+      verification_method: "RUNTIME_E2E_VERIFIED",
+      enforcement_layer: "browser_extension_mv3",
+      code_location: "browser/arkhe-agi-browser/extension_webext.mjs:487",
+      verified_at: "2026-12-29T12:00:00Z",
+      limitations: [],
+    },
+    {
+      control_id: "CTRL-CANON-05",
+      title_pt_br: "Controle aplicado e verificado com audit_state canônico NOT_APPLICABLE",
+      control_state: CONTROL_STATE.ENFORCED_VERIFIED,
+      audit_state: AUDIT_STATE.NOT_APPLICABLE,
+      evidence_hash: VALID_EVIDENCE_HASH,
+      verification_method: "CRYPTOGRAPHIC_ATTESTATION",
+    },
+    {
+      control_id: "CTRL-CANON-06",
+      title_pt_br: "Controle fora do escopo da extensão",
+      control_state: CONTROL_STATE.NOT_ENFORCEABLE_IN_SCOPE,
+      audit_state: AUDIT_STATE.EXTERNAL_DEPENDENCY,
+      enforcement_layer: "os_kernel",
+      code_location: "external://kernel",
+      verified_at: null,
+      limitations: ["Requer suporte do kernel do SO"],
+    },
+    {
+      control_id: "CTRL-LEGACY-ALIAS",
+      title_pt_br: "Compatibilidade com alias legado SPECIFIED_OR_PLANNED",
+      control_state: "SPECIFIED_OR_PLANNED",
+    },
+  ];
+
+  const snapshot = buildTrustMonitorSnapshot(canonicalRecords, {
+    includeDefaultExtensionLimits: false,
+  });
+
+  // SPECIFIED + PLANNED + alias legado SPECIFIED_OR_PLANNED agrupam no bucket SPECIFIED_OR_PLANNED
+  assert.equal(snapshot.counts.ENFORCED_VERIFIED, 2);
+  assert.equal(snapshot.counts.IMPLEMENTED_UNVERIFIED, 1);
+  assert.equal(snapshot.counts.SPECIFIED_OR_PLANNED, 3);
+  assert.equal(snapshot.counts.NOT_ENFORCEABLE_IN_SCOPE, 1);
+
+  // Campos canônicos preservados no registro normalizado
+  const enforced = snapshot.sections.ENFORCED_VERIFIED.find(
+    (r) => r.control_id === "CTRL-CANON-04",
+  );
+  assert.equal(enforced.audit_state, null);
+  assert.equal(enforced.enforcement_layer, "browser_extension_mv3");
+  assert.equal(
+    enforced.code_location,
+    "browser/arkhe-agi-browser/extension_webext.mjs:487",
+  );
+  assert.equal(enforced.verified_at, "2026-12-29T12:00:00Z");
+  assert.deepEqual(enforced.limitations, []);
+
+  const planned = snapshot.sections.SPECIFIED_OR_PLANNED.find(
+    (r) => r.control_id === "CTRL-CANON-01",
+  );
+  assert.equal(planned.control_state, CONTROL_STATE.PLANNED);
+  assert.equal(planned.audit_state, AUDIT_STATE.NOT_TESTED);
+  assert.deepEqual(planned.limitations, ["Aguardando implementação inicial"]);
+
+  const legacy = snapshot.sections.SPECIFIED_OR_PLANNED.find(
+    (r) => r.control_id === "CTRL-LEGACY-ALIAS",
+  );
+  assert.equal(legacy.control_state, CONTROL_STATE.SPECIFIED);
+  assert.equal(legacy.audit_state, AUDIT_STATE.NOT_TESTED);
+});
+
+test("10. Adversarial CTRL-BASE-001: rejeita fail-closed ENFORCED_VERIFIED com audit_state FAILED ou NOT_TESTED e audit_state inválido", () => {
+  for (const forbiddenAudit of [AUDIT_STATE.FAILED, AUDIT_STATE.NOT_TESTED]) {
+    assert.throws(
+      () =>
+        validateControlRecordEvidence({
+          control_id: "CTRL-ADV-AUDIT-01",
+          title_pt_br: "Tentativa de promoção com auditoria falha/não testada",
+          control_state: CONTROL_STATE.ENFORCED_VERIFIED,
+          audit_state: forbiddenAudit,
+          evidence_hash: VALID_EVIDENCE_HASH,
+          verification_method: "RUNTIME_E2E_VERIFIED",
+        }),
+      (err) => {
+        assert.ok(err instanceof TrustMonitorValidationError);
+        assert.equal(err.code, "FAIL_CLOSED:INVALID_AUDIT_STATE");
+        return true;
+      },
+      `ENFORCED_VERIFIED não pode aceitar audit_state=${forbiddenAudit}`,
+    );
+  }
+
+  // Rejeita audit_state desconhecido
+  assert.throws(
+    () =>
+      validateControlRecordEvidence({
+        control_id: "CTRL-ADV-AUDIT-02",
+        title_pt_br: "audit_state fora do contrato",
+        control_state: CONTROL_STATE.PLANNED,
+        audit_state: "UNKNOWN_STATE",
+      }),
+    (err) => {
+      assert.ok(err instanceof TrustMonitorValidationError);
+      assert.equal(err.code, "FAIL_CLOSED:INVALID_AUDIT_STATE");
+      return true;
+    },
+  );
+
+  // Rejeita VERIFIED_RUNTIME em estados não verificados
+  assert.throws(
+    () =>
+      validateControlRecordEvidence({
+        control_id: "CTRL-ADV-AUDIT-03",
+        title_pt_br: "PLANNED alegando VERIFIED_RUNTIME",
+        control_state: CONTROL_STATE.PLANNED,
+        audit_state: "VERIFIED_RUNTIME",
+      }),
+    (err) => {
+      assert.ok(err instanceof TrustMonitorValidationError);
+      assert.equal(err.code, "FAIL_CLOSED:INVALID_AUDIT_STATE");
+      return true;
+    },
+  );
 });
