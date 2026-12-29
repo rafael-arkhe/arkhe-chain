@@ -267,7 +267,11 @@ pub fn parse_json_value_no_duplicate_keys(
 }
 
 /// Wrapper `&str` para [`parse_json_value_no_duplicate_keys`].
-#[cfg(any(feature = "full", feature = "wasm-verifier"))]
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
 pub fn parse_json_str_no_duplicate_keys(
     s: &str,
 ) -> Result<serde_json::Value, StrictJsonParseError> {
