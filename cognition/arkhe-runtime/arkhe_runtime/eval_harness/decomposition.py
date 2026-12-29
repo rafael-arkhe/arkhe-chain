@@ -425,7 +425,7 @@ class GenericHarnessPolicy:
             digest = _require_non_empty_text(self.policy_digest, "policy_digest")
             if not is_strict_hex(digest, expected_len=64):
                 raise ExperimentContractError(
-                    "policy_digest deve ser hexadecimal minúsculo de 64 caracteres.",
+                    "policy_digest deve ser hexadecimal minúsculo estrito de 64 caracteres.",
                     reason="invalid_policy_digest",
                     invariant="F0-I03",
                 )

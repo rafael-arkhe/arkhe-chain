@@ -12223,3 +12223,79 @@ def test_verify_independent_replication_quorum_rejects_whitespace_env_digest(
         verify_independent_replication_quorum(quorum, key_registry=registry, now=NOW)
     assert exc_info.value.reason == "missing_independent_non_coi_replication"
     assert "environment_digest" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("bad_hex", "length"),
+    [
+        ("aa" + (" " * 60) + "bb", 64),
+        ("aa\t" + ("0" * 60) + "bb", 64),
+        ("0x" + ("a" * 62), 64),
+        ("aa" + (" " * 124) + "bb", 128),
+    ],
+)
+def test_operational_governance_hex_validators_reject_whitespace_bypass(
+    bad_hex: str, length: int
+) -> None:
+    """Fail-closed: _require_lower_hex e env_digest em verify_independent_replication_quorum rejeitam whitespace."""
+    from arkhe_runtime.independent_assurance import (
+        BlindReplicationAttestation,
+        EvaluatorKeyRegistry,
+        ExternalEvaluatorIdentity,
+        ExternalEvaluatorRole,
+    )
+    from arkhe_runtime.operational_governance import (
+        IndependentReplicationQuorum,
+        OperationalGovernanceError,
+        _require_lower_hex,
+        verify_independent_replication_quorum,
+    )
+
+    assert _require_lower_hex("a" * length, length, "digest") == "a" * length
+    with pytest.raises(OperationalGovernanceError) as exc_lower:
+        _require_lower_hex(bad_hex, length, "digest")
+    assert exc_lower.value.reason == "invalid_digest"
+
+    if length == 64:
+        evaluator = ExternalEvaluatorIdentity(
+            evaluator_id="eval-hex-guard-1",
+            organization="org-independent-audit",
+            credential_id="cred-hex-guard-1",
+            process_id="proc-hex-guard-1",
+            pubkey_hex="1" * 64,
+            role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+        )
+        # Construção direta com environment_digest malformado (whitespace interno)
+        # para testar a barreira independente de verify_independent_replication_quorum.
+        attestation = BlindReplicationAttestation(
+            replication_id="rep-hex-guard-1",
+            evaluator=evaluator,
+            replication_mode=ReplicationMode.BLIND,
+            replicated_bundle_digest="a" * 64,
+            replicated_artifact_digest="b" * 64,
+            replicated_dependency_root_digest="c" * 64,
+            environment_digest=bad_hex,
+            replicated_metrics={"avc_composite_index": 0.91},
+            replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+            criteria_satisfied=True,
+            replicated_at=NOW - 10,
+            expires_at=NOW + 600,
+            signature_hex="d" * 128,
+        )
+        quorum = IndependentReplicationQuorum(
+            trainer_org_id="org-trainer-main",
+            trainer_key_fingerprint="e" * 64,
+            trainer_environment_digest="f" * 64,
+            min_independent_verifiers=1,
+            attestations=(attestation,),
+        )
+        with pytest.raises(CapabilityViolationError) as exc_env:
+            verify_independent_replication_quorum(
+                quorum,
+                key_registry=EvaluatorKeyRegistry(),
+                expected_manifest_digest="b" * 64,
+                expected_dependency_root_digest="c" * 64,
+                now=NOW,
+            )
+        assert exc_env.value.reason == "missing_independent_non_coi_replication"
+        assert "environment_digest" in str(exc_env.value)

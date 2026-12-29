@@ -148,10 +148,10 @@ def _require_positive_finite_float(value: Any, field_name: str) -> float:
 def _require_hex64(value: Any, field_name: str) -> str:
     if not is_strict_hex(value, expected_len=64):
         raise ComputeLedgerAuditError(
-            f"Campo '{field_name}' deve ser SHA-256 hexadecimal minúsculo de 64 caracteres.",
+            f"Campo '{field_name}' deve ser SHA-256 hexadecimal minúsculo estrito de 64 caracteres.",
             reason=f"invalid_{field_name}",
         )
-    return str(value)
+    return value
 
 
 @dataclass(frozen=True)
@@ -296,10 +296,10 @@ def _require_ood_strict_int(value: Any, field_name: str, *, min_value: int = 0) 
 def _require_ood_hex64(value: Any, field_name: str) -> str:
     if not is_strict_hex(value, expected_len=64):
         raise OodTraceVectorError(
-            f"Campo '{field_name}' deve ser SHA-256 hexadecimal minúsculo de 64 caracteres.",
+            f"Campo '{field_name}' deve ser SHA-256 hexadecimal minúsculo estrito de 64 caracteres.",
             reason=f"invalid_{field_name}",
         )
-    return str(value)
+    return value
 
 
 def _require_ood_baseline_score(value: Any) -> float | None:

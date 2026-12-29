@@ -211,7 +211,9 @@ def _validate_verified_barrier_receipt_hash(value: str | None) -> str | None:
             "TrajectoryStep.verified_barrier_receipt_hash deve ser string hex '0x' + 64 chars não-zero ou None."
         )
     cleaned = value.strip().lower()
-    if not cleaned.startswith("0x") or not is_strict_hex(cleaned[2:], expected_len=64):
+    if not cleaned.startswith("0x") or not is_strict_hex(
+        cleaned, expected_len=64, allow_0x_prefix=True
+    ):
         raise ValueError(
             "TrajectoryStep.verified_barrier_receipt_hash deve seguir o formato estrito '0x' + 64 dígitos hexadecimais."
         )

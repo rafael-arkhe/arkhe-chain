@@ -616,11 +616,11 @@ def _require_lower_hex(
 ) -> str:
     if not is_strict_hex(value, expected_len=length):
         raise error_cls(
-            f"Campo '{field_name}' deve conter exatamente {length} hexadecimais minúsculos.",
+            f"Campo '{field_name}' deve conter exatamente {length} hexadecimais minúsculos estritos.",
             reason=f"invalid_{field_name}",
             invariant=invariant,
         )
-    return str(value)
+    return value
 
 
 def _require_strict_int(

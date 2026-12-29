@@ -90,7 +90,7 @@ def _is_valid_receipt_hash(value: Any) -> bool:
     body = cleaned[2:] if cleaned.startswith(("0x", "0X")) else cleaned
     if len(body) < 16 or set(body) == {"0"}:
         return False
-    return is_strict_hex(body, lowercase_only=False)
+    return is_strict_hex(body, lowercase_only=False, even_length=True, allow_empty=False)
 
 
 @dataclass(frozen=True)

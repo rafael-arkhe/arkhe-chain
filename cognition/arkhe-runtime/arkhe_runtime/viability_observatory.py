@@ -3020,7 +3020,7 @@ def verify_frontier_stability_certificate(
     digest = certificate.certificate_digest
     if not is_strict_hex(digest, expected_len=64):
         raise AvcObservatoryError(
-            "certificate_digest deve ser SHA-256 hexadecimal minúsculo de 64 caracteres.",
+            "certificate_digest deve ser SHA-256 hexadecimal minúsculo estrito de 64 caracteres.",
             reason="invalid_certificate_digest_format",
             invariant="F0-I03",
         )
@@ -3631,11 +3631,11 @@ def _require_isoflop_str(value: Any, field_name: str) -> str:
 def _require_isoflop_hex(value: Any, length: int, field_name: str) -> str:
     if not is_strict_hex(value, expected_len=length):
         raise IsoFlopPreregistrationError(
-            f"Campo '{field_name}' deve ser hexadecimal minúsculo de {length} caracteres.",
+            f"Campo '{field_name}' deve ser hexadecimal minúsculo estrito de {length} caracteres.",
             reason=f"invalid_{field_name}",
             invariant="F0-I03",
         )
-    return str(value)
+    return value
 
 
 def _require_isoflop_pos_int(value: Any, field_name: str) -> int:

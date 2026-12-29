@@ -2346,3 +2346,70 @@ def test_viability_observatory_require_isoflop_hex_rejects_whitespace_and_upperc
     with pytest.raises(IsoFlopPreregistrationError) as exc_info:
         _require_isoflop_hex(bad_hex, expected_len, "digest")
     assert exc_info.value.reason == "invalid_digest"
+
+
+@pytest.mark.parametrize(
+    ("bad_hex", "length"),
+    [
+        ("aa" + (" " * 60) + "bb", 64),
+        ("aa\t" + ("0" * 60) + "bb", 64),
+        ("0x" + ("a" * 62), 64),
+        ("aa" + (" " * 124) + "bb", 128),
+    ],
+)
+def test_viability_observatory_hex_validators_reject_whitespace_bypass(
+    bad_hex: str, length: int
+) -> None:
+    """Fail-closed: _require_isoflop_hex e verify_frontier_stability_certificate rejeitam whitespace."""
+    from arkhe_runtime.viability_observatory import (
+        AVC_OBSERVATORY_VERSION,
+        FRONTIER_STABILITY_CERTIFICATE_VERSION,
+        AvcObservatoryError,
+        FrontierStabilityCertificate,
+        IsoFlopPreregistrationError,
+        ProtocolVerdictStatus,
+        RegimeStatus,
+        _require_isoflop_hex,
+        verify_frontier_stability_certificate,
+    )
+
+    assert _require_isoflop_hex("a" * length, length, "manifest_digest") == "a" * length
+    with pytest.raises(IsoFlopPreregistrationError) as exc_iso:
+        _require_isoflop_hex(bad_hex, length, "manifest_digest")
+    assert exc_iso.value.reason == "invalid_manifest_digest"
+
+    if length == 64:
+        cert = FrontierStabilityCertificate(
+            certificate_id="cert-hex-guard-001",
+            release_id="rel-hex-guard-001",
+            schema_version=FRONTIER_STABILITY_CERTIFICATE_VERSION,
+            observatory_version=AVC_OBSERVATORY_VERSION,
+            issued_at=200,
+            experiment_ids=("exp-1",),
+            observation_ids=("obs-1",),
+            observation_count=1,
+            window_start_at=100,
+            window_end_at=200,
+            regime_status=RegimeStatus.STABLE,
+            stable_for_release=False,
+            recalibration_required=True,
+            current_index=None,  # type: ignore[arg-type]
+            slope_per_step=0.0,
+            slope_uncertainty=0.0,
+            regime_report=None,  # type: ignore[arg-type]
+            backtest_summary=None,
+            max_observed_ece=0.01,
+            artifact_digests=("a" * 64,),
+            dependency_root_digests=("b" * 64,),
+            measurement_digests=("c" * 64,),
+            custody_digests=("d" * 64,),
+            blocking_reasons=("insufficient_eligible_observations",),
+            certificate_digest=bad_hex,
+            can_grant_authority=False,
+            operational_authority_granted=False,
+            global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
+            global_agi_validated=False,
+        )
+        with pytest.raises(AvcObservatoryError) as exc_cert:
+            verify_frontier_stability_certificate(cert)
+        assert exc_cert.value.reason == "invalid_certificate_digest_format"
