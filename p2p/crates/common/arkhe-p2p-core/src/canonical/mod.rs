@@ -695,4 +695,13 @@ mod tests {
             Err(CanonicalError::InvalidJson(_))
         ));
     }
+
+    #[test]
+    fn strict_json_rejects_nfc_key_collisions() {
+        let nfc_dup = br#"{"caf\u00e9":1,"cafe\u0301":2}"#;
+        assert_eq!(
+            from_strict_json_slice::<serde_json::Value>(nfc_dup),
+            Err(CanonicalError::DuplicateJsonKey("caf\u{00e9}".to_string()))
+        );
+    }
 }

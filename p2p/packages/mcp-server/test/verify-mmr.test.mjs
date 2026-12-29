@@ -600,3 +600,116 @@ test("verifyMmrTool and WASM verifier reject superseded AKG-MMR-v1 proof (MMR-NE
     "verifyMmrTool must reject MMR-NEG-004 (AKG-MMR-v1)"
   );
 });
+
+test("verifyMmrTool, verifyMmrConsistencyTool e WASM rejeitam chaves duplicadas e colisões NFC (F0.1)", async () => {
+  const leaf0 = "00".repeat(32);
+  const leaf1 = "11".repeat(32);
+  const leaf2 = "22".repeat(32);
+
+  // 1. Prova de inclusão válida gerada dinamicamente via WASM
+  const generated = JSON.parse(
+    wasm.mmr_root_and_proof_json(JSON.stringify([leaf0, leaf1]), 0)
+  );
+  const validProofObj = {
+    profile: PROFILE_ID,
+    leaf_index: 0,
+    total_leaves: 2,
+    hashes: generated.inclusion_proof_hashes,
+    directions: generated.inclusion_proof_directions,
+  };
+  const validProofJson = JSON.stringify(validProofObj);
+  assert.equal(
+    wasm.verify_inclusion_proof_json(leaf0, validProofJson, generated.root_hash_hex),
+    true,
+    "prova de inclusão válida deve passar no kernel WASM"
+  );
+
+  // Rejeição F0.1 direta no kernel WASM (verify_inclusion_proof_json)
+  const wasmDupUnknown = validProofJson.slice(0, -1) + ',"extra":1,"extra":2}';
+  assert.equal(
+    wasm.verify_inclusion_proof_json(leaf0, wasmDupUnknown, generated.root_hash_hex),
+    false,
+    "WASM verify_inclusion_proof_json deve rejeitar chave desconhecida duplicada (F0.1)"
+  );
+  const wasmDupNfc = validProofJson.slice(0, -1) + ',"caf\\u00e9":1,"cafe\\u0301":2}';
+  assert.equal(
+    wasm.verify_inclusion_proof_json(leaf0, wasmDupNfc, generated.root_hash_hex),
+    false,
+    "WASM verify_inclusion_proof_json deve rejeitar colisão Unicode NFC (F0.1)"
+  );
+
+  // Bundle válido para verifyMmrTool
+  const validBundle = {
+    mmr_proof: {
+      profile: PROFILE_ID,
+      leaf: leaf0,
+      leaf_index: 0,
+      total_leaves: 2,
+      bagged_peak_hash: generated.root_hash_hex,
+      siblings: generated.inclusion_proof_hashes,
+      directions: generated.inclusion_proof_directions,
+    },
+    sealed_checkpoint: {
+      profile: PROFILE_ID,
+      total_leaves: 2,
+      bagged_peak_hash: generated.root_hash_hex,
+    },
+  };
+  const validBundleJson = JSON.stringify(validBundle);
+  assert.deepEqual(await verifyMmrTool(validBundleJson), {
+    valid: true,
+    baggedPeak: generated.root_hash_hex,
+  });
+
+  // Rejeição F0.1 no wrapper TS (verifyMmrTool)
+  const tsDupBundle = validBundleJson.slice(0, -1) + ',"extra":1,"extra":2}';
+  assert.deepEqual(
+    await verifyMmrTool(tsDupBundle),
+    { valid: false },
+    "verifyMmrTool deve rejeitar chave duplicada no bundle (F0.1)"
+  );
+  const tsNfcBundle = validBundleJson.slice(0, -1) + ',"caf\\u00e9":1,"cafe\\u0301":2}';
+  assert.deepEqual(
+    await verifyMmrTool(tsNfcBundle),
+    { valid: false },
+    "verifyMmrTool deve rejeitar colisão Unicode NFC no bundle (F0.1)"
+  );
+
+  // 2. Prova de consistência válida gerada dinamicamente via WASM
+  const consRaw = wasm.mmr_consistency_proof_json(
+    JSON.stringify([leaf0, leaf1, leaf2]),
+    1
+  );
+  const consObj = JSON.parse(consRaw);
+  assert.deepEqual(await verifyMmrConsistencyTool(consRaw), {
+    valid: true,
+    oldRoot: consObj.old_root_hex,
+    newRoot: consObj.new_root_hex,
+  });
+
+  // Rejeição F0.1 direta no kernel WASM (verify_consistency_proof_json)
+  const wasmConsDup = consRaw.slice(0, -1) + ',"extra":1,"extra":2}';
+  assert.equal(
+    wasm.verify_consistency_proof_json(
+      consObj.old_root_hex,
+      consObj.new_root_hex,
+      wasmConsDup
+    ),
+    false,
+    "WASM verify_consistency_proof_json deve rejeitar chave duplicada (F0.1)"
+  );
+
+  // Rejeição F0.1 no wrapper TS (verifyMmrConsistencyTool)
+  assert.deepEqual(
+    await verifyMmrConsistencyTool(wasmConsDup),
+    { valid: false },
+    "verifyMmrConsistencyTool deve rejeitar chave duplicada (F0.1)"
+  );
+  const tsConsNfc = consRaw.slice(0, -1) + ',"caf\\u00e9":1,"cafe\\u0301":2}';
+  assert.deepEqual(
+    await verifyMmrConsistencyTool(tsConsNfc),
+    { valid: false },
+    "verifyMmrConsistencyTool deve rejeitar colisão Unicode NFC (F0.1)"
+  );
+});
+

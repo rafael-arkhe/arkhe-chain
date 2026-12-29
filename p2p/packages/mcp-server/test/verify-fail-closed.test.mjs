@@ -104,3 +104,65 @@ test("verifyAfirTool delega ao verificador WASM e aplica veredito criptográfico
   });
   assert.deepEqual(accepted, { valid: true });
 });
+
+test("verifyAfirTool aplica rejeição estrita F0.1 para chaves duplicadas, colisões NFC e payload malformado", async () => {
+  let wasmCalled = false;
+  const acceptingWasm = {
+    verify_bundle_json: () => JSON.stringify({ overall_valid: true }),
+    verify_afir_receipt_json: () => {
+      wasmCalled = true;
+      return JSON.stringify({ valid: true });
+    },
+  };
+
+  // 1. Chave duplicada no recibo AFiR deve falhar fechado antes de invocar WASM
+  const dupReceipt = SAMPLE_RECEIPT.slice(0, -1) + ',"session_id":"sess-evil"}';
+  const dupReceiptRes = await verifyAfirTool(dupReceipt, {
+    trustedKeys: SAMPLE_TRUSTED_KEYS,
+    wasmVerifier: acceptingWasm,
+  });
+  assert.equal(dupReceiptRes.valid, false);
+  assert.match(dupReceiptRes.error ?? "", /F0\.1|duplicada/i);
+  assert.equal(wasmCalled, false, "WASM não deve ser invocado para recibo com chave duplicada");
+
+  // 2. Chave duplicada via escape Unicode no recibo AFiR
+  const escapedDupReceipt = SAMPLE_RECEIPT.slice(0, -1) + ',"\\u0073ession_id":"sess-evil"}';
+  const escapedRes = await verifyAfirTool(escapedDupReceipt, {
+    trustedKeys: SAMPLE_TRUSTED_KEYS,
+    wasmVerifier: acceptingWasm,
+  });
+  assert.equal(escapedRes.valid, false);
+  assert.equal(wasmCalled, false);
+
+  // 3. Colisão Unicode NFC de chaves ("café" composto vs decomposto) no recibo AFiR
+  const nfcDupReceipt = SAMPLE_RECEIPT.slice(0, -1) + ',"caf\\u00e9":1,"cafe\\u0301":2}';
+  const nfcRes = await verifyAfirTool(nfcDupReceipt, {
+    trustedKeys: SAMPLE_TRUSTED_KEYS,
+    wasmVerifier: acceptingWasm,
+  });
+  assert.equal(nfcRes.valid, false);
+  assert.equal(wasmCalled, false);
+
+  // 4. Chave duplicada aninhada em trustedKeysJson deve falhar fechado antes de invocar WASM
+  const singleKeyJson = JSON.stringify(SAMPLE_TRUSTED_KEYS[0]);
+  const keyBytesJson = JSON.stringify(SAMPLE_TRUSTED_KEYS[0].key_bytes);
+  const dupTrustedKeysJson = `[${singleKeyJson.slice(0, -1)},"key_bytes":${keyBytesJson}}]`;
+  const dupKeysRes = await verifyAfirTool(SAMPLE_RECEIPT, {
+    trustedKeysJson: dupTrustedKeysJson,
+    wasmVerifier: acceptingWasm,
+  });
+  assert.equal(dupKeysRes.valid, false);
+  assert.equal(wasmCalled, false, "WASM não deve ser invocado para trustedKeysJson com chave duplicada");
+
+  // 5. Resposta WASM com chave duplicada também falha fechado sob F0.1
+  const dupVerdictWasm = {
+    verify_bundle_json: () => JSON.stringify({ overall_valid: false }),
+    verify_afir_receipt_json: () => '{"valid":false,"valid":true}',
+  };
+  const dupVerdictRes = await verifyAfirTool(SAMPLE_RECEIPT, {
+    trustedKeys: SAMPLE_TRUSTED_KEYS,
+    wasmVerifier: dupVerdictWasm,
+  });
+  assert.equal(dupVerdictRes.valid, false);
+});
+
