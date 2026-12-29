@@ -788,19 +788,30 @@ impl WatchdogArbitrator {
         self.watchdog.attach_leash_beacon(now_ns, config);
     }
 
-    /// Processa um quadro assinado do beacon `LEASH` e escala monotonicamente sob revogação.
+    /// Processa um quadro assinado do beacon `LEASH` e escala monotonicamente sob revogação
+    /// ou regressão de clock monotônico.
     pub fn record_leash_beacon(
         &mut self,
         now_ns: u64,
         frame: &LeashBeaconFrame,
     ) -> Result<LeashBeaconState, LeashBeaconError> {
-        let state = self.watchdog.record_leash_beacon(now_ns, frame)?;
-        if state == LeashBeaconState::Revoked {
-            self.escalate_level(WatchdogLevel::CertifiedDeEnergized);
-            self.escalate_stage(WatchdogStage::DeEnergized);
-            self.apply_estop_event(EStopEvent::WatchdogTimeout2s);
+        match self.watchdog.record_leash_beacon(now_ns, frame) {
+            Ok(state) => {
+                if state == LeashBeaconState::Revoked {
+                    self.escalate_level(WatchdogLevel::CertifiedDeEnergized);
+                    self.escalate_stage(WatchdogStage::DeEnergized);
+                    self.apply_estop_event(EStopEvent::WatchdogTimeout2s);
+                }
+                Ok(state)
+            }
+            Err(LeashBeaconError::MonotonicClockRegression) => {
+                self.escalate_level(WatchdogLevel::ClockFault);
+                self.escalate_stage(WatchdogStage::ActiveStop);
+                self.apply_estop_event(EStopEvent::TelemetryCorrupted);
+                Err(LeashBeaconError::MonotonicClockRegression)
+            }
+            Err(err) => Err(err),
         }
-        Ok(state)
     }
 
     /// Consulta o estado em cache do beacon `LEASH` embutido no watchdog.
@@ -1075,6 +1086,7 @@ impl WatchdogArbitrator {
     }
 
     /// Único caminho autorizado para limpar estágio/nível do watchdog e retornar para `Nominal`.
+    /// Recusa a transição de forma fail-closed se o beacon `LEASH` não estiver saudável em `now_ns`.
     pub fn operator_reset(
         &mut self,
         caller: SafetyCallerRole,
@@ -1083,6 +1095,12 @@ impl WatchdogArbitrator {
         let outcome =
             decide_estop_transition(self.safety_state, EStopEvent::OperatorReset { caller });
         if let EStopTransitionOutcome::Transitioned { next, .. } = outcome {
+            let _ = self.evaluate_and_escalate_leash(now_ns);
+            if !self.is_leash_healthy_at(now_ns) {
+                return EStopTransitionOutcome::RejectedInvalidTransition {
+                    current: self.safety_state,
+                };
+            }
             self.safety_state = next;
             let last_seq = self.watchdog.last_seq();
             let _ = self.watchdog.record_heartbeat(now_ns, last_seq);
