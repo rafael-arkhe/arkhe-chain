@@ -4322,6 +4322,7 @@ pub mod safety_lease;
 pub mod scope_enforcement;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
+pub mod warden;
 pub mod wasm_verifier;
 
 #[cfg(test)]

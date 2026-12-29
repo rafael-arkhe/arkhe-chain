@@ -600,6 +600,7 @@ pub struct CapabilityBroker<R: PolicyResolver, J: DispatchJournal, X: Capability
     agi_metrics: Option<crate::agi_gate::AgiAuthorizationMetrics>,
     constitutional_attestation: Option<crate::SignedConstitutionalAttestation>,
     authorized_bindings: std::collections::BTreeSet<(String, Digest32, Digest32)>,
+    warden: Option<Arc<dyn crate::warden::WardenCheckAddress>>,
     scope_policy: Option<ScopePolicy>,
     scope_enforcer: Option<Arc<dyn ScopeEnforcer>>,
     spt_txn_receipts: Vec<SptTxnReceipt>,
@@ -613,10 +614,62 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             agi_metrics: None,
             constitutional_attestation: None,
             authorized_bindings: std::collections::BTreeSet::new(),
+            warden: None,
             scope_policy: None,
             scope_enforcer: None,
             spt_txn_receipts: Vec::new(),
         }
+    }
+
+    pub fn with_warden(mut self, warden: Arc<dyn crate::warden::WardenCheckAddress>) -> Self {
+        self.warden = Some(warden);
+        self
+    }
+
+    /// Executa consulta pré-tool obrigatória (`R-I26`) via Warden W3 antes de despachar
+    /// a ferramenta no executor, emitindo e validando `CallToken` de vida curta (`R-I27`).
+    pub fn dispatch_tool_with_warden(
+        &mut self,
+        intent: &WorkIntent,
+        tool_address: &str,
+        grant_id: &str,
+        now_secs: u64,
+    ) -> Result<(crate::warden::CallToken, Vec<u8>), crate::warden::WardenError> {
+        let warden = self.warden.as_ref().ok_or_else(|| {
+            crate::warden::WardenError::MissingCheckAddress {
+                address: tool_address.to_string(),
+            }
+        })?;
+        let op_hex = intent.operation_id().to_hex();
+        let token = warden.check_address(tool_address, grant_id, &op_hex, now_secs)?;
+        warden.verify_call_token(Some(&token), tool_address, &op_hex, now_secs)?;
+        let receipt = self
+            .executor
+            .execute(intent)
+            .map_err(|reason| crate::warden::WardenError::DispatchExecutionFailed { reason })?;
+        Ok((token, receipt))
+    }
+
+    /// Receptor de dispatch (`R-I27`): exige e valida `CallToken` Ed25519 (presença,
+    /// assinatura, escopo, expiração e uso único anti-replay) antes de invocar o executor.
+    pub fn receive_tool_dispatch(
+        &mut self,
+        intent: &WorkIntent,
+        tool_address: &str,
+        token: Option<&crate::warden::CallToken>,
+        now_secs: u64,
+    ) -> Result<Vec<u8>, crate::warden::WardenError> {
+        let token = token.ok_or(crate::warden::WardenError::MissingCallToken)?;
+        let warden = self.warden.as_ref().ok_or_else(|| {
+            crate::warden::WardenError::MissingCheckAddress {
+                address: tool_address.to_string(),
+            }
+        })?;
+        let op_hex = intent.operation_id().to_hex();
+        warden.verify_call_token(Some(token), tool_address, &op_hex, now_secs)?;
+        self.executor
+            .execute(intent)
+            .map_err(|reason| crate::warden::WardenError::DispatchExecutionFailed { reason })
     }
 
     /// Acopla uma política P9 e um [`ScopeEnforcer`] explícito ao broker.
@@ -713,6 +766,17 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             self.gate.check_safety_pre_dispatch(intent).await
         {
             return Err(reason);
+        }
+        if let Some(warden) = &self.warden {
+            let now_secs = current_unix_secs();
+            let address = format!("tool:{}", crate::intent_action_name(&intent.intent_type));
+            let op_hex = intent.operation_id().to_hex();
+            let token = warden
+                .check_address(&address, &policy.policy_id, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
+            warden
+                .verify_call_token(Some(&token), &address, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
         }
         if !matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),
@@ -877,6 +941,17 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         proof: &ActionProof,
         trust: &Trust,
     ) -> Result<Vec<u8>, String> {
+        if let Some(warden) = &self.warden {
+            let now_secs = current_unix_secs();
+            let address = format!("tool:{}", crate::intent_action_name(&intent.intent_type));
+            let op_hex = intent.operation_id().to_hex();
+            let token = warden
+                .check_address(&address, &policy.policy_id, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
+            warden
+                .verify_call_token(Some(&token), &address, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
+        }
         if matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),
             Some(arkhe_core::formal_proof::FormalPredicate::PaymentMandate(_))
@@ -1062,6 +1137,13 @@ fn auth_nonce(intent: &WorkIntent) -> Digest32 {
     Digest32::blake3(b"AKG:BROKER:AUTH-NONCE:v1\0", &n)
 }
 
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Concurrent async counterpart to [`CapabilityBroker`] using shared `&self`
 /// references across gate verification, durable journal transactions, and
 /// host-side capability execution.
@@ -1074,6 +1156,7 @@ pub struct AsyncCapabilityBroker<
     journal: J,
     executor: X,
     agi_metrics: Option<crate::agi_gate::AgiAuthorizationMetrics>,
+    warden: Option<Arc<dyn crate::warden::WardenCheckAddress>>,
     scope_policy: Option<ScopePolicy>,
     scope_enforcer: Option<Arc<dyn ScopeEnforcer>>,
     spt_txn_receipts: std::sync::Mutex<Vec<SptTxnReceipt>>,
@@ -1088,10 +1171,16 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
             journal,
             executor,
             agi_metrics: None,
+            warden: None,
             scope_policy: None,
             scope_enforcer: None,
             spt_txn_receipts: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn with_warden(mut self, warden: Arc<dyn crate::warden::WardenCheckAddress>) -> Self {
+        self.warden = Some(warden);
+        self
     }
 
     /// Acopla uma política P9 e um [`ScopeEnforcer`] explícito ao broker assíncrono.
@@ -1117,7 +1206,6 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
             .map(|guard| guard.clone())
             .map_err(|_| "FAIL_CLOSED: lock de recibos SPT-Txn envenenado".to_string())
     }
-
     pub fn with_agi_metrics(mut self, metrics: crate::agi_gate::AgiAuthorizationMetrics) -> Self {
         self.agi_metrics = Some(metrics);
         self
@@ -1171,6 +1259,17 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
             self.gate.check_safety_pre_dispatch(intent).await
         {
             return Err(reason);
+        }
+        if let Some(warden) = &self.warden {
+            let now_secs = current_unix_secs();
+            let address = format!("tool:{}", crate::intent_action_name(&intent.intent_type));
+            let op_hex = intent.operation_id().to_hex();
+            let token = warden
+                .check_address(&address, &policy.policy_id, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
+            warden
+                .verify_call_token(Some(&token), &address, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
         }
         if !matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),
@@ -1330,6 +1429,17 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
         proof: &ActionProof,
         trust: &Trust,
     ) -> Result<Vec<u8>, String> {
+        if let Some(warden) = &self.warden {
+            let now_secs = current_unix_secs();
+            let address = format!("tool:{}", crate::intent_action_name(&intent.intent_type));
+            let op_hex = intent.operation_id().to_hex();
+            let token = warden
+                .check_address(&address, &policy.policy_id, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
+            warden
+                .verify_call_token(Some(&token), &address, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
+        }
         if matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),
             Some(arkhe_core::formal_proof::FormalPredicate::PaymentMandate(_))
