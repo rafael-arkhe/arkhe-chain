@@ -23,6 +23,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Protocol, TextIO, runtime_checkable
 from urllib.parse import parse_qsl, urlsplit
 
+from reality_compiler.canonical_ids import (
+    ACCEPTANCE_CRITERIA_IDS,
+    ACCEPTANCE_CRITERIA_MANIFEST,
+    CANONICAL_SPEC_DOCUMENT_ID,
+    INVARIANT_IDS,
+    TEST_IDS,
+    canonical_test_ids_for_criterion,
+)
+
 CONTRACT_VERSION: str = "v0.1-draft"
 API_PREFIX: str = "/reality-compiler/v1"
 
@@ -61,158 +70,52 @@ _SYNTHETIC_ORIGIN_TOKENS: frozenset[str] = frozenset(
 
 _SERVICE_SUBSYSTEM: str = "reality_compiler.service_cli"
 
-# Catálogo normativo RC-AC01..RC-AC25: (id, título, subsistema, símbolos requeridos)
-_COMPLIANCE_CRITERIA_SPECS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
-    (
-        "RC-AC01",
-        "Separação epistêmica estrita e bloqueio de promoção silenciosa (RC-I01)",
-        "reality_compiler.ir_contracts",
-        ("EpistemicParser",),
-    ),
-    (
-        "RC-AC02",
-        "Bloqueio de rotulagem de dados sintéticos como observação ou evidência (RC-I02)",
-        "reality_compiler.ir_contracts",
-        ("EpistemicParser",),
-    ),
-    (
-        "RC-AC03",
-        "Imutabilidade e digest SHA-256 de observações brutas no ObservationGateway (RC-I03)",
-        "reality_compiler.ir_contracts",
-        ("ObservationGateway",),
-    ),
-    (
-        "RC-AC04",
-        "Análise dimensional SI e propagação de incerteza em primeira ordem (RC-I04)",
-        "reality_compiler.ir_contracts",
-        ("ObservationGateway", "EpistemicParser"),
-    ),
-    (
-        "RC-AC05",
-        "Isolamento explícito de extensões ontológicas e validação estrutural SHACL (RC-I05)",
-        "reality_compiler.ir_contracts",
-        ("EpistemicParser",),
-    ),
-    (
-        "RC-AC06",
-        "Canonicalização determinística RFC 8785 JCS, PROV-DM e RO-Crate 1.3 (RC-I06)",
-        "reality_compiler.ir_contracts",
-        ("ObservationGateway",),
-    ),
-    (
-        "RC-AC07",
-        "Separação causal entre consulta observacional e intervencionista P(Y|do(X)) (RC-I07)",
-        "reality_compiler.compiler_engine",
-        ("HypothesisGenerator",),
-    ),
-    (
-        "RC-AC08",
-        "Exigência fail-closed de critérios explícitos de falsificabilidade (RC-I08)",
-        "reality_compiler.compiler_engine",
-        ("HypothesisGenerator",),
-    ),
-    (
-        "RC-AC09",
-        "Descoberta simbólica multiobjetivo com preservação da fronteira de Pareto (RC-I09)",
-        "reality_compiler.compiler_engine",
-        ("VerifiedCompiler",),
-    ),
-    (
-        "RC-AC10",
-        "Compilação verificada com TransformationReceipt SHA-256 e relatório VVUQ (RC-I10)",
-        "reality_compiler.compiler_engine",
-        ("VerifiedCompiler",),
-    ),
-    (
-        "RC-AC11",
-        "Separação entre simulação sintética (PREDICTION) e execução física (RC-I11)",
-        "reality_compiler.compiler_engine",
-        ("ExecutionEngine",),
-    ),
-    (
-        "RC-AC12",
-        "Isolamento de holdout selado com commitment SHA-256 e rotação de token (RC-I12)",
+# Mapeamento de subsistema e símbolos requeridos para cada critério canônico RC-AC01..RC-AC25
+_CRITERION_SUBSYSTEM_BINDINGS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "RC-AC01": ("reality_compiler.ir_contracts", ("EpistemicParser",)),
+    "RC-AC02": ("reality_compiler.ir_contracts", ("EpistemicParser",)),
+    "RC-AC03": ("reality_compiler.ir_contracts", ("ObservationGateway",)),
+    "RC-AC04": ("reality_compiler.ir_contracts", ("ObservationGateway", "EpistemicParser")),
+    "RC-AC05": ("reality_compiler.ir_contracts", ("EpistemicParser",)),
+    "RC-AC06": ("reality_compiler.ir_contracts", ("ObservationGateway", "EpistemicParser")),
+    "RC-AC07": ("reality_compiler.compiler_engine", ("HypothesisGenerator",)),
+    "RC-AC08": ("reality_compiler.compiler_engine", ("HypothesisGenerator",)),
+    "RC-AC09": ("reality_compiler.compiler_engine", ("VerifiedCompiler",)),
+    "RC-AC10": ("reality_compiler.compiler_engine", ("VerifiedCompiler",)),
+    "RC-AC11": ("reality_compiler.compiler_engine", ("VerifiedCompiler",)),
+    "RC-AC12": ("reality_compiler.compiler_engine", ("ExecutionEngine",)),
+    "RC-AC13": ("reality_compiler.compiler_engine", ("ExecutionEngine",)),
+    "RC-AC14": ("reality_compiler.evaluation_revision", ("TheoryRevisionEngine",)),
+    "RC-AC15": ("reality_compiler.evaluation_revision", ("SealedHoldoutVault",)),
+    "RC-AC16": ("reality_compiler.evaluation_revision", ("NegativeEvidenceLedger",)),
+    "RC-AC17": ("reality_compiler.evaluation_revision", ("run_rc_lab_001",)),
+    "RC-AC18": (_SERVICE_SUBSYSTEM, ("RealityCompilerService", "RealityCompilerHTTPServer")),
+    "RC-AC19": ("reality_compiler.evaluation_revision", ("TheoryRevisionEngine",)),
+    "RC-AC20": ("reality_compiler.compiler_engine", ("ExecutionEngine",)),
+    "RC-AC21": ("reality_compiler.evaluation_revision", ("TheoryRevisionEngine",)),
+    "RC-AC22": ("reality_compiler.ir_contracts", ("EpistemicParser",)),
+    "RC-AC23": ("reality_compiler.evaluation_revision", ("TheoryRevisionEngine",)),
+    "RC-AC24": (_SERVICE_SUBSYSTEM, ("evaluate_readiness",)),
+    "RC-AC25": (
         "reality_compiler.evaluation_revision",
-        ("SealedHoldoutVault",),
+        ("NegativeEvidenceLedger", "TheoryRevisionEngine"),
     ),
+}
+
+# Catálogo normativo sincronizado 1:1 com canonical_ids.ACCEPTANCE_CRITERIA_MANIFEST:
+# (criterion_id, statement, subsystem, required_symbols, invariant_ids, test_ids)
+_COMPLIANCE_CRITERIA_SPECS: tuple[
+    tuple[str, str, str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...
+] = tuple(
     (
-        "RC-AC13",
-        "Preservação append-only encadeada por SHA-256 de evidências negativas (RC-I13)",
-        "reality_compiler.evaluation_revision",
-        ("NegativeEvidenceLedger",),
-    ),
-    (
-        "RC-AC14",
-        "Ciclo explícito e auditável de revisão de teorias RD-01..RD-04 (RC-I14)",
-        "reality_compiler.evaluation_revision",
-        ("TheoryRevisionEngine",),
-    ),
-    (
-        "RC-AC15",
-        "Separação normativa entre prova formal de software e validade empírica (RC-I15)",
-        "reality_compiler.evaluation_revision",
-        ("TheoryRevisionEngine",),
-    ),
-    (
-        "RC-AC16",
-        "Disciplina epistêmica tau na extensão de pesquisa cognitiva (RC-I16)",
-        "reality_compiler.evaluation_revision",
-        ("TheoryRevisionEngine",),
-    ),
-    (
-        "RC-AC17",
-        "Reprodutibilidade ponta-a-ponta do laboratório canônico RC-LAB-001",
-        "reality_compiler.evaluation_revision",
-        ("run_rc_lab_001",),
-    ),
-    (
-        "RC-AC18",
-        "Superfície HTTP /reality-compiler/v1 operacional em Python 3.12 stdlib",
-        _SERVICE_SUBSYSTEM,
-        ("RealityCompilerService", "RealityCompilerHTTPServer"),
-    ),
-    (
-        "RC-AC19",
-        "Endpoint /reality-compiler/v1/health com inventário de subsistemas e versão v0.1-draft",
-        _SERVICE_SUBSYSTEM,
-        ("RealityCompilerService", "discover_subsystems"),
-    ),
-    (
-        "RC-AC20",
-        "Autorização física fail-closed via ActionGateAuthorization sem arbitrar verdade científica",
-        "reality_compiler.compiler_engine",
-        ("ExecutionEngine",),
-    ),
-    (
-        "RC-AC21",
-        "Bloqueio fail-closed de promoção empírica apenas por prova formal de software sem holdout",
-        "reality_compiler.evaluation_revision",
-        ("TheoryRevisionEngine",),
-    ),
-    (
-        "RC-AC22",
-        "Canonicalização JSON determinística e digest SHA-256 na borda HTTP de ingestão",
-        _SERVICE_SUBSYSTEM,
-        ("RealityCompilerService",),
-    ),
-    (
-        "RC-AC23",
-        "CLI executável python -m reality_compiler.service_cli com códigos de saída determinísticos",
-        _SERVICE_SUBSYSTEM,
-        ("build_arg_parser", "main"),
-    ),
-    (
-        "RC-AC24",
-        "Adaptador opcional lazy build_fastapi_app sem dependência obrigatória em runtime stdlib",
-        _SERVICE_SUBSYSTEM,
-        ("build_fastapi_app",),
-    ),
-    (
-        "RC-AC25",
-        "Portão de prontidão FREEZE_NOT_AUTHORIZED fail-closed sem mascarar ausência de subsistemas",
-        _SERVICE_SUBSYSTEM,
-        ("evaluate_readiness",),
-    ),
+        spec.criterion_id,
+        spec.statement,
+        _CRITERION_SUBSYSTEM_BINDINGS[spec.criterion_id][0],
+        _CRITERION_SUBSYSTEM_BINDINGS[spec.criterion_id][1],
+        spec.invariant_ids,
+        canonical_test_ids_for_criterion(spec.criterion_id),
+    )
+    for spec in ACCEPTANCE_CRITERIA_MANIFEST
 )
 
 
@@ -412,6 +315,8 @@ class ComplianceCheckResult:
     subsystem: str
     status: ComplianceStatus
     rationale: str
+    invariant_ids: tuple[str, ...] = ()
+    test_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa o resultado do critério para dicionário JSON-safe."""
@@ -419,6 +324,8 @@ class ComplianceCheckResult:
             "criterion_id": self.criterion_id,
             "title": self.title,
             "subsystem": self.subsystem,
+            "invariant_ids": list(self.invariant_ids),
+            "test_ids": list(self.test_ids),
             "status": self.status.value,
             "rationale": self.rationale,
         }
@@ -443,6 +350,10 @@ class ReadinessReport:
         pass_count = sum(1 for c in self.checks if c.status is ComplianceStatus.PASS)
         return {
             "contract_version": self.contract_version,
+            "canonical_spec_document_id": CANONICAL_SPEC_DOCUMENT_ID,
+            "canonical_invariant_ids": list(INVARIANT_IDS),
+            "canonical_test_ids": list(TEST_IDS),
+            "canonical_criteria_ids": list(ACCEPTANCE_CRITERIA_IDS),
             "verdict": self.verdict.value,
             "total_criteria": len(self.checks),
             "passed_criteria": pass_count,
@@ -588,7 +499,14 @@ def evaluate_readiness(
     service_globals = globals()
 
     checks: list[ComplianceCheckResult] = []
-    for criterion_id, title, subsystem_name, required_symbols in _COMPLIANCE_CRITERIA_SPECS:
+    for (
+        criterion_id,
+        title,
+        subsystem_name,
+        required_symbols,
+        invariant_ids,
+        test_ids,
+    ) in _COMPLIANCE_CRITERIA_SPECS:
         if subsystem_name == _SERVICE_SUBSYSTEM:
             missing_local = [sym for sym in required_symbols if sym not in service_globals]
             if missing_local:
@@ -597,6 +515,8 @@ def evaluate_readiness(
                         criterion_id=criterion_id,
                         title=title,
                         subsystem=subsystem_name,
+                        invariant_ids=invariant_ids,
+                        test_ids=test_ids,
                         status=ComplianceStatus.FAIL,
                         rationale=(
                             f"Símbolos locais ausentes em {_SERVICE_SUBSYSTEM}: "
@@ -610,6 +530,8 @@ def evaluate_readiness(
                         criterion_id=criterion_id,
                         title=title,
                         subsystem=subsystem_name,
+                        invariant_ids=invariant_ids,
+                        test_ids=test_ids,
                         status=ComplianceStatus.PASS,
                         rationale=(
                             f"Superfície {_SERVICE_SUBSYSTEM} verificada com "
@@ -627,6 +549,8 @@ def evaluate_readiness(
                     criterion_id=criterion_id,
                     title=title,
                     subsystem=subsystem_name,
+                    invariant_ids=invariant_ids,
+                    test_ids=test_ids,
                     status=ComplianceStatus.MISSING_SUBSYSTEM,
                     rationale=(
                         f"FAIL_CLOSED: subsistema '{subsystem_name}' indisponível ({detail}); "
@@ -644,6 +568,8 @@ def evaluate_readiness(
                     criterion_id=criterion_id,
                     title=title,
                     subsystem=subsystem_name,
+                    invariant_ids=invariant_ids,
+                    test_ids=test_ids,
                     status=ComplianceStatus.FAIL,
                     rationale=(
                         f"FAIL_CLOSED: subsistema '{subsystem_name}' incompleto; "
@@ -658,6 +584,8 @@ def evaluate_readiness(
                 criterion_id=criterion_id,
                 title=title,
                 subsystem=subsystem_name,
+                invariant_ids=invariant_ids,
+                test_ids=test_ids,
                 status=ComplianceStatus.PASS,
                 rationale=(
                     f"Subsistema '{subsystem_name}' disponível com símbolos "
@@ -1014,7 +942,7 @@ class Wave1DynamicBackend:
         if isinstance(requested_vvuq, str) and requested_vvuq.strip().upper() == "FAILED":
             raise EpistemicRejectionError(
                 f"FAIL_CLOSED: compilação do modelo '{model_id}' bloqueada porque "
-                "vvuq_status=FAILED (RC-I10).",
+                "vvuq_status=FAILED (RC-I06).",
                 error_code="VVUQ_VERIFICATION_FAILED",
                 details={"model_id": model_id, "vvuq_status": "FAILED"},
             )
@@ -1131,18 +1059,18 @@ class Wave1DynamicBackend:
                 "Limiares inválidos: exige 0 <= verification_rmse_threshold <= falsification_rmse_threshold."
             )
 
-        # RC-I12 / RC-I15 / RC-AC21: prova formal de software nunca promove validade empírica sem holdout.
+        # RC-I03 / RC-I08 / RC-I15 / RC-AC21: prova formal de software nunca promove validade empírica sem holdout.
         if holdout_evidence is None or not isinstance(holdout_evidence, Mapping):
             raise EpistemicRejectionError(
                 "FAIL_CLOSED: prova formal de software "
                 f"({software_formal_proof}) não pode promover validade empírica de "
                 f"'{hypothesis_id}' sem evidência empírica independente em holdout selado "
-                "(RC-I12/RC-I15/RC-AC21).",
+                "(RC-I03/RC-I08/RC-I15/RC-AC21).",
                 error_code="EMPIRICAL_CONFLATION_BLOCKED",
                 details={
                     "hypothesis_id": hypothesis_id,
                     "software_formal_proof": software_formal_proof,
-                    "invariants": ["RC-I12", "RC-I15", "RC-AC21"],
+                    "invariants": ["RC-I03", "RC-I08", "RC-I15", "RC-AC21"],
                 },
             )
 
@@ -1167,7 +1095,7 @@ class Wave1DynamicBackend:
             raise EpistemicRejectionError(
                 "FAIL_CLOSED: evidência empírica de holdout incompleta ou sem ancoragem "
                 "criptográfica (sample_count, rmse, holdout_commitment_sha256, audit_token_hash) "
-                "(RC-I12/RC-I15/RC-AC21).",
+                "(RC-I03/RC-I08/RC-I15/RC-AC21).",
                 error_code="EMPIRICAL_CONFLATION_BLOCKED",
                 details={"hypothesis_id": hypothesis_id},
             )
