@@ -1,20 +1,122 @@
 use crate::{EndpointPolicy, Error};
 use futures_util::{future::join_all, SinkExt, StreamExt};
 use nostr::Event;
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
-use std::{collections::HashSet, net::SocketAddr, time::Duration};
+use std::{
+    collections::HashSet,
+    fmt,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
+use tokio::net::TcpStream;
 use tokio_tungstenite::{
-    connect_async_with_config,
+    client_async_tls_with_config,
     tungstenite::{protocol::WebSocketConfig, Message},
 };
 use url::Url;
+
+/// Guardião F0.1 que percorre o documento JSON inteiro rejeitando chaves duplicadas
+/// em qualquer nível de aninhamento antes da materialização de `serde_json::Value`.
+struct DuplicateKeyGuard<'a>(&'a mut Option<String>);
+
+impl<'de> DeserializeSeed<'de> for DuplicateKeyGuard<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DuplicateKeyGuard<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("qualquer valor JSON válido sem chaves duplicadas")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element_seed(DuplicateKeyGuard(self.0))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut seen = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key.clone()) {
+                *self.0 = Some(key);
+                return Err(de::Error::custom("chave JSON duplicada"));
+            }
+            map.next_value_seed(DuplicateKeyGuard(self.0))?;
+        }
+        Ok(())
+    }
+}
 
 /// Valida todos os `SocketAddr` retornados pela resolução DNS de um relay Nostr
 /// contra a política de egresso anti-SSRF (fail-closed se vazio ou qualquer IP bloqueado).
 pub fn validate_resolved_relay_addrs(
     addrs: Vec<SocketAddr>,
-    _policy: EndpointPolicy,
+    policy: EndpointPolicy,
 ) -> Result<Vec<SocketAddr>, Error> {
+    if addrs.is_empty() {
+        return Err(Error::InvalidInput);
+    }
+    for addr in &addrs {
+        if arkhe_core::egress::validate_outbound_ip(addr.ip(), policy.allow_cleartext_loopback)
+            .is_err()
+        {
+            return Err(Error::InvalidInput);
+        }
+    }
     Ok(addrs)
 }
 
@@ -24,18 +126,32 @@ pub async fn resolve_and_validate_relay_addrs(
     relay: &Url,
     policy: EndpointPolicy,
 ) -> Result<Vec<SocketAddr>, Error> {
+    if !policy.allows(relay, true) {
+        return Err(Error::InvalidInput);
+    }
     let host = relay.host_str().ok_or(Error::InvalidInput)?;
     let port = relay.port_or_known_default().ok_or(Error::InvalidInput)?;
-    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(Error::Io)?
-        .collect();
+    let ip_candidate = host.trim_start_matches('[').trim_end_matches(']');
+    let resolved: Vec<SocketAddr> = if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        tokio::net::lookup_host((host, port))
+            .await
+            .map_err(Error::Io)?
+            .collect()
+    };
     validate_resolved_relay_addrs(resolved, policy)
 }
 
 /// Faz o parsing de um frame JSON recebido de relay Nostr em modo estrito F0.1,
 /// rejeitando chaves JSON duplicadas em qualquer nível antes da conversão para `nostr::Event`.
 pub fn parse_strict_relay_json(raw: &str) -> Result<Value, Error> {
+    let mut duplicate_key = None;
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let scan = DuplicateKeyGuard(&mut duplicate_key).deserialize(&mut deserializer);
+    if duplicate_key.is_some() || scan.is_err() || deserializer.end().is_err() {
+        return Err(Error::InvalidInput);
+    }
     serde_json::from_str::<Value>(raw).map_err(|_| Error::InvalidInput)
 }
 
@@ -186,9 +302,16 @@ impl NostrDiscovery {
             let config = WebSocketConfig::default()
                 .max_message_size(Some(64 * 1024))
                 .max_frame_size(Some(64 * 1024));
-            let (mut socket, _) = connect_async_with_config(relay.as_str(), Some(config), false)
+            let validated_addrs = resolve_and_validate_relay_addrs(relay, self.policy)
                 .await
                 .map_err(|_| ())?;
+            let stream = TcpStream::connect(validated_addrs.as_slice())
+                .await
+                .map_err(|_| ())?;
+            let (mut socket, _) =
+                client_async_tls_with_config(relay.as_str(), stream, Some(config), None)
+                    .await
+                    .map_err(|_| ())?;
             socket
                 .send(Message::Text(
                     json!([
@@ -218,7 +341,7 @@ impl NostrDiscovery {
                 let Message::Text(text) = message else {
                     continue;
                 };
-                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                let Ok(value) = parse_strict_relay_json(&text) else {
                     result.rejected_events += 1;
                     continue;
                 };
