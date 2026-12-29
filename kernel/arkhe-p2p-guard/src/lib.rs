@@ -22,6 +22,17 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
+pub mod quarantine;
+
+#[cfg(feature = "libp2p")]
+pub use quarantine::GuardAdmissionPolicy;
+pub use quarantine::{
+    BroadcastRevocationBroadcaster, DenyAllQuarantineStore, InMemoryQuarantineStore,
+    NoopRevocationBroadcaster, PeerQuarantineManager, QuarantineDecision, QuarantineError,
+    QuarantinePolicy, QuarantineRecord, QuarantineStore, RevocationBroadcaster, RevocationSignal,
+    ViolationKind,
+};
+
 const DEFAULT_RATE_LIMIT_MAX_BUCKETS: usize = 16_384;
 const RATE_LIMIT_SHARD_COUNT: usize = 16;
 const DEFAULT_MAX_SNAPSHOT_FUTURE_SKEW_SECS: u64 = 30;
@@ -51,6 +62,8 @@ pub struct P2pGuardPolicy {
     pub replay_max_entries: usize,
     pub replay_max_age_secs: u64,
     pub replay_max_future_skew_secs: u64,
+    #[serde(default)]
+    pub quarantine: QuarantinePolicy,
 }
 
 impl Default for P2pGuardPolicy {
@@ -69,6 +82,7 @@ impl Default for P2pGuardPolicy {
             replay_max_entries: 10_000,
             replay_max_age_secs: 300,
             replay_max_future_skew_secs: 30,
+            quarantine: QuarantinePolicy::default(),
         }
     }
 }
@@ -180,6 +194,15 @@ pub enum PeerAdmissionError {
     },
     #[error("par ainda em período probatório: {peer_id}")]
     InProbation { peer_id: String },
+    #[error("par em quarentena até {banned_until_unix_secs} ({violations} violações, motivo: {reason}): {peer_id}")]
+    Quarantined {
+        peer_id: String,
+        banned_until_unix_secs: u64,
+        violations: u32,
+        reason: String,
+    },
+    #[error("armazenamento de quarentena indisponível (fail-closed): {reason}")]
+    QuarantineStoreUnavailable { reason: String },
     #[error("par rejeitado pela política de admissão: {reason}")]
     Denied { reason: String },
 }

@@ -3090,6 +3090,176 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 [],
             )
 
+    def test_cli_main_resolves_canonical_repo_root_for_satellite_arkhe_core_ancestry(self) -> None:
+        """Executa main() para satélite quadratic-agi resolvendo canonical_repo_root via --upstream-repo-dir e .git do registro."""
+        import contextlib
+        import io
+        import json
+
+        git_env = {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            canonical_root = tmp_path / "arkhe-chain-checkout"
+            canonical_root.mkdir()
+            subprocess.run(
+                ["git", "-C", str(canonical_root), "init", "-b", "main"],
+                check=True,
+                capture_output=True,
+            )
+
+            def _commit(content: str, msg: str) -> str:
+                (canonical_root / "README.md").write_text(content, encoding="utf-8")
+                subprocess.run(
+                    ["git", "-C", str(canonical_root), "add", "README.md"],
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    ["git", "-C", str(canonical_root), "commit", "-m", msg],
+                    check=True,
+                    capture_output=True,
+                    env=git_env,
+                )
+                return subprocess.check_output(
+                    ["git", "-C", str(canonical_root), "rev-parse", "HEAD"],
+                    text=True,
+                ).strip()
+
+            older_rev = _commit("older\n", "older")
+            min_core_rev = _commit("min\n", "min")
+            descendant_rev = _commit("descendant\n", "descendant")
+            orphan_rev = "deadbeef" * 5
+
+            # Preparar satélite rafael-arkhe/quadratic-agi com locales e docs/ARCHITECTURE.md válidos.
+            sat_root = tmp_path / "quadratic-agi"
+            (sat_root / "locales").mkdir(parents=True)
+            (sat_root / "docs").mkdir(parents=True)
+
+            pt_catalog: dict[str, str] = {}
+            en_catalog: dict[str, str] = {}
+            arch_lines = [check_architecture_registry.ARCH_SECTION_START, ""]
+            for inv_id in check_architecture_registry.EXPECTED_INVARIANT_IDS:
+                pt_catalog[f"invariant.{inv_id}.title"] = f"Título {inv_id}"
+                pt_catalog[f"invariant.{inv_id}.description"] = f"Descrição {inv_id}"
+                en_catalog[f"invariant.{inv_id}.title"] = f"Title {inv_id}"
+                en_catalog[f"invariant.{inv_id}.description"] = f"Description {inv_id}"
+                arch_lines.append(f"- **{inv_id} (Nome)**: Descrição canônica.")
+            arch_section = "\n".join(arch_lines) + "\n"
+            arch_full = (
+                arch_section
+                + check_architecture_registry.ARCH_SECTION_END_MARKER
+                + "\nFim.\n"
+            )
+
+            (sat_root / "locales/pt-BR.json").write_text(
+                json.dumps(pt_catalog, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            (sat_root / "locales/en-US.json").write_text(
+                json.dumps(en_catalog, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            (sat_root / "docs/ARCHITECTURE.md").write_text(arch_full, encoding="utf-8")
+
+            pt_sha = check_architecture_registry.canonical_json_sha256(pt_catalog)
+            en_sha = check_architecture_registry.canonical_json_sha256(en_catalog)
+            arch_sha = hashlib.sha256(arch_section.encode("utf-8")).hexdigest()
+
+            registry_file = canonical_root / "architecture-registry.toml"
+            registry_file.write_text(
+                "[registry]\n"
+                "schema_version = 1\n"
+                'canonical_source = "rafael-arkhe/arkhe-chain"\n'
+                'canonical_registry_path = "architecture-registry.toml"\n\n'
+                "[toolchain.solidity]\n"
+                'foundry_version = "v1.0.0"\n'
+                f'foundry_sha256 = "{"b" * 64}"\n'
+                'solc_version = "0.8.28"\n'
+                'evm_version = "cancun"\n\n'
+                "[reserved_solidity_subtrees.core]\n"
+                'owner_repo = "rafael-arkhe/arkhe-chain"\n'
+                'canonical_path = "contracts"\n\n'
+                "[reserved_solidity_contracts.Dummy]\n"
+                'owner_repo = "rafael-arkhe/arkhe-chain"\n'
+                'canonical_subtree = "contracts"\n'
+                'canonical_path = "contracts/Dummy.sol"\n\n'
+                "[reserved_crates.arkhe-core]\n"
+                'owner_repo = "rafael-arkhe/arkhe-chain"\n'
+                'canonical_path = "kernel/arkhe-core"\n'
+                f'min_rev = "{min_core_rev}"\n\n'
+                '[workspaces."rafael-arkhe/quadratic-agi"]\n'
+                'root = "."\n'
+                "ci_workflows = []\n"
+                "exceptions = []\n\n"
+                "[constitutional_manifest]\n"
+                'version = "1.0.0"\n'
+                'canonical_repo = "rafael-arkhe/arkhe-chain"\n'
+                'canonical_path = "formal/constitutional_invariants.json"\n'
+                f'sha256 = "{"a" * 64}"\n'
+                f'pt_br_invariants_sha256 = "{pt_sha}"\n'
+                f'en_us_invariants_sha256 = "{en_sha}"\n'
+                f'architecture_spec_sha256 = "{arch_sha}"\n'
+                f'min_arkhe_core_rev = "{min_core_rev}"\n',
+                encoding="utf-8",
+            )
+
+            def _write_cargo(rev: str) -> None:
+                (sat_root / "Cargo.toml").write_text(
+                    '[package]\nname = "quadratic-agi-consumer"\nversion = "0.1.0"\n\n'
+                    "[dependencies]\n"
+                    'arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain", '
+                    f'rev = "{rev}" }}\n',
+                    encoding="utf-8",
+                )
+
+            def _run_main(extra_args: list[str]) -> tuple[int, str, str]:
+                out = io.StringIO()
+                err = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = check_architecture_registry.main(
+                        [
+                            "--repo-root",
+                            str(sat_root),
+                            "--repo",
+                            "rafael-arkhe/quadratic-agi",
+                            "--registry",
+                            str(registry_file),
+                            *extra_args,
+                        ]
+                    )
+                return rc, out.getvalue(), err.getvalue()
+
+            # 1. Descendente válido de min_arkhe_core_rev com --upstream-repo-dir deve passar (EXIT=0).
+            _write_cargo(descendant_rev)
+            rc_ok, _out_ok, err_ok = _run_main(
+                ["--upstream-repo-dir", f"rafael-arkhe/arkhe-chain={canonical_root}"]
+            )
+            self.assertEqual(rc_ok, 0, msg=err_ok)
+
+            # 2. Descendente válido também deve passar apenas com .git em registry_path.parent (sem --upstream-repo-dir).
+            rc_fallback, _out_fb, err_fb = _run_main([])
+            self.assertEqual(rc_fallback, 0, msg=err_fb)
+
+            # 3. Revisões não-descendente (older_rev) e órfã (orphan_rev) devem falhar fechado (EXIT=1).
+            for label, bad_rev in (("nao-descendente", older_rev), ("orfao", orphan_rev)):
+                with self.subTest(case=label):
+                    _write_cargo(bad_rev)
+                    rc_bad, _out_bad, err_bad = _run_main(
+                        ["--upstream-repo-dir", f"rafael-arkhe/arkhe-chain={canonical_root}"]
+                    )
+                    self.assertEqual(rc_bad, 1, msg=f"Esperado EXIT=1 para {label}")
+                    self.assertIn("pino obsoleto ou divergente de arkhe-core", err_bad)
+
+
+def test_cli_main_resolves_canonical_repo_root_for_satellite_arkhe_core_ancestry() -> None:
+    """Wrapper de nível de módulo para invocação direta via pytest."""
+    CheckArchitectureRegistryTests(
+        "test_cli_main_resolves_canonical_repo_root_for_satellite_arkhe_core_ancestry"
+    ).test_cli_main_resolves_canonical_repo_root_for_satellite_arkhe_core_ancestry()
+
 
 def test_rejects_git_suffix_in_cargo_toml_and_duplicate_crates_in_cargo_lock() -> None:
     """Wrapper de nível de módulo para invocação direta via pytest."""
