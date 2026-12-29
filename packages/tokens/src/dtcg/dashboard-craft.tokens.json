@@ -1,6 +1,6 @@
 {
   "$schema": "https://design-tokens.github.io/community-group/format/",
-  "$description": "Contrato canônico anti-AI-slop (SLOP-I1..I28, SLOP-G0..G6 e slop_audit_report.yaml) para dashboards técnicos e data-viz no ecossistema Arkhe.",
+  "$description": "Contrato canônico anti-AI-slop (SLOP-I1..I32, SLOP-G0..G6 e slop_audit_report.yaml) para dashboards técnicos e data-viz no ecossistema Arkhe.",
   "motion": {
     "duration": {
       "instant": {
@@ -184,6 +184,26 @@
         "@chakra-ui/react",
         "bootstrap",
         "semantic-ui-react"
+      ],
+      "macosTrafficLightHexCodes": [
+        "ff5f56",
+        "ffbd2e",
+        "27c93f",
+        "ff5f57",
+        "febc2e",
+        "28c840"
+      ],
+      "maxHeroDecorativeParticles": 10,
+      "maxReadmeToCodeRatio": 1.0,
+      "maxStaticModelCatalogEntries": 25,
+      "forbiddenUnsubstantiatedClaims": [
+        "beats tailwind",
+        "better than tailwind",
+        "replaces tailwind",
+        "supera o tailwind",
+        "replaces your os",
+        "replaces the os",
+        "substitui o sistema operacional"
       ]
     },
     "invariants": [
@@ -438,6 +458,42 @@
         "severity": "P0",
         "weight": 10,
         "description": "Tell Score (0–100) estritamente dentro do limiar de CI."
+      },
+      {
+        "id": "SLOP-I29",
+        "dimension": "layout",
+        "gate": "SLOP-G3",
+        "rejectionCode": "REJECTED_COSMETIC_COSPLAY",
+        "severity": "P0",
+        "weight": 10,
+        "description": "Proibição de cosmética excessiva (partículas/canvas decorativo/glow na primeira dobra) e desktop-cosplay (traffic lights macOS ou pseudo-OS window chrome sem funcionalidade real)."
+      },
+      {
+        "id": "SLOP-I30",
+        "dimension": "ownership",
+        "gate": "SLOP-G6",
+        "rejectionCode": "REJECTED_PROSE_EXCEEDS_CODE",
+        "severity": "P0",
+        "weight": 10,
+        "description": "Proibição de README/docs inflados (README/docs LOC > código executável LOC sem cobertura de testes correspondente)."
+      },
+      {
+        "id": "SLOP-I31",
+        "dimension": "fragmentation",
+        "gate": "SLOP-G6",
+        "rejectionCode": "REJECTED_FACADE_SURFACE",
+        "severity": "P0",
+        "weight": 10,
+        "description": "Proibição de superfícies de fachada e wrappers sem consumidor real ou teste executável (catálogos estáticos inflados de modelos, scaffolds Three.js de fase única, multi-agente decorativo e wrappers PDF-only)."
+      },
+      {
+        "id": "SLOP-I32",
+        "dimension": "ownership",
+        "gate": "SLOP-G6",
+        "rejectionCode": "REJECTED_UNVERIFIED_CLAIM",
+        "severity": "P0",
+        "weight": 12,
+        "description": "Proibição de alegações epistêmicas e métricas não-verificadas em UI/README sem artefato reproduzível (ex.: 3000% em backtest/APY, 'beats Tailwind', 'replaces your OS')."
       }
     ],
     "gates": [
@@ -466,7 +522,7 @@
         "id": "SLOP-G3",
         "name": "Estrutura: Shape Lock, escala 8-pt, sem nested cards",
         "rejectionCode": "REJECTED_STRUCTURE_SLOP",
-        "invariants": ["SLOP-I12", "SLOP-I13", "SLOP-I14", "SLOP-I15"],
+        "invariants": ["SLOP-I12", "SLOP-I13", "SLOP-I14", "SLOP-I15", "SLOP-I29"],
         "verdictOnFail": "FAIL_STRUCTURE"
       },
       {
@@ -487,7 +543,7 @@
         "id": "SLOP-G6",
         "name": "Tell Score abaixo do limiar & sem fragmentação",
         "rejectionCode": "REJECTED_SLOP_THRESHOLD",
-        "invariants": ["SLOP-I24", "SLOP-I25", "SLOP-I26", "SLOP-I27", "SLOP-I28"],
+        "invariants": ["SLOP-I24", "SLOP-I25", "SLOP-I26", "SLOP-I27", "SLOP-I28", "SLOP-I30", "SLOP-I31", "SLOP-I32"],
         "verdictOnFail": "FAIL_SLOP"
       }
     ],

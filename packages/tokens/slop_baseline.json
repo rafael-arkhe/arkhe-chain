@@ -24,7 +24,11 @@
     "competing_libs": 0,
     "sparkles": 0,
     "em_dashes": 0,
-    "arrow_labels": 0
+    "arrow_labels": 0,
+    "cosmetic_cosplay": 0,
+    "prose_exceeds_code": 0,
+    "facade_surfaces": 0,
+    "unverified_claims": 0
   },
   "targets": {
     "apps/arkhe-intra": {
@@ -50,7 +54,11 @@
         "competing_libs": 0,
         "sparkles": 0,
         "em_dashes": 0,
-        "arrow_labels": 0
+        "arrow_labels": 0,
+        "cosmetic_cosplay": 0,
+        "prose_exceeds_code": 0,
+        "facade_surfaces": 0,
+        "unverified_claims": 0
       }
     },
     "apps/arkhe-enterprise": {
@@ -76,7 +84,11 @@
         "competing_libs": 0,
         "sparkles": 0,
         "em_dashes": 0,
-        "arrow_labels": 0
+        "arrow_labels": 0,
+        "cosmetic_cosplay": 0,
+        "prose_exceeds_code": 0,
+        "facade_surfaces": 0,
+        "unverified_claims": 0
       }
     },
     "apps/arkhe-govtech": {
@@ -102,7 +114,11 @@
         "competing_libs": 0,
         "sparkles": 0,
         "em_dashes": 0,
-        "arrow_labels": 0
+        "arrow_labels": 0,
+        "cosmetic_cosplay": 0,
+        "prose_exceeds_code": 0,
+        "facade_surfaces": 0,
+        "unverified_claims": 0
       }
     },
     "apps/preflight": {
@@ -128,7 +144,11 @@
         "competing_libs": 0,
         "sparkles": 0,
         "em_dashes": 0,
-        "arrow_labels": 0
+        "arrow_labels": 0,
+        "cosmetic_cosplay": 0,
+        "prose_exceeds_code": 0,
+        "facade_surfaces": 0,
+        "unverified_claims": 0
       }
     },
     "apps/melodic-lab": {
@@ -154,7 +174,11 @@
         "competing_libs": 0,
         "sparkles": 0,
         "em_dashes": 0,
-        "arrow_labels": 0
+        "arrow_labels": 0,
+        "cosmetic_cosplay": 0,
+        "prose_exceeds_code": 0,
+        "facade_surfaces": 0,
+        "unverified_claims": 0
       }
     },
     "apps/chladni-dashboard": {
@@ -180,7 +204,11 @@
         "competing_libs": 0,
         "sparkles": 0,
         "em_dashes": 0,
-        "arrow_labels": 0
+        "arrow_labels": 0,
+        "cosmetic_cosplay": 0,
+        "prose_exceeds_code": 0,
+        "facade_surfaces": 0,
+        "unverified_claims": 0
       }
     },
     "packages/preflight-a11y": {
@@ -206,7 +234,11 @@
         "competing_libs": 0,
         "sparkles": 0,
         "em_dashes": 0,
-        "arrow_labels": 0
+        "arrow_labels": 0,
+        "cosmetic_cosplay": 0,
+        "prose_exceeds_code": 0,
+        "facade_surfaces": 0,
+        "unverified_claims": 0
       }
     }
   }

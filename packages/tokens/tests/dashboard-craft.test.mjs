@@ -420,7 +420,7 @@ function collectCleanRealAppSnapshot(mod, contract, tokensCss) {
   };
 }
 
-test('especificação formal anti-slop expõe 8 dimensões, 28 invariantes SLOP-I1..I28, 7 gates SLOP-G0..G6 e hash determinístico', async () => {
+test('especificação formal anti-slop expõe 8 dimensões, 32 invariantes SLOP-I1..I32, 7 gates SLOP-G0..G6 e hash determinístico', async () => {
   const rawSpec = readFileSync(join(pkgRoot, 'src/dtcg/dashboard-craft.tokens.json'), 'utf8');
   const expectedHash = createHash('sha256').update(rawSpec, 'utf8').digest('hex');
   const mod = await import(new URL('../dist/index.js', import.meta.url));
@@ -436,7 +436,7 @@ test('especificação formal anti-slop expõe 8 dimensões, 28 invariantes SLOP-
     'ownership',
     'fragmentation',
   ]);
-  assert.equal(mod.SLOP_INVARIANTS.length, 28, 'Deve definir exatamente 28 invariantes SLOP-I1..I28');
+  assert.equal(mod.SLOP_INVARIANTS.length, 32, 'Deve definir exatamente 32 invariantes SLOP-I1..I32');
   assert.equal(mod.SLOP_GATES.length, 7, 'Deve definir exatamente 7 gates SLOP-G0..G6');
 
   const expectedInvariantCodes = {
@@ -468,6 +468,10 @@ test('especificação formal anti-slop expõe 8 dimensões, 28 invariantes SLOP-
     'SLOP-I26': 'REJECTED_PATTERN_DUPLICATION',
     'SLOP-I27': 'REJECTED_PATTERN_FRAGMENTATION',
     'SLOP-I28': 'REJECTED_SLOP_SCORE',
+    'SLOP-I29': 'REJECTED_COSMETIC_COSPLAY',
+    'SLOP-I30': 'REJECTED_PROSE_EXCEEDS_CODE',
+    'SLOP-I31': 'REJECTED_FACADE_SURFACE',
+    'SLOP-I32': 'REJECTED_UNVERIFIED_CLAIM',
   };
   assert.deepEqual(mod.SLOP_REJECTION_CODES.invariants, expectedInvariantCodes);
 
@@ -1994,4 +1998,487 @@ test('ratchet permanente: --all-apps audita packages/preflight-a11y com 0 regres
     false,
     'apps/melodic-lab/src/app/components/header.ts não deve usar backdrop-blur-md',
   );
+});
+
+function createZeroBaselineFile(dir) {
+  const baselinePath = join(dir, 'slop_baseline.json');
+  writeFileSync(
+    baselinePath,
+    JSON.stringify(
+      {
+        commit: 'fixture',
+        target: dir,
+        targets: {
+          [dir]: {
+            commit: 'fixture',
+            metrics: {
+              dtcg_banned_palette_inventory: 0,
+              dtcg_banned_semantic_refs: 0,
+              app_banned_palette_hits: 0,
+              hardcoded: 0,
+              distinct_uncontracted_hex: 0,
+              micro_text: 0,
+              tailwind_micro_text: 0,
+              dim_text: 0,
+              gradient_text: 0,
+              radius_scales_max: 0,
+              off_scale_spacing: 0,
+              transition_all: 0,
+              layout_animations: 0,
+              banned_animations: 0,
+              backdrop_blur_md: 0,
+              interactive_divs: 0,
+              focus_removed: 0,
+              competing_libs: 0,
+              sparkles: 0,
+              em_dashes: 0,
+              arrow_labels: 0,
+              cosmetic_cosplay: 0,
+              prose_exceeds_code: 0,
+              facade_surfaces: 0,
+              unverified_claims: 0,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    ) + '\n',
+    'utf8',
+  );
+  return baselinePath;
+}
+
+test('SLOP-I29 (REJECTED_COSMETIC_COSPLAY): bloqueia traffic lights macOS e partículas decorativas na primeira dobra sem falso-positivo em canvas acessível', async () => {
+  const contract = JSON.parse(readFileSync(join(pkgRoot, 'src/dtcg/dashboard-craft.tokens.json'), 'utf8'));
+  const tokensCss = readFileSync(join(pkgRoot, 'dist/tokens.css'), 'utf8');
+  const mod = await import(new URL('../dist/index.js', import.meta.url));
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  // Contrato evaluateSlopGates: SLOP-I29 aciona REJECTED_COSMETIC_COSPLAY
+  const snap = structuredClone(collectCleanRealAppSnapshot(mod, contract, tokensCss));
+  snap.layout.cosmeticCosplayMatches = ['hero.tsx: macOS traffic lights (#ff5f56/#ffbd2e/#27c93f)'];
+  const evalRes = mod.evaluateSlopGates(snap);
+  assert.equal(evalRes.invariants.find((i) => i.id === 'SLOP-I29').rejectionCode, 'REJECTED_COSMETIC_COSPLAY');
+  assert.equal(evalRes.report.verdict, 'FAIL_STRUCTURE');
+
+  // Fixture positiva: traffic lights macOS + 26 partículas brilhantes na primeira dobra
+  const badDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-i29-bad-'));
+  try {
+    writeFileSync(
+      join(badDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(badDir, 'hero.tsx'),
+      [
+        'export function PersonalHero() {',
+        '  const glowingParticles = Array.from({ length: 26 }, (_, i) => i);',
+        '  return (',
+        '    <section className="macos-window">',
+        '      <div className="traffic-lights">',
+        '        <span style={{ background: "#ff5f56" }} />',
+        '        <span style={{ background: "#ffbd2e" }} />',
+        '        <span style={{ background: "#27c93f" }} />',
+        '      </div>',
+        '      {glowingParticles.map((p) => <span key={p} className="glow-particle" />)}',
+        '    </section>',
+        '  );',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    const badBaseline = createZeroBaselineFile(badDir);
+
+    const strictRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${badDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(strictRes.status, 0, 'SLOP-I29 deve falhar em --strict diante de traffic lights macOS e 26 partículas decorativas');
+    assert.match(`${strictRes.stdout}\n${strictRes.stderr}`, /REJECTED_COSMETIC_COSPLAY/, 'Saída --strict deve acusar REJECTED_COSMETIC_COSPLAY');
+    assert.match(strictRes.stdout, /cosmetic_cosplay:\s*[1-9]\d*\b/, 'Relatório deve contabilizar cosmetic_cosplay > 0');
+
+    const ratchetRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${badDir}`, `--baseline=${badBaseline}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(ratchetRes.status, 0, 'SLOP-I29 deve falhar em ratchet para regressão net-new');
+    assert.match(`${ratchetRes.stdout}\n${ratchetRes.stderr}`, /cosmetic_cosplay:0->[1-9]\d*\b/, 'Ratchet deve acusar regressão em cosmetic_cosplay');
+  } finally {
+    rmSync(badDir, { recursive: true, force: true });
+  }
+
+  // Fixture negativa (legítima): canvas científico acessível com role="img" e aria-label + testes
+  const goodDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-i29-good-'));
+  try {
+    mkdirSync(join(goodDir, 'tests'), { recursive: true });
+    writeFileSync(
+      join(goodDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'visualizer.tsx'),
+      [
+        'export function AcousticVisualizer() {',
+        '  const samples = Array.from({ length: 32 }, (_, i) => i * 0.1);',
+        '  return <canvas role="img" aria-label="Espectro acústico medido" data-samples={samples.length} />;',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'tests/visualizer.test.mjs'),
+      'import assert from "node:assert/strict"; assert.equal(1 + 1, 2);\n',
+      'utf8',
+    );
+    const goodBaseline = createZeroBaselineFile(goodDir);
+
+    const strictGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${goodDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(strictGood.status, 0, `Caso legítimo SLOP-I29 não deve gerar falso-positivo: ${strictGood.stdout}\n${strictGood.stderr}`);
+    assert.match(strictGood.stdout, /cosmetic_cosplay:\s*0\b/);
+
+    const ratchetGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${goodDir}`, `--baseline=${goodBaseline}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(ratchetGood.status, 0, `Caso legítimo SLOP-I29 deve passar em ratchet: ${ratchetGood.stdout}\n${ratchetGood.stderr}`);
+  } finally {
+    rmSync(goodDir, { recursive: true, force: true });
+  }
+});
+
+test('SLOP-I30 (REJECTED_PROSE_EXCEEDS_CODE): bloqueia README maior que código executável sem testes e aprova pacote balanceado com testes', async () => {
+  const contract = JSON.parse(readFileSync(join(pkgRoot, 'src/dtcg/dashboard-craft.tokens.json'), 'utf8'));
+  const tokensCss = readFileSync(join(pkgRoot, 'dist/tokens.css'), 'utf8');
+  const mod = await import(new URL('../dist/index.js', import.meta.url));
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  // Contrato evaluateSlopGates: SLOP-I30 aciona REJECTED_PROSE_EXCEEDS_CODE
+  const snap = structuredClone(collectCleanRealAppSnapshot(mod, contract, tokensCss));
+  snap.ownership.proseExceedsCodeMatches = ['README.md (80 LOC) > código executável (8 LOC) sem testes'];
+  const evalRes = mod.evaluateSlopGates(snap);
+  assert.equal(evalRes.invariants.find((i) => i.id === 'SLOP-I30').rejectionCode, 'REJECTED_PROSE_EXCEEDS_CODE');
+  assert.equal(evalRes.report.verdict, 'FAIL_SLOP');
+
+  // Fixture positiva: README de 45 linhas vs 3 linhas de código e 0 testes
+  const badDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-i30-bad-'));
+  try {
+    const bloatedReadme = Array.from({ length: 45 }, (_, i) => `Linha de manifesto arquitetural ${i + 1} sem código correspondente.`).join('\n') + '\n';
+    writeFileSync(join(badDir, 'README.md'), bloatedReadme, 'utf8');
+    writeFileSync(join(badDir, 'index.ts'), 'export function ping() {\n  return "ok";\n}\n', 'utf8');
+    writeFileSync(
+      join(badDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    const badBaseline = createZeroBaselineFile(badDir);
+
+    const strictRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${badDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(strictRes.status, 0, 'SLOP-I30 deve falhar em --strict quando README LOC > código executável LOC sem testes');
+    assert.match(`${strictRes.stdout}\n${strictRes.stderr}`, /REJECTED_PROSE_EXCEEDS_CODE/, 'Saída --strict deve acusar REJECTED_PROSE_EXCEEDS_CODE');
+    assert.match(strictRes.stdout, /prose_exceeds_code:\s*1\b/);
+
+    const ratchetRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${badDir}`, `--baseline=${badBaseline}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(ratchetRes.status, 0, 'SLOP-I30 deve falhar em ratchet para README inflado net-new');
+    assert.match(`${ratchetRes.stdout}\n${ratchetRes.stderr}`, /prose_exceeds_code:0->1\b/);
+  } finally {
+    rmSync(badDir, { recursive: true, force: true });
+  }
+
+  // Fixture negativa (legítima): README conciso + código real + testes executáveis
+  const goodDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-i30-good-'));
+  try {
+    mkdirSync(join(goodDir, 'tests'), { recursive: true });
+    writeFileSync(join(goodDir, 'README.md'), '# Módulo utilitário\n\nSoma determinística com teste.\n', 'utf8');
+    writeFileSync(
+      join(goodDir, 'index.ts'),
+      [
+        'export function sum(values: number[]): number {',
+        '  let total = 0;',
+        '  for (const v of values) {',
+        '    total += v;',
+        '  }',
+        '  return total;',
+        '}',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'tests/index.test.mjs'),
+      'import assert from "node:assert/strict";\nassert.equal(1 + 2, 3);\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    const goodBaseline = createZeroBaselineFile(goodDir);
+
+    const strictGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${goodDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(strictGood.status, 0, `Caso legítimo SLOP-I30 não deve gerar falso-positivo: ${strictGood.stdout}\n${strictGood.stderr}`);
+    assert.match(strictGood.stdout, /prose_exceeds_code:\s*0\b/);
+
+    const ratchetGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${goodDir}`, `--baseline=${goodBaseline}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(ratchetGood.status, 0);
+  } finally {
+    rmSync(goodDir, { recursive: true, force: true });
+  }
+});
+
+test('SLOP-I31 (REJECTED_FACADE_SURFACE): bloqueia catálogo estático inflado de modelos, scaffolds decorativos e wrapper sem consumidor/teste', async () => {
+  const contract = JSON.parse(readFileSync(join(pkgRoot, 'src/dtcg/dashboard-craft.tokens.json'), 'utf8'));
+  const tokensCss = readFileSync(join(pkgRoot, 'dist/tokens.css'), 'utf8');
+  const mod = await import(new URL('../dist/index.js', import.meta.url));
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  // Contrato evaluateSlopGates: SLOP-I31 aciona REJECTED_FACADE_SURFACE
+  const snap = structuredClone(collectCleanRealAppSnapshot(mod, contract, tokensCss));
+  snap.fragmentation.facadeSurfaceMatches = ['chat.tsx: catálogo estático inflado com 30 modelos sem backend/teste'];
+  const evalRes = mod.evaluateSlopGates(snap);
+  assert.equal(evalRes.invariants.find((i) => i.id === 'SLOP-I31').rejectionCode, 'REJECTED_FACADE_SURFACE');
+  assert.equal(evalRes.report.verdict, 'FAIL_SLOP');
+
+  // Fixture positiva: lista estática de 30 modelos + jogo Three.js de fase única + 8 agentes em todo list + wrapper PDF-only + módulo órfão
+  const badDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-i31-bad-'));
+  try {
+    mkdirSync(join(badDir, 'src/components'), { recursive: true });
+    writeFileSync(
+      join(badDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    const modelEntries = Array.from({ length: 30 }, (_, i) => `"model-${i + 1}"`).join(', ');
+    writeFileSync(
+      join(badDir, 'src/chat-facade.tsx'),
+      `export const chatModels = [${modelEntries}];\nexport function ChatPicker() { return <select>{chatModels.map((m) => <option key={m}>{m}</option>)}</select>; }\n`,
+      'utf8',
+    );
+    writeFileSync(
+      join(badDir, 'src/game-scaffold.ts'),
+      'import * as THREE from "three";\nexport function startGame() { const scene = new THREE.Scene(); const level1 = true; return { scene, level1 }; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(badDir, 'src/todo-agents.ts'),
+      'export const agents = ["planner", "coder", "critic", "qa", "pm", "designer", "ops", "auditor"];\nexport function runTodoAgents(todoList: string[]) { return { agents, todoList }; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(badDir, 'src/pdf-reader.tsx'),
+      'export function PdfPaperReader() { const uploadPdf = (file: File) => file.name; return <input type="file" accept=".pdf" aria-label="Enviar PDF" onChange={(e) => uploadPdf(e.target.files![0])} />; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(badDir, 'src/components/orphan-wrapper.tsx'),
+      'export function OrphanCampusWidget() { return <section>Sem consumidor nem teste</section>; }\n',
+      'utf8',
+    );
+    const badBaseline = createZeroBaselineFile(badDir);
+
+    const strictRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${badDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(strictRes.status, 0, 'SLOP-I31 deve falhar em --strict diante de superfícies de fachada');
+    assert.match(`${strictRes.stdout}\n${strictRes.stderr}`, /REJECTED_FACADE_SURFACE/, 'Saída --strict deve acusar REJECTED_FACADE_SURFACE');
+    assert.match(strictRes.stdout, /facade_surfaces:\s*[4-9]\d*\b/, 'Deve detectar múltiplas violações de fachada (catálogo estático, Three.js fase única, 8 agentes todo, PDF-only e módulo órfão)');
+
+    const ratchetRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${badDir}`, `--baseline=${badBaseline}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(ratchetRes.status, 0, 'SLOP-I31 deve falhar em ratchet para superfícies de fachada net-new');
+    assert.match(`${ratchetRes.stdout}\n${ratchetRes.stderr}`, /facade_surfaces:0->[4-9]\d*\b/);
+  } finally {
+    rmSync(badDir, { recursive: true, force: true });
+  }
+
+  // Fixture negativa (legítima): componente consumido + catálogo enxuto alimentado por endpoint + teste executável
+  const goodDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-i31-good-'));
+  try {
+    mkdirSync(join(goodDir, 'src/components'), { recursive: true });
+    mkdirSync(join(goodDir, 'tests'), { recursive: true });
+    writeFileSync(
+      join(goodDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'src/components/model-selector.tsx'),
+      'export function ModelSelector({ models }: { models: string[] }) { return <select aria-label="Modelo">{models.map((m) => <option key={m}>{m}</option>)}</select>; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'src/app.tsx'),
+      'import { ModelSelector } from "./components/model-selector";\nexport async function App() { const models = await fetch("/api/models").then((r) => r.json()); return <ModelSelector models={models} />; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'tests/model-selector.test.mjs'),
+      'import assert from "node:assert/strict";\nassert.ok(true);\n',
+      'utf8',
+    );
+    const goodBaseline = createZeroBaselineFile(goodDir);
+
+    const strictGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${goodDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(strictGood.status, 0, `Caso legítimo SLOP-I31 não deve gerar falso-positivo: ${strictGood.stdout}\n${strictGood.stderr}`);
+    assert.match(strictGood.stdout, /facade_surfaces:\s*0\b/);
+
+    const ratchetGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${goodDir}`, `--baseline=${goodBaseline}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(ratchetGood.status, 0);
+  } finally {
+    rmSync(goodDir, { recursive: true, force: true });
+  }
+});
+
+test('SLOP-I32 (REJECTED_UNVERIFIED_CLAIM): bloqueia retorno 3000% em backtest e slogans sem evidência e aprova métricas com artefato reproduzível', async () => {
+  const contract = JSON.parse(readFileSync(join(pkgRoot, 'src/dtcg/dashboard-craft.tokens.json'), 'utf8'));
+  const tokensCss = readFileSync(join(pkgRoot, 'dist/tokens.css'), 'utf8');
+  const mod = await import(new URL('../dist/index.js', import.meta.url));
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  // Contrato evaluateSlopGates: SLOP-I32 aciona REJECTED_UNVERIFIED_CLAIM
+  const snap = structuredClone(collectCleanRealAppSnapshot(mod, contract, tokensCss));
+  snap.ownership.unverifiedClaimMatches = ['landing.tsx: 3000% retorno anualizado no backtest sem artefato reproduzível'];
+  const evalRes = mod.evaluateSlopGates(snap);
+  assert.equal(evalRes.invariants.find((i) => i.id === 'SLOP-I32').rejectionCode, 'REJECTED_UNVERIFIED_CLAIM');
+  assert.equal(evalRes.report.verdict, 'FAIL_SLOP');
+
+  // Fixture positiva: backtest 3000% + "beats Tailwind" + "replaces your OS" sem artefato reproduzível
+  const badDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-i32-bad-'));
+  try {
+    mkdirSync(join(badDir, 'tests'), { recursive: true });
+    writeFileSync(
+      join(badDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(badDir, 'landing.tsx'),
+      [
+        'export function HypeLanding() {',
+        '  return (',
+        '    <main>',
+        '      <h1>UI Kit that beats Tailwind and replaces your OS</h1>',
+        '      <p>AI crypto trading bot with 3000% annualized return in backtest.</p>',
+        '    </main>',
+        '  );',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(badDir, 'tests/landing.test.mjs'),
+      'import assert from "node:assert/strict"; assert.ok(true);\n',
+      'utf8',
+    );
+    const badBaseline = createZeroBaselineFile(badDir);
+
+    const strictRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${badDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(strictRes.status, 0, 'SLOP-I32 deve falhar em --strict diante de alegações não verificadas');
+    assert.match(`${strictRes.stdout}\n${strictRes.stderr}`, /REJECTED_UNVERIFIED_CLAIM/, 'Saída --strict deve acusar REJECTED_UNVERIFIED_CLAIM');
+    assert.match(strictRes.stdout, /unverified_claims:\s*[3-9]\d*\b/, 'Deve contabilizar as 3 alegações não verificadas (beats Tailwind, replaces your OS, 3000% backtest)');
+
+    const ratchetRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${badDir}`, `--baseline=${badBaseline}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(ratchetRes.status, 0, 'SLOP-I32 deve falhar em ratchet para alegações não verificadas net-new');
+    assert.match(`${ratchetRes.stdout}\n${ratchetRes.stderr}`, /unverified_claims:0->[3-9]\d*\b/);
+  } finally {
+    rmSync(badDir, { recursive: true, force: true });
+  }
+
+  // Fixture negativa (legítima): métrica técnica acompanhada de referência a artefato reproduzível
+  const goodDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-i32-good-'));
+  try {
+    mkdirSync(join(goodDir, 'tests'), { recursive: true });
+    writeFileSync(
+      join(goodDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'metrics.tsx'),
+      [
+        'export function VerifiedMetrics() {',
+        '  return (',
+        '    <section>',
+        '      <p>Latência p99 medida em 18ms (evidência reproduzível em evidence/latency-report.json, sha256: 0xabc123).</p>',
+        '      <p>Cobertura de testes: 98% verificada no relatório audit_report.yaml.</p>',
+        '    </section>',
+        '  );',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'tests/metrics.test.mjs'),
+      'import assert from "node:assert/strict"; assert.ok(true);\n',
+      'utf8',
+    );
+    const goodBaseline = createZeroBaselineFile(goodDir);
+
+    const strictGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${goodDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(strictGood.status, 0, `Caso legítimo SLOP-I32 não deve gerar falso-positivo: ${strictGood.stdout}\n${strictGood.stderr}`);
+    assert.match(strictGood.stdout, /unverified_claims:\s*0\b/);
+
+    const ratchetGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${goodDir}`, `--baseline=${goodBaseline}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(ratchetGood.status, 0);
+  } finally {
+    rmSync(goodDir, { recursive: true, force: true });
+  }
 });
