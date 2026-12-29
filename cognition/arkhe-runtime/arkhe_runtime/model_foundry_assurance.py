@@ -15,7 +15,6 @@ from __future__ import annotations
 import decimal
 import hashlib
 import hmac
-import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -31,6 +30,11 @@ from arkhe_runtime.arch_expressivity_contract import (
     validate_arch_expressivity_declaration,
 )
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+from arkhe_runtime.f01_jcs_core import (
+    F01JcsCanonicalizationError,
+    is_strict_hex,
+    strict_json_loads,
+)
 from arkhe_runtime.independent_assurance import AssuranceGateStatus
 from arkhe_runtime.model_artifact_manifest import (
     ALLOWED_AGENCY_THRESHOLDS,
@@ -269,9 +273,14 @@ class ModelPassportValidationError(ModelArtifactManifestError):
         *,
         reason: str = REASON_INVALID_MODEL_PASSPORT,
         reasons: tuple[str, ...] | None = None,
-        invariant: str = MODEL_ARTIFACT_INVARIANT,
+        invariant: str | None = MODEL_ARTIFACT_INVARIANT,
     ) -> None:
-        super().__init__(message, reason=reason, invariant=invariant)
+        resolved_invariant = (
+            invariant.strip()
+            if isinstance(invariant, str) and invariant.strip()
+            else MODEL_ARTIFACT_INVARIANT
+        )
+        super().__init__(message, reason=reason, invariant=resolved_invariant)
         self.reasons = reasons if reasons is not None else (reason,)
 
 
@@ -531,14 +540,6 @@ def _sha256_domain(domain: bytes, payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(domain + jcs_canonical_bytes(payload)).hexdigest()
 
 
-def _reject_non_finite_json_constant(constant: str) -> Any:
-    raise ModelPassportValidationError(
-        f"JSON estrito proíbe constante não finita: {constant!r}.",
-        reason=REASON_INVALID_STRICT_JSON,
-        invariant="ARK-M10",
-    )
-
-
 def _check_closed_keys(
     data: Mapping[str, Any],
     *,
@@ -602,13 +603,11 @@ def _require_non_zero_hex(value: Any, field_name: str, *, length: int = 64) -> s
             f"Campo '{field_name}' deve ser hexadecimal não nulo de {length} caracteres.",
             reason=f"invalid_{field_name}",
         )
-    try:
-        bytes.fromhex(cleaned)
-    except ValueError as exc:
+    if not is_strict_hex(cleaned, length=length, lowercase_only=True):
         raise ModelPassportValidationError(
             f"Campo '{field_name}' contém bytes hexadecimais inválidos.",
             reason=f"invalid_{field_name}",
-        ) from exc
+        )
     return cleaned
 
 
@@ -926,20 +925,19 @@ def parse_model_passport_dict(data: Mapping[str, Any]) -> ModelPassport:
 
 
 def parse_model_passport_json(raw_json: str) -> ModelPassport:
-    """Desserializa `ModelPassport` de JSON estrito (sem `NaN`/`±Inf` e sem campos extras)."""
+    """Desserializa `ModelPassport` de JSON estrito F0.1 (sem `NaN`/`±Inf`, overflow IEEE-754, chaves duplicadas, colisões Unicode NFC, surrogates UTF-16 ou campos extras)."""
     if not isinstance(raw_json, str) or not raw_json.strip():
         raise ModelPassportValidationError(
             "Entrada JSON do ModelPassport deve ser string não vazia.",
             reason=REASON_INVALID_STRICT_JSON,
         )
     try:
-        parsed = json.loads(raw_json, parse_constant=_reject_non_finite_json_constant)
-    except ModelPassportValidationError:
-        raise
-    except (ValueError, TypeError) as exc:
+        parsed = strict_json_loads(raw_json)
+    except (F01JcsCanonicalizationError, ValueError, TypeError) as exc:
         raise ModelPassportValidationError(
-            f"JSON inválido para ModelPassport: {exc}",
+            f"JSON estrito F0.1 inválido para ModelPassport: {exc}",
             reason=REASON_INVALID_STRICT_JSON,
+            invariant="ARK-M10",
         ) from exc
     if not isinstance(parsed, Mapping):
         raise ModelPassportValidationError(
@@ -1190,7 +1188,7 @@ def validate_model_passport(
         raise ModelPassportValidationError(
             str(exc),
             reason=exc.reason,
-            invariant=exc.invariant,
+            invariant=exc.invariant or "ARCH-G1",
         ) from exc
     if parsed_expressivity is ExpressivityClass.OUT_OF_CLASS:
         raise ModelPassportValidationError(

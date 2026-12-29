@@ -893,34 +893,55 @@ export const INTRA_RECOVERY_SHORTCUTS: readonly ArkheRecoveryShortcut[] = [
 
 export type ShellStatusBannerVerdict = 'PASS' | 'FAIL' | 'INCONCLUSIVE';
 
+export type ShellRekorBannerState =
+  | {
+      readonly kind: 'loading';
+      readonly label: 'Rekor: consultando…';
+    }
+  | {
+      readonly kind: 'error';
+      readonly label: 'Rekor indisponível';
+    }
+  | {
+      readonly kind: 'configured';
+      readonly label: 'Rekor configurado';
+    }
+  | {
+      readonly kind: 'not_configured';
+      readonly label: 'Rekor não configurado';
+    };
+
 export type ShellStatusBannerState =
   | {
       readonly kind: 'ready';
       readonly verdict: 'PASS' | 'FAIL';
       readonly summaryText: string;
       readonly liveMessage: string;
-      readonly rekorText: 'Rekor configurado' | 'Rekor não configurado';
+      readonly rekorStatus: Extract<
+        ShellRekorBannerState,
+        { readonly kind: 'configured' | 'not_configured' }
+      >;
     }
   | {
       readonly kind: 'error';
       readonly verdict: 'INCONCLUSIVE';
       readonly summaryText: 'Falha ao consultar trilha local';
       readonly liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local';
-      readonly rekorText: 'Rekor: indisponível';
+      readonly rekorStatus: Extract<ShellRekorBannerState, { readonly kind: 'error' }>;
     }
   | {
       readonly kind: 'loading';
       readonly verdict: 'INCONCLUSIVE';
       readonly summaryText: 'Consultando…';
       readonly liveMessage: 'Integridade da trilha local: Consultando…';
-      readonly rekorText: 'Rekor: consultando…';
+      readonly rekorStatus: Extract<ShellRekorBannerState, { readonly kind: 'loading' }>;
     };
 
 export interface ShellStatusBannerInput {
   readonly data?: {
     readonly auditIntegrity: boolean;
     readonly counts: { readonly events: number };
-    readonly rekorConfigured?: boolean;
+    readonly rekorConfigured?: boolean | null;
   } | null;
   readonly isError: boolean;
 }
@@ -933,12 +954,16 @@ export function resolveShellStatusBannerState({
     const verdict = data.auditIntegrity ? 'PASS' : 'FAIL';
     const statusLabel = data.auditIntegrity ? 'Aprovado' : 'Reprovado';
     const summaryText = `${data.counts.events} eventos registrados`;
+    const rekorStatus =
+      data.rekorConfigured === true
+        ? ({ kind: 'configured', label: 'Rekor configurado' } as const)
+        : ({ kind: 'not_configured', label: 'Rekor não configurado' } as const);
     return {
       kind: 'ready',
       verdict,
       summaryText,
       liveMessage: `Integridade da trilha local: ${statusLabel} · ${summaryText}`,
-      rekorText: data.rekorConfigured ? 'Rekor configurado' : 'Rekor não configurado',
+      rekorStatus,
     };
   }
   if (isError) {
@@ -947,7 +972,10 @@ export function resolveShellStatusBannerState({
       verdict: 'INCONCLUSIVE',
       summaryText: 'Falha ao consultar trilha local',
       liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local',
-      rekorText: 'Rekor: indisponível',
+      rekorStatus: {
+        kind: 'error',
+        label: 'Rekor indisponível',
+      },
     };
   }
   return {
@@ -955,7 +983,10 @@ export function resolveShellStatusBannerState({
     verdict: 'INCONCLUSIVE',
     summaryText: 'Consultando…',
     liveMessage: 'Integridade da trilha local: Consultando…',
-    rekorText: 'Rekor: consultando…',
+    rekorStatus: {
+      kind: 'loading',
+      label: 'Rekor: consultando…',
+    },
   };
 }
 

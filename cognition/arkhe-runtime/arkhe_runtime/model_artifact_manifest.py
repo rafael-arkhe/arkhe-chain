@@ -73,6 +73,7 @@ from arkhe_runtime.experiment_contract import (
     jcs_canonical_bytes,
     sha256_jcs_canonical,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 from arkhe_runtime.portable_artifact_validator import (
     PortableArtifactFormat,
     PortableArtifactValidationError,
@@ -827,12 +828,12 @@ class ModelRegistryLifecycleError(ValueError):
         *,
         reason: str = "model_registry_lifecycle_rejected",
         reasons: tuple[str, ...] | None = None,
-        invariant: str = MODEL_ARTIFACT_INVARIANT,
+        invariant: str | None = MODEL_ARTIFACT_INVARIANT,
     ) -> None:
         super().__init__(message)
         self.reason = reason
         self.reasons = reasons if reasons is not None else (reason,)
-        self.invariant = invariant
+        self.invariant = invariant or MODEL_ARTIFACT_INVARIANT
 
 
 def _reject_placeholder_str(value: str, field_name: str) -> str:
@@ -891,13 +892,11 @@ def _require_non_zero_hex(value: Any, field_name: str, *, length: int = 64) -> s
             f"recebido {len(cleaned)}.",
             reason=f"invalid_{field_name}",
         )
-    try:
-        bytes.fromhex(cleaned)
-    except ValueError as exc:
+    if not is_strict_hex(cleaned, length=length, lowercase_only=True):
         raise ModelArtifactManifestError(
             f"Campo '{field_name}' contém hexadecimal inválido.",
             reason=f"invalid_{field_name}",
-        ) from exc
+        )
     if cleaned == "0" * length:
         raise ModelArtifactManifestError(
             f"Campo '{field_name}' não pode ser o digest nulo (all-zeros).",

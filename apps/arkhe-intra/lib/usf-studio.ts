@@ -6,6 +6,8 @@
  * de política e congelamento é atribuída exclusivamente a `USF-FND-003`.
  */
 
+import type { UsfAgiTelemetryEvaluation } from './usf-agi-contract';
+
 export const USF_NO_SECURITY_AUTHORITY_LABEL = 'Sem autoridade de segurança' as const;
 export const USF_POLICY_ENGINE_ID = 'USF-FND-003' as const;
 export const USF_FREEZE_GATE_STATUS = 'NOT_AUTHORIZED' as const;
@@ -2202,6 +2204,7 @@ export type UsfP7RepositorySnapshot = {
   readonly original_rc4_source_127ed848: typeof USF_ORIGINAL_RC4_SOURCE_STATUS;
   readonly canonical_labs_count: number | null;
   readonly ac_matrix_telemetry: UsfAcMatrixTelemetryEvaluation;
+  readonly agi_telemetry?: UsfAgiTelemetryEvaluation;
   readonly schema_registry: {
     readonly registry_version: string;
     readonly draft: string;
@@ -2382,6 +2385,76 @@ export function resolveNextUsfTabIndex(
   return null;
 }
 
+export const USF_OFFLINE_HOLD_REASON_CODE = 'CONEXAO_OFFLINE_DADOS_EM_CACHE' as const;
+
+export type UsfConnectivityEvaluatedStatus =
+  | TelemetryFreshnessStatus
+  | 'HOLD'
+  | 'EXPIRED'
+  | 'INVALID'
+  | 'MISSING'
+  | 'UNAVAILABLE';
+
+export type UsfConnectivityTauStatus = UsfConnectivityEvaluatedStatus;
+
+export type UsfConnectivityTauState = {
+  readonly status: UsfConnectivityTauStatus;
+  readonly reasonCode: typeof USF_OFFLINE_HOLD_REASON_CODE | null;
+  readonly isOnline: boolean;
+  readonly degradedToHold: boolean;
+};
+
+/**
+ * Resolve o estado epistêmico τ de conectividade do USF P7 Studio em O(1) tempo e espaço.
+ * Regra estritamente fail-closed:
+ * - Se `!isOnline && evaluatedStatus === 'VERIFIED'`, degrada para `{ status: 'HOLD', reasonCode: 'CONEXAO_OFFLINE_DADOS_EM_CACHE' }`.
+ * - Preserva `EXPIRED`, `INVALID`, `MISSING`, `UNAVAILABLE`, `FAIL_CLOSED_*` e `HOLD` sem nunca promover para `VERIFIED`.
+ */
+export function resolveUsfConnectivityTauState(
+  isOnline: boolean,
+  evaluatedStatus: UsfConnectivityEvaluatedStatus,
+): UsfConnectivityTauState {
+  const online = Boolean(isOnline);
+  switch (evaluatedStatus) {
+    case 'VERIFIED':
+      if (!online) {
+        return {
+          status: 'HOLD',
+          reasonCode: USF_OFFLINE_HOLD_REASON_CODE,
+          isOnline: false,
+          degradedToHold: true,
+        };
+      }
+      return {
+        status: 'VERIFIED',
+        reasonCode: null,
+        isOnline: true,
+        degradedToHold: false,
+      };
+    case 'HOLD':
+    case 'EXPIRED':
+    case 'INVALID':
+    case 'MISSING':
+    case 'UNAVAILABLE':
+    case 'FAIL_CLOSED_MISSING':
+    case 'FAIL_CLOSED_EXPIRED':
+    case 'FAIL_CLOSED_INVALID':
+      return {
+        status: evaluatedStatus,
+        reasonCode: null,
+        isOnline: online,
+        degradedToHold: false,
+      };
+    default:
+      return {
+        status: 'UNAVAILABLE',
+        reasonCode: null,
+        isOnline: online,
+        degradedToHold: false,
+      };
+  }
+}
+
 /**
  * Constrói o pacote JSON determinístico de auditoria USF P7 para exportação no Arkhe-Intra,
  * preservando estritamente todos os portões normativos ativos e o estado fail-closed da
@@ -2408,3 +2481,73 @@ export function buildUsfAuditArtifactBundle(input: {
     repository_snapshot: input.repositorySnapshot,
   };
 }
+
+export type ShellConnectivityMode = 'online' | 'offline' | 'unknown';
+export type ShellConnectivityTauStatus = 'ONLINE' | 'HOLD';
+
+export interface ShellConnectivityTauStateInput {
+  readonly online: boolean | null | undefined;
+  readonly serviceWorkerReady?: boolean;
+}
+
+export interface ShellConnectivityTauState {
+  readonly mode: ShellConnectivityMode;
+  readonly tau: ShellConnectivityTauStatus;
+  readonly offline: boolean;
+  readonly apiNetworkOnly: true;
+  readonly labelPtBr: string;
+  readonly detailPtBr: string;
+  readonly liveAnnouncementPtBr: string;
+  readonly tone: 'success' | 'warn';
+}
+
+/**
+ * Resolve o estado epistêmico `τ` de conectividade para o shell e o USF P7 Studio em modo fail-closed.
+ * Quando offline ou indeterminado, rebaixa `τ` para `HOLD` e sinaliza explicitamente que `/api/*`
+ * opera estritamente em modo network-only.
+ */
+export function resolveShellConnectivityTauState(
+  input: ShellConnectivityTauStateInput,
+): ShellConnectivityTauState {
+  if (input.online === true) {
+    return {
+      mode: 'online',
+      tau: 'ONLINE',
+      offline: false,
+      apiNetworkOnly: true,
+      labelPtBr: 'Conectado · τ: ONLINE',
+      detailPtBr: input.serviceWorkerReady
+        ? 'Shell estático em cache local; chamadas /api/* permanecem estritamente network-only.'
+        : 'Conectado à rede; chamadas /api/* permanecem estritamente network-only.',
+      liveAnnouncementPtBr:
+        'Conectividade restabelecida. Rotas /api/* operam estritamente em modo network-only.',
+      tone: 'success',
+    };
+  }
+  if (input.online === false) {
+    return {
+      mode: 'offline',
+      tau: 'HOLD',
+      offline: true,
+      apiNetworkOnly: true,
+      labelPtBr: 'Modo offline · τ: HOLD',
+      detailPtBr:
+        'Sem conexão de rede. O shell estático permanece acessível, mas /api/* opera em modo network-only estrito e nenhum veredito online é sintetizado.',
+      liveAnnouncementPtBr:
+        'Modo offline ativo (τ: HOLD). Chamadas /api/* estão indisponíveis em modo network-only.',
+      tone: 'warn',
+    };
+  }
+  return {
+    mode: 'unknown',
+    tau: 'HOLD',
+    offline: false,
+    apiNetworkOnly: true,
+    labelPtBr: 'Conectividade indeterminada · τ: HOLD',
+    detailPtBr:
+      'Estado de rede ainda não confirmado. Chamadas /api/* exigem conexão ativa em modo network-only.',
+    liveAnnouncementPtBr: '',
+    tone: 'warn',
+  };
+}
+

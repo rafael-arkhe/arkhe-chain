@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 pub const CLOUD_INVOICE_SCHEMA: &str = "arkhe-invoice/v1";
 pub const STRIPE_METER_EVENT_SCHEMA: &str = "arkhe-stripe-meter-event/v1";
@@ -142,9 +142,52 @@ fn validate_stripe_price_id(tier: &str, raw: &str) -> anyhow::Result<()> {
 }
 
 impl StripeCheckoutConfig {
+    /// Valida invariantes estruturais da configuração Stripe em modo não-produtivo,
+    /// rejeitando sempre chaves publicáveis (`pk_*`) como `secret_key`.
+    ///
+    /// Na inicialização de serviços de produção, utilize [`Self::validate_for_environment`]
+    /// passando `is_production = true` para impor prefixos live (`sk_live_` / `rk_live_`)
+    /// em modo *fail-closed*.
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.secret_key.trim().is_empty() {
+        self.validate_for_environment(false)
+    }
+
+    /// Valida a configuração Stripe de acordo com o ambiente efetivo (`is_production`).
+    ///
+    /// - Rejeita sempre chaves publicáveis (`pk_test_` / `pk_live_`) como `secret_key`.
+    /// - Quando `is_production == true`, exige prefixo live (`sk_live_` ou `rk_live_`)
+    ///   e retorna erro explícito `FAIL_CLOSED` caso receba `sk_test_`, `rk_test_` ou
+    ///   qualquer prefixo não-live.
+    /// - Quando `is_production == false`, continua aceitando `sk_test_`, `rk_test_` e
+    ///   chaves locais de mock de teste.
+    pub fn validate_for_environment(&self, is_production: bool) -> anyhow::Result<()> {
+        let secret_key = self.secret_key.trim();
+        if secret_key.is_empty() {
             anyhow::bail!("stripe secret_key must be non-empty");
+        }
+        let lower_key = secret_key.to_ascii_lowercase();
+        if lower_key.starts_with("pk_") {
+            anyhow::bail!(
+                "FAIL_CLOSED: chave publicável Stripe (pk_*) não pode ser usada como secret_key de servidor"
+            );
+        }
+        if is_production {
+            let is_live_key = secret_key
+                .strip_prefix("sk_live_")
+                .is_some_and(|rest| !rest.is_empty())
+                || secret_key
+                    .strip_prefix("rk_live_")
+                    .is_some_and(|rest| !rest.is_empty());
+            if !is_live_key {
+                if lower_key.starts_with("sk_test_") || lower_key.starts_with("rk_test_") {
+                    anyhow::bail!(
+                        "FAIL_CLOSED: chave Stripe de teste (sk_test_/rk_test_) é proibida em produção; configure uma chave live (sk_live_ ou rk_live_)"
+                    );
+                }
+                anyhow::bail!(
+                    "FAIL_CLOSED: chave Stripe em produção deve usar prefixo live não-vazio (sk_live_ ou rk_live_)"
+                );
+            }
         }
         canonical_http_origin(&self.api_base_url)?;
         validate_stripe_price_id("starter", &self.starter_price_id)?;
@@ -154,6 +197,14 @@ impl StripeCheckoutConfig {
             canonical_http_origin(origin)?;
         }
         Ok(())
+    }
+
+    /// Valida a configuração do Stripe Checkout considerando o [`crate::RuntimeEnvironment`].
+    ///
+    /// Em [`crate::RuntimeEnvironment::Production`], rejeita fail-closed chaves de teste
+    /// (`sk_test_`, `rk_test_`, `pk_test_`) e exige chave live (`sk_live_` ou `rk_live_`).
+    pub fn validate_in(&self, env: crate::RuntimeEnvironment) -> anyhow::Result<()> {
+        self.validate_for_environment(env.is_production())
     }
 
     /// Return the Stripe Price ID configured for a commercial tier (`starter`, `pro`, `enterprise`).
@@ -307,7 +358,12 @@ impl StripeBillingWebhookEvent {
             }
             StripeWebhookKind::SubscriptionChanged(d)
             | StripeWebhookKind::SubscriptionDeleted(d) => {
-                if d.tenant_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                if d.tenant_id
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
                     d.tenant_id = Some(tenant_id);
                 }
             }
@@ -426,17 +482,15 @@ fn json_nested_metadata_str(obj: &serde_json::Value, path: &[&str], key: &str) -
     json_metadata_str(cur, key)
 }
 
-fn parse_invoice_webhook_data(
-    obj: &serde_json::Value,
-) -> anyhow::Result<StripeWebhookInvoiceData> {
+fn parse_invoice_webhook_data(obj: &serde_json::Value) -> anyhow::Result<StripeWebhookInvoiceData> {
     let stripe_invoice_id = json_str(obj, "stripe_invoice_id")
         .or_else(|| json_str(obj, "id"))
         .ok_or_else(|| anyhow::anyhow!("invoice webhook missing stripe_invoice_id / id"))?;
     let stripe_customer_id = json_str(obj, "stripe_customer_id")
         .or_else(|| json_str(obj, "customer"))
         .ok_or_else(|| anyhow::anyhow!("invoice webhook missing stripe_customer_id / customer"))?;
-    let stripe_payment_intent_id = json_str(obj, "stripe_payment_intent_id")
-        .or_else(|| json_str(obj, "payment_intent"));
+    let stripe_payment_intent_id =
+        json_str(obj, "stripe_payment_intent_id").or_else(|| json_str(obj, "payment_intent"));
     let stripe_subscription_id = json_str(obj, "stripe_subscription_id")
         .or_else(|| json_str(obj, "subscription"))
         .or_else(|| {
@@ -447,14 +501,15 @@ fn parse_invoice_webhook_data(
     let tenant_id = json_str(obj, "tenant_id")
         .or_else(|| json_metadata_str(obj, "tenant_id"))
         .or_else(|| json_nested_metadata_str(obj, &["subscription_details"], "tenant_id"))
-        .or_else(|| {
-            json_nested_metadata_str(obj, &["parent", "subscription_details"], "tenant_id")
-        })
+        .or_else(|| json_nested_metadata_str(obj, &["parent", "subscription_details"], "tenant_id"))
         .or_else(|| {
             obj.get("lines")
                 .and_then(|l| l.get("data"))
                 .and_then(serde_json::Value::as_array)
-                .and_then(|arr| arr.iter().find_map(|item| json_metadata_str(item, "tenant_id")))
+                .and_then(|arr| {
+                    arr.iter()
+                        .find_map(|item| json_metadata_str(item, "tenant_id"))
+                })
         })
         .unwrap_or_default();
     let plan_tier = json_str(obj, "plan_tier")
@@ -1019,16 +1074,35 @@ impl BillingLedger {
         Self::default()
     }
 
+    fn lock_ledger(&self) -> anyhow::Result<MutexGuard<'_, LedgerState>> {
+        self.inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("billing ledger mutex poisoned (fail-closed)"))
+    }
+
+    /// Envenena o mutex interno exclusivamente em testes unitários e de integração.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn poison_for_test(&self) {
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _guard = self.inner.lock().unwrap();
+                    panic!("simulated panic to poison BillingLedger mutex");
+                })
+                .join();
+        });
+    }
+
     /// Return the current billing account state for `tenant_id`, if any.
-    pub fn get_account(&self, tenant_id: &str) -> Option<TenantBillingAccount> {
-        let guard = self.inner.lock().expect("billing ledger lock");
-        guard.accounts.get(tenant_id).cloned()
+    pub fn get_account(&self, tenant_id: &str) -> anyhow::Result<Option<TenantBillingAccount>> {
+        let guard = self.lock_ledger()?;
+        Ok(guard.accounts.get(tenant_id).cloned())
     }
 
     /// Resolve a `tenant_id` from a `stripe_customer_id`, if recorded.
-    pub fn tenant_for_customer(&self, stripe_customer_id: &str) -> Option<String> {
-        let guard = self.inner.lock().expect("billing ledger lock");
-        guard.customer_to_tenant.get(stripe_customer_id).cloned()
+    pub fn tenant_for_customer(&self, stripe_customer_id: &str) -> anyhow::Result<Option<String>> {
+        let guard = self.lock_ledger()?;
+        Ok(guard.customer_to_tenant.get(stripe_customer_id).cloned())
     }
 
     /// Insert or update a tenant billing account in memory (mirroring `tenant_billing_accounts`).
@@ -1048,7 +1122,7 @@ impl BillingLedger {
         if !is_valid_subscription_status(&account.status) {
             anyhow::bail!("invalid subscription status '{}'", account.status);
         }
-        let mut guard = self.inner.lock().expect("billing ledger lock");
+        let mut guard = self.lock_ledger()?;
         guard.customer_to_tenant.insert(
             account.stripe_customer_id.clone(),
             account.tenant_id.clone(),
@@ -1075,7 +1149,7 @@ impl BillingLedger {
             anyhow::bail!("overall is not a verdict");
         }
         let key = (event.tenant_id.clone(), event.idempotency_key.clone());
-        let mut guard = self.inner.lock().expect("billing ledger lock");
+        let mut guard = self.lock_ledger()?;
         if let Some(&idx) = guard.event_index.get(&key) {
             let existing = &guard.events[idx];
             if existing.seat != event.seat || existing.receipt_id != event.receipt_id {
@@ -1101,7 +1175,7 @@ impl BillingLedger {
         if !valid_id(tenant_id) || stripe_customer_id.is_empty() || stripe_invoice_id.is_empty() {
             anyhow::bail!("tenant_id, stripe_customer_id, and stripe_invoice_id are required");
         }
-        let guard = self.inner.lock().expect("billing ledger lock");
+        let guard = self.lock_ledger()?;
         let mut units_by_seat: BTreeMap<String, u64> = BTreeMap::new();
         for ev in guard.events.iter().filter(|e| e.tenant_id == tenant_id) {
             let entry = units_by_seat.entry(ev.seat.clone()).or_insert(0);
@@ -1144,15 +1218,15 @@ impl BillingLedger {
     }
 
     /// Return up to `limit` unsent meter events (`stripe_usage_record_id.is_none()`).
-    pub fn unsent_meter_events(&self, limit: usize) -> Vec<LedgerMeterEvent> {
-        let guard = self.inner.lock().expect("billing ledger lock");
-        guard
+    pub fn unsent_meter_events(&self, limit: usize) -> anyhow::Result<Vec<LedgerMeterEvent>> {
+        let guard = self.lock_ledger()?;
+        Ok(guard
             .events
             .iter()
             .filter(|e| e.stripe_usage_record_id.is_none())
             .take(limit)
             .cloned()
-            .collect()
+            .collect())
     }
 
     /// Mark a recorded meter event as synced to Stripe by setting `stripe_usage_record_id`.
@@ -1167,7 +1241,7 @@ impl BillingLedger {
         if stripe_usage_record_id.trim().is_empty() {
             anyhow::bail!("stripe_usage_record_id must be non-empty");
         }
-        let mut guard = self.inner.lock().expect("billing ledger lock");
+        let mut guard = self.lock_ledger()?;
         let Some(ev) = guard
             .events
             .iter_mut()
@@ -1188,14 +1262,14 @@ impl BillingLedger {
     }
 
     /// Count total metered units recorded for `tenant_id`.
-    pub fn meter_event_count_for_tenant(&self, tenant_id: &str) -> u64 {
-        let guard = self.inner.lock().expect("billing ledger lock");
-        guard
+    pub fn meter_event_count_for_tenant(&self, tenant_id: &str) -> anyhow::Result<u64> {
+        let guard = self.lock_ledger()?;
+        Ok(guard
             .events
             .iter()
             .filter(|e| e.tenant_id == tenant_id)
             .map(|e| e.units)
-            .sum()
+            .sum())
     }
 
     /// Return metered events recorded for `tenant_id` within `[start, end)`.
@@ -1204,14 +1278,14 @@ impl BillingLedger {
         tenant_id: &str,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-    ) -> Vec<LedgerMeterEvent> {
-        let guard = self.inner.lock().expect("billing ledger lock");
-        guard
+    ) -> anyhow::Result<Vec<LedgerMeterEvent>> {
+        let guard = self.lock_ledger()?;
+        Ok(guard
             .events
             .iter()
             .filter(|e| e.tenant_id == tenant_id && e.recorded_at >= start && e.recorded_at < end)
             .cloned()
-            .collect()
+            .collect())
     }
 
     /// Aggregate metered units for `tenant_id` in `[from, to)` grouped by UTC day (`YYYY-MM-DD`)
@@ -1222,8 +1296,8 @@ impl BillingLedger {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
         monthly: bool,
-    ) -> Vec<(String, u64)> {
-        let guard = self.inner.lock().expect("billing ledger lock");
+    ) -> anyhow::Result<Vec<(String, u64)>> {
+        let guard = self.lock_ledger()?;
         let mut buckets: BTreeMap<String, u64> = BTreeMap::new();
         for ev in guard
             .events
@@ -1238,12 +1312,12 @@ impl BillingLedger {
             let entry = buckets.entry(key).or_insert(0);
             *entry = entry.saturating_add(ev.units);
         }
-        buckets.into_iter().collect()
+        Ok(buckets.into_iter().collect())
     }
 
     /// List settled/recorded invoices for `tenant_id`, newest first.
-    pub fn list_invoices_for_tenant(&self, tenant_id: &str) -> Vec<SettledInvoice> {
-        let guard = self.inner.lock().expect("billing ledger lock");
+    pub fn list_invoices_for_tenant(&self, tenant_id: &str) -> anyhow::Result<Vec<SettledInvoice>> {
+        let guard = self.lock_ledger()?;
         let mut out: Vec<SettledInvoice> = guard
             .invoices
             .values()
@@ -1255,13 +1329,13 @@ impl BillingLedger {
                 .cmp(&a.settled_at)
                 .then_with(|| b.stripe_invoice_id.cmp(&a.stripe_invoice_id))
         });
-        out
+        Ok(out)
     }
 
     /// List all known tenant billing accounts.
-    pub fn list_accounts(&self) -> Vec<TenantBillingAccount> {
-        let guard = self.inner.lock().expect("billing ledger lock");
-        guard.accounts.values().cloned().collect()
+    pub fn list_accounts(&self) -> anyhow::Result<Vec<TenantBillingAccount>> {
+        let guard = self.lock_ledger()?;
+        Ok(guard.accounts.values().cloned().collect())
     }
 
     /// Apply a verified [`StripeBillingWebhookEvent`] idempotently and return a [`WebhookApplyOutcome`].
@@ -1274,7 +1348,7 @@ impl BillingLedger {
             anyhow::bail!("stripe webhook event id must be non-empty");
         }
         {
-            let guard = self.inner.lock().expect("billing ledger lock");
+            let guard = self.lock_ledger()?;
             if guard.processed_webhooks.contains(&event.id) {
                 let (invoice, account) = match &event.kind {
                     StripeWebhookKind::Invoice(inv) => {
@@ -1285,10 +1359,12 @@ impl BillingLedger {
                     }
                     StripeWebhookKind::SubscriptionChanged(data)
                     | StripeWebhookKind::SubscriptionDeleted(data) => {
-                        let tid = data
-                            .tenant_id
-                            .clone()
-                            .or_else(|| guard.customer_to_tenant.get(&data.stripe_customer_id).cloned());
+                        let tid = data.tenant_id.clone().or_else(|| {
+                            guard
+                                .customer_to_tenant
+                                .get(&data.stripe_customer_id)
+                                .cloned()
+                        });
                         (None, tid.and_then(|t| guard.accounts.get(&t).cloned()))
                     }
                 };
@@ -1299,7 +1375,7 @@ impl BillingLedger {
             StripeWebhookKind::Invoice(inv) => {
                 let mut inv_resolved = inv.clone();
                 if inv_resolved.tenant_id.trim().is_empty() {
-                    if let Some(tid) = self.tenant_for_customer(&inv_resolved.stripe_customer_id) {
+                    if let Some(tid) = self.tenant_for_customer(&inv_resolved.stripe_customer_id)? {
                         inv_resolved.tenant_id = tid;
                     }
                 }
@@ -1318,7 +1394,7 @@ impl BillingLedger {
             }
             StripeWebhookKind::CheckoutSessionCompleted(data) => {
                 {
-                    let guard = self.inner.lock().expect("billing ledger lock");
+                    let guard = self.lock_ledger()?;
                     if guard.processed_webhooks.contains(&event.id) {
                         return Ok(WebhookApplyOutcome::Replayed {
                             invoice: None,
@@ -1338,14 +1414,14 @@ impl BillingLedger {
                     updated_at: Utc::now(),
                 };
                 self.upsert_account(account.clone())?;
-                let mut guard = self.inner.lock().expect("billing ledger lock");
+                let mut guard = self.lock_ledger()?;
                 guard.processed_webhooks.insert(event.id.clone());
                 Ok(WebhookApplyOutcome::Account(account))
             }
             StripeWebhookKind::SubscriptionChanged(data)
             | StripeWebhookKind::SubscriptionDeleted(data) => {
                 {
-                    let guard = self.inner.lock().expect("billing ledger lock");
+                    let guard = self.lock_ledger()?;
                     if guard.processed_webhooks.contains(&event.id) {
                         let existing_acct = data
                             .tenant_id
@@ -1366,7 +1442,7 @@ impl BillingLedger {
                 let tenant_id = match &data.tenant_id {
                     Some(t) if !t.trim().is_empty() => t.clone(),
                     _ => {
-                        let guard = self.inner.lock().expect("billing ledger lock");
+                        let guard = self.lock_ledger()?;
                         guard
                             .customer_to_tenant
                             .get(&data.stripe_customer_id)
@@ -1378,7 +1454,7 @@ impl BillingLedger {
                             })?
                     }
                 };
-                let existing = self.get_account(&tenant_id);
+                let existing = self.get_account(&tenant_id)?;
                 let existing_tier = existing
                     .as_ref()
                     .map(|a| a.plan_tier.clone())
@@ -1392,7 +1468,7 @@ impl BillingLedger {
                     updated_at: Utc::now(),
                 };
                 self.upsert_account(account.clone())?;
-                let mut guard = self.inner.lock().expect("billing ledger lock");
+                let mut guard = self.lock_ledger()?;
                 guard.processed_webhooks.insert(event.id.clone());
                 Ok(WebhookApplyOutcome::Account(account))
             }
@@ -1410,7 +1486,7 @@ impl BillingLedger {
             anyhow::bail!("stripe webhook event id must be non-empty");
         }
         {
-            let guard = self.inner.lock().expect("billing ledger lock");
+            let guard = self.lock_ledger()?;
             if guard.processed_webhooks.contains(&event.id) {
                 return Ok(if !event.data.stripe_invoice_id.is_empty() {
                     guard.invoices.get(&event.data.stripe_invoice_id).cloned()
@@ -1425,7 +1501,7 @@ impl BillingLedger {
                 let resolved_tenant = if !event.data.tenant_id.trim().is_empty() {
                     event.data.tenant_id.clone()
                 } else {
-                    let guard = self.inner.lock().expect("billing ledger lock");
+                    let guard = self.lock_ledger()?;
                     guard
                         .customer_to_tenant
                         .get(&event.data.stripe_customer_id)
@@ -1479,7 +1555,7 @@ impl BillingLedger {
                     }
                     _ => unreachable!(),
                 }
-                let mut guard = self.inner.lock().expect("billing ledger lock");
+                let mut guard = self.lock_ledger()?;
                 if !guard.processed_webhooks.insert(event.id.clone()) {
                     return Ok(guard.invoices.get(&event.data.stripe_invoice_id).cloned());
                 }
@@ -1507,7 +1583,7 @@ impl BillingLedger {
             | "customer.subscription.deleted"
             | "customer.subscription.paused"
             | "customer.subscription.resumed" => {
-                let mut guard = self.inner.lock().expect("billing ledger lock");
+                let mut guard = self.lock_ledger()?;
                 if guard.processed_webhooks.contains(&event.id) {
                     return Ok(None);
                 }
@@ -1584,8 +1660,8 @@ impl BillingLedger {
         observations: &[ObservationRow],
         window_start: Option<DateTime<Utc>>,
         window_end: Option<DateTime<Utc>>,
-    ) -> ReconcileReport {
-        let guard = self.inner.lock().expect("billing ledger lock");
+    ) -> anyhow::Result<ReconcileReport> {
+        let guard = self.lock_ledger()?;
         let meter_events: Vec<&LedgerMeterEvent> = guard
             .events
             .iter()
@@ -1670,7 +1746,7 @@ impl BillingLedger {
         }
 
         let ok = missing_in_db.is_empty() && missing_in_meter.is_empty();
-        ReconcileReport {
+        Ok(ReconcileReport {
             schema: RECONCILE_SCHEMA.into(),
             ok,
             meter_count: meter_events.len(),
@@ -1678,7 +1754,7 @@ impl BillingLedger {
             missing_in_db,
             missing_in_meter,
             by_seat,
-        }
+        })
     }
 }
 
@@ -1781,7 +1857,9 @@ mod tests {
             receipt_id: "aa".repeat(32),
             overall: "PASS".into(),
         }];
-        let report = ledger.reconcile_with_observations("acme", &obs, None, None);
+        let report = ledger
+            .reconcile_with_observations("acme", &obs, None, None)
+            .unwrap();
         assert!(report.ok);
         assert_eq!(report.meter_count, 1);
         assert_eq!(report.db_count, 1);
@@ -1806,7 +1884,7 @@ mod tests {
             },
         };
         assert!(ledger.apply_webhook(&checkout, &cfg()).unwrap().is_none());
-        let acc = ledger.get_account("acme").unwrap();
+        let acc = ledger.get_account("acme").unwrap().unwrap();
         assert_eq!(acc.stripe_customer_id, "cus_acme_1");
         assert_eq!(acc.stripe_subscription_id.as_deref(), Some("sub_acme_1"));
         assert_eq!(acc.plan_tier, "pro");
@@ -1816,7 +1894,10 @@ mod tests {
         let mut replay = checkout.clone();
         replay.data.plan_tier = Some("starter".into());
         assert!(ledger.apply_webhook(&replay, &cfg()).unwrap().is_none());
-        assert_eq!(ledger.get_account("acme").unwrap().plan_tier, "pro");
+        assert_eq!(
+            ledger.get_account("acme").unwrap().unwrap().plan_tier,
+            "pro"
+        );
 
         // Subscription upgrade resolves tenant by stripe_customer_id if tenant_id is omitted.
         let sub_upd = StripeWebhookEvent {
@@ -1832,7 +1913,7 @@ mod tests {
             },
         };
         assert!(ledger.apply_webhook(&sub_upd, &cfg()).unwrap().is_none());
-        let acc = ledger.get_account("acme").unwrap();
+        let acc = ledger.get_account("acme").unwrap().unwrap();
         assert_eq!(acc.plan_tier, "enterprise");
         assert_eq!(acc.status, "past_due");
 
@@ -1849,7 +1930,10 @@ mod tests {
             },
         };
         assert!(ledger.apply_webhook(&sub_del, &cfg()).unwrap().is_none());
-        assert_eq!(ledger.get_account("acme").unwrap().status, "canceled");
+        assert_eq!(
+            ledger.get_account("acme").unwrap().unwrap().status,
+            "canceled"
+        );
 
         // Meter event sync marking enforces write-once semantics.
         let ev = LedgerMeterEvent {
@@ -1863,11 +1947,11 @@ mod tests {
             stripe_usage_record_id: None,
         };
         ledger.record_event(ev).unwrap();
-        assert_eq!(ledger.unsent_meter_events(10).len(), 1);
+        assert_eq!(ledger.unsent_meter_events(10).unwrap().len(), 1);
         assert!(ledger
             .mark_meter_event_synced("acme", "idem-sync-1", "mbur_123")
             .unwrap());
-        assert_eq!(ledger.unsent_meter_events(10).len(), 0);
+        assert_eq!(ledger.unsent_meter_events(10).unwrap().len(), 0);
         // Same record id is idempotent (false); different record id is rejected.
         assert!(!ledger
             .mark_meter_event_synced("acme", "idem-sync-1", "mbur_123")
@@ -1957,7 +2041,9 @@ mod tests {
             receipt_id: "bb".repeat(32),
             overall: "PASS".into(),
         }];
-        let beta_report = ledger.reconcile_with_observations("beta", &beta_obs, None, None);
+        let beta_report = ledger
+            .reconcile_with_observations("beta", &beta_obs, None, None)
+            .unwrap();
         assert!(beta_report.ok);
         assert_eq!(beta_report.meter_count, 1);
         assert_eq!(beta_report.db_count, 1);
@@ -2176,10 +2262,7 @@ mod tests {
                 assert_eq!(inv.tenant_id, "acme");
                 assert_eq!(inv.currency, "USD");
                 assert_eq!(inv.amount_paid_minor, 250);
-                assert_eq!(
-                    inv.paid_at,
-                    DateTime::<Utc>::from_timestamp(1764590400, 0)
-                );
+                assert_eq!(inv.paid_at, DateTime::<Utc>::from_timestamp(1764590400, 0));
             }
             other => panic!("expected Invoice variant, got {other:?}"),
         }
@@ -2238,5 +2321,262 @@ mod tests {
                 "expected placeholder/invalid price ID '{bad}' to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn stripe_checkout_config_rejects_test_keys_in_production() {
+        let base = StripeCheckoutConfig {
+            api_base_url: DEFAULT_STRIPE_API_BASE_URL.into(),
+            secret_key: "sk_live_prod_valid_12345".into(),
+            allowed_redirect_origins: vec!["https://verify.arkhe.cloud".into()],
+            starter_price_id: "price_1QkStarterReal".into(),
+            pro_price_id: "price_1QkProReal".into(),
+            enterprise_price_id: "price_1QkEnterpriseReal".into(),
+        };
+
+        // Chaves live (secreta ou restrita) são aceitas em produção.
+        for live_key in ["sk_live_prod_valid_12345", "rk_live_prod_restricted_12345"] {
+            let mut cfg = base.clone();
+            cfg.secret_key = live_key.into();
+            assert!(
+                cfg.validate_in(crate::RuntimeEnvironment::Production)
+                    .is_ok(),
+                "esperava chave live '{live_key}' aceita em produção via validate_in"
+            );
+            assert!(
+                cfg.validate_for_environment(true).is_ok(),
+                "esperava chave live '{live_key}' aceita em produção via validate_for_environment"
+            );
+        }
+
+        // Chaves de teste, publicáveis ou sem prefixo live são bloqueadas em produção (fail-closed).
+        for bad_prod_key in [
+            "sk_test_12345",
+            "rk_test_12345",
+            "pk_test_12345",
+            "pk_live_12345",
+            "whsec_12345",
+            "mock_local_key",
+            "sk_live_",
+            "rk_live_",
+            "arbitrary_non_stripe_key",
+        ] {
+            let mut cfg = base.clone();
+            cfg.secret_key = bad_prod_key.into();
+            let err_in = cfg
+                .validate_in(crate::RuntimeEnvironment::Production)
+                .expect_err("chave não-live deve falhar em produção via validate_in");
+            let err_env = cfg
+                .validate_for_environment(true)
+                .expect_err("chave não-live deve falhar em produção via validate_for_environment");
+            for msg in [err_in.to_string(), err_env.to_string()] {
+                assert!(
+                    msg.contains("FAIL_CLOSED"),
+                    "erro de produção para '{bad_prod_key}' deve indicar FAIL_CLOSED, obteve: {msg}"
+                );
+                if !matches!(bad_prod_key, "sk_live_" | "rk_live_") {
+                    assert!(
+                        !msg.contains(bad_prod_key),
+                        "mensagem de erro não deve vazar o segredo Stripe: {msg}"
+                    );
+                }
+            }
+        }
+
+        // Em ambiente não-produtivo (development/staging), chaves de teste e mocks locais continuam aceitos.
+        for dev_key in ["sk_test_12345", "rk_test_12345", "mock_local_key"] {
+            let mut cfg = base.clone();
+            cfg.secret_key = dev_key.into();
+            assert!(
+                cfg.validate_in(crate::RuntimeEnvironment::Development)
+                    .is_ok(),
+                "development deve aceitar '{dev_key}'"
+            );
+            assert!(
+                cfg.validate_in(crate::RuntimeEnvironment::Staging).is_ok(),
+                "staging deve aceitar '{dev_key}'"
+            );
+            assert!(
+                cfg.validate_for_environment(false).is_ok(),
+                "esperava chave '{dev_key}' aceita fora de produção"
+            );
+        }
+    }
+
+    #[test]
+    fn stripe_checkout_config_rejects_publishable_key_as_secret() {
+        let base = StripeCheckoutConfig {
+            api_base_url: DEFAULT_STRIPE_API_BASE_URL.into(),
+            secret_key: "sk_test_12345".into(),
+            allowed_redirect_origins: vec!["https://verify.arkhe.cloud".into()],
+            starter_price_id: "price_1QkStarterReal".into(),
+            pro_price_id: "price_1QkProReal".into(),
+            enterprise_price_id: "price_1QkEnterpriseReal".into(),
+        };
+
+        for pk in [
+            "pk_test_12345",
+            "pk_live_12345",
+            "  pk_test_padded_12345  ",
+            "PK_LIVE_UPPER_12345",
+        ] {
+            let mut cfg = base.clone();
+            cfg.secret_key = pk.into();
+            for is_production in [false, true] {
+                let err = cfg
+                    .validate_for_environment(is_production)
+                    .expect_err("chave publicável pk_* deve ser rejeitada como secret_key");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("FAIL_CLOSED"),
+                    "erro para '{pk}' (is_production={is_production}) deve indicar FAIL_CLOSED, obteve: {msg}"
+                );
+                assert!(
+                    !msg.contains(pk.trim()),
+                    "mensagem de erro não deve vazar a chave configurada"
+                );
+            }
+            for env in [
+                crate::RuntimeEnvironment::Development,
+                crate::RuntimeEnvironment::Staging,
+                crate::RuntimeEnvironment::Production,
+            ] {
+                assert!(
+                    cfg.validate_in(env).is_err(),
+                    "validate_in({env}) também deve rejeitar chave publicável '{pk}'"
+                );
+            }
+            assert!(
+                cfg.validate().is_err(),
+                "validate() também deve rejeitar chave publicável '{pk}'"
+            );
+        }
+    }
+
+    #[test]
+    fn poisoned_billing_ledger_fails_closed_across_all_read_and_write_methods() {
+        let ledger = BillingLedger::new();
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let account = TenantBillingAccount {
+            tenant_id: "acme".into(),
+            stripe_customer_id: "cus_acme_1".into(),
+            stripe_subscription_id: Some("sub_acme_1".into()),
+            plan_tier: "pro".into(),
+            status: "active".into(),
+            updated_at: now,
+        };
+        let ev = LedgerMeterEvent {
+            tenant_id: "acme".into(),
+            seat: "acme-prod".into(),
+            idempotency_key: "idem-poison-1".into(),
+            receipt_id: "aa".repeat(32),
+            overall: "PASS".into(),
+            units: 1,
+            recorded_at: now,
+            stripe_usage_record_id: None,
+        };
+        let webhook = StripeWebhookEvent {
+            id: "evt_poison_1".into(),
+            event_type: "invoice.paid".into(),
+            data: StripeWebhookInvoiceData {
+                stripe_invoice_id: "in_poison_1".into(),
+                stripe_customer_id: "cus_acme_1".into(),
+                tenant_id: "acme".into(),
+                currency: "USD".into(),
+                amount_paid_minor: 0,
+                paid_at: Some(now),
+                ..Default::default()
+            },
+        };
+        let billing_webhook = StripeBillingWebhookEvent {
+            id: "evt_poison_2".into(),
+            event_type: "checkout.session.completed".into(),
+            kind: StripeWebhookKind::CheckoutSessionCompleted(StripeCheckoutWebhookData {
+                tenant_id: "acme".into(),
+                stripe_customer_id: "cus_acme_1".into(),
+                stripe_subscription_id: Some("sub_acme_1".into()),
+                plan_tier: Some("pro".into()),
+                status: Some("active".into()),
+            }),
+        };
+
+        ledger.poison_for_test();
+
+        let assert_poisoned = |res: anyhow::Error, method: &str| {
+            let msg = res.to_string();
+            assert!(
+                msg.contains("poisoned"),
+                "método {method} deve retornar erro de mutex envenenado, recebeu: {msg}"
+            );
+        };
+
+        assert_poisoned(ledger.get_account("acme").unwrap_err(), "get_account");
+        assert_poisoned(
+            ledger.tenant_for_customer("cus_acme_1").unwrap_err(),
+            "tenant_for_customer",
+        );
+        assert_poisoned(
+            ledger.upsert_account(account).unwrap_err(),
+            "upsert_account",
+        );
+        assert_poisoned(ledger.record_event(ev).unwrap_err(), "record_event");
+        assert_poisoned(
+            ledger
+                .build_invoice("acme", "cus_acme_1", "in_1", &cfg())
+                .unwrap_err(),
+            "build_invoice",
+        );
+        assert_poisoned(
+            ledger.unsent_meter_events(10).unwrap_err(),
+            "unsent_meter_events",
+        );
+        assert_poisoned(
+            ledger
+                .mark_meter_event_synced("acme", "idem-poison-1", "mbur_1")
+                .unwrap_err(),
+            "mark_meter_event_synced",
+        );
+        assert_poisoned(
+            ledger.meter_event_count_for_tenant("acme").unwrap_err(),
+            "meter_event_count_for_tenant",
+        );
+        assert_poisoned(
+            ledger
+                .meter_events_in_window("acme", now, now + chrono::Duration::hours(1))
+                .unwrap_err(),
+            "meter_events_in_window",
+        );
+        assert_poisoned(
+            ledger
+                .meter_usage_buckets_for_tenant(
+                    "acme",
+                    now,
+                    now + chrono::Duration::hours(1),
+                    false,
+                )
+                .unwrap_err(),
+            "meter_usage_buckets_for_tenant",
+        );
+        assert_poisoned(
+            ledger.list_invoices_for_tenant("acme").unwrap_err(),
+            "list_invoices_for_tenant",
+        );
+        assert_poisoned(ledger.list_accounts().unwrap_err(), "list_accounts");
+        assert_poisoned(
+            ledger
+                .apply_billing_webhook(&billing_webhook, &cfg())
+                .unwrap_err(),
+            "apply_billing_webhook",
+        );
+        assert_poisoned(
+            ledger.apply_webhook(&webhook, &cfg()).unwrap_err(),
+            "apply_webhook",
+        );
+        assert_poisoned(
+            ledger
+                .reconcile_with_observations("acme", &[], None, None)
+                .unwrap_err(),
+            "reconcile_with_observations",
+        );
     }
 }

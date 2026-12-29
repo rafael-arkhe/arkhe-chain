@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
+import numpy as np
+
 from .etl_contract import (
     ColumnContract,
     ColumnDType,
@@ -387,6 +389,179 @@ class TabularFeatureExtractor(Protocol):
         ...
 
 
+def _validate_split_vector(
+    values: np.ndarray | Sequence[Any], expected_len: int, *, field_name: str
+) -> np.ndarray:
+    """Valida vetor auxiliar de partição (grupos/timestamps) em modo fail-closed."""
+    arr = np.asarray(values)
+    if arr.ndim != 1 or len(arr) != expected_len:
+        raise ELTContractError(
+            f"{REASON_REJECTED_LEAKAGE}: `{field_name}` deve ser 1D com tamanho {expected_len}; "
+            f"recebido shape={arr.shape}."
+        )
+    if arr.dtype == object and any(item is None for item in arr.tolist()):
+        raise ELTContractError(f"{REASON_REJECTED_LEAKAGE}: `{field_name}` contém valor(es) None.")
+    if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
+        raise ELTContractError(f"{REASON_REJECTED_LEAKAGE}: `{field_name}` contém valor(es) NaN/Inf.")
+    return arr
+
+
+def _resolve_test_count(total_count: int, test_size: float | int, *, context: str) -> int:
+    """Resolve e valida `n_test` em modo fail-closed sem dependências externas."""
+    if isinstance(test_size, bool):
+        raise ELTContractError(f"`test_size` inválido para {context}: {test_size!r}.")
+    if isinstance(test_size, float):
+        if not math.isfinite(test_size) or not (0.0 < test_size < 1.0):
+            raise ELTContractError(f"`test_size` inválido para {context}: {test_size!r}.")
+        n_test = max(1, int(round(total_count * test_size)))
+    elif isinstance(test_size, int):
+        n_test = test_size
+    else:
+        raise ELTContractError(f"`test_size` inválido para {context}: {test_size!r}.")
+    if n_test <= 0 or n_test >= total_count:
+        raise ELTContractError(
+            f"`test_size` produziu partição degenerada em {context} (total={total_count}, n_test={n_test})."
+        )
+    return n_test
+
+
+def split_train_test_indices(
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    test_size: float | int = 0.25,
+    seed: int = 0,
+    groups: np.ndarray | Sequence[Any] | None = None,
+    timestamps: np.ndarray | Sequence[Any] | None = None,
+) -> tuple[np.ndarray, np.ndarray, str]:
+    """Seleciona índices treino/teste em NumPy puro com suporte a split por grupo e/ou temporal fail-closed.
+
+    Estratégias suportadas:
+      - `stratified_random`: quando `groups` e `timestamps` são `None`.
+      - `temporal`: corte determinístico ordenado por `timestamps` (`mergesort`).
+      - `temporal_group`: corte temporal determinístico com verificação fail-closed de
+        disjuntividade de `groups` entre treino e teste.
+      - `group`: partição disjunta por `groups` usando `np.random.default_rng(seed)`.
+    """
+    X_arr = np.asarray(X)
+    y_arr = np.asarray(y)
+    if X_arr.ndim == 0 or y_arr.ndim != 1:
+        raise ELTContractError(
+            f"`X` (ndim={X_arr.ndim}) deve ser >=1D e `y` (ndim={y_arr.ndim}) deve ser 1D."
+        )
+    n_samples = len(y_arr)
+    if len(X_arr) != n_samples or n_samples < 2:
+        raise ELTContractError(f"`X` ({len(X_arr)}) e `y` ({n_samples}) devem ter o mesmo tamanho (>= 2).")
+
+    rng = np.random.default_rng(seed)
+
+    if groups is None and timestamps is None:
+        n_test = _resolve_test_count(n_samples, test_size, context="split estratificado")
+        n_train = n_samples - n_test
+        classes, counts = np.unique(y_arr, return_counts=True)
+        if len(classes) == 1:
+            perm = rng.permutation(n_samples)
+            return perm[:n_train].astype(int), perm[n_train:].astype(int), "stratified_random"
+        if np.any(counts < 2):
+            raise ELTContractError(
+                "Split estratificado exige ao menos 2 amostras por classe para preservar treino e teste."
+            )
+        if n_test < len(classes) or n_train < len(classes):
+            raise ELTContractError(
+                f"Partição estratificada degenerada: n_classes={len(classes)}, "
+                f"n_train={n_train}, n_test={n_test}."
+            )
+
+        exact = counts * (n_test / n_samples)
+        alloc = np.clip(np.floor(exact).astype(int), 1, counts - 1)
+        rem = n_test - int(alloc.sum())
+        while rem > 0:
+            order = np.argsort(-(exact - alloc), kind="mergesort")
+            progressed = False
+            for idx in order:
+                if rem == 0:
+                    break
+                if alloc[idx] < counts[idx] - 1:
+                    alloc[idx] += 1
+                    rem -= 1
+                    progressed = True
+            if not progressed:
+                break
+        while rem < 0:
+            order = np.argsort(exact - alloc, kind="mergesort")
+            progressed = False
+            for idx in order:
+                if rem == 0:
+                    break
+                if alloc[idx] > 1:
+                    alloc[idx] -= 1
+                    rem += 1
+                    progressed = True
+            if not progressed:
+                break
+
+        train_parts: list[np.ndarray] = []
+        test_parts: list[np.ndarray] = []
+        for cls, c_test in zip(classes, alloc):
+            cls_idx = rng.permutation(np.flatnonzero(y_arr == cls))
+            test_parts.append(cls_idx[: int(c_test)])
+            train_parts.append(cls_idx[int(c_test) :])
+
+        train_idx = rng.permutation(np.concatenate(train_parts)).astype(int)
+        test_idx = rng.permutation(np.concatenate(test_parts)).astype(int)
+        return train_idx, test_idx, "stratified_random"
+
+    grp = _validate_split_vector(groups, n_samples, field_name="groups") if groups is not None else None
+    ts = (
+        _validate_split_vector(timestamps, n_samples, field_name="timestamps")
+        if timestamps is not None
+        else None
+    )
+
+    if ts is not None:
+        n_test = _resolve_test_count(n_samples, test_size, context="corte temporal")
+        order = np.argsort(ts, kind="mergesort")
+        n_train = n_samples - n_test
+        train_idx = np.asarray(order[:n_train], dtype=int)
+        test_idx = np.asarray(order[n_train:], dtype=int)
+
+        if ts[train_idx].max() > ts[test_idx].min():
+            raise ELTContractError(
+                f"{REASON_REJECTED_LEAKAGE}: violação temporal detectada no corte determinístico."
+            )
+
+        if grp is not None:
+            overlap = set(grp[train_idx].tolist()) & set(grp[test_idx].tolist())
+            if overlap:
+                raise ELTContractError(
+                    f"{REASON_REJECTED_LEAKAGE}: sobreposição de grupo entre treino e teste no corte "
+                    f"temporal: {sorted(overlap, key=str)!r}."
+                )
+            return train_idx, test_idx, "temporal_group"
+        return train_idx, test_idx, "temporal"
+
+    assert grp is not None
+    unique_groups = np.unique(grp)
+    if len(unique_groups) < 2:
+        raise ELTContractError(
+            f"{REASON_REJECTED_LEAKAGE}: `groups` precisa de ao menos 2 grupos distintos para split disjunto."
+        )
+    n_test_groups = _resolve_test_count(len(unique_groups), test_size, context="split por grupo")
+    shuffled_groups = unique_groups[rng.permutation(len(unique_groups))]
+    test_group_set = set(shuffled_groups[:n_test_groups].tolist())
+    is_test = np.array([item in test_group_set for item in grp.tolist()], dtype=bool)
+    train_idx = np.flatnonzero(~is_test).astype(int)
+    test_idx = np.flatnonzero(is_test).astype(int)
+
+    overlap = set(grp[train_idx].tolist()) & set(grp[test_idx].tolist())
+    if overlap:
+        raise ELTContractError(
+            f"{REASON_REJECTED_LEAKAGE}: sobreposição de grupo detectada entre treino e teste: "
+            f"{sorted(overlap, key=str)!r}."
+        )
+    return train_idx, test_idx, "group"
+
+
 __all__ = [
     "ColumnContract",
     "ColumnDType",
@@ -403,6 +578,7 @@ __all__ = [
     "canonical_jcs_bytes",
     "compute_canonical_features_sha256",
     "compute_file_sha256",
+    "split_train_test_indices",
     "validate_column_identifier",
     "validate_sha256_hex",
 ]

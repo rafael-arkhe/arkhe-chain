@@ -12,6 +12,7 @@ arkhe-l10n = { path = "../../../../kernel/arkhe-l10n" }
 arkhe-observability = { path = "../../../../probes/arkhe-observability" }
 arkhe-platform = { path = "../arkhe-platform", features = ["http"] }
 arkhe-runtime-client = { path = "../../../../orchestration/arkhe-runtime-client" }
+arkhe-sql = { path = "../../../../storage/sql/crates/arkhe-sql" }
 arkhe-flow = { path = "../arkhe-flow" }
 arkhe-telemetry = { workspace = true, features = ["http"] }
 arkhe-verify-core = { path = "../../../../verification/crates/arkhe-verify-core", features = ["full"] }
@@ -34,6 +35,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 arkhe-anonymize = { path = "../arkhe-anonymize" }
+arkhe-platform = { path = "../arkhe-platform", features = ["http", "test-support"] }
 arkhe-pqc-core = { workspace = true, features = ["std", "verify-only", "ml-dsa-65"] }
 ed25519-dalek.workspace = true
 

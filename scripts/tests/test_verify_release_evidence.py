@@ -1315,6 +1315,113 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             schema["properties"]["trusted_base_manifest_sha256"]["pattern"], "^[0-9a-f]{64}$"
         )
 
+    def test_decode_strict_hex_contract(self) -> None:
+        self.assertEqual(rgc.decode_strict_hex("01abef"), b"\x01\xab\xef")
+        self.assertEqual(
+            rgc.decode_strict_hex("01ABEF", require_lowercase=False),
+            b"\x01\xab\xef",
+        )
+        self.assertEqual(rgc.decode_strict_hex("", allow_empty=True), b"")
+        self.assertEqual(rgc.decode_strict_hex("aa" * 32, expected_bytes=32), b"\xaa" * 32)
+
+        invalid_cases: list[tuple[str, object, dict[str, object]]] = [
+            ("whitespace_interno_espaco", "aa bb", {}),
+            ("whitespace_interno_tab_newline", "aa\t\nbb", {}),
+            ("somente_espacos", "    ", {}),
+            ("somente_espacos_allow_empty", "    ", {"allow_empty": True}),
+            ("vazio_sem_allow_empty", "", {}),
+            ("maiusculas_por_padrao", "AABB", {}),
+            ("comprimento_impar", "abc", {}),
+            ("tamanho_bytes_divergente", "aabb", {"expected_bytes": 4}),
+            ("tipo_nao_string", b"\xaa\xbb", {}),
+            ("prefixo_0x", "0xaabb", {}),
+        ]
+        for label, raw_value, kwargs in invalid_cases:
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    rgc.decode_strict_hex(raw_value, **kwargs)  # type: ignore[arg-type]
+
+    def test_prereg_manifest_ref_rejects_whitespace_padded_signature_hex(self) -> None:
+        bad_signatures = [
+            ("spaces_128", "aa" + (" " * 124) + "bb"),
+            ("tabs_newlines_128", "aa" + ("\t\n" * 62) + "bb"),
+        ]
+        for label, bad_sig in bad_signatures:
+            with self.subTest(case=label):
+                payload = _make_m1_payload()
+                payload["prereg_manifest_ref"]["signature_hex"] = bad_sig
+                errors: list[dict] = []
+                ev.validate_prereg_manifest_ref(
+                    payload, execution_timestamp_field="executed_at_utc", errors=errors
+                )
+                codes = [err["code"] for err in errors]
+                self.assertIn(
+                    ev.EVIDENCE_PREREG_SIGNATURE_MISSING,
+                    codes,
+                    msg=f"Esperada rejeição fail-closed para signature_hex={bad_sig!r}",
+                )
+
+    def test_verify_ed25519_envelope_rejects_whitespace_in_signature_and_trusted_pubkeys(
+        self,
+    ) -> None:
+        payload = _make_m1_payload()
+        signed = _sign_bundle(
+            payload,
+            signer_identity="auditor@acme.org",
+            scheme="ed25519-detached-v1",
+        )
+        valid_sig = signed["signature"]
+        payload_sha256 = valid_sig["payload_sha256"]
+        valid_pubkey_hex, _ = _ed25519_sign_digest(TEST_ED25519_SEED, payload_sha256)
+        trusted = {"acme-kms-key-01": valid_pubkey_hex}
+
+        # Sanidade: envelope válido passa antes da mutação.
+        ok_baseline, reason_baseline = ev.verify_ed25519_envelope(
+            valid_sig, payload_sha256, trusted
+        )
+        self.assertTrue(ok_baseline, msg=reason_baseline)
+
+        bad_sig_cases = [
+            ("spaces_128", "aa" + (" " * 124) + "bb"),
+            ("tabs_newlines_128", "aa" + ("\t\n" * 62) + "bb"),
+            (
+                "embedded_space",
+                valid_sig["signature_hex"][:64] + " " + valid_sig["signature_hex"][64:],
+            ),
+            (
+                "embedded_tab_newline",
+                valid_sig["signature_hex"][:32] + "\t\n" + valid_sig["signature_hex"][32:],
+            ),
+        ]
+        for label, bad_sig_hex in bad_sig_cases:
+            with self.subTest(signature_case=label):
+                mutated_sig = dict(valid_sig)
+                mutated_sig["signature_hex"] = bad_sig_hex
+                ok, reason = ev.verify_ed25519_envelope(mutated_sig, payload_sha256, trusted)
+                self.assertFalse(ok)
+                self.assertIn(
+                    "hex",
+                    (reason or "").lower(),
+                    msg=f"signature_hex com whitespace deveria falhar na decodificação hex, obtido: {reason!r}",
+                )
+
+        bad_pubkey_cases = [
+            ("internal_space", valid_pubkey_hex[:32] + " " + valid_pubkey_hex[32:]),
+            ("internal_tab_newline", valid_pubkey_hex[:16] + "\t\n" + valid_pubkey_hex[16:]),
+            ("leading_trailing_space", f" {valid_pubkey_hex} "),
+            ("uppercase", valid_pubkey_hex.upper()),
+        ]
+        for label, bad_pubkey in bad_pubkey_cases:
+            with self.subTest(pubkey_case=label):
+                ok, reason = ev.verify_ed25519_envelope(
+                    valid_sig, payload_sha256, {"acme-kms-key-01": bad_pubkey}
+                )
+                self.assertFalse(
+                    ok,
+                    msg=f"trusted_pubkeys com {label} deveria ser rejeitado fail-closed",
+                )
+                self.assertIsNotNone(reason)
+
     def test_export_ledger_bundle_binds_git_commit_workload_id_and_trusted_base_manifest(
         self,
     ) -> None:
@@ -2435,6 +2542,69 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             )
             probe_data = json.loads(proc.stdout)
             self.assertEqual(contract_results, probe_data["results"])
+
+    def test_verify_ed25519_envelope_rejects_whitespace_and_uppercase_hex(self) -> None:
+        """Garante rejeição fail-closed de whitespace e hex maiúsculo antes de bytes.fromhex()."""
+        seed = b"arkhe-strict-hex-ed25519-seed-01"
+        pubkey_hex, sig_hex = _ed25519_sign_digest(seed, VALID_SHA256)
+        valid_sig = {"public_key_id": "acme-kms-key-01", "signature_hex": sig_hex}
+
+        # Linha de base válida deve passar.
+        ok, err = ev.verify_ed25519_envelope(
+            valid_sig, VALID_SHA256, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertTrue(ok, msg=err)
+
+        # signature_hex com whitespace interno ou somente espaços deve falhar como hex inválido.
+        for bad_sig_hex in (
+            "a" * 126 + "  ",
+            "ab " * 42 + "ab",
+            " " * 128,
+        ):
+            bad_sig = {"public_key_id": "acme-kms-key-01", "signature_hex": bad_sig_hex}
+            ok, err = ev.verify_ed25519_envelope(
+                bad_sig, VALID_SHA256, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+            )
+            self.assertFalse(ok)
+            self.assertIsNotNone(err)
+            self.assertIn("hex", (err or "").lower())
+
+        # signature_hex em maiúsculo deve ser rejeitado.
+        ok, err = ev.verify_ed25519_envelope(
+            {"public_key_id": "acme-kms-key-01", "signature_hex": sig_hex.upper()},
+            VALID_SHA256,
+            trusted_pubkeys={"acme-kms-key-01": pubkey_hex},
+        )
+        self.assertFalse(ok)
+
+        # trusted_pubkeys com whitespace interno, bordas, somente espaços ou maiúsculo deve falhar.
+        for bad_pubkey in (
+            pubkey_hex[:32] + "  " + pubkey_hex[32:],
+            f" {pubkey_hex} ",
+            "    ",
+            pubkey_hex.upper(),
+        ):
+            ok, err = ev.verify_ed25519_envelope(
+                valid_sig, VALID_SHA256, trusted_pubkeys={"acme-kms-key-01": bad_pubkey}
+            )
+            self.assertFalse(ok, msg=f"pubkey inválida foi aceita: {bad_pubkey!r}")
+            self.assertIsNotNone(err)
+            self.assertIn("not valid hexadecimal", err or "")
+
+    def test_prereg_manifest_ref_signature_hex_rejects_whitespace_and_uppercase_hex(self) -> None:
+        """Garante rejeição fail-closed de whitespace e hex maiúsculo em prereg_manifest_ref.signature_hex."""
+        for bad_sig_hex in (
+            "a" * 126 + "  ",
+            "ab " * 42 + "ab",
+            " " * 128,
+            "A" * 128,
+        ):
+            payload = _make_m1_payload()
+            payload["prereg_manifest_ref"]["signature_hex"] = bad_sig_hex
+            signed = _sign_bundle(payload, signer_identity="auditor@independent-lab.org")
+            res = ev.verify_evidence_bundle(signed)
+            self.assertFalse(res["ok"], msg=f"signature_hex inválida aceita: {bad_sig_hex!r}")
+            self.assertIn(ev.EVIDENCE_PREREG_SIGNATURE_MISSING, res["error_codes"])
 
 
 def _make_pol_g2_legacy_payload(**overrides: object) -> dict:

@@ -29,6 +29,11 @@ from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     sha256_jcs_canonical,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_sha256_hex
+from arkhe_runtime.serving_optimization_contract import (
+    ServingOptimizationContractError,
+    ServingOptimizationProfile,
+)
 
 # ---------------------------------------------------------------------------
 # Constantes canônicas Softspace² (Phase 0, SS-I1..SS-I8, TM-01..TM-08)
@@ -72,16 +77,6 @@ SUPPORTED_SERVING_BACKENDS: tuple[str, ...] = ("ollama", "vllm", "azure")
 
 def _is_non_empty_trimmed(value: object) -> bool:
     return isinstance(value, str) and bool(value) and value == value.strip()
-
-
-def _is_sha256_hex(value: object) -> bool:
-    if not isinstance(value, str) or len(value) != 64:
-        return False
-    try:
-        bytes.fromhex(value)
-    except ValueError:
-        return False
-    return True
 
 
 def _is_27b_4bit_profile(model_profile: str) -> bool:
@@ -175,7 +170,7 @@ class Phase0ClosureGate:
 
     def validate(self) -> None:
         """Valida que todas as decisões `OD-01`–`OD-25` estão fechadas."""
-        if not _is_sha256_hex(self.closure_manifest_sha256):
+        if not is_strict_sha256_hex(self.closure_manifest_sha256):
             raise KvLifecycleError(
                 "closure_manifest_sha256 inválido: esperado digest SHA-256 de 64 hex",
                 invariant="SS-I1",
@@ -259,9 +254,10 @@ class LocalServingContractBinding:
     model_digest: str
     context_tokens: int
     max_output_tokens: int
+    optimization_profile: ServingOptimizationProfile | None = None
 
     def validate(self) -> None:
-        """Valida pinagem de `model_digest` e limites de contexto em modo fail-closed."""
+        """Valida pinagem de `model_digest`, limites de contexto e `optimization_profile` em modo fail-closed."""
         if self.backend not in SUPPORTED_SERVING_BACKENDS:
             raise KvLifecycleError(
                 f"backend de serving não suportado: {self.backend!r}",
@@ -298,6 +294,24 @@ class LocalServingContractBinding:
                 invariant="SS-I8",
                 mitigation="TM-07",
             )
+        if self.optimization_profile is not None:
+            if not isinstance(self.optimization_profile, ServingOptimizationProfile):
+                raise KvLifecycleError(
+                    "optimization_profile deve ser instância de ServingOptimizationProfile",
+                    invariant="SS-I8",
+                    mitigation="TM-07",
+                )
+            try:
+                self.optimization_profile.validate(
+                    context_tokens=self.context_tokens,
+                    backend=self.backend,
+                )
+            except ServingOptimizationContractError as exc:
+                raise KvLifecycleError(
+                    f"optimization_profile inválido: {exc}",
+                    invariant="SS-I8",
+                    mitigation="TM-07",
+                ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -348,7 +362,7 @@ class KvBlockId:
                 invariant="SS-I3",
                 mitigation="TM-01",
             )
-        if not _is_sha256_hex(self.content_digest):
+        if not is_strict_sha256_hex(self.content_digest):
             raise KvLifecycleError(
                 "content_digest do KvBlockId deve ser SHA-256 hexadecimal de 64 caracteres",
                 invariant="SS-I3",

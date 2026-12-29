@@ -1,31 +1,8 @@
-import { createRequire } from 'node:module';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import AxeBuilder from '@axe-core/playwright';
 import { test, expect } from '@playwright/test';
 import { loginAs } from './helpers.mjs';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
 const WCAG22_AA_TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
-
-function loadAxeBuilder() {
-  const candidates = [
-    createRequire(import.meta.url),
-    createRequire(resolve(__dirname, '../../arkhe-enterprise/package.json')),
-  ];
-  for (const req of candidates) {
-    try {
-      const mod = req('@axe-core/playwright');
-      return mod.default ?? mod.AxeBuilder ?? mod;
-    } catch {
-      // tenta próximo candidato
-    }
-  }
-  throw new Error(
-    'Não foi possível resolver @axe-core/playwright para a suíte WCAG 2.2 AA de /usf.',
-  );
-}
-
-const AxeBuilder = loadAxeBuilder();
 
 async function assertNoWcag22AaViolations(page, contextLabel) {
   const results = await new AxeBuilder({ page }).withTags(WCAG22_AA_TAGS).analyze();
@@ -153,5 +130,148 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await assertNoWcag22AaViolations(page, '/usf ConfirmDialog FS-CONF-001');
     await page.keyboard.press('Escape');
     await expect(confirmDialog).toHaveCount(0);
+  });
+
+  test('6 sub-abas secundárias suportam ArrowRight/ArrowLeft/Home/End, tabIndex móvel, aria-controls -> tabpanel e axe-core WCAG 2.2 AA', async ({ page }) => {
+    const subTabViews = [
+      { view: 'execution', tablistName: 'Abas de inspeção de execução', expectedCount: 2 },
+      { view: 'policy', tablistName: 'Abas do Policy & Mount Manager', expectedCount: 4 },
+      { view: 'artifacts', tablistName: 'Abas de Artefatos e Evidências', expectedCount: 3 },
+      { view: 'conformance', tablistName: 'Abas do Executor de Conformidade', expectedCount: 3 },
+      { view: 'trust', tablistName: 'Abas de Trust e Identidade', expectedCount: 3 },
+      { view: 'rpc', tablistName: 'Abas do Protocolo IPC/RPC', expectedCount: 3 },
+    ];
+
+    await loginAs(page, 'owner', '/usf');
+
+    for (const { view, tablistName, expectedCount } of subTabViews) {
+      await page.goto(`/usf?view=${view}`);
+
+      const tablist = page.getByRole('tablist', { name: tablistName });
+      await expect(tablist).toBeVisible();
+
+      const tabs = tablist.getByRole('tab');
+      await expect(tabs).toHaveCount(expectedCount);
+
+      const assertActiveTabContract = async expectedIndex => {
+        for (let i = 0; i < expectedCount; i += 1) {
+          const tab = tabs.nth(i);
+          if (i === expectedIndex) {
+            await expect(tab).toHaveAttribute('aria-selected', 'true');
+            await expect(tab).toHaveAttribute('tabindex', '0');
+            const controlsId = await tab.getAttribute('aria-controls');
+            expect(controlsId, `${tablistName}[${i}] deve declarar aria-controls`).toBeTruthy();
+            const panel = page.locator(`[id="${controlsId}"][role="tabpanel"]`);
+            await expect(panel).toBeVisible();
+          } else {
+            await expect(tab).toHaveAttribute('aria-selected', 'false');
+            await expect(tab).toHaveAttribute('tabindex', '-1');
+          }
+        }
+      };
+
+      // Estado inicial: foca aba 0 para engajar o RovingFocusGroup do Radix Tabs
+      await tabs.nth(0).focus();
+      await assertActiveTabContract(0);
+      await assertNoWcag22AaViolations(page, `/usf?view=${view} (${tablistName} — inicial)`);
+
+      // Navega com ArrowRight -> aba 1
+      await page.keyboard.press('ArrowRight');
+      await assertActiveTabContract(1);
+      await expect(tabs.nth(1)).toBeFocused();
+
+      // End -> última aba
+      await page.keyboard.press('End');
+      await assertActiveTabContract(expectedCount - 1);
+      await expect(tabs.nth(expectedCount - 1)).toBeFocused();
+
+      // Home -> primeira aba
+      await page.keyboard.press('Home');
+      await assertActiveTabContract(0);
+      await expect(tabs.nth(0)).toBeFocused();
+
+      // ArrowLeft a partir da primeira aba -> envolve para última aba
+      await page.keyboard.press('ArrowLeft');
+      await assertActiveTabContract(expectedCount - 1);
+      await expect(tabs.nth(expectedCount - 1)).toBeFocused();
+
+      await assertNoWcag22AaViolations(page, `/usf?view=${view} (${tablistName} — última aba)`);
+
+      if (process.env.ARKHE_SAVE_SCREENSHOTS === '1' && view === 'policy') {
+        await page.screenshot({ path: '/tmp/usf-subtabs-policy-focus.png', fullPage: false });
+      }
+    }
+  });
+
+  test('sub-hub AGI (4 visões em Radix Tabs e 4 modais fail-closed) cumpre WCAG 2.2 AA', async ({ page }) => {
+    await loginAs(page, 'owner', '/usf');
+
+    const agiSection = page.getByRole('region', { name: /USF P7 · AGI Studio/i });
+    await expect(agiSection).toBeVisible();
+
+    // 4 visões AGI via @radix-ui/react-tabs
+    const agiTabs = [
+      { label: /AGI 1\. Cognição & Memória/i, heading: /Cognição & Memória/i, slug: 'cognition' },
+      { label: /AGI 2\. Execução & Contenção/i, heading: /Execução & Contenção Fail-Closed/i, slug: 'containment' },
+      { label: /AGI 3\. Avaliação F1-F6 & Provas/i, heading: /Avaliação F1-F6, Calibração & Provas Formais/i, slug: 'evaluation' },
+      { label: /AGI 4\. Governança ASI L7-L10/i, heading: /Governança ASI L7-L10, ModelRegistry & Federação/i, slug: 'governance' },
+    ];
+
+    for (const tab of agiTabs) {
+      await agiSection.getByRole('tab', { name: tab.label }).click();
+      await expect(agiSection.getByRole('heading', { name: tab.heading })).toBeVisible();
+      await assertNoWcag22AaViolations(page, `/usf AGI tab ${tab.slug}`);
+    }
+
+    if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
+      await agiSection.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: '/tmp/usf-agi-studio.png', fullPage: false });
+    }
+
+    // Modal 1: agi-dispatch-action (validação inline fail-closed + Escape)
+    const dispatchBtn = agiSection.getByRole('button', { name: /Despachar Ação AGI/i });
+    await dispatchBtn.click();
+    const dispatchDialog = page.locator('#agi-dispatch-action');
+    await expect(dispatchDialog).toBeVisible();
+    await dispatchDialog.getByRole('button', { name: /Validar e Despachar/i }).click();
+    await expect(dispatchDialog.getByRole('alert')).toBeVisible();
+    await assertNoWcag22AaViolations(page, '/usf modal agi-dispatch-action');
+    if (process.env.ARKHE_SAVE_SCREENSHOTS === '1') {
+      await page.screenshot({ path: '/tmp/usf-agi-modal-dispatch.png', fullPage: false });
+    }
+    await page.keyboard.press('Escape');
+    await expect(dispatchDialog).toHaveCount(0);
+
+    // Modal 2: agi-containment-control (motivo obrigatório + Escape)
+    const containmentBtn = agiSection.getByRole('button', { name: /Controle de Contenção/i });
+    await containmentBtn.click();
+    const containmentDialog = page.locator('#agi-containment-control');
+    await expect(containmentDialog).toBeVisible();
+    await containmentDialog.getByRole('button', { name: /Executar Contenção/i }).click();
+    await expect(containmentDialog.getByRole('alert')).toBeVisible();
+    await assertNoWcag22AaViolations(page, '/usf modal agi-containment-control');
+    await page.keyboard.press('Escape');
+    await expect(containmentDialog).toHaveCount(0);
+
+    // Modal 3: agi-evidence-inspector (CopyButton + aria-live="polite" + Escape)
+    const evidenceBtn = agiSection.getByRole('button', { name: /Inspetor de Evidência/i });
+    await evidenceBtn.click();
+    const evidenceDialog = page.locator('#agi-evidence-inspector');
+    await expect(evidenceDialog).toBeVisible();
+    await expect(evidenceDialog.getByRole('button', { name: /Copiar recibo JCS/i })).toBeVisible();
+    await assertNoWcag22AaViolations(page, '/usf modal agi-evidence-inspector');
+    await page.keyboard.press('Escape');
+    await expect(evidenceDialog).toHaveCount(0);
+
+    // Modal 4: agi-model-promotion (bloqueio Freeze Gate + Escape)
+    const promotionBtn = agiSection.getByRole('button', { name: /Promoção no ModelRegistry/i });
+    await promotionBtn.click();
+    const promotionDialog = page.locator('#agi-model-promotion');
+    await expect(promotionDialog).toBeVisible();
+    await promotionDialog.getByRole('button', { name: /Validar Proposta/i }).click();
+    await expect(promotionDialog.getByRole('alert')).toBeVisible();
+    await assertNoWcag22AaViolations(page, '/usf modal agi-model-promotion');
+    await page.keyboard.press('Escape');
+    await expect(promotionDialog).toHaveCount(0);
   });
 });

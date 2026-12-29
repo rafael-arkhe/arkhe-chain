@@ -1,7 +1,11 @@
-//! Bounded raw-blob acquisition and offline Bao verification.
-//! No uploads, DHT, or E02 profile changes.
+//! Bounded raw-blob acquisition, offline Bao verification, and P4 encrypted distributed storage
+//! (client-side XChaCha20-Poly1305 AEAD, IPFS Kubo pinning, and Filecoin deal proof verification).
+//! E02 frozen manifest profiles remain untouched.
 pub mod discovery;
 pub mod hashtree;
+pub mod ipfs;
+pub mod p4_aead;
+pub mod p4_storage;
 pub mod transport;
 pub mod verify;
 
@@ -17,6 +21,23 @@ pub enum Error {
     Sha256Mismatch,
     #[error("BLAKE3 mismatch")]
     Blake3Mismatch,
+    #[error("ciphertext BLAKE3 mismatch")]
+    CiphertextBlake3Mismatch,
+    #[error("plaintext BLAKE3 mismatch")]
+    PlaintextBlake3Mismatch,
+    #[error("AEAD encryption failed")]
+    AeadEncryptionFailed,
+    #[error("AEAD authentication failed")]
+    AeadAuthenticationFailed,
+    #[error("IPFS Kubo pinning failed: {0}")]
+    IpfsPinningFailed(String),
+    #[error("FAIL_CLOSED: Filecoin verifier not configured (Phase 4B Lotus/Boost pending)")]
+    FilecoinVerifierNotConfigured,
+    #[error("FAIL_CLOSED: unverified Filecoin deal {deal_id}: {reason}")]
+    UnverifiedFilecoinDeal {
+        deal_id: String,
+        reason: &'static str,
+    },
     #[error("invalid, truncated, or non-framed Bao encoding")]
     BaoInvalid,
     #[error("invalid Hashtree data: {0}")]

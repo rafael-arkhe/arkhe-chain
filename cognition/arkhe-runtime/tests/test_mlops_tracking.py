@@ -2720,3 +2720,58 @@ def test_read_records_and_mlflow_rest_reject_duplicate_json_keys(tmp_path: Path)
                     )
     assert loads_checked > 0, "Anti-vacuidade: nenhuma chamada json.loads encontrada."
     assert not violations, "\n".join(violations)
+
+
+@pytest.mark.parametrize(
+    "bad_hex64",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "aa" + ("\r" * 60) + "bb",
+    ],
+)
+def test_mlops_tracking_hex_validator_rejects_internal_whitespace(bad_hex64: str) -> None:
+    """Validador _require_non_zero_hex em mlops_tracking deve rejeitar whitespace interno."""
+    from arkhe_runtime.mlops_tracking import MlopsTrackingError, _require_non_zero_hex
+
+    with pytest.raises(MlopsTrackingError) as exc:
+        _require_non_zero_hex(bad_hex64, "eval_digest")
+    assert exc.value.reason == "invalid_eval_digest"
+
+    with pytest.raises(MlopsTrackingError) as exc_prefixed:
+        _require_non_zero_hex("0x" + bad_hex64, "eval_digest")
+    assert exc_prefixed.value.reason == "invalid_eval_digest"
+
+
+def test_mlops_and_finetuning_hex_validators_reject_whitespace_bypass() -> None:
+    """Fail-closed: _require_non_zero_hex em mlops_tracking e finetuning_pipeline rejeita whitespace."""
+    from arkhe_runtime.finetuning_pipeline import (
+        FineTuningPipelineError,
+    )
+    from arkhe_runtime.finetuning_pipeline import (
+        _require_non_zero_hex as ft_require_non_zero_hex,
+    )
+    from arkhe_runtime.mlops_tracking import (
+        MlopsTrackingError,
+    )
+    from arkhe_runtime.mlops_tracking import (
+        _require_non_zero_hex as mlops_require_non_zero_hex,
+    )
+
+    assert mlops_require_non_zero_hex("a" * 64, "digest") == "a" * 64
+    assert ft_require_non_zero_hex("b" * 64, "digest") == "b" * 64
+
+    for bad_hex in (
+        "a" * 30 + "  " + "b" * 32,
+        "0" * 30 + "  " + "0" * 32,
+        "a" * 31 + "\t\n" + "b" * 31,
+        "0x" + "a" * 30 + "  " + "b" * 32,
+    ):
+        with pytest.raises(MlopsTrackingError) as exc_mlops:
+            mlops_require_non_zero_hex(bad_hex, "digest")
+        assert exc_mlops.value.reason == "invalid_digest"
+
+        with pytest.raises(FineTuningPipelineError) as exc_ft:
+            ft_require_non_zero_hex(bad_hex, "digest")
+        assert exc_ft.value.reason == "invalid_digest"

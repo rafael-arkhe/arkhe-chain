@@ -44,8 +44,16 @@ pub const IPC_REQ_BYTES: usize = 16;
 pub const IPC_RESP_HEADER_BYTES: usize = 24;
 /// Tamanho fixo de cada obstáculo serializado em binário (`u32 + 5 * f32`).
 pub const IPC_OBSTACLE_BYTES: usize = 24;
+/// Limite máximo explícito de bytes para mensagens de erro UTF-8 no protocolo binário `ARKR`.
+pub const MAX_IPC_ERROR_BYTES: usize = 4096;
 /// Timeout padrão determinístico de leitura IPC do worker GPU (ms).
 pub const DEFAULT_IPC_TIMEOUT_MS: u64 = 100;
+/// Tamanho fixo do bloco de streaming para cálculo de SHA-256 em `O(1)` espaço (64 KiB).
+pub const SHA256_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// Limite máximo explícito de tamanho para artefatos TensorRT `.engine` (2 GiB).
+pub const MAX_TENSORRT_ENGINE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Limite máximo explícito de tamanho para modelos ONNX carregados em memória (256 MiB).
+pub const MAX_ONNX_MODEL_BYTES: u64 = 256 * 1024 * 1024;
 /// Caminho canônico único de escalonamento Ring 0–6 v7 para falhas de cadeia de suprimentos de IA.
 /// Inclui `R8` (RFC 3161 Freshness) e `R9` (Policy Validation) antes do fechamento `R3/R4 -> G0`.
 pub const RING6_CANONICAL_ESCALATION_PATH: &str =
@@ -303,6 +311,25 @@ pub struct Obstacle {
     pub width_m: f32,
     /// Altura estimada do obstáculo (metros).
     pub height_m: f32,
+}
+
+impl Obstacle {
+    /// Valida em `O(1)` os invariantes numéricos e físicos do obstáculo em modo fail-closed.
+    ///
+    /// Rejeita `NaN`, `±∞`, confiança fora de `[0.0, 1.0]`, distância não positiva (`<= 0.0`)
+    /// e dimensões negativas (`width_m < 0.0` ou `height_m < 0.0`).
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.confidence.is_finite()
+            && (0.0..=1.0).contains(&self.confidence)
+            && self.distance_m.is_finite()
+            && self.distance_m > 0.0
+            && self.bearing_rad.is_finite()
+            && self.width_m.is_finite()
+            && self.width_m >= 0.0
+            && self.height_m.is_finite()
+            && self.height_m >= 0.0
+    }
 }
 
 /// Quadro estéreo capturado com timestamp atribuído imediatamente na aquisição (`PC-2`).
@@ -1078,15 +1105,90 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Lê um arquivo local e calcula seu digest SHA-256 hexadecimal minúsculo.
+/// Abre um arquivo regular em modo leitura sem seguir symlinks (`O_NOFOLLOW | O_CLOEXEC` em Unix),
+/// validando `file_type().is_file()` sobre o descritor já aberto (sem TOCTOU) e o teto `max_bytes`.
+fn open_regular_file_nofollow(
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<(std::fs::File, u64)> {
+    #[cfg(not(unix))]
+    {
+        let sym_meta = std::fs::symlink_metadata(path)?;
+        if sym_meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "symlink rejeitado em modo fail-closed",
+            ));
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+
+    let file = opts.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "caminho não aponta para arquivo regular",
+        ));
+    }
+    let file_len = metadata.len();
+    if file_len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("arquivo excede limite máximo de {max_bytes} bytes ({file_len} bytes)"),
+        ));
+    }
+    Ok((file, file_len))
+}
+
+/// Lê um arquivo regular local em streaming (blocos fixos de 64 KiB, `O(1)` espaço auxiliar,
+/// sem seguir symlinks e com teto `MAX_TENSORRT_ENGINE_BYTES`) e calcula seu SHA-256 hexadecimal.
 pub fn compute_file_sha256_hex(path: &Path) -> Result<String, VisionBackendError> {
-    let bytes = std::fs::read(path).map_err(|err| {
-        VisionBackendError::HardwareUnavailable(format!(
-            "FAIL_CLOSED: falha ao ler artefato TensorRT '{}': {err} ({RING6_CANONICAL_ESCALATION_PATH})",
-            path.display()
-        ))
-    })?;
-    Ok(sha256_hex(&bytes))
+    let (mut file, _) =
+        open_regular_file_nofollow(path, MAX_TENSORRT_ENGINE_BYTES).map_err(|err| {
+            VisionBackendError::HardwareUnavailable(format!(
+                "FAIL_CLOSED: falha ao abrir artefato TensorRT '{}': {err} ({RING6_CANONICAL_ESCALATION_PATH})",
+                path.display()
+            ))
+        })?;
+    let mut hasher = Sha256::new();
+    let mut chunk = [0u8; SHA256_STREAM_CHUNK_BYTES];
+    let mut total_bytes: u64 = 0;
+    loop {
+        let read_len = match std::io::Read::read(&mut file, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(VisionBackendError::HardwareUnavailable(format!(
+                    "FAIL_CLOSED: falha ao ler artefato TensorRT '{}': {err} ({RING6_CANONICAL_ESCALATION_PATH})",
+                    path.display()
+                )));
+            }
+        };
+        total_bytes = total_bytes.saturating_add(read_len as u64);
+        if total_bytes > MAX_TENSORRT_ENGINE_BYTES {
+            return Err(VisionBackendError::HardwareUnavailable(format!(
+                "FAIL_CLOSED: artefato TensorRT '{}' excedeu o limite máximo de {MAX_TENSORRT_ENGINE_BYTES} bytes durante a leitura ({RING6_CANONICAL_ESCALATION_PATH})",
+                path.display()
+            )));
+        }
+        hasher.update(&chunk[..read_len]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
 }
 
 /// Configuração do backend TensorRT YOLOv8 + GPU stereo para Jetson Orin HIL.
@@ -1478,11 +1580,28 @@ impl VisionBackend for TensorRtYoloV8GpuStereoBackend {
                 let count_or_len =
                     u32::from_le_bytes(resp_hdr[12..16].try_into().expect("4 bytes"));
 
+                if hw_accel > 1 {
+                    return Err(VisionBackendError::InferenceFailed(format!(
+                        "campo hw_accel inválido na resposta binária ARKR: {hw_accel} (esperado 0 ou 1)"
+                    )));
+                }
+
                 let payload_len = if status == 0 {
-                    let count = (count_or_len as usize).min(MAX_OBSTACLES);
+                    let count = count_or_len as usize;
+                    if count > MAX_OBSTACLES {
+                        return Err(VisionBackendError::InferenceFailed(format!(
+                            "contagem de obstáculos ARKR ({count}) excede o limite máximo ({MAX_OBSTACLES})"
+                        )));
+                    }
                     count * IPC_OBSTACLE_BYTES
                 } else {
-                    (count_or_len as usize).min(4096)
+                    let err_len = count_or_len as usize;
+                    if err_len > MAX_IPC_ERROR_BYTES {
+                        return Err(VisionBackendError::InferenceFailed(format!(
+                            "tamanho de erro ARKR ({err_len} bytes) excede o limite máximo ({MAX_IPC_ERROR_BYTES} bytes)"
+                        )));
+                    }
+                    err_len
                 };
                 let mut body = vec![0u8; payload_len];
                 if payload_len > 0 {
@@ -1519,7 +1638,7 @@ impl VisionBackend for TensorRtYoloV8GpuStereoBackend {
                 return Err(VisionBackendError::InferenceFailed(msg));
             }
 
-            let count = (count_or_len as usize).min(MAX_OBSTACLES);
+            let count = count_or_len as usize;
             let mut obstacles = Vec::with_capacity(count);
             for chunk in body.as_chunks::<IPC_OBSTACLE_BYTES>().0 {
                 let class_id = u32::from_le_bytes(chunk[0..4].try_into().expect("4 bytes"));
@@ -1781,7 +1900,7 @@ impl VisionPipeline {
         let mut count = 0usize;
         let mut nearest = f64::INFINITY;
         for obs in output.obstacles.into_iter().take(MAX_OBSTACLES) {
-            if obs.confidence < self.confidence_threshold || !obs.distance_m.is_finite() {
+            if !obs.is_valid() || obs.confidence < self.confidence_threshold {
                 continue;
             }
             if f64::from(obs.distance_m) < nearest {
@@ -1895,10 +2014,30 @@ impl OnnxYolov8StereoBackend {
         Self::from_onnx_bytes(Self::EMBEDDED_FIXTURE_ONNX, true)
     }
 
-    /// Carrega um modelo ONNX YOLOv8 externo a partir de disco.
+    /// Carrega um modelo ONNX YOLOv8 externo a partir de disco com proteção `O_NOFOLLOW` e teto `MAX_ONNX_MODEL_BYTES`.
     pub fn from_onnx_path(path: &std::path::Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path)
-            .map_err(|err| format!("falha ao ler modelo ONNX em {}: {err}", path.display()))?;
+        let (file, file_len) =
+            open_regular_file_nofollow(path, MAX_ONNX_MODEL_BYTES).map_err(|err| {
+                format!(
+                    "FAIL_CLOSED: falha ao abrir modelo ONNX em {}: {err}",
+                    path.display()
+                )
+            })?;
+        let initial_cap = usize::try_from(file_len.min(MAX_ONNX_MODEL_BYTES)).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_cap);
+        let mut bounded = std::io::Read::take(file, MAX_ONNX_MODEL_BYTES.saturating_add(1));
+        std::io::Read::read_to_end(&mut bounded, &mut bytes).map_err(|err| {
+            format!(
+                "FAIL_CLOSED: falha ao ler modelo ONNX em {}: {err}",
+                path.display()
+            )
+        })?;
+        if (bytes.len() as u64) > MAX_ONNX_MODEL_BYTES {
+            return Err(format!(
+                "FAIL_CLOSED: modelo ONNX em {} excede o limite máximo de {MAX_ONNX_MODEL_BYTES} bytes",
+                path.display()
+            ));
+        }
         Self::from_onnx_bytes(&bytes, false)
     }
 
@@ -2444,6 +2583,272 @@ mod tests {
         let backend =
             TensorRtYoloV8GpuStereoBackend::new(ok_cfg).expect("digest SHA-256 exato deve passar");
         assert_eq!(backend.verified_engine_sha256(), valid_sha256);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct StaticObstaclesBackend {
+        obstacles: Vec<Obstacle>,
+    }
+
+    impl VisionBackend for StaticObstaclesBackend {
+        fn backend_name(&self) -> &'static str {
+            "static-test-backend"
+        }
+
+        fn is_hardware_accelerated(&self) -> bool {
+            false
+        }
+
+        fn verification_mode(&self) -> VerificationMode {
+            VerificationMode::SyntheticStub
+        }
+
+        fn infer(&self, _frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError> {
+            Ok(VisionInferenceOutput {
+                obstacles: self.obstacles.clone(),
+                hardware_accelerated: false,
+            })
+        }
+    }
+
+    fn test_stereo_frame(frame_id: u64) -> StereoFrame {
+        let width = 8u16;
+        let height = 8u16;
+        let len = usize::from(width) * usize::from(height);
+        StereoFrame {
+            frame_id,
+            width,
+            height,
+            baseline_m: 0.12,
+            focal_px: 320.0,
+            left_luma: vec![128; len],
+            right_luma: vec![128; len],
+            timing: CaptureTiming {
+                captured_at_ns: 1_000,
+                stamped_at_ns: 1_100,
+                capture_to_timestamp_ns: 100,
+            },
+        }
+    }
+
+    #[test]
+    fn vision_pipeline_rejects_non_finite_and_invalid_obstacles() {
+        let clock = MonotonicClock::new();
+        let frame = test_stereo_frame(1);
+
+        let valid_near = Obstacle {
+            class_id: 7,
+            confidence: 0.9,
+            distance_m: 2.5,
+            bearing_rad: 0.1,
+            width_m: 0.5,
+            height_m: 1.2,
+        };
+        let valid_zero_dims = Obstacle {
+            class_id: 8,
+            confidence: 0.5,
+            distance_m: 4.0,
+            bearing_rad: -0.25,
+            width_m: 0.0,
+            height_m: 0.0,
+        };
+
+        let invalid_cases = vec![
+            Obstacle {
+                confidence: f32::NAN,
+                ..valid_near
+            },
+            Obstacle {
+                confidence: f32::INFINITY,
+                ..valid_near
+            },
+            Obstacle {
+                confidence: f32::NEG_INFINITY,
+                ..valid_near
+            },
+            Obstacle {
+                confidence: 0.49,
+                ..valid_near
+            },
+            Obstacle {
+                distance_m: f32::NAN,
+                ..valid_near
+            },
+            Obstacle {
+                distance_m: f32::INFINITY,
+                ..valid_near
+            },
+            Obstacle {
+                distance_m: 0.0,
+                ..valid_near
+            },
+            Obstacle {
+                distance_m: -1.5,
+                ..valid_near
+            },
+            Obstacle {
+                bearing_rad: f32::NAN,
+                ..valid_near
+            },
+            Obstacle {
+                bearing_rad: f32::INFINITY,
+                ..valid_near
+            },
+            Obstacle {
+                width_m: f32::NAN,
+                ..valid_near
+            },
+            Obstacle {
+                width_m: -0.1,
+                ..valid_near
+            },
+            Obstacle {
+                height_m: f32::NAN,
+                ..valid_near
+            },
+            Obstacle {
+                height_m: -0.2,
+                ..valid_near
+            },
+        ];
+
+        // 1. Apenas obstáculos inválidos devem resultar em snapshot vazio e distância infinita.
+        let only_invalid_pipeline = VisionPipeline::with_backend(
+            Box::new(StaticObstaclesBackend {
+                obstacles: invalid_cases.clone(),
+            }),
+            0.5,
+            16,
+        );
+        let empty_snap = only_invalid_pipeline
+            .process_frame_checked(&frame, &clock)
+            .expect("inferência com obstáculos filtrados deve retornar snapshot válido");
+        assert_eq!(empty_snap.obstacle_count, 0);
+        assert!(empty_snap.nearest_obstacle_distance_m.is_infinite());
+
+        // 2. Mistura de inválidos + válidos deve preservar apenas os válidos.
+        let mut mixed = invalid_cases;
+        mixed.push(valid_zero_dims);
+        mixed.push(valid_near);
+        assert_eq!(mixed.len(), MAX_OBSTACLES);
+        let mixed_pipeline = VisionPipeline::with_backend(
+            Box::new(StaticObstaclesBackend { obstacles: mixed }),
+            0.5,
+            16,
+        );
+        let snap = mixed_pipeline
+            .process_frame_checked(&frame, &clock)
+            .expect("inferência mista deve retornar snapshot válido");
+        assert_eq!(snap.obstacle_count, 2);
+        assert_eq!(
+            snap.nearest_obstacle_distance_m,
+            f64::from(valid_near.distance_m)
+        );
+        assert_eq!(snap.obstacles[0], valid_zero_dims);
+        assert_eq!(snap.obstacles[1], valid_near);
+    }
+
+    #[cfg(all(feature = "posix-ipc", not(target_arch = "wasm32")))]
+    #[test]
+    fn tensorrt_backend_rejects_oversized_arkr_count_and_recycles_worker() {
+        let dir = temp_vision_dir("arkhe-vision-arkr-bounds");
+        let engine_path = dir.join("yolov8n_bounds.engine");
+        let worker_path = dir.join("mock_arkr_worker.py");
+        let counter_path = dir.join("spawn_count.txt");
+        let engine_bytes = b"arkhe-tensorrt-engine-bounds-test";
+        std::fs::write(&engine_path, engine_bytes).expect("gravar engine de teste");
+
+        let worker_script = format!(
+            r#"#!/usr/bin/env python3
+import pathlib
+import struct
+import sys
+
+counter = pathlib.Path({counter:?})
+spawn_n = int(counter.read_text().strip()) + 1 if counter.exists() else 1
+counter.write_text(str(spawn_n))
+
+sys.stdout.buffer.write(b"ARK0")
+sys.stdout.buffer.flush()
+
+while True:
+    req = sys.stdin.buffer.read(16)
+    if len(req) < 16:
+        break
+    if spawn_n == 1:
+        # status=0 com count_or_len = MAX_OBSTACLES + 1 (17) viola teto ARKR
+        hdr = struct.pack("<4sIIIQ", b"ARKR", 0, 1, 17, 1000)
+        body = b"\x00" * (17 * 24)
+        sys.stdout.buffer.write(hdr + body)
+    elif spawn_n == 2:
+        # status=1 com count_or_len = 4097 viola teto de erro ARKR (4096 bytes)
+        hdr = struct.pack("<4sIIIQ", b"ARKR", 1, 0, 4097, 1000)
+        body = b"E" * 4097
+        sys.stdout.buffer.write(hdr + body)
+    else:
+        # Spawn 3: resposta ARKR válida após reciclagem determinística do worker
+        hdr = struct.pack("<4sIIIQ", b"ARKR", 0, 1, 1, 1000)
+        body = struct.pack("<Ifffff", 3, 0.85, 3.25, 0.05, 0.6, 1.1)
+        sys.stdout.buffer.write(hdr + body)
+    sys.stdout.buffer.flush()
+"#,
+            counter = counter_path.to_string_lossy(),
+        );
+        std::fs::write(&worker_path, worker_script).expect("gravar mock worker");
+
+        let cfg = TensorRtYoloV8Config {
+            engine_path,
+            expected_engine_sha256: Some(sha256_hex(engine_bytes)),
+            artifact_pin: None,
+            worker_command: worker_path,
+            shm_prefix: format!("arkhe_test_arkr_{}", std::process::id()),
+            ipc_timeout_ms: 2_000,
+            ..TensorRtYoloV8Config::default()
+        };
+        let backend = TensorRtYoloV8GpuStereoBackend::new(cfg).expect("criar backend TensorRT");
+        let frame = test_stereo_frame(1);
+
+        // 1. status == 0 com count_or_len > MAX_OBSTACLES deve falhar fechado e reciclar o worker.
+        let err_obs = backend
+            .infer(&frame)
+            .expect_err("count_or_len > MAX_OBSTACLES deve retornar erro");
+        assert!(
+            matches!(err_obs, VisionBackendError::InferenceFailed(ref msg) if msg.contains("17") && msg.contains("16")),
+            "erro inesperado para count_or_len > MAX_OBSTACLES: {err_obs:?}"
+        );
+        assert!(
+            backend.worker.lock().expect("lock worker").is_none(),
+            "worker deve ser reciclado (*guard = None) após violação de teto ARKR"
+        );
+
+        // 2. status != 0 com count_or_len > 4096 deve falhar fechado e reciclar o worker.
+        let err_payload = backend
+            .infer(&frame)
+            .expect_err("count_or_len > 4096 em resposta de erro deve retornar erro");
+        assert!(
+            matches!(err_payload, VisionBackendError::InferenceFailed(ref msg) if msg.contains("4097") && msg.contains("4096")),
+            "erro inesperado para payload de erro > 4096: {err_payload:?}"
+        );
+        assert!(
+            backend.worker.lock().expect("lock worker").is_none(),
+            "worker deve ser reciclado (*guard = None) após payload de erro acima de 4096"
+        );
+
+        // 3. Quadro seguinte reinicia o worker limpo e decodifica a resposta sem dessincronização.
+        let out = backend
+            .infer(&frame)
+            .expect("quadro após reciclagem do worker deve suceder sem dessincronização");
+        assert!(out.hardware_accelerated);
+        assert_eq!(out.obstacles.len(), 1);
+        assert_eq!(out.obstacles[0].class_id, 3);
+        assert!((out.obstacles[0].distance_m - 3.25).abs() < 1e-6);
+        assert_eq!(
+            std::fs::read_to_string(&counter_path)
+                .expect("ler contador de spawns")
+                .trim(),
+            "3"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

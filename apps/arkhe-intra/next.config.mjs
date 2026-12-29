@@ -12,10 +12,18 @@ const govtechOrigin = (
 
 export default {
   output: 'standalone',
+  productionBrowserSourceMaps: false,
   serverExternalPackages: ['node:sqlite'],
   transpilePackages: ['@arkhe/ui'],
   poweredByHeader: false,
+  productionBrowserSourceMaps: false,
   experimental: { cpus: 2 },
+  webpack(config, { dev }) {
+    if (dev && typeof config.devtool === 'string' && config.devtool.includes('eval')) {
+      config.devtool = 'cheap-module-source-map';
+    }
+    return config;
+  },
   async redirects() {
     return [
       { source: '/enterprise', destination: `${enterpriseOrigin}/`, permanent: false },
@@ -51,6 +59,17 @@ export default {
           {
             key: 'Content-Security-Policy',
             value: "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'report-sample'; script-src-attr 'none'; object-src 'none'; style-src 'self'; img-src 'self' data:; connect-src 'none'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types nextjs nextjs#bundler app-html; report-to csp-endpoint; report-uri /api/csp-report",
+          },
+        ],
+      },
+      {
+        source: '/sw.js',
+        headers: [
+          { key: 'Cache-Control', value: 'no-cache, no-store, must-revalidate' },
+          { key: 'Service-Worker-Allowed', value: '/' },
+          {
+            key: 'Content-Security-Policy',
+            value: "default-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'",
           },
         ],
       },

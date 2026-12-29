@@ -27,7 +27,8 @@ compile: validate
 test: compile
 	cargo test --workspace --locked
 	python3 -m unittest discover -s scripts/tests -p "test_*release_*.py" -v
-	python3 -c 'import fnmatch, pathlib, sys, unittest; d = pathlib.Path("scripts/tests").resolve(); sys.path.insert(0, str(d)); loader = unittest.TestLoader(); suite = unittest.TestSuite(loader.loadTestsFromName(p.stem) for p in sorted(d.glob("test_*.py")) if not fnmatch.fnmatch(p.name, "test_*release_*.py")); sys.exit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)'
+	python3 -m unittest scripts/tests/test_evidence_harnesses.py -v
+	python3 -c "import fnmatch, pathlib, sys, unittest; files = sorted(p.name for p in pathlib.Path('scripts/tests').glob('test_*.py') if not fnmatch.fnmatch(p.name, 'test_*release_*.py') and p.name != 'test_evidence_harnesses.py'); suite = unittest.TestSuite(unittest.defaultTestLoader.discover('scripts/tests', pattern=f) for f in files); sys.exit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)"
 	(cd evidence/aaca-evidence-api && go test -race -count=1 ./...)
 
 package: test node-build
@@ -96,6 +97,7 @@ check-contracts:
 	python3 contracts/agievm/scripts/export_abis.py --check-breaking $(BASE_REF)
 	python3 contracts/agi-n1/scripts/export_abis.py --check-breaking $(BASE_REF)
 	python3 scripts/verify_federation_contract.py --check-breaking $(BASE_REF)
+	python3 scripts/verify_federated_sovereignty_contract.py --self-check
 	python3 scripts/check_openapi_breaking.py --check-breaking $(BASE_REF)
 	python3 -m unittest scripts/tests/test_failure_modes_table_parity.py -v
 	npm run test:load:budgets
@@ -164,9 +166,10 @@ check-hub-drift:
 			--repos rafael-arkhe/arkhe-chain; \
 	fi
 
-# Verificação fail-closed da superfície, núcleo e paridade cross-repo USF P7 (schemas/usf, canon_v1_rc4 e tríade F5)
+# Verificação fail-closed da superfície, núcleo, paridade cross-repo e Checklist AGI 48/O-06 USF P7 (schemas/usf, canon_v1_rc4 e tríade F5)
 verify-usf-p7:
 	PYTHONPATH=python $(PYTEST) python/usf_mvp/tests -q
 	PYTHONPATH=python python3 -O -m pytest python/usf_mvp/tests -q
 	PYTHONPATH=python python3 -m usf_mvp.mvp_runner --verify-p7
 	PYTHONPATH=python python3 -m usf_mvp.mvp_runner --verify-cross-repo-parity
+	PYTHONPATH=python python3 -m usf_mvp.mvp_runner --verify-agi-checklist-o06

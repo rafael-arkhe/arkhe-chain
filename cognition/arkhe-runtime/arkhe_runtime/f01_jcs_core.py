@@ -19,10 +19,12 @@ import hashlib
 import json
 import math
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 JCS_MAX_SAFE_INT = 9_007_199_254_740_991
+STRICT_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+STRICT_HEX_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
 
 
 class F01JcsCanonicalizationError(ValueError):
@@ -244,6 +246,157 @@ def strict_json_loads(raw: str) -> Any:
     return parsed
 
 
+def is_strict_hex(
+    value: Any,
+    expected_len: int | None = None,
+    *,
+    length: int | None = None,
+    allowed_lengths: Collection[int] | None = None,
+    lowercase_only: bool = True,
+    even_length: bool = True,
+    allow_empty: bool = False,
+    allow_0x_prefix: bool = False,
+    allow_sha256_prefix: bool = False,
+) -> bool:
+    """Valida string hexadecimal estrita sob disciplina F0.1, rejeitando qualquer whitespace."""
+    if not isinstance(value, str):
+        return False
+    body = value
+    if allow_sha256_prefix and body.startswith("sha256:"):
+        body = body[7:]
+    elif allow_0x_prefix and body.startswith("0x"):
+        body = body[2:]
+    if expected_len is not None and length is not None and expected_len != length:
+        return False
+    target_len = expected_len if expected_len is not None else length
+    if target_len is not None:
+        if isinstance(target_len, bool) or not isinstance(target_len, int) or target_len <= 0:
+            return False
+        if len(body) != target_len:
+            return False
+    if allowed_lengths is not None and len(body) not in allowed_lengths:
+        return False
+    if not allow_empty and not body:
+        return False
+    if target_len is None and even_length and (len(body) % 2) != 0:
+        return False
+    charset = STRICT_HEX_LOWER_CHARS if lowercase_only else STRICT_HEX_CHARS
+    return all(ch in charset for ch in body)
+
+
+def is_strict_sha256_hex(
+    value: Any,
+    *,
+    allow_zero: bool = True,
+    lowercase_only: bool = True,
+    allow_0x_prefix: bool = False,
+    allow_sha256_prefix: bool = False,
+) -> bool:
+    """Valida digest SHA-256 hexadecimal estrito de 64 caracteres, rejeitando whitespace interno."""
+    if not is_strict_hex(
+        value,
+        expected_len=64,
+        lowercase_only=lowercase_only,
+        allow_0x_prefix=allow_0x_prefix,
+        allow_sha256_prefix=allow_sha256_prefix,
+    ):
+        return False
+    if not allow_zero:
+        body = value
+        if allow_sha256_prefix and body.startswith("sha256:"):
+            body = body[7:]
+        elif allow_0x_prefix and body.startswith("0x"):
+            body = body[2:]
+        if body == "0" * 64:
+            return False
+    return True
+
+
+def decode_strict_hex_bytes(
+    value: Any,
+    expected_bytes: int | None = None,
+    *,
+    expected_len: int | None = None,
+    lowercase_only: bool = True,
+    allow_empty: bool = False,
+    allow_0x_prefix: bool = False,
+    allow_sha256_prefix: bool = False,
+    field_name: str = "hex",
+    reason: str = "invalid_strict_hex",
+) -> bytes:
+    """Decodifica string hexadecimal estrita em `bytes` sob disciplina F0.1, fail-closed.
+
+    Valida `value` via `is_strict_hex(...)` antes de invocar `bytes.fromhex(...)`,
+    rejeitando whitespace interno/externo, prefixos não autorizados, comprimento inválido
+    ou caracteres fora do conjunto permitido com `F01JcsCanonicalizationError`.
+    """
+    target_len: int | None = expected_len
+    if expected_bytes is not None:
+        if (
+            isinstance(expected_bytes, bool)
+            or not isinstance(expected_bytes, int)
+            or expected_bytes < 0
+            or (expected_bytes == 0 and not allow_empty)
+        ):
+            raise F01JcsCanonicalizationError(
+                f"expected_bytes inválido para {field_name}: {expected_bytes!r}",
+                reason=reason,
+                invariant="F0-I03",
+            )
+        derived_len = expected_bytes * 2
+        if target_len is not None and target_len != derived_len:
+            raise F01JcsCanonicalizationError(
+                f"Comprimento hexadecimal conflitante para {field_name}: "
+                f"expected_bytes={expected_bytes} vs expected_len={target_len}",
+                reason=reason,
+                invariant="F0-I03",
+            )
+        target_len = derived_len
+    elif target_len is not None and (
+        isinstance(target_len, bool)
+        or not isinstance(target_len, int)
+        or target_len < 0
+        or (target_len == 0 and not allow_empty)
+        or (target_len % 2) != 0
+    ):
+        raise F01JcsCanonicalizationError(
+            f"expected_len inválido para {field_name}: {target_len!r}",
+            reason=reason,
+            invariant="F0-I03",
+        )
+
+    strict_len = target_len if (target_len is not None and target_len > 0) else None
+    if not is_strict_hex(
+        value,
+        expected_len=strict_len,
+        lowercase_only=lowercase_only,
+        even_length=True,
+        allow_empty=allow_empty,
+        allow_0x_prefix=allow_0x_prefix,
+        allow_sha256_prefix=allow_sha256_prefix,
+    ):
+        raise F01JcsCanonicalizationError(
+            f"Hexadecimal estrito inválido para {field_name} (tipo={type(value).__name__})",
+            reason=reason,
+            invariant="F0-I03",
+        )
+
+    body = value
+    if allow_sha256_prefix and body.startswith("sha256:"):
+        body = body[7:]
+    elif allow_0x_prefix and body.startswith("0x"):
+        body = body[2:]
+
+    if target_len == 0 and body != "":
+        raise F01JcsCanonicalizationError(
+            f"Hexadecimal estrito inválido para {field_name}: esperado vazio",
+            reason=reason,
+            invariant="F0-I03",
+        )
+
+    return bytes.fromhex(body)
+
+
 def sha256_jcs_canonical(payload: Any) -> str:
     """Calcula digest SHA-256 (64 hex minúsculos) sobre `UTF-8 -> NFC -> JCS` (RFC 8785) fail-closed."""
     return hashlib.sha256(jcs_canonical_bytes(payload)).hexdigest()
@@ -251,7 +404,12 @@ def sha256_jcs_canonical(payload: Any) -> str:
 
 __all__ = [
     "JCS_MAX_SAFE_INT",
+    "STRICT_HEX_CHARS",
+    "STRICT_HEX_LOWER_CHARS",
     "F01JcsCanonicalizationError",
+    "decode_strict_hex_bytes",
+    "is_strict_hex",
+    "is_strict_sha256_hex",
     "jcs_canonical_bytes",
     "normalize_utf8_nfc",
     "sha256_jcs_canonical",

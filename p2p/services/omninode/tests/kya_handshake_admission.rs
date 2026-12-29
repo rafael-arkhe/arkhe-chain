@@ -1,0 +1,906 @@
+//! Testes de integração e consumidor P0 para o acoplamento fail-closed de
+//! `DID`/assinatura Ed25519, delegação monotônica de `Mandate` (`arkhe-kya`) e
+//! W3C Bitstring Status List v1.0 (`arkhe-kya-status`) ao handshake do `omninode`.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use arkhe_inference_router::SemanticInferenceRouter;
+use arkhe_kya_experimental::{mandate_digest, mandate_payload, Mandate, PROFILE as KYA_PROFILE};
+use arkhe_kya_primitives::{did_key, LABEL as KYA_LABEL};
+use arkhe_kya_status::{
+    binding_payload, list_payload, PassportStatus, SignedStatusList, StatusEnvelope, StatusList,
+    StatusPurpose, STATUS_PROFILE,
+};
+use arkhe_p2p_guard::{P2pGuardPolicy, PeerAdmissionPolicy, PeerAllowlist};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use ed25519_dalek::{Signer, SigningKey};
+use libp2p_identity::Keypair;
+use omninode_service::admission::KyaHandshakeAdmissionPolicy;
+use omninode_service::kya_handshake::{
+    handshake_payload, DenyAllHandshakeVerifier, KyaHandshakePolicy, KyaStatusAdmissionVerifier,
+    PeerAdmissionVerifier, PeerHandshakeCredentials, PeerHandshakeError, RevocationEvidence,
+    SignedMandate,
+};
+use omninode_service::libp2p_transport::send_request;
+use omninode_service::server::{OmniNodeConfig, OmniNodeRequest, OmniNodeResponse, OmniNodeServer};
+use omninode_service::storage::ChunkStorage;
+use omninode_service::{Multiaddr, PeerId};
+use tokio::sync::oneshot;
+
+const TEST_AUDIENCE: &str = "arkhe:omninode:p2p:v1";
+const TEST_ACTION: &str = "omninode:rpc";
+const TEST_CHALLENGE: &str = "omninode-p0-challenge-0123456789abcdef";
+const BASE_NOW: u64 = 1_770_000_000;
+
+struct Ed25519Actor {
+    signing_key: SigningKey,
+    libp2p_keypair: Keypair,
+    peer_id: PeerId,
+    did: String,
+}
+
+impl Ed25519Actor {
+    fn from_seed(seed: [u8; 32]) -> Self {
+        let signing_key = SigningKey::from_bytes(&seed);
+        let pubkey = signing_key.verifying_key().to_bytes();
+        let did = did_key(&pubkey);
+        let mut seed_copy = seed;
+        let libp2p_keypair =
+            Keypair::ed25519_from_bytes(&mut seed_copy).expect("keypair ed25519 libp2p");
+        let peer_id = libp2p_keypair.public().to_peer_id();
+        Self {
+            signing_key,
+            libp2p_keypair,
+            peer_id,
+            did,
+        }
+    }
+
+    fn sign_hex(&self, bytes: &[u8]) -> String {
+        hex::encode(self.signing_key.sign(bytes).to_bytes())
+    }
+}
+
+fn encode_bsl_bitstring(revoked_indices: &[u32]) -> String {
+    let mut raw = vec![0u8; 16 * 1024];
+    for &idx in revoked_indices {
+        let byte_idx = (idx as usize) / 8;
+        let bit_mask = 0x80u8 >> (idx % 8);
+        raw[byte_idx] |= bit_mask;
+    }
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(&raw).expect("comprimir bitstring BSL");
+    let compressed = gzip.finish().expect("finalizar gzip BSL");
+    format!("u{}", URL_SAFE_NO_PAD.encode(compressed))
+}
+
+fn build_mandate(
+    principal_did: &str,
+    agent_did: &str,
+    actions: &[&str],
+    not_before: u64,
+    expires_at: u64,
+) -> Mandate {
+    Mandate {
+        profile: KYA_PROFILE.to_string(),
+        label: KYA_LABEL.to_string(),
+        principal_did: principal_did.to_string(),
+        agent_id: agent_did.to_string(),
+        audience: TEST_AUDIENCE.to_string(),
+        actions: actions.iter().map(|s| (*s).to_string()).collect(),
+        not_before,
+        expires_at,
+    }
+}
+
+struct BslSnapshotSpec<'a> {
+    purpose: StatusPurpose,
+    list_id: &'a str,
+    index: u32,
+    sequence: u32,
+    valid_from: u64,
+    valid_until: u64,
+    bit_set: bool,
+}
+
+fn build_status_envelope(
+    issuer: &Ed25519Actor,
+    mandate: &Mandate,
+    spec: BslSnapshotSpec<'_>,
+) -> StatusEnvelope {
+    let digest = mandate_digest(mandate).expect("digest do mandato");
+    let binding = PassportStatus {
+        profile: STATUS_PROFILE.to_string(),
+        label: KYA_LABEL.to_string(),
+        issuer: issuer.did.clone(),
+        passport_digest: digest,
+        status_list_credential: spec.list_id.to_string(),
+        status_list_index: spec.index,
+        status_purpose: spec.purpose,
+    };
+    let binding_signature = issuer.sign_hex(&binding_payload(&binding).expect("binding payload"));
+    let revoked = if spec.bit_set {
+        vec![spec.index]
+    } else {
+        Vec::new()
+    };
+    let list = StatusList {
+        profile: STATUS_PROFILE.to_string(),
+        label: KYA_LABEL.to_string(),
+        id: spec.list_id.to_string(),
+        issuer: issuer.did.clone(),
+        status_purpose: spec.purpose,
+        sequence: spec.sequence,
+        valid_from: spec.valid_from,
+        valid_until: spec.valid_until,
+        encoded_list: encode_bsl_bitstring(&revoked),
+    };
+    let list_signature = issuer.sign_hex(&list_payload(&list).expect("list payload"));
+    StatusEnvelope {
+        binding,
+        binding_signature,
+        status_list: Some(SignedStatusList {
+            list,
+            signature: list_signature,
+        }),
+    }
+}
+
+fn build_valid_credentials(
+    principal: &Ed25519Actor,
+    peer: &Ed25519Actor,
+    now: u64,
+    sequence: u32,
+    bsl_valid_from: u64,
+    bsl_valid_until: u64,
+    revoked: bool,
+) -> PeerHandshakeCredentials {
+    let mandate = build_mandate(
+        &principal.did,
+        &peer.did,
+        &[TEST_ACTION, "omninode:chunk"],
+        now.saturating_sub(60),
+        now + 600,
+    );
+    let principal_signature =
+        principal.sign_hex(&mandate_payload(&mandate).expect("mandate payload"));
+    let digest = mandate_digest(&mandate).expect("mandate digest");
+    let hs_bytes = handshake_payload(
+        &peer.peer_id,
+        &peer.did,
+        &mandate.principal_did,
+        &digest,
+        TEST_CHALLENGE,
+        now,
+    )
+    .expect("handshake payload");
+    let handshake_signature = peer.sign_hex(&hs_bytes);
+    let status_env = build_status_envelope(
+        principal,
+        &mandate,
+        BslSnapshotSpec {
+            purpose: StatusPurpose::Revocation,
+            list_id: "https://status.arkhe.test/revocation/v1",
+            index: 42,
+            sequence,
+            valid_from: bsl_valid_from,
+            valid_until: bsl_valid_until,
+            bit_set: revoked,
+        },
+    );
+    PeerHandshakeCredentials {
+        agent_did: peer.did.clone(),
+        challenge: TEST_CHALLENGE.to_string(),
+        issued_at: now,
+        handshake_signature,
+        mandate,
+        principal_signature,
+        delegation_chain: Vec::new(),
+        revocation_evidence: RevocationEvidence::BitstringStatusList(Box::new(status_env)),
+        suspension_status: None,
+    }
+}
+
+fn build_policy(principal: &Ed25519Actor) -> KyaHandshakePolicy {
+    let mut policy = KyaHandshakePolicy::fail_closed(TEST_AUDIENCE, TEST_ACTION);
+    policy.trusted_principals.push(principal.did.clone());
+    policy.trusted_status_issuers.push(principal.did.clone());
+    policy.minimum_status_sequence = 1;
+    policy.max_status_age_seconds = 300;
+    policy.max_handshake_age_seconds = 300;
+    policy
+}
+
+async fn spawn_kya_omninode(
+    admitted_peers: Vec<PeerId>,
+    verifier: Arc<dyn PeerAdmissionVerifier>,
+) -> (
+    PeerId,
+    Multiaddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let server_identity = Keypair::generate_ed25519();
+    let admission = Arc::new(PeerAllowlist::new(admitted_peers));
+    let server = OmniNodeServer::with_libp2p(
+        ChunkStorage::new(),
+        "/ip4/127.0.0.1/tcp/0".parse().expect("loopback multiaddr"),
+        server_identity,
+        SemanticInferenceRouter::new(),
+        OmniNodeConfig::default(),
+        admission,
+        P2pGuardPolicy::default(),
+    )
+    .with_handshake_verifier(verifier);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (bound_tx, bound_rx) = oneshot::channel();
+    let server_task =
+        tokio::spawn(async move { server.serve_until_with_addr(shutdown_rx, bound_tx).await });
+    let (peer_id, addr) = bound_rx.await.expect("omninode bound");
+    (peer_id, addr, shutdown_tx, server_task)
+}
+
+#[tokio::test]
+async fn neg_p0_unsigned_or_forged_peer_handshake_must_reject() {
+    let principal = Ed25519Actor::from_seed([1u8; 32]);
+    let peer = Ed25519Actor::from_seed([2u8; 32]);
+    let impostor = Ed25519Actor::from_seed([3u8; 32]);
+
+    let verifier =
+        Arc::new(KyaStatusAdmissionVerifier::new(build_policy(&principal)).with_clock(|| BASE_NOW));
+    let (server_peer_id, addr, shutdown_tx, server_task) =
+        spawn_kya_omninode(vec![peer.peer_id, impostor.peer_id], verifier.clone()).await;
+
+    // 1. Peer tentando RPC sem completar handshake P0 deve ser desconectado (fail-closed).
+    let unauthenticated_rpc = send_request(
+        &peer.libp2p_keypair,
+        server_peer_id,
+        addr.clone(),
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await;
+    assert!(
+        unauthenticated_rpc.is_err(),
+        "RPC sem handshake P0 deve ser rejeitada e desconectada"
+    );
+
+    // 2. Handshake sem assinatura (vazia) deve falhar fechado.
+    let mut unsigned_creds = build_valid_credentials(
+        &principal,
+        &peer,
+        BASE_NOW,
+        1,
+        BASE_NOW - 10,
+        BASE_NOW + 300,
+        false,
+    );
+    unsigned_creds.handshake_signature.clear();
+    assert!(matches!(
+        verifier.verify_peer_handshake(&peer.peer_id, &unsigned_creds),
+        Err(PeerHandshakeError::InvalidHandshakeSignature { .. })
+    ));
+    let resp = send_request(
+        &peer.libp2p_keypair,
+        server_peer_id,
+        addr.clone(),
+        &OmniNodeRequest::PeerHandshake {
+            credentials: Box::new(unsigned_creds),
+        },
+    )
+    .await
+    .expect("resposta de erro de handshake");
+    assert!(
+        matches!(resp, OmniNodeResponse::Error { .. }),
+        "handshake sem assinatura deve retornar erro, obtido: {resp:?}"
+    );
+
+    // 3. Handshake com assinatura forjada (assinada por outra chave) deve falhar fechado.
+    let mut forged_creds = build_valid_credentials(
+        &principal,
+        &peer,
+        BASE_NOW,
+        1,
+        BASE_NOW - 10,
+        BASE_NOW + 300,
+        false,
+    );
+    let digest = mandate_digest(&forged_creds.mandate).expect("digest");
+    let hs_bytes = handshake_payload(
+        &peer.peer_id,
+        &peer.did,
+        &forged_creds.mandate.principal_did,
+        &digest,
+        TEST_CHALLENGE,
+        BASE_NOW,
+    )
+    .expect("payload");
+    forged_creds.handshake_signature = impostor.sign_hex(&hs_bytes);
+    assert!(matches!(
+        verifier.verify_peer_handshake(&peer.peer_id, &forged_creds),
+        Err(PeerHandshakeError::InvalidHandshakeSignature { .. })
+    ));
+
+    // 4. Impostor apresentando DID válido de outro peer deve falhar com PeerDidMismatch.
+    let stolen_creds = build_valid_credentials(
+        &principal,
+        &peer,
+        BASE_NOW,
+        1,
+        BASE_NOW - 10,
+        BASE_NOW + 300,
+        false,
+    );
+    assert!(matches!(
+        verifier.verify_peer_handshake(&impostor.peer_id, &stolen_creds),
+        Err(PeerHandshakeError::PeerDidMismatch { .. })
+    ));
+    let stolen_resp = send_request(
+        &impostor.libp2p_keypair,
+        server_peer_id,
+        addr.clone(),
+        &OmniNodeRequest::PeerHandshake {
+            credentials: Box::new(stolen_creds),
+        },
+    )
+    .await
+    .expect("resposta de erro para DID divergente");
+    assert!(matches!(stolen_resp, OmniNodeResponse::Error { .. }));
+
+    // 5. Mandato com assinatura forjada do principal deve falhar fechado.
+    let mut forged_mandate = build_valid_credentials(
+        &principal,
+        &peer,
+        BASE_NOW,
+        1,
+        BASE_NOW - 10,
+        BASE_NOW + 300,
+        false,
+    );
+    forged_mandate.principal_signature =
+        impostor.sign_hex(&mandate_payload(&forged_mandate.mandate).expect("payload"));
+    assert!(matches!(
+        verifier.verify_peer_handshake(&peer.peer_id, &forged_mandate),
+        Err(PeerHandshakeError::InvalidMandateSignature { .. })
+    ));
+
+    // 6. DenyAllHandshakeVerifier falha fechado por padrão.
+    assert_eq!(
+        DenyAllHandshakeVerifier.verify_peer_handshake(&peer.peer_id, &forged_mandate),
+        Err(PeerHandshakeError::VerifierNotConfigured)
+    );
+
+    // Após todas as tentativas inválidas, o peer ainda não está admitido para RPC.
+    let still_rejected = send_request(
+        &peer.libp2p_keypair,
+        server_peer_id,
+        addr,
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await;
+    assert!(
+        still_rejected.is_err(),
+        "peer com handshakes rejeitados não pode executar RPC"
+    );
+
+    let _ = shutdown_tx.send(());
+    server_task.await.expect("join").expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn neg_p0_revoked_or_escalated_mandate_must_fail_closed() {
+    let root_principal = Ed25519Actor::from_seed([10u8; 32]);
+    let intermediate = Ed25519Actor::from_seed([11u8; 32]);
+    let leaf_peer = Ed25519Actor::from_seed([12u8; 32]);
+
+    let verifier = Arc::new(
+        KyaStatusAdmissionVerifier::new(build_policy(&root_principal)).with_clock(|| BASE_NOW),
+    );
+    let (server_peer_id, addr, shutdown_tx, server_task) =
+        spawn_kya_omninode(vec![leaf_peer.peer_id], verifier.clone()).await;
+
+    // 1. Índice revogado na W3C Bitstring Status List v1.0 deve falhar fechado.
+    let revoked_creds = build_valid_credentials(
+        &root_principal,
+        &leaf_peer,
+        BASE_NOW,
+        2,
+        BASE_NOW - 10,
+        BASE_NOW + 300,
+        true,
+    );
+    assert_eq!(
+        verifier.verify_peer_handshake(&leaf_peer.peer_id, &revoked_creds),
+        Err(PeerHandshakeError::CredentialRevoked)
+    );
+    let revoked_resp = send_request(
+        &leaf_peer.libp2p_keypair,
+        server_peer_id,
+        addr.clone(),
+        &OmniNodeRequest::PeerHandshake {
+            credentials: Box::new(revoked_creds),
+        },
+    )
+    .await
+    .expect("resposta de erro para credencial revogada");
+    assert!(matches!(revoked_resp, OmniNodeResponse::Error { .. }));
+
+    // 2. Índice suspenso na BSL v1.0 de suspensão deve falhar fechado.
+    let mut suspended_creds = build_valid_credentials(
+        &root_principal,
+        &leaf_peer,
+        BASE_NOW,
+        2,
+        BASE_NOW - 10,
+        BASE_NOW + 300,
+        false,
+    );
+    suspended_creds.suspension_status = Some(build_status_envelope(
+        &root_principal,
+        &suspended_creds.mandate,
+        BslSnapshotSpec {
+            purpose: StatusPurpose::Suspension,
+            list_id: "https://status.arkhe.test/suspension/v1",
+            index: 7,
+            sequence: 2,
+            valid_from: BASE_NOW - 10,
+            valid_until: BASE_NOW + 300,
+            bit_set: true,
+        },
+    ));
+    assert_eq!(
+        verifier.verify_peer_handshake(&leaf_peer.peer_id, &suspended_creds),
+        Err(PeerHandshakeError::CredentialSuspended)
+    );
+
+    // 3. Ausência de status-list e CRL parcial (somente-inclusão) devem falhar fechado.
+    let mut missing_list_creds = build_valid_credentials(
+        &root_principal,
+        &leaf_peer,
+        BASE_NOW,
+        2,
+        BASE_NOW - 10,
+        BASE_NOW + 300,
+        false,
+    );
+    missing_list_creds.revocation_evidence = RevocationEvidence::Missing;
+    assert_eq!(
+        verifier.verify_peer_handshake(&leaf_peer.peer_id, &missing_list_creds),
+        Err(PeerHandshakeError::MissingStatusList)
+    );
+
+    let mut partial_crl_creds = build_valid_credentials(
+        &root_principal,
+        &leaf_peer,
+        BASE_NOW,
+        2,
+        BASE_NOW - 10,
+        BASE_NOW + 300,
+        false,
+    );
+    partial_crl_creds.revocation_evidence = RevocationEvidence::PartialCrlInclusionOnly {
+        issuer: root_principal.did.clone(),
+        revoked_entries: vec!["some-other-digest".to_string()],
+    };
+    assert_eq!(
+        verifier.verify_peer_handshake(&leaf_peer.peer_id, &partial_crl_creds),
+        Err(PeerHandshakeError::PartialCrlNotAccepted)
+    );
+
+    // 4. Delegação de Mandate com ampliação de escopo (child inclui ação ausente no pai).
+    let parent_mandate = build_mandate(
+        &root_principal.did,
+        &intermediate.did,
+        &[TEST_ACTION],
+        BASE_NOW - 100,
+        BASE_NOW + 500,
+    );
+    let parent_sig = root_principal.sign_hex(&mandate_payload(&parent_mandate).expect("parent"));
+
+    let escalated_scope_child = build_mandate(
+        &intermediate.did,
+        &leaf_peer.did,
+        &[TEST_ACTION, "governance:slash"],
+        BASE_NOW - 50,
+        BASE_NOW + 400,
+    );
+    let child_scope_sig =
+        intermediate.sign_hex(&mandate_payload(&escalated_scope_child).expect("child"));
+    let child_scope_digest = mandate_digest(&escalated_scope_child).expect("digest");
+    let child_scope_hs = leaf_peer.sign_hex(
+        &handshake_payload(
+            &leaf_peer.peer_id,
+            &leaf_peer.did,
+            &escalated_scope_child.principal_did,
+            &child_scope_digest,
+            TEST_CHALLENGE,
+            BASE_NOW,
+        )
+        .expect("hs"),
+    );
+    let child_scope_bsl = build_status_envelope(
+        &root_principal,
+        &escalated_scope_child,
+        BslSnapshotSpec {
+            purpose: StatusPurpose::Revocation,
+            list_id: "https://status.arkhe.test/revocation/v1",
+            index: 5,
+            sequence: 2,
+            valid_from: BASE_NOW - 10,
+            valid_until: BASE_NOW + 300,
+            bit_set: false,
+        },
+    );
+    let escalated_scope_creds = PeerHandshakeCredentials {
+        agent_did: leaf_peer.did.clone(),
+        challenge: TEST_CHALLENGE.to_string(),
+        issued_at: BASE_NOW,
+        handshake_signature: child_scope_hs,
+        mandate: escalated_scope_child,
+        principal_signature: child_scope_sig,
+        delegation_chain: vec![SignedMandate {
+            mandate: parent_mandate.clone(),
+            principal_signature: parent_sig.clone(),
+        }],
+        revocation_evidence: RevocationEvidence::BitstringStatusList(Box::new(child_scope_bsl)),
+        suspension_status: None,
+    };
+    assert!(matches!(
+        verifier.verify_peer_handshake(&leaf_peer.peer_id, &escalated_scope_creds),
+        Err(PeerHandshakeError::MandateScopeEscalation { ref child_action, .. })
+            if child_action == "governance:slash"
+    ));
+
+    // 5. Delegação de Mandate com ampliação de TTL (child.expires_at > parent.expires_at).
+    let escalated_ttl_child = build_mandate(
+        &intermediate.did,
+        &leaf_peer.did,
+        &[TEST_ACTION],
+        BASE_NOW - 50,
+        BASE_NOW + 501, // excede parent.expires_at (BASE_NOW + 500)
+    );
+    let child_ttl_sig =
+        intermediate.sign_hex(&mandate_payload(&escalated_ttl_child).expect("child ttl"));
+    let child_ttl_digest = mandate_digest(&escalated_ttl_child).expect("digest ttl");
+    let child_ttl_hs = leaf_peer.sign_hex(
+        &handshake_payload(
+            &leaf_peer.peer_id,
+            &leaf_peer.did,
+            &escalated_ttl_child.principal_did,
+            &child_ttl_digest,
+            TEST_CHALLENGE,
+            BASE_NOW,
+        )
+        .expect("hs ttl"),
+    );
+    let child_ttl_bsl = build_status_envelope(
+        &root_principal,
+        &escalated_ttl_child,
+        BslSnapshotSpec {
+            purpose: StatusPurpose::Revocation,
+            list_id: "https://status.arkhe.test/revocation/v1",
+            index: 6,
+            sequence: 2,
+            valid_from: BASE_NOW - 10,
+            valid_until: BASE_NOW + 300,
+            bit_set: false,
+        },
+    );
+    let escalated_ttl_creds = PeerHandshakeCredentials {
+        agent_did: leaf_peer.did.clone(),
+        challenge: TEST_CHALLENGE.to_string(),
+        issued_at: BASE_NOW,
+        handshake_signature: child_ttl_hs,
+        mandate: escalated_ttl_child,
+        principal_signature: child_ttl_sig,
+        delegation_chain: vec![SignedMandate {
+            mandate: parent_mandate,
+            principal_signature: parent_sig,
+        }],
+        revocation_evidence: RevocationEvidence::BitstringStatusList(Box::new(child_ttl_bsl)),
+        suspension_status: None,
+    };
+    assert!(matches!(
+        verifier.verify_peer_handshake(&leaf_peer.peer_id, &escalated_ttl_creds),
+        Err(PeerHandshakeError::MandateTtlEscalation { .. })
+    ));
+
+    // O peer jamais foi admitido em nenhuma das tentativas.
+    let rpc_err = send_request(
+        &leaf_peer.libp2p_keypair,
+        server_peer_id,
+        addr,
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await;
+    assert!(rpc_err.is_err());
+
+    let _ = shutdown_tx.send(());
+    server_task.await.expect("join").expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn neg_p0_expired_bsl_must_fail_closed() {
+    let principal = Ed25519Actor::from_seed([20u8; 32]);
+    let peer = Ed25519Actor::from_seed([21u8; 32]);
+
+    let clock_now = Arc::new(AtomicU64::new(BASE_NOW));
+    let clock_ref = Arc::clone(&clock_now);
+    let verifier = Arc::new(
+        KyaStatusAdmissionVerifier::new(build_policy(&principal))
+            .with_clock(move || clock_ref.load(Ordering::SeqCst)),
+    );
+    let (server_peer_id, addr, shutdown_tx, server_task) =
+        spawn_kya_omninode(vec![peer.peer_id], verifier.clone()).await;
+
+    // 1. BSL expirada (valid_until <= now) deve falhar fechado.
+    let expired_bsl = build_valid_credentials(
+        &principal,
+        &peer,
+        BASE_NOW,
+        5,
+        BASE_NOW - 200,
+        BASE_NOW, // now >= valid_until => expirada
+        false,
+    );
+    assert!(matches!(
+        verifier.verify_peer_handshake(&peer.peer_id, &expired_bsl),
+        Err(PeerHandshakeError::ExpiredOrStaleStatusList { .. })
+    ));
+    let expired_resp = send_request(
+        &peer.libp2p_keypair,
+        server_peer_id,
+        addr.clone(),
+        &OmniNodeRequest::PeerHandshake {
+            credentials: Box::new(expired_bsl),
+        },
+    )
+    .await
+    .expect("resposta de erro para BSL expirada");
+    assert!(matches!(expired_resp, OmniNodeResponse::Error { .. }));
+
+    // 2. BSL com valid_from no futuro (now < valid_from) deve falhar fechado.
+    let future_bsl = build_valid_credentials(
+        &principal,
+        &peer,
+        BASE_NOW,
+        5,
+        BASE_NOW + 1,
+        BASE_NOW + 300,
+        false,
+    );
+    assert!(matches!(
+        verifier.verify_peer_handshake(&peer.peer_id, &future_bsl),
+        Err(PeerHandshakeError::ExpiredOrStaleStatusList { .. })
+    ));
+
+    // 3. BSL com status_list = None no envelope deve falhar fechado com MissingStatusList.
+    let mut absent_list = build_valid_credentials(
+        &principal,
+        &peer,
+        BASE_NOW,
+        5,
+        BASE_NOW - 10,
+        BASE_NOW + 300,
+        false,
+    );
+    if let RevocationEvidence::BitstringStatusList(ref mut env) = absent_list.revocation_evidence {
+        env.status_list = None;
+    }
+    assert_eq!(
+        verifier.verify_peer_handshake(&peer.peer_id, &absent_list),
+        Err(PeerHandshakeError::MissingStatusList)
+    );
+
+    // 4. Admitir com BSL válida (sequence=10, valid_until=BASE_NOW+120), depois testar rollback de sequence
+    //    e expiração automática quando o relógio ultrapassa valid_until.
+    let valid_seq10 = build_valid_credentials(
+        &principal,
+        &peer,
+        BASE_NOW,
+        10,
+        BASE_NOW - 10,
+        BASE_NOW + 120,
+        false,
+    );
+    let admit_resp = send_request(
+        &peer.libp2p_keypair,
+        server_peer_id,
+        addr.clone(),
+        &OmniNodeRequest::PeerHandshake {
+            credentials: Box::new(valid_seq10),
+        },
+    )
+    .await
+    .expect("handshake válido");
+    assert!(matches!(
+        admit_resp,
+        OmniNodeResponse::HandshakeAdmitted { .. }
+    ));
+
+    // Rollback de sequence (sequence=9 < highest_seen=10) deve ser rejeitado fail-closed.
+    let rollback_seq9 = build_valid_credentials(
+        &principal,
+        &peer,
+        BASE_NOW,
+        9,
+        BASE_NOW - 10,
+        BASE_NOW + 120,
+        false,
+    );
+    assert!(matches!(
+        verifier.verify_peer_handshake(&peer.peer_id, &rollback_seq9),
+        Err(PeerHandshakeError::StatusListRollbackOrMismatch { .. })
+    ));
+
+    // Enquanto dentro da janela [valid_from, valid_until), RPC funciona.
+    let ok_status = send_request(
+        &peer.libp2p_keypair,
+        server_peer_id,
+        addr.clone(),
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await
+    .expect("RPC admitida dentro da janela BSL");
+    assert!(matches!(ok_status, OmniNodeResponse::ChainStatus { .. }));
+
+    // Avançar o relógio para além de valid_until: sessão expira e falha fechado!
+    clock_now.store(BASE_NOW + 120, Ordering::SeqCst);
+    let expired_rpc = send_request(
+        &peer.libp2p_keypair,
+        server_peer_id,
+        addr,
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await;
+    assert!(
+        expired_rpc.is_err(),
+        "RPC após expiração de valid_until da BSL deve ser rejeitada (fail-closed)"
+    );
+
+    let _ = shutdown_tx.send(());
+    server_task.await.expect("join").expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn pos_p0_valid_did_monotonic_delegation_and_bsl_admits_peer_over_libp2p() {
+    let root_principal = Ed25519Actor::from_seed([30u8; 32]);
+    let intermediate = Ed25519Actor::from_seed([31u8; 32]);
+    let leaf_peer = Ed25519Actor::from_seed([32u8; 32]);
+
+    let mut policy = build_policy(&root_principal);
+    policy.require_suspension_check = true;
+    let verifier = Arc::new(KyaStatusAdmissionVerifier::new(policy).with_clock(|| BASE_NOW));
+
+    // Cadeia de delegação monotônica: root -> intermediate -> leaf_peer (escopo e TTL estritamente reduzidos).
+    let parent_mandate = build_mandate(
+        &root_principal.did,
+        &intermediate.did,
+        &[TEST_ACTION, "omninode:chunk"],
+        BASE_NOW - 120,
+        BASE_NOW + 600,
+    );
+    let parent_sig = root_principal.sign_hex(&mandate_payload(&parent_mandate).expect("parent"));
+
+    let leaf_mandate = build_mandate(
+        &intermediate.did,
+        &leaf_peer.did,
+        &[TEST_ACTION],
+        BASE_NOW - 60,
+        BASE_NOW + 300,
+    );
+    let leaf_sig = intermediate.sign_hex(&mandate_payload(&leaf_mandate).expect("leaf"));
+    let leaf_digest = mandate_digest(&leaf_mandate).expect("leaf digest");
+    let hs_sig = leaf_peer.sign_hex(
+        &handshake_payload(
+            &leaf_peer.peer_id,
+            &leaf_peer.did,
+            &leaf_mandate.principal_did,
+            &leaf_digest,
+            TEST_CHALLENGE,
+            BASE_NOW,
+        )
+        .expect("hs payload"),
+    );
+
+    let rev_env = build_status_envelope(
+        &root_principal,
+        &leaf_mandate,
+        BslSnapshotSpec {
+            purpose: StatusPurpose::Revocation,
+            list_id: "https://status.arkhe.test/revocation/v1",
+            index: 100,
+            sequence: 4,
+            valid_from: BASE_NOW - 20,
+            valid_until: BASE_NOW + 200,
+            bit_set: false,
+        },
+    );
+    let susp_env = build_status_envelope(
+        &root_principal,
+        &leaf_mandate,
+        BslSnapshotSpec {
+            purpose: StatusPurpose::Suspension,
+            list_id: "https://status.arkhe.test/suspension/v1",
+            index: 100,
+            sequence: 4,
+            valid_from: BASE_NOW - 20,
+            valid_until: BASE_NOW + 250,
+            bit_set: false,
+        },
+    );
+
+    let creds = PeerHandshakeCredentials {
+        agent_did: leaf_peer.did.clone(),
+        challenge: TEST_CHALLENGE.to_string(),
+        issued_at: BASE_NOW,
+        handshake_signature: hs_sig,
+        mandate: leaf_mandate,
+        principal_signature: leaf_sig,
+        delegation_chain: vec![SignedMandate {
+            mandate: parent_mandate,
+            principal_signature: parent_sig,
+        }],
+        revocation_evidence: RevocationEvidence::BitstringStatusList(Box::new(rev_env)),
+        suspension_status: Some(susp_env),
+    };
+
+    // 1. Validar composição via KyaHandshakeAdmissionPolicy.
+    let composed = KyaHandshakeAdmissionPolicy::new(
+        Arc::new(PeerAllowlist::new([leaf_peer.peer_id])),
+        verifier.clone(),
+    );
+    assert!(
+        composed.check_peer(&leaf_peer.peer_id).is_err(),
+        "política composta deve iniciar fail-closed antes do handshake"
+    );
+    let admitted = composed
+        .verify_and_admit(&leaf_peer.peer_id, &creds)
+        .expect("handshake válido com delegação monotônica deve ser admitido");
+    assert_eq!(admitted.agent_did, leaf_peer.did);
+    assert_eq!(admitted.root_principal_did, root_principal.did);
+    assert_eq!(admitted.status_sequence, 4);
+    assert_eq!(admitted.expires_at_unix_secs, BASE_NOW + 200);
+    assert_eq!(composed.check_peer(&leaf_peer.peer_id), Ok(()));
+
+    // 2. Validar E2E sobre o transporte libp2p real do OmniNodeServer.
+    let (server_peer_id, addr, shutdown_tx, server_task) =
+        spawn_kya_omninode(vec![leaf_peer.peer_id], verifier).await;
+
+    let hs_resp = send_request(
+        &leaf_peer.libp2p_keypair,
+        server_peer_id,
+        addr.clone(),
+        &OmniNodeRequest::PeerHandshake {
+            credentials: Box::new(creds),
+        },
+    )
+    .await
+    .expect("handshake P0 sobre libp2p");
+    match hs_resp {
+        OmniNodeResponse::HandshakeAdmitted { admission } => {
+            assert_eq!(admission.peer_id, leaf_peer.peer_id.to_string());
+            assert_eq!(admission.status_sequence, 4);
+            assert_eq!(admission.expires_at_unix_secs, BASE_NOW + 200);
+        }
+        other => panic!("esperado HandshakeAdmitted, obtido: {other:?}"),
+    }
+
+    let status_resp = send_request(
+        &leaf_peer.libp2p_keypair,
+        server_peer_id,
+        addr,
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await
+    .expect("ChainStatus após handshake P0 válido");
+    assert!(matches!(
+        status_resp,
+        OmniNodeResponse::ChainStatus { chain_len: 0, .. }
+    ));
+
+    let _ = shutdown_tx.send(());
+    server_task.await.expect("join").expect("clean shutdown");
+}

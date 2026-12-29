@@ -20,6 +20,7 @@ Verifica de forma fail-closed:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import json
@@ -1100,6 +1101,110 @@ def test_verify_handoff_rejects_duplicate_json_keys_nan_and_doc_count_drift() ->
             )
             assert doc_name in drift_proc.stderr
 
+    # 4. Bypasses fail-open F0.1: overflow IEEE-754 (1e309), colisão Unicode NFC/NFD
+    #    e surrogate UTF-16 isolado (\ud800) — via importação direta e via CLI subprocesso.
+    spec = importlib.util.spec_from_file_location(
+        "arkhe_external_audit_verify_handoff_f01", HANDOFF_VERIFIER_PATH
+    )
+    assert spec is not None and spec.loader is not None
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+
+    # 4a. Importação direta: overflow IEEE-754 (1e309 / -1e309)
+    for overflow_payload in ('{"approved_count": 1e309}', '{"approved_count": -1e309}'):
+        try:
+            verifier._strict_json_loads(overflow_payload)
+        except ValueError as exc:
+            assert "não-finito" in str(exc) or "overflow" in str(exc).lower()
+        else:
+            raise AssertionError(
+                f"_strict_json_loads deveria rejeitar overflow IEEE-754: {overflow_payload}"
+            )
+
+    # 4b. Importação direta: colisão Unicode NFC ("caf\u00e9") vs NFD ("cafe\u0301")
+    nfc_nfd_payload = '{"caf\u00e9": 1, "cafe\u0301": 2}'
+    try:
+        verifier._strict_json_loads(nfc_nfd_payload)
+    except ValueError as exc:
+        assert "NFC" in str(exc) or "duplicada" in str(exc)
+    else:
+        raise AssertionError("_strict_json_loads deveria rejeitar colisão Unicode NFC/NFD")
+
+    # 4c. Importação direta: surrogate UTF-16 isolado ("\ud800" escapado e raw)
+    for surrogate_payload in (
+        '{"notes": "\\ud800"}',
+        '{"\\ud800": "valor"}',
+        '{"notes": "\ud800"}',
+    ):
+        try:
+            verifier._strict_json_loads(surrogate_payload)
+        except ValueError as exc:
+            assert "UTF-8" in str(exc) or "surrogate" in str(exc).lower()
+        else:
+            raise AssertionError(
+                f"_strict_json_loads deveria rejeitar surrogate UTF-16 isolado: {surrogate_payload!r}"
+            )
+
+    # 4d. CLI subprocesso com manifesto resselado: overflow IEEE-754 (1e309)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        matrix_path = temp_handoff / "threshold-matrix.json"
+        raw_matrix = matrix_path.read_text(encoding="utf-8")
+        overflow_matrix = raw_matrix.replace(
+            '"approved_count": 0,',
+            '"approved_count": 1e309,',
+            1,
+        )
+        assert overflow_matrix != raw_matrix
+        matrix_path.write_text(overflow_matrix, encoding="utf-8")
+        _reseal_temp_manifest(temp_root, temp_handoff)
+        overflow_proc = _run_handoff_verifier(temp_handoff)
+        assert overflow_proc.returncode != 0, (
+            "verify_handoff.py deveria rejeitar overflow IEEE-754 (1e309)"
+        )
+        assert "não-finito" in overflow_proc.stderr or "overflow" in overflow_proc.stderr.lower()
+
+    # 4e. CLI subprocesso com manifesto resselado: colisão Unicode NFC/NFD
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        matrix_path = temp_handoff / "threshold-matrix.json"
+        raw_matrix = matrix_path.read_text(encoding="utf-8")
+        nfc_matrix = raw_matrix.replace(
+            '"authority": false,',
+            '"authority": false,\n  "caf\u00e9": 1,\n  "cafe\u0301": 2,',
+            1,
+        )
+        assert nfc_matrix != raw_matrix
+        matrix_path.write_text(nfc_matrix, encoding="utf-8")
+        _reseal_temp_manifest(temp_root, temp_handoff)
+        nfc_proc = _run_handoff_verifier(temp_handoff)
+        assert nfc_proc.returncode != 0, (
+            "verify_handoff.py deveria rejeitar colisão Unicode NFC/NFD"
+        )
+        assert "NFC" in nfc_proc.stderr or "duplicada" in nfc_proc.stderr
+
+    # 4f. CLI subprocesso com manifesto resselado: surrogate UTF-16 isolado (\ud800)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        matrix_path = temp_handoff / "threshold-matrix.json"
+        raw_matrix = matrix_path.read_text(encoding="utf-8")
+        surrogate_matrix = raw_matrix.replace(
+            '"authority": false,',
+            '"authority": false,\n  "surrogate_probe": "\\ud800",',
+            1,
+        )
+        assert surrogate_matrix != raw_matrix
+        matrix_path.write_text(surrogate_matrix, encoding="utf-8")
+        _reseal_temp_manifest(temp_root, temp_handoff)
+        surrogate_proc = _run_handoff_verifier(temp_handoff)
+        assert surrogate_proc.returncode != 0, (
+            "verify_handoff.py deveria rejeitar surrogate UTF-16 isolado (\\ud800)"
+        )
+        assert "UTF-8" in surrogate_proc.stderr or "surrogate" in surrogate_proc.stderr.lower()
+
 
 def test_verify_handoff_strict_modular_fail_closed_controls() -> None:
     """Valida via importação direta e via subprocesso as barreiras fail-closed modulares.
@@ -1289,6 +1394,137 @@ def test_verify_handoff_strict_modular_fail_closed_controls() -> None:
         assert proc.returncode != 0
         assert "fora do enum fechado" in proc.stderr
 
+    # 7. EST-I12 fail-closed: 125/125 REJECTED com est_i12_blocks_promotion=False falha fechado
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        matrix_path = temp_handoff / "threshold-matrix.json"
+        matrix_data = json.loads(matrix_path.read_text(encoding="utf-8"))
+        for entry in matrix_data["entries"]:
+            entry["human_approval"] = "REJECTED"
+            entry["approved_value"] = None
+        matrix_data["pending_count"] = 0
+        matrix_data["approved_count"] = 0
+        matrix_data["est_i12_blocks_promotion"] = False
+        matrix_path.write_text(
+            json.dumps(matrix_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        _reseal_temp_manifest(temp_root, temp_handoff)
+
+        spec_sha = verifier.sha256_file(temp_root / verifier.SPEC_REL)
+        ok, errors = verifier.verify_threshold_matrix_payload(
+            matrix_data,
+            spec_sha256=spec_sha,
+            spec_line_count=matrix_data["lines_with_marker"],
+            spec_occ_count=matrix_data["total_marker_occurrences"],
+        )
+        assert ok is False, "125/125 REJECTED com est_i12_blocks_promotion=False deve falhar"
+        assert any("EST-I12 violado" in err for err in errors)
+
+        proc = _run_handoff_verifier(temp_handoff)
+        assert proc.returncode != 0
+        assert "EST-I12 violado" in proc.stderr
+
+    # 8. EST-I12 fail-closed: 1 REJECTED + 124 APPROVED com est_i12_blocks_promotion=False falha fechado
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        matrix_path = temp_handoff / "threshold-matrix.json"
+        matrix_data = json.loads(matrix_path.read_text(encoding="utf-8"))
+        for idx, entry in enumerate(matrix_data["entries"]):
+            if idx == 0:
+                entry["human_approval"] = "REJECTED"
+                entry["approved_value"] = None
+            else:
+                entry["human_approval"] = "APPROVED"
+                entry["approved_value"] = "0.95"
+        matrix_data["pending_count"] = 0
+        matrix_data["approved_count"] = len(matrix_data["entries"]) - 1
+        matrix_data["est_i12_blocks_promotion"] = False
+        matrix_path.write_text(
+            json.dumps(matrix_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        _reseal_temp_manifest(temp_root, temp_handoff)
+
+        spec_sha = verifier.sha256_file(temp_root / verifier.SPEC_REL)
+        ok, errors = verifier.verify_threshold_matrix_payload(
+            matrix_data,
+            spec_sha256=spec_sha,
+            spec_line_count=matrix_data["lines_with_marker"],
+            spec_occ_count=matrix_data["total_marker_occurrences"],
+        )
+        assert ok is False, (
+            "1 REJECTED + 124 APPROVED com est_i12_blocks_promotion=False deve falhar"
+        )
+        assert any("EST-I12 violado" in err for err in errors)
+
+        proc = _run_handoff_verifier(temp_handoff)
+        assert proc.returncode != 0
+        assert "EST-I12 violado" in proc.stderr
+
+    # 9. APPROVED com approved_value inválido ("", "   ", False, True, NaN/Inf) falha fechado
+    assert verifier._is_valid_approved_value("0.95") is True
+    assert verifier._is_valid_approved_value(0.95) is True
+    assert verifier._is_valid_approved_value(0) is True
+    for bad_direct in (None, "", "   ", False, True, float("nan"), float("inf"), float("-inf")):
+        assert verifier._is_valid_approved_value(bad_direct) is False
+
+    for bad_approved_value in ("", "   ", False, True):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            temp_root = Path(tmp_dir)
+            temp_handoff = _prepare_temp_handoff(temp_root)
+            matrix_path = temp_handoff / "threshold-matrix.json"
+            matrix_data = json.loads(matrix_path.read_text(encoding="utf-8"))
+            matrix_data["entries"][0]["human_approval"] = "APPROVED"
+            matrix_data["entries"][0]["approved_value"] = bad_approved_value
+            matrix_data["pending_count"] = len(matrix_data["entries"]) - 1
+            matrix_data["approved_count"] = 1
+            matrix_data["est_i12_blocks_promotion"] = True
+            matrix_path.write_text(
+                json.dumps(matrix_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            _reseal_temp_manifest(temp_root, temp_handoff)
+
+            spec_sha = verifier.sha256_file(temp_root / verifier.SPEC_REL)
+            ok, errors = verifier.verify_threshold_matrix_payload(
+                matrix_data,
+                spec_sha256=spec_sha,
+                spec_line_count=matrix_data["lines_with_marker"],
+                spec_occ_count=matrix_data["total_marker_occurrences"],
+            )
+            assert ok is False, (
+                f"APPROVED com approved_value={bad_approved_value!r} deveria falhar fechado"
+            )
+            assert any("sem approved_value" in err for err in errors)
+
+            proc = _run_handoff_verifier(temp_handoff)
+            assert proc.returncode != 0
+            assert "sem approved_value" in proc.stderr
+
+    # 9b. APPROVED com float não-finito (NaN/Inf) em payload direto falha fechado
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        matrix_path = temp_handoff / "threshold-matrix.json"
+        spec_sha = verifier.sha256_file(temp_root / verifier.SPEC_REL)
+        for non_finite_val in (float("nan"), float("inf"), float("-inf")):
+            matrix_data = json.loads(matrix_path.read_text(encoding="utf-8"))
+            matrix_data["entries"][0]["human_approval"] = "APPROVED"
+            matrix_data["entries"][0]["approved_value"] = non_finite_val
+            matrix_data["pending_count"] = len(matrix_data["entries"]) - 1
+            matrix_data["approved_count"] = 1
+            matrix_data["est_i12_blocks_promotion"] = True
+            ok, errors = verifier.verify_threshold_matrix_payload(
+                matrix_data,
+                spec_sha256=spec_sha,
+                spec_line_count=matrix_data["lines_with_marker"],
+                spec_occ_count=matrix_data["total_marker_occurrences"],
+            )
+            assert ok is False, (
+                f"APPROVED com approved_value={non_finite_val!r} deveria falhar fechado"
+            )
+            assert any("sem approved_value" in err for err in errors)
+
 
 def test_verify_handoff_rejects_empty_manifest_traversal_and_est_i12_tampering() -> None:
     """Falha fechado para manifesto vazio/incompleto, traversal/duplicatas/symlink e adulteração EST-I12.
@@ -1454,6 +1690,113 @@ def test_verify_handoff_rejects_empty_manifest_traversal_and_est_i12_tampering()
             assert expected_err in proc.stderr
 
 
+def test_verify_handoff_f01_parity_with_federation_contract() -> None:
+    """Confronta `verify_handoff._strict_json_loads` com `verify_federation_contract.loads_strict_json` (F0.1).
+
+    Guardrail #1: falha imediatamente se qualquer proteção F0.1 (chaves duplicadas, colisão NFC/NFD,
+    `NaN`/`Infinity`, overflow IEEE-754 `1e309`/`-1e309`, surrogates UTF-16 isolados) ou o requisito
+    100% stdlib forem removidos de `verify_handoff.py`.
+    """
+    # 0. Garante que verify_handoff.py permanece 100% stdlib sem importar verify_federation_contract
+    source_tree = ast.parse(
+        HANDOFF_VERIFIER_PATH.read_text(encoding="utf-8"),
+        filename=str(HANDOFF_VERIFIER_PATH),
+    )
+    imported_roots: set[str] = set()
+    for node in ast.walk(source_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_roots.add(alias.name.split(".", 1)[0])
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_roots.add(node.module.split(".", 1)[0])
+    non_stdlib = sorted(imported_roots - sys.stdlib_module_names)
+    assert not non_stdlib, (
+        f"verify_handoff.py deve ser 100% stdlib, mas importou módulos externos: {non_stdlib}"
+    )
+    assert "verify_federation_contract" not in imported_roots
+
+    handoff_spec = importlib.util.spec_from_file_location(
+        "arkhe_external_audit_verify_handoff_f01_parity", HANDOFF_VERIFIER_PATH
+    )
+    assert handoff_spec is not None and handoff_spec.loader is not None
+    handoff_mod = importlib.util.module_from_spec(handoff_spec)
+    handoff_spec.loader.exec_module(handoff_mod)
+
+    fed_path = REPO_ROOT / "scripts" / "verify_federation_contract.py"
+    fed_mod_name = "arkhe_verify_federation_contract_f01_parity"
+    fed_spec = importlib.util.spec_from_file_location(fed_mod_name, fed_path)
+    assert fed_spec is not None and fed_spec.loader is not None
+    fed_mod = importlib.util.module_from_spec(fed_spec)
+    sys.modules[fed_mod_name] = fed_mod
+    try:
+        fed_spec.loader.exec_module(fed_mod)
+    finally:
+        sys.modules.pop(fed_mod_name, None)
+
+    # 1. Matriz adversarial F0.1: ambos os parsers devem rejeitar (ValueError)
+    adversarial_vectors: tuple[tuple[str, str], ...] = (
+        ("duplicate_key_root", '{"a": 1, "a": 2}'),
+        ("duplicate_key_nested", '{"outer": {"k": 1, "k": 2}}'),
+        ("nfc_nfd_collision_root", '{"\u00e9": 1, "e\u0301": 2}'),
+        ("nfc_nfd_collision_escaped", '{"\\u00e9": 1, "e\\u0301": 2}'),
+        ("nfc_nfd_collision_nested", '{"outer": {"caf\u00e9": 1, "cafe\u0301": 2}}'),
+        ("non_finite_nan", '{"v": NaN}'),
+        ("non_finite_pos_inf", '{"v": Infinity}'),
+        ("non_finite_neg_inf", '{"v": -Infinity}'),
+        ("float_overflow_pos", '{"v": 1e309}'),
+        ("float_overflow_neg", '{"v": -1e309}'),
+        ("float_overflow_nested", '{"arr": [1, 1e309]}'),
+        ("surrogate_escaped_value", '{"s": "\\ud800"}'),
+        ("surrogate_low_escaped_value", '{"s": "\\udfff"}'),
+        ("surrogate_escaped_key", '{"\\ud800": 1}'),
+        ("surrogate_escaped_nested_list", '{"nested": ["ok", "\\ud800"]}'),
+        ("surrogate_raw_input", '{"s": "\ud800"}'),
+    )
+    divergences: list[str] = []
+    for label, payload in adversarial_vectors:
+        fed_rejected = False
+        try:
+            fed_mod.loads_strict_json(payload)
+        except ValueError:
+            fed_rejected = True
+        assert fed_rejected, (
+            f"verify_federation_contract.loads_strict_json deveria rejeitar vetor {label!r}"
+        )
+
+        handoff_rejected = False
+        try:
+            handoff_mod._strict_json_loads(payload)
+        except ValueError:
+            handoff_rejected = True
+        if not handoff_rejected:
+            divergences.append(label)
+    assert not divergences, (
+        f"verify_handoff._strict_json_loads divergiu de loads_strict_json nos vetores: {divergences}"
+    )
+
+    # 2. Matriz de payloads válidos: ambos os parsers devem aceitar com saída idêntica
+    valid_vectors: tuple[tuple[str, str], ...] = (
+        ("empty_object", "{}"),
+        (
+            "primitives_and_finite_floats",
+            '{"ok": true, "n": 42, "f": 3.14, "max": 1e308, "min": -1e308, "z": 0.0, "nil": null}',
+        ),
+        ("distinct_unicode_keys", '{"caf\u00e9": 1, "cafe": 2}'),
+        ("valid_utf16_surrogate_pair_emoji", '{"emoji": "\\ud83d\\ude00"}'),
+        (
+            "nested_structures",
+            '{"items": [{"id": 1, "name": "ação"}, {"id": 2, "tags": ["a", "b"]}]}',
+        ),
+    )
+    for label, payload in valid_vectors:
+        fed_val = fed_mod.loads_strict_json(payload)
+        handoff_val = handoff_mod._strict_json_loads(payload)
+        assert handoff_val == fed_val, (
+            f"Divergência de paridade em payload válido {label!r}: "
+            f"handoff={handoff_val!r} vs federation={fed_val!r}"
+        )
+
+
 class TestAacaEst001CanonicalSpec(unittest.TestCase):
     """Compatibilidade com descoberta padrão `python3 -m unittest discover -s scripts/tests`."""
 
@@ -1484,6 +1827,9 @@ class TestAacaEst001CanonicalSpec(unittest.TestCase):
 
     def test_verify_handoff_rejects_empty_manifest_traversal_and_est_i12_tampering(self) -> None:
         test_verify_handoff_rejects_empty_manifest_traversal_and_est_i12_tampering()
+
+    def test_verify_handoff_f01_parity_with_federation_contract(self) -> None:
+        test_verify_handoff_f01_parity_with_federation_contract()
 
 
 if __name__ == "__main__":

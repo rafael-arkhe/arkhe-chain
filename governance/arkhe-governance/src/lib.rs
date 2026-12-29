@@ -77,6 +77,15 @@ pub trait PolicyResolver: Send + Sync {
     ) -> Option<EvidenceKindRequirement> {
         None
     }
+    /// Requisito opcional de atestado de deliberação plural (`P-04`) para
+    /// contratos de licenciamento comunitário e tesouraria (`P-06`).
+    fn required_plural_deliberation(
+        &self,
+        _intent: &WorkIntent,
+        _binding: &PolicyBinding,
+    ) -> Option<plural_deliberation::PluralDeliberationRequirement> {
+        None
+    }
 
     fn resolve(&self, intent: &WorkIntent, binding: &PolicyBinding) -> PolicyVerdict;
 }
@@ -101,5 +110,6 @@ pub mod event_policy;
 pub mod fellegi_sunter;
 pub mod invariant_resolver;
 pub mod ontology_snapshot;
+pub mod plural_deliberation;
 pub mod political_economy;
 pub mod resolution_binding;

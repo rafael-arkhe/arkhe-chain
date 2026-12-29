@@ -6,11 +6,18 @@ license.workspace = true
 
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core", features = ["egress"] }
+async-trait.workspace = true
 blake3.workspace = true
 bao = "=0.13.1"
+chacha20poly1305 = "=0.10.1"
+getrandom.workspace = true
+rand.workspace = true
 sha2.workspace = true
+subtle.workspace = true
 hex.workspace = true
+serde.workspace = true
 thiserror.workspace = true
+zeroize = "1"
 tokio = { workspace = true, features = ["io-util", "net", "time", "macros", "rt-multi-thread"] }
 tokio-util = { version = "0.7", features = ["io"] }
 reqwest = { workspace = true, default-features = false, features = ["rustls-tls", "stream"] }

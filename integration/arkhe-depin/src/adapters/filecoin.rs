@@ -1,12 +1,16 @@
 use crate::{
     adapters::{ensure_match, ReceiptAdapter},
     types::{DePINProvider, NativeReceipt, ReceiptKind},
-    Error,
+    Error, ProductionGuard, SYNTHETIC_TEST_ONLY,
 };
 use arkhe_core::Digest32;
 use serde::{Deserialize, Serialize};
 
-/// Proposed synthetic deal receipt; not an authenticated Filecoin wire format.
+const FILECOIN_SYNTHETIC_REASON: &str =
+    "recibo Filecoin sintético sem formato wire autenticado ou prova criptográfica de provedor";
+
+/// Recibo de deal sintético proposto; não é um formato wire Filecoin autenticado.
+/// Restrito exclusivamente a testes (`SYNTHETIC_TEST_ONLY`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilecoinDealReceipt {
@@ -18,17 +22,56 @@ pub struct FilecoinDealReceipt {
 }
 
 impl FilecoinDealReceipt {
+    /// Normaliza em modo produção (default), falhando fechado com `Error::SyntheticAdapterBlocked`.
     pub fn to_native_receipt(&self) -> Result<NativeReceipt, Error> {
         FilecoinAdapter::normalize(self)
     }
+
+    /// Normaliza sob um `ProductionGuard` explícito (falha fechado se em modo produção).
+    pub fn to_native_receipt_with_guard(
+        &self,
+        guard: &ProductionGuard,
+    ) -> Result<NativeReceipt, Error> {
+        FilecoinAdapter::normalize_with_guard(self, guard)
+    }
 }
 
+/// Adaptador sintético de Filecoin (`SYNTHETIC_TEST_ONLY`).
+/// Qualquer chamada em modo produção (default) falha fechado.
 pub struct FilecoinAdapter;
 
 impl ReceiptAdapter for FilecoinAdapter {
     type Receipt = FilecoinDealReceipt;
 
     fn normalize(receipt: &FilecoinDealReceipt) -> Result<NativeReceipt, Error> {
+        Self::normalize_with_guard(receipt, &ProductionGuard::production())
+    }
+
+    fn validate(receipt: &NativeReceipt) -> Result<(), Error> {
+        Self::validate_with_guard(receipt, &ProductionGuard::production())
+    }
+}
+
+impl FilecoinAdapter {
+    /// Classificação normativa explícita do adaptador sintético.
+    pub const STATUS: &'static str = SYNTHETIC_TEST_ONLY;
+
+    /// Normaliza em modo produção (default): sempre falha fechado com `Error::SyntheticAdapterBlocked`.
+    pub fn normalize(receipt: &FilecoinDealReceipt) -> Result<NativeReceipt, Error> {
+        <Self as ReceiptAdapter>::normalize(receipt)
+    }
+
+    /// Valida em modo produção (default): sempre falha fechado com `Error::SyntheticAdapterBlocked`.
+    pub fn validate(receipt: &NativeReceipt) -> Result<(), Error> {
+        <Self as ReceiptAdapter>::validate(receipt)
+    }
+
+    /// Normaliza um recibo sintético apenas quando `guard` habilita explicitamente `SYNTHETIC_TEST_ONLY`.
+    pub fn normalize_with_guard(
+        receipt: &FilecoinDealReceipt,
+        guard: &ProductionGuard,
+    ) -> Result<NativeReceipt, Error> {
+        guard.ensure_synthetic_allowed("FilecoinAdapter", FILECOIN_SYNTHETIC_REASON)?;
         if receipt.deal_id.trim().is_empty()
             || receipt.provider_id.trim().is_empty()
             || receipt.piece_cid.trim().is_empty()
@@ -47,18 +90,13 @@ impl ReceiptAdapter for FilecoinAdapter {
         })
     }
 
-    fn validate(receipt: &NativeReceipt) -> Result<(), Error> {
+    /// Valida um recibo sintético apenas quando `guard` habilita explicitamente `SYNTHETIC_TEST_ONLY`.
+    pub fn validate_with_guard(
+        receipt: &NativeReceipt,
+        guard: &ProductionGuard,
+    ) -> Result<(), Error> {
+        guard.ensure_synthetic_allowed("FilecoinAdapter", FILECOIN_SYNTHETIC_REASON)?;
         let decoded: FilecoinDealReceipt = serde_json::from_slice(&receipt.payload)?;
-        ensure_match(&Self::normalize(&decoded)?, receipt)
-    }
-}
-
-impl FilecoinAdapter {
-    pub fn normalize(receipt: &FilecoinDealReceipt) -> Result<NativeReceipt, Error> {
-        <Self as ReceiptAdapter>::normalize(receipt)
-    }
-
-    pub fn validate(receipt: &NativeReceipt) -> Result<(), Error> {
-        <Self as ReceiptAdapter>::validate(receipt)
+        ensure_match(&Self::normalize_with_guard(&decoded, guard)?, receipt)
     }
 }

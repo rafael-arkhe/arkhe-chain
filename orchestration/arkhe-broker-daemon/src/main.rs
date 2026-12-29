@@ -215,8 +215,15 @@ async fn run() -> Result<(), String> {
         .ok_or_else(|| "--config is required unless --check-health is set".to_owned())?;
     let raw_cfg = std::fs::read_to_string(config_path)
         .map_err(|e| format!("failed to read config {}: {e}", config_path.display()))?;
-    let config: BrokerDaemonConfig =
+    let mut config: BrokerDaemonConfig =
         serde_json::from_str(&raw_cfg).map_err(|e| format!("invalid daemon config: {e}"))?;
+    if config.warden_socket.is_none() {
+        config.warden_socket = std::env::var("ARKHE_WARDEN_SOCKET")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+    }
 
     let metrics_bind = arkhe_observability::resolve_loopback_metrics_bind(
         args.metrics_bind.as_deref(),

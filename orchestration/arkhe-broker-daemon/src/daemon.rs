@@ -22,6 +22,7 @@ use arkhe_barrier::{
 };
 use arkhe_gate::{Decision, DenyReason};
 use arkhe_state::{atomic::Step, persist_checkpoint, CheckpointStatus, FencedCheckpoint};
+use arkhe_warden::{canonical_grant_id, CheckGrantRequest, GrantCheckDecision, WardenClient};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -103,6 +104,10 @@ pub enum ProcessOutcome {
         operation_id: String,
         reason: DenyReason,
     },
+    BlockedByWarden {
+        operation_id: String,
+        reason: String,
+    },
     HeldByBarrier {
         operation_id: String,
         channel: Channel,
@@ -128,6 +133,7 @@ pub struct BrokerDaemon<S: BrokerDispatchStore, X: BrokerEffectExecutor> {
     pub executor: Arc<X>,
     pub preemption_driver: Arc<dyn PreemptionDriver>,
     receipt_signer: Arc<dyn BrokerReceiptSigner>,
+    warden: Option<Arc<dyn WardenClient>>,
 }
 
 impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
@@ -157,6 +163,7 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
         preemption_driver: Arc<dyn PreemptionDriver>,
         receipt_signer: Arc<dyn BrokerReceiptSigner>,
     ) -> Self {
+        let warden = config.build_warden_client();
         Self {
             config,
             store,
@@ -164,7 +171,14 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
             executor,
             preemption_driver,
             receipt_signer,
+            warden,
         }
+    }
+
+    /// Anexa explicitamente um cliente [`WardenClient`] ao `BrokerDaemon`.
+    pub fn with_warden(mut self, warden: Arc<dyn WardenClient>) -> Self {
+        self.warden = Some(warden);
+        self
     }
 
     /// Finaliza de forma cercada (*fenced*) um job no [`BrokerDispatchStore`].
@@ -226,6 +240,51 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
                 operation_id: op_hex,
                 reason,
             });
+        }
+
+        // 3b. Isolated out-of-process Warden check (`W1`: fail-closed on revoked_grants,
+        // global halt, or IPC/transport/timeout failure).
+        if let Some(warden) = &self.warden {
+            let req = CheckGrantRequest {
+                grant_id: canonical_grant_id(&job.requested_by, &job.action, &job.scope),
+                principal: job.requested_by.clone(),
+                action: job.action.clone(),
+                scope: job.scope.clone(),
+                now_unix: now,
+            };
+            match warden.check_grant(&req).await {
+                Ok(GrantCheckDecision::Allow { .. }) => {}
+                Ok(GrantCheckDecision::Deny { reason, detail, .. }) => {
+                    let msg = format!("FAIL_CLOSED: arkhe-warden denied W1 ({reason:?}): {detail}");
+                    self.finish_fenced(
+                        &job,
+                        BrokerJobOutcome::Failed {
+                            reason: msg.clone(),
+                        },
+                        "warden_denied",
+                    )
+                    .await?;
+                    return Ok(ProcessOutcome::BlockedByWarden {
+                        operation_id: op_hex,
+                        reason: msg,
+                    });
+                }
+                Err(err) => {
+                    let msg = format!("FAIL_CLOSED: arkhe-warden IPC unavailable: {err}");
+                    self.finish_fenced(
+                        &job,
+                        BrokerJobOutcome::Failed {
+                            reason: msg.clone(),
+                        },
+                        "warden_ipc_unavailable",
+                    )
+                    .await?;
+                    return Ok(ProcessOutcome::BlockedByWarden {
+                        operation_id: op_hex,
+                        reason: msg,
+                    });
+                }
+            }
         }
 
         // 4. Mediated OS barrier check (`arkhe-barrier::admit_mediated`) and
@@ -346,7 +405,7 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
             job.operation_id,
             target.clone(),
             PreemptionPhase::PostDispatch,
-        );
+        )?;
 
         let dispatched_cp = FencedCheckpoint::new(
             &op_hex,
@@ -371,7 +430,7 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
             res = self.executor.execute(&job, &grants) => Some(res),
             _ = self.kill_switch.notified_preempt() => None,
         };
-        self.kill_switch.unregister_in_flight(job.operation_id);
+        self.kill_switch.unregister_in_flight(job.operation_id)?;
 
         // 9. Handle outcome: any preemption, kill-switch engagement mid-flight,
         // or post-dispatch error MUST transition to UNCERTAIN (never undone!).

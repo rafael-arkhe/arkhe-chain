@@ -1721,3 +1721,36 @@ def test_verify_oversight_amplification_proof_requires_trusted_key_registry_fail
     with pytest.raises(ScalableOversightError) as exc_non_bool:
         ScalableOversightGate(require_trusted_key_registry=1)  # type: ignore[arg-type]
     assert exc_non_bool.value.reason == REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN
+
+
+@pytest.mark.parametrize(
+    "bad_hex64",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "0xaa" + (" " * 60) + "bb",
+        "A" * 64,
+    ],
+)
+def test_scalable_oversight_is_hex64_rejects_whitespace_and_uppercase(bad_hex64: str) -> None:
+    """Validador _is_hex64 de scalable_oversight deve rejeitar whitespace interno e hex maiúsculo."""
+    from arkhe_runtime.scalable_oversight import _is_hex64
+
+    assert _is_hex64(bad_hex64) is False
+
+
+@pytest.mark.parametrize(
+    "bad_hex128",
+    [
+        "aa" + (" " * 124) + "bb",
+        "aa" + ("\t" * 124) + "bb",
+        "aa" + ("\n" * 124) + "bb",
+        "A" * 128,
+    ],
+)
+def test_scalable_oversight_is_hex128_rejects_whitespace_and_uppercase(bad_hex128: str) -> None:
+    """Validador _is_hex128 de scalable_oversight deve rejeitar whitespace interno e hex maiúsculo."""
+    from arkhe_runtime.scalable_oversight import _is_hex128
+
+    assert _is_hex128(bad_hex128) is False

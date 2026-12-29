@@ -306,6 +306,7 @@ mod pgbouncer_pool_tests {
         let cfg = PreviewQueue::pool_config();
         assert_eq!(cfg.statement_cache_capacity, 0);
         let opts = cfg
+            .with_runtime_env(arkhe_sql::pool::RuntimeDbEnv::Development)
             .connect_options("postgres://arkhe:secret@127.0.0.1:6432/arkhe")
             .expect("PgConnectOptions válido");
         assert!(

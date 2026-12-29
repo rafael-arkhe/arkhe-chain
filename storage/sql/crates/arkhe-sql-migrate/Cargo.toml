@@ -6,6 +6,7 @@ license = "Apache-2.0"
 
 [dependencies]
 anyhow.workspace = true
+arkhe-sql = { path = "../arkhe-sql" }
 clap.workspace = true
 hex.workspace = true
 serde.workspace = true

@@ -108,6 +108,7 @@ from arkhe_runtime.experiment_contract import (
 from arkhe_runtime.experiment_contract import (
     sha256_jcs_canonical as sha256_jcs_canonical,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 from arkhe_runtime.inner_probing import (
     INNER_PROBE_BASIS_POINTS_MAX as INNER_PROBE_BASIS_POINTS_MAX,
 )
@@ -613,20 +614,12 @@ def _require_lower_hex(
     error_cls: type[ExperimentContractError] = OperationalGovernanceError,
     invariant: str = "F0-I03",
 ) -> str:
-    if not isinstance(value, str) or len(value) != length or value != value.lower():
+    if not is_strict_hex(value, expected_len=length):
         raise error_cls(
-            f"Campo '{field_name}' deve conter exatamente {length} hexadecimais minúsculos.",
+            f"Campo '{field_name}' deve conter exatamente {length} hexadecimais minúsculos estritos.",
             reason=f"invalid_{field_name}",
             invariant=invariant,
         )
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
-        raise error_cls(
-            f"Campo '{field_name}' contém hexadecimal inválido.",
-            reason=f"invalid_{field_name}",
-            invariant=invariant,
-        ) from exc
     return value
 
 
@@ -5349,20 +5342,12 @@ def verify_independent_replication_quorum(
             if isinstance(attestation.environment_digest, str)
             else ""
         )
-        if len(env_digest) != 64 or env_digest == "0" * 64:
+        if not is_strict_hex(env_digest, expected_len=64) or env_digest == "0" * 64:
             raise CapabilityViolationError(
                 "F0-I04: environment_digest inválido ou zerado na replicação independente.",
                 reason="missing_independent_non_coi_replication",
                 invariant="F0-I04",
             )
-        try:
-            bytes.fromhex(env_digest)
-        except ValueError as exc:
-            raise CapabilityViolationError(
-                "F0-I04: environment_digest hexadecimal inválido na replicação independente.",
-                reason="missing_independent_non_coi_replication",
-                invariant="F0-I04",
-            ) from exc
         if trainer_env_norm is not None and env_digest == trainer_env_norm:
             raise CapabilityViolationError(
                 "F0-I04/COI: replicação independente não pode compartilhar environment_digest do treino.",
@@ -7857,7 +7842,12 @@ class OperationalGovernanceController:
         *,
         decided_at: int,
     ) -> tuple[str | None, InnerProbeVerdict | None]:
-        """Aplica o gate INT-G1 (Inner Probing White-Box) em modo fail-closed no `ActionGate`."""
+        """Aplica o gate INT-G1 (Inner Probing White-Box) em modo fail-closed no `ActionGate`.
+
+        A exigência de sonda interna é ativada sempre que `RootPolicy.require_inner_probing`,
+        `self._require_inner_probing` ou `request.envelope.require_inner_probing` for `True`
+        (ou quando um snapshot/política de sonda for fornecido explicitamente na requisição).
+        """
         requires_probing = (
             self._root_policy.require_inner_probing
             or self._require_inner_probing
@@ -9047,7 +9037,17 @@ class OperationalGovernanceController:
         expected_inner_probe_digest: str | None = None,
         inner_probe_snapshot: InnerProbeSnapshot | None = None,
     ) -> EffectLedgerTransitionRecord:
-        """Confirma `Commit` apenas mediante evidência externa verificada; falha aciona contenção."""
+        """Confirma `Commit` apenas mediante evidência externa verificada; falha aciona contenção.
+
+        Contrato fail-closed de Inner Probing (`INT-G1` / `INV-ARKHE-02`):
+        - `require_inner_probing` é estritamente monotônico (apenas endurecimento): passar
+          `False` ou `None` nunca relaxa a obrigatoriedade definida em `RootPolicy`, no
+          controlador (`self._require_inner_probing`) ou em `ctx.envelope.require_inner_probing`.
+        - `expected_inner_probe_digest` (bem como `inner_probe_snapshot`) nunca sobrescreve
+          `ctx.inner_probe_digest` aprovado no `ActionGate`: qualquer divergência contra o
+          digest previamente vinculado é rejeitada em modo fail-closed com
+          `receipt_inner_probe_digest_mismatch` e contenção `REVOKED`.
+        """
         if operation_id not in self._operations:
             raise EffectLedgerTransitionError(
                 f"Operação '{operation_id}' não registrada no Effect Ledger.",

@@ -28,17 +28,31 @@ from usf_mvp.contracts import (
     USF_POLICY_ENGINE_ID,
     ErrorCode,
     UsfError,
+    load_usf_schema_registry,
+    strict_json_loads,
 )
 from usf_mvp.cross_repo_parity import (
+    AGI_VERIFIABLE_CHECKLIST_BY_ID,
+    AGI_VERIFIABLE_CHECKLIST_CATALOG,
+    AGI_VERIFIABLE_CHECKLIST_ITEM_IDS,
+    AGI_VERIFIABLE_DOMAIN_NAMES,
+    AGI_VERIFIABLE_DOMAINS,
+    AGI_VERIFIABLE_ITEMS_BY_DOMAIN,
     QUADRATIC_AGI_VIEW_ID_MAP,
+    USF_FREEZE_GATE_O06_AUTHORIZED_STATUS,
+    USF_FREEZE_GATE_O06_BLOCKED_STATUS,
     USF_P7_OUT_OF_SCOPE_REPOS,
+    ChecklistItemEvidence,
     CrossRepoParitySpec,
     ParityErrorCode,
     RepoContractProjection,
     build_ssot_cross_repo_parity_spec,
     canonical_jcs_digest,
+    evaluate_freeze_gate_o06,
+    extract_arkhe_projection,
     load_projection_from_json,
     verify_cross_repo_parity,
+    verify_workspace_cross_repo_parity,
 )
 from usf_mvp.mvp_runner import main as mvp_runner_main
 
@@ -343,3 +357,442 @@ def test_verify_usf_p7_cli_detects_missing_or_divergent_contract(
     assert exc_qagi.value.code == 1
     err_qagi = json.loads(capsys.readouterr().err)
     assert any(d["code"] == ParityErrorCode.NORMATIVE_GATE_DRIFT.value for d in err_qagi["drifts"])
+
+
+def _make_full_o06_evidences() -> tuple[ChecklistItemEvidence, ...]:
+    """Constrói evidências independentes válidas para todos os 48 itens (`F-01..O-06`)."""
+    return tuple(
+        ChecklistItemEvidence(
+            item_id=item.item_id,
+            domain=item.domain,
+            status="VERIFIED",
+            verifier_id="usf://verifier/INDEPENDENT/auditor-v1",
+            producer_id="usf://runtime/PRODUCER/executor-v1",
+            evidence_digest=canonical_jcs_digest(
+                {"item_id": item.item_id, "domain": item.domain, "status": "VERIFIED"}
+            ),
+            independent_verified=True,
+        )
+        for item in AGI_VERIFIABLE_CHECKLIST_CATALOG
+    )
+
+
+def test_verifiable_checklist_catalog_48_items_8_domains() -> None:
+    """Valida integridade estrutural do catálogo canônico de 48 itens / 8 domínios (`F-01..O-06`)."""
+    spec = build_ssot_cross_repo_parity_spec()
+    assert AGI_VERIFIABLE_DOMAINS == ("F", "E", "V", "R", "S", "G", "P", "O")
+    assert len(AGI_VERIFIABLE_DOMAINS) == 8
+    assert set(AGI_VERIFIABLE_DOMAIN_NAMES.keys()) == set(AGI_VERIFIABLE_DOMAINS)
+    assert len(AGI_VERIFIABLE_CHECKLIST_CATALOG) == 48
+    assert len(AGI_VERIFIABLE_CHECKLIST_BY_ID) == 48
+    assert len(AGI_VERIFIABLE_CHECKLIST_ITEM_IDS) == 48
+    assert AGI_VERIFIABLE_CHECKLIST_ITEM_IDS[0] == "F-01"
+    assert AGI_VERIFIABLE_CHECKLIST_ITEM_IDS[-1] == "O-06"
+    assert spec.verifiable_domains == AGI_VERIFIABLE_DOMAINS
+    assert spec.verifiable_checklist_ids == AGI_VERIFIABLE_CHECKLIST_ITEM_IDS
+
+    for domain in AGI_VERIFIABLE_DOMAINS:
+        expected_ids = tuple(f"{domain}-0{idx}" for idx in range(1, 7))
+        assert AGI_VERIFIABLE_ITEMS_BY_DOMAIN[domain] == expected_ids
+
+
+def test_freeze_gate_o06_fail_closed_invariants(tmp_path: Path) -> None:
+    """Trava O-06 permanece FREEZE_NOT_AUTHORIZED sem 48 evidências independentes e teste negativo."""
+    # 1. Sem evidências -> FREEZE_NOT_AUTHORIZED e erro fail-closed
+    empty_report = evaluate_freeze_gate_o06(())
+    assert empty_report.gate_id == "O-06"
+    assert empty_report.authorized is False
+    assert empty_report.freeze_status == USF_FREEZE_GATE_O06_BLOCKED_STATUS
+    assert empty_report.missing_domains == AGI_VERIFIABLE_DOMAINS
+    assert len(empty_report.missing_item_ids) == 48
+    with pytest.raises(UsfError) as exc_empty:
+        evaluate_freeze_gate_o06((), fail_closed=True)
+    assert exc_empty.value.code == ErrorCode.POLICY_DENIED
+    assert exc_empty.value.details.get("parity_code") == (
+        ParityErrorCode.FREEZE_GATE_O06_BLOCKED.value
+    )
+
+    full_evidences = _make_full_o06_evidences()
+
+    # 2. 48 evidências válidas sem confirmação do teste negativo de remoção -> bloqueado
+    no_neg_report = evaluate_freeze_gate_o06(
+        full_evidences,
+        negative_domain_removal_test_passed=False,
+    )
+    assert no_neg_report.authorized is False
+    assert no_neg_report.freeze_status == USF_FREEZE_GATE_O06_BLOCKED_STATUS
+    assert any(err.code == ParityErrorCode.FREEZE_GATE_O06_BLOCKED for err in no_neg_report.errors)
+
+    # 3. Auto-atestação (V-02), digest inválido, status != VERIFIED, não independente, duplicado e desconhecido
+    bad_variants = (
+        replace(full_evidences[0], verifier_id=full_evidences[0].producer_id),
+        replace(full_evidences[0], independent_verified=False),
+        replace(full_evidences[0], evidence_digest="sha256:invalido"),
+        replace(full_evidences[0], status="DECLARED"),
+    )
+    for bad_ev in bad_variants:
+        mutated = (bad_ev, *full_evidences[1:])
+        bad_report = evaluate_freeze_gate_o06(
+            mutated,
+            negative_domain_removal_test_passed=True,
+        )
+        assert bad_report.authorized is False
+        assert bad_report.freeze_status == USF_FREEZE_GATE_O06_BLOCKED_STATUS
+        assert "F-01" in bad_report.invalid_item_ids
+        assert any(
+            err.code == ParityErrorCode.CHECKLIST_EVIDENCE_INVALID for err in bad_report.errors
+        )
+
+    dup_report = evaluate_freeze_gate_o06(
+        (*full_evidences, full_evidences[0]),
+        negative_domain_removal_test_passed=True,
+    )
+    assert dup_report.authorized is False
+    assert "F-01" in dup_report.invalid_item_ids
+
+    unknown_ev = replace(full_evidences[0], item_id="Z-99", domain="Z")
+    unknown_report = evaluate_freeze_gate_o06(
+        (*full_evidences, unknown_ev),
+        negative_domain_removal_test_passed=True,
+    )
+    assert unknown_report.authorized is False
+    assert "Z-99" in unknown_report.invalid_item_ids
+
+    # 4. 48 evidências independentes válidas + teste negativo confirmado -> FREEZE_AUTHORIZED
+    ok_report = evaluate_freeze_gate_o06(
+        full_evidences,
+        negative_domain_removal_test_passed=True,
+        fail_closed=True,
+    )
+    assert ok_report.authorized is True
+    assert ok_report.freeze_status == USF_FREEZE_GATE_O06_AUTHORIZED_STATUS
+    assert ok_report.verified_domains == AGI_VERIFIABLE_DOMAINS
+    assert ok_report.missing_domains == ()
+    assert len(ok_report.verified_item_ids) == 48
+    assert ok_report.jcs_digest.startswith("sha256:")
+
+    # 5. Integração com verify_workspace_cross_repo_parity(enforce_freeze_gate_o06=True)
+    spec = build_ssot_cross_repo_parity_spec()
+    arkhe_root, arkhe_os_root, qagi_root = _create_mock_sibling_repos(tmp_path / "o06_ws", spec)
+    with pytest.raises(UsfError) as exc_ws_blocked:
+        verify_workspace_cross_repo_parity(
+            arkhe_root=arkhe_root,
+            arkhe_os_root=arkhe_os_root,
+            quadratic_agi_root=qagi_root,
+            checklist_evidences=full_evidences[:-1],
+            enforce_freeze_gate_o06=True,
+            negative_domain_removal_test_passed=True,
+        )
+    assert exc_ws_blocked.value.code == ErrorCode.POLICY_DENIED
+
+    ws_report = verify_workspace_cross_repo_parity(
+        arkhe_root=arkhe_root,
+        arkhe_os_root=arkhe_os_root,
+        quadratic_agi_root=qagi_root,
+        checklist_evidences=full_evidences,
+        enforce_freeze_gate_o06=True,
+        negative_domain_removal_test_passed=True,
+    )
+    assert ws_report.passed is True
+
+
+@pytest.mark.parametrize("removed_domain", AGI_VERIFIABLE_DOMAINS)
+def test_freeze_gate_o06_fails_closed_when_any_domain_removed(removed_domain: str) -> None:
+    """Teste negativo parametrizado O-06: remover qualquer um dos 8 domínios falha fechado."""
+    full_evidences = _make_full_o06_evidences()
+    expected_removed_items = set(AGI_VERIFIABLE_ITEMS_BY_DOMAIN[removed_domain])
+
+    # Cenário A: remoção das evidências do domínio
+    evidences_without_domain = tuple(ev for ev in full_evidences if ev.domain != removed_domain)
+    report_missing_ev = evaluate_freeze_gate_o06(
+        evidences_without_domain,
+        negative_domain_removal_test_passed=True,
+    )
+    assert report_missing_ev.authorized is False
+    assert report_missing_ev.freeze_status == USF_FREEZE_GATE_O06_BLOCKED_STATUS
+    assert removed_domain in report_missing_ev.missing_domains
+    assert removed_domain not in report_missing_ev.verified_domains
+    assert expected_removed_items.issubset(set(report_missing_ev.missing_item_ids))
+    assert any(
+        err.code == ParityErrorCode.CHECKLIST_DOMAIN_MISSING
+        and err.dimension == f"checklist.domain.{removed_domain}"
+        for err in report_missing_ev.errors
+    )
+    with pytest.raises(UsfError) as exc_removed_ev:
+        evaluate_freeze_gate_o06(
+            evidences_without_domain,
+            negative_domain_removal_test_passed=True,
+            fail_closed=True,
+        )
+    assert exc_removed_ev.value.code == ErrorCode.POLICY_DENIED
+    assert exc_removed_ev.value.details.get("parity_code") == (
+        ParityErrorCode.FREEZE_GATE_O06_BLOCKED.value
+    )
+
+    # Cenário B: remoção do domínio do escopo avaliado (allowed_domains) mesmo com 48 evidências
+    remaining_domains = tuple(d for d in AGI_VERIFIABLE_DOMAINS if d != removed_domain)
+    report_removed_scope = evaluate_freeze_gate_o06(
+        full_evidences,
+        negative_domain_removal_test_passed=True,
+        allowed_domains=remaining_domains,
+    )
+    assert report_removed_scope.authorized is False
+    assert report_removed_scope.freeze_status == USF_FREEZE_GATE_O06_BLOCKED_STATUS
+    assert removed_domain in report_removed_scope.missing_domains
+    assert any(
+        err.code == ParityErrorCode.CHECKLIST_DOMAIN_MISSING
+        and err.dimension == f"checklist.domain.{removed_domain}"
+        for err in report_removed_scope.errors
+    )
+    with pytest.raises(UsfError) as exc_removed_scope:
+        evaluate_freeze_gate_o06(
+            full_evidences,
+            negative_domain_removal_test_passed=True,
+            allowed_domains=remaining_domains,
+            fail_closed=True,
+        )
+    assert exc_removed_scope.value.code == ErrorCode.POLICY_DENIED
+
+
+@pytest.mark.parametrize(
+    ("case_id", "raw_registry_json"),
+    [
+        (
+            "duplicate_key",
+            '{"network_fetch_allowed": false, "network_fetch_allowed": false, "schemas": []}',
+        ),
+        (
+            "nfc_key_collision",
+            '{"network_fetch_allowed": false, "schemas": [], "caf\\u00e9": 1, "cafe\\u0301": 2}',
+        ),
+        (
+            "nan_constant",
+            '{"network_fetch_allowed": false, "schemas": [], "metric": NaN}',
+        ),
+        (
+            "infinity_constant",
+            '{"network_fetch_allowed": false, "schemas": [], "metric": Infinity}',
+        ),
+        (
+            "lone_surrogate",
+            '{"network_fetch_allowed": false, "schemas": [], "label": "\\ud800"}',
+        ),
+    ],
+)
+def test_load_usf_schema_registry_rejects_non_strict_json_f01(
+    tmp_path: Path,
+    case_id: str,
+    raw_registry_json: str,
+) -> None:
+    """F0.1: `load_usf_schema_registry` falha fechado para chaves duplicadas, NFC, NaN/Inf e surrogate."""
+    schema_dir = tmp_path / f"registry_{case_id}"
+    schema_dir.mkdir(parents=True)
+    (schema_dir / "registry.json").write_text(raw_registry_json, encoding="utf-8")
+
+    with pytest.raises(UsfError) as exc_info:
+        load_usf_schema_registry(schema_dir)
+    assert exc_info.value.code == ErrorCode.ARTIFACT_INTEGRITY_FAILURE
+
+
+@pytest.mark.parametrize(
+    ("case_id", "inject_fragment"),
+    [
+        ("duplicate_key", '"repo_id": "rafael-arkhe/arkhe", "repo_id": "rafael-arkhe/arkhe"'),
+        ("nfc_key_collision", '"caf\\u00e9": 1, "cafe\\u0301": 2'),
+        ("nan_constant", '"source_path": NaN'),
+        ("infinity_constant", '"source_path": Infinity'),
+        ("lone_surrogate", '"source_path": "\\ud800"'),
+    ],
+)
+def test_load_projection_from_json_rejects_non_strict_json_f01(
+    tmp_path: Path,
+    case_id: str,
+    inject_fragment: str,
+) -> None:
+    """F0.1: `load_projection_from_json` rejeita JSON não estrito com CONTRACT_PARSE_ERROR."""
+    spec = build_ssot_cross_repo_parity_spec()
+    base_fields = {
+        "views": list(spec.views),
+        "normative_gates": spec.normative_gates.to_dict(),
+        "canonical_lab_ids": list(spec.canonical_lab_ids),
+    }
+    if case_id != "duplicate_key":
+        base_fields["repo_id"] = "rafael-arkhe/arkhe"
+    body = json.dumps(base_fields, ensure_ascii=False)
+    raw_json = "{" + inject_fragment + ", " + body[1:]
+
+    proj_path = tmp_path / f"projection_{case_id}.json"
+    proj_path.write_text(raw_json, encoding="utf-8")
+
+    with pytest.raises(UsfError) as exc_info:
+        load_projection_from_json(proj_path)
+    assert exc_info.value.code == ErrorCode.CONTRACT_MISMATCH
+    assert exc_info.value.details.get("parity_code") == ParityErrorCode.CONTRACT_PARSE_ERROR.value
+
+
+@pytest.mark.parametrize(
+    ("case_id", "inject_fragment"),
+    [
+        (
+            "duplicate_key",
+            '"schema_version": "usf-p7-contract/v1", "schema_version": "usf-p7-contract/v1"',
+        ),
+        ("nfc_key_collision", '"caf\\u00e9": 1, "cafe\\u0301": 2'),
+        ("nan_constant", '"extra_metric": NaN'),
+        ("infinity_constant", '"extra_metric": Infinity'),
+        ("lone_surrogate", '"extra_label": "\\ud800"'),
+    ],
+)
+def test_extract_arkhe_projection_rejects_non_strict_json_f01(
+    tmp_path: Path,
+    case_id: str,
+    inject_fragment: str,
+) -> None:
+    """F0.1: `extract_arkhe_projection` rejeita JSON não estrito em governance/usf-p7-contract.v1.json."""
+    spec = build_ssot_cross_repo_parity_spec()
+    arkhe_root, _, _ = _create_mock_sibling_repos(tmp_path / f"arkhe_{case_id}", spec)
+    contract_path = arkhe_root / "governance" / "usf-p7-contract.v1.json"
+    valid_text = contract_path.read_text(encoding="utf-8").strip()
+    if case_id == "duplicate_key":
+        # Remove schema_version from valid_text via dict and re-inject duplicate key
+        valid_dict = json.loads(valid_text)
+        valid_dict.pop("schema_version", None)
+        valid_text = json.dumps(valid_dict, ensure_ascii=False)
+    raw_json = "{" + inject_fragment + ", " + valid_text[1:]
+    contract_path.write_text(raw_json, encoding="utf-8")
+
+    with pytest.raises(UsfError) as exc_info:
+        extract_arkhe_projection(arkhe_root, spec)
+    assert exc_info.value.code == ErrorCode.CONTRACT_MISMATCH
+    assert exc_info.value.details.get("parity_code") == ParityErrorCode.CONTRACT_PARSE_ERROR.value
+
+
+def test_strict_json_loads_canonical_export_and_boundaries_reject_shadowing_and_non_finite(
+    tmp_path: Path,
+) -> None:
+    """Testes negativos fail-closed: chaves duplicadas e NaN/Infinity nas fronteiras JSON."""
+    import usf_mvp
+    from usf_mvp import agi_checklist_o06
+
+    # 1. Ponto canônico único em contracts.py, preservando re-exports sem duplicação
+    assert usf_mvp.strict_json_loads is strict_json_loads
+    assert agi_checklist_o06.strict_json_loads is strict_json_loads
+
+    spec = build_ssot_cross_repo_parity_spec()
+    views_json = json.dumps(list(spec.views))
+    labs_json = json.dumps(list(spec.canonical_lab_ids))
+
+    # 2. Fronteira cross_repo_parity.load_projection_from_json:
+    #    chave duplicada sombreando freeze_gate e literais NaN/Infinity
+    dup_projection = tmp_path / "dup_projection.json"
+    dup_projection.write_text(
+        (
+            '{"repo_id": "rafael-arkhe/arkhe", '
+            f'"views": {views_json}, '
+            '"normative_gates": {'
+            '"freeze_gate": "AUTHORIZED", '
+            f'"freeze_gate": "{USF_FREEZE_GATE_STATUS}", '
+            f'"ui_authority": "{USF_NO_SECURITY_AUTHORITY_LABEL}", '
+            f'"authority_engine": "{USF_POLICY_ENGINE_ID}", '
+            f'"original_rc4_source_127ed848": "{ORIGINAL_RC4_SOURCE_127ED848_STATUS}"'
+            "}, "
+            f'"canonical_lab_ids": {labs_json}}}'
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(UsfError) as exc_dup_proj:
+        load_projection_from_json(dup_projection)
+    assert exc_dup_proj.value.code == ErrorCode.CONTRACT_MISMATCH
+    assert exc_dup_proj.value.details.get("parity_code") == (
+        ParityErrorCode.CONTRACT_PARSE_ERROR.value
+    )
+
+    for bad_num in ("NaN", "Infinity", "-Infinity"):
+        nan_projection = tmp_path / f"nan_projection_{bad_num}.json"
+        nan_projection.write_text(
+            (
+                '{"repo_id": "rafael-arkhe/arkhe", '
+                f'"views": {views_json}, '
+                '"normative_gates": {'
+                f'"freeze_gate": "{USF_FREEZE_GATE_STATUS}", '
+                f'"ui_authority": "{USF_NO_SECURITY_AUTHORITY_LABEL}", '
+                f'"authority_engine": "{USF_POLICY_ENGINE_ID}", '
+                f'"original_rc4_source_127ed848": "{ORIGINAL_RC4_SOURCE_127ED848_STATUS}"'
+                "}, "
+                f'"canonical_lab_ids": {labs_json}, '
+                f'"schema_version": {bad_num}}}'
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(UsfError) as exc_nan_proj:
+            load_projection_from_json(nan_projection)
+        assert exc_nan_proj.value.code == ErrorCode.CONTRACT_MISMATCH
+        assert exc_nan_proj.value.details.get("parity_code") == (
+            ParityErrorCode.CONTRACT_PARSE_ERROR.value
+        )
+
+    # 3. Fronteira cross_repo_parity.extract_arkhe_projection:
+    #    chave duplicada sombreando freeze_gate_status e literais NaN/Infinity
+    arkhe_dup_root = tmp_path / "arkhe_dup"
+    (arkhe_dup_root / "governance").mkdir(parents=True)
+    (arkhe_dup_root / "governance" / "usf-p7-contract.v1.json").write_text(
+        (
+            f'{{"views": {views_json}, '
+            '"authority_banner": {'
+            f'"security_authority_label": "{USF_NO_SECURITY_AUTHORITY_LABEL}", '
+            '"freeze_gate_status": "AUTHORIZED", '
+            f'"freeze_gate_status": "{USF_FREEZE_GATE_STATUS}"'
+            "}, "
+            '"fail_closed_policy": {'
+            '"ui_has_security_authority": false, '
+            '"allow_freeze_gate_override": false'
+            "}, "
+            f'"policy_engine_id": "{USF_POLICY_ENGINE_ID}", '
+            f'"original_rc4_source_127ed848": "{ORIGINAL_RC4_SOURCE_127ED848_STATUS}", '
+            f'"canonical_labs": {labs_json}}}'
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(UsfError) as exc_dup_arkhe:
+        extract_arkhe_projection(arkhe_dup_root, spec)
+    assert exc_dup_arkhe.value.code == ErrorCode.CONTRACT_MISMATCH
+    assert exc_dup_arkhe.value.details.get("parity_code") == (
+        ParityErrorCode.CONTRACT_PARSE_ERROR.value
+    )
+
+    for bad_num in ("NaN", "Infinity"):
+        arkhe_nan_root = tmp_path / f"arkhe_nan_{bad_num}"
+        (arkhe_nan_root / "governance").mkdir(parents=True)
+        (arkhe_nan_root / "governance" / "usf-p7-contract.v1.json").write_text(
+            f'{{"views": {views_json}, "extra_metric": {bad_num}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(UsfError) as exc_nan_arkhe:
+            extract_arkhe_projection(arkhe_nan_root, spec)
+        assert exc_nan_arkhe.value.code == ErrorCode.CONTRACT_MISMATCH
+        assert exc_nan_arkhe.value.details.get("parity_code") == (
+            ParityErrorCode.CONTRACT_PARSE_ERROR.value
+        )
+
+    # 4. Fronteira contracts.load_usf_schema_registry:
+    #    chave duplicada sombreando network_fetch_allowed e literais NaN/Infinity
+    reg_dup_dir = tmp_path / "reg_dup"
+    reg_dup_dir.mkdir()
+    (reg_dup_dir / "registry.json").write_text(
+        '{"network_fetch_allowed": true, "network_fetch_allowed": false, "schemas": []}',
+        encoding="utf-8",
+    )
+    with pytest.raises(UsfError) as exc_dup_reg:
+        load_usf_schema_registry(reg_dup_dir)
+    assert exc_dup_reg.value.code == ErrorCode.ARTIFACT_INTEGRITY_FAILURE
+
+    for bad_num in ("NaN", "Infinity"):
+        reg_nan_dir = tmp_path / f"reg_nan_{bad_num}"
+        reg_nan_dir.mkdir()
+        (reg_nan_dir / "registry.json").write_text(
+            f'{{"network_fetch_allowed": false, "contract_schema_count": {bad_num}, "schemas": []}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(UsfError) as exc_nan_reg:
+            load_usf_schema_registry(reg_nan_dir)
+        assert exc_nan_reg.value.code == ErrorCode.ARTIFACT_INTEGRITY_FAILURE

@@ -73,6 +73,8 @@ from arkhe_runtime.ledger_v0616.homologation import (
     CHECKLIST_CATALOG,
     G12_APPROVAL_SIGN_DOMAIN,
     GATE_CATALOG,
+    HOMOLOGATION_CLI_ADVERSARIAL_COMMIT_SHA_MISSING,
+    HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH,
     MANIFEST_CATALOG,
     MANIFEST_ITEM_IDS,
     NETWORK_FS_SUPPORT_STATUS,
@@ -1609,7 +1611,7 @@ def test_homologation_cli_main_consolidates_real_artifacts_and_writes_valid_mani
         )
         for tid in ADVERSARIAL_CATALOG_IDS
     ]
-    adv_report = evaluate_adversarial_coverage(adv_results)
+    adv_report = evaluate_adversarial_coverage(adv_results, commit_sha=_COMMIT_SHA)
     write_atomic_replace(
         str(art_dir / "adversarial_coverage_report.json"),
         canonical_bytes(adv_report.to_dict()),
@@ -1666,6 +1668,118 @@ def test_homologation_cli_main_consolidates_real_artifacts_and_writes_valid_mani
                 str(tmp_path / "homologation_out_fail"),
             ]
         )
+
+
+def test_homologation_cli_main_rejects_cross_commit_benchmark_and_probe_artifacts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail #1: homologation.main() rejeita artefatos cross-commit antes de evaluate_homologation_matrix()."""
+    other_commit_sha = "1" * 40
+
+    bench_report = run_benchmarks_k1_k24(
+        str(tmp_path / "work_bench_other"),
+        commit_sha=other_commit_sha,
+        verifier_id="cli-cross-commit-bench",
+    )
+    bench_dir = tmp_path / "bench_artifacts"
+    bench_dir.mkdir(parents=True, exist_ok=True)
+    bench_file = bench_dir / "benchmarks_k1_k24_report.json"
+    write_atomic_replace(str(bench_file), canonical_bytes(bench_report.to_dict()))
+    write_v0617_sha256_manifest(str(bench_dir))
+
+    probe_overlay = collect_native_platform_j_evidence(
+        str(tmp_path / "work_probe_other"),
+        commit_sha=other_commit_sha,
+        verifier_id="cli-cross-commit-probe",
+        fs_type_detector=lambda _p: "overlay",
+    )
+    probe_dir = tmp_path / "probe_artifacts"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    probe_file = probe_dir / "platform_j1_j12_probe.json"
+    write_atomic_replace(str(probe_file), canonical_bytes(probe_overlay.to_dict()))
+    write_v0617_sha256_manifest(str(probe_dir))
+
+    def _forbid_matrix_eval(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError(
+            "evaluate_homologation_matrix não deve ser chamado quando há mismatch de commit_sha na CLI"
+        )
+
+    monkeypatch.setattr(hom_mod, "evaluate_homologation_matrix", _forbid_matrix_eval)
+
+    # 1. BenchmarkK1K24Report cross-commit via --artifacts-dir falha fechado
+    out_bench_dir = tmp_path / "out_bench_dir"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(bench_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_bench_dir),
+            ]
+        )
+    assert not (out_bench_dir / "homologation_matrix_report.json").exists()
+
+    # 2. BenchmarkK1K24Report cross-commit via --benchmarks-k1-k24 falha fechado
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--benchmarks-k1-k24",
+                str(bench_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "out_bench_flag"),
+            ]
+        )
+
+    # 3. PlatformNativeProbeResult cross-commit via --artifacts-dir falha fechado
+    out_probe_dir = tmp_path / "out_probe_dir"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(probe_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_probe_dir),
+            ]
+        )
+    assert not (out_probe_dir / "homologation_matrix_report.json").exists()
+
+    # 4. PlatformNativeProbeResult cross-commit via --platform-j1-j12 falha fechado
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--platform-j1-j12",
+                str(probe_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "out_probe_flag"),
+            ]
+        )
+
+    # 5. Controle positivo: mesmo commit_sha em --commit-sha e nos artefatos passa (rc=0)
+    monkeypatch.undo()
+    out_ok = tmp_path / "out_matching_commit"
+    rc = hom_mod.main(
+        [
+            "--benchmarks-k1-k24",
+            str(bench_file),
+            "--platform-j1-j12",
+            str(probe_file),
+            "--commit-sha",
+            other_commit_sha,
+            "--output-dir",
+            str(out_ok),
+        ]
+    )
+    assert rc == 0
+    assert (out_ok / "homologation_matrix_report.json").is_file()
 
 
 def test_evaluate_homologation_matrix_blocks_cross_commit_evidence_and_benchmark() -> None:
@@ -1760,7 +1874,7 @@ def test_evaluate_homologation_matrix_blocks_cross_commit_evidence_and_benchmark
 
 
 def test_homologation_cli_blocks_cross_commit_benchmark_artifact(tmp_path: Path) -> None:
-    """Guardrail #1: homologation.main() propaga expected_commit_sha e bloqueia benchmark de outro commit."""
+    """Guardrail #1: homologation.main() falha fechado na fronteira CLI ao receber benchmark de outro commit."""
     foreign_commit_sha = "1" * 40
     art_dir = tmp_path / "artifacts_cross_commit"
     art_dir.mkdir(parents=True, exist_ok=True)
@@ -1786,7 +1900,7 @@ def test_homologation_cli_blocks_cross_commit_benchmark_artifact(tmp_path: Path)
         )
         for tid in ADVERSARIAL_CATALOG_IDS
     ]
-    adv_report = evaluate_adversarial_coverage(adv_results)
+    adv_report = evaluate_adversarial_coverage(adv_results, commit_sha=_COMMIT_SHA)
     write_atomic_replace(
         str(art_dir / "adversarial_coverage_report.json"),
         canonical_bytes(adv_report.to_dict()),
@@ -1794,30 +1908,19 @@ def test_homologation_cli_blocks_cross_commit_benchmark_artifact(tmp_path: Path)
 
     write_v0617_sha256_manifest(str(art_dir))
 
-    exit_code = hom_mod.main(
-        [
-            "--artifacts-dir",
-            str(art_dir),
-            "--commit-sha",
-            _COMMIT_SHA,
-            "--output-dir",
-            str(out_dir),
-        ]
-    )
-    assert exit_code == 0
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(art_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
 
-    report_file = out_dir / "homologation_matrix_report.json"
-    consolidated = strict_json_loads(report_file.read_text(encoding="utf-8"))
-    assert isinstance(consolidated, dict)
-    assert consolidated["agi_status"] == AGI_STATUS_NOT_DEMONSTRATED
-    assert consolidated["g12_homologated"] is False
-    assert consolidated["frozen_allowed"] is False
-    assert consolidated["gates"]["G8"]["state"] == ChecklistItemState.TESTED_PASS.value
-    assert consolidated["gates"]["G11"]["state"] == ChecklistItemState.BLOCKED.value
-    g11_reasons = consolidated["gates"]["G11"]["blocking_reasons"]
-    assert "G11_BENCHMARK_COMMIT_SHA_MISMATCH" in g11_reasons
-    assert any(reason.startswith("EVIDENCE_COMMIT_SHA_MISMATCH:") for reason in g11_reasons)
-    assert consolidated["gates"]["G12"]["state"] == ChecklistItemState.BLOCKED.value
+    assert not (out_dir / "homologation_matrix_report.json").exists()
 
 
 def test_adversarial_coverage_report_rejects_forged_results_and_sha256(
@@ -2188,9 +2291,10 @@ def test_homologation_cli_rejects_duplicate_schema_shadowing(tmp_path: Path) -> 
                 evidence_sha256=_sha(f"dup-adv-{tid}"),
             )
             for tid in ADVERSARIAL_CATALOG_IDS
-        ]
+        ],
+        commit_sha=_COMMIT_SHA,
     )
-    adv_empty = evaluate_adversarial_coverage([])
+    adv_empty = evaluate_adversarial_coverage([], commit_sha=_COMMIT_SHA)
 
     dir_a = tmp_path / "artifacts_dir_a"
     dir_b = tmp_path / "artifacts_dir_b"
@@ -2424,3 +2528,451 @@ def test_homologation_read_strict_json_rejects_symlink_non_regular_and_oversized
         hom_mod._read_strict_json_object(str(real_json), max_bytes=0)
     with pytest.raises(IntegrityError, match="INVALID_JSON_MAX_BYTES"):
         hom_mod._read_strict_json_object(str(real_json), max_bytes=True)
+
+
+def test_g11_blocks_adversarial_coverage_report_missing_or_mismatched_commit_sha() -> None:
+    """Guardrail #1: G11 bloqueia AdversarialCoverageReport sem commit_sha ou de outro commit."""
+    foreign_commit_sha = "1" * 40
+    all_pass_results = [
+        AdversarialExecutionResult(
+            test_id=tid,
+            state=AdversarialTestState.TESTED_PASS,
+            executed_real=True,
+            used_mocks=False,
+            evidence_sha256=_sha(f"adv-commit-bind-{tid}"),
+        )
+        for tid in ADVERSARIAL_CATALOG_IDS
+    ]
+    failing_results = [
+        AdversarialExecutionResult(
+            test_id=tid,
+            state=(
+                AdversarialTestState.TESTED_FAIL
+                if tid == "T-115"
+                else AdversarialTestState.TESTED_PASS
+            ),
+            executed_real=True,
+            used_mocks=False,
+            evidence_sha256=_sha(f"adv-commit-fail-{tid}"),
+        )
+        for tid in ADVERSARIAL_CATALOG_IDS
+    ]
+
+    # 1. commit_sha vazio ou malformado falha fechado em evaluate_adversarial_coverage()
+    for bad_sha in ("", "   ", "abc123", "z" * 40, "a" * 65):
+        with pytest.raises(IntegrityError, match="INVALID_ADVERSARIAL_COMMIT_SHA"):
+            evaluate_adversarial_coverage([], commit_sha=bad_sha)
+
+    # 2. Relatório sem commit_sha bloqueia G11 com G11_ADVERSARIAL_COMMIT_SHA_MISSING
+    commitless_report = evaluate_adversarial_coverage(all_pass_results)
+    assert commitless_report.commit_sha is None
+    assert "commit_sha" not in commitless_report.to_dict()
+
+    missing_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        trust_store=_DEFAULT_TRUST_STORE,
+        expected_commit_sha=_COMMIT_SHA,
+        adversarial_report=commitless_report,
+    )
+    assert missing_matrix.gates[GateId.G11].state is ChecklistItemState.BLOCKED
+    assert (
+        hom_mod.G11_ADVERSARIAL_COMMIT_SHA_MISSING_CODE
+        in missing_matrix.gates[GateId.G11].blocking_reasons
+    )
+    assert missing_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert missing_matrix.g12_homologated is False
+    assert missing_matrix.frozen_allowed is False
+
+    # 3. Relatório de outro commit bloqueia G11 com G11_ADVERSARIAL_COMMIT_SHA_MISMATCH
+    foreign_report = evaluate_adversarial_coverage(all_pass_results, commit_sha=foreign_commit_sha)
+    assert foreign_report.commit_sha == foreign_commit_sha
+    assert foreign_report.to_dict()["commit_sha"] == foreign_commit_sha
+    assert foreign_report.report_sha256 != commitless_report.report_sha256
+
+    mismatch_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        trust_store=_DEFAULT_TRUST_STORE,
+        expected_commit_sha=_COMMIT_SHA,
+        adversarial_report=foreign_report,
+    )
+    assert mismatch_matrix.gates[GateId.G11].state is ChecklistItemState.BLOCKED
+    assert (
+        hom_mod.G11_ADVERSARIAL_COMMIT_SHA_MISMATCH_CODE
+        in mismatch_matrix.gates[GateId.G11].blocking_reasons
+    )
+    assert mismatch_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert mismatch_matrix.g12_homologated is False
+
+    # 4. Preserva TESTED_FAIL quando há falha adversarial além de commit_sha ausente ou divergente
+    fail_commitless = evaluate_adversarial_coverage(failing_results)
+    fail_missing_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        trust_store=_DEFAULT_TRUST_STORE,
+        expected_commit_sha=_COMMIT_SHA,
+        adversarial_report=fail_commitless,
+    )
+    assert fail_missing_matrix.gates[GateId.G11].state is ChecklistItemState.TESTED_FAIL
+    assert (
+        "G11_ADVERSARIAL_TESTED_FAIL:1/115"
+        in fail_missing_matrix.gates[GateId.G11].blocking_reasons
+    )
+    assert (
+        hom_mod.G11_ADVERSARIAL_COMMIT_SHA_MISSING_CODE
+        in fail_missing_matrix.gates[GateId.G11].blocking_reasons
+    )
+
+    fail_foreign = evaluate_adversarial_coverage(failing_results, commit_sha=foreign_commit_sha)
+    fail_mismatch_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        trust_store=_DEFAULT_TRUST_STORE,
+        expected_commit_sha=_COMMIT_SHA,
+        adversarial_report=fail_foreign,
+    )
+    assert fail_mismatch_matrix.gates[GateId.G11].state is ChecklistItemState.TESTED_FAIL
+    assert (
+        "G11_ADVERSARIAL_TESTED_FAIL:1/115"
+        in fail_mismatch_matrix.gates[GateId.G11].blocking_reasons
+    )
+    assert (
+        hom_mod.G11_ADVERSARIAL_COMMIT_SHA_MISMATCH_CODE
+        in fail_mismatch_matrix.gates[GateId.G11].blocking_reasons
+    )
+
+    # 5. Adulterar commit_sha no JSON invalida report_sha256 em _load_adversarial_coverage_report_dict()
+    tampered_doc = foreign_report.to_dict()
+    tampered_doc["commit_sha"] = _COMMIT_SHA
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_REPORT_SHA256_MISMATCH):
+        hom_mod._load_adversarial_coverage_report_dict(tampered_doc)
+
+    invalid_commit_doc = foreign_report.to_dict()
+    invalid_commit_doc["commit_sha"] = "not-a-valid-sha"
+    with pytest.raises(IntegrityError, match="INVALID_ADVERSARIAL_COMMIT_SHA"):
+        hom_mod._load_adversarial_coverage_report_dict(invalid_commit_doc)
+
+    # 6. Controle positivo: commit_sha coincidente aprova G11=TESTED_PASS e G12=HOMOLOGATED
+    matching_report = evaluate_adversarial_coverage(all_pass_results, commit_sha=_COMMIT_SHA)
+    reloaded = hom_mod._load_adversarial_coverage_report_dict(matching_report.to_dict())
+    assert reloaded.commit_sha == _COMMIT_SHA
+    assert reloaded.report_sha256 == matching_report.report_sha256
+
+    ok_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=False),
+        trust_store=_DEFAULT_TRUST_STORE,
+        expected_commit_sha=_COMMIT_SHA,
+        adversarial_report=reloaded,
+    )
+    assert ok_matrix.gates[GateId.G11].state is ChecklistItemState.TESTED_PASS
+    assert ok_matrix.gates[GateId.G12].state is ChecklistItemState.HOMOLOGATED
+    assert ok_matrix.g12_homologated is True
+
+
+def test_homologation_cli_blocks_cross_commit_or_commitless_adversarial_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail #1: homologation.main() rejeita relatório adversarial sem commit_sha ou de outro commit."""
+    foreign_commit_sha = "1" * 40
+    all_pass_results = [
+        AdversarialExecutionResult(
+            test_id=tid,
+            state=AdversarialTestState.TESTED_PASS,
+            executed_real=True,
+            used_mocks=False,
+            evidence_sha256=_sha(f"cli-adv-commit-{tid}"),
+        )
+        for tid in ADVERSARIAL_CATALOG_IDS
+    ]
+
+    commitless_report = evaluate_adversarial_coverage(all_pass_results)
+    foreign_report = evaluate_adversarial_coverage(all_pass_results, commit_sha=foreign_commit_sha)
+    matching_report = evaluate_adversarial_coverage(all_pass_results, commit_sha=_COMMIT_SHA)
+
+    commitless_dir = tmp_path / "adv_commitless_dir"
+    commitless_dir.mkdir(parents=True, exist_ok=True)
+    commitless_file = commitless_dir / "adversarial_coverage_report.json"
+    write_atomic_replace(str(commitless_file), canonical_bytes(commitless_report.to_dict()))
+    write_v0617_sha256_manifest(str(commitless_dir))
+
+    foreign_dir = tmp_path / "adv_foreign_dir"
+    foreign_dir.mkdir(parents=True, exist_ok=True)
+    foreign_file = foreign_dir / "adversarial_coverage_report.json"
+    write_atomic_replace(str(foreign_file), canonical_bytes(foreign_report.to_dict()))
+    write_v0617_sha256_manifest(str(foreign_dir))
+
+    matching_dir = tmp_path / "adv_matching_dir"
+    matching_dir.mkdir(parents=True, exist_ok=True)
+    matching_file = matching_dir / "adversarial_coverage_report.json"
+    write_atomic_replace(str(matching_file), canonical_bytes(matching_report.to_dict()))
+    write_v0617_sha256_manifest(str(matching_dir))
+
+    def _forbid_matrix_eval(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError(
+            "evaluate_homologation_matrix não deve ser chamado com relatório adversarial sem commit_sha ou cross-commit"
+        )
+
+    monkeypatch.setattr(hom_mod, "evaluate_homologation_matrix", _forbid_matrix_eval)
+
+    # 1. Relatório sem commit_sha via --artifacts-dir falha fechado
+    out_1 = tmp_path / "out_commitless_dir"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(commitless_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_1),
+            ]
+        )
+    assert not (out_1 / "homologation_matrix_report.json").exists()
+
+    # 2. Relatório sem commit_sha via --adversarial-coverage falha fechado
+    out_2 = tmp_path / "out_commitless_flag"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--adversarial-coverage",
+                str(commitless_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_2),
+            ]
+        )
+    assert not (out_2 / "homologation_matrix_report.json").exists()
+
+    # 3. Relatório cross-commit via --artifacts-dir falha fechado
+    out_3 = tmp_path / "out_foreign_dir"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(foreign_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_3),
+            ]
+        )
+    assert not (out_3 / "homologation_matrix_report.json").exists()
+
+    # 4. Relatório cross-commit via --adversarial-coverage falha fechado
+    out_4 = tmp_path / "out_foreign_flag"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--adversarial-coverage",
+                str(foreign_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_4),
+            ]
+        )
+    assert not (out_4 / "homologation_matrix_report.json").exists()
+
+    # 5. Controle positivo: relatório com commit_sha coincidente passa e aprova G11=TESTED_PASS
+    monkeypatch.undo()
+    out_ok = tmp_path / "out_matching"
+    rc = hom_mod.main(
+        [
+            "--artifacts-dir",
+            str(matching_dir),
+            "--commit-sha",
+            _COMMIT_SHA,
+            "--output-dir",
+            str(out_ok),
+        ]
+    )
+    assert rc == 0
+    consolidated = strict_json_loads(
+        (out_ok / "homologation_matrix_report.json").read_text(encoding="utf-8")
+    )
+    assert isinstance(consolidated, dict)
+    assert consolidated["gates"]["G11"]["state"] == ChecklistItemState.TESTED_PASS.value
+    assert consolidated["adversarial_coverage"]["commit_sha"] == _COMMIT_SHA
+
+
+def test_homologation_cli_rejects_commitless_or_mismatched_adversarial_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail #1: homologation.main() exige commit_sha válido e aderente no JSON adversarial."""
+    other_commit_sha = "1" * 40
+    all_pass_results = [
+        AdversarialExecutionResult(
+            test_id=tid,
+            state=AdversarialTestState.TESTED_PASS,
+            executed_real=True,
+            used_mocks=False,
+            evidence_sha256=_sha(f"cli-adv-commit-strict-{tid}"),
+        )
+        for tid in ADVERSARIAL_CATALOG_IDS
+    ]
+    commitless_report = evaluate_adversarial_coverage(all_pass_results)
+    base_doc = commitless_report.to_dict()
+    assert "commit_sha" not in base_doc
+
+    mismatched_report = evaluate_adversarial_coverage(all_pass_results, commit_sha=other_commit_sha)
+    matching_report = evaluate_adversarial_coverage(all_pass_results, commit_sha=_COMMIT_SHA)
+
+    # 1. JSON sem commit_sha
+    commitless_dir = tmp_path / "adv_commitless_dir"
+    commitless_dir.mkdir(parents=True, exist_ok=True)
+    commitless_file = commitless_dir / "adversarial_coverage_report.json"
+    write_atomic_replace(str(commitless_file), canonical_bytes(base_doc))
+    write_v0617_sha256_manifest(str(commitless_dir))
+
+    # 2. JSON com commit_sha inválido (não-hex / vazio)
+    invalid_sha_file = tmp_path / "adv_invalid_sha.json"
+    write_atomic_replace(
+        str(invalid_sha_file),
+        canonical_bytes({**base_doc, "commit_sha": "not-a-valid-sha"}),
+    )
+
+    # 3. JSON com commit_sha de outro commit
+    mismatched_dir = tmp_path / "adv_mismatched_dir"
+    mismatched_dir.mkdir(parents=True, exist_ok=True)
+    mismatched_file = mismatched_dir / "adversarial_coverage_report.json"
+    write_atomic_replace(
+        str(mismatched_file),
+        canonical_bytes(mismatched_report.to_dict()),
+    )
+    write_v0617_sha256_manifest(str(mismatched_dir))
+
+    # 4. JSON válido com commit_sha aderente ao --commit-sha da CLI
+    matching_dir = tmp_path / "adv_matching_dir"
+    matching_dir.mkdir(parents=True, exist_ok=True)
+    matching_file = matching_dir / "adversarial_coverage_report.json"
+    write_atomic_replace(
+        str(matching_file),
+        canonical_bytes(matching_report.to_dict()),
+    )
+    write_v0617_sha256_manifest(str(matching_dir))
+
+    def _forbid_g11_conversion(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError(
+            "_adversarial_report_to_g11_evidence não deve ser chamado quando commit_sha está ausente ou diverge"
+        )
+
+    def _forbid_matrix_eval(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError(
+            "evaluate_homologation_matrix não deve ser chamado quando commit_sha está ausente ou diverge"
+        )
+
+    monkeypatch.setattr(hom_mod, "_adversarial_report_to_g11_evidence", _forbid_g11_conversion)
+    monkeypatch.setattr(hom_mod, "evaluate_homologation_matrix", _forbid_matrix_eval)
+
+    # 1a. Sem commit_sha via --artifacts-dir falha fechado antes de _adversarial_report_to_g11_evidence()
+    out_commitless_dir = tmp_path / "out_commitless_dir"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_ADVERSARIAL_COMMIT_SHA_MISSING):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(commitless_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_commitless_dir),
+            ]
+        )
+    assert not (out_commitless_dir / "homologation_matrix_report.json").exists()
+
+    # 1b. Sem commit_sha via --adversarial-coverage falha fechado
+    out_commitless_flag = tmp_path / "out_commitless_flag"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_ADVERSARIAL_COMMIT_SHA_MISSING):
+        hom_mod.main(
+            [
+                "--adversarial-coverage",
+                str(commitless_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_commitless_flag),
+            ]
+        )
+    assert not (out_commitless_flag / "homologation_matrix_report.json").exists()
+
+    # 2. commit_sha malformado via --adversarial-coverage falha fechado
+    out_invalid_flag = tmp_path / "out_invalid_flag"
+    with pytest.raises(IntegrityError, match="INVALID_ADVERSARIAL_COMMIT_SHA"):
+        hom_mod.main(
+            [
+                "--adversarial-coverage",
+                str(invalid_sha_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_invalid_flag),
+            ]
+        )
+    assert not (out_invalid_flag / "homologation_matrix_report.json").exists()
+
+    # 3a. commit_sha divergente via --artifacts-dir falha fechado
+    out_mismatch_dir = tmp_path / "out_mismatch_dir"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(mismatched_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_mismatch_dir),
+            ]
+        )
+    assert not (out_mismatch_dir / "homologation_matrix_report.json").exists()
+
+    # 3b. commit_sha divergente via --adversarial-coverage falha fechado
+    out_mismatch_flag = tmp_path / "out_mismatch_flag"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--adversarial-coverage",
+                str(mismatched_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_mismatch_flag),
+            ]
+        )
+    assert not (out_mismatch_flag / "homologation_matrix_report.json").exists()
+
+    # 4. Controle positivo: commit_sha aderente passa via --artifacts-dir e --adversarial-coverage
+    monkeypatch.undo()
+    out_ok_dir = tmp_path / "out_ok_dir"
+    rc_dir = hom_mod.main(
+        [
+            "--artifacts-dir",
+            str(matching_dir),
+            "--commit-sha",
+            _COMMIT_SHA,
+            "--output-dir",
+            str(out_ok_dir),
+        ]
+    )
+    assert rc_dir == 0
+    assert (out_ok_dir / "homologation_matrix_report.json").is_file()
+
+    out_ok_flag = tmp_path / "out_ok_flag"
+    rc_flag = hom_mod.main(
+        [
+            "--adversarial-coverage",
+            str(matching_file),
+            "--commit-sha",
+            _COMMIT_SHA,
+            "--output-dir",
+            str(out_ok_flag),
+        ]
+    )
+    assert rc_flag == 0
+    assert (out_ok_flag / "homologation_matrix_report.json").is_file()

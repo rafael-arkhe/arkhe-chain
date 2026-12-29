@@ -235,6 +235,8 @@ fn build_config(
         kms_signer: Some(kms_cfg),
         sealed_qualification_digest_hex: Some(sealed_digest_hex.clone()),
         host_isolation: None,
+        warden_socket: None,
+        warden_timeout_ms: 1_000,
     };
     (cfg, sealed_digest_hex)
 }

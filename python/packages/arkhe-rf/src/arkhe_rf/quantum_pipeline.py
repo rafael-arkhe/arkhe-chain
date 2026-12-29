@@ -24,12 +24,8 @@ from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
-from sklearn.decomposition import PCA
-from sklearn.metrics import accuracy_score
-from sklearn.preprocessing import StandardScaler
-from sklearn.svm import SVC
 
-from .elt_contract import REASON_REJECTED_LEAKAGE, ELTContractError
+from .elt_contract import split_train_test_indices
 
 __all__ = [
     "QISKIT_AVAILABLE",
@@ -37,6 +33,7 @@ __all__ = [
     "QuantumSVMPipeline",
     "VQClassifier",
     "compare_quantum_classical",
+    "split_train_test_indices",
 ]
 
 
@@ -124,6 +121,10 @@ class QuantumSVMPipeline:
     ):
         self._rng = np.random.default_rng(seed)
         self.kernel_obj = QuantumKernel(n_qubits=n_qubits, reps=reps, seed=seed)
+        from sklearn.decomposition import PCA
+        from sklearn.preprocessing import StandardScaler
+        from sklearn.svm import SVC
+
         self.embed_dim = int(n_qubits)
         self.scaler = StandardScaler()
         self.pca = PCA(n_components=self.embed_dim, random_state=seed)
@@ -153,6 +154,8 @@ class QuantumSVMPipeline:
         return self.svc.predict(K_test)
 
     def score(self, X: np.ndarray, y: np.ndarray) -> float:
+        from sklearn.metrics import accuracy_score
+
         return float(accuracy_score(np.asarray(y), self.predict(X)))
 
     def report(self, X_test=None, y_test=None, dataset_note: str = "sintético") -> dict:
@@ -239,99 +242,12 @@ class VQClassifier:
         return np.where(self._decision_values(X, self.theta_) > 0.0, 1, 0)
 
     def score(self, X: np.ndarray, y: np.ndarray) -> float:
+        from sklearn.metrics import accuracy_score
+
         return float(accuracy_score(np.asarray(y), self.predict(X)))
 
 
-def _validate_split_vector(
-    values: np.ndarray | Sequence[Any], expected_len: int, *, field_name: str
-) -> np.ndarray:
-    """Valida vetor auxiliar de partição (grupos/timestamps) em modo fail-closed."""
-    arr = np.asarray(values)
-    if arr.ndim != 1 or len(arr) != expected_len:
-        raise ELTContractError(
-            f"{REASON_REJECTED_LEAKAGE}: `{field_name}` deve ser 1D com tamanho {expected_len}; "
-            f"recebido shape={arr.shape}."
-        )
-    if arr.dtype == object and any(item is None for item in arr.tolist()):
-        raise ELTContractError(f"{REASON_REJECTED_LEAKAGE}: `{field_name}` contém valor(es) None.")
-    if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
-        raise ELTContractError(f"{REASON_REJECTED_LEAKAGE}: `{field_name}` contém valor(es) NaN/Inf.")
-    return arr
-
-
-def _split_train_test_indices(
-    X: np.ndarray,
-    y: np.ndarray,
-    *,
-    test_size: float,
-    seed: int,
-    groups: np.ndarray | Sequence[Any] | None = None,
-    timestamps: np.ndarray | Sequence[Any] | None = None,
-) -> tuple[np.ndarray, np.ndarray, str]:
-    """Seleciona índices treino/teste com suporte a split por grupo e/ou temporal fail-closed."""
-    from sklearn.model_selection import GroupShuffleSplit, train_test_split
-
-    n_samples = len(y)
-    if len(X) != n_samples or n_samples < 2:
-        raise ELTContractError(f"`X` ({len(X)}) e `y` ({n_samples}) devem ter o mesmo tamanho (>= 2).")
-
-    if groups is None and timestamps is None:
-        all_idx = np.arange(n_samples)
-        train_idx, test_idx = train_test_split(all_idx, test_size=test_size, random_state=seed, stratify=y)
-        return np.asarray(train_idx, dtype=int), np.asarray(test_idx, dtype=int), "stratified_random"
-
-    grp = _validate_split_vector(groups, n_samples, field_name="groups") if groups is not None else None
-    ts = (
-        _validate_split_vector(timestamps, n_samples, field_name="timestamps")
-        if timestamps is not None
-        else None
-    )
-
-    if ts is not None:
-        if isinstance(test_size, float) and 0.0 < test_size < 1.0:
-            n_test = max(1, int(round(n_samples * test_size)))
-        elif isinstance(test_size, int) and not isinstance(test_size, bool):
-            n_test = test_size
-        else:
-            raise ELTContractError(f"`test_size` inválido para corte temporal: {test_size!r}.")
-        if n_test <= 0 or n_test >= n_samples:
-            raise ELTContractError(
-                f"`test_size` produziu partição temporal degenerada (n_samples={n_samples}, n_test={n_test})."
-            )
-        order = np.argsort(ts, kind="mergesort")
-        n_train = n_samples - n_test
-        train_idx = order[:n_train]
-        test_idx = order[n_train:]
-
-        if ts[train_idx].max() > ts[test_idx].min():
-            raise ELTContractError(
-                f"{REASON_REJECTED_LEAKAGE}: violação temporal detectada no corte determinístico."
-            )
-
-        if grp is not None:
-            overlap = set(grp[train_idx].tolist()) & set(grp[test_idx].tolist())
-            if overlap:
-                raise ELTContractError(
-                    f"{REASON_REJECTED_LEAKAGE}: sobreposição de grupo entre treino e teste no corte "
-                    f"temporal: {sorted(overlap, key=str)!r}."
-                )
-            return train_idx, test_idx, "temporal_group"
-        return train_idx, test_idx, "temporal"
-
-    assert grp is not None
-    if len(np.unique(grp)) < 2:
-        raise ELTContractError(
-            f"{REASON_REJECTED_LEAKAGE}: `groups` precisa de ao menos 2 grupos distintos para split disjunto."
-        )
-    splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
-    train_idx, test_idx = next(splitter.split(X, y, groups=grp))
-    overlap = set(grp[train_idx].tolist()) & set(grp[test_idx].tolist())
-    if overlap:
-        raise ELTContractError(
-            f"{REASON_REJECTED_LEAKAGE}: sobreposição de grupo detectada entre treino e teste: "
-            f"{sorted(overlap, key=str)!r}."
-        )
-    return np.asarray(train_idx, dtype=int), np.asarray(test_idx, dtype=int), "group"
+_split_train_test_indices = split_train_test_indices
 
 
 def compare_quantum_classical(
@@ -349,14 +265,15 @@ def compare_quantum_classical(
     - Quântico: QKM (ZZFeatureMap) + SVM pré-computado.
     - Clássico: SVC-RBF sobre as MESMAS componentes PCA.
     Quando `groups` e/ou `timestamps` são fornecidos, substitui o split
-    aleatório por `GroupShuffleSplit` ou corte temporal determinístico
-    com verificação fail-closed de disjuntividade.
+    aleatório estratificado por split disjunto por grupo ou corte temporal
+    determinístico (`split_train_test_indices`) com verificação fail-closed
+    de disjuntividade.
     Retorna acurácias de hold-out e os parâmetros usados, sem juízo de
     vantagem — o regime dos dados é declarado.
     """
     X = np.atleast_2d(np.asarray(X, float))
     y = np.asarray(y)
-    train_idx, test_idx, split_strategy = _split_train_test_indices(
+    train_idx, test_idx, split_strategy = split_train_test_indices(
         X,
         y,
         test_size=test_size,
@@ -372,8 +289,12 @@ def compare_quantum_classical(
     qpipe.fit(X_tr, y_tr)
     acc_q = qpipe.score(X_te, y_te)
 
-    # Baseline clássico no mesmo espaço de features.
+    # Baseline clássico no mesmo espaço de features (import lazy de sklearn).
+    from sklearn.decomposition import PCA
+    from sklearn.metrics import accuracy_score
     from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.svm import SVC
 
     rbf = make_pipeline(
         StandardScaler(), PCA(n_components=n_qubits, random_state=seed), SVC(kernel="rbf", C=1.0)

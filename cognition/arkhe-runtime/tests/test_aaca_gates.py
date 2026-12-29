@@ -830,3 +830,115 @@ def test_ag1_ag3_ag4_proof_hash_rejects_non_json_objects() -> None:
                 card_artifact_hash="a" * 64,
                 diagnostics={"opaque": non_json_value},
             )
+
+
+@pytest.mark.parametrize(
+    ("bad_hex64", "bad_hex128"),
+    [
+        ("a" * 30 + "  " + "b" * 32, "a" * 62 + "  " + "b" * 64),
+        ("a" * 30 + "\t\t" + "b" * 32, "a" * 62 + "\t\t" + "b" * 64),
+        ("a" * 30 + "\n\n" + "b" * 32, "a" * 62 + "\n\n" + "b" * 64),
+        ("0x" + "a" * 62, "0x" + "a" * 126),
+        ("A" * 64, "A" * 128),
+        ("g" * 64, "g" * 128),
+    ],
+    ids=[
+        "internal_spaces",
+        "internal_tabs",
+        "internal_newlines",
+        "0x_prefix",
+        "uppercase_hex",
+        "non_hex_chars",
+    ],
+)
+def test_aaca_gates_reject_whitespace_hex_digests(bad_hex64: str, bad_hex128: str) -> None:
+    """Fail-closed F0.1: aaca_gates rejeita whitespace ASCII, prefixo 0x, maiúsculas e não-hex em 64/128 chars."""
+    from arkhe_runtime.aaca_algorithm_card import AacaGateId
+    from arkhe_runtime.aaca_gates import (
+        AacaGateError,
+        AacaGateVerdict,
+        FormalProofArtifact,
+        SignedGateEvidence,
+        _is_valid_hex,
+    )
+
+    assert len(bad_hex64) == 64
+    assert len(bad_hex128) == 128
+
+    # Validação direta de 64 e 128 caracteres
+    assert _is_valid_hex(bad_hex64, 64) is False
+    assert _is_valid_hex(bad_hex64, 64, disallow_all_zero=True) is False
+    assert _is_valid_hex(bad_hex128, 128) is False
+
+    valid_hex64 = "a" * 64
+    valid_hex128 = "b" * 128
+
+    # Consumidor SignedGateEvidence: rejeita digest/pubkey (64) e assinatura (128)
+    bad_evidence_digest = SignedGateEvidence(
+        evidence_id="ev-ws-01",
+        algorithm_id="A3",
+        gate_id=AacaGateId.A_G2,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=valid_hex64,
+        artifact_digest=bad_hex64,
+        metrics={"ece": 0.01},
+        evaluated_at=1_760_000_000,
+        evaluator_id="eval-1",
+        executor_id="exec-1",
+        evaluator_pubkey_hex=valid_hex64,
+        signature_hex=valid_hex128,
+    )
+    with pytest.raises(AacaGateError) as exc_ev_digest:
+        bad_evidence_digest.signing_payload()
+    assert exc_ev_digest.value.reason == "invalid_artifact_digest"
+
+    bad_evidence_sig = SignedGateEvidence(
+        evidence_id="ev-ws-02",
+        algorithm_id="A3",
+        gate_id=AacaGateId.A_G2,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=valid_hex64,
+        artifact_digest=valid_hex64,
+        metrics={"ece": 0.01},
+        evaluated_at=1_760_000_000,
+        evaluator_id="eval-1",
+        executor_id="exec-1",
+        evaluator_pubkey_hex=valid_hex64,
+        signature_hex=bad_hex128,
+    )
+    with pytest.raises(AacaGateError) as exc_ev_sig:
+        bad_evidence_sig.canonical_digest()
+    assert exc_ev_sig.value.reason == "invalid_signature_hex"
+
+    # Consumidor FormalProofArtifact: rejeita artifact_hash (64) e signature_hex (128)
+    bad_proof_hash = FormalProofArtifact(
+        proof_id="proof-ws-01",
+        property_id="INV-AACA-I9",
+        assumptions=("bounded_domain",),
+        artifact_hash=bad_hex64,
+        verifier_tool="lean4",
+        dependency_root_digest=valid_hex64,
+        contains_sorry=False,
+        verified_at=1_760_000_000,
+        verifier_pubkey_hex=valid_hex64,
+        signature_hex=valid_hex128,
+    )
+    with pytest.raises(AacaGateError) as exc_proof_hash:
+        bad_proof_hash.signing_payload()
+    assert exc_proof_hash.value.reason == "invalid_artifact_hash"
+
+    bad_proof_sig = FormalProofArtifact(
+        proof_id="proof-ws-02",
+        property_id="INV-AACA-I9",
+        assumptions=("bounded_domain",),
+        artifact_hash=valid_hex64,
+        verifier_tool="lean4",
+        dependency_root_digest=valid_hex64,
+        contains_sorry=False,
+        verified_at=1_760_000_000,
+        verifier_pubkey_hex=valid_hex64,
+        signature_hex=bad_hex128,
+    )
+    with pytest.raises(AacaGateError) as exc_proof_sig:
+        bad_proof_sig.canonical_digest()
+    assert exc_proof_sig.value.reason == "invalid_signature_hex"

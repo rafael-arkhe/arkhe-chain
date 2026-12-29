@@ -139,6 +139,8 @@ fn sample_config(
         kms_signer: None,
         sealed_qualification_digest_hex,
         host_isolation: None,
+        warden_socket: None,
+        warden_timeout_ms: 1_000,
     }
 }
 

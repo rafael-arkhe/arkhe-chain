@@ -37,7 +37,7 @@ def test_ci_cache_keys_require_lockfile_hash_isolation() -> None:
     2. Omitir versão explícita da toolchain (ex.: ``rust-1.100.1``, ``py3.12``, ``node-24``);
     3. Omitir ``hashFiles(...)`` do lockfile correspondente ou usar curingas que cruzem lockfiles;
     4. Declarar ``restore-keys`` amplas sem ``hashFiles(...)`` do mesmo lockfile;
-    5. Omitir cobertura de cache isolado para ``cargo``, ``uv`` ou ``npm``.
+    5. Omitir cobertura de cache isolado para ``cargo``, ``uv`` ou ``pnpm``.
     """
     assert CI_WORKFLOW_PATH.is_file(), f"Workflow obrigatório ausente: {CI_WORKFLOW_PATH}"
     violations = audit_ci_cache_isolation(
@@ -109,7 +109,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: "24"
-          cache: pnpm
+          cache: npm
 """
         violations = _audit_yaml_text(broken_workflow)
         messages = [v.message for v in violations]
@@ -130,8 +130,8 @@ jobs:
             msg=f"Esperava rejeição de setup-node sem cache-dependency-path, obtido: {messages}",
         )
         self.assertTrue(
-            any("ausentes: npm" in m for m in messages),
-            msg=f"Esperava rejeição por ausência de cache npm isolado, obtido: {messages}",
+            any("ausentes: pnpm" in m for m in messages),
+            msg=f"Esperava rejeição por ausência de cache pnpm isolado, obtido: {messages}",
         )
 
     def test_audit_accepts_properly_isolated_cargo_uv_npm_and_pnpm_caches(self) -> None:

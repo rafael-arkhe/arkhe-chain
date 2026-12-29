@@ -43,6 +43,11 @@ from arkhe_runtime.experiment_contract import (
     sha256_jcs_canonical,
     strict_json_loads,
 )
+from arkhe_runtime.f01_jcs_core import (
+    F01JcsCanonicalizationError,
+    decode_strict_hex_bytes,
+    is_strict_hex,
+)
 from arkhe_runtime.http_egress import fetch_bounded_json
 from arkhe_runtime.model_artifact_manifest import (
     RING6_CANONICAL_ESCALATION_PATH,
@@ -1002,31 +1007,18 @@ class AnchoredReceipt:
 
 
 def _normalize_hex32(value: str) -> str:
-    raw = value.lower()
-    if raw.startswith("0x"):
-        raw = raw[2:]
-    if len(raw) != 64:
+    if not is_strict_hex(value, expected_len=64, allow_0x_prefix=True):
         raise EpisodicMemoryVerificationError(
-            f"bytes32 inválido (esperados 64 hex chars): {value!r}"
+            f"bytes32 inválido (esperados 64 hex minúsculos estritos): {value!r}"
         )
-    bytes.fromhex(raw)
+    raw = value[2:] if value.startswith("0x") else value
     return "0x" + raw
 
 
 def _is_non_zero_hex(value: Any, *, exact_len: int | None = None) -> bool:
-    if not isinstance(value, str):
+    if not is_strict_hex(value, expected_len=exact_len, allow_0x_prefix=True):
         return False
-    raw = value.strip().lower()
-    if raw.startswith("0x"):
-        raw = raw[2:]
-    if not raw or (len(raw) % 2) != 0:
-        return False
-    if exact_len is not None and len(raw) != exact_len:
-        return False
-    try:
-        bytes.fromhex(raw)
-    except ValueError:
-        return False
+    raw = value[2:] if value.startswith("0x") else value
     return any(ch != "0" for ch in raw)
 
 
@@ -1834,15 +1826,18 @@ def decode_receipt_anchored_log(log: Mapping[str, Any]) -> AnchoredReceipt:
     parent_hash = _normalize_hex32(str(topics[2]))
     model_id = _normalize_hex32(str(topics[3]))
 
-    data_hex = str(log.get("data", ""))
-    if data_hex.startswith("0x"):
-        data_hex = data_hex[2:]
-    if len(data_hex) != 192:
-        raise EpisodicMemoryVerificationError(
-            f"campo data inválido em ReceiptAnchored (esperados 96 bytes / 192 hex chars, obtido {len(data_hex)})"
+    try:
+        raw_data = decode_strict_hex_bytes(
+            log.get("data"),
+            expected_bytes=96,
+            allow_0x_prefix=True,
+            field_name="ReceiptAnchored.data",
         )
-
-    raw_data = bytes.fromhex(data_hex)
+    except F01JcsCanonicalizationError as exc:
+        raise EpisodicMemoryVerificationError(
+            "campo data inválido em ReceiptAnchored "
+            f"(esperados 96 bytes / 192 hex minúsculos estritos): {exc}"
+        ) from exc
     chat_seed = "0x" + raw_data[0:32].hex()
     sequence = int.from_bytes(raw_data[32:64], "big")
     mmr_root = "0x" + raw_data[64:96].hex()
@@ -2774,11 +2769,33 @@ class EpisodicMemoryWormGraphAdapter:
                 ExperimentContractError,
             ) as exc:
                 raise PersistenceContinuityError(f"FAIL_CLOSED:KEY_VAULT_CORRUPTION:{exc}") from exc
+            if not isinstance(raw_keys, Mapping):
+                raise PersistenceContinuityError("FAIL_CLOSED:KEY_VAULT_CORRUPTION:invalid_schema")
             active = raw_keys.get("active_keys") or {}
             shredded = raw_keys.get("shredded_subjects") or {}
-            self._subject_keys = {
-                str(k): bytearray(bytes.fromhex(str(v))) for k, v in active.items()
-            }
+            if not isinstance(active, Mapping):
+                raise PersistenceContinuityError(
+                    "FAIL_CLOSED:KEY_VAULT_CORRUPTION:invalid_active_keys"
+                )
+            if not isinstance(shredded, Mapping):
+                raise PersistenceContinuityError(
+                    "FAIL_CLOSED:KEY_VAULT_CORRUPTION:invalid_shredded_subjects"
+                )
+            decoded_keys: dict[str, bytearray] = {}
+            for k, v in active.items():
+                try:
+                    decoded_keys[str(k)] = bytearray(
+                        decode_strict_hex_bytes(
+                            v,
+                            expected_bytes=32,
+                            field_name="subject_key",
+                        )
+                    )
+                except F01JcsCanonicalizationError as exc:
+                    raise PersistenceContinuityError(
+                        f"FAIL_CLOSED:KEY_VAULT_CORRUPTION:invalid_subject_key_hex:{k}"
+                    ) from exc
+            self._subject_keys = decoded_keys
             self._shredded_subjects = {str(k): dict(v) for k, v in shredded.items()}
         else:
             self._subject_keys = {}
@@ -3720,8 +3737,20 @@ class EpisodicMemoryWormGraphAdapter:
             )
 
         aesgcm = self._get_aesgcm_cls()(bytes(dek))
-        nonce = bytes.fromhex(str(envelope["nonce_hex"]))
-        ciphertext = bytes.fromhex(str(envelope["ciphertext_hex"]))
+        try:
+            nonce = decode_strict_hex_bytes(
+                envelope.get("nonce_hex"),
+                expected_bytes=12,
+                field_name="pii_envelope.nonce_hex",
+            )
+            ciphertext = decode_strict_hex_bytes(
+                envelope.get("ciphertext_hex"),
+                field_name="pii_envelope.ciphertext_hex",
+            )
+        except F01JcsCanonicalizationError as exc:
+            raise PersistenceContinuityError(
+                f"FAIL_CLOSED:PII_ENVELOPE_CORRUPTION:invalid_hex:{exc}"
+            ) from exc
         aad = f"{key_hash}|{subject_id_hash}".encode()
         try:
             plaintext = aesgcm.decrypt(nonce, ciphertext, aad)

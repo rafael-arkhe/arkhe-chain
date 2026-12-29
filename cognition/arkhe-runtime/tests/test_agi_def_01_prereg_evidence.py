@@ -510,3 +510,27 @@ def test_def01_harness_evaluates_unseen_htn_composition(
     if leaked_res.f1_to_f6 is not None:
         assert leaked_res.f1_to_f6.f2_verdict.status is ProtocolVerdictStatus.FAILED
         assert leaked_res.f1_to_f6.f2_verdict.global_agi_validated is False
+
+
+@pytest.mark.parametrize(
+    ("bad_hex", "expected_len"),
+    [
+        ("aa" + (" " * 60) + "bb", 64),
+        ("aa" + ("\t" * 60) + "bb", 64),
+        ("aa" + ("\n" * 60) + "bb", 64),
+        ("0xaa" + (" " * 60) + "bb", 64),
+        ("A" * 64, 64),
+        ("aa" + (" " * 124) + "bb", 128),
+        ("aa" + ("\t" * 124) + "bb", 128),
+        ("aa" + ("\n" * 124) + "bb", 128),
+        ("A" * 128, 128),
+    ],
+)
+def test_agi_def_01_require_hex_rejects_whitespace_and_uppercase(
+    bad_hex: str, expected_len: int
+) -> None:
+    """Validador _require_hex de agi_def_01_harness deve rejeitar whitespace interno e hex maiúsculo."""
+    from arkhe_runtime.agi_def_01_harness import AgiDef01ContractError, _require_hex
+
+    with pytest.raises(AgiDef01ContractError):
+        _require_hex(bad_hex, expected_len, "digest")

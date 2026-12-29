@@ -86,6 +86,7 @@ from arkhe_runtime.experiment_contract import (
     transition_task_state,
     validate_generalization_promotion,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex, is_strict_sha256_hex
 from arkhe_runtime.mlops_tracking import (
     DriftEnvelope,
     EvalRunRecord,
@@ -775,24 +776,12 @@ class VersionedHumanBaseline:
                 min_relative_floor_ratio=self.min_relative_floor_ratio,
             )
         )
-        if (
-            not isinstance(self.sha256_digest, str)
-            or len(self.sha256_digest) != 64
-            or self.sha256_digest != self.sha256_digest.lower()
-        ):
+        if not is_strict_sha256_hex(self.sha256_digest):
             raise AgiEvalProtocolError(
                 "VersionedHumanBaseline.sha256_digest deve ser SHA-256 hexadecimal minúsculo de 64 caracteres.",
                 reason="invalid_human_baseline_digest",
                 invariant="F0-I03",
             )
-        try:
-            bytes.fromhex(self.sha256_digest)
-        except ValueError as exc:
-            raise AgiEvalProtocolError(
-                "VersionedHumanBaseline.sha256_digest contém hexadecimal inválido.",
-                reason="invalid_human_baseline_digest",
-                invariant="F0-I03",
-            ) from exc
 
         object.__setattr__(self, "version", clean_ver)
         object.__setattr__(self, "collection_protocol", clean_proto)
@@ -2662,21 +2651,13 @@ def _require_non_empty_str(value: Any, field_name: str) -> str:
 
 
 def _require_hex64(value: Any, field_name: str) -> str:
-    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+    if not is_strict_sha256_hex(value):
         raise AgiEvalProtocolError(
             f"Campo '{field_name}' deve ser SHA-256 hexadecimal minúsculo de 64 caracteres.",
             reason=f"invalid_{field_name}",
             invariant="F0-I03",
         )
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
-        raise AgiEvalProtocolError(
-            f"Campo '{field_name}' contém hexadecimal inválido.",
-            reason=f"invalid_{field_name}",
-            invariant="F0-I03",
-        ) from exc
-    return value
+    return str(value)
 
 
 def _require_int(value: Any, field_name: str, *, min_value: int = 0) -> int:
@@ -6419,27 +6400,16 @@ class AsmStateLifecycle(str, Enum):
 
 
 def _validate_bytes32_hex(value: Any, *, field_name: str) -> str:
-    if not isinstance(value, str) or not value.startswith("0x") or len(value) != 66:
+    if (
+        not isinstance(value, str)
+        or not value.startswith("0x")
+        or not is_strict_hex(value, expected_len=64, allow_0x_prefix=True)
+    ):
         raise AgiEvalProtocolError(
             f"Campo '{field_name}' deve ser bytes32 hexadecimal '0x' + 64 dígitos minúsculos.",
             reason=f"invalid_asm_{field_name}",
             invariant="F0-I03",
         )
-    hex_body = value[2:]
-    if hex_body != hex_body.lower():
-        raise AgiEvalProtocolError(
-            f"Campo '{field_name}' deve usar hexadecimal minúsculo.",
-            reason=f"invalid_asm_{field_name}",
-            invariant="F0-I03",
-        )
-    try:
-        bytes.fromhex(hex_body)
-    except ValueError as exc:
-        raise AgiEvalProtocolError(
-            f"Campo '{field_name}' contém hexadecimal inválido.",
-            reason=f"invalid_asm_{field_name}",
-            invariant="F0-I03",
-        ) from exc
     if value == _ASM_ZERO_BYTES32_HEX:
         raise AgiEvalProtocolError(
             f"Campo '{field_name}' não pode ser bytes32(0) (AegisPolicyRegistry.InvalidClaim).",
@@ -7262,31 +7232,19 @@ def _validate_asm_receipt_digests(
 
 def _validate_asm_g2_bytes32_hex(value: Any, *, field_name: str) -> str:
     """Valida representação `0x` + 64 hex minúsculos não nula compatível com Solidity `bytes32`."""
-    if not isinstance(value, str):
+    if not is_strict_hex(value, expected_len=64, allow_0x_prefix=True):
         raise AgiEvalProtocolError(
-            f"Campo '{field_name}' deve ser string hex bytes32 (`0x` + 64 hex).",
+            f"Campo '{field_name}' deve ser string hex bytes32 minúscula (`0x` + 64 hex): {value!r}.",
             reason="invalid_asm_bytes32",
             invariant="F0-I03",
         )
-    cleaned = value.strip().lower()
-    if cleaned.startswith("0x"):
-        raw_hex = cleaned[2:]
-    else:
-        raw_hex = cleaned
-    if len(raw_hex) != 64 or raw_hex == "0" * 64:
+    raw_hex = value[2:] if value.startswith("0x") else value
+    if raw_hex == "0" * 64:
         raise AgiEvalProtocolError(
             f"Campo '{field_name}' deve ser bytes32 não nulo de 64 hex: {value!r}.",
             reason="invalid_asm_bytes32",
             invariant="F0-I03",
         )
-    try:
-        bytes.fromhex(raw_hex)
-    except ValueError as exc:
-        raise AgiEvalProtocolError(
-            f"Campo '{field_name}' contém hexadecimal inválido: {value!r}.",
-            reason="invalid_asm_bytes32",
-            invariant="F0-I03",
-        ) from exc
     return f"0x{raw_hex}"
 
 

@@ -90,6 +90,28 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 PLACEHOLDER_RE = re.compile(r"^[_.\-\s`]+$|^YYYY-MM-DD")
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Chave JSON duplicada rejeitada (fail-closed): {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_non_finite_json_constant(constant: str) -> Any:
+    raise ValueError(f"Constante JSON não finita rejeitada (fail-closed): {constant!r}")
+
+
+def strict_json_loads(raw: str | bytes | bytearray) -> Any:
+    """Interpreta JSON em modo estrito (fail-closed), rejeitando chaves duplicadas e NaN/Infinity."""
+    return json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_non_finite_json_constant,
+    )
+
+
 def parse_checksums_file(path: Path) -> dict[str, str]:
     mapping: dict[str, str] = {}
     for raw in path.read_text(encoding="utf-8").splitlines():
@@ -289,7 +311,7 @@ def verify_attestation_bundle_detailed(
     errors: list[str] = []
     details: list[dict[str, Any]] = []
     try:
-        bundle = json.loads(attestation_path.read_text(encoding="utf-8"))
+        bundle = strict_json_loads(attestation_path.read_text(encoding="utf-8"))
     except Exception as exc:
         _record_error(
             errors,
@@ -335,7 +357,7 @@ def verify_attestation_bundle_detailed(
     if isinstance(envelope, dict) and isinstance(envelope.get("payload"), str):
         try:
             payload_bytes = base64.b64decode(envelope["payload"])
-            statement = json.loads(payload_bytes.decode("utf-8"))
+            statement = strict_json_loads(payload_bytes.decode("utf-8"))
         except Exception as exc:
             _record_error(
                 errors,

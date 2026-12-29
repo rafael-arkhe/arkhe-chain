@@ -910,6 +910,51 @@ mod tests {
     }
 
     #[test]
+    fn test_nostr_constraint_outcomes_tag_rejects_duplicate_and_nfc_keys() {
+        let profile = MetacognitiveProfile {
+            metacognitive_accuracy: VerificationOutcome::Pass,
+            error_recovery: VerificationOutcome::Pass,
+        };
+        let mut constraints = BTreeMap::new();
+        constraints.insert("inv".to_string(), VerificationOutcome::Pass);
+
+        // Chave duplicada explícita: parser permissivo sobrescreveria "fail" por "pass".
+        let mut dup_bundle = make_valid_bundle();
+        dup_bundle.nostr_event.tags.push(vec![
+            "constraint_outcomes".to_string(),
+            r#"{"inv":"fail","inv":"pass"}"#.to_string(),
+        ]);
+        let dup_err = verify_evidence_claim_bindings(&dup_bundle, None, &profile, &constraints)
+            .expect_err("tag constraint_outcomes com chave duplicada deve ser rejeitada");
+        assert!(
+            dup_err.contains("Tag constraint_outcomes JSON inválida"),
+            "erro inesperado para chave duplicada: {dup_err}"
+        );
+
+        // Chave duplicada via escape Unicode (\u0076 == 'v').
+        let mut escaped_dup_bundle = make_valid_bundle();
+        escaped_dup_bundle.nostr_event.tags.push(vec![
+            "constraint_outcomes".to_string(),
+            r#"{"inv":"fail","in\u0076":"pass"}"#.to_string(),
+        ]);
+        assert!(
+            verify_evidence_claim_bindings(&escaped_dup_bundle, None, &profile, &constraints)
+                .is_err(),
+            "tag constraint_outcomes com chave duplicada via escape Unicode deve ser rejeitada"
+        );
+
+        // Controle positivo: mapa único e consistente continua sendo aceito.
+        let mut valid_bundle = make_valid_bundle();
+        valid_bundle.nostr_event.tags.push(vec![
+            "constraint_outcomes".to_string(),
+            r#"{"inv":"pass"}"#.to_string(),
+        ]);
+        assert!(
+            verify_evidence_claim_bindings(&valid_bundle, None, &profile, &constraints).is_ok()
+        );
+    }
+
+    #[test]
     fn test_nested_gate_structs_deny_unknown_fields() {
         let profile_unknown =
             r#"{"metacognitive_accuracy":"pass","error_recovery":"pass","extra_field":1}"#;

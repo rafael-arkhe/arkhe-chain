@@ -509,7 +509,9 @@ async fn test_official_0x_capture_http_and_durable_replay_across_restart() {
         "../../../integrations/solana-proof/fixtures/zerox-official-solana-swap-instructions.json"
     );
     let parsed: Value = serde_json::from_str(raw).unwrap();
-    let req_ev: HttpRequestEvidence = serde_json::from_value(parsed["request"].clone()).unwrap();
+    let mut req_val = parsed["request"].clone();
+    req_val.as_object_mut().unwrap().remove("bodyObj");
+    let req_ev: HttpRequestEvidence = serde_json::from_value(req_val).unwrap();
     let res_ev: HttpResponseEvidence = serde_json::from_value(parsed["response"].clone()).unwrap();
     let created = parsed["verification"]["created"].as_i64().unwrap();
     let taker = parsed["request"]["bodyObj"]["taker"]

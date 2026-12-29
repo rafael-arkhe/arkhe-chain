@@ -420,7 +420,7 @@ function collectCleanRealAppSnapshot(mod, contract, tokensCss) {
   };
 }
 
-test('especificação formal anti-slop expõe 8 dimensões, 28 invariantes SLOP-I1..I28, 7 gates SLOP-G0..G6 e hash determinístico', async () => {
+test('especificação formal anti-slop expõe 8 dimensões, 32 invariantes SLOP-I1..I32, 7 gates SLOP-G0..G6 e hash determinístico', async () => {
   const rawSpec = readFileSync(join(pkgRoot, 'src/dtcg/dashboard-craft.tokens.json'), 'utf8');
   const expectedHash = createHash('sha256').update(rawSpec, 'utf8').digest('hex');
   const mod = await import(new URL('../dist/index.js', import.meta.url));
@@ -436,7 +436,7 @@ test('especificação formal anti-slop expõe 8 dimensões, 28 invariantes SLOP-
     'ownership',
     'fragmentation',
   ]);
-  assert.equal(mod.SLOP_INVARIANTS.length, 28, 'Deve definir exatamente 28 invariantes SLOP-I1..I28');
+  assert.equal(mod.SLOP_INVARIANTS.length, 32, 'Deve definir exatamente 32 invariantes SLOP-I1..I32');
   assert.equal(mod.SLOP_GATES.length, 7, 'Deve definir exatamente 7 gates SLOP-G0..G6');
 
   const expectedInvariantCodes = {
@@ -468,6 +468,10 @@ test('especificação formal anti-slop expõe 8 dimensões, 28 invariantes SLOP-
     'SLOP-I26': 'REJECTED_PATTERN_DUPLICATION',
     'SLOP-I27': 'REJECTED_PATTERN_FRAGMENTATION',
     'SLOP-I28': 'REJECTED_SLOP_SCORE',
+    'SLOP-I29': 'REJECTED_COSMETIC_COSPLAY',
+    'SLOP-I30': 'REJECTED_PROSE_EXCEEDS_CODE',
+    'SLOP-I31': 'REJECTED_FACADE_SURFACE',
+    'SLOP-I32': 'REJECTED_UNVERIFIED_CLAIM',
   };
   assert.deepEqual(mod.SLOP_REJECTION_CODES.invariants, expectedInvariantCodes);
 
@@ -825,8 +829,8 @@ test('apps preflight, melodic-lab e chladni-dashboard passam no slop-gate --stri
       );
       assert.match(
         output,
-        /transition_all:\s*0,\s*layout_animations:\s*0\b/,
-        `${target} deve ter transition_all: 0 e layout_animations: 0 (SLOP-G4)`,
+        /transition_all:\s*0,\s*layout_animations:\s*0,\s*reduced_motion_ok:\s*true\b/,
+        `${target} deve ter transition_all: 0, layout_animations: 0 e reduced_motion_ok: true (SLOP-G4)`,
       );
       const scoreMatch = output.match(/tell_score_raw:\s*(\d+)/);
       assert.ok(scoreMatch, `${target} deve emitir tell_score_raw`);
@@ -858,6 +862,55 @@ test('apps preflight, melodic-lab e chladni-dashboard passam no slop-gate --stri
         );
       }
 
+      if (target === 'apps/melodic-lab') {
+        const melodicAppHtml = readFileSync(join(repoRoot, 'apps/melodic-lab/src/app/app.html'), 'utf8');
+        const melodicStepperTs = readFileSync(
+          join(repoRoot, 'apps/melodic-lab/src/app/components/pipeline-stepper.ts'),
+          'utf8',
+        );
+        const melodicPlayerTs = readFileSync(
+          join(repoRoot, 'apps/melodic-lab/src/app/components/audio-player-bar.ts'),
+          'utf8',
+        );
+        assert.equal(
+          melodicAppHtml.includes('animate-pulse'),
+          false,
+          'apps/melodic-lab/src/app/app.html não deve usar animate-pulse (SLOP-I17)',
+        );
+        assert.equal(
+          melodicStepperTs.includes('animate-pulse'),
+          false,
+          'apps/melodic-lab/src/app/components/pipeline-stepper.ts não deve usar animate-pulse',
+        );
+        assert.equal(
+          melodicPlayerTs.includes('animate-pulse'),
+          false,
+          'apps/melodic-lab/src/app/components/audio-player-bar.ts não deve usar animate-pulse',
+        );
+        assert.equal(
+          (melodicAppHtml.match(/data-loading-state="loading"/g) ?? []).length >= 5,
+          true,
+          'apps/melodic-lab/src/app/app.html deve declarar data-loading-state="loading" nos 5 blocos @loading',
+        );
+        assert.equal(
+          (melodicAppHtml.match(/aria-busy="true"/g) ?? []).length >= 5,
+          true,
+          'apps/melodic-lab/src/app/app.html deve declarar aria-busy="true" nos 5 blocos @loading',
+        );
+        assert.ok(
+          melodicAppHtml.includes('craft-loading-panel') && melodicAppHtml.includes('craft-skeleton'),
+          'apps/melodic-lab/src/app/app.html deve usar .craft-loading-panel e .craft-skeleton',
+        );
+      }
+
+      if (target === 'apps/preflight' || target === 'apps/melodic-lab') {
+        assert.match(
+          output,
+          /reduced_motion_ok:\s*true\b/,
+          `${target} deve ter reduced_motion_ok: true (SLOP-G4/I18)`,
+        );
+      }
+
       if (target === 'apps/preflight') {
         assert.match(
           output,
@@ -873,6 +926,60 @@ test('apps preflight, melodic-lab e chladni-dashboard passam no slop-gate --stri
     } finally {
       if (existsSync(tmpReport)) unlinkSync(tmpReport);
     }
+  }
+
+  // Fixture sintética garante que slop-gate.mjs --strict rejeita Tailwind transition-all em .ts e .html
+  const transitionFixtureDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-transition-all-'));
+  try {
+    writeFileSync(
+      join(transitionFixtureDir, 'widget.ts'),
+      'export const template = `<button class="px-3 py-2 transition-all">Ação</button>`;\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(transitionFixtureDir, 'panel.html'),
+      '<div class="rounded border transition-all">Painel</div>\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(transitionFixtureDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+
+    const strictFixtureRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${transitionFixtureDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: { ...process.env, SLOP_GATE_IN_G0: '1' } },
+    );
+    const combinedOutput = `${strictFixtureRes.stdout}\n${strictFixtureRes.stderr}`;
+    assert.notEqual(
+      strictFixtureRes.status,
+      0,
+      `slop-gate --strict deve falhar diante de transition-all em .ts/.html; stdout=${strictFixtureRes.stdout} stderr=${strictFixtureRes.stderr}`,
+    );
+    assert.match(
+      combinedOutput,
+      /REJECTED_MOTION_VIOLATION/,
+      'Fixture com transition-all em .ts/.html deve acionar REJECTED_MOTION_VIOLATION (SLOP-G4)',
+    );
+    assert.match(
+      strictFixtureRes.stdout,
+      /transition_all:\s*2\b/,
+      'Fixture com transition-all em .ts e .html deve contabilizar transition_all: 2',
+    );
+    assert.match(
+      strictFixtureRes.stdout,
+      /D5 .*widget\.ts: Tailwind transition-all banned/,
+      'slop-gate deve registrar nota D5 para transition-all em .ts',
+    );
+    assert.match(
+      strictFixtureRes.stdout,
+      /D5 .*panel\.html: Tailwind transition-all banned/,
+      'slop-gate deve registrar nota D5 para transition-all em .html',
+    );
+  } finally {
+    rmSync(transitionFixtureDir, { recursive: true, force: true });
   }
 });
 
@@ -985,7 +1092,17 @@ test('pnpm run slop:gate bloqueia regressões reais acima de slop_baseline.json 
     );
     writeFileSync(
       join(fixtureDir, 'regression.tsx'),
-      'export const Copy = () => <p>Regressão real — travessão</p>;\n',
+      'export const Copy = () => <p className="transition-all">Regressão real — travessão</p>;\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'regression.ts'),
+      'export const cls = "border transition-all";\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'regression.html'),
+      '<section class="p-4 transition-all">Regressão HTML</section>\n',
       'utf8',
     );
     const fixtureBaselinePath = join(fixtureDir, 'slop_baseline.json');
@@ -1035,6 +1152,31 @@ test('pnpm run slop:gate bloqueia regressões reais acima de slop_baseline.json 
       `${regRes.stdout}\n${regRes.stderr}`,
       /REJECTED_RATCHET_REGRESSION/,
       'Saída da regressão deve reportar REJECTED_RATCHET_REGRESSION',
+    );
+    assert.match(
+      regRes.stdout,
+      /transition_all:\s*3\b/,
+      'slop-gate.mjs deve detectar transition-all em .ts, .tsx e .html (3 ocorrências)',
+    );
+    assert.match(
+      `${regRes.stdout}\n${regRes.stderr}`,
+      /transition_all:0->3\b/,
+      'Saída da regressão deve acusar transition_all:0->3 para .ts, .tsx e .html',
+    );
+    assert.match(
+      regRes.stdout,
+      /D5 .*regression\.ts: Tailwind transition-all banned/,
+      'Ratchet deve registrar nota D5 para transition-all em .ts',
+    );
+    assert.match(
+      regRes.stdout,
+      /D5 .*regression\.tsx: Tailwind transition-all banned/,
+      'Ratchet deve registrar nota D5 para transition-all em .tsx',
+    );
+    assert.match(
+      regRes.stdout,
+      /D5 .*regression\.html: Tailwind transition-all banned/,
+      'Ratchet deve registrar nota D5 para transition-all em .html',
     );
 
     // Regra imutável: --update-baseline NUNCA pode elevar o baseline em caso de regressão
@@ -1091,6 +1233,16 @@ test('pnpm run slop:gate bloqueia regressões reais acima de slop_baseline.json 
     assert.ok(
       allAppsRes.stdout.includes(`target: "${appRel}"`),
       `Saída de slop:gate --all-apps deve cobrir ${appRel}`,
+    );
+  }
+  const appReports = allAppsRes.stdout.split(/^---$/m);
+  for (const reducedMotionApp of ['apps/preflight', 'apps/melodic-lab']) {
+    const appBlock = appReports.find((block) => block.includes(`target: "${reducedMotionApp}"`));
+    assert.ok(appBlock, `Relatório --all-apps deve conter bloco para ${reducedMotionApp}`);
+    assert.match(
+      appBlock,
+      /reduced_motion_ok:\s*true\b/,
+      `${reducedMotionApp} deve reportar reduced_motion_ok: true em slop:gate --all-apps`,
     );
   }
 });
@@ -1439,8 +1591,23 @@ test('convergência de tokens em apps/arkhe-intra/app/**: 0 hexes não contratad
     0,
     `slop_baseline.json apps/arkhe-intra.em_dashes deve ser 0 (obtido: ${intraMetrics.em_dashes})`,
   );
+  assert.equal(
+    intraMetrics.micro_text,
+    0,
+    `slop_baseline.json apps/arkhe-intra.micro_text deve ser 0 (obtido: ${intraMetrics.micro_text})`,
+  );
+  assert.equal(
+    intraMetrics.off_scale_spacing,
+    0,
+    `slop_baseline.json apps/arkhe-intra.off_scale_spacing deve ser 0 (obtido: ${intraMetrics.off_scale_spacing})`,
+  );
+  assert.equal(
+    intraMetrics.radius_scales_max,
+    0,
+    `slop_baseline.json apps/arkhe-intra.radius_scales_max deve ser 0 (obtido: ${intraMetrics.radius_scales_max})`,
+  );
 
-  // 5. Confirma slop-gate --strict com tell_score_raw: 0 e distinct_uncontracted_hex <= 45
+  // 5. Confirma slop-gate --strict com tell_score_raw: 0, micro_text: 0, off_scale_spacing: 0, radius_scales_max: 0 e distinct_uncontracted_hex <= 45
   const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
   const res = spawnSync(
     process.execPath,
@@ -1448,6 +1615,10 @@ test('convergência de tokens em apps/arkhe-intra/app/**: 0 hexes não contratad
     { cwd: repoRoot, encoding: 'utf8', env: { ...process.env, SLOP_GATE_IN_G0: '1' } },
   );
   assert.equal(res.status, 0, `slop-gate --strict falhou para apps/arkhe-intra: ${res.stdout}\n${res.stderr}`);
+  assert.match(res.stdout, /micro_text:\s*0\b/, 'apps/arkhe-intra deve atingir micro_text: 0');
+  assert.match(res.stdout, /off_scale_spacing:\s*0\b/, 'apps/arkhe-intra deve atingir off_scale_spacing: 0');
+  assert.match(res.stdout, /radius_scales_max:\s*0\b/, 'apps/arkhe-intra deve atingir radius_scales_max: 0');
+  assert.match(res.stdout, /type_scale_ok:\s*true\b/, 'apps/arkhe-intra deve atingir type_scale_ok: true');
   assert.match(res.stdout, /tell_score_raw:\s*0\b/, 'apps/arkhe-intra deve atingir tell_score_raw: 0');
   assert.match(res.stdout, /em_dashes:\s*0\b/, 'apps/arkhe-intra deve atingir em_dashes: 0');
   const distinctMatch = res.stdout.match(/distinct_uncontracted_hex:\s*(\d+)/);
@@ -1517,4 +1688,797 @@ test('apps/arkhe-enterprise mantém ratchet zerado (micro_text === 0, off_scale_
   assert.match(res.stdout, /em_dashes:\s*0\b/, 'apps/arkhe-enterprise deve atingir em_dashes: 0');
   assert.match(res.stdout, /tell_score_raw:\s*0\b/, 'apps/arkhe-enterprise deve atingir tell_score_raw: 0');
   assert.match(res.stdout, /type_scale_ok:\s*true\b/, 'apps/arkhe-enterprise deve atingir type_scale_ok: true');
+});
+
+test('slop-gate.mjs fecha 3 pontos cegos (shorthand font:<13px, animate-pulse/bounce SLOP-I17 e backdrop-blur-md) e consumidores ativos estão limpos', () => {
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  // (a) Fixture sintética garante detecção de shorthand font:<13px, animate-pulse/bounce em .ts/.html e backdrop-blur-md
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-blind-spots-'));
+  try {
+    writeFileSync(
+      join(fixtureDir, 'shorthand.css'),
+      [
+        '.a { font: 12px var(--arkhe-font-mono); }',
+        '.b { font: 500 11px/18px sans-serif; }',
+        '.ok { font: 500 13px/20px var(--arkhe-font-mono); }',
+        '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'skeleton.ts'),
+      'export const tpl = `<div class="backdrop-blur-md motion-safe:animate-pulse"></div>`;\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'banner.html'),
+      '<section class="animate-bounce">Carregando</section>\n',
+      'utf8',
+    );
+
+    const strictRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${fixtureDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    const combined = `${strictRes.stdout}\n${strictRes.stderr}`;
+    assert.notEqual(
+      strictRes.status,
+      0,
+      `slop-gate --strict deve falhar na fixture com shorthand font:<13px, animate-pulse/bounce e backdrop-blur-md; stdout=${strictRes.stdout} stderr=${strictRes.stderr}`,
+    );
+    assert.match(strictRes.stdout, /micro_text:\s*2\b/, 'slop-gate deve detectar 2 declarações shorthand font:<13px em micro_text');
+    assert.match(strictRes.stdout, /layout_animations:\s*2\b/, 'slop-gate deve detectar animate-pulse em .ts e animate-bounce em .html em layout_animations');
+    assert.match(strictRes.stdout, /backdrop_blur:\s*1\b/, 'slop-gate deve detectar backdrop-blur-md em backdrop_blur');
+    assert.match(combined, /REJECTED_MOTION_VIOLATION/, 'animate-pulse/bounce deve acionar REJECTED_MOTION_VIOLATION (SLOP-I17/G4)');
+    assert.match(combined, /REJECTED_STRUCTURE_SLOP/, 'backdrop-blur-md deve acionar REJECTED_STRUCTURE_SLOP (G3)');
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+
+  // (b) apps/arkhe-intra/app/credentials.css tem 0 shorthands font: < 13px
+  const credentialsCss = readFileSync(join(repoRoot, 'apps/arkhe-intra/app/credentials.css'), 'utf8');
+  const credentialShorthandHits = [
+    ...credentialsCss.matchAll(/(?<![a-z0-9_-])font\s*:\s*(?:[a-z0-9-]+\s+)*(\d+(?:\.\d+)?)px\b/gi),
+  ]
+    .filter((m) => Number(m[1]) > 0 && Number(m[1]) < 13)
+    .map((m) => m[0]);
+  assert.deepEqual(
+    credentialShorthandHits,
+    [],
+    `apps/arkhe-intra/app/credentials.css deve ter 0 shorthands font: < 13px, encontrado: ${credentialShorthandHits.join(', ')}`,
+  );
+
+  // (c) apps/melodic-lab/src/app/shared/async-state-primitives.ts tem 0 animate-pulse e expõe .craft-loading-panel/.craft-skeleton
+  const asyncPrimitivesTs = readFileSync(
+    join(repoRoot, 'apps/melodic-lab/src/app/shared/async-state-primitives.ts'),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    asyncPrimitivesTs,
+    /\banimate-(?:pulse|bounce)\b/,
+    'apps/melodic-lab/src/app/shared/async-state-primitives.ts deve ter 0 ocorrências de animate-pulse/animate-bounce',
+  );
+  assert.ok(
+    asyncPrimitivesTs.includes('data-loading-state'),
+    'DeferredPanelSkeleton deve expor data-loading-state',
+  );
+  assert.ok(
+    asyncPrimitivesTs.includes('craft-loading-panel') && asyncPrimitivesTs.includes('craft-skeleton'),
+    'DeferredPanelSkeleton deve expor .craft-loading-panel e .craft-skeleton',
+  );
+
+  // (d) arkhe-file-upload.component.ts e header.ts não usam backdrop-blur-md (e arkhe-file-upload sem text-[11px])
+  const fileUploadTs = readFileSync(
+    join(repoRoot, 'packages/preflight-a11y/src/lib/file-upload/arkhe-file-upload.component.ts'),
+    'utf8',
+  );
+  const melodicHeaderTs = readFileSync(
+    join(repoRoot, 'apps/melodic-lab/src/app/components/header.ts'),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    fileUploadTs,
+    /\bbackdrop-blur-md\b/,
+    'packages/preflight-a11y/src/lib/file-upload/arkhe-file-upload.component.ts não deve usar backdrop-blur-md',
+  );
+  assert.doesNotMatch(
+    fileUploadTs,
+    /\btext-\[11px\]/,
+    'packages/preflight-a11y/src/lib/file-upload/arkhe-file-upload.component.ts não deve usar text-[11px]',
+  );
+  assert.doesNotMatch(
+    melodicHeaderTs,
+    /\bbackdrop-blur-md\b/,
+    'apps/melodic-lab/src/app/components/header.ts não deve usar backdrop-blur-md',
+  );
+});
+
+test('ratchet permanente: --all-apps audita packages/preflight-a11y com 0 regressões, bloqueia text-[<13px] (G6:REJECTED_RATCHET_REGRESSION) e valida Rank 1 (font:<13px, animate-pulse, backdrop-blur-md)', () => {
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  // (a) Contrato de baseline para packages/preflight-a11y e tailwind_micro_text
+  const baseline = JSON.parse(readFileSync(join(pkgRoot, 'slop_baseline.json'), 'utf8'));
+  const a11yMetrics = baseline.targets?.['packages/preflight-a11y']?.metrics;
+  assert.ok(a11yMetrics, 'slop_baseline.json deve declarar targets["packages/preflight-a11y"].metrics');
+  for (const [metric, val] of Object.entries(a11yMetrics)) {
+    assert.equal(
+      val,
+      0,
+      `slop_baseline.json deve travar packages/preflight-a11y.${metric} em 0 (obtido: ${val})`,
+    );
+  }
+  assert.equal(
+    baseline.targets['apps/preflight'].metrics.tailwind_micro_text,
+    112,
+    'slop_baseline.json deve congelar apps/preflight.tailwind_micro_text em 112',
+  );
+  assert.equal(
+    baseline.targets['apps/melodic-lab'].metrics.tailwind_micro_text,
+    148,
+    'slop_baseline.json deve congelar apps/melodic-lab.tailwind_micro_text em 148',
+  );
+  for (const zeroTarget of [
+    'apps/arkhe-intra',
+    'apps/arkhe-enterprise',
+    'apps/arkhe-govtech',
+    'apps/chladni-dashboard',
+    'packages/preflight-a11y',
+  ]) {
+    assert.equal(
+      baseline.targets[zeroTarget].metrics.tailwind_micro_text,
+      0,
+      `slop_baseline.json deve travar ${zeroTarget}.tailwind_micro_text em 0`,
+    );
+    assert.equal(
+      baseline.targets[zeroTarget].metrics.banned_animations,
+      0,
+      `slop_baseline.json deve travar ${zeroTarget}.banned_animations em 0`,
+    );
+    assert.equal(
+      baseline.targets[zeroTarget].metrics.backdrop_blur_md,
+      0,
+      `slop_baseline.json deve travar ${zeroTarget}.backdrop_blur_md em 0`,
+    );
+  }
+
+  // (b) --all-apps audita packages/preflight-a11y com 0 regressões e verdict PASS_RATCHET
+  const allAppsRes = spawnSync(
+    process.execPath,
+    [slopGateScript, '--all-apps', '--skip-build'],
+    { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+  );
+  assert.equal(
+    allAppsRes.status,
+    0,
+    `slop-gate.mjs --all-apps deve passar com 0 regressões em todos os 7 alvos; stdout=${allAppsRes.stdout} stderr=${allAppsRes.stderr}`,
+  );
+  const blocks = allAppsRes.stdout.split(/^---$/m);
+  const a11yBlock = blocks.find((b) => b.includes('target: "packages/preflight-a11y"'));
+  assert.ok(a11yBlock, 'slop-gate.mjs --all-apps deve auditar packages/preflight-a11y');
+  assert.match(a11yBlock, /regressions:\s*0\b/, 'packages/preflight-a11y deve ter 0 regressões');
+  assert.match(a11yBlock, /tailwind_micro_text:\s*0\b/, 'packages/preflight-a11y deve ter tailwind_micro_text: 0');
+  assert.match(a11yBlock, /backdrop_blur_md:\s*0\b/, 'packages/preflight-a11y deve ter backdrop_blur_md: 0');
+  assert.match(a11yBlock, /verdict:\s*"PASS_RATCHET"/, 'packages/preflight-a11y deve emitir verdict PASS_RATCHET');
+
+  // (c) Injetar text-[10px], shorthand font:<13px, animate-pulse/animate-bounce e backdrop-blur-md em fixture Angular falha G6:REJECTED_RATCHET_REGRESSION
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-rank1-fixture-'));
+  try {
+    writeFileSync(
+      join(fixtureDir, 'widget.component.ts'),
+      [
+        'export const template = `',
+        '  <section class="backdrop-blur-md rounded-xl p-4">',
+        '    <span class="text-[10px]">Micro texto injetado</span>',
+        '    <div class="motion-safe:animate-pulse animate-bounce h-4"></div>',
+        '  </section>',
+        '`;',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'widget.css'),
+      '.legacy-shorthand { font: 500 10px/14px monospace; }\n@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    const fixtureBaselinePath = join(fixtureDir, 'slop_baseline.json');
+    writeFileSync(
+      fixtureBaselinePath,
+      JSON.stringify(
+        {
+          commit: 'fixture',
+          target: fixtureDir,
+          targets: {
+            [fixtureDir]: {
+              commit: 'fixture',
+              metrics: {
+                dtcg_banned_palette_inventory: 0,
+                dtcg_banned_semantic_refs: 0,
+                app_banned_palette_hits: 0,
+                hardcoded: 0,
+                distinct_uncontracted_hex: 0,
+                micro_text: 0,
+                tailwind_micro_text: 0,
+                dim_text: 0,
+                gradient_text: 0,
+                radius_scales_max: 0,
+                off_scale_spacing: 0,
+                transition_all: 0,
+                layout_animations: 0,
+                banned_animations: 0,
+                backdrop_blur_md: 0,
+                interactive_divs: 0,
+                focus_removed: 0,
+                competing_libs: 0,
+                sparkles: 0,
+                em_dashes: 0,
+                arrow_labels: 0,
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ) + '\n',
+      'utf8',
+    );
+
+    const ratchetRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${fixtureDir}`, `--baseline=${fixtureBaselinePath}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    const ratchetCombined = `${ratchetRes.stdout}\n${ratchetRes.stderr}`;
+    assert.notEqual(
+      ratchetRes.status,
+      0,
+      `Fixture com text-[10px]/shorthand font/animate-pulse/backdrop-blur-md deve falhar ratchet; stdout=${ratchetRes.stdout} stderr=${ratchetRes.stderr}`,
+    );
+    assert.match(ratchetCombined, /G6:REJECTED_RATCHET_REGRESSION/, 'Fixture deve falhar com G6:REJECTED_RATCHET_REGRESSION');
+    assert.match(ratchetCombined, /tailwind_micro_text:0->1\b/, 'Fixture deve acusar tailwind_micro_text:0->1');
+    assert.match(ratchetCombined, /micro_text:0->1\b/, 'Fixture deve acusar micro_text:0->1 para shorthand font:<13px');
+    assert.match(ratchetCombined, /banned_animations:0->2\b/, 'Fixture deve acusar banned_animations:0->2 para animate-pulse/animate-bounce');
+    assert.match(ratchetCombined, /backdrop_blur_md:0->1\b/, 'Fixture deve acusar backdrop_blur_md:0->1');
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+
+  // (d) Asserções Rank 1 nos 4 arquivos reais corrigidos
+  const credentialsCss = readFileSync(join(repoRoot, 'apps/arkhe-intra/app/credentials.css'), 'utf8');
+  const credentialsShorthandMicro = [...credentialsCss.matchAll(/(?<![a-z0-9_-])font\s*:\s*(?:[a-z0-9-]+\s+)*(\d+(?:\.\d+)?)px\b/gi)]
+    .filter((m) => Number(m[1]) > 0 && Number(m[1]) < 13)
+    .map((m) => m[0]);
+  assert.deepEqual(
+    credentialsShorthandMicro,
+    [],
+    `apps/arkhe-intra/app/credentials.css deve ter 0 shorthands font:<13px (encontrado: ${credentialsShorthandMicro.join(', ')})`,
+  );
+
+  const asyncPrimitivesTs = readFileSync(
+    join(repoRoot, 'apps/melodic-lab/src/app/shared/async-state-primitives.ts'),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    asyncPrimitivesTs,
+    /\banimate-(?:pulse|bounce)\b/,
+    'apps/melodic-lab/src/app/shared/async-state-primitives.ts não deve usar animate-pulse/animate-bounce (SLOP-I17)',
+  );
+  assert.ok(
+    asyncPrimitivesTs.includes('craft-skeleton'),
+    'DeferredPanelSkeleton deve usar .craft-skeleton no lugar de animate-pulse',
+  );
+
+  const fileUploadTs = readFileSync(
+    join(repoRoot, 'packages/preflight-a11y/src/lib/file-upload/arkhe-file-upload.component.ts'),
+    'utf8',
+  );
+  assert.equal(
+    fileUploadTs.includes('backdrop-blur-md'),
+    false,
+    'packages/preflight-a11y/src/lib/file-upload/arkhe-file-upload.component.ts não deve usar backdrop-blur-md',
+  );
+  const uploadMicroText = [...fileUploadTs.matchAll(/\btext-\[(\d+(?:\.\d+)?)px\]/g)]
+    .filter((m) => Number(m[1]) > 0 && Number(m[1]) < 13)
+    .map((m) => m[0]);
+  assert.deepEqual(
+    uploadMicroText,
+    [],
+    `arkhe-file-upload.component.ts não deve usar text-[<13px] (encontrado: ${uploadMicroText.join(', ')})`,
+  );
+
+  const melodicHeaderTs = readFileSync(
+    join(repoRoot, 'apps/melodic-lab/src/app/components/header.ts'),
+    'utf8',
+  );
+  assert.equal(
+    melodicHeaderTs.includes('backdrop-blur-md'),
+    false,
+    'apps/melodic-lab/src/app/components/header.ts não deve usar backdrop-blur-md',
+  );
+});
+
+function createZeroBaselineFile(dir) {
+  const baselinePath = join(dir, 'slop_baseline.json');
+  writeFileSync(
+    baselinePath,
+    JSON.stringify(
+      {
+        commit: 'fixture',
+        target: dir,
+        targets: {
+          [dir]: {
+            commit: 'fixture',
+            metrics: {
+              dtcg_banned_palette_inventory: 0,
+              dtcg_banned_semantic_refs: 0,
+              app_banned_palette_hits: 0,
+              hardcoded: 0,
+              distinct_uncontracted_hex: 0,
+              micro_text: 0,
+              tailwind_micro_text: 0,
+              dim_text: 0,
+              gradient_text: 0,
+              radius_scales_max: 0,
+              off_scale_spacing: 0,
+              transition_all: 0,
+              layout_animations: 0,
+              banned_animations: 0,
+              backdrop_blur_md: 0,
+              interactive_divs: 0,
+              focus_removed: 0,
+              competing_libs: 0,
+              sparkles: 0,
+              em_dashes: 0,
+              arrow_labels: 0,
+              cosmetic_cosplay: 0,
+              prose_exceeds_code: 0,
+              facade_surfaces: 0,
+              unverified_claims: 0,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    ) + '\n',
+    'utf8',
+  );
+  return baselinePath;
+}
+
+test('SLOP-I29 (REJECTED_COSMETIC_COSPLAY): bloqueia traffic lights macOS e partículas decorativas na primeira dobra sem falso-positivo em canvas acessível', async () => {
+  const contract = JSON.parse(readFileSync(join(pkgRoot, 'src/dtcg/dashboard-craft.tokens.json'), 'utf8'));
+  const tokensCss = readFileSync(join(pkgRoot, 'dist/tokens.css'), 'utf8');
+  const mod = await import(new URL('../dist/index.js', import.meta.url));
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  // Contrato evaluateSlopGates: SLOP-I29 aciona REJECTED_COSMETIC_COSPLAY
+  const snap = structuredClone(collectCleanRealAppSnapshot(mod, contract, tokensCss));
+  snap.layout.cosmeticCosplayMatches = ['hero.tsx: macOS traffic lights (#ff5f56/#ffbd2e/#27c93f)'];
+  const evalRes = mod.evaluateSlopGates(snap);
+  assert.equal(evalRes.invariants.find((i) => i.id === 'SLOP-I29').rejectionCode, 'REJECTED_COSMETIC_COSPLAY');
+  assert.equal(evalRes.report.verdict, 'FAIL_STRUCTURE');
+
+  // Fixture positiva: traffic lights macOS + 26 partículas brilhantes na primeira dobra
+  const badDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-i29-bad-'));
+  try {
+    writeFileSync(
+      join(badDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(badDir, 'hero.tsx'),
+      [
+        'export function PersonalHero() {',
+        '  const glowingParticles = Array.from({ length: 26 }, (_, i) => i);',
+        '  return (',
+        '    <section className="macos-window">',
+        '      <div className="traffic-lights">',
+        '        <span style={{ background: "#ff5f56" }} />',
+        '        <span style={{ background: "#ffbd2e" }} />',
+        '        <span style={{ background: "#27c93f" }} />',
+        '      </div>',
+        '      {glowingParticles.map((p) => <span key={p} className="glow-particle" />)}',
+        '    </section>',
+        '  );',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    const badBaseline = createZeroBaselineFile(badDir);
+
+    const strictRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${badDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(strictRes.status, 0, 'SLOP-I29 deve falhar em --strict diante de traffic lights macOS e 26 partículas decorativas');
+    assert.match(`${strictRes.stdout}\n${strictRes.stderr}`, /REJECTED_COSMETIC_COSPLAY/, 'Saída --strict deve acusar REJECTED_COSMETIC_COSPLAY');
+    assert.match(strictRes.stdout, /cosmetic_cosplay:\s*[1-9]\d*\b/, 'Relatório deve contabilizar cosmetic_cosplay > 0');
+
+    const ratchetRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${badDir}`, `--baseline=${badBaseline}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(ratchetRes.status, 0, 'SLOP-I29 deve falhar em ratchet para regressão net-new');
+    assert.match(`${ratchetRes.stdout}\n${ratchetRes.stderr}`, /cosmetic_cosplay:0->[1-9]\d*\b/, 'Ratchet deve acusar regressão em cosmetic_cosplay');
+  } finally {
+    rmSync(badDir, { recursive: true, force: true });
+  }
+
+  // Fixture negativa (legítima): canvas científico acessível com role="img" e aria-label + testes
+  const goodDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-i29-good-'));
+  try {
+    mkdirSync(join(goodDir, 'tests'), { recursive: true });
+    writeFileSync(
+      join(goodDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'visualizer.tsx'),
+      [
+        'export function AcousticVisualizer() {',
+        '  const samples = Array.from({ length: 32 }, (_, i) => i * 0.1);',
+        '  return <canvas role="img" aria-label="Espectro acústico medido" data-samples={samples.length} />;',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'tests/visualizer.test.mjs'),
+      'import assert from "node:assert/strict"; assert.equal(1 + 1, 2);\n',
+      'utf8',
+    );
+    const goodBaseline = createZeroBaselineFile(goodDir);
+
+    const strictGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${goodDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(strictGood.status, 0, `Caso legítimo SLOP-I29 não deve gerar falso-positivo: ${strictGood.stdout}\n${strictGood.stderr}`);
+    assert.match(strictGood.stdout, /cosmetic_cosplay:\s*0\b/);
+
+    const ratchetGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${goodDir}`, `--baseline=${goodBaseline}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(ratchetGood.status, 0, `Caso legítimo SLOP-I29 deve passar em ratchet: ${ratchetGood.stdout}\n${ratchetGood.stderr}`);
+  } finally {
+    rmSync(goodDir, { recursive: true, force: true });
+  }
+});
+
+test('SLOP-I30 (REJECTED_PROSE_EXCEEDS_CODE): bloqueia README maior que código executável sem testes e aprova pacote balanceado com testes', async () => {
+  const contract = JSON.parse(readFileSync(join(pkgRoot, 'src/dtcg/dashboard-craft.tokens.json'), 'utf8'));
+  const tokensCss = readFileSync(join(pkgRoot, 'dist/tokens.css'), 'utf8');
+  const mod = await import(new URL('../dist/index.js', import.meta.url));
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  // Contrato evaluateSlopGates: SLOP-I30 aciona REJECTED_PROSE_EXCEEDS_CODE
+  const snap = structuredClone(collectCleanRealAppSnapshot(mod, contract, tokensCss));
+  snap.ownership.proseExceedsCodeMatches = ['README.md (80 LOC) > código executável (8 LOC) sem testes'];
+  const evalRes = mod.evaluateSlopGates(snap);
+  assert.equal(evalRes.invariants.find((i) => i.id === 'SLOP-I30').rejectionCode, 'REJECTED_PROSE_EXCEEDS_CODE');
+  assert.equal(evalRes.report.verdict, 'FAIL_SLOP');
+
+  // Fixture positiva: README de 45 linhas vs 3 linhas de código e 0 testes
+  const badDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-i30-bad-'));
+  try {
+    const bloatedReadme = Array.from({ length: 45 }, (_, i) => `Linha de manifesto arquitetural ${i + 1} sem código correspondente.`).join('\n') + '\n';
+    writeFileSync(join(badDir, 'README.md'), bloatedReadme, 'utf8');
+    writeFileSync(join(badDir, 'index.ts'), 'export function ping() {\n  return "ok";\n}\n', 'utf8');
+    writeFileSync(
+      join(badDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    const badBaseline = createZeroBaselineFile(badDir);
+
+    const strictRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${badDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(strictRes.status, 0, 'SLOP-I30 deve falhar em --strict quando README LOC > código executável LOC sem testes');
+    assert.match(`${strictRes.stdout}\n${strictRes.stderr}`, /REJECTED_PROSE_EXCEEDS_CODE/, 'Saída --strict deve acusar REJECTED_PROSE_EXCEEDS_CODE');
+    assert.match(strictRes.stdout, /prose_exceeds_code:\s*1\b/);
+
+    const ratchetRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${badDir}`, `--baseline=${badBaseline}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(ratchetRes.status, 0, 'SLOP-I30 deve falhar em ratchet para README inflado net-new');
+    assert.match(`${ratchetRes.stdout}\n${ratchetRes.stderr}`, /prose_exceeds_code:0->1\b/);
+  } finally {
+    rmSync(badDir, { recursive: true, force: true });
+  }
+
+  // Fixture negativa (legítima): README conciso + código real + testes executáveis
+  const goodDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-i30-good-'));
+  try {
+    mkdirSync(join(goodDir, 'tests'), { recursive: true });
+    writeFileSync(join(goodDir, 'README.md'), '# Módulo utilitário\n\nSoma determinística com teste.\n', 'utf8');
+    writeFileSync(
+      join(goodDir, 'index.ts'),
+      [
+        'export function sum(values: number[]): number {',
+        '  let total = 0;',
+        '  for (const v of values) {',
+        '    total += v;',
+        '  }',
+        '  return total;',
+        '}',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'tests/index.test.mjs'),
+      'import assert from "node:assert/strict";\nassert.equal(1 + 2, 3);\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    const goodBaseline = createZeroBaselineFile(goodDir);
+
+    const strictGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${goodDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(strictGood.status, 0, `Caso legítimo SLOP-I30 não deve gerar falso-positivo: ${strictGood.stdout}\n${strictGood.stderr}`);
+    assert.match(strictGood.stdout, /prose_exceeds_code:\s*0\b/);
+
+    const ratchetGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${goodDir}`, `--baseline=${goodBaseline}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(ratchetGood.status, 0);
+  } finally {
+    rmSync(goodDir, { recursive: true, force: true });
+  }
+});
+
+test('SLOP-I31 (REJECTED_FACADE_SURFACE): bloqueia catálogo estático inflado de modelos, scaffolds decorativos e wrapper sem consumidor/teste', async () => {
+  const contract = JSON.parse(readFileSync(join(pkgRoot, 'src/dtcg/dashboard-craft.tokens.json'), 'utf8'));
+  const tokensCss = readFileSync(join(pkgRoot, 'dist/tokens.css'), 'utf8');
+  const mod = await import(new URL('../dist/index.js', import.meta.url));
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  // Contrato evaluateSlopGates: SLOP-I31 aciona REJECTED_FACADE_SURFACE
+  const snap = structuredClone(collectCleanRealAppSnapshot(mod, contract, tokensCss));
+  snap.fragmentation.facadeSurfaceMatches = ['chat.tsx: catálogo estático inflado com 30 modelos sem backend/teste'];
+  const evalRes = mod.evaluateSlopGates(snap);
+  assert.equal(evalRes.invariants.find((i) => i.id === 'SLOP-I31').rejectionCode, 'REJECTED_FACADE_SURFACE');
+  assert.equal(evalRes.report.verdict, 'FAIL_SLOP');
+
+  // Fixture positiva: lista estática de 30 modelos + jogo Three.js de fase única + 8 agentes em todo list + wrapper PDF-only + módulo órfão
+  const badDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-i31-bad-'));
+  try {
+    mkdirSync(join(badDir, 'src/components'), { recursive: true });
+    writeFileSync(
+      join(badDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    const modelEntries = Array.from({ length: 30 }, (_, i) => `"model-${i + 1}"`).join(', ');
+    writeFileSync(
+      join(badDir, 'src/chat-facade.tsx'),
+      `export const chatModels = [${modelEntries}];\nexport function ChatPicker() { return <select>{chatModels.map((m) => <option key={m}>{m}</option>)}</select>; }\n`,
+      'utf8',
+    );
+    writeFileSync(
+      join(badDir, 'src/game-scaffold.ts'),
+      'import * as THREE from "three";\nexport function startGame() { const scene = new THREE.Scene(); const level1 = true; return { scene, level1 }; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(badDir, 'src/todo-agents.ts'),
+      'export const agents = ["planner", "coder", "critic", "qa", "pm", "designer", "ops", "auditor"];\nexport function runTodoAgents(todoList: string[]) { return { agents, todoList }; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(badDir, 'src/pdf-reader.tsx'),
+      'export function PdfPaperReader() { const uploadPdf = (file: File) => file.name; return <input type="file" accept=".pdf" aria-label="Enviar PDF" onChange={(e) => uploadPdf(e.target.files![0])} />; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(badDir, 'src/components/orphan-wrapper.tsx'),
+      'export function OrphanCampusWidget() { return <section>Sem consumidor nem teste</section>; }\n',
+      'utf8',
+    );
+    const badBaseline = createZeroBaselineFile(badDir);
+
+    const strictRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${badDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(strictRes.status, 0, 'SLOP-I31 deve falhar em --strict diante de superfícies de fachada');
+    assert.match(`${strictRes.stdout}\n${strictRes.stderr}`, /REJECTED_FACADE_SURFACE/, 'Saída --strict deve acusar REJECTED_FACADE_SURFACE');
+    assert.match(strictRes.stdout, /facade_surfaces:\s*[4-9]\d*\b/, 'Deve detectar múltiplas violações de fachada (catálogo estático, Three.js fase única, 8 agentes todo, PDF-only e módulo órfão)');
+
+    const ratchetRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${badDir}`, `--baseline=${badBaseline}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(ratchetRes.status, 0, 'SLOP-I31 deve falhar em ratchet para superfícies de fachada net-new');
+    assert.match(`${ratchetRes.stdout}\n${ratchetRes.stderr}`, /facade_surfaces:0->[4-9]\d*\b/);
+  } finally {
+    rmSync(badDir, { recursive: true, force: true });
+  }
+
+  // Fixture negativa (legítima): componente consumido + catálogo enxuto alimentado por endpoint + teste executável
+  const goodDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-i31-good-'));
+  try {
+    mkdirSync(join(goodDir, 'src/components'), { recursive: true });
+    mkdirSync(join(goodDir, 'tests'), { recursive: true });
+    writeFileSync(
+      join(goodDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'src/components/model-selector.tsx'),
+      'export function ModelSelector({ models }: { models: string[] }) { return <select aria-label="Modelo">{models.map((m) => <option key={m}>{m}</option>)}</select>; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'src/app.tsx'),
+      'import { ModelSelector } from "./components/model-selector";\nexport async function App() { const models = await fetch("/api/models").then((r) => r.json()); return <ModelSelector models={models} />; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'tests/model-selector.test.mjs'),
+      'import assert from "node:assert/strict";\nassert.ok(true);\n',
+      'utf8',
+    );
+    const goodBaseline = createZeroBaselineFile(goodDir);
+
+    const strictGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${goodDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(strictGood.status, 0, `Caso legítimo SLOP-I31 não deve gerar falso-positivo: ${strictGood.stdout}\n${strictGood.stderr}`);
+    assert.match(strictGood.stdout, /facade_surfaces:\s*0\b/);
+
+    const ratchetGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${goodDir}`, `--baseline=${goodBaseline}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(ratchetGood.status, 0);
+  } finally {
+    rmSync(goodDir, { recursive: true, force: true });
+  }
+});
+
+test('SLOP-I32 (REJECTED_UNVERIFIED_CLAIM): bloqueia retorno 3000% em backtest e slogans sem evidência e aprova métricas com artefato reproduzível', async () => {
+  const contract = JSON.parse(readFileSync(join(pkgRoot, 'src/dtcg/dashboard-craft.tokens.json'), 'utf8'));
+  const tokensCss = readFileSync(join(pkgRoot, 'dist/tokens.css'), 'utf8');
+  const mod = await import(new URL('../dist/index.js', import.meta.url));
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  // Contrato evaluateSlopGates: SLOP-I32 aciona REJECTED_UNVERIFIED_CLAIM
+  const snap = structuredClone(collectCleanRealAppSnapshot(mod, contract, tokensCss));
+  snap.ownership.unverifiedClaimMatches = ['landing.tsx: 3000% retorno anualizado no backtest sem artefato reproduzível'];
+  const evalRes = mod.evaluateSlopGates(snap);
+  assert.equal(evalRes.invariants.find((i) => i.id === 'SLOP-I32').rejectionCode, 'REJECTED_UNVERIFIED_CLAIM');
+  assert.equal(evalRes.report.verdict, 'FAIL_SLOP');
+
+  // Fixture positiva: backtest 3000% + "beats Tailwind" + "replaces your OS" sem artefato reproduzível
+  const badDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-i32-bad-'));
+  try {
+    mkdirSync(join(badDir, 'tests'), { recursive: true });
+    writeFileSync(
+      join(badDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(badDir, 'landing.tsx'),
+      [
+        'export function HypeLanding() {',
+        '  return (',
+        '    <main>',
+        '      <h1>UI Kit that beats Tailwind and replaces your OS</h1>',
+        '      <p>AI crypto trading bot with 3000% annualized return in backtest.</p>',
+        '    </main>',
+        '  );',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(badDir, 'tests/landing.test.mjs'),
+      'import assert from "node:assert/strict"; assert.ok(true);\n',
+      'utf8',
+    );
+    const badBaseline = createZeroBaselineFile(badDir);
+
+    const strictRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${badDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(strictRes.status, 0, 'SLOP-I32 deve falhar em --strict diante de alegações não verificadas');
+    assert.match(`${strictRes.stdout}\n${strictRes.stderr}`, /REJECTED_UNVERIFIED_CLAIM/, 'Saída --strict deve acusar REJECTED_UNVERIFIED_CLAIM');
+    assert.match(strictRes.stdout, /unverified_claims:\s*[3-9]\d*\b/, 'Deve contabilizar as 3 alegações não verificadas (beats Tailwind, replaces your OS, 3000% backtest)');
+
+    const ratchetRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${badDir}`, `--baseline=${badBaseline}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.notEqual(ratchetRes.status, 0, 'SLOP-I32 deve falhar em ratchet para alegações não verificadas net-new');
+    assert.match(`${ratchetRes.stdout}\n${ratchetRes.stderr}`, /unverified_claims:0->[3-9]\d*\b/);
+  } finally {
+    rmSync(badDir, { recursive: true, force: true });
+  }
+
+  // Fixture negativa (legítima): métrica técnica acompanhada de referência a artefato reproduzível
+  const goodDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-i32-good-'));
+  try {
+    mkdirSync(join(goodDir, 'tests'), { recursive: true });
+    writeFileSync(
+      join(goodDir, 'styles.css'),
+      '@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'metrics.tsx'),
+      [
+        'export function VerifiedMetrics() {',
+        '  return (',
+        '    <section>',
+        '      <p>Latência p99 medida em 18ms (evidência reproduzível em evidence/latency-report.json, sha256: 0xabc123).</p>',
+        '      <p>Cobertura de testes: 98% verificada no relatório audit_report.yaml.</p>',
+        '    </section>',
+        '  );',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(goodDir, 'tests/metrics.test.mjs'),
+      'import assert from "node:assert/strict"; assert.ok(true);\n',
+      'utf8',
+    );
+    const goodBaseline = createZeroBaselineFile(goodDir);
+
+    const strictGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--strict', '--skip-build', `--target=${goodDir}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(strictGood.status, 0, `Caso legítimo SLOP-I32 não deve gerar falso-positivo: ${strictGood.stdout}\n${strictGood.stderr}`);
+    assert.match(strictGood.stdout, /unverified_claims:\s*0\b/);
+
+    const ratchetGood = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${goodDir}`, `--baseline=${goodBaseline}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    assert.equal(ratchetGood.status, 0);
+  } finally {
+    rmSync(goodDir, { recursive: true, force: true });
+  }
 });

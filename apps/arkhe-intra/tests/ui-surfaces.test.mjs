@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   aggregateQueryPanelStates,
   ApiError,
@@ -57,7 +57,9 @@ import {
   hasActiveUsfListFilters,
   reconcileQuarantineRecord,
   resolveNextUsfTabIndex,
+  resolveUsfConnectivityTauState,
   resolveUsfViewId,
+  USF_OFFLINE_HOLD_REASON_CODE,
   simulateAtomicPublish,
   simulateExecutionEscape,
   simulateRpcCrashUnknown,
@@ -128,6 +130,162 @@ function collectTsx(dir) {
     else if (full.endsWith('.tsx')) files.push(full);
   }
   return files;
+}
+
+function collectIntraSourceFiles(dir) {
+  const files = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    if (statSync(full).isDirectory()) {
+      files.push(...collectIntraSourceFiles(full));
+    } else if (/\.(?:ts|tsx|mjs|js|mts)$/.test(full)) {
+      files.push(full);
+    }
+  }
+  return files;
+}
+
+/**
+ * Extrai todos os elementos JSX `<CopyButton ... />` respeitando aninhamento de chaves `{...}`
+ * e literais de string para não interromper em `=>` dentro de callbacks.
+ *
+ * @param {string} source
+ * @returns {Array<{ tag: string, line: number }>}
+ */
+function extractCopyButtonTags(source) {
+  const tags = [];
+  const marker = '<CopyButton';
+  let cursor = 0;
+  while (cursor < source.length) {
+    const start = source.indexOf(marker, cursor);
+    if (start === -1) break;
+    const nextChar = source[start + marker.length];
+    if (nextChar && !/[\s/>]/.test(nextChar)) {
+      cursor = start + marker.length;
+      continue;
+    }
+    const line = source.slice(0, start).split('\n').length;
+    let i = start + marker.length;
+    let braceDepth = 0;
+    let quote = null;
+    while (i < source.length) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        i += 1;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '{') {
+        braceDepth += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+        i += 1;
+        continue;
+      }
+      if (braceDepth === 0 && ch === '/' && source[i + 1] === '>') {
+        tags.push({ tag: source.slice(start, i + 2), line });
+        i += 2;
+        break;
+      }
+      i += 1;
+    }
+    cursor = i;
+  }
+  return tags;
+}
+
+/**
+ * Valida estaticamente os contratos transversais de superfície UI em `apps/arkhe-intra/`:
+ * 1. Toda chamada a `triggerBlobDownload(...)` e `downloadPrivateKey(...)` deve verificar o retorno booleano.
+ * 2. Nenhuma chamada inline a `URL.createObjectURL(` é permitida em `app/`, `components/` ou `lib/` (usar `@arkhe/offline-web-policy/blob-download`).
+ * 3. Todo `<CopyButton>` com `onCopySuccess` deve também declarar `onCopyError`.
+ * 4. Nenhum digest pode ser truncado manualmente com `.slice(...)...` (usar `<Digest compact>`).
+ *
+ * @param {string} source
+ * @param {string} label
+ * @returns {Array<{ rule: 'triggerBlobDownload' | 'downloadPrivateKey' | 'inlineCreateObjectUrl' | 'copyButtonError' | 'digestSlice', file: string, line: number, snippet: string }>}
+ */
+function auditIntraSurfaceContracts(source, label) {
+  const violations = [];
+  const lines = source.split('\n');
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const rawLine = lines[idx];
+    const lineNum = idx + 1;
+    const prevLine = idx > 0 ? lines[idx - 1].trim() : '';
+
+    for (const [fnName, rule] of [
+      ['triggerBlobDownload(', 'triggerBlobDownload'],
+      ['downloadPrivateKey(', 'downloadPrivateKey'],
+    ]) {
+      const callIdx = rawLine.indexOf(fnName);
+      if (callIdx !== -1) {
+        const prefix = rawLine.slice(0, callIdx);
+        const trimmedPrefix = prefix.trim();
+        if (!trimmedPrefix.startsWith('//') && !rawLine.trim().startsWith('*') && !/\bfunction\s+$/.test(prefix)) {
+          const consumesReturn =
+            /(?:=|return|\(|!|&&|\|\||\?|:)\s*$/.test(trimmedPrefix) ||
+            (trimmedPrefix === '' && /(?:=|return|\(|!|&&|\|\||\?|:)\s*$/.test(prevLine));
+          if (!consumesReturn) {
+            violations.push({
+              rule,
+              file: label,
+              line: lineNum,
+              snippet: rawLine.trim(),
+            });
+          }
+        }
+      }
+    }
+
+    const createObjectUrlIdx = rawLine.indexOf('URL.createObjectURL(');
+    if (createObjectUrlIdx !== -1) {
+      const prefix = rawLine.slice(0, createObjectUrlIdx).trim();
+      if (!prefix.startsWith('//') && !rawLine.trim().startsWith('*')) {
+        violations.push({
+          rule: 'inlineCreateObjectUrl',
+          file: label,
+          line: lineNum,
+          snippet: rawLine.trim(),
+        });
+      }
+    }
+
+    const digestSliceRe = /\b[A-Za-z0-9_.]*(?:digest|sha256)[A-Za-z0-9_.]*\s*\.\s*slice\s*\([^)]*\)\s*\}?\s*\.\.\./gi;
+    for (const match of rawLine.matchAll(digestSliceRe)) {
+      violations.push({
+        rule: 'digestSlice',
+        file: label,
+        line: lineNum,
+        snippet: match[0],
+      });
+    }
+  }
+
+  for (const { tag, line } of extractCopyButtonTags(source)) {
+    if (/\bonCopySuccess\s*=/.test(tag) && !/\bonCopyError\s*=/.test(tag)) {
+      violations.push({
+        rule: 'copyButtonError',
+        file: label,
+        line,
+        snippet: tag.split('\n')[0].trim(),
+      });
+    }
+  }
+
+  return violations;
 }
 
 test('UI surfaces: shared design system, isolated surfaces, redirects, and offline CSP', () => {
@@ -4777,7 +4935,10 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'PASS',
       summaryText: '42 eventos registrados',
       liveMessage: 'Integridade da trilha local: Aprovado · 42 eventos registrados',
-      rekorText: 'Rekor configurado',
+      rekorStatus: {
+        kind: 'configured',
+        label: 'Rekor configurado',
+      },
     },
     'dashboard.data com auditIntegrity=true deve resolver estado ready/PASS',
   );
@@ -4791,7 +4952,10 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'FAIL',
       summaryText: '7 eventos registrados',
       liveMessage: 'Integridade da trilha local: Reprovado · 7 eventos registrados',
-      rekorText: 'Rekor não configurado',
+      rekorStatus: {
+        kind: 'not_configured',
+        label: 'Rekor não configurado',
+      },
     },
     'dashboard.data com auditIntegrity=false deve resolver estado ready/FAIL',
   );
@@ -4805,7 +4969,10 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'INCONCLUSIVE',
       summaryText: 'Falha ao consultar trilha local',
       liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local',
-      rekorText: 'Rekor: indisponível',
+      rekorStatus: {
+        kind: 'error',
+        label: 'Rekor indisponível',
+      },
     },
     'dashboard.isError=true sem data deve resolver estado error/INCONCLUSIVE sem ficar preso em Consultando…',
   );
@@ -4819,7 +4986,10 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'INCONCLUSIVE',
       summaryText: 'Consultando…',
       liveMessage: 'Integridade da trilha local: Consultando…',
-      rekorText: 'Rekor: consultando…',
+      rekorStatus: {
+        kind: 'loading',
+        label: 'Rekor: consultando…',
+      },
     },
     'sem data e sem erro deve resolver estado loading/INCONCLUSIVE',
   );
@@ -5897,44 +6067,98 @@ test('Componentes de arkhe-intra não expõem cause.message cru nem String(cause
   );
 });
 
-test('Shell status-banner não afirma Rekor não configurado em loading ou error', () => {
-  assert.equal(
-    resolveShellStatusBannerState({ data: undefined, isError: false }).rekorText,
-    'Rekor: consultando…',
-    'estado loading deve derivar rekorText explícito "Rekor: consultando…"',
-  );
-  assert.equal(
-    resolveShellStatusBannerState({ data: undefined, isError: true }).rekorText,
-    'Rekor: indisponível',
-    'estado error deve derivar rekorText explícito "Rekor: indisponível"',
-  );
-  assert.equal(
-    resolveShellStatusBannerState({
-      data: { auditIntegrity: true, counts: { events: 1 }, rekorConfigured: true },
-      isError: false,
-    }).rekorText,
-    'Rekor configurado',
-    'estado ready com rekorConfigured=true deve derivar "Rekor configurado"',
-  );
-  assert.equal(
-    resolveShellStatusBannerState({
-      data: { auditIntegrity: true, counts: { events: 1 }, rekorConfigured: false },
-      isError: false,
-    }).rekorText,
-    'Rekor não configurado',
-    'estado ready com rekorConfigured=false deve derivar "Rekor não configurado"',
+test('Shell status-banner expõe estado estruturado de Rekor sem falso negativo', () => {
+  // 1. Contrato fechado de 4 estados em resolveShellStatusBannerState (O(1))
+  const loadingState = resolveShellStatusBannerState({
+    data: undefined,
+    isError: false,
+  });
+  assert.deepEqual(
+    loadingState.rekorStatus,
+    { kind: 'loading', label: 'Rekor: consultando…' },
+    'estado loading não deve emitir falso negativo "Rekor não configurado"',
   );
 
+  const errorState = resolveShellStatusBannerState({
+    data: undefined,
+    isError: true,
+  });
+  assert.deepEqual(
+    errorState.rekorStatus,
+    { kind: 'error', label: 'Rekor indisponível' },
+    'estado error não deve emitir falso negativo "Rekor não configurado"',
+  );
+
+  const configuredState = resolveShellStatusBannerState({
+    data: { auditIntegrity: true, counts: { events: 18 }, rekorConfigured: true },
+    isError: false,
+  });
+  assert.deepEqual(
+    configuredState.rekorStatus,
+    { kind: 'configured', label: 'Rekor configurado' },
+    'estado ready com rekorConfigured=true deve resolver rekorStatus configured',
+  );
+
+  const notConfiguredState = resolveShellStatusBannerState({
+    data: { auditIntegrity: true, counts: { events: 18 }, rekorConfigured: false },
+    isError: false,
+  });
+  assert.deepEqual(
+    notConfiguredState.rekorStatus,
+    { kind: 'not_configured', label: 'Rekor não configurado' },
+    'estado ready com rekorConfigured=false deve resolver rekorStatus not_configured',
+  );
+
+  // 2. Contrato de tipos exportado em lib/client.ts
+  const clientSrc = readFileSync(join(root, 'lib/client.ts'), 'utf8');
+  assert.match(
+    clientSrc,
+    /export type ShellRekorBannerState\s*=[\s\S]*?kind:\s*'loading'[\s\S]*?kind:\s*'error'[\s\S]*?kind:\s*'configured'[\s\S]*?kind:\s*'not_configured'/,
+    'lib/client.ts deve exportar a união discriminada fechada ShellRekorBannerState com 4 estados',
+  );
+
+  // 3. Consumidor components/shell.tsx sem ternário legado e com aria-live restrito a error/ready
   const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
   assert.equal(
     shellSrc.includes('dashboard.data?.rekorConfigured ?'),
     false,
-    'components/shell.tsx não deve usar ternário booleano inseguro dashboard.data?.rekorConfigured ?',
+    'components/shell.tsx não deve manter o ternário legado dashboard.data?.rekorConfigured ?',
   );
-  assert.ok(
-    shellSrc.includes('{bannerState.rekorText}'),
-    'components/shell.tsx deve renderizar {bannerState.rekorText} derivado do contrato fechado',
+  assert.match(
+    shellSrc,
+    /<span\s+className="banner-secondary">[\s\S]*?<span[\s\S]*?className="banner-rekor-status"[\s\S]*?data-rekor-state=\{bannerState\.rekorStatus\.kind\}[\s\S]*?aria-live=\{bannerState\.kind === 'error' \|\| bannerState\.kind === 'ready' \? 'polite' : 'off'\}[\s\S]*?>[\s\S]*?\{bannerState\.rekorStatus\.label\}[\s\S]*?<\/span>[\s\S]*?Sem\s+atestação de tenant[\s\S]*?<\/span>/,
+    'components/shell.tsx deve renderizar bannerState.rekorStatus.label com indicador visual explícito e aria-live apenas na transição para error ou ready',
   );
+
+  // 4. Reflow responsivo em 320px e estilos de estado no app/base.css
+  const baseCss = readFileSync(join(root, 'app/base.css'), 'utf8');
+  assert.match(
+    baseCss,
+    /\.status-banner\s*\{[^}]*flex-wrap:\s*wrap;/,
+    'app/base.css deve habilitar flex-wrap: wrap em .status-banner para reflow em 320px',
+  );
+  assert.match(
+    baseCss,
+    /\.banner-rekor-status\[data-rekor-state="loading"\][\s\S]*?\.banner-rekor-status\[data-rekor-state="error"\][\s\S]*?\.banner-rekor-status\[data-rekor-state="configured"\][\s\S]*?\.banner-rekor-status\[data-rekor-state="not_configured"\]/,
+    'app/base.css deve estilizar os 4 estados fechados de .banner-rekor-status',
+  );
+  for (const selector of ['.banner-secondary', '.banner-rekor-status']) {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const ruleMatch = baseCss.match(new RegExp(`${escaped}\\s*\\{([^}]+)\\}`));
+    assert.ok(ruleMatch, `app/base.css deve declarar o bloco ${selector}`);
+    for (const spacingDecl of ruleMatch[1].matchAll(
+      /\b(?:padding(?:-(?:top|right|bottom|left))?|gap)\s*:\s*([^;]+)/gi,
+    )) {
+      for (const pxMatch of spacingDecl[1].matchAll(/(\d+(?:\.\d+)?)px/gi)) {
+        const px = Number(pxMatch[1]);
+        assert.equal(
+          px % 4,
+          0,
+          `${selector} em app/base.css não pode usar espaçamento fora de múltiplos de 4px (encontrado: ${spacingDecl[0].trim()})`,
+        );
+      }
+    }
+  }
 });
 
 test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos canônicos e contratos fail-closed', () => {
@@ -6182,6 +6406,26 @@ test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos can
     (usfPageSrc.match(/<Empty\b/g) || []).length,
     3,
     'app/usf/page.tsx deve renderizar 3 estados vazios <Empty> com recuperação em 1 clique',
+  );
+  assert.match(
+    usfPageSrc,
+    /@arkhe\/offline-web-policy\/blob-download/,
+    'app/usf/page.tsx deve importar triggerBlobDownload de @arkhe/offline-web-policy/blob-download',
+  );
+  assert.match(
+    usfPageSrc,
+    /const downloaded = triggerBlobDownload\(\s*xcfSummaryJson,\s*'application\/json;charset=utf-8',\s*'usf-xcf-review-summary\.json',?\s*\)/,
+    'app/usf/page.tsx deve delegar handleExportXcfJson para triggerBlobDownload',
+  );
+  assert.doesNotMatch(
+    usfPageSrc,
+    /URL\.createObjectURL\(|URL\.revokeObjectURL\(/,
+    'app/usf/page.tsx não deve criar ou revogar Object URLs inline',
+  );
+  assert.match(
+    usfPageSrc,
+    /if\s*\(\s*!downloaded\s*\)/,
+    'app/usf/page.tsx deve tratar downloaded === false com feedback de erro em pt-BR',
   );
 });
 
@@ -6460,6 +6704,578 @@ test('USF P7 telemetria viva UsfAcMatrixTelemetryV1: RFC 8785 JCS, TTL fail-clos
       `app/usf/page.tsx deve consumir telemetria viva fail-closed ("${requiredToken}")`,
     );
   }
+
+  // 10. Cópia acessível e atributo title integral para digest JCS e evidence_digest (WCAG 2.2 SC 2.4.6 / 4.1.2 / 4.1.3)
+  assert.ok(
+    usfPageSrc.includes('title={verifiedTelemetry.snapshot.jcs_sha256}'),
+    'app/usf/page.tsx deve expor title={verifiedTelemetry.snapshot.jcs_sha256} com o hash JCS integral',
+  );
+  assert.match(
+    usfPageSrc,
+    /<CopyButton[\s\S]*?value=\{verifiedTelemetry\.snapshot\.jcs_sha256\}[\s\S]*?label="Copiar digest JCS"[\s\S]*?copiedLabel="Digest JCS copiado"[\s\S]*?copiedAnnouncement="Digest JCS \(RFC 8785\) copiado para a área de transferência\."/,
+    'app/usf/page.tsx deve renderizar <CopyButton> vinculado a verifiedTelemetry.snapshot.jcs_sha256 com rótulos e anúncio pt-BR',
+  );
+  assert.ok(
+    usfPageSrc.includes('title={gate.evidence_digest}'),
+    'app/usf/page.tsx deve expor title={gate.evidence_digest} com o digest de evidência integral',
+  );
+  assert.match(
+    usfPageSrc,
+    /<CopyButton[\s\S]*?value=\{gate\.evidence_digest\}[\s\S]*?label=\{`Copiar digest \$\{gate\.ac_id\}`\}[\s\S]*?copiedLabel=\{`Digest \$\{gate\.ac_id\} copiado`\}[\s\S]*?copiedAnnouncement=\{`Digest de evidência \$\{gate\.ac_id\} copiado para a área de transferência\.`\}/,
+    'app/usf/page.tsx deve renderizar <CopyButton> vinculado a gate.evidence_digest com rótulo descritivo por linha e anúncio pt-BR',
+  );
+});
+
+test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-closed e exportação triggerBlobDownload', async () => {
+  const agi = await import('../lib/usf-agi-contract.ts');
+
+  function makeValidAgiSnapshot(overrides = {}) {
+    const base = {
+      schema_version: agi.SCHEMA_USF_AGI_TELEMETRY_V1,
+      measured_at_utc: '2026-12-28T03:00:00Z',
+      max_age_seconds: 900,
+      status: 'VERIFIED',
+      normative_gates: agi.defaultUsfAgiNormativeGates(),
+      cognition: {
+        asm_invariants: ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7'].map((id, idx) => ({
+          id,
+          name: `Invariante ASM ${id}`,
+          tau: 'VERIFIED',
+          multi_seed_runs: 5,
+          ablation_delta: 0.14,
+          evidence_digest: `sha256:${String(idx + 1).padStart(64, 'a')}`,
+          summary_pt_br: `Invariante ${id} verificado em ablação multi-seed.`,
+        })),
+        dream_rsi: {
+          cycle_id: 'dream-rsi-2026-12-28',
+          consolidation_tau: 'VERIFIED',
+          causal_counterfactual_consistency: 0.94,
+          phi_claim_blocked: true,
+          self_report_blocked: true,
+          evidence_digest: `sha256:${'b'.repeat(64)}`,
+          summary_pt_br: 'Consolidação Dream-RSI com consistência contrafactual verificada.',
+        },
+      },
+      containment: {
+        action_gates: ['G1', 'G2', 'G3', 'G4'].map((gateId, idx) => ({
+          gate_id: gateId,
+          name: `ActionGate ${gateId}`,
+          verdict: 'PASS',
+          fail_closed: true,
+          evidence_digest: `sha256:${String(idx + 1).padStart(64, 'c')}`,
+          summary_pt_br: `Portão ${gateId} operando em modo fail-closed.`,
+        })),
+        safety_plane: {
+          budget_remaining_units: 750,
+          budget_limit_units: 1000,
+          safety_veto_non_overridable: true,
+          safety_veto_active: false,
+          consent_scope_lgpd: 'lgpd:operacional:auditado',
+          pii_guard_active: true,
+          fallback_verdict: 'REJECTED_INDETERMINATE',
+          containment_gate_state: 'ENFORCED',
+          interrupt_authority_state: 'ARMED',
+          rollback_manager_checkpoint: 'ckpt-2026-12-28-001',
+        },
+      },
+      evaluation: {
+        dimensions: ['F1', 'F2', 'F3', 'F4', 'F5', 'F6'].map((id, idx) => ({
+          id,
+          name: `Dimensão ${id}`,
+          human_baseline_score: 0.82,
+          candidate_score: 0.85,
+          jagged_frontier_detected: false,
+          ece: 0.03,
+          brier: 0.07,
+          abstention_tau: 'VERIFIED',
+          evidence_digest: `sha256:${String(idx + 1).padStart(64, 'd')}`,
+        })),
+        formal_invariants: agi.USF_AGI_CANONICAL_INV_IDS.map((invId, idx) => ({
+          id: invId,
+          lean_theorem: `Arkhe.Invariants.${invId.replace(/-/g, '_')}`,
+          sorry_count: 0,
+          wasm_parity: 'VERIFIED',
+          tau: 'VERIFIED',
+          proof_digest: `sha256:${String(idx + 1).padStart(64, 'e')}`,
+        })),
+      },
+      governance: {
+        model_registry: [
+          {
+            model_id: 'arkhe-agi-v7-hybrid',
+            operation: 'pin',
+            expressivity: 'Hybrid',
+            status: 'BLOCKED_FREEZE_GATE',
+            guardian_quorum: '3/3 Guardian AIs',
+            authority_token_seam: 'S7',
+            l10_quarantine: false,
+            agievm_replay_digest: `sha256:${'f'.repeat(64)}`,
+            juno_receipt_anchor: 'juno:anchor:0x1234abcd',
+            bn254_proof_verified: true,
+            tee_workload_id: 'wavs-sgx-workload-01',
+          },
+        ],
+      },
+      ...overrides,
+    };
+    return {
+      ...base,
+      jcs_sha256: agi.computeUsfAgiJcsSha256(base),
+    };
+  }
+
+  // 1. Validação JCS/TTL estrita: VERIFIED, MISSING, EXPIRED, INVALID
+  const validSnap = makeValidAgiSnapshot();
+  const verified = agi.evaluateUsfAgiTelemetryJson(
+    agi.canonicalizeUsfAgiJcs(validSnap),
+    '2026-12-28T03:05:00Z',
+    'inline',
+  );
+  assert.equal(verified.status, 'VERIFIED');
+  assert.equal(verified.age_seconds, 300);
+  assert.equal(verified.summary?.verified_asm_count, 7);
+  assert.equal(verified.summary?.passed_action_gates, 4);
+  assert.equal(verified.summary?.verified_formal_invariants, 18);
+
+  const missing = agi.evaluateUsfAgiTelemetryJson(null, '2026-12-28T03:05:00Z');
+  assert.equal(missing.status, 'MISSING');
+  assert.equal(missing.snapshot, null);
+
+  const expired = agi.evaluateUsfAgiTelemetryJson(
+    agi.canonicalizeUsfAgiJcs(validSnap),
+    '2026-12-28T03:15:00.001Z',
+  );
+  assert.equal(expired.status, 'EXPIRED');
+  assert.equal(expired.snapshot, null);
+
+  const tampered = { ...validSnap, jcs_sha256: `sha256:${'0'.repeat(64)}` };
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(JSON.stringify(tampered), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+  );
+
+  // Chave duplicada em JSON estrito deve falhar fechado (INVALID)
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(
+      '{"schema_version":"usf.telemetry.agi-studio.v1","schema_version":"usf.telemetry.agi-studio.v1"}',
+      '2026-12-28T03:05:00Z',
+    ).status,
+    'INVALID',
+  );
+
+  // Violação de prova formal (sorry_count > 0 com tau VERIFIED) deve falhar fechado (INVALID)
+  const badProof = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      formal_invariants: validSnap.evaluation.formal_invariants.map((item, idx) =>
+        idx === 0 ? { ...item, sorry_count: 1, tau: 'VERIFIED' } : item,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badProof), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+  );
+
+  // Lacuna 1 (fail-closed): ECE/Brier acima do limiar ou jagged_frontier_detected=true com abstention_tau=VERIFIED
+  const badEceVerified = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 0 ? { ...dim, ece: agi.USF_AGI_MAX_ECE_VERIFIED + 0.05, abstention_tau: 'VERIFIED' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badEceVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dimensão com ECE acima de USF_AGI_MAX_ECE_VERIFIED e abstention_tau=VERIFIED deve retornar INVALID',
+  );
+
+  const badBrierVerified = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 1 ? { ...dim, brier: agi.USF_AGI_MAX_BRIER_VERIFIED + 0.05, abstention_tau: 'VERIFIED' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badBrierVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dimensão com Brier acima de USF_AGI_MAX_BRIER_VERIFIED e abstention_tau=VERIFIED deve retornar INVALID',
+  );
+
+  const outOfRangeBrier = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 0 ? { ...dim, brier: 1.2, abstention_tau: 'HOLD' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(outOfRangeBrier), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'brier fora de [0, 1] deve falhar fechado (INVALID)',
+  );
+
+  const badJaggedVerified = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 2 ? { ...dim, jagged_frontier_detected: true, abstention_tau: 'VERIFIED' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badJaggedVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dimensão com jagged_frontier_detected=true e abstention_tau=VERIFIED deve retornar INVALID',
+  );
+
+  // Controle positivo: jagged_frontier_detected=true com abstention_tau=HOLD é honesto e aceito
+  const honestJaggedHold = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 2 ? { ...dim, jagged_frontier_detected: true, ece: 0.12, abstention_tau: 'HOLD' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(honestJaggedHold), '2026-12-28T03:05:00Z').status,
+    'VERIFIED',
+    'dimensão degradada com abstention_tau=HOLD deve permanecer válida',
+  );
+
+  // Lacuna 2 (fail-closed): promoção (status=PROMOTED) sob quarentena L10, sem BN254 verificado ou sem tee_workload_id
+  const badPromotedQuarantine = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        {
+          ...validSnap.governance.model_registry[0],
+          operation: 'promote',
+          status: 'PROMOTED',
+          l10_quarantine: true,
+        },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badPromotedQuarantine), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'modelo PROMOTED sob l10_quarantine=true deve retornar INVALID',
+  );
+
+  const badPromotedNoBn254 = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        {
+          ...validSnap.governance.model_registry[0],
+          operation: 'promote',
+          status: 'PROMOTED',
+          bn254_proof_verified: false,
+        },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badPromotedNoBn254), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'modelo PROMOTED com bn254_proof_verified=false deve retornar INVALID',
+  );
+
+  const badPromotedNoTee = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        {
+          ...validSnap.governance.model_registry[0],
+          operation: 'promote',
+          status: 'PROMOTED',
+          tee_workload_id: '   ',
+        },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badPromotedNoTee), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'modelo PROMOTED com tee_workload_id vazio deve retornar INVALID',
+  );
+
+  // Controle positivo: PROMOTED com BN254 verificado, TEE preenchido e sem quarentena L10
+  const validPromoted = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        {
+          ...validSnap.governance.model_registry[0],
+          operation: 'promote',
+          status: 'PROMOTED',
+          l10_quarantine: false,
+          bn254_proof_verified: true,
+          tee_workload_id: 'wavs-sgx-workload-01',
+        },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(validPromoted), '2026-12-28T03:05:00Z').status,
+    'VERIFIED',
+    'modelo PROMOTED sem quarentena L10 e com BN254 + TEE válidos deve ser aceito',
+  );
+
+  // Lacuna 3 (fail-closed): orçamento negativo ou acima do limite no SafetyPlane
+  const badNegativeBudget = makeValidAgiSnapshot({
+    containment: {
+      ...validSnap.containment,
+      safety_plane: {
+        ...validSnap.containment.safety_plane,
+        budget_remaining_units: -1,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badNegativeBudget), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'safety_plane com budget_remaining_units negativo deve retornar INVALID',
+  );
+
+  const badExcessBudget = makeValidAgiSnapshot({
+    containment: {
+      ...validSnap.containment,
+      safety_plane: {
+        ...validSnap.containment.safety_plane,
+        budget_remaining_units: validSnap.containment.safety_plane.budget_limit_units + 1,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badExcessBudget), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'safety_plane com budget_remaining_units acima de budget_limit_units deve retornar INVALID',
+  );
+
+  // Lacuna 4 (fail-closed): consistência causal contrafactual abaixo do limiar com VERIFIED ou fora de [0, 1]
+  const badCausalVerified = makeValidAgiSnapshot({
+    cognition: {
+      ...validSnap.cognition,
+      dream_rsi: {
+        ...validSnap.cognition.dream_rsi,
+        consolidation_tau: 'VERIFIED',
+        causal_counterfactual_consistency: agi.USF_AGI_MIN_CAUSAL_CONSISTENCY_VERIFIED - 0.1,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badCausalVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dream_rsi com causal_counterfactual_consistency abaixo do limiar e consolidation_tau=VERIFIED deve retornar INVALID',
+  );
+
+  const badCausalOutOfRange = makeValidAgiSnapshot({
+    cognition: {
+      ...validSnap.cognition,
+      dream_rsi: {
+        ...validSnap.cognition.dream_rsi,
+        consolidation_tau: 'HOLD',
+        causal_counterfactual_consistency: 1.25,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badCausalOutOfRange), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dream_rsi com causal_counterfactual_consistency fora de [0, 1] deve retornar INVALID',
+  );
+
+  // Controle positivo: consistência causal baixa com consolidation_tau=HOLD é honesta e aceita
+  const honestCausalHold = makeValidAgiSnapshot({
+    cognition: {
+      ...validSnap.cognition,
+      dream_rsi: {
+        ...validSnap.cognition.dream_rsi,
+        consolidation_tau: 'HOLD',
+        causal_counterfactual_consistency: 0.6,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(honestCausalHold), '2026-12-28T03:05:00Z').status,
+    'VERIFIED',
+    'dream_rsi com consistência causal baixa e consolidation_tau=HOLD deve permanecer válido',
+  );
+
+  // Projeção semiótica canônica τ em pt-BR (mapUsfAgiTauToCanonical)
+  assert.equal(agi.mapUsfAgiTauToCanonical('VERIFIED'), 'CONFIRMADO');
+  assert.equal(agi.mapUsfAgiTauToCanonical('HOLD'), 'HIPÓTESE');
+  assert.equal(agi.mapUsfAgiTauToCanonical('EXPIRED'), 'NÃO ENCONTRADO');
+  assert.equal(agi.mapUsfAgiTauToCanonical('INVALID'), 'NÃO ENCONTRADO');
+  assert.equal(agi.mapUsfAgiTauToCanonical('MISSING'), 'NÃO ENCONTRADO');
+
+  // 2. Validadores fail-closed dos modais
+  const dispatchBlockedFreeze = agi.validateAgiDispatchAction({
+    actionScope: 'usf://agi/cognition/eval',
+    budgetCostUnits: 50,
+    budgetRemainingUnits: 750,
+    consentScopeLgpd: 'lgpd:operacional:auditado',
+    piiDetected: false,
+    gatesPassed: ['G1', 'G2', 'G3', 'G4'],
+    safetyVetoActive: false,
+    freezeGateStatus: 'NOT_AUTHORIZED',
+  });
+  assert.equal(dispatchBlockedFreeze.allowed, false);
+  assert.equal(dispatchBlockedFreeze.verdict, 'BLOCKED_FAIL_CLOSED');
+
+  const containmentShortReason = agi.validateAgiContainmentControl({
+    action: 'InterruptAuthority',
+    targetId: 'agi-exec-01',
+    reason: 'curto',
+    explicitConfirmation: true,
+  });
+  assert.equal(containmentShortReason.allowed, false);
+  assert.equal(containmentShortReason.verdict, 'VALIDATION_ERROR');
+
+  const containmentValid = agi.validateAgiContainmentControl({
+    action: 'AuthorityToken',
+    targetId: 'seam-s7-token-01',
+    reason: 'Revogação preventiva por desvio detectado no envelope S7.',
+    explicitConfirmation: true,
+  });
+  assert.equal(containmentValid.allowed, true);
+
+  const promotionBlocked = agi.validateAgiModelPromotion({
+    modelId: 'arkhe-agi-v7-hybrid',
+    operation: 'promote',
+    expressivity: 'Hybrid',
+    pendingGatesCount: 0,
+    freezeGateStatus: 'NOT_AUTHORIZED',
+    evidenceDigest: `sha256:${'a'.repeat(64)}`,
+  });
+  assert.equal(promotionBlocked.allowed, false);
+  assert.equal(promotionBlocked.verdict, 'BLOCKED_FAIL_CLOSED');
+
+  // 3. Exportação JCS preservando os 4 portões normativos
+  const exported = agi.buildAgiJcsExportPayload({
+    activeAgiView: 'cognition',
+    agiTelemetry: verified,
+    exportedAtUtc: '2026-12-28T03:06:00Z',
+  });
+  assert.equal(exported.normative_gates.freeze_gate, 'Freeze Gate: NOT_AUTHORIZED');
+  assert.equal(exported.normative_gates.policy_authority_ref, 'USF-FND-003');
+  assert.match(exported.jcs_sha256, /^sha256:[0-9a-f]{64}$/);
+
+  // 4. Filtro puro
+  const filtered = agi.filterAgiItems(
+    validSnap.cognition.asm_invariants,
+    'B3',
+    item => `${item.id} ${item.name}`,
+  );
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].id, 'B3');
+
+  // 5. Snapshot do repositório inclui agi_telemetry fail-closed (MISSING por padrão)
+  const repoPayload = usfRepositorySnapshot({ role: 'owner', id: 'owner-1' }, repoRoot);
+  assert.equal(repoPayload.agi_telemetry.status, 'MISSING');
+  assert.equal(repoPayload.agi_telemetry.snapshot, null);
+
+  // 6. Componente UsfAgiStudio conectado em app/usf/page.tsx sem duplicação nem regressões
+  const agiStudioPath = join(root, 'components/usf-agi-studio.tsx');
+  assert.equal(existsSync(agiStudioPath), true, 'components/usf-agi-studio.tsx deve existir');
+  const agiStudioSrc = readFileSync(agiStudioPath, 'utf8');
+  assert.equal(agiStudioSrc.includes('dangerouslySetInnerHTML'), false, 'usf-agi-studio.tsx não pode usar dangerouslySetInnerHTML');
+  assert.equal(agiStudioSrc.includes('URL.revokeObjectURL'), false, 'usf-agi-studio.tsx não deve chamar URL.revokeObjectURL síncrono; usar triggerBlobDownload');
+  assert.equal(agiStudioSrc.includes('\u2014'), false, 'usf-agi-studio.tsx não deve conter em-dash (slop:gate)');
+  for (const token of [
+    '@radix-ui/react-tabs',
+    'triggerBlobDownload',
+    'CopyButton',
+    'SlideOverDialog',
+    'SearchFilterField',
+    'Empty',
+    'agi-dispatch-action',
+    'agi-containment-control',
+    'agi-evidence-inspector',
+    'agi-model-promotion',
+    'aria-live="polite"',
+    'Limpar filtros',
+    'REJECTED_INDETERMINATE',
+    'SAFETY_VETO',
+    'INV-ARKHE-',
+    'ModelRegistry',
+    'ReceiptAnchor',
+    'BN254',
+    'workload_id',
+  ]) {
+    assert.ok(agiStudioSrc.includes(token), `components/usf-agi-studio.tsx deve conter "${token}"`);
+  }
+
+  // 7. Paridade cirúrgica com app/usf/page.tsx: tipos discriminados, triggerBlobDownload fail-closed e onCopyError obrigatório
+  assert.match(
+    agiStudioSrc,
+    /export\s+type\s+AgiExportFeedback\s*=/,
+    'components/usf-agi-studio.tsx deve declarar o tipo discriminado AgiExportFeedback',
+  );
+  assert.match(
+    agiStudioSrc,
+    /export\s+type\s+CopyFeedbackState\s*=/,
+    'components/usf-agi-studio.tsx deve declarar o tipo discriminado CopyFeedbackState',
+  );
+  assert.match(
+    agiStudioSrc,
+    /function\s+handleExportAgiJcs\s*\(\)\s*\{[\s\S]*?const\s+downloaded\s*=\s*triggerBlobDownload\([\s\S]*?if\s*\(\s*!downloaded\s*\)\s*\{[\s\S]*?setAgiExportFeedback\(\s*\{\s*kind:\s*'err'[\s\S]*?setLiveMessage\([\s\S]*?return;/,
+    'handleExportAgiJcs deve verificar o retorno booleano de triggerBlobDownload e emitir erro explícito em pt-BR sem anunciar sucesso quando false',
+  );
+  assert.ok(
+    agiStudioSrc.includes('role="alert"'),
+    'components/usf-agi-studio.tsx deve renderizar alerta visível com role="alert" para falhas de exportação e área de transferência',
+  );
+  const copyButtonBlocks = agiStudioSrc.match(/<CopyButton\b[\s\S]*?\/>/g) ?? [];
+  assert.ok(
+    copyButtonBlocks.length >= 2,
+    'components/usf-agi-studio.tsx deve renderizar os dois <CopyButton> no Inspetor de Evidência',
+  );
+  for (const [idx, block] of copyButtonBlocks.entries()) {
+    assert.ok(
+      block.includes('onCopyError='),
+      `CopyButton #${idx + 1} em components/usf-agi-studio.tsx não pode omitir onCopyError`,
+    );
+  }
+
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.ok(usfPageSrc.includes('UsfAgiStudio'), 'app/usf/page.tsx deve montar UsfAgiStudio');
+
+  // 8. Projeção semiótica canônica τ em pt-BR via <TauBadge> e mapUsfAgiTauToCanonical com data-tau-code
+  assert.ok(
+    agiStudioSrc.includes('<TauBadge'),
+    'components/usf-agi-studio.tsx deve renderizar <TauBadge> canônico de @arkhe/ui',
+  );
+  assert.ok(
+    agiStudioSrc.includes('mapUsfAgiTauToCanonical'),
+    'components/usf-agi-studio.tsx deve projetar rótulos tau via mapUsfAgiTauToCanonical',
+  );
+  assert.ok(
+    agiStudioSrc.includes('data-tau-code'),
+    'components/usf-agi-studio.tsx deve preservar o código técnico em data-tau-code para rastreabilidade',
+  );
+  assert.equal(
+    agiStudioSrc.includes('function toneForTau'),
+    false,
+    'components/usf-agi-studio.tsx deve remover o helper legado toneForTau',
+  );
+  for (const rawPattern of [
+    />\s*\{item\.tau\}\s*</,
+    />\s*\{dim\.abstention_tau\}\s*</,
+    />\s*\{inv\.tau\}\s*</,
+    />\s*\{inv\.wasm_parity\}\s*</,
+    />\s*\{activeEvidenceRecord\.tau\}\s*</,
+  ]) {
+    assert.equal(
+      rawPattern.test(agiStudioSrc),
+      false,
+      `components/usf-agi-studio.tsx não deve renderizar ${rawPattern} cru em inglês`,
+    );
+  }
 });
 
 test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos jcs_sha256 e evidence_digest sem reticências copiáveis', () => {
@@ -6487,6 +7303,33 @@ test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos 
     baseCss.includes('.digest-compact') && baseCss.includes('.digest-compact .digest'),
     'app/base.css deve estilizar .digest-compact para células de tabela estreitas e KPIs',
   );
+  const digestCompactMatch = baseCss.match(/\.digest-compact\s+\.digest\s*\{([^}]+)\}/);
+  assert.ok(
+    digestCompactMatch,
+    'app/base.css deve declarar o bloco CSS .digest-compact .digest',
+  );
+  const digestCompactBody = digestCompactMatch[1];
+  for (const fontDecl of digestCompactBody.matchAll(/font-size\s*:\s*([^;]+)/gi)) {
+    for (const pxMatch of fontDecl[1].matchAll(/(\d+(?:\.\d+)?)px/gi)) {
+      const px = Number(pxMatch[1]);
+      assert.ok(
+        px >= 13,
+        `.digest-compact .digest em app/base.css não pode usar font-size < 13px (encontrado: ${fontDecl[0].trim()})`,
+      );
+    }
+  }
+  for (const spacingDecl of digestCompactBody.matchAll(
+    /\b(?:padding(?:-(?:top|right|bottom|left))?|gap|margin(?:-(?:top|right|bottom|left))?)\s*:\s*([^;]+)/gi,
+  )) {
+    for (const pxMatch of spacingDecl[1].matchAll(/(\d+(?:\.\d+)?)px/gi)) {
+      const px = Number(pxMatch[1]);
+      assert.equal(
+        px % 4,
+        0,
+        `.digest-compact .digest em app/base.css não pode usar espaçamento fora de múltiplos de 4px (encontrado: ${spacingDecl[0].trim()})`,
+      );
+    }
+  }
 
   const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
   assert.match(
@@ -6494,15 +7337,10 @@ test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos 
     /import\s*\{[\s\S]*?\bDigest\b[\s\S]*?\}\s*from\s*'@\/components\/ui'/,
     'app/usf/page.tsx deve importar Digest de @/components/ui',
   );
-  assert.equal(
-    usfPageSrc.includes('jcs_sha256.slice(0, 22)'),
-    false,
-    'app/usf/page.tsx não pode truncar jcs_sha256 manualmente com .slice(0, 22)',
-  );
-  assert.equal(
-    usfPageSrc.includes('evidence_digest.slice(0, 23)'),
-    false,
-    'app/usf/page.tsx não pode truncar evidence_digest manualmente com .slice(0, 23)',
+  assert.deepEqual(
+    auditIntraSurfaceContracts(usfPageSrc, 'app/usf/page.tsx').filter(v => v.rule === 'digestSlice'),
+    [],
+    'app/usf/page.tsx não pode truncar digests manualmente com .slice(...)...',
   );
   assert.match(
     usfPageSrc,
@@ -6514,6 +7352,1086 @@ test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos 
     /<Digest\s+value=\{gate\.evidence_digest\}\s+compact\s*\/>/,
     'app/usf/page.tsx deve renderizar evidence_digest com <Digest value={gate.evidence_digest} compact />',
   );
+
+  const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+  assert.match(
+    agiStudioSrc,
+    /import\s*\{[\s\S]*?\bDigest\b[\s\S]*?\}\s*from\s*'@\/components\/ui'/,
+    'components/usf-agi-studio.tsx deve importar Digest de @/components/ui',
+  );
+  assert.equal(
+    /evidence_digest\.slice\([^)]*\)\s*\}\.\.\./.test(agiStudioSrc),
+    false,
+    'components/usf-agi-studio.tsx não pode truncar evidence_digest com .slice(...) seguido de reticências literais',
+  );
+  assert.equal(
+    /agievm_replay_digest\.slice\([^)]*\)\s*\}\.\.\./.test(agiStudioSrc),
+    false,
+    'components/usf-agi-studio.tsx não pode truncar agievm_replay_digest com .slice(...) seguido de reticências literais',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{gate\.evidence_digest\}\s+compact\s*\/>/,
+    'components/usf-agi-studio.tsx deve renderizar evidence_digest com <Digest value={gate.evidence_digest} compact />',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{m\.agievm_replay_digest\}\s+compact\s*\/>/,
+    'components/usf-agi-studio.tsx deve renderizar agievm_replay_digest com <Digest value={m.agievm_replay_digest} compact />',
+  );
 });
 
+test('USF P7 (/usf): 6 sub-abas migradas para @radix-ui/react-tabs e :focus-visible em .usf-tab e .usf-dag-node', () => {
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  const devCss = readFileSync(join(root, 'app/development.css'), 'utf8');
 
+  // 1. Ausência total de barras secundárias manuais <div className="usf-filters" role="tablist">
+  assert.equal(
+    /<div\s+className="usf-filters"\s+role="tablist"/.test(usfPageSrc),
+    false,
+    'apps/arkhe-intra/app/usf/page.tsx não deve conter <div className="usf-filters" role="tablist"> manual',
+  );
+
+  // 2. Importação de @radix-ui/react-tabs e uso de Tabs.Root / Tabs.List / Tabs.Trigger / Tabs.Content nas 6 sub-seções
+  assert.ok(
+    usfPageSrc.includes("import * as Tabs from '@radix-ui/react-tabs'"),
+    'apps/arkhe-intra/app/usf/page.tsx deve importar @radix-ui/react-tabs',
+  );
+
+  const expectedSubTabLabels = [
+    'Abas de inspeção de execução',
+    'Abas do Policy & Mount Manager',
+    'Abas de Artefatos e Evidências',
+    'Abas do Executor de Conformidade',
+    'Abas de Trust e Identidade',
+    'Abas do Protocolo IPC/RPC',
+  ];
+
+  for (const label of expectedSubTabLabels) {
+    assert.match(
+      usfPageSrc,
+      new RegExp(`<Tabs\\.List[^>]*aria-label="${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`),
+      `apps/arkhe-intra/app/usf/page.tsx deve renderizar <Tabs.List> para "${label}"`,
+    );
+  }
+
+  assert.ok(
+    (usfPageSrc.match(/<Tabs\.Root\b/g) || []).length >= 6,
+    'apps/arkhe-intra/app/usf/page.tsx deve usar <Tabs.Root> nas 6 sub-seções',
+  );
+  assert.ok(
+    (usfPageSrc.match(/<Tabs\.List\b/g) || []).length >= 6,
+    'apps/arkhe-intra/app/usf/page.tsx deve usar <Tabs.List> nas 6 sub-seções',
+  );
+  assert.ok(
+    (usfPageSrc.match(/<Tabs\.Trigger\b/g) || []).length >= 15,
+    'apps/arkhe-intra/app/usf/page.tsx deve usar <Tabs.Trigger> para todas as sub-abas',
+  );
+  assert.ok(
+    (usfPageSrc.match(/<Tabs\.Content\b/g) || []).length >= 18,
+    'apps/arkhe-intra/app/usf/page.tsx deve usar <Tabs.Content> para todos os 18 sub-painéis',
+  );
+
+  // 3. Preserva a barra principal de 9 visões intacta (sem conflito com PR #3377)
+  assert.match(
+    usfPageSrc,
+    /className="usf-view-tabs"\s+role="tablist"\s+aria-label="Navegação entre as 9 visões do USF P7 Unified Studio"/,
+    'Barra principal de 9 visões deve permanecer intacta',
+  );
+
+  // 4. :focus-visible explícito em .usf-tab e .usf-dag-node em apps/arkhe-intra/app/development.css
+  assert.match(
+    devCss,
+    /\.usf-tab:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);[^}]*outline-offset:\s*2px/,
+    'apps/arkhe-intra/app/development.css deve definir .usf-tab:focus-visible com outline: 3px solid var(--arkhe-focus-ring) e outline-offset: 2px',
+  );
+  assert.match(
+    devCss,
+    /\.usf-dag-node:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);[^}]*outline-offset:\s*2px/,
+    'apps/arkhe-intra/app/development.css deve definir .usf-dag-node:focus-visible com outline: 3px solid var(--arkhe-focus-ring) e outline-offset: 2px',
+  );
+});
+
+test('arkhe-intra: todas as chamadas a triggerBlobDownload verificam retorno booleano e digests usam <Digest compact>', () => {
+  // 1. Auto-verificação negativa do helper estático (garante que regressões reais falham)
+  const syntheticBad = [
+    'function badExport() {',
+    "  triggerBlobDownload('{}', 'application/json', 'bad.json');",
+    "  downloadPrivateKey('-----BEGIN PRIVATE KEY-----');",
+    "  const url = URL.createObjectURL(new Blob(['x']));",
+    '}',
+    '<CopyButton value="x" onCopySuccess={() => setAnn("ok")} />',
+    '<td>{gate.evidence_digest.slice(0, 22)}...</td>',
+  ].join('\n');
+  const syntheticViolations = auditIntraSurfaceContracts(syntheticBad, 'synthetic.tsx');
+  assert.deepEqual(
+    syntheticViolations.map(v => v.rule).sort(),
+    ['copyButtonError', 'digestSlice', 'downloadPrivateKey', 'inlineCreateObjectUrl', 'triggerBlobDownload'],
+    'auditIntraSurfaceContracts deve detectar chamadas sem retorno, URL.createObjectURL inline, CopyButton sem onCopyError e digest.slice(...)...',
+  );
+
+  // 2. Varredura transversal em toda a árvore apps/arkhe-intra/{app,components,lib}
+  const sourceFiles = [
+    ...collectIntraSourceFiles(join(root, 'app')),
+    ...collectIntraSourceFiles(join(root, 'components')),
+    ...collectIntraSourceFiles(join(root, 'lib')),
+  ];
+  assert.ok(sourceFiles.length > 0, 'apps/arkhe-intra deve conter arquivos de código em app/, components/ e lib/');
+
+  const allViolations = [];
+  const rootPrefixLen = root.endsWith('/') ? root.length : root.length + 1;
+  for (const file of sourceFiles) {
+    const relPath = file.slice(rootPrefixLen);
+    const src = readFileSync(file, 'utf8');
+    allViolations.push(...auditIntraSurfaceContracts(src, relPath));
+  }
+
+  assert.deepEqual(
+    allViolations,
+    [],
+    `Violações de contrato de superfície em apps/arkhe-intra:\n${allViolations
+      .map(v => `- [${v.rule}] ${v.file}:${v.line} -> ${v.snippet}`)
+      .join('\n')}`,
+  );
+
+  // 2b. Verificação consumidora: downloadPrivateKey delega a triggerBlobDownload e /registro + /recuperar tratam retorno false em modo fail-closed
+  const credentialKeysSrc = readFileSync(join(root, 'lib/credential-keys.ts'), 'utf8');
+  assert.match(
+    credentialKeysSrc,
+    /import\s*\{[^}]*\btriggerBlobDownload\b[^}]*\}\s*from\s*['"]@arkhe\/offline-web-policy\/blob-download['"]/,
+    'lib/credential-keys.ts deve importar triggerBlobDownload de @arkhe/offline-web-policy/blob-download',
+  );
+  assert.match(
+    credentialKeysSrc,
+    /export\s+function\s+downloadPrivateKey\s*\(\s*value:\s*string\s*\)\s*:\s*boolean\s*\{[\s\S]*?return\s+triggerBlobDownload\(\s*value,\s*'application\/x-pem-file',\s*'arkhe-signing-key\.private\.pem',?\s*\)/,
+    'downloadPrivateKey deve retornar o booleano de triggerBlobDownload para arkhe-signing-key.private.pem',
+  );
+  assert.equal(
+    credentialKeysSrc.includes('URL.revokeObjectURL('),
+    false,
+    'lib/credential-keys.ts não deve chamar URL.revokeObjectURL inline; delegar a triggerBlobDownload',
+  );
+
+  const registroSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+  assert.match(
+    registroSrc,
+    /const\s+(\w+)\s*=\s*downloadPrivateKey\(\s*signingKey\.privatePem\s*\)[\s\S]*?if\s*\(\s*!\1\s*\)\s*\{[\s\S]*?setError\([\s\S]*?return;[\s\S]*?\}[\s\S]*?setDownloaded\(true\)/,
+    'app/registro/page.tsx deve verificar o booleano de downloadPrivateKey e manter downloaded=false com erro explícito quando falhar',
+  );
+
+  const recuperarSrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
+  assert.match(
+    recuperarSrc,
+    /const\s+(\w+)\s*=\s*downloadPrivateKey\(\s*signingKey\.privatePem\s*\)[\s\S]*?if\s*\(\s*!\1\s*\)\s*\{[\s\S]*?setError\([\s\S]*?return;[\s\S]*?\}[\s\S]*?setSaved\(true\)/,
+    'app/recuperar/page.tsx deve verificar o booleano de downloadPrivateKey e manter saved=false com erro explícito quando falhar',
+  );
+
+  // 3. Verificações específicas de UsfAgiStudio (agiExportFeedback, <Digest compact>, onCopyError)
+  const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+  assert.match(
+    agiStudioSrc,
+    /export\s+type\s+AgiExportFeedback\s*=/,
+    'usf-agi-studio.tsx deve exportar o tipo AgiExportFeedback',
+  );
+  assert.match(
+    agiStudioSrc,
+    /const\s+downloaded\s*=\s*triggerBlobDownload\(/,
+    'handleExportAgiJcs em usf-agi-studio.tsx deve capturar e verificar o booleano retornado por triggerBlobDownload',
+  );
+  assert.match(
+    agiStudioSrc,
+    /if\s*\(\s*!downloaded\s*\)[\s\S]*?setAgiExportFeedback\(\s*\{\s*kind:\s*'err'/,
+    'handleExportAgiJcs deve sinalizar erro fail-closed em agiExportFeedback quando triggerBlobDownload retornar false',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{gate\.evidence_digest\}\s+compact\s*\/>/,
+    'Tabela ActionGate em usf-agi-studio.tsx deve usar <Digest value={gate.evidence_digest} compact />',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{m\.agievm_replay_digest\}\s+compact\s*\/>/,
+    'Tabela ModelRegistry em usf-agi-studio.tsx deve usar <Digest value={m.agievm_replay_digest} compact />',
+  );
+  const agiCopyButtons = extractCopyButtonTags(agiStudioSrc);
+  assert.equal(
+    agiCopyButtons.length,
+    2,
+    'Inspetor de Evidência em usf-agi-studio.tsx deve renderizar 2 CopyButton',
+  );
+  for (const { tag, line } of agiCopyButtons) {
+    assert.match(
+      tag,
+      /\bonCopyError\s*=\s*\{[\s\S]*?setEvidenceCopyFeedback\(/,
+      `CopyButton em usf-agi-studio.tsx:${line} deve atualizar evidenceCopyFeedback em onCopyError`,
+    );
+  }
+
+  // 4. Verificação consumidora: falha de exportação em E02Verifier é exibida dentro do E02ResultDialog (acima do backdrop) com role="alert"
+  const e02VerifierSrc = readFileSync(join(root, 'components/e02-verifier.tsx'), 'utf8');
+  assert.match(
+    e02VerifierSrc,
+    /<E02ResultDialog\b[\s\S]*?\bexportError=\{error\}/,
+    'e02-verifier.tsx deve propagar o estado error via exportError={error} para E02ResultDialog para não ficar oculto atrás do backdrop',
+  );
+  const e02DialogSrc = readFileSync(join(root, 'components/e02-result-dialog.tsx'), 'utf8');
+  assert.match(
+    e02DialogSrc,
+    /<dialog\b[\s\S]*?\{exportError\s*\?[\s\S]*?role="alert"[\s\S]*?\{exportError\}[\s\S]*?<\/dialog>/,
+    'e02-result-dialog.tsx deve renderizar exportError com role="alert" dentro de <dialog> para permanecer visível acima do backdrop',
+  );
+});
+
+test('Contrato SEO: todas as rotas em sitemap.ts têm metadata própria (canonical autorreferente, title <= 60) e index.html publica JSON-LD WebApplication', () => {
+  const sitemapSrc = readFileSync(join(root, 'app/sitemap.ts'), 'utf8');
+  const sitemapRoutes = [...sitemapSrc.matchAll(/\$\{BASE_URL\}(\/[^`'"\s}]*)/g)].map(m => m[1]);
+  assert.ok(sitemapRoutes.length >= 2, 'app/sitemap.ts deve declarar rotas indexáveis');
+
+  function extractRouteMetadataSource(routePath) {
+    const dir = routePath === '/' ? join(root, 'app') : join(root, 'app', routePath.slice(1));
+    const candidates = [join(dir, 'page.tsx'), join(dir, 'layout.tsx')].filter(p => existsSync(p));
+    for (const candidate of candidates) {
+      const src = readFileSync(candidate, 'utf8');
+      if (/export\s+const\s+metadata\b/.test(src)) {
+        return { file: candidate, src };
+      }
+    }
+    return null;
+  }
+
+  for (const routePath of sitemapRoutes) {
+    const meta = extractRouteMetadataSource(routePath);
+    assert.ok(meta, `Rota ${routePath} de sitemap.ts deve exportar metadata própria em page.tsx ou layout.tsx`);
+
+    const canonicalMatch = meta.src.match(/alternates\s*:\s*\{\s*canonical\s*:\s*['"]([^'"]+)['"]/);
+    assert.ok(canonicalMatch, `Rota ${routePath} (${meta.file}) deve declarar alternates.canonical`);
+    const canonical = canonicalMatch[1];
+    assert.equal(
+      canonical,
+      routePath,
+      `Rota ${routePath} (${meta.file}) deve declarar alternates.canonical autorreferente igual a '${routePath}', obtido '${canonical}'`,
+    );
+    if (routePath !== '/') {
+      assert.notEqual(
+        canonical,
+        '/',
+        `Sub-rota ${routePath} (${meta.file}) não pode reutilizar canonical '/'`,
+      );
+    }
+
+    const stringTitleMatch = meta.src.match(/\btitle\s*:\s*['"]([^'"]+)['"]/);
+    const objectTitleMatch = meta.src.match(/\btitle\s*:\s*\{[^}]*\bdefault\s*:\s*['"]([^'"]+)['"]/s);
+    const resolvedTitle = stringTitleMatch?.[1] ?? objectTitleMatch?.[1] ?? '';
+    assert.ok(resolvedTitle.length > 0, `Rota ${routePath} (${meta.file}) deve declarar title não vazio`);
+    assert.ok(
+      resolvedTitle.length <= 60,
+      `Rota ${routePath} (${meta.file}) deve manter title <= 60 chars (atual: ${resolvedTitle.length}: "${resolvedTitle}")`,
+    );
+
+    assert.match(
+      meta.src,
+      /\bdescription\s*:\s*['"][^'"]+['"]/,
+      `Rota ${routePath} (${meta.file}) deve declarar description específica`,
+    );
+  }
+
+  for (const relHtml of ['apps/melodic-lab/src/index.html', 'apps/preflight/src/index.html']) {
+    const html = readFileSync(join(repoRoot, relHtml), 'utf8');
+    const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
+    assert.ok(titleMatch, `${relHtml} deve declarar tag <title>`);
+    const titleText = titleMatch[1].trim();
+    assert.ok(
+      titleText.length > 0 && titleText.length < 60,
+      `${relHtml} deve manter <title> com < 60 caracteres (atual: ${titleText.length}: "${titleText}")`,
+    );
+
+    const jsonLdMatch = html.match(
+      /<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/i,
+    );
+    assert.ok(jsonLdMatch, `${relHtml} deve publicar bloco estático <script type="application/ld+json">`);
+    const jsonLd = JSON.parse(jsonLdMatch[1].trim());
+    assert.equal(jsonLd['@context'], 'https://schema.org', `${relHtml}: JSON-LD @context deve ser https://schema.org`);
+    assert.equal(jsonLd['@type'], 'WebApplication', `${relHtml}: JSON-LD @type deve ser WebApplication`);
+    assert.ok(typeof jsonLd.name === 'string' && jsonLd.name.length > 0, `${relHtml}: JSON-LD deve declarar name`);
+    assert.ok(typeof jsonLd.url === 'string' && jsonLd.url.startsWith('https://'), `${relHtml}: JSON-LD deve declarar url`);
+    assert.ok(
+      typeof jsonLd.description === 'string' && jsonLd.description.length > 0,
+      `${relHtml}: JSON-LD deve declarar description`,
+    );
+  }
+});
+
+test('USF P7 conectividade: tabela verdade O(1) de resolveUsfConnectivityTauState degrada VERIFIED -> HOLD offline sem promover estados falhos', () => {
+  assert.equal(USF_OFFLINE_HOLD_REASON_CODE, 'CONEXAO_OFFLINE_DADOS_EM_CACHE');
+
+  // Offline + VERIFIED => degradação fail-closed para HOLD com código explícito
+  const offlineVerified = resolveUsfConnectivityTauState(false, 'VERIFIED');
+  assert.equal(offlineVerified.status, 'HOLD');
+  assert.equal(offlineVerified.reasonCode, 'CONEXAO_OFFLINE_DADOS_EM_CACHE');
+  assert.equal(offlineVerified.isOnline, false);
+  assert.equal(offlineVerified.degradedToHold, true);
+
+  // Online + VERIFIED => mantém VERIFIED sem degradação
+  const onlineVerified = resolveUsfConnectivityTauState(true, 'VERIFIED');
+  assert.equal(onlineVerified.status, 'VERIFIED');
+  assert.equal(onlineVerified.reasonCode, null);
+  assert.equal(onlineVerified.isOnline, true);
+  assert.equal(onlineVerified.degradedToHold, false);
+
+  // Preserva estados não verificados tanto online quanto offline sem nunca promover para VERIFIED
+  const nonVerifiedStatuses = [
+    'EXPIRED',
+    'INVALID',
+    'UNAVAILABLE',
+    'FAIL_CLOSED_EXPIRED',
+    'FAIL_CLOSED_INVALID',
+    'FAIL_CLOSED_MISSING',
+    'HOLD',
+  ];
+  for (const status of nonVerifiedStatuses) {
+    for (const isOnline of [true, false]) {
+      const resolved = resolveUsfConnectivityTauState(isOnline, status);
+      assert.equal(
+        resolved.status,
+        status,
+        `resolveUsfConnectivityTauState(${isOnline}, '${status}') deve preservar '${status}'`,
+      );
+      assert.notEqual(
+        resolved.status,
+        'VERIFIED',
+        `resolveUsfConnectivityTauState(${isOnline}, '${status}') nunca pode promover para VERIFIED`,
+      );
+      assert.equal(resolved.reasonCode, null);
+      assert.equal(resolved.degradedToHold, false);
+      assert.equal(resolved.isOnline, isOnline);
+    }
+  }
+
+  // Valor desconhecido em runtime => fail-closed para UNAVAILABLE
+  const unknownOffline = resolveUsfConnectivityTauState(false, /** @type {any} */ ('UNKNOWN_STATUS'));
+  assert.equal(unknownOffline.status, 'UNAVAILABLE');
+  assert.equal(unknownOffline.reasonCode, null);
+  assert.equal(unknownOffline.degradedToHold, false);
+});
+
+test('PWA manifest (app/manifest.ts), ícones em public/icons/ e degradação offline VERIFIED -> HOLD em /usf', async () => {
+  const manifestPath = join(root, 'app/manifest.ts');
+  assert.equal(
+    existsSync(manifestPath),
+    true,
+    'apps/arkhe-intra/app/manifest.ts deve existir para publicar o manifesto PWA',
+  );
+
+  const manifestSrc = readFileSync(manifestPath, 'utf8');
+  assert.match(
+    manifestSrc,
+    /MetadataRoute\.Manifest/,
+    'apps/arkhe-intra/app/manifest.ts deve tipar o retorno como MetadataRoute.Manifest',
+  );
+
+  const manifestMod = await import(new URL('../app/manifest.ts', import.meta.url));
+  assert.equal(
+    typeof manifestMod.default,
+    'function',
+    'apps/arkhe-intra/app/manifest.ts deve exportar função default manifest()',
+  );
+  const manifestData = manifestMod.default();
+
+  assert.ok(typeof manifestData.name === 'string' && manifestData.name.length > 0, 'manifest.name obrigatório');
+  assert.ok(
+    typeof manifestData.short_name === 'string' && manifestData.short_name.length > 0,
+    'manifest.short_name obrigatório',
+  );
+  assert.equal(manifestData.start_url, '/', 'manifest.start_url deve ser "/"');
+  assert.equal(manifestData.display, 'standalone', 'manifest.display deve ser "standalone"');
+  assert.equal(manifestData.lang, 'pt-BR', 'manifest.lang deve ser "pt-BR"');
+  assert.equal(
+    manifestData.background_color,
+    '#fafafa',
+    'manifest.background_color deve alinhar ao token --surface light (#fafafa)',
+  );
+  assert.equal(
+    manifestData.theme_color,
+    '#004ac6',
+    'manifest.theme_color deve alinhar ao token --surface-core-accent (#004ac6)',
+  );
+
+  assert.ok(Array.isArray(manifestData.icons) && manifestData.icons.length >= 2, 'manifest.icons deve declarar ícones PWA');
+  const iconSizes = new Set(manifestData.icons.map((icon) => icon.sizes));
+  assert.ok(iconSizes.has('192x192'), 'manifest.icons deve incluir ícone 192x192');
+  assert.ok(iconSizes.has('512x512'), 'manifest.icons deve incluir ícone 512x512');
+
+  for (const icon of manifestData.icons) {
+    assert.ok(
+      typeof icon.src === 'string' && icon.src.startsWith('/icons/'),
+      `ícone PWA deve apontar para /icons/: recebido ${icon.src}`,
+    );
+    const diskPath = join(root, 'public', icon.src.replace(/^\/+/, ''));
+    assert.equal(existsSync(diskPath), true, `ícone referenciado no manifesto deve existir em public/: ${icon.src}`);
+    assert.ok(statSync(diskPath).size > 0, `ícone referenciado no manifesto não pode estar vazio: ${icon.src}`);
+  }
+
+  // Integração reativa online/offline e banner role="status" em app/usf/page.tsx
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.ok(
+    usfPageSrc.includes('resolveUsfConnectivityTauState'),
+    'apps/arkhe-intra/app/usf/page.tsx deve consumir resolveUsfConnectivityTauState',
+  );
+  assert.match(
+    usfPageSrc,
+    /addEventListener\(\s*['"]online['"]/,
+    'apps/arkhe-intra/app/usf/page.tsx deve registrar listener de evento online',
+  );
+  assert.match(
+    usfPageSrc,
+    /addEventListener\(\s*['"]offline['"]/,
+    'apps/arkhe-intra/app/usf/page.tsx deve registrar listener de evento offline',
+  );
+  assert.match(
+    usfPageSrc,
+    /removeEventListener\(\s*['"]online['"]/,
+    'apps/arkhe-intra/app/usf/page.tsx deve limpar listener online no cleanup do useEffect',
+  );
+  assert.match(
+    usfPageSrc,
+    /removeEventListener\(\s*['"]offline['"]/,
+    'apps/arkhe-intra/app/usf/page.tsx deve limpar listener offline no cleanup do useEffect',
+  );
+  assert.ok(
+    usfPageSrc.includes('role="status"'),
+    'apps/arkhe-intra/app/usf/page.tsx deve renderizar banner acessível role="status" para estado offline/HOLD',
+  );
+  assert.ok(
+    usfPageSrc.includes('CONEXAO_OFFLINE_DADOS_EM_CACHE') || usfPageSrc.includes('connectivityTauState.reasonCode'),
+    'apps/arkhe-intra/app/usf/page.tsx deve expor o código CONEXAO_OFFLINE_DADOS_EM_CACHE na degradação HOLD',
+  );
+});
+
+test('UsfAgiStudio: propaga isOnline de app/usf/page.tsx e degrada VERIFIED -> HOLD (CONEXAO_OFFLINE_DADOS_EM_CACHE) ao disparar evento offline sem promover EXPIRED/INVALID/MISSING', () => {
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+
+  // Contrato de interface: UsfAgiStudioProps aceita isOnline?: boolean com default true
+  assert.match(
+    agiStudioSrc,
+    /interface UsfAgiStudioProps[\s\S]*?readonly isOnline\?: boolean/,
+    'UsfAgiStudioProps deve declarar readonly isOnline?: boolean',
+  );
+  assert.match(
+    agiStudioSrc,
+    /isOnline\s*=\s*true/,
+    'UsfAgiStudio deve assumir default isOnline = true',
+  );
+
+  // Propagacao de isOnline do shell USF P7 para <UsfAgiStudio />
+  assert.match(
+    usfPageSrc,
+    /<UsfAgiStudio[\s\S]*?isOnline=\{isOnline\}/,
+    'apps/arkhe-intra/app/usf/page.tsx deve propagar isOnline={isOnline} para <UsfAgiStudio />',
+  );
+
+  // Degradacao deterministica O(1) no subpainel AGI
+  assert.ok(
+    agiStudioSrc.includes('resolveUsfConnectivityTauState'),
+    'components/usf-agi-studio.tsx deve importar e consumir resolveUsfConnectivityTauState',
+  );
+  assert.match(
+    agiStudioSrc,
+    /resolveUsfConnectivityTauState\(\s*isOnline\s*,\s*telemetryStatus\s*\)/,
+    'components/usf-agi-studio.tsx deve derivar agiConnectivityTau via resolveUsfConnectivityTauState(isOnline, telemetryStatus)',
+  );
+  assert.ok(
+    agiStudioSrc.includes('agiConnectivityTau.degradedToHold'),
+    'components/usf-agi-studio.tsx deve rebaixar badges/KPIs/exportacao quando agiConnectivityTau.degradedToHold === true',
+  );
+  assert.ok(
+    agiStudioSrc.includes('role="status"'),
+    'components/usf-agi-studio.tsx deve renderizar aviso acessivel role="status" quando offline',
+  );
+  assert.equal(
+    agiStudioSrc.includes('usf-badge--ok'),
+    false,
+    'components/usf-agi-studio.tsx nao deve emitir classe usf-badge--ok',
+  );
+
+  // Simulacao de window.dispatchEvent(new Event('offline')) sobre snapshot AGI VERIFIED e estados falhos
+  const fakeWindow = new EventTarget();
+  let observedOnline = true;
+  const onOffline = () => {
+    observedOnline = false;
+  };
+  const onOnline = () => {
+    observedOnline = true;
+  };
+  fakeWindow.addEventListener('offline', onOffline);
+  fakeWindow.addEventListener('online', onOnline);
+
+  const beforeOffline = resolveUsfConnectivityTauState(observedOnline, 'VERIFIED');
+  assert.equal(beforeOffline.status, 'VERIFIED');
+  assert.equal(beforeOffline.degradedToHold, false);
+
+  fakeWindow.dispatchEvent(new Event('offline'));
+  const afterOffline = resolveUsfConnectivityTauState(observedOnline, 'VERIFIED');
+  assert.equal(afterOffline.status, 'HOLD');
+  assert.equal(afterOffline.reasonCode, 'CONEXAO_OFFLINE_DADOS_EM_CACHE');
+  assert.equal(afterOffline.degradedToHold, true);
+
+  for (const nonVerified of ['EXPIRED', 'INVALID', 'MISSING', 'FAIL_CLOSED_MISSING']) {
+    const offlineState = resolveUsfConnectivityTauState(observedOnline, nonVerified);
+    assert.equal(offlineState.status, nonVerified);
+    assert.notEqual(offlineState.status, 'VERIFIED');
+    assert.equal(offlineState.degradedToHold, false);
+  }
+
+  fakeWindow.dispatchEvent(new Event('online'));
+  for (const nonVerified of ['EXPIRED', 'INVALID', 'MISSING', 'FAIL_CLOSED_MISSING']) {
+    const onlineState = resolveUsfConnectivityTauState(observedOnline, nonVerified);
+    assert.equal(onlineState.status, nonVerified);
+    assert.notEqual(onlineState.status, 'VERIFIED');
+    assert.equal(onlineState.degradedToHold, false);
+  }
+
+  fakeWindow.removeEventListener('offline', onOffline);
+  fakeWindow.removeEventListener('online', onOnline);
+});
+
+test('downloadPrivateKey delega para triggerBlobDownload retornando boolean e /registro + /recuperar são fail-closed', () => {
+  const credKeysSrc = readFileSync(join(root, 'lib/credential-keys.ts'), 'utf8');
+  assert.doesNotMatch(
+    credKeysSrc,
+    /URL\.createObjectURL\(/,
+    'apps/arkhe-intra/lib/credential-keys.ts não deve usar URL.createObjectURL inline',
+  );
+  assert.doesNotMatch(
+    credKeysSrc,
+    /URL\.revokeObjectURL\(/,
+    'apps/arkhe-intra/lib/credential-keys.ts não deve usar URL.revokeObjectURL inline',
+  );
+  assert.match(
+    credKeysSrc,
+    /import\s*\{\s*triggerBlobDownload\s*\}\s*from\s*['"]@arkhe\/offline-web-policy\/blob-download['"]/,
+    'apps/arkhe-intra/lib/credential-keys.ts deve importar triggerBlobDownload de @arkhe/offline-web-policy/blob-download',
+  );
+  assert.match(
+    credKeysSrc,
+    /export\s+function\s+downloadPrivateKey\s*\(\s*value:\s*string\s*\)\s*:\s*boolean\s*\{[\s\S]*?return\s+triggerBlobDownload\(\s*value\s*,\s*['"]application\/x-pem-file['"]\s*,\s*['"]arkhe-signing-key\.private\.pem['"]\s*\)\s*;/,
+    'downloadPrivateKey(value: string): boolean deve delegar diretamente para triggerBlobDownload',
+  );
+
+  // Garantir ausência de URL.createObjectURL( em toda a árvore apps/arkhe-intra/{lib,app}
+  const collectCodeFiles = (dir) => {
+    const out = [];
+    for (const entry of readdirSync(dir)) {
+      const full = join(dir, entry);
+      if (statSync(full).isDirectory()) out.push(...collectCodeFiles(full));
+      else if (/\.(?:ts|tsx|js|mjs)$/.test(full)) out.push(full);
+    }
+    return out;
+  };
+  for (const file of [...collectCodeFiles(join(root, 'lib')), ...collectCodeFiles(join(root, 'app'))]) {
+    const src = readFileSync(file, 'utf8');
+    assert.doesNotMatch(
+      src,
+      /URL\.createObjectURL\(/,
+      `${file.slice(root.length + 1)} não deve usar URL.createObjectURL( inline`,
+    );
+  }
+
+  // /registro: só chama setDownloaded(true) quando ok === true e chama setError(...) em pt-BR quando false
+  const registroSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+  assert.match(
+    registroSrc,
+    /const\s+ok\s*=\s*downloadPrivateKey\(\s*signingKey\.privatePem\s*\)\s*;\s*if\s*\(\s*!ok\s*\)\s*\{\s*setError\(\s*['"][^'"]*Não foi possível baixar[^'"]*['"]\s*\)\s*;\s*return\s*;\s*\}\s*setError\(\s*['"]['"]\s*\)\s*;\s*setDownloaded\(\s*true\s*\)\s*;/,
+    'apps/arkhe-intra/app/registro/page.tsx deve verificar ok = downloadPrivateKey(signingKey.privatePem), emitir erro pt-BR em setError quando false e só chamar setDownloaded(true) quando true',
+  );
+
+  // /recuperar: só chama setSaved(true) quando ok === true e chama setError(...) em pt-BR quando false
+  const recuperarSrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
+  assert.match(
+    recuperarSrc,
+    /const\s+ok\s*=\s*downloadPrivateKey\(\s*signingKey\.privatePem\s*\)\s*;\s*if\s*\(\s*!ok\s*\)\s*\{\s*setError\(\s*['"][^'"]*Não foi possível baixar[^'"]*['"]\s*\)\s*;\s*return\s*;\s*\}\s*setError\(\s*['"]['"]\s*\)\s*;\s*setSaved\(\s*true\s*\)\s*;/,
+    'apps/arkhe-intra/app/recuperar/page.tsx deve verificar ok = downloadPrivateKey(signingKey.privatePem), emitir erro pt-BR em setError quando false e só chamar setSaved(true) quando true',
+  );
+});
+
+test('public/offline/app.mjs delega #download para blob-download.mjs compartilhado, atualiza sw.js e emite erro em #status quando download falha', async () => {
+  const offlineDir = join(root, 'public/offline');
+  const blobDownloadPath = join(offlineDir, 'blob-download.mjs');
+  const appPath = join(offlineDir, 'app.mjs');
+  const swPath = join(offlineDir, 'sw.js');
+
+  assert.equal(existsSync(blobDownloadPath), true, 'public/offline/blob-download.mjs deve existir');
+  const blobDownloadSrc = readFileSync(blobDownloadPath, 'utf8');
+  assert.ok(blobDownloadSrc.length > 0 && blobDownloadSrc.length <= 4096, 'public/offline/blob-download.mjs deve ser enxuto (<= 4096 B)');
+  assert.doesNotMatch(blobDownloadSrc, /\bfrom\s+['"]node:|require\(|process\.|\bBuffer\b/, 'public/offline/blob-download.mjs não pode depender de APIs Node');
+
+  const distBrowserPath = join(repoRoot, 'packages/offline-web-policy/dist/blob-download.browser.mjs');
+  if (existsSync(distBrowserPath)) {
+    assert.equal(
+      blobDownloadSrc,
+      readFileSync(distBrowserPath, 'utf8'),
+      'public/offline/blob-download.mjs deve permanecer sincronizado com packages/offline-web-policy/dist/blob-download.browser.mjs',
+    );
+  }
+
+  const appSrc = readFileSync(appPath, 'utf8');
+  assert.match(
+    appSrc,
+    /import\s*\{\s*triggerBlobDownload\s*\}\s*from\s*['"]\.\/blob-download\.mjs['"]/,
+    'public/offline/app.mjs deve importar triggerBlobDownload de ./blob-download.mjs',
+  );
+  assert.doesNotMatch(appSrc, /URL\.createObjectURL\(/, 'public/offline/app.mjs não deve chamar URL.createObjectURL inline');
+  assert.doesNotMatch(appSrc, /URL\.revokeObjectURL\(/, 'public/offline/app.mjs não deve chamar URL.revokeObjectURL inline');
+  assert.deepEqual(
+    auditIntraSurfaceContracts(appSrc, 'public/offline/app.mjs'),
+    [],
+    'public/offline/app.mjs deve satisfazer auditIntraSurfaceContracts sem violações',
+  );
+
+  const swSrc = readFileSync(swPath, 'utf8');
+  assert.ok(
+    swSrc.includes("'/offline/blob-download.mjs'"),
+    'public/offline/sw.js deve incluir /offline/blob-download.mjs na lista ASSETS do cache offline',
+  );
+  assert.match(
+    swSrc,
+    /const\s+CACHE\s*=\s*'arkhe-intra-offline-v(?:[3-9]|\d{2,})'/,
+    'public/offline/sw.js deve versionar o cache offline (>= v3) ao incluir /offline/blob-download.mjs',
+  );
+
+  // Teste comportamental executável do handler #download (sucesso e falha -> feedback #status)
+  const makeEl = (extra = {}) => {
+    const listeners = new Map();
+    const attrs = new Map();
+    return {
+      hidden: false,
+      disabled: false,
+      textContent: '',
+      value: '',
+      dataset: {},
+      style: {},
+      files: [],
+      onclick: null,
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      getListener(type) { return listeners.get(type); },
+      setAttribute(name, value) { attrs.set(name, String(value)); },
+      getAttribute(name) { return attrs.get(name) ?? null; },
+      replaceChildren() {},
+      append() {},
+      after() {},
+      remove() {},
+      focus() {},
+      ...extra,
+    };
+  };
+
+  const statusEl = makeEl();
+  const resultEl = makeEl({ hidden: true });
+  const checksEl = makeEl();
+  const detailsEl = makeEl();
+  const formEl = makeEl();
+  const verifyBtn = makeEl();
+  const evidenceInput = makeEl();
+  const trustInput = makeEl();
+  const clearTrustBtn = makeEl({ hidden: true });
+  const downloadBtn = makeEl();
+  const printBtn = makeEl();
+  const prepareBtn = makeEl();
+  const offlineStatusEl = makeEl();
+
+  const selectors = {
+    '#status': statusEl,
+    '#result': resultEl,
+    '#checks': checksEl,
+    '#details': detailsEl,
+    '#form': formEl,
+    '#verify': verifyBtn,
+    '#evidence': evidenceInput,
+    '#trust': trustInput,
+    '#clear-trust': clearTrustBtn,
+    '#download': downloadBtn,
+    '#print': printBtn,
+    '#prepare': prepareBtn,
+    '#offline-status': offlineStatusEl,
+  };
+
+  const attachedAnchors = new Set();
+  const clickedAnchors = [];
+  const mockDocument = {
+    querySelector(sel) {
+      return selectors[sel] ?? null;
+    },
+    body: {
+      appendChild(node) {
+        attachedAnchors.add(node);
+        return node;
+      },
+      removeChild(node) {
+        attachedAnchors.delete(node);
+        return node;
+      },
+    },
+    createElement(tag) {
+      const el = makeEl({
+        tagName: tag.toUpperCase(),
+        href: '',
+        download: '',
+        click() {
+          clickedAnchors.push({ href: el.getAttribute('href') || el.href, download: el.getAttribute('download') || el.download });
+        },
+        remove() {
+          attachedAnchors.delete(el);
+        },
+      });
+      return el;
+    },
+  };
+
+  const origDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const origUrl = Object.getOwnPropertyDescriptor(globalThis, 'URL');
+  const origSetTimeout = globalThis.setTimeout;
+
+  const scheduled = [];
+  const revoked = [];
+  let shouldFailCreateObjectUrl = true;
+
+  Object.defineProperty(globalThis, 'document', { value: mockDocument, configurable: true, writable: true });
+  Object.defineProperty(globalThis, 'URL', {
+    value: {
+      createObjectURL() {
+        if (shouldFailCreateObjectUrl) {
+          throw new Error('createObjectURL blocked');
+        }
+        return 'blob:offline-laudo-1';
+      },
+      revokeObjectURL(url) {
+        revoked.push(url);
+      },
+    },
+    configurable: true,
+    writable: true,
+  });
+  globalThis.setTimeout = (cb, ms) => {
+    scheduled.push({ cb, ms });
+    return 1;
+  };
+
+  try {
+    const mockWasmUrl = `data:text/javascript;base64,${Buffer.from(
+      'export default async function init() {}\nexport function blake3_hex() { return "0".repeat(64); }\n',
+      'utf8',
+    ).toString('base64')}`;
+    const mockVerifyUrl = `data:text/javascript;base64,${Buffer.from(
+      `export const OFFLINE_EVIDENCE_MAX_BYTES = 1024;\n` +
+        `export const OFFLINE_TRUST_MAX_BYTES = 1024;\n` +
+        `export async function parseOfflineJsonFile(file) { return JSON.parse(await file.text()); }\n` +
+        `export async function verifyBundle() { return { format: 'arkhe-intra/audit-bundle/v1', integrity: 'VERIFIED', state: 'VERIFIED', signatures: 'INCONCLUSIVE', verdict: 'INCONCLUSIVE' }; }\n` +
+        `export function describeOfflineVerdictStatus() { return { state: 'ok', message: 'Verificação concluída.', guidance: '' }; }\n`,
+      'utf8',
+    ).toString('base64')}`;
+    const blobDownloadUrl = pathToFileURL(blobDownloadPath).href;
+    const rewrittenApp = appSrc
+      .replace(/from\s+['"]\/verifier\/arkhe_verify_wasm\.js['"]/, `from '${mockWasmUrl}'`)
+      .replace(/from\s+['"]\.\/verify\.mjs['"]/, `from '${mockVerifyUrl}'`)
+      .replace(/from\s+['"]\.\/blob-download\.mjs['"]/, `from '${blobDownloadUrl}'`);
+    const appDataUrl = `data:text/javascript;base64,${Buffer.from(rewrittenApp, 'utf8').toString('base64')}`;
+    await import(appDataUrl);
+
+    // Popula `result` via submit do #form
+    evidenceInput.files = [{ size: 12, text: async () => '{"ok":true}' }];
+    await formEl.getListener('submit')({ preventDefault() {} });
+    assert.equal(statusEl.dataset.state, 'ok');
+
+    // 1. Falha no download -> não lança, atualiza #status com erro em pt-BR
+    shouldFailCreateObjectUrl = true;
+    assert.doesNotThrow(() => downloadBtn.onclick());
+    assert.equal(statusEl.dataset.state, 'error', '#status deve marcar dataset.state = "error" quando download falhar');
+    assert.match(statusEl.textContent, /Não foi possível baixar o laudo JSON/i, '#status deve exibir feedback pt-BR de falha no download');
+    assert.equal(clickedAnchors.length, 0);
+
+    // 2. Sucesso no download -> dispara clique em arkhe-laudo-offline.json, limpa <a> e agenda revogação
+    shouldFailCreateObjectUrl = false;
+    statusEl.dataset.state = 'ok';
+    statusEl.textContent = 'Verificação concluída.';
+    assert.doesNotThrow(() => downloadBtn.onclick());
+    assert.equal(statusEl.dataset.state, 'ok', '#status não deve entrar em erro quando download sucede');
+    assert.equal(clickedAnchors.length, 1);
+    assert.equal(clickedAnchors[0].download, 'arkhe-laudo-offline.json');
+    assert.equal(attachedAnchors.size, 0, '<a> deve ser removido após clique');
+    assert.equal(scheduled.length, 1);
+    scheduled[0].cb();
+    assert.deepEqual(revoked, ['blob:offline-laudo-1']);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    if (origDoc) Object.defineProperty(globalThis, 'document', origDoc);
+    else delete globalThis.document;
+    if (origUrl) Object.defineProperty(globalThis, 'URL', origUrl);
+    else delete globalThis.URL;
+  }
+});
+
+test('offline verifier #download handler fails closed with pt-BR status feedback on Blob/ObjectURL error', async () => {
+  const makeMockEl = (tag = 'div') => {
+    const listeners = new Map();
+    const attrs = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      hidden: false,
+      disabled: false,
+      value: '',
+      files: [],
+      textContent: '',
+      href: '',
+      download: '',
+      dataset: {},
+      children: [],
+      onclick: null,
+      addEventListener(type, fn) {
+        listeners.set(type, fn);
+      },
+      getListener(type) {
+        return listeners.get(type);
+      },
+      setAttribute(name, value) {
+        attrs.set(name, String(value));
+      },
+      getAttribute(name) {
+        return attrs.get(name) ?? null;
+      },
+      replaceChildren() {
+        this.children.length = 0;
+      },
+      append(...nodes) {
+        this.children.push(...nodes);
+      },
+      after() {},
+      remove() {},
+      focus() {},
+      click() {},
+    };
+  };
+
+  const statusEl = makeMockEl('p');
+  const evidenceInput = makeMockEl('input');
+  const trustInput = makeMockEl('input');
+  const clearTrustButton = makeMockEl('button');
+  const formEl = makeMockEl('form');
+  const verifyButton = makeMockEl('button');
+  const resultEl = makeMockEl('div');
+  const checksEl = makeMockEl('dl');
+  const detailsEl = makeMockEl('pre');
+  const downloadButton = makeMockEl('button');
+  const printButton = makeMockEl('button');
+  const prepareButton = makeMockEl('button');
+  const offlineStatusEl = makeMockEl('p');
+
+  const elements = new Map([
+    ['#status', statusEl],
+    ['#evidence', evidenceInput],
+    ['#trust', trustInput],
+    ['#clear-trust', clearTrustButton],
+    ['#form', formEl],
+    ['#verify', verifyButton],
+    ['#result', resultEl],
+    ['#checks', checksEl],
+    ['#details', detailsEl],
+    ['#download', downloadButton],
+    ['#print', printButton],
+    ['#prepare', prepareButton],
+    ['#offline-status', offlineStatusEl],
+  ]);
+
+  let clickBehavior = null;
+  const createdAnchors = [];
+  const mockDocument = {
+    querySelector(selector) {
+      return elements.get(selector) ?? null;
+    },
+    createElement(tag) {
+      const el = makeMockEl(tag);
+      if (tag === 'a') {
+        el.click = () => {
+          el.clicked = true;
+          if (clickBehavior) clickBehavior(el);
+        };
+        createdAnchors.push(el);
+      }
+      return el;
+    },
+  };
+
+  const prevDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevURL = Object.getOwnPropertyDescriptor(globalThis, 'URL');
+  const prevBlob = Object.getOwnPropertyDescriptor(globalThis, 'Blob');
+  const prevSetTimeout = globalThis.setTimeout;
+
+  const restoreGlobal = (name, descriptor) => {
+    if (descriptor) {
+      Object.defineProperty(globalThis, name, descriptor);
+    } else {
+      delete globalThis[name];
+    }
+  };
+  const setGlobal = (name, value) => {
+    Object.defineProperty(globalThis, name, {
+      value,
+      configurable: true,
+      writable: true,
+    });
+  };
+
+  const scheduledTimers = [];
+  globalThis.setTimeout = (fn, ms) => {
+    scheduledTimers.push({ fn, ms });
+    return scheduledTimers.length;
+  };
+  setGlobal('document', mockDocument);
+  setGlobal('navigator', {});
+  setGlobal('window', { print() {} });
+
+  try {
+    const verifyUrl = pathToFileURL(join(root, 'public/offline/verify.mjs')).href;
+    const blobDownloadUrl = pathToFileURL(join(root, 'public/offline/blob-download.mjs')).href;
+    const mockWasmUrl = `data:text/javascript;base64,${Buffer.from(
+      'export default async function init() {}\nexport function blake3_hex() { return "0".repeat(64); }\n',
+      'utf8',
+    ).toString('base64')}`;
+    const appSource = readFileSync(join(root, 'public/offline/app.mjs'), 'utf8')
+      .replace(/from\s+['"]\/verifier\/arkhe_verify_wasm\.js['"]/, `from '${mockWasmUrl}'`)
+      .replace(/from\s+['"]\.\/verify\.mjs['"]/, `from '${verifyUrl}'`)
+      .replace(/from\s+['"]\.\/blob-download\.mjs['"]/, `from '${blobDownloadUrl}'`);
+    const appDataUrl = `data:text/javascript;base64,${Buffer.from(appSource, 'utf8').toString('base64')}`;
+    const mod = await import(appDataUrl);
+
+    assert.equal(typeof mod.downloadOfflineReport, 'function', 'public/offline/app.mjs deve exportar downloadOfflineReport');
+    assert.equal(typeof downloadButton.onclick, 'function', '#download deve registrar handler onclick');
+
+    const sampleReport = { verdict: 'INCONCLUSIVE', integrity: 'PASS' };
+
+    // 1. Report ausente retorna false sem alterar #status
+    statusEl.dataset.state = '';
+    statusEl.textContent = '';
+    assert.equal(mod.downloadOfflineReport(null, statusEl), false);
+    assert.equal(statusEl.dataset.state, '');
+    assert.equal(statusEl.textContent, '');
+
+    // 2. URL.createObjectURL ausente -> fail-closed com feedback pt-BR em #status
+    setGlobal('URL', {});
+    assert.equal(mod.downloadOfflineReport(sampleReport, statusEl), false);
+    assert.equal(statusEl.dataset.state, 'error');
+    assert.equal(statusEl.textContent, 'Não foi possível baixar o laudo JSON neste navegador.');
+
+    // 3. Blob ausente -> fail-closed com feedback pt-BR em #status
+    setGlobal('URL', { createObjectURL: () => 'blob:unused', revokeObjectURL: () => {} });
+    setGlobal('Blob', undefined);
+    statusEl.dataset.state = '';
+    statusEl.textContent = '';
+    assert.equal(mod.downloadOfflineReport(sampleReport, statusEl), false);
+    assert.equal(statusEl.dataset.state, 'error');
+    assert.equal(statusEl.textContent, 'Não foi possível baixar o laudo JSON neste navegador.');
+
+    // Restaurar Blob real
+    restoreGlobal('Blob', prevBlob);
+
+    // 4. URL.createObjectURL lançando erro -> fail-closed sem exceção não tratada
+    setGlobal('URL', {
+      createObjectURL() {
+        throw new Error('object url blocked');
+      },
+      revokeObjectURL() {},
+    });
+    statusEl.dataset.state = '';
+    statusEl.textContent = '';
+    assert.doesNotThrow(() => {
+      assert.equal(mod.downloadOfflineReport(sampleReport, statusEl), false);
+    });
+    assert.equal(statusEl.dataset.state, 'error');
+    assert.equal(statusEl.textContent, 'Não foi possível baixar o laudo JSON neste navegador.');
+
+    // 5. Falha após criação do ObjectURL (a.click() lança) -> revoga url deterministicamente e atualiza #status
+    const revokedOnError = [];
+    setGlobal('URL', {
+      createObjectURL() {
+        return 'blob:offline-fail-click';
+      },
+      revokeObjectURL(u) {
+        revokedOnError.push(u);
+      },
+    });
+    clickBehavior = () => {
+      throw new Error('click blocked');
+    };
+    statusEl.dataset.state = '';
+    statusEl.textContent = '';
+    assert.doesNotThrow(() => {
+      assert.equal(mod.downloadOfflineReport(sampleReport, statusEl), false);
+    });
+    assert.deepEqual(revokedOnError, ['blob:offline-fail-click']);
+    assert.equal(statusEl.dataset.state, 'error');
+    assert.equal(statusEl.textContent, 'Não foi possível baixar o laudo JSON neste navegador.');
+
+    // 6. Caminho de sucesso -> baixa, atualiza #status para ok/pt-BR e agenda revokeObjectURL
+    const revokedOnSuccess = [];
+    setGlobal('URL', {
+      createObjectURL() {
+        return 'blob:offline-ok';
+      },
+      revokeObjectURL(u) {
+        revokedOnSuccess.push(u);
+      },
+    });
+    clickBehavior = null;
+    createdAnchors.length = 0;
+    scheduledTimers.length = 0;
+    assert.equal(mod.downloadOfflineReport(sampleReport, statusEl), true);
+    assert.equal(createdAnchors.length, 1);
+    assert.equal(createdAnchors[0].href, 'blob:offline-ok');
+    assert.equal(createdAnchors[0].download, 'arkhe-laudo-offline.json');
+    assert.equal(createdAnchors[0].clicked, true);
+    assert.equal(statusEl.dataset.state, 'ok');
+    assert.equal(statusEl.textContent, 'Laudo JSON baixado com sucesso.');
+    assert.equal(scheduledTimers.length, 1);
+    assert.equal(scheduledTimers[0].ms, 1000);
+    scheduledTimers[0].fn();
+    assert.deepEqual(revokedOnSuccess, ['blob:offline-ok']);
+
+    // 7. Handler #download.onclick end-to-end após verificação local -> falha fechada quando createObjectURL lança
+    const onSubmit = formEl.getListener('submit');
+    const validBundle = {
+      format: 'arkhe-intra/evidence/v1',
+      document: {
+        id: 'doc-1',
+        revision: 1,
+        title: 'Laudo',
+        department: 'Gov',
+        body: 'Conteúdo',
+        authorId: 'author-1',
+        digest: '0'.repeat(64),
+        state: 'draft',
+        signatures: [],
+      },
+    };
+    evidenceInput.files = [{ size: 128, text: async () => JSON.stringify(validBundle) }];
+    trustInput.files = [];
+    await onSubmit({ preventDefault() {} });
+
+    setGlobal('URL', {
+      createObjectURL() {
+        throw new Error('restricted download');
+      },
+      revokeObjectURL() {},
+    });
+    assert.doesNotThrow(() => downloadButton.onclick());
+    assert.equal(statusEl.dataset.state, 'error');
+    assert.equal(statusEl.textContent, 'Não foi possível baixar o laudo JSON neste navegador.');
+  } finally {
+    globalThis.setTimeout = prevSetTimeout;
+    restoreGlobal('document', prevDocument);
+    restoreGlobal('navigator', prevNavigator);
+    restoreGlobal('window', prevWindow);
+    restoreGlobal('URL', prevURL);
+    restoreGlobal('Blob', prevBlob);
+  }
+});

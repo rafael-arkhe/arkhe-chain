@@ -35,6 +35,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     jcs_canonical_bytes,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex, is_strict_sha256_hex
 from arkhe_runtime.independent_assurance import AssuranceGateStatus
 
 SOFTSPACE2_M7_SCHEMA_VERSION = "arkhe.softspace2.m7-governance.v1"
@@ -174,25 +175,11 @@ class EvidenceTransitionError(ExperimentContractError):
 
 
 def _is_valid_sha256_hex(value: Any) -> bool:
-    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
-        return False
-    if value == "0" * 64:
-        return False
-    try:
-        bytes.fromhex(value)
-    except ValueError:
-        return False
-    return True
+    return is_strict_sha256_hex(value, allow_zero=False, lowercase_only=True)
 
 
 def _is_valid_hex(value: Any) -> bool:
-    if not isinstance(value, str) or not value or len(value) % 2 != 0:
-        return False
-    try:
-        bytes.fromhex(value)
-    except ValueError:
-        return False
-    return True
+    return is_strict_hex(value, lowercase_only=False, even_length=True, allow_empty=False)
 
 
 def _sha256_file(path: Path) -> str:

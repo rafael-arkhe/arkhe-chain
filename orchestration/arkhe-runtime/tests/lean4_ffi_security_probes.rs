@@ -125,6 +125,7 @@ impl arkhe_kernel::SafetyPlaneClient for NominalTestSafetyClient {
         let receipt = self.sign("pre_dispatch_clamp", &cmd.joint_id);
         Ok(arkhe_kernel::PreDispatchClampResult {
             ok: true,
+            allowed: true,
             code: "OK".into(),
             safety_state: EStopState::Nominal,
             watchdog_level: "HEALTHY".into(),
@@ -677,6 +678,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
             issued_at: 150,
             expires_at: 450,
             compute_receipt_digest: None,
+            model_attestation_digest: None,
         };
         SignedConstitutionalAttestation::sign(payload, &signing_key).unwrap()
     };

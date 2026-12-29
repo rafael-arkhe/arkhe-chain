@@ -1,0 +1,1788 @@
+"""Contratos normativos do Reality Compiler — Onda 1 (`Reality IR`, Proveniência & Disciplina Epistêmica).
+
+Especificação de referência: ``REALITY-COMPILER-ARCHITECTURE-v0.1-draft``.
+
+Implementa as interfaces públicas, enumerações canônicas, estruturas de dados imutáveis
+(``dataclass(frozen=True)``), exceções tipadas, protocolos e lógica fail-closed dos subsistemas:
+- ``RC-M01`` (``ObservationGateway``): ingestão imutável de observações brutas com digest RFC 8785 JCS;
+- ``RC-M02`` (``MeasurementEngine``): análise dimensional SI (7 dimensões base) e propagação de incerteza;
+- ``RC-M03`` (``EpistemicParser``): separação epistêmica estrita e bloqueio fail-closed de *epistemic laundering*;
+- ``RC-M04`` (``OntologyRegistry``, ``ShaclShapeValidator``): isolamento de extensões ontológicas e validação SHACL-like;
+- ``RC-M06`` (``RealityIRGraph``): grafo tipado ``Reality IR``, canonicalização RFC 8785 JCS, ``PROV-DM`` e ``RO-Crate 1.3``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from enum import Enum
+from fractions import Fraction
+from typing import Any, Protocol, runtime_checkable
+
+# ---------------------------------------------------------------------------
+# Exceções tipadas (fail-closed)
+# ---------------------------------------------------------------------------
+
+
+class RealityCompilerError(Exception):
+    """Exceção base tipada do núcleo Reality Compiler."""
+
+
+class EpistemicLaunderingError(RealityCompilerError):
+    """Lançada quando há tentativa de promoção epistêmica ilegítima ou rotulagem de dados sintéticos como observação/evidência."""
+
+
+class ObservationIntegrityError(RealityCompilerError):
+    """Lançada quando é detectada adulteração ou violação de integridade de observação bruta pós-ingestão."""
+
+
+class DimensionalMismatchError(RealityCompilerError):
+    """Lançada quando uma operação dimensional viola compatibilidade de unidades SI."""
+
+
+class OntologyValidationError(RealityCompilerError):
+    """Lançada quando uma extensão ontológica não está registrada/ativa ou um nó viola um shape SHACL-like."""
+
+
+class CanonicalizationError(RealityCompilerError):
+    """Lançada quando um payload não pode ser canonicalizado de forma estrita em RFC 8785 JCS."""
+
+
+# ---------------------------------------------------------------------------
+# Enumerações canônicas (RC-M03, RC-M04, RC-M06)
+# ---------------------------------------------------------------------------
+
+
+class EpistemicCategory(str, Enum):
+    """Categorias epistêmicas estritas do Reality Compiler (RC-M03, RC-I01)."""
+
+    OBSERVATION = "OBSERVATION"
+    MODEL = "MODEL"
+    HYPOTHESIS = "HYPOTHESIS"
+    ASSUMPTION = "ASSUMPTION"
+    INFERENCE = "INFERENCE"
+    PREDICTION = "PREDICTION"
+    INTERVENTION = "INTERVENTION"
+    EVIDENCE = "EVIDENCE"
+    UNKNOWN = "UNKNOWN"
+
+
+class EpistemicMaturity(str, Enum):
+    """Níveis estritos de maturidade epistêmica (RC-M03, RC-I02)."""
+
+    SPECIFICATION_READY = "SPECIFICATION_READY"
+    IMPLEMENTED = "IMPLEMENTED"
+    TESTED = "TESTED"
+    VERIFIED_IN_SCOPE = "VERIFIED_IN_SCOPE"
+    FALSIFIED = "FALSIFIED"
+    UNDERDETERMINED = "UNDERDETERMINED"
+
+
+class DataOrigin(str, Enum):
+    """Origem declarada de um registro ou nó epistêmico."""
+
+    SENSOR = "sensor"
+    EXPERIMENT = "experiment"
+    DERIVED = "derived"
+    SIMULATION = "simulation"
+    SYNTHETIC = "synthetic"
+    THEORETICAL = "theoretical"
+    UNKNOWN = "unknown"
+
+
+class RealityExtension(str, Enum):
+    """Extensões ontológicas isoladas explícitas do Reality IR (RC-M04, RC-I05)."""
+
+    CORE = "RealityIR.Core"
+    PHYSICAL = "RealityIR.Physical"
+    QUANTUM = "RealityIR.Quantum"
+    BIOLOGICAL = "RealityIR.Biological"
+    COGNITIVE = "RealityIR.Cognitive"
+    INFORMATION = "RealityIR.Information"
+    CAUSAL = "RealityIR.Causal"
+    MATHEMATICAL = "RealityIR.Mathematical"
+
+
+class EdgeRelation(str, Enum):
+    """Relações tipadas entre nós no grafo Reality IR (RC-M06)."""
+
+    DERIVED_FROM = "DERIVED_FROM"
+    CAUSES = "CAUSES"
+    SUPPORTS = "SUPPORTS"
+    FALSIFIES = "FALSIFIES"
+    PREDICTS = "PREDICTS"
+    INTERVENES_ON = "INTERVENES_ON"
+    GENERATED_BY = "GENERATED_BY"
+
+
+# ---------------------------------------------------------------------------
+# Constantes normativas de disciplina epistêmica
+# ---------------------------------------------------------------------------
+
+PROTECTED_EMPIRICAL_CATEGORIES: frozenset[EpistemicCategory] = frozenset(
+    {
+        EpistemicCategory.OBSERVATION,
+        EpistemicCategory.EVIDENCE,
+    }
+)
+
+FORBIDDEN_PROMOTION_SOURCES: frozenset[EpistemicCategory] = frozenset(
+    {
+        EpistemicCategory.UNKNOWN,
+        EpistemicCategory.HYPOTHESIS,
+        EpistemicCategory.INFERENCE,
+        EpistemicCategory.PREDICTION,
+        EpistemicCategory.MODEL,
+        EpistemicCategory.ASSUMPTION,
+    }
+)
+
+SYNTHETIC_ORIGINS: frozenset[DataOrigin] = frozenset(
+    {
+        DataOrigin.SIMULATION,
+        DataOrigin.SYNTHETIC,
+    }
+)
+
+_SYNTHETIC_ORIGIN_TOKENS: frozenset[str] = frozenset(
+    {
+        "simulation",
+        "simulated",
+        "synthetic",
+        "mock",
+        "generated",
+    }
+)
+
+RO_CRATE_1_3_CONTEXT = "https://w3id.org/ro/crate/1.3/context"
+RO_CRATE_1_3_SPEC_URI = "https://w3id.org/ro/crate/1.3"
+PROV_DM_SPEC_URI = "https://www.w3.org/TR/prov-dm/"
+
+
+# ---------------------------------------------------------------------------
+# Helpers internos de validação e canonicalização RFC 8785 (JCS)
+# ---------------------------------------------------------------------------
+
+
+def _to_fraction(value: int | float | Fraction, field_name: str) -> Fraction:
+    if isinstance(value, bool):
+        raise DimensionalMismatchError(f"Expoente dimensional booleano inválido em {field_name!r}.")
+    if isinstance(value, Fraction):
+        return value
+    if isinstance(value, int):
+        return Fraction(value, 1)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise DimensionalMismatchError(
+                f"Expoente dimensional não-finito inválido em {field_name!r}: {value!r}."
+            )
+        return Fraction(value).limit_denominator(1_000_000)
+    raise DimensionalMismatchError(
+        f"Tipo de expoente dimensional não suportado em {field_name!r}: {type(value).__name__}."
+    )
+
+
+def _format_utc_timestamp(value: datetime | str | None) -> str:
+    if value is None:
+        dt = datetime.now(UTC)
+    elif isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ObservationIntegrityError(
+                "Timestamp observado deve possuir fuso horário explícito (UTC)."
+            )
+        dt = value.astimezone(UTC)
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ObservationIntegrityError("Timestamp observado não pode ser vazio.")
+        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError as exc:
+            raise ObservationIntegrityError(f"Timestamp ISO-8601 inválido: {value!r}.") from exc
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ObservationIntegrityError(
+                f"Timestamp observado deve ser consciente de fuso horário (UTC): {value!r}."
+            )
+        dt = parsed.astimezone(UTC)
+    else:
+        raise ObservationIntegrityError(
+            f"Tipo inválido para timestamp observado: {type(value).__name__}."
+        )
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+def _encode_jcs_value(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, Enum):
+        return _encode_jcs_value(value.value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, Fraction):
+        if value.denominator == 1:
+            return str(value.numerator)
+        return _encode_jcs_value(float(value))
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise CanonicalizationError(
+                f"RFC 8785 JCS rejeita números não-finitos (NaN/Infinity): {value!r}."
+            )
+        if value == 0.0:
+            return "0"
+        if value.is_integer() and abs(value) < 1e21:
+            return str(int(value))
+        return json.dumps(value, allow_nan=False)
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise CanonicalizationError(
+                f"String contém sequência Unicode inválida para UTF-8 estrito: {value!r}."
+            ) from exc
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_encode_jcs_value(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        entries: list[tuple[bytes, str, str]] = []
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise CanonicalizationError(
+                    f"Chaves de objeto JSON devem ser str; recebido {type(key).__name__}."
+                )
+            try:
+                key.encode("utf-8", errors="strict")
+                utf16_sort_key = key.encode("utf-16-be")
+            except UnicodeEncodeError as exc:
+                raise CanonicalizationError(
+                    f"Chave JSON contém sequência Unicode inválida: {key!r}."
+                ) from exc
+            entries.append((utf16_sort_key, _encode_jcs_value(key), _encode_jcs_value(item)))
+        entries.sort(key=lambda entry: entry[0])
+        return "{" + ",".join(f"{k}:{v}" for _, k, v in entries) + "}"
+    raise CanonicalizationError(f"Tipo não serializável em RFC 8785 JCS: {type(value).__name__}.")
+
+
+def canonicalize_jcs(value: Any) -> str:
+    """Serializa ``value`` em JSON canônico determinístico conforme RFC 8785 (JCS)."""
+    return _encode_jcs_value(value)
+
+
+def sha256_jcs_digest(value: Any) -> str:
+    """Calcula o digest SHA-256 hexadecimal do JSON canônico RFC 8785 de ``value``."""
+    canonical = canonicalize_jcs(value)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Estruturas de dados imutáveis (dataclass(frozen=True))
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RawObservationRecord:
+    """Registro bruto e imutável ingerido pelo ObservationGateway (RC-M01, RC-I03)."""
+
+    observation_id: str
+    source_id: str
+    observed_at_utc: str
+    raw_payload_jcs: str
+    raw_digest_sha256: str
+    metadata_jcs: str = "{}"
+
+
+@dataclass(frozen=True)
+class DimensionVector:
+    """Vetor das 7 dimensões base do SI (RC-M02, RC-I04).
+
+    Expoentes exatos em ``Fraction`` para:
+    massa (kg), comprimento (m), tempo (s), corrente (A),
+    temperatura (K), quantidade de substância (mol) e intensidade luminosa (cd).
+    """
+
+    mass: Fraction = Fraction(0)
+    length: Fraction = Fraction(0)
+    time: Fraction = Fraction(0)
+    current: Fraction = Fraction(0)
+    temperature: Fraction = Fraction(0)
+    amount: Fraction = Fraction(0)
+    luminosity: Fraction = Fraction(0)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "mass", _to_fraction(self.mass, "mass"))
+        object.__setattr__(self, "length", _to_fraction(self.length, "length"))
+        object.__setattr__(self, "time", _to_fraction(self.time, "time"))
+        object.__setattr__(self, "current", _to_fraction(self.current, "current"))
+        object.__setattr__(self, "temperature", _to_fraction(self.temperature, "temperature"))
+        object.__setattr__(self, "amount", _to_fraction(self.amount, "amount"))
+        object.__setattr__(self, "luminosity", _to_fraction(self.luminosity, "luminosity"))
+
+    def is_dimensionless(self) -> bool:
+        """Retorna ``True`` se todos os sete expoentes forem zero."""
+        return (
+            self.mass == 0
+            and self.length == 0
+            and self.time == 0
+            and self.current == 0
+            and self.temperature == 0
+            and self.amount == 0
+            and self.luminosity == 0
+        )
+
+    def mul(self, other: DimensionVector) -> DimensionVector:
+        """Combina dimensões para multiplicação (soma de expoentes)."""
+        if not isinstance(other, DimensionVector):
+            raise DimensionalMismatchError("Operando dimensional inválido para multiplicação.")
+        return DimensionVector(
+            mass=self.mass + other.mass,
+            length=self.length + other.length,
+            time=self.time + other.time,
+            current=self.current + other.current,
+            temperature=self.temperature + other.temperature,
+            amount=self.amount + other.amount,
+            luminosity=self.luminosity + other.luminosity,
+        )
+
+    def div(self, other: DimensionVector) -> DimensionVector:
+        """Combina dimensões para divisão (diferença de expoentes)."""
+        if not isinstance(other, DimensionVector):
+            raise DimensionalMismatchError("Operando dimensional inválido para divisão.")
+        return DimensionVector(
+            mass=self.mass - other.mass,
+            length=self.length - other.length,
+            time=self.time - other.time,
+            current=self.current - other.current,
+            temperature=self.temperature - other.temperature,
+            amount=self.amount - other.amount,
+            luminosity=self.luminosity - other.luminosity,
+        )
+
+    def pow(self, exponent: int | float | Fraction) -> DimensionVector:
+        """Escala os expoentes dimensionais por ``exponent``."""
+        exp_q = _to_fraction(exponent, "exponent")
+        return DimensionVector(
+            mass=self.mass * exp_q,
+            length=self.length * exp_q,
+            time=self.time * exp_q,
+            current=self.current * exp_q,
+            temperature=self.temperature * exp_q,
+            amount=self.amount * exp_q,
+            luminosity=self.luminosity * exp_q,
+        )
+
+    def to_dict(self) -> dict[str, int | str]:
+        """Serializa o vetor dimensional de forma determinística."""
+
+        def _fmt(exp: Fraction) -> int | str:
+            return exp.numerator if exp.denominator == 1 else f"{exp.numerator}/{exp.denominator}"
+
+        return {
+            "mass": _fmt(self.mass),
+            "length": _fmt(self.length),
+            "time": _fmt(self.time),
+            "current": _fmt(self.current),
+            "temperature": _fmt(self.temperature),
+            "amount": _fmt(self.amount),
+            "luminosity": _fmt(self.luminosity),
+        }
+
+
+DIMENSIONLESS = DimensionVector()
+DIM_MASS = DimensionVector(mass=Fraction(1))
+DIM_LENGTH = DimensionVector(length=Fraction(1))
+DIM_TIME = DimensionVector(time=Fraction(1))
+DIM_CURRENT = DimensionVector(current=Fraction(1))
+DIM_TEMPERATURE = DimensionVector(temperature=Fraction(1))
+DIM_AMOUNT = DimensionVector(amount=Fraction(1))
+DIM_LUMINOSITY = DimensionVector(luminosity=Fraction(1))
+DIM_VELOCITY = DimensionVector(length=Fraction(1), time=Fraction(-1))
+DIM_ACCELERATION = DimensionVector(length=Fraction(1), time=Fraction(-2))
+DIM_FORCE = DimensionVector(mass=Fraction(1), length=Fraction(1), time=Fraction(-2))
+DIM_ENERGY = DimensionVector(mass=Fraction(1), length=Fraction(2), time=Fraction(-2))
+DIM_POWER = DimensionVector(mass=Fraction(1), length=Fraction(2), time=Fraction(-3))
+
+
+@dataclass(frozen=True)
+class CalibrationMetadata:
+    """Metadados de calibração de instrumento associados a uma medição (RC-M02)."""
+
+    instrument_id: str
+    calibrated_at_utc: str
+    calibration_factor: float = 1.0
+    offset: float = 0.0
+    certificate_ref: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.instrument_id.strip():
+            raise ValueError("instrument_id não pode ser vazio.")
+        if not math.isfinite(self.calibration_factor) or not math.isfinite(self.offset):
+            raise ValueError("Fator de calibração e offset devem ser finitos.")
+
+
+def _combine_mul_label(left_label: str, right_label: str, dim: DimensionVector) -> str:
+    if dim.is_dimensionless():
+        return "1"
+    if left_label == "1":
+        return right_label
+    if right_label == "1":
+        return left_label
+    return f"({left_label})*({right_label})"
+
+
+def _combine_div_label(left_label: str, right_label: str, dim: DimensionVector) -> str:
+    if dim.is_dimensionless():
+        return "1"
+    if right_label == "1":
+        return left_label
+    return f"({left_label})/({right_label})"
+
+
+@dataclass(frozen=True)
+class MeasurementQuantity:
+    """Grandeza física com incerteza (``sigma >= 0``), resolução, calibração e dimensão SI (RC-M02)."""
+
+    value: float
+    uncertainty: float
+    dimension: DimensionVector
+    unit_label: str = "1"
+    resolution: float | None = None
+    calibration: CalibrationMetadata | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.value, bool) or not math.isfinite(float(self.value)):
+            raise ValueError(f"Valor de medição deve ser finito: {self.value!r}.")
+        if isinstance(self.uncertainty, bool) or not math.isfinite(float(self.uncertainty)):
+            raise ValueError(f"Incerteza sigma deve ser finita: {self.uncertainty!r}.")
+        if float(self.uncertainty) < 0.0:
+            raise ValueError(f"Incerteza sigma deve ser >= 0; recebido {self.uncertainty!r}.")
+        if self.resolution is not None:
+            if isinstance(self.resolution, bool) or not math.isfinite(float(self.resolution)):
+                raise ValueError(f"Resolução deve ser finita: {self.resolution!r}.")
+            if float(self.resolution) < 0.0:
+                raise ValueError(f"Resolução deve ser >= 0; recebido {self.resolution!r}.")
+        if not isinstance(self.dimension, DimensionVector):
+            raise DimensionalMismatchError("dimension deve ser uma instância de DimensionVector.")
+        object.__setattr__(self, "value", float(self.value))
+        object.__setattr__(self, "uncertainty", float(self.uncertainty))
+        if self.resolution is not None:
+            object.__setattr__(self, "resolution", float(self.resolution))
+
+    def add(self, other: MeasurementQuantity) -> MeasurementQuantity:
+        """Soma duas grandezas de mesma dimensão com propagação em quadratura gaussiana."""
+        if not isinstance(other, MeasurementQuantity):
+            raise DimensionalMismatchError("Operando inválido para soma dimensional.")
+        if self.dimension != other.dimension:
+            raise DimensionalMismatchError(
+                f"Incompatibilidade dimensional na soma: {self.unit_label} "
+                f"{self.dimension.to_dict()} != {other.unit_label} {other.dimension.to_dict()}."
+            )
+        return MeasurementQuantity(
+            value=self.value + other.value,
+            uncertainty=math.hypot(self.uncertainty, other.uncertainty),
+            dimension=self.dimension,
+            unit_label=self.unit_label,
+        )
+
+    def sub(self, other: MeasurementQuantity) -> MeasurementQuantity:
+        """Subtrai duas grandezas de mesma dimensão com propagação em quadratura gaussiana."""
+        if not isinstance(other, MeasurementQuantity):
+            raise DimensionalMismatchError("Operando inválido para subtração dimensional.")
+        if self.dimension != other.dimension:
+            raise DimensionalMismatchError(
+                f"Incompatibilidade dimensional na subtração: {self.unit_label} "
+                f"{self.dimension.to_dict()} != {other.unit_label} {other.dimension.to_dict()}."
+            )
+        return MeasurementQuantity(
+            value=self.value - other.value,
+            uncertainty=math.hypot(self.uncertainty, other.uncertainty),
+            dimension=self.dimension,
+            unit_label=self.unit_label,
+        )
+
+    def mul(self, other: MeasurementQuantity) -> MeasurementQuantity:
+        """Multiplica duas grandezas propagando dimensão e incerteza em primeira ordem."""
+        if not isinstance(other, MeasurementQuantity):
+            raise DimensionalMismatchError("Operando inválido para multiplicação dimensional.")
+        result_dim = self.dimension.mul(other.dimension)
+        result_val = self.value * other.value
+        result_sigma = math.hypot(
+            other.value * self.uncertainty,
+            self.value * other.uncertainty,
+        )
+        return MeasurementQuantity(
+            value=result_val,
+            uncertainty=result_sigma,
+            dimension=result_dim,
+            unit_label=_combine_mul_label(self.unit_label, other.unit_label, result_dim),
+        )
+
+    def div(self, other: MeasurementQuantity) -> MeasurementQuantity:
+        """Divide duas grandezas propagando dimensão e incerteza em primeira ordem."""
+        if not isinstance(other, MeasurementQuantity):
+            raise DimensionalMismatchError("Operando inválido para divisão dimensional.")
+        if other.value == 0.0:
+            raise ZeroDivisionError("Divisão por grandeza física de valor zero.")
+        result_dim = self.dimension.div(other.dimension)
+        result_val = self.value / other.value
+        result_sigma = math.hypot(
+            self.uncertainty / other.value,
+            (self.value * other.uncertainty) / (other.value * other.value),
+        )
+        return MeasurementQuantity(
+            value=result_val,
+            uncertainty=result_sigma,
+            dimension=result_dim,
+            unit_label=_combine_div_label(self.unit_label, other.unit_label, result_dim),
+        )
+
+    def pow(self, exponent: int | float | Fraction) -> MeasurementQuantity:
+        """Eleva a grandeza a ``exponent`` propagando dimensão e incerteza em primeira ordem."""
+        exp_q = _to_fraction(exponent, "exponent")
+        exp_f = float(exp_q)
+        if self.value == 0.0 and exp_f < 0.0:
+            raise ZeroDivisionError("Zero não pode ser elevado a expoente negativo.")
+        if self.value < 0.0 and exp_q.denominator != 1:
+            raise ValueError("Base negativa não pode ser elevada a expoente fracionário real.")
+        result_dim = self.dimension.pow(exp_q)
+        result_val = float(self.value**exp_f)
+        if exp_f == 0.0:
+            result_sigma = 0.0
+        elif self.value == 0.0:
+            result_sigma = self.uncertainty if exp_f == 1.0 else 0.0
+        else:
+            result_sigma = abs(exp_f * (self.value ** (exp_f - 1.0))) * self.uncertainty
+        label = (
+            "1"
+            if result_dim.is_dimensionless()
+            else f"({self.unit_label})^{exp_q.numerator if exp_q.denominator == 1 else exp_q}"
+        )
+        return MeasurementQuantity(
+            value=result_val,
+            uncertainty=result_sigma,
+            dimension=result_dim,
+            unit_label=label,
+        )
+
+    def __add__(self, other: MeasurementQuantity) -> MeasurementQuantity:
+        return self.add(other)
+
+    def __sub__(self, other: MeasurementQuantity) -> MeasurementQuantity:
+        return self.sub(other)
+
+    def __mul__(self, other: MeasurementQuantity) -> MeasurementQuantity:
+        return self.mul(other)
+
+    def __truediv__(self, other: MeasurementQuantity) -> MeasurementQuantity:
+        return self.div(other)
+
+    def __pow__(self, exponent: int | float | Fraction) -> MeasurementQuantity:
+        return self.pow(exponent)
+
+
+@dataclass(frozen=True)
+class EpistemicNode:
+    """Nó epistêmico tipado e imutável do Reality IR (RC-M03, RC-M06)."""
+
+    node_id: str
+    category: EpistemicCategory
+    maturity: EpistemicMaturity
+    extension: RealityExtension
+    symbol_type: str
+    payload_jcs: str
+    origin: DataOrigin = DataOrigin.UNKNOWN
+    is_synthetic: bool = False
+    source_id: str | None = None
+    observation_digest_sha256: str | None = None
+    metadata_jcs: str = "{}"
+
+    def __post_init__(self) -> None:
+        if not self.node_id.strip():
+            raise EpistemicLaunderingError("node_id não pode ser vazio.")
+        if not self.symbol_type.strip():
+            raise OntologyValidationError("symbol_type não pode ser vazio.")
+        if not isinstance(self.category, EpistemicCategory):
+            raise EpistemicLaunderingError(f"Categoria epistêmica inválida: {self.category!r}.")
+        if not isinstance(self.maturity, EpistemicMaturity):
+            raise EpistemicLaunderingError(f"Maturidade epistêmica inválida: {self.maturity!r}.")
+        if not isinstance(self.extension, RealityExtension):
+            raise OntologyValidationError(f"Extensão ontológica inválida: {self.extension!r}.")
+        if not isinstance(self.origin, DataOrigin):
+            raise EpistemicLaunderingError(f"Origem de dados inválida: {self.origin!r}.")
+        if self.category in PROTECTED_EMPIRICAL_CATEGORIES and (
+            self.is_synthetic or self.origin in SYNTHETIC_ORIGINS
+        ):
+            raise EpistemicLaunderingError(
+                f"Dados sintéticos ou simulados (is_synthetic={self.is_synthetic}, "
+                f"origin={self.origin.value!r}) não podem ser rotulados como "
+                f"{self.category.value}."
+            )
+
+
+@dataclass(frozen=True)
+class ShaclPropertyConstraint:
+    """Restrição de propriedade inspirada em SHACL para validação estrutural (RC-M04)."""
+
+    path: str
+    expected_type: str | None = None
+    min_count: int = 0
+    max_count: int | None = None
+    in_values: tuple[Any, ...] | None = None
+    min_inclusive: float | None = None
+    max_inclusive: float | None = None
+    required_extension: RealityExtension | None = None
+
+
+@dataclass(frozen=True)
+class ShaclNodeShape:
+    """Shape estrutural SHACL-like associado a um símbolo de uma extensão ontológica (RC-M04)."""
+
+    shape_id: str
+    extension: RealityExtension
+    target_symbol_type: str
+    properties: tuple[ShaclPropertyConstraint, ...] = ()
+    closed: bool = True
+
+
+@dataclass(frozen=True)
+class ShaclValidationReport:
+    """Relatório estruturado de validação SHACL-like (RC-M04)."""
+
+    conforms: bool
+    violations: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RealityIREdge:
+    """Aresta tipada causal ou derivacional entre dois nós no Reality IR (RC-M06)."""
+
+    source_id: str
+    target_id: str
+    relation: EdgeRelation
+    metadata_jcs: str = "{}"
+
+    def __post_init__(self) -> None:
+        if not self.source_id.strip() or not self.target_id.strip():
+            raise RealityCompilerError("Aresta Reality IR exige source_id e target_id não vazios.")
+        if not isinstance(self.relation, EdgeRelation):
+            raise RealityCompilerError(f"Relação de aresta inválida: {self.relation!r}.")
+
+
+@dataclass(frozen=True)
+class ProvenanceAgent:
+    """Agente W3C PROV-DM responsável por geração ou atribuição de nós (RC-M06)."""
+
+    agent_id: str
+    name: str
+    agent_type: str = "SoftwareAgent"
+
+
+@dataclass(frozen=True)
+class ProvenanceActivity:
+    """Atividade W3C PROV-DM que gerou entidades no grafo Reality IR (RC-M06)."""
+
+    activity_id: str
+    label: str
+    started_at_utc: str
+    ended_at_utc: str | None = None
+    agent_id: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Protocolos dos subsistemas (RC-M01, RC-M02, RC-M03, RC-M04, RC-M06)
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class ObservationGatewayProtocol(Protocol):
+    """Protocolo do subsistema RC-M01 (Observation Gateway)."""
+
+    def ingest(
+        self,
+        source_id: str,
+        payload: Mapping[str, Any],
+        *,
+        observed_at_utc: datetime | str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        observation_id: str | None = None,
+    ) -> RawObservationRecord: ...
+
+    def verify_integrity(
+        self,
+        record: RawObservationRecord,
+        *,
+        candidate_payload: Mapping[str, Any] | None = None,
+    ) -> bool: ...
+
+    def get_record(self, observation_id: str) -> RawObservationRecord: ...
+
+
+@runtime_checkable
+class MeasurementEngineProtocol(Protocol):
+    """Protocolo do subsistema RC-M02 (Measurement & Calibration Engine)."""
+
+    def add(self, left: MeasurementQuantity, right: MeasurementQuantity) -> MeasurementQuantity: ...
+
+    def sub(self, left: MeasurementQuantity, right: MeasurementQuantity) -> MeasurementQuantity: ...
+
+    def mul(self, left: MeasurementQuantity, right: MeasurementQuantity) -> MeasurementQuantity: ...
+
+    def div(self, left: MeasurementQuantity, right: MeasurementQuantity) -> MeasurementQuantity: ...
+
+    def pow(
+        self, quantity: MeasurementQuantity, exponent: int | float | Fraction
+    ) -> MeasurementQuantity: ...
+
+
+@runtime_checkable
+class EpistemicParserProtocol(Protocol):
+    """Protocolo do subsistema RC-M03 (Epistemic Discipline & Anti-Laundering Parser)."""
+
+    def parse_node(
+        self,
+        *,
+        node_id: str,
+        category: EpistemicCategory | str,
+        maturity: EpistemicMaturity | str,
+        extension: RealityExtension | str,
+        symbol_type: str,
+        payload: Mapping[str, Any],
+        origin: DataOrigin | str = DataOrigin.UNKNOWN,
+        is_synthetic: bool = False,
+        source_category: EpistemicCategory | str | None = None,
+        source_id: str | None = None,
+        observation_record: RawObservationRecord | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> EpistemicNode: ...
+
+    def promote_node(
+        self,
+        node: EpistemicNode,
+        target_category: EpistemicCategory | str,
+        *,
+        target_maturity: EpistemicMaturity | str | None = None,
+    ) -> EpistemicNode: ...
+
+
+@runtime_checkable
+class OntologyRegistryProtocol(Protocol):
+    """Protocolo do subsistema RC-M04 (Ontology & Domain Registry)."""
+
+    def register_extension(
+        self,
+        extension: RealityExtension,
+        symbols: Sequence[str],
+        shapes: Sequence[ShaclNodeShape] = (),
+    ) -> None: ...
+
+    def is_symbol_allowed(
+        self,
+        extension: RealityExtension,
+        symbol_type: str,
+        active_extensions: frozenset[RealityExtension],
+    ) -> bool: ...
+
+    def get_shape(self, extension: RealityExtension, symbol_type: str) -> ShaclNodeShape | None: ...
+
+
+@runtime_checkable
+class ShaclValidatorProtocol(Protocol):
+    """Protocolo do validador estrutural SHACL-like (RC-M04)."""
+
+    def validate_node(
+        self,
+        node: EpistemicNode,
+        active_extensions: frozenset[RealityExtension],
+        *,
+        fail_closed: bool = True,
+    ) -> ShaclValidationReport: ...
+
+
+@runtime_checkable
+class RealityIRGraphProtocol(Protocol):
+    """Protocolo do subsistema RC-M06 (Reality IR Graph, PROV-DM & RO-Crate 1.3)."""
+
+    @property
+    def canonical_digest_sha256(self) -> str: ...
+
+    def to_canonical_jcs(self) -> str: ...
+
+    def to_prov_dm(self) -> dict[str, Any]: ...
+
+    def to_ro_crate_1_3(self) -> dict[str, Any]: ...
+
+
+# ---------------------------------------------------------------------------
+# Implementação dos subsistemas (RC-M01, RC-M02, RC-M03, RC-M04, RC-M06)
+# ---------------------------------------------------------------------------
+
+
+class ObservationGateway:
+    """Gateway imutável de ingestão de observações brutas (RC-M01, RC-I03)."""
+
+    def __init__(self) -> None:
+        self._records: dict[str, RawObservationRecord] = {}
+
+    def ingest(
+        self,
+        source_id: str,
+        payload: Mapping[str, Any],
+        *,
+        observed_at_utc: datetime | str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        observation_id: str | None = None,
+    ) -> RawObservationRecord:
+        """Ingere um payload bruto de sensor/experimento preservando integridade imutável."""
+        if not isinstance(source_id, str) or not source_id.strip():
+            raise ObservationIntegrityError("source_id deve ser uma string não vazia.")
+        if not isinstance(payload, Mapping):
+            raise ObservationIntegrityError(
+                f"Payload bruto de observação deve ser um mapeamento; recebido {type(payload).__name__}."
+            )
+        if metadata is not None and not isinstance(metadata, Mapping):
+            raise ObservationIntegrityError(
+                f"Metadados de observação devem ser um mapeamento; recebido {type(metadata).__name__}."
+            )
+
+        observed_iso = _format_utc_timestamp(observed_at_utc)
+        raw_payload_jcs = canonicalize_jcs(payload)
+        raw_digest = hashlib.sha256(raw_payload_jcs.encode("utf-8")).hexdigest()
+        metadata_jcs = canonicalize_jcs(metadata or {})
+
+        resolved_id = observation_id or f"obs:{source_id.strip()}:{raw_digest[:16]}"
+        if not resolved_id.strip():
+            raise ObservationIntegrityError("observation_id não pode ser vazio.")
+
+        record = RawObservationRecord(
+            observation_id=resolved_id,
+            source_id=source_id.strip(),
+            observed_at_utc=observed_iso,
+            raw_payload_jcs=raw_payload_jcs,
+            raw_digest_sha256=raw_digest,
+            metadata_jcs=metadata_jcs,
+        )
+
+        existing = self._records.get(resolved_id)
+        if existing is not None:
+            if existing != record:
+                raise ObservationIntegrityError(
+                    f"Tentativa de sobrescrever observação imutável {resolved_id!r} com conteúdo divergente."
+                )
+            return existing
+
+        self._records[resolved_id] = record
+        return record
+
+    def verify_integrity(
+        self,
+        record: RawObservationRecord,
+        *,
+        candidate_payload: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Verifica fail-closed a integridade do digest SHA-256 e detecta adulteração."""
+        if not isinstance(record, RawObservationRecord):
+            raise ObservationIntegrityError("Registro inválido fornecido para verify_integrity.")
+
+        recomputed_digest = hashlib.sha256(record.raw_payload_jcs.encode("utf-8")).hexdigest()
+        if recomputed_digest != record.raw_digest_sha256:
+            raise ObservationIntegrityError(
+                f"Adulteração detectada em {record.observation_id!r}: "
+                f"digest esperado {record.raw_digest_sha256}, calculado {recomputed_digest}."
+            )
+
+        stored = self._records.get(record.observation_id)
+        if stored is not None and stored != record:
+            raise ObservationIntegrityError(
+                f"Adulteração pós-ingestão detectada para {record.observation_id!r}: "
+                "registro diverge do snapshot imutável armazenado no ObservationGateway."
+            )
+
+        if candidate_payload is not None:
+            candidate_digest = sha256_jcs_digest(candidate_payload)
+            if candidate_digest != record.raw_digest_sha256:
+                raise ObservationIntegrityError(
+                    f"Payload candidato diverge da observação imutável {record.observation_id!r}: "
+                    f"digest esperado {record.raw_digest_sha256}, candidato {candidate_digest}."
+                )
+
+        return True
+
+    def get_record(self, observation_id: str) -> RawObservationRecord:
+        """Recupera um registro ingerido pelo seu ``observation_id`` verificando integridade."""
+        record = self._records.get(observation_id)
+        if record is None:
+            raise ObservationIntegrityError(
+                f"Observação {observation_id!r} não encontrada no ObservationGateway."
+            )
+        self.verify_integrity(record)
+        return record
+
+
+class MeasurementEngine:
+    """Motor de análise dimensional SI e propagação de incerteza em primeira ordem (RC-M02, RC-I04)."""
+
+    def add(self, left: MeasurementQuantity, right: MeasurementQuantity) -> MeasurementQuantity:
+        """Soma duas grandezas verificando igualdade dimensional."""
+        return left.add(right)
+
+    def sub(self, left: MeasurementQuantity, right: MeasurementQuantity) -> MeasurementQuantity:
+        """Subtrai duas grandezas verificando igualdade dimensional."""
+        return left.sub(right)
+
+    def mul(self, left: MeasurementQuantity, right: MeasurementQuantity) -> MeasurementQuantity:
+        """Multiplica duas grandezas propagando dimensão e incerteza."""
+        return left.mul(right)
+
+    def div(self, left: MeasurementQuantity, right: MeasurementQuantity) -> MeasurementQuantity:
+        """Divide duas grandezas propagando dimensão e incerteza."""
+        return left.div(right)
+
+    def pow(
+        self, quantity: MeasurementQuantity, exponent: int | float | Fraction
+    ) -> MeasurementQuantity:
+        """Eleva ``quantity`` a ``exponent`` propagando dimensão e incerteza."""
+        return quantity.pow(exponent)
+
+
+def _coerce_category(value: EpistemicCategory | str) -> EpistemicCategory:
+    if isinstance(value, EpistemicCategory):
+        return value
+    if isinstance(value, str):
+        try:
+            return EpistemicCategory(value)
+        except ValueError as exc:
+            raise EpistemicLaunderingError(
+                f"Categoria epistêmica desconhecida: {value!r}."
+            ) from exc
+    raise EpistemicLaunderingError(
+        f"Tipo inválido para categoria epistêmica: {type(value).__name__}."
+    )
+
+
+def _coerce_maturity(value: EpistemicMaturity | str) -> EpistemicMaturity:
+    if isinstance(value, EpistemicMaturity):
+        return value
+    if isinstance(value, str):
+        try:
+            return EpistemicMaturity(value)
+        except ValueError as exc:
+            raise EpistemicLaunderingError(
+                f"Maturidade epistêmica desconhecida: {value!r}."
+            ) from exc
+    raise EpistemicLaunderingError(
+        f"Tipo inválido para maturidade epistêmica: {type(value).__name__}."
+    )
+
+
+def _coerce_extension(value: RealityExtension | str) -> RealityExtension:
+    if isinstance(value, RealityExtension):
+        return value
+    if isinstance(value, str):
+        try:
+            return RealityExtension(value)
+        except ValueError as exc:
+            raise OntologyValidationError(
+                f"Extensão ontológica não registrada: {value!r}."
+            ) from exc
+    raise OntologyValidationError(
+        f"Tipo inválido para extensão ontológica: {type(value).__name__}."
+    )
+
+
+def _coerce_origin(value: DataOrigin | str) -> tuple[DataOrigin, bool]:
+    if isinstance(value, DataOrigin):
+        return value, value in SYNTHETIC_ORIGINS
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        is_synth_token = normalized in _SYNTHETIC_ORIGIN_TOKENS
+        try:
+            return DataOrigin(normalized), is_synth_token
+        except ValueError:
+            if is_synth_token:
+                return DataOrigin.SYNTHETIC, True
+            raise EpistemicLaunderingError(f"Origem de dados desconhecida: {value!r}.") from None
+    raise EpistemicLaunderingError(f"Tipo inválido para origem de dados: {type(value).__name__}.")
+
+
+def _mapping_indicates_synthetic(mapping: Mapping[str, Any] | None) -> bool:
+    if not mapping:
+        return False
+    if mapping.get("is_synthetic") is True or mapping.get("synthetic") is True:
+        return True
+    raw_origin = mapping.get("origin")
+    if isinstance(raw_origin, DataOrigin):
+        return raw_origin in SYNTHETIC_ORIGINS
+    if isinstance(raw_origin, str) and raw_origin.strip().lower() in _SYNTHETIC_ORIGIN_TOKENS:
+        return True
+    return False
+
+
+class EpistemicParser:
+    """Validador e construtor de nós epistêmicos com bloqueio fail-closed de *epistemic laundering* (RC-M03)."""
+
+    def parse_node(
+        self,
+        *,
+        node_id: str,
+        category: EpistemicCategory | str,
+        maturity: EpistemicMaturity | str,
+        extension: RealityExtension | str,
+        symbol_type: str,
+        payload: Mapping[str, Any],
+        origin: DataOrigin | str = DataOrigin.UNKNOWN,
+        is_synthetic: bool = False,
+        source_category: EpistemicCategory | str | None = None,
+        source_id: str | None = None,
+        observation_record: RawObservationRecord | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> EpistemicNode:
+        """Valida invariantes epistêmicos e cria um ``EpistemicNode`` imutável."""
+        resolved_category = _coerce_category(category)
+        resolved_maturity = _coerce_maturity(maturity)
+        resolved_extension = _coerce_extension(extension)
+        resolved_origin, origin_is_synthetic = _coerce_origin(origin)
+
+        if not isinstance(payload, Mapping):
+            raise EpistemicLaunderingError(
+                f"Payload de nó epistêmico deve ser um mapeamento; recebido {type(payload).__name__}."
+            )
+
+        effective_synthetic = (
+            bool(is_synthetic)
+            or origin_is_synthetic
+            or _mapping_indicates_synthetic(payload)
+            or _mapping_indicates_synthetic(metadata)
+        )
+
+        if resolved_category in PROTECTED_EMPIRICAL_CATEGORIES and effective_synthetic:
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: dado sintético/simulado (origin={resolved_origin.value!r}, "
+                f"is_synthetic={effective_synthetic}) não pode ser rotulado como {resolved_category.value}."
+            )
+
+        if source_category is not None:
+            resolved_source_category = _coerce_category(source_category)
+            if (
+                resolved_source_category in FORBIDDEN_PROMOTION_SOURCES
+                and resolved_category in PROTECTED_EMPIRICAL_CATEGORIES
+            ):
+                raise EpistemicLaunderingError(
+                    f"Bloqueio anti-laundering: promoção silenciosa de "
+                    f"{resolved_source_category.value} para {resolved_category.value} é proibida."
+                )
+
+        observation_digest: str | None = None
+        resolved_source_id = source_id
+        if observation_record is not None:
+            recomputed = hashlib.sha256(
+                observation_record.raw_payload_jcs.encode("utf-8")
+            ).hexdigest()
+            if recomputed != observation_record.raw_digest_sha256:
+                raise ObservationIntegrityError(
+                    f"Registro de observação {observation_record.observation_id!r} apresenta digest adulterado."
+                )
+            observation_digest = observation_record.raw_digest_sha256
+            if resolved_source_id is None:
+                resolved_source_id = observation_record.source_id
+
+        payload_jcs = canonicalize_jcs(payload)
+        metadata_jcs = canonicalize_jcs(metadata or {})
+
+        return EpistemicNode(
+            node_id=node_id,
+            category=resolved_category,
+            maturity=resolved_maturity,
+            extension=resolved_extension,
+            symbol_type=symbol_type,
+            payload_jcs=payload_jcs,
+            origin=resolved_origin,
+            is_synthetic=effective_synthetic,
+            source_id=resolved_source_id,
+            observation_digest_sha256=observation_digest,
+            metadata_jcs=metadata_jcs,
+        )
+
+    def promote_node(
+        self,
+        node: EpistemicNode,
+        target_category: EpistemicCategory | str,
+        *,
+        target_maturity: EpistemicMaturity | str | None = None,
+    ) -> EpistemicNode:
+        """Avalia transição de categoria epistêmica rejeitando promoções ilegítimas fail-closed."""
+        resolved_target = _coerce_category(target_category)
+        resolved_maturity = (
+            _coerce_maturity(target_maturity) if target_maturity is not None else node.maturity
+        )
+
+        if resolved_target in PROTECTED_EMPIRICAL_CATEGORIES:
+            if node.is_synthetic or node.origin in SYNTHETIC_ORIGINS:
+                raise EpistemicLaunderingError(
+                    f"Bloqueio anti-laundering: nó sintético/simulado {node.node_id!r} "
+                    f"não pode ser promovido para {resolved_target.value}."
+                )
+            if node.category in FORBIDDEN_PROMOTION_SOURCES:
+                raise EpistemicLaunderingError(
+                    f"Bloqueio anti-laundering: promoção de {node.category.value} "
+                    f"para {resolved_target.value} no nó {node.node_id!r} é proibida."
+                )
+            if node.category != resolved_target and not (
+                node.category == EpistemicCategory.OBSERVATION
+                and resolved_target == EpistemicCategory.EVIDENCE
+            ):
+                raise EpistemicLaunderingError(
+                    f"Bloqueio anti-laundering: transição não autorizada de "
+                    f"{node.category.value} para {resolved_target.value} no nó {node.node_id!r}."
+                )
+
+        return EpistemicNode(
+            node_id=node.node_id,
+            category=resolved_target,
+            maturity=resolved_maturity,
+            extension=node.extension,
+            symbol_type=node.symbol_type,
+            payload_jcs=node.payload_jcs,
+            origin=node.origin,
+            is_synthetic=node.is_synthetic,
+            source_id=node.source_id,
+            observation_digest_sha256=node.observation_digest_sha256,
+            metadata_jcs=node.metadata_jcs,
+        )
+
+
+def _default_extension_catalog() -> tuple[
+    dict[RealityExtension, tuple[str, ...]],
+    tuple[ShaclNodeShape, ...],
+]:
+    symbols: dict[RealityExtension, tuple[str, ...]] = {
+        RealityExtension.CORE: ("GenericEntity", "ObservationRecord", "ClaimStatement"),
+        RealityExtension.PHYSICAL: ("PhysicalMeasurement", "PhysicalSystem", "ConservationLaw"),
+        RealityExtension.QUANTUM: ("QuantumState", "HamiltonianOperator", "BellTestOutcome"),
+        RealityExtension.BIOLOGICAL: ("BiologicalAssay", "MetabolicPathway", "OrganismPhenotype"),
+        RealityExtension.COGNITIVE: ("CognitiveTask", "BeliefUpdate", "AblationTrial"),
+        RealityExtension.INFORMATION: ("ChannelCapacity", "EntropyEstimate", "CompressionBound"),
+        RealityExtension.CAUSAL: ("CausalMechanism", "InterventionPlan", "CounterfactualQuery"),
+        RealityExtension.MATHEMATICAL: ("FormalTheorem", "EquationalModel", "AxiomSystem"),
+    }
+    shapes: tuple[ShaclNodeShape, ...] = (
+        ShaclNodeShape(
+            shape_id="rc:shape:core:GenericEntity",
+            extension=RealityExtension.CORE,
+            target_symbol_type="GenericEntity",
+            properties=(
+                ShaclPropertyConstraint(
+                    path="label", expected_type="str", min_count=1, max_count=1
+                ),
+            ),
+            closed=False,
+        ),
+        ShaclNodeShape(
+            shape_id="rc:shape:physical:PhysicalMeasurement",
+            extension=RealityExtension.PHYSICAL,
+            target_symbol_type="PhysicalMeasurement",
+            properties=(
+                ShaclPropertyConstraint(
+                    path="value", expected_type="number", min_count=1, max_count=1
+                ),
+                ShaclPropertyConstraint(
+                    path="uncertainty",
+                    expected_type="number",
+                    min_count=1,
+                    max_count=1,
+                    min_inclusive=0.0,
+                ),
+                ShaclPropertyConstraint(path="unit", expected_type="str", min_count=1, max_count=1),
+            ),
+            closed=True,
+        ),
+        ShaclNodeShape(
+            shape_id="rc:shape:quantum:QuantumState",
+            extension=RealityExtension.QUANTUM,
+            target_symbol_type="QuantumState",
+            properties=(
+                ShaclPropertyConstraint(
+                    path="hilbert_dim",
+                    expected_type="int",
+                    min_count=1,
+                    max_count=1,
+                    min_inclusive=2,
+                ),
+                ShaclPropertyConstraint(
+                    path="purity",
+                    expected_type="number",
+                    min_count=1,
+                    max_count=1,
+                    min_inclusive=0.0,
+                    max_inclusive=1.0,
+                ),
+            ),
+            closed=True,
+        ),
+        ShaclNodeShape(
+            shape_id="rc:shape:causal:CausalMechanism",
+            extension=RealityExtension.CAUSAL,
+            target_symbol_type="CausalMechanism",
+            properties=(
+                ShaclPropertyConstraint(
+                    path="cause", expected_type="str", min_count=1, max_count=1
+                ),
+                ShaclPropertyConstraint(
+                    path="effect", expected_type="str", min_count=1, max_count=1
+                ),
+                ShaclPropertyConstraint(
+                    path="identifiable",
+                    expected_type="bool",
+                    min_count=1,
+                    max_count=1,
+                ),
+            ),
+            closed=True,
+        ),
+    )
+    return symbols, shapes
+
+
+class OntologyRegistry:
+    """Registro de extensões ontológicas isoladas e seus shapes SHACL-like (RC-M04, RC-I05)."""
+
+    def __init__(self, *, load_defaults: bool = True) -> None:
+        self._symbols_by_extension: dict[RealityExtension, set[str]] = {}
+        self._shapes_by_key: dict[tuple[RealityExtension, str], ShaclNodeShape] = {}
+        self._load_defaults = load_defaults
+        if load_defaults:
+            default_symbols, default_shapes = _default_extension_catalog()
+            for ext, syms in default_symbols.items():
+                self._symbols_by_extension[ext] = set(syms)
+            for shape in default_shapes:
+                self._shapes_by_key[(shape.extension, shape.target_symbol_type)] = shape
+
+    def register_extension(
+        self,
+        extension: RealityExtension,
+        symbols: Sequence[str],
+        shapes: Sequence[ShaclNodeShape] = (),
+    ) -> None:
+        """Registra símbolos e shapes permitidos para uma extensão ontológica isolada."""
+        resolved_ext = _coerce_extension(extension)
+        bucket = self._symbols_by_extension.setdefault(resolved_ext, set())
+        for symbol in symbols:
+            if not isinstance(symbol, str) or not symbol.strip():
+                raise OntologyValidationError("Símbolo ontológico deve ser uma string não vazia.")
+            bucket.add(symbol)
+        for shape in shapes:
+            if shape.extension != resolved_ext:
+                raise OntologyValidationError(
+                    f"Shape {shape.shape_id!r} declara extensão {shape.extension.value}, "
+                    f"incompatível com registro em {resolved_ext.value}."
+                )
+            bucket.add(shape.target_symbol_type)
+            self._shapes_by_key[(resolved_ext, shape.target_symbol_type)] = shape
+
+    def is_extension_registered(self, extension: RealityExtension) -> bool:
+        """Retorna ``True`` se a extensão foi explicitamente registrada."""
+        return extension in self._symbols_by_extension
+
+    def find_symbol_owners(self, symbol_type: str) -> tuple[RealityExtension, ...]:
+        """Retorna as extensões registradas que possuem ``symbol_type``."""
+        return tuple(
+            ext
+            for ext, syms in sorted(
+                self._symbols_by_extension.items(), key=lambda item: item[0].value
+            )
+            if symbol_type in syms
+        )
+
+    def is_symbol_allowed(
+        self,
+        extension: RealityExtension,
+        symbol_type: str,
+        active_extensions: frozenset[RealityExtension],
+    ) -> bool:
+        """Verifica se ``symbol_type`` pertence à ``extension`` ativa sem vazamento entre extensões."""
+        if extension not in active_extensions:
+            return False
+        registered_symbols = self._symbols_by_extension.get(extension)
+        if registered_symbols is None:
+            return False
+        return symbol_type in registered_symbols
+
+    def get_shape(self, extension: RealityExtension, symbol_type: str) -> ShaclNodeShape | None:
+        """Retorna o ``ShaclNodeShape`` associado ao par ``(extension, symbol_type)``."""
+        return self._shapes_by_key.get((extension, symbol_type))
+
+
+def _matches_expected_type(value: Any, expected_type: str) -> bool:
+    if expected_type == "str":
+        return isinstance(value, str)
+    if expected_type == "bool":
+        return isinstance(value, bool)
+    if expected_type == "int":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected_type == "float":
+        return isinstance(value, float)
+    if expected_type == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected_type == "list":
+        return isinstance(value, list)
+    if expected_type == "dict":
+        return isinstance(value, dict)
+    return False
+
+
+class ShaclShapeValidator:
+    """Validador estrutural SHACL-like com isolamento estrito de extensões (RC-M04, RC-I05)."""
+
+    def __init__(self, registry: OntologyRegistry) -> None:
+        self._registry = registry
+
+    def validate_node(
+        self,
+        node: EpistemicNode,
+        active_extensions: frozenset[RealityExtension],
+        *,
+        fail_closed: bool = True,
+    ) -> ShaclValidationReport:
+        """Valida um nó epistêmico contra extensão ativa, registro de símbolos e shape SHACL-like."""
+        violations: list[str] = []
+
+        if node.extension not in active_extensions:
+            violations.append(
+                f"Extensão {node.extension.value!r} do nó {node.node_id!r} não está ativa."
+            )
+
+        if not self._registry.is_extension_registered(node.extension):
+            violations.append(
+                f"Extensão {node.extension.value!r} não está registrada no OntologyRegistry."
+            )
+        elif not self._registry.is_symbol_allowed(
+            node.extension, node.symbol_type, active_extensions
+        ):
+            owners = self._registry.find_symbol_owners(node.symbol_type)
+            if owners:
+                owner_names = ", ".join(ext.value for ext in owners)
+                violations.append(
+                    f"Vazamento de símbolo entre extensões detectado: {node.symbol_type!r} "
+                    f"pertence a [{owner_names}], não a {node.extension.value!r}."
+                )
+            else:
+                violations.append(
+                    f"Símbolo {node.symbol_type!r} não registrado na extensão {node.extension.value!r}."
+                )
+
+        try:
+            payload = json.loads(node.payload_jcs)
+        except json.JSONDecodeError as exc:
+            violations.append(f"payload_jcs inválido no nó {node.node_id!r}: {exc}")
+            payload = None
+
+        if isinstance(payload, dict):
+            declared_ext_ref = payload.get("$extension")
+            if isinstance(declared_ext_ref, str):
+                active_names = {ext.value for ext in active_extensions}
+                if declared_ext_ref not in active_names:
+                    violations.append(
+                        f"Vazamento de extensão no payload do nó {node.node_id!r}: "
+                        f"$extension={declared_ext_ref!r} não está ativa."
+                    )
+
+            shape = self._registry.get_shape(node.extension, node.symbol_type)
+            if shape is not None:
+                allowed_paths = {prop.path for prop in shape.properties}
+                for prop in shape.properties:
+                    present = prop.path in payload and payload[prop.path] is not None
+                    count = 1 if present else 0
+                    if count < prop.min_count:
+                        violations.append(
+                            f"Shape {shape.shape_id}: propriedade obrigatória "
+                            f"{prop.path!r} ausente no nó {node.node_id!r}."
+                        )
+                        continue
+                    if prop.max_count is not None and count > prop.max_count:
+                        violations.append(
+                            f"Shape {shape.shape_id}: propriedade {prop.path!r} "
+                            f"excede max_count={prop.max_count}."
+                        )
+                    if not present:
+                        continue
+
+                    val = payload[prop.path]
+                    if (
+                        prop.required_extension is not None
+                        and prop.required_extension not in active_extensions
+                    ):
+                        violations.append(
+                            f"Shape {shape.shape_id}: propriedade {prop.path!r} exige extensão "
+                            f"ativa {prop.required_extension.value!r}."
+                        )
+                    if prop.expected_type is not None and not _matches_expected_type(
+                        val, prop.expected_type
+                    ):
+                        violations.append(
+                            f"Shape {shape.shape_id}: propriedade {prop.path!r} espera tipo "
+                            f"{prop.expected_type!r}, recebido {type(val).__name__}."
+                        )
+                    if prop.in_values is not None and val not in prop.in_values:
+                        violations.append(
+                            f"Shape {shape.shape_id}: valor {val!r} de {prop.path!r} "
+                            f"fora do conjunto permitido {prop.in_values!r}."
+                        )
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        if prop.min_inclusive is not None and val < prop.min_inclusive:
+                            violations.append(
+                                f"Shape {shape.shape_id}: valor {val!r} de {prop.path!r} "
+                                f"< min_inclusive ({prop.min_inclusive})."
+                            )
+                        if prop.max_inclusive is not None and val > prop.max_inclusive:
+                            violations.append(
+                                f"Shape {shape.shape_id}: valor {val!r} de {prop.path!r} "
+                                f"> max_inclusive ({prop.max_inclusive})."
+                            )
+
+                if shape.closed:
+                    unexpected = sorted(set(payload.keys()) - allowed_paths)
+                    if unexpected:
+                        violations.append(
+                            f"Shape fechado {shape.shape_id}: propriedades não declaradas "
+                            f"{unexpected!r} no nó {node.node_id!r}."
+                        )
+
+        report = ShaclValidationReport(
+            conforms=len(violations) == 0,
+            violations=tuple(violations),
+        )
+        if fail_closed and not report.conforms:
+            raise OntologyValidationError("; ".join(report.violations))
+        return report
+
+
+@dataclass(frozen=True)
+class RealityIRGraph:
+    """Grafo tipado Reality IR com canonicalização RFC 8785 JCS, PROV-DM e RO-Crate 1.3 (RC-M06, RC-I06)."""
+
+    graph_id: str
+    active_extensions: frozenset[RealityExtension]
+    nodes: tuple[EpistemicNode, ...] = ()
+    edges: tuple[RealityIREdge, ...] = ()
+    agents: tuple[ProvenanceAgent, ...] = ()
+    activities: tuple[ProvenanceActivity, ...] = ()
+    created_at_utc: str = "1970-01-01T00:00:00Z"
+    metadata_jcs: str = "{}"
+    title: str = field(default="Reality IR Graph")
+
+    def __post_init__(self) -> None:
+        if not self.graph_id.strip():
+            raise RealityCompilerError("graph_id não pode ser vazio.")
+        for ext in self.active_extensions:
+            if not isinstance(ext, RealityExtension):
+                raise OntologyValidationError(f"Extensão ativa inválida no grafo: {ext!r}.")
+        node_ids: set[str] = set()
+        for node in self.nodes:
+            if node.node_id in node_ids:
+                raise RealityCompilerError(
+                    f"node_id duplicado no RealityIRGraph: {node.node_id!r}."
+                )
+            if node.extension not in self.active_extensions:
+                raise OntologyValidationError(
+                    f"Nó {node.node_id!r} usa extensão não declarada no grafo: "
+                    f"{node.extension.value!r}."
+                )
+            node_ids.add(node.node_id)
+        for edge in self.edges:
+            if edge.source_id not in node_ids or edge.target_id not in node_ids:
+                raise RealityCompilerError(
+                    f"Aresta ({edge.source_id!r} -> {edge.target_id!r}) referencia nó inexistente."
+                )
+
+    @property
+    def canonical_digest_sha256(self) -> str:
+        """Retorna o digest SHA-256 da representação canônica RFC 8785 JCS do grafo."""
+        return sha256_jcs_digest(self.to_canonical_dict())
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Constrói o dicionário canônico determinístico independente da ordem de inserção."""
+        sorted_extensions = sorted(ext.value for ext in self.active_extensions)
+        sorted_nodes = [
+            {
+                "node_id": node.node_id,
+                "category": node.category.value,
+                "maturity": node.maturity.value,
+                "extension": node.extension.value,
+                "symbol_type": node.symbol_type,
+                "origin": node.origin.value,
+                "is_synthetic": node.is_synthetic,
+                "source_id": node.source_id,
+                "observation_digest_sha256": node.observation_digest_sha256,
+                "payload": json.loads(node.payload_jcs),
+                "metadata": json.loads(node.metadata_jcs),
+            }
+            for node in sorted(self.nodes, key=lambda n: n.node_id)
+        ]
+        sorted_edges = [
+            {
+                "source_id": edge.source_id,
+                "target_id": edge.target_id,
+                "relation": edge.relation.value,
+                "metadata": json.loads(edge.metadata_jcs),
+            }
+            for edge in sorted(
+                self.edges,
+                key=lambda e: (e.source_id, e.target_id, e.relation.value, e.metadata_jcs),
+            )
+        ]
+        sorted_agents = [
+            {
+                "agent_id": agent.agent_id,
+                "name": agent.name,
+                "agent_type": agent.agent_type,
+            }
+            for agent in sorted(self.agents, key=lambda a: a.agent_id)
+        ]
+        sorted_activities = [
+            {
+                "activity_id": act.activity_id,
+                "label": act.label,
+                "started_at_utc": act.started_at_utc,
+                "ended_at_utc": act.ended_at_utc,
+                "agent_id": act.agent_id,
+            }
+            for act in sorted(self.activities, key=lambda a: a.activity_id)
+        ]
+        return {
+            "schema": "RealityIR.v0.1",
+            "graph_id": self.graph_id,
+            "title": self.title,
+            "created_at_utc": self.created_at_utc,
+            "active_extensions": sorted_extensions,
+            "nodes": sorted_nodes,
+            "edges": sorted_edges,
+            "agents": sorted_agents,
+            "activities": sorted_activities,
+            "metadata": json.loads(self.metadata_jcs),
+        }
+
+    def to_canonical_jcs(self) -> str:
+        """Serializa o grafo em JSON canônico RFC 8785 (JCS)."""
+        return canonicalize_jcs(self.to_canonical_dict())
+
+    def to_prov_dm(self) -> dict[str, Any]:
+        """Exporta a proveniência do grafo no formato W3C PROV-DM."""
+        graph_digest = self.canonical_digest_sha256
+        graph_entity_id = f"rc:graph/{self.graph_id}"
+
+        entities: dict[str, dict[str, Any]] = {
+            graph_entity_id: {
+                "prov:type": "rc:RealityIRGraph",
+                "rc:graphId": self.graph_id,
+                "rc:canonicalDigestSha256": graph_digest,
+                "rc:activeExtensions": sorted(ext.value for ext in self.active_extensions),
+            }
+        }
+        for node in sorted(self.nodes, key=lambda n: n.node_id):
+            node_entity_id = f"rc:node/{node.node_id}"
+            entities[node_entity_id] = {
+                "prov:type": f"rc:{node.symbol_type}",
+                "rc:epistemicCategory": node.category.value,
+                "rc:epistemicMaturity": node.maturity.value,
+                "rc:extension": node.extension.value,
+                "rc:origin": node.origin.value,
+                "rc:isSynthetic": node.is_synthetic,
+                "rc:payloadDigestSha256": hashlib.sha256(
+                    node.payload_jcs.encode("utf-8")
+                ).hexdigest(),
+                **(
+                    {"rc:observationDigestSha256": node.observation_digest_sha256}
+                    if node.observation_digest_sha256 is not None
+                    else {}
+                ),
+            }
+
+        activities: dict[str, dict[str, Any]] = {}
+        default_activity_id = f"rc:activity/compile/{self.graph_id}"
+        if self.activities:
+            for act in sorted(self.activities, key=lambda a: a.activity_id):
+                act_key = f"rc:activity/{act.activity_id}"
+                activities[act_key] = {
+                    "prov:label": act.label,
+                    "prov:startTime": act.started_at_utc,
+                    **({"prov:endTime": act.ended_at_utc} if act.ended_at_utc is not None else {}),
+                }
+            primary_activity_id = (
+                f"rc:activity/{sorted(self.activities, key=lambda a: a.activity_id)[0].activity_id}"
+            )
+        else:
+            activities[default_activity_id] = {
+                "prov:label": f"Compile RealityIRGraph {self.graph_id}",
+                "prov:startTime": self.created_at_utc,
+                "prov:endTime": self.created_at_utc,
+            }
+            primary_activity_id = default_activity_id
+
+        agents: dict[str, dict[str, Any]] = {}
+        for agent in sorted(self.agents, key=lambda a: a.agent_id):
+            agents[f"rc:agent/{agent.agent_id}"] = {
+                "prov:type": f"prov:{agent.agent_type}",
+                "prov:label": agent.name,
+            }
+        for node in sorted(self.nodes, key=lambda n: n.node_id):
+            if node.source_id is not None:
+                agent_key = f"rc:agent/{node.source_id}"
+                if agent_key not in agents:
+                    agents[agent_key] = {
+                        "prov:type": "prov:SoftwareAgent",
+                        "prov:label": node.source_id,
+                    }
+        if not agents:
+            agents["rc:agent/reality-compiler"] = {
+                "prov:type": "prov:SoftwareAgent",
+                "prov:label": "Reality Compiler",
+            }
+        default_agent_id = sorted(agents.keys())[0]
+
+        was_derived_from: dict[str, dict[str, str]] = {}
+        for idx, edge in enumerate(
+            sorted(self.edges, key=lambda e: (e.source_id, e.target_id, e.relation.value)),
+            start=1,
+        ):
+            was_derived_from[f"_:wdf{idx}"] = {
+                "prov:generatedEntity": f"rc:node/{edge.target_id}",
+                "prov:usedEntity": f"rc:node/{edge.source_id}",
+                "rc:relation": edge.relation.value,
+            }
+
+        was_generated_by: dict[str, dict[str, str]] = {
+            "_:wgb_graph": {
+                "prov:entity": graph_entity_id,
+                "prov:activity": primary_activity_id,
+            }
+        }
+        was_attributed_to: dict[str, dict[str, str]] = {
+            "_:wat_graph": {
+                "prov:entity": graph_entity_id,
+                "prov:agent": default_agent_id,
+            }
+        }
+
+        for idx, node in enumerate(sorted(self.nodes, key=lambda n: n.node_id), start=1):
+            node_entity_id = f"rc:node/{node.node_id}"
+            was_generated_by[f"_:wgb{idx}"] = {
+                "prov:entity": node_entity_id,
+                "prov:activity": primary_activity_id,
+            }
+            agent_ref = f"rc:agent/{node.source_id}" if node.source_id else default_agent_id
+            was_attributed_to[f"_:wat{idx}"] = {
+                "prov:entity": node_entity_id,
+                "prov:agent": agent_ref,
+            }
+
+        return {
+            "prefix": {
+                "prov": "http://www.w3.org/ns/prov#",
+                "rc": "https://arkhe.org/ns/reality-compiler#",
+            },
+            "entity": entities,
+            "activity": activities,
+            "agent": agents,
+            "wasDerivedFrom": was_derived_from,
+            "wasGeneratedBy": was_generated_by,
+            "wasAttributedTo": was_attributed_to,
+        }
+
+    def to_ro_crate_1_3(self) -> dict[str, Any]:
+        """Exporta o manifesto ``ro-crate-metadata.json`` conforme RO-Crate 1.3."""
+        graph_digest = self.canonical_digest_sha256
+        prov_dm = self.to_prov_dm()
+        prov_digest = sha256_jcs_digest(prov_dm)
+        sorted_nodes = sorted(self.nodes, key=lambda n: n.node_id)
+        sorted_extensions = sorted(ext.value for ext in self.active_extensions)
+
+        has_part: list[dict[str, str]] = [
+            {"@id": "reality-ir.jcs.json"},
+            {"@id": "provenance.prov.json"},
+        ]
+        has_part.extend({"@id": f"#node/{node.node_id}"} for node in sorted_nodes)
+
+        graph_entries: list[dict[str, Any]] = [
+            {
+                "@id": "ro-crate-metadata.json",
+                "@type": "CreativeWork",
+                "conformsTo": {"@id": RO_CRATE_1_3_SPEC_URI},
+                "about": {"@id": "./"},
+            },
+            {
+                "@id": "./",
+                "@type": "Dataset",
+                "identifier": self.graph_id,
+                "name": self.title,
+                "datePublished": self.created_at_utc,
+                "sha256": graph_digest,
+                "conformsTo": [{"@id": ext_uri} for ext_uri in sorted_extensions],
+                "hasPart": has_part,
+            },
+            {
+                "@id": "reality-ir.jcs.json",
+                "@type": "File",
+                "name": "Canonical Reality IR (RFC 8785 JCS)",
+                "encodingFormat": "application/json",
+                "sha256": graph_digest,
+            },
+            {
+                "@id": "provenance.prov.json",
+                "@type": "File",
+                "name": "W3C PROV-DM Provenance Graph",
+                "encodingFormat": "application/json",
+                "conformsTo": {"@id": PROV_DM_SPEC_URI},
+                "sha256": prov_digest,
+            },
+        ]
+
+        for node in sorted_nodes:
+            node_payload_digest = hashlib.sha256(node.payload_jcs.encode("utf-8")).hexdigest()
+            entry: dict[str, Any] = {
+                "@id": f"#node/{node.node_id}",
+                "@type": "CreativeWork",
+                "identifier": node.node_id,
+                "additionalType": f"{node.extension.value}#{node.symbol_type}",
+                "epistemicCategory": node.category.value,
+                "epistemicMaturity": node.maturity.value,
+                "origin": node.origin.value,
+                "isSynthetic": node.is_synthetic,
+                "sha256": node_payload_digest,
+            }
+            if node.observation_digest_sha256 is not None:
+                entry["observationDigestSha256"] = node.observation_digest_sha256
+            if node.source_id is not None:
+                entry["creator"] = {"@id": f"#agent/{node.source_id}"}
+            graph_entries.append(entry)
+
+        seen_agents: set[str] = set()
+        for agent in sorted(self.agents, key=lambda a: a.agent_id):
+            seen_agents.add(agent.agent_id)
+            graph_entries.append(
+                {
+                    "@id": f"#agent/{agent.agent_id}",
+                    "@type": "SoftwareApplication"
+                    if agent.agent_type == "SoftwareAgent"
+                    else "Person",
+                    "name": agent.name,
+                }
+            )
+        for node in sorted_nodes:
+            if node.source_id is not None and node.source_id not in seen_agents:
+                seen_agents.add(node.source_id)
+                graph_entries.append(
+                    {
+                        "@id": f"#agent/{node.source_id}",
+                        "@type": "SoftwareApplication",
+                        "name": node.source_id,
+                    }
+                )
+
+        return {
+            "@context": RO_CRATE_1_3_CONTEXT,
+            "@graph": graph_entries,
+        }

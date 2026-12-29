@@ -5,12 +5,15 @@ from __future__ import annotations
 import ast
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal
 from pathlib import Path
@@ -1340,6 +1343,225 @@ class VerifyFederationContractTests(unittest.TestCase):
                 mock_verify.assert_not_called()
                 self.assertEqual(verdict["status"], "FAIL_CLOSED", verdict)
                 self.assertEqual(verdict["rejection_codes"], ["INVALID_BUNDLE_TYPE"], verdict)
+
+    def test_photonic_atomic_write_rejects_preexisting_symlink_and_syncs_parent_dir(
+        self,
+    ) -> None:
+        """Valida rejeição de symlink pré-existente, flags O_EXCL|O_NOFOLLOW e fsync do diretório pai."""
+        if not hasattr(os, "symlink"):
+            self.skipTest("Plataforma sem suporte a os.symlink")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+
+            # 1. Symlink pré-existente no nome previsível legado `{target}.tmp.{pid}` não pode
+            # sobrescrever a vítima nem promover symlink para o arquivo de destino.
+            victim = root / "victim.txt"
+            victim.write_text("SENSITIVE_ORIGINAL\n", encoding="utf-8")
+            target = root / "verdict.json"
+            legacy_tmp = Path(f"{target}.tmp.{os.getpid()}")
+            os.symlink(victim, legacy_tmp)
+
+            photonic_wrapper._write_atomic_text(target, '{"status":"PASS"}\n')
+            self.assertEqual(victim.read_text(encoding="utf-8"), "SENSITIVE_ORIGINAL\n")
+            self.assertTrue(target.is_file() and not target.is_symlink())
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"status":"PASS"}\n')
+
+            # 2. Symlink pré-existente exatamente no `tmp_path` candidato deve falhar fechado
+            # via O_CREAT|O_EXCL|O_NOFOLLOW sem tocar na vítima nem remover o symlink pré-existente.
+            victim2 = root / "victim2.txt"
+            victim2.write_text("UNTOUCHED\n", encoding="utf-8")
+            target2 = root / "verdict2.json"
+            colliding_tmp = root / "verdict2.json.tmp.collision"
+            os.symlink(victim2, colliding_tmp)
+
+            with (
+                mock.patch.object(photonic_wrapper, "_atomic_tmp_path", return_value=colliding_tmp),
+                self.assertRaises(OSError),
+            ):
+                photonic_wrapper._write_atomic_text(target2, '{"status":"PASS"}\n')
+
+            self.assertEqual(victim2.read_text(encoding="utf-8"), "UNTOUCHED\n")
+            self.assertTrue(colliding_tmp.is_symlink())
+            self.assertFalse(target2.exists())
+
+            # 3. Em POSIX, valida abertura exclusiva 0o600 com O_CREAT|O_EXCL|O_NOFOLLOW
+            # e fsync tanto do arquivo temporário quanto do diretório pai.
+            if os.name == "posix":
+                target3 = root / "verdict3.json"
+                real_open = os.open
+                real_fsync = os.fsync
+                open_calls: list[tuple[str, int, tuple[int, ...]]] = []
+                fsync_fds: list[int] = []
+
+                def spy_open(path: os.PathLike[str] | str, flags: int, *args: int) -> int:
+                    open_calls.append((os.fspath(path), flags, args))
+                    return real_open(path, flags, *args)
+
+                def spy_fsync(fd: int) -> None:
+                    fsync_fds.append(fd)
+                    real_fsync(fd)
+
+                with (
+                    mock.patch.object(os, "open", side_effect=spy_open),
+                    mock.patch.object(os, "fsync", side_effect=spy_fsync),
+                ):
+                    photonic_wrapper._write_atomic_text(target3, '{"status":"PASS"}\n')
+
+                expected_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                tmp_opens = [
+                    (p, fl, extra) for p, fl, extra in open_calls if p.startswith(f"{target3}.tmp.")
+                ]
+                self.assertEqual(len(tmp_opens), 1, open_calls)
+                _tmp_p, tmp_flags, tmp_extra = tmp_opens[0]
+                self.assertEqual(tmp_flags & expected_flags, expected_flags)
+                self.assertEqual(tmp_extra, (0o600,))
+                self.assertGreaterEqual(
+                    len(fsync_fds),
+                    2,
+                    f"esperava fsync no temporário e no diretório pai, obtido {fsync_fds}",
+                )
+
+    def test_photonic_atomic_write_concurrent_intraprocess(self) -> None:
+        """Valida ausência de colisão e corrupção sob concorrência intra-processo em `_write_atomic_text`."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            target = root / "concurrent_verdict.json"
+            workers = 8
+            rounds = 10
+            barrier = threading.Barrier(workers)
+            valid_payloads = {
+                f'{{"worker":{w},"round":{r},"status":"PASS"}}\n'
+                for w in range(workers)
+                for r in range(rounds)
+            }
+
+            def _writer(worker_id: int) -> None:
+                barrier.wait()
+                for round_idx in range(rounds):
+                    payload = f'{{"worker":{worker_id},"round":{round_idx},"status":"PASS"}}\n'
+                    photonic_wrapper._write_atomic_text(target, payload)
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_writer, idx) for idx in range(workers)]
+                for fut in futures:
+                    fut.result()
+
+            self.assertTrue(target.is_file() and not target.is_symlink())
+            self.assertIn(target.read_text(encoding="utf-8"), valid_payloads)
+            leftovers = [p.name for p in root.iterdir() if ".tmp." in p.name]
+            self.assertEqual(leftovers, [], f"temporários órfãos encontrados: {leftovers}")
+
+    def test_photonic_main_emits_fail_closed_json_on_io_and_utf8_errors(self) -> None:
+        """Valida que `main()` retorna JSON FAIL_CLOSED estruturado (exit 2) em FileNotFoundError e UnicodeDecodeError."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            missing_bundle = root / "inexistente.json"
+
+            # 1. FileNotFoundError -> veredito JSON FAIL_CLOSED em stdout e exit code 2
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                rc = photonic_wrapper.main(["--bundle", str(missing_bundle)])
+            self.assertEqual(rc, 2)
+            verdict_missing = contract.loads_strict_json_object(stdout_buf.getvalue().strip())
+            self.assertEqual(verdict_missing["status"], "FAIL_CLOSED", verdict_missing)
+            self.assertEqual(verdict_missing["schema"], photonic_wrapper.VERDICT_SCHEMA_V1)
+            self.assertTrue(verdict_missing["rejection_codes"], verdict_missing)
+            self.assertTrue(verdict_missing["errors"], verdict_missing)
+
+            # 2. FileNotFoundError com --verdict-json -> grava JSON FAIL_CLOSED atomicamente e exit code 2
+            verdict_out = root / "verdict_missing.json"
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                rc = photonic_wrapper.main(
+                    ["--bundle", str(missing_bundle), "--verdict-json", str(verdict_out)]
+                )
+            self.assertEqual(rc, 2)
+            self.assertTrue(verdict_out.is_file())
+            verdict_from_file = contract.loads_strict_json_object(
+                verdict_out.read_text(encoding="utf-8").strip()
+            )
+            self.assertEqual(verdict_from_file["status"], "FAIL_CLOSED", verdict_from_file)
+            self.assertEqual(verdict_from_file["schema"], photonic_wrapper.VERDICT_SCHEMA_V1)
+
+            # 3. UnicodeDecodeError via stdin -> veredito JSON FAIL_CLOSED em stdout e exit code 2
+            bad_stdin = io.TextIOWrapper(io.BytesIO(b"\xff\xfe\xfd"), encoding="utf-8")
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(photonic_wrapper.sys, "stdin", bad_stdin),
+                redirect_stdout(stdout_buf),
+                redirect_stderr(stderr_buf),
+            ):
+                rc = photonic_wrapper.main(["--bundle", "-"])
+            self.assertEqual(rc, 2)
+            verdict_stdin = contract.loads_strict_json_object(stdout_buf.getvalue().strip())
+            self.assertEqual(verdict_stdin["status"], "FAIL_CLOSED", verdict_stdin)
+            self.assertEqual(verdict_stdin["schema"], photonic_wrapper.VERDICT_SCHEMA_V1)
+            self.assertTrue(verdict_stdin["rejection_codes"], verdict_stdin)
+            self.assertTrue(verdict_stdin["errors"], verdict_stdin)
+
+            # 4. UnicodeDecodeError via arquivo com --verdict-json -> grava JSON FAIL_CLOSED e exit code 2
+            bad_utf8_file = root / "bad_utf8.json"
+            bad_utf8_file.write_bytes(b"\xff\xfe\x00invalid-utf8")
+            verdict_utf8_out = root / "verdict_utf8.json"
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                rc = photonic_wrapper.main(
+                    ["--bundle", str(bad_utf8_file), "--verdict-json", str(verdict_utf8_out)]
+                )
+            self.assertEqual(rc, 2)
+            self.assertTrue(verdict_utf8_out.is_file())
+            verdict_utf8 = contract.loads_strict_json_object(
+                verdict_utf8_out.read_text(encoding="utf-8").strip()
+            )
+            self.assertEqual(verdict_utf8["status"], "FAIL_CLOSED", verdict_utf8)
+            self.assertEqual(verdict_utf8["schema"], photonic_wrapper.VERDICT_SCHEMA_V1)
+
+    def test_photonic_verify_bundle_rejects_nonzero_exit_with_pass_status(self) -> None:
+        """Valida que `verify_bundle_json_text` converte `status: PASS` com `returncode != 0` para `VERIFIER_NONZERO_EXIT`."""
+        fake_bin = Path("/fake/photonic-h5-verifier")
+        pass_stdout = b'{"schema": "arkhe-photonic-h5-verification-verdict/v1", "status": "PASS"}'
+
+        for rc in (1, 2, -9):
+            with self.subTest(returncode=rc):
+                fake_proc = subprocess.CompletedProcess(
+                    args=[str(fake_bin)],
+                    returncode=rc,
+                    stdout=pass_stdout,
+                    stderr=b"unexpected error",
+                )
+                with (
+                    mock.patch.object(
+                        photonic_wrapper, "resolve_verifier_binary", return_value=fake_bin
+                    ),
+                    mock.patch.object(photonic_wrapper.subprocess, "run", return_value=fake_proc),
+                ):
+                    verdict = photonic_wrapper.verify_bundle_json_text('{"schema": "v1"}')
+                self.assertEqual(verdict["status"], "FAIL_CLOSED", verdict)
+                self.assertEqual(verdict["rejection_codes"], ["VERIFIER_NONZERO_EXIT"], verdict)
+
+        # Controle: returncode != 0 com status FAIL_CLOSED preserva os códigos originais do binário.
+        fail_stdout = (
+            '{"schema": "arkhe-photonic-h5-verification-verdict/v1", "status": "FAIL_CLOSED", '
+            '"rejection_codes": ["UNTRUSTED_SIGNER_PUBKEY"], "errors": ["chave não confiável"]}'
+        ).encode()
+        fail_proc = subprocess.CompletedProcess(
+            args=[str(fake_bin)],
+            returncode=1,
+            stdout=fail_stdout,
+            stderr=b"",
+        )
+        with (
+            mock.patch.object(photonic_wrapper, "resolve_verifier_binary", return_value=fake_bin),
+            mock.patch.object(photonic_wrapper.subprocess, "run", return_value=fail_proc),
+        ):
+            preserved = photonic_wrapper.verify_bundle_json_text('{"schema": "v1"}')
+        self.assertEqual(preserved["status"], "FAIL_CLOSED", preserved)
+        self.assertEqual(preserved["rejection_codes"], ["UNTRUSTED_SIGNER_PUBKEY"], preserved)
 
     def test_strict_json_f01_and_nfc_jcs_contract(self) -> None:
         """Valida o contrato F0.1 (`loads_strict_json`, `loads_strict_json_object`, `sha256_nfc_jcs_json`)."""

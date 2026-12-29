@@ -17,8 +17,10 @@ from __future__ import annotations
 import argparse
 import copy
 import io
+import itertools
 import json
 import os
+import secrets
 import subprocess
 import sys
 import unittest
@@ -40,7 +42,12 @@ VERIFIER_TIMEOUT_SECS = 30.0
 CARGO_BUILD_TIMEOUT_SECS = 180.0
 REJECTION_FRESHNESS_EXPIRED = "FRESHNESS_EXPIRED"
 REJECTION_INPUT_TOO_LARGE = "INPUT_TOO_LARGE"
+REJECTION_INPUT_IO_ERROR = "INPUT_IO_ERROR"
+REJECTION_INPUT_INVALID_UTF8 = "INPUT_INVALID_UTF8"
 REJECTION_VERIFIER_TIMEOUT = "VERIFIER_TIMEOUT"
+REJECTION_VERIFIER_NONZERO_EXIT = "VERIFIER_NONZERO_EXIT"
+
+_ATOMIC_TMP_COUNTER = itertools.count()
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -216,21 +223,49 @@ def _read_bounded_text(
     return text
 
 
-def _write_atomic_text(path: Path, content: str) -> None:
-    """Grava arquivo de veredito atomicamente via temporário + `fsync` + `os.replace`."""
-    tmp_path = Path(f"{path}.tmp.{os.getpid()}")
+def _atomic_tmp_path(path: Path) -> Path:
+    """Gera caminho temporário único intra-processo (pid + contador atômico + nonce)."""
+    seq = next(_ATOMIC_TMP_COUNTER)
+    nonce = secrets.token_hex(8)
+    return Path(f"{path}.tmp.{os.getpid()}.{seq}.{nonce}")
+
+
+def _sync_parent_dir(path: Path) -> None:
+    """Sincroniza o diretório pai em sistemas POSIX para durabilidade de `os.replace`."""
+    if os.name != "posix":
+        return
+    parent = path.parent if str(path.parent) else Path(".")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(parent, dir_flags)
     try:
-        with tmp_path.open("w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _write_atomic_text(path: Path, content: str) -> None:
+    """Grava arquivo de veredito atomicamente via `O_CREAT|O_EXCL|O_NOFOLLOW` + `fsync` + `os.replace`."""
+    tmp_path = _atomic_tmp_path(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd = -1
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+        finally:
+            if fd != -1:
+                os.close(fd)
         os.replace(tmp_path, path)
-    except OSError:
+    except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
         raise
+    _sync_parent_dir(path)
 
 
 def _fail_closed_verdict(message: str, rejection_code: str) -> dict[str, Any]:
@@ -304,6 +339,12 @@ def verify_bundle_json_text(
         return _fail_closed_verdict(
             f"FAIL_CLOSED: saída JSON inválida do photonic-h5-verifier: {exc}",
             "VERIFIER_INVALID_OUTPUT",
+        )
+    if verdict.get("status") == "PASS" and proc.returncode != 0:
+        return _fail_closed_verdict(
+            f"FAIL_CLOSED [{REJECTION_VERIFIER_NONZERO_EXIT}]: photonic-h5-verifier "
+            f"emitiu status PASS com código de saída {proc.returncode}",
+            REJECTION_VERIFIER_NONZERO_EXIT,
         )
     return verdict
 
@@ -514,8 +555,21 @@ def main(argv: list[str] | None = None) -> int:
                     MAX_H5_BUNDLE_BYTES,
                     source=f"arquivo '{bundle_source}'",
                 )
-    except InputTooLargeError as exc:
-        verdict = _fail_closed_verdict(str(exc), REJECTION_INPUT_TOO_LARGE)
+    except (InputTooLargeError, OSError, UnicodeDecodeError) as exc:
+        if isinstance(exc, InputTooLargeError):
+            verdict = _fail_closed_verdict(str(exc), REJECTION_INPUT_TOO_LARGE)
+        elif isinstance(exc, UnicodeDecodeError):
+            source_desc = "stdin" if bundle_source == "-" else f"arquivo '{bundle_source}'"
+            verdict = _fail_closed_verdict(
+                f"FAIL_CLOSED [{REJECTION_INPUT_INVALID_UTF8}]: {source_desc} não é UTF-8 válido: {exc}",
+                REJECTION_INPUT_INVALID_UTF8,
+            )
+        else:
+            source_desc = "stdin" if bundle_source == "-" else f"arquivo '{bundle_source}'"
+            verdict = _fail_closed_verdict(
+                f"FAIL_CLOSED [{REJECTION_INPUT_IO_ERROR}]: falha ao ler {source_desc}: {exc}",
+                REJECTION_INPUT_IO_ERROR,
+            )
     else:
         verdict = verify_bundle_json_text(
             raw_text,

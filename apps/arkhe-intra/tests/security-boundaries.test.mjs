@@ -334,6 +334,11 @@ test('DAST HTTP: defensive security headers present on API, error, next.config a
 
   // Validar headers defensivos configurados em next.config.mjs (aplicados a todas as rotas Next.js)
   const { default: nextConfig } = await import('../next.config.mjs');
+  assert.equal(
+    nextConfig.productionBrowserSourceMaps,
+    false,
+    'next.config.mjs deve desabilitar source maps de produção no navegador',
+  );
   const headerRules = await nextConfig.headers();
   const globalRule = headerRules.find(r => r.source === '/:path*');
   assert.ok(globalRule, 'next.config.mjs deve definir regra global /:path*');
@@ -555,7 +560,7 @@ test('solana-swap rejects 3xx redirects and oversized upstream responses', async
 });
 
 test('test_assistant_route_propagates_request_signal_to_ask_ollama_and_releases_busy_lock', async () => {
-  const { chmodSync, existsSync, writeFileSync } = await import('node:fs');
+  const { chmodSync, existsSync, readdirSync, writeFileSync } = await import('node:fs');
   const { login } = await import('../lib/auth.mjs');
   const { db } = await import('../lib/store.mjs');
   const { handle } = await import('../lib/http.mjs');
@@ -568,11 +573,46 @@ test('test_assistant_route_propagates_request_signal_to_ask_ollama_and_releases_
     'lib/http.mjs deve encaminhar { signal: request.signal } para askOllama()',
   );
 
+  // 1b. Contrato estático: nenhuma chamada login() usada como sessão síncrona pode omitir await na suíte
+  const testsDir = fileURLToPath(new URL('.', import.meta.url));
+  const syncLoginAssignment = /(?<![=!<>])=\s*\(?\s*login\s*\(/;
+  const unawaitedLoginCalls = [];
+  for (const fileName of readdirSync(testsDir).filter(name => name.endsWith('.test.mjs')).sort()) {
+    const lines = readFileSync(join(testsDir, fileName), 'utf8').split(/\r?\n/);
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const codeLine = lines[idx].replace(/\/\/.*$/, '');
+      if (syncLoginAssignment.test(codeLine)) {
+        unawaitedLoginCalls.push(`${fileName}:${idx + 1}: ${lines[idx].trim()}`);
+        continue;
+      }
+      for (const match of codeLine.matchAll(/(?<!await\s+)\blogin\s*\(/g)) {
+        let depth = 1;
+        let pos = match.index + match[0].length;
+        while (pos < codeLine.length && depth > 0) {
+          if (codeLine[pos] === '(') depth += 1;
+          else if (codeLine[pos] === ')') depth -= 1;
+          pos += 1;
+        }
+        if (depth === 0 && /^\s*\./.test(codeLine.slice(pos))) {
+          unawaitedLoginCalls.push(`${fileName}:${idx + 1}: ${lines[idx].trim()}`);
+          break;
+        }
+      }
+    }
+  }
+  assert.deepEqual(
+    unawaitedLoginCalls,
+    [],
+    `Chamadas login() usadas como sessão síncrona sem await em apps/arkhe-intra/tests/*.test.mjs:\n${unawaitedLoginCalls.join('\n')}`,
+  );
+
   // 2. Teste de integração com executável fake de longa duração
   const credentials = await ensureTestCredentials();
   db().exec('DELETE FROM login_attempts');
   const authorCred = credentials.find(c => c.email === 'author@arkhe.local');
-  const authorSession = login(authorCred.email, authorCred.password);
+  const authorSession = await login(authorCred.email, authorCred.password);
+  assert.equal(typeof authorSession?.token, 'string', 'authorSession.token deve ser string obtida via await login()');
+  assert.ok(authorSession.token.length > 0, 'authorSession.token deve ser não vazio');
 
   const startedMarker = join(process.env.ARKHE_INTRA_DATA_DIR, 'fake-ollama-started.pid');
   const fakeProviderPath = join(process.env.ARKHE_INTRA_DATA_DIR, 'fake-ollama-provider.sh');
@@ -1334,6 +1374,97 @@ test('GET /api/usf/snapshot: telemetria viva UsfAcMatrixTelemetryV1 fail-closed 
     resetAuthProtection();
   }
 });
+
+test('next.config.mjs disables productionBrowserSourceMaps explicitly across all Next.js apps', async () => {
+  const { pathToFileURL } = await import('node:url');
+  const { resolve } = await import('node:path');
+
+  const appsRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+  const targetApps = ['arkhe-intra', 'arkhe-enterprise', 'arkhe-govtech'];
+
+  for (const appName of targetApps) {
+    const configPath = resolve(appsRoot, appName, 'next.config.mjs');
+    const mod = await import(pathToFileURL(configPath).href);
+    const config = typeof mod.default === 'function' ? await mod.default('phase-production-build', {}) : mod.default;
+    assert.strictEqual(
+      config?.productionBrowserSourceMaps,
+      false,
+      `${appName}/next.config.mjs deve declarar explicitamente productionBrowserSourceMaps: false`,
+    );
+  }
+});
+
+test('frontend production directories forbid console.log and console.debug across Next.js apps', async () => {
+  const { existsSync, readdirSync } = await import('node:fs');
+  const { extname, relative, resolve } = await import('node:path');
+
+  const SOURCE_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs']);
+  const FORBIDDEN_CONSOLE_PATTERN = /\bconsole\s*\.\s*(?:log|debug)\s*\(/;
+
+  function findForbiddenConsoleLines(sourceText) {
+    // Remove comentários de bloco preservando quebras de linha para manter números de linha exatos.
+    const withoutBlockComments = sourceText.replace(/\/\*[\s\S]*?\*\//g, match => match.replace(/[^\r\n]/g, ''));
+    const lines = withoutBlockComments.split(/\r?\n/);
+    const hits = [];
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const codeLine = lines[idx].replace(/(^|[^:])\/\/.*$/, '$1');
+      if (FORBIDDEN_CONSOLE_PATTERN.test(codeLine)) {
+        hits.push({ line: idx + 1, text: lines[idx].trim() });
+      }
+    }
+    return hits;
+  }
+
+  // Controles unitários do detector: rejeita console.log/console.debug e permite console.warn/console.error.
+  assert.equal(findForbiddenConsoleLines("console.log('debug payload');").length, 1);
+  assert.equal(findForbiddenConsoleLines("console.debug('trace payload');").length, 1);
+  assert.equal(findForbiddenConsoleLines("console.warn('structured warn');\nconsole.error('structured error');").length, 0);
+
+  function collectSourceFiles(dirPath, out = []) {
+    if (!existsSync(dirPath)) return out;
+    for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === '.next') continue;
+      const fullPath = join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        collectSourceFiles(fullPath, out);
+      } else if (entry.isFile() && SOURCE_EXTENSIONS.has(extname(entry.name))) {
+        out.push(fullPath);
+      }
+    }
+    return out;
+  }
+
+  const appsRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+  const targetApps = ['arkhe-intra', 'arkhe-enterprise', 'arkhe-govtech'];
+  const frontendDirs = ['app', 'src', 'components'];
+  const violations = [];
+
+  for (const appName of targetApps) {
+    const appDir = resolve(appsRoot, appName);
+    const scannedFiles = [];
+    for (const subDir of frontendDirs) {
+      collectSourceFiles(join(appDir, subDir), scannedFiles);
+    }
+    assert.ok(
+      scannedFiles.length > 0,
+      `Nenhum arquivo frontend encontrado em ${appName}/{app,src,components} — verifique os caminhos varridos`,
+    );
+
+    for (const filePath of scannedFiles.sort()) {
+      const content = readFileSync(filePath, 'utf8');
+      for (const hit of findForbiddenConsoleLines(content)) {
+        violations.push(`${relative(appsRoot, filePath)}:${hit.line}: ${hit.text}`);
+      }
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `Chamadas proibidas console.log/console.debug encontradas em código frontend de produção:\n${violations.join('\n')}`,
+  );
+});
+
 
 
 

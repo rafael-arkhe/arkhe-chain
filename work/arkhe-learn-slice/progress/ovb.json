@@ -10,7 +10,7 @@
   "agent_identity": "08a7d42eb97e15440989e57de2d01c7c9735a2ddbb477ea48014fb1330758f54",
   "trust_root_id": "rekor:dryrun:353677ccb42af2a6068c39cbad863063ad02276b573d129816dd9f4c389582be",
   "signatures": [
-    "d50a328a9294b3868cfecd4c38e8a69c7bc842e39b7a02bc9512a4e8fa102f990163c849a245d60b4cf99bbefd59d6cac6734f7e917050b94a2b11e9fa1c8c01"
+    "7b1ae1966adac6cfd40be6d80598f66c1f622ad902efb5653245b0f8303a4aebb7bf2922fb8e02c66413db2beac905dea77469125255872abeec8cfceeb66b0b"
   ],
   "signed_attestation": {
     "schema": "arkhe.signed_attestation.v1",
@@ -27,8 +27,8 @@
       "record_hash": "461c1bda714882f553dc82fcdc3bb3303e29c69fd3a061421093c0a214229d8a"
     },
     "algorithm": "ed25519",
-    "public_key": "1c20374a9b7e70c3036111e6c107b5e56beec7840af8c64443aaf8531c6b9305",
-    "signature": "d50a328a9294b3868cfecd4c38e8a69c7bc842e39b7a02bc9512a4e8fa102f990163c849a245d60b4cf99bbefd59d6cac6734f7e917050b94a2b11e9fa1c8c01",
+    "public_key": "7206f4f26619b076a1e3683322963cdff06c98a872f03bf871bb2b507c4b931b",
+    "signature": "7b1ae1966adac6cfd40be6d80598f66c1f622ad902efb5653245b0f8303a4aebb7bf2922fb8e02c66413db2beac905dea77469125255872abeec8cfceeb66b0b",
     "digest": "461c1bda714882f553dc82fcdc3bb3303e29c69fd3a061421093c0a214229d8a"
   },
   "calibration_summary": {
@@ -101,6 +101,7 @@
       }
     ]
   },
+  "review_closable": true,
   "wormgraph_nodes": [
     {
       "node_id": "6b6636a6c105fa7d88fc3f351fc9db369716065bbd6d0e51abd2f599c3906453",

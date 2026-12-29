@@ -1528,6 +1528,9 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
     def test_staging_admission_probe_rejects_duplicate_json_keys(self) -> None:
         test_staging_admission_probe_rejects_duplicate_json_keys()
 
+    def test_cilium_host_quarantine_ccnp_contract_and_control_plane_preservation(self) -> None:
+        test_cilium_host_quarantine_ccnp_contract_and_control_plane_preservation()
+
 
 def test_staging_admission_probe_rejects_duplicate_json_keys() -> None:
     """staging_admission_probe rejeita ValidatingWebhookConfiguration com chave JSON duplicada ou NaN."""
@@ -1572,6 +1575,105 @@ def test_staging_admission_probe_rejects_duplicate_json_keys() -> None:
         raise AssertionError(
             "check_policy_controller_fail_closed deveria rejeitar NaN em ValidatingWebhookConfiguration."
         )
+
+
+def test_cilium_host_quarantine_ccnp_contract_and_control_plane_preservation() -> None:
+    """Valida template CiliumClusterwideNetworkPolicy de quarentena de host e preservação do plano de controle."""
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    cilium_props = schema["properties"]["ciliumL7"]["properties"]
+    assert "hostQuarantine" in cilium_props, (
+        "values.schema.json deve declarar ciliumL7.properties.hostQuarantine."
+    )
+    hq_schema = cilium_props["hostQuarantine"]
+    assert hq_schema.get("additionalProperties") is False
+    assert "quarantinedNodes" in hq_schema["properties"]
+    assert "controlPlanePort" in hq_schema["properties"]
+
+    values = yaml.safe_load(VALUES_PATH.read_text(encoding="utf-8"))
+    hq_vals = values["ciliumL7"].get("hostQuarantine")
+    assert isinstance(hq_vals, dict), "values.yaml deve declarar ciliumL7.hostQuarantine."
+    assert hq_vals.get("enabled") is False, (
+        "ciliumL7.hostQuarantine.enabled deve ser false por padrão."
+    )
+    assert hq_vals.get("quarantinedNodes") == []
+    assert hq_vals.get("controlPlanePort") == 6443
+
+    tpl = CILIUM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    for required_marker in (
+        "kind: CiliumClusterwideNetworkPolicy",
+        "host-quarantine-",
+        "nodeSelector:",
+        "kubernetes.io/hostname:",
+        "ingress: []",
+        "kube-apiserver",
+        "arkhe.io/host-quarantine",
+    ):
+        assert required_marker in tpl, (
+            f"templates/cilium-network-policy.yaml deve conter {required_marker!r} "
+            "para quarentena de host fail-closed preservando plano de controle."
+        )
+
+    app_project = yaml.safe_load(ARGOCD_APP_PROJECT.read_text(encoding="utf-8"))
+    cluster_whitelist = {
+        (item.get("group"), item.get("kind"))
+        for item in app_project.get("spec", {}).get("clusterResourceWhitelist", [])
+    }
+    assert ("cilium.io", "CiliumClusterwideNetworkPolicy") in cluster_whitelist, (
+        "ops/multicloud/gitops/projects/arkhe.yaml.example deve autorizar "
+        "{ group: cilium.io, kind: CiliumClusterwideNetworkPolicy } em spec.clusterResourceWhitelist."
+    )
+
+    helm = shutil.which("helm")
+    if helm:
+        res = subprocess.run(
+            _helm_cmd(
+                "template",
+                "aws",
+                [
+                    "--set",
+                    "ciliumL7.enabled=true",
+                    "--set",
+                    "ciliumL7.hostQuarantine.enabled=true",
+                    "--set",
+                    "ciliumL7.hostQuarantine.quarantinedNodes[0]=ip-10-0-12-45.ec2.internal",
+                ],
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        docs = [d for d in yaml.safe_load_all(res.stdout) if isinstance(d, dict)]
+        ccnps = [d for d in docs if d.get("kind") == "CiliumClusterwideNetworkPolicy"]
+        assert len(ccnps) == 1
+        ccnp = ccnps[0]
+        assert ccnp["apiVersion"] == "cilium.io/v2"
+        assert ccnp["metadata"]["name"] == "host-quarantine-ip-10-0-12-45-ec2-internal"
+        assert ccnp["spec"]["nodeSelector"] == {
+            "matchLabels": {"kubernetes.io/hostname": "ip-10-0-12-45.ec2.internal"}
+        }
+        assert ccnp["spec"]["ingress"] == []
+        assert any(
+            "kube-apiserver" in (rule.get("toEntities") or []) for rule in ccnp["spec"]["egress"]
+        )
+
+        # Negativo fail-closed: hostQuarantine.enabled=true sem nós deve falhar
+        empty_nodes = subprocess.run(
+            _helm_cmd(
+                "template",
+                "aws",
+                [
+                    "--set",
+                    "ciliumL7.enabled=true",
+                    "--set",
+                    "ciliumL7.hostQuarantine.enabled=true",
+                ],
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert empty_nodes.returncode != 0
 
 
 if __name__ == "__main__":

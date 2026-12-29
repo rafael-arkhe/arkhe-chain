@@ -63,6 +63,7 @@ from arkhe_runtime.experiment_contract import (
     sha256_jcs_canonical,
     validate_gpai_training_data_provenance,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_sha256_hex
 from arkhe_runtime.finetuning_pipeline import (
     DEFAULT_MIN_OOD_F6_SCORE,
     FineTuningPipelineError,
@@ -183,17 +184,11 @@ _ADAMW_WEIGHT_NAMES: frozenset[str] = frozenset(
 
 
 def _normalize_digest_hex(value: Any) -> str | None:
-    """Normaliza digest hexadecimal de 64 caracteres não-nulo (com prefixo `0x` opcional)."""
-    if not isinstance(value, str):
+    """Normaliza digest SHA-256 estrito não-nulo (com prefixo `0x` opcional)."""
+    if not isinstance(value, str) or not is_strict_sha256_hex(value, allow_0x_prefix=True):
         return None
-    cleaned = value.strip().lower()
-    if cleaned.startswith("0x"):
-        cleaned = cleaned[2:]
-    if len(cleaned) != 64 or cleaned == "0" * 64:
-        return None
-    try:
-        bytes.fromhex(cleaned)
-    except ValueError:
+    cleaned = value[2:] if value.startswith("0x") else value
+    if cleaned == "0" * 64:
         return None
     return cleaned
 
@@ -1296,7 +1291,7 @@ class PretrainingModelRegistry:
             raise ModelRegistryLifecycleError(
                 f"INV-ARKHE-09: AlgorithmCardV1 rejeitado em modo fail-closed — {exc}",
                 reason=exc.reason,
-                invariant=exc.invariant,
+                invariant=exc.invariant or "AACA-I9",
             ) from exc
 
         if card_epistemic is EpistemicState.UNVERIFIED:

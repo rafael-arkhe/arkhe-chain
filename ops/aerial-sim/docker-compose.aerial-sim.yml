@@ -1,0 +1,76 @@
+# Stack containerizada para simulação aérea 3D (`learnsyslab/gym-pybullet-drones`)
+# e perfil opcional `px4-sitl` (`PX4-Autopilot` SITL).
+#
+# Uso (simulação determinística 3D com gym-pybullet-drones):
+#   docker compose -f ops/aerial-sim/docker-compose.aerial-sim.yml build aerial-sim
+#   docker compose -f ops/aerial-sim/docker-compose.aerial-sim.yml run --rm aerial-sim \
+#     /workspace/ops/aerial-sim/run_episode.py --seed 42 --mode pid --link-loss-step 48 \
+#     --output /output/episode-report.json
+#
+# Uso opcional com perfil PX4 SITL (loopback-only):
+#   docker compose -f ops/aerial-sim/docker-compose.aerial-sim.yml --profile px4-sitl up -d px4-sitl
+services:
+  aerial-sim:
+    build:
+      context: .
+      dockerfile: Dockerfile.aerial-sim
+    image: arkhe-aerial-sim:local
+    container_name: arkhe-aerial-sim
+    user: "10001:10001"
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m
+    environment:
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONHASHSEED: "0"
+      ARKHE_AERIAL_OUTPUT_DIR: /output
+      TMPDIR: /tmp
+      XDG_CACHE_HOME: /tmp/xdg-cache
+      XDG_CONFIG_HOME: /tmp/xdg-config
+    volumes:
+      - ../..:/workspace:ro
+      - ${ARKHE_AERIAL_OUTPUT_DIR:-./output}:/output:rw
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import pybullet, gym_pybullet_drones, pathlib, sys; sys.exit(0 if pathlib.Path('/workspace/ops/aerial-sim/contract.py').is_file() else 1)",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 5s
+
+  px4-sitl:
+    profiles:
+      - px4-sitl
+    image: mirror.gcr.io/px4io/px4-dev-simulation-jammy@sha256:ba6f790b63f8fec427aaf174a7cb6a89950c69083653e7f67543f49b9ce20928
+    container_name: arkhe-aerial-px4-sitl
+    user: "10001:10001"
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=1g
+    environment:
+      HEADLESS: "1"
+      PX4_SIM_MODEL: ${PX4_SIM_MODEL:-none_iris}
+      PX4_HOME_LAT: ${PX4_HOME_LAT:--23.550520}
+      PX4_HOME_LON: ${PX4_HOME_LON:--46.633308}
+      PX4_HOME_ALT: ${PX4_HOME_ALT:-760.0}
+    ports:
+      - "127.0.0.1:${PX4_MAVLINK_UDP_PORT:-14540}:14540/udp"
+      - "127.0.0.1:${PX4_SIM_LOCKSTEP_PORT:-4560}:4560/tcp"
+    volumes:
+      - ${ARKHE_PX4_SRC_DIR:-./px4-autopilot}:/src/PX4-Autopilot:ro
+    working_dir: /src/PX4-Autopilot
+    command: ["bash", "-lc", "echo 'PX4 SITL container pronto (monte PX4-Autopilot em /src/PX4-Autopilot para iniciar make px4_sitl_default none_iris)' && sleep infinity"]

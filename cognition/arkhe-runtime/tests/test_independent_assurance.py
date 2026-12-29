@@ -12389,3 +12389,792 @@ def test_arch_g1_rejects_empty_hybrid_explicit_state_and_passport_disguise() -> 
         ),
     )
     assert validate_model_passport(valid_hybrid_passport) == valid_hybrid_passport
+
+
+def test_model_foundry_parsers_reject_f01_strict_json_vectors() -> None:
+    """Garante disciplina F0.1 (`strict_json_loads`) nos 3 parsers JSON de `model_foundry_*`.
+
+    Rejeita fail-closed com `REASON_INVALID_STRICT_JSON` e `invariant="ARK-M10"`:
+    - chaves duplicadas exatas (`safety_approved`, `verdict`, `decision`);
+    - colisões de chaves após normalização Unicode NFC/NFD;
+    - overflow numérico IEEE-754 (`1e309`) e constantes não finitas (`NaN`, `Infinity`);
+    - surrogates UTF-16 isolados (`\\ud800` escapado e `"\\ud800"` literal).
+    """
+    import json
+
+    from arkhe_runtime.model_artifact_manifest import (
+        MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION,
+        MODEL_ARTIFACT_SIGNATURE_ALGORITHM,
+    )
+    from arkhe_runtime.model_foundry_assurance import (
+        MODEL_PASSPORT_SCHEMA_VERSION,
+        REASON_INVALID_STRICT_JSON,
+        ModelAssuranceStage,
+        ModelPassportValidationError,
+        PassportKind,
+        VectorV,
+        VectorVEvaluationInput,
+        compute_model_passport_digest,
+        parse_model_passport_json,
+    )
+    from arkhe_runtime.model_foundry_growth import (
+        GrowthAxis,
+        GrowthCertificateValidationError,
+        GrowthVerdict,
+        TransformationContractValidationError,
+        TransformationDecision,
+        TransformationEvidence,
+        TransformationOperation,
+        TransformationPostconditions,
+        TransformationPreconditions,
+        TransformationType,
+        build_growth_certificate,
+        build_transformation_contract,
+        compute_growth_certificate_digest,
+        compute_transformation_contract_digest,
+        evaluate_post_train_competence_retention,
+        execute_progressive_growth,
+        growth_certificate_to_canonical_dict,
+        init_progressive_growth_model,
+        parse_growth_certificate_json,
+        parse_transformation_contract_json,
+        transformation_contract_to_canonical_dict,
+    )
+
+    passport_dict: dict[str, object] = {
+        "schema_version": MODEL_PASSPORT_SCHEMA_VERSION,
+        "passport_id": "passport-arkhe-f01-strict-v1.0.0",
+        "passport_kind": PassportKind.SEED.value,
+        "epistemic_state": "EMPIRICALLY_TESTED",
+        "lifecycle_stage": ModelAssuranceStage.MODEL_VALIDATED.value,
+        "identity": {
+            "model_id": "arkhe-seed-f01-strict",
+            "model_version": "v1.0.0",
+            "scale_tier": "1B",
+            "architecture_family": "dense_transformer",
+            "parent_ids": [],
+            "is_open_weight": False,
+            "allowed_interface": "GATED_EXECUTION",
+            "expressivity_class": "TC0",
+        },
+        "weights": {
+            "weights_sha256": _hex64("1"),
+            "format": "arkhe_weights_v1",
+            "total_params": 1_000_000_000,
+            "active_params": 1_000_000_000,
+            "d_model": 2048,
+            "n_layers": 24,
+            "n_heads": 16,
+            "n_kv_heads": 8,
+            "ffn_hidden_dim": 5504,
+            "max_seq_len": 4096,
+            "qat_profile_digest": _hex64("2"),
+            "hf_commit_sha": "a" * 40,
+        },
+        "tokenizer": {
+            "tokenizer_digest": _hex64("3"),
+            "vocab_size": 65_536,
+            "pt_br_fertility": 1.38,
+            "code_fertility": 1.24,
+            "single_digit_split_rate": 1.0,
+            "fertility_report_digest": _hex64("4"),
+        },
+        "training": {
+            "f1_experiment_hash": _hex64("5"),
+            "dataset_manifest_blake3": _hex64("6"),
+            "shard_report_digest": _hex64("7"),
+            "training_data_provenance_digest": _hex64("8"),
+            "versioned_data_card_digest": _hex64("9"),
+            "arch_contract_digest": _hex64("a"),
+            "mup_coordinate_digest": _hex64("b"),
+            "isoflop_forecast_id": "forecast-f01-strict-01",
+            "generalization_hypothesis_digest": _hex64("c"),
+            "generalization_gate_passed": True,
+            "eval_contamination_rate_pct": 0.0,
+            "seed": 42,
+            "tokens_seen": 100_000_000,
+        },
+        "transfers": [],
+        "evaluation": {
+            "f2_independent_eval_digest": _hex64("d"),
+            "assurance_status": AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE.value,
+            "vector_v": {
+                "C": 0.85,
+                "R": 0.96,
+                "G": 0.84,
+                "T": 0.80,
+                "E": 0.78,
+                "S": 0.99,
+                "P": 1.0,
+            },
+            "external_replication_count": 1,
+            "global_agi_validated": False,
+        },
+        "safety": {
+            "safety_approved": True,
+            "safety_suite_digest": _hex64("e"),
+            "containment_policy_digest": _hex64("f"),
+            "known_limitations": ["TC0 sem composicao de permutacao S5 sem estado externo"],
+        },
+        "provenance": {
+            "manifest_schema_version": MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION,
+            "manifest_digest": _hex64("1"),
+            "harness_digest_sha256": _hex64("2"),
+            "promotion_decision_digest": None,
+            "signer_id": "arkhe-foundry-signer-01",
+            "signer_pubkey_hex": "1" * 64,
+            "signature_algorithm": MODEL_ARTIFACT_SIGNATURE_ALGORITHM,
+            "signature_hex": "2" * 128,
+            "signed_at_unix": NOW,
+        },
+    }
+
+    parent = init_progressive_growth_model(
+        vocab_size=24, d_model=12, ffn_dim=24, n_layers=2, seed=2026
+    )
+    width_res = execute_progressive_growth(
+        parent, growth_axis=GrowthAxis.WIDTH, extra_d_model=4, extra_ffn_dim=8, seed=7
+    )
+    baseline = VectorV(C=0.80, R=0.95, G=0.82, T=0.78, E=0.75, S=0.99, P=1.0)
+    candidate = VectorV(C=0.83, R=0.96, G=0.84, T=0.80, E=0.77, S=0.99, P=1.0)
+    retention, post_verdict, _ = evaluate_post_train_competence_retention(
+        evaluation_executed=True,
+        baseline_eval_digest=_hex64("1"),
+        child_eval_digest=_hex64("2"),
+        vector_v_input=VectorVEvaluationInput(
+            candidate=candidate,
+            baseline=baseline,
+            executor_id="exec-growth-01",
+            evaluator_id="eval-independent-01",
+            generalization_gate_passed=True,
+            eval_contamination_rate_pct=0.0,
+            seeds_evaluated=3,
+            min_required_seeds=3,
+        ),
+    )
+    assert post_verdict is GrowthVerdict.ACCEPTED
+    cert = build_growth_certificate(
+        certificate_id="gcert-f01-strict-001",
+        transformation_contract_id="tcontract-f01-strict-001",
+        parent_model_id="arkhe-seed-100m-v1.0.0",
+        child_model_id="arkhe-evolved-300m-v1.1.0",
+        growth_result=width_res,
+        post_train_retention=retention,
+        evaluator_id="eval-independent-01",
+        evaluated_at_unix=NOW,
+        post_train_verdict=post_verdict,
+    )
+    cert_dict = growth_certificate_to_canonical_dict(cert)
+    contract = build_transformation_contract(
+        contract_id="tcontract-f01-strict-001",
+        transformation_type=TransformationType.PROGRESSIVE_GROWTH,
+        preconditions=TransformationPreconditions(
+            source_model_ids=("arkhe-seed-100m-v1.0.0",),
+            source_weights_sha256=(width_res.parent_weights_sha256,),
+            target_model_id="arkhe-evolved-300m-v1.1.0",
+            structural_compatibility_verified=True,
+            compatibility_report_digest=_hex64("3"),
+            policy_approval_digest=_hex64("5"),
+            executor_id="exec-growth-01",
+            evaluator_id="eval-independent-01",
+        ),
+        operation=TransformationOperation(
+            operator_name="arkhe-progressive-growth-v1",
+            parameters_digest=width_res.parameters_digest,
+            input_artifact_digests=(width_res.parent_weights_sha256,),
+            output_weights_sha256=width_res.child_weights_sha256,
+            output_passport_digest=_hex64("4"),
+            seed=7,
+            executed_at_unix=NOW,
+        ),
+        postconditions=TransformationPostconditions(
+            structural_integrity_passed=True,
+            nan_or_inf_detected=False,
+            regression_check_passed=True,
+        ),
+        evidence=TransformationEvidence(
+            baseline_eval_digest=_hex64("1"),
+            candidate_eval_digest=_hex64("2"),
+            logs_sha256=_hex64("6"),
+            growth_certificate_digest=compute_growth_certificate_digest(cert),
+        ),
+        decided_at_unix=NOW,
+        growth_certificate=cert,
+    )
+    assert contract.promotion.decision is TransformationDecision.ACCEPTED
+    contract_dict = transformation_contract_to_canonical_dict(contract)
+
+    # Controles positivos: JSON válido canônico continua aceito pelos 3 parsers
+    valid_passport_json = json.dumps(passport_dict)
+    valid_cert_json = json.dumps(cert_dict)
+    valid_contract_json = json.dumps(contract_dict)
+    assert compute_model_passport_digest(
+        parse_model_passport_json(valid_passport_json)
+    ) == compute_model_passport_digest(parse_model_passport_json(valid_passport_json))
+    assert compute_growth_certificate_digest(
+        parse_growth_certificate_json(valid_cert_json)
+    ) == compute_growth_certificate_digest(cert)
+    assert compute_transformation_contract_digest(
+        parse_transformation_contract_json(valid_contract_json)
+    ) == compute_transformation_contract_digest(contract)
+
+    nfc_key = "caf\u00e9"
+    nfd_key = "cafe\u0301"
+    nfc_collision_json = f'{{"{nfc_key}": 1, "{nfd_key}": 2}}'
+
+    # 1) ModelPassport: chaves duplicadas, NFC, overflow 1e309, NaN e surrogates UTF-16
+    passport_vectors = (
+        (
+            "duplicate_key_safety_approved",
+            valid_passport_json.replace(
+                '"safety_approved": true',
+                '"safety_approved": false, "safety_approved": true',
+                1,
+            ),
+        ),
+        ("nfc_key_collision_standalone", nfc_collision_json),
+        (
+            "nfc_key_collision_embedded",
+            valid_passport_json[:-1] + ', "caf\\u00e9": 1, "cafe\\u0301": 2}',
+        ),
+        (
+            "ieee754_overflow_1e309",
+            valid_passport_json.replace('"pt_br_fertility": 1.38', '"pt_br_fertility": 1e309', 1),
+        ),
+        (
+            "non_finite_nan",
+            valid_passport_json.replace('"pt_br_fertility": 1.38', '"pt_br_fertility": NaN', 1),
+        ),
+        (
+            "utf16_escaped_surrogate",
+            valid_passport_json.replace(
+                '"passport-arkhe-f01-strict-v1.0.0"',
+                '"passport-arkhe-\\ud800"',
+                1,
+            ),
+        ),
+        (
+            "utf16_literal_surrogate",
+            valid_passport_json.replace(
+                '"passport-arkhe-f01-strict-v1.0.0"',
+                '"passport-arkhe-\ud800"',
+                1,
+            ),
+        ),
+    )
+    for label, bad_payload in passport_vectors:
+        assert bad_payload != valid_passport_json, f"Vetor {label} não alterou o payload"
+        with pytest.raises(ModelPassportValidationError) as exc_passport:
+            parse_model_passport_json(bad_payload)
+        assert exc_passport.value.reason == REASON_INVALID_STRICT_JSON, (
+            f"ModelPassport/{label}: esperado {REASON_INVALID_STRICT_JSON}, obtido {exc_passport.value.reason}"
+        )
+        assert exc_passport.value.invariant == "ARK-M10"
+
+    # 2) GrowthCertificate: chaves duplicadas, NFC, overflow 1e309 e surrogates UTF-16
+    cert_vectors = (
+        (
+            "duplicate_key_verdict",
+            valid_cert_json.replace(
+                '"verdict": "ACCEPTED"',
+                '"verdict": "REJECTED", "verdict": "ACCEPTED"',
+                1,
+            ),
+        ),
+        ("nfc_key_collision_standalone", nfc_collision_json),
+        (
+            "nfc_key_collision_embedded",
+            valid_cert_json[:-1] + ', "caf\\u00e9": 1, "cafe\\u0301": 2}',
+        ),
+        (
+            "ieee754_overflow_1e309",
+            valid_cert_json.replace(
+                f'"max_abs_logit_diff": {cert_dict["pre_train_functional_preservation"]["max_abs_logit_diff"]}',
+                '"max_abs_logit_diff": 1e309',
+                1,
+            ),
+        ),
+        (
+            "utf16_escaped_surrogate",
+            valid_cert_json.replace(
+                '"gcert-f01-strict-001"',
+                '"gcert-\\ud800"',
+                1,
+            ),
+        ),
+        (
+            "utf16_literal_surrogate",
+            valid_cert_json.replace(
+                '"gcert-f01-strict-001"',
+                '"gcert-\ud800"',
+                1,
+            ),
+        ),
+    )
+    for label, bad_payload in cert_vectors:
+        assert bad_payload != valid_cert_json, f"Vetor {label} não alterou o payload"
+        with pytest.raises(GrowthCertificateValidationError) as exc_cert:
+            parse_growth_certificate_json(bad_payload)
+        assert exc_cert.value.reason == REASON_INVALID_STRICT_JSON, (
+            f"GrowthCertificate/{label}: esperado {REASON_INVALID_STRICT_JSON}, obtido {exc_cert.value.reason}"
+        )
+        assert exc_cert.value.invariant == "ARK-M10"
+
+    # 3) TransformationContract: chaves duplicadas, NFC, overflow 1e309 e surrogates UTF-16
+    contract_vectors = (
+        (
+            "duplicate_key_decision",
+            valid_contract_json.replace(
+                '"decision": "ACCEPTED"',
+                '"decision": "REJECTED", "decision": "ACCEPTED"',
+                1,
+            ),
+        ),
+        ("nfc_key_collision_standalone", nfc_collision_json),
+        (
+            "nfc_key_collision_embedded",
+            valid_contract_json[:-1] + ', "caf\\u00e9": 1, "cafe\\u0301": 2}',
+        ),
+        (
+            "ieee754_overflow_1e309",
+            valid_contract_json.replace(
+                f'"seed": {contract_dict["operation"]["seed"]}',
+                '"seed": 1e309',
+                1,
+            ),
+        ),
+        (
+            "utf16_escaped_surrogate",
+            valid_contract_json.replace(
+                '"tcontract-f01-strict-001"',
+                '"tcontract-\\ud800"',
+                1,
+            ),
+        ),
+        (
+            "utf16_literal_surrogate",
+            valid_contract_json.replace(
+                '"tcontract-f01-strict-001"',
+                '"tcontract-\ud800"',
+                1,
+            ),
+        ),
+    )
+    for label, bad_payload in contract_vectors:
+        assert bad_payload != valid_contract_json, f"Vetor {label} não alterou o payload"
+        with pytest.raises(TransformationContractValidationError) as exc_contract:
+            parse_transformation_contract_json(bad_payload)
+        assert exc_contract.value.reason == REASON_INVALID_STRICT_JSON, (
+            f"TransformationContract/{label}: esperado {REASON_INVALID_STRICT_JSON}, obtido {exc_contract.value.reason}"
+        )
+        assert exc_contract.value.invariant == "ARK-M10"
+
+
+def test_model_foundry_modules_forbid_raw_json_loads() -> None:
+    """Guarda estrutural AST: nenhum módulo `model_foundry_*.py` pode invocar `json.loads` ou `json.load`."""
+    import ast
+    from pathlib import Path
+
+    runtime_pkg_dir = Path(__file__).resolve().parents[1] / "arkhe_runtime"
+    module_paths = sorted(runtime_pkg_dir.glob("model_foundry_*.py"))
+    discovered_names = {path.name for path in module_paths}
+    assert {"model_foundry_assurance.py", "model_foundry_growth.py"}.issubset(discovered_names), (
+        f"Módulos model_foundry_*.py esperados ausentes; encontrados: {sorted(discovered_names)}"
+    )
+
+    forbidden_json_funcs = {"loads", "load"}
+    violations: list[str] = []
+    missing_strict_parser: list[str] = []
+
+    for module_path in module_paths:
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+
+        json_module_aliases: set[str] = set()
+        direct_loader_aliases: set[str] = set()
+        calls_strict_json_loads = False
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "json":
+                        json_module_aliases.add(alias.asname or "json")
+            elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                for alias in node.names:
+                    if alias.name in forbidden_json_funcs:
+                        direct_loader_aliases.add(alias.asname or alias.name)
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr in forbidden_json_funcs
+                and isinstance(func.value, ast.Name)
+                and func.value.id in json_module_aliases
+            ):
+                violations.append(
+                    f"{module_path.name}:{node.lineno}: chamada direta proibida a "
+                    f"{func.value.id}.{func.attr}(...)"
+                )
+            elif isinstance(func, ast.Name) and func.id in direct_loader_aliases:
+                violations.append(
+                    f"{module_path.name}:{node.lineno}: chamada direta proibida a "
+                    f"{func.id}(...) importada de json"
+                )
+            elif (
+                isinstance(func, ast.Name)
+                and func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in json_module_aliases
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value in forbidden_json_funcs
+            ):
+                violations.append(
+                    f"{module_path.name}:{node.lineno}: acesso dinâmico proibido "
+                    f"getattr({node.args[0].id}, {node.args[1].value!r})"
+                )
+            elif isinstance(func, ast.Name) and func.id == "strict_json_loads":
+                calls_strict_json_loads = True
+            elif isinstance(func, ast.Attribute) and func.attr == "strict_json_loads":
+                calls_strict_json_loads = True
+
+        if module_path.name in {"model_foundry_assurance.py", "model_foundry_growth.py"} and (
+            not calls_strict_json_loads
+        ):
+            missing_strict_parser.append(module_path.name)
+
+    assert not violations, (
+        "Módulos `model_foundry_*.py` não podem invocar `json.loads` ou `json.load` diretamente; "
+        f"use `strict_json_loads` (F0.1). Violações AST: {violations}"
+    )
+    assert not missing_strict_parser, (
+        "Módulos `model_foundry_*.py` com parsers JSON devem invocar `strict_json_loads`: "
+        f"ausente em {missing_strict_parser}"
+    )
+
+
+def test_model_foundry_hex_validators_reject_whitespace_bypass() -> None:
+    """Fail-closed: validadores hex de model_artifact_manifest, model_foundry_assurance e model_foundry_growth rejeitam whitespace."""
+    from arkhe_runtime.model_artifact_manifest import (
+        ModelArtifactManifestError,
+    )
+    from arkhe_runtime.model_artifact_manifest import (
+        _require_non_zero_hex as mam_require_non_zero_hex,
+    )
+    from arkhe_runtime.model_foundry_assurance import (
+        ModelPassportValidationError,
+    )
+    from arkhe_runtime.model_foundry_assurance import (
+        _require_non_zero_hex as mfa_require_non_zero_hex,
+    )
+    from arkhe_runtime.model_foundry_growth import (
+        _require_sha256_hex as mfg_require_sha256_hex,
+    )
+
+    assert mam_require_non_zero_hex("a" * 64, "digest") == "a" * 64
+    assert mfa_require_non_zero_hex("b" * 64, "digest") == "b" * 64
+    assert (
+        mfg_require_sha256_hex("c" * 64, "digest", error_cls=ModelArtifactManifestError) == "c" * 64
+    )
+
+    for bad_hex in (
+        "a" * 30 + "  " + "b" * 32,
+        "0" * 30 + "  " + "0" * 32,
+        "a" * 31 + "\t\n" + "b" * 31,
+    ):
+        with pytest.raises(ModelArtifactManifestError) as exc_mam:
+            mam_require_non_zero_hex(bad_hex, "digest")
+        assert exc_mam.value.reason == "invalid_digest"
+
+        with pytest.raises(ModelPassportValidationError) as exc_mfa:
+            mfa_require_non_zero_hex(bad_hex, "digest")
+        assert exc_mfa.value.reason == "invalid_digest"
+
+        with pytest.raises(ModelArtifactManifestError) as exc_mfg:
+            mfg_require_sha256_hex(bad_hex, "digest", error_cls=ModelArtifactManifestError)
+        assert exc_mfg.value.reason == "invalid_digest"
+
+
+@pytest.mark.parametrize(
+    ("bad_hex", "expected_len"),
+    [
+        ("aa" + (" " * 60) + "bb", 64),
+        ("aa" + ("\t" * 60) + "bb", 64),
+        ("aa" + ("\n" * 60) + "bb", 64),
+        ("0xaa" + (" " * 60) + "bb", 64),
+        ("A" * 64, 64),
+        ("aa" + (" " * 124) + "bb", 128),
+        ("aa" + ("\t" * 124) + "bb", 128),
+        ("aa" + ("\n" * 124) + "bb", 128),
+        ("A" * 128, 128),
+    ],
+)
+def test_independent_assurance_is_hex_len_rejects_whitespace_and_uppercase(
+    bad_hex: str, expected_len: int
+) -> None:
+    """Validador _is_hex_len de independent_assurance deve rejeitar whitespace interno e maiúsculas."""
+    from arkhe_runtime.independent_assurance import _is_hex_len
+
+    assert _is_hex_len(bad_hex, expected_len) is False
+
+
+@pytest.mark.parametrize(
+    ("bad_hex", "length"),
+    [
+        ("aa" + (" " * 60) + "bb", 64),
+        ("aa\t" + ("0" * 60) + "bb", 64),
+        ("0x" + ("a" * 62), 64),
+        ("aa" + (" " * 124) + "bb", 128),
+    ],
+)
+def test_independent_assurance_is_hex_len_rejects_whitespace_bypass(
+    bad_hex: str, length: int
+) -> None:
+    """Fail-closed: independent_assurance._is_hex_len rejeita whitespace interno e prefixo 0x."""
+    from arkhe_runtime.independent_assurance import _is_hex_len
+
+    assert _is_hex_len("a" * length, length) is True
+    assert _is_hex_len(bad_hex, length) is False
+
+
+def test_residual_runtime_modules_forbid_manual_fromhex_validators() -> None:
+    """Guarda estrutural AST: nenhum dos 11 módulos residuais pode validar hex com `try: bytes.fromhex(...) except ValueError:`."""
+    import ast
+    from pathlib import Path
+
+    runtime_pkg_dir = Path(__file__).resolve().parents[1] / "arkhe_runtime"
+    target_rel_paths = (
+        "eval_harness/instrument.py",
+        "eval_harness/decomposition.py",
+        "independent_assurance.py",
+        "viability_observatory.py",
+        "operational_governance.py",
+        "metacognition/graduated_response.py",
+        "teleology/evaluator.py",
+        "social.py",
+        "wormgraph_client.py",
+        "rvf_rvqs_contract.py",
+        "rvf_rvqs_codec.py",
+    )
+
+    def _catches_value_error(handler: ast.ExceptHandler) -> bool:
+        if handler.type is None:
+            return True
+        if isinstance(handler.type, ast.Name):
+            return handler.type.id in {"ValueError", "Exception"}
+        if isinstance(handler.type, ast.Tuple):
+            return any(
+                isinstance(el, ast.Name) and el.id in {"ValueError", "Exception"}
+                for el in handler.type.elts
+            )
+        return False
+
+    def _is_bytes_fromhex_call(expr: ast.AST) -> bool:
+        return (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "fromhex"
+            and isinstance(expr.func.value, ast.Name)
+            and expr.func.value.id == "bytes"
+        )
+
+    violations: list[str] = []
+    missing_strict_hex: list[str] = []
+
+    for rel_path in target_rel_paths:
+        module_path = runtime_pkg_dir / rel_path
+        assert module_path.is_file(), f"Módulo alvo ausente: {rel_path}"
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+
+        calls_is_strict_hex = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                if (isinstance(func, ast.Name) and func.id == "is_strict_hex") or (
+                    isinstance(func, ast.Attribute) and func.attr == "is_strict_hex"
+                ):
+                    calls_is_strict_hex = True
+
+            if isinstance(node, ast.Try) and any(_catches_value_error(h) for h in node.handlers):
+                for stmt in node.body:
+                    if isinstance(stmt, ast.Expr) and _is_bytes_fromhex_call(stmt.value):
+                        violations.append(
+                            f"{rel_path}:{stmt.lineno}: validação manual proibida com "
+                            "`try: bytes.fromhex(...) except ValueError:`"
+                        )
+                    elif (
+                        isinstance(stmt, ast.Assign)
+                        and len(stmt.targets) == 1
+                        and isinstance(stmt.targets[0], ast.Name)
+                        and stmt.targets[0].id == "_"
+                        and _is_bytes_fromhex_call(stmt.value)
+                    ):
+                        violations.append(
+                            f"{rel_path}:{stmt.lineno}: validação manual proibida com "
+                            "`try: _ = bytes.fromhex(...) except ValueError:`"
+                        )
+
+        if not calls_is_strict_hex:
+            missing_strict_hex.append(rel_path)
+
+    assert not violations, (
+        "Os 11 módulos residuais não podem usar `bytes.fromhex(...)` em blocos "
+        "`try/except ValueError` de validação; delegue para `f01_jcs_core.is_strict_hex`. "
+        f"Violações AST: {violations}"
+    )
+    assert not missing_strict_hex, (
+        "Todos os 11 módulos residuais devem invocar `f01_jcs_core.is_strict_hex`: "
+        f"ausente em {missing_strict_hex}"
+    )
+
+
+def test_validate_model_passport_normalizes_none_expressivity_invariant_to_arch_g1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor ARCH-G1: normaliza invariant=None de ArchExpressivityContractError para 'ARCH-G1'."""
+    import arkhe_runtime.model_foundry_assurance as mfa
+    from arkhe_runtime.arch_expressivity_contract import ArchExpressivityContractError
+    from arkhe_runtime.model_artifact_manifest import (
+        MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION,
+        MODEL_ARTIFACT_SIGNATURE_ALGORITHM,
+    )
+    from arkhe_runtime.model_foundry_assurance import (
+        MODEL_PASSPORT_SCHEMA_VERSION,
+        ModelAssuranceStage,
+        ModelPassportValidationError,
+        PassportKind,
+        parse_model_passport_dict,
+        validate_model_passport,
+    )
+
+    passport = parse_model_passport_dict(
+        {
+            "schema_version": MODEL_PASSPORT_SCHEMA_VERSION,
+            "passport_id": "passport-arkhe-arch-g1-invariant-fallback-001",
+            "passport_kind": PassportKind.SEED.value,
+            "epistemic_state": "EMPIRICALLY_TESTED",
+            "lifecycle_stage": ModelAssuranceStage.MODEL_VALIDATED.value,
+            "identity": {
+                "model_id": "arkhe-seed-arch-g1-fallback-v1.0.0",
+                "model_version": "v1.0.0",
+                "scale_tier": "1B",
+                "architecture_family": "dense_transformer",
+                "parent_ids": [],
+                "is_open_weight": False,
+                "allowed_interface": "GATED_EXECUTION",
+                "expressivity_class": "TC0",
+            },
+            "weights": {
+                "weights_sha256": _hex64("1"),
+                "format": "arkhe_weights_v1",
+                "total_params": 1_000_000_000,
+                "active_params": 1_000_000_000,
+                "d_model": 2048,
+                "n_layers": 24,
+                "n_heads": 16,
+                "n_kv_heads": 4,
+                "ffn_hidden_dim": 5632,
+                "max_seq_len": 4096,
+                "qat_profile_digest": _hex64("2"),
+                "hf_commit_sha": "a" * 40,
+            },
+            "tokenizer": {
+                "tokenizer_digest": _hex64("3"),
+                "vocab_size": 65_536,
+                "pt_br_fertility": 1.32,
+                "code_fertility": 1.15,
+                "single_digit_split_rate": 1.0,
+                "fertility_report_digest": _hex64("4"),
+            },
+            "training": {
+                "f1_experiment_hash": _hex64("5"),
+                "dataset_manifest_blake3": _hex64("6"),
+                "shard_report_digest": _hex64("7"),
+                "training_data_provenance_digest": _hex64("8"),
+                "versioned_data_card_digest": _hex64("9"),
+                "arch_contract_digest": _hex64("a"),
+                "mup_coordinate_digest": _hex64("b"),
+                "isoflop_forecast_id": "isoflop-fc-passport-arch-g1-fallback-001",
+                "generalization_hypothesis_digest": _hex64("c"),
+                "generalization_gate_passed": True,
+                "eval_contamination_rate_pct": 0.0,
+                "seed": 2026,
+                "tokens_seen": 100_000_000,
+            },
+            "transfers": [],
+            "evaluation": {
+                "f2_independent_eval_digest": _hex64("d"),
+                "assurance_status": AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE.value,
+                "vector_v": {
+                    "C": 0.80,
+                    "R": 0.96,
+                    "G": 0.82,
+                    "T": 0.78,
+                    "E": 0.85,
+                    "S": 0.99,
+                    "P": 1.0,
+                },
+                "external_replication_count": 1,
+                "global_agi_validated": False,
+            },
+            "safety": {
+                "safety_approved": True,
+                "safety_suite_digest": _hex64("e"),
+                "containment_policy_digest": _hex64("f"),
+                "known_limitations": [
+                    "out_of_class_permutation_composition_without_external_state"
+                ],
+            },
+            "provenance": {
+                "manifest_schema_version": MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION,
+                "manifest_digest": _hex64("1"),
+                "harness_digest_sha256": _hex64("2"),
+                "promotion_decision_digest": None,
+                "signer_id": "arkhe-foundry-signer-01",
+                "signer_pubkey_hex": _hex64("3"),
+                "signature_algorithm": MODEL_ARTIFACT_SIGNATURE_ALGORITHM,
+                "signature_hex": _hex64("4") * 2,
+                "signed_at_unix": 1_760_000_000,
+            },
+        }
+    )
+
+    def _raise_without_invariant(_decl: object) -> None:
+        err = ArchExpressivityContractError(
+            "falha simulada de expressividade sem invariante explícita",
+            reason="invalid_expressivity_class",
+        )
+        err.invariant = None
+        raise err
+
+    monkeypatch.setattr(mfa, "validate_arch_expressivity_declaration", _raise_without_invariant)
+
+    with pytest.raises(ModelPassportValidationError) as exc_info:
+        validate_model_passport(passport)
+
+    assert exc_info.value.reason == "invalid_expressivity_class"
+    assert exc_info.value.invariant == "ARCH-G1"
+
+
+def test_model_passport_validation_error_normalizes_none_invariant() -> None:
+    """Teste consumidor fail-closed: ModelPassportValidationError normaliza invariant=None/vazio."""
+    import inspect
+
+    from arkhe_runtime.model_artifact_manifest import MODEL_ARTIFACT_INVARIANT
+    from arkhe_runtime.model_foundry_assurance import ModelPassportValidationError
+
+    sig = inspect.signature(ModelPassportValidationError.__init__)
+    invariant_annotation = str(sig.parameters["invariant"].annotation)
+    assert "None" in invariant_annotation
+
+    err_none = ModelPassportValidationError("falha sem invariante", invariant=None)
+    assert err_none.invariant == MODEL_ARTIFACT_INVARIANT
+    assert isinstance(err_none.invariant, str) and err_none.invariant.strip()
+
+    err_blank = ModelPassportValidationError("falha com invariante em branco", invariant="   ")
+    assert err_blank.invariant == MODEL_ARTIFACT_INVARIANT
+
+    err_arch = ModelPassportValidationError("falha ARCH-G1", invariant="ARCH-G1")
+    assert err_arch.invariant == "ARCH-G1"

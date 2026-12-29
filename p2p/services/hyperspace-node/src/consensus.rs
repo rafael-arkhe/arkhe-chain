@@ -799,6 +799,7 @@ const DEFAULT_HANDSHAKE_RATE_LIMIT_REFILL_PER_SEC: f64 = 16.0;
 
 /// Proposal metadata admitted into Mysticeti consensus after L4 Gateway verification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SelfImprovementProposal {
     pub proposal_id: Digest32,
     pub proposer_id: String,
@@ -6262,6 +6263,30 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    #[test]
+    fn test_self_improvement_proposal_denies_unknown_fields() {
+        let proposal = SelfImprovementProposal::new(
+            "node-local".into(),
+            "atualização controlada".into(),
+            "bafk2-weights-test".into(),
+            arkhe_core::hash_blake3(b"eval-verdict"),
+            1_700_000_000,
+            ProposalScope::ProtectedWeights,
+        );
+        let mut value = serde_json::to_value(&proposal).expect("serializar proposta válida");
+        value
+            .as_object_mut()
+            .expect("objeto JSON")
+            .insert("campo_desconhecido".to_string(), serde_json::json!(true));
+        let raw = serde_json::to_vec(&value).expect("codificar JSON");
+        let err = arkhe_core::from_strict_json_slice::<SelfImprovementProposal>(&raw)
+            .expect_err("SelfImprovementProposal deve rejeitar campos desconhecidos");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "erro inesperado ao rejeitar campo desconhecido: {err}"
+        );
     }
 
     #[tokio::test]

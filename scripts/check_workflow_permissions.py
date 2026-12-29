@@ -400,6 +400,7 @@ CI_REQUIRED_EVIDENCE_JOBS: tuple[str, ...] = (
     "workflow-permissions-audit",
     "pnpm-lockfile-guard",
     "arkhe-rf-tests",
+    "arkhe-rf-ml-quantum-tests",
     "openapi-contracts",
     "go-evidence-api",
 )
@@ -2239,7 +2240,7 @@ CI_CACHE_KEY_ISOLATION_RULES: dict[str, CacheKeyIsolationRule] = {
     ),
 }
 
-CI_REQUIRED_CACHE_ECOSYSTEMS: tuple[str, ...] = ("cargo", "uv", "npm")
+CI_REQUIRED_CACHE_ECOSYSTEMS: tuple[str, ...] = ("cargo", "uv", "pnpm")
 
 
 def _infer_cache_ecosystem(step: dict[str, Any]) -> str | None:
