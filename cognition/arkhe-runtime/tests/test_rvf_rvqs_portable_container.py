@@ -626,3 +626,29 @@ def test_validate_afir_mmr_section_scales_linearly_without_quadratic_recomputati
     with pytest.raises(RvfRvqsContractError) as tampered_exc:
         validate_afir_mmr_section(tampered_entries, expected_final_root)
     assert tampered_exc.value.code is RvfRvqsErrorCode.MMR_ROOT_MISMATCH
+
+
+@pytest.mark.parametrize(
+    "bad_hex64",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "0x" + "aa" + (" " * 60) + "bb",
+    ],
+)
+def test_rvf_rvqs_hex_validators_reject_internal_whitespace(bad_hex64: str) -> None:
+    """Validadores hex de rvf_rvqs_contract e rvf_rvqs_codec devem rejeitar whitespace interno."""
+    from arkhe_runtime.rvf_rvqs_codec import _require_hex64_value
+    from arkhe_runtime.rvf_rvqs_contract import _require_bytes32_hex, _require_hex64
+
+    with pytest.raises(RvfRvqsContractError):
+        _require_hex64(bad_hex64, "digest", RvfRvqsErrorCode.INVALID_CONTAINER_ENCODING)
+
+    with pytest.raises(RvfRvqsContractError):
+        _require_bytes32_hex(bad_hex64, "receipt_hash", RvfRvqsErrorCode.INVALID_CONTAINER_ENCODING)
+
+    with pytest.raises(RvfRvqsContractError):
+        _require_hex64_value(
+            bad_hex64, field_name="digest", code=RvfRvqsErrorCode.INVALID_CONTAINER_ENCODING
+        )

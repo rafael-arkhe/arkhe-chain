@@ -123,3 +123,23 @@ def test_human_decision_fail_closed_when_required_n1_field_missing(missing_field
     kwargs = {missing_field: None}
     ep = _valid_human_decision(**kwargs)
     assert ep.is_valid_n1_human_decision is False
+
+
+@pytest.mark.parametrize(
+    "bad_hex64",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "0x" + "aa" + (" " * 60) + "bb",
+    ],
+)
+def test_wormgraph_normalize_bytes32_rejects_internal_whitespace(bad_hex64: str) -> None:
+    """_normalize_bytes32 não deve aceitar hex com whitespace interno como bytes32 bruto."""
+    from arkhe_runtime.episodic_memory import keccak256_hex
+    from arkhe_runtime.f01_jcs_core import is_strict_hex
+    from arkhe_runtime.wormgraph_client import _normalize_bytes32
+
+    normalized = _normalize_bytes32(bad_hex64)
+    assert normalized == keccak256_hex(bad_hex64.encode("utf-8"))
+    assert is_strict_hex(normalized, expected_len=64, allow_0x_prefix=True)

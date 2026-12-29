@@ -12895,3 +12895,26 @@ def test_model_foundry_hex_validators_reject_whitespace_bypass() -> None:
         with pytest.raises(ModelArtifactManifestError) as exc_mfg:
             mfg_require_sha256_hex(bad_hex, "digest", error_cls=ModelArtifactManifestError)
         assert exc_mfg.value.reason == "invalid_digest"
+
+
+@pytest.mark.parametrize(
+    ("bad_hex", "expected_len"),
+    [
+        ("aa" + (" " * 60) + "bb", 64),
+        ("aa" + ("\t" * 60) + "bb", 64),
+        ("aa" + ("\n" * 60) + "bb", 64),
+        ("0xaa" + (" " * 60) + "bb", 64),
+        ("A" * 64, 64),
+        ("aa" + (" " * 124) + "bb", 128),
+        ("aa" + ("\t" * 124) + "bb", 128),
+        ("aa" + ("\n" * 124) + "bb", 128),
+        ("A" * 128, 128),
+    ],
+)
+def test_independent_assurance_is_hex_len_rejects_whitespace_and_uppercase(
+    bad_hex: str, expected_len: int
+) -> None:
+    """Validador _is_hex_len de independent_assurance deve rejeitar whitespace interno e maiúsculas."""
+    from arkhe_runtime.independent_assurance import _is_hex_len
+
+    assert _is_hex_len(bad_hex, expected_len) is False

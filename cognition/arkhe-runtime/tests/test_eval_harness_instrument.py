@@ -326,3 +326,29 @@ def test_ood_trace_vector_rejects_single_step_and_tampering() -> None:
     assert exc_confirmed.value.reason == REASON_UNVERIFIED_CONFIRMED_SELF_REPORT
     assert exc_confirmed.value.epistemic_label == EPISTEMIC_LABEL_HYPOTHESIS
     assert exc_confirmed.value.gate_status == COMPUTE_GATE_HOLD
+
+
+@pytest.mark.parametrize(
+    "bad_hex64",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "0xaa" + (" " * 60) + "bb",
+        "A" * 64,
+    ],
+)
+def test_instrument_hex64_validators_reject_whitespace_and_uppercase(bad_hex64: str) -> None:
+    """Validadores _require_hex64 e _require_ood_hex64 devem rejeitar whitespace interno e maiúsculas."""
+    from arkhe_runtime.eval_harness.instrument import (
+        ComputeLedgerAuditError,
+        OodTraceVectorError,
+        _require_hex64,
+        _require_ood_hex64,
+    )
+
+    with pytest.raises(ComputeLedgerAuditError):
+        _require_hex64(bad_hex64, "digest")
+
+    with pytest.raises(OodTraceVectorError):
+        _require_ood_hex64(bad_hex64, "digest")
