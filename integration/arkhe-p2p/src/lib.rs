@@ -1,8 +1,9 @@
-//! Bounded raw-blob acquisition and offline Bao verification.
-//! No uploads, DHT, or E02 profile changes.
+//! Bounded raw-blob acquisition, offline Bao verification, and P4 encrypted distributed storage
+//! (client-side XChaCha20-Poly1305 AEAD, IPFS Kubo pinning, and Filecoin deal proof verification).
 pub mod discovery;
 pub mod hashtree;
 pub mod p4_aead;
+pub mod p4_storage;
 pub mod transport;
 pub mod verify;
 
