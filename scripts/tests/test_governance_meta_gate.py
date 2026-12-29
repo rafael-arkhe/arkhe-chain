@@ -68,6 +68,56 @@ class ReleaseGovernanceContractTests(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertEqual(rgc.validate_gate0_payload_v2(payload, root=ROOT), [])
 
+    def test_governance_meta_gate_workflow_enforces_fast_release_manifest_check_paths(
+        self,
+    ) -> None:
+        """Falha se governance-meta-gate.yml omitir o check rápido --check-paths com remediação --generate --check."""
+        workflow_path = ROOT / ".github" / "workflows" / "governance-meta-gate.yml"
+        self.assertTrue(workflow_path.is_file(), msg=f"Workflow ausente: {workflow_path}")
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+
+        self.assertIn(
+            "fetch-depth: 0",
+            workflow_text,
+            msg="governance-meta-gate.yml deve usar fetch-depth: 0 para calcular diff do PR.",
+        )
+
+        check_paths_cmd = "python3 scripts/unified_release_packaging.py --check-paths"
+        remediation_cmd = "python3 scripts/unified_release_packaging.py --generate --check"
+        full_check_cmd = "python3 scripts/unified_release_packaging.py --check"
+        unit_tests_marker = 'python3 -m unittest discover -s scripts/tests -p "test_*release_*.py"'
+
+        self.assertIn(
+            check_paths_cmd,
+            workflow_text,
+            msg="governance-meta-gate.yml deve expor check rápido dedicado com --check-paths.",
+        )
+        self.assertIn(
+            remediation_cmd,
+            workflow_text,
+            msg=(
+                "governance-meta-gate.yml deve emitir mensagem acionável explícita contendo "
+                f"`{remediation_cmd}` em caso de drift."
+            ),
+        )
+        self.assertIn(full_check_cmd, workflow_text)
+        self.assertIn(unit_tests_marker, workflow_text)
+
+        check_paths_pos = workflow_text.index(check_paths_cmd)
+        unit_tests_pos = workflow_text.index(unit_tests_marker)
+        self.assertLess(
+            check_paths_pos,
+            unit_tests_pos,
+            msg="Check rápido --check-paths deve executar antes da suíte pesada de testes unitários.",
+        )
+
+        # Fail-closed: nenhuma etapa de manifesto pode usar continue-on-error: true
+        self.assertNotIn(
+            "continue-on-error: true",
+            workflow_text,
+            msg="governance-meta-gate.yml deve permanecer fail-closed (sem continue-on-error: true).",
+        )
+
 
 class StaticUndefinedNamesTests(unittest.TestCase):
     def test_governance_scripts_have_zero_undefined_names(self) -> None:
