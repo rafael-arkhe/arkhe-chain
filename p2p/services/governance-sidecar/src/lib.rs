@@ -1,4 +1,5 @@
 pub mod constitutional;
+pub mod ep_quorum;
 pub mod gate;
 pub mod ipc;
 pub mod lease;
@@ -14,6 +15,14 @@ pub mod zk_prover;
 pub use constitutional::{
     ConstitutionalEnvelope, ConstitutionalUpdatePackage, ConstitutionalValidationEvidence,
     ConstitutionalVerifier, GuardrailPolicyDelta, MAX_EPOCH_WINDOW, MIN_CONSTITUTIONAL_QUORUM,
+};
+pub use ep_quorum::{
+    canonical_approval_signing_message, canonical_payload_bytes, sign_ep_quorum_approval,
+    verify_canonical_jcs_wire_bytes, ApprovalWindow, CanonicalEpQuorumVerifier, DeviceBoundSigner,
+    EpQuorumApproval, EpQuorumError, EpQuorumGrant, EpQuorumPayload, EpQuorumVerifier,
+    OrderedApprovalPolicy, RiskTier, VerifiedEpQuorumGrant, WardenW1CapabilityBrokerGate,
+    DEFAULT_MAX_APPROVAL_WINDOW_SECS, EP_QUORUM_DOMAIN, MAX_GRANT_DURATION_SECS,
+    MIN_GRANT_DURATION_SECS,
 };
 pub use gate::{
     evaluate_teleological_constraints, GateAction, GateDecision, InterruptAuthority,
