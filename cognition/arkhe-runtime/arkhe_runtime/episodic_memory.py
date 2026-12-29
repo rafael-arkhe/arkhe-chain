@@ -43,7 +43,11 @@ from arkhe_runtime.experiment_contract import (
     sha256_jcs_canonical,
     strict_json_loads,
 )
-from arkhe_runtime.f01_jcs_core import is_strict_hex
+from arkhe_runtime.f01_jcs_core import (
+    F01JcsCanonicalizationError,
+    decode_strict_hex_bytes,
+    is_strict_hex,
+)
 from arkhe_runtime.http_egress import fetch_bounded_json
 from arkhe_runtime.model_artifact_manifest import (
     RING6_CANONICAL_ESCALATION_PATH,
@@ -1822,20 +1826,18 @@ def decode_receipt_anchored_log(log: Mapping[str, Any]) -> AnchoredReceipt:
     parent_hash = _normalize_hex32(str(topics[2]))
     model_id = _normalize_hex32(str(topics[3]))
 
-    raw_data_field = log.get("data", "")
-    if not isinstance(raw_data_field, str) or not is_strict_hex(
-        raw_data_field,
-        expected_len=192,
-        lowercase_only=False,
-        allow_0x_prefix=True,
-    ):
+    try:
+        raw_data = decode_strict_hex_bytes(
+            log.get("data"),
+            expected_bytes=96,
+            allow_0x_prefix=True,
+            field_name="ReceiptAnchored.data",
+        )
+    except F01JcsCanonicalizationError as exc:
         raise EpisodicMemoryVerificationError(
             "campo data inválido em ReceiptAnchored "
-            "(esperados 96 bytes / 192 hex chars estritos sem whitespace)"
-        )
-
-    data_hex = raw_data_field[2:] if raw_data_field.startswith("0x") else raw_data_field
-    raw_data = bytes.fromhex(data_hex)
+            f"(esperados 96 bytes / 192 hex minúsculos estritos): {exc}"
+        ) from exc
     chat_seed = "0x" + raw_data[0:32].hex()
     sequence = int.from_bytes(raw_data[32:64], "big")
     mmr_root = "0x" + raw_data[64:96].hex()
@@ -2767,29 +2769,33 @@ class EpisodicMemoryWormGraphAdapter:
                 ExperimentContractError,
             ) as exc:
                 raise PersistenceContinuityError(f"FAIL_CLOSED:KEY_VAULT_CORRUPTION:{exc}") from exc
-            if not isinstance(raw_keys, dict):
+            if not isinstance(raw_keys, Mapping):
                 raise PersistenceContinuityError("FAIL_CLOSED:KEY_VAULT_CORRUPTION:invalid_schema")
             active = raw_keys.get("active_keys") or {}
             shredded = raw_keys.get("shredded_subjects") or {}
-            if not isinstance(active, dict) or not isinstance(shredded, dict):
-                raise PersistenceContinuityError("FAIL_CLOSED:KEY_VAULT_CORRUPTION:invalid_schema")
-            loaded_subject_keys: dict[str, bytearray] = {}
+            if not isinstance(active, Mapping):
+                raise PersistenceContinuityError(
+                    "FAIL_CLOSED:KEY_VAULT_CORRUPTION:invalid_active_keys"
+                )
+            if not isinstance(shredded, Mapping):
+                raise PersistenceContinuityError(
+                    "FAIL_CLOSED:KEY_VAULT_CORRUPTION:invalid_shredded_subjects"
+                )
+            decoded_keys: dict[str, bytearray] = {}
             for k, v in active.items():
-                if not isinstance(v, str) or not is_strict_hex(
-                    v,
-                    expected_len=64,
-                    lowercase_only=False,
-                ):
-                    raise PersistenceContinuityError(
-                        f"FAIL_CLOSED:KEY_VAULT_CORRUPTION:invalid_dek_hex:{k}"
-                    )
                 try:
-                    loaded_subject_keys[str(k)] = bytearray(bytes.fromhex(v))
-                except (TypeError, ValueError) as exc:
+                    decoded_keys[str(k)] = bytearray(
+                        decode_strict_hex_bytes(
+                            v,
+                            expected_bytes=32,
+                            field_name="subject_key",
+                        )
+                    )
+                except F01JcsCanonicalizationError as exc:
                     raise PersistenceContinuityError(
-                        f"FAIL_CLOSED:KEY_VAULT_CORRUPTION:{exc}"
+                        f"FAIL_CLOSED:KEY_VAULT_CORRUPTION:invalid_subject_key_hex:{k}"
                     ) from exc
-            self._subject_keys = loaded_subject_keys
+            self._subject_keys = decoded_keys
             self._shredded_subjects = {str(k): dict(v) for k, v in shredded.items()}
         else:
             self._subject_keys = {}
@@ -3730,28 +3736,21 @@ class EpisodicMemoryWormGraphAdapter:
                 f"FAIL_CLOSED:LGPD_TOMBSTONE_SHREDDED:KEY_DESTROYED:{subject_id_hash}"
             )
 
-        nonce_hex = envelope.get("nonce_hex")
-        if not isinstance(nonce_hex, str) or not is_strict_hex(
-            nonce_hex,
-            expected_len=24,
-            lowercase_only=False,
-        ):
-            raise PersistenceContinuityError(
-                "FAIL_CLOSED:PII_DECRYPT_INTEGRITY_ERROR:invalid_nonce_hex"
-            )
-        ciphertext_hex = envelope.get("ciphertext_hex")
-        if not isinstance(ciphertext_hex, str) or not is_strict_hex(
-            ciphertext_hex,
-            lowercase_only=False,
-            even_length=True,
-        ):
-            raise PersistenceContinuityError(
-                "FAIL_CLOSED:PII_DECRYPT_INTEGRITY_ERROR:invalid_ciphertext_hex"
-            )
-
         aesgcm = self._get_aesgcm_cls()(bytes(dek))
-        nonce = bytes.fromhex(nonce_hex)
-        ciphertext = bytes.fromhex(ciphertext_hex)
+        try:
+            nonce = decode_strict_hex_bytes(
+                envelope.get("nonce_hex"),
+                expected_bytes=12,
+                field_name="pii_envelope.nonce_hex",
+            )
+            ciphertext = decode_strict_hex_bytes(
+                envelope.get("ciphertext_hex"),
+                field_name="pii_envelope.ciphertext_hex",
+            )
+        except F01JcsCanonicalizationError as exc:
+            raise PersistenceContinuityError(
+                f"FAIL_CLOSED:PII_ENVELOPE_CORRUPTION:invalid_hex:{exc}"
+            ) from exc
         aad = f"{key_hash}|{subject_id_hash}".encode()
         try:
             plaintext = aesgcm.decrypt(nonce, ciphertext, aad)

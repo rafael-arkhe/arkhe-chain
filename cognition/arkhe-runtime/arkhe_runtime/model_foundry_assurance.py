@@ -1183,7 +1183,7 @@ def validate_model_passport(
         raise ModelPassportValidationError(
             str(exc),
             reason=exc.reason,
-            invariant=exc.invariant,
+            invariant=exc.invariant or "ARCH-G1",
         ) from exc
     if parsed_expressivity is ExpressivityClass.OUT_OF_CLASS:
         raise ModelPassportValidationError(
