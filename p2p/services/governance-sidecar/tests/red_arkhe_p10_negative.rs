@@ -1,0 +1,681 @@
+//! Suíte de testes negativos fail-first **P10 `EP-QUORUM`** (`T-R-04`, `T-R-05`, `T-R-06`,
+//! `T-R-22`, `T-R-23`, `T-R-24`) e integração com `GovernanceEngine` (`quorum.rs`) e consumidor
+//! `Warden W1` / `CapabilityBroker`.
+
+use arkhe_crypto::{GatewayTrustPolicy, GatewayTrustRoot, MlDsa65KeyPair};
+use ed25519_dalek::{Signer, SigningKey};
+use governance_sidecar::{
+    canonical_payload_bytes, sign_ep_quorum_approval, verify_canonical_jcs_wire_bytes,
+    ApprovalWindow, AuditEventType, CanonicalEpQuorumVerifier, DeviceBoundSigner, EpQuorumApproval,
+    EpQuorumError, EpQuorumGrant, EpQuorumPayload, EpQuorumVerifier, GovernanceConfig,
+    GovernanceEngine, GovernanceError, OrderedApprovalPolicy, RiskTier,
+    WardenW1CapabilityBrokerGate, EP_QUORUM_DOMAIN, MAX_GRANT_DURATION_SECS,
+    MIN_GRANT_DURATION_SECS,
+};
+use serde_json::json;
+use std::collections::HashMap;
+
+const BASE_NOW: u64 = 1_800_000_000;
+
+fn signing_key(seed: u64) -> SigningKey {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    SigningKey::from_bytes(&bytes)
+}
+
+fn make_signer(
+    signer_id: &str,
+    role: &str,
+    key: &SigningKey,
+    device_attestation_id: &str,
+    device_bound: bool,
+) -> DeviceBoundSigner {
+    DeviceBoundSigner {
+        signer_id: signer_id.to_string(),
+        role: role.to_string(),
+        public_key: hex::encode(key.verifying_key().to_bytes()),
+        device_attestation_id: device_attestation_id.to_string(),
+        device_bound,
+    }
+}
+
+fn make_payload(
+    risk_tier: RiskTier,
+    expires_at_unix: Option<u64>,
+    approval_window: ApprovalWindow,
+    ordered_policy: OrderedApprovalPolicy,
+) -> EpQuorumPayload {
+    EpQuorumPayload {
+        grant_id: "grant-p10-001".to_string(),
+        action_id: "capability.warden_w1.rotate_keys".to_string(),
+        target_resource: "cluster/prod/warden-w1".to_string(),
+        risk_tier,
+        issued_at_unix: BASE_NOW,
+        expires_at_unix,
+        approval_window,
+        ordered_policy,
+        metadata: json!({
+            "zeta": 2,
+            "alpha": "ok",
+            "nested": { "b": true, "a": 1 }
+        }),
+    }
+}
+
+fn build_verifier_with_three_signers() -> (
+    CanonicalEpQuorumVerifier,
+    [(DeviceBoundSigner, SigningKey); 3],
+) {
+    let k1 = signing_key(101);
+    let k2 = signing_key(102);
+    let k3 = signing_key(103);
+
+    let s1 = make_signer("signer-w1", "warden_w1", &k1, "hw-att-001", true);
+    let s2 = make_signer("signer-sec", "security_officer", &k2, "hw-att-002", true);
+    let s3 = make_signer("signer-cust", "human_custodian", &k3, "hw-att-003", true);
+
+    let mut verifier = CanonicalEpQuorumVerifier::empty();
+    verifier
+        .register_signer(s1.clone())
+        .expect("registro s1 deve suceder");
+    verifier
+        .register_signer(s2.clone())
+        .expect("registro s2 deve suceder");
+    verifier
+        .register_signer(s3.clone())
+        .expect("registro s3 deve suceder");
+
+    (verifier, [(s1, k1), (s2, k2), (s3, k3)])
+}
+
+fn build_test_engine(verifier: CanonicalEpQuorumVerifier) -> GovernanceEngine {
+    let mut validators = HashMap::new();
+    for i in 0..4u64 {
+        validators.insert(format!("val_{i}"), signing_key(10 + i).verifying_key());
+    }
+    let mut human_operators = HashMap::new();
+    for i in 0..2u64 {
+        human_operators.insert(format!("op_{i}"), signing_key(200 + i).verifying_key());
+    }
+    let gw_pqc = MlDsa65KeyPair::generate();
+    let gw_ed = signing_key(500);
+    let gateway_policy = GatewayTrustPolicy::single(GatewayTrustRoot {
+        gateway_id: "gw-p10-test".to_string(),
+        pqc_pubkey: gw_pqc.public,
+        ed25519_pubkey: gw_ed.verifying_key().to_bytes(),
+    });
+    GovernanceEngine::new(GovernanceConfig {
+        sidecar_signing_key: signing_key(999),
+        validators,
+        byzantine_nodes: 1,
+        human_operators,
+        human_quorum_threshold: 2,
+        lease_ttl_secs: 300,
+        ledger_path: None,
+        replay_journal_path: None,
+        trusted_telemetry_pubkeys: vec![[0x55u8; 32]],
+        gateway_policy,
+        policy_manifest: None,
+        allowed_weights_dir: None,
+    })
+    .expect("GovernanceEngine de teste deve inicializar")
+    .with_ep_quorum_verifier(verifier)
+}
+
+#[test]
+fn t_r_04_one_byte_mutation_and_non_canonical_reordering_invalidate_signature() {
+    let (verifier, [(s1, k1), (s2, k2), _]) = build_verifier_with_three_signers();
+    let window = ApprovalWindow {
+        opens_at_unix: BASE_NOW - 600,
+        closes_at_unix: BASE_NOW + 600,
+    };
+    let payload = make_payload(
+        RiskTier::High,
+        Some(BASE_NOW + MIN_GRANT_DURATION_SECS),
+        window,
+        OrderedApprovalPolicy::unordered(),
+    );
+
+    let a1 = sign_ep_quorum_approval(&payload, s1.clone(), BASE_NOW - 10, 1, &k1)
+        .expect("assinatura s1");
+    let a2 =
+        sign_ep_quorum_approval(&payload, s2.clone(), BASE_NOW - 5, 2, &k2).expect("assinatura s2");
+
+    // Baseline válido deve passar.
+    let valid_grant = EpQuorumGrant {
+        payload: payload.clone(),
+        approvals: vec![a1.clone(), a2.clone()],
+    };
+    let verified = verifier
+        .verify_grant(&valid_grant, BASE_NOW)
+        .expect("grant válido deve ser aceito");
+    assert_eq!(verified.risk_tier, RiskTier::High);
+
+    // 1. Mutação de 1 byte no payload após assinatura invalida a assinatura.
+    let mut mutated_grant = valid_grant.clone();
+    mutated_grant.payload.target_resource = "cluster/prod/warden-w2".to_string();
+    let err = verifier
+        .verify_grant(&mutated_grant, BASE_NOW)
+        .expect_err("mutação de 1 byte no payload deve invalidar assinatura (T-R-04)");
+    assert!(
+        matches!(err, EpQuorumError::InvalidSignature { .. }),
+        "esperado InvalidSignature, obtido: {err:?}"
+    );
+
+    // 2. Mutação de 1 byte na assinatura invalida verificação.
+    let mut mutated_sig_grant = valid_grant.clone();
+    let mut sig_bytes = hex::decode(&mutated_sig_grant.approvals[0].signature_hex).unwrap();
+    sig_bytes[0] ^= 0x01;
+    mutated_sig_grant.approvals[0].signature_hex = hex::encode(sig_bytes);
+    let err = verifier
+        .verify_grant(&mutated_sig_grant, BASE_NOW)
+        .expect_err("mutação de 1 byte na assinatura deve ser rejeitada (T-R-04)");
+    assert!(
+        matches!(err, EpQuorumError::InvalidSignature { .. }),
+        "esperado InvalidSignature, obtido: {err:?}"
+    );
+
+    // 3. Reordenação não-canônica de JSON (chaves fora da ordem RFC 8785 ou espaços extras)
+    //    produz bytes diferentes e invalida assinatura quando verificada contra RFC 8785 JCS.
+    let canonical = canonical_payload_bytes(&payload).expect("bytes canônicos JCS");
+    verify_canonical_jcs_wire_bytes(&canonical).expect("bytes canônicos devem passar");
+
+    let non_canonical_reordered = br#"{"zeta":2,"alpha":"ok","nested":{"b":true,"a":1}}"#;
+    let err_wire = verify_canonical_jcs_wire_bytes(non_canonical_reordered)
+        .expect_err("reordenação não-canônica deve ser rejeitada em wire check (T-R-04)");
+    assert!(matches!(err_wire, EpQuorumError::NonCanonicalPayload(_)));
+
+    // Simula signatário assinando JSON com chaves reordenadas fora da forma canônica RFC 8785.
+    let mut non_canonical_msg = Vec::from(EP_QUORUM_DOMAIN.as_bytes());
+    non_canonical_msg.extend_from_slice(
+        format!(
+            "{{\"payload\":{},\"approval\":{{\"signer_id\":\"{}\",\"sequence\":1}}}}",
+            String::from_utf8_lossy(&canonical),
+            s1.signer_id
+        )
+        .as_bytes(),
+    );
+    let bad_sig = k1.sign(&non_canonical_msg);
+    let mut non_canonical_grant = valid_grant;
+    non_canonical_grant.approvals[0].signature_hex = hex::encode(bad_sig.to_bytes());
+    let err = verifier
+        .verify_grant(&non_canonical_grant, BASE_NOW)
+        .expect_err("assinatura sobre bytes não-canônicos deve falhar (T-R-04)");
+    assert!(
+        matches!(err, EpQuorumError::InvalidSignature { .. }),
+        "esperado InvalidSignature, obtido: {err:?}"
+    );
+}
+
+#[test]
+fn t_r_05_sub_quorum_high_and_critical_rejected() {
+    let (verifier, [(s1, k1), (s2, k2), _]) = build_verifier_with_three_signers();
+    let window = ApprovalWindow {
+        opens_at_unix: BASE_NOW - 600,
+        closes_at_unix: BASE_NOW + 600,
+    };
+
+    // 1/2 para HIGH deve falhar (R-I05).
+    let high_payload = make_payload(
+        RiskTier::High,
+        Some(BASE_NOW + MIN_GRANT_DURATION_SECS),
+        window,
+        OrderedApprovalPolicy::unordered(),
+    );
+    let a1 = sign_ep_quorum_approval(&high_payload, s1.clone(), BASE_NOW - 10, 1, &k1).unwrap();
+    let high_sub_quorum = EpQuorumGrant {
+        payload: high_payload,
+        approvals: vec![a1],
+    };
+    let err = verifier
+        .verify_grant(&high_sub_quorum, BASE_NOW)
+        .expect_err("sub-quórum 1/2 HIGH deve ser rejeitado (T-R-05)");
+    assert_eq!(
+        err,
+        EpQuorumError::InsufficientQuorum {
+            risk_tier: RiskTier::High,
+            required: 2,
+            actual: 1,
+        }
+    );
+
+    // 2/3 para CRITICAL deve falhar (R-I05).
+    let crit_payload = make_payload(
+        RiskTier::Critical,
+        Some(BASE_NOW + MIN_GRANT_DURATION_SECS),
+        window,
+        OrderedApprovalPolicy::unordered(),
+    );
+    let c1 = sign_ep_quorum_approval(&crit_payload, s1, BASE_NOW - 20, 1, &k1).unwrap();
+    let c2 = sign_ep_quorum_approval(&crit_payload, s2, BASE_NOW - 10, 2, &k2).unwrap();
+    let crit_sub_quorum = EpQuorumGrant {
+        payload: crit_payload,
+        approvals: vec![c1, c2],
+    };
+    let err = verifier
+        .verify_grant(&crit_sub_quorum, BASE_NOW)
+        .expect_err("sub-quórum 2/3 CRITICAL deve ser rejeitado (T-R-05)");
+    assert_eq!(
+        err,
+        EpQuorumError::InsufficientQuorum {
+            risk_tier: RiskTier::Critical,
+            required: 3,
+            actual: 2,
+        }
+    );
+}
+
+#[test]
+fn t_r_06_duration_below_24h_above_72h_or_unbounded_rejected() {
+    let (verifier, [(s1, k1), (s2, k2), _]) = build_verifier_with_three_signers();
+    let window = ApprovalWindow {
+        opens_at_unix: BASE_NOW - 600,
+        closes_at_unix: BASE_NOW + 600,
+    };
+
+    // 1. Duração < 24h (24h - 1s) rejeitada.
+    let short_payload = make_payload(
+        RiskTier::High,
+        Some(BASE_NOW + MIN_GRANT_DURATION_SECS - 1),
+        window,
+        OrderedApprovalPolicy::unordered(),
+    );
+    let short_grant = EpQuorumGrant {
+        approvals: vec![
+            sign_ep_quorum_approval(&short_payload, s1.clone(), BASE_NOW - 10, 1, &k1).unwrap(),
+            sign_ep_quorum_approval(&short_payload, s2.clone(), BASE_NOW - 5, 2, &k2).unwrap(),
+        ],
+        payload: short_payload,
+    };
+    let err = verifier
+        .verify_grant(&short_grant, BASE_NOW)
+        .expect_err("validade < 24h deve ser rejeitada (T-R-06)");
+    assert!(
+        matches!(err, EpQuorumError::InvalidGrantDuration { .. }),
+        "esperado InvalidGrantDuration, obtido: {err:?}"
+    );
+
+    // 2. Duração > 72h (72h + 1s) rejeitada.
+    let long_payload = make_payload(
+        RiskTier::High,
+        Some(BASE_NOW + MAX_GRANT_DURATION_SECS + 1),
+        window,
+        OrderedApprovalPolicy::unordered(),
+    );
+    let long_grant = EpQuorumGrant {
+        approvals: vec![
+            sign_ep_quorum_approval(&long_payload, s1.clone(), BASE_NOW - 10, 1, &k1).unwrap(),
+            sign_ep_quorum_approval(&long_payload, s2.clone(), BASE_NOW - 5, 2, &k2).unwrap(),
+        ],
+        payload: long_payload,
+    };
+    let err = verifier
+        .verify_grant(&long_grant, BASE_NOW)
+        .expect_err("validade > 72h deve ser rejeitada (T-R-06)");
+    assert!(
+        matches!(err, EpQuorumError::InvalidGrantDuration { .. }),
+        "esperado InvalidGrantDuration, obtido: {err:?}"
+    );
+
+    // 3. Validade ilimitada (expires_at_unix = None) rejeitada.
+    let unbounded_payload = make_payload(
+        RiskTier::High,
+        None,
+        window,
+        OrderedApprovalPolicy::unordered(),
+    );
+    let unbounded_grant = EpQuorumGrant {
+        approvals: vec![
+            sign_ep_quorum_approval(&unbounded_payload, s1.clone(), BASE_NOW - 10, 1, &k1).unwrap(),
+            sign_ep_quorum_approval(&unbounded_payload, s2.clone(), BASE_NOW - 5, 2, &k2).unwrap(),
+        ],
+        payload: unbounded_payload,
+    };
+    let err = verifier
+        .verify_grant(&unbounded_grant, BASE_NOW)
+        .expect_err("validade ilimitada deve ser rejeitada (T-R-06)");
+    assert_eq!(err, EpQuorumError::UnboundedGrantValidity);
+
+    // 4. Fronteira superior exata (72h) aceita.
+    let exact_72h_payload = make_payload(
+        RiskTier::High,
+        Some(BASE_NOW + MAX_GRANT_DURATION_SECS),
+        window,
+        OrderedApprovalPolicy::unordered(),
+    );
+    let exact_72h_grant = EpQuorumGrant {
+        approvals: vec![
+            sign_ep_quorum_approval(&exact_72h_payload, s1, BASE_NOW - 10, 1, &k1).unwrap(),
+            sign_ep_quorum_approval(&exact_72h_payload, s2, BASE_NOW - 5, 2, &k2).unwrap(),
+        ],
+        payload: exact_72h_payload,
+    };
+    verifier
+        .verify_grant(&exact_72h_grant, BASE_NOW)
+        .expect("duração exata de 72h deve ser aceita");
+}
+
+#[test]
+fn t_r_22_duplicate_signer_key_or_device_and_non_device_bound_rejected() {
+    let (mut verifier, [(s1, k1), (s2, k2), _]) = build_verifier_with_three_signers();
+    let window = ApprovalWindow {
+        opens_at_unix: BASE_NOW - 600,
+        closes_at_unix: BASE_NOW + 600,
+    };
+    let payload = make_payload(
+        RiskTier::High,
+        Some(BASE_NOW + MIN_GRANT_DURATION_SECS),
+        window,
+        OrderedApprovalPolicy::unordered(),
+    );
+
+    // 1. signer_id duplicado rejeitado.
+    let a1 = sign_ep_quorum_approval(&payload, s1.clone(), BASE_NOW - 20, 1, &k1).unwrap();
+    let a1_dup = sign_ep_quorum_approval(&payload, s1.clone(), BASE_NOW - 10, 2, &k1).unwrap();
+    let dup_signer_grant = EpQuorumGrant {
+        payload: payload.clone(),
+        approvals: vec![a1.clone(), a1_dup],
+    };
+    let err = verifier
+        .verify_grant(&dup_signer_grant, BASE_NOW)
+        .expect_err("signer_id duplicado deve ser rejeitado (T-R-22)");
+    assert_eq!(err, EpQuorumError::DuplicateSignerId(s1.signer_id.clone()));
+
+    // 2. public_key duplicada sob signer_id diferente rejeitada.
+    let s_same_pk = make_signer(
+        "signer-alias-pk",
+        "security_officer",
+        &k1,
+        "hw-att-unique-pk",
+        true,
+    );
+    verifier
+        .register_signer(s_same_pk.clone())
+        .expect("registro auxiliar");
+    let a_same_pk =
+        sign_ep_quorum_approval(&payload, s_same_pk.clone(), BASE_NOW - 5, 2, &k1).unwrap();
+    let dup_pk_grant = EpQuorumGrant {
+        payload: payload.clone(),
+        approvals: vec![a1.clone(), a_same_pk],
+    };
+    let err = verifier
+        .verify_grant(&dup_pk_grant, BASE_NOW)
+        .expect_err("public_key duplicada deve ser rejeitada (T-R-22)");
+    assert_eq!(err, EpQuorumError::DuplicatePublicKey(s_same_pk.public_key));
+
+    // 3. device_attestation_id duplicado sob signer_id e public_key diferentes rejeitado.
+    let k_dev = signing_key(104);
+    let s_same_dev = make_signer(
+        "signer-same-dev",
+        "security_officer",
+        &k_dev,
+        &s1.device_attestation_id,
+        true,
+    );
+    verifier
+        .register_signer(s_same_dev.clone())
+        .expect("registro auxiliar");
+    let a_same_dev =
+        sign_ep_quorum_approval(&payload, s_same_dev, BASE_NOW - 5, 2, &k_dev).unwrap();
+    let dup_dev_grant = EpQuorumGrant {
+        payload: payload.clone(),
+        approvals: vec![a1.clone(), a_same_dev],
+    };
+    let err = verifier
+        .verify_grant(&dup_dev_grant, BASE_NOW)
+        .expect_err("device_attestation_id duplicado deve ser rejeitado (T-R-22)");
+    assert_eq!(
+        err,
+        EpQuorumError::DuplicateDeviceAttestationId(s1.device_attestation_id.clone())
+    );
+
+    // 4. Signatário com device_bound = false rejeitado.
+    let mut s2_unbound = s2.clone();
+    s2_unbound.device_bound = false;
+    let a2_unbound =
+        sign_ep_quorum_approval(&payload, s2_unbound.clone(), BASE_NOW - 5, 2, &k2).unwrap();
+    let unbound_grant = EpQuorumGrant {
+        payload,
+        approvals: vec![a1, a2_unbound],
+    };
+    let err = verifier
+        .verify_grant(&unbound_grant, BASE_NOW)
+        .expect_err("chave não device-bound deve ser rejeitada (T-R-22)");
+    assert_eq!(
+        err,
+        EpQuorumError::NonDeviceBoundSigner {
+            signer_id: s2.signer_id,
+        }
+    );
+}
+
+#[test]
+fn t_r_23_signature_outside_approval_window_rejected() {
+    let (verifier, [(s1, k1), (s2, k2), _]) = build_verifier_with_three_signers();
+    let window = ApprovalWindow {
+        opens_at_unix: BASE_NOW - 300,
+        closes_at_unix: BASE_NOW + 300,
+    };
+    let payload = make_payload(
+        RiskTier::High,
+        Some(BASE_NOW + MIN_GRANT_DURATION_SECS),
+        window,
+        OrderedApprovalPolicy::unordered(),
+    );
+
+    // 1. Assinatura antes da abertura da janela rejeitada.
+    let a1_before =
+        sign_ep_quorum_approval(&payload, s1.clone(), window.opens_at_unix - 1, 1, &k1).unwrap();
+    let a2_ok = sign_ep_quorum_approval(&payload, s2.clone(), BASE_NOW, 2, &k2).unwrap();
+    let before_grant = EpQuorumGrant {
+        payload: payload.clone(),
+        approvals: vec![a1_before, a2_ok.clone()],
+    };
+    let err = verifier
+        .verify_grant(&before_grant, BASE_NOW)
+        .expect_err("assinatura anterior à approval_window deve ser rejeitada (T-R-23)");
+    assert_eq!(
+        err,
+        EpQuorumError::SignatureOutsideApprovalWindow {
+            signer_id: s1.signer_id.clone(),
+            signed_at_unix: window.opens_at_unix - 1,
+            opens_at_unix: window.opens_at_unix,
+            closes_at_unix: window.closes_at_unix,
+        }
+    );
+
+    // 2. Assinatura após o fechamento da janela rejeitada.
+    let a1_ok = sign_ep_quorum_approval(&payload, s1.clone(), BASE_NOW, 1, &k1).unwrap();
+    let a2_after =
+        sign_ep_quorum_approval(&payload, s2.clone(), window.closes_at_unix + 1, 2, &k2).unwrap();
+    let after_grant = EpQuorumGrant {
+        payload,
+        approvals: vec![a1_ok, a2_after],
+    };
+    let err = verifier
+        .verify_grant(&after_grant, BASE_NOW)
+        .expect_err("assinatura posterior à approval_window deve ser rejeitada (T-R-23)");
+    assert_eq!(
+        err,
+        EpQuorumError::SignatureOutsideApprovalWindow {
+            signer_id: s2.signer_id,
+            signed_at_unix: window.closes_at_unix + 1,
+            opens_at_unix: window.opens_at_unix,
+            closes_at_unix: window.closes_at_unix,
+        }
+    );
+}
+
+#[test]
+fn t_r_24_order_inversion_when_requires_order_true_rejected() {
+    let (verifier, [(s1, k1), (s2, k2), (s3, k3)]) = build_verifier_with_three_signers();
+    let window = ApprovalWindow {
+        opens_at_unix: BASE_NOW - 600,
+        closes_at_unix: BASE_NOW + 600,
+    };
+    let ordered_policy = OrderedApprovalPolicy::ordered(vec![
+        "warden_w1".to_string(),
+        "security_officer".to_string(),
+        "human_custodian".to_string(),
+    ]);
+    let payload = make_payload(
+        RiskTier::Critical,
+        Some(BASE_NOW + MIN_GRANT_DURATION_SECS),
+        window,
+        ordered_policy,
+    );
+
+    // 1. Inversão de papéis (security_officer antes de warden_w1) rejeitada.
+    let inverted_roles = EpQuorumGrant {
+        payload: payload.clone(),
+        approvals: vec![
+            sign_ep_quorum_approval(&payload, s2.clone(), BASE_NOW - 30, 1, &k2).unwrap(),
+            sign_ep_quorum_approval(&payload, s1.clone(), BASE_NOW - 20, 2, &k1).unwrap(),
+            sign_ep_quorum_approval(&payload, s3.clone(), BASE_NOW - 10, 3, &k3).unwrap(),
+        ],
+    };
+    let err = verifier
+        .verify_grant(&inverted_roles, BASE_NOW)
+        .expect_err("inversão de papéis com requires_order=true deve ser rejeitada (T-R-24)");
+    assert!(matches!(err, EpQuorumError::ApprovalOrderViolation { .. }));
+
+    // 2. Inversão de timestamps (t2 < t1) mesmo com papéis na ordem declarada rejeitada.
+    let inverted_timestamps = EpQuorumGrant {
+        payload: payload.clone(),
+        approvals: vec![
+            sign_ep_quorum_approval(&payload, s1.clone(), BASE_NOW - 10, 1, &k1).unwrap(),
+            sign_ep_quorum_approval(&payload, s2.clone(), BASE_NOW - 20, 2, &k2).unwrap(),
+            sign_ep_quorum_approval(&payload, s3.clone(), BASE_NOW - 5, 3, &k3).unwrap(),
+        ],
+    };
+    let err = verifier
+        .verify_grant(&inverted_timestamps, BASE_NOW)
+        .expect_err("inversão de timestamps com requires_order=true deve ser rejeitada (T-R-24)");
+    assert!(matches!(err, EpQuorumError::ApprovalOrderViolation { .. }));
+
+    // 3. Sequência não-monotônica (seq 2 antes de seq 1) rejeitada.
+    let inverted_sequence = EpQuorumGrant {
+        payload: payload.clone(),
+        approvals: vec![
+            sign_ep_quorum_approval(&payload, s1.clone(), BASE_NOW - 30, 2, &k1).unwrap(),
+            sign_ep_quorum_approval(&payload, s2.clone(), BASE_NOW - 20, 1, &k2).unwrap(),
+            sign_ep_quorum_approval(&payload, s3.clone(), BASE_NOW - 10, 3, &k3).unwrap(),
+        ],
+    };
+    let err = verifier
+        .verify_grant(&inverted_sequence, BASE_NOW)
+        .expect_err("sequência invertida com requires_order=true deve ser rejeitada (T-R-24)");
+    assert!(matches!(err, EpQuorumError::ApprovalOrderViolation { .. }));
+
+    // 4. Ordem declarada + sequências crescentes + timestamps monotônicos -> aceito.
+    let valid_ordered = EpQuorumGrant {
+        payload: payload.clone(),
+        approvals: vec![
+            sign_ep_quorum_approval(&payload, s1, BASE_NOW - 30, 1, &k1).unwrap(),
+            sign_ep_quorum_approval(&payload, s2, BASE_NOW - 20, 2, &k2).unwrap(),
+            sign_ep_quorum_approval(&payload, s3, BASE_NOW - 10, 3, &k3).unwrap(),
+        ],
+    };
+    let verified = verifier
+        .verify_grant(&valid_ordered, BASE_NOW)
+        .expect("grant ordenado válido deve ser aceito");
+    assert_eq!(verified.verified_signer_ids.len(), 3);
+}
+
+#[test]
+fn governance_engine_and_warden_w1_capability_broker_enforce_ep_quorum_end_to_end() {
+    let (verifier, [(s1, k1), (s2, k2), (s3, k3)]) = build_verifier_with_three_signers();
+    let window = ApprovalWindow {
+        opens_at_unix: BASE_NOW - 600,
+        closes_at_unix: BASE_NOW + 600,
+    };
+    let payload = make_payload(
+        RiskTier::Critical,
+        Some(BASE_NOW + 48 * 3600),
+        window,
+        OrderedApprovalPolicy::ordered(vec![
+            "warden_w1".to_string(),
+            "security_officer".to_string(),
+            "human_custodian".to_string(),
+        ]),
+    );
+    let approvals: Vec<EpQuorumApproval> = vec![
+        sign_ep_quorum_approval(&payload, s1, BASE_NOW - 30, 1, &k1).unwrap(),
+        sign_ep_quorum_approval(&payload, s2, BASE_NOW - 20, 2, &k2).unwrap(),
+        sign_ep_quorum_approval(&payload, s3, BASE_NOW - 10, 3, &k3).unwrap(),
+    ];
+    let grant = EpQuorumGrant {
+        payload: payload.clone(),
+        approvals,
+    };
+
+    // Consumidor direto WardenW1CapabilityBrokerGate rejeita ausência de grant e divergência de escopo.
+    let consumer = WardenW1CapabilityBrokerGate::new(verifier.clone());
+    assert_eq!(
+        consumer.authorize_dispatch(
+            &payload.action_id,
+            &payload.target_resource,
+            RiskTier::Critical,
+            None,
+            BASE_NOW,
+        ),
+        Err(EpQuorumError::MissingGrant)
+    );
+    assert!(matches!(
+        consumer.authorize_dispatch(
+            "capability.other",
+            &payload.target_resource,
+            RiskTier::Critical,
+            Some(&grant),
+            BASE_NOW,
+        ),
+        Err(EpQuorumError::ConsumerScopeMismatch { .. })
+    ));
+
+    // Fluxo integrado em GovernanceEngine (`quorum.rs`): autoriza, emite lease verificável e audita.
+    let mut engine = build_test_engine(verifier);
+    let (verified, lease) = engine
+        .authorize_warden_w1_capability_dispatch(
+            "rt-warden-w1",
+            &payload.action_id,
+            &payload.target_resource,
+            RiskTier::Critical,
+            Some(&grant),
+            BASE_NOW,
+        )
+        .expect("despacho Warden W1 / CapabilityBroker com grant CRITICAL válido deve passar");
+    assert_eq!(verified.grant_id, payload.grant_id);
+    assert!(lease.decision.allowed);
+    engine
+        .verifier()
+        .verify_lease(&lease, Some(&verified.canonical_digest_hex), BASE_NOW)
+        .expect("lease emitido pelo GovernanceEngine deve verificar contra SidecarVerifier");
+
+    // Tentativa sem grant no GovernanceEngine falha fechada e registra rejeição no AuditLedger.
+    let err = engine
+        .authorize_warden_w1_capability_dispatch(
+            "rt-warden-w1",
+            &payload.action_id,
+            &payload.target_resource,
+            RiskTier::Critical,
+            None,
+            BASE_NOW,
+        )
+        .expect_err("despacho sem grant deve falhar fechado no GovernanceEngine");
+    assert!(matches!(
+        err,
+        GovernanceError::EpQuorum(EpQuorumError::MissingGrant)
+    ));
+
+    let entries = engine
+        .ledger()
+        .list_entries(None, None)
+        .expect("ledger de auditoria deve listar entradas");
+    let ep_entries: Vec<_> = entries
+        .iter()
+        .filter(|e| e.event_type == AuditEventType::EpQuorumAuthorization)
+        .collect();
+    assert_eq!(ep_entries.len(), 2);
+    assert_eq!(ep_entries[0].payload["allowed"], json!(true));
+    assert_eq!(ep_entries[1].payload["allowed"], json!(false));
+}

@@ -26,6 +26,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     sha256_jcs_canonical,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_sha256_hex
 
 TRAINING_DYNAMICS_CONTRACT_SCHEMA_VERSION = "arkhe.f1.training-dynamics-contract.v1"
 TRAINING_DYNAMICS_INVARIANT = "F0-I03"
@@ -147,14 +148,9 @@ def _require_positive_int(value: Any, field_name: str, *, reason: str) -> int:
 
 
 def _require_hex64(value: Any, field_name: str, *, reason: str) -> str:
-    if not isinstance(value, str) or len(value) != 64:
+    if not isinstance(value, str) or not is_strict_sha256_hex(value):
         raise TrainingDynamicsContractError(
             f"Campo '{field_name}' deve ser digest SHA-256 hexadecimal minúsculo de 64 caracteres: {value!r}.",
-            reason=reason,
-        )
-    if any(ch not in "0123456789abcdef" for ch in value):
-        raise TrainingDynamicsContractError(
-            f"Campo '{field_name}' contém caracteres fora de hexadecimal minúsculo: {value!r}.",
             reason=reason,
         )
     return value

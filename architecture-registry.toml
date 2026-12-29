@@ -211,6 +211,14 @@ license = "Apache-2.0 OR MIT"
 layer = "orchestration"
 description = "SDK cliente compartilhado e contratos tipados para o arkhe-runtime (inclui verificação delegada com TTL <= 300s, desvio de relógio <= 30s, RuntimeEgressPolicy, Policy::none(), MAX_RUNTIME_RESPONSE_BYTES e propagação W3C traceparent/tracestate)"
 
+[reserved_crates.arkhe-warden]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "orchestration/arkhe-warden"
+min_rev = "de98ae2f208d60d3a61bbae9fb4eaae133b00fee"
+license = "Apache-2.0 OR MIT"
+layer = "orchestration"
+description = "Daemon Warden isolado sob UID próprio servindo operações W1–W4 (verificação fail-closed, revogação irreversível append-only, parada global e reset supervisionado preservando revoked_grants) via Unix domain socket 0o600 autenticado por SO_PEERCRED e store SQLite WAL append-only"
+
 [reserved_crates.arkhe-openclaw]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "p2p/crates/l4-governance/arkhe-openclaw"

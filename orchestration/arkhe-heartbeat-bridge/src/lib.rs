@@ -6,6 +6,8 @@
 //! 3. Envia atualizações assinadas em Ed25519 ([`SignedHeartbeatUpdate`]) de TTL ao
 //!    `arkhe-safety-daemon` sobre Unix domain socket (`SO_PEERCRED`).
 
+pub mod leash_beacon;
+
 use arkhe_safety_protocol::{
     decode_json_line, encode_json_line, CanonicalSafetyCommand, CanonicalSafetyResponse,
     SignedHeartbeatUpdate,
@@ -57,6 +59,8 @@ pub enum BridgeError {
     RedirectRejected(u16),
     #[error("resposta HTTP excede o limite de {max_bytes} bytes")]
     ResponseTooLarge { max_bytes: usize },
+    #[error("latch persistente do Warden W2 ativo: relay de heartbeat bloqueado fail-closed")]
+    WardenW2Latched,
 }
 
 /// Espelho do `HeartbeatStateResponse` emitido por `xclock-heartbeat-supervisor`.
@@ -519,6 +523,7 @@ pub struct HeartbeatBridge {
     ttl_ms: u64,
     xclock: Arc<dyn XClockSource>,
     contract: Arc<dyn SafetyPlaneContractSink>,
+    warden_w2: Option<Arc<dyn leash_beacon::WardenW2LatchSink>>,
     last_relayed_height: AtomicU64,
     seq: AtomicU64,
 }
@@ -540,9 +545,20 @@ impl HeartbeatBridge {
             ttl_ms,
             xclock,
             contract,
+            warden_w2: None,
             last_relayed_height: AtomicU64::new(0),
             seq: AtomicU64::new(0),
         }
+    }
+
+    /// Acopla um latch persistente `Warden W2` ao `HeartbeatBridge` para bloqueio fail-closed.
+    #[must_use]
+    pub fn with_warden_w2_latch(
+        mut self,
+        warden_w2: Arc<dyn leash_beacon::WardenW2LatchSink>,
+    ) -> Self {
+        self.warden_w2 = Some(warden_w2);
+        self
     }
 
     pub fn daemon_socket(&self) -> &Path {
@@ -552,6 +568,13 @@ impl HeartbeatBridge {
     /// Executa um ciclo completo de relay:
     /// `xclock-heartbeat-supervisor` -> `SafetyPlane.sol::recordHeartbeat` -> `arkhe-safety-daemon`.
     pub async fn relay_once(&self) -> Result<RelayOutcome, BridgeError> {
+        if self
+            .warden_w2
+            .as_ref()
+            .is_some_and(|latch| latch.is_latched())
+        {
+            return Err(BridgeError::WardenW2Latched);
+        }
         let state = self.xclock.fetch_heartbeat_state().await?;
         let last_height = self.last_relayed_height.load(Ordering::Acquire);
         if state.last_block_height == 0 || state.last_block_height <= last_height {

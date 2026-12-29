@@ -4545,6 +4545,62 @@ def test_run_pretraining_steps_gradient_accumulation_equivalence_and_rank_shardi
     assert summary_r1.rank == 1 and summary_r1.world_size == 2
 
 
+def test_is_strict_sha256_hex_and_pretraining_digest_normalization_fail_closed() -> None:
+    """Valida is_strict_sha256_hex e _normalize_digest_hex contra whitespace, tabs/newlines e maiúsculas."""
+    from arkhe_runtime.f01_jcs_core import is_strict_sha256_hex
+    from arkhe_runtime.pretraining_pipeline import _normalize_digest_hex
+
+    valid_hex = "0123456789abcdef" * 4
+
+    assert is_strict_sha256_hex(valid_hex) is True
+    assert is_strict_sha256_hex("0" * 64) is True
+    assert is_strict_sha256_hex(f"sha256:{valid_hex}") is False
+    assert is_strict_sha256_hex(f"sha256:{valid_hex}", allow_sha256_prefix=True) is True
+    assert is_strict_sha256_hex(f"0x{valid_hex}") is False
+    assert is_strict_sha256_hex(f"0x{valid_hex}", allow_0x_prefix=True) is True
+    assert (
+        is_strict_sha256_hex(
+            f"sha256:0x{valid_hex}",
+            allow_sha256_prefix=True,
+            allow_0x_prefix=True,
+        )
+        is False
+    )
+
+    invalid_digests: tuple[object, ...] = (
+        None,
+        123,
+        b"a" * 64,
+        "aa" + (" " * 60) + "bb",
+        ("a" * 60) + "\t\nbb",
+        ("a" * 63) + "\n",
+        "\t" + ("a" * 63),
+        " " + valid_hex,
+        valid_hex + " ",
+        "A" * 64,
+        ("a" * 63) + "F",
+        "SHA256:" + valid_hex,
+        "0X" + valid_hex,
+    )
+    for bad in invalid_digests:
+        assert is_strict_sha256_hex(bad) is False, f"Deveria rejeitar {bad!r}"
+        assert is_strict_sha256_hex(bad, allow_sha256_prefix=True) is False
+        assert is_strict_sha256_hex(bad, allow_0x_prefix=True) is False
+        assert _normalize_digest_hex(bad) is None, f"pretraining_pipeline deveria rejeitar {bad!r}"
+
+    for bad_prefixed in (
+        "0x" + "aa" + (" " * 60) + "bb",
+        "0x" + ("a" * 60) + "\t\nbb",
+        "0x" + ("A" * 64),
+        "0x" + ("0" * 64),
+        "0" * 64,
+    ):
+        assert _normalize_digest_hex(bad_prefixed) is None
+
+    assert _normalize_digest_hex(valid_hex) == valid_hex
+    assert _normalize_digest_hex(f"0x{valid_hex}") == valid_hex
+
+
 @pytest.mark.parametrize(
     "bad_hex64",
     [
@@ -4665,3 +4721,75 @@ def test_experiment_pretraining_isoflop_hex_validators_reject_whitespace_bypass(
         with pytest.raises(IsoFlopScalingError) as exc_iso:
             verify_isoflop_empirical_report(tampered)
         assert exc_iso.value.reason == "invalid_isoflop_empirical_report_digest"
+
+
+def test_f01_jcs_core_decode_strict_hex_bytes() -> None:
+    """Guardrail #1: decode_strict_hex_bytes decodifica hex estrito e rejeita whitespace/inválidos fail-closed."""
+    from arkhe_runtime.f01_jcs_core import (
+        F01JcsCanonicalizationError,
+        decode_strict_hex_bytes,
+    )
+
+    assert decode_strict_hex_bytes("deadbeef") == b"\xde\xad\xbe\xef"
+    assert decode_strict_hex_bytes("deadbeef", expected_bytes=4) == b"\xde\xad\xbe\xef"
+    assert decode_strict_hex_bytes("deadbeef", expected_len=8) == b"\xde\xad\xbe\xef"
+    assert (
+        decode_strict_hex_bytes("0xdeadbeef", expected_bytes=4, allow_0x_prefix=True)
+        == b"\xde\xad\xbe\xef"
+    )
+    assert (
+        decode_strict_hex_bytes(
+            "sha256:" + ("ab" * 32),
+            expected_bytes=32,
+            allow_sha256_prefix=True,
+        )
+        == b"\xab" * 32
+    )
+    assert (
+        decode_strict_hex_bytes("DeAdBeEf", expected_bytes=4, lowercase_only=False)
+        == b"\xde\xad\xbe\xef"
+    )
+    assert decode_strict_hex_bytes("", allow_empty=True) == b""
+    assert decode_strict_hex_bytes("", expected_bytes=0, allow_empty=True) == b""
+
+    invalid_cases: tuple[object, ...] = (
+        None,
+        1234,
+        b"deadbeef",
+        "",
+        "abc",
+        "dead beef",
+        " deadbeef",
+        "deadbeef ",
+        "dead\tbeef",
+        "dead\nbeef",
+        "dead\rbeef",
+        "DEADBEEF",
+        "0xdeadbeef",
+        "sha256:deadbeef",
+        "zzzz",
+    )
+    for bad in invalid_cases:
+        with pytest.raises(F01JcsCanonicalizationError) as exc_info:
+            decode_strict_hex_bytes(bad, field_name="test_digest")
+        assert exc_info.value.invariant == "F0-I03"
+        assert exc_info.value.reason == "invalid_strict_hex"
+
+    # Rejeita comprimento divergente, prefixo duplo e parâmetros conflitantes.
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes("deadbeef", expected_bytes=8)
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes("0xdead  beef", expected_bytes=5, allow_0x_prefix=True)
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes(
+            "sha256:0xdeadbeef",
+            expected_bytes=4,
+            allow_0x_prefix=True,
+            allow_sha256_prefix=True,
+        )
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes("deadbeef", expected_bytes=4, expected_len=6)
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes("deadbeef", expected_bytes=-1)
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes("deadbeef", expected_len=7)

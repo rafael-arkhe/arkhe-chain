@@ -72,6 +72,7 @@ REQUIRED_EGRESS_EXCEPT_CIDRS = (
 REQUIRED_EGRESS_EXCEPT_CIDRS_SET = frozenset(REQUIRED_EGRESS_EXCEPT_CIDRS)
 POOLER_INGRESS_ALLOWED_PORTS = frozenset({("TCP", 6432), ("TCP", 9127)})
 POOLER_EGRESS_ALLOWED_PORTS = frozenset({("TCP", 5432), ("UDP", 53), ("TCP", 53)})
+ANALYTICS_REFRESH_EGRESS_ALLOWED_PORTS = frozenset({("TCP", 6432), ("UDP", 53), ("TCP", 53)})
 CLUSTER_INGRESS_ALLOWED_PORTS = frozenset({("TCP", 5432), ("TCP", 8000), ("TCP", 9187)})
 CLUSTER_EGRESS_ALLOWED_PORTS = frozenset({("TCP", 5432), ("UDP", 53), ("TCP", 53), ("TCP", 443)})
 DNS_REQUIRED_PORTS = frozenset({("UDP", 53), ("TCP", 53)})
@@ -349,11 +350,25 @@ def _validate_postgres_pooler_netpol(
     *,
     netpol_name: str = "arkhe-postgres-pooler-netpol",
     pooler_name: str = "arkhe-postgres-pooler-rw",
+    allowed_6432_apps: tuple[str, ...] = ("arkhe-verify-api",),
 ) -> list[str]:
     """Validate a PostgreSQL Pooler NetworkPolicy in O(R)."""
     errors: list[str] = []
     if not isinstance(netpol, dict):
         return [f"postgres-ha.yaml missing NetworkPolicy/{netpol_name}"]
+
+    allowed_apps_ordered = tuple(
+        dict.fromkeys(app for app in allowed_6432_apps if isinstance(app, str) and app)
+    )
+    if not allowed_apps_ordered:
+        return [
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} validator requires non-empty allowed_6432_apps"
+        ]
+    allowed_apps_desc = (
+        f"podSelector app: {allowed_apps_ordered[0]}"
+        if len(allowed_apps_ordered) == 1
+        else f"podSelector app in {list(allowed_apps_ordered)}"
+    )
 
     meta = netpol.get("metadata") or {}
     if meta.get("namespace") != "arkhe-verify-cloud":
@@ -377,7 +392,7 @@ def _validate_postgres_pooler_netpol(
             "policyTypes Ingress and Egress"
         )
 
-    has_verify_api_6432 = False
+    seen_6432_apps: set[str] = set()
     ingress_rules = spec.get("ingress")
     if not isinstance(ingress_rules, list) or not ingress_rules:
         errors.append(
@@ -412,12 +427,20 @@ def _validate_postgres_pooler_netpol(
                     )
                     continue
                 if ("TCP", 6432) in ports:
-                    if _is_same_ns_pod_peer(peer, "app", "arkhe-verify-api"):
-                        has_verify_api_6432 = True
+                    matched_app = next(
+                        (
+                            app_name
+                            for app_name in allowed_apps_ordered
+                            if _is_same_ns_pod_peer(peer, "app", app_name)
+                        ),
+                        None,
+                    )
+                    if matched_app is not None:
+                        seen_6432_apps.add(matched_app)
                     else:
                         errors.append(
                             f"postgres-ha.yaml NetworkPolicy/{netpol_name} ingress rule #{idx} "
-                            "must restrict TCP 6432 exclusively to podSelector app: arkhe-verify-api"
+                            f"must restrict TCP 6432 exclusively to {allowed_apps_desc}"
                         )
                 if ("TCP", 9127) in ports and not _is_namespace_peer(peer, "monitoring"):
                     errors.append(
@@ -425,11 +448,12 @@ def _validate_postgres_pooler_netpol(
                         "must restrict TCP 9127 exclusively to namespaceSelector monitoring"
                     )
 
-    if not has_verify_api_6432:
-        errors.append(
-            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must allow ingress "
-            "TCP 6432 from podSelector app: arkhe-verify-api"
-        )
+    for required_app in allowed_apps_ordered:
+        if required_app not in seen_6432_apps:
+            errors.append(
+                f"postgres-ha.yaml NetworkPolicy/{netpol_name} must allow ingress "
+                f"TCP 6432 from podSelector app: {required_app}"
+            )
 
     has_cluster_5432_egress = False
     dns_ports_seen: set[tuple[str, object]] = set()
@@ -488,6 +512,109 @@ def _validate_postgres_pooler_netpol(
         errors.append(
             f"postgres-ha.yaml NetworkPolicy/{netpol_name} must allow egress "
             "TCP 5432 to podSelector cnpg.io/cluster: arkhe-postgres"
+        )
+    if not DNS_REQUIRED_PORTS.issubset(dns_ports_seen):
+        errors.append(
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must allow DNS "
+            "UDP/TCP 53 egress to kube-system (k8s-app: kube-dns)"
+        )
+
+    return errors
+
+
+def _validate_analytics_refresh_netpol(netpol: dict | None) -> list[str]:
+    """Validate NetworkPolicy/arkhe-revenue-analytics-refresh-netpol in O(R)."""
+    netpol_name = "arkhe-revenue-analytics-refresh-netpol"
+    errors: list[str] = []
+    if not isinstance(netpol, dict):
+        return [f"postgres-ha.yaml missing NetworkPolicy/{netpol_name}"]
+
+    meta = netpol.get("metadata") or {}
+    if meta.get("namespace") != "arkhe-verify-cloud":
+        errors.append(
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must declare "
+            "metadata.namespace == 'arkhe-verify-cloud'"
+        )
+
+    spec = netpol.get("spec") or {}
+    pod_labels = (spec.get("podSelector") or {}).get("matchLabels") or {}
+    if not isinstance(pod_labels, dict) or pod_labels != {"app": "arkhe-revenue-analytics-refresh"}:
+        errors.append(
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must select "
+            "podSelector.matchLabels == {'app': 'arkhe-revenue-analytics-refresh'}"
+        )
+
+    policy_types = {str(t) for t in (spec.get("policyTypes") or []) if isinstance(t, str)}
+    if not REQUIRED_POLICY_TYPES.issubset(policy_types):
+        errors.append(
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must enforce "
+            "policyTypes Ingress and Egress"
+        )
+
+    ingress_rules = spec.get("ingress")
+    if not isinstance(ingress_rules, list) or len(ingress_rules) != 0:
+        errors.append(
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must declare empty spec.ingress: []"
+        )
+
+    has_pooler_rw_6432_egress = False
+    dns_ports_seen: set[tuple[str, object]] = set()
+    egress_rules = spec.get("egress")
+    if not isinstance(egress_rules, list) or not egress_rules:
+        errors.append(
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must declare non-empty spec.egress"
+        )
+    else:
+        for idx, rule in enumerate(egress_rules):
+            if not isinstance(rule, dict):
+                errors.append(
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} must be a mapping"
+                )
+                continue
+            ports = _extract_netpol_ports(rule)
+            if not ports or not ports.issubset(ANALYTICS_REFRESH_EGRESS_ALLOWED_PORTS):
+                errors.append(
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
+                    f"has forbidden or empty ports: {sorted(ports)}"
+                )
+                continue
+            to_peers = rule.get("to")
+            if not isinstance(to_peers, list) or not to_peers:
+                errors.append(
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
+                    "must declare a non-empty 'to' block"
+                )
+                continue
+            for peer_idx, peer in enumerate(to_peers):
+                if not isinstance(peer, dict) or not peer:
+                    errors.append(
+                        f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
+                        f"peer #{peer_idx} must be a non-empty selector"
+                    )
+                    continue
+                if ("TCP", 6432) in ports:
+                    if _is_same_ns_pod_peer(peer, "cnpg.io/poolerName", "arkhe-postgres-pooler-rw"):
+                        has_pooler_rw_6432_egress = True
+                    else:
+                        errors.append(
+                            f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
+                            "must restrict TCP 6432 exclusively to podSelector "
+                            "cnpg.io/poolerName: arkhe-postgres-pooler-rw"
+                        )
+                rule_dns_ports = ports & DNS_REQUIRED_PORTS
+                if rule_dns_ports:
+                    if _is_kube_dns_peer(peer):
+                        dns_ports_seen.update(rule_dns_ports)
+                    else:
+                        errors.append(
+                            f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
+                            "must restrict DNS 53 exclusively to kube-system/kube-dns"
+                        )
+
+    if not has_pooler_rw_6432_egress:
+        errors.append(
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must allow egress "
+            "TCP 6432 to podSelector cnpg.io/poolerName: arkhe-postgres-pooler-rw"
         )
     if not DNS_REQUIRED_PORTS.issubset(dns_ports_seen):
         errors.append(
@@ -880,6 +1007,7 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
             netpols_by_name.get("arkhe-postgres-pooler-netpol"),
             netpol_name="arkhe-postgres-pooler-netpol",
             pooler_name="arkhe-postgres-pooler-rw",
+            allowed_6432_apps=("arkhe-verify-api", "arkhe-revenue-analytics-refresh"),
         )
     )
     errors.extend(
@@ -891,6 +1019,11 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
     )
     errors.extend(
         _validate_postgres_cluster_netpol(netpols_by_name.get("arkhe-postgres-cluster-netpol"))
+    )
+    errors.extend(
+        _validate_analytics_refresh_netpol(
+            netpols_by_name.get("arkhe-revenue-analytics-refresh-netpol")
+        )
     )
 
     return errors

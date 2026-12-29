@@ -21,6 +21,16 @@ import os
 import sys
 from pathlib import Path
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import (  # noqa: E402
+    StrictJsonF01Error,
+    loads_strict_json,
+    loads_strict_json_object,
+)
+
 REQUIRED = (
     "instanceID",
     "claim_generator_info",
@@ -90,7 +100,7 @@ def encode_into(value, out: bytearray) -> None:
 
 
 def load_claim(path: Path, vector: bool) -> tuple[dict, dict | None]:
-    document = json.loads(path.read_text(encoding="utf-8"))
+    document = loads_strict_json_object(path.read_text(encoding="utf-8"), context=str(path))
     candidate = None
     if vector:
         claim = document["input"]["claim_v2"]
@@ -174,7 +184,12 @@ def send_manifest(manifest_hash: str, canonical: bytes, args: argparse.Namespace
     except ImportError as error:
         raise SystemExit("envio recusado: web3.py não está instalado") from error
 
-    abi = json.loads(Path(abi_path).read_text(encoding="utf-8"))
+    try:
+        abi = loads_strict_json(Path(abi_path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, StrictJsonF01Error) as error:
+        raise SystemExit(f"envio recusado: ABI inválida: {error}") from error
+    if not isinstance(abi, list):
+        raise SystemExit("envio recusado: a ABI deve ser uma lista JSON")
     names = {
         item.get("name")
         for item in abi
@@ -233,7 +248,7 @@ def main() -> int:
     try:
         claim, candidate = load_claim(args.claim, args.vector)
         hashes = claim_hashes(claim)
-    except (OSError, json.JSONDecodeError, KeyError, ValueError) as error:
+    except (OSError, json.JSONDecodeError, KeyError, StrictJsonF01Error, ValueError) as error:
         print(f"hash recusado: {error}", file=sys.stderr)
         return 2
     report = {
