@@ -316,7 +316,19 @@ jobs:
         with:
           node-version: "24"
       - name: Run Arkhe AGI Browser Node tests
-        run: node --test browser/arkhe-agi-browser/tests/*.test.mjs
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          test_files=()
+          for f in browser/arkhe-agi-browser/tests/*.test.mjs; do
+            [[ "$f" == *.playwright.test.mjs ]] && continue
+            test_files+=("$f")
+          done
+          if (( ${#test_files[@]} == 0 )); then
+            echo "::error::Nenhum arquivo de teste Node puro encontrado em browser/arkhe-agi-browser/tests/*.test.mjs (fail-closed)."
+            exit 1
+          fi
+          node --test "${test_files[@]}"
 
   paybox-typecheck:
     name: TypeScript Typecheck (plugins/paybox)

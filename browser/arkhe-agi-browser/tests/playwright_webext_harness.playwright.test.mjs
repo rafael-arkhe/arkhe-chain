@@ -4,9 +4,9 @@
  *   browser/arkhe-agi-browser/playwright_webext_harness.mjs
  *
  * Execução:
- *   node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.test.mjs
- *   ARKHE_HARNESS_BROWSERS=chromium node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.test.mjs
- *   ARKHE_HARNESS_BROWSERS=firefox node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.test.mjs
+ *   node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.test.mjs
+ *   ARKHE_HARNESS_BROWSERS=chromium node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.test.mjs
+ *   ARKHE_HARNESS_BROWSERS=firefox node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.test.mjs
  */
 
 import test from "node:test";
