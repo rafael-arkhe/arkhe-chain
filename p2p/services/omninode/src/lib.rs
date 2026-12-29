@@ -1,5 +1,6 @@
 pub mod admission;
 pub mod health;
+pub mod kya_handshake;
 pub mod libp2p_transport;
 pub mod router_config;
 pub mod server;

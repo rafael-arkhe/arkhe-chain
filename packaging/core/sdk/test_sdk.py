@@ -303,8 +303,120 @@ def test_billing_sdk_helpers():
         server.shutdown()
 
 
-def _frame_mcp(payload: bytes) -> bytes:
-    return f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload
+def _encode_mcp_frame(payload_bytes: bytes) -> bytes:
+    return f"Content-Length: {len(payload_bytes)}\r\n\r\n".encode("ascii") + payload_bytes
+
+
+def test_strict_json_rejects_duplicate_keys_and_non_finite_constants():
+    class DuplicateJsonHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def _send_raw(self, status, body):
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/dup-top/v1/billing/plans":
+                self._send_raw(200, b'{"plans":[],"plans":[{"tier":"pro"}]}')
+            elif self.path == "/dup-nested/v1/billing/plans":
+                self._send_raw(200, b'{"plans":[{"tier":"free","tier":"pro"}]}')
+            elif self.path == "/nan/v1/billing/plans":
+                self._send_raw(200, b'{"plans":[{"price":NaN}]}')
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            if self.path == "/dup-err/v1/verify":
+                self._send_raw(400, b'{"code":"SAFE","code":"SPOOFED","message":"spoofed"}')
+            elif self.path == "/ok-err/v1/verify":
+                self._send_raw(400, b'{"code":"INVALID_RECEIPT","message":"bad sig"}')
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    server = HTTPServer(("127.0.0.1", 0), DuplicateJsonHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+
+        # L196 (_safe_urlopen_json): rejeita chaves duplicadas (top-level e aninhadas) e NaN.
+        for suffix in ("/dup-top", "/dup-nested", "/nan"):
+            try:
+                list_billing_plans(f"{base_url}{suffix}")
+                raise AssertionError(
+                    f"JSON ambíguo ou não finito deveria falhar fechado em {suffix}"
+                )
+            except ValueError as exc:
+                assert "FAIL_CLOSED" in str(exc)
+
+        # L246 (verify_http HTTPError): não extrai code/message de payload com chaves duplicadas.
+        try:
+            verify_http(f"{base_url}/dup-err", {}, {}, "gate0-lab", accept_language="pt-BR")
+            raise AssertionError("verify_http deveria levantar RuntimeError para HTTP 400")
+        except RuntimeError as exc:
+            assert "[SPOOFED]" not in str(exc)
+            assert "400" in str(exc)
+
+        # Controle positivo em L246: erro JSON válido sem duplicatas continua extraindo code.
+        try:
+            verify_http(f"{base_url}/ok-err", {}, {}, "gate0-lab", accept_language="pt-BR")
+            raise AssertionError("verify_http deveria levantar RuntimeError para HTTP 400")
+        except RuntimeError as exc:
+            assert "[INVALID_RECEIPT]" in str(exc)
+            assert "bad sig" in str(exc)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # L377 (_read): quadro JSON-RPC MCP com chave duplicada falha fechado.
+    dup_rpc_frame = _encode_mcp_frame(b'{"jsonrpc":"2.0","id":1,"id":2,"result":{}}')
+    try:
+        _read(io.BytesIO(dup_rpc_frame))
+        raise AssertionError("Quadro MCP com chave duplicada deveria falhar fechado")
+    except ValueError as exc:
+        assert "FAIL_CLOSED" in str(exc)
+
+    # L351 (verify_mcp): texto de resultado da ferramenta MCP com chave duplicada falha fechado.
+    init_frame = _encode_mcp_frame(b'{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024"}}')
+    tool_result_payload = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "isError": False,
+                "content": [{"type": "text", "text": '{"overall":"FAIL","overall":"PASS"}'}],
+            },
+        }
+    ).encode()
+    tool_frame = _encode_mcp_frame(tool_result_payload)
+
+    class FakeMcpProcess:
+        def __init__(self, stdout_bytes):
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(stdout_bytes)
+            self.killed = False
+
+        def kill(self):
+            self.killed = True
+
+    fake_proc = FakeMcpProcess(init_frame + tool_frame)
+    with patch("arkhe_sdk.subprocess.Popen", return_value=fake_proc):
+        try:
+            verify_mcp("/nonexistent/arkhe-provenance-mcp", {}, {}, "gate0-lab")
+            raise AssertionError("Veredito MCP com chave duplicada deveria falhar fechado")
+        except ValueError as exc:
+            assert "FAIL_CLOSED" in str(exc)
+    assert fake_proc.killed
 
 
 def test_sdk_strict_json_f01():
@@ -377,7 +489,7 @@ def test_sdk_strict_json_f01():
 
     # _read deve rejeitar chaves duplicadas e NaN/Infinity em quadros JSON-RPC MCP.
     for payload in invalid_payloads:
-        stream = io.BytesIO(_frame_mcp(payload))
+        stream = io.BytesIO(_encode_mcp_frame(payload))
         try:
             _read(stream)
             raise AssertionError(f"_read deveria levantar ValueError para {payload!r}")
@@ -404,7 +516,7 @@ def test_sdk_strict_json_f01():
             def kill(self):
                 self.killed = True
 
-        fake_proc = FakeProcess(_frame_mcp(init_resp) + _frame_mcp(tool_resp))
+        fake_proc = FakeProcess(_encode_mcp_frame(init_resp) + _encode_mcp_frame(tool_resp))
         with patch("arkhe_sdk.subprocess.Popen", return_value=fake_proc):
             try:
                 verify_mcp("fake-mcp-bin", {}, {}, "gate0-lab")
@@ -417,5 +529,6 @@ def test_sdk_strict_json_f01():
 if __name__ == "__main__":
     test_mcp_admission()
     test_billing_sdk_helpers()
+    test_strict_json_rejects_duplicate_keys_and_non_finite_constants()
     test_sdk_strict_json_f01()
     print("sdk mcp admission & billing helpers PASS")

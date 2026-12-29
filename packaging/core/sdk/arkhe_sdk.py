@@ -180,24 +180,25 @@ def _build_egress_opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler)
 
 
+def _no_duplicate_object_pairs(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"FAIL_CLOSED: chave JSON duplicada detectada: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_json_constant(token):
+    raise ValueError(f"FAIL_CLOSED: constante JSON não finita rejeitada: {token!r}")
+
+
 def _loads_strict_json(raw):
-    """Faz parsing estrito de JSON, rejeitando chaves duplicadas e constantes não padrão."""
-
-    def _reject_duplicate_keys(pairs):
-        obj = {}
-        for key, value in pairs:
-            if key in obj:
-                raise ValueError(f"FAIL_CLOSED: chave JSON duplicada rejeitada: {key!r}")
-            obj[key] = value
-        return obj
-
-    def _reject_nonstandard_constant(token):
-        raise ValueError(f"FAIL_CLOSED: constante JSON não padrão rejeitada: {token!r}")
-
+    """Faz parsing estrito de JSON rejeitando chaves duplicadas e constantes não finitas."""
     return json.loads(
         raw,
-        object_pairs_hook=_reject_duplicate_keys,
-        parse_constant=_reject_nonstandard_constant,
+        object_pairs_hook=_no_duplicate_object_pairs,
+        parse_constant=_reject_json_constant,
     )
 
 

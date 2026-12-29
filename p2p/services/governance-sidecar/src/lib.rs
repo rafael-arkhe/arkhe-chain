@@ -2,6 +2,7 @@ pub mod constitutional;
 pub mod ep_quorum;
 pub mod gate;
 pub mod ipc;
+pub mod job_protocol;
 pub mod lease;
 pub mod ledger;
 pub mod ledger_store;
@@ -34,6 +35,12 @@ pub use gate::{
 pub use ipc::{
     dispatch_request, IpcRequest, IpcResponse, SidecarIpcClient, SidecarServer,
     DEFAULT_IPC_CLIENT_TIMEOUT, MAX_IPC_FRAME_BYTES, MAX_WEIGHT_PAYLOAD_BYTES,
+};
+#[cfg(unix)]
+pub use job_protocol::WardenIpcJobGate;
+pub use job_protocol::{
+    build_sidecar_job_engine, AllowlistAddressChecker, Ed25519JobProtocolCrypto,
+    SidecarJobProtocolEngine, SqliteWardenJobGate,
 };
 pub use lease::{
     verify_ed25519_hex, verifying_key_from_hex, GateDecisionLease, HumanQuorumCertificate,

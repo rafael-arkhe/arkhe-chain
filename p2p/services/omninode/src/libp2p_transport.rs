@@ -327,6 +327,51 @@ where
                             );
                             continue;
                         }
+                        if let OmniNodeRequest::PeerHandshake { credentials } = request {
+                            match server.verify_peer_handshake(&peer, &credentials) {
+                                Ok(admission) => {
+                                    tracing::info!(
+                                        service = "omninode",
+                                        peer_id = %peer,
+                                        agent_did = %admission.agent_did,
+                                        status_sequence = admission.status_sequence,
+                                        expires_at = admission.expires_at_unix_secs,
+                                        "Handshake P0 KYA/BSL admitido para o par"
+                                    );
+                                    let _ = swarm.behaviour_mut().rpc.send_response(
+                                        channel,
+                                        OmniNodeResponse::HandshakeAdmitted { admission },
+                                    );
+                                }
+                                Err(reason) => {
+                                    tracing::warn!(
+                                        service = "omninode",
+                                        peer_id = %peer,
+                                        reason = %reason,
+                                        "Handshake P0 KYA/BSL rejeitado (fail-closed)"
+                                    );
+                                    let _ = swarm.behaviour_mut().rpc.send_response(
+                                        channel,
+                                        OmniNodeResponse::Error {
+                                            message: format!(
+                                                "handshake P0 rejeitado (fail-closed): {reason}"
+                                            ),
+                                        },
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        if let Err(reason) = server.check_peer_handshake_admission(&peer) {
+                            tracing::warn!(
+                                service = "omninode",
+                                peer_id = %peer,
+                                reason = %reason,
+                                "Requisição RPC recusada: handshake P0 KYA/BSL ausente ou expirado (fail-closed)"
+                            );
+                            let _ = swarm.disconnect_peer_id(peer);
+                            continue;
+                        }
                         let srv = server.clone();
                         let tx = reply_tx.clone();
                         if worker_pool
@@ -363,6 +408,16 @@ where
                                 peer_id = %peer,
                                 reason = %reason,
                                 "Requisição de chunk recusada antes de leitura de armazenamento"
+                            );
+                            let _ = swarm.disconnect_peer_id(peer);
+                            continue;
+                        }
+                        if let Err(reason) = server.check_peer_handshake_admission(&peer) {
+                            tracing::warn!(
+                                service = "omninode",
+                                peer_id = %peer,
+                                reason = %reason,
+                                "Requisição de chunk recusada: handshake P0 KYA/BSL ausente ou expirado (fail-closed)"
                             );
                             let _ = swarm.disconnect_peer_id(peer);
                             continue;

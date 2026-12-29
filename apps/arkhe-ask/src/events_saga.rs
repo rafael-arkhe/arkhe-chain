@@ -165,6 +165,7 @@ impl SagaCompensationReconciler {
         let pending_before = self.store.pending_saga_compensation_count().await?;
         record_saga_compensation_pending(pending_before);
 
+        // uuidv4-allow: security-token (token opaco de lease/fencing não usado como PK B-Tree)
         let claim_token = uuid::Uuid::new_v4().to_string();
         let Some(candidate) = self
             .store
