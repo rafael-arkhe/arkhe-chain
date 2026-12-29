@@ -11,8 +11,9 @@
 //! a monotonicidade irrevogável de grants revogados (`R-I28`).
 
 use crate::warden::{
-    CallToken, KillHookOutcomeState, SignedWardenOrder, ValidatedWardenOrder, WardenError,
-    WardenOrderKind, WardenStateSnapshot, WardenSubsystem, WARDEN_FREEZE_STATUS,
+    CallToken, KillHookOutcomeState, OutcomeReportProducer, SignedWardenOrder,
+    ValidatedWardenOrder, WardenCheckAddress, WardenError, WardenOrderKind, WardenStateSnapshot,
+    WardenSubsystem, WARDEN_FREEZE_STATUS, WARDEN_GLOBAL_ADDRESS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -123,9 +124,13 @@ impl KillHookOutcomeV42 {
     /// Invariante *fail-closed*: `WorkerUnknown` e `ZombieBoundExceeded` NUNCA podem
     /// ser rebaixados para `Stopped`; ambos traduzem estritamente para `Unconfirmed`.
     pub fn to_legacy_v40(self) -> Result<KillHookOutcomeState, WardenV42Error> {
-        let _ = self;
-        Err(WardenV42Error::NotImplemented {
-            component: "KillHookOutcomeV42::to_legacy_v40",
+        Ok(match self {
+            Self::Acknowledged => KillHookOutcomeState::Acknowledged,
+            Self::Stopping => KillHookOutcomeState::Stopping,
+            Self::Stopped => KillHookOutcomeState::Stopped,
+            Self::WorkerUnknown | Self::ZombieBoundExceeded | Self::Unconfirmed => {
+                KillHookOutcomeState::Unconfirmed
+            }
         })
     }
 
@@ -555,10 +560,42 @@ impl WardenV42Adapter {
         caller_role: ResetCallerRole,
         now_secs: u64,
     ) -> Result<(ValidatedWardenOrder, WardenStateSnapshot), WardenV42Error> {
-        let _ = (order, caller_role, now_secs);
-        Err(WardenV42Error::NotImplemented {
-            component: "WardenV42Adapter::process_order_with_role",
-        })
+        self.reset_guard.authorize_order(order, caller_role)?;
+        let (validated, snapshot) = self.inner.process_order(order, now_secs)?;
+        if validated.payload().kind == WardenOrderKind::ResetLatch {
+            let mut blocked = self
+                .blocked_addresses
+                .lock()
+                .map_err(|_| WardenV42Error::LockPoisoned)?;
+            if validated.payload().target_address == WARDEN_GLOBAL_ADDRESS {
+                blocked.clear();
+            } else {
+                blocked.remove(&validated.payload().target_address);
+            }
+        }
+        Ok((validated, snapshot))
+    }
+
+    fn increment_legacy_metric(&self, state: KillHookOutcomeState) -> Result<(), WardenV42Error> {
+        let mut metrics = self
+            .legacy_metrics
+            .lock()
+            .map_err(|_| WardenV42Error::LockPoisoned)?;
+        match state {
+            KillHookOutcomeState::Acknowledged => {
+                metrics.acknowledged = metrics.acknowledged.saturating_add(1);
+            }
+            KillHookOutcomeState::Stopping => {
+                metrics.stopping = metrics.stopping.saturating_add(1);
+            }
+            KillHookOutcomeState::Stopped => {
+                metrics.stopped = metrics.stopped.saturating_add(1);
+            }
+            KillHookOutcomeState::Unconfirmed => {
+                metrics.unconfirmed = metrics.unconfirmed.saturating_add(1);
+            }
+        }
+        Ok(())
     }
 
     /// Registra uma transição de outcome v4.2, aplica tradução determinística v4.2 -> v4.0
@@ -572,17 +609,146 @@ impl WardenV42Adapter {
         recorded_at: u64,
         detail: &str,
     ) -> Result<KillHookOutcomeReportV42, WardenV42Error> {
-        let _ = (
+        if order_id.trim().is_empty()
+            || target_address.trim().is_empty()
+            || worker_id.trim().is_empty()
+            || detail.trim().is_empty()
+        {
+            return Err(WardenV42Error::CorruptedV42Report {
+                reason: "order_id, target_address, worker_id e detail são obrigatórios".into(),
+            });
+        }
+
+        // Fail-closed: worker desconhecido NUNCA pode ser promovido a `Stopped`.
+        if next_state == KillHookOutcomeV42::Stopped && !self.is_worker_known(worker_id)? {
+            return Err(WardenV42Error::WorkerUnknownBlocked {
+                worker_id: worker_id.to_string(),
+                target_address: target_address.to_string(),
+            });
+        }
+
+        let legacy_state = next_state.to_legacy_v40()?;
+
+        let mut reports = self
+            .v42_reports
+            .lock()
+            .map_err(|_| WardenV42Error::LockPoisoned)?;
+        let current = reports.get(order_id).map(|r| r.current_state);
+
+        if !is_valid_v42_transition(current, next_state) {
+            return Err(WardenV42Error::InvalidV42Transition {
+                from: current,
+                to: next_state,
+            });
+        }
+
+        if let Some(existing) = reports.get(order_id) {
+            if existing.target_address != target_address {
+                return Err(WardenV42Error::CorruptedV42Report {
+                    reason: format!(
+                        "target_address divergente para ordem '{order_id}': esperado '{}', recebido '{target_address}'",
+                        existing.target_address
+                    ),
+                });
+            }
+            if existing.worker_id != worker_id {
+                return Err(WardenV42Error::CorruptedV42Report {
+                    reason: format!(
+                        "worker_id divergente para ordem '{order_id}': esperado '{}', recebido '{worker_id}'",
+                        existing.worker_id
+                    ),
+                });
+            }
+            if let Some(last) = existing.transitions.last() {
+                if recorded_at < last.recorded_at {
+                    return Err(WardenV42Error::CorruptedV42Report {
+                        reason: format!(
+                            "timestamp não monotônico no relatório v4.2 ({recorded_at} < {})",
+                            last.recorded_at
+                        ),
+                    });
+                }
+            }
+        }
+
+        // Atualiza rastreamento de duração zumbi antes de espelhar no produtor v4.0.
+        match next_state {
+            KillHookOutcomeV42::Stopping => {
+                self.zombie_monitor.track_stopping(
+                    order_id,
+                    target_address,
+                    worker_id,
+                    recorded_at,
+                )?;
+            }
+            KillHookOutcomeV42::Stopped
+            | KillHookOutcomeV42::WorkerUnknown
+            | KillHookOutcomeV42::ZombieBoundExceeded
+            | KillHookOutcomeV42::Unconfirmed => {
+                self.zombie_monitor.mark_resolved(order_id)?;
+            }
+            KillHookOutcomeV42::Acknowledged => {}
+        }
+
+        // Espelhamento determinístico no contrato v4.0 (`WardenSubsystem::outcome_producer`).
+        if current.is_none() && legacy_state == KillHookOutcomeState::Unconfirmed {
+            // O contrato v4.0 exige início em `Acknowledged` antes de `Unconfirmed`.
+            self.inner.outcome_producer.record_transition(
+                order_id,
+                target_address,
+                KillHookOutcomeState::Acknowledged,
+                recorded_at,
+                "entrada sintetizada pela tradução determinística warden_v42 -> v4.0",
+            )?;
+            self.increment_legacy_metric(KillHookOutcomeState::Acknowledged)?;
+        }
+        self.inner.outcome_producer.record_transition(
             order_id,
             target_address,
-            worker_id,
-            next_state,
+            legacy_state,
             recorded_at,
             detail,
-        );
-        Err(WardenV42Error::NotImplemented {
-            component: "WardenV42Adapter::record_outcome_v42",
-        })
+        )?;
+        self.increment_legacy_metric(legacy_state)?;
+
+        if next_state.is_blocking() {
+            let mut blocked = self
+                .blocked_addresses
+                .lock()
+                .map_err(|_| WardenV42Error::LockPoisoned)?;
+            blocked.insert(target_address.to_string(), next_state);
+        }
+
+        let transition = OutcomeTransitionV42 {
+            state: next_state,
+            legacy_v40_state: legacy_state,
+            recorded_at,
+            detail: detail.to_string(),
+        };
+
+        let report = match reports.get_mut(order_id) {
+            Some(existing) => {
+                existing.current_state = next_state;
+                existing.legacy_v40_state = legacy_state;
+                existing.transitions.push(transition);
+                existing.clone()
+            }
+            None => {
+                let created = KillHookOutcomeReportV42 {
+                    order_id: order_id.to_string(),
+                    target_address: target_address.to_string(),
+                    worker_id: worker_id.to_string(),
+                    current_state: next_state,
+                    legacy_v40_state: legacy_state,
+                    transitions: vec![transition],
+                    freeze_status: WARDEN_FREEZE_STATUS.to_string(),
+                };
+                reports.insert(order_id.to_string(), created.clone());
+                created
+            }
+        };
+
+        Ok(report)
     }
 
     /// Varre [`ZombieBoundMonitor`] e promove ordens excedidas para `ZombieBoundExceeded`
@@ -591,10 +757,24 @@ impl WardenV42Adapter {
         &self,
         now_secs: u64,
     ) -> Result<Vec<KillHookOutcomeReportV42>, WardenV42Error> {
-        let _ = now_secs;
-        Err(WardenV42Error::NotImplemented {
-            component: "WardenV42Adapter::enforce_zombie_bounds",
-        })
+        let breaches = self.zombie_monitor.sweep_exceeded(now_secs)?;
+        let mut promoted = Vec::with_capacity(breaches.len());
+        for breach in breaches {
+            let detail = format!(
+                "limite de duração zumbi excedido para worker '{}' ({}s > {}s)",
+                breach.worker_id, breach.elapsed_secs, breach.bound_secs
+            );
+            let report = self.record_outcome_v42(
+                &breach.order_id,
+                &breach.target_address,
+                &breach.worker_id,
+                KillHookOutcomeV42::ZombieBoundExceeded,
+                now_secs,
+                &detail,
+            )?;
+            promoted.push(report);
+        }
+        Ok(promoted)
     }
 
     /// Consulta pré-tool `check_address` reforçada com bloqueio *fail-closed* para
@@ -607,10 +787,57 @@ impl WardenV42Adapter {
         operation_id: &str,
         now_secs: u64,
     ) -> Result<CallToken, WardenV42Error> {
-        let _ = (worker_id, address, grant_id, operation_id, now_secs);
-        Err(WardenV42Error::NotImplemented {
-            component: "WardenV42Adapter::check_address_for_worker",
-        })
+        if !self.is_worker_known(worker_id)? {
+            return Err(WardenV42Error::WorkerUnknownBlocked {
+                worker_id: worker_id.to_string(),
+                target_address: address.to_string(),
+            });
+        }
+
+        let active_block = {
+            let blocked = self
+                .blocked_addresses
+                .lock()
+                .map_err(|_| WardenV42Error::LockPoisoned)?;
+            blocked
+                .get(WARDEN_GLOBAL_ADDRESS)
+                .copied()
+                .or_else(|| blocked.get(address).copied())
+        };
+
+        if let Some(state) = active_block {
+            match state {
+                KillHookOutcomeV42::WorkerUnknown => {
+                    return Err(WardenV42Error::WorkerUnknownBlocked {
+                        worker_id: worker_id.to_string(),
+                        target_address: address.to_string(),
+                    });
+                }
+                KillHookOutcomeV42::ZombieBoundExceeded => {
+                    return Err(WardenV42Error::ZombieBoundExceeded {
+                        order_id: String::new(),
+                        worker_id: worker_id.to_string(),
+                        elapsed_secs: self.zombie_monitor.max_zombie_secs(),
+                        bound_secs: self.zombie_monitor.max_zombie_secs(),
+                    });
+                }
+                KillHookOutcomeV42::Unconfirmed => {
+                    return Err(WardenV42Error::WardenV40(WardenError::AddressLatched {
+                        address: address.to_string(),
+                        reason: "endereço bloqueado por outcome UNCONFIRMED em warden_v42".into(),
+                    }));
+                }
+                KillHookOutcomeV42::Acknowledged
+                | KillHookOutcomeV42::Stopping
+                | KillHookOutcomeV42::Stopped => {}
+            }
+        }
+
+        let token =
+            self.inner
+                .check_address
+                .check_address(address, grant_id, operation_id, now_secs)?;
+        Ok(token)
     }
 
     /// Retorna o relatório v4.2 registrado para `order_id`, se existir.
@@ -627,10 +854,75 @@ impl WardenV42Adapter {
 
     /// Fotografia determinística dos contadores de métricas legadas v4.0 traduzidas de v4.2.
     pub fn legacy_metrics_snapshot(&self) -> Result<WardenLegacyMetricsSnapshot, WardenV42Error> {
-        let _ = &self.legacy_metrics;
-        let _ = &self.blocked_addresses;
-        Err(WardenV42Error::NotImplemented {
-            component: "WardenV42Adapter::legacy_metrics_snapshot",
-        })
+        let guard = self
+            .legacy_metrics
+            .lock()
+            .map_err(|_| WardenV42Error::LockPoisoned)?;
+        Ok(guard.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    fn test_adapter(max_zombie_secs: u64) -> WardenV42Adapter {
+        let op_sk = SigningKey::from_bytes(&[0x91u8; 32]);
+        let token_sk = SigningKey::from_bytes(&[0x92u8; 32]);
+        let mut issuers = BTreeMap::new();
+        issuers.insert("op-1".to_string(), op_sk.verifying_key());
+        let inner = Arc::new(WardenSubsystem::new(issuers, token_sk));
+        let monitor = Arc::new(ZombieBoundMonitor::new(max_zombie_secs));
+        let guard = NonOperatorResetGuard::new(["op-1"]);
+        WardenV42Adapter::new(inner, monitor, guard)
+    }
+
+    #[test]
+    fn unknown_worker_cannot_be_marked_stopped_even_after_stopping() {
+        let adapter = test_adapter(15);
+        adapter
+            .record_outcome_v42(
+                "ord-1",
+                "tool:demo",
+                "worker-unregistered",
+                KillHookOutcomeV42::Acknowledged,
+                100,
+                "ack",
+            )
+            .unwrap();
+        adapter
+            .record_outcome_v42(
+                "ord-1",
+                "tool:demo",
+                "worker-unregistered",
+                KillHookOutcomeV42::Stopping,
+                101,
+                "stopping",
+            )
+            .unwrap();
+        let err = adapter
+            .record_outcome_v42(
+                "ord-1",
+                "tool:demo",
+                "worker-unregistered",
+                KillHookOutcomeV42::Stopped,
+                102,
+                "stopped",
+            )
+            .expect_err("worker desconhecido não pode ser marcado como Stopped");
+        assert!(matches!(err, WardenV42Error::WorkerUnknownBlocked { .. }));
+    }
+
+    #[test]
+    fn zombie_bound_monitor_rejects_clock_rollback_fail_closed() {
+        let monitor = ZombieBoundMonitor::new(10);
+        monitor
+            .track_stopping("ord-z", "tool:demo", "worker-1", 500)
+            .unwrap();
+        let err = monitor
+            .evaluate("ord-z", 499)
+            .expect_err("retrocesso de relógio deve falhar fechado");
+        assert!(matches!(err, WardenV42Error::CorruptedV42Report { .. }));
     }
 }
