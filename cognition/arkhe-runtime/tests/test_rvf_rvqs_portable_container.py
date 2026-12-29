@@ -631,6 +631,114 @@ def test_validate_afir_mmr_section_scales_linearly_without_quadratic_recomputati
 
 
 @pytest.mark.parametrize(
+    ("whitespace_label", "whitespace_hex64"),
+    [
+        ("space", "aa" + (" " * 60) + "bb"),
+        ("tab", "aa" + ("\t" * 60) + "bb"),
+        ("newline", "aa" + ("\n" * 60) + "bb"),
+    ],
+)
+def test_rvf_rvqs_rejects_internal_ascii_whitespace_in_hex_digests(
+    whitespace_label: str,
+    whitespace_hex64: str,
+) -> None:
+    """Rejeita fail-closed digests hexadecimais de 64 chars com whitespace ASCII interno."""
+    del whitespace_label
+    valid_bytes32 = "0x" + HEX_A
+    valid_wasm_bytes = b"\x00asm\x01\x00\x00\x00"
+    valid_wasm_sha = hashlib.sha256(valid_wasm_bytes).hexdigest()
+
+    # 1. RvfAfirMmrReceiptEntry: _require_bytes32_hex (receipt_hash, parent_hash, mmr_root) e _require_hex64 (payload_digest)
+    with pytest.raises(RvfRvqsContractError) as receipt_hash_exc:
+        RvfAfirMmrReceiptEntry(
+            receipt_hash="0x" + whitespace_hex64,
+            parent_hash=ZERO_BYTES32_HEX,
+            mmr_root=valid_bytes32,
+            sequence=1,
+        )
+    assert receipt_hash_exc.value.code is RvfRvqsErrorCode.INVALID_AFIR_MMR_RECEIPT
+
+    with pytest.raises(RvfRvqsContractError) as parent_hash_exc:
+        RvfAfirMmrReceiptEntry(
+            receipt_hash=valid_bytes32,
+            parent_hash="0x" + whitespace_hex64,
+            mmr_root=valid_bytes32,
+            sequence=1,
+        )
+    assert parent_hash_exc.value.code is RvfRvqsErrorCode.INVALID_AFIR_MMR_RECEIPT
+
+    with pytest.raises(RvfRvqsContractError) as mmr_root_exc:
+        RvfAfirMmrReceiptEntry(
+            receipt_hash=valid_bytes32,
+            parent_hash=ZERO_BYTES32_HEX,
+            mmr_root="0x" + whitespace_hex64,
+            sequence=1,
+        )
+    assert mmr_root_exc.value.code is RvfRvqsErrorCode.INVALID_AFIR_MMR_RECEIPT
+
+    with pytest.raises(RvfRvqsContractError) as payload_digest_exc:
+        RvfAfirMmrReceiptEntry(
+            receipt_hash=valid_bytes32,
+            parent_hash=ZERO_BYTES32_HEX,
+            mmr_root=valid_bytes32,
+            sequence=1,
+            payload_digest=whitespace_hex64,
+        )
+    assert payload_digest_exc.value.code is RvfRvqsErrorCode.INVALID_AFIR_MMR_RECEIPT
+
+    # 2. RvfWasmVerifierSection: _require_hex64 (sha256 e trusted_base_sha256)
+    with pytest.raises(RvfRvqsContractError) as wasm_sha_exc:
+        RvfWasmVerifierSection(
+            artifact_path="verification/artifacts/arkhe_verify_invariants.wasm",
+            sha256=whitespace_hex64,
+            wasm_bytes=valid_wasm_bytes,
+        )
+    assert wasm_sha_exc.value.code is RvfRvqsErrorCode.WASM_DIGEST_MISMATCH
+
+    with pytest.raises(RvfRvqsContractError) as trusted_base_exc:
+        RvfWasmVerifierSection(
+            artifact_path="verification/artifacts/arkhe_verify_invariants.wasm",
+            sha256=valid_wasm_sha,
+            wasm_bytes=valid_wasm_bytes,
+            trusted_base_sha256=whitespace_hex64,
+        )
+    assert trusted_base_exc.value.code is RvfRvqsErrorCode.WASM_DIGEST_MISMATCH
+
+    # 3. rvf_rvqs_codec._require_hex64_value diretamente
+    with pytest.raises(RvfRvqsContractError) as codec_helper_exc:
+        rvf_rvqs_codec._require_hex64_value(
+            whitespace_hex64,
+            field_name="f1_manifest.dependency_root_digest",
+            code=RvfRvqsErrorCode.INVALID_F1_MANIFEST,
+        )
+    assert codec_helper_exc.value.code is RvfRvqsErrorCode.INVALID_F1_MANIFEST
+
+    # 4. validate_rvf_container com dependency_root_digest adulterado por whitespace ASCII interno
+    base_contract = build_rvf_container_from_artifacts(
+        container_id="rvf-neg-whitespace-hex-001",
+        manifest=_build_f1_manifest(),
+        receipts=_build_afir_mmr_receipts(),
+        created_at=1_766_500_400,
+    )
+    tampered_f1_manifest = dict(base_contract.f1_manifest)
+    tampered_f1_manifest["dependency_root_digest"] = whitespace_hex64
+    tampered_contract = RvfContainerContract(
+        container_id=base_contract.container_id,
+        f1_manifest=tampered_f1_manifest,
+        f1_manifest_digest=sha256_canonical(tampered_f1_manifest),
+        afir_mmr_receipts=base_contract.afir_mmr_receipts,
+        mmr_root=base_contract.mmr_root,
+        wasm_verifier=base_contract.wasm_verifier,
+        created_at=base_contract.created_at,
+        schema_version=base_contract.schema_version,
+        metadata=base_contract.metadata,
+    )
+    with pytest.raises(RvfRvqsContractError) as container_exc:
+        validate_rvf_container(tampered_contract)
+    assert container_exc.value.code is RvfRvqsErrorCode.INVALID_F1_MANIFEST
+
+
+@pytest.mark.parametrize(
     "bad_hex",
     [
         "aa" + (" " * 60) + "bb",
