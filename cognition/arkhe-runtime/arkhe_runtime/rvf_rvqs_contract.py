@@ -122,7 +122,7 @@ def _require_strict_non_neg_int(value: Any, field_name: str, code: RvfRvqsErrorC
 def _require_hex64(value: Any, field_name: str, code: RvfRvqsErrorCode) -> str:
     if not is_strict_hex(value, expected_len=64, lowercase_only=True):
         raise RvfRvqsContractError(
-            f"Campo '{field_name}' deve ser digest hexadecimal minúsculo de 64 caracteres.",
+            f"Campo '{field_name}' deve ser digest hexadecimal minúsculo estrito de 64 caracteres.",
             code=code,
             details={"field": field_name},
         )

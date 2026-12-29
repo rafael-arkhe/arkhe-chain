@@ -2286,3 +2286,22 @@ def test_social_digests_enforce_f01_nfc_jcs_and_reject_non_finite() -> None:
             own_anchor="peer-0",
         )
     assert exc_sig_surr.value.reason == "invalid_jcs_utf8_string"
+
+
+@pytest.mark.parametrize(
+    "bad_hex",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa\t" + ("0" * 60) + "bb",
+        "0x" + "aa" + (" " * 60) + "bb",
+        "aa" + (" " * 124) + "bb",
+        "a" * 17,
+    ],
+)
+def test_social_is_valid_receipt_hash_rejects_whitespace_and_odd_length(bad_hex: str) -> None:
+    """Fail-closed: social._is_valid_receipt_hash exige hex par >= 16 sem whitespace interno."""
+    from arkhe_runtime.social import _is_valid_receipt_hash
+
+    assert _is_valid_receipt_hash("0x" + ("aB" * 32)) is True
+    assert _is_valid_receipt_hash("ab" * 8) is True
+    assert _is_valid_receipt_hash(bad_hex) is False

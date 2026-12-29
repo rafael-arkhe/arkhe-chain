@@ -12897,6 +12897,116 @@ def test_model_foundry_hex_validators_reject_whitespace_bypass() -> None:
         assert exc_mfg.value.reason == "invalid_digest"
 
 
+@pytest.mark.parametrize(
+    ("bad_hex", "length"),
+    [
+        ("aa" + (" " * 60) + "bb", 64),
+        ("aa\t" + ("0" * 60) + "bb", 64),
+        ("0x" + ("a" * 62), 64),
+        ("aa" + (" " * 124) + "bb", 128),
+    ],
+)
+def test_independent_assurance_is_hex_len_rejects_whitespace_bypass(
+    bad_hex: str, length: int
+) -> None:
+    """Fail-closed: independent_assurance._is_hex_len rejeita whitespace interno e prefixo 0x."""
+    from arkhe_runtime.independent_assurance import _is_hex_len
+
+    assert _is_hex_len("a" * length, length) is True
+    assert _is_hex_len(bad_hex, length) is False
+
+
+def test_residual_runtime_modules_forbid_manual_fromhex_validators() -> None:
+    """Guarda estrutural AST: nenhum dos 11 módulos residuais pode validar hex com `try: bytes.fromhex(...) except ValueError:`."""
+    import ast
+    from pathlib import Path
+
+    runtime_pkg_dir = Path(__file__).resolve().parents[1] / "arkhe_runtime"
+    target_rel_paths = (
+        "eval_harness/instrument.py",
+        "eval_harness/decomposition.py",
+        "independent_assurance.py",
+        "viability_observatory.py",
+        "operational_governance.py",
+        "metacognition/graduated_response.py",
+        "teleology/evaluator.py",
+        "social.py",
+        "wormgraph_client.py",
+        "rvf_rvqs_contract.py",
+        "rvf_rvqs_codec.py",
+    )
+
+    def _catches_value_error(handler: ast.ExceptHandler) -> bool:
+        if handler.type is None:
+            return True
+        if isinstance(handler.type, ast.Name):
+            return handler.type.id in {"ValueError", "Exception"}
+        if isinstance(handler.type, ast.Tuple):
+            return any(
+                isinstance(el, ast.Name) and el.id in {"ValueError", "Exception"}
+                for el in handler.type.elts
+            )
+        return False
+
+    def _is_bytes_fromhex_call(expr: ast.AST) -> bool:
+        return (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "fromhex"
+            and isinstance(expr.func.value, ast.Name)
+            and expr.func.value.id == "bytes"
+        )
+
+    violations: list[str] = []
+    missing_strict_hex: list[str] = []
+
+    for rel_path in target_rel_paths:
+        module_path = runtime_pkg_dir / rel_path
+        assert module_path.is_file(), f"Módulo alvo ausente: {rel_path}"
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+
+        calls_is_strict_hex = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                if (isinstance(func, ast.Name) and func.id == "is_strict_hex") or (
+                    isinstance(func, ast.Attribute) and func.attr == "is_strict_hex"
+                ):
+                    calls_is_strict_hex = True
+
+            if isinstance(node, ast.Try) and any(_catches_value_error(h) for h in node.handlers):
+                for stmt in node.body:
+                    if isinstance(stmt, ast.Expr) and _is_bytes_fromhex_call(stmt.value):
+                        violations.append(
+                            f"{rel_path}:{stmt.lineno}: validação manual proibida com "
+                            "`try: bytes.fromhex(...) except ValueError:`"
+                        )
+                    elif (
+                        isinstance(stmt, ast.Assign)
+                        and len(stmt.targets) == 1
+                        and isinstance(stmt.targets[0], ast.Name)
+                        and stmt.targets[0].id == "_"
+                        and _is_bytes_fromhex_call(stmt.value)
+                    ):
+                        violations.append(
+                            f"{rel_path}:{stmt.lineno}: validação manual proibida com "
+                            "`try: _ = bytes.fromhex(...) except ValueError:`"
+                        )
+
+        if not calls_is_strict_hex:
+            missing_strict_hex.append(rel_path)
+
+    assert not violations, (
+        "Os 11 módulos residuais não podem usar `bytes.fromhex(...)` em blocos "
+        "`try/except ValueError` de validação; delegue para `f01_jcs_core.is_strict_hex`. "
+        f"Violações AST: {violations}"
+    )
+    assert not missing_strict_hex, (
+        "Todos os 11 módulos residuais devem invocar `f01_jcs_core.is_strict_hex`: "
+        f"ausente em {missing_strict_hex}"
+    )
+
+
 def test_validate_model_passport_normalizes_none_expressivity_invariant_to_arch_g1(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
