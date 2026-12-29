@@ -17,9 +17,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
+import unicodedata
 from pathlib import Path
+from typing import Any, NoReturn
 
 REQUIRED = (
     "instanceID",
@@ -89,8 +92,93 @@ def encode_into(value, out: bytearray) -> None:
         raise ValueError("floating point is outside the deterministic C2PA subset")
 
 
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não-finita proibida pela disciplina AACA/F0.1: {token}"
+    )
+
+
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal numérico JSON em `float`, rejeitando overflow IEEE-754 não-finito."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(
+            "FAIL_CLOSED: literal numérico JSON não-finito (overflow IEEE-754) "
+            f"proibido pela disciplina AACA/F0.1: {token!r}"
+        )
+    return value
+
+
+def _validate_decoded_json_utf8_iterative(root: Any) -> None:
+    """Valida iterativamente que todas as strings decodificadas são UTF-8 válidas (sem surrogates)."""
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "FAIL_CLOSED: string JSON decodificada com surrogate/UTF-8 inválido "
+                    "proibida pela disciplina AACA/F0.1"
+                ) from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita em modo fail-closed chaves JSON duplicadas (literais e colisões pós-NFC)."""
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+            ) from exc
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in result:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+            )
+        if nfc_key in seen_nfc:
+            raise ValueError(
+                "FAIL_CLOSED: colisão de chaves JSON após normalização NFC "
+                f"proibida pela disciplina AACA/F0.1: {nfc_key!r}"
+            )
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def _loads_strict_json(raw_text: str) -> Any:
+    """Desserializa JSON em modo estrito fail-closed (AACA/F0.1) usando apenas stdlib."""
+    if not isinstance(raw_text, str):
+        raise ValueError(
+            f"FAIL_CLOSED: entrada JSON estrita AACA/F0.1 deve ser str, obtido {type(raw_text).__name__}"
+        )
+    try:
+        raw_text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+        ) from exc
+    parsed = json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_float=_parse_strict_finite_float,
+    )
+    _validate_decoded_json_utf8_iterative(parsed)
+    return parsed
+
+
 def load_claim(path: Path, vector: bool) -> tuple[dict, dict | None]:
-    document = json.loads(path.read_text(encoding="utf-8"))
+    document = _loads_strict_json(path.read_text(encoding="utf-8"))
     candidate = None
     if vector:
         claim = document["input"]["claim_v2"]
@@ -174,7 +262,10 @@ def send_manifest(manifest_hash: str, canonical: bytes, args: argparse.Namespace
     except ImportError as error:
         raise SystemExit("envio recusado: web3.py não está instalado") from error
 
-    abi = json.loads(Path(abi_path).read_text(encoding="utf-8"))
+    try:
+        abi = _loads_strict_json(Path(abi_path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError) as error:
+        raise SystemExit(f"envio recusado: ABI inválida: {error}") from error
     names = {
         item.get("name")
         for item in abi
