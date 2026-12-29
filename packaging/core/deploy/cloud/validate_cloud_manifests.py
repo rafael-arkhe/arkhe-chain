@@ -71,6 +71,11 @@ REQUIRED_EGRESS_EXCEPT_CIDRS = (
 )
 REQUIRED_EGRESS_EXCEPT_CIDRS_SET = frozenset(REQUIRED_EGRESS_EXCEPT_CIDRS)
 POOLER_INGRESS_ALLOWED_PORTS = frozenset({("TCP", 6432), ("TCP", 9127)})
+POOLER_RW_INGRESS_6432_ALLOWED_APPS = (
+    "arkhe-verify-api",
+    "arkhe-revenue-analytics-refresh",
+)
+POOLER_RO_INGRESS_6432_ALLOWED_APPS = ("arkhe-verify-api",)
 POOLER_EGRESS_ALLOWED_PORTS = frozenset({("TCP", 5432), ("UDP", 53), ("TCP", 53)})
 CLUSTER_INGRESS_ALLOWED_PORTS = frozenset({("TCP", 5432), ("TCP", 8000), ("TCP", 9187)})
 CLUSTER_EGRESS_ALLOWED_PORTS = frozenset({("TCP", 5432), ("UDP", 53), ("TCP", 53), ("TCP", 443)})
@@ -377,6 +382,14 @@ def _validate_postgres_pooler_netpol(
             "policyTypes Ingress and Egress"
         )
 
+    is_rw_pooler = (
+        netpol_name == "arkhe-postgres-pooler-netpol" and pooler_name == "arkhe-postgres-pooler-rw"
+    )
+    allowed_6432_apps = (
+        POOLER_RW_INGRESS_6432_ALLOWED_APPS if is_rw_pooler else POOLER_RO_INGRESS_6432_ALLOWED_APPS
+    )
+    allowed_6432_desc = " or ".join(f"app: {app}" for app in allowed_6432_apps)
+
     has_verify_api_6432 = False
     ingress_rules = spec.get("ingress")
     if not isinstance(ingress_rules, list) or not ingress_rules:
@@ -414,10 +427,12 @@ def _validate_postgres_pooler_netpol(
                 if ("TCP", 6432) in ports:
                     if _is_same_ns_pod_peer(peer, "app", "arkhe-verify-api"):
                         has_verify_api_6432 = True
-                    else:
+                    elif not any(
+                        _is_same_ns_pod_peer(peer, "app", app) for app in allowed_6432_apps
+                    ):
                         errors.append(
                             f"postgres-ha.yaml NetworkPolicy/{netpol_name} ingress rule #{idx} "
-                            "must restrict TCP 6432 exclusively to podSelector app: arkhe-verify-api"
+                            f"must restrict TCP 6432 exclusively to podSelector {allowed_6432_desc}"
                         )
                 if ("TCP", 9127) in ports and not _is_namespace_peer(peer, "monitoring"):
                     errors.append(

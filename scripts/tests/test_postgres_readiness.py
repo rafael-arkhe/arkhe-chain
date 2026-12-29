@@ -465,6 +465,154 @@ class BackupRestoreVerificationTests(unittest.TestCase):
                     self.assertEqual(rc, 1, msg=f"Caso {label} deveria falhar fechado.")
                     self.assertIn("invalid config/migrations.lock.json:", stderr_buf.getvalue())
 
+    def test_validate_postgres_pooler_netpol_allows_revenue_analytics_refresh_only_on_rw(self):
+        def _build_pooler_netpol(
+            netpol_name: str, pooler_name: str, peers_6432: list[dict]
+        ) -> dict:
+            return {
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "NetworkPolicy",
+                "metadata": {
+                    "name": netpol_name,
+                    "namespace": "arkhe-verify-cloud",
+                },
+                "spec": {
+                    "podSelector": {
+                        "matchLabels": {"cnpg.io/poolerName": pooler_name},
+                    },
+                    "policyTypes": ["Ingress", "Egress"],
+                    "ingress": [
+                        {
+                            "from": peers_6432,
+                            "ports": [{"protocol": "TCP", "port": 6432}],
+                        },
+                        {
+                            "from": [
+                                {
+                                    "namespaceSelector": {
+                                        "matchLabels": {"kubernetes.io/metadata.name": "monitoring"}
+                                    }
+                                }
+                            ],
+                            "ports": [{"protocol": "TCP", "port": 9127}],
+                        },
+                    ],
+                    "egress": [
+                        {
+                            "to": [
+                                {
+                                    "podSelector": {
+                                        "matchLabels": {"cnpg.io/cluster": "arkhe-postgres"}
+                                    }
+                                }
+                            ],
+                            "ports": [{"protocol": "TCP", "port": 5432}],
+                        },
+                        {
+                            "to": [
+                                {
+                                    "namespaceSelector": {
+                                        "matchLabels": {
+                                            "kubernetes.io/metadata.name": "kube-system"
+                                        }
+                                    },
+                                    "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+                                }
+                            ],
+                            "ports": [
+                                {"protocol": "UDP", "port": 53},
+                                {"protocol": "TCP", "port": 53},
+                            ],
+                        },
+                    ],
+                },
+            }
+
+        api_peer = {"podSelector": {"matchLabels": {"app": "arkhe-verify-api"}}}
+        refresh_peer = {"podSelector": {"matchLabels": {"app": "arkhe-revenue-analytics-refresh"}}}
+
+        # 1. Pooler rw aceita arkhe-verify-api + arkhe-revenue-analytics-refresh na porta TCP 6432
+        rw_netpol = _build_pooler_netpol(
+            "arkhe-postgres-pooler-netpol",
+            "arkhe-postgres-pooler-rw",
+            [api_peer, refresh_peer],
+        )
+        self.assertEqual(
+            validate_cloud_manifests._validate_postgres_pooler_netpol(
+                rw_netpol,
+                netpol_name="arkhe-postgres-pooler-netpol",
+                pooler_name="arkhe-postgres-pooler-rw",
+            ),
+            [],
+        )
+
+        # 2. Pooler ro rejeita arkhe-revenue-analytics-refresh na porta TCP 6432
+        ro_netpol = _build_pooler_netpol(
+            "arkhe-postgres-pooler-ro-netpol",
+            "arkhe-postgres-pooler-ro",
+            [api_peer, refresh_peer],
+        )
+        ro_errors = validate_cloud_manifests._validate_postgres_pooler_netpol(
+            ro_netpol,
+            netpol_name="arkhe-postgres-pooler-ro-netpol",
+            pooler_name="arkhe-postgres-pooler-ro",
+        )
+        self.assertTrue(
+            any("exclusively to podSelector app: arkhe-verify-api" in e for e in ro_errors),
+            msg=f"Esperado bloqueio de arkhe-revenue-analytics-refresh no pooler ro, obtido: {ro_errors}",
+        )
+
+        # 3. Pooler rw continua exigindo arkhe-verify-api (refresh sozinho falha fechado)
+        rw_only_refresh = _build_pooler_netpol(
+            "arkhe-postgres-pooler-netpol",
+            "arkhe-postgres-pooler-rw",
+            [refresh_peer],
+        )
+        rw_missing_api_errors = validate_cloud_manifests._validate_postgres_pooler_netpol(
+            rw_only_refresh,
+            netpol_name="arkhe-postgres-pooler-netpol",
+            pooler_name="arkhe-postgres-pooler-rw",
+        )
+        self.assertTrue(
+            any(
+                "must allow ingress TCP 6432 from podSelector app: arkhe-verify-api" in e
+                for e in rw_missing_api_errors
+            ),
+            msg=f"Esperado erro por ausência de arkhe-verify-api no pooler rw, obtido: {rw_missing_api_errors}",
+        )
+
+        # 4. Pooler rw rejeita peers não autorizados e seletores cross-namespace
+        rogue_peer = {"podSelector": {"matchLabels": {"app": "rogue-client"}}}
+        cross_ns_refresh_peer = {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "other"}},
+            "podSelector": {"matchLabels": {"app": "arkhe-revenue-analytics-refresh"}},
+        }
+        for label, bad_peer in (("rogue", rogue_peer), ("cross_ns", cross_ns_refresh_peer)):
+            with self.subTest(case=label):
+                bad_rw = _build_pooler_netpol(
+                    "arkhe-postgres-pooler-netpol",
+                    "arkhe-postgres-pooler-rw",
+                    [api_peer, bad_peer],
+                )
+                errs = validate_cloud_manifests._validate_postgres_pooler_netpol(
+                    bad_rw,
+                    netpol_name="arkhe-postgres-pooler-netpol",
+                    pooler_name="arkhe-postgres-pooler-rw",
+                )
+                self.assertTrue(
+                    any("must restrict TCP 6432 exclusively to podSelector" in e for e in errs),
+                    msg=f"Caso {label} deveria falhar fechado, obtido: {errs}",
+                )
+
+        # 5. Manifesto real postgres-ha.yaml passa sem erros
+        postgres_ha_path = (
+            REPO_ROOT / "packaging" / "core" / "deploy" / "cloud" / "postgres-ha.yaml"
+        )
+        self.assertEqual(
+            validate_cloud_manifests.check_postgres_ha_multi_az_parity(postgres_ha_path),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
