@@ -177,13 +177,20 @@ fn duplicate_keys_in_rpc_json_are_rejected() {
     // Chave duplicada aninhada no objeto result do recibo.
     let mut e = evidence();
     let raw_receipt = String::from_utf8(e.receipt_response.clone()).unwrap();
-    let needle = r#""status":"0x1""#;
-    assert!(
-        raw_receipt.contains(needle),
+    let mutated = raw_receipt.replacen(
+        r#""status": "0x1""#,
+        r#""status": "0x0", "status": "0x1""#,
+        1,
+    );
+    let mutated = if mutated == raw_receipt {
+        raw_receipt.replacen(r#""status":"0x1""#, r#""status":"0x0","status":"0x1""#, 1)
+    } else {
+        mutated
+    };
+    assert_ne!(
+        mutated, raw_receipt,
         "fixture receipt.json deve conter status 0x1"
     );
-    e.receipt_response = raw_receipt
-        .replacen(needle, r#""status":"0x0","status":"0x1""#, 1)
-        .into_bytes();
+    e.receipt_response = mutated.into_bytes();
     assert_eq!(observe(&e).unwrap_err(), "duplicate key in RPC JSON");
 }
