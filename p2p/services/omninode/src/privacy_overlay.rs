@@ -1,0 +1,1212 @@
+//! Contrato de gateways de overlay de privacidade em Domínio B (`omninode-service`).
+//!
+//! Define a política fail-closed anti-vazamento (`I-06`, `P2P-AC13..AC15`) para
+//! roteamento P2P sobre `Tor/Onion` (via SOCKS5/Arti local com resolução DNS remota)
+//! e `WireGuard` (peer-to-peer autenticado por chave pública Curve25519), com proibição
+//! explícita de execução em runtimes stateless (ex.: Vercel).
+
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use libp2p_core::multiaddr::Protocol;
+use libp2p_core::Multiaddr;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+/// Variáveis de ambiente que identificam runtimes stateless proibidos para Domínio B.
+pub const PROHIBITED_STATELESS_ENV_VARS: &[&str] = &[
+    "VERCEL",
+    "VERCEL_ENV",
+    "VERCEL_URL",
+    "VERCEL_REGION",
+    "AWS_LAMBDA_FUNCTION_NAME",
+];
+
+/// Modo de operação de privacidade de transporte do `omninode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyMode {
+    /// Modo padrão de transporte TCP direto (sem túnel de privacidade obrigatório).
+    #[default]
+    Standard,
+    /// Exige roteamento exclusivo via proxy `Tor/SOCKS5` local com resolução DNS remota.
+    /// Qualquer indisponibilidade do proxy bloqueia o dial sem fallback para clearnet.
+    TorRequired,
+    /// Exige túnel `WireGuard` peer-to-peer autenticado por chave pública e interface ativa.
+    /// Pares não autenticados ou perda do túnel bloqueiam o dial sem fallback para clearnet.
+    WireGuardRequired,
+}
+
+impl fmt::Display for PrivacyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Standard => f.write_str("standard"),
+            Self::TorRequired => f.write_str("tor_required"),
+            Self::WireGuardRequired => f.write_str("wireguard_required"),
+        }
+    }
+}
+
+impl FromStr for PrivacyMode {
+    type Err = OverlayDialError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "standard" => Ok(Self::Standard),
+            "tor" | "tor_required" | "tor-required" => Ok(Self::TorRequired),
+            "wireguard" | "wireguard_required" | "wireguard-required" | "wg" => {
+                Ok(Self::WireGuardRequired)
+            }
+            other => Err(OverlayDialError::InvalidConfig(format!(
+                "OMNINODE_PRIVACY_MODE inválido ('{other}'): use standard, tor_required ou wireguard_required"
+            ))),
+        }
+    }
+}
+
+/// Estado de saúde verificável de um gateway de overlay de privacidade.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum OverlayHealth {
+    /// Overlay operacional e pronto para encaminhar conexões.
+    Healthy { overlay: String, detail: String },
+    /// Overlay degradado; política fail-closed bloqueia novos dials em modos estritos.
+    Degraded { overlay: String, reason: String },
+    /// Overlay indisponível; qualquer tentativa de dial deve falhar fechado sem fallback clearnet.
+    Unavailable { overlay: String, reason: String },
+}
+
+impl OverlayHealth {
+    /// Retorna `true` somente quando o overlay está integralmente saudável.
+    pub fn is_healthy(&self) -> bool {
+        matches!(self, Self::Healthy { .. })
+    }
+}
+
+/// Chave pública Curve25519 (32 bytes) de um par autenticado em `WireGuard`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WireGuardPeerPublicKey(pub [u8; 32]);
+
+impl WireGuardPeerPublicKey {
+    /// Decodifica uma chave pública `WireGuard` a partir de 64 caracteres hexadecimais.
+    pub fn from_hex(raw: &str) -> Result<Self, OverlayDialError> {
+        let bytes = hex::decode(raw.trim()).map_err(|err| {
+            OverlayDialError::InvalidConfig(format!(
+                "chave pública WireGuard em hex inválida: {err}"
+            ))
+        })?;
+        if bytes.len() != 32 {
+            return Err(OverlayDialError::InvalidConfig(format!(
+                "chave pública WireGuard deve ter 32 bytes, obtido {} bytes",
+                bytes.len()
+            )));
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&bytes);
+        Ok(Self(out))
+    }
+
+    /// Serializa a chave pública em hexadecimal minúsculo.
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+
+    /// Comparação em tempo constante entre duas chaves públicas de 32 bytes.
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        let mut diff = 0u8;
+        for (a, b) in self.0.iter().zip(other.0.iter()) {
+            diff |= a ^ b;
+        }
+        diff == 0
+    }
+}
+
+impl fmt::Debug for WireGuardPeerPublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "WireGuardPeerPublicKey({})", self.to_hex())
+    }
+}
+
+impl fmt::Display for WireGuardPeerPublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+/// Endereço de destino normalizado para o [`OverlayDialer`] sem resolução DNS local.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverlayTarget {
+    /// Destino por nome DNS (preservado como texto bruto para resolução remota via proxy Tor).
+    HostPort { host: String, port: u16 },
+    /// Destino de serviço oculto Tor v3 (`<56 chars base32>.onion`).
+    OnionV3 { address: String, port: u16 },
+    /// Destino por endereço IP e porta literais.
+    Socket(SocketAddr),
+    /// Destino peer-to-peer `WireGuard` autenticado por chave pública Curve25519.
+    WireGuardPeer {
+        public_key: WireGuardPeerPublicKey,
+        port: u16,
+    },
+}
+
+impl OverlayTarget {
+    /// Converte um [`Multiaddr`] em [`OverlayTarget`] sem disparar resolução DNS local.
+    pub fn from_multiaddr(addr: &Multiaddr) -> Result<Self, OverlayDialError> {
+        let mut host: Option<String> = None;
+        let mut ip: Option<std::net::IpAddr> = None;
+        let mut port: Option<u16> = None;
+
+        for proto in addr.iter() {
+            match proto {
+                Protocol::Ip4(v4) => ip = Some(std::net::IpAddr::V4(v4)),
+                Protocol::Ip6(v6) => ip = Some(std::net::IpAddr::V6(v6)),
+                Protocol::Dns(name)
+                | Protocol::Dns4(name)
+                | Protocol::Dns6(name)
+                | Protocol::Dnsaddr(name) => {
+                    host = Some(name.into_owned());
+                }
+                Protocol::Tcp(p) => port = Some(p),
+                Protocol::Onion3(onion) => {
+                    let onion_port = onion.port();
+                    let rendered = Protocol::Onion3(onion).to_string();
+                    let raw = rendered.strip_prefix("/onion3/").unwrap_or(&rendered);
+                    let host_part = raw.split(':').next().unwrap_or_default();
+                    let onion_host = if host_part.ends_with(".onion") {
+                        host_part.to_string()
+                    } else {
+                        format!("{host_part}.onion")
+                    };
+                    return Ok(Self::OnionV3 {
+                        address: onion_host,
+                        port: onion_port,
+                    });
+                }
+                Protocol::P2p(_) => {}
+                _ => {}
+            }
+        }
+
+        let target_port = port.ok_or_else(|| {
+            OverlayDialError::InvalidTarget(format!(
+                "Multiaddr '{addr}' não contém porta TCP válida"
+            ))
+        })?;
+
+        if let Some(hostname) = host {
+            if hostname.is_empty() || hostname.len() > 255 {
+                return Err(OverlayDialError::InvalidTarget(format!(
+                    "hostname inválido em Multiaddr '{addr}'"
+                )));
+            }
+            if hostname.to_ascii_lowercase().ends_with(".onion") {
+                return Ok(Self::OnionV3 {
+                    address: hostname,
+                    port: target_port,
+                });
+            }
+            return Ok(Self::HostPort {
+                host: hostname,
+                port: target_port,
+            });
+        }
+
+        if let Some(ip_addr) = ip {
+            return Ok(Self::Socket(SocketAddr::new(ip_addr, target_port)));
+        }
+
+        Err(OverlayDialError::InvalidTarget(format!(
+            "Multiaddr '{addr}' não contém host, IP ou endereço onion3"
+        )))
+    }
+}
+
+impl fmt::Display for OverlayTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HostPort { host, port } => write!(f, "{host}:{port}"),
+            Self::OnionV3 { address, port } => write!(f, "{address}:{port}"),
+            Self::Socket(addr) => write!(f, "{addr}"),
+            Self::WireGuardPeer { public_key, port } => write!(f, "wg://{public_key}:{port}"),
+        }
+    }
+}
+
+/// Erros fail-closed do contrato de overlay de privacidade (`I-06`, `P2P-AC13..AC15`).
+#[derive(Debug, Error)]
+pub enum OverlayDialError {
+    /// Gateway de overlay indisponível (daemon Tor/Arti ou túnel WireGuard fora do ar).
+    #[error("FAIL_CLOSED: overlay '{overlay}' indisponível: {reason}")]
+    OverlayUnavailable { overlay: String, reason: String },
+
+    /// Tentativa de fallback para clearnet bloqueada pela política anti-vazamento (`I-06`).
+    #[error("FAIL_CLOSED: fallback clearnet bloqueado em modo {mode} para '{target}': {reason}")]
+    ClearnetLeakBlocked {
+        mode: PrivacyMode,
+        target: String,
+        reason: String,
+    },
+
+    /// Execução bloqueada em runtime stateless proibido (ex.: Vercel / Edge / Lambda).
+    #[error(
+        "FAIL_CLOSED: overlay de privacidade em Domínio B é proibido em runtime stateless (variável '{runtime_var}' detectada)"
+    )]
+    StatelessRuntimeProhibited { runtime_var: String },
+
+    /// Par `WireGuard` ausente da lista de chaves públicas autenticadas ou destino sem chave.
+    #[error("FAIL_CLOSED: par WireGuard não autenticado rejeitado ('{peer_key_hex}')")]
+    UnauthenticatedWireGuardPeer { peer_key_hex: String },
+
+    /// Resolução DNS local bloqueada em modo `TorRequired` para evitar vazamento de consultas.
+    #[error("FAIL_CLOSED: resolução DNS local bloqueada sob modo TorRequired para '{host}'")]
+    LocalDnsLeakBlocked { host: String },
+
+    /// Perda de túnel ou interface `WireGuard` inativa durante ou antes do dial.
+    #[error("FAIL_CLOSED: túnel WireGuard '{interface}' perdido ou inativo: {reason}")]
+    TunnelLost { interface: String, reason: String },
+
+    /// Destino de conexão malformado ou incompatível com o protocolo esperado.
+    #[error("destino de overlay inválido: {0}")]
+    InvalidTarget(String),
+
+    /// Configuração de overlay inválida.
+    #[error("configuração de overlay inválida: {0}")]
+    InvalidConfig(String),
+
+    /// Erro de E/S subjacente.
+    #[error("erro de E/S no overlay de privacidade: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Garante que o gateway de privacidade está executando em Domínio B (daemon/serviço com estado),
+/// bloqueando em modo fail-closed runtimes stateless como Vercel ou Edge Functions.
+pub fn ensure_domain_b_runtime() -> Result<(), OverlayDialError> {
+    ensure_domain_b_runtime_with_lookup(|key| std::env::var(key).ok())
+}
+
+/// Versão testável de [`ensure_domain_b_runtime`] com função de leitura de ambiente injetável.
+pub fn ensure_domain_b_runtime_with_lookup<F>(lookup: F) -> Result<(), OverlayDialError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    for &var_name in PROHIBITED_STATELESS_ENV_VARS {
+        if let Some(val) = lookup(var_name) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false") {
+                return Err(OverlayDialError::StatelessRuntimeProhibited {
+                    runtime_var: var_name.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(next_runtime) = lookup("NEXT_RUNTIME") {
+        if next_runtime.trim().eq_ignore_ascii_case("edge") {
+            return Err(OverlayDialError::StatelessRuntimeProhibited {
+                runtime_var: "NEXT_RUNTIME=edge".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Conexão estabelecida através de um [`OverlayDialer`], acompanhada de sinal opcional
+/// de queda de túnel (`tunnel_alive`) para interrupção imediata sem fallback clearnet.
+pub struct OverlayConnection {
+    stream: TcpStream,
+    mode: PrivacyMode,
+    tunnel_alive: Option<watch::Receiver<bool>>,
+}
+
+impl OverlayConnection {
+    /// Cria uma nova conexão de overlay sobre um `TcpStream` já autenticado pelo gateway.
+    pub fn new(
+        stream: TcpStream,
+        mode: PrivacyMode,
+        tunnel_alive: Option<watch::Receiver<bool>>,
+    ) -> Self {
+        Self {
+            stream,
+            mode,
+            tunnel_alive,
+        }
+    }
+
+    /// Retorna o modo de privacidade sob o qual esta conexão foi estabelecida.
+    pub fn mode(&self) -> PrivacyMode {
+        self.mode
+    }
+
+    /// Retorna `true` se o túnel associado ainda está ativo (ou se não há monitor de túnel).
+    pub fn is_tunnel_alive(&self) -> bool {
+        self.tunnel_alive
+            .as_ref()
+            .map(|rx| *rx.borrow())
+            .unwrap_or(true)
+    }
+
+    /// Consome a conexão retornando o `TcpStream` subjacente e o receptor de vida do túnel.
+    pub fn into_parts(self) -> (TcpStream, Option<watch::Receiver<bool>>) {
+        (self.stream, self.tunnel_alive)
+    }
+
+    /// Referência mutável ao `TcpStream` subjacente.
+    pub fn stream_mut(&mut self) -> &mut TcpStream {
+        &mut self.stream
+    }
+}
+
+/// Interface polimórfica fail-closed para discagem de conexões em Domínio B.
+pub trait OverlayDialer: Send + Sync {
+    /// Retorna o modo de privacidade aplicado por este dialer.
+    fn privacy_mode(&self) -> PrivacyMode;
+
+    /// Sonda o estado de saúde atual do overlay (`Healthy`, `Degraded` ou `Unavailable`).
+    fn health(&self) -> Pin<Box<dyn Future<Output = OverlayHealth> + Send + '_>>;
+
+    /// Estabelece uma conexão ao `target` respeitando estritamente o modo de privacidade.
+    ///
+    /// Em modos `TorRequired` e `WireGuardRequired`, falhas do overlay devem retornar erro
+    /// fail-closed (`OverlayUnavailable`, `ClearnetLeakBlocked`, `TunnelLost` ou
+    /// `UnauthenticatedWireGuardPeer`) sem jamais recorrer à clearnet.
+    fn dial<'a>(
+        &'a self,
+        target: &'a OverlayTarget,
+    ) -> Pin<Box<dyn Future<Output = Result<OverlayConnection, OverlayDialError>> + Send + 'a>>;
+
+    /// Política explícita de resolução DNS local: proibida sob `TorRequired`.
+    fn guard_local_dns(&self, host: &str) -> Result<(), OverlayDialError> {
+        if self.privacy_mode() == PrivacyMode::TorRequired {
+            return Err(OverlayDialError::LocalDnsLeakBlocked {
+                host: host.to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Dialer fail-closed padrão utilizado quando nenhum adaptador concreto foi configurado
+/// para um modo restrito (`TorRequired` ou `WireGuardRequired`).
+#[derive(Clone, Debug)]
+pub struct FailClosedUnconfiguredDialer {
+    mode: PrivacyMode,
+}
+
+impl FailClosedUnconfiguredDialer {
+    /// Cria um dialer fail-closed para o `mode` informado.
+    pub fn new(mode: PrivacyMode) -> Self {
+        Self { mode }
+    }
+}
+
+impl OverlayDialer for FailClosedUnconfiguredDialer {
+    fn privacy_mode(&self) -> PrivacyMode {
+        self.mode
+    }
+
+    fn health(&self) -> Pin<Box<dyn Future<Output = OverlayHealth> + Send + '_>> {
+        let overlay = self.mode.to_string();
+        Box::pin(async move {
+            OverlayHealth::Unavailable {
+                overlay,
+                reason: "adaptador de overlay não configurado (fail-closed)".to_string(),
+            }
+        })
+    }
+
+    fn dial<'a>(
+        &'a self,
+        target: &'a OverlayTarget,
+    ) -> Pin<Box<dyn Future<Output = Result<OverlayConnection, OverlayDialError>> + Send + 'a>>
+    {
+        let mode = self.mode;
+        let target_str = target.to_string();
+        Box::pin(async move {
+            ensure_domain_b_runtime()?;
+            Err(OverlayDialError::ClearnetLeakBlocked {
+                mode,
+                target: target_str,
+                reason: "adaptador de overlay não configurado; discagem clearnet bloqueada"
+                    .to_string(),
+            })
+        })
+    }
+}
+
+/// Timeout padrão de discagem para gateways de overlay de privacidade.
+pub const DEFAULT_OVERLAY_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Dialer TCP direto usado exclusivamente em [`PrivacyMode::Standard`].
+#[derive(Clone, Debug)]
+pub struct DirectClearnetDialer {
+    dial_timeout: Duration,
+}
+
+impl Default for DirectClearnetDialer {
+    fn default() -> Self {
+        Self::new(DEFAULT_OVERLAY_DIAL_TIMEOUT)
+    }
+}
+
+impl DirectClearnetDialer {
+    /// Cria um dialer direto padrão com timeout explícito.
+    pub fn new(dial_timeout: Duration) -> Self {
+        Self { dial_timeout }
+    }
+}
+
+impl OverlayDialer for DirectClearnetDialer {
+    fn privacy_mode(&self) -> PrivacyMode {
+        PrivacyMode::Standard
+    }
+
+    fn health(&self) -> Pin<Box<dyn Future<Output = OverlayHealth> + Send + '_>> {
+        Box::pin(async move {
+            match ensure_domain_b_runtime() {
+                Ok(()) => OverlayHealth::Healthy {
+                    overlay: "standard".to_string(),
+                    detail: "transporte TCP direto autorizado em Domínio B".to_string(),
+                },
+                Err(err) => OverlayHealth::Unavailable {
+                    overlay: "standard".to_string(),
+                    reason: err.to_string(),
+                },
+            }
+        })
+    }
+
+    fn dial<'a>(
+        &'a self,
+        target: &'a OverlayTarget,
+    ) -> Pin<Box<dyn Future<Output = Result<OverlayConnection, OverlayDialError>> + Send + 'a>>
+    {
+        let timeout = self.dial_timeout;
+        Box::pin(async move {
+            ensure_domain_b_runtime()?;
+            let stream = match target {
+                OverlayTarget::Socket(addr) => {
+                    tokio::time::timeout(timeout, TcpStream::connect(*addr))
+                        .await
+                        .map_err(|_| {
+                            OverlayDialError::Io(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!("tempo limite excedido ao conectar a {addr}"),
+                            ))
+                        })??
+                }
+                OverlayTarget::HostPort { host, port } => {
+                    tokio::time::timeout(timeout, TcpStream::connect((host.as_str(), *port)))
+                        .await
+                        .map_err(|_| {
+                            OverlayDialError::Io(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!("tempo limite excedido ao conectar a {host}:{port}"),
+                            ))
+                        })??
+                }
+                OverlayTarget::OnionV3 { .. } => {
+                    return Err(OverlayDialError::InvalidTarget(
+                        "endereços .onion exigem PrivacyMode::TorRequired".to_string(),
+                    ));
+                }
+                OverlayTarget::WireGuardPeer { .. } => {
+                    return Err(OverlayDialError::InvalidTarget(
+                        "pares WireGuard exigem PrivacyMode::WireGuardRequired".to_string(),
+                    ));
+                }
+            };
+            Ok(OverlayConnection::new(stream, PrivacyMode::Standard, None))
+        })
+    }
+}
+
+/// Configuração do adaptador `Tor/SOCKS5` (Arti ou Tor daemon local).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TorSocks5Config {
+    /// Endereço loopback do proxy SOCKS5 local (ex.: `127.0.0.1:9050`).
+    pub proxy_addr: SocketAddr,
+    /// Timeout máximo de handshake SOCKS5 e estabelecimento de circuito.
+    pub dial_timeout: Duration,
+}
+
+impl TorSocks5Config {
+    /// Cria uma configuração validada exigindo proxy SOCKS5 em endereço loopback.
+    pub fn new(proxy_addr: SocketAddr, dial_timeout: Duration) -> Result<Self, OverlayDialError> {
+        if !proxy_addr.ip().is_loopback() {
+            return Err(OverlayDialError::InvalidConfig(format!(
+                "proxy Tor/SOCKS5 deve escutar em loopback (127.0.0.1 ou ::1), obtido {proxy_addr}"
+            )));
+        }
+        Ok(Self {
+            proxy_addr,
+            dial_timeout,
+        })
+    }
+}
+
+impl Default for TorSocks5Config {
+    fn default() -> Self {
+        Self {
+            proxy_addr: SocketAddr::from(([127, 0, 0, 1], 9050)),
+            dial_timeout: DEFAULT_OVERLAY_DIAL_TIMEOUT,
+        }
+    }
+}
+
+/// Adaptador `Tor/Onion` sobre RFC 1928 SOCKS5 com resolução DNS estritamente remota
+/// (`ATYP=0x03 DOMAINNAME`) e bloqueio fail-closed contra fallback clearnet (`I-06`, `P2P-AC13`).
+#[derive(Clone, Debug)]
+pub struct TorSocks5Dialer {
+    config: TorSocks5Config,
+}
+
+impl TorSocks5Dialer {
+    /// Cria um novo dialer `Tor/SOCKS5` a partir da configuração validada.
+    pub fn new(config: TorSocks5Config) -> Self {
+        Self { config }
+    }
+
+    /// Retorna o endereço loopback do proxy SOCKS5 configurado.
+    pub fn proxy_addr(&self) -> SocketAddr {
+        self.config.proxy_addr
+    }
+
+    async fn socks5_greeting(stream: &mut TcpStream) -> Result<(), OverlayDialError> {
+        // RFC 1928: VER=0x05, NMETHODS=0x01, METHOD=0x00 (sem autenticação em loopback local).
+        stream.write_all(&[0x05, 0x01, 0x00]).await?;
+        let mut resp = [0u8; 2];
+        stream.read_exact(&mut resp).await?;
+        if resp[0] != 0x05 || resp[1] != 0x00 {
+            return Err(OverlayDialError::OverlayUnavailable {
+                overlay: "tor_socks5".to_string(),
+                reason: format!(
+                    "handshake SOCKS5 rejeitado pelo proxy (ver=0x{:02x}, method=0x{:02x})",
+                    resp[0], resp[1]
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    async fn socks5_connect(
+        stream: &mut TcpStream,
+        target: &OverlayTarget,
+    ) -> Result<(), OverlayDialError> {
+        let mut req = Vec::with_capacity(64);
+        // VER=0x05, CMD=0x01 (CONNECT), RSV=0x00
+        req.extend_from_slice(&[0x05, 0x01, 0x00]);
+
+        match target {
+            OverlayTarget::HostPort { host, port } => {
+                let host_bytes = host.as_bytes();
+                if host_bytes.is_empty() || host_bytes.len() > 255 {
+                    return Err(OverlayDialError::InvalidTarget(format!(
+                        "hostname fora dos limites RFC 1928 (1..=255 bytes): '{host}'"
+                    )));
+                }
+                // ATYP=0x03 (DOMAINNAME): resolução DNS 100% remota no proxy Tor/Arti.
+                req.push(0x03);
+                req.push(host_bytes.len() as u8);
+                req.extend_from_slice(host_bytes);
+                req.extend_from_slice(&port.to_be_bytes());
+            }
+            OverlayTarget::OnionV3 { address, port } => {
+                let onion_bytes = address.as_bytes();
+                if onion_bytes.is_empty() || onion_bytes.len() > 255 {
+                    return Err(OverlayDialError::InvalidTarget(format!(
+                        "endereço .onion fora dos limites RFC 1928: '{address}'"
+                    )));
+                }
+                // ATYP=0x03 (DOMAINNAME): serviço oculto resolvido exclusivamente na rede Tor.
+                req.push(0x03);
+                req.push(onion_bytes.len() as u8);
+                req.extend_from_slice(onion_bytes);
+                req.extend_from_slice(&port.to_be_bytes());
+            }
+            OverlayTarget::Socket(SocketAddr::V4(v4)) => {
+                req.push(0x01);
+                req.extend_from_slice(&v4.ip().octets());
+                req.extend_from_slice(&v4.port().to_be_bytes());
+            }
+            OverlayTarget::Socket(SocketAddr::V6(v6)) => {
+                req.push(0x04);
+                req.extend_from_slice(&v6.ip().octets());
+                req.extend_from_slice(&v6.port().to_be_bytes());
+            }
+            OverlayTarget::WireGuardPeer { .. } => {
+                return Err(OverlayDialError::InvalidTarget(
+                    "alvo WireGuardPeer não é compatível com TorSocks5Dialer".to_string(),
+                ));
+            }
+        }
+
+        stream.write_all(&req).await?;
+
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).await?;
+        if header[0] != 0x05 {
+            return Err(OverlayDialError::OverlayUnavailable {
+                overlay: "tor_socks5".to_string(),
+                reason: format!("versão SOCKS5 inválida na resposta: 0x{:02x}", header[0]),
+            });
+        }
+        if header[1] != 0x00 {
+            return Err(OverlayDialError::OverlayUnavailable {
+                overlay: "tor_socks5".to_string(),
+                reason: format!(
+                    "proxy Tor/SOCKS5 recusou CONNECT (código REP=0x{:02x})",
+                    header[1]
+                ),
+            });
+        }
+
+        // Consome BND.ADDR + BND.PORT conforme ATYP da resposta RFC 1928.
+        match header[3] {
+            0x01 => {
+                let mut discard = [0u8; 6];
+                stream.read_exact(&mut discard).await?;
+            }
+            0x03 => {
+                let mut len = [0u8; 1];
+                stream.read_exact(&mut len).await?;
+                let mut discard = vec![0u8; (len[0] as usize) + 2];
+                stream.read_exact(&mut discard).await?;
+            }
+            0x04 => {
+                let mut discard = [0u8; 18];
+                stream.read_exact(&mut discard).await?;
+            }
+            other => {
+                return Err(OverlayDialError::OverlayUnavailable {
+                    overlay: "tor_socks5".to_string(),
+                    reason: format!("ATYP desconhecido na resposta SOCKS5: 0x{other:02x}"),
+                });
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl OverlayDialer for TorSocks5Dialer {
+    fn privacy_mode(&self) -> PrivacyMode {
+        PrivacyMode::TorRequired
+    }
+
+    fn health(&self) -> Pin<Box<dyn Future<Output = OverlayHealth> + Send + '_>> {
+        let proxy_addr = self.config.proxy_addr;
+        let timeout = self.config.dial_timeout;
+        Box::pin(async move {
+            if let Err(err) = ensure_domain_b_runtime() {
+                return OverlayHealth::Unavailable {
+                    overlay: "tor_socks5".to_string(),
+                    reason: err.to_string(),
+                };
+            }
+            let probe = tokio::time::timeout(timeout, async {
+                let mut stream = TcpStream::connect(proxy_addr).await?;
+                Self::socks5_greeting(&mut stream).await
+            })
+            .await;
+            match probe {
+                Ok(Ok(())) => OverlayHealth::Healthy {
+                    overlay: "tor_socks5".to_string(),
+                    detail: format!("proxy Tor/SOCKS5 ativo em {proxy_addr}"),
+                },
+                Ok(Err(err)) => OverlayHealth::Unavailable {
+                    overlay: "tor_socks5".to_string(),
+                    reason: err.to_string(),
+                },
+                Err(_) => OverlayHealth::Unavailable {
+                    overlay: "tor_socks5".to_string(),
+                    reason: format!("timeout ao sondar proxy Tor/SOCKS5 em {proxy_addr}"),
+                },
+            }
+        })
+    }
+
+    fn dial<'a>(
+        &'a self,
+        target: &'a OverlayTarget,
+    ) -> Pin<Box<dyn Future<Output = Result<OverlayConnection, OverlayDialError>> + Send + 'a>>
+    {
+        let proxy_addr = self.config.proxy_addr;
+        let timeout = self.config.dial_timeout;
+        Box::pin(async move {
+            ensure_domain_b_runtime()?;
+
+            if matches!(target, OverlayTarget::WireGuardPeer { .. }) {
+                return Err(OverlayDialError::InvalidTarget(
+                    "alvo WireGuardPeer não pode ser discado via TorRequired".to_string(),
+                ));
+            }
+
+            let connect_res = tokio::time::timeout(timeout, TcpStream::connect(proxy_addr)).await;
+            let mut stream = match connect_res {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        service = "omninode",
+                        overlay = "tor_socks5",
+                        proxy_addr = %proxy_addr,
+                        target = %target,
+                        error = %err,
+                        "Proxy Tor/SOCKS5 indisponível; fallback clearnet bloqueado (fail-closed)"
+                    );
+                    return Err(OverlayDialError::ClearnetLeakBlocked {
+                        mode: PrivacyMode::TorRequired,
+                        target: target.to_string(),
+                        reason: format!("proxy Tor/SOCKS5 em {proxy_addr} indisponível: {err}"),
+                    });
+                }
+                Err(_) => {
+                    return Err(OverlayDialError::ClearnetLeakBlocked {
+                        mode: PrivacyMode::TorRequired,
+                        target: target.to_string(),
+                        reason: format!("timeout ao conectar ao proxy Tor/SOCKS5 em {proxy_addr}"),
+                    });
+                }
+            };
+
+            let handshake = tokio::time::timeout(timeout, async {
+                Self::socks5_greeting(&mut stream).await?;
+                Self::socks5_connect(&mut stream, target).await
+            })
+            .await;
+
+            match handshake {
+                Ok(Ok(())) => Ok(OverlayConnection::new(
+                    stream,
+                    PrivacyMode::TorRequired,
+                    None,
+                )),
+                Ok(Err(err)) => Err(OverlayDialError::ClearnetLeakBlocked {
+                    mode: PrivacyMode::TorRequired,
+                    target: target.to_string(),
+                    reason: err.to_string(),
+                }),
+                Err(_) => Err(OverlayDialError::ClearnetLeakBlocked {
+                    mode: PrivacyMode::TorRequired,
+                    target: target.to_string(),
+                    reason: "timeout durante handshake/CONNECT SOCKS5".to_string(),
+                }),
+            }
+        })
+    }
+}
+
+/// Sonda de estado de interface/túnel `WireGuard` para detecção determinística de queda.
+pub trait WireGuardTunnelProbe: Send + Sync {
+    /// Nome da interface `WireGuard` (ex.: `wg0`).
+    fn interface_name(&self) -> &str;
+
+    /// Retorna `true` somente se a interface e o túnel `WireGuard` estiverem ativos.
+    fn is_tunnel_active(&self) -> bool;
+
+    /// Inscreve-se em notificações de atividade do túnel para corte imediato em queda.
+    fn subscribe_liveness(&self) -> watch::Receiver<bool>;
+}
+
+/// Sonda real em Linux via `/sys/class/net/<iface>/operstate` para interfaces `WireGuard`.
+pub struct LinuxWireGuardInterfaceProbe {
+    interface_name: String,
+    sysfs_base: PathBuf,
+    liveness_tx: watch::Sender<bool>,
+}
+
+impl LinuxWireGuardInterfaceProbe {
+    /// Cria uma sonda para a interface `WireGuard` especificada em `/sys/class/net`.
+    pub fn new(interface_name: impl Into<String>) -> Self {
+        Self::with_sysfs_base(interface_name, PathBuf::from("/sys/class/net"))
+    }
+
+    /// Cria uma sonda com diretório sysfs customizado (útil para verificação determinística).
+    pub fn with_sysfs_base(interface_name: impl Into<String>, sysfs_base: PathBuf) -> Self {
+        let interface_name = interface_name.into();
+        let active = Self::read_operstate(&sysfs_base, &interface_name);
+        let (liveness_tx, _) = watch::channel(active);
+        Self {
+            interface_name,
+            sysfs_base,
+            liveness_tx,
+        }
+    }
+
+    fn read_operstate(sysfs_base: &std::path::Path, interface_name: &str) -> bool {
+        let operstate_path = sysfs_base.join(interface_name).join("operstate");
+        let Ok(raw) = std::fs::read_to_string(operstate_path) else {
+            return false;
+        };
+        let state = raw.trim().to_ascii_lowercase();
+        // Interfaces WireGuard L3 em Linux reportam "unknown" quando UP (sem carrier Ethernet) ou "up".
+        if state == "up" {
+            return true;
+        }
+        if state == "unknown" {
+            let flags_path = sysfs_base.join(interface_name).join("flags");
+            if let Ok(flags_raw) = std::fs::read_to_string(flags_path) {
+                let trimmed = flags_raw.trim().trim_start_matches("0x");
+                if let Ok(flags) = u32::from_str_radix(trimmed, 16) {
+                    // IFF_UP = 0x1
+                    return (flags & 0x1) != 0;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Atualiza o canal de vivacidade consultando o estado atual em sysfs.
+    pub fn refresh(&self) -> bool {
+        let active = Self::read_operstate(&self.sysfs_base, &self.interface_name);
+        let _ = self.liveness_tx.send(active);
+        active
+    }
+}
+
+impl WireGuardTunnelProbe for LinuxWireGuardInterfaceProbe {
+    fn interface_name(&self) -> &str {
+        &self.interface_name
+    }
+
+    fn is_tunnel_active(&self) -> bool {
+        self.refresh()
+    }
+
+    fn subscribe_liveness(&self) -> watch::Receiver<bool> {
+        let _ = self.refresh();
+        self.liveness_tx.subscribe()
+    }
+}
+
+/// Sonda determinística de túnel `WireGuard` para testes e controle explícito de queda.
+pub struct ControllableWireGuardTunnel {
+    interface_name: String,
+    liveness_tx: watch::Sender<bool>,
+}
+
+impl ControllableWireGuardTunnel {
+    /// Cria uma sonda determinística com estado inicial `initially_active`.
+    pub fn new(interface_name: impl Into<String>, initially_active: bool) -> Self {
+        let (liveness_tx, _) = watch::channel(initially_active);
+        Self {
+            interface_name: interface_name.into(),
+            liveness_tx,
+        }
+    }
+
+    /// Alterna o estado do túnel, notificando imediatamente todas as conexões ativas.
+    pub fn set_active(&self, active: bool) {
+        let _ = self.liveness_tx.send(active);
+    }
+}
+
+impl WireGuardTunnelProbe for ControllableWireGuardTunnel {
+    fn interface_name(&self) -> &str {
+        &self.interface_name
+    }
+
+    fn is_tunnel_active(&self) -> bool {
+        *self.liveness_tx.borrow()
+    }
+
+    fn subscribe_liveness(&self) -> watch::Receiver<bool> {
+        self.liveness_tx.subscribe()
+    }
+}
+
+/// Par autorizado em `WireGuard`, vinculando chave pública Curve25519 ao endpoint interno do túnel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireGuardPeerEntry {
+    pub public_key: WireGuardPeerPublicKey,
+    pub tunnel_endpoint: SocketAddr,
+}
+
+/// Configuração do adaptador `WireGuard` peer-to-peer.
+#[derive(Clone, Debug)]
+pub struct WireGuardOverlayConfig {
+    pub interface_name: String,
+    pub peers: Vec<WireGuardPeerEntry>,
+    pub dial_timeout: Duration,
+}
+
+impl WireGuardOverlayConfig {
+    /// Cria uma configuração validada para o overlay `WireGuard`.
+    pub fn new(
+        interface_name: impl Into<String>,
+        peers: Vec<WireGuardPeerEntry>,
+        dial_timeout: Duration,
+    ) -> Result<Self, OverlayDialError> {
+        let interface_name = interface_name.into();
+        if interface_name.trim().is_empty() {
+            return Err(OverlayDialError::InvalidConfig(
+                "nome da interface WireGuard não pode ser vazio".to_string(),
+            ));
+        }
+        Ok(Self {
+            interface_name,
+            peers,
+            dial_timeout,
+        })
+    }
+}
+
+/// Adaptador `WireGuard` peer-to-peer autenticado por chave pública Curve25519 com
+/// bloqueio fail-closed contra pares não autenticados e queda de túnel (`I-06`, `P2P-AC14`).
+pub struct WireGuardOverlayDialer {
+    config: WireGuardOverlayConfig,
+    tunnel_probe: Arc<dyn WireGuardTunnelProbe>,
+}
+
+impl WireGuardOverlayDialer {
+    /// Cria um novo dialer `WireGuard` associado à sonda de túnel informada.
+    pub fn new(
+        config: WireGuardOverlayConfig,
+        tunnel_probe: Arc<dyn WireGuardTunnelProbe>,
+    ) -> Self {
+        Self {
+            config,
+            tunnel_probe,
+        }
+    }
+
+    fn find_authenticated_peer(
+        &self,
+        candidate: &WireGuardPeerPublicKey,
+    ) -> Option<&WireGuardPeerEntry> {
+        self.config
+            .peers
+            .iter()
+            .find(|entry| entry.public_key.ct_eq(candidate))
+    }
+}
+
+impl OverlayDialer for WireGuardOverlayDialer {
+    fn privacy_mode(&self) -> PrivacyMode {
+        PrivacyMode::WireGuardRequired
+    }
+
+    fn health(&self) -> Pin<Box<dyn Future<Output = OverlayHealth> + Send + '_>> {
+        let iface = self.tunnel_probe.interface_name().to_string();
+        let peer_count = self.config.peers.len();
+        Box::pin(async move {
+            if let Err(err) = ensure_domain_b_runtime() {
+                return OverlayHealth::Unavailable {
+                    overlay: format!("wireguard:{iface}"),
+                    reason: err.to_string(),
+                };
+            }
+            if peer_count == 0 {
+                return OverlayHealth::Unavailable {
+                    overlay: format!("wireguard:{iface}"),
+                    reason: "nenhum par WireGuard autenticado configurado (fail-closed)"
+                        .to_string(),
+                };
+            }
+            if self.tunnel_probe.is_tunnel_active() {
+                OverlayHealth::Healthy {
+                    overlay: format!("wireguard:{iface}"),
+                    detail: format!("túnel WireGuard '{iface}' ativo com {peer_count} par(es)"),
+                }
+            } else {
+                OverlayHealth::Unavailable {
+                    overlay: format!("wireguard:{iface}"),
+                    reason: format!("túnel WireGuard '{iface}' inativo ou perdido"),
+                }
+            }
+        })
+    }
+
+    fn dial<'a>(
+        &'a self,
+        target: &'a OverlayTarget,
+    ) -> Pin<Box<dyn Future<Output = Result<OverlayConnection, OverlayDialError>> + Send + 'a>>
+    {
+        let timeout = self.config.dial_timeout;
+        Box::pin(async move {
+            ensure_domain_b_runtime()?;
+
+            let (public_key, requested_port) = match target {
+                OverlayTarget::WireGuardPeer { public_key, port } => (public_key, *port),
+                other => {
+                    tracing::warn!(
+                        service = "omninode",
+                        overlay = "wireguard",
+                        target = %other,
+                        "Destino sem chave pública WireGuard rejeitado (fail-closed)"
+                    );
+                    return Err(OverlayDialError::UnauthenticatedWireGuardPeer {
+                        peer_key_hex: format!("ausente:{other}"),
+                    });
+                }
+            };
+
+            let Some(peer_entry) = self.find_authenticated_peer(public_key) else {
+                tracing::warn!(
+                    service = "omninode",
+                    overlay = "wireguard",
+                    peer_key = %public_key,
+                    "Par WireGuard fora da lista autenticada rejeitado (fail-closed)"
+                );
+                return Err(OverlayDialError::UnauthenticatedWireGuardPeer {
+                    peer_key_hex: public_key.to_hex(),
+                });
+            };
+
+            let iface = self.tunnel_probe.interface_name().to_string();
+            if !self.tunnel_probe.is_tunnel_active() {
+                tracing::warn!(
+                    service = "omninode",
+                    overlay = "wireguard",
+                    interface = %iface,
+                    peer_key = %public_key,
+                    "Túnel WireGuard inativo; fallback clearnet bloqueado (fail-closed)"
+                );
+                return Err(OverlayDialError::TunnelLost {
+                    interface: iface,
+                    reason: "túnel WireGuard inativo; fallback clearnet bloqueado".to_string(),
+                });
+            }
+
+            let tunnel_alive = self.tunnel_probe.subscribe_liveness();
+            let dial_port = if requested_port == 0 {
+                peer_entry.tunnel_endpoint.port()
+            } else {
+                requested_port
+            };
+            let endpoint = SocketAddr::new(peer_entry.tunnel_endpoint.ip(), dial_port);
+
+            let stream = tokio::time::timeout(timeout, TcpStream::connect(endpoint))
+                .await
+                .map_err(|_| OverlayDialError::TunnelLost {
+                    interface: iface.clone(),
+                    reason: format!("timeout ao discar endpoint WireGuard {endpoint}"),
+                })?
+                .map_err(|err| OverlayDialError::TunnelLost {
+                    interface: iface.clone(),
+                    reason: format!("falha ao conectar no endpoint WireGuard {endpoint}: {err}"),
+                })?;
+
+            // Revalida vivacidade do túnel após o connect para eliminar corrida TOCTOU.
+            if !*tunnel_alive.borrow() {
+                drop(stream);
+                return Err(OverlayDialError::TunnelLost {
+                    interface: iface,
+                    reason: "túnel WireGuard caiu durante estabelecimento da conexão".to_string(),
+                });
+            }
+
+            Ok(OverlayConnection::new(
+                stream,
+                PrivacyMode::WireGuardRequired,
+                Some(tunnel_alive),
+            ))
+        })
+    }
+}
+
+/// Dialer polimórfico unificado do `omninode` que despacha conforme [`PrivacyMode`].
+pub enum PolymorphicOverlayDialer {
+    Standard(DirectClearnetDialer),
+    TorRequired(TorSocks5Dialer),
+    WireGuardRequired(WireGuardOverlayDialer),
+}
+
+impl PolymorphicOverlayDialer {
+    /// Constrói o dialer padrão (TCP direto em Domínio B).
+    pub fn standard() -> Self {
+        Self::Standard(DirectClearnetDialer::default())
+    }
+
+    /// Constrói o dialer estrito `Tor/SOCKS5` com resolução DNS remota.
+    pub fn tor_required(config: TorSocks5Config) -> Self {
+        Self::TorRequired(TorSocks5Dialer::new(config))
+    }
+
+    /// Constrói o dialer estrito `WireGuard` autenticado por chave pública.
+    pub fn wireguard_required(
+        config: WireGuardOverlayConfig,
+        tunnel_probe: Arc<dyn WireGuardTunnelProbe>,
+    ) -> Self {
+        Self::WireGuardRequired(WireGuardOverlayDialer::new(config, tunnel_probe))
+    }
+}
+
+impl OverlayDialer for PolymorphicOverlayDialer {
+    fn privacy_mode(&self) -> PrivacyMode {
+        match self {
+            Self::Standard(d) => d.privacy_mode(),
+            Self::TorRequired(d) => d.privacy_mode(),
+            Self::WireGuardRequired(d) => d.privacy_mode(),
+        }
+    }
+
+    fn health(&self) -> Pin<Box<dyn Future<Output = OverlayHealth> + Send + '_>> {
+        match self {
+            Self::Standard(d) => d.health(),
+            Self::TorRequired(d) => d.health(),
+            Self::WireGuardRequired(d) => d.health(),
+        }
+    }
+
+    fn dial<'a>(
+        &'a self,
+        target: &'a OverlayTarget,
+    ) -> Pin<Box<dyn Future<Output = Result<OverlayConnection, OverlayDialError>> + Send + 'a>>
+    {
+        match self {
+            Self::Standard(d) => d.dial(target),
+            Self::TorRequired(d) => d.dial(target),
+            Self::WireGuardRequired(d) => d.dial(target),
+        }
+    }
+}
+
+/// Cria uma ponte TCP efêmera em `127.0.0.1:0` para acoplar uma [`OverlayConnection`]
+/// já autenticada ao transporte `libp2p_tcp`, encerrando imediatamente o túnel se o
+/// sinal `tunnel_alive` transitar para `false`.
+pub async fn bridge_overlay_connection_to_loopback(
+    conn: OverlayConnection,
+) -> io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind(SocketAddr::from((IpAddr::from([127, 0, 0, 1]), 0))).await?;
+    let local_addr = listener.local_addr()?;
+    let (mut remote_stream, mut tunnel_alive) = conn.into_parts();
+
+    let handle = tokio::spawn(async move {
+        let Ok((mut local_stream, _)) = listener.accept().await else {
+            return;
+        };
+        if let Some(ref mut rx) = tunnel_alive {
+            if !*rx.borrow() {
+                return;
+            }
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut local_stream, &mut remote_stream) => {}
+                _ = async {
+                    while *rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } => {
+                    // Queda de túnel: encerra imediatamente ambos os sockets sem fallback.
+                    let _ = local_stream.shutdown().await;
+                    let _ = remote_stream.shutdown().await;
+                }
+            }
+        } else {
+            let _ = tokio::io::copy_bidirectional(&mut local_stream, &mut remote_stream).await;
+        }
+    });
+
+    Ok((local_addr, handle))
+}
