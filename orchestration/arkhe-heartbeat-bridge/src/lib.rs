@@ -6,6 +6,8 @@
 //! 3. Envia atualizações assinadas em Ed25519 ([`SignedHeartbeatUpdate`]) de TTL ao
 //!    `arkhe-safety-daemon` sobre Unix domain socket (`SO_PEERCRED`).
 
+pub mod leash_beacon;
+
 use arkhe_safety_protocol::{
     decode_json_line, encode_json_line, CanonicalSafetyCommand, CanonicalSafetyResponse,
     SignedHeartbeatUpdate,
