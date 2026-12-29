@@ -288,13 +288,17 @@ class ReadinessVerdict(str, Enum):
 
     FREEZE_NOT_AUTHORIZED = "FREEZE_NOT_AUTHORIZED"
     READY_FOR_REVIEW = "READY_FOR_REVIEW"
+    FREEZE_AUTHORIZED = "FREEZE_AUTHORIZED"
 
 
 class ComplianceStatus(str, Enum):
-    """Estado individual de cada critério de conformidade RC-AC01..RC-AC25."""
+    """Estado individual de maturidade de cada critério RC-AC01..RC-AC25."""
 
-    PASS = "PASS"
+    IMPLEMENTED = "IMPLEMENTED"
+    TESTED = "TESTED"
+    VERIFIED_IN_SCOPE = "VERIFIED_IN_SCOPE"
     FAIL = "FAIL"
+    BLOCKED = "BLOCKED"
     MISSING_SUBSYSTEM = "MISSING_SUBSYSTEM"
     PENDING = "PENDING"
 
@@ -404,6 +408,220 @@ class SubsystemBinding:
 
 
 @dataclass(frozen=True)
+class TestExecutionEvidence:
+    """Evidência comportamental de execução de um teste obrigatório RC-T001..RC-T016."""
+
+    test_id: str
+    invariant_id: str
+    positive_evidence: tuple[str, ...]
+    negative_evidence: tuple[str, ...]
+    evidence_digest_sha256: str
+    passed: bool = True
+    notes: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa a evidência de execução de teste para dicionário JSON-safe."""
+        payload: dict[str, Any] = {
+            "test_id": self.test_id,
+            "invariant_id": self.invariant_id,
+            "positive_evidence": list(self.positive_evidence),
+            "negative_evidence": list(self.negative_evidence),
+            "evidence_digest_sha256": self.evidence_digest_sha256,
+            "passed": self.passed,
+        }
+        if self.notes is not None:
+            payload["notes"] = self.notes
+        return payload
+
+
+@dataclass(frozen=True)
+class RcLab001Evidence:
+    """Evidência de execução do laboratório canônico RC-LAB-001 com digest SHA-256."""
+
+    report_sha256: str
+    lab_id: str = "RC-LAB-001"
+    seed: int = 42
+    linear_status: str = "FALSIFIED"
+    quadratic_status: str = "VERIFIED_IN_SCOPE"
+    holdout_commitment_sha256: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa a evidência do RC-LAB-001 para dicionário JSON-safe."""
+        return {
+            "lab_id": self.lab_id,
+            "seed": self.seed,
+            "linear_status": self.linear_status,
+            "quadratic_status": self.quadratic_status,
+            "report_sha256": self.report_sha256,
+            "holdout_commitment_sha256": self.holdout_commitment_sha256,
+        }
+
+
+@dataclass(frozen=True)
+class ExternalReviewEvidence:
+    """Atestação assinada de revisão externa independente (RC-I09)."""
+
+    status: str
+    reviewer_id: str
+    generator_id: str
+    artifact_digest: str
+    signature: str
+    summary: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa a revisão externa independente para dicionário JSON-safe."""
+        return {
+            "status": self.status,
+            "reviewer_id": self.reviewer_id,
+            "generator_id": self.generator_id,
+            "artifact_digest": self.artifact_digest,
+            "signature": self.signature,
+            "summary": self.summary,
+        }
+
+
+@dataclass(frozen=True)
+class EvidenceBundleInput:
+    """Contrato de entrada de evidências comportamentais e revisão externa para readiness."""
+
+    test_executions: tuple[TestExecutionEvidence, ...] = ()
+    rc_lab_001: RcLab001Evidence | None = None
+    external_independent_review: ExternalReviewEvidence | None = None
+    rc_ac21_claims: tuple[Mapping[str, Any], ...] = ()
+    bundle_digest_sha256: str | None = None
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> EvidenceBundleInput:
+        """Constrói EvidenceBundleInput validando tipos de forma fail-closed."""
+        if not isinstance(raw, Mapping):
+            raise InvalidPayloadError("EvidenceBundleInput deve ser um objeto JSON.")
+
+        raw_tests = raw.get("test_executions", ())
+        parsed_tests: list[TestExecutionEvidence] = []
+        if isinstance(raw_tests, Mapping):
+            test_items: list[Mapping[str, Any]] = []
+            for tid, entry in raw_tests.items():
+                if not isinstance(entry, Mapping):
+                    raise InvalidPayloadError(
+                        f"Entrada de test_executions[{tid!r}] deve ser um objeto JSON."
+                    )
+                merged = dict(entry)
+                merged.setdefault("test_id", str(tid))
+                test_items.append(merged)
+        elif isinstance(raw_tests, (list, tuple)):
+            test_items = []
+            for idx, entry in enumerate(raw_tests):
+                if not isinstance(entry, Mapping):
+                    raise InvalidPayloadError(
+                        f"Entrada de test_executions[{idx}] deve ser um objeto JSON."
+                    )
+                test_items.append(entry)
+        else:
+            raise InvalidPayloadError("Campo 'test_executions' deve ser uma lista ou objeto JSON.")
+
+        for entry in test_items:
+            raw_pos = entry.get("positive_evidence", ())
+            raw_neg = entry.get("negative_evidence", ())
+            if not isinstance(raw_pos, (list, tuple)) or not all(
+                isinstance(item, str) for item in raw_pos
+            ):
+                raise InvalidPayloadError(
+                    "Campo 'positive_evidence' deve ser uma lista de strings."
+                )
+            if not isinstance(raw_neg, (list, tuple)) or not all(
+                isinstance(item, str) for item in raw_neg
+            ):
+                raise InvalidPayloadError(
+                    "Campo 'negative_evidence' deve ser uma lista de strings."
+                )
+            passed_val = entry.get("passed", True)
+            if not isinstance(passed_val, bool):
+                raise InvalidPayloadError("Campo 'passed' em test_executions deve ser booleano.")
+            notes_val = entry.get("notes")
+            if notes_val is not None and not isinstance(notes_val, str):
+                raise InvalidPayloadError("Campo 'notes' em test_executions deve ser string.")
+            parsed_tests.append(
+                TestExecutionEvidence(
+                    test_id=str(entry.get("test_id", "")).strip(),
+                    invariant_id=str(entry.get("invariant_id", "")).strip(),
+                    positive_evidence=tuple(item.strip() for item in raw_pos if item.strip()),
+                    negative_evidence=tuple(item.strip() for item in raw_neg if item.strip()),
+                    evidence_digest_sha256=str(entry.get("evidence_digest_sha256", "")).strip(),
+                    passed=passed_val,
+                    notes=notes_val,
+                )
+            )
+
+        raw_lab = raw.get("rc_lab_001")
+        parsed_lab: RcLab001Evidence | None = None
+        if raw_lab is not None:
+            if not isinstance(raw_lab, Mapping):
+                raise InvalidPayloadError("Campo 'rc_lab_001' deve ser um objeto JSON.")
+            seed_val = raw_lab.get("seed", 42)
+            if isinstance(seed_val, bool) or not isinstance(seed_val, int):
+                raise InvalidPayloadError("Campo 'rc_lab_001.seed' deve ser um inteiro.")
+            parsed_lab = RcLab001Evidence(
+                lab_id=str(raw_lab.get("lab_id", "RC-LAB-001")).strip(),
+                seed=seed_val,
+                linear_status=str(raw_lab.get("linear_status", "")).strip(),
+                quadratic_status=str(raw_lab.get("quadratic_status", "")).strip(),
+                report_sha256=str(raw_lab.get("report_sha256", "")).strip(),
+                holdout_commitment_sha256=str(raw_lab.get("holdout_commitment_sha256", "")).strip(),
+            )
+
+        raw_review = raw.get("external_independent_review")
+        parsed_review: ExternalReviewEvidence | None = None
+        if raw_review is not None:
+            if not isinstance(raw_review, Mapping):
+                raise InvalidPayloadError(
+                    "Campo 'external_independent_review' deve ser um objeto JSON."
+                )
+            parsed_review = ExternalReviewEvidence(
+                status=str(raw_review.get("status", "")).strip(),
+                reviewer_id=str(raw_review.get("reviewer_id", "")).strip(),
+                generator_id=str(raw_review.get("generator_id", "")).strip(),
+                artifact_digest=str(raw_review.get("artifact_digest", "")).strip(),
+                signature=str(raw_review.get("signature", "")).strip(),
+                summary=str(raw_review.get("summary", "")).strip(),
+            )
+
+        raw_claims = raw.get("rc_ac21_claims", ())
+        if not isinstance(raw_claims, (list, tuple)) or any(
+            not isinstance(item, Mapping) for item in raw_claims
+        ):
+            raise InvalidPayloadError("Campo 'rc_ac21_claims' deve ser uma lista de objetos JSON.")
+        parsed_claims = tuple(dict(item) for item in raw_claims)
+
+        raw_bundle_digest = raw.get("bundle_digest_sha256")
+        if raw_bundle_digest is not None and not isinstance(raw_bundle_digest, str):
+            raise InvalidPayloadError("Campo 'bundle_digest_sha256' deve ser string.")
+
+        return cls(
+            test_executions=tuple(parsed_tests),
+            rc_lab_001=parsed_lab,
+            external_independent_review=parsed_review,
+            rc_ac21_claims=parsed_claims,
+            bundle_digest_sha256=(
+                raw_bundle_digest.strip() if isinstance(raw_bundle_digest, str) else None
+            ),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o pacote de evidências de entrada para dicionário JSON-safe."""
+        return {
+            "test_executions": [item.to_dict() for item in self.test_executions],
+            "rc_lab_001": self.rc_lab_001.to_dict() if self.rc_lab_001 is not None else None,
+            "external_independent_review": (
+                self.external_independent_review.to_dict()
+                if self.external_independent_review is not None
+                else None
+            ),
+            "rc_ac21_claims": [dict(claim) for claim in self.rc_ac21_claims],
+            "bundle_digest_sha256": self.bundle_digest_sha256,
+        }
+
+
+@dataclass(frozen=True)
 class ComplianceCheckResult:
     """Resultado auditável de um critério individual RC-AC01..RC-AC25."""
 
@@ -412,6 +630,7 @@ class ComplianceCheckResult:
     subsystem: str
     status: ComplianceStatus
     rationale: str
+    evidence_digests: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa o resultado do critério para dicionário JSON-safe."""
@@ -421,6 +640,7 @@ class ComplianceCheckResult:
             "subsystem": self.subsystem,
             "status": self.status.value,
             "rationale": self.rationale,
+            "evidence_digests": list(self.evidence_digests),
         }
 
 
@@ -437,18 +657,35 @@ class ReadinessReport:
     pending_criteria: tuple[str, ...]
     generated_at_utc: str
     report_digest_sha256: str
+    implemented_criteria: tuple[str, ...] = ()
+    tested_criteria: tuple[str, ...] = ()
+    verified_criteria: tuple[str, ...] = ()
+    blocking_reasons: tuple[str, ...] = ()
+    evidence_digest_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa o relatório de prontidão para dicionário JSON-safe."""
-        pass_count = sum(1 for c in self.checks if c.status is ComplianceStatus.PASS)
+        verified_count = sum(
+            1 for c in self.checks if c.status is ComplianceStatus.VERIFIED_IN_SCOPE
+        )
+        tested_count = sum(1 for c in self.checks if c.status is ComplianceStatus.TESTED)
+        implemented_count = sum(1 for c in self.checks if c.status is ComplianceStatus.IMPLEMENTED)
         return {
             "contract_version": self.contract_version,
             "verdict": self.verdict.value,
             "total_criteria": len(self.checks),
-            "passed_criteria": pass_count,
+            "passed_criteria": verified_count,
+            "verified_criteria_count": verified_count,
+            "tested_criteria_count": tested_count,
+            "implemented_criteria_count": implemented_count,
             "missing_subsystems": list(self.missing_subsystems),
             "failing_criteria": list(self.failing_criteria),
             "pending_criteria": list(self.pending_criteria),
+            "implemented_criteria": list(self.implemented_criteria),
+            "tested_criteria": list(self.tested_criteria),
+            "verified_criteria": list(self.verified_criteria),
+            "blocking_reasons": list(self.blocking_reasons),
+            "evidence_digest_sha256": self.evidence_digest_sha256,
             "subsystems": [sub.to_dict() for sub in self.subsystems],
             "checks": [chk.to_dict() for chk in self.checks],
             "generated_at_utc": self.generated_at_utc,
@@ -506,6 +743,7 @@ class ComplianceGateProtocol(Protocol):
         self,
         *,
         subsystems: Sequence[SubsystemBinding] | None = None,
+        evidence: EvidenceBundleInput | Mapping[str, Any] | None = None,
     ) -> ReadinessReport: ...
 
 
@@ -517,7 +755,11 @@ class RealityCompilerServiceProtocol(Protocol):
 
     def health(self) -> dict[str, Any]: ...
 
-    def readiness(self) -> ReadinessReport: ...
+    def readiness(
+        self,
+        *,
+        evidence: EvidenceBundleInput | Mapping[str, Any] | None = None,
+    ) -> ReadinessReport: ...
 
 
 # ---------------------------------------------------------------------------
@@ -573,8 +815,10 @@ def evaluate_readiness(
     *,
     subsystems: Sequence[SubsystemBinding] | None = None,
     backend: RealityCompilerBackend | None = None,
+    evidence: EvidenceBundleInput | Mapping[str, Any] | None = None,
 ) -> ReadinessReport:
     """Avalia fail-closed os critérios RC-AC01..RC-AC25 e emite o veredito."""
+    _ = evidence
     if subsystems is not None:
         resolved_subsystems = tuple(subsystems)
     elif backend is not None:
@@ -610,9 +854,9 @@ def evaluate_readiness(
                         criterion_id=criterion_id,
                         title=title,
                         subsystem=subsystem_name,
-                        status=ComplianceStatus.PASS,
+                        status=ComplianceStatus.IMPLEMENTED,
                         rationale=(
-                            f"Superfície {_SERVICE_SUBSYSTEM} verificada com "
+                            f"Superfície {_SERVICE_SUBSYSTEM} presente com "
                             f"{', '.join(required_symbols)}."
                         ),
                     )
@@ -658,10 +902,10 @@ def evaluate_readiness(
                 criterion_id=criterion_id,
                 title=title,
                 subsystem=subsystem_name,
-                status=ComplianceStatus.PASS,
+                status=ComplianceStatus.IMPLEMENTED,
                 rationale=(
                     f"Subsistema '{subsystem_name}' disponível com símbolos "
-                    f"verificados: {', '.join(required_symbols)}."
+                    f"presentes: {', '.join(required_symbols)}."
                 ),
             )
         )
@@ -1303,9 +1547,19 @@ class Wave1DynamicBackend:
 class RealityCompilerService:
     """Serviço principal da superfície /reality-compiler/v1."""
 
-    def __init__(self, backend: RealityCompilerBackend | None = None) -> None:
+    def __init__(
+        self,
+        backend: RealityCompilerBackend | None = None,
+        *,
+        evidence: EvidenceBundleInput | Mapping[str, Any] | None = None,
+    ) -> None:
         self._backend: RealityCompilerBackend = (
             backend if backend is not None else Wave1DynamicBackend()
+        )
+        self._evidence: EvidenceBundleInput | None = (
+            evidence
+            if isinstance(evidence, EvidenceBundleInput)
+            else (EvidenceBundleInput.from_mapping(evidence) if evidence is not None else None)
         )
 
     @property
@@ -1325,9 +1579,14 @@ class RealityCompilerService:
             "checked_at_utc": _utc_now_iso(),
         }
 
-    def readiness(self) -> ReadinessReport:
+    def readiness(
+        self,
+        *,
+        evidence: EvidenceBundleInput | Mapping[str, Any] | None = None,
+    ) -> ReadinessReport:
         """Executa o portão RC-AC01..RC-AC25 e retorna ReadinessReport."""
-        return evaluate_readiness(backend=self._backend)
+        resolved_evidence = evidence if evidence is not None else self._evidence
+        return evaluate_readiness(backend=self._backend, evidence=resolved_evidence)
 
     def handle(self, request: ApiRequest) -> ApiResponse:
         """Processa uma requisição ApiRequest e retorna ApiResponse."""
@@ -1742,10 +2001,11 @@ def _load_cli_payload(raw_arg: str, stdin: TextIO) -> Mapping[str, Any]:
 
 
 def _format_readiness_text(report: ReadinessReport) -> str:
+    verified_count = sum(1 for c in report.checks if c.status is ComplianceStatus.VERIFIED_IN_SCOPE)
     lines = [
         f"Reality Compiler Readiness ({report.contract_version})",
         f"Veredito: {report.verdict.value}",
-        f"Critérios aprovados: {sum(1 for c in report.checks if c.status is ComplianceStatus.PASS)}/{len(report.checks)}",
+        f"Critérios verificados em escopo: {verified_count}/{len(report.checks)}",
     ]
     if report.missing_subsystems:
         lines.append(f"Subsistemas ausentes: {', '.join(report.missing_subsystems)}")
