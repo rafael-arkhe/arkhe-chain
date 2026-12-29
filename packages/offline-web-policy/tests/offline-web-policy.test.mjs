@@ -360,7 +360,7 @@ test("dist/blob-download.browser.mjs publica módulo ESM browser-safe enxuto sem
   };
   assert.equal(browserMod.triggerBlobDownload("{}", "application/json", "out.json", throwingUrlEnv), false);
 
-  // 3. Exceção em link.click() -> retorna false, remove <a> órfão e agenda revokeObjectURL
+  // 3. Exceção em link.click() -> retorna false, remove <a> órfão e revoga URL imediatamente
   const attached = new Set();
   const revoked = [];
   const scheduled = [];
@@ -414,9 +414,7 @@ test("dist/blob-download.browser.mjs publica módulo ESM browser-safe enxuto sem
     false,
   );
   assert.equal(attached.size, 0, "<a> deve ser removido mesmo quando click() lança");
-  assert.equal(scheduled.length, 1);
-  assert.equal(scheduled[0].delayMs, 250);
-  scheduled[0].cb();
+  assert.equal(scheduled.length, 0, "não deve aguardar timer quando click() lança");
   assert.deepEqual(revoked, ["blob:browser-fail-1"]);
 });
 

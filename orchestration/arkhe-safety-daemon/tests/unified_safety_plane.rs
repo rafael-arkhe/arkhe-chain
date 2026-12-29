@@ -1304,3 +1304,304 @@ fn local_heartbeat_does_not_clear_watchdog_stage_under_estop() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Guardrail #1 (teste consumidor fail-closed):
+/// A expiração do beacon `LEASH` entre ticks periódicos do watchdog (sem chamar `tick_watchdog`)
+/// deve bloquear imediatamente tanto `ActuatorCommand` quanto `PreDispatch`, além de escalar
+/// o plano de segurança em modo fail-closed.
+#[test]
+fn leash_expiry_between_watchdog_ticks_blocks_actuator_command_and_pre_dispatch() {
+    use arkhe_safety_daemon::watchdog::{
+        sign_leash_beacon, LeashBeaconConfig, LeashBeaconState, WatchdogLevel,
+        DEFAULT_LEASH_BEACON_ID,
+    };
+
+    let uid = current_uid();
+    let cmd_key = SigningKey::from_bytes(&[0xd1u8; 32]);
+    let leash_key = SigningKey::from_bytes(&[0xd2u8; 32]);
+    let audit_key = SigningKey::from_bytes(&[0xd3u8; 32]);
+
+    let make_armed_engine = |prefix: &str| {
+        let dir = unique_temp_dir(prefix);
+        let (journal, _writer) = AuditJournalHandle::spawn(
+            dir.join("audit.ndjson"),
+            audit_key.clone(),
+            DEFAULT_AUDIT_QUEUE_CAPACITY,
+        )
+        .expect("spawn audit journal");
+        let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
+        let leash_cfg = LeashBeaconConfig::try_new(
+            DEFAULT_LEASH_BEACON_ID,
+            leash_key.verifying_key(),
+            500_000_000,
+            true,
+        )
+        .expect("configuração LEASH válida");
+        let engine = SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid.saturating_add(1)],
+                limits: sample_limits(),
+                initial_joints: vec![],
+                verifying_key: Some(cmd_key.verifying_key()),
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            clock.clone(),
+            audit_key.clone(),
+            journal,
+        )
+        .expect("SafetyPlaneEngine::new")
+        .with_leash_beacon(leash_cfg);
+
+        // Arma o beacon LEASH com TTL = 200 ms.
+        let arm_frame = sign_leash_beacon(
+            DEFAULT_LEASH_BEACON_ID,
+            1,
+            1,
+            200_000_000,
+            false,
+            &leash_key,
+        );
+        assert_eq!(
+            engine
+                .record_leash_beacon(&arm_frame)
+                .expect("beacon LEASH válido"),
+            LeashBeaconState::Armed
+        );
+        (dir, clock, engine)
+    };
+
+    // Caso 1: `ActuatorCommand` assinado é permitido antes da expiração e bloqueado fail-closed
+    // após expiração do TTL do LEASH SEM nenhum `tick_watchdog()`.
+    let (dir_act, clock_act, engine_act) = make_armed_engine("arkhe-unified-leash-act");
+    let mut cmd_before = ActuatorCommand {
+        joint_id: "left_hip_pitch".into(),
+        torque_nm: 20.0,
+        velocity_rad_s: 1.0,
+        position_rad: 0.2,
+        payload_nonce: 1,
+        auth_token_hex: None,
+    };
+    sign_actuator_cmd(&mut cmd_before, &cmd_key);
+    let ok_before = engine_act.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::ActuatorCommand {
+            payload: cmd_before,
+        },
+    );
+    assert!(
+        ok_before.ok && ok_before.allowed,
+        "ActuatorCommand válido deve ser permitido enquanto LEASH está armado"
+    );
+
+    // Avança além do TTL de 200 ms do LEASH SEM chamar tick_watchdog().
+    clock_act.advance_ms(250);
+    let status_expired = engine_act.handle_command(uid, None, SafetyIpcCommand::Status);
+    assert!(
+        !status_expired.ok && !status_expired.allowed,
+        "Status deve reportar não nominal imediatamente após expiração do LEASH entre ticks"
+    );
+
+    let mut cmd_after = ActuatorCommand {
+        joint_id: "left_hip_pitch".into(),
+        torque_nm: 20.0,
+        velocity_rad_s: 1.0,
+        position_rad: 0.2,
+        payload_nonce: 2,
+        auth_token_hex: None,
+    };
+    sign_actuator_cmd(&mut cmd_after, &cmd_key);
+    let blocked_act = engine_act.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::ActuatorCommand { payload: cmd_after },
+    );
+    assert!(
+        !blocked_act.ok && !blocked_act.allowed,
+        "ActuatorCommand deve falhar fechado quando LEASH expira entre ticks do watchdog"
+    );
+    let eval = blocked_act
+        .command_evaluation
+        .as_ref()
+        .expect("command_evaluation presente");
+    assert!(
+        !eval.released_to_wbc && eval.applied_torque_nm == 0.0,
+        "ActuatorCommand com LEASH expirado não pode liberar torque para WBC"
+    );
+    assert!(
+        blocked_act.sto_latched,
+        "Expiração de LEASH detectada no caminho IPC deve acionar SafeTorqueOff"
+    );
+    assert_eq!(
+        engine_act.watchdog_level(),
+        WatchdogLevel::CertifiedDeEnergized
+    );
+    let _ = std::fs::remove_dir_all(&dir_act);
+
+    // Caso 2: `PreDispatch` é permitido antes da expiração e bloqueado fail-closed
+    // após expiração do TTL do LEASH SEM nenhum `tick_watchdog()`.
+    let (dir_pd, clock_pd, engine_pd) = make_armed_engine("arkhe-unified-leash-pd");
+    let pd_before = engine_pd.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::PreDispatch {
+            intent_digest: "aa".repeat(32),
+            action: "actuate_joint".into(),
+            principal: "arkhe-kernel".into(),
+            policy_digest: None,
+            semantic_payload: None,
+        },
+    );
+    assert!(
+        pd_before.ok && pd_before.allowed,
+        "PreDispatch deve ser permitido enquanto LEASH está armado"
+    );
+
+    clock_pd.advance_ms(250);
+    let pd_after = engine_pd.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::PreDispatch {
+            intent_digest: "bb".repeat(32),
+            action: "actuate_joint".into(),
+            principal: "arkhe-kernel".into(),
+            policy_digest: None,
+            semantic_payload: None,
+        },
+    );
+    assert!(
+        !pd_after.ok && !pd_after.allowed,
+        "PreDispatch deve falhar fechado quando LEASH expira entre ticks do watchdog"
+    );
+    assert!(
+        pd_after.sto_latched,
+        "PreDispatch com LEASH expirado deve escalar fail-closed com SafeTorqueOff"
+    );
+    assert_eq!(
+        engine_pd.watchdog_level(),
+        WatchdogLevel::CertifiedDeEnergized
+    );
+    let _ = std::fs::remove_dir_all(&dir_pd);
+}
+
+/// Guardrail #1 (teste consumidor fail-closed):
+/// Um `Heartbeat` local quando o beacon `LEASH` expirou entre ticks do watchdog NÃO pode
+/// limpar `watchdog_level`/`watchdog_stage` para nominal nem reportar `allowed=true` ou
+/// prontidão em `health_report()` / `Status`.
+#[test]
+fn heartbeat_does_not_clear_watchdog_or_report_ready_when_leash_expired() {
+    use arkhe_safety_daemon::watchdog::{
+        sign_leash_beacon, LeashBeaconConfig, LeashBeaconState, WatchdogLevel,
+        DEFAULT_LEASH_BEACON_ID,
+    };
+
+    let dir = unique_temp_dir("arkhe-unified-hb-leash-expired");
+    let uid = current_uid();
+    let leash_key = SigningKey::from_bytes(&[0xe1u8; 32]);
+    let audit_key = SigningKey::from_bytes(&[0xe2u8; 32]);
+
+    let (journal, _writer) = AuditJournalHandle::spawn(
+        dir.join("audit.ndjson"),
+        audit_key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("spawn audit journal");
+    let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
+    let leash_cfg = LeashBeaconConfig::try_new(
+        DEFAULT_LEASH_BEACON_ID,
+        leash_key.verifying_key(),
+        500_000_000,
+        true,
+    )
+    .expect("configuração LEASH válida");
+    let engine = SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![uid.saturating_add(1)],
+            limits: sample_limits(),
+            initial_joints: vec![],
+            verifying_key: None,
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: vec![],
+        },
+        clock.clone(),
+        audit_key,
+        journal,
+    )
+    .expect("SafetyPlaneEngine::new")
+    .with_leash_beacon(leash_cfg);
+
+    // Arma LEASH com TTL = 200 ms.
+    let arm_frame = sign_leash_beacon(
+        DEFAULT_LEASH_BEACON_ID,
+        1,
+        1,
+        200_000_000,
+        false,
+        &leash_key,
+    );
+    assert_eq!(
+        engine
+            .record_leash_beacon(&arm_frame)
+            .expect("beacon LEASH válido"),
+        LeashBeaconState::Armed
+    );
+
+    // Escala apenas para TickWarning / ActiveStop (15 ms sem heartbeat) mantendo safety_state Nominal
+    // enquanto LEASH ainda está dentro do TTL.
+    clock.advance_ms(15);
+    let (state_before, level_before) = engine.tick_watchdog();
+    assert_eq!(state_before, EStopState::Nominal);
+    assert_eq!(level_before, WatchdogLevel::TickWarning);
+    assert_eq!(
+        engine.watchdog_stage(),
+        arkhe_gate::WatchdogStage::ActiveStop
+    );
+
+    // Avança além do TTL de 200 ms do LEASH SEM chamar tick_watchdog().
+    clock.advance_ms(200);
+
+    // Envia Heartbeat local com LEASH expirado: não pode limpar watchdog nem reportar allowed/ready.
+    let hb_resp = engine.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::Heartbeat {
+            seq: 1,
+            onchain_update: None,
+        },
+    );
+    assert!(
+        !hb_resp.allowed,
+        "Heartbeat com LEASH expirado não pode retornar allowed=true"
+    );
+    assert_ne!(
+        engine.watchdog_level(),
+        WatchdogLevel::Healthy,
+        "Heartbeat com LEASH expirado não pode limpar watchdog_level para Healthy"
+    );
+    assert_ne!(
+        engine.watchdog_stage(),
+        arkhe_gate::WatchdogStage::Nominal,
+        "Heartbeat com LEASH expirado não pode limpar watchdog_stage para Nominal"
+    );
+
+    let health = engine.health_report();
+    assert!(
+        !health.ready,
+        "health_report não pode reportar ready=true quando LEASH está expirado"
+    );
+
+    let status = engine.handle_command(uid, None, SafetyIpcCommand::Status);
+    assert!(
+        !status.ok && !status.allowed,
+        "Status não pode reportar nominal quando LEASH está expirado"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

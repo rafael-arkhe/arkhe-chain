@@ -160,20 +160,21 @@ export function triggerBlobDownload(
   };
 
   let link: BlobDownloadAnchor | null = null;
+  let triggered = false;
   try {
     link = doc.createElement("a");
     if (typeof link.setAttribute === "function") {
       link.setAttribute("href", objectUrl);
       link.setAttribute("download", filename);
-    } else {
-      link.href = objectUrl;
-      link.download = filename;
     }
+    link.href = objectUrl;
+    link.download = filename;
     if (link.style) {
       link.style.display = "none";
     }
     doc.body?.appendChild(link);
     link.click();
+    triggered = true;
     return true;
   } catch {
     return false;
@@ -185,6 +186,10 @@ export function triggerBlobDownload(
         // Limpeza defensiva de <a> não deve mascarar o retorno booleano.
       }
     }
-    scheduleRevoke();
+    if (triggered) {
+      scheduleRevoke();
+    } else {
+      revokeSafely();
+    }
   }
 }

@@ -2469,27 +2469,34 @@ if (hasDom) {
 // UTILITIES: export, copy, theme
 // ═══════════════════════════════════════════════════════════════
 export function exportState() {
-  const snapshot = {
-    schema: 'arkhe-dashboard-observation-v27',
-    authority: 'none',
-    verification: 'not_performed',
-    exported_at: new Date().toISOString(),
-    connection: connectionMachine.state,
-    connection_snapshot: connectionMachine.getSnapshot(),
-    evidence: state.evidence,
-    oodRecovery: state.oodRecovery,
-    gate: state.gate,
-    replication_diff: state.replicationDiff.toJSON(),
-    history: {
-      phi: state.phiHistory,
-      dsa: state.dsaHistory,
-      confidence: state.confHistory,
-      latency: state.latencyHistory,
-      goalShifts: state.goalShiftMarkers,
-    },
-  };
+  let serialized;
+  try {
+    const snapshot = {
+      schema: 'arkhe-dashboard-observation-v27',
+      authority: 'none',
+      verification: 'not_performed',
+      exported_at: new Date().toISOString(),
+      connection: connectionMachine.state,
+      connection_snapshot: connectionMachine.getSnapshot(),
+      evidence: state.evidence,
+      oodRecovery: state.oodRecovery,
+      gate: state.gate,
+      replication_diff: state.replicationDiff.toJSON(),
+      history: {
+        phi: state.phiHistory,
+        dsa: state.dsaHistory,
+        confidence: state.confHistory,
+        latency: state.latencyHistory,
+        goalShifts: state.goalShiftMarkers,
+      },
+    };
+    serialized = JSON.stringify(snapshot, null, 2);
+  } catch {
+    toast(t('chladni.runtime.export_failed'), 'error', 2000);
+    return false;
+  }
   const downloaded = triggerBlobDownload(
-    JSON.stringify(snapshot, null, 2),
+    serialized,
     'application/json',
     `arkhe-dashboard-state-${Date.now()}.json`,
   );

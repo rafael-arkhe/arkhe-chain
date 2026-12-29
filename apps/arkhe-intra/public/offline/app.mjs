@@ -93,17 +93,37 @@ form.addEventListener('submit', async event => {
   }
 });
 
-document.querySelector('#download').onclick = () => {
-  if (!result) return;
+export function downloadOfflineReport(report, statusEl = status) {
+  if (!report) return false;
+  const setStatus = (state, message) => {
+    if (!statusEl) return;
+    statusEl.dataset.state = state;
+    statusEl.textContent = message;
+  };
+  const failMessage = 'Não foi possível baixar o laudo JSON neste navegador.';
+  let serialized;
+  try {
+    serialized = JSON.stringify(report, null, 2);
+  } catch {
+    setStatus('error', failMessage);
+    return false;
+  }
   const ok = triggerBlobDownload(
-    JSON.stringify(result, null, 2),
+    serialized,
     'application/json',
     'arkhe-laudo-offline.json',
   );
-  if (!ok && status) {
-    status.dataset.state = 'error';
-    status.textContent = 'Não foi possível iniciar o download do laudo JSON neste navegador.';
+  if (!ok) {
+    setStatus('error', failMessage);
+    return false;
   }
+  setStatus('ok', 'Laudo JSON baixado com sucesso.');
+  return true;
+}
+
+document.querySelector('#download').onclick = () => {
+  if (!result) return;
+  downloadOfflineReport(result, status);
 };
 document.querySelector('#print').onclick = () => window.print();
 
