@@ -24,6 +24,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     sha256_jcs_canonical,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_sha256_hex
 
 ALGORITHM_CARD_SCHEMA_VERSION = "arkhe.aaca.algorithm-card.v1"
 COMPETENCE_GRAPH_SCHEMA_VERSION = "arkhe.aaca.competence-graph.v1"
@@ -331,14 +332,12 @@ def _require_sha256_hex(
             reason=f"invalid_{field_name}",
             invariant=invariant,
         )
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
+    if not is_strict_sha256_hex(value, allow_zero=False):
         raise AlgorithmCardError(
             f"Campo '{field_name}' contém caracteres hexadecimais inválidos.",
             reason=f"invalid_{field_name}",
             invariant=invariant,
-        ) from exc
+        )
     return value
 
 
