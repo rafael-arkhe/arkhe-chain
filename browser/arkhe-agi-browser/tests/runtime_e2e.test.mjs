@@ -24,6 +24,7 @@ import {
   PIPELINE_STAGES,
   PipelineContext,
   PipelineResult,
+  ScopeFreezeViolationError,
 } from "../runtime_orchestrator.mjs";
 
 import {
@@ -522,4 +523,98 @@ test("E2E-06: ContainmentManager e GlobalKillSwitch bloqueiam pipeline fail-clos
   assert.equal(report.total_scenarios, 5);
   assert.equal(report.passed_scenarios, 5);
   assert.match(report.report_sha256, /^[0-9a-f]{64}$/);
+});
+
+test("E2E-07 (ADR-032 Scope Freeze): runtime bloqueia fail-closed nativeMessaging, companion/desktop, gates pós-G5 e promoção de CTRL-EXT-LIMIT-01..06 pré-G5", async () => {
+  // 1. Tentativa de habilitar nativeMessaging na inicialização do runtime falha fail-closed
+  assert.throws(
+    () =>
+      createRuntime({
+        permissions: ["activeTab", "storage", "nativeMessaging"],
+      }),
+    (err) =>
+      err instanceof ScopeFreezeViolationError &&
+      err.code === "FAIL_CLOSED:SCOPE_FREEZE_VIOLATION",
+  );
+
+  // 2. Tentativa de habilitar modo nativo, companion_enabled, desktop_enabled ou Gate G6 falha fail-closed
+  for (const forbiddenConfig of [
+    { execution_mode: "native_companion_desktop" },
+    { companion_enabled: true },
+    { desktop_enabled: true },
+    { native_companion_host: "com.arkhe.browser.companion" },
+    { target_gate: "G6" },
+    { manifest: { permissions: ["nativeMessaging"] } },
+  ]) {
+    assert.throws(
+      () => createRuntime(forbiddenConfig),
+      (err) =>
+        err instanceof ScopeFreezeViolationError &&
+        err.code === "FAIL_CLOSED:SCOPE_FREEZE_VIOLATION",
+    );
+  }
+
+  // 3. Runtime válido em modo extension_only expõe manifesto ADR-032 e bloqueia nativeMessaging no executePipeline
+  const runtime = createRuntime();
+  const freezeManifest = runtime.getScopeFreezeManifest();
+  assert.equal(freezeManifest.adr_id, "ADR-032");
+  assert.equal(freezeManifest.active_execution_mode, "extension_only");
+  assert.equal(freezeManifest.companion_status, "DEFERRED_POST_G5");
+
+  runtime.registerTab({
+    profile_id: "profile_main",
+    window_id: "win_1",
+    tab_id: "tab_scope_freeze",
+    frame_id: "0",
+    url: "https://app.arkhe.example/home",
+    origin: "https://app.arkhe.example",
+  });
+
+  await assert.rejects(
+    () =>
+      runtime.executePipeline({
+        request_id: "req_native_msg_forbidden",
+        task_id: "task_native_msg_forbidden",
+        tab_id: "tab_scope_freeze",
+        intent: "Tentar habilitar nativeMessaging pré-G5",
+        action: { action_type: "dom.click", target: "#btn-native" },
+        manifest: { permissions: ["activeTab", "nativeMessaging"] },
+      }),
+    (err) =>
+      err instanceof ScopeFreezeViolationError &&
+      err.code === "FAIL_CLOSED:SCOPE_FREEZE_VIOLATION",
+  );
+
+  // 4. Tentativa de consultar Trust Monitor fora do modo extension_only ou gate G6 falha fail-closed
+  assert.throws(
+    () => runtime.getTrustMonitorSnapshot({ mode: "native_companion_desktop" }),
+    (err) =>
+      err instanceof ScopeFreezeViolationError &&
+      err.code === "FAIL_CLOSED:SCOPE_FREEZE_VIOLATION",
+  );
+
+  assert.throws(
+    () => runtime.assertGateAuthorized("G6"),
+    (err) =>
+      err instanceof ScopeFreezeViolationError &&
+      err.code === "FAIL_CLOSED:GATE_DEFERRED_POST_G5",
+  );
+
+  // 5. Tentativa de promover qualquer CTRL-EXT-LIMIT-01..06 pré-G5 continua bloqueada fail-closed
+  for (const limitId of EXTENSION_ONLY_LIMIT_IDS) {
+    assert.throws(
+      () =>
+        runtime.promoteControl(limitId, {
+          target_state: CONTROL_STATES.ENFORCED_VERIFIED,
+          audit_state: AUDIT_STATES.NOT_APPLICABLE,
+          verification_method: "runtime_adversarial_test",
+          evidence_hash: sha256Hex(`pre-g5-blocked-${limitId}`),
+          verified_at: new Date(1_767_000_000_000).toISOString(),
+          negative_test_passed: true,
+        }),
+      (err) =>
+        err instanceof TrustLayerError &&
+        err.code === REJECTION_CODES.REJECTED_CONTROL_PROMOTION_VIOLATION,
+    );
+  }
 });
