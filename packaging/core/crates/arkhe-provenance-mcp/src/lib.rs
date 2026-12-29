@@ -203,7 +203,7 @@ impl TenantRosters {
                 MAX_TENANT_ROSTERS_BYTES
             );
         }
-        let parsed: Self = serde_json::from_slice(&raw)?;
+        let parsed: Self = parse_strict_json_slice(&raw)?;
         if parsed.schema != TENANT_ROSTERS_SCHEMA {
             anyhow::bail!("tenant rosters schema is not {TENANT_ROSTERS_SCHEMA}");
         }
@@ -1499,7 +1499,11 @@ fn read_frame(reader: &mut impl std::io::BufRead) -> anyhow::Result<Option<Value
     }
     let mut buffer = vec![0u8; length];
     reader.read_exact(&mut buffer)?;
-    Ok(Some(serde_json::from_slice(&buffer)?))
+    let text = std::str::from_utf8(&buffer)
+        .map_err(|err| anyhow::anyhow!("FAIL_CLOSED: frame MCP contém UTF-8 inválido: {err}"))?;
+    let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(text.as_bytes())
+        .map_err(|err| anyhow::anyhow!("FAIL_CLOSED: frame MCP rejeitado (F0.1): {err}"))?;
+    Ok(Some(value))
 }
 
 fn write_frame(writer: &mut impl std::io::Write, message: &Value) -> anyhow::Result<()> {
@@ -2207,7 +2211,7 @@ async fn verify_http(
     State(state): State<AppState>,
     OptionalScopedCaller(scoped_caller): OptionalScopedCaller<VerifyRead>,
     headers: HeaderMap,
-    Json(request): Json<VerifyRequest>,
+    StrictJson(request): StrictJson<VerifyRequest>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
