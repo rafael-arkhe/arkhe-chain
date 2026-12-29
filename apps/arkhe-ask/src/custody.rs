@@ -898,7 +898,7 @@ impl BatchSealer {
             rekor_witness = Some(witness);
         }
 
-        let batch_id = uuid::Uuid::new_v4().to_string();
+        let batch_id = uuid::Uuid::now_v7().to_string();
         let batch = CustodyBatchRecord {
             batch_id: batch_id.clone(),
             status,
