@@ -729,16 +729,12 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
             )
 
         # 4. Alias legado BLOCKING_CREATE_INDEX continua aceito e mapeado; DROP INDEX CONCURRENTLY
-        #    e DROP INDEX dentro de DO $$ passam; canonical_json normaliza NFD -> NFC e ordena chaves.
+        #    passa; canonical_json normaliza NFD -> NFC e ordena chaves.
         legacy_alias_sql = (
             "-- zero-downtime-allow: BLOCKING_CREATE_INDEX (tabela vazia)\n"
             "SET lock_timeout = '2s';\n"
             "CREATE INDEX idx_empty_tbl ON empty_tbl (id);\n"
             "DROP INDEX CONCURRENTLY IF EXISTS idx_old_safe;\n"
-            "DO $$\n"
-            "BEGIN\n"
-            "    EXECUTE 'DROP INDEX IF EXISTS idx_inside_do';\n"
-            "END $$;\n"
         )
         self.assertEqual(
             linter.lint_migration_text("20261223000002_safe_alias.sql", legacy_alias_sql),
@@ -1879,6 +1875,214 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
                 [v["rule"] for v in fail_payload["violations"]],
                 [linter.RULE_RUST_UUID_V4_UNJUSTIFIED],
             )
+
+    def test_do_block_propagates_lock_timeout_scope_after_commit_rollback_and_reset(self) -> None:
+        # 1. COMMIT/ROLLBACK em DO $$ expira SET LOCAL lock_timeout para DDL subsequente fora do bloco.
+        for label, inner_stmt in (
+            ("commit_in_do", "COMMIT;"),
+            ("commit_and_chain_in_do", "COMMIT AND CHAIN;"),
+            ("rollback_in_do", "ROLLBACK;"),
+            ("rollback_tx_in_do", "ROLLBACK TRANSACTION;"),
+        ):
+            with self.subTest(vector=label):
+                sql = (
+                    "BEGIN;\n"
+                    "SET LOCAL lock_timeout = '2s';\n"
+                    "DO $$\n"
+                    "BEGIN\n"
+                    f"    {inner_stmt}\n"
+                    "END $$;\n"
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS post_do_col TEXT;\n"
+                )
+                findings = linter.lint_migration_text(f"20261229000001_{label}.sql", sql)
+                self.assertEqual(
+                    [f.rule for f in findings],
+                    [linter.RULE_MISSING_LOCK_TIMEOUT],
+                    f"{label} deve propagar expiração de lock_timeout_scope para fora de DO $$",
+                )
+                self.assertEqual(findings[0].line, 7)
+
+        # 2. RESET lock_timeout / SET lock_timeout = '0' dentro de DO $$ também propaga para fora do bloco.
+        for label, inner_stmt in (
+            ("reset_in_do", "RESET lock_timeout;"),
+            ("reset_all_in_do", "RESET ALL;"),
+            ("set_zero_in_do", "SET lock_timeout = '0';"),
+        ):
+            with self.subTest(vector=label):
+                sql = (
+                    "SET lock_timeout = '2s';\n"
+                    "DO $$\n"
+                    "BEGIN\n"
+                    f"    {inner_stmt}\n"
+                    "END $$;\n"
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS post_reset_col TEXT;\n"
+                )
+                findings = linter.lint_migration_text(f"20261229000002_{label}.sql", sql)
+                self.assertEqual(
+                    [f.rule for f in findings],
+                    [linter.RULE_MISSING_LOCK_TIMEOUT],
+                    f"{label} deve desarmar lock_timeout_scope fora de DO $$",
+                )
+                self.assertEqual(findings[0].line, 6)
+
+        # 3. Terminador PL/pgSQL `END` (sem COMMIT) preserva SET LOCAL; SET SESSION sobrevive a COMMIT em DO $$.
+        for label, sql in (
+            (
+                "local_preserved_after_plain_do",
+                (
+                    "SET LOCAL lock_timeout = '2s';\n"
+                    "DO $$\n"
+                    "BEGIN\n"
+                    "    PERFORM 1;\n"
+                    "END $$;\n"
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS still_ok TEXT;\n"
+                ),
+            ),
+            (
+                "session_preserved_after_commit_in_do",
+                (
+                    "BEGIN;\n"
+                    "SET SESSION lock_timeout = '2s';\n"
+                    "DO $$\n"
+                    "BEGIN\n"
+                    "    COMMIT;\n"
+                    "END $$;\n"
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS session_ok TEXT;\n"
+                ),
+            ),
+            (
+                "set_local_inside_do_protects_following_ddl",
+                (
+                    "DO $$\n"
+                    "BEGIN\n"
+                    "    SET LOCAL lock_timeout = '2s';\n"
+                    "END $$;\n"
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS inner_lt_ok TEXT;\n"
+                ),
+            ),
+        ):
+            with self.subTest(safe_vector=label):
+                self.assertEqual(
+                    linter.lint_migration_text(f"20261229000003_{label}.sql", sql),
+                    [],
+                    f"{label} não deve gerar falso positivo",
+                )
+
+    def test_do_block_blocks_unsafe_alter_drop_index_and_unpaginated_update(self) -> None:
+        # 1. Vetores bloqueantes diretos e via EXECUTE dentro de DO $$ devem falhar fechado.
+        unsafe_vectors = (
+            (
+                "direct_drop_index",
+                "DROP INDEX IF EXISTS idx_users_legacy;",
+                linter.RULE_NON_CONCURRENT_DROP_INDEX,
+            ),
+            (
+                "execute_drop_index",
+                "EXECUTE 'DROP INDEX IF EXISTS idx_users_legacy';",
+                linter.RULE_NON_CONCURRENT_DROP_INDEX,
+            ),
+            (
+                "execute_format_drop_index",
+                "EXECUTE format('DROP INDEX IF EXISTS %I', 'idx_users_legacy');",
+                linter.RULE_NON_CONCURRENT_DROP_INDEX,
+            ),
+            (
+                "direct_add_constraint",
+                "ALTER TABLE users ADD CONSTRAINT users_email_nonempty CHECK (email <> '');",
+                linter.RULE_BLOCKING_ADD_CONSTRAINT,
+            ),
+            (
+                "execute_add_constraint",
+                "EXECUTE format('ALTER TABLE %I ADD CONSTRAINT chk_nonempty CHECK (email <> '''')', 'users');",
+                linter.RULE_BLOCKING_ADD_CONSTRAINT,
+            ),
+            (
+                "direct_add_not_null",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS bad_col TEXT NOT NULL;",
+                linter.RULE_UNSAFE_ADD_NOT_NULL,
+            ),
+            (
+                "execute_add_not_null",
+                "EXECUTE 'ALTER TABLE users ADD COLUMN bad_col TEXT NOT NULL';",
+                linter.RULE_UNSAFE_ADD_NOT_NULL,
+            ),
+            (
+                "direct_set_not_null",
+                "ALTER TABLE users ALTER COLUMN email SET NOT NULL;",
+                linter.RULE_BLOCKING_SET_NOT_NULL,
+            ),
+            (
+                "execute_set_not_null",
+                "EXECUTE format('ALTER TABLE %I ALTER COLUMN %I SET NOT NULL', 'users', 'email');",
+                linter.RULE_BLOCKING_SET_NOT_NULL,
+            ),
+            (
+                "direct_alter_column_type",
+                "ALTER TABLE users ALTER COLUMN age TYPE BIGINT;",
+                linter.RULE_BLOCKING_ALTER_COLUMN_TYPE,
+            ),
+            (
+                "execute_alter_column_type",
+                "EXECUTE 'ALTER TABLE users ALTER age SET DATA TYPE BIGINT';",
+                linter.RULE_BLOCKING_ALTER_COLUMN_TYPE,
+            ),
+            (
+                "direct_unpaginated_update",
+                "UPDATE users SET status = 'active' WHERE status IS NULL;",
+                linter.RULE_UNPAGINATED_UPDATE,
+            ),
+            (
+                "execute_unpaginated_update",
+                "EXECUTE format('UPDATE %I SET status = ''active'' WHERE status IS NULL', 'users');",
+                linter.RULE_UNPAGINATED_UPDATE,
+            ),
+            (
+                "direct_unpaginated_delete",
+                "DELETE FROM users WHERE archived = true;",
+                linter.RULE_UNPAGINATED_UPDATE,
+            ),
+            (
+                "execute_unpaginated_delete",
+                "EXECUTE 'DELETE FROM ' || quote_ident('users') || ' WHERE archived = true';",
+                linter.RULE_UNPAGINATED_UPDATE,
+            ),
+        )
+        for label, body, expected_rule in unsafe_vectors:
+            with self.subTest(vector=label):
+                sql = f"SET lock_timeout = '2s';\nDO $$\nBEGIN\n    {body}\nEND $$;\n"
+                findings = linter.lint_migration_text(f"20261229000010_{label}.sql", sql)
+                self.assertEqual(
+                    [f.rule for f in findings],
+                    [expected_rule],
+                    f"vetor {label} em DO $$ deve falhar fechado com {expected_rule}",
+                )
+
+        # 2. Operações seguras em DO $$ (NOT VALID, DEFAULT NOT NULL, UPDATE/DELETE paginado,
+        #    ON CONFLICT DO UPDATE, GRANT UPDATE e CREATE INDEX adiado) não devem gerar falso positivo.
+        safe_do_sql = """
+        SET lock_timeout = '2s';
+        DO $$
+        BEGIN
+            ALTER TABLE users ADD CONSTRAINT users_chk CHECK (email <> '') NOT VALID;
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS safe_col TEXT DEFAULT '' NOT NULL;
+            DROP INDEX CONCURRENTLY IF EXISTS idx_users_safe;
+            CREATE INDEX idx_deferred_in_do ON users (id);
+            GRANT SELECT, INSERT, UPDATE ON users TO arkhe_ask_app;
+            INSERT INTO users (id, email)
+            VALUES (1, 'a@example.com')
+            ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email;
+            WITH batch AS (
+                SELECT ctid FROM users WHERE status IS NULL LIMIT 500
+            )
+            UPDATE users u SET status = 'active' FROM batch WHERE u.ctid = batch.ctid;
+            EXECUTE 'ALTER TABLE users ADD COLUMN IF NOT EXISTS note TEXT DEFAULT ''SET NOT NULL''';
+            RAISE NOTICE 'DROP INDEX idx_fake; UPDATE users SET status = ''x''';
+        END $$;
+        """
+        self.assertEqual(
+            linter.lint_migration_text("20261229000011_do_safe_ops.sql", safe_do_sql),
+            [],
+        )
 
 
 def test_rejects_blocking_index_and_missing_lock_timeout() -> None:

@@ -66,7 +66,8 @@ pub struct MemoObservation {
 }
 
 fn result(raw: &[u8]) -> Result<Value, &'static str> {
-    let v: Value = serde_json::from_slice(raw).map_err(|_| "invalid RPC JSON")?;
+    let v: Value =
+        crate::parse_json_value_no_duplicate_keys(raw).map_err(|_| "invalid RPC JSON")?;
     if v["jsonrpc"] != "2.0"
         || v["id"].as_u64().is_none()
         || v.get("error").is_some()
