@@ -6,7 +6,8 @@
 //! operacional de latches (`reset_latch`) da revogação permanente de grants (`R-I28`).
 
 pub use arkhe_warden::protocol::{
-    AuthorityRole, KillHookOutcomeV42, OutcomeOrigin, ZombieBoundConfig,
+    AuthorityRole, KillHookOutcomeV42, KillHookOutcomeV42 as KillHookOutcome, OutcomeOrigin,
+    ZombieBoundConfig,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
