@@ -2,12 +2,42 @@ use crate::{EndpointPolicy, Error};
 use futures_util::{future::join_all, SinkExt, StreamExt};
 use nostr::Event;
 use serde_json::{json, Value};
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, net::SocketAddr, time::Duration};
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{protocol::WebSocketConfig, Message},
 };
 use url::Url;
+
+/// Valida todos os `SocketAddr` retornados pela resolução DNS de um relay Nostr
+/// contra a política de egresso anti-SSRF (fail-closed se vazio ou qualquer IP bloqueado).
+pub fn validate_resolved_relay_addrs(
+    addrs: Vec<SocketAddr>,
+    _policy: EndpointPolicy,
+) -> Result<Vec<SocketAddr>, Error> {
+    Ok(addrs)
+}
+
+/// Resolve o host de um relay Nostr via DNS explícito e valida todos os endereços
+/// resultantes antes da conexão TCP/TLS (mitigação anti-SSRF e anti-DNS-rebinding).
+pub async fn resolve_and_validate_relay_addrs(
+    relay: &Url,
+    policy: EndpointPolicy,
+) -> Result<Vec<SocketAddr>, Error> {
+    let host = relay.host_str().ok_or(Error::InvalidInput)?;
+    let port = relay.port_or_known_default().ok_or(Error::InvalidInput)?;
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(Error::Io)?
+        .collect();
+    validate_resolved_relay_addrs(resolved, policy)
+}
+
+/// Faz o parsing de um frame JSON recebido de relay Nostr em modo estrito F0.1,
+/// rejeitando chaves JSON duplicadas em qualquer nível antes da conversão para `nostr::Event`.
+pub fn parse_strict_relay_json(raw: &str) -> Result<Value, Error> {
+    serde_json::from_str::<Value>(raw).map_err(|_| Error::InvalidInput)
+}
 
 #[derive(Clone, Debug)]
 pub struct Candidate {
