@@ -27,22 +27,41 @@ pub async fn refresh(pool: &PgPool) -> Result<(), sqlx::Error> {
 }
 
 /// Atualiza concorrentemente a Materialized View `verification_outcomes`.
-pub async fn refresh_verification_outcomes(_pool: &PgPool) -> Result<(), sqlx::Error> {
-    todo!("implementar REFRESH MATERIALIZED VIEW CONCURRENTLY verification_outcomes")
+pub async fn refresh_verification_outcomes(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query("REFRESH MATERIALIZED VIEW CONCURRENTLY public.verification_outcomes")
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// Consulta `tenant_usage_daily` do tenant ativo na transação via RPC `SECURITY DEFINER`.
 pub async fn query_tenant_usage_daily(
-    _tx: &mut Transaction<'_, Postgres>,
-    _from: Option<DateTime<Utc>>,
-    _to: Option<DateTime<Utc>>,
+    tx: &mut Transaction<'_, Postgres>,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
 ) -> Result<Vec<TenantUsageDailyRow>, sqlx::Error> {
-    todo!("implementar chamada à RPC public.arkhe_query_tenant_usage_daily")
+    sqlx::query_as::<_, TenantUsageDailyRow>(
+        r#"
+        SELECT tenant_id, day, operations, cost::text AS cost
+        FROM public.arkhe_query_tenant_usage_daily($1, $2)
+        "#,
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_all(&mut **tx)
+    .await
 }
 
 /// Consulta `verification_outcomes` do tenant ativo na transação via RPC `SECURITY DEFINER`.
 pub async fn query_verification_outcomes(
-    _tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Postgres>,
 ) -> Result<Vec<VerificationOutcomeRow>, sqlx::Error> {
-    todo!("implementar chamada à RPC public.arkhe_query_verification_outcomes")
+    sqlx::query_as::<_, VerificationOutcomeRow>(
+        r#"
+        SELECT tenant_id, policy_digest, result, n
+        FROM public.arkhe_query_verification_outcomes()
+        "#,
+    )
+    .fetch_all(&mut **tx)
+    .await
 }
