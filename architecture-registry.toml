@@ -43,7 +43,7 @@ evm_version = "cancun"
 [repositories.arkhe-chain]
 repo = "rafael-arkhe/arkhe-chain"
 license = "Apache-2.0 OR MIT"
-role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, da camada P2P (crates, serviços, contratos Solidity e guest zkVM em p2p/), dos contratos EVM AGIEVM/Juno (ActionGate, SafetyPlane, AegisPolicyRegistry, WavsSgxTeeVerifier, ProofSchemeRouter) e dos contratos CosmWasm Juno (ReceiptAnchor, MetacognitiveGate, ProofSchemeRouter)"
+role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, da camada P2P (crates, serviços, contratos Solidity e guest zkVM em p2p/), dos contratos EVM AGIEVM/Juno (ActionGate, SafetyPlane, AegisPolicyRegistry, WavsSgxTeeVerifier, ProofSchemeRouter), dos contratos CosmWasm Juno (ReceiptAnchor, MetacognitiveGate, ProofSchemeRouter) e do runtime fail-closed do Arkhe AGI Browser em browser/arkhe-agi-browser (sem duplicação com projects/arkhe-computer/ em rafael-arkhe/arkhe)"
 min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
 p2p_workspace = "p2p"
 p2p_crates_path = "p2p/crates"
@@ -51,6 +51,9 @@ p2p_services_path = "p2p/services"
 p2p_contracts_path = "contracts/p2p"
 p2p_zkvm_guest_path = "p2p/crates/common/arkhe-zkvm-guest"
 agievm_contracts_path = "contracts/agievm"
+agi_browser_path = "browser/arkhe-agi-browser"
+agi_browser_specs_path = "specs/arkhe-agi-browser"
+agi_browser_non_duplication_boundary = "browser/arkhe-agi-browser (Camada de Confiança AB-M19..M28, CTRL-BASE-001, WebExtensions MV3/Firefox e Trust Monitor UI em rafael-arkhe/arkhe-chain) não duplica nem substitui projects/arkhe-computer/ (portal web SPA e APIs serverless de arkhe.computer em rafael-arkhe/arkhe)"
 juno_onchain_evm_contracts = ["ActionGate", "SafetyPlane", "AegisPolicyRegistry", "WavsSgxTeeVerifier", "ProofSchemeRouter"]
 juno_onchain_cosmwasm_contracts = ["ReceiptAnchor", "MetacognitiveGate", "ProofSchemeRouter"]
 
