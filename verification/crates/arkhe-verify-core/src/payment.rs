@@ -13,8 +13,10 @@ use crate::{
 };
 use arkhe_core::{formal_proof::*, work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
 use ed25519_dalek::{Signature, VerifyingKey};
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
+use std::fmt;
 
 pub const BRIDGE: &str = "arkhe-ap2-payment-role@1";
 pub const NATIVE_BRIDGE: &str = "arkhe-ap2-sd-jwt-native@1";
@@ -185,6 +187,102 @@ struct ParsedJws {
     signature_bytes: Vec<u8>,
 }
 
+enum JsonParseError {
+    DuplicateKey,
+    Syntax,
+}
+
+const DUPLICATE_KEY_SENTINEL: &str = "arkhe_duplicate_json_key:";
+
+/// Parses JSON bytes into `serde_json::Value` while recursively rejecting any
+/// JSON object containing duplicate member names (RFC 7515 §4 / RFC 8259 §4).
+fn parse_json_no_duplicate_keys(bytes: &[u8]) -> Result<Value, JsonParseError> {
+    struct UniqueKeyValue(Value);
+
+    struct UniqueKeyVisitor;
+
+    impl<'de> Visitor<'de> for UniqueKeyVisitor {
+        type Value = UniqueKeyValue;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("JSON value without duplicate object keys")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(UniqueKeyValue(Value::Bool(v)))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(UniqueKeyValue(Value::from(v)))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(UniqueKeyValue(Value::from(v)))
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            let num = serde_json::Number::from_f64(v)
+                .ok_or_else(|| E::custom("non-finite JSON float"))?;
+            Ok(UniqueKeyValue(Value::Number(num)))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(UniqueKeyValue(Value::String(v.to_owned())))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(UniqueKeyValue(Value::String(v)))
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(UniqueKeyValue(Value::Null))
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(UniqueKeyValue(Value::Null))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut items = Vec::new();
+            while let Some(UniqueKeyValue(elem)) = seq.next_element()? {
+                items.push(elem);
+            }
+            Ok(UniqueKeyValue(Value::Array(items)))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut obj = Map::new();
+            while let Some((key, UniqueKeyValue(val))) =
+                map.next_entry::<String, UniqueKeyValue>()?
+            {
+                if obj.contains_key(&key) {
+                    return Err(de::Error::custom(format!(
+                        "{DUPLICATE_KEY_SENTINEL} {key:?}"
+                    )));
+                }
+                obj.insert(key, val);
+            }
+            Ok(UniqueKeyValue(Value::Object(obj)))
+        }
+    }
+
+    impl<'de> Deserialize<'de> for UniqueKeyValue {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(UniqueKeyVisitor)
+        }
+    }
+
+    serde_json::from_slice::<UniqueKeyValue>(bytes)
+        .map(|v| v.0)
+        .map_err(|err| {
+            if err.is_data() && err.to_string().starts_with(DUPLICATE_KEY_SENTINEL) {
+                JsonParseError::DuplicateKey
+            } else {
+                JsonParseError::Syntax
+            }
+        })
+}
+
 fn parse_jws(compact: &str) -> Result<ParsedJws, &'static str> {
     let parts: Vec<&str> = compact.split('.').collect();
     if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
@@ -193,16 +291,20 @@ fn parse_jws(compact: &str) -> Result<ParsedJws, &'static str> {
     let header_bytes = b64url_decode(parts[0])?;
     let payload_bytes = b64url_decode(parts[1])?;
     let signature_bytes = b64url_decode(parts[2])?;
-    let header: Map<String, Value> = serde_json::from_slice::<Value>(&header_bytes)
-        .map_err(|_| "invalid JWS header JSON")?
-        .as_object()
-        .cloned()
-        .ok_or("JWS header must be a JSON object")?;
-    let payload: Map<String, Value> = serde_json::from_slice::<Value>(&payload_bytes)
-        .map_err(|_| "invalid JWS payload JSON")?
-        .as_object()
-        .cloned()
-        .ok_or("JWS payload must be a JSON object")?;
+    let header = match parse_json_no_duplicate_keys(&header_bytes).map_err(|e| match e {
+        JsonParseError::DuplicateKey => "duplicate key in JWS header JSON",
+        JsonParseError::Syntax => "invalid JWS header JSON",
+    })? {
+        Value::Object(map) => map,
+        _ => return Err("JWS header must be a JSON object"),
+    };
+    let payload = match parse_json_no_duplicate_keys(&payload_bytes).map_err(|e| match e {
+        JsonParseError::DuplicateKey => "duplicate key in JWS payload JSON",
+        JsonParseError::Syntax => "invalid JWS payload JSON",
+    })? {
+        Value::Object(map) => map,
+        _ => return Err("JWS payload must be a JSON object"),
+    };
     Ok(ParsedJws {
         header,
         payload,
@@ -283,11 +385,13 @@ fn verify_sd_jwt(
             return Err("duplicate SD-JWT selective disclosure presented");
         }
         let decoded = b64url_decode(raw_disc)?;
-        let arr = serde_json::from_slice::<Value>(&decoded)
-            .map_err(|_| "invalid SD-JWT disclosure JSON")?
-            .as_array()
-            .cloned()
-            .ok_or("SD-JWT disclosure must be a JSON array")?;
+        let arr = match parse_json_no_duplicate_keys(&decoded).map_err(|e| match e {
+            JsonParseError::DuplicateKey => "duplicate key in SD-JWT disclosure JSON",
+            JsonParseError::Syntax => "invalid SD-JWT disclosure JSON",
+        })? {
+            Value::Array(items) => items,
+            _ => return Err("SD-JWT disclosure must be a JSON array"),
+        };
         if arr.len() != 3 {
             return Err("SD-JWT object property disclosure must have 3 elements");
         }
