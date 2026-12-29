@@ -1,0 +1,1781 @@
+"""Contratos e motor do Reality Compiler — Onda 1 (PR 2/3).
+
+Especificação: REALITY-COMPILER-ARCHITECTURE-v0.1-draft
+Módulos cobertos:
+- RC-M05 (RC-I08): HypothesisGenerator & HypothesisSpec
+- RC-M07 (RC-I07): CausalGraph, CausalQueryKind & CausalAnalyzer
+- RC-M08 (RC-I09): SymbolicModelDiscovery & PySRAdapter
+- RC-M09 (RC-I10): VerifiedCompiler, CompilationTarget, VVUQReport & TransformationReceipt
+- RC-M10 (RC-I11, RC-AC20): ExecutionEngine, ExecutionMode & ActionGateAuthorization
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import hmac
+import importlib.util
+import itertools
+import json
+import math
+import re
+import xml.etree.ElementTree as ET
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from enum import Enum
+from typing import Protocol, runtime_checkable
+
+# =============================================================================
+# Exceções Tipadas (Fail-Closed)
+# =============================================================================
+
+
+class RealityCompilerError(Exception):
+    """Erro base fail-closed para os contratos do Reality Compiler."""
+
+
+class NonFalsifiableHypothesisError(RealityCompilerError):
+    """Lançada quando uma hipótese não declara critérios explícitos de falsificação (RC-I08)."""
+
+
+class CausalCycleError(RealityCompilerError):
+    """Lançada quando um grafo causal contém ciclos ou auto-laços (RC-I07)."""
+
+
+class CausalConflationError(RealityCompilerError):
+    """Lançada ao tratar P(Y|X) sob confundidor aberto como P(Y|do(X)) (RC-I07)."""
+
+
+class CompilationVerificationError(RealityCompilerError):
+    """Lançada quando um modelo falha na verificação estrutural ou VVUQ (RC-I10)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        vvuq_report: VVUQReport | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.vvuq_report = vvuq_report
+
+
+class UnauthorizedPhysicalExecutionError(RealityCompilerError):
+    """Lançada quando execução física carece de ActionGateAuthorization válido (RC-I11/RC-AC20)."""
+
+
+# =============================================================================
+# Enumerações Canônicas
+# =============================================================================
+
+
+class CausalQueryKind(Enum):
+    """Separação epistêmica entre consulta observacional e intervencionista (RC-I07)."""
+
+    OBSERVATIONAL = "OBSERVATIONAL"
+    INTERVENTIONAL = "INTERVENTIONAL"
+
+
+class CompilationTarget(Enum):
+    """Alvos suportados de compilação verificada (RC-M09)."""
+
+    FMI_3_0_2 = "FMI_3_0_2"
+    SED_ML = "SED_ML"
+    MODELICA = "MODELICA"
+    OPENQASM_3 = "OPENQASM_3"
+    QIR = "QIR"
+
+
+class VVUQStatus(Enum):
+    """Estado de verificação, validação e quantificação de incerteza (RC-I10)."""
+
+    VERIFIED_IN_SCOPE = "VERIFIED_IN_SCOPE"
+    FAILED = "FAILED"
+
+
+class ExecutionMode(Enum):
+    """Modos de execução suportados pelo motor de experimentos (RC-M10)."""
+
+    CLASSICAL_SIMULATION = "CLASSICAL_SIMULATION"
+    QUANTUM_SIMULATION = "QUANTUM_SIMULATION"
+    AUTHORIZED_PHYSICAL_EXECUTION = "AUTHORIZED_PHYSICAL_EXECUTION"
+
+
+class EpistemicCategory(Enum):
+    """Categoria epistêmica de saída de execução (RC-I11)."""
+
+    PREDICTION = "PREDICTION"
+    OBSERVATION = "OBSERVATION"
+
+
+# =============================================================================
+# Utilitários Internos Determinísticos (Stdlib)
+# =============================================================================
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+_SAFE_MATH_FUNCS: Mapping[str, Callable[[float], float]] = {
+    "abs": abs,
+    "cos": math.cos,
+    "exp": math.exp,
+    "log": math.log,
+    "sin": math.sin,
+    "sqrt": math.sqrt,
+}
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _parse_utc_iso(raw: str) -> datetime:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Timestamp UTC vazio.")
+    normalized = raw.strip()
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    dt = datetime.fromisoformat(normalized)
+    if dt.tzinfo is None:
+        raise ValueError("Timestamp deve conter fuso horário UTC explícito.")
+    return dt.astimezone(UTC)
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _format_coeff(value: float) -> str:
+    if abs(value) < 1e-12:
+        return "0.0"
+    rounded = round(value, 6)
+    if abs(rounded - round(rounded)) < 1e-9:
+        return f"{float(round(rounded)):.1f}"
+    return f"{rounded:.6g}"
+
+
+def _evaluate_expression(expression: str, env: Mapping[str, float]) -> float:
+    """Avalia uma expressão matemática via AST seguro (sem eval arbitrário)."""
+    if not isinstance(expression, str) or not expression.strip():
+        raise ValueError("Expressão simbólica vazia.")
+    try:
+        tree = ast.parse(expression.strip(), mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"Sintaxe inválida na expressão: {exc}") from exc
+
+    def _eval_node(node: ast.AST) -> float:
+        if isinstance(node, ast.Expression):
+            return _eval_node(node.body)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                raise ValueError("Constante não numérica na expressão.")
+            val = float(node.value)
+            if not math.isfinite(val):
+                raise ValueError("Constante não finita na expressão.")
+            return val
+        if isinstance(node, ast.Name):
+            if node.id not in env:
+                raise ValueError(f"Variável ou parâmetro desconhecido: {node.id}")
+            val = float(env[node.id])
+            if not math.isfinite(val):
+                raise ValueError(f"Valor não finito para '{node.id}'.")
+            return val
+        if isinstance(node, ast.UnaryOp):
+            operand = _eval_node(node.operand)
+            if isinstance(node.op, ast.UAdd):
+                return +operand
+            if isinstance(node.op, ast.USub):
+                return -operand
+            raise ValueError("Operador unário não permitido.")
+        if isinstance(node, ast.BinOp):
+            left = _eval_node(node.left)
+            right = _eval_node(node.right)
+            if isinstance(node.op, ast.Add):
+                result = left + right
+            elif isinstance(node.op, ast.Sub):
+                result = left - right
+            elif isinstance(node.op, ast.Mult):
+                result = left * right
+            elif isinstance(node.op, ast.Div):
+                if abs(right) < 1e-15:
+                    raise ValueError("Divisão por zero na avaliação da expressão.")
+                result = left / right
+            elif isinstance(node.op, ast.Pow):
+                if left < 0 and not float(right).is_integer():
+                    raise ValueError("Potência fracionária de base negativa.")
+                result = left**right
+            else:
+                raise ValueError("Operador binário não permitido.")
+            if not math.isfinite(result):
+                raise ValueError("Resultado numérico não finito.")
+            return float(result)
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in _SAFE_MATH_FUNCS:
+                raise ValueError("Chamada de função não permitida na expressão.")
+            if len(node.args) != 1 or node.keywords:
+                raise ValueError("Funções matemáticas devem receber exatamente 1 argumento.")
+            arg_val = _eval_node(node.args[0])
+            result = float(_SAFE_MATH_FUNCS[node.func.id](arg_val))
+            if not math.isfinite(result):
+                raise ValueError("Resultado de função matemática não finito.")
+            return result
+        raise ValueError(f"Nó AST não permitido na expressão: {type(node).__name__}")
+
+    result = _eval_node(tree)
+    if not math.isfinite(result):
+        raise ValueError("Expressão produziu valor não finito.")
+    return result
+
+
+def _solve_linear_system(matrix: list[list[float]], rhs: list[float]) -> list[float] | None:
+    """Resolve Ax = b via eliminação gaussiana com pivoteamento parcial."""
+    n = len(rhs)
+    aug = [row[:] + [rhs[i]] for i, row in enumerate(matrix)]
+    for col in range(n):
+        pivot_row = max(range(col, n), key=lambda r: abs(aug[r][col]))
+        if abs(aug[pivot_row][col]) < 1e-12:
+            return None
+        if pivot_row != col:
+            aug[col], aug[pivot_row] = aug[pivot_row], aug[col]
+        pivot = aug[col][col]
+        for j in range(col, n + 1):
+            aug[col][j] /= pivot
+        for row in range(n):
+            if row == col:
+                continue
+            factor = aug[row][col]
+            if factor != 0.0:
+                for j in range(col, n + 1):
+                    aug[row][j] -= factor * aug[col][j]
+    solution = [aug[i][n] for i in range(n)]
+    if any(not math.isfinite(val) for val in solution):
+        return None
+    return solution
+
+
+def _fit_ols(design_rows: Sequence[Sequence[float]], ys: Sequence[float]) -> list[float] | None:
+    """Ajusta mínimos quadrados ordinários determinísticos para matriz de projeto pequena."""
+    if not design_rows or len(design_rows) != len(ys):
+        return None
+    p = len(design_rows[0])
+    xtx = [[0.0 for _ in range(p)] for _ in range(p)]
+    xty = [0.0 for _ in range(p)]
+    for row, y in zip(design_rows, ys, strict=True):
+        for i in range(p):
+            xty[i] += row[i] * y
+            for j in range(p):
+                xtx[i][j] += row[i] * row[j]
+    return _solve_linear_system(xtx, xty)
+
+
+# =============================================================================
+# Estruturas de Dados Imutáveis (Contratos)
+# =============================================================================
+
+
+@dataclass(frozen=True)
+class HypothesisSpec:
+    """Especificação auditável de uma hipótese científica falsificável (RC-M05)."""
+
+    hypothesis_id: str
+    statement: str
+    variables: tuple[str, ...]
+    falsification_criteria: tuple[str, ...]
+    predicted_observable: str
+    prior_rationale: str = ""
+    domain_bounds: tuple[tuple[str, float, float], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.hypothesis_id, str) or not self.hypothesis_id.strip():
+            raise NonFalsifiableHypothesisError("hypothesis_id deve ser uma string não vazia.")
+        if not isinstance(self.statement, str) or not self.statement.strip():
+            raise NonFalsifiableHypothesisError("statement deve ser uma string não vazia.")
+        if not isinstance(self.predicted_observable, str) or not self.predicted_observable.strip():
+            raise NonFalsifiableHypothesisError(
+                "predicted_observable deve declarar observável predito não vazio."
+            )
+        if not self.falsification_criteria:
+            raise NonFalsifiableHypothesisError(
+                f"Hipótese '{self.hypothesis_id}' rejeitada fail-closed: "
+                "falsification_criteria explícito e não vazio é obrigatório (RC-I08)."
+            )
+        for criterion in self.falsification_criteria:
+            if not isinstance(criterion, str) or not criterion.strip():
+                raise NonFalsifiableHypothesisError(
+                    f"Hipótese '{self.hypothesis_id}' rejeitada fail-closed: "
+                    "critério de falsificação vazio não é permitido (RC-I08)."
+                )
+        for var_name, low, high in self.domain_bounds:
+            if not var_name.strip() or not math.isfinite(low) or not math.isfinite(high):
+                raise NonFalsifiableHypothesisError("domain_bounds contém valores inválidos.")
+            if low >= high:
+                raise NonFalsifiableHypothesisError(
+                    f"domain_bounds inválido para '{var_name}': limite inferior >= superior."
+                )
+
+
+@dataclass(frozen=True)
+class HypothesisEvaluation:
+    """Resultado auditável da avaliação de uma hipótese frente a dados (RC-M05)."""
+
+    hypothesis_id: str
+    falsified: bool
+    rmse: float
+    evidence_summary: str
+
+
+@dataclass(frozen=True)
+class CausalGraph:
+    """Grafo causal dirigido acíclico (DAG) validado fail-closed (RC-M07)."""
+
+    nodes: frozenset[str]
+    edges: frozenset[tuple[str, str]]
+
+    def __post_init__(self) -> None:
+        if not self.nodes:
+            raise CausalCycleError("Grafo causal deve conter ao menos um nó.")
+        for node in self.nodes:
+            if not isinstance(node, str) or not node.strip():
+                raise CausalCycleError("Todos os nós do grafo causal devem ser strings não vazias.")
+        for src, dst in self.edges:
+            if src not in self.nodes or dst not in self.nodes:
+                raise CausalCycleError(
+                    f"Aresta ({src!r} -> {dst!r}) referencia nó ausente em nodes."
+                )
+            if src == dst:
+                raise CausalCycleError(f"Auto-laço detectado no nó '{src}' (viola DAG acíclico).")
+
+        # Validação de aciclicidade via ordenação topológica de Kahn
+        indegree: dict[str, int] = {node: 0 for node in self.nodes}
+        adjacency: dict[str, list[str]] = {node: [] for node in self.nodes}
+        for src, dst in self.edges:
+            adjacency[src].append(dst)
+            indegree[dst] += 1
+
+        queue = deque(sorted(node for node, deg in indegree.items() if deg == 0))
+        visited = 0
+        while queue:
+            current = queue.popleft()
+            visited += 1
+            for nxt in sorted(adjacency[current]):
+                indegree[nxt] -= 1
+                if indegree[nxt] == 0:
+                    queue.append(nxt)
+
+        if visited != len(self.nodes):
+            raise CausalCycleError(
+                "Ciclo detectado no grafo causal: apenas DAGs acíclicos são aceitos (RC-I07)."
+            )
+
+    def parents(self, node: str) -> frozenset[str]:
+        return frozenset(src for src, dst in self.edges if dst == node)
+
+    def children(self, node: str) -> frozenset[str]:
+        return frozenset(dst for src, dst in self.edges if src == node)
+
+    def descendants(self, node: str) -> frozenset[str]:
+        found: set[str] = set()
+        stack = list(self.children(node))
+        while stack:
+            current = stack.pop()
+            if current not in found:
+                found.add(current)
+                stack.extend(self.children(current))
+        return frozenset(found)
+
+    def ancestors(self, node: str) -> frozenset[str]:
+        found: set[str] = set()
+        stack = list(self.parents(node))
+        while stack:
+            current = stack.pop()
+            if current not in found:
+                found.add(current)
+                stack.extend(self.parents(current))
+        return frozenset(found)
+
+    def backdoor_paths(self, treatment: str, outcome: str) -> tuple[tuple[str, ...], ...]:
+        """Retorna todos os caminhos simples não-direcionados iniciados por seta em treatment."""
+        undirected: dict[str, list[str]] = {node: [] for node in self.nodes}
+        for src, dst in self.edges:
+            undirected[src].append(dst)
+            undirected[dst].append(src)
+        for node in undirected:
+            undirected[node].sort()
+
+        paths: list[tuple[str, ...]] = []
+        # Um caminho backdoor entre X e Y começa necessariamente por X <- p (p é pai de X)
+        for parent in sorted(self.parents(treatment)):
+            stack: list[tuple[str, list[str]]] = [(parent, [treatment, parent])]
+            while stack:
+                current, path = stack.pop()
+                if current == outcome:
+                    paths.append(tuple(path))
+                    continue
+                for neighbor in undirected[current]:
+                    if neighbor not in path:
+                        stack.append((neighbor, path + [neighbor]))
+        paths.sort()
+        return tuple(paths)
+
+
+@dataclass(frozen=True)
+class CausalQuery:
+    """Consulta causal explícita separando P(Y|X) de P(Y|do(X)) (RC-M07)."""
+
+    treatment: str
+    outcome: str
+    kind: CausalQueryKind
+    adjustment_set: frozenset[str] = field(default_factory=frozenset)
+
+
+@dataclass(frozen=True)
+class CausalAnalysisResult:
+    """Resultado da análise semântica e de identificabilidade causal (RC-M07)."""
+
+    query: CausalQuery
+    identifiable: bool
+    valid_adjustment_set: frozenset[str]
+    open_backdoor_paths: tuple[tuple[str, ...], ...]
+    estimand: str
+    rationale: str
+
+
+@dataclass(frozen=True)
+class CandidateModel:
+    """Modelo candidato simbólico avaliado na busca multiobjetivo (RC-M08)."""
+
+    model_id: str
+    family: str
+    expression: str
+    parameters: tuple[tuple[str, float], ...]
+    mse: float
+    complexity: int
+    backend: str
+
+    def predict(self, x: float) -> float:
+        """Avalia o modelo candidato no ponto x usando o avaliador AST seguro."""
+        return _evaluate_expression(self.expression, {"x": float(x)})
+
+
+@dataclass(frozen=True)
+class DiscoveryResult:
+    """Resultado auditável de descoberta simbólica com fronteira de Pareto (RC-M08)."""
+
+    backend: str
+    all_candidates: tuple[CandidateModel, ...]
+    pareto_frontier: tuple[CandidateModel, ...]
+    best_model: CandidateModel
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """Especificação de modelo para compilação verificada e execução (RC-M09/RC-M10)."""
+
+    model_id: str
+    name: str
+    expression: str
+    input_var: str = "x"
+    output_var: str = "y"
+    parameters: tuple[tuple[str, float], ...] = ()
+    domain_min: float = -10.0
+    domain_max: float = 10.0
+    reference_samples: tuple[tuple[float, float], ...] = ()
+    max_verification_error: float = 1e-3
+    min_validation_coverage: float = 0.8
+    uncertainty_band: float = 0.05
+    qubits: int = 2
+
+
+@dataclass(frozen=True)
+class VVUQReport:
+    """Relatório de Verificação, Validação e Quantificação de Incerteza (RC-M09)."""
+
+    verification_error: float
+    validation_coverage: float
+    uncertainty_band: float
+    status: VVUQStatus
+    details: str
+
+
+@dataclass(frozen=True)
+class TransformationReceipt:
+    """Recibo criptográfico e VVUQ da compilação de um modelo (RC-M09)."""
+
+    model_id: str
+    target: CompilationTarget
+    source_digest_sha256: str
+    artifact_digest_sha256: str
+    vvuq_report: VVUQReport
+    compiled_at_utc: str
+
+
+@dataclass(frozen=True)
+class CompiledArtifact:
+    """Artefato compilado acompanhado de seu TransformationReceipt (RC-M09)."""
+
+    target: CompilationTarget
+    filename: str
+    payload: str
+    receipt: TransformationReceipt
+
+
+@dataclass(frozen=True)
+class ActionGateAuthorization:
+    """Contrato explícito de autorização física externa pelo ActionGate (RC-M10)."""
+
+    token_id: str
+    scope: str
+    expires_at_utc: str
+    signature_sha256: str
+    approved_by: str
+
+
+@dataclass(frozen=True)
+class ExecutionResult:
+    """Resultado auditável de simulação ou execução física autorizada (RC-M10)."""
+
+    execution_id: str
+    mode: ExecutionMode
+    epistemic_category: str
+    is_synthetic: bool
+    outputs: tuple[tuple[float, float], ...]
+    authorization_token_id: str | None
+    action_gate_role: str
+    executed_at_utc: str
+
+
+# =============================================================================
+# Protocolos Públicos (Interfaces RC-M05, RC-M07..RC-M10)
+# =============================================================================
+
+
+@runtime_checkable
+class HypothesisGeneratorProtocol(Protocol):
+    """Interface pública do gerador auditável de hipóteses concorrentes (RC-M05)."""
+
+    def register(self, spec: HypothesisSpec) -> HypothesisSpec: ...
+
+    def generate_competing(
+        self,
+        specs: Sequence[HypothesisSpec],
+    ) -> tuple[HypothesisSpec, ...]: ...
+
+    def list_hypotheses(self) -> tuple[HypothesisSpec, ...]: ...
+
+
+@runtime_checkable
+class CausalAnalyzerProtocol(Protocol):
+    """Interface pública do analisador semântico e causal (RC-M07)."""
+
+    def analyze(self, graph: CausalGraph, query: CausalQuery) -> CausalAnalysisResult: ...
+
+    def find_minimal_backdoor_sets(
+        self,
+        graph: CausalGraph,
+        treatment: str,
+        outcome: str,
+    ) -> tuple[frozenset[str], ...]: ...
+
+
+@runtime_checkable
+class SymbolicDiscoveryBackendProtocol(Protocol):
+    """Interface pública de adaptador de backend simbólico (RC-M08)."""
+
+    def is_available(self) -> bool: ...
+
+    @property
+    def backend_name(self) -> str: ...
+
+
+@runtime_checkable
+class ModelDiscoveryProtocol(Protocol):
+    """Interface pública de descoberta simbólica multiobjetivo (RC-M08)."""
+
+    def discover(self, dataset: Sequence[tuple[float, float]]) -> DiscoveryResult: ...
+
+
+@runtime_checkable
+class VerifiedCompilerProtocol(Protocol):
+    """Interface pública do motor de compilação verificada VVUQ (RC-M09)."""
+
+    def compile(
+        self,
+        model_spec: ModelSpec,
+        target: CompilationTarget,
+    ) -> CompiledArtifact: ...
+
+
+@runtime_checkable
+class ExecutionEngineProtocol(Protocol):
+    """Interface pública do motor de execução e experimentos fail-closed (RC-M10)."""
+
+    def verify_authorization(
+        self,
+        authorization: ActionGateAuthorization | None,
+        required_scope: str,
+        *,
+        now_utc: datetime | None = None,
+    ) -> None: ...
+
+    def execute(
+        self,
+        model_spec: ModelSpec,
+        inputs: Sequence[float],
+        mode: ExecutionMode,
+        *,
+        authorization: ActionGateAuthorization | None = None,
+        required_scope: str = "",
+        now_utc: datetime | None = None,
+        artifact: CompiledArtifact | None = None,
+        physical_executor: Callable[[ModelSpec, Sequence[float]], Sequence[tuple[float, float]]]
+        | None = None,
+    ) -> ExecutionResult: ...
+
+
+# =============================================================================
+# RC-M05: Hypothesis Generator (RC-I08)
+# =============================================================================
+
+
+class HypothesisGenerator:
+    """Gerador e registro auditável de hipóteses concorrentes falsificáveis (RC-M05)."""
+
+    def __init__(self) -> None:
+        self._hypotheses: dict[str, HypothesisSpec] = {}
+
+    def register(self, spec: HypothesisSpec) -> HypothesisSpec:
+        if not isinstance(spec, HypothesisSpec):
+            raise NonFalsifiableHypothesisError("spec deve ser uma instância de HypothesisSpec.")
+        if not spec.falsification_criteria or any(
+            not c.strip() for c in spec.falsification_criteria
+        ):
+            raise NonFalsifiableHypothesisError(
+                f"Hipótese '{spec.hypothesis_id}' sem falsification_criteria válido (RC-I08)."
+            )
+        if spec.hypothesis_id in self._hypotheses:
+            raise NonFalsifiableHypothesisError(
+                f"Hipótese duplicada '{spec.hypothesis_id}' não permitida no registro auditável."
+            )
+        self._hypotheses[spec.hypothesis_id] = spec
+        return spec
+
+    def propose(
+        self,
+        *,
+        hypothesis_id: str,
+        statement: str,
+        variables: Sequence[str],
+        falsification_criteria: Sequence[str],
+        predicted_observable: str,
+        prior_rationale: str = "",
+        domain_bounds: Sequence[tuple[str, float, float]] = (),
+    ) -> HypothesisSpec:
+        spec = HypothesisSpec(
+            hypothesis_id=hypothesis_id,
+            statement=statement,
+            variables=tuple(variables),
+            falsification_criteria=tuple(falsification_criteria),
+            predicted_observable=predicted_observable,
+            prior_rationale=prior_rationale,
+            domain_bounds=tuple(domain_bounds),
+        )
+        return self.register(spec)
+
+    def generate_competing(
+        self,
+        specs: Sequence[HypothesisSpec],
+    ) -> tuple[HypothesisSpec, ...]:
+        if not specs:
+            raise NonFalsifiableHypothesisError(
+                "É necessário fornecer ao menos uma hipótese falsificável."
+            )
+        # Valida todas antes de registrar qualquer uma (atomicidade fail-closed)
+        seen_ids: set[str] = set()
+        for spec in specs:
+            if not isinstance(spec, HypothesisSpec):
+                raise NonFalsifiableHypothesisError("Todas as entradas devem ser HypothesisSpec.")
+            if spec.hypothesis_id in self._hypotheses or spec.hypothesis_id in seen_ids:
+                raise NonFalsifiableHypothesisError(
+                    f"Hipótese duplicada detectada no lote: '{spec.hypothesis_id}'."
+                )
+            seen_ids.add(spec.hypothesis_id)
+
+        registered = tuple(self.register(spec) for spec in specs)
+        return registered
+
+    def list_hypotheses(self) -> tuple[HypothesisSpec, ...]:
+        return tuple(self._hypotheses.values())
+
+    def evaluate_competing(
+        self,
+        observations: Sequence[tuple[float, float]],
+        evaluators: Mapping[str, Callable[[float], float]],
+        *,
+        tolerance: float = 0.1,
+    ) -> tuple[HypothesisEvaluation, ...]:
+        if not observations:
+            raise ValueError("observations não pode ser vazio.")
+        if tolerance < 0.0 or not math.isfinite(tolerance):
+            raise ValueError("tolerance deve ser finito e não negativo.")
+
+        results: list[HypothesisEvaluation] = []
+        for hypothesis_id, spec in self._hypotheses.items():
+            if hypothesis_id not in evaluators:
+                continue
+            fn = evaluators[hypothesis_id]
+            sq_errors: list[float] = []
+            for x_val, y_obs in observations:
+                y_pred = float(fn(float(x_val)))
+                if not math.isfinite(y_pred):
+                    raise ValueError(f"Avaliador da hipótese '{hypothesis_id}' gerou não finito.")
+                sq_errors.append((y_pred - float(y_obs)) ** 2)
+            rmse = math.sqrt(sum(sq_errors) / len(sq_errors))
+            falsified = rmse > tolerance
+            summary = (
+                f"RMSE={rmse:.6g} {'>' if falsified else '<='} tolerância={tolerance:.6g}; "
+                f"critérios={len(spec.falsification_criteria)}"
+            )
+            results.append(
+                HypothesisEvaluation(
+                    hypothesis_id=hypothesis_id,
+                    falsified=falsified,
+                    rmse=rmse,
+                    evidence_summary=summary,
+                )
+            )
+        results.sort(key=lambda item: (item.falsified, item.rmse, item.hypothesis_id))
+        return tuple(results)
+
+
+# =============================================================================
+# RC-M07: Semantic & Causal Analyzer (RC-I07)
+# =============================================================================
+
+
+class CausalAnalyzer:
+    """Analisador semântico e causal com verificação do critério backdoor (RC-M07)."""
+
+    @staticmethod
+    def _is_path_blocked(
+        graph: CausalGraph,
+        path: tuple[str, ...],
+        adjustment_set: frozenset[str],
+    ) -> bool:
+        """Verifica se um caminho simples está d-separado (bloqueado) por adjustment_set."""
+        if len(path) < 3:
+            return False
+        edges = graph.edges
+        for idx in range(1, len(path) - 1):
+            left = path[idx - 1]
+            mid = path[idx]
+            right = path[idx + 1]
+            is_collider = (left, mid) in edges and (right, mid) in edges
+            if is_collider:
+                # Colisor bloqueia o caminho sse nem o nó nem seus descendentes estiverem em Z
+                mid_and_desc = graph.descendants(mid) | {mid}
+                if adjustment_set.isdisjoint(mid_and_desc):
+                    return True
+            else:
+                # Cadeia ou garfo bloqueia o caminho sse mid estiver em Z
+                if mid in adjustment_set:
+                    return True
+        return False
+
+    def analyze(self, graph: CausalGraph, query: CausalQuery) -> CausalAnalysisResult:
+        treatment = query.treatment
+        outcome = query.outcome
+        if treatment not in graph.nodes or outcome not in graph.nodes:
+            raise CausalConflationError(
+                f"Nós da consulta ({treatment!r}, {outcome!r}) devem existir no grafo causal."
+            )
+        if treatment == outcome:
+            raise CausalConflationError("treatment e outcome devem ser nós distintos.")
+
+        unknown_adj = query.adjustment_set - graph.nodes
+        if unknown_adj:
+            raise CausalConflationError(
+                f"adjustment_set contém nós inexistentes no grafo: {sorted(unknown_adj)}."
+            )
+
+        backdoor_paths = graph.backdoor_paths(treatment, outcome)
+        open_paths = tuple(
+            path
+            for path in backdoor_paths
+            if not self._is_path_blocked(graph, path, query.adjustment_set)
+        )
+
+        if query.kind is CausalQueryKind.OBSERVATIONAL:
+            cond_vars = [treatment, *sorted(query.adjustment_set)]
+            estimand = f"P({outcome}|{','.join(cond_vars)})"
+            rationale = (
+                "Consulta observacional P(Y|X) aceita sem alegação causal intervencionista."
+                if not open_paths
+                else (
+                    "Consulta observacional P(Y|X) registrada com "
+                    f"{len(open_paths)} caminho(s) backdoor aberto(s); "
+                    "não equivalente a P(Y|do(X))."
+                )
+            )
+            return CausalAnalysisResult(
+                query=query,
+                identifiable=True,
+                valid_adjustment_set=query.adjustment_set,
+                open_backdoor_paths=open_paths,
+                estimand=estimand,
+                rationale=rationale,
+            )
+
+        # Consulta INTERVENTIONAL: P(Y|do(X)) — aplica critério backdoor estrito fail-closed
+        if treatment in query.adjustment_set or outcome in query.adjustment_set:
+            raise CausalConflationError(
+                "Conjunto de ajuste inválido: treatment e outcome não podem integrar adjustment_set."
+            )
+
+        descendants_of_x = graph.descendants(treatment)
+        forbidden_descendants = query.adjustment_set & descendants_of_x
+        if forbidden_descendants:
+            raise CausalConflationError(
+                "Conjunto de ajuste viola critério backdoor por conter descendente(s) "
+                f"de '{treatment}': {sorted(forbidden_descendants)}."
+            )
+
+        if open_paths:
+            formatted_paths = "; ".join(" - ".join(p) for p in open_paths)
+            raise CausalConflationError(
+                f"Conflação causal bloqueada fail-closed (RC-I07): P({outcome}|{treatment}) "
+                f"não identifica P({outcome}|do({treatment})) devido a caminho(s) backdoor "
+                f"aberto(s): {formatted_paths}."
+            )
+
+        if query.adjustment_set:
+            adj_str = ",".join(sorted(query.adjustment_set))
+            estimand = (
+                f"P({outcome}|do({treatment})) = "
+                f"sum_{{{adj_str}}} P({outcome}|{treatment},{adj_str})P({adj_str})"
+            )
+            rationale = (
+                f"Efeito intervencionista identificável pelo critério backdoor "
+                f"ajustando por {{{adj_str}}}."
+            )
+        else:
+            estimand = f"P({outcome}|do({treatment})) = P({outcome}|{treatment})"
+            rationale = (
+                "Nenhum caminho backdoor aberto; efeito intervencionista identificável "
+                "sem ajuste adicional."
+            )
+
+        return CausalAnalysisResult(
+            query=query,
+            identifiable=True,
+            valid_adjustment_set=query.adjustment_set,
+            open_backdoor_paths=(),
+            estimand=estimand,
+            rationale=rationale,
+        )
+
+    def assert_interventional_identifiable(
+        self,
+        graph: CausalGraph,
+        treatment: str,
+        outcome: str,
+        *,
+        adjustment_set: frozenset[str] = frozenset(),
+    ) -> CausalAnalysisResult:
+        query = CausalQuery(
+            treatment=treatment,
+            outcome=outcome,
+            kind=CausalQueryKind.INTERVENTIONAL,
+            adjustment_set=adjustment_set,
+        )
+        return self.analyze(graph, query)
+
+    def find_minimal_backdoor_sets(
+        self,
+        graph: CausalGraph,
+        treatment: str,
+        outcome: str,
+    ) -> tuple[frozenset[str], ...]:
+        if treatment not in graph.nodes or outcome not in graph.nodes or treatment == outcome:
+            raise CausalConflationError("treatment e outcome inválidos para busca backdoor.")
+        forbidden = graph.descendants(treatment) | {treatment, outcome}
+        candidates = sorted(graph.nodes - forbidden)
+        backdoor_paths = graph.backdoor_paths(treatment, outcome)
+
+        minimal_sets: list[frozenset[str]] = []
+        for size in range(len(candidates) + 1):
+            for combo in itertools.combinations(candidates, size):
+                z_set = frozenset(combo)
+                if any(existing < z_set for existing in minimal_sets):
+                    continue
+                if all(self._is_path_blocked(graph, path, z_set) for path in backdoor_paths):
+                    minimal_sets.append(z_set)
+        return tuple(minimal_sets)
+
+
+# =============================================================================
+# RC-M08: Model Discovery & Optimization (RC-I09)
+# =============================================================================
+
+
+class PySRAdapter:
+    """Adaptador opcional lazy para PySR com fallback determinístico em stdlib (RC-M08)."""
+
+    def __init__(self, *, prefer_pysr: bool = True) -> None:
+        self._prefer_pysr = prefer_pysr
+
+    def is_available(self) -> bool:
+        return importlib.util.find_spec("pysr") is not None
+
+    @property
+    def backend_name(self) -> str:
+        if self._prefer_pysr and self.is_available():
+            return "pysr"
+        return "deterministic_symbolic"
+
+    def discover_candidates(
+        self,
+        dataset: Sequence[tuple[float, float]],
+    ) -> tuple[CandidateModel, ...]:
+        if self.backend_name != "pysr":
+            return ()
+        # Importação lazy apenas quando pysr está efetivamente instalado e habilitado
+        import pysr  # type: ignore[import-not-found]
+
+        xs = [[float(x)] for x, _ in dataset]
+        ys = [float(y) for _, y in dataset]
+        regressor = pysr.PySRRegressor(
+            niterations=5,
+            binary_operators=["+", "-", "*", "/"],
+            progress=False,
+            verbosity=0,
+            random_state=42,
+            deterministic=True,
+            parallelism="serial",
+        )
+        regressor.fit(xs, ys)
+        candidates: list[CandidateModel] = []
+        equations = getattr(regressor, "equations_", None)
+        if equations is not None:
+            for idx, row in equations.iterrows():
+                expr = str(row["equation"]).replace("x0", "x")
+                loss = float(row["loss"])
+                complexity = int(row["complexity"])
+                candidates.append(
+                    CandidateModel(
+                        model_id=f"pysr_{idx}",
+                        family="pysr",
+                        expression=expr,
+                        parameters=(),
+                        mse=loss,
+                        complexity=complexity,
+                        backend="pysr",
+                    )
+                )
+        return tuple(candidates)
+
+
+class SymbolicModelDiscovery:
+    """Motor de descoberta simbólica determinística com fronteira de Pareto (RC-M08)."""
+
+    def __init__(self, *, pysr_adapter: PySRAdapter | None = None) -> None:
+        self._pysr_adapter = pysr_adapter if pysr_adapter is not None else PySRAdapter()
+
+    @staticmethod
+    def _validate_dataset(
+        dataset: Sequence[tuple[float, float]],
+    ) -> tuple[list[float], list[float]]:
+        if len(dataset) < 2:
+            raise ValueError("dataset deve conter pelo menos 2 pares (x, y).")
+        xs: list[float] = []
+        ys: list[float] = []
+        for x_val, y_val in dataset:
+            xf = float(x_val)
+            yf = float(y_val)
+            if not math.isfinite(xf) or not math.isfinite(yf):
+                raise ValueError("dataset contém valores não finitos.")
+            xs.append(xf)
+            ys.append(yf)
+        return xs, ys
+
+    @staticmethod
+    def _compute_mse(xs: Sequence[float], ys: Sequence[float], expression: str) -> float:
+        errors = [
+            (_evaluate_expression(expression, {"x": x}) - y) ** 2
+            for x, y in zip(xs, ys, strict=True)
+        ]
+        return sum(errors) / len(errors)
+
+    @staticmethod
+    def _build_poly_expression(terms: Sequence[tuple[float, str]]) -> tuple[str, int]:
+        """Formata expressão polinomial canônica e retorna (expressão, complexidade)."""
+        parts: list[str] = []
+        complexity = 0
+        for coeff, basis in terms:
+            if abs(coeff) < 1e-9:
+                continue
+            c_str = _format_coeff(abs(coeff))
+            sign = "-" if coeff < 0 else "+"
+            if basis == "1":
+                term_text = c_str
+                term_cost = 1
+            elif basis == "x":
+                term_text = f"{c_str} * x"
+                term_cost = 2
+            elif basis == "x**2":
+                term_text = f"{c_str} * x**2"
+                term_cost = 3
+            elif basis == "x**3":
+                term_text = f"{c_str} * x**3"
+                term_cost = 4
+            elif basis == "1/x":
+                term_text = f"{c_str} / x"
+                term_cost = 3
+            else:
+                term_text = f"{c_str} * {basis}"
+                term_cost = 3
+
+            if not parts:
+                parts.append(f"-{term_text}" if sign == "-" else term_text)
+                complexity += term_cost
+            else:
+                parts.append(f"{sign} {term_text}")
+                complexity += term_cost + 1
+
+        if not parts:
+            return "0.0", 1
+        return " ".join(parts), complexity
+
+    @staticmethod
+    def _compute_pareto_frontier(
+        candidates: Sequence[CandidateModel],
+    ) -> tuple[CandidateModel, ...]:
+        """Seleciona fronteira de Pareto não-dominada (minimiza complexity e mse)."""
+        ordered = sorted(candidates, key=lambda c: (c.complexity, c.mse, c.model_id))
+        frontier: list[CandidateModel] = []
+        best_mse_so_far = math.inf
+        eps = 1e-12
+        for candidate in ordered:
+            if candidate.mse < best_mse_so_far - eps:
+                frontier.append(candidate)
+                best_mse_so_far = candidate.mse
+        return tuple(frontier)
+
+    def _fit_deterministic_candidates(
+        self,
+        xs: Sequence[float],
+        ys: Sequence[float],
+    ) -> list[CandidateModel]:
+        candidates: list[CandidateModel] = []
+        backend = "deterministic_symbolic"
+
+        # 1. Constante: y = c0
+        mean_y = sum(ys) / len(ys)
+        expr_const = _format_coeff(mean_y)
+        candidates.append(
+            CandidateModel(
+                model_id="cand_constant",
+                family="constant",
+                expression=expr_const,
+                parameters=(("c0", mean_y),),
+                mse=self._compute_mse(xs, ys, expr_const),
+                complexity=1,
+                backend=backend,
+            )
+        )
+
+        # 2. Linear: y = a * x + b
+        linear_coeffs = _fit_ols([[x, 1.0] for x in xs], ys)
+        if linear_coeffs is not None:
+            a_val, b_val = linear_coeffs
+            expr_lin, comp_lin = self._build_poly_expression([(a_val, "x"), (b_val, "1")])
+            candidates.append(
+                CandidateModel(
+                    model_id="cand_linear",
+                    family="linear",
+                    expression=expr_lin,
+                    parameters=(("a", a_val), ("b", b_val)),
+                    mse=self._compute_mse(xs, ys, expr_lin),
+                    complexity=max(comp_lin, 2),
+                    backend=backend,
+                )
+            )
+
+        # 3. Quadrática pura: y = a * x**2 + c
+        quad_pure_coeffs = _fit_ols([[x * x, 1.0] for x in xs], ys)
+        if quad_pure_coeffs is not None:
+            a_val, c_val = quad_pure_coeffs
+            expr_qp, comp_qp = self._build_poly_expression([(a_val, "x**2"), (c_val, "1")])
+            candidates.append(
+                CandidateModel(
+                    model_id="cand_quadratic_pure",
+                    family="quadratic_pure",
+                    expression=expr_qp,
+                    parameters=(("a", a_val), ("c", c_val)),
+                    mse=self._compute_mse(xs, ys, expr_qp),
+                    complexity=max(comp_qp, 3),
+                    backend=backend,
+                )
+            )
+
+        # 4. Quadrática completa: y = a * x**2 + b * x + c
+        quad_coeffs = _fit_ols([[x * x, x, 1.0] for x in xs], ys)
+        if quad_coeffs is not None:
+            a_val, b_val, c_val = quad_coeffs
+            expr_q, comp_q = self._build_poly_expression(
+                [(a_val, "x**2"), (b_val, "x"), (c_val, "1")]
+            )
+            candidates.append(
+                CandidateModel(
+                    model_id="cand_quadratic_full",
+                    family="quadratic",
+                    expression=expr_q,
+                    parameters=(("a", a_val), ("b", b_val), ("c", c_val)),
+                    mse=self._compute_mse(xs, ys, expr_q),
+                    complexity=max(comp_q, 6),
+                    backend=backend,
+                )
+            )
+
+        # 5. Cúbica: y = a * x**3 + b * x**2 + c * x + d
+        if len(xs) >= 4:
+            cubic_coeffs = _fit_ols([[x**3, x * x, x, 1.0] for x in xs], ys)
+            if cubic_coeffs is not None:
+                a_val, b_val, c_val, d_val = cubic_coeffs
+                expr_c, comp_c = self._build_poly_expression(
+                    [(a_val, "x**3"), (b_val, "x**2"), (c_val, "x"), (d_val, "1")]
+                )
+                candidates.append(
+                    CandidateModel(
+                        model_id="cand_cubic",
+                        family="cubic",
+                        expression=expr_c,
+                        parameters=(("a", a_val), ("b", b_val), ("c", c_val), ("d", d_val)),
+                        mse=self._compute_mse(xs, ys, expr_c),
+                        complexity=max(comp_c, 8),
+                        backend=backend,
+                    )
+                )
+
+        # 6. Razão inversa: y = a / x + b (quando x != 0)
+        if all(abs(x) > 1e-12 for x in xs):
+            inv_coeffs = _fit_ols([[1.0 / x, 1.0] for x in xs], ys)
+            if inv_coeffs is not None:
+                a_val, b_val = inv_coeffs
+                expr_inv, comp_inv = self._build_poly_expression([(a_val, "1/x"), (b_val, "1")])
+                candidates.append(
+                    CandidateModel(
+                        model_id="cand_inverse",
+                        family="inverse",
+                        expression=expr_inv,
+                        parameters=(("a", a_val), ("b", b_val)),
+                        mse=self._compute_mse(xs, ys, expr_inv),
+                        complexity=max(comp_inv, 4),
+                        backend=backend,
+                    )
+                )
+
+        # 7. Lei de potência: y = a * x**p (quando x > 0 e y > 0)
+        if all(x > 0.0 for x in xs) and all(y > 0.0 for y in ys):
+            log_xs = [math.log(x) for x in xs]
+            log_ys = [math.log(y) for y in ys]
+            pow_coeffs = _fit_ols([[lx, 1.0] for lx in log_xs], log_ys)
+            if pow_coeffs is not None:
+                exponent, log_a = pow_coeffs
+                a_val = math.exp(log_a)
+                if math.isfinite(a_val) and math.isfinite(exponent):
+                    expr_pow = f"{_format_coeff(a_val)} * x**{_format_coeff(exponent)}"
+                    candidates.append(
+                        CandidateModel(
+                            model_id="cand_power_law",
+                            family="power_law",
+                            expression=expr_pow,
+                            parameters=(("a", a_val), ("p", exponent)),
+                            mse=self._compute_mse(xs, ys, expr_pow),
+                            complexity=4,
+                            backend=backend,
+                        )
+                    )
+
+        return candidates
+
+    def discover(self, dataset: Sequence[tuple[float, float]]) -> DiscoveryResult:
+        xs, ys = self._validate_dataset(dataset)
+        backend = self._pysr_adapter.backend_name
+        candidates: list[CandidateModel] = []
+        if backend == "pysr":
+            candidates.extend(self._pysr_adapter.discover_candidates(dataset))
+        candidates.extend(self._fit_deterministic_candidates(xs, ys))
+
+        if not candidates:
+            raise RealityCompilerError("Nenhuma candidata simbólica pôde ser ajustada.")
+
+        frontier = self._compute_pareto_frontier(candidates)
+        best_model = min(frontier, key=lambda c: (c.mse, c.complexity, c.model_id))
+        return DiscoveryResult(
+            backend=backend,
+            all_candidates=tuple(candidates),
+            pareto_frontier=frontier,
+            best_model=best_model,
+        )
+
+
+# =============================================================================
+# RC-M09: Verified Compilation Engine (RC-I10)
+# =============================================================================
+
+
+class VerifiedCompiler:
+    """Compilador verificado com relatório VVUQ e recibos criptográficos (RC-M09)."""
+
+    @staticmethod
+    def _validate_model_spec(model_spec: ModelSpec, target: CompilationTarget) -> None:
+        if not isinstance(model_spec.model_id, str) or not model_spec.model_id.strip():
+            raise CompilationVerificationError("model_id deve ser não vazio.")
+        if not isinstance(model_spec.name, str) or not _IDENT_RE.match(model_spec.name):
+            raise CompilationVerificationError(
+                f"Nome de modelo inválido '{model_spec.name}': use identificador válido."
+            )
+        if not _IDENT_RE.match(model_spec.input_var) or not _IDENT_RE.match(model_spec.output_var):
+            raise CompilationVerificationError("input_var e output_var devem ser identificadores.")
+        if model_spec.input_var == model_spec.output_var:
+            raise CompilationVerificationError("input_var e output_var devem ser distintos.")
+        if not math.isfinite(model_spec.domain_min) or not math.isfinite(model_spec.domain_max):
+            raise CompilationVerificationError("Limites de domínio devem ser finitos.")
+        if model_spec.domain_min >= model_spec.domain_max:
+            raise CompilationVerificationError(
+                "domain_min deve ser estritamente menor que domain_max."
+            )
+        if model_spec.max_verification_error < 0.0 or not math.isfinite(
+            model_spec.max_verification_error
+        ):
+            raise CompilationVerificationError("max_verification_error deve ser finito e >= 0.")
+        if not (0.0 <= model_spec.min_validation_coverage <= 1.0):
+            raise CompilationVerificationError("min_validation_coverage deve estar em [0.0, 1.0].")
+        if model_spec.uncertainty_band < 0.0 or not math.isfinite(model_spec.uncertainty_band):
+            raise CompilationVerificationError("uncertainty_band deve ser finito e >= 0.")
+        if (
+            target in {CompilationTarget.OPENQASM_3, CompilationTarget.QIR}
+            and model_spec.qubits < 1
+        ):
+            raise CompilationVerificationError("Alvos quânticos exigem qubits >= 1.")
+        for pname, pval in model_spec.parameters:
+            if not _IDENT_RE.match(pname) or not math.isfinite(pval):
+                raise CompilationVerificationError(f"Parâmetro inválido: {pname!r}={pval!r}.")
+
+    @staticmethod
+    def _eval_model(model_spec: ModelSpec, x_val: float) -> float:
+        env: dict[str, float] = {pname: float(pval) for pname, pval in model_spec.parameters}
+        env[model_spec.input_var] = float(x_val)
+        return _evaluate_expression(model_spec.expression, env)
+
+    def _run_vvuq(self, model_spec: ModelSpec) -> VVUQReport:
+        # 1. Verificação numérica em grade determinística dentro do domínio
+        steps = 11
+        span = model_spec.domain_max - model_spec.domain_min
+        grid = [model_spec.domain_min + (span * i) / (steps - 1) for i in range(steps)]
+        try:
+            grid_vals = [self._eval_model(model_spec, x_val) for x_val in grid]
+        except ValueError as exc:
+            failed = VVUQReport(
+                verification_error=math.inf,
+                validation_coverage=0.0,
+                uncertainty_band=model_spec.uncertainty_band,
+                status=VVUQStatus.FAILED,
+                details=f"Falha na avaliação numérica da expressão: {exc}",
+            )
+            raise CompilationVerificationError(failed.details, vvuq_report=failed) from exc
+
+        if any(not math.isfinite(v) for v in grid_vals):
+            failed = VVUQReport(
+                verification_error=math.inf,
+                validation_coverage=0.0,
+                uncertainty_band=model_spec.uncertainty_band,
+                status=VVUQStatus.FAILED,
+                details="Modelo produziu valores não finitos na grade de verificação.",
+            )
+            raise CompilationVerificationError(failed.details, vvuq_report=failed)
+
+        # 2. Validação frente a amostras de referência (quando fornecidas)
+        if model_spec.reference_samples:
+            sq_errors: list[float] = []
+            covered = 0
+            in_domain_total = 0
+            bound = model_spec.max_verification_error + model_spec.uncertainty_band
+            for x_ref, y_ref in model_spec.reference_samples:
+                if not math.isfinite(x_ref) or not math.isfinite(y_ref):
+                    failed = VVUQReport(
+                        verification_error=math.inf,
+                        validation_coverage=0.0,
+                        uncertainty_band=model_spec.uncertainty_band,
+                        status=VVUQStatus.FAILED,
+                        details="Amostra de referência contém valores não finitos.",
+                    )
+                    raise CompilationVerificationError(failed.details, vvuq_report=failed)
+                try:
+                    y_pred = self._eval_model(model_spec, x_ref)
+                except ValueError as exc:
+                    failed = VVUQReport(
+                        verification_error=math.inf,
+                        validation_coverage=0.0,
+                        uncertainty_band=model_spec.uncertainty_band,
+                        status=VVUQStatus.FAILED,
+                        details=f"Falha ao avaliar amostra de referência x={x_ref}: {exc}",
+                    )
+                    raise CompilationVerificationError(failed.details, vvuq_report=failed) from exc
+                abs_err = abs(y_pred - y_ref)
+                sq_errors.append(abs_err * abs_err)
+                in_domain = model_spec.domain_min <= x_ref <= model_spec.domain_max
+                if in_domain:
+                    in_domain_total += 1
+                    if abs_err <= bound:
+                        covered += 1
+            verification_error = math.sqrt(sum(sq_errors) / len(sq_errors))
+            validation_coverage = (
+                covered / len(model_spec.reference_samples) if in_domain_total > 0 else 0.0
+            )
+        else:
+            verification_error = 0.0
+            validation_coverage = 1.0
+
+        within_error = verification_error <= model_spec.max_verification_error
+        within_coverage = validation_coverage >= model_spec.min_validation_coverage
+        if not within_error or not within_coverage:
+            failed = VVUQReport(
+                verification_error=verification_error,
+                validation_coverage=validation_coverage,
+                uncertainty_band=model_spec.uncertainty_band,
+                status=VVUQStatus.FAILED,
+                details=(
+                    f"VVUQ fora de escopo: erro={verification_error:.6g} "
+                    f"(limite={model_spec.max_verification_error:.6g}), "
+                    f"cobertura={validation_coverage:.4f} "
+                    f"(mínimo={model_spec.min_validation_coverage:.4f})."
+                ),
+            )
+            raise CompilationVerificationError(failed.details, vvuq_report=failed)
+
+        return VVUQReport(
+            verification_error=verification_error,
+            validation_coverage=validation_coverage,
+            uncertainty_band=model_spec.uncertainty_band,
+            status=VVUQStatus.VERIFIED_IN_SCOPE,
+            details=(
+                f"VVUQ verificado no escopo [{model_spec.domain_min}, {model_spec.domain_max}]: "
+                f"erro={verification_error:.6g}, cobertura={validation_coverage:.4f}, "
+                f"banda_incerteza=+/-{model_spec.uncertainty_band:.6g}."
+            ),
+        )
+
+    @staticmethod
+    def _canonical_source_digest(model_spec: ModelSpec) -> str:
+        canonical = json.dumps(
+            {
+                "model_id": model_spec.model_id,
+                "name": model_spec.name,
+                "expression": model_spec.expression,
+                "input_var": model_spec.input_var,
+                "output_var": model_spec.output_var,
+                "parameters": [[k, v] for k, v in model_spec.parameters],
+                "domain_min": model_spec.domain_min,
+                "domain_max": model_spec.domain_max,
+                "reference_samples": [[x, y] for x, y in model_spec.reference_samples],
+                "max_verification_error": model_spec.max_verification_error,
+                "min_validation_coverage": model_spec.min_validation_coverage,
+                "uncertainty_band": model_spec.uncertainty_band,
+                "qubits": model_spec.qubits,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return _sha256_text(canonical)
+
+    def _emit_fmi_3_0_2(self, model_spec: ModelSpec, source_digest: str) -> tuple[str, str]:
+        root = ET.Element(
+            "fmiModelDescription",
+            attrib={
+                "fmiVersion": "3.0",
+                "modelName": model_spec.name,
+                "instantiationToken": source_digest[:32],
+                "description": f"Reality Compiler FMI 3.0.2 artifact for {model_spec.model_id}",
+            },
+        )
+        ET.SubElement(
+            root,
+            "CoSimulation",
+            attrib={
+                "modelIdentifier": model_spec.name,
+                "canHandleVariableCommunicationStepSize": "true",
+            },
+        )
+        mv = ET.SubElement(root, "ModelVariables")
+        ET.SubElement(
+            mv,
+            "Float64",
+            attrib={
+                "name": model_spec.input_var,
+                "valueReference": "1",
+                "causality": "input",
+                "variability": "continuous",
+                "start": str(model_spec.domain_min),
+            },
+        )
+        ET.SubElement(
+            mv,
+            "Float64",
+            attrib={
+                "name": model_spec.output_var,
+                "valueReference": "2",
+                "causality": "output",
+                "variability": "continuous",
+            },
+        )
+        for idx, (pname, pval) in enumerate(model_spec.parameters, start=3):
+            ET.SubElement(
+                mv,
+                "Float64",
+                attrib={
+                    "name": pname,
+                    "valueReference": str(idx),
+                    "causality": "parameter",
+                    "variability": "fixed",
+                    "start": str(pval),
+                },
+            )
+        ms = ET.SubElement(root, "ModelStructure")
+        ET.SubElement(ms, "Output", attrib={"valueReference": "2"})
+        xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        payload = xml_bytes.decode("utf-8")
+        # Valida integridade estrutural XML antes de retornar
+        ET.fromstring(payload)
+        return "modelDescription.xml", payload
+
+    def _emit_sed_ml(self, model_spec: ModelSpec) -> tuple[str, str]:
+        ns = "http://sed-ml.org/sed-ml/level1/version4"
+        root = ET.Element("sedML", attrib={"xmlns": ns, "level": "1", "version": "4"})
+        models = ET.SubElement(root, "listOfModels")
+        ET.SubElement(
+            models,
+            "model",
+            attrib={
+                "id": model_spec.model_id,
+                "name": model_spec.name,
+                "language": "urn:sedml:language:modelica",
+                "source": f"{model_spec.name}.mo",
+            },
+        )
+        sims = ET.SubElement(root, "listOfSimulations")
+        ET.SubElement(
+            sims,
+            "uniformTimeCourse",
+            attrib={
+                "id": "sim_1",
+                "initialTime": str(model_spec.domain_min),
+                "outputStartTime": str(model_spec.domain_min),
+                "outputEndTime": str(model_spec.domain_max),
+                "numberOfSteps": "100",
+            },
+        )
+        tasks = ET.SubElement(root, "listOfTasks")
+        ET.SubElement(
+            tasks,
+            "task",
+            attrib={
+                "id": "task_1",
+                "modelReference": model_spec.model_id,
+                "simulationReference": "sim_1",
+            },
+        )
+        dgs = ET.SubElement(root, "listOfDataGenerators")
+        dg = ET.SubElement(dgs, "dataGenerator", attrib={"id": f"dg_{model_spec.output_var}"})
+        lv = ET.SubElement(dg, "listOfVariables")
+        ET.SubElement(
+            lv,
+            "variable",
+            attrib={
+                "id": model_spec.output_var,
+                "taskReference": "task_1",
+                "target": model_spec.output_var,
+            },
+        )
+        outputs = ET.SubElement(root, "listOfOutputs")
+        report = ET.SubElement(outputs, "report", attrib={"id": "report_1"})
+        lds = ET.SubElement(report, "listOfDataSets")
+        ET.SubElement(
+            lds,
+            "dataSet",
+            attrib={
+                "id": f"ds_{model_spec.output_var}",
+                "label": model_spec.output_var,
+                "dataReference": f"dg_{model_spec.output_var}",
+            },
+        )
+        xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        payload = xml_bytes.decode("utf-8")
+        ET.fromstring(payload)
+        return "simulation.sedml", payload
+
+    def _emit_modelica(self, model_spec: ModelSpec) -> tuple[str, str]:
+        modelica_expr = model_spec.expression.replace("**", "^")
+        lines = [f"model {model_spec.name}"]
+        for pname, pval in model_spec.parameters:
+            lines.append(f"  parameter Real {pname} = {pval};")
+        lines.append(f"  input Real {model_spec.input_var};")
+        lines.append(f"  output Real {model_spec.output_var};")
+        lines.append("equation")
+        lines.append(f"  {model_spec.output_var} = {modelica_expr};")
+        lines.append(f"end {model_spec.name};")
+        return f"{model_spec.name}.mo", "\n".join(lines) + "\n"
+
+    def _emit_openqasm_3(self, model_spec: ModelSpec) -> tuple[str, str]:
+        midpoint = (model_spec.domain_min + model_spec.domain_max) / 2.0
+        angle = self._eval_model(model_spec, midpoint)
+        lines = [
+            "OPENQASM 3.0;",
+            'include "stdgates.inc";',
+            f"// Modelo verificado: {model_spec.model_id} ({model_spec.output_var} = {model_spec.expression})",
+            f"qubit[{model_spec.qubits}] q;",
+            f"bit[{model_spec.qubits}] c;",
+            f"ry({angle:.6f}) q[0];",
+        ]
+        if model_spec.qubits >= 2:
+            lines.append("cx q[0], q[1];")
+        lines.append("c = measure q;")
+        return f"{model_spec.name}.qasm", "\n".join(lines) + "\n"
+
+    def _emit_qir(self, model_spec: ModelSpec) -> tuple[str, str]:
+        midpoint = (model_spec.domain_min + model_spec.domain_max) / 2.0
+        angle = self._eval_model(model_spec, midpoint)
+        lines = [
+            f"; ModuleID = '{model_spec.name}'",
+            "%Qubit = type opaque",
+            "declare void @__quantum__qis__ry__body(double, %Qubit*)",
+            f"define void @{model_spec.name}() {{",
+            "entry:",
+            f"  call void @__quantum__qis__ry__body(double {angle:.6f}, %Qubit* null)",
+            "  ret void",
+            "}",
+        ]
+        return f"{model_spec.name}.ll", "\n".join(lines) + "\n"
+
+    def compile(
+        self,
+        model_spec: ModelSpec,
+        target: CompilationTarget,
+    ) -> CompiledArtifact:
+        self._validate_model_spec(model_spec, target)
+        vvuq_report = self._run_vvuq(model_spec)
+        source_digest = self._canonical_source_digest(model_spec)
+
+        if target is CompilationTarget.FMI_3_0_2:
+            filename, payload = self._emit_fmi_3_0_2(model_spec, source_digest)
+        elif target is CompilationTarget.SED_ML:
+            filename, payload = self._emit_sed_ml(model_spec)
+        elif target is CompilationTarget.MODELICA:
+            filename, payload = self._emit_modelica(model_spec)
+        elif target is CompilationTarget.OPENQASM_3:
+            filename, payload = self._emit_openqasm_3(model_spec)
+        elif target is CompilationTarget.QIR:
+            filename, payload = self._emit_qir(model_spec)
+        else:
+            raise CompilationVerificationError(f"Alvo de compilação não suportado: {target!r}")
+
+        artifact_digest = _sha256_text(payload)
+        receipt = TransformationReceipt(
+            model_id=model_spec.model_id,
+            target=target,
+            source_digest_sha256=source_digest,
+            artifact_digest_sha256=artifact_digest,
+            vvuq_report=vvuq_report,
+            compiled_at_utc=_utc_now_iso(),
+        )
+        return CompiledArtifact(
+            target=target,
+            filename=filename,
+            payload=payload,
+            receipt=receipt,
+        )
+
+
+# =============================================================================
+# RC-M10: Execution & Experiment Engine (RC-I11, RC-AC20)
+# =============================================================================
+
+
+class ExecutionEngine:
+    """Motor de simulação sintética e execução física controlada por ActionGate (RC-M10)."""
+
+    ACTION_GATE_ROLE: str = (
+        "ActionGate autoriza ou rejeita segurança operacional sem arbitrar verdade científica."
+    )
+
+    def __init__(self, *, signing_secret: str | None = None) -> None:
+        self._signing_secret = signing_secret
+
+    @staticmethod
+    def compute_authorization_signature(
+        *,
+        token_id: str,
+        scope: str,
+        expires_at_utc: str,
+        approved_by: str,
+        signing_secret: str | None = None,
+    ) -> str:
+        """Gera assinatura SHA-256 (ou HMAC-SHA256) determinística para ActionGateAuthorization."""
+        canonical = f"{token_id}|{scope}|{expires_at_utc}|{approved_by}".encode()
+        if signing_secret is not None:
+            return hmac.new(signing_secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+        return hashlib.sha256(canonical).hexdigest()
+
+    def verify_authorization(
+        self,
+        authorization: ActionGateAuthorization | None,
+        required_scope: str,
+        *,
+        now_utc: datetime | None = None,
+    ) -> None:
+        if authorization is None:
+            raise UnauthorizedPhysicalExecutionError(
+                "Execução física bloqueada fail-closed: ActionGateAuthorization ausente (RC-AC20)."
+            )
+        if not isinstance(required_scope, str) or not required_scope.strip():
+            raise UnauthorizedPhysicalExecutionError(
+                "Execução física bloqueada fail-closed: required_scope não informado."
+            )
+        for field_name in (
+            "token_id",
+            "scope",
+            "expires_at_utc",
+            "signature_sha256",
+            "approved_by",
+        ):
+            val = getattr(authorization, field_name, "")
+            if not isinstance(val, str) or not val.strip():
+                raise UnauthorizedPhysicalExecutionError(
+                    f"ActionGateAuthorization inválido: campo obrigatório '{field_name}' vazio."
+                )
+
+        sig = authorization.signature_sha256.strip().lower()
+        if not _HEX64_RE.match(sig):
+            raise UnauthorizedPhysicalExecutionError(
+                "ActionGateAuthorization inválido: signature_sha256 deve ser SHA-256 hex de 64 caracteres."
+            )
+
+        if self._signing_secret is not None:
+            expected_sig = self.compute_authorization_signature(
+                token_id=authorization.token_id,
+                scope=authorization.scope,
+                expires_at_utc=authorization.expires_at_utc,
+                approved_by=authorization.approved_by,
+                signing_secret=self._signing_secret,
+            )
+            if not hmac.compare_digest(sig, expected_sig):
+                raise UnauthorizedPhysicalExecutionError(
+                    "ActionGateAuthorization inválido: assinatura criptográfica rejeitada."
+                )
+
+        try:
+            expires_at = _parse_utc_iso(authorization.expires_at_utc)
+        except ValueError as exc:
+            raise UnauthorizedPhysicalExecutionError(
+                f"ActionGateAuthorization com expires_at_utc inválido: {exc}"
+            ) from exc
+
+        current_time = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
+        if expires_at <= current_time:
+            raise UnauthorizedPhysicalExecutionError(
+                "Execução física bloqueada fail-closed: ActionGateAuthorization expirado."
+            )
+
+        if authorization.scope.strip() != required_scope.strip():
+            raise UnauthorizedPhysicalExecutionError(
+                "Execução física bloqueada fail-closed: escopo autorizado "
+                f"'{authorization.scope}' incompatível com '{required_scope}'."
+            )
+
+    @staticmethod
+    def _eval_model(model_spec: ModelSpec, x_val: float) -> float:
+        env: dict[str, float] = {pname: float(pval) for pname, pval in model_spec.parameters}
+        env[model_spec.input_var] = float(x_val)
+        return _evaluate_expression(model_spec.expression, env)
+
+    def execute(
+        self,
+        model_spec: ModelSpec,
+        inputs: Sequence[float],
+        mode: ExecutionMode,
+        *,
+        authorization: ActionGateAuthorization | None = None,
+        required_scope: str = "",
+        now_utc: datetime | None = None,
+        artifact: CompiledArtifact | None = None,
+        physical_executor: Callable[[ModelSpec, Sequence[float]], Sequence[tuple[float, float]]]
+        | None = None,
+    ) -> ExecutionResult:
+        if not inputs:
+            raise ValueError("inputs não pode ser vazio.")
+        xs = [float(x) for x in inputs]
+        if any(not math.isfinite(x) for x in xs):
+            raise ValueError("inputs contém valores não finitos.")
+
+        if mode is ExecutionMode.CLASSICAL_SIMULATION:
+            outputs = tuple((x, self._eval_model(model_spec, x)) for x in xs)
+            exec_id = _sha256_text(f"{model_spec.model_id}|{mode.value}|{xs}")[:16]
+            return ExecutionResult(
+                execution_id=f"sim-{exec_id}",
+                mode=mode,
+                epistemic_category=EpistemicCategory.PREDICTION.value,
+                is_synthetic=True,
+                outputs=outputs,
+                authorization_token_id=None,
+                action_gate_role=self.ACTION_GATE_ROLE,
+                executed_at_utc=_utc_now_iso(),
+            )
+
+        if mode is ExecutionMode.QUANTUM_SIMULATION:
+            # Simulação determinística de probabilidade de medição |1> após Ry(theta)|0>
+            outputs = tuple((x, math.sin(self._eval_model(model_spec, x) / 2.0) ** 2) for x in xs)
+            exec_id = _sha256_text(f"{model_spec.model_id}|{mode.value}|{xs}")[:16]
+            return ExecutionResult(
+                execution_id=f"qsim-{exec_id}",
+                mode=mode,
+                epistemic_category=EpistemicCategory.PREDICTION.value,
+                is_synthetic=True,
+                outputs=outputs,
+                authorization_token_id=None,
+                action_gate_role=self.ACTION_GATE_ROLE,
+                executed_at_utc=_utc_now_iso(),
+            )
+
+        if mode is ExecutionMode.AUTHORIZED_PHYSICAL_EXECUTION:
+            scope_to_check = required_scope or f"physical:{model_spec.model_id}"
+            self.verify_authorization(authorization, scope_to_check, now_utc=now_utc)
+            assert authorization is not None  # Garantido por verify_authorization
+
+            if artifact is not None and (
+                artifact.receipt.vvuq_report.status is not VVUQStatus.VERIFIED_IN_SCOPE
+            ):
+                raise UnauthorizedPhysicalExecutionError(
+                    "Execução física bloqueada fail-closed: artefato sem VVUQ VERIFIED_IN_SCOPE."
+                )
+
+            if physical_executor is not None:
+                outputs = tuple((float(x), float(y)) for x, y in physical_executor(model_spec, xs))
+            else:
+                outputs = tuple((x, self._eval_model(model_spec, x)) for x in xs)
+
+            exec_id = _sha256_text(
+                f"{model_spec.model_id}|{mode.value}|{authorization.token_id}|{xs}"
+            )[:16]
+            return ExecutionResult(
+                execution_id=f"phys-{exec_id}",
+                mode=mode,
+                epistemic_category=EpistemicCategory.OBSERVATION.value,
+                is_synthetic=False,
+                outputs=outputs,
+                authorization_token_id=authorization.token_id,
+                action_gate_role=self.ACTION_GATE_ROLE,
+                executed_at_utc=_utc_now_iso(),
+            )
+
+        raise RealityCompilerError(f"Modo de execução não suportado: {mode!r}")
