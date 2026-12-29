@@ -129,6 +129,31 @@ pub mod verification;
 #[cfg(feature = "full")]
 pub mod zkagent;
 
+/// Erro retornado pelo parser JSON estrito sem chaves duplicadas.
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StrictJsonParseError {
+    DuplicateKey(String),
+    Syntax(String),
+}
+
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+impl std::fmt::Display for StrictJsonParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DuplicateKey(msg) | Self::Syntax(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// Faz parsing estrito de bytes JSON em `serde_json::Value`, rejeitando
 /// qualquer objeto com chaves duplicadas em qualquer profundidade (V-01 / RFC 7515 §4).
 #[cfg(any(
@@ -138,9 +163,11 @@ pub mod zkagent;
 ))]
 pub(crate) fn parse_json_value_no_duplicate_keys(
     bytes: &[u8],
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, StrictJsonParseError> {
     use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
     use std::fmt;
+
+    const DUPLICATE_KEY_SENTINEL: &str = "arkhe_duplicate_json_key:";
 
     struct NoDuplicateKeysValue(serde_json::Value);
 
@@ -206,7 +233,7 @@ pub(crate) fn parse_json_value_no_duplicate_keys(
                     {
                         if out.contains_key(&key) {
                             return Err(de::Error::custom(format!(
-                                "duplicate JSON object key {key:?}"
+                                "{DUPLICATE_KEY_SENTINEL}duplicate JSON object key {key:?}"
                             )));
                         }
                         out.insert(key, value.0);
@@ -221,11 +248,21 @@ pub(crate) fn parse_json_value_no_duplicate_keys(
 
     serde_json::from_slice::<NoDuplicateKeysValue>(bytes)
         .map(|wrapped| wrapped.0)
-        .map_err(|e| e.to_string())
+        .map_err(|e| {
+            let msg = e.to_string();
+            if e.is_data() {
+                if let Some(stripped) = msg.strip_prefix(DUPLICATE_KEY_SENTINEL) {
+                    return StrictJsonParseError::DuplicateKey(stripped.to_owned());
+                }
+            }
+            StrictJsonParseError::Syntax(msg)
+        })
 }
 
 /// Wrapper `&str` para [`parse_json_value_no_duplicate_keys`].
 #[cfg(any(feature = "full", feature = "wasm-verifier"))]
-pub(crate) fn parse_json_str_no_duplicate_keys(s: &str) -> Result<serde_json::Value, String> {
+pub(crate) fn parse_json_str_no_duplicate_keys(
+    s: &str,
+) -> Result<serde_json::Value, StrictJsonParseError> {
     parse_json_value_no_duplicate_keys(s.as_bytes())
 }
