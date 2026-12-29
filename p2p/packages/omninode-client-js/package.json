@@ -7,7 +7,8 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "test": "tsc && node --test test/omninode-client.test.mjs"
+    "pretest": "npm run build",
+    "test": "node --test test/omninode-client.test.mjs"
   },
   "devDependencies": {
     "typescript": "^5.4.0"

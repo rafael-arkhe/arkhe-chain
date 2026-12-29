@@ -5,8 +5,13 @@ import {
   constantTimeEqual,
   hexToBytesStrictLower,
 } from "./blake3";
+import {
+  hchacha20,
+  xchacha20Poly1305Decrypt,
+  xchacha20Poly1305Encrypt,
+} from "./xchacha20poly1305";
 
-export { blake3Hash, blake3Hex };
+export { blake3Hash, blake3Hex, hchacha20, xchacha20Poly1305Encrypt, xchacha20Poly1305Decrypt };
 
 /** Versão canônica CIDv1 compatível com `arkhe-omninode-client` em Rust. */
 export const CID_V1_VERSION = 1 as const;
@@ -569,5 +574,509 @@ export class OmniNodeClientJs implements ContentAddressedChunkClient {
     verifyChunkBytes(parsed.cid, bytes);
 
     return bytes;
+  }
+}
+
+const VALID_IPFS_CID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const TEXT_ENCODER = new TextEncoder();
+const ENVELOPE_AAD_DOMAIN_BYTES = TEXT_ENCODER.encode(ENVELOPE_AAD_DOMAIN_V1);
+
+function assertValidAeadKey(key: Uint8Array): void {
+  if (!(key instanceof Uint8Array) || key.byteLength !== AEAD_KEY_BYTES) {
+    throw new ChunkVerificationError(
+      "INVALID_CONFIG",
+      `FAIL_CLOSED: chave AEAD deve ser Uint8Array de exatamente ${AEAD_KEY_BYTES} bytes`
+    );
+  }
+  let allZero = 0;
+  for (let i = 0; i < key.byteLength; i += 1) {
+    allZero |= key[i];
+  }
+  if (allZero === 0) {
+    throw new ChunkVerificationError(
+      "INVALID_CONFIG",
+      "FAIL_CLOSED: chave AEAD totalmente zerada rejeitada"
+    );
+  }
+}
+
+function buildCanonicalAad(callerAad: Uint8Array): Uint8Array {
+  const out = new Uint8Array(
+    ENVELOPE_AAD_DOMAIN_BYTES.byteLength + 8 + callerAad.byteLength
+  );
+  out.set(ENVELOPE_AAD_DOMAIN_BYTES, 0);
+  let len = BigInt(callerAad.byteLength);
+  for (let i = 0; i < 8; i += 1) {
+    out[ENVELOPE_AAD_DOMAIN_BYTES.byteLength + i] = Number(len & 0xffn);
+    len >>= 8n;
+  }
+  out.set(callerAad, ENVELOPE_AAD_DOMAIN_BYTES.byteLength + 8);
+  return out;
+}
+
+function generateCsprngBytes(length: number): Uint8Array {
+  const buf = new Uint8Array(length);
+  const cryptoObj = globalThis.crypto;
+  if (!cryptoObj || typeof cryptoObj.getRandomValues !== "function") {
+    throw new ChunkVerificationError(
+      "AEAD_ENCRYPTION_FAILED",
+      "FAIL_CLOSED: CSPRNG (crypto.getRandomValues) indisponível"
+    );
+  }
+  cryptoObj.getRandomValues(buf);
+  return buf;
+}
+
+function validateIpfsCid(cid: string): void {
+  if (typeof cid !== "string" || !VALID_IPFS_CID_RE.test(cid)) {
+    throw new ChunkVerificationError(
+      "MALFORMED_CID",
+      `FAIL_CLOSED: CID IPFS inválido ou malformado: ${String(cid)}`,
+      { cid: typeof cid === "string" ? cid : undefined }
+    );
+  }
+}
+
+/**
+ * Cifra `plaintext` client-side usando XChaCha20-Poly1305 e calcula compromissos
+ * BLAKE3 para `plaintext` e `ciphertext`.
+ */
+export function sealEncryptedBlobEnvelope(
+  plaintext: Uint8Array,
+  key: Uint8Array,
+  aad: Uint8Array = new Uint8Array(0),
+  nonceOverride?: Uint8Array
+): EncryptedBlobEnvelope {
+  if (!(plaintext instanceof Uint8Array) || !(aad instanceof Uint8Array)) {
+    throw new ChunkVerificationError(
+      "INVALID_ENVELOPE",
+      "FAIL_CLOSED: plaintext e aad devem ser Uint8Array"
+    );
+  }
+  assertValidAeadKey(key);
+
+  let nonce: Uint8Array;
+  if (nonceOverride !== undefined) {
+    if (!(nonceOverride instanceof Uint8Array) || nonceOverride.byteLength !== AEAD_NONCE_BYTES) {
+      throw new ChunkVerificationError(
+        "INVALID_ENVELOPE",
+        `FAIL_CLOSED: nonce AEAD deve ter exatamente ${AEAD_NONCE_BYTES} bytes`
+      );
+    }
+    nonce = new Uint8Array(nonceOverride);
+  } else {
+    nonce = generateCsprngBytes(AEAD_NONCE_BYTES);
+  }
+
+  const plaintextBlake3 = blake3Hex(plaintext);
+  const canonicalAad = buildCanonicalAad(aad);
+  let ciphertext: Uint8Array;
+  try {
+    ciphertext = xchacha20Poly1305Encrypt(key, nonce, plaintext, canonicalAad);
+  } catch (err) {
+    throw new ChunkVerificationError(
+      "AEAD_ENCRYPTION_FAILED",
+      "FAIL_CLOSED: falha na cifragem AEAD XChaCha20-Poly1305",
+      { cause: err }
+    );
+  }
+  const ciphertextBlake3 = blake3Hex(ciphertext);
+
+  return {
+    version: ENCRYPTED_ENVELOPE_VERSION,
+    algorithm: AEAD_ALGORITHM_XCHACHA20_POLY1305,
+    nonce,
+    ciphertext,
+    ciphertextBlake3,
+    plaintextBlake3,
+    plaintextLen: plaintext.byteLength,
+    aad: new Uint8Array(aad),
+  };
+}
+
+/** Extrai o descritor verificável (sem payload de ciphertext) a partir de um envelope. */
+export function toEncryptedBlobDescriptor(
+  envelope: EncryptedBlobEnvelope
+): EncryptedBlobDescriptor {
+  return {
+    version: envelope.version,
+    algorithm: envelope.algorithm,
+    nonce: new Uint8Array(envelope.nonce),
+    ciphertextBlake3: envelope.ciphertextBlake3,
+    plaintextBlake3: envelope.plaintextBlake3,
+    plaintextLen: envelope.plaintextLen,
+    ciphertextLen: envelope.ciphertext.byteLength,
+    aad: new Uint8Array(envelope.aad),
+  };
+}
+
+function validateDescriptorAndCiphertext(
+  descriptor: EncryptedBlobDescriptor,
+  ciphertext: Uint8Array
+): void {
+  if (
+    !descriptor ||
+    descriptor.version !== ENCRYPTED_ENVELOPE_VERSION ||
+    descriptor.algorithm !== AEAD_ALGORITHM_XCHACHA20_POLY1305 ||
+    !(descriptor.nonce instanceof Uint8Array) ||
+    descriptor.nonce.byteLength !== AEAD_NONCE_BYTES ||
+    !(descriptor.aad instanceof Uint8Array) ||
+    !(ciphertext instanceof Uint8Array)
+  ) {
+    throw new ChunkVerificationError(
+      "INVALID_ENVELOPE",
+      "FAIL_CLOSED: descritor de envelope AEAD inválido ou algoritmo não suportado"
+    );
+  }
+
+  const expectedCtDigest = hexToBytesStrictLower(descriptor.ciphertextBlake3);
+  const expectedPtDigest = hexToBytesStrictLower(descriptor.plaintextBlake3);
+  if (!expectedCtDigest || !expectedPtDigest) {
+    throw new ChunkVerificationError(
+      "INVALID_ENVELOPE",
+      "FAIL_CLOSED: digests BLAKE3 do envelope devem ter 64 caracteres hexadecimais minúsculos"
+    );
+  }
+
+  if (
+    ciphertext.byteLength < AEAD_TAG_BYTES ||
+    ciphertext.byteLength !== descriptor.ciphertextLen ||
+    descriptor.ciphertextLen !== descriptor.plaintextLen + AEAD_TAG_BYTES
+  ) {
+    throw new ChunkVerificationError(
+      "CIPHERTEXT_BLAKE3_MISMATCH",
+      "FAIL_CLOSED: comprimento do ciphertext divergente do descritor AEAD",
+      {
+        expectedLength: descriptor.ciphertextLen,
+        actualLength: ciphertext.byteLength,
+      }
+    );
+  }
+
+  const actualCtDigest = blake3Hash(ciphertext);
+  if (!constantTimeEqual(actualCtDigest, expectedCtDigest)) {
+    throw new ChunkVerificationError(
+      "CIPHERTEXT_BLAKE3_MISMATCH",
+      "FAIL_CLOSED: divergência de ciphertext_blake3 antes da decifragem AEAD",
+      {
+        expectedDigestHex: descriptor.ciphertextBlake3,
+        actualDigestHex: bytesToHex(actualCtDigest),
+      }
+    );
+  }
+}
+
+/**
+ * Valida `ciphertextBlake3`, autentica/decifra com XChaCha20-Poly1305 e valida
+ * `plaintextBlake3` em tempo constante antes de devolver o plaintext.
+ */
+export function verifyAndDecryptBlob(
+  descriptor: EncryptedBlobDescriptor,
+  ciphertext: Uint8Array,
+  key: Uint8Array
+): Uint8Array {
+  assertValidAeadKey(key);
+  validateDescriptorAndCiphertext(descriptor, ciphertext);
+
+  const canonicalAad = buildCanonicalAad(descriptor.aad);
+  const plaintext = xchacha20Poly1305Decrypt(
+    key,
+    descriptor.nonce,
+    ciphertext,
+    canonicalAad
+  );
+  if (plaintext === null) {
+    throw new ChunkVerificationError(
+      "AEAD_AUTHENTICATION_FAILED",
+      "FAIL_CLOSED: falha de autenticação AEAD XChaCha20-Poly1305"
+    );
+  }
+
+  if (plaintext.byteLength !== descriptor.plaintextLen) {
+    throw new ChunkVerificationError(
+      "PLAINTEXT_BLAKE3_MISMATCH",
+      "FAIL_CLOSED: comprimento do plaintext divergente do descritor",
+      {
+        expectedLength: descriptor.plaintextLen,
+        actualLength: plaintext.byteLength,
+      }
+    );
+  }
+
+  const expectedPtDigest = hexToBytesStrictLower(descriptor.plaintextBlake3)!;
+  const actualPtDigest = blake3Hash(plaintext);
+  if (!constantTimeEqual(actualPtDigest, expectedPtDigest)) {
+    throw new ChunkVerificationError(
+      "PLAINTEXT_BLAKE3_MISMATCH",
+      "FAIL_CLOSED: divergência de plaintext_blake3 após decifragem AEAD",
+      {
+        expectedDigestHex: descriptor.plaintextBlake3,
+        actualDigestHex: bytesToHex(actualPtDigest),
+      }
+    );
+  }
+
+  return plaintext;
+}
+
+/** Abre e verifica um `EncryptedBlobEnvelope` completo em modo fail-closed. */
+export function openEncryptedBlobEnvelope(
+  envelope: EncryptedBlobEnvelope,
+  key: Uint8Array
+): Uint8Array {
+  return verifyAndDecryptBlob(
+    toEncryptedBlobDescriptor(envelope),
+    envelope.ciphertext,
+    key
+  );
+}
+
+function buildMultipartCiphertextPayload(ciphertext: Uint8Array): {
+  boundary: string;
+  body: Uint8Array;
+} {
+  const boundary = `----ArkheIpfsKuboBoundary${bytesToHex(generateCsprngBytes(16))}`;
+  const header = TEXT_ENCODER.encode(
+    `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="file"; filename="encrypted.bin"\r\n` +
+      `Content-Type: application/octet-stream\r\n\r\n`
+  );
+  const footer = TEXT_ENCODER.encode(`\r\n--${boundary}--\r\n`);
+  const body = new Uint8Array(header.byteLength + ciphertext.byteLength + footer.byteLength);
+  body.set(header, 0);
+  body.set(ciphertext, header.byteLength);
+  body.set(footer, header.byteLength + ciphertext.byteLength);
+  return { boundary, body };
+}
+
+/**
+ * Cliente IPFS Kubo RPC (`/api/v0/add`, `/api/v0/pin/add`, `/api/v0/cat`)
+ * com cifragem AEAD client-side obrigatória e verificação estrita BLAKE3.
+ */
+export class IpfsKuboClientJs implements IpfsPinningPort {
+  private readonly apiUrl: string;
+  private readonly maxChunkBytes: number;
+  private readonly fetchImpl?: typeof fetch;
+
+  constructor(
+    apiUrl: string = "http://127.0.0.1:5001",
+    options: OmniNodeClientOptions = {}
+  ) {
+    this.apiUrl = normalizeNodeUrl(apiUrl);
+    const maxBytes = options.maxChunkBytes ?? DEFAULT_MAX_CHUNK_BYTES;
+    if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
+      throw new ChunkVerificationError(
+        "INVALID_CONFIG",
+        "FAIL_CLOSED: maxChunkBytes deve ser um inteiro positivo seguro",
+        { maxChunkBytes: maxBytes }
+      );
+    }
+    this.maxChunkBytes = maxBytes;
+    this.fetchImpl = options.fetchImpl;
+  }
+
+  private getFetch(): typeof fetch {
+    const fn = this.fetchImpl ?? globalThis.fetch;
+    if (typeof fn !== "function") {
+      throw new ChunkVerificationError(
+        "TRANSPORT_ERROR",
+        "FAIL_CLOSED: implementação de fetch indisponível no ambiente atual"
+      );
+    }
+    return fn;
+  }
+
+  async uploadAndPinPlaintext(
+    plaintext: Uint8Array,
+    key: Uint8Array,
+    aad: Uint8Array = new Uint8Array(0)
+  ): Promise<PinnedEncryptedBlob> {
+    if (plaintext.byteLength + AEAD_TAG_BYTES > this.maxChunkBytes) {
+      throw new ChunkVerificationError(
+        "PAYLOAD_TOO_LARGE",
+        `FAIL_CLOSED: payload excede o limite de ${this.maxChunkBytes} bytes`,
+        { maxChunkBytes: this.maxChunkBytes, actualLength: plaintext.byteLength + AEAD_TAG_BYTES }
+      );
+    }
+    const envelope = sealEncryptedBlobEnvelope(plaintext, key, aad);
+    const descriptor = toEncryptedBlobDescriptor(envelope);
+    const receipt = await this.pinEncryptedBlob(envelope);
+    return { receipt, descriptor };
+  }
+
+  async pinEncryptedBlob(envelope: EncryptedBlobEnvelope): Promise<IpfsPinReceipt> {
+    const descriptor = toEncryptedBlobDescriptor(envelope);
+    validateDescriptorAndCiphertext(descriptor, envelope.ciphertext);
+
+    if (envelope.ciphertext.byteLength > this.maxChunkBytes) {
+      throw new ChunkVerificationError(
+        "PAYLOAD_TOO_LARGE",
+        `FAIL_CLOSED: ciphertext excede o limite de ${this.maxChunkBytes} bytes`,
+        { maxChunkBytes: this.maxChunkBytes, actualLength: envelope.ciphertext.byteLength }
+      );
+    }
+
+    const fetchFn = this.getFetch();
+    const { boundary, body } = buildMultipartCiphertextPayload(envelope.ciphertext);
+
+    let addRes: Response;
+    try {
+      addRes = await fetchFn(`${this.apiUrl}/api/v0/add?pin=false&cid-version=1`, {
+        method: "POST",
+        headers: {
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+        },
+        body,
+      });
+    } catch (err) {
+      throw new ChunkVerificationError(
+        "TRANSPORT_ERROR",
+        "FAIL_CLOSED: erro de transporte em /api/v0/add",
+        { cause: err }
+      );
+    }
+
+    if (addRes.status !== 200) {
+      throw new ChunkVerificationError(
+        "IPFS_PINNING_FAILED",
+        `FAIL_CLOSED: /api/v0/add retornou HTTP ${addRes.status}`,
+        { httpStatus: addRes.status }
+      );
+    }
+
+    let addJson: { Hash?: unknown };
+    try {
+      addJson = (await addRes.json()) as { Hash?: unknown };
+    } catch (err) {
+      throw new ChunkVerificationError(
+        "IPFS_PINNING_FAILED",
+        "FAIL_CLOSED: resposta JSON inválida de /api/v0/add",
+        { cause: err }
+      );
+    }
+
+    if (typeof addJson.Hash !== "string") {
+      throw new ChunkVerificationError(
+        "IPFS_PINNING_FAILED",
+        "FAIL_CLOSED: campo Hash ausente na resposta de /api/v0/add"
+      );
+    }
+    const cid = addJson.Hash;
+    validateIpfsCid(cid);
+
+    let pinRes: Response;
+    try {
+      pinRes = await fetchFn(
+        `${this.apiUrl}/api/v0/pin/add?arg=${encodeURIComponent(cid)}`,
+        { method: "POST" }
+      );
+    } catch (err) {
+      throw new ChunkVerificationError(
+        "TRANSPORT_ERROR",
+        `FAIL_CLOSED: erro de transporte em /api/v0/pin/add para ${cid}`,
+        { cid, cause: err }
+      );
+    }
+
+    if (pinRes.status !== 200) {
+      throw new ChunkVerificationError(
+        "IPFS_PINNING_FAILED",
+        `FAIL_CLOSED: /api/v0/pin/add retornou HTTP ${pinRes.status} para ${cid}`,
+        { cid, httpStatus: pinRes.status }
+      );
+    }
+
+    let pinJson: { Pins?: unknown };
+    try {
+      pinJson = (await pinRes.json()) as { Pins?: unknown };
+    } catch (err) {
+      throw new ChunkVerificationError(
+        "IPFS_PINNING_FAILED",
+        `FAIL_CLOSED: resposta JSON inválida de /api/v0/pin/add para ${cid}`,
+        { cid, cause: err }
+      );
+    }
+
+    const pins = Array.isArray(pinJson.Pins) ? pinJson.Pins : [];
+    if (!pins.includes(cid)) {
+      throw new ChunkVerificationError(
+        "IPFS_PINNING_FAILED",
+        `FAIL_CLOSED: CID ${cid} não confirmado em /api/v0/pin/add`,
+        { cid }
+      );
+    }
+
+    return {
+      cid,
+      pinned: true,
+      ciphertextBlake3: envelope.ciphertextBlake3,
+      plaintextBlake3: envelope.plaintextBlake3,
+      ciphertextLen: envelope.ciphertext.byteLength,
+      plaintextLen: envelope.plaintextLen,
+    };
+  }
+
+  async fetchAndDecrypt(
+    cid: string,
+    descriptor: EncryptedBlobDescriptor,
+    key: Uint8Array
+  ): Promise<Uint8Array> {
+    validateIpfsCid(cid);
+    assertValidAeadKey(key);
+
+    if (descriptor.ciphertextLen > this.maxChunkBytes) {
+      throw new ChunkVerificationError(
+        "PAYLOAD_TOO_LARGE",
+        `FAIL_CLOSED: ciphertext esperado (${descriptor.ciphertextLen}) excede ${this.maxChunkBytes} bytes`,
+        { cid, maxChunkBytes: this.maxChunkBytes, expectedLength: descriptor.ciphertextLen }
+      );
+    }
+
+    const fetchFn = this.getFetch();
+    let catRes: Response;
+    try {
+      catRes = await fetchFn(
+        `${this.apiUrl}/api/v0/cat?arg=${encodeURIComponent(cid)}`,
+        { method: "POST" }
+      );
+    } catch (err) {
+      throw new ChunkVerificationError(
+        "TRANSPORT_ERROR",
+        `FAIL_CLOSED: erro de transporte em /api/v0/cat para ${cid}`,
+        { cid, cause: err }
+      );
+    }
+
+    if (catRes.status !== 200) {
+      throw new ChunkVerificationError(
+        "HTTP_ERROR",
+        `FAIL_CLOSED: /api/v0/cat retornou HTTP ${catRes.status} para ${cid}`,
+        { cid, httpStatus: catRes.status }
+      );
+    }
+
+    const ciphertext = await readBoundedResponseBytes(catRes, cid, this.maxChunkBytes);
+    return verifyAndDecryptBlob(descriptor, ciphertext, key);
+  }
+}
+
+/**
+ * Implementação padrão fail-closed da Fase 4A para `FilecoinDealVerifierPort`.
+ * Rejeita explicitamente todas as verificações sem qualquer mock ou fallback `dealVerified = true`.
+ */
+export class FailClosedFilecoinDealVerifier implements FilecoinDealVerifierPort {
+  ensureConfigured(): void {
+    throw new ChunkVerificationError(
+      "FILECOIN_VERIFIER_NOT_CONFIGURED",
+      "FAIL_CLOSED: FilecoinVerifierNotConfigured (adaptador Lotus/Boost pendente na Fase 4B)"
+    );
+  }
+
+  verifyDeal(request: FilecoinDealVerificationRequest): FilecoinDealVerificationReceipt {
+    throw new ChunkVerificationError(
+      "UNVERIFIED_FILECOIN_DEAL",
+      `FAIL_CLOSED: UnverifiedFilecoinDeal (${request.dealId}) — FilecoinVerifierNotConfigured até a Fase 4B`,
+      { cid: request.cid }
+    );
   }
 }
