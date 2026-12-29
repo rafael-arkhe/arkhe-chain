@@ -415,13 +415,19 @@ def verify_isoflop_empirical_report(
             invariant="F0-I03",
         )
     try:
-        bytes.fromhex(digest)
+        raw = bytes.fromhex(digest)
     except ValueError as exc:
         raise IsoFlopScalingError(
             "evidence_digest do relatório empírico IsoFLOP não é hexadecimal válido.",
             reason="invalid_isoflop_empirical_report_digest",
             invariant="F0-I03",
         ) from exc
+    if len(raw) != 32:
+        raise IsoFlopScalingError(
+            "evidence_digest do relatório empírico IsoFLOP não é hexadecimal válido.",
+            reason="invalid_isoflop_empirical_report_digest",
+            invariant="F0-I03",
+        )
 
     expected_digest = sha256_canonical(canonical)
     digest_check = verify_exact_digest(expected_digest, digest, field_name="evidence_digest")

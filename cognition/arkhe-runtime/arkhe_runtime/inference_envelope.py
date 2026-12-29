@@ -73,6 +73,8 @@ ZERO_ADDRESS_HEX = "0x" + ("00" * 20)
 
 def _abi_bytes32(hex_value: str) -> bytes:
     cleaned = hex_value[2:] if hex_value.startswith(("0x", "0X")) else hex_value
+    if len(cleaned) != 64:
+        raise ValueError(f"bytes32 inválido: esperado 64 dígitos hex, obtido {len(cleaned)}")
     raw = bytes.fromhex(cleaned)
     if len(raw) != 32:
         raise ValueError(f"bytes32 inválido: esperado 32 bytes, obtido {len(raw)}")
@@ -87,6 +89,8 @@ def _abi_uint256(value: int) -> bytes:
 
 def _abi_address(address_hex: str) -> bytes:
     cleaned = address_hex[2:] if address_hex.startswith(("0x", "0X")) else address_hex
+    if len(cleaned) != 40:
+        raise ValueError(f"endereço EVM inválido: esperado 40 dígitos hex, obtido {len(cleaned)}")
     raw = bytes.fromhex(cleaned)
     if len(raw) != 20:
         raise ValueError(f"endereço EVM inválido: esperado 20 bytes, obtido {len(raw)}")
@@ -103,8 +107,10 @@ def normalize_bytes32_strict(value: str | None) -> str | None:
     if len(cleaned) != 64:
         return None
     try:
-        bytes.fromhex(cleaned)
+        raw = bytes.fromhex(cleaned)
     except ValueError:
+        return None
+    if len(raw) != 32:
         return None
     return "0x" + cleaned
 
@@ -119,8 +125,10 @@ def normalize_evm_address_strict(value: str | None) -> str | None:
     if len(cleaned) != 40:
         return None
     try:
-        bytes.fromhex(cleaned)
+        raw = bytes.fromhex(cleaned)
     except ValueError:
+        return None
+    if len(raw) != 20:
         return None
     addr = "0x" + cleaned
     return None if addr == ZERO_ADDRESS_HEX else addr
@@ -218,11 +226,12 @@ def is_valid_hardware_quote(
         if quote.startswith(prefix) and len(quote[len(prefix) :].strip()) >= 8:
             return True
     if quote.startswith(("0x", "0X")) and len(quote) >= 66 and len(quote) % 2 == 0:
+        hex_body = quote[2:]
         try:
-            bytes.fromhex(quote[2:])
-            return True
+            raw = bytes.fromhex(hex_body)
         except ValueError:
             return False
+        return len(raw) * 2 == len(hex_body) and len(raw) >= 32
     return False
 
 
