@@ -12,7 +12,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from arkhe_runtime.episodic_memory import AnchoredReceipt
-from arkhe_runtime.wormgraph_client import AnchoredEpisode
+from arkhe_runtime.wormgraph_client import (
+    AnchoredEpisode,
+    _require_finite_float,
+    is_valid_onchain_finality,
+)
 
 DEFAULT_MAX_HTN_DEPTH = 4
 DEFAULT_MAX_HTN_BRANCHING = 6
@@ -64,6 +68,8 @@ class EpisodicRecordView:
 def normalize_episodic_record(record: Any) -> EpisodicRecordView:
     """Normaliza `AnchoredEpisode`, `AnchoredReceipt` ou `Mapping` em `EpisodicRecordView`."""
     if isinstance(record, EpisodicRecordView):
+        if record.reward is not None:
+            _require_finite_float(record.reward, field_name="reward")
         return record
     if isinstance(record, AnchoredEpisode):
         return EpisodicRecordView(
@@ -78,11 +84,11 @@ def normalize_episodic_record(record: Any) -> EpisodicRecordView:
             is_onchain_finalized=record.is_onchain_finalized,
         )
     if isinstance(record, AnchoredReceipt):
-        is_finalized = bool(
-            record.tx_hash
-            and record.tx_hash.startswith("0x")
-            and len(record.tx_hash) == 66
-            and record.mmr_root
+        is_finalized = is_valid_onchain_finality(record.tx_hash, record.mmr_root)
+        validated_reward = (
+            None
+            if record.reward is None
+            else _require_finite_float(record.reward, field_name="reward")
         )
         parents = (record.parent_hash,) if record.parent_hash else ()
         return EpisodicRecordView(
@@ -91,7 +97,7 @@ def normalize_episodic_record(record: Any) -> EpisodicRecordView:
             goal=record.goal,
             anchor_state=None,
             outcome=record.outcome or "APPROVED",
-            reward=record.reward,
+            reward=validated_reward,
             sequence=int(record.sequence),
             causal_parents=parents,
             is_onchain_finalized=is_finalized,
@@ -101,17 +107,18 @@ def normalize_episodic_record(record: Any) -> EpisodicRecordView:
         evm_tx = record.get("evm_tx_hash") or record.get("tx_hash")
         mmr_root = record.get("mmr_root")
         explicit_final = record.get("finalized_onchain")
-        is_finalized = bool(
-            (True if explicit_final is None else explicit_final)
-            and evm_tx
-            and str(evm_tx).startswith("0x")
-            and len(str(evm_tx)) == 66
-            and mmr_root
+        is_finalized = is_valid_onchain_finality(
+            evm_tx,
+            mmr_root,
+            finalized_onchain=True if explicit_final is None else bool(explicit_final),
         )
         raw_parents = record.get("causal_parents") or ()
         if not raw_parents and record.get("parent_hash"):
             raw_parents = (record["parent_hash"],)
         raw_reward = record.get("reward")
+        validated_reward = (
+            None if raw_reward is None else _require_finite_float(raw_reward, field_name="reward")
+        )
         return EpisodicRecordView(
             record_hash=str(record.get("record_hash") or record.get("receipt_hash") or ""),
             action=None if record.get("action") is None else str(record["action"]),
@@ -120,7 +127,7 @@ def normalize_episodic_record(record: Any) -> EpisodicRecordView:
             if record.get("anchor_state") is None
             else str(record["anchor_state"]),
             outcome=str(record.get("outcome") or "APPROVED"),
-            reward=None if raw_reward is None else float(raw_reward),
+            reward=validated_reward,
             sequence=int(record.get("sequence") or record.get("mmr_leaf_count") or 0),
             causal_parents=tuple(str(p) for p in raw_parents),
             is_onchain_finalized=is_finalized,
@@ -133,13 +140,21 @@ def normalize_episodic_record(record: Any) -> EpisodicRecordView:
     evm_tx = getattr(record, "evm_tx_hash", None) or getattr(record, "tx_hash", None)
     mmr_root = getattr(record, "mmr_root", None)
     is_finalized_attr = getattr(record, "is_onchain_finalized", None)
+    explicit_final = getattr(record, "finalized_onchain", None)
     is_finalized = (
         bool(is_finalized_attr)
         if is_finalized_attr is not None
-        else bool(evm_tx and str(evm_tx).startswith("0x") and len(str(evm_tx)) == 66 and mmr_root)
+        else is_valid_onchain_finality(
+            evm_tx,
+            mmr_root,
+            finalized_onchain=True if explicit_final is None else bool(explicit_final),
+        )
     )
     raw_parents = getattr(record, "causal_parents", ()) or ()
     raw_reward = getattr(record, "reward", None)
+    validated_reward = (
+        None if raw_reward is None else _require_finite_float(raw_reward, field_name="reward")
+    )
     return EpisodicRecordView(
         record_hash=str(
             getattr(record, "record_hash", None) or getattr(record, "receipt_hash", None) or ""
@@ -148,7 +163,7 @@ def normalize_episodic_record(record: Any) -> EpisodicRecordView:
         goal=getattr(record, "goal", None),
         anchor_state=getattr(record, "anchor_state", None),
         outcome=str(getattr(record, "outcome", None) or "APPROVED"),
-        reward=None if raw_reward is None else float(raw_reward),
+        reward=validated_reward,
         sequence=int(
             getattr(record, "sequence", None) or getattr(record, "mmr_leaf_count", None) or 0
         ),

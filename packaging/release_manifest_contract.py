@@ -26,7 +26,7 @@ INTERFACE_FAMILIES: tuple[str, ...] = (
     "mcp-sdks",
 )
 
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
 FORBIDDEN_SECRET_FILENAMES = frozenset(
     {
@@ -157,6 +157,8 @@ def verify_sha256sums(sums_path: Path, root_dir: Path) -> dict[str, str]:
         if len(parts) != 2 or not SHA256_HEX_RE.fullmatch(parts[0]):
             raise ValueError(f"Linha inválida em SHA256SUMS: {line}")
         expected_hex, rel_path = parts
+        if rel_path in parsed:
+            raise ValueError(f"Entrada duplicada em SHA256SUMS: {rel_path}")
         target = (resolved_root / rel_path).resolve()
         if not target.is_relative_to(resolved_root) or not target.is_file():
             raise ValueError(f"Arquivo listado em SHA256SUMS ausente ou fora da raiz: {rel_path}")
@@ -182,8 +184,9 @@ def verify_unified_manifest(
             f"Schema inválido: esperado {UNIFIED_RELEASE_MANIFEST_SCHEMA}, "
             f"obtido {manifest.get('schema')!r}"
         )
-    if manifest.get("schema_version") != UNIFIED_RELEASE_MANIFEST_VERSION:
-        raise ValueError(f"Versão de schema inválida: {manifest.get('schema_version')!r}")
+    schema_version = manifest.get("schema_version")
+    if type(schema_version) is not int or schema_version != UNIFIED_RELEASE_MANIFEST_VERSION:
+        raise ValueError(f"Versão de schema inválida: {schema_version!r}")
 
     artifacts = manifest.get("artifacts")
     if not isinstance(artifacts, list) or not artifacts:
@@ -206,7 +209,11 @@ def verify_unified_manifest(
             raise ValueError(f"Caminho de artefato inválido ou duplicado: {rel_path!r}")
         if not isinstance(expected_sha, str) or not SHA256_HEX_RE.fullmatch(expected_sha):
             raise ValueError(f"SHA-256 inválido para {rel_path}: {expected_sha!r}")
-        if not isinstance(expected_bytes, int) or expected_bytes <= 0:
+        if (
+            not isinstance(expected_bytes, int)
+            or isinstance(expected_bytes, bool)
+            or expected_bytes <= 0
+        ):
             raise ValueError(f"Tamanho inválido para {rel_path}: {expected_bytes!r}")
 
         target = (resolved_root / rel_path).resolve()
@@ -258,6 +265,30 @@ def verify_unified_manifest(
     }
 
 
+def _loads_strict_json_object(raw_text: str) -> dict[str, Any]:
+    """Decodifica objeto JSON em modo fail-closed sem chaves duplicadas ou constantes não finitas."""
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        parsed: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in parsed:
+                raise ValueError(f"Chave JSON duplicada no manifesto: {key!r}")
+            parsed[key] = value
+        return parsed
+
+    def _reject_non_finite_constant(constant: str) -> Any:
+        raise ValueError(f"Constante JSON não finita proibida no manifesto: {constant!r}")
+
+    data = json.loads(
+        raw_text,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_non_finite_constant,
+    )
+    if not isinstance(data, dict):
+        raise ValueError("Manifesto de release deve ser um objeto JSON na raiz.")
+    return data
+
+
 def load_unified_manifest(manifest_path: Path) -> dict[str, Any]:
-    """Carrega um manifesto único de release JSON do disco."""
-    return json.loads(manifest_path.read_text(encoding="utf-8"))
+    """Carrega um manifesto único de release JSON do disco em modo fail-closed."""
+    return _loads_strict_json_object(manifest_path.read_text(encoding="utf-8"))

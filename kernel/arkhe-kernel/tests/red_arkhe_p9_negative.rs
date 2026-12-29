@@ -33,7 +33,7 @@ use arkhe_kernel::{
         SptTxnReceipt, SPT_TXN_SCHEMA_VERSION,
     },
     warden::{
-        Ed25519WardenCheckAddress, InMemoryWardenStateStore, WardenError,
+        Ed25519WardenCheckAddress, InMemoryWardenStateStore, WardenCheckAddress, WardenError,
         DEFAULT_CALL_TOKEN_TTL_SECS, DEFAULT_MAX_CLOCK_SKEW_SECS,
     },
     CapabilityGate, ContainmentGate,
@@ -1413,4 +1413,111 @@ fn test_tr32_rejects_non_monotonic_ttl_and_revoked_status_list_at_dispatch() {
         .expect("grant monotônico válido e não revogado deve despachar com sucesso");
     assert_eq!(receipt, b"p9-executed-ok");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// T-R-32 (`R-I35` fail-closed no caminho Warden): ausência de `revocation_status_list`
+/// (ou lista stale/indisponível) em `dispatch_tool_with_warden` e `receive_tool_dispatch`
+/// DEVE falhar fechado com `WardenError::StatusListUnavailable` sem invocar o executor.
+#[test]
+fn test_tr32_broker_warden_dispatch_fails_closed_when_status_list_missing() {
+    let (intent, worker, policy, _evidence, _proof, _trust) = fixture(b"t-r-32-warden-r-i35");
+    let now_secs = 1_750_000_000u64;
+    let tool_address = "tool:ApproveExpense";
+    let grant_id = "grant-warden-active-001";
+    let op_hex = intent.operation_id().to_hex();
+
+    let warden_key = SigningKey::from_bytes(&[88; 32]);
+    let warden_store = Arc::new(InMemoryWardenStateStore::new());
+    let warden = Arc::new(Ed25519WardenCheckAddress::new(
+        warden_store,
+        warden_key,
+        DEFAULT_CALL_TOKEN_TTL_SECS,
+        DEFAULT_MAX_CLOCK_SKEW_SECS,
+    ));
+
+    // 1. Broker com Warden acoplado, mas SEM status-list: dispatch_tool_with_warden falha fechado.
+    let (broker_base, calls) = build_broker(
+        &intent,
+        &worker,
+        &policy,
+        nominal_policy(),
+        Arc::new(DeterministicScopeEnforcer),
+    );
+    let mut broker_missing_list = broker_base.with_warden(warden.clone());
+
+    let err_dispatch = broker_missing_list
+        .dispatch_tool_with_warden(&intent, tool_address, grant_id, now_secs)
+        .expect_err("dispatch_tool_with_warden sem status-list deve falhar fechado (R-I35)");
+    assert!(
+        matches!(err_dispatch, WardenError::StatusListUnavailable { .. }),
+        "esperado WardenError::StatusListUnavailable, obtido: {err_dispatch:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "executor não pode ser invocado quando revocation_status_list está ausente"
+    );
+
+    // 2. Receptor receive_tool_dispatch com CallToken válido, mas SEM status-list: falha fechado.
+    let valid_token = warden
+        .check_address(tool_address, grant_id, &op_hex, now_secs)
+        .expect("check_address deve emitir CallToken válido");
+    let err_receive = broker_missing_list
+        .receive_tool_dispatch(&intent, tool_address, Some(&valid_token), now_secs)
+        .expect_err("receive_tool_dispatch sem status-list deve falhar fechado (R-I35)");
+    assert!(
+        matches!(err_receive, WardenError::StatusListUnavailable { .. }),
+        "esperado WardenError::StatusListUnavailable, obtido: {err_receive:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "executor não pode ser invocado no receptor quando revocation_status_list está ausente"
+    );
+
+    // 3. Status-list stale ou indisponível também falha fechado em ambos os pontos de dispatch.
+    let status_list = Arc::new(InMemoryRevocationStatusList::new(now_secs, 60));
+    status_list
+        .set_unavailable("timeout de rede na status-list")
+        .expect("marcar indisponibilidade deve suceder");
+    let (broker_unavail_base, unavail_calls) = build_broker(
+        &intent,
+        &worker,
+        &policy,
+        nominal_policy(),
+        Arc::new(DeterministicScopeEnforcer),
+    );
+    let mut broker_unavail = broker_unavail_base
+        .with_warden(warden.clone())
+        .with_revocation_status_list(status_list);
+
+    let err_dispatch_unavail = broker_unavail
+        .dispatch_tool_with_warden(&intent, tool_address, grant_id, now_secs)
+        .expect_err("dispatch_tool_with_warden com status-list indisponível deve falhar fechado");
+    assert!(
+        matches!(
+            err_dispatch_unavail,
+            WardenError::StatusListUnavailable { .. }
+        ),
+        "esperado WardenError::StatusListUnavailable, obtido: {err_dispatch_unavail:?}"
+    );
+
+    let valid_token_2 = warden
+        .check_address(tool_address, grant_id, &op_hex, now_secs)
+        .expect("check_address deve emitir segundo CallToken válido");
+    let err_receive_unavail = broker_unavail
+        .receive_tool_dispatch(&intent, tool_address, Some(&valid_token_2), now_secs)
+        .expect_err("receive_tool_dispatch com status-list indisponível deve falhar fechado");
+    assert!(
+        matches!(
+            err_receive_unavail,
+            WardenError::StatusListUnavailable { .. }
+        ),
+        "esperado WardenError::StatusListUnavailable, obtido: {err_receive_unavail:?}"
+    );
+    assert_eq!(
+        unavail_calls.load(Ordering::SeqCst),
+        0,
+        "executor não pode ser invocado quando status-list está indisponível"
+    );
 }

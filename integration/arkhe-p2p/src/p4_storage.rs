@@ -3,13 +3,15 @@
 //! e verificação de provas de deal Filecoin em modo *fail-closed* (`I-07`, `I-08`,
 //! `P2P-AC16`, `P2P-AC17`, `P2P-AC18`).
 
-use crate::EndpointPolicy;
+use crate::{
+    ipfs::{IpfsKuboClient, IpfsKuboConfig},
+    EndpointPolicy, Limits,
+};
 use async_trait::async_trait;
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     XChaCha20Poly1305, XNonce,
 };
-use futures_util::TryStreamExt;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -53,6 +55,9 @@ pub const BLAKE3_DIGEST_BYTES: usize = 32;
 
 /// Limite padrão de payload cifrado por operação (16 MiB).
 pub const DEFAULT_MAX_STORAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Limite máximo de bytes aceito para respostas JSON de controle/RPC (IPFS Kubo e Lotus).
+pub const MAX_JSON_RESPONSE_BYTES: usize = crate::ipfs::MAX_CONTROL_RESPONSE_BYTES;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -225,6 +230,27 @@ pub enum P4StorageError {
     /// Erro de transporte ou desserialização de resposta remota.
     #[error("FAIL_CLOSED: erro de transporte remoto: {0}")]
     Transport(String),
+}
+
+/// Converte erros *fail-closed* do `IpfsKuboClient` (`crate::Error`) para o contrato
+/// `P4StorageError` da porta `IpfsPinningClient`, preservando limites de tamanho,
+/// códigos HTTP e falhas de pinning.
+pub fn map_kubo_error(err: crate::Error, max_bytes: usize) -> P4StorageError {
+    match err {
+        crate::Error::TooLarge => P4StorageError::PayloadTooLarge { max_bytes },
+        crate::Error::HttpStatus(code) => P4StorageError::HttpStatus(code),
+        crate::Error::IpfsPinningFailed(reason) => P4StorageError::PinFailed(reason),
+        crate::Error::InvalidInput => {
+            P4StorageError::PinFailed("identificador CID ou entrada Kubo inválida".to_string())
+        }
+        crate::Error::AeadEncryptionFailed | crate::Error::AeadAuthenticationFailed => {
+            P4StorageError::AeadFailure
+        }
+        crate::Error::Timeout => {
+            P4StorageError::Transport("tempo limite excedido na comunicação com Kubo".to_string())
+        }
+        other => P4StorageError::Transport(other.to_string()),
+    }
 }
 
 /// Contrato de cliente de escrita, pinning e leitura autenticada em IPFS Kubo (`P2P-AC16`, `P2P-AC17`).
@@ -541,33 +567,21 @@ pub fn verify_merkle_inclusion_proof(
 }
 
 // ---------------------------------------------------------------------------
-// Adaptador HTTP real para IPFS Kubo (/api/v0/add, /api/v0/pin/add, /api/v0/cat)
+// Adaptador HTTP real para IPFS Kubo (delegado ao IpfsKuboClient endurecido)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-struct KuboAddResponse {
-    #[serde(rename = "Hash")]
-    hash: String,
-    #[serde(rename = "Size")]
-    size: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct KuboPinAddResponse {
-    #[serde(rename = "Pins")]
-    pins: Option<Vec<String>>,
-}
-
-/// Cliente HTTP real para a API RPC do IPFS Kubo (`/api/v0/add`, `/api/v0/pin/add`, `/api/v0/cat`).
+/// Cliente HTTP real para a API RPC do IPFS Kubo (`/api/v0/add`, `/api/v0/pin/add`, `/api/v0/cat`),
+/// delegando o transporte endurecido (`build_hardened_http_client` + `read_bounded_body`) ao
+/// `IpfsKuboClient` canônico de `crate::ipfs`.
 #[derive(Clone, Debug)]
 pub struct KuboIpfsClient {
-    base_url: Url,
-    http: reqwest::Client,
+    inner: IpfsKuboClient,
     max_bytes: usize,
 }
 
 impl KuboIpfsClient {
-    /// Cria um cliente Kubo validando o endpoint contra `EndpointPolicy` e desabilitando redirects.
+    /// Cria um cliente Kubo validando o endpoint contra `EndpointPolicy` e delegando ao
+    /// `IpfsKuboClient` endurecido (sem proxy, sem redirects e com `SafeEgressResolver`).
     pub fn new(
         base_url: &str,
         policy: EndpointPolicy,
@@ -580,49 +594,27 @@ impl KuboIpfsClient {
         }
         let parsed = Url::parse(base_url)
             .map_err(|e| P4StorageError::InvalidEndpoint(format!("URL Kubo inválida: {e}")))?;
-        if !policy.allows(&parsed, false) {
+        if !policy.allows(&parsed, false) || parsed.query().is_some() {
             return Err(P4StorageError::InvalidEndpoint(format!(
                 "endpoint Kubo rejeitado pela EndpointPolicy: {base_url}"
             )));
         }
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .timeout(DEFAULT_REQUEST_TIMEOUT)
-            .build()
-            .map_err(|e| P4StorageError::Transport(e.to_string()))?;
-
-        Ok(Self {
-            base_url: parsed,
-            http,
-            max_bytes,
+        let inner = IpfsKuboClient::new(IpfsKuboConfig {
+            api_url: parsed,
+            policy,
+            limits: Limits {
+                max_bytes,
+                deadline: DEFAULT_REQUEST_TIMEOUT,
+            },
         })
-    }
-
-    fn endpoint_url(&self, path: &str, query: &[(&str, &str)]) -> Result<Url, P4StorageError> {
-        let mut url = self
-            .base_url
-            .join(path)
-            .map_err(|e| P4StorageError::InvalidEndpoint(e.to_string()))?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            for (k, v) in query {
-                pairs.append_pair(k, v);
+        .map_err(|err| match err {
+            crate::Error::InvalidInput => {
+                P4StorageError::InvalidEndpoint(format!("configuração Kubo rejeitada: {base_url}"))
             }
-        }
-        Ok(url)
-    }
+            other => P4StorageError::Transport(other.to_string()),
+        })?;
 
-    fn build_multipart_body(boundary: &str, ciphertext: &[u8]) -> Vec<u8> {
-        let mut body = Vec::with_capacity(ciphertext.len() + 256);
-        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        body.extend_from_slice(
-            b"Content-Disposition: form-data; name=\"file\"; filename=\"encrypted.bin\"\r\n",
-        );
-        body.extend_from_slice(b"Content-Type: application/octet-stream\r\n\r\n");
-        body.extend_from_slice(ciphertext);
-        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        body
+        Ok(Self { inner, max_bytes })
     }
 }
 
@@ -641,87 +633,30 @@ impl IpfsPinningClient for KuboIpfsClient {
             });
         }
 
-        // 2. POST /api/v0/add?pin=true&cid-version=1
-        let add_url = self.endpoint_url("/api/v0/add", &[("pin", "true"), ("cid-version", "1")])?;
-        let boundary = format!("ArkheP4Boundary{}", &envelope.ciphertext_blake3[..16]);
-        let body = Self::build_multipart_body(&boundary, ciphertext);
-
-        let add_resp = self
-            .http
-            .post(add_url)
-            .header(
-                reqwest::header::CONTENT_TYPE,
-                format!("multipart/form-data; boundary={boundary}"),
-            )
-            .body(body)
-            .send()
+        // 2. Delega `/api/v0/add` + `/api/v0/pin/add` ao cliente endurecido `IpfsKuboClient`.
+        let pinned = self
+            .inner
+            .add_and_pin_ciphertext(ciphertext)
             .await
-            .map_err(|e| P4StorageError::Transport(e.to_string()))?;
+            .map_err(|e| map_kubo_error(e, self.max_bytes))?;
 
-        if !add_resp.status().is_success() {
-            return Err(P4StorageError::HttpStatus(add_resp.status().as_u16()));
-        }
-
-        let add_bytes = add_resp
-            .bytes()
-            .await
-            .map_err(|e| P4StorageError::Transport(e.to_string()))?;
-        let parsed_add: KuboAddResponse = serde_json::from_slice(&add_bytes).map_err(|e| {
-            P4StorageError::Transport(format!("resposta /api/v0/add inválida: {e}"))
-        })?;
-
-        if !is_valid_cid_token(&parsed_add.hash) {
+        if !is_valid_cid_token(&pinned.cid) {
             return Err(P4StorageError::PinFailed(format!(
                 "CID retornado por /api/v0/add é inválido: '{}'",
-                parsed_add.hash
+                pinned.cid
             )));
         }
-        if !envelope.cid.is_empty() && envelope.cid != parsed_add.hash {
+        if !envelope.cid.is_empty() && envelope.cid != pinned.cid {
             return Err(P4StorageError::CidMismatch {
                 expected: envelope.cid.clone(),
-                actual: parsed_add.hash,
+                actual: pinned.cid,
             });
         }
 
-        // 3. Confirmação explícita via POST /api/v0/pin/add?arg=<cid>
-        let pin_url = self.endpoint_url("/api/v0/pin/add", &[("arg", &parsed_add.hash)])?;
-        let pin_resp = self
-            .http
-            .post(pin_url)
-            .send()
-            .await
-            .map_err(|e| P4StorageError::Transport(e.to_string()))?;
-
-        if !pin_resp.status().is_success() {
-            return Err(P4StorageError::HttpStatus(pin_resp.status().as_u16()));
-        }
-
-        let pin_bytes = pin_resp
-            .bytes()
-            .await
-            .map_err(|e| P4StorageError::Transport(e.to_string()))?;
-        let parsed_pin: KuboPinAddResponse = serde_json::from_slice(&pin_bytes).map_err(|e| {
-            P4StorageError::Transport(format!("resposta /api/v0/pin/add inválida: {e}"))
-        })?;
-
-        let pinned_list = parsed_pin.pins.unwrap_or_default();
-        if !pinned_list.iter().any(|c| c == &parsed_add.hash) {
-            return Err(P4StorageError::PinFailed(format!(
-                "CID {} não confirmado na lista Pins de /api/v0/pin/add",
-                parsed_add.hash
-            )));
-        }
-
-        let size_bytes = parsed_add
-            .size
-            .as_deref()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(ciphertext.len() as u64);
-
         Ok(PinReceipt {
-            cid: parsed_add.hash,
+            cid: pinned.cid,
             pin_status: PinStatus::Pinned,
-            size_bytes,
+            size_bytes: pinned.size_bytes,
         })
     }
 
@@ -742,32 +677,11 @@ impl IpfsPinningClient for KuboIpfsClient {
         )
         .ok_or_else(|| P4StorageError::InvalidEnvelope("ciphertext_blake3 inválido".to_string()))?;
 
-        let cat_url = self.endpoint_url("/api/v0/cat", &[("arg", &envelope.cid)])?;
-        let resp = self
-            .http
-            .post(cat_url)
-            .send()
+        let collected = self
+            .inner
+            .fetch_ciphertext(&envelope.cid)
             .await
-            .map_err(|e| P4StorageError::Transport(e.to_string()))?;
-
-        if !resp.status().is_success() {
-            return Err(P4StorageError::HttpStatus(resp.status().as_u16()));
-        }
-
-        let mut stream = resp.bytes_stream();
-        let mut collected = Vec::new();
-        while let Some(chunk) = stream
-            .try_next()
-            .await
-            .map_err(|e| P4StorageError::Transport(e.to_string()))?
-        {
-            if collected.len().saturating_add(chunk.len()) > self.max_bytes {
-                return Err(P4StorageError::PayloadTooLarge {
-                    max_bytes: self.max_bytes,
-                });
-            }
-            collected.extend_from_slice(&chunk);
-        }
+            .map_err(|e| map_kubo_error(e, self.max_bytes))?;
 
         // Verificação criptográfica obrigatória BLAKE3-256 (`I-08`, `P2P-AC17`).
         let actual_ct_hash = blake3::hash(&collected);
@@ -859,12 +773,12 @@ impl LotusFilecoinProofVerifier {
                 "endpoint Lotus RPC rejeitado pela EndpointPolicy: {rpc_url}"
             )));
         }
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .timeout(DEFAULT_REQUEST_TIMEOUT)
-            .build()
-            .map_err(|e| P4StorageError::Transport(e.to_string()))?;
+        let http = arkhe_core::egress::build_hardened_http_client(
+            DEFAULT_REQUEST_TIMEOUT,
+            DEFAULT_CONNECT_TIMEOUT,
+            policy.allow_cleartext_loopback,
+        )
+        .map_err(|e| P4StorageError::Transport(e.to_string()))?;
 
         Ok(Self {
             rpc_url: parsed,
@@ -937,13 +851,21 @@ impl FilecoinProofVerifier for LotusFilecoinProofVerifier {
             });
         }
 
-        let body_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| P4StorageError::UnverifiedDealProof {
-                verdict: DealVerdict::Hold,
-                reason: format!("falha ao ler resposta Lotus JSON-RPC: {e}"),
-            })?;
+        let body_bytes =
+            crate::ipfs::read_bounded_body(resp, MAX_JSON_RESPONSE_BYTES, DEFAULT_REQUEST_TIMEOUT)
+                .await
+                .map_err(|e| match e {
+                    crate::Error::TooLarge => P4StorageError::UnverifiedDealProof {
+                        verdict: DealVerdict::Reject,
+                        reason: format!(
+                            "resposta Lotus JSON-RPC excede o limite máximo de {MAX_JSON_RESPONSE_BYTES} bytes"
+                        ),
+                    },
+                    other => P4StorageError::UnverifiedDealProof {
+                        verdict: DealVerdict::Hold,
+                        reason: format!("falha ao ler resposta Lotus JSON-RPC: {other}"),
+                    },
+                })?;
 
         let rpc_resp: JsonRpcResponse<LotusMarketDeal> = serde_json::from_slice(&body_bytes)
             .map_err(|e| P4StorageError::UnverifiedDealProof {

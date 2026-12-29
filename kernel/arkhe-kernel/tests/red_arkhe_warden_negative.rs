@@ -13,6 +13,7 @@ use arkhe_core::{
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
     broker::{CapabilityBroker, CapabilityExecutor, DispatchJournal, Reservation},
+    scope_enforcement::InMemoryRevocationStatusList,
     warden::{
         AuthorityRole, CallToken, Ed25519WardenOrderValidator, InMemoryOutcomeReportProducer,
         KillHookOutcomeReport, KillHookOutcomeV42, OutcomeOrigin, OutcomeReportProducer,
@@ -240,7 +241,8 @@ fn test_tr26_tool_dispatch_fails_without_check_address() {
         DummyJournal,
         CountingExecutor::new(Arc::clone(&calls_wired)),
     )
-    .with_warden(Arc::clone(&warden.check_address) as Arc<dyn WardenCheckAddress>);
+    .with_warden(Arc::clone(&warden.check_address) as Arc<dyn WardenCheckAddress>)
+    .with_revocation_status_list(Arc::new(InMemoryRevocationStatusList::new(now, 60)));
 
     let (token, receipt) = broker_wired
         .dispatch_tool_with_warden(&intent, "tool:payments.transfer", "grant-ok-1", now)
@@ -299,7 +301,8 @@ fn test_tr27_receiver_rejects_missing_or_replayed_call_token() {
         DummyJournal,
         CountingExecutor::new(Arc::clone(&calls)),
     )
-    .with_warden(Arc::clone(&warden.check_address) as Arc<dyn WardenCheckAddress>);
+    .with_warden(Arc::clone(&warden.check_address) as Arc<dyn WardenCheckAddress>)
+    .with_revocation_status_list(Arc::new(InMemoryRevocationStatusList::new(now, 60)));
 
     // 1. Token ausente (`None`) deve ser rejeitado fail-closed sem chamar executor.
     let missing_err = broker
