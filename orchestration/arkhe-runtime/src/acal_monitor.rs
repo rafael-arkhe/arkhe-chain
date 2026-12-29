@@ -2435,6 +2435,24 @@ impl AcalMonitorService {
         obs
     }
 
+    fn fail_closed_poisoned_snapshot() -> Arc<AcalMonitorSnapshot> {
+        Arc::new(AcalMonitorSnapshot {
+            step_index: 0,
+            previous_focus: None,
+            monitored_evaluations: 0,
+            last_report: None,
+            last_derived_noise_level: None,
+            last_tau_label: Some("HOLD".to_string()),
+            last_route_observation: None,
+            regime_shift: None,
+            schema_active: false,
+            process_model_active: false,
+            broadcast_active: false,
+            metacognition_active: false,
+            monitoring_authority: "observational_only".into(),
+        })
+    }
+
     /// Retorna um snapshot observacional consistente do estado atual do serviço
     /// sem adquirir lock exclusivo sobre `state`.
     pub fn snapshot(&self) -> AcalMonitorSnapshot {
@@ -2444,12 +2462,17 @@ impl AcalMonitorService {
     /// Retorna uma referência compartilhada (`Arc`) ao snapshot observacional publicado
     /// via lock compartilhado de leitura (`RwLock::read`), sem bloquear `observe_proposal`
     /// nem `ingest_acal_telemetry`.
+    ///
+    /// Em caso de envenenamento de `state` ou `published_snapshot`, retorna imediatamente
+    /// um snapshot degradado em modo fail-closed (`*_active = false`, `last_tau_label = Some("HOLD")`).
     pub fn snapshot_shared(&self) -> Arc<AcalMonitorSnapshot> {
-        let guard = self
-            .published_snapshot
-            .read()
-            .unwrap_or_else(|err| err.into_inner());
-        Arc::clone(&guard)
+        if self.state.is_poisoned() || self.published_snapshot.is_poisoned() {
+            return Self::fail_closed_poisoned_snapshot();
+        }
+        match self.published_snapshot.read() {
+            Ok(guard) => Arc::clone(&guard),
+            Err(_) => Self::fail_closed_poisoned_snapshot(),
+        }
     }
 
     /// Retorna o orçamento explícito de latência (`p95`/`p99`) e rejeição fail-closed.
@@ -2457,9 +2480,15 @@ impl AcalMonitorService {
         AcalLatencyBudget::default()
     }
 
-    /// Verifica em modo fail-closed a integridade dos módulos ablatáveis e a
-    /// disciplina epistêmica `τ` do snapshot corrente.
+    /// Verifica em modo fail-closed a integridade dos módulos ablatáveis, a
+    /// disciplina epistêmica `τ` do snapshot corrente e a saúde dos locks internos.
     pub fn is_epistemically_healthy(&self) -> Result<(), String> {
+        if self.state.is_poisoned() || self.published_snapshot.is_poisoned() {
+            return Err(
+                "FAIL_CLOSED: lock interno do AcalMonitorService envenenado (state ou published_snapshot)"
+                    .into(),
+            );
+        }
         self.snapshot_shared().validate_epistemic_health()
     }
 
