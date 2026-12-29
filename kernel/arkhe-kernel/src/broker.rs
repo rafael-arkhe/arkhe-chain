@@ -644,18 +644,49 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
     /// consumo/dispatch (`R-I35`), antes da execução da ferramenta.
     pub fn dispatch_tool_with_delegation_grant(
         &mut self,
-        _intent: &WorkIntent,
-        _grant: &DelegationGrant,
-        _now_secs: u64,
+        intent: &WorkIntent,
+        grant: &DelegationGrant,
+        now_secs: u64,
     ) -> Result<Vec<u8>, ScopeError> {
-        let _ = &self.revocation_status_list;
-        Err(ScopeError::NotImplemented {
-            component: "CapabilityBroker::dispatch_tool_with_delegation_grant".to_string(),
-        })
+        // R-I34: enforçamento fail-closed de TTL monotônico e validade temporal.
+        grant.validate_at(now_secs)?;
+
+        // R-I35: consulta obrigatória à status-list no ponto exato de consumo/dispatch.
+        let status_list = self.revocation_status_list.as_ref().ok_or_else(|| {
+            ScopeError::StatusListUnavailable {
+                reason: "status-list de revogação não configurada no CapabilityBroker".to_string(),
+            }
+        })?;
+        if status_list.is_revoked(&grant.grant_id, now_secs)? {
+            return Err(ScopeError::GrantRevoked {
+                grant_id: grant.grant_id.clone(),
+            });
+        }
+
+        // Defesa em profundidade: se o Warden W3 também estiver acoplado, exige check_address + CallToken.
+        if let Some(warden) = &self.warden {
+            let address = format!("tool:{}", crate::intent_action_name(&intent.intent_type));
+            let op_hex = intent.operation_id().to_hex();
+            let token = warden
+                .check_address(&address, &grant.grant_id, &op_hex, now_secs)
+                .map_err(|err| ScopeError::DispatchExecutionFailed {
+                    reason: err.to_string(),
+                })?;
+            warden
+                .verify_call_token(Some(&token), &address, &op_hex, now_secs)
+                .map_err(|err| ScopeError::DispatchExecutionFailed {
+                    reason: err.to_string(),
+                })?;
+        }
+
+        self.executor
+            .execute(intent)
+            .map_err(|reason| ScopeError::DispatchExecutionFailed { reason })
     }
 
     /// Executa consulta pré-tool obrigatória (`R-I26`) via Warden W3 antes de despachar
-    /// a ferramenta no executor, emitindo e validando `CallToken` de vida curta (`R-I27`).
+    /// a ferramenta no executor, emitindo e validando `CallToken` de vida curta (`R-I27`),
+    /// e verificando a `status-list` de revogação (`R-I35`) no ponto exato de dispatch.
     pub fn dispatch_tool_with_warden(
         &mut self,
         intent: &WorkIntent,
@@ -671,6 +702,22 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         let op_hex = intent.operation_id().to_hex();
         let token = warden.check_address(tool_address, grant_id, &op_hex, now_secs)?;
         warden.verify_call_token(Some(&token), tool_address, &op_hex, now_secs)?;
+        // R-I35: verificação fail-closed da status-list imediatamente antes da execução da tool.
+        if let Some(status_list) = &self.revocation_status_list {
+            match status_list.is_revoked(grant_id, now_secs) {
+                Ok(true) => {
+                    return Err(crate::warden::WardenError::GrantPermanentlyRevoked {
+                        grant_id: grant_id.to_string(),
+                    });
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    return Err(crate::warden::WardenError::DispatchExecutionFailed {
+                        reason: err.to_string(),
+                    });
+                }
+            }
+        }
         let receipt = self
             .executor
             .execute(intent)
@@ -679,7 +726,8 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
     }
 
     /// Receptor de dispatch (`R-I27`): exige e valida `CallToken` Ed25519 (presença,
-    /// assinatura, escopo, expiração e uso único anti-replay) antes de invocar o executor.
+    /// assinatura, escopo, expiração e uso único anti-replay) e verifica a `status-list`
+    /// de revogação (`R-I35`) antes de invocar o executor.
     pub fn receive_tool_dispatch(
         &mut self,
         intent: &WorkIntent,
@@ -695,6 +743,22 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         })?;
         let op_hex = intent.operation_id().to_hex();
         warden.verify_call_token(Some(token), tool_address, &op_hex, now_secs)?;
+        // R-I35: verificação fail-closed da status-list imediatamente antes da execução da tool.
+        if let Some(status_list) = &self.revocation_status_list {
+            match status_list.is_revoked(&token.claims.grant_id, now_secs) {
+                Ok(true) => {
+                    return Err(crate::warden::WardenError::GrantPermanentlyRevoked {
+                        grant_id: token.claims.grant_id.clone(),
+                    });
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    return Err(crate::warden::WardenError::DispatchExecutionFailed {
+                        reason: err.to_string(),
+                    });
+                }
+            }
+        }
         self.executor
             .execute(intent)
             .map_err(|reason| crate::warden::WardenError::DispatchExecutionFailed { reason })

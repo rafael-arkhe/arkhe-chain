@@ -740,39 +740,68 @@ pub struct DelegationGrant {
 impl DelegationGrant {
     /// Constrói e valida um [`DelegationGrant`] sob a invariante de TTL monotônico (`R-I34`).
     pub fn new(
-        _grant_id: impl Into<String>,
-        _expires_at: u64,
-        _parent_expires_at: Option<u64>,
+        grant_id: impl Into<String>,
+        expires_at: u64,
+        parent_expires_at: Option<u64>,
     ) -> Result<Self, ScopeError> {
-        Err(ScopeError::NotImplemented {
-            component: "DelegationGrant::new".to_string(),
-        })
+        let grant = Self {
+            grant_id: grant_id.into(),
+            parent_expires_at,
+            expires_at,
+        };
+        grant.validate_ttl()?;
+        Ok(grant)
     }
 
     /// Deriva um grant filho a partir deste grant pai, rejeitando com
     /// [`ScopeError::NonMonotonicDelegationTtl`] quando `child_expires_at > self.expires_at` (`R-I34`).
     pub fn delegate(
         &self,
-        _child_grant_id: impl Into<String>,
-        _child_expires_at: u64,
+        child_grant_id: impl Into<String>,
+        child_expires_at: u64,
     ) -> Result<Self, ScopeError> {
-        Err(ScopeError::NotImplemented {
-            component: "DelegationGrant::delegate".to_string(),
-        })
+        self.validate_ttl()?;
+        Self::new(child_grant_id, child_expires_at, Some(self.expires_at))
     }
 
     /// Valida a invariante de TTL monotônico (`R-I34`) deste grant.
     pub fn validate_ttl(&self) -> Result<(), ScopeError> {
-        Err(ScopeError::NotImplemented {
-            component: "DelegationGrant::validate_ttl".to_string(),
-        })
+        if self.grant_id.is_empty()
+            || self.grant_id.trim() != self.grant_id
+            || self.grant_id.chars().any(char::is_control)
+        {
+            return Err(ScopeError::InvalidDelegationGrant {
+                detail: "grant_id vazio ou com caracteres inválidos".to_string(),
+            });
+        }
+        if self.expires_at == 0 {
+            return Err(ScopeError::InvalidDelegationGrant {
+                detail: "expires_at deve ser maior que zero".to_string(),
+            });
+        }
+        if let Some(parent_expires_at) = self.parent_expires_at {
+            if self.expires_at > parent_expires_at {
+                return Err(ScopeError::NonMonotonicDelegationTtl {
+                    grant_id: self.grant_id.clone(),
+                    child_expires_at: self.expires_at,
+                    parent_expires_at,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Valida a invariante de TTL monotônico e expiração no instante `now_secs` (`R-I34`).
-    pub fn validate_at(&self, _now_secs: u64) -> Result<(), ScopeError> {
-        Err(ScopeError::NotImplemented {
-            component: "DelegationGrant::validate_at".to_string(),
-        })
+    pub fn validate_at(&self, now_secs: u64) -> Result<(), ScopeError> {
+        self.validate_ttl()?;
+        if now_secs > self.expires_at {
+            return Err(ScopeError::ExpiredDelegationGrant {
+                grant_id: self.grant_id.clone(),
+                expires_at: self.expires_at,
+                now_secs,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -790,7 +819,6 @@ pub trait RevocationStatusList: Send + Sync {
 struct RevocationStatusListInner {
     revoked_grants: BTreeSet<String>,
     updated_at: u64,
-    #[allow(dead_code)]
     max_staleness_secs: u64,
     unavailable_reason: Option<String>,
 }
@@ -856,11 +884,36 @@ impl InMemoryRevocationStatusList {
 }
 
 impl RevocationStatusList for InMemoryRevocationStatusList {
-    fn is_revoked(&self, _grant_id: &str, _now_secs: u64) -> Result<bool, ScopeError> {
-        let _ = &self.inner;
-        Err(ScopeError::NotImplemented {
-            component: "InMemoryRevocationStatusList::is_revoked".to_string(),
-        })
+    fn is_revoked(&self, grant_id: &str, now_secs: u64) -> Result<bool, ScopeError> {
+        if grant_id.is_empty()
+            || grant_id.trim() != grant_id
+            || grant_id.chars().any(char::is_control)
+        {
+            return Err(ScopeError::InvalidDelegationGrant {
+                detail: "grant_id vazio ou com caracteres inválidos".to_string(),
+            });
+        }
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| ScopeError::StatusListUnavailable {
+                reason: "lock interno da status-list envenenado".to_string(),
+            })?;
+        if let Some(reason) = &guard.unavailable_reason {
+            return Err(ScopeError::StatusListUnavailable {
+                reason: reason.clone(),
+            });
+        }
+        if guard.max_staleness_secs == 0
+            || now_secs.saturating_sub(guard.updated_at) > guard.max_staleness_secs
+        {
+            return Err(ScopeError::StatusListStale {
+                updated_at: guard.updated_at,
+                now_secs,
+                max_age_secs: guard.max_staleness_secs,
+            });
+        }
+        Ok(guard.revoked_grants.contains(grant_id))
     }
 }
 
