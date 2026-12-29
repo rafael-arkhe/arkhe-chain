@@ -7,11 +7,49 @@ import {
 } from "./blake3";
 import {
   hchacha20,
-  xchacha20Poly1305Decrypt,
-  xchacha20Poly1305Encrypt,
+  xchacha20Poly1305Decrypt as xchacha20Poly1305DecryptRaw,
+  xchacha20Poly1305Encrypt as xchacha20Poly1305EncryptRaw,
 } from "./xchacha20poly1305";
 
-export { blake3Hash, blake3Hex, hchacha20, xchacha20Poly1305Encrypt, xchacha20Poly1305Decrypt };
+export { blake3Hash, blake3Hex, hchacha20 };
+export {
+  AEAD_ALG_XCHACHA20_POLY1305,
+  DEFAULT_MAX_STORAGE_BYTES,
+  ENVELOPE_VERSION,
+  hashMerklePair,
+  KuboIpfsPinningClient,
+  LotusFilecoinProofVerifier,
+  openEncryptedPayload,
+  P4EncryptedStorageClient,
+  P4StorageError,
+  POLY1305_TAG_BYTES,
+  rejectRawPlaintextUpload,
+  sealEncryptedPayload,
+  sealEncryptedPayloadWithNonce,
+  validateEncryptedUploadEnvelope,
+  verifyMerkleInclusionProof,
+  XCHACHA20_KEY_BYTES,
+  XCHACHA20_NONCE_BYTES,
+  xchacha20Poly1305Decrypt,
+  xchacha20Poly1305Encrypt,
+} from "./p4-storage";
+export type {
+  DealVerdict,
+  EncryptedStorageEnvelope,
+  FilecoinDealProof,
+  FilecoinDealQuery,
+  FilecoinProofVerifier,
+  IpfsPinningClient,
+  KuboIpfsClientOptions,
+  LotusFilecoinVerifierOptions,
+  MerkleInclusionProof,
+  MerkleSide,
+  MerkleStep,
+  P4StorageErrorCode,
+  P4StorageErrorDetails,
+  PinReceipt,
+  PinStatus,
+} from "./p4-storage";
 
 /** Versão canônica CIDv1 compatível com `arkhe-omninode-client` em Rust. */
 export const CID_V1_VERSION = 1 as const;
@@ -672,7 +710,7 @@ export function sealEncryptedBlobEnvelope(
   const canonicalAad = buildCanonicalAad(aad);
   let ciphertext: Uint8Array;
   try {
-    ciphertext = xchacha20Poly1305Encrypt(key, nonce, plaintext, canonicalAad);
+    ciphertext = xchacha20Poly1305EncryptRaw(key, nonce, plaintext, canonicalAad);
   } catch (err) {
     throw new ChunkVerificationError(
       "AEAD_ENCRYPTION_FAILED",
@@ -779,7 +817,7 @@ export function verifyAndDecryptBlob(
   validateDescriptorAndCiphertext(descriptor, ciphertext);
 
   const canonicalAad = buildCanonicalAad(descriptor.aad);
-  const plaintext = xchacha20Poly1305Decrypt(
+  const plaintext = xchacha20Poly1305DecryptRaw(
     key,
     descriptor.nonce,
     ciphertext,

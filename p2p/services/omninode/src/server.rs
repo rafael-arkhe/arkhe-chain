@@ -9,7 +9,11 @@ use arkhe_inference_router::{
     verify_prepared_async, AttestationProof, RoutedInferenceEnvelope, RouterPersistedState,
     RoutingError, SemanticInferenceRouter,
 };
-use arkhe_p2p_guard::{P2pGuardPolicy, PeerAdmissionPolicy};
+use arkhe_p2p_guard::{
+    BroadcastRevocationBroadcaster, DenyAllQuarantineStore, GuardAdmissionPolicy, P2pGuardPolicy,
+    PeerAdmissionPolicy, PeerQuarantineManager, QuarantineDecision, QuarantineError,
+    QuarantinePolicy, RevocationBroadcaster, RevocationSignal, ViolationKind,
+};
 use arkhe_spice::{InferenceChain, InferenceStepNode};
 use libp2p_core::multiaddr::Protocol;
 use libp2p_core::Multiaddr;
@@ -28,7 +32,7 @@ use crate::libp2p_transport::{
 };
 use crate::storage::{ChunkStorage, PersistedReplayNonce, PersistedStepRecord};
 
-pub use crate::libp2p_transport::{send_request, OMNINODE_RPC_PROTOCOL};
+pub use crate::libp2p_transport::{send_request, send_request_with_overlay, OMNINODE_RPC_PROTOCOL};
 
 /// Limite máximo de bytes por frame CBOR de requisição recebida via `libp2p`.
 pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
@@ -261,7 +265,10 @@ pub struct OmniNodeServer {
     pub port: u16,
     listen_addr: Multiaddr,
     identity: Keypair,
+    inner_admission_policy: Arc<dyn PeerAdmissionPolicy>,
     admission_policy: Arc<dyn PeerAdmissionPolicy>,
+    quarantine_manager: Arc<PeerQuarantineManager>,
+    revocation_broadcaster: Arc<BroadcastRevocationBroadcaster>,
     handshake_verifier: Option<Arc<dyn PeerAdmissionVerifier>>,
     verified_peers: Arc<RwLock<HashMap<PeerId, VerifiedPeerAdmission>>>,
     guard_policy: P2pGuardPolicy,
@@ -333,13 +340,44 @@ impl OmniNodeServer {
             })
             .unwrap_or(0);
 
+        let revocation_broadcaster = Arc::new(BroadcastRevocationBroadcaster::default());
+        let broadcaster_trait: Arc<dyn RevocationBroadcaster> =
+            Arc::clone(&revocation_broadcaster) as Arc<dyn RevocationBroadcaster>;
+        let quarantine_manager = Arc::new(
+            PeerQuarantineManager::new(
+                guard_policy.quarantine,
+                storage.quarantine_store(),
+                Arc::clone(&broadcaster_trait),
+            )
+            .unwrap_or_else(|err| {
+                tracing::error!(
+                    service = "omninode",
+                    error = %err,
+                    "Política de quarentena inválida; ativando modo fail-closed (DenyAllQuarantineStore)"
+                );
+                PeerQuarantineManager::new(
+                    QuarantinePolicy::default(),
+                    Arc::new(DenyAllQuarantineStore),
+                    broadcaster_trait,
+                )
+                .expect("QuarantinePolicy::default() é sempre válida")
+            }),
+        );
+        let guarded_admission: Arc<dyn PeerAdmissionPolicy> = Arc::new(GuardAdmissionPolicy::new(
+            Arc::clone(&admission_policy),
+            Arc::clone(&quarantine_manager),
+        ));
+
         Self {
             node_id: format!("omninode-{peer_id}"),
             storage,
             port,
             listen_addr,
             identity,
-            admission_policy,
+            inner_admission_policy: admission_policy,
+            admission_policy: guarded_admission,
+            quarantine_manager,
+            revocation_broadcaster,
             handshake_verifier: None,
             verified_peers: Arc::new(RwLock::new(HashMap::new())),
             guard_policy,
@@ -385,9 +423,50 @@ impl OmniNodeServer {
         &self.listen_addr
     }
 
-    /// Retorna a política fail-closed de admissão de pares.
+    /// Retorna a política fail-closed de admissão de pares (composta com quarentena persistente).
     pub fn admission_policy(&self) -> Arc<dyn PeerAdmissionPolicy> {
         Arc::clone(&self.admission_policy)
+    }
+
+    /// Substitui o gerenciador de quarentena persistente (ex.: relógio determinístico ou
+    /// emissor de revogação customizado em testes) e recompõe o [`GuardAdmissionPolicy`].
+    pub fn with_quarantine_manager(mut self, manager: Arc<PeerQuarantineManager>) -> Self {
+        self.admission_policy = Arc::new(GuardAdmissionPolicy::new(
+            Arc::clone(&self.inner_admission_policy),
+            Arc::clone(&manager),
+        ));
+        self.quarantine_manager = manager;
+        self
+    }
+
+    /// Retorna o gerenciador de quarentena persistente acoplado ao `OmniNodeServer`.
+    pub fn quarantine_manager(&self) -> Arc<PeerQuarantineManager> {
+        Arc::clone(&self.quarantine_manager)
+    }
+
+    /// Inscreve um consumidor de status/governança para receber [`RevocationSignal`]
+    /// emitido sempre que um peer entra em quarentena persistente (`P2P-AC26`).
+    pub fn subscribe_revocation_signals(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<RevocationSignal> {
+        self.revocation_broadcaster.subscribe()
+    }
+
+    /// Registra uma violação P2P para `peer_id` no [`PeerQuarantineManager`] persistente.
+    pub fn record_peer_violation(
+        &self,
+        peer_id: &PeerId,
+        kind: ViolationKind,
+    ) -> Result<QuarantineDecision, QuarantineError> {
+        self.quarantine_manager
+            .record_violation(&peer_id.to_string(), kind)
+    }
+
+    /// Revoga imediatamente a admissão de handshake KYA em memória para `peer_id`.
+    pub fn revoke_peer_handshake(&self, peer_id: &PeerId) {
+        if let Ok(mut guard) = self.verified_peers.write() {
+            guard.remove(peer_id);
+        }
     }
 
     /// Acopla um verificador P0 fail-closed de handshake KYA/BSL ao `OmniNodeServer`.

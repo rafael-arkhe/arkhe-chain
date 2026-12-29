@@ -29,6 +29,16 @@ const {
   xchacha20Poly1305Decrypt,
   sealEncryptedBlobEnvelope,
   openEncryptedBlobEnvelope,
+  ENVELOPE_VERSION,
+  AEAD_ALG_XCHACHA20_POLY1305,
+  P4StorageError,
+  KuboIpfsPinningClient,
+  LotusFilecoinProofVerifier,
+  P4EncryptedStorageClient,
+  sealEncryptedPayloadWithNonce,
+  openEncryptedPayload,
+  rejectRawPlaintextUpload,
+  hashMerklePair,
 } = require("../dist/index.js");
 
 /**
@@ -629,5 +639,314 @@ test("test_clean_checkout_encrypted_ipfs_envelope", async () => {
     );
   } finally {
     await kuboServer.close();
+  }
+});
+
+/**
+ * Sobe um servidor HTTP loopback simulando a API RPC do IPFS Kubo
+ * (`/api/v0/add`, `/api/v0/pin/add`, `/api/v0/cat`).
+ */
+async function startLoopbackKuboServer() {
+  const blobs = new Map();
+  const pinned = [];
+  let tamperCatBit = false;
+  let requestCount = 0;
+
+  const server = http.createServer((req, res) => {
+    requestCount += 1;
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      const url = new URL(req.url || "/", "http://127.0.0.1");
+
+      if (url.pathname === "/api/v0/add") {
+        const sep = body.indexOf("\r\n\r\n");
+        const tail = body.lastIndexOf("\r\n--");
+        if (sep === -1 || tail <= sep + 4) {
+          res.writeHead(400);
+          res.end("bad multipart");
+          return;
+        }
+        const fileBytes = new Uint8Array(body.subarray(sep + 4, tail));
+        const cid = `bafkrei${blake3Hex(fileBytes).slice(0, 32)}`;
+        blobs.set(cid, fileBytes);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ Hash: cid, Size: String(fileBytes.byteLength) }));
+        return;
+      }
+
+      if (url.pathname === "/api/v0/pin/add") {
+        const cid = url.searchParams.get("arg") || "";
+        pinned.push(cid);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ Pins: [cid] }));
+        return;
+      }
+
+      if (url.pathname === "/api/v0/cat") {
+        const cid = url.searchParams.get("arg") || "";
+        const stored = blobs.get(cid);
+        if (!stored) {
+          res.writeHead(404);
+          res.end("not found");
+          return;
+        }
+        const out = new Uint8Array(stored);
+        if (tamperCatBit && out.byteLength > 0) {
+          out[0] ^= 0x01;
+        }
+        res.writeHead(200, {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(out.byteLength),
+        });
+        res.end(Buffer.from(out));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("unknown");
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    blobs,
+    pinned,
+    setTamperCatBit: (v) => {
+      tamperCatBit = v;
+    },
+    getRequestCount: () => requestCount,
+    close: () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+  };
+}
+
+/** Sobe um servidor HTTP loopback simulando Lotus/Boost JSON-RPC (`/rpc/v0`). */
+async function startLoopbackLotusServer(getResponseObj) {
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(getResponseObj()));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  return {
+    rpcUrl: `http://127.0.0.1:${address.port}/rpc/v0`,
+    close: () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+  };
+}
+
+function buildValidMerkleProofJs(leafHex) {
+  const leaf = Uint8Array.from(Buffer.from(leafHex, "hex"));
+  const siblingRight = new Uint8Array(32).fill(0x5a);
+  const parent = hashMerklePair(leaf, siblingRight);
+  const siblingLeft = new Uint8Array(32).fill(0xa5);
+  const root = hashMerklePair(siblingLeft, parent);
+  return {
+    leaf_blake3: leafHex,
+    inclusion_root: Buffer.from(root).toString("hex"),
+    path: [
+      { sibling_hex: Buffer.from(siblingRight).toString("hex"), side: "right" },
+      { sibling_hex: Buffer.from(siblingLeft).toString("hex"), side: "left" },
+    ],
+  };
+}
+
+test("p4_encrypted_pin_and_filecoin_proof_verification", async () => {
+  // 1. Paridade bit-a-bit XChaCha20-Poly1305 com Rust (`chacha20poly1305` em `arkhe-p2p`).
+  const parityKey = Uint8Array.from({ length: 32 }, (_, i) => i);
+  const parityNonce = Uint8Array.from({ length: 24 }, (_, i) => 0x40 + i);
+  const parityPt = new TextEncoder().encode("arkhe-p4-cross-language-aead-vector");
+  const paritySealed = sealEncryptedPayloadWithNonce(parityKey, parityNonce, parityPt);
+  assert.equal(
+    Buffer.from(paritySealed.ciphertext).toString("hex"),
+    "b54b6e18b5cd0922a297f5d1dcef48fef3d4cab1723e36b70b549c21247246f36296706f1b931554a353628968d7ec61450371"
+  );
+  assert.equal(
+    paritySealed.envelope.plaintext_blake3,
+    "0525fe21fabe4d5b62d63870797c471f25988b7376d0414d9dd7aa70b3ad3124"
+  );
+  assert.equal(
+    paritySealed.envelope.ciphertext_blake3,
+    "dddf8bd21d5534c9a5fb92239fded77608fc3a90fab0726cfa272cfd4e0e1537"
+  );
+  assert.deepEqual(
+    openEncryptedPayload(parityKey, paritySealed.envelope, paritySealed.ciphertext),
+    parityPt
+  );
+
+  // 2. Upload direto em texto claro deve ser bloqueado (`I-07`).
+  const plaintext = new TextEncoder().encode(
+    "arkhe-p4-js-sensitive-payload-never-in-cleartext-on-ipfs"
+  );
+  assert.throws(
+    () => rejectRawPlaintextUpload(plaintext),
+    (err) => err instanceof P4StorageError && err.code === "PlaintextUploadForbidden"
+  );
+
+  const kuboServer = await startLoopbackKuboServer();
+  const samplePieceCid = "baga6ea4seaqao7s73y24kcutaosvacpdjgfe5pw76ooefnyqw4ynr3d2y6x2mpq";
+  let lotusMode = "verified";
+  const lotusServer = await startLoopbackLotusServer(() => {
+    if (lotusMode === "pending") {
+      return {
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          Proposal: {
+            PieceCID: { "/": samplePieceCid },
+            PieceSize: 2048,
+            VerifiedDeal: true,
+            Client: "f1arkheclient0001",
+            Provider: "f012345",
+            EndEpoch: 500000,
+          },
+          State: { SectorStartEpoch: -1, SlashEpoch: -1 },
+        },
+      };
+    }
+    if (lotusMode === "slashed") {
+      return {
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          Proposal: {
+            PieceCID: { "/": samplePieceCid },
+            PieceSize: 2048,
+            VerifiedDeal: true,
+            Client: "f1arkheclient0001",
+            Provider: "f012345",
+            EndEpoch: 500000,
+          },
+          State: { SectorStartEpoch: 1200, SlashEpoch: 2500 },
+        },
+      };
+    }
+    return {
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        Proposal: {
+          PieceCID: { "/": samplePieceCid },
+          PieceSize: 2048,
+          VerifiedDeal: true,
+          Client: "f1arkheclient0001",
+          Provider: "f012345",
+          EndEpoch: 500000,
+        },
+        State: { SectorStartEpoch: 1200, SlashEpoch: -1 },
+      },
+    };
+  });
+
+  try {
+    const kuboClient = new KuboIpfsPinningClient(kuboServer.baseUrl);
+    const lotusVerifier = new LotusFilecoinProofVerifier(lotusServer.rpcUrl);
+    const storage = new P4EncryptedStorageClient(kuboClient, lotusVerifier);
+
+    // 3. Rejeita envelope não cifrado ANTES de disparar qualquer requisição ao IPFS Kubo (`I-07`).
+    const ptHash = blake3Hex(plaintext);
+    const unencryptedEnvelope = {
+      version: ENVELOPE_VERSION,
+      aead_alg: AEAD_ALG_XCHACHA20_POLY1305,
+      nonce: "11".repeat(24),
+      ciphertext_blake3: ptHash,
+      plaintext_blake3: ptHash,
+      cid: "",
+      pin_status: "unpinned",
+      filecoin_deal_proof: null,
+    };
+    await assert.rejects(
+      () => kuboClient.addAndPinEncrypted(unencryptedEnvelope, plaintext),
+      (err) => err instanceof P4StorageError && err.code === "PlaintextUploadForbidden"
+    );
+    assert.equal(kuboServer.getRequestCount(), 0);
+
+    // 4. Fluxo positivo: cifragem AEAD client-side + /api/v0/add + /api/v0/pin/add + /api/v0/cat (`P2P-AC16`, `P2P-AC17`).
+    const key = new Uint8Array(32).fill(0x55);
+    const envelope = await storage.encryptAndStore(key, plaintext);
+    assert.equal(envelope.version, ENVELOPE_VERSION);
+    assert.equal(envelope.aead_alg, AEAD_ALG_XCHACHA20_POLY1305);
+    assert.equal(envelope.pin_status, "pinned");
+    assert.notEqual(envelope.ciphertext_blake3, envelope.plaintext_blake3);
+    assert.ok(kuboServer.pinned.includes(envelope.cid));
+
+    // Garante que o Kubo nunca recebeu plaintext em claro.
+    const storedBlob = kuboServer.blobs.get(envelope.cid);
+    assert.ok(storedBlob instanceof Uint8Array);
+    assert.equal(Buffer.from(storedBlob).includes(Buffer.from(plaintext)), false);
+
+    const recovered = await storage.fetchAndDecrypt(key, envelope);
+    assert.deepEqual(recovered, plaintext);
+
+    // 5. Prova Filecoin positiva via Lotus JSON-RPC + inclusão Merkle (`P2P-AC18`).
+    const validProof = buildValidMerkleProofJs(envelope.ciphertext_blake3);
+    const query = {
+      deal_id: 9001,
+      expected_piece_cid: samplePieceCid,
+      expected_piece_size: 2048,
+      expected_provider: "f012345",
+      current_epoch: 10000,
+      inclusion_proof: validProof,
+    };
+    const verifiedEnv = await storage.verifyAndAttachDealProof(envelope, query);
+    assert.equal(verifiedEnv.filecoin_deal_proof?.verdict, "VERIFIED");
+    assert.equal(verifiedEnv.filecoin_deal_proof?.deal_id, 9001);
+
+    // 6. Negativo P2P-AC18 (HOLD): ausência de prova Merkle ou deal pendente.
+    await assert.rejects(
+      () => lotusVerifier.verifyDealProof(envelope, { ...query, inclusion_proof: null }),
+      (err) =>
+        err instanceof P4StorageError &&
+        err.code === "UnverifiedDealProof" &&
+        err.verdict === "HOLD"
+    );
+
+    lotusMode = "pending";
+    await assert.rejects(
+      () => lotusVerifier.verifyDealProof(envelope, query),
+      (err) =>
+        err instanceof P4StorageError &&
+        err.code === "UnverifiedDealProof" &&
+        err.verdict === "HOLD"
+    );
+
+    // 7. Negativo P2P-AC18 (REJECT): deal punido (slashed) ou prova Merkle adulterada.
+    lotusMode = "slashed";
+    await assert.rejects(
+      () => lotusVerifier.verifyDealProof(envelope, query),
+      (err) =>
+        err instanceof P4StorageError &&
+        err.code === "UnverifiedDealProof" &&
+        err.verdict === "REJECT"
+    );
+
+    lotusMode = "verified";
+    await assert.rejects(
+      () =>
+        lotusVerifier.verifyDealProof(envelope, {
+          ...query,
+          inclusion_proof: { ...validProof, inclusion_root: "00".repeat(32) },
+        }),
+      (err) =>
+        err instanceof P4StorageError &&
+        err.code === "UnverifiedDealProof" &&
+        err.verdict === "REJECT"
+    );
+
+    // 8. Negativo I-08: adulteração de 1 bit no ciphertext servido pelo Kubo -> DigestMismatch.
+    kuboServer.setTamperCatBit(true);
+    await assert.rejects(
+      () => storage.fetchAndDecrypt(key, envelope),
+      (err) => err instanceof P4StorageError && err.code === "DigestMismatch"
+    );
+  } finally {
+    await kuboServer.close();
+    await lotusServer.close();
   }
 });

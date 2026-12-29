@@ -1,0 +1,147 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omninode-domain-b
+  namespace: arkhe-domain-b
+  labels:
+    app.kubernetes.io/name: omninode-domain-b
+    app.kubernetes.io/part-of: arkhe-p2p
+    arkhe.io/domain: domain-b
+    security.arkhe.io/privacy-overlay: tor-wireguard
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: omninode-domain-b
+      arkhe.io/domain: domain-b
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: omninode-domain-b
+        app.kubernetes.io/part-of: arkhe-p2p
+        arkhe.io/domain: domain-b
+        security.arkhe.io/privacy-overlay: tor-wireguard
+    spec:
+      automountServiceAccountToken: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: omninode
+          image: ghcr.io/rafael-arkhe/omninode-service:v0.1.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OMNINODE_STORAGE_PATH
+              value: /var/lib/omninode/chunks.sqlite3
+            - name: OMNINODE_IDENTITY_KEY_PATH
+              value: /var/lib/omninode/omninode-identity.key
+            - name: OMNINODE_LISTEN_ADDR
+              value: /ip4/127.0.0.1/tcp/9001
+            - name: OMNINODE_HEALTH_ADDR
+              value: 127.0.0.1:9002
+            - name: OMNINODE_PRIVACY_MODE
+              value: tor_over_wireguard
+            - name: OMNINODE_TOR_SOCKS_ADDR
+              value: 127.0.0.1:9050
+            - name: OMNINODE_WG_INTERFACE
+              value: wg0
+            - name: OMNINODE_OVERLAY_PROBE_TIMEOUT_MS
+              value: "2000"
+            - name: OMNINODE_ALLOW_CLEARNET_FALLBACK
+              value: "false"
+          ports:
+            - name: p2p-loopback
+              containerPort: 9001
+              protocol: TCP
+            - name: health-loopback
+              containerPort: 9002
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9002
+              host: 127.0.0.1
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 9002
+              host: 127.0.0.1
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 1
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: omninode-state
+              mountPath: /var/lib/omninode
+        - name: tor
+          image: ghcr.io/torproject/tor:0.4.8
+          imagePullPolicy: IfNotPresent
+          args:
+            - --SocksPort
+            - 127.0.0.1:9050 IsolateClientAddr IsolateClientProtocol IsolateDestAddr IsolateDestPort
+            - --DNSPort
+            - "0"
+            - --DataDirectory
+            - /var/lib/tor
+            - --Log
+            - notice stdout
+          ports:
+            - name: tor-socks5
+              containerPort: 9050
+              protocol: TCP
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10002
+            runAsGroup: 10002
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tor-data
+              mountPath: /var/lib/tor
+        - name: wireguard
+          image: lscr.io/linuxserver/wireguard:1.0.20210914
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: WG_INTERFACE
+              value: wg0
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - NET_ADMIN
+          volumeMounts:
+            - name: wireguard-config
+              mountPath: /etc/wireguard
+              readOnly: true
+            - name: wireguard-run
+              mountPath: /run/wireguard
+      volumes:
+        - name: omninode-state
+          emptyDir: {}
+        - name: tor-data
+          emptyDir: {}
+        - name: wireguard-run
+          emptyDir: {}
+        - name: wireguard-config
+          secret:
+            secretName: omninode-domain-b-wireguard
+            defaultMode: 0400

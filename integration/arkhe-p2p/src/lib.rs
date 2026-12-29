@@ -1,9 +1,11 @@
-//! Bounded raw-blob acquisition, offline Bao verification, and Phase 4A
-//! client-side AEAD (XChaCha20-Poly1305 + BLAKE3) IPFS Kubo pinning.
+//! Bounded raw-blob acquisition, offline Bao verification, and P4 encrypted distributed storage
+//! (client-side XChaCha20-Poly1305 AEAD, IPFS Kubo pinning, and Filecoin deal proof verification).
 //! E02 frozen manifest profiles remain untouched.
 pub mod discovery;
 pub mod hashtree;
 pub mod ipfs;
+pub mod p4_aead;
+pub mod p4_storage;
 pub mod transport;
 pub mod verify;
 
