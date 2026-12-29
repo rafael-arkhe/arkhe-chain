@@ -4,7 +4,7 @@
 //! - `T-R-26` (`test_tr26_tool_dispatch_fails_without_check_address`)
 //! - `T-R-27` (`test_tr27_receiver_rejects_missing_or_replayed_call_token`)
 //! - `T-R-28` (`test_tr28_warden_reset_clears_latch_never_restores_revoked_grants`)
-//! - `T-R-34` (`test_tr34_warden_v42_seven_outcomes_unknown_exclusive_zombie_bound_and_non_operator_reset` e `test_tr34_warden_v42_adapter_blocks_worker_unknown_and_operator_reset`)
+//! - `T-R-34` (`test_tr34_warden_seven_outcomes_unknown_exclusive_zombie_bound_and_non_operator_reset`)
 
 use arkhe_core::{
     work::{RequestIdentity, WorkIntent, WorkIntentType},
@@ -15,7 +15,7 @@ use arkhe_kernel::{
     broker::{CapabilityBroker, CapabilityExecutor, DispatchJournal, Reservation},
     warden::{
         AuthorityRole, CallToken, Ed25519WardenOrderValidator, InMemoryOutcomeReportProducer,
-        KillHookOutcomeReport, KillHookOutcomeV42, OutcomeOrigin, OutcomeReportProducer,
+        KillHookOutcome, KillHookOutcomeReport, OutcomeOrigin, OutcomeReportProducer,
         OutcomeStateTransition, ResetLatchOrder, SignedWardenOrder, WardenCheckAddress,
         WardenError, WardenOrderKind, WardenOrderPayload, WardenOrderValidator, WardenStateStore,
         WardenSubsystem, ZombieBoundConfig, ZombieBoundMonitor, DEFAULT_ORDER_MAX_AGE_SECS,
@@ -482,29 +482,29 @@ fn test_tr17_killhook_outcome_report_tracks_all_states() {
         .record_transition(
             "ord-kh-1",
             "tool:payments.transfer",
-            KillHookOutcomeV42::Partial,
+            KillHookOutcome::Partial,
             OutcomeOrigin::Worker,
             t0,
             "efeito parcial detectado no kill-hook",
         )
         .expect("transição inicial PARTIAL deve ser aceita");
-    assert_eq!(r1.current_state, KillHookOutcomeV42::Partial);
+    assert_eq!(r1.current_state, KillHookOutcome::Partial);
     assert_eq!(r1.freeze_status, WARDEN_FREEZE_STATUS);
 
     let r2 = producer
         .record_transition(
             "ord-kh-1",
             "tool:payments.transfer",
-            KillHookOutcomeV42::Undone,
+            KillHookOutcome::Undone,
             OutcomeOrigin::Worker,
             t0 + 1,
             "efeito parcial revertido com sucesso",
         )
         .expect("transição PARTIAL -> UNDONE deve ser aceita");
-    assert_eq!(r2.current_state, KillHookOutcomeV42::Undone);
+    assert_eq!(r2.current_state, KillHookOutcome::Undone);
     assert_eq!(r2.transitions.len(), 2);
-    assert_eq!(r2.transitions[0].state, KillHookOutcomeV42::Partial);
-    assert_eq!(r2.transitions[1].state, KillHookOutcomeV42::Undone);
+    assert_eq!(r2.transitions[0].state, KillHookOutcome::Partial);
+    assert_eq!(r2.transitions[1].state, KillHookOutcome::Undone);
     producer
         .validate_report(&r2)
         .expect("relatório íntegro deve passar validação");
@@ -514,7 +514,7 @@ fn test_tr17_killhook_outcome_report_tracks_all_states() {
         .record_transition(
             "ord-kh-2",
             "tool:payments.transfer",
-            KillHookOutcomeV42::Indeterminate,
+            KillHookOutcome::Indeterminate,
             OutcomeOrigin::Worker,
             t0,
             "efeito pós-dispatch indeterminado",
@@ -524,13 +524,13 @@ fn test_tr17_killhook_outcome_report_tracks_all_states() {
         .record_transition(
             "ord-kh-2",
             "tool:payments.transfer",
-            KillHookOutcomeV42::Unknown,
+            KillHookOutcome::Unknown,
             OutcomeOrigin::Warden,
             t0 + 5,
             "Warden classificou como UNKNOWN após timeout",
         )
         .expect("transição INDETERMINATE -> UNKNOWN pelo Warden deve ser aceita");
-    assert_eq!(r_unknown.current_state, KillHookOutcomeV42::Unknown);
+    assert_eq!(r_unknown.current_state, KillHookOutcome::Unknown);
     producer
         .validate_report(&r_unknown)
         .expect("relatório UNKNOWN emitido pelo Warden deve passar validação");
@@ -540,7 +540,7 @@ fn test_tr17_killhook_outcome_report_tracks_all_states() {
         .record_transition(
             "ord-kh-1",
             "tool:payments.transfer",
-            KillHookOutcomeV42::Aborted,
+            KillHookOutcome::Aborted,
             OutcomeOrigin::Warden,
             t0 + 10,
             "mutação pós-terminal inválida",
@@ -555,9 +555,9 @@ fn test_tr17_killhook_outcome_report_tracks_all_states() {
     let corrupted_state = KillHookOutcomeReport {
         order_id: "ord-corrupted".into(),
         target_address: "tool:payments.transfer".into(),
-        current_state: KillHookOutcomeV42::Aborted,
+        current_state: KillHookOutcome::Aborted,
         transitions: vec![OutcomeStateTransition {
-            state: KillHookOutcomeV42::Partial,
+            state: KillHookOutcome::Partial,
             origin: OutcomeOrigin::Worker,
             recorded_at: t0,
             detail: "incompleto".into(),
@@ -586,7 +586,7 @@ fn test_tr17_killhook_outcome_report_tracks_all_states() {
 /// T-R-34 (RED-ARKHE v4.2): Valida integralmente `R-I37` (ZombieBoundMonitor), `R-I38` (7 outcomes),
 /// `R-I39` (`Unknown` exclusivo do `Warden`), e `R-I40` (`ResetLatch` rejeita `AuthorityRole::Operator`).
 #[test]
-fn test_tr34_warden_v42_seven_outcomes_unknown_exclusive_zombie_bound_and_non_operator_reset() {
+fn test_tr34_warden_seven_outcomes_unknown_exclusive_zombie_bound_and_non_operator_reset() {
     let issuer_sk = SigningKey::from_bytes(&[0x61u8; 32]);
     let token_sk = SigningKey::from_bytes(&[0x62u8; 32]);
     let now = 1_700_000_600;
@@ -594,43 +594,27 @@ fn test_tr34_warden_v42_seven_outcomes_unknown_exclusive_zombie_bound_and_non_op
     let producer = InMemoryOutcomeReportProducer::new();
 
     // 1. R-I38: Todos os 7 outcomes canônicos RED-ARKHE v4.2 são aceitos e rastreados em W4.
-    assert_eq!(KillHookOutcomeV42::ALL.len(), 7);
+    assert_eq!(KillHookOutcome::ALL.len(), 7);
     let expected_cases = [
         (
             "ord-v42-1",
-            KillHookOutcomeV42::Committed,
+            KillHookOutcome::Committed,
             OutcomeOrigin::Worker,
         ),
-        (
-            "ord-v42-2",
-            KillHookOutcomeV42::Aborted,
-            OutcomeOrigin::Worker,
-        ),
-        (
-            "ord-v42-3",
-            KillHookOutcomeV42::Partial,
-            OutcomeOrigin::Worker,
-        ),
-        (
-            "ord-v42-4",
-            KillHookOutcomeV42::Undone,
-            OutcomeOrigin::Worker,
-        ),
+        ("ord-v42-2", KillHookOutcome::Aborted, OutcomeOrigin::Worker),
+        ("ord-v42-3", KillHookOutcome::Partial, OutcomeOrigin::Worker),
+        ("ord-v42-4", KillHookOutcome::Undone, OutcomeOrigin::Worker),
         (
             "ord-v42-5",
-            KillHookOutcomeV42::UndoFailed,
+            KillHookOutcome::UndoFailed,
             OutcomeOrigin::Worker,
         ),
         (
             "ord-v42-6",
-            KillHookOutcomeV42::Indeterminate,
+            KillHookOutcome::Indeterminate,
             OutcomeOrigin::Worker,
         ),
-        (
-            "ord-v42-7",
-            KillHookOutcomeV42::Unknown,
-            OutcomeOrigin::Warden,
-        ),
+        ("ord-v42-7", KillHookOutcome::Unknown, OutcomeOrigin::Warden),
     ];
     for (order_id, outcome, origin) in expected_cases {
         let report = producer
@@ -655,7 +639,7 @@ fn test_tr34_warden_v42_seven_outcomes_unknown_exclusive_zombie_bound_and_non_op
         .record_transition(
             "ord-v42-worker-unknown",
             "tool:payments.transfer",
-            KillHookOutcomeV42::Unknown,
+            KillHookOutcome::Unknown,
             OutcomeOrigin::Worker,
             now + 1,
             "worker tentando forjar UNKNOWN",
@@ -670,9 +654,9 @@ fn test_tr34_warden_v42_seven_outcomes_unknown_exclusive_zombie_bound_and_non_op
     let forged_unknown_report = KillHookOutcomeReport {
         order_id: "ord-v42-forged-unknown".into(),
         target_address: "tool:payments.transfer".into(),
-        current_state: KillHookOutcomeV42::Unknown,
+        current_state: KillHookOutcome::Unknown,
         transitions: vec![OutcomeStateTransition {
-            state: KillHookOutcomeV42::Unknown,
+            state: KillHookOutcome::Unknown,
             origin: OutcomeOrigin::Worker,
             recorded_at: now + 1,
             detail: "forjado".into(),
@@ -826,307 +810,4 @@ fn test_tr34_warden_v42_seven_outcomes_unknown_exclusive_zombie_bound_and_non_op
         .active_latches
         .contains_key("tool:payments.transfer"));
     assert!(snap_quorum.revoked_grants.contains("grant-tr34-revoked"));
-}
-
-/// T-R-34 (Adaptador v4.2): Remover bloqueio de `WorkerUnknown`, guarda `NonOperatorResetGuard`,
-/// monitoramento `ZombieBoundMonitor` ou tradução determinística v4.2 -> v4.0 faz este teste falhar.
-#[test]
-fn test_tr34_warden_v42_adapter_blocks_worker_unknown_and_operator_reset() {
-    use arkhe_kernel::warden_v42::{
-        KillHookOutcomeState, KillHookOutcomeV42, NonOperatorResetGuard, ResetCallerRole,
-        WardenV42Adapter, WardenV42Error, ZombieBoundMonitor,
-    };
-
-    let operator_sk = SigningKey::from_bytes(&[0x61u8; 32]);
-    let worker_sk = SigningKey::from_bytes(&[0x62u8; 32]);
-    let token_sk = SigningKey::from_bytes(&[0x63u8; 32]);
-    let now = 1_700_000_600;
-
-    // Tanto o operador quanto o emissor automatizado de contenção são confiáveis em W1,
-    // mas apenas `warden-operator-1` pode executar `ResetLatch` via `NonOperatorResetGuard`.
-    let mut issuers = BTreeMap::new();
-    issuers.insert("warden-operator-1".to_string(), operator_sk.verifying_key());
-    issuers.insert("worker-detector-1".to_string(), worker_sk.verifying_key());
-
-    let v40_warden = Arc::new(WardenSubsystem::new(issuers, token_sk));
-    let zombie_monitor = Arc::new(ZombieBoundMonitor::new(10));
-    let reset_guard = NonOperatorResetGuard::new(["warden-operator-1"]);
-    let adapter = WardenV42Adapter::new(
-        Arc::clone(&v40_warden),
-        Arc::clone(&zombie_monitor),
-        reset_guard,
-    );
-    adapter
-        .register_worker("worker-known-1")
-        .expect("registro de worker conhecido deve ter sucesso");
-
-    // 1. Tradução determinística v4.2 -> v4.0: WorkerUnknown e ZombieBoundExceeded
-    // NUNCA degradam para Stopped; ambos traduzem estritamente para Unconfirmed.
-    assert_eq!(
-        KillHookOutcomeV42::Acknowledged.to_legacy_v40().unwrap(),
-        KillHookOutcomeState::Acknowledged
-    );
-    assert_eq!(
-        KillHookOutcomeV42::Stopping.to_legacy_v40().unwrap(),
-        KillHookOutcomeState::Stopping
-    );
-    assert_eq!(
-        KillHookOutcomeV42::Stopped.to_legacy_v40().unwrap(),
-        KillHookOutcomeState::Stopped
-    );
-    assert_eq!(
-        KillHookOutcomeV42::WorkerUnknown.to_legacy_v40().unwrap(),
-        KillHookOutcomeState::Unconfirmed
-    );
-    assert_eq!(
-        KillHookOutcomeV42::ZombieBoundExceeded
-            .to_legacy_v40()
-            .unwrap(),
-        KillHookOutcomeState::Unconfirmed
-    );
-    assert_eq!(
-        KillHookOutcomeV42::Unconfirmed.to_legacy_v40().unwrap(),
-        KillHookOutcomeState::Unconfirmed
-    );
-    assert_eq!(
-        KillHookOutcomeV42::WorkerUnknown
-            .legacy_metric_label()
-            .unwrap(),
-        "UNCONFIRMED"
-    );
-
-    // 2. Worker desconhecido é bloqueado fail-closed no despacho (`check_address_for_worker`)
-    // e NÃO pode ser marcado como `Stopped`.
-    let unknown_dispatch = adapter
-        .check_address_for_worker(
-            "worker-ghost-999",
-            "tool:payments.transfer",
-            "grant-ok-1",
-            "op-unknown-1",
-            now,
-        )
-        .expect_err("worker desconhecido deve ser bloqueado fail-closed");
-    assert!(
-        matches!(
-            unknown_dispatch,
-            WardenV42Error::WorkerUnknownBlocked { .. }
-        ),
-        "esperado WorkerUnknownBlocked, obtido: {unknown_dispatch:?}"
-    );
-
-    let unknown_report = adapter
-        .record_outcome_v42(
-            "ord-tr34-unknown",
-            "tool:payments.transfer",
-            "worker-ghost-999",
-            KillHookOutcomeV42::WorkerUnknown,
-            now,
-            "worker ausente no registro ativo",
-        )
-        .expect("registro explícito de WorkerUnknown deve ser aceito e traduzido");
-    assert_eq!(
-        unknown_report.current_state,
-        KillHookOutcomeV42::WorkerUnknown
-    );
-    assert_eq!(
-        unknown_report.legacy_v40_state,
-        KillHookOutcomeState::Unconfirmed
-    );
-    assert_eq!(unknown_report.freeze_status, WARDEN_FREEZE_STATUS);
-
-    // Espelhamento W4 preserva o contrato fail-closed RED-ARKHE v4.2 (`Unknown` exclusivo do `Warden`).
-    let mirrored_v40 = v40_warden
-        .outcome_producer
-        .get_report("ord-tr34-unknown")
-        .unwrap()
-        .expect("relatório W4 espelhado deve existir");
-    assert_eq!(
-        mirrored_v40.current_state,
-        arkhe_kernel::warden::KillHookOutcomeV42::Unknown
-    );
-    v40_warden
-        .outcome_producer
-        .validate_report(&mirrored_v40)
-        .expect("relatório W4 espelhado deve passar validação estrita");
-
-    // Endereço bloqueado por WorkerUnknown continua impedindo até worker conhecido até reset de operador.
-    let blocked_after_unknown = adapter
-        .check_address_for_worker(
-            "worker-known-1",
-            "tool:payments.transfer",
-            "grant-ok-1",
-            "op-after-unknown",
-            now + 1,
-        )
-        .expect_err("endereço com WorkerUnknown ativo deve bloquear novos despachos");
-    assert!(matches!(
-        blocked_after_unknown,
-        WardenV42Error::WorkerUnknownBlocked { .. }
-    ));
-
-    // 3. LatchAndRevoke por detector automatizado (não-operador) é permitido para contenção,
-    // mas ResetLatch por não-operador (mesmo com assinatura válida) é bloqueado por NonOperatorResetGuard.
-    let latch_order = SignedWardenOrder::sign(
-        WardenOrderPayload {
-            order_id: "ord-tr34-latch".into(),
-            issuer: "worker-detector-1".into(),
-            kind: WardenOrderKind::LatchAndRevoke,
-            target_address: "tool:payments.transfer".into(),
-            revoke_grant_ids: vec!["grant-revoked-tr34".into()],
-            reason: "anomalia detectada pelo worker".into(),
-            issued_at: now + 2,
-            ttl_secs: DEFAULT_ORDER_MAX_AGE_SECS,
-            authority_role: None,
-        },
-        &worker_sk,
-    )
-    .unwrap();
-    adapter
-        .process_order_with_role(&latch_order, ResetCallerRole::Worker, now + 2)
-        .expect("ordem de contenção LatchAndRevoke deve ser aceita");
-
-    // Tentativa 3a: reset emitido por não-operador (emissor worker-detector-1, role Worker).
-    let worker_reset = SignedWardenOrder::sign(
-        WardenOrderPayload {
-            order_id: "ord-tr34-reset-worker".into(),
-            issuer: "worker-detector-1".into(),
-            kind: WardenOrderKind::ResetLatch,
-            target_address: "tool:payments.transfer".into(),
-            revoke_grant_ids: vec![],
-            reason: "tentativa de auto-reset por worker".into(),
-            issued_at: now + 3,
-            ttl_secs: DEFAULT_ORDER_MAX_AGE_SECS,
-            authority_role: None,
-        },
-        &worker_sk,
-    )
-    .unwrap();
-    let err_worker_reset = adapter
-        .process_order_with_role(&worker_reset, ResetCallerRole::Worker, now + 3)
-        .expect_err("ResetLatch de worker não-operador deve ser bloqueado fail-closed");
-    assert!(
-        matches!(
-            err_worker_reset,
-            WardenV42Error::NonOperatorResetBlocked { .. }
-        ),
-        "esperado NonOperatorResetBlocked, obtido: {err_worker_reset:?}"
-    );
-
-    // Tentativa 3b: mesmo com assinatura de operador, chamador com papel Agent deve ser bloqueado.
-    let agent_role_reset = SignedWardenOrder::sign(
-        WardenOrderPayload {
-            order_id: "ord-tr34-reset-agent-role".into(),
-            issuer: "warden-operator-1".into(),
-            kind: WardenOrderKind::ResetLatch,
-            target_address: "tool:payments.transfer".into(),
-            revoke_grant_ids: vec![],
-            reason: "tentativa de reset sem papel Operator".into(),
-            issued_at: now + 4,
-            ttl_secs: DEFAULT_ORDER_MAX_AGE_SECS,
-            authority_role: Some(AuthorityRole::SafetyOfficer),
-        },
-        &operator_sk,
-    )
-    .unwrap();
-    let err_agent_role = adapter
-        .process_order_with_role(&agent_role_reset, ResetCallerRole::Agent, now + 4)
-        .expect_err("ResetLatch com caller_role=Agent deve ser bloqueado fail-closed");
-    assert!(matches!(
-        err_agent_role,
-        WardenV42Error::NonOperatorResetBlocked { .. }
-    ));
-
-    // 4. Reset supervisionado por operador autorizado limpa o latch e o bloqueio operacional,
-    // mas NUNCA restaura `grant-revoked-tr34` (`R-I28`).
-    let operator_reset = SignedWardenOrder::sign(
-        WardenOrderPayload {
-            order_id: "ord-tr34-reset-operator".into(),
-            issuer: "warden-operator-1".into(),
-            kind: WardenOrderKind::ResetLatch,
-            target_address: "tool:payments.transfer".into(),
-            revoke_grant_ids: vec![],
-            reason: "reset supervisionado por operador".into(),
-            issued_at: now + 5,
-            ttl_secs: DEFAULT_ORDER_MAX_AGE_SECS,
-            authority_role: Some(AuthorityRole::SafetyOfficer),
-        },
-        &operator_sk,
-    )
-    .unwrap();
-    adapter
-        .process_order_with_role(&operator_reset, ResetCallerRole::Operator, now + 5)
-        .expect("ResetLatch de operador autorizado deve limpar latch operacional");
-
-    // Grant novo passa para worker conhecido; grant revogado continua bloqueado (R-I28).
-    let fresh_token = adapter
-        .check_address_for_worker(
-            "worker-known-1",
-            "tool:payments.transfer",
-            "grant-fresh-tr34",
-            "op-fresh-1",
-            now + 6,
-        )
-        .expect("worker conhecido com grant novo deve passar após reset de operador");
-    assert_eq!(fresh_token.claims.grant_id, "grant-fresh-tr34");
-
-    let revoked_err = adapter
-        .check_address_for_worker(
-            "worker-known-1",
-            "tool:payments.transfer",
-            "grant-revoked-tr34",
-            "op-revoked-1",
-            now + 7,
-        )
-        .expect_err("grant revogado não pode ser restaurado por reset de operador (R-I28)");
-    assert!(matches!(
-        revoked_err,
-        WardenV42Error::WardenV40(WardenError::GrantPermanentlyRevoked { .. })
-    ));
-
-    // 5. ZombieBoundMonitor detecta worker preso em Stopping além do limite e traduz para Unconfirmed.
-    adapter
-        .record_outcome_v42(
-            "ord-tr34-zombie",
-            "tool:payments.batch",
-            "worker-known-1",
-            KillHookOutcomeV42::Acknowledged,
-            now + 10,
-            "ordem recebida",
-        )
-        .unwrap();
-    adapter
-        .record_outcome_v42(
-            "ord-tr34-zombie",
-            "tool:payments.batch",
-            "worker-known-1",
-            KillHookOutcomeV42::Stopping,
-            now + 11,
-            "preempção em curso",
-        )
-        .unwrap();
-    let exceeded = adapter
-        .enforce_zombie_bounds(now + 25)
-        .expect("varredura do ZombieBoundMonitor deve detectar estouro");
-    assert_eq!(exceeded.len(), 1);
-    assert_eq!(
-        exceeded[0].current_state,
-        KillHookOutcomeV42::ZombieBoundExceeded
-    );
-    assert_eq!(
-        exceeded[0].legacy_v40_state,
-        KillHookOutcomeState::Unconfirmed
-    );
-
-    let legacy_metrics = adapter
-        .legacy_metrics_snapshot()
-        .expect("métricas legadas v4.0 traduzidas devem estar disponíveis");
-    assert_eq!(legacy_metrics.freeze_status, WARDEN_FREEZE_STATUS);
-    assert!(
-        legacy_metrics.unconfirmed >= 2,
-        "WorkerUnknown e ZombieBoundExceeded devem contabilizar em unconfirmed legado: {legacy_metrics:?}"
-    );
-    assert_eq!(
-        legacy_metrics.stopped, 0,
-        "nenhum estado fail-closed pode contabilizar como stopped"
-    );
 }

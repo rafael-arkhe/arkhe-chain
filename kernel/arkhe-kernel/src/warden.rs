@@ -820,9 +820,7 @@ pub const fn is_valid_outcome_transition(
             )
             | (
                 Some(KillHookOutcome::Indeterminate),
-                KillHookOutcome::Undone
-                    | KillHookOutcome::UndoFailed
-                    | KillHookOutcome::Unknown
+                KillHookOutcome::Undone | KillHookOutcome::UndoFailed | KillHookOutcome::Unknown
             )
     )
 }

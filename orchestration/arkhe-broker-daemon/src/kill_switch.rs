@@ -161,31 +161,156 @@ impl KillSwitchController {
     /// - emissão exclusiva dos 7 outcomes canônicos [`KillHookOutcome`] com [`OutcomeOrigin::Warden`] (`R-I38`, `R-I39`).
     pub fn apply_warden_order_with_authority(
         &self,
-        _order: &SignedWardenOrder,
-        _authority_role: Option<AuthorityRole>,
-        _in_flight_age_ms: Option<u64>,
-        _now_secs: u64,
-        _driver: &dyn PreemptionDriver,
+        order: &SignedWardenOrder,
+        authority_role: Option<AuthorityRole>,
+        in_flight_age_ms: Option<u64>,
+        now_secs: u64,
+        driver: &dyn PreemptionDriver,
     ) -> Result<(WardenStateSnapshot, Option<KillHookOutcomeReport>), WardenError> {
-        Err(WardenError::NotImplemented {
-            component: "apply_warden_order_with_authority",
-        })
+        let warden = self
+            .warden
+            .as_ref()
+            .ok_or_else(|| WardenError::MissingCheckAddress {
+                address: order.payload.target_address.clone(),
+            })?;
+
+        if order.payload.kind == WardenOrderKind::ResetLatch {
+            match authority_role {
+                Some(role) if !role.can_reset_latch() => {
+                    return Err(WardenError::NonOperatorAuthorityRequired { role: Some(role) });
+                }
+                Some(role) => {
+                    if let Some(payload_role) = order.payload.authority_role {
+                        if !payload_role.can_reset_latch() {
+                            return Err(WardenError::NonOperatorAuthorityRequired {
+                                role: Some(payload_role),
+                            });
+                        }
+                        if payload_role != role {
+                            return Err(WardenError::InvalidOrderPayload {
+                                reason: format!(
+                                    "divergência de authority_role no ResetLatch: chamador={role:?}, payload={payload_role:?}"
+                                ),
+                            });
+                        }
+                    }
+                }
+                None => match order.payload.authority_role {
+                    Some(role) if role.can_reset_latch() => {}
+                    other => {
+                        return Err(WardenError::NonOperatorAuthorityRequired { role: other });
+                    }
+                },
+            }
+        }
+
+        let started = Instant::now();
+        let (validated, snapshot) = warden.process_order(order, now_secs)?;
+        let payload = validated.payload();
+
+        if payload.kind != WardenOrderKind::LatchAndRevoke {
+            return Ok((snapshot, None));
+        }
+
+        let target_address = &payload.target_address;
+
+        let targets: Vec<(Digest32, PreemptionTarget, PreemptionPhase)> = self
+            .lock_in_flight()
+            .map_err(|_| WardenError::LockPoisoned)?
+            .iter()
+            .map(|(op, (t, p))| (*op, t.clone(), *p))
+            .collect();
+
+        let mut any_unconfirmed = false;
+        for (_op, target, phase) in targets {
+            let outcome = preempt_target(&target, phase, driver);
+            if matches!(
+                outcome,
+                Preemption::PreemptedUncertain { .. } | Preemption::Failed { .. }
+            ) {
+                any_unconfirmed = true;
+            }
+        }
+
+        if let Some(monitor) = self.zombie_bound_monitor {
+            let observed_age_ms = in_flight_age_ms.unwrap_or_else(|| {
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+            });
+            if let Err(err @ WardenError::ZombieBoundExceeded { age_ms, bound_ms }) =
+                monitor.check_age(observed_age_ms)
+            {
+                let detail = format!(
+                    "limite de vida zumbi excedido em W4 ({age_ms}ms > {bound_ms}ms); classificado como UNKNOWN pelo Warden"
+                );
+                let _ = warden.outcome_producer.record_transition(
+                    &payload.order_id,
+                    target_address,
+                    KillHookOutcome::Unknown,
+                    OutcomeOrigin::Warden,
+                    now_secs,
+                    &detail,
+                );
+                arkhe_telemetry::record_rpc_duration(
+                    "warden_outcome",
+                    KillHookOutcome::Unknown.as_str(),
+                    started.elapsed(),
+                );
+                return Err(err);
+            }
+        }
+
+        let (final_state, detail) = if any_unconfirmed {
+            (
+                KillHookOutcome::Indeterminate,
+                "preempção pós-dispatch ou falha de driver; efeito indeterminado",
+            )
+        } else {
+            (
+                KillHookOutcome::Aborted,
+                "todos os alvos em voo abortados com confirmação",
+            )
+        };
+        let report = warden.outcome_producer.record_transition(
+            &payload.order_id,
+            target_address,
+            final_state,
+            OutcomeOrigin::Warden,
+            now_secs,
+            detail,
+        )?;
+        arkhe_telemetry::record_rpc_duration(
+            "warden_outcome",
+            report.current_state.as_str(),
+            started.elapsed(),
+        );
+        Ok((snapshot, Some(report)))
     }
 
     /// Registra explicitamente um outcome canônico [`KillHookOutcome`] em W4,
     /// impondo exclusividade de [`KillHookOutcome::Unknown`] para [`OutcomeOrigin::Warden`] (`R-I38`, `R-I39`).
     pub fn record_warden_outcome(
         &self,
-        _order_id: &str,
-        _target_address: &str,
-        _outcome: KillHookOutcome,
-        _origin: OutcomeOrigin,
-        _recorded_at: u64,
-        _detail: &str,
+        order_id: &str,
+        target_address: &str,
+        outcome: KillHookOutcome,
+        origin: OutcomeOrigin,
+        recorded_at: u64,
+        detail: &str,
     ) -> Result<KillHookOutcomeReport, WardenError> {
-        Err(WardenError::NotImplemented {
-            component: "record_warden_outcome",
-        })
+        let warden = self
+            .warden
+            .as_ref()
+            .ok_or_else(|| WardenError::MissingCheckAddress {
+                address: target_address.to_string(),
+            })?;
+        warden.outcome_producer.record_transition(
+            order_id,
+            target_address,
+            outcome,
+            origin,
+            recorded_at,
+            detail,
+        )
     }
 
     /// Consulta pré-tool obrigatória (`R-I26`): exige kill-switch global aberto e consulta
@@ -251,59 +376,13 @@ impl KillSwitchController {
         now_secs: u64,
         driver: &dyn PreemptionDriver,
     ) -> Result<(WardenStateSnapshot, Option<KillHookOutcomeReport>), WardenError> {
-        let warden = self
-            .warden
-            .as_ref()
-            .ok_or_else(|| WardenError::MissingCheckAddress {
-                address: order.payload.target_address.clone(),
-            })?;
-        let (validated, snapshot) = warden.process_order(order, now_secs)?;
-        let payload = validated.payload();
-
-        if payload.kind != WardenOrderKind::LatchAndRevoke {
-            return Ok((snapshot, None));
-        }
-
-        let target_address = &payload.target_address;
-
-        let targets: Vec<(Digest32, PreemptionTarget, PreemptionPhase)> = self
-            .lock_in_flight()
-            .map_err(|_| WardenError::LockPoisoned)?
-            .iter()
-            .map(|(op, (t, p))| (*op, t.clone(), *p))
-            .collect();
-
-        let mut any_unconfirmed = false;
-        for (_op, target, phase) in targets {
-            let outcome = preempt_target(&target, phase, driver);
-            if matches!(
-                outcome,
-                Preemption::PreemptedUncertain { .. } | Preemption::Failed { .. }
-            ) {
-                any_unconfirmed = true;
-            }
-        }
-
-        let (final_state, detail) = if any_unconfirmed {
-            (
-                KillHookOutcome::Indeterminate,
-                "preempção pós-dispatch ou falha de driver; efeito indeterminado",
-            )
-        } else {
-            (
-                KillHookOutcome::Aborted,
-                "todos os alvos em voo abortados com confirmação",
-            )
-        };
-        let report = warden.outcome_producer.record_transition(
-            &payload.order_id,
-            target_address,
-            final_state,
-            OutcomeOrigin::Warden,
+        self.apply_warden_order_with_authority(
+            order,
+            order.payload.authority_role,
+            None,
             now_secs,
-            detail,
-        )?;
-        Ok((snapshot, Some(report)))
+            driver,
+        )
     }
 
     fn lock_journal(&self) -> Result<MutexGuard<'_, SqliteDispatchJournal>, String> {
@@ -1514,13 +1593,10 @@ mod health_tests {
             .apply_warden_order(&latch_order, now + 2, &DummyPreemptionDriver)
             .expect("ordem LatchAndRevoke deve ser aplicada");
         let report = report.expect("LatchAndRevoke deve emitir KillHookOutcomeReport W4");
-        assert_eq!(report.current_state, KillHookOutcomeV42::Indeterminate);
+        assert_eq!(report.current_state, KillHookOutcome::Indeterminate);
         assert_eq!(report.freeze_status, WARDEN_FREEZE_STATUS);
         assert_eq!(report.transitions.len(), 1);
-        assert_eq!(
-            report.transitions[0].state,
-            KillHookOutcomeV42::Indeterminate
-        );
+        assert_eq!(report.transitions[0].state, KillHookOutcome::Indeterminate);
         assert_eq!(report.transitions[0].origin, OutcomeOrigin::Warden);
 
         // ResetLatch limpa o latch mas preserva `grant-1` permanentemente revogado (R-I28, R-I40).
@@ -1554,10 +1630,10 @@ mod health_tests {
     }
 
     #[test]
-    fn kill_switch_controller_integrates_warden_v42_adapter_and_legacy_metrics() {
-        use arkhe_kernel::warden::{AuthorityRole, WardenOrderPayload, WARDEN_FREEZE_STATUS};
-        use arkhe_kernel::warden_v42::{
-            KillHookOutcomeState, NonOperatorResetGuard, WardenV42Adapter, ZombieBoundMonitor,
+    fn kill_switch_controller_integrates_canonical_warden_r_i37_r_i38_r_i39_r_i40() {
+        use arkhe_kernel::warden::{
+            AuthorityRole, ResetLatchOrder, WardenOrderPayload, ZombieBoundConfig,
+            ZombieBoundMonitor, WARDEN_FREEZE_STATUS,
         };
         use ed25519_dalek::SigningKey;
         use std::collections::BTreeMap;
@@ -1567,155 +1643,168 @@ mod health_tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "arkhe-broker-warden-v42-test-{}-{nanos}",
+            "arkhe-broker-warden-canonical-test-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("kill_switch_warden_v42.db");
+        let db_path = dir.join("kill_switch_warden_canonical.db");
 
-        let operator_sk = SigningKey::from_bytes(&[0x81u8; 32]);
-        let worker_sk = SigningKey::from_bytes(&[0x82u8; 32]);
+        let authority_sk = SigningKey::from_bytes(&[0x81u8; 32]);
         let token_sk = SigningKey::from_bytes(&[0x83u8; 32]);
         let mut issuers = BTreeMap::new();
-        issuers.insert("warden-ops".to_string(), operator_sk.verifying_key());
-        issuers.insert("worker-detector".to_string(), worker_sk.verifying_key());
+        issuers.insert("warden-ops".to_string(), authority_sk.verifying_key());
 
-        let v40 = Arc::new(WardenSubsystem::new(issuers, token_sk));
-        let adapter = Arc::new(WardenV42Adapter::new(
-            Arc::clone(&v40),
-            Arc::new(ZombieBoundMonitor::new(15)),
-            NonOperatorResetGuard::new(["warden-ops"]),
-        ));
-        adapter.register_worker("worker-a").unwrap();
+        let warden = Arc::new(WardenSubsystem::new(issuers, token_sk));
+        let zombie_monitor = ZombieBoundMonitor::new(ZombieBoundConfig::new(500, 150, 50));
+        assert_eq!(zombie_monitor.config().bound_ms(), 700);
 
         let controller = KillSwitchController::open(&db_path, InitialKillSwitchMode::Open)
             .unwrap()
-            .with_warden_v42(Arc::clone(&adapter));
+            .with_warden(Arc::clone(&warden))
+            .with_zombie_bound_monitor(zombie_monitor);
+        assert_eq!(controller.zombie_bound_monitor(), Some(zombie_monitor));
 
         let now = 1_700_002_000;
 
-        // 1. Worker desconhecido em LatchAndRevoke produz WorkerUnknown traduzido para Unconfirmed legado.
-        let latch_unknown = SignedWardenOrder::sign(
+        // 1. R-I37 + R-I39: LatchAndRevoke excedendo bound_ms (701 > 700) falha fechado com
+        // ZombieBoundExceeded e registra KillHookOutcome::Unknown com OutcomeOrigin::Warden.
+        let latch_zombie = SignedWardenOrder::sign(
             WardenOrderPayload {
-                order_id: "ord-broker-v42-unknown".into(),
-                issuer: "worker-detector".into(),
+                order_id: "ord-broker-zombie-breach".into(),
+                issuer: "warden-ops".into(),
                 kind: WardenOrderKind::LatchAndRevoke,
                 target_address: "tool:payments.transfer".into(),
-                revoke_grant_ids: vec!["grant-v42-revoked".into()],
-                reason: "worker desconhecido detectado".into(),
+                revoke_grant_ids: vec!["grant-canonical-revoked".into()],
+                reason: "worker excedeu limite zumbi em ms".into(),
                 issued_at: now,
                 ttl_secs: 60,
                 authority_role: None,
             },
-            &worker_sk,
+            &authority_sk,
         )
         .unwrap();
-        let (_, report_unknown) = controller
-            .apply_warden_order_v42(
-                &latch_unknown,
-                ResetCallerRole::Worker,
-                "worker-ghost",
+        let zombie_err = controller
+            .apply_warden_order_with_authority(
+                &latch_zombie,
+                None,
+                Some(701),
                 now,
                 &DummyPreemptionDriver,
             )
-            .expect("ordem LatchAndRevoke com worker desconhecido deve emitir WorkerUnknown");
-        let report_unknown = report_unknown.expect("relatório v4.2 deve existir");
-        assert_eq!(
-            report_unknown.current_state,
-            AdapterKillHookOutcomeV42::WorkerUnknown
-        );
-        assert_eq!(
-            report_unknown.legacy_v40_state,
-            KillHookOutcomeState::Unconfirmed
-        );
-        assert_eq!(report_unknown.freeze_status, WARDEN_FREEZE_STATUS);
+            .expect_err("age_ms > w_max_ms + delta_h_ms + epsilon_ms deve falhar fechado (R-I37)");
+        assert!(matches!(
+            zombie_err,
+            WardenError::ZombieBoundExceeded {
+                age_ms: 701,
+                bound_ms: 700
+            }
+        ));
+        let zombie_report = warden
+            .outcome_producer
+            .get_report("ord-broker-zombie-breach")
+            .unwrap()
+            .expect("estouro zumbi deve registrar relatório W4 com Unknown do Warden");
+        assert_eq!(zombie_report.current_state, KillHookOutcome::Unknown);
+        assert_eq!(zombie_report.transitions[0].origin, OutcomeOrigin::Warden);
+        assert_eq!(zombie_report.freeze_status, WARDEN_FREEZE_STATUS);
 
-        // 2. NonOperatorResetGuard bloqueia ResetLatch por não-operador no broker daemon.
-        let reset_worker = SignedWardenOrder::sign(
-            WardenOrderPayload {
-                order_id: "ord-broker-v42-reset-denied".into(),
-                issuer: "worker-detector".into(),
-                kind: WardenOrderKind::ResetLatch,
-                target_address: "tool:payments.transfer".into(),
-                revoke_grant_ids: vec![],
-                reason: "tentativa não autorizada".into(),
-                issued_at: now + 1,
-                ttl_secs: 60,
-                authority_role: None,
-            },
-            &worker_sk,
-        )
+        // 2. R-I40: ResetLatch por AuthorityRole::Operator DEVE falhar fechado via can_reset_latch().
+        let reset_operator = ResetLatchOrder {
+            order_id: "ord-broker-reset-operator".into(),
+            issuer: "warden-ops".into(),
+            target_address: "tool:payments.transfer".into(),
+            role: AuthorityRole::Operator,
+            reason: "operador tentando limpar latch".into(),
+            issued_at: now + 1,
+            ttl_secs: 60,
+        }
+        .sign(&authority_sk)
         .unwrap();
         let denied = controller
-            .apply_warden_order_v42(
-                &reset_worker,
-                ResetCallerRole::Worker,
-                "worker-a",
+            .apply_warden_order_with_authority(
+                &reset_operator,
+                Some(AuthorityRole::Operator),
+                None,
                 now + 1,
                 &DummyPreemptionDriver,
             )
-            .expect_err("ResetLatch de não-operador deve falhar fechado no broker");
+            .expect_err("ResetLatch por AuthorityRole::Operator deve falhar fechado (R-I40)");
         assert!(matches!(
             denied,
-            WardenV42Error::NonOperatorResetBlocked { .. }
+            WardenError::NonOperatorAuthorityRequired {
+                role: Some(AuthorityRole::Operator)
+            }
         ));
 
-        // 3. Reset de operador autorizado libera worker conhecido com grant novo, mantendo R-I28.
-        let reset_op = SignedWardenOrder::sign(
-            WardenOrderPayload {
-                order_id: "ord-broker-v42-reset-op".into(),
-                issuer: "warden-ops".into(),
-                kind: WardenOrderKind::ResetLatch,
-                target_address: "tool:payments.transfer".into(),
-                revoke_grant_ids: vec![],
-                reason: "reset supervisionado".into(),
-                issued_at: now + 2,
-                ttl_secs: 60,
-                authority_role: Some(AuthorityRole::SafetyOfficer),
-            },
-            &operator_sk,
-        )
+        // 3. R-I40 + R-I28: ResetLatch por SafetyOfficer limpa latch mantendo grant revogado.
+        let reset_officer = ResetLatchOrder {
+            order_id: "ord-broker-reset-officer".into(),
+            issuer: "warden-ops".into(),
+            target_address: "tool:payments.transfer".into(),
+            role: AuthorityRole::SafetyOfficer,
+            reason: "reset supervisionado por SafetyOfficer".into(),
+            issued_at: now + 2,
+            ttl_secs: 60,
+        }
+        .sign(&authority_sk)
         .unwrap();
         controller
-            .apply_warden_order_v42(
-                &reset_op,
-                ResetCallerRole::Operator,
-                "worker-a",
+            .apply_warden_order_with_authority(
+                &reset_officer,
+                Some(AuthorityRole::SafetyOfficer),
+                None,
                 now + 2,
                 &DummyPreemptionDriver,
             )
-            .expect("ResetLatch de operador autorizado deve ter sucesso");
+            .expect("ResetLatch por SafetyOfficer deve ter sucesso");
 
         assert!(controller
-            .check_address_for_worker(
-                "worker-a",
-                "tool:payments.transfer",
-                "grant-ok",
-                "op-1",
-                now + 3
-            )
+            .check_address("tool:payments.transfer", "grant-ok", "op-1", now + 3)
             .is_ok());
         assert!(matches!(
-            controller.check_address_for_worker(
-                "worker-a",
+            controller.check_address(
                 "tool:payments.transfer",
-                "grant-v42-revoked",
+                "grant-canonical-revoked",
                 "op-2",
                 now + 3
             ),
-            Err(WardenV42Error::WardenV40(
-                WardenError::GrantPermanentlyRevoked { .. }
-            ))
+            Err(WardenError::GrantPermanentlyRevoked { .. })
         ));
 
-        // 4. Métricas legadas v4.0 refletem tradução determinística.
-        let metrics = controller
-            .warden_v42_legacy_metrics()
-            .unwrap()
-            .expect("métricas legadas devem estar disponíveis");
-        assert_eq!(metrics.freeze_status, WARDEN_FREEZE_STATUS);
-        assert_eq!(metrics.unconfirmed, 1);
-        assert_eq!(metrics.stopped, 0);
+        // 4. R-I38 + R-I39: Todos os 7 outcomes canônicos são aceitos; Worker + Unknown é rejeitado.
+        assert_eq!(KillHookOutcome::ALL.len(), 7);
+        for (idx, outcome) in KillHookOutcome::ALL.into_iter().enumerate() {
+            let origin = if outcome == KillHookOutcome::Unknown {
+                OutcomeOrigin::Warden
+            } else {
+                OutcomeOrigin::Worker
+            };
+            let report = controller
+                .record_warden_outcome(
+                    &format!("ord-broker-outcome-{idx}"),
+                    "tool:payments.transfer",
+                    outcome,
+                    origin,
+                    now + 4 + idx as u64,
+                    "registro canônico dos 7 outcomes",
+                )
+                .expect("outcome canônico com origem autorizada deve ser aceito");
+            assert_eq!(report.current_state, outcome);
+        }
+        let worker_unknown = controller
+            .record_warden_outcome(
+                "ord-broker-worker-unknown",
+                "tool:payments.transfer",
+                KillHookOutcome::Unknown,
+                OutcomeOrigin::Worker,
+                now + 20,
+                "worker tentando reportar UNKNOWN",
+            )
+            .expect_err("Worker reportando Unknown deve falhar fechado (R-I39)");
+        assert!(matches!(
+            worker_unknown,
+            WardenError::WorkerCannotReportUnknown
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
