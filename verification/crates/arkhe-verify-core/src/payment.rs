@@ -13,8 +13,10 @@ use crate::{
 };
 use arkhe_core::{formal_proof::*, work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
 use ed25519_dalek::{Signature, VerifyingKey};
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
+use std::fmt;
 
 pub const BRIDGE: &str = "arkhe-ap2-payment-role@1";
 pub const NATIVE_BRIDGE: &str = "arkhe-ap2-sd-jwt-native@1";
@@ -185,6 +187,102 @@ struct ParsedJws {
     signature_bytes: Vec<u8>,
 }
 
+enum JsonParseError {
+    DuplicateKey,
+    Syntax,
+}
+
+const DUPLICATE_KEY_SENTINEL: &str = "arkhe_duplicate_json_key:";
+
+/// Parses JSON bytes into `serde_json::Value` while recursively rejecting any
+/// JSON object containing duplicate member names (RFC 7515 §4 / RFC 8259 §4).
+fn parse_json_no_duplicate_keys(bytes: &[u8]) -> Result<Value, JsonParseError> {
+    struct UniqueKeyValue(Value);
+
+    struct UniqueKeyVisitor;
+
+    impl<'de> Visitor<'de> for UniqueKeyVisitor {
+        type Value = UniqueKeyValue;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("JSON value without duplicate object keys")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(UniqueKeyValue(Value::Bool(v)))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(UniqueKeyValue(Value::from(v)))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(UniqueKeyValue(Value::from(v)))
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            let num = serde_json::Number::from_f64(v)
+                .ok_or_else(|| E::custom("non-finite JSON float"))?;
+            Ok(UniqueKeyValue(Value::Number(num)))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(UniqueKeyValue(Value::String(v.to_owned())))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(UniqueKeyValue(Value::String(v)))
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(UniqueKeyValue(Value::Null))
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(UniqueKeyValue(Value::Null))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut items = Vec::new();
+            while let Some(UniqueKeyValue(elem)) = seq.next_element()? {
+                items.push(elem);
+            }
+            Ok(UniqueKeyValue(Value::Array(items)))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut obj = Map::new();
+            while let Some((key, UniqueKeyValue(val))) =
+                map.next_entry::<String, UniqueKeyValue>()?
+            {
+                if obj.contains_key(&key) {
+                    return Err(de::Error::custom(format!(
+                        "{DUPLICATE_KEY_SENTINEL} {key:?}"
+                    )));
+                }
+                obj.insert(key, val);
+            }
+            Ok(UniqueKeyValue(Value::Object(obj)))
+        }
+    }
+
+    impl<'de> Deserialize<'de> for UniqueKeyValue {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(UniqueKeyVisitor)
+        }
+    }
+
+    serde_json::from_slice::<UniqueKeyValue>(bytes)
+        .map(|v| v.0)
+        .map_err(|err| {
+            if err.is_data() && err.to_string().starts_with(DUPLICATE_KEY_SENTINEL) {
+                JsonParseError::DuplicateKey
+            } else {
+                JsonParseError::Syntax
+            }
+        })
+}
+
 fn parse_jws(compact: &str) -> Result<ParsedJws, &'static str> {
     let parts: Vec<&str> = compact.split('.').collect();
     if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
@@ -193,16 +291,20 @@ fn parse_jws(compact: &str) -> Result<ParsedJws, &'static str> {
     let header_bytes = b64url_decode(parts[0])?;
     let payload_bytes = b64url_decode(parts[1])?;
     let signature_bytes = b64url_decode(parts[2])?;
-    let header: Map<String, Value> = serde_json::from_slice::<Value>(&header_bytes)
-        .map_err(|_| "invalid JWS header JSON")?
-        .as_object()
-        .cloned()
-        .ok_or("JWS header must be a JSON object")?;
-    let payload: Map<String, Value> = serde_json::from_slice::<Value>(&payload_bytes)
-        .map_err(|_| "invalid JWS payload JSON")?
-        .as_object()
-        .cloned()
-        .ok_or("JWS payload must be a JSON object")?;
+    let header = match parse_json_no_duplicate_keys(&header_bytes).map_err(|e| match e {
+        JsonParseError::DuplicateKey => "duplicate key in JWS header JSON",
+        JsonParseError::Syntax => "invalid JWS header JSON",
+    })? {
+        Value::Object(map) => map,
+        _ => return Err("JWS header must be a JSON object"),
+    };
+    let payload = match parse_json_no_duplicate_keys(&payload_bytes).map_err(|e| match e {
+        JsonParseError::DuplicateKey => "duplicate key in JWS payload JSON",
+        JsonParseError::Syntax => "invalid JWS payload JSON",
+    })? {
+        Value::Object(map) => map,
+        _ => return Err("JWS payload must be a JSON object"),
+    };
     Ok(ParsedJws {
         header,
         payload,
@@ -283,11 +385,13 @@ fn verify_sd_jwt(
             return Err("duplicate SD-JWT selective disclosure presented");
         }
         let decoded = b64url_decode(raw_disc)?;
-        let arr = serde_json::from_slice::<Value>(&decoded)
-            .map_err(|_| "invalid SD-JWT disclosure JSON")?
-            .as_array()
-            .cloned()
-            .ok_or("SD-JWT disclosure must be a JSON array")?;
+        let arr = match parse_json_no_duplicate_keys(&decoded).map_err(|e| match e {
+            JsonParseError::DuplicateKey => "duplicate key in SD-JWT disclosure JSON",
+            JsonParseError::Syntax => "invalid SD-JWT disclosure JSON",
+        })? {
+            Value::Array(items) => items,
+            _ => return Err("SD-JWT disclosure must be a JSON array"),
+        };
         if arr.len() != 3 {
             return Err("SD-JWT object property disclosure must have 3 elements");
         }
@@ -868,5 +972,121 @@ mod tests {
         spec.pinned_jwks.as_mut().unwrap().keys[0].x =
             b64url_encode(&wrong.verifying_key().to_bytes());
         assert!(verify(&proof, &spec, pol, &intent, &worker).is_err());
+    }
+
+    fn sign_raw_jws(key: &SigningKey, header_json: &str, payload_json: &str) -> String {
+        let h = b64url_encode(header_json.as_bytes());
+        let p = b64url_encode(payload_json.as_bytes());
+        let input = format!("{h}.{p}");
+        let sig = b64url_encode(&key.sign(input.as_bytes()).to_bytes());
+        format!("{input}.{sig}")
+    }
+
+    #[test]
+    fn test_parse_jws_rejects_duplicate_header_and_payload_keys() {
+        let sig = b64url_encode(&[0u8; 64]);
+        let make_jws = |header_json: &str, payload_json: &str| {
+            format!(
+                "{}.{}.{sig}",
+                b64url_encode(header_json.as_bytes()),
+                b64url_encode(payload_json.as_bytes())
+            )
+        };
+
+        // Top-level duplicate key in JWS header (RFC 7515 §4)
+        let dup_hdr = make_jws(r#"{"alg":"none","alg":"EdDSA"}"#, r#"{"sub":"agent-1"}"#);
+        let err = parse_jws(&dup_hdr)
+            .err()
+            .expect("duplicate header key must fail");
+        assert!(err.contains("duplicate"), "unexpected err: {err}");
+
+        // Unicode-escaped duplicate key in JWS header
+        let escaped_hdr = make_jws(
+            r#"{"alg":"none","\u0061lg":"EdDSA"}"#,
+            r#"{"sub":"agent-1"}"#,
+        );
+        let err = parse_jws(&escaped_hdr)
+            .err()
+            .expect("escaped duplicate header key must fail");
+        assert!(err.contains("duplicate"), "unexpected err: {err}");
+
+        // Nested duplicate key in JWS header
+        let nested_hdr = make_jws(
+            r#"{"alg":"EdDSA","jwk":{"kty":"OKP","kty":"RSA"}}"#,
+            r#"{"sub":"agent-1"}"#,
+        );
+        let err = parse_jws(&nested_hdr)
+            .err()
+            .expect("nested duplicate header key must fail");
+        assert!(err.contains("duplicate"), "unexpected err: {err}");
+
+        // Top-level duplicate key in JWS payload
+        let dup_payload = make_jws(
+            r#"{"alg":"EdDSA"}"#,
+            r#"{"amount_minor":100,"amount_minor":999999}"#,
+        );
+        let err = parse_jws(&dup_payload)
+            .err()
+            .expect("duplicate payload key must fail");
+        assert!(err.contains("duplicate"), "unexpected err: {err}");
+
+        // Nested duplicate key in JWS payload
+        let nested_payload = make_jws(
+            r#"{"alg":"EdDSA"}"#,
+            r#"{"cnf":{"jwk":{"kty":"OKP","crv":"Ed25519","x":"aaa","x":"bbb"}}}"#,
+        );
+        let err = parse_jws(&nested_payload)
+            .err()
+            .expect("nested duplicate payload key must fail");
+        assert!(err.contains("duplicate"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn test_verify_sd_jwt_rejects_duplicate_disclosure_keys() {
+        let issuer = SigningKey::from_bytes(&[21; 32]);
+        let jwks = PinnedJwks {
+            keys: vec![PinnedJwk {
+                kid: "issuer-1".into(),
+                kty: "OKP".into(),
+                crv: "Ed25519".into(),
+                x: b64url_encode(&issuer.verifying_key().to_bytes()),
+                alg: Some("EdDSA".into()),
+            }],
+        };
+
+        for raw_disc_json in [
+            r#"["s1","meta",{"payee":"attacker","payee":"merchant"}]"#,
+            r#"["s2","items",[{"amount":10,"amount":999}]]"#,
+        ] {
+            let raw_disc = b64url_encode(raw_disc_json.as_bytes());
+            let digest = b64url_encode(&sha256(raw_disc.as_bytes()));
+            let payload = json!({
+                "vct": "ap2.mandate.open",
+                "sub": "agent-1",
+                "_sd_alg": "sha-256",
+                "_sd": [digest],
+            });
+            let issuer_jws = sign_jws(
+                &issuer,
+                &json!({"alg": "EdDSA", "typ": "vc+sd-jwt", "kid": "issuer-1"}),
+                &payload,
+            );
+            let sd_jwt = format!("{issuer_jws}~{raw_disc}~");
+            let err = verify_sd_jwt(&sd_jwt, &jwks, false, 40)
+                .err()
+                .expect("duplicate key in SD-JWT disclosure must fail");
+            assert!(err.contains("duplicate"), "unexpected err: {err}");
+        }
+
+        // Also ensure a signed issuer JWS with duplicate header keys is rejected by verify_sd_jwt
+        let bad_jws = sign_raw_jws(
+            &issuer,
+            r#"{"alg":"none","alg":"EdDSA","kid":"issuer-1"}"#,
+            r#"{"vct":"ap2.mandate.open","sub":"agent-1"}"#,
+        );
+        let err = verify_sd_jwt(&format!("{bad_jws}~"), &jwks, false, 40)
+            .err()
+            .expect("duplicate key in signed SD-JWT header must fail");
+        assert!(err.contains("duplicate"), "unexpected err: {err}");
     }
 }
