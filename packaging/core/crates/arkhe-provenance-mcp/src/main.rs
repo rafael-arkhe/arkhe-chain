@@ -83,7 +83,11 @@ where
                 pro_price_id: require_price("ARKHE_STRIPE_PRICE_PRO")?,
                 enterprise_price_id: require_price("ARKHE_STRIPE_PRICE_ENTERPRISE")?,
             };
-            cfg.validate()?;
+            let pool_cfg = arkhe_provenance_mcp::PgPoolConfig::from_lookup(&lookup);
+            let runtime_env =
+                arkhe_sql::pool::RuntimeDbEnv::from_env_value(pool_cfg.runtime_env.as_deref());
+            let is_production = runtime_env == arkhe_sql::pool::RuntimeDbEnv::Production;
+            cfg.validate_for_environment(is_production)?;
             Ok(Some(cfg))
         }
         _ => Ok(None),

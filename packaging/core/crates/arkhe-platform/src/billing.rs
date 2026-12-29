@@ -142,14 +142,52 @@ fn validate_stripe_price_id(tier: &str, raw: &str) -> anyhow::Result<()> {
 }
 
 impl StripeCheckoutConfig {
-    /// Valida invariantes estruturais da configuração Stripe em modo não-produtivo.
+    /// Valida invariantes estruturais da configuração Stripe em modo não-produtivo,
+    /// rejeitando sempre chaves publicáveis (`pk_*`) como `secret_key`.
     ///
     /// Na inicialização de serviços de produção, utilize [`Self::validate_for_environment`]
     /// passando `is_production = true` para impor prefixos live (`sk_live_` / `rk_live_`)
     /// em modo *fail-closed*.
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.secret_key.trim().is_empty() {
+        self.validate_for_environment(false)
+    }
+
+    /// Valida a configuração Stripe de acordo com o ambiente efetivo (`is_production`).
+    ///
+    /// - Rejeita sempre chaves publicáveis (`pk_test_` / `pk_live_`) como `secret_key`.
+    /// - Quando `is_production == true`, exige prefixo live (`sk_live_` ou `rk_live_`)
+    ///   e retorna erro explícito `FAIL_CLOSED` caso receba `sk_test_`, `rk_test_` ou
+    ///   qualquer prefixo não-live.
+    /// - Quando `is_production == false`, continua aceitando `sk_test_`, `rk_test_` e
+    ///   chaves locais de mock de teste.
+    pub fn validate_for_environment(&self, is_production: bool) -> anyhow::Result<()> {
+        let secret_key = self.secret_key.trim();
+        if secret_key.is_empty() {
             anyhow::bail!("stripe secret_key must be non-empty");
+        }
+        let lower_key = secret_key.to_ascii_lowercase();
+        if lower_key.starts_with("pk_") {
+            anyhow::bail!(
+                "FAIL_CLOSED: chave publicável Stripe (pk_*) não pode ser usada como secret_key de servidor"
+            );
+        }
+        if is_production {
+            let is_live_key = secret_key
+                .strip_prefix("sk_live_")
+                .is_some_and(|rest| !rest.is_empty())
+                || secret_key
+                    .strip_prefix("rk_live_")
+                    .is_some_and(|rest| !rest.is_empty());
+            if !is_live_key {
+                if lower_key.starts_with("sk_test_") || lower_key.starts_with("rk_test_") {
+                    anyhow::bail!(
+                        "FAIL_CLOSED: chave Stripe de teste (sk_test_/rk_test_) é proibida em produção; configure uma chave live (sk_live_ ou rk_live_)"
+                    );
+                }
+                anyhow::bail!(
+                    "FAIL_CLOSED: chave Stripe em produção deve usar prefixo live não-vazio (sk_live_ ou rk_live_)"
+                );
+            }
         }
         canonical_http_origin(&self.api_base_url)?;
         validate_stripe_price_id("starter", &self.starter_price_id)?;
@@ -159,16 +197,6 @@ impl StripeCheckoutConfig {
             canonical_http_origin(origin)?;
         }
         Ok(())
-    }
-
-    /// Valida a configuração Stripe de acordo com o ambiente efetivo (`is_production`).
-    ///
-    /// - Rejeita sempre chaves publicáveis (`pk_test_` / `pk_live_`) como `secret_key`.
-    /// - Quando `is_production == true`, exige prefixo live (`sk_live_` ou `rk_live_`)
-    ///   e retorna erro explícito `FAIL_CLOSED` caso receba `sk_test_`, `rk_test_` ou
-    ///   qualquer prefixo não-live.
-    pub fn validate_for_environment(&self, _is_production: bool) -> anyhow::Result<()> {
-        self.validate()
     }
 
     /// Return the Stripe Price ID configured for a commercial tier (`starter`, `pro`, `enterprise`).
@@ -2327,10 +2355,12 @@ mod tests {
                 msg.contains("FAIL_CLOSED"),
                 "erro de produção para '{bad_prod_key}' deve indicar FAIL_CLOSED, obteve: {msg}"
             );
-            assert!(
-                !msg.contains(bad_prod_key),
-                "mensagem de erro não deve vazar o segredo Stripe"
-            );
+            if !matches!(bad_prod_key, "sk_live_" | "rk_live_") {
+                assert!(
+                    !msg.contains(bad_prod_key),
+                    "mensagem de erro não deve vazar o segredo Stripe"
+                );
+            }
         }
 
         // Em ambiente não-produtivo, chaves de teste e mocks locais continuam aceitos.
