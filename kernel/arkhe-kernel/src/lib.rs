@@ -1902,14 +1902,18 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             .await
             .map_err(|e| reject(format!("safety plane pre-dispatch clamp failed: {e}")))?;
         if !clamp_res.ok
+            || !clamp_res.allowed
             || !clamp_res.pre_token_clamp_applied
             || !clamp_res.released_to_wbc
             || clamp_res.hardware_estop_active
             || clamp_res.safety_state != EStopState::Nominal
         {
             return Err(reject(format!(
-                "safety plane rejected actuation: code={} state={:?} hw_estop={}",
-                clamp_res.code, clamp_res.safety_state, clamp_res.hardware_estop_active
+                "safety plane rejected actuation: code={} allowed={} state={:?} hw_estop={}",
+                clamp_res.code,
+                clamp_res.allowed,
+                clamp_res.safety_state,
+                clamp_res.hardware_estop_active
             )));
         }
         if let Some(receipt) = &clamp_res.receipt {
