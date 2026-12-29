@@ -12,6 +12,7 @@ const CLAIM_INSERT_SQL: &str = r#"
 
 /// Gera um novo `operation_id` ordenável por timestamp (UUIDv7, RFC 9562)
 /// para evitar fragmentação de índices B-Tree em `idempotency_keys`.
+#[must_use]
 pub fn new_operation_id() -> Uuid {
     Uuid::now_v7()
 }
@@ -68,12 +69,30 @@ mod tests {
     use super::{new_operation_id, CLAIM_INSERT_SQL};
     use std::thread;
     use std::time::Duration;
+    use uuid::{Variant, Version};
+
+    #[test]
+    fn new_operation_id_generates_rfc9562_uuidv7() {
+        let first = new_operation_id();
+        thread::sleep(Duration::from_millis(2));
+        let second = new_operation_id();
+
+        assert_eq!(first.get_version(), Some(Version::SortRand));
+        assert_eq!(first.get_version_num(), 7);
+        assert_eq!(first.get_variant(), Variant::RFC4122);
+
+        assert_eq!(second.get_version(), Some(Version::SortRand));
+        assert_eq!(second.get_version_num(), 7);
+        assert_eq!(second.get_variant(), Variant::RFC4122);
+
+        assert!(second > first, "UUIDv7 deve preservar ordenação temporal");
+    }
 
     #[test]
     fn new_operation_id_is_uuid_v7() {
         let id = new_operation_id();
-        assert_eq!(id.get_version(), Some(uuid::Version::SortRand));
-        assert_eq!(id.get_variant(), uuid::Variant::RFC4122);
+        assert_eq!(id.get_version(), Some(Version::SortRand));
+        assert_eq!(id.get_variant(), Variant::RFC4122);
     }
 
     #[test]
