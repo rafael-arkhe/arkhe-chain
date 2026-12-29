@@ -1101,6 +1101,110 @@ def test_verify_handoff_rejects_duplicate_json_keys_nan_and_doc_count_drift() ->
             )
             assert doc_name in drift_proc.stderr
 
+    # 4. Bypasses fail-open F0.1: overflow IEEE-754 (1e309), colisão Unicode NFC/NFD
+    #    e surrogate UTF-16 isolado (\ud800) — via importação direta e via CLI subprocesso.
+    spec = importlib.util.spec_from_file_location(
+        "arkhe_external_audit_verify_handoff_f01", HANDOFF_VERIFIER_PATH
+    )
+    assert spec is not None and spec.loader is not None
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+
+    # 4a. Importação direta: overflow IEEE-754 (1e309 / -1e309)
+    for overflow_payload in ('{"approved_count": 1e309}', '{"approved_count": -1e309}'):
+        try:
+            verifier._strict_json_loads(overflow_payload)
+        except ValueError as exc:
+            assert "não-finito" in str(exc) or "overflow" in str(exc).lower()
+        else:
+            raise AssertionError(
+                f"_strict_json_loads deveria rejeitar overflow IEEE-754: {overflow_payload}"
+            )
+
+    # 4b. Importação direta: colisão Unicode NFC ("caf\u00e9") vs NFD ("cafe\u0301")
+    nfc_nfd_payload = '{"caf\u00e9": 1, "cafe\u0301": 2}'
+    try:
+        verifier._strict_json_loads(nfc_nfd_payload)
+    except ValueError as exc:
+        assert "NFC" in str(exc) or "duplicada" in str(exc)
+    else:
+        raise AssertionError("_strict_json_loads deveria rejeitar colisão Unicode NFC/NFD")
+
+    # 4c. Importação direta: surrogate UTF-16 isolado ("\ud800" escapado e raw)
+    for surrogate_payload in (
+        '{"notes": "\\ud800"}',
+        '{"\\ud800": "valor"}',
+        '{"notes": "\ud800"}',
+    ):
+        try:
+            verifier._strict_json_loads(surrogate_payload)
+        except ValueError as exc:
+            assert "UTF-8" in str(exc) or "surrogate" in str(exc).lower()
+        else:
+            raise AssertionError(
+                f"_strict_json_loads deveria rejeitar surrogate UTF-16 isolado: {surrogate_payload!r}"
+            )
+
+    # 4d. CLI subprocesso com manifesto resselado: overflow IEEE-754 (1e309)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        matrix_path = temp_handoff / "threshold-matrix.json"
+        raw_matrix = matrix_path.read_text(encoding="utf-8")
+        overflow_matrix = raw_matrix.replace(
+            '"approved_count": 0,',
+            '"approved_count": 1e309,',
+            1,
+        )
+        assert overflow_matrix != raw_matrix
+        matrix_path.write_text(overflow_matrix, encoding="utf-8")
+        _reseal_temp_manifest(temp_root, temp_handoff)
+        overflow_proc = _run_handoff_verifier(temp_handoff)
+        assert overflow_proc.returncode != 0, (
+            "verify_handoff.py deveria rejeitar overflow IEEE-754 (1e309)"
+        )
+        assert "não-finito" in overflow_proc.stderr or "overflow" in overflow_proc.stderr.lower()
+
+    # 4e. CLI subprocesso com manifesto resselado: colisão Unicode NFC/NFD
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        matrix_path = temp_handoff / "threshold-matrix.json"
+        raw_matrix = matrix_path.read_text(encoding="utf-8")
+        nfc_matrix = raw_matrix.replace(
+            '"authority": false,',
+            '"authority": false,\n  "caf\u00e9": 1,\n  "cafe\u0301": 2,',
+            1,
+        )
+        assert nfc_matrix != raw_matrix
+        matrix_path.write_text(nfc_matrix, encoding="utf-8")
+        _reseal_temp_manifest(temp_root, temp_handoff)
+        nfc_proc = _run_handoff_verifier(temp_handoff)
+        assert nfc_proc.returncode != 0, (
+            "verify_handoff.py deveria rejeitar colisão Unicode NFC/NFD"
+        )
+        assert "NFC" in nfc_proc.stderr or "duplicada" in nfc_proc.stderr
+
+    # 4f. CLI subprocesso com manifesto resselado: surrogate UTF-16 isolado (\ud800)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        matrix_path = temp_handoff / "threshold-matrix.json"
+        raw_matrix = matrix_path.read_text(encoding="utf-8")
+        surrogate_matrix = raw_matrix.replace(
+            '"authority": false,',
+            '"authority": false,\n  "surrogate_probe": "\\ud800",',
+            1,
+        )
+        assert surrogate_matrix != raw_matrix
+        matrix_path.write_text(surrogate_matrix, encoding="utf-8")
+        _reseal_temp_manifest(temp_root, temp_handoff)
+        surrogate_proc = _run_handoff_verifier(temp_handoff)
+        assert surrogate_proc.returncode != 0, (
+            "verify_handoff.py deveria rejeitar surrogate UTF-16 isolado (\\ud800)"
+        )
+        assert "UTF-8" in surrogate_proc.stderr or "surrogate" in surrogate_proc.stderr.lower()
+
 
 def test_verify_handoff_strict_modular_fail_closed_controls() -> None:
     """Valida via importação direta e via subprocesso as barreiras fail-closed modulares.

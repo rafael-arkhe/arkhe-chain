@@ -68,20 +68,22 @@ DOC_COUNT_CROSS_CHECK_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Constrói objeto JSON em O(1) amortizado por chave rejeitando duplicatas, NFC/NFD e UTF-8 inválido (F0.1)."""
+    """Constrói objeto JSON em O(1) amortizado por chave rejeitando duplicatas, colisões NFC e UTF-8 inválido (F0.1)."""
     obj: dict[str, Any] = {}
     seen_nfc: set[str] = set()
     for key, value in pairs:
         try:
             key.encode("utf-8", errors="strict")
         except UnicodeEncodeError as exc:
-            raise ValueError("chave JSON com surrogate/UTF-8 inválido proibida (F0.1)") from exc
+            raise ValueError(
+                f"chave JSON com UTF-8 inválido/surrogate proibida (F0.1): {key!r}"
+            ) from exc
         nfc_key = unicodedata.normalize("NFC", key)
         if key in obj:
             raise ValueError(f"chave JSON duplicada detectada (F0.1): {key!r}")
         if nfc_key in seen_nfc:
             raise ValueError(
-                f"colisão de chaves JSON após normalização NFC proibida (F0.1): {nfc_key!r}"
+                f"colisão de chaves JSON após normalização NFC detectada (F0.1): {nfc_key!r}"
             )
         seen_nfc.add(nfc_key)
         obj[key] = value
@@ -94,7 +96,7 @@ def _reject_non_finite_json_constant(token: str) -> NoReturn:
 
 
 def _parse_strict_finite_float(token: str) -> float:
-    """Converte literal numérico JSON em float O(1), rejeitando overflow IEEE-754 para não-finito (F0.1)."""
+    """Converte literal numérico JSON em float finito O(1), rejeitando overflow IEEE-754 (F0.1)."""
     value = float(token)
     if not math.isfinite(value):
         raise ValueError(
@@ -104,7 +106,7 @@ def _parse_strict_finite_float(token: str) -> float:
 
 
 def _validate_decoded_json_utf8_iterative(root: Any) -> None:
-    """Valida iterativamente em O(N) que todas as strings decodificadas são UTF-8 válidas sem surrogates (F0.1)."""
+    """Valida iterativamente em O(N) que todas as strings (chaves e valores) são UTF-8 válidas sem surrogates (F0.1)."""
     stack: list[Any] = [root]
     while stack:
         current = stack.pop()
@@ -116,19 +118,21 @@ def _validate_decoded_json_utf8_iterative(root: Any) -> None:
                     "string JSON decodificada com surrogate/UTF-8 inválido proibida (F0.1)"
                 ) from exc
         elif isinstance(current, dict):
-            stack.extend(current.values())
+            for key, val in current.items():
+                stack.append(key)
+                stack.append(val)
         elif isinstance(current, list):
             stack.extend(current)
 
 
 def _strict_json_loads(raw: str) -> Any:
-    """Parser JSON estrito 100% stdlib (F0.1): rejeita UTF-8/surrogates, duplicatas/NFC, NaN/Infinity e overflow."""
+    """Parser JSON estrito 100% stdlib (F0.1): rejeita UTF-8/surrogates, duplicatas/colisões NFC, NaN/Infinity e overflow IEEE-754."""
     if not isinstance(raw, str):
         raise ValueError(f"entrada JSON estrita (F0.1) deve ser str, obtido {type(raw).__name__}")
     try:
         raw.encode("utf-8", errors="strict")
     except UnicodeEncodeError as exc:
-        raise ValueError("entrada JSON com surrogate/UTF-8 inválido proibida (F0.1)") from exc
+        raise ValueError("entrada JSON com UTF-8 inválido/surrogate proibida (F0.1)") from exc
     parsed = json.loads(
         raw,
         object_pairs_hook=_reject_duplicate_json_keys,
