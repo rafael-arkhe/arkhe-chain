@@ -323,6 +323,7 @@ pub enum AuditEventType {
     BftVoteCast,
     HumanQuorumSignature,
     HumanQuorumCertified,
+    EpQuorumAuthorization,
     PermitConsumed,
 }
 

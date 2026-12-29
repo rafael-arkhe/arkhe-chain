@@ -1,4 +1,8 @@
 use crate::constitutional::{ConstitutionalUpdatePackage, ConstitutionalVerifier};
+use crate::ep_quorum::{
+    CanonicalEpQuorumVerifier, DeviceBoundSigner, EpQuorumError, EpQuorumGrant, EpQuorumVerifier,
+    RiskTier, VerifiedEpQuorumGrant, WardenW1CapabilityBrokerGate,
+};
 use crate::gate::{
     GateAction, GateDecision, L4GovernanceGate, MetacognitiveProfile, VerificationOutcome,
 };
@@ -71,6 +75,8 @@ pub enum GovernanceError {
     WeightGate(String),
     #[error("Erro de recibo do avaliador: {0}")]
     Receipt(#[from] ReceiptError),
+    #[error("Erro do verificador P10 EP-QUORUM: {0}")]
+    EpQuorum(#[from] EpQuorumError),
 }
 
 impl From<L4PipelineError> for GovernanceError {
@@ -354,6 +360,7 @@ pub struct GovernanceEngine {
     lease_counter: u64,
     policy: AuthorityPolicyManifest,
     constitutional_verifier: ConstitutionalVerifier,
+    ep_quorum_verifier: CanonicalEpQuorumVerifier,
     promotion_weight_gates: HashMap<String, WeightMetacognitiveGate>,
     chunk_store: WeightChunkStore,
     allowed_weights_dir: Option<PathBuf>,
@@ -495,6 +502,7 @@ impl GovernanceEngine {
             lease_counter: 0,
             policy,
             constitutional_verifier,
+            ep_quorum_verifier: CanonicalEpQuorumVerifier::empty(),
             promotion_weight_gates: HashMap::new(),
             chunk_store: WeightChunkStore::default(),
             allowed_weights_dir: config.allowed_weights_dir,
@@ -518,6 +526,190 @@ impl GovernanceEngine {
     #[cfg(feature = "risc0-prover")]
     pub fn bft_proof_dispatcher(&self) -> Option<&Arc<crate::zk_prover::BftQuorumProofDispatcher>> {
         self.bft_proof_dispatcher.as_ref()
+    }
+
+    /// Configura o verificador P10 `EP-QUORUM` usado no fluxo de autorização do sidecar.
+    pub fn with_ep_quorum_verifier(mut self, verifier: CanonicalEpQuorumVerifier) -> Self {
+        self.ep_quorum_verifier = verifier;
+        self
+    }
+
+    /// Registra um signatário *device-bound* confiável no verificador P10 `EP-QUORUM`.
+    pub fn register_ep_quorum_signer(
+        &mut self,
+        signer: DeviceBoundSigner,
+    ) -> Result<(), GovernanceError> {
+        self.ep_quorum_verifier.register_signer(signer)?;
+        Ok(())
+    }
+
+    /// Retorna referência somente leitura ao verificador P10 `EP-QUORUM` configurado.
+    pub fn ep_quorum_verifier(&self) -> &CanonicalEpQuorumVerifier {
+        &self.ep_quorum_verifier
+    }
+
+    /// Constrói um portão consumidor `Warden W1` / `CapabilityBroker` vinculado ao verificador
+    /// P10 `EP-QUORUM` atual do motor de governança.
+    pub fn warden_w1_capability_broker_gate(
+        &self,
+    ) -> WardenW1CapabilityBrokerGate<CanonicalEpQuorumVerifier> {
+        WardenW1CapabilityBrokerGate::new(self.ep_quorum_verifier.clone())
+    }
+
+    /// Verifica uma concessão P10 `EP-QUORUM` (`R-I04..R-I06`, `R-I22..R-I24`), registra a decisão
+    /// no `AuditLedger` encadeado por hash e emite um `GateDecisionLease` assinado pelo sidecar.
+    pub fn authorize_ep_quorum_grant(
+        &mut self,
+        runtime_id: &str,
+        grant: &EpQuorumGrant,
+        now_unix: u64,
+    ) -> Result<(VerifiedEpQuorumGrant, GateDecisionLease), GovernanceError> {
+        match self.ep_quorum_verifier.verify_grant(grant, now_unix) {
+            Ok(verified) => {
+                let ledger_entry = self.append_ledger(
+                    AuditEventType::EpQuorumAuthorization,
+                    runtime_id,
+                    json!({
+                        "grant_id": verified.grant_id,
+                        "action_id": verified.action_id,
+                        "target_resource": verified.target_resource,
+                        "risk_tier": verified.risk_tier,
+                        "canonical_digest_hex": verified.canonical_digest_hex,
+                        "verified_signers": verified.verified_signer_ids,
+                        "expires_at_unix": verified.expires_at_unix,
+                        "allowed": true,
+                    }),
+                    now_unix,
+                )?;
+                let lease_id = self.next_lease_id(runtime_id, now_unix);
+                let lease_expires_at = now_unix
+                    .saturating_add(self.lease_ttl_secs)
+                    .min(verified.expires_at_unix);
+                let lease = GateDecisionLease::new_signed(
+                    lease_id,
+                    runtime_id.to_string(),
+                    verified.canonical_digest_hex.clone(),
+                    verified.canonical_digest_hex.clone(),
+                    GateDecision {
+                        allowed: true,
+                        action: GateAction::Continue,
+                        reason: "Concessão P10 EP-QUORUM verificada (R-I04..R-I06, R-I22..R-I24)."
+                            .to_string(),
+                        interrupt_signal: None,
+                        verdict: None,
+                        evidence_accumulator_hash: Some(verified.canonical_digest_hex.clone()),
+                        benchmark_suite_digest: None,
+                        evaluator_receipt_hash: None,
+                        error: None,
+                    },
+                    now_unix,
+                    lease_expires_at,
+                    ledger_entry.entry_hash,
+                    &self.signing_key,
+                )?;
+                Ok((verified, lease))
+            }
+            Err(err) => {
+                self.append_ledger(
+                    AuditEventType::EpQuorumAuthorization,
+                    runtime_id,
+                    json!({
+                        "grant_id": grant.payload.grant_id,
+                        "action_id": grant.payload.action_id,
+                        "target_resource": grant.payload.target_resource,
+                        "risk_tier": grant.payload.risk_tier,
+                        "allowed": false,
+                        "rejected_reason": err.to_string(),
+                    }),
+                    now_unix,
+                )?;
+                Err(GovernanceError::EpQuorum(err))
+            }
+        }
+    }
+
+    /// Autoriza um despacho protegido do consumidor `Warden W1` / `CapabilityBroker` aplicando
+    /// validação de escopo/nível de risco e verificação P10 `EP-QUORUM` com auditoria fail-closed.
+    pub fn authorize_warden_w1_capability_dispatch(
+        &mut self,
+        runtime_id: &str,
+        capability_id: &str,
+        target_resource: &str,
+        required_tier: RiskTier,
+        grant: Option<&EpQuorumGrant>,
+        now_unix: u64,
+    ) -> Result<(VerifiedEpQuorumGrant, GateDecisionLease), GovernanceError> {
+        let broker_gate = self.warden_w1_capability_broker_gate();
+        match broker_gate.authorize_dispatch(
+            capability_id,
+            target_resource,
+            required_tier,
+            grant,
+            now_unix,
+        ) {
+            Ok(verified) => {
+                let ledger_entry = self.append_ledger(
+                    AuditEventType::EpQuorumAuthorization,
+                    runtime_id,
+                    json!({
+                        "consumer": "warden_w1_capability_broker",
+                        "grant_id": verified.grant_id,
+                        "capability_id": capability_id,
+                        "target_resource": target_resource,
+                        "risk_tier": required_tier,
+                        "canonical_digest_hex": verified.canonical_digest_hex,
+                        "verified_signers": verified.verified_signer_ids,
+                        "expires_at_unix": verified.expires_at_unix,
+                        "allowed": true,
+                    }),
+                    now_unix,
+                )?;
+                let lease_id = self.next_lease_id(runtime_id, now_unix);
+                let lease_expires_at = now_unix
+                    .saturating_add(self.lease_ttl_secs)
+                    .min(verified.expires_at_unix);
+                let lease = GateDecisionLease::new_signed(
+                    lease_id,
+                    runtime_id.to_string(),
+                    verified.canonical_digest_hex.clone(),
+                    verified.canonical_digest_hex.clone(),
+                    GateDecision {
+                        allowed: true,
+                        action: GateAction::Continue,
+                        reason:
+                            "Despacho Warden W1 / CapabilityBroker autorizado via P10 EP-QUORUM."
+                                .to_string(),
+                        interrupt_signal: None,
+                        verdict: None,
+                        evidence_accumulator_hash: Some(verified.canonical_digest_hex.clone()),
+                        benchmark_suite_digest: None,
+                        evaluator_receipt_hash: None,
+                        error: None,
+                    },
+                    now_unix,
+                    lease_expires_at,
+                    ledger_entry.entry_hash,
+                    &self.signing_key,
+                )?;
+                Ok((verified, lease))
+            }
+            Err(err) => {
+                self.append_ledger(
+                    AuditEventType::EpQuorumAuthorization,
+                    runtime_id,
+                    json!({
+                        "consumer": "warden_w1_capability_broker",
+                        "capability_id": capability_id,
+                        "target_resource": target_resource,
+                        "risk_tier": required_tier,
+                        "allowed": false,
+                        "rejected_reason": err.to_string(),
+                    }),
+                    now_unix,
+                )?;
+                Err(GovernanceError::EpQuorum(err))
+            }
+        }
     }
 
     pub fn policy_manifest(&self) -> &AuthorityPolicyManifest {
