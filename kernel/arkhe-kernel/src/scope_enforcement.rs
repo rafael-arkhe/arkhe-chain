@@ -1,16 +1,19 @@
 //! Avaliador determinístico **P9 Scope Enforcement** (`R-I01..R-I03`, `R-I13..R-I15`,
-//! `R-I19..R-I21`) para o `CapabilityBroker` do `arkhe-kernel`.
+//! `R-I19..R-I21`, `R-I34..R-I35`) para o `CapabilityBroker` do `arkhe-kernel`.
 //!
-//! Contratos de interface (Commit 1):
+//! Contratos de interface:
 //! - [`ScopePolicy`] (`deny_list`, `allow_list`, `allowed_tiers`, `max_delegation_depth`);
 //! - [`ScopeTier`];
 //! - [`InverseActionSpec`];
 //! - [`DecisionProvenance`] (`capability_version_hash`, `model_hash`, `playbook_version`);
 //! - [`SptTxnReceipt`] (RFC 8785 JCS + SHA-256);
-//! - Trait [`ScopeEnforcer`] e tipo canônico [`DeterministicScopeEnforcer`].
+//! - Trait [`ScopeEnforcer`] e tipo canônico [`DeterministicScopeEnforcer`];
+//! - [`DelegationGrant`], [`ScopeError`] e trait [`RevocationStatusList`] (`R-I34`, `R-I35`).
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::sync::Mutex;
 use thiserror::Error;
 
 /// Versão canônica do schema de recibo `SPT-Txn` (`R-I19`).
@@ -675,6 +678,189 @@ impl ScopeEnforcer for DeterministicScopeEnforcer {
                 receipt: None,
             },
         }
+    }
+}
+
+/// Erros tipados *fail-closed* para delegação monotônica de TTL (`R-I34`) e
+/// verificação de `status-list` de revogação no consumo/dispatch (`R-I35`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[serde(tag = "code", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ScopeError {
+    #[error(
+        "FAIL_CLOSED: R-I34: TTL não-monotônico na delegação do grant '{grant_id}' (child_expires_at={child_expires_at} > parent_expires_at={parent_expires_at})"
+    )]
+    NonMonotonicDelegationTtl {
+        grant_id: String,
+        child_expires_at: u64,
+        parent_expires_at: u64,
+    },
+    #[error(
+        "FAIL_CLOSED: R-I34: grant de delegação '{grant_id}' expirado (expires_at={expires_at}, now={now_secs})"
+    )]
+    ExpiredDelegationGrant {
+        grant_id: String,
+        expires_at: u64,
+        now_secs: u64,
+    },
+    #[error("FAIL_CLOSED: R-I34: grant de delegação inválido: {detail}")]
+    InvalidDelegationGrant { detail: String },
+    #[error(
+        "FAIL_CLOSED: R-I35: grant '{grant_id}' revogado na status-list no ponto de consumo/dispatch"
+    )]
+    GrantRevoked { grant_id: String },
+    #[error("FAIL_CLOSED: R-I35: status-list de revogação indisponível ({reason})")]
+    StatusListUnavailable { reason: String },
+    #[error(
+        "FAIL_CLOSED: R-I35: status-list de revogação desatualizada/stale (updated_at={updated_at}, now={now_secs}, max_age_secs={max_age_secs})"
+    )]
+    StatusListStale {
+        updated_at: u64,
+        now_secs: u64,
+        max_age_secs: u64,
+    },
+    #[error("FAIL_CLOSED: falha na execução do dispatch após validação de escopo ({reason})")]
+    DispatchExecutionFailed { reason: String },
+    #[error("FAIL_CLOSED: componente P9 ainda não implementado ({component})")]
+    NotImplemented { component: String },
+}
+
+/// Grant de delegação com enforçamento de TTL monotônico (`R-I34`):
+/// todo grant filho DEVE satisfazer `expires_at <= parent_expires_at`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegationGrant {
+    /// Identificador único do grant de delegação.
+    pub grant_id: String,
+    /// Expiração Unix (em segundos) do grant pai, quando este grant foi delegado.
+    pub parent_expires_at: Option<u64>,
+    /// Expiração Unix (em segundos) deste grant (`child.expires_at <= parent.expires_at`).
+    pub expires_at: u64,
+}
+
+impl DelegationGrant {
+    /// Constrói e valida um [`DelegationGrant`] sob a invariante de TTL monotônico (`R-I34`).
+    pub fn new(
+        _grant_id: impl Into<String>,
+        _expires_at: u64,
+        _parent_expires_at: Option<u64>,
+    ) -> Result<Self, ScopeError> {
+        Err(ScopeError::NotImplemented {
+            component: "DelegationGrant::new".to_string(),
+        })
+    }
+
+    /// Deriva um grant filho a partir deste grant pai, rejeitando com
+    /// [`ScopeError::NonMonotonicDelegationTtl`] quando `child_expires_at > self.expires_at` (`R-I34`).
+    pub fn delegate(
+        &self,
+        _child_grant_id: impl Into<String>,
+        _child_expires_at: u64,
+    ) -> Result<Self, ScopeError> {
+        Err(ScopeError::NotImplemented {
+            component: "DelegationGrant::delegate".to_string(),
+        })
+    }
+
+    /// Valida a invariante de TTL monotônico (`R-I34`) deste grant.
+    pub fn validate_ttl(&self) -> Result<(), ScopeError> {
+        Err(ScopeError::NotImplemented {
+            component: "DelegationGrant::validate_ttl".to_string(),
+        })
+    }
+
+    /// Valida a invariante de TTL monotônico e expiração no instante `now_secs` (`R-I34`).
+    pub fn validate_at(&self, _now_secs: u64) -> Result<(), ScopeError> {
+        Err(ScopeError::NotImplemented {
+            component: "DelegationGrant::validate_at".to_string(),
+        })
+    }
+}
+
+/// Contrato *fail-closed* para consulta de revogação (`status-list`) no ponto exato de
+/// consumo/dispatch (`R-I35`).
+///
+/// Implementações DEVEM retornar `Err(ScopeError::StatusListUnavailable { .. })` ou
+/// `Err(ScopeError::StatusListStale { .. })` quando a fonte de revogação estiver
+/// indisponível ou desatualizada.
+pub trait RevocationStatusList: Send + Sync {
+    fn is_revoked(&self, grant_id: &str, now_secs: u64) -> Result<bool, ScopeError>;
+}
+
+#[derive(Debug)]
+struct RevocationStatusListInner {
+    revoked_grants: BTreeSet<String>,
+    updated_at: u64,
+    #[allow(dead_code)]
+    max_staleness_secs: u64,
+    unavailable_reason: Option<String>,
+}
+
+/// Implementação canônica em memória de [`RevocationStatusList`] com semântica *fail-closed*
+/// para indisponibilidade, *staleness* e envenenamento de lock (`R-I35`).
+#[derive(Debug)]
+pub struct InMemoryRevocationStatusList {
+    inner: Mutex<RevocationStatusListInner>,
+}
+
+impl InMemoryRevocationStatusList {
+    /// Cria uma `status-list` vazia, fresca em `updated_at` e com janela máxima `max_staleness_secs`.
+    #[must_use]
+    pub fn new(updated_at: u64, max_staleness_secs: u64) -> Self {
+        Self {
+            inner: Mutex::new(RevocationStatusListInner {
+                revoked_grants: BTreeSet::new(),
+                updated_at,
+                max_staleness_secs,
+                unavailable_reason: None,
+            }),
+        }
+    }
+
+    /// Registra a revogação de `grant_id` e atualiza o carimbo de frescor `updated_at`.
+    pub fn revoke(&self, grant_id: impl Into<String>, updated_at: u64) -> Result<(), ScopeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ScopeError::StatusListUnavailable {
+                reason: "lock interno da status-list envenenado".to_string(),
+            })?;
+        guard.revoked_grants.insert(grant_id.into());
+        guard.updated_at = guard.updated_at.max(updated_at);
+        Ok(())
+    }
+
+    /// Atualiza o timestamp de frescor da `status-list`.
+    pub fn refresh(&self, updated_at: u64) -> Result<(), ScopeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ScopeError::StatusListUnavailable {
+                reason: "lock interno da status-list envenenado".to_string(),
+            })?;
+        guard.updated_at = guard.updated_at.max(updated_at);
+        guard.unavailable_reason = None;
+        Ok(())
+    }
+
+    /// Marca a `status-list` como indisponível (fail-closed) com motivo explícito.
+    pub fn set_unavailable(&self, reason: impl Into<String>) -> Result<(), ScopeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ScopeError::StatusListUnavailable {
+                reason: "lock interno da status-list envenenado".to_string(),
+            })?;
+        guard.unavailable_reason = Some(reason.into());
+        Ok(())
+    }
+}
+
+impl RevocationStatusList for InMemoryRevocationStatusList {
+    fn is_revoked(&self, _grant_id: &str, _now_secs: u64) -> Result<bool, ScopeError> {
+        let _ = &self.inner;
+        Err(ScopeError::NotImplemented {
+            component: "InMemoryRevocationStatusList::is_revoked".to_string(),
+        })
     }
 }
 

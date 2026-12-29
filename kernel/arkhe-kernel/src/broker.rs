@@ -3,8 +3,9 @@
 use crate::{
     intent_action_name,
     scope_enforcement::{
-        verify_consumer_scope_outcome, ConsumerScopeVerdict, DeterministicScopeEnforcer,
-        ScopeDispatchContext, ScopeEnforcer, ScopeEvaluationRequest, ScopePolicy, SptTxnReceipt,
+        verify_consumer_scope_outcome, ConsumerScopeVerdict, DelegationGrant,
+        DeterministicScopeEnforcer, RevocationStatusList, ScopeDispatchContext, ScopeEnforcer,
+        ScopeError, ScopeEvaluationRequest, ScopePolicy, SptTxnReceipt,
     },
     AuthorizationDecision, ContainmentGate,
 };
@@ -603,6 +604,7 @@ pub struct CapabilityBroker<R: PolicyResolver, J: DispatchJournal, X: Capability
     warden: Option<Arc<dyn crate::warden::WardenCheckAddress>>,
     scope_policy: Option<ScopePolicy>,
     scope_enforcer: Option<Arc<dyn ScopeEnforcer>>,
+    revocation_status_list: Option<Arc<dyn RevocationStatusList>>,
     spt_txn_receipts: Vec<SptTxnReceipt>,
 }
 impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBroker<R, J, X> {
@@ -617,6 +619,7 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             warden: None,
             scope_policy: None,
             scope_enforcer: None,
+            revocation_status_list: None,
             spt_txn_receipts: Vec::new(),
         }
     }
@@ -624,6 +627,31 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
     pub fn with_warden(mut self, warden: Arc<dyn crate::warden::WardenCheckAddress>) -> Self {
         self.warden = Some(warden);
         self
+    }
+
+    /// Acopla a [`RevocationStatusList`] *fail-closed* verificada no ponto exato de
+    /// consumo/dispatch (`R-I35`).
+    pub fn with_revocation_status_list(
+        mut self,
+        status_list: Arc<dyn RevocationStatusList>,
+    ) -> Self {
+        self.revocation_status_list = Some(status_list);
+        self
+    }
+
+    /// Despacha uma ferramenta exigindo TTL monotônico de delegação (`R-I34`) e
+    /// verificação *fail-closed* da `status-list` de revogação no exato ponto de
+    /// consumo/dispatch (`R-I35`), antes da execução da ferramenta.
+    pub fn dispatch_tool_with_delegation_grant(
+        &mut self,
+        _intent: &WorkIntent,
+        _grant: &DelegationGrant,
+        _now_secs: u64,
+    ) -> Result<Vec<u8>, ScopeError> {
+        let _ = &self.revocation_status_list;
+        Err(ScopeError::NotImplemented {
+            component: "CapabilityBroker::dispatch_tool_with_delegation_grant".to_string(),
+        })
     }
 
     /// Executa consulta pré-tool obrigatória (`R-I26`) via Warden W3 antes de despachar
