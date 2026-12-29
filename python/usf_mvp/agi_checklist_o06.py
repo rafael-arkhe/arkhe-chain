@@ -16,9 +16,6 @@ com:
 from __future__ import annotations
 
 import hashlib
-import json
-import math
-import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -26,12 +23,8 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from usf_mvp.contracts import ErrorCode, UsfError
+from usf_mvp.contracts import strict_json_loads as _contracts_strict_json_loads
 from usf_mvp.rc4_canon_validator import serialize_rfc8785_jcs
-
-try:  # pragma: no cover - usado quando cognition/arkhe-runtime está no sys.path
-    from arkhe_runtime.f01_jcs_core import strict_json_loads as _runtime_strict_json_loads
-except ImportError:
-    _runtime_strict_json_loads = None
 
 AGI_CHECKLIST_48_SCHEMA_VERSION = "usf.agi-checklist-48-o06.v1"
 FREEZE_GATE_NOT_AUTHORIZED = "FREEZE_NOT_AUTHORIZED"
@@ -213,112 +206,16 @@ def canonical_jcs_digest(payload: Any) -> str:
     return "sha256:" + hashlib.sha256(jcs_bytes).hexdigest()
 
 
-def _validate_strict_utf8_recursive(value: Any) -> None:
-    if isinstance(value, str):
-        try:
-            value.encode("utf-8", errors="strict")
-        except UnicodeEncodeError as exc:
-            raise UsfError(
-                ErrorCode.ARTIFACT_INTEGRITY_FAILURE,
-                f"String JSON inválida em UTF-8 estrito: {value!r}",
-                details={"checklist_code": ChecklistErrorCode.STRICT_JSON_ERROR.value},
-            ) from exc
-    elif isinstance(value, list):
-        for item in value:
-            _validate_strict_utf8_recursive(item)
-    elif isinstance(value, dict):
-        for item in value.values():
-            _validate_strict_utf8_recursive(item)
-
-
 def strict_json_loads(raw: str) -> Any:
-    """Desserializa JSON estritamente sob disciplina F0.1 (fail-closed).
-
-    Reutiliza ``arkhe_runtime.f01_jcs_core.strict_json_loads`` quando disponível no
-    ``sys.path`` e mantém implementação equivalente embutida para execução isolada
-    com ``PYTHONPATH=python``.
-    """
-    if not isinstance(raw, str):
-        raise UsfError(
-            ErrorCode.INVALID_INPUT,
-            f"Entrada JSON estrita deve ser str, obtido {type(raw).__name__}.",
-            details={"checklist_code": ChecklistErrorCode.STRICT_JSON_ERROR.value},
-        )
-    if _runtime_strict_json_loads is not None:
-        try:
-            return _runtime_strict_json_loads(raw)
-        except Exception as exc:
-            raise UsfError(
-                ErrorCode.ARTIFACT_INTEGRITY_FAILURE,
-                f"Falha na desserialização JSON estrita F0.1: {exc}",
-                details={"checklist_code": ChecklistErrorCode.STRICT_JSON_ERROR.value},
-            ) from exc
-
+    """Desserializa JSON estritamente sob disciplina F0.1 (fail-closed), delegando a `contracts.strict_json_loads`."""
     try:
-        raw.encode("utf-8", errors="strict")
-    except UnicodeEncodeError as exc:
+        return _contracts_strict_json_loads(raw)
+    except UsfError as exc:
         raise UsfError(
-            ErrorCode.ARTIFACT_INTEGRITY_FAILURE,
-            "Entrada JSON inválida em UTF-8 estrito (surrogate proibido).",
-            details={"checklist_code": ChecklistErrorCode.STRICT_JSON_ERROR.value},
+            exc.code,
+            exc.message,
+            details={**exc.details, "checklist_code": ChecklistErrorCode.STRICT_JSON_ERROR.value},
         ) from exc
-
-    def _reject_non_finite_constant(token: str) -> Any:
-        raise UsfError(
-            ErrorCode.ARTIFACT_INTEGRITY_FAILURE,
-            f"Constante JSON não finita proibida sob disciplina F0.1: {token!r}",
-            details={"checklist_code": ChecklistErrorCode.STRICT_JSON_ERROR.value},
-        )
-
-    def _parse_strict_finite_float(token: str) -> float:
-        val = float(token)
-        if not math.isfinite(val):
-            raise UsfError(
-                ErrorCode.ARTIFACT_INTEGRITY_FAILURE,
-                f"Literal numérico JSON não finito (overflow IEEE-754) proibido: {token!r}",
-                details={"checklist_code": ChecklistErrorCode.STRICT_JSON_ERROR.value},
-            )
-        return val
-
-    def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        seen_raw_keys: set[str] = set()
-        for key, value in pairs:
-            normalized_key = unicodedata.normalize("NFC", key)
-            if key in seen_raw_keys:
-                raise UsfError(
-                    ErrorCode.ARTIFACT_INTEGRITY_FAILURE,
-                    f"Chave JSON duplicada proibida sob disciplina F0.1: {key!r}",
-                    details={"checklist_code": ChecklistErrorCode.STRICT_JSON_ERROR.value},
-                )
-            if normalized_key in result:
-                raise UsfError(
-                    ErrorCode.ARTIFACT_INTEGRITY_FAILURE,
-                    f"Colisão de chaves JSON após normalização NFC proibida: {normalized_key!r}",
-                    details={"checklist_code": ChecklistErrorCode.STRICT_JSON_ERROR.value},
-                )
-            seen_raw_keys.add(key)
-            result[normalized_key] = value
-        return result
-
-    try:
-        parsed = json.loads(
-            raw,
-            parse_constant=_reject_non_finite_constant,
-            parse_float=_parse_strict_finite_float,
-            object_pairs_hook=_strict_object_pairs_hook,
-        )
-    except UsfError:
-        raise
-    except json.JSONDecodeError as exc:
-        raise UsfError(
-            ErrorCode.ARTIFACT_INTEGRITY_FAILURE,
-            f"JSON inválido rejeitado em modo fail-closed: {exc}",
-            details={"checklist_code": ChecklistErrorCode.STRICT_JSON_ERROR.value},
-        ) from exc
-
-    _validate_strict_utf8_recursive(parsed)
-    return parsed
 
 
 @dataclass(frozen=True)
