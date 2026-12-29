@@ -320,21 +320,15 @@ def _require_sha256_hex(
     *,
     invariant: str = "AACA-I9",
 ) -> str:
-    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
-        raise AlgorithmCardError(
-            f"Campo '{field_name}' deve ser digest SHA-256 hexadecimal minúsculo de 64 caracteres.",
-            reason=f"invalid_{field_name}",
-            invariant=invariant,
-        )
-    if value == "0" * 64:
-        raise AlgorithmCardError(
-            f"Campo '{field_name}' não pode ser digest nulo (64 zeros).",
-            reason=f"invalid_{field_name}",
-            invariant=invariant,
-        )
     if not is_strict_sha256_hex(value, allow_zero=False):
+        if isinstance(value, str) and value == "0" * 64:
+            raise AlgorithmCardError(
+                f"Campo '{field_name}' não pode ser digest nulo (64 zeros).",
+                reason=f"invalid_{field_name}",
+                invariant=invariant,
+            )
         raise AlgorithmCardError(
-            f"Campo '{field_name}' contém caracteres hexadecimais inválidos.",
+            f"Campo '{field_name}' deve ser digest SHA-256 hexadecimal minúsculo estrito de 64 caracteres.",
             reason=f"invalid_{field_name}",
             invariant=invariant,
         )

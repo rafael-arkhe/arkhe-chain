@@ -156,21 +156,15 @@ def validate_aaca_digest_hex(
     invariant: str = "AACA-S5",
 ) -> str:
     """Valida um digest SHA-256 de 64 hexadecimais minúsculos e não zerado."""
-    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+    if not is_strict_sha256_hex(value, allow_zero=False):
+        if isinstance(value, str) and value == _ZERO_SHA256_HEX:
+            raise AacaOperationalSeamError(
+                f"Campo '{field_name}' não pode ser o digest zerado ({_ZERO_SHA256_HEX}).",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant=invariant,
+            )
         raise AacaOperationalSeamError(
-            f"Campo '{field_name}' deve conter exatamente 64 hexadecimais minúsculos.",
-            reason=REASON_REJECTED_NO_ADMISSION,
-            invariant=invariant,
-        )
-    if not is_strict_sha256_hex(value, allow_zero=True):
-        raise AacaOperationalSeamError(
-            f"Campo '{field_name}' contém hexadecimal inválido.",
-            reason=REASON_REJECTED_NO_ADMISSION,
-            invariant=invariant,
-        )
-    if value == _ZERO_SHA256_HEX:
-        raise AacaOperationalSeamError(
-            f"Campo '{field_name}' não pode ser o digest zerado ({_ZERO_SHA256_HEX}).",
+            f"Campo '{field_name}' deve conter exatamente 64 hexadecimais minúsculos estritos.",
             reason=REASON_REJECTED_NO_ADMISSION,
             invariant=invariant,
         )
