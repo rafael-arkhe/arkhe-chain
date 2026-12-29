@@ -304,17 +304,8 @@ mod js_bindings {
 
     /// Native-host ABI for the same policy verifier used by the browser binding.
     /// Context is authoritative host input, not part of the agent's request.
-    fn policy_check_bytes(request: &[u8], context: &[u8]) -> i32 {
-        if request.len() > 1_048_576 || context.len() > 65_536 {
-            return -1;
-        }
-        let Ok(request) = serde_json::from_slice(request) else {
-            return -1;
-        };
-        let Ok(context) = serde_json::from_slice(context) else {
-            return -1;
-        };
-        i32::from(arkhe_verify_core::policy::evaluate(&request, &context).is_ok())
+    pub(super) fn policy_check_bytes(request: &[u8], context: &[u8]) -> i32 {
+        arkhe_verify_core::policy::evaluate_json_bytes(request, context)
     }
 
     #[wasm_bindgen]
@@ -1421,6 +1412,28 @@ mod absence_tests {
         assert!(
             err.contains("duplicate JSON object key"),
             "esperava rejeição de chave duplicada aninhada em reconcile_solana_swap_inner, obtido: {err}"
+        );
+
+        // 6. policy_check_bytes: rejeita chave duplicada dentro de BTreeMap `principal_keys` fail-closed (-1).
+        let zero32 = serde_json::to_string(&vec![0u8; 32]).unwrap();
+        let one32 = serde_json::to_string(&vec![1u8; 32]).unwrap();
+        let zero64 = serde_json::to_string(&vec![0u8; 64]).unwrap();
+        let policy_req = format!(
+            r#"{{"action":{{"operation_id":"op-1","amount_cents":1,"module_id":"m","module_version":"1","payload":[]}},"parameters_digest":{zero32},"record_hash":{zero32},"worker_record":{{"worker_id":"w","action":{{"operation_id":"op-1","amount_cents":1,"module_id":"m","module_version":"1","payload":[]}},"intent_digest":{zero32},"signature":{zero64}}},"signed_intent":{{"intent":{{"principal_id":"a","audience":"aud","policy_digest":{zero32},"not_before":1,"expires_at":10,"action":{{"operation_id":"op-1","amount_cents":1,"module_id":"m","module_version":"1","payload":[]}}}},"signature":{zero64}}}}}"#
+        );
+        let valid_ctx = format!(
+            r#"{{"policy":{{"policy_id":"p","max_amount_cents":10,"allowed":[["m","1"]]}},"principal_keys":{{"a":{zero32}}},"worker_keys":{{"w":{zero32}}},"audience":"aud","now":5}}"#
+        );
+        let dup_ctx = format!(
+            r#"{{"policy":{{"policy_id":"p","max_amount_cents":10,"allowed":[["m","1"]]}},"principal_keys":{{"a":{zero32},"a":{one32}}},"worker_keys":{{"w":{zero32}}},"audience":"aud","now":5}}"#
+        );
+        assert_eq!(
+            super::js_bindings::policy_check_bytes(policy_req.as_bytes(), valid_ctx.as_bytes()),
+            0
+        );
+        assert_eq!(
+            super::js_bindings::policy_check_bytes(policy_req.as_bytes(), dup_ctx.as_bytes()),
+            -1
         );
     }
 
