@@ -145,7 +145,15 @@ fn verify_sbom_sigstore_oidc(
         );
     }
 
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+    parse_and_validate_sigstore_report(&output.stdout, spdx_bytes, &sig_policy)
+}
+
+fn parse_and_validate_sigstore_report(
+    stdout: &[u8],
+    spdx_bytes: &[u8],
+    sig_policy: &CliSigstorePolicyFile,
+) -> anyhow::Result<serde_json::Value> {
+    let report = arkhe_verify_core::parse_json_value_no_duplicate_keys(stdout)
         .context("parse JSON report from integrations/cosign/cli.mjs")?;
     let expected_spdx_sha256 = hex::encode(arkhe_verify_core::hash::sha256(spdx_bytes));
     anyhow::ensure!(
@@ -408,4 +416,62 @@ pub(crate) fn run_sign_license_policy(
             .with_context(|| format!("write {ts_path}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_and_validate_sigstore_report, CliSigstorePolicyFile};
+
+    fn sample_policy() -> CliSigstorePolicyFile {
+        CliSigstorePolicyFile {
+            certificate_identity: "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/release.yml@refs/tags/v1.0.0".to_string(),
+            certificate_oidc_issuer: "https://token.actions.githubusercontent.com".to_string(),
+            trusted_root_sha256: "00".repeat(32),
+            earliest_signing_time: 1_700_000_000,
+            latest_signing_time: 1_900_000_000,
+        }
+    }
+
+    #[test]
+    fn sigstore_report_rejects_duplicate_keys_fail_closed() {
+        let spdx_bytes = br#"{"spdxVersion":"SPDX-2.3","SPDXID":"SPDXRef-DOCUMENT"}"#;
+        let expected_sha = hex::encode(arkhe_verify_core::hash::sha256(spdx_bytes));
+        let policy = sample_policy();
+
+        // Baseline válido passa na validação estrita.
+        let valid_report = format!(
+            r#"{{"valid":true,"artifact_sha256":"{expected_sha}","certificate_identity":"{}","certificate_oidc_issuer":"{}"}}"#,
+            policy.certificate_identity, policy.certificate_oidc_issuer
+        );
+        let parsed =
+            parse_and_validate_sigstore_report(valid_report.as_bytes(), spdx_bytes, &policy)
+                .expect("relatório Sigstore válido deve ser aceito");
+        assert_eq!(parsed["valid"], serde_json::json!(true));
+
+        // Shadowing de `valid` com chave duplicada deve falhar de forma fail-closed.
+        let dup_valid = format!(
+            r#"{{"valid":false,"valid":true,"artifact_sha256":"{expected_sha}","certificate_identity":"{}","certificate_oidc_issuer":"{}"}}"#,
+            policy.certificate_identity, policy.certificate_oidc_issuer
+        );
+        let err = parse_and_validate_sigstore_report(dup_valid.as_bytes(), spdx_bytes, &policy)
+            .expect_err("chave duplicada em relatório Sigstore deve ser rejeitada");
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("duplicate JSON object key"),
+            "esperava rejeição por chave duplicada em relatório Sigstore, obtido: {err_chain}"
+        );
+
+        // Chave duplicada em objeto aninhado também deve falhar de forma fail-closed.
+        let dup_nested = format!(
+            r#"{{"valid":true,"artifact_sha256":"{expected_sha}","certificate_identity":"{}","certificate_oidc_issuer":"{}","meta":{{"k":1,"k":2}}}}"#,
+            policy.certificate_identity, policy.certificate_oidc_issuer
+        );
+        let err = parse_and_validate_sigstore_report(dup_nested.as_bytes(), spdx_bytes, &policy)
+            .expect_err("chave duplicada aninhada em relatório Sigstore deve ser rejeitada");
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("duplicate JSON object key"),
+            "esperava rejeição por chave duplicada aninhada em relatório Sigstore, obtido: {err_chain}"
+        );
+    }
 }

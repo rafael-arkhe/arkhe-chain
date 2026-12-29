@@ -296,11 +296,7 @@ fn main() -> anyhow::Result<()> {
             );
         }
         Command::VerifyGguf { json_file } => {
-            let raw =
-                std::fs::read_to_string(&json_file).with_context(|| format!("read {json_file}"))?;
-            let v: serde_json::Value = serde_json::from_str(&raw)?;
-            let cbor = arkhe_verify_core::gguf::canonical::canonicalize_metadata(&v)?;
-            println!("{}", hex::encode(cbor));
+            println!("{}", run_verify_gguf(&json_file)?);
         }
         Command::VerifyRvqs { rvqs_file } => {
             let verdict = run_verify_rvqs(&rvqs_file)?;
@@ -349,11 +345,7 @@ fn main() -> anyhow::Result<()> {
             );
         }
         Command::VerifyC2pa { json_file } => {
-            let raw =
-                std::fs::read_to_string(&json_file).with_context(|| format!("read {json_file}"))?;
-            let v: serde_json::Value = serde_json::from_str(&raw)?;
-            let cbor = arkhe_verify_core::c2pa::claim::canonicalize_claim_v2(&v)?;
-            println!("{}", hex::encode(cbor));
+            println!("{}", run_verify_c2pa(&json_file)?);
         }
         Command::VerifyC2paSignature {
             envelope_file,
@@ -515,6 +507,26 @@ fn store_entitlement(raw: &[u8]) -> anyhow::Result<()> {
 
 const MAX_LICENSE_ISSUER_URL_LEN: usize = 2048;
 const MAX_ACTIVATION_ERROR_BODY_BYTES: u64 = 4096;
+const MAX_GGUF_METADATA_JSON_BYTES: usize = 1024 * 1024;
+
+fn run_verify_gguf(json_file: &str) -> anyhow::Result<String> {
+    let bytes = bounded_release_read(json_file, MAX_GGUF_METADATA_JSON_BYTES)
+        .with_context(|| format!("read {json_file}"))?;
+    let v = arkhe_verify_core::parse_json_value_no_duplicate_keys(&bytes)
+        .with_context(|| format!("parse GGUF metadata JSON {json_file}"))?;
+    let cbor = arkhe_verify_core::gguf::canonical::canonicalize_metadata(&v)?;
+    Ok(hex::encode(cbor))
+}
+
+fn run_verify_c2pa(json_file: &str) -> anyhow::Result<String> {
+    use arkhe_verify_core::c2pa::signature::MAX_STANDARD_INPUT_BYTES;
+    let bytes = bounded_release_read(json_file, MAX_STANDARD_INPUT_BYTES)
+        .with_context(|| format!("read {json_file}"))?;
+    let v = arkhe_verify_core::parse_json_value_no_duplicate_keys(&bytes)
+        .with_context(|| format!("parse C2PA claim JSON {json_file}"))?;
+    let cbor = arkhe_verify_core::c2pa::claim::canonicalize_claim_v2(&v)?;
+    Ok(hex::encode(cbor))
+}
 
 /// Valida a URL base do emissor de licença sob a política canônica anti-SSRF
 /// (HTTPS-only em produção, sem `userinfo`, sem IPs privados/loopback/IMDS e sem query/fragmento)
@@ -1421,5 +1433,96 @@ mod tests {
                 "erro de redirecionamento {status_line} não deve vazar `key`"
             );
         }
+    }
+
+    #[test]
+    fn cli_verify_gguf_and_c2pa_reject_duplicate_keys_and_oversized_inputs() {
+        use arkhe_verify_core::c2pa::signature::MAX_STANDARD_INPUT_BYTES;
+
+        let dir =
+            std::env::temp_dir().join(format!("arkhe_cli_json_dup_keys_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. VerifyGguf: aceita JSON válido, rejeita chave duplicada (raiz e aninhada) e rejeita entrada acima do limite.
+        let gguf_ok = dir.join("gguf_ok.json");
+        std::fs::write(
+            &gguf_ok,
+            r#"{"general.architecture":"llama","meta":{"k":1}}"#,
+        )
+        .unwrap();
+        assert!(run_verify_gguf(gguf_ok.to_str().unwrap()).is_ok());
+
+        let gguf_dup_root = dir.join("gguf_dup_root.json");
+        std::fs::write(
+            &gguf_dup_root,
+            r#"{"general.architecture":"llama","general.architecture":"evil"}"#,
+        )
+        .unwrap();
+        let err = run_verify_gguf(gguf_dup_root.to_str().unwrap()).unwrap_err();
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("duplicate JSON object key"),
+            "run_verify_gguf deve rejeitar chave duplicada na raiz, obtido: {err_chain}"
+        );
+
+        let gguf_dup_nested = dir.join("gguf_dup_nested.json");
+        std::fs::write(
+            &gguf_dup_nested,
+            r#"{"general.architecture":"llama","meta":{"k":1,"k":2}}"#,
+        )
+        .unwrap();
+        let err = run_verify_gguf(gguf_dup_nested.to_str().unwrap()).unwrap_err();
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("duplicate JSON object key"),
+            "run_verify_gguf deve rejeitar chave duplicada aninhada, obtido: {err_chain}"
+        );
+
+        let gguf_oversized = dir.join("gguf_oversized.json");
+        std::fs::write(
+            &gguf_oversized,
+            vec![b' '; MAX_GGUF_METADATA_JSON_BYTES + 1],
+        )
+        .unwrap();
+        let err = run_verify_gguf(gguf_oversized.to_str().unwrap()).unwrap_err();
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("exceeds limit"),
+            "run_verify_gguf deve rejeitar arquivo acima do limite, obtido: {err_chain}"
+        );
+
+        // 2. VerifyC2pa: aceita JSON válido, rejeita chave duplicada e rejeita entrada acima do limite.
+        let c2pa_ok = dir.join("c2pa_ok.json");
+        std::fs::write(
+            &c2pa_ok,
+            r#"{"instanceID":"id-1","claim_generator_info":[{"name":"arkhe"}],"signature":"sig","created_assertions":[]}"#,
+        )
+        .unwrap();
+        assert!(run_verify_c2pa(c2pa_ok.to_str().unwrap()).is_ok());
+
+        let c2pa_dup = dir.join("c2pa_dup.json");
+        std::fs::write(
+            &c2pa_dup,
+            r#"{"instanceID":"id-1","instanceID":"id-2","claim_generator_info":[{"name":"arkhe"}],"signature":"sig","created_assertions":[]}"#,
+        )
+        .unwrap();
+        let err = run_verify_c2pa(c2pa_dup.to_str().unwrap()).unwrap_err();
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("duplicate JSON object key"),
+            "run_verify_c2pa deve rejeitar chave duplicada, obtido: {err_chain}"
+        );
+
+        let c2pa_oversized = dir.join("c2pa_oversized.json");
+        std::fs::write(&c2pa_oversized, vec![b' '; MAX_STANDARD_INPUT_BYTES + 1]).unwrap();
+        let err = run_verify_c2pa(c2pa_oversized.to_str().unwrap()).unwrap_err();
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("exceeds limit"),
+            "run_verify_c2pa deve rejeitar arquivo acima do limite, obtido: {err_chain}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
