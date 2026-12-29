@@ -4,10 +4,112 @@ use nostr::Event;
 use serde_json::{json, Value};
 use std::{collections::HashSet, time::Duration};
 use tokio_tungstenite::{
-    connect_async_with_config,
+    client_async_tls_with_config,
     tungstenite::{protocol::WebSocketConfig, Message},
 };
 use url::Url;
+
+/// Guardião AACA F0.1 que percorre o valor JSON inteiro validando ausência de chaves
+/// duplicadas em qualquer nível de aninhamento (`HashSet<String>` escopado por objeto).
+struct DuplicateKeyGuard<'a>(&'a mut Option<String>);
+
+impl<'de> serde::de::DeserializeSeed<'de> for DuplicateKeyGuard<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for DuplicateKeyGuard<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("qualquer valor JSON válido sem chaves duplicadas")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element_seed(DuplicateKeyGuard(self.0))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut seen = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key.clone()) {
+                *self.0 = Some(key);
+                return Err(serde::de::Error::custom("chave JSON duplicada"));
+            }
+            map.next_value_seed(DuplicateKeyGuard(self.0))?;
+        }
+        Ok(())
+    }
+}
+
+/// Decodifica um quadro JSON Nostr em modo estrito F0.1, rejeitando fail-closed
+/// chaves duplicadas em qualquer profundidade e bytes residuais.
+fn parse_strict_json_value(raw: &str) -> Result<Value, String> {
+    let mut duplicate_key = None;
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let scan = serde::de::DeserializeSeed::deserialize(
+        DuplicateKeyGuard(&mut duplicate_key),
+        &mut deserializer,
+    );
+    if let Some(key) = duplicate_key {
+        return Err(format!("chave JSON duplicada (F0.1): {key}"));
+    }
+    scan.map_err(|err| err.to_string())?;
+    deserializer.end().map_err(|err| err.to_string())?;
+    serde_json::from_str::<Value>(raw).map_err(|err| err.to_string())
+}
 
 #[derive(Clone, Debug)]
 pub struct Candidate {
@@ -156,9 +258,19 @@ impl NostrDiscovery {
             let config = WebSocketConfig::default()
                 .max_message_size(Some(64 * 1024))
                 .max_frame_size(Some(64 * 1024));
-            let (mut socket, _) = connect_async_with_config(relay.as_str(), Some(config), false)
-                .await
-                .map_err(|_| ())?;
+            let host = relay.host_str().ok_or(())?;
+            let port = relay.port_or_known_default().ok_or(())?;
+            let tcp_stream = arkhe_core::egress::connect_validated_tcp(
+                host,
+                port,
+                self.policy.allow_cleartext_loopback,
+            )
+            .await
+            .map_err(|_| ())?;
+            let (mut socket, _) =
+                client_async_tls_with_config(relay.as_str(), tcp_stream, Some(config), None)
+                    .await
+                    .map_err(|_| ())?;
             socket
                 .send(Message::Text(
                     json!([
@@ -188,7 +300,7 @@ impl NostrDiscovery {
                 let Message::Text(text) = message else {
                     continue;
                 };
-                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                let Ok(value) = parse_strict_json_value(&text) else {
                     result.rejected_events += 1;
                     continue;
                 };

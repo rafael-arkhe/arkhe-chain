@@ -304,11 +304,51 @@ pub fn validate_rpc_or_http_endpoint(
 /// e [`validate_outbound_ip`], conectando-se diretamente a um dos `SocketAddr` validados.
 #[cfg(feature = "egress")]
 pub async fn connect_validated_tcp(
-    _host: &str,
-    _port: u16,
-    _allow_loopback: bool,
+    host: &str,
+    port: u16,
+    allow_loopback: bool,
 ) -> Result<tokio::net::TcpStream, EgressError> {
-    todo!("implementação de connect_validated_tcp pendente")
+    if host.is_empty() || host.trim() != host || host.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(EgressError::EmptyOrControlChars);
+    }
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() {
+        return Err(EgressError::MissingHost);
+    }
+    if is_metadata_hostname(&host_lower) {
+        return Err(EgressError::ForbiddenMetadataHost(host_lower));
+    }
+    if !allow_loopback && (host_lower == "localhost" || host_lower.ends_with(".localhost")) {
+        return Err(EgressError::ForbiddenLoopbackHost(host_lower));
+    }
+
+    let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
+    let resolved: Vec<SocketAddr> = if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|err| EgressError::DnsResolution(err.to_string()))?
+            .collect()
+    };
+
+    let validated = SafeEgressResolver::new(allow_loopback)
+        .validate_addrs(resolved)
+        .map_err(EgressError::ForbiddenIp)?;
+
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in validated {
+        match tokio::net::TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    Err(EgressError::TcpConnect(
+        last_err
+            .map(|err| err.to_string())
+            .unwrap_or_else(|| "nenhum endereço validado disponível".into()),
+    ))
 }
 
 /// Retorna um [`reqwest::ClientBuilder`] endurecido canônico do workspace `arkhe-chain`.
