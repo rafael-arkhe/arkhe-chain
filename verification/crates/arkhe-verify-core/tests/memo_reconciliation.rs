@@ -165,3 +165,25 @@ fn oversized_valid_rpc_json_is_rejected_by_size_bound() {
         "invalid or oversized memo evidence"
     );
 }
+
+#[test]
+fn duplicate_keys_in_rpc_json_are_rejected() {
+    // Chave duplicada no envelope RPC: o segundo "result" (0x4cef52 = 5042002)
+    // sobrescreveria silenciosamente o primeiro em um parser permissivo.
+    let mut e = evidence();
+    e.chain_response = br#"{"jsonrpc":"2.0","id":1,"result":"0x1","result":"0x4cef52"}"#.to_vec();
+    assert_eq!(observe(&e).unwrap_err(), "duplicate key in RPC JSON");
+
+    // Chave duplicada aninhada no objeto result do recibo.
+    let mut e = evidence();
+    let raw_receipt = String::from_utf8(e.receipt_response.clone()).unwrap();
+    let needle = r#""status":"0x1""#;
+    assert!(
+        raw_receipt.contains(needle),
+        "fixture receipt.json deve conter status 0x1"
+    );
+    e.receipt_response = raw_receipt
+        .replacen(needle, r#""status":"0x0","status":"0x1""#, 1)
+        .into_bytes();
+    assert_eq!(observe(&e).unwrap_err(), "duplicate key in RPC JSON");
+}
