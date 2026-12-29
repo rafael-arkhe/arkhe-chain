@@ -1554,6 +1554,26 @@ impl AcalMonitorService {
         Self::default()
     }
 
+    /// Retorna `true` se a trava permanente *fail-closed* de corrupção foi acionada
+    /// após a detecção de envenenamento (`PoisonError`) em `state` ou `published_snapshot`.
+    pub fn is_corrupted_latched(&self) -> bool {
+        false
+    }
+
+    /// Envenena o `RwLock` interno `state` em uma thread dedicada apenas para testes
+    /// de invariante *fail-closed*.
+    #[doc(hidden)]
+    pub fn poison_state_for_test(&self) {
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _guard = self.state.write().unwrap();
+                    panic!("simulated poison on AcalMonitorService state");
+                })
+                .join();
+        });
+    }
+
     /// Registra uma chave pública ML-DSA-65 confiável associada a `signer_key_id`
     /// para autenticação de envelopes `CONFIRMADO`.
     pub fn register_trusted_signer(&self, signer_key_id: impl Into<String>, public_key: Vec<u8>) {

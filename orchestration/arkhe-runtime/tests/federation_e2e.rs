@@ -4031,6 +4031,142 @@ async fn federation_blocks_authority_token_when_acal_monitor_lesioned() {
 }
 
 #[tokio::test]
+async fn federation_blocks_authority_token_when_acal_monitor_lock_poisoned() {
+    use arkhe_federation_proto::verify_correlated_audit_record;
+    use arkhe_runtime::acal_monitor::AcalMonitorService;
+    use arkhe_runtime::emergent_aggregator::InMemoryCorrelatedAuditSink;
+
+    let (cfg, gateway_key, _, _, rt_key, _) = spawn_mesh(false, false).await;
+    let monitor = Arc::new(AcalMonitorService::new());
+    assert!(
+        !monitor.is_corrupted_latched(),
+        "trava fail-closed deve iniciar desligada em monitor saudável"
+    );
+    assert!(
+        monitor.is_epistemically_healthy().is_ok(),
+        "monitor recém-criado deve estar epistemicamente saudável"
+    );
+
+    // Envenena o RwLock interno `state` simulando panic durante seção crítica.
+    monitor.poison_state_for_test();
+
+    let health_err = monitor
+        .is_epistemically_healthy()
+        .expect_err("lock envenenado deve forçar is_epistemically_healthy() a falhar fechado");
+    assert!(
+        health_err.starts_with("FAIL_CLOSED:"),
+        "erro de integridade deve iniciar com prefixo FAIL_CLOSED:: {health_err}"
+    );
+    assert!(
+        monitor.is_corrupted_latched(),
+        "trava permanente monitor_corrupted deve permanecer ativa após detecção de PoisonError"
+    );
+
+    let audit_sink = Arc::new(InMemoryCorrelatedAuditSink::new());
+    let coordinator = FederationCoordinator::try_new(cfg)
+        .unwrap()
+        .with_acal_monitor(monitor.clone())
+        .with_audit_sink(audit_sink.clone());
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+    let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
+
+    let err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent.clone(),
+            &telemetry,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err(
+            "lock envenenado em AcalMonitorService deve recusar emissão de AuthorityToken em modo fail-closed",
+        );
+
+    match err {
+        FederationError::ContractRejected { stage, reason } => {
+            assert_eq!(stage, "acal_monitor");
+            assert!(
+                reason.contains("FAIL_CLOSED:"),
+                "motivo da rejeição deve preservar diagnóstico FAIL_CLOSED:: {reason}"
+            );
+        }
+        other => panic!("esperava ContractRejected em acal_monitor, obteve {other:?}"),
+    }
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        0,
+        "executor não pode ser acionado quando AcalMonitorService está corrompido"
+    );
+    assert_eq!(store.kinds(), vec!["federation-blocked"]);
+
+    let audit_records = audit_sink.snapshot();
+    assert_eq!(audit_records.len(), 1);
+    assert_eq!(audit_records[0].stage, "acal_monitor");
+    assert_eq!(audit_records[0].error_code, "CONTRACT_REJECTED");
+    verify_correlated_audit_record(&audit_records[0], &rt_key.verifying_key())
+        .expect("CorrelatedAuditRecord emitido pelo portão ACAL deve estar assinado");
+
+    // Falha crítica de lock envenenado aciona quarentena local e impede recuperação.
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let active_order = coordinator
+        .active_quarantine(now_unix)
+        .expect("envenenamento do AcalMonitorService deve ativar quarentena local");
+    assert!(
+        active_order.order_id.starts_with("acal-q-"),
+        "ordem de quarentena ACAL deve usar prefixo acal-q-: {}",
+        active_order.order_id
+    );
+    assert!(
+        matches!(
+            coordinator.clear_acal_quarantine_if_recovered(),
+            Err(FederationError::ContractRejected {
+                stage: "acal_monitor",
+                ..
+            })
+        ),
+        "recuperação de quarentena deve falhar fechado enquanto trava permanente estiver ativa"
+    );
+
+    let err_subsequent = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent,
+            &telemetry,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("despacho subsequente deve ser bloqueado pela quarentena ACAL local");
+    assert!(
+        matches!(err_subsequent, FederationError::NetworkQuarantined { .. }),
+        "esperava NetworkQuarantined no despacho subsequente, obteve {err_subsequent:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_tau_violation() {
     use arkhe_cognition_bridge::{AcalBridgeIngestReport, AcalSchemaError, AcalTelemetryIpc};
     use arkhe_federation_proto::{
