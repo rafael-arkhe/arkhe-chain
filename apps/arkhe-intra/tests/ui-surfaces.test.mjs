@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   aggregateQueryPanelStates,
   ApiError,
@@ -7952,4 +7952,486 @@ test('downloadPrivateKey delega para triggerBlobDownload retornando boolean e /r
     /const\s+ok\s*=\s*downloadPrivateKey\(\s*signingKey\.privatePem\s*\)\s*;\s*if\s*\(\s*!ok\s*\)\s*\{\s*setError\(\s*['"][^'"]*Não foi possível baixar[^'"]*['"]\s*\)\s*;\s*return\s*;\s*\}\s*setError\(\s*['"]['"]\s*\)\s*;\s*setSaved\(\s*true\s*\)\s*;/,
     'apps/arkhe-intra/app/recuperar/page.tsx deve verificar ok = downloadPrivateKey(signingKey.privatePem), emitir erro pt-BR em setError quando false e só chamar setSaved(true) quando true',
   );
+});
+
+test('public/offline/app.mjs delega #download para blob-download.mjs compartilhado, atualiza sw.js e emite erro em #status quando download falha', async () => {
+  const offlineDir = join(root, 'public/offline');
+  const blobDownloadPath = join(offlineDir, 'blob-download.mjs');
+  const appPath = join(offlineDir, 'app.mjs');
+  const swPath = join(offlineDir, 'sw.js');
+
+  assert.equal(existsSync(blobDownloadPath), true, 'public/offline/blob-download.mjs deve existir');
+  const blobDownloadSrc = readFileSync(blobDownloadPath, 'utf8');
+  assert.ok(blobDownloadSrc.length > 0 && blobDownloadSrc.length <= 4096, 'public/offline/blob-download.mjs deve ser enxuto (<= 4096 B)');
+  assert.doesNotMatch(blobDownloadSrc, /\bfrom\s+['"]node:|require\(|process\.|\bBuffer\b/, 'public/offline/blob-download.mjs não pode depender de APIs Node');
+
+  const distBrowserPath = join(repoRoot, 'packages/offline-web-policy/dist/blob-download.browser.mjs');
+  if (existsSync(distBrowserPath)) {
+    assert.equal(
+      blobDownloadSrc,
+      readFileSync(distBrowserPath, 'utf8'),
+      'public/offline/blob-download.mjs deve permanecer sincronizado com packages/offline-web-policy/dist/blob-download.browser.mjs',
+    );
+  }
+
+  const appSrc = readFileSync(appPath, 'utf8');
+  assert.match(
+    appSrc,
+    /import\s*\{\s*triggerBlobDownload\s*\}\s*from\s*['"]\.\/blob-download\.mjs['"]/,
+    'public/offline/app.mjs deve importar triggerBlobDownload de ./blob-download.mjs',
+  );
+  assert.doesNotMatch(appSrc, /URL\.createObjectURL\(/, 'public/offline/app.mjs não deve chamar URL.createObjectURL inline');
+  assert.doesNotMatch(appSrc, /URL\.revokeObjectURL\(/, 'public/offline/app.mjs não deve chamar URL.revokeObjectURL inline');
+  assert.deepEqual(
+    auditIntraSurfaceContracts(appSrc, 'public/offline/app.mjs'),
+    [],
+    'public/offline/app.mjs deve satisfazer auditIntraSurfaceContracts sem violações',
+  );
+
+  const swSrc = readFileSync(swPath, 'utf8');
+  assert.ok(
+    swSrc.includes("'/offline/blob-download.mjs'"),
+    'public/offline/sw.js deve incluir /offline/blob-download.mjs na lista ASSETS do cache offline',
+  );
+  assert.match(
+    swSrc,
+    /const\s+CACHE\s*=\s*'arkhe-intra-offline-v(?:[3-9]|\d{2,})'/,
+    'public/offline/sw.js deve versionar o cache offline (>= v3) ao incluir /offline/blob-download.mjs',
+  );
+
+  // Teste comportamental executável do handler #download (sucesso e falha -> feedback #status)
+  const makeEl = (extra = {}) => {
+    const listeners = new Map();
+    const attrs = new Map();
+    return {
+      hidden: false,
+      disabled: false,
+      textContent: '',
+      value: '',
+      dataset: {},
+      style: {},
+      files: [],
+      onclick: null,
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      getListener(type) { return listeners.get(type); },
+      setAttribute(name, value) { attrs.set(name, String(value)); },
+      getAttribute(name) { return attrs.get(name) ?? null; },
+      replaceChildren() {},
+      append() {},
+      after() {},
+      remove() {},
+      focus() {},
+      ...extra,
+    };
+  };
+
+  const statusEl = makeEl();
+  const resultEl = makeEl({ hidden: true });
+  const checksEl = makeEl();
+  const detailsEl = makeEl();
+  const formEl = makeEl();
+  const verifyBtn = makeEl();
+  const evidenceInput = makeEl();
+  const trustInput = makeEl();
+  const clearTrustBtn = makeEl({ hidden: true });
+  const downloadBtn = makeEl();
+  const printBtn = makeEl();
+  const prepareBtn = makeEl();
+  const offlineStatusEl = makeEl();
+
+  const selectors = {
+    '#status': statusEl,
+    '#result': resultEl,
+    '#checks': checksEl,
+    '#details': detailsEl,
+    '#form': formEl,
+    '#verify': verifyBtn,
+    '#evidence': evidenceInput,
+    '#trust': trustInput,
+    '#clear-trust': clearTrustBtn,
+    '#download': downloadBtn,
+    '#print': printBtn,
+    '#prepare': prepareBtn,
+    '#offline-status': offlineStatusEl,
+  };
+
+  const attachedAnchors = new Set();
+  const clickedAnchors = [];
+  const mockDocument = {
+    querySelector(sel) {
+      return selectors[sel] ?? null;
+    },
+    body: {
+      appendChild(node) {
+        attachedAnchors.add(node);
+        return node;
+      },
+      removeChild(node) {
+        attachedAnchors.delete(node);
+        return node;
+      },
+    },
+    createElement(tag) {
+      const el = makeEl({
+        tagName: tag.toUpperCase(),
+        href: '',
+        download: '',
+        click() {
+          clickedAnchors.push({ href: el.getAttribute('href') || el.href, download: el.getAttribute('download') || el.download });
+        },
+        remove() {
+          attachedAnchors.delete(el);
+        },
+      });
+      return el;
+    },
+  };
+
+  const origDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const origUrl = Object.getOwnPropertyDescriptor(globalThis, 'URL');
+  const origSetTimeout = globalThis.setTimeout;
+
+  const scheduled = [];
+  const revoked = [];
+  let shouldFailCreateObjectUrl = true;
+
+  Object.defineProperty(globalThis, 'document', { value: mockDocument, configurable: true, writable: true });
+  Object.defineProperty(globalThis, 'URL', {
+    value: {
+      createObjectURL() {
+        if (shouldFailCreateObjectUrl) {
+          throw new Error('createObjectURL blocked');
+        }
+        return 'blob:offline-laudo-1';
+      },
+      revokeObjectURL(url) {
+        revoked.push(url);
+      },
+    },
+    configurable: true,
+    writable: true,
+  });
+  globalThis.setTimeout = (cb, ms) => {
+    scheduled.push({ cb, ms });
+    return 1;
+  };
+
+  try {
+    const mockWasmUrl = `data:text/javascript;base64,${Buffer.from(
+      'export default async function init() {}\nexport function blake3_hex() { return "0".repeat(64); }\n',
+      'utf8',
+    ).toString('base64')}`;
+    const mockVerifyUrl = `data:text/javascript;base64,${Buffer.from(
+      `export const OFFLINE_EVIDENCE_MAX_BYTES = 1024;\n` +
+        `export const OFFLINE_TRUST_MAX_BYTES = 1024;\n` +
+        `export async function parseOfflineJsonFile(file) { return JSON.parse(await file.text()); }\n` +
+        `export async function verifyBundle() { return { format: 'arkhe-intra/audit-bundle/v1', integrity: 'VERIFIED', state: 'VERIFIED', signatures: 'INCONCLUSIVE', verdict: 'INCONCLUSIVE' }; }\n` +
+        `export function describeOfflineVerdictStatus() { return { state: 'ok', message: 'Verificação concluída.', guidance: '' }; }\n`,
+      'utf8',
+    ).toString('base64')}`;
+    const blobDownloadUrl = pathToFileURL(blobDownloadPath).href;
+    const rewrittenApp = appSrc
+      .replace(/from\s+['"]\/verifier\/arkhe_verify_wasm\.js['"]/, `from '${mockWasmUrl}'`)
+      .replace(/from\s+['"]\.\/verify\.mjs['"]/, `from '${mockVerifyUrl}'`)
+      .replace(/from\s+['"]\.\/blob-download\.mjs['"]/, `from '${blobDownloadUrl}'`);
+    const appDataUrl = `data:text/javascript;base64,${Buffer.from(rewrittenApp, 'utf8').toString('base64')}`;
+    await import(appDataUrl);
+
+    // Popula `result` via submit do #form
+    evidenceInput.files = [{ size: 12, text: async () => '{"ok":true}' }];
+    await formEl.getListener('submit')({ preventDefault() {} });
+    assert.equal(statusEl.dataset.state, 'ok');
+
+    // 1. Falha no download -> não lança, atualiza #status com erro em pt-BR
+    shouldFailCreateObjectUrl = true;
+    assert.doesNotThrow(() => downloadBtn.onclick());
+    assert.equal(statusEl.dataset.state, 'error', '#status deve marcar dataset.state = "error" quando download falhar');
+    assert.match(statusEl.textContent, /Não foi possível baixar o laudo JSON/i, '#status deve exibir feedback pt-BR de falha no download');
+    assert.equal(clickedAnchors.length, 0);
+
+    // 2. Sucesso no download -> dispara clique em arkhe-laudo-offline.json, limpa <a> e agenda revogação
+    shouldFailCreateObjectUrl = false;
+    statusEl.dataset.state = 'ok';
+    statusEl.textContent = 'Verificação concluída.';
+    assert.doesNotThrow(() => downloadBtn.onclick());
+    assert.equal(statusEl.dataset.state, 'ok', '#status não deve entrar em erro quando download sucede');
+    assert.equal(clickedAnchors.length, 1);
+    assert.equal(clickedAnchors[0].download, 'arkhe-laudo-offline.json');
+    assert.equal(attachedAnchors.size, 0, '<a> deve ser removido após clique');
+    assert.equal(scheduled.length, 1);
+    scheduled[0].cb();
+    assert.deepEqual(revoked, ['blob:offline-laudo-1']);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    if (origDoc) Object.defineProperty(globalThis, 'document', origDoc);
+    else delete globalThis.document;
+    if (origUrl) Object.defineProperty(globalThis, 'URL', origUrl);
+    else delete globalThis.URL;
+  }
+});
+
+test('offline verifier #download handler fails closed with pt-BR status feedback on Blob/ObjectURL error', async () => {
+  const makeMockEl = (tag = 'div') => {
+    const listeners = new Map();
+    const attrs = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      hidden: false,
+      disabled: false,
+      value: '',
+      files: [],
+      textContent: '',
+      href: '',
+      download: '',
+      dataset: {},
+      children: [],
+      onclick: null,
+      addEventListener(type, fn) {
+        listeners.set(type, fn);
+      },
+      getListener(type) {
+        return listeners.get(type);
+      },
+      setAttribute(name, value) {
+        attrs.set(name, String(value));
+      },
+      getAttribute(name) {
+        return attrs.get(name) ?? null;
+      },
+      replaceChildren() {
+        this.children.length = 0;
+      },
+      append(...nodes) {
+        this.children.push(...nodes);
+      },
+      after() {},
+      remove() {},
+      focus() {},
+      click() {},
+    };
+  };
+
+  const statusEl = makeMockEl('p');
+  const evidenceInput = makeMockEl('input');
+  const trustInput = makeMockEl('input');
+  const clearTrustButton = makeMockEl('button');
+  const formEl = makeMockEl('form');
+  const verifyButton = makeMockEl('button');
+  const resultEl = makeMockEl('div');
+  const checksEl = makeMockEl('dl');
+  const detailsEl = makeMockEl('pre');
+  const downloadButton = makeMockEl('button');
+  const printButton = makeMockEl('button');
+  const prepareButton = makeMockEl('button');
+  const offlineStatusEl = makeMockEl('p');
+
+  const elements = new Map([
+    ['#status', statusEl],
+    ['#evidence', evidenceInput],
+    ['#trust', trustInput],
+    ['#clear-trust', clearTrustButton],
+    ['#form', formEl],
+    ['#verify', verifyButton],
+    ['#result', resultEl],
+    ['#checks', checksEl],
+    ['#details', detailsEl],
+    ['#download', downloadButton],
+    ['#print', printButton],
+    ['#prepare', prepareButton],
+    ['#offline-status', offlineStatusEl],
+  ]);
+
+  let clickBehavior = null;
+  const createdAnchors = [];
+  const mockDocument = {
+    querySelector(selector) {
+      return elements.get(selector) ?? null;
+    },
+    createElement(tag) {
+      const el = makeMockEl(tag);
+      if (tag === 'a') {
+        el.click = () => {
+          el.clicked = true;
+          if (clickBehavior) clickBehavior(el);
+        };
+        createdAnchors.push(el);
+      }
+      return el;
+    },
+  };
+
+  const prevDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevURL = Object.getOwnPropertyDescriptor(globalThis, 'URL');
+  const prevBlob = Object.getOwnPropertyDescriptor(globalThis, 'Blob');
+  const prevSetTimeout = globalThis.setTimeout;
+
+  const restoreGlobal = (name, descriptor) => {
+    if (descriptor) {
+      Object.defineProperty(globalThis, name, descriptor);
+    } else {
+      delete globalThis[name];
+    }
+  };
+  const setGlobal = (name, value) => {
+    Object.defineProperty(globalThis, name, {
+      value,
+      configurable: true,
+      writable: true,
+    });
+  };
+
+  const scheduledTimers = [];
+  globalThis.setTimeout = (fn, ms) => {
+    scheduledTimers.push({ fn, ms });
+    return scheduledTimers.length;
+  };
+  setGlobal('document', mockDocument);
+  setGlobal('navigator', {});
+  setGlobal('window', { print() {} });
+
+  try {
+    const verifyUrl = pathToFileURL(join(root, 'public/offline/verify.mjs')).href;
+    const blobDownloadUrl = pathToFileURL(join(root, 'public/offline/blob-download.mjs')).href;
+    const mockWasmUrl = `data:text/javascript;base64,${Buffer.from(
+      'export default async function init() {}\nexport function blake3_hex() { return "0".repeat(64); }\n',
+      'utf8',
+    ).toString('base64')}`;
+    const appSource = readFileSync(join(root, 'public/offline/app.mjs'), 'utf8')
+      .replace(/from\s+['"]\/verifier\/arkhe_verify_wasm\.js['"]/, `from '${mockWasmUrl}'`)
+      .replace(/from\s+['"]\.\/verify\.mjs['"]/, `from '${verifyUrl}'`)
+      .replace(/from\s+['"]\.\/blob-download\.mjs['"]/, `from '${blobDownloadUrl}'`);
+    const appDataUrl = `data:text/javascript;base64,${Buffer.from(appSource, 'utf8').toString('base64')}`;
+    const mod = await import(appDataUrl);
+
+    assert.equal(typeof mod.downloadOfflineReport, 'function', 'public/offline/app.mjs deve exportar downloadOfflineReport');
+    assert.equal(typeof downloadButton.onclick, 'function', '#download deve registrar handler onclick');
+
+    const sampleReport = { verdict: 'INCONCLUSIVE', integrity: 'PASS' };
+
+    // 1. Report ausente retorna false sem alterar #status
+    statusEl.dataset.state = '';
+    statusEl.textContent = '';
+    assert.equal(mod.downloadOfflineReport(null, statusEl), false);
+    assert.equal(statusEl.dataset.state, '');
+    assert.equal(statusEl.textContent, '');
+
+    // 2. URL.createObjectURL ausente -> fail-closed com feedback pt-BR em #status
+    setGlobal('URL', {});
+    assert.equal(mod.downloadOfflineReport(sampleReport, statusEl), false);
+    assert.equal(statusEl.dataset.state, 'error');
+    assert.equal(statusEl.textContent, 'Não foi possível baixar o laudo JSON neste navegador.');
+
+    // 3. Blob ausente -> fail-closed com feedback pt-BR em #status
+    setGlobal('URL', { createObjectURL: () => 'blob:unused', revokeObjectURL: () => {} });
+    setGlobal('Blob', undefined);
+    statusEl.dataset.state = '';
+    statusEl.textContent = '';
+    assert.equal(mod.downloadOfflineReport(sampleReport, statusEl), false);
+    assert.equal(statusEl.dataset.state, 'error');
+    assert.equal(statusEl.textContent, 'Não foi possível baixar o laudo JSON neste navegador.');
+
+    // Restaurar Blob real
+    restoreGlobal('Blob', prevBlob);
+
+    // 4. URL.createObjectURL lançando erro -> fail-closed sem exceção não tratada
+    setGlobal('URL', {
+      createObjectURL() {
+        throw new Error('object url blocked');
+      },
+      revokeObjectURL() {},
+    });
+    statusEl.dataset.state = '';
+    statusEl.textContent = '';
+    assert.doesNotThrow(() => {
+      assert.equal(mod.downloadOfflineReport(sampleReport, statusEl), false);
+    });
+    assert.equal(statusEl.dataset.state, 'error');
+    assert.equal(statusEl.textContent, 'Não foi possível baixar o laudo JSON neste navegador.');
+
+    // 5. Falha após criação do ObjectURL (a.click() lança) -> revoga url deterministicamente e atualiza #status
+    const revokedOnError = [];
+    setGlobal('URL', {
+      createObjectURL() {
+        return 'blob:offline-fail-click';
+      },
+      revokeObjectURL(u) {
+        revokedOnError.push(u);
+      },
+    });
+    clickBehavior = () => {
+      throw new Error('click blocked');
+    };
+    statusEl.dataset.state = '';
+    statusEl.textContent = '';
+    assert.doesNotThrow(() => {
+      assert.equal(mod.downloadOfflineReport(sampleReport, statusEl), false);
+    });
+    assert.deepEqual(revokedOnError, ['blob:offline-fail-click']);
+    assert.equal(statusEl.dataset.state, 'error');
+    assert.equal(statusEl.textContent, 'Não foi possível baixar o laudo JSON neste navegador.');
+
+    // 6. Caminho de sucesso -> baixa, atualiza #status para ok/pt-BR e agenda revokeObjectURL
+    const revokedOnSuccess = [];
+    setGlobal('URL', {
+      createObjectURL() {
+        return 'blob:offline-ok';
+      },
+      revokeObjectURL(u) {
+        revokedOnSuccess.push(u);
+      },
+    });
+    clickBehavior = null;
+    createdAnchors.length = 0;
+    scheduledTimers.length = 0;
+    assert.equal(mod.downloadOfflineReport(sampleReport, statusEl), true);
+    assert.equal(createdAnchors.length, 1);
+    assert.equal(createdAnchors[0].href, 'blob:offline-ok');
+    assert.equal(createdAnchors[0].download, 'arkhe-laudo-offline.json');
+    assert.equal(createdAnchors[0].clicked, true);
+    assert.equal(statusEl.dataset.state, 'ok');
+    assert.equal(statusEl.textContent, 'Laudo JSON baixado com sucesso.');
+    assert.equal(scheduledTimers.length, 1);
+    assert.equal(scheduledTimers[0].ms, 1000);
+    scheduledTimers[0].fn();
+    assert.deepEqual(revokedOnSuccess, ['blob:offline-ok']);
+
+    // 7. Handler #download.onclick end-to-end após verificação local -> falha fechada quando createObjectURL lança
+    const onSubmit = formEl.getListener('submit');
+    const validBundle = {
+      format: 'arkhe-intra/evidence/v1',
+      document: {
+        id: 'doc-1',
+        revision: 1,
+        title: 'Laudo',
+        department: 'Gov',
+        body: 'Conteúdo',
+        authorId: 'author-1',
+        digest: '0'.repeat(64),
+        state: 'draft',
+        signatures: [],
+      },
+    };
+    evidenceInput.files = [{ size: 128, text: async () => JSON.stringify(validBundle) }];
+    trustInput.files = [];
+    await onSubmit({ preventDefault() {} });
+
+    setGlobal('URL', {
+      createObjectURL() {
+        throw new Error('restricted download');
+      },
+      revokeObjectURL() {},
+    });
+    assert.doesNotThrow(() => downloadButton.onclick());
+    assert.equal(statusEl.dataset.state, 'error');
+    assert.equal(statusEl.textContent, 'Não foi possível baixar o laudo JSON neste navegador.');
+  } finally {
+    globalThis.setTimeout = prevSetTimeout;
+    restoreGlobal('document', prevDocument);
+    restoreGlobal('navigator', prevNavigator);
+    restoreGlobal('window', prevWindow);
+    restoreGlobal('URL', prevURL);
+    restoreGlobal('Blob', prevBlob);
+  }
 });

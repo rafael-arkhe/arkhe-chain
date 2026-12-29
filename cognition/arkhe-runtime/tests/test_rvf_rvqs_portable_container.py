@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import json
@@ -41,6 +42,7 @@ from arkhe_runtime.rvf_rvqs_codec import (
     unpack_rvf,
     unpack_rvqs,
     validate_afir_mmr_section,
+    validate_f1_manifest_section,
     validate_rvf_container,
     write_rvf,
     write_rvqs,
@@ -661,3 +663,240 @@ def test_rvf_rvqs_hex_validators_reject_whitespace_bypass(bad_hex: str) -> None:
 
     with pytest.raises(RvfRvqsContractError):
         _require_hex64_value(bad_hex, field_name="digest", code=code)
+
+
+def test_rvf_rvqs_rejects_whitespace_hex_bypass_fail_closed() -> None:
+    """Rejeita fail-closed digests hex com whitespace interno/externo aceitos por bytes.fromhex()."""
+    whitespace_hex64 = "aa" + (" " * 60) + "bb"
+    assert len(whitespace_hex64) == 64
+    whitespace_variants = (
+        whitespace_hex64,
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "aa" + ("\r" * 60) + "bb",
+        "aa" + ("\v" * 60) + "bb",
+        "aa" + ("\f" * 60) + "bb",
+        " " + ("a" * 62) + " ",
+    )
+
+    valid_receipt_hash = "0x" + HEX_A
+    valid_mmr_root = compute_mmr_root([valid_receipt_hash])
+
+    # 1. RvfAfirMmrReceiptEntry.__post_init__ (receipt_hash, parent_hash, mmr_root, payload_digest)
+    for bad_hex in whitespace_variants:
+        for bad_bytes32 in (bad_hex, "0x" + bad_hex):
+            with pytest.raises(RvfRvqsContractError) as receipt_exc:
+                RvfAfirMmrReceiptEntry(
+                    receipt_hash=bad_bytes32,
+                    parent_hash=ZERO_BYTES32_HEX,
+                    mmr_root=valid_mmr_root,
+                    sequence=1,
+                )
+            assert receipt_exc.value.code is RvfRvqsErrorCode.INVALID_AFIR_MMR_RECEIPT
+
+            with pytest.raises(RvfRvqsContractError) as parent_exc:
+                RvfAfirMmrReceiptEntry(
+                    receipt_hash=valid_receipt_hash,
+                    parent_hash=bad_bytes32,
+                    mmr_root=valid_mmr_root,
+                    sequence=1,
+                )
+            assert parent_exc.value.code is RvfRvqsErrorCode.INVALID_AFIR_MMR_RECEIPT
+
+            with pytest.raises(RvfRvqsContractError) as mmr_exc:
+                RvfAfirMmrReceiptEntry(
+                    receipt_hash=valid_receipt_hash,
+                    parent_hash=ZERO_BYTES32_HEX,
+                    mmr_root=bad_bytes32,
+                    sequence=1,
+                )
+            assert mmr_exc.value.code is RvfRvqsErrorCode.INVALID_AFIR_MMR_RECEIPT
+
+        with pytest.raises(RvfRvqsContractError) as payload_exc:
+            RvfAfirMmrReceiptEntry(
+                receipt_hash=valid_receipt_hash,
+                parent_hash=ZERO_BYTES32_HEX,
+                mmr_root=valid_mmr_root,
+                sequence=1,
+                payload_digest=bad_hex,
+            )
+        assert payload_exc.value.code is RvfRvqsErrorCode.INVALID_AFIR_MMR_RECEIPT
+
+    # Whitespace externo em bytes32 também deve falhar fechado
+    for padded_bytes32 in (f"  0x{HEX_A}  ", f"\n0x{HEX_A}\t"):
+        with pytest.raises(RvfRvqsContractError) as padded_exc:
+            RvfAfirMmrReceiptEntry(
+                receipt_hash=padded_bytes32,
+                parent_hash=ZERO_BYTES32_HEX,
+                mmr_root=valid_mmr_root,
+                sequence=1,
+            )
+        assert padded_exc.value.code is RvfRvqsErrorCode.INVALID_AFIR_MMR_RECEIPT
+
+    # 2. RvfWasmVerifierSection.__post_init__ (sha256 e trusted_base_sha256)
+    real_wasm_bytes = DEFAULT_OFFLINE_WASM_PATH.read_bytes()
+    real_wasm_sha256 = hashlib.sha256(real_wasm_bytes).hexdigest()
+    with pytest.raises(RvfRvqsContractError) as wasm_sha_exc:
+        RvfWasmVerifierSection(
+            artifact_path="verification/artifacts/arkhe_verify_invariants.wasm",
+            sha256=whitespace_hex64,
+            wasm_bytes=real_wasm_bytes,
+        )
+    assert wasm_sha_exc.value.code is RvfRvqsErrorCode.WASM_DIGEST_MISMATCH
+
+    with pytest.raises(RvfRvqsContractError) as wasm_tb_exc:
+        RvfWasmVerifierSection(
+            artifact_path="verification/artifacts/arkhe_verify_invariants.wasm",
+            sha256=real_wasm_sha256,
+            wasm_bytes=real_wasm_bytes,
+            trusted_base_sha256=whitespace_hex64,
+        )
+    assert wasm_tb_exc.value.code is RvfRvqsErrorCode.WASM_DIGEST_MISMATCH
+
+    # 3. RvfContainerContract.__post_init__ (f1_manifest_digest e mmr_root)
+    manifest = _build_f1_manifest()
+    canonical_manifest = manifest.to_canonical_dict()
+    valid_entry = RvfAfirMmrReceiptEntry(
+        receipt_hash=valid_receipt_hash,
+        parent_hash=ZERO_BYTES32_HEX,
+        mmr_root=valid_mmr_root,
+        sequence=1,
+    )
+    valid_wasm = load_offline_wasm_verifier(
+        DEFAULT_OFFLINE_WASM_PATH,
+        manifest_path=DEFAULT_OFFLINE_WASM_MANIFEST_PATH,
+    )
+    with pytest.raises(RvfRvqsContractError) as f1_digest_exc:
+        RvfContainerContract(
+            container_id="rvf-neg-ws-hex-001",
+            f1_manifest=canonical_manifest,
+            f1_manifest_digest=whitespace_hex64,
+            afir_mmr_receipts=(valid_entry,),
+            mmr_root=valid_mmr_root,
+            wasm_verifier=valid_wasm,
+            created_at=1_766_500_400,
+        )
+    assert f1_digest_exc.value.code is RvfRvqsErrorCode.F1_MANIFEST_DIGEST_MISMATCH
+
+    with pytest.raises(RvfRvqsContractError) as contract_mmr_exc:
+        RvfContainerContract(
+            container_id="rvf-neg-ws-hex-002",
+            f1_manifest=canonical_manifest,
+            f1_manifest_digest=manifest.artifact_digest(),
+            afir_mmr_receipts=(valid_entry,),
+            mmr_root="0x" + whitespace_hex64,
+            wasm_verifier=valid_wasm,
+            created_at=1_766_500_401,
+        )
+    assert contract_mmr_exc.value.code is RvfRvqsErrorCode.MMR_ROOT_MISMATCH
+
+    # 4. rvf_rvqs_codec._require_hex64_value e pontos de entrada públicos do codec
+    for bad_hex in whitespace_variants:
+        with pytest.raises(RvfRvqsContractError) as codec_hex_exc:
+            rvf_rvqs_codec._require_hex64_value(
+                bad_hex,
+                field_name="container_digest",
+                code=RvfRvqsErrorCode.CONTAINER_DIGEST_MISMATCH,
+            )
+        assert codec_hex_exc.value.code is RvfRvqsErrorCode.CONTAINER_DIGEST_MISMATCH
+
+    bad_manifest = dict(canonical_manifest)
+    bad_manifest["dependency_root_digest"] = whitespace_hex64
+    with pytest.raises(RvfRvqsContractError) as dep_root_exc:
+        validate_f1_manifest_section(bad_manifest, sha256_canonical(bad_manifest))
+    assert dep_root_exc.value.code is RvfRvqsErrorCode.INVALID_F1_MANIFEST
+
+    valid_contract = build_rvf_container_from_artifacts(
+        container_id="rvf-neg-ws-hex-003",
+        manifest=manifest,
+        receipts=_build_afir_mmr_receipts(),
+        created_at=1_766_500_402,
+    )
+    valid_rvf_bytes = pack_rvf(valid_contract)
+    with pytest.raises(RvfRvqsContractError) as pin_ws_exc:
+        unpack_rvf(valid_rvf_bytes, expected_wasm_sha256=whitespace_hex64)
+    assert pin_ws_exc.value.code is RvfRvqsErrorCode.WASM_DIGEST_MISMATCH
+
+    tampered_container_digest = json.loads(valid_rvf_bytes.decode("utf-8"))
+    tampered_container_digest["container_digest"] = whitespace_hex64
+    with pytest.raises(RvfRvqsContractError) as container_ws_exc:
+        unpack_rvf(canonical_json_bytes(tampered_container_digest))
+    assert container_ws_exc.value.code is RvfRvqsErrorCode.CONTAINER_DIGEST_MISMATCH
+
+
+def test_pretraining_serving_and_rvf_hex_validators_ast_forbids_bytes_fromhex() -> None:
+    """Guarda AST: `_require_hex*` e `_require_bytes32*` de pré-treino, serving e RVF/RVQS não chamam `bytes.fromhex()`."""
+    runtime_dir = Path(__file__).resolve().parents[1] / "arkhe_runtime"
+    target_modules = (
+        runtime_dir / "pretraining_arch_contract.py",
+        runtime_dir / "pretraining_mup_runner.py",
+        runtime_dir / "pretraining_pipeline.py",
+        runtime_dir / "pretraining_shard_verifier.py",
+        runtime_dir / "training_dynamics_contract.py",
+        runtime_dir / "isoflop_proxy_runner.py",
+        runtime_dir / "isoflop_scaling_fitter.py",
+        runtime_dir / "mup_coordinate_check.py",
+        runtime_dir / "serving_optimization_contract.py",
+        runtime_dir / "inference_envelope.py",
+        runtime_dir / "rvf_rvqs_contract.py",
+        runtime_dir / "rvf_rvqs_codec.py",
+    )
+
+    checked_validators: set[tuple[str, str]] = set()
+    rvf_strict_hex_calls: dict[tuple[str, str], bool] = {}
+    violations: list[str] = []
+
+    for module_path in target_modules:
+        assert module_path.exists(), f"Módulo esperado ausente para auditoria AST: {module_path}"
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if not node.name.startswith(("_require_hex", "_require_bytes32")):
+                continue
+            key = (module_path.name, node.name)
+            checked_validators.add(key)
+
+            uses_strict_hex = False
+            for subnode in ast.walk(node):
+                if not isinstance(subnode, ast.Call):
+                    continue
+                func = subnode.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "fromhex"
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id in {"bytes", "bytearray"}
+                ):
+                    violations.append(
+                        f"{module_path.name}:{subnode.lineno} em {node.name}() chama {func.value.id}.fromhex()"
+                    )
+                if isinstance(func, ast.Name) and func.id == "is_strict_hex":
+                    uses_strict_hex = True
+                elif isinstance(func, ast.Attribute) and func.attr == "is_strict_hex":
+                    uses_strict_hex = True
+
+            if module_path.name in {"rvf_rvqs_contract.py", "rvf_rvqs_codec.py"}:
+                rvf_strict_hex_calls[key] = uses_strict_hex
+
+    expected_validators = {
+        ("pretraining_arch_contract.py", "_require_hex64"),
+        ("training_dynamics_contract.py", "_require_hex64"),
+        ("rvf_rvqs_contract.py", "_require_hex64"),
+        ("rvf_rvqs_contract.py", "_require_bytes32_hex"),
+        ("rvf_rvqs_codec.py", "_require_hex64_value"),
+    }
+    assert expected_validators <= checked_validators, (
+        f"Validadores esperados ausentes na inspeção AST: {sorted(expected_validators - checked_validators)}"
+    )
+    assert not violations, "Chamadas proibidas a bytes.fromhex() detectadas:\n" + "\n".join(
+        violations
+    )
+    for key in (
+        ("rvf_rvqs_contract.py", "_require_hex64"),
+        ("rvf_rvqs_contract.py", "_require_bytes32_hex"),
+        ("rvf_rvqs_codec.py", "_require_hex64_value"),
+    ):
+        assert rvf_strict_hex_calls.get(key) is True, (
+            f"{key[0]}:{key[1]} deve delegar validação hexadecimal para f01_jcs_core.is_strict_hex"
+        )

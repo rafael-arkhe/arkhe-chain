@@ -37,7 +37,9 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+LockTimeoutScope = Literal["none", "local", "session"]
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = "2"
@@ -222,7 +224,11 @@ SET_LOCK_TIMEOUT_RE = re.compile(
     re.IGNORECASE,
 )
 SET_LOCK_TIMEOUT_STMT_RE = re.compile(
-    r"^\s*SET\s+(?:(?:LOCAL|SESSION)\s+)?\"?lock_timeout\"?\s*(?:=|TO)\s*(?P<value>.+?)\s*$",
+    r"^\s*SET\s+(?:(?P<scope>LOCAL|SESSION)\s+)?\"?lock_timeout\"?\s*(?:=|TO)\s*(?P<value>.+?)\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+SET_LOCK_TIMEOUT_INLINE_RE = re.compile(
+    r"\bSET\s+(?:(?P<scope>LOCAL|SESSION)\s+)?\"?lock_timeout\"?\s*(?:=|TO)\s*(?P<value>[^;]+?)\s*$",
     re.IGNORECASE | re.DOTALL,
 )
 SET_CONFIG_LOCK_TIMEOUT_RE = re.compile(
@@ -233,6 +239,14 @@ SET_CONFIG_LOCK_TIMEOUT_RE = re.compile(
 )
 RESET_LOCK_TIMEOUT_RE = re.compile(
     r"^\s*RESET\s+(?:\"?lock_timeout\"?|ALL)\b",
+    re.IGNORECASE,
+)
+ROLLBACK_TO_SAVEPOINT_RE = re.compile(
+    r"^\s*ROLLBACK\s+(?:(?:WORK|TRANSACTION)\s+)?TO\b",
+    re.IGNORECASE,
+)
+TRANSACTION_END_RE = re.compile(
+    r"^\s*(?:COMMIT|END|ROLLBACK)(?:\s+(?:WORK|TRANSACTION))?(?:\s+AND\s+(?:NO\s+)?CHAIN)?\s*$",
     re.IGNORECASE,
 )
 LOCK_TIMEOUT_VALUE_RE = re.compile(
@@ -311,6 +325,14 @@ CREATE_ROUTINE_RE = re.compile(
     re.IGNORECASE,
 )
 DO_BLOCK_RE = re.compile(r"^\s*DO\b", re.IGNORECASE)
+DO_EXECUTE_RE = re.compile(r"\bEXECUTE\b(?!\s+(?:FUNCTION|PROCEDURE)\b)", re.IGNORECASE)
+DO_FORMAT_CALL_RE = re.compile(r"^\s*format\s*\(", re.IGNORECASE)
+FORMAT_SPECIFIER_RE = re.compile(r"%(?:\d+\$)?[IsL]")
+ALTER_TABLE_INLINE_RE = re.compile(r"\bALTER\s+TABLE\b", re.IGNORECASE)
+INLINE_RESET_LOCK_TIMEOUT_RE = re.compile(
+    r"\bRESET\s+(?:\"?lock_timeout\"?|ALL)\b",
+    re.IGNORECASE,
+)
 TOP_LEVEL_DML_RE = re.compile(
     r"^\s*(?:WITH\b[\s\S]*?\b)?(?:UPDATE\s+(?:ONLY\s+)?[A-Za-z_\"][A-Za-z0-9_.\"]*[\s\S]*?\bSET\b|DELETE\s+FROM\s+[A-Za-z_\"][A-Za-z0-9_.\"]*\b)",
     re.IGNORECASE,
@@ -728,17 +750,335 @@ def _parse_lock_timeout_duration_ms(raw_value: str) -> int | None:
     return ms_int if ms_int > 0 else None
 
 
-def _parse_positive_lock_timeout_ms(stmt_text: str) -> int | None:
-    """Extrai duração estritamente positiva (> 0ms) de SET lock_timeout ou set_config('lock_timeout', ...)."""
-    set_match = SET_LOCK_TIMEOUT_STMT_RE.match(stmt_text)
+def _parse_positive_lock_timeout(
+    stmt_text: str,
+    *,
+    allow_inline: bool = False,
+) -> tuple[int, LockTimeoutScope] | None:
+    """Extrai (duração em ms > 0, escopo 'local'|'session') de SET lock_timeout ou set_config."""
+    set_match = (
+        SET_LOCK_TIMEOUT_INLINE_RE.search(stmt_text)
+        if allow_inline
+        else SET_LOCK_TIMEOUT_STMT_RE.match(stmt_text)
+    )
     if set_match:
-        return _parse_lock_timeout_duration_ms(set_match.group("value"))
+        ms = _parse_lock_timeout_duration_ms(set_match.group("value"))
+        if ms is None:
+            return None
+        raw_scope = (set_match.group("scope") or "SESSION").upper()
+        scope: LockTimeoutScope = "local" if raw_scope == "LOCAL" else "session"
+        return ms, scope
 
     config_matches = list(SET_CONFIG_LOCK_TIMEOUT_RE.finditer(stmt_text))
     if config_matches:
-        return _parse_lock_timeout_duration_ms(config_matches[-1].group("value"))
+        last_match = config_matches[-1]
+        ms = _parse_lock_timeout_duration_ms(last_match.group("value"))
+        if ms is None:
+            return None
+        is_local_token = last_match.group("is_local").strip().strip("'").lower()
+        scope = "local" if is_local_token in {"true", "t"} else "session"
+        return ms, scope
 
     return None
+
+
+def _parse_positive_lock_timeout_ms(stmt_text: str) -> int | None:
+    """Extrai duração estritamente positiva (> 0ms) de SET lock_timeout ou set_config('lock_timeout', ...)."""
+    parsed = _parse_positive_lock_timeout(stmt_text)
+    return parsed[0] if parsed is not None else None
+
+
+def _is_transaction_end(stmt_text: str) -> bool:
+    """Retorna True se a sentença encerra uma transação PostgreSQL (exceto ROLLBACK TO SAVEPOINT)."""
+    if ROLLBACK_TO_SAVEPOINT_RE.match(stmt_text):
+        return False
+    return bool(TRANSACTION_END_RE.match(stmt_text))
+
+
+def _extract_string_literal_at(text: str, start: int) -> tuple[str, int] | None:
+    """Extrai o conteúdo de um literal SQL ('...' ou $tag$...$tag$) a partir de `start`."""
+    n = len(text)
+    if start >= n:
+        return None
+    if text[start] == "'":
+        buf: list[str] = []
+        i = start + 1
+        while i < n:
+            if text[i] == "'" and i + 1 < n and text[i + 1] == "'":
+                buf.append("'")
+                i += 2
+                continue
+            if text[i] == "'":
+                return "".join(buf), i + 1
+            buf.append(text[i])
+            i += 1
+        return "".join(buf), n
+    if text[start] == "$":
+        match = DOLLAR_TAG_RE.match(text, start)
+        if not match:
+            return None
+        tag = match.group(0)
+        body_start = start + len(tag)
+        end_idx = text.find(tag, body_start)
+        if end_idx == -1:
+            return text[body_start:], n
+        return text[body_start:end_idx], end_idx + len(tag)
+    return None
+
+
+def _extract_do_block_body(stmt_text: str) -> tuple[str, int]:
+    """Extrai o corpo de um bloco `DO $$...$$` (ou `DO '...'`) e seu deslocamento de linha."""
+    i = 0
+    n = len(stmt_text)
+    while i < n:
+        ch = stmt_text[i]
+        if ch == "'":
+            extracted = _extract_string_literal_at(stmt_text, i)
+            if extracted is not None:
+                return extracted[0], stmt_text[: i + 1].count("\n")
+        elif ch == "$":
+            match = DOLLAR_TAG_RE.match(stmt_text, i)
+            if match:
+                tag = match.group(0)
+                body_start = i + len(tag)
+                end_idx = stmt_text.find(tag, body_start)
+                body = stmt_text[body_start:] if end_idx == -1 else stmt_text[body_start:end_idx]
+                return body, stmt_text[:body_start].count("\n")
+        i += 1
+    return stmt_text, 0
+
+
+def _parse_concat_sql_expression(expr: str) -> str | None:
+    """Reconstrói uma expressão SQL concatenada com `||`, preservando literais e marcando partes dinâmicas."""
+    parts: list[str] = []
+    has_literal = False
+    i = 0
+    n = len(expr)
+    depth = 0
+    token_buf: list[str] = []
+
+    def _flush_token() -> None:
+        raw = "".join(token_buf).strip()
+        token_buf.clear()
+        if raw:
+            parts.append(" __dyn__ ")
+
+    while i < n:
+        ch = expr[i]
+        if depth == 0 and (ch == "'" or (ch == "$" and DOLLAR_TAG_RE.match(expr, i))):
+            extracted = _extract_string_literal_at(expr, i)
+            if extracted is not None:
+                _flush_token()
+                parts.append(extracted[0])
+                has_literal = True
+                i = extracted[1]
+                continue
+        if ch == "'" or (ch == "$" and DOLLAR_TAG_RE.match(expr, i)):
+            extracted = _extract_string_literal_at(expr, i)
+            if extracted is not None:
+                token_buf.append(expr[i : extracted[1]])
+                i = extracted[1]
+                continue
+        if ch == "(":
+            depth += 1
+            token_buf.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            if depth == 0:
+                break
+            depth -= 1
+            token_buf.append(ch)
+            i += 1
+            continue
+        if depth == 0 and ch == "|" and i + 1 < n and expr[i + 1] == "|":
+            _flush_token()
+            i += 2
+            continue
+        if depth == 0 and ch.isalpha():
+            kw_match = re.match(r"(?:INTO|USING)\b", expr[i:], re.IGNORECASE)
+            if kw_match and (i == 0 or not (expr[i - 1].isalnum() or expr[i - 1] == "_")):
+                break
+        token_buf.append(ch)
+        i += 1
+
+    _flush_token()
+    if not has_literal:
+        return None
+    return "".join(parts)
+
+
+def _extract_first_call_arg(text: str, open_paren_idx: int) -> str:
+    """Extrai o primeiro argumento de uma chamada SQL `func(arg1, ...)` a partir do `(`."""
+    i = open_paren_idx + 1
+    n = len(text)
+    depth = 0
+    start = i
+    while i < n:
+        ch = text[i]
+        if ch == "'" or (ch == "$" and DOLLAR_TAG_RE.match(text, i)):
+            extracted = _extract_string_literal_at(text, i)
+            if extracted is not None:
+                i = extracted[1]
+                continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                return text[start:i]
+            depth -= 1
+        elif ch == "," and depth == 0:
+            return text[start:i]
+        i += 1
+    return text[start:]
+
+
+def _extract_execute_sql_fragments(stmt_text: str) -> list[str]:
+    """Extrai fragmentos SQL de chamadas `EXECUTE` (literal, `format(...)` ou concatenação `||`)."""
+    fragments: list[str] = []
+    i = 0
+    n = len(stmt_text)
+    while i < n:
+        ch = stmt_text[i]
+        if ch == "'" or (ch == "$" and DOLLAR_TAG_RE.match(stmt_text, i)):
+            extracted = _extract_string_literal_at(stmt_text, i)
+            if extracted is not None:
+                i = extracted[1]
+                continue
+        if ch in ("E", "e") and (
+            i == 0 or not (stmt_text[i - 1].isalnum() or stmt_text[i - 1] == "_")
+        ):
+            exec_match = DO_EXECUTE_RE.match(stmt_text, i)
+            if exec_match:
+                rest = stmt_text[exec_match.end() :]
+                fmt_match = DO_FORMAT_CALL_RE.match(rest)
+                if fmt_match:
+                    first_arg = _extract_first_call_arg(rest, fmt_match.end() - 1)
+                    reconstructed = _parse_concat_sql_expression(first_arg)
+                    if reconstructed:
+                        fragments.append(FORMAT_SPECIFIER_RE.sub("__format_arg__", reconstructed))
+                else:
+                    reconstructed = _parse_concat_sql_expression(rest)
+                    if reconstructed:
+                        fragments.append(reconstructed)
+                break
+        i += 1
+    return fragments
+
+
+def _extract_inline_dropped_columns(stmt_text: str) -> list[str]:
+    """Extrai colunas removidas por `ALTER TABLE ... DROP [COLUMN]` mesmo após prefixos PL/pgSQL."""
+    masked = _mask_string_literals(stmt_text)
+    match = ALTER_TABLE_INLINE_RE.search(masked)
+    if not match:
+        return []
+    return _extract_dropped_columns(masked[match.start() :])
+
+
+def _update_do_lock_timeout_state(
+    stmt_text: str,
+    lock_timeout_scope: LockTimeoutScope,
+    reported_missing_lock_timeout: bool,
+) -> tuple[LockTimeoutScope, bool]:
+    """Atualiza o estado local de `lock_timeout` para uma sentença interna de bloco `DO $$`."""
+    if _is_transaction_end(stmt_text):
+        if lock_timeout_scope == "local":
+            return "none", False
+        return lock_timeout_scope, reported_missing_lock_timeout
+    parsed = _parse_positive_lock_timeout(stmt_text, allow_inline=True)
+    if parsed is not None and parsed[0] > 0:
+        return parsed[1], False
+    masked = _mask_string_literals(stmt_text)
+    if (
+        INLINE_RESET_LOCK_TIMEOUT_RE.search(masked)
+        or SET_LOCK_TIMEOUT_INLINE_RE.search(masked)
+        or SET_LOCK_TIMEOUT_RE.search(masked)
+    ):
+        return "none", False
+    return lock_timeout_scope, reported_missing_lock_timeout
+
+
+def _audit_do_block(
+    *,
+    filename: str,
+    stmt: Statement,
+    lock_timeout_scope: LockTimeoutScope,
+    reported_missing_lock_timeout: bool,
+    allowed: set[str],
+    findings: list[LintFinding],
+) -> bool:
+    """Audita DDL sem `lock_timeout` e `DROP COLUMN` (direto ou via `EXECUTE`) dentro de blocos `DO $$`."""
+    do_body, body_line_offset = _extract_do_block_body(stmt.text)
+    do_lock_timeout_scope: LockTimeoutScope = lock_timeout_scope
+
+    for inner_stmt in _strip_comments_and_split_statements(do_body):
+        inner_line = stmt.start_line + body_line_offset + inner_stmt.start_line - 1
+        inner_text = inner_stmt.text
+
+        do_lock_timeout_scope, reported_missing_lock_timeout = _update_do_lock_timeout_state(
+            inner_text,
+            do_lock_timeout_scope,
+            reported_missing_lock_timeout,
+        )
+
+        candidates: list[str] = []
+        masked_inner = _mask_string_literals(inner_text)
+        if not CREATE_ROUTINE_RE.search(masked_inner):
+            candidates.append(masked_inner)
+
+        for exec_sql in _extract_execute_sql_fragments(inner_text):
+            for exec_stmt in _strip_comments_and_split_statements(exec_sql):
+                exec_text = exec_stmt.text
+                do_lock_timeout_scope, reported_missing_lock_timeout = (
+                    _update_do_lock_timeout_state(
+                        exec_text,
+                        do_lock_timeout_scope,
+                        reported_missing_lock_timeout,
+                    )
+                )
+                if CREATE_ROUTINE_RE.search(exec_text):
+                    continue
+                candidates.append(exec_text)
+
+        for candidate_sql in candidates:
+            if (
+                DDL_STATEMENT_RE.search(candidate_sql)
+                and do_lock_timeout_scope == "none"
+                and not reported_missing_lock_timeout
+                and RULE_MISSING_LOCK_TIMEOUT not in allowed
+            ):
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=inner_line,
+                        rule=RULE_MISSING_LOCK_TIMEOUT,
+                        message=(
+                            "Migração executa DDL em bloco DO $$ sem 'SET [LOCAL|SESSION] lock_timeout' ou "
+                            "set_config('lock_timeout', ...) ativo com valor positivo (> 0ms) "
+                            "antes da sentença, podendo bloquear tráfego em produção."
+                        ),
+                    )
+                )
+                reported_missing_lock_timeout = True
+
+            if RULE_UNSAFE_DROP_COLUMN not in allowed:
+                for dropped_col in _extract_inline_dropped_columns(candidate_sql):
+                    findings.append(
+                        LintFinding(
+                            file=filename,
+                            line=inner_line,
+                            rule=RULE_UNSAFE_DROP_COLUMN,
+                            message=(
+                                f"`ALTER TABLE ... DROP [COLUMN]` na coluna `{dropped_col}` em bloco DO $$ exige "
+                                "evidência explícita de fase contract do ciclo expand-and-contract "
+                                "(adicione `-- zero-downtime-allow: UNSAFE_DROP_COLUMN "
+                                "(<justificativa da fase contract/expand>)` após remover todas as "
+                                "referências ativas na aplicação)."
+                            ),
+                        )
+                    )
+
+    return reported_missing_lock_timeout
 
 
 def _update_active_indexes(
@@ -772,7 +1112,7 @@ def lint_migration_text(
     findings: list[LintFinding] = list(pragma_findings)
     active_indexes: dict[str, str] = dict(prior_indexes) if prior_indexes is not None else {}
 
-    lock_timeout_active = False
+    lock_timeout_scope: LockTimeoutScope = "none"
     reported_missing_lock_timeout = False
 
     created_mvs: dict[str, int] = {}
@@ -782,21 +1122,39 @@ def lint_migration_text(
     for stmt in statements:
         text = stmt.text
 
-        # Definições de funções/triggers e blocos DO $$...$$ (ex.: backfill paginado) não são DDL/DML simples de topo.
-        if CREATE_ROUTINE_RE.search(text) or DO_BLOCK_RE.search(text):
+        # Definições de funções/procedimentos/triggers não são DDL/DML simples de topo.
+        if CREATE_ROUTINE_RE.search(text):
             continue
 
-        parsed_lock_timeout_ms = _parse_positive_lock_timeout_ms(text)
-        if parsed_lock_timeout_ms is not None and parsed_lock_timeout_ms > 0:
-            lock_timeout_active = True
+        # Blocos DO $$...$$ são auditados para DDL sem lock_timeout e DROP COLUMN (direto ou via EXECUTE).
+        if DO_BLOCK_RE.search(text):
+            reported_missing_lock_timeout = _audit_do_block(
+                filename=filename,
+                stmt=stmt,
+                lock_timeout_scope=lock_timeout_scope,
+                reported_missing_lock_timeout=reported_missing_lock_timeout,
+                allowed=allowed,
+                findings=findings,
+            )
+            continue
+
+        if _is_transaction_end(text):
+            if lock_timeout_scope == "local":
+                lock_timeout_scope = "none"
+                reported_missing_lock_timeout = False
+            continue
+
+        parsed_lock_timeout = _parse_positive_lock_timeout(text)
+        if parsed_lock_timeout is not None and parsed_lock_timeout[0] > 0:
+            lock_timeout_scope = parsed_lock_timeout[1]
             reported_missing_lock_timeout = False
         elif RESET_LOCK_TIMEOUT_RE.search(text) or SET_LOCK_TIMEOUT_RE.search(text):
-            lock_timeout_active = False
+            lock_timeout_scope = "none"
             reported_missing_lock_timeout = False
 
         if (
             DDL_STATEMENT_RE.search(text)
-            and not lock_timeout_active
+            and lock_timeout_scope == "none"
             and not reported_missing_lock_timeout
             and RULE_MISSING_LOCK_TIMEOUT not in allowed
         ):

@@ -227,6 +227,7 @@
     "chladni.runtime.err_ws_generic": "Erro retornado pelo barramento Telegraph.",
     "chladni.runtime.exec_compliant": "reportado: conforme",
     "chladni.runtime.exec_noncompliant": "reportado: não conforme",
+    "chladni.runtime.export_failed": "Não foi possível exportar o estado JSON.",
     "chladni.runtime.export_success": "Estado exportado",
     "chladni.runtime.gate_fresh_indicator": "Telemetria do gate; não constitui autorização",
     "chladni.runtime.gate_reported": "Reportado: {status}",

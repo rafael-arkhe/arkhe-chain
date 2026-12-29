@@ -407,3 +407,38 @@ spec:
                 limits:
                   cpu: 250m
                   memory: 128Mi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: arkhe-revenue-analytics-refresh-netpol
+  namespace: arkhe-verify-cloud
+spec:
+  podSelector:
+    matchLabels:
+      app: arkhe-revenue-analytics-refresh
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/poolerName: arkhe-postgres-pooler-rw
+      ports:
+        - protocol: TCP
+          port: 6432
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
