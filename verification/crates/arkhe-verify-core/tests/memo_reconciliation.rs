@@ -165,3 +165,36 @@ fn oversized_valid_rpc_json_is_rejected_by_size_bound() {
         "invalid or oversized memo evidence"
     );
 }
+
+#[test]
+fn duplicate_json_key_in_rpc_envelope_is_rejected() {
+    let mut e = evidence();
+    // Sem o parser estrito, a segunda chave "result" sobrescreveria silenciosamente "0x1"
+    // com o chain_id válido (5042002) e observe() retornaria Ok.
+    e.chain_response = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"result":"0x1","result":"0x{:x}"}}"#,
+        5042002u64
+    )
+    .into_bytes();
+    assert_eq!(observe(&e).unwrap_err(), "invalid RPC JSON");
+
+    // Também rejeita chave duplicada aninhada dentro de `result`.
+    let mut nested = evidence();
+    let receipt_json = String::from_utf8(nested.receipt_response.clone()).unwrap();
+    let mutated = receipt_json.replacen(
+        r#""status": "0x1""#,
+        r#""status": "0x0", "status": "0x1""#,
+        1,
+    );
+    let mutated = if mutated == receipt_json {
+        receipt_json.replacen(r#""status":"0x1""#, r#""status":"0x0","status":"0x1""#, 1)
+    } else {
+        mutated
+    };
+    assert_ne!(
+        mutated, receipt_json,
+        "fixture de receipt precisa conter campo status"
+    );
+    nested.receipt_response = mutated.into_bytes();
+    assert_eq!(observe(&nested).unwrap_err(), "invalid RPC JSON");
+}

@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import socket
@@ -11,6 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arkhe_sdk import (
     _build_egress_opener,
+    _read,
     create_checkout_session,
     create_portal_session,
     get_billing_account,
@@ -301,7 +303,119 @@ def test_billing_sdk_helpers():
         server.shutdown()
 
 
+def _frame_mcp(payload: bytes) -> bytes:
+    return f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload
+
+
+def test_sdk_strict_json_f01():
+    """F-01: verify_http, _read e verify_mcp devem rejeitar chaves duplicadas e NaN/Infinity."""
+    invalid_payloads = (
+        b'{"verified":false,"verified":true}',
+        b'{"verified":true,"score":NaN}',
+        b'{"verified":true,"score":Infinity}',
+        b'{"verified":true,"score":-Infinity}',
+    )
+
+    class StrictJsonHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            if self.path == "/dup/v1/verify":
+                body = invalid_payloads[0]
+                status = 200
+            elif self.path == "/nan/v1/verify":
+                body = invalid_payloads[1]
+                status = 200
+            elif self.path == "/inf/v1/verify":
+                body = invalid_payloads[2]
+                status = 200
+            elif self.path == "/neginf/v1/verify":
+                body = invalid_payloads[3]
+                status = 200
+            elif self.path == "/err-dup/v1/verify":
+                body = b'{"code":"BENIGN","code":"SPOOFED","message":"clean_msg"}'
+                status = 400
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), StrictJsonHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        for prefix in ("/dup", "/nan", "/inf", "/neginf"):
+            try:
+                verify_http(f"{base_url}{prefix}", {}, {}, "gate0-lab")
+                raise AssertionError(
+                    f"verify_http deveria levantar ValueError para payload estrito inválido ({prefix})"
+                )
+            except ValueError as exc:
+                assert "FAIL_CLOSED" in str(exc)
+
+        # Em HTTPError (400), payload com chave duplicada não deve ser interpretado como
+        # JSON estruturado (cai no fallback bruto em vez de extrair `code`/`message` forjados).
+        try:
+            verify_http(f"{base_url}/err-dup", {}, {}, "gate0-lab")
+            raise AssertionError("verify_http deveria levantar RuntimeError para HTTP 400")
+        except RuntimeError as exc:
+            assert '{"code":"BENIGN","code":"SPOOFED","message":"clean_msg"}' in str(exc)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # _read deve rejeitar chaves duplicadas e NaN/Infinity em quadros JSON-RPC MCP.
+    for payload in invalid_payloads:
+        stream = io.BytesIO(_frame_mcp(payload))
+        try:
+            _read(stream)
+            raise AssertionError(f"_read deveria levantar ValueError para {payload!r}")
+        except ValueError as exc:
+            assert "FAIL_CLOSED" in str(exc)
+
+    # verify_mcp deve rejeitar chaves duplicadas e NaN/Infinity no texto JSON da ferramenta.
+    init_resp = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}).encode("utf-8")
+    for payload in invalid_payloads:
+        tool_resp = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {"content": [{"type": "text", "text": payload.decode("utf-8")}]},
+            }
+        ).encode("utf-8")
+
+        class FakeProcess:
+            def __init__(self, stdout_bytes):
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO(stdout_bytes)
+                self.killed = False
+
+            def kill(self):
+                self.killed = True
+
+        fake_proc = FakeProcess(_frame_mcp(init_resp) + _frame_mcp(tool_resp))
+        with patch("arkhe_sdk.subprocess.Popen", return_value=fake_proc):
+            try:
+                verify_mcp("fake-mcp-bin", {}, {}, "gate0-lab")
+                raise AssertionError(f"verify_mcp deveria levantar ValueError para {payload!r}")
+            except ValueError as exc:
+                assert "FAIL_CLOSED" in str(exc)
+        assert fake_proc.killed
+
+
 if __name__ == "__main__":
     test_mcp_admission()
     test_billing_sdk_helpers()
+    test_sdk_strict_json_f01()
     print("sdk mcp admission & billing helpers PASS")
