@@ -103,7 +103,11 @@ export function triggerBlobDownload(
     if (typeof BlobCtor !== "function") {
       return false;
     }
-    blob = new BlobCtor([content], mimeType ? { type: mimeType } : undefined);
+    try {
+      blob = new BlobCtor([content], mimeType ? { type: mimeType } : undefined);
+    } catch {
+      return false;
+    }
   }
 
   const delayMs =
@@ -113,7 +117,24 @@ export function triggerBlobDownload(
       ? options.revokeDelayMs
       : DEFAULT_BLOB_REVOKE_DELAY_MS;
 
-  const objectUrl = UrlApi.createObjectURL(blob);
+  let objectUrl: string;
+  try {
+    objectUrl = UrlApi.createObjectURL(blob);
+  } catch {
+    return false;
+  }
+  if (typeof objectUrl !== "string" || objectUrl.length === 0) {
+    return false;
+  }
+
+  const revokeSafely = (): void => {
+    try {
+      UrlApi.revokeObjectURL(objectUrl);
+    } catch {
+      // Falha em revokeObjectURL não deve propagar erro não tratado no timer.
+    }
+  };
+
   const scheduleRevoke = (): void => {
     const scheduleTimeout =
       typeof env.setTimeout === "function"
@@ -122,9 +143,7 @@ export function triggerBlobDownload(
           ? globalThis.setTimeout.bind(globalThis)
           : null;
     if (scheduleTimeout) {
-      const timer = scheduleTimeout(() => {
-        UrlApi.revokeObjectURL(objectUrl);
-      }, delayMs);
+      const timer = scheduleTimeout(revokeSafely, delayMs);
       if (
         timer &&
         typeof (timer as { unref?: () => void }).unref === "function"
@@ -133,9 +152,11 @@ export function triggerBlobDownload(
       }
       return;
     }
-    queueMicrotask(() => {
-      UrlApi.revokeObjectURL(objectUrl);
-    });
+    if (typeof queueMicrotask === "function") {
+      queueMicrotask(revokeSafely);
+      return;
+    }
+    revokeSafely();
   };
 
   let link: BlobDownloadAnchor | null = null;
@@ -154,9 +175,15 @@ export function triggerBlobDownload(
     doc.body?.appendChild(link);
     link.click();
     return true;
+  } catch {
+    return false;
   } finally {
     if (link) {
-      detachAnchor(link, doc);
+      try {
+        detachAnchor(link, doc);
+      } catch {
+        // Limpeza defensiva de <a> não deve mascarar o retorno booleano.
+      }
     }
     scheduleRevoke();
   }

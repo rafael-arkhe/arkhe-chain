@@ -321,6 +321,105 @@ test("triggerBlobDownload revoga URL apenas após timer, remove <a> órfãos em 
   ]);
 });
 
+test("dist/blob-download.browser.mjs publica módulo ESM browser-safe enxuto sem dependências Node e fail-closed", async () => {
+  const browserModulePath = join(PKG_DIR, "dist", "blob-download.browser.mjs");
+  const source = readFileSync(browserModulePath, "utf8");
+  assert.ok(source.length > 0 && source.length <= 4096, `esperado módulo enxuto <= 4096 B, obtido ${source.length} B`);
+  assert.doesNotMatch(source, /\bfrom\s+['"]node:/, "módulo browser-safe não pode importar módulos node:*");
+  assert.doesNotMatch(source, /\brequire\s*\(/, "módulo browser-safe não pode usar require()");
+  assert.doesNotMatch(source, /\bprocess\./, "módulo browser-safe não pode depender de process.*");
+  assert.doesNotMatch(source, /\bBuffer\b/, "módulo browser-safe não pode depender de Buffer");
+
+  const browserMod = await import("../dist/blob-download.browser.mjs");
+  assert.equal(browserMod.DEFAULT_BLOB_REVOKE_DELAY_MS, DEFAULT_BLOB_REVOKE_DELAY_MS);
+  assert.equal(typeof browserMod.triggerBlobDownload, "function");
+
+  // 1. Guarda SSR / ambiente incompleto -> retorna false sem lançar
+  assert.equal(browserMod.triggerBlobDownload("x", "text/plain", "a.txt", {}), false);
+
+  // 2. Exceção em URL.createObjectURL -> fail-closed (retorna false sem lançar)
+  const throwingUrlEnv = {
+    Blob: class MockBlob {
+      constructor(parts, opts) {
+        this.parts = parts;
+        this.type = opts?.type ?? "";
+      }
+    },
+    URL: {
+      createObjectURL() {
+        throw new Error("blob storage unavailable");
+      },
+      revokeObjectURL() {},
+    },
+    document: {
+      body: { appendChild() {}, removeChild() {} },
+      createElement() {
+        throw new Error("should not reach createElement");
+      },
+    },
+  };
+  assert.equal(browserMod.triggerBlobDownload("{}", "application/json", "out.json", throwingUrlEnv), false);
+
+  // 3. Exceção em link.click() -> retorna false, remove <a> órfão e agenda revokeObjectURL
+  const attached = new Set();
+  const revoked = [];
+  const scheduled = [];
+  const throwingClickEnv = {
+    Blob: class MockBlob {
+      constructor(parts, opts) {
+        this.parts = parts;
+        this.type = opts?.type ?? "";
+      }
+    },
+    URL: {
+      createObjectURL() {
+        return "blob:browser-fail-1";
+      },
+      revokeObjectURL(url) {
+        revoked.push(url);
+      },
+    },
+    document: {
+      body: {
+        appendChild(node) {
+          attached.add(node);
+          return node;
+        },
+      },
+      createElement() {
+        const node = {
+          href: "",
+          download: "",
+          style: {},
+          click() {
+            throw new Error("click blocked");
+          },
+          remove() {
+            attached.delete(node);
+          },
+        };
+        return node;
+      },
+    },
+    setTimeout(cb, delayMs) {
+      scheduled.push({ cb, delayMs });
+      return 1;
+    },
+  };
+  assert.equal(
+    browserMod.triggerBlobDownload("{}", "application/json", "fail.json", {
+      env: throwingClickEnv,
+      revokeDelayMs: 250,
+    }),
+    false,
+  );
+  assert.equal(attached.size, 0, "<a> deve ser removido mesmo quando click() lança");
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0].delayMs, 250);
+  scheduled[0].cb();
+  assert.deepEqual(revoked, ["blob:browser-fail-1"]);
+});
+
 test("buildTrustedTypesReportOnlyCsp gera política padrão sem allow-duplicates nem trusted-types-eval", () => {
   const header = buildTrustedTypesReportOnlyCsp();
   assert.equal(
