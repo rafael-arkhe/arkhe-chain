@@ -585,6 +585,7 @@ pub struct CapabilityBroker<R: PolicyResolver, J: DispatchJournal, X: Capability
     agi_metrics: Option<crate::agi_gate::AgiAuthorizationMetrics>,
     constitutional_attestation: Option<crate::SignedConstitutionalAttestation>,
     authorized_bindings: std::collections::BTreeSet<(String, Digest32, Digest32)>,
+    warden: Option<Arc<dyn crate::warden::WardenCheckAddress>>,
 }
 impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBroker<R, J, X> {
     pub fn new(gate: ContainmentGate<R>, journal: J, executor: X) -> Self {
@@ -595,7 +596,41 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             agi_metrics: None,
             constitutional_attestation: None,
             authorized_bindings: std::collections::BTreeSet::new(),
+            warden: None,
         }
+    }
+
+    pub fn with_warden(mut self, warden: Arc<dyn crate::warden::WardenCheckAddress>) -> Self {
+        self.warden = Some(warden);
+        self
+    }
+
+    /// Executa consulta pré-tool obrigatória (`R-I26`) via Warden W3 antes de despachar
+    /// a ferramenta no executor, emitindo e validando `CallToken` de vida curta.
+    pub fn dispatch_tool_with_warden(
+        &mut self,
+        _intent: &WorkIntent,
+        _tool_address: &str,
+        _grant_id: &str,
+        _now_secs: u64,
+    ) -> Result<(crate::warden::CallToken, Vec<u8>), crate::warden::WardenError> {
+        Err(crate::warden::WardenError::NotImplemented {
+            component: "broker::dispatch_tool_with_warden",
+        })
+    }
+
+    /// Receptor de dispatch (`R-I27`): exige e valida `CallToken` Ed25519 (presença,
+    /// assinatura, escopo, expiração e uso único anti-replay) antes de invocar o executor.
+    pub fn receive_tool_dispatch(
+        &mut self,
+        _intent: &WorkIntent,
+        _tool_address: &str,
+        _token: Option<&crate::warden::CallToken>,
+        _now_secs: u64,
+    ) -> Result<Vec<u8>, crate::warden::WardenError> {
+        Err(crate::warden::WardenError::NotImplemented {
+            component: "broker::receive_tool_dispatch",
+        })
     }
 
     pub fn with_agi_metrics(mut self, metrics: crate::agi_gate::AgiAuthorizationMetrics) -> Self {
@@ -936,6 +971,7 @@ pub struct AsyncCapabilityBroker<
     journal: J,
     executor: X,
     agi_metrics: Option<crate::agi_gate::AgiAuthorizationMetrics>,
+    warden: Option<Arc<dyn crate::warden::WardenCheckAddress>>,
 }
 
 impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
@@ -947,7 +983,13 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
             journal,
             executor,
             agi_metrics: None,
+            warden: None,
         }
+    }
+
+    pub fn with_warden(mut self, warden: Arc<dyn crate::warden::WardenCheckAddress>) -> Self {
+        self.warden = Some(warden);
+        self
     }
 
     pub fn with_agi_metrics(mut self, metrics: crate::agi_gate::AgiAuthorizationMetrics) -> Self {
