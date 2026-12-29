@@ -6,6 +6,7 @@ consume these numbers and may refuse the argmax.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -56,13 +57,25 @@ def _always_allowed_for_anchor(
     return _check
 
 
+def _finite_float_or_none(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
 def _critical_purge_precondition(ctx: Mapping[str, Any]) -> bool:
     if ctx.get("anchor") != "CRITICAL_STRESS":
         return False
     telemetry = ctx.get("telemetry")
     if isinstance(telemetry, Mapping):
-        cpu = float(telemetry.get("cpu_usage", 100.0))
-        latency = float(telemetry.get("network_latency", 500.0))
+        cpu = _finite_float_or_none(telemetry.get("cpu_usage", 100.0))
+        latency = _finite_float_or_none(telemetry.get("network_latency", 500.0))
+        if cpu is None or latency is None:
+            return False
         if cpu < 85.0 and latency < 300.0:
             return False
     return True
@@ -72,8 +85,15 @@ def _optimize_congestion_precondition(ctx: Mapping[str, Any]) -> bool:
     if ctx.get("anchor") not in ("NOMINAL_ACTIVE", "NOMINAL_IDLE"):
         return False
     telemetry = ctx.get("telemetry")
-    if isinstance(telemetry, Mapping) and float(telemetry.get("cpu_usage", 0.0)) >= 95.0:
-        return False
+    if isinstance(telemetry, Mapping):
+        cpu = _finite_float_or_none(telemetry.get("cpu_usage", 0.0))
+        if cpu is None or cpu >= 95.0:
+            return False
+        if (
+            "network_latency" in telemetry
+            and _finite_float_or_none(telemetry["network_latency"]) is None
+        ):
+            return False
     return True
 
 
@@ -161,6 +181,9 @@ def compute_receipt_utility_adjustment(
     weight: float = 15.0,
 ) -> float:
     """Calcula ajuste de utilidade baseado nos desfechos de recibos `ReceiptAnchored` recordados."""
+    weight_val = _finite_float_or_none(weight)
+    if weight_val is None:
+        raise ValueError(f"weight deve ser um número finito (recebido: {weight!r})")
     if not recalled_receipts:
         return 0.0
 
@@ -183,17 +206,24 @@ def compute_receipt_utility_adjustment(
         )
         outcome = str("APPROVED" if raw_outcome is None else raw_outcome).upper()
         reward = item.get("reward") if isinstance(item, Mapping) else getattr(item, "reward", None)
+        reward_val: float | None = None
+        if reward is not None:
+            reward_val = _finite_float_or_none(reward)
+            if reward_val is None:
+                raise ValueError(
+                    f"reward não finito em recibo para ação {action_name!r}: {reward!r}"
+                )
         if outcome == "REJECTED_BY_ACTION_GATE":
-            adjustment -= weight * 3.0
+            adjustment -= weight_val * 3.0
         elif outcome.startswith("REJECTED") or outcome in ("VETO", "VETOED", "FAILED"):
-            adjustment -= weight * 1.5
+            adjustment -= weight_val * 1.5
         elif outcome in ("APPROVED", "SUCCESS"):
-            if reward is not None:
-                rewards.append(float(reward))
+            if reward_val is not None:
+                rewards.append(reward_val)
 
     if rewards:
         avg_reward = sum(rewards) / len(rewards)
-        adjustment += float(np.clip(avg_reward, -1.0, 1.0)) * weight
+        adjustment += float(np.clip(avg_reward, -1.0, 1.0)) * weight_val
 
     # Aplica pequena penalidade de repetição imediata para ações exploratórias recém-ancoradas.
     last_item = recalled_receipts[-1]
@@ -203,7 +233,7 @@ def compute_receipt_utility_adjustment(
         else getattr(last_item, "action", None)
     )
     if last_action == action_name and action_name == "COLLECT_METRICS":
-        adjustment -= weight * 0.75
+        adjustment -= weight_val * 0.75
 
     return float(adjustment)
 
@@ -249,7 +279,12 @@ class PlanningCore:
         for depth in range(1, horizon):
             embed = action_embeddings.get(cur_action_name) if action_embeddings else None
             if transition_model is not None:
-                cur_latent = transition_model.predict(cur_latent, action_embedding=embed)
+                cur_latent = np.asarray(
+                    transition_model.predict(cur_latent, action_embedding=embed),
+                    dtype=float,
+                )
+                if cur_latent.size == 0 or not np.all(np.isfinite(cur_latent)):
+                    raise ValueError("transition_model produziu estado latente não finito")
             else:
                 stress_bias = float(np.tanh(action["utility_matrix"][0] / 120.0))
                 scale = float(np.clip(0.95 - 0.10 * stress_bias, 0.5, 1.1))
@@ -279,14 +314,28 @@ class PlanningCore:
         recalled_receipts: Sequence[Any] | None = None,
     ) -> dict:
         latent = np.asarray(latent_state_vector, dtype=float)
+        if latent.size == 0 or not np.all(np.isfinite(latent)):
+            raise ValueError(
+                "latent_state_vector deve ser não vazio e conter apenas valores finitos"
+            )
         latent_intensity = float(np.clip(np.mean(np.abs(latent)), 0.0, 1.0))
         effective_horizon = max(1, int(horizon))
-        effective_discount = self.discount if discount is None else float(discount)
+        effective_discount = _finite_float_or_none(self.discount if discount is None else discount)
+        if effective_discount is None:
+            raise ValueError("discount deve ser um número finito")
+
+        recalled_tuple = tuple(recalled_receipts or ())
+        for item in recalled_tuple:
+            reward = (
+                item.get("reward") if isinstance(item, Mapping) else getattr(item, "reward", None)
+            )
+            if reward is not None and _finite_float_or_none(reward) is None:
+                raise ValueError(f"reward não finito em recalled_receipts: {reward!r}")
 
         context: dict[str, Any] = {
             "anchor": cognitive_anchor,
             "telemetry": telemetry,
-            "recalled_receipts": tuple(recalled_receipts or ()),
+            "recalled_receipts": recalled_tuple,
         }
 
         raw_available = self.actions_pool.get(
