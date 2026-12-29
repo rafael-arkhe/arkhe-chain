@@ -15,14 +15,19 @@
 //!    nunca mascarando tráfego roteado via relay como conexão direta.
 
 use std::collections::BTreeMap;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::RwLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use arkhe_core::Zeroizing;
 use libp2p_core::multiaddr::multihash::Multihash;
 use libp2p_core::multiaddr::Protocol;
 use libp2p_core::Multiaddr;
 use libp2p_identity::PeerId;
 use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Código multicodec SHA-256 (`0x12`) conforme tabela multihash usada em `/certhash/...`.
@@ -317,6 +322,13 @@ impl CerthashDigest {
         Self(bytes)
     }
 
+    /// Calcula o [`CerthashDigest`] (SHA-256) diretamente a partir dos bytes DER de um certificado X.509.
+    #[must_use]
+    pub fn from_cert_der(cert_der: &[u8]) -> Self {
+        let digest: [u8; 32] = Sha256::digest(cert_der).into();
+        Self(digest)
+    }
+
     /// Retorna os 32 bytes brutos do digest SHA-256.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {
@@ -336,6 +348,140 @@ impl CerthashDigest {
         let mh = Multihash::<64>::wrap(MULTIHASH_SHA2_256_CODE, &self.0)
             .expect("digest SHA-256 de 32 bytes cabe em Multihash<64>");
         Protocol::Certhash(mh)
+    }
+}
+
+/// Certificado X.509 autoassinado **Ed25519** rotacionável para o listener `WebTransport`
+/// do `omninode`, limitado estritamente à janela máxima de 14 dias da especificação W3C.
+pub struct Ed25519WebTransportCert {
+    generation: u64,
+    cert_der: Vec<u8>,
+    key_der: Zeroizing<Vec<u8>>,
+    certhash: CerthashDigest,
+    created_at_unix_secs: u64,
+    expires_at_unix_secs: u64,
+}
+
+impl Ed25519WebTransportCert {
+    /// Gera um novo certificado autoassinado Ed25519 com validade validada pela
+    /// [`TransportAntiDowngradePolicy`] (`<= 14 dias`).
+    pub fn generate(
+        validity_secs: u64,
+        policy: &TransportAntiDowngradePolicy,
+    ) -> Result<Self, TransportSecurityError> {
+        policy.validate_cert_validity(validity_secs)?;
+        Self::build_generation(1, validity_secs)
+    }
+
+    /// Rotaciona o certificado Ed25519 gerando um novo par de chaves e novo `certhash`,
+    /// incrementando a geração e invalidando imediatamente o `certhash` anterior.
+    pub fn rotate(
+        &mut self,
+        validity_secs: u64,
+        policy: &TransportAntiDowngradePolicy,
+    ) -> Result<CerthashDigest, TransportSecurityError> {
+        policy.validate_cert_validity(validity_secs)?;
+        let next_gen = self.generation.saturating_add(1);
+        let rotated = Self::build_generation(next_gen, validity_secs)?;
+        let new_hash = rotated.certhash;
+        *self = rotated;
+        Ok(new_hash)
+    }
+
+    fn build_generation(
+        generation: u64,
+        validity_secs: u64,
+    ) -> Result<Self, TransportSecurityError> {
+        let now = SystemTime::now();
+        let created_at_unix_secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let expires_at_unix_secs = created_at_unix_secs.saturating_add(validity_secs);
+
+        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).map_err(|err| {
+            TransportSecurityError::PlaintextFallbackForbidden {
+                reason: format!(
+                    "falha ao gerar chave Ed25519 para certificado WebTransport: {err}"
+                ),
+            }
+        })?;
+
+        let mut params = rcgen::CertificateParams::new(vec![
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+            "::1".to_string(),
+        ])
+        .map_err(|err| TransportSecurityError::PlaintextFallbackForbidden {
+            reason: format!("falha ao configurar SANs do certificado WebTransport: {err}"),
+        })?;
+        params.not_before = (now - Duration::from_secs(60)).into();
+        params.not_after = (now + Duration::from_secs(validity_secs)).into();
+
+        let cert = params.self_signed(&key_pair).map_err(|err| {
+            TransportSecurityError::PlaintextFallbackForbidden {
+                reason: format!("falha ao assinar certificado Ed25519 WebTransport: {err}"),
+            }
+        })?;
+
+        let cert_der = cert.der().to_vec();
+        let key_der = Zeroizing::new(key_pair.serialize_der());
+        let certhash = CerthashDigest::from_cert_der(&cert_der);
+
+        Ok(Self {
+            generation,
+            cert_der,
+            key_der,
+            certhash,
+            created_at_unix_secs,
+            expires_at_unix_secs,
+        })
+    }
+
+    /// Geração monotônica atual do certificado Ed25519 (`>= 1`).
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// `certhash` SHA-256 atual correspondente ao certificado DER.
+    #[must_use]
+    pub const fn certhash(&self) -> CerthashDigest {
+        self.certhash
+    }
+
+    /// Timestamp Unix de emissão do certificado atual.
+    #[must_use]
+    pub const fn created_at_unix_secs(&self) -> u64 {
+        self.created_at_unix_secs
+    }
+
+    /// Timestamp Unix de expiração do certificado atual.
+    #[must_use]
+    pub const fn expires_at_unix_secs(&self) -> u64 {
+        self.expires_at_unix_secs
+    }
+
+    /// Constrói a identidade TLS (`wtransport::Identity`) para o endpoint servidor QUIC/HTTP3.
+    pub fn to_wtransport_identity(&self) -> io::Result<wtransport::Identity> {
+        let cert = wtransport::tls::Certificate::from_der(self.cert_der.clone())
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        let chain = wtransport::tls::CertificateChain::single(cert);
+        let key = wtransport::tls::PrivateKey::from_der_pkcs8(self.key_der.to_vec());
+        Ok(wtransport::Identity::new(chain, key))
+    }
+
+    /// Constrói o [`Multiaddr`] canônico `libp2p` WebTransport contendo `/quic-v1/webtransport/certhash/.../p2p/<peer_id>`.
+    #[must_use]
+    pub fn webtransport_multiaddr(&self, udp_addr: SocketAddr, peer_id: PeerId) -> Multiaddr {
+        let mut addr = Multiaddr::empty();
+        match udp_addr.ip() {
+            IpAddr::V4(ip) => addr.push(Protocol::Ip4(ip)),
+            IpAddr::V6(ip) => addr.push(Protocol::Ip6(ip)),
+        }
+        addr.push(Protocol::Udp(udp_addr.port()));
+        addr.push(Protocol::QuicV1);
+        addr.push(Protocol::WebTransport);
+        addr.push(self.certhash.to_multiaddr_protocol());
+        addr.push(Protocol::P2p(peer_id));
+        addr
     }
 }
 
