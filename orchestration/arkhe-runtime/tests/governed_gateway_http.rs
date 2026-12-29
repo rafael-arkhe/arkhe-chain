@@ -22,7 +22,7 @@ use arkhe_kernel::governed_execution::{
 };
 use arkhe_runtime::governed_gateway::{
     router, ActivatePolicyRequest, GovernedExecuteRequest, GovernedExecuteResponse,
-    GovernedGatewayState,
+    GovernedGatewayState, MmrCounts,
 };
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
@@ -815,5 +815,167 @@ async fn http_gateway_enforces_trust_registry_v2_revocation_epoch_and_snapshot_t
         status_c,
         StatusCode::OK,
         "ativação com snapshot fresco na época >= 2 deve ser aceita: body={body_c}"
+    );
+}
+
+#[tokio::test]
+async fn governed_gateway_fails_closed_when_mmr_snapshot_lock_poisoned() {
+    let dir = TestTempDir::new("mmr-poisoned");
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let (state, app, dest_log) = build_gateway(dir.path(), Arc::clone(&clock));
+
+    // 1. Ativa política permitindo DraftDocument com revisão obrigatória.
+    let (bundle_v1, cand_v1) = build_policy_bundle(
+        1,
+        0x41,
+        None,
+        vec![WorkIntentType::DraftDocument],
+        vec![WorkIntentType::DraftDocument],
+        EXPIRES_AT,
+    );
+    let (act_status, act_body) = post_json(
+        &app,
+        "/v1/policies/activate",
+        Some(TOKEN),
+        &ActivatePolicyRequest {
+            bundle: bundle_v1,
+            candidate_bytes_hex: hex::encode(&cand_v1),
+        },
+    )
+    .await;
+    assert_eq!(act_status, StatusCode::OK, "ativação inicial: {act_body}");
+
+    // 2. Submete execução antes do envenenamento e confirma estado saudável do MMR.
+    let exec_req_ok = GovernedExecuteRequest {
+        policy_id: POLICY_ID.into(),
+        intent_type: WorkIntentType::DraftDocument,
+        target_hex: target_hex(),
+        request_key: "req-mmr-poison-ok".into(),
+        claimed_created_at: NOW,
+        action_input_hex: hex::encode(b"healthy-before-poison"),
+        context_refs_hex: vec![],
+        approval: None,
+    };
+    let (exec_status, exec_body) =
+        post_json(&app, "/v1/governed/execute", Some(TOKEN), &exec_req_ok).await;
+    assert_ne!(
+        exec_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "execução antes do envenenamento não deve retornar 503: {exec_body}"
+    );
+    let exec_resp: GovernedExecuteResponse = serde_json::from_value(exec_body).unwrap();
+    let receipt_leaf_hash = exec_resp.receipt.leaf_hash();
+    let effects_before_poison = count_external_effects(&dest_log);
+    assert!(state.mmr_root_and_count().is_ok());
+    assert!(state.prove_leaf(0).is_ok());
+    assert!(state.receipt_snapshot(&receipt_leaf_hash).is_some());
+    assert_eq!(state.mmr_counts().activation_events, 1);
+
+    let cp_req_ok = Request::builder()
+        .method("GET")
+        .uri("/v1/governed/checkpoint")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let cp_resp_ok = app.clone().oneshot(cp_req_ok).await.unwrap();
+    assert_eq!(cp_resp_ok.status(), StatusCode::OK);
+
+    // 3. Envenena o RwLock interno mmr_snapshot.
+    state.poison_mmr_snapshot_lock_for_test();
+
+    // 4. GET /v1/governed/checkpoint deve falhar fechado com 503 MMR_POISONED.
+    let cp_req_poisoned = Request::builder()
+        .method("GET")
+        .uri("/v1/governed/checkpoint")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let cp_resp_poisoned = app.clone().oneshot(cp_req_poisoned).await.unwrap();
+    let cp_status = cp_resp_poisoned.status();
+    let cp_bytes = to_bytes(cp_resp_poisoned.into_body(), 1_048_576)
+        .await
+        .unwrap();
+    let cp_body: Value = serde_json::from_slice(&cp_bytes).unwrap();
+    assert_eq!(
+        cp_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "checkpoint com MMR envenenado deve retornar 503: body={cp_body}"
+    );
+    assert_eq!(cp_body["code"], "MMR_POISONED");
+
+    // 5. POST /v1/governed/execute deve falhar fechado com 503 MMR_POISONED e 0 efeitos adicionais.
+    let exec_req_poisoned = GovernedExecuteRequest {
+        policy_id: POLICY_ID.into(),
+        intent_type: WorkIntentType::DraftDocument,
+        target_hex: target_hex(),
+        request_key: "req-mmr-poison-blocked".into(),
+        claimed_created_at: NOW,
+        action_input_hex: hex::encode(b"must-not-execute-when-poisoned"),
+        context_refs_hex: vec![],
+        approval: None,
+    };
+    let (exec_p_status, exec_p_body) = post_json(
+        &app,
+        "/v1/governed/execute",
+        Some(TOKEN),
+        &exec_req_poisoned,
+    )
+    .await;
+    assert_eq!(
+        exec_p_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "execute com MMR envenenado deve retornar 503: body={exec_p_body}"
+    );
+    assert_eq!(exec_p_body["code"], "MMR_POISONED");
+    assert_eq!(
+        count_external_effects(&dest_log),
+        effects_before_poison,
+        "nenhum efeito externo adicional pode ocorrer com mmr_snapshot envenenado"
+    );
+
+    // 6. POST /v1/policies/activate deve falhar fechado com 503 MMR_POISONED.
+    let prev_digest = candidate_digest(&cand_v1);
+    let (bundle_v2, cand_v2) = build_policy_bundle(
+        2,
+        0x42,
+        Some(&prev_digest),
+        vec![WorkIntentType::DraftDocument],
+        vec![],
+        EXPIRES_AT,
+    );
+    let (act_p_status, act_p_body) = post_json(
+        &app,
+        "/v1/policies/activate",
+        Some(TOKEN),
+        &ActivatePolicyRequest {
+            bundle: bundle_v2,
+            candidate_bytes_hex: hex::encode(&cand_v2),
+        },
+    )
+    .await;
+    assert_eq!(
+        act_p_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "activate com MMR envenenado deve retornar 503: body={act_p_body}"
+    );
+    assert_eq!(act_p_body["code"], "MMR_POISONED");
+
+    // 7. Getters de snapshot devem falhar fechado de forma segura (sem into_inner).
+    assert!(
+        state.mmr_root_and_count().is_err(),
+        "mmr_root_and_count deve retornar Err quando mmr_snapshot está envenenado"
+    );
+    assert!(
+        state.prove_leaf(0).is_err(),
+        "prove_leaf deve retornar Err quando mmr_snapshot está envenenado"
+    );
+    assert!(
+        state.receipt_snapshot(&receipt_leaf_hash).is_none(),
+        "receipt_snapshot deve retornar None quando mmr_snapshot está envenenado"
+    );
+    assert_eq!(
+        state.mmr_counts(),
+        MmrCounts::default(),
+        "mmr_counts deve retornar contagem zerada quando mmr_snapshot está envenenado"
     );
 }
