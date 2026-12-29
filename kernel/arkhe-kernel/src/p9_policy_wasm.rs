@@ -22,7 +22,7 @@ pub const EMBEDDED_P9_POLICY_WASM_BYTES: &[u8] =
 
 /// Digest SHA-256 pinado de `verification/artifacts/arkhe_policy_p9_spt_txn.wasm`.
 pub const PINNED_P9_POLICY_WASM_SHA256: &str =
-    "7dafe836e057f9b8d12e34c2e5f11ee64b7a0a4c8a799b4a63778ee26d97391a";
+    "6d481e665c548510bdac8687932f38c5bbc072324da31d4dc440cafa8b45ba6b";
 
 /// Versão ABI esperada de `arkhe_policy_p9_abi_version`.
 pub const EXPECTED_P9_WASM_ABI_VERSION: u64 = 1;

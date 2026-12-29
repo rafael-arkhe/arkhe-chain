@@ -12,7 +12,7 @@
 //! - [`SptTxnReceipt`] (RFC 8785 JCS + SHA-256);
 //! - Trait [`ScopeEnforcer`] e tipo canônico [`DeterministicScopeEnforcer`].
 
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -175,6 +175,166 @@ impl SignedStatusListSnapshot {
         snapshot.signature_hex = hex::encode(sig.to_bytes());
         snapshot
     }
+
+    /// Verifica assinatura Ed25519 (`verify_strict`), chave pinada do emissor,
+    /// frescor temporal, anti-rollback de sequência e ausência de revogação (`R-I35`).
+    pub fn verify_against_trust(
+        &self,
+        trusted_issuer_pubkey_hex: &str,
+        min_sequence: u64,
+        now: i64,
+        grant_id: &str,
+    ) -> Result<(), ScopeDenyReason> {
+        if self.list_id.is_empty()
+            || self.list_id.len() > 128
+            || self.list_id.trim() != self.list_id
+            || self.list_id.chars().any(char::is_control)
+        {
+            return Err(ScopeDenyReason::InvalidStatusListSnapshot {
+                detail: "list_id vazio ou com caracteres inválidos".to_string(),
+            });
+        }
+        if !is_valid_sha256_lower_hex(trusted_issuer_pubkey_hex) {
+            return Err(ScopeDenyReason::InvalidStatusListSnapshot {
+                detail: "chave pública pinada do emissor inválida".to_string(),
+            });
+        }
+        if self.issuer_pubkey_hex != trusted_issuer_pubkey_hex {
+            return Err(ScopeDenyReason::InvalidStatusListSnapshot {
+                detail: "issuer_pubkey_hex diverge da chave pública pinada na política".to_string(),
+            });
+        }
+        if self.sequence < min_sequence {
+            return Err(ScopeDenyReason::InvalidStatusListSnapshot {
+                detail: format!(
+                    "rollback detectado: sequence {} < min_status_list_sequence {}",
+                    self.sequence, min_sequence
+                ),
+            });
+        }
+        if self.expires_at <= self.issued_at || now < self.issued_at || now >= self.expires_at {
+            return Err(ScopeDenyReason::InvalidStatusListSnapshot {
+                detail: "snapshot da status-list fora da janela de validade".to_string(),
+            });
+        }
+        if !is_valid_ed25519_sig_lower_hex(&self.signature_hex) {
+            return Err(ScopeDenyReason::InvalidStatusListSnapshot {
+                detail: "signature_hex deve conter 128 caracteres hexadecimais minúsculos"
+                    .to_string(),
+            });
+        }
+
+        let pk_bytes = hex::decode(&self.issuer_pubkey_hex).map_err(|_| {
+            ScopeDenyReason::InvalidStatusListSnapshot {
+                detail: "falha ao decodificar issuer_pubkey_hex".to_string(),
+            }
+        })?;
+        let pk_arr: [u8; 32] =
+            pk_bytes
+                .try_into()
+                .map_err(|_| ScopeDenyReason::InvalidStatusListSnapshot {
+                    detail: "issuer_pubkey_hex não possui 32 bytes".to_string(),
+                })?;
+        let verifying_key = VerifyingKey::from_bytes(&pk_arr).map_err(|_| {
+            ScopeDenyReason::InvalidStatusListSnapshot {
+                detail: "chave pública Ed25519 inválida".to_string(),
+            }
+        })?;
+
+        let sig_bytes = hex::decode(&self.signature_hex).map_err(|_| {
+            ScopeDenyReason::InvalidStatusListSnapshot {
+                detail: "falha ao decodificar signature_hex".to_string(),
+            }
+        })?;
+        let sig_arr: [u8; 64] =
+            sig_bytes
+                .try_into()
+                .map_err(|_| ScopeDenyReason::InvalidStatusListSnapshot {
+                    detail: "signature_hex não possui 64 bytes".to_string(),
+                })?;
+        let signature = Signature::from_bytes(&sig_arr);
+        let payload = self.canonical_signing_payload();
+        verifying_key
+            .verify_strict(&payload, &signature)
+            .map_err(|_| ScopeDenyReason::InvalidStatusListSnapshot {
+                detail: "assinatura Ed25519 do snapshot da status-list inválida".to_string(),
+            })?;
+
+        if self.revoked_grants.contains(grant_id) {
+            return Err(ScopeDenyReason::GrantRevoked {
+                grant_id: grant_id.to_string(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+impl GrantTtlSpec {
+    /// Valida atenuação monotônica de TTL/expiração contra o grant pai e teto da política (`R-I34`).
+    pub fn validate(
+        &self,
+        evaluated_at_unix: i64,
+        delegation_depth: u32,
+        max_ttl_secs: Option<i64>,
+    ) -> Result<(), ScopeDenyReason> {
+        let Some(ttl) = self.expires_at.checked_sub(self.not_before) else {
+            return Err(ScopeDenyReason::NonMonotonicTtl {
+                detail: "overflow aritmético ao calcular TTL do grant".to_string(),
+            });
+        };
+        if ttl <= 0 {
+            return Err(ScopeDenyReason::NonMonotonicTtl {
+                detail: "expires_at deve ser estritamente maior que not_before".to_string(),
+            });
+        }
+        if evaluated_at_unix < self.not_before || evaluated_at_unix >= self.expires_at {
+            return Err(ScopeDenyReason::NonMonotonicTtl {
+                detail: "grant fora da janela temporal ativa".to_string(),
+            });
+        }
+        if let Some(max_ttl) = max_ttl_secs {
+            if max_ttl <= 0 || ttl > max_ttl {
+                return Err(ScopeDenyReason::NonMonotonicTtl {
+                    detail: format!("TTL {ttl}s excede max_ttl_secs {max_ttl}s da política"),
+                });
+            }
+        }
+        if delegation_depth > 0
+            && self.parent_expires_at.is_none()
+            && self.parent_ttl_secs.is_none()
+        {
+            return Err(ScopeDenyReason::NonMonotonicTtl {
+                detail: "delegação (delegation_depth > 0) exige limite temporal do grant pai"
+                    .to_string(),
+            });
+        }
+        if let Some(parent_exp) = self.parent_expires_at {
+            if self.expires_at > parent_exp {
+                return Err(ScopeDenyReason::NonMonotonicTtl {
+                    detail: format!(
+                        "expires_at {} excede parent_expires_at {}",
+                        self.expires_at, parent_exp
+                    ),
+                });
+            }
+        }
+        if let Some(parent_ttl) = self.parent_ttl_secs {
+            if parent_ttl <= 0 || ttl > parent_ttl {
+                return Err(ScopeDenyReason::NonMonotonicTtl {
+                    detail: format!("TTL {ttl}s excede parent_ttl_secs {parent_ttl}s"),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_valid_ed25519_sig_lower_hex(value: &str) -> bool {
+    value.len() == 128
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -450,6 +610,22 @@ impl ScopePolicy {
                 });
             }
         }
+        if let Some(max_ttl) = self.max_ttl_secs {
+            if max_ttl <= 0 {
+                return Err(ScopeDenyReason::InvalidPolicy {
+                    detail: "max_ttl_secs deve ser maior que zero".to_string(),
+                });
+            }
+        }
+        if let Some(ref pk) = self.trusted_status_list_pubkey_hex {
+            if !is_valid_sha256_lower_hex(pk) {
+                return Err(ScopeDenyReason::InvalidPolicy {
+                    detail:
+                        "trusted_status_list_pubkey_hex deve ser Ed25519 hex minúsculo (64 chars)"
+                            .to_string(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -654,6 +830,67 @@ fn resolve_scope_tier(request: &ScopeEvaluationRequest) -> Result<ScopeTier, Sco
     }
 }
 
+fn validate_r34_monotonic_ttl(
+    policy: &ScopePolicy,
+    request: &ScopeEvaluationRequest,
+) -> Result<(), ScopeDenyReason> {
+    match &request.grant_ttl {
+        Some(ttl_spec) => {
+            ttl_spec.validate(
+                request.evaluated_at_unix,
+                request.delegation_depth,
+                policy.max_ttl_secs,
+            )?;
+        }
+        None => {
+            if policy.max_ttl_secs.is_some() {
+                return Err(ScopeDenyReason::NonMonotonicTtl {
+                    detail: "política exige grant_ttl explícito para verificação monotônica"
+                        .to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_r35_status_list(
+    policy: &ScopePolicy,
+    request: &ScopeEvaluationRequest,
+) -> Result<(), ScopeDenyReason> {
+    if let Some(ref trusted_pk) = policy.trusted_status_list_pubkey_hex {
+        let Some(ref snapshot) = request.status_list_snapshot else {
+            return Err(ScopeDenyReason::MissingStatusListSnapshot);
+        };
+        let Some(ref grant_id) = request.grant_id else {
+            return Err(ScopeDenyReason::InvalidStatusListSnapshot {
+                detail: "grant_id obrigatório quando status-list está ativa".to_string(),
+            });
+        };
+        if grant_id.is_empty()
+            || grant_id.len() > 128
+            || grant_id.trim() != grant_id
+            || grant_id.chars().any(char::is_control)
+        {
+            return Err(ScopeDenyReason::InvalidStatusListSnapshot {
+                detail: "grant_id vazio ou com caracteres inválidos".to_string(),
+            });
+        }
+        snapshot.verify_against_trust(
+            trusted_pk,
+            policy.min_status_list_sequence,
+            request.evaluated_at_unix,
+            grant_id,
+        )?;
+    } else if request.status_list_snapshot.is_some() {
+        return Err(ScopeDenyReason::InvalidStatusListSnapshot {
+            detail: "snapshot de status-list fornecido sem chave pública pinada na política"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn evaluate_rules(
     policy: &ScopePolicy,
     request: &ScopeEvaluationRequest,
@@ -696,6 +933,16 @@ fn evaluate_rules(
             Some(tier),
             inverse_digest,
         );
+    }
+
+    // R-I34: atenuação monotônica de TTL em cadeias de delegação.
+    if let Err(err) = validate_r34_monotonic_ttl(policy, request) {
+        return (Err(err), Some(tier), inverse_digest);
+    }
+
+    // R-I35: verificação de revogação via snapshot assinado da status-list.
+    if let Err(err) = validate_r35_status_list(policy, request) {
+        return (Err(err), Some(tier), inverse_digest);
     }
 
     // R-I01..R-I03: deny_list avaliada ESTRITAMENTE antes de allow_list.
@@ -858,6 +1105,22 @@ pub(crate) fn verify_consumer_scope_outcome(
                 depth: request.delegation_depth,
                 max_depth: policy.max_delegation_depth,
             },
+            receipt: Some(receipt),
+        };
+    }
+
+    // R-I34: defesa em profundidade de TTL monotônico diretamente no consumidor/broker.
+    if let Err(reason) = validate_r34_monotonic_ttl(policy, request) {
+        return ConsumerScopeVerdict::Deny {
+            reason,
+            receipt: Some(receipt),
+        };
+    }
+
+    // R-I35: defesa em profundidade de revogação via status-list assinada no consumidor/broker.
+    if let Err(reason) = validate_r35_status_list(policy, request) {
+        return ConsumerScopeVerdict::Deny {
+            reason,
             receipt: Some(receipt),
         };
     }

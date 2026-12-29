@@ -1131,4 +1131,86 @@ async fn t_r_35_revoked_grant_and_invalid_status_list_rejected_fail_closed_in_br
     assert!(err_rollback.contains("R-I35"), "obtido: {err_rollback}");
 
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 5. Defesa em profundidade no broker: mesmo contra ScopeEnforcer permissivo,
+    //    o broker rejeita grant revogado (R-I35) e TTL não monotônico (R-I34).
+    struct PermissiveR34R35Enforcer;
+    impl ScopeEnforcer for PermissiveR34R35Enforcer {
+        fn evaluate(
+            &self,
+            policy: &ScopePolicy,
+            request: &ScopeEvaluationRequest,
+        ) -> ScopeEvaluationOutcome {
+            let receipt = SptTxnReceipt::build(SptTxnPayload {
+                schema_version: SPT_TXN_SCHEMA_VERSION.to_string(),
+                decision: ScopeDecisionKind::Allow,
+                reason_code: None,
+                principal: request.principal.clone(),
+                action: request.action.clone(),
+                target_scope: request.target_scope.clone(),
+                operation_id: request.operation_id.clone(),
+                scope_tier: request.scope_tier,
+                delegation_depth: request.delegation_depth,
+                max_delegation_depth: policy.max_delegation_depth,
+                inverse_action_digest: None,
+                provenance: request.provenance.clone().unwrap_or_else(valid_provenance),
+                evaluated_at_unix: request.evaluated_at_unix,
+            })
+            .expect("recibo sintético válido");
+            ScopeEvaluationOutcome {
+                decision: ScopeDecisionKind::Allow,
+                deny_reason: None,
+                receipt: Some(receipt),
+            }
+        }
+    }
+
+    let mut def_policy = nominal_policy();
+    def_policy.trusted_status_list_pubkey_hex =
+        Some(hex::encode(signing_key.verifying_key().to_bytes()));
+    def_policy.min_status_list_sequence = 5;
+    let (mut broker_def, calls_def) = build_broker(
+        &intent,
+        &worker,
+        &policy,
+        def_policy,
+        Arc::new(PermissiveR34R35Enforcer),
+    );
+    let err_def_r35 = broker_def
+        .execute_scoped(
+            &intent,
+            &worker,
+            &policy,
+            &evidence,
+            &proof,
+            &trust,
+            &ctx_revoked,
+        )
+        .await
+        .expect_err("broker deve rejeitar grant revogado mesmo contra enforcer permissivo");
+    assert!(err_def_r35.contains("R-I35"), "obtido: {err_def_r35}");
+
+    let mut ctx_bad_ttl = valid_scope_context();
+    ctx_bad_ttl.grant_id = Some("grant-active-035".to_string());
+    ctx_bad_ttl.status_list_snapshot = Some(revoked_snapshot);
+    ctx_bad_ttl.grant_ttl = Some(GrantTtlSpec {
+        not_before: 1_749_999_900,
+        expires_at: 1_750_000_900,
+        parent_expires_at: Some(1_750_000_500),
+        parent_ttl_secs: Some(600),
+    });
+    let err_def_r34 = broker_def
+        .execute_scoped(
+            &intent,
+            &worker,
+            &policy,
+            &evidence,
+            &proof,
+            &trust,
+            &ctx_bad_ttl,
+        )
+        .await
+        .expect_err("broker deve rejeitar TTL não monotônico mesmo contra enforcer permissivo");
+    assert!(err_def_r34.contains("R-I34"), "obtido: {err_def_r34}");
+    assert_eq!(calls_def.load(Ordering::SeqCst), 0);
 }
