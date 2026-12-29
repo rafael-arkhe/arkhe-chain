@@ -35,6 +35,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentManifest,
     MeasurementRecord,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 from arkhe_runtime.independent_assurance import (
     AGIValidationGate,
     AssuranceEvidenceBundle,
@@ -145,18 +146,11 @@ def _require_positive_finite_float(value: Any, field_name: str) -> float:
 
 
 def _require_hex64(value: Any, field_name: str) -> str:
-    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+    if not is_strict_hex(value, expected_len=64):
         raise ComputeLedgerAuditError(
-            f"Campo '{field_name}' deve ser SHA-256 hexadecimal minúsculo de 64 caracteres.",
+            f"Campo '{field_name}' deve ser SHA-256 hexadecimal minúsculo estrito de 64 caracteres.",
             reason=f"invalid_{field_name}",
         )
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
-        raise ComputeLedgerAuditError(
-            f"Campo '{field_name}' contém hexadecimal inválido.",
-            reason=f"invalid_{field_name}",
-        ) from exc
     return value
 
 
@@ -300,18 +294,11 @@ def _require_ood_strict_int(value: Any, field_name: str, *, min_value: int = 0) 
 
 
 def _require_ood_hex64(value: Any, field_name: str) -> str:
-    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+    if not is_strict_hex(value, expected_len=64):
         raise OodTraceVectorError(
-            f"Campo '{field_name}' deve ser SHA-256 hexadecimal minúsculo de 64 caracteres.",
+            f"Campo '{field_name}' deve ser SHA-256 hexadecimal minúsculo estrito de 64 caracteres.",
             reason=f"invalid_{field_name}",
         )
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
-        raise OodTraceVectorError(
-            f"Campo '{field_name}' contém hexadecimal inválido.",
-            reason=f"invalid_{field_name}",
-        ) from exc
     return value
 
 

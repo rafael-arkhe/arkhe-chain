@@ -6,6 +6,7 @@
 //! - `500 ms` (`ACTIVE_STOP_ESCALATION_NS`): escalation to `EStopState::ActiveStop`
 //! - `2 s`    (`CERTIFIED_DEENERGIZE_NS`): certified escalation to `EStopState::DeEnergized`
 
+use crate::hardware::decode_strict_ed25519_sig_hex;
 use arkhe_gate::WatchdogStage;
 use arkhe_kernel::kill_switch_model::{
     decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome, SafetyCallerRole,
@@ -337,10 +338,9 @@ impl LeashBeaconWatchdog {
             frame.ttl_ns,
             frame.revoke,
         );
-        let sig_bytes = hex::decode(frame.signature_hex.trim())
+        let sig_bytes = decode_strict_ed25519_sig_hex(&frame.signature_hex)
             .map_err(|_| LeashBeaconError::InvalidSignature)?;
-        let sig =
-            Signature::from_slice(&sig_bytes).map_err(|_| LeashBeaconError::InvalidSignature)?;
+        let sig = Signature::from_bytes(&sig_bytes);
         self.config
             .verifying_key
             .verify_strict(&digest, &sig)
@@ -386,6 +386,29 @@ impl LeashBeaconWatchdog {
         self.state = LeashBeaconState::Armed;
         self.frames_accepted = self.frames_accepted.saturating_add(1);
         Ok(LeashBeaconState::Armed)
+    }
+
+    /// Projeta o estado monotônico do beacon `LEASH` no instante `now_ns` sem mutar o estado em cache.
+    pub fn state_at(&self, now_ns: u64) -> LeashBeaconState {
+        if now_ns < self.last_observed_ns {
+            return LeashBeaconState::ClockFault;
+        }
+        if matches!(
+            self.state,
+            LeashBeaconState::Revoked | LeashBeaconState::ClockFault
+        ) {
+            return self.state;
+        }
+        match self.deadline_ns {
+            Some(deadline) if now_ns < deadline => LeashBeaconState::Armed,
+            _ => LeashBeaconState::Expired,
+        }
+    }
+
+    /// Avalia o estado monotônico do beacon `LEASH` em `now_ns` sem mutar o supervisor
+    /// (alias de `state_at` para leitura pura em caminhos de inspeção).
+    pub fn evaluate_at(&self, now_ns: u64) -> LeashBeaconState {
+        self.state_at(now_ns)
     }
 
     /// Avalia o estado monotônico atual do beacon `LEASH` em `now_ns`.
@@ -515,12 +538,29 @@ impl HierarchicalWatchdog {
         leash.reset_with_quorum_epoch(now_ns, quorum_epoch, initial_ttl_ns)
     }
 
-    /// Retorna o estado atual do beacon `LEASH` embutido.
+    /// Retorna o estado em cache do beacon `LEASH` embutido.
     pub fn leash_state(&self) -> LeashBeaconState {
         self.leash
             .as_ref()
             .map(LeashBeaconWatchdog::state)
             .unwrap_or(LeashBeaconState::Unconfigured)
+    }
+
+    /// Avalia imediatamente o estado monotônico do beacon `LEASH` em `now_ns`,
+    /// atualizando o estado interno sem aguardar o próximo tick periódico do watchdog.
+    pub fn evaluate_leash(&mut self, now_ns: u64) -> LeashBeaconState {
+        match self.leash.as_mut() {
+            Some(leash) => leash.evaluate(now_ns),
+            None => LeashBeaconState::Unconfigured,
+        }
+    }
+
+    /// Consulta o estado monotônico efetivo do beacon `LEASH` em `now_ns` sem mutar o watchdog.
+    pub fn leash_state_at(&self, now_ns: u64) -> LeashBeaconState {
+        match self.leash.as_ref() {
+            Some(leash) => leash.state_at(now_ns),
+            None => LeashBeaconState::Unconfigured,
+        }
     }
 
     pub fn thresholds(&self) -> WatchdogThresholds {
@@ -550,10 +590,7 @@ impl HierarchicalWatchdog {
     /// Evaluate elapsed time since the last heartbeat against the 10 ms / 500 ms / 2 s hierarchy
     /// and, when configured, enforce fail-closed `LEASH` beacon liveness.
     pub fn evaluate(&mut self, now_ns: u64) -> WatchdogEvaluation {
-        let leash_state = match self.leash.as_mut() {
-            Some(leash) => leash.evaluate(now_ns),
-            None => LeashBeaconState::Unconfigured,
-        };
+        let leash_state = self.evaluate_leash(now_ns);
 
         if now_ns < self.last_observed_ns
             || now_ns < self.last_heartbeat_ns
@@ -724,9 +761,39 @@ impl WatchdogArbitrator {
         Ok(state)
     }
 
-    /// Consulta o estado atual do beacon `LEASH` embutido no watchdog.
+    /// Consulta o estado em cache do beacon `LEASH` embutido no watchdog.
     pub fn leash_state(&self) -> LeashBeaconState {
         self.watchdog.leash_state()
+    }
+
+    /// Consulta o estado monotônico efetivo do beacon `LEASH` em `now_ns` sem mutar o árbitro.
+    pub fn leash_state_at(&self, now_ns: u64) -> LeashBeaconState {
+        self.watchdog.leash_state_at(now_ns)
+    }
+
+    /// Avalia imediatamente o estado monotônico do beacon `LEASH` em `now_ns` e escala
+    /// monotonicamente nível/estágio/E-stop sob falha.
+    /// Retorna `(leash_state, transitioned)` onde `transitioned` indica mudança em `stage` ou
+    /// `safety_state`.
+    pub fn evaluate_and_escalate_leash(&mut self, now_ns: u64) -> (LeashBeaconState, bool) {
+        let leash_state = self.watchdog.evaluate_leash(now_ns);
+        let prev_stage = self.stage;
+        let prev_state = self.safety_state;
+        match leash_state {
+            LeashBeaconState::ClockFault => {
+                self.escalate_level(WatchdogLevel::ClockFault);
+                self.escalate_stage(WatchdogStage::ActiveStop);
+                self.apply_estop_event(EStopEvent::TelemetryCorrupted);
+            }
+            LeashBeaconState::Revoked | LeashBeaconState::Expired => {
+                self.escalate_level(WatchdogLevel::CertifiedDeEnergized);
+                self.escalate_stage(WatchdogStage::DeEnergized);
+                self.apply_estop_event(EStopEvent::WatchdogTimeout2s);
+            }
+            LeashBeaconState::Unconfigured | LeashBeaconState::Armed => {}
+        }
+        let transitioned = self.stage != prev_stage || self.safety_state != prev_state;
+        (leash_state, transitioned)
     }
 
     /// Re-arma o beacon `LEASH` embutido após verificação de quórum físico `3/5`.
@@ -740,11 +807,12 @@ impl WatchdogArbitrator {
             .reset_leash_with_quorum(now_ns, epoch, initial_ttl_ns)
     }
 
+    /// Retorna `true` quando o beacon `LEASH` está não configurado ou armado em `now_ns`.
     #[inline]
-    fn is_leash_healthy(&self) -> bool {
-        !matches!(
-            self.watchdog.leash_state(),
-            LeashBeaconState::Expired | LeashBeaconState::Revoked | LeashBeaconState::ClockFault
+    pub fn is_leash_healthy_at(&self, now_ns: u64) -> bool {
+        matches!(
+            self.watchdog.leash_state_at(now_ns),
+            LeashBeaconState::Unconfigured | LeashBeaconState::Armed
         )
     }
 
@@ -861,7 +929,7 @@ impl WatchdogArbitrator {
             && self.stage == WatchdogStage::Nominal
             && self.is_onchain_fresh(now_ns)
             && ext_fresh
-            && self.is_leash_healthy()
+            && self.is_leash_healthy_at(now_ns)
     }
 
     /// Aplica um evento na máquina formal de E-stop mantendo a transição retornada.
@@ -902,7 +970,7 @@ impl WatchdogArbitrator {
                     || self.stage.as_u8() >= WatchdogStage::GuidedFalling.as_u8()
                     || !self.is_onchain_fresh(now_ns)
                     || !ext_fresh
-                    || !self.is_leash_healthy();
+                    || !self.is_leash_healthy_at(now_ns);
                 if !under_fault {
                     self.level = WatchdogLevel::Healthy;
                     self.stage = WatchdogStage::Nominal;

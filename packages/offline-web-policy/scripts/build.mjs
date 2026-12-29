@@ -60,6 +60,26 @@ for (const cssFile of readdirSync(STYLES_DIR)) {
   cpSync(join(STYLES_DIR, cssFile), join(DIST_FONTS_DIR, cssFile));
 }
 
+// Emite módulo ESM enxuto e browser-safe (sem dependências Node) para páginas estáticas.
+{
+  const { stripTypeScriptTypes } = await import("node:module");
+  const tsSource = readFileSync(join(SRC_DIR, "blob-download.ts"), "utf8");
+  const stripped = stripTypeScriptTypes(tsSource, { mode: "strip" });
+  const browserEsm =
+    stripped
+      .replace(/[ \t]+$/gm, "")
+      .replace(/[ \t]+([,)])/g, "$1")
+      .replace(/\(\s+([a-zA-Z_$][\w$]*)\s+\)/g, "($1)")
+      .replace(/const (\w+)[ \t]+=/g, "const $1 =")
+      .replace(/let (\w+)[ \t]+=/g, "let $1 =")
+      .replace(/let (\w+)[ \t]+;/g, "let $1;")
+      .replace(/\)\s+\{/g, ") {")
+      .replace(/\)[ \t]+=>/g, ") =>")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim() + "\n";
+  writeFileSync(join(DIST_DIR, "blob-download.browser.mjs"), browserEsm, "utf8");
+}
+
 const cliPath = join(DIST_DIR, "cli.js");
 if (existsSync(cliPath)) {
   chmodSync(cliPath, 0o755);

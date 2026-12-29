@@ -3169,13 +3169,19 @@ def test_m3_m6_rejects_whitespace_and_invalid_hex_in_receipt_log_and_pii_vault(
         decode_receipt_anchored_log,
     )
 
-    # 1. decode_receipt_anchored_log deve rejeitar whitespace interno (mesmo com 192 chars), maiúsculas e hex inválido.
+    # 1. decode_receipt_anchored_log deve aceitar hex minúsculo estrito e rejeitar whitespace interno, maiúsculas e hex inválido.
     valid_topics = [
         RECEIPT_ANCHORED_TOPIC0,
         "0x" + ("11" * 32),
         ZERO_BYTES32_HEX,
         "0x" + ("22" * 32),
     ]
+    valid_data_hex = "0x" + ("aa" * 32) + f"{1:064x}" + ("bb" * 32)
+    decoded_valid = decode_receipt_anchored_log({"topics": valid_topics, "data": valid_data_hex})
+    assert decoded_valid.sequence == 1
+    assert decoded_valid.chat_seed == "0x" + ("aa" * 32)
+    assert decoded_valid.mmr_root == "0x" + ("bb" * 32)
+
     bad_data_payloads = (
         "0x" + "aa" + (" " * 188) + "bb",
         "0x" + "aa" + ("\t" * 188) + "bb",
@@ -3213,10 +3219,12 @@ def test_m3_m6_rejects_whitespace_and_invalid_hex_in_receipt_log_and_pii_vault(
     orig_ct = str(wg._pii_envelopes[target_hash]["ciphertext_hex"])
 
     for bad_nonce in (
+        f" {orig_nonce} ",
         orig_nonce[:4] + "  " + orig_nonce[4:],
         orig_nonce[:2] + (" " * 20) + orig_nonce[-2:],
         orig_nonce.upper(),
         "zz" * 12,
+        "aa" * 8,
     ):
         wg._pii_envelopes[target_hash]["nonce_hex"] = bad_nonce
         with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:PII_ENVELOPE_CORRUPTION"):
@@ -3224,17 +3232,20 @@ def test_m3_m6_rejects_whitespace_and_invalid_hex_in_receipt_log_and_pii_vault(
     wg._pii_envelopes[target_hash]["nonce_hex"] = orig_nonce
 
     for bad_ct in (
+        f" {orig_ct} ",
         orig_ct[:4] + " " + orig_ct[4:],
         orig_ct[:4] + "\t\n" + orig_ct[4:],
         orig_ct.upper(),
         "zz" * 16,
+        "",
+        "abc",
     ):
         wg._pii_envelopes[target_hash]["ciphertext_hex"] = bad_ct
         with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:PII_ENVELOPE_CORRUPTION"):
             wg.read_subject_pii_payload(receipt_hash=target_hash, subject_id=subject_id)
     wg._pii_envelopes[target_hash]["ciphertext_hex"] = orig_ct
 
-    # 2b. Adulteração de subject_keys.json com whitespace, maiúsculas ou hex inválido deve falhar fechado no recovery.
+    # 2b. Adulteração de subject_keys.json com whitespace, maiúsculas, hex inválido ou não-string deve falhar fechado no recovery.
     keys_path = storage_dir / "subject_keys.json"
     original_keys_text = keys_path.read_text(encoding="utf-8")
     keys_obj = json.loads(original_keys_text)
@@ -3247,6 +3258,7 @@ def test_m3_m6_rejects_whitespace_and_invalid_hex_in_receipt_log_and_pii_vault(
         valid_dek_hex.upper(),
         "zz" * 32,
         "aa" * 16,
+        12345,
     ):
         tampered_keys = {
             "active_keys": {subject_hash: bad_dek},

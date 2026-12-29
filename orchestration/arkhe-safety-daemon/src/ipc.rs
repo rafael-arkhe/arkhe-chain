@@ -586,18 +586,53 @@ impl SafetyPlaneEngine {
             .watchdog_arbitrator
             .record_leash_beacon(now_ns, frame)?;
         if state == LeashBeaconState::Revoked {
-            let _ = self
+            let stop_res = self
                 .hardware_driver
                 .command_stop(HardwareStopCommand::SafeTorqueOff, "leash_beacon_revoked");
             self.invalidate_local_lease("leash_beacon_revoked");
+            let safety_state = inner.watchdog_arbitrator.safety_state();
+            let (action, code) = match stop_res {
+                Ok(()) => (
+                    format!(
+                        "leash_beacon:revoked:epoch={}:seq={}",
+                        frame.epoch, frame.seq
+                    ),
+                    "LEASH_BEACON_REVOKED".to_string(),
+                ),
+                Err(stop_err) => (
+                    format!(
+                        "leash_beacon:revoked:epoch={}:seq={}:stop_err={stop_err}",
+                        frame.epoch, frame.seq
+                    ),
+                    "FAIL_CLOSED_LEASH_REVOKED_STOP_ERROR".to_string(),
+                ),
+            };
+            self.emit_audit(
+                &mut inner,
+                SafetyAuditEvent {
+                    instance_id: String::new(),
+                    region_id: String::new(),
+                    correlation_id: String::new(),
+                    logical_clock: 0,
+                    monotonic_ns: now_ns,
+                    peer_uid: 0,
+                    peer_pid: None,
+                    role: SafetyCallerRole::ExternalSafetyOperator,
+                    action,
+                    code,
+                    safety_state,
+                    clamps_active: true,
+                },
+            );
         }
         Ok(state)
     }
 
-    /// Consulta o estado atual do beacon `LEASH` embutido no watchdog.
+    /// Consulta o estado monotônico efetivo do beacon `LEASH` embutido no watchdog.
     pub fn leash_state(&self) -> LeashBeaconState {
+        let now_ns = self.clock.now_ns();
         match self.inner.lock() {
-            Ok(inner) => inner.watchdog_arbitrator.leash_state(),
+            Ok(inner) => inner.watchdog_arbitrator.leash_state_at(now_ns),
             Err(_) => {
                 self.escalate_poisoned_lock();
                 LeashBeaconState::ClockFault
@@ -614,7 +649,7 @@ impl SafetyPlaneEngine {
         initial_ttl_ns: u64,
     ) -> Result<QuorumVerificationReceipt, String> {
         let receipt = quorum
-            .verify_certificate(cert, CustodianAction::RenewLeash)
+            .prepare_certificate(cert, CustodianAction::RenewLeash)
             .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
         let now_ns = self.clock.now_ns();
         let Ok(mut inner) = self.inner.lock() else {
@@ -625,6 +660,30 @@ impl SafetyPlaneEngine {
             .watchdog_arbitrator
             .reset_leash_with_quorum(now_ns, receipt.epoch, initial_ttl_ns)
             .map_err(|e| format!("FAIL_CLOSED_LEASH_RESET_REJECTED:{e}"))?;
+        quorum
+            .commit_epoch(receipt.epoch)
+            .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
+        let safety_state = inner.watchdog_arbitrator.safety_state();
+        self.emit_audit(
+            &mut inner,
+            SafetyAuditEvent {
+                instance_id: String::new(),
+                region_id: String::new(),
+                correlation_id: String::new(),
+                logical_clock: 0,
+                monotonic_ns: now_ns,
+                peer_uid: 0,
+                peer_pid: None,
+                role: SafetyCallerRole::ExternalSafetyOperator,
+                action: format!(
+                    "leash_beacon:quorum_rearmed:epoch={}:ttl_ns={initial_ttl_ns}",
+                    receipt.epoch
+                ),
+                code: "LEASH_BEACON_REARMED".into(),
+                safety_state,
+                clamps_active: true,
+            },
+        );
         Ok(receipt)
     }
 
@@ -890,6 +949,66 @@ impl SafetyPlaneEngine {
         receipt
     }
 
+    fn handle_leash_fault_side_effects(
+        &self,
+        inner: &mut SafetyPlaneInner,
+        leash_state: LeashBeaconState,
+        transitioned: bool,
+        now_ns: u64,
+    ) {
+        let (reason, code) = match leash_state {
+            LeashBeaconState::ClockFault => {
+                ("leash_beacon_clock_fault", "FAIL_CLOSED_LEASH_CLOCK_FAULT")
+            }
+            LeashBeaconState::Revoked => ("leash_beacon_revoked", "FAIL_CLOSED_LEASH_REVOKED"),
+            LeashBeaconState::Expired => ("leash_beacon_ttl_expired", "FAIL_CLOSED_LEASH_EXPIRED"),
+            LeashBeaconState::Unconfigured | LeashBeaconState::Armed => return,
+        };
+        if let Err(stop_err) = self
+            .hardware_driver
+            .command_stop(HardwareStopCommand::SafeTorqueOff, reason)
+        {
+            let safety_state = inner.watchdog_arbitrator.safety_state();
+            self.emit_audit(
+                inner,
+                SafetyAuditEvent {
+                    instance_id: String::new(),
+                    region_id: String::new(),
+                    correlation_id: String::new(),
+                    logical_clock: 0,
+                    monotonic_ns: now_ns,
+                    peer_uid: 0,
+                    peer_pid: None,
+                    role: SafetyCallerRole::ExternalSafetyOperator,
+                    action: format!("leash_beacon:{reason}:stop_err={stop_err}"),
+                    code: "FAIL_CLOSED_LEASH_STOP_ERROR".into(),
+                    safety_state,
+                    clamps_active: true,
+                },
+            );
+        }
+        self.invalidate_local_lease(reason);
+        if transitioned {
+            let state = inner.watchdog_arbitrator.safety_state();
+            self.emit_audit(
+                inner,
+                SafetyAuditEvent {
+                    instance_id: String::new(),
+                    region_id: String::new(),
+                    correlation_id: String::new(),
+                    logical_clock: 0,
+                    monotonic_ns: now_ns,
+                    peer_uid: 0,
+                    peer_pid: None,
+                    role: SafetyCallerRole::ExternalSafetyOperator,
+                    action: format!("leash_beacon:{reason}"),
+                    code: code.into(),
+                    safety_state: state,
+                    clamps_active: true,
+                },
+            );
+        }
+    }
     /// Portão unificado fail-closed de frescor de heartbeat (on-chain e externo) e de estado
     /// nominal do watchdog compartilhado por `PreDispatch` e `ActuatorCommand`.
     fn check_actuation_heartbeat_gate(
@@ -940,14 +1059,18 @@ impl SafetyPlaneEngine {
         if !onchain_fresh {
             return Err(ActuationHeartbeatRejection::OnchainHeartbeatExpired);
         }
+        let (leash_state, transitioned) = inner
+            .watchdog_arbitrator
+            .evaluate_and_escalate_leash(now_ns);
+        if matches!(
+            leash_state,
+            LeashBeaconState::Expired | LeashBeaconState::Revoked | LeashBeaconState::ClockFault
+        ) {
+            self.handle_leash_fault_side_effects(inner, leash_state, transitioned, now_ns);
+            return Err(ActuationHeartbeatRejection::WatchdogUnhealthy);
+        }
         if inner.watchdog_arbitrator.level() != WatchdogLevel::Healthy
             || inner.watchdog_arbitrator.stage() != WatchdogStage::Nominal
-            || matches!(
-                inner.watchdog_arbitrator.leash_state(),
-                LeashBeaconState::Expired
-                    | LeashBeaconState::Revoked
-                    | LeashBeaconState::ClockFault
-            )
         {
             return Err(ActuationHeartbeatRejection::WatchdogUnhealthy);
         }
@@ -1018,6 +1141,7 @@ impl SafetyPlaneEngine {
         let lease_ok = self.check_safety_lease().is_ok();
         match self.inner.lock() {
             Ok(inner) => {
+                let leash_ok = inner.watchdog_arbitrator.is_leash_healthy_at(now_ns);
                 let watchdog_ok = inner.watchdog_arbitrator.is_nominal_at(now_ns)
                     && !hw_estop
                     && !sto
@@ -1026,7 +1150,7 @@ impl SafetyPlaneEngine {
                 components.insert(
                     "safety_plane".to_string(),
                     arkhe_health::ComponentStatus::from_ready(
-                        !hw_estop && !audit_failed && lease_ok,
+                        !hw_estop && !audit_failed && lease_ok && leash_ok,
                     ),
                 );
                 components.insert(
@@ -2431,15 +2555,19 @@ impl SafetyPlaneEngine {
                     );
                     self.invalidate_local_lease("external_heartbeat_ttl_expired");
                 }
+                let leash_ok = inner.watchdog_arbitrator.is_leash_healthy_at(now_ns);
                 let lease_err = self.check_safety_lease().err();
                 let nominal = inner.watchdog_arbitrator.is_nominal_at(now_ns)
                     && onchain_fresh
                     && ext_hb_fresh
+                    && leash_ok
                     && lease_err.is_none();
                 let code = if !ext_hb_fresh {
                     "REJECTED_HEARTBEAT_TTL_EXPIRED".into()
                 } else if !onchain_fresh {
                     "FAIL_CLOSED_ONCHAIN_HEARTBEAT_EXPIRED".into()
+                } else if !leash_ok {
+                    "REJECTED_LEASH_EXPIRED".into()
                 } else if lease_err.is_some() {
                     "REJECTED_SAFETY_LEASE".into()
                 } else {

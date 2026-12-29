@@ -15,6 +15,7 @@ from urllib.error import URLError
 from urllib.parse import urlencode
 
 from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, AnchoredReceipt, keccak256_hex
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 from arkhe_runtime.http_egress import fetch_bounded_json
 
 VALID_HUMAN_DECISION_TYPES: frozenset[str] = frozenset(
@@ -29,12 +30,8 @@ def _normalize_bytes32(value: str | None) -> str:
     raw = str(value).strip().lower()
     if raw.startswith("0x"):
         raw = raw[2:]
-    if len(raw) == 64:
-        try:
-            bytes.fromhex(raw)
-            return "0x" + raw
-        except ValueError:
-            pass
+    if is_strict_hex(raw, expected_len=64):
+        return "0x" + raw
     return keccak256_hex(str(value).encode("utf-8"))
 
 
