@@ -371,3 +371,20 @@ def test_report_exposed_via_eval_harness_surface() -> None:
     assert isinstance(report, XuTgrNormativeReport)
     parsed = json.loads(report.to_canonical_json())
     assert parsed["checklist_item"] == "F-03"
+
+
+@pytest.mark.parametrize(
+    "bad_hex",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "0xaa" + (" " * 60) + "bb",
+        "A" * 64,
+    ],
+)
+def test_xu_tgr_is_valid_sha256_hex_rejects_whitespace_and_uppercase(bad_hex: str) -> None:
+    """Validador SHA-256 de xu_tgr_normative_generality deve rejeitar whitespace interno e hex maiúsculo."""
+    from arkhe_runtime.xu_tgr_normative_generality import _is_valid_sha256_hex
+
+    assert _is_valid_sha256_hex(bad_hex) is False

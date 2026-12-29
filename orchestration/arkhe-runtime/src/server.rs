@@ -3074,6 +3074,7 @@ async fn federated_work(
                 | FederationError::ReceiptVerificationFailed(_)
                 | FederationError::SeamS7PublicationFailed { .. }
                 | FederationError::SeamS7RevocationFailed { .. }
+                | FederationError::SeamS7CompensationFailed { .. }
                 | FederationError::SeamS7RevocationSlaExceeded { .. }
                 | FederationError::FleetOodReportFailed { .. } => StatusCode::SERVICE_UNAVAILABLE,
             };

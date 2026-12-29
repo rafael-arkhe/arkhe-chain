@@ -4965,29 +4965,47 @@ async fn test_l9_commit_publishes_seam_s7_authority_and_cascades_revocation() {
 }
 
 #[tokio::test]
-async fn test_seam_s7_not_published_when_containment_or_emergent_gate_rejects() {
-    use arkhe_lease_distributor::{keccak256_bytes, EvmJsonRpcSeamS7AuthorityPublisher};
+async fn test_seam_s7_compensating_revoke_on_containment_or_emergent_rejection() {
+    use arkhe_lease_distributor::{
+        keccak256_bytes, solidity_selector, EvmJsonRpcSeamS7AuthorityPublisher,
+        REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG, REVOKE_AUTHORITY_TOKEN_SIG,
+    };
     use arkhe_runtime::{
-        emergent_aggregator::{EmergentPolicyBudget, FleetEmergentEffectAggregator},
+        emergent_aggregator::{
+            EmergentPolicyBudget, FleetEmergentEffectAggregator, NdjsonCorrelatedAuditSink,
+        },
         federation::{EffectProfile, SeamS7EnvelopeConfig},
     };
     use axum::{extract::State, routing::post, Json, Router};
 
     #[derive(Clone)]
-    struct MockSeamS7RpcState {
+    struct MockCompensatingSeamS7RpcState {
         captured_calldata: Arc<Mutex<Vec<Vec<u8>>>>,
+        fail_next_revoke: Arc<AtomicBool>,
     }
 
     async fn handle_rpc(
-        State(state): State<MockSeamS7RpcState>,
+        State(state): State<MockCompensatingSeamS7RpcState>,
         Json(req): Json<serde_json::Value>,
     ) -> Json<serde_json::Value> {
         let req_id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        assert_eq!(method, "eth_sendTransaction");
         let data_hex = req["params"][0]["data"]
             .as_str()
             .expect("missing calldata in eth_sendTransaction");
         let raw = hex::decode(data_hex.strip_prefix("0x").unwrap_or(data_hex))
             .expect("valid hex calldata");
+        let sel_rev = solidity_selector(REVOKE_AUTHORITY_TOKEN_SIG);
+
+        if raw.starts_with(&sel_rev) && state.fail_next_revoke.load(Ordering::SeqCst) {
+            return Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32000, "message": "simulated SeamS7 compensating revoke revert" }
+            }));
+        }
+
         let idx = {
             let mut guard = state.captured_calldata.lock().unwrap();
             guard.push(raw);
@@ -5000,8 +5018,9 @@ async fn test_seam_s7_not_published_when_containment_or_emergent_gate_rejects() 
         }))
     }
 
-    let rpc_state = MockSeamS7RpcState {
+    let rpc_state = MockCompensatingSeamS7RpcState {
         captured_calldata: Arc::new(Mutex::new(Vec::new())),
+        fail_next_revoke: Arc::new(AtomicBool::new(false)),
     };
     let rpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rpc_addr = rpc_listener.local_addr().unwrap();
@@ -5013,10 +5032,16 @@ async fn test_seam_s7_not_published_when_containment_or_emergent_gate_rejects() 
     });
     let rpc_url = format!("http://{rpc_addr}/");
 
-    let (cfg, gateway_key, _cog_key, _ver_keys, _rt_key, _) = spawn_mesh(false, false).await;
+    let (mut cfg, gateway_key, _cog_key, _ver_keys, _rt_key, _) = spawn_mesh(false, false).await;
+    let audit_path = std::env::temp_dir().join(format!(
+        "arkhe-seam-s7-compensating-revoke-{}.ndjson",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&audit_path);
+    cfg.correlated_audit_path = Some(audit_path.clone());
 
-    let hw_profile = keccak256_bytes(b"arkhe-kvm-sgx-profile-l9-reject-v1");
-    let prereg_refutation_hash = keccak256_bytes(b"arkhe-prereg-refutation-l9-reject-v1");
+    let hw_profile = keccak256_bytes(b"arkhe-kvm-sgx-profile-compensating-v1");
+    let prereg_refutation_hash = keccak256_bytes(b"arkhe-prereg-refutation-compensating-v1");
     let envelope_cfg = SeamS7EnvelopeConfig {
         chain_id: 421_614,
         max_latency_ms: 250,
@@ -5032,30 +5057,6 @@ async fn test_seam_s7_not_published_when_containment_or_emergent_gate_rejects() 
         .expect("construir publicador SeamS7"),
     );
 
-    // Orçamento emergente L10 menor que o perfil de risco da intenção para forçar rejeição em L10
-    // após a aprovação pelo ContainmentGate no segundo caso.
-    let tight_aggregator = Arc::new(FleetEmergentEffectAggregator::new(EmergentPolicyBudget {
-        max_risk_e6: 500_000,
-        max_resource_e6: 500_000,
-        max_blast_radius_bps: 2_000,
-        max_clock_skew: 64,
-        ..EmergentPolicyBudget::default()
-    }));
-    let heavy_profile = EffectProfile {
-        risk_cost_e6: 900_000,
-        resource_delta_e6: 900_000,
-        blast_radius_bps: 3_500,
-    };
-
-    let coordinator = FederationCoordinator::try_new(cfg)
-        .unwrap()
-        .with_seam_s7_publisher(publisher)
-        .with_strict_seam_s7_publishing(true)
-        .with_seam_s7_envelope_config(envelope_cfg)
-        .with_seam_s7_prereg_refutation_hash(prereg_refutation_hash)
-        .with_emergent_aggregator(tight_aggregator)
-        .with_effect_profile(heavy_profile);
-
     let gate = test_gate();
     let store = InMemoryEvidenceStore::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
@@ -5069,16 +5070,24 @@ async fn test_seam_s7_not_published_when_containment_or_emergent_gate_rejects() 
     };
     let telemetry_sk = test_telemetry_signing_key();
     let telemetry_vk = telemetry_sk.verifying_key();
+    let sel_reg = solidity_selector(REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG);
+    let sel_rev = solidity_selector(REVOKE_AUTHORITY_TOKEN_SIG);
 
-    // Caso (a): Intenção válida em L9 rejeitada pelo ContainmentGate (regressão de safety_e6).
-    let mut intent_containment = signed_intent(&gateway_key, PROTOCOL_VERSION);
-    intent_containment.request_identity = vec![0xE1; 32];
-    sign_work_intent(&mut intent_containment, &gateway_key);
+    // 1. Rejeição no ContainmentGate deve disparar revogação compensatória Seam S7 e esvaziar o WAL ativo.
+    let audit_sink = Arc::new(NdjsonCorrelatedAuditSink::open(audit_path.clone()).unwrap());
+    let coordinator = FederationCoordinator::try_new(cfg.clone())
+        .unwrap()
+        .with_audit_sink(audit_sink.clone())
+        .with_seam_s7_publisher(publisher.clone())
+        .with_strict_seam_s7_publishing(true)
+        .with_seam_s7_envelope_config(envelope_cfg.clone())
+        .with_seam_s7_prereg_refutation_hash(prereg_refutation_hash);
+
+    let intent_containment = signed_intent(&gateway_key, PROTOCOL_VERSION);
     let mut payload_containment = valid_telemetry_payload(&intent_containment);
     payload_containment.next_safety_e6 = 700_000;
-    let telemetry_containment =
+    let bundle_containment =
         SignedHostTelemetryBundle::sign(payload_containment, &telemetry_sk).unwrap();
-
     let containment_err = coordinator
         .execute_federated_work(
             &gate,
@@ -5086,35 +5095,62 @@ async fn test_seam_s7_not_published_when_containment_or_emergent_gate_rejects() 
             &executor,
             &policy,
             intent_containment,
-            &telemetry_containment,
+            &bundle_containment,
             &telemetry_vk,
         )
         .await
-        .expect_err("ContainmentGate deve rejeitar regressão de safety_e6");
+        .expect_err("regressão de safety_e6 deve falhar no ContainmentGate");
     assert!(
         matches!(containment_err, FederationError::ContainmentRejected(_)),
-        "esperado ContainmentRejected, obtido: {containment_err:?}"
+        "esperado ContainmentRejected após revogação compensatória, obtido: {containment_err:?}"
     );
     assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
-    assert!(
-        rpc_state.captured_calldata.lock().unwrap().is_empty(),
-        "Seam S7 NÃO pode publicar registerAuthorityTokenWithEnvelope quando ContainmentGate rejeita"
-    );
     assert!(
         coordinator
             .active_seam_s7_authorities()
             .expect("listar autoridades Seam S7 ativas")
             .is_empty(),
-        "WalSeamS7AuthorityStore NÃO pode registrar autoridade ativa quando ContainmentGate rejeita"
+        "active_seam_s7_authorities() deve ficar vazio após revogação compensatória no ContainmentGate"
     );
+    {
+        let calls = rpc_state.captured_calldata.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            2,
+            "rejeição no ContainmentGate deve emitir register + revokeAuthorityToken compensatório"
+        );
+        assert_eq!(&calls[0][0..4], &sel_reg);
+        assert_eq!(&calls[1][0..4], &sel_rev);
+        assert_eq!(&calls[1][4..132], &calls[0][4..132]);
+    }
 
-    // Caso (b): Intenção válida em L9 e ContainmentGate, mas rejeitada pelo EmergentEffectAggregator (estouro L10).
+    // 2. Rejeição no EmergentEffectAggregator deve disparar revogação compensatória Seam S7 e esvaziar o WAL ativo.
+    let tight_aggregator = Arc::new(FleetEmergentEffectAggregator::new(EmergentPolicyBudget {
+        max_risk_e6: 500_000,
+        max_resource_e6: 500_000,
+        max_blast_radius_bps: 2_000,
+        max_clock_skew: 64,
+        ..EmergentPolicyBudget::default()
+    }));
+    let coord_emergent = FederationCoordinator::try_new(cfg.clone())
+        .unwrap()
+        .with_audit_sink(audit_sink.clone())
+        .with_seam_s7_publisher(publisher.clone())
+        .with_strict_seam_s7_publishing(true)
+        .with_seam_s7_envelope_config(envelope_cfg.clone())
+        .with_seam_s7_prereg_refutation_hash(prereg_refutation_hash)
+        .with_emergent_aggregator(tight_aggregator)
+        .with_effect_profile(EffectProfile {
+            risk_cost_e6: 900_000,
+            resource_delta_e6: 900_000,
+            blast_radius_bps: 3_500,
+        });
+
     let mut intent_emergent = signed_intent(&gateway_key, PROTOCOL_VERSION);
-    intent_emergent.request_identity = vec![0xE2; 32];
+    intent_emergent.request_identity = vec![0xD1; 32];
     sign_work_intent(&mut intent_emergent, &gateway_key);
     let telemetry_emergent = signed_host_telemetry(&intent_emergent, &telemetry_sk);
-
-    let emergent_err = coordinator
+    let emergent_err = coord_emergent
         .execute_federated_work(
             &gate,
             &store,
@@ -5125,28 +5161,76 @@ async fn test_seam_s7_not_published_when_containment_or_emergent_gate_rejects() 
             &telemetry_vk,
         )
         .await
-        .expect_err("EmergentEffectAggregator deve rejeitar estouro de orçamento emergente L10");
+        .expect_err("excesso de orçamento emergente deve falhar no EmergentEffectAggregator");
     assert!(
         matches!(
             emergent_err,
             FederationError::EmergentInvariantViolated { .. }
         ),
-        "esperado EmergentInvariantViolated, obtido: {emergent_err:?}"
+        "esperado EmergentInvariantViolated após revogação compensatória, obtido: {emergent_err:?}"
     );
     assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
     assert!(
-        rpc_state.captured_calldata.lock().unwrap().is_empty(),
-        "Seam S7 NÃO pode publicar registerAuthorityTokenWithEnvelope quando EmergentEffectAggregator rejeita"
-    );
-    assert!(
-        coordinator
+        coord_emergent
             .active_seam_s7_authorities()
             .expect("listar autoridades Seam S7 ativas")
             .is_empty(),
-        "WalSeamS7AuthorityStore NÃO pode registrar autoridade ativa quando EmergentEffectAggregator rejeita"
+        "active_seam_s7_authorities() deve ficar vazio após revogação compensatória no EmergentEffectAggregator"
     );
+    {
+        let calls = rpc_state.captured_calldata.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            4,
+            "rejeição no EmergentEffectAggregator deve emitir register + revokeAuthorityToken compensatório"
+        );
+        assert_eq!(&calls[2][0..4], &sel_reg);
+        assert_eq!(&calls[3][0..4], &sel_rev);
+        assert_eq!(&calls[3][4..132], &calls[2][4..132]);
+    }
+
+    // 3. Falha na própria revogação compensatória deve retornar SeamS7CompensationFailed e preservar o token no WAL para retry fail-closed.
+    rpc_state.fail_next_revoke.store(true, Ordering::SeqCst);
+    let mut intent_comp_fail = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_comp_fail.request_identity = vec![0xD2; 32];
+    sign_work_intent(&mut intent_comp_fail, &gateway_key);
+    let telemetry_comp_fail = signed_host_telemetry(&intent_comp_fail, &telemetry_sk);
+    let comp_err = coord_emergent
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_comp_fail,
+            &telemetry_comp_fail,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("falha na revogação compensatória deve retornar erro composto fail-closed");
+    assert!(
+        matches!(
+            comp_err,
+            FederationError::SeamS7CompensationFailed {
+                stage: "emergent_aggregation",
+                ..
+            }
+        ),
+        "esperado SeamS7CompensationFailed em emergent_aggregation, obtido: {comp_err:?}"
+    );
+    assert_eq!(
+        coord_emergent
+            .active_seam_s7_authorities()
+            .expect("listar autoridades Seam S7 ativas")
+            .len(),
+        1,
+        "token cuja revogação compensatória falhou deve permanecer ativo no WAL para retry fail-closed"
+    );
+    let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(audit_contents.contains("seam_s7_compensating_revocation"));
+    assert!(audit_contents.contains("SEAM_S7_COMPENSATION_FAILED"));
 
     rpc_server.abort();
+    let _ = std::fs::remove_file(&audit_path);
 }
 
 #[tokio::test]

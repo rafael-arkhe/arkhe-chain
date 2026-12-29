@@ -1793,13 +1793,95 @@ fn test_cloud_billing_analytics_scd2_and_mv_contracts() {
         );
     }
 
-    // 2. Paridade com config/migrations.lock.json (rls_tables + checksums SHA-256)
+    // 1d. Migração de endurecimento 20261228000014: revoga SELECT direto em mv_tenant_mrr_monthly,
+    //     ativa security_barrier na view, converte refresh para SECURITY DEFINER e expande coortes SCD2 via generate_series.
+    let harden_mig_name = "20261228000014_harden_revenue_analytics_rls_and_cohorts.sql";
+    let harden_mig_path = repo_root
+        .join("packaging/core/deploy/cloud/migrations")
+        .join(harden_mig_name);
+    let harden_mig_bytes = std::fs::read(&harden_mig_path).expect(
+        "migração 20261228000014_harden_revenue_analytics_rls_and_cohorts.sql deve existir",
+    );
+    let harden_mig_sql = String::from_utf8(harden_mig_bytes.clone())
+        .expect("migração de endurecimento SQL deve ser UTF-8 válido");
+    for token in [
+        "SET LOCAL lock_timeout",
+        "REVOKE ALL ON mv_tenant_mrr_monthly FROM PUBLIC, arkhe_cloud_billing_app",
+        "CREATE OR REPLACE VIEW v_tenant_mrr_monthly",
+        "security_invoker = false",
+        "security_barrier = true",
+        "WHERE tenant_id = arkhe_assert_tenant()",
+        "REVOKE ALL ON v_tenant_mrr_monthly FROM PUBLIC",
+        "GRANT SELECT ON v_tenant_mrr_monthly TO arkhe_cloud_billing_app",
+        "CREATE OR REPLACE FUNCTION arkhe_refresh_revenue_analytics_mvs()",
+        "SECURITY DEFINER",
+        "SET search_path = pg_catalog, public",
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv_tenant_mrr_monthly;",
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv_tenant_retention_cohort_monthly;",
+        "REVOKE ALL ON FUNCTION arkhe_refresh_revenue_analytics_mvs() FROM PUBLIC",
+        "GRANT EXECUTE ON FUNCTION arkhe_refresh_revenue_analytics_mvs() TO arkhe_cloud_billing_app",
+        "DROP MATERIALIZED VIEW IF EXISTS mv_tenant_retention_cohort_monthly",
+        "CREATE MATERIALIZED VIEW mv_tenant_retention_cohort_monthly",
+        "generate_series(",
+        "CREATE UNIQUE INDEX uq_mv_tenant_retention_cohort_monthly_pk",
+        "REVOKE ALL ON mv_tenant_retention_cohort_monthly FROM PUBLIC",
+        "GRANT SELECT ON mv_tenant_retention_cohort_monthly TO arkhe_cloud_billing_app",
+    ] {
+        assert!(
+            harden_mig_sql.contains(token),
+            "migração {harden_mig_name} deve conter cláusula obrigatória '{token}'"
+        );
+    }
+
+    // 1e. Migração 20261228000015: papel dedicado de refresh, isolamento total das MVs,
+    // RPC SECURITY DEFINER de MRR por tenant e expansão mensal SCD2 via generate_series.
+    let role_rpc_mig_name = "20261228000015_revenue_analytics_role_and_mrr_rpc.sql";
+    let role_rpc_mig_path = repo_root
+        .join("packaging/core/deploy/cloud/migrations")
+        .join(role_rpc_mig_name);
+    let role_rpc_mig_bytes = std::fs::read(&role_rpc_mig_path)
+        .expect("migração 20261228000015_revenue_analytics_role_and_mrr_rpc.sql deve existir");
+    let role_rpc_mig_sql = String::from_utf8(role_rpc_mig_bytes.clone())
+        .expect("migração role/RPC SQL deve ser UTF-8 válido");
+    for token in [
+        "SET LOCAL lock_timeout",
+        "arkhe_cloud_billing_analytics_refresh",
+        "NOLOGIN NOSUPERUSER NOBYPASSRLS",
+        "REVOKE ALL ON public.mv_tenant_mrr_monthly FROM PUBLIC, arkhe_cloud_billing_app",
+        "REVOKE ALL ON public.mv_tenant_retention_cohort_monthly FROM PUBLIC, arkhe_cloud_billing_app",
+        "DROP VIEW IF EXISTS public.v_tenant_mrr_monthly",
+        "CREATE OR REPLACE FUNCTION public.arkhe_query_tenant_mrr_monthly",
+        "SECURITY DEFINER",
+        "SET search_path = pg_catalog, public",
+        "arkhe_assert_tenant()",
+        "BETWEEN p_from AND p_to",
+        "generate_series(",
+        "REVOKE ALL ON FUNCTION public.arkhe_refresh_revenue_analytics_mvs() FROM PUBLIC, arkhe_cloud_billing_app",
+        "GRANT EXECUTE ON FUNCTION public.arkhe_refresh_revenue_analytics_mvs() TO arkhe_cloud_billing_analytics_refresh",
+    ] {
+        assert!(
+            role_rpc_mig_sql.contains(token),
+            "migração {role_rpc_mig_name} deve conter cláusula obrigatória '{token}'"
+        );
+    }
+
+    // 2. Paridade com config/migrations.lock.json (rls_roles + rls_tables + checksums SHA-256)
     let lock_path = repo_root.join("config/migrations.lock.json");
     let lock_json: Value = serde_json::from_str(
         &std::fs::read_to_string(&lock_path).expect("config/migrations.lock.json deve ser legível"),
     )
     .expect("config/migrations.lock.json deve ser JSON válido");
     let cloud_suite = &lock_json["suites"]["cloud-billing"];
+    let rls_roles: Vec<&str> = cloud_suite["rls_roles"]
+        .as_array()
+        .expect("cloud-billing.rls_roles deve ser array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        rls_roles.contains(&"arkhe_cloud_billing_analytics_refresh"),
+        "arkhe_cloud_billing_analytics_refresh deve constar em cloud-billing.rls_roles"
+    );
     let rls_tables: Vec<&str> = cloud_suite["rls_tables"]
         .as_array()
         .expect("cloud-billing.rls_tables deve ser array")
@@ -1831,6 +1913,22 @@ fn test_cloud_billing_analytics_scd2_and_mv_contracts() {
         actual_views_sha, expected_views_sha,
         "checksum SHA-256 da migração 20261228000013 deve coincidir com config/migrations.lock.json"
     );
+    let expected_harden_sha = cloud_suite["migrations"][harden_mig_name]
+        .as_str()
+        .expect("checksum da migração 20261228000014 deve estar selado em migrations.lock.json");
+    let actual_harden_sha = hex::encode(Sha256::digest(&harden_mig_bytes));
+    assert_eq!(
+        actual_harden_sha, expected_harden_sha,
+        "checksum SHA-256 da migração 20261228000014 deve coincidir com config/migrations.lock.json"
+    );
+    let expected_role_rpc_sha = cloud_suite["migrations"][role_rpc_mig_name]
+        .as_str()
+        .expect("checksum da migração 20261228000015 deve estar selado em migrations.lock.json");
+    let actual_role_rpc_sha = hex::encode(Sha256::digest(&role_rpc_mig_bytes));
+    assert_eq!(
+        actual_role_rpc_sha, expected_role_rpc_sha,
+        "checksum SHA-256 da migração 20261228000015 deve coincidir com config/migrations.lock.json"
+    );
 
     // 3. Contrato SQL explícito da camada de aplicação Rust em billing_pg.rs (escrita + leitura + refresh)
     assert!(SQL_SELECT_CURRENT_SUBSCRIPTION_SCD2.contains("dim_tenant_subscription_scd2"));
@@ -1843,7 +1941,11 @@ fn test_cloud_billing_analytics_scd2_and_mv_contracts() {
     assert!(SQL_INSERT_FACT_REVENUE_EVENT.contains("fact_billing_revenue_events"));
     assert!(SQL_INSERT_FACT_REVENUE_EVENT.contains("ON CONFLICT (tenant_id, event_id) DO NOTHING"));
     assert!(SQL_SELECT_SUBSCRIPTION_SCD2_HISTORY.contains("FROM dim_tenant_subscription_scd2"));
-    assert!(SQL_SELECT_TENANT_MRR_MONTHLY.contains("FROM v_tenant_mrr_monthly"));
+    assert!(SQL_SELECT_TENANT_MRR_MONTHLY.contains("FROM arkhe_query_tenant_mrr_monthly($1, $2)"));
+    assert!(
+        !SQL_SELECT_TENANT_MRR_MONTHLY.contains("v_tenant_mrr_monthly"),
+        "SQL_SELECT_TENANT_MRR_MONTHLY não deve mais depender da view legada v_tenant_mrr_monthly"
+    );
     assert!(SQL_SELECT_RETENTION_COHORT_MONTHLY.contains("FROM mv_tenant_retention_cohort_monthly"));
     assert_eq!(
         SQL_REFRESH_REVENUE_ANALYTICS_MVS,

@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -34,6 +33,7 @@ from usf_mvp.contracts import (
     USF_POLICY_ENGINE_ID,
     ErrorCode,
     UsfError,
+    strict_json_loads,
     verify_usf_schema_registry_digests,
 )
 from usf_mvp.rc4_canon_validator import serialize_rfc8785_jcs
@@ -735,8 +735,8 @@ def load_projection_from_json(path: Path) -> RepoContractProjection:
             details={"parity_code": ParityErrorCode.CONTRACT_FILE_MISSING.value},
         )
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = strict_json_loads(target.read_text(encoding="utf-8"))
+    except (OSError, UsfError) as exc:
         raise UsfError(
             ErrorCode.CONTRACT_MISMATCH,
             f"Falha ao analisar JSON da projeção contratual ({target}): {exc}",
@@ -900,8 +900,8 @@ def extract_arkhe_projection(
             details={"parity_code": ParityErrorCode.CONTRACT_FILE_MISSING.value},
         )
     try:
-        data = json.loads(contract_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        data = strict_json_loads(contract_path.read_text(encoding="utf-8"))
+    except (OSError, UsfError) as exc:
         raise UsfError(
             ErrorCode.CONTRACT_MISMATCH,
             f"Falha ao analisar {contract_path}: {exc}",

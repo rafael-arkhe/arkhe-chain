@@ -87,6 +87,7 @@ from arkhe_runtime.experiment_contract import (
     evaluate_harness_selection_round,
     verify_cognitive_prereg_contract,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_sha256_hex
 
 COGNITIVE_RUNTIME_INTEGRATION_VERSION = "arkhe.f3.cognitive-runtime-integration.v1"
 THIRD_PARTY_REPLICATION_GATE_VERSION = "arkhe.f3.third-party-replication-gate.v1"
@@ -1089,16 +1090,7 @@ class CandidateCycleResult:
 
 
 def _is_non_zero_hex64(value: Any) -> bool:
-    if not isinstance(value, str):
-        return False
-    norm = value.strip().lower()
-    if len(norm) != 64 or norm == "0" * 64:
-        return False
-    try:
-        bytes.fromhex(norm)
-    except ValueError:
-        return False
-    return True
+    return is_strict_sha256_hex(value) and value != "0" * 64
 
 
 def compute_replication_seeds_hash(manifest: ExperimentManifest) -> str:
@@ -1487,19 +1479,12 @@ def _require_non_empty_str(value: Any, field_name: str) -> str:
 def _require_hex64(
     value: Any, field_name: str, *, error_cls: type[Exception] = CognitivePipelineError
 ) -> str:
-    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+    if not is_strict_sha256_hex(value):
         raise error_cls(
             f"Campo '{field_name}' deve ser SHA-256 hexadecimal minúsculo de 64 caracteres.",
             reason=f"invalid_{field_name}",
         )
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
-        raise error_cls(
-            f"Campo '{field_name}' contém hexadecimal inválido.",
-            reason=f"invalid_{field_name}",
-        ) from exc
-    return value
+    return str(value)
 
 
 def _require_int(value: Any, field_name: str, *, min_value: int = 0) -> int:
