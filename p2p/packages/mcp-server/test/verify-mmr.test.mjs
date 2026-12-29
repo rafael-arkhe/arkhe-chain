@@ -600,3 +600,138 @@ test("verifyMmrTool and WASM verifier reject superseded AKG-MMR-v1 proof (MMR-NE
     "verifyMmrTool must reject MMR-NEG-004 (AKG-MMR-v1)"
   );
 });
+
+test("verifyMmrTool e verifyMmrConsistencyTool rejeitam fail-closed chaves JSON duplicadas (F0.1)", async () => {
+  const syntheticLeaves = [
+    "01".repeat(32),
+    "02".repeat(32),
+    "03".repeat(32),
+    "04".repeat(32),
+  ];
+
+  // 1. Inclusão válida gerada diretamente via WASM (controle positivo)
+  const generated = JSON.parse(
+    wasm.mmr_root_and_proof_json(JSON.stringify(syntheticLeaves), 1)
+  );
+  const validBundle = {
+    mmr_proof: {
+      profile: PROFILE_ID,
+      leaf: syntheticLeaves[1],
+      leaf_index: 1,
+      total_leaves: syntheticLeaves.length,
+      bagged_peak_hash: generated.root_hash_hex,
+      siblings: generated.inclusion_proof_hashes,
+      directions: generated.inclusion_proof_directions,
+    },
+    sealed_checkpoint: {
+      profile: PROFILE_ID,
+      total_leaves: syntheticLeaves.length,
+      bagged_peak_hash: generated.root_hash_hex,
+    },
+  };
+  const validBundleJson = JSON.stringify(validBundle);
+  assert.deepEqual(await verifyMmrTool(validBundleJson), {
+    valid: true,
+    baggedPeak: generated.root_hash_hex,
+  });
+
+  // 1a. Chave duplicada em `profile` (primeiro valor legado, segundo válido)
+  const dupProfileJson = validBundleJson.replace(
+    `"profile":"${PROFILE_ID}"`,
+    `"profile":"AKG-MMR-v1","profile":"${PROFILE_ID}"`
+  );
+  assert.deepEqual(
+    await verifyMmrTool(dupProfileJson),
+    { valid: false },
+    "verifyMmrTool deve rejeitar chave duplicada em profile"
+  );
+
+  // 1b. Chave duplicada em `profile` via escape Unicode (\u0070 == 'p')
+  const dupUnicodeProfileJson = validBundleJson.replace(
+    `"profile":"${PROFILE_ID}"`,
+    `"\\u0070rofile":"AKG-MMR-v1","profile":"${PROFILE_ID}"`
+  );
+  assert.deepEqual(
+    await verifyMmrTool(dupUnicodeProfileJson),
+    { valid: false },
+    "verifyMmrTool deve rejeitar chave duplicada equivalente após escape Unicode"
+  );
+
+  // 1c. Chave duplicada em `bagged_peak_hash` no sealed_checkpoint
+  const forgedRoot = flipFirstByteHex(generated.root_hash_hex);
+  const dupRootJson = validBundleJson.replace(
+    `"sealed_checkpoint":{"profile":"${PROFILE_ID}","total_leaves":${syntheticLeaves.length},"bagged_peak_hash":"${generated.root_hash_hex}"}`,
+    `"sealed_checkpoint":{"profile":"${PROFILE_ID}","total_leaves":${syntheticLeaves.length},"bagged_peak_hash":"${forgedRoot}","bagged_peak_hash":"${generated.root_hash_hex}"}`
+  );
+  assert.deepEqual(
+    await verifyMmrTool(dupRootJson),
+    { valid: false },
+    "verifyMmrTool deve rejeitar chave duplicada em bagged_peak_hash"
+  );
+
+  // 1d. Chave duplicada em `leaf` no mmr_proof
+  const forgedLeaf = flipFirstByteHex(syntheticLeaves[1]);
+  const dupLeafJson = validBundleJson.replace(
+    `"leaf":"${syntheticLeaves[1]}"`,
+    `"leaf":"${forgedLeaf}","leaf":"${syntheticLeaves[1]}"`
+  );
+  assert.deepEqual(
+    await verifyMmrTool(dupLeafJson),
+    { valid: false },
+    "verifyMmrTool deve rejeitar chave duplicada em leaf"
+  );
+
+  // 2. Consistência válida gerada diretamente via WASM (controle positivo)
+  const consistency = JSON.parse(
+    wasm.mmr_consistency_proof_json(JSON.stringify(syntheticLeaves), 2)
+  );
+  const validConsistencyBundle = {
+    consistency_proof: {
+      profile: PROFILE_ID,
+      old_size: 2,
+      new_size: syntheticLeaves.length,
+      old_peaks: consistency.old_peaks,
+      right_siblings: consistency.right_siblings,
+      new_peaks: consistency.new_peaks,
+    },
+    old_checkpoint: {
+      profile: PROFILE_ID,
+      total_leaves: 2,
+      bagged_peak_hash: consistency.old_root_hex,
+    },
+    new_checkpoint: {
+      profile: PROFILE_ID,
+      total_leaves: syntheticLeaves.length,
+      bagged_peak_hash: consistency.new_root_hex,
+    },
+  };
+  const validConsistencyJson = JSON.stringify(validConsistencyBundle);
+  assert.deepEqual(await verifyMmrConsistencyTool(validConsistencyJson), {
+    valid: true,
+    oldRoot: consistency.old_root_hex,
+    newRoot: consistency.new_root_hex,
+  });
+
+  // 2a. Chave duplicada em `profile` na prova de consistência
+  const dupConsProfileJson = validConsistencyJson.replace(
+    `"profile":"${PROFILE_ID}"`,
+    `"profile":"AKG-MMR-v1","profile":"${PROFILE_ID}"`
+  );
+  assert.deepEqual(
+    await verifyMmrConsistencyTool(dupConsProfileJson),
+    { valid: false },
+    "verifyMmrConsistencyTool deve rejeitar chave duplicada em profile"
+  );
+
+  // 2b. Chave duplicada em `bagged_peak_hash` no new_checkpoint
+  const forgedNewRoot = flipFirstByteHex(consistency.new_root_hex);
+  const dupConsRootJson = validConsistencyJson.replace(
+    `"new_checkpoint":{"profile":"${PROFILE_ID}","total_leaves":${syntheticLeaves.length},"bagged_peak_hash":"${consistency.new_root_hex}"}`,
+    `"new_checkpoint":{"profile":"${PROFILE_ID}","total_leaves":${syntheticLeaves.length},"bagged_peak_hash":"${forgedNewRoot}","bagged_peak_hash":"${consistency.new_root_hex}"}`
+  );
+  assert.deepEqual(
+    await verifyMmrConsistencyTool(dupConsRootJson),
+    { valid: false },
+    "verifyMmrConsistencyTool deve rejeitar chave duplicada em bagged_peak_hash"
+  );
+});
