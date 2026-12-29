@@ -37,6 +37,9 @@ pub const BLAKE3_DIGEST_BYTES: usize = 32;
 /// Limite padrão de payload cifrado por operação (16 MiB).
 pub const DEFAULT_MAX_STORAGE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Limite máximo de bytes aceito para respostas JSON de controle/RPC (IPFS Kubo e Lotus).
+pub const MAX_JSON_RESPONSE_BYTES: usize = crate::ipfs::MAX_CONTROL_RESPONSE_BYTES;
+
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MERKLE_NODE_DOMAIN: &[u8] = b"arkhe-p4-merkle-node-v1";
@@ -208,6 +211,27 @@ pub enum P4StorageError {
     /// Erro de transporte ou desserialização de resposta remota.
     #[error("FAIL_CLOSED: erro de transporte remoto: {0}")]
     Transport(String),
+}
+
+/// Converte erros *fail-closed* do `IpfsKuboClient` (`crate::Error`) para o contrato
+/// `P4StorageError` da porta `IpfsPinningClient`, preservando limites de tamanho,
+/// códigos HTTP e falhas de pinning.
+pub fn map_kubo_error(err: crate::Error, max_bytes: usize) -> P4StorageError {
+    match err {
+        crate::Error::TooLarge => P4StorageError::PayloadTooLarge { max_bytes },
+        crate::Error::HttpStatus(code) => P4StorageError::HttpStatus(code),
+        crate::Error::IpfsPinningFailed(reason) => P4StorageError::PinFailed(reason),
+        crate::Error::InvalidInput => {
+            P4StorageError::PinFailed("identificador CID ou entrada Kubo inválida".to_string())
+        }
+        crate::Error::AeadEncryptionFailed | crate::Error::AeadAuthenticationFailed => {
+            P4StorageError::AeadFailure
+        }
+        crate::Error::Timeout => {
+            P4StorageError::Transport("tempo limite excedido na comunicação com Kubo".to_string())
+        }
+        other => P4StorageError::Transport(other.to_string()),
+    }
 }
 
 /// Contrato de cliente de escrita, pinning e leitura autenticada em IPFS Kubo (`P2P-AC16`, `P2P-AC17`).
