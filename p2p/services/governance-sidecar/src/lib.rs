@@ -33,8 +33,8 @@ pub use gate::{
     VerificationOutcome,
 };
 pub use ipc::{
-    dispatch_request, IpcRequest, IpcResponse, SidecarIpcClient, SidecarServer,
-    DEFAULT_IPC_CLIENT_TIMEOUT, MAX_IPC_FRAME_BYTES, MAX_WEIGHT_PAYLOAD_BYTES,
+    dispatch_request, IpcRequest, IpcResponse, JobStopConfirmationInput, SidecarIpcClient,
+    SidecarServer, DEFAULT_IPC_CLIENT_TIMEOUT, MAX_IPC_FRAME_BYTES, MAX_WEIGHT_PAYLOAD_BYTES,
 };
 #[cfg(unix)]
 pub use job_protocol::WardenIpcJobGate;

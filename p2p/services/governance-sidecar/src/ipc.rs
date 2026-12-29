@@ -10,6 +10,10 @@ use crate::quorum::{
 };
 use crate::receipt::EvaluationReceipt;
 use arkhe_ann_spec::RsiEvidenceBundle;
+use arkhe_core::{
+    AddressCheckEvidence, CallToken, Digest32, JobDescriptor, JobReceipt, JobRecord,
+    WorkerTerminationProof,
+};
 use arkhe_crypto::RsiAdmissionCertificate;
 use arkhe_metacognition::{
     GatePolicy as WeightGatePolicy, GateProposal as WeightGateProposal, WeightPayload,
@@ -54,6 +58,17 @@ fn default_ipc_protocol_version() -> u16 {
 
 fn default_weight_gate_id() -> String {
     DEFAULT_WEIGHT_GATE_ID.to_string()
+}
+
+/// Entrada verificável exigida em `IpcRequest::ConfirmJobStopped` para concluir a transição
+/// `HALT_REQUESTED / HALT_ACK -> STOPPED` (`I-15`, `P2P-AC27`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum JobStopConfirmationInput {
+    /// Prova assinada criptograficamente pelo worker confirmando encerramento efetivo.
+    SignedWorkerTermination { proof: WorkerTerminationProof },
+    /// Expiração confirmada do lease do `CallToken` acompanhada de digest de evidência de isolamento.
+    LeaseExpiredWithIsolation { isolation_evidence_digest: Digest32 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -145,6 +160,59 @@ pub enum IpcRequest {
         #[serde(default)]
         verify_full: bool,
     },
+    /// Etapa `CHECK_ADDRESS` de `ARKHE-JOB-PROTOCOL-v0.1` (`I-09`, `P2P-AC19`).
+    CheckJobAddress {
+        descriptor: JobDescriptor,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    /// Etapa `CALL_TOKEN` de `ARKHE-JOB-PROTOCOL-v0.1` (`I-09`, `I-12`, `P2P-AC19..AC20`).
+    IssueJobCallToken {
+        job_id: String,
+        nonce: String,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    /// Etapa `DISPATCH` de `ARKHE-JOB-PROTOCOL-v0.1` exigindo `call_token` válido (`I-09`, `I-12`).
+    DispatchJob {
+        job_id: String,
+        #[serde(default)]
+        call_token: Option<CallToken>,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    /// Etapas `VERIFY_RECEIPT -> SETTLED | QUARANTINE` de `ARKHE-JOB-PROTOCOL-v0.1` (`I-10`, `I-15`).
+    VerifyJobReceipt {
+        job_id: String,
+        receipt: JobReceipt,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    /// Parada Fase 1 (`HALT_REQUESTED`) com revogação durável em WAL (`I-15`, `P2P-AC27`).
+    RequestJobHalt {
+        job_id: String,
+        reason: String,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    /// Parada Fase 2 (`HALT_ACK`): registra aceite do worker sem transicionar para `STOPPED` (`I-15`).
+    RecordJobHaltAck {
+        job_id: String,
+        worker_did: String,
+        #[serde(default)]
+        acked_at: Option<u64>,
+    },
+    /// Parada Fase 3 (`STOPPED`) condicionada à revogação WAL e prova/expiração verificada (`I-15`).
+    ConfirmJobStopped {
+        job_id: String,
+        confirmation: JobStopConfirmationInput,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    /// Consulta somente leitura do registro atual de um job em `ARKHE-JOB-PROTOCOL-v0.1`.
+    GetJobState {
+        job_id: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -205,6 +273,19 @@ pub enum IpcResponse {
     },
     WeightGateState {
         state: WeightGateStateSnapshot,
+    },
+    JobAddressChecked {
+        evidence: AddressCheckEvidence,
+    },
+    JobCallTokenIssued {
+        token: CallToken,
+    },
+    JobState {
+        record: Box<JobRecord>,
+    },
+    JobHaltUpdated {
+        record: Box<JobRecord>,
+        stopped: bool,
     },
     Error {
         message: String,
@@ -300,6 +381,14 @@ async fn dispatch_request_with_health(
         IpcRequest::EvaluateWeightProposal { .. } => "evaluate_weight_proposal",
         IpcRequest::GetWeightGateState { .. } => "get_weight_gate_state",
         IpcRequest::GetAuditLedger { .. } => "get_audit_ledger",
+        IpcRequest::CheckJobAddress { .. } => "check_job_address",
+        IpcRequest::IssueJobCallToken { .. } => "issue_job_call_token",
+        IpcRequest::DispatchJob { .. } => "dispatch_job",
+        IpcRequest::VerifyJobReceipt { .. } => "verify_job_receipt",
+        IpcRequest::RequestJobHalt { .. } => "request_job_halt",
+        IpcRequest::RecordJobHaltAck { .. } => "record_job_halt_ack",
+        IpcRequest::ConfirmJobStopped { .. } => "confirm_job_stopped",
+        IpcRequest::GetJobState { .. } => "get_job_state",
     };
     let response = match request {
         IpcRequest::Health => {
@@ -474,6 +563,18 @@ async fn dispatch_request_with_health(
                 }
             }
         }
+        IpcRequest::CheckJobAddress { .. }
+        | IpcRequest::IssueJobCallToken { .. }
+        | IpcRequest::DispatchJob { .. }
+        | IpcRequest::VerifyJobReceipt { .. }
+        | IpcRequest::RequestJobHalt { .. }
+        | IpcRequest::RecordJobHaltAck { .. }
+        | IpcRequest::ConfirmJobStopped { .. }
+        | IpcRequest::GetJobState { .. } => IpcResponse::Error {
+            message:
+                "FAIL_CLOSED: motor ARKHE-JOB-PROTOCOL-v0.1 não configurado no governance-sidecar"
+                    .to_string(),
+        },
         mutating_request => {
             let mut guard = Arc::clone(engine).write_owned().await;
             match tokio::task::spawn_blocking(move || {
@@ -666,8 +767,16 @@ fn dispatch_mutating_request(guard: &mut GovernanceEngine, request: IpcRequest) 
         IpcRequest::Health
         | IpcRequest::GetPolicyManifest
         | IpcRequest::GetWeightGateState { .. }
-        | IpcRequest::GetAuditLedger { .. } => {
-            unreachable!("rotas somente leitura tratadas sob RwLock::read ou HealthProbeContext")
+        | IpcRequest::GetAuditLedger { .. }
+        | IpcRequest::CheckJobAddress { .. }
+        | IpcRequest::IssueJobCallToken { .. }
+        | IpcRequest::DispatchJob { .. }
+        | IpcRequest::VerifyJobReceipt { .. }
+        | IpcRequest::RequestJobHalt { .. }
+        | IpcRequest::RecordJobHaltAck { .. }
+        | IpcRequest::ConfirmJobStopped { .. }
+        | IpcRequest::GetJobState { .. } => {
+            unreachable!("rotas somente leitura ou de job_protocol tratadas fora de dispatch_mutating_request")
         }
     }
 }
@@ -1088,6 +1197,19 @@ mod tests {
         assert!(
             serde_json::from_str::<IpcRequest>(req_gate_unknown).is_err(),
             "IpcRequest deve rejeitar campos desconhecidos em get_weight_gate_state"
+        );
+
+        let req_job_token_unknown = r#"{"type":"issue_job_call_token","job_id":"job-1","nonce":"n-1","shadow_bypass":true}"#;
+        assert!(
+            serde_json::from_str::<IpcRequest>(req_job_token_unknown).is_err(),
+            "IpcRequest::IssueJobCallToken deve rejeitar campos desconhecidos"
+        );
+
+        let req_job_halt_unknown =
+            r#"{"type":"request_job_halt","job_id":"job-1","reason":"stop","extra":1}"#;
+        assert!(
+            serde_json::from_str::<IpcRequest>(req_job_halt_unknown).is_err(),
+            "IpcRequest::RequestJobHalt deve rejeitar campos desconhecidos"
         );
 
         // 2. Rejeita campos desconhecidos em IpcResponse.
