@@ -7,6 +7,29 @@ import {
 } from "./blake3";
 
 export { blake3Hash, blake3Hex };
+export {
+  AEAD_ALG_XCHACHA20_POLY1305,
+  ENVELOPE_VERSION,
+  P4StorageError,
+  POLY1305_TAG_BYTES,
+  XCHACHA20_KEY_BYTES,
+  XCHACHA20_NONCE_BYTES,
+} from "./p4-storage";
+export type {
+  DealVerdict,
+  EncryptedStorageEnvelope,
+  FilecoinDealProof,
+  FilecoinDealQuery,
+  FilecoinProofVerifier,
+  IpfsPinningClient,
+  MerkleInclusionProof,
+  MerkleSide,
+  MerkleStep,
+  P4StorageErrorCode,
+  P4StorageErrorDetails,
+  PinReceipt,
+  PinStatus,
+} from "./p4-storage";
 
 /** Versão canônica CIDv1 compatível com `arkhe-omninode-client` em Rust. */
 export const CID_V1_VERSION = 1 as const;
