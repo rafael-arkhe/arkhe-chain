@@ -6,6 +6,7 @@ license.workspace = true
 description = "Fenced checkpoint resume boundary supporting Kind::Atomic and Kind::Journal recovery."
 
 [dependencies]
+arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true

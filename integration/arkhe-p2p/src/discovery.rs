@@ -1,19 +1,25 @@
 use crate::{EndpointPolicy, Error};
 use futures_util::{future::join_all, SinkExt, StreamExt};
 use nostr::Event;
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    fmt,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 use tokio_tungstenite::{
     client_async_tls_with_config,
     tungstenite::{protocol::WebSocketConfig, Message},
 };
 use url::Url;
 
-/// Guardião AACA F0.1 que percorre o valor JSON inteiro validando ausência de chaves
-/// duplicadas em qualquer nível de aninhamento (`HashSet<String>` escopado por objeto).
+/// Guardião F0.1 que percorre o documento JSON inteiro rejeitando chaves duplicadas
+/// em qualquer nível de aninhamento antes da materialização de `serde_json::Value`.
 struct DuplicateKeyGuard<'a>(&'a mut Option<String>);
 
-impl<'de> serde::de::DeserializeSeed<'de> for DuplicateKeyGuard<'_> {
+impl<'de> DeserializeSeed<'de> for DuplicateKeyGuard<'_> {
     type Value = ();
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
@@ -24,10 +30,10 @@ impl<'de> serde::de::DeserializeSeed<'de> for DuplicateKeyGuard<'_> {
     }
 }
 
-impl<'de> serde::de::Visitor<'de> for DuplicateKeyGuard<'_> {
+impl<'de> Visitor<'de> for DuplicateKeyGuard<'_> {
     type Value = ();
 
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("qualquer valor JSON válido sem chaves duplicadas")
     }
 
@@ -72,7 +78,7 @@ impl<'de> serde::de::Visitor<'de> for DuplicateKeyGuard<'_> {
 
     fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
     where
-        A: serde::de::SeqAccess<'de>,
+        A: SeqAccess<'de>,
     {
         while seq.next_element_seed(DuplicateKeyGuard(self.0))?.is_some() {}
         Ok(())
@@ -80,13 +86,13 @@ impl<'de> serde::de::Visitor<'de> for DuplicateKeyGuard<'_> {
 
     fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
     where
-        A: serde::de::MapAccess<'de>,
+        A: MapAccess<'de>,
     {
         let mut seen = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
             if !seen.insert(key.clone()) {
                 *self.0 = Some(key);
-                return Err(serde::de::Error::custom("chave JSON duplicada"));
+                return Err(de::Error::custom("chave JSON duplicada"));
             }
             map.next_value_seed(DuplicateKeyGuard(self.0))?;
         }
@@ -94,21 +100,58 @@ impl<'de> serde::de::Visitor<'de> for DuplicateKeyGuard<'_> {
     }
 }
 
-/// Decodifica um quadro JSON Nostr em modo estrito F0.1, rejeitando fail-closed
-/// chaves duplicadas em qualquer profundidade e bytes residuais.
-fn parse_strict_json_value(raw: &str) -> Result<Value, String> {
+/// Valida todos os `SocketAddr` retornados pela resolução DNS de um relay Nostr
+/// contra a política de egresso anti-SSRF (fail-closed se vazio ou qualquer IP bloqueado).
+pub fn validate_resolved_relay_addrs(
+    addrs: Vec<SocketAddr>,
+    policy: EndpointPolicy,
+) -> Result<Vec<SocketAddr>, Error> {
+    if addrs.is_empty() {
+        return Err(Error::InvalidInput);
+    }
+    for addr in &addrs {
+        if arkhe_core::egress::validate_outbound_ip(addr.ip(), policy.allow_cleartext_loopback)
+            .is_err()
+        {
+            return Err(Error::InvalidInput);
+        }
+    }
+    Ok(addrs)
+}
+
+/// Resolve o host de um relay Nostr via DNS explícito e valida todos os endereços
+/// resultantes antes da conexão TCP/TLS (mitigação anti-SSRF e anti-DNS-rebinding).
+pub async fn resolve_and_validate_relay_addrs(
+    relay: &Url,
+    policy: EndpointPolicy,
+) -> Result<Vec<SocketAddr>, Error> {
+    if !policy.allows(relay, true) {
+        return Err(Error::InvalidInput);
+    }
+    let host = relay.host_str().ok_or(Error::InvalidInput)?;
+    let port = relay.port_or_known_default().ok_or(Error::InvalidInput)?;
+    let ip_candidate = host.trim_start_matches('[').trim_end_matches(']');
+    let resolved: Vec<SocketAddr> = if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        tokio::net::lookup_host((host, port))
+            .await
+            .map_err(Error::Io)?
+            .collect()
+    };
+    validate_resolved_relay_addrs(resolved, policy)
+}
+
+/// Faz o parsing de um frame JSON recebido de relay Nostr em modo estrito F0.1,
+/// rejeitando chaves JSON duplicadas em qualquer nível antes da conversão para `nostr::Event`.
+pub fn parse_strict_relay_json(raw: &str) -> Result<Value, Error> {
     let mut duplicate_key = None;
     let mut deserializer = serde_json::Deserializer::from_str(raw);
-    let scan = serde::de::DeserializeSeed::deserialize(
-        DuplicateKeyGuard(&mut duplicate_key),
-        &mut deserializer,
-    );
-    if let Some(key) = duplicate_key {
-        return Err(format!("chave JSON duplicada (F0.1): {key}"));
+    let scan = DuplicateKeyGuard(&mut duplicate_key).deserialize(&mut deserializer);
+    if duplicate_key.is_some() || scan.is_err() || deserializer.end().is_err() {
+        return Err(Error::InvalidInput);
     }
-    scan.map_err(|err| err.to_string())?;
-    deserializer.end().map_err(|err| err.to_string())?;
-    serde_json::from_str::<Value>(raw).map_err(|err| err.to_string())
+    serde_json::from_str::<Value>(raw).map_err(|_| Error::InvalidInput)
 }
 
 #[derive(Clone, Debug)]
@@ -300,7 +343,7 @@ impl NostrDiscovery {
                 let Message::Text(text) = message else {
                     continue;
                 };
-                let Ok(value) = parse_strict_json_value(&text) else {
+                let Ok(value) = parse_strict_relay_json(&text) else {
                     result.rejected_events += 1;
                     continue;
                 };
