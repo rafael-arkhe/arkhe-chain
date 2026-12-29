@@ -41,6 +41,155 @@ pub use crate::libp2p_transport::{send_request, send_request_with_overlay, OMNIN
 /// Limite máximo de bytes por frame CBOR de requisição recebida via `libp2p`.
 pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
+/// Versão canônica do protocolo de handshake autenticado do Browser Node (`@arkhe/p2p-browser-sdk`).
+pub const BROWSER_HANDSHAKE_PROTOCOL_VERSION: &str = "arkhe-p2p-browser/1";
+
+/// Rota WebSocket canônica exposta pelo `omninode` para o handshake autenticado do Browser Node.
+pub const BROWSER_HANDSHAKE_PATH: &str = "/p2p/browser-handshake";
+
+const BROWSER_CHALLENGE_DOMAIN_SEPARATOR: &str = "arkhe-p2p-browser-challenge-v1";
+const BROWSER_HANDSHAKE_DOMAIN_SEPARATOR: &str = "arkhe-p2p-browser-handshake-v1";
+const BROWSER_RECEIPT_DOMAIN_SEPARATOR: &str = "arkhe-p2p-browser-receipt-v1";
+
+/// Mensagem inicial enviada pelo Browser Node no handshake autenticado (`/p2p/browser-handshake`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RelayHelloMessage {
+    pub protocol_version: String,
+    pub client_role: String,
+    pub did: String,
+    pub public_key_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+}
+
+/// Desafio assinado em Ed25519 emitido pelo `omninode` com seu `PeerId` real.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RelayHandshakeChallenge {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub relay_id: String,
+    pub relay_peer_id: String,
+    pub relay_public_key_hex: String,
+    pub nonce: String,
+    pub issued_at: String,
+    pub expires_at: String,
+    pub challenge_signature_hex: String,
+}
+
+/// Resposta de autenticação assinada pela chave Ed25519 não-extraível do Browser Node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RelayAuthenticateMessage {
+    pub did: String,
+    pub nonce: String,
+    pub signature_hex: String,
+}
+
+/// Recibo de autenticação assinado em Ed25519 pelo `omninode` contendo apenas peers verificados.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RelayHandshakeReceipt {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub relay_id: String,
+    pub relay_peer_id: String,
+    pub relay_public_key_hex: String,
+    pub session_id: String,
+    pub nonce: String,
+    pub client_did: String,
+    pub active_transport: String,
+    pub verified_peer_ids: Vec<String>,
+    pub verified_peer_count: usize,
+    pub server_time: String,
+    pub receipt_signature_hex: String,
+}
+
+/// Erro estruturado fail-closed retornado pelo `omninode` durante o handshake WebSocket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RelayHandshakeErrorMessage {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub code: String,
+    pub message: String,
+}
+
+/// Envelope de mensagens enviadas pelo Browser Node ao `omninode`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum BrowserHandshakeInbound {
+    Hello(RelayHelloMessage),
+    Authenticate(RelayAuthenticateMessage),
+    #[serde(rename = "signed-frame")]
+    SignedFrame {
+        #[serde(rename = "frameType")]
+        frame_type: String,
+        did: String,
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "sentAt")]
+        sent_at: String,
+        #[serde(rename = "payloadBase64")]
+        payload_base64: String,
+        #[serde(rename = "signatureHex")]
+        signature_hex: String,
+    },
+}
+
+/// Constrói o transcript canônico assinado pela chave Ed25519 do relay em [`RelayHandshakeChallenge`].
+#[must_use]
+pub fn build_browser_challenge_transcript(
+    relay_peer_id: &str,
+    relay_public_key_hex: &str,
+    client_did: &str,
+    nonce: &str,
+    issued_at: &str,
+    expires_at: &str,
+) -> Vec<u8> {
+    format!(
+        "{BROWSER_CHALLENGE_DOMAIN_SEPARATOR}\nrelayPeerId={relay_peer_id}\nrelayPublicKeyHex={relay_public_key_hex}\nclientDid={client_did}\nnonce={nonce}\nissuedAt={issued_at}\nexpiresAt={expires_at}"
+    )
+    .into_bytes()
+}
+
+/// Constrói o transcript canônico assinado pela chave Ed25519 do Browser Node em [`RelayAuthenticateMessage`].
+#[must_use]
+pub fn build_browser_handshake_transcript(
+    relay_url: &str,
+    relay_id: &str,
+    did: &str,
+    nonce: &str,
+    issued_at: &str,
+    expires_at: &str,
+) -> Vec<u8> {
+    format!(
+        "{BROWSER_HANDSHAKE_DOMAIN_SEPARATOR}\nrelayUrl={relay_url}\nrelayId={relay_id}\ndid={did}\nnonce={nonce}\nissuedAt={issued_at}\nexpiresAt={expires_at}"
+    )
+    .into_bytes()
+}
+
+/// Constrói o transcript canônico assinado pela chave Ed25519 do relay em [`RelayHandshakeReceipt`].
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn build_browser_receipt_transcript(
+    relay_peer_id: &str,
+    session_id: &str,
+    client_did: &str,
+    nonce: &str,
+    active_transport: &str,
+    verified_peer_ids: &[String],
+    verified_peer_count: usize,
+    server_time: &str,
+) -> Vec<u8> {
+    let peers_csv = verified_peer_ids.join(",");
+    format!(
+        "{BROWSER_RECEIPT_DOMAIN_SEPARATOR}\nrelayPeerId={relay_peer_id}\nsessionId={session_id}\nclientDid={client_did}\nnonce={nonce}\nactiveTransport={active_transport}\nverifiedPeerIds={peers_csv}\nverifiedPeerCount={verified_peer_count}\nserverTime={server_time}"
+    )
+    .into_bytes()
+}
+
 /// Capacidade padrão do canal limitado `mpsc` do ator de commit.
 const DEFAULT_COMMIT_CHANNEL_CAPACITY: usize = 256;
 
