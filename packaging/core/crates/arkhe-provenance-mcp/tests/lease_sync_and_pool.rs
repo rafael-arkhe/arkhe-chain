@@ -256,6 +256,7 @@ async fn connect_test_pg() -> Option<sqlx::PgPool> {
         acquire_timeout: Duration::from_millis(500),
         idle_timeout: Duration::from_secs(60),
         max_lifetime: Duration::from_secs(300),
+        runtime_env: None,
     };
     Some(
         cfg.build_options()
@@ -1107,6 +1108,7 @@ async fn billing_loops_bound_db_concurrency_without_pool_starvation() {
         acquire_timeout: Duration::from_millis(500),
         idle_timeout: Duration::from_secs(60),
         max_lifetime: Duration::from_secs(300),
+        runtime_env: None,
     };
     let pool = cfg
         .build_options()

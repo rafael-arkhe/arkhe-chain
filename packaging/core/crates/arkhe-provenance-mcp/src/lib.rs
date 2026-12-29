@@ -709,14 +709,15 @@ pub struct VerifyRequest {
     pub workload_identity: Option<WorkloadIdentity>,
 }
 
-/// PostgreSQL connection pool configuration with safe production defaults,
-/// overridable via environment variables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Configuração do pool de conexões PostgreSQL com padrões seguros para produção,
+/// sobrescrevíveis via variáveis de ambiente.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgPoolConfig {
     pub max_connections: u32,
     pub acquire_timeout: std::time::Duration,
     pub idle_timeout: std::time::Duration,
     pub max_lifetime: std::time::Duration,
+    pub runtime_env: Option<String>,
 }
 
 impl Default for PgPoolConfig {
@@ -726,6 +727,7 @@ impl Default for PgPoolConfig {
             acquire_timeout: std::time::Duration::from_secs(5),
             idle_timeout: std::time::Duration::from_secs(300),
             max_lifetime: std::time::Duration::from_secs(1800),
+            runtime_env: None,
         }
     }
 }
@@ -774,12 +776,25 @@ impl PgPoolConfig {
             "ARKHE_PG_MAX_LIFETIME_SECS",
             defaults.max_lifetime,
         );
+        let runtime_env = ["ARKHE_ENV", "APP_ENV", "ENV"].into_iter().find_map(|key| {
+            lookup(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        });
         Self {
             max_connections,
             acquire_timeout: std::time::Duration::from_secs(acquire_timeout_secs),
             idle_timeout: std::time::Duration::from_secs(idle_timeout_secs),
             max_lifetime: std::time::Duration::from_secs(max_lifetime_secs),
+            runtime_env,
         }
+    }
+
+    /// Define explicitamente o ambiente de execução (`ARKHE_ENV`) para validação
+    /// determinística de `DATABASE_URL` sem mutar variáveis de ambiente globais.
+    pub fn with_runtime_env(mut self, env: impl Into<String>) -> Self {
+        self.runtime_env = Some(env.into());
+        self
     }
 
     pub fn build_options(&self) -> PgPoolOptions {
@@ -853,6 +868,83 @@ mod pg_pool_config_tests {
         let precedence = PgPoolConfig::from_lookup(|k| both.get(k).map(|v| (*v).to_string()));
         assert_eq!(precedence.max_connections, 12);
     }
+
+    #[test]
+    fn rejects_staging_url_in_production_env() {
+        let cfg = PgPoolConfig::default().with_runtime_env("production");
+        for (url, expected_marker) in [
+            (
+                "postgres://arkhe:secret@pg-staging.arkhe.internal:5432/arkhe_staging",
+                "staging",
+            ),
+            (
+                "postgres://arkhe:secret@pg-homolog.arkhe.internal:5432/arkhe",
+                "homolog",
+            ),
+            (
+                "postgres://arkhe:secret@pg-preprod.arkhe.internal:5432/arkhe",
+                "preprod",
+            ),
+            (
+                "postgres://arkhe:secret@pg-dev.arkhe.internal:5432/arkhe_dev",
+                "dev",
+            ),
+        ] {
+            let err = cfg.connect_options(url).expect_err(&format!(
+                "production deve rejeitar URL não produtiva fail-closed: {url}"
+            ));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("FAIL_CLOSED") && msg.contains(expected_marker),
+                "erro esperado com FAIL_CLOSED e marcador '{expected_marker}', obtido: {msg}"
+            );
+        }
+
+        let prod_opts = cfg
+            .connect_options("postgres://arkhe:secret@arkhe-postgres-pooler-rw:6432/arkhe")
+            .expect("URL produtiva válida deve ser aceita em production");
+        assert!(
+            format!("{prod_opts:?}").contains("statement_cache_capacity: 0"),
+            "PgConnectOptions deve preservar statement_cache_capacity: 0, obtido: {prod_opts:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_production_url_in_staging_env() {
+        let cfg = PgPoolConfig::default().with_runtime_env("staging");
+        let err = cfg
+            .connect_options("postgres://arkhe:secret@pg-prod.arkhe.internal:5432/arkhe_prod")
+            .expect_err("staging deve rejeitar URL produtiva fail-closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("FAIL_CLOSED") && msg.contains("prod"),
+            "erro esperado com FAIL_CLOSED e marcador 'prod', obtido: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_if_configured_fails_closed_before_connecting_on_env_mismatch() {
+        let cfg = PgPoolConfig {
+            acquire_timeout: std::time::Duration::from_millis(200),
+            ..PgPoolConfig::default()
+        }
+        .with_runtime_env("production");
+        let err = connect_if_configured_with(
+            Some("postgres://arkhe:secret@127.0.0.1:1/arkhe_staging"),
+            cfg,
+        )
+        .await
+        .expect_err("connect_if_configured deve falhar fechado antes de conectar");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("FAIL_CLOSED"),
+            "erro deve originar da guarda fail-closed antes de tentar conexão TCP, obtido: {msg}"
+        );
+        assert!(
+            !msg.contains("PostgreSQL did not connect"),
+            "não deve tentar abrir conexão TCP quando há incompatibilidade de ambiente: {msg}"
+        );
+    }
 }
 
 pub async fn connect_if_configured() -> anyhow::Result<Option<PgPool>> {
@@ -860,10 +952,20 @@ pub async fn connect_if_configured() -> anyhow::Result<Option<PgPool>> {
         Ok(url) if !url.is_empty() => url,
         _ => return Ok(None),
     };
-    let pool_cfg = PgPoolConfig::from_env();
-    let connect_opts = pool_cfg
-        .connect_options(&url)
-        .map_err(|error| anyhow::anyhow!("DATABASE_URL is invalid for PostgreSQL: {error}"))?;
+    connect_if_configured_with(Some(&url), PgPoolConfig::from_env()).await
+}
+
+pub async fn connect_if_configured_with(
+    database_url: Option<&str>,
+    pool_cfg: PgPoolConfig,
+) -> anyhow::Result<Option<PgPool>> {
+    let url = match database_url {
+        Some(url) if !url.is_empty() => url,
+        _ => return Ok(None),
+    };
+    let connect_opts = pool_cfg.connect_options(url).map_err(|error| {
+        anyhow::anyhow!("DATABASE_URL inválida ou incompatível com ARKHE_ENV: {error}")
+    })?;
     let pool = pool_cfg
         .build_options()
         .connect_with(connect_opts)
