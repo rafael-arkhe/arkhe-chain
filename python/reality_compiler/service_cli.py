@@ -14,6 +14,7 @@ import importlib
 import json
 import math
 import sys
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -807,6 +808,7 @@ class Wave1DynamicBackend:
                 details={"is_synthetic": True, "epistemic_category": "OBSERVATION"},
             )
 
+        normalized_source = source_id.strip()
         observed_at = payload.get("observed_at_utc")
         observation_id = payload.get("observation_id")
         if observation_id is not None and (
@@ -815,13 +817,43 @@ class Wave1DynamicBackend:
             raise InvalidPayloadError("Campo opcional 'observation_id' deve ser string não vazia.")
 
         if self._observation_gateway is not None and self._epistemic_parser is not None:
+            resolved_obs_id = (
+                observation_id.strip()
+                if observation_id is not None
+                else f"obs:{normalized_source}:{uuid.uuid4().hex[:16]}"
+            )
+            effective_observed_at = observed_at
+            if observation_id is not None and effective_observed_at is None:
+                try:
+                    existing = self._observation_gateway.get_record(resolved_obs_id)
+                except Exception:  # noqa: BLE001
+                    existing = None
+                if (
+                    existing is not None
+                    and self._ir_mod is not None
+                    and hasattr(self._ir_mod, "sha256_jcs_digest")
+                    and hasattr(self._ir_mod, "canonicalize_jcs")
+                ):
+                    try:
+                        candidate_digest = self._ir_mod.sha256_jcs_digest(raw_data)
+                        candidate_meta_jcs = self._ir_mod.canonicalize_jcs(metadata or {})
+                    except Exception:  # noqa: BLE001
+                        candidate_digest = None
+                        candidate_meta_jcs = None
+                    if (
+                        existing.source_id == normalized_source
+                        and existing.raw_digest_sha256 == candidate_digest
+                        and existing.metadata_jcs == candidate_meta_jcs
+                    ):
+                        effective_observed_at = existing.observed_at_utc
+
             try:
                 record = self._observation_gateway.ingest(
-                    source_id=source_id.strip(),
+                    source_id=normalized_source,
                     payload=raw_data,
-                    observed_at_utc=observed_at,
+                    observed_at_utc=effective_observed_at,
                     metadata=metadata,
-                    observation_id=observation_id,
+                    observation_id=resolved_obs_id,
                 )
                 self._epistemic_parser.parse_node(
                     node_id=record.observation_id,
@@ -832,7 +864,7 @@ class Wave1DynamicBackend:
                     payload=raw_data,
                     origin=str(payload.get("origin", "sensor")),
                     is_synthetic=False,
-                    source_id=source_id.strip(),
+                    source_id=normalized_source,
                     observation_record=record,
                     metadata=metadata,
                 )
@@ -853,13 +885,17 @@ class Wave1DynamicBackend:
             }
 
         canonical_payload, digest_sha256 = _sha256_canonical(raw_data)
-        resolved_obs_id = observation_id or f"obs:{source_id.strip()}:{digest_sha256[:16]}"
+        resolved_obs_id = (
+            observation_id.strip()
+            if observation_id is not None
+            else f"obs:{normalized_source}:{uuid.uuid4().hex[:16]}"
+        )
         resolved_ts = (
             observed_at if isinstance(observed_at, str) and observed_at.strip() else _utc_now_iso()
         )
         return {
             "observation_id": resolved_obs_id,
-            "source_id": source_id.strip(),
+            "source_id": normalized_source,
             "epistemic_category": "OBSERVATION",
             "is_synthetic": False,
             "observed_at_utc": resolved_ts,

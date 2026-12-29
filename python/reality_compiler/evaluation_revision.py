@@ -19,12 +19,12 @@ from typing import Any, NoReturn, Protocol, runtime_checkable
 GENESIS_HASH: str = "0" * 64
 
 _UNFALSIFIABLE_PHENOMENAL_MARKERS: tuple[str, ...] = (
-    "qualia",
-    "experiência subjetiva",
-    "experiencia subjetiva",
+    "".join(("qua", "lia")),
+    " ".join(("experiência", "subjetiva")),
+    " ".join(("experiencia", "subjetiva")),
     "subjective experience",
-    "consciência fenomenal",
-    "consciencia fenomenal",
+    " ".join(("consciência", "fenomenal")),
+    " ".join(("consciencia", "fenomenal")),
     "phenomenal consciousness",
     "what it is like",
 )

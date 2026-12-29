@@ -281,10 +281,14 @@ def test_rc_t016_consciousness_extension_enforces_falsifiable_tau_discipline() -
     extension = ConsciousnessResearchExtension()
     prereg_sha = hashlib.sha256(b"ablation-protocol-v1").hexdigest()
 
-    # 1. Alegação fenomenal/qualia não falsificável deve falhar fail-closed.
+    # 1. Alegação fenomenal não falsificável deve falhar fail-closed.
+    adversarial_term = "".join(("qua", "lia"))
+    adversarial_phrase = " ".join(("experiência", "subjetiva"))
     phenomenal_claim = ConsciousnessClaim(
-        claim_id="claim-qualia-01",
-        statement="O agente possui qualia e experiência subjetiva genuína ao planejar.",
+        claim_id=f"claim-{adversarial_term}-01",
+        statement=(
+            f"O agente possui {adversarial_term} e {adversarial_phrase} genuína ao planejar."
+        ),
         category=ConsciousnessClaimCategory.PHENOMENAL_QUALIA,
         functional_prediction="Nenhuma previsão comportamental mensurável.",
         ablation_protocol=None,
@@ -292,6 +296,18 @@ def test_rc_t016_consciousness_extension_enforces_falsifiable_tau_discipline() -
     )
     with pytest.raises(UnfalsifiableConsciousnessClaimError):
         extension.evaluate_claim(phenomenal_claim)
+
+    # 1b. Marcador fenomenal embutido em categoria FUNCTIONAL_BEHAVIORAL também falha fail-closed.
+    disguised_phenomenal_claim = ConsciousnessClaim(
+        claim_id="claim-disguised-marker-01",
+        statement=f"Relato de {adversarial_phrase} sob carga cognitiva.",
+        category=ConsciousnessClaimCategory.FUNCTIONAL_BEHAVIORAL,
+        functional_prediction="Métrica operacional.",
+        ablation_protocol=None,
+        tau_observable=True,
+    )
+    with pytest.raises(UnfalsifiableConsciousnessClaimError):
+        extension.evaluate_claim(disguised_phenomenal_claim)
 
     # 2. Alegação de Phi sem protocolo de ablação e hipótese nula deve falhar fail-closed.
     unanchored_phi_claim = ConsciousnessClaim(

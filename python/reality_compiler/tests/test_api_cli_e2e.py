@@ -197,9 +197,58 @@ def test_observations_http_canonical_digest_and_anti_laundering_fail_closed() ->
         )
         assert status1 == 201
         assert status2 == 201
-        assert obs1["canonical_payload_json"] == '{"x":1.0,"y":4.905}'
+        assert obs1["canonical_payload_json"] == obs2["canonical_payload_json"]
+        assert obs1["canonical_payload_json"] == '{"x":1,"y":4.905}'
         assert obs1["raw_digest_sha256"] == obs2["raw_digest_sha256"]
         assert len(obs1["raw_digest_sha256"]) == 64
+
+        # Bloqueio fail-closed: mesmo observation_id com conteúdo divergente -> 422
+        status_fixed1, obs_fixed1 = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/observations",
+            {
+                "observation_id": "obs-immutable-check-01",
+                "source_id": "sensor-pendulum-01",
+                "epistemic_category": "OBSERVATION",
+                "is_synthetic": False,
+                "payload": {"x": 1.0, "y": 4.905},
+            },
+        )
+        assert status_fixed1 == 201
+        assert obs_fixed1["observation_id"] == "obs-immutable-check-01"
+
+        # Reenvio idempotente com mesmo observation_id e mesmo payload canônico -> 201
+        status_fixed_idem, obs_fixed_idem = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/observations",
+            {
+                "observation_id": "obs-immutable-check-01",
+                "source_id": "sensor-pendulum-01",
+                "epistemic_category": "OBSERVATION",
+                "is_synthetic": False,
+                "payload": {"y": 4.905, "x": 1.0},
+            },
+        )
+        assert status_fixed_idem == 201
+        assert obs_fixed_idem["raw_digest_sha256"] == obs_fixed1["raw_digest_sha256"]
+
+        # Mesmo observation_id com conteúdo divergente -> 422 fail-closed
+        status_divergent, err_divergent = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/observations",
+            {
+                "observation_id": "obs-immutable-check-01",
+                "source_id": "sensor-pendulum-01",
+                "epistemic_category": "OBSERVATION",
+                "is_synthetic": False,
+                "payload": {"x": 1.0, "y": 9.81},
+            },
+        )
+        assert status_divergent == 422
+        assert err_divergent["error"]["code"] == "EPISTEMIC_LAUNDERING_BLOCKED"
 
         # Bloqueio fail-closed: is_synthetic=True
         status_syn, err_syn = _http_json(
