@@ -2038,6 +2038,62 @@ def main() -> int:
                     f"analytics/security invariant: {token}"
                 )
 
+    sql_analytics_harden_path = (
+        CLOUD_DIR / "migrations" / "20261228000014_harden_revenue_analytics_rls_and_cohorts.sql"
+    )
+    if not sql_analytics_harden_path.is_file():
+        errors.append(
+            "missing migration: 20261228000014_harden_revenue_analytics_rls_and_cohorts.sql"
+        )
+    else:
+        sql_analytics_harden = sql_analytics_harden_path.read_text(encoding="utf-8")
+        for token in [
+            "SET LOCAL lock_timeout",
+            "REVOKE ALL ON mv_tenant_mrr_monthly FROM PUBLIC, arkhe_cloud_billing_app",
+            "CREATE OR REPLACE VIEW v_tenant_mrr_monthly",
+            "security_invoker = false",
+            "security_barrier = true",
+            "WHERE tenant_id = arkhe_assert_tenant()",
+            "REVOKE ALL ON v_tenant_mrr_monthly FROM PUBLIC",
+            "GRANT SELECT ON v_tenant_mrr_monthly TO arkhe_cloud_billing_app",
+            "CREATE OR REPLACE FUNCTION arkhe_refresh_revenue_analytics_mvs()",
+            "SECURITY DEFINER",
+            "SET search_path = pg_catalog, public",
+            "REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv_tenant_mrr_monthly",
+            "REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv_tenant_retention_cohort_monthly",
+            "REVOKE ALL ON FUNCTION arkhe_refresh_revenue_analytics_mvs() FROM PUBLIC",
+            "GRANT EXECUTE ON FUNCTION arkhe_refresh_revenue_analytics_mvs() TO arkhe_cloud_billing_app",
+            "DROP MATERIALIZED VIEW IF EXISTS mv_tenant_retention_cohort_monthly",
+            "CREATE MATERIALIZED VIEW mv_tenant_retention_cohort_monthly",
+            "generate_series(",
+            "CREATE UNIQUE INDEX uq_mv_tenant_retention_cohort_monthly_pk",
+            "REVOKE ALL ON mv_tenant_retention_cohort_monthly FROM PUBLIC",
+            "GRANT SELECT ON mv_tenant_retention_cohort_monthly TO arkhe_cloud_billing_app",
+        ]:
+            if token not in sql_analytics_harden:
+                errors.append(
+                    "20261228000014_harden_revenue_analytics_rls_and_cohorts.sql missing required "
+                    f"analytics/security invariant: {token}"
+                )
+        sql_analytics_harden_no_comments = re.sub(r"--[^\n]*", "", sql_analytics_harden)
+        if re.search(
+            r"\b(?:FLOAT|FLOAT4|FLOAT8|DOUBLE\s+PRECISION|DOUBLE|REAL)\b",
+            sql_analytics_harden_no_comments,
+            re.IGNORECASE,
+        ):
+            errors.append(
+                "20261228000014_harden_revenue_analytics_rls_and_cohorts.sql must not use "
+                "FLOAT/DOUBLE/REAL in financial views"
+            )
+        if (
+            "GRANT BYPASSRLS" in sql_analytics_harden.upper()
+            or "ALTER ROLE" in sql_analytics_harden.upper()
+        ):
+            errors.append(
+                "20261228000014_harden_revenue_analytics_rls_and_cohorts.sql must not grant "
+                "BYPASSRLS or alter roles"
+            )
+
     migrations_dir = CLOUD_DIR / "migrations"
     errors.extend(check_migration_prefixes(migrations_dir))
     actual_checksums: dict[str, str] = {}
