@@ -271,7 +271,8 @@
         "20261227000041_broker_ap2_risk_drawdown_resets_covering_idx.sql": "70291280cde2da4ffc7123315830739ab7098f4fda1327a699b4f037deb8ef03",
         "20261227000042_drop_broker_ap2_risk_drawdown_resets_non_covering_idx.sql": "94a93202c1ea48700a83f7fad980ca5e74f6752387ad2456abbc91f80519e636",
         "20261228000043_idempotency_keys_uuidv7_default.sql": "5c811cfec7eb893a4a5b7633f29cd7de616859a2d8c11fd5afc5089cf696bdf5",
-        "20261229000044_security_invoker_projection_views.sql": "4f7942fbc13b6108cd260d0f8cfe94d604681184ac266249d3bea8cb38d7594f"
+        "20261229000044_security_invoker_projection_views.sql": "4f7942fbc13b6108cd260d0f8cfe94d604681184ac266249d3bea8cb38d7594f",
+        "20261229000045_tenant_usage_daily_utc_normalization.sql": "5e6b991d922fcbf6c8a5aac91eabf6dafa93f07e046b6550e9e974ff26977da5"
       }
     }
   }

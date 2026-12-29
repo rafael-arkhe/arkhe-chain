@@ -30,13 +30,27 @@ pub struct VerificationOutcomeRow {
 pub async fn list_daily(
     tx: &mut Transaction<'_, Postgres>,
 ) -> Result<Vec<TenantUsageDailyRow>, ArkheSqlError> {
+    list_daily_in_range(tx, None, None).await
+}
+
+/// Consulta a view `tenant_usage_daily` com filtro opcional de intervalo `[from, to]` em UTC,
+/// herdando o `FORCE ROW LEVEL SECURITY` da tabela base `usage_events`.
+pub async fn list_daily_in_range(
+    tx: &mut Transaction<'_, Postgres>,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+) -> Result<Vec<TenantUsageDailyRow>, ArkheSqlError> {
     let rows: Vec<(String, DateTime<Utc>, i64, String)> = sqlx::query_as(
         r#"
         SELECT tenant_id, day, operations, cost::text
         FROM tenant_usage_daily
+        WHERE ($1::timestamptz IS NULL OR day >= $1)
+          AND ($2::timestamptz IS NULL OR day <= $2)
         ORDER BY tenant_id, day DESC
         "#,
     )
+    .bind(from)
+    .bind(to)
     .fetch_all(&mut **tx)
     .await?;
 
