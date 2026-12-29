@@ -1,0 +1,236 @@
+name: Arkhe AGI Browser CI
+
+on:
+  pull_request:
+    paths:
+      - "browser/arkhe-agi-browser/**"
+      - "specs/arkhe-agi-browser/**"
+      - ".github/workflows/arkhe-agi-browser.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "browser/arkhe-agi-browser/**"
+      - "specs/arkhe-agi-browser/**"
+      - ".github/workflows/arkhe-agi-browser.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  arkhe-agi-browser-verify:
+    name: Trust Layer, WebExtensions & CTRL-BASE-001 (Node 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configurar Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Verificar presença das especificações normativas em specs/arkhe-agi-browser/
+        run: |
+          set -euo pipefail
+          for spec in \
+            specs/arkhe-agi-browser/ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1.md \
+            specs/arkhe-agi-browser/CTRL-BASE-001.md; do
+            if [[ ! -s "$spec" ]]; then
+              echo "::error::Especificação normativa ausente ou vazia: ${spec}"
+              exit 1
+            fi
+          done
+
+      - name: Executar testes fail-closed do Arkhe AGI Browser
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          test_files=(browser/arkhe-agi-browser/tests/*.test.mjs)
+          if (( ${#test_files[@]} == 0 )); then
+            echo "::error::Nenhum arquivo de teste encontrado em browser/arkhe-agi-browser/tests/*.test.mjs (fail-closed)."
+            exit 1
+          fi
+          node --test "${test_files[@]}"
+
+      - name: Checagem estática anti-promoção SUPPORTED_BY_DOCUMENTATION -> TESTED sem evidência verificada
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'NODE'
+          import fs from "node:fs";
+          import path from "node:path";
+
+          const ROOT = path.resolve("browser/arkhe-agi-browser");
+          const ZERO_SHA256 = "0".repeat(64);
+          const SHA256_RE = /\b[0-9a-f]{64}\b/i;
+
+          if (!fs.existsSync(ROOT) || !fs.statSync(ROOT).isDirectory()) {
+            console.error("FAIL_CLOSED: diretório browser/arkhe-agi-browser/ ausente.");
+            process.exit(1);
+          }
+
+          /**
+           * Percorre recursivamente arquivos não-teste sob browser/arkhe-agi-browser/.
+           * @param {string} dir
+           * @returns {string[]}
+           */
+          function collectFiles(dir) {
+            const out = [];
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                if (entry.name === "tests" || entry.name === "node_modules") {
+                  continue;
+                }
+                out.push(...collectFiles(full));
+              } else if (entry.isFile()) {
+                out.push(full);
+              }
+            }
+            return out;
+          }
+
+          const files = collectFiles(ROOT);
+          if (files.length === 0) {
+            console.error("FAIL_CLOSED: nenhum arquivo de implementação encontrado em browser/arkhe-agi-browser/.");
+            process.exit(1);
+          }
+
+          const violations = [];
+
+          for (const filePath of files) {
+            const rel = path.relative(process.cwd(), filePath);
+            const raw = fs.readFileSync(filePath, "utf8");
+            const lines = raw.split(/\r?\n/);
+
+            // 1. Proíbe defaults ou substituições estáticas que promovam SUPPORTED_BY_DOCUMENTATION para TESTED*
+            const rewritePatterns = [
+              /SUPPORTED_BY_DOCUMENTATION[^\n]*(?:replace|=>|->|\?\s*["'`]TESTED|:\s*["'`]TESTED)/i,
+              /compatibilityStatus\s*=\s*[^\n]*\?\?\s*(?:COMPATIBILITY_STATUS\.)?TESTED(?:_IN_REAL_BROWSER)?\b/,
+              /compatibility_status\s*:\s*COMPATIBILITY_STATUS\.TESTED_IN_REAL_BROWSER\b/,
+            ];
+            for (let i = 0; i < lines.length; i += 1) {
+              const line = lines[i];
+              for (const pattern of rewritePatterns) {
+                if (pattern.test(line)) {
+                  violations.push(
+                    `${rel}:${i + 1}: promoção estática proibida para TESTED/TESTED_IN_REAL_BROWSER sem evidência verificada.`,
+                  );
+                }
+              }
+
+              // 2. Qualquer literal de compatibility_status apontando para TESTED* exige
+              //    real_browser_verified: true e browser_execution_evidence_hash SHA-256 não zerado no mesmo contexto.
+              const literalMatch = line.match(
+                /["']?compatibility_status["']?\s*[:=]\s*["'](TESTED(?:_IN_REAL_BROWSER)?)["']/i,
+              );
+              if (literalMatch) {
+                const windowText = lines.slice(Math.max(0, i - 10), Math.min(lines.length, i + 15)).join("\n");
+                const hasVerifiedFlag = /["']?real_browser_verified["']?\s*[:=]\s*true\b/.test(windowText);
+                const hashMatch = windowText.match(
+                  /["']?browser_execution_evidence_hash["']?\s*[:=]\s*["']([0-9a-f]{64})["']/i,
+                );
+                const hasNonZeroHash = Boolean(hashMatch && hashMatch[1].toLowerCase() !== ZERO_SHA256);
+                if (!hasVerifiedFlag || !hasNonZeroHash) {
+                  violations.push(
+                    `${rel}:${i + 1}: compatibility_status="${literalMatch[1]}" declarado sem real_browser_verified=true e browser_execution_evidence_hash SHA-256 válido.`,
+                  );
+                }
+              }
+            }
+
+            // 3. Para arquivos JSON, valida estruturalmente qualquer bloco x_arkhe_metadata/compatibility_status
+            if (filePath.endsWith(".json")) {
+              let parsed;
+              try {
+                parsed = JSON.parse(raw);
+              } catch (err) {
+                violations.push(`${rel}: JSON inválido (${err.message}).`);
+                continue;
+              }
+              const stack = [parsed];
+              while (stack.length > 0) {
+                const node = stack.pop();
+                if (!node || typeof node !== "object") {
+                  continue;
+                }
+                if (Array.isArray(node)) {
+                  for (const item of node) stack.push(item);
+                  continue;
+                }
+                if (
+                  typeof node.compatibility_status === "string" &&
+                  /TESTED/i.test(node.compatibility_status) &&
+                  node.compatibility_status !== "NOT_TESTED"
+                ) {
+                  const hash = node.browser_execution_evidence_hash;
+                  const hashOk =
+                    typeof hash === "string" &&
+                    SHA256_RE.test(hash) &&
+                    hash.toLowerCase() !== ZERO_SHA256;
+                  if (node.real_browser_verified !== true || !hashOk) {
+                    violations.push(
+                      `${rel}: JSON promove compatibility_status="${node.compatibility_status}" sem real_browser_verified=true e browser_execution_evidence_hash SHA-256 válido.`,
+                    );
+                  }
+                }
+                for (const val of Object.values(node)) {
+                  if (val && typeof val === "object") stack.push(val);
+                }
+              }
+            }
+          }
+
+          // 4. Guarda anti-adulteração dos módulos canônicos quando presentes
+          const webextPath = path.join(ROOT, "extension_webext.mjs");
+          if (fs.existsSync(webextPath)) {
+            const webextSrc = fs.readFileSync(webextPath, "utf8");
+            if (
+              !webextSrc.includes("COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION") ||
+              !webextSrc.includes("browser_execution_evidence_hash") ||
+              !webextSrc.includes("real_browser_verified")
+            ) {
+              violations.push(
+                "browser/arkhe-agi-browser/extension_webext.mjs: guarda fail-closed de compatibility_status (SUPPORTED_BY_DOCUMENTATION / real_browser_verified / browser_execution_evidence_hash) ausente.",
+              );
+            }
+          }
+
+          const trustLayerPath = path.join(ROOT, "trust_layer.mjs");
+          if (fs.existsSync(trustLayerPath)) {
+            const trustSrc = fs.readFileSync(trustLayerPath, "utf8");
+            for (const requiredSymbol of [
+              "ControlRegistry",
+              "EXTENSION_ONLY_LIMITS",
+              "REJECTED_CONTROL_PROMOTION_VIOLATION",
+            ]) {
+              if (!trustSrc.includes(requiredSymbol)) {
+                violations.push(
+                  `browser/arkhe-agi-browser/trust_layer.mjs: símbolo normativo obrigatório ausente (${requiredSymbol}).`,
+                );
+              }
+            }
+          }
+
+          if (violations.length > 0) {
+            console.error("FAIL_CLOSED: violações da checagem estática CTRL-BASE-001 detectadas:");
+            for (const v of violations) {
+              console.error(`  - ${v}`);
+            }
+            process.exit(1);
+          }
+
+          console.log(
+            `OK: checagem estática CTRL-BASE-001 aprovada em ${files.length} arquivo(s) sob browser/arkhe-agi-browser/ (0 promoções indevidas SUPPORTED_BY_DOCUMENTATION -> TESTED).`,
+          );
+          NODE

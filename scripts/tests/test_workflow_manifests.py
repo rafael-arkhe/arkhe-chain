@@ -181,6 +181,50 @@ class WorkflowManifestsAuditTests(unittest.TestCase):
         self.assertIn("venv-agievm-verifier", run_scripts)
         self.assertIn("venv-agievm-client", run_scripts)
 
+    def test_arkhe_agi_browser_tests_job_contract(self) -> None:
+        import check_workflow_permissions as cwp  # noqa: PLC0415
+
+        wf_path = WORKFLOWS_DIR / "js-lint.yml"
+        doc = cwp._load_yaml_document(wf_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(doc, dict)
+
+        jobs = doc.get("jobs", {})
+        self.assertIn("arkhe-agi-browser-tests", jobs)
+        job = jobs["arkhe-agi-browser-tests"]
+        self.assertEqual(job.get("runs-on"), "ubuntu-latest")
+        timeout_raw = job.get("timeout-minutes")
+        self.assertIsNotNone(timeout_raw)
+        self.assertGreater(int(str(timeout_raw)), 0)
+        self.assertNotEqual(job.get("continue-on-error"), True)
+
+        steps = job.get("steps", [])
+        self.assertIsInstance(steps, list)
+
+        sha40_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+        checkout_steps = [
+            step
+            for step in steps
+            if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/checkout@")
+        ]
+        self.assertEqual(len(checkout_steps), 1)
+        self.assertRegex(str(checkout_steps[0].get("uses", "")), sha40_re)
+        self.assertIs(checkout_steps[0].get("with", {}).get("persist-credentials"), False)
+
+        setup_node_steps = [
+            step
+            for step in steps
+            if isinstance(step, dict)
+            and str(step.get("uses", "")).startswith("actions/setup-node@")
+        ]
+        self.assertEqual(len(setup_node_steps), 1)
+        self.assertRegex(str(setup_node_steps[0].get("uses", "")), sha40_re)
+        self.assertEqual(str(setup_node_steps[0].get("with", {}).get("node-version")), "24")
+
+        run_scripts = "\n".join(
+            str(step.get("run", "")) for step in steps if isinstance(step, dict) and step.get("run")
+        )
+        self.assertIn("node --test browser/arkhe-agi-browser/tests/*.test.mjs", run_scripts)
+
 
 if __name__ == "__main__":
     unittest.main()

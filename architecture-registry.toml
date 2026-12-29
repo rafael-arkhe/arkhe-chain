@@ -43,7 +43,7 @@ evm_version = "cancun"
 [repositories.arkhe-chain]
 repo = "rafael-arkhe/arkhe-chain"
 license = "Apache-2.0 OR MIT"
-role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, da camada P2P (crates, serviços, contratos Solidity e guest zkVM em p2p/), dos contratos EVM AGIEVM/Juno (ActionGate, SafetyPlane, AegisPolicyRegistry, WavsSgxTeeVerifier, ProofSchemeRouter) e dos contratos CosmWasm Juno (ReceiptAnchor, MetacognitiveGate, ProofSchemeRouter)"
+role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, da camada P2P (crates, serviços, contratos Solidity e guest zkVM em p2p/), dos contratos EVM AGIEVM/Juno (ActionGate, SafetyPlane, AegisPolicyRegistry, WavsSgxTeeVerifier, ProofSchemeRouter), dos contratos CosmWasm Juno (ReceiptAnchor, MetacognitiveGate, ProofSchemeRouter) e do runtime fail-closed do Arkhe AGI Browser em browser/arkhe-agi-browser (sem duplicação com projects/arkhe-computer/ em rafael-arkhe/arkhe)"
 min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
 p2p_workspace = "p2p"
 p2p_crates_path = "p2p/crates"
@@ -51,6 +51,9 @@ p2p_services_path = "p2p/services"
 p2p_contracts_path = "contracts/p2p"
 p2p_zkvm_guest_path = "p2p/crates/common/arkhe-zkvm-guest"
 agievm_contracts_path = "contracts/agievm"
+agi_browser_path = "browser/arkhe-agi-browser"
+agi_browser_specs_path = "specs/arkhe-agi-browser"
+agi_browser_non_duplication_boundary = "browser/arkhe-agi-browser (Camada de Confiança AB-M19..M28, CTRL-BASE-001, WebExtensions MV3/Firefox e Trust Monitor UI em rafael-arkhe/arkhe-chain) não duplica nem substitui projects/arkhe-computer/ (portal web SPA e APIs serverless de arkhe.computer em rafael-arkhe/arkhe)"
 juno_onchain_evm_contracts = ["ActionGate", "SafetyPlane", "AegisPolicyRegistry", "WavsSgxTeeVerifier", "ProofSchemeRouter"]
 juno_onchain_cosmwasm_contracts = ["ReceiptAnchor", "MetacognitiveGate", "ProofSchemeRouter"]
 
@@ -934,6 +937,27 @@ allowed_path_prefixes = [
     "contracts/cosmwasm/receipt-anchor/src/state.rs",
     "evidence/arkhe-wormgraph/src/cosmwasm_anchor.rs",
     "tests/test_anchor_relayer_parity.py",
+]
+
+[excluded_integrations.arkhe-browser-native-companion]
+status = "excluded"
+adr = "docs/adr/ADR-032-arkhe-browser-extension-only-scope-freeze-post-g5.md"
+reason = "Escopo congelado em Arkhe Browser Extension (extension-only) ate conclusao verificada de Onda 1, Onda 2 (integrador), CI fail-closed e E2E Playwright (Gates G0-G5); Companion nativo e Desktop (G6-G13) diferidos para pos-G5 mantendo CTRL-EXT-LIMIT-01..06 em NOT_ENFORCEABLE_IN_SCOPE"
+target_repos = [
+    "rafael-arkhe/arkhe-chain",
+]
+forbidden_patterns = [
+    "arkhe-browser-companion",
+    "arkhe_browser_companion",
+    "arkhe-browser-desktop",
+    "arkhe_browser_desktop",
+]
+allowed_path_prefixes = [
+    "docs/adr/",
+    "architecture-registry.toml",
+    "browser/arkhe-agi-browser/scope_freeze.mjs",
+    "browser/arkhe-agi-browser/tests/scope_freeze.test.mjs",
+    "scripts/tests/",
 ]
 
 # --- Grafo TCB canônico nos 5 repositórios (workspaces, provers e verificadores) ---

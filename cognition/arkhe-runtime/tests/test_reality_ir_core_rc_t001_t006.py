@@ -15,7 +15,18 @@ import math
 
 import pytest
 from arkhe_runtime.f01_jcs_core import sha256_jcs_canonical
-from arkhe_runtime.reality_ir_contracts import (
+from arkhe_runtime.reality_ir_core import (
+    DefaultCalibrationEngine,
+    DefaultEpistemicParser,
+    DefaultHypothesisGenerator,
+    DefaultObservationGateway,
+    DefaultOntologyRegistry,
+    assert_compatible_dimensions,
+    compute_reality_ir_digest,
+    deserialize_reality_ir_strict,
+    serialize_reality_ir_jcs,
+)
+from arkhe_runtime.reality_ir_core_contracts import (
     DIM_LENGTH,
     DIM_TIME,
     DIM_VELOCITY,
@@ -42,17 +53,6 @@ from arkhe_runtime.reality_ir_contracts import (
     RealityIRError,
     RealityIRErrorCode,
     RealityIRSerializationError,
-)
-from arkhe_runtime.reality_ir_core import (
-    DefaultCalibrationEngine,
-    DefaultEpistemicParser,
-    DefaultHypothesisGenerator,
-    DefaultObservationGateway,
-    DefaultOntologyRegistry,
-    assert_compatible_dimensions,
-    compute_reality_ir_digest,
-    deserialize_reality_ir_strict,
-    serialize_reality_ir_jcs,
 )
 
 UTC_T0 = "2026-12-29T10:00:00Z"

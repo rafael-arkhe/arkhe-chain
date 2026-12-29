@@ -30,7 +30,7 @@ from arkhe_runtime.f01_jcs_core import (
     sha256_jcs_canonical,
     strict_json_loads,
 )
-from arkhe_runtime.reality_ir_contracts import (
+from arkhe_runtime.reality_ir_core_contracts import (
     EMPIRICAL_EPISTEMIC_KINDS,
     NON_EMPIRICAL_DATA_ORIGINS,
     NON_EMPIRICAL_EPISTEMIC_KINDS,

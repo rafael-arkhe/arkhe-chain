@@ -23,9 +23,13 @@ arkhe-inference-router.workspace = true
 arkhe-omninode-client.workspace = true
 arkhe-openclaw.workspace = true
 arkhe-consensus-core.workspace = true
+arkhe-kya-experimental = { path = "../../../integration/arkhe-kya" }
+arkhe-kya-primitives = { path = "../../../integration/arkhe-kya/crates/arkhe-kya-primitives" }
+arkhe-kya-status = { path = "../../../integration/arkhe-kya/crates/arkhe-kya-status" }
 arkhe-p2p-guard = { workspace = true, features = ["libp2p"] }
 arkhe-zkvm-prover = { path = "../../crates/common/arkhe-zkvm-prover", optional = true }
 async-trait = { workspace = true, optional = true }
+bs58 = "0.5"
 futures = "0.3"
 libp2p-connection-limits = "0.6"
 libp2p-core = "0.43"
@@ -49,3 +53,5 @@ thiserror.workspace = true
 [dev-dependencies]
 arkhe-tee = { workspace = true, features = ["tdx"] }
 async-trait.workspace = true
+base64 = "=0.22.1"
+flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
