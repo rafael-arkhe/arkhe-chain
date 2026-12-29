@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import unicodedata
+from typing import Any
 
 import pytest
 from arkhe_runtime.reality_eval_minimal import (
@@ -23,6 +24,7 @@ from arkhe_runtime.reality_eval_minimal import (
     DatasetUsage,
     EvaluationPhase,
     HoldoutLeakageError,
+    HoldoutRecord,
     HoldoutVault,
     NegativeEvidenceKind,
     NegativeEvidenceLedger,
@@ -204,7 +206,7 @@ def test_rc_t013_negative_evidence_cannot_be_dropped() -> None:
 def test_holdout_vault_independent_evaluation_and_immutability() -> None:
     """Avaliador independente executa avaliação cega sem poder mutar o holdout original."""
     vault = HoldoutVault()
-    original_payload = {"x": 2.0, "y": 4.0, "nested": {"tag": "real"}}
+    original_payload: dict[str, Any] = {"x": 2.0, "y": 4.0, "nested": {"tag": "real"}}
     split = vault.seal_holdout(
         "holdout-quadratico",
         records=[("r1", original_payload)],
@@ -216,13 +218,14 @@ def test_holdout_vault_independent_evaluation_and_immutability() -> None:
     original_payload["y"] = 999.0
     original_payload["nested"]["tag"] = "adulterado"
 
-    def _evaluator(records: tuple[object, ...]) -> dict[str, float | int]:
-        # Mesmo tentando mutar o payload recebido (se mutável), o cofre permanece íntegro.
+    def _evaluator(records: tuple[HoldoutRecord, ...]) -> dict[str, float | int]:
+        # Mesmo tentando mutar o payload recebido (MappingProxyType), o cofre permanece íntegro.
         first = records[0]
-        assert getattr(first, "payload")["y"] == 4.0
-        assert getattr(first, "payload")["nested"]["tag"] == "real"
+        assert first.payload["y"] == 4.0
+        assert first.payload["nested"]["tag"] == "real"
+        mutable_view: Any = first.payload
         with pytest.raises(TypeError):
-            getattr(first, "payload")["y"] = -1.0
+            mutable_view["y"] = -1.0
         return {"mae": 0.0125, "amostras": len(records)}
 
     report = vault.evaluate_blind(
