@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.computer/schemas/aerial-sim/episode-contract.v1.json",
+  "title": "Contrato de Entrada e Saída de Episódio — Simulação Aérea 3D",
+  "description": "Esquema normativo fail-closed para episódios determinísticos em learnsyslab/gym-pybullet-drones (PID/Angle e injeção de perda de enlace).",
+  "type": "object",
+  "$defs": {
+    "vec3": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "number" }
+    },
+    "vec4_non_negative": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": { "type": "number", "minimum": 0 }
+    },
+    "EpisodeInputContract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "seed",
+        "control_mode",
+        "trajectory",
+        "drone_model",
+        "physics",
+        "sim_freq_hz",
+        "ctrl_freq_hz",
+        "steps",
+        "initial_xyz",
+        "target_altitude_m",
+        "circle_radius_m",
+        "max_tilt_rad",
+        "link_loss_step"
+      ],
+      "properties": {
+        "schema_version": { "const": "arkhe.aerial_sim.episode.v1" },
+        "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "control_mode": { "enum": ["pid", "angle"] },
+        "trajectory": { "enum": ["hover", "circle", "waypoints"] },
+        "drone_model": { "enum": ["cf2x", "cf2p"] },
+        "physics": { "enum": ["pyb", "pyb_drag", "pyb_gnd"] },
+        "sim_freq_hz": { "type": "integer", "minimum": 48, "maximum": 1000 },
+        "ctrl_freq_hz": { "type": "integer", "minimum": 10, "maximum": 240 },
+        "steps": { "type": "integer", "minimum": 1, "maximum": 20000 },
+        "initial_xyz": { "$ref": "#/$defs/vec3" },
+        "target_altitude_m": { "type": "number", "minimum": 0.1, "maximum": 50.0 },
+        "circle_radius_m": { "type": "number", "minimum": 0.05, "maximum": 20.0 },
+        "max_tilt_rad": { "type": "number", "minimum": 0.05, "maximum": 1.0 },
+        "link_loss_step": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "TelemetrySample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "step",
+        "sim_time_s",
+        "position_m",
+        "target_position_m",
+        "velocity_mps",
+        "rpy_rad",
+        "commanded_rpm",
+        "position_error_m",
+        "link_active",
+        "failsafe_triggered"
+      ],
+      "properties": {
+        "step": { "type": "integer", "minimum": 0 },
+        "sim_time_s": { "type": "number", "minimum": 0 },
+        "position_m": { "$ref": "#/$defs/vec3" },
+        "target_position_m": { "$ref": "#/$defs/vec3" },
+        "velocity_mps": { "$ref": "#/$defs/vec3" },
+        "rpy_rad": { "$ref": "#/$defs/vec3" },
+        "commanded_rpm": { "$ref": "#/$defs/vec4_non_negative" },
+        "position_error_m": { "type": "number", "minimum": 0 },
+        "link_active": { "type": "boolean" },
+        "failsafe_triggered": { "type": "boolean" }
+      }
+    },
+    "FailsafeSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "injected",
+        "link_loss_step",
+        "first_cutoff_step",
+        "cutoff_latency_steps",
+        "max_rpm_after_link_loss",
+        "altitude_at_link_loss_m",
+        "min_altitude_after_link_loss_m",
+        "altitude_drop_m",
+        "thrust_cutoff_verified"
+      ],
+      "properties": {
+        "injected": { "type": "boolean" },
+        "link_loss_step": { "type": ["integer", "null"], "minimum": 0 },
+        "first_cutoff_step": { "type": ["integer", "null"], "minimum": 0 },
+        "cutoff_latency_steps": { "type": ["integer", "null"], "minimum": 0 },
+        "max_rpm_after_link_loss": { "type": ["number", "null"], "minimum": 0 },
+        "altitude_at_link_loss_m": { "type": ["number", "null"] },
+        "min_altitude_after_link_loss_m": { "type": ["number", "null"] },
+        "altitude_drop_m": { "type": ["number", "null"] },
+        "thrust_cutoff_verified": { "type": "boolean" }
+      }
+    },
+    "EpisodeOutputContract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "backend",
+        "input_contract",
+        "steps_executed",
+        "mean_position_error_m",
+        "max_position_error_m",
+        "max_tilt_observed_rad",
+        "final_position_m",
+        "failsafe",
+        "telemetry",
+        "episode_sha256"
+      ],
+      "properties": {
+        "schema_version": { "const": "arkhe.aerial_sim.episode.v1" },
+        "backend": { "type": "string", "minLength": 1 },
+        "input_contract": { "$ref": "#/$defs/EpisodeInputContract" },
+        "steps_executed": { "type": "integer", "minimum": 1 },
+        "mean_position_error_m": { "type": "number", "minimum": 0 },
+        "max_position_error_m": { "type": "number", "minimum": 0 },
+        "max_tilt_observed_rad": { "type": "number", "minimum": 0 },
+        "final_position_m": { "$ref": "#/$defs/vec3" },
+        "failsafe": { "$ref": "#/$defs/FailsafeSummary" },
+        "telemetry": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/TelemetrySample" }
+        },
+        "episode_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  }
+}

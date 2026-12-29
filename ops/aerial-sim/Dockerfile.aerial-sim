@@ -1,0 +1,83 @@
+# syntax=docker/dockerfile:1.7
+# Ambiente containerizado reproduzível para simulação aérea 3D com
+# `learnsyslab/gym-pybullet-drones` (headless PyBullet DIRECT, non-root, sem segredos).
+#
+# Base pinada por digest SHA-256 imutável:
+#   mirror.gcr.io/library/python:3.12-slim-bookworm (Python 3.12.16-slim-bookworm)
+
+FROM mirror.gcr.io/library/python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# Commit SHA-40 imutável de https://github.com/learnsyslab/gym-pybullet-drones
+ARG GYM_PYBULLET_DRONES_REPO=https://github.com/learnsyslab/gym-pybullet-drones.git
+ARG GYM_PYBULLET_DRONES_SHA=cb844bf22426e1ccbc3011a14c61f87e4887978f
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m venv /opt/venv
+ENV PATH="/opt/venv/bin:${PATH}"
+
+# Dependências de runtime headless mínimas para `CtrlAviary` e `DSLPIDControl`
+# (sem pilha pesada de GPU/Torch no estágio base).
+RUN pip install --no-cache-dir \
+    "poetry-core==2.1.3" \
+    "numpy==2.2.6" \
+    "scipy==1.15.3" \
+    "pybullet==3.2.7" \
+    "gymnasium==1.1.1" \
+    "pillow==11.2.1" \
+    "transforms3d==0.4.2"
+
+# Clona e instala `learnsyslab/gym-pybullet-drones` no commit SHA-40 exato.
+RUN git init /tmp/gym-pybullet-drones \
+    && git -C /tmp/gym-pybullet-drones remote add origin "${GYM_PYBULLET_DRONES_REPO}" \
+    && git -C /tmp/gym-pybullet-drones fetch --depth 1 origin "${GYM_PYBULLET_DRONES_SHA}" \
+    && git -C /tmp/gym-pybullet-drones checkout --detach FETCH_HEAD \
+    && pip install --no-cache-dir --no-deps --no-build-isolation /tmp/gym-pybullet-drones \
+    && rm -rf /tmp/gym-pybullet-drones
+
+FROM mirror.gcr.io/library/python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS runtime
+
+LABEL org.opencontainers.image.title="arkhe-aerial-sim" \
+      org.opencontainers.image.description="Ambiente containerizado headless para simulação aérea 3D com gym-pybullet-drones" \
+      org.opencontainers.image.source="https://github.com/rafael-arkhe/arkhe-chain"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONHASHSEED=0 \
+    PATH="/opt/venv/bin:${PATH}" \
+    TMPDIR=/tmp \
+    XDG_CACHE_HOME=/tmp/xdg-cache \
+    XDG_CONFIG_HOME=/tmp/xdg-config \
+    ARKHE_AERIAL_OUTPUT_DIR=/output
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --shell /usr/sbin/nologin --uid 10001 arkhe \
+    && mkdir -p /workspace/ops/aerial-sim /output \
+    && chown -R arkhe:arkhe /workspace /output
+
+COPY --from=builder --chown=arkhe:arkhe /opt/venv /opt/venv
+COPY --chown=arkhe:arkhe . /workspace/ops/aerial-sim/
+
+WORKDIR /workspace
+
+USER arkhe
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD python3 -c "import pybullet, gym_pybullet_drones, pathlib, sys; sys.exit(0 if pathlib.Path('/workspace/ops/aerial-sim/contract.py').is_file() else 1)"
+
+ENTRYPOINT ["python3"]
+CMD ["/workspace/ops/aerial-sim/contract.py", "--self-check"]
