@@ -60,6 +60,10 @@ pub enum EgressError {
     ForbiddenIp(String),
     #[error("HTTP em texto claro só é permitido para loopback explícito: {0}")]
     CleartextNonLoopback(String),
+    #[error("falha na resolução DNS de egresso: {0}")]
+    DnsResolution(String),
+    #[error("falha na conexão TCP de egresso: {0}")]
+    TcpConnect(String),
 }
 
 /// Retorna `true` se o hostname normalizado (minúsculo, sem ponto final) corresponde
@@ -294,6 +298,17 @@ pub fn validate_rpc_or_http_endpoint(
     }
 
     Ok(parsed)
+}
+
+/// Resolve `host:port` com política fail-closed anti-SSRF/DNS rebinding via [`SafeEgressResolver`]
+/// e [`validate_outbound_ip`], conectando-se diretamente a um dos `SocketAddr` validados.
+#[cfg(feature = "egress")]
+pub async fn connect_validated_tcp(
+    _host: &str,
+    _port: u16,
+    _allow_loopback: bool,
+) -> Result<tokio::net::TcpStream, EgressError> {
+    todo!("implementação de connect_validated_tcp pendente")
 }
 
 /// Retorna um [`reqwest::ClientBuilder`] endurecido canônico do workspace `arkhe-chain`.
@@ -770,5 +785,59 @@ mod tests {
                 "allow_loopback=true deve aceitar loopback {loopback}"
             );
         }
+    }
+
+    #[cfg(feature = "egress")]
+    #[tokio::test]
+    async fn connect_validated_tcp_rejects_loopback_imds_private_and_accepts_allowed_loopback() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        assert!(
+            matches!(
+                connect_validated_tcp("127.0.0.1", addr.port(), false).await,
+                Err(EgressError::ForbiddenIp(_))
+            ),
+            "connect_validated_tcp deve rejeitar 127.0.0.1 quando allow_loopback=false"
+        );
+        assert!(
+            matches!(
+                connect_validated_tcp("localhost", addr.port(), false).await,
+                Err(EgressError::ForbiddenLoopbackHost(_))
+            ),
+            "connect_validated_tcp deve rejeitar localhost quando allow_loopback=false"
+        );
+
+        for always_blocked in ["169.254.169.254", "10.0.0.1", "::ffff:169.254.169.254"] {
+            assert!(
+                matches!(
+                    connect_validated_tcp(always_blocked, 80, false).await,
+                    Err(EgressError::ForbiddenIp(_))
+                ),
+                "connect_validated_tcp(allow_loopback=false) deve rejeitar {always_blocked}"
+            );
+            assert!(
+                matches!(
+                    connect_validated_tcp(always_blocked, 80, true).await,
+                    Err(EgressError::ForbiddenIp(_))
+                ),
+                "connect_validated_tcp(allow_loopback=true) ainda deve rejeitar {always_blocked}"
+            );
+        }
+
+        assert!(
+            matches!(
+                connect_validated_tcp("metadata.google.internal", 80, true).await,
+                Err(EgressError::ForbiddenMetadataHost(_))
+            ),
+            "connect_validated_tcp deve rejeitar host de metadata mesmo com allow_loopback=true"
+        );
+
+        let stream = connect_validated_tcp("127.0.0.1", addr.port(), true)
+            .await
+            .expect("connect_validated_tcp deve conectar em 127.0.0.1 quando allow_loopback=true");
+        assert_eq!(stream.peer_addr().unwrap(), addr);
     }
 }
