@@ -27,12 +27,12 @@ RUN python3 -m venv /opt/venv
 ENV PATH="/opt/venv/bin:${PATH}"
 
 # Dependências de runtime headless mínimas para `CtrlAviary` e `DSLPIDControl`
-# (sem pilha pesada de GPU/Torch no estágio base).
+# (alinhadas ao pyproject.toml do gym-pybullet-drones, sem pilha pesada de GPU/Torch).
 RUN pip install --no-cache-dir \
     "poetry-core==2.1.3" \
-    "numpy==2.2.6" \
-    "scipy==1.15.3" \
     "pybullet==3.2.7" \
+    "numpy==2.5.5" \
+    "scipy==1.18.1" \
     "gymnasium==1.1.1" \
     "pillow==11.2.1" \
     "transforms3d==0.4.2"
@@ -80,4 +80,4 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
     CMD python3 -c "import pybullet, gym_pybullet_drones, pathlib, sys; sys.exit(0 if pathlib.Path('/workspace/ops/aerial-sim/contract.py').is_file() else 1)"
 
 ENTRYPOINT ["python3"]
-CMD ["/workspace/ops/aerial-sim/contract.py", "--self-check"]
+CMD ["/workspace/ops/aerial-sim/run_episode.py", "--seed", "42", "--mode", "pid", "--trajectory", "hover", "--steps", "96", "--link-loss-step", "48", "--fail-on-unverified-failsafe", "--output", "/output/episode-report.json"]
