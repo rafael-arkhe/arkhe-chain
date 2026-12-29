@@ -1076,6 +1076,44 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
             f"SHA-256 de {mig_path.name} ausente ou divergente em config/migrations.lock.json",
         )
 
+    def test_security_invoker_projection_views_migration_and_lock_contract(self) -> None:
+        storage_dir = ROOT / "storage" / "sql" / "migrations"
+        mig_rel = "storage/sql/migrations/20261229000044_security_invoker_projection_views.sql"
+        mig_path = ROOT / mig_rel
+
+        self.assertTrue(mig_path.is_file(), f"migração ausente: {mig_rel}")
+        self.assertNotIn(mig_rel, linter.HISTORICAL_MIGRATIONS_ALLOWLIST)
+        self.assertEqual(mig_path.parent, storage_dir)
+
+        mig_sql = mig_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            linter.lint_sql_content(mig_rel, mig_sql),
+            [],
+            f"{mig_rel} não pode violar o linter zero-downtime",
+        )
+        self.assertIn("SET lock_timeout = '5s';", mig_sql)
+        self.assertIn("DROP MATERIALIZED VIEW IF EXISTS tenant_usage_daily;", mig_sql)
+        self.assertIn("DROP MATERIALIZED VIEW IF EXISTS verification_outcomes;", mig_sql)
+        self.assertIn("CREATE VIEW tenant_usage_daily", mig_sql)
+        self.assertIn("CREATE VIEW verification_outcomes", mig_sql)
+        self.assertIn("WITH (security_invoker = true, security_barrier = true)", mig_sql)
+        self.assertIn(
+            "REVOKE ALL ON tenant_usage_daily, verification_outcomes FROM PUBLIC;", mig_sql
+        )
+        self.assertIn(
+            "GRANT SELECT ON tenant_usage_daily, verification_outcomes TO arkhe_read;", mig_sql
+        )
+
+        lock_path = ROOT / "config" / "migrations.lock.json"
+        lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        storage_suite = lock_data["suites"]["storage-sql"]
+        expected_sha = hashlib.sha256(mig_path.read_bytes()).hexdigest()
+        self.assertEqual(
+            storage_suite["migrations"].get(mig_path.name),
+            expected_sha,
+            f"SHA-256 de {mig_path.name} ausente ou divergente em config/migrations.lock.json",
+        )
+
 
 class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
     """Testes de contrato para a regra fail-closed UNSAFE_DROP_COLUMN (expand-and-contract)."""
