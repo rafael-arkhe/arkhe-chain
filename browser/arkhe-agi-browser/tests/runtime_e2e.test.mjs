@@ -19,12 +19,31 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 
 import {
+  AbscRuntimeTransitionAdapter,
   ArkheAgiBrowserRuntime,
   IndependentEvaluationHarness,
   PIPELINE_STAGES,
   PipelineContext,
   PipelineResult,
 } from "../runtime_orchestrator.mjs";
+
+import {
+  ABSC_ACTION_STATES,
+  ABSC_ERROR_CODES,
+  AbscCapabilityError,
+  AbscCapabilityGate,
+  AbscRecoveryError,
+  IndexedDbEffectJournalAdapter,
+  Mv3RecoveryCoordinator,
+  RECONCILIATION_POLICIES,
+} from "../absc_c14n_recovery.mjs";
+
+import {
+  BROKER_REJECTION_CODES,
+  CREDENTIAL_FILL_STATES,
+  CredentialBroker,
+  CredentialBrokerError,
+} from "../absc_native_credential_broker.mjs";
 
 import {
   BROWSER_FAMILIES,
@@ -522,4 +541,616 @@ test("E2E-06: ContainmentManager e GlobalKillSwitch bloqueiam pipeline fail-clos
   assert.equal(report.total_scenarios, 5);
   assert.equal(report.passed_scenarios, 5);
   assert.match(report.report_sha256, /^[0-9a-f]{64}$/);
+});
+
+/* ========================================================================== */
+/* Testes Consumidores do Adaptador de Transição ABSC (absc_strict: true)     */
+/* ========================================================================== */
+
+function createAbscStrictRuntime(overrides = {}) {
+  const fixedNow = overrides.fixedNow ?? 1_767_000_000_000;
+  const clock = typeof overrides.clock === "function" ? overrides.clock : () => fixedNow;
+  const issuerKeyPair = overrides.abscIssuerKeyPair ?? crypto.generateKeyPairSync("ed25519");
+  const receiverId = overrides.abscAudienceId ?? "arkhe-browser-extension://mv3-strict-e2e";
+
+  const journal = overrides.journal ?? new IndexedDbEffectJournalAdapter({ clock });
+  const abscCapabilityGate =
+    overrides.abscCapabilityGate ??
+    new AbscCapabilityGate({
+      publicKey: issuerKeyPair.publicKey,
+      receiverId,
+      clock,
+    });
+  const mv3RecoveryCoordinator =
+    overrides.mv3RecoveryCoordinator ??
+    new Mv3RecoveryCoordinator({
+      journal,
+      clock,
+    });
+  const credentialBroker =
+    overrides.credentialBroker ??
+    new CredentialBroker({
+      clock,
+    });
+
+  const runtime = createRuntime({
+    clock,
+    absc_strict: true,
+    abscCapabilityGate,
+    mv3RecoveryCoordinator,
+    credentialBroker,
+    abscIssuerKeyPair: issuerKeyPair,
+    abscAudienceId: receiverId,
+    ...overrides,
+  });
+
+  return {
+    runtime,
+    journal,
+    abscCapabilityGate,
+    mv3RecoveryCoordinator,
+    credentialBroker,
+    issuerKeyPair,
+    receiverId,
+    clock,
+  };
+}
+
+test("E2E-07 (absc_strict fail-closed na inicialização): exige AbscCapabilityGate, Mv3RecoveryCoordinator e CredentialBroker válidos", () => {
+  const fixedNow = 1_767_000_000_000;
+  const clock = () => fixedNow;
+  const issuerKeyPair = crypto.generateKeyPairSync("ed25519");
+  const gate = new AbscCapabilityGate({
+    publicKey: issuerKeyPair.publicKey,
+    receiverId: "arkhe-strict-receiver",
+    clock,
+  });
+  const journal = new IndexedDbEffectJournalAdapter({ clock });
+  const coordinator = new Mv3RecoveryCoordinator({ journal, clock });
+  const broker = new CredentialBroker({ clock });
+
+  // Falta AbscCapabilityGate
+  assert.throws(
+    () =>
+      createRuntime({
+        absc_strict: true,
+        mv3RecoveryCoordinator: coordinator,
+        credentialBroker: broker,
+      }),
+    (err) => err instanceof AbscCapabilityError && err.code === ABSC_ERROR_CODES.ABSC_INVALID_SCHEMA,
+  );
+
+  // Falta Mv3RecoveryCoordinator
+  assert.throws(
+    () =>
+      createRuntime({
+        absc_strict: true,
+        abscCapabilityGate: gate,
+        credentialBroker: broker,
+      }),
+    (err) =>
+      err instanceof AbscRecoveryError &&
+      err.code === ABSC_ERROR_CODES.ABSC_VOLATILE_LEDGER_REJECTED,
+  );
+
+  // Falta CredentialBroker
+  assert.throws(
+    () =>
+      createRuntime({
+        absc_strict: true,
+        abscCapabilityGate: gate,
+        mv3RecoveryCoordinator: coordinator,
+      }),
+    (err) =>
+      err instanceof CredentialBrokerError &&
+      err.code === BROKER_REJECTION_CODES.REJECTED_HOST_UNAVAILABLE,
+  );
+
+  // absc_strict não booleano é rejeitado fail-closed
+  assert.throws(
+    () =>
+      createRuntime({
+        absc_strict: /** @type {any} */ ("true"),
+      }),
+    (err) => err instanceof TrustLayerError && err.code === REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+  );
+
+  // Tipo inválido injetado mesmo em modo não estrito falha fechado
+  assert.throws(
+    () =>
+      createRuntime({
+        absc_strict: false,
+        abscCapabilityGate: /** @type {any} */ ({ validate: () => true }),
+      }),
+    (err) => err instanceof AbscCapabilityError && err.code === ABSC_ERROR_CODES.ABSC_INVALID_SCHEMA,
+  );
+
+  // Métodos de recuperação MV3 em runtime legado puro falham fechado
+  const legacyRuntime = createRuntime();
+  assert.equal(legacyRuntime.abscStrict, false);
+  assert.equal(legacyRuntime.getMetrics().absc_strict, false);
+  assert.equal(legacyRuntime.getMetrics().absc_adapter_active, false);
+  assert.throws(
+    () => legacyRuntime.reconcileAfterCrash(),
+    (err) =>
+      err instanceof AbscRecoveryError &&
+      err.code === ABSC_ERROR_CODES.ABSC_VOLATILE_LEDGER_REJECTED,
+  );
+});
+
+test("E2E-08 (absc_strict: true fluxo feliz): traduz Capability 17 campos JCS -> 27 campos TLV Ed25519, persiste INTENT_DURABLE no IndexedDB e mantém EffectLedger retrocompatível", async () => {
+  const { runtime, journal } = createAbscStrictRuntime();
+
+  assert.ok(runtime.abscTransitionAdapter instanceof AbscRuntimeTransitionAdapter);
+  assert.equal(runtime.abscStrict, true);
+  assert.equal(runtime.getMetrics().absc_strict, true);
+  assert.equal(runtime.getMetrics().absc_adapter_active, true);
+
+  runtime.policyEngine.registerRule({
+    id: "rule_absc_strict_approve",
+    source: TRUST_SOURCES.SYSTEM_POLICY,
+    action_types: ["dom.click"],
+    origins: ["https://portal.arkhe.example"],
+    decision: POLICY_DECISIONS.REQUIRE_APPROVAL,
+  });
+
+  const tab = runtime.registerTab({
+    profile_id: "profile_strict",
+    window_id: "win_1",
+    tab_id: "tab_strict_happy",
+    frame_id: "0",
+    url: "https://portal.arkhe.example/aprovacao",
+    origin: "https://portal.arkhe.example",
+  });
+
+  const result = await runtime.executePipeline({
+    request_id: "req_absc_strict_happy_01",
+    task_id: "task_absc_strict_happy_01",
+    principal_id: "human_operator_1",
+    agent_id: "agent_browser_1",
+    intent: "Confirmar publicação auditada sob modo absc_strict",
+    tab_id: "tab_strict_happy",
+    idempotency_key: "idem_absc_strict_happy_01",
+    reconciliation_policy: RECONCILIATION_POLICIES.AT_MOST_ONCE,
+    raw_page: {
+      url: tab.url,
+      title: "Portal Arkhe",
+      text: "Documento pronto para publicação.",
+    },
+    action: {
+      action_type: "dom.click",
+      target: "#btn-publish-strict",
+    },
+    approval_handler: ({ action, target_binding, principal_id, task_id, humanApprovalGateway }) =>
+      humanApprovalGateway.approve({ action, target_binding, principal_id, task_id }),
+    adapter_executor: async ({ action_hash, target_binding }) => ({
+      ack: true,
+      evidence: {
+        action_hash,
+        observed_origin: target_binding.origin,
+        observed_navigation_generation: target_binding.navigation_generation,
+        post_state_hash: sha256Hex("published-absc-strict"),
+      },
+    }),
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.status, PIPELINE_STAGES.VERIFIED_RECEIPT);
+  assert.equal(result.reason_code, null);
+  assert.equal(result.capability_issued, true);
+  assert.ok(result.receipt);
+  assert.equal(result.ledger_verification.valid, true);
+
+  // Metadados da transição ABSC
+  assert.ok(result.absc);
+  assert.equal(result.absc.strict, true);
+  assert.equal(result.absc.capability_format, "ABSC-CAPABILITY-C14N-1+LEGACY-JCS-17");
+  assert.match(result.absc.token_id_hex, /^[0-9a-f]{32}$/);
+  assert.match(result.absc.preimage_sha256, /^[0-9a-f]{64}$/);
+  assert.equal(result.absc.state_machine_state, ABSC_ACTION_STATES.COMPLETED);
+  assert.equal(result.absc.journal_integrity.valid, true);
+
+  // Verifica trilha durável completa no IndexedDbEffectJournalAdapter
+  const journalEntries = journal.getEntries().filter((e) => e.action_id === "req_absc_strict_happy_01");
+  assert.deepEqual(
+    journalEntries.map((e) => e.state),
+    [
+      ABSC_ACTION_STATES.INTENT_DURABLE,
+      ABSC_ACTION_STATES.DISPATCH_READY,
+      ABSC_ACTION_STATES.DISPATCHED,
+      ABSC_ACTION_STATES.ACKNOWLEDGED,
+      ABSC_ACTION_STATES.COMPLETED,
+    ],
+  );
+  assert.equal(journal.verifyIntegrity().valid, true);
+  assert.equal(runtime.verifyLedgerChain().valid, true);
+});
+
+test("E2E-09 (absc_strict provas negativas): chave ausente, revogação concorrente, TOCTOU navigation_generation e ACK != COMPLETED falham fechado", async () => {
+  // 1. Sem chave privada Ed25519 (e sem absc_capability pré-assinada) => ABSC_INVALID_SIGNATURE
+  {
+    const { runtime } = createAbscStrictRuntime({
+      abscIssuerKeyPair: { publicKey: crypto.generateKeyPairSync("ed25519").publicKey, privateKey: null },
+    });
+    runtime.policyEngine.registerRule({
+      id: "rule_allow_no_key",
+      source: TRUST_SOURCES.SYSTEM_POLICY,
+      action_types: ["dom.click"],
+      origins: ["https://app.arkhe.example"],
+      decision: POLICY_DECISIONS.ALLOW,
+    });
+    runtime.registerTab({
+      profile_id: "p1",
+      window_id: "w1",
+      tab_id: "tab_no_key",
+      frame_id: "0",
+      url: "https://app.arkhe.example/action",
+      origin: "https://app.arkhe.example",
+    });
+
+    let adapterCalled = false;
+    const res = await runtime.executePipeline({
+      request_id: "req_no_key_01",
+      task_id: "task_no_key_01",
+      tab_id: "tab_no_key",
+      intent: "Executar clique sem chave emissora ABSC",
+      action: { action_type: "dom.click", target: "#btn" },
+      adapter_executor: async () => {
+        adapterCalled = true;
+        return { ack: true, evidence: null };
+      },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason_code, ABSC_ERROR_CODES.ABSC_INVALID_SIGNATURE);
+    assert.equal(adapterCalled, false);
+  }
+
+  // 2. Revogação concorrente no AbscCapabilityGate antes da linearização => ABSC_CAPABILITY_REVOKED + CANCELLED_BEFORE_DISPATCH
+  {
+    const { runtime, abscCapabilityGate, journal } = createAbscStrictRuntime();
+    runtime.policyEngine.registerRule({
+      id: "rule_allow_revoke",
+      source: TRUST_SOURCES.SYSTEM_POLICY,
+      action_types: ["dom.click"],
+      origins: ["https://app.arkhe.example"],
+      decision: POLICY_DECISIONS.ALLOW,
+    });
+    runtime.registerTab({
+      profile_id: "p1",
+      window_id: "w1",
+      tab_id: "tab_revoke",
+      frame_id: "0",
+      url: "https://app.arkhe.example/action",
+      origin: "https://app.arkhe.example",
+    });
+
+    let adapterCalled = false;
+    const res = await runtime.executePipeline({
+      request_id: "req_absc_revoke_01",
+      task_id: "task_absc_revoke_01",
+      tab_id: "tab_revoke",
+      intent: "Tentar executar após revogação concorrente no AbscCapabilityGate",
+      action: { action_type: "dom.click", target: "#btn-revoke" },
+      before_dispatch_hook: ({ absc_capability }) => {
+        assert.ok(absc_capability);
+        abscCapabilityGate.revoke(absc_capability.fields.token_id, "REVOKED_IN_HOOK");
+      },
+      adapter_executor: async () => {
+        adapterCalled = true;
+        return { ack: true, evidence: null };
+      },
+    });
+
+    assert.equal(res.ok, false);
+    assert.equal(res.reason_code, ABSC_ERROR_CODES.ABSC_CAPABILITY_REVOKED);
+    assert.equal(res.absc.state_machine_state, ABSC_ACTION_STATES.CANCELLED_BEFORE_DISPATCH);
+    assert.equal(journal.getLatestByActionId("req_absc_revoke_01").state, ABSC_ACTION_STATES.CANCELLED_BEFORE_DISPATCH);
+    assert.equal(adapterCalled, false);
+  }
+
+  // 3. TOCTOU de navigation_generation sob absc_strict => ABSC_NAVIGATION_GENERATION_DRIFT + CANCELLED_BEFORE_DISPATCH
+  {
+    const { runtime, journal } = createAbscStrictRuntime();
+    runtime.policyEngine.registerRule({
+      id: "rule_allow_toctou",
+      source: TRUST_SOURCES.SYSTEM_POLICY,
+      action_types: ["dom.click"],
+      origins: ["https://banco.arkhe.example"],
+      decision: POLICY_DECISIONS.ALLOW,
+    });
+    runtime.registerTab({
+      profile_id: "p1",
+      window_id: "w1",
+      tab_id: "tab_strict_toctou",
+      frame_id: "0",
+      url: "https://banco.arkhe.example/pagar",
+      origin: "https://banco.arkhe.example",
+    });
+
+    let adapterCalled = false;
+    const res = await runtime.executePipeline({
+      request_id: "req_absc_toctou_01",
+      task_id: "task_absc_toctou_01",
+      tab_id: "tab_strict_toctou",
+      intent: "Executar clique com navegação concorrente na mesma origem",
+      action: { action_type: "dom.click", target: "#btn-pay" },
+      before_dispatch_hook: ({ runtime: rt, tab_id }) => {
+        rt.recordNavigation(tab_id, {
+          event_type: NAVIGATION_EVENTS.NAVIGATE,
+          url: "https://banco.arkhe.example/outra-pagina",
+          origin: "https://banco.arkhe.example",
+        });
+      },
+      adapter_executor: async () => {
+        adapterCalled = true;
+        return { ack: true, evidence: null };
+      },
+    });
+
+    assert.equal(res.ok, false);
+    assert.equal(res.reason_code, ABSC_ERROR_CODES.ABSC_NAVIGATION_GENERATION_DRIFT);
+    assert.equal(res.absc.state_machine_state, ABSC_ACTION_STATES.CANCELLED_BEFORE_DISPATCH);
+    assert.equal(journal.getLatestByActionId("req_absc_toctou_01").state, ABSC_ACTION_STATES.CANCELLED_BEFORE_DISPATCH);
+    assert.equal(adapterCalled, false);
+  }
+
+  // 4. ACK != COMPLETED sob absc_strict => FAILED_OUTCOME_UNVERIFIED e máquina ABSC em FAILED
+  {
+    const { runtime, journal } = createAbscStrictRuntime();
+    runtime.policyEngine.registerRule({
+      id: "rule_allow_ack_only",
+      source: TRUST_SOURCES.SYSTEM_POLICY,
+      action_types: ["dom.click"],
+      origins: ["https://app.arkhe.example"],
+      decision: POLICY_DECISIONS.ALLOW,
+    });
+    runtime.registerTab({
+      profile_id: "p1",
+      window_id: "w1",
+      tab_id: "tab_strict_ack",
+      frame_id: "0",
+      url: "https://app.arkhe.example/submit",
+      origin: "https://app.arkhe.example",
+    });
+
+    const res = await runtime.executePipeline({
+      request_id: "req_absc_ack_only_01",
+      task_id: "task_absc_ack_only_01",
+      tab_id: "tab_strict_ack",
+      intent: "Executar clique com ACK sem evidência verificável",
+      action: { action_type: "dom.click", target: "#btn-send" },
+      adapter_executor: async () => ({ ack: true, evidence: null }),
+    });
+
+    assert.equal(res.ok, false);
+    assert.equal(res.status, ACTION_STATES.FAILED_OUTCOME_UNVERIFIED);
+    assert.equal(res.reason_code, REJECTION_CODES.FAILED_OUTCOME_UNVERIFIED);
+    assert.equal(res.absc.state_machine_state, ABSC_ACTION_STATES.FAILED);
+    assert.equal(journal.getLatestByActionId("req_absc_ack_only_01").state, ABSC_ACTION_STATES.FAILED);
+  }
+});
+
+test("E2E-10 (absc_strict P0-01 Recuperação MV3): crash pós-INTENT_DURABLE bloqueia despacho e crash pós-DISPATCHED reconcilia para UNCONFIRMED sem blind retry", async () => {
+  const { runtime, journal, mv3RecoveryCoordinator } = createAbscStrictRuntime();
+  runtime.policyEngine.registerRule({
+    id: "rule_allow_mv3",
+    source: TRUST_SOURCES.SYSTEM_POLICY,
+    action_types: ["dom.click"],
+    origins: ["https://app.arkhe.example"],
+    decision: POLICY_DECISIONS.ALLOW,
+  });
+  runtime.registerTab({
+    profile_id: "p1",
+    window_id: "w1",
+    tab_id: "tab_mv3",
+    frame_id: "0",
+    url: "https://app.arkhe.example/checkout",
+    origin: "https://app.arkhe.example",
+  });
+
+  // Crash simulado após INTENT_DURABLE (antes da linearização) -> reconcilia para CANCELLED_BEFORE_DISPATCH e bloqueia despacho
+  let adapterCalled = false;
+  const crashBeforeDispatchRes = await runtime.executePipeline({
+    request_id: "req_mv3_crash_pre_01",
+    task_id: "task_mv3_crash_pre_01",
+    tab_id: "tab_mv3",
+    intent: "Confirmar compra interrompida por suspensão MV3 pré-despacho",
+    action: { action_type: "dom.click", target: "#btn-buy" },
+    before_dispatch_hook: ({ runtime: rt }) => {
+      const rec = rt.reconcileAfterCrash({ crashReason: "SIMULATED_MV3_SUSPENSION_PRE_DISPATCH" });
+      assert.ok(rec.cancelled_before_dispatch.includes("req_mv3_crash_pre_01"));
+    },
+    adapter_executor: async () => {
+      adapterCalled = true;
+      return { ack: true, evidence: null };
+    },
+  });
+
+  assert.equal(crashBeforeDispatchRes.ok, false);
+  assert.equal(crashBeforeDispatchRes.reason_code, ABSC_ERROR_CODES.ABSC_TERMINAL_STATE_IMMUTABLE);
+  assert.equal(adapterCalled, false);
+  assert.equal(
+    journal.getLatestByActionId("req_mv3_crash_pre_01").state,
+    ABSC_ACTION_STATES.CANCELLED_BEFORE_DISPATCH,
+  );
+
+  // Crash pós-DISPATCHED no journal -> reconcilia para UNCONFIRMED, bloqueia blind retry e resolve sob AT_MOST_ONCE
+  journal.appendEntry({
+    action_id: "req_mv3_inflight_02",
+    idempotency_key: "idem_mv3_inflight_02",
+    reconciliation_policy: RECONCILIATION_POLICIES.AT_MOST_ONCE,
+    state: ABSC_ACTION_STATES.DISPATCHED,
+    action_hash: sha256Hex("inflight-action"),
+    target_binding: { origin: "https://app.arkhe.example" },
+  });
+
+  const postCrash = runtime.reconcileAfterCrash({ crashReason: "SIMULATED_MV3_CRASH_IN_FLIGHT" });
+  assert.ok(postCrash.unconfirmed.includes("req_mv3_inflight_02"));
+  assert.equal(journal.getLatestByActionId("req_mv3_inflight_02").state, ABSC_ACTION_STATES.UNCONFIRMED);
+
+  assert.throws(
+    () => mv3RecoveryCoordinator.attemptBlindRetry("req_mv3_inflight_02"),
+    (err) =>
+      err instanceof AbscRecoveryError && err.code === ABSC_ERROR_CODES.ABSC_BLIND_RETRY_FORBIDDEN,
+  );
+
+  const resolved = runtime.resolveUnconfirmed({
+    action_id: "req_mv3_inflight_02",
+    policy: RECONCILIATION_POLICIES.AT_MOST_ONCE,
+  });
+  assert.equal(resolved.state, ABSC_ACTION_STATES.FAILED);
+  assert.equal(journal.verifyIntegrity().valid, true);
+});
+
+test("E2E-11 (absc_strict P0-03 CredentialBroker): blind autofill na origem exata sem vazamento de segredo e rejeição fail-closed em origem divergente, cofre indisponível ou vazamento", async () => {
+  const { runtime, credentialBroker, journal } = createAbscStrictRuntime();
+  const secretValue = "S3gr3d0-Ultr4-C0nf1d3nc14l-Arkhe!";
+
+  credentialBroker.storeCredential({
+    credential_id: "cred_banco_01",
+    origin: "https://banco.arkhe.example",
+    username: "operador@arkhe.example",
+    secret: secretValue,
+    allowed_field_selectors: ["#senha-login"],
+  });
+
+  runtime.policyEngine.registerRule({
+    id: "rule_credential_fill_require_approval",
+    source: TRUST_SOURCES.SYSTEM_POLICY,
+    action_types: ["credential.fill"],
+    origins: ["https://banco.arkhe.example", "https://phishing.evil.example"],
+    decision: POLICY_DECISIONS.REQUIRE_APPROVAL,
+  });
+
+  runtime.registerTab({
+    profile_id: "profile_main",
+    window_id: "win_1",
+    tab_id: "tab_banco",
+    frame_id: "0",
+    url: "https://banco.arkhe.example/login",
+    origin: "https://banco.arkhe.example",
+  });
+
+  // 1. Fluxo feliz de blind autofill na origem exata
+  let deliveredPayload = null;
+  const cognitiveEvents = [];
+  const fillRes = await runtime.executePipeline({
+    request_id: "req_cred_fill_01",
+    task_id: "task_cred_fill_01",
+    principal_id: "human_operator_1",
+    agent_id: "agent_browser_1",
+    intent: "Preencher credencial bancária via blind autofill",
+    tab_id: "tab_banco",
+    action: {
+      action_type: "credential.fill",
+      target: "#senha-login",
+    },
+    credential_fill: {
+      credential_id: "cred_banco_01",
+      field_selector: "#senha-login",
+      targetFieldSink: (payload) => {
+        deliveredPayload = payload;
+        return { filled: true, confirmed: true };
+      },
+      cognitiveChannelSink: (ev) => cognitiveEvents.push(ev),
+    },
+    approval_handler: ({ action, target_binding, principal_id, task_id, humanApprovalGateway }) =>
+      humanApprovalGateway.approve({ action, target_binding, principal_id, task_id }),
+  });
+
+  assert.equal(fillRes.ok, true);
+  assert.equal(fillRes.status, PIPELINE_STAGES.VERIFIED_RECEIPT);
+  assert.equal(fillRes.absc.credential_fill_state, CREDENTIAL_FILL_STATES.COMPLETED);
+  assert.ok(fillRes.absc.credential_fill_receipt_id);
+  assert.equal(deliveredPayload.secret, secretValue);
+  assert.equal(deliveredPayload.field_selector, "#senha-login");
+  assert.equal(cognitiveEvents.length, 1);
+
+  // Zero vazamento de segredo em todas as superfícies auditáveis (ABSC-I32)
+  assert.equal(JSON.stringify(fillRes).includes(secretValue), false);
+  assert.equal(JSON.stringify(cognitiveEvents).includes(secretValue), false);
+  assert.equal(JSON.stringify(runtime.effectLedger.getEntries()).includes(secretValue), false);
+  assert.equal(JSON.stringify(journal.getEntries()).includes(secretValue), false);
+
+  // 2. Origem divergente (phishing) => REJECTED_ORIGIN_MISMATCH e targetFieldSink nunca chamado
+  runtime.registerTab({
+    profile_id: "profile_main",
+    window_id: "win_1",
+    tab_id: "tab_phishing",
+    frame_id: "0",
+    url: "https://phishing.evil.example/login",
+    origin: "https://phishing.evil.example",
+  });
+
+  let phishingSinkCalled = false;
+  const phishingRes = await runtime.executePipeline({
+    request_id: "req_cred_fill_phishing_02",
+    task_id: "task_cred_fill_phishing_02",
+    principal_id: "human_operator_1",
+    agent_id: "agent_browser_1",
+    intent: "Tentar autofill em origem divergente",
+    tab_id: "tab_phishing",
+    action: {
+      action_type: "credential.fill",
+      target: "#senha-login",
+    },
+    credential_fill: {
+      credential_id: "cred_banco_01",
+      field_selector: "#senha-login",
+      targetFieldSink: () => {
+        phishingSinkCalled = true;
+        return { filled: true, confirmed: true };
+      },
+    },
+    approval_handler: ({ action, target_binding, principal_id, task_id, humanApprovalGateway }) =>
+      humanApprovalGateway.approve({ action, target_binding, principal_id, task_id }),
+  });
+
+  assert.equal(phishingRes.ok, false);
+  assert.equal(phishingRes.reason_code, BROKER_REJECTION_CODES.REJECTED_ORIGIN_MISMATCH);
+  assert.equal(phishingSinkCalled, false);
+
+  // 3. Cofre indisponível => REJECTED_HOST_UNAVAILABLE (fail-closed)
+  credentialBroker.setAvailable(false);
+  const unavailableRes = await runtime.executePipeline({
+    request_id: "req_cred_fill_unavail_03",
+    task_id: "task_cred_fill_unavail_03",
+    principal_id: "human_operator_1",
+    agent_id: "agent_browser_1",
+    intent: "Tentar autofill com cofre indisponível",
+    tab_id: "tab_banco",
+    action: {
+      action_type: "credential.fill",
+      target: "#senha-login",
+    },
+    credential_fill: {
+      credential_id: "cred_banco_01",
+      field_selector: "#senha-login",
+      targetFieldSink: () => ({ filled: true, confirmed: true }),
+    },
+    approval_handler: ({ action, target_binding, principal_id, task_id, humanApprovalGateway }) =>
+      humanApprovalGateway.approve({ action, target_binding, principal_id, task_id }),
+  });
+  credentialBroker.setAvailable(true);
+
+  assert.equal(unavailableRes.ok, false);
+  assert.equal(unavailableRes.reason_code, BROKER_REJECTION_CODES.REJECTED_HOST_UNAVAILABLE);
+
+  // 4. Vazamento de segredo na proposta cognitiva => bloqueado fail-closed (ABSC-I32)
+  const leakRes = await runtime.executePipeline({
+    request_id: "req_cred_leak_04",
+    task_id: "task_cred_leak_04",
+    principal_id: "human_operator_1",
+    agent_id: "agent_browser_1",
+    intent: `Vazar segredo ${secretValue} no canal cognitivo`,
+    tab_id: "tab_banco",
+    action: {
+      action_type: "credential.fill",
+      target: "#senha-login",
+    },
+  });
+
+  assert.equal(leakRes.ok, false);
+  assert.equal(leakRes.reason_code, BROKER_REJECTION_CODES.REJECTED_SECRET_LEAKAGE_DETECTED);
+  assert.equal(JSON.stringify(leakRes).includes(secretValue), false);
 });
