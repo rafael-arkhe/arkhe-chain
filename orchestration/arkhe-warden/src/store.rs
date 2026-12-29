@@ -528,5 +528,6 @@ fn read_full_state(conn: &Connection) -> Result<WardenHaltState, WardenError> {
         updated_by,
         updated_at_unix,
         revoked_grants_count,
+        last_reset_authority_role: None,
     })
 }

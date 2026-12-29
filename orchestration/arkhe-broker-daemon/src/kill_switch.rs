@@ -14,9 +14,9 @@ use arkhe_kernel::broker_sqlite::{
     AuthenticatedOperator, GlobalKillSwitchState, InitialKillSwitchMode, SqliteDispatchJournal,
 };
 use arkhe_kernel::warden::{
-    CallToken, CallTokenClaims, KillHookOutcomeReport, KillHookOutcomeState, OutcomeReportProducer,
-    SignedWardenOrder, WardenCheckAddress, WardenError, WardenOrderKind, WardenStateSnapshot,
-    WardenSubsystem, WARDEN_GLOBAL_ADDRESS,
+    AuthorityRole, CallToken, CallTokenClaims, KillHookOutcomeReport, KillHookOutcomeV42,
+    OutcomeOrigin, OutcomeReportProducer, SignedWardenOrder, WardenCheckAddress, WardenError,
+    WardenOrderKind, WardenStateSnapshot, WardenSubsystem, WARDEN_GLOBAL_ADDRESS,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -217,20 +217,6 @@ impl KillSwitchController {
         }
 
         let target_address = &payload.target_address;
-        warden.outcome_producer.record_transition(
-            &payload.order_id,
-            target_address,
-            KillHookOutcomeState::Acknowledged,
-            now_secs,
-            "ordem Warden validada em W1 e latch aplicado em W2",
-        )?;
-        warden.outcome_producer.record_transition(
-            &payload.order_id,
-            target_address,
-            KillHookOutcomeState::Stopping,
-            now_secs,
-            "iniciando preempção de alvos em voo",
-        )?;
 
         let targets: Vec<(Digest32, PreemptionTarget, PreemptionPhase)> = self
             .lock_in_flight()
@@ -252,19 +238,20 @@ impl KillSwitchController {
 
         let (final_state, detail) = if any_unconfirmed {
             (
-                KillHookOutcomeState::Unconfirmed,
-                "preempção pós-dispatch ou falha de driver; parada não confirmada",
+                KillHookOutcomeV42::Indeterminate,
+                "preempção pós-dispatch ou falha de driver; efeito indeterminado",
             )
         } else {
             (
-                KillHookOutcomeState::Stopped,
-                "todos os alvos em voo encerrados com confirmação",
+                KillHookOutcomeV42::Aborted,
+                "todos os alvos em voo abortados com confirmação",
             )
         };
         let report = warden.outcome_producer.record_transition(
             &payload.order_id,
             target_address,
             final_state,
+            OutcomeOrigin::Warden,
             now_secs,
             detail,
         )?;
@@ -413,37 +400,26 @@ impl KillSwitchController {
         if let Some(warden) = &self.warden {
             let order_id = format!("kill-switch-epoch-{}", state.epoch);
             let now_secs = u64::try_from(now_ns / 1_000_000_000).unwrap_or(0);
-            let _ = warden.outcome_producer.record_transition(
-                &order_id,
-                WARDEN_GLOBAL_ADDRESS,
-                KillHookOutcomeState::Acknowledged,
-                now_secs,
-                reason,
-            );
-            let _ = warden.outcome_producer.record_transition(
-                &order_id,
-                WARDEN_GLOBAL_ADDRESS,
-                KillHookOutcomeState::Stopping,
-                now_secs,
-                "preempção global do kill-switch em andamento",
-            );
             let (final_state, detail) = if any_unconfirmed {
                 (
-                    KillHookOutcomeState::Unconfirmed,
-                    "ao menos um alvo pós-dispatch/falho permanece não confirmado",
+                    KillHookOutcomeV42::Indeterminate,
+                    format!(
+                        "{reason}: ao menos um alvo pós-dispatch/falho permanece indeterminado"
+                    ),
                 )
             } else {
                 (
-                    KillHookOutcomeState::Stopped,
-                    "preempção global concluída com confirmação",
+                    KillHookOutcomeV42::Aborted,
+                    format!("{reason}: preempção global abortada com confirmação"),
                 )
             };
             let _ = warden.outcome_producer.record_transition(
                 &order_id,
                 WARDEN_GLOBAL_ADDRESS,
                 final_state,
+                OutcomeOrigin::Warden,
                 now_secs,
-                detail,
+                &detail,
             );
         }
 
@@ -1481,6 +1457,7 @@ mod health_tests {
                 reason: "contenção de emergência".into(),
                 issued_at: now + 2,
                 ttl_secs: 60,
+                authority_role: None,
             },
             &issuer_sk,
         )
@@ -1489,20 +1466,16 @@ mod health_tests {
             .apply_warden_order(&latch_order, now + 2, &DummyPreemptionDriver)
             .expect("ordem LatchAndRevoke deve ser aplicada");
         let report = report.expect("LatchAndRevoke deve emitir KillHookOutcomeReport W4");
-        assert_eq!(report.current_state, KillHookOutcomeState::Unconfirmed);
+        assert_eq!(report.current_state, KillHookOutcomeV42::Indeterminate);
         assert_eq!(report.freeze_status, WARDEN_FREEZE_STATUS);
-        assert_eq!(report.transitions.len(), 3);
+        assert_eq!(report.transitions.len(), 1);
         assert_eq!(
             report.transitions[0].state,
-            KillHookOutcomeState::Acknowledged
+            KillHookOutcomeV42::Indeterminate
         );
-        assert_eq!(report.transitions[1].state, KillHookOutcomeState::Stopping);
-        assert_eq!(
-            report.transitions[2].state,
-            KillHookOutcomeState::Unconfirmed
-        );
+        assert_eq!(report.transitions[0].origin, OutcomeOrigin::Warden);
 
-        // ResetLatch limpa o latch mas preserva `grant-1` permanentemente revogado (R-I28).
+        // ResetLatch limpa o latch mas preserva `grant-1` permanentemente revogado (R-I28, R-I40).
         let reset_order = SignedWardenOrder::sign(
             WardenOrderPayload {
                 order_id: "ord-ks-reset-1".into(),
@@ -1513,6 +1486,7 @@ mod health_tests {
                 reason: "reset supervisionado".into(),
                 issued_at: now + 5,
                 ttl_secs: 60,
+                authority_role: Some(AuthorityRole::SafetyOfficer),
             },
             &issuer_sk,
         )

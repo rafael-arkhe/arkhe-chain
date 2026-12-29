@@ -279,6 +279,7 @@ async fn unix_socket_peercred_enforces_roles_permissions_and_protocol_hardening(
             client_peer,
             &serde_json::to_string(&WardenCommand::Reset {
                 reason: "spoof".into(),
+                authority_role: None,
             })
             .unwrap(),
         )

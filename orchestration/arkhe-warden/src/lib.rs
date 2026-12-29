@@ -12,13 +12,15 @@ pub mod store;
 
 pub use client::UnixSocketWardenClient;
 pub use protocol::{
-    canonical_grant_id, decode_warden_line, encode_warden_line, CheckGrantRequest,
-    GrantCheckDecision, GrantDenyReason, RevokedGrantRecord, WardenClient, WardenCommand,
-    WardenError, WardenHaltState, WardenPeerCredentials, WardenPeerPolicy, WardenPeerRole,
-    WardenResponse, WardenService, CODE_GRANT_REVOKED, CODE_INVALID_REQUEST, CODE_OK,
-    CODE_OPERATOR_REQUIRED, CODE_PEER_CRED_UNAVAILABLE, CODE_STORE_UNAVAILABLE,
-    CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID, CODE_WARDEN_HALTED,
-    DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
+    canonical_grant_id, decode_warden_line, encode_warden_line, AuthorityRole, CheckGrantRequest,
+    GrantCheckDecision, GrantDenyReason, KillHookOutcomeV42, OutcomeOrigin, OutcomeReportRecord,
+    ResetLatchOrder, RevokedGrantRecord, WardenClient, WardenCommand, WardenError, WardenHaltState,
+    WardenPeerCredentials, WardenPeerPolicy, WardenPeerRole, WardenResponse, WardenService,
+    ZombieBoundConfig, ZombieBoundMonitor, CODE_GRANT_REVOKED, CODE_INVALID_REQUEST,
+    CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OK, CODE_OPERATOR_REQUIRED,
+    CODE_PEER_CRED_UNAVAILABLE, CODE_STORE_UNAVAILABLE, CODE_UNAUTHORIZED_PEER_PID,
+    CODE_UNAUTHORIZED_PEER_UID, CODE_WARDEN_HALTED, CODE_WORKER_CANNOT_REPORT_UNKNOWN,
+    CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
 };
 pub use server::{
     current_effective_uid, serve_unix_socket, verify_process_isolation, WardenEngine,

@@ -5,6 +5,9 @@
 //! Fronteira epistêmica: mantém `FREEZE = NOT_AUTHORIZED` e separa estritamente a limpeza
 //! operacional de latches (`reset_latch`) da revogação permanente de grants (`R-I28`).
 
+pub use arkhe_warden::protocol::{
+    AuthorityRole, KillHookOutcomeV42, OutcomeOrigin, ZombieBoundConfig,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -87,9 +90,18 @@ pub enum WardenError {
 
     #[error("FAIL_CLOSED: transição de estado de OutcomeReport inválida ({from:?} -> {to:?})")]
     InvalidOutcomeTransition {
-        from: Option<KillHookOutcomeState>,
-        to: KillHookOutcomeState,
+        from: Option<KillHookOutcomeV42>,
+        to: KillHookOutcomeV42,
     },
+
+    #[error("FAIL_CLOSED: worker não pode reportar outcome UNKNOWN; exclusivo do Warden (R-I39)")]
+    WorkerCannotReportUnknown,
+
+    #[error("FAIL_CLOSED: limite de vida zumbi excedido em W4 (age_ms={age_ms}, bound_ms={bound_ms}) (R-I37)")]
+    ZombieBoundExceeded { age_ms: u64, bound_ms: u64 },
+
+    #[error("FAIL_CLOSED: reset de latch em W2 exige autoridade não-operador (recebido {role:?}) (R-I40)")]
+    NonOperatorAuthorityRequired { role: Option<AuthorityRole> },
 
     #[error("FAIL_CLOSED: relatório de outcome corrompido ou incompleto ({reason})")]
     CorruptedOutcomeReport { reason: String },
@@ -155,6 +167,43 @@ pub struct WardenOrderPayload {
     pub reason: String,
     pub issued_at: u64,
     pub ttl_secs: u64,
+    #[serde(default)]
+    pub authority_role: Option<AuthorityRole>,
+}
+
+/// Ordem tipada de reset de latch em W2 com papel explícito de autoridade (`R-I40`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResetLatchOrder {
+    pub order_id: String,
+    pub issuer: String,
+    pub target_address: String,
+    pub role: AuthorityRole,
+    pub reason: String,
+    pub issued_at: u64,
+    pub ttl_secs: u64,
+}
+
+impl ResetLatchOrder {
+    /// Converte a ordem tipada de reset em [`WardenOrderPayload`] para assinatura Ed25519 em W1.
+    pub fn to_order_payload(&self) -> WardenOrderPayload {
+        WardenOrderPayload {
+            order_id: self.order_id.clone(),
+            issuer: self.issuer.clone(),
+            kind: WardenOrderKind::ResetLatch,
+            target_address: self.target_address.clone(),
+            revoke_grant_ids: Vec::new(),
+            reason: self.reason.clone(),
+            issued_at: self.issued_at,
+            ttl_secs: self.ttl_secs,
+            authority_role: Some(self.role),
+        }
+    }
+
+    /// Assina a ordem de reset de latch com a chave Ed25519 do emissor autorizado.
+    pub fn sign(&self, signing_key: &SigningKey) -> Result<SignedWardenOrder, WardenError> {
+        SignedWardenOrder::sign(self.to_order_payload(), signing_key)
+    }
 }
 
 impl WardenOrderPayload {
@@ -714,62 +763,82 @@ impl<S: WardenStateStore> WardenCheckAddress for Ed25519WardenCheckAddress<S> {
 // W4 — Produtor de Relatório de Outcome (`OutcomeReportProducer`)
 // ============================================================================
 
-/// Estados canônicos do ciclo de vida do kill-hook em W4 (`R-I17`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum KillHookOutcomeState {
-    Acknowledged,
-    Stopping,
-    Stopped,
-    Unconfirmed,
+/// Monitor fail-closed do limite de vida zumbi em W4 (`R-I37`):
+/// `bound_ms = w_max_ms + delta_h_ms + epsilon_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZombieBoundMonitor {
+    config: ZombieBoundConfig,
 }
 
-/// Predicado puro de transição válida de estado do kill-hook em W4 (`R-I17`).
+impl ZombieBoundMonitor {
+    pub const fn new(config: ZombieBoundConfig) -> Self {
+        Self { config }
+    }
+
+    pub const fn config(&self) -> ZombieBoundConfig {
+        self.config
+    }
+
+    /// Verifica se a idade `age_ms` de um worker em voo respeita o teto `w_max_ms + delta_h_ms + epsilon_ms`.
+    pub fn check_age(&self, _age_ms: u64) -> Result<(), WardenError> {
+        // Stub fail-first (Commit 1): implementação fail-closed entra no Commit 2.
+        Ok(())
+    }
+}
+
+/// Predicado puro de transição válida de outcome v4.2 do kill-hook em W4 (`R-I38`).
 pub const fn is_valid_outcome_transition(
-    from: Option<KillHookOutcomeState>,
-    to: KillHookOutcomeState,
+    from: Option<KillHookOutcomeV42>,
+    to: KillHookOutcomeV42,
 ) -> bool {
     matches!(
         (from, to),
-        (None, KillHookOutcomeState::Acknowledged)
+        (None, _)
             | (
-                Some(KillHookOutcomeState::Acknowledged),
-                KillHookOutcomeState::Stopping | KillHookOutcomeState::Unconfirmed
+                Some(KillHookOutcomeV42::Partial),
+                KillHookOutcomeV42::Undone
+                    | KillHookOutcomeV42::UndoFailed
+                    | KillHookOutcomeV42::Indeterminate
+                    | KillHookOutcomeV42::Unknown
             )
             | (
-                Some(KillHookOutcomeState::Stopping),
-                KillHookOutcomeState::Stopped | KillHookOutcomeState::Unconfirmed
+                Some(KillHookOutcomeV42::Indeterminate),
+                KillHookOutcomeV42::Undone
+                    | KillHookOutcomeV42::UndoFailed
+                    | KillHookOutcomeV42::Unknown
             )
     )
 }
 
-/// Evento individual de transição de estado no relatório de outcome.
+/// Evento individual de transição de estado no relatório de outcome v4.2 (`R-I38`, `R-I39`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutcomeStateTransition {
-    pub state: KillHookOutcomeState,
+    pub state: KillHookOutcomeV42,
+    pub origin: OutcomeOrigin,
     pub recorded_at: u64,
     pub detail: String,
 }
 
-/// Relatório consolidado de outcome de kill-hook produzido por W4 (`R-I17`).
+/// Relatório consolidado de outcome de kill-hook v4.2 produzido por W4 (`R-I38`, `R-I39`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KillHookOutcomeReport {
     pub order_id: String,
     pub target_address: String,
-    pub current_state: KillHookOutcomeState,
+    pub current_state: KillHookOutcomeV42,
     pub transitions: Vec<OutcomeStateTransition>,
     pub freeze_status: String,
 }
 
-/// Contrato W4: rastreia e valida todos os estados `ACKNOWLEDGED | STOPPING | STOPPED | UNCONFIRMED`.
+/// Contrato W4: rastreia e valida os 7 outcomes RED-ARKHE v4.2 (`R-I38`) e exclusividade `UNKNOWN` (`R-I39`).
 pub trait OutcomeReportProducer: Send + Sync {
     fn record_transition(
         &self,
         order_id: &str,
         target_address: &str,
-        next_state: KillHookOutcomeState,
+        next_state: KillHookOutcomeV42,
+        origin: OutcomeOrigin,
         recorded_at: u64,
         detail: &str,
     ) -> Result<KillHookOutcomeReport, WardenError>;
@@ -796,7 +865,8 @@ impl OutcomeReportProducer for InMemoryOutcomeReportProducer {
         &self,
         order_id: &str,
         target_address: &str,
-        next_state: KillHookOutcomeState,
+        next_state: KillHookOutcomeV42,
+        origin: OutcomeOrigin,
         recorded_at: u64,
         detail: &str,
     ) -> Result<KillHookOutcomeReport, WardenError> {
@@ -821,6 +891,7 @@ impl OutcomeReportProducer for InMemoryOutcomeReportProducer {
 
         let transition = OutcomeStateTransition {
             state: next_state,
+            origin,
             recorded_at,
             detail: detail.to_string(),
         };
@@ -890,7 +961,7 @@ impl OutcomeReportProducer for InMemoryOutcomeReportProducer {
             });
         }
 
-        let mut prev_state: Option<KillHookOutcomeState> = None;
+        let mut prev_state: Option<KillHookOutcomeV42> = None;
         let mut prev_ts: Option<u64> = None;
         for step in &report.transitions {
             if step.detail.trim().is_empty() {
