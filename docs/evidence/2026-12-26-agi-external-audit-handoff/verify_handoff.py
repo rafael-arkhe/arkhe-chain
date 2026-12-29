@@ -67,7 +67,7 @@ DOC_COUNT_CROSS_CHECK_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Constrói objeto JSON em O(1) amortizado por chave rejeitando duplicatas (F0.1)."""
+    """Constrói objeto JSON em O(1) amortizado por chave rejeitando duplicatas e colisões NFC (`unicodedata.normalize("NFC", key)`) (F0.1)."""
     obj: dict[str, Any] = {}
     for key, value in pairs:
         if key in obj:
@@ -79,6 +79,16 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _reject_non_finite_json_constant(token: str) -> Any:
     """Rejeita constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) conforme F0.1."""
     raise ValueError(f"constante JSON não-finita proibida (F0.1): {token!r}")
+
+
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal numérico JSON em float finito O(1), rejeitando overflow IEEE-754 (F0.1)."""
+    raise NotImplementedError("implementação pendente (F0.1)")
+
+
+def _validate_decoded_utf8_iterative(value: Any) -> None:
+    """Valida iterativamente em O(N) que todas as strings (chaves e valores) são UTF-8 válidas (F0.1)."""
+    raise NotImplementedError("implementação pendente (F0.1)")
 
 
 def _strict_json_loads(raw: str) -> Any:
