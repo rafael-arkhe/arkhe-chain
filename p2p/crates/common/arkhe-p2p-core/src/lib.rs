@@ -12,9 +12,10 @@ pub use arkhe_core::{
 pub use canonical::{from_strict_json_slice, CanonicalError};
 pub use job_protocol::{
     AddressCheckEvidence, AddressChecker, CallToken, CallTokenSigner, HaltState, JobDescriptor,
-    JobProtocolError, JobReceipt, JobReceiptVerifier, JobRecord, JobState, RevokedTokenRecord,
-    StopConfirmation, WardenGate, WorkerTerminationProof, ARKHE_JOB_PROTOCOL_VERSION,
-    CALL_TOKEN_SIGNING_DOMAIN, JOB_RECEIPT_SIGNING_DOMAIN, WORKER_TERMINATION_SIGNING_DOMAIN,
+    JobProtocolEngine, JobProtocolError, JobReceipt, JobReceiptVerifier, JobRecord, JobState,
+    RevokedTokenRecord, StopConfirmation, WardenGate, WorkerTerminationProof,
+    ARKHE_JOB_PROTOCOL_VERSION, CALL_TOKEN_SIGNING_DOMAIN, JOB_RECEIPT_SIGNING_DOMAIN,
+    WORKER_TERMINATION_SIGNING_DOMAIN,
 };
 pub use zeroize::Zeroizing;
 
