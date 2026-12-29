@@ -31,6 +31,7 @@ from arkhe_runtime.experiment_contract import (
     jcs_canonical_bytes,
     strict_json_loads,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 
 AUTHORITY_TOKEN_SIGNATURE_DOMAIN = b"ARKHE:L8:AUTHORITY_TOKEN:v1\x00"
 DITL_APPROVAL_SIGNATURE_DOMAIN = b"ARKHE:L8:DITL_APPROVAL:v1\x00"
@@ -57,13 +58,7 @@ _DITL_APPROVAL_ALLOWED_FIELDS: frozenset[str] = frozenset(
 
 
 def _is_hex_len(value: Any, length: int) -> bool:
-    if not isinstance(value, str) or len(value) != length:
-        return False
-    try:
-        bytes.fromhex(value)
-    except ValueError:
-        return False
-    return value == value.lower()
+    return is_strict_hex(value, expected_len=length)
 
 
 def _is_strict_non_neg_int(value: Any) -> bool:
