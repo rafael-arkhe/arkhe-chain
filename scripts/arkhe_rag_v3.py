@@ -353,9 +353,9 @@ class Gateway:
                 row, action, "deny" if denied else "allow", denied or "authorized", now, scope
             )
             body = row["answer"] if denied is None else None
-        if denied:
+        if denied is not None:
             raise Denied(denied)
-        if body is None:
+        if not isinstance(body, str):
             raise Denied("answer_integrity_failed")
         return Release(body=body, receipt=receipt)
 

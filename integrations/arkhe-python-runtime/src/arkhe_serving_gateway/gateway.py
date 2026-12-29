@@ -1322,7 +1322,7 @@ class _GuardedWebSocketSession:
             return None
 
         try:
-            parsed = _loads_strict_json(raw_bytes)
+            _loads_strict_json(raw_bytes)
         except (ValueError, json.JSONDecodeError) as exc:
             err_msg = str(exc)
             if "chave JSON duplicada" in err_msg or "colisão de chaves JSON" in err_msg:
@@ -1346,7 +1346,7 @@ class _GuardedWebSocketSession:
             return None
 
         try:
-            return model_cls.model_validate(parsed)
+            return model_cls.model_validate_json(raw_bytes)
         except ValidationError:
             self.metrics.inc_ws_rejection(route=self.route, reason="schema_invalid")
             log_event(
@@ -2809,7 +2809,7 @@ class RedisJobQueue:
         if isinstance(parsed, dict):
             parsed.pop("traceparent", None)
             parsed.pop("tracestate", None)
-            return AsyncJobRecord.model_validate(parsed)
+            return AsyncJobRecord.model_validate_json(json.dumps(parsed, allow_nan=False))
         return AsyncJobRecord.model_validate_json(raw)
 
     async def update(self, record: AsyncJobRecord) -> None:
@@ -4523,7 +4523,7 @@ def create_serving_gateway_app(
     @asynccontextmanager
     async def _lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         owns_http_client = upstream_client is None
-        if owns_http_client:
+        if upstream_client is None:
             active_http_client = _build_upstream_async_client(
                 timeout=cfg.default_timeout_seconds,
                 limits=upstream_limits,
