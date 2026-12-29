@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use unicode_normalization::UnicodeNormalization;
 
 mod serializer;
 pub use serializer::{to_cbor_value, to_vec};
@@ -534,8 +535,9 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonKeyChecker<'_> {
     {
         let mut seen = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
-            if !seen.insert(key.clone()) {
-                *self.duplicate_key = Some(key);
+            let norm_key: String = key.nfc().collect();
+            if !seen.insert(norm_key.clone()) {
+                *self.duplicate_key = Some(norm_key);
                 return Err(serde::de::Error::custom("chave JSON duplicada"));
             }
             map.next_value_seed(StrictJsonKeyChecker {

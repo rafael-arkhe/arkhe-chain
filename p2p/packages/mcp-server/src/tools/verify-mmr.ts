@@ -1,4 +1,5 @@
 import * as path from "path";
+import { parseStrictJsonF01 } from "../utils/strict-json";
 
 export interface WasmMmrVerifier {
   compute_mmr_root_json(leavesHexJson: string): string;
@@ -89,7 +90,7 @@ export async function verifyMmrTool(
   bundleJson: string
 ): Promise<{ valid: boolean; baggedPeak?: string }> {
   try {
-    const parsed = JSON.parse(bundleJson);
+    const parsed = parseStrictJsonF01<Record<string, unknown>>(bundleJson);
     if (
       !parsed ||
       typeof parsed !== "object" ||
@@ -175,7 +176,7 @@ export async function verifyMmrConsistencyTool(
   bundleJson: string
 ): Promise<{ valid: boolean; oldRoot?: string; newRoot?: string }> {
   try {
-    const parsed = JSON.parse(bundleJson);
+    const parsed = parseStrictJsonF01<Record<string, unknown>>(bundleJson);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return { valid: false };
     }
