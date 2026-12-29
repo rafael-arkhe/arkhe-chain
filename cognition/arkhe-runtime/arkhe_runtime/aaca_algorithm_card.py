@@ -24,6 +24,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     sha256_jcs_canonical,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_sha256_hex
 
 ALGORITHM_CARD_SCHEMA_VERSION = "arkhe.aaca.algorithm-card.v1"
 COMPETENCE_GRAPH_SCHEMA_VERSION = "arkhe.aaca.competence-graph.v1"
@@ -319,26 +320,18 @@ def _require_sha256_hex(
     *,
     invariant: str = "AACA-I9",
 ) -> str:
-    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+    if not is_strict_sha256_hex(value, allow_zero=False):
+        if isinstance(value, str) and value == "0" * 64:
+            raise AlgorithmCardError(
+                f"Campo '{field_name}' não pode ser digest nulo (64 zeros).",
+                reason=f"invalid_{field_name}",
+                invariant=invariant,
+            )
         raise AlgorithmCardError(
-            f"Campo '{field_name}' deve ser digest SHA-256 hexadecimal minúsculo de 64 caracteres.",
+            f"Campo '{field_name}' deve ser digest SHA-256 hexadecimal minúsculo estrito de 64 caracteres.",
             reason=f"invalid_{field_name}",
             invariant=invariant,
         )
-    if value == "0" * 64:
-        raise AlgorithmCardError(
-            f"Campo '{field_name}' não pode ser digest nulo (64 zeros).",
-            reason=f"invalid_{field_name}",
-            invariant=invariant,
-        )
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
-        raise AlgorithmCardError(
-            f"Campo '{field_name}' contém caracteres hexadecimais inválidos.",
-            reason=f"invalid_{field_name}",
-            invariant=invariant,
-        ) from exc
     return value
 
 

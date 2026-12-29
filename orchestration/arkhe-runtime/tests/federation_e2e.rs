@@ -186,6 +186,7 @@ impl SafetyPlaneClient for NominalSafetyPlane {
         let receipt = self.sign_receipt("pre_dispatch_clamp", &cmd.joint_id);
         Ok(PreDispatchClampResult {
             ok: true,
+            allowed: true,
             code: "OK".into(),
             safety_state: EStopState::Nominal,
             watchdog_level: "HEALTHY".into(),
@@ -4033,10 +4034,12 @@ async fn federation_blocks_authority_token_when_acal_monitor_lesioned() {
 #[tokio::test]
 async fn federation_blocks_authority_token_when_acal_monitor_lock_poisoned() {
     use arkhe_federation_proto::verify_correlated_audit_record;
-    use arkhe_runtime::acal_monitor::AcalMonitorService;
+    use arkhe_runtime::acal_monitor::{AcalMonitor, AcalMonitorService};
     use arkhe_runtime::emergent_aggregator::InMemoryCorrelatedAuditSink;
 
     let (cfg, gateway_key, _, _, rt_key, _) = spawn_mesh(false, false).await;
+
+    // 1. Envenena o lock interno `state` do AcalMonitorService e comprova trava permanente fail-closed.
     let monitor = Arc::new(AcalMonitorService::new());
     assert!(
         !monitor.is_corrupted_latched(),
@@ -4062,8 +4065,26 @@ async fn federation_blocks_authority_token_when_acal_monitor_lock_poisoned() {
         "trava permanente monitor_corrupted deve permanecer ativa após detecção de PoisonError"
     );
 
+    let degraded_snap = monitor.snapshot_shared();
+    assert!(
+        !degraded_snap.schema_active
+            && !degraded_snap.process_model_active
+            && !degraded_snap.broadcast_active
+            && !degraded_snap.metacognition_active,
+        "snapshot_shared com lock state envenenado deve degradar todos os módulos para false: {degraded_snap:?}"
+    );
+    assert_eq!(
+        degraded_snap.last_tau_label.as_deref(),
+        Some("HOLD"),
+        "snapshot_shared com lock state envenenado deve reportar HOLD"
+    );
+    assert!(
+        monitor.verify_authority_eligibility().is_err(),
+        "verify_authority_eligibility deve falhar fechado com lock state envenenado"
+    );
+
     let audit_sink = Arc::new(InMemoryCorrelatedAuditSink::new());
-    let coordinator = FederationCoordinator::try_new(cfg)
+    let coordinator = FederationCoordinator::try_new(cfg.clone())
         .unwrap()
         .with_acal_monitor(monitor.clone())
         .with_audit_sink(audit_sink.clone());
@@ -4075,9 +4096,9 @@ async fn federation_blocks_authority_token_when_acal_monitor_lock_poisoned() {
         calls: exec_calls.clone(),
     };
     let policy = PolicyBinding {
-        policy_id: "fed-policy-v1".into(),
+        policy_id: "fed-policy-poison-v1".into(),
         version: 1,
-        policy_digest: Digest32([0x55; 32]),
+        policy_digest: Digest32([0x56; 32]),
     };
     let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
     let telemetry_sk = test_telemetry_signing_key();
@@ -4163,6 +4184,74 @@ async fn federation_blocks_authority_token_when_acal_monitor_lock_poisoned() {
         matches!(err_subsequent, FederationError::NetworkQuarantined { .. }),
         "esperava NetworkQuarantined no despacho subsequente, obteve {err_subsequent:?}"
     );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Envenena o lock interno `published_snapshot` e comprova a mesma trava permanente fail-closed.
+    let monitor_pub_poisoned = Arc::new(AcalMonitorService::new());
+    monitor_pub_poisoned.poison_published_snapshot_lock_for_test();
+
+    let pub_health_err = monitor_pub_poisoned.is_epistemically_healthy().expect_err(
+        "lock published_snapshot envenenado deve falhar fechado em is_epistemically_healthy",
+    );
+    assert!(
+        pub_health_err.starts_with("FAIL_CLOSED:"),
+        "erro de saúde epistêmica deve iniciar com FAIL_CLOSED:: {pub_health_err}"
+    );
+    assert!(
+        monitor_pub_poisoned.is_corrupted_latched(),
+        "trava permanente monitor_corrupted deve permanecer ativa após envenenamento de published_snapshot"
+    );
+
+    let pub_degraded_snap = monitor_pub_poisoned.snapshot_shared();
+    assert!(
+        !pub_degraded_snap.schema_active
+            && !pub_degraded_snap.process_model_active
+            && !pub_degraded_snap.broadcast_active
+            && !pub_degraded_snap.metacognition_active,
+        "snapshot_shared com lock published_snapshot envenenado deve degradar módulos para false: {pub_degraded_snap:?}"
+    );
+    assert_eq!(
+        pub_degraded_snap.last_tau_label.as_deref(),
+        Some("HOLD"),
+        "snapshot_shared com lock published_snapshot envenenado deve reportar HOLD"
+    );
+    assert!(
+        monitor_pub_poisoned.verify_authority_eligibility().is_err(),
+        "verify_authority_eligibility deve falhar fechado com lock published_snapshot envenenado"
+    );
+
+    let pub_coordinator = FederationCoordinator::try_new(cfg)
+        .unwrap()
+        .with_acal_monitor(monitor_pub_poisoned);
+    let mut intent_pub = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_pub.request_identity = vec![0x43u8; 32];
+    sign_work_intent(&mut intent_pub, &gateway_key);
+    let telemetry_pub = signed_host_telemetry(&intent_pub, &telemetry_sk);
+
+    let err_pub = pub_coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_pub,
+            &telemetry_pub,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err(
+            "lock published_snapshot envenenado deve recusar AuthorityToken em modo fail-closed",
+        );
+    match err_pub {
+        FederationError::ContractRejected { stage, reason } => {
+            assert_eq!(stage, "acal_monitor");
+            assert!(
+                reason.contains("FAIL_CLOSED:"),
+                "motivo deve indicar FAIL_CLOSED: para published_snapshot envenenado: {reason}"
+            );
+        }
+        other => panic!("esperava ContractRejected em acal_monitor, obteve {other:?}"),
+    }
     assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
 }
 

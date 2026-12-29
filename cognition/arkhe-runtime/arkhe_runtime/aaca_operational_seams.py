@@ -34,6 +34,7 @@ from arkhe_runtime.aaca_algorithm_card import (
 )
 from arkhe_runtime.aaca_gates import EpistemicStateDerivation
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+from arkhe_runtime.f01_jcs_core import is_strict_sha256_hex
 
 AACA_OPERATIONAL_SEAMS_VERSION = "arkhe.aaca.operational-seams.v1"
 AACA_RECEIPT_REF_DOMAIN = b"ARKHE:AACA:COMPETENCE_RECEIPT_REF:v1\x00"
@@ -155,23 +156,15 @@ def validate_aaca_digest_hex(
     invariant: str = "AACA-S5",
 ) -> str:
     """Valida um digest SHA-256 de 64 hexadecimais minúsculos e não zerado."""
-    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+    if not is_strict_sha256_hex(value, allow_zero=False):
+        if isinstance(value, str) and value == _ZERO_SHA256_HEX:
+            raise AacaOperationalSeamError(
+                f"Campo '{field_name}' não pode ser o digest zerado ({_ZERO_SHA256_HEX}).",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant=invariant,
+            )
         raise AacaOperationalSeamError(
-            f"Campo '{field_name}' deve conter exatamente 64 hexadecimais minúsculos.",
-            reason=REASON_REJECTED_NO_ADMISSION,
-            invariant=invariant,
-        )
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
-        raise AacaOperationalSeamError(
-            f"Campo '{field_name}' contém hexadecimal inválido.",
-            reason=REASON_REJECTED_NO_ADMISSION,
-            invariant=invariant,
-        ) from exc
-    if value == _ZERO_SHA256_HEX:
-        raise AacaOperationalSeamError(
-            f"Campo '{field_name}' não pode ser o digest zerado ({_ZERO_SHA256_HEX}).",
+            f"Campo '{field_name}' deve conter exatamente 64 hexadecimais minúsculos estritos.",
             reason=REASON_REJECTED_NO_ADMISSION,
             invariant=invariant,
         )

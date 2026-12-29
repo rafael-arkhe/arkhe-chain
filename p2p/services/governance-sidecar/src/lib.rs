@@ -20,9 +20,11 @@ pub use ep_quorum::{
     canonical_approval_signing_message, canonical_payload_bytes, sign_ep_quorum_approval,
     verify_canonical_jcs_wire_bytes, ApprovalWindow, CanonicalEpQuorumVerifier, DeviceBoundSigner,
     EpQuorumApproval, EpQuorumError, EpQuorumGrant, EpQuorumPayload, EpQuorumVerifier,
+    FullChainLeashHop, FullChainLeashProof, LeashFullChainProof, OffensiveTier,
     OrderedApprovalPolicy, RiskTier, VerifiedEpQuorumGrant, WardenW1CapabilityBrokerGate,
-    DEFAULT_MAX_APPROVAL_WINDOW_SECS, EP_QUORUM_DOMAIN, MAX_GRANT_DURATION_SECS,
-    MIN_GRANT_DURATION_SECS,
+    ZombieBoundMetadata, ZombieBoundParams, DEFAULT_MAX_APPROVAL_WINDOW_SECS, EP_QUORUM_DOMAIN,
+    LEASH_FULL_CHAIN_HOP_DOMAIN, LEASH_GENESIS_PREV_DIGEST_HEX, MAX_GRANT_DURATION_SECS,
+    MAX_ZOMBIE_BOUND_TTL_SECS, MAX_ZOMBIE_PROCESSES_CAP, MIN_GRANT_DURATION_SECS,
 };
 pub use gate::{
     evaluate_teleological_constraints, GateAction, GateDecision, InterruptAuthority,

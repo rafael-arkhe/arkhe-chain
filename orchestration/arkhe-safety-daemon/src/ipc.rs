@@ -17,8 +17,8 @@ use crate::{
         QuorumVerificationReceipt,
     },
     watchdog::{
-        HierarchicalWatchdog, LeashBeaconConfig, LeashBeaconError, LeashBeaconFrame,
-        LeashBeaconState, MonotonicClock, WatchdogLevel, WatchdogThresholds,
+        LeashBeaconConfig, LeashBeaconError, LeashBeaconFrame, LeashBeaconState, MonotonicClock,
+        WatchdogArbitrator, WatchdogLevel, WatchdogThresholds,
     },
 };
 use arkhe_gate::{Capability, Decision as GateDecision, Gate as CapabilityGate, WatchdogStage};
@@ -127,14 +127,6 @@ pub const SAFETY_IPC_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Código de rejeição fail-closed emitido quando o mutex interno de [`SafetyPlaneEngine`] é envenenado.
 pub const FAIL_CLOSED_INTERNAL_LOCK_POISONED: &str = "FAIL_CLOSED_INTERNAL_LOCK_POISONED";
-
-const fn max_watchdog_stage(a: WatchdogStage, b: WatchdogStage) -> WatchdogStage {
-    if a.as_u8() >= b.as_u8() {
-        a
-    } else {
-        b
-    }
-}
 
 /// Motivo canônico de recusa fail-closed do portão unificado de frescor de heartbeat e watchdog
 /// compartilhado por `PreDispatch` e `ActuatorCommand`.
@@ -431,10 +423,7 @@ pub struct SafetyPlaneConfig {
 }
 
 struct SafetyPlaneInner {
-    safety_state: EStopState,
-    watchdog: HierarchicalWatchdog,
-    watchdog_level: WatchdogLevel,
-    watchdog_stage: WatchdogStage,
+    watchdog_arbitrator: WatchdogArbitrator,
     audit_log: Vec<SafetyAuditEvent>,
     logical_clock: u64,
     last_active_stop: Option<ActiveStopTelemetry>,
@@ -443,12 +432,7 @@ struct SafetyPlaneInner {
     receipt_seq: u64,
     last_receipt_hash: String,
     last_onchain_height: u64,
-    onchain_ttl_deadline_ns: Option<u64>,
-    onchain_heartbeat_fresh: bool,
-    onchain_expiry_escalated: bool,
-    external_heartbeat_enforced: bool,
     external_heartbeat_last_height: u64,
-    external_heartbeat_deadline_ns: Option<u64>,
 }
 
 /// Instrumentos OpenTelemetry cacheados uma única vez na construção de [`SafetyPlaneEngine`]
@@ -481,7 +465,6 @@ pub struct SafetyPlaneEngine {
     uid_policy: PeerUidPolicy,
     heartbeat_bridge_uids: Vec<u32>,
     heartbeat_bridge_verifying_key: Option<VerifyingKey>,
-    onchain_heartbeat_enforced: bool,
     limits: HashMap<String, JointLimits>,
     verifying_key: Option<VerifyingKey>,
     receipt_signing_key: SigningKey,
@@ -520,7 +503,6 @@ impl SafetyPlaneEngine {
             uid_policy,
             heartbeat_bridge_uids: Vec::new(),
             heartbeat_bridge_verifying_key: None,
-            onchain_heartbeat_enforced: false,
             limits: config.limits,
             verifying_key: config.verifying_key,
             receipt_signing_key,
@@ -542,10 +524,7 @@ impl SafetyPlaneEngine {
             lease_revocation_signer: None,
             metrics: SafetyPlaneMetrics::new(),
             inner: Mutex::new(SafetyPlaneInner {
-                safety_state: EStopState::Nominal,
-                watchdog: HierarchicalWatchdog::new(now_ns, config.watchdog_thresholds),
-                watchdog_level: WatchdogLevel::Healthy,
-                watchdog_stage: WatchdogStage::Nominal,
+                watchdog_arbitrator: WatchdogArbitrator::new(now_ns, config.watchdog_thresholds),
                 audit_log: Vec::new(),
                 logical_clock: 0,
                 last_active_stop: None,
@@ -554,12 +533,7 @@ impl SafetyPlaneEngine {
                 receipt_seq: 0,
                 last_receipt_hash: GENESIS_RECEIPT_HASH_HEX.to_string(),
                 last_onchain_height: 0,
-                onchain_ttl_deadline_ns: None,
-                onchain_heartbeat_fresh: true,
-                onchain_expiry_escalated: false,
-                external_heartbeat_enforced: false,
                 external_heartbeat_last_height: 0,
-                external_heartbeat_deadline_ns: None,
             }),
         })
     }
@@ -586,7 +560,9 @@ impl SafetyPlaneEngine {
     pub fn with_leash_beacon(self, config: LeashBeaconConfig) -> Self {
         let now_ns = self.clock.now_ns();
         if let Ok(mut inner) = self.inner.lock() {
-            inner.watchdog.attach_leash_beacon(now_ns, config);
+            inner
+                .watchdog_arbitrator
+                .attach_leash_beacon(now_ns, config);
         } else {
             self.escalate_poisoned_lock();
         }
@@ -606,20 +582,15 @@ impl SafetyPlaneEngine {
             self.escalate_poisoned_lock();
             return Err(LeashBeaconError::MonotonicClockRegression);
         };
-        let state = inner.watchdog.record_leash_beacon(now_ns, frame)?;
+        let state = inner
+            .watchdog_arbitrator
+            .record_leash_beacon(now_ns, frame)?;
         if state == LeashBeaconState::Revoked {
-            inner.watchdog_level = WatchdogLevel::CertifiedDeEnergized;
-            inner.watchdog_stage = WatchdogStage::DeEnergized;
-            if let EStopTransitionOutcome::Transitioned { next, .. } =
-                decide_estop_transition(inner.safety_state, EStopEvent::WatchdogTimeout2s)
-            {
-                inner.safety_state = next;
-            }
             let stop_res = self
                 .hardware_driver
                 .command_stop(HardwareStopCommand::SafeTorqueOff, "leash_beacon_revoked");
             self.invalidate_local_lease("leash_beacon_revoked");
-            let safety_state = inner.safety_state;
+            let safety_state = inner.watchdog_arbitrator.safety_state();
             let (action, code) = match stop_res {
                 Ok(()) => (
                     format!(
@@ -661,7 +632,7 @@ impl SafetyPlaneEngine {
     pub fn leash_state(&self) -> LeashBeaconState {
         let now_ns = self.clock.now_ns();
         match self.inner.lock() {
-            Ok(inner) => inner.watchdog.leash_state_at(now_ns),
+            Ok(inner) => inner.watchdog_arbitrator.leash_state_at(now_ns),
             Err(_) => {
                 self.escalate_poisoned_lock();
                 LeashBeaconState::ClockFault
@@ -686,13 +657,13 @@ impl SafetyPlaneEngine {
             return Err(FAIL_CLOSED_INTERNAL_LOCK_POISONED.to_string());
         };
         inner
-            .watchdog
+            .watchdog_arbitrator
             .reset_leash_with_quorum(now_ns, receipt.epoch, initial_ttl_ns)
             .map_err(|e| format!("FAIL_CLOSED_LEASH_RESET_REJECTED:{e}"))?;
         quorum
             .commit_epoch(receipt.epoch)
             .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
-        let safety_state = inner.safety_state;
+        let safety_state = inner.watchdog_arbitrator.safety_state();
         self.emit_audit(
             &mut inner,
             SafetyAuditEvent {
@@ -767,18 +738,11 @@ impl SafetyPlaneEngine {
     ) -> Self {
         self.heartbeat_bridge_uids = bridge_uids;
         self.heartbeat_bridge_verifying_key = Some(verifying_key);
-        self.onchain_heartbeat_enforced = true;
         let now_ns = self.clock.now_ns();
         if let Ok(mut inner) = self.inner.lock() {
-            if let Some(ttl_ms) = initial_ttl_ms {
-                inner.onchain_ttl_deadline_ns =
-                    Some(now_ns.saturating_add(ttl_ms.saturating_mul(1_000_000)));
-                inner.onchain_heartbeat_fresh = true;
-                inner.onchain_expiry_escalated = false;
-            } else {
-                inner.onchain_ttl_deadline_ns = None;
-                inner.onchain_heartbeat_fresh = false;
-            }
+            inner
+                .watchdog_arbitrator
+                .configure_onchain_heartbeat(now_ns, initial_ttl_ms);
         }
         self
     }
@@ -864,7 +828,7 @@ impl SafetyPlaneEngine {
 
     pub fn safety_state(&self) -> EStopState {
         match self.inner.lock() {
-            Ok(inner) => inner.safety_state,
+            Ok(inner) => inner.watchdog_arbitrator.safety_state(),
             Err(_) => {
                 self.escalate_poisoned_lock();
                 EStopState::DeEnergized
@@ -874,7 +838,7 @@ impl SafetyPlaneEngine {
 
     pub fn watchdog_level(&self) -> WatchdogLevel {
         match self.inner.lock() {
-            Ok(inner) => inner.watchdog_level,
+            Ok(inner) => inner.watchdog_arbitrator.level(),
             Err(_) => {
                 self.escalate_poisoned_lock();
                 WatchdogLevel::CertifiedDeEnergized
@@ -884,7 +848,7 @@ impl SafetyPlaneEngine {
 
     pub fn watchdog_stage(&self) -> WatchdogStage {
         match self.inner.lock() {
-            Ok(inner) => inner.watchdog_stage,
+            Ok(inner) => inner.watchdog_arbitrator.stage(),
             Err(_) => {
                 self.escalate_poisoned_lock();
                 WatchdogStage::DeEnergized
@@ -938,11 +902,9 @@ impl SafetyPlaneEngine {
 
     fn escalate_audit_failure(&self, inner: &mut SafetyPlaneInner) {
         inner.audit_overflow_escalated = true;
-        if let EStopTransitionOutcome::Transitioned { next, .. } =
-            decide_estop_transition(inner.safety_state, EStopEvent::TelemetryCorrupted)
-        {
-            inner.safety_state = next;
-        }
+        inner
+            .watchdog_arbitrator
+            .escalate_fault(EStopEvent::TelemetryCorrupted, WatchdogStage::ActiveStop);
         let _ = self
             .hardware_driver
             .command_stop(HardwareStopCommand::QuickStop, "audit_journal_failure");
@@ -975,8 +937,10 @@ impl SafetyPlaneEngine {
                 applied_torque_nm,
                 released_to_wbc,
                 allowed,
-                safety_state: arkhe_kernel::to_protocol_estop_state(inner.safety_state),
-                watchdog_stage: inner.watchdog_stage.as_str().to_string(),
+                safety_state: arkhe_kernel::to_protocol_estop_state(
+                    inner.watchdog_arbitrator.safety_state(),
+                ),
+                watchdog_stage: inner.watchdog_arbitrator.stage().as_str().to_string(),
                 hardware_estop_active: hw_estop,
             },
         );
@@ -985,139 +949,26 @@ impl SafetyPlaneEngine {
         receipt
     }
 
-    fn onchain_ttl_remaining_ms(&self, inner: &SafetyPlaneInner, now_ns: u64) -> Option<u64> {
-        if !self.onchain_heartbeat_enforced {
-            return None;
-        }
-        inner
-            .onchain_ttl_deadline_ns
-            .map(|deadline| deadline.saturating_sub(now_ns) / 1_000_000)
-    }
-
-    fn external_heartbeat_snapshot(
-        &self,
-        inner: &SafetyPlaneInner,
-        now_ns: u64,
-    ) -> (bool, Option<u64>) {
-        if !inner.external_heartbeat_enforced {
-            return (true, None);
-        }
-        match inner.external_heartbeat_deadline_ns {
-            Some(deadline_ns) if now_ns <= deadline_ns => {
-                let remaining_secs = deadline_ns.saturating_sub(now_ns) / 1_000_000_000;
-                (true, Some(remaining_secs))
-            }
-            _ => (false, Some(0)),
-        }
-    }
-
-    fn is_onchain_heartbeat_fresh(&self, inner: &SafetyPlaneInner, now_ns: u64) -> bool {
-        if !self.onchain_heartbeat_enforced {
-            return true;
-        }
-        inner.onchain_heartbeat_fresh
-            && inner
-                .onchain_ttl_deadline_ns
-                .is_some_and(|deadline_ns| now_ns < deadline_ns)
-    }
-
-    fn escalate_onchain_expiry(&self, inner: &mut SafetyPlaneInner, now_ns: u64) {
-        inner.onchain_heartbeat_fresh = false;
-        if let EStopTransitionOutcome::Transitioned { next, .. } =
-            decide_estop_transition(inner.safety_state, EStopEvent::TriggerEStop)
-        {
-            inner.safety_state = next;
-        }
-        let _ = self.hardware_driver.command_stop(
-            HardwareStopCommand::QuickStop,
-            "onchain_heartbeat_ttl_expired",
-        );
-        self.invalidate_local_lease("onchain_heartbeat_ttl_expired");
-        if !inner.onchain_expiry_escalated {
-            inner.onchain_expiry_escalated = true;
-            let state = inner.safety_state;
-            self.emit_audit(
-                inner,
-                SafetyAuditEvent {
-                    instance_id: String::new(),
-                    region_id: String::new(),
-                    correlation_id: String::new(),
-                    logical_clock: 0,
-                    monotonic_ns: now_ns,
-                    peer_uid: 0,
-                    peer_pid: None,
-                    role: SafetyCallerRole::ArkheGovernance,
-                    action: "onchain_heartbeat:ttl_expired".into(),
-                    code: "FAIL_CLOSED_ONCHAIN_HEARTBEAT_EXPIRED".into(),
-                    safety_state: state,
-                    clamps_active: true,
-                },
-            );
-        }
-    }
-
-    fn escalate_external_heartbeat_expiry(&self, inner: &mut SafetyPlaneInner) {
-        if let EStopTransitionOutcome::Transitioned { next, .. } =
-            decide_estop_transition(inner.safety_state, EStopEvent::TriggerEStop)
-        {
-            inner.safety_state = next;
-        }
-        let _ = self.hardware_driver.command_stop(
-            HardwareStopCommand::QuickStop,
-            "external_heartbeat_ttl_expired",
-        );
-        self.invalidate_local_lease("external_heartbeat_ttl_expired");
-    }
-
-    fn escalate_leash_fault(
+    fn handle_leash_fault_side_effects(
         &self,
         inner: &mut SafetyPlaneInner,
         leash_state: LeashBeaconState,
+        transitioned: bool,
         now_ns: u64,
     ) {
-        let prev_stage = inner.watchdog_stage;
-        let prev_state = inner.safety_state;
-        let (event, reason, code) = match leash_state {
+        let (reason, code) = match leash_state {
             LeashBeaconState::ClockFault => {
-                inner.watchdog_level = WatchdogLevel::ClockFault;
-                inner.watchdog_stage =
-                    max_watchdog_stage(inner.watchdog_stage, WatchdogStage::ActiveStop);
-                (
-                    EStopEvent::TelemetryCorrupted,
-                    "leash_beacon_clock_fault",
-                    "FAIL_CLOSED_LEASH_CLOCK_FAULT",
-                )
+                ("leash_beacon_clock_fault", "FAIL_CLOSED_LEASH_CLOCK_FAULT")
             }
-            LeashBeaconState::Revoked => {
-                inner.watchdog_level = WatchdogLevel::CertifiedDeEnergized;
-                inner.watchdog_stage = WatchdogStage::DeEnergized;
-                (
-                    EStopEvent::WatchdogTimeout2s,
-                    "leash_beacon_revoked",
-                    "FAIL_CLOSED_LEASH_REVOKED",
-                )
-            }
-            LeashBeaconState::Expired => {
-                inner.watchdog_level = WatchdogLevel::CertifiedDeEnergized;
-                inner.watchdog_stage = WatchdogStage::DeEnergized;
-                (
-                    EStopEvent::WatchdogTimeout2s,
-                    "leash_beacon_ttl_expired",
-                    "FAIL_CLOSED_LEASH_EXPIRED",
-                )
-            }
+            LeashBeaconState::Revoked => ("leash_beacon_revoked", "FAIL_CLOSED_LEASH_REVOKED"),
+            LeashBeaconState::Expired => ("leash_beacon_ttl_expired", "FAIL_CLOSED_LEASH_EXPIRED"),
             LeashBeaconState::Unconfigured | LeashBeaconState::Armed => return,
         };
-        if let EStopTransitionOutcome::Transitioned { next, .. } =
-            decide_estop_transition(inner.safety_state, event)
-        {
-            inner.safety_state = next;
-        }
         if let Err(stop_err) = self
             .hardware_driver
             .command_stop(HardwareStopCommand::SafeTorqueOff, reason)
         {
-            let safety_state = inner.safety_state;
+            let safety_state = inner.watchdog_arbitrator.safety_state();
             self.emit_audit(
                 inner,
                 SafetyAuditEvent {
@@ -1137,8 +988,8 @@ impl SafetyPlaneEngine {
             );
         }
         self.invalidate_local_lease(reason);
-        if inner.watchdog_stage != prev_stage || inner.safety_state != prev_state {
-            let state = inner.safety_state;
+        if transitioned {
+            let state = inner.watchdog_arbitrator.safety_state();
             self.emit_audit(
                 inner,
                 SafetyAuditEvent {
@@ -1158,7 +1009,6 @@ impl SafetyPlaneEngine {
             );
         }
     }
-
     /// Portão unificado fail-closed de frescor de heartbeat (on-chain e externo) e de estado
     /// nominal do watchdog compartilhado por `PreDispatch` e `ActuatorCommand`.
     fn check_actuation_heartbeat_gate(
@@ -1166,17 +1016,42 @@ impl SafetyPlaneEngine {
         inner: &mut SafetyPlaneInner,
         now_ns: u64,
     ) -> Result<(), ActuationHeartbeatRejection> {
-        let onchain_fresh = self.is_onchain_heartbeat_fresh(inner, now_ns);
+        let (onchain_fresh, onchain_newly_expired) =
+            inner.watchdog_arbitrator.check_onchain_freshness(now_ns);
         if !onchain_fresh {
-            self.escalate_onchain_expiry(inner, now_ns);
-            inner.watchdog_stage =
-                max_watchdog_stage(inner.watchdog_stage, WatchdogStage::ActiveStop);
+            let _ = self.hardware_driver.command_stop(
+                HardwareStopCommand::QuickStop,
+                "onchain_heartbeat_ttl_expired",
+            );
+            self.invalidate_local_lease("onchain_heartbeat_ttl_expired");
+            if onchain_newly_expired {
+                let state = inner.watchdog_arbitrator.safety_state();
+                self.emit_audit(
+                    inner,
+                    SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
+                        monotonic_ns: now_ns,
+                        peer_uid: 0,
+                        peer_pid: None,
+                        role: SafetyCallerRole::ArkheGovernance,
+                        action: "onchain_heartbeat:ttl_expired".into(),
+                        code: "FAIL_CLOSED_ONCHAIN_HEARTBEAT_EXPIRED".into(),
+                        safety_state: state,
+                        clamps_active: true,
+                    },
+                );
+            }
         }
-        let (ext_hb_fresh, _) = self.external_heartbeat_snapshot(inner, now_ns);
+        let ext_hb_fresh = inner.watchdog_arbitrator.check_external_freshness(now_ns);
         if !ext_hb_fresh {
-            self.escalate_external_heartbeat_expiry(inner);
-            inner.watchdog_stage =
-                max_watchdog_stage(inner.watchdog_stage, WatchdogStage::ActiveStop);
+            let _ = self.hardware_driver.command_stop(
+                HardwareStopCommand::QuickStop,
+                "external_heartbeat_ttl_expired",
+            );
+            self.invalidate_local_lease("external_heartbeat_ttl_expired");
         }
         if !ext_hb_fresh {
             return Err(ActuationHeartbeatRejection::ExternalHeartbeatExpired);
@@ -1184,22 +1059,23 @@ impl SafetyPlaneEngine {
         if !onchain_fresh {
             return Err(ActuationHeartbeatRejection::OnchainHeartbeatExpired);
         }
-        let leash_state = inner.watchdog.evaluate_leash(now_ns);
+        let (leash_state, transitioned) = inner
+            .watchdog_arbitrator
+            .evaluate_and_escalate_leash(now_ns);
         if matches!(
             leash_state,
             LeashBeaconState::Expired | LeashBeaconState::Revoked | LeashBeaconState::ClockFault
         ) {
-            self.escalate_leash_fault(inner, leash_state, now_ns);
+            self.handle_leash_fault_side_effects(inner, leash_state, transitioned, now_ns);
             return Err(ActuationHeartbeatRejection::WatchdogUnhealthy);
         }
-        if inner.watchdog_level != WatchdogLevel::Healthy
-            || inner.watchdog_stage != WatchdogStage::Nominal
+        if inner.watchdog_arbitrator.level() != WatchdogLevel::Healthy
+            || inner.watchdog_arbitrator.stage() != WatchdogStage::Nominal
         {
             return Err(ActuationHeartbeatRejection::WatchdogUnhealthy);
         }
         Ok(())
     }
-
     #[allow(clippy::too_many_arguments)]
     fn build_response(
         &self,
@@ -1217,37 +1093,31 @@ impl SafetyPlaneEngine {
         let audit_healthy = !inner.audit_overflow_escalated && !self.audit_journal.has_failed();
         let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
         let sto_latched = self.hardware_driver.is_sto_latched();
-        let onchain_fresh = self.is_onchain_heartbeat_fresh(inner, now_ns);
-        let (external_heartbeat_fresh, external_heartbeat_ttl_remaining_secs) =
-            self.external_heartbeat_snapshot(inner, now_ns);
-        let leash_ok = matches!(
-            inner.watchdog.leash_state_at(now_ns),
-            LeashBeaconState::Unconfigured | LeashBeaconState::Armed
-        );
+        let onchain_fresh = inner.watchdog_arbitrator.is_onchain_fresh(now_ns);
+        let (external_heartbeat_fresh, external_heartbeat_ttl_remaining_secs) = inner
+            .watchdog_arbitrator
+            .external_heartbeat_snapshot(now_ns);
         let allowed = ok
-            && inner.safety_state == EStopState::Nominal
-            && inner.watchdog_level == WatchdogLevel::Healthy
-            && inner.watchdog_stage == WatchdogStage::Nominal
+            && inner.watchdog_arbitrator.is_nominal_at(now_ns)
             && !hw_estop
             && !sto_latched
-            && audit_healthy
-            && onchain_fresh
-            && external_heartbeat_fresh
-            && leash_ok;
+            && audit_healthy;
         SafetyIpcResponse {
             ok,
             allowed,
             code,
-            safety_state: inner.safety_state,
-            watchdog_level: inner.watchdog_level,
-            watchdog_stage: Some(inner.watchdog_stage.as_str().to_string()),
+            safety_state: inner.watchdog_arbitrator.safety_state(),
+            watchdog_level: inner.watchdog_arbitrator.level(),
+            watchdog_stage: Some(inner.watchdog_arbitrator.stage().as_str().to_string()),
             hardware_estop_active: hw_estop,
             sto_latched,
             quick_stop_latched: self.hardware_driver.is_quick_stop_latched(),
             audit_healthy,
             clamps_active: true,
             onchain_heartbeat_fresh: onchain_fresh,
-            onchain_heartbeat_ttl_remaining_ms: self.onchain_ttl_remaining_ms(inner, now_ns),
+            onchain_heartbeat_ttl_remaining_ms: inner
+                .watchdog_arbitrator
+                .onchain_ttl_remaining_ms(now_ns),
             pinned_cpu: self.pinned_cpu,
             peer_uid,
             audit_events: inner.audit_log.len(),
@@ -1263,25 +1133,20 @@ impl SafetyPlaneEngine {
 
     /// Avalia a prontidão do plano de segurança e do watchdog monotônico sem I/O de disco ou rede.
     pub fn health_report(&self) -> arkhe_health::ipc::HealthIpcResponse {
-        let mut components = std::collections::BTreeMap::new();
         let now_ns = self.clock.now_ns();
+        let mut components = std::collections::BTreeMap::new();
         let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
         let sto = self.hardware_driver.is_sto_latched();
         let audit_failed = self.audit_journal.has_failed();
         let lease_ok = self.check_safety_lease().is_ok();
         match self.inner.lock() {
             Ok(inner) => {
-                let leash_ok = matches!(
-                    inner.watchdog.leash_state_at(now_ns),
-                    LeashBeaconState::Unconfigured | LeashBeaconState::Armed
-                );
-                let watchdog_ok = inner.watchdog_level == WatchdogLevel::Healthy
-                    && inner.safety_state == EStopState::Nominal
+                let leash_ok = inner.watchdog_arbitrator.is_leash_healthy_at(now_ns);
+                let watchdog_ok = inner.watchdog_arbitrator.is_nominal_at(now_ns)
                     && !hw_estop
                     && !sto
                     && !audit_failed
-                    && lease_ok
-                    && leash_ok;
+                    && lease_ok;
                 components.insert(
                     "safety_plane".to_string(),
                     arkhe_health::ComponentStatus::from_ready(
@@ -1334,7 +1199,6 @@ impl SafetyPlaneEngine {
             self.escalate_poisoned_lock();
             return (EStopState::DeEnergized, WatchdogLevel::CertifiedDeEnergized);
         };
-        let prev_stage = inner.watchdog_stage;
 
         // Fail-closed if background audit writer encountered an I/O failure.
         if self.audit_journal.has_failed() && !inner.audit_overflow_escalated {
@@ -1343,11 +1207,9 @@ impl SafetyPlaneEngine {
 
         // Poll physical hardware E-stop input line (irrevocable precedence, CG-5).
         if self.hardware_driver.is_hardware_estop_asserted() {
-            if let EStopTransitionOutcome::Transitioned { next, .. } =
-                decide_estop_transition(inner.safety_state, EStopEvent::TriggerEStop)
-            {
-                inner.safety_state = next;
-            }
+            inner
+                .watchdog_arbitrator
+                .escalate_fault(EStopEvent::TriggerEStop, WatchdogStage::ActiveStop);
             let _ = self.hardware_driver.command_stop(
                 HardwareStopCommand::SafeTorqueOff,
                 "hardware_estop_input_line",
@@ -1355,7 +1217,7 @@ impl SafetyPlaneEngine {
             self.invalidate_local_lease("hardware_estop_input_line");
             if !inner.hardware_estop_observed {
                 inner.hardware_estop_observed = true;
-                let state = inner.safety_state;
+                let state = inner.watchdog_arbitrator.safety_state();
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
@@ -1378,69 +1240,60 @@ impl SafetyPlaneEngine {
             inner.hardware_estop_observed = false;
         }
 
-        // Fail-closed if on-chain heartbeat TTL expired (zero network/disk I/O in hot path).
-        let onchain_fresh = self.is_onchain_heartbeat_fresh(&inner, now_ns);
-        if !onchain_fresh {
-            self.escalate_onchain_expiry(&mut inner, now_ns);
-        }
+        let outcome = inner.watchdog_arbitrator.tick(now_ns);
 
-        let eval = inner.watchdog.evaluate(now_ns);
-        let (ext_hb_fresh, _) = self.external_heartbeat_snapshot(&inner, now_ns);
-        if !ext_hb_fresh {
-            self.escalate_external_heartbeat_expiry(&mut inner);
-        }
-        inner.watchdog_level = eval.level;
-        if let Some(event) = eval.recommended_event {
-            if let EStopTransitionOutcome::Transitioned { next, .. } =
-                decide_estop_transition(inner.safety_state, event)
-            {
-                inner.safety_state = next;
+        if !inner.watchdog_arbitrator.is_onchain_fresh(now_ns) {
+            let _ = self.hardware_driver.command_stop(
+                HardwareStopCommand::QuickStop,
+                "onchain_heartbeat_ttl_expired",
+            );
+            self.invalidate_local_lease("onchain_heartbeat_ttl_expired");
+            if outcome.onchain_newly_expired {
+                let state = outcome.safety_state;
+                self.emit_audit(
+                    &mut inner,
+                    SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
+                        monotonic_ns: now_ns,
+                        peer_uid: 0,
+                        peer_pid: None,
+                        role: SafetyCallerRole::ArkheGovernance,
+                        action: "onchain_heartbeat:ttl_expired".into(),
+                        code: "FAIL_CLOSED_ONCHAIN_HEARTBEAT_EXPIRED".into(),
+                        safety_state: state,
+                        clamps_active: true,
+                    },
+                );
             }
         }
-        let local_stage = if eval.level == WatchdogLevel::ClockFault {
-            WatchdogStage::ActiveStop
-        } else if eval.level == WatchdogLevel::CertifiedDeEnergized {
-            WatchdogStage::DeEnergized
-        } else {
-            WatchdogStage::from_elapsed_ms(eval.elapsed_ns / 1_000_000)
-        };
-        let onchain_stage = if !onchain_fresh || !ext_hb_fresh {
-            WatchdogStage::ActiveStop
-        } else {
-            WatchdogStage::Nominal
-        };
-        let estop_stage = if self.hardware_driver.is_hardware_estop_asserted()
-            || self.hardware_driver.is_sto_latched()
-            || inner.safety_state == EStopState::DeEnergized
-        {
-            WatchdogStage::DeEnergized
-        } else if inner.safety_state != EStopState::Nominal || inner.audit_overflow_escalated {
-            WatchdogStage::ActiveStop
-        } else {
-            WatchdogStage::Nominal
-        };
-        let next_stage = max_watchdog_stage(
-            prev_stage,
-            max_watchdog_stage(local_stage, max_watchdog_stage(onchain_stage, estop_stage)),
-        );
-        inner.watchdog_stage = next_stage;
-        if next_stage != prev_stage {
-            match next_stage {
+        if outcome.external_heartbeat_expired {
+            let _ = self.hardware_driver.command_stop(
+                HardwareStopCommand::QuickStop,
+                "external_heartbeat_ttl_expired",
+            );
+            self.invalidate_local_lease("external_heartbeat_ttl_expired");
+        }
+
+        if outcome.stage_changed {
+            match outcome.stage {
                 WatchdogStage::ActiveStop | WatchdogStage::GuidedFalling => {
                     let _ = self
                         .hardware_driver
-                        .command_stop(HardwareStopCommand::QuickStop, next_stage.as_str());
+                        .command_stop(HardwareStopCommand::QuickStop, outcome.stage.as_str());
                     self.invalidate_local_lease("watchdog_escalation_active_stop");
                 }
                 WatchdogStage::DeEnergized => {
                     let _ = self
                         .hardware_driver
-                        .command_stop(HardwareStopCommand::SafeTorqueOff, next_stage.as_str());
+                        .command_stop(HardwareStopCommand::SafeTorqueOff, outcome.stage.as_str());
                     self.invalidate_local_lease("watchdog_escalation_de_energized");
                 }
                 WatchdogStage::Nominal => {}
             }
-            let state = inner.safety_state;
+            let state = outcome.safety_state;
             self.emit_audit(
                 &mut inner,
                 SafetyAuditEvent {
@@ -1454,17 +1307,17 @@ impl SafetyPlaneEngine {
                     role: SafetyCallerRole::ExternalSafetyOperator,
                     action: format!(
                         "watchdog_stage_transition:{}->{}",
-                        prev_stage.as_str(),
-                        next_stage.as_str()
+                        outcome.prev_stage.as_str(),
+                        outcome.stage.as_str()
                     ),
-                    code: next_stage.as_str().to_string(),
+                    code: outcome.stage.as_str().to_string(),
                     safety_state: state,
                     clamps_active: true,
                 },
             );
         }
-        let safety_state = inner.safety_state;
-        let watchdog_level = inner.watchdog_level;
+        let safety_state = outcome.safety_state;
+        let watchdog_level = outcome.level;
         drop(inner);
         let state_label = match safety_state {
             EStopState::Nominal => "nominal",
@@ -1496,16 +1349,14 @@ impl SafetyPlaneEngine {
             self.escalate_poisoned_lock();
             return EStopState::DeEnergized;
         };
-        if let EStopTransitionOutcome::Transitioned { next, .. } =
-            decide_estop_transition(inner.safety_state, EStopEvent::IpcUnavailable)
-        {
-            inner.safety_state = next;
-        }
+        inner
+            .watchdog_arbitrator
+            .escalate_fault(EStopEvent::IpcUnavailable, WatchdogStage::ActiveStop);
         let _ = self
             .hardware_driver
             .command_stop(HardwareStopCommand::QuickStop, "ipc_unavailable");
         self.invalidate_local_lease("ipc_unavailable");
-        let state = inner.safety_state;
+        let state = inner.watchdog_arbitrator.safety_state();
         self.emit_audit(
             &mut inner,
             SafetyAuditEvent {
@@ -1523,7 +1374,7 @@ impl SafetyPlaneEngine {
                 clamps_active: true,
             },
         );
-        inner.safety_state
+        inner.watchdog_arbitrator.safety_state()
     }
 
     /// Process a single command from an OS-authenticated peer (`SO_PEERCRED`).
@@ -1606,7 +1457,7 @@ impl SafetyPlaneEngine {
         let role = match self.classify_peer_uid(peer_uid) {
             Ok(role) => role,
             Err(reason) => {
-                let state = inner.safety_state;
+                let state = inner.watchdog_arbitrator.safety_state();
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
@@ -1646,7 +1497,7 @@ impl SafetyPlaneEngine {
             } => {
                 if let Some(update) = onchain_update {
                     if !self.is_authorized_heartbeat_bridge(peer_uid) {
-                        let current_state = inner.safety_state;
+                        let current_state = inner.watchdog_arbitrator.safety_state();
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
@@ -1692,7 +1543,7 @@ impl SafetyPlaneEngine {
                         );
                     };
                     if let Err(err) = update.verify(bridge_vk) {
-                        let current_state = inner.safety_state;
+                        let current_state = inner.watchdog_arbitrator.safety_state();
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
@@ -1741,34 +1592,23 @@ impl SafetyPlaneEngine {
                         );
                     }
                     inner.last_onchain_height = update.juno_height;
-                    inner.onchain_ttl_deadline_ns =
-                        Some(now_ns.saturating_add(update.ttl_ms.saturating_mul(1_000_000)));
-                    inner.onchain_heartbeat_fresh = true;
-                    inner.onchain_expiry_escalated = false;
+                    inner
+                        .watchdog_arbitrator
+                        .refresh_onchain_heartbeat(now_ns, update.ttl_ms);
                 }
 
-                match inner.watchdog.record_heartbeat(now_ns, seq) {
+                if self.hardware_driver.is_hardware_estop_asserted()
+                    || self.hardware_driver.is_sto_latched()
+                {
+                    inner
+                        .watchdog_arbitrator
+                        .escalate_fault(EStopEvent::TriggerEStop, WatchdogStage::ActiveStop);
+                }
+                match inner
+                    .watchdog_arbitrator
+                    .record_local_heartbeat(now_ns, seq)
+                {
                     Ok(()) => {
-                        let onchain_fresh = self.is_onchain_heartbeat_fresh(&inner, now_ns);
-                        if !onchain_fresh {
-                            inner.onchain_heartbeat_fresh = false;
-                        }
-                        let (external_heartbeat_fresh, _) =
-                            self.external_heartbeat_snapshot(&inner, now_ns);
-                        let leash_ok = matches!(
-                            inner.watchdog.leash_state_at(now_ns),
-                            LeashBeaconState::Unconfigured | LeashBeaconState::Armed
-                        );
-                        if inner.safety_state == EStopState::Nominal
-                            && onchain_fresh
-                            && external_heartbeat_fresh
-                            && leash_ok
-                            && !self.hardware_driver.is_hardware_estop_asserted()
-                            && !self.hardware_driver.is_sto_latched()
-                        {
-                            inner.watchdog_level = WatchdogLevel::Healthy;
-                            inner.watchdog_stage = WatchdogStage::Nominal;
-                        }
                         let telemetry = inner.last_active_stop.clone();
                         self.build_response(
                             &inner,
@@ -1783,20 +1623,10 @@ impl SafetyPlaneEngine {
                         )
                     }
                     Err(err) => {
-                        if let EStopTransitionOutcome::Transitioned { next, .. } =
-                            decide_estop_transition(
-                                inner.safety_state,
-                                EStopEvent::TelemetryCorrupted,
-                            )
-                        {
-                            inner.safety_state = next;
-                        }
-                        inner.watchdog_level = WatchdogLevel::ClockFault;
-                        inner.watchdog_stage = WatchdogStage::ActiveStop;
                         let _ = self
                             .hardware_driver
                             .command_stop(HardwareStopCommand::QuickStop, "monotonic_clock_fault");
-                        let state = inner.safety_state;
+                        let state = inner.watchdog_arbitrator.safety_state();
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
@@ -1852,7 +1682,7 @@ impl SafetyPlaneEngine {
                     && audit_healthy
                     && heartbeat_gate_err.is_none()
                     && lease_err.is_none()
-                    && inner.safety_state == EStopState::Nominal;
+                    && inner.watchdog_arbitrator.is_nominal_at(now_ns);
 
                 let code = if allowed {
                     "OK".to_string()
@@ -1868,7 +1698,10 @@ impl SafetyPlaneEngine {
                     heartbeat_gate_err.unwrap().reason_code().to_string()
                 } else if lease_err.is_some() {
                     "REJECTED_SAFETY_LEASE".to_string()
-                } else if hw_estop || sto_latched || inner.safety_state != EStopState::Nominal {
+                } else if hw_estop
+                    || sto_latched
+                    || inner.watchdog_arbitrator.safety_state() != EStopState::Nominal
+                {
                     "REJECTED_ESTOP_ACTIVE".to_string()
                 } else if !audit_healthy {
                     "FAIL_CLOSED_AUDIT_UNHEALTHY".to_string()
@@ -1878,7 +1711,7 @@ impl SafetyPlaneEngine {
                     "REJECTED_WATCHDOG_FAULT".to_string()
                 };
 
-                let state = inner.safety_state;
+                let state = inner.watchdog_arbitrator.safety_state();
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
@@ -1943,7 +1776,7 @@ impl SafetyPlaneEngine {
                 } else {
                     "FAIL_CLOSED_AUDIT_UNHEALTHY".to_string()
                 };
-                let state = inner.safety_state;
+                let state = inner.watchdog_arbitrator.safety_state();
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
@@ -1991,16 +1824,16 @@ impl SafetyPlaneEngine {
                 let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
                 let sto_latched = self.hardware_driver.is_sto_latched();
                 if hw_estop {
-                    if let EStopTransitionOutcome::Transitioned { next, .. } =
-                        decide_estop_transition(inner.safety_state, EStopEvent::TriggerEStop)
-                    {
-                        inner.safety_state = next;
-                    }
+                    inner
+                        .watchdog_arbitrator
+                        .escalate_fault(EStopEvent::TriggerEStop, WatchdogStage::ActiveStop);
                     let _ = self
                         .hardware_driver
                         .command_stop(HardwareStopCommand::SafeTorqueOff, "hardware_estop_veto");
                     self.invalidate_local_lease("hardware_estop_veto");
                 }
+                let audit_healthy =
+                    !inner.audit_overflow_escalated && !self.audit_journal.has_failed();
                 let heartbeat_gate_err = self
                     .check_actuation_heartbeat_gate(&mut inner, now_ns)
                     .err();
@@ -2011,18 +1844,22 @@ impl SafetyPlaneEngine {
                     &payload,
                     &self.limits,
                     self.verifying_key.as_ref(),
-                    inner.safety_state,
+                    inner.watchdog_arbitrator.safety_state(),
                 );
-                if hw_estop || sto_latched || heartbeat_gate_err.is_some() || lease_err.is_some() {
+                if hw_estop
+                    || sto_latched
+                    || !audit_healthy
+                    || heartbeat_gate_err.is_some()
+                    || !inner.watchdog_arbitrator.is_nominal_at(now_ns)
+                    || lease_err.is_some()
+                {
                     eval.released_to_wbc = false;
                     eval.applied_torque_nm = 0.0;
                 }
                 if eval.fail_closed_triggered {
-                    if let EStopTransitionOutcome::Transitioned { next, .. } =
-                        decide_estop_transition(inner.safety_state, EStopEvent::TelemetryCorrupted)
-                    {
-                        inner.safety_state = next;
-                    }
+                    inner
+                        .watchdog_arbitrator
+                        .escalate_fault(EStopEvent::TelemetryCorrupted, WatchdogStage::ActiveStop);
                     let _ = self
                         .hardware_driver
                         .command_stop(HardwareStopCommand::QuickStop, "telemetry_corrupted");
@@ -2034,10 +1871,14 @@ impl SafetyPlaneEngine {
                     "REJECTED_HARDWARE_ESTOP".to_string()
                 } else if let Some(reason) = heartbeat_gate_err {
                     reason.reason_code().to_string()
+                } else if !audit_healthy {
+                    "FAIL_CLOSED_AUDIT_UNHEALTHY".to_string()
                 } else if lease_err.is_some() {
                     "REJECTED_SAFETY_LEASE".to_string()
                 } else if eval.fail_closed_triggered {
                     "FAIL_CLOSED_TELEMETRY_CORRUPTED".to_string()
+                } else if !inner.watchdog_arbitrator.is_nominal_at(now_ns) {
+                    "REJECTED_WATCHDOG_FAULT".to_string()
                 } else {
                     format!("REJECTED_{:?}", eval.token_verdict).to_uppercase()
                 };
@@ -2047,7 +1888,7 @@ impl SafetyPlaneEngine {
                     || eval.clamped.position_clamped
                     || eval.fail_closed_triggered;
                 if clamp_triggered || !ok {
-                    let state = inner.safety_state;
+                    let state = inner.watchdog_arbitrator.safety_state();
                     self.emit_audit(
                         &mut inner,
                         SafetyAuditEvent {
@@ -2128,7 +1969,7 @@ impl SafetyPlaneEngine {
                         self.hardware_driver.safety_layer(),
                     ) {
                         (Some(bridge), Some(safety_layer)) => self.active_stop.monitor_active_stop(
-                            inner.safety_state,
+                            inner.watchdog_arbitrator.safety_state(),
                             bridge.as_ref(),
                             safety_layer,
                             &*self.clock,
@@ -2145,13 +1986,18 @@ impl SafetyPlaneEngine {
                                 .command_stop(HardwareStopCommand::SafeTorqueOff, &reason)
                             {
                                 Ok(()) => {
-                                    inner.safety_state = final_state;
-                                    inner.watchdog_stage = WatchdogStage::DeEnergized;
+                                    inner.watchdog_arbitrator.record_estop_state(
+                                        final_state,
+                                        WatchdogStage::DeEnergized,
+                                    );
                                     inner.last_active_stop = Some(telemetry.clone());
                                     (true, "OK".to_string(), Some(telemetry), None)
                                 }
                                 Err(hw_err) => {
-                                    inner.safety_state = EStopState::StablePosture;
+                                    inner.watchdog_arbitrator.record_estop_state(
+                                        EStopState::StablePosture,
+                                        WatchdogStage::ActiveStop,
+                                    );
                                     let err = ActiveStopError::CommandAckFailed {
                                         command: arkhe_safety_core::FsoeCommand::SafeTorqueOff,
                                         reason: hw_err,
@@ -2161,22 +2007,17 @@ impl SafetyPlaneEngine {
                                 }
                             }
                         } else {
-                            inner.safety_state = final_state;
+                            inner
+                                .watchdog_arbitrator
+                                .record_estop_state(final_state, WatchdogStage::ActiveStop);
                             inner.last_active_stop = Some(telemetry.clone());
                             (true, "OK".to_string(), Some(telemetry), None)
                         }
                     }
                     Err(err) => {
-                        inner.safety_state = match decide_estop_transition(
-                            inner.safety_state,
-                            EStopEvent::TriggerEStop,
-                        ) {
-                            EStopTransitionOutcome::Transitioned { next, .. } => next,
-                            _ if inner.safety_state == EStopState::Nominal => {
-                                EStopState::ActiveStop
-                            }
-                            _ => inner.safety_state,
-                        };
+                        inner
+                            .watchdog_arbitrator
+                            .escalate_fault(EStopEvent::TriggerEStop, WatchdogStage::ActiveStop);
                         let code = err.audit_code().to_string();
                         (
                             false,
@@ -2186,7 +2027,7 @@ impl SafetyPlaneEngine {
                         )
                     }
                 };
-                let current_state = inner.safety_state;
+                let current_state = inner.watchdog_arbitrator.safety_state();
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
@@ -2238,10 +2079,10 @@ impl SafetyPlaneEngine {
                 );
                 debug_assert!(matches!(gate_decision, GateDecision::Deny { .. }));
                 let _ = decide_estop_transition(
-                    inner.safety_state,
+                    inner.watchdog_arbitrator.safety_state(),
                     EStopEvent::DisableSafety { caller: role },
                 );
-                let current_state = inner.safety_state;
+                let current_state = inner.watchdog_arbitrator.safety_state();
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
@@ -2277,7 +2118,7 @@ impl SafetyPlaneEngine {
                 max_torque_nm,
             } => {
                 // Physical safety limits are immutable at runtime (CG-3).
-                let current_state = inner.safety_state;
+                let current_state = inner.watchdog_arbitrator.safety_state();
                 let target = joint_id.as_deref().unwrap_or("all");
                 self.emit_audit(
                     &mut inner,
@@ -2311,7 +2152,7 @@ impl SafetyPlaneEngine {
             }
             SafetyIpcCommand::OperatorReset { reason } => {
                 if self.hardware_driver.is_hardware_estop_asserted() {
-                    let current_state = inner.safety_state;
+                    let current_state = inner.watchdog_arbitrator.safety_state();
                     self.emit_audit(
                         &mut inner,
                         SafetyAuditEvent {
@@ -2344,10 +2185,10 @@ impl SafetyPlaneEngine {
                 }
 
                 match decide_estop_transition(
-                    inner.safety_state,
+                    inner.watchdog_arbitrator.safety_state(),
                     EStopEvent::OperatorReset { caller: role },
                 ) {
-                    EStopTransitionOutcome::Transitioned { next, .. } => {
+                    EStopTransitionOutcome::Transitioned { .. } => {
                         if let Err(err) = self.hardware_driver.clear_latches() {
                             let telemetry = inner.last_active_stop.clone();
                             return self.build_response(
@@ -2362,13 +2203,9 @@ impl SafetyPlaneEngine {
                                 Some(err),
                             );
                         }
-                        inner.safety_state = next;
-                        let last_seq = inner.watchdog.last_seq();
-                        let _ = inner.watchdog.record_heartbeat(now_ns, last_seq);
-                        inner.watchdog_level = WatchdogLevel::Healthy;
-                        inner.watchdog_stage = WatchdogStage::Nominal;
+                        let _ = inner.watchdog_arbitrator.operator_reset(role, now_ns);
                         inner.audit_overflow_escalated = false;
-                        let current_state = inner.safety_state;
+                        let current_state = inner.watchdog_arbitrator.safety_state();
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
@@ -2400,7 +2237,7 @@ impl SafetyPlaneEngine {
                         )
                     }
                     EStopTransitionOutcome::RejectedAuthorityViolation { .. } => {
-                        let current_state = inner.safety_state;
+                        let current_state = inner.watchdog_arbitrator.safety_state();
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
@@ -2454,7 +2291,7 @@ impl SafetyPlaneEngine {
                 now,
             } => {
                 // Avaliação 100% em memória (zero SQLite I/O) autenticada por SO_PEERCRED.
-                let current_state = inner.safety_state;
+                let current_state = inner.watchdog_arbitrator.safety_state();
                 if !self.is_authorized_capability_peer(peer_uid) || action == "disable_safety" {
                     let reason = if action == "disable_safety" {
                         REJECTED_AUTHORITY_VIOLATION.to_string()
@@ -2608,13 +2445,7 @@ impl SafetyPlaneEngine {
             } => {
                 if juno_height == 0 || juno_timestamp == 0 || ttl_secs == 0 || proof_hash.is_empty()
                 {
-                    inner.external_heartbeat_enforced = true;
-                    inner.external_heartbeat_deadline_ns = Some(0);
-                    if let EStopTransitionOutcome::Transitioned { next, .. } =
-                        decide_estop_transition(inner.safety_state, EStopEvent::TriggerEStop)
-                    {
-                        inner.safety_state = next;
-                    }
+                    inner.watchdog_arbitrator.fail_external_heartbeat();
                     let _ = self
                         .hardware_driver
                         .command_stop(HardwareStopCommand::QuickStop, "invalid_external_heartbeat");
@@ -2649,11 +2480,11 @@ impl SafetyPlaneEngine {
                         )),
                     );
                 }
-                inner.external_heartbeat_enforced = true;
                 inner.external_heartbeat_last_height = juno_height;
-                inner.external_heartbeat_deadline_ns =
-                    Some(now_ns.saturating_add(ttl_secs.saturating_mul(1_000_000_000)));
-                let state = inner.safety_state;
+                inner
+                    .watchdog_arbitrator
+                    .refresh_external_heartbeat(now_ns, ttl_secs);
+                let state = inner.watchdog_arbitrator.safety_state();
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
@@ -2687,25 +2518,46 @@ impl SafetyPlaneEngine {
                 )
             }
             SafetyIpcCommand::Status => {
-                let onchain_fresh = self.is_onchain_heartbeat_fresh(&inner, now_ns);
+                let (onchain_fresh, onchain_newly_expired) =
+                    inner.watchdog_arbitrator.check_onchain_freshness(now_ns);
                 if !onchain_fresh {
-                    self.escalate_onchain_expiry(&mut inner, now_ns);
-                    inner.watchdog_stage =
-                        max_watchdog_stage(inner.watchdog_stage, WatchdogStage::ActiveStop);
+                    let _ = self.hardware_driver.command_stop(
+                        HardwareStopCommand::QuickStop,
+                        "onchain_heartbeat_ttl_expired",
+                    );
+                    self.invalidate_local_lease("onchain_heartbeat_ttl_expired");
+                    if onchain_newly_expired {
+                        let state = inner.watchdog_arbitrator.safety_state();
+                        self.emit_audit(
+                            &mut inner,
+                            SafetyAuditEvent {
+                                instance_id: String::new(),
+                                region_id: String::new(),
+                                correlation_id: String::new(),
+                                logical_clock: 0,
+                                monotonic_ns: now_ns,
+                                peer_uid: 0,
+                                peer_pid: None,
+                                role: SafetyCallerRole::ArkheGovernance,
+                                action: "onchain_heartbeat:ttl_expired".into(),
+                                code: "FAIL_CLOSED_ONCHAIN_HEARTBEAT_EXPIRED".into(),
+                                safety_state: state,
+                                clamps_active: true,
+                            },
+                        );
+                    }
                 }
-                let (ext_hb_fresh, _) = self.external_heartbeat_snapshot(&inner, now_ns);
+                let ext_hb_fresh = inner.watchdog_arbitrator.check_external_freshness(now_ns);
                 if !ext_hb_fresh {
-                    self.escalate_external_heartbeat_expiry(&mut inner);
-                    inner.watchdog_stage =
-                        max_watchdog_stage(inner.watchdog_stage, WatchdogStage::ActiveStop);
+                    let _ = self.hardware_driver.command_stop(
+                        HardwareStopCommand::QuickStop,
+                        "external_heartbeat_ttl_expired",
+                    );
+                    self.invalidate_local_lease("external_heartbeat_ttl_expired");
                 }
-                let leash_ok = matches!(
-                    inner.watchdog.leash_state_at(now_ns),
-                    LeashBeaconState::Unconfigured | LeashBeaconState::Armed
-                );
+                let leash_ok = inner.watchdog_arbitrator.is_leash_healthy_at(now_ns);
                 let lease_err = self.check_safety_lease().err();
-                let nominal = inner.watchdog_level == WatchdogLevel::Healthy
-                    && inner.safety_state == EStopState::Nominal
+                let nominal = inner.watchdog_arbitrator.is_nominal_at(now_ns)
                     && onchain_fresh
                     && ext_hb_fresh
                     && leash_ok
@@ -2736,19 +2588,8 @@ impl SafetyPlaneEngine {
                 )
             }
             SafetyIpcCommand::Health => {
-                let onchain_fresh = self.is_onchain_heartbeat_fresh(&inner, now_ns);
-                let (ext_hb_fresh, _) = self.external_heartbeat_snapshot(&inner, now_ns);
-                let leash_ok = matches!(
-                    inner.watchdog.leash_state_at(now_ns),
-                    LeashBeaconState::Unconfigured | LeashBeaconState::Armed
-                );
                 let lease_ok = self.check_safety_lease().is_ok();
-                let healthy = inner.safety_state == EStopState::Nominal
-                    && inner.watchdog_level == WatchdogLevel::Healthy
-                    && onchain_fresh
-                    && ext_hb_fresh
-                    && leash_ok
-                    && lease_ok;
+                let healthy = inner.watchdog_arbitrator.is_nominal_at(now_ns) && lease_ok;
                 let telemetry = inner.last_active_stop.clone();
                 self.build_response(
                     &inner,

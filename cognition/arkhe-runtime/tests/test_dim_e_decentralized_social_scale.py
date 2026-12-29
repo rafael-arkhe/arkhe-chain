@@ -2289,6 +2289,25 @@ def test_social_digests_enforce_f01_nfc_jcs_and_reject_non_finite() -> None:
 
 
 @pytest.mark.parametrize(
+    "bad_receipt_hash",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "0x" + "aa" + (" " * 60) + "bb",
+        "aa" + (" " * 124) + "bb",
+        "aa" + ("\t" * 124) + "bb",
+        "aa" + ("\n" * 124) + "bb",
+    ],
+)
+def test_social_is_valid_receipt_hash_rejects_internal_whitespace(bad_receipt_hash: str) -> None:
+    """Validador _is_valid_receipt_hash de social deve rejeitar whitespace interno."""
+    from arkhe_runtime.social import _is_valid_receipt_hash
+
+    assert _is_valid_receipt_hash(bad_receipt_hash) is False
+
+
+@pytest.mark.parametrize(
     "bad_hex",
     [
         "aa" + (" " * 60) + "bb",

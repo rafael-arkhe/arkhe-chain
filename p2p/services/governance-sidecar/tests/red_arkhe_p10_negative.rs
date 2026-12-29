@@ -7,9 +7,11 @@ use ed25519_dalek::{Signer, SigningKey};
 use governance_sidecar::{
     canonical_payload_bytes, sign_ep_quorum_approval, verify_canonical_jcs_wire_bytes,
     ApprovalWindow, AuditEventType, CanonicalEpQuorumVerifier, DeviceBoundSigner, EpQuorumApproval,
-    EpQuorumError, EpQuorumGrant, EpQuorumPayload, EpQuorumVerifier, GovernanceConfig,
-    GovernanceEngine, GovernanceError, OrderedApprovalPolicy, RiskTier,
-    WardenW1CapabilityBrokerGate, EP_QUORUM_DOMAIN, MAX_GRANT_DURATION_SECS,
+    EpQuorumError, EpQuorumGrant, EpQuorumPayload, EpQuorumVerifier, FullChainLeashHop,
+    FullChainLeashProof, GovernanceConfig, GovernanceEngine, GovernanceError, LeashFullChainProof,
+    OffensiveTier, OrderedApprovalPolicy, RiskTier, WardenW1CapabilityBrokerGate,
+    ZombieBoundMetadata, ZombieBoundParams, EP_QUORUM_DOMAIN, LEASH_GENESIS_PREV_DIGEST_HEX,
+    MAX_GRANT_DURATION_SECS, MAX_ZOMBIE_BOUND_TTL_SECS, MAX_ZOMBIE_PROCESSES_CAP,
     MIN_GRANT_DURATION_SECS,
 };
 use serde_json::json;
@@ -54,6 +56,8 @@ fn make_payload(
         expires_at_unix,
         approval_window,
         ordered_policy,
+        leash_full_chain: None,
+        zombie_bound: None,
         metadata: json!({
             "zeta": 2,
             "alpha": "ok",
@@ -678,4 +682,561 @@ fn governance_engine_and_warden_w1_capability_broker_enforce_ep_quorum_end_to_en
     assert_eq!(ep_entries.len(), 2);
     assert_eq!(ep_entries[0].payload["allowed"], json!(true));
     assert_eq!(ep_entries[1].payload["allowed"], json!(false));
+}
+
+fn valid_leash_full_chain() -> LeashFullChainProof {
+    LeashFullChainProof {
+        root_beacon_hash: "11".repeat(32),
+        tip_beacon_hash: "22".repeat(32),
+        chain_commitment_hash: "33".repeat(32),
+        chain_depth: 4,
+        leash_epoch: 7,
+        attested_at_unix: BASE_NOW - 10,
+        expires_at_unix: BASE_NOW + 3600,
+        full_chain_verified: true,
+    }
+}
+
+fn valid_zombie_bound() -> ZombieBoundMetadata {
+    ZombieBoundMetadata {
+        max_zombie_ttl_secs: 30,
+        observed_zombie_count: 0,
+        max_zombie_processes: 4,
+        bound_commitment_hash: "44".repeat(32),
+        fail_closed_reaper_armed: true,
+    }
+}
+
+#[test]
+fn t_r_36_critical_rejects_missing_or_invalid_leash_full_chain() {
+    let (base_verifier, [(s1, k1), (s2, k2), (s3, k3)]) = build_verifier_with_three_signers();
+    let verifier = base_verifier.with_critical_leash_and_zombie_enforcement(true);
+    let window = ApprovalWindow {
+        opens_at_unix: BASE_NOW - 600,
+        closes_at_unix: BASE_NOW + 600,
+    };
+
+    // 1. CRITICAL sem prova LEASH full-chain deve falhar fechado (R-I36).
+    let mut missing_leash = make_payload(
+        RiskTier::Critical,
+        Some(BASE_NOW + MIN_GRANT_DURATION_SECS),
+        window,
+        OrderedApprovalPolicy::unordered(),
+    );
+    missing_leash.zombie_bound = Some(valid_zombie_bound());
+    let grant_missing = EpQuorumGrant {
+        approvals: vec![
+            sign_ep_quorum_approval(&missing_leash, s1.clone(), BASE_NOW - 30, 1, &k1).unwrap(),
+            sign_ep_quorum_approval(&missing_leash, s2.clone(), BASE_NOW - 20, 2, &k2).unwrap(),
+            sign_ep_quorum_approval(&missing_leash, s3.clone(), BASE_NOW - 10, 3, &k3).unwrap(),
+        ],
+        payload: missing_leash,
+    };
+    let err = verifier
+        .verify_grant(&grant_missing, BASE_NOW)
+        .expect_err("CRITICAL sem LEASH full-chain deve ser rejeitado (R-I36)");
+    assert_eq!(err, EpQuorumError::MissingLeashFullChainProof);
+
+    // 2. Prova parcial (full_chain_verified = false) deve falhar fechado.
+    let mut partial_payload = make_payload(
+        RiskTier::Critical,
+        Some(BASE_NOW + MIN_GRANT_DURATION_SECS),
+        window,
+        OrderedApprovalPolicy::unordered(),
+    );
+    let mut partial_leash = valid_leash_full_chain();
+    partial_leash.full_chain_verified = false;
+    partial_payload.leash_full_chain = Some(partial_leash);
+    partial_payload.zombie_bound = Some(valid_zombie_bound());
+    let grant_partial = EpQuorumGrant {
+        approvals: vec![
+            sign_ep_quorum_approval(&partial_payload, s1.clone(), BASE_NOW - 30, 1, &k1).unwrap(),
+            sign_ep_quorum_approval(&partial_payload, s2.clone(), BASE_NOW - 20, 2, &k2).unwrap(),
+            sign_ep_quorum_approval(&partial_payload, s3.clone(), BASE_NOW - 10, 3, &k3).unwrap(),
+        ],
+        payload: partial_payload,
+    };
+    let err = verifier
+        .verify_grant(&grant_partial, BASE_NOW)
+        .expect_err("prova LEASH parcial deve ser rejeitada (R-I36)");
+    assert!(matches!(
+        err,
+        EpQuorumError::InvalidLeashFullChainProof { .. }
+    ));
+
+    // 3. Prova LEASH expirada deve falhar fechado.
+    let mut expired_payload = make_payload(
+        RiskTier::Critical,
+        Some(BASE_NOW + MIN_GRANT_DURATION_SECS),
+        window,
+        OrderedApprovalPolicy::unordered(),
+    );
+    let mut expired_leash = valid_leash_full_chain();
+    expired_leash.expires_at_unix = BASE_NOW - 1;
+    expired_payload.leash_full_chain = Some(expired_leash);
+    expired_payload.zombie_bound = Some(valid_zombie_bound());
+    let grant_expired = EpQuorumGrant {
+        approvals: vec![
+            sign_ep_quorum_approval(&expired_payload, s1.clone(), BASE_NOW - 30, 1, &k1).unwrap(),
+            sign_ep_quorum_approval(&expired_payload, s2.clone(), BASE_NOW - 20, 2, &k2).unwrap(),
+            sign_ep_quorum_approval(&expired_payload, s3.clone(), BASE_NOW - 10, 3, &k3).unwrap(),
+        ],
+        payload: expired_payload,
+    };
+    let err = verifier
+        .verify_grant(&grant_expired, BASE_NOW)
+        .expect_err("prova LEASH expirada deve ser rejeitada (R-I36)");
+    assert!(matches!(err, EpQuorumError::LeashProofExpired { .. }));
+
+    // 4. Prova LEASH full-chain + Zombie bound válidos são aceitos e assinados canonicamente.
+    let mut valid_payload = make_payload(
+        RiskTier::Critical,
+        Some(BASE_NOW + MIN_GRANT_DURATION_SECS),
+        window,
+        OrderedApprovalPolicy::unordered(),
+    );
+    valid_payload.leash_full_chain = Some(valid_leash_full_chain());
+    valid_payload.zombie_bound = Some(valid_zombie_bound());
+    let valid_grant = EpQuorumGrant {
+        approvals: vec![
+            sign_ep_quorum_approval(&valid_payload, s1, BASE_NOW - 30, 1, &k1).unwrap(),
+            sign_ep_quorum_approval(&valid_payload, s2, BASE_NOW - 20, 2, &k2).unwrap(),
+            sign_ep_quorum_approval(&valid_payload, s3, BASE_NOW - 10, 3, &k3).unwrap(),
+        ],
+        payload: valid_payload,
+    };
+    let verified = verifier
+        .verify_grant(&valid_grant, BASE_NOW)
+        .expect("CRITICAL com LEASH full-chain e Zombie bound válidos deve ser aceito");
+    assert_eq!(
+        verified.leash_chain_commitment_hash.as_deref(),
+        Some(valid_leash_full_chain().chain_commitment_hash.as_str())
+    );
+    assert_eq!(
+        verified.zombie_bound_commitment_hash.as_deref(),
+        Some(valid_zombie_bound().bound_commitment_hash.as_str())
+    );
+}
+
+#[test]
+fn t_r_37_critical_rejects_missing_or_invalid_zombie_bound() {
+    let (base_verifier, [(s1, k1), (s2, k2), (s3, k3)]) = build_verifier_with_three_signers();
+    let verifier = base_verifier.with_critical_leash_and_zombie_enforcement(true);
+    let window = ApprovalWindow {
+        opens_at_unix: BASE_NOW - 600,
+        closes_at_unix: BASE_NOW + 600,
+    };
+
+    // 1. CRITICAL sem metadados Zombie bound deve falhar fechado (R-I37).
+    let mut missing_zombie = make_payload(
+        RiskTier::Critical,
+        Some(BASE_NOW + MIN_GRANT_DURATION_SECS),
+        window,
+        OrderedApprovalPolicy::unordered(),
+    );
+    missing_zombie.leash_full_chain = Some(valid_leash_full_chain());
+    let grant_missing = EpQuorumGrant {
+        approvals: vec![
+            sign_ep_quorum_approval(&missing_zombie, s1.clone(), BASE_NOW - 30, 1, &k1).unwrap(),
+            sign_ep_quorum_approval(&missing_zombie, s2.clone(), BASE_NOW - 20, 2, &k2).unwrap(),
+            sign_ep_quorum_approval(&missing_zombie, s3.clone(), BASE_NOW - 10, 3, &k3).unwrap(),
+        ],
+        payload: missing_zombie,
+    };
+    let err = verifier
+        .verify_grant(&grant_missing, BASE_NOW)
+        .expect_err("CRITICAL sem metadados Zombie bound deve ser rejeitado (R-I37)");
+    assert_eq!(err, EpQuorumError::MissingZombieBoundMetadata);
+
+    // 2. TTL acima do limite MAX_ZOMBIE_BOUND_TTL_SECS rejeitado.
+    let mut bad_ttl = make_payload(
+        RiskTier::Critical,
+        Some(BASE_NOW + MIN_GRANT_DURATION_SECS),
+        window,
+        OrderedApprovalPolicy::unordered(),
+    );
+    bad_ttl.leash_full_chain = Some(valid_leash_full_chain());
+    let mut zombie_ttl = valid_zombie_bound();
+    zombie_ttl.max_zombie_ttl_secs = MAX_ZOMBIE_BOUND_TTL_SECS + 1;
+    bad_ttl.zombie_bound = Some(zombie_ttl);
+    let grant_bad_ttl = EpQuorumGrant {
+        approvals: vec![
+            sign_ep_quorum_approval(&bad_ttl, s1.clone(), BASE_NOW - 30, 1, &k1).unwrap(),
+            sign_ep_quorum_approval(&bad_ttl, s2.clone(), BASE_NOW - 20, 2, &k2).unwrap(),
+            sign_ep_quorum_approval(&bad_ttl, s3.clone(), BASE_NOW - 10, 3, &k3).unwrap(),
+        ],
+        payload: bad_ttl,
+    };
+    let err = verifier
+        .verify_grant(&grant_bad_ttl, BASE_NOW)
+        .expect_err("TTL Zombie acima do teto deve ser rejeitado (R-I37)");
+    assert!(matches!(
+        err,
+        EpQuorumError::InvalidZombieBoundMetadata { .. }
+    ));
+
+    // 3. Reaper desarmado ou contagem acima do teto rejeitados.
+    let mut bad_reaper = make_payload(
+        RiskTier::Critical,
+        Some(BASE_NOW + MIN_GRANT_DURATION_SECS),
+        window,
+        OrderedApprovalPolicy::unordered(),
+    );
+    bad_reaper.leash_full_chain = Some(valid_leash_full_chain());
+    let mut zombie_reaper = valid_zombie_bound();
+    zombie_reaper.max_zombie_processes = MAX_ZOMBIE_PROCESSES_CAP;
+    zombie_reaper.fail_closed_reaper_armed = false;
+    bad_reaper.zombie_bound = Some(zombie_reaper);
+    let grant_bad_reaper = EpQuorumGrant {
+        approvals: vec![
+            sign_ep_quorum_approval(&bad_reaper, s1, BASE_NOW - 30, 1, &k1).unwrap(),
+            sign_ep_quorum_approval(&bad_reaper, s2, BASE_NOW - 20, 2, &k2).unwrap(),
+            sign_ep_quorum_approval(&bad_reaper, s3, BASE_NOW - 10, 3, &k3).unwrap(),
+        ],
+        payload: bad_reaper,
+    };
+    let err = verifier
+        .verify_grant(&grant_bad_reaper, BASE_NOW)
+        .expect_err("reaper fail-closed desarmado deve ser rejeitado (R-I37)");
+    assert!(matches!(
+        err,
+        EpQuorumError::InvalidZombieBoundMetadata { .. }
+    ));
+}
+
+fn build_valid_full_chain_leash_proof(
+    root_sk: &SigningKey,
+    hop1_sk: &SigningKey,
+    leaf_sk: &SigningKey,
+    grant_digest_hex: &str,
+    root_emitted_at_ms: u64,
+) -> FullChainLeashProof {
+    let worker_id_hash_hex = hex::encode(blake3::hash(b"worker-offensive-critical-01").as_bytes());
+    let hop0 = FullChainLeashHop::sign(
+        0,
+        10,
+        root_emitted_at_ms,
+        worker_id_hash_hex.clone(),
+        LEASH_GENESIS_PREV_DIGEST_HEX.to_string(),
+        Some(hex::encode(hop1_sk.verifying_key().to_bytes())),
+        None,
+        root_sk,
+    );
+    let hop1 = FullChainLeashHop::sign(
+        1,
+        11,
+        root_emitted_at_ms + 40,
+        worker_id_hash_hex.clone(),
+        hop0.canonical_digest_hex(),
+        Some(hex::encode(leaf_sk.verifying_key().to_bytes())),
+        None,
+        hop1_sk,
+    );
+    let hop2 = FullChainLeashHop::sign(
+        2,
+        12,
+        root_emitted_at_ms + 80,
+        worker_id_hash_hex,
+        hop1.canonical_digest_hex(),
+        None,
+        Some(grant_digest_hex.to_string()),
+        leaf_sk,
+    );
+    FullChainLeashProof {
+        hops: vec![hop0, hop1, hop2],
+        relayer_headers: HashMap::new(),
+    }
+}
+
+/// `T-R-33` (`R-I36` + `R-I37`): autorização `OFFENSIVE_CRITICAL` exige prova criptográfica
+/// `LEASH full-chain` ponta a ponta sem confiar em relayers intermediários e valida o bound
+/// `max_age(Zombie) <= Wmax + Δh + ϵ` com semântica fail-closed (`FREEZE = NOT_AUTHORIZED`).
+#[test]
+fn test_tr33_offensive_critical_requires_full_chain_leash_and_zombie_bound() {
+    let (base_verifier, [(s1, k1), (s2, k2), (s3, k3)]) = build_verifier_with_three_signers();
+    let root_sk = signing_key(701);
+    let hop1_sk = signing_key(702);
+    let leaf_sk = signing_key(703);
+    let rogue_relayer_sk = signing_key(9999);
+
+    let zombie_bound = ZombieBoundParams {
+        w_max_ms: 1_000,
+        delta_h_ms: 250,
+        epsilon_ms: 50,
+    };
+    let max_allowed_age_ms = 1_300u64;
+
+    let verifier = base_verifier
+        .with_trusted_leash_root_key(root_sk.verifying_key())
+        .with_zombie_bound_params(zombie_bound);
+
+    let window = ApprovalWindow {
+        opens_at_unix: BASE_NOW - 600,
+        closes_at_unix: BASE_NOW + 600,
+    };
+    let payload = make_payload(
+        RiskTier::Critical,
+        Some(BASE_NOW + 48 * 3600),
+        window,
+        OrderedApprovalPolicy::ordered(vec![
+            "warden_w1".to_string(),
+            "security_officer".to_string(),
+            "human_custodian".to_string(),
+        ]),
+    );
+    let grant = EpQuorumGrant {
+        payload: payload.clone(),
+        approvals: vec![
+            sign_ep_quorum_approval(&payload, s1, BASE_NOW - 30, 1, &k1).unwrap(),
+            sign_ep_quorum_approval(&payload, s2, BASE_NOW - 20, 2, &k2).unwrap(),
+            sign_ep_quorum_approval(&payload, s3, BASE_NOW - 10, 3, &k3).unwrap(),
+        ],
+    };
+    let canonical_bytes = canonical_payload_bytes(&payload).unwrap();
+    let grant_digest_hex = hex::encode(blake3::hash(&canonical_bytes).as_bytes());
+    let now_ms = BASE_NOW * 1_000;
+
+    let consumer = WardenW1CapabilityBrokerGate::new(verifier.clone());
+
+    // 1. Ausência de FullChainLeashProof em OFFENSIVE_CRITICAL deve falhar fechado (R-I36).
+    let err = consumer
+        .authorize_offensive_dispatch(
+            &payload.action_id,
+            &payload.target_resource,
+            RiskTier::Critical,
+            OffensiveTier::Critical,
+            Some(&grant),
+            None,
+            BASE_NOW,
+            now_ms,
+        )
+        .expect_err("OFFENSIVE_CRITICAL sem prova LEASH full-chain deve falhar fechado (T-R-33)");
+    assert!(
+        matches!(err, EpQuorumError::MissingOrInvalidFullChainLeash { .. }),
+        "esperado MissingOrInvalidFullChainLeash, obtido: {err:?}"
+    );
+
+    // 2. Cabeçalhos de relayer intermediário alegando verificação/frescor NUNCA dispensam cadeia válida.
+    let mut forged_relayer_only = FullChainLeashProof {
+        hops: Vec::new(),
+        relayer_headers: HashMap::from([
+            ("x-leash-verified".to_string(), "true".to_string()),
+            ("x-zombie-age-ms".to_string(), "0".to_string()),
+        ]),
+    };
+    let err = consumer
+        .authorize_offensive_dispatch(
+            &payload.action_id,
+            &payload.target_resource,
+            RiskTier::Critical,
+            OffensiveTier::Critical,
+            Some(&grant),
+            Some(&forged_relayer_only),
+            BASE_NOW,
+            now_ms,
+        )
+        .expect_err("cadeia vazia com cabeçalho de relayer deve falhar fechado (T-R-33)");
+    assert!(
+        matches!(err, EpQuorumError::MissingOrInvalidFullChainLeash { .. }),
+        "esperado MissingOrInvalidFullChainLeash, obtido: {err:?}"
+    );
+
+    // 3. Relayer malicioso substituindo elo intermediário por chave não delegada deve ser rejeitado.
+    let valid_proof = build_valid_full_chain_leash_proof(
+        &root_sk,
+        &hop1_sk,
+        &leaf_sk,
+        &grant_digest_hex,
+        now_ms - 500,
+    );
+    let mut spliced_proof = valid_proof.clone();
+    spliced_proof.hops[1] = FullChainLeashHop::sign(
+        1,
+        11,
+        now_ms - 460,
+        spliced_proof.hops[0].worker_id_hash_hex.clone(),
+        spliced_proof.hops[0].canonical_digest_hex(),
+        Some(hex::encode(leaf_sk.verifying_key().to_bytes())),
+        None,
+        &rogue_relayer_sk,
+    );
+    spliced_proof
+        .relayer_headers
+        .insert("x-leash-verified".to_string(), "true".to_string());
+    let err = consumer
+        .authorize_offensive_dispatch(
+            &payload.action_id,
+            &payload.target_resource,
+            RiskTier::Critical,
+            OffensiveTier::Critical,
+            Some(&grant),
+            Some(&spliced_proof),
+            BASE_NOW,
+            now_ms,
+        )
+        .expect_err("cadeia adulterada por relayer intermediário deve ser rejeitada (T-R-33)");
+    assert!(
+        matches!(err, EpQuorumError::MissingOrInvalidFullChainLeash { .. }),
+        "esperado MissingOrInvalidFullChainLeash, obtido: {err:?}"
+    );
+
+    // 4. Prova vinculada a outro grant_digest_hex não pode ser reutilizada.
+    let wrong_grant_proof = build_valid_full_chain_leash_proof(
+        &root_sk,
+        &hop1_sk,
+        &leaf_sk,
+        &"ab".repeat(32),
+        now_ms - 500,
+    );
+    let err = consumer
+        .authorize_offensive_dispatch(
+            &payload.action_id,
+            &payload.target_resource,
+            RiskTier::Critical,
+            OffensiveTier::Critical,
+            Some(&grant),
+            Some(&wrong_grant_proof),
+            BASE_NOW,
+            now_ms,
+        )
+        .expect_err("prova LEASH de outro grant deve ser rejeitada (T-R-33)");
+    assert!(
+        matches!(err, EpQuorumError::MissingOrInvalidFullChainLeash { .. }),
+        "esperado MissingOrInvalidFullChainLeash, obtido: {err:?}"
+    );
+
+    // 5. Violação do bound Zombie (observed_age_ms = Wmax + Δh + ϵ + 1) falha fechado (R-I37),
+    //    mesmo quando relayer mente idade 0 nos cabeçalhos.
+    let mut expired_zombie_proof = build_valid_full_chain_leash_proof(
+        &root_sk,
+        &hop1_sk,
+        &leaf_sk,
+        &grant_digest_hex,
+        now_ms - (max_allowed_age_ms + 1),
+    );
+    expired_zombie_proof
+        .relayer_headers
+        .insert("x-zombie-age-ms".to_string(), "0".to_string());
+    let err = consumer
+        .authorize_offensive_dispatch(
+            &payload.action_id,
+            &payload.target_resource,
+            RiskTier::Critical,
+            OffensiveTier::Critical,
+            Some(&grant),
+            Some(&expired_zombie_proof),
+            BASE_NOW,
+            now_ms,
+        )
+        .expect_err("idade acima de Wmax + Δh + ϵ deve falhar fechado (T-R-33 / R-I37)");
+    assert!(
+        matches!(
+            err,
+            EpQuorumError::ZombieBoundViolation {
+                observed_age_ms: 1_301,
+                max_allowed_ms: 1_300,
+                ..
+            }
+        ),
+        "esperado ZombieBoundViolation(1301 > 1300), obtido: {err:?}"
+    );
+
+    // 6. Timestamp futuro no beacon raiz para fraudar idade negativa deve ser rejeitado.
+    let future_proof = build_valid_full_chain_leash_proof(
+        &root_sk,
+        &hop1_sk,
+        &leaf_sk,
+        &grant_digest_hex,
+        now_ms + 1,
+    );
+    let err = consumer
+        .authorize_offensive_dispatch(
+            &payload.action_id,
+            &payload.target_resource,
+            RiskTier::Critical,
+            OffensiveTier::Critical,
+            Some(&grant),
+            Some(&future_proof),
+            BASE_NOW,
+            now_ms,
+        )
+        .expect_err("timestamp futuro no beacon LEASH deve falhar fechado (T-R-33)");
+    assert!(
+        matches!(err, EpQuorumError::MissingOrInvalidFullChainLeash { .. }),
+        "esperado MissingOrInvalidFullChainLeash, obtido: {err:?}"
+    );
+
+    // 7. Fronteira exata do bound Zombie (observed_age_ms == Wmax + Δh + ϵ) com cadeia válida passa
+    //    tanto no WardenW1CapabilityBrokerGate quanto no GovernanceEngine.
+    let exact_boundary_proof = build_valid_full_chain_leash_proof(
+        &root_sk,
+        &hop1_sk,
+        &leaf_sk,
+        &grant_digest_hex,
+        now_ms - max_allowed_age_ms,
+    );
+    let verified = consumer
+        .authorize_offensive_dispatch(
+            &payload.action_id,
+            &payload.target_resource,
+            RiskTier::Critical,
+            OffensiveTier::Critical,
+            Some(&grant),
+            Some(&exact_boundary_proof),
+            BASE_NOW,
+            now_ms,
+        )
+        .expect("cadeia LEASH full-chain válida exatamente na fronteira Wmax + Δh + ϵ deve passar");
+    assert_eq!(verified.grant_id, payload.grant_id);
+
+    let mut engine = build_test_engine(verifier);
+    let (_, lease) = engine
+        .authorize_warden_w1_offensive_dispatch(
+            "rt-warden-w1-offensive",
+            &payload.action_id,
+            &payload.target_resource,
+            RiskTier::Critical,
+            OffensiveTier::Critical,
+            Some(&grant),
+            Some(&exact_boundary_proof),
+            BASE_NOW,
+            now_ms,
+        )
+        .expect("GovernanceEngine deve autorizar despacho OFFENSIVE_CRITICAL com prova válida");
+    assert!(lease.decision.allowed);
+
+    // Tentativa bloqueada no GovernanceEngine registra rejeição fail-closed no AuditLedger.
+    forged_relayer_only.hops.clear();
+    let engine_err = engine
+        .authorize_warden_w1_offensive_dispatch(
+            "rt-warden-w1-offensive",
+            &payload.action_id,
+            &payload.target_resource,
+            RiskTier::Critical,
+            OffensiveTier::Critical,
+            Some(&grant),
+            Some(&forged_relayer_only),
+            BASE_NOW,
+            now_ms,
+        )
+        .expect_err("GovernanceEngine deve rejeitar despacho OFFENSIVE_CRITICAL sem cadeia válida");
+    assert!(matches!(
+        engine_err,
+        GovernanceError::EpQuorum(EpQuorumError::MissingOrInvalidFullChainLeash { .. })
+    ));
+
+    // 8. OffensiveTier::Standard sem prova LEASH continua permitido para grants válidos.
+    let standard_verified = consumer
+        .authorize_offensive_dispatch(
+            &payload.action_id,
+            &payload.target_resource,
+            RiskTier::Critical,
+            OffensiveTier::Standard,
+            Some(&grant),
+            None,
+            BASE_NOW,
+            now_ms,
+        )
+        .expect("OffensiveTier::Standard não exige FullChainLeashProof");
+    assert_eq!(standard_verified.grant_id, payload.grant_id);
 }

@@ -1671,6 +1671,25 @@ impl AcalMonitorService {
         });
     }
 
+    /// Alias compatível com `poison_state_for_test` para envenenar `state` em testes fail-closed.
+    #[doc(hidden)]
+    pub fn poison_state_lock_for_test(&self) {
+        self.poison_state_for_test();
+    }
+
+    /// Envenena o `RwLock` interno `published_snapshot` em uma thread dedicada apenas para testes de invariante fail-closed.
+    #[doc(hidden)]
+    pub fn poison_published_snapshot_lock_for_test(&self) {
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _guard = self.published_snapshot.write().unwrap();
+                    panic!("simulated poison on AcalMonitorService published_snapshot");
+                })
+                .join();
+        });
+    }
+
     /// Registra uma chave pública ML-DSA-65 confiável associada a `signer_key_id`
     /// para autenticação de envelopes `CONFIRMADO`.
     pub fn register_trusted_signer(&self, signer_key_id: impl Into<String>, public_key: Vec<u8>) {
@@ -2585,6 +2604,9 @@ impl AcalMonitorService {
     /// Retorna uma referência compartilhada (`Arc`) ao snapshot observacional publicado
     /// via lock compartilhado de leitura (`RwLock::read`), sem bloquear `observe_proposal`
     /// nem `ingest_acal_telemetry`.
+    ///
+    /// Em caso de envenenamento de `state` ou `published_snapshot`, retorna imediatamente
+    /// um snapshot degradado em modo fail-closed (`*_active = false`, `last_tau_label = Some("HOLD")`).
     pub fn snapshot_shared(&self) -> Arc<AcalMonitorSnapshot> {
         match self.lock_snapshot_read() {
             Some(guard) => Arc::clone(&guard),
@@ -2597,8 +2619,8 @@ impl AcalMonitorService {
         AcalLatencyBudget::default()
     }
 
-    /// Verifica em modo fail-closed a integridade dos módulos ablatáveis e a
-    /// disciplina epistêmica `τ` do snapshot corrente.
+    /// Verifica em modo fail-closed a integridade dos módulos ablatáveis, a
+    /// disciplina epistêmica `τ` do snapshot corrente e a saúde dos locks internos.
     pub fn is_epistemically_healthy(&self) -> Result<(), String> {
         if self.is_corrupted_latched()
             || self.state.is_poisoned()

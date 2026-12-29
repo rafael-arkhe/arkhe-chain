@@ -487,3 +487,30 @@ def test_frontier_stability_certificate_marks_insufficient_observations_unstable
             require_stable=True,
         )
     assert exc_info.value.reason == "frontier_stability_certificate_not_stable"
+
+
+@pytest.mark.parametrize(
+    "bad_hex64",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "0xaa" + (" " * 60) + "bb",
+        "A" * 64,
+    ],
+)
+def test_frontier_stability_certificate_digest_rejects_whitespace_and_uppercase(
+    bad_hex64: str,
+) -> None:
+    """verify_frontier_stability_certificate deve rejeitar digest com whitespace interno como formato inválido."""
+    observatory, timestamps = _build_stable_observatory()
+    cert = observatory.export_frontier_stability_certificate(
+        certificate_id="fsc-strict-hex-001",
+        release_id="release-strict-hex",
+        issued_at=timestamps[-1] + 10,
+        require_stable=True,
+    )
+    tampered = replace(cert, certificate_digest=bad_hex64)
+    with pytest.raises(AvcObservatoryError) as exc_info:
+        verify_frontier_stability_certificate(tampered)
+    assert exc_info.value.reason == "invalid_certificate_digest_format"

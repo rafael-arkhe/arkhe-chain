@@ -649,7 +649,7 @@ function nonEmptyList(value) {
 }
 
 /**
- * Avalia deterministicamente e em modo fail-closed todos os 28 invariantes (SLOP-I1..I28)
+ * Avalia deterministicamente e em modo fail-closed todos os 32 invariantes (SLOP-I1..I32)
  * e os 7 gates (SLOP-G0..G6), retornando o relatório canônico de auditoria.
  */
 export function evaluateSlopGates(snapshot) {
@@ -805,6 +805,7 @@ export function evaluateSlopGates(snapshot) {
   if (nonEmptyList(lay.boilerplateSkeletonMatches)) skeletonFailures.push(...lay.boilerplateSkeletonMatches);
   if (lay.hasStructuredLoading !== true) skeletonFailures.push('Contrato data-loading-state/aria-busy ausente');
   recordInvariant('SLOP-I15', skeletonFailures.length === 0, skeletonFailures);
+  recordInvariant('SLOP-I29', !nonEmptyList(lay.cosmeticCosplayMatches), lay.cosmeticCosplayMatches ?? []);
 
   // D5 — Movimento (SLOP-I16..I19)
   const mot = snapshot.motion ?? {};
@@ -841,10 +842,13 @@ export function evaluateSlopGates(snapshot) {
   recordInvariant('SLOP-I24', unowned.length === 0, unowned);
   recordInvariant('SLOP-I25', !nonEmptyList(own.inventedProps), own.inventedProps ?? []);
   recordInvariant('SLOP-I26', !nonEmptyList(own.duplicatedPatterns), own.duplicatedPatterns ?? []);
+  recordInvariant('SLOP-I30', !nonEmptyList(own.proseExceedsCodeMatches), own.proseExceedsCodeMatches ?? []);
+  recordInvariant('SLOP-I32', !nonEmptyList(own.unverifiedClaimMatches), own.unverifiedClaimMatches ?? []);
 
-  // D8 — Fragmentação e detecção (SLOP-I27..I28)
+  // D8 — Fragmentação e detecção (SLOP-I27..I28, SLOP-I31)
   const frag = snapshot.fragmentation ?? {};
   recordInvariant('SLOP-I27', !nonEmptyList(frag.competingLibraries), frag.competingLibraries ?? []);
+  recordInvariant('SLOP-I31', !nonEmptyList(frag.facadeSurfaceMatches), frag.facadeSurfaceMatches ?? []);
 
   const formulaTerms = [];
   let rawScore = 0;
@@ -1287,7 +1291,8 @@ export type SlopInvariantId =
   | 'SLOP-I1' | 'SLOP-I2' | 'SLOP-I3' | 'SLOP-I4' | 'SLOP-I5' | 'SLOP-I6' | 'SLOP-I7'
   | 'SLOP-I8' | 'SLOP-I9' | 'SLOP-I10' | 'SLOP-I11' | 'SLOP-I12' | 'SLOP-I13' | 'SLOP-I14'
   | 'SLOP-I15' | 'SLOP-I16' | 'SLOP-I17' | 'SLOP-I18' | 'SLOP-I19' | 'SLOP-I20' | 'SLOP-I21'
-  | 'SLOP-I22' | 'SLOP-I23' | 'SLOP-I24' | 'SLOP-I25' | 'SLOP-I26' | 'SLOP-I27' | 'SLOP-I28';
+  | 'SLOP-I22' | 'SLOP-I23' | 'SLOP-I24' | 'SLOP-I25' | 'SLOP-I26' | 'SLOP-I27' | 'SLOP-I28'
+  | 'SLOP-I29' | 'SLOP-I30' | 'SLOP-I31' | 'SLOP-I32';
 
 export interface SlopInvariantSpec {
   readonly id: SlopInvariantId;

@@ -973,6 +973,26 @@ fn actuator_command_fails_closed_when_onchain_or_external_heartbeat_expired() {
     .expect("SafetyPlaneEngine::new")
     .with_onchain_heartbeat_bridge(vec![uid], bridge_key.verifying_key(), Some(50));
 
+    let mut cmd = ActuatorCommand {
+        joint_id: "left_hip_pitch".into(),
+        torque_nm: 40.0,
+        velocity_rad_s: 1.0,
+        position_rad: 0.2,
+        payload_nonce: 10,
+        auth_token_hex: None,
+    };
+    sign_actuator_cmd(&mut cmd, &cmd_key);
+
+    let nominal_resp = engine_onchain.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::ActuatorCommand {
+            payload: cmd.clone(),
+        },
+    );
+    assert!(nominal_resp.ok);
+    assert!(nominal_resp.allowed);
+
     // Avança o relógio além do TTL on-chain de 50 ms e envia heartbeat local fresco (< 10 ms).
     clock_onchain.advance_ms(60);
     let _ = engine_onchain.handle_command(
@@ -983,16 +1003,6 @@ fn actuator_command_fails_closed_when_onchain_or_external_heartbeat_expired() {
             onchain_update: None,
         },
     );
-
-    let mut cmd = ActuatorCommand {
-        joint_id: "left_hip_pitch".into(),
-        torque_nm: 100.0,
-        velocity_rad_s: 1.0,
-        position_rad: 0.2,
-        payload_nonce: 10,
-        auth_token_hex: None,
-    };
-    sign_actuator_cmd(&mut cmd, &cmd_key);
 
     let act_resp = engine_onchain.handle_command(
         uid,
@@ -1229,11 +1239,13 @@ fn tick_watchdog_preserves_active_stop_on_onchain_expiry_without_duplicate_audit
 /// Guardrail #1 (teste consumidor):
 /// Um `Heartbeat` local recebido sob E-stop (`ActiveStop` / `DeEnergized`) atualiza
 /// `last_heartbeat_ns`, mas NÃO pode limpar `watchdog_stage` para `Nominal` nem
-/// `watchdog_level` para `Healthy`.
+/// `watchdog_level` para `Healthy`; apenas `OperatorReset` de `ExternalSafetyOperator`
+/// restaura o estado nominal.
 #[test]
 fn local_heartbeat_does_not_clear_watchdog_stage_under_estop() {
     let dir = unique_temp_dir("arkhe-unified-hb-estop");
     let uid = current_uid();
+    let op_uid = uid.saturating_add(1);
     let audit_key = SigningKey::from_bytes(&[0xc1u8; 32]);
 
     let (journal, _writer) = AuditJournalHandle::spawn(
@@ -1246,7 +1258,7 @@ fn local_heartbeat_does_not_clear_watchdog_stage_under_estop() {
     let engine = SafetyPlaneEngine::new(
         SafetyPlaneConfig {
             arkhe_uids: vec![uid],
-            operator_uids: vec![uid.saturating_add(1)],
+            operator_uids: vec![op_uid],
             limits: sample_limits(),
             initial_joints: vec![],
             verifying_key: None,
@@ -1301,6 +1313,45 @@ fn local_heartbeat_does_not_clear_watchdog_stage_under_estop() {
         arkhe_safety_daemon::watchdog::WatchdogLevel::Healthy,
         "Heartbeat local sob E-stop não pode limpar watchdog_level para Healthy"
     );
+
+    // 2100 ms -> DeEnergized; heartbeat local continua sem limpar watchdog_stage.
+    clock.advance_ms(2_100);
+    let (state2, _) = engine.tick_watchdog();
+    assert_eq!(state2, EStopState::DeEnergized);
+    assert_eq!(
+        engine.watchdog_stage(),
+        arkhe_gate::WatchdogStage::DeEnergized
+    );
+
+    let hb2 = engine.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::Heartbeat {
+            seq: 2,
+            onchain_update: None,
+        },
+    );
+    assert!(!hb2.allowed);
+    assert_eq!(
+        engine.watchdog_stage(),
+        arkhe_gate::WatchdogStage::DeEnergized,
+        "heartbeat local não pode limpar watchdog_stage sob DeEnergized"
+    );
+
+    // Apenas OperatorReset de ExternalSafetyOperator restaura Nominal.
+    let reset = engine.handle_command(
+        op_uid,
+        None,
+        SafetyIpcCommand::OperatorReset {
+            reason: "verified physical clearance".into(),
+        },
+    );
+    assert!(
+        reset.ok,
+        "OperatorReset deve restaurar estado nominal: {reset:?}"
+    );
+    assert_eq!(engine.safety_state(), EStopState::Nominal);
+    assert_eq!(engine.watchdog_stage(), arkhe_gate::WatchdogStage::Nominal);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
