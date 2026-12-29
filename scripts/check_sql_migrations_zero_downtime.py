@@ -53,6 +53,11 @@ DEFAULT_MIGRATION_DIRS: tuple[str, ...] = (
     "packaging/core/deploy/cloud/migrations",
     "evidence/aaca-evidence-api/migrations",
 )
+DEFAULT_RUST_PERSISTENCE_DIRS: tuple[str, ...] = (
+    "apps/arkhe-ask/src",
+    "apps/arkhe-custody/src",
+    "storage/sql/crates/arkhe-sql/src",
+)
 
 # Allowlist explícita apenas para migrações históricas de apps/arkhe-ask já seladas em config/migrations.lock.json.
 # Novas migrações NÃO devem ser adicionadas aqui; devem cumprir todas as regras zero-downtime.
@@ -187,6 +192,8 @@ RULE_MISSING_MIGRATIONS_DIR = "MISSING_MIGRATIONS_DIR"
 RULE_FINANCIAL_FLOAT_TYPE = "FINANCIAL_FLOAT_TYPE"
 RULE_MV_MISSING_UNIQUE_INDEX = "MV_MISSING_UNIQUE_INDEX"
 RULE_UUID_V4_DEFAULT = "UUID_V4_DEFAULT"
+RULE_RUST_UUID_V4_UNJUSTIFIED = "RUST_UUID_V4_UNJUSTIFIED"
+RULE_MISSING_PERSISTENCE_DIR = "MISSING_PERSISTENCE_DIR"
 
 KNOWN_RULES: frozenset[str] = frozenset(
     {
@@ -329,6 +336,21 @@ DO_EXECUTE_RE = re.compile(r"\bEXECUTE\b(?!\s+(?:FUNCTION|PROCEDURE)\b)", re.IGN
 DO_FORMAT_CALL_RE = re.compile(r"^\s*format\s*\(", re.IGNORECASE)
 FORMAT_SPECIFIER_RE = re.compile(r"%(?:\d+\$)?[IsL]")
 ALTER_TABLE_INLINE_RE = re.compile(r"\bALTER\s+TABLE\b", re.IGNORECASE)
+DO_ROLLBACK_TO_SAVEPOINT_RE = re.compile(
+    r"\bROLLBACK\s+(?:(?:WORK|TRANSACTION)\s+)?TO\b",
+    re.IGNORECASE,
+)
+DO_TRANSACTION_END_RE = re.compile(
+    r"\b(?:(?:COMMIT|ROLLBACK)(?:\s+(?:WORK|TRANSACTION))?|END\s+(?:WORK|TRANSACTION))(?:\s+AND\s+(?:NO\s+)?CHAIN)?\s*$",
+    re.IGNORECASE,
+)
+INLINE_DML_RE = re.compile(
+    r"\b(?:"
+    r"UPDATE\s+(?:ONLY\s+)?(?!SET\b|ON\b|OR\b|OF\b)[A-Za-z_\"][A-Za-z0-9_.\"]*[\s\S]*?\bSET\b"
+    r"|DELETE\s+FROM\s+[A-Za-z_\"][A-Za-z0-9_.\"]*\b"
+    r")",
+    re.IGNORECASE,
+)
 INLINE_RESET_LOCK_TIMEOUT_RE = re.compile(
     r"\bRESET\s+(?:\"?lock_timeout\"?|ALL)\b",
     re.IGNORECASE,
@@ -379,6 +401,11 @@ FINANCIAL_FLOAT_TYPE_RE = re.compile(
 )
 UUID_V4_DEFAULT_RE = re.compile(
     r"\bDEFAULT\s+(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\.\s*)?(?:gen_random_uuid|uuid_generate_v4)\s*\(\s*\)",
+    re.IGNORECASE,
+)
+RUST_UUID_V4_CALL_RE = re.compile(r"\b(?:uuid\s*::\s*)?Uuid\s*::\s*new_v4\s*\(")
+RUST_UUID_V4_ALLOW_RE = re.compile(
+    r"//\s*uuidv4-allow:\s*security-token\s*\(\s*(?P<reason>[^)]+?)\s*\)",
     re.IGNORECASE,
 )
 DOLLAR_TAG_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
@@ -975,13 +1002,21 @@ def _extract_inline_dropped_columns(stmt_text: str) -> list[str]:
     return _extract_dropped_columns(masked[match.start() :])
 
 
+def _is_do_transaction_end(stmt_text: str) -> bool:
+    """Retorna True se a sentença interna de `DO $$` encerra a transação (ignorando `END` de bloco PL/pgSQL)."""
+    masked = _mask_string_literals(stmt_text)
+    if DO_ROLLBACK_TO_SAVEPOINT_RE.search(masked):
+        return False
+    return bool(DO_TRANSACTION_END_RE.search(masked))
+
+
 def _update_do_lock_timeout_state(
     stmt_text: str,
     lock_timeout_scope: LockTimeoutScope,
     reported_missing_lock_timeout: bool,
 ) -> tuple[LockTimeoutScope, bool]:
     """Atualiza o estado local de `lock_timeout` para uma sentença interna de bloco `DO $$`."""
-    if _is_transaction_end(stmt_text):
+    if _is_do_transaction_end(stmt_text):
         if lock_timeout_scope == "local":
             return "none", False
         return lock_timeout_scope, reported_missing_lock_timeout
@@ -1006,8 +1041,8 @@ def _audit_do_block(
     reported_missing_lock_timeout: bool,
     allowed: set[str],
     findings: list[LintFinding],
-) -> bool:
-    """Audita DDL sem `lock_timeout` e `DROP COLUMN` (direto ou via `EXECUTE`) dentro de blocos `DO $$`."""
+) -> tuple[LockTimeoutScope, bool]:
+    """Audita DDL/DML bloqueantes e propagação de `lock_timeout` (direto ou via `EXECUTE`) em blocos `DO $$`."""
     do_body, body_line_offset = _extract_do_block_body(stmt.text)
     do_lock_timeout_scope: LockTimeoutScope = lock_timeout_scope
 
@@ -1038,7 +1073,7 @@ def _audit_do_block(
                 )
                 if CREATE_ROUTINE_RE.search(exec_text):
                     continue
-                candidates.append(exec_text)
+                candidates.append(_mask_string_literals(exec_text))
 
         for candidate_sql in candidates:
             if (
@@ -1061,7 +1096,100 @@ def _audit_do_block(
                 )
                 reported_missing_lock_timeout = True
 
-            if RULE_UNSAFE_DROP_COLUMN not in allowed:
+            if (
+                RULE_NON_CONCURRENT_DROP_INDEX not in allowed
+                and DROP_INDEX_STMT_RE.search(candidate_sql)
+                and not DROP_INDEX_CONCURRENTLY_RE.search(candidate_sql)
+            ):
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=inner_line,
+                        rule=RULE_NON_CONCURRENT_DROP_INDEX,
+                        message=(
+                            "DROP INDEX sem CONCURRENTLY em bloco DO $$ adquire ACCESS EXCLUSIVE lock "
+                            "e bloqueia leituras/escritas; use DROP INDEX CONCURRENTLY."
+                        ),
+                    )
+                )
+
+            has_alter_table = bool(ALTER_TABLE_INLINE_RE.search(candidate_sql))
+
+            if (
+                RULE_BLOCKING_ADD_CONSTRAINT not in allowed
+                and has_alter_table
+                and ADD_CONSTRAINT_RE.search(candidate_sql)
+                and not NOT_VALID_RE.search(candidate_sql)
+            ):
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=inner_line,
+                        rule=RULE_BLOCKING_ADD_CONSTRAINT,
+                        message=(
+                            "ALTER TABLE ... ADD CONSTRAINT sem NOT VALID em bloco DO $$ exige varredura "
+                            "com ACCESS EXCLUSIVE; adicione NOT VALID e valide em etapa separada."
+                        ),
+                    )
+                )
+
+            if (
+                RULE_UNSAFE_ADD_NOT_NULL not in allowed
+                and has_alter_table
+                and ADD_COLUMN_NOT_NULL_RE.search(candidate_sql)
+            ):
+                for match in ADD_COLUMN_NOT_NULL_RE.finditer(candidate_sql):
+                    if not DEFAULT_CLAUSE_RE.search(match.group(0)):
+                        findings.append(
+                            LintFinding(
+                                file=filename,
+                                line=inner_line,
+                                rule=RULE_UNSAFE_ADD_NOT_NULL,
+                                message=(
+                                    "`ADD COLUMN ... NOT NULL` sem `DEFAULT` em bloco DO $$ falha em "
+                                    "tabelas não vazias ou exige rewrite; adicione nullable ou com "
+                                    "`DEFAULT` seguro."
+                                ),
+                            )
+                        )
+
+            if (
+                RULE_BLOCKING_SET_NOT_NULL not in allowed
+                and has_alter_table
+                and SET_NOT_NULL_RE.search(candidate_sql)
+            ):
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=inner_line,
+                        rule=RULE_BLOCKING_SET_NOT_NULL,
+                        message=(
+                            "`ALTER TABLE ... ALTER [COLUMN] ... SET NOT NULL` em bloco DO $$ adquire "
+                            "ACCESS EXCLUSIVE e realiza varredura completa da tabela; use CHECK (...) "
+                            "NOT VALID seguido de VALIDATE CONSTRAINT."
+                        ),
+                    )
+                )
+
+            if (
+                RULE_BLOCKING_ALTER_COLUMN_TYPE not in allowed
+                and has_alter_table
+                and ALTER_COLUMN_TYPE_RE.search(candidate_sql)
+            ):
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=inner_line,
+                        rule=RULE_BLOCKING_ALTER_COLUMN_TYPE,
+                        message=(
+                            "`ALTER TABLE ... ALTER [COLUMN] ... [SET DATA] TYPE` em bloco DO $$ adquire "
+                            "ACCESS EXCLUSIVE e pode reescrever a tabela; aplique expand-and-contract "
+                            "com nova coluna e backfill em lotes."
+                        ),
+                    )
+                )
+
+            if RULE_UNSAFE_DROP_COLUMN not in allowed and has_alter_table:
                 for dropped_col in _extract_inline_dropped_columns(candidate_sql):
                     findings.append(
                         LintFinding(
@@ -1078,7 +1206,24 @@ def _audit_do_block(
                         )
                     )
 
-    return reported_missing_lock_timeout
+            if (
+                RULE_UNPAGINATED_UPDATE not in allowed
+                and INLINE_DML_RE.search(candidate_sql)
+                and not PAGINATION_GUARD_RE.search(candidate_sql)
+            ):
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=inner_line,
+                        rule=RULE_UNPAGINATED_UPDATE,
+                        message=(
+                            "UPDATE/DELETE em bloco DO $$ sem paginação (`LIMIT` / lote por `ctid`) "
+                            "pode reter locks longos e saturar WAL/bloat em produção."
+                        ),
+                    )
+                )
+
+    return do_lock_timeout_scope, reported_missing_lock_timeout
 
 
 def _update_active_indexes(
@@ -1126,9 +1271,9 @@ def lint_migration_text(
         if CREATE_ROUTINE_RE.search(text):
             continue
 
-        # Blocos DO $$...$$ são auditados para DDL sem lock_timeout e DROP COLUMN (direto ou via EXECUTE).
+        # Blocos DO $$...$$ são auditados para DDL/DML bloqueantes e propagação de lock_timeout.
         if DO_BLOCK_RE.search(text):
-            reported_missing_lock_timeout = _audit_do_block(
+            lock_timeout_scope, reported_missing_lock_timeout = _audit_do_block(
                 filename=filename,
                 stmt=stmt,
                 lock_timeout_scope=lock_timeout_scope,
@@ -1427,10 +1572,187 @@ def lint_migrations_dir(
     return findings
 
 
+def _strip_rust_block_comments(content: str) -> str:
+    """Remove comentários de bloco Rust (`/* ... */`) preservando quebras de linha."""
+    out: list[str] = []
+    i = 0
+    n = len(content)
+    depth = 0
+    in_string = False
+    while i < n:
+        ch = content[i]
+        nxt = content[i + 1] if i + 1 < n else ""
+        if depth == 0:
+            if in_string:
+                out.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    out.append(nxt)
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_string = False
+                i += 1
+                continue
+            if ch == '"':
+                in_string = True
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "/" and nxt == "/":
+                end = content.find("\n", i)
+                if end == -1:
+                    out.append(content[i:])
+                    break
+                out.append(content[i:end])
+                i = end
+                continue
+            if ch == "/" and nxt == "*":
+                depth = 1
+                out.append("  ")
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+        else:
+            if ch == "/" and nxt == "*":
+                depth += 1
+                out.append("  ")
+                i += 2
+                continue
+            if ch == "*" and nxt == "/":
+                depth -= 1
+                out.append("  ")
+                i += 2
+                continue
+            out.append("\n" if ch == "\n" else " ")
+            i += 1
+    return "".join(out)
+
+
+def _split_rust_line_code_and_comment(line: str) -> tuple[str, str]:
+    """Separa código Rust (com literais de string mascarados) e comentário `//` da linha."""
+    code_chars: list[str] = []
+    in_string = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if in_string:
+            if ch == "\\" and i + 1 < n:
+                code_chars.append("  ")
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+                code_chars.append('"')
+            else:
+                code_chars.append(" ")
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            code_chars.append('"')
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            return "".join(code_chars), line[i:]
+        code_chars.append(ch)
+        i += 1
+    return "".join(code_chars), ""
+
+
+def _has_rust_uuidv4_security_token_allow(comment: str) -> bool:
+    match = RUST_UUID_V4_ALLOW_RE.search(comment)
+    return bool(match and match.group("reason").strip())
+
+
+def lint_rust_uuid_v4_text(filename: str, content: str) -> list[LintFinding]:
+    """Verifica usos de `Uuid::new_v4()` em código Rust sem pragma de token de segurança."""
+    stripped = _strip_rust_block_comments(content)
+    lines = stripped.splitlines()
+    findings: list[LintFinding] = []
+
+    for idx, line in enumerate(lines):
+        code, inline_comment = _split_rust_line_code_and_comment(line)
+        if not RUST_UUID_V4_CALL_RE.search(code):
+            continue
+
+        allowed = _has_rust_uuidv4_security_token_allow(inline_comment)
+        if not allowed:
+            prev = idx - 1
+            while prev >= 0:
+                prev_code, prev_comment = _split_rust_line_code_and_comment(lines[prev])
+                if prev_code.strip():
+                    break
+                if prev_comment:
+                    if _has_rust_uuidv4_security_token_allow(prev_comment):
+                        allowed = True
+                        break
+                    prev -= 1
+                    continue
+                break
+
+        if not allowed:
+            findings.append(
+                LintFinding(
+                    file=filename,
+                    line=idx + 1,
+                    rule=RULE_RUST_UUID_V4_UNJUSTIFIED,
+                    message=(
+                        "`Uuid::new_v4()` em módulo de persistência exige migração para "
+                        "`Uuid::now_v7()` (PKs B-Tree) ou justificativa explícita de token de "
+                        "segurança (`// uuidv4-allow: security-token (<justificativa>)`)."
+                    ),
+                )
+            )
+    return findings
+
+
+def lint_rust_uuid_v4_dirs(
+    repo_root: Path,
+    rust_dirs: Sequence[str] = DEFAULT_RUST_PERSISTENCE_DIRS,
+) -> tuple[list[str], list[LintFinding]]:
+    """Audita arquivos `.rs` em diretórios de persistência contra `Uuid::new_v4()` não justificado."""
+    checked_files: list[str] = []
+    findings: list[LintFinding] = []
+    for rel_dir in rust_dirs:
+        candidate = Path(rel_dir)
+        dir_path = candidate if candidate.is_absolute() else (repo_root / candidate)
+        if not dir_path.is_dir():
+            try:
+                display_dir = dir_path.relative_to(repo_root).as_posix()
+            except ValueError:
+                display_dir = str(rel_dir)
+            findings.append(
+                LintFinding(
+                    file=unicodedata.normalize("NFC", display_dir),
+                    line=0,
+                    rule=RULE_MISSING_PERSISTENCE_DIR,
+                    message=(
+                        f"Diretório de persistência Rust ausente ou inacessível: '{rel_dir}' "
+                        f"(resolvido para '{dir_path}')."
+                    ),
+                )
+            )
+            continue
+        for rs_file in sorted(dir_path.rglob("*.rs")):
+            try:
+                rel_path = rs_file.relative_to(repo_root).as_posix()
+            except ValueError:
+                rel_path = rs_file.name
+            checked_files.append(rel_path)
+            findings.extend(lint_rust_uuid_v4_text(rel_path, rs_file.read_text(encoding="utf-8")))
+    return checked_files, findings
+
+
 def run_lint(
     repo_root: Path,
     migration_dirs: Sequence[str] = DEFAULT_MIGRATION_DIRS,
     allowlist: frozenset[str] = HISTORICAL_MIGRATIONS_ALLOWLIST,
+    *,
+    check_rust_uuid_v4: bool = False,
+    rust_persistence_dirs: Sequence[str] = DEFAULT_RUST_PERSISTENCE_DIRS,
 ) -> LintReport:
     """Executa o linter sobre todos os arquivos `.sql` dos diretórios configurados."""
     checked_files: list[str] = []
@@ -1471,6 +1793,11 @@ def run_lint(
             checked_files.append(rel_path)
             violations.extend(lint_migration_text(rel_path, content, prior_indexes=active_indexes))
             _update_active_indexes(rel_path, content, active_indexes)
+
+    if check_rust_uuid_v4:
+        rust_checked, rust_findings = lint_rust_uuid_v4_dirs(repo_root, rust_persistence_dirs)
+        checked_files.extend(rust_checked)
+        violations.extend(rust_findings)
 
     status = "ok" if not violations else "failed"
     return LintReport(
@@ -1522,18 +1849,43 @@ def build_parser() -> argparse.ArgumentParser:
         dest="no_baseline",
         help="Ignora a allowlist/baseline histórico e valida todos os arquivos .sql encontrados.",
     )
+    parser.add_argument(
+        "--check-rust-uuid-v4",
+        action="store_true",
+        help=(
+            "Ativa checagem estática opcional de `Uuid::new_v4()` em módulos Rust de persistência, "
+            "exigindo `// uuidv4-allow: security-token (<justificativa>)`."
+        ),
+    )
+    parser.add_argument(
+        "--rust-persistence-dir",
+        action="append",
+        dest="rust_persistence_dirs",
+        help=(
+            "Diretório Rust de persistência a auditar quando --check-rust-uuid-v4 está ativo "
+            "(pode ser repetido; padrão: apps/arkhe-ask/src, apps/arkhe-custody/src, "
+            "storage/sql/crates/arkhe-sql/src)."
+        ),
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     migration_dirs = tuple(args.migration_dirs) if args.migration_dirs else DEFAULT_MIGRATION_DIRS
+    rust_persistence_dirs = (
+        tuple(args.rust_persistence_dirs)
+        if args.rust_persistence_dirs
+        else DEFAULT_RUST_PERSISTENCE_DIRS
+    )
     allowlist = frozenset() if args.no_baseline else HISTORICAL_MIGRATIONS_ALLOWLIST
 
     report = run_lint(
         repo_root=args.repo_root.resolve(),
         migration_dirs=migration_dirs,
         allowlist=allowlist,
+        check_rust_uuid_v4=args.check_rust_uuid_v4,
+        rust_persistence_dirs=rust_persistence_dirs,
     )
 
     if args.json or args.format == "json":

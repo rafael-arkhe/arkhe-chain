@@ -1513,42 +1513,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_sealer_generates_uuidv7_batch_id() {
-        use arkhe_core::Digest32;
+    async fn seal_pending_batch_generates_uuidv7_batch_id() {
         use arkhe_runtime::portable_wer::{TimestampProvider, WerSigner};
         use arkhe_verify_core::rfc3161::{
             build_p256_tsa_chain_from_seeds, build_rfc3161_cms_token_from_seed,
         };
-        use arkhe_wormgraph::anchor::{
-            CheckpointTrust, SignedCheckpoint, TimestampAuthorityTrust, TimestampProof,
-        };
+        use arkhe_wormgraph::anchor::{CheckpointTrust, TimestampAuthorityTrust, TimestampProof};
         use ed25519_dalek::{Signer as _, SigningKey};
         use std::collections::BTreeMap;
+        use uuid::{Uuid, Variant, Version};
 
-        struct LocalSigner(SigningKey);
-
+        struct StubSigner(SigningKey);
         #[async_trait]
-        impl WerSigner for LocalSigner {
-            async fn sign(&self, payload: &[u8]) -> Result<[u8; 64], String> {
-                Ok(self.0.sign(payload).to_bytes())
-            }
-
+        impl WerSigner for StubSigner {
             fn key_id(&self) -> Option<&str> {
-                Some("unit-kms-key")
+                Some("kms/test-uuidv7@v1")
             }
-
             fn public_key(&self) -> [u8; 32] {
                 self.0.verifying_key().to_bytes()
             }
+            async fn sign(&self, message: &[u8]) -> Result<[u8; 64], String> {
+                Ok(self.0.sign(message).to_bytes())
+            }
         }
 
-        struct LocalTsa {
+        struct StubTsa {
             tsa_der: Vec<u8>,
             tsa_seed: [u8; 32],
         }
-
         #[async_trait]
-        impl TimestampProvider for LocalTsa {
+        impl TimestampProvider for StubTsa {
             async fn timestamp_checkpoint(
                 &self,
                 checkpoint: &SignedCheckpoint,
@@ -1562,7 +1556,7 @@ mod tests {
                     std::slice::from_ref(&self.tsa_der),
                 )?;
                 Ok(TimestampProof::Rfc3161CmsToken {
-                    tsa_id: "unit-tsa@1".into(),
+                    tsa_id: "stub-tsa@1".into(),
                     token_der_hex: hex::encode(token_der),
                     gen_time: checkpoint.issued_at,
                     message_imprint_hex: hex::encode(imprint),
@@ -1570,66 +1564,74 @@ mod tests {
             }
         }
 
-        let now = 1_750_000_000u64;
-        let root_seed = [0x11u8; 32];
-        let tsa_seed = [0x22u8; 32];
-        let (root_der, tsa_der) =
-            build_p256_tsa_chain_from_seeds(&root_seed, &tsa_seed, now - 3_600, now + 86_400 * 365)
-                .unwrap();
+        let now_secs = 1_770_000_000u64;
+        let root_seed = [0x51u8; 32];
+        let tsa_seed = [0x62u8; 32];
+        let (root_der, tsa_der) = build_p256_tsa_chain_from_seeds(
+            &root_seed,
+            &tsa_seed,
+            now_secs.saturating_sub(3_600),
+            now_secs.saturating_add(86_400),
+        )
+        .expect("cadeia TSA P-256 de teste");
 
-        let signing_key = SigningKey::from_bytes(&[0x55u8; 32]);
+        let signing_key = SigningKey::from_bytes(&[0x77u8; 32]);
         let pk = signing_key.verifying_key().to_bytes();
+        let policy_digest = Digest32::blake3(b"AKG:TEST:POLICY:v1\0", b"uuidv7-batch");
+        let log_id = Digest32::blake3(b"AKG:ASK:LOG-ID:v1\0", b"arkhe-ask").0;
+        let trust = CheckpointTrust {
+            log_id,
+            public_key: pk,
+            tenant_id: "arkhe-ask".into(),
+            stream_id: "citation-proofs".into(),
+            minimum_leaf_count: 1,
+            maximum_leaf_count: 100_000_000,
+            earliest_issued_at: 1,
+            latest_issued_at: u64::MAX / 2,
+            rotated_keys: vec![],
+            witness_quorum: None,
+            timestamp_trust: None,
+            timestamp_authority: Some(TimestampAuthorityTrust {
+                trusted_authorities: BTreeMap::new(),
+                pinned_tsa_root_certs_der_hex: vec![hex::encode(&root_der)],
+                max_skew_secs: 300,
+                required: true,
+                require_rfc3161_cms: true,
+            }),
+        };
         let cfg = Arc::new(AskCustodyConfig {
-            policy_digest: Digest32::blake3(b"AKG:TEST:POLICY:v1\0", b"batch-id-v7"),
-            signer: Arc::new(LocalSigner(signing_key)),
-            tsa_provider: Arc::new(LocalTsa { tsa_der, tsa_seed }),
-            trust: CheckpointTrust {
-                log_id: [0x33u8; 32],
-                public_key: pk,
-                tenant_id: "arkhe-ask".into(),
-                stream_id: "citation-proofs".into(),
-                minimum_leaf_count: 1,
-                maximum_leaf_count: 100_000,
-                earliest_issued_at: 1,
-                latest_issued_at: u64::MAX / 2,
-                rotated_keys: vec![],
-                witness_quorum: None,
-                timestamp_trust: None,
-                timestamp_authority: Some(TimestampAuthorityTrust {
-                    trusted_authorities: BTreeMap::new(),
-                    pinned_tsa_root_certs_der_hex: vec![hex::encode(&root_der)],
-                    max_skew_secs: 60,
-                    required: true,
-                    require_rfc3161_cms: true,
-                }),
-            },
+            policy_digest,
+            signer: Arc::new(StubSigner(signing_key)),
+            tsa_provider: Arc::new(StubTsa { tsa_der, tsa_seed }),
+            trust,
             require_production_custody: true,
         });
 
-        let store = Arc::new(InMemoryCustodyStore::new(Some(cfg.policy_digest)));
+        let store = Arc::new(InMemoryCustodyStore::new(Some(policy_digest)));
         store
-            .record(&crate::pipeline::CitationProof {
-                tenant_id: "tenant-v7".into(),
+            .record(&CitationProof {
+                tenant_id: "tenant-batch-v7".into(),
                 evidence_ids: vec!["ev-1".into()],
-                record_digest: Digest32::blake3(b"batch-id-v7", b"leaf-1"),
+                record_digest: Digest32::blake3(b"AKG:TEST:REC:v1\0", b"rec-1"),
             })
             .await
-            .expect("enfileirar recibo pendente");
+            .expect("enfileirar prova pendente");
 
         let sealer = BatchSealer::new(store, cfg, None, 16);
         let summary = sealer
-            .seal_pending_batch(now)
+            .seal_pending_batch(now_secs)
             .await
-            .expect("selagem de lote deve suceder")
+            .expect("seal_pending_batch deve suceder")
             .expect("lote pendente deve ser selado");
 
-        let parsed =
-            uuid::Uuid::parse_str(&summary.batch_id).expect("batch_id deve ser um UUID válido");
+        let batch_uuid =
+            Uuid::parse_str(&summary.batch_id).expect("batch_id deve ser um UUID válido");
         assert_eq!(
-            parsed.get_version_num(),
-            7,
-            "batch_id deve usar UUIDv7 para ordenação em índice B-Tree, obtido: {}",
-            summary.batch_id
+            batch_uuid.get_version(),
+            Some(Version::SortRand),
+            "batch_id deve ser UUIDv7 (SortRand), obtido: {batch_uuid}"
         );
+        assert_eq!(batch_uuid.get_version_num(), 7);
+        assert_eq!(batch_uuid.get_variant(), Variant::RFC4122);
     }
 }

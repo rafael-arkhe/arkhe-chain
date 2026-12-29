@@ -323,8 +323,9 @@ def _validate_pr_workflow_release_manifest_check(
     if current_step is not None:
         steps_blocks.append(current_step)
 
+    expected_cmd_re = re.compile(rf"{re.escape(expected_cmd)}(?:\s|$)")
     matching_steps = [
-        block for block in steps_blocks if any(expected_cmd in line for line in block)
+        block for block in steps_blocks if any(expected_cmd_re.search(line) for line in block)
     ]
     if not matching_steps:
         errors.append(f"Workflow de PR não possui step executando `{expected_cmd}`.")
@@ -1712,7 +1713,12 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             self.assertIn("família=mcp_server", check_err_text)
             self.assertIn("Diagnóstico de drift", check_err_text)
             self.assertIn("fail-closed", check_err_text)
-            self.assertIn("[dev-dependencies]", check_err_text)
+            self.assertRegex(
+                check_err_text,
+                r"escopo=(build|dev-dependencies|build\+dev-dependencies)",
+            )
+            self.assertRegex(check_err_text, r"seções=\[[^\]]+\]")
+            self.assertIn("unified_release_packaging.py --generate --check", check_err_text)
 
             paths_stderr = io.StringIO()
             with (
@@ -1732,7 +1738,13 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             self.assertIn("família=cli", paths_err_text)
             self.assertIn("família=mcp_server", paths_err_text)
             self.assertIn("Diagnóstico de drift", paths_err_text)
-            self.assertIn("[dev-dependencies]", paths_err_text)
+            self.assertIn("fail-closed", paths_err_text)
+            self.assertRegex(
+                paths_err_text,
+                r"escopo=(build|dev-dependencies|build\+dev-dependencies)",
+            )
+            self.assertRegex(paths_err_text, r"seções=\[[^\]]+\]")
+            self.assertIn("unified_release_packaging.py --generate --check", paths_err_text)
 
         # 5. Repositório git sintético: alteração não commitada em `[dev-dependencies]` vs. build.
         with tempfile.TemporaryDirectory() as tmp_repo_str:
