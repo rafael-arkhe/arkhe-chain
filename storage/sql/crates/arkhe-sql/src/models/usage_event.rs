@@ -39,6 +39,20 @@ mod tests {
     use uuid::{Variant, Version};
 
     #[test]
+    fn new_request_id_usa_uuidv7_ordenavel() {
+        let first = new_request_id();
+        thread::sleep(Duration::from_millis(5));
+        let second = new_request_id();
+
+        assert_eq!(first.get_version(), Some(Version::SortRand));
+        assert_eq!(second.get_version(), Some(Version::SortRand));
+        assert!(
+            first < second,
+            "UUIDv7 deve preservar ordenação monotônica entre timestamps distintos: {first} >= {second}"
+        );
+    }
+
+    #[test]
     fn new_request_id_generates_rfc9562_uuidv7() {
         let id = UsageEvent::new_request_id();
         assert_eq!(id.get_version(), Some(Version::SortRand));

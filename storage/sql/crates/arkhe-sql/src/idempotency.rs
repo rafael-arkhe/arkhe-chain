@@ -72,6 +72,37 @@ mod tests {
     use uuid::{Variant, Version};
 
     #[test]
+    fn new_operation_id_usa_uuidv7_ordenavel() {
+        let first = new_operation_id();
+        thread::sleep(Duration::from_millis(5));
+        let second = new_operation_id();
+
+        assert_eq!(first.get_version(), Some(Version::SortRand));
+        assert_eq!(second.get_version(), Some(Version::SortRand));
+        assert!(
+            first < second,
+            "UUIDv7 deve preservar ordenação monotônica entre timestamps distintos: {first} >= {second}"
+        );
+    }
+
+    #[test]
+    fn claim_insert_recebe_operation_id_explicitamente() {
+        let insert_header = CLAIM_INSERT_SQL
+            .split("VALUES")
+            .next()
+            .expect("CLAIM_INSERT_SQL deve conter cláusula VALUES");
+
+        assert!(
+            insert_header.contains("operation_id"),
+            "INSERT em idempotency_keys deve declarar operation_id explicitamente: {insert_header}"
+        );
+        assert!(
+            CLAIM_INSERT_SQL.contains("$5"),
+            "VALUES do INSERT em idempotency_keys deve receber o 5º parâmetro ($5) para operation_id"
+        );
+    }
+
+    #[test]
     fn new_operation_id_generates_rfc9562_uuidv7() {
         let first = new_operation_id();
         thread::sleep(Duration::from_millis(2));
