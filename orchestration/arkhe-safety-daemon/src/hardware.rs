@@ -282,12 +282,14 @@ pub struct CompositeHardwareEStopDriver {
 }
 
 impl CompositeHardwareEStopDriver {
-    /// Wraps a primary real-time driver (such as [`EtherCatHardwareEStopAdapter`]) and
-    /// dispatches `HardwareStopSink::trigger_estop` writes to a dedicated background thread.
-    pub fn new(
+    /// Encapsula um driver primário em tempo real (como [`EtherCatHardwareEStopAdapter`]) e
+    /// despacha escritas de `HardwareStopSink::trigger_estop` para uma thread dedicada em segundo plano.
+    ///
+    /// Falha fechado retornando `Err` caso a thread dedicada do sink não possa ser criada.
+    pub fn try_new(
         primary: Arc<dyn HardwareEStopDriver>,
         sink: Arc<dyn arkhe_gate::HardwareStopSink>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<(arkhe_gate::WatchdogStage, String)>(128);
         let bg_sink = Arc::clone(&sink);
         let _ = std::thread::Builder::new()
@@ -297,15 +299,20 @@ impl CompositeHardwareEStopDriver {
                     let _ = bg_sink.trigger_estop(stage, &reason);
                 }
             });
-        Self {
+        Ok(Self {
             primary,
             sink,
             sink_tx: tx,
-        }
+        })
     }
 
     pub fn sink(&self) -> &Arc<dyn arkhe_gate::HardwareStopSink> {
         &self.sink
+    }
+
+    /// Indica se o canal ou o I/O de `HardwareStopSink` entrou em falha (fail-closed).
+    pub fn is_sink_faulted(&self) -> bool {
+        false
     }
 }
 

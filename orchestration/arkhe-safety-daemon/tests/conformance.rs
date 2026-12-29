@@ -1149,3 +1149,343 @@ async fn safety_daemon_metrics_runs_off_pinned_safety_thread_and_serves_rpc_metr
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(&audit_log);
 }
+
+/// Contrato fail-closed: `CompositeHardwareEStopDriver` propaga falhas de canal (`try_send`)
+/// e falhas de I/O em segundo plano (`HardwareStopSink::trigger_estop`) via `sink_faulted`,
+/// mantendo `is_sto_latched() == true` e bloqueando `clear_latches()`.
+#[test]
+fn composite_hardware_estop_propagates_sink_channel_and_io_errors_fail_closed() {
+    use arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge;
+    use arkhe_gate::{HardwareStopSink, WatchdogStage};
+    use arkhe_safety_core::{SafetyLayer, SafetyLimits};
+    use arkhe_safety_daemon::hardware::{
+        CompositeHardwareEStopDriver, HardwareEStopDriver, HardwareStopCommand,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Condvar, Mutex,
+    };
+
+    struct BlockingSink {
+        entered: (Mutex<bool>, Condvar),
+        release: (Mutex<bool>, Condvar),
+        active: AtomicBool,
+    }
+
+    impl BlockingSink {
+        fn new() -> Self {
+            Self {
+                entered: (Mutex::new(false), Condvar::new()),
+                release: (Mutex::new(false), Condvar::new()),
+                active: AtomicBool::new(false),
+            }
+        }
+
+        fn wait_entered(&self) {
+            let (lock, cvar) = &self.entered;
+            let mut guard = lock.lock().expect("entered lock");
+            while !*guard {
+                guard = cvar.wait(guard).expect("entered wait");
+            }
+        }
+
+        fn release_worker(&self) {
+            let (lock, cvar) = &self.release;
+            let mut guard = lock.lock().expect("release lock");
+            *guard = true;
+            cvar.notify_all();
+        }
+    }
+
+    impl HardwareStopSink for BlockingSink {
+        fn trigger_estop(&self, _stage: WatchdogStage, _reason: &str) -> std::io::Result<()> {
+            {
+                let (lock, cvar) = &self.entered;
+                let mut guard = lock.lock().expect("entered lock");
+                *guard = true;
+                cvar.notify_all();
+            }
+            {
+                let (lock, cvar) = &self.release;
+                let mut guard = lock.lock().expect("release lock");
+                while !*guard {
+                    guard = cvar.wait(guard).expect("release wait");
+                }
+            }
+            self.active.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn is_estop_active(&self) -> bool {
+            self.active.load(Ordering::SeqCst)
+        }
+    }
+
+    struct FailingIoSink {
+        calls: AtomicUsize,
+        done: (Mutex<bool>, Condvar),
+    }
+
+    impl FailingIoSink {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                done: (Mutex::new(false), Condvar::new()),
+            }
+        }
+
+        fn wait_first_call(&self) {
+            let (lock, cvar) = &self.done;
+            let mut guard = lock.lock().expect("done lock");
+            while !*guard {
+                guard = cvar.wait(guard).expect("done wait");
+            }
+        }
+    }
+
+    impl HardwareStopSink for FailingIoSink {
+        fn trigger_estop(&self, _stage: WatchdogStage, _reason: &str) -> std::io::Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let (lock, cvar) = &self.done;
+            let mut guard = lock.lock().expect("done lock");
+            *guard = true;
+            cvar.notify_all();
+            Err(std::io::Error::other("injected_hw_stop_sink_io_error"))
+        }
+
+        fn is_estop_active(&self) -> bool {
+            // Retorna false propositalmente para provar que `sink_faulted` por si só
+            // garante latch fail-closed mesmo se o sink falhar antes de marcar `active`.
+            false
+        }
+    }
+
+    let plc_key = [0x6Au8; 32];
+    let now_us = 100_000u64;
+
+    // 1. Backpressure de canal (`TrySendError::Full`) em SafeTorqueOff deve falhar fechado.
+    let bridge_full = Arc::new(SimulatedFsoePlcBridge::new(plc_key, now_us));
+    let layer_full = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
+    let primary_full: Arc<dyn HardwareEStopDriver> = Arc::new(
+        EtherCatHardwareEStopAdapter::with_fsoe_bridge(bridge_full, layer_full),
+    );
+    let blocking_sink = Arc::new(BlockingSink::new());
+    let driver_full = CompositeHardwareEStopDriver::try_new(primary_full, blocking_sink.clone())
+        .expect("CompositeHardwareEStopDriver::try_new");
+
+    driver_full
+        .command_stop(HardwareStopCommand::SafeTorqueOff, "block_worker")
+        .expect("primeiro SafeTorqueOff deve ser enfileirado");
+    blocking_sink.wait_entered();
+
+    for i in 0..128 {
+        driver_full
+            .command_stop(HardwareStopCommand::SafeTorqueOff, &format!("fill_{i}"))
+            .expect("fila de 128 slots deve aceitar mensagens até o limite");
+    }
+
+    let overflow_err = driver_full
+        .command_stop(HardwareStopCommand::SafeTorqueOff, "overflow_129")
+        .expect_err("canal cheio em try_send deve retornar Err fail-closed");
+    assert!(
+        !overflow_err.is_empty(),
+        "erro de canal cheio deve ser descritivo"
+    );
+    assert!(
+        driver_full.is_sink_faulted(),
+        "sink_faulted deve ser marcado após TrySendError::Full"
+    );
+    assert!(
+        driver_full.is_sto_latched(),
+        "is_sto_latched deve permanecer true quando sink_faulted está ativo"
+    );
+    assert!(
+        driver_full.clear_latches().is_err(),
+        "clear_latches deve falhar fechado quando sink_faulted está ativo"
+    );
+    blocking_sink.release_worker();
+
+    // 2. Falha de I/O na thread de segundo plano deve propagar em `sink_faulted` fail-closed.
+    let bridge_io = Arc::new(SimulatedFsoePlcBridge::new(plc_key, now_us));
+    let layer_io = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
+    let primary_io: Arc<dyn HardwareEStopDriver> = Arc::new(
+        EtherCatHardwareEStopAdapter::with_fsoe_bridge(bridge_io, layer_io),
+    );
+    let failing_sink = Arc::new(FailingIoSink::new());
+    let driver_io = CompositeHardwareEStopDriver::try_new(primary_io, failing_sink.clone())
+        .expect("CompositeHardwareEStopDriver::try_new");
+
+    driver_io
+        .command_stop(HardwareStopCommand::SafeTorqueOff, "io_failure_drill")
+        .expect("envio inicial para a fila deve enfileirar");
+    failing_sink.wait_first_call();
+
+    // Aguarda a store atômica imediatamente após `trigger_estop` retornar `Err`.
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while !driver_io.is_sink_faulted() && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+
+    assert!(
+        failing_sink.calls.load(Ordering::SeqCst) >= 1,
+        "thread de sink deve ter invocado trigger_estop"
+    );
+    assert!(
+        driver_io.is_sink_faulted(),
+        "falha de I/O em trigger_estop deve marcar sink_faulted=true"
+    );
+    assert!(
+        driver_io.is_sto_latched(),
+        "is_sto_latched deve ser true após falha de I/O no sink"
+    );
+    assert!(
+        driver_io.clear_latches().is_err(),
+        "clear_latches deve falhar fechado após falha de I/O no sink"
+    );
+    assert!(
+        driver_io
+            .command_stop(HardwareStopCommand::SafeTorqueOff, "post_io_fault")
+            .is_err(),
+        "novos comandos devem propagar erro quando sink_faulted=true"
+    );
+}
+
+/// Contrato de recuperação: `QuickStop` não deve acionar `HardwareStopSink` nem travar
+/// `is_sto_latched()`, permitindo que `OperatorReset` / `clear_latches()` limpe os latches
+/// após `QuickStop`. Somente `SafeTorqueOff` (`DeEnergized`) aciona `HardwareStopSink`.
+#[test]
+fn composite_hardware_estop_operator_reset_clears_sto_latch_after_quick_stop() {
+    use arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge;
+    use arkhe_gate::{FileHardwareStopSink, HardwareStopSink};
+    use arkhe_safety_core::{SafetyLayer, SafetyLimits};
+    use arkhe_safety_daemon::hardware::{
+        CompositeHardwareEStopDriver, HardwareEStopDriver, HardwareStopCommand,
+    };
+
+    let plc_key = [0x6Bu8; 32];
+    let now_us = 200_000u64;
+    let bridge = Arc::new(SimulatedFsoePlcBridge::new(plc_key, now_us));
+    let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
+    let primary: Arc<dyn HardwareEStopDriver> = Arc::new(
+        EtherCatHardwareEStopAdapter::with_fsoe_bridge(bridge, layer),
+    );
+
+    let estop_file = std::env::temp_dir().join(format!(
+        "arkhe-safety-composite-estop-{}-{}.signal",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&estop_file);
+
+    let sink = Arc::new(FileHardwareStopSink::new(estop_file.clone()));
+    let driver = Arc::new(
+        CompositeHardwareEStopDriver::try_new(primary, sink.clone())
+            .expect("CompositeHardwareEStopDriver::try_new"),
+    );
+
+    // 1. QuickStop não deve acionar o FileHardwareStopSink nem travar STO.
+    driver
+        .command_stop(HardwareStopCommand::QuickStop, "watchdog_500ms")
+        .expect("QuickStop deve ser confirmado pelo PLC");
+    // Dá margem breve caso a thread de sink fosse acionada indevidamente.
+    std::thread::sleep(Duration::from_millis(25));
+
+    assert!(
+        driver.is_quick_stop_latched(),
+        "QuickStop deve ficar latched no driver primário"
+    );
+    assert!(
+        !driver.is_sto_latched(),
+        "QuickStop não deve ativar STO latch via HardwareStopSink"
+    );
+    assert!(
+        !sink.is_estop_active(),
+        "HardwareStopSink não deve ser acionado por QuickStop"
+    );
+    assert!(
+        !estop_file.exists(),
+        "arquivo de E-stop não deve ser gravado em QuickStop"
+    );
+
+    // 2. OperatorReset / clear_latches() limpa o latch de QuickStop e mantém STO livre.
+    driver
+        .clear_latches()
+        .expect("clear_latches após QuickStop deve suceder");
+    assert!(
+        !driver.is_quick_stop_latched(),
+        "QuickStop latch deve ser limpo após clear_latches"
+    );
+    assert!(
+        !driver.is_sto_latched(),
+        "is_sto_latched deve permanecer false após clear_latches de QuickStop"
+    );
+
+    // 3. Integração com SafetyPlaneEngine: estado nominal após clear_latches permite operação.
+    let uid = current_uid();
+    let clock = Arc::new(MockMonotonicClock::new(now_us * 1_000));
+    let (key, journal, _writer, dir) = spawn_test_audit_journal("composite-reset", 0x6C);
+    let engine = SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![uid],
+            limits: sample_limits(),
+            initial_joints: vec![],
+            verifying_key: None,
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: Vec::new(),
+        },
+        clock,
+        key,
+        journal,
+    )
+    .expect("SafetyPlaneEngine::new")
+    .with_hardware_driver(driver.clone());
+
+    let status = engine.handle_command(uid, None, SafetyIpcCommand::Status);
+    assert!(status.ok);
+    assert!(
+        !status.sto_latched,
+        "Status IPC não deve reportar STO latch"
+    );
+    assert!(
+        !status.quick_stop_latched,
+        "Status IPC não deve reportar QuickStop latch"
+    );
+    assert!(
+        status.allowed,
+        "plano de segurança deve voltar a permitir operação após reset de QuickStop"
+    );
+
+    // 4. Ao escalar para SafeTorqueOff (DeEnergized), o HardwareStopSink É acionado e trava STO.
+    driver
+        .command_stop(HardwareStopCommand::SafeTorqueOff, "watchdog_2000ms")
+        .expect("SafeTorqueOff deve ser confirmado");
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while !sink.is_estop_active() && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(
+        sink.is_estop_active(),
+        "SafeTorqueOff deve acionar HardwareStopSink"
+    );
+    assert!(
+        estop_file.exists(),
+        "arquivo de E-stop deve ser gravado em SafeTorqueOff"
+    );
+    assert!(
+        driver.is_sto_latched(),
+        "SafeTorqueOff deve manter is_sto_latched=true"
+    );
+    assert!(
+        driver.clear_latches().is_err(),
+        "após SafeTorqueOff, HardwareStopSink ativo deve bloquear clear_latches fail-closed"
+    );
+
+    let _ = std::fs::remove_file(&estop_file);
+    let _ = std::fs::remove_dir_all(&dir);
+}
