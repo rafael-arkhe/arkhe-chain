@@ -128,6 +128,10 @@ pub const SAFETY_IPC_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// Código de rejeição fail-closed emitido quando o mutex interno de [`SafetyPlaneEngine`] é envenenado.
 pub const FAIL_CLOSED_INTERNAL_LOCK_POISONED: &str = "FAIL_CLOSED_INTERNAL_LOCK_POISONED";
 
+/// Código de rejeição fail-closed emitido quando `OperatorReset` é solicitado enquanto o beacon
+/// `LEASH` não está saudável (`Expired`, `Revoked` ou `ClockFault`) sem re-arme prévio por quórum.
+pub const REJECTED_LEASH_UNHEALTHY: &str = "REJECTED_LEASH_UNHEALTHY";
+
 /// Motivo canônico de recusa fail-closed do portão unificado de frescor de heartbeat e watchdog
 /// compartilhado por `PreDispatch` e `ActuatorCommand`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

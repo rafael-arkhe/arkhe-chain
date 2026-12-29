@@ -436,6 +436,34 @@ impl LeashBeaconWatchdog {
         self.state
     }
 
+    /// Pré-valida (sem mutar estado) se o re-arme do beacon `LEASH` com `quorum_epoch` e
+    /// `initial_ttl_ns` é admissível no instante monotônico `now_ns`.
+    pub fn validate_reset_with_quorum_epoch(
+        &self,
+        now_ns: u64,
+        quorum_epoch: u64,
+        initial_ttl_ns: u64,
+    ) -> Result<(), LeashBeaconError> {
+        if now_ns < self.last_observed_ns {
+            return Err(LeashBeaconError::MonotonicClockRegression);
+        }
+        if quorum_epoch <= self.last_epoch {
+            return Err(LeashBeaconError::ReplayOrRegression {
+                epoch: quorum_epoch,
+                seq: 0,
+                last_epoch: self.last_epoch,
+                last_seq: self.last_seq,
+            });
+        }
+        if initial_ttl_ns == 0 || initial_ttl_ns > self.config.max_ttl_ns {
+            return Err(LeashBeaconError::InvalidTtl {
+                ttl_ns: initial_ttl_ns,
+                max_ttl_ns: self.config.max_ttl_ns,
+            });
+        }
+        Ok(())
+    }
+
     /// Re-arma o beacon `LEASH` após revogação ou expiração mediante época estritamente superior
     /// autorizada pelo quórum físico `3/5`.
     pub fn reset_with_quorum_epoch(
@@ -523,6 +551,20 @@ impl HierarchicalWatchdog {
             return Err(LeashBeaconError::NotConfigured);
         };
         leash.record_beacon(now_ns, frame)
+    }
+
+    /// Pré-valida (sem mutar estado) se o re-arme do beacon `LEASH` embutido com `quorum_epoch`
+    /// e `initial_ttl_ns` é admissível em `now_ns`.
+    pub fn validate_leash_quorum_reset(
+        &self,
+        now_ns: u64,
+        quorum_epoch: u64,
+        initial_ttl_ns: u64,
+    ) -> Result<(), LeashBeaconError> {
+        let Some(ref leash) = self.leash else {
+            return Err(LeashBeaconError::NotConfigured);
+        };
+        leash.validate_reset_with_quorum_epoch(now_ns, quorum_epoch, initial_ttl_ns)
     }
 
     /// Re-arma o beacon `LEASH` embutido após autorização de época pelo quórum `3/5`.
@@ -794,6 +836,18 @@ impl WatchdogArbitrator {
         }
         let transitioned = self.stage != prev_stage || self.safety_state != prev_state;
         (leash_state, transitioned)
+    }
+
+    /// Pré-valida (sem mutar estado) se o re-arme do beacon `LEASH` embutido com `epoch` e
+    /// `initial_ttl_ns` é admissível em `now_ns`.
+    pub fn validate_leash_quorum_reset(
+        &self,
+        now_ns: u64,
+        epoch: u64,
+        initial_ttl_ns: u64,
+    ) -> Result<(), LeashBeaconError> {
+        self.watchdog
+            .validate_leash_quorum_reset(now_ns, epoch, initial_ttl_ns)
     }
 
     /// Re-arma o beacon `LEASH` embutido após verificação de quórum físico `3/5`.
