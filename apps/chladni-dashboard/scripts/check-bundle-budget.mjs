@@ -32,6 +32,7 @@ export const DEFAULT_BUDGET = Object.freeze({
     'dashboard.css': Object.freeze({ maxRawBytes: 50_000, maxGzipBytes: 12_000 }),
     'protocol.js': Object.freeze({ maxRawBytes: 50_000, maxGzipBytes: 12_000 }),
     'a11y.js': Object.freeze({ maxRawBytes: 25_000, maxGzipBytes: 8_000 }),
+    'blob-download.mjs': Object.freeze({ maxRawBytes: 8_000, maxGzipBytes: 3_000 }),
     'event-filter.mjs': Object.freeze({ maxRawBytes: 10_000, maxGzipBytes: 4_000 }),
     'three.min.js': Object.freeze({ maxRawBytes: 660_000, maxGzipBytes: 170_000, vendor: true }),
     'i18n/pt-BR.json': Object.freeze({ maxRawBytes: 35_000, maxGzipBytes: 10_000 }),

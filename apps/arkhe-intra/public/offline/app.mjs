@@ -6,6 +6,7 @@ import {
   parseOfflineJsonFile,
   verifyBundle,
 } from './verify.mjs';
+import { triggerBlobDownload } from './blob-download.mjs';
 
 const status = document.querySelector('#status');
 const evidenceInput = document.querySelector('#evidence');
@@ -100,41 +101,24 @@ export function downloadOfflineReport(report, statusEl = status) {
     statusEl.textContent = message;
   };
   const failMessage = 'Não foi possível baixar o laudo JSON neste navegador.';
-  if (
-    typeof Blob !== 'function' ||
-    typeof URL === 'undefined' ||
-    typeof URL?.createObjectURL !== 'function'
-  ) {
-    setStatus('error', failMessage);
-    return false;
-  }
-  let url = null;
+  let serialized;
   try {
-    const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
-    url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'arkhe-laudo-offline.json';
-    a.click();
-    const createdUrl = url;
-    setTimeout(() => {
-      if (typeof URL?.revokeObjectURL === 'function') {
-        try {
-          URL.revokeObjectURL(createdUrl);
-        } catch {}
-      }
-    }, 1000);
-    setStatus('ok', 'Laudo JSON baixado com sucesso.');
-    return true;
+    serialized = JSON.stringify(report, null, 2);
   } catch {
-    if (url !== null && typeof URL?.revokeObjectURL === 'function') {
-      try {
-        URL.revokeObjectURL(url);
-      } catch {}
-    }
     setStatus('error', failMessage);
     return false;
   }
+  const ok = triggerBlobDownload(
+    serialized,
+    'application/json',
+    'arkhe-laudo-offline.json',
+  );
+  if (!ok) {
+    setStatus('error', failMessage);
+    return false;
+  }
+  setStatus('ok', 'Laudo JSON baixado com sucesso.');
+  return true;
 }
 
 document.querySelector('#download').onclick = () => {

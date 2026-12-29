@@ -14,6 +14,7 @@ import {
   DEFAULT_MAX_METRIC_DIVERGENCE,
 } from './protocol.js';
 import {filterLiveEvents,LiveStreamBuffer} from './event-filter.mjs';
+import {triggerBlobDownload} from './blob-download.mjs';
 import {
   SHORTCUTS_STORAGE_KEY,
   SUBSTRATES,
@@ -2468,16 +2469,7 @@ if (hasDom) {
 // UTILITIES: export, copy, theme
 // ═══════════════════════════════════════════════════════════════
 export function exportState() {
-  if (
-    typeof Blob !== 'function' ||
-    typeof URL === 'undefined' ||
-    typeof URL?.createObjectURL !== 'function'
-  ) {
-    toast(t('chladni.runtime.export_failed'), 'error', 2000);
-    return false;
-  }
-  let url = null;
-  let a = null;
+  let serialized;
   try {
     const snapshot = {
       schema: 'arkhe-dashboard-observation-v27',
@@ -2498,38 +2490,22 @@ export function exportState() {
         goalShifts: state.goalShiftMarkers,
       },
     };
-    const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
-    url = URL.createObjectURL(blob);
-    a = document.createElement('a');
-    a.href = url;
-    a.download = `arkhe-dashboard-state-${Date.now()}.json`;
-    document.body.appendChild(a);
-    a.click();
-    const createdUrl = url;
-    setTimeout(() => {
-      if (typeof URL?.revokeObjectURL === 'function') {
-        try {
-          URL.revokeObjectURL(createdUrl);
-        } catch {}
-      }
-    }, 1000);
-    toast(t('chladni.runtime.export_success'), 'success', 2000);
-    return true;
+    serialized = JSON.stringify(snapshot, null, 2);
   } catch {
-    if (url !== null && typeof URL?.revokeObjectURL === 'function') {
-      try {
-        URL.revokeObjectURL(url);
-      } catch {}
-    }
     toast(t('chladni.runtime.export_failed'), 'error', 2000);
     return false;
-  } finally {
-    if (a && typeof a.remove === 'function') {
-      try {
-        a.remove();
-      } catch {}
-    }
   }
+  const downloaded = triggerBlobDownload(
+    serialized,
+    'application/json',
+    `arkhe-dashboard-state-${Date.now()}.json`,
+  );
+  if (!downloaded) {
+    toast(t('chladni.runtime.export_failed'), 'error', 2000);
+    return false;
+  }
+  toast(t('chladni.runtime.export_success'), 'success', 2000);
+  return true;
 }
 
 /**
