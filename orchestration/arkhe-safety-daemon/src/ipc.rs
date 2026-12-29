@@ -11,8 +11,15 @@ use crate::{
     },
     audit::{sign_safety_receipt, AuditJournalHandle},
     clamp::{evaluate_actuator_command, ActuatorCommand, CommandEvaluation, JointLimits},
-    hardware::{EtherCatHardwareEStopAdapter, HardwareEStopDriver, HardwareStopCommand},
-    watchdog::{HierarchicalWatchdog, MonotonicClock, WatchdogLevel, WatchdogThresholds},
+    hardware::{
+        CustodianAction, CustodianQuorumCertificate, EtherCatHardwareEStopAdapter,
+        HardwareEStopDriver, HardwareStopCommand, PhysicalCustodianQuorum,
+        QuorumVerificationReceipt,
+    },
+    watchdog::{
+        HierarchicalWatchdog, LeashBeaconConfig, LeashBeaconError, LeashBeaconFrame,
+        LeashBeaconState, MonotonicClock, WatchdogLevel, WatchdogThresholds,
+    },
 };
 use arkhe_gate::{Capability, Decision as GateDecision, Gate as CapabilityGate, WatchdogStage};
 use arkhe_kernel::{
@@ -575,6 +582,81 @@ impl SafetyPlaneEngine {
         self
     }
 
+    /// Embute a supervisão fail-closed do beacon `LEASH` no watchdog monotônico do motor.
+    pub fn with_leash_beacon(self, config: LeashBeaconConfig) -> Self {
+        let now_ns = self.clock.now_ns();
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.watchdog.attach_leash_beacon(now_ns, config);
+        } else {
+            self.escalate_poisoned_lock();
+        }
+        self
+    }
+
+    /// Processa um quadro assinado do beacon `LEASH` no watchdog embutido.
+    ///
+    /// Caso o quadro revogue o beacon (`revoke = true`), comanda imediatamente `SafeTorqueOff`
+    /// no driver FSoE e invalida o `SafetyEpochLease` local (fail-closed).
+    pub fn record_leash_beacon(
+        &self,
+        frame: &LeashBeaconFrame,
+    ) -> Result<LeashBeaconState, LeashBeaconError> {
+        let now_ns = self.clock.now_ns();
+        let Ok(mut inner) = self.inner.lock() else {
+            self.escalate_poisoned_lock();
+            return Err(LeashBeaconError::MonotonicClockRegression);
+        };
+        let state = inner.watchdog.record_leash_beacon(now_ns, frame)?;
+        if state == LeashBeaconState::Revoked {
+            inner.watchdog_level = WatchdogLevel::CertifiedDeEnergized;
+            inner.watchdog_stage = WatchdogStage::DeEnergized;
+            if let EStopTransitionOutcome::Transitioned { next, .. } =
+                decide_estop_transition(inner.safety_state, EStopEvent::WatchdogTimeout2s)
+            {
+                inner.safety_state = next;
+            }
+            let _ = self
+                .hardware_driver
+                .command_stop(HardwareStopCommand::SafeTorqueOff, "leash_beacon_revoked");
+            self.invalidate_local_lease("leash_beacon_revoked");
+        }
+        Ok(state)
+    }
+
+    /// Consulta o estado atual do beacon `LEASH` embutido no watchdog.
+    pub fn leash_state(&self) -> LeashBeaconState {
+        match self.inner.lock() {
+            Ok(inner) => inner.watchdog.leash_state(),
+            Err(_) => {
+                self.escalate_poisoned_lock();
+                LeashBeaconState::ClockFault
+            }
+        }
+    }
+
+    /// Re-arma o beacon `LEASH` embutido após verificação fail-closed de certificado `3/5`
+    /// (`CustodianAction::RenewLeash`) com época estritamente monotônica.
+    pub fn reset_leash_with_quorum(
+        &self,
+        quorum: &PhysicalCustodianQuorum,
+        cert: &CustodianQuorumCertificate,
+        initial_ttl_ns: u64,
+    ) -> Result<QuorumVerificationReceipt, String> {
+        let receipt = quorum
+            .verify_certificate(cert, CustodianAction::RenewLeash)
+            .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
+        let now_ns = self.clock.now_ns();
+        let Ok(mut inner) = self.inner.lock() else {
+            self.escalate_poisoned_lock();
+            return Err(FAIL_CLOSED_INTERNAL_LOCK_POISONED.to_string());
+        };
+        inner
+            .watchdog
+            .reset_leash_with_quorum(now_ns, receipt.epoch, initial_ttl_ns)
+            .map_err(|e| format!("FAIL_CLOSED_LEASH_RESET_REJECTED:{e}"))?;
+        Ok(receipt)
+    }
+
     /// Configures restricted `SO_PEERCRED` credentials and Ed25519 verifying key for
     /// `arkhe-heartbeat-bridge` on-chain TTL supervision (fail-closed on TTL expiry).
     pub fn with_heartbeat_bridge(
@@ -955,6 +1037,12 @@ impl SafetyPlaneEngine {
         }
         if inner.watchdog_level != WatchdogLevel::Healthy
             || inner.watchdog_stage != WatchdogStage::Nominal
+            || matches!(
+                inner.watchdog.leash_state(),
+                LeashBeaconState::Expired
+                    | LeashBeaconState::Revoked
+                    | LeashBeaconState::ClockFault
+            )
         {
             return Err(ActuationHeartbeatRejection::WatchdogUnhealthy);
         }
@@ -1149,6 +1237,8 @@ impl SafetyPlaneEngine {
         }
         let local_stage = if eval.level == WatchdogLevel::ClockFault {
             WatchdogStage::ActiveStop
+        } else if eval.level == WatchdogLevel::CertifiedDeEnergized {
+            WatchdogStage::DeEnergized
         } else {
             WatchdogStage::from_elapsed_ms(eval.elapsed_ns / 1_000_000)
         };
