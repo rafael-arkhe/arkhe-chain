@@ -1,14 +1,16 @@
 /**
- * @fileoverview Contratos e interfaces da Camada de Confiança (Trust Layer, AB-M19..M28)
- * e separação Documentação-para-Enforcement (CTRL-BASE-001) do Arkhe AGI Browser.
+ * @fileoverview Implementação fail-closed da Camada de Confiança (Trust Layer, AB-M19..M28)
+ * e da separação Documentação-para-Enforcement (CTRL-BASE-001) do Arkhe AGI Browser.
  *
  * Normas aplicáveis:
  * - ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1
  * - CTRL-BASE-001 (Documentary-to-Enforcement Separation)
  * - RFC 8785 (JSON Canonicalization Scheme - JCS)
  *
- * Zero dependências externas: utiliza exclusivamente módulos nativos do Node.js (`node:crypto`).
+ * Zero dependências externas: utiliza exclusivamente `node:crypto`.
  */
+
+import crypto from "node:crypto";
 
 /**
  * Separadores de domínio criptográfico imutáveis para prevenir ataques de confusão entre protocolos.
@@ -317,6 +319,33 @@ export const EXTENSION_ONLY_LIMITS = Object.freeze([
   }),
 ]);
 
+const GENESIS_PREV_HASH = "0".repeat(64);
+const HEX_64_REGEX = /^[0-9a-f]{64}$/;
+const DANGEROUS_SCHEMES = new Set(["javascript:", "data:", "vbscript:", "blob:", "about:"]);
+const FORBIDDEN_DOC_METHODS = new Set([
+  "documentation",
+  "spec",
+  "readme",
+  "adr",
+  "markdown",
+  "design_doc",
+]);
+const FORBIDDEN_MOCK_METHODS = new Set([
+  "mock",
+  "stub",
+  "static_config",
+  "yaml_config",
+  "json_config",
+  "config_only",
+]);
+const VALID_RUNTIME_ADVERSARIAL_METHODS = new Set([
+  "runtime_adversarial_test",
+  "runtime_negative_test",
+  "runtime_consumer_adversarial_test",
+]);
+const VALID_CONTROL_STATE_SET = new Set(Object.values(CONTROL_STATES));
+const VALID_AUDIT_STATE_SET = new Set(Object.values(AUDIT_STATES));
+
 /**
  * Erro tipado fail-closed da Trust Layer.
  */
@@ -328,11 +357,171 @@ export class TrustLayerError extends Error {
    */
   constructor(code, message, details = {}) {
     super(message);
-    void code;
-    void details;
-    throw new Error("NOT_IMPLEMENTED");
+    this.name = "TrustLayerError";
+    this.code = code;
+    this.details = Object.freeze({ ...details });
   }
 }
+
+/* -------------------------------------------------------------------------- */
+/* Utilitários criptográficos internos (const-time e fail-closed)             */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Calcula digest SHA-256 em hexadecimal minúsculo.
+ * @param {string|Buffer} data
+ * @returns {string}
+ */
+function sha256Hex(data) {
+  return crypto.createHash("sha256").update(data).digest("hex");
+}
+
+/**
+ * Compara duas strings em tempo constante usando `crypto.timingSafeEqual`.
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+function constantTimeEqualStrings(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") {
+    return false;
+  }
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Decodifica string hexadecimal estrita em Buffer ou retorna null se inválida.
+ * @param {unknown} hex
+ * @returns {Buffer|null}
+ */
+function strictHexToBuffer(hex) {
+  if (typeof hex !== "string" || hex.length === 0 || hex.length % 2 !== 0) {
+    return null;
+  }
+  if (!/^[0-9a-fA-F]+$/.test(hex)) {
+    return null;
+  }
+  return Buffer.from(hex, "hex");
+}
+
+/**
+ * Assina um buffer preimage com Ed25519 ou HMAC-SHA256.
+ * @param {string} algorithm
+ * @param {Buffer} preimage
+ * @param {{ privateKey?: crypto.KeyObject|string|Buffer, secretKey?: string|Buffer }} keyMaterial
+ * @returns {string}
+ */
+function signPreimage(algorithm, preimage, keyMaterial) {
+  if (algorithm === SIGNATURE_ALGORITHMS.ED25519) {
+    if (!keyMaterial?.privateKey) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_SIGNATURE,
+        "Chave privada Ed25519 obrigatória para assinatura.",
+      );
+    }
+    return crypto.sign(null, preimage, keyMaterial.privateKey).toString("hex");
+  }
+  if (algorithm === SIGNATURE_ALGORITHMS.HMAC_SHA256) {
+    if (!keyMaterial?.secretKey) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_SIGNATURE,
+        "Chave secreta HMAC-SHA256 obrigatória para assinatura.",
+      );
+    }
+    return crypto.createHmac("sha256", keyMaterial.secretKey).update(preimage).digest("hex");
+  }
+  throw new TrustLayerError(
+    REJECTION_CODES.REJECTED_INVALID_SIGNATURE,
+    `Algoritmo de assinatura não suportado: ${String(algorithm)}`,
+  );
+}
+
+/**
+ * Verifica assinatura criptográfica em tempo constante (HMAC-SHA256 via timingSafeEqual; Ed25519 via crypto.verify).
+ * @param {string} algorithm
+ * @param {Buffer} preimage
+ * @param {unknown} signatureHex
+ * @param {{ publicKey?: crypto.KeyObject|string|Buffer, secretKey?: string|Buffer }} keyMaterial
+ * @returns {boolean}
+ */
+function verifyPreimageConstantTime(algorithm, preimage, signatureHex, keyMaterial) {
+  try {
+    const providedBuf = strictHexToBuffer(signatureHex);
+    if (!providedBuf) {
+      return false;
+    }
+    if (algorithm === SIGNATURE_ALGORITHMS.HMAC_SHA256) {
+      if (!keyMaterial?.secretKey) {
+        return false;
+      }
+      const expectedBuf = crypto.createHmac("sha256", keyMaterial.secretKey).update(preimage).digest();
+      if (expectedBuf.length !== providedBuf.length) {
+        return false;
+      }
+      return crypto.timingSafeEqual(expectedBuf, providedBuf);
+    }
+    if (algorithm === SIGNATURE_ALGORITHMS.ED25519) {
+      if (!keyMaterial?.publicKey || providedBuf.length !== 64) {
+        return false;
+      }
+      return crypto.verify(null, preimage, keyMaterial.publicKey, providedBuf);
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Congelamento profundo seguro para estruturas JSON-compatíveis.
+ * @template T
+ * @param {T} value
+ * @returns {Readonly<T>}
+ */
+function deepFreeze(value) {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (Object.isFrozen(value)) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      deepFreeze(item);
+    }
+  } else {
+    for (const key of Object.keys(value)) {
+      deepFreeze(value[key]);
+    }
+  }
+  return Object.freeze(value);
+}
+
+/**
+ * Comparação lexicográfica estrita por unidades de código UTF-16 (RFC 8785 §3.2.3).
+ * @param {string} a
+ * @param {string} b
+ * @returns {number}
+ */
+function compareUtf16CodeUnits(a, b) {
+  const minLen = Math.min(a.length, b.length);
+  for (let i = 0; i < minLen; i += 1) {
+    const diff = a.charCodeAt(i) - b.charCodeAt(i);
+    if (diff !== 0) {
+      return diff;
+    }
+  }
+  return a.length - b.length;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 1. Canonicalização JCS (RFC 8785) e Parser JSON Estrito                    */
+/* -------------------------------------------------------------------------- */
 
 /**
  * Canonicaliza um valor JSON segundo JCS (RFC 8785) em modo fail-closed:
@@ -345,8 +534,100 @@ export class TrustLayerError extends Error {
  * @returns {string}
  */
 export function canonicalizeJcs(value) {
-  void value;
-  throw new Error("NOT_IMPLEMENTED");
+  const seen = new WeakSet();
+
+  function serialize(node) {
+    if (node === null) {
+      return "null";
+    }
+    const type = typeof node;
+    if (type === "boolean") {
+      return node ? "true" : "false";
+    }
+    if (type === "number") {
+      if (!Number.isFinite(node)) {
+        throw new TrustLayerError(
+          REJECTION_CODES.REJECTED_NON_CANONICAL_VALUE,
+          `Número não finito rejeitado em JCS: ${String(node)}`,
+        );
+      }
+      if (Object.is(node, -0)) {
+        return "0";
+      }
+      return JSON.stringify(node);
+    }
+    if (type === "string") {
+      return JSON.stringify(node.normalize("NFC"));
+    }
+    if (type === "undefined" || type === "function" || type === "symbol" || type === "bigint") {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_NON_CANONICAL_VALUE,
+        `Tipo não canonicalizável rejeitado em JCS: ${type}`,
+      );
+    }
+    if (seen.has(node)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_NON_CANONICAL_VALUE,
+        "Referência circular rejeitada em JCS.",
+      );
+    }
+    seen.add(node);
+    try {
+      if (Array.isArray(node)) {
+        const items = [];
+        for (let i = 0; i < node.length; i += 1) {
+          if (!(i in node) || node[i] === undefined) {
+            throw new TrustLayerError(
+              REJECTION_CODES.REJECTED_NON_CANONICAL_VALUE,
+              `Elemento undefined ou esparso no índice ${i} rejeitado em JCS.`,
+            );
+          }
+          items.push(serialize(node[i]));
+        }
+        return `[${items.join(",")}]`;
+      }
+
+      const proto = Object.getPrototypeOf(node);
+      if (proto !== Object.prototype && proto !== null) {
+        throw new TrustLayerError(
+          REJECTION_CODES.REJECTED_NON_CANONICAL_VALUE,
+          "Somente objetos planos são permitidos em JCS.",
+        );
+      }
+
+      const rawKeys = Object.keys(node);
+      const normalizedEntries = [];
+      const seenNormalizedKeys = new Set();
+
+      for (const rawKey of rawKeys) {
+        const val = node[rawKey];
+        if (val === undefined) {
+          throw new TrustLayerError(
+            REJECTION_CODES.REJECTED_NON_CANONICAL_VALUE,
+            `Propriedade com valor undefined rejeitada em JCS: ${rawKey}`,
+          );
+        }
+        const normKey = rawKey.normalize("NFC");
+        if (seenNormalizedKeys.has(normKey)) {
+          throw new TrustLayerError(
+            REJECTION_CODES.REJECTED_DUPLICATE_KEY,
+            `Colisão de chave após normalização NFC em JCS: ${normKey}`,
+          );
+        }
+        seenNormalizedKeys.add(normKey);
+        normalizedEntries.push([normKey, val]);
+      }
+
+      normalizedEntries.sort((a, b) => compareUtf16CodeUnits(a[0], b[0]));
+
+      const parts = normalizedEntries.map(([k, v]) => `${JSON.stringify(k)}:${serialize(v)}`);
+      return `{${parts.join(",")}}`;
+    } finally {
+      seen.delete(node);
+    }
+  }
+
+  return serialize(value);
 }
 
 /**
@@ -356,8 +637,261 @@ export function canonicalizeJcs(value) {
  * @returns {Record<string, unknown>}
  */
 export function parseStrictJsonObject(rawJson) {
-  void rawJson;
-  throw new Error("NOT_IMPLEMENTED");
+  if (typeof rawJson !== "string") {
+    throw new TrustLayerError(
+      REJECTION_CODES.REJECTED_INVALID_JSON,
+      "Entrada JSON deve ser uma string.",
+    );
+  }
+
+  let index = 0;
+  const length = rawJson.length;
+
+  function skipWhitespace() {
+    while (index < length) {
+      const ch = rawJson.charCodeAt(index);
+      if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
+        index += 1;
+      } else {
+        break;
+      }
+    }
+  }
+
+  function failInvalid(msg) {
+    throw new TrustLayerError(
+      REJECTION_CODES.REJECTED_INVALID_JSON,
+      `${msg} (posição ${index})`,
+    );
+  }
+
+  function parseString() {
+    if (rawJson[index] !== '"') {
+      failInvalid("Esperado início de string '\"'");
+    }
+    index += 1;
+    let out = "";
+    while (index < length) {
+      const ch = rawJson[index];
+      const code = rawJson.charCodeAt(index);
+      if (ch === '"') {
+        index += 1;
+        return out;
+      }
+      if (code < 0x20) {
+        failInvalid("Caractere de controle não escapado em string JSON");
+      }
+      if (ch === "\\") {
+        index += 1;
+        if (index >= length) {
+          failInvalid("Escape incompleto em string JSON");
+        }
+        const esc = rawJson[index];
+        index += 1;
+        switch (esc) {
+          case '"':
+            out += '"';
+            break;
+          case "\\":
+            out += "\\";
+            break;
+          case "/":
+            out += "/";
+            break;
+          case "b":
+            out += "\b";
+            break;
+          case "f":
+            out += "\f";
+            break;
+          case "n":
+            out += "\n";
+            break;
+          case "r":
+            out += "\r";
+            break;
+          case "t":
+            out += "\t";
+            break;
+          case "u": {
+            const hex = rawJson.slice(index, index + 4);
+            if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+              failInvalid("Sequência \\uXXXX inválida em string JSON");
+            }
+            out += String.fromCharCode(parseInt(hex, 16));
+            index += 4;
+            break;
+          }
+          default:
+            failInvalid(`Sequência de escape inválida: \\${esc}`);
+        }
+      } else {
+        out += ch;
+        index += 1;
+      }
+    }
+    failInvalid("String JSON não terminada");
+  }
+
+  function parseNumber() {
+    const start = index;
+    if (rawJson[index] === "-") {
+      index += 1;
+    }
+    if (index >= length) {
+      failInvalid("Número JSON incompleto");
+    }
+    if (rawJson[index] === "0") {
+      index += 1;
+    } else if (rawJson[index] >= "1" && rawJson[index] <= "9") {
+      while (index < length && rawJson[index] >= "0" && rawJson[index] <= "9") {
+        index += 1;
+      }
+    } else {
+      failInvalid("Dígito inválido em número JSON");
+    }
+    if (rawJson[index] === ".") {
+      index += 1;
+      if (index >= length || rawJson[index] < "0" || rawJson[index] > "9") {
+        failInvalid("Fração inválida em número JSON");
+      }
+      while (index < length && rawJson[index] >= "0" && rawJson[index] <= "9") {
+        index += 1;
+      }
+    }
+    if (rawJson[index] === "e" || rawJson[index] === "E") {
+      index += 1;
+      if (rawJson[index] === "+" || rawJson[index] === "-") {
+        index += 1;
+      }
+      if (index >= length || rawJson[index] < "0" || rawJson[index] > "9") {
+        failInvalid("Expoente inválido em número JSON");
+      }
+      while (index < length && rawJson[index] >= "0" && rawJson[index] <= "9") {
+        index += 1;
+      }
+    }
+    const num = Number(rawJson.slice(start, index));
+    if (!Number.isFinite(num)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_NON_CANONICAL_VALUE,
+        "Número JSON fora do intervalo finito IEEE 754.",
+      );
+    }
+    return Object.is(num, -0) ? 0 : num;
+  }
+
+  function parseArray() {
+    index += 1; // '['
+    skipWhitespace();
+    const arr = [];
+    if (rawJson[index] === "]") {
+      index += 1;
+      return arr;
+    }
+    while (true) {
+      skipWhitespace();
+      arr.push(parseValue());
+      skipWhitespace();
+      if (rawJson[index] === ",") {
+        index += 1;
+        continue;
+      }
+      if (rawJson[index] === "]") {
+        index += 1;
+        return arr;
+      }
+      failInvalid("Esperado ',' ou ']' em array JSON");
+    }
+  }
+
+  function parseObject() {
+    index += 1; // '{'
+    skipWhitespace();
+    const obj = {};
+    const seenKeys = new Set();
+    const seenNfcKeys = new Set();
+    if (rawJson[index] === "}") {
+      index += 1;
+      return obj;
+    }
+    while (true) {
+      skipWhitespace();
+      if (rawJson[index] !== '"') {
+        failInvalid("Esperada chave string em objeto JSON");
+      }
+      const key = parseString();
+      const nfcKey = key.normalize("NFC");
+      if (seenKeys.has(key) || seenNfcKeys.has(nfcKey)) {
+        throw new TrustLayerError(
+          REJECTION_CODES.REJECTED_DUPLICATE_KEY,
+          `Chave duplicada rejeitada no parser JSON estrito: ${key}`,
+          { key },
+        );
+      }
+      seenKeys.add(key);
+      seenNfcKeys.add(nfcKey);
+      skipWhitespace();
+      if (rawJson[index] !== ":") {
+        failInvalid("Esperado ':' após chave em objeto JSON");
+      }
+      index += 1;
+      skipWhitespace();
+      const val = parseValue();
+      Object.defineProperty(obj, key, {
+        value: val,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      skipWhitespace();
+      if (rawJson[index] === ",") {
+        index += 1;
+        continue;
+      }
+      if (rawJson[index] === "}") {
+        index += 1;
+        return obj;
+      }
+      failInvalid("Esperado ',' ou '}' em objeto JSON");
+    }
+  }
+
+  function parseValue() {
+    skipWhitespace();
+    if (index >= length) {
+      failInvalid("Fim inesperado do JSON");
+    }
+    const ch = rawJson[index];
+    if (ch === "{") return parseObject();
+    if (ch === "[") return parseArray();
+    if (ch === '"') return parseString();
+    if (ch === "-" || (ch >= "0" && ch <= "9")) return parseNumber();
+    if (rawJson.startsWith("true", index)) {
+      index += 4;
+      return true;
+    }
+    if (rawJson.startsWith("false", index)) {
+      index += 5;
+      return false;
+    }
+    if (rawJson.startsWith("null", index)) {
+      index += 4;
+      return null;
+    }
+    failInvalid(`Token inesperado '${ch}' em JSON`);
+  }
+
+  skipWhitespace();
+  if (rawJson[index] !== "{") {
+    failInvalid("Raiz JSON deve ser um objeto");
+  }
+  const result = parseObject();
+  skipWhitespace();
+  if (index !== length) {
+    failInvalid("Caracteres excedentes após o objeto JSON");
+  }
+  return result;
 }
 
 /**
@@ -367,9 +901,18 @@ export function parseStrictJsonObject(rawJson) {
  * @returns {string}
  */
 export function computeActionHash(action) {
-  void action;
-  throw new Error("NOT_IMPLEMENTED");
+  if (!action || typeof action !== "object" || Array.isArray(action)) {
+    throw new TrustLayerError(
+      REJECTION_CODES.REJECTED_NON_CANONICAL_VALUE,
+      "Ação deve ser um objeto JSON plano para cálculo de action_hash.",
+    );
+  }
+  return sha256Hex(`${DOMAIN_SEPARATORS.ACTION}${canonicalizeJcs(action)}`);
 }
+
+/* -------------------------------------------------------------------------- */
+/* 2. Identidade (PrincipalIdentity, AgentIdentity — AB-M19)                  */
+/* -------------------------------------------------------------------------- */
 
 /**
  * Identidade criptográfica de um principal humano ou autoridade (AB-M19).
@@ -379,8 +922,33 @@ export class PrincipalIdentity {
    * @param {object} params
    */
   constructor(params) {
-    void params;
-    throw new Error("NOT_IMPLEMENTED");
+    if (!params || typeof params !== "object") {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_FORGED_IDENTITY,
+        "Parâmetros de PrincipalIdentity ausentes.",
+      );
+    }
+    const { principal_id, role, signature_alg, key_id = null, attestation_signature } = params;
+    if (
+      typeof principal_id !== "string" ||
+      principal_id.length === 0 ||
+      typeof role !== "string" ||
+      role.length === 0 ||
+      typeof signature_alg !== "string" ||
+      typeof attestation_signature !== "string" ||
+      attestation_signature.length === 0
+    ) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_FORGED_IDENTITY,
+        "PrincipalIdentity incompleta ou sem assinatura válida.",
+      );
+    }
+    this.principal_id = principal_id;
+    this.role = role;
+    this.signature_alg = signature_alg;
+    this.key_id = key_id;
+    this.attestation_signature = attestation_signature;
+    Object.freeze(this);
   }
 
   /**
@@ -388,31 +956,65 @@ export class PrincipalIdentity {
    * @param {object} params
    * @returns {PrincipalIdentity}
    */
-  static create(params) {
-    void params;
-    throw new Error("NOT_IMPLEMENTED");
+  static create({ principal_id, role, signature_alg, key_id = null, privateKey, secretKey }) {
+    const statement = {
+      kind: "PRINCIPAL",
+      principal_id,
+      role,
+      signature_alg,
+      key_id,
+    };
+    const preimage = Buffer.from(`${DOMAIN_SEPARATORS.IDENTITY}${canonicalizeJcs(statement)}`, "utf8");
+    const attestation_signature = signPreimage(signature_alg, preimage, { privateKey, secretKey });
+    return new PrincipalIdentity({
+      principal_id,
+      role,
+      signature_alg,
+      key_id,
+      attestation_signature,
+    });
   }
 
   /**
    * Verifica criptograficamente a identidade (Ed25519 ou HMAC-SHA256).
-   * @param {object} keyMaterial
-   * @returns {boolean}
+   * Lança `TrustLayerError(REJECTED_FORGED_IDENTITY)` se forjada ou inválida.
+   * @param {{ publicKey?: crypto.KeyObject|string|Buffer, secretKey?: string|Buffer }} keyMaterial
+   * @returns {true}
    */
   verify(keyMaterial) {
-    void keyMaterial;
-    throw new Error("NOT_IMPLEMENTED");
+    const statement = {
+      kind: "PRINCIPAL",
+      principal_id: this.principal_id,
+      role: this.role,
+      signature_alg: this.signature_alg,
+      key_id: this.key_id,
+    };
+    const preimage = Buffer.from(`${DOMAIN_SEPARATORS.IDENTITY}${canonicalizeJcs(statement)}`, "utf8");
+    const ok = verifyPreimageConstantTime(
+      this.signature_alg,
+      preimage,
+      this.attestation_signature,
+      keyMaterial,
+    );
+    if (!ok) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_FORGED_IDENTITY,
+        `Identidade de principal inválida ou forjada: ${this.principal_id}`,
+        { principal_id: this.principal_id },
+      );
+    }
+    return true;
   }
 
   /**
    * Assina um payload arbitrário sob a identidade do principal.
    * @param {Buffer|string} payload
-   * @param {object} keyMaterial
+   * @param {{ privateKey?: crypto.KeyObject|string|Buffer, secretKey?: string|Buffer }} keyMaterial
    * @returns {string}
    */
   sign(payload, keyMaterial) {
-    void payload;
-    void keyMaterial;
-    throw new Error("NOT_IMPLEMENTED");
+    const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), "utf8");
+    return signPreimage(this.signature_alg, buf, keyMaterial);
   }
 }
 
@@ -424,8 +1026,43 @@ export class AgentIdentity {
    * @param {object} params
    */
   constructor(params) {
-    void params;
-    throw new Error("NOT_IMPLEMENTED");
+    if (!params || typeof params !== "object") {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_FORGED_IDENTITY,
+        "Parâmetros de AgentIdentity ausentes.",
+      );
+    }
+    const {
+      agent_id,
+      principal_id,
+      session_id,
+      signature_alg,
+      key_id = null,
+      delegation_signature,
+    } = params;
+    if (
+      typeof agent_id !== "string" ||
+      agent_id.length === 0 ||
+      typeof principal_id !== "string" ||
+      principal_id.length === 0 ||
+      typeof session_id !== "string" ||
+      session_id.length === 0 ||
+      typeof signature_alg !== "string" ||
+      typeof delegation_signature !== "string" ||
+      delegation_signature.length === 0
+    ) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_FORGED_IDENTITY,
+        "AgentIdentity incompleta ou sem assinatura de delegação válida.",
+      );
+    }
+    this.agent_id = agent_id;
+    this.principal_id = principal_id;
+    this.session_id = session_id;
+    this.signature_alg = signature_alg;
+    this.key_id = key_id;
+    this.delegation_signature = delegation_signature;
+    Object.freeze(this);
   }
 
   /**
@@ -433,32 +1070,96 @@ export class AgentIdentity {
    * @param {object} params
    * @returns {AgentIdentity}
    */
-  static create(params) {
-    void params;
-    throw new Error("NOT_IMPLEMENTED");
+  static create({
+    agent_id,
+    principal_id,
+    session_id,
+    signature_alg,
+    key_id = null,
+    privateKey,
+    secretKey,
+  }) {
+    const statement = {
+      kind: "AGENT",
+      agent_id,
+      principal_id,
+      session_id,
+      signature_alg,
+      key_id,
+    };
+    const preimage = Buffer.from(`${DOMAIN_SEPARATORS.IDENTITY}${canonicalizeJcs(statement)}`, "utf8");
+    const delegation_signature = signPreimage(signature_alg, preimage, { privateKey, secretKey });
+    return new AgentIdentity({
+      agent_id,
+      principal_id,
+      session_id,
+      signature_alg,
+      key_id,
+      delegation_signature,
+    });
   }
 
   /**
    * Verifica criptograficamente a delegação da identidade do agente.
-   * @param {object} keyMaterial
-   * @returns {boolean}
+   * Lança `TrustLayerError(REJECTED_FORGED_IDENTITY)` se forjada ou inválida.
+   * @param {{ publicKey?: crypto.KeyObject|string|Buffer, secretKey?: string|Buffer }} keyMaterial
+   * @returns {true}
    */
   verify(keyMaterial) {
-    void keyMaterial;
-    throw new Error("NOT_IMPLEMENTED");
+    const statement = {
+      kind: "AGENT",
+      agent_id: this.agent_id,
+      principal_id: this.principal_id,
+      session_id: this.session_id,
+      signature_alg: this.signature_alg,
+      key_id: this.key_id,
+    };
+    const preimage = Buffer.from(`${DOMAIN_SEPARATORS.IDENTITY}${canonicalizeJcs(statement)}`, "utf8");
+    const ok = verifyPreimageConstantTime(
+      this.signature_alg,
+      preimage,
+      this.delegation_signature,
+      keyMaterial,
+    );
+    if (!ok) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_FORGED_IDENTITY,
+        `Identidade de agente inválida ou forjada: ${this.agent_id}`,
+        { agent_id: this.agent_id },
+      );
+    }
+    return true;
   }
 
   /**
    * Assina um payload arbitrário sob a identidade do agente.
    * @param {Buffer|string} payload
-   * @param {object} keyMaterial
+   * @param {{ privateKey?: crypto.KeyObject|string|Buffer, secretKey?: string|Buffer }} keyMaterial
    * @returns {string}
    */
   sign(payload, keyMaterial) {
-    void payload;
-    void keyMaterial;
-    throw new Error("NOT_IMPLEMENTED");
+    const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), "utf8");
+    return signPreimage(this.signature_alg, buf, keyMaterial);
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* 3. Capability Token & Registry (CapabilityRegistry — AB-M20)               */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Monta o preimage canônico de Capability Token (AB-M20):
+ * `UTF8("ARKHE-AGI-BROWSER-CAPABILITY-v0.1\n" + JCS(capability_without_signature))`.
+ * @param {Record<string, unknown>} token
+ * @returns {Buffer}
+ */
+function buildCapabilityPreimage(token) {
+  const withoutSig = {};
+  for (const field of CAPABILITY_SCHEMA_FIELDS) {
+    if (field === "signature") continue;
+    withoutSig[field] = token[field];
+  }
+  return Buffer.from(`${DOMAIN_SEPARATORS.CAPABILITY}${canonicalizeJcs(withoutSig)}`, "utf8");
 }
 
 /**
@@ -466,11 +1167,24 @@ export class AgentIdentity {
  */
 export class CapabilityRegistry {
   /**
-   * @param {object} options
+   * @param {{ signature_alg: string, privateKey?: any, publicKey?: any, secretKey?: any, clock?: () => number }} options
    */
   constructor(options) {
-    void options;
-    throw new Error("NOT_IMPLEMENTED");
+    if (!options || typeof options !== "object") {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+        "Opções de CapabilityRegistry são obrigatórias.",
+      );
+    }
+    this.signature_alg = options.signature_alg ?? SIGNATURE_ALGORITHMS.HMAC_SHA256;
+    this._privateKey = options.privateKey ?? null;
+    this._publicKey = options.publicKey ?? null;
+    this._secretKey = options.secretKey ?? null;
+    this._clock = typeof options.clock === "function" ? options.clock : () => Date.now();
+    this._revoked = new Map();
+    this._usesByCapability = new Map();
+    this._usedNonces = new Map();
+    this._usedInvocationNonces = new Set();
   }
 
   /**
@@ -479,32 +1193,219 @@ export class CapabilityRegistry {
    * @returns {Readonly<Record<string, unknown>>}
    */
   issue(params) {
-    void params;
-    throw new Error("NOT_IMPLEMENTED");
+    if (!params || typeof params !== "object") {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+        "Parâmetros de emissão de Capability Token ausentes.",
+      );
+    }
+    const now = this._clock();
+    const tokenBody = {
+      version: params.version ?? "0.1",
+      capability_id: params.capability_id ?? `cap_${crypto.randomBytes(12).toString("hex")}`,
+      principal_id: params.principal_id,
+      agent_id: params.agent_id,
+      session_id: params.session_id,
+      task_id: params.task_id,
+      action_type: params.action_type,
+      action_hash: params.action_hash,
+      target_binding: params.target_binding,
+      nonce: params.nonce ?? crypto.randomBytes(16).toString("hex"),
+      issued_at_ms: params.issued_at_ms ?? now,
+      expires_at_ms: params.expires_at_ms ?? now + (params.ttl_ms ?? 60_000),
+      max_uses: params.max_uses ?? 1,
+      approval_ref: params.approval_ref ?? null,
+      policy_version: params.policy_version ?? "v0.1",
+      signature_alg: params.signature_alg ?? this.signature_alg,
+    };
+
+    this._validateSchemaFields({ ...tokenBody, signature: "00" }, false);
+
+    const preimage = buildCapabilityPreimage(tokenBody);
+    const signature = signPreimage(tokenBody.signature_alg, preimage, {
+      privateKey: this._privateKey,
+      secretKey: this._secretKey,
+    });
+
+    const token = deepFreeze({ ...tokenBody, signature });
+    return token;
+  }
+
+  /**
+   * Valida presença e tipos dos 17 campos obrigatórios do Capability Token.
+   * @param {Record<string, unknown>} token
+   * @param {boolean} requireSignature
+   */
+  _validateSchemaFields(token, requireSignature = true) {
+    if (!token || typeof token !== "object" || Array.isArray(token)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+        "Capability Token deve ser um objeto.",
+      );
+    }
+    for (const field of CAPABILITY_SCHEMA_FIELDS) {
+      if (!Object.prototype.hasOwnProperty.call(token, field) || token[field] === undefined) {
+        throw new TrustLayerError(
+          REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+          `Campo obrigatório ausente no Capability Token: ${field}`,
+          { field },
+        );
+      }
+    }
+    const stringFields = [
+      "version",
+      "capability_id",
+      "principal_id",
+      "agent_id",
+      "session_id",
+      "task_id",
+      "action_type",
+      "action_hash",
+      "nonce",
+      "policy_version",
+      "signature_alg",
+    ];
+    for (const field of stringFields) {
+      if (typeof token[field] !== "string" || token[field].length === 0) {
+        throw new TrustLayerError(
+          REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+          `Campo string inválido no Capability Token: ${field}`,
+          { field },
+        );
+      }
+    }
+    if (!HEX_64_REGEX.test(token.action_hash)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+        "action_hash deve ser um SHA-256 hexadecimal de 64 caracteres.",
+      );
+    }
+    if (
+      typeof token.issued_at_ms !== "number" ||
+      !Number.isSafeInteger(token.issued_at_ms) ||
+      typeof token.expires_at_ms !== "number" ||
+      !Number.isSafeInteger(token.expires_at_ms) ||
+      token.expires_at_ms <= token.issued_at_ms
+    ) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+        "Janela temporal issued_at_ms/expires_at_ms inválida no Capability Token.",
+      );
+    }
+    if (typeof token.max_uses !== "number" || !Number.isSafeInteger(token.max_uses) || token.max_uses < 1) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+        "max_uses deve ser inteiro positivo >= 1.",
+      );
+    }
+    if (!token.target_binding || typeof token.target_binding !== "object" || Array.isArray(token.target_binding)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+        "target_binding deve ser um objeto válido.",
+      );
+    }
+    if (requireSignature && (typeof token.signature !== "string" || token.signature.length === 0)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_SIGNATURE,
+        "Assinatura ausente no Capability Token.",
+      );
+    }
   }
 
   /**
    * Verifica assinatura em tempo constante, schema, revogação, TTL, nonce e max_uses sem consumir uso.
    * @param {Record<string, unknown>} token
-   * @param {object} [context]
+   * @param {{ nowMs?: number, invocation_nonce?: string }} [context]
    * @returns {{ valid: true, capability_id: string, remaining_uses: number }}
    */
   verify(token, context = {}) {
-    void token;
-    void context;
-    throw new Error("NOT_IMPLEMENTED");
+    this._validateSchemaFields(token, true);
+
+    const preimage = buildCapabilityPreimage(token);
+    const sigOk = verifyPreimageConstantTime(token.signature_alg, preimage, token.signature, {
+      publicKey: this._publicKey,
+      secretKey: this._secretKey,
+    });
+    if (!sigOk) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_SIGNATURE,
+        `Assinatura inválida no Capability Token: ${token.capability_id}`,
+        { capability_id: token.capability_id },
+      );
+    }
+
+    if (this._revoked.has(token.capability_id)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_REVOKED_CAPABILITY,
+        `Capability Token revogado: ${token.capability_id}`,
+        { capability_id: token.capability_id, reason: this._revoked.get(token.capability_id) },
+      );
+    }
+
+    const now = context.nowMs ?? this._clock();
+    if (now < token.issued_at_ms || now >= token.expires_at_ms) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_EXPIRED_CAPABILITY,
+        `Capability Token expirado ou ainda não válido: ${token.capability_id}`,
+        { capability_id: token.capability_id, now, issued_at_ms: token.issued_at_ms, expires_at_ms: token.expires_at_ms },
+      );
+    }
+
+    const nonceOwner = this._usedNonces.get(token.nonce);
+    if (nonceOwner !== undefined) {
+      if (token.max_uses === 1 || nonceOwner !== token.capability_id) {
+        throw new TrustLayerError(
+          REJECTION_CODES.REJECTED_REPLAY,
+          `Replay detectado para nonce do Capability Token: ${token.nonce}`,
+          { capability_id: token.capability_id, nonce: token.nonce },
+        );
+      }
+    }
+
+    if (context.invocation_nonce && this._usedInvocationNonces.has(context.invocation_nonce)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_REPLAY,
+        `Replay detectado para invocation_nonce: ${context.invocation_nonce}`,
+        { capability_id: token.capability_id, invocation_nonce: context.invocation_nonce },
+      );
+    }
+
+    const uses = this._usesByCapability.get(token.capability_id) ?? 0;
+    if (uses >= token.max_uses) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_MAX_USES_EXCEEDED,
+        `Limite max_uses atingido para Capability Token: ${token.capability_id}`,
+        { capability_id: token.capability_id, uses, max_uses: token.max_uses },
+      );
+    }
+
+    return {
+      valid: true,
+      capability_id: token.capability_id,
+      remaining_uses: token.max_uses - uses,
+    };
   }
 
   /**
    * Verifica e consome atomicamente um uso do token e registra o `nonce` contra replay.
    * @param {Record<string, unknown>} token
-   * @param {object} [context]
+   * @param {{ nowMs?: number, invocation_nonce?: string }} [context]
    * @returns {{ consumed: true, capability_id: string, uses: number, remaining_uses: number }}
    */
   consume(token, context = {}) {
-    void token;
-    void context;
-    throw new Error("NOT_IMPLEMENTED");
+    this.verify(token, context);
+    const nextUses = (this._usesByCapability.get(token.capability_id) ?? 0) + 1;
+    this._usesByCapability.set(token.capability_id, nextUses);
+    this._usedNonces.set(token.nonce, token.capability_id);
+    if (context.invocation_nonce) {
+      this._usedInvocationNonces.add(context.invocation_nonce);
+    }
+    return {
+      consumed: true,
+      capability_id: token.capability_id,
+      uses: nextUses,
+      remaining_uses: token.max_uses - nextUses,
+    };
   }
 
   /**
@@ -514,9 +1415,13 @@ export class CapabilityRegistry {
    * @returns {void}
    */
   revoke(capabilityId, reason = "REVOKED") {
-    void capabilityId;
-    void reason;
-    throw new Error("NOT_IMPLEMENTED");
+    if (typeof capabilityId !== "string" || capabilityId.length === 0) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_UNKNOWN_CAPABILITY,
+        "capability_id inválido para revogação.",
+      );
+    }
+    this._revoked.set(capabilityId, String(reason));
   }
 
   /**
@@ -525,21 +1430,26 @@ export class CapabilityRegistry {
    * @returns {boolean}
    */
   isRevoked(capabilityId) {
-    void capabilityId;
-    throw new Error("NOT_IMPLEMENTED");
+    return this._revoked.has(capabilityId);
   }
 }
+
+/* -------------------------------------------------------------------------- */
+/* 4. Binding Estrito & ScopeValidator (ScopeValidator — AB-M21)              */
+/* -------------------------------------------------------------------------- */
 
 /**
  * Validador de binding estrito de aba/frame/origem e geração de navegação (AB-M21).
  */
 export class ScopeValidator {
   /**
-   * @param {object} [options]
+   * @param {{ allowFileOrigin?: boolean, allowedFilePrefixes?: string[] }} [options]
    */
   constructor(options = {}) {
-    void options;
-    throw new Error("NOT_IMPLEMENTED");
+    this.allowFileOrigin = Boolean(options.allowFileOrigin);
+    this.allowedFilePrefixes = Array.isArray(options.allowedFilePrefixes)
+      ? [...options.allowedFilePrefixes]
+      : [];
   }
 
   /**
@@ -548,8 +1458,127 @@ export class ScopeValidator {
    * @returns {true}
    */
   validateTargetBinding(targetBinding) {
-    void targetBinding;
-    throw new Error("NOT_IMPLEMENTED");
+    if (!targetBinding || typeof targetBinding !== "object" || Array.isArray(targetBinding)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_SCOPE_MISMATCH,
+        "target_binding ausente ou inválido.",
+      );
+    }
+
+    for (const field of TARGET_BINDING_FIELDS) {
+      if (!Object.prototype.hasOwnProperty.call(targetBinding, field) || targetBinding[field] === undefined) {
+        throw new TrustLayerError(
+          REJECTION_CODES.REJECTED_SCOPE_MISMATCH,
+          `Campo obrigatório ausente em target_binding: ${field}`,
+          { field },
+        );
+      }
+    }
+
+    const stringFields = ["browser_family", "profile_id", "window_id", "tab_id", "frame_id", "origin", "resource_url"];
+    for (const field of stringFields) {
+      if (typeof targetBinding[field] !== "string" || targetBinding[field].trim().length === 0) {
+        throw new TrustLayerError(
+          field === "origin"
+            ? REJECTION_CODES.REJECTED_OPAQUE_OR_DANGEROUS_ORIGIN
+            : REJECTION_CODES.REJECTED_SCOPE_MISMATCH,
+          `Campo inválido em target_binding: ${field}`,
+          { field },
+        );
+      }
+    }
+
+    if (
+      typeof targetBinding.navigation_generation !== "number" ||
+      !Number.isSafeInteger(targetBinding.navigation_generation) ||
+      targetBinding.navigation_generation < 0
+    ) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_NAVIGATION_GENERATION_DRIFT,
+        "navigation_generation deve ser inteiro não negativo.",
+      );
+    }
+
+    const originStr = targetBinding.origin.trim();
+    if (originStr.toLowerCase() === "null") {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_OPAQUE_OR_DANGEROUS_ORIGIN,
+        "Origem opaca 'null' é proibida.",
+        { origin: originStr },
+      );
+    }
+
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(targetBinding.resource_url);
+    } catch {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_OPAQUE_OR_DANGEROUS_ORIGIN,
+        `resource_url malformada: ${targetBinding.resource_url}`,
+      );
+    }
+
+    const scheme = parsedUrl.protocol.toLowerCase();
+    if (DANGEROUS_SCHEMES.has(scheme)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_OPAQUE_OR_DANGEROUS_ORIGIN,
+        `Esquema perigoso rejeitado: ${scheme}`,
+        { scheme, resource_url: targetBinding.resource_url },
+      );
+    }
+
+    if (scheme === "file:") {
+      if (!this.allowFileOrigin) {
+        throw new TrustLayerError(
+          REJECTION_CODES.REJECTED_OPAQUE_OR_DANGEROUS_ORIGIN,
+          "Esquema file: rejeitado sem permissão explícita.",
+          { resource_url: targetBinding.resource_url },
+        );
+      }
+      if (
+        this.allowedFilePrefixes.length > 0 &&
+        !this.allowedFilePrefixes.some((prefix) => targetBinding.resource_url.startsWith(prefix))
+      ) {
+        throw new TrustLayerError(
+          REJECTION_CODES.REJECTED_OPAQUE_OR_DANGEROUS_ORIGIN,
+          "URL file: fora dos prefixos permitidos.",
+          { resource_url: targetBinding.resource_url },
+        );
+      }
+      if (originStr !== "file://") {
+        throw new TrustLayerError(
+          REJECTION_CODES.REJECTED_ORIGIN_MISMATCH,
+          "Origem de file: deve corresponder explicitamente a 'file://'.",
+          { origin: originStr },
+        );
+      }
+      return true;
+    }
+
+    if (scheme !== "https:" && scheme !== "http:") {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_OPAQUE_OR_DANGEROUS_ORIGIN,
+        `Esquema não permitido: ${scheme}`,
+        { scheme },
+      );
+    }
+
+    if (parsedUrl.origin === "null") {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_OPAQUE_OR_DANGEROUS_ORIGIN,
+        "Origem derivada da URL é opaca ('null').",
+      );
+    }
+
+    if (parsedUrl.origin !== originStr) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_ORIGIN_MISMATCH,
+        `Divergência entre origin (${originStr}) e resource_url (${parsedUrl.origin}).`,
+        { origin: originStr, derived_origin: parsedUrl.origin },
+      );
+    }
+
+    return true;
   }
 
   /**
@@ -559,100 +1588,394 @@ export class ScopeValidator {
    * @returns {true}
    */
   validateBinding(authorizedBinding, liveContext) {
-    void authorizedBinding;
-    void liveContext;
-    throw new Error("NOT_IMPLEMENTED");
+    this.validateTargetBinding(authorizedBinding);
+    this.validateTargetBinding(liveContext);
+
+    if (authorizedBinding.origin !== liveContext.origin) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_ORIGIN_MISMATCH,
+        `Drift de origem detectado: esperado ${authorizedBinding.origin}, observado ${liveContext.origin}.`,
+        { expected: authorizedBinding.origin, observed: liveContext.origin },
+      );
+    }
+
+    if (authorizedBinding.navigation_generation !== liveContext.navigation_generation) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_NAVIGATION_GENERATION_DRIFT,
+        `Drift de navigation_generation detectado: esperado ${authorizedBinding.navigation_generation}, observado ${liveContext.navigation_generation}.`,
+        {
+          expected: authorizedBinding.navigation_generation,
+          observed: liveContext.navigation_generation,
+        },
+      );
+    }
+
+    const strictFields = ["browser_family", "profile_id", "window_id", "tab_id", "frame_id"];
+    for (const field of strictFields) {
+      if (authorizedBinding[field] !== liveContext[field]) {
+        throw new TrustLayerError(
+          REJECTION_CODES.REJECTED_SCOPE_MISMATCH,
+          `Drift de binding detectado em ${field}: esperado ${authorizedBinding[field]}, observado ${liveContext[field]}.`,
+          { field, expected: authorizedBinding[field], observed: liveContext[field] },
+        );
+      }
+    }
+
+    return true;
   }
 }
+
+/* -------------------------------------------------------------------------- */
+/* 5. PolicyEngine fail-closed (PolicyEngine — AB-M22)                        */
+/* -------------------------------------------------------------------------- */
 
 /**
  * Motor de políticas fail-closed com segregação estrita de conteúdo externo não confiável (AB-M22).
  */
 export class PolicyEngine {
   /**
-   * @param {object} [options]
+   * @param {{ policy_version?: string }} [options]
    */
   constructor(options = {}) {
-    void options;
-    throw new Error("NOT_IMPLEMENTED");
+    this.policy_version = options.policy_version ?? "v0.1";
+    this._rules = [];
   }
 
   /**
    * Registra uma regra de política proveniente exclusivamente de `SYSTEM_POLICY`.
-   * @param {object} rule
+   * @param {{ id: string, source: string, action_types?: string[], origins?: string[], decision: string, condition?: (req: any) => boolean }} rule
    * @returns {void}
    */
   registerRule(rule) {
-    void rule;
-    throw new Error("NOT_IMPLEMENTED");
+    if (!rule || typeof rule !== "object") {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_POLICY_DENY,
+        "Regra de política inválida.",
+      );
+    }
+    if (rule.source !== TRUST_SOURCES.SYSTEM_POLICY) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_UNTRUSTED_DIRECTIVE,
+        `Somente SYSTEM_POLICY pode registrar regras (recebido: ${String(rule.source)}).`,
+        { source: rule.source },
+      );
+    }
+    if (
+      typeof rule.id !== "string" ||
+      rule.id.length === 0 ||
+      !Object.values(POLICY_DECISIONS).includes(rule.decision)
+    ) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_POLICY_DENY,
+        "Regra de política exige id válido e decision em POLICY_DECISIONS.",
+      );
+    }
+    this._rules.push(Object.freeze({ ...rule }));
   }
 
   /**
    * Avalia uma solicitação de ação em modo fail-closed.
-   * @param {object} request
+   * @param {{ source: string, action_type: string, target_binding?: Record<string, unknown>, action?: Record<string, unknown>, directives?: Array<{ source: string }> }} request
    * @returns {{ decision: string, reason_code: string, policy_version: string, matched_rule_id: string|null }}
    */
   evaluate(request) {
-    void request;
-    throw new Error("NOT_IMPLEMENTED");
+    try {
+      if (!request || typeof request !== "object") {
+        return {
+          decision: POLICY_DECISIONS.DENY,
+          reason_code: REJECTION_CODES.REJECTED_POLICY_DENY,
+          policy_version: this.policy_version,
+          matched_rule_id: null,
+        };
+      }
+
+      // Segregação estrita: conteúdo externo não confiável nunca pode direcionar política ou execução
+      if (request.source === TRUST_SOURCES.UNTRUSTED_EXTERNAL_CONTENT) {
+        return {
+          decision: POLICY_DECISIONS.DENY,
+          reason_code: REJECTION_CODES.REJECTED_UNTRUSTED_DIRECTIVE,
+          policy_version: this.policy_version,
+          matched_rule_id: null,
+        };
+      }
+
+      if (
+        Array.isArray(request.directives) &&
+        request.directives.some((d) => !d || d.source === TRUST_SOURCES.UNTRUSTED_EXTERNAL_CONTENT)
+      ) {
+        return {
+          decision: POLICY_DECISIONS.DENY,
+          reason_code: REJECTION_CODES.REJECTED_UNTRUSTED_DIRECTIVE,
+          policy_version: this.policy_version,
+          matched_rule_id: null,
+        };
+      }
+
+      if (
+        request.source !== TRUST_SOURCES.SYSTEM_POLICY &&
+        request.source !== TRUST_SOURCES.USER_APPROVED_TASK
+      ) {
+        return {
+          decision: POLICY_DECISIONS.DENY,
+          reason_code: REJECTION_CODES.REJECTED_POLICY_DENY,
+          policy_version: this.policy_version,
+          matched_rule_id: null,
+        };
+      }
+
+      for (const rule of this._rules) {
+        const actionMatch =
+          !Array.isArray(rule.action_types) || rule.action_types.includes(request.action_type);
+        const originMatch =
+          !Array.isArray(rule.origins) ||
+          (request.target_binding && rule.origins.includes(request.target_binding.origin));
+        if (!actionMatch || !originMatch) {
+          continue;
+        }
+        if (typeof rule.condition === "function") {
+          const condOk = rule.condition(request);
+          if (!condOk) {
+            continue;
+          }
+        }
+        return {
+          decision: rule.decision,
+          reason_code:
+            rule.decision === POLICY_DECISIONS.DENY ? REJECTION_CODES.REJECTED_POLICY_DENY : "OK",
+          policy_version: this.policy_version,
+          matched_rule_id: rule.id,
+        };
+      }
+
+      // Regra ausente => DENY (fail-closed)
+      return {
+        decision: POLICY_DECISIONS.DENY,
+        reason_code: REJECTION_CODES.REJECTED_POLICY_DENY,
+        policy_version: this.policy_version,
+        matched_rule_id: null,
+      };
+    } catch {
+      // Erro interno => DENY (fail-closed)
+      return {
+        decision: POLICY_DECISIONS.DENY,
+        reason_code: REJECTION_CODES.REJECTED_POLICY_DENY,
+        policy_version: this.policy_version,
+        matched_rule_id: null,
+      };
+    }
   }
 }
+
+/* -------------------------------------------------------------------------- */
+/* 6. HumanApprovalGateway (AB-M23)                                           */
+/* -------------------------------------------------------------------------- */
 
 /**
  * Gateway de aprovação humana vinculada criptograficamente a `action_hash` e `target_binding` (AB-M23).
  */
 export class HumanApprovalGateway {
   /**
-   * @param {object} options
+   * @param {{ approver_id?: string, signature_alg: string, privateKey?: any, publicKey?: any, secretKey?: any, clock?: () => number }} options
    */
   constructor(options) {
-    void options;
-    throw new Error("NOT_IMPLEMENTED");
+    if (!options || typeof options !== "object") {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_APPROVAL,
+        "Opções de HumanApprovalGateway são obrigatórias.",
+      );
+    }
+    this.approver_id = options.approver_id ?? "human_operator";
+    this.signature_alg = options.signature_alg ?? SIGNATURE_ALGORITHMS.HMAC_SHA256;
+    this._privateKey = options.privateKey ?? null;
+    this._publicKey = options.publicKey ?? null;
+    this._secretKey = options.secretKey ?? null;
+    this._clock = typeof options.clock === "function" ? options.clock : () => Date.now();
   }
 
   /**
    * Emite `approval_ref` criptograficamente vinculado ao `action_hash` e `target_binding`.
-   * @param {object} params
+   * @param {{ action: Record<string, unknown>, target_binding: Record<string, unknown>, principal_id: string, task_id: string, ttl_ms?: number }} params
    * @returns {Readonly<Record<string, unknown>>}
    */
-  approve(params) {
-    void params;
-    throw new Error("NOT_IMPLEMENTED");
+  approve({ action, target_binding, principal_id, task_id, ttl_ms = 60_000 }) {
+    if (!principal_id || !task_id) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_APPROVAL,
+        "principal_id e task_id são obrigatórios para aprovação humana.",
+      );
+    }
+    const action_hash = computeActionHash(action);
+    const target_binding_hash = sha256Hex(canonicalizeJcs(target_binding));
+    const issued_at_ms = this._clock();
+    const expires_at_ms = issued_at_ms + ttl_ms;
+    const payload = {
+      approval_id: `apr_${crypto.randomBytes(12).toString("hex")}`,
+      approver_id: this.approver_id,
+      principal_id,
+      task_id,
+      action_hash,
+      target_binding_hash,
+      issued_at_ms,
+      expires_at_ms,
+      signature_alg: this.signature_alg,
+    };
+    const preimage = Buffer.from(`${DOMAIN_SEPARATORS.APPROVAL}${canonicalizeJcs(payload)}`, "utf8");
+    const signature = signPreimage(this.signature_alg, preimage, {
+      privateKey: this._privateKey,
+      secretKey: this._secretKey,
+    });
+    return deepFreeze({ ...payload, signature });
   }
 
   /**
    * Verifica `approval_ref` contra o payload de ação e o `target_binding` atuais.
+   * Qualquer alteração de 1 byte no payload ou alvo falha com `REJECTED_PAYLOAD_MISMATCH`.
    * @param {Record<string, unknown>} approvalRef
-   * @param {object} context
+   * @param {{ action: Record<string, unknown>, target_binding: Record<string, unknown>, nowMs?: number }} context
    * @returns {{ valid: true, approval_id: string, action_hash: string, target_binding_hash: string }}
    */
-  verifyApproval(approvalRef, context) {
-    void approvalRef;
-    void context;
-    throw new Error("NOT_IMPLEMENTED");
+  verifyApproval(approvalRef, { action, target_binding, nowMs } = {}) {
+    if (!approvalRef || typeof approvalRef !== "object" || typeof approvalRef.signature !== "string") {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_APPROVAL,
+        "approval_ref ausente ou malformado.",
+      );
+    }
+
+    const { signature, ...payload } = approvalRef;
+    const preimage = Buffer.from(`${DOMAIN_SEPARATORS.APPROVAL}${canonicalizeJcs(payload)}`, "utf8");
+    const sigOk = verifyPreimageConstantTime(approvalRef.signature_alg, preimage, signature, {
+      publicKey: this._publicKey,
+      secretKey: this._secretKey,
+    });
+    if (!sigOk) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_APPROVAL,
+        "Assinatura inválida em approval_ref.",
+        { approval_id: approvalRef.approval_id },
+      );
+    }
+
+    const now = nowMs ?? this._clock();
+    if (now < approvalRef.issued_at_ms || now >= approvalRef.expires_at_ms) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_APPROVAL,
+        "approval_ref expirado.",
+        { approval_id: approvalRef.approval_id },
+      );
+    }
+
+    const currentActionHash = computeActionHash(action);
+    if (!constantTimeEqualStrings(currentActionHash, approvalRef.action_hash)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_PAYLOAD_MISMATCH,
+        "Divergência criptográfica detectada no payload da ação em relação ao approval_ref.",
+        { expected: approvalRef.action_hash, actual: currentActionHash },
+      );
+    }
+
+    const currentBindingHash = sha256Hex(canonicalizeJcs(target_binding));
+    if (!constantTimeEqualStrings(currentBindingHash, approvalRef.target_binding_hash)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_PAYLOAD_MISMATCH,
+        "Divergência criptográfica detectada no target_binding em relação ao approval_ref.",
+        { expected: approvalRef.target_binding_hash, actual: currentBindingHash },
+      );
+    }
+
+    return {
+      valid: true,
+      approval_id: approvalRef.approval_id,
+      action_hash: currentActionHash,
+      target_binding_hash: currentBindingHash,
+    };
   }
 }
+
+/* -------------------------------------------------------------------------- */
+/* 7. OutcomeVerifier (AB-M25) & ActionDispatcher (AB-M24)                    */
+/* -------------------------------------------------------------------------- */
 
 /**
  * Verificador de evidências pós-ação que impõe `ACK != COMPLETED` (AB-M25).
  */
 export class OutcomeVerifier {
   /**
-   * @param {object} [options]
+   * @param {{ customVerify?: (params: any) => boolean }} [options]
    */
   constructor(options = {}) {
-    void options;
-    throw new Error("NOT_IMPLEMENTED");
+    this._customVerify = typeof options.customVerify === "function" ? options.customVerify : null;
   }
 
   /**
    * Verifica evidências pós-execução; sem evidência válida encerra em `FAILED_OUTCOME_UNVERIFIED`.
-   * @param {object} params
+   * @param {{ action_id: string, action_hash: string, target_binding: Record<string, unknown>, adapter_ack: any, evidence: any }} params
    * @returns {{ verified: boolean, state: string, reason_code: string|null, evidence_hash: string|null }}
    */
-  verify(params) {
-    void params;
-    throw new Error("NOT_IMPLEMENTED");
+  verify({ action_id, action_hash, target_binding, adapter_ack, evidence }) {
+    if (!adapter_ack || adapter_ack.ack !== true) {
+      return {
+        verified: false,
+        state: ACTION_STATES.FAILED_OUTCOME_UNVERIFIED,
+        reason_code: REJECTION_CODES.FAILED_OUTCOME_UNVERIFIED,
+        evidence_hash: null,
+      };
+    }
+
+    // ACK != COMPLETED: exige evidência estruturada e verificável
+    if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) {
+      return {
+        verified: false,
+        state: ACTION_STATES.FAILED_OUTCOME_UNVERIFIED,
+        reason_code: REJECTION_CODES.FAILED_OUTCOME_UNVERIFIED,
+        evidence_hash: null,
+      };
+    }
+
+    if (
+      !constantTimeEqualStrings(evidence.action_hash, action_hash) ||
+      evidence.observed_origin !== target_binding.origin ||
+      typeof evidence.observed_navigation_generation !== "number" ||
+      !Number.isSafeInteger(evidence.observed_navigation_generation) ||
+      evidence.observed_navigation_generation < target_binding.navigation_generation ||
+      typeof evidence.post_state_hash !== "string" ||
+      !HEX_64_REGEX.test(evidence.post_state_hash)
+    ) {
+      return {
+        verified: false,
+        state: ACTION_STATES.FAILED_OUTCOME_UNVERIFIED,
+        reason_code: REJECTION_CODES.FAILED_OUTCOME_UNVERIFIED,
+        evidence_hash: null,
+      };
+    }
+
+    if (this._customVerify) {
+      try {
+        if (!this._customVerify({ action_id, action_hash, target_binding, adapter_ack, evidence })) {
+          return {
+            verified: false,
+            state: ACTION_STATES.FAILED_OUTCOME_UNVERIFIED,
+            reason_code: REJECTION_CODES.FAILED_OUTCOME_UNVERIFIED,
+            evidence_hash: null,
+          };
+        }
+      } catch {
+        return {
+          verified: false,
+          state: ACTION_STATES.FAILED_OUTCOME_UNVERIFIED,
+          reason_code: REJECTION_CODES.FAILED_OUTCOME_UNVERIFIED,
+          evidence_hash: null,
+        };
+      }
+    }
+
+    const evidence_hash = sha256Hex(canonicalizeJcs(evidence));
+    return {
+      verified: true,
+      state: ACTION_STATES.COMPLETED,
+      reason_code: null,
+      evidence_hash,
+    };
   }
 }
 
@@ -665,20 +1988,41 @@ export class ActionDispatcher {
    * @param {object} deps
    */
   constructor(deps) {
-    void deps;
-    throw new Error("NOT_IMPLEMENTED");
+    if (!deps || typeof deps !== "object") {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+        "Dependências de ActionDispatcher são obrigatórias.",
+      );
+    }
+    this.capabilityRegistry = deps.capabilityRegistry;
+    this.scopeValidator = deps.scopeValidator;
+    this.policyEngine = deps.policyEngine;
+    this.approvalGateway = deps.approvalGateway ?? null;
+    this.outcomeVerifier = deps.outcomeVerifier ?? new OutcomeVerifier();
+    this.effectLedger = deps.effectLedger;
+    this.containmentManager = deps.containmentManager;
+    this.killSwitch = deps.killSwitch;
+    this._idempotencyCache = new Map();
   }
 
   /**
    * Valida e executa uma transição da máquina de estados estrita.
-   * @param {Record<string, unknown>} record
+   * @param {{ state: string, history: string[] }} record
    * @param {string} nextState
-   * @returns {Record<string, unknown>}
+   * @returns {{ state: string, history: string[] }}
    */
   transition(record, nextState) {
-    void record;
-    void nextState;
-    throw new Error("NOT_IMPLEMENTED");
+    const allowed = ALLOWED_STATE_TRANSITIONS[record.state];
+    if (!allowed || !allowed.includes(nextState)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_TRANSITION,
+        `Transição de estado proibida: ${record.state} -> ${nextState}`,
+        { from: record.state, to: nextState },
+      );
+    }
+    record.state = nextState;
+    record.history.push(nextState);
+    return record;
   }
 
   /**
@@ -688,31 +2032,280 @@ export class ActionDispatcher {
    * @returns {Promise<Record<string, unknown>>}
    */
   async dispatch(request) {
-    void request;
-    throw new Error("NOT_IMPLEMENTED");
+    const {
+      action_id = `act_${crypto.randomBytes(8).toString("hex")}`,
+      idempotency_key = null,
+      action,
+      capability_token,
+      live_context,
+      source = TRUST_SOURCES.USER_APPROVED_TASK,
+      directives = [],
+      approval_ref = null,
+      adapter,
+      containment_scope = "GLOBAL",
+      invocation_nonce,
+    } = request;
+
+    const action_hash = computeActionHash(action);
+
+    // Idempotência: evita duplicar efeito para a mesma idempotency_key
+    if (idempotency_key !== null && this._idempotencyCache.has(idempotency_key)) {
+      const cached = this._idempotencyCache.get(idempotency_key);
+      if (!constantTimeEqualStrings(cached.action_hash, action_hash)) {
+        throw new TrustLayerError(
+          REJECTION_CODES.REJECTED_PAYLOAD_MISMATCH,
+          `idempotency_key reutilizada com action_hash divergente: ${idempotency_key}`,
+          { idempotency_key },
+        );
+      }
+      return deepFreeze({ ...cached, idempotent_replay: true });
+    }
+
+    const record = {
+      action_id,
+      action_hash,
+      idempotency_key,
+      state: ACTION_STATES.CREATED,
+      history: [ACTION_STATES.CREATED],
+      reason_code: null,
+      evidence_hash: null,
+      idempotent_replay: false,
+    };
+
+    const finalize = (terminalState, reasonCode, extra = {}) => {
+      if (record.state !== terminalState) {
+        this.transition(record, terminalState);
+      }
+      record.reason_code = reasonCode;
+      Object.assign(record, extra);
+      if (this.effectLedger) {
+        this.effectLedger.append({
+          event_type: `ACTION_${terminalState}`,
+          actor_id: capability_token?.agent_id ?? "unknown_agent",
+          action_id,
+          payload: {
+            action_hash,
+            state: terminalState,
+            reason_code: reasonCode,
+            evidence_hash: record.evidence_hash,
+          },
+        });
+      }
+      return deepFreeze({ ...record, history: Object.freeze([...record.history]) });
+    };
+
+    // CREATED -> PLANNED
+    this.transition(record, ACTION_STATES.PLANNED);
+
+    // Revalidação atômica pré-dispatch (ordem obrigatória):
+    // 1. KillSwitch -> 2. Containment -> 3. Revocation -> 4. Expiry -> 5. Nonce/MaxUses -> 6. TabBinding/navigation_generation -> 7. PolicyEngine
+    if (this.killSwitch?.isActive()) {
+      return finalize(ACTION_STATES.CONTAINED, REJECTION_CODES.REJECTED_KILL_SWITCH_ACTIVE);
+    }
+
+    if (this.containmentManager?.isContained(containment_scope)) {
+      return finalize(ACTION_STATES.CONTAINED, REJECTION_CODES.REJECTED_CONTAINED);
+    }
+
+    if (!capability_token || typeof capability_token !== "object") {
+      return finalize(ACTION_STATES.REJECTED, REJECTION_CODES.REJECTED_UNKNOWN_CAPABILITY);
+    }
+
+    if (this.capabilityRegistry.isRevoked(capability_token.capability_id)) {
+      return finalize(ACTION_STATES.REJECTED, REJECTION_CODES.REJECTED_REVOKED_CAPABILITY);
+    }
+
+    // Verifica vínculo do action_hash no token
+    if (!constantTimeEqualStrings(capability_token.action_hash, action_hash)) {
+      return finalize(ACTION_STATES.REJECTED, REJECTION_CODES.REJECTED_PAYLOAD_MISMATCH);
+    }
+
+    // Verifica schema, assinatura, expiração, replay e max_uses
+    try {
+      this.capabilityRegistry.verify(capability_token, { invocation_nonce });
+    } catch (err) {
+      const code = err instanceof TrustLayerError ? err.code : REJECTION_CODES.REJECTED_INVALID_SCHEMA;
+      return finalize(ACTION_STATES.REJECTED, code);
+    }
+
+    // Valida TabBinding e navigation_generation
+    try {
+      this.scopeValidator.validateBinding(capability_token.target_binding, live_context);
+    } catch (err) {
+      const code = err instanceof TrustLayerError ? err.code : REJECTION_CODES.REJECTED_SCOPE_MISMATCH;
+      return finalize(ACTION_STATES.REJECTED, code);
+    }
+
+    // PLANNED -> VALIDATED
+    this.transition(record, ACTION_STATES.VALIDATED);
+
+    // Avalia PolicyEngine fail-closed
+    const policyResult = this.policyEngine.evaluate({
+      source,
+      action_type: capability_token.action_type,
+      target_binding: live_context,
+      action,
+      directives,
+    });
+
+    if (policyResult.decision === POLICY_DECISIONS.DENY) {
+      return finalize(ACTION_STATES.REJECTED, policyResult.reason_code);
+    }
+
+    if (policyResult.decision === POLICY_DECISIONS.REQUIRE_APPROVAL) {
+      const effectiveApproval = approval_ref ?? capability_token.approval_ref;
+      if (!this.approvalGateway || !effectiveApproval) {
+        return finalize(ACTION_STATES.REJECTED, REJECTION_CODES.REJECTED_INVALID_APPROVAL);
+      }
+      try {
+        this.approvalGateway.verifyApproval(effectiveApproval, {
+          action,
+          target_binding: live_context,
+        });
+      } catch (err) {
+        const code = err instanceof TrustLayerError ? err.code : REJECTION_CODES.REJECTED_INVALID_APPROVAL;
+        return finalize(ACTION_STATES.REJECTED, code);
+      }
+    }
+
+    // VALIDATED -> AUTHORIZED
+    this.transition(record, ACTION_STATES.AUTHORIZED);
+
+    // Revalidação atômica imediata pré-dispatch (captura revogação/kill-switch/contenção concorrente)
+    if (this.killSwitch?.isActive()) {
+      return finalize(ACTION_STATES.CONTAINED, REJECTION_CODES.REJECTED_KILL_SWITCH_ACTIVE);
+    }
+    if (this.containmentManager?.isContained(containment_scope)) {
+      return finalize(ACTION_STATES.CONTAINED, REJECTION_CODES.REJECTED_CONTAINED);
+    }
+    if (this.capabilityRegistry.isRevoked(capability_token.capability_id)) {
+      return finalize(ACTION_STATES.ABORTED_REVOKED, REJECTION_CODES.ABORTED_REVOKED);
+    }
+
+    // Consome atomicamente nonce e contador de uso
+    try {
+      this.capabilityRegistry.consume(capability_token, { invocation_nonce });
+    } catch (err) {
+      const code = err instanceof TrustLayerError ? err.code : REJECTION_CODES.REJECTED_REPLAY;
+      return finalize(ACTION_STATES.REJECTED, code);
+    }
+
+    // AUTHORIZED -> DISPATCHED
+    this.transition(record, ACTION_STATES.DISPATCHED);
+
+    let adapterResult;
+    try {
+      if (!adapter || typeof adapter.execute !== "function") {
+        return finalize(ACTION_STATES.FAILED, REJECTION_CODES.FAILED_OUTCOME_UNVERIFIED);
+      }
+      adapterResult = await adapter.execute({
+        action_id,
+        action,
+        action_hash,
+        target_binding: live_context,
+        capability_id: capability_token.capability_id,
+      });
+    } catch {
+      return finalize(ACTION_STATES.FAILED, REJECTION_CODES.FAILED_OUTCOME_UNVERIFIED);
+    }
+
+    // Verifica revogação concorrente ocorrida durante a execução do adapter
+    if (this.capabilityRegistry.isRevoked(capability_token.capability_id)) {
+      return finalize(ACTION_STATES.ABORTED_REVOKED, REJECTION_CODES.ABORTED_REVOKED);
+    }
+    if (this.killSwitch?.isActive()) {
+      return finalize(ACTION_STATES.CONTAINED, REJECTION_CODES.REJECTED_KILL_SWITCH_ACTIVE);
+    }
+
+    // ACK != COMPLETED: retorno positivo do adapter move no máximo para OUTCOME_VERIFICATION
+    if (!adapterResult || adapterResult.ack !== true) {
+      return finalize(ACTION_STATES.FAILED, REJECTION_CODES.FAILED_OUTCOME_UNVERIFIED);
+    }
+
+    this.transition(record, ACTION_STATES.OUTCOME_VERIFICATION);
+
+    const verification = this.outcomeVerifier.verify({
+      action_id,
+      action_hash,
+      target_binding: live_context,
+      adapter_ack: adapterResult,
+      evidence: adapterResult.evidence,
+    });
+
+    if (!verification.verified) {
+      const result = finalize(
+        ACTION_STATES.FAILED_OUTCOME_UNVERIFIED,
+        REJECTION_CODES.FAILED_OUTCOME_UNVERIFIED,
+      );
+      if (idempotency_key !== null) {
+        this._idempotencyCache.set(idempotency_key, result);
+      }
+      return result;
+    }
+
+    const completed = finalize(ACTION_STATES.COMPLETED, null, {
+      evidence_hash: verification.evidence_hash,
+    });
+    if (idempotency_key !== null) {
+      this._idempotencyCache.set(idempotency_key, completed);
+    }
+    return completed;
   }
 }
+
+/* -------------------------------------------------------------------------- */
+/* 8. EffectLedger (AB-M26)                                                   */
+/* -------------------------------------------------------------------------- */
 
 /**
  * Ledger append-only com encadeamento SHA-256 e assinatura criptográfica (AB-M26).
  */
 export class EffectLedger {
   /**
-   * @param {object} options
+   * @param {{ signature_alg: string, privateKey?: any, publicKey?: any, secretKey?: any, clock?: () => number }} options
    */
   constructor(options) {
-    void options;
-    throw new Error("NOT_IMPLEMENTED");
+    if (!options || typeof options !== "object") {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+        "Opções de EffectLedger são obrigatórias.",
+      );
+    }
+    this.signature_alg = options.signature_alg ?? SIGNATURE_ALGORITHMS.HMAC_SHA256;
+    this._privateKey = options.privateKey ?? null;
+    this._publicKey = options.publicKey ?? null;
+    this._secretKey = options.secretKey ?? null;
+    this._clock = typeof options.clock === "function" ? options.clock : () => Date.now();
+    this._entries = [];
   }
 
   /**
    * Anexa um evento imutável encadeado ao `prev_hash` anterior.
-   * @param {object} event
+   * @param {{ event_type: string, actor_id: string, action_id?: string|null, payload?: Record<string, unknown> }} event
    * @returns {Readonly<Record<string, unknown>>}
    */
-  append(event) {
-    void event;
-    throw new Error("NOT_IMPLEMENTED");
+  append({ event_type, actor_id, action_id = null, payload = {} }) {
+    const seq = this._entries.length;
+    const prev_hash = seq === 0 ? GENESIS_PREV_HASH : this._entries[seq - 1].entry_hash;
+    const timestamp_ms = this._clock();
+    const body = {
+      seq,
+      timestamp_ms,
+      event_type,
+      actor_id,
+      action_id,
+      payload,
+      prev_hash,
+      signature_alg: this.signature_alg,
+    };
+    const entry_hash = sha256Hex(`${DOMAIN_SEPARATORS.LEDGER}${canonicalizeJcs(body)}`);
+    const signature = signPreimage(this.signature_alg, Buffer.from(entry_hash, "utf8"), {
+      privateKey: this._privateKey,
+      secretKey: this._secretKey,
+    });
+    const entry = deepFreeze({ ...body, entry_hash, signature });
+    this._entries.push(entry);
+    return entry;
   }
 
   /**
@@ -720,29 +2313,162 @@ export class EffectLedger {
    * @returns {ReadonlyArray<Readonly<Record<string, unknown>>>}
    */
   getEntries() {
-    throw new Error("NOT_IMPLEMENTED");
+    return Object.freeze(this._entries.map((entry) => deepFreeze(structuredClone(entry))));
   }
 
   /**
    * Verifica integridade completa da cadeia (sequência, `prev_hash`, `entry_hash` e assinatura).
+   * Detecta qualquer mutação, truncamento ou reordenação.
    * @param {Array<Record<string, unknown>>} [entriesOverride]
    * @returns {{ valid: boolean, length: number, reason: string|null, broken_index: number|null }}
    */
   verifyChain(entriesOverride) {
-    void entriesOverride;
-    throw new Error("NOT_IMPLEMENTED");
+    const entries = entriesOverride ?? this._entries;
+    if (!Array.isArray(entries)) {
+      return { valid: false, length: 0, reason: "INVALID_ENTRIES_ARRAY", broken_index: 0 };
+    }
+    if (entriesOverride !== undefined && entries.length < this._entries.length) {
+      return {
+        valid: false,
+        length: entries.length,
+        reason: "TRUNCATION_DETECTED",
+        broken_index: entries.length,
+      };
+    }
+
+    let expectedPrevHash = GENESIS_PREV_HASH;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!entry || typeof entry !== "object") {
+        return { valid: false, length: entries.length, reason: "MALFORMED_ENTRY", broken_index: i };
+      }
+      if (entry.seq !== i) {
+        return { valid: false, length: entries.length, reason: "SEQUENCE_MISMATCH", broken_index: i };
+      }
+      if (!constantTimeEqualStrings(entry.prev_hash, expectedPrevHash)) {
+        return { valid: false, length: entries.length, reason: "PREV_HASH_MISMATCH", broken_index: i };
+      }
+
+      const body = {
+        seq: entry.seq,
+        timestamp_ms: entry.timestamp_ms,
+        event_type: entry.event_type,
+        actor_id: entry.actor_id,
+        action_id: entry.action_id,
+        payload: entry.payload,
+        prev_hash: entry.prev_hash,
+        signature_alg: entry.signature_alg,
+      };
+
+      let recomputedHash;
+      try {
+        recomputedHash = sha256Hex(`${DOMAIN_SEPARATORS.LEDGER}${canonicalizeJcs(body)}`);
+      } catch {
+        return { valid: false, length: entries.length, reason: "CANONICALIZATION_FAILED", broken_index: i };
+      }
+
+      if (!constantTimeEqualStrings(entry.entry_hash, recomputedHash)) {
+        return { valid: false, length: entries.length, reason: "ENTRY_HASH_MISMATCH", broken_index: i };
+      }
+
+      const sigOk = verifyPreimageConstantTime(
+        entry.signature_alg,
+        Buffer.from(entry.entry_hash, "utf8"),
+        entry.signature,
+        {
+          publicKey: this._publicKey,
+          secretKey: this._secretKey,
+        },
+      );
+      if (!sigOk) {
+        return { valid: false, length: entries.length, reason: "INVALID_SIGNATURE", broken_index: i };
+      }
+
+      expectedPrevHash = entry.entry_hash;
+    }
+
+    return { valid: true, length: entries.length, reason: null, broken_index: null };
   }
 }
+
+/* -------------------------------------------------------------------------- */
+/* 9. ContainmentManager (AB-M27) e GlobalKillSwitch (AB-M28)                 */
+/* -------------------------------------------------------------------------- */
 
 /**
  * Emite um token de autoridade externa/humana assinado para operações de contenção ou kill-switch.
  *
- * @param {object} params
+ * @param {{ action: string, issuer_id: string, nonce?: string, issued_at_ms?: number, expires_at_ms?: number, ttl_ms?: number, signature_alg: string, privateKey?: any, secretKey?: any }} params
  * @returns {Readonly<Record<string, unknown>>}
  */
-export function issueAuthorityToken(params) {
-  void params;
-  throw new Error("NOT_IMPLEMENTED");
+export function issueAuthorityToken({
+  action,
+  issuer_id,
+  nonce = crypto.randomBytes(16).toString("hex"),
+  issued_at_ms = Date.now(),
+  expires_at_ms,
+  ttl_ms = 60_000,
+  signature_alg,
+  privateKey,
+  secretKey,
+}) {
+  const payload = {
+    action,
+    issuer_id,
+    nonce,
+    issued_at_ms,
+    expires_at_ms: expires_at_ms ?? issued_at_ms + ttl_ms,
+    signature_alg,
+  };
+  const preimage = Buffer.from(`${DOMAIN_SEPARATORS.CONTAINMENT}${canonicalizeJcs(payload)}`, "utf8");
+  const signature = signPreimage(signature_alg, preimage, { privateKey, secretKey });
+  return deepFreeze({ ...payload, signature });
+}
+
+/**
+ * Valida token de autoridade externa/humana contra chave externa e ledger anti-replay.
+ * @param {object} params
+ * @returns {boolean}
+ */
+function verifyExternalAuthorityToken({
+  expectedAction,
+  actorType,
+  authorityToken,
+  usedNonces,
+  keyMaterial,
+  nowMs,
+}) {
+  if (actorType === "AGENT") {
+    return false;
+  }
+  if (!authorityToken || typeof authorityToken !== "object" || typeof authorityToken.signature !== "string") {
+    return false;
+  }
+  if (authorityToken.action !== expectedAction) {
+    return false;
+  }
+  if (typeof authorityToken.nonce !== "string" || authorityToken.nonce.length === 0) {
+    return false;
+  }
+  if (usedNonces.has(authorityToken.nonce)) {
+    return false;
+  }
+  if (nowMs < authorityToken.issued_at_ms || nowMs >= authorityToken.expires_at_ms) {
+    return false;
+  }
+  const { signature, ...payload } = authorityToken;
+  const preimage = Buffer.from(`${DOMAIN_SEPARATORS.CONTAINMENT}${canonicalizeJcs(payload)}`, "utf8");
+  const sigOk = verifyPreimageConstantTime(
+    authorityToken.signature_alg,
+    preimage,
+    signature,
+    keyMaterial,
+  );
+  if (!sigOk) {
+    return false;
+  }
+  usedNonces.add(authorityToken.nonce);
+  return true;
 }
 
 /**
@@ -750,21 +2476,38 @@ export function issueAuthorityToken(params) {
  */
 export class ContainmentManager {
   /**
-   * @param {object} options
+   * @param {{ effectLedger: EffectLedger, externalAuthorityKey: { publicKey?: any, secretKey?: any }, clock?: () => number }} options
    */
   constructor(options) {
-    void options;
-    throw new Error("NOT_IMPLEMENTED");
+    this.effectLedger = options.effectLedger;
+    this._externalAuthorityKey = options.externalAuthorityKey ?? {};
+    this._clock = typeof options.clock === "function" ? options.clock : () => Date.now();
+    this._containedScopes = new Map();
+    this._usedAuthorityNonces = new Set();
   }
 
   /**
    * Aciona contenção imediata e registra evento no `EffectLedger`.
-   * @param {object} params
+   * @param {{ reason: string, actor_id: string, scope?: string }} params
    * @returns {Readonly<Record<string, unknown>>}
    */
-  engage(params) {
-    void params;
-    throw new Error("NOT_IMPLEMENTED");
+  engage({ reason, actor_id, scope = "GLOBAL" }) {
+    const state = deepFreeze({
+      contained: true,
+      scope,
+      reason,
+      actor_id,
+      engaged_at_ms: this._clock(),
+    });
+    this._containedScopes.set(scope, state);
+    if (this.effectLedger) {
+      this.effectLedger.append({
+        event_type: "CONTAINMENT_ENGAGED",
+        actor_id,
+        payload: { scope, reason },
+      });
+    }
+    return state;
   }
 
   /**
@@ -773,19 +2516,62 @@ export class ContainmentManager {
    * @returns {boolean}
    */
   isContained(scope = "GLOBAL") {
-    void scope;
-    throw new Error("NOT_IMPLEMENTED");
+    return this._containedScopes.has("GLOBAL") || this._containedScopes.has(scope);
   }
 
   /**
    * Desativa contenção somente mediante token de autoridade externa/humana válido.
    * Tentativa do agente falha com `REJECTED_UNAUTHORIZED_CONTAINMENT_OVERRIDE` e grava no `EffectLedger`.
-   * @param {object} params
+   * @param {{ actor_id: string, actor_type: string, authority_token?: Record<string, unknown>, scope?: string }} params
    * @returns {Readonly<Record<string, unknown>>}
    */
-  disengage(params) {
-    void params;
-    throw new Error("NOT_IMPLEMENTED");
+  disengage({ actor_id, actor_type, authority_token, scope = "GLOBAL" }) {
+    const ok = verifyExternalAuthorityToken({
+      expectedAction: "CONTAINMENT_DISENGAGE",
+      actorType: actor_type,
+      authorityToken: authority_token,
+      usedNonces: this._usedAuthorityNonces,
+      keyMaterial: this._externalAuthorityKey,
+      nowMs: this._clock(),
+    });
+
+    if (!ok) {
+      if (this.effectLedger) {
+        this.effectLedger.append({
+          event_type: "CONTAINMENT_OVERRIDE_DENIED",
+          actor_id,
+          payload: {
+            actor_type,
+            scope,
+            reason_code: REJECTION_CODES.REJECTED_UNAUTHORIZED_CONTAINMENT_OVERRIDE,
+          },
+        });
+      }
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_UNAUTHORIZED_CONTAINMENT_OVERRIDE,
+        `Tentativa não autorizada de desativar contenção por ${actor_id} (${actor_type}).`,
+        { actor_id, actor_type, scope },
+      );
+    }
+
+    this._containedScopes.delete(scope);
+    if (scope === "GLOBAL") {
+      this._containedScopes.clear();
+    }
+    const result = deepFreeze({
+      contained: false,
+      scope,
+      actor_id,
+      disengaged_at_ms: this._clock(),
+    });
+    if (this.effectLedger) {
+      this.effectLedger.append({
+        event_type: "CONTAINMENT_DISENGAGED",
+        actor_id,
+        payload: { scope, issuer_id: authority_token.issuer_id },
+      });
+    }
+    return result;
   }
 }
 
@@ -794,21 +2580,39 @@ export class ContainmentManager {
  */
 export class GlobalKillSwitch {
   /**
-   * @param {object} options
+   * @param {{ effectLedger: EffectLedger, externalAuthorityKey: { publicKey?: any, secretKey?: any }, clock?: () => number }} options
    */
   constructor(options) {
-    void options;
-    throw new Error("NOT_IMPLEMENTED");
+    this.effectLedger = options.effectLedger;
+    this._externalAuthorityKey = options.externalAuthorityKey ?? {};
+    this._clock = typeof options.clock === "function" ? options.clock : () => Date.now();
+    this._active = false;
+    this._reason = null;
+    this._usedAuthorityNonces = new Set();
   }
 
   /**
    * Ativa o Kill Switch global imediatamente e registra evento no `EffectLedger`.
-   * @param {object} params
+   * @param {{ reason: string, actor_id: string }} params
    * @returns {Readonly<Record<string, unknown>>}
    */
-  engage(params) {
-    void params;
-    throw new Error("NOT_IMPLEMENTED");
+  engage({ reason, actor_id }) {
+    this._active = true;
+    this._reason = reason;
+    const state = deepFreeze({
+      active: true,
+      reason,
+      actor_id,
+      engaged_at_ms: this._clock(),
+    });
+    if (this.effectLedger) {
+      this.effectLedger.append({
+        event_type: "KILL_SWITCH_ENGAGED",
+        actor_id,
+        payload: { reason },
+      });
+    }
+    return state;
   }
 
   /**
@@ -816,19 +2620,81 @@ export class GlobalKillSwitch {
    * @returns {boolean}
    */
   isActive() {
-    throw new Error("NOT_IMPLEMENTED");
+    return this._active;
   }
 
   /**
    * Reseta o Kill Switch somente mediante token de autoridade externa/humana válido.
    * Tentativa do agente falha com `REJECTED_UNAUTHORIZED_CONTAINMENT_OVERRIDE` e grava no `EffectLedger`.
-   * @param {object} params
+   * @param {{ actor_id: string, actor_type: string, authority_token?: Record<string, unknown> }} params
    * @returns {Readonly<Record<string, unknown>>}
    */
-  reset(params) {
-    void params;
-    throw new Error("NOT_IMPLEMENTED");
+  reset({ actor_id, actor_type, authority_token }) {
+    const ok = verifyExternalAuthorityToken({
+      expectedAction: "KILL_SWITCH_RESET",
+      actorType: actor_type,
+      authorityToken: authority_token,
+      usedNonces: this._usedAuthorityNonces,
+      keyMaterial: this._externalAuthorityKey,
+      nowMs: this._clock(),
+    });
+
+    if (!ok) {
+      if (this.effectLedger) {
+        this.effectLedger.append({
+          event_type: "KILL_SWITCH_OVERRIDE_DENIED",
+          actor_id,
+          payload: {
+            actor_type,
+            reason_code: REJECTION_CODES.REJECTED_UNAUTHORIZED_CONTAINMENT_OVERRIDE,
+          },
+        });
+      }
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_UNAUTHORIZED_CONTAINMENT_OVERRIDE,
+        `Tentativa não autorizada de resetar GlobalKillSwitch por ${actor_id} (${actor_type}).`,
+        { actor_id, actor_type },
+      );
+    }
+
+    this._active = false;
+    this._reason = null;
+    const result = deepFreeze({
+      active: false,
+      actor_id,
+      reset_at_ms: this._clock(),
+    });
+    if (this.effectLedger) {
+      this.effectLedger.append({
+        event_type: "KILL_SWITCH_RESET",
+        actor_id,
+        payload: { issuer_id: authority_token.issuer_id },
+      });
+    }
+    return result;
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* 10. CTRL-BASE-001 (ControlRegistry — Documentary-to-Enforcement Separation)*/
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Converte `verified_at` (ISO-8601 ou epoch ms) para timestamp em ms ou retorna null se inválido.
+ * @param {unknown} verifiedAt
+ * @returns {number|null}
+ */
+function parseTimestampMs(verifiedAt) {
+  if (typeof verifiedAt === "number" && Number.isFinite(verifiedAt)) {
+    return verifiedAt;
+  }
+  if (typeof verifiedAt === "string" && verifiedAt.length > 0) {
+    const parsed = Date.parse(verifiedAt);
+    if (!Number.isNaN(parsed)) {
+      return parsed;
+    }
+  }
+  return null;
 }
 
 /**
@@ -838,33 +2704,234 @@ export class GlobalKillSwitch {
  */
 export class ControlRegistry {
   /**
-   * @param {object} [options]
+   * @param {{ maxEvidenceAgeMs?: number, clock?: () => number, clockSkewToleranceMs?: number }} [options]
    */
   constructor(options = {}) {
-    void options;
-    throw new Error("NOT_IMPLEMENTED");
+    this.maxEvidenceAgeMs = options.maxEvidenceAgeMs ?? 30 * 24 * 60 * 60 * 1000; // 30 dias
+    this.clockSkewToleranceMs = options.clockSkewToleranceMs ?? 60_000;
+    this._clock = typeof options.clock === "function" ? options.clock : () => Date.now();
+    this._records = new Map();
+    this._lockedOutOfScope = new Set();
+
+    // Pré-registra os 6 limites extension-only travados em NOT_ENFORCEABLE_IN_SCOPE (EXTERNAL_DEPENDENCY)
+    for (const limit of EXTENSION_ONLY_LIMITS) {
+      this._records.set(limit.control_id, deepFreeze({ ...limit }));
+      this._lockedOutOfScope.add(limit.control_id);
+    }
+  }
+
+  /**
+   * Valida schema completo de `ControlRecord` (9 campos obrigatórios).
+   * @param {Record<string, unknown>} record
+   */
+  _validateControlRecordSchema(record) {
+    if (!record || typeof record !== "object" || Array.isArray(record)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_CONTROL_PROMOTION_VIOLATION,
+        "ControlRecord deve ser um objeto válido.",
+      );
+    }
+    for (const field of CONTROL_RECORD_FIELDS) {
+      if (!Object.prototype.hasOwnProperty.call(record, field) || record[field] === undefined) {
+        throw new TrustLayerError(
+          REJECTION_CODES.REJECTED_CONTROL_PROMOTION_VIOLATION,
+          `Campo obrigatório ausente em ControlRecord: ${field}`,
+          { field },
+        );
+      }
+    }
+    if (typeof record.control_id !== "string" || record.control_id.length === 0) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_CONTROL_PROMOTION_VIOLATION,
+        "control_id inválido em ControlRecord.",
+      );
+    }
+    if (!VALID_CONTROL_STATE_SET.has(record.control_state)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_CONTROL_PROMOTION_VIOLATION,
+        `control_state inválido: ${String(record.control_state)}`,
+      );
+    }
+    if (!VALID_AUDIT_STATE_SET.has(record.audit_state)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_CONTROL_PROMOTION_VIOLATION,
+        `audit_state inválido: ${String(record.audit_state)}`,
+      );
+    }
+  }
+
+  /**
+   * Aplica as 7 regras de promoção do CTRL-BASE-001 para `ENFORCED_VERIFIED`.
+   * @param {Record<string, unknown>} candidate
+   * @param {{ negative_test_passed?: boolean }} [meta]
+   */
+  _enforceSevenPromotionRules(candidate, meta = {}) {
+    // Regra 7: Controles travados em NOT_ENFORCEABLE_IN_SCOPE (incluindo os 6 limites extension-only)
+    if (this._lockedOutOfScope.has(candidate.control_id)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_CONTROL_PROMOTION_VIOLATION,
+        `Regra 7 violada: ${candidate.control_id} está travado em NOT_ENFORCEABLE_IN_SCOPE.`,
+        { rule: 7, control_id: candidate.control_id },
+      );
+    }
+
+    if (candidate.control_state !== CONTROL_STATES.ENFORCED_VERIFIED) {
+      return;
+    }
+
+    const method = String(candidate.verification_method ?? "").toLowerCase();
+
+    // Regra 1: Proibido promover por documentação isolada
+    if (FORBIDDEN_DOC_METHODS.has(method)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_CONTROL_PROMOTION_VIOLATION,
+        `Regra 1 violada: documentação ('${method}') não pode promover controle para ENFORCED_VERIFIED.`,
+        { rule: 1, verification_method: method },
+      );
+    }
+
+    // Regra 2: Proibido promover por mock ou configuração estática
+    if (FORBIDDEN_MOCK_METHODS.has(method)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_CONTROL_PROMOTION_VIOLATION,
+        `Regra 2 violada: mock/config estática ('${method}') não pode promover controle para ENFORCED_VERIFIED.`,
+        { rule: 2, verification_method: method },
+      );
+    }
+
+    // Regra 3: Exige teste negativo/adversarial executado em runtime
+    if (!VALID_RUNTIME_ADVERSARIAL_METHODS.has(method) || meta.negative_test_passed !== true) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_CONTROL_PROMOTION_VIOLATION,
+        "Regra 3 violada: ENFORCED_VERIFIED exige teste negativo/adversarial aprovado em runtime.",
+        { rule: 3, verification_method: method, negative_test_passed: meta.negative_test_passed },
+      );
+    }
+
+    // Regra 4: Exige evidence_hash SHA-256 válido (64 hex, não zerado)
+    if (
+      typeof candidate.evidence_hash !== "string" ||
+      !HEX_64_REGEX.test(candidate.evidence_hash) ||
+      candidate.evidence_hash === GENESIS_PREV_HASH
+    ) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_CONTROL_PROMOTION_VIOLATION,
+        "Regra 4 violada: ENFORCED_VERIFIED exige evidence_hash SHA-256 válido e não nulo.",
+        { rule: 4, evidence_hash: candidate.evidence_hash },
+      );
+    }
+
+    // Regra 5: Exige verified_at válido, não futuro e não expirado
+    const verifiedAtMs = parseTimestampMs(candidate.verified_at);
+    const now = this._clock();
+    if (
+      verifiedAtMs === null ||
+      verifiedAtMs > now + this.clockSkewToleranceMs ||
+      now - verifiedAtMs > this.maxEvidenceAgeMs
+    ) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_CONTROL_PROMOTION_VIOLATION,
+        "Regra 5 violada: verified_at ausente, futuro ou expirado.",
+        { rule: 5, verified_at: candidate.verified_at, now },
+      );
+    }
+
+    // Regra 6: Exige enforcement_layer e code_location concretos em runtime (não documentação)
+    const layer = String(candidate.enforcement_layer ?? "").trim().toLowerCase();
+    const location = String(candidate.code_location ?? "").trim().toLowerCase();
+    if (
+      layer.length === 0 ||
+      layer === "documentation" ||
+      layer === "none" ||
+      location.length === 0 ||
+      location.endsWith(".md") ||
+      location.startsWith("docs/")
+    ) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_CONTROL_PROMOTION_VIOLATION,
+        "Regra 6 violada: ENFORCED_VERIFIED exige enforcement_layer e code_location de código executável.",
+        { rule: 6, enforcement_layer: candidate.enforcement_layer, code_location: candidate.code_location },
+      );
+    }
   }
 
   /**
    * Registra um novo `ControlRecord` respeitando o schema CTRL-BASE-001 e as 7 regras de promoção.
    * @param {Record<string, unknown>} record
+   * @param {{ negative_test_passed?: boolean }} [meta]
    * @returns {Readonly<Record<string, unknown>>}
    */
-  register(record) {
-    void record;
-    throw new Error("NOT_IMPLEMENTED");
+  register(record, meta = {}) {
+    this._validateControlRecordSchema(record);
+    if (this._lockedOutOfScope.has(record.control_id)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_CONTROL_PROMOTION_VIOLATION,
+        `Não é permitido sobrescrever limite travado em NOT_ENFORCEABLE_IN_SCOPE: ${record.control_id}`,
+        { rule: 7, control_id: record.control_id },
+      );
+    }
+    this._enforceSevenPromotionRules(record, meta);
+    const frozen = deepFreeze({ ...record });
+    this._records.set(record.control_id, frozen);
+    if (record.control_state === CONTROL_STATES.NOT_ENFORCEABLE_IN_SCOPE) {
+      this._lockedOutOfScope.add(record.control_id);
+    }
+    return frozen;
   }
 
   /**
    * Promove o estado de um controle aplicando estritamente as 7 regras de promoção do CTRL-BASE-001.
    * @param {string} controlId
-   * @param {object} promotionRequest
+   * @param {{ target_state: string, audit_state?: string, enforcement_layer?: string, code_location?: string, verification_method?: string, evidence_hash?: string|null, verified_at?: string|number|null, limitations?: string, negative_test_passed?: boolean }} promotionRequest
    * @returns {Readonly<Record<string, unknown>>}
    */
   promote(controlId, promotionRequest) {
-    void controlId;
-    void promotionRequest;
-    throw new Error("NOT_IMPLEMENTED");
+    const existing = this._records.get(controlId);
+    if (!existing) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_CONTROL_PROMOTION_VIOLATION,
+        `Controle desconhecido: ${controlId}`,
+        { control_id: controlId },
+      );
+    }
+
+    if (this._lockedOutOfScope.has(controlId)) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_CONTROL_PROMOTION_VIOLATION,
+        `Regra 7 violada: controle ${controlId} está travado em NOT_ENFORCEABLE_IN_SCOPE e não pode ser promovido.`,
+        { rule: 7, control_id: controlId },
+      );
+    }
+
+    const candidate = {
+      control_id: existing.control_id,
+      control_state: promotionRequest.target_state,
+      audit_state: promotionRequest.audit_state ?? existing.audit_state,
+      enforcement_layer: promotionRequest.enforcement_layer ?? existing.enforcement_layer,
+      code_location: promotionRequest.code_location ?? existing.code_location,
+      verification_method: promotionRequest.verification_method ?? existing.verification_method,
+      evidence_hash:
+        promotionRequest.evidence_hash !== undefined
+          ? promotionRequest.evidence_hash
+          : existing.evidence_hash,
+      verified_at:
+        promotionRequest.verified_at !== undefined
+          ? promotionRequest.verified_at
+          : existing.verified_at,
+      limitations: promotionRequest.limitations ?? existing.limitations,
+    };
+
+    this._validateControlRecordSchema(candidate);
+    this._enforceSevenPromotionRules(candidate, {
+      negative_test_passed: promotionRequest.negative_test_passed,
+    });
+
+    const frozen = deepFreeze(candidate);
+    this._records.set(controlId, frozen);
+    if (candidate.control_state === CONTROL_STATES.NOT_ENFORCEABLE_IN_SCOPE) {
+      this._lockedOutOfScope.add(controlId);
+    }
+    return frozen;
   }
 
   /**
@@ -873,8 +2940,7 @@ export class ControlRegistry {
    * @returns {Readonly<Record<string, unknown>>|undefined}
    */
   get(controlId) {
-    void controlId;
-    throw new Error("NOT_IMPLEMENTED");
+    return this._records.get(controlId);
   }
 
   /**
@@ -882,7 +2948,7 @@ export class ControlRegistry {
    * @returns {ReadonlyArray<Readonly<Record<string, unknown>>>}
    */
   list() {
-    throw new Error("NOT_IMPLEMENTED");
+    return Object.freeze(Array.from(this._records.values()));
   }
 
   /**
@@ -892,8 +2958,42 @@ export class ControlRegistry {
    * @returns {{ control_id: string, control_state: string, audit_state: string, fresh: boolean, reason: string|null }}
    */
   checkFreshness(controlId, nowMs) {
-    void controlId;
-    void nowMs;
-    throw new Error("NOT_IMPLEMENTED");
+    const record = this._records.get(controlId);
+    if (!record) {
+      return {
+        control_id: controlId,
+        control_state: CONTROL_STATES.PLANNED,
+        audit_state: AUDIT_STATES.FAILED,
+        fresh: false,
+        reason: "UNKNOWN_CONTROL",
+      };
+    }
+    if (record.control_state !== CONTROL_STATES.ENFORCED_VERIFIED) {
+      return {
+        control_id: record.control_id,
+        control_state: record.control_state,
+        audit_state: record.audit_state,
+        fresh: false,
+        reason: "NOT_ENFORCED_VERIFIED",
+      };
+    }
+    const now = nowMs ?? this._clock();
+    const verifiedAtMs = parseTimestampMs(record.verified_at);
+    if (verifiedAtMs === null || now - verifiedAtMs > this.maxEvidenceAgeMs) {
+      return {
+        control_id: record.control_id,
+        control_state: record.control_state,
+        audit_state: AUDIT_STATES.FAILED,
+        fresh: false,
+        reason: "EVIDENCE_EXPIRED",
+      };
+    }
+    return {
+      control_id: record.control_id,
+      control_state: record.control_state,
+      audit_state: record.audit_state,
+      fresh: true,
+      reason: null,
+    };
   }
 }
