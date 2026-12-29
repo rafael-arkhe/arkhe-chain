@@ -8449,6 +8449,7 @@ dependencies = [
  "arkhe-observability",
  "arkhe-omninode-client",
  "arkhe-openclaw",
+ "arkhe-p2p",
  "arkhe-p2p-core",
  "arkhe-p2p-guard",
  "arkhe-spice",

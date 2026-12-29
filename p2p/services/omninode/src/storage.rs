@@ -1,6 +1,10 @@
 use arkhe_afir::verifier::AfirReplaySnapshot;
 use arkhe_core::{to_canonical_cbor, Digest32};
 use arkhe_omninode_client::CidV1;
+use arkhe_p2p::p4_storage::{
+    decode_encrypted_chunk_frame, encode_encrypted_chunk_frame, EncryptedStorageEnvelope,
+    P4StorageError, P4_CHUNK_FRAME_MAGIC,
+};
 use arkhe_p2p_guard::{
     InMemoryQuarantineStore, QuarantineError, QuarantineRecord, QuarantineStore, ViolationKind,
 };
@@ -41,6 +45,19 @@ pub enum ChunkStorageError {
     Timeout,
     #[error("falha de persistência SQLite WAL no armazenamento de chunks: {0}")]
     Persistence(String),
+    #[error("FAIL_CLOSED: chunk sem cifragem AEAD P4 válida rejeitado: {0}")]
+    UnencryptedChunkRejected(String),
+    #[error("FAIL_CLOSED: divergência de digest BLAKE3-256 ou integridade AEAD P4 no chunk: {0}")]
+    DigestMismatch(String),
+}
+
+fn map_p4_storage_error(err: P4StorageError) -> ChunkStorageError {
+    match err {
+        P4StorageError::DigestMismatch { .. } | P4StorageError::AeadFailure => {
+            ChunkStorageError::DigestMismatch(err.to_string())
+        }
+        other => ChunkStorageError::UnencryptedChunkRejected(other.to_string()),
+    }
 }
 
 /// Par `(chain_cbor, replay_cbor)` serializado em CBOR canônico no SQLite WAL.
@@ -159,6 +176,7 @@ pub struct SqliteChunkStore {
     conn: Mutex<Connection>,
     read_conn: Option<Mutex<Connection>>,
     health_conn: Option<Mutex<Connection>>,
+    require_p4_encryption: bool,
 }
 
 impl SqliteChunkStore {
@@ -173,14 +191,37 @@ impl SqliteChunkStore {
         }
         let conn =
             Connection::open(&path).map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
-        Self::configure_and_init(conn, Some(path))
+        Self::configure_and_init(conn, Some(path), false)
+    }
+
+    /// Abre (ou cria) o banco SQLite WAL exigindo cifragem AEAD P4 (`XChaCha20-Poly1305` + `BLAKE3-256`)
+    /// em todas as operações `put_chunk`/`get_chunk` (*fail-closed*).
+    pub fn open_encrypted(path: impl AsRef<Path>) -> Result<Self, ChunkStorageError> {
+        Ok(Self::open(path)?.with_p4_encryption_required(true))
     }
 
     /// Cria um banco SQLite em memória (para testes unitários efêmeros).
     pub fn in_memory() -> Result<Self, ChunkStorageError> {
         let conn = Connection::open_in_memory()
             .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
-        Self::configure_and_init(conn, None)
+        Self::configure_and_init(conn, None, false)
+    }
+
+    /// Cria um banco SQLite em memória exigindo cifragem AEAD P4 (`XChaCha20-Poly1305` + `BLAKE3-256`)
+    /// em todas as operações `put_chunk`/`get_chunk` (*fail-closed*).
+    pub fn in_memory_encrypted() -> Result<Self, ChunkStorageError> {
+        Ok(Self::in_memory()?.with_p4_encryption_required(true))
+    }
+
+    /// Ativa ou desativa a exigência estrita de enquadramento AEAD P4 em `put_chunk`/`get_chunk`.
+    pub fn with_p4_encryption_required(mut self, required: bool) -> Self {
+        self.require_p4_encryption = required;
+        self
+    }
+
+    /// Indica se este armazenamento exige cifragem AEAD P4 em todas as operações de chunk.
+    pub fn requires_p4_encryption(&self) -> bool {
+        self.require_p4_encryption
     }
 
     fn open_read_only_connection(path: &Path) -> Result<Connection, ChunkStorageError> {
@@ -196,6 +237,7 @@ impl SqliteChunkStore {
     fn configure_and_init(
         conn: Connection,
         path: Option<PathBuf>,
+        require_p4_encryption: bool,
     ) -> Result<Self, ChunkStorageError> {
         conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
             .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
@@ -259,6 +301,7 @@ impl SqliteChunkStore {
             conn: Mutex::new(conn),
             read_conn,
             health_conn,
+            require_p4_encryption,
         })
     }
 
@@ -269,6 +312,9 @@ impl SqliteChunkStore {
 
 impl ChunkStore for SqliteChunkStore {
     fn put_chunk(&self, cid: &str, data: &[u8]) -> Result<(), ChunkStorageError> {
+        if self.require_p4_encryption {
+            decode_encrypted_chunk_frame(data).map_err(map_p4_storage_error)?;
+        }
         let mut conn = self
             .conn
             .lock()
@@ -291,13 +337,20 @@ impl ChunkStore for SqliteChunkStore {
         let conn = conn_mutex
             .lock()
             .map_err(|_| ChunkStorageError::LockPoisoned)?;
-        conn.query_row(
-            "SELECT data FROM omninode_chunks WHERE cid = ?1",
-            params![cid],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .optional()
-        .map_err(|e| ChunkStorageError::Persistence(e.to_string()))
+        let maybe_bytes = conn
+            .query_row(
+                "SELECT data FROM omninode_chunks WHERE cid = ?1",
+                params![cid],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(|e| ChunkStorageError::Persistence(e.to_string()))?;
+        if let Some(ref bytes) = maybe_bytes {
+            if self.require_p4_encryption || bytes.starts_with(P4_CHUNK_FRAME_MAGIC) {
+                decode_encrypted_chunk_frame(bytes).map_err(map_p4_storage_error)?;
+            }
+        }
+        Ok(maybe_bytes)
     }
 
     fn health_check(&self) -> Result<(), ChunkStorageError> {
@@ -875,9 +928,27 @@ impl ChunkStorage {
         Ok(Self::with_store(chunk_store).with_quarantine_store(quarantine_store))
     }
 
+    /// Abre um armazenamento SQLite WAL com verificação obrigatória de cifragem AEAD P4 e
+    /// digest `BLAKE3-256` em `put_chunk`/`get_chunk` (*fail-closed*).
+    pub fn open_encrypted(path: impl AsRef<Path>) -> Result<Self, ChunkStorageError> {
+        let store = Arc::new(SqliteChunkStore::open_encrypted(path)?);
+        let chunk_store: Arc<dyn ChunkStore> = Arc::clone(&store) as Arc<dyn ChunkStore>;
+        let quarantine_store: Arc<dyn QuarantineStore> = store;
+        Ok(Self::with_store(chunk_store).with_quarantine_store(quarantine_store))
+    }
+
     /// Cria um armazenamento SQLite em memória com tratamento explícito de erro.
     pub fn in_memory() -> Result<Self, ChunkStorageError> {
         let store = Arc::new(SqliteChunkStore::in_memory()?);
+        let chunk_store: Arc<dyn ChunkStore> = Arc::clone(&store) as Arc<dyn ChunkStore>;
+        let quarantine_store: Arc<dyn QuarantineStore> = store;
+        Ok(Self::with_store(chunk_store).with_quarantine_store(quarantine_store))
+    }
+
+    /// Cria um armazenamento SQLite em memória com verificação obrigatória de cifragem AEAD P4
+    /// e digest `BLAKE3-256` em `put_chunk`/`get_chunk` (*fail-closed*).
+    pub fn in_memory_encrypted() -> Result<Self, ChunkStorageError> {
+        let store = Arc::new(SqliteChunkStore::in_memory_encrypted()?);
         let chunk_store: Arc<dyn ChunkStore> = Arc::clone(&store) as Arc<dyn ChunkStore>;
         let quarantine_store: Arc<dyn QuarantineStore> = store;
         Ok(Self::with_store(chunk_store).with_quarantine_store(quarantine_store))
@@ -956,8 +1027,35 @@ impl ChunkStorage {
         self.store.put_chunk(&cid.to_string_repr(), &data)
     }
 
+    /// Valida *fail-closed* o envelope AEAD `XChaCha20-Poly1305` e o digest `BLAKE3-256`,
+    /// enquadra no formato canônico `ARKP4V1` e persiste o chunk cifrado no armazenamento local.
+    pub fn put_encrypted_chunk(
+        &self,
+        cid: CidV1,
+        envelope: &EncryptedStorageEnvelope,
+        ciphertext: &[u8],
+    ) -> Result<(), ChunkStorageError> {
+        let framed =
+            encode_encrypted_chunk_frame(envelope, ciphertext).map_err(map_p4_storage_error)?;
+        self.store.put_chunk(&cid.to_string_repr(), &framed)
+    }
+
     pub fn get(&self, cid: &CidV1) -> Result<Option<Vec<u8>>, ChunkStorageError> {
         self.store.get_chunk(&cid.to_string_repr())
+    }
+
+    /// Lê um chunk cifrado no formato canônico `ARKP4V1`, revalidando o envelope AEAD e o
+    /// digest `BLAKE3-256` em modo *fail-closed* antes de retornar `(envelope, ciphertext)`.
+    pub fn get_encrypted_chunk(
+        &self,
+        cid: &CidV1,
+    ) -> Result<Option<(EncryptedStorageEnvelope, Vec<u8>)>, ChunkStorageError> {
+        match self.store.get_chunk(&cid.to_string_repr())? {
+            Some(bytes) => decode_encrypted_chunk_frame(&bytes)
+                .map(Some)
+                .map_err(map_p4_storage_error),
+            None => Ok(None),
+        }
     }
 
     pub fn get_by_cid_str(&self, cid: &str) -> Result<Option<Vec<u8>>, ChunkStorageError> {

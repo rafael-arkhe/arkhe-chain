@@ -1,20 +1,24 @@
+//! Testes de integração canônicos do plano P2 (`P2TransportPolicy` / `TransportAntiDowngradePolicy`)
+//! no `omninode-service`: conectividade browser (WebRTC/QUIC), Circuit Relay v2 autenticado,
+//! registro NAT/relay explícito sem *spoofing* e bloqueio *fail-closed* de plaintext e downgrade
+//! silencioso (`I-04`, `I-05`, `P2P-AC10..AC12`).
+
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use arkhe_inference_router::SemanticInferenceRouter;
 use arkhe_p2p_guard::{P2pGuardPolicy, PeerAllowlist};
 use libp2p_core::multiaddr::Protocol;
-use omninode_service::browser_transport::{
-    relay_server_config_from_guard, ActiveTransportRoute, BrowserTransportError,
-    BrowserTransportPolicy, ExplicitNatRelayRecord, NatReachability, NatRelayMode,
-    StrictBrowserTransportPolicy,
-};
 use omninode_service::health::OmniNodeHealthMonitor;
 use omninode_service::libp2p_transport::{
     send_request, send_request_with_browser_policy, serve_libp2p_multiaddr_with_health_and_shutdown,
 };
 use omninode_service::server::{OmniNodeConfig, OmniNodeRequest, OmniNodeResponse, OmniNodeServer};
 use omninode_service::storage::ChunkStorage;
+use omninode_service::transport_route::{
+    relay_server_config_from_guard, ExplicitNatRelayRecord, NatReachability, NatRelayMode,
+    P2TransportPolicy, TransportAntiDowngradePolicy, TransportRoute, TransportSecurityError,
+};
 use omninode_service::{Libp2pKeypair, Multiaddr, PeerId};
 use tokio::sync::oneshot;
 
@@ -23,6 +27,114 @@ fn with_p2p_suffix(mut addr: Multiaddr, peer_id: PeerId) -> Multiaddr {
         addr.push(Protocol::P2p(peer_id));
     }
     addr
+}
+
+#[tokio::test]
+async fn neg_omninode_blocks_plaintext_and_silent_relay_downgrade() {
+    let client_key = Libp2pKeypair::generate_ed25519();
+    let target_peer_id = Libp2pKeypair::generate_ed25519().public().to_peer_id();
+    let policy = TransportAntiDowngradePolicy::browser_strict();
+
+    // 1. Plaintext HTTP/WS é bloqueado fail-closed pela política P2 canônica antes de qualquer dial.
+    let plaintext_ws: Multiaddr = format!("/ip4/127.0.0.1/tcp/8080/ws/p2p/{target_peer_id}")
+        .parse()
+        .unwrap();
+    let ws_err = send_request_with_browser_policy(
+        &client_key,
+        target_peer_id,
+        plaintext_ws,
+        &OmniNodeRequest::ChainStatus,
+        &policy,
+        NatReachability::Private,
+    )
+    .await
+    .expect_err("transporte plaintext /ws deve ser bloqueado fail-closed");
+    assert!(
+        matches!(
+            ws_err,
+            TransportSecurityError::PlaintextFallbackForbidden { .. }
+        ),
+        "esperado PlaintextFallbackForbidden, obtido: {ws_err:?}"
+    );
+
+    let plaintext_http: Multiaddr = format!("/ip4/127.0.0.1/tcp/8080/http/p2p/{target_peer_id}")
+        .parse()
+        .unwrap();
+    let http_err = send_request(
+        &client_key,
+        target_peer_id,
+        plaintext_http,
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await
+    .expect_err("send_request padrão também deve bloquear /http plaintext fail-closed");
+    assert_eq!(http_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    // 2. Circuit Relay v2 sem autenticação mútua (/p2p/<relay>/p2p-circuit/p2p/<target>) falha fechado.
+    let unauth_circuit: Multiaddr =
+        format!("/ip4/127.0.0.1/tcp/4001/p2p-circuit/p2p/{target_peer_id}")
+            .parse()
+            .unwrap();
+    let circuit_err = send_request_with_browser_policy(
+        &client_key,
+        target_peer_id,
+        unauth_circuit,
+        &OmniNodeRequest::ChainStatus,
+        &policy,
+        NatReachability::Private,
+    )
+    .await
+    .expect_err("Circuit Relay v2 sem identidade de relay deve ser rejeitado");
+    assert!(
+        matches!(
+            circuit_err,
+            TransportSecurityError::UnauthenticatedCircuitRelayRejected { .. }
+        ),
+        "esperado UnauthenticatedCircuitRelayRejected, obtido: {circuit_err:?}"
+    );
+
+    // 3. Downgrade silencioso de transporte direto para WebRTC ou Circuit Relay v2 falha fechado.
+    assert!(matches!(
+        policy.validate_route_transition(
+            TransportRoute::DirectWebTransport,
+            TransportRoute::DirectWebRtc,
+            false,
+        ),
+        Err(TransportSecurityError::SilentDowngradeRejected {
+            from: TransportRoute::DirectWebTransport,
+            to: TransportRoute::DirectWebRtc,
+        })
+    ));
+    assert!(matches!(
+        policy.validate_route_transition(
+            TransportRoute::DirectWebRtc,
+            TransportRoute::RelayedCircuitV2,
+            false,
+        ),
+        Err(TransportSecurityError::SilentDowngradeRejected {
+            from: TransportRoute::DirectWebRtc,
+            to: TransportRoute::RelayedCircuitV2,
+        })
+    ));
+    assert!(matches!(
+        policy.validate_route_transition(
+            TransportRoute::DirectWebTransport,
+            TransportRoute::RelayedCircuitV2,
+            false,
+        ),
+        Err(TransportSecurityError::SilentDowngradeRejected {
+            from: TransportRoute::DirectWebTransport,
+            to: TransportRoute::RelayedCircuitV2,
+        })
+    ));
+    // Com aprovação explícita, a transição para Circuit Relay v2 autenticado é registrada.
+    assert!(policy
+        .validate_route_transition(
+            TransportRoute::DirectWebRtc,
+            TransportRoute::RelayedCircuitV2,
+            true,
+        )
+        .is_ok());
 }
 
 #[tokio::test]
@@ -50,12 +162,13 @@ async fn connects_browser_peer_via_webtransport_or_webrtc() {
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (bound_tx, bound_rx) = oneshot::channel();
     let records = Arc::new(RwLock::new(Vec::<ExplicitNatRelayRecord>::new()));
-    let policy = Arc::new(StrictBrowserTransportPolicy::strict_default());
+    let policy: Arc<dyn P2TransportPolicy> =
+        Arc::new(TransportAntiDowngradePolicy::browser_strict());
 
     let srv = server.clone();
     let srv_health = health.clone();
     let srv_records = Arc::clone(&records);
-    let srv_policy = policy.clone();
+    let srv_policy = Arc::clone(&policy);
     let server_task = tokio::spawn(async move {
         serve_libp2p_multiaddr_with_health_and_shutdown(
             &srv,
@@ -104,7 +217,7 @@ async fn connects_browser_peer_via_webtransport_or_webrtc() {
         ),
         "resposta RPC esperada via WebRTC: ChainStatus, obtido: {webrtc_resp:?}"
     );
-    assert_eq!(webrtc_record.route, ActiveTransportRoute::DirectWebRtc);
+    assert_eq!(webrtc_record.route, TransportRoute::DirectWebRtc);
     assert_eq!(webrtc_record.mode, NatRelayMode::PublicDirect);
 
     // Também valida conectividade direta QUIC v1 no mesmo builder unificado.
@@ -155,66 +268,10 @@ async fn enforces_circuit_relay_v2_auth_and_rejects_silent_downgrade() {
     assert_eq!(relay_cfg.max_circuits, 32);
     assert_eq!(relay_cfg.max_circuits_per_peer, 4);
 
-    let policy = Arc::new(StrictBrowserTransportPolicy::strict_default());
+    let policy: Arc<dyn P2TransportPolicy> =
+        Arc::new(TransportAntiDowngradePolicy::browser_strict());
 
-    // 1. Testes negativos fail-closed: plaintext, relay sem autenticação mútua e downgrade silencioso.
-    let plaintext_ws: Multiaddr = format!("/ip4/127.0.0.1/tcp/8080/ws/p2p/{target_peer_id}")
-        .parse()
-        .unwrap();
-    assert!(matches!(
-        send_request_with_browser_policy(
-            &client_key,
-            target_peer_id,
-            plaintext_ws,
-            &OmniNodeRequest::ChainStatus,
-            policy.as_ref(),
-            NatReachability::Private,
-        )
-        .await,
-        Err(BrowserTransportError::PlaintextTransportRejected { .. })
-    ));
-
-    let unauth_circuit: Multiaddr =
-        format!("/ip4/127.0.0.1/tcp/4001/p2p-circuit/p2p/{target_peer_id}")
-            .parse()
-            .unwrap();
-    assert!(matches!(
-        send_request_with_browser_policy(
-            &client_key,
-            target_peer_id,
-            unauth_circuit,
-            &OmniNodeRequest::ChainStatus,
-            policy.as_ref(),
-            NatReachability::Private,
-        )
-        .await,
-        Err(BrowserTransportError::UnauthenticatedCircuitRelayRejected { .. })
-    ));
-
-    assert!(matches!(
-        policy.validate_route_transition(
-            ActiveTransportRoute::DirectWebTransport,
-            ActiveTransportRoute::DirectWebRtc,
-            false,
-        ),
-        Err(BrowserTransportError::SilentDowngradeRejected {
-            from: ActiveTransportRoute::DirectWebTransport,
-            to: ActiveTransportRoute::DirectWebRtc,
-        })
-    ));
-    assert!(matches!(
-        policy.validate_route_transition(
-            ActiveTransportRoute::DirectWebRtc,
-            ActiveTransportRoute::AuthenticatedCircuitRelayV2,
-            false,
-        ),
-        Err(BrowserTransportError::SilentDowngradeRejected {
-            from: ActiveTransportRoute::DirectWebRtc,
-            to: ActiveTransportRoute::AuthenticatedCircuitRelayV2,
-        })
-    ));
-
-    // 2. Topologia real 3 nós: Relay OmniNode -> Target OmniNode reservado -> Client Peer via Circuit Relay v2.
+    // Topologia real 3 nós: Relay OmniNode -> Target OmniNode reservado -> Client Peer via Circuit Relay v2.
     let relay_allowlist = Arc::new(PeerAllowlist::new([target_peer_id, client_peer_id]));
     let relay_server = OmniNodeServer::with_libp2p(
         ChunkStorage::new(),
@@ -231,7 +288,7 @@ async fn enforces_circuit_relay_v2_auth_and_rejects_silent_downgrade() {
 
     let relay_srv_clone = relay_server.clone();
     let relay_health_clone = relay_health.clone();
-    let relay_policy_clone = policy.clone();
+    let relay_policy_clone = Arc::clone(&policy);
     let relay_task = tokio::spawn(async move {
         serve_libp2p_multiaddr_with_health_and_shutdown(
             &relay_srv_clone,
@@ -278,7 +335,7 @@ async fn enforces_circuit_relay_v2_auth_and_rejects_silent_downgrade() {
 
     let target_srv_clone = target_server.clone();
     let target_health_clone = target_health.clone();
-    let target_policy_clone = policy.clone();
+    let target_policy_clone = Arc::clone(&policy);
     let target_task = tokio::spawn(async move {
         serve_libp2p_multiaddr_with_health_and_shutdown(
             &target_srv_clone,
@@ -327,10 +384,7 @@ async fn enforces_circuit_relay_v2_auth_and_rejects_silent_downgrade() {
         resp,
         OmniNodeResponse::ChainStatus { chain_len: 0, .. }
     ));
-    assert_eq!(
-        record.route,
-        ActiveTransportRoute::AuthenticatedCircuitRelayV2
-    );
+    assert_eq!(record.route, TransportRoute::RelayedCircuitV2);
     assert_eq!(
         record.mode,
         NatRelayMode::PrivateRelayed {
@@ -360,7 +414,8 @@ async fn records_explicit_nat_relay_mode_without_spoofing() {
     let target_peer_id = target_key.public().to_peer_id();
     let client_peer_id = client_key.public().to_peer_id();
 
-    let policy = Arc::new(StrictBrowserTransportPolicy::strict_default());
+    let policy: Arc<dyn P2TransportPolicy> =
+        Arc::new(TransportAntiDowngradePolicy::browser_strict());
 
     let relay_server = OmniNodeServer::with_libp2p(
         ChunkStorage::new(),
@@ -376,7 +431,7 @@ async fn records_explicit_nat_relay_mode_without_spoofing() {
     let (relay_bound_tx, relay_bound_rx) = oneshot::channel();
     let relay_srv_clone = relay_server.clone();
     let relay_health_clone = relay_health.clone();
-    let relay_policy_clone = policy.clone();
+    let relay_policy_clone = Arc::clone(&policy);
     let relay_task = tokio::spawn(async move {
         serve_libp2p_multiaddr_with_health_and_shutdown(
             &relay_srv_clone,
@@ -417,7 +472,7 @@ async fn records_explicit_nat_relay_mode_without_spoofing() {
     let (target_bound_tx, target_bound_rx) = oneshot::channel();
     let target_srv_clone = target_server.clone();
     let target_health_clone = target_health.clone();
-    let target_policy_clone = policy.clone();
+    let target_policy_clone = Arc::clone(&policy);
     let target_records_clone = Arc::clone(&target_records);
     let target_task = tokio::spawn(async move {
         serve_libp2p_multiaddr_with_health_and_shutdown(
@@ -455,10 +510,7 @@ async fn records_explicit_nat_relay_mode_without_spoofing() {
     .await
     .expect("conexão via Circuit Relay v2 deve registrar modo NAT/relay explícito");
 
-    assert_eq!(
-        client_record.route,
-        ActiveTransportRoute::AuthenticatedCircuitRelayV2
-    );
+    assert_eq!(client_record.route, TransportRoute::RelayedCircuitV2);
     assert_eq!(
         client_record.mode,
         NatRelayMode::PrivateRelayed {
@@ -471,7 +523,7 @@ async fn records_explicit_nat_relay_mode_without_spoofing() {
     let recorded = target_records.read().unwrap().clone();
     assert!(
         recorded.iter().any(|rec| {
-            rec.route == ActiveTransportRoute::AuthenticatedCircuitRelayV2
+            rec.route == TransportRoute::RelayedCircuitV2
                 && rec.mode
                     == NatRelayMode::PrivateRelayed {
                         relay_peer: relay_peer_id.to_string(),
@@ -483,21 +535,21 @@ async fn records_explicit_nat_relay_mode_without_spoofing() {
     // Tentativas de spoofing: alegar DirectWebTransport ou DirectWebRtc para endereço relayed falha fechado.
     assert!(matches!(
         policy.verify_nat_relay_mode(
-            ActiveTransportRoute::DirectWebTransport,
+            TransportRoute::DirectWebTransport,
             &relayed_dial_addr,
             NatReachability::Private,
             false,
         ),
-        Err(BrowserTransportError::NatRelaySpoofingRejected { .. })
+        Err(TransportSecurityError::NatRelaySpoofingRejected { .. })
     ));
     assert!(matches!(
         policy.verify_nat_relay_mode(
-            ActiveTransportRoute::DirectWebRtc,
+            TransportRoute::DirectWebRtc,
             &relayed_dial_addr,
             NatReachability::Public,
             false,
         ),
-        Err(BrowserTransportError::NatRelaySpoofingRejected { .. })
+        Err(TransportSecurityError::NatRelaySpoofingRejected { .. })
     ));
 
     let _ = target_shutdown_tx.send(());

@@ -203,7 +203,7 @@ async fn tor_required_blocks_clearnet_fallback_on_proxy_down() {
         .expect("config Tor loopback válida");
     let dialer = PolymorphicOverlayDialer::tor_required(cfg);
 
-    assert_eq!(dialer.privacy_mode(), PrivacyMode::TorRequired);
+    assert_eq!(dialer.privacy_mode(), PrivacyMode::TorOnion);
 
     // 1. Sonda de saúde deve reportar Unavailable quando o proxy Tor/Arti está fora do ar.
     let health = dialer.health().await;
@@ -272,7 +272,7 @@ async fn wireguard_mode_rejects_unauthenticated_peer_and_drops_on_tunnel_loss() 
     .expect("config WireGuard válida");
 
     let dialer = PolymorphicOverlayDialer::wireguard_required(wg_cfg, tunnel.clone());
-    assert_eq!(dialer.privacy_mode(), PrivacyMode::WireGuardRequired);
+    assert_eq!(dialer.privacy_mode(), PrivacyMode::WireGuard);
     assert!(dialer.health().await.is_healthy());
 
     // 1. Par com chave pública não autenticada deve ser rejeitado (fail-closed).

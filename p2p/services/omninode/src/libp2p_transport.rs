@@ -7,7 +7,7 @@
 //! `/arkhe/omninode/chunk/1.0.0` (`ChunkRequest`) sob um único swarm protegido por
 //! `connection_limits::Behaviour`, `relay::Behaviour` (servidor/cliente Circuit Relay v2 com
 //! quotas herdadas de `arkhe-p2p-guard::P2pGuardPolicy`), `TransportAntiDowngradePolicy`,
-//! [`BrowserTransportPolicy`], `PeerAdmissionPolicy`, `TokenBucketRateLimiter<PeerId>` e
+//! [`P2TransportPolicy`], `PeerAdmissionPolicy`, `TokenBucketRateLimiter<PeerId>` e
 //! `BoundedWorkerPool`.
 
 use std::collections::HashSet;
@@ -50,10 +50,6 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::browser_transport::{
-    relay_server_config_from_guard, BrowserTransportError, BrowserTransportPolicy,
-    ExplicitNatRelayRecord, NatReachability, StrictBrowserTransportPolicy,
-};
 use crate::health::OmniNodeHealthMonitor;
 use crate::privacy_overlay::{
     bridge_overlay_connection_to_loopback, ensure_domain_b_runtime, OverlayDialer, OverlayProbe,
@@ -61,8 +57,9 @@ use crate::privacy_overlay::{
 };
 use crate::server::{OmniNodeRequest, OmniNodeResponse, OmniNodeServer, MAX_REQUEST_BYTES};
 use crate::transport_route::{
-    ActiveRouteTracker, CerthashDigest, Ed25519WebTransportCert, TransportAntiDowngradePolicy,
-    TransportRoute, DEFAULT_WEBTRANSPORT_CERT_VALIDITY_SECS,
+    relay_server_config_from_guard, ActiveRouteTracker, CerthashDigest, Ed25519WebTransportCert,
+    ExplicitNatRelayRecord, NatReachability, P2TransportPolicy, TransportAntiDowngradePolicy,
+    TransportRoute, TransportSecurityError, DEFAULT_WEBTRANSPORT_CERT_VALIDITY_SECS,
 };
 
 /// Protocolo `libp2p` request-response CBOR para chamadas RPC do `omninode`.
@@ -643,7 +640,7 @@ where
     serve_libp2p_core(
         server,
         Vec::new(),
-        Arc::new(StrictBrowserTransportPolicy::strict_default()),
+        Arc::new(TransportAntiDowngradePolicy::browser_strict()),
         None,
         relay_circuit_listen_addr,
         shutdown,
@@ -656,12 +653,12 @@ where
 
 /// Executa o swarm `libp2p` multi-transporte do `OmniNodeServer` escutando o endereço primário
 /// e endereços adicionais browser-compatíveis (ex.: `/webrtc-direct`, `/quic-v1`, `/p2p-circuit`),
-/// aplicando [`BrowserTransportPolicy`] e registrando modo NAT/relay explícito sem *spoofing*.
+/// aplicando [`P2TransportPolicy`] e registrando modo NAT/relay explícito sem *spoofing*.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_libp2p_multiaddr_with_health_and_shutdown<F>(
     server: &OmniNodeServer,
     extra_listen_addrs: Vec<Multiaddr>,
-    browser_policy: Arc<dyn BrowserTransportPolicy>,
+    browser_policy: Arc<dyn P2TransportPolicy>,
     nat_relay_records: Option<Arc<RwLock<Vec<ExplicitNatRelayRecord>>>>,
     shutdown: F,
     health: &OmniNodeHealthMonitor,
@@ -688,7 +685,7 @@ where
 async fn serve_libp2p_core<F>(
     server: &OmniNodeServer,
     extra_listen_addrs: Vec<Multiaddr>,
-    browser_policy: Arc<dyn BrowserTransportPolicy>,
+    browser_policy: Arc<dyn P2TransportPolicy>,
     nat_relay_records: Option<Arc<RwLock<Vec<ExplicitNatRelayRecord>>>>,
     relay_circuit_listen_addr: Option<Multiaddr>,
     shutdown: F,
@@ -1033,7 +1030,7 @@ where
                             TransportRoute::classify_multiaddr(endpoint.get_remote_address(), true)
                         };
                         let is_encrypted_browser_or_quic =
-                            browser_policy.classify_multiaddr(&observed_addr).is_ok()
+                            browser_policy.classify_dial_multiaddr(&observed_addr).is_ok()
                                 || (observed_addr.iter().any(|p| {
                                     matches!(p, libp2p_core::multiaddr::Protocol::QuicV1)
                                 }) && !observed_addr.iter().any(|p| {
@@ -1074,7 +1071,8 @@ where
                         if route != TransportRoute::Plaintext {
                             route_tracker.record_connection(&peer_id, route);
                         }
-                        if let Ok(browser_route) = browser_policy.classify_multiaddr(&observed_addr)
+                        if let Ok(browser_route) =
+                            browser_policy.classify_dial_multiaddr(&observed_addr)
                         {
                             let upgraded = dcutr_upgraded_peers.contains(&peer_id);
                             if let Ok(record) = browser_policy.verify_nat_relay_mode(
@@ -1478,7 +1476,7 @@ pub async fn send_request(
             .any(|p| matches!(p, libp2p_core::multiaddr::Protocol::WebTransport));
 
     if is_webrtc_direct && !has_plaintext {
-        StrictBrowserTransportPolicy::strict_default()
+        TransportAntiDowngradePolicy::browser_strict()
             .validate_dial_addr(&remote_addr)
             .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
     } else if !is_direct_quic_v1 || has_plaintext {
@@ -1571,7 +1569,7 @@ pub async fn send_request_with_privacy_policy(
 }
 
 /// Cliente `libp2p` autenticado protegido por [`OverlayDialer`] polimórfico (`Standard`,
-/// `TorRequired`, `WireGuardRequired`, `TorOnly`, `WireGuardOnly` ou `TorOverWireGuard`).
+/// `TorOnion` ou `WireGuard`).
 ///
 /// Em modos restritos, o dial ocorre exclusivamente através do gateway de overlay via ponte
 /// loopback efêmera; qualquer falha do proxy ou perda do túnel aborta em modo fail-closed
@@ -1588,11 +1586,7 @@ pub async fn send_request_with_overlay(
 
     let (effective_addr, bridge_guard) = match dialer.privacy_mode() {
         PrivacyMode::Standard => (remote_addr, None),
-        PrivacyMode::TorRequired
-        | PrivacyMode::WireGuardRequired
-        | PrivacyMode::TorOnly
-        | PrivacyMode::WireGuardOnly
-        | PrivacyMode::TorOverWireGuard => {
+        PrivacyMode::TorOnion | PrivacyMode::WireGuard => {
             let target = OverlayTarget::from_multiaddr(&remote_addr)
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
             let overlay_conn = dialer
@@ -1826,7 +1820,7 @@ pub async fn send_request_over_webtransport(
         })?
 }
 
-/// Cliente browser-compatível fail-closed: valida `remote_addr` contra [`BrowserTransportPolicy`]
+/// Cliente browser-compatível fail-closed: valida `remote_addr` contra [`P2TransportPolicy`]
 /// antes de discar, executa a chamada RPC real e retorna o registro explícito de modo NAT/relay
 /// sem *spoofing*.
 pub async fn send_request_with_browser_policy(
@@ -1834,15 +1828,12 @@ pub async fn send_request_with_browser_policy(
     remote_peer_id: PeerId,
     remote_addr: Multiaddr,
     request: &OmniNodeRequest,
-    policy: &dyn BrowserTransportPolicy,
+    policy: &dyn P2TransportPolicy,
     nat_reachability: NatReachability,
-) -> Result<(OmniNodeResponse, ExplicitNatRelayRecord), BrowserTransportError> {
+) -> Result<(OmniNodeResponse, ExplicitNatRelayRecord), TransportSecurityError> {
     let route = policy.validate_dial_addr(&remote_addr)?;
     let record = policy.verify_nat_relay_mode(route, &remote_addr, nat_reachability, false)?;
-    let is_relayed = matches!(
-        route,
-        crate::browser_transport::ActiveTransportRoute::AuthenticatedCircuitRelayV2
-    );
+    let is_relayed = route.is_relayed();
     let response = execute_rpc_over_multiaddr(
         client_identity,
         remote_peer_id,
@@ -1852,7 +1843,7 @@ pub async fn send_request_with_browser_policy(
         is_relayed,
     )
     .await
-    .map_err(|err| BrowserTransportError::TransportNotSupported {
+    .map_err(|err| TransportSecurityError::TransportNotSupported {
         address: format!("erro de transporte ao discar {remote_peer_id}: {err}"),
     })?;
     Ok((response, record))

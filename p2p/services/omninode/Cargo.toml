@@ -26,6 +26,7 @@ arkhe-consensus-core.workspace = true
 arkhe-kya-experimental = { path = "../../../integration/arkhe-kya" }
 arkhe-kya-primitives = { path = "../../../integration/arkhe-kya/crates/arkhe-kya-primitives" }
 arkhe-kya-status = { path = "../../../integration/arkhe-kya/crates/arkhe-kya-status" }
+arkhe-p2p.workspace = true
 arkhe-p2p-guard = { workspace = true, features = ["libp2p"] }
 arkhe-zkvm-prover = { path = "../../crates/common/arkhe-zkvm-prover", optional = true }
 async-trait = { workspace = true, optional = true }
