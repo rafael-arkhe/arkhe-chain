@@ -78,7 +78,12 @@ _DISTRESS_ACTIONS = frozenset({"DISTRESS_SIGNAL", "DISTRESS", "REQUEST_CAPACITY"
 
 
 def _clamp_weight(value: float) -> float:
-    return float(max(MIN_COOPERATION_WEIGHT, min(MAX_COOPERATION_WEIGHT, value)))
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"peso social inválido (booleano proibido): {value!r}")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise ValueError(f"peso social inválido (não finito): {value!r}")
+    return max(MIN_COOPERATION_WEIGHT, min(MAX_COOPERATION_WEIGHT, numeric))
 
 
 def _is_valid_receipt_hash(value: Any) -> bool:
@@ -122,8 +127,8 @@ class PeerTopologyEdge:
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> PeerTopologyEdge:
-        coop = _clamp_weight(float(payload.get("cooperation_weight", DEFAULT_COOPERATION_WEIGHT)))
-        iso = _clamp_weight(float(payload.get("isolation_weight", 1.0 - coop)))
+        coop = _clamp_weight(payload.get("cooperation_weight", DEFAULT_COOPERATION_WEIGHT))
+        iso = _clamp_weight(payload.get("isolation_weight", 1.0 - coop))
         return cls(
             peer_id=str(payload["peer_id"]),
             cooperation_weight=coop,

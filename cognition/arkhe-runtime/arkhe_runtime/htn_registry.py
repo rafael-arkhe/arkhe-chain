@@ -12,7 +12,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from arkhe_runtime.episodic_memory import AnchoredReceipt
-from arkhe_runtime.wormgraph_client import AnchoredEpisode
+from arkhe_runtime.wormgraph_client import (
+    AnchoredEpisode,
+    _is_valid_mmr_root,
+    _is_valid_tx_hash,
+)
 
 DEFAULT_MAX_HTN_DEPTH = 4
 DEFAULT_MAX_HTN_BRANCHING = 6
@@ -78,12 +82,7 @@ def normalize_episodic_record(record: Any) -> EpisodicRecordView:
             is_onchain_finalized=record.is_onchain_finalized,
         )
     if isinstance(record, AnchoredReceipt):
-        is_finalized = bool(
-            record.tx_hash
-            and record.tx_hash.startswith("0x")
-            and len(record.tx_hash) == 66
-            and record.mmr_root
-        )
+        is_finalized = _is_valid_tx_hash(record.tx_hash) and _is_valid_mmr_root(record.mmr_root)
         parents = (record.parent_hash,) if record.parent_hash else ()
         return EpisodicRecordView(
             record_hash=record.receipt_hash,
@@ -103,10 +102,8 @@ def normalize_episodic_record(record: Any) -> EpisodicRecordView:
         explicit_final = record.get("finalized_onchain")
         is_finalized = bool(
             (True if explicit_final is None else explicit_final)
-            and evm_tx
-            and str(evm_tx).startswith("0x")
-            and len(str(evm_tx)) == 66
-            and mmr_root
+            and _is_valid_tx_hash(evm_tx)
+            and _is_valid_mmr_root(mmr_root)
         )
         raw_parents = record.get("causal_parents") or ()
         if not raw_parents and record.get("parent_hash"):
@@ -136,7 +133,7 @@ def normalize_episodic_record(record: Any) -> EpisodicRecordView:
     is_finalized = (
         bool(is_finalized_attr)
         if is_finalized_attr is not None
-        else bool(evm_tx and str(evm_tx).startswith("0x") and len(str(evm_tx)) == 66 and mmr_root)
+        else (_is_valid_tx_hash(evm_tx) and _is_valid_mmr_root(mmr_root))
     )
     raw_parents = getattr(record, "causal_parents", ()) or ()
     raw_reward = getattr(record, "reward", None)

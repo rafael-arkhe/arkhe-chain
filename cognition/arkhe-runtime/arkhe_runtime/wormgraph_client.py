@@ -23,6 +23,26 @@ VALID_HUMAN_DECISION_TYPES: frozenset[str] = frozenset(
 )
 
 
+def _is_valid_tx_hash(value: Any) -> bool:
+    """Valida hash de transação EVM (`0x` + 64 hex estritos) e rejeita `ZERO_BYTES32_HEX`."""
+    return (
+        isinstance(value, str)
+        and value.startswith("0x")
+        and is_strict_hex(value[2:], expected_len=64)
+        and value != ZERO_BYTES32_HEX
+    )
+
+
+def _is_valid_mmr_root(value: Any) -> bool:
+    """Valida raiz MMR (64 hex estritos, com ou sem prefixo `0x`) e rejeita `ZERO_BYTES32_HEX`."""
+    if not isinstance(value, str) or not is_strict_hex(
+        value, expected_len=64, allow_0x_prefix=True
+    ):
+        return False
+    normalized = value if value.startswith("0x") else f"0x{value}"
+    return normalized != ZERO_BYTES32_HEX
+
+
 def _normalize_bytes32(value: str | None) -> str:
     """Normaliza um hash hexadecimal para `0x` + 64 chars (ou deriva Keccak-256 canônico)."""
     if not value:
@@ -102,10 +122,8 @@ class AnchoredEpisode:
         """Validação fail-closed de finalização on-chain (tx EVM + raiz MMR)."""
         return bool(
             self.finalized_onchain
-            and self.evm_tx_hash
-            and self.evm_tx_hash.startswith("0x")
-            and len(self.evm_tx_hash) == 66
-            and self.mmr_root
+            and _is_valid_tx_hash(self.evm_tx_hash)
+            and _is_valid_mmr_root(self.mmr_root)
         )
 
     @property
