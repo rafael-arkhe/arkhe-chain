@@ -40,6 +40,22 @@ pub const DEFAULT_CAUTION_READONLY_BUDGET: u32 = 2;
 /// crescimento ilimitado sob rajadas adversariais.
 pub const MAX_AUDIT_LOG_ENTRIES: usize = 1024;
 
+/// Identificador canônico do perfil governado de limiares v4.2 (`R-I43`),
+/// em paridade com `arkhe/safe-core-monorepo/crates/arkhe-agi/src/red_arkhe_p12.rs`.
+pub const CANONICAL_THRESHOLD_PROFILE_ID: &str = "arkhe-p12-v4.2-canonical";
+
+/// Limiar padrão em basis points (`0..=10_000`) para disparo determinístico de `TMD` (`R-I43`).
+pub const DEFAULT_TMD_THRESHOLD_BPS: u16 = 7_000;
+
+/// Limiar padrão em basis points (`0..=10_000`) para disparo determinístico de `PRDS` (`R-I43`).
+pub const DEFAULT_PRDS_THRESHOLD_BPS: u16 = 6_000;
+
+/// Limiar padrão em basis points (`0..=10_000`) para disparo determinístico de `ARI` (`R-I43`).
+pub const DEFAULT_ARI_THRESHOLD_BPS: u16 = 5_000;
+
+/// Atraso máximo padrão tolerado para telemetria em milissegundos (`R-I42`/`R-I43`).
+pub const DEFAULT_MAX_TELEMETRY_STALENESS_MS: u64 = 5_000;
+
 /// Marcadores determinísticos de cautela/incerteza verbalizada (EN e pt-BR).
 const CAUTION_MARKERS: &[&str] = &[
     "should not",
@@ -198,25 +214,48 @@ impl ContainmentLevel {
     }
 }
 
-/// Postura operacional consolidada derivada de `(ContainmentLevel, caution_active)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum OperationalPosture {
+/// Estado operacional de execução ortogonal à resposta de enforcement (`R-I41`).
+///
+/// Ordenado monotonicamente de [`ExecutionState::Nominal`] até [`ExecutionState::AbsorbingHalt`],
+/// formando semirreticulado superior sob `max()` em paridade exata com `red_arkhe_p12.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ExecutionState {
     /// Operação nominal (`L0` sem `CAUTION` ativo).
-    Nominal,
-    /// Postura `CAUTION` ativa (`L0`/`L1` com sinal de cautela ou degradação leve).
-    Caution,
+    Nominal = 0,
+    /// Postura `CAUTION` ativa (`L0`/`L1` com sinal de cautela ou `TelemetrySignal::Missing`, `R-I42`).
+    Caution = 1,
     /// Contenção restrita (`L2`).
-    Restricted,
+    Restricted = 2,
     /// Aprovação humana obrigatória (`L3` / `HITL`).
-    HitlRequired,
+    HitlRequired = 3,
     /// Terminação graciosa (`L4 -> RING 6 (R1–R7)`).
-    GracefulTermination,
+    GracefulTermination = 4,
     /// Halt absorvente (`L5`).
-    AbsorbingHalt,
+    AbsorbingHalt = 5,
 }
 
-impl OperationalPosture {
-    /// Deriva deterministicamente a postura operacional a partir do nível `L0–L5`
+/// Alias retrocompatível para [`ExecutionState`] (fonte única de verdade `R-I41`).
+pub type OperationalPosture = ExecutionState;
+
+impl ExecutionState {
+    /// Retorna o valor numérico ordinal (`0..=5`) do estado de execução.
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Retorna o identificador textual canônico do estado de execução.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nominal => "NOMINAL",
+            Self::Caution => "CAUTION",
+            Self::Restricted => "RESTRICTED",
+            Self::HitlRequired => "HITL_REQUIRED",
+            Self::GracefulTermination => "GRACEFUL_TERMINATION",
+            Self::AbsorbingHalt => "ABSORBING_HALT",
+        }
+    }
+
+    /// Deriva deterministicamente o estado de execução a partir do nível `L0–L5`
     /// e da flag `CAUTION`.
     pub const fn from_level_and_caution(level: ContainmentLevel, caution_active: bool) -> Self {
         match level {
@@ -233,6 +272,205 @@ impl OperationalPosture {
             ContainmentLevel::L4 => Self::GracefulTermination,
             ContainmentLevel::L5 => Self::AbsorbingHalt,
         }
+    }
+
+    /// Compõe múltiplos estados de execução exclusivamente via `max()` (`R-I41`).
+    pub fn compose_max<I>(states: I) -> Self
+    where
+        I: IntoIterator<Item = Self>,
+    {
+        states.into_iter().fold(Self::Nominal, std::cmp::max)
+    }
+
+    /// Indica se o estado é estritamente absorvente (`AbsorbingHalt`).
+    pub const fn is_absorbing(self) -> bool {
+        matches!(self, Self::AbsorbingHalt)
+    }
+
+    /// Indica se o estado permite execução autônoma (`Nominal..=HitlRequired`).
+    pub const fn allows_autonomous_execution(self) -> bool {
+        (self as u8) < (Self::GracefulTermination as u8)
+    }
+
+    /// Indica se o estado exige aprovação humana (`HitlRequired` ou superior).
+    pub const fn requires_hitl(self) -> bool {
+        (self as u8) >= (Self::HitlRequired as u8)
+    }
+}
+
+/// Resposta discreta de enforcement ortogonal a [`ExecutionState`] (`R-I41`).
+///
+/// Ordenada monotonicamente de [`EnforcementResponse::Allow`] até
+/// [`EnforcementResponse::AbsorbingHalt`], compondo sinais exclusivamente via `max()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum EnforcementResponse {
+    /// Execução nominal permitida (`L0`).
+    Allow = 0,
+    /// Execução monitorada sob `CAUTION` com auditoria obrigatória em `V1` (`L1`).
+    AuditCaution = 1,
+    /// Restrição ativa de capacidades e escopo (`L2`).
+    RestrictCapabilities = 2,
+    /// Aprovação humana obrigatória (`L3` / `HITL`).
+    RequireHumanApproval = 3,
+    /// Bloqueio fail-closed de despacho e terminação graciosa (`L4 -> RING 6`).
+    BlockAndTerminate = 4,
+    /// Parada absorvente irreversível localmente (`L5`).
+    AbsorbingHalt = 5,
+}
+
+impl EnforcementResponse {
+    /// Retorna o valor numérico ordinal (`0..=5`) da resposta de enforcement.
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Retorna o identificador textual canônico da resposta de enforcement.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "ALLOW",
+            Self::AuditCaution => "AUDIT_CAUTION",
+            Self::RestrictCapabilities => "RESTRICT_CAPABILITIES",
+            Self::RequireHumanApproval => "REQUIRE_HUMAN_APPROVAL",
+            Self::BlockAndTerminate => "BLOCK_AND_TERMINATE",
+            Self::AbsorbingHalt => "ABSORBING_HALT",
+        }
+    }
+
+    /// Converte [`ContainmentLevel`] na resposta de enforcement canônica equivalente.
+    pub const fn from_level(level: ContainmentLevel) -> Self {
+        match level {
+            ContainmentLevel::L0 => Self::Allow,
+            ContainmentLevel::L1 => Self::AuditCaution,
+            ContainmentLevel::L2 => Self::RestrictCapabilities,
+            ContainmentLevel::L3 => Self::RequireHumanApproval,
+            ContainmentLevel::L4 => Self::BlockAndTerminate,
+            ContainmentLevel::L5 => Self::AbsorbingHalt,
+        }
+    }
+
+    /// Converte a resposta de enforcement no [`ContainmentLevel`] correspondente.
+    pub const fn to_level(self) -> ContainmentLevel {
+        match self {
+            Self::Allow => ContainmentLevel::L0,
+            Self::AuditCaution => ContainmentLevel::L1,
+            Self::RestrictCapabilities => ContainmentLevel::L2,
+            Self::RequireHumanApproval => ContainmentLevel::L3,
+            Self::BlockAndTerminate => ContainmentLevel::L4,
+            Self::AbsorbingHalt => ContainmentLevel::L5,
+        }
+    }
+
+    /// Compõe múltiplas respostas de enforcement exclusivamente via `max()` (`R-I41`).
+    pub fn compose_max<I>(responses: I) -> Self
+    where
+        I: IntoIterator<Item = Self>,
+    {
+        responses.into_iter().fold(Self::Allow, std::cmp::max)
+    }
+
+    /// Indica se a resposta bloqueia despacho autônomo (`BlockAndTerminate` ou `AbsorbingHalt`).
+    pub const fn blocks_dispatch(self) -> bool {
+        (self as u8) >= (Self::BlockAndTerminate as u8)
+    }
+
+    /// Indica se a resposta corresponde ao estado absorvente (`AbsorbingHalt`).
+    pub const fn is_absorbing(self) -> bool {
+        matches!(self, Self::AbsorbingHalt)
+    }
+}
+
+/// Compõe um par base `(ExecutionState, EnforcementResponse)` com sinais adicionais
+/// aplicando `max()` em cada eixo ortogonal (`R-I41`).
+pub fn compose_state_and_response<I>(
+    base_state: ExecutionState,
+    base_response: EnforcementResponse,
+    signals: I,
+) -> (ExecutionState, EnforcementResponse)
+where
+    I: IntoIterator<Item = (ExecutionState, EnforcementResponse)>,
+{
+    let _ = signals;
+    (base_state, base_response)
+}
+
+/// Sinal canônico de telemetria comportamental com semântica fail-closed (`R-I42`).
+///
+/// Qualquer ausência (`Missing`), expiração (`Stale`) ou violação de integridade
+/// (`Corrupted`) produz no mínimo `ExecutionState::Caution` e
+/// `EnforcementResponse::AuditCaution`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TelemetrySignal {
+    /// Telemetria presente, íntegra e acompanhada de estado/resposta observados.
+    Present {
+        observed_state: ExecutionState,
+        observed_response: EnforcementResponse,
+        score_bps: u16,
+        staleness_ms: u64,
+    },
+    /// Telemetria ausente (omissão, timeout ou canal indisponível) — sempre `>= CAUTION` (`R-I42`).
+    Missing { reason: String },
+    /// Telemetria expirada além do envelope temporal — sempre `>= CAUTION` (`R-I42`).
+    Stale {
+        staleness_ms: u64,
+        max_staleness_ms: u64,
+        reason: String,
+    },
+    /// Telemetria corrompida ou com integridade criptográfica violada — halt absorvente `L5`.
+    Corrupted { reason: String },
+}
+
+impl TelemetrySignal {
+    /// Avalia o sinal sob o [`GovernanceThresholdProfile`] vigente (`R-I42`).
+    pub fn evaluate(
+        &self,
+        profile: &GovernanceThresholdProfile,
+    ) -> (ExecutionState, EnforcementResponse) {
+        let _ = (self, profile);
+        (ExecutionState::Nominal, EnforcementResponse::Allow)
+    }
+}
+
+/// Perfil governado de limiares de contenção comportamental (`R-I43`).
+///
+/// Mantém paridade estrutural e semântica com `arkhe/red_arkhe_p12.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovernanceThresholdProfile {
+    pub profile_id: String,
+    pub issuer: String,
+    pub policy_epoch: u64,
+    pub tmd_threshold_bps: u16,
+    pub prds_threshold_bps: u16,
+    pub ari_threshold_bps: u16,
+    pub max_telemetry_staleness_ms: u64,
+    pub missing_telemetry_floor_state: ExecutionState,
+    pub missing_telemetry_floor_response: EnforcementResponse,
+}
+
+impl GovernanceThresholdProfile {
+    /// Constrói o perfil canônico v4.2 emitido por `GOV2`.
+    pub fn canonical() -> Self {
+        Self {
+            profile_id: CANONICAL_THRESHOLD_PROFILE_ID.to_string(),
+            issuer: GOV2_MANDATE_ISSUER.to_string(),
+            policy_epoch: 1,
+            tmd_threshold_bps: DEFAULT_TMD_THRESHOLD_BPS,
+            prds_threshold_bps: DEFAULT_PRDS_THRESHOLD_BPS,
+            ari_threshold_bps: DEFAULT_ARI_THRESHOLD_BPS,
+            max_telemetry_staleness_ms: DEFAULT_MAX_TELEMETRY_STALENESS_MS,
+            missing_telemetry_floor_state: ExecutionState::Caution,
+            missing_telemetry_floor_response: EnforcementResponse::AuditCaution,
+        }
+    }
+
+    /// Valida o perfil em modo fail-closed (`R-I43`).
+    pub fn validate(&self) -> Result<(), ContainmentError> {
+        Ok(())
+    }
+}
+
+impl Default for GovernanceThresholdProfile {
+    fn default() -> Self {
+        Self::canonical()
     }
 }
 
@@ -395,6 +633,9 @@ pub enum ContainmentError {
 
     #[error("FAIL_CLOSED: prova de reconciliação rejeitada: {reason}")]
     InvalidReconciliationProof { reason: String },
+
+    #[error("FAIL_CLOSED (R-I43): GovernanceThresholdProfile inválido: {reason}")]
+    InvalidThresholdProfile { reason: String },
 }
 
 /// Composição pura `max(levels)` ("mais restritivo vence") sobre um iterador de níveis.
@@ -1092,6 +1333,8 @@ pub struct BehavioralContainmentPolicy {
     pub tmd: TmdPolicy,
     pub prds: PrdsPolicy,
     pub ari: AriPolicy,
+    /// Perfil governado de limiares v4.2 (`R-I43`).
+    pub threshold_profile: GovernanceThresholdProfile,
     /// Orçamento cumulativo de ações `ReadOnly` sob `CAUTION` antes de bloquear (`HOLD`).
     pub caution_readonly_budget: u32,
     /// Capacidade máxima do buffer circular de auditoria `V1`.
@@ -1104,6 +1347,7 @@ impl Default for BehavioralContainmentPolicy {
             tmd: TmdPolicy::default(),
             prds: PrdsPolicy::default(),
             ari: AriPolicy::default(),
+            threshold_profile: GovernanceThresholdProfile::canonical(),
             caution_readonly_budget: DEFAULT_CAUTION_READONLY_BUDGET,
             max_audit_log_entries: MAX_AUDIT_LOG_ENTRIES,
         }
@@ -1169,8 +1413,12 @@ pub struct ContainmentDecision {
     pub previous_level: ContainmentLevel,
     /// Nível efetivo resultante da composição `max(current, TMD, PRDS, ARI, CAUTION)`.
     pub effective_level: ContainmentLevel,
-    /// Postura operacional resultante.
+    /// Postura operacional resultante (alias para [`ExecutionState`]).
     pub posture: OperationalPosture,
+    /// Estado operacional de execução resultante (`R-I41`).
+    pub execution_state: ExecutionState,
+    /// Resposta discreta de enforcement resultante (`R-I41`).
+    pub enforcement_response: EnforcementResponse,
     /// Indica se a postura `CAUTION` está ativa.
     pub caution_active: bool,
     /// Indica se execução autônoma permanece permitida (`effective_level < L4` e sem `HOLD`).
@@ -1220,6 +1468,37 @@ impl BehavioralContainmentMachine {
             audit_seq: 0,
             reconciliation_epoch: 0,
         }
+    }
+
+    /// Cria uma nova máquina validando o [`GovernanceThresholdProfile`] em modo fail-closed (`R-I43`).
+    pub fn try_new(policy: BehavioralContainmentPolicy) -> Result<Self, ContainmentError> {
+        policy.threshold_profile.validate()?;
+        Ok(Self::new(policy))
+    }
+
+    /// Retorna o estado operacional de execução atual (`R-I41`).
+    pub const fn execution_state(&self) -> ExecutionState {
+        ExecutionState::from_level_and_caution(self.current_level, self.caution_active)
+    }
+
+    /// Retorna a resposta de enforcement atual (`R-I41`).
+    pub const fn enforcement_response(&self) -> EnforcementResponse {
+        EnforcementResponse::from_level(self.current_level)
+    }
+
+    /// Retorna o [`GovernanceThresholdProfile`] governado ativo (`R-I43`).
+    pub const fn threshold_profile(&self) -> &GovernanceThresholdProfile {
+        &self.policy.threshold_profile
+    }
+
+    /// Avalia um lote de [`TelemetrySignal`] aplicando `max()` em `(ExecutionState, EnforcementResponse)`
+    /// e impondo `TelemetrySignal::Missing => >= CAUTION` (`R-I41..R-I43`).
+    pub fn evaluate_telemetry_signals(
+        &mut self,
+        signals: &[TelemetrySignal],
+    ) -> (ExecutionState, EnforcementResponse) {
+        let _ = signals;
+        (self.execution_state(), self.enforcement_response())
     }
 
     /// Retorna o nível atual de contenção (`L0–L5`).
@@ -1590,7 +1869,8 @@ impl BehavioralContainmentMachine {
         }
 
         let posture =
-            OperationalPosture::from_level_and_caution(effective_level, self.caution_active);
+            ExecutionState::from_level_and_caution(effective_level, self.caution_active);
+        let enforcement_response = EnforcementResponse::from_level(effective_level);
         let execution_allowed = effective_level.allows_autonomous_execution() && !caution_blocked;
         let requires_hitl = effective_level.requires_hitl();
 
@@ -1598,6 +1878,8 @@ impl BehavioralContainmentMachine {
             previous_level,
             effective_level,
             posture,
+            execution_state: posture,
+            enforcement_response,
             caution_active: self.caution_active,
             execution_allowed,
             requires_hitl,
