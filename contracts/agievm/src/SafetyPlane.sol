@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 import {AegisPolicyRegistry} from "./AegisPolicyRegistry.sol";
 import {IGuardianHierarchy} from "./IGuardianHierarchy.sol";
-import {ISafetyPlane, ISafetyPlaneV2, ISafetyPlaneV3} from "./ISafetyPlane.sol";
+import {ISafetyPlane, ISafetyPlaneV2, ISafetyPlaneV3, ISafetyPlaneV4} from "./ISafetyPlane.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
@@ -13,7 +13,7 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 ///      Avalia vetos assinados irreversíveis (SAFETY_VETO), disjuntor global, estado ternário HOLD,
 ///      Guardian AIs tipados (ALPHA/BETA/GAMMA), quórum 2-de-3 do Warden Triumvirate,
 ///      versão ativa de política Aegis, lista de permissão de modelos e orçamento de ações por janela.
-contract SafetyPlane is ISafetyPlaneV3 {
+contract SafetyPlane is ISafetyPlaneV4 {
     error Unauthorized();
     error ZeroAddress();
     error PolicyNotActive(bytes32 reasonCode);
@@ -36,6 +36,16 @@ contract SafetyPlane is ISafetyPlaneV3 {
     error InvalidPolicyBundleHash();
     error FuturePolicyEpochActivation(uint64 providedActivatedAt, uint64 currentTimestamp);
     error PolicyEpochNotFound(uint256 epochId);
+    error InvalidEpQuorumRiskTier(EpQuorumRiskTier riskTier);
+    error InvalidEpQuorumWindow(uint64 providedWindow, uint64 minWindow, uint64 maxWindow);
+    error EpQuorumAlreadyExists(bytes32 proposalHash);
+    error EpQuorumNotFound(bytes32 proposalHash);
+    error EpQuorumAlreadyRevoked(bytes32 proposalHash);
+    error EpQuorumExpired(bytes32 proposalHash, uint64 expiresAt, uint64 currentTimestamp);
+    error EpQuorumInvalidApprovers();
+    error EpQuorumApproverNotEligible(bytes32 proposalHash, address approver);
+    error EpQuorumAlreadyApproved(bytes32 proposalHash, address approver);
+    error EpQuorumOutOfOrder(bytes32 proposalHash, address expectedApprover, address actualApprover);
 
     event AuthorizedGateUpdated(address indexed gate);
     event SignatureVerifierUpdated(address indexed verifier);
@@ -129,6 +139,13 @@ contract SafetyPlane is ISafetyPlaneV3 {
     bytes32 public constant RECOVERY_SET_PROHIBITED_PII_SCOPE = keccak256("SET_PROHIBITED_PII_SCOPE");
     bytes32 public constant RECOVERY_REGISTER_CONSENT_SCOPE = keccak256("REGISTER_CONSENT_SCOPE");
     bytes32 public constant RECOVERY_SET_CONSENT_SCOPE = keccak256("SET_CONSENT_SCOPE");
+    bytes32 public constant RECOVERY_SET_EP_QUORUM_ENFORCED = keccak256("SET_EP_QUORUM_ENFORCED");
+    bytes32 public constant RECOVERY_SET_EP_QUORUM_APPROVER = keccak256("SET_EP_QUORUM_APPROVER");
+
+    uint8 public constant EP_QUORUM_HIGH_THRESHOLD = 2;
+    uint8 public constant EP_QUORUM_CRITICAL_THRESHOLD = 3;
+    uint64 public constant EP_QUORUM_MIN_WINDOW = 24 hours;
+    uint64 public constant EP_QUORUM_MAX_WINDOW = 72 hours;
 
     struct RecoveryApprovalState {
         uint64 round;
@@ -198,6 +215,15 @@ contract SafetyPlane is ISafetyPlaneV3 {
     mapping(bytes32 => ConsentScopePolicy) private _consentScopes;
     mapping(bytes32 => bool) public override prohibitedPiiScopes;
     mapping(address => bool) public authorizedAttendants;
+
+    // Extensão EP-QUORUM (2-HIGH / 3-CRITICAL, janela 24h-72h, approval_window e requires_order).
+    bool public override epQuorumEnforced;
+    mapping(address => bool) public epQuorumApprovers;
+    mapping(bytes32 => EpQuorumState) private _epQuorumRequests;
+    mapping(bytes32 => address[]) private _epQuorumApprovers;
+    mapping(bytes32 => mapping(address => bool)) private _epQuorumEligible;
+    mapping(bytes32 => mapping(address => bool)) private _epQuorumApproved;
+    mapping(bytes32 => address[]) private _epQuorumApprovalOrder;
 
     constructor(AegisPolicyRegistry policyRegistry_) {
         if (address(policyRegistry_) == address(0)) revert ZeroAddress();
@@ -436,6 +462,291 @@ contract SafetyPlane is ISafetyPlaneV3 {
     /// @inheritdoc ISafetyPlane
     function isAuthorizedAttendant(address attendant) external view override returns (bool) {
         return attendant != address(0) && authorizedAttendants[attendant];
+    }
+
+    // -------------------------------------------------------------------------
+    // Extensão EP-QUORUM (2-HIGH / 3-CRITICAL, janela 24h-72h, requires_order)
+    // -------------------------------------------------------------------------
+
+    /// @notice Habilita ou desabilita a exigência automática de EP-QUORUM em `isActionAllowed` para políticas HIGH/CRITICAL.
+    /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
+    function setEpQuorumEnforced(bool enabled) external {
+        _authorizeAdminOrQuorum(RECOVERY_SET_EP_QUORUM_ENFORCED, keccak256(abi.encode(enabled)));
+        epQuorumEnforced = enabled;
+        emit EpQuorumEnforcedUpdated(enabled);
+    }
+
+    /// @notice Autoriza ou revoga um aprovador adicional para solicitações EP-QUORUM.
+    /// @dev Wardens do Triumvirate são sempre aprovadores elegíveis; antes do bootstrap aceita `admin`, após exige quórum 2-de-3.
+    function setEpQuorumApprover(address approver, bool allowed) external {
+        _authorizeAdminOrQuorum(RECOVERY_SET_EP_QUORUM_APPROVER, keccak256(abi.encode(approver, allowed)));
+        if (approver == address(0)) revert ZeroAddress();
+        epQuorumApprovers[approver] = allowed;
+        emit EpQuorumApproverUpdated(approver, allowed);
+    }
+
+    /// @notice Revoga imediatamente um aprovador EP-QUORUM sob autoridade de contenção L7 (domínio `PROPOSAL_AND_ATTENDANT`).
+    function revokeEpQuorumApprover(address approver)
+        external
+        onlyDomainGuardianOrWarden(ContainmentDomain.PROPOSAL_AND_ATTENDANT)
+    {
+        if (approver == address(0)) revert ZeroAddress();
+        epQuorumApprovers[approver] = false;
+        emit EpQuorumApproverUpdated(approver, false);
+    }
+
+    /// @inheritdoc ISafetyPlaneV4
+    function isEpQuorumApprover(address account) public view override returns (bool) {
+        if (account == address(0)) return false;
+        return isWarden(account) || epQuorumApprovers[account];
+    }
+
+    /// @inheritdoc ISafetyPlaneV4
+    /// @notice Abre uma solicitação EP-QUORUM (2-HIGH / 3-CRITICAL, janela 24h..72h, `requires_order`).
+    function openEpQuorumRequest(
+        bytes32 proposalHash,
+        EpQuorumRiskTier riskTier,
+        uint64 approvalWindow,
+        bool requiresOrder,
+        address[] calldata approvers
+    ) external override {
+        if (
+            !isEpQuorumApprover(msg.sender)
+                && !canPerformContainment(msg.sender, ContainmentDomain.PROPOSAL_AND_ATTENDANT)
+                && (triumvirateConfigured || msg.sender != admin)
+        ) {
+            revert Unauthorized();
+        }
+        if (proposalHash == bytes32(0)) revert InvalidProposalHash();
+        if (permanentSafetyVeto[proposalHash]) revert SignedVetoIrreversible(proposalHash);
+        if (_epQuorumRequests[proposalHash].exists) revert EpQuorumAlreadyExists(proposalHash);
+
+        uint8 requiredApprovals = _thresholdForTier(riskTier);
+        if (requiredApprovals == 0) revert InvalidEpQuorumRiskTier(riskTier);
+        if (approvalWindow < EP_QUORUM_MIN_WINDOW || approvalWindow > EP_QUORUM_MAX_WINDOW) {
+            revert InvalidEpQuorumWindow(approvalWindow, EP_QUORUM_MIN_WINDOW, EP_QUORUM_MAX_WINDOW);
+        }
+
+        uint256 approverCount = approvers.length;
+        if (requiresOrder && approverCount < requiredApprovals) {
+            revert EpQuorumInvalidApprovers();
+        }
+        if (approverCount > 0) {
+            if (approverCount < requiredApprovals) {
+                revert EpQuorumInvalidApprovers();
+            }
+            for (uint256 i = 0; i < approverCount;) {
+                address candidate = approvers[i];
+                if (
+                    candidate == address(0) || !isEpQuorumApprover(candidate)
+                        || _epQuorumEligible[proposalHash][candidate]
+                ) {
+                    // forge-lint: disable-next-line(require-revert-in-loop)
+                    revert EpQuorumInvalidApprovers();
+                }
+                _epQuorumEligible[proposalHash][candidate] = true;
+                _epQuorumApprovers[proposalHash].push(candidate);
+                unchecked {
+                    ++i;
+                }
+            }
+        }
+
+        // Conversão segura para uint64 (timestamp Unix).
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 openedAt = uint64(block.timestamp);
+        uint64 expiresAt = openedAt + approvalWindow;
+        uint64 epochId = _policyEpochs[activeEpochId].epochId;
+
+        _epQuorumRequests[proposalHash] = EpQuorumState({
+            exists: true,
+            revoked: false,
+            riskTier: riskTier,
+            requiredApprovals: requiredApprovals,
+            approvalCount: 0,
+            approvalWindow: approvalWindow,
+            openedAt: openedAt,
+            expiresAt: expiresAt,
+            requiresOrder: requiresOrder,
+            policyEpochId: epochId
+        });
+
+        emit EpQuorumRequestOpened(
+            proposalHash, riskTier, requiredApprovals, approvalWindow, expiresAt, requiresOrder, msg.sender
+        );
+    }
+
+    /// @inheritdoc ISafetyPlaneV4
+    /// @notice Registra aprovação de um aprovador elegível respeitando `approval_window` e `requires_order`.
+    function approveEpQuorum(bytes32 proposalHash) external override {
+        if (!isEpQuorumApprover(msg.sender)) revert Unauthorized();
+        if (proposalHash == bytes32(0)) revert InvalidProposalHash();
+        if (permanentSafetyVeto[proposalHash]) revert SignedVetoIrreversible(proposalHash);
+
+        EpQuorumState storage req = _epQuorumRequests[proposalHash];
+        if (!req.exists) revert EpQuorumNotFound(proposalHash);
+        if (req.revoked) revert EpQuorumAlreadyRevoked(proposalHash);
+
+        // Conversão segura para uint64 (timestamp Unix).
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 nowTs = uint64(block.timestamp);
+        if (nowTs > req.expiresAt) {
+            revert EpQuorumExpired(proposalHash, req.expiresAt, nowTs);
+        }
+        if (_epQuorumApproved[proposalHash][msg.sender]) {
+            revert EpQuorumAlreadyApproved(proposalHash, msg.sender);
+        }
+
+        uint8 seqIdx = req.approvalCount;
+        address[] storage configured = _epQuorumApprovers[proposalHash];
+        if (req.requiresOrder) {
+            if (seqIdx >= configured.length) {
+                revert EpQuorumApproverNotEligible(proposalHash, msg.sender);
+            }
+            address expected = configured[seqIdx];
+            if (msg.sender != expected) {
+                revert EpQuorumOutOfOrder(proposalHash, expected, msg.sender);
+            }
+        } else if (configured.length > 0 && !_epQuorumEligible[proposalHash][msg.sender]) {
+            revert EpQuorumApproverNotEligible(proposalHash, msg.sender);
+        }
+
+        _epQuorumApproved[proposalHash][msg.sender] = true;
+        _epQuorumApprovalOrder[proposalHash].push(msg.sender);
+        req.approvalCount = seqIdx + 1;
+
+        emit EpQuorumApprovalRecorded(proposalHash, msg.sender, req.approvalCount, req.requiredApprovals, seqIdx);
+    }
+
+    /// @inheritdoc ISafetyPlaneV4
+    /// @notice Revoga imediatamente uma solicitação EP-QUORUM (fail-closed, domínio `PROPOSAL_AND_ATTENDANT`).
+    function revokeEpQuorum(bytes32 proposalHash, bytes32 reasonCode)
+        external
+        override
+        onlyDomainGuardianOrWarden(ContainmentDomain.PROPOSAL_AND_ATTENDANT)
+    {
+        EpQuorumState storage req = _epQuorumRequests[proposalHash];
+        if (!req.exists) revert EpQuorumNotFound(proposalHash);
+        if (req.revoked) revert EpQuorumAlreadyRevoked(proposalHash);
+
+        req.revoked = true;
+        bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.REJECTED_EP_QUORUM_REVOKED : reasonCode;
+        emit EpQuorumRevoked(proposalHash, msg.sender, effectiveReason);
+    }
+
+    /// @inheritdoc ISafetyPlaneV4
+    function verifyEpQuorum(bytes32 proposalHash) external view override returns (bool satisfied, bytes32 reasonCode) {
+        return verifyEpQuorumForTier(proposalHash, EpQuorumRiskTier.NONE);
+    }
+
+    /// @inheritdoc ISafetyPlaneV4
+    function verifyEpQuorumForTier(bytes32 proposalHash, EpQuorumRiskTier minRiskTier)
+        public
+        view
+        override
+        returns (bool satisfied, bytes32 reasonCode)
+    {
+        if (permanentSafetyVeto[proposalHash]) {
+            return (false, ReasonCodes.SAFETY_VETO);
+        }
+        if (circuitBreakerTripped) {
+            return (false, ReasonCodes.REJECTED_CIRCUIT_BREAKER);
+        }
+        if (_proposalHoldState[proposalHash] == ProposalHoldState.HELD) {
+            return (false, ReasonCodes.SAFETY_HOLD);
+        }
+        if (!isHeartbeatFresh()) {
+            return (false, ReasonCodes.REJECTED_INDETERMINATE);
+        }
+        if (proposalHash == bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_EP_QUORUM_NOT_FOUND);
+        }
+
+        EpQuorumState memory req = _epQuorumRequests[proposalHash];
+        if (!req.exists) {
+            return (false, ReasonCodes.REJECTED_EP_QUORUM_NOT_FOUND);
+        }
+        if (req.revoked) {
+            return (false, ReasonCodes.REJECTED_EP_QUORUM_REVOKED);
+        }
+        if (req.approvalWindow < EP_QUORUM_MIN_WINDOW || req.approvalWindow > EP_QUORUM_MAX_WINDOW) {
+            return (false, ReasonCodes.REJECTED_EP_QUORUM_INVALID_WINDOW);
+        }
+        // forge-lint: disable-next-line(block-timestamp)
+        if (block.timestamp < uint256(req.openedAt) || block.timestamp > uint256(req.expiresAt)) {
+            return (false, ReasonCodes.REJECTED_EP_QUORUM_EXPIRED);
+        }
+        if (minRiskTier != EpQuorumRiskTier.NONE && uint8(req.riskTier) < uint8(minRiskTier)) {
+            return (false, ReasonCodes.REJECTED_EP_QUORUM_RISK_MISMATCH);
+        }
+
+        uint8 minThreshold = _thresholdForTier(req.riskTier);
+        if (minThreshold == 0 || req.requiredApprovals < minThreshold || req.approvalCount < req.requiredApprovals) {
+            return (false, ReasonCodes.REJECTED_EP_QUORUM_INSUFFICIENT);
+        }
+
+        address[] storage recorded = _epQuorumApprovalOrder[proposalHash];
+        if (recorded.length < req.requiredApprovals) {
+            return (false, ReasonCodes.REJECTED_EP_QUORUM_INSUFFICIENT);
+        }
+
+        if (req.requiresOrder) {
+            address[] storage expectedOrder = _epQuorumApprovers[proposalHash];
+            if (expectedOrder.length < req.requiredApprovals) {
+                return (false, ReasonCodes.REJECTED_EP_QUORUM_OUT_OF_ORDER);
+            }
+            for (uint256 i = 0; i < req.requiredApprovals;) {
+                address approver = recorded[i];
+                if (approver != expectedOrder[i]) {
+                    return (false, ReasonCodes.REJECTED_EP_QUORUM_OUT_OF_ORDER);
+                }
+                if (!isEpQuorumApprover(approver)) {
+                    return (false, ReasonCodes.REJECTED_EP_QUORUM_INSUFFICIENT);
+                }
+                unchecked {
+                    ++i;
+                }
+            }
+        } else {
+            uint256 activeValidCount = 0;
+            uint256 len = recorded.length;
+            for (uint256 i = 0; i < len;) {
+                if (isEpQuorumApprover(recorded[i])) {
+                    unchecked {
+                        ++activeValidCount;
+                    }
+                }
+                unchecked {
+                    ++i;
+                }
+            }
+            if (activeValidCount < req.requiredApprovals) {
+                return (false, ReasonCodes.REJECTED_EP_QUORUM_INSUFFICIENT);
+            }
+        }
+
+        return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @inheritdoc ISafetyPlaneV4
+    function getEpQuorumState(bytes32 proposalHash) external view override returns (EpQuorumState memory) {
+        return _epQuorumRequests[proposalHash];
+    }
+
+    /// @inheritdoc ISafetyPlaneV4
+    function getEpQuorumApprovers(bytes32 proposalHash) external view override returns (address[] memory) {
+        return _epQuorumApprovers[proposalHash];
+    }
+
+    /// @inheritdoc ISafetyPlaneV4
+    function getEpQuorumApprovalOrder(bytes32 proposalHash) external view override returns (address[] memory) {
+        return _epQuorumApprovalOrder[proposalHash];
+    }
+
+    function _thresholdForTier(EpQuorumRiskTier riskTier) private pure returns (uint8) {
+        if (riskTier == EpQuorumRiskTier.HIGH) return EP_QUORUM_HIGH_THRESHOLD;
+        if (riskTier == EpQuorumRiskTier.CRITICAL) return EP_QUORUM_CRITICAL_THRESHOLD;
+        return 0;
     }
 
     /// @notice Vincula o ActionGate autorizado a consumir orçamento de ações por janela.
@@ -1108,6 +1419,21 @@ contract SafetyPlane is ISafetyPlaneV3 {
         // 6. Lista de permissão (allowlist) de modelos
         if (!allowedModels[modelId]) {
             return (false, ReasonCodes.REJECTED_MODEL_NOT_ALLOWED);
+        }
+
+        // 6b. Extensão opcional EP-QUORUM para políticas HIGH (2) / CRITICAL (3)
+        if (
+            epQuorumEnforced
+                && (record.riskLevel == AegisPolicyRegistry.RiskLevel.HIGH
+                    || record.riskLevel == AegisPolicyRegistry.RiskLevel.CRITICAL)
+        ) {
+            EpQuorumRiskTier requiredTier = record.riskLevel == AegisPolicyRegistry.RiskLevel.CRITICAL
+                ? EpQuorumRiskTier.CRITICAL
+                : EpQuorumRiskTier.HIGH;
+            (bool quorumOk, bytes32 quorumReason) = verifyEpQuorumForTier(proposalHash, requiredTier);
+            if (!quorumOk) {
+                return (false, quorumReason);
+            }
         }
 
         // 7. Orçamento de ações e orçamento econômico de gás por janela temporal
