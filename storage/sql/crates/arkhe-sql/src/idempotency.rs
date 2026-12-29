@@ -4,8 +4,8 @@ use uuid::Uuid;
 
 const CLAIM_INSERT_SQL: &str = r#"
         INSERT INTO idempotency_keys
-            (tenant_id, operation_type, idempotency_key, request_digest)
-        VALUES ($1, $2, $3, $4)
+            (tenant_id, operation_type, idempotency_key, request_digest, operation_id)
+        VALUES ($1, $2, $3, $4, $5)
         ON CONFLICT (tenant_id, operation_type, idempotency_key) DO NOTHING
         RETURNING operation_id
         "#;
@@ -13,8 +13,7 @@ const CLAIM_INSERT_SQL: &str = r#"
 /// Gera um novo `operation_id` ordenável por timestamp (UUIDv7, RFC 9562)
 /// para evitar fragmentação de índices B-Tree em `idempotency_keys`.
 pub fn new_operation_id() -> Uuid {
-    // Implementação provisória fail-first (substituída por Uuid::now_v7() no commit seguinte).
-    Uuid::new_v4()
+    Uuid::now_v7()
 }
 
 /// Claims an operation-scoped idempotency key.
@@ -28,11 +27,13 @@ pub async fn claim(
     idempotency_key: &str,
     request_digest: &[u8],
 ) -> Result<Uuid, ArkheSqlError> {
+    let candidate_id = new_operation_id();
     let inserted: Option<Uuid> = sqlx::query_scalar(CLAIM_INSERT_SQL)
         .bind(tenant_id)
         .bind(operation_type)
         .bind(idempotency_key)
         .bind(request_digest)
+        .bind(candidate_id)
         .fetch_optional(&mut **tx)
         .await?;
 

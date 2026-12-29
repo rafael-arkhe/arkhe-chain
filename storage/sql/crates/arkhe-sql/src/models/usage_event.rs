@@ -4,8 +4,7 @@ use uuid::Uuid;
 /// Gera um novo `request_id` ordenável por timestamp (UUIDv7, RFC 9562)
 /// para evitar fragmentação de índices B-Tree em `usage_events`.
 pub fn new_request_id() -> Uuid {
-    // Implementação provisória fail-first (substituída por Uuid::now_v7() no commit seguinte).
-    Uuid::new_v4()
+    Uuid::now_v7()
 }
 
 #[derive(Debug, Clone)]
