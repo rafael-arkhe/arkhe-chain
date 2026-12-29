@@ -6,6 +6,7 @@
 //! - `500 ms` (`ACTIVE_STOP_ESCALATION_NS`): escalation to `EStopState::ActiveStop`
 //! - `2 s`    (`CERTIFIED_DEENERGIZE_NS`): certified escalation to `EStopState::DeEnergized`
 
+use crate::hardware::decode_strict_ed25519_sig_hex;
 use arkhe_kernel::kill_switch_model::EStopEvent;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -334,10 +335,9 @@ impl LeashBeaconWatchdog {
             frame.ttl_ns,
             frame.revoke,
         );
-        let sig_bytes = hex::decode(frame.signature_hex.trim())
+        let sig_bytes = decode_strict_ed25519_sig_hex(&frame.signature_hex)
             .map_err(|_| LeashBeaconError::InvalidSignature)?;
-        let sig =
-            Signature::from_slice(&sig_bytes).map_err(|_| LeashBeaconError::InvalidSignature)?;
+        let sig = Signature::from_bytes(&sig_bytes);
         self.config
             .verifying_key
             .verify_strict(&digest, &sig)
@@ -581,10 +581,7 @@ impl HierarchicalWatchdog {
     /// Evaluate elapsed time since the last heartbeat against the 10 ms / 500 ms / 2 s hierarchy
     /// and, when configured, enforce fail-closed `LEASH` beacon liveness.
     pub fn evaluate(&mut self, now_ns: u64) -> WatchdogEvaluation {
-        let leash_state = match self.leash.as_mut() {
-            Some(leash) => leash.evaluate(now_ns),
-            None => LeashBeaconState::Unconfigured,
-        };
+        let leash_state = self.evaluate_leash(now_ns);
 
         if now_ns < self.last_observed_ns
             || now_ns < self.last_heartbeat_ns

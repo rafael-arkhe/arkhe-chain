@@ -874,95 +874,9 @@ impl PhysicalCustodianQuorum {
         cert: &CustodianQuorumCertificate,
         expected_action: CustodianAction,
     ) -> Result<QuorumVerificationReceipt, CustodianQuorumError> {
-        if cert.action != expected_action {
-            return Err(CustodianQuorumError::ActionMismatch {
-                expected: expected_action,
-                found: cert.action,
-            });
-        }
-        if cert.epoch == 0 {
-            return Err(CustodianQuorumError::EpochRegression {
-                provided: 0,
-                last_accepted: self.last_accepted_epoch()?,
-            });
-        }
-
-        let digest = canonical_custodian_vote_digest(cert.action, cert.epoch, &cert.reason);
-        let mut seen_custodians = HashSet::with_capacity(cert.votes.len());
-        let mut valid_custodians = Vec::with_capacity(cert.votes.len());
-
-        for vote in &cert.votes {
-            if !seen_custodians.insert(vote.custodian_id.as_str()) {
-                return Err(CustodianQuorumError::DuplicateCustodianVote(
-                    vote.custodian_id.clone(),
-                ));
-            }
-            if vote.action != expected_action {
-                return Err(CustodianQuorumError::ActionMismatch {
-                    expected: expected_action,
-                    found: vote.action,
-                });
-            }
-            if vote.epoch != cert.epoch {
-                return Err(CustodianQuorumError::VoteEpochMismatch {
-                    custodian_id: vote.custodian_id.clone(),
-                    expected: cert.epoch,
-                    found: vote.epoch,
-                });
-            }
-            let Some(vk) = self.custodians.get(&vote.custodian_id) else {
-                return Err(CustodianQuorumError::UnknownCustodian(
-                    vote.custodian_id.clone(),
-                ));
-            };
-            let sig_bytes = hex::decode(vote.signature_hex.trim()).map_err(|_| {
-                CustodianQuorumError::InvalidSignature {
-                    custodian_id: vote.custodian_id.clone(),
-                }
-            })?;
-            let sig = Signature::from_slice(&sig_bytes).map_err(|_| {
-                CustodianQuorumError::InvalidSignature {
-                    custodian_id: vote.custodian_id.clone(),
-                }
-            })?;
-            vk.verify_strict(&digest, &sig).map_err(|_| {
-                CustodianQuorumError::InvalidSignature {
-                    custodian_id: vote.custodian_id.clone(),
-                }
-            })?;
-            valid_custodians.push(vote.custodian_id.clone());
-        }
-
-        if valid_custodians.len() < PHYSICAL_CUSTODIAN_QUORUM_THRESHOLD {
-            return Err(CustodianQuorumError::InsufficientQuorum {
-                valid: valid_custodians.len(),
-                required: PHYSICAL_CUSTODIAN_QUORUM_THRESHOLD,
-            });
-        }
-
-        let mut epoch_guard = self
-            .last_accepted_epoch
-            .lock()
-            .map_err(|_| CustodianQuorumError::QuorumLockPoisoned)?;
-        if cert.epoch <= *epoch_guard {
-            return Err(CustodianQuorumError::EpochRegression {
-                provided: cert.epoch,
-                last_accepted: *epoch_guard,
-            });
-        }
-        *epoch_guard = cert.epoch;
-        drop(epoch_guard);
-
-        valid_custodians.sort();
-        self.verified_certificates.fetch_add(1, Ordering::AcqRel);
-        Ok(QuorumVerificationReceipt {
-            action: cert.action,
-            epoch: cert.epoch,
-            valid_custodians,
-            threshold: PHYSICAL_CUSTODIAN_QUORUM_THRESHOLD,
-            total_custodians: PHYSICAL_CUSTODIAN_COUNT,
-            certificate_digest_hex: hex::encode(digest),
-        })
+        let receipt = self.prepare_certificate(cert, expected_action)?;
+        self.commit_epoch(receipt.epoch)?;
+        Ok(receipt)
     }
 }
 
@@ -1039,9 +953,12 @@ impl QuorumGuardedHardwareEStopDriver {
         }
         let receipt = self
             .quorum
-            .verify_certificate(cert, CustodianAction::ClearHardwareLatch)
+            .prepare_certificate(cert, CustodianAction::ClearHardwareLatch)
             .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
         self.inner.clear_latches()?;
+        self.quorum
+            .commit_epoch(receipt.epoch)
+            .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
         self.quorum_kill_latched.store(false, Ordering::SeqCst);
         self.leash_tripped.store(false, Ordering::SeqCst);
         Ok(receipt)
