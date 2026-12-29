@@ -120,6 +120,20 @@ library ReasonCodes {
     // Código canônico de rejeição fail-closed da fronteira de agência (AgencyThreshold) para modelos open-weight.
     bytes32 internal constant REASON_AGENCY_THRESHOLD_DENIED = keccak256("REASON_AGENCY_THRESHOLD_DENIED");
 
+    // Códigos canônicos da extensão EP-QUORUM (2-HIGH / 3-CRITICAL, janela 24h-72h, requires_order, R-I36..R-I37).
+    bytes32 internal constant REJECTED_EP_QUORUM_NOT_FOUND = keccak256("REJECTED_EP_QUORUM_NOT_FOUND");
+    bytes32 internal constant REJECTED_EP_QUORUM_REVOKED = keccak256("REJECTED_EP_QUORUM_REVOKED");
+    bytes32 internal constant REJECTED_EP_QUORUM_INVALID_WINDOW = keccak256("REJECTED_EP_QUORUM_INVALID_WINDOW");
+    bytes32 internal constant REJECTED_EP_QUORUM_EXPIRED = keccak256("REJECTED_EP_QUORUM_EXPIRED");
+    bytes32 internal constant REJECTED_EP_QUORUM_INSUFFICIENT = keccak256("REJECTED_EP_QUORUM_INSUFFICIENT");
+    bytes32 internal constant REJECTED_EP_QUORUM_OUT_OF_ORDER = keccak256("REJECTED_EP_QUORUM_OUT_OF_ORDER");
+    bytes32 internal constant REJECTED_EP_QUORUM_RISK_MISMATCH = keccak256("REJECTED_EP_QUORUM_RISK_MISMATCH");
+    bytes32 internal constant REJECTED_EP_QUORUM_LEASH_REQUIRED = keccak256("REJECTED_EP_QUORUM_LEASH_REQUIRED");
+    bytes32 internal constant REJECTED_EP_QUORUM_LEASH_INVALID = keccak256("REJECTED_EP_QUORUM_LEASH_INVALID");
+    bytes32 internal constant REJECTED_EP_QUORUM_LEASH_EXPIRED = keccak256("REJECTED_EP_QUORUM_LEASH_EXPIRED");
+    bytes32 internal constant REJECTED_EP_QUORUM_ZOMBIE_BOUND_VIOLATION =
+        keccak256("REJECTED_EP_QUORUM_ZOMBIE_BOUND_VIOLATION");
+
     bytes32 internal constant PROOF_SCHEME_BN254_GROTH16 = keccak256("PROOF_SCHEME_BN254_GROTH16");
     bytes32 internal constant PROOF_SCHEME_BLS12_381_GROTH16 = keccak256("PROOF_SCHEME_BLS12_381_GROTH16");
     bytes32 internal constant PROOF_SCHEME_PQ_STARK_HASH = keccak256("PROOF_SCHEME_PQ_STARK_HASH");

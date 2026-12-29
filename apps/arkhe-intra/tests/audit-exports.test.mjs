@@ -927,13 +927,15 @@ test('offline_app_locks_controls_with_disabled_and_aria_busy_guards_reentrancy_a
 
   try {
     const verifyUrl = pathToFileURL(resolve(cwd, 'public/offline/verify.mjs')).href;
+    const blobDownloadUrl = pathToFileURL(resolve(cwd, 'public/offline/blob-download.mjs')).href;
     const mockWasmUrl = `data:text/javascript;base64,${Buffer.from(
       'export default async function init() {}\nexport function blake3_hex() { return "0".repeat(64); }\n',
       'utf8',
     ).toString('base64')}`;
     const appSource = readFileSync(resolve(cwd, 'public/offline/app.mjs'), 'utf8')
       .replace(/from\s+['"]\/verifier\/arkhe_verify_wasm\.js['"]/, `from '${mockWasmUrl}'`)
-      .replace(/from\s+['"]\.\/verify\.mjs['"]/, `from '${verifyUrl}'`);
+      .replace(/from\s+['"]\.\/verify\.mjs['"]/, `from '${verifyUrl}'`)
+      .replace(/from\s+['"]\.\/blob-download\.mjs['"]/, `from '${blobDownloadUrl}'`);
     const appDataUrl = `data:text/javascript;base64,${Buffer.from(appSource, 'utf8').toString('base64')}`;
     await import(appDataUrl);
 

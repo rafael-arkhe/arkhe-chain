@@ -3128,3 +3128,148 @@ def test_asm_restore_snapshot_rejects_self_reference_depth_regression_and_lineag
     assert restored.self_reference.recursion_depth == 5
     assert asm_target._last_self_reference == restored.self_reference
     assert "slot-incoming" in asm_target._slots
+
+
+@pytest.mark.parametrize(
+    "bad_hex",
+    [
+        "aa" + (" " * 60) + "bb",
+        "0xaa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "0xaa" + ("\n" * 60) + "bb",
+        "A" * 64,
+        "0x" + ("A" * 64),
+    ],
+)
+def test_episodic_memory_hex_validators_reject_whitespace_and_uppercase(bad_hex: str) -> None:
+    """Validadores hex de episodic_memory devem rejeitar whitespace interno e hex maiúsculo."""
+    from arkhe_runtime.episodic_memory import (
+        EpisodicMemoryVerificationError,
+        _is_non_zero_hex,
+        _normalize_hex32,
+    )
+
+    with pytest.raises(EpisodicMemoryVerificationError):
+        _normalize_hex32(bad_hex)
+    assert _is_non_zero_hex(bad_hex, exact_len=64) is False
+    assert _is_non_zero_hex(bad_hex) is False
+
+
+def test_m3_m6_rejects_whitespace_and_invalid_hex_in_receipt_log_and_pii_vault(
+    tmp_path: Path,
+) -> None:
+    """Guardrail #1: rejeita whitespace/hex inválido em decode_receipt_anchored_log, subject_keys e cofre PII."""
+    import json
+
+    from arkhe_runtime.episodic_memory import (
+        RECEIPT_ANCHORED_TOPIC0,
+        ZERO_BYTES32_HEX,
+        EpisodicMemoryVerificationError,
+        PersistenceContinuityError,
+        decode_receipt_anchored_log,
+    )
+
+    # 1. decode_receipt_anchored_log deve aceitar hex minúsculo estrito e rejeitar whitespace interno, maiúsculas e hex inválido.
+    valid_topics = [
+        RECEIPT_ANCHORED_TOPIC0,
+        "0x" + ("11" * 32),
+        ZERO_BYTES32_HEX,
+        "0x" + ("22" * 32),
+    ]
+    valid_data_hex = "0x" + ("aa" * 32) + f"{1:064x}" + ("bb" * 32)
+    decoded_valid = decode_receipt_anchored_log({"topics": valid_topics, "data": valid_data_hex})
+    assert decoded_valid.sequence == 1
+    assert decoded_valid.chat_seed == "0x" + ("aa" * 32)
+    assert decoded_valid.mmr_root == "0x" + ("bb" * 32)
+
+    bad_data_payloads = (
+        "0x" + "aa" + (" " * 188) + "bb",
+        "0x" + "aa" + ("\t" * 188) + "bb",
+        "0x" + "aa" + ("\n" * 188) + "bb",
+        "0x" + ("AB" * 96),
+        "0x" + ("zz" * 96),
+        None,
+    )
+    for bad_data in bad_data_payloads:
+        with pytest.raises(EpisodicMemoryVerificationError):
+            decode_receipt_anchored_log({"topics": valid_topics, "data": bad_data})
+
+    # 2. Cofre PII e cofre de chaves (M3/M6): configura estado persistido válido e adultera cada campo hex.
+    storage_dir = tmp_path / "m3_m6_strict_hex_vault"
+    _, memory, receipt_hashes = _seed_anchored_receipts(count=1)
+    wg = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-strict-hex",
+        replay_secret=b"arkhe-strict-hex-vault-secret-32b",
+    )
+    target_hash = receipt_hashes[0]
+    subject_id = "titular-strict-hex@arkhe.local"
+    wg.store_subject_pii_payload(
+        receipt_hash=target_hash,
+        subject_id=subject_id,
+        pii_payload={"nome": "Titular Teste", "documento": "000.000.000-00"},
+        timestamp_unix=1_700_000_100,
+    )
+    wg.commit_atomic_snapshot(timestamp_unix=1_700_000_200)
+
+    # 2a. Adulteração de nonce_hex e ciphertext_hex em read_subject_pii_payload deve falhar fechado com PersistenceContinuityError.
+    orig_nonce = str(wg._pii_envelopes[target_hash]["nonce_hex"])
+    orig_ct = str(wg._pii_envelopes[target_hash]["ciphertext_hex"])
+
+    for bad_nonce in (
+        f" {orig_nonce} ",
+        orig_nonce[:4] + "  " + orig_nonce[4:],
+        orig_nonce[:2] + (" " * 20) + orig_nonce[-2:],
+        orig_nonce.upper(),
+        "zz" * 12,
+        "aa" * 8,
+    ):
+        wg._pii_envelopes[target_hash]["nonce_hex"] = bad_nonce
+        with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:PII_ENVELOPE_CORRUPTION"):
+            wg.read_subject_pii_payload(receipt_hash=target_hash, subject_id=subject_id)
+    wg._pii_envelopes[target_hash]["nonce_hex"] = orig_nonce
+
+    for bad_ct in (
+        f" {orig_ct} ",
+        orig_ct[:4] + " " + orig_ct[4:],
+        orig_ct[:4] + "\t\n" + orig_ct[4:],
+        orig_ct.upper(),
+        "zz" * 16,
+        "",
+        "abc",
+    ):
+        wg._pii_envelopes[target_hash]["ciphertext_hex"] = bad_ct
+        with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:PII_ENVELOPE_CORRUPTION"):
+            wg.read_subject_pii_payload(receipt_hash=target_hash, subject_id=subject_id)
+    wg._pii_envelopes[target_hash]["ciphertext_hex"] = orig_ct
+
+    # 2b. Adulteração de subject_keys.json com whitespace, maiúsculas, hex inválido ou não-string deve falhar fechado no recovery.
+    keys_path = storage_dir / "subject_keys.json"
+    original_keys_text = keys_path.read_text(encoding="utf-8")
+    keys_obj = json.loads(original_keys_text)
+    subject_hash = next(iter(keys_obj["active_keys"].keys()))
+    valid_dek_hex = keys_obj["active_keys"][subject_hash]
+
+    for bad_dek in (
+        valid_dek_hex[:4] + "  " + valid_dek_hex[4:],
+        "aa" + (" " * 60) + "bb",
+        valid_dek_hex.upper(),
+        "zz" * 32,
+        "aa" * 16,
+        12345,
+    ):
+        tampered_keys = {
+            "active_keys": {subject_hash: bad_dek},
+            "shredded_subjects": keys_obj["shredded_subjects"],
+        }
+        keys_path.write_text(json.dumps(tampered_keys), encoding="utf-8")
+        with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:KEY_VAULT_CORRUPTION"):
+            wg.recover_from_crash()
+
+    # Restaura cofre válido e confirma que leitura PII e recovery continuam íntegros.
+    keys_path.write_text(original_keys_text, encoding="utf-8")
+    wg.recover_from_crash()
+    recovered_pii = wg.read_subject_pii_payload(receipt_hash=target_hash, subject_id=subject_id)
+    assert recovered_pii["nome"] == "Titular Teste"

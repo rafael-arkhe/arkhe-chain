@@ -142,9 +142,52 @@ fn validate_stripe_price_id(tier: &str, raw: &str) -> anyhow::Result<()> {
 }
 
 impl StripeCheckoutConfig {
+    /// Valida invariantes estruturais da configuração Stripe em modo não-produtivo,
+    /// rejeitando sempre chaves publicáveis (`pk_*`) como `secret_key`.
+    ///
+    /// Na inicialização de serviços de produção, utilize [`Self::validate_for_environment`]
+    /// passando `is_production = true` para impor prefixos live (`sk_live_` / `rk_live_`)
+    /// em modo *fail-closed*.
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.secret_key.trim().is_empty() {
+        self.validate_for_environment(false)
+    }
+
+    /// Valida a configuração Stripe de acordo com o ambiente efetivo (`is_production`).
+    ///
+    /// - Rejeita sempre chaves publicáveis (`pk_test_` / `pk_live_`) como `secret_key`.
+    /// - Quando `is_production == true`, exige prefixo live (`sk_live_` ou `rk_live_`)
+    ///   e retorna erro explícito `FAIL_CLOSED` caso receba `sk_test_`, `rk_test_` ou
+    ///   qualquer prefixo não-live.
+    /// - Quando `is_production == false`, continua aceitando `sk_test_`, `rk_test_` e
+    ///   chaves locais de mock de teste.
+    pub fn validate_for_environment(&self, is_production: bool) -> anyhow::Result<()> {
+        let secret_key = self.secret_key.trim();
+        if secret_key.is_empty() {
             anyhow::bail!("stripe secret_key must be non-empty");
+        }
+        let lower_key = secret_key.to_ascii_lowercase();
+        if lower_key.starts_with("pk_") {
+            anyhow::bail!(
+                "FAIL_CLOSED: chave publicável Stripe (pk_*) não pode ser usada como secret_key de servidor"
+            );
+        }
+        if is_production {
+            let is_live_key = secret_key
+                .strip_prefix("sk_live_")
+                .is_some_and(|rest| !rest.is_empty())
+                || secret_key
+                    .strip_prefix("rk_live_")
+                    .is_some_and(|rest| !rest.is_empty());
+            if !is_live_key {
+                if lower_key.starts_with("sk_test_") || lower_key.starts_with("rk_test_") {
+                    anyhow::bail!(
+                        "FAIL_CLOSED: chave Stripe de teste (sk_test_/rk_test_) é proibida em produção; configure uma chave live (sk_live_ ou rk_live_)"
+                    );
+                }
+                anyhow::bail!(
+                    "FAIL_CLOSED: chave Stripe em produção deve usar prefixo live não-vazio (sk_live_ ou rk_live_)"
+                );
+            }
         }
         canonical_http_origin(&self.api_base_url)?;
         validate_stripe_price_id("starter", &self.starter_price_id)?;
@@ -154,6 +197,14 @@ impl StripeCheckoutConfig {
             canonical_http_origin(origin)?;
         }
         Ok(())
+    }
+
+    /// Valida a configuração do Stripe Checkout considerando o [`crate::RuntimeEnvironment`].
+    ///
+    /// Em [`crate::RuntimeEnvironment::Production`], rejeita fail-closed chaves de teste
+    /// (`sk_test_`, `rk_test_`, `pk_test_`) e exige chave live (`sk_live_` ou `rk_live_`).
+    pub fn validate_in(&self, env: crate::RuntimeEnvironment) -> anyhow::Result<()> {
+        self.validate_for_environment(env.is_production())
     }
 
     /// Return the Stripe Price ID configured for a commercial tier (`starter`, `pro`, `enterprise`).
@@ -2268,6 +2319,136 @@ mod tests {
             assert!(
                 invalid.validate().is_err(),
                 "expected placeholder/invalid price ID '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn stripe_checkout_config_rejects_test_keys_in_production() {
+        let base = StripeCheckoutConfig {
+            api_base_url: DEFAULT_STRIPE_API_BASE_URL.into(),
+            secret_key: "sk_live_prod_valid_12345".into(),
+            allowed_redirect_origins: vec!["https://verify.arkhe.cloud".into()],
+            starter_price_id: "price_1QkStarterReal".into(),
+            pro_price_id: "price_1QkProReal".into(),
+            enterprise_price_id: "price_1QkEnterpriseReal".into(),
+        };
+
+        // Chaves live (secreta ou restrita) são aceitas em produção.
+        for live_key in ["sk_live_prod_valid_12345", "rk_live_prod_restricted_12345"] {
+            let mut cfg = base.clone();
+            cfg.secret_key = live_key.into();
+            assert!(
+                cfg.validate_in(crate::RuntimeEnvironment::Production)
+                    .is_ok(),
+                "esperava chave live '{live_key}' aceita em produção via validate_in"
+            );
+            assert!(
+                cfg.validate_for_environment(true).is_ok(),
+                "esperava chave live '{live_key}' aceita em produção via validate_for_environment"
+            );
+        }
+
+        // Chaves de teste, publicáveis ou sem prefixo live são bloqueadas em produção (fail-closed).
+        for bad_prod_key in [
+            "sk_test_12345",
+            "rk_test_12345",
+            "pk_test_12345",
+            "pk_live_12345",
+            "whsec_12345",
+            "mock_local_key",
+            "sk_live_",
+            "rk_live_",
+            "arbitrary_non_stripe_key",
+        ] {
+            let mut cfg = base.clone();
+            cfg.secret_key = bad_prod_key.into();
+            let err_in = cfg
+                .validate_in(crate::RuntimeEnvironment::Production)
+                .expect_err("chave não-live deve falhar em produção via validate_in");
+            let err_env = cfg
+                .validate_for_environment(true)
+                .expect_err("chave não-live deve falhar em produção via validate_for_environment");
+            for msg in [err_in.to_string(), err_env.to_string()] {
+                assert!(
+                    msg.contains("FAIL_CLOSED"),
+                    "erro de produção para '{bad_prod_key}' deve indicar FAIL_CLOSED, obteve: {msg}"
+                );
+                if !matches!(bad_prod_key, "sk_live_" | "rk_live_") {
+                    assert!(
+                        !msg.contains(bad_prod_key),
+                        "mensagem de erro não deve vazar o segredo Stripe: {msg}"
+                    );
+                }
+            }
+        }
+
+        // Em ambiente não-produtivo (development/staging), chaves de teste e mocks locais continuam aceitos.
+        for dev_key in ["sk_test_12345", "rk_test_12345", "mock_local_key"] {
+            let mut cfg = base.clone();
+            cfg.secret_key = dev_key.into();
+            assert!(
+                cfg.validate_in(crate::RuntimeEnvironment::Development)
+                    .is_ok(),
+                "development deve aceitar '{dev_key}'"
+            );
+            assert!(
+                cfg.validate_in(crate::RuntimeEnvironment::Staging).is_ok(),
+                "staging deve aceitar '{dev_key}'"
+            );
+            assert!(
+                cfg.validate_for_environment(false).is_ok(),
+                "esperava chave '{dev_key}' aceita fora de produção"
+            );
+        }
+    }
+
+    #[test]
+    fn stripe_checkout_config_rejects_publishable_key_as_secret() {
+        let base = StripeCheckoutConfig {
+            api_base_url: DEFAULT_STRIPE_API_BASE_URL.into(),
+            secret_key: "sk_test_12345".into(),
+            allowed_redirect_origins: vec!["https://verify.arkhe.cloud".into()],
+            starter_price_id: "price_1QkStarterReal".into(),
+            pro_price_id: "price_1QkProReal".into(),
+            enterprise_price_id: "price_1QkEnterpriseReal".into(),
+        };
+
+        for pk in [
+            "pk_test_12345",
+            "pk_live_12345",
+            "  pk_test_padded_12345  ",
+            "PK_LIVE_UPPER_12345",
+        ] {
+            let mut cfg = base.clone();
+            cfg.secret_key = pk.into();
+            for is_production in [false, true] {
+                let err = cfg
+                    .validate_for_environment(is_production)
+                    .expect_err("chave publicável pk_* deve ser rejeitada como secret_key");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("FAIL_CLOSED"),
+                    "erro para '{pk}' (is_production={is_production}) deve indicar FAIL_CLOSED, obteve: {msg}"
+                );
+                assert!(
+                    !msg.contains(pk.trim()),
+                    "mensagem de erro não deve vazar a chave configurada"
+                );
+            }
+            for env in [
+                crate::RuntimeEnvironment::Development,
+                crate::RuntimeEnvironment::Staging,
+                crate::RuntimeEnvironment::Production,
+            ] {
+                assert!(
+                    cfg.validate_in(env).is_err(),
+                    "validate_in({env}) também deve rejeitar chave publicável '{pk}'"
+                );
+            }
+            assert!(
+                cfg.validate().is_err(),
+                "validate() também deve rejeitar chave publicável '{pk}'"
             );
         }
     }

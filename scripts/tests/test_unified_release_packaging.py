@@ -71,6 +71,12 @@ Guardrail "Se eu deletar isto, qual teste falha?":
   SHA-256 bruto fail-closed,
   `test_provenance_mcp_cargo_drift_reports_families_and_cargo_section_diagnostics` falha
   imediatamente.
+- Se `config/release-manifest.json` ficar dessincronizado ou se o passo rápido `--check-paths` em
+  `.github/workflows/governance-meta-gate.yml` perder o job dedicado com `concurrency` próprio,
+  passar a depender (`needs:`) de jobs pesados ou misturar etapas pesadas (`pip install`,
+  `unittest`, `sparse-checkout`),
+  `test_fast_check_paths_job_has_dedicated_concurrency_and_no_heavy_dependencies` falha
+  imediatamente.
 """
 
 from __future__ import annotations
@@ -323,8 +329,9 @@ def _validate_pr_workflow_release_manifest_check(
     if current_step is not None:
         steps_blocks.append(current_step)
 
+    expected_cmd_re = re.compile(rf"{re.escape(expected_cmd)}(?:\s|$)")
     matching_steps = [
-        block for block in steps_blocks if any(expected_cmd in line for line in block)
+        block for block in steps_blocks if any(expected_cmd_re.search(line) for line in block)
     ]
     if not matching_steps:
         errors.append(f"Workflow de PR não possui step executando `{expected_cmd}`.")
@@ -346,6 +353,223 @@ def _validate_pr_workflow_release_manifest_check(
             "(sem `continue-on-error: true` e sem `if:` condicional)."
         )
 
+    return errors
+
+
+def _extract_workflow_jobs(
+    workflow_text: str,
+) -> tuple[dict[str, str], dict[str, dict[str, object]]]:
+    """Extrai `concurrency` de topo e blocos de `jobs:` (needs, concurrency, steps) sem PyYAML."""
+    lines = workflow_text.splitlines()
+    top_concurrency: dict[str, str] = {}
+    jobs: dict[str, dict[str, object]] = {}
+
+    in_top_concurrency = False
+    top_conc_indent = 0
+    in_jobs = False
+    jobs_indent = 0
+    current_job_id: str | None = None
+    job_indent = 0
+    active_job_section: str | None = None
+    section_indent = 0
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if in_top_concurrency:
+            if indent <= top_conc_indent:
+                in_top_concurrency = False
+            else:
+                key, sep, val = stripped.partition(":")
+                if sep:
+                    top_concurrency[key.strip()] = val.strip().strip("'\"")
+                continue
+
+        if not in_jobs:
+            if indent == 0 and re.match(r"^concurrency\s*:", stripped):
+                in_top_concurrency = True
+                top_conc_indent = indent
+                continue
+            if indent == 0 and re.match(r"^jobs\s*:", stripped):
+                in_jobs = True
+                jobs_indent = indent
+            continue
+
+        if indent <= jobs_indent:
+            break
+
+        if current_job_id is None or indent <= job_indent:
+            match = re.match(r"^([A-Za-z0-9_-]+)\s*:", stripped)
+            if match is not None and indent > jobs_indent:
+                current_job_id = match.group(1)
+                job_indent = indent
+                active_job_section = None
+                jobs[current_job_id] = {
+                    "needs": [],
+                    "concurrency": {},
+                    "steps": [],
+                    "raw_lines": [],
+                }
+            continue
+
+        job = jobs[current_job_id]
+        raw_lines = job["raw_lines"]
+        assert isinstance(raw_lines, list)
+        raw_lines.append(raw_line)
+
+        if active_job_section is not None and indent <= section_indent:
+            active_job_section = None
+
+        if active_job_section is None:
+            if re.match(r"^needs\s*:", stripped):
+                _, _, tail = stripped.partition(":")
+                tail = tail.strip()
+                needs_list = job["needs"]
+                assert isinstance(needs_list, list)
+                if tail.startswith("[") and tail.endswith("]"):
+                    for item in tail[1:-1].split(","):
+                        val = item.strip().strip("'\"")
+                        if val:
+                            needs_list.append(val)
+                elif tail:
+                    needs_list.append(tail.strip("'\""))
+                else:
+                    active_job_section = "needs"
+                    section_indent = indent
+                continue
+
+            if re.match(r"^concurrency\s*:", stripped):
+                active_job_section = "concurrency"
+                section_indent = indent
+                continue
+
+            if re.match(r"^steps\s*:", stripped):
+                active_job_section = "steps"
+                section_indent = indent
+                continue
+            continue
+
+        if active_job_section == "needs":
+            if stripped.startswith("- "):
+                val = stripped[2:].split(" #", 1)[0].strip().strip("'\"")
+                if val:
+                    needs_list = job["needs"]
+                    assert isinstance(needs_list, list)
+                    needs_list.append(val)
+        elif active_job_section == "concurrency":
+            key, sep, val = stripped.partition(":")
+            if sep:
+                conc_map = job["concurrency"]
+                assert isinstance(conc_map, dict)
+                conc_map[key.strip()] = val.strip().strip("'\"")
+        elif active_job_section == "steps":
+            steps_list = job["steps"]
+            assert isinstance(steps_list, list)
+            if re.match(r"^-\s+(?:name|id|uses|run)\s*:", stripped):
+                steps_list.append([stripped])
+            elif steps_list:
+                steps_list[-1].append(stripped)
+
+    return top_concurrency, jobs
+
+
+def _validate_fast_check_paths_job(workflow_text: str) -> list[str]:
+    """Valida que `--check-paths` roda em job rápido dedicado com `concurrency` próprio e sem depender de jobs pesados."""
+    errors: list[str] = []
+    top_concurrency, jobs = _extract_workflow_jobs(workflow_text)
+    if not jobs:
+        return ["Workflow não declara bloco `jobs:` válido."]
+
+    check_paths_cmd = f"python3 {UNIFIED_RELEASE_PACKAGING_SCRIPT_REL} --check-paths"
+    remediation_cmd = f"python3 {UNIFIED_RELEASE_PACKAGING_SCRIPT_REL} --generate --check"
+    heavy_markers = (
+        "pip install",
+        "python3 -m unittest",
+        "sparse-checkout",
+        "guardrail_preflight.py",
+    )
+
+    candidate_jobs: list[tuple[str, dict[str, object]]] = []
+    for job_id, job_data in jobs.items():
+        raw_lines = job_data["raw_lines"]
+        assert isinstance(raw_lines, list)
+        if any(check_paths_cmd in line for line in raw_lines):
+            candidate_jobs.append((job_id, job_data))
+
+    if not candidate_jobs:
+        return [f"Nenhum job em `governance-meta-gate.yml` executa `{check_paths_cmd}`."]
+
+    top_group = top_concurrency.get("group", "")
+    job_errors_by_id: dict[str, list[str]] = {}
+    for job_id, job_data in candidate_jobs:
+        j_errors: list[str] = []
+        needs_list = job_data["needs"]
+        conc_map = job_data["concurrency"]
+        steps_list = job_data["steps"]
+        raw_lines = job_data["raw_lines"]
+        assert isinstance(needs_list, list)
+        assert isinstance(conc_map, dict)
+        assert isinstance(steps_list, list)
+        assert isinstance(raw_lines, list)
+
+        if needs_list:
+            j_errors.append(
+                f"Job rápido `{job_id}` não pode depender de jobs pesados (`needs: {needs_list}`)."
+            )
+
+        job_group = conc_map.get("group", "")
+        job_cancel = conc_map.get("cancel-in-progress", "")
+        if not job_group:
+            j_errors.append(
+                f"Job rápido `{job_id}` deve declarar bloco `concurrency.group` dedicado no próprio job."
+            )
+        elif top_group and job_group == top_group:
+            j_errors.append(
+                f"Job rápido `{job_id}` deve usar `concurrency.group` distinto do grupo de topo (`{top_group}`)."
+            )
+        if not job_cancel:
+            j_errors.append(
+                f"Job rápido `{job_id}` deve declarar `concurrency.cancel-in-progress` explícito."
+            )
+
+        job_blob = "\n".join(raw_lines)
+        for marker in heavy_markers:
+            if marker in job_blob:
+                j_errors.append(
+                    f"Job rápido `{job_id}` não deve misturar etapas pesadas (`{marker}`)."
+                )
+
+        if remediation_cmd not in job_blob:
+            j_errors.append(
+                f"Job rápido `{job_id}` deve emitir dica de remediação `{remediation_cmd}`."
+            )
+
+        matching_steps = [
+            block for block in steps_list if any(check_paths_cmd in line for line in block)
+        ]
+        fail_closed_found = False
+        for block in matching_steps:
+            has_coe = any(
+                re.match(r"^continue-on-error\s*:\s*true\b", line, re.IGNORECASE) for line in block
+            )
+            has_if = any(re.match(r"^if\s*:", line) for line in block)
+            if not has_coe and not has_if:
+                fail_closed_found = True
+                break
+        if not fail_closed_found:
+            j_errors.append(
+                f"Step `{check_paths_cmd}` no job `{job_id}` deve ser incondicional e fail-closed."
+            )
+
+        if not j_errors:
+            return []
+        job_errors_by_id[job_id] = j_errors
+
+    for job_id, j_errors in job_errors_by_id.items():
+        errors.extend(j_errors)
     return errors
 
 
@@ -1712,7 +1936,12 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             self.assertIn("família=mcp_server", check_err_text)
             self.assertIn("Diagnóstico de drift", check_err_text)
             self.assertIn("fail-closed", check_err_text)
-            self.assertIn("[dev-dependencies]", check_err_text)
+            self.assertRegex(
+                check_err_text,
+                r"escopo=(build|dev-dependencies|build\+dev-dependencies)",
+            )
+            self.assertRegex(check_err_text, r"seções=\[[^\]]+\]")
+            self.assertIn("unified_release_packaging.py --generate --check", check_err_text)
 
             paths_stderr = io.StringIO()
             with (
@@ -1732,7 +1961,13 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             self.assertIn("família=cli", paths_err_text)
             self.assertIn("família=mcp_server", paths_err_text)
             self.assertIn("Diagnóstico de drift", paths_err_text)
-            self.assertIn("[dev-dependencies]", paths_err_text)
+            self.assertIn("fail-closed", paths_err_text)
+            self.assertRegex(
+                paths_err_text,
+                r"escopo=(build|dev-dependencies|build\+dev-dependencies)",
+            )
+            self.assertRegex(paths_err_text, r"seções=\[[^\]]+\]")
+            self.assertIn("unified_release_packaging.py --generate --check", paths_err_text)
 
         # 5. Repositório git sintético: alteração não commitada em `[dev-dependencies]` vs. build.
         with tempfile.TemporaryDirectory() as tmp_repo_str:
@@ -1767,6 +2002,209 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             self.assertIn("escopo=dev-dependencies", diag_lines[0])
             self.assertIn("[dev-dependencies]", diag_lines[0])
             self.assertIn("fail-closed", diag_lines[0])
+
+    def test_python_sdk_drift_check_paths_fails_closed(self) -> None:
+        """Falha se alterações em `packaging/core/sdk/arkhe_sdk.py` sem ressincronização passarem por `--check-paths`."""
+        target_rel = "packaging/core/sdk/arkhe_sdk.py"
+
+        # 1. Cobertura explícita no filtro `files:` do hook `unified-release-manifest-check`.
+        hook_fields = _load_precommit_hook_fields(PRECOMMIT_HOOK_ID)
+        self.assertIsNotNone(hook_fields)
+        if hook_fields is None:
+            self.fail(f"Hook `{PRECOMMIT_HOOK_ID}` ausente em `.pre-commit-config.yaml`.")
+        files_regex = hook_fields.get("files", "")
+        self.assertIsNotNone(
+            re.compile(files_regex).search(target_rel),
+            msg=(
+                f"O filtro `files:` do hook `{PRECOMMIT_HOOK_ID}` em `.pre-commit-config.yaml` "
+                f"deve cobrir `{target_rel}`."
+            ),
+        )
+
+        # 2. O manifesto canônico do repositório deve estar sincronizado com `packaging/core/sdk/arkhe_sdk.py`.
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+        sync_stderr = io.StringIO()
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(sync_stderr),
+        ):
+            rc_sync = unified.main(["--check-paths", target_rel])
+        self.assertEqual(
+            rc_sync,
+            0,
+            msg=(
+                f"`unified_release_packaging.py --check-paths {target_rel}` falhou "
+                f"(exit={rc_sync}); ressincronize `config/release-manifest.json`:\n"
+                f"{sync_stderr.getvalue()}"
+            ),
+        )
+
+        # 3. Mutação de SHA-256 em `packaging/core/sdk/arkhe_sdk.py` sem ressincronização deve
+        # ser rejeitada fail-closed por `check_manifest_paths` e pela CLI `--check-paths`
+        # com `[RELEASE_MANIFEST_SHA256_MISMATCH]` e família `sdks`.
+        manifest = _load_manifest()
+        drifted = copy.deepcopy(manifest)
+        mutated_families: list[str] = []
+        for iface in drifted["interfaces"]:
+            for art in iface.get("artifacts", []):
+                if art.get("path") == target_rel:
+                    orig = art["sha256"]
+                    art["sha256"] = ("f" if orig[0] != "f" else "e") + orig[1:]
+                    mutated_families.append(iface["family"])
+        self.assertEqual(
+            mutated_families,
+            ["sdks"],
+            msg=f"`{target_rel}` deve estar rastreado na família `sdks`.",
+        )
+
+        path_check = unified.check_manifest_paths([target_rel], drifted, root=ROOT)
+        self.assertFalse(path_check.ok)
+        self.assertIn(ERR_RELEASE_MANIFEST_SHA256_MISMATCH, path_check.error_codes)
+        path_mismatches = [
+            err for err in path_check.errors if f"[{ERR_RELEASE_MANIFEST_SHA256_MISMATCH}]" in err
+        ]
+        self.assertEqual(len(path_mismatches), 1, msg="\n".join(path_mismatches))
+        self.assertIn(target_rel, path_mismatches[0])
+        self.assertIn("família=sdks", path_mismatches[0])
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            drifted_manifest_path = Path(tmp_dir) / "drifted-sdk-manifest.json"
+            drifted_manifest_path.write_text(
+                json.dumps(drifted, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            paths_stderr = io.StringIO()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(paths_stderr),
+            ):
+                rc_paths = unified.main(
+                    [
+                        "--manifest",
+                        str(drifted_manifest_path),
+                        "--check-paths",
+                        target_rel,
+                    ]
+                )
+            self.assertEqual(rc_paths, 1)
+            paths_err_text = paths_stderr.getvalue()
+            self.assertIn(f"[{ERR_RELEASE_MANIFEST_SHA256_MISMATCH}]", paths_err_text)
+            self.assertIn(target_rel, paths_err_text)
+            self.assertIn("família=sdks", paths_err_text)
+            self.assertIn("Diagnóstico de drift", paths_err_text)
+            self.assertIn("fail-closed", paths_err_text)
+            self.assertIn("unified_release_packaging.py --generate --check", paths_err_text)
+
+    def test_fast_check_paths_job_has_dedicated_concurrency_and_no_heavy_dependencies(
+        self,
+    ) -> None:
+        """Falha se o manifesto estiver dessincronizado ou se `--check-paths` não rodar em job rápido dedicado."""
+        # 1. `config/release-manifest.json` deve estar sincronizado com os 31 artefatos rastreados.
+        manifest = _load_manifest()
+        verification = verify_release_manifest_checksums(
+            manifest, root=ROOT, require_smoke_pass=True
+        )
+        self.assertTrue(
+            verification.ok,
+            msg="Manifesto de release dessincronizado:\n" + "\n".join(verification.errors),
+        )
+        self.assertEqual(
+            verification.checked_artifacts,
+            31,
+            msg="Manifesto de release deve cobrir os 31 artefatos rastreados.",
+        )
+
+        # 2. `.github/workflows/governance-meta-gate.yml` deve isolar `--check-paths` em job leve
+        # dedicado com `concurrency` próprio e sem `needs:` em jobs pesados.
+        workflow_path = ROOT / GOVERNANCE_META_GATE_WORKFLOW_REL
+        self.assertTrue(workflow_path.is_file(), msg=f"Workflow ausente: {workflow_path}")
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+        fast_job_errors = _validate_fast_check_paths_job(workflow_text)
+        self.assertEqual(
+            fast_job_errors,
+            [],
+            msg=(
+                f"`{GOVERNANCE_META_GATE_WORKFLOW_REL}` deve executar `--check-paths` em job "
+                "dedicado com `concurrency` próprio e sem depender de jobs pesados:\n"
+                + "\n".join(fast_job_errors)
+            ),
+        )
+
+        # 3. Controles negativos anti-vacuidade:
+        # 3a. Adicionar dependência `needs:` em job pesado deve falhar.
+        dependent_workflow = (
+            "name: synthetic-dependent\n"
+            "on:\n"
+            "  pull_request:\n"
+            "concurrency:\n"
+            "  group: ${{ github.workflow }}-${{ github.ref }}\n"
+            "  cancel-in-progress: true\n"
+            "jobs:\n"
+            "  release-manifest-fast-gate:\n"
+            "    needs: [governance-meta-gate]\n"
+            "    concurrency:\n"
+            "      group: ${{ github.workflow }}-fast-${{ github.ref }}\n"
+            "      cancel-in-progress: true\n"
+            "    steps:\n"
+            "      - name: Fast check\n"
+            "        run: |\n"
+            f"          python3 {UNIFIED_RELEASE_PACKAGING_SCRIPT_REL} --check-paths foo\n"
+            f"          echo 'python3 {UNIFIED_RELEASE_PACKAGING_SCRIPT_REL} --generate --check'\n"
+        )
+        dep_errors = _validate_fast_check_paths_job(dependent_workflow)
+        self.assertTrue(
+            any("needs:" in err for err in dep_errors),
+            msg=f"Esperava rejeição de `needs:` no job rápido; obtido: {dep_errors}",
+        )
+
+        # 3b. Omitir `concurrency` dedicado no job rápido deve falhar.
+        no_conc_workflow = (
+            "name: synthetic-no-conc\n"
+            "on:\n"
+            "  pull_request:\n"
+            "concurrency:\n"
+            "  group: ${{ github.workflow }}-${{ github.ref }}\n"
+            "  cancel-in-progress: true\n"
+            "jobs:\n"
+            "  release-manifest-fast-gate:\n"
+            "    steps:\n"
+            "      - name: Fast check\n"
+            "        run: |\n"
+            f"          python3 {UNIFIED_RELEASE_PACKAGING_SCRIPT_REL} --check-paths foo\n"
+            f"          echo 'python3 {UNIFIED_RELEASE_PACKAGING_SCRIPT_REL} --generate --check'\n"
+        )
+        no_conc_errors = _validate_fast_check_paths_job(no_conc_workflow)
+        self.assertTrue(
+            any("concurrency.group" in err for err in no_conc_errors),
+            msg=f"Esperava rejeição de ausência de `concurrency` dedicado; obtido: {no_conc_errors}",
+        )
+
+        # 3c. Misturar etapa pesada (`python3 -m unittest`) no mesmo job rápido deve falhar.
+        heavy_mixed_workflow = (
+            "name: synthetic-heavy\n"
+            "on:\n"
+            "  pull_request:\n"
+            "concurrency:\n"
+            "  group: ${{ github.workflow }}-${{ github.ref }}\n"
+            "  cancel-in-progress: true\n"
+            "jobs:\n"
+            "  release-manifest-fast-gate:\n"
+            "    concurrency:\n"
+            "      group: ${{ github.workflow }}-fast-${{ github.ref }}\n"
+            "      cancel-in-progress: true\n"
+            "    steps:\n"
+            "      - name: Fast check\n"
+            "        run: |\n"
+            f"          python3 {UNIFIED_RELEASE_PACKAGING_SCRIPT_REL} --check-paths foo\n"
+            f"          echo 'python3 {UNIFIED_RELEASE_PACKAGING_SCRIPT_REL} --generate --check'\n"
+            "      - name: Heavy tests\n"
+            "        run: python3 -m unittest discover -s scripts/tests\n"
+        )
+        heavy_errors = _validate_fast_check_paths_job(heavy_mixed_workflow)
+        self.assertTrue(
+            any("etapas pesadas" in err for err in heavy_errors),
+            msg=f"Esperava rejeição de etapa pesada no job rápido; obtido: {heavy_errors}",
+        )
 
 
 if __name__ == "__main__":

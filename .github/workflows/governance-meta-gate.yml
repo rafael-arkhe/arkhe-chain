@@ -17,13 +17,53 @@ permissions:
   contents: read
 
 jobs:
+  release-manifest-fast-gate:
+    name: release-manifest-fast-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    concurrency:
+      group: ${{ github.workflow }}-release-manifest-fast-gate-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Fast fail-closed check for release-manifest tracked paths (--check-paths)
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_REF}" ] && git rev-parse --verify "origin/${PR_BASE_REF}" >/dev/null 2>&1; then
+            mapfile -t changed_paths < <(git diff --name-only "origin/${PR_BASE_REF}...HEAD")
+          else
+            mapfile -t changed_paths < <(git diff --name-only HEAD~1 HEAD 2>/dev/null || true)
+          fi
+          if [ "${#changed_paths[@]}" -gt 0 ]; then
+            if ! python3 scripts/unified_release_packaging.py --check-paths "${changed_paths[@]}"; then
+              echo "::error::Arquivo(s) rastreado(s) por config/release-manifest.json alterado(s) sem ressincronização. Execute: python3 scripts/unified_release_packaging.py --generate --check" >&2
+              exit 1
+            fi
+          fi
+
   governance-meta-gate:
     name: governance-contracts-and-drift-meta-gate
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+    concurrency:
+      group: ${{ github.workflow }}-governance-meta-gate-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:

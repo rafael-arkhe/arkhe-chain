@@ -2553,3 +2553,44 @@ def test_self_reference_envelope_strict_lineage_format_and_validate_transition()
     )
     with pytest.raises(SelfReferenceViolationError, match="self_reference_cross_instance_cycle"):
         aba_cycle.validate(max_depth=MAX_SELF_REFERENCE_DEPTH)
+
+
+@pytest.mark.parametrize(
+    ("bad_hex", "expected_len"),
+    [
+        ("aa" + (" " * 60) + "bb", 64),
+        ("aa" + ("\t" * 60) + "bb", 64),
+        ("aa" + ("\n" * 60) + "bb", 64),
+        ("0xaa" + (" " * 60) + "bb", 64),
+        ("A" * 64, 64),
+        ("aa" + (" " * 124) + "bb", 128),
+        ("aa" + ("\t" * 124) + "bb", 128),
+        ("aa" + ("\n" * 124) + "bb", 128),
+        ("A" * 128, 128),
+    ],
+)
+def test_graduated_response_is_hex_len_rejects_whitespace_and_uppercase(
+    bad_hex: str, expected_len: int
+) -> None:
+    """Validador _is_hex_len de metacognition.graduated_response deve rejeitar whitespace interno e maiúsculas."""
+    from arkhe_runtime.metacognition.graduated_response import _is_hex_len
+
+    assert _is_hex_len(bad_hex, expected_len) is False
+
+
+@pytest.mark.parametrize(
+    "bad_hex",
+    [
+        "0x" + "aa" + (" " * 60) + "bb",
+        "0x" + "aa\t" + ("0" * 60) + "bb",
+        "aa" + (" " * 60) + "bb",
+        "a" * 64,
+    ],
+)
+def test_teleology_verified_barrier_receipt_hash_rejects_whitespace_bypass(bad_hex: str) -> None:
+    """Fail-closed: _validate_verified_barrier_receipt_hash rejeita whitespace interno e ausência de 0x."""
+    from arkhe_runtime.teleology.evaluator import _validate_verified_barrier_receipt_hash
+
+    assert _validate_verified_barrier_receipt_hash("0x" + ("a" * 64)) == "0x" + ("a" * 64)
+    with pytest.raises(ValueError):
+        _validate_verified_barrier_receipt_hash(bad_hex)

@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -9,7 +10,11 @@ use arkhe_inference_router::{
     verify_prepared_async, AttestationProof, RoutedInferenceEnvelope, RouterPersistedState,
     RoutingError, SemanticInferenceRouter,
 };
-use arkhe_p2p_guard::{P2pGuardPolicy, PeerAdmissionPolicy};
+use arkhe_p2p_guard::{
+    BroadcastRevocationBroadcaster, DenyAllQuarantineStore, GuardAdmissionPolicy, P2pGuardPolicy,
+    PeerAdmissionPolicy, PeerQuarantineManager, QuarantineDecision, QuarantineError,
+    QuarantinePolicy, RevocationBroadcaster, RevocationSignal, ViolationKind,
+};
 use arkhe_spice::{InferenceChain, InferenceStepNode};
 use libp2p_core::multiaddr::Protocol;
 use libp2p_core::Multiaddr;
@@ -20,12 +25,18 @@ use std::collections::HashMap;
 use tokio::sync::{oneshot, Mutex as AsyncMutex, Semaphore};
 
 use crate::health::OmniNodeHealthMonitor;
+use crate::kya_handshake::{
+    PeerAdmissionVerifier, PeerHandshakeCredentials, PeerHandshakeError, VerifiedPeerAdmission,
+};
 use crate::libp2p_transport::{
     serve_libp2p_until_with_health, serve_libp2p_with_health_and_shutdown,
 };
 use crate::storage::{ChunkStorage, PersistedReplayNonce, PersistedStepRecord};
+use crate::transport_route::{
+    ActiveRouteTracker, RouteTelemetrySnapshot, TransportAntiDowngradePolicy,
+};
 
-pub use crate::libp2p_transport::{send_request, OMNINODE_RPC_PROTOCOL};
+pub use crate::libp2p_transport::{send_request, send_request_with_overlay, OMNINODE_RPC_PROTOCOL};
 
 /// Limite máximo de bytes por frame CBOR de requisição recebida via `libp2p`.
 pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
@@ -221,6 +232,10 @@ pub enum OmniNodeRequest {
     },
     /// Consulta o estado atual da `InferenceChain`.
     ChainStatus,
+    /// Executa o handshake P0 de admissão autenticando DID/assinatura, Mandate monotônico e BSL v1.0.
+    PeerHandshake {
+        credentials: Box<PeerHandshakeCredentials>,
+    },
 }
 
 /// Respostas retornadas pelo servidor TCP assíncrono do `omninode`.
@@ -239,6 +254,9 @@ pub enum OmniNodeResponse {
         inference_root: Digest32,
         chain_len: usize,
     },
+    HandshakeAdmitted {
+        admission: VerifiedPeerAdmission,
+    },
     Error {
         message: String,
     },
@@ -250,8 +268,16 @@ pub struct OmniNodeServer {
     pub storage: ChunkStorage,
     pub port: u16,
     listen_addr: Multiaddr,
+    webtransport_addr: Option<SocketAddr>,
+    transport_policy: TransportAntiDowngradePolicy,
+    route_tracker: Arc<ActiveRouteTracker>,
     identity: Keypair,
+    inner_admission_policy: Arc<dyn PeerAdmissionPolicy>,
     admission_policy: Arc<dyn PeerAdmissionPolicy>,
+    quarantine_manager: Arc<PeerQuarantineManager>,
+    revocation_broadcaster: Arc<BroadcastRevocationBroadcaster>,
+    handshake_verifier: Option<Arc<dyn PeerAdmissionVerifier>>,
+    verified_peers: Arc<RwLock<HashMap<PeerId, VerifiedPeerAdmission>>>,
     guard_policy: P2pGuardPolicy,
     router: Arc<RwLock<SemanticInferenceRouter>>,
     commit_mutex: Arc<AsyncMutex<()>>,
@@ -321,13 +347,49 @@ impl OmniNodeServer {
             })
             .unwrap_or(0);
 
+        let revocation_broadcaster = Arc::new(BroadcastRevocationBroadcaster::default());
+        let broadcaster_trait: Arc<dyn RevocationBroadcaster> =
+            Arc::clone(&revocation_broadcaster) as Arc<dyn RevocationBroadcaster>;
+        let quarantine_manager = Arc::new(
+            PeerQuarantineManager::new(
+                guard_policy.quarantine,
+                storage.quarantine_store(),
+                Arc::clone(&broadcaster_trait),
+            )
+            .unwrap_or_else(|err| {
+                tracing::error!(
+                    service = "omninode",
+                    error = %err,
+                    "Política de quarentena inválida; ativando modo fail-closed (DenyAllQuarantineStore)"
+                );
+                PeerQuarantineManager::new(
+                    QuarantinePolicy::default(),
+                    Arc::new(DenyAllQuarantineStore),
+                    broadcaster_trait,
+                )
+                .expect("QuarantinePolicy::default() é sempre válida")
+            }),
+        );
+        let guarded_admission: Arc<dyn PeerAdmissionPolicy> = Arc::new(GuardAdmissionPolicy::new(
+            Arc::clone(&admission_policy),
+            Arc::clone(&quarantine_manager),
+        ));
+
         Self {
             node_id: format!("omninode-{peer_id}"),
             storage,
             port,
             listen_addr,
+            webtransport_addr: None,
+            transport_policy: TransportAntiDowngradePolicy::strict(),
+            route_tracker: Arc::new(ActiveRouteTracker::new()),
             identity,
-            admission_policy,
+            inner_admission_policy: admission_policy,
+            admission_policy: guarded_admission,
+            quarantine_manager,
+            revocation_broadcaster,
+            handshake_verifier: None,
+            verified_peers: Arc::new(RwLock::new(HashMap::new())),
             guard_policy,
             router: Arc::new(RwLock::new(router)),
             commit_mutex: Arc::new(AsyncMutex::new(())),
@@ -371,9 +433,165 @@ impl OmniNodeServer {
         &self.listen_addr
     }
 
-    /// Retorna a política fail-closed de admissão de pares.
+    /// Configura opcionalmente o endereço UDP de escuta `WebTransport` (HTTP/3 + QUIC + certhash Ed25519).
+    pub fn with_webtransport_addr(mut self, addr: Option<SocketAddr>) -> Self {
+        self.webtransport_addr = addr;
+        self
+    }
+
+    /// Configura a política anti-downgrade fail-closed de transporte do `OmniNodeServer`.
+    pub fn with_transport_policy(mut self, policy: TransportAntiDowngradePolicy) -> Self {
+        self.transport_policy = policy;
+        self
+    }
+
+    /// Retorna o endereço UDP configurado para o listener `WebTransport`, se habilitado.
+    pub fn webtransport_addr(&self) -> Option<SocketAddr> {
+        self.webtransport_addr
+    }
+
+    /// Retorna a política anti-downgrade fail-closed vigente neste servidor.
+    pub fn transport_policy(&self) -> &TransportAntiDowngradePolicy {
+        &self.transport_policy
+    }
+
+    /// Retorna o rastreador concorrente de telemetria honesta de rotas ativas.
+    pub fn route_tracker(&self) -> Arc<ActiveRouteTracker> {
+        Arc::clone(&self.route_tracker)
+    }
+
+    /// Retorna o snapshot determinístico de telemetria honesta de rota ativa (consumo P6).
+    pub fn route_telemetry_snapshot(&self) -> RouteTelemetrySnapshot {
+        self.route_tracker.snapshot()
+    }
+
+    /// Retorna a política fail-closed de admissão de pares (composta com quarentena persistente).
     pub fn admission_policy(&self) -> Arc<dyn PeerAdmissionPolicy> {
         Arc::clone(&self.admission_policy)
+    }
+
+    /// Substitui o gerenciador de quarentena persistente (ex.: relógio determinístico ou
+    /// emissor de revogação customizado em testes) e recompõe o [`GuardAdmissionPolicy`].
+    pub fn with_quarantine_manager(mut self, manager: Arc<PeerQuarantineManager>) -> Self {
+        self.admission_policy = Arc::new(GuardAdmissionPolicy::new(
+            Arc::clone(&self.inner_admission_policy),
+            Arc::clone(&manager),
+        ));
+        self.quarantine_manager = manager;
+        self
+    }
+
+    /// Retorna o gerenciador de quarentena persistente acoplado ao `OmniNodeServer`.
+    pub fn quarantine_manager(&self) -> Arc<PeerQuarantineManager> {
+        Arc::clone(&self.quarantine_manager)
+    }
+
+    /// Inscreve um consumidor de status/governança para receber [`RevocationSignal`]
+    /// emitido sempre que um peer entra em quarentena persistente (`P2P-AC26`).
+    pub fn subscribe_revocation_signals(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<RevocationSignal> {
+        self.revocation_broadcaster.subscribe()
+    }
+
+    /// Registra uma violação P2P para `peer_id` no [`PeerQuarantineManager`] persistente.
+    pub fn record_peer_violation(
+        &self,
+        peer_id: &PeerId,
+        kind: ViolationKind,
+    ) -> Result<QuarantineDecision, QuarantineError> {
+        self.quarantine_manager
+            .record_violation(&peer_id.to_string(), kind)
+    }
+
+    /// Revoga imediatamente a admissão de handshake KYA em memória para `peer_id`.
+    pub fn revoke_peer_handshake(&self, peer_id: &PeerId) {
+        if let Ok(mut guard) = self.verified_peers.write() {
+            guard.remove(peer_id);
+        }
+    }
+
+    /// Acopla um verificador P0 fail-closed de handshake KYA/BSL ao `OmniNodeServer`.
+    ///
+    /// Quando configurado, nenhum peer pode executar chamadas RPC (`PreviewNextRoot`,
+    /// `RouteInference`, `ChainStatus`) ou leituras de chunks antes de concluir
+    /// `OmniNodeRequest::PeerHandshake` com credenciais válidas e dentro da janela temporal.
+    pub fn with_handshake_verifier(mut self, verifier: Arc<dyn PeerAdmissionVerifier>) -> Self {
+        self.handshake_verifier = Some(verifier);
+        self
+    }
+
+    /// Indica se o verificador P0 de handshake KYA/BSL está acoplado a este servidor.
+    pub fn has_handshake_verifier(&self) -> bool {
+        self.handshake_verifier.is_some()
+    }
+
+    /// Executa a verificação P0 fail-closed de handshake KYA/BSL para `peer_id`.
+    ///
+    /// Em caso de sucesso, registra a admissão com janela limitada por `expires_at_unix_secs`.
+    /// Em caso de falha, remove qualquer admissão anterior de `peer_id` (fail-closed).
+    pub fn verify_peer_handshake(
+        &self,
+        peer_id: &PeerId,
+        credentials: &PeerHandshakeCredentials,
+    ) -> Result<VerifiedPeerAdmission, PeerHandshakeError> {
+        let Some(verifier) = &self.handshake_verifier else {
+            return Err(PeerHandshakeError::VerifierNotConfigured);
+        };
+        match verifier.verify_peer_handshake(peer_id, credentials) {
+            Ok(admission) => {
+                if let Ok(mut guard) = self.verified_peers.write() {
+                    guard.insert(*peer_id, admission.clone());
+                }
+                Ok(admission)
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.verified_peers.write() {
+                    guard.remove(peer_id);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Verifica se `peer_id` possui handshake P0 KYA/BSL ativo e não expirado.
+    pub fn check_peer_handshake_admission(
+        &self,
+        peer_id: &PeerId,
+    ) -> Result<(), PeerHandshakeError> {
+        let Some(verifier) = &self.handshake_verifier else {
+            return Ok(());
+        };
+        let now = verifier.current_unix_secs();
+        let expired_at = {
+            let Ok(guard) = self.verified_peers.read() else {
+                return Err(PeerHandshakeError::HandshakeRequired {
+                    peer_id: peer_id.to_string(),
+                });
+            };
+            match guard.get(peer_id) {
+                None => {
+                    return Err(PeerHandshakeError::HandshakeRequired {
+                        peer_id: peer_id.to_string(),
+                    });
+                }
+                Some(admission) if now >= admission.expires_at_unix_secs => {
+                    Some(admission.expires_at_unix_secs)
+                }
+                Some(_) => None,
+            }
+        };
+        if let Some(expired_at) = expired_at {
+            if let Ok(mut guard) = self.verified_peers.write() {
+                guard.remove(peer_id);
+            }
+            return Err(PeerHandshakeError::AdmissionExpired {
+                peer_id: peer_id.to_string(),
+                expired_at,
+                now,
+            });
+        }
+        Ok(())
     }
 
     /// Retorna a política P2P (`connection_limits`, rate limiting e worker pool).
@@ -430,6 +648,7 @@ impl OmniNodeServer {
             OmniNodeRequest::PreviewNextRoot { .. } => "preview_next_root",
             OmniNodeRequest::RouteInference { .. } => "route_inference",
             OmniNodeRequest::ChainStatus => "chain_status",
+            OmniNodeRequest::PeerHandshake { .. } => "peer_handshake",
         };
         let response = self.handle_request_inner(request).await;
         Self::record_omninode_metrics(
@@ -585,6 +804,11 @@ impl OmniNodeServer {
                     chain_len,
                 }
             }
+            OmniNodeRequest::PeerHandshake { .. } => OmniNodeResponse::Error {
+                message:
+                    "PeerHandshake exige autenticação de PeerId no transporte libp2p (fail-closed)"
+                        .to_string(),
+            },
         }
     }
 

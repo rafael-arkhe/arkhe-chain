@@ -410,5 +410,15 @@ mod tests {
             err.to_string().contains("unknown field"),
             "erro esperado de campo desconhecido em AfirVerificationReport: {err}"
         );
+
+        // 4. Colisão Unicode NFC de chaves em AfirReceipt deve ser rejeitada pelo parser estrito F0.1
+        let nfc_dup_receipt_json =
+            append_json_object_field(&receipt_json, r#""caf\u00e9":1,"cafe\u0301":2"#);
+        let err = verify_afir_receipt_json(&nfc_dup_receipt_json, &trusted_keys_json)
+            .expect_err("verify_afir_receipt_json deve rejeitar colisão Unicode NFC no recibo");
+        assert!(
+            err.contains("chave JSON duplicada rejeitada em modo estrito"),
+            "erro esperado de colisão NFC em modo estrito no recibo: {err}"
+        );
     }
 }

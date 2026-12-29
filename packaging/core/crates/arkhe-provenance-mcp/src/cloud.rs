@@ -445,7 +445,7 @@ pub async fn mint_caller_token_http(
     State(state): State<AppState>,
     scoped_caller: crate::ScopedCaller<crate::AuthenticatedAny>,
     headers: HeaderMap,
-    Json(req): Json<MintTokenRequest>,
+    crate::http_error::StrictJson(req): crate::http_error::StrictJson<MintTokenRequest>,
 ) -> axum::response::Response {
     let locale = crate::http_error::resolve_locale(&headers);
     let traceparent = resolve_traceparent(&headers);
@@ -982,7 +982,7 @@ pub fn spawn_revocation_pruner(
 pub async fn revoke_token_http(
     State(state): State<AppState>,
     scoped_caller: Result<crate::ScopedCaller<crate::KeysManage>, crate::http_error::HttpApiError>,
-    Json(req): Json<RevokeRequest>,
+    crate::http_error::StrictJson(req): crate::http_error::StrictJson<RevokeRequest>,
 ) -> axum::response::Response {
     let Some(revocations) = &state.cloud.revocations else {
         return (
@@ -1274,21 +1274,22 @@ pub async fn stripe_webhook_http(
             .into_response();
     }
     let payload_sha256 = hex::encode(Sha256::digest(&body));
-    let raw_json: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(err) => {
-            state
-                .cloud
-                .metrics
-                .webhook_rejected
-                .fetch_add(1, Ordering::Relaxed);
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("payload de webhook do Stripe inválido: {err}")})),
-            )
-                .into_response();
-        }
-    };
+    let raw_json: serde_json::Value =
+        match arkhe_verify_core::parse_json_value_no_duplicate_keys(&body) {
+            Ok(v) => v,
+            Err(err) => {
+                state
+                    .cloud
+                    .metrics
+                    .webhook_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": format!("payload de webhook do Stripe inválido: {err}")})),
+                )
+                    .into_response();
+            }
+        };
     let mut event = match arkhe_platform::StripeBillingWebhookEvent::parse(&raw_json) {
         Ok(ev) => ev,
         Err(err) => {

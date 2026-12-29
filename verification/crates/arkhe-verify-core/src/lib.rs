@@ -128,3 +128,152 @@ pub mod types;
 pub mod verification;
 #[cfg(feature = "full")]
 pub mod zkagent;
+
+/// Erro retornado pelo parser JSON estrito sem chaves duplicadas.
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StrictJsonParseError {
+    DuplicateKey(String),
+    Syntax(String),
+}
+
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+impl std::fmt::Display for StrictJsonParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DuplicateKey(msg) | Self::Syntax(msg) => f.write_str(msg),
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+impl std::error::Error for StrictJsonParseError {}
+
+/// Faz parsing estrito de bytes JSON em `serde_json::Value`, rejeitando
+/// qualquer objeto com chaves duplicadas em qualquer profundidade (V-01 / RFC 7515 §4).
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+pub fn parse_json_value_no_duplicate_keys(
+    bytes: &[u8],
+) -> Result<serde_json::Value, StrictJsonParseError> {
+    use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    const DUPLICATE_KEY_SENTINEL: &str = "arkhe_duplicate_json_key:";
+
+    struct NoDuplicateKeysValue(serde_json::Value);
+
+    impl<'de> Deserialize<'de> for NoDuplicateKeysValue {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct StrictValueVisitor;
+
+            impl<'de> Visitor<'de> for StrictValueVisitor {
+                type Value = NoDuplicateKeysValue;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a valid JSON value without duplicate object keys")
+                }
+
+                fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                    Ok(NoDuplicateKeysValue(serde_json::Value::Bool(v)))
+                }
+
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(NoDuplicateKeysValue(serde_json::Value::Number(v.into())))
+                }
+
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(NoDuplicateKeysValue(serde_json::Value::Number(v.into())))
+                }
+
+                fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                    serde_json::Number::from_f64(v)
+                        .map(|n| NoDuplicateKeysValue(serde_json::Value::Number(n)))
+                        .ok_or_else(|| E::custom("non-finite floating point number"))
+                }
+
+                fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(NoDuplicateKeysValue(serde_json::Value::String(
+                        v.to_owned(),
+                    )))
+                }
+
+                fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(NoDuplicateKeysValue(serde_json::Value::String(v)))
+                }
+
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(NoDuplicateKeysValue(serde_json::Value::Null))
+                }
+
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(NoDuplicateKeysValue(serde_json::Value::Null))
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut items = Vec::new();
+                    while let Some(item) = seq.next_element::<NoDuplicateKeysValue>()? {
+                        items.push(item.0);
+                    }
+                    Ok(NoDuplicateKeysValue(serde_json::Value::Array(items)))
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut out = serde_json::Map::new();
+                    while let Some((key, value)) =
+                        map.next_entry::<String, NoDuplicateKeysValue>()?
+                    {
+                        if out.contains_key(&key) {
+                            return Err(de::Error::custom(format!(
+                                "{DUPLICATE_KEY_SENTINEL}duplicate JSON object key {key:?}"
+                            )));
+                        }
+                        out.insert(key, value.0);
+                    }
+                    Ok(NoDuplicateKeysValue(serde_json::Value::Object(out)))
+                }
+            }
+
+            deserializer.deserialize_any(StrictValueVisitor)
+        }
+    }
+
+    serde_json::from_slice::<NoDuplicateKeysValue>(bytes)
+        .map(|wrapped| wrapped.0)
+        .map_err(|e| {
+            let msg = e.to_string();
+            if e.is_data() {
+                if let Some(stripped) = msg.strip_prefix(DUPLICATE_KEY_SENTINEL) {
+                    return StrictJsonParseError::DuplicateKey(stripped.to_owned());
+                }
+            }
+            StrictJsonParseError::Syntax(msg)
+        })
+}
+
+/// Wrapper `&str` para [`parse_json_value_no_duplicate_keys`].
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+pub fn parse_json_str_no_duplicate_keys(
+    s: &str,
+) -> Result<serde_json::Value, StrictJsonParseError> {
+    parse_json_value_no_duplicate_keys(s.as_bytes())
+}

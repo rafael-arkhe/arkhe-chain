@@ -344,10 +344,16 @@ fn main() -> Result<(), String> {
         let hardware_driver: Arc<dyn HardwareEStopDriver> =
             if let Some(gpio_path) = args.estop_gpio.clone() {
                 let sink = Arc::new(arkhe_gate::FileHardwareStopSink::gpio(gpio_path, true));
-                Arc::new(CompositeHardwareEStopDriver::new(ethercat_driver, sink))
+                Arc::new(CompositeHardwareEStopDriver::try_new(
+                    ethercat_driver,
+                    sink,
+                )?)
             } else if let Some(estop_path) = args.estop_file.clone() {
                 let sink = Arc::new(arkhe_gate::FileHardwareStopSink::new(estop_path));
-                Arc::new(CompositeHardwareEStopDriver::new(ethercat_driver, sink))
+                Arc::new(CompositeHardwareEStopDriver::try_new(
+                    ethercat_driver,
+                    sink,
+                )?)
             } else {
                 ethercat_driver
             };

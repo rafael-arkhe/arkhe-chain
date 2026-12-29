@@ -63,7 +63,7 @@ class _SyncDebugArbiter:
     def _get_cuda_mode(self) -> int | str:
         try:
             return torch.cuda.get_sync_debug_mode()
-        except RuntimeError:
+        except (RuntimeError, AssertionError):
             if torch.cuda.is_available():
                 raise
             return "default"
@@ -71,7 +71,7 @@ class _SyncDebugArbiter:
     def _set_cuda_mode(self, mode: int | str) -> None:
         try:
             torch.cuda.set_sync_debug_mode(mode)
-        except RuntimeError:
+        except (RuntimeError, AssertionError):
             if torch.cuda.is_available():
                 raise
 

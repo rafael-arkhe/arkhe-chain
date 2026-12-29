@@ -30,7 +30,11 @@ from arkhe_runtime.arch_expressivity_contract import (
     validate_arch_expressivity_declaration,
 )
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes
-from arkhe_runtime.f01_jcs_core import F01JcsCanonicalizationError, strict_json_loads
+from arkhe_runtime.f01_jcs_core import (
+    F01JcsCanonicalizationError,
+    is_strict_hex,
+    strict_json_loads,
+)
 from arkhe_runtime.independent_assurance import AssuranceGateStatus
 from arkhe_runtime.model_artifact_manifest import (
     ALLOWED_AGENCY_THRESHOLDS,
@@ -269,9 +273,14 @@ class ModelPassportValidationError(ModelArtifactManifestError):
         *,
         reason: str = REASON_INVALID_MODEL_PASSPORT,
         reasons: tuple[str, ...] | None = None,
-        invariant: str = MODEL_ARTIFACT_INVARIANT,
+        invariant: str | None = MODEL_ARTIFACT_INVARIANT,
     ) -> None:
-        super().__init__(message, reason=reason, invariant=invariant)
+        resolved_invariant = (
+            invariant.strip()
+            if isinstance(invariant, str) and invariant.strip()
+            else MODEL_ARTIFACT_INVARIANT
+        )
+        super().__init__(message, reason=reason, invariant=resolved_invariant)
         self.reasons = reasons if reasons is not None else (reason,)
 
 
@@ -594,14 +603,7 @@ def _require_non_zero_hex(value: Any, field_name: str, *, length: int = 64) -> s
             f"Campo '{field_name}' deve ser hexadecimal não nulo de {length} caracteres.",
             reason=f"invalid_{field_name}",
         )
-    try:
-        raw = bytes.fromhex(cleaned)
-    except ValueError as exc:
-        raise ModelPassportValidationError(
-            f"Campo '{field_name}' contém bytes hexadecimais inválidos.",
-            reason=f"invalid_{field_name}",
-        ) from exc
-    if len(raw) * 2 != length:
+    if not is_strict_hex(cleaned, length=length, lowercase_only=True):
         raise ModelPassportValidationError(
             f"Campo '{field_name}' contém bytes hexadecimais inválidos.",
             reason=f"invalid_{field_name}",
@@ -1186,7 +1188,7 @@ def validate_model_passport(
         raise ModelPassportValidationError(
             str(exc),
             reason=exc.reason,
-            invariant=exc.invariant,
+            invariant=exc.invariant or "ARCH-G1",
         ) from exc
     if parsed_expressivity is ExpressivityClass.OUT_OF_CLASS:
         raise ModelPassportValidationError(

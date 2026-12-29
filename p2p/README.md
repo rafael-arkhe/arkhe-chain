@@ -31,6 +31,6 @@ O framework AGI-P2P integrado materializa uma **pilha de verificação em profun
 - `services/`: nós autônomos OmniNode e Hyperspace, relay Petals
 - `contracts/`: contratos Solidity para atestação e liquidação
 - `mobile/`: ArkheOS Mobile (Android app Kotlin + bridge Rust JNI)
-- `packages/`: `mcp-server`, `sdk-ts`, `omninode-client-js`
+- `packages/`: `mcp-server`, `sdk-ts`, `omninode-client-js`, `p2p-browser-sdk`
 - `docs/`: documentação arquitetural (ADRs migrados para [`docs/adr/README.md`](../docs/adr/README.md), `ADR-014` a `ADR-017`)
 - `tests/`: testes e2e e fixtures

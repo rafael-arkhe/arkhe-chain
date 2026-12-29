@@ -42,6 +42,7 @@ from arkhe_runtime.experiment_contract import (
     jcs_canonical_bytes,
     sha256_jcs_canonical,
 )
+from arkhe_runtime.f01_jcs_core import decode_strict_hex_bytes, is_strict_hex
 
 AACA_GATES_SCHEMA_VERSION: str = "arkhe.aaca.gates.v1"
 AACA_GATE_EVIDENCE_SIGNATURE_DOMAIN: bytes = b"ARKHE:AACA:GATE-EVIDENCE:v1\x00"
@@ -107,13 +108,11 @@ def _require_non_empty_str(value: Any, field_name: str, *, invariant: str = "AAC
 
 
 def _is_valid_hex(value: Any, length: int, *, disallow_all_zero: bool = False) -> bool:
-    if not isinstance(value, str) or len(value) != length or value != value.lower():
+    if length <= 0 or (length % 2) != 0:
         return False
-    try:
-        raw = bytes.fromhex(value)
-    except ValueError:
+    if not is_strict_hex(value, expected_len=length, lowercase_only=True):
         return False
-    if disallow_all_zero and not any(raw):
+    if disallow_all_zero and value == "0" * length:
         return False
     return True
 
@@ -214,8 +213,13 @@ def _verify_ed25519_signature(
     if key_registry.is_revoked(pubkey_hex) or not key_registry.is_trusted(pubkey_hex):
         return False
     try:
-        pubkey = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex))
-        pubkey.verify(bytes.fromhex(signature_hex), message)
+        pubkey = Ed25519PublicKey.from_public_bytes(
+            decode_strict_hex_bytes(pubkey_hex, expected_bytes=32, field_name="pubkey_hex")
+        )
+        pubkey.verify(
+            decode_strict_hex_bytes(signature_hex, expected_bytes=64, field_name="signature_hex"),
+            message,
+        )
     except (InvalidSignature, ValueError):
         return False
     return True
@@ -562,7 +566,9 @@ def sign_gate_evidence(
 ) -> SignedGateEvidence:
     """Assina em Ed25519 uma evidência independente para um único gate AACA."""
     priv_hex = _require_hex(evaluator_private_key_hex, 64, "evaluator_private_key_hex")
-    private_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
+    private_key = Ed25519PrivateKey.from_private_bytes(
+        decode_strict_hex_bytes(priv_hex, expected_bytes=32, field_name="evaluator_private_key_hex")
+    )
     pubkey_hex = private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
     draft = SignedGateEvidence(
         evidence_id=evidence_id,
@@ -621,7 +627,9 @@ def sign_formal_proof_artifact(
     priv_hex = _require_hex(
         verifier_private_key_hex, 64, "verifier_private_key_hex", invariant="AACA-I9"
     )
-    private_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
+    private_key = Ed25519PrivateKey.from_private_bytes(
+        decode_strict_hex_bytes(priv_hex, expected_bytes=32, field_name="verifier_private_key_hex")
+    )
     pubkey_hex = private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
     draft = FormalProofArtifact(
         proof_id=proof_id,

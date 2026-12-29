@@ -14,6 +14,7 @@ import {
   DEFAULT_MAX_METRIC_DIVERGENCE,
 } from './protocol.js';
 import {filterLiveEvents,LiveStreamBuffer} from './event-filter.mjs';
+import {triggerBlobDownload} from './blob-download.mjs';
 import {
   SHORTCUTS_STORAGE_KEY,
   SUBSTRATES,
@@ -2467,34 +2468,44 @@ if (hasDom) {
 // ═══════════════════════════════════════════════════════════════
 // UTILITIES: export, copy, theme
 // ═══════════════════════════════════════════════════════════════
-function exportState() {
-  const snapshot = {
-    schema: 'arkhe-dashboard-observation-v27',
-    authority: 'none',
-    verification: 'not_performed',
-    exported_at: new Date().toISOString(),
-    connection: connectionMachine.state,
-    connection_snapshot: connectionMachine.getSnapshot(),
-    evidence: state.evidence,
-    oodRecovery: state.oodRecovery,
-    gate: state.gate,
-    replication_diff: state.replicationDiff.toJSON(),
-    history: {
-      phi: state.phiHistory,
-      dsa: state.dsaHistory,
-      confidence: state.confHistory,
-      latency: state.latencyHistory,
-      goalShifts: state.goalShiftMarkers,
-    },
-  };
-  const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `arkhe-dashboard-state-${Date.now()}.json`;
-  document.body.appendChild(a);a.click();a.remove();
-  setTimeout(()=>URL.revokeObjectURL(url),1000);
+export function exportState() {
+  let serialized;
+  try {
+    const snapshot = {
+      schema: 'arkhe-dashboard-observation-v27',
+      authority: 'none',
+      verification: 'not_performed',
+      exported_at: new Date().toISOString(),
+      connection: connectionMachine.state,
+      connection_snapshot: connectionMachine.getSnapshot(),
+      evidence: state.evidence,
+      oodRecovery: state.oodRecovery,
+      gate: state.gate,
+      replication_diff: state.replicationDiff.toJSON(),
+      history: {
+        phi: state.phiHistory,
+        dsa: state.dsaHistory,
+        confidence: state.confHistory,
+        latency: state.latencyHistory,
+        goalShifts: state.goalShiftMarkers,
+      },
+    };
+    serialized = JSON.stringify(snapshot, null, 2);
+  } catch {
+    toast(t('chladni.runtime.export_failed'), 'error', 2000);
+    return false;
+  }
+  const downloaded = triggerBlobDownload(
+    serialized,
+    'application/json',
+    `arkhe-dashboard-state-${Date.now()}.json`,
+  );
+  if (!downloaded) {
+    toast(t('chladni.runtime.export_failed'), 'error', 2000);
+    return false;
+  }
   toast(t('chladni.runtime.export_success'), 'success', 2000);
+  return true;
 }
 
 /**

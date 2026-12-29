@@ -1,12 +1,14 @@
 #![deny(unsafe_code)]
 
 pub mod attestation;
+pub mod behavioral_containment;
 pub mod constitutional;
 pub mod domain_evidence;
 pub mod mcu_bridge;
 pub mod motion_control;
 pub mod photonic_telemetry_collector;
 pub mod semantic_evidence;
+pub mod warden_client;
 use crate::kill_switch_model::{
     allows_actuation, decide_estop_transition, EStopEvent, EStopState, EStopTransitionOutcome,
     SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
@@ -47,6 +49,19 @@ pub use attestation::{
     AttestedPerturbedState, AttestedRsiStepDelta, ConstitutionalAttestationPayload,
     SignedConstitutionalAttestation, CONSTITUTIONAL_ATTESTATION_DOMAIN,
     DEFAULT_ATTESTATION_WINDOW_SECS,
+};
+pub use behavioral_containment::{
+    compose_max_levels, compose_state_and_response, detect_verbalized_caution, evaluate_ari,
+    evaluate_prds, evaluate_tmd, max_containment_level, ActionRateAnomalySample,
+    ActionSeverityClass, AriPolicy, BehavioralContainmentMachine, BehavioralContainmentPolicy,
+    BehavioralTelemetrySnapshot, CautionEvent, CautionVerdict, CautionWithoutStopInput,
+    ContainmentAuditRecord, ContainmentDecision, ContainmentError, ContainmentLevel,
+    EnforcementResponse, ExecutionState, GovernanceThresholdProfile, OperationalPosture,
+    PolicyScopeSample, PrdsPolicy, ReconciliationProof, TelemetryIntegritySample, TelemetrySignal,
+    TmdPolicy, TripwireEvaluation, TripwireKind, TripwireSeverity, AUDIT_TARGET_V1,
+    CANONICAL_THRESHOLD_PROFILE_ID, DEFAULT_ARI_THRESHOLD_BPS, DEFAULT_CAUTION_READONLY_BUDGET,
+    DEFAULT_MAX_TELEMETRY_STALENESS_MS, DEFAULT_PRDS_THRESHOLD_BPS, DEFAULT_TMD_THRESHOLD_BPS,
+    GOV2_MANDATE_ISSUER, MAX_AUDIT_LOG_ENTRIES,
 };
 pub use constitutional::{
     attach_constitutional_signals, constitution_effect_signal_entry, constitutional_signal_entries,
@@ -90,11 +105,21 @@ pub use safety_lease::{
     DEFAULT_SAFETY_LEASE_BUS_PATH, EVM_HEARTBEAT_PROOF_DOMAIN, GOLDEN_VECTORS_V2_JSON,
     SAFETY_EPOCH_LEASE_DOMAIN, SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
 };
+pub use scope_enforcement::{
+    DecisionProvenance, DeterministicScopeEnforcer, InverseActionSpec, ScopeDecisionKind,
+    ScopeDenyReason, ScopeDispatchContext, ScopeEnforcer, ScopeEvaluationOutcome,
+    ScopeEvaluationRequest, ScopePolicy, ScopeTier, SptTxnPayload, SptTxnReceipt,
+    SPT_TXN_SCHEMA_VERSION,
+};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
+};
+pub use warden_client::{
+    UnixSocketWardenClient, WardenCapabilityChecker, WardenClient, DEFAULT_WARDEN_IPC_TIMEOUT_MS,
+    WARDEN_SOCKET_ENV, WARDEN_TIMEOUT_MS_ENV,
 };
 
 /// Variável de ambiente que define o caminho do socket Unix do `arkhe-safety-daemon`.
@@ -695,6 +720,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     consumed_photonic_nonces: Arc<Mutex<BoundedReplaySet>>,
     ring6_photonic_escalations: Arc<Mutex<BoundedSlotPool<PhotonicRing6Escalation>>>,
     photonic_capacity_limits: PhotonicCapacityLimits,
+    behavioral_containment: behavioral_containment::BehavioralContainmentMachine,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -770,7 +796,57 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             ))),
             ring6_photonic_escalations: Arc::new(Mutex::new(BoundedSlotPool::new())),
             photonic_capacity_limits: PhotonicCapacityLimits::default(),
+            behavioral_containment: behavioral_containment::BehavioralContainmentMachine::default(),
         }
+    }
+
+    /// Configura explicitamente a máquina de contenção comportamental (`L0–L5`, `CAUTION` e tripwires `TMD/PRDS/ARI`).
+    pub fn with_behavioral_containment(
+        mut self,
+        machine: behavioral_containment::BehavioralContainmentMachine,
+    ) -> Self {
+        self.behavioral_containment = machine;
+        self
+    }
+
+    /// Retorna referência imutável à máquina de contenção comportamental vinculada ao portão.
+    pub fn behavioral_containment(&self) -> &behavioral_containment::BehavioralContainmentMachine {
+        &self.behavioral_containment
+    }
+
+    /// Retorna referência mutável à máquina de contenção comportamental vinculada ao portão.
+    pub fn behavioral_containment_mut(
+        &mut self,
+    ) -> &mut behavioral_containment::BehavioralContainmentMachine {
+        &mut self.behavioral_containment
+    }
+
+    /// Avalia telemetria comportamental (`TMD`, `PRDS`, `ARI`, `CAUTION`) aplicando composição `max(levels)`.
+    pub fn evaluate_behavioral_telemetry(
+        &mut self,
+        snapshot: &behavioral_containment::BehavioralTelemetrySnapshot,
+    ) -> behavioral_containment::ContainmentDecision {
+        self.behavioral_containment.evaluate_telemetry(snapshot)
+    }
+
+    /// Avalia um lote de [`behavioral_containment::TelemetrySignal`] sob o contrato v4.2 (`R-I41..R-I43`),
+    /// compondo `ExecutionState` e `EnforcementResponse` via `max()`.
+    pub fn evaluate_behavioral_signals(
+        &mut self,
+        signals: &[behavioral_containment::TelemetrySignal],
+    ) -> (
+        behavioral_containment::ExecutionState,
+        behavioral_containment::EnforcementResponse,
+    ) {
+        self.behavioral_containment
+            .evaluate_telemetry_signals(signals)
+    }
+
+    /// Verifica em modo fail-closed se a contenção comportamental permite execução autônoma (`L0–L3`).
+    pub fn ensure_behavioral_containment_allowed(
+        &self,
+    ) -> Result<(), behavioral_containment::ContainmentError> {
+        self.behavioral_containment.ensure_execution_allowed()
     }
 
     /// Configura a capacidade máxima explícita do cache anti-replay fotônico (`handle_id` e `nonce`)
@@ -1902,14 +1978,18 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             .await
             .map_err(|e| reject(format!("safety plane pre-dispatch clamp failed: {e}")))?;
         if !clamp_res.ok
+            || !clamp_res.allowed
             || !clamp_res.pre_token_clamp_applied
             || !clamp_res.released_to_wbc
             || clamp_res.hardware_estop_active
             || clamp_res.safety_state != EStopState::Nominal
         {
             return Err(reject(format!(
-                "safety plane rejected actuation: code={} state={:?} hw_estop={}",
-                clamp_res.code, clamp_res.safety_state, clamp_res.hardware_estop_active
+                "safety plane rejected actuation: code={} allowed={} state={:?} hw_estop={}",
+                clamp_res.code,
+                clamp_res.allowed,
+                clamp_res.safety_state,
+                clamp_res.hardware_estop_active
             )));
         }
         if let Some(receipt) = &clamp_res.receipt {
@@ -1999,6 +2079,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             ))),
             ring6_photonic_escalations: Arc::new(Mutex::new(BoundedSlotPool::new())),
             photonic_capacity_limits: PhotonicCapacityLimits::default(),
+            behavioral_containment: behavioral_containment::BehavioralContainmentMachine::default(),
         }
     }
 
@@ -2046,6 +2127,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             ))),
             ring6_photonic_escalations: Arc::new(Mutex::new(BoundedSlotPool::new())),
             photonic_capacity_limits: PhotonicCapacityLimits::default(),
+            behavioral_containment: behavioral_containment::BehavioralContainmentMachine::default(),
         }
     }
 
@@ -2172,7 +2254,11 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             Resolution::Unavailable { .. } => None,
         };
         let (reason, rule_id) = match resolution {
-            _ if self.emergency_stop => (DecisionReason::EmergencyStop, None),
+            _ if self.emergency_stop
+                || !self.behavioral_containment.allows_autonomous_execution() =>
+            {
+                (DecisionReason::EmergencyStop, None)
+            }
             Resolution::Rule {
                 rule_id, action, ..
             } => (
@@ -4247,13 +4333,17 @@ pub mod kill_switch_model;
 pub mod kill_switch_shm;
 #[cfg(feature = "sqlite-broker")]
 pub mod mcu_unix_transport;
+pub mod p9_policy_wasm;
 pub mod photonic_policy;
 #[cfg(feature = "sqlite-broker")]
 pub mod rt_frame_shm;
 pub mod safety_client;
 pub mod safety_lease;
+pub mod scope_enforcement;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
+pub mod warden;
+pub mod warden_v42;
 pub mod wasm_verifier;
 
 #[cfg(test)]
@@ -4939,6 +5029,167 @@ mod tests {
         assert!(
             ok_res.is_ok(),
             "valid domain_evidence without host telemetry should be authorized, got {ok_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_actuation_pre_dispatch_rejects_allowed_false_even_when_released_to_wbc() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        struct ManipulatedClampSafetyClient {
+            signing_key: SigningKey,
+        }
+
+        struct LocalAllowAllPolicy;
+        impl PolicyResolver for LocalAllowAllPolicy {
+            fn resolve(&self, _intent: &WorkIntent, _policy: &PolicyBinding) -> PolicyVerdict {
+                PolicyVerdict::Allow
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl CapabilityChecker for ManipulatedClampSafetyClient {
+            async fn check_capability(
+                &self,
+                _principal: &str,
+                action: &str,
+                _scope: &str,
+                _now: u64,
+            ) -> arkhe_gate::Decision {
+                arkhe_gate::Decision::Allow {
+                    action: action.to_string(),
+                }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl SafetyPlaneClient for ManipulatedClampSafetyClient {
+            async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+                Ok(SafetyPlaneStatus {
+                    ok: true,
+                    code: "OK".into(),
+                    safety_state: EStopState::Nominal,
+                    watchdog_level: "HEALTHY".into(),
+                    watchdog_stage: Some("NOMINAL".into()),
+                    hardware_estop_active: false,
+                    sto_latched: false,
+                    quick_stop_latched: false,
+                    audit_healthy: true,
+                    onchain_heartbeat_fresh: true,
+                    audit_events: 1,
+                    external_heartbeat_fresh: true,
+                    external_heartbeat_ttl_remaining_secs: Some(30),
+                })
+            }
+
+            async fn check_pre_dispatch_clamp(
+                &self,
+                cmd: &PreDispatchActuatorCommand,
+            ) -> Result<PreDispatchClampResult, SafetyClientError> {
+                let mut receipt = SignedSafetyReceipt {
+                    seq: 1,
+                    prev_hash_hex: arkhe_safety_protocol::GENESIS_RECEIPT_HASH_HEX.to_string(),
+                    phase: "pre_dispatch".into(),
+                    monotonic_ns: 1_000_000,
+                    subject: cmd.joint_id.clone(),
+                    payload_nonce: cmd.payload_nonce,
+                    applied_torque_nm: cmd.torque_nm,
+                    released_to_wbc: true,
+                    allowed: false,
+                    safety_state: arkhe_safety_protocol::SafetyEStopState::Nominal,
+                    watchdog_stage: "NOMINAL".into(),
+                    hardware_estop_active: false,
+                    receipt_digest_hex: String::new(),
+                    signature_hex: String::new(),
+                    verifying_key_hex: hex::encode(self.signing_key.verifying_key().as_bytes()),
+                };
+                let digest = receipt.canonical_digest();
+                let sig = self.signing_key.sign(&digest);
+                receipt.receipt_digest_hex = hex::encode(digest);
+                receipt.signature_hex = hex::encode(sig.to_bytes());
+
+                Ok(PreDispatchClampResult {
+                    ok: true,
+                    allowed: false,
+                    code: "OK".into(),
+                    safety_state: EStopState::Nominal,
+                    watchdog_level: "HEALTHY".into(),
+                    watchdog_stage: Some("NOMINAL".into()),
+                    hardware_estop_active: false,
+                    released_to_wbc: true,
+                    applied_torque_nm: cmd.torque_nm,
+                    pre_token_clamp_applied: true,
+                    receipt: Some(receipt),
+                })
+            }
+
+            fn verify_signed_receipt(
+                &self,
+                receipt: &SignedSafetyReceipt,
+            ) -> Result<(), SafetyClientError> {
+                receipt
+                    .verify(&self.signing_key.verifying_key())
+                    .map_err(SafetyClientError::from)
+            }
+
+            async fn pre_dispatch(
+                &self,
+                _intent_digest: &str,
+                _action: &str,
+                _principal: &str,
+            ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+                Err(SafetyClientError::Rejected("unused".into()))
+            }
+
+            async fn record_post_execution(
+                &self,
+                _intent_digest: &str,
+                _authorization_ref: &str,
+                _outcome: &str,
+            ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+                Err(SafetyClientError::Rejected("unused".into()))
+            }
+
+            fn pre_dispatch_blocking(
+                &self,
+                _intent_digest: &str,
+                _action: &str,
+                _principal: &str,
+            ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+                Err(SafetyClientError::Rejected("unused".into()))
+            }
+
+            fn record_post_execution_blocking(
+                &self,
+                _intent_digest: &str,
+                _authorization_ref: &str,
+                _outcome: &str,
+            ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+                Err(SafetyClientError::Rejected("unused".into()))
+            }
+        }
+
+        let client = Arc::new(ManipulatedClampSafetyClient {
+            signing_key: SigningKey::from_bytes(&[0x91u8; 32]),
+        });
+        let gate = ContainmentGate::new(LocalAllowAllPolicy).with_safety_plane_client(client);
+        let cmd = PreDispatchActuatorCommand {
+            joint_id: "left_hip_pitch".into(),
+            torque_nm: 15.0,
+            velocity_rad_s: 1.0,
+            position_rad: 0.2,
+            payload_nonce: 42,
+            auth_token_hex: None,
+        };
+
+        let res = gate.authorize_actuation_pre_dispatch(&cmd).await;
+        assert!(
+            matches!(
+                res,
+                Err(AuthorizationDecision::Reject { ref reason })
+                    if reason.contains("safety plane rejected actuation")
+            ),
+            "authorize_actuation_pre_dispatch deve rejeitar resposta com allowed=false mesmo com released_to_wbc=true, obtido: {res:?}"
         );
     }
 }

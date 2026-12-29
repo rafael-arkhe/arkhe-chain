@@ -30,6 +30,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentManifest,
     strict_json_loads,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 from arkhe_runtime.rvf_rvqs_contract import (
     DEFAULT_OFFLINE_WASM_MANIFEST_PATH,
     DEFAULT_OFFLINE_WASM_PATH,
@@ -120,20 +121,16 @@ def _as_bytes(raw: bytes | bytearray | memoryview, *, field_name: str) -> bytes:
 
 
 def _require_hex64_value(value: Any, *, field_name: str, code: RvfRvqsErrorCode) -> str:
-    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+    if not isinstance(value, str) or not is_strict_hex(
+        value,
+        expected_len=64,
+        lowercase_only=True,
+    ):
         raise RvfRvqsContractError(
-            f"Campo '{field_name}' exige digest hexadecimal minúsculo de 64 caracteres.",
+            f"Campo '{field_name}' exige digest hexadecimal minúsculo estrito de 64 caracteres.",
             code=code,
             details={"field": field_name},
         )
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
-        raise RvfRvqsContractError(
-            f"Campo '{field_name}' contém hexadecimal inválido.",
-            code=code,
-            details={"field": field_name},
-        ) from exc
     return value
 
 

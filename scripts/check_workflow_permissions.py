@@ -400,6 +400,7 @@ CI_REQUIRED_EVIDENCE_JOBS: tuple[str, ...] = (
     "workflow-permissions-audit",
     "pnpm-lockfile-guard",
     "arkhe-rf-tests",
+    "arkhe-rf-ml-quantum-tests",
     "openapi-contracts",
     "go-evidence-api",
 )

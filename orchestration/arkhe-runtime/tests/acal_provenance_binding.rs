@@ -111,6 +111,7 @@ impl arkhe_kernel::SafetyPlaneClient for NominalTestSafetyClient {
         let receipt = self.sign("pre_dispatch_clamp", &cmd.joint_id);
         Ok(arkhe_kernel::PreDispatchClampResult {
             ok: true,
+            allowed: true,
             code: "OK".into(),
             safety_state: EStopState::Nominal,
             watchdog_level: "HEALTHY".into(),

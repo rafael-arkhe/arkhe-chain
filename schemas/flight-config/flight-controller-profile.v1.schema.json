@@ -1,0 +1,238 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/flight-config/flight-controller-profile.v1.schema.json",
+  "title": "Perfil de Controlador de Voo FPV (Betaflight / iNav)",
+  "description": "Schema JSON normativo fechado (fail-closed) para perfis de controlador de voo Betaflight e iNav normalizados a partir de `diff all` ou declarados manualmente. Exige failsafe em modo DROP, protocolo CRSF com ordem AETR e modo ARM configurado em AUX1.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "firmware",
+    "receiver",
+    "failsafe",
+    "modes"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "arkhe.flight-config.fc-profile.v1",
+      "description": "Versão canônica do contrato de perfil de controlador de voo."
+    },
+    "source_format": {
+      "type": "string",
+      "enum": [
+        "diff_all",
+        "manual_json"
+      ],
+      "description": "Origem da configuração normalizada."
+    },
+    "firmware": {
+      "$ref": "#/$defs/firmware_info"
+    },
+    "receiver": {
+      "$ref": "#/$defs/receiver_config"
+    },
+    "failsafe": {
+      "$ref": "#/$defs/failsafe_config"
+    },
+    "modes": {
+      "$ref": "#/$defs/modes_config"
+    },
+    "battery": {
+      "$ref": "#/$defs/battery_config"
+    }
+  },
+  "$defs": {
+    "firmware_info": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "family",
+        "version",
+        "board"
+      ],
+      "properties": {
+        "family": {
+          "type": "string",
+          "enum": [
+            "Betaflight",
+            "iNav"
+          ],
+          "description": "Família de firmware suportada para o controlador de voo."
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^\\d+\\.\\d+\\.\\d+([-.][0-9A-Za-z.]+)?$",
+          "description": "Versão semântica do firmware do controlador de voo."
+        },
+        "board": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Identificador da placa ou target do controlador de voo."
+        }
+      }
+    },
+    "receiver_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "channel_map"
+      ],
+      "properties": {
+        "protocol": {
+          "type": "string",
+          "const": "CRSF",
+          "description": "Protocolo serial de receptor exigido para enlace ExpressLRS/EdgeTX."
+        },
+        "channel_map": {
+          "type": "string",
+          "const": "AETR",
+          "description": "Ordem canônica de canais exigida (Aileron, Elevator, Throttle, Rudder)."
+        }
+      }
+    },
+    "failsafe_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "procedure"
+      ],
+      "properties": {
+        "procedure": {
+          "type": "string",
+          "const": "DROP",
+          "description": "Trava fail-closed obrigatória: procedimento de failsafe deve cortar motores imediatamente (DROP)."
+        },
+        "delay_ds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 200,
+          "description": "Atraso de ativação do failsafe em décimos de segundo (0,1 s)."
+        },
+        "throttle_low_delay_ds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 300,
+          "description": "Tempo de acelerador baixo antes de desarmar em décimos de segundo."
+        }
+      }
+    },
+    "arm_mode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "aux_channel",
+        "range_start",
+        "range_end"
+      ],
+      "properties": {
+        "aux_channel": {
+          "type": "string",
+          "const": "AUX1",
+          "description": "Canal auxiliar obrigatório para a chave de ARM (AUX1)."
+        },
+        "range_start": {
+          "type": "integer",
+          "minimum": 900,
+          "maximum": 2075,
+          "description": "Limite inferior da faixa ativa de ARM em microssegundos."
+        },
+        "range_end": {
+          "type": "integer",
+          "minimum": 925,
+          "maximum": 2100,
+          "description": "Limite superior da faixa ativa de ARM em microssegundos."
+        }
+      }
+    },
+    "aux_mode_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode_name",
+        "aux_channel",
+        "range_start",
+        "range_end"
+      ],
+      "properties": {
+        "mode_name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Nome do modo auxiliar configurado."
+        },
+        "aux_channel": {
+          "type": "string",
+          "enum": [
+            "AUX1",
+            "AUX2",
+            "AUX3",
+            "AUX4",
+            "AUX5",
+            "AUX6",
+            "AUX7",
+            "AUX8",
+            "AUX9",
+            "AUX10",
+            "AUX11",
+            "AUX12"
+          ],
+          "description": "Canal auxiliar atribuído ao modo."
+        },
+        "range_start": {
+          "type": "integer",
+          "minimum": 900,
+          "maximum": 2075
+        },
+        "range_end": {
+          "type": "integer",
+          "minimum": 925,
+          "maximum": 2100
+        }
+      }
+    },
+    "modes_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "arm"
+      ],
+      "properties": {
+        "arm": {
+          "$ref": "#/$defs/arm_mode"
+        },
+        "additional_modes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/aux_mode_entry"
+          },
+          "description": "Modos auxiliares adicionais ativos além de ARM."
+        }
+      }
+    },
+    "battery_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cell_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 12,
+          "description": "Número de células LiPo configuradas."
+        },
+        "min_cell_voltage": {
+          "type": "number",
+          "minimum": 3.0,
+          "maximum": 3.8,
+          "description": "Tensão mínima segura por célula LiPo (>= 3,0 V/célula)."
+        },
+        "warning_cell_voltage": {
+          "type": "number",
+          "minimum": 3.3,
+          "maximum": 3.9,
+          "description": "Tensão de alerta de pouso por célula LiPo (~3,5 V/célula)."
+        }
+      }
+    }
+  }
+}

@@ -18,7 +18,7 @@ pt_br_invariants_sha256 = "952512b145189b6ac3ea78d412484a26dfaccc3f6708334670284
 en_us_invariants_sha256 = "f43997bfeb9980551eeaf48bbbd09d9e3461de1698f32bf2d0b9151243aca994"
 architecture_spec_sha256 = "e8ea09ac684aad5fda8433a0fb78f9bacc2560c8e2c045c6ca5917515624c404"
 min_arkhe_core_rev = "5ff0c474e7779d080bedf7e093ce04654840a993"
-allowed_arkhe_core_revs = ["ed9f2a4918998b196b3b2b1ad0be9043c8968412", "483459d8d339cf4cbb31b023bcc44213671b56ab"]
+allowed_arkhe_core_revs = ["ed9f2a4918998b196b3b2b1ad0be9043c8968412", "483459d8d339cf4cbb31b023bcc44213671b56ab", "d792d8093628cef84e9e736d8f5b7ddffd7f0ed8", "0b2ebaa375b1da45b3d0614dcd4eb29b8a0891cf"]
 
 [constitutional_manifest.allowed_legacy_arkhe_core_revs]
 "rafael-arkhe/arkhe" = ["2cd2b22e0b542139da693bc4baf18cf465951ab1"]
@@ -43,7 +43,7 @@ evm_version = "cancun"
 [repositories.arkhe-chain]
 repo = "rafael-arkhe/arkhe-chain"
 license = "Apache-2.0 OR MIT"
-role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, da camada P2P (crates, serviços, contratos Solidity e guest zkVM em p2p/), dos contratos EVM AGIEVM/Juno (ActionGate, SafetyPlane, AegisPolicyRegistry, WavsSgxTeeVerifier, ProofSchemeRouter) e dos contratos CosmWasm Juno (ReceiptAnchor, MetacognitiveGate, ProofSchemeRouter)"
+role = "Fonte canônica das seis camadas centrais de execução da AGI, da pilha de cognição, da camada P2P (crates, serviços, contratos Solidity e guest zkVM em p2p/), dos contratos EVM AGIEVM/Juno (ActionGate, SafetyPlane, AegisPolicyRegistry, WavsSgxTeeVerifier, ProofSchemeRouter), dos contratos CosmWasm Juno (ReceiptAnchor, MetacognitiveGate, ProofSchemeRouter) e do runtime fail-closed do Arkhe AGI Browser em browser/arkhe-agi-browser (sem duplicação com projects/arkhe-computer/ em rafael-arkhe/arkhe)"
 min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
 p2p_workspace = "p2p"
 p2p_crates_path = "p2p/crates"
@@ -51,6 +51,9 @@ p2p_services_path = "p2p/services"
 p2p_contracts_path = "contracts/p2p"
 p2p_zkvm_guest_path = "p2p/crates/common/arkhe-zkvm-guest"
 agievm_contracts_path = "contracts/agievm"
+agi_browser_path = "browser/arkhe-agi-browser"
+agi_browser_specs_path = "specs/arkhe-agi-browser"
+agi_browser_non_duplication_boundary = "browser/arkhe-agi-browser (Camada de Confiança AB-M19..M28, CTRL-BASE-001, WebExtensions MV3/Firefox e Trust Monitor UI em rafael-arkhe/arkhe-chain) não duplica nem substitui projects/arkhe-computer/ (portal web SPA e APIs serverless de arkhe.computer em rafael-arkhe/arkhe)"
 juno_onchain_evm_contracts = ["ActionGate", "SafetyPlane", "AegisPolicyRegistry", "WavsSgxTeeVerifier", "ProofSchemeRouter"]
 juno_onchain_cosmwasm_contracts = ["ReceiptAnchor", "MetacognitiveGate", "ProofSchemeRouter"]
 
@@ -211,6 +214,14 @@ license = "Apache-2.0 OR MIT"
 layer = "orchestration"
 description = "SDK cliente compartilhado e contratos tipados para o arkhe-runtime (inclui verificação delegada com TTL <= 300s, desvio de relógio <= 30s, RuntimeEgressPolicy, Policy::none(), MAX_RUNTIME_RESPONSE_BYTES e propagação W3C traceparent/tracestate)"
 
+[reserved_crates.arkhe-warden]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "orchestration/arkhe-warden"
+min_rev = "de98ae2f208d60d3a61bbae9fb4eaae133b00fee"
+license = "Apache-2.0 OR MIT"
+layer = "orchestration"
+description = "Daemon Warden isolado sob UID próprio servindo operações W1–W4 (verificação fail-closed, revogação irreversível append-only, parada global e reset supervisionado preservando revoked_grants) via Unix domain socket 0o600 autenticado por SO_PEERCRED e store SQLite WAL append-only"
+
 [reserved_crates.arkhe-openclaw]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "p2p/crates/l4-governance/arkhe-openclaw"
@@ -365,6 +376,14 @@ min_rev = "e7412fb72b04a40bf4a9fdb45e4d8d52f9045995"
 license = "AGPL-3.0-only"
 depends_on = ["usf-contracts"]
 description = "Runtime OS da Universal Systems Foundry (USF) no Arkhe OS (ArtifactStore, BuildOrchestrator, PolicyEngine, ExecutionBroker, FhsMountPolicy, sec_hardening, fs_hierarchy e LAB-01..25), delegando primitivas puras/WASM (USF-CANON-1 JCS/NFC, PrincipalId e estados de observação/mutação) ao SSOT usf-contracts"
+
+[domain_crates.arkhe-fpv-gate]
+owner_repo = "rafael-arkhe/arkhe-os"
+canonical_path = "crates/arkhe-fpv-gate"
+min_rev = "ffe668ba03a96a5f8007d2fce24d1eeb2a51fe34"
+license = "AGPL-3.0-only"
+depends_on = ["usf-contracts"]
+description = "Validador fail-closed das 8 etapas e 6 travas obrigatórias de segurança FPV em Rust (F0.1 USF-CANON-1, deny_unknown_fields e binário CLI)"
 
 [workspaces."rafael-arkhe/rbb-arkhe"]
 root = "arkhe/protocol"
@@ -926,6 +945,27 @@ allowed_path_prefixes = [
     "contracts/cosmwasm/receipt-anchor/src/state.rs",
     "evidence/arkhe-wormgraph/src/cosmwasm_anchor.rs",
     "tests/test_anchor_relayer_parity.py",
+]
+
+[excluded_integrations.arkhe-browser-native-companion]
+status = "excluded"
+adr = "docs/adr/ADR-032-arkhe-browser-extension-only-scope-freeze-post-g5.md"
+reason = "Escopo congelado em Arkhe Browser Extension (extension-only) ate conclusao verificada de Onda 1, Onda 2 (integrador), CI fail-closed e E2E Playwright (Gates G0-G5); Companion nativo e Desktop (G6-G13) diferidos para pos-G5 mantendo CTRL-EXT-LIMIT-01..06 em NOT_ENFORCEABLE_IN_SCOPE"
+target_repos = [
+    "rafael-arkhe/arkhe-chain",
+]
+forbidden_patterns = [
+    "arkhe-browser-companion",
+    "arkhe_browser_companion",
+    "arkhe-browser-desktop",
+    "arkhe_browser_desktop",
+]
+allowed_path_prefixes = [
+    "docs/adr/",
+    "architecture-registry.toml",
+    "browser/arkhe-agi-browser/scope_freeze.mjs",
+    "browser/arkhe-agi-browser/tests/scope_freeze.test.mjs",
+    "scripts/tests/",
 ]
 
 # --- Grafo TCB canônico nos 5 repositórios (workspaces, provers e verificadores) ---

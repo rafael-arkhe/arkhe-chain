@@ -175,6 +175,101 @@ class GuardrailPreflightCiParityTests(unittest.TestCase):
             self.assertIn("[precommit]", stderr.getvalue())
             self.assertIn("check-binary-hardening", stderr.getvalue())
 
+    def test_real_repository_apps_lint_scripts_have_precommit_hooks(self) -> None:
+        violations = gp.check_apps_lint_precommit_coverage(ROOT)
+        self.assertEqual(
+            violations,
+            [],
+            msg="\n".join(v.format_annotation() for v in violations),
+        )
+
+    def test_removing_any_next_app_lint_hook_from_precommit_fails_closed(self) -> None:
+        targets = (
+            ("lint-enterprise", "@arkhe/enterprise", "apps/arkhe-enterprise/package.json"),
+            ("lint-govtech", "@arkhe/govtech", "apps/arkhe-govtech/package.json"),
+            ("lint-intra", "@arkhe/intra", "apps/arkhe-intra/package.json"),
+        )
+        precommit_original = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+
+        for hook_id, pkg_name, rel_pkg in targets:
+            with self.subTest(removed_hook=hook_id), tempfile.TemporaryDirectory() as td:
+                repo = Path(td)
+                for pkg_path in sorted((ROOT / "apps").glob("*/package.json")):
+                    dst = repo / pkg_path.relative_to(ROOT)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(pkg_path, dst)
+
+                kept_lines: list[str] = []
+                removed_block = False
+                skipping = False
+                for line in precommit_original.splitlines():
+                    if line.strip() == f"- id: {hook_id}":
+                        removed_block = True
+                        skipping = True
+                        continue
+                    if skipping:
+                        if line.lstrip().startswith("- id:") or line.lstrip().startswith("- repo:"):
+                            skipping = False
+                        else:
+                            continue
+                    kept_lines.append(line)
+
+                self.assertTrue(
+                    removed_block,
+                    msg=f"Hook '{hook_id}' ({pkg_name}) não encontrado em .pre-commit-config.yaml.",
+                )
+                (repo / ".pre-commit-config.yaml").write_text(
+                    "\n".join(kept_lines) + "\n", encoding="utf-8"
+                )
+
+                violations = gp.check_apps_lint_precommit_coverage(repo)
+                self.assertTrue(
+                    any(
+                        v.category == "lint-coverage"
+                        and v.file == rel_pkg
+                        and v.target == ".pre-commit-config.yaml"
+                        for v in violations
+                    ),
+                    msg=f"Esperada violação [lint-coverage] para '{rel_pkg}', obtido: {violations}",
+                )
+
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    rc = gp.main(["--root", str(repo), "--only-ci-parity"])
+                self.assertEqual(rc, 1)
+                self.assertIn("[lint-coverage]", stderr.getvalue())
+                self.assertIn(rel_pkg, stderr.getvalue())
+
+    def test_apps_lint_coverage_ignores_apps_without_lint_and_flags_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _write_files(
+                repo,
+                {
+                    "apps/no-lint-app/package.json": '{"name": "@arkhe/no-lint", "scripts": {"build": "tsc"}}\n',
+                    "apps/covered-app/package.json": '{"name": "@arkhe/covered", "scripts": {"lint": "eslint ."}}\n',
+                    "apps/uncovered-app/package.json": '{"name": "@arkhe/uncovered", "scripts": {"lint": "eslint ."}}\n',
+                    ".pre-commit-config.yaml": (
+                        "repos:\n"
+                        "  - repo: local\n"
+                        "    hooks:\n"
+                        "      - id: lint-covered\n"
+                        "        name: ESLint (apps/covered-app)\n"
+                        "        entry: pnpm --filter @arkhe/covered run lint\n"
+                        "        language: system\n"
+                        "        files: '^apps/covered-app/'\n"
+                        "        pass_filenames: false\n"
+                    ),
+                },
+            )
+            violations = gp.check_apps_lint_precommit_coverage(repo)
+            self.assertEqual(len(violations), 1)
+            self.assertEqual(violations[0].category, "lint-coverage")
+            self.assertEqual(violations[0].file, "apps/uncovered-app/package.json")
+            self.assertEqual(violations[0].script, "lint")
+            self.assertEqual(violations[0].target, ".pre-commit-config.yaml")
+
 
 if __name__ == "__main__":
     unittest.main()
