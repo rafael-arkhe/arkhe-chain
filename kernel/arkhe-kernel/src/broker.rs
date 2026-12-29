@@ -686,7 +686,9 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
 
     /// Executa consulta pré-tool obrigatória (`R-I26`) via Warden W3 antes de despachar
     /// a ferramenta no executor, emitindo e validando `CallToken` de vida curta (`R-I27`),
-    /// e verificando a `status-list` de revogação (`R-I35`) no ponto exato de dispatch.
+    /// e exigindo verificação *fail-closed* da `status-list` de revogação (`R-I35`) no ponto
+    /// exato de dispatch. Falha fechado com [`crate::warden::WardenError::StatusListUnavailable`]
+    /// se `revocation_status_list` não estiver configurada, estiver indisponível ou stale.
     pub fn dispatch_tool_with_warden(
         &mut self,
         intent: &WorkIntent,
@@ -726,8 +728,10 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
     }
 
     /// Receptor de dispatch (`R-I27`): exige e valida `CallToken` Ed25519 (presença,
-    /// assinatura, escopo, expiração e uso único anti-replay) e verifica a `status-list`
-    /// de revogação (`R-I35`) antes de invocar o executor.
+    /// assinatura, escopo, expiração e uso único anti-replay) e exige verificação
+    /// *fail-closed* da `status-list` de revogação (`R-I35`) antes de invocar o executor.
+    /// Falha fechado com [`crate::warden::WardenError::StatusListUnavailable`] se
+    /// `revocation_status_list` não estiver configurada, estiver indisponível ou stale.
     pub fn receive_tool_dispatch(
         &mut self,
         intent: &WorkIntent,
