@@ -386,15 +386,16 @@ def _verify_shards_canonical(
                 raise
             reasons.append(exc.reason)
     if pin_path is not None:
+        pin_file = Path(pin_path)
         try:
-            resolved_pin_id = validate_promoted_pretraining_pin(pin_path, manifest=manifest)
+            resolved_pin_id = validate_promoted_pretraining_pin(pin_file, manifest=manifest)
         except ExperimentContractError as exc:
             if fail_closed:
                 raise
             reasons.append(exc.reason)
             if resolved_pin_id is None:
                 try:
-                    raw = load_model_pin(pin_path).get("id")
+                    raw = load_model_pin(pin_file).get("id")
                     if isinstance(raw, str) and raw.strip():
                         resolved_pin_id = raw.strip()
                 except ExperimentContractError:

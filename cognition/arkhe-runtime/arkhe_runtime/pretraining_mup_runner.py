@@ -557,8 +557,9 @@ def build_mup_transformer_model(config: MuPModelConfig) -> Any:
     torch = require_torch()
     nn = torch.nn
     functional = torch.nn.functional
+    _ModuleBase: Any = nn.Module
 
-    class RMSNorm(nn.Module):
+    class RMSNorm(_ModuleBase):
         def __init__(self, dim: int, eps: float = 1e-6) -> None:
             super().__init__()
             self.eps = eps
@@ -569,7 +570,7 @@ def build_mup_transformer_model(config: MuPModelConfig) -> Any:
             inv_rms = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
             return (x_fp32 * inv_rms * self.weight).to(dtype=x.dtype)
 
-    class BitLLMLinear(nn.Module):
+    class BitLLMLinear(_ModuleBase):
         def __init__(self, in_features: int, out_features: int, *, qat_enabled: bool) -> None:
             super().__init__()
             self.in_features = in_features
@@ -603,7 +604,7 @@ def build_mup_transformer_model(config: MuPModelConfig) -> Any:
                 )
             return functional.linear(x, w.to(dtype=x.dtype))
 
-    class GroupedQueryAttention(nn.Module):
+    class GroupedQueryAttention(_ModuleBase):
         def __init__(self, cfg: MuPModelConfig) -> None:
             super().__init__()
             self.n_heads = cfg.n_heads
@@ -662,7 +663,7 @@ def build_mup_transformer_model(config: MuPModelConfig) -> Any:
             out = torch.matmul(probs, v).transpose(1, 2).contiguous().view(bsz, seq_len, -1)
             return self.o_proj(out)
 
-    class SwiGLUFFN(nn.Module):
+    class SwiGLUFFN(_ModuleBase):
         def __init__(self, cfg: MuPModelConfig) -> None:
             super().__init__()
             self.w_gate = BitLLMLinear(
@@ -678,7 +679,7 @@ def build_mup_transformer_model(config: MuPModelConfig) -> Any:
         def forward(self, x: Any) -> Any:
             return self.w_down(functional.silu(self.w_gate(x)) * self.w_up(x))
 
-    class TransformerBlock(nn.Module):
+    class TransformerBlock(_ModuleBase):
         def __init__(self, cfg: MuPModelConfig) -> None:
             super().__init__()
             self.attn_norm = RMSNorm(cfg.d_model)
@@ -691,7 +692,7 @@ def build_mup_transformer_model(config: MuPModelConfig) -> Any:
             x = x + self.ffn(self.ffn_norm(x))
             return x
 
-    class MuPTransformerLM(nn.Module):
+    class MuPTransformerLM(_ModuleBase):
         def __init__(self, cfg: MuPModelConfig) -> None:
             super().__init__()
             self.config = cfg
@@ -832,8 +833,9 @@ def build_muon_optimizer(
 ) -> Any:
     """Constrói otimizador Muon em PyTorch com buffers de momentum mestres em FP32."""
     torch = require_torch()
+    _OptimizerBase: Any = torch.optim.Optimizer
 
-    class MuonOptimizer(torch.optim.Optimizer):
+    class MuonOptimizer(_OptimizerBase):
         def __init__(self) -> None:
             defaults = {
                 "lr": lr,
