@@ -409,3 +409,97 @@ pub(crate) fn run_sign_license_policy(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sigstore_report_parser_rejects_duplicate_valid_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-verify-sigstore-dup-key-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let spdx_bytes = br#"{"spdxVersion":"SPDX-2.3"}"#;
+        let spdx_path = dir.join("sbom.spdx.json");
+        std::fs::write(&spdx_path, spdx_bytes).unwrap();
+        let spdx_sha = hex::encode(arkhe_verify_core::hash::sha256(spdx_bytes));
+
+        let trusted_root_bytes = br#"{"mediaType":"test-root"}"#;
+        let trusted_root_path = dir.join("trusted_root.json");
+        std::fs::write(&trusted_root_path, trusted_root_bytes).unwrap();
+        let root_sha = hex::encode(arkhe_verify_core::hash::sha256(trusted_root_bytes));
+
+        let bundle_path = dir.join("sbom.spdx.json.sigstore.json");
+        std::fs::write(&bundle_path, b"{}").unwrap();
+
+        let identity = "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/arkhe-verify-release.yml@refs/heads/main";
+        let issuer = "https://token.actions.githubusercontent.com";
+        let policy_path = dir.join("sigstore-policy.json");
+        std::fs::write(
+            &policy_path,
+            serde_json::json!({
+                "certificateIdentity": identity,
+                "certificateOidcIssuer": issuer,
+                "trustedRootSha256": root_sha,
+                "earliestSigningTime": 1_000,
+                "latestSigningTime": 2_000
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Baseline válido passa normalmente.
+        let valid_verifier = dir.join("mock-cosign-valid.mjs");
+        std::fs::write(
+            &valid_verifier,
+            format!(
+                r#"process.stdout.write('{{"valid":true,"artifact_sha256":"{spdx_sha}","certificate_identity":"{identity}","certificate_oidc_issuer":"{issuer}"}}\n');"#
+            ),
+        )
+        .unwrap();
+        assert!(verify_sbom_sigstore_oidc(
+            spdx_path.to_str().unwrap(),
+            spdx_bytes,
+            SigstoreVerifyOpts {
+                bundle_path: bundle_path.to_str().unwrap(),
+                trusted_root_path: Some(trusted_root_path.to_str().unwrap()),
+                policy_path: Some(policy_path.to_str().unwrap()),
+                cosign_verifier_path: Some(valid_verifier.to_str().unwrap()),
+            },
+            None,
+        )
+        .is_ok());
+
+        // Chave "valid" duplicada ({"valid":false,"valid":true,...}) deve falhar fechado.
+        let dup_verifier = dir.join("mock-cosign-dup.mjs");
+        std::fs::write(
+            &dup_verifier,
+            format!(
+                r#"process.stdout.write('{{"valid":false,"valid":true,"artifact_sha256":"{spdx_sha}","certificate_identity":"{identity}","certificate_oidc_issuer":"{issuer}"}}\n');"#
+            ),
+        )
+        .unwrap();
+        let err = verify_sbom_sigstore_oidc(
+            spdx_path.to_str().unwrap(),
+            spdx_bytes,
+            SigstoreVerifyOpts {
+                bundle_path: bundle_path.to_str().unwrap(),
+                trusted_root_path: Some(trusted_root_path.to_str().unwrap()),
+                policy_path: Some(policy_path.to_str().unwrap()),
+                cosign_verifier_path: Some(dup_verifier.to_str().unwrap()),
+            },
+            None,
+        )
+        .expect_err("parser do relatório Sigstore deve rejeitar chave valid duplicada");
+        assert!(
+            format!("{err:#}").contains("duplicate JSON object key"),
+            "esperava erro de chave duplicada no relatório Sigstore, obtido: {err:#}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
