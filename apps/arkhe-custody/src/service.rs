@@ -1941,4 +1941,141 @@ mod tests {
 
         handle.abort();
     }
+
+    #[tokio::test]
+    async fn commit_generates_uuidv7_receipt_id() {
+        use crate::revocation::RevocationCollateral;
+        use crate::store::InMemoryCustodyStore;
+        use arkhe_verify_core::rfc3161::{
+            build_p256_crl_der, build_p256_tsa_chain_from_seeds, build_rfc3161_cms_token_from_seed,
+        };
+        use arkhe_verify_core::snapshot_checkpoint::{
+            SignedSnapshotCheckpoint, SNAPSHOT_CHECKPOINT_VERSION,
+        };
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        struct LocalKmsSigner(SigningKey);
+
+        #[async_trait]
+        impl KmsCheckpointSigner for LocalKmsSigner {
+            async fn sign_commitment(
+                &self,
+                commitment: &[u8; 32],
+            ) -> Result<(String, String), CustodyError> {
+                let sig = self.0.sign(commitment);
+                Ok((STANDARD.encode(sig.to_bytes()), "kms-uuidv7-test".into()))
+            }
+        }
+
+        struct LocalTsaClient {
+            root_der: Vec<u8>,
+            leaf_der: Vec<u8>,
+            leaf_seed: [u8; 32],
+            gen_time: u64,
+        }
+
+        #[async_trait]
+        impl TsaClient for LocalTsaClient {
+            async fn timestamp_digest(
+                &self,
+                commitment: &[u8; 32],
+            ) -> Result<Vec<u8>, CustodyError> {
+                build_rfc3161_cms_token_from_seed(
+                    commitment,
+                    1,
+                    self.gen_time,
+                    &self.leaf_seed,
+                    &[self.leaf_der.clone(), self.root_der.clone()],
+                )
+                .map_err(CustodyError::Tsa)
+            }
+        }
+
+        struct LocalCrlFetcher(Vec<u8>);
+
+        #[async_trait]
+        impl RevocationFetcher for LocalCrlFetcher {
+            async fn fetch_for_cms_token(
+                &self,
+                _token_der: &[u8],
+            ) -> Result<RevocationCollateral, CustodyError> {
+                Ok(RevocationCollateral {
+                    crls_der_b64: vec![STANDARD.encode(&self.0)],
+                    ocsp_responses_der_b64: Vec::new(),
+                    captured_at_unix: 1_770_000_000,
+                    source_urls: vec!["http://localhost/uuidv7-test.crl".into()],
+                })
+            }
+        }
+
+        let snapshot_sk = SigningKey::from_bytes(&[0x41; 32]);
+        let snapshot_trust = SnapshotCheckpointTrust::single_key(
+            "snap-key-v7",
+            snapshot_sk.verifying_key().to_bytes(),
+        );
+        let gen_time = 1_770_000_000u64;
+        let root_seed = [0x42; 32];
+        let leaf_seed = [0x43; 32];
+        let (root_der, leaf_der) = build_p256_tsa_chain_from_seeds(
+            &root_seed,
+            &leaf_seed,
+            gen_time - 3600,
+            gen_time + 86_400,
+        )
+        .unwrap();
+        let crl_der =
+            build_p256_crl_der(&root_der, &root_seed, gen_time - 60, gen_time + 86_400, &[])
+                .unwrap();
+
+        let service = CustodyService::new(
+            Arc::new(InMemoryCustodyStore::new()),
+            snapshot_trust,
+            Arc::new(LocalKmsSigner(SigningKey::from_bytes(&[0x44; 32]))),
+            Arc::new(LocalTsaClient {
+                root_der: root_der.clone(),
+                leaf_der,
+                leaf_seed,
+                gen_time,
+            }),
+            vec![root_der],
+            Arc::new(LocalCrlFetcher(crl_der)),
+            None,
+            None,
+        );
+
+        let mmr_root = *blake3::hash(b"mmr-uuidv7-receipt").as_bytes();
+        let mut checkpoint = SignedSnapshotCheckpoint {
+            version: SNAPSHOT_CHECKPOINT_VERSION,
+            tenant_id: "tenant-uuidv7".into(),
+            snapshot_id: "snap-uuidv7".into(),
+            mmr_root,
+            leaf_count: 1,
+            issued_at: gen_time,
+            key_id: "snap-key-v7".into(),
+            signature_hex: String::new(),
+        };
+        let sig = snapshot_sk.sign(&checkpoint.signing_bytes());
+        checkpoint.signature_hex = hex::encode(sig.to_bytes());
+
+        let bundle = service
+            .commit(CustodyCommitRequest {
+                query_digest_hex: hex::encode(blake3::hash(b"q-v7").as_bytes()),
+                answer_digest_hex: hex::encode(blake3::hash(b"a-v7").as_bytes()),
+                evidence_ids: vec!["ev-v7".into()],
+                mmr_root_hex: hex::encode(mmr_root),
+                snapshot_checkpoint: checkpoint,
+                tenant_id: Some("tenant-uuidv7".into()),
+            })
+            .await
+            .expect("commit de custódia deve suceder");
+
+        let parsed =
+            uuid::Uuid::parse_str(&bundle.receipt_id).expect("receipt_id deve ser um UUID válido");
+        assert_eq!(
+            parsed.get_version_num(),
+            7,
+            "receipt_id deve usar UUIDv7 para ordenação em índice B-Tree, obtido: {}",
+            bundle.receipt_id
+        );
+    }
 }
