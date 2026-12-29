@@ -62,6 +62,10 @@ arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", features =
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
+[[bin]]
+name = "arkhe-p9-wasmi"
+path = "src/bin/arkhe_p9_wasmi.rs"
+
 [[bench]]
 name = "authenticated_dispatch_bench"
 harness = false
