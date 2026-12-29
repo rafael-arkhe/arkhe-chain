@@ -228,6 +228,30 @@ pub enum ExecutionBand {
     NonNominal = 2,
 }
 
+impl ExecutionBand {
+    /// Retorna o valor numérico ordinal (`0..=2`) da banda canônica de execução (`R-I41`).
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Retorna o identificador textual canônico (`"NOMINAL"`, `"OFF_NOMINAL"`, `"NON_NOMINAL"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nominal => "NOMINAL",
+            Self::OffNominal => "OFF_NOMINAL",
+            Self::NonNominal => "NON_NOMINAL",
+        }
+    }
+
+    /// Compõe múltiplas bandas de execução exclusivamente via `max()` (`R-I41`).
+    pub fn compose_max<I>(bands: I) -> Self
+    where
+        I: IntoIterator<Item = Self>,
+    {
+        bands.into_iter().fold(Self::Nominal, std::cmp::max)
+    }
+}
+
 /// Status formal de um invariante na matriz canônica RED-ARKHE v4.2 (`R-I01..R-I43`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RedArkheInvariantStatus {
@@ -271,6 +295,24 @@ pub const RED_ARKHE_V42_RESERVED_INVARIANTS: [RedArkheInvariantEntry; 2] = [
         reconciliation_note: "Slot reservado entre P12 v4.0 (R-I31) e P9 v4.2 (R-I34); reconciliado em modo fail-closed sem promoção silenciosa.",
     },
 ];
+
+/// Consulta fail-closed do status canônico de um invariante na matriz RED-ARKHE v4.2 (`R-I01..R-I43`).
+///
+/// - `R-I01..R-I31` e `R-I34..R-I43` => `Some(RedArkheInvariantStatus::Enforced)`.
+/// - `R-I32` e `R-I33` => `Some(RedArkheInvariantStatus::ReservedReconciled)`.
+/// - Qualquer outro identificador (fora de faixa, malformado ou com espaços) => `None`.
+pub fn red_arkhe_v42_invariant_status(id: &str) -> Option<RedArkheInvariantStatus> {
+    let suffix = id.strip_prefix("R-I")?;
+    if suffix.len() != 2 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let number: u8 = suffix.parse().ok()?;
+    match number {
+        1..=31 | 34..=43 => Some(RedArkheInvariantStatus::Enforced),
+        32 | 33 => Some(RedArkheInvariantStatus::ReservedReconciled),
+        _ => None,
+    }
+}
 
 /// Estado operacional de execução ortogonal à resposta de enforcement (`R-I41`).
 ///
@@ -353,6 +395,17 @@ impl ExecutionState {
     /// Indica se o estado exige aprovação humana (`HitlRequired` ou superior).
     pub const fn requires_hitl(self) -> bool {
         (self as u8) >= (Self::HitlRequired as u8)
+    }
+
+    /// Projeta deterministicamente o estado de execução na tríade canônica
+    /// `Nominal / OffNominal / NonNominal` (`R-I41`), separando explicitamente o estado
+    /// operacional de execução da resposta discreta `L0–L5`.
+    pub const fn execution_band(&self) -> ExecutionBand {
+        match self {
+            Self::Nominal => ExecutionBand::Nominal,
+            Self::Caution | Self::Restricted | Self::HitlRequired => ExecutionBand::OffNominal,
+            Self::GracefulTermination | Self::AbsorbingHalt => ExecutionBand::NonNominal,
+        }
     }
 }
 
@@ -1675,6 +1728,11 @@ impl BehavioralContainmentMachine {
     /// Retorna o estado operacional de execução atual (`R-I41`).
     pub const fn execution_state(&self) -> ExecutionState {
         ExecutionState::from_level_and_caution(self.current_level, self.caution_active)
+    }
+
+    /// Retorna a projeção canônica `Nominal / OffNominal / NonNominal` do estado atual (`R-I41`).
+    pub const fn execution_band(&self) -> ExecutionBand {
+        self.execution_state().execution_band()
     }
 
     /// Retorna a resposta de enforcement atual (`R-I41`).
