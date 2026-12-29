@@ -214,7 +214,7 @@ def _safe_urlopen_json(
     opener = _build_egress_opener()
     with opener.open(request, timeout=timeout_secs) as response:
         raw = _read_bounded_bytes(response, max_bytes=max_bytes)
-    return json.loads(raw.decode("utf-8"))
+    return _loads_strict_json(raw.decode("utf-8"))
 
 
 _OPTIONAL_BINDING_KEYS = (
@@ -264,7 +264,7 @@ def verify_http(base_url, receipt, trust, expect_purpose, accept_language=None, 
         detail = raw or str(exc.reason)
         if raw:
             try:
-                payload = json.loads(raw)
+                payload = _loads_strict_json(raw)
                 if isinstance(payload, dict):
                     code = payload.get("code")
                     detail = payload.get("message") or payload.get("error") or detail
@@ -369,7 +369,7 @@ def verify_mcp(binary, receipt, trust, expect_purpose, **bindings):
         content = response["result"].get("content") or []
         msg = content[0].get("text") if content and isinstance(content[0], dict) else ""
         raise RuntimeError(msg or t("sdk.mcp_tool_error"))
-    return json.loads(response["result"]["content"][0]["text"])
+    return _loads_strict_json(response["result"]["content"][0]["text"])
 
 
 def _request(process, message):
@@ -395,4 +395,4 @@ def _read(stdout):
             length = int(line.split(b":", 1)[1].strip())
     if length is None:
         raise RuntimeError("quadro MCP sem cabeçalho Content-Length")
-    return json.loads(stdout.read(length).decode())
+    return _loads_strict_json(stdout.read(length).decode())
