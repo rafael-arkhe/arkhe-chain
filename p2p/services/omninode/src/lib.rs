@@ -5,6 +5,7 @@ pub mod libp2p_transport;
 pub mod router_config;
 pub mod server;
 pub mod storage;
+pub mod transport_route;
 #[cfg(feature = "risc0-prover")]
 pub mod zk_prover;
 
