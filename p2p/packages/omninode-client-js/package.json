@@ -5,9 +5,10 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
-    "build": "tsc",
-    "typecheck": "tsc --noEmit",
-    "test": "tsc && node --test test/omninode-client.test.mjs"
+    "build": "if command -v tsc >/dev/null 2>&1; then tsc; else npx --yes -p typescript@5.4.5 tsc; fi",
+    "typecheck": "if command -v tsc >/dev/null 2>&1; then tsc --noEmit; else npx --yes -p typescript@5.4.5 tsc --noEmit; fi",
+    "pretest": "npm run build",
+    "test": "node --test test/omninode-client.test.mjs"
   },
   "devDependencies": {
     "typescript": "^5.4.0"

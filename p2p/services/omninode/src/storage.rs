@@ -1,6 +1,9 @@
 use arkhe_afir::verifier::AfirReplaySnapshot;
 use arkhe_core::{to_canonical_cbor, Digest32};
 use arkhe_omninode_client::CidV1;
+use arkhe_p2p_guard::{
+    InMemoryQuarantineStore, QuarantineError, QuarantineRecord, QuarantineStore, ViolationKind,
+};
 use arkhe_spice::{InferenceChain, InferenceStepNode};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::collections::HashMap;
@@ -228,6 +231,15 @@ impl SqliteChunkStore {
                 session_id TEXT NOT NULL,
                 nonce BLOB NOT NULL CHECK (length(nonce) = 16),
                 PRIMARY KEY (session_id, nonce)
+            );
+            CREATE TABLE IF NOT EXISTS omninode_peer_quarantine (
+                peer_id TEXT PRIMARY KEY,
+                violations INTEGER NOT NULL,
+                strike_count INTEGER NOT NULL,
+                banned_until_unix_secs INTEGER NOT NULL,
+                last_violation_unix_secs INTEGER NOT NULL,
+                last_reason TEXT NOT NULL,
+                updated_at_unix_secs INTEGER NOT NULL
             );
             ",
         )
@@ -595,9 +607,248 @@ impl ChunkStore for SqliteChunkStore {
     }
 }
 
+fn parse_quarantine_row(
+    peer_id: String,
+    violations: i64,
+    strike_count: i64,
+    banned_until: i64,
+    last_violation: i64,
+    last_reason_raw: String,
+    updated_at: i64,
+) -> Result<QuarantineRecord, QuarantineError> {
+    let violations = u32::try_from(violations).map_err(|_| {
+        QuarantineError::Persistence(format!(
+            "valor inválido de violations em omninode_peer_quarantine: {violations}"
+        ))
+    })?;
+    let strike_count = u32::try_from(strike_count).map_err(|_| {
+        QuarantineError::Persistence(format!(
+            "valor inválido de strike_count em omninode_peer_quarantine: {strike_count}"
+        ))
+    })?;
+    let banned_until_unix_secs = u64::try_from(banned_until).map_err(|_| {
+        QuarantineError::Persistence(format!(
+            "valor inválido de banned_until_unix_secs em omninode_peer_quarantine: {banned_until}"
+        ))
+    })?;
+    let last_violation_unix_secs = u64::try_from(last_violation).map_err(|_| {
+        QuarantineError::Persistence(format!(
+            "valor inválido de last_violation_unix_secs em omninode_peer_quarantine: {last_violation}"
+        ))
+    })?;
+    let updated_at_unix_secs = u64::try_from(updated_at).map_err(|_| {
+        QuarantineError::Persistence(format!(
+            "valor inválido de updated_at_unix_secs em omninode_peer_quarantine: {updated_at}"
+        ))
+    })?;
+    let last_reason = ViolationKind::parse_canonical(&last_reason_raw)?;
+
+    Ok(QuarantineRecord {
+        peer_id,
+        violations,
+        strike_count,
+        banned_until_unix_secs,
+        last_violation_unix_secs,
+        last_reason,
+        updated_at_unix_secs,
+    })
+}
+
+impl QuarantineStore for SqliteChunkStore {
+    fn load_record(&self, peer_id: &str) -> Result<Option<QuarantineRecord>, QuarantineError> {
+        if self.conn.is_poisoned() {
+            return Err(QuarantineError::LockPoisoned);
+        }
+        let conn_mutex = self.read_conn.as_ref().unwrap_or(&self.conn);
+        let conn = conn_mutex
+            .lock()
+            .map_err(|_| QuarantineError::LockPoisoned)?;
+        let row: Option<(String, i64, i64, i64, i64, String, i64)> = conn
+            .query_row(
+                "SELECT peer_id, violations, strike_count, banned_until_unix_secs,
+                        last_violation_unix_secs, last_reason, updated_at_unix_secs
+                 FROM omninode_peer_quarantine
+                 WHERE peer_id = ?1",
+                params![peer_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| QuarantineError::Persistence(e.to_string()))?;
+
+        match row {
+            Some((
+                peer_id,
+                violations,
+                strike_count,
+                banned_until,
+                last_violation,
+                last_reason,
+                updated_at,
+            )) => Ok(Some(parse_quarantine_row(
+                peer_id,
+                violations,
+                strike_count,
+                banned_until,
+                last_violation,
+                last_reason,
+                updated_at,
+            )?)),
+            None => Ok(None),
+        }
+    }
+
+    fn save_record(&self, record: &QuarantineRecord) -> Result<(), QuarantineError> {
+        let violations = i64::from(record.violations);
+        let strike_count = i64::from(record.strike_count);
+        let banned_until = i64::try_from(record.banned_until_unix_secs).map_err(|_| {
+            QuarantineError::Persistence(format!(
+                "banned_until_unix_secs {} excede i64 SQLite",
+                record.banned_until_unix_secs
+            ))
+        })?;
+        let last_violation = i64::try_from(record.last_violation_unix_secs).map_err(|_| {
+            QuarantineError::Persistence(format!(
+                "last_violation_unix_secs {} excede i64 SQLite",
+                record.last_violation_unix_secs
+            ))
+        })?;
+        let updated_at = i64::try_from(record.updated_at_unix_secs).map_err(|_| {
+            QuarantineError::Persistence(format!(
+                "updated_at_unix_secs {} excede i64 SQLite",
+                record.updated_at_unix_secs
+            ))
+        })?;
+
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| QuarantineError::LockPoisoned)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| QuarantineError::Persistence(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO omninode_peer_quarantine (
+                peer_id, violations, strike_count, banned_until_unix_secs,
+                last_violation_unix_secs, last_reason, updated_at_unix_secs
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(peer_id) DO UPDATE SET
+                violations = excluded.violations,
+                strike_count = excluded.strike_count,
+                banned_until_unix_secs = excluded.banned_until_unix_secs,
+                last_violation_unix_secs = excluded.last_violation_unix_secs,
+                last_reason = excluded.last_reason,
+                updated_at_unix_secs = excluded.updated_at_unix_secs",
+            params![
+                record.peer_id.as_str(),
+                violations,
+                strike_count,
+                banned_until,
+                last_violation,
+                record.last_reason.as_str(),
+                updated_at,
+            ],
+        )
+        .map_err(|e| QuarantineError::Persistence(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| QuarantineError::Persistence(e.to_string()))?;
+        Ok(())
+    }
+
+    fn list_active_quarantines(
+        &self,
+        now_unix_secs: u64,
+    ) -> Result<Vec<QuarantineRecord>, QuarantineError> {
+        if self.conn.is_poisoned() {
+            return Err(QuarantineError::LockPoisoned);
+        }
+        let now = i64::try_from(now_unix_secs).map_err(|_| {
+            QuarantineError::Persistence(format!("now_unix_secs {now_unix_secs} excede i64 SQLite"))
+        })?;
+        let conn_mutex = self.read_conn.as_ref().unwrap_or(&self.conn);
+        let conn = conn_mutex
+            .lock()
+            .map_err(|_| QuarantineError::LockPoisoned)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT peer_id, violations, strike_count, banned_until_unix_secs,
+                        last_violation_unix_secs, last_reason, updated_at_unix_secs
+                 FROM omninode_peer_quarantine
+                 WHERE banned_until_unix_secs > ?1
+                 ORDER BY banned_until_unix_secs DESC, peer_id ASC",
+            )
+            .map_err(|e| QuarantineError::Persistence(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![now], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })
+            .map_err(|e| QuarantineError::Persistence(e.to_string()))?;
+
+        let mut records = Vec::new();
+        for row in rows {
+            let (
+                peer_id,
+                violations,
+                strike_count,
+                banned_until,
+                last_violation,
+                last_reason,
+                updated_at,
+            ) = row.map_err(|e| QuarantineError::Persistence(e.to_string()))?;
+            records.push(parse_quarantine_row(
+                peer_id,
+                violations,
+                strike_count,
+                banned_until,
+                last_violation,
+                last_reason,
+                updated_at,
+            )?);
+        }
+        Ok(records)
+    }
+
+    fn remove_record(&self, peer_id: &str) -> Result<bool, QuarantineError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| QuarantineError::LockPoisoned)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| QuarantineError::Persistence(e.to_string()))?;
+        let affected = tx
+            .execute(
+                "DELETE FROM omninode_peer_quarantine WHERE peer_id = ?1",
+                params![peer_id],
+            )
+            .map_err(|e| QuarantineError::Persistence(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| QuarantineError::Persistence(e.to_string()))?;
+        Ok(affected > 0)
+    }
+}
+
 #[derive(Clone)]
 pub struct ChunkStorage {
     store: Arc<dyn ChunkStore>,
+    quarantine_store: Arc<dyn QuarantineStore>,
     read_semaphore: Arc<Semaphore>,
     health_semaphore: Arc<Semaphore>,
     read_timeout: Duration,
@@ -616,22 +867,27 @@ impl ChunkStorage {
         Self::in_memory().expect("falha ao inicializar banco SQLite em memória do OmniNode")
     }
 
-    /// Abre um armazenamento durável de chunks apoiado por SQLite WAL em `path`.
+    /// Abre um armazenamento durável de chunks e quarentena apoiado por SQLite WAL em `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ChunkStorageError> {
-        let store = SqliteChunkStore::open(path)?;
-        Ok(Self::with_store(Arc::new(store)))
+        let store = Arc::new(SqliteChunkStore::open(path)?);
+        let chunk_store: Arc<dyn ChunkStore> = Arc::clone(&store) as Arc<dyn ChunkStore>;
+        let quarantine_store: Arc<dyn QuarantineStore> = store;
+        Ok(Self::with_store(chunk_store).with_quarantine_store(quarantine_store))
     }
 
     /// Cria um armazenamento SQLite em memória com tratamento explícito de erro.
     pub fn in_memory() -> Result<Self, ChunkStorageError> {
-        let store = SqliteChunkStore::in_memory()?;
-        Ok(Self::with_store(Arc::new(store)))
+        let store = Arc::new(SqliteChunkStore::in_memory()?);
+        let chunk_store: Arc<dyn ChunkStore> = Arc::clone(&store) as Arc<dyn ChunkStore>;
+        let quarantine_store: Arc<dyn QuarantineStore> = store;
+        Ok(Self::with_store(chunk_store).with_quarantine_store(quarantine_store))
     }
 
     /// Constrói um `ChunkStorage` sobre uma implementação customizada de [`ChunkStore`].
     pub fn with_store(store: Arc<dyn ChunkStore>) -> Self {
         Self {
             store,
+            quarantine_store: Arc::new(InMemoryQuarantineStore::new()),
             read_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_READS)),
             health_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_HEALTH_CHECKS)),
             read_timeout: DEFAULT_READ_TIMEOUT,
@@ -639,6 +895,40 @@ impl ChunkStorage {
         }
     }
 
+    /// Injeta um [`QuarantineStore`] customizado (ex.: SQLite WAL ou double fail-closed em testes).
+    pub fn with_quarantine_store(mut self, quarantine_store: Arc<dyn QuarantineStore>) -> Self {
+        self.quarantine_store = quarantine_store;
+        self
+    }
+
+    /// Retorna referência compartilhada ao [`QuarantineStore`] acoplado a este armazenamento.
+    pub fn quarantine_store(&self) -> Arc<dyn QuarantineStore> {
+        Arc::clone(&self.quarantine_store)
+    }
+}
+
+impl QuarantineStore for ChunkStorage {
+    fn load_record(&self, peer_id: &str) -> Result<Option<QuarantineRecord>, QuarantineError> {
+        self.quarantine_store.load_record(peer_id)
+    }
+
+    fn save_record(&self, record: &QuarantineRecord) -> Result<(), QuarantineError> {
+        self.quarantine_store.save_record(record)
+    }
+
+    fn list_active_quarantines(
+        &self,
+        now_unix_secs: u64,
+    ) -> Result<Vec<QuarantineRecord>, QuarantineError> {
+        self.quarantine_store.list_active_quarantines(now_unix_secs)
+    }
+
+    fn remove_record(&self, peer_id: &str) -> Result<bool, QuarantineError> {
+        self.quarantine_store.remove_record(peer_id)
+    }
+}
+
+impl ChunkStorage {
     /// Configura o tempo limite máximo para leituras assíncronas de chunks.
     pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
         self.read_timeout = timeout;

@@ -1,0 +1,34 @@
+[Unit]
+Description=Arkhe OmniNode Domínio B — Serviço P2P com Overlay Fail-Closed (Tor sobre WireGuard)
+After=arkhe-omninode-wg.service arkhe-omninode-tor.service
+BindsTo=arkhe-omninode-wg.service arkhe-omninode-tor.service
+Requires=arkhe-omninode-wg.service arkhe-omninode-tor.service
+
+[Service]
+Type=simple
+User=omninode
+Group=omninode
+Environment=OMNINODE_STORAGE_PATH=/var/lib/omninode/chunks.sqlite3
+Environment=OMNINODE_IDENTITY_KEY_PATH=/var/lib/omninode/omninode-identity.key
+Environment=OMNINODE_LISTEN_ADDR=/ip4/127.0.0.1/tcp/9001
+Environment=OMNINODE_HEALTH_ADDR=127.0.0.1:9002
+Environment=OMNINODE_PRIVACY_MODE=tor_over_wireguard
+Environment=OMNINODE_TOR_SOCKS_ADDR=127.0.0.1:9050
+Environment=OMNINODE_WG_INTERFACE=wg0
+Environment=OMNINODE_OVERLAY_PROBE_TIMEOUT_MS=2000
+Environment=OMNINODE_ALLOW_CLEARNET_FALLBACK=false
+ExecStart=/usr/local/bin/omninode-service
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/omninode
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
