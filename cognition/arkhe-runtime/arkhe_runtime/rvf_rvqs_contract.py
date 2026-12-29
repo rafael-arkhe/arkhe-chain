@@ -120,13 +120,13 @@ def _require_strict_non_neg_int(value: Any, field_name: str, code: RvfRvqsErrorC
 
 
 def _require_hex64(value: Any, field_name: str, code: RvfRvqsErrorCode) -> str:
-    if not is_strict_hex(value, expected_len=64):
+    if not is_strict_hex(value, expected_len=64, lowercase_only=True):
         raise RvfRvqsContractError(
             f"Campo '{field_name}' deve ser digest hexadecimal minúsculo de 64 caracteres.",
             code=code,
             details={"field": field_name},
         )
-    return str(value)
+    return value
 
 
 def _require_bytes32_hex(
@@ -142,15 +142,14 @@ def _require_bytes32_hex(
             code=code,
             details={"field": field_name},
         )
-    raw = value.strip().lower()
-    if raw.startswith("0x"):
-        raw = raw[2:]
-    if not is_strict_hex(raw, expected_len=64):
+    if not is_strict_hex(value, expected_len=64, lowercase_only=False, allow_0x_prefix=True):
+        raw_len = len(value[2:]) if value.startswith("0x") else len(value)
         raise RvfRvqsContractError(
-            f"Campo bytes32 '{field_name}' exige exatamente 64 caracteres hexadecimais.",
+            f"Campo bytes32 '{field_name}' exige exatamente 64 caracteres hexadecimais estritos.",
             code=code,
-            details={"field": field_name, "length": len(raw)},
+            details={"field": field_name, "length": raw_len},
         )
+    raw = value[2:].lower() if value.startswith("0x") else value.lower()
     if not allow_zero and raw == ("00" * 32):
         raise RvfRvqsContractError(
             f"Campo bytes32 '{field_name}' não pode ser totalmente nulo.",

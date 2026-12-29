@@ -4721,3 +4721,110 @@ def test_experiment_pretraining_isoflop_hex_validators_reject_whitespace_bypass(
         with pytest.raises(IsoFlopScalingError) as exc_iso:
             verify_isoflop_empirical_report(tampered)
         assert exc_iso.value.reason == "invalid_isoflop_empirical_report_digest"
+
+
+def test_f01_jcs_core_decode_strict_hex_bytes() -> None:
+    """Guardrail #1: decode_strict_hex_bytes decodifica hex estrito e rejeita whitespace/inválidos fail-closed."""
+    from arkhe_runtime.f01_jcs_core import (
+        F01JcsCanonicalizationError,
+        decode_strict_hex_bytes,
+    )
+
+    assert decode_strict_hex_bytes("deadbeef") == b"\xde\xad\xbe\xef"
+    assert decode_strict_hex_bytes("deadbeef", expected_bytes=4) == b"\xde\xad\xbe\xef"
+    assert decode_strict_hex_bytes("deadbeef", expected_len=8) == b"\xde\xad\xbe\xef"
+    assert (
+        decode_strict_hex_bytes("0xdeadbeef", expected_bytes=4, allow_0x_prefix=True)
+        == b"\xde\xad\xbe\xef"
+    )
+    assert (
+        decode_strict_hex_bytes(
+            "sha256:" + ("ab" * 32),
+            expected_bytes=32,
+            allow_sha256_prefix=True,
+        )
+        == b"\xab" * 32
+    )
+    assert (
+        decode_strict_hex_bytes("DeAdBeEf", expected_bytes=4, lowercase_only=False)
+        == b"\xde\xad\xbe\xef"
+    )
+    assert decode_strict_hex_bytes("", allow_empty=True) == b""
+    assert decode_strict_hex_bytes("", expected_bytes=0, allow_empty=True) == b""
+
+    invalid_cases: tuple[object, ...] = (
+        None,
+        1234,
+        b"deadbeef",
+        "",
+        "abc",
+        "dead beef",
+        " deadbeef",
+        "deadbeef ",
+        "dead\tbeef",
+        "dead\nbeef",
+        "dead\rbeef",
+        "DEADBEEF",
+        "0xdeadbeef",
+        "sha256:deadbeef",
+        "zzzz",
+    )
+    for bad in invalid_cases:
+        with pytest.raises(F01JcsCanonicalizationError) as exc_info:
+            decode_strict_hex_bytes(bad, field_name="test_digest")
+        assert exc_info.value.invariant == "F0-I03"
+        assert exc_info.value.reason == "invalid_strict_hex"
+
+    # Rejeita comprimento divergente, prefixo duplo e parâmetros conflitantes.
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes("deadbeef", expected_bytes=8)
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes("0xdead  beef", expected_bytes=5, allow_0x_prefix=True)
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes(
+            "sha256:0xdeadbeef",
+            expected_bytes=4,
+            allow_0x_prefix=True,
+            allow_sha256_prefix=True,
+        )
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes("deadbeef", expected_bytes=4, expected_len=6)
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes("deadbeef", expected_bytes=-1)
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes("deadbeef", expected_len=7)
+
+
+def test_model_pin_helpers_accept_custom_pathlike(tmp_path: Path) -> None:
+    """Teste consumidor: load_model_pin e validate_promoted_pretraining_pin aceitam os.PathLike[str]."""
+    import inspect
+    import os
+
+    from arkhe_runtime.pretraining_shard_verifier import (
+        load_model_pin,
+        validate_promoted_pretraining_pin,
+    )
+
+    class _CustomPinPath(os.PathLike[str]):
+        def __init__(self, target: Path) -> None:
+            self._target = target
+
+        def __fspath__(self) -> str:
+            return os.fspath(self._target)
+
+    for fn in (load_model_pin, validate_promoted_pretraining_pin):
+        pin_annotation = str(inspect.signature(fn).parameters["pin_path"].annotation)
+        assert "PathLike" in pin_annotation, (
+            f"{fn.__name__} deve declarar pin_path com os.PathLike[str], obtido: {pin_annotation}"
+        )
+
+    pin_file = tmp_path / "promoted-pin.toml"
+    pin_file.write_text(
+        'id = "arkhe-pretrain-pin-v1"\nsnapshot = "2026-12-28T00:00:00Z"\n',
+        encoding="utf-8",
+    )
+    custom_path = _CustomPinPath(pin_file)
+
+    loaded = load_model_pin(custom_path)
+    assert loaded["id"] == "arkhe-pretrain-pin-v1"
+    assert validate_promoted_pretraining_pin(custom_path) == "arkhe-pretrain-pin-v1"

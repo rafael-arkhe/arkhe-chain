@@ -121,13 +121,13 @@ def _as_bytes(raw: bytes | bytearray | memoryview, *, field_name: str) -> bytes:
 
 
 def _require_hex64_value(value: Any, *, field_name: str, code: RvfRvqsErrorCode) -> str:
-    if not is_strict_hex(value, expected_len=64):
+    if not is_strict_hex(value, expected_len=64, lowercase_only=True):
         raise RvfRvqsContractError(
             f"Campo '{field_name}' exige digest hexadecimal minúsculo de 64 caracteres.",
             code=code,
             details={"field": field_name},
         )
-    return str(value)
+    return value
 
 
 def encode_rvqs_header(header: RvqsHeader) -> bytes:

@@ -640,6 +640,20 @@ pub enum CustodianQuorumError {
     QuorumLockPoisoned,
 }
 
+/// Decodifica estritamente uma assinatura Ed25519 em hexadecimal canônico (F0.1):
+/// exige exatamente 128 bytes ASCII `[0-9a-f]` minúsculos, sem espaços ou prefixos.
+pub fn decode_strict_ed25519_sig_hex(raw: &str) -> Result<[u8; 64], &'static str> {
+    if raw.len() != 128 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(
+            "assinatura Ed25519 deve conter exatamente 128 caracteres hexadecimais minúsculos",
+        );
+    }
+    let mut out = [0u8; 64];
+    hex::decode_to_slice(raw, &mut out)
+        .map_err(|_| "falha ao decodificar assinatura Ed25519 em hexadecimal estrito")?;
+    Ok(out)
+}
+
 /// Calcula o digest BLAKE3 canônico com separador de domínio para assinatura dos custódios.
 pub fn canonical_custodian_vote_digest(
     action: CustodianAction,
@@ -752,9 +766,10 @@ impl PhysicalCustodianQuorum {
         self.verified_certificates.load(Ordering::Acquire)
     }
 
-    /// Verifica estritamente um certificado `3/5` para `expected_action`, avançando a época
-    /// monotônica atomicamente somente após todas as assinaturas serem validadas.
-    pub fn verify_certificate(
+    /// Valida criptograficamente um certificado `3/5` para `expected_action` e verifica a
+    /// monotonicidade da época **sem** commitar `last_accepted_epoch` nem incrementar o contador
+    /// de certificados verificados.
+    pub fn prepare_certificate(
         &self,
         cert: &CustodianQuorumCertificate,
         expected_action: CustodianAction,
@@ -765,10 +780,11 @@ impl PhysicalCustodianQuorum {
                 found: cert.action,
             });
         }
-        if cert.epoch == 0 {
+        let last_accepted = self.last_accepted_epoch()?;
+        if cert.epoch == 0 || cert.epoch <= last_accepted {
             return Err(CustodianQuorumError::EpochRegression {
-                provided: 0,
-                last_accepted: self.last_accepted_epoch()?,
+                provided: cert.epoch,
+                last_accepted,
             });
         }
 
@@ -800,16 +816,12 @@ impl PhysicalCustodianQuorum {
                     vote.custodian_id.clone(),
                 ));
             };
-            let sig_bytes = hex::decode(vote.signature_hex.trim()).map_err(|_| {
+            let sig_bytes = decode_strict_ed25519_sig_hex(&vote.signature_hex).map_err(|_| {
                 CustodianQuorumError::InvalidSignature {
                     custodian_id: vote.custodian_id.clone(),
                 }
             })?;
-            let sig = Signature::from_slice(&sig_bytes).map_err(|_| {
-                CustodianQuorumError::InvalidSignature {
-                    custodian_id: vote.custodian_id.clone(),
-                }
-            })?;
+            let sig = Signature::from_bytes(&sig_bytes);
             vk.verify_strict(&digest, &sig).map_err(|_| {
                 CustodianQuorumError::InvalidSignature {
                     custodian_id: vote.custodian_id.clone(),
@@ -825,21 +837,7 @@ impl PhysicalCustodianQuorum {
             });
         }
 
-        let mut epoch_guard = self
-            .last_accepted_epoch
-            .lock()
-            .map_err(|_| CustodianQuorumError::QuorumLockPoisoned)?;
-        if cert.epoch <= *epoch_guard {
-            return Err(CustodianQuorumError::EpochRegression {
-                provided: cert.epoch,
-                last_accepted: *epoch_guard,
-            });
-        }
-        *epoch_guard = cert.epoch;
-        drop(epoch_guard);
-
         valid_custodians.sort();
-        self.verified_certificates.fetch_add(1, Ordering::AcqRel);
         Ok(QuorumVerificationReceipt {
             action: cert.action,
             epoch: cert.epoch,
@@ -848,6 +846,37 @@ impl PhysicalCustodianQuorum {
             total_custodians: PHYSICAL_CUSTODIAN_COUNT,
             certificate_digest_hex: hex::encode(digest),
         })
+    }
+
+    /// Confirma atomicamente a época `epoch` previamente validada por [`Self::prepare_certificate`],
+    /// rejeitando regressões concorrentes de forma fail-closed.
+    pub fn commit_epoch(&self, epoch: u64) -> Result<(), CustodianQuorumError> {
+        let mut epoch_guard = self
+            .last_accepted_epoch
+            .lock()
+            .map_err(|_| CustodianQuorumError::QuorumLockPoisoned)?;
+        if epoch == 0 || epoch <= *epoch_guard {
+            return Err(CustodianQuorumError::EpochRegression {
+                provided: epoch,
+                last_accepted: *epoch_guard,
+            });
+        }
+        *epoch_guard = epoch;
+        drop(epoch_guard);
+        self.verified_certificates.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Verifica estritamente um certificado `3/5` para `expected_action`, avançando a época
+    /// monotônica atomicamente somente após todas as assinaturas serem validadas.
+    pub fn verify_certificate(
+        &self,
+        cert: &CustodianQuorumCertificate,
+        expected_action: CustodianAction,
+    ) -> Result<QuorumVerificationReceipt, CustodianQuorumError> {
+        let receipt = self.prepare_certificate(cert, expected_action)?;
+        self.commit_epoch(receipt.epoch)?;
+        Ok(receipt)
     }
 }
 
@@ -924,9 +953,12 @@ impl QuorumGuardedHardwareEStopDriver {
         }
         let receipt = self
             .quorum
-            .verify_certificate(cert, CustodianAction::ClearHardwareLatch)
+            .prepare_certificate(cert, CustodianAction::ClearHardwareLatch)
             .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
         self.inner.clear_latches()?;
+        self.quorum
+            .commit_epoch(receipt.epoch)
+            .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
         self.quorum_kill_latched.store(false, Ordering::SeqCst);
         self.leash_tripped.store(false, Ordering::SeqCst);
         Ok(receipt)
