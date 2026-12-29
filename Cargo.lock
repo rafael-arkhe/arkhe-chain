@@ -5661,6 +5661,7 @@ dependencies = [
  "arkhe-openclaw",
  "arkhe-p2p-core",
  "arkhe-telemetry",
+ "arkhe-warden",
  "arkhe-zkvm-prover",
  "async-trait",
  "blake3",
