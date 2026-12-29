@@ -1499,3 +1499,201 @@ fn composite_hardware_estop_operator_reset_clears_sto_latch_after_quick_stop() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Teste consumidor ponta a ponta: quórum físico `3/5` custódios em `hardware.rs` e beacon
+/// criptográfico `LEASH` em `watchdog.rs` acoplados ao `SafetyPlaneEngine` devem disparar
+/// `SafeTorqueOff` no barramento FSoE em modo fail-closed e bloquear reset unilateral.
+#[test]
+fn quorum_3_of_5_and_leash_beacon_enforce_physical_sto_fail_closed() {
+    use arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge;
+    use arkhe_safety_core::{SafetyLayer, SafetyLimits};
+    use arkhe_safety_daemon::{
+        hardware::{
+            sign_custodian_vote, CustodianAction, CustodianKey, CustodianQuorumCertificate,
+            HardwareEStopDriver, PhysicalCustodianQuorum, QuorumGuardedHardwareEStopDriver,
+            FAIL_CLOSED_QUORUM_3_OF_5_REQUIRED, PHYSICAL_CUSTODIAN_COUNT,
+        },
+        watchdog::{
+            sign_leash_beacon, LeashBeaconConfig, LeashBeaconState, WatchdogLevel,
+            DEFAULT_LEASH_BEACON_ID,
+        },
+    };
+    use ed25519_dalek::SigningKey;
+
+    let uid = current_uid();
+    let operator_uid = uid.saturating_add(1);
+    let clock = Arc::new(MockMonotonicClock::new(30_000_000_000));
+    let (key, journal, _writer, dir) = spawn_test_audit_journal("quorum-leash-e2e", 0x73);
+
+    // 1. Configura quórum físico 3/5 custódios sobre o barramento FSoE Safety PLC.
+    let mut custodian_keys = Vec::with_capacity(PHYSICAL_CUSTODIAN_COUNT);
+    let mut custodian_signers = Vec::with_capacity(PHYSICAL_CUSTODIAN_COUNT);
+    for i in 0..PHYSICAL_CUSTODIAN_COUNT {
+        let sk = SigningKey::from_bytes(&[(i as u8) + 0x31; 32]);
+        custodian_keys.push(
+            CustodianKey::new(format!("custodio-{}", i + 1), sk.verifying_key())
+                .expect("custódio válido"),
+        );
+        custodian_signers.push(sk);
+    }
+    let quorum = Arc::new(PhysicalCustodianQuorum::new(custodian_keys).expect("quórum 3/5"));
+    let plc_key = [0x73u8; 32];
+    let bridge = Arc::new(SimulatedFsoePlcBridge::new(plc_key, 200_000));
+    let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
+    let ethercat = Arc::new(EtherCatHardwareEStopAdapter::with_fsoe_bridge(
+        bridge, layer,
+    ));
+    let guarded = Arc::new(QuorumGuardedHardwareEStopDriver::new(
+        ethercat.clone(),
+        quorum.clone(),
+    ));
+
+    // 2. Configura beacon criptográfico LEASH embutido no HierarchicalWatchdog do motor.
+    let leash_sk = SigningKey::from_bytes(&[0x99u8; 32]);
+    let leash_cfg = LeashBeaconConfig::try_new(
+        DEFAULT_LEASH_BEACON_ID,
+        leash_sk.verifying_key(),
+        1_000_000_000, // 1 s max TTL
+        true,
+    )
+    .expect("configuração LEASH válida");
+
+    let engine = SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![operator_uid],
+            limits: sample_limits(),
+            initial_joints: vec![],
+            verifying_key: None,
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: Vec::new(),
+        },
+        clock.clone(),
+        key,
+        journal,
+    )
+    .expect("SafetyPlaneEngine::new")
+    .with_hardware_driver(guarded.clone())
+    .with_leash_beacon(leash_cfg);
+
+    // 3. Arma o beacon LEASH com quadro assinado válido (TTL = 200 ms).
+    let arm_frame = sign_leash_beacon("LEASH", 1, 1, 200_000_000, false, &leash_sk);
+    assert_eq!(
+        engine
+            .record_leash_beacon(&arm_frame)
+            .expect("beacon LEASH válido"),
+        LeashBeaconState::Armed
+    );
+    let (state_ok, level_ok) = engine.tick_watchdog();
+    assert_eq!(state_ok, EStopState::Nominal);
+    assert_eq!(level_ok, WatchdogLevel::Healthy);
+    assert!(!guarded.is_sto_latched());
+
+    // 4. Expiração do TTL do beacon LEASH (mesmo com heartbeat local fresco) dispara STO no FSoE.
+    clock.advance_ms(250);
+    let hb = engine.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::Heartbeat {
+            seq: 1,
+            onchain_update: None,
+        },
+    );
+    assert!(hb.ok);
+
+    // Em CG-5 (Nominal -> ActiveStop -> DeEnergized), o primeiro tick com LEASH expirado
+    // já dispara SafeTorqueOff imediato no barramento FSoE e o tick seguinte conclui DeEnergized.
+    let (state_expired_1, level_expired) = engine.tick_watchdog();
+    assert_eq!(state_expired_1, EStopState::ActiveStop);
+    assert_eq!(level_expired, WatchdogLevel::CertifiedDeEnergized);
+    assert_eq!(engine.leash_state(), LeashBeaconState::Expired);
+    assert!(
+        guarded.is_sto_latched(),
+        "expiração do beacon LEASH deve acionar SafeTorqueOff imediatamente no barramento FSoE"
+    );
+    assert_eq!(ethercat.sto_invocations(), 1);
+
+    let (state_expired_2, _) = engine.tick_watchdog();
+    assert_eq!(state_expired_2, EStopState::DeEnergized);
+
+    // 5. OperatorReset unilateral via IPC é rejeitado fail-closed pelo quórum 3/5.
+    let unilateral_reset = engine.handle_command(
+        operator_uid,
+        None,
+        SafetyIpcCommand::OperatorReset {
+            reason: "tentativa_unilateral".into(),
+        },
+    );
+    assert!(
+        !unilateral_reset.ok,
+        "OperatorReset unilateral deve falhar fechado sob quórum 3/5"
+    );
+    assert!(
+        unilateral_reset
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains(FAIL_CLOSED_QUORUM_3_OF_5_REQUIRED),
+        "erro deve citar FAIL_CLOSED_QUORUM_3_OF_5_REQUIRED: {unilateral_reset:?}"
+    );
+    assert!(guarded.is_sto_latched());
+
+    // 6. Revogação explícita do beacon LEASH exige quórum 3/5 (época superior) para re-arme.
+    let revoke_frame = sign_leash_beacon("LEASH", 1, 2, 0, true, &leash_sk);
+    assert_eq!(
+        engine
+            .record_leash_beacon(&revoke_frame)
+            .expect("revogação LEASH assinada"),
+        LeashBeaconState::Revoked
+    );
+    assert_eq!(engine.leash_state(), LeashBeaconState::Revoked);
+
+    // Certificado 3/5 com época 2 re-arma o beacon LEASH e certificado 3/5 com época 3 limpa latch físico.
+    let renew_cert = CustodianQuorumCertificate {
+        action: CustodianAction::RenewLeash,
+        epoch: 2,
+        reason: "rearme_leash_pos_inspecao".into(),
+        votes: [0usize, 1, 2]
+            .into_iter()
+            .map(|idx| {
+                sign_custodian_vote(
+                    format!("custodio-{}", idx + 1),
+                    CustodianAction::RenewLeash,
+                    2,
+                    "rearme_leash_pos_inspecao",
+                    &custodian_signers[idx],
+                )
+            })
+            .collect(),
+    };
+    engine
+        .reset_leash_with_quorum(&quorum, &renew_cert, 500_000_000)
+        .expect("quórum 3/5 deve re-armar beacon LEASH");
+    assert_eq!(engine.leash_state(), LeashBeaconState::Armed);
+
+    let clear_cert = CustodianQuorumCertificate {
+        action: CustodianAction::ClearHardwareLatch,
+        epoch: 3,
+        reason: "liberacao_fisica_supervisionada".into(),
+        votes: [2usize, 3, 4]
+            .into_iter()
+            .map(|idx| {
+                sign_custodian_vote(
+                    format!("custodio-{}", idx + 1),
+                    CustodianAction::ClearHardwareLatch,
+                    3,
+                    "liberacao_fisica_supervisionada",
+                    &custodian_signers[idx],
+                )
+            })
+            .collect(),
+    };
+    guarded
+        .clear_latches_with_quorum(&clear_cert)
+        .expect("quórum 3/5 deve limpar latch físico no PLC");
+    assert!(!guarded.is_sto_latched());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

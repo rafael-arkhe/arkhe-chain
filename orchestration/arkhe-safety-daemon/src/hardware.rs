@@ -12,11 +12,16 @@ use arkhe_ethercat_types::barrier::{EtherCatPreemptionDriver, SafeStopMode};
 use arkhe_safety_core::{
     FsoeCommand, FsoePlcBridge, HardwareEStopState, SafetyAdmitReceipt, SafetyLayer, SafetyLimits,
 };
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc,
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
+use thiserror::Error;
 
 /// Hardware stop mode commanded to the actuator bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +72,16 @@ pub trait HardwareEStopDriver: Send + Sync {
     /// Acesso opcional ao [`SafetyLayer`] autenticado associado ao driver FSoE.
     fn safety_layer(&self) -> Option<&SafetyLayer> {
         None
+    }
+
+    /// Retorna `true` quando o driver exige quórum físico 3/5 de custódios para reset de latch.
+    fn requires_custodian_quorum(&self) -> bool {
+        false
+    }
+
+    /// Retorna `true` quando o latch físico foi disparado por perda ou revogação do beacon `LEASH`.
+    fn is_leash_tripped(&self) -> bool {
+        false
     }
 }
 
@@ -493,6 +508,471 @@ impl HardwareEStopDriver for CompositeHardwareEStopDriver {
     fn safety_layer(&self) -> Option<&SafetyLayer> {
         self.primary.safety_layer()
     }
+
+    fn requires_custodian_quorum(&self) -> bool {
+        self.primary.requires_custodian_quorum()
+    }
+
+    fn is_leash_tripped(&self) -> bool {
+        self.primary.is_leash_tripped()
+    }
+}
+
+/// Número fixo de custódios físicos no conjunto de governança de emergência (`3/5`).
+pub const PHYSICAL_CUSTODIAN_COUNT: usize = 5;
+/// Limiar mínimo de assinaturas distintas válidas para autorização do quórum físico (`3/5`).
+pub const PHYSICAL_CUSTODIAN_QUORUM_THRESHOLD: usize = 3;
+/// Separador de domínio BLAKE3 para votos criptográficos do quórum físico `3/5`.
+pub const PHYSICAL_CUSTODIAN_QUORUM_DOMAIN: &[u8] = b"ARKHE:PHYSICAL_CUSTODIAN_QUORUM:v1\0";
+/// Código de erro fail-closed emitido quando `clear_latches` unilateral é tentado sob quórum 3/5.
+pub const FAIL_CLOSED_QUORUM_3_OF_5_REQUIRED: &str = "FAIL_CLOSED_QUORUM_3_OF_5_REQUIRED";
+
+/// Identidade e chave pública Ed25519 de um custódio físico autorizado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustodianKey {
+    pub custodian_id: String,
+    pub verifying_key: VerifyingKey,
+}
+
+impl CustodianKey {
+    /// Cria uma chave de custódio físico validando identificador não vazio.
+    pub fn new(
+        custodian_id: impl Into<String>,
+        verifying_key: VerifyingKey,
+    ) -> Result<Self, CustodianQuorumError> {
+        let custodian_id = custodian_id.into();
+        if custodian_id.trim().is_empty() {
+            return Err(CustodianQuorumError::InvalidCustodianSet(
+                "identificador de custódio vazio não permitido".into(),
+            ));
+        }
+        Ok(Self {
+            custodian_id,
+            verifying_key,
+        })
+    }
+}
+
+/// Ações físicas protegidas pelo quórum `3/5` de custódios.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CustodianAction {
+    /// Comanda desligamento físico imediato (`SafeTorqueOff`) no barramento FSoE Safety PLC.
+    EngagePhysicalKill,
+    /// Autoriza limpeza supervisionada de latches físicos (`quorum_kill`, `LEASH` e PLC).
+    ClearHardwareLatch,
+    /// Autoriza renovação ou re-arme de época do beacon `LEASH`.
+    RenewLeash,
+}
+
+impl CustodianAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EngagePhysicalKill => "ENGAGE_PHYSICAL_KILL",
+            Self::ClearHardwareLatch => "CLEAR_HARDWARE_LATCH",
+            Self::RenewLeash => "RENEW_LEASH",
+        }
+    }
+}
+
+/// Voto individual assinado em Ed25519 por um dos 5 custódios físicos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustodianVote {
+    pub custodian_id: String,
+    pub action: CustodianAction,
+    pub epoch: u64,
+    pub signature_hex: String,
+}
+
+/// Certificado de quórum físico reunindo os votos dos custódios para uma ação e época monotônica.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustodianQuorumCertificate {
+    pub action: CustodianAction,
+    pub epoch: u64,
+    pub reason: String,
+    pub votes: Vec<CustodianVote>,
+}
+
+/// Recibo determinístico de verificação bem-sucedida de quórum `3/5`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuorumVerificationReceipt {
+    pub action: CustodianAction,
+    pub epoch: u64,
+    pub valid_custodians: Vec<String>,
+    pub threshold: usize,
+    pub total_custodians: usize,
+    pub certificate_digest_hex: String,
+}
+
+/// Erros fail-closed na validação do conjunto e dos certificados do quórum físico `3/5`.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum CustodianQuorumError {
+    #[error("conjunto de custódios físicos inválido: {0}")]
+    InvalidCustodianSet(String),
+    #[error(
+        "quórum físico insuficiente: {valid} assinaturas válidas de {required} exigidas (3/5)"
+    )]
+    InsufficientQuorum { valid: usize, required: usize },
+    #[error("regressão ou replay de época do quórum: fornecida {provided}, última aceita {last_accepted}")]
+    EpochRegression { provided: u64, last_accepted: u64 },
+    #[error("custódio desconhecido no certificado de quórum: {0}")]
+    UnknownCustodian(String),
+    #[error("voto duplicado do custódio no mesmo certificado: {0}")]
+    DuplicateCustodianVote(String),
+    #[error(
+        "ação incompatível no certificado de quórum: esperada {expected:?}, encontrada {found:?}"
+    )]
+    ActionMismatch {
+        expected: CustodianAction,
+        found: CustodianAction,
+    },
+    #[error("época incompatível no voto do custódio {custodian_id}: esperada {expected}, encontrada {found}")]
+    VoteEpochMismatch {
+        custodian_id: String,
+        expected: u64,
+        found: u64,
+    },
+    #[error("assinatura Ed25519 inválida para o custódio {custodian_id}")]
+    InvalidSignature { custodian_id: String },
+    #[error("lock interno do quórum físico envenenado (fail-closed)")]
+    QuorumLockPoisoned,
+}
+
+/// Calcula o digest BLAKE3 canônico com separador de domínio para assinatura dos custódios.
+pub fn canonical_custodian_vote_digest(
+    action: CustodianAction,
+    epoch: u64,
+    reason: &str,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(PHYSICAL_CUSTODIAN_QUORUM_DOMAIN);
+    hasher.update(action.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&epoch.to_le_bytes());
+    hasher.update(&(reason.len() as u64).to_le_bytes());
+    hasher.update(reason.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// Assina um voto de custódio físico com Ed25519 sobre o digest canônico da ação e época.
+pub fn sign_custodian_vote(
+    custodian_id: impl Into<String>,
+    action: CustodianAction,
+    epoch: u64,
+    reason: &str,
+    signing_key: &SigningKey,
+) -> CustodianVote {
+    let digest = canonical_custodian_vote_digest(action, epoch, reason);
+    let sig = signing_key.sign(&digest);
+    CustodianVote {
+        custodian_id: custodian_id.into(),
+        action,
+        epoch,
+        signature_hex: hex::encode(sig.to_bytes()),
+    }
+}
+
+/// Verificador fail-closed de quórum físico `3/5` custódios com época estritamente monotônica.
+///
+/// Opera inteiramente em memória (zero I/O de disco ou rede) para uso seguro próximo ao
+/// barramento FSoE Safety PLC.
+pub struct PhysicalCustodianQuorum {
+    custodians: HashMap<String, VerifyingKey>,
+    last_accepted_epoch: Mutex<u64>,
+    verified_certificates: AtomicU64,
+}
+
+impl std::fmt::Debug for PhysicalCustodianQuorum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let last_epoch = self.last_accepted_epoch.lock().map(|g| *g).ok();
+        f.debug_struct("PhysicalCustodianQuorum")
+            .field("custodian_count", &self.custodians.len())
+            .field("threshold", &PHYSICAL_CUSTODIAN_QUORUM_THRESHOLD)
+            .field("last_accepted_epoch", &last_epoch)
+            .field(
+                "verified_certificates",
+                &self.verified_certificates.load(Ordering::Acquire),
+            )
+            .finish()
+    }
+}
+
+impl PhysicalCustodianQuorum {
+    /// Constrói o quórum físico exigindo exatamente 5 custódios com IDs e chaves públicas distintos.
+    pub fn new(custodians: Vec<CustodianKey>) -> Result<Self, CustodianQuorumError> {
+        if custodians.len() != PHYSICAL_CUSTODIAN_COUNT {
+            return Err(CustodianQuorumError::InvalidCustodianSet(format!(
+                "esperados exatamente {PHYSICAL_CUSTODIAN_COUNT} custódios, recebidos {}",
+                custodians.len()
+            )));
+        }
+        let mut by_id = HashMap::with_capacity(PHYSICAL_CUSTODIAN_COUNT);
+        let mut seen_keys = HashSet::with_capacity(PHYSICAL_CUSTODIAN_COUNT);
+        for key in custodians {
+            if key.custodian_id.trim().is_empty() {
+                return Err(CustodianQuorumError::InvalidCustodianSet(
+                    "identificador de custódio vazio não permitido".into(),
+                ));
+            }
+            if !seen_keys.insert(key.verifying_key.to_bytes()) {
+                return Err(CustodianQuorumError::InvalidCustodianSet(format!(
+                    "chave pública Ed25519 duplicada para o custódio '{}'",
+                    key.custodian_id
+                )));
+            }
+            if by_id
+                .insert(key.custodian_id.clone(), key.verifying_key)
+                .is_some()
+            {
+                return Err(CustodianQuorumError::InvalidCustodianSet(format!(
+                    "identificador de custódio duplicado: '{}'",
+                    key.custodian_id
+                )));
+            }
+        }
+        Ok(Self {
+            custodians: by_id,
+            last_accepted_epoch: Mutex::new(0),
+            verified_certificates: AtomicU64::new(0),
+        })
+    }
+
+    /// Retorna a última época monotônica aceita (ou erro fail-closed se o lock foi envenenado).
+    pub fn last_accepted_epoch(&self) -> Result<u64, CustodianQuorumError> {
+        self.last_accepted_epoch
+            .lock()
+            .map(|guard| *guard)
+            .map_err(|_| CustodianQuorumError::QuorumLockPoisoned)
+    }
+
+    /// Total de certificados `3/5` verificados com sucesso.
+    pub fn verified_certificates(&self) -> u64 {
+        self.verified_certificates.load(Ordering::Acquire)
+    }
+
+    /// Verifica estritamente um certificado `3/5` para `expected_action`, avançando a época
+    /// monotônica atomicamente somente após todas as assinaturas serem validadas.
+    pub fn verify_certificate(
+        &self,
+        cert: &CustodianQuorumCertificate,
+        expected_action: CustodianAction,
+    ) -> Result<QuorumVerificationReceipt, CustodianQuorumError> {
+        if cert.action != expected_action {
+            return Err(CustodianQuorumError::ActionMismatch {
+                expected: expected_action,
+                found: cert.action,
+            });
+        }
+        if cert.epoch == 0 {
+            return Err(CustodianQuorumError::EpochRegression {
+                provided: 0,
+                last_accepted: self.last_accepted_epoch()?,
+            });
+        }
+
+        let digest = canonical_custodian_vote_digest(cert.action, cert.epoch, &cert.reason);
+        let mut seen_custodians = HashSet::with_capacity(cert.votes.len());
+        let mut valid_custodians = Vec::with_capacity(cert.votes.len());
+
+        for vote in &cert.votes {
+            if !seen_custodians.insert(vote.custodian_id.as_str()) {
+                return Err(CustodianQuorumError::DuplicateCustodianVote(
+                    vote.custodian_id.clone(),
+                ));
+            }
+            if vote.action != expected_action {
+                return Err(CustodianQuorumError::ActionMismatch {
+                    expected: expected_action,
+                    found: vote.action,
+                });
+            }
+            if vote.epoch != cert.epoch {
+                return Err(CustodianQuorumError::VoteEpochMismatch {
+                    custodian_id: vote.custodian_id.clone(),
+                    expected: cert.epoch,
+                    found: vote.epoch,
+                });
+            }
+            let Some(vk) = self.custodians.get(&vote.custodian_id) else {
+                return Err(CustodianQuorumError::UnknownCustodian(
+                    vote.custodian_id.clone(),
+                ));
+            };
+            let sig_bytes = hex::decode(vote.signature_hex.trim()).map_err(|_| {
+                CustodianQuorumError::InvalidSignature {
+                    custodian_id: vote.custodian_id.clone(),
+                }
+            })?;
+            let sig = Signature::from_slice(&sig_bytes).map_err(|_| {
+                CustodianQuorumError::InvalidSignature {
+                    custodian_id: vote.custodian_id.clone(),
+                }
+            })?;
+            vk.verify_strict(&digest, &sig).map_err(|_| {
+                CustodianQuorumError::InvalidSignature {
+                    custodian_id: vote.custodian_id.clone(),
+                }
+            })?;
+            valid_custodians.push(vote.custodian_id.clone());
+        }
+
+        if valid_custodians.len() < PHYSICAL_CUSTODIAN_QUORUM_THRESHOLD {
+            return Err(CustodianQuorumError::InsufficientQuorum {
+                valid: valid_custodians.len(),
+                required: PHYSICAL_CUSTODIAN_QUORUM_THRESHOLD,
+            });
+        }
+
+        let mut epoch_guard = self
+            .last_accepted_epoch
+            .lock()
+            .map_err(|_| CustodianQuorumError::QuorumLockPoisoned)?;
+        if cert.epoch <= *epoch_guard {
+            return Err(CustodianQuorumError::EpochRegression {
+                provided: cert.epoch,
+                last_accepted: *epoch_guard,
+            });
+        }
+        *epoch_guard = cert.epoch;
+        drop(epoch_guard);
+
+        valid_custodians.sort();
+        self.verified_certificates.fetch_add(1, Ordering::AcqRel);
+        Ok(QuorumVerificationReceipt {
+            action: cert.action,
+            epoch: cert.epoch,
+            valid_custodians,
+            threshold: PHYSICAL_CUSTODIAN_QUORUM_THRESHOLD,
+            total_custodians: PHYSICAL_CUSTODIAN_COUNT,
+            certificate_digest_hex: hex::encode(digest),
+        })
+    }
+}
+
+/// Decorator de [`HardwareEStopDriver`] que acopla o quórum físico `3/5` de custódios e o
+/// disparo físico por perda/revogação do beacon `LEASH` diretamente acima do barramento FSoE.
+///
+/// - Qualquer parada (`command_stop`, `command_quorum_kill`, `notify_leash_loss`) permanece
+///   sempre habilitada e fail-closed.
+/// - `clear_latches()` unilateral é sempre bloqueado com [`FAIL_CLOSED_QUORUM_3_OF_5_REQUIRED`];
+///   somente [`Self::clear_latches_with_quorum`] com certificado `3/5` válido e época monotônica
+///   autoriza o reset supervisionado.
+pub struct QuorumGuardedHardwareEStopDriver {
+    inner: Arc<dyn HardwareEStopDriver>,
+    quorum: Arc<PhysicalCustodianQuorum>,
+    quorum_kill_latched: Arc<AtomicBool>,
+    leash_tripped: Arc<AtomicBool>,
+}
+
+impl QuorumGuardedHardwareEStopDriver {
+    /// Encapsula um driver de hardware existente com governança física `3/5` e latch de `LEASH`.
+    pub fn new(inner: Arc<dyn HardwareEStopDriver>, quorum: Arc<PhysicalCustodianQuorum>) -> Self {
+        Self {
+            inner,
+            quorum,
+            quorum_kill_latched: Arc::new(AtomicBool::new(false)),
+            leash_tripped: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Acesso ao verificador de quórum físico `3/5`.
+    pub fn quorum(&self) -> &Arc<PhysicalCustodianQuorum> {
+        &self.quorum
+    }
+
+    /// Retorna `true` se um kill físico autorizado por quórum `3/5` estiver travado.
+    pub fn is_quorum_kill_latched(&self) -> bool {
+        self.quorum_kill_latched.load(Ordering::Acquire)
+    }
+
+    /// Executa kill físico imediato (`SafeTorqueOff`) mediante certificado válido de `3/5` custódios.
+    pub fn command_quorum_kill(
+        &self,
+        cert: &CustodianQuorumCertificate,
+    ) -> Result<QuorumVerificationReceipt, String> {
+        let receipt = self
+            .quorum
+            .verify_certificate(cert, CustodianAction::EngagePhysicalKill)
+            .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
+        // Trava o latch local antes do comando FSoE para preservar fail-closed mesmo em falha de barramento.
+        self.quorum_kill_latched.store(true, Ordering::SeqCst);
+        let reason = format!("quorum_3_of_5_kill:epoch={}:{}", receipt.epoch, cert.reason);
+        self.inner
+            .command_stop(HardwareStopCommand::SafeTorqueOff, &reason)?;
+        Ok(receipt)
+    }
+
+    /// Dispara imediatamente `SafeTorqueOff` no barramento FSoE ao detectar expiração ou revogação
+    /// do beacon `LEASH`, travando o latch físico até reset supervisionado por quórum `3/5`.
+    pub fn notify_leash_loss(&self, reason: &str) -> Result<(), String> {
+        self.leash_tripped.store(true, Ordering::SeqCst);
+        let stop_reason = format!("leash_beacon_loss:{reason}");
+        self.inner
+            .command_stop(HardwareStopCommand::SafeTorqueOff, &stop_reason)
+    }
+
+    /// Limpa latches físicos (incluindo `quorum_kill` e `LEASH`) somente com certificado `3/5`
+    /// válido (`ClearHardwareLatch`) e após o driver FSoE subjacente confirmar reset.
+    pub fn clear_latches_with_quorum(
+        &self,
+        cert: &CustodianQuorumCertificate,
+    ) -> Result<QuorumVerificationReceipt, String> {
+        if self.inner.is_hardware_estop_asserted() {
+            return Err("hardware_estop_input_still_asserted".into());
+        }
+        let receipt = self
+            .quorum
+            .verify_certificate(cert, CustodianAction::ClearHardwareLatch)
+            .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
+        self.inner.clear_latches()?;
+        self.quorum_kill_latched.store(false, Ordering::SeqCst);
+        self.leash_tripped.store(false, Ordering::SeqCst);
+        Ok(receipt)
+    }
+}
+
+impl HardwareEStopDriver for QuorumGuardedHardwareEStopDriver {
+    fn command_stop(&self, mode: HardwareStopCommand, reason: &str) -> Result<(), String> {
+        self.inner.command_stop(mode, reason)
+    }
+
+    fn is_sto_latched(&self) -> bool {
+        self.inner.is_sto_latched()
+            || self.quorum_kill_latched.load(Ordering::Acquire)
+            || self.leash_tripped.load(Ordering::Acquire)
+    }
+
+    fn is_quick_stop_latched(&self) -> bool {
+        self.inner.is_quick_stop_latched()
+    }
+
+    fn is_hardware_estop_asserted(&self) -> bool {
+        self.inner.is_hardware_estop_asserted()
+            || self.quorum_kill_latched.load(Ordering::Acquire)
+            || self.leash_tripped.load(Ordering::Acquire)
+    }
+
+    fn clear_latches(&self) -> Result<(), String> {
+        Err(FAIL_CLOSED_QUORUM_3_OF_5_REQUIRED.to_string())
+    }
+
+    fn fsoe_bridge(&self) -> Option<Arc<dyn FsoePlcBridge + Send + Sync>> {
+        self.inner.fsoe_bridge()
+    }
+
+    fn safety_layer(&self) -> Option<&SafetyLayer> {
+        self.inner.safety_layer()
+    }
+
+    fn requires_custodian_quorum(&self) -> bool {
+        true
+    }
+
+    fn is_leash_tripped(&self) -> bool {
+        self.leash_tripped.load(Ordering::Acquire)
+    }
 }
 
 #[cfg(test)]
@@ -610,5 +1090,187 @@ mod tests {
         assert!(adapter
             .command_stop(HardwareStopCommand::QuickStop, "link_lost")
             .is_err());
+    }
+
+    fn sample_custodians() -> (Vec<CustodianKey>, Vec<SigningKey>) {
+        let mut keys = Vec::new();
+        let mut signers = Vec::new();
+        for i in 0..PHYSICAL_CUSTODIAN_COUNT {
+            let sk = SigningKey::from_bytes(&[(i as u8) + 0x11; 32]);
+            keys.push(
+                CustodianKey::new(format!("custodio-{}", i + 1), sk.verifying_key())
+                    .expect("custódio válido"),
+            );
+            signers.push(sk);
+        }
+        (keys, signers)
+    }
+
+    #[test]
+    fn physical_custodian_quorum_enforces_exact_5_custodians_and_3_of_5_threshold() {
+        let (keys, signers) = sample_custodians();
+
+        // Conjunto com menos de 5 custódios falha fechado.
+        assert!(matches!(
+            PhysicalCustodianQuorum::new(keys[..4].to_vec()),
+            Err(CustodianQuorumError::InvalidCustodianSet(_))
+        ));
+
+        // Chave pública duplicada falha fechado.
+        let mut dup_keys = keys.clone();
+        dup_keys[4] = CustodianKey::new("custodio-5", signers[0].verifying_key()).unwrap();
+        assert!(matches!(
+            PhysicalCustodianQuorum::new(dup_keys),
+            Err(CustodianQuorumError::InvalidCustodianSet(_))
+        ));
+
+        let quorum = PhysicalCustodianQuorum::new(keys).expect("quórum 3/5 válido");
+
+        // 2/5 votos é insuficiente (fail-closed).
+        let cert_2 = CustodianQuorumCertificate {
+            action: CustodianAction::EngagePhysicalKill,
+            epoch: 1,
+            reason: "emergencia_fisica".into(),
+            votes: vec![
+                sign_custodian_vote(
+                    "custodio-1",
+                    CustodianAction::EngagePhysicalKill,
+                    1,
+                    "emergencia_fisica",
+                    &signers[0],
+                ),
+                sign_custodian_vote(
+                    "custodio-2",
+                    CustodianAction::EngagePhysicalKill,
+                    1,
+                    "emergencia_fisica",
+                    &signers[1],
+                ),
+            ],
+        };
+        assert_eq!(
+            quorum.verify_certificate(&cert_2, CustodianAction::EngagePhysicalKill),
+            Err(CustodianQuorumError::InsufficientQuorum {
+                valid: 2,
+                required: 3,
+            })
+        );
+
+        // Voto duplicado do mesmo custódio para inflar 2/5 -> 3/5 falha fechado.
+        let mut cert_dup = cert_2.clone();
+        cert_dup.votes.push(cert_2.votes[0].clone());
+        assert_eq!(
+            quorum.verify_certificate(&cert_dup, CustodianAction::EngagePhysicalKill),
+            Err(CustodianQuorumError::DuplicateCustodianVote(
+                "custodio-1".into()
+            ))
+        );
+
+        // 3/5 assinaturas distintas válidas são aceitas e avançam a época monotônica.
+        let mut cert_3 = cert_2;
+        cert_3.votes.push(sign_custodian_vote(
+            "custodio-4",
+            CustodianAction::EngagePhysicalKill,
+            1,
+            "emergencia_fisica",
+            &signers[3],
+        ));
+        let receipt = quorum
+            .verify_certificate(&cert_3, CustodianAction::EngagePhysicalKill)
+            .expect("quórum 3/5 válido deve ser aceito");
+        assert_eq!(receipt.epoch, 1);
+        assert_eq!(
+            receipt.valid_custodians,
+            vec!["custodio-1", "custodio-2", "custodio-4"]
+        );
+        assert_eq!(quorum.last_accepted_epoch().unwrap(), 1);
+
+        // Replay da mesma época (1 <= 1) falha fechado.
+        assert_eq!(
+            quorum.verify_certificate(&cert_3, CustodianAction::EngagePhysicalKill),
+            Err(CustodianQuorumError::EpochRegression {
+                provided: 1,
+                last_accepted: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn quorum_guarded_driver_enforces_sto_on_quorum_kill_leash_loss_and_blocks_unilateral_reset() {
+        let (keys, signers) = sample_custodians();
+        let quorum = Arc::new(PhysicalCustodianQuorum::new(keys).expect("quórum 3/5"));
+        let primary = Arc::new(EtherCatHardwareEStopAdapter::new());
+        let guarded = QuorumGuardedHardwareEStopDriver::new(primary.clone(), quorum);
+
+        assert!(guarded.requires_custodian_quorum());
+        assert!(!guarded.is_sto_latched());
+        assert!(!guarded.is_leash_tripped());
+
+        // 1. Perda do beacon LEASH dispara imediatamente STO no barramento FSoE.
+        guarded
+            .notify_leash_loss("leash_ttl_expired")
+            .expect("STO por perda de LEASH deve ser confirmado pelo PLC");
+        assert!(guarded.is_leash_tripped());
+        assert!(guarded.is_sto_latched());
+        assert!(guarded.is_hardware_estop_asserted());
+        assert_eq!(primary.sto_invocations(), 1);
+
+        // 2. Reset unilateral sem quórum 3/5 é bloqueado fail-closed.
+        let unilateral_err = guarded
+            .clear_latches()
+            .expect_err("clear_latches unilateral deve falhar fechado");
+        assert_eq!(unilateral_err, FAIL_CLOSED_QUORUM_3_OF_5_REQUIRED);
+        assert!(guarded.is_sto_latched());
+
+        // 3. Reset com quórum 3/5 válido (época 1) limpa latches físicos e do PLC.
+        let reset_cert = CustodianQuorumCertificate {
+            action: CustodianAction::ClearHardwareLatch,
+            epoch: 1,
+            reason: "inspecao_fisica_concluida".into(),
+            votes: [0usize, 2, 4]
+                .into_iter()
+                .map(|idx| {
+                    sign_custodian_vote(
+                        format!("custodio-{}", idx + 1),
+                        CustodianAction::ClearHardwareLatch,
+                        1,
+                        "inspecao_fisica_concluida",
+                        &signers[idx],
+                    )
+                })
+                .collect(),
+        };
+        let reset_receipt = guarded
+            .clear_latches_with_quorum(&reset_cert)
+            .expect("reset supervisionado 3/5 deve liberar latches");
+        assert_eq!(reset_receipt.epoch, 1);
+        assert!(!guarded.is_leash_tripped());
+        assert!(!guarded.is_sto_latched());
+
+        // 4. Kill físico autorizado por quórum 3/5 (época 2) dispara STO no PLC.
+        let kill_cert = CustodianQuorumCertificate {
+            action: CustodianAction::EngagePhysicalKill,
+            epoch: 2,
+            reason: "contencao_p11_emergencial".into(),
+            votes: [1usize, 3, 4]
+                .into_iter()
+                .map(|idx| {
+                    sign_custodian_vote(
+                        format!("custodio-{}", idx + 1),
+                        CustodianAction::EngagePhysicalKill,
+                        2,
+                        "contencao_p11_emergencial",
+                        &signers[idx],
+                    )
+                })
+                .collect(),
+        };
+        let kill_receipt = guarded
+            .command_quorum_kill(&kill_cert)
+            .expect("kill físico 3/5 deve acionar STO");
+        assert_eq!(kill_receipt.epoch, 2);
+        assert!(guarded.is_quorum_kill_latched());
+        assert!(guarded.is_sto_latched());
+        assert_eq!(primary.sto_invocations(), 2);
     }
 }
