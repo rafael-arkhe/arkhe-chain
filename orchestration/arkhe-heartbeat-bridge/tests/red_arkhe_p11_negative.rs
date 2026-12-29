@@ -363,3 +363,121 @@ fn t_r_16_leash_beacon_omission_or_envelope_violation_blocks_execution_deny_by_o
         Err(LeashError::BeaconExpired { .. })
     ));
 }
+
+/// Consumidor integrado (`R-I07..R-I09` + `Warden W2/W4` + `HeartbeatBridge`):
+/// 3/5 custódios distintos acionam imediatamente latch persistente no `Warden W2`
+/// (inclusive sobre disco), emitem `OutcomeReport` no `Warden W4` e bloqueiam
+/// `HeartbeatBridge::relay_once()` em modo fail-closed.
+#[tokio::test]
+async fn quorum_three_of_five_engages_persistent_w2_w4_and_blocks_heartbeat_bridge() {
+    use arkhe_heartbeat_bridge::{
+        BridgeError, HeartbeatBridge, InMemoryXClockSource, SimulatedSafetyPlaneContract,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (keys, registry) = make_custodian_keys();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("arkhe-w2-latch-{}-{nanos}", std::process::id()));
+    let latch_file = dir.join("warden-w2.latch.json");
+
+    let w2 = Arc::new(
+        InMemoryWardenW2Latch::with_persist_path(latch_file.clone())
+            .expect("criar latch W2 persistente"),
+    );
+    let w4 = Arc::new(InMemoryWardenW4Sink::new());
+    let mut quorum =
+        PhysicalKillQuorum::new(registry, w2.clone(), w4.clone()).expect("quórum 5 custódios");
+
+    let xclock = Arc::new(InMemoryXClockSource::new());
+    xclock
+        .push_clock_end_block(1, 1_700_000_001, "hash-1")
+        .unwrap();
+    let contract = Arc::new(SimulatedSafetyPlaneContract::new(
+        "0x1111111111111111111111111111111111111111",
+        10,
+        1_700_000_001,
+    ));
+    let bridge = HeartbeatBridge::new(
+        "bridge-quorum-consumer",
+        SigningKey::from_bytes(&[0x44; 32]),
+        dir.join("unused.sock"),
+        5_000,
+        xclock,
+        contract,
+    )
+    .with_warden_w2_latch(w2.clone());
+
+    let t = MonotonicTimestampNs::from_millis(80_000);
+    for (idx, (custodian_id, sk)) in keys.iter().enumerate().take(2) {
+        let share = PhysicalCustodianShare::sign(
+            custodian_id,
+            sk,
+            42,
+            [0xB0 + idx as u8; 16],
+            "kill fisico 3/5",
+            t,
+        )
+        .unwrap();
+        let dec = quorum.submit_share(share, t).unwrap();
+        assert!(matches!(dec, PhysicalKillDecision::SubQuorumPending { .. }));
+    }
+
+    // 3º custódio distinto atinge 3/5 -> dispara imediatamente Warden W2 + Warden W4.
+    let share3 = PhysicalCustodianShare::sign(
+        &keys[2].0,
+        &keys[2].1,
+        42,
+        [0xB2; 16],
+        "kill fisico 3/5",
+        MonotonicTimestampNs::from_millis(80_010),
+    )
+    .unwrap();
+    let decision = quorum
+        .submit_share(share3, MonotonicTimestampNs::from_millis(80_010))
+        .expect("quórum 3/5 deve fechar com sucesso");
+    match decision {
+        PhysicalKillDecision::QuorumReachedLatched {
+            latch_record,
+            outcome_report,
+        } => {
+            assert_eq!(latch_record.warden, "W2");
+            assert_eq!(latch_record.custodian_ids.len(), 3);
+            assert_eq!(outcome_report.warden, "W4");
+            assert_eq!(
+                outcome_report.outcome_kind,
+                OutcomeKind::PhysicalKillQuorumEngaged
+            );
+            assert_eq!(outcome_report.quorum_count, 3);
+            assert_eq!(outcome_report.quorum_threshold, 3);
+            assert!(outcome_report.latched_w2);
+        }
+        other => panic!("esperado QuorumReachedLatched, obtido: {other:?}"),
+    }
+
+    assert!(quorum.is_latched());
+    assert!(w2.is_latched());
+    assert_eq!(w4.reports().len(), 1);
+
+    // Recarga do latch W2 a partir do disco comprova persistência entre reinícios.
+    let reloaded_w2 = InMemoryWardenW2Latch::with_persist_path(latch_file)
+        .expect("recarregar latch W2 persistido");
+    assert!(
+        reloaded_w2.is_latched(),
+        "latch W2 deve permanecer ativo após recarga de disco"
+    );
+
+    // Consumidor HeartbeatBridge bloqueia relay fail-closed imediatamente.
+    let relay_err = bridge
+        .relay_once()
+        .await
+        .expect_err("HeartbeatBridge deve bloquear fail-closed com Warden W2 latched");
+    assert!(
+        matches!(relay_err, BridgeError::WardenW2Latched),
+        "esperado BridgeError::WardenW2Latched, obtido: {relay_err:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
