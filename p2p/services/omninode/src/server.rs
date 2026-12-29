@@ -28,7 +28,7 @@ use crate::libp2p_transport::{
 };
 use crate::storage::{ChunkStorage, PersistedReplayNonce, PersistedStepRecord};
 
-pub use crate::libp2p_transport::{send_request, OMNINODE_RPC_PROTOCOL};
+pub use crate::libp2p_transport::{send_request, send_request_with_overlay, OMNINODE_RPC_PROTOCOL};
 
 /// Limite máximo de bytes por frame CBOR de requisição recebida via `libp2p`.
 pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;

@@ -361,11 +361,23 @@ mod privacy_overlay_guard {
     async fn allows_wireguard_dial_when_interface_up_and_forbids_clearnet_fallback() {
         // 1. Invariante I-06: allow_clearnet_fallback=true é proibido fora de PrivacyMode::Standard.
         for mode in [
+            PrivacyMode::TorRequired,
+            PrivacyMode::WireGuardRequired,
             PrivacyMode::TorOnly,
             PrivacyMode::WireGuardOnly,
             PrivacyMode::TorOverWireGuard,
         ] {
             let mut invalid = match mode {
+                PrivacyMode::TorRequired => {
+                    let mut p = PrivacyOverlayPolicy::tor_only("127.0.0.1:9050".parse().unwrap());
+                    p.mode = PrivacyMode::TorRequired;
+                    p
+                }
+                PrivacyMode::WireGuardRequired => {
+                    let mut p = PrivacyOverlayPolicy::wireguard_only("wg0");
+                    p.mode = PrivacyMode::WireGuardRequired;
+                    p
+                }
                 PrivacyMode::TorOnly => {
                     PrivacyOverlayPolicy::tor_only("127.0.0.1:9050".parse().unwrap())
                 }

@@ -9,7 +9,7 @@ use omninode_service::admission::{
 use omninode_service::health::{spawn_loopback_health_server, OmniNodeHealthMonitor};
 use omninode_service::libp2p_transport::load_or_create_persistent_keypair;
 use omninode_service::privacy_overlay::{
-    OverlayProbe, PrivacyMode, PrivacyOverlayPolicy, SidecarOverlayProbe,
+    ensure_domain_b_runtime, OverlayProbe, PrivacyMode, PrivacyOverlayPolicy, SidecarOverlayProbe,
 };
 use omninode_service::router_config::OmniNodeRouterConfig;
 use omninode_service::server::{
@@ -99,11 +99,46 @@ fn parse_trusted_afir_keys_from_env() -> Result<Vec<MlDsa65PublicKey>, String> {
     }
 }
 
+fn parse_privacy_mode_from_env() -> Result<PrivacyMode, String> {
+    match std::env::var("OMNINODE_PRIVACY_MODE") {
+        Ok(val) => val.parse::<PrivacyMode>().map_err(|err| err.to_string()),
+        Err(std::env::VarError::NotPresent) => Ok(PrivacyMode::Standard),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("OMNINODE_PRIVACY_MODE contém bytes UTF-8 inválidos".to_string())
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let telemetry = arkhe_telemetry::init("omninode", "info,omninode_service=info")
         .await
         .expect("falha ao inicializar telemetria do OmniNode");
+
+    if let Err(err) = ensure_domain_b_runtime() {
+        tracing::error!(
+            service = "omninode",
+            error = %err,
+            "Execução bloqueada em runtime stateless proibido (Domínio B fail-closed)"
+        );
+        eprintln!("Inicialização bloqueada (fail-closed): {err}");
+        telemetry.shutdown().await;
+        std::process::exit(1);
+    }
+
+    let privacy_mode = match parse_privacy_mode_from_env() {
+        Ok(mode) => mode,
+        Err(err) => {
+            tracing::error!(
+                service = "omninode",
+                error = %err,
+                "Configuração OMNINODE_PRIVACY_MODE inválida (fail-closed)"
+            );
+            eprintln!("Erro de configuração no OmniNode: {err}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
 
     let allow_volatile = match parse_allow_volatile_flag() {
         Ok(flag) => flag,
@@ -584,6 +619,7 @@ async fn main() {
         service = "omninode",
         peer_id = %server.peer_id(),
         listen_addr = %listen_addr,
+        privacy_mode = %privacy_mode,
         storage_path = ?storage_path,
         trusted_afir_keys = trusted_afir_keys_count,
         "Servidor OmniNode libp2p inicializado com identidade persistente"

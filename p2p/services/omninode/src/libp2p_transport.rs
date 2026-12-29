@@ -25,7 +25,10 @@ use libp2p_yamux as yamux;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::health::OmniNodeHealthMonitor;
-use crate::privacy_overlay::{OverlayProbe, PrivacyOverlayPolicy, SidecarOverlayProbe};
+use crate::privacy_overlay::{
+    bridge_overlay_connection_to_loopback, ensure_domain_b_runtime, OverlayDialer, OverlayProbe,
+    OverlayTarget, PolymorphicOverlayDialer, PrivacyMode, PrivacyOverlayPolicy,
+};
 use crate::server::{OmniNodeRequest, OmniNodeResponse, OmniNodeServer, MAX_REQUEST_BYTES};
 
 /// Protocolo `libp2p` request-response CBOR para chamadas RPC do `omninode`.
@@ -470,27 +473,21 @@ where
 }
 
 /// Cliente `libp2p` autenticado para enviar uma requisição `OmniNodeRequest` sobre
-/// TCP + Noise + Yamux + CBOR (`/arkhe/omninode/rpc/1.0.0`), usando identidade persistente
-/// do cliente e autenticando o `PeerId` remoto no handshake Noise.
-///
-/// Em modo padrão (`PrivacyMode::Standard`), delega para [`send_request_with_privacy_policy`].
-/// Em Domínio B (`PrivacyMode != Standard`), utilize [`send_request_with_privacy_policy`]
-/// para substituir o dialer direto pelo portão fail-closed de overlay Tor/WireGuard.
+/// TCP + Noise + Yamux + CBOR (`/arkhe/omninode/rpc/1.0.0`), usando o [`OverlayDialer`]
+/// padrão (`PrivacyMode::Standard`) em Domínio B.
 pub async fn send_request(
     client_identity: &Keypair,
     remote_peer_id: PeerId,
     remote_addr: Multiaddr,
     request: &OmniNodeRequest,
 ) -> io::Result<OmniNodeResponse> {
-    let policy = PrivacyOverlayPolicy::standard();
-    let probe = SidecarOverlayProbe::default();
-    send_request_with_privacy_policy(
+    let default_dialer = PolymorphicOverlayDialer::standard();
+    send_request_with_overlay(
         client_identity,
         remote_peer_id,
         remote_addr,
         request,
-        &policy,
-        &probe,
+        &default_dialer,
     )
     .await
 }
@@ -519,6 +516,67 @@ pub async fn send_request_with_privacy_policy(
             .map_err(io::Error::from)?;
     }
 
+    execute_rpc_over_multiaddr(client_identity, remote_peer_id, remote_addr, request, None).await
+}
+
+/// Cliente `libp2p` autenticado protegido por [`OverlayDialer`] polimórfico (`Standard`,
+/// `TorRequired`, `WireGuardRequired`, `TorOnly`, `WireGuardOnly` ou `TorOverWireGuard`).
+///
+/// Em modos restritos, o dial ocorre exclusivamente através do gateway de overlay via ponte
+/// loopback efêmera; qualquer falha do proxy ou perda do túnel aborta em modo fail-closed
+/// sem jamais discar `remote_addr` em clearnet.
+pub async fn send_request_with_overlay(
+    client_identity: &Keypair,
+    remote_peer_id: PeerId,
+    remote_addr: Multiaddr,
+    request: &OmniNodeRequest,
+    dialer: &dyn OverlayDialer,
+) -> io::Result<OmniNodeResponse> {
+    ensure_domain_b_runtime()
+        .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+
+    let (effective_addr, bridge_guard) = match dialer.privacy_mode() {
+        PrivacyMode::Standard => (remote_addr, None),
+        PrivacyMode::TorRequired
+        | PrivacyMode::WireGuardRequired
+        | PrivacyMode::TorOnly
+        | PrivacyMode::WireGuardOnly
+        | PrivacyMode::TorOverWireGuard => {
+            let target = OverlayTarget::from_multiaddr(&remote_addr)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+            let overlay_conn = dialer
+                .dial(&target)
+                .await
+                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+            let (bridge_addr, bridge_handle) =
+                bridge_overlay_connection_to_loopback(overlay_conn).await?;
+            let bridge_multiaddr: Multiaddr =
+                format!("/ip4/{}/tcp/{}", bridge_addr.ip(), bridge_addr.port())
+                    .parse()
+                    .map_err(|err: libp2p_core::multiaddr::Error| {
+                        io::Error::new(io::ErrorKind::InvalidInput, err.to_string())
+                    })?;
+            (bridge_multiaddr, Some(bridge_handle))
+        }
+    };
+
+    execute_rpc_over_multiaddr(
+        client_identity,
+        remote_peer_id,
+        effective_addr,
+        request,
+        bridge_guard,
+    )
+    .await
+}
+
+async fn execute_rpc_over_multiaddr(
+    client_identity: &Keypair,
+    remote_peer_id: PeerId,
+    effective_addr: Multiaddr,
+    request: &OmniNodeRequest,
+    bridge_guard: Option<tokio::task::JoinHandle<()>>,
+) -> io::Result<OmniNodeResponse> {
     let mut swarm = build_tcp_swarm(
         client_identity.clone(),
         request_response::Behaviour::with_codec(
@@ -533,7 +591,7 @@ pub async fn send_request_with_privacy_policy(
     )?;
 
     let dial_opts = DialOpts::peer_id(remote_peer_id)
-        .addresses(vec![remote_addr])
+        .addresses(vec![effective_addr])
         .build();
     swarm
         .dial(dial_opts)
@@ -584,14 +642,20 @@ pub async fn send_request_with_privacy_policy(
         }
     };
 
-    tokio::time::timeout(DEFAULT_RPC_CLIENT_TIMEOUT, rpc_future)
+    let result = tokio::time::timeout(DEFAULT_RPC_CLIENT_TIMEOUT, rpc_future)
         .await
         .map_err(|_| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
                 "tempo limite excedido aguardando resposta do OmniNode",
             )
-        })?
+        })?;
+
+    if let Some(handle) = bridge_guard {
+        handle.abort();
+    }
+
+    result
 }
 
 #[cfg(test)]
