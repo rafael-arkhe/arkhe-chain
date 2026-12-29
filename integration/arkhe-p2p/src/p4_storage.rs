@@ -545,7 +545,6 @@ struct KuboPinAddResponse {
     pins: Option<Vec<String>>,
 }
 
-#[allow(dead_code)]
 async fn read_bounded_bytes(
     resp: reqwest::Response,
     max_bytes: usize,
@@ -597,12 +596,12 @@ impl KuboIpfsClient {
                 "endpoint Kubo rejeitado pela EndpointPolicy: {base_url}"
             )));
         }
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .timeout(DEFAULT_REQUEST_TIMEOUT)
-            .build()
-            .map_err(|e| P4StorageError::Transport(e.to_string()))?;
+        let http = arkhe_core::egress::build_hardened_http_client(
+            DEFAULT_REQUEST_TIMEOUT,
+            DEFAULT_CONNECT_TIMEOUT,
+            policy.allow_cleartext_loopback,
+        )
+        .map_err(|e| P4StorageError::Transport(e.to_string()))?;
 
         Ok(Self {
             base_url: parsed,
@@ -674,10 +673,7 @@ impl IpfsPinningClient for KuboIpfsClient {
             return Err(P4StorageError::HttpStatus(add_resp.status().as_u16()));
         }
 
-        let add_bytes = add_resp
-            .bytes()
-            .await
-            .map_err(|e| P4StorageError::Transport(e.to_string()))?;
+        let add_bytes = read_bounded_bytes(add_resp, DEFAULT_MAX_CONTROL_RESPONSE_BYTES).await?;
         let parsed_add: KuboAddResponse = serde_json::from_slice(&add_bytes).map_err(|e| {
             P4StorageError::Transport(format!("resposta /api/v0/add inválida: {e}"))
         })?;
@@ -708,10 +704,7 @@ impl IpfsPinningClient for KuboIpfsClient {
             return Err(P4StorageError::HttpStatus(pin_resp.status().as_u16()));
         }
 
-        let pin_bytes = pin_resp
-            .bytes()
-            .await
-            .map_err(|e| P4StorageError::Transport(e.to_string()))?;
+        let pin_bytes = read_bounded_bytes(pin_resp, DEFAULT_MAX_CONTROL_RESPONSE_BYTES).await?;
         let parsed_pin: KuboPinAddResponse = serde_json::from_slice(&pin_bytes).map_err(|e| {
             P4StorageError::Transport(format!("resposta /api/v0/pin/add inválida: {e}"))
         })?;
@@ -766,20 +759,7 @@ impl IpfsPinningClient for KuboIpfsClient {
             return Err(P4StorageError::HttpStatus(resp.status().as_u16()));
         }
 
-        let mut stream = resp.bytes_stream();
-        let mut collected = Vec::new();
-        while let Some(chunk) = stream
-            .try_next()
-            .await
-            .map_err(|e| P4StorageError::Transport(e.to_string()))?
-        {
-            if collected.len().saturating_add(chunk.len()) > self.max_bytes {
-                return Err(P4StorageError::PayloadTooLarge {
-                    max_bytes: self.max_bytes,
-                });
-            }
-            collected.extend_from_slice(&chunk);
-        }
+        let collected = read_bounded_bytes(resp, self.max_bytes).await?;
 
         // Verificação criptográfica obrigatória BLAKE3-256 (`I-08`, `P2P-AC17`).
         let actual_ct_hash = blake3::hash(&collected);
@@ -871,12 +851,12 @@ impl LotusFilecoinProofVerifier {
                 "endpoint Lotus RPC rejeitado pela EndpointPolicy: {rpc_url}"
             )));
         }
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .timeout(DEFAULT_REQUEST_TIMEOUT)
-            .build()
-            .map_err(|e| P4StorageError::Transport(e.to_string()))?;
+        let http = arkhe_core::egress::build_hardened_http_client(
+            DEFAULT_REQUEST_TIMEOUT,
+            DEFAULT_CONNECT_TIMEOUT,
+            policy.allow_cleartext_loopback,
+        )
+        .map_err(|e| P4StorageError::Transport(e.to_string()))?;
 
         Ok(Self {
             rpc_url: parsed,
@@ -949,12 +929,21 @@ impl FilecoinProofVerifier for LotusFilecoinProofVerifier {
             });
         }
 
-        let body_bytes = resp
-            .bytes()
+        let body_bytes = read_bounded_bytes(resp, DEFAULT_MAX_CONTROL_RESPONSE_BYTES)
             .await
-            .map_err(|e| P4StorageError::UnverifiedDealProof {
-                verdict: DealVerdict::Hold,
-                reason: format!("falha ao ler resposta Lotus JSON-RPC: {e}"),
+            .map_err(|e| match e {
+                P4StorageError::PayloadTooLarge { max_bytes } => {
+                    P4StorageError::UnverifiedDealProof {
+                        verdict: DealVerdict::Reject,
+                        reason: format!(
+                            "resposta JSON-RPC Filecoin excede o limite de {max_bytes} bytes"
+                        ),
+                    }
+                }
+                other => P4StorageError::UnverifiedDealProof {
+                    verdict: DealVerdict::Hold,
+                    reason: format!("falha ao ler resposta Lotus JSON-RPC: {other}"),
+                },
             })?;
 
         let rpc_resp: JsonRpcResponse<LotusMarketDeal> = serde_json::from_slice(&body_bytes)
