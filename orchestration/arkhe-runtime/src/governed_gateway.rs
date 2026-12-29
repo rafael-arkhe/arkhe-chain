@@ -308,7 +308,6 @@ struct ResolutionAdmittedPayload {
 #[derive(Debug)]
 enum GovernedStageError {
     Storage(String),
-    #[allow(dead_code)]
     MmrPoisoned,
     MmrProve,
     MmrCheckpoint,
@@ -472,26 +471,34 @@ impl GovernedWriterHandle {
                     reply,
                 } => {
                     // Commit SQLite transaction first without holding the MMR read snapshot lock.
-                    let res = match store.activate_bundle(
-                        &bundle,
-                        &candidate_bytes,
-                        &policy_trust,
-                        SignaturePolicy::Required,
-                        now,
-                    ) {
-                        Ok(activated) => {
-                            // Update MMR snapshot strictly AFTER SQLite commit.
-                            let mut mmr = mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
-                            match store
-                                .reconcile_outbox(|rec| mmr.project_outbox_record(rec).map(|_| ()))
-                            {
-                                Ok(_) => Ok(activated),
-                                Err(e) => Err(GovernedStageError::Storage(format!(
-                                    "outbox reconcile failed: {e:?}"
-                                ))),
-                            }
+                    let res = if mmr_snapshot.is_poisoned() {
+                        Err(GovernedStageError::MmrPoisoned)
+                    } else {
+                        match store.activate_bundle(
+                            &bundle,
+                            &candidate_bytes,
+                            &policy_trust,
+                            SignaturePolicy::Required,
+                            now,
+                        ) {
+                            Ok(activated) => (|| {
+                                // Update MMR snapshot strictly AFTER SQLite commit.
+                                let mut mmr = mmr_snapshot
+                                    .write()
+                                    .map_err(|_| GovernedStageError::MmrPoisoned)?;
+                                store
+                                    .reconcile_outbox(|rec| {
+                                        mmr.project_outbox_record(rec).map(|_| ())
+                                    })
+                                    .map_err(|e| {
+                                        GovernedStageError::Storage(format!(
+                                            "outbox reconcile failed: {e:?}"
+                                        ))
+                                    })?;
+                                Ok(activated)
+                            })(),
+                            Err(e) => Err(GovernedStageError::Activation(e)),
                         }
-                        Err(e) => Err(GovernedStageError::Activation(e)),
                     };
                     let _ = reply.send(res);
                 }
@@ -505,7 +512,9 @@ impl GovernedWriterHandle {
                     reply,
                 } => {
                     let res = (|| {
-                        let mut mmr = mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
+                        let mut mmr = mmr_snapshot
+                            .write()
+                            .map_err(|_| GovernedStageError::MmrPoisoned)?;
                         let leaf_idx = mmr
                             .append_receipt_with_target(
                                 &receipt,
@@ -544,7 +553,9 @@ impl GovernedWriterHandle {
                     reply,
                 } => {
                     let res = (|| {
-                        let mut mmr = mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
+                        let mut mmr = mmr_snapshot
+                            .write()
+                            .map_err(|_| GovernedStageError::MmrPoisoned)?;
                         let prepared = prepare_governed_execution_with_review(
                             store,
                             &mut mmr,
@@ -589,7 +600,9 @@ impl GovernedWriterHandle {
                     reply,
                 } => {
                     let res = (|| {
-                        let mut mmr = mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
+                        let mut mmr = mmr_snapshot
+                            .write()
+                            .map_err(|_| GovernedStageError::MmrPoisoned)?;
                         let outcome = finalize_governed_execution(
                             &mut mmr,
                             prepared,
@@ -618,7 +631,9 @@ impl GovernedWriterHandle {
                     reply,
                 } => {
                     let res = (|| {
-                        let mut mmr = mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
+                        let mut mmr = mmr_snapshot
+                            .write()
+                            .map_err(|_| GovernedStageError::MmrPoisoned)?;
                         let contestation_leaf_index = mmr
                             .admit_contestation(&contestation, &contester_trust)
                             .map_err(GovernedStageError::Contestation)?;
@@ -657,7 +672,9 @@ impl GovernedWriterHandle {
                     reply,
                 } => {
                     let res = (|| {
-                        let mut mmr = mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
+                        let mut mmr = mmr_snapshot
+                            .write()
+                            .map_err(|_| GovernedStageError::MmrPoisoned)?;
                         let correction_leaf_index = mmr
                             .admit_correction(&correction, &corrector_trust)
                             .map_err(GovernedStageError::Correction)?;
@@ -711,7 +728,9 @@ impl GovernedWriterHandle {
                     reply,
                 } => {
                     let res = (|| {
-                        let mut mmr = mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
+                        let mut mmr = mmr_snapshot
+                            .write()
+                            .map_err(|_| GovernedStageError::MmrPoisoned)?;
                         let resolution_leaf_index = mmr
                             .admit_resolution(
                                 &resolution,
@@ -1239,7 +1258,9 @@ impl GovernedGatewayState {
 
     /// Snapshot counts of MMR leaves by kind (for audits and integration tests).
     pub fn mmr_counts(&self) -> MmrCounts {
-        let mmr = self.mmr_snapshot.read().unwrap_or_else(|e| e.into_inner());
+        let Ok(mmr) = self.mmr_snapshot.read() else {
+            return MmrCounts::default();
+        };
         MmrCounts {
             activation_events: mmr.count_kind(MmrLeafKind::ActivationEvent),
             executed_receipts: mmr.count_kind(MmrLeafKind::ExecutionReceiptExecuted),
@@ -1255,35 +1276,38 @@ impl GovernedGatewayState {
 
     /// Snapshot the immutable `(leaf_index, canonical_bytes)` stored for a receipt.
     pub fn receipt_snapshot(&self, leaf_hash: &[u8; 32]) -> Option<(u64, Vec<u8>)> {
-        let mmr = self.mmr_snapshot.read().unwrap_or_else(|e| e.into_inner());
+        let mmr = self.mmr_snapshot.read().ok()?;
         mmr.receipt_evidence(leaf_hash)
             .map(|(idx, bytes)| (idx, bytes.to_vec()))
     }
 
     /// Snapshot the immutable `(leaf_index, canonical_bytes)` stored for a contestation.
     pub fn contestation_snapshot(&self, leaf_hash: &[u8; 32]) -> Option<(u64, Vec<u8>)> {
-        let mmr = self.mmr_snapshot.read().unwrap_or_else(|e| e.into_inner());
+        let mmr = self.mmr_snapshot.read().ok()?;
         mmr.contestation_evidence(leaf_hash)
             .map(|(idx, bytes)| (idx, bytes.to_vec()))
     }
 
     /// Snapshot the immutable `(leaf_index, canonical_bytes)` stored for a correction.
     pub fn correction_snapshot(&self, leaf_hash: &[u8; 32]) -> Option<(u64, Vec<u8>)> {
-        let mmr = self.mmr_snapshot.read().unwrap_or_else(|e| e.into_inner());
+        let mmr = self.mmr_snapshot.read().ok()?;
         mmr.correction_evidence(leaf_hash)
             .map(|(idx, bytes)| (idx, bytes.to_vec()))
     }
 
     /// Snapshot the immutable `(leaf_index, canonical_bytes)` stored for a resolution.
     pub fn resolution_snapshot(&self, leaf_hash: &[u8; 32]) -> Option<(u64, Vec<u8>)> {
-        let mmr = self.mmr_snapshot.read().unwrap_or_else(|e| e.into_inner());
+        let mmr = self.mmr_snapshot.read().ok()?;
         mmr.resolution_evidence(leaf_hash)
             .map(|(idx, bytes)| (idx, bytes.to_vec()))
     }
 
     /// Generate an MMR inclusion proof for any existing leaf against the current frontier.
     pub fn prove_leaf(&self, leaf_index: u64) -> Result<Proof, String> {
-        let mmr = self.mmr_snapshot.read().unwrap_or_else(|e| e.into_inner());
+        let mmr = self
+            .mmr_snapshot
+            .read()
+            .map_err(|_| "MMR_POISONED".to_string())?;
         mmr.prove(leaf_index)
     }
 
@@ -1296,7 +1320,10 @@ impl GovernedGatewayState {
 
     /// Snapshot the current MMR `(root, leaf_count)`.
     pub fn mmr_root_and_count(&self) -> Result<([u8; 32], u64), String> {
-        let mmr = self.mmr_snapshot.read().unwrap_or_else(|e| e.into_inner());
+        let mmr = self
+            .mmr_snapshot
+            .read()
+            .map_err(|_| "MMR_POISONED".to_string())?;
         Ok((mmr.root()?, mmr.leaf_count()))
     }
 
@@ -2412,7 +2439,12 @@ async fn governed_checkpoint(
     let locale = resolve_locale(&headers);
     authenticate(&headers, &state, locale)?;
     let now = (state.clock)();
-    let mmr = state.mmr_snapshot.read().unwrap_or_else(|e| e.into_inner());
+    let mmr = state.mmr_snapshot.read().map_err(|_| {
+        map_stage_error(
+            ActorCallError::Inner(GovernedStageError::MmrPoisoned),
+            locale,
+        )
+    })?;
     let cp = mmr
         .sign_checkpoint(now, &state.checkpoint_key_id, &state.checkpoint_signer)
         .map_err(|_| {
