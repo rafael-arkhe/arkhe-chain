@@ -20,6 +20,9 @@ use std::collections::HashMap;
 use tokio::sync::{oneshot, Mutex as AsyncMutex, Semaphore};
 
 use crate::health::OmniNodeHealthMonitor;
+use crate::kya_handshake::{
+    PeerAdmissionVerifier, PeerHandshakeCredentials, PeerHandshakeError, VerifiedPeerAdmission,
+};
 use crate::libp2p_transport::{
     serve_libp2p_until_with_health, serve_libp2p_with_health_and_shutdown,
 };
@@ -221,6 +224,10 @@ pub enum OmniNodeRequest {
     },
     /// Consulta o estado atual da `InferenceChain`.
     ChainStatus,
+    /// Executa o handshake P0 de admissão autenticando DID/assinatura, Mandate monotônico e BSL v1.0.
+    PeerHandshake {
+        credentials: Box<PeerHandshakeCredentials>,
+    },
 }
 
 /// Respostas retornadas pelo servidor TCP assíncrono do `omninode`.
@@ -239,6 +246,9 @@ pub enum OmniNodeResponse {
         inference_root: Digest32,
         chain_len: usize,
     },
+    HandshakeAdmitted {
+        admission: VerifiedPeerAdmission,
+    },
     Error {
         message: String,
     },
@@ -252,6 +262,8 @@ pub struct OmniNodeServer {
     listen_addr: Multiaddr,
     identity: Keypair,
     admission_policy: Arc<dyn PeerAdmissionPolicy>,
+    handshake_verifier: Option<Arc<dyn PeerAdmissionVerifier>>,
+    verified_peers: Arc<RwLock<HashMap<PeerId, VerifiedPeerAdmission>>>,
     guard_policy: P2pGuardPolicy,
     router: Arc<RwLock<SemanticInferenceRouter>>,
     commit_mutex: Arc<AsyncMutex<()>>,
@@ -328,6 +340,8 @@ impl OmniNodeServer {
             listen_addr,
             identity,
             admission_policy,
+            handshake_verifier: None,
+            verified_peers: Arc::new(RwLock::new(HashMap::new())),
             guard_policy,
             router: Arc::new(RwLock::new(router)),
             commit_mutex: Arc::new(AsyncMutex::new(())),
@@ -374,6 +388,89 @@ impl OmniNodeServer {
     /// Retorna a política fail-closed de admissão de pares.
     pub fn admission_policy(&self) -> Arc<dyn PeerAdmissionPolicy> {
         Arc::clone(&self.admission_policy)
+    }
+
+    /// Acopla um verificador P0 fail-closed de handshake KYA/BSL ao `OmniNodeServer`.
+    ///
+    /// Quando configurado, nenhum peer pode executar chamadas RPC (`PreviewNextRoot`,
+    /// `RouteInference`, `ChainStatus`) ou leituras de chunks antes de concluir
+    /// `OmniNodeRequest::PeerHandshake` com credenciais válidas e dentro da janela temporal.
+    pub fn with_handshake_verifier(mut self, verifier: Arc<dyn PeerAdmissionVerifier>) -> Self {
+        self.handshake_verifier = Some(verifier);
+        self
+    }
+
+    /// Indica se o verificador P0 de handshake KYA/BSL está acoplado a este servidor.
+    pub fn has_handshake_verifier(&self) -> bool {
+        self.handshake_verifier.is_some()
+    }
+
+    /// Executa a verificação P0 fail-closed de handshake KYA/BSL para `peer_id`.
+    ///
+    /// Em caso de sucesso, registra a admissão com janela limitada por `expires_at_unix_secs`.
+    /// Em caso de falha, remove qualquer admissão anterior de `peer_id` (fail-closed).
+    pub fn verify_peer_handshake(
+        &self,
+        peer_id: &PeerId,
+        credentials: &PeerHandshakeCredentials,
+    ) -> Result<VerifiedPeerAdmission, PeerHandshakeError> {
+        let Some(verifier) = &self.handshake_verifier else {
+            return Err(PeerHandshakeError::VerifierNotConfigured);
+        };
+        match verifier.verify_peer_handshake(peer_id, credentials) {
+            Ok(admission) => {
+                if let Ok(mut guard) = self.verified_peers.write() {
+                    guard.insert(*peer_id, admission.clone());
+                }
+                Ok(admission)
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.verified_peers.write() {
+                    guard.remove(peer_id);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Verifica se `peer_id` possui handshake P0 KYA/BSL ativo e não expirado.
+    pub fn check_peer_handshake_admission(
+        &self,
+        peer_id: &PeerId,
+    ) -> Result<(), PeerHandshakeError> {
+        let Some(verifier) = &self.handshake_verifier else {
+            return Ok(());
+        };
+        let now = verifier.current_unix_secs();
+        let expired_at = {
+            let Ok(guard) = self.verified_peers.read() else {
+                return Err(PeerHandshakeError::HandshakeRequired {
+                    peer_id: peer_id.to_string(),
+                });
+            };
+            match guard.get(peer_id) {
+                None => {
+                    return Err(PeerHandshakeError::HandshakeRequired {
+                        peer_id: peer_id.to_string(),
+                    });
+                }
+                Some(admission) if now >= admission.expires_at_unix_secs => {
+                    Some(admission.expires_at_unix_secs)
+                }
+                Some(_) => None,
+            }
+        };
+        if let Some(expired_at) = expired_at {
+            if let Ok(mut guard) = self.verified_peers.write() {
+                guard.remove(peer_id);
+            }
+            return Err(PeerHandshakeError::AdmissionExpired {
+                peer_id: peer_id.to_string(),
+                expired_at,
+                now,
+            });
+        }
+        Ok(())
     }
 
     /// Retorna a política P2P (`connection_limits`, rate limiting e worker pool).
@@ -430,6 +527,7 @@ impl OmniNodeServer {
             OmniNodeRequest::PreviewNextRoot { .. } => "preview_next_root",
             OmniNodeRequest::RouteInference { .. } => "route_inference",
             OmniNodeRequest::ChainStatus => "chain_status",
+            OmniNodeRequest::PeerHandshake { .. } => "peer_handshake",
         };
         let response = self.handle_request_inner(request).await;
         Self::record_omninode_metrics(
@@ -585,6 +683,11 @@ impl OmniNodeServer {
                     chain_len,
                 }
             }
+            OmniNodeRequest::PeerHandshake { .. } => OmniNodeResponse::Error {
+                message:
+                    "PeerHandshake exige autenticação de PeerId no transporte libp2p (fail-closed)"
+                        .to_string(),
+            },
         }
     }
 

@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
@@ -16,6 +16,10 @@ use arkhe_p2p_guard::{
 use libp2p_identity::PeerId;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::kya_handshake::{
+    PeerAdmissionVerifier, PeerHandshakeCredentials, PeerHandshakeError, VerifiedPeerAdmission,
+};
 
 /// Tamanho máximo aceito para o arquivo de snapshot de admissão anti-Sybil (16 MiB).
 pub const MAX_ADMISSION_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
@@ -501,6 +505,98 @@ impl PeerAdmissionPolicy for ReputationStakeAdmissionPolicy {
                 peer_id: peer_id.to_string(),
             }),
         }
+    }
+}
+
+/// Política composta fail-closed que exige aprovação tanto da política de stake/reputação
+/// (`inner`) quanto de um handshake P0 KYA/BSL verificado e não expirado (`verifier`).
+#[derive(Clone)]
+pub struct KyaHandshakeAdmissionPolicy {
+    inner: Arc<dyn PeerAdmissionPolicy>,
+    verifier: Arc<dyn PeerAdmissionVerifier>,
+    admitted: Arc<RwLock<HashMap<PeerId, VerifiedPeerAdmission>>>,
+}
+
+impl KyaHandshakeAdmissionPolicy {
+    /// Cria a política composta em estado fail-closed (nenhum peer admitido inicialmente).
+    pub fn new(
+        inner: Arc<dyn PeerAdmissionPolicy>,
+        verifier: Arc<dyn PeerAdmissionVerifier>,
+    ) -> Self {
+        Self {
+            inner,
+            verifier,
+            admitted: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Executa a verificação P0 KYA/BSL do handshake de `peer_id`.
+    ///
+    /// Em caso de rejeição, remove qualquer admissão prévia do peer (fail-closed).
+    pub fn verify_and_admit(
+        &self,
+        peer_id: &PeerId,
+        credentials: &PeerHandshakeCredentials,
+    ) -> Result<VerifiedPeerAdmission, PeerHandshakeError> {
+        match self.verifier.verify_peer_handshake(peer_id, credentials) {
+            Ok(admission) => {
+                if let Ok(mut guard) = self.admitted.write() {
+                    guard.insert(*peer_id, admission.clone());
+                }
+                Ok(admission)
+            }
+            Err(err) => {
+                self.revoke_peer(peer_id);
+                Err(err)
+            }
+        }
+    }
+
+    /// Revoga imediatamente a admissão em memória de `peer_id`.
+    pub fn revoke_peer(&self, peer_id: &PeerId) {
+        if let Ok(mut guard) = self.admitted.write() {
+            guard.remove(peer_id);
+        }
+    }
+}
+
+impl PeerAdmissionPolicy for KyaHandshakeAdmissionPolicy {
+    fn check_peer(&self, peer_id: &PeerId) -> Result<(), PeerAdmissionError> {
+        self.inner.check_peer(peer_id)?;
+        let now = self.verifier.current_unix_secs();
+        let expired_at = {
+            let Ok(guard) = self.admitted.read() else {
+                return Err(PeerAdmissionError::Denied {
+                    reason: "tabela de admissão KYA indisponível (fail-closed)".to_string(),
+                });
+            };
+            match guard.get(peer_id) {
+                None => {
+                    return Err(PeerAdmissionError::Denied {
+                        reason: PeerHandshakeError::HandshakeRequired {
+                            peer_id: peer_id.to_string(),
+                        }
+                        .to_string(),
+                    });
+                }
+                Some(admission) if now >= admission.expires_at_unix_secs => {
+                    Some(admission.expires_at_unix_secs)
+                }
+                Some(_) => None,
+            }
+        };
+        if let Some(expired_at) = expired_at {
+            self.revoke_peer(peer_id);
+            return Err(PeerAdmissionError::Denied {
+                reason: PeerHandshakeError::AdmissionExpired {
+                    peer_id: peer_id.to_string(),
+                    expired_at,
+                    now,
+                }
+                .to_string(),
+            });
+        }
+        Ok(())
     }
 }
 
