@@ -156,8 +156,173 @@ impl FullChainLeashProof {
         expected_grant_digest_hex: &str,
         now_ms: u64,
     ) -> Result<u64, EpQuorumError> {
-        let _ = (trusted_root_vk, expected_grant_digest_hex, now_ms);
-        Ok(0)
+        // R-I36: cabeçalhos de relayer intermediário nunca são confiáveis para autorização.
+        let _untrusted_relayer_headers = &self.relayer_headers;
+
+        if self.hops.is_empty() {
+            return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                reason: "cadeia LEASH full-chain vazia (nenhum beacon assinado)".to_string(),
+            });
+        }
+        if !is_strict_lower_hex(expected_grant_digest_hex, 64) {
+            return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                reason: "expected_grant_digest_hex inválido para vinculação LEASH".to_string(),
+            });
+        }
+
+        let mut expected_prev_digest = LEASH_GENESIS_PREV_DIGEST_HEX.to_string();
+        let mut expected_signer_pk_hex = hex::encode(trusted_root_vk.to_bytes());
+        let mut expected_worker_id_hash: Option<&str> = None;
+        let mut prev_epoch: Option<u64> = None;
+        let mut prev_emitted_at_ms: Option<u64> = None;
+
+        for (idx, hop) in self.hops.iter().enumerate() {
+            let is_last = idx + 1 == self.hops.len();
+            if hop.hop_index != idx as u32 {
+                return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!(
+                        "hop_index fora de sequência na posição {idx}: obtido {}",
+                        hop.hop_index
+                    ),
+                });
+            }
+            if hop.epoch == 0 {
+                return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!("epoch zerada no elo {idx}"),
+                });
+            }
+            if hop.emitted_at_ms == 0 {
+                return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!("emitted_at_ms zerado no elo {idx}"),
+                });
+            }
+            if hop.emitted_at_ms > now_ms {
+                return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!(
+                        "timestamp futuro rejeitado no elo {idx}: emitted_at_ms={} > now_ms={now_ms}",
+                        hop.emitted_at_ms
+                    ),
+                });
+            }
+            if !is_strict_lower_hex(&hop.worker_id_hash_hex, 64) {
+                return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!("worker_id_hash_hex inválido no elo {idx}"),
+                });
+            }
+            if !is_strict_lower_hex(&hop.prev_hop_digest_hex, 64)
+                || hop.prev_hop_digest_hex != expected_prev_digest
+            {
+                return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!(
+                        "encadeamento criptográfico quebrado no elo {idx}: prev_hop_digest_hex divergente"
+                    ),
+                });
+            }
+            if hop.signer_pubkey_hex != expected_signer_pk_hex {
+                return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!(
+                        "chave assinante não delegada ou divergente da raiz confiável no elo {idx}"
+                    ),
+                });
+            }
+            if let Some(worker) = expected_worker_id_hash {
+                if hop.worker_id_hash_hex != worker {
+                    return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                        reason: format!("worker_id_hash_hex divergente no elo {idx}"),
+                    });
+                }
+            } else {
+                expected_worker_id_hash = Some(&hop.worker_id_hash_hex);
+            }
+            if let Some(pe) = prev_epoch {
+                if hop.epoch < pe {
+                    return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                        reason: format!("epoch não monotônica no elo {idx}: {} < {pe}", hop.epoch),
+                    });
+                }
+            }
+            if let Some(pt) = prev_emitted_at_ms {
+                if hop.emitted_at_ms < pt {
+                    return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                        reason: format!(
+                            "emitted_at_ms regressivo no elo {idx}: {} < {pt}",
+                            hop.emitted_at_ms
+                        ),
+                    });
+                }
+            }
+
+            if is_last {
+                if hop.next_signer_pubkey_hex.is_some() {
+                    return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                        reason: format!(
+                            "elo terminal {idx} não pode delegar next_signer_pubkey_hex"
+                        ),
+                    });
+                }
+                if hop.grant_digest_hex.as_deref() != Some(expected_grant_digest_hex) {
+                    return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                        reason: format!(
+                            "elo terminal {idx} não está vinculado ao grant_digest_hex esperado"
+                        ),
+                    });
+                }
+            } else {
+                let Some(ref next_pk) = hop.next_signer_pubkey_hex else {
+                    return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                        reason: format!(
+                            "elo intermediário {idx} sem delegação explícita next_signer_pubkey_hex"
+                        ),
+                    });
+                };
+                if !is_strict_lower_hex(next_pk, 64) {
+                    return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                        reason: format!("next_signer_pubkey_hex inválido no elo {idx}"),
+                    });
+                }
+                if hop.grant_digest_hex.is_some() {
+                    return Err(EpQuorumError::MissingOrInvalidFullChainLeash {
+                        reason: format!(
+                            "elo intermediário {idx} não deve carregar grant_digest_hex terminal"
+                        ),
+                    });
+                }
+            }
+
+            let hop_label = format!("leash-hop-{idx}");
+            let vk = parse_verifying_key(&hop_label, &hop.signer_pubkey_hex).map_err(|err| {
+                EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!("chave pública inválida no elo {idx}: {err}"),
+                }
+            })?;
+            let sig = parse_signature(&hop_label, &hop.signature_hex).map_err(|err| {
+                EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!("assinatura malformada no elo {idx}: {err}"),
+                }
+            })?;
+            let digest = hop.canonical_digest_bytes();
+            vk.verify_strict(&digest, &sig).map_err(|_| {
+                EpQuorumError::MissingOrInvalidFullChainLeash {
+                    reason: format!("assinatura Ed25519 estrita inválida no elo {idx}"),
+                }
+            })?;
+
+            expected_prev_digest = hex::encode(digest);
+            prev_epoch = Some(hop.epoch);
+            prev_emitted_at_ms = Some(hop.emitted_at_ms);
+            if let Some(ref next_pk) = hop.next_signer_pubkey_hex {
+                expected_signer_pk_hex = next_pk.clone();
+            }
+        }
+
+        let root_emitted_at_ms = self.hops[0].emitted_at_ms;
+        now_ms.checked_sub(root_emitted_at_ms).ok_or_else(|| {
+            EpQuorumError::MissingOrInvalidFullChainLeash {
+                reason: format!(
+                    "timestamp futuro no elo raiz: emitted_at_ms={root_emitted_at_ms} > now_ms={now_ms}"
+                ),
+            }
+        })
     }
 }
 
@@ -928,8 +1093,43 @@ impl EpQuorumVerifier for CanonicalEpQuorumVerifier {
         now_unix: u64,
         now_ms: u64,
     ) -> Result<VerifiedEpQuorumGrant, EpQuorumError> {
-        let _ = (tier, leash_proof, now_ms);
-        self.verify_grant(grant, now_unix)
+        let verified = self.verify_grant(grant, now_unix)?;
+        if tier != OffensiveTier::Critical {
+            return Ok(verified);
+        }
+
+        let proof = leash_proof.ok_or_else(|| EpQuorumError::MissingOrInvalidFullChainLeash {
+            reason: "prova LEASH full-chain ausente para operação OFFENSIVE_CRITICAL (R-I36)"
+                .to_string(),
+        })?;
+        let root_vk = self.trusted_leash_root_key.as_ref().ok_or_else(|| {
+            EpQuorumError::MissingOrInvalidFullChainLeash {
+                reason:
+                    "chave raiz confiável LEASH não configurada no verificador (fail-closed R-I36)"
+                        .to_string(),
+            }
+        })?;
+        let zombie_params = self.zombie_bound_params.ok_or_else(|| {
+            EpQuorumError::MissingOrInvalidFullChainLeash {
+                reason:
+                    "parâmetros de bound Zombie não configurados no verificador (fail-closed R-I37)"
+                        .to_string(),
+            }
+        })?;
+
+        let observed_age_ms =
+            proof.verify_end_to_end(root_vk, &verified.canonical_digest_hex, now_ms)?;
+
+        if let Err(err) = zombie_params.verify_zombie_bound(observed_age_ms) {
+            let max_allowed_ms = zombie_params.max_allowed_age_ms().unwrap_or(0);
+            return Err(EpQuorumError::ZombieBoundViolation {
+                observed_age_ms,
+                max_allowed_ms,
+                reason: err.to_string(),
+            });
+        }
+
+        Ok(verified)
     }
 }
 

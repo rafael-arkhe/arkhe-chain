@@ -138,8 +138,20 @@ impl ZombieBoundParams {
     }
 
     /// Valida o bound `Zombie` (`observed_age_ms <= w_max_ms + delta_h_ms + epsilon_ms`, `R-I37`).
+    ///
+    /// Falha fechado se `w_max_ms == 0`, se ocorrer overflow na soma `Wmax + Δh + ϵ` ou se
+    /// `observed_age_ms > w_max_ms + delta_h_ms + epsilon_ms`.
     pub fn verify_zombie_bound(&self, observed_age_ms: u64) -> Result<(), LeashError> {
-        let _ = observed_age_ms;
+        let max_allowed_ms = self.max_allowed_age_ms()?;
+        if observed_age_ms > max_allowed_ms {
+            return Err(LeashError::ZombieBoundExceeded {
+                observed_age_ms,
+                max_allowed_ms,
+                w_max_ms: self.w_max_ms,
+                delta_h_ms: self.delta_h_ms,
+                epsilon_ms: self.epsilon_ms,
+            });
+        }
         Ok(())
     }
 }
