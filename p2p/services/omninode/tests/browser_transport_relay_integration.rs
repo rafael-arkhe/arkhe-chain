@@ -11,7 +11,7 @@ use omninode_service::browser_transport::{
 };
 use omninode_service::health::OmniNodeHealthMonitor;
 use omninode_service::libp2p_transport::{
-    send_request, send_request_with_policy, serve_libp2p_multiaddr_with_health_and_shutdown,
+    send_request, send_request_with_browser_policy, serve_libp2p_multiaddr_with_health_and_shutdown,
 };
 use omninode_service::server::{OmniNodeConfig, OmniNodeRequest, OmniNodeResponse, OmniNodeServer};
 use omninode_service::storage::ChunkStorage;
@@ -86,7 +86,7 @@ async fn connects_browser_peer_via_webtransport_or_webrtc() {
         .expect("OmniNode deve expor endereço WebRTC com /certhash/...");
     let webrtc_dial_addr = with_p2p_suffix(webrtc_addr, server_peer_id);
 
-    let (webrtc_resp, webrtc_record) = send_request_with_policy(
+    let (webrtc_resp, webrtc_record) = send_request_with_browser_policy(
         &client_key,
         server_peer_id,
         webrtc_dial_addr,
@@ -162,7 +162,7 @@ async fn enforces_circuit_relay_v2_auth_and_rejects_silent_downgrade() {
         .parse()
         .unwrap();
     assert!(matches!(
-        send_request_with_policy(
+        send_request_with_browser_policy(
             &client_key,
             target_peer_id,
             plaintext_ws,
@@ -179,7 +179,7 @@ async fn enforces_circuit_relay_v2_auth_and_rejects_silent_downgrade() {
             .parse()
             .unwrap();
     assert!(matches!(
-        send_request_with_policy(
+        send_request_with_browser_policy(
             &client_key,
             target_peer_id,
             unauth_circuit,
@@ -312,7 +312,7 @@ async fn enforces_circuit_relay_v2_auth_and_rejects_silent_downgrade() {
     relayed_dial_addr.push(Protocol::P2pCircuit);
     relayed_dial_addr.push(Protocol::P2p(target_peer_id));
 
-    let (resp, record) = send_request_with_policy(
+    let (resp, record) = send_request_with_browser_policy(
         &client_key,
         target_peer_id,
         relayed_dial_addr,
@@ -444,7 +444,7 @@ async fn records_explicit_nat_relay_mode_without_spoofing() {
     relayed_dial_addr.push(Protocol::P2pCircuit);
     relayed_dial_addr.push(Protocol::P2p(target_peer_id));
 
-    let (_resp, client_record) = send_request_with_policy(
+    let (_resp, client_record) = send_request_with_browser_policy(
         &client_key,
         target_peer_id,
         relayed_dial_addr.clone(),

@@ -136,7 +136,7 @@ pub mod zkagent;
     feature = "kernel-verifier"
 ))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StrictJsonParseError {
+pub enum StrictJsonParseError {
     DuplicateKey(String),
     Syntax(String),
 }
@@ -154,6 +154,13 @@ impl std::fmt::Display for StrictJsonParseError {
     }
 }
 
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+impl std::error::Error for StrictJsonParseError {}
+
 /// Faz parsing estrito de bytes JSON em `serde_json::Value`, rejeitando
 /// qualquer objeto com chaves duplicadas em qualquer profundidade (V-01 / RFC 7515 §4).
 #[cfg(any(
@@ -161,7 +168,7 @@ impl std::fmt::Display for StrictJsonParseError {
     feature = "wasm-verifier",
     feature = "kernel-verifier"
 ))]
-pub(crate) fn parse_json_value_no_duplicate_keys(
+pub fn parse_json_value_no_duplicate_keys(
     bytes: &[u8],
 ) -> Result<serde_json::Value, StrictJsonParseError> {
     use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -260,8 +267,12 @@ pub(crate) fn parse_json_value_no_duplicate_keys(
 }
 
 /// Wrapper `&str` para [`parse_json_value_no_duplicate_keys`].
-#[cfg(any(feature = "full", feature = "wasm-verifier"))]
-pub(crate) fn parse_json_str_no_duplicate_keys(
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+pub fn parse_json_str_no_duplicate_keys(
     s: &str,
 ) -> Result<serde_json::Value, StrictJsonParseError> {
     parse_json_value_no_duplicate_keys(s.as_bytes())
