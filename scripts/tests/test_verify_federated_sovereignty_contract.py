@@ -603,6 +603,88 @@ class FederatedSovereigntyContractTests(unittest.TestCase):
         ):
             vfsc.main(["--self-check", "--json"])
 
+    def test_p02_rejects_whitespace_and_uppercase_payload_hex(self) -> None:
+        """Garante rejeição fail-closed de payload_hex com espaços, somente espaços ou maiúsculo."""
+        base_p02 = _build_valid_p02()
+        valid_hex = base_p02["blocks"][0]["payload_hex"]
+        valid_sha = base_p02["blocks"][0]["sha256"]
+        empty_sha = hashlib.sha256(b"").hexdigest()
+
+        cases = [
+            ("whitespace_only", "    ", empty_sha),
+            ("internal_whitespace", f"{valid_hex[:4]}  {valid_hex[4:]}", valid_sha),
+            ("uppercase_hex", valid_hex.upper(), valid_sha),
+        ]
+        for label, bad_payload_hex, matching_sha in cases:
+            with self.subTest(case=label):
+                p02 = copy.deepcopy(base_p02)
+                p02["blocks"][0]["payload_hex"] = bad_payload_hex
+                p02["blocks"][0]["sha256"] = matching_sha
+                p02["car_manifest_digest"] = vfsc.compute_p02_car_manifest_digest(p02)
+                report = vfsc.verify_credible_exit_car_bundle(p02, signing_key=TEST_P02_KEY)
+                self.assertFalse(report.ok, msg=f"Caso {label} deveria falhar fechado")
+                self.assertEqual(report.verdict, "FAIL_CLOSED")
+                self.assertTrue(
+                    any("payload_hex" in e and "hexadecimal" in e for e in report.errors),
+                    msg=report.errors,
+                )
+
+    def test_cli_rejects_whitespace_and_uppercase_key_hex(self) -> None:
+        """Garante rejeição fail-closed de --p02-key-hex e --p03-key-hex com espaços ou maiúsculo."""
+        p01 = _build_valid_p01()
+        p02 = _build_valid_p02()
+        p03 = _build_valid_p03()
+        ctx = _build_valid_p05_context()
+        act = _build_valid_p05_action(ctx)
+        bundle = {
+            "schema_version": vfsc.SCHEMA_VERSION_BUNDLE,
+            "p01_identity_binding": p01,
+            "p02_credible_exit": p02,
+            "p03_portable_attestation": p03,
+            "p05_context_manifest": ctx,
+            "p05_action_envelope": act,
+        }
+        p02_hex = TEST_P02_KEY.hex()
+        p03_hex = TEST_P03_KEY.hex()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bundle_path = Path(tmpdir) / "bundle.json"
+            bundle_path.write_text(json.dumps(bundle, allow_nan=False), encoding="utf-8")
+
+            bad_cases = [
+                ("p02_whitespace_only", "    ", p03_hex),
+                ("p02_internal_whitespace", f"{p02_hex[:4]}  {p02_hex[4:]}", p03_hex),
+                ("p02_uppercase", p02_hex.upper(), p03_hex),
+                ("p03_whitespace_only", p02_hex, "    "),
+                ("p03_internal_whitespace", p02_hex, f"{p03_hex[:4]}  {p03_hex[4:]}"),
+                ("p03_uppercase", p02_hex, p03_hex.upper()),
+            ]
+            for label, k2, k3 in bad_cases:
+                with self.subTest(case=label):
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(SCRIPTS_DIR / "verify_federated_sovereignty_contract.py"),
+                            "--bundle",
+                            str(bundle_path),
+                            "--p02-key-hex",
+                            k2,
+                            "--p03-key-hex",
+                            k3,
+                            "--now-unix",
+                            str(TEST_NOW_UNIX),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        1,
+                        msg=f"Caso {label} deveria retornar 1 (stdout={proc.stdout!r}, stderr={proc.stderr!r})",
+                    )
+                    self.assertIn("chave hexadecimal inválida", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

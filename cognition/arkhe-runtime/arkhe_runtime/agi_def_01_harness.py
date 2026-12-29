@@ -109,6 +109,7 @@ from arkhe_runtime.experiment_contract import (
     sign_cognitive_prereg_contract,
     verify_cognitive_prereg_contract,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 from arkhe_runtime.gate import compute_weights_hash
 from arkhe_runtime.hierarchy import (
     HierarchicalPlanner,
@@ -289,21 +290,13 @@ class AgiDef01ReceiptVerificationError(AgiDef01ContractError):
 
 
 def _require_hex(value: Any, length: int, field_name: str) -> str:
-    if not isinstance(value, str) or len(value) != length or value != value.lower():
+    if not is_strict_hex(value, expected_len=length):
         raise AgiDef01ContractError(
             f"Campo '{field_name}' deve ser hexadecimal minúsculo de {length} caracteres.",
             reason=f"invalid_{field_name}",
             invariant="F0-I03",
         )
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
-        raise AgiDef01ContractError(
-            f"Campo '{field_name}' contém bytes hexadecimais inválidos.",
-            reason=f"invalid_{field_name}",
-            invariant="F0-I03",
-        ) from exc
-    return value
+    return str(value)
 
 
 def _require_finite(

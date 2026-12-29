@@ -3,7 +3,7 @@ mod support;
 
 use arkhe_core::{
     custody::CustodyTransfer,
-    evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
+    evidence::{EvidenceCommitter, EvidenceReader},
     CanonicalEncode, Digest32,
 };
 use arkhe_wormgraph::{
@@ -16,19 +16,31 @@ use support::{chain, key, sign, transfer, ASSET};
 async fn chain_is_recorded_in_order_with_causal_links() {
     let graph = WormGraph::new();
     let (transfers, signed) = chain(3);
+    let mut record_hashes = Vec::new();
     for s in &signed {
-        record_transfer(&graph, s).await.unwrap();
+        record_hashes.push(record_transfer(&graph, s).await.unwrap());
     }
-    let head = graph
-        .get(transfers[2].object_digest())
-        .await
-        .unwrap()
-        .unwrap();
+    let head = graph.get(record_hashes[2]).await.unwrap().unwrap();
     assert_eq!(head.kind, CUSTODY_KIND);
     assert_eq!(head.subject, CustodyTransfer::asset_subject(ASSET));
-    assert_eq!(head.causal_parents, vec![transfers[1].object_digest()]);
+    assert_eq!(head.policy_digest, Some(transfers[2].object_digest()));
+    assert_eq!(head.causal_parents, vec![record_hashes[1]]);
+    assert_eq!(
+        graph
+            .find_by_policy_digest(
+                CUSTODY_KIND,
+                CustodyTransfer::asset_subject(ASSET),
+                transfers[2].object_digest(),
+            )
+            .await
+            .unwrap(),
+        Some(head)
+    );
     // Recording the same signed transfer again is idempotent.
-    record_transfer(&graph, &signed[2]).await.unwrap();
+    assert_eq!(
+        record_transfer(&graph, &signed[2]).await.unwrap(),
+        record_hashes[2]
+    );
 }
 
 #[tokio::test]
@@ -44,16 +56,14 @@ async fn transfer_without_recorded_predecessor_is_refused() {
 #[tokio::test]
 async fn predecessor_must_be_a_transfer_of_the_same_asset() {
     let graph = WormGraph::new();
-    let unrelated = Digest32([9; 32]);
-    graph
-        .append_verified(EvidenceEnvelope {
-            record_hash: unrelated,
-            kind: "WorkerExecutionRecord".into(),
-            subject: Digest32::ZERO,
-            payload_digest: unrelated,
-            policy_digest: None,
-            causal_parents: vec![],
-        })
+    let unrelated = graph
+        .append_verified(WormGraph::build_canonical_envelope(
+            "WorkerExecutionRecord",
+            Digest32::ZERO,
+            Digest32([9; 32]),
+            None,
+            vec![],
+        ))
         .await
         .unwrap();
     let t = transfer(1, Some(unrelated));
@@ -61,6 +71,50 @@ async fn predecessor_must_be_a_transfer_of_the_same_asset() {
     assert_eq!(
         record_transfer(&graph, &s).await.unwrap_err(),
         "previous record is not a transfer of this asset"
+    );
+}
+
+#[tokio::test]
+async fn find_by_policy_digest_filters_by_kind_subject_and_policy_digest() {
+    let graph = WormGraph::new();
+    let subject = CustodyTransfer::asset_subject(ASSET);
+    let policy = Digest32([7; 32]);
+    let envelope = WormGraph::build_canonical_envelope(
+        CUSTODY_KIND,
+        subject,
+        Digest32([8; 32]),
+        Some(policy),
+        vec![],
+    );
+    graph.append_verified(envelope.clone()).await.unwrap();
+
+    assert_eq!(
+        graph
+            .find_by_policy_digest(CUSTODY_KIND, subject, policy)
+            .await
+            .unwrap(),
+        Some(envelope)
+    );
+    assert_eq!(
+        graph
+            .find_by_policy_digest("OtherKind", subject, policy)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        graph
+            .find_by_policy_digest(CUSTODY_KIND, Digest32([1; 32]), policy)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        graph
+            .find_by_policy_digest(CUSTODY_KIND, subject, Digest32([2; 32]))
+            .await
+            .unwrap(),
+        None
     );
 }
 
@@ -97,10 +151,15 @@ async fn badly_signed_transfer_is_never_committed() {
     signed[0].receiving_signature = signed[0].releasing_signature.clone();
     assert!(record_transfer(&graph, &signed[0]).await.is_err());
     assert!(graph
-        .get(transfers[0].object_digest())
+        .find_by_policy_digest(
+            CUSTODY_KIND,
+            CustodyTransfer::asset_subject(ASSET),
+            transfers[0].object_digest(),
+        )
         .await
         .unwrap()
         .is_none());
+    assert!(graph.record_hashes().await.is_empty());
 }
 
 #[tokio::test]
@@ -114,15 +173,13 @@ async fn postgres_records_a_chain_and_enforces_parents() {
         .unwrap();
     let (transfers, signed) = chain(4);
     assert!(record_transfer(&store, &signed[1]).await.is_err());
+    let mut record_hashes = Vec::new();
     for s in &signed {
-        record_transfer(&store, s).await.unwrap();
+        record_hashes.push(record_transfer(&store, s).await.unwrap());
     }
-    let head = store
-        .get(transfers[3].object_digest())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(head.causal_parents, vec![transfers[2].object_digest()]);
+    let head = store.get(record_hashes[3]).await.unwrap().unwrap();
+    assert_eq!(head.policy_digest, Some(transfers[3].object_digest()));
+    assert_eq!(head.causal_parents, vec![record_hashes[2]]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

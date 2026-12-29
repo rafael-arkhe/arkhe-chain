@@ -599,6 +599,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
                 linter.RULE_MISSING_MIGRATIONS_DIR,
                 linter.RULE_FINANCIAL_FLOAT_TYPE,
                 linter.RULE_MV_MISSING_UNIQUE_INDEX,
+                linter.RULE_UUID_V4_DEFAULT,
             }
         )
         self.assertEqual(linter.KNOWN_RULES, expected_rules)
@@ -1041,6 +1042,40 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
             )
             self.assertEqual(path.parent, storage_dir)
 
+    def test_idempotency_keys_uuidv7_default_migration_and_lock_contract(self) -> None:
+        storage_dir = ROOT / "storage" / "sql" / "migrations"
+        mig_rel = "storage/sql/migrations/20261228000043_idempotency_keys_uuidv7_default.sql"
+        mig_path = ROOT / mig_rel
+
+        self.assertTrue(mig_path.is_file(), f"migração ausente: {mig_rel}")
+        self.assertNotIn(mig_rel, linter.HISTORICAL_MIGRATIONS_ALLOWLIST)
+        self.assertEqual(mig_path.parent, storage_dir)
+
+        mig_sql = mig_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            linter.lint_sql_content(mig_rel, mig_sql),
+            [],
+            f"{mig_rel} não pode violar o linter zero-downtime",
+        )
+        self.assertIn("SET lock_timeout = '5s';", mig_sql)
+        self.assertIn("CREATE OR REPLACE FUNCTION public.arkhe_uuidv7()", mig_sql)
+        self.assertIn("clock_timestamp()", mig_sql)
+        self.assertIn("gen_random_bytes(10)", mig_sql)
+        self.assertIn(
+            "ALTER TABLE idempotency_keys ALTER COLUMN operation_id SET DEFAULT arkhe_uuidv7();",
+            mig_sql,
+        )
+
+        lock_path = ROOT / "config" / "migrations.lock.json"
+        lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        storage_suite = lock_data["suites"]["storage-sql"]
+        expected_sha = hashlib.sha256(mig_path.read_bytes()).hexdigest()
+        self.assertEqual(
+            storage_suite["migrations"].get(mig_path.name),
+            expected_sha,
+            f"SHA-256 de {mig_path.name} ausente ou divergente em config/migrations.lock.json",
+        )
+
 
 class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
     """Testes de contrato para a regra fail-closed UNSAFE_DROP_COLUMN (expand-and-contract)."""
@@ -1173,10 +1208,66 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         self.assertIn(linter.RULE_FINANCIAL_FLOAT_TYPE, rules)
         self.assertIn(linter.RULE_MV_MISSING_UNIQUE_INDEX, rules)
 
+    def test_rejects_uuid_v4_default_and_accepts_arkhe_uuidv7(self) -> None:
+        unsafe_sql = """
+        SET lock_timeout = '5s';
+
+        CREATE TABLE sample_uuidv4_events (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid()
+        );
+
+        ALTER TABLE idempotency_keys
+            ALTER COLUMN operation_id SET DEFAULT public.uuid_generate_v4();
+        """
+        findings = linter.lint_migration_text(
+            "storage/sql/migrations/20261228000099_bad_uuid_default.sql",
+            unsafe_sql,
+        )
+        self.assertEqual(
+            [f.rule for f in findings],
+            [linter.RULE_UUID_V4_DEFAULT, linter.RULE_UUID_V4_DEFAULT],
+        )
+
+        safe_sql = """
+        -- DEFAULT gen_random_uuid() em comentário não deve disparar falso positivo
+        SET lock_timeout = '5s';
+
+        CREATE TABLE sample_uuidv7_events (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            note text NOT NULL DEFAULT 'DEFAULT gen_random_uuid()'
+        );
+
+        ALTER TABLE idempotency_keys
+            ALTER COLUMN operation_id SET DEFAULT arkhe_uuidv7();
+        """
+        self.assertEqual(
+            linter.lint_migration_text(
+                "storage/sql/migrations/20261228000100_good_uuid_default.sql",
+                safe_sql,
+            ),
+            [],
+        )
+
+        pragma_sql = """
+        -- zero-downtime-allow: UUID_V4_DEFAULT (identificador opaco intencionalmente não ordenável)
+        SET lock_timeout = '5s';
+        ALTER TABLE idempotency_keys
+            ALTER COLUMN operation_id SET DEFAULT gen_random_uuid();
+        """
+        self.assertEqual(
+            linter.lint_migration_text(
+                "storage/sql/migrations/20261228000101_allowed_uuidv4.sql",
+                pragma_sql,
+            ),
+            [],
+        )
+
     def test_cloud_billing_revenue_analytics_scd2_and_mvs_passes_zero_downtime_gate(self) -> None:
         for mig_name in (
             "20261228000012_revenue_analytics_scd2_and_mvs.sql",
             "20261228000013_revenue_analytics_mv_views_and_refresh.sql",
+            "20261228000014_harden_revenue_analytics_rls_and_cohorts.sql",
+            "20261228000015_revenue_analytics_role_and_mrr_rpc.sql",
         ):
             mig_path = ROOT / "packaging" / "core" / "deploy" / "cloud" / "migrations" / mig_name
             self.assertTrue(mig_path.is_file(), f"migração analítica ausente: {mig_path}")

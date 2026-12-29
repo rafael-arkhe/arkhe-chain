@@ -3128,3 +3128,28 @@ def test_asm_restore_snapshot_rejects_self_reference_depth_regression_and_lineag
     assert restored.self_reference.recursion_depth == 5
     assert asm_target._last_self_reference == restored.self_reference
     assert "slot-incoming" in asm_target._slots
+
+
+@pytest.mark.parametrize(
+    "bad_hex",
+    [
+        "aa" + (" " * 60) + "bb",
+        "0xaa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "0xaa" + ("\n" * 60) + "bb",
+        "A" * 64,
+        "0x" + ("A" * 64),
+    ],
+)
+def test_episodic_memory_hex_validators_reject_whitespace_and_uppercase(bad_hex: str) -> None:
+    """Validadores hex de episodic_memory devem rejeitar whitespace interno e hex maiúsculo."""
+    from arkhe_runtime.episodic_memory import (
+        EpisodicMemoryVerificationError,
+        _is_non_zero_hex,
+        _normalize_hex32,
+    )
+
+    with pytest.raises(EpisodicMemoryVerificationError):
+        _normalize_hex32(bad_hex)
+    assert _is_non_zero_hex(bad_hex, exact_len=64) is False
+    assert _is_non_zero_hex(bad_hex) is False

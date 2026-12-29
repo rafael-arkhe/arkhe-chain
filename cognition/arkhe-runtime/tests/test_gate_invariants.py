@@ -1293,6 +1293,42 @@ class ProductionDefaultContractTests(unittest.TestCase):
         self.assertTrue(ok_dec.approved)
         self.assertEqual(ok_dec.status, "AUTHORIZED_FOR_INTEGRATION")
 
+    def test_eval_receipt_and_f01_strict_hex_reject_whitespace_and_uppercase(self) -> None:
+        """eval_receipt._is_hex_len e f01_jcs_core.is_strict_hex rejeitam whitespace e hex maiúsculo."""
+        from arkhe_runtime.eval_receipt import _is_hex_len
+        from arkhe_runtime.f01_jcs_core import is_strict_hex, is_strict_sha256_hex
+
+        bad_64_cases = (
+            "aa" + (" " * 60) + "bb",
+            "aa" + ("\t" * 60) + "bb",
+            "aa" + ("\n" * 60) + "bb",
+            "0xaa" + (" " * 60) + "bb",
+            "A" * 64,
+        )
+        for bad in bad_64_cases:
+            with self.subTest(bad=bad):
+                self.assertFalse(_is_hex_len(bad, 64))
+                self.assertFalse(is_strict_sha256_hex(bad))
+                self.assertFalse(is_strict_hex(bad, expected_len=64, allow_0x_prefix=True))
+
+        bad_128_cases = (
+            "aa" + (" " * 124) + "bb",
+            "aa" + ("\t" * 124) + "bb",
+            "aa" + ("\n" * 124) + "bb",
+            "A" * 128,
+        )
+        for bad in bad_128_cases:
+            with self.subTest(bad=bad):
+                self.assertFalse(_is_hex_len(bad, 128))
+                self.assertFalse(is_strict_hex(bad, expected_len=128))
+
+        self.assertTrue(_is_hex_len("a" * 64, 64))
+        self.assertTrue(is_strict_sha256_hex("a" * 64))
+        self.assertTrue(is_strict_sha256_hex("0x" + ("a" * 64), allow_0x_prefix=True))
+        self.assertTrue(is_strict_sha256_hex("sha256:" + ("a" * 64), allow_sha256_prefix=True))
+        self.assertFalse(is_strict_sha256_hex("0x" + ("a" * 64)))
+        self.assertFalse(is_strict_sha256_hex("sha256:" + ("a" * 64)))
+
 
 if __name__ == "__main__":
     unittest.main()
