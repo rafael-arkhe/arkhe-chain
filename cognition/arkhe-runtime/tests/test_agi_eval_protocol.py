@@ -5088,3 +5088,62 @@ def test_patchwork_audit_local_isfinite_guard_rejects_ieee754_overflow(tmp_path:
         with pytest.raises(PatchworkAuditError) as exc_aaca:
             load_aaca_bundles_file(aaca_path)
         assert exc_aaca.value.reason == _NON_FINITE_JSON_ERROR_REASON
+
+
+@pytest.mark.parametrize(
+    "bad_hex64",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "0xaa" + (" " * 60) + "bb",
+        "A" * 64,
+    ],
+)
+def test_agi_eval_protocol_hex64_validators_reject_whitespace_and_uppercase(
+    bad_hex64: str,
+) -> None:
+    """Validadores hex64 de agi_eval_protocol devem rejeitar whitespace interno e hex maiúsculo."""
+    from arkhe_runtime.agi_eval_protocol import (
+        AgiEvalProtocolError,
+        VersionedHumanBaseline,
+        _require_hex64,
+    )
+
+    with pytest.raises(AgiEvalProtocolError) as exc_req:
+        _require_hex64(bad_hex64, "digest")
+    assert exc_req.value.reason == "invalid_digest"
+
+    with pytest.raises(AgiEvalProtocolError) as exc_baseline:
+        VersionedHumanBaseline(
+            version="v1.0.0",
+            collection_protocol="blinded_human_v1",
+            scores={"reasoning": 0.85},
+            sha256_digest=bad_hex64,
+        )
+    assert exc_baseline.value.reason == "invalid_human_baseline_digest"
+
+
+@pytest.mark.parametrize(
+    "bad_bytes32",
+    [
+        "0xaa" + (" " * 60) + "bb",
+        "0xaa" + ("\t" * 60) + "bb",
+        "0xaa" + ("\n" * 60) + "bb",
+        "0x" + ("A" * 64),
+    ],
+)
+def test_agi_eval_protocol_bytes32_validators_reject_whitespace_and_uppercase(
+    bad_bytes32: str,
+) -> None:
+    """Validadores bytes32 de agi_eval_protocol devem rejeitar whitespace interno e hex maiúsculo."""
+    from arkhe_runtime.agi_eval_protocol import (
+        AgiEvalProtocolError,
+        _validate_asm_g2_bytes32_hex,
+        _validate_bytes32_hex,
+    )
+
+    with pytest.raises(AgiEvalProtocolError):
+        _validate_bytes32_hex(bad_bytes32, field_name="claim_hash")
+    with pytest.raises(AgiEvalProtocolError):
+        _validate_asm_g2_bytes32_hex(bad_bytes32, field_name="receipt_digest")

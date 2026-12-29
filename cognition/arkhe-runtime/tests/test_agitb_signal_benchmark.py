@@ -299,3 +299,21 @@ def test_public_integration_exports_in_arkhe_runtime_and_eval_harness() -> None:
     )
     assert verified.verdict is AgitbVerdict.PASS
     assert verified.total_signals == 12
+
+
+@pytest.mark.parametrize(
+    "bad_hex",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "0xaa" + (" " * 60) + "bb",
+        "A" * 64,
+    ],
+)
+def test_agitb_require_sha256_hex_rejects_whitespace_and_uppercase(bad_hex: str) -> None:
+    """Validador SHA-256 de agitb_signal_benchmark deve rejeitar whitespace interno e hex maiúsculo."""
+    from arkhe_runtime.agitb_signal_benchmark import AgitbBenchmarkError, _require_sha256_hex
+
+    with pytest.raises(AgitbBenchmarkError):
+        _require_sha256_hex(bad_hex, "digest")
