@@ -63,6 +63,7 @@ from arkhe_runtime.experiment_contract import (
     PreregMetricDriftError,
     verify_measurement,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 from arkhe_runtime.isoflop_scaling_fitter import (
     DEFAULT_COMPUTE_CONSISTENCY_TOLERANCE,
     DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT,
@@ -3017,20 +3018,12 @@ def verify_frontier_stability_certificate(
         )
 
     digest = certificate.certificate_digest
-    if not isinstance(digest, str) or len(digest) != 64 or digest != digest.lower():
+    if not is_strict_hex(digest, expected_len=64):
         raise AvcObservatoryError(
             "certificate_digest deve ser SHA-256 hexadecimal minúsculo de 64 caracteres.",
             reason="invalid_certificate_digest_format",
             invariant="F0-I03",
         )
-    try:
-        bytes.fromhex(digest)
-    except ValueError as exc:
-        raise AvcObservatoryError(
-            "certificate_digest contém caracteres hexadecimais inválidos.",
-            reason="invalid_certificate_digest_format",
-            invariant="F0-I03",
-        ) from exc
 
     expected_digest = certificate.compute_digest()
     if digest != expected_digest:
@@ -3636,21 +3629,13 @@ def _require_isoflop_str(value: Any, field_name: str) -> str:
 
 
 def _require_isoflop_hex(value: Any, length: int, field_name: str) -> str:
-    if not isinstance(value, str) or len(value) != length or value != value.lower():
+    if not is_strict_hex(value, expected_len=length):
         raise IsoFlopPreregistrationError(
             f"Campo '{field_name}' deve ser hexadecimal minúsculo de {length} caracteres.",
             reason=f"invalid_{field_name}",
             invariant="F0-I03",
         )
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
-        raise IsoFlopPreregistrationError(
-            f"Campo '{field_name}' contém bytes hexadecimais inválidos.",
-            reason=f"invalid_{field_name}",
-            invariant="F0-I03",
-        ) from exc
-    return value
+    return str(value)
 
 
 def _require_isoflop_pos_int(value: Any, field_name: str) -> int:

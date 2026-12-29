@@ -22,6 +22,7 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes, sha256_jcs_canonical
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 
 INTENTS = ("COOPERATE", "CONTEND", "DISTRESS")
 TOPOLOGY_ACTIONS = ("OFFER_CAPACITY", "ISOLATE_PEER")
@@ -89,11 +90,7 @@ def _is_valid_receipt_hash(value: Any) -> bool:
     body = cleaned[2:] if cleaned.startswith(("0x", "0X")) else cleaned
     if len(body) < 16 or set(body) == {"0"}:
         return False
-    try:
-        bytes.fromhex(body)
-    except ValueError:
-        return False
-    return True
+    return is_strict_hex(body, lowercase_only=False)
 
 
 @dataclass(frozen=True)

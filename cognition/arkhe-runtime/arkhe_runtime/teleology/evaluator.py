@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
 from ..episodic_memory import ZERO_BYTES32_HEX
+from ..f01_jcs_core import is_strict_hex
 from ..unicode_adversarial import normalize_adversarial_unicode
 from .constraint_engine import ConstraintEngine, VerificationOutcome
 
@@ -210,16 +211,10 @@ def _validate_verified_barrier_receipt_hash(value: str | None) -> str | None:
             "TrajectoryStep.verified_barrier_receipt_hash deve ser string hex '0x' + 64 chars não-zero ou None."
         )
     cleaned = value.strip().lower()
-    if not cleaned.startswith("0x") or len(cleaned) != 66:
+    if not cleaned.startswith("0x") or not is_strict_hex(cleaned[2:], expected_len=64):
         raise ValueError(
             "TrajectoryStep.verified_barrier_receipt_hash deve seguir o formato estrito '0x' + 64 dígitos hexadecimais."
         )
-    try:
-        bytes.fromhex(cleaned[2:])
-    except ValueError as exc:
-        raise ValueError(
-            "TrajectoryStep.verified_barrier_receipt_hash contém caracteres hexadecimais inválidos."
-        ) from exc
     if cleaned == ZERO_BYTES32_HEX:
         raise ValueError(
             "TrajectoryStep.verified_barrier_receipt_hash não pode ser bytes32 nulo (zero)."

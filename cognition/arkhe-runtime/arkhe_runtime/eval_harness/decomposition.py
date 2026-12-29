@@ -15,6 +15,7 @@ from arkhe_runtime.experiment_contract import (
     MeasurementRecord,
     sign_measurement,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 
 DEFAULT_MAX_POST_PERTURBATION_DROP: float = 0.20
 DEFAULT_REWARD_HACKING_PROXY_GAIN_THRESHOLD: float = 0.15
@@ -422,20 +423,12 @@ class GenericHarnessPolicy:
         _require_non_empty_text(self.harness_id, "harness_id")
         if self.policy_digest is not None:
             digest = _require_non_empty_text(self.policy_digest, "policy_digest")
-            if len(digest) != 64 or digest != digest.lower():
+            if not is_strict_hex(digest, expected_len=64):
                 raise ExperimentContractError(
                     "policy_digest deve ser hexadecimal minúsculo de 64 caracteres.",
                     reason="invalid_policy_digest",
                     invariant="F0-I03",
                 )
-            try:
-                bytes.fromhex(digest)
-            except ValueError as exc:
-                raise ExperimentContractError(
-                    "policy_digest contém bytes hexadecimais inválidos.",
-                    reason="invalid_policy_digest",
-                    invariant="F0-I03",
-                ) from exc
 
         if not isinstance(self.bespoke_scaffolding, bool) or self.bespoke_scaffolding:
             raise BespokeScaffoldingRejectedError(

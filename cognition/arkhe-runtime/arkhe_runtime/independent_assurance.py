@@ -271,6 +271,7 @@ from arkhe_runtime.experiment_contract import (
     validate_gpai_training_data_provenance,
     verify_measurement,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 from arkhe_runtime.operational_governance import (
     AuthorityStatus,
     EffectLedgerState,
@@ -797,13 +798,7 @@ class PretrainingPromotionError(IndependentAssuranceError):
 
 
 def _is_hex_len(value: Any, length: int) -> bool:
-    if not isinstance(value, str) or len(value) != length:
-        return False
-    try:
-        bytes.fromhex(value)
-    except ValueError:
-        return False
-    return value == value.lower()
+    return is_strict_hex(value, expected_len=length)
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
