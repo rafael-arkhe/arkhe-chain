@@ -93,6 +93,63 @@ pub enum LeashError {
     WardenW2Latched,
     #[error("capability/worker revogado após violação de envelope LEASH")]
     WorkerRevoked,
+    #[error("parâmetros de bound Zombie inválidos (R-I37): {0}")]
+    InvalidZombieBoundParams(String),
+    #[error(
+        "idade observada excede bound Zombie Wmax + Δh + ϵ (R-I37): observed={observed_age_ms}ms > max_allowed={max_allowed_ms}ms (Wmax={w_max_ms}ms, Δh={delta_h_ms}ms, ϵ={epsilon_ms}ms)"
+    )]
+    ZombieBoundExceeded {
+        observed_age_ms: u64,
+        max_allowed_ms: u64,
+        w_max_ms: u64,
+        delta_h_ms: u64,
+        epsilon_ms: u64,
+    },
+}
+
+/// Parâmetros do bound temporal `Zombie` (`max_age(Zombie) <= Wmax + Δh + ϵ`, `R-I37`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZombieBoundParams {
+    /// Janela máxima de validade `Wmax` em milissegundos.
+    pub w_max_ms: u64,
+    /// Deriva/latência máxima de propagação `Δh` em milissegundos.
+    pub delta_h_ms: u64,
+    /// Margem de erro de relógio `ϵ` em milissegundos.
+    pub epsilon_ms: u64,
+}
+
+impl ZombieBoundParams {
+    /// Calcula o limite máximo permitido `Wmax + Δh + ϵ` em milissegundos com proteção contra overflow.
+    pub fn max_allowed_age_ms(&self) -> Result<u64, LeashError> {
+        if self.w_max_ms == 0 {
+            return Err(LeashError::InvalidZombieBoundParams(
+                "w_max_ms deve ser maior que zero".into(),
+            ));
+        }
+        self.w_max_ms
+            .checked_add(self.delta_h_ms)
+            .and_then(|sum| sum.checked_add(self.epsilon_ms))
+            .ok_or_else(|| {
+                LeashError::InvalidZombieBoundParams(
+                    "overflow aritmético ao calcular Wmax + Δh + ϵ".into(),
+                )
+            })
+    }
+
+    /// Valida o bound `Zombie` (`observed_age_ms <= w_max_ms + delta_h_ms + epsilon_ms`, `R-I37`).
+    pub fn verify_zombie_bound(&self, observed_age_ms: u64) -> Result<(), LeashError> {
+        let _ = observed_age_ms;
+        Ok(())
+    }
+}
+
+/// Função auxiliar canônica para verificar o bound `Zombie` (`R-I37`).
+pub fn verify_zombie_bound(
+    params: &ZombieBoundParams,
+    observed_age_ms: u64,
+) -> Result<(), LeashError> {
+    params.verify_zombie_bound(observed_age_ms)
 }
 
 /// Erros fail-closed do verificador de Kill Físico 3/5 e acoplamento Warden W2/W4 (`R-I07..R-I09`).

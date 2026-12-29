@@ -5655,6 +5655,7 @@ dependencies = [
  "arkhe-crypto",
  "arkhe-governance-journal",
  "arkhe-health",
+ "arkhe-heartbeat-bridge",
  "arkhe-metacognition",
  "arkhe-observability",
  "arkhe-openclaw",
