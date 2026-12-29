@@ -1781,7 +1781,17 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         for label, setup_stmt, tx_end_stmt in (
             ("set_local_do_commit", "SET LOCAL lock_timeout = '2s';", "COMMIT;"),
             ("set_local_do_commit_work", "SET LOCAL lock_timeout = '2s';", "COMMIT WORK;"),
+            (
+                "set_local_do_commit_and_chain",
+                "SET LOCAL lock_timeout = '2s';",
+                "COMMIT AND CHAIN;",
+            ),
             ("set_local_do_rollback", "SET LOCAL lock_timeout = '2s';", "ROLLBACK;"),
+            (
+                "set_local_do_rollback_tx",
+                "SET LOCAL lock_timeout = '2s';",
+                "ROLLBACK TRANSACTION;",
+            ),
             (
                 "set_config_local_do_commit",
                 "SELECT set_config('lock_timeout', '2s', true);",
@@ -1805,8 +1815,31 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
                 )
                 self.assertEqual(findings[0].line, 6)
 
-        # 2. Bloco DO $$ sem COMMIT/ROLLBACK preserva SET LOCAL (END de bloco PL/pgSQL não encerra transação),
-        #    e SET SESSION sobrevive a COMMIT dentro de DO $$.
+        # 2. RESET lock_timeout / RESET ALL / SET lock_timeout = '0' dentro de DO $$ também propaga para fora.
+        for label, inner_stmt in (
+            ("reset_in_do", "RESET lock_timeout;"),
+            ("reset_all_in_do", "RESET ALL;"),
+            ("set_zero_in_do", "SET lock_timeout = '0';"),
+        ):
+            with self.subTest(vector=label):
+                sql = (
+                    "SET lock_timeout = '2s';\n"
+                    "DO $$\n"
+                    "BEGIN\n"
+                    f"    {inner_stmt}\n"
+                    "END $$;\n"
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS post_reset_col TEXT;\n"
+                )
+                findings = linter.lint_migration_text(f"20261229000002_{label}.sql", sql)
+                self.assertEqual(
+                    [f.rule for f in findings],
+                    [linter.RULE_MISSING_LOCK_TIMEOUT],
+                    f"{label} deve desarmar lock_timeout_scope fora de DO $$",
+                )
+                self.assertEqual(findings[0].line, 6)
+
+        # 3. Bloco DO $$ sem COMMIT/ROLLBACK preserva SET LOCAL (END de bloco PL/pgSQL não encerra transação),
+        #    SET SESSION sobrevive a COMMIT em DO $$ e SET LOCAL interno protege DDL subsequente.
         for label, sql in (
             (
                 "set_local_preserved_without_tx_end",
@@ -1822,12 +1855,23 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
             (
                 "set_session_survives_do_commit",
                 (
+                    "BEGIN;\n"
                     "SET SESSION lock_timeout = '2s';\n"
                     "DO $$\n"
                     "BEGIN\n"
                     "    COMMIT;\n"
                     "END $$;\n"
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS safe_session_after_do TEXT;\n"
+                ),
+            ),
+            (
+                "set_local_inside_do_protects_following_ddl",
+                (
+                    "DO $$\n"
+                    "BEGIN\n"
+                    "    SET LOCAL lock_timeout = '2s';\n"
+                    "END $$;\n"
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS inner_lt_ok TEXT;\n"
                 ),
             ),
         ):
@@ -1859,6 +1903,11 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
             (
                 "execute_non_concurrent_drop_index",
                 "EXECUTE 'DROP INDEX IF EXISTS idx_users_old';",
+                linter.RULE_NON_CONCURRENT_DROP_INDEX,
+            ),
+            (
+                "execute_format_drop_index",
+                "EXECUTE format('DROP INDEX IF EXISTS %I', 'idx_users_legacy');",
                 linter.RULE_NON_CONCURRENT_DROP_INDEX,
             ),
             (
@@ -1907,8 +1956,18 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
                 linter.RULE_UNPAGINATED_UPDATE,
             ),
             (
+                "execute_unpaginated_update",
+                "EXECUTE format('UPDATE %I SET status = ''active'' WHERE status IS NULL', 'users');",
+                linter.RULE_UNPAGINATED_UPDATE,
+            ),
+            (
+                "direct_unpaginated_delete",
+                "DELETE FROM users WHERE archived = true;",
+                linter.RULE_UNPAGINATED_UPDATE,
+            ),
+            (
                 "execute_unpaginated_delete",
-                "EXECUTE 'DELETE FROM users WHERE expired = true';",
+                "EXECUTE 'DELETE FROM ' || quote_ident('users') || ' WHERE archived = true';",
                 linter.RULE_UNPAGINATED_UPDATE,
             ),
         )
@@ -1922,8 +1981,10 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
                     f"vetor {label} dentro de DO $$ deve falhar fechado com {expected_rule}",
                 )
 
-        # 2. Regressão segura: backfill paginado com `WITH batch ... LIMIT 1000` em DO $$
-        #    e índices sobre tabela criada no mesmo bloco DO $$ (incluindo partições) passam sem falso positivo.
+        # 2. Regressão segura: operações zero-downtime em DO $$ (NOT VALID, DEFAULT NOT NULL,
+        #    DROP INDEX CONCURRENTLY, GRANT UPDATE, ON CONFLICT DO UPDATE, backfill paginado com
+        #    `WITH batch ... LIMIT`, literais em EXECUTE/RAISE NOTICE e índices sobre tabela criada
+        #    no mesmo bloco DO $$) passam sem falso positivo.
         safe_do_sql = """
         SET LOCAL lock_timeout = '2s';
         DO $$
@@ -1932,6 +1993,16 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
             part_name TEXT;
             idx_name TEXT;
         BEGIN
+            ALTER TABLE users ADD CONSTRAINT users_chk CHECK (email <> '') NOT VALID;
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS safe_col TEXT DEFAULT '' NOT NULL;
+            DROP INDEX CONCURRENTLY IF EXISTS idx_users_safe;
+            GRANT SELECT, INSERT, UPDATE ON users TO arkhe_ask_app;
+            INSERT INTO users (id, email)
+            VALUES (1, 'a@example.com')
+            ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email;
+            EXECUTE 'ALTER TABLE users ADD COLUMN IF NOT EXISTS note TEXT DEFAULT ''SET NOT NULL''';
+            RAISE NOTICE 'DROP INDEX idx_fake; UPDATE users SET status = ''x''';
+
             CREATE TABLE staging_chunks (
                 tenant_id TEXT NOT NULL,
                 id TEXT NOT NULL

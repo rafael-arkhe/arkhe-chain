@@ -1712,7 +1712,8 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             self.assertIn("família=mcp_server", check_err_text)
             self.assertIn("Diagnóstico de drift", check_err_text)
             self.assertIn("fail-closed", check_err_text)
-            self.assertIn("[dev-dependencies]", check_err_text)
+            self.assertIn("escopo=", check_err_text)
+            self.assertIn("seções=[", check_err_text)
 
             paths_stderr = io.StringIO()
             with (
@@ -1732,7 +1733,8 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             self.assertIn("família=cli", paths_err_text)
             self.assertIn("família=mcp_server", paths_err_text)
             self.assertIn("Diagnóstico de drift", paths_err_text)
-            self.assertIn("[dev-dependencies]", paths_err_text)
+            self.assertIn("escopo=", paths_err_text)
+            self.assertIn("seções=[", paths_err_text)
 
         # 5. Repositório git sintético: alteração não commitada em `[dev-dependencies]` vs. build.
         with tempfile.TemporaryDirectory() as tmp_repo_str:

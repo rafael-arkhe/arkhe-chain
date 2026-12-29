@@ -250,7 +250,7 @@ TRANSACTION_END_RE = re.compile(
     re.IGNORECASE,
 )
 DO_TRANSACTION_END_RE = re.compile(
-    r"^\s*(?:COMMIT|ROLLBACK)(?:\s+(?:WORK|TRANSACTION))?(?:\s+AND\s+(?:NO\s+)?CHAIN)?\s*$",
+    r"^\s*(?:(?:COMMIT|ROLLBACK)(?:\s+(?:WORK|TRANSACTION))?|END\s+(?:WORK|TRANSACTION))(?:\s+AND\s+(?:NO\s+)?CHAIN)?\s*$",
     re.IGNORECASE,
 )
 LOCK_TIMEOUT_VALUE_RE = re.compile(
@@ -1239,7 +1239,7 @@ def _audit_do_block(
                 )
                 if CREATE_ROUTINE_RE.search(exec_text):
                     continue
-                candidates.append(exec_text)
+                candidates.append(_mask_string_literals(exec_text))
 
         for candidate_sql in candidates:
             created_table_match = CREATE_TABLE_NAME_RE.search(candidate_sql)
@@ -1275,7 +1275,6 @@ def _audit_do_block(
                 exempt_index_tables=do_created_tables,
                 in_do_block=True,
             )
-
     return do_lock_timeout_scope, reported_missing_lock_timeout
 
 
