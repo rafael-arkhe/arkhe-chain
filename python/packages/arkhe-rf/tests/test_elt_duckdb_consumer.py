@@ -795,6 +795,15 @@ def test_quantum_pipeline_respects_group_and_temporal_split(
     groups = np.array([f"sessao_{i // 10}" for i in range(n_samples)])
     timestamps = np.arange(1000, 1000 + n_samples, dtype=int)
 
+    # 0) Contrato público de split é independente de qiskit e exportado em __all__.
+    assert "split_train_test_indices" in quantum_pipeline.__all__
+    direct_tr, direct_te, direct_strategy = quantum_pipeline.split_train_test_indices(
+        X, y, test_size=0.25, seed=7, groups=groups, timestamps=timestamps
+    )
+    assert direct_strategy == "temporal_group"
+    assert int(timestamps[direct_tr].max()) <= int(timestamps[direct_te].min())
+    assert set(groups[direct_tr].tolist()).isdisjoint(set(groups[direct_te].tolist()))
+
     # 1) Split exclusivamente por grupo: nenhuma sessão pode aparecer em treino e teste.
     rep_group = quantum_pipeline.compare_quantum_classical(
         X, y, n_qubits=2, test_size=0.25, seed=7, groups=groups
