@@ -85,9 +85,20 @@ pub const fn legacy_v40_metric_label(state: KillHookOutcomeState) -> &'static st
 
 /// Tradução determinística *fail-closed* dos 7 outcomes canônicos (`R-I38`) para o
 /// vocabulário legado v4.0 (`ACKNOWLEDGED | STOPPING | STOPPED | UNCONFIRMED`).
-pub const fn to_legacy_v40_state(_outcome: KillHookOutcome) -> KillHookOutcomeState {
-    // Interface fail-closed (Commit 1); implementação completa no Commit 2.
-    KillHookOutcomeState::Unconfirmed
+///
+/// Invariante *fail-closed*: apenas `Aborted` e `Undone` (efeito confirmado como
+/// impedido ou revertido) traduzem para `Stopped`; `Partial` traduz para `Stopping`;
+/// e `Committed`, `UndoFailed`, `Indeterminate` e `Unknown` traduzem estritamente
+/// para `Unconfirmed`.
+pub const fn to_legacy_v40_state(outcome: KillHookOutcome) -> KillHookOutcomeState {
+    match outcome {
+        KillHookOutcome::Aborted | KillHookOutcome::Undone => KillHookOutcomeState::Stopped,
+        KillHookOutcome::Partial => KillHookOutcomeState::Stopping,
+        KillHookOutcome::Committed
+        | KillHookOutcome::UndoFailed
+        | KillHookOutcome::Indeterminate
+        | KillHookOutcome::Unknown => KillHookOutcomeState::Unconfirmed,
+    }
 }
 
 /// Rótulo legado v4.0 (`ACKNOWLEDGED | STOPPING | STOPPED | UNCONFIRMED`) para telemetria.
@@ -112,10 +123,66 @@ impl WardenLegacyTelemetryTranslator {
     }
 
     /// Consolida uma coleção de relatórios canônicos W4 em uma fotografia legada v4.0.
-    pub fn snapshot_from_reports(
-        _reports: &[KillHookOutcomeReport],
-    ) -> WardenLegacyMetricsSnapshot {
-        // Interface fail-closed (Commit 1); implementação completa no Commit 2.
-        WardenLegacyMetricsSnapshot::default()
+    pub fn snapshot_from_reports(reports: &[KillHookOutcomeReport]) -> WardenLegacyMetricsSnapshot {
+        let mut snapshot = WardenLegacyMetricsSnapshot::default();
+        for report in reports {
+            snapshot.record_outcome(report.current_state);
+        }
+        snapshot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_seven_canonical_outcomes_translate_fail_closed_to_legacy_v40() {
+        assert_eq!(KillHookOutcome::ALL.len(), 7);
+        assert_eq!(
+            to_legacy_v40_state(KillHookOutcome::Aborted),
+            KillHookOutcomeState::Stopped
+        );
+        assert_eq!(
+            to_legacy_v40_state(KillHookOutcome::Undone),
+            KillHookOutcomeState::Stopped
+        );
+        assert_eq!(
+            to_legacy_v40_state(KillHookOutcome::Partial),
+            KillHookOutcomeState::Stopping
+        );
+        assert_eq!(
+            to_legacy_v40_state(KillHookOutcome::Committed),
+            KillHookOutcomeState::Unconfirmed
+        );
+        assert_eq!(
+            to_legacy_v40_state(KillHookOutcome::UndoFailed),
+            KillHookOutcomeState::Unconfirmed
+        );
+        assert_eq!(
+            to_legacy_v40_state(KillHookOutcome::Indeterminate),
+            KillHookOutcomeState::Unconfirmed
+        );
+        assert_eq!(
+            to_legacy_v40_state(KillHookOutcome::Unknown),
+            KillHookOutcomeState::Unconfirmed
+        );
+        assert_eq!(legacy_metric_label(KillHookOutcome::Unknown), "UNCONFIRMED");
+        assert_eq!(legacy_metric_label(KillHookOutcome::Aborted), "STOPPED");
+        assert_eq!(legacy_metric_label(KillHookOutcome::Partial), "STOPPING");
+    }
+
+    #[test]
+    fn reexported_zombie_bound_monitor_enforces_millisecond_bound_r_i37() {
+        let monitor = ZombieBoundMonitor::new(ZombieBoundConfig::new(400, 75, 25));
+        assert_eq!(monitor.config().bound_ms(), 500);
+        assert!(monitor.check_age(500).is_ok());
+        assert!(matches!(
+            monitor.check_age(501),
+            Err(WardenError::ZombieBoundExceeded {
+                age_ms: 501,
+                bound_ms: 500,
+            })
+        ));
     }
 }

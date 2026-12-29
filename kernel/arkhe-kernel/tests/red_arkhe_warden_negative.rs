@@ -4,7 +4,7 @@
 //! - `T-R-26` (`test_tr26_tool_dispatch_fails_without_check_address`)
 //! - `T-R-27` (`test_tr27_receiver_rejects_missing_or_replayed_call_token`)
 //! - `T-R-28` (`test_tr28_warden_reset_clears_latch_never_restores_revoked_grants`)
-//! - `T-R-34` (`test_tr34_warden_v42_seven_outcomes_unknown_exclusive_zombie_bound_and_non_operator_reset` e `test_tr34_warden_v42_adapter_blocks_worker_unknown_and_operator_reset`)
+//! - `T-R-34` (`test_tr34_warden_v42_seven_outcomes_unknown_exclusive_zombie_bound_and_non_operator_reset` e `test_tr34_warden_v42_seven_outcomes_and_non_operator_reset`)
 
 use arkhe_core::{
     work::{RequestIdentity, WorkIntent, WorkIntentType},
@@ -826,4 +826,166 @@ fn test_tr34_warden_v42_seven_outcomes_unknown_exclusive_zombie_bound_and_non_op
         .active_latches
         .contains_key("tool:payments.transfer"));
     assert!(snap_quorum.revoked_grants.contains("grant-tr34-revoked"));
+}
+
+/// T-R-34 (Delegação `warden_v42` -> `warden.rs`): Valida que `arkhe_kernel::warden_v42`
+/// re-exporta integralmente os 7 outcomes canônicos (`R-I38`), a exclusividade de `Unknown`
+/// pelo `Warden` (`R-I39`), o `ZombieBoundMonitor` em milissegundos (`R-I37`) e a rejeição
+/// de `AuthorityRole::Operator` em `ResetLatch` (`R-I40`), mantendo apenas tradução sem estado
+/// para telemetria legada v4.0.
+#[test]
+fn test_tr34_warden_v42_seven_outcomes_and_non_operator_reset() {
+    use arkhe_kernel::warden_v42::{
+        legacy_metric_label, to_legacy_v40_state, AuthorityRole as V42AuthorityRole,
+        KillHookOutcome, KillHookOutcomeState, OutcomeOrigin as V42OutcomeOrigin,
+        ResetLatchOrder as V42ResetLatchOrder, WardenError as V42WardenError,
+        WardenLegacyTelemetryTranslator, WardenSubsystem as V42WardenSubsystem,
+        ZombieBoundConfig as V42ZombieBoundConfig, ZombieBoundMonitor as V42ZombieBoundMonitor,
+        WARDEN_FREEZE_STATUS as V42_FREEZE_STATUS,
+    };
+
+    let authority_sk = SigningKey::from_bytes(&[0x65u8; 32]);
+    let token_sk = SigningKey::from_bytes(&[0x66u8; 32]);
+    let now = 1_700_000_700;
+
+    let mut issuers = BTreeMap::new();
+    issuers.insert(
+        "warden-authority-1".to_string(),
+        authority_sk.verifying_key(),
+    );
+    let warden = Arc::new(V42WardenSubsystem::new(issuers, token_sk));
+
+    // 1. R-I38: Todos os 7 outcomes canônicos são expostos por `warden_v42::KillHookOutcome`
+    // e traduzidos deterministicamente de forma fail-closed para telemetria legada v4.0.
+    assert_eq!(KillHookOutcome::ALL.len(), 7);
+    assert_eq!(
+        to_legacy_v40_state(KillHookOutcome::Aborted),
+        KillHookOutcomeState::Stopped
+    );
+    assert_eq!(
+        to_legacy_v40_state(KillHookOutcome::Undone),
+        KillHookOutcomeState::Stopped
+    );
+    assert_eq!(
+        to_legacy_v40_state(KillHookOutcome::Partial),
+        KillHookOutcomeState::Stopping
+    );
+    for fail_closed_outcome in [
+        KillHookOutcome::Committed,
+        KillHookOutcome::UndoFailed,
+        KillHookOutcome::Indeterminate,
+        KillHookOutcome::Unknown,
+    ] {
+        assert_eq!(
+            to_legacy_v40_state(fail_closed_outcome),
+            KillHookOutcomeState::Unconfirmed
+        );
+        assert_eq!(legacy_metric_label(fail_closed_outcome), "UNCONFIRMED");
+    }
+
+    // 2. R-I39: Worker não pode reportar `Unknown` no produtor canônico delegado.
+    let worker_unknown_err = warden
+        .outcome_producer
+        .record_transition(
+            "ord-tr34-v42-worker-unknown",
+            "tool:payments.transfer",
+            KillHookOutcome::Unknown,
+            V42OutcomeOrigin::Worker,
+            now,
+            "worker tentando reportar UNKNOWN",
+        )
+        .expect_err("Worker reportando Unknown deve falhar fechado (R-I39)");
+    assert!(matches!(
+        worker_unknown_err,
+        V42WardenError::WorkerCannotReportUnknown
+    ));
+
+    let warden_unknown_report = warden
+        .outcome_producer
+        .record_transition(
+            "ord-tr34-v42-warden-unknown",
+            "tool:payments.transfer",
+            KillHookOutcome::Unknown,
+            V42OutcomeOrigin::Warden,
+            now,
+            "timeout classificado como UNKNOWN pelo Warden",
+        )
+        .expect("Warden reportando Unknown deve ser aceito (R-I39)");
+    let legacy_snapshot =
+        WardenLegacyTelemetryTranslator::snapshot_from_reports(&[warden_unknown_report]);
+    assert_eq!(legacy_snapshot.freeze_status, V42_FREEZE_STATUS);
+    assert_eq!(legacy_snapshot.unconfirmed, 1);
+    assert_eq!(legacy_snapshot.stopped, 0);
+
+    // 3. R-I37: `ZombieBoundMonitor` re-exportado impõe `w_max_ms + delta_h_ms + epsilon_ms` em ms.
+    let monitor = V42ZombieBoundMonitor::new(V42ZombieBoundConfig::new(500, 150, 50));
+    assert!(monitor.check_age(700).is_ok());
+    assert!(matches!(
+        monitor.check_age(701),
+        Err(V42WardenError::ZombieBoundExceeded {
+            age_ms: 701,
+            bound_ms: 700,
+        })
+    ));
+
+    // 4. R-I40: `ResetLatchOrder` com `AuthorityRole::Operator` é rejeitado fail-closed;
+    // `SafetyOfficer` é aceito preservando `grant-revoked-tr34` (`R-I28`).
+    let latch_order = SignedWardenOrder::sign(
+        WardenOrderPayload {
+            order_id: "ord-tr34-v42-latch".into(),
+            issuer: "warden-authority-1".into(),
+            kind: WardenOrderKind::LatchAndRevoke,
+            target_address: "tool:payments.transfer".into(),
+            revoke_grant_ids: vec!["grant-revoked-tr34".into()],
+            reason: "contenção para validação R-I40".into(),
+            issued_at: now + 1,
+            ttl_secs: DEFAULT_ORDER_MAX_AGE_SECS,
+            authority_role: None,
+        },
+        &authority_sk,
+    )
+    .unwrap();
+    warden.process_order(&latch_order, now + 1).unwrap();
+
+    let operator_reset = V42ResetLatchOrder {
+        order_id: "ord-tr34-v42-reset-operator".into(),
+        issuer: "warden-authority-1".into(),
+        target_address: "tool:payments.transfer".into(),
+        role: V42AuthorityRole::Operator,
+        reason: "tentativa de reset por operador".into(),
+        issued_at: now + 2,
+        ttl_secs: DEFAULT_ORDER_MAX_AGE_SECS,
+    }
+    .sign(&authority_sk)
+    .unwrap();
+    let op_err = warden
+        .process_order(&operator_reset, now + 2)
+        .expect_err("ResetLatch com AuthorityRole::Operator deve falhar fechado (R-I40)");
+    assert!(matches!(
+        op_err,
+        V42WardenError::NonOperatorAuthorityRequired {
+            role: Some(V42AuthorityRole::Operator)
+        }
+    ));
+
+    let officer_reset = V42ResetLatchOrder {
+        order_id: "ord-tr34-v42-reset-officer".into(),
+        issuer: "warden-authority-1".into(),
+        target_address: "tool:payments.transfer".into(),
+        role: V42AuthorityRole::SafetyOfficer,
+        reason: "reset supervisionado por SafetyOfficer".into(),
+        issued_at: now + 3,
+        ttl_secs: DEFAULT_ORDER_MAX_AGE_SECS,
+    }
+    .sign(&authority_sk)
+    .unwrap();
+    let (_, snap_after_reset) = warden
+        .process_order(&officer_reset, now + 3)
+        .expect("ResetLatch por SafetyOfficer deve limpar latch (R-I40)");
+    assert!(!snap_after_reset
+        .active_latches
+        .contains_key("tool:payments.transfer"));
+    assert!(snap_after_reset
+        .revoked_grants
+        .contains("grant-revoked-tr34"));
 }

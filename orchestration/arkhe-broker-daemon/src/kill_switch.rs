@@ -162,10 +162,13 @@ impl KillSwitchController {
     /// Valida a idade em milissegundos de um worker em voo contra o [`ZombieBoundMonitor`]
     /// canônico (`R-I37`: `w_max_ms + delta_h_ms + epsilon_ms`). Falha fechado se não configurado.
     pub fn check_zombie_age(&self, age_ms: u64) -> Result<(), WardenError> {
-        let _ = age_ms;
-        Err(WardenError::NotImplemented {
-            component: "KillSwitchController::check_zombie_age",
-        })
+        let monitor = self
+            .zombie_monitor
+            .ok_or(WardenError::ZombieBoundExceeded {
+                age_ms,
+                bound_ms: 0,
+            })?;
+        monitor.check_age(age_ms)
     }
 
     /// Fotografia das métricas legadas v4.0 traduzidas deterministicamente a partir dos
@@ -252,6 +255,7 @@ impl KillSwitchController {
             .ok_or_else(|| WardenError::MissingCheckAddress {
                 address: order.payload.target_address.clone(),
             })?;
+        let started = Instant::now();
         let (validated, snapshot) = warden.process_order(order, now_secs)?;
         let payload = validated.payload();
 
@@ -279,7 +283,18 @@ impl KillSwitchController {
             }
         }
 
-        let (final_state, detail) = if any_unconfirmed {
+        let elapsed = started.elapsed();
+        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        let zombie_exceeded = self
+            .zombie_monitor
+            .is_some_and(|monitor| monitor.check_age(elapsed_ms).is_err());
+
+        let (final_state, detail) = if zombie_exceeded {
+            (
+                KillHookOutcome::Unknown,
+                "limite de vida zumbi excedido durante preempção (R-I37); classificado como UNKNOWN pelo Warden",
+            )
+        } else if any_unconfirmed {
             (
                 KillHookOutcome::Indeterminate,
                 "preempção pós-dispatch ou falha de driver; efeito indeterminado",
@@ -298,6 +313,18 @@ impl KillSwitchController {
             now_secs,
             detail,
         )?;
+        {
+            let mut metrics = self
+                .legacy_metrics
+                .lock()
+                .map_err(|_| WardenError::LockPoisoned)?;
+            metrics.record_outcome(report.current_state);
+        }
+        arkhe_telemetry::record_rpc_duration(
+            "warden_v42_outcome",
+            Self::legacy_outcome_metric_label(report.current_state),
+            elapsed,
+        );
         Ok((snapshot, Some(report)))
     }
 
@@ -464,6 +491,9 @@ impl KillSwitchController {
                 now_secs,
                 &detail,
             );
+            if let Ok(mut metrics) = self.legacy_metrics.lock() {
+                metrics.record_outcome(final_state);
+            }
         }
 
         Ok((state, outcomes))
@@ -960,7 +990,7 @@ mod health_tests {
     use arkhe_barrier::preempt::{PreemptionDriver, PreemptionTarget, TerminationResult};
     use arkhe_health::heartbeat::{HeartbeatCheck, HeartbeatLease};
 
-    struct DummyPreemptionDriver;
+    pub(super) struct DummyPreemptionDriver;
 
     impl PreemptionDriver for DummyPreemptionDriver {
         fn terminate(&self, _target: &PreemptionTarget) -> TerminationResult {
@@ -1541,6 +1571,190 @@ mod health_tests {
         assert!(controller
             .check_address("tool:payments.transfer", "grant-2", "op-3", now + 6)
             .is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::health_tests::DummyPreemptionDriver;
+    use super::*;
+
+    #[test]
+    fn kill_switch_controller_rejects_operator_reset_r_i40() {
+        use arkhe_kernel::warden::{ResetLatchOrder, WardenOrderPayload, WARDEN_FREEZE_STATUS};
+        use ed25519_dalek::SigningKey;
+        use std::collections::BTreeMap;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-broker-warden-ri40-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("kill_switch_warden_ri40.db");
+
+        let authority_sk = SigningKey::from_bytes(&[0x81u8; 32]);
+        let token_sk = SigningKey::from_bytes(&[0x83u8; 32]);
+        let mut issuers = BTreeMap::new();
+        issuers.insert("warden-ops".to_string(), authority_sk.verifying_key());
+
+        let warden = Arc::new(WardenSubsystem::new(issuers, token_sk));
+        let zombie_monitor = ZombieBoundMonitor::new(ZombieBoundConfig::new(500, 150, 50));
+
+        let controller = KillSwitchController::open(&db_path, InitialKillSwitchMode::Open)
+            .unwrap()
+            .with_warden(Arc::clone(&warden))
+            .with_zombie_bound_monitor(zombie_monitor);
+
+        let now = 1_700_002_000;
+
+        // 1. R-I37: ZombieBoundMonitor canônico em milissegundos (w_max + delta_h + epsilon = 700ms).
+        assert!(controller.check_zombie_age(700).is_ok());
+        assert!(matches!(
+            controller.check_zombie_age(701),
+            Err(WardenError::ZombieBoundExceeded {
+                age_ms: 701,
+                bound_ms: 700,
+            })
+        ));
+
+        // 2. LatchAndRevoke com alvo PostDispatch emite outcome canônico Indeterminate (R-I38).
+        let op_id = Digest32([0xDD; 32]);
+        controller
+            .register_in_flight(
+                op_id,
+                PreemptionTarget::Custom("job-post-dispatch-ri40".into()),
+                PreemptionPhase::PostDispatch,
+            )
+            .unwrap();
+
+        let latch_order = SignedWardenOrder::sign(
+            WardenOrderPayload {
+                order_id: "ord-broker-ri40-latch".into(),
+                issuer: "warden-ops".into(),
+                kind: WardenOrderKind::LatchAndRevoke,
+                target_address: "tool:payments.transfer".into(),
+                revoke_grant_ids: vec!["grant-ri40-revoked".into()],
+                reason: "contenção para teste R-I40".into(),
+                issued_at: now,
+                ttl_secs: 60,
+                authority_role: None,
+            },
+            &authority_sk,
+        )
+        .unwrap();
+        let (_, report) = controller
+            .apply_warden_order(&latch_order, now, &DummyPreemptionDriver)
+            .expect("LatchAndRevoke válida deve aplicar latch e emitir relatório W4");
+        let report = report.expect("relatório W4 deve existir");
+        assert_eq!(report.current_state, KillHookOutcome::Indeterminate);
+        assert_eq!(report.freeze_status, WARDEN_FREEZE_STATUS);
+
+        // 3. R-I40: ResetLatch com AuthorityRole::Operator DEVE ser rejeitado fail-closed.
+        let operator_reset = ResetLatchOrder {
+            order_id: "ord-broker-ri40-reset-operator".into(),
+            issuer: "warden-ops".into(),
+            target_address: "tool:payments.transfer".into(),
+            role: AuthorityRole::Operator,
+            reason: "tentativa de auto-reset pelo operador".into(),
+            issued_at: now + 1,
+            ttl_secs: 60,
+        }
+        .sign(&authority_sk)
+        .unwrap();
+        let err_op = controller
+            .apply_warden_order(&operator_reset, now + 1, &DummyPreemptionDriver)
+            .expect_err("ResetLatch com AuthorityRole::Operator deve falhar fechado (R-I40)");
+        assert!(
+            matches!(
+                err_op,
+                WardenError::NonOperatorAuthorityRequired {
+                    role: Some(AuthorityRole::Operator)
+                }
+            ),
+            "esperado NonOperatorAuthorityRequired(Some(Operator)), obtido: {err_op:?}"
+        );
+        assert!(
+            matches!(
+                controller.check_address("tool:payments.transfer", "grant-ok", "op-1", now + 1),
+                Err(WardenError::AddressLatched { .. })
+            ),
+            "latch deve permanecer ativo após rejeição de Operator"
+        );
+
+        // 4. R-I40: ResetLatch sem authority_role também DEVE falhar fechado.
+        let missing_role_reset = SignedWardenOrder::sign(
+            WardenOrderPayload {
+                order_id: "ord-broker-ri40-reset-none".into(),
+                issuer: "warden-ops".into(),
+                kind: WardenOrderKind::ResetLatch,
+                target_address: "tool:payments.transfer".into(),
+                revoke_grant_ids: vec![],
+                reason: "reset sem papel de autoridade".into(),
+                issued_at: now + 2,
+                ttl_secs: 60,
+                authority_role: None,
+            },
+            &authority_sk,
+        )
+        .unwrap();
+        let err_none = controller
+            .apply_warden_order(&missing_role_reset, now + 2, &DummyPreemptionDriver)
+            .expect_err("ResetLatch sem authority_role deve falhar fechado (R-I40)");
+        assert!(matches!(
+            err_none,
+            WardenError::NonOperatorAuthorityRequired { role: None }
+        ));
+
+        // 5. R-I40 + R-I28: ResetLatch por SafetyOfficer limpa o latch, mas mantém grant revogado.
+        let officer_reset = ResetLatchOrder {
+            order_id: "ord-broker-ri40-reset-officer".into(),
+            issuer: "warden-ops".into(),
+            target_address: "tool:payments.transfer".into(),
+            role: AuthorityRole::SafetyOfficer,
+            reason: "reset supervisionado por SafetyOfficer".into(),
+            issued_at: now + 3,
+            ttl_secs: 60,
+        }
+        .sign(&authority_sk)
+        .unwrap();
+        controller
+            .apply_warden_order(&officer_reset, now + 3, &DummyPreemptionDriver)
+            .expect("ResetLatch por SafetyOfficer deve limpar latch (R-I40)");
+
+        assert!(controller
+            .check_address("tool:payments.transfer", "grant-ok", "op-2", now + 4)
+            .is_ok());
+        assert!(matches!(
+            controller.check_address(
+                "tool:payments.transfer",
+                "grant-ri40-revoked",
+                "op-3",
+                now + 4
+            ),
+            Err(WardenError::GrantPermanentlyRevoked { .. })
+        ));
+
+        // 6. Tradutor fino de telemetria legada v4.0 preserva mapeamento fail-closed.
+        let metrics = controller
+            .warden_legacy_metrics()
+            .expect("métricas legadas v4.0 devem estar disponíveis");
+        assert_eq!(metrics.freeze_status, WARDEN_FREEZE_STATUS);
+        assert_eq!(metrics.unconfirmed, 1);
+        assert_eq!(metrics.stopped, 0);
+        assert_eq!(
+            KillSwitchController::legacy_outcome_metric_label(KillHookOutcome::Unknown),
+            "UNCONFIRMED"
+        );
+        assert_eq!(
+            KillSwitchController::legacy_outcome_metric_label(KillHookOutcome::Aborted),
+            "STOPPED"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
