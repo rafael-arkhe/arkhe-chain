@@ -443,7 +443,7 @@ impl PgBrokerDispatchStore {
 }
 
 fn next_execution_event_id() -> Uuid {
-    Uuid::new_v4()
+    Uuid::now_v7()
 }
 
 fn db_err(err: sqlx::Error) -> String {

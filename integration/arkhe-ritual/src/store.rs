@@ -670,11 +670,11 @@ fn verify_destination(
 }
 
 fn next_challenge_id() -> Uuid {
-    Uuid::new_v4()
+    Uuid::now_v7()
 }
 
 fn next_attempt_id() -> Uuid {
-    Uuid::new_v4()
+    Uuid::now_v7()
 }
 
 #[cfg(test)]

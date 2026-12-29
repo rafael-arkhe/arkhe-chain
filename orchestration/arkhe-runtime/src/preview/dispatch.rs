@@ -282,7 +282,7 @@ impl PreviewQueue {
     }
 }
 fn next_preview_event_id() -> Uuid {
-    Uuid::new_v4()
+    Uuid::now_v7()
 }
 
 async fn event(

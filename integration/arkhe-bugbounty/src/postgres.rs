@@ -135,7 +135,7 @@ impl Journal for PgOperations {
     }
 }
 fn next_operational_log_event_id() -> Uuid {
-    Uuid::new_v4()
+    Uuid::now_v7()
 }
 
 #[async_trait]
