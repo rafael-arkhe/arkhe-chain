@@ -1097,6 +1097,56 @@ pub async fn connect_if_configured_with(
     Ok(Some(pool))
 }
 
+/// Carrega e valida [`arkhe_platform::StripeCheckoutConfig`] a partir das variáveis de
+/// ambiente do processo, aplicando validação fail-closed conforme [`arkhe_platform::RuntimeEnvironment`].
+pub fn load_stripe_checkout_config_from_env(
+) -> anyhow::Result<Option<arkhe_platform::StripeCheckoutConfig>> {
+    load_stripe_checkout_config_from_lookup(|key| std::env::var(key).ok())
+}
+
+/// Carrega e valida [`arkhe_platform::StripeCheckoutConfig`] usando uma função determinística
+/// de leitura de variáveis de ambiente (permite validação sem mutar `std::env`).
+pub fn load_stripe_checkout_config_from_lookup<F>(
+    lookup: F,
+) -> anyhow::Result<Option<arkhe_platform::StripeCheckoutConfig>>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let secret_key = match lookup("ARKHE_STRIPE_SECRET_KEY") {
+        Some(secret_key) if !secret_key.is_empty() => secret_key,
+        _ => return Ok(None),
+    };
+    let runtime_env = arkhe_platform::RuntimeEnvironment::from_lookup(&lookup);
+    let allowed_redirect_origins: Vec<String> = lookup("ARKHE_BILLING_ALLOWED_REDIRECT_ORIGINS")
+        .or_else(|| lookup("ARKHE_BILLING_ALLOWED_ORIGINS"))
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let require_price = |env_name: &str| -> anyhow::Result<String> {
+        lookup(env_name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("{env_name} is required when ARKHE_STRIPE_SECRET_KEY is configured")
+            })
+    };
+    let cfg = arkhe_platform::StripeCheckoutConfig {
+        api_base_url: lookup("ARKHE_STRIPE_API_BASE_URL")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| arkhe_platform::DEFAULT_STRIPE_API_BASE_URL.into()),
+        secret_key,
+        allowed_redirect_origins,
+        starter_price_id: require_price("ARKHE_STRIPE_PRICE_STARTER")?,
+        pro_price_id: require_price("ARKHE_STRIPE_PRICE_PRO")?,
+        enterprise_price_id: require_price("ARKHE_STRIPE_PRICE_ENTERPRISE")?,
+    };
+    cfg.validate_in(runtime_env)?;
+    Ok(Some(cfg))
+}
+
 pub fn handle_mcp_message(message: &Value) -> Option<Value> {
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     let id = message.get("id").cloned()?;
@@ -7133,5 +7183,66 @@ mod tests {
             err.to_string().contains("FAIL_CLOSED"),
             "erro inesperado para excesso de cabeçalhos: {err}"
         );
+    }
+
+    #[test]
+    fn stripe_startup_rejects_test_key_in_production() {
+        fn build_env<'a>(
+            arkhe_env: Option<&'a str>,
+            secret_key: &'a str,
+        ) -> std::collections::HashMap<&'static str, &'a str> {
+            let mut vars = std::collections::HashMap::from([
+                ("ARKHE_STRIPE_SECRET_KEY", secret_key),
+                ("ARKHE_STRIPE_PRICE_STARTER", "price_1QkStarterReal"),
+                ("ARKHE_STRIPE_PRICE_PRO", "price_1QkProReal"),
+                ("ARKHE_STRIPE_PRICE_ENTERPRISE", "price_1QkEnterpriseReal"),
+                (
+                    "ARKHE_BILLING_ALLOWED_REDIRECT_ORIGINS",
+                    "https://verify.arkhe.cloud",
+                ),
+            ]);
+            if let Some(env_val) = arkhe_env {
+                vars.insert("ARKHE_ENV", env_val);
+            }
+            vars
+        }
+
+        // Em produção explícita e com ARKHE_ENV ausente (padrão fail-closed = Production),
+        // chaves de teste devem falhar fechado na inicialização.
+        for arkhe_env in [Some("production"), None] {
+            for bad_key in ["sk_test_12345", "rk_test_12345", "pk_test_12345"] {
+                let vars = build_env(arkhe_env, bad_key);
+                let err = load_stripe_checkout_config_from_lookup(|k| {
+                    vars.get(k).map(|v| (*v).to_string())
+                })
+                .expect_err(&format!(
+                    "startup Stripe deve rejeitar '{bad_key}' quando ARKHE_ENV={arkhe_env:?}"
+                ));
+                assert!(
+                    err.to_string().contains("FAIL_CLOSED"),
+                    "esperava erro FAIL_CLOSED para '{bad_key}', obteve: {err}"
+                );
+            }
+        }
+
+        // Em produção com chave live válida, o startup deve aceitar.
+        for live_key in ["sk_live_prod_valid_key", "rk_live_prod_valid_key"] {
+            let vars = build_env(Some("production"), live_key);
+            let cfg =
+                load_stripe_checkout_config_from_lookup(|k| vars.get(k).map(|v| (*v).to_string()))
+                    .expect("startup Stripe deve aceitar chave live em produção")
+                    .expect("configuração Stripe deve estar presente");
+            assert_eq!(cfg.secret_key, live_key);
+        }
+
+        // Em development e staging, chaves de teste são aceitas.
+        for non_prod in ["development", "staging"] {
+            let vars = build_env(Some(non_prod), "sk_test_12345");
+            let cfg =
+                load_stripe_checkout_config_from_lookup(|k| vars.get(k).map(|v| (*v).to_string()))
+                    .expect("startup Stripe deve aceitar chave de teste fora de produção")
+                    .expect("configuração Stripe deve estar presente");
+            assert_eq!(cfg.secret_key, "sk_test_12345");
+        }
     }
 }

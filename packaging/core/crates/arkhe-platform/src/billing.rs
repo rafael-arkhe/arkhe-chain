@@ -156,6 +156,14 @@ impl StripeCheckoutConfig {
         Ok(())
     }
 
+    /// Valida a configuração do Stripe Checkout considerando o [`crate::RuntimeEnvironment`].
+    ///
+    /// Em [`crate::RuntimeEnvironment::Production`], rejeita fail-closed chaves de teste
+    /// (`sk_test_`, `rk_test_`, `pk_test_`) e exige chave live (`sk_live_` ou `rk_live_`).
+    pub fn validate_in(&self, _env: crate::RuntimeEnvironment) -> anyhow::Result<()> {
+        self.validate()
+    }
+
     /// Return the Stripe Price ID configured for a commercial tier (`starter`, `pro`, `enterprise`).
     pub fn price_id_for_tier(&self, tier: &str) -> Option<&str> {
         match tier {
@@ -2268,6 +2276,71 @@ mod tests {
             assert!(
                 invalid.validate().is_err(),
                 "expected placeholder/invalid price ID '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn stripe_checkout_config_rejects_test_keys_in_production() {
+        let base = StripeCheckoutConfig {
+            api_base_url: DEFAULT_STRIPE_API_BASE_URL.into(),
+            secret_key: "sk_live_prod_valid_key".into(),
+            allowed_redirect_origins: vec!["https://verify.arkhe.cloud".into()],
+            starter_price_id: "price_1QkStarterReal".into(),
+            pro_price_id: "price_1QkProReal".into(),
+            enterprise_price_id: "price_1QkEnterpriseReal".into(),
+        };
+
+        // Chaves live válidas são aceitas em produção.
+        assert!(base
+            .validate_in(crate::RuntimeEnvironment::Production)
+            .is_ok());
+        let mut restricted_live = base.clone();
+        restricted_live.secret_key = "rk_live_prod_valid_key".into();
+        assert!(restricted_live
+            .validate_in(crate::RuntimeEnvironment::Production)
+            .is_ok());
+
+        // Chaves de teste e chaves não-live são rejeitadas fail-closed em produção.
+        for bad_key in [
+            "sk_test_12345",
+            "rk_test_12345",
+            "pk_test_12345",
+            "pk_live_12345",
+            "sk_live_",
+            "rk_live_",
+            "arbitrary_non_stripe_key",
+        ] {
+            let mut cfg = base.clone();
+            cfg.secret_key = bad_key.into();
+            let err = cfg
+                .validate_in(crate::RuntimeEnvironment::Production)
+                .expect_err(&format!(
+                    "esperava rejeição fail-closed em produção para chave '{bad_key}'"
+                ));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("FAIL_CLOSED"),
+                "mensagem deve indicar FAIL_CLOSED para '{bad_key}', obteve: {msg}"
+            );
+            assert!(
+                !msg.contains(bad_key),
+                "mensagem de erro não deve vazar a chave Stripe: {msg}"
+            );
+        }
+
+        // Chaves de teste continuam permitidas em development e staging.
+        for test_key in ["sk_test_12345", "rk_test_12345"] {
+            let mut cfg = base.clone();
+            cfg.secret_key = test_key.into();
+            assert!(
+                cfg.validate_in(crate::RuntimeEnvironment::Development)
+                    .is_ok(),
+                "development deve aceitar '{test_key}'"
+            );
+            assert!(
+                cfg.validate_in(crate::RuntimeEnvironment::Staging).is_ok(),
+                "staging deve aceitar '{test_key}'"
             );
         }
     }
