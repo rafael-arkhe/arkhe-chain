@@ -1,0 +1,25 @@
+[Unit]
+Description=Arkhe OmniNode Domínio B — Sidecar Tor (SOCKS5 em loopback)
+After=arkhe-omninode-wg.service
+BindsTo=arkhe-omninode-wg.service
+Requires=arkhe-omninode-wg.service
+
+[Service]
+Type=simple
+User=tor
+Group=tor
+ExecStart=/usr/bin/tor --SocksPort "127.0.0.1:9050 IsolateClientAddr IsolateClientProtocol IsolateDestAddr IsolateDestPort" --DNSPort 0 --DataDirectory /var/lib/arkhe-tor --Log "notice stdout"
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/arkhe-tor
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

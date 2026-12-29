@@ -11,3 +11,7 @@ pub mod zk_prover;
 
 pub use libp2p_core::Multiaddr;
 pub use libp2p_identity::{Keypair as Libp2pKeypair, PeerId};
+pub use privacy_overlay::{
+    OverlayError, OverlayHealth, OverlayProbe, PrivacyMode, PrivacyOverlayPolicy,
+    SidecarOverlayHealth, SidecarOverlayProbe,
+};

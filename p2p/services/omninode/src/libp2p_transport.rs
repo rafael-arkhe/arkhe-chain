@@ -29,8 +29,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::health::OmniNodeHealthMonitor;
 use crate::privacy_overlay::{
-    bridge_overlay_connection_to_loopback, ensure_domain_b_runtime, OverlayDialer, OverlayTarget,
-    PolymorphicOverlayDialer, PrivacyMode,
+    bridge_overlay_connection_to_loopback, ensure_domain_b_runtime, OverlayDialer, OverlayProbe,
+    OverlayTarget, PolymorphicOverlayDialer, PrivacyMode, PrivacyOverlayPolicy,
 };
 use crate::server::{OmniNodeRequest, OmniNodeResponse, OmniNodeServer, MAX_REQUEST_BYTES};
 
@@ -618,12 +618,39 @@ pub async fn send_request(
     .await
 }
 
-/// Cliente `libp2p` autenticado protegido por [`OverlayDialer`] polimórfico (`Standard`,
-/// `TorRequired` ou `WireGuardRequired`).
+/// Envia uma requisição `OmniNodeRequest` substituindo o dialer direto quando
+/// `policy.mode != PrivacyMode::Standard` (`I-06`, `P2P-AC13..AC15`).
 ///
-/// Em modos restritos (`TorRequired` / `WireGuardRequired`), o dial ocorre exclusivamente
-/// através do gateway de overlay via ponte loopback efêmera; qualquer falha do proxy ou
-/// perda do túnel aborta em modo fail-closed sem jamais discar `remote_addr` em clearnet.
+/// Antes de abrir qualquer conexão de saída:
+/// 1. Valida `policy` em modo fail-closed (rejeitando `allow_clearnet_fallback=true` fora de `Standard`).
+/// 2. Executa `probe.probe(policy)` para confirmar saúde do sidecar Tor e/ou interface WireGuard.
+/// 3. Valida `policy.ensure_dial_permitted(&remote_addr, &health)`, bloqueando discagem clearnet
+///    direta sem nunca fazer fallback silencioso.
+pub async fn send_request_with_privacy_policy(
+    client_identity: &Keypair,
+    remote_peer_id: PeerId,
+    remote_addr: Multiaddr,
+    request: &OmniNodeRequest,
+    policy: &PrivacyOverlayPolicy,
+    probe: &dyn OverlayProbe,
+) -> io::Result<OmniNodeResponse> {
+    policy.validate().map_err(io::Error::from)?;
+    if !policy.mode.allows_direct_clearnet() {
+        let health = probe.probe(policy).await.map_err(io::Error::from)?;
+        policy
+            .ensure_dial_permitted(&remote_addr, &health)
+            .map_err(io::Error::from)?;
+    }
+
+    execute_rpc_over_multiaddr(client_identity, remote_peer_id, remote_addr, request, None).await
+}
+
+/// Cliente `libp2p` autenticado protegido por [`OverlayDialer`] polimórfico (`Standard`,
+/// `TorRequired`, `WireGuardRequired`, `TorOnly`, `WireGuardOnly` ou `TorOverWireGuard`).
+///
+/// Em modos restritos, o dial ocorre exclusivamente através do gateway de overlay via ponte
+/// loopback efêmera; qualquer falha do proxy ou perda do túnel aborta em modo fail-closed
+/// sem jamais discar `remote_addr` em clearnet.
 pub async fn send_request_with_overlay(
     client_identity: &Keypair,
     remote_peer_id: PeerId,
@@ -636,7 +663,11 @@ pub async fn send_request_with_overlay(
 
     let (effective_addr, bridge_guard) = match dialer.privacy_mode() {
         PrivacyMode::Standard => (remote_addr, None),
-        PrivacyMode::TorRequired | PrivacyMode::WireGuardRequired => {
+        PrivacyMode::TorRequired
+        | PrivacyMode::WireGuardRequired
+        | PrivacyMode::TorOnly
+        | PrivacyMode::WireGuardOnly
+        | PrivacyMode::TorOverWireGuard => {
             let target = OverlayTarget::from_multiaddr(&remote_addr)
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
             let overlay_conn = dialer
@@ -655,6 +686,23 @@ pub async fn send_request_with_overlay(
         }
     };
 
+    execute_rpc_over_multiaddr(
+        client_identity,
+        remote_peer_id,
+        effective_addr,
+        request,
+        bridge_guard,
+    )
+    .await
+}
+
+async fn execute_rpc_over_multiaddr(
+    client_identity: &Keypair,
+    remote_peer_id: PeerId,
+    effective_addr: Multiaddr,
+    request: &OmniNodeRequest,
+    bridge_guard: Option<tokio::task::JoinHandle<()>>,
+) -> io::Result<OmniNodeResponse> {
     let mut swarm = build_tcp_swarm(
         client_identity.clone(),
         request_response::Behaviour::with_codec(
