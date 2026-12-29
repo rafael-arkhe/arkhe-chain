@@ -2553,3 +2553,21 @@ def test_self_reference_envelope_strict_lineage_format_and_validate_transition()
     )
     with pytest.raises(SelfReferenceViolationError, match="self_reference_cross_instance_cycle"):
         aba_cycle.validate(max_depth=MAX_SELF_REFERENCE_DEPTH)
+
+
+@pytest.mark.parametrize(
+    "bad_hex",
+    [
+        "0x" + "aa" + (" " * 60) + "bb",
+        "0x" + "aa\t" + ("0" * 60) + "bb",
+        "aa" + (" " * 60) + "bb",
+        "a" * 64,
+    ],
+)
+def test_teleology_verified_barrier_receipt_hash_rejects_whitespace_bypass(bad_hex: str) -> None:
+    """Fail-closed: _validate_verified_barrier_receipt_hash rejeita whitespace interno e ausência de 0x."""
+    from arkhe_runtime.teleology.evaluator import _validate_verified_barrier_receipt_hash
+
+    assert _validate_verified_barrier_receipt_hash("0x" + ("a" * 64)) == "0x" + ("a" * 64)
+    with pytest.raises(ValueError):
+        _validate_verified_barrier_receipt_hash(bad_hex)
