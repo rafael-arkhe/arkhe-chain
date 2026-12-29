@@ -153,6 +153,12 @@ impl HardwareStopSink for InMemoryHardwareStopSink {
     fn is_estop_active(&self) -> bool {
         self.active.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    fn clear_estop(&self) -> Result<(), String> {
+        self.active
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 /// File- or GPIO sysfs-backed [`HardwareStopSink`] (CG-2, CG-5).
@@ -213,6 +219,31 @@ impl HardwareStopSink for FileHardwareStopSink {
 
     fn is_estop_active(&self) -> bool {
         self.active.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn clear_estop(&self) -> Result<(), String> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.path)
+            .map_err(|err| format!("file_hardware_stop_sink_clear_open_failed:{err}"))?;
+        if let Some(assert_level) = self.gpio_assert_value {
+            let clear_level = if assert_level == "1" { "0" } else { "1" };
+            file.write_all(clear_level.as_bytes())
+                .map_err(|err| format!("file_hardware_stop_sink_clear_write_failed:{err}"))?;
+        } else {
+            writeln!(file, "CLEAR")
+                .map_err(|err| format!("file_hardware_stop_sink_clear_write_failed:{err}"))?;
+        }
+        file.flush()
+            .map_err(|err| format!("file_hardware_stop_sink_clear_flush_failed:{err}"))?;
+        file.sync_all()
+            .map_err(|err| format!("file_hardware_stop_sink_clear_sync_failed:{err}"))?;
+        self.active
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 }
 
