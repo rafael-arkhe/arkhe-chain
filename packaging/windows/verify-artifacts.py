@@ -10,6 +10,12 @@ import sys
 import zipfile
 from pathlib import Path, PurePosixPath
 
+_PACKAGING_DIR = Path(__file__).resolve().parents[1]
+if str(_PACKAGING_DIR) not in sys.path:
+    sys.path.insert(0, str(_PACKAGING_DIR))
+
+from release_manifest_contract import loads_strict_json_object  # noqa: E402
+
 MANIFEST_FILENAME = "manifest.sha256.json"
 FORBIDDEN_FILENAMES = frozenset({"credentials.json", "accounts.json", "intra.sqlite", ".env.local"})
 FORBIDDEN_SUFFIXES = (".private.pem",)
@@ -45,27 +51,12 @@ def _load_strict_manifest(manifest_path: Path) -> dict[str, str]:
     except (OSError, UnicodeDecodeError) as exc:
         raise SystemExit(f"Unable to read package manifest: {exc}") from exc
 
-    def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        parsed: dict[str, object] = {}
-        for key, value in pairs:
-            if key in parsed:
-                raise SystemExit(f"Duplicate key in package manifest: {key}")
-            parsed[key] = value
-        return parsed
-
-    def _reject_non_finite_constant(constant: str) -> object:
-        raise SystemExit(f"Invalid non-finite JSON constant in package manifest: {constant}")
-
     try:
-        raw_manifest = json.loads(
-            raw_text,
-            object_pairs_hook=_reject_duplicate_keys,
-            parse_constant=_reject_non_finite_constant,
-        )
-    except json.JSONDecodeError as exc:
-        raise SystemExit(f"Invalid JSON in package manifest: {exc}") from exc
+        raw_manifest = loads_strict_json_object(raw_text, context="package manifest")
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
-    if not isinstance(raw_manifest, dict) or not raw_manifest:
+    if not raw_manifest:
         raise SystemExit("Package manifest must be a non-empty JSON object")
 
     manifest: dict[str, str] = {}
