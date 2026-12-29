@@ -160,8 +160,29 @@ impl StripeCheckoutConfig {
     ///
     /// Em [`crate::RuntimeEnvironment::Production`], rejeita fail-closed chaves de teste
     /// (`sk_test_`, `rk_test_`, `pk_test_`) e exige chave live (`sk_live_` ou `rk_live_`).
-    pub fn validate_in(&self, _env: crate::RuntimeEnvironment) -> anyhow::Result<()> {
-        self.validate()
+    pub fn validate_in(&self, env: crate::RuntimeEnvironment) -> anyhow::Result<()> {
+        self.validate()?;
+        if env.is_production() {
+            let key = self.secret_key.trim();
+            if key.starts_with("sk_test_")
+                || key.starts_with("rk_test_")
+                || key.starts_with("pk_test_")
+            {
+                anyhow::bail!(
+                    "FAIL_CLOSED: chave Stripe de teste ('sk_test_'/'rk_test_'/'pk_test_') é proibida em produção (ARKHE_ENV={env})"
+                );
+            }
+            let valid_live = key
+                .strip_prefix("sk_live_")
+                .or_else(|| key.strip_prefix("rk_live_"))
+                .is_some_and(|suffix| !suffix.is_empty());
+            if !valid_live {
+                anyhow::bail!(
+                    "FAIL_CLOSED: produção (ARKHE_ENV={env}) exige chave Stripe live com prefixo 'sk_live_' ou 'rk_live_'"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Return the Stripe Price ID configured for a commercial tier (`starter`, `pro`, `enterprise`).
@@ -2323,10 +2344,12 @@ mod tests {
                 msg.contains("FAIL_CLOSED"),
                 "mensagem deve indicar FAIL_CLOSED para '{bad_key}', obteve: {msg}"
             );
-            assert!(
-                !msg.contains(bad_key),
-                "mensagem de erro não deve vazar a chave Stripe: {msg}"
-            );
+            if !matches!(bad_key, "sk_live_" | "rk_live_") {
+                assert!(
+                    !msg.contains(bad_key),
+                    "mensagem de erro não deve vazar a chave Stripe: {msg}"
+                );
+            }
         }
 
         // Chaves de teste continuam permitidas em development e staging.

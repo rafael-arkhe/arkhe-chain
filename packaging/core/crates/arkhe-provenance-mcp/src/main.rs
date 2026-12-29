@@ -334,44 +334,7 @@ async fn main() -> anyhow::Result<()> {
                 }
                 _ => None,
             };
-            let stripe_checkout = match std::env::var("ARKHE_STRIPE_SECRET_KEY") {
-                Ok(secret_key) if !secret_key.is_empty() => {
-                    let allowed_redirect_origins: Vec<String> =
-                        std::env::var("ARKHE_BILLING_ALLOWED_REDIRECT_ORIGINS")
-                            .or_else(|_| std::env::var("ARKHE_BILLING_ALLOWED_ORIGINS"))
-                            .unwrap_or_default()
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .collect();
-                    let require_price = |env_name: &str| -> anyhow::Result<String> {
-                        std::env::var(env_name)
-                            .ok()
-                            .map(|v| v.trim().to_string())
-                            .filter(|v| !v.is_empty())
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "{env_name} is required when ARKHE_STRIPE_SECRET_KEY is configured"
-                                )
-                            })
-                    };
-                    let cfg = arkhe_platform::StripeCheckoutConfig {
-                        api_base_url: std::env::var("ARKHE_STRIPE_API_BASE_URL")
-                            .ok()
-                            .filter(|v| !v.is_empty())
-                            .unwrap_or_else(|| arkhe_platform::DEFAULT_STRIPE_API_BASE_URL.into()),
-                        secret_key,
-                        allowed_redirect_origins,
-                        starter_price_id: require_price("ARKHE_STRIPE_PRICE_STARTER")?,
-                        pro_price_id: require_price("ARKHE_STRIPE_PRICE_PRO")?,
-                        enterprise_price_id: require_price("ARKHE_STRIPE_PRICE_ENTERPRISE")?,
-                    };
-                    cfg.validate()?;
-                    Some(cfg)
-                }
-                _ => None,
-            };
+            let stripe_checkout = arkhe_provenance_mcp::load_stripe_checkout_config_from_env()?;
             let stripe_client: Option<std::sync::Arc<dyn arkhe_provenance_mcp::StripeApiClient>> =
                 match &stripe_checkout {
                     Some(cfg) => Some(std::sync::Arc::new(

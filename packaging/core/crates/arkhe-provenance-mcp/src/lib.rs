@@ -717,7 +717,7 @@ pub struct PgPoolConfig {
     pub acquire_timeout: std::time::Duration,
     pub idle_timeout: std::time::Duration,
     pub max_lifetime: std::time::Duration,
-    pub runtime_env: Option<String>,
+    pub runtime_env: Option<arkhe_platform::RuntimeEnvironment>,
 }
 
 impl Default for PgPoolConfig {
@@ -776,11 +776,7 @@ impl PgPoolConfig {
             "ARKHE_PG_MAX_LIFETIME_SECS",
             defaults.max_lifetime,
         );
-        let runtime_env = ["ARKHE_ENV", "APP_ENV", "ENV"].into_iter().find_map(|key| {
-            lookup(key)
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        });
+        let runtime_env = Some(arkhe_platform::RuntimeEnvironment::from_lookup(&lookup));
         Self {
             max_connections,
             acquire_timeout: std::time::Duration::from_secs(acquire_timeout_secs),
@@ -792,9 +788,16 @@ impl PgPoolConfig {
 
     /// Define explicitamente o ambiente de execução (`ARKHE_ENV`) para validação
     /// determinística de `DATABASE_URL` sem mutar variáveis de ambiente globais.
-    pub fn with_runtime_env(mut self, env: impl Into<String>) -> Self {
+    pub fn with_runtime_env(mut self, env: impl Into<arkhe_platform::RuntimeEnvironment>) -> Self {
         self.runtime_env = Some(env.into());
         self
+    }
+
+    /// Retorna o [`arkhe_platform::RuntimeEnvironment`] efetivo deste pool (resolvido
+    /// fail-closed a partir do ambiente do processo quando não definido explicitamente).
+    pub fn runtime_environment(&self) -> arkhe_platform::RuntimeEnvironment {
+        self.runtime_env
+            .unwrap_or_else(arkhe_platform::RuntimeEnvironment::from_env)
     }
 
     pub fn build_options(&self) -> PgPoolOptions {
@@ -824,16 +827,13 @@ impl PgPoolConfig {
     }
 
     fn resolve_runtime_env(&self) -> arkhe_sql::pool::RuntimeDbEnv {
-        match self.runtime_env.as_deref() {
-            Some(explicit) => arkhe_sql::pool::RuntimeDbEnv::from_env_value(Some(explicit)),
-            None => {
-                let from_process = ["ARKHE_ENV", "APP_ENV", "ENV"].into_iter().find_map(|key| {
-                    std::env::var(key)
-                        .ok()
-                        .map(|v| v.trim().to_string())
-                        .filter(|v| !v.is_empty())
-                });
-                arkhe_sql::pool::RuntimeDbEnv::from_env_value(from_process.as_deref())
+        match self.runtime_environment() {
+            arkhe_platform::RuntimeEnvironment::Development => {
+                arkhe_sql::pool::RuntimeDbEnv::Development
+            }
+            arkhe_platform::RuntimeEnvironment::Staging => arkhe_sql::pool::RuntimeDbEnv::Staging,
+            arkhe_platform::RuntimeEnvironment::Production => {
+                arkhe_sql::pool::RuntimeDbEnv::Production
             }
         }
     }
