@@ -21,7 +21,9 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -441,6 +443,46 @@ class TestVerifyPhotonicReceiptV1H5(unittest.TestCase):
         self.assertEqual(timeout_verdict["status"], "FAIL_CLOSED", timeout_verdict)
         self.assertIn(REJECTION_VERIFIER_TIMEOUT, timeout_verdict["rejection_codes"])
         self.assertEqual(mock_run.call_args.kwargs.get("timeout"), VERIFIER_TIMEOUT_SECS)
+
+    def test_cli_fails_closed_on_missing_file_invalid_utf8_and_nonzero_exit(self) -> None:
+        trusted_pk = _SELF_TEST_FIXTURE["public_key_hex"]
+
+        # 1. `proc.returncode != 0` mesmo com `status == "PASS"` em stdout deve falhar fechado.
+        fake_proc = subprocess.CompletedProcess(
+            args=["photonic-h5-verifier"],
+            returncode=1,
+            stdout=b'{"schema":"arkhe-photonic-h5-verification-verdict/v1","status":"PASS"}',
+            stderr=b"erro simulado",
+        )
+        with mock.patch("subprocess.run", return_value=fake_proc):
+            nonzero_verdict = verify_bundle_json_text(
+                '{"schema":"v1"}', trusted_pubkey_hex=trusted_pk
+            )
+        self.assertEqual(nonzero_verdict["status"], "FAIL_CLOSED", nonzero_verdict)
+        self.assertIn("VERIFIER_NONZERO_EXIT", nonzero_verdict["rejection_codes"])
+
+        # 2. Arquivo inexistente no CLI deve retornar código 2 com veredito JSON FAIL_CLOSED.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            missing_file = Path(tmp_dir) / "ausente.json"
+            buf_missing = io.StringIO()
+            with redirect_stdout(buf_missing):
+                rc_missing = main(
+                    ["--bundle", str(missing_file), "--trusted-pubkey-hex", trusted_pk]
+                )
+        self.assertEqual(rc_missing, 2)
+        verdict_missing = loads_strict_json_object(buf_missing.getvalue().strip())
+        self.assertEqual(verdict_missing["schema"], VERDICT_SCHEMA_V1)
+        self.assertEqual(verdict_missing["status"], "FAIL_CLOSED")
+
+        # 3. Stdin com UTF-8 inválido no CLI deve retornar código 2 com veredito JSON FAIL_CLOSED.
+        bad_stdin = io.TextIOWrapper(io.BytesIO(b"\xff\xfe\x00"), encoding="utf-8")
+        buf_stdin = io.StringIO()
+        with mock.patch.object(sys, "stdin", bad_stdin), redirect_stdout(buf_stdin):
+            rc_stdin = main(["--bundle", "-", "--trusted-pubkey-hex", trusted_pk])
+        self.assertEqual(rc_stdin, 2)
+        verdict_stdin = loads_strict_json_object(buf_stdin.getvalue().strip())
+        self.assertEqual(verdict_stdin["schema"], VERDICT_SCHEMA_V1)
+        self.assertEqual(verdict_stdin["status"], "FAIL_CLOSED")
 
 
 def _run_self_test() -> int:

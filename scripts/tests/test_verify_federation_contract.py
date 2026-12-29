@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -1340,6 +1341,218 @@ class VerifyFederationContractTests(unittest.TestCase):
                 mock_verify.assert_not_called()
                 self.assertEqual(verdict["status"], "FAIL_CLOSED", verdict)
                 self.assertEqual(verdict["rejection_codes"], ["INVALID_BUNDLE_TYPE"], verdict)
+
+    def test_photonic_wrapper_cli_fails_closed_on_missing_file_invalid_utf8_and_nonzero_exit(
+        self,
+    ) -> None:
+        """Valida veredito FAIL_CLOSED estruturado para arquivo ausente, UTF-8 inválido e exit != 0."""
+        trusted_pk = photonic_wrapper._SELF_TEST_FIXTURE["public_key_hex"]
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+
+            # 1. Arquivo inexistente deve retornar código 2 e emitir veredito JSON FAIL_CLOSED sem traceback.
+            missing_path = tmp_root / "nao-existe.json"
+            stdout_missing = io.StringIO()
+            with redirect_stdout(stdout_missing):
+                rc_missing = photonic_wrapper.main(
+                    ["--bundle", str(missing_path), "--trusted-pubkey-hex", trusted_pk]
+                )
+            self.assertEqual(rc_missing, 2)
+            verdict_missing = contract.loads_strict_json_object(
+                stdout_missing.getvalue().strip(),
+                context="veredito CLI arquivo ausente",
+            )
+            self.assertEqual(verdict_missing["schema"], photonic_wrapper.VERDICT_SCHEMA_V1)
+            self.assertEqual(verdict_missing["status"], "FAIL_CLOSED")
+            self.assertTrue(verdict_missing["errors"], verdict_missing)
+
+            # 2. Arquivo com bytes UTF-8 inválidos deve emitir FAIL_CLOSED estruturado sem traceback.
+            bad_utf8_file = tmp_root / "invalido-utf8.bin"
+            bad_utf8_file.write_bytes(b"\xff\xfe\x00\x80")
+            stdout_bad_file = io.StringIO()
+            with redirect_stdout(stdout_bad_file):
+                rc_bad_file = photonic_wrapper.main(
+                    ["--bundle", str(bad_utf8_file), "--trusted-pubkey-hex", trusted_pk]
+                )
+            self.assertEqual(rc_bad_file, 2)
+            verdict_bad_file = contract.loads_strict_json_object(
+                stdout_bad_file.getvalue().strip(),
+                context="veredito CLI arquivo UTF-8 inválido",
+            )
+            self.assertEqual(verdict_bad_file["schema"], photonic_wrapper.VERDICT_SCHEMA_V1)
+            self.assertEqual(verdict_bad_file["status"], "FAIL_CLOSED")
+            self.assertTrue(verdict_bad_file["errors"], verdict_bad_file)
+
+        # 3. Stdin com bytes UTF-8 inválidos deve emitir FAIL_CLOSED estruturado sem traceback.
+        bad_stdin = io.TextIOWrapper(io.BytesIO(b"\xff\xfe\x00\x80"), encoding="utf-8")
+        stdout_bad_stdin = io.StringIO()
+        with (
+            mock.patch.object(photonic_wrapper.sys, "stdin", bad_stdin),
+            redirect_stdout(stdout_bad_stdin),
+        ):
+            rc_bad_stdin = photonic_wrapper.main(
+                ["--bundle", "-", "--trusted-pubkey-hex", trusted_pk]
+            )
+        self.assertEqual(rc_bad_stdin, 2)
+        verdict_bad_stdin = contract.loads_strict_json_object(
+            stdout_bad_stdin.getvalue().strip(),
+            context="veredito CLI stdin UTF-8 inválido",
+        )
+        self.assertEqual(verdict_bad_stdin["schema"], photonic_wrapper.VERDICT_SCHEMA_V1)
+        self.assertEqual(verdict_bad_stdin["status"], "FAIL_CLOSED")
+        self.assertTrue(verdict_bad_stdin["errors"], verdict_bad_stdin)
+
+        # 4. OSError ao ler stdin deve emitir FAIL_CLOSED estruturado sem traceback.
+        class _BrokenStdin:
+            def read(self, _size: int = -1) -> bytes:
+                raise OSError("pipe quebrado simulado")
+
+        stdout_broken_stdin = io.StringIO()
+        with (
+            mock.patch.object(photonic_wrapper.sys, "stdin", _BrokenStdin()),
+            redirect_stdout(stdout_broken_stdin),
+        ):
+            rc_broken_stdin = photonic_wrapper.main(
+                ["--bundle", "-", "--trusted-pubkey-hex", trusted_pk]
+            )
+        self.assertEqual(rc_broken_stdin, 2)
+        verdict_broken = contract.loads_strict_json_object(
+            stdout_broken_stdin.getvalue().strip(),
+            context="veredito CLI stdin OSError",
+        )
+        self.assertEqual(verdict_broken["schema"], photonic_wrapper.VERDICT_SCHEMA_V1)
+        self.assertEqual(verdict_broken["status"], "FAIL_CLOSED")
+        self.assertTrue(verdict_broken["errors"], verdict_broken)
+
+        # 5. proc.returncode != 0 com stdout PASS deve ser rejeitado com VERIFIER_NONZERO_EXIT.
+        fake_bin = Path("/fake/photonic-h5-verifier")
+        pass_payload = b'{"schema": "arkhe-photonic-h5-verification-verdict/v1", "status": "PASS"}'
+        nonzero_pass_proc = subprocess.CompletedProcess(
+            args=[str(fake_bin)],
+            returncode=1,
+            stdout=pass_payload,
+            stderr=b"falha interna simulada",
+        )
+        with (
+            mock.patch.object(photonic_wrapper, "resolve_verifier_binary", return_value=fake_bin),
+            mock.patch.object(photonic_wrapper.subprocess, "run", return_value=nonzero_pass_proc),
+        ):
+            verdict_nonzero = photonic_wrapper.verify_bundle_json_text('{"schema": "v1"}')
+        self.assertEqual(verdict_nonzero["status"], "FAIL_CLOSED", verdict_nonzero)
+        self.assertIn("VERIFIER_NONZERO_EXIT", verdict_nonzero["rejection_codes"], verdict_nonzero)
+
+        # 6. Controle: proc.returncode != 0 com status FAIL_CLOSED preserva códigos originais.
+        fail_payload = (
+            b'{"schema": "arkhe-photonic-h5-verification-verdict/v1", '
+            b'"status": "FAIL_CLOSED", "rejection_codes": ["TRUSTED_PUBKEY_MISSING"], "errors": ["x"]}'
+        )
+        nonzero_fail_proc = subprocess.CompletedProcess(
+            args=[str(fake_bin)],
+            returncode=1,
+            stdout=fail_payload,
+            stderr=b"",
+        )
+        with (
+            mock.patch.object(photonic_wrapper, "resolve_verifier_binary", return_value=fake_bin),
+            mock.patch.object(photonic_wrapper.subprocess, "run", return_value=nonzero_fail_proc),
+        ):
+            verdict_legit_fail = photonic_wrapper.verify_bundle_json_text('{"schema": "v1"}')
+        self.assertEqual(verdict_legit_fail["status"], "FAIL_CLOSED", verdict_legit_fail)
+        self.assertEqual(
+            verdict_legit_fail["rejection_codes"],
+            ["TRUSTED_PUBKEY_MISSING"],
+            verdict_legit_fail,
+        )
+
+    def test_photonic_wrapper_verdict_json_rejects_symlink_tmp_and_syncs(self) -> None:
+        """Garante remoção de `_write_atomic_text` e delegação segura de `--verdict-json` ao TCB Rust."""
+        # 1. Delete-first: helper Python duplicado e inseguro não deve mais existir.
+        self.assertFalse(
+            hasattr(photonic_wrapper, "_write_atomic_text"),
+            "_write_atomic_text deve ser removido em favor da delegação direta ao photonic-h5-verifier",
+        )
+
+        bundle = photonic_wrapper._SELF_TEST_FIXTURE
+        trusted_pk = bundle["public_key_hex"]
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            bundle_path = tmp_root / "bundle.json"
+            bundle_path.write_text(
+                json.dumps(bundle, separators=(",", ":"), allow_nan=False),
+                encoding="utf-8",
+            )
+            victim_path = tmp_root / "victim.txt"
+            victim_path.write_text("SENTINELA_INTACTA\n", encoding="utf-8")
+
+            verdict_path = tmp_root / "verdict.json"
+            symlink_tmp = Path(f"{verdict_path}.tmp.{os.getpid()}")
+            os.symlink(victim_path, symlink_tmp)
+
+            # 2. Execução E2E real via CLI delegando ao binário Rust: não segue symlink `.tmp.<pid>`
+            #    nem sobrescreve `victim.txt`, persistindo `verdict.json` como arquivo regular válido.
+            rc = photonic_wrapper.main(
+                [
+                    "--bundle",
+                    str(bundle_path),
+                    "--trusted-pubkey-hex",
+                    trusted_pk,
+                    "--verdict-json",
+                    str(verdict_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(victim_path.read_text(encoding="utf-8"), "SENTINELA_INTACTA\n")
+            self.assertTrue(verdict_path.is_file())
+            self.assertFalse(verdict_path.is_symlink())
+            persisted = contract.loads_strict_json_object(
+                verdict_path.read_text(encoding="utf-8").strip(),
+                context="veredito persistido via TCB Rust",
+            )
+            self.assertEqual(persisted["status"], "PASS", persisted)
+            self.assertEqual(persisted["schema"], photonic_wrapper.VERDICT_SCHEMA_V1)
+
+            # 3. Verifica delegação direta de `--bundle <arquivo>` e `--verdict-json <caminho>` com timeout.
+            fake_bin = Path("/fake/photonic-h5-verifier")
+            pass_proc = subprocess.CompletedProcess(
+                args=[str(fake_bin)],
+                returncode=0,
+                stdout=b'{"schema":"arkhe-photonic-h5-verification-verdict/v1","status":"PASS"}',
+                stderr=b"",
+            )
+            with (
+                mock.patch.object(
+                    photonic_wrapper, "resolve_verifier_binary", return_value=fake_bin
+                ),
+                mock.patch.object(
+                    photonic_wrapper.subprocess, "run", return_value=pass_proc
+                ) as mock_run,
+            ):
+                rc_mock = photonic_wrapper.main(
+                    [
+                        "--bundle",
+                        str(bundle_path),
+                        "--trusted-pubkey-hex",
+                        trusted_pk,
+                        "--verdict-json",
+                        str(verdict_path),
+                    ]
+                )
+            self.assertEqual(rc_mock, 0)
+            mock_run.assert_called_once()
+            called_cmd = mock_run.call_args.args[0]
+            self.assertIn("--bundle", called_cmd)
+            self.assertEqual(called_cmd[called_cmd.index("--bundle") + 1], str(bundle_path))
+            self.assertIn("--verdict-json", called_cmd)
+            self.assertEqual(
+                called_cmd[called_cmd.index("--verdict-json") + 1],
+                str(verdict_path),
+            )
+            self.assertEqual(
+                mock_run.call_args.kwargs.get("timeout"),
+                photonic_wrapper.VERIFIER_TIMEOUT_SECS,
+            )
 
     def test_strict_json_f01_and_nfc_jcs_contract(self) -> None:
         """Valida o contrato F0.1 (`loads_strict_json`, `loads_strict_json_object`, `sha256_nfc_jcs_json`)."""
