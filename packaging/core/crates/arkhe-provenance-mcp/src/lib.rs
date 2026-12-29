@@ -823,12 +823,27 @@ impl PgPoolConfig {
             .unwrap_or(0)
     }
 
-    /// Constrói [`sqlx::postgres::PgConnectOptions`] com `statement_cache_capacity(0)`
-    /// por padrão para compatibilidade com PgBouncer em `poolMode: transaction`.
+    /// Constrói [`sqlx::postgres::PgConnectOptions`] validando `ARKHE_ENV` vs `database_url`
+    /// (fail-closed via `arkhe_sql::pool::validate_database_url_environment`) e aplicando
+    /// `statement_cache_capacity(0)` por padrão para compatibilidade com PgBouncer em
+    /// `poolMode: transaction`.
     pub fn connect_options(
         &self,
         database_url: &str,
     ) -> Result<sqlx::postgres::PgConnectOptions, sqlx::Error> {
+        let runtime_env = match self.runtime_env.as_deref() {
+            Some(explicit) => arkhe_sql::pool::RuntimeDbEnv::from_env_value(Some(explicit)),
+            None => {
+                let from_process = ["ARKHE_ENV", "APP_ENV", "ENV"].into_iter().find_map(|key| {
+                    std::env::var(key)
+                        .ok()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                });
+                arkhe_sql::pool::RuntimeDbEnv::from_env_value(from_process.as_deref())
+            }
+        };
+        arkhe_sql::pool::validate_database_url_environment(runtime_env, database_url)?;
         let capacity = Self::resolve_statement_cache_capacity_with(|k| std::env::var(k).ok());
         Ok(database_url
             .parse::<sqlx::postgres::PgConnectOptions>()?
