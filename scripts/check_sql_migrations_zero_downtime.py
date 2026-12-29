@@ -295,15 +295,6 @@ ALTER_TABLE_HEADER_RE = re.compile(
     r"(?:\s*\*)?\s+",
     re.IGNORECASE,
 )
-ALTER_TABLE_SEARCH_RE = re.compile(
-    r"\bALTER\s+TABLE\s+"
-    r"(?:IF\s+EXISTS\s+)?"
-    r"(?:ONLY\s+)?"
-    r"(?:(?:\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)\s*\.\s*)?"
-    r"(?:\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)"
-    r"(?:\s*\*)?\s+",
-    re.IGNORECASE,
-)
 DROP_COLUMN_ACTION_RE = re.compile(
     r"^DROP\s+"
     r"(?:"
@@ -334,12 +325,14 @@ CREATE_ROUTINE_RE = re.compile(
     re.IGNORECASE,
 )
 DO_BLOCK_RE = re.compile(r"^\s*DO\b", re.IGNORECASE)
-DO_BLOCK_PREFIX_RE = re.compile(
-    r"^\s*DO\s+(?:LANGUAGE\s+(?:\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)\s+)?",
+DO_EXECUTE_RE = re.compile(r"\bEXECUTE\b(?!\s+(?:FUNCTION|PROCEDURE)\b)", re.IGNORECASE)
+DO_FORMAT_CALL_RE = re.compile(r"^\s*format\s*\(", re.IGNORECASE)
+FORMAT_SPECIFIER_RE = re.compile(r"%(?:\d+\$)?[IsL]")
+ALTER_TABLE_INLINE_RE = re.compile(r"\bALTER\s+TABLE\b", re.IGNORECASE)
+INLINE_RESET_LOCK_TIMEOUT_RE = re.compile(
+    r"\bRESET\s+(?:\"?lock_timeout\"?|ALL)\b",
     re.IGNORECASE,
 )
-EXECUTE_STMT_RE = re.compile(r"\bEXECUTE\b", re.IGNORECASE)
-FORMAT_PLACEHOLDER_RE = re.compile(r"%(?:\d+\$)?[IsL]")
 TOP_LEVEL_DML_RE = re.compile(
     r"^\s*(?:WITH\b[\s\S]*?\b)?(?:UPDATE\s+(?:ONLY\s+)?[A-Za-z_\"][A-Za-z0-9_.\"]*[\s\S]*?\bSET\b|DELETE\s+FROM\s+[A-Za-z_\"][A-Za-z0-9_.\"]*\b)",
     re.IGNORECASE,
@@ -802,199 +795,290 @@ def _is_transaction_end(stmt_text: str) -> bool:
     return bool(TRANSACTION_END_RE.match(stmt_text))
 
 
-def _extract_do_block_body(stmt_text: str) -> str | None:
-    """Extrai o corpo literal ($tag$...$tag$ ou '...') de um bloco PostgreSQL DO."""
-    prefix = DO_BLOCK_PREFIX_RE.match(stmt_text)
-    if not prefix:
+def _extract_string_literal_at(text: str, start: int) -> tuple[str, int] | None:
+    """Extrai o conteúdo de um literal SQL ('...' ou $tag$...$tag$) a partir de `start`."""
+    n = len(text)
+    if start >= n:
         return None
-    pos = prefix.end()
-    n = len(stmt_text)
-    while pos < n and stmt_text[pos].isspace():
-        pos += 1
-    if pos >= n:
-        return None
-
-    if stmt_text[pos] == "$":
-        tag_match = DOLLAR_TAG_RE.match(stmt_text, pos)
-        if not tag_match:
-            return None
-        tag = tag_match.group(0)
-        body_start = pos + len(tag)
-        body_end = stmt_text.find(tag, body_start)
-        if body_end == -1:
-            return stmt_text[body_start:]
-        return stmt_text[body_start:body_end]
-
-    if stmt_text[pos] == "'":
-        chars: list[str] = []
-        i = pos + 1
+    if text[start] == "'":
+        buf: list[str] = []
+        i = start + 1
         while i < n:
-            if stmt_text[i] == "'" and i + 1 < n and stmt_text[i + 1] == "'":
-                chars.append("'")
+            if text[i] == "'" and i + 1 < n and text[i + 1] == "'":
+                buf.append("'")
                 i += 2
                 continue
-            if stmt_text[i] == "'":
-                break
-            chars.append(stmt_text[i])
+            if text[i] == "'":
+                return "".join(buf), i + 1
+            buf.append(text[i])
             i += 1
-        return "".join(chars)
-
+        return "".join(buf), n
+    if text[start] == "$":
+        match = DOLLAR_TAG_RE.match(text, start)
+        if not match:
+            return None
+        tag = match.group(0)
+        body_start = start + len(tag)
+        end_idx = text.find(tag, body_start)
+        if end_idx == -1:
+            return text[body_start:], n
+        return text[body_start:end_idx], end_idx + len(tag)
     return None
 
 
-def _extract_string_literals(sql: str) -> list[str]:
-    """Extrai o conteúdo decodificado de literais SQL ('...' e $tag$...$tag$)."""
-    literals: list[str] = []
+def _extract_do_block_body(stmt_text: str) -> tuple[str, int]:
+    """Extrai o corpo de um bloco `DO $$...$$` (ou `DO '...'`) e seu deslocamento de linha."""
     i = 0
-    n = len(sql)
+    n = len(stmt_text)
     while i < n:
-        ch = sql[i]
+        ch = stmt_text[i]
         if ch == "'":
-            chars: list[str] = []
-            i += 1
-            while i < n:
-                if sql[i] == "'" and i + 1 < n and sql[i + 1] == "'":
-                    chars.append("'")
-                    i += 2
-                    continue
-                if sql[i] == "'":
-                    i += 1
-                    break
-                chars.append(sql[i])
-                i += 1
-            literals.append("".join(chars))
-            continue
-        if ch == "$":
-            tag_match = DOLLAR_TAG_RE.match(sql, i)
-            if tag_match:
-                tag = tag_match.group(0)
+            extracted = _extract_string_literal_at(stmt_text, i)
+            if extracted is not None:
+                return extracted[0], stmt_text[: i + 1].count("\n")
+        elif ch == "$":
+            match = DOLLAR_TAG_RE.match(stmt_text, i)
+            if match:
+                tag = match.group(0)
                 body_start = i + len(tag)
-                body_end = sql.find(tag, body_start)
-                if body_end == -1:
-                    literals.append(sql[body_start:])
-                    break
-                literals.append(sql[body_start:body_end])
-                i = body_end + len(tag)
-                continue
+                end_idx = stmt_text.find(tag, body_start)
+                body = stmt_text[body_start:] if end_idx == -1 else stmt_text[body_start:end_idx]
+                return body, stmt_text[:body_start].count("\n")
         i += 1
-    return literals
+    return stmt_text, 0
+
+
+def _parse_concat_sql_expression(expr: str) -> str | None:
+    """Reconstrói uma expressão SQL concatenada com `||`, preservando literais e marcando partes dinâmicas."""
+    parts: list[str] = []
+    has_literal = False
+    i = 0
+    n = len(expr)
+    depth = 0
+    token_buf: list[str] = []
+
+    def _flush_token() -> None:
+        raw = "".join(token_buf).strip()
+        token_buf.clear()
+        if raw:
+            parts.append(" __dyn__ ")
+
+    while i < n:
+        ch = expr[i]
+        if depth == 0 and (ch == "'" or (ch == "$" and DOLLAR_TAG_RE.match(expr, i))):
+            extracted = _extract_string_literal_at(expr, i)
+            if extracted is not None:
+                _flush_token()
+                parts.append(extracted[0])
+                has_literal = True
+                i = extracted[1]
+                continue
+        if ch == "'" or (ch == "$" and DOLLAR_TAG_RE.match(expr, i)):
+            extracted = _extract_string_literal_at(expr, i)
+            if extracted is not None:
+                token_buf.append(expr[i : extracted[1]])
+                i = extracted[1]
+                continue
+        if ch == "(":
+            depth += 1
+            token_buf.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            if depth == 0:
+                break
+            depth -= 1
+            token_buf.append(ch)
+            i += 1
+            continue
+        if depth == 0 and ch == "|" and i + 1 < n and expr[i + 1] == "|":
+            _flush_token()
+            i += 2
+            continue
+        if depth == 0 and ch.isalpha():
+            kw_match = re.match(r"(?:INTO|USING)\b", expr[i:], re.IGNORECASE)
+            if kw_match and (i == 0 or not (expr[i - 1].isalnum() or expr[i - 1] == "_")):
+                break
+        token_buf.append(ch)
+        i += 1
+
+    _flush_token()
+    if not has_literal:
+        return None
+    return "".join(parts)
+
+
+def _extract_first_call_arg(text: str, open_paren_idx: int) -> str:
+    """Extrai o primeiro argumento de uma chamada SQL `func(arg1, ...)` a partir do `(`."""
+    i = open_paren_idx + 1
+    n = len(text)
+    depth = 0
+    start = i
+    while i < n:
+        ch = text[i]
+        if ch == "'" or (ch == "$" and DOLLAR_TAG_RE.match(text, i)):
+            extracted = _extract_string_literal_at(text, i)
+            if extracted is not None:
+                i = extracted[1]
+                continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                return text[start:i]
+            depth -= 1
+        elif ch == "," and depth == 0:
+            return text[start:i]
+        i += 1
+    return text[start:]
 
 
 def _extract_execute_sql_fragments(stmt_text: str) -> list[str]:
-    """Extrai fragmentos SQL de sentenças dinâmicas `EXECUTE ...` dentro de blocos PL/pgSQL."""
-    masked = _mask_string_literals(stmt_text)
-    exec_match = EXECUTE_STMT_RE.search(masked)
-    if not exec_match:
-        return []
-    # Localiza o mesmo EXECUTE no texto original (posições preservadas para prefixo não-literal ou busca segura).
-    raw_exec_match = EXECUTE_STMT_RE.search(stmt_text)
-    if not raw_exec_match:
-        return []
-    tail = stmt_text[raw_exec_match.end() :]
-    tail_masked = _mask_string_literals(tail)
-    literals = _extract_string_literals(tail)
-    if not literals:
-        return []
-    fragments = [lit for lit in literals if lit.strip()]
-    if len(fragments) >= 2 and "||" in tail_masked:
-        fragments.append(" __dyn_expr__ ".join(fragments))
+    """Extrai fragmentos SQL de chamadas `EXECUTE` (literal, `format(...)` ou concatenação `||`)."""
+    fragments: list[str] = []
+    i = 0
+    n = len(stmt_text)
+    while i < n:
+        ch = stmt_text[i]
+        if ch == "'" or (ch == "$" and DOLLAR_TAG_RE.match(stmt_text, i)):
+            extracted = _extract_string_literal_at(stmt_text, i)
+            if extracted is not None:
+                i = extracted[1]
+                continue
+        if ch in ("E", "e") and (
+            i == 0 or not (stmt_text[i - 1].isalnum() or stmt_text[i - 1] == "_")
+        ):
+            exec_match = DO_EXECUTE_RE.match(stmt_text, i)
+            if exec_match:
+                rest = stmt_text[exec_match.end() :]
+                fmt_match = DO_FORMAT_CALL_RE.match(rest)
+                if fmt_match:
+                    first_arg = _extract_first_call_arg(rest, fmt_match.end() - 1)
+                    reconstructed = _parse_concat_sql_expression(first_arg)
+                    if reconstructed:
+                        fragments.append(FORMAT_SPECIFIER_RE.sub("__format_arg__", reconstructed))
+                else:
+                    reconstructed = _parse_concat_sql_expression(rest)
+                    if reconstructed:
+                        fragments.append(reconstructed)
+                break
+        i += 1
     return fragments
 
 
-def _extract_dropped_columns_anywhere(stmt_text: str) -> list[str]:
+def _extract_inline_dropped_columns(stmt_text: str) -> list[str]:
     """Extrai colunas removidas por `ALTER TABLE ... DROP [COLUMN]` mesmo após prefixos PL/pgSQL."""
     masked = _mask_string_literals(stmt_text)
-    match = ALTER_TABLE_SEARCH_RE.search(masked)
+    match = ALTER_TABLE_INLINE_RE.search(masked)
     if not match:
         return []
     return _extract_dropped_columns(masked[match.start() :])
 
 
-def _lint_do_block(
-    filename: str,
-    stmt: Statement,
-    *,
-    allowed: set[str],
+def _update_do_lock_timeout_state(
+    stmt_text: str,
     lock_timeout_scope: LockTimeoutScope,
     reported_missing_lock_timeout: bool,
-) -> tuple[list[LintFinding], bool]:
-    """Audita blocos PostgreSQL DO $$ ... $$ quanto a DDL sem lock_timeout e DROP COLUMN."""
-    body = _extract_do_block_body(stmt.text)
-    if not body:
-        return [], reported_missing_lock_timeout
+) -> tuple[LockTimeoutScope, bool]:
+    """Atualiza o estado local de `lock_timeout` para uma sentença interna de bloco `DO $$`."""
+    if _is_transaction_end(stmt_text):
+        if lock_timeout_scope == "local":
+            return "none", False
+        return lock_timeout_scope, reported_missing_lock_timeout
+    parsed = _parse_positive_lock_timeout(stmt_text, allow_inline=True)
+    if parsed is not None and parsed[0] > 0:
+        return parsed[1], False
+    masked = _mask_string_literals(stmt_text)
+    if (
+        INLINE_RESET_LOCK_TIMEOUT_RE.search(masked)
+        or SET_LOCK_TIMEOUT_INLINE_RE.search(masked)
+        or SET_LOCK_TIMEOUT_RE.search(masked)
+    ):
+        return "none", False
+    return lock_timeout_scope, reported_missing_lock_timeout
 
-    findings: list[LintFinding] = []
-    inner_scope: LockTimeoutScope = lock_timeout_scope
-    reported_lt = reported_missing_lock_timeout
 
-    for inner_stmt in _strip_comments_and_split_statements(body):
+def _audit_do_block(
+    *,
+    filename: str,
+    stmt: Statement,
+    lock_timeout_scope: LockTimeoutScope,
+    reported_missing_lock_timeout: bool,
+    allowed: set[str],
+    findings: list[LintFinding],
+) -> bool:
+    """Audita DDL sem `lock_timeout` e `DROP COLUMN` (direto ou via `EXECUTE`) dentro de blocos `DO $$`."""
+    do_body, body_line_offset = _extract_do_block_body(stmt.text)
+    do_lock_timeout_scope: LockTimeoutScope = lock_timeout_scope
+
+    for inner_stmt in _strip_comments_and_split_statements(do_body):
+        inner_line = stmt.start_line + body_line_offset + inner_stmt.start_line - 1
         inner_text = inner_stmt.text
+
+        do_lock_timeout_scope, reported_missing_lock_timeout = _update_do_lock_timeout_state(
+            inner_text,
+            do_lock_timeout_scope,
+            reported_missing_lock_timeout,
+        )
+
+        candidates: list[str] = []
         masked_inner = _mask_string_literals(inner_text)
+        if not CREATE_ROUTINE_RE.search(masked_inner):
+            candidates.append(masked_inner)
 
-        parsed_lt = _parse_positive_lock_timeout(inner_text, allow_inline=True)
-        if parsed_lt is not None and parsed_lt[0] > 0:
-            inner_scope = parsed_lt[1]
-            reported_lt = False
-        elif (
-            RESET_LOCK_TIMEOUT_RE.search(masked_inner)
-            or SET_LOCK_TIMEOUT_INLINE_RE.search(inner_text)
-            or SET_CONFIG_LOCK_TIMEOUT_RE.search(inner_text)
-        ):
-            inner_scope = "none"
-            reported_lt = False
-
-        has_ddl = bool(DDL_STATEMENT_RE.search(masked_inner))
-        dropped_columns: list[str] = []
-        if RULE_UNSAFE_DROP_COLUMN not in allowed and ALTER_TABLE_SEARCH_RE.search(masked_inner):
-            dropped_columns.extend(_extract_dropped_columns_anywhere(inner_text))
-
-        for frag in _extract_execute_sql_fragments(inner_text):
-            for dyn_stmt in _strip_comments_and_split_statements(frag):
-                if CREATE_ROUTINE_RE.search(dyn_stmt.text):
+        for exec_sql in _extract_execute_sql_fragments(inner_text):
+            for exec_stmt in _strip_comments_and_split_statements(exec_sql):
+                exec_text = exec_stmt.text
+                do_lock_timeout_scope, reported_missing_lock_timeout = (
+                    _update_do_lock_timeout_state(
+                        exec_text,
+                        do_lock_timeout_scope,
+                        reported_missing_lock_timeout,
+                    )
+                )
+                if CREATE_ROUTINE_RE.search(exec_text):
                     continue
-                normalized_dyn = FORMAT_PLACEHOLDER_RE.sub("__fmt_ident__", dyn_stmt.text)
-                if DDL_STATEMENT_RE.search(_mask_string_literals(normalized_dyn)):
-                    has_ddl = True
-                if RULE_UNSAFE_DROP_COLUMN not in allowed:
-                    dropped_columns.extend(_extract_dropped_columns_anywhere(normalized_dyn))
+                candidates.append(exec_text)
 
-        if (
-            has_ddl
-            and inner_scope == "none"
-            and not reported_lt
-            and RULE_MISSING_LOCK_TIMEOUT not in allowed
-        ):
-            findings.append(
-                LintFinding(
-                    file=filename,
-                    line=stmt.start_line,
-                    rule=RULE_MISSING_LOCK_TIMEOUT,
-                    message=(
-                        "Bloco DO executa DDL sem 'SET [LOCAL|SESSION] lock_timeout' ou "
-                        "set_config('lock_timeout', ...) ativo com valor positivo (> 0ms) "
-                        "antes da sentença, podendo bloquear tráfego em produção."
-                    ),
+        for candidate_sql in candidates:
+            if (
+                DDL_STATEMENT_RE.search(candidate_sql)
+                and do_lock_timeout_scope == "none"
+                and not reported_missing_lock_timeout
+                and RULE_MISSING_LOCK_TIMEOUT not in allowed
+            ):
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=inner_line,
+                        rule=RULE_MISSING_LOCK_TIMEOUT,
+                        message=(
+                            "Migração executa DDL em bloco DO $$ sem 'SET [LOCAL|SESSION] lock_timeout' ou "
+                            "set_config('lock_timeout', ...) ativo com valor positivo (> 0ms) "
+                            "antes da sentença, podendo bloquear tráfego em produção."
+                        ),
+                    )
                 )
-            )
-            reported_lt = True
+                reported_missing_lock_timeout = True
 
-        for dropped_col in dropped_columns:
-            findings.append(
-                LintFinding(
-                    file=filename,
-                    line=stmt.start_line,
-                    rule=RULE_UNSAFE_DROP_COLUMN,
-                    message=(
-                        f"Bloco DO executa `ALTER TABLE ... DROP [COLUMN]` na coluna "
-                        f"`{dropped_col}`, exigindo evidência explícita de fase contract do ciclo "
-                        "expand-and-contract (adicione `-- zero-downtime-allow: UNSAFE_DROP_COLUMN "
-                        "(<justificativa da fase contract/expand>)` após remover todas as "
-                        "referências ativas na aplicação)."
-                    ),
-                )
-            )
+            if RULE_UNSAFE_DROP_COLUMN not in allowed:
+                for dropped_col in _extract_inline_dropped_columns(candidate_sql):
+                    findings.append(
+                        LintFinding(
+                            file=filename,
+                            line=inner_line,
+                            rule=RULE_UNSAFE_DROP_COLUMN,
+                            message=(
+                                f"`ALTER TABLE ... DROP [COLUMN]` na coluna `{dropped_col}` em bloco DO $$ exige "
+                                "evidência explícita de fase contract do ciclo expand-and-contract "
+                                "(adicione `-- zero-downtime-allow: UNSAFE_DROP_COLUMN "
+                                "(<justificativa da fase contract/expand>)` após remover todas as "
+                                "referências ativas na aplicação)."
+                            ),
+                        )
+                    )
 
-    return findings, reported_lt
+    return reported_missing_lock_timeout
 
 
 def _update_active_indexes(
@@ -1042,16 +1126,16 @@ def lint_migration_text(
         if CREATE_ROUTINE_RE.search(text):
             continue
 
-        # Blocos DO $$ ... $$ são auditados quanto a DDL sem lock_timeout e DROP COLUMN (direto ou via EXECUTE).
+        # Blocos DO $$...$$ são auditados para DDL sem lock_timeout e DROP COLUMN (direto ou via EXECUTE).
         if DO_BLOCK_RE.search(text):
-            do_findings, reported_missing_lock_timeout = _lint_do_block(
-                filename,
-                stmt,
-                allowed=allowed,
+            reported_missing_lock_timeout = _audit_do_block(
+                filename=filename,
+                stmt=stmt,
                 lock_timeout_scope=lock_timeout_scope,
                 reported_missing_lock_timeout=reported_missing_lock_timeout,
+                allowed=allowed,
+                findings=findings,
             )
-            findings.extend(do_findings)
             continue
 
         if _is_transaction_end(text):

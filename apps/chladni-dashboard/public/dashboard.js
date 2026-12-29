@@ -2467,34 +2467,69 @@ if (hasDom) {
 // ═══════════════════════════════════════════════════════════════
 // UTILITIES: export, copy, theme
 // ═══════════════════════════════════════════════════════════════
-function exportState() {
-  const snapshot = {
-    schema: 'arkhe-dashboard-observation-v27',
-    authority: 'none',
-    verification: 'not_performed',
-    exported_at: new Date().toISOString(),
-    connection: connectionMachine.state,
-    connection_snapshot: connectionMachine.getSnapshot(),
-    evidence: state.evidence,
-    oodRecovery: state.oodRecovery,
-    gate: state.gate,
-    replication_diff: state.replicationDiff.toJSON(),
-    history: {
-      phi: state.phiHistory,
-      dsa: state.dsaHistory,
-      confidence: state.confHistory,
-      latency: state.latencyHistory,
-      goalShifts: state.goalShiftMarkers,
-    },
-  };
-  const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `arkhe-dashboard-state-${Date.now()}.json`;
-  document.body.appendChild(a);a.click();a.remove();
-  setTimeout(()=>URL.revokeObjectURL(url),1000);
-  toast(t('chladni.runtime.export_success'), 'success', 2000);
+export function exportState() {
+  if (
+    typeof Blob !== 'function' ||
+    typeof URL === 'undefined' ||
+    typeof URL?.createObjectURL !== 'function'
+  ) {
+    toast(t('chladni.runtime.export_failed'), 'error', 2000);
+    return false;
+  }
+  let url = null;
+  let a = null;
+  try {
+    const snapshot = {
+      schema: 'arkhe-dashboard-observation-v27',
+      authority: 'none',
+      verification: 'not_performed',
+      exported_at: new Date().toISOString(),
+      connection: connectionMachine.state,
+      connection_snapshot: connectionMachine.getSnapshot(),
+      evidence: state.evidence,
+      oodRecovery: state.oodRecovery,
+      gate: state.gate,
+      replication_diff: state.replicationDiff.toJSON(),
+      history: {
+        phi: state.phiHistory,
+        dsa: state.dsaHistory,
+        confidence: state.confHistory,
+        latency: state.latencyHistory,
+        goalShifts: state.goalShiftMarkers,
+      },
+    };
+    const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+    url = URL.createObjectURL(blob);
+    a = document.createElement('a');
+    a.href = url;
+    a.download = `arkhe-dashboard-state-${Date.now()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    const createdUrl = url;
+    setTimeout(() => {
+      if (typeof URL?.revokeObjectURL === 'function') {
+        try {
+          URL.revokeObjectURL(createdUrl);
+        } catch {}
+      }
+    }, 1000);
+    toast(t('chladni.runtime.export_success'), 'success', 2000);
+    return true;
+  } catch {
+    if (url !== null && typeof URL?.revokeObjectURL === 'function') {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {}
+    }
+    toast(t('chladni.runtime.export_failed'), 'error', 2000);
+    return false;
+  } finally {
+    if (a && typeof a.remove === 'function') {
+      try {
+        a.remove();
+      } catch {}
+    }
+  }
 }
 
 /**

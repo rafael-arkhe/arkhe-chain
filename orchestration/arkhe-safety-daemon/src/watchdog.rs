@@ -385,6 +385,23 @@ impl LeashBeaconWatchdog {
         Ok(LeashBeaconState::Armed)
     }
 
+    /// Projeta o estado monotônico do beacon `LEASH` no instante `now_ns` sem mutar o estado em cache.
+    pub fn state_at(&self, now_ns: u64) -> LeashBeaconState {
+        if now_ns < self.last_observed_ns {
+            return LeashBeaconState::ClockFault;
+        }
+        if matches!(
+            self.state,
+            LeashBeaconState::Revoked | LeashBeaconState::ClockFault
+        ) {
+            return self.state;
+        }
+        match self.deadline_ns {
+            Some(deadline) if now_ns < deadline => LeashBeaconState::Armed,
+            _ => LeashBeaconState::Expired,
+        }
+    }
+
     /// Avalia o estado monotônico atual do beacon `LEASH` em `now_ns`.
     pub fn evaluate(&mut self, now_ns: u64) -> LeashBeaconState {
         if now_ns < self.last_observed_ns {
@@ -512,12 +529,29 @@ impl HierarchicalWatchdog {
         leash.reset_with_quorum_epoch(now_ns, quorum_epoch, initial_ttl_ns)
     }
 
-    /// Retorna o estado atual do beacon `LEASH` embutido.
+    /// Retorna o estado em cache do beacon `LEASH` embutido.
     pub fn leash_state(&self) -> LeashBeaconState {
         self.leash
             .as_ref()
             .map(LeashBeaconWatchdog::state)
             .unwrap_or(LeashBeaconState::Unconfigured)
+    }
+
+    /// Avalia imediatamente o estado monotônico do beacon `LEASH` em `now_ns`,
+    /// atualizando o estado interno sem aguardar o próximo tick periódico do watchdog.
+    pub fn evaluate_leash(&mut self, now_ns: u64) -> LeashBeaconState {
+        match self.leash.as_mut() {
+            Some(leash) => leash.evaluate(now_ns),
+            None => LeashBeaconState::Unconfigured,
+        }
+    }
+
+    /// Consulta o estado monotônico efetivo do beacon `LEASH` em `now_ns` sem mutar o watchdog.
+    pub fn leash_state_at(&self, now_ns: u64) -> LeashBeaconState {
+        match self.leash.as_ref() {
+            Some(leash) => leash.state_at(now_ns),
+            None => LeashBeaconState::Unconfigured,
+        }
     }
 
     pub fn thresholds(&self) -> WatchdogThresholds {
@@ -547,10 +581,7 @@ impl HierarchicalWatchdog {
     /// Evaluate elapsed time since the last heartbeat against the 10 ms / 500 ms / 2 s hierarchy
     /// and, when configured, enforce fail-closed `LEASH` beacon liveness.
     pub fn evaluate(&mut self, now_ns: u64) -> WatchdogEvaluation {
-        let leash_state = match self.leash.as_mut() {
-            Some(leash) => leash.evaluate(now_ns),
-            None => LeashBeaconState::Unconfigured,
-        };
+        let leash_state = self.evaluate_leash(now_ns);
 
         if now_ns < self.last_observed_ns
             || now_ns < self.last_heartbeat_ns

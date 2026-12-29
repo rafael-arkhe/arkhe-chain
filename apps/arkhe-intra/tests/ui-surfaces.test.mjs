@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   aggregateQueryPanelStates,
   ApiError,
@@ -7952,4 +7952,268 @@ test('downloadPrivateKey delega para triggerBlobDownload retornando boolean e /r
     /const\s+ok\s*=\s*downloadPrivateKey\(\s*signingKey\.privatePem\s*\)\s*;\s*if\s*\(\s*!ok\s*\)\s*\{\s*setError\(\s*['"][^'"]*Não foi possível baixar[^'"]*['"]\s*\)\s*;\s*return\s*;\s*\}\s*setError\(\s*['"]['"]\s*\)\s*;\s*setSaved\(\s*true\s*\)\s*;/,
     'apps/arkhe-intra/app/recuperar/page.tsx deve verificar ok = downloadPrivateKey(signingKey.privatePem), emitir erro pt-BR em setError quando false e só chamar setSaved(true) quando true',
   );
+});
+
+test('offline verifier #download handler fails closed with pt-BR status feedback on Blob/ObjectURL error', async () => {
+  const makeMockEl = (tag = 'div') => {
+    const listeners = new Map();
+    const attrs = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      hidden: false,
+      disabled: false,
+      value: '',
+      files: [],
+      textContent: '',
+      href: '',
+      download: '',
+      dataset: {},
+      children: [],
+      onclick: null,
+      addEventListener(type, fn) {
+        listeners.set(type, fn);
+      },
+      getListener(type) {
+        return listeners.get(type);
+      },
+      setAttribute(name, value) {
+        attrs.set(name, String(value));
+      },
+      getAttribute(name) {
+        return attrs.get(name) ?? null;
+      },
+      replaceChildren() {
+        this.children.length = 0;
+      },
+      append(...nodes) {
+        this.children.push(...nodes);
+      },
+      after() {},
+      remove() {},
+      focus() {},
+      click() {},
+    };
+  };
+
+  const statusEl = makeMockEl('p');
+  const evidenceInput = makeMockEl('input');
+  const trustInput = makeMockEl('input');
+  const clearTrustButton = makeMockEl('button');
+  const formEl = makeMockEl('form');
+  const verifyButton = makeMockEl('button');
+  const resultEl = makeMockEl('div');
+  const checksEl = makeMockEl('dl');
+  const detailsEl = makeMockEl('pre');
+  const downloadButton = makeMockEl('button');
+  const printButton = makeMockEl('button');
+  const prepareButton = makeMockEl('button');
+  const offlineStatusEl = makeMockEl('p');
+
+  const elements = new Map([
+    ['#status', statusEl],
+    ['#evidence', evidenceInput],
+    ['#trust', trustInput],
+    ['#clear-trust', clearTrustButton],
+    ['#form', formEl],
+    ['#verify', verifyButton],
+    ['#result', resultEl],
+    ['#checks', checksEl],
+    ['#details', detailsEl],
+    ['#download', downloadButton],
+    ['#print', printButton],
+    ['#prepare', prepareButton],
+    ['#offline-status', offlineStatusEl],
+  ]);
+
+  let clickBehavior = null;
+  const createdAnchors = [];
+  const mockDocument = {
+    querySelector(selector) {
+      return elements.get(selector) ?? null;
+    },
+    createElement(tag) {
+      const el = makeMockEl(tag);
+      if (tag === 'a') {
+        el.click = () => {
+          el.clicked = true;
+          if (clickBehavior) clickBehavior(el);
+        };
+        createdAnchors.push(el);
+      }
+      return el;
+    },
+  };
+
+  const prevDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevURL = Object.getOwnPropertyDescriptor(globalThis, 'URL');
+  const prevBlob = Object.getOwnPropertyDescriptor(globalThis, 'Blob');
+  const prevSetTimeout = globalThis.setTimeout;
+
+  const restoreGlobal = (name, descriptor) => {
+    if (descriptor) {
+      Object.defineProperty(globalThis, name, descriptor);
+    } else {
+      delete globalThis[name];
+    }
+  };
+  const setGlobal = (name, value) => {
+    Object.defineProperty(globalThis, name, {
+      value,
+      configurable: true,
+      writable: true,
+    });
+  };
+
+  const scheduledTimers = [];
+  globalThis.setTimeout = (fn, ms) => {
+    scheduledTimers.push({ fn, ms });
+    return scheduledTimers.length;
+  };
+  setGlobal('document', mockDocument);
+  setGlobal('navigator', {});
+  setGlobal('window', { print() {} });
+
+  try {
+    const verifyUrl = pathToFileURL(join(root, 'public/offline/verify.mjs')).href;
+    const mockWasmUrl = `data:text/javascript;base64,${Buffer.from(
+      'export default async function init() {}\nexport function blake3_hex() { return "0".repeat(64); }\n',
+      'utf8',
+    ).toString('base64')}`;
+    const appSource = readFileSync(join(root, 'public/offline/app.mjs'), 'utf8')
+      .replace(/from\s+['"]\/verifier\/arkhe_verify_wasm\.js['"]/, `from '${mockWasmUrl}'`)
+      .replace(/from\s+['"]\.\/verify\.mjs['"]/, `from '${verifyUrl}'`);
+    const appDataUrl = `data:text/javascript;base64,${Buffer.from(appSource, 'utf8').toString('base64')}`;
+    const mod = await import(appDataUrl);
+
+    assert.equal(typeof mod.downloadOfflineReport, 'function', 'public/offline/app.mjs deve exportar downloadOfflineReport');
+    assert.equal(typeof downloadButton.onclick, 'function', '#download deve registrar handler onclick');
+
+    const sampleReport = { verdict: 'INCONCLUSIVE', integrity: 'PASS' };
+
+    // 1. Report ausente retorna false sem alterar #status
+    statusEl.dataset.state = '';
+    statusEl.textContent = '';
+    assert.equal(mod.downloadOfflineReport(null, statusEl), false);
+    assert.equal(statusEl.dataset.state, '');
+    assert.equal(statusEl.textContent, '');
+
+    // 2. URL.createObjectURL ausente -> fail-closed com feedback pt-BR em #status
+    setGlobal('URL', {});
+    assert.equal(mod.downloadOfflineReport(sampleReport, statusEl), false);
+    assert.equal(statusEl.dataset.state, 'error');
+    assert.equal(statusEl.textContent, 'Não foi possível baixar o laudo JSON neste navegador.');
+
+    // 3. Blob ausente -> fail-closed com feedback pt-BR em #status
+    setGlobal('URL', { createObjectURL: () => 'blob:unused', revokeObjectURL: () => {} });
+    setGlobal('Blob', undefined);
+    statusEl.dataset.state = '';
+    statusEl.textContent = '';
+    assert.equal(mod.downloadOfflineReport(sampleReport, statusEl), false);
+    assert.equal(statusEl.dataset.state, 'error');
+    assert.equal(statusEl.textContent, 'Não foi possível baixar o laudo JSON neste navegador.');
+
+    // Restaurar Blob real
+    restoreGlobal('Blob', prevBlob);
+
+    // 4. URL.createObjectURL lançando erro -> fail-closed sem exceção não tratada
+    setGlobal('URL', {
+      createObjectURL() {
+        throw new Error('object url blocked');
+      },
+      revokeObjectURL() {},
+    });
+    statusEl.dataset.state = '';
+    statusEl.textContent = '';
+    assert.doesNotThrow(() => {
+      assert.equal(mod.downloadOfflineReport(sampleReport, statusEl), false);
+    });
+    assert.equal(statusEl.dataset.state, 'error');
+    assert.equal(statusEl.textContent, 'Não foi possível baixar o laudo JSON neste navegador.');
+
+    // 5. Falha após criação do ObjectURL (a.click() lança) -> revoga url deterministicamente e atualiza #status
+    const revokedOnError = [];
+    setGlobal('URL', {
+      createObjectURL() {
+        return 'blob:offline-fail-click';
+      },
+      revokeObjectURL(u) {
+        revokedOnError.push(u);
+      },
+    });
+    clickBehavior = () => {
+      throw new Error('click blocked');
+    };
+    statusEl.dataset.state = '';
+    statusEl.textContent = '';
+    assert.doesNotThrow(() => {
+      assert.equal(mod.downloadOfflineReport(sampleReport, statusEl), false);
+    });
+    assert.deepEqual(revokedOnError, ['blob:offline-fail-click']);
+    assert.equal(statusEl.dataset.state, 'error');
+    assert.equal(statusEl.textContent, 'Não foi possível baixar o laudo JSON neste navegador.');
+
+    // 6. Caminho de sucesso -> baixa, atualiza #status para ok/pt-BR e agenda revokeObjectURL
+    const revokedOnSuccess = [];
+    setGlobal('URL', {
+      createObjectURL() {
+        return 'blob:offline-ok';
+      },
+      revokeObjectURL(u) {
+        revokedOnSuccess.push(u);
+      },
+    });
+    clickBehavior = null;
+    createdAnchors.length = 0;
+    scheduledTimers.length = 0;
+    assert.equal(mod.downloadOfflineReport(sampleReport, statusEl), true);
+    assert.equal(createdAnchors.length, 1);
+    assert.equal(createdAnchors[0].href, 'blob:offline-ok');
+    assert.equal(createdAnchors[0].download, 'arkhe-laudo-offline.json');
+    assert.equal(createdAnchors[0].clicked, true);
+    assert.equal(statusEl.dataset.state, 'ok');
+    assert.equal(statusEl.textContent, 'Laudo JSON baixado com sucesso.');
+    assert.equal(scheduledTimers.length, 1);
+    assert.equal(scheduledTimers[0].ms, 1000);
+    scheduledTimers[0].fn();
+    assert.deepEqual(revokedOnSuccess, ['blob:offline-ok']);
+
+    // 7. Handler #download.onclick end-to-end após verificação local -> falha fechada quando createObjectURL lança
+    const onSubmit = formEl.getListener('submit');
+    const validBundle = {
+      format: 'arkhe-intra/evidence/v1',
+      document: {
+        id: 'doc-1',
+        revision: 1,
+        title: 'Laudo',
+        department: 'Gov',
+        body: 'Conteúdo',
+        authorId: 'author-1',
+        digest: '0'.repeat(64),
+        state: 'draft',
+        signatures: [],
+      },
+    };
+    evidenceInput.files = [{ size: 128, text: async () => JSON.stringify(validBundle) }];
+    trustInput.files = [];
+    await onSubmit({ preventDefault() {} });
+
+    setGlobal('URL', {
+      createObjectURL() {
+        throw new Error('restricted download');
+      },
+      revokeObjectURL() {},
+    });
+    assert.doesNotThrow(() => downloadButton.onclick());
+    assert.equal(statusEl.dataset.state, 'error');
+    assert.equal(statusEl.textContent, 'Não foi possível baixar o laudo JSON neste navegador.');
+  } finally {
+    globalThis.setTimeout = prevSetTimeout;
+    restoreGlobal('document', prevDocument);
+    restoreGlobal('navigator', prevNavigator);
+    restoreGlobal('window', prevWindow);
+    restoreGlobal('URL', prevURL);
+    restoreGlobal('Blob', prevBlob);
+  }
 });
