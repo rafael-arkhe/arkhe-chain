@@ -3,20 +3,31 @@ pub mod gensyn;
 pub mod helium;
 pub mod vangrid;
 
-use crate::{types::NativeReceipt, Error};
+use crate::{types::NativeReceipt, Error, ProductionGuard};
 
-/// Structural normalize/validate for a provider-specific receipt DTO.
+/// Normalização/validação estrutural para um DTO de recibo específico de provedor.
 pub trait ReceiptAdapter {
     type Receipt;
     fn normalize(receipt: &Self::Receipt) -> Result<NativeReceipt, Error>;
     fn validate(receipt: &NativeReceipt) -> Result<(), Error>;
 }
 
-/// Dispatch validation by the receipt's declared provider.
+/// Despacha validação pelo provedor declarado no recibo em modo produção (default *fail-closed*).
+/// Adaptadores `SYNTHETIC_TEST_ONLY` (como `FilecoinAdapter`) são bloqueados automaticamente.
 pub fn validate_native_receipt(receipt: &NativeReceipt) -> Result<(), Error> {
+    validate_native_receipt_with_guard(receipt, &ProductionGuard::production())
+}
+
+/// Despacha validação pelo provedor declarado sob um `ProductionGuard` explícito.
+pub fn validate_native_receipt_with_guard(
+    receipt: &NativeReceipt,
+    guard: &ProductionGuard,
+) -> Result<(), Error> {
     match receipt.provider {
         crate::types::DePINProvider::Gensyn => gensyn::GensynAdapter::validate(receipt),
-        crate::types::DePINProvider::Filecoin => filecoin::FilecoinAdapter::validate(receipt),
+        crate::types::DePINProvider::Filecoin => {
+            filecoin::FilecoinAdapter::validate_with_guard(receipt, guard)
+        }
         crate::types::DePINProvider::Helium => helium::HeliumAdapter::validate(receipt),
         crate::types::DePINProvider::Vangrid => vangrid::VangridAdapter::validate(receipt),
     }
