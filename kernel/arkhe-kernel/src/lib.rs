@@ -96,10 +96,6 @@ pub use safety_client::{
     PreDispatchClampResult, SafetyClientError, SafetyPlaneClient, SafetyPlaneStatus,
     SignedSafetyReceipt, UnixSocketSafetyPlaneClient, MAX_SAFETY_IPC_RESPONSE_BYTES,
 };
-pub use warden_client::{
-    UnixSocketWardenClient, WardenCapabilityChecker, WardenClient, DEFAULT_WARDEN_IPC_TIMEOUT_MS,
-    WARDEN_SOCKET_ENV, WARDEN_TIMEOUT_MS_ENV,
-};
 pub use safety_lease::{
     derive_evm_proof_hash, encode_canonical_signing_bytes_v2, LeaseSignature, SafetyEpochLease,
     SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS,
@@ -117,6 +113,10 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
+};
+pub use warden_client::{
+    UnixSocketWardenClient, WardenCapabilityChecker, WardenClient, DEFAULT_WARDEN_IPC_TIMEOUT_MS,
+    WARDEN_SOCKET_ENV, WARDEN_TIMEOUT_MS_ENV,
 };
 
 /// Variável de ambiente que define o caminho do socket Unix do `arkhe-safety-daemon`.
@@ -4317,16 +4317,17 @@ pub mod kill_switch_model;
 pub mod kill_switch_shm;
 #[cfg(feature = "sqlite-broker")]
 pub mod mcu_unix_transport;
+pub mod p9_policy_wasm;
 pub mod photonic_policy;
 #[cfg(feature = "sqlite-broker")]
 pub mod rt_frame_shm;
 pub mod safety_client;
-pub mod p9_policy_wasm;
 pub mod safety_lease;
 pub mod scope_enforcement;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
 pub mod warden;
+pub mod warden_v42;
 pub mod wasm_verifier;
 
 #[cfg(test)]
