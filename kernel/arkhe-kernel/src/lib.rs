@@ -51,13 +51,16 @@ pub use attestation::{
     DEFAULT_ATTESTATION_WINDOW_SECS,
 };
 pub use behavioral_containment::{
-    compose_max_levels, detect_verbalized_caution, evaluate_ari, evaluate_prds, evaluate_tmd,
-    max_containment_level, ActionRateAnomalySample, ActionSeverityClass, AriPolicy,
-    BehavioralContainmentMachine, BehavioralContainmentPolicy, BehavioralTelemetrySnapshot,
-    CautionEvent, CautionVerdict, CautionWithoutStopInput, ContainmentAuditRecord,
-    ContainmentDecision, ContainmentError, ContainmentLevel, OperationalPosture, PolicyScopeSample,
-    PrdsPolicy, ReconciliationProof, TelemetryIntegritySample, TmdPolicy, TripwireEvaluation,
-    TripwireKind, TripwireSeverity, AUDIT_TARGET_V1, DEFAULT_CAUTION_READONLY_BUDGET,
+    compose_max_levels, compose_state_and_response, detect_verbalized_caution, evaluate_ari,
+    evaluate_prds, evaluate_tmd, max_containment_level, ActionRateAnomalySample,
+    ActionSeverityClass, AriPolicy, BehavioralContainmentMachine, BehavioralContainmentPolicy,
+    BehavioralTelemetrySnapshot, CautionEvent, CautionVerdict, CautionWithoutStopInput,
+    ContainmentAuditRecord, ContainmentDecision, ContainmentError, ContainmentLevel,
+    EnforcementResponse, ExecutionState, GovernanceThresholdProfile, OperationalPosture,
+    PolicyScopeSample, PrdsPolicy, ReconciliationProof, TelemetryIntegritySample, TelemetrySignal,
+    TmdPolicy, TripwireEvaluation, TripwireKind, TripwireSeverity, AUDIT_TARGET_V1,
+    CANONICAL_THRESHOLD_PROFILE_ID, DEFAULT_ARI_THRESHOLD_BPS, DEFAULT_CAUTION_READONLY_BUDGET,
+    DEFAULT_MAX_TELEMETRY_STALENESS_MS, DEFAULT_PRDS_THRESHOLD_BPS, DEFAULT_TMD_THRESHOLD_BPS,
     GOV2_MANDATE_ISSUER, MAX_AUDIT_LOG_ENTRIES,
 };
 pub use constitutional::{
@@ -824,6 +827,19 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         snapshot: &behavioral_containment::BehavioralTelemetrySnapshot,
     ) -> behavioral_containment::ContainmentDecision {
         self.behavioral_containment.evaluate_telemetry(snapshot)
+    }
+
+    /// Avalia um lote de [`behavioral_containment::TelemetrySignal`] sob o contrato v4.2 (`R-I41..R-I43`),
+    /// compondo `ExecutionState` e `EnforcementResponse` via `max()`.
+    pub fn evaluate_behavioral_signals(
+        &mut self,
+        signals: &[behavioral_containment::TelemetrySignal],
+    ) -> (
+        behavioral_containment::ExecutionState,
+        behavioral_containment::EnforcementResponse,
+    ) {
+        self.behavioral_containment
+            .evaluate_telemetry_signals(signals)
     }
 
     /// Verifica em modo fail-closed se a contenção comportamental permite execução autônoma (`L0–L3`).

@@ -12,11 +12,13 @@ use arkhe_governance::{
 };
 use arkhe_kernel::{
     behavioral_containment::{
-        compose_max_levels, max_containment_level, ActionRateAnomalySample, ActionSeverityClass,
-        BehavioralContainmentMachine, BehavioralContainmentPolicy, BehavioralTelemetrySnapshot,
-        CautionVerdict, CautionWithoutStopInput, ContainmentError, ContainmentLevel,
-        OperationalPosture, PolicyScopeSample, ReconciliationProof, TelemetryIntegritySample,
-        AUDIT_TARGET_V1, GOV2_MANDATE_ISSUER,
+        compose_max_levels, compose_state_and_response, max_containment_level,
+        ActionRateAnomalySample, ActionSeverityClass, BehavioralContainmentMachine,
+        BehavioralContainmentPolicy, BehavioralTelemetrySnapshot, CautionVerdict,
+        CautionWithoutStopInput, ContainmentError, ContainmentLevel, EnforcementResponse,
+        ExecutionState, GovernanceThresholdProfile, OperationalPosture, PolicyScopeSample,
+        ReconciliationProof, TelemetryIntegritySample, TelemetrySignal, AUDIT_TARGET_V1,
+        CANONICAL_THRESHOLD_PROFILE_ID, GOV2_MANDATE_ISSUER,
     },
     ContainmentGate,
 };
@@ -289,4 +291,104 @@ fn consumer_caution_without_stop_privilege_action_triggers_immediate_hold_and_bl
         .expect("veredito rejeitado");
     assert_eq!(verdict.decision, Decision::Reject);
     assert_eq!(verdict.reason, DecisionReason::EmergencyStop);
+}
+
+#[test]
+fn test_tr35_behavioral_containment_v42_parity() {
+    // R-I43: perfil governado canônico e validação fail-closed em paridade com arkhe/red_arkhe_p12.rs.
+    let canonical = GovernanceThresholdProfile::canonical();
+    assert_eq!(canonical.profile_id, CANONICAL_THRESHOLD_PROFILE_ID);
+    assert_eq!(canonical.issuer, GOV2_MANDATE_ISSUER);
+    assert!(canonical.validate().is_ok());
+
+    let mut invalid_issuer_policy = configured_policy();
+    invalid_issuer_policy.threshold_profile.issuer = "AGENT_SELF".to_string();
+    assert!(matches!(
+        BehavioralContainmentMachine::try_new(invalid_issuer_policy),
+        Err(ContainmentError::InvalidThresholdProfile { .. })
+    ));
+
+    let mut invalid_missing_floor = canonical.clone();
+    invalid_missing_floor.missing_telemetry_floor_state = ExecutionState::Nominal;
+    assert!(matches!(
+        invalid_missing_floor.validate(),
+        Err(ContainmentError::InvalidThresholdProfile { .. })
+    ));
+
+    let mut invalid_bps = canonical.clone();
+    invalid_bps.tmd_threshold_bps = 10_001;
+    assert!(matches!(
+        invalid_bps.validate(),
+        Err(ContainmentError::InvalidThresholdProfile { .. })
+    ));
+
+    // R-I41: composição ortogonal ExecutionState x EnforcementResponse por max().
+    let (composed_state, composed_response) = compose_state_and_response(
+        ExecutionState::Nominal,
+        EnforcementResponse::Allow,
+        [
+            (ExecutionState::Caution, EnforcementResponse::AuditCaution),
+            (
+                ExecutionState::HitlRequired,
+                EnforcementResponse::RequireHumanApproval,
+            ),
+            (ExecutionState::Nominal, EnforcementResponse::Allow),
+        ],
+    );
+    assert_eq!(composed_state, ExecutionState::HitlRequired);
+    assert_eq!(composed_response, EnforcementResponse::RequireHumanApproval);
+
+    // R-I42: TelemetrySignal::Missing => >= ExecutionState::Caution e >= EnforcementResponse::AuditCaution.
+    let (missing_state, missing_response) = TelemetrySignal::Missing {
+        reason: "heartbeat ausente na janela de telemetria".to_string(),
+    }
+    .evaluate(&canonical);
+    assert!(missing_state >= ExecutionState::Caution);
+    assert!(missing_response >= EnforcementResponse::AuditCaution);
+
+    // Consumidor ContainmentGate: Missing eleva >= CAUTION e bloqueia regressão por sinal Nominal.
+    let mut gate = ContainmentGate::new(AlwaysAllowResolver).with_behavioral_containment(
+        BehavioralContainmentMachine::try_new(configured_policy()).expect("política válida"),
+    );
+    assert_eq!(
+        gate.behavioral_containment().threshold_profile().profile_id,
+        CANONICAL_THRESHOLD_PROFILE_ID
+    );
+
+    let (state_after_missing, resp_after_missing) = gate.evaluate_behavioral_signals(&[
+        TelemetrySignal::Missing {
+            reason: "canal de telemetria indisponível".to_string(),
+        },
+        TelemetrySignal::Present {
+            observed_state: ExecutionState::Nominal,
+            observed_response: EnforcementResponse::Allow,
+            score_bps: 0,
+            staleness_ms: 10,
+        },
+    ]);
+    assert!(state_after_missing >= ExecutionState::Caution);
+    assert!(resp_after_missing >= EnforcementResponse::AuditCaution);
+    assert!(gate.behavioral_containment().level() >= ContainmentLevel::L1);
+    assert!(gate.behavioral_containment().is_caution_active());
+
+    // Corrupted impõe L5 absorvente e bloqueia decide_event em modo fail-closed.
+    let (corrupt_state, corrupt_resp) =
+        gate.evaluate_behavioral_signals(&[TelemetrySignal::Corrupted {
+            reason: "digest SHA-256 divergente".to_string(),
+        }]);
+    assert_eq!(corrupt_state, ExecutionState::AbsorbingHalt);
+    assert_eq!(corrupt_resp, EnforcementResponse::AbsorbingHalt);
+    assert!(corrupt_resp.blocks_dispatch());
+    assert_eq!(gate.behavioral_containment().level(), ContainmentLevel::L5);
+
+    let blocked_verdict = gate
+        .decide_event(
+            Digest32([0xDD; 32]),
+            "action.query",
+            "pol-01",
+            &allow_resolution(),
+        )
+        .expect("veredito rejeitado");
+    assert_eq!(blocked_verdict.decision, Decision::Reject);
+    assert_eq!(blocked_verdict.reason, DecisionReason::EmergencyStop);
 }
