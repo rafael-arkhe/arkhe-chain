@@ -2072,3 +2072,67 @@ def test_shadow_promotion_rejects_missing_or_insufficient_aaca_epistemic_state_a
     assert verdict_valid.requires_quarantine is False
     assert verdict_valid.reason_code == "SHADOW_PROMOTION_APPROVED"
     assert controller.is_instance_quarantined("inst-shadow-approved") is False
+
+
+@pytest.mark.parametrize(
+    "bad_hex64",
+    [
+        "a" * 30 + "  " + "b" * 32,
+        "a" * 30 + "\t\t" + "b" * 32,
+        "a" * 30 + "\n\n" + "b" * 32,
+        "0x" + "a" * 62,
+        "A" * 64,
+        "g" * 64,
+    ],
+    ids=[
+        "internal_spaces",
+        "internal_tabs",
+        "internal_newlines",
+        "0x_prefix",
+        "uppercase_hex",
+        "non_hex_chars",
+    ],
+)
+def test_aaca_seams_s5_s6_reject_whitespace_hex_digests(bad_hex64: str) -> None:
+    """Fail-closed F0.1: Seams S5/S6 rejeitam whitespace ASCII, prefixo 0x, maiúsculas e não-hex em digests."""
+    from arkhe_runtime.aaca_operational_seams import validate_aaca_digest_hex
+
+    assert len(bad_hex64) == 64
+
+    with pytest.raises(AacaOperationalSeamError) as exc_direct:
+        validate_aaca_digest_hex(bad_hex64, field_name="algorithm_card_digest")
+    assert exc_direct.value.reason == REASON_REJECTED_NO_ADMISSION
+
+    with pytest.raises(AacaOperationalSeamError) as exc_card_digest:
+        AacaCompetenceReceiptRef(
+            algorithm_card_digest=bad_hex64,
+            gate_verdicts_digest=_hex64("b"),
+            derived_epistemic_state=AacaEpistemicState.EMPIRICALLY_CALIBRATED,
+            required_containment_level="L2",
+            algorithm_id="A3",
+            gate_id="A-G2",
+        )
+    assert exc_card_digest.value.reason == REASON_REJECTED_NO_ADMISSION
+
+    with pytest.raises(AacaOperationalSeamError) as exc_verdicts_digest:
+        AacaCompetenceReceiptRef(
+            algorithm_card_digest=_hex64("a"),
+            gate_verdicts_digest=bad_hex64,
+            derived_epistemic_state=AacaEpistemicState.EMPIRICALLY_CALIBRATED,
+            required_containment_level="L2",
+            algorithm_id="A3",
+            gate_id="A-G2",
+        )
+    assert exc_verdicts_digest.value.reason == REASON_REJECTED_NO_ADMISSION
+
+    with pytest.raises(AacaOperationalSeamError) as exc_finality_digest:
+        AacaCompetenceReceiptRef(
+            algorithm_card_digest=_hex64("a"),
+            gate_verdicts_digest=_hex64("b"),
+            derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+            required_containment_level="L4",
+            algorithm_id="A23",
+            gate_id="A-G8",
+            signed_finality_receipt_digest=bad_hex64,
+        )
+    assert exc_finality_digest.value.reason == REASON_REJECTED_NO_ADMISSION

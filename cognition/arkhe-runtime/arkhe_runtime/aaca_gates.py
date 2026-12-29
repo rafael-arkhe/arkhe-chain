@@ -42,6 +42,7 @@ from arkhe_runtime.experiment_contract import (
     jcs_canonical_bytes,
     sha256_jcs_canonical,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 
 AACA_GATES_SCHEMA_VERSION: str = "arkhe.aaca.gates.v1"
 AACA_GATE_EVIDENCE_SIGNATURE_DOMAIN: bytes = b"ARKHE:AACA:GATE-EVIDENCE:v1\x00"
@@ -107,13 +108,9 @@ def _require_non_empty_str(value: Any, field_name: str, *, invariant: str = "AAC
 
 
 def _is_valid_hex(value: Any, length: int, *, disallow_all_zero: bool = False) -> bool:
-    if not isinstance(value, str) or len(value) != length or value != value.lower():
+    if not is_strict_hex(value, expected_len=length, lowercase_only=True):
         return False
-    try:
-        raw = bytes.fromhex(value)
-    except ValueError:
-        return False
-    if disallow_all_zero and not any(raw):
+    if disallow_all_zero and value == "0" * length:
         return False
     return True
 

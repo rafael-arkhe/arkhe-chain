@@ -121,7 +121,11 @@ def _as_bytes(raw: bytes | bytearray | memoryview, *, field_name: str) -> bytes:
 
 
 def _require_hex64_value(value: Any, *, field_name: str, code: RvfRvqsErrorCode) -> str:
-    if not is_strict_hex(value, expected_len=64, lowercase_only=True):
+    if not isinstance(value, str) or not is_strict_hex(
+        value,
+        expected_len=64,
+        lowercase_only=True,
+    ):
         raise RvfRvqsContractError(
             f"Campo '{field_name}' exige digest hexadecimal minúsculo estrito de 64 caracteres.",
             code=code,

@@ -186,6 +186,7 @@ impl SafetyPlaneClient for NominalSafetyPlane {
         let receipt = self.sign_receipt("pre_dispatch_clamp", &cmd.joint_id);
         Ok(PreDispatchClampResult {
             ok: true,
+            allowed: true,
             code: "OK".into(),
             safety_state: EStopState::Nominal,
             watchdog_level: "HEALTHY".into(),

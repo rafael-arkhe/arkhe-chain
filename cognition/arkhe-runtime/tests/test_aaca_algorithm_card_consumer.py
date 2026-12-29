@@ -418,3 +418,44 @@ def test_eval_receipt_canonical_parity_with_aaca_conformance_v1_vectors() -> Non
     assert a3_card.canonical_digest() == card_vec["a3_canonical_digest"]
     assert sha256_canonical(a3_card.to_canonical_dict()) == card_vec["a3_canonical_digest"]
     assert graph.canonical_digest() == card_vec["competence_graph_digest"]
+
+
+@pytest.mark.parametrize(
+    "bad_hex64",
+    [
+        "a" * 30 + "  " + "b" * 32,
+        "a" * 30 + "\t\t" + "b" * 32,
+        "a" * 30 + "\n\n" + "b" * 32,
+        "0x" + "a" * 62,
+        "A" * 64,
+        "g" * 64,
+    ],
+    ids=[
+        "internal_spaces",
+        "internal_tabs",
+        "internal_newlines",
+        "0x_prefix",
+        "uppercase_hex",
+        "non_hex_chars",
+    ],
+)
+def test_aaca_algorithm_card_rejects_whitespace_hex_digests(bad_hex64: str) -> None:
+    """Fail-closed F0.1: AlgorithmCardV1 rejeita whitespace ASCII, prefixo 0x, maiúsculas e não-hex em digests."""
+    assert len(bad_hex64) == 64
+    base_card = _valid_a3_card()
+
+    bad_evidence_card = replace(base_card, evidence_digests=(bad_hex64,))
+    with pytest.raises(AlgorithmCardError) as exc_evidence:
+        validate_algorithm_card(bad_evidence_card)
+    assert exc_evidence.value.reason == "invalid_evidence_digests"
+    assert exc_evidence.value.invariant == "AACA-I9"
+
+    bad_proof_card = replace(
+        base_card,
+        evidence_digests=(HEX_A,),
+        formal_proof_digest=bad_hex64,
+    )
+    with pytest.raises(AlgorithmCardError) as exc_proof:
+        validate_algorithm_card(bad_proof_card)
+    assert exc_proof.value.reason == "invalid_formal_proof_digest"
+    assert exc_proof.value.invariant == "AACA-I9"
