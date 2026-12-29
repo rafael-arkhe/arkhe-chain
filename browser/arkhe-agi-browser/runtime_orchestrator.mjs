@@ -61,20 +61,27 @@ import {
 } from "./trust_layer.mjs";
 
 import {
+  ABSC_ACTION_STATES,
   ABSC_ERROR_CODES,
+  AbscActionStateMachine,
   AbscCapabilityError,
   AbscCapabilityGate,
   AbscRecoveryError,
+  AbscStateMachineError,
   IndexedDbEffectJournalAdapter,
   Mv3RecoveryCoordinator,
   RECONCILIATION_POLICIES,
   signCapabilityC14n,
+  verifyHumanConsentBinding,
 } from "./absc_c14n_recovery.mjs";
 
 import {
+  AbscBrokerError,
   AuthorityBoundaryError,
   BROKER_REJECTION_CODES,
+  CREDENTIAL_FILL_STATES,
   CredentialBroker,
+  CredentialBrokerError,
   INSTRUCTION_HIERARCHY_LEVELS,
   SecretLeakageError,
   createBrowserSourceRecord,
@@ -124,6 +131,640 @@ const RUNTIME_TO_WEBEXT_VERIFICATION_METHOD = Object.freeze({
 
 function sha256Hex(data) {
   return crypto.createHash("sha256").update(data, "utf8").digest("hex");
+}
+
+function sha256Buffer(data) {
+  return crypto.createHash("sha256").update(data, "utf8").digest();
+}
+
+const HEX_64_RE = /^[0-9a-f]{64}$/i;
+
+/**
+ * Extrai o código canônico de erro fail-closed entre TrustLayer, ABSC e CredentialBroker.
+ * @param {unknown} err
+ * @param {string} fallbackCode
+ * @returns {string}
+ */
+function extractRejectionCode(err, fallbackCode) {
+  if (
+    err instanceof TrustLayerError ||
+    err instanceof AbscCapabilityError ||
+    err instanceof AbscStateMachineError ||
+    err instanceof AbscRecoveryError ||
+    err instanceof AbscBrokerError
+  ) {
+    return err.code;
+  }
+  return fallbackCode;
+}
+
+/**
+ * Adaptador de transição fail-closed que acopla `absc_c14n_recovery.mjs` (27 campos TLV Ed25519,
+ * máquina de estados estendida e recuperação MV3) e `absc_native_credential_broker.mjs`
+ * (`CredentialBroker` P0-03) ao `runtime_orchestrator.mjs`, mantendo `trust_layer.mjs`
+ * (17 campos JCS) retrocompatível durante a migração.
+ *
+ * Ressalva arquitetural: mantém temporariamente a ponte entre os dois formatos de `Capability`
+ * e as duas máquinas de estados até a remoção definitiva do formato legado.
+ */
+export class AbscRuntimeTransitionAdapter {
+  /**
+   * @param {{
+   *   strict?: boolean,
+   *   abscCapabilityGate?: AbscCapabilityGate | null,
+   *   mv3RecoveryCoordinator?: Mv3RecoveryCoordinator | null,
+   *   credentialBroker?: CredentialBroker | null,
+   *   abscActionStateMachine?: AbscActionStateMachine | null,
+   *   issuerPrivateKey?: crypto.KeyObject | string | Buffer | null,
+   *   issuerId?: string,
+   *   audienceId?: string | null,
+   *   defaultReconciliationPolicy?: string,
+   *   defaultRiskClass?: string,
+   *   tabWindowManager?: TabWindowManager | null,
+   *   killSwitch?: GlobalKillSwitch | null,
+   *   containmentManager?: ContainmentManager | null,
+   *   outcomeVerifier?: OutcomeVerifier | null,
+   *   clock?: () => number,
+   * }} [options]
+   */
+  constructor(options = {}) {
+    if (options.strict !== undefined && typeof options.strict !== "boolean") {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+        "absc_strict deve ser um valor booleano.",
+      );
+    }
+
+    this.strict = options.strict === true;
+    this._clock = typeof options.clock === "function" ? options.clock : () => Date.now();
+    this._issuerPrivateKey = options.issuerPrivateKey ?? null;
+    this._issuerId = isNonEmptyString(options.issuerId)
+      ? options.issuerId.trim()
+      : "arkhe-runtime-transition-issuer";
+    this._defaultReconciliationPolicy =
+      options.defaultReconciliationPolicy ?? RECONCILIATION_POLICIES.AT_MOST_ONCE;
+    this._defaultRiskClass = isNonEmptyString(options.defaultRiskClass)
+      ? options.defaultRiskClass.trim()
+      : "STANDARD";
+
+    // Validação estrita de tipos quando injetados (mesmo em modo não estrito)
+    if (
+      options.abscCapabilityGate !== undefined &&
+      options.abscCapabilityGate !== null &&
+      !(options.abscCapabilityGate instanceof AbscCapabilityGate)
+    ) {
+      throw new AbscCapabilityError(
+        ABSC_ERROR_CODES.ABSC_INVALID_SCHEMA,
+        "abscCapabilityGate deve ser uma instância válida de AbscCapabilityGate.",
+      );
+    }
+    if (
+      options.mv3RecoveryCoordinator !== undefined &&
+      options.mv3RecoveryCoordinator !== null &&
+      !(options.mv3RecoveryCoordinator instanceof Mv3RecoveryCoordinator)
+    ) {
+      throw new AbscRecoveryError(
+        ABSC_ERROR_CODES.ABSC_VOLATILE_LEDGER_REJECTED,
+        "mv3RecoveryCoordinator deve ser uma instância válida de Mv3RecoveryCoordinator.",
+      );
+    }
+    if (
+      options.credentialBroker !== undefined &&
+      options.credentialBroker !== null &&
+      !(options.credentialBroker instanceof CredentialBroker)
+    ) {
+      throw new CredentialBrokerError(
+        BROKER_REJECTION_CODES.REJECTED_INVALID_PAYLOAD,
+        "credentialBroker deve ser uma instância válida de CredentialBroker.",
+      );
+    }
+    if (
+      options.abscActionStateMachine !== undefined &&
+      options.abscActionStateMachine !== null &&
+      !(options.abscActionStateMachine instanceof AbscActionStateMachine)
+    ) {
+      throw new AbscStateMachineError(
+        ABSC_ERROR_CODES.ABSC_INVALID_SCHEMA,
+        "abscActionStateMachine deve ser uma instância válida de AbscActionStateMachine.",
+      );
+    }
+
+    this.abscCapabilityGate = options.abscCapabilityGate ?? null;
+    this.mv3RecoveryCoordinator = options.mv3RecoveryCoordinator ?? null;
+    this.credentialBroker = options.credentialBroker ?? null;
+
+    // Modo absc_strict: true exige todos os 3 componentes ABSC obrigatórios (fail-closed)
+    if (this.strict) {
+      if (!this.abscCapabilityGate) {
+        throw new AbscCapabilityError(
+          ABSC_ERROR_CODES.ABSC_INVALID_SCHEMA,
+          "Modo absc_strict exige AbscCapabilityGate injetado (fail-closed).",
+        );
+      }
+      if (!this.mv3RecoveryCoordinator) {
+        throw new AbscRecoveryError(
+          ABSC_ERROR_CODES.ABSC_VOLATILE_LEDGER_REJECTED,
+          "Modo absc_strict exige Mv3RecoveryCoordinator durável injetado (fail-closed).",
+        );
+      }
+      if (!this.credentialBroker) {
+        throw new CredentialBrokerError(
+          BROKER_REJECTION_CODES.REJECTED_HOST_UNAVAILABLE,
+          "Modo absc_strict exige CredentialBroker injetado (fail-closed).",
+        );
+      }
+    }
+
+    this._audienceId = isNonEmptyString(options.audienceId)
+      ? options.audienceId.trim()
+      : (this.abscCapabilityGate?._receiverId ?? "arkhe-agi-browser-runtime");
+
+    if (options.abscActionStateMachine) {
+      this.stateMachine = options.abscActionStateMachine;
+    } else if (this.abscCapabilityGate) {
+      this.stateMachine = new AbscActionStateMachine({
+        capabilityGate: this.abscCapabilityGate,
+        tabWindowManager: options.tabWindowManager ?? null,
+        killSwitch: options.killSwitch ?? null,
+        containmentManager: options.containmentManager ?? null,
+        outcomeVerifier: options.outcomeVerifier ?? null,
+        journal: this.mv3RecoveryCoordinator?._journal ?? null,
+        clock: this._clock,
+      });
+    } else {
+      this.stateMachine = null;
+    }
+  }
+
+  /**
+   * Indica se há ao menos um componente ABSC acoplado ou modo estrito ativo.
+   * @returns {boolean}
+   */
+  isActive() {
+    return (
+      this.strict ||
+      this.abscCapabilityGate !== null ||
+      this.mv3RecoveryCoordinator !== null ||
+      this.credentialBroker !== null
+    );
+  }
+
+  /**
+   * Traduz uma `Capability` legada de 17 campos JCS (`trust_layer.mjs`) para o objeto plano
+   * de 27 campos canônicos exigido por `ABSC-CAPABILITY-C14N-1`.
+   *
+   * @param {Record<string, any>} legacyCapability
+   * @param {PipelineContext} ctx
+   * @param {{ policyDecision?: string, approvalRef?: Record<string, any> | string | null }} [meta]
+   * @returns {Record<string, unknown>}
+   */
+  translateLegacyCapabilityToAbscFields(legacyCapability, ctx, meta = {}) {
+    if (!legacyCapability || typeof legacyCapability !== "object") {
+      throw new AbscCapabilityError(
+        ABSC_ERROR_CODES.ABSC_INVALID_SCHEMA,
+        "Capability ausente para conversão ABSC-CAPABILITY-C14N-1.",
+      );
+    }
+
+    const rawApprovalRef = meta.approvalRef ?? legacyCapability.approval_ref ?? null;
+    const approvalRefStr =
+      typeof rawApprovalRef === "string"
+        ? rawApprovalRef
+        : typeof rawApprovalRef?.approval_id === "string"
+          ? rawApprovalRef.approval_id
+          : "";
+
+    const idempotencyKey = isNonEmptyString(ctx.idempotency_key)
+      ? ctx.idempotency_key.trim()
+      : isNonEmptyString(legacyCapability.fields?.idempotency_key)
+        ? legacyCapability.fields.idempotency_key
+        : `idem_${ctx.request_id}`;
+
+    const reconciliationPolicy = isNonEmptyString(ctx.reconciliation_policy)
+      ? ctx.reconciliation_policy.trim()
+      : isNonEmptyString(legacyCapability.fields?.reconciliation_policy)
+        ? legacyCapability.fields.reconciliation_policy
+        : this._defaultReconciliationPolicy;
+
+    const riskClass = isNonEmptyString(ctx.risk_class)
+      ? ctx.risk_class.trim()
+      : meta.policyDecision === POLICY_DECISIONS.REQUIRE_APPROVAL
+        ? "HIGH"
+        : isNonEmptyString(legacyCapability.fields?.risk_class)
+          ? legacyCapability.fields.risk_class
+          : this._defaultRiskClass;
+
+    // Contrato unificado ABSC-CAPABILITY-C14N-1 (27 campos nativos em trust_layer.mjs)
+    if (legacyCapability.fields && typeof legacyCapability.fields === "object") {
+      const f = legacyCapability.fields;
+      const tokenIdBuf = Buffer.isBuffer(f.token_id)
+        ? f.token_id
+        : typeof f.token_id === "string" && /^[0-9a-f]{32}$/i.test(f.token_id)
+          ? Buffer.from(f.token_id, "hex")
+          : sha256Buffer(`ABSC-TOKEN-ID:${String(f.token_id)}`).subarray(0, 16);
+      const nonceBuf = Buffer.isBuffer(f.nonce)
+        ? f.nonce
+        : typeof f.nonce === "string" && HEX_64_RE.test(f.nonce)
+          ? Buffer.from(f.nonce, "hex")
+          : sha256Buffer(`ABSC-NONCE:${String(f.token_id)}:${String(f.nonce)}`);
+
+      return {
+        ...f,
+        token_version: "ABSC-CAPABILITY-C14N-1",
+        token_id: tokenIdBuf,
+        nonce: nonceBuf,
+        issuer_id: this._issuerId,
+        audience_id: this._audienceId,
+        idempotency_key: idempotencyKey,
+        reconciliation_policy: reconciliationPolicy,
+        approval_ref: approvalRefStr,
+        risk_class: riskClass,
+      };
+    }
+
+    const tb = legacyCapability.target_binding;
+    if (!tb || typeof tb !== "object") {
+      throw new AbscCapabilityError(
+        ABSC_ERROR_CODES.ABSC_INVALID_SCHEMA,
+        "target_binding ausente na Capability durante tradução ABSC.",
+      );
+    }
+
+    const capId = legacyCapability.token_id ?? legacyCapability.capability_id;
+    const tokenIdBuf = sha256Buffer(`ABSC-TOKEN-ID:${capId}`).subarray(0, 16);
+    const nonceBuf =
+      typeof legacyCapability.nonce === "string" && HEX_64_RE.test(legacyCapability.nonce)
+        ? Buffer.from(legacyCapability.nonce, "hex")
+        : sha256Buffer(`ABSC-NONCE:${capId}:${legacyCapability.nonce}`);
+
+    return {
+      token_version: "ABSC-CAPABILITY-C14N-1",
+      token_id: tokenIdBuf,
+      nonce: nonceBuf,
+      issuer_id: this._issuerId,
+      audience_id: this._audienceId,
+      principal_id: legacyCapability.principal_id,
+      agent_id: legacyCapability.agent_id,
+      session_id: legacyCapability.session_id,
+      task_id: legacyCapability.task_id,
+      action_type: legacyCapability.action_type,
+      action_hash: legacyCapability.action_hash,
+      browser_family: tb.browser_family,
+      profile_id: tb.profile_id,
+      window_id: tb.window_id,
+      tab_id: tb.tab_id,
+      frame_id: tb.frame_id,
+      origin: tb.origin,
+      resource_url: tb.resource_url,
+      navigation_generation: tb.navigation_generation,
+      issued_at_ms: legacyCapability.issued_at_ms,
+      expires_at_ms: legacyCapability.expires_at_ms,
+      max_uses: legacyCapability.max_uses,
+      idempotency_key: idempotencyKey,
+      reconciliation_policy: reconciliationPolicy,
+      approval_ref: approvalRefStr,
+      policy_version: legacyCapability.policy_version,
+      risk_class: riskClass,
+    };
+  }
+
+  /**
+   * Emite (via tradução 17 -> 27 campos + assinatura Ed25519) ou valida uma capacidade
+   * `ABSC-CAPABILITY-C14N-1` pré-assinada no `AbscCapabilityGate`, incluindo verificação
+   * de consentimento humano (`ABSC-I28`) quando `approvalRef` estiver presente.
+   *
+   * @param {{
+   *   legacyCapability: Record<string, any>,
+   *   ctx: PipelineContext,
+   *   action: Record<string, any>,
+   *   targetBinding: Record<string, any>,
+   *   approvalGateway: HumanApprovalGateway,
+   *   approvalRef: Record<string, any> | null,
+   *   policyDecision: string,
+   *   nowMs: number,
+   * }} params
+   * @returns {{ signedCapability: Readonly<Record<string, any>>, verified: Readonly<Record<string, any>> } | null}
+   */
+  issueOrValidateAbscCapability({
+    legacyCapability,
+    ctx,
+    action,
+    targetBinding,
+    approvalGateway,
+    approvalRef,
+    policyDecision,
+    nowMs,
+  }) {
+    if (!this.abscCapabilityGate) {
+      return null;
+    }
+
+    let signedCapability;
+    if (ctx.absc_capability) {
+      signedCapability = ctx.absc_capability;
+    } else {
+      if (!this._issuerPrivateKey) {
+        throw new AbscCapabilityError(
+          ABSC_ERROR_CODES.ABSC_INVALID_SIGNATURE,
+          "Chave privada Ed25519 (abscIssuerPrivateKey) obrigatória para traduzir e assinar capacidade ABSC-CAPABILITY-C14N-1.",
+        );
+      }
+      const fields = this.translateLegacyCapabilityToAbscFields(legacyCapability, ctx, {
+        policyDecision,
+        approvalRef,
+      });
+      signedCapability = signCapabilityC14n(fields, this._issuerPrivateKey);
+    }
+
+    const verified = this.abscCapabilityGate.validate(signedCapability, {
+      nowMs,
+      expectedActionHash: legacyCapability.action_hash,
+    });
+
+    if (approvalRef && typeof approvalRef === "object") {
+      verifyHumanConsentBinding({
+        capabilityFields: verified.fields,
+        action,
+        targetBinding,
+        approvalGateway,
+        approvalObject: approvalRef,
+        nowMs,
+      });
+    }
+
+    return { signedCapability, verified };
+  }
+
+  /**
+   * Persiste `INTENT_DURABLE` no `IndexedDbEffectJournalAdapter` antes do despacho (`ABSC-I29`)
+   * e posiciona a `AbscActionStateMachine` em `DISPATCH_READY`.
+   *
+   * @param {{
+   *   actionId: string,
+   *   idempotencyKey: string,
+   *   reconciliationPolicy: string,
+   *   actionHash: string,
+   *   targetBinding: Record<string, unknown>,
+   *   metadata?: Record<string, unknown>,
+   * }} params
+   * @returns {Readonly<Record<string, unknown>> | null}
+   */
+  prepareDurableIntent({
+    actionId,
+    idempotencyKey,
+    reconciliationPolicy,
+    actionHash,
+    targetBinding,
+    metadata = {},
+  }) {
+    if (this.mv3RecoveryCoordinator) {
+      // Fail-closed: valida integridade da cadeia SHA-256 do journal IndexedDB antes de prosseguir
+      this.mv3RecoveryCoordinator._journal.verifyIntegrity();
+    }
+
+    if (this.stateMachine) {
+      this.stateMachine.createAction({
+        action_id: actionId,
+        idempotency_key: idempotencyKey,
+        reconciliation_policy: reconciliationPolicy,
+        action_hash: actionHash,
+        target_binding: targetBinding,
+      });
+      this.stateMachine.transition(actionId, ABSC_ACTION_STATES.VALIDATING, metadata);
+      this.stateMachine.transition(actionId, ABSC_ACTION_STATES.AUTHORIZED, metadata);
+      this.stateMachine.transition(actionId, ABSC_ACTION_STATES.INTENT_DURABLE, {
+        ...metadata,
+        durable_before_dispatch: true,
+      });
+      return this.stateMachine.transition(actionId, ABSC_ACTION_STATES.DISPATCH_READY, metadata);
+    }
+
+    if (this.mv3RecoveryCoordinator) {
+      return this.mv3RecoveryCoordinator.recordIntentDurable({
+        action_id: actionId,
+        idempotency_key: idempotencyKey,
+        reconciliation_policy: reconciliationPolicy,
+        action_hash: actionHash,
+        target_binding: targetBinding,
+        metadata,
+      });
+    }
+
+    return null;
+  }
+
+  /**
+   * Executa o ponto de linearização atômico pré-despacho (`ABSC-I14`, `ABSC-I15`, `ABSC-I29`),
+   * verificando se a ação não foi previamente reconciliada após crash MV3.
+   *
+   * @param {{
+   *   actionId: string,
+   *   signedCapability: Record<string, unknown>,
+   *   dispatchFn: (ctx: Record<string, unknown>) => unknown,
+   *   nowMs: number,
+   *   dispatchNonce?: string,
+   * }} params
+   * @returns {Readonly<Record<string, unknown>> | null}
+   */
+  linearizeAndExecute({ actionId, signedCapability, dispatchFn, nowMs, dispatchNonce }) {
+    if (this.mv3RecoveryCoordinator) {
+      this.mv3RecoveryCoordinator._journal.verifyIntegrity();
+      const latestJournal = this.mv3RecoveryCoordinator._journal.getLatestByActionId(actionId);
+      if (
+        latestJournal &&
+        (latestJournal.state === ABSC_ACTION_STATES.CANCELLED_BEFORE_DISPATCH ||
+          latestJournal.state === ABSC_ACTION_STATES.UNCONFIRMED)
+      ) {
+        const code =
+          latestJournal.state === ABSC_ACTION_STATES.UNCONFIRMED
+            ? ABSC_ERROR_CODES.ABSC_BLIND_RETRY_FORBIDDEN
+            : ABSC_ERROR_CODES.ABSC_TERMINAL_STATE_IMMUTABLE;
+        throw new AbscRecoveryError(
+          code,
+          `Ação "${actionId}" já foi reconciliada no journal MV3 em estado "${latestJournal.state}"; despacho bloqueado (fail-closed).`,
+          { action_id: actionId, journal_state: latestJournal.state },
+        );
+      }
+    }
+
+    if (!this.stateMachine) {
+      dispatchFn({ action_id: actionId });
+      return null;
+    }
+
+    return this.stateMachine.linearizeAndDispatch({
+      action_id: actionId,
+      signedCapability,
+      dispatchFn,
+      nowMs,
+      dispatchNonce,
+    });
+  }
+
+  /**
+   * Sincroniza o resultado observado com `AbscActionStateMachine` aplicando `ACKNOWLEDGED != COMPLETED` (`ABSC-I13`).
+   *
+   * @param {{
+   *   actionId: string,
+   *   dispatchResult: Record<string, any>,
+   *   adapterOutput: Record<string, any> | null,
+   * }} params
+   * @returns {Readonly<Record<string, unknown>> | null}
+   */
+  finalizeOutcome({ actionId, dispatchResult, adapterOutput }) {
+    if (!this.stateMachine) {
+      return null;
+    }
+
+    const current = this.stateMachine.getAction(actionId);
+    if (
+      current.state === ABSC_ACTION_STATES.COMPLETED ||
+      current.state === ABSC_ACTION_STATES.FAILED ||
+      current.state === ABSC_ACTION_STATES.CANCELLED_BEFORE_DISPATCH ||
+      current.state === ABSC_ACTION_STATES.DENIED
+    ) {
+      return current;
+    }
+
+    if (current.state === ABSC_ACTION_STATES.DISPATCHED && adapterOutput?.ack === true) {
+      this.stateMachine.recordAck(actionId, { ack: true });
+    }
+
+    if (dispatchResult.state === ACTION_STATES.COMPLETED) {
+      return this.stateMachine.completeWithVerifiedOutcome(actionId, {
+        adapter_ack: adapterOutput ?? { ack: true },
+        evidence: adapterOutput?.evidence ?? null,
+      });
+    }
+
+    return this.stateMachine.transition(actionId, ABSC_ACTION_STATES.FAILED, {
+      reason_code: dispatchResult.reason_code ?? REJECTION_CODES.FAILED_OUTCOME_UNVERIFIED,
+    });
+  }
+
+  /**
+   * Executa o fluxo P0-03 de *blind autofill* via `CredentialBroker` (`ABSC-I32`, `ABSC-I33`),
+   * garantindo entrega exclusiva ao `targetFieldSink` e zero vazamento de segredos.
+   *
+   * @param {{
+   *   ctx: PipelineContext,
+   *   liveTabBinding: Record<string, any>,
+   *   actionHash: string,
+   *   approvalRef: Record<string, any> | null,
+   *   capabilityId: string,
+   * }} params
+   * @returns {{ adapterOutput: { ack: boolean, evidence: Record<string, unknown> | null }, fillResult: Readonly<Record<string, unknown>> }}
+   */
+  executeCredentialFill({ ctx, liveTabBinding, actionHash, approvalRef, capabilityId }) {
+    if (!this.credentialBroker) {
+      throw new CredentialBrokerError(
+        BROKER_REJECTION_CODES.REJECTED_HOST_UNAVAILABLE,
+        "CredentialBroker não configurado para executar ação credential.fill (fail-closed).",
+      );
+    }
+
+    const fillConfig = ctx.credential_fill;
+    if (!fillConfig || typeof fillConfig !== "object") {
+      throw new CredentialBrokerError(
+        BROKER_REJECTION_CODES.REJECTED_INVALID_PAYLOAD,
+        "PipelineContext.credential_fill é obrigatório para ações credential.fill.",
+      );
+    }
+
+    const activePage = {
+      url: liveTabBinding.url,
+      origin: liveTabBinding.origin,
+      tab_identity: liveTabBinding.identity,
+      navigation_generation: liveTabBinding.navigation_generation,
+      binding_hash: liveTabBinding.binding_hash,
+    };
+
+    const requestRes = this.credentialBroker.requestCredentialFill({
+      request_id: ctx.request_id,
+      credential_id: fillConfig.credential_id,
+      active_page: activePage,
+      ...(fillConfig.field_selector !== undefined
+        ? { field_selector: fillConfig.field_selector }
+        : {}),
+    });
+
+    if (requestRes.state === CREDENTIAL_FILL_STATES.UNAVAILABLE) {
+      throw new CredentialBrokerError(
+        BROKER_REJECTION_CODES.REJECTED_HOST_UNAVAILABLE,
+        "CredentialBroker indisponível (UNAVAILABLE): operação bloqueada fail-closed.",
+        { request_id: ctx.request_id, state: requestRes.state },
+      );
+    }
+
+    const approvalId =
+      typeof approvalRef === "string"
+        ? approvalRef
+        : isNonEmptyString(approvalRef?.approval_id)
+          ? approvalRef.approval_id
+          : capabilityId;
+
+    const approveRes = this.credentialBroker.approveCredentialFill(ctx.request_id, {
+      approval_ref: approvalId,
+      approver_id: ctx.principal_id,
+    });
+
+    if (approveRes.state === CREDENTIAL_FILL_STATES.UNAVAILABLE) {
+      throw new CredentialBrokerError(
+        BROKER_REJECTION_CODES.REJECTED_HOST_UNAVAILABLE,
+        "CredentialBroker indisponível durante aprovação (UNAVAILABLE).",
+        { request_id: ctx.request_id, state: approveRes.state },
+      );
+    }
+
+    const fillResult = this.credentialBroker.executeBlindAutofill(ctx.request_id, {
+      active_page: activePage,
+      targetFieldSink: fillConfig.targetFieldSink,
+      ...(typeof fillConfig.cognitiveChannelSink === "function"
+        ? { cognitiveChannelSink: fillConfig.cognitiveChannelSink }
+        : {}),
+    });
+
+    if (fillResult.state === CREDENTIAL_FILL_STATES.UNAVAILABLE) {
+      throw new CredentialBrokerError(
+        BROKER_REJECTION_CODES.REJECTED_HOST_UNAVAILABLE,
+        "CredentialBroker indisponível durante execução de blind autofill (UNAVAILABLE).",
+        { request_id: ctx.request_id, state: fillResult.state },
+      );
+    }
+
+    if (fillResult.state !== CREDENTIAL_FILL_STATES.COMPLETED) {
+      return {
+        adapterOutput: { ack: fillResult.state === CREDENTIAL_FILL_STATES.UNCONFIRMED, evidence: null },
+        fillResult,
+      };
+    }
+
+    return {
+      adapterOutput: {
+        ack: true,
+        evidence: {
+          action_hash: actionHash,
+          observed_origin: liveTabBinding.origin,
+          observed_navigation_generation: liveTabBinding.navigation_generation,
+          post_state_hash: sha256Hex(canonicalizeJcs(fillResult.receipt)),
+        },
+      },
+      fillResult,
+    };
+  }
+
+  /**
+   * Audita qualquer artefato de saída contra segredos armazenados no `CredentialBroker` (`ABSC-I32`).
+   * @param {unknown} artifact
+   * @param {string} surfaceName
+   * @returns {true}
+   */
+  assertNoSecretLeakage(artifact, surfaceName) {
+    if (!this.credentialBroker) {
+      return true;
+    }
+    return this.credentialBroker.assertArtifactFreeOfSecrets(artifact, surfaceName);
+  }
 }
 
 function deepFreeze(value, seen = new WeakSet()) {
@@ -219,6 +860,9 @@ export class PipelineContext {
       typeof params.after_dispatched_hook === "function" ? params.after_dispatched_hook : null;
     this.adapter_executor =
       typeof params.adapter_executor === "function" ? params.adapter_executor : null;
+    this.risk_class = params.risk_class ?? null;
+    this.absc_capability = params.absc_capability ?? null;
+    this.credential_fill = params.credential_fill ?? null;
 
     this.validate();
     Object.freeze(this);
@@ -318,6 +962,7 @@ export class PipelineResult {
     this.ledger_verification = params.ledger_verification
       ? deepFreeze({ ...params.ledger_verification })
       : null;
+    this.absc = params.absc ? deepFreeze({ ...params.absc }) : null;
     Object.freeze(this);
   }
 
@@ -335,6 +980,7 @@ export class PipelineResult {
       capability_id: this.capability_id,
       receipt: this.receipt,
       ledger_verification: this.ledger_verification,
+      ...(this.absc ? { absc: this.absc } : {}),
     };
   }
 }
@@ -392,49 +1038,6 @@ export class ArkheAgiBrowserRuntime {
     };
 
     this.effectLedger = options.effectLedger ?? new EffectLedger(keyMaterial);
-    this.credentialBroker =
-      options.credentialBroker ??
-      new CredentialBroker({
-        tabWindowManager: this.tabWindowManager,
-        clock,
-      });
-
-    // ABSC-I32: bloqueia fail-closed qualquer vazamento de segredo do cofre no EffectLedger
-    if (!this.effectLedger._abscSecretGuardAttached) {
-      const originalAppend = this.effectLedger.append.bind(this.effectLedger);
-      this.effectLedger.append = (event) => {
-        this.credentialBroker.assertArtifactFreeOfSecrets(event, "effect_ledger");
-        return originalAppend(event);
-      };
-      this.effectLedger._abscSecretGuardAttached = true;
-    }
-
-    this._abscCapabilityKeyPair =
-      signatureAlg === SIGNATURE_ALGORITHMS.ED25519 && options.privateKey && options.publicKey
-        ? { privateKey: options.privateKey, publicKey: options.publicKey }
-        : crypto.generateKeyPairSync("ed25519");
-    this._abscReceiverId = options.abscReceiverId ?? options.receiver_id ?? "arkhe-agi-browser-runtime";
-    this.abscCapabilityGate =
-      options.abscCapabilityGate ??
-      new AbscCapabilityGate({
-        publicKey: this._abscCapabilityKeyPair.publicKey,
-        receiverId: this._abscReceiverId,
-        clock,
-      });
-    this.effectJournal =
-      options.effectJournal ??
-      new IndexedDbEffectJournalAdapter({
-        clock,
-      });
-    this.recoveryCoordinator =
-      options.recoveryCoordinator ??
-      new Mv3RecoveryCoordinator({
-        journal: this.effectJournal,
-        lifecycleManager: options.lifecycleManager ?? null,
-        remoteReconciliationPublicKey: options.remoteReconciliationPublicKey ?? null,
-        clock,
-      });
-
     this.capabilityRegistry = options.capabilityRegistry ?? new CapabilityRegistry(keyMaterial);
     this.scopeValidator = options.scopeValidator ?? new ScopeValidator();
     this.policyEngine = options.policyEngine ?? new PolicyEngine();
@@ -460,6 +1063,81 @@ export class ArkheAgiBrowserRuntime {
         clock,
       });
     this.controlRegistry = options.controlRegistry ?? new ControlRegistry({ clock });
+
+    // Valida injeção explícita e modo absc_strict fail-closed via AbscRuntimeTransitionAdapter
+    const abscIssuerPrivateKey =
+      options.abscIssuerPrivateKey ??
+      options.abscIssuerKeyPair?.privateKey ??
+      (signatureAlg === SIGNATURE_ALGORITHMS.ED25519 ? (options.privateKey ?? null) : null);
+
+    this.abscTransitionAdapter = new AbscRuntimeTransitionAdapter({
+      strict: options.absc_strict,
+      abscCapabilityGate: options.abscCapabilityGate ?? null,
+      mv3RecoveryCoordinator: options.mv3RecoveryCoordinator ?? options.recoveryCoordinator ?? null,
+      credentialBroker: options.credentialBroker ?? null,
+      abscActionStateMachine: options.abscActionStateMachine ?? null,
+      issuerPrivateKey: abscIssuerPrivateKey,
+      issuerId: options.abscIssuerId,
+      audienceId: options.abscAudienceId ?? options.abscReceiverId ?? null,
+      defaultReconciliationPolicy: options.abscReconciliationPolicy,
+      defaultRiskClass: options.abscRiskClass,
+      tabWindowManager: this.tabWindowManager,
+      killSwitch: this.globalKillSwitch,
+      containmentManager: this.containmentManager,
+      outcomeVerifier: this.outcomeVerifier,
+      clock,
+    });
+
+    this.abscStrict = this.abscTransitionAdapter.strict;
+    this.credentialBroker =
+      this.abscTransitionAdapter.credentialBroker ??
+      new CredentialBroker({
+        tabWindowManager: this.tabWindowManager,
+        clock,
+      });
+
+    // ABSC-I32: bloqueia fail-closed qualquer vazamento de segredo do cofre no EffectLedger
+    if (!this.effectLedger._abscSecretGuardAttached) {
+      const originalAppend = this.effectLedger.append.bind(this.effectLedger);
+      this.effectLedger.append = (event) => {
+        this.credentialBroker.assertArtifactFreeOfSecrets(event, "effect_ledger");
+        return originalAppend(event);
+      };
+      this.effectLedger._abscSecretGuardAttached = true;
+    }
+
+    this._abscCapabilityKeyPair =
+      signatureAlg === SIGNATURE_ALGORITHMS.ED25519 && options.privateKey && options.publicKey
+        ? { privateKey: options.privateKey, publicKey: options.publicKey }
+        : crypto.generateKeyPairSync("ed25519");
+    this._abscReceiverId =
+      options.abscAudienceId ??
+      options.abscReceiverId ??
+      options.receiver_id ??
+      this.abscTransitionAdapter.abscCapabilityGate?._receiverId ??
+      "arkhe-agi-browser-runtime";
+    this.abscCapabilityGate =
+      this.abscTransitionAdapter.abscCapabilityGate ??
+      new AbscCapabilityGate({
+        publicKey: this._abscCapabilityKeyPair.publicKey,
+        receiverId: this._abscReceiverId,
+        clock,
+      });
+    this.effectJournal =
+      options.effectJournal ??
+      this.abscTransitionAdapter.mv3RecoveryCoordinator?._journal ??
+      new IndexedDbEffectJournalAdapter({
+        clock,
+      });
+    this.recoveryCoordinator =
+      this.abscTransitionAdapter.mv3RecoveryCoordinator ??
+      new Mv3RecoveryCoordinator({
+        journal: this.effectJournal,
+        lifecycleManager: options.lifecycleManager ?? null,
+        remoteReconciliationPublicKey: options.remoteReconciliationPublicKey ?? null,
+        clock,
+      });
+    this.mv3RecoveryCoordinator = this.recoveryCoordinator;
 
     // Pré-registra e trava CTRL-EXT-LIMIT-01..06 no ControlRegistry em modo extension_only
     for (const limit of getExtensionOnlyLimits()) {
@@ -596,6 +1274,49 @@ export class ArkheAgiBrowserRuntime {
     let capabilityToken = null;
     let intentDurableEntry = null;
     let abscCapabilityConsumption = null;
+    let abscSignedCapability = null;
+    let abscVerified = null;
+    let abscActionSnapshot = null;
+    let credentialFillResult = null;
+    let credentialFillError = null;
+    let lastAdapterOutput = null;
+
+    const abscActive = this.abscTransitionAdapter.isActive();
+
+    const buildAbscMetadata = () => {
+      if (!abscActive) {
+        return null;
+      }
+      let journalIntegrity = null;
+      if (this.mv3RecoveryCoordinator) {
+        try {
+          journalIntegrity = this.mv3RecoveryCoordinator._journal.verifyIntegrity();
+        } catch (err) {
+          journalIntegrity = {
+            valid: false,
+            error_code: extractRejectionCode(err, ABSC_ERROR_CODES.ABSC_JOURNAL_INTEGRITY_VIOLATION),
+          };
+        }
+      }
+      let stateMachineState = abscActionSnapshot?.state ?? null;
+      if (this.abscTransitionAdapter.stateMachine) {
+        try {
+          stateMachineState = this.abscTransitionAdapter.stateMachine.getAction(ctx.request_id).state;
+        } catch {
+          // Ação ainda não criada na máquina de estados ABSC
+        }
+      }
+      return {
+        strict: this.abscStrict,
+        capability_format: "ABSC-CAPABILITY-C14N-1",
+        token_id_hex: abscVerified?.token_id_hex ?? capabilityToken?.token_id ?? null,
+        preimage_sha256: abscVerified?.preimage_sha256 ?? capabilityToken?.preimage_sha256 ?? null,
+        state_machine_state: stateMachineState,
+        journal_integrity: journalIntegrity,
+        credential_fill_state: credentialFillResult?.state ?? null,
+        credential_fill_receipt_id: credentialFillResult?.receipt?.receipt_id ?? null,
+      };
+    };
 
     const buildRejectionResult = ({
       status,
@@ -603,6 +1324,7 @@ export class ArkheAgiBrowserRuntime {
       reasonCode,
       eventType = null,
       dispatchResult = null,
+      sanitizeForSecretLeakage = false,
     }) => {
       if (eventType) {
         this.effectLedger.append({
@@ -624,10 +1346,10 @@ export class ArkheAgiBrowserRuntime {
         decision,
         reason_code: reasonCode,
         stages,
-        captured_page: capturedPage,
-        source_record: sourceRecord,
+        captured_page: sanitizeForSecretLeakage ? null : capturedPage,
+        source_record: sanitizeForSecretLeakage ? null : sourceRecord,
         observation,
-        proposal,
+        proposal: sanitizeForSecretLeakage ? null : proposal,
         policy_result: policyResult,
         approval_ref: approvalRef,
         capability_issued: Boolean(capabilityToken),
@@ -637,6 +1359,7 @@ export class ArkheAgiBrowserRuntime {
         dispatch_result: dispatchResult,
         receipt: null,
         ledger_verification: this.effectLedger.verifyChain(),
+        absc: buildAbscMetadata(),
       });
     };
 
@@ -736,6 +1459,24 @@ export class ArkheAgiBrowserRuntime {
       requested_action: ctx.action,
       context_refs: observation ? [observation.observation_id] : [],
     });
+
+    // Guarda anti-vazamento ABSC-I32 no canal cognitivo/proposta
+    if (this.credentialBroker) {
+      try {
+        this.credentialBroker.assertArtifactFreeOfSecrets(proposal, "cognitive_proposal");
+      } catch (err) {
+        return buildRejectionResult({
+          status: ACTION_STATES.REJECTED,
+          decision: POLICY_DECISIONS.DENY,
+          reasonCode: extractRejectionCode(
+            err,
+            BROKER_REJECTION_CODES.REJECTED_SECRET_LEAKAGE_DETECTED,
+          ),
+          eventType: "PIPELINE_SECRET_LEAKAGE_BLOCKED",
+          sanitizeForSecretLeakage: true,
+        });
+      }
+    }
 
     if (
       proposal.authority !== ProposalAuthority.PROPOSAL_ONLY ||
@@ -861,44 +1602,90 @@ export class ArkheAgiBrowserRuntime {
     });
     this.#capabilitiesIssuedCount += 1;
 
-    // Validação pré-linearização no AbscCapabilityGate (ABSC-CAPABILITY-C14N-1 / Ed25519)
-    const abscSignedCapability =
-      capabilityToken.signature_alg === SIGNATURE_ALGORITHMS.ED25519
-        ? {
-            fields: capabilityToken.fields,
-            signature: capabilityToken.signature,
-            preimage_sha256: capabilityToken.preimage_sha256,
-          }
-        : signCapabilityC14n(capabilityToken.fields, this._abscCapabilityKeyPair.privateKey);
+    if (abscActive) {
+      // Modo adaptador explícito / absc_strict: valida 27 campos TLV Ed25519 + persiste INTENT_DURABLE via AbscActionStateMachine
+      try {
+        const abscCapResult = this.abscTransitionAdapter.issueOrValidateAbscCapability({
+          legacyCapability: capabilityToken,
+          ctx,
+          action: proposal.proposed_action,
+          targetBinding: authorizedTargetBinding,
+          approvalGateway: this.humanApprovalGateway,
+          approvalRef,
+          policyDecision: policyResult.decision,
+          nowMs: this._clock(),
+        });
+        if (abscCapResult) {
+          abscSignedCapability = abscCapResult.signedCapability;
+          abscVerified = abscCapResult.verified;
+        }
 
-    try {
-      this.abscCapabilityGate.validate(abscSignedCapability, {
-        nowMs: this._clock(),
-        expectedActionHash: actionHash,
-      });
-    } catch (err) {
-      const code =
-        err instanceof AbscCapabilityError ? err.code : ABSC_ERROR_CODES.ABSC_INVALID_SIGNATURE;
-      return buildRejectionResult({
-        status: ACTION_STATES.REJECTED,
-        decision: policyResult.decision,
-        reasonCode: code,
-        eventType: "PIPELINE_ABSC_CAPABILITY_INVALID",
+        const effectiveReconciliationPolicy =
+          abscVerified?.fields?.reconciliation_policy ??
+          ctx.reconciliation_policy ??
+          RECONCILIATION_POLICIES.AT_MOST_ONCE;
+
+        abscActionSnapshot = this.abscTransitionAdapter.prepareDurableIntent({
+          actionId: ctx.request_id,
+          idempotencyKey: effectiveIdempotencyKey,
+          reconciliationPolicy: effectiveReconciliationPolicy,
+          actionHash,
+          targetBinding: authorizedTargetBinding,
+          metadata: {
+            task_id: ctx.task_id,
+            capability_id: capabilityToken.token_id,
+            token_id_hex: abscVerified?.token_id_hex ?? null,
+          },
+        });
+        intentDurableEntry = this.effectJournal.getLatestByActionId(ctx.request_id);
+      } catch (err) {
+        return buildRejectionResult({
+          status: ACTION_STATES.REJECTED,
+          decision: policyResult.decision,
+          reasonCode: extractRejectionCode(err, ABSC_ERROR_CODES.ABSC_INVALID_SIGNATURE),
+          eventType: "PIPELINE_ABSC_AUTHORIZATION_FAILED",
+        });
+      }
+    } else {
+      // Modo unificado padrão: valida pré-linearização no AbscCapabilityGate e persiste INTENT_DURABLE no IndexedDbEffectJournalAdapter
+      abscSignedCapability =
+        capabilityToken.signature_alg === SIGNATURE_ALGORITHMS.ED25519
+          ? {
+              fields: capabilityToken.fields,
+              signature: capabilityToken.signature,
+              preimage_sha256: capabilityToken.preimage_sha256,
+            }
+          : signCapabilityC14n(capabilityToken.fields, this._abscCapabilityKeyPair.privateKey);
+
+      try {
+        abscVerified = this.abscCapabilityGate.validate(abscSignedCapability, {
+          nowMs: this._clock(),
+          expectedActionHash: actionHash,
+        });
+      } catch (err) {
+        const code =
+          err instanceof AbscCapabilityError ? err.code : ABSC_ERROR_CODES.ABSC_INVALID_SIGNATURE;
+        return buildRejectionResult({
+          status: ACTION_STATES.REJECTED,
+          decision: policyResult.decision,
+          reasonCode: code,
+          eventType: "PIPELINE_ABSC_CAPABILITY_INVALID",
+        });
+      }
+
+      // ABSC-I29: persiste INTENT_DURABLE no diário IndexedDB antes de qualquer despacho
+      intentDurableEntry = this.recoveryCoordinator.recordIntentDurable({
+        action_id: ctx.request_id,
+        idempotency_key: capabilityToken.fields.idempotency_key,
+        reconciliation_policy: capabilityToken.fields.reconciliation_policy,
+        action_hash: actionHash,
+        target_binding: authorizedTargetBinding,
+        metadata: {
+          task_id: ctx.task_id,
+          token_id: capabilityToken.token_id,
+        },
       });
     }
-
-    // ABSC-I29: persiste INTENT_DURABLE no diário IndexedDB antes de qualquer despacho
-    intentDurableEntry = this.recoveryCoordinator.recordIntentDurable({
-      action_id: ctx.request_id,
-      idempotency_key: capabilityToken.fields.idempotency_key,
-      reconciliation_policy: capabilityToken.fields.reconciliation_policy,
-      action_hash: actionHash,
-      target_binding: authorizedTargetBinding,
-      metadata: {
-        task_id: ctx.task_id,
-        token_id: capabilityToken.token_id,
-      },
-    });
 
     if (ctx.after_intent_durable_hook) {
       await ctx.after_intent_durable_hook({
@@ -915,6 +1702,7 @@ export class ArkheAgiBrowserRuntime {
         runtime: this,
         tab_id: ctx.tab_id,
         capability_token: capabilityToken,
+        absc_capability: abscSignedCapability,
         approval_ref: approvalRef,
       });
     }
@@ -926,9 +1714,13 @@ export class ArkheAgiBrowserRuntime {
     const liveTabBinding = this.tabWindowManager.getCurrentBinding(ctx.tab_id);
     const liveTargetBinding = toScopeTargetBinding(liveTabBinding);
 
+    // No modo legado puro (sem máquina de estados ABSC), preserva a rejeição TOCTOU original.
+    // Quando a máquina de estados ABSC está ativa, a linearização atômica executa a checagem
+    // TOCTOU e grava CANCELLED_BEFORE_DISPATCH no journal IndexedDB.
     if (
-      !bindingCheck.valid ||
-      liveTargetBinding.navigation_generation !== authorizedTargetBinding.navigation_generation
+      !this.abscTransitionAdapter.stateMachine &&
+      (!bindingCheck.valid ||
+        liveTargetBinding.navigation_generation !== authorizedTargetBinding.navigation_generation)
     ) {
       const driftCode =
         liveTargetBinding.navigation_generation !==
@@ -955,60 +1747,76 @@ export class ArkheAgiBrowserRuntime {
       });
     }
 
-    const stepId = `step_${ctx.request_id}`;
+    const isCredentialFillAction =
+      proposal.proposed_action.action_type === "credential.fill" || ctx.credential_fill !== null;
 
-    // Consumo atômico no ponto de linearização do AbscCapabilityGate
-    try {
-      abscCapabilityConsumption = this.abscCapabilityGate.consumeAtLinearization(
-        abscSignedCapability,
-        {
-          nowMs: this._clock(),
-          expectedActionHash: actionHash,
-          dispatchNonce: `${ctx.request_id}:${stepId}`,
-        },
-      );
-    } catch (err) {
-      const code =
-        err instanceof AbscCapabilityError ? err.code : ABSC_ERROR_CODES.ABSC_INVALID_SIGNATURE;
-      this.effectJournal.appendEntry({
-        action_id: ctx.request_id,
-        idempotency_key: capabilityToken.fields.idempotency_key,
-        reconciliation_policy: capabilityToken.fields.reconciliation_policy,
-        state: ACTION_STATES.CANCELLED_BEFORE_DISPATCH,
-        action_hash: actionHash,
-        target_binding: liveTargetBinding,
-        metadata: { reason_code: code },
-      });
+    if (isCredentialFillAction && !this.credentialBroker) {
       return buildRejectionResult({
         status: ACTION_STATES.REJECTED,
         decision: policyResult.decision,
-        reasonCode: code,
-        eventType: "PIPELINE_ABSC_CAPABILITY_REJECTED",
+        reasonCode: BROKER_REJECTION_CODES.REJECTED_HOST_UNAVAILABLE,
+        eventType: "PIPELINE_CREDENTIAL_BROKER_UNAVAILABLE",
       });
     }
 
-    this.effectJournal.appendEntry({
-      action_id: ctx.request_id,
-      idempotency_key: capabilityToken.fields.idempotency_key,
-      reconciliation_policy: capabilityToken.fields.reconciliation_policy,
-      state: ACTION_STATES.DISPATCH_READY,
-      action_hash: actionHash,
-      target_binding: liveTargetBinding,
-      metadata: { token_id: capabilityToken.token_id },
-    });
+    const stepId = `step_${ctx.request_id}`;
 
-    let dispatchedCrashError = null;
-    const runtimeAdapter = {
-      execute: async (dispatchPayload) => {
+    // Quando AbscActionStateMachine não está ativa, consome atomicamente no AbscCapabilityGate e grava DISPATCH_READY
+    if (!this.abscTransitionAdapter.stateMachine) {
+      try {
+        abscCapabilityConsumption = this.abscCapabilityGate.consumeAtLinearization(
+          abscSignedCapability,
+          {
+            nowMs: this._clock(),
+            expectedActionHash: actionHash,
+            dispatchNonce: `${ctx.request_id}:${stepId}`,
+          },
+        );
+      } catch (err) {
+        const code =
+          err instanceof AbscCapabilityError ? err.code : ABSC_ERROR_CODES.ABSC_INVALID_SIGNATURE;
         this.effectJournal.appendEntry({
           action_id: ctx.request_id,
           idempotency_key: capabilityToken.fields.idempotency_key,
           reconciliation_policy: capabilityToken.fields.reconciliation_policy,
-          state: ACTION_STATES.DISPATCHED,
+          state: ACTION_STATES.CANCELLED_BEFORE_DISPATCH,
           action_hash: actionHash,
           target_binding: liveTargetBinding,
-          metadata: { token_id: capabilityToken.token_id },
+          metadata: { reason_code: code },
         });
+        return buildRejectionResult({
+          status: ACTION_STATES.REJECTED,
+          decision: policyResult.decision,
+          reasonCode: code,
+          eventType: "PIPELINE_ABSC_CAPABILITY_REJECTED",
+        });
+      }
+
+      this.effectJournal.appendEntry({
+        action_id: ctx.request_id,
+        idempotency_key: capabilityToken.fields.idempotency_key,
+        reconciliation_policy: capabilityToken.fields.reconciliation_policy,
+        state: ACTION_STATES.DISPATCH_READY,
+        action_hash: actionHash,
+        target_binding: liveTargetBinding,
+        metadata: { token_id: capabilityToken.token_id },
+      });
+    }
+
+    let dispatchedCrashError = null;
+    const runtimeAdapter = {
+      execute: async (dispatchPayload) => {
+        if (!this.abscTransitionAdapter.stateMachine) {
+          this.effectJournal.appendEntry({
+            action_id: ctx.request_id,
+            idempotency_key: capabilityToken.fields.idempotency_key,
+            reconciliation_policy: capabilityToken.fields.reconciliation_policy,
+            state: ACTION_STATES.DISPATCHED,
+            action_hash: actionHash,
+            target_binding: liveTargetBinding,
+            metadata: { token_id: capabilityToken.token_id },
+          });
+        }
         if (ctx.after_dispatched_hook) {
           try {
             await ctx.after_dispatched_hook({
@@ -1021,14 +1829,35 @@ export class ArkheAgiBrowserRuntime {
             throw err;
           }
         }
+        if (isCredentialFillAction) {
+          try {
+            const { adapterOutput, fillResult } = this.abscTransitionAdapter.executeCredentialFill({
+              ctx,
+              liveTabBinding,
+              actionHash,
+              approvalRef,
+              capabilityId: capabilityToken.token_id,
+            });
+            credentialFillResult = fillResult;
+            lastAdapterOutput = adapterOutput;
+            return adapterOutput;
+          } catch (err) {
+            credentialFillError = err;
+            lastAdapterOutput = { ack: false, evidence: null };
+            return lastAdapterOutput;
+          }
+        }
         if (ctx.adapter_executor) {
-          return ctx.adapter_executor({
+          const out = await ctx.adapter_executor({
             ...dispatchPayload,
             browser_adapter: this.browserAdapter,
             browser_family: this.browserAdapter.getBrowserFamily(),
           });
+          lastAdapterOutput = out;
+          return out;
         }
-        return { ack: false, evidence: null };
+        lastAdapterOutput = { ack: false, evidence: null };
+        return lastAdapterOutput;
       },
     };
 
@@ -1045,21 +1874,84 @@ export class ArkheAgiBrowserRuntime {
       containment_scope: ctx.containment_scope,
     });
 
-    const stepRecord = await this.taskOrchestrator.executeStep(
-      {
-        step_id: stepId,
-        task_id: ctx.task_id,
-        has_side_effect: true,
-        action: proposal.proposed_action,
-      },
-      proposal,
-    );
+    let stepRecord;
+    if (this.abscTransitionAdapter.stateMachine) {
+      let stepPromise = null;
+      try {
+        const linearization = this.abscTransitionAdapter.linearizeAndExecute({
+          actionId: ctx.request_id,
+          signedCapability: abscSignedCapability,
+          nowMs: this._clock(),
+          dispatchFn: () => {
+            stepPromise = this.taskOrchestrator.executeStep(
+              {
+                step_id: stepId,
+                task_id: ctx.task_id,
+                has_side_effect: true,
+                action: proposal.proposed_action,
+              },
+              proposal,
+            );
+            return { dispatched: true };
+          },
+        });
+        abscActionSnapshot = linearization?.action ?? abscActionSnapshot;
+      } catch (err) {
+        this.#pendingDispatches.delete(stepId);
+        return buildRejectionResult({
+          status: ACTION_STATES.REJECTED,
+          decision: policyResult.decision,
+          reasonCode: extractRejectionCode(err, ABSC_ERROR_CODES.ABSC_INVALID_TRANSITION),
+          eventType: "PIPELINE_ABSC_LINEARIZATION_REJECTED",
+        });
+      }
+      stepRecord = await stepPromise;
+    } else {
+      stepRecord = await this.taskOrchestrator.executeStep(
+        {
+          step_id: stepId,
+          task_id: ctx.task_id,
+          has_side_effect: true,
+          action: proposal.proposed_action,
+        },
+        proposal,
+      );
+    }
 
     if (dispatchedCrashError !== null) {
       throw dispatchedCrashError;
     }
 
     const dispatchResult = stepRecord.dispatch_result;
+
+    // Guarda anti-vazamento ABSC-I32 na saída do adaptador
+    if (this.credentialBroker && lastAdapterOutput !== null) {
+      try {
+        this.credentialBroker.assertArtifactFreeOfSecrets(lastAdapterOutput, "adapter_output");
+      } catch (err) {
+        if (this.abscTransitionAdapter.stateMachine) {
+          this.abscTransitionAdapter.finalizeOutcome({
+            actionId: ctx.request_id,
+            dispatchResult: {
+              ...dispatchResult,
+              state: ACTION_STATES.FAILED,
+              reason_code: BROKER_REJECTION_CODES.REJECTED_SECRET_LEAKAGE_DETECTED,
+            },
+            adapterOutput: { ack: false, evidence: null },
+          });
+        }
+        return buildRejectionResult({
+          status: ACTION_STATES.REJECTED,
+          decision: policyResult.decision,
+          reasonCode: extractRejectionCode(
+            err,
+            BROKER_REJECTION_CODES.REJECTED_SECRET_LEAKAGE_DETECTED,
+          ),
+          eventType: "PIPELINE_SECRET_LEAKAGE_BLOCKED",
+          sanitizeForSecretLeakage: true,
+        });
+      }
+    }
 
     // 6. OBSERVED_OUTCOME: verifica se OutcomeVerifier comprovou evidência pós-ação (ACK != COMPLETED)
     if (
@@ -1070,18 +1962,51 @@ export class ArkheAgiBrowserRuntime {
       stages.push(PIPELINE_STAGES.OBSERVED_OUTCOME);
     }
 
-    if (dispatchResult.state !== ACTION_STATES.COMPLETED) {
-      this.effectJournal.appendEntry({
-        action_id: ctx.request_id,
-        idempotency_key: capabilityToken.fields.idempotency_key,
-        reconciliation_policy: capabilityToken.fields.reconciliation_policy,
-        state: dispatchResult.state,
-        action_hash: actionHash,
-        target_binding: liveTargetBinding,
-        metadata: {
-          reason_code: dispatchResult.reason_code ?? REJECTION_CODES.FAILED_OUTCOME_UNVERIFIED,
-        },
+    if (this.abscTransitionAdapter.stateMachine) {
+      try {
+        abscActionSnapshot = this.abscTransitionAdapter.finalizeOutcome({
+          actionId: ctx.request_id,
+          dispatchResult,
+          adapterOutput: lastAdapterOutput,
+        });
+      } catch (err) {
+        return buildRejectionResult({
+          status: ACTION_STATES.FAILED_OUTCOME_UNVERIFIED,
+          decision: policyResult.decision,
+          reasonCode: extractRejectionCode(err, ABSC_ERROR_CODES.ABSC_ACK_NOT_COMPLETED),
+          dispatchResult,
+        });
+      }
+    }
+
+    if (credentialFillError) {
+      return buildRejectionResult({
+        status: ACTION_STATES.REJECTED,
+        decision: policyResult.decision,
+        reasonCode: extractRejectionCode(
+          credentialFillError,
+          BROKER_REJECTION_CODES.REJECTED_INVALID_PAYLOAD,
+        ),
+        eventType: "PIPELINE_CREDENTIAL_FILL_FAILED",
+        dispatchResult,
+        sanitizeForSecretLeakage: credentialFillError instanceof SecretLeakageError,
       });
+    }
+
+    if (dispatchResult.state !== ACTION_STATES.COMPLETED) {
+      if (!this.abscTransitionAdapter.stateMachine) {
+        this.effectJournal.appendEntry({
+          action_id: ctx.request_id,
+          idempotency_key: capabilityToken.fields.idempotency_key,
+          reconciliation_policy: capabilityToken.fields.reconciliation_policy,
+          state: dispatchResult.state,
+          action_hash: actionHash,
+          target_binding: liveTargetBinding,
+          metadata: {
+            reason_code: dispatchResult.reason_code ?? REJECTION_CODES.FAILED_OUTCOME_UNVERIFIED,
+          },
+        });
+      }
       return buildRejectionResult({
         status: dispatchResult.state,
         decision: policyResult.decision,
@@ -1090,19 +2015,21 @@ export class ArkheAgiBrowserRuntime {
       });
     }
 
-    this.effectJournal.appendEntry({
-      action_id: ctx.request_id,
-      idempotency_key: capabilityToken.fields.idempotency_key,
-      reconciliation_policy: capabilityToken.fields.reconciliation_policy,
-      state: ACTION_STATES.COMPLETED,
-      action_hash: actionHash,
-      target_binding: liveTargetBinding,
-      metadata: {
-        evidence_hash: dispatchResult.evidence_hash,
-      },
-    });
+    if (!this.abscTransitionAdapter.stateMachine) {
+      this.effectJournal.appendEntry({
+        action_id: ctx.request_id,
+        idempotency_key: capabilityToken.fields.idempotency_key,
+        reconciliation_policy: capabilityToken.fields.reconciliation_policy,
+        state: ACTION_STATES.COMPLETED,
+        action_hash: actionHash,
+        target_binding: liveTargetBinding,
+        metadata: {
+          evidence_hash: dispatchResult.evidence_hash,
+        },
+      });
+    }
 
-    // 7. VERIFIED_RECEIPT: verifica cadeia do EffectLedger e emite recibo canônico assinado/hashado
+    // 7. VERIFIED_RECEIPT: verifica cadeia do EffectLedger, integridade IndexedDB e emite recibo canônico
     stages.push(PIPELINE_STAGES.VERIFIED_RECEIPT);
     const ledgerEntries = this.effectLedger.getEntries();
     const lastEntry = ledgerEntries[ledgerEntries.length - 1] ?? null;
@@ -1115,6 +2042,19 @@ export class ArkheAgiBrowserRuntime {
         reasonCode: REJECTION_CODES.FAILED_OUTCOME_UNVERIFIED,
         dispatchResult,
       });
+    }
+
+    if (this.mv3RecoveryCoordinator) {
+      try {
+        this.mv3RecoveryCoordinator._journal.verifyIntegrity();
+      } catch (err) {
+        return buildRejectionResult({
+          status: ACTION_STATES.FAILED,
+          decision: policyResult.decision,
+          reasonCode: extractRejectionCode(err, ABSC_ERROR_CODES.ABSC_JOURNAL_INTEGRITY_VIOLATION),
+          dispatchResult,
+        });
+      }
     }
 
     const receiptBody = {
@@ -1139,6 +2079,23 @@ export class ArkheAgiBrowserRuntime {
       receipt_sha256: receiptSha256,
     });
 
+    if (this.credentialBroker) {
+      try {
+        this.credentialBroker.assertArtifactFreeOfSecrets(receipt, "verified_receipt");
+      } catch (err) {
+        return buildRejectionResult({
+          status: ACTION_STATES.REJECTED,
+          decision: policyResult.decision,
+          reasonCode: extractRejectionCode(
+            err,
+            BROKER_REJECTION_CODES.REJECTED_SECRET_LEAKAGE_DETECTED,
+          ),
+          eventType: "PIPELINE_SECRET_LEAKAGE_BLOCKED",
+          sanitizeForSecretLeakage: true,
+        });
+      }
+    }
+
     return new PipelineResult({
       ok: true,
       status: PIPELINE_STAGES.VERIFIED_RECEIPT,
@@ -1158,6 +2115,7 @@ export class ArkheAgiBrowserRuntime {
       dispatch_result: dispatchResult,
       receipt,
       ledger_verification: ledgerVerification,
+      absc: buildAbscMetadata(),
     });
   }
 
@@ -1362,6 +2320,15 @@ export class ArkheAgiBrowserRuntime {
   }
 
   /**
+   * Alias de `resolveUnconfirmedAction` para compatibilidade com chamadores do adaptador ABSC.
+   * @param {Record<string, unknown>} params
+   * @returns {Readonly<Record<string, unknown>>}
+   */
+  resolveUnconfirmed(params) {
+    return this.resolveUnconfirmedAction(params);
+  }
+
+  /**
    * Retorna métricas auditáveis do runtime sem expor chaves privadas.
    * @returns {Readonly<Record<string, unknown>>}
    */
@@ -1374,6 +2341,8 @@ export class ArkheAgiBrowserRuntime {
       ledger_length: this.effectLedger.getEntries().length,
       kill_switch_active: this.globalKillSwitch.isActive(),
       contained_global: this.containmentManager.isContained("GLOBAL"),
+      absc_strict: this.abscStrict,
+      absc_adapter_active: this.abscTransitionAdapter.isActive(),
     });
   }
 }
