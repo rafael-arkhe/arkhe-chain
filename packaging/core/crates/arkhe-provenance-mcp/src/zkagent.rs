@@ -61,17 +61,11 @@ pub fn parse_zkagent_bundle_bytes(bytes: &[u8]) -> Result<ZkAgentBundle, String>
     }
     let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(bytes)
         .map_err(|err| format!("FAIL_CLOSED: falha ao ler pacote .zkagent: {err}"))?;
-    match serde_json::from_slice::<ZkAgentBundle>(bytes) {
-        Ok(bundle) => Ok(bundle),
-        Err(err) => {
-            if value.get("schema").and_then(serde_json::Value::as_str)
-                == Some(ZKAGENT_ENVELOPE_SCHEMA)
-            {
-                return Err(canonical_zkagent_v1_rejection_message());
-            }
-            Err(format!("falha ao ler pacote .zkagent: {err}"))
-        }
+    if value.get("schema").and_then(serde_json::Value::as_str) == Some(ZKAGENT_ENVELOPE_SCHEMA) {
+        return Err(canonical_zkagent_v1_rejection_message());
     }
+    serde_json::from_value::<ZkAgentBundle>(value)
+        .map_err(|err| format!("falha ao ler pacote .zkagent: {err}"))
 }
 
 /// Entrada tipada resultante do despacho estrito de um arquivo `.zkagent` pelo CLI
@@ -483,16 +477,15 @@ pub fn parse_zkagent_input(bytes: &[u8]) -> Result<ZkAgentInput, String> {
         return Ok(ZkAgentInput::CanonicalWire(Box::new(package)));
     }
 
-    let value: serde_json::Value = arkhe_verify_core::parse_json_value_no_duplicate_keys(bytes)
-        .map_err(|err| {
-            format!(
-                "FAIL_CLOSED: payload `.zkagent` não inicia com prefixo mágico `ARKHE:ZKAGENT:v1` nem contém JSON válido: {err}"
-            )
-        })?;
+    let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(bytes).map_err(|err| {
+        format!(
+            "FAIL_CLOSED: payload `.zkagent` não inicia com prefixo mágico `ARKHE:ZKAGENT:v1` nem contém JSON válido (F0.1): {err}"
+        )
+    })?;
 
     match value.get("schema").and_then(serde_json::Value::as_str) {
         Some(ZKAGENT_BUNDLE_SCHEMA) => {
-            let bundle: ZkAgentBundle = serde_json::from_slice(bytes).map_err(|err| {
+            let bundle: ZkAgentBundle = serde_json::from_value(value).map_err(|err| {
                 format!(
                     "FAIL_CLOSED: bundle `{ZKAGENT_BUNDLE_SCHEMA}` inválido ou com campos incompatíveis: {err}"
                 )
@@ -878,6 +871,26 @@ mod tests {
         assert!(
             input_err.contains("duplicate"),
             "erro esperado mencionando duplicate em parse_zkagent_input: {input_err}"
+        );
+    }
+
+    #[test]
+    fn zkagent_parse_rejects_duplicate_keys() {
+        let dup_schema_json =
+            br#"{"schema":"arkhe-zkagent-bundle/v1","schema":"arkhe-zkagent/v1"}"#;
+
+        let bundle_err = parse_zkagent_bundle_bytes(dup_schema_json)
+            .expect_err("parse_zkagent_bundle_bytes deve rejeitar chave `schema` duplicada (F0.1)");
+        assert!(
+            bundle_err.contains("duplicate JSON object key"),
+            "parse_zkagent_bundle_bytes deve falhar por chave duplicada F0.1, recebido: {bundle_err}"
+        );
+
+        let input_err = parse_zkagent_input(dup_schema_json)
+            .expect_err("parse_zkagent_input deve rejeitar chave `schema` duplicada (F0.1)");
+        assert!(
+            input_err.contains("duplicate JSON object key"),
+            "parse_zkagent_input deve falhar por chave duplicada F0.1, recebido: {input_err}"
         );
     }
 }

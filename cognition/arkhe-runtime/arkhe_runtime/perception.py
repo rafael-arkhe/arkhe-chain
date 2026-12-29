@@ -187,17 +187,37 @@ class DecoupledPerceptionPipeline:
         return frame
 
 
+def _require_finite_float(value: object, field_name: str) -> float:
+    if isinstance(value, bool) or (np is not None and isinstance(value, np.bool_)):
+        raise ValueError(f"{field_name} must be a finite number, not bool")
+    if not isinstance(value, (int, float)) and not (
+        np is not None and isinstance(value, np.number)
+    ):
+        raise ValueError(f"{field_name} must be a finite number, got {type(value).__name__}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{field_name} must be finite")
+    return fval
+
+
 def raw_vector(raw_telemetry: dict) -> np.ndarray:
-    cpu = float(raw_telemetry.get("cpu_usage", 0.0)) / 100.0
-    latency = float(raw_telemetry.get("network_latency", 0.0)) / 500.0
-    connections = float(raw_telemetry.get("active_connections", 0.0)) / 1000.0
-    memory = float(raw_telemetry.get("memory_usage", 0.0)) / 100.0
+    cpu = _require_finite_float(raw_telemetry.get("cpu_usage", 0.0), "cpu_usage") / 100.0
+    latency = (
+        _require_finite_float(raw_telemetry.get("network_latency", 0.0), "network_latency") / 500.0
+    )
+    connections = (
+        _require_finite_float(raw_telemetry.get("active_connections", 0.0), "active_connections")
+        / 1000.0
+    )
+    memory = _require_finite_float(raw_telemetry.get("memory_usage", 0.0), "memory_usage") / 100.0
     return np.array([cpu, latency, connections, memory], dtype=float)
 
 
 def cognitive_anchor(raw_telemetry: dict) -> str:
-    cpu = float(raw_telemetry.get("cpu_usage", 0.0)) / 100.0
-    latency = float(raw_telemetry.get("network_latency", 0.0)) / 500.0
+    cpu = _require_finite_float(raw_telemetry.get("cpu_usage", 0.0), "cpu_usage") / 100.0
+    latency = (
+        _require_finite_float(raw_telemetry.get("network_latency", 0.0), "network_latency") / 500.0
+    )
     if cpu > 0.85 or latency > 0.8:
         return "CRITICAL_STRESS"
     if cpu < 0.15 and latency < 0.1:
@@ -206,10 +226,22 @@ def cognitive_anchor(raw_telemetry: dict) -> str:
 
 
 def l2_normalize(vector: np.ndarray) -> np.ndarray:
-    norm = float(np.linalg.norm(vector))
+    if not isinstance(vector, np.ndarray):
+        obj = np.asarray(vector, dtype=object)
+        if any(isinstance(x, (bool, np.bool_)) for x in obj.flat):
+            raise ValueError("vector must contain finite numbers, not bool")
+    raw = np.asarray(vector)
+    if raw.dtype == np.bool_:
+        raise ValueError("vector must contain finite numbers, not bool")
+    arr = np.asarray(raw, dtype=float)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("vector must contain only finite values")
+    norm = float(np.linalg.norm(arr))
+    if not math.isfinite(norm):
+        raise ValueError("vector norm must be finite")
     if norm > 0.0:
-        return vector / norm
-    return vector
+        return arr / norm
+    return arr
 
 
 class PerceptionCore:

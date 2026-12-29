@@ -1,0 +1,218 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/flight-config/radio-profile.v1.schema.json",
+  "title": "Perfil de Rádio e Enlace FPV (EdgeTX / ExpressLRS)",
+  "description": "Schema JSON normativo fechado (fail-closed) para perfis de rádio EdgeTX e enlace ExpressLRS. Exige protocolo CRSF, ordem AETR, chave ARM em AUX1 e correspondência estrita da versão major entre TX e RX.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "radio_os",
+    "link",
+    "arm_switch"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "arkhe.flight-config.radio-profile.v1",
+      "description": "Versão canônica do contrato de perfil de rádio."
+    },
+    "radio_os": {
+      "$ref": "#/$defs/radio_os_info"
+    },
+    "link": {
+      "$ref": "#/$defs/expresslrs_link"
+    },
+    "arm_switch": {
+      "$ref": "#/$defs/arm_switch_config"
+    }
+  },
+  "$defs": {
+    "radio_os_info": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "family",
+        "version",
+        "channel_order"
+      ],
+      "properties": {
+        "family": {
+          "type": "string",
+          "const": "EdgeTX",
+          "description": "Sistema operacional do transmissor de rádio."
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^\\d+\\.\\d+\\.\\d+([-.][0-9A-Za-z.]+)?$",
+          "description": "Versão semântica do EdgeTX."
+        },
+        "channel_order": {
+          "type": "string",
+          "const": "AETR",
+          "description": "Ordem de canais configurada no modelo do transmissor."
+        }
+      }
+    },
+    "expresslrs_link": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "rf_protocol",
+        "tx_version",
+        "rx_version",
+        "tx_major",
+        "rx_major",
+        "major_version_match"
+      ],
+      "properties": {
+        "protocol": {
+          "type": "string",
+          "const": "ExpressLRS",
+          "description": "Sistema de enlace de rádio utilizado."
+        },
+        "rf_protocol": {
+          "type": "string",
+          "const": "CRSF",
+          "description": "Protocolo de comunicação interna entre rádio e módulo/receptor."
+        },
+        "tx_version": {
+          "type": "string",
+          "pattern": "^[1-9]\\d*\\.\\d+\\.\\d+([-.][0-9A-Za-z.]+)?$",
+          "description": "Versão semântica do firmware no módulo TX ExpressLRS."
+        },
+        "rx_version": {
+          "type": "string",
+          "pattern": "^[1-9]\\d*\\.\\d+\\.\\d+([-.][0-9A-Za-z.]+)?$",
+          "description": "Versão semântica do firmware no receptor RX ExpressLRS."
+        },
+        "tx_major": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9,
+          "description": "Versão major do firmware TX ExpressLRS."
+        },
+        "rx_major": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9,
+          "description": "Versão major do firmware RX ExpressLRS."
+        },
+        "major_version_match": {
+          "type": "boolean",
+          "const": true,
+          "description": "Sinalizador normativo exigindo correspondência de versão major entre TX e RX."
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "tx_version": { "pattern": "^1\\." },
+            "rx_version": { "pattern": "^1\\." },
+            "tx_major": { "const": 1 },
+            "rx_major": { "const": 1 }
+          }
+        },
+        {
+          "properties": {
+            "tx_version": { "pattern": "^2\\." },
+            "rx_version": { "pattern": "^2\\." },
+            "tx_major": { "const": 2 },
+            "rx_major": { "const": 2 }
+          }
+        },
+        {
+          "properties": {
+            "tx_version": { "pattern": "^3\\." },
+            "rx_version": { "pattern": "^3\\." },
+            "tx_major": { "const": 3 },
+            "rx_major": { "const": 3 }
+          }
+        },
+        {
+          "properties": {
+            "tx_version": { "pattern": "^4\\." },
+            "rx_version": { "pattern": "^4\\." },
+            "tx_major": { "const": 4 },
+            "rx_major": { "const": 4 }
+          }
+        },
+        {
+          "properties": {
+            "tx_version": { "pattern": "^5\\." },
+            "rx_version": { "pattern": "^5\\." },
+            "tx_major": { "const": 5 },
+            "rx_major": { "const": 5 }
+          }
+        },
+        {
+          "properties": {
+            "tx_version": { "pattern": "^6\\." },
+            "rx_version": { "pattern": "^6\\." },
+            "tx_major": { "const": 6 },
+            "rx_major": { "const": 6 }
+          }
+        },
+        {
+          "properties": {
+            "tx_version": { "pattern": "^7\\." },
+            "rx_version": { "pattern": "^7\\." },
+            "tx_major": { "const": 7 },
+            "rx_major": { "const": 7 }
+          }
+        },
+        {
+          "properties": {
+            "tx_version": { "pattern": "^8\\." },
+            "rx_version": { "pattern": "^8\\." },
+            "tx_major": { "const": 8 },
+            "rx_major": { "const": 8 }
+          }
+        },
+        {
+          "properties": {
+            "tx_version": { "pattern": "^9\\." },
+            "rx_version": { "pattern": "^9\\." },
+            "tx_major": { "const": 9 },
+            "rx_major": { "const": 9 }
+          }
+        }
+      ]
+    },
+    "arm_switch_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "aux_channel",
+        "switch_name",
+        "disarmed_us",
+        "armed_us"
+      ],
+      "properties": {
+        "aux_channel": {
+          "type": "string",
+          "const": "AUX1",
+          "description": "Canal auxiliar obrigatório para a chave de ARM no rádio."
+        },
+        "switch_name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Identificador físico da chave no transmissor EdgeTX (ex.: SA, SF)."
+        },
+        "disarmed_us": {
+          "type": "integer",
+          "minimum": 900,
+          "maximum": 1300,
+          "description": "Pulso PWM/CRSF em microssegundos na posição desarmada."
+        },
+        "armed_us": {
+          "type": "integer",
+          "minimum": 1700,
+          "maximum": 2100,
+          "description": "Pulso PWM/CRSF em microssegundos na posição armada."
+        }
+      }
+    }
+  }
+}
