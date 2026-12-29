@@ -282,9 +282,14 @@ enum SinkWorkerMessage {
     },
 }
 
-/// Non-blocking adapter bridging `arkhe_gate::HardwareStopSink` (e.g. `FileHardwareStopSink`
-/// for `--estop-file` / `--estop-gpio`) into [`HardwareEStopDriver`] without performing
-/// synchronous disk/sysfs I/O on the 1 kHz control loop or 10 ms watchdog thread.
+/// Adaptador não bloqueante que integra `arkhe_gate::HardwareStopSink` (por exemplo,
+/// `FileHardwareStopSink` para `--estop-file` / `--estop-gpio`) em [`HardwareEStopDriver`]
+/// sem realizar I/O síncrono de disco/sysfs no loop de controle de 1 kHz ou na thread
+/// watchdog de 10 ms.
+///
+/// Qualquer falha ao criar a thread do sink, enfileirar no canal (`try_send`) ou executar
+/// `trigger_estop` / `clear_estop` marca `sink_faulted = true` (fail-closed), mantendo
+/// `is_sto_latched() == true`.
 pub struct CompositeHardwareEStopDriver {
     primary: Arc<dyn HardwareEStopDriver>,
     sink: Arc<dyn arkhe_gate::HardwareStopSink>,
@@ -293,20 +298,20 @@ pub struct CompositeHardwareEStopDriver {
 }
 
 impl CompositeHardwareEStopDriver {
-    /// Wraps a primary real-time driver (such as [`EtherCatHardwareEStopAdapter`]) and
-    /// dispatches `HardwareStopSink::trigger_estop` writes to a dedicated background thread.
+    /// Encapsula um driver primário em tempo real (como [`EtherCatHardwareEStopAdapter`]) e
+    /// despacha operações de `HardwareStopSink` (`trigger_estop` e `clear_estop`) para uma
+    /// thread dedicada em segundo plano.
     ///
-    /// Caso a inicialização da thread de segundo plano falhe, o driver entra imediatamente
-    /// em estado `sink_faulted` (fail-closed), travando `is_sto_latched()` em `true`.
-    pub fn new(
+    /// Falha fechado retornando `Err` caso a thread dedicada do sink não possa ser criada.
+    pub fn try_new(
         primary: Arc<dyn HardwareEStopDriver>,
         sink: Arc<dyn arkhe_gate::HardwareStopSink>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<SinkWorkerMessage>(128);
         let sink_faulted = Arc::new(AtomicBool::new(false));
         let bg_sink = Arc::clone(&sink);
         let bg_faulted = Arc::clone(&sink_faulted);
-        if let Err(err) = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("safety-hw-stop-sink".into())
             .spawn(move || {
                 while let Ok(msg) = rx.recv() {
@@ -344,18 +349,37 @@ impl CompositeHardwareEStopDriver {
                     }
                 }
             })
-        {
-            sink_faulted.store(true, Ordering::SeqCst);
-            tracing::error!(
-                error = %err,
-                "falha ao inicializar thread de segundo plano do HardwareStopSink; driver travado em modo fail-closed"
-            );
-        }
-        Self {
+            .map_err(|e| format!("failed_to_spawn_hw_stop_sink_thread:{e}"))?;
+        Ok(Self {
             primary,
             sink,
             sink_tx: tx,
             sink_faulted,
+        })
+    }
+
+    /// Construtor infalível de compatibilidade: caso a inicialização da thread de segundo plano
+    /// falhe, entra imediatamente em estado `sink_faulted` (fail-closed), travando
+    /// `is_sto_latched()` em `true`.
+    pub fn new(
+        primary: Arc<dyn HardwareEStopDriver>,
+        sink: Arc<dyn arkhe_gate::HardwareStopSink>,
+    ) -> Self {
+        match Self::try_new(Arc::clone(&primary), Arc::clone(&sink)) {
+            Ok(driver) => driver,
+            Err(err) => {
+                let (tx, _rx) = std::sync::mpsc::sync_channel::<SinkWorkerMessage>(1);
+                tracing::error!(
+                    error = %err,
+                    "falha ao inicializar thread de segundo plano do HardwareStopSink; driver travado em modo fail-closed"
+                );
+                Self {
+                    primary,
+                    sink,
+                    sink_tx: tx,
+                    sink_faulted: Arc::new(AtomicBool::new(true)),
+                }
+            }
         }
     }
 

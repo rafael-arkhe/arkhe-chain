@@ -1151,17 +1151,29 @@ async fn safety_daemon_metrics_runs_off_pinned_safety_thread_and_serves_rpc_metr
 }
 
 /// Fail-closed: `CompositeHardwareEStopDriver` deve propagar falhas de I/O do `HardwareStopSink`
-/// via estado atômico (`is_sto_latched() == true` + erro em `command_stop`) e propagar
-/// `TrySendError::Full` e `TrySendError::Disconnected` como `Err(...)` sem descarte silencioso.
+/// via estado atômico (`is_sink_faulted() == true`, `is_sto_latched() == true`, erro em
+/// `command_stop` e bloqueio de `clear_latches`) e propagar `TrySendError::Full` e
+/// `TrySendError::Disconnected` como `Err(...)` sem descarte silencioso.
 #[test]
 fn composite_hardware_estop_propagates_sink_channel_and_io_errors_fail_closed() {
+    use arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge;
     use arkhe_gate::{HardwareStopSink, WatchdogStage};
+    use arkhe_safety_core::{SafetyLayer, SafetyLimits};
     use arkhe_safety_daemon::hardware::{
         CompositeHardwareEStopDriver, HardwareEStopDriver, HardwareStopCommand,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex};
     use std::time::Instant;
+
+    let make_primary = |seed: u8| -> Arc<dyn HardwareEStopDriver> {
+        let plc_key = [seed; 32];
+        let bridge = Arc::new(SimulatedFsoePlcBridge::new(plc_key, 100_000));
+        let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
+        Arc::new(EtherCatHardwareEStopAdapter::with_fsoe_bridge(
+            bridge, layer,
+        ))
+    };
 
     // 1. Falha de I/O em segundo plano no `HardwareStopSink` deve travar `is_sto_latched()` em
     // modo fail-closed mesmo que o sink não marque `is_estop_active()`.
@@ -1179,11 +1191,12 @@ fn composite_hardware_estop_propagates_sink_channel_and_io_errors_fail_closed() 
         }
     }
 
-    let primary_io: Arc<dyn HardwareEStopDriver> = Arc::new(EtherCatHardwareEStopAdapter::new());
+    let primary_io = make_primary(0x61);
     let failing_sink = Arc::new(FailingIoSink {
         calls: AtomicUsize::new(0),
     });
-    let driver_io = CompositeHardwareEStopDriver::new(primary_io, failing_sink.clone());
+    let driver_io = CompositeHardwareEStopDriver::try_new(primary_io, failing_sink.clone())
+        .expect("CompositeHardwareEStopDriver::try_new");
 
     driver_io
         .command_stop(HardwareStopCommand::QuickStop, "probe_io_fault")
@@ -1201,8 +1214,16 @@ fn composite_hardware_estop_propagates_sink_channel_and_io_errors_fail_closed() 
         "worker de segundo plano deve invocar trigger_estop no sink"
     );
     assert!(
+        driver_io.is_sink_faulted(),
+        "falha de I/O em HardwareStopSink::trigger_estop deve marcar is_sink_faulted()=true"
+    );
+    assert!(
         driver_io.is_sto_latched(),
         "falha de I/O em HardwareStopSink::trigger_estop deve travar is_sto_latched() em fail-closed"
+    );
+    assert!(
+        driver_io.clear_latches().is_err(),
+        "clear_latches deve falhar fechado quando o sink não suporta reset"
     );
     let follow_up_err = driver_io
         .command_stop(HardwareStopCommand::QuickStop, "after_io_fault")
@@ -1247,9 +1268,10 @@ fn composite_hardware_estop_propagates_sink_channel_and_io_errors_fail_closed() 
         }
     }
 
-    let primary_full: Arc<dyn HardwareEStopDriver> = Arc::new(EtherCatHardwareEStopAdapter::new());
+    let primary_full = make_primary(0x62);
     let blocking_sink = Arc::new(BlockingSink::new());
-    let driver_full = CompositeHardwareEStopDriver::new(primary_full, blocking_sink.clone());
+    let driver_full = CompositeHardwareEStopDriver::try_new(primary_full, blocking_sink.clone())
+        .expect("CompositeHardwareEStopDriver::try_new");
 
     driver_full
         .command_stop(HardwareStopCommand::QuickStop, "block_worker")
@@ -1283,6 +1305,10 @@ fn composite_hardware_estop_propagates_sink_channel_and_io_errors_fail_closed() 
         "erro de canal cheio deve identificar a saturação do canal: {full_err}"
     );
     assert!(
+        driver_full.is_sink_faulted(),
+        "saturação do canal do sink deve marcar is_sink_faulted()=true"
+    );
+    assert!(
         driver_full.is_sto_latched(),
         "saturação do canal do sink deve travar is_sto_latched() em modo fail-closed"
     );
@@ -1299,8 +1325,9 @@ fn composite_hardware_estop_propagates_sink_channel_and_io_errors_fail_closed() 
         }
     }
 
-    let primary_disc: Arc<dyn HardwareEStopDriver> = Arc::new(EtherCatHardwareEStopAdapter::new());
-    let driver_disc = CompositeHardwareEStopDriver::new(primary_disc, Arc::new(PanickingSink));
+    let primary_disc = make_primary(0x63);
+    let driver_disc = CompositeHardwareEStopDriver::try_new(primary_disc, Arc::new(PanickingSink))
+        .expect("CompositeHardwareEStopDriver::try_new");
     let _ = driver_disc.command_stop(HardwareStopCommand::QuickStop, "crash_worker");
 
     let disc_deadline = Instant::now() + Duration::from_secs(2);
@@ -1323,8 +1350,16 @@ fn composite_hardware_estop_propagates_sink_channel_and_io_errors_fail_closed() 
         "erro de desconexão deve identificar canal desconectado: {disc_err}"
     );
     assert!(
+        driver_disc.is_sink_faulted(),
+        "canal desconectado do sink deve marcar is_sink_faulted()=true"
+    );
+    assert!(
         driver_disc.is_sto_latched(),
         "canal desconectado do sink deve travar is_sto_latched() em modo fail-closed"
+    );
+    assert!(
+        driver_disc.clear_latches().is_err(),
+        "clear_latches deve falhar fechado quando o canal do sink está desconectado"
     );
 }
 
@@ -1333,7 +1368,9 @@ fn composite_hardware_estop_propagates_sink_channel_and_io_errors_fail_closed() 
 /// a operação nominal (`is_sto_latched() == false` e `allowed == true`).
 #[test]
 fn composite_hardware_estop_operator_reset_clears_sto_latch_after_quick_stop() {
+    use arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge;
     use arkhe_gate::{FileHardwareStopSink, HardwareStopSink};
+    use arkhe_safety_core::{SafetyLayer, SafetyLimits};
     use arkhe_safety_daemon::hardware::{
         CompositeHardwareEStopDriver, HardwareEStopDriver, HardwareStopCommand,
     };
@@ -1345,12 +1382,17 @@ fn composite_hardware_estop_operator_reset_clears_sto_latch_after_quick_stop() {
     let (key, journal, _writer, dir) = spawn_test_audit_journal("composite-reset", 0x67);
     let estop_path = dir.join("estop.signal");
 
-    let primary: Arc<dyn HardwareEStopDriver> = Arc::new(EtherCatHardwareEStopAdapter::new());
+    let plc_key = [0x67u8; 32];
+    let bridge = Arc::new(SimulatedFsoePlcBridge::new(plc_key, 200_000));
+    let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
+    let primary: Arc<dyn HardwareEStopDriver> = Arc::new(
+        EtherCatHardwareEStopAdapter::with_fsoe_bridge(bridge, layer),
+    );
     let file_sink = Arc::new(FileHardwareStopSink::new(estop_path.clone()));
-    let composite = Arc::new(CompositeHardwareEStopDriver::new(
-        primary,
-        file_sink.clone(),
-    ));
+    let composite = Arc::new(
+        CompositeHardwareEStopDriver::try_new(primary, file_sink.clone())
+            .expect("CompositeHardwareEStopDriver::try_new"),
+    );
 
     // 1. Verifica `QuickStop` direto + `clear_latches()` no driver composto.
     composite
