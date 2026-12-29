@@ -69,6 +69,17 @@ import {
   renderTrustMonitorHtml,
 } from "./extension_webext.mjs";
 
+import {
+  FROZEN_EXECUTION_MODE,
+  ScopeFreezeViolationError,
+  assertGateAuthorizedInScope,
+  assertPreG5ExtensionOnlyScope,
+  assertTrustMonitorExtensionOnlyLimits,
+  getExtensionOnlyScopeFreezeManifest,
+} from "./scope_freeze.mjs";
+
+export { ScopeFreezeViolationError };
+
 /**
  * Estágios canônicos do pipeline ponta-a-ponta do Arkhe AGI Browser.
  * @readonly
@@ -321,6 +332,41 @@ export class ArkheAgiBrowserRuntime {
     const clock = typeof options.clock === "function" ? options.clock : () => Date.now();
     this._clock = clock;
 
+    const baseScopeConfig =
+      options.scope_config && typeof options.scope_config === "object"
+        ? options.scope_config
+        : options.manifest && typeof options.manifest === "object"
+          ? options.manifest
+          : {};
+    const scopeConfig = {
+      execution_mode: FROZEN_EXECUTION_MODE,
+      ...baseScopeConfig,
+      ...(options.execution_mode !== undefined ? { execution_mode: options.execution_mode } : {}),
+      ...(options.permissions !== undefined ? { permissions: options.permissions } : {}),
+      ...(options.optional_permissions !== undefined
+        ? { optional_permissions: options.optional_permissions }
+        : {}),
+      ...(options.host_permissions !== undefined
+        ? { host_permissions: options.host_permissions }
+        : {}),
+      ...(options.optional_host_permissions !== undefined
+        ? { optional_host_permissions: options.optional_host_permissions }
+        : {}),
+      ...(options.companion_enabled !== undefined
+        ? { companion_enabled: options.companion_enabled }
+        : {}),
+      ...(options.desktop_enabled !== undefined
+        ? { desktop_enabled: options.desktop_enabled }
+        : {}),
+      ...(options.native_companion_host !== undefined
+        ? { native_companion_host: options.native_companion_host }
+        : {}),
+      ...(options.target_gate !== undefined ? { target_gate: options.target_gate } : {}),
+      ...(options.target_gates !== undefined ? { target_gates: options.target_gates } : {}),
+    };
+    this._scopeFreezeStatus = assertPreG5ExtensionOnlyScope(scopeConfig);
+    this._scopeConfig = deepFreeze(scopeConfig);
+
     const browserFamily = String(options.browser_family ?? BROWSER_FAMILIES.CHROMIUM)
       .trim()
       .toLowerCase();
@@ -497,6 +543,16 @@ export class ArkheAgiBrowserRuntime {
    * @returns {Promise<PipelineResult>}
    */
   async executePipeline(rawContext) {
+    assertPreG5ExtensionOnlyScope(this._scopeConfig);
+    if (rawContext && typeof rawContext === "object") {
+      if (rawContext.scope_config !== undefined) {
+        assertPreG5ExtensionOnlyScope(rawContext.scope_config);
+      }
+      if (rawContext.manifest !== undefined) {
+        assertPreG5ExtensionOnlyScope(rawContext.manifest);
+      }
+    }
+
     const ctx = rawContext instanceof PipelineContext ? rawContext : new PipelineContext(rawContext);
     const stages = [PIPELINE_STAGES.INTENT];
 
@@ -879,6 +935,33 @@ export class ArkheAgiBrowserRuntime {
   }
 
   /**
+   * Valida fail-closed uma configuração ou manifesto contra o congelamento pré-G5 (`ADR-032`).
+   * @param {Record<string, unknown>} configOrManifest
+   * @returns {Readonly<Record<string, unknown>>}
+   */
+  assertPreG5Scope(configOrManifest) {
+    return assertPreG5ExtensionOnlyScope(configOrManifest);
+  }
+
+  /**
+   * Verifica fail-closed se um Gate (`G0..G13`) está autorizado sob `ADR-032`.
+   * @param {string} gateId
+   * @param {Record<string, unknown>} [evidence]
+   * @returns {Readonly<Record<string, unknown>>}
+   */
+  assertGateAuthorized(gateId, evidence = {}) {
+    return assertGateAuthorizedInScope(gateId, evidence);
+  }
+
+  /**
+   * Retorna o manifesto canônico de congelamento de escopo (`ADR-032`).
+   * @returns {Readonly<Record<string, unknown>>}
+   */
+  getScopeFreezeManifest() {
+    return getExtensionOnlyScopeFreezeManifest();
+  }
+
+  /**
    * Constrói snapshot auditável do Trust Monitor (`CTRL-I08`) com os 4 contadores
    * estritamente separados e validação fail-closed dos limites `CTRL-EXT-LIMIT-01..06`.
    * @param {{ mode?: string, overrideRecords?: object[] }} [options]
@@ -886,10 +969,16 @@ export class ArkheAgiBrowserRuntime {
    */
   getTrustMonitorSnapshot(options = {}) {
     const mode = options.mode ?? EXECUTION_MODE.EXTENSION_ONLY;
+    assertPreG5ExtensionOnlyScope({ execution_mode: mode });
 
     if (Array.isArray(options.overrideRecords)) {
       assertExtensionScopeTruth(options.overrideRecords, { mode });
-      return buildTrustMonitorSnapshot(options.overrideRecords, { mode });
+      const overrideSnapshot = buildTrustMonitorSnapshot(options.overrideRecords, { mode });
+      assertTrustMonitorExtensionOnlyLimits({
+        counts: overrideSnapshot.counts,
+        limits: overrideSnapshot.extension_only_limits,
+      });
+      return overrideSnapshot;
     }
 
     const defaultLimitsById = new Map(
@@ -941,7 +1030,12 @@ export class ArkheAgiBrowserRuntime {
       });
     }
 
-    return buildTrustMonitorSnapshot(monitorRecords, { mode });
+    const snapshot = buildTrustMonitorSnapshot(monitorRecords, { mode });
+    assertTrustMonitorExtensionOnlyLimits({
+      counts: snapshot.counts,
+      limits: snapshot.extension_only_limits,
+    });
+    return snapshot;
   }
 
   /**
