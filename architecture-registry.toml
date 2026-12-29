@@ -936,6 +936,27 @@ allowed_path_prefixes = [
     "tests/test_anchor_relayer_parity.py",
 ]
 
+[excluded_integrations.arkhe-browser-native-companion]
+status = "excluded"
+adr = "docs/adr/ADR-032-arkhe-browser-extension-only-scope-freeze-post-g5.md"
+reason = "Escopo congelado em Arkhe Browser Extension (extension-only) ate conclusao verificada de Onda 1, Onda 2 (integrador), CI fail-closed e E2E Playwright (Gates G0-G5); Companion nativo e Desktop (G6-G13) diferidos para pos-G5 mantendo CTRL-EXT-LIMIT-01..06 em NOT_ENFORCEABLE_IN_SCOPE"
+target_repos = [
+    "rafael-arkhe/arkhe-chain",
+]
+forbidden_patterns = [
+    "arkhe-browser-companion",
+    "arkhe_browser_companion",
+    "arkhe-browser-desktop",
+    "arkhe_browser_desktop",
+]
+allowed_path_prefixes = [
+    "docs/adr/",
+    "architecture-registry.toml",
+    "browser/arkhe-agi-browser/scope_freeze.mjs",
+    "browser/arkhe-agi-browser/tests/scope_freeze.test.mjs",
+    "scripts/tests/",
+]
+
 # --- Grafo TCB canônico nos 5 repositórios (workspaces, provers e verificadores) ---
 
 [tcb_graph]
