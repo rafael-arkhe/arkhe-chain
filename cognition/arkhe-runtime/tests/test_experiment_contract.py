@@ -4721,3 +4721,38 @@ def test_experiment_pretraining_isoflop_hex_validators_reject_whitespace_bypass(
         with pytest.raises(IsoFlopScalingError) as exc_iso:
             verify_isoflop_empirical_report(tampered)
         assert exc_iso.value.reason == "invalid_isoflop_empirical_report_digest"
+
+
+def test_model_pin_helpers_accept_custom_pathlike(tmp_path: Path) -> None:
+    """Teste consumidor: load_model_pin e validate_promoted_pretraining_pin aceitam os.PathLike[str]."""
+    import inspect
+    import os
+
+    from arkhe_runtime.pretraining_shard_verifier import (
+        load_model_pin,
+        validate_promoted_pretraining_pin,
+    )
+
+    class _CustomPinPath(os.PathLike[str]):
+        def __init__(self, target: Path) -> None:
+            self._target = target
+
+        def __fspath__(self) -> str:
+            return os.fspath(self._target)
+
+    for fn in (load_model_pin, validate_promoted_pretraining_pin):
+        pin_annotation = str(inspect.signature(fn).parameters["pin_path"].annotation)
+        assert "PathLike" in pin_annotation, (
+            f"{fn.__name__} deve declarar pin_path com os.PathLike[str], obtido: {pin_annotation}"
+        )
+
+    pin_file = tmp_path / "promoted-pin.toml"
+    pin_file.write_text(
+        'id = "arkhe-pretrain-pin-v1"\nsnapshot = "2026-12-28T00:00:00Z"\n',
+        encoding="utf-8",
+    )
+    custom_path = _CustomPinPath(pin_file)
+
+    loaded = load_model_pin(custom_path)
+    assert loaded["id"] == "arkhe-pretrain-pin-v1"
+    assert validate_promoted_pretraining_pin(custom_path) == "arkhe-pretrain-pin-v1"

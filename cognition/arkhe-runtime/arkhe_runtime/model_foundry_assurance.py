@@ -273,7 +273,7 @@ class ModelPassportValidationError(ModelArtifactManifestError):
         *,
         reason: str = REASON_INVALID_MODEL_PASSPORT,
         reasons: tuple[str, ...] | None = None,
-        invariant: str = MODEL_ARTIFACT_INVARIANT,
+        invariant: str | None = MODEL_ARTIFACT_INVARIANT,
     ) -> None:
         super().__init__(message, reason=reason, invariant=invariant)
         self.reasons = reasons if reasons is not None else (reason,)
