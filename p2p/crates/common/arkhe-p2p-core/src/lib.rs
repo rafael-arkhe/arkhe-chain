@@ -19,13 +19,14 @@ pub use job_protocol::{
     WORKER_TERMINATION_SIGNING_DOMAIN,
 };
 pub use privacy_overlay::{
-    FallbackPolicy, GatewayHealthStatus, GatewaySessionBinding, OverlayDaemonKind,
-    OverlayGatewayHealthProbe, OverlayGatewayTarget, PrivacyAuditEventKind, PrivacyMode,
-    PrivacyOverlayAuditEvent, PrivacyOverlayAuditSink, PrivacyOverlayError, PrivacySessionRequest,
-    RuntimeDomain, TorGatewayConfig, VerifiedPrivacySession, WireGuardGatewayConfig,
-    PRIVACY_OVERLAY_AUDIT_DOMAIN, PRIVACY_OVERLAY_POLICY_VERSION, PRIVACY_SESSION_DIGEST_DOMAIN,
-    STANDARD_IP_EXPOSURE_NOTICE, TOR_ONION_PRIVACY_NOTICE, TOR_V3_ONION_LABEL_LEN,
-    TOR_V3_ONION_SUFFIX, TOR_V3_VERSION_BYTE, WIREGUARD_PRIVACY_NOTICE,
+    validate_daemon_hosting, FallbackPolicy, GatewayHealthStatus, GatewaySessionBinding,
+    OverlayDaemonKind, OverlayGatewayHealthProbe, OverlayGatewayTarget, PrivacyAuditEventKind,
+    PrivacyMode, PrivacyOverlayAuditEvent, PrivacyOverlayAuditSink, PrivacyOverlayEnforcer,
+    PrivacyOverlayError, PrivacySessionRequest, RuntimeDomain, TorGatewayConfig,
+    VerifiedPrivacySession, WireGuardGatewayConfig, PRIVACY_OVERLAY_AUDIT_DOMAIN,
+    PRIVACY_OVERLAY_POLICY_VERSION, PRIVACY_SESSION_DIGEST_DOMAIN, STANDARD_IP_EXPOSURE_NOTICE,
+    TOR_ONION_PRIVACY_NOTICE, TOR_V3_ONION_LABEL_LEN, TOR_V3_ONION_SUFFIX, TOR_V3_VERSION_BYTE,
+    WIREGUARD_PRIVACY_NOTICE,
 };
 pub use zeroize::Zeroizing;
 
