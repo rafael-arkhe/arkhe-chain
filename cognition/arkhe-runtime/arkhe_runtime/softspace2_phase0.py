@@ -39,6 +39,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     jcs_canonical_bytes,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_sha256_hex
 
 # ---------------------------------------------------------------------------
 # Constantes canônicas da Phase 0 (`SOFTSPACE2-CORE-CONTRACT` v2.2.0-draft)
@@ -305,15 +306,7 @@ _PHASE0_OD_CATALOG: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 
 
 def _is_valid_sha256_hex(value: Any) -> bool:
-    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
-        return False
-    if value == "0" * 64:
-        return False
-    try:
-        raw = bytes.fromhex(value)
-    except ValueError:
-        return False
-    return len(raw) == 32
+    return is_strict_sha256_hex(value, allow_zero=False, lowercase_only=True)
 
 
 def _normalize_algorithm(raw: Any) -> str:
