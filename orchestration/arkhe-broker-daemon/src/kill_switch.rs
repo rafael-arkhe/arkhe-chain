@@ -13,6 +13,11 @@ use arkhe_core::Digest32;
 use arkhe_kernel::broker_sqlite::{
     AuthenticatedOperator, GlobalKillSwitchState, InitialKillSwitchMode, SqliteDispatchJournal,
 };
+use arkhe_kernel::warden::{
+    CallToken, CallTokenClaims, KillHookOutcomeReport, KillHookOutcomeState, OutcomeReportProducer,
+    SignedWardenOrder, WardenCheckAddress, WardenError, WardenOrderKind, WardenStateSnapshot,
+    WardenSubsystem, WARDEN_GLOBAL_ADDRESS,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -99,13 +104,15 @@ pub struct KillSwitchResponse {
 
 type InFlightMap = HashMap<Digest32, (PreemptionTarget, PreemptionPhase)>;
 
-/// Thread-safe global kill-switch controller backed by `SqliteDispatchJournal`
-/// and tracking active in-flight executions for immediate preemption.
+/// Thread-safe global kill-switch controller backed by `SqliteDispatchJournal`,
+/// tracking active in-flight executions for immediate preemption, and optionally
+/// extending the kill switch with the Warden W1–W4 subsystem without creating a duplicate daemon.
 pub struct KillSwitchController {
     journal: Mutex<SqliteDispatchJournal>,
     engaged: AtomicBool,
     in_flight: Mutex<InFlightMap>,
     preempt_notify: Notify,
+    warden: Option<Arc<WardenSubsystem>>,
 }
 
 impl KillSwitchController {
@@ -117,7 +124,151 @@ impl KillSwitchController {
             engaged: AtomicBool::new(state.engaged),
             in_flight: Mutex::new(HashMap::new()),
             preempt_notify: Notify::new(),
+            warden: None,
         })
+    }
+
+    /// Anexa o subsistema Warden (W1–W4) ao controlador de kill-switch existente,
+    /// sem criar um daemon duplicado.
+    pub fn with_warden(mut self, warden: Arc<WardenSubsystem>) -> Self {
+        self.warden = Some(warden);
+        self
+    }
+
+    /// Retorna referência ao subsistema Warden acoplado, quando configurado.
+    pub fn warden(&self) -> Option<&Arc<WardenSubsystem>> {
+        self.warden.as_ref()
+    }
+
+    /// Consulta pré-tool obrigatória (`R-I26`): exige kill-switch global aberto e consulta
+    /// `WardenCheckAddress::check_address` (W3), emitindo `CallToken` Ed25519 de vida curta.
+    pub fn check_address(
+        &self,
+        address: &str,
+        grant_id: &str,
+        operation_id: &str,
+        now_secs: u64,
+    ) -> Result<CallToken, WardenError> {
+        if let Err(reason) = self.check() {
+            return Err(WardenError::AddressLatched {
+                address: WARDEN_GLOBAL_ADDRESS.to_string(),
+                reason,
+            });
+        }
+        let warden = self
+            .warden
+            .as_ref()
+            .ok_or_else(|| WardenError::MissingCheckAddress {
+                address: address.to_string(),
+            })?;
+        warden
+            .check_address
+            .check_address(address, grant_id, operation_id, now_secs)
+    }
+
+    /// Verificação de `CallToken` no receptor/dispatch (`R-I27`): falha fechado se o kill-switch
+    /// global estiver acionado ou se o `CallToken` estiver ausente, inválido, expirado ou reutilizado.
+    pub fn verify_call_token(
+        &self,
+        token: Option<&CallToken>,
+        expected_address: &str,
+        expected_operation_id: &str,
+        now_secs: u64,
+    ) -> Result<CallTokenClaims, WardenError> {
+        if let Err(reason) = self.check() {
+            return Err(WardenError::AddressLatched {
+                address: WARDEN_GLOBAL_ADDRESS.to_string(),
+                reason,
+            });
+        }
+        let token = token.ok_or(WardenError::MissingCallToken)?;
+        let warden = self
+            .warden
+            .as_ref()
+            .ok_or_else(|| WardenError::MissingCheckAddress {
+                address: expected_address.to_string(),
+            })?;
+        warden.check_address.verify_call_token(
+            Some(token),
+            expected_address,
+            expected_operation_id,
+            now_secs,
+        )
+    }
+
+    /// Processa uma ordem Warden assinada (W1 -> W2 -> preempção -> W4 OutcomeReport).
+    pub fn apply_warden_order(
+        &self,
+        order: &SignedWardenOrder,
+        now_secs: u64,
+        driver: &dyn PreemptionDriver,
+    ) -> Result<(WardenStateSnapshot, Option<KillHookOutcomeReport>), WardenError> {
+        let warden = self
+            .warden
+            .as_ref()
+            .ok_or_else(|| WardenError::MissingCheckAddress {
+                address: order.payload.target_address.clone(),
+            })?;
+        let (validated, snapshot) = warden.process_order(order, now_secs)?;
+        let payload = validated.payload();
+
+        if payload.kind != WardenOrderKind::LatchAndRevoke {
+            return Ok((snapshot, None));
+        }
+
+        let target_address = &payload.target_address;
+        warden.outcome_producer.record_transition(
+            &payload.order_id,
+            target_address,
+            KillHookOutcomeState::Acknowledged,
+            now_secs,
+            "ordem Warden validada em W1 e latch aplicado em W2",
+        )?;
+        warden.outcome_producer.record_transition(
+            &payload.order_id,
+            target_address,
+            KillHookOutcomeState::Stopping,
+            now_secs,
+            "iniciando preempção de alvos em voo",
+        )?;
+
+        let targets: Vec<(Digest32, PreemptionTarget, PreemptionPhase)> = self
+            .lock_in_flight()
+            .map_err(|_| WardenError::LockPoisoned)?
+            .iter()
+            .map(|(op, (t, p))| (*op, t.clone(), *p))
+            .collect();
+
+        let mut any_unconfirmed = false;
+        for (_op, target, phase) in targets {
+            let outcome = preempt_target(&target, phase, driver);
+            if matches!(
+                outcome,
+                Preemption::PreemptedUncertain { .. } | Preemption::Failed { .. }
+            ) {
+                any_unconfirmed = true;
+            }
+        }
+
+        let (final_state, detail) = if any_unconfirmed {
+            (
+                KillHookOutcomeState::Unconfirmed,
+                "preempção pós-dispatch ou falha de driver; parada não confirmada",
+            )
+        } else {
+            (
+                KillHookOutcomeState::Stopped,
+                "todos os alvos em voo encerrados com confirmação",
+            )
+        };
+        let report = warden.outcome_producer.record_transition(
+            &payload.order_id,
+            target_address,
+            final_state,
+            now_secs,
+            detail,
+        )?;
+        Ok((snapshot, Some(report)))
     }
 
     fn lock_journal(&self) -> Result<MutexGuard<'_, SqliteDispatchJournal>, String> {
@@ -247,10 +398,55 @@ impl KillSwitchController {
             .collect();
 
         let mut outcomes = Vec::with_capacity(targets.len());
+        let mut any_unconfirmed = false;
         for (op, target, phase) in targets {
             let outcome = preempt_target(&target, phase, driver);
+            if matches!(
+                outcome,
+                Preemption::PreemptedUncertain { .. } | Preemption::Failed { .. }
+            ) {
+                any_unconfirmed = true;
+            }
             outcomes.push((op, outcome));
         }
+
+        if let Some(warden) = &self.warden {
+            let order_id = format!("kill-switch-epoch-{}", state.epoch);
+            let now_secs = u64::try_from(now_ns / 1_000_000_000).unwrap_or(0);
+            let _ = warden.outcome_producer.record_transition(
+                &order_id,
+                WARDEN_GLOBAL_ADDRESS,
+                KillHookOutcomeState::Acknowledged,
+                now_secs,
+                reason,
+            );
+            let _ = warden.outcome_producer.record_transition(
+                &order_id,
+                WARDEN_GLOBAL_ADDRESS,
+                KillHookOutcomeState::Stopping,
+                now_secs,
+                "preempção global do kill-switch em andamento",
+            );
+            let (final_state, detail) = if any_unconfirmed {
+                (
+                    KillHookOutcomeState::Unconfirmed,
+                    "ao menos um alvo pós-dispatch/falho permanece não confirmado",
+                )
+            } else {
+                (
+                    KillHookOutcomeState::Stopped,
+                    "preempção global concluída com confirmação",
+                )
+            };
+            let _ = warden.outcome_producer.record_transition(
+                &order_id,
+                WARDEN_GLOBAL_ADDRESS,
+                final_state,
+                now_secs,
+                detail,
+            );
+        }
+
         Ok((state, outcomes))
     }
 
@@ -1219,6 +1415,118 @@ mod health_tests {
             ctrl_engage_if.is_engaged(),
             "engage_as deve acionar is_engaged() == true mesmo com in_flight envenenado"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kill_switch_controller_integrates_warden_w1_to_w4_without_duplicate_daemon() {
+        use arkhe_kernel::warden::{WardenOrderPayload, WARDEN_FREEZE_STATUS};
+        use ed25519_dalek::SigningKey;
+        use std::collections::BTreeMap;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-broker-warden-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("kill_switch_warden.db");
+
+        let issuer_sk = SigningKey::from_bytes(&[0x71u8; 32]);
+        let token_sk = SigningKey::from_bytes(&[0x72u8; 32]);
+        let mut issuers = BTreeMap::new();
+        issuers.insert("warden-ops".to_string(), issuer_sk.verifying_key());
+        let warden = Arc::new(WardenSubsystem::new(issuers, token_sk));
+
+        let controller = KillSwitchController::open(&db_path, InitialKillSwitchMode::Open)
+            .unwrap()
+            .with_warden(Arc::clone(&warden));
+
+        let now = 1_700_001_000;
+        // R-I26 + R-I27: check_address emite CallToken e verify_call_token consome uma única vez.
+        let token = controller
+            .check_address("tool:payments.transfer", "grant-1", "op-1", now)
+            .expect("check_address deve emitir CallToken válido");
+        let claims = controller
+            .verify_call_token(Some(&token), "tool:payments.transfer", "op-1", now)
+            .expect("primeira verificação de CallToken deve passar");
+        assert_eq!(claims.grant_id, "grant-1");
+
+        let replay = controller
+            .verify_call_token(Some(&token), "tool:payments.transfer", "op-1", now + 1)
+            .expect_err("replay de CallToken deve falhar fechado no KillSwitchController");
+        assert!(matches!(replay, WardenError::ReplayedCallToken { .. }));
+
+        // Registra alvo em voo PostDispatch -> LatchAndRevoke deve produzir OutcomeReport UNCONFIRMED.
+        let op_id = Digest32([0xCC; 32]);
+        controller
+            .register_in_flight(
+                op_id,
+                PreemptionTarget::Custom("job-post-dispatch".into()),
+                PreemptionPhase::PostDispatch,
+            )
+            .unwrap();
+
+        let latch_order = SignedWardenOrder::sign(
+            WardenOrderPayload {
+                order_id: "ord-ks-latch-1".into(),
+                issuer: "warden-ops".into(),
+                kind: WardenOrderKind::LatchAndRevoke,
+                target_address: "tool:payments.transfer".into(),
+                revoke_grant_ids: vec!["grant-1".into()],
+                reason: "contenção de emergência".into(),
+                issued_at: now + 2,
+                ttl_secs: 60,
+            },
+            &issuer_sk,
+        )
+        .unwrap();
+        let (_, report) = controller
+            .apply_warden_order(&latch_order, now + 2, &DummyPreemptionDriver)
+            .expect("ordem LatchAndRevoke deve ser aplicada");
+        let report = report.expect("LatchAndRevoke deve emitir KillHookOutcomeReport W4");
+        assert_eq!(report.current_state, KillHookOutcomeState::Unconfirmed);
+        assert_eq!(report.freeze_status, WARDEN_FREEZE_STATUS);
+        assert_eq!(report.transitions.len(), 3);
+        assert_eq!(
+            report.transitions[0].state,
+            KillHookOutcomeState::Acknowledged
+        );
+        assert_eq!(report.transitions[1].state, KillHookOutcomeState::Stopping);
+        assert_eq!(
+            report.transitions[2].state,
+            KillHookOutcomeState::Unconfirmed
+        );
+
+        // ResetLatch limpa o latch mas preserva `grant-1` permanentemente revogado (R-I28).
+        let reset_order = SignedWardenOrder::sign(
+            WardenOrderPayload {
+                order_id: "ord-ks-reset-1".into(),
+                issuer: "warden-ops".into(),
+                kind: WardenOrderKind::ResetLatch,
+                target_address: "tool:payments.transfer".into(),
+                revoke_grant_ids: vec![],
+                reason: "reset supervisionado".into(),
+                issued_at: now + 5,
+                ttl_secs: 60,
+            },
+            &issuer_sk,
+        )
+        .unwrap();
+        controller
+            .apply_warden_order(&reset_order, now + 5, &DummyPreemptionDriver)
+            .expect("ResetLatch deve limpar o latch");
+        assert!(matches!(
+            controller.check_address("tool:payments.transfer", "grant-1", "op-2", now + 6),
+            Err(WardenError::GrantPermanentlyRevoked { .. })
+        ));
+        assert!(controller
+            .check_address("tool:payments.transfer", "grant-2", "op-3", now + 6)
+            .is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

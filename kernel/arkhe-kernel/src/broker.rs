@@ -606,31 +606,49 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
     }
 
     /// Executa consulta pré-tool obrigatória (`R-I26`) via Warden W3 antes de despachar
-    /// a ferramenta no executor, emitindo e validando `CallToken` de vida curta.
+    /// a ferramenta no executor, emitindo e validando `CallToken` de vida curta (`R-I27`).
     pub fn dispatch_tool_with_warden(
         &mut self,
-        _intent: &WorkIntent,
-        _tool_address: &str,
-        _grant_id: &str,
-        _now_secs: u64,
+        intent: &WorkIntent,
+        tool_address: &str,
+        grant_id: &str,
+        now_secs: u64,
     ) -> Result<(crate::warden::CallToken, Vec<u8>), crate::warden::WardenError> {
-        Err(crate::warden::WardenError::NotImplemented {
-            component: "broker::dispatch_tool_with_warden",
-        })
+        let warden = self.warden.as_ref().ok_or_else(|| {
+            crate::warden::WardenError::MissingCheckAddress {
+                address: tool_address.to_string(),
+            }
+        })?;
+        let op_hex = intent.operation_id().to_hex();
+        let token = warden.check_address(tool_address, grant_id, &op_hex, now_secs)?;
+        warden.verify_call_token(Some(&token), tool_address, &op_hex, now_secs)?;
+        let receipt = self
+            .executor
+            .execute(intent)
+            .map_err(|reason| crate::warden::WardenError::DispatchExecutionFailed { reason })?;
+        Ok((token, receipt))
     }
 
     /// Receptor de dispatch (`R-I27`): exige e valida `CallToken` Ed25519 (presença,
     /// assinatura, escopo, expiração e uso único anti-replay) antes de invocar o executor.
     pub fn receive_tool_dispatch(
         &mut self,
-        _intent: &WorkIntent,
-        _tool_address: &str,
-        _token: Option<&crate::warden::CallToken>,
-        _now_secs: u64,
+        intent: &WorkIntent,
+        tool_address: &str,
+        token: Option<&crate::warden::CallToken>,
+        now_secs: u64,
     ) -> Result<Vec<u8>, crate::warden::WardenError> {
-        Err(crate::warden::WardenError::NotImplemented {
-            component: "broker::receive_tool_dispatch",
-        })
+        let token = token.ok_or(crate::warden::WardenError::MissingCallToken)?;
+        let warden = self.warden.as_ref().ok_or_else(|| {
+            crate::warden::WardenError::MissingCheckAddress {
+                address: tool_address.to_string(),
+            }
+        })?;
+        let op_hex = intent.operation_id().to_hex();
+        warden.verify_call_token(Some(token), tool_address, &op_hex, now_secs)?;
+        self.executor
+            .execute(intent)
+            .map_err(|reason| crate::warden::WardenError::DispatchExecutionFailed { reason })
     }
 
     pub fn with_agi_metrics(mut self, metrics: crate::agi_gate::AgiAuthorizationMetrics) -> Self {
@@ -700,6 +718,17 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             self.gate.check_safety_pre_dispatch(intent).await
         {
             return Err(reason);
+        }
+        if let Some(warden) = &self.warden {
+            let now_secs = current_unix_secs();
+            let address = format!("tool:{}", crate::intent_action_name(&intent.intent_type));
+            let op_hex = intent.operation_id().to_hex();
+            let token = warden
+                .check_address(&address, &policy.policy_id, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
+            warden
+                .verify_call_token(Some(&token), &address, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
         }
         if !matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),
@@ -773,6 +802,17 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             self.gate.check_safety_pre_dispatch(intent).await
         {
             return Err(reason);
+        }
+        if let Some(warden) = &self.warden {
+            let now_secs = current_unix_secs();
+            let address = format!("tool:{}", crate::intent_action_name(&intent.intent_type));
+            let op_hex = intent.operation_id().to_hex();
+            let token = warden
+                .check_address(&address, &policy.policy_id, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
+            warden
+                .verify_call_token(Some(&token), &address, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
         }
         if matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),
@@ -959,6 +999,13 @@ fn auth_nonce(intent: &WorkIntent) -> Digest32 {
     Digest32::blake3(b"AKG:BROKER:AUTH-NONCE:v1\0", &n)
 }
 
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Concurrent async counterpart to [`CapabilityBroker`] using shared `&self`
 /// references across gate verification, durable journal transactions, and
 /// host-side capability execution.
@@ -1040,6 +1087,17 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
         {
             return Err(reason);
         }
+        if let Some(warden) = &self.warden {
+            let now_secs = current_unix_secs();
+            let address = format!("tool:{}", crate::intent_action_name(&intent.intent_type));
+            let op_hex = intent.operation_id().to_hex();
+            let token = warden
+                .check_address(&address, &policy.policy_id, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
+            warden
+                .verify_call_token(Some(&token), &address, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
+        }
         if !matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),
             Some(arkhe_core::formal_proof::FormalPredicate::PaymentMandate(_))
@@ -1106,6 +1164,17 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
             self.gate.check_safety_pre_dispatch(intent).await
         {
             return Err(reason);
+        }
+        if let Some(warden) = &self.warden {
+            let now_secs = current_unix_secs();
+            let address = format!("tool:{}", crate::intent_action_name(&intent.intent_type));
+            let op_hex = intent.operation_id().to_hex();
+            let token = warden
+                .check_address(&address, &policy.policy_id, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
+            warden
+                .verify_call_token(Some(&token), &address, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
         }
         if matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),

@@ -8,7 +8,7 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Fronteira epistêmica do subsistema Warden: mantém `FREEZE = NOT_AUTHORIZED`.
@@ -94,11 +94,37 @@ pub enum WardenError {
     #[error("FAIL_CLOSED: relatório de outcome corrompido ou incompleto ({reason})")]
     CorruptedOutcomeReport { reason: String },
 
+    #[error("FAIL_CLOSED: falha ao executar dispatch autorizado pelo Warden ({reason})")]
+    DispatchExecutionFailed { reason: String },
+
     #[error("FAIL_CLOSED: lock interno do Warden envenenado")]
     LockPoisoned,
 
     #[error("FAIL_CLOSED: componente Warden ainda não implementado ({component})")]
     NotImplemented { component: &'static str },
+}
+
+fn decode_ed25519_signature(
+    signature_hex: &str,
+    for_token: bool,
+) -> Result<Signature, WardenError> {
+    let raw = hex::decode(signature_hex.trim()).map_err(|e| {
+        let reason = format!("hex inválido na assinatura Ed25519: {e}");
+        if for_token {
+            WardenError::InvalidCallTokenSignature { reason }
+        } else {
+            WardenError::InvalidOrderSignature { reason }
+        }
+    })?;
+    let sig_bytes: [u8; 64] = raw.try_into().map_err(|_| {
+        let reason = "assinatura Ed25519 deve conter exatamente 64 bytes".to_string();
+        if for_token {
+            WardenError::InvalidCallTokenSignature { reason }
+        } else {
+            WardenError::InvalidOrderSignature { reason }
+        }
+    })?;
+    Ok(Signature::from_bytes(&sig_bytes))
 }
 
 // ============================================================================
@@ -194,13 +220,9 @@ pub trait WardenOrderValidator: Send + Sync {
 
 /// Implementação Ed25519 de W1 (`WardenOrderValidator`).
 pub struct Ed25519WardenOrderValidator {
-    #[allow(dead_code)]
     trusted_issuers: BTreeMap<String, VerifyingKey>,
-    #[allow(dead_code)]
     max_order_age_secs: u64,
-    #[allow(dead_code)]
     max_clock_skew_secs: u64,
-    #[allow(dead_code)]
     seen_order_ids: Mutex<HashSet<String>>,
 }
 
@@ -232,11 +254,67 @@ impl Ed25519WardenOrderValidator {
 impl WardenOrderValidator for Ed25519WardenOrderValidator {
     fn validate_order(
         &self,
-        _order: &SignedWardenOrder,
-        _now_secs: u64,
+        order: &SignedWardenOrder,
+        now_secs: u64,
     ) -> Result<ValidatedWardenOrder, WardenError> {
-        Err(WardenError::NotImplemented {
-            component: "W1:Ed25519WardenOrderValidator",
+        let payload = &order.payload;
+        if payload.order_id.trim().is_empty()
+            || payload.issuer.trim().is_empty()
+            || payload.target_address.trim().is_empty()
+            || payload.reason.trim().is_empty()
+        {
+            return Err(WardenError::InvalidOrderPayload {
+                reason: "order_id, issuer, target_address e reason são obrigatórios".into(),
+            });
+        }
+
+        let verifying_key = self.trusted_issuers.get(&payload.issuer).ok_or_else(|| {
+            WardenError::UnauthorizedIssuer {
+                issuer: payload.issuer.clone(),
+            }
+        })?;
+
+        // 1. Verificação estrita da assinatura Ed25519 antes de registrar estado anti-replay.
+        let signing_bytes = payload.canonical_signing_bytes()?;
+        let signature = decode_ed25519_signature(&order.signature_hex, false)?;
+        verifying_key
+            .verify_strict(&signing_bytes, &signature)
+            .map_err(|e| WardenError::InvalidOrderSignature {
+                reason: format!("verificação Ed25519 falhou: {e}"),
+            })?;
+
+        // 2. Validação de frescor e janela de clock skew.
+        if payload.issued_at > now_secs.saturating_add(self.max_clock_skew_secs) {
+            return Err(WardenError::FutureOrderTimestamp {
+                issued_at: payload.issued_at,
+                now: now_secs,
+            });
+        }
+        let effective_max_age = payload.ttl_secs.min(self.max_order_age_secs);
+        if effective_max_age == 0 || now_secs.saturating_sub(payload.issued_at) > effective_max_age
+        {
+            return Err(WardenError::StaleOrder {
+                issued_at: payload.issued_at,
+                now: now_secs,
+                max_age_secs: effective_max_age,
+            });
+        }
+
+        // 3. Anti-replay de order_id (fail-closed em envenenamento de lock).
+        let mut seen = self
+            .seen_order_ids
+            .lock()
+            .map_err(|_| WardenError::LockPoisoned)?;
+        if !seen.insert(payload.order_id.clone()) {
+            return Err(WardenError::ReplayedOrder {
+                order_id: payload.order_id.clone(),
+            });
+        }
+
+        let digest = *blake3::hash(&signing_bytes).as_bytes();
+        Ok(ValidatedWardenOrder {
+            payload: payload.clone(),
+            order_digest: digest,
         })
     }
 }
@@ -288,18 +366,24 @@ pub trait WardenStateStore: Send + Sync {
 
 #[derive(Debug, Default)]
 struct WardenStateInner {
-    #[allow(dead_code)]
     epoch: u64,
-    #[allow(dead_code)]
     active_latches: BTreeMap<String, WardenAddressLatch>,
-    #[allow(dead_code)]
     revoked_grants: BTreeSet<String>,
+}
+
+impl WardenStateInner {
+    fn to_snapshot(&self) -> WardenStateSnapshot {
+        WardenStateSnapshot {
+            epoch: self.epoch,
+            active_latches: self.active_latches.clone(),
+            revoked_grants: self.revoked_grants.clone(),
+        }
+    }
 }
 
 /// Implementação em memória protegida por `Mutex` (fail-closed em envenenamento) de W2.
 #[derive(Debug, Default)]
 pub struct InMemoryWardenStateStore {
-    #[allow(dead_code)]
     inner: Mutex<WardenStateInner>,
 }
 
@@ -312,40 +396,83 @@ impl InMemoryWardenStateStore {
 impl WardenStateStore for InMemoryWardenStateStore {
     fn apply_validated_order(
         &self,
-        _order: &ValidatedWardenOrder,
-        _now_secs: u64,
+        order: &ValidatedWardenOrder,
+        now_secs: u64,
     ) -> Result<WardenStateSnapshot, WardenError> {
-        Err(WardenError::NotImplemented {
-            component: "W2:InMemoryWardenStateStore",
-        })
+        let payload = order.payload();
+        let mut guard = self.inner.lock().map_err(|_| WardenError::LockPoisoned)?;
+
+        match payload.kind {
+            WardenOrderKind::LatchAndRevoke => {
+                guard.active_latches.insert(
+                    payload.target_address.clone(),
+                    WardenAddressLatch {
+                        address: payload.target_address.clone(),
+                        reason: payload.reason.clone(),
+                        latched_at: now_secs,
+                        order_id: payload.order_id.clone(),
+                    },
+                );
+                for grant_id in &payload.revoke_grant_ids {
+                    if !grant_id.trim().is_empty() {
+                        guard.revoked_grants.insert(grant_id.clone());
+                    }
+                }
+            }
+            WardenOrderKind::RevokeGrant => {
+                for grant_id in &payload.revoke_grant_ids {
+                    if !grant_id.trim().is_empty() {
+                        guard.revoked_grants.insert(grant_id.clone());
+                    }
+                }
+            }
+            WardenOrderKind::ResetLatch => {
+                // Invariante R-I28: remove APENAS o latch operacional; NUNCA toca `revoked_grants`.
+                guard.active_latches.remove(&payload.target_address);
+            }
+        }
+
+        guard.epoch = guard.epoch.saturating_add(1);
+        Ok(guard.to_snapshot())
     }
 
-    fn active_latch(&self, _address: &str) -> Result<Option<WardenAddressLatch>, WardenError> {
-        Err(WardenError::NotImplemented {
-            component: "W2:InMemoryWardenStateStore",
-        })
+    fn active_latch(&self, address: &str) -> Result<Option<WardenAddressLatch>, WardenError> {
+        let guard = self.inner.lock().map_err(|_| WardenError::LockPoisoned)?;
+        if let Some(global) = guard.active_latches.get(WARDEN_GLOBAL_ADDRESS) {
+            return Ok(Some(global.clone()));
+        }
+        Ok(guard.active_latches.get(address).cloned())
     }
 
-    fn is_grant_revoked(&self, _grant_id: &str) -> Result<bool, WardenError> {
-        Err(WardenError::NotImplemented {
-            component: "W2:InMemoryWardenStateStore",
-        })
+    fn is_grant_revoked(&self, grant_id: &str) -> Result<bool, WardenError> {
+        let guard = self.inner.lock().map_err(|_| WardenError::LockPoisoned)?;
+        Ok(guard.revoked_grants.contains(grant_id))
     }
 
     fn reset_latch(
         &self,
-        _target_address: &str,
-        _order: &ValidatedWardenOrder,
+        target_address: &str,
+        order: &ValidatedWardenOrder,
     ) -> Result<WardenStateSnapshot, WardenError> {
-        Err(WardenError::NotImplemented {
-            component: "W2:InMemoryWardenStateStore",
-        })
+        let payload = order.payload();
+        if payload.kind != WardenOrderKind::ResetLatch || payload.target_address != target_address {
+            return Err(WardenError::InvalidOrderPayload {
+                reason: format!(
+                    "reset_latch exige ordem ResetLatch para '{target_address}', recebido {:?} para '{}'",
+                    payload.kind, payload.target_address
+                ),
+            });
+        }
+        let mut guard = self.inner.lock().map_err(|_| WardenError::LockPoisoned)?;
+        // Invariante R-I28: limpa apenas o latch; `revoked_grants` é estritamente monotônico.
+        guard.active_latches.remove(target_address);
+        guard.epoch = guard.epoch.saturating_add(1);
+        Ok(guard.to_snapshot())
     }
 
     fn snapshot(&self) -> Result<WardenStateSnapshot, WardenError> {
-        Err(WardenError::NotImplemented {
-            component: "W2:InMemoryWardenStateStore",
-        })
+        let guard = self.inner.lock().map_err(|_| WardenError::LockPoisoned)?;
+        Ok(guard.to_snapshot())
     }
 }
 
@@ -420,19 +547,12 @@ pub trait WardenCheckAddress: Send + Sync {
 
 /// Implementação Ed25519 de W3 (`WardenCheckAddress`) acoplada a W2 (`WardenStateStore`).
 pub struct Ed25519WardenCheckAddress<S: WardenStateStore = InMemoryWardenStateStore> {
-    #[allow(dead_code)]
     state_store: Arc<S>,
-    #[allow(dead_code)]
     signing_key: SigningKey,
-    #[allow(dead_code)]
     verifying_key: VerifyingKey,
-    #[allow(dead_code)]
     token_ttl_secs: u64,
-    #[allow(dead_code)]
     max_clock_skew_secs: u64,
-    #[allow(dead_code)]
     nonce_counter: AtomicU64,
-    #[allow(dead_code)]
     consumed_tokens: Mutex<HashSet<String>>,
 }
 
@@ -448,7 +568,7 @@ impl<S: WardenStateStore> Ed25519WardenCheckAddress<S> {
             state_store,
             signing_key,
             verifying_key,
-            token_ttl_secs,
+            token_ttl_secs: token_ttl_secs.max(1),
             max_clock_skew_secs,
             nonce_counter: AtomicU64::new(1),
             consumed_tokens: Mutex::new(HashSet::new()),
@@ -463,26 +583,130 @@ impl<S: WardenStateStore> Ed25519WardenCheckAddress<S> {
 impl<S: WardenStateStore> WardenCheckAddress for Ed25519WardenCheckAddress<S> {
     fn check_address(
         &self,
-        _address: &str,
-        _grant_id: &str,
-        _operation_id: &str,
-        _now_secs: u64,
+        address: &str,
+        grant_id: &str,
+        operation_id: &str,
+        now_secs: u64,
     ) -> Result<CallToken, WardenError> {
-        Err(WardenError::NotImplemented {
-            component: "W3:Ed25519WardenCheckAddress::check_address",
-        })
+        if address.trim().is_empty() || grant_id.trim().is_empty() || operation_id.trim().is_empty()
+        {
+            return Err(WardenError::MissingCheckAddress {
+                address: address.to_string(),
+            });
+        }
+
+        // 1. Fail-closed se houver latch global ("*") ou latch específico do endereço em W2.
+        if let Some(latch) = self.state_store.active_latch(address)? {
+            return Err(WardenError::AddressLatched {
+                address: latch.address,
+                reason: latch.reason,
+            });
+        }
+
+        // 2. Fail-closed se o grant foi revogado permanentemente em W2 (`R-I28`).
+        if self.state_store.is_grant_revoked(grant_id)? {
+            return Err(WardenError::GrantPermanentlyRevoked {
+                grant_id: grant_id.to_string(),
+            });
+        }
+
+        // 3. Emite `CallToken` Ed25519 de vida curta vinculado ao endereço, grant e operação.
+        let snapshot = self.state_store.snapshot()?;
+        let seq = self.nonce_counter.fetch_add(1, Ordering::SeqCst);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(WARDEN_CALL_TOKEN_DOMAIN);
+        hasher.update(&seq.to_le_bytes());
+        hasher.update(address.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(grant_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(operation_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&now_secs.to_le_bytes());
+        let token_id = format!("ct-{seq}-{}", &hasher.finalize().to_hex()[..16]);
+
+        let claims = CallTokenClaims {
+            token_id,
+            address: address.to_string(),
+            grant_id: grant_id.to_string(),
+            operation_id: operation_id.to_string(),
+            state_epoch: snapshot.epoch,
+            issued_at: now_secs,
+            expires_at: now_secs.saturating_add(self.token_ttl_secs),
+        };
+        CallToken::sign(claims, &self.signing_key)
     }
 
     fn verify_call_token(
         &self,
-        _token: Option<&CallToken>,
-        _expected_address: &str,
-        _expected_operation_id: &str,
-        _now_secs: u64,
+        token: Option<&CallToken>,
+        expected_address: &str,
+        expected_operation_id: &str,
+        now_secs: u64,
     ) -> Result<CallTokenClaims, WardenError> {
-        Err(WardenError::NotImplemented {
-            component: "W3:Ed25519WardenCheckAddress::verify_call_token",
-        })
+        let token = token.ok_or(WardenError::MissingCallToken)?;
+        let claims = &token.claims;
+
+        // 1. Verificação estrita da assinatura Ed25519.
+        let signing_bytes = claims.canonical_signing_bytes()?;
+        let signature = decode_ed25519_signature(&token.signature_hex, true)?;
+        self.verifying_key
+            .verify_strict(&signing_bytes, &signature)
+            .map_err(|e| WardenError::InvalidCallTokenSignature {
+                reason: format!("verificação Ed25519 do call_token falhou: {e}"),
+            })?;
+
+        // 2. Verificação de escopo (endereço + operation_id).
+        if claims.address != expected_address {
+            return Err(WardenError::CallTokenScopeMismatch {
+                expected: expected_address.to_string(),
+                got: claims.address.clone(),
+            });
+        }
+        if claims.operation_id != expected_operation_id {
+            return Err(WardenError::CallTokenScopeMismatch {
+                expected: expected_operation_id.to_string(),
+                got: claims.operation_id.clone(),
+            });
+        }
+
+        // 3. Verificação de frescor e expiração curta.
+        if claims.expires_at <= claims.issued_at
+            || claims.expires_at.saturating_sub(claims.issued_at) > self.token_ttl_secs
+            || claims.issued_at > now_secs.saturating_add(self.max_clock_skew_secs)
+            || now_secs > claims.expires_at
+        {
+            return Err(WardenError::ExpiredCallToken {
+                expires_at: claims.expires_at,
+                now: now_secs,
+            });
+        }
+
+        // 4. Revalidação fail-closed do estado W2 atual (bloqueia tokens emitidos antes de latch/revogação).
+        if let Some(latch) = self.state_store.active_latch(&claims.address)? {
+            return Err(WardenError::AddressLatched {
+                address: latch.address,
+                reason: latch.reason,
+            });
+        }
+        if self.state_store.is_grant_revoked(&claims.grant_id)? {
+            return Err(WardenError::GrantPermanentlyRevoked {
+                grant_id: claims.grant_id.clone(),
+            });
+        }
+
+        // 5. Consumo único anti-replay de `token_id`.
+        let mut consumed = self
+            .consumed_tokens
+            .lock()
+            .map_err(|_| WardenError::LockPoisoned)?;
+        if !consumed.insert(claims.token_id.clone()) {
+            return Err(WardenError::ReplayedCallToken {
+                token_id: claims.token_id.clone(),
+            });
+        }
+
+        Ok(claims.clone())
     }
 }
 
@@ -498,6 +722,25 @@ pub enum KillHookOutcomeState {
     Stopping,
     Stopped,
     Unconfirmed,
+}
+
+/// Predicado puro de transição válida de estado do kill-hook em W4 (`R-I17`).
+pub const fn is_valid_outcome_transition(
+    from: Option<KillHookOutcomeState>,
+    to: KillHookOutcomeState,
+) -> bool {
+    matches!(
+        (from, to),
+        (None, KillHookOutcomeState::Acknowledged)
+            | (
+                Some(KillHookOutcomeState::Acknowledged),
+                KillHookOutcomeState::Stopping | KillHookOutcomeState::Unconfirmed
+            )
+            | (
+                Some(KillHookOutcomeState::Stopping),
+                KillHookOutcomeState::Stopped | KillHookOutcomeState::Unconfirmed
+            )
+    )
 }
 
 /// Evento individual de transição de estado no relatório de outcome.
@@ -539,7 +782,6 @@ pub trait OutcomeReportProducer: Send + Sync {
 /// Implementação em memória de W4 (`OutcomeReportProducer`).
 #[derive(Debug, Default)]
 pub struct InMemoryOutcomeReportProducer {
-    #[allow(dead_code)]
     reports: Mutex<BTreeMap<String, KillHookOutcomeReport>>,
 }
 
@@ -552,27 +794,140 @@ impl InMemoryOutcomeReportProducer {
 impl OutcomeReportProducer for InMemoryOutcomeReportProducer {
     fn record_transition(
         &self,
-        _order_id: &str,
-        _target_address: &str,
-        _next_state: KillHookOutcomeState,
-        _recorded_at: u64,
-        _detail: &str,
+        order_id: &str,
+        target_address: &str,
+        next_state: KillHookOutcomeState,
+        recorded_at: u64,
+        detail: &str,
     ) -> Result<KillHookOutcomeReport, WardenError> {
-        Err(WardenError::NotImplemented {
-            component: "W4:InMemoryOutcomeReportProducer",
-        })
+        if order_id.trim().is_empty()
+            || target_address.trim().is_empty()
+            || detail.trim().is_empty()
+        {
+            return Err(WardenError::CorruptedOutcomeReport {
+                reason: "order_id, target_address e detail são obrigatórios".into(),
+            });
+        }
+
+        let mut guard = self.reports.lock().map_err(|_| WardenError::LockPoisoned)?;
+        let current = guard.get(order_id).map(|r| r.current_state);
+
+        if !is_valid_outcome_transition(current, next_state) {
+            return Err(WardenError::InvalidOutcomeTransition {
+                from: current,
+                to: next_state,
+            });
+        }
+
+        let transition = OutcomeStateTransition {
+            state: next_state,
+            recorded_at,
+            detail: detail.to_string(),
+        };
+
+        let report = match guard.get_mut(order_id) {
+            Some(existing) => {
+                if existing.target_address != target_address {
+                    return Err(WardenError::CorruptedOutcomeReport {
+                        reason: format!(
+                            "target_address divergente para ordem '{order_id}': esperado '{}', recebido '{target_address}'",
+                            existing.target_address
+                        ),
+                    });
+                }
+                if let Some(last) = existing.transitions.last() {
+                    if recorded_at < last.recorded_at {
+                        return Err(WardenError::CorruptedOutcomeReport {
+                            reason: format!(
+                                "timestamp não monotônico no OutcomeReport ({recorded_at} < {})",
+                                last.recorded_at
+                            ),
+                        });
+                    }
+                }
+                existing.current_state = next_state;
+                existing.transitions.push(transition);
+                existing.clone()
+            }
+            None => {
+                let created = KillHookOutcomeReport {
+                    order_id: order_id.to_string(),
+                    target_address: target_address.to_string(),
+                    current_state: next_state,
+                    transitions: vec![transition],
+                    freeze_status: WARDEN_FREEZE_STATUS.to_string(),
+                };
+                guard.insert(order_id.to_string(), created.clone());
+                created
+            }
+        };
+
+        Ok(report)
     }
 
-    fn get_report(&self, _order_id: &str) -> Result<Option<KillHookOutcomeReport>, WardenError> {
-        Err(WardenError::NotImplemented {
-            component: "W4:InMemoryOutcomeReportProducer",
-        })
+    fn get_report(&self, order_id: &str) -> Result<Option<KillHookOutcomeReport>, WardenError> {
+        let guard = self.reports.lock().map_err(|_| WardenError::LockPoisoned)?;
+        Ok(guard.get(order_id).cloned())
     }
 
-    fn validate_report(&self, _report: &KillHookOutcomeReport) -> Result<(), WardenError> {
-        Err(WardenError::NotImplemented {
-            component: "W4:InMemoryOutcomeReportProducer",
-        })
+    fn validate_report(&self, report: &KillHookOutcomeReport) -> Result<(), WardenError> {
+        if report.order_id.trim().is_empty() || report.target_address.trim().is_empty() {
+            return Err(WardenError::CorruptedOutcomeReport {
+                reason: "order_id e target_address não podem ser vazios".into(),
+            });
+        }
+        if report.freeze_status != WARDEN_FREEZE_STATUS {
+            return Err(WardenError::CorruptedOutcomeReport {
+                reason: format!(
+                    "fronteira epistêmica violada: freeze_status='{}', esperado '{}'",
+                    report.freeze_status, WARDEN_FREEZE_STATUS
+                ),
+            });
+        }
+        if report.transitions.is_empty() {
+            return Err(WardenError::CorruptedOutcomeReport {
+                reason: "relatório sem transições registradas".into(),
+            });
+        }
+
+        let mut prev_state: Option<KillHookOutcomeState> = None;
+        let mut prev_ts: Option<u64> = None;
+        for step in &report.transitions {
+            if step.detail.trim().is_empty() {
+                return Err(WardenError::CorruptedOutcomeReport {
+                    reason: "transição com detail vazio".into(),
+                });
+            }
+            if !is_valid_outcome_transition(prev_state, step.state) {
+                return Err(WardenError::InvalidOutcomeTransition {
+                    from: prev_state,
+                    to: step.state,
+                });
+            }
+            if let Some(last_ts) = prev_ts {
+                if step.recorded_at < last_ts {
+                    return Err(WardenError::CorruptedOutcomeReport {
+                        reason: format!(
+                            "timestamp não monotônico ({} < {last_ts})",
+                            step.recorded_at
+                        ),
+                    });
+                }
+            }
+            prev_state = Some(step.state);
+            prev_ts = Some(step.recorded_at);
+        }
+
+        if prev_state != Some(report.current_state) {
+            return Err(WardenError::CorruptedOutcomeReport {
+                reason: format!(
+                    "current_state ({:?}) diverge da última transição ({:?})",
+                    report.current_state, prev_state
+                ),
+            });
+        }
+
+        Ok(())
     }
 }
 
