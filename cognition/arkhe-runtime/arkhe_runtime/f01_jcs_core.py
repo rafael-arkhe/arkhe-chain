@@ -312,6 +312,27 @@ def is_strict_sha256_hex(
     return True
 
 
+def decode_strict_hex_bytes(
+    value: Any,
+    expected_bytes: int | None = None,
+    *,
+    expected_len: int | None = None,
+    lowercase_only: bool = True,
+    allow_empty: bool = False,
+    allow_0x_prefix: bool = False,
+    allow_sha256_prefix: bool = False,
+    field_name: str = "hex",
+    reason: str = "invalid_strict_hex",
+) -> bytes:
+    """Decodifica string hexadecimal estrita em `bytes` sob disciplina F0.1, fail-closed.
+
+    Valida `value` via `is_strict_hex(...)` antes de invocar `bytes.fromhex(...)`,
+    rejeitando whitespace interno/externo, prefixos não autorizados, comprimento inválido
+    ou caracteres fora do conjunto permitido com `F01JcsCanonicalizationError`.
+    """
+    raise NotImplementedError("decode_strict_hex_bytes pendente de implementação no Commit 2")
+
+
 def sha256_jcs_canonical(payload: Any) -> str:
     """Calcula digest SHA-256 (64 hex minúsculos) sobre `UTF-8 -> NFC -> JCS` (RFC 8785) fail-closed."""
     return hashlib.sha256(jcs_canonical_bytes(payload)).hexdigest()
@@ -322,6 +343,7 @@ __all__ = [
     "STRICT_HEX_CHARS",
     "STRICT_HEX_LOWER_CHARS",
     "F01JcsCanonicalizationError",
+    "decode_strict_hex_bytes",
     "is_strict_hex",
     "is_strict_sha256_hex",
     "jcs_canonical_bytes",
