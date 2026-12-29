@@ -1,7 +1,8 @@
-//! Transporte unificado multi-transporte `libp2p` (TCP + Noise + Yamux + QUIC v1 + WebRTC +
+//! Transporte unificado multi-transporte `libp2p` (TCP + Noise + Yamux + QUIC v1 +
 //! `Circuit Relay v2` autenticado + `AutoNAT` + `DCUtR` + CBOR) e listener `WebTransport`
 //! (HTTP/3 sobre QUIC + TLS 1.3 com `certhash` Ed25519 rotacionável) do `omninode`
-//! (`I-05`, `P2P-AC09..AC12`).
+//! (`I-05`, `P2P-AC09..AC12`). O suporte experimental a WebRTC permanece isolado no sidecar
+//! `p2p/experimental/webrtc-bridge` (`NOT_PRODUCTION_QUALIFIED`).
 //!
 //! Serve simultaneamente os protocolos `/arkhe/omninode/rpc/1.0.0` (`OmniNodeRequest`) e
 //! `/arkhe/omninode/chunk/1.0.0` (`ChunkRequest`) sob um único swarm protegido por
@@ -41,7 +42,6 @@ use libp2p_request_response::{self as request_response, ProtocolSupport};
 use libp2p_swarm::dial_opts::DialOpts;
 use libp2p_swarm::{self as swarm, NetworkBehaviour, StreamProtocol, Swarm, SwarmEvent};
 use libp2p_tcp as tcp;
-use libp2p_webrtc as webrtc;
 use libp2p_yamux as yamux;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
@@ -210,21 +210,11 @@ fn build_unified_transport(
     let quic_transport = quic::tokio::Transport::new(quic::Config::new(identity))
         .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
 
-    let webrtc_cert = webrtc::tokio::Certificate::generate(&mut rand::thread_rng())
-        .map_err(|err| io::Error::other(format!("falha ao gerar certificado WebRTC: {err}")))?;
-    let webrtc_transport = webrtc::tokio::Transport::new(identity.clone(), webrtc_cert)
-        .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
-
     let tcp_or_relay = OrTransport::new(relay_transport, tcp_transport).map(|out, _| match out {
         Either::Left(v) => v,
         Either::Right(v) => v,
     });
-    let quic_or_webrtc =
-        OrTransport::new(quic_transport, webrtc_transport).map(|out, _| match out {
-            Either::Left(v) => v,
-            Either::Right(v) => v,
-        });
-    let unified = OrTransport::new(quic_or_webrtc, tcp_or_relay)
+    let unified = OrTransport::new(quic_transport, tcp_or_relay)
         .map(|out, _| match out {
             Either::Left(v) => v,
             Either::Right(v) => v,
@@ -234,8 +224,9 @@ fn build_unified_transport(
     Ok(unified)
 }
 
-/// Construtor unificado multi-transporte `libp2p` (QUIC/WebTransport, WebRTC, Circuit Relay v2
-/// autenticado e TCP+Noise+Yamux) que substitui o antigo construtor TCP-only.
+/// Construtor unificado multi-transporte `libp2p` (QUIC v1, Circuit Relay v2 autenticado e
+/// TCP+Noise+Yamux) que substitui o antigo construtor TCP-only, mantendo WebRTC isolado no
+/// sidecar experimental `p2p/experimental/webrtc-bridge` (`NOT_PRODUCTION_QUALIFIED`).
 fn build_unified_swarm<B, F>(
     identity: Keypair,
     behaviour_fn: F,
@@ -1654,25 +1645,14 @@ async fn execute_rpc_over_multiaddr(
         DEFAULT_RPC_CLIENT_TIMEOUT,
     )?;
 
-    let needs_webrtc_listener = effective_addr
+    let needs_webrtc_sidecar = effective_addr
         .iter()
         .any(|proto| matches!(proto, libp2p_core::multiaddr::Protocol::WebRTCDirect));
-    if needs_webrtc_listener {
-        let local_webrtc: Multiaddr = "/ip4/127.0.0.1/udp/0/webrtc-direct"
-            .parse()
-            .expect("multiaddr WebRTC local válido");
-        swarm
-            .listen_on(local_webrtc)
-            .map_err(|err| io::Error::other(err.to_string()))?;
-        loop {
-            match swarm.select_next_some().await {
-                SwarmEvent::NewListenAddr { .. } => break,
-                SwarmEvent::ListenerError { error, .. } => {
-                    return Err(io::Error::other(error.to_string()));
-                }
-                _ => {}
-            }
-        }
+    if needs_webrtc_sidecar {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "transporte WebRTC isolado no sidecar experimental p2p/experimental/webrtc-bridge (NOT_PRODUCTION_QUALIFIED; RUSTSEC-2026-0387)",
+        ));
     }
 
     let dial_opts = if is_relayed {

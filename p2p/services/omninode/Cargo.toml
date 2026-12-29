@@ -44,7 +44,6 @@ libp2p-relay = "0.21"
 libp2p-request-response = { version = "0.29", features = ["cbor"] }
 libp2p-swarm = { version = "0.47", features = ["macros", "tokio"] }
 libp2p-tcp = { version = "0.44", features = ["tokio"] }
-libp2p-webrtc = { version = "0.9.0-alpha", features = ["tokio"] }
 libp2p-yamux = "0.47"
 opentelemetry.workspace = true
 # Justificativa: emissão de certificado X.509 Ed25519 rotacionável (<= 14 dias) para certhash WebTransport (já presente no Cargo.lock).
