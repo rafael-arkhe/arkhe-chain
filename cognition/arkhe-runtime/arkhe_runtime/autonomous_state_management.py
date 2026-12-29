@@ -31,6 +31,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     sha256_jcs_canonical,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 from arkhe_runtime.trajectory_safety import (
     DEFAULT_STEP_RISK_WEIGHT,
     TrajectoryStepRecord,
@@ -638,18 +639,11 @@ class WormGraphAsmStateManager:
     def _normalize_bytes32(value: str | None, fallback_seed: str) -> str:
         from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256_hex
 
-        if value:
-            cleaned = str(value).strip().lower()
-            if cleaned.startswith("0x"):
-                cleaned = cleaned[2:]
-            if len(cleaned) == 64:
-                try:
-                    bytes.fromhex(cleaned)
-                    candidate = "0x" + cleaned
-                    if candidate != ZERO_BYTES32_HEX:
-                        return candidate
-                except ValueError:
-                    pass
+        if isinstance(value, str) and is_strict_hex(value, expected_len=64, allow_0x_prefix=True):
+            body = value[2:] if value.startswith("0x") else value
+            candidate = "0x" + body
+            if candidate != ZERO_BYTES32_HEX:
+                return candidate
         return keccak256_hex(fallback_seed.encode("utf-8"))
 
     @staticmethod

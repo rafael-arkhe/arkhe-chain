@@ -1,4 +1,5 @@
 import * as path from "path";
+import { parseStrictJsonF01 } from "../utils/strict-json";
 
 export interface WasmMmrVerifier {
   compute_mmr_root_json(leavesHexJson: string): string;
@@ -89,20 +90,24 @@ export async function verifyMmrTool(
   bundleJson: string
 ): Promise<{ valid: boolean; baggedPeak?: string }> {
   try {
-    const parsed = JSON.parse(bundleJson);
+    const parsed = parseStrictJsonF01(bundleJson);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { valid: false };
+    }
+    const raw = parsed as Record<string, unknown>;
     if (
-      !parsed ||
-      typeof parsed !== "object" ||
-      !parsed.mmr_proof ||
-      typeof parsed.mmr_proof !== "object" ||
-      !parsed.sealed_checkpoint ||
-      typeof parsed.sealed_checkpoint !== "object"
+      !raw.mmr_proof ||
+      typeof raw.mmr_proof !== "object" ||
+      Array.isArray(raw.mmr_proof) ||
+      !raw.sealed_checkpoint ||
+      typeof raw.sealed_checkpoint !== "object" ||
+      Array.isArray(raw.sealed_checkpoint)
     ) {
       return { valid: false };
     }
 
-    const proof = parsed.mmr_proof as Record<string, unknown>;
-    const checkpoint = parsed.sealed_checkpoint as Record<string, unknown>;
+    const proof = raw.mmr_proof as Record<string, unknown>;
+    const checkpoint = raw.sealed_checkpoint as Record<string, unknown>;
 
     // Exige perfil explícito AKG-MMR-v2 para rejeitar provas AKG-MMR-v1 ou sem versão.
     if (proof.profile !== PROFILE_ID) {
@@ -138,8 +143,8 @@ export async function verifyMmrTool(
     }
 
     const leafHex =
-      normalizeDigest32Hex(parsed.leaf) ??
-      normalizeDigest32Hex(parsed.leaf_hash) ??
+      normalizeDigest32Hex(raw.leaf) ??
+      normalizeDigest32Hex(raw.leaf_hash) ??
       normalizeDigest32Hex(proof.leaf) ??
       normalizeDigest32Hex(proof.leaf_hash);
     if (!leafHex) {
@@ -175,7 +180,7 @@ export async function verifyMmrConsistencyTool(
   bundleJson: string
 ): Promise<{ valid: boolean; oldRoot?: string; newRoot?: string }> {
   try {
-    const parsed = JSON.parse(bundleJson);
+    const parsed = parseStrictJsonF01(bundleJson);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return { valid: false };
     }

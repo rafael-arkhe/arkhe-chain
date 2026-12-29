@@ -32,6 +32,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 
 if TYPE_CHECKING:
     from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
@@ -168,29 +169,11 @@ def _require_signed_bps(
 
 
 def _is_hex64(value: str) -> bool:
-    if not isinstance(value, str):
-        return False
-    cleaned = value.strip().lower()
-    if len(cleaned) != 64:
-        return False
-    try:
-        bytes.fromhex(cleaned)
-    except ValueError:
-        return False
-    return True
+    return is_strict_hex(value, expected_len=64)
 
 
 def _is_hex128(value: str) -> bool:
-    if not isinstance(value, str):
-        return False
-    cleaned = value.strip().lower()
-    if len(cleaned) != 128:
-        return False
-    try:
-        bytes.fromhex(cleaned)
-    except ValueError:
-        return False
-    return True
+    return is_strict_hex(value, expected_len=128)
 
 
 def _reject_floats_in_payload(value: Any, field_name: str) -> None:

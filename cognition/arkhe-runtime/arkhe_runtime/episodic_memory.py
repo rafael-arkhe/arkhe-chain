@@ -43,6 +43,7 @@ from arkhe_runtime.experiment_contract import (
     sha256_jcs_canonical,
     strict_json_loads,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 from arkhe_runtime.http_egress import fetch_bounded_json
 from arkhe_runtime.model_artifact_manifest import (
     RING6_CANONICAL_ESCALATION_PATH,
@@ -1002,31 +1003,18 @@ class AnchoredReceipt:
 
 
 def _normalize_hex32(value: str) -> str:
-    raw = value.lower()
-    if raw.startswith("0x"):
-        raw = raw[2:]
-    if len(raw) != 64:
+    if not is_strict_hex(value, expected_len=64, allow_0x_prefix=True):
         raise EpisodicMemoryVerificationError(
-            f"bytes32 inválido (esperados 64 hex chars): {value!r}"
+            f"bytes32 inválido (esperados 64 hex minúsculos estritos): {value!r}"
         )
-    bytes.fromhex(raw)
+    raw = value[2:] if value.startswith("0x") else value
     return "0x" + raw
 
 
 def _is_non_zero_hex(value: Any, *, exact_len: int | None = None) -> bool:
-    if not isinstance(value, str):
+    if not is_strict_hex(value, expected_len=exact_len, allow_0x_prefix=True):
         return False
-    raw = value.strip().lower()
-    if raw.startswith("0x"):
-        raw = raw[2:]
-    if not raw or (len(raw) % 2) != 0:
-        return False
-    if exact_len is not None and len(raw) != exact_len:
-        return False
-    try:
-        bytes.fromhex(raw)
-    except ValueError:
-        return False
+    raw = value[2:] if value.startswith("0x") else value
     return any(ch != "0" for ch in raw)
 
 

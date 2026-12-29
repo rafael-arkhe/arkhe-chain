@@ -39,41 +39,31 @@ pub fn custody_envelope(
     )
 }
 
-/// Verifica assinaturas, exige coerência fail-closed entre `prev_transfer` e
-/// `parent_record_hash` para um registro de custódia do mesmo ativo e confirma
-/// o envelope canônico no log. Retorna o `record_hash` canônico admitido.
-pub async fn record_transfer<S>(
-    store: &S,
-    signed: &SignedTransfer,
-    parent_record_hash: Option<Digest32>,
-) -> Result<Digest32, String>
+/// Verify signatures, require the predecessor to be a stored transfer of the
+/// same asset, then commit. Returns the canonical envelope record hash.
+pub async fn record_transfer<S>(store: &S, signed: &SignedTransfer) -> Result<Digest32, String>
 where
     S: EvidenceReader + EvidenceCommitter + ?Sized,
 {
     let t = signed.verify()?;
-    match (t.prev_transfer, parent_record_hash) {
-        (None, None) => {}
-        (Some(_), None) => {
-            return Err("previous transfer is not in the evidence log".into());
-        }
-        (None, Some(_)) => {
-            return Err("genesis transfer cannot reference a parent record".into());
-        }
-        (Some(prev_obj), Some(parent_hash)) => {
-            let parent = store
-                .get(parent_hash)
-                .await?
-                .ok_or("previous transfer is not in the evidence log")?;
-            if parent.kind != CUSTODY_KIND
-                || parent.subject != CustodyTransfer::asset_subject(&t.asset_id)
-            {
+    let asset_subject = CustodyTransfer::asset_subject(&t.asset_id);
+    let parent_record_hash = if let Some(prev) = t.prev_transfer {
+        if let Some(parent) = store
+            .find_by_policy_digest(CUSTODY_KIND, asset_subject, prev)
+            .await?
+        {
+            if parent.kind != CUSTODY_KIND || parent.subject != asset_subject {
                 return Err("previous record is not a transfer of this asset".into());
             }
-            if parent.policy_digest != Some(prev_obj) {
-                return Err("previous record does not match transfer prev_transfer".into());
-            }
+            Some(parent.record_hash)
+        } else if store.get(prev).await?.is_some() {
+            return Err("previous record is not a transfer of this asset".into());
+        } else {
+            return Err("previous transfer is not in the evidence log".into());
         }
-    }
+    } else {
+        None
+    };
     store
         .append_verified(custody_envelope(&t, signed, parent_record_hash))
         .await

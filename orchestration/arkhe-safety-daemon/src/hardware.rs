@@ -14,7 +14,7 @@ use arkhe_safety_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 
@@ -272,56 +272,176 @@ impl HardwareEStopDriver for EtherCatHardwareEStopAdapter {
     }
 }
 
-/// Non-blocking adapter bridging `arkhe_gate::HardwareStopSink` (e.g. `FileHardwareStopSink`
-/// for `--estop-file` / `--estop-gpio`) into [`HardwareEStopDriver`] without performing
-/// synchronous disk/sysfs I/O on the 1 kHz control loop or 10 ms watchdog thread.
+enum SinkWorkerMessage {
+    Trigger {
+        stage: arkhe_gate::WatchdogStage,
+        reason: String,
+    },
+    Clear {
+        reply: std::sync::mpsc::SyncSender<Result<(), String>>,
+    },
+}
+
+/// Adaptador não bloqueante que integra `arkhe_gate::HardwareStopSink` (por exemplo,
+/// `FileHardwareStopSink` para `--estop-file` / `--estop-gpio`) em [`HardwareEStopDriver`]
+/// sem realizar I/O síncrono de disco/sysfs no loop de controle de 1 kHz ou na thread
+/// watchdog de 10 ms.
+///
+/// Qualquer falha ao criar a thread do sink, enfileirar no canal (`try_send`) ou executar
+/// `trigger_estop` / `clear_estop` marca `sink_faulted = true` (fail-closed), mantendo
+/// `is_sto_latched() == true`.
 pub struct CompositeHardwareEStopDriver {
     primary: Arc<dyn HardwareEStopDriver>,
     sink: Arc<dyn arkhe_gate::HardwareStopSink>,
-    sink_tx: std::sync::mpsc::SyncSender<(arkhe_gate::WatchdogStage, String)>,
+    sink_tx: std::sync::mpsc::SyncSender<SinkWorkerMessage>,
+    sink_faulted: Arc<AtomicBool>,
 }
 
 impl CompositeHardwareEStopDriver {
-    /// Wraps a primary real-time driver (such as [`EtherCatHardwareEStopAdapter`]) and
-    /// dispatches `HardwareStopSink::trigger_estop` writes to a dedicated background thread.
+    /// Encapsula um driver primário em tempo real (como [`EtherCatHardwareEStopAdapter`]) e
+    /// despacha operações de `HardwareStopSink` (`trigger_estop` e `clear_estop`) para uma
+    /// thread dedicada em segundo plano.
+    ///
+    /// Falha fechado retornando `Err` caso a thread dedicada do sink não possa ser criada.
+    pub fn try_new(
+        primary: Arc<dyn HardwareEStopDriver>,
+        sink: Arc<dyn arkhe_gate::HardwareStopSink>,
+    ) -> Result<Self, String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SinkWorkerMessage>(128);
+        let sink_faulted = Arc::new(AtomicBool::new(false));
+        let bg_sink = Arc::clone(&sink);
+        let bg_faulted = Arc::clone(&sink_faulted);
+        std::thread::Builder::new()
+            .name("safety-hw-stop-sink".into())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        SinkWorkerMessage::Trigger { stage, reason } => {
+                            if let Err(io_err) = bg_sink.trigger_estop(stage, &reason) {
+                                bg_faulted.store(true, Ordering::SeqCst);
+                                tracing::error!(
+                                    stage = stage.as_str(),
+                                    reason = %reason,
+                                    error = %io_err,
+                                    "falha ao acionar HardwareStopSink em segundo plano; driver travado em modo fail-closed"
+                                );
+                            }
+                        }
+                        SinkWorkerMessage::Clear { reply } => {
+                            let clear_res = bg_sink.clear_estop();
+                            match &clear_res {
+                                Ok(()) => bg_faulted.store(false, Ordering::SeqCst),
+                                Err(clear_err) => {
+                                    bg_faulted.store(true, Ordering::SeqCst);
+                                    tracing::error!(
+                                        error = %clear_err,
+                                        "falha ao limpar latch do HardwareStopSink em segundo plano; mantendo estado fail-closed"
+                                    );
+                                }
+                            }
+                            if let Err(send_err) = reply.send(clear_res) {
+                                tracing::warn!(
+                                    error = %send_err,
+                                    "receptor de clear_latches encerrado antes da confirmação do worker do HardwareStopSink"
+                                );
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("failed_to_spawn_hw_stop_sink_thread:{e}"))?;
+        Ok(Self {
+            primary,
+            sink,
+            sink_tx: tx,
+            sink_faulted,
+        })
+    }
+
+    /// Construtor infalível de compatibilidade: caso a inicialização da thread de segundo plano
+    /// falhe, entra imediatamente em estado `sink_faulted` (fail-closed), travando
+    /// `is_sto_latched()` em `true`.
     pub fn new(
         primary: Arc<dyn HardwareEStopDriver>,
         sink: Arc<dyn arkhe_gate::HardwareStopSink>,
     ) -> Self {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(arkhe_gate::WatchdogStage, String)>(128);
-        let bg_sink = Arc::clone(&sink);
-        let _ = std::thread::Builder::new()
-            .name("safety-hw-stop-sink".into())
-            .spawn(move || {
-                while let Ok((stage, reason)) = rx.recv() {
-                    let _ = bg_sink.trigger_estop(stage, &reason);
+        match Self::try_new(Arc::clone(&primary), Arc::clone(&sink)) {
+            Ok(driver) => driver,
+            Err(err) => {
+                let (tx, _rx) = std::sync::mpsc::sync_channel::<SinkWorkerMessage>(1);
+                tracing::error!(
+                    error = %err,
+                    "falha ao inicializar thread de segundo plano do HardwareStopSink; driver travado em modo fail-closed"
+                );
+                Self {
+                    primary,
+                    sink,
+                    sink_tx: tx,
+                    sink_faulted: Arc::new(AtomicBool::new(true)),
                 }
-            });
-        Self {
-            primary,
-            sink,
-            sink_tx: tx,
+            }
         }
     }
 
     pub fn sink(&self) -> &Arc<dyn arkhe_gate::HardwareStopSink> {
         &self.sink
     }
+
+    /// Retorna `true` se o worker ou o canal do `HardwareStopSink` entrou em falha fail-closed.
+    pub fn is_sink_faulted(&self) -> bool {
+        self.sink_faulted.load(Ordering::Acquire)
+    }
 }
 
 impl HardwareEStopDriver for CompositeHardwareEStopDriver {
     fn command_stop(&self, mode: HardwareStopCommand, reason: &str) -> Result<(), String> {
-        let res = self.primary.command_stop(mode, reason);
+        let primary_res = self.primary.command_stop(mode, reason);
         let stage = match mode {
             HardwareStopCommand::QuickStop => arkhe_gate::WatchdogStage::ActiveStop,
             HardwareStopCommand::SafeTorqueOff => arkhe_gate::WatchdogStage::DeEnergized,
         };
-        let _ = self.sink_tx.try_send((stage, reason.to_string()));
-        res
+        let sink_res = match self.sink_tx.try_send(SinkWorkerMessage::Trigger {
+            stage,
+            reason: reason.to_string(),
+        }) {
+            Ok(()) => {
+                if self.sink_faulted.load(Ordering::Acquire) {
+                    Err("hardware_stop_sink_faulted".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                self.sink_faulted.store(true, Ordering::SeqCst);
+                tracing::error!(
+                    stage = stage.as_str(),
+                    reason = %reason,
+                    "canal do HardwareStopSink saturado (Full); driver travado em modo fail-closed"
+                );
+                Err("hardware_stop_sink_channel_full".to_string())
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                self.sink_faulted.store(true, Ordering::SeqCst);
+                tracing::error!(
+                    stage = stage.as_str(),
+                    reason = %reason,
+                    "canal do HardwareStopSink desconectado (Disconnected); driver travado em modo fail-closed"
+                );
+                Err("hardware_stop_sink_channel_disconnected".to_string())
+            }
+        };
+        match (primary_res, sink_res) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(primary_err), Ok(())) => Err(primary_err),
+            (Ok(()), Err(sink_err)) => Err(sink_err),
+            (Err(primary_err), Err(sink_err)) => Err(format!("{primary_err}; {sink_err}")),
+        }
     }
 
     fn is_sto_latched(&self) -> bool {
-        self.primary.is_sto_latched() || self.sink.is_estop_active()
+        self.primary.is_sto_latched()
+            || self.sink.is_estop_active()
+            || self.sink_faulted.load(Ordering::Acquire)
     }
 
     fn is_quick_stop_latched(&self) -> bool {
@@ -333,7 +453,37 @@ impl HardwareEStopDriver for CompositeHardwareEStopDriver {
     }
 
     fn clear_latches(&self) -> Result<(), String> {
-        self.primary.clear_latches()
+        self.primary.clear_latches()?;
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        match self
+            .sink_tx
+            .try_send(SinkWorkerMessage::Clear { reply: reply_tx })
+        {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                self.sink_faulted.store(true, Ordering::SeqCst);
+                return Err("hardware_stop_sink_channel_full".to_string());
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                self.sink_faulted.store(true, Ordering::SeqCst);
+                return Err("hardware_stop_sink_channel_disconnected".to_string());
+            }
+        }
+        match reply_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                self.sink_faulted.store(true, Ordering::SeqCst);
+                Err(err)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.sink_faulted.store(true, Ordering::SeqCst);
+                Err("hardware_stop_sink_clear_timeout".to_string())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                self.sink_faulted.store(true, Ordering::SeqCst);
+                Err("hardware_stop_sink_channel_disconnected".to_string())
+            }
+        }
     }
 
     fn fsoe_bridge(&self) -> Option<Arc<dyn FsoePlcBridge + Send + Sync>> {

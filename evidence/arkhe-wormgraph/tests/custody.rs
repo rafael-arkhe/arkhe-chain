@@ -16,23 +16,31 @@ use support::{chain, key, sign, transfer, ASSET};
 async fn chain_is_recorded_in_order_with_causal_links() {
     let graph = WormGraph::new();
     let (transfers, signed) = chain(3);
-    let mut hashes = Vec::new();
-    let mut parent = None;
+    let mut record_hashes = Vec::new();
     for s in &signed {
-        let h = record_transfer(&graph, s, parent).await.unwrap();
-        hashes.push(h);
-        parent = Some(h);
+        record_hashes.push(record_transfer(&graph, s).await.unwrap());
     }
-    let head = graph.get(hashes[2]).await.unwrap().unwrap();
+    let head = graph.get(record_hashes[2]).await.unwrap().unwrap();
     assert_eq!(head.kind, CUSTODY_KIND);
     assert_eq!(head.subject, CustodyTransfer::asset_subject(ASSET));
     assert_eq!(head.policy_digest, Some(transfers[2].object_digest()));
-    assert_eq!(head.causal_parents, vec![hashes[1]]);
+    assert_eq!(head.causal_parents, vec![record_hashes[1]]);
+    assert_eq!(
+        graph
+            .find_by_policy_digest(
+                CUSTODY_KIND,
+                CustodyTransfer::asset_subject(ASSET),
+                transfers[2].object_digest(),
+            )
+            .await
+            .unwrap(),
+        Some(head)
+    );
     // Recording the same signed transfer again is idempotent.
-    let replay = record_transfer(&graph, &signed[2], Some(hashes[1]))
-        .await
-        .unwrap();
-    assert_eq!(replay, hashes[2]);
+    assert_eq!(
+        record_transfer(&graph, &signed[2]).await.unwrap(),
+        record_hashes[2]
+    );
 }
 
 #[tokio::test]
@@ -40,58 +48,73 @@ async fn transfer_without_recorded_predecessor_is_refused() {
     let graph = WormGraph::new();
     let (_, signed) = chain(2);
     assert_eq!(
-        record_transfer(&graph, &signed[1], None).await.unwrap_err(),
+        record_transfer(&graph, &signed[1]).await.unwrap_err(),
         "previous transfer is not in the evidence log"
-    );
-    assert_eq!(
-        record_transfer(&graph, &signed[1], Some(Digest32([7; 32])))
-            .await
-            .unwrap_err(),
-        "previous transfer is not in the evidence log"
-    );
-    assert_eq!(
-        record_transfer(&graph, &signed[0], Some(Digest32([7; 32])))
-            .await
-            .unwrap_err(),
-        "genesis transfer cannot reference a parent record"
     );
 }
 
 #[tokio::test]
 async fn predecessor_must_be_a_transfer_of_the_same_asset() {
     let graph = WormGraph::new();
-    let unrelated = Digest32([9; 32]);
-    let unrelated_env = WormGraph::build_canonical_envelope(
-        "WorkerExecutionRecord",
-        Digest32::ZERO,
-        unrelated,
-        None,
-        vec![],
-    );
-    graph.append_verified(unrelated_env.clone()).await.unwrap();
+    let unrelated = graph
+        .append_verified(WormGraph::build_canonical_envelope(
+            "WorkerExecutionRecord",
+            Digest32::ZERO,
+            Digest32([9; 32]),
+            None,
+            vec![],
+        ))
+        .await
+        .unwrap();
     let t = transfer(1, Some(unrelated));
     let s = sign(&t, &key(1), &key(2));
     assert_eq!(
-        record_transfer(&graph, &s, Some(unrelated_env.record_hash))
-            .await
-            .unwrap_err(),
+        record_transfer(&graph, &s).await.unwrap_err(),
         "previous record is not a transfer of this asset"
     );
+}
 
-    // Fail-closed: parent_record_hash apontando para outra transferência do mesmo ativo
-    // cujo object_digest (policy_digest) difere de t.prev_transfer deve ser rejeitado.
-    let (transfers, signed) = chain(3);
-    let h0 = record_transfer(&graph, &signed[0], None).await.unwrap();
-    let _h1 = record_transfer(&graph, &signed[1], Some(h0)).await.unwrap();
+#[tokio::test]
+async fn find_by_policy_digest_filters_by_kind_subject_and_policy_digest() {
+    let graph = WormGraph::new();
+    let subject = CustodyTransfer::asset_subject(ASSET);
+    let policy = Digest32([7; 32]);
+    let envelope = WormGraph::build_canonical_envelope(
+        CUSTODY_KIND,
+        subject,
+        Digest32([8; 32]),
+        Some(policy),
+        vec![],
+    );
+    graph.append_verified(envelope.clone()).await.unwrap();
+
     assert_eq!(
-        transfers[2].prev_transfer,
-        Some(transfers[1].object_digest())
+        graph
+            .find_by_policy_digest(CUSTODY_KIND, subject, policy)
+            .await
+            .unwrap(),
+        Some(envelope)
     );
     assert_eq!(
-        record_transfer(&graph, &signed[2], Some(h0))
+        graph
+            .find_by_policy_digest("OtherKind", subject, policy)
             .await
-            .unwrap_err(),
-        "previous record does not match transfer prev_transfer"
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        graph
+            .find_by_policy_digest(CUSTODY_KIND, Digest32([1; 32]), policy)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        graph
+            .find_by_policy_digest(CUSTODY_KIND, subject, Digest32([2; 32]))
+            .await
+            .unwrap(),
+        None
     );
 }
 
@@ -108,9 +131,9 @@ async fn in_memory_store_admits_forks_that_chain_verification_rejects() {
     fork.transfer_id = "xfer-fork".into();
     fork.to_party = key(20).verifying_key().to_bytes();
     let fork = sign(&fork, &key(1), &key(20));
-    let h0 = record_transfer(&graph, &signed[0], None).await.unwrap();
-    record_transfer(&graph, &signed[1], Some(h0)).await.unwrap();
-    record_transfer(&graph, &fork, Some(h0)).await.unwrap();
+    for s in [&signed[0], &signed[1], &fork] {
+        record_transfer(&graph, s).await.unwrap();
+    }
     let both_branches = vec![signed[0].clone(), signed[1].clone(), fork.clone()];
     assert_eq!(
         verify_chain(ASSET, &both_branches).unwrap_err(),
@@ -124,9 +147,18 @@ async fn in_memory_store_admits_forks_that_chain_verification_rejects() {
 #[tokio::test]
 async fn badly_signed_transfer_is_never_committed() {
     let graph = WormGraph::new();
-    let (_transfers, mut signed) = chain(1);
+    let (transfers, mut signed) = chain(1);
     signed[0].receiving_signature = signed[0].releasing_signature.clone();
-    assert!(record_transfer(&graph, &signed[0], None).await.is_err());
+    assert!(record_transfer(&graph, &signed[0]).await.is_err());
+    assert!(graph
+        .find_by_policy_digest(
+            CUSTODY_KIND,
+            CustodyTransfer::asset_subject(ASSET),
+            transfers[0].object_digest(),
+        )
+        .await
+        .unwrap()
+        .is_none());
     assert!(graph.record_hashes().await.is_empty());
 }
 
@@ -140,17 +172,14 @@ async fn postgres_records_a_chain_and_enforces_parents() {
         .await
         .unwrap();
     let (transfers, signed) = chain(4);
-    assert!(record_transfer(&store, &signed[1], None).await.is_err());
-    let mut hashes = Vec::new();
-    let mut parent = None;
+    assert!(record_transfer(&store, &signed[1]).await.is_err());
+    let mut record_hashes = Vec::new();
     for s in &signed {
-        let h = record_transfer(&store, s, parent).await.unwrap();
-        hashes.push(h);
-        parent = Some(h);
+        record_hashes.push(record_transfer(&store, s).await.unwrap());
     }
-    let head = store.get(hashes[3]).await.unwrap().unwrap();
+    let head = store.get(record_hashes[3]).await.unwrap().unwrap();
     assert_eq!(head.policy_digest, Some(transfers[3].object_digest()));
-    assert_eq!(head.causal_parents, vec![hashes[2]]);
+    assert_eq!(head.causal_parents, vec![record_hashes[2]]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -166,7 +195,7 @@ async fn postgres_concurrent_forks_admit_exactly_one_successor() {
             .unwrap(),
     );
     let (transfers, signed) = chain(1);
-    let root_hash = record_transfer(&*store, &signed[0], None).await.unwrap();
+    record_transfer(&*store, &signed[0]).await.unwrap();
 
     // Sixteen distinct, validly signed transfers all extending transfer 0, and
     // eight distinct first transfers of a second asset, all written at once.
@@ -185,11 +214,10 @@ async fn postgres_concurrent_forks_admit_exactly_one_successor() {
         t.to_party = key(recipient).verifying_key().to_bytes();
         let from = if n < 16 { key(1) } else { key(0) };
         let s = sign(&t, &from, &key(recipient));
-        let parent_hash = if n < 16 { Some(root_hash) } else { None };
         let (store, barrier) = (store.clone(), barrier.clone());
         tasks.push(tokio::spawn(async move {
             barrier.wait().await;
-            (n < 16, record_transfer(&*store, &s, parent_hash).await)
+            (n < 16, record_transfer(&*store, &s).await)
         }));
     }
     let (mut successors, mut geneses) = (0, 0);
@@ -205,5 +233,5 @@ async fn postgres_concurrent_forks_admit_exactly_one_successor() {
     }
     assert_eq!((successors, geneses), (1, 1));
     // Re-recording the original transfer is still idempotent.
-    record_transfer(&*store, &signed[0], None).await.unwrap();
+    record_transfer(&*store, &signed[0]).await.unwrap();
 }

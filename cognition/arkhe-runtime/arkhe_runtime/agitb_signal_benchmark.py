@@ -23,6 +23,7 @@ from typing import Any, Protocol, runtime_checkable
 from arkhe_runtime.f01_jcs_core import (
     JCS_MAX_SAFE_INT,
     F01JcsCanonicalizationError,
+    is_strict_sha256_hex,
     jcs_canonical_bytes,
     normalize_utf8_nfc,
     sha256_jcs_canonical,
@@ -463,21 +464,13 @@ def _require_bool(value: Any, field_name: str) -> bool:
 
 
 def _require_sha256_hex(value: Any, field_name: str) -> str:
-    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+    if not is_strict_sha256_hex(value):
         raise AgitbBenchmarkError(
             f"FAIL_CLOSED: {field_name} deve ser SHA-256 hexadecimal minúsculo de 64 caracteres.",
             code=AgitbErrorCode.DIGEST_MISMATCH,
             reason=f"invalid_sha256_{field_name}",
         )
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
-        raise AgitbBenchmarkError(
-            f"FAIL_CLOSED: {field_name} contém caracteres hexadecimais inválidos.",
-            code=AgitbErrorCode.DIGEST_MISMATCH,
-            reason=f"invalid_hex_{field_name}",
-        ) from exc
-    return value
+    return str(value)
 
 
 def _round_metric(value: float) -> float:

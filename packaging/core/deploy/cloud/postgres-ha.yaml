@@ -23,6 +23,20 @@ spec:
       owner: arkhe_app
       secret:
         name: arkhe-postgres-app
+  managed:
+    roles:
+      - name: arkhe_cloud_billing_analytics_worker
+        ensure: present
+        login: true
+        superuser: false
+        bypassrls: false
+        createdb: false
+        createrole: false
+        inherit: true
+        inRoles:
+          - arkhe_cloud_billing_analytics_refresh
+        passwordSecret:
+          name: arkhe-postgres-analytics-refresh
   storage:
     size: 100Gi
     storageClass: gp3-encrypted
@@ -169,6 +183,9 @@ spec:
         - podSelector:
             matchLabels:
               app: arkhe-verify-api
+        - podSelector:
+            matchLabels:
+              app: arkhe-revenue-analytics-refresh
       ports:
         - protocol: TCP
           port: 6432
@@ -319,3 +336,74 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: arkhe-revenue-analytics-refresh
+  namespace: arkhe-verify-cloud
+spec:
+  schedule: "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 300
+      template:
+        metadata:
+          labels:
+            app: arkhe-revenue-analytics-refresh
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: refresh-analytics-mvs
+              image: ghcr.io/cloudnative-pg/postgresql:16.4@sha256:99be063781d171d3971089b49c992706bdab9ccbd2b57cdf126c7542773aedfe
+              command:
+                - psql
+                - -X
+                - -v
+                - ON_ERROR_STOP=1
+                - -c
+                - "SELECT public.arkhe_refresh_revenue_analytics_mvs();"
+              env:
+                - name: PGHOST
+                  value: arkhe-postgres-pooler-rw.arkhe-verify-cloud.svc.cluster.local
+                - name: PGPORT
+                  value: "6432"
+                - name: PGDATABASE
+                  value: arkhe
+                - name: PGSSLMODE
+                  value: require
+                - name: PGUSER
+                  valueFrom:
+                    secretKeyRef:
+                      name: arkhe-postgres-analytics-refresh
+                      key: username
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: arkhe-postgres-analytics-refresh
+                      key: password
+              securityContext:
+                runAsNonRoot: true
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                seccompProfile:
+                  type: RuntimeDefault
+                capabilities:
+                  drop:
+                    - ALL
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 250m
+                  memory: 128Mi

@@ -1037,6 +1037,7 @@ jobs:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}-${{ matrix.suite }}
       ARKHE_ADMIN_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/arkhe_matrix_ci
       CLOUD_BILLING_DATABASE_URL: postgresql://arkhe_cloud_billing_app:arkhe_cloud_billing_ci@127.0.0.1:5432/arkhe_matrix_ci
+      CLOUD_BILLING_ANALYTICS_REFRESH_DATABASE_URL: postgresql://arkhe_cloud_billing_analytics_refresh_ci:arkhe_cloud_billing_analytics_refresh_ci_pw@127.0.0.1:5432/arkhe_matrix_ci
       AP2_ROLE_DATABASE_URL: postgresql://arkhe_ap2_role_ci:arkhe_ap2_role_ci_pw@127.0.0.1:5432/arkhe_matrix_ci
       CUSTODY_APP_DATABASE_URL: postgresql://arkhe_custody_ci:arkhe_custody_ci_pw@127.0.0.1:5432/arkhe_matrix_ci
       RITUAL_APP_DATABASE_URL: postgresql://arkhe_ritual_ci:arkhe_ritual_ci_pw@127.0.0.1:5432/arkhe_matrix_ci
@@ -1069,11 +1070,13 @@ jobs:
           set -euo pipefail
           psql -X -v ON_ERROR_STOP=1 "$ARKHE_ADMIN_DATABASE_URL" <<'SQL'
           ALTER ROLE arkhe_cloud_billing_app LOGIN PASSWORD 'arkhe_cloud_billing_ci';
+          CREATE ROLE arkhe_cloud_billing_analytics_refresh_ci LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT PASSWORD 'arkhe_cloud_billing_analytics_refresh_ci_pw';
+          GRANT arkhe_cloud_billing_analytics_refresh TO arkhe_cloud_billing_analytics_refresh_ci;
           SQL
           DATABASE_URL="$ARKHE_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite cloud-billing rls-audit
           DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-consolidated-postgres -- cargo test --locked -p arkhe-provenance-mcp --test consolidated_billing -- --ignored --nocapture
           DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-auth-postgres -- cargo test --locked -p arkhe-provenance-mcp --lib -- --ignored --nocapture
-          ARKHE_TEST_BILLING_DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-lease-sync-postgres -- cargo test --locked -p arkhe-provenance-mcp --test lease_sync_and_pool -- --ignored --nocapture
+          ARKHE_TEST_BILLING_DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" ARKHE_TEST_ANALYTICS_REFRESH_DATABASE_URL="$CLOUD_BILLING_ANALYTICS_REFRESH_DATABASE_URL" python scripts/record_gate.py cloud-billing-lease-sync-postgres -- cargo test --locked -p arkhe-provenance-mcp --test lease_sync_and_pool -- --ignored --nocapture
           DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-api-key-async-postgres -- cargo test --locked -p arkhe-provenance-mcp --test api_key_async_last_used -- --ignored --nocapture
       - name: Provision restricted AP2 role and run AP2 and rls-audit PostgreSQL tests
         if: matrix.suite == 'storage-sql'

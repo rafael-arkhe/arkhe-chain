@@ -7008,6 +7008,48 @@ def test_f01_normalize_digest_hex_rejects_internal_whitespace_bypass() -> None:
     assert _normalize_digest_hex(f"0x{valid_hex}") == valid_hex
 
 
+@pytest.mark.parametrize(
+    "bad_hex64",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "aa" + ("\r" * 60) + "bb",
+    ],
+)
+def test_model_registry_hex_validators_reject_internal_whitespace_bypass(bad_hex64: str) -> None:
+    """Validadores hex de model_artifact_manifest, model_foundry_assurance e model_foundry_growth devem rejeitar whitespace interno."""
+    from arkhe_runtime.model_artifact_manifest import (
+        ModelArtifactManifestError,
+    )
+    from arkhe_runtime.model_artifact_manifest import (
+        _require_non_zero_hex as manifest_require_non_zero_hex,
+    )
+    from arkhe_runtime.model_foundry_assurance import (
+        ModelPassportValidationError,
+    )
+    from arkhe_runtime.model_foundry_assurance import (
+        _require_non_zero_hex as assurance_require_non_zero_hex,
+    )
+    from arkhe_runtime.model_foundry_growth import _require_sha256_hex as growth_require_sha256_hex
+
+    with pytest.raises(ModelArtifactManifestError) as exc_manifest:
+        manifest_require_non_zero_hex(bad_hex64, "weights_sha256")
+    assert exc_manifest.value.reason == "invalid_weights_sha256"
+
+    with pytest.raises(ModelPassportValidationError) as exc_assurance:
+        assurance_require_non_zero_hex(bad_hex64, "passport_digest")
+    assert exc_assurance.value.reason == "invalid_passport_digest"
+
+    with pytest.raises(ModelArtifactManifestError) as exc_growth:
+        growth_require_sha256_hex(
+            bad_hex64,
+            "parent_weights_sha256",
+            error_cls=ModelArtifactManifestError,
+        )
+    assert exc_growth.value.reason == "invalid_parent_weights_sha256"
+
+
 def test_model_registry_lifecycle_error_normalizes_optional_invariant() -> None:
     """Garante que ModelRegistryLifecycleError aceita invariant opcional e normaliza para INV-ARKHE-09."""
     err_default = ModelRegistryLifecycleError("falha padrão")

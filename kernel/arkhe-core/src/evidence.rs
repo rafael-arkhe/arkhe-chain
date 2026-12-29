@@ -61,6 +61,18 @@ pub trait EvidenceReader: Send + Sync {
     ) -> Result<Option<crate::output_proof::BudgetProof>, String> {
         Ok(None)
     }
+
+    /// Busca um envelope admitido por `(kind, subject, policy_digest)`.
+    /// Implementações com armazenamento indexado (como `WormGraph` e `PgWormGraph`)
+    /// devem sobrescrever este método; leitores sem suporte falham fechado retornando `Ok(None)`.
+    async fn find_by_policy_digest(
+        &self,
+        _kind: &str,
+        _subject: Digest32,
+        _policy_digest: Digest32,
+    ) -> Result<Option<EvidenceEnvelope>, String> {
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -78,4 +90,32 @@ pub trait WorkEvidenceCommitter: Send + Sync {
         worker: &crate::worker::WorkerExecutionRecord,
         evidence: EvidenceEnvelope,
     ) -> Result<Digest32, String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context, Poll, Waker};
+
+    struct MinimalReader;
+
+    #[async_trait]
+    impl EvidenceReader for MinimalReader {
+        async fn get(&self, _record_hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn default_find_by_policy_digest_fails_closed_with_none() {
+        let reader = MinimalReader;
+        let mut fut =
+            reader.find_by_policy_digest("CustodyTransfer", Digest32([1; 32]), Digest32([2; 32]));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(result) => assert_eq!(result, Ok(None)),
+            Poll::Pending => panic!("default find_by_policy_digest must resolve immediately"),
+        }
+    }
 }
