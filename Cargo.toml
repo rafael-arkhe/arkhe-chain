@@ -260,7 +260,7 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = ["
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 url = "2"
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
 wasm-bindgen = "0.2"
 wasmi = "=0.40.0"
 
