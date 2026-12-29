@@ -7134,4 +7134,108 @@ mod tests {
             "erro inesperado para excesso de cabeçalhos: {err}"
         );
     }
+
+    #[test]
+    fn read_frame_rejects_duplicate_json_keys_fail_closed() {
+        use std::io::Cursor;
+
+        // 1. Chave duplicada no nível raiz (`method` sombreado) deve falhar fechado (F0.1).
+        let dup_root = br#"{"jsonrpc":"2.0","id":1,"method":"ping","method":"tools/call"}"#;
+        let frame_root = format!(
+            "Content-Length: {}\r\n\r\n{}",
+            dup_root.len(),
+            std::str::from_utf8(dup_root).unwrap()
+        );
+        let mut cursor_root = Cursor::new(frame_root.into_bytes());
+        let err_root = read_frame(&mut cursor_root)
+            .expect_err("read_frame deve rejeitar chave JSON duplicada no nível raiz (F0.1)");
+        assert!(
+            err_root.to_string().contains("duplicate"),
+            "erro esperado mencionando chave duplicada, obtido: {err_root}"
+        );
+
+        // 2. Chave duplicada aninhada em `params.arguments` também deve falhar fechado.
+        let dup_nested = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"verify_receipt","arguments":{"tenant":"a","tenant":"b"}}}"#;
+        let frame_nested = format!(
+            "Content-Length: {}\r\n\r\n{}",
+            dup_nested.len(),
+            std::str::from_utf8(dup_nested).unwrap()
+        );
+        let mut cursor_nested = Cursor::new(frame_nested.into_bytes());
+        let err_nested = read_frame(&mut cursor_nested)
+            .expect_err("read_frame deve rejeitar chave JSON duplicada aninhada (F0.1)");
+        assert!(
+            err_nested.to_string().contains("duplicate"),
+            "erro esperado mencionando chave duplicada aninhada, obtido: {err_nested}"
+        );
+    }
+
+    #[test]
+    fn tenant_rosters_load_rejects_duplicate_json_keys_fail_closed() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("arkhe-rosters-dup-{stamp}.json"));
+        let trust_raw = include_str!("../../../fixtures/gate0/trust.json");
+        let dup_rosters = format!(
+            r#"{{"schema":"{TENANT_ROSTERS_SCHEMA}","tenants":{{"gate0":[{trust_raw}],"gate0":[{trust_raw}]}}}}"#
+        );
+        std::fs::write(&path, dup_rosters).unwrap();
+
+        let result = TenantRosters::load(&path);
+        let _ = std::fs::remove_file(&path);
+
+        let err = result.expect_err(
+            "TenantRosters::load deve rejeitar chaves JSON duplicadas em tenants (F0.1)",
+        );
+        assert!(
+            err.to_string().contains("duplicate"),
+            "erro esperado mencionando chave duplicada, obtido: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_http_rejects_duplicate_json_keys_with_problem_details() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(None);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let receipt_raw = include_str!("../../../fixtures/gate0/admission.json");
+        // Duplicação de chave dentro de `trust.keys` (`BTreeMap`) seria aceita silenciosamente por `axum::Json`.
+        let dup_payload = format!(
+            r#"{{"receipt":{receipt_raw},"trust":{{"schema":"arkhe-trust/v1","purpose":"gate0-lab","keys":{{"flow":"{}","flow":"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"}}}},"expect_purpose":"gate0-lab"}}"#,
+            "00".repeat(32)
+        );
+
+        let (status, raw) =
+            raw_http_request(addr, "POST", "/v1/verify", &[], dup_payload.as_bytes()).await;
+        assert_eq!(
+            status, 400,
+            "POST /v1/verify deve retornar 400 Bad Request para chave JSON duplicada: {raw}"
+        );
+        assert!(
+            raw.to_ascii_lowercase()
+                .contains("content-type: application/problem+json"),
+            "esperado Content-Type application/problem+json (RFC 9457): {raw}"
+        );
+        let body: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["status"], 400, "body={body}");
+        assert_eq!(body["code"], "DUPLICATE_JSON_KEY", "body={body}");
+        assert!(
+            body["type"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("urn:arkhe:problem:")),
+            "ProblemDetails.type inválido: {body}"
+        );
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("duplicate")),
+            "ProblemDetails.detail deve mencionar duplicate: {body}"
+        );
+    }
 }

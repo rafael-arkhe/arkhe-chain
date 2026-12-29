@@ -835,4 +835,48 @@ mod tests {
             "erro: {framed_err}"
         );
     }
+
+    #[test]
+    fn zkagent_parsers_reject_duplicate_json_keys_fail_closed() {
+        // Duplicação de chave dentro de `receipt.body` (Value) seria aceita silenciosamente por `serde_json::from_slice`.
+        let dup_bundle = format!(
+            r#"{{
+                "schema": "{ZKAGENT_BUNDLE_SCHEMA}",
+                "agent_id": "agent-f01",
+                "receipt": {{
+                    "schema": "arkhe-receipt/v1",
+                    "id": "a29d516e73a9d40d8fe35540bfd181eaf4101ecafe90fd1b35cf2a324ca74691",
+                    "body": {{
+                        "issuer": "flow",
+                        "kind": "admission",
+                        "operation": "record",
+                        "policy_sha256": "4b56a24ba1471939c97bff97d4e036a15ac73c56d0bda7d5b608f3eb2e97aee2",
+                        "subject_sha256": "f503f19340ddda94272e202aa204fff3898a605c6633b32916ae17adddda3c09",
+                        "tenant": "attacker",
+                        "tenant": "gate0"
+                    }},
+                    "signer": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+                    "signature": "e0121438b3c923a632b4fa12fffd4165f83e58c83bf8e8627244814111aee6f223134abdbced7f8ea0bcf3534dad7efb9bb2684682c02169349d633d634db903"
+                }},
+                "mmr_root_hex": "{}"
+            }}"#,
+            "ab".repeat(32)
+        );
+
+        let bundle_err = parse_zkagent_bundle_bytes(dup_bundle.as_bytes()).expect_err(
+            "parse_zkagent_bundle_bytes deve rejeitar chave JSON duplicada em receipt.body (F0.1)",
+        );
+        assert!(
+            bundle_err.contains("duplicate"),
+            "erro esperado mencionando duplicate em parse_zkagent_bundle_bytes: {bundle_err}"
+        );
+
+        let input_err = parse_zkagent_input(dup_bundle.as_bytes()).expect_err(
+            "parse_zkagent_input deve rejeitar chave JSON duplicada em receipt.body (F0.1)",
+        );
+        assert!(
+            input_err.contains("duplicate"),
+            "erro esperado mencionando duplicate em parse_zkagent_input: {input_err}"
+        );
+    }
 }

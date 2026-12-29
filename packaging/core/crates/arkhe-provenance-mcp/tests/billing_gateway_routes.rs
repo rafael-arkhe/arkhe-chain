@@ -2061,3 +2061,66 @@ fn test_cloud_billing_analytics_scd2_and_mv_contracts() {
     assert_eq!(active.churn_kind, None);
     assert_eq!(active.churn_kind_sql(), None);
 }
+
+#[tokio::test]
+async fn billing_checkout_session_rejects_duplicate_json_keys_with_problem_details() {
+    let (oidc, auth_header) = build_oidc_and_jwt("tenant-f01");
+    let state = AppState {
+        cloud: CloudState {
+            oidc: Some(oidc),
+            stripe_client: Some(Arc::new(MockStripeClient)),
+            stripe_checkout: Some(StripeCheckoutConfig {
+                api_base_url: "https://api.stripe.com".to_string(),
+                secret_key: "sk_test_f01".to_string(),
+                allowed_redirect_origins: vec!["https://app.arkhe.test".to_string()],
+                starter_price_id: "price_starter".to_string(),
+                pro_price_id: "price_pro".to_string(),
+                enterprise_price_id: "price_ent".to_string(),
+            }),
+            ..CloudState::default()
+        },
+        ..AppState::default()
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router_with(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dup_body = r#"{"plan_tier":"pro","plan_tier":"enterprise","success_url":"https://app.arkhe.test/ok","cancel_url":"https://app.arkhe.test/cancel"}"#;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/v1/billing/checkout-sessions"))
+        .header("Authorization", &auth_header)
+        .header("Content-Type", "application/json")
+        .body(dup_body)
+        .send()
+        .await
+        .expect("POST /v1/billing/checkout-sessions");
+
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "POST /v1/billing/checkout-sessions deve retornar 400 Bad Request para chave JSON duplicada"
+    );
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        content_type.starts_with("application/problem+json"),
+        "esperado Content-Type application/problem+json, obtido: {content_type}"
+    );
+    let body: Value = resp.json().await.expect("corpo ProblemDetails JSON");
+    assert_eq!(body["status"], 400, "body={body}");
+    assert_eq!(body["code"], "DUPLICATE_JSON_KEY", "body={body}");
+    assert!(
+        body["type"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("urn:arkhe:problem:")),
+        "ProblemDetails.type inválido: {body}"
+    );
+}
