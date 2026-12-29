@@ -1462,6 +1462,199 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
                 f"declaração válida de lock_timeout antes do DDL não deve falhar: {stmt}",
             )
 
+    def test_do_block_ddl_requires_lock_timeout(self) -> None:
+        # 1. DDL direto dentro de bloco DO $$ sem lock_timeout ativo falha fechado.
+        direct_ddl_sql = """
+        DO $$
+        BEGIN
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS note TEXT;
+        END $$;
+        """
+        direct_findings = linter.lint_migration_text(
+            "20261228000030_do_direct_ddl_no_lt.sql", direct_ddl_sql
+        )
+        self.assertEqual(
+            [f.rule for f in direct_findings],
+            [linter.RULE_MISSING_LOCK_TIMEOUT],
+            "DDL direto dentro de DO $$ sem lock_timeout deve falhar fechado",
+        )
+
+        # 2. DDL via EXECUTE (string literal e format) dentro de DO $$ sem lock_timeout falha fechado.
+        for label, body in (
+            ("execute_literal", "EXECUTE 'ALTER TABLE users ADD COLUMN IF NOT EXISTS note TEXT';"),
+            (
+                "execute_format",
+                "EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', 'users');",
+            ),
+            (
+                "execute_dollar_quote",
+                "EXECUTE $ddl$ CREATE TABLE IF NOT EXISTS tmp_probe (id BIGINT PRIMARY KEY) $ddl$;",
+            ),
+        ):
+            with self.subTest(vector=label):
+                sql = f"DO $$\nBEGIN\n    {body}\nEND $$;\n"
+                findings = linter.lint_migration_text(f"20261228000031_{label}.sql", sql)
+                self.assertEqual(
+                    [f.rule for f in findings],
+                    [linter.RULE_MISSING_LOCK_TIMEOUT],
+                    f"EXECUTE DDL ({label}) dentro de DO $$ sem lock_timeout deve falhar fechado",
+                )
+
+        # 3. lock_timeout ativo antes do DO $$ ou definido dentro do DO $$ antes do DDL passa.
+        for label, sql in (
+            (
+                "outer_set_lock_timeout",
+                (
+                    "SET LOCAL lock_timeout = '2s';\n"
+                    "DO $$\n"
+                    "BEGIN\n"
+                    "    ALTER TABLE users ADD COLUMN IF NOT EXISTS note TEXT;\n"
+                    "    EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', 'users');\n"
+                    "END $$;\n"
+                ),
+            ),
+            (
+                "inner_set_local_lock_timeout",
+                (
+                    "DO $$\n"
+                    "BEGIN\n"
+                    "    SET LOCAL lock_timeout = '2s';\n"
+                    "    ALTER TABLE users ADD COLUMN IF NOT EXISTS note TEXT;\n"
+                    "END $$;\n"
+                ),
+            ),
+            (
+                "inner_perform_set_config",
+                (
+                    "DO $$\n"
+                    "BEGIN\n"
+                    "    PERFORM set_config('lock_timeout', '2s', true);\n"
+                    "    EXECUTE 'ALTER TABLE users ADD COLUMN IF NOT EXISTS note TEXT';\n"
+                    "END $$;\n"
+                ),
+            ),
+            (
+                "do_block_comment_and_dml_only",
+                (
+                    "DO $$\n"
+                    "BEGIN\n"
+                    "    -- ALTER TABLE users ADD COLUMN ignored TEXT;\n"
+                    "    /* CREATE TABLE ignored_tbl (id BIGINT); */\n"
+                    "    RAISE NOTICE 'ALTER TABLE users ADD COLUMN fake TEXT';\n"
+                    "    PERFORM 1;\n"
+                    "END $$;\n"
+                ),
+            ),
+        ):
+            with self.subTest(safe_vector=label):
+                self.assertEqual(
+                    linter.lint_migration_text(f"20261228000032_{label}.sql", sql),
+                    [],
+                    f"cenário seguro {label} não deve gerar falso positivo",
+                )
+
+    def test_do_block_execute_drop_column_requires_expand_contract(self) -> None:
+        # 1. DROP COLUMN dentro de DO $$ (direto e via EXECUTE literal/format/concat) exige guarda contract.
+        unsafe_vectors = (
+            (
+                "direct_drop_column",
+                (
+                    "SET lock_timeout = '2s';\n"
+                    "DO $$\n"
+                    "BEGIN\n"
+                    "    IF EXISTS (SELECT 1 FROM pg_class WHERE relname = 'users') THEN\n"
+                    "        ALTER TABLE users DROP COLUMN email;\n"
+                    "    END IF;\n"
+                    "END $$;\n"
+                ),
+            ),
+            (
+                "execute_literal_drop_column",
+                (
+                    "SET lock_timeout = '2s';\n"
+                    "DO $$\n"
+                    "BEGIN\n"
+                    "    EXECUTE 'ALTER TABLE users DROP COLUMN IF EXISTS email';\n"
+                    "END $$;\n"
+                ),
+            ),
+            (
+                "execute_format_drop_column",
+                (
+                    "SET lock_timeout = '2s';\n"
+                    "DO $$\n"
+                    "BEGIN\n"
+                    "    EXECUTE format('ALTER TABLE %I DROP COLUMN %I', 'users', 'email');\n"
+                    "END $$;\n"
+                ),
+            ),
+            (
+                "execute_concat_drop_column",
+                (
+                    "SET lock_timeout = '2s';\n"
+                    "DO $$\n"
+                    "DECLARE\n"
+                    "    tbl TEXT := 'users';\n"
+                    "    col TEXT := 'email';\n"
+                    "BEGIN\n"
+                    "    EXECUTE 'ALTER TABLE ' || quote_ident(tbl) || ' DROP COLUMN IF EXISTS ' || quote_ident(col);\n"
+                    "END $$;\n"
+                ),
+            ),
+        )
+        for label, sql in unsafe_vectors:
+            with self.subTest(vector=label):
+                findings = linter.lint_migration_text(f"20261228000040_{label}.sql", sql)
+                self.assertEqual(
+                    [f.rule for f in findings],
+                    [linter.RULE_UNSAFE_DROP_COLUMN],
+                    f"vetor {label} deve falhar fechado com UNSAFE_DROP_COLUMN",
+                )
+
+        # 2. DROP COLUMN via EXECUTE sem lock_timeout deve reportar ambas as violações.
+        both_violations_sql = """
+        DO $$
+        BEGIN
+            EXECUTE 'ALTER TABLE users DROP COLUMN email';
+        END $$;
+        """
+        both_findings = linter.lint_migration_text(
+            "20261228000041_do_exec_drop_no_lt.sql", both_violations_sql
+        )
+        self.assertEqual(
+            {f.rule for f in both_findings},
+            {linter.RULE_MISSING_LOCK_TIMEOUT, linter.RULE_UNSAFE_DROP_COLUMN},
+        )
+
+        # 3. Pragma explícito da fase contract libera DROP COLUMN em DO $$, e falsos positivos não disparam.
+        allowed_sql = """
+        -- zero-downtime-allow: UNSAFE_DROP_COLUMN (fase contract: expand concluída em 20261220000010_users_email_v2.sql; sem referências ativas)
+        SET lock_timeout = '2s';
+        DO $$
+        BEGIN
+            EXECUTE 'ALTER TABLE users DROP COLUMN IF EXISTS email';
+        END $$;
+        """
+        self.assertEqual(
+            linter.lint_migration_text("20261228000042_do_contract_ok.sql", allowed_sql),
+            [],
+        )
+
+        no_fp_sql = """
+        SET lock_timeout = '2s';
+        DO $$
+        BEGIN
+            -- EXECUTE 'ALTER TABLE users DROP COLUMN email';
+            RAISE NOTICE 'ALTER TABLE users DROP COLUMN email';
+            ALTER TABLE users DROP CONSTRAINT IF EXISTS users_legacy_chk;
+            EXECUTE format('ALTER TABLE %I DROP CONSTRAINT IF EXISTS chk_legacy', 'users');
+        END $$;
+        """
+        self.assertEqual(
+            linter.lint_migration_text("20261228000043_do_no_fp.sql", no_fp_sql),
+            [],
+        )
+
 
 def test_rejects_blocking_index_and_missing_lock_timeout() -> None:
     """Ponto de entrada compatível com pytest (::test_rejects_blocking_index_and_missing_lock_timeout)."""

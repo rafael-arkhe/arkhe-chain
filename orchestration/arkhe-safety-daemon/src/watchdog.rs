@@ -385,9 +385,8 @@ impl LeashBeaconWatchdog {
         Ok(LeashBeaconState::Armed)
     }
 
-    /// Avalia o estado monotônico do beacon `LEASH` em `now_ns` sem mutar o supervisor
-    /// (leitura pura para caminhos de inspeção como `build_response` e `health_report`).
-    pub fn evaluate_at(&self, now_ns: u64) -> LeashBeaconState {
+    /// Projeta o estado monotônico do beacon `LEASH` no instante `now_ns` sem mutar o estado em cache.
+    pub fn state_at(&self, now_ns: u64) -> LeashBeaconState {
         if now_ns < self.last_observed_ns {
             return LeashBeaconState::ClockFault;
         }
@@ -401,6 +400,12 @@ impl LeashBeaconWatchdog {
             Some(deadline) if now_ns < deadline => LeashBeaconState::Armed,
             _ => LeashBeaconState::Expired,
         }
+    }
+
+    /// Avalia o estado monotônico do beacon `LEASH` em `now_ns` sem mutar o supervisor
+    /// (alias de `state_at` para leitura pura em caminhos de inspeção).
+    pub fn evaluate_at(&self, now_ns: u64) -> LeashBeaconState {
+        self.state_at(now_ns)
     }
 
     /// Avalia o estado monotônico atual do beacon `LEASH` em `now_ns`.
@@ -530,7 +535,16 @@ impl HierarchicalWatchdog {
         leash.reset_with_quorum_epoch(now_ns, quorum_epoch, initial_ttl_ns)
     }
 
-    /// Avalia e atualiza o estado monotônico do beacon `LEASH` embutido em `now_ns`.
+    /// Retorna o estado em cache do beacon `LEASH` embutido.
+    pub fn leash_state(&self) -> LeashBeaconState {
+        self.leash
+            .as_ref()
+            .map(LeashBeaconWatchdog::state)
+            .unwrap_or(LeashBeaconState::Unconfigured)
+    }
+
+    /// Avalia imediatamente o estado monotônico do beacon `LEASH` em `now_ns`,
+    /// atualizando o estado interno sem aguardar o próximo tick periódico do watchdog.
     pub fn evaluate_leash(&mut self, now_ns: u64) -> LeashBeaconState {
         match self.leash.as_mut() {
             Some(leash) => leash.evaluate(now_ns),
@@ -538,20 +552,12 @@ impl HierarchicalWatchdog {
         }
     }
 
-    /// Avalia o estado monotônico do beacon `LEASH` embutido em `now_ns` sem mutação.
+    /// Consulta o estado monotônico efetivo do beacon `LEASH` em `now_ns` sem mutar o watchdog.
     pub fn leash_state_at(&self, now_ns: u64) -> LeashBeaconState {
-        self.leash
-            .as_ref()
-            .map(|leash| leash.evaluate_at(now_ns))
-            .unwrap_or(LeashBeaconState::Unconfigured)
-    }
-
-    /// Retorna o estado atual do beacon `LEASH` embutido.
-    pub fn leash_state(&self) -> LeashBeaconState {
-        self.leash
-            .as_ref()
-            .map(LeashBeaconWatchdog::state)
-            .unwrap_or(LeashBeaconState::Unconfigured)
+        match self.leash.as_ref() {
+            Some(leash) => leash.state_at(now_ns),
+            None => LeashBeaconState::Unconfigured,
+        }
     }
 
     pub fn thresholds(&self) -> WatchdogThresholds {

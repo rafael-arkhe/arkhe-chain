@@ -7,7 +7,7 @@ import {mkdtempSync,writeFileSync,rmSync,readFileSync,mkdirSync,statSync,promise
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {copyResponse} from '../public/dashboard.js';
+import {copyResponse, exportState} from '../public/dashboard.js';
 const require=createRequire(import.meta.url);
 const {createDashboardServer,integrationHealth,CSP,ASSETS,ASSET_BUDGET_BYTES,ASSET_TOTAL_BUDGET_BYTES}=require('../dashboard-http.cjs');
 test('HTTP serves v27 with CSP, no inline handlers, no arbitrary paths or mutation routes',async(t)=>{
@@ -310,6 +310,188 @@ test('copyResponse guards missing navigator.clipboard and emits copy_failed toas
   else delete globalThis.document;
   if (originalNav) Object.defineProperty(globalThis, 'navigator', originalNav);
   else delete globalThis.navigator;
+ }
+});
+test('exportState guards missing URL.createObjectURL and emits export_failed toast', () => {
+ const ptBr = JSON.parse(readFileSync(new URL('../public/i18n/pt-BR.json', import.meta.url), 'utf8'));
+ assert.equal(
+  ptBr.messages['chladni.runtime.export_failed'],
+  'Não foi possível exportar o estado JSON.',
+ );
+
+ const originalDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+ const originalURL = Object.getOwnPropertyDescriptor(globalThis, 'URL');
+ const originalBlob = Object.getOwnPropertyDescriptor(globalThis, 'Blob');
+ const originalSetTimeout = globalThis.setTimeout;
+
+ const restoreGlobal = (name, descriptor) => {
+  if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+  else delete globalThis[name];
+ };
+ const setGlobal = (name, value) => {
+  Object.defineProperty(globalThis, name, {
+   value,
+   configurable: true,
+   writable: true,
+  });
+ };
+
+ const scheduledTimers = [];
+ globalThis.setTimeout = (fn, ms) => {
+  scheduledTimers.push({ fn, ms });
+  return scheduledTimers.length;
+ };
+
+ const createFakeDoc = ({ onAnchorClick } = {}) => {
+  const container = {
+   children: [],
+   get firstElementChild() { return this.children[0] ?? null; },
+   appendChild(el) { this.children.push(el); return el; },
+  };
+  const body = {
+   children: [],
+   appendChild(el) { this.children.push(el); return el; },
+  };
+  const anchors = [];
+  return {
+   container,
+   body,
+   anchors,
+   doc: {
+    body,
+    getElementById(id) {
+     return id === 'toast-container' ? container : null;
+    },
+    createElement(tag) {
+     const el = {
+      tagName: String(tag || '').toUpperCase(),
+      className: '',
+      textContent: '',
+      href: '',
+      download: '',
+      style: {},
+      clicked: false,
+      removed: false,
+      click() {
+       this.clicked = true;
+       if (tag === 'a' && onAnchorClick) onAnchorClick(this);
+      },
+      remove() {
+       this.removed = true;
+       const toastIdx = container.children.indexOf(el);
+       if (toastIdx >= 0) container.children.splice(toastIdx, 1);
+       const bodyIdx = body.children.indexOf(el);
+       if (bodyIdx >= 0) body.children.splice(bodyIdx, 1);
+      },
+     };
+     if (tag === 'a') anchors.push(el);
+     return el;
+    },
+   },
+  };
+ };
+
+ try {
+  // 1. URL.createObjectURL missing -> no throw, emits export_failed error toast
+  {
+   const { container, doc } = createFakeDoc();
+   setGlobal('document', doc);
+   setGlobal('URL', {});
+   assert.doesNotThrow(() => {
+    assert.equal(exportState(), false);
+   });
+   assert.equal(container.children.length, 1);
+   assert.equal(container.children[0].className, 'toast error');
+   assert.equal(container.children[0].textContent, 'chladni.runtime.export_failed');
+  }
+
+  // 2. Blob missing -> no throw, emits export_failed error toast
+  {
+   const { container, doc } = createFakeDoc();
+   setGlobal('document', doc);
+   setGlobal('URL', { createObjectURL: () => 'blob:unused', revokeObjectURL: () => {} });
+   setGlobal('Blob', undefined);
+   assert.doesNotThrow(() => {
+    assert.equal(exportState(), false);
+   });
+   assert.equal(container.children.length, 1);
+   assert.equal(container.children[0].className, 'toast error');
+   assert.equal(container.children[0].textContent, 'chladni.runtime.export_failed');
+  }
+
+  restoreGlobal('Blob', originalBlob);
+
+  // 3. URL.createObjectURL throws -> caught, emits export_failed error toast
+  {
+   const { container, doc } = createFakeDoc();
+   setGlobal('document', doc);
+   setGlobal('URL', {
+    createObjectURL() { throw new Error('object url denied'); },
+    revokeObjectURL() {},
+   });
+   assert.doesNotThrow(() => {
+    assert.equal(exportState(), false);
+   });
+   assert.equal(container.children.length, 1);
+   assert.equal(container.children[0].className, 'toast error');
+   assert.equal(container.children[0].textContent, 'chladni.runtime.export_failed');
+  }
+
+  // 4. a.click() throws after URL.createObjectURL -> removes anchor, revokes URL, emits export_failed toast
+  {
+   const revoked = [];
+   const { container, body, anchors, doc } = createFakeDoc({
+    onAnchorClick() { throw new Error('download blocked'); },
+   });
+   setGlobal('document', doc);
+   setGlobal('URL', {
+    createObjectURL() { return 'blob:chladni-fail-click'; },
+    revokeObjectURL(url) { revoked.push(url); },
+   });
+   assert.doesNotThrow(() => {
+    assert.equal(exportState(), false);
+   });
+   assert.equal(anchors.length, 1);
+   assert.equal(anchors[0].removed, true);
+   assert.equal(body.children.length, 0);
+   assert.deepEqual(revoked, ['blob:chladni-fail-click']);
+   assert.equal(container.children.length, 1);
+   assert.equal(container.children[0].className, 'toast error');
+   assert.equal(container.children[0].textContent, 'chladni.runtime.export_failed');
+  }
+
+  // 5. Happy path -> clicks/removes anchor, schedules revokeObjectURL, emits export_success toast
+  {
+   const revoked = [];
+   scheduledTimers.length = 0;
+   const { container, body, anchors, doc } = createFakeDoc();
+   setGlobal('document', doc);
+   setGlobal('URL', {
+    createObjectURL() { return 'blob:chladni-ok'; },
+    revokeObjectURL(url) { revoked.push(url); },
+   });
+   assert.doesNotThrow(() => {
+    assert.equal(exportState(), true);
+   });
+   assert.equal(anchors.length, 1);
+   assert.equal(anchors[0].href, 'blob:chladni-ok');
+   assert.match(anchors[0].download, /^arkhe-dashboard-state-\d+\.json$/);
+   assert.equal(anchors[0].clicked, true);
+   assert.equal(anchors[0].removed, true);
+   assert.equal(body.children.length, 0);
+   assert.equal(container.children.length, 1);
+   assert.equal(container.children[0].className, 'toast success');
+   assert.equal(container.children[0].textContent, 'chladni.runtime.export_success');
+   const revokeTimer = scheduledTimers.find((entry) => entry.ms === 1000);
+   assert.ok(revokeTimer, 'expected 1000ms revokeObjectURL timer');
+   revokeTimer.fn();
+   assert.deepEqual(revoked, ['blob:chladni-ok']);
+  }
+ } finally {
+  globalThis.setTimeout = originalSetTimeout;
+  restoreGlobal('document', originalDoc);
+  restoreGlobal('URL', originalURL);
+  restoreGlobal('Blob', originalBlob);
  }
 });
 test('bundle budget gate passes for public/ and fails closed when budget is exceeded or asset is missing', (t) => {
