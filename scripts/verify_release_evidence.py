@@ -1410,7 +1410,7 @@ def verify_ed25519_envelope(
     if not isinstance(sig_hex, str) or len(sig_hex) != 128 or sig_hex != sig_hex.lower():
         return False, "ed25519-detached-v1 requires 128-char lowercase hex signature_hex"
     try:
-        sig_bytes = bytes.fromhex(sig_hex)
+        sig_bytes = _decode_strict_lower_hex(sig_hex)
     except ValueError:
         return False, "ed25519-detached-v1 signature_hex is not valid hexadecimal"
     if sig_bytes == b"\x00" * 64:
@@ -1424,7 +1424,7 @@ def verify_ed25519_envelope(
         pub_bytes = raw_pubkey
     elif isinstance(raw_pubkey, str):
         try:
-            pub_bytes = bytes.fromhex(raw_pubkey.strip())
+            pub_bytes = _decode_strict_lower_hex(raw_pubkey)
         except ValueError:
             return False, f"Trusted Ed25519 public key for {key_id!r} is not valid hexadecimal"
     else:
@@ -2014,7 +2014,7 @@ def validate_prereg_manifest_ref(
             )
         else:
             try:
-                bytes.fromhex(sig_hex)
+                _decode_strict_lower_hex(sig_hex)
             except ValueError:
                 _add_error(
                     errors,

@@ -821,7 +821,7 @@ def verify_credible_exit_car_bundle(
                 )
             else:
                 try:
-                    raw_bytes = bytes.fromhex(payload_hex)
+                    raw_bytes = _decode_strict_lower_hex(payload_hex)
                 except ValueError:
                     errors.append(f"FAIL_CLOSED [{label}]: payload_hex contém hexadecimal inválido")
                 else:
@@ -1587,8 +1587,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(error_report["errors"][0], file=sys.stderr)
             return 1
         try:
-            p02_key = bytes.fromhex(args.p02_key_hex) if args.p02_key_hex else b""
-            p03_key = bytes.fromhex(args.p03_key_hex) if args.p03_key_hex else b""
+            p02_key = _decode_strict_lower_hex(args.p02_key_hex) if args.p02_key_hex else b""
+            p03_key = _decode_strict_lower_hex(args.p03_key_hex) if args.p03_key_hex else b""
         except ValueError as exc:
             print(f"FAIL_CLOSED: chave hexadecimal inválida: {exc}", file=sys.stderr)
             return 1
