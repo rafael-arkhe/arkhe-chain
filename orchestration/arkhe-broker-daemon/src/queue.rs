@@ -431,7 +431,7 @@ impl PgBrokerDispatchStore {
         .bind(&self.tenant_id)
         .bind(requested_by)
         .bind(operation_id)
-        .bind(Uuid::new_v4())
+        .bind(Uuid::now_v7())
         .bind(fence)
         .bind(state)
         .bind(details)
@@ -511,6 +511,7 @@ impl BrokerDispatchStore for PgBrokerDispatchStore {
         };
         let requested_by: String = row.get("requested_by");
         let op_raw: Vec<u8> = row.get("operation_id");
+        // uuidv4-allow: security-token (token opaco de lease/fencing não usado como PK B-Tree)
         let owner_token = Uuid::new_v4();
 
         let leased = sqlx::query(
@@ -1885,6 +1886,7 @@ impl BrokerDispatchStore for InMemoryBrokerDispatchStore {
         job.state = "LEASED".into();
         job.attempts += 1;
         job.fence += 1;
+        // uuidv4-allow: security-token (token opaco de lease/fencing não usado como PK B-Tree)
         let owner = Uuid::new_v4();
         job.owner_token = Some(owner);
         Ok(Some(LeasedBrokerJob {

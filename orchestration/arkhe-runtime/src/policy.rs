@@ -774,7 +774,7 @@ mod tests {
     fn load_strict_signing_key_file_enforces_0600_and_presence() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = env::temp_dir().join(format!("arkhe-key-test-{}", uuid::Uuid::new_v4()));
+        let dir = env::temp_dir().join(format!("arkhe-key-test-{}", uuid::Uuid::now_v7()));
         fs::create_dir_all(&dir).unwrap();
         let missing = dir.join("missing.key.hex");
         assert!(load_strict_signing_key_file(&missing, "test").is_err());

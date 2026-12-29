@@ -114,6 +114,7 @@ impl PgPayoutJournal {
     /// Commits DISPATCHED before returning. Abandonment is uncertain, never auto-requeued.
     pub async fn claim(&self) -> Result<Option<Dispatch>, String> {
         let mut tx = self.operations.begin().await.map_err(err)?;
+        // uuidv4-allow: security-token (token opaco de lease/fencing não usado como PK B-Tree)
         let owner = Uuid::new_v4();
         let row=sqlx::query("WITH candidate AS (SELECT tenant_id,idempotency_key FROM payout_jobs WHERE tenant_id=$1 AND status='PENDING' ORDER BY created_at,idempotency_key FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE payout_jobs j SET status='DISPATCHED',owner_token=$2 FROM candidate c WHERE j.tenant_id=c.tenant_id AND j.idempotency_key=c.idempotency_key RETURNING j.payload").bind(&self.tenant).bind(owner).fetch_optional(&mut *tx).await.map_err(err)?;
         let result = row
