@@ -379,6 +379,27 @@ impl EvidenceReader for WormGraph {
         }
         Ok(results)
     }
+
+    async fn find_by_policy_digest(
+        &self,
+        kind: &str,
+        subject: Digest32,
+        policy_digest: Digest32,
+    ) -> Result<Option<EvidenceEnvelope>, String> {
+        let records = self.records.read().await;
+        let order = self.insertion_order.read().await;
+        for hash in order.iter() {
+            if let Some(envelope) = records.get(hash) {
+                if envelope.kind == kind
+                    && envelope.subject == subject
+                    && envelope.policy_digest == Some(policy_digest)
+                {
+                    return Ok(Some(envelope.clone()));
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[async_trait]
