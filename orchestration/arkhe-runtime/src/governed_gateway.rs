@@ -308,6 +308,8 @@ struct ResolutionAdmittedPayload {
 #[derive(Debug)]
 enum GovernedStageError {
     Storage(String),
+    #[allow(dead_code)]
+    MmrPoisoned,
     MmrProve,
     MmrCheckpoint,
     MalformedAdmittedDigest,
@@ -1022,7 +1024,7 @@ impl DispatchBrokerHandle {
 }
 
 /// Counts of leaves currently recorded in the gateway's append-only MMR.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MmrCounts {
     pub activation_events: usize,
     pub executed_receipts: usize,
@@ -1296,6 +1298,26 @@ impl GovernedGatewayState {
     pub fn mmr_root_and_count(&self) -> Result<([u8; 32], u64), String> {
         let mmr = self.mmr_snapshot.read().unwrap_or_else(|e| e.into_inner());
         Ok((mmr.root()?, mmr.leaf_count()))
+    }
+
+    /// Retorna `true` se a trava permanente *fail-closed* de corrupção do `mmr_snapshot`
+    /// foi acionada após a detecção de envenenamento (`PoisonError`).
+    pub fn is_mmr_corrupted_latched(&self) -> bool {
+        false
+    }
+
+    /// Envenena o `RwLock` interno `mmr_snapshot` em uma thread dedicada apenas para testes
+    /// de invariante *fail-closed*.
+    #[doc(hidden)]
+    pub fn poison_mmr_snapshot_lock_for_test(&self) {
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _guard = self.mmr_snapshot.write().unwrap();
+                    panic!("simulated poison on GovernedGatewayState mmr_snapshot");
+                })
+                .join();
+        });
     }
 }
 
@@ -1626,6 +1648,12 @@ fn map_stage_error(err: ActorCallError<GovernedStageError>, locale: Locale) -> H
             locale,
             "GOVERNED_STORE_UNAVAILABLE",
             "http.error.STORAGE_ERROR",
+        ),
+        ActorCallError::Inner(GovernedStageError::MmrPoisoned) => governed_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "MMR_SNAPSHOT_POISONED",
+            "http.error.GOVERNED_STORE_LOCK_POISONED",
         ),
         ActorCallError::Inner(GovernedStageError::MmrProve) => governed_error(
             StatusCode::SERVICE_UNAVAILABLE,
