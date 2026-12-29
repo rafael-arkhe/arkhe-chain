@@ -491,3 +491,99 @@ def test_digest_and_json_value_fail_closed_checks() -> None:
 
     with pytest.raises(RealityIrSemanticError, match="NaN/Inf"):
         JsonValue.from_python({"bad": math.nan})
+
+
+def test_browser_bridge_payload_matches_rir_v0_c14n2_digest() -> None:
+    """Teste consumidor cross-runtime: Node.js (AB-M17) == Python stdlib (RIR-C14N-2) + /reality-compiler/v1."""
+    import subprocess
+    from reality_compiler.service_cli import API_PREFIX, ApiRequest, RealityCompilerService
+
+    repo_root = Path(__file__).resolve().parents[3]
+    fixture_path = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "browser_bridge_rir_v0_c14n2.fixture.json"
+    )
+    bridge_path = repo_root / "browser" / "arkhe-agi-browser" / "cognitive_research_bridge.mjs"
+    assert fixture_path.is_file(), f"Fixture compartilhada ausente: {fixture_path}"
+    assert bridge_path.is_file(), f"Ponte cognitiva ausente: {bridge_path}"
+
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    contract = fixture["contract"]
+
+    node_script = (
+        "import fs from 'node:fs';"
+        "import { pathToFileURL } from 'node:url';"
+        "const [bridgeFile, fixtureFile] = process.argv.slice(1);"
+        "const mod = await import(pathToFileURL(bridgeFile).href);"
+        "const fixture = JSON.parse(fs.readFileSync(fixtureFile, 'utf8'));"
+        "const bridge = new mod.RealityCompilerBridge();"
+        "const observation = bridge.compileCapturedPageToObservation(fixture.captured_page);"
+        "const candidate_claim = bridge.compileCandidateClaim(observation, fixture.candidate_claim);"
+        "const typed_artifact = bridge.compileTypedArtifact("
+        "  fixture.typed_artifact.node_type,"
+        "  fixture.typed_artifact.payload"
+        ");"
+        "process.stdout.write(JSON.stringify({ observation, candidate_claim, typed_artifact }));"
+    )
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script, str(bridge_path), str(fixture_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    emitted = json.loads(proc.stdout)
+
+    for artifact_key in ("observation", "candidate_claim", "typed_artifact"):
+        artifact = emitted[artifact_key]
+        assert artifact["schema_version"] == contract["schema_version"]
+        assert artifact["schema_version"] != "RC-M01..M12/v0.1"
+        assert artifact["canonicalization_profile"] == RIR_C14N_2_PROFILE
+        assert artifact["can_authorize_browser_action"] is False
+
+        rir_doc = artifact["reality_ir_document"]
+        assert rir_doc["format"] == REALITY_IR_FORMAT
+        assert rir_doc["format_version"] == REALITY_IR_FORMAT_VERSION
+        assert rir_doc["canonicalization_profile"] == RIR_C14N_2_PROFILE
+
+        report = validate_reality_ir_v0(rir_doc)
+        assert report.valid is True
+        c14n = canonicalize_rir_c14n_2(rir_doc)
+
+        assert artifact["artifact_sha256"] == c14n.digest.hex
+        assert artifact["rir_c14n_2_digest"] == {
+            "algorithm": "sha256",
+            "hex": c14n.digest.hex,
+            "domain_separator": RIR_C14N_2_DOMAIN_SEPARATOR,
+        }
+        assert rir_doc["provenance"]["canonical_digest"] == artifact["rir_c14n_2_digest"]
+        assert report.digest == c14n.digest
+
+    # Valida ingestão da observação emitida pela ponte na superfície /reality-compiler/v1
+    obs = emitted["observation"]
+    service = RealityCompilerService()
+    response = service.handle(
+        ApiRequest(
+            method="POST",
+            path=f"{API_PREFIX}/observations",
+            body={
+                "observation_id": obs["observation_id"],
+                "source_id": obs["provenance"]["source_url"],
+                "epistemic_category": "OBSERVATION",
+                "is_synthetic": False,
+                "observed_at_utc": obs["provenance"]["captured_at"],
+                "payload": obs["reality_ir_document"],
+                "metadata": {
+                    "schema_version": obs["schema_version"],
+                    "canonicalization_profile": obs["canonicalization_profile"],
+                    "artifact_sha256": obs["artifact_sha256"],
+                },
+            },
+        )
+    )
+    assert response.status_code == 201, response.body
+    assert response.body["observation_id"] == obs["observation_id"]
+    assert response.body["epistemic_category"] == "OBSERVATION"
+    assert response.body["is_synthetic"] is False
+    assert len(response.body["raw_digest_sha256"]) == 64
+
