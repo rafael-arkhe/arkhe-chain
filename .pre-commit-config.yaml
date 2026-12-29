@@ -259,17 +259,35 @@ repos:
         language: system
         files: '^apps/preflight/'
         pass_filenames: false
+      - id: lint-enterprise
+        name: ESLint (apps/arkhe-enterprise)
+        entry: pnpm --filter @arkhe/enterprise lint
+        language: system
+        files: '^apps/arkhe-enterprise/'
+        pass_filenames: false
       - id: typecheck-enterprise
         name: TypeScript typecheck (apps/arkhe-enterprise)
         entry: pnpm --filter @arkhe/enterprise typecheck
         language: system
         files: '^apps/arkhe-enterprise/'
         pass_filenames: false
+      - id: lint-govtech
+        name: ESLint (apps/arkhe-govtech)
+        entry: pnpm --filter @arkhe/govtech lint
+        language: system
+        files: '^apps/arkhe-govtech/'
+        pass_filenames: false
       - id: typecheck-govtech
         name: TypeScript typecheck (apps/arkhe-govtech)
         entry: pnpm --filter @arkhe/govtech typecheck
         language: system
         files: '^apps/arkhe-govtech/'
+        pass_filenames: false
+      - id: lint-intra
+        name: ESLint (apps/arkhe-intra)
+        entry: pnpm --filter @arkhe/intra lint
+        language: system
+        files: '^apps/arkhe-intra/'
         pass_filenames: false
       - id: typecheck-intra
         name: TypeScript typecheck (apps/arkhe-intra)
