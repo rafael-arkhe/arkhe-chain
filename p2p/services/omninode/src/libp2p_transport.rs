@@ -11,7 +11,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use arkhe_omninode_client::{ChunkRequest, ChunkResponse, CHUNK_FETCH_PROTOCOL};
-use arkhe_p2p_guard::{connection_limits_behaviour, BoundedWorkerPool, TokenBucketRateLimiter};
+use arkhe_p2p_guard::{
+    connection_limits_behaviour, BoundedWorkerPool, PeerAdmissionError, QuarantineDecision,
+    TokenBucketRateLimiter, ViolationKind,
+};
 use futures::StreamExt;
 use libp2p_connection_limits as connection_limits;
 use libp2p_core::{upgrade, Multiaddr, Transport};
@@ -292,6 +295,14 @@ where
                 match event {
                     SwarmEvent::ConnectionEstablished { peer_id, .. } => {
                         if let Err(reason) = admission_policy.check_peer(&peer_id) {
+                            if !matches!(
+                                reason,
+                                PeerAdmissionError::Quarantined { .. }
+                                    | PeerAdmissionError::QuarantineStoreUnavailable { .. }
+                            ) {
+                                let _ = server
+                                    .record_peer_violation(&peer_id, ViolationKind::AclDenied);
+                            }
                             tracing::warn!(
                                 service = "omninode",
                                 peer_id = %peer_id,
@@ -313,6 +324,14 @@ where
                         }
                     )) => {
                         if let Err(reason) = admission_policy.check_peer(&peer) {
+                            if !matches!(
+                                reason,
+                                PeerAdmissionError::Quarantined { .. }
+                                    | PeerAdmissionError::QuarantineStoreUnavailable { .. }
+                            ) {
+                                let _ =
+                                    server.record_peer_violation(&peer, ViolationKind::AclDenied);
+                            }
                             tracing::warn!(
                                 service = "omninode",
                                 peer_id = %peer,
@@ -323,12 +342,63 @@ where
                             continue;
                         }
                         if !rate_limiter.check_and_consume(&peer) {
-                            let _ = swarm.behaviour_mut().rpc.send_response(
-                                channel,
-                                OmniNodeResponse::Error {
-                                    message: "Limite de taxa excedido para o par".to_string(),
-                                },
-                            );
+                            match server
+                                .record_peer_violation(&peer, ViolationKind::RateLimitExceeded)
+                            {
+                                Ok(QuarantineDecision::Quarantined { record, signal }) => {
+                                    server.revoke_peer_handshake(&peer);
+                                    tracing::warn!(
+                                        service = "omninode",
+                                        peer_id = %peer,
+                                        strike_count = record.strike_count,
+                                        banned_until_unix_secs = record.banned_until_unix_secs,
+                                        signal_digest = %hex::encode(signal.signal_digest),
+                                        "Par colocado em quarentena persistente por flood de taxa; revogação propagada"
+                                    );
+                                    let _ = swarm.behaviour_mut().rpc.send_response(
+                                        channel,
+                                        OmniNodeResponse::Error {
+                                            message: format!(
+                                                "Par em quarentena por excesso de taxa até {} (strike {})",
+                                                record.banned_until_unix_secs,
+                                                record.strike_count
+                                            ),
+                                        },
+                                    );
+                                    let _ = swarm.disconnect_peer_id(peer);
+                                }
+                                Ok(QuarantineDecision::Warning {
+                                    violations,
+                                    remaining_before_ban,
+                                }) => {
+                                    let _ = swarm.behaviour_mut().rpc.send_response(
+                                        channel,
+                                        OmniNodeResponse::Error {
+                                            message: format!(
+                                                "Limite de taxa excedido para o par (violação {violations}; restam {remaining_before_ban} antes da quarentena)"
+                                            ),
+                                        },
+                                    );
+                                }
+                                Err(err) => {
+                                    server.revoke_peer_handshake(&peer);
+                                    tracing::error!(
+                                        service = "omninode",
+                                        peer_id = %peer,
+                                        error = %err,
+                                        "Falha fail-closed ao persistir violação de taxa na quarentena"
+                                    );
+                                    let _ = swarm.behaviour_mut().rpc.send_response(
+                                        channel,
+                                        OmniNodeResponse::Error {
+                                            message: format!(
+                                                "Guarda de quarentena indisponível (fail-closed): {err}"
+                                            ),
+                                        },
+                                    );
+                                    let _ = swarm.disconnect_peer_id(peer);
+                                }
+                            }
                             continue;
                         }
                         if let OmniNodeRequest::PeerHandshake { credentials } = request {
@@ -348,10 +418,19 @@ where
                                     );
                                 }
                                 Err(reason) => {
+                                    let quarantine_outcome = server.record_peer_violation(
+                                        &peer,
+                                        ViolationKind::HandshakeFailed,
+                                    );
+                                    let should_disconnect = matches!(
+                                        quarantine_outcome,
+                                        Ok(QuarantineDecision::Quarantined { .. }) | Err(_)
+                                    );
                                     tracing::warn!(
                                         service = "omninode",
                                         peer_id = %peer,
                                         reason = %reason,
+                                        quarantined = should_disconnect,
                                         "Handshake P0 KYA/BSL rejeitado (fail-closed)"
                                     );
                                     let _ = swarm.behaviour_mut().rpc.send_response(
@@ -362,11 +441,16 @@ where
                                             ),
                                         },
                                     );
+                                    if should_disconnect {
+                                        let _ = swarm.disconnect_peer_id(peer);
+                                    }
                                 }
                             }
                             continue;
                         }
                         if let Err(reason) = server.check_peer_handshake_admission(&peer) {
+                            let _ = server
+                                .record_peer_violation(&peer, ViolationKind::HandshakeFailed);
                             tracing::warn!(
                                 service = "omninode",
                                 peer_id = %peer,
@@ -378,8 +462,12 @@ where
                         }
                         let srv = server.clone();
                         let tx = reply_tx.clone();
+                        let (channel_tx, channel_rx) = oneshot::channel();
                         if worker_pool
                             .try_spawn(async move {
+                                let Ok(channel) = channel_rx.await else {
+                                    return;
+                                };
                                 let response = srv.handle_request(request).await;
                                 let _ = tx
                                     .send(OutboundReply::Rpc(channel, Box::new(response)))
@@ -387,12 +475,21 @@ where
                             })
                             .is_err()
                         {
-                            // Pool de workers saturado: descarta requisição sem travar o loop de eventos.
+                            // Pool de workers saturado: responde fail-closed sem travar o loop de eventos.
                             tracing::warn!(
                                 service = "omninode",
                                 peer_id = %peer,
                                 "Pool de workers P2P saturado ao despachar requisição RPC"
                             );
+                            let _ = swarm.behaviour_mut().rpc.send_response(
+                                channel,
+                                OmniNodeResponse::Error {
+                                    message: "Pool de workers P2P saturado (backpressure fail-closed)"
+                                        .to_string(),
+                                },
+                            );
+                        } else {
+                            let _ = channel_tx.send(channel);
                         }
                     }
                     SwarmEvent::Behaviour(OmniNodeBehaviourEvent::Chunks(
@@ -407,6 +504,14 @@ where
                         }
                     )) => {
                         if let Err(reason) = admission_policy.check_peer(&peer) {
+                            if !matches!(
+                                reason,
+                                PeerAdmissionError::Quarantined { .. }
+                                    | PeerAdmissionError::QuarantineStoreUnavailable { .. }
+                            ) {
+                                let _ =
+                                    server.record_peer_violation(&peer, ViolationKind::AclDenied);
+                            }
                             tracing::warn!(
                                 service = "omninode",
                                 peer_id = %peer,
@@ -417,6 +522,8 @@ where
                             continue;
                         }
                         if let Err(reason) = server.check_peer_handshake_admission(&peer) {
+                            let _ = server
+                                .record_peer_violation(&peer, ViolationKind::HandshakeFailed);
                             tracing::warn!(
                                 service = "omninode",
                                 peer_id = %peer,
@@ -427,16 +534,29 @@ where
                             continue;
                         }
                         if !rate_limiter.check_and_consume(&peer) {
+                            let outcome = server
+                                .record_peer_violation(&peer, ViolationKind::RateLimitExceeded);
                             let _ = swarm
                                 .behaviour_mut()
                                 .chunks
                                 .send_response(channel, ChunkResponse { data: None });
+                            if matches!(
+                                outcome,
+                                Ok(QuarantineDecision::Quarantined { .. }) | Err(_)
+                            ) {
+                                server.revoke_peer_handshake(&peer);
+                                let _ = swarm.disconnect_peer_id(peer);
+                            }
                             continue;
                         }
                         let storage = server.storage.clone();
                         let tx = reply_tx.clone();
+                        let (channel_tx, channel_rx) = oneshot::channel();
                         if worker_pool
                             .try_spawn(async move {
+                                let Ok(channel) = channel_rx.await else {
+                                    return;
+                                };
                                 let cid = request.cid;
                                 let data = match storage.get_by_cid_str_async(cid.clone()).await {
                                     Ok(bytes) => bytes,
@@ -461,6 +581,12 @@ where
                                 peer_id = %peer,
                                 "Pool de workers P2P saturado ao despachar requisição de chunk"
                             );
+                            let _ = swarm
+                                .behaviour_mut()
+                                .chunks
+                                .send_response(channel, ChunkResponse { data: None });
+                        } else {
+                            let _ = channel_tx.send(channel);
                         }
                     }
                     _ => {}
