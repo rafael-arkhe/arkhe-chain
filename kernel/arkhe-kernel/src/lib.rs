@@ -90,6 +90,12 @@ pub use safety_lease::{
     DEFAULT_SAFETY_LEASE_BUS_PATH, EVM_HEARTBEAT_PROOF_DOMAIN, GOLDEN_VECTORS_V2_JSON,
     SAFETY_EPOCH_LEASE_DOMAIN, SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
 };
+pub use scope_enforcement::{
+    DecisionProvenance, DeterministicScopeEnforcer, InverseActionSpec, ScopeDecisionKind,
+    ScopeDenyReason, ScopeDispatchContext, ScopeEnforcer, ScopeEvaluationOutcome,
+    ScopeEvaluationRequest, ScopePolicy, ScopeTier, SptTxnPayload, SptTxnReceipt,
+    SPT_TXN_SCHEMA_VERSION,
+};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::{
     path::PathBuf,
@@ -4252,6 +4258,7 @@ pub mod photonic_policy;
 pub mod rt_frame_shm;
 pub mod safety_client;
 pub mod safety_lease;
+pub mod scope_enforcement;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
 pub mod wasm_verifier;
