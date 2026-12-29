@@ -149,7 +149,8 @@
         "20261217000010_revoked_tokens_hydration_and_global.sql": "dfead7cdcb32d2c19eb7ac1ab63cb692c6564fd248b9eca92ca30d5312fc5e8b",
         "20261217000011_quota_alert_discovery.sql": "7d6b6d50c06c14b1c3dfe36e26c4b003a987c4b4f65f5d7fb6dc61754b661eea",
         "20261228000012_revenue_analytics_scd2_and_mvs.sql": "f89d5cf3ca7f3796b95917b0edf5cd9cff5eda6c2a53274a70ec645002758668",
-        "20261228000013_revenue_analytics_mv_views_and_refresh.sql": "cb2f3fb3b5c1f5f1c7025af7b2a38d970994d926ff99d810ba53830144427a76"
+        "20261228000013_revenue_analytics_mv_views_and_refresh.sql": "cb2f3fb3b5c1f5f1c7025af7b2a38d970994d926ff99d810ba53830144427a76",
+        "20261228000014_harden_revenue_analytics_rls_and_cohorts.sql": "5e7991baf0c8ed000a035da16def5f82c10b61f875e50d7ad24de44983191f4f"
       }
     },
     "storage-sql": {

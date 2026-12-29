@@ -933,3 +933,374 @@ async fn unified_safety_plane_enforces_authority_fail_closed_and_33dof_canonical
     let _ = daemon.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Guardrail #1 (teste consumidor):
+/// `ActuatorCommand` DEVE falhar fechado (`ok = false`, `released_to_wbc = false`,
+/// `applied_torque_nm = 0.0`, `receipt = None`, código de motivo consistente com `PreDispatch`)
+/// sempre que o heartbeat on-chain ou o heartbeat externo estiver expirado.
+#[test]
+fn actuator_command_fails_closed_when_onchain_or_external_heartbeat_expired() {
+    let dir = unique_temp_dir("arkhe-unified-hb-gate");
+    let uid = current_uid();
+    let cmd_key = SigningKey::from_bytes(&[0xa1u8; 32]);
+    let audit_key = SigningKey::from_bytes(&[0xa2u8; 32]);
+    let bridge_key = SigningKey::from_bytes(&[0xa3u8; 32]);
+
+    // Caso 1: Heartbeat on-chain expirado (sem sequer aguardar tick_watchdog).
+    let (journal_onchain, _writer_onchain) = AuditJournalHandle::spawn(
+        dir.join("onchain_audit.ndjson"),
+        audit_key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("spawn onchain audit journal");
+    let clock_onchain = Arc::new(MockMonotonicClock::new(1_000_000_000));
+    let engine_onchain = SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![uid.saturating_add(1)],
+            limits: sample_limits(),
+            initial_joints: vec![],
+            verifying_key: Some(cmd_key.verifying_key()),
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: vec![],
+        },
+        clock_onchain.clone(),
+        audit_key.clone(),
+        journal_onchain,
+    )
+    .expect("SafetyPlaneEngine::new")
+    .with_onchain_heartbeat_bridge(vec![uid], bridge_key.verifying_key(), Some(50));
+
+    // Avança o relógio além do TTL on-chain de 50 ms e envia heartbeat local fresco (< 10 ms).
+    clock_onchain.advance_ms(60);
+    let _ = engine_onchain.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::Heartbeat {
+            seq: 1,
+            onchain_update: None,
+        },
+    );
+
+    let mut cmd = ActuatorCommand {
+        joint_id: "left_hip_pitch".into(),
+        torque_nm: 100.0,
+        velocity_rad_s: 1.0,
+        position_rad: 0.2,
+        payload_nonce: 10,
+        auth_token_hex: None,
+    };
+    sign_actuator_cmd(&mut cmd, &cmd_key);
+
+    let act_resp = engine_onchain.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::ActuatorCommand {
+            payload: cmd.clone(),
+        },
+    );
+    assert!(
+        !act_resp.ok,
+        "ActuatorCommand deve falhar fechado quando heartbeat on-chain expira: {act_resp:?}"
+    );
+    assert!(!act_resp.allowed);
+    assert_eq!(act_resp.code, "FAIL_CLOSED_ONCHAIN_HEARTBEAT_EXPIRED");
+    assert!(
+        act_resp.receipt.is_none(),
+        "não deve emitir recibo pre_dispatch quando heartbeat on-chain está expirado"
+    );
+    let eval = act_resp
+        .command_evaluation
+        .as_ref()
+        .expect("command_evaluation presente na recusa de atuação");
+    assert!(!eval.released_to_wbc);
+    assert_eq!(eval.applied_torque_nm, 0.0);
+
+    let pre_resp = engine_onchain.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::PreDispatch {
+            intent_digest: "ab".repeat(32),
+            action: "Actuate".into(),
+            principal: "arkhe".into(),
+            policy_digest: None,
+            semantic_payload: None,
+        },
+    );
+    assert!(!pre_resp.ok);
+    assert!(!pre_resp.allowed);
+    assert_eq!(pre_resp.code, "FAIL_CLOSED_ONCHAIN_HEARTBEAT_EXPIRED");
+
+    // Caso 2: Heartbeat externo (SyncExternalHeartbeat) expirado.
+    let (journal_ext, _writer_ext) = AuditJournalHandle::spawn(
+        dir.join("external_audit.ndjson"),
+        audit_key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("spawn external audit journal");
+    let clock_ext = Arc::new(MockMonotonicClock::new(1_000_000_000));
+    let engine_ext = SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![uid.saturating_add(1)],
+            limits: sample_limits(),
+            initial_joints: vec![],
+            verifying_key: Some(cmd_key.verifying_key()),
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: vec![],
+        },
+        clock_ext.clone(),
+        audit_key,
+        journal_ext,
+    )
+    .expect("SafetyPlaneEngine::new");
+
+    let sync_resp = engine_ext.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::SyncExternalHeartbeat {
+            juno_height: 100,
+            juno_timestamp: 1_700_000_000,
+            ttl_secs: 1,
+            proof_hash: "cd".repeat(32),
+        },
+    );
+    assert!(sync_resp.ok);
+
+    // Avança 2 segundos (expira TTL externo) e envia heartbeat local fresco.
+    clock_ext.advance_ms(2_000);
+    let _ = engine_ext.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::Heartbeat {
+            seq: 1,
+            onchain_update: None,
+        },
+    );
+
+    let act_ext = engine_ext.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::ActuatorCommand {
+            payload: cmd.clone(),
+        },
+    );
+    assert!(
+        !act_ext.ok,
+        "ActuatorCommand deve falhar fechado quando heartbeat externo expira: {act_ext:?}"
+    );
+    assert!(!act_ext.allowed);
+    assert_eq!(act_ext.code, "REJECTED_HEARTBEAT_TTL_EXPIRED");
+    assert!(
+        act_ext.receipt.is_none(),
+        "não deve emitir recibo pre_dispatch quando heartbeat externo está expirado"
+    );
+    let eval_ext = act_ext
+        .command_evaluation
+        .as_ref()
+        .expect("command_evaluation presente na recusa por heartbeat externo");
+    assert!(!eval_ext.released_to_wbc);
+    assert_eq!(eval_ext.applied_torque_nm, 0.0);
+
+    let pre_ext = engine_ext.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::PreDispatch {
+            intent_digest: "ef".repeat(32),
+            action: "Actuate".into(),
+            principal: "arkhe".into(),
+            policy_digest: None,
+            semantic_payload: None,
+        },
+    );
+    assert!(!pre_ext.ok);
+    assert!(!pre_ext.allowed);
+    assert_eq!(pre_ext.code, "REJECTED_HEARTBEAT_TTL_EXPIRED");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Guardrail #1 (teste consumidor):
+/// `tick_watchdog` DEVE preservar `WatchdogStage::ActiveStop` quando o heartbeat on-chain expira
+/// (mesmo com heartbeat local fresco) e emitir uma única trilha de auditoria de transição,
+/// sem duplicação do bloco legado `watchdog_stage:*`.
+#[test]
+fn tick_watchdog_preserves_active_stop_on_onchain_expiry_without_duplicate_audit() {
+    let dir = unique_temp_dir("arkhe-unified-tick-onchain");
+    let uid = current_uid();
+    let audit_key = SigningKey::from_bytes(&[0xb1u8; 32]);
+    let bridge_key = SigningKey::from_bytes(&[0xb2u8; 32]);
+
+    let (journal, _writer) = AuditJournalHandle::spawn(
+        dir.join("audit.ndjson"),
+        audit_key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("spawn audit journal");
+    let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
+    let engine = SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![uid.saturating_add(1)],
+            limits: sample_limits(),
+            initial_joints: vec![],
+            verifying_key: None,
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: vec![],
+        },
+        clock.clone(),
+        audit_key,
+        journal,
+    )
+    .expect("SafetyPlaneEngine::new")
+    .with_onchain_heartbeat_bridge(vec![uid], bridge_key.verifying_key(), Some(50));
+
+    // Renova heartbeat local em t=48ms e avança para t=52ms:
+    // heartbeat local está fresco (4ms < 10ms), mas TTL on-chain (50ms) expirou.
+    clock.advance_ms(48);
+    let hb = engine.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::Heartbeat {
+            seq: 1,
+            onchain_update: None,
+        },
+    );
+    assert!(hb.ok);
+
+    clock.advance_ms(4);
+    let (state, _level) = engine.tick_watchdog();
+    assert_eq!(state, EStopState::ActiveStop);
+    assert_eq!(
+        engine.watchdog_stage(),
+        arkhe_gate::WatchdogStage::ActiveStop,
+        "tick_watchdog não pode rebaixar ActiveStop para Nominal quando TTL on-chain expirou"
+    );
+
+    let log_after_first_tick = engine.audit_log();
+    let transition_events: Vec<_> = log_after_first_tick
+        .iter()
+        .filter(|e| e.action.starts_with("watchdog_stage_transition:"))
+        .collect();
+    assert_eq!(
+        transition_events.len(),
+        1,
+        "esperada exatamente 1 transição de estágio do watchdog, obtido: {log_after_first_tick:?}"
+    );
+    assert_eq!(
+        transition_events[0].action,
+        "watchdog_stage_transition:NOMINAL->ACTIVE_STOP"
+    );
+    assert!(
+        log_after_first_tick
+            .iter()
+            .all(|e| !e.action.starts_with("watchdog_stage:")),
+        "bloco duplicado watchdog_stage:* não deve emitir eventos: {log_after_first_tick:?}"
+    );
+    let onchain_events = log_after_first_tick
+        .iter()
+        .filter(|e| e.action == "onchain_heartbeat:ttl_expired")
+        .count();
+    assert_eq!(onchain_events, 1);
+
+    // Segundo tick consecutivo deve preservar ActiveStop sem duplicar eventos de auditoria.
+    clock.advance_ms(2);
+    let (state2, _level2) = engine.tick_watchdog();
+    assert_eq!(state2, EStopState::ActiveStop);
+    assert_eq!(
+        engine.watchdog_stage(),
+        arkhe_gate::WatchdogStage::ActiveStop
+    );
+    assert_eq!(
+        engine.audit_log().len(),
+        log_after_first_tick.len(),
+        "tick consecutivo sob mesmo estágio não deve duplicar auditoria"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Guardrail #1 (teste consumidor):
+/// Um `Heartbeat` local recebido sob E-stop (`ActiveStop` / `DeEnergized`) atualiza
+/// `last_heartbeat_ns`, mas NÃO pode limpar `watchdog_stage` para `Nominal` nem
+/// `watchdog_level` para `Healthy`.
+#[test]
+fn local_heartbeat_does_not_clear_watchdog_stage_under_estop() {
+    let dir = unique_temp_dir("arkhe-unified-hb-estop");
+    let uid = current_uid();
+    let audit_key = SigningKey::from_bytes(&[0xc1u8; 32]);
+
+    let (journal, _writer) = AuditJournalHandle::spawn(
+        dir.join("audit.ndjson"),
+        audit_key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("spawn audit journal");
+    let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
+    let engine = SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![uid.saturating_add(1)],
+            limits: sample_limits(),
+            initial_joints: vec![],
+            verifying_key: None,
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: vec![],
+        },
+        clock.clone(),
+        audit_key,
+        journal,
+    )
+    .expect("SafetyPlaneEngine::new");
+
+    // Escala o watchdog monotônico para ActiveStop / GuidedFalling (600 ms sem heartbeat).
+    clock.advance_ms(600);
+    let (state, level) = engine.tick_watchdog();
+    assert_eq!(state, EStopState::ActiveStop);
+    assert_eq!(
+        level,
+        arkhe_safety_daemon::watchdog::WatchdogLevel::ActiveStopEscalated
+    );
+    assert_eq!(
+        engine.watchdog_stage(),
+        arkhe_gate::WatchdogStage::GuidedFalling
+    );
+
+    // Envia Heartbeat local enquanto safety_state != EStopState::Nominal.
+    clock.advance_ms(5);
+    let hb_resp = engine.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::Heartbeat {
+            seq: 1,
+            onchain_update: None,
+        },
+    );
+    assert!(hb_resp.ok);
+    assert!(!hb_resp.allowed);
+    assert_eq!(hb_resp.safety_state, EStopState::ActiveStop);
+    assert_ne!(
+        engine.watchdog_stage(),
+        arkhe_gate::WatchdogStage::Nominal,
+        "Heartbeat local sob E-stop não pode limpar watchdog_stage para Nominal"
+    );
+    assert_eq!(
+        engine.watchdog_stage(),
+        arkhe_gate::WatchdogStage::GuidedFalling
+    );
+    assert_ne!(
+        engine.watchdog_level(),
+        arkhe_safety_daemon::watchdog::WatchdogLevel::Healthy,
+        "Heartbeat local sob E-stop não pode limpar watchdog_level para Healthy"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
