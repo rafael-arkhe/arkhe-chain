@@ -106,6 +106,14 @@ pub trait HardwareStopSink: Send + Sync {
     /// Returns `true` when the hardware E-stop output has been triggered or latched.
     #[must_use]
     fn is_estop_active(&self) -> bool;
+
+    /// Limpa o latch de parada de hardware durante um reset supervisionado pelo operador.
+    ///
+    /// A implementação padrão falha fechada (`Err`), impedindo que sinks sem suporte
+    /// explícito a reset supervisionado desarmem o estado de parada silenciosamente.
+    fn clear_estop(&self) -> Result<(), String> {
+        Err("hardware_stop_sink_clear_unsupported".to_string())
+    }
 }
 
 /// In-memory [`HardwareStopSink`] tracking E-stop assertions atomically.
