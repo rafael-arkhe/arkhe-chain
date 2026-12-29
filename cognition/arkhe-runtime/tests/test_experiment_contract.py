@@ -4545,6 +4545,62 @@ def test_run_pretraining_steps_gradient_accumulation_equivalence_and_rank_shardi
     assert summary_r1.rank == 1 and summary_r1.world_size == 2
 
 
+def test_is_strict_sha256_hex_and_pretraining_digest_normalization_fail_closed() -> None:
+    """Valida is_strict_sha256_hex e _normalize_digest_hex contra whitespace, tabs/newlines e maiúsculas."""
+    from arkhe_runtime.f01_jcs_core import is_strict_sha256_hex
+    from arkhe_runtime.pretraining_pipeline import _normalize_digest_hex
+
+    valid_hex = "0123456789abcdef" * 4
+
+    assert is_strict_sha256_hex(valid_hex) is True
+    assert is_strict_sha256_hex("0" * 64) is True
+    assert is_strict_sha256_hex(f"sha256:{valid_hex}") is False
+    assert is_strict_sha256_hex(f"sha256:{valid_hex}", allow_sha256_prefix=True) is True
+    assert is_strict_sha256_hex(f"0x{valid_hex}") is False
+    assert is_strict_sha256_hex(f"0x{valid_hex}", allow_0x_prefix=True) is True
+    assert (
+        is_strict_sha256_hex(
+            f"sha256:0x{valid_hex}",
+            allow_sha256_prefix=True,
+            allow_0x_prefix=True,
+        )
+        is False
+    )
+
+    invalid_digests: tuple[object, ...] = (
+        None,
+        123,
+        b"a" * 64,
+        "aa" + (" " * 60) + "bb",
+        ("a" * 60) + "\t\nbb",
+        ("a" * 63) + "\n",
+        "\t" + ("a" * 63),
+        " " + valid_hex,
+        valid_hex + " ",
+        "A" * 64,
+        ("a" * 63) + "F",
+        "SHA256:" + valid_hex,
+        "0X" + valid_hex,
+    )
+    for bad in invalid_digests:
+        assert is_strict_sha256_hex(bad) is False, f"Deveria rejeitar {bad!r}"
+        assert is_strict_sha256_hex(bad, allow_sha256_prefix=True) is False
+        assert is_strict_sha256_hex(bad, allow_0x_prefix=True) is False
+        assert _normalize_digest_hex(bad) is None, f"pretraining_pipeline deveria rejeitar {bad!r}"
+
+    for bad_prefixed in (
+        "0x" + "aa" + (" " * 60) + "bb",
+        "0x" + ("a" * 60) + "\t\nbb",
+        "0x" + ("A" * 64),
+        "0x" + ("0" * 64),
+        "0" * 64,
+    ):
+        assert _normalize_digest_hex(bad_prefixed) is None
+
+    assert _normalize_digest_hex(valid_hex) == valid_hex
+    assert _normalize_digest_hex(f"0x{valid_hex}") == valid_hex
+
+
 @pytest.mark.parametrize(
     "bad_hex64",
     [
