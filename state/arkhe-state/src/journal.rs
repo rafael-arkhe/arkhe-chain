@@ -349,22 +349,21 @@ pub async fn load_fenced_journal_state(
 /// compatibilidade com PgBouncer em `poolMode: transaction`, aplicando a guarda
 /// *fail-closed* `ARKHE_ENV` vs `DATABASE_URL` para o ambiente informado.
 pub fn pg_connect_options_for_env(
-    _env: arkhe_sql::pool::RuntimeDbEnv,
+    env: arkhe_sql::pool::RuntimeDbEnv,
     url: &str,
 ) -> Result<PgConnectOptions, String> {
-    Ok(url
-        .parse::<PgConnectOptions>()
-        .map_err(|e| e.to_string())?
-        .statement_cache_capacity(0))
+    arkhe_sql::pool::PgPoolConfig::new(2)
+        .with_runtime_env(env)
+        .with_statement_cache_capacity(0)
+        .connect_options(url)
+        .map_err(|e| e.to_string())
 }
 
 /// Constrói [`PgConnectOptions`] com `statement_cache_capacity(0)` para
-/// compatibilidade com PgBouncer em `poolMode: transaction`.
+/// compatibilidade com PgBouncer em `poolMode: transaction`, aplicando a guarda
+/// *fail-closed* `ARKHE_ENV` vs `DATABASE_URL` resolvida do ambiente atual.
 pub fn pg_connect_options(url: &str) -> Result<PgConnectOptions, String> {
-    Ok(url
-        .parse::<PgConnectOptions>()
-        .map_err(|e| e.to_string())?
-        .statement_cache_capacity(0))
+    pg_connect_options_for_env(arkhe_sql::pool::RuntimeDbEnv::from_env(), url)
 }
 
 pub async fn load_fenced_journal_state_from_url(
@@ -390,11 +389,22 @@ mod pgbouncer_pool_tests {
 
     #[test]
     fn journal_pg_connect_options_disables_statement_cache_for_pgbouncer() {
-        let opts = pg_connect_options("postgres://arkhe:secret@127.0.0.1:6432/arkhe")
-            .expect("PgConnectOptions válido");
+        let opts =
+            pg_connect_options("postgres://arkhe:secret@arkhe-postgres-pooler-rw:6432/arkhe")
+                .expect("PgConnectOptions válido para host produtivo");
         assert!(
             format!("{opts:?}").contains("statement_cache_capacity: 0"),
             "journal::pg_connect_options deve desabilitar statement_cache_capacity para PgBouncer, obtido: {opts:?}"
+        );
+
+        let dev_opts = pg_connect_options_for_env(
+            RuntimeDbEnv::Development,
+            "postgres://arkhe:secret@127.0.0.1:6432/arkhe",
+        )
+        .expect("PgConnectOptions válido em Development");
+        assert!(
+            format!("{dev_opts:?}").contains("statement_cache_capacity: 0"),
+            "journal::pg_connect_options_for_env(Development) deve desabilitar statement_cache_capacity para PgBouncer, obtido: {dev_opts:?}"
         );
     }
 
