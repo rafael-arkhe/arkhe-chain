@@ -789,7 +789,7 @@ impl WatchdogArbitrator {
     }
 
     /// Processa um quadro assinado do beacon `LEASH` e escala monotonicamente sob revogação
-    /// ou regressão de clock monotônico.
+    /// ou regressão de relógio monotônico (`ClockFault`).
     pub fn record_leash_beacon(
         &mut self,
         now_ns: u64,
@@ -804,13 +804,16 @@ impl WatchdogArbitrator {
                 }
                 Ok(state)
             }
-            Err(LeashBeaconError::MonotonicClockRegression) => {
-                self.escalate_level(WatchdogLevel::ClockFault);
-                self.escalate_stage(WatchdogStage::ActiveStop);
-                self.apply_estop_event(EStopEvent::TelemetryCorrupted);
-                Err(LeashBeaconError::MonotonicClockRegression)
+            Err(err) => {
+                if err == LeashBeaconError::MonotonicClockRegression
+                    || self.watchdog.leash_state() == LeashBeaconState::ClockFault
+                {
+                    self.escalate_level(WatchdogLevel::ClockFault);
+                    self.escalate_stage(WatchdogStage::ActiveStop);
+                    self.apply_estop_event(EStopEvent::TelemetryCorrupted);
+                }
+                Err(err)
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -1086,7 +1089,8 @@ impl WatchdogArbitrator {
     }
 
     /// Único caminho autorizado para limpar estágio/nível do watchdog e retornar para `Nominal`.
-    /// Recusa a transição de forma fail-closed se o beacon `LEASH` não estiver saudável em `now_ns`.
+    ///
+    /// Falha fechado quando um beacon `LEASH` configurado não está saudável (`Armed`) em `now_ns`.
     pub fn operator_reset(
         &mut self,
         caller: SafetyCallerRole,

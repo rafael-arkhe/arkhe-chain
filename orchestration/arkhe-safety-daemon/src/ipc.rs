@@ -588,43 +588,19 @@ impl SafetyPlaneEngine {
         };
         let state = match inner.watchdog_arbitrator.record_leash_beacon(now_ns, frame) {
             Ok(state) => state,
-            Err(LeashBeaconError::MonotonicClockRegression) => {
-                let stop_res = self.hardware_driver.command_stop(
-                    HardwareStopCommand::SafeTorqueOff,
-                    "leash_beacon_clock_fault",
-                );
-                self.invalidate_local_lease("leash_beacon_clock_fault");
-                let safety_state = inner.watchdog_arbitrator.safety_state();
-                let action = match stop_res {
-                    Ok(()) => format!(
-                        "leash_beacon:clock_fault:epoch={}:seq={}",
-                        frame.epoch, frame.seq
-                    ),
-                    Err(stop_err) => format!(
-                        "leash_beacon:clock_fault:epoch={}:seq={}:stop_err={stop_err}",
-                        frame.epoch, frame.seq
-                    ),
-                };
-                self.emit_audit(
-                    &mut inner,
-                    SafetyAuditEvent {
-                        instance_id: String::new(),
-                        region_id: String::new(),
-                        correlation_id: String::new(),
-                        logical_clock: 0,
-                        monotonic_ns: now_ns,
-                        peer_uid: 0,
-                        peer_pid: None,
-                        role: SafetyCallerRole::ExternalSafetyOperator,
-                        action,
-                        code: "FAIL_CLOSED_LEASH_CLOCK_FAULT".to_string(),
-                        safety_state,
-                        clamps_active: true,
-                    },
-                );
-                return Err(LeashBeaconError::MonotonicClockRegression);
+            Err(err) => {
+                if err == LeashBeaconError::MonotonicClockRegression
+                    || inner.watchdog_arbitrator.leash_state() == LeashBeaconState::ClockFault
+                {
+                    self.handle_leash_fault_side_effects(
+                        &mut inner,
+                        LeashBeaconState::ClockFault,
+                        true,
+                        now_ns,
+                    );
+                }
+                return Err(err);
             }
-            Err(err) => return Err(err),
         };
         if state == LeashBeaconState::Revoked {
             let stop_res = self
@@ -682,54 +658,46 @@ impl SafetyPlaneEngine {
     }
 
     /// Re-arma o beacon `LEASH` embutido após verificação fail-closed de certificado `3/5`
-    /// (`CustodianAction::RenewLeash`) com época estritamente monotônica.
+    /// (`CustodianAction::RenewLeash`) com época estritamente monotônica em seção crítica atômica.
     pub fn reset_leash_with_quorum(
         &self,
         quorum: &PhysicalCustodianQuorum,
         cert: &CustodianQuorumCertificate,
         initial_ttl_ns: u64,
     ) -> Result<QuorumVerificationReceipt, String> {
-        let receipt = quorum
-            .prepare_certificate(cert, CustodianAction::RenewLeash)
-            .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
         let now_ns = self.clock.now_ns();
-        let Ok(mut inner) = self.inner.lock() else {
-            self.escalate_poisoned_lock();
-            return Err(FAIL_CLOSED_INTERNAL_LOCK_POISONED.to_string());
-        };
-        inner
-            .watchdog_arbitrator
-            .validate_leash_quorum_reset(now_ns, receipt.epoch, initial_ttl_ns)
-            .map_err(|e| format!("FAIL_CLOSED_LEASH_RESET_REJECTED:{e}"))?;
-        quorum
-            .commit_epoch(receipt.epoch)
-            .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
-        inner
-            .watchdog_arbitrator
-            .reset_leash_with_quorum(now_ns, receipt.epoch, initial_ttl_ns)
-            .map_err(|e| format!("FAIL_CLOSED_LEASH_RESET_REJECTED:{e}"))?;
-        let safety_state = inner.watchdog_arbitrator.safety_state();
-        self.emit_audit(
-            &mut inner,
-            SafetyAuditEvent {
-                instance_id: String::new(),
-                region_id: String::new(),
-                correlation_id: String::new(),
-                logical_clock: 0,
-                monotonic_ns: now_ns,
-                peer_uid: 0,
-                peer_pid: None,
-                role: SafetyCallerRole::ExternalSafetyOperator,
-                action: format!(
-                    "leash_beacon:quorum_rearmed:epoch={}:ttl_ns={initial_ttl_ns}",
-                    receipt.epoch
-                ),
-                code: "LEASH_BEACON_REARMED".into(),
-                safety_state,
-                clamps_active: true,
-            },
-        );
-        Ok(receipt)
+        quorum.commit_with(cert, CustodianAction::RenewLeash, |receipt| {
+            let Ok(mut inner) = self.inner.lock() else {
+                self.escalate_poisoned_lock();
+                return Err(FAIL_CLOSED_INTERNAL_LOCK_POISONED.to_string());
+            };
+            inner
+                .watchdog_arbitrator
+                .reset_leash_with_quorum(now_ns, receipt.epoch, initial_ttl_ns)
+                .map_err(|e| format!("FAIL_CLOSED_LEASH_RESET_REJECTED:{e}"))?;
+            let safety_state = inner.watchdog_arbitrator.safety_state();
+            self.emit_audit(
+                &mut inner,
+                SafetyAuditEvent {
+                    instance_id: String::new(),
+                    region_id: String::new(),
+                    correlation_id: String::new(),
+                    logical_clock: 0,
+                    monotonic_ns: now_ns,
+                    peer_uid: 0,
+                    peer_pid: None,
+                    role: SafetyCallerRole::ExternalSafetyOperator,
+                    action: format!(
+                        "leash_beacon:quorum_rearmed:epoch={}:ttl_ns={initial_ttl_ns}",
+                        receipt.epoch
+                    ),
+                    code: "LEASH_BEACON_REARMED".into(),
+                    safety_state,
+                    clamps_active: true,
+                },
+            );
+            Ok(())
+        })
     }
 
     /// Configures restricted `SO_PEERCRED` credentials and Ed25519 verifying key for
