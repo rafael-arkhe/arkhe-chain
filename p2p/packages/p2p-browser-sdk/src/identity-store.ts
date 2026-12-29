@@ -25,10 +25,10 @@ export interface WebCryptoIdentityStoreOptions {
   readonly dbName?: string;
 }
 
-function toArrayBufferView(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+function toArrayBufferView(bytes: Uint8Array): ArrayBuffer {
   const copy = new Uint8Array(new ArrayBuffer(bytes.byteLength));
   copy.set(bytes);
-  return copy;
+  return copy.buffer;
 }
 
 async function openIdentityDb(dbName: string): Promise<IDBDatabase | null> {

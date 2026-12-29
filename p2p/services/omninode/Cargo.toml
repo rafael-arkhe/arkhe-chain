@@ -30,7 +30,9 @@ arkhe-p2p-guard = { workspace = true, features = ["libp2p"] }
 arkhe-zkvm-prover = { path = "../../crates/common/arkhe-zkvm-prover", optional = true }
 async-trait = { workspace = true, optional = true }
 bs58 = "0.5"
+chrono.workspace = true
 futures = "0.3"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
 libp2p-autonat = "0.15"
 libp2p-connection-limits = "0.6"
 libp2p-core = "0.43"
