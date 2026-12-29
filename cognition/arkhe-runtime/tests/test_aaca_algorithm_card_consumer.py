@@ -420,6 +420,42 @@ def test_eval_receipt_canonical_parity_with_aaca_conformance_v1_vectors() -> Non
     assert graph.canonical_digest() == card_vec["competence_graph_digest"]
 
 
+def test_aaca_algorithm_card_sha256_hex_rejects_whitespace_bypass() -> None:
+    """Guardrail #1: _require_sha256_hex e AlgorithmCardV1 rejeitam whitespace aceito por bytes.fromhex."""
+    from arkhe_runtime.aaca_algorithm_card import _require_sha256_hex
+
+    base_card = build_canonical_competence_graph().card_by_id("A3")
+    whitespace_digests = (
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "aa" + ("\r" * 60) + "bb",
+        " " + ("a" * 62) + " ",
+        " " * 64,
+        "AB" * 32,
+        "0" * 64,
+    )
+    for bad in whitespace_digests:
+        with pytest.raises(AlgorithmCardError) as exc_direct:
+            _require_sha256_hex(bad, "formal_proof_digest")
+        assert exc_direct.value.reason == "invalid_formal_proof_digest"
+
+        with pytest.raises(AlgorithmCardError) as exc_card:
+            validate_algorithm_card(replace(base_card, formal_proof_digest=bad))
+        assert exc_card.value.reason == "invalid_formal_proof_digest"
+
+        with pytest.raises(AlgorithmCardError) as exc_derived:
+            replace(base_card, formal_proof_digest=bad).derived_epistemic_state()
+        assert exc_derived.value.reason == "invalid_formal_proof_digest"
+
+        with pytest.raises(AlgorithmCardError) as exc_ev:
+            validate_algorithm_card(replace(base_card, evidence_digests=(bad,)))
+        assert exc_ev.value.reason == "invalid_evidence_digests"
+
+    valid_digest = "a" * 64
+    assert _require_sha256_hex(valid_digest, "formal_proof_digest") == valid_digest
+
+
 @pytest.mark.parametrize(
     "bad_hex64",
     [

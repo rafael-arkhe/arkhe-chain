@@ -48,6 +48,8 @@ from urllib.parse import urlparse
 
 from jsonschema import Draft202012Validator, FormatChecker
 
+from arkhe_runtime.f01_jcs_core import F01JcsCanonicalizationError, decode_strict_hex_bytes
+
 # ---------------------------------------------------------------------------
 # Constantes normativas AACA-F0.1 / AACA-F0.2 (blocos B22..B28)
 # ---------------------------------------------------------------------------
@@ -80,9 +82,7 @@ REQUIRED_UNICODE_VERSION = "15.0.0"
 UNICODE_15_0_0_NORMALIZATION_TEST_SHA256 = (
     "fb9ac8cc154a80cad6caac9897af55a4e75176af6f4e2bb6edc2bf8b1d57f326"
 )
-EMPTY_MERKLE_ROOT_SHA256 = (
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-)
+EMPTY_MERKLE_ROOT_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 # Mutantes pré-registrados do Mutation Runner A3 (M01..M07)
 PREREGISTERED_A3_MUTANT_IDS: tuple[str, ...] = (
@@ -905,7 +905,9 @@ class A3MutationRunner:
             rej = "ERR_UNKNOWN_MUTANT"
             detail = f"mutante desconhecido: {mutant_id}"
 
-        canonical = f"mutant={mutant_id}|invariant={inv}|verdict={verdict.value}|code={rej or 'NONE'}"
+        canonical = (
+            f"mutant={mutant_id}|invariant={inv}|verdict={verdict.value}|code={rej or 'NONE'}"
+        )
         evidence_sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
         return MutationResult(
             mutant_id=mutant_id,
@@ -930,9 +932,7 @@ class A3MutationRunner:
         if missing:
             status = MutationReportStatus.INCOMPLETE
             promotable = False
-            payload = (
-                f"status=INCOMPLETE|missing={','.join(missing)}|promotable=false"
-            )
+            payload = f"status=INCOMPLETE|missing={','.join(missing)}|promotable=false"
         elif killed_count == len(manifest.preregistered_mutants):
             status = MutationReportStatus.ALL_KILLED
             promotable = True
@@ -1287,9 +1287,13 @@ def _ref_encode_jcs(val: Any) -> str:
         return "[" + ",".join(_ref_encode_jcs(x) for x in val) + "]"
     if isinstance(val, dict):
         keys = sorted(val.keys(), key=lambda k: k.encode("utf-16-be"))
-        return "{" + ",".join(
-            f"{json.dumps(k, ensure_ascii=False)}:{_ref_encode_jcs(val[k])}" for k in keys
-        ) + "}"
+        return (
+            "{"
+            + ",".join(
+                f"{json.dumps(k, ensure_ascii=False)}:{_ref_encode_jcs(val[k])}" for k in keys
+            )
+            + "}"
+        )
     raise ValueError("ERR_B22_P04_INVALID_JSON")
 
 
@@ -1519,22 +1523,23 @@ class PythonReferenceF02Verifier:
         if tree_size <= 0 or leaf_index < 0 or leaf_index >= tree_size:
             return MerkleCheckResult(False, None, "ERR_B25_INVALID_INDEX")
         try:
-            r = bytes.fromhex(leaf_hash_hex)
-            expected = bytes.fromhex(expected_root_hex)
-        except ValueError:
+            r = decode_strict_hex_bytes(
+                leaf_hash_hex, expected_bytes=32, field_name="leaf_hash_hex"
+            )
+        except F01JcsCanonicalizationError:
             return MerkleCheckResult(False, None, "ERR_B25_INVALID_LEAF_HASH")
-        if len(r) != 32:
-            return MerkleCheckResult(False, None, "ERR_B25_INVALID_LEAF_HASH")
-        if len(expected) != 32:
+        try:
+            expected = decode_strict_hex_bytes(
+                expected_root_hex, expected_bytes=32, field_name="expected_root_hex"
+            )
+        except F01JcsCanonicalizationError:
             return MerkleCheckResult(False, None, "REJECTED_RFC9162_INCLUSION")
 
         fn, sn = leaf_index, tree_size - 1
         for p_hex in audit_path_hex:
             try:
-                p = bytes.fromhex(p_hex)
-            except ValueError:
-                return MerkleCheckResult(False, None, "ERR_B25_INVALID_PATH_NODE")
-            if len(p) != 32:
+                p = decode_strict_hex_bytes(p_hex, expected_bytes=32, field_name="audit_path_hex")
+            except F01JcsCanonicalizationError:
                 return MerkleCheckResult(False, None, "ERR_B25_INVALID_PATH_NODE")
             if sn == 0:
                 return MerkleCheckResult(False, None, "ERR_B25_EXTRA_PATH_NODES")
@@ -1566,11 +1571,13 @@ class PythonReferenceF02Verifier:
         if first_size <= 0 or first_size > second_size:
             return MerkleCheckResult(False, None, "REJECTED_RFC9162_CONSISTENCY")
         try:
-            first_h = bytes.fromhex(first_root_hex)
-            second_h = bytes.fromhex(second_root_hex)
-        except ValueError:
-            return MerkleCheckResult(False, None, "REJECTED_RFC9162_CONSISTENCY")
-        if len(first_h) != 32 or len(second_h) != 32:
+            first_h = decode_strict_hex_bytes(
+                first_root_hex, expected_bytes=32, field_name="first_root_hex"
+            )
+            second_h = decode_strict_hex_bytes(
+                second_root_hex, expected_bytes=32, field_name="second_root_hex"
+            )
+        except F01JcsCanonicalizationError:
             return MerkleCheckResult(False, None, "REJECTED_RFC9162_CONSISTENCY")
         if first_size == second_size:
             if len(consistency_path_hex) == 0 and hmac.compare_digest(first_h, second_h):
@@ -1581,10 +1588,10 @@ class PythonReferenceF02Verifier:
         proof: list[bytes] = []
         for node_hex in consistency_path_hex:
             try:
-                node = bytes.fromhex(node_hex)
-            except ValueError:
-                return MerkleCheckResult(False, None, "REJECTED_RFC9162_CONSISTENCY")
-            if len(node) != 32:
+                node = decode_strict_hex_bytes(
+                    node_hex, expected_bytes=32, field_name="consistency_path_hex"
+                )
+            except F01JcsCanonicalizationError:
                 return MerkleCheckResult(False, None, "REJECTED_RFC9162_CONSISTENCY")
             proof.append(node)
 
@@ -1869,7 +1876,9 @@ class PythonReferenceF02Verifier:
             root_hex = _ref_mth_iterative(sub_leaves).hex()
             leaf_hex = _ref_hash_leaf(sub_leaves[leaf_idx]).hex()
             path_hex = [p.hex() for p in _ref_gen_inclusion_proof(sub_leaves, leaf_idx)]
-            res = self.verify_merkle_inclusion(leaf_hex, leaf_idx, tree_size, path_hex, expected_root)
+            res = self.verify_merkle_inclusion(
+                leaf_hex, leaf_idx, tree_size, path_hex, expected_root
+            )
             ok = res.ok and root_hex == expected_root
             out.append(
                 VerificationCaseResult(
@@ -2019,10 +2028,16 @@ class PythonReferenceF02Verifier:
             )
 
             r192_res = harness.run_reserve(
-                tx_id="tx-192", idempotency_key="ik-192-res", request_digest="req-192-res", spec_digest="spec-192"
+                tx_id="tx-192",
+                idempotency_key="ik-192-res",
+                request_digest="req-192-res",
+                spec_digest="spec-192",
             )
             r192_cnf = harness.run_confirm(
-                tx_id="tx-192", idempotency_key="ik-192-cnf", request_digest="req-192-cnf", result_digest="res-192"
+                tx_id="tx-192",
+                idempotency_key="ik-192-cnf",
+                request_digest="req-192-cnf",
+                result_digest="res-192",
             )
             ok192 = r192_res.final_state == "RESERVED" and r192_cnf.final_state == "CONFIRMED"
             out.append(
@@ -2037,10 +2052,16 @@ class PythonReferenceF02Verifier:
             )
 
             r193_res = harness.run_reserve(
-                tx_id="tx-193", idempotency_key="ik-193-res", request_digest="req-193-res", spec_digest="spec-193"
+                tx_id="tx-193",
+                idempotency_key="ik-193-res",
+                request_digest="req-193-res",
+                spec_digest="spec-193",
             )
             r193_abn = harness.run_abandon(
-                tx_id="tx-193", idempotency_key="ik-193-abn", request_digest="req-193-abn", reason_code="timeout"
+                tx_id="tx-193",
+                idempotency_key="ik-193-abn",
+                request_digest="req-193-abn",
+                reason_code="timeout",
             )
             ok193 = r193_res.final_state == "RESERVED" and r193_abn.final_state == "ABANDONED"
             out.append(
@@ -2062,7 +2083,10 @@ class PythonReferenceF02Verifier:
                 crash_point=CrashPoint.BEFORE_COMMIT,
             )
             r194_r = harness.run_reserve(
-                tx_id="tx-194", idempotency_key="ik-194-res", request_digest="req-194-res", spec_digest="spec-194"
+                tx_id="tx-194",
+                idempotency_key="ik-194-res",
+                request_digest="req-194-res",
+                spec_digest="spec-194",
             )
             ok194 = r194_c.final_state == "UNRESERVED" and r194_r.final_state == "RESERVED"
             out.append(
@@ -2084,7 +2108,10 @@ class PythonReferenceF02Verifier:
                 crash_point=CrashPoint.AFTER_COMMIT_BEFORE_ACK,
             )
             r195_r = harness.run_reserve(
-                tx_id="tx-195", idempotency_key="ik-195-res", request_digest="req-195-res", spec_digest="spec-195"
+                tx_id="tx-195",
+                idempotency_key="ik-195-res",
+                request_digest="req-195-res",
+                spec_digest="spec-195",
             )
             ok195 = (
                 r195_c.final_state == "RESERVED"
@@ -2103,7 +2130,10 @@ class PythonReferenceF02Verifier:
             )
 
             harness.run_reserve(
-                tx_id="tx-196", idempotency_key="ik-196-res", request_digest="req-196-res", spec_digest="spec-196"
+                tx_id="tx-196",
+                idempotency_key="ik-196-res",
+                request_digest="req-196-res",
+                spec_digest="spec-196",
             )
             r196_c = harness.run_confirm(
                 tx_id="tx-196",
@@ -2113,7 +2143,10 @@ class PythonReferenceF02Verifier:
                 crash_point=CrashPoint.BEFORE_COMMIT,
             )
             r196_r = harness.run_confirm(
-                tx_id="tx-196", idempotency_key="ik-196-cnf", request_digest="req-196-cnf", result_digest="res-196"
+                tx_id="tx-196",
+                idempotency_key="ik-196-cnf",
+                request_digest="req-196-cnf",
+                result_digest="res-196",
             )
             ok196 = r196_c.final_state == "RESERVED" and r196_r.final_state == "CONFIRMED"
             out.append(
@@ -2128,7 +2161,10 @@ class PythonReferenceF02Verifier:
             )
 
             harness.run_reserve(
-                tx_id="tx-197", idempotency_key="ik-197-res", request_digest="req-197-res", spec_digest="spec-197"
+                tx_id="tx-197",
+                idempotency_key="ik-197-res",
+                request_digest="req-197-res",
+                spec_digest="spec-197",
             )
             r197_c = harness.run_confirm(
                 tx_id="tx-197",
@@ -2138,7 +2174,10 @@ class PythonReferenceF02Verifier:
                 crash_point=CrashPoint.AFTER_COMMIT_BEFORE_ACK,
             )
             r197_r = harness.run_confirm(
-                tx_id="tx-197", idempotency_key="ik-197-cnf", request_digest="req-197-cnf", result_digest="res-197"
+                tx_id="tx-197",
+                idempotency_key="ik-197-cnf",
+                request_digest="req-197-cnf",
+                result_digest="res-197",
             )
             ok197 = (
                 r197_c.final_state == "CONFIRMED"
@@ -2157,7 +2196,10 @@ class PythonReferenceF02Verifier:
             )
 
             harness.run_reserve(
-                tx_id="tx-198", idempotency_key="ik-198-res", request_digest="req-198-res", spec_digest="spec-198"
+                tx_id="tx-198",
+                idempotency_key="ik-198-res",
+                request_digest="req-198-res",
+                spec_digest="spec-198",
             )
             r198_pre = harness.run_abandon(
                 tx_id="tx-198",
@@ -2174,7 +2216,10 @@ class PythonReferenceF02Verifier:
                 crash_point=CrashPoint.AFTER_COMMIT_BEFORE_ACK,
             )
             r198_rep = harness.run_abandon(
-                tx_id="tx-198", idempotency_key="ik-198-abn", request_digest="req-198-abn", reason_code="aborted"
+                tx_id="tx-198",
+                idempotency_key="ik-198-abn",
+                request_digest="req-198-abn",
+                reason_code="aborted",
             )
             ok198 = (
                 r198_pre.final_state == "RESERVED"
@@ -2194,10 +2239,16 @@ class PythonReferenceF02Verifier:
             )
 
             r199_conf = harness.run_confirm(
-                tx_id="tx-197", idempotency_key="ik-197-cnf", request_digest="req-DIVERGENT", result_digest="res-197"
+                tx_id="tx-197",
+                idempotency_key="ik-197-cnf",
+                request_digest="req-DIVERGENT",
+                result_digest="res-197",
             )
             r199_inv = harness.run_confirm(
-                tx_id="tx-197", idempotency_key="ik-197-fresh", request_digest="req-197-fresh", result_digest="res-197"
+                tx_id="tx-197",
+                idempotency_key="ik-197-fresh",
+                request_digest="req-197-fresh",
+                result_digest="res-197",
             )
             rec_state, rec_receipt = harness.verify_recovery_after_reopen("tx-197")
             ok199 = (
@@ -3082,10 +3133,14 @@ class IsolatedCleanRoomF02Verifier:
             return "[" + ",".join(self._cleanroom_jcs_dump(x) for x in node) + "]"
         if isinstance(node, dict):
             ordered = sorted(node.items(), key=lambda kv: kv[0].encode("utf-16-be"))
-            return "{" + ",".join(
-                f"{json.dumps(k, ensure_ascii=False)}:{self._cleanroom_jcs_dump(v)}"
-                for k, v in ordered
-            ) + "}"
+            return (
+                "{"
+                + ",".join(
+                    f"{json.dumps(k, ensure_ascii=False)}:{self._cleanroom_jcs_dump(v)}"
+                    for k, v in ordered
+                )
+                + "}"
+            )
         raise ValueError("ERR_B22_P04_INVALID_JSON")
 
     def verify_merkle_inclusion(
@@ -3099,19 +3154,22 @@ class IsolatedCleanRoomF02Verifier:
         if tree_size < 1 or leaf_index < 0 or leaf_index >= tree_size:
             return MerkleCheckResult(False, None, "ERR_B25_INVALID_INDEX")
         try:
-            acc = bytes.fromhex(leaf_hash_hex)
-            target = bytes.fromhex(expected_root_hex)
-        except ValueError:
+            acc = decode_strict_hex_bytes(
+                leaf_hash_hex, expected_bytes=32, field_name="leaf_hash_hex"
+            )
+        except F01JcsCanonicalizationError:
             return MerkleCheckResult(False, None, "ERR_B25_INVALID_LEAF_HASH")
-        if len(acc) != 32:
-            return MerkleCheckResult(False, None, "ERR_B25_INVALID_LEAF_HASH")
+        try:
+            target = decode_strict_hex_bytes(
+                expected_root_hex, expected_bytes=32, field_name="expected_root_hex"
+            )
+        except F01JcsCanonicalizationError:
+            return MerkleCheckResult(False, None, "REJECTED_RFC9162_INCLUSION")
         fn, sn = leaf_index, tree_size - 1
         for elem in audit_path_hex:
             try:
-                sib = bytes.fromhex(elem)
-            except ValueError:
-                return MerkleCheckResult(False, None, "ERR_B25_INVALID_PATH_NODE")
-            if len(sib) != 32:
+                sib = decode_strict_hex_bytes(elem, expected_bytes=32, field_name="audit_path_hex")
+            except F01JcsCanonicalizationError:
                 return MerkleCheckResult(False, None, "ERR_B25_INVALID_PATH_NODE")
             if sn == 0:
                 return MerkleCheckResult(False, None, "ERR_B25_EXTRA_PATH_NODES")
@@ -3141,16 +3199,23 @@ class IsolatedCleanRoomF02Verifier:
         if first_size < 1 or first_size > second_size:
             return MerkleCheckResult(False, None, "REJECTED_RFC9162_CONSISTENCY")
         try:
-            h1 = bytes.fromhex(first_root_hex)
-            h2 = bytes.fromhex(second_root_hex)
-            nodes = [bytes.fromhex(x) for x in consistency_path_hex]
-        except ValueError:
-            return MerkleCheckResult(False, None, "REJECTED_RFC9162_CONSISTENCY")
-        if len(h1) != 32 or len(h2) != 32 or any(len(n) != 32 for n in nodes):
+            h1 = decode_strict_hex_bytes(
+                first_root_hex, expected_bytes=32, field_name="first_root_hex"
+            )
+            h2 = decode_strict_hex_bytes(
+                second_root_hex, expected_bytes=32, field_name="second_root_hex"
+            )
+            nodes = [
+                decode_strict_hex_bytes(x, expected_bytes=32, field_name="consistency_path_hex")
+                for x in consistency_path_hex
+            ]
+        except F01JcsCanonicalizationError:
             return MerkleCheckResult(False, None, "REJECTED_RFC9162_CONSISTENCY")
         if first_size == second_size:
             ok = len(nodes) == 0 and hmac.compare_digest(h1, h2)
-            return MerkleCheckResult(ok, h2.hex() if ok else None, None if ok else "REJECTED_RFC9162_CONSISTENCY")
+            return MerkleCheckResult(
+                ok, h2.hex() if ok else None, None if ok else "REJECTED_RFC9162_CONSISTENCY"
+            )
         if not nodes:
             return MerkleCheckResult(False, None, "REJECTED_RFC9162_CONSISTENCY")
         chain = [h1, *nodes] if (first_size & (first_size - 1)) == 0 else list(nodes)
@@ -3182,7 +3247,10 @@ class IsolatedCleanRoomF02Verifier:
         verified: list[VerificationCaseResult] = []
         # Revalida de forma independente toda a submatriz de canonicalização e Merkle
         canon_inputs: dict[str, tuple[bytes, bool]] = {
-            "TC-157": ('{"｡_bmp":1,"𐀀_supp":2,"cafe\u0301":"calibra\u0063\u0327a\u0303o"}'.encode("utf-8"), False),
+            "TC-157": (
+                '{"｡_bmp":1,"𐀀_supp":2,"cafe\u0301":"calibra\u0063\u0327a\u0303o"}'.encode("utf-8"),
+                False,
+            ),
             "TC-158": (b'\xff\xfe{"a":1}', False),
             "TC-159": (b'{"bad":"\\uD800"}', False),
             "TC-160": ('{"k":"A\u030angstro\u0308m"}'.encode("utf-8"), False),
@@ -3198,8 +3266,14 @@ class IsolatedCleanRoomF02Verifier:
             "TC-170": (b'{"unsafe":9007199254740992}', False),
             "TC-171": (("[" * 33 + "0" + "]" * 33).encode("utf-8"), False),
             "TC-172": (b" " * (MAX_PAYLOAD_BYTES + 1), False),
-            "TC-173": (("{" + ",".join(f'"k{i}":{i}' for i in range(1025)) + "}").encode("utf-8"), False),
-            "TC-174": (b'{"big":1e21,"exact":1.0,"small_fixed":0.000001,"small_sci":0.0000001}', False),
+            "TC-173": (
+                ("{" + ",".join(f'"k{i}":{i}' for i in range(1025)) + "}").encode("utf-8"),
+                False,
+            ),
+            "TC-174": (
+                b'{"big":1e21,"exact":1.0,"small_fixed":0.000001,"small_sci":0.0000001}',
+                False,
+            ),
             "TC-175": (_ref_sample_f00_valid_json().encode("utf-8"), True),
             "TC-176": (
                 (_ref_sample_f00_valid_json()[:-1] + ',"classification":"CONFIRMED"}').encode(

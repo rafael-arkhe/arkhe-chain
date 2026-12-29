@@ -2074,6 +2074,42 @@ def test_shadow_promotion_rejects_missing_or_insufficient_aaca_epistemic_state_a
     assert controller.is_instance_quarantined("inst-shadow-approved") is False
 
 
+def test_aaca_operational_seams_digest_hex_rejects_whitespace_bypass() -> None:
+    """Guardrail #1: validate_aaca_digest_hex e AacaCompetenceReceiptRef rejeitam whitespace aceito por bytes.fromhex."""
+    from arkhe_runtime.aaca_operational_seams import validate_aaca_digest_hex
+
+    whitespace_digests = (
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "aa" + ("\r" * 60) + "bb",
+        " " + ("a" * 62) + " ",
+        " " * 64,
+        "AB" * 32,
+        "0" * 64,
+    )
+    for bad in whitespace_digests:
+        with pytest.raises(AacaOperationalSeamError) as exc_direct:
+            validate_aaca_digest_hex(bad, field_name="algorithm_card_digest")
+        assert exc_direct.value.reason == REASON_REJECTED_NO_ADMISSION
+
+        with pytest.raises(AacaOperationalSeamError) as exc_receipt:
+            AacaCompetenceReceiptRef(
+                algorithm_card_digest=bad,
+                gate_verdicts_digest=_hex64("b"),
+                derived_epistemic_state=AacaEpistemicState.EMPIRICALLY_TESTED,
+                required_containment_level="L1",
+                algorithm_id="A3",
+                gate_id="A-G2",
+            )
+        assert exc_receipt.value.reason == REASON_REJECTED_NO_ADMISSION
+
+    valid_digest = _hex64("c")
+    assert (
+        validate_aaca_digest_hex(valid_digest, field_name="algorithm_card_digest") == valid_digest
+    )
+
+
 @pytest.mark.parametrize(
     "bad_hex64",
     [
