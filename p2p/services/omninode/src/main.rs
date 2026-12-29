@@ -8,6 +8,9 @@ use omninode_service::admission::{
 };
 use omninode_service::health::{spawn_loopback_health_server, OmniNodeHealthMonitor};
 use omninode_service::libp2p_transport::load_or_create_persistent_keypair;
+use omninode_service::privacy_overlay::{
+    OverlayProbe, PrivacyMode, PrivacyOverlayPolicy, SidecarOverlayProbe,
+};
 use omninode_service::router_config::OmniNodeRouterConfig;
 use omninode_service::server::{
     parse_trusted_afir_keys_hex, restore_router_from_storage, OmniNodeServer,
@@ -426,10 +429,55 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let health = OmniNodeHealthMonitor::with_admission_snapshot_check(
+    let privacy_policy = match PrivacyOverlayPolicy::from_env() {
+        Ok(policy) => policy,
+        Err(err) => {
+            tracing::error!(
+                service = "omninode",
+                error = %err,
+                "Configuração de overlay de privacidade inválida na inicialização (fail-closed)"
+            );
+            eprintln!("Erro de configuração de privacidade no OmniNode (fail-closed): {err}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+    let overlay_probe = Arc::new(SidecarOverlayProbe::default());
+    if privacy_policy.mode != PrivacyMode::Standard {
+        match overlay_probe.probe(&privacy_policy).await {
+            Ok(overlay_health) => {
+                tracing::info!(
+                    service = "omninode",
+                    privacy_mode = %privacy_policy.mode,
+                    tor_reachable = ?overlay_health.tor_reachable,
+                    wireguard_up = ?overlay_health.wireguard_up,
+                    clearnet_blocked = overlay_health.clearnet_blocked,
+                    "Sonda fail-closed de overlay de privacidade aprovada na inicialização (Domínio B)"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    service = "omninode",
+                    privacy_mode = %privacy_policy.mode,
+                    error = %err,
+                    "Inicialização bloqueada (fail-closed): túnel de privacidade Tor/WireGuard indisponível"
+                );
+                eprintln!(
+                    "Inicialização bloqueada (fail-closed): overlay de privacidade '{}' indisponível: {err}",
+                    privacy_policy.mode
+                );
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let health = OmniNodeHealthMonitor::with_admission_and_privacy_overlay(
         &server,
         Arc::clone(&admission_policy),
         require_admission_snapshot,
+        privacy_policy,
+        overlay_probe,
     );
 
     let reloader_task = admission_snapshot_path.as_ref().map(|snapshot_path| {

@@ -2,6 +2,7 @@
 //! e servidor HTTP administrativo em loopback (`/healthz` e `/readyz`).
 
 use crate::admission::ReputationStakeAdmissionPolicy;
+use crate::privacy_overlay::{OverlayProbe, PrivacyMode, PrivacyOverlayPolicy};
 use crate::server::OmniNodeServer;
 use arkhe_health::heartbeat::{HeartbeatCheck, HeartbeatLease};
 use arkhe_health::{AsyncHealthCheck, ComponentStatus, HealthRegistry, SyncHealthCheck};
@@ -43,7 +44,7 @@ impl Drop for AcceptLoopExitGuard {
 impl OmniNodeHealthMonitor {
     /// Cria o monitor de saúde com a janela padrão de batimento (`15s`).
     pub fn new(server: &OmniNodeServer) -> Self {
-        Self::build(server, DEFAULT_HEARTBEAT_MAX_AGE, None)
+        Self::build(server, DEFAULT_HEARTBEAT_MAX_AGE, None, None)
     }
 
     /// Cria o monitor de saúde opcionalmente exigindo snapshot anti-Sybil pronto em `/readyz`.
@@ -53,18 +54,34 @@ impl OmniNodeHealthMonitor {
         require_snapshot: bool,
     ) -> Self {
         let required_policy = require_snapshot.then_some(policy);
-        Self::build(server, DEFAULT_HEARTBEAT_MAX_AGE, required_policy)
+        Self::build(server, DEFAULT_HEARTBEAT_MAX_AGE, required_policy, None)
+    }
+
+    /// Cria o monitor de saúde com snapshot anti-Sybil opcional e sonda fail-closed de
+    /// overlay de privacidade Tor/WireGuard em `/readyz` quando `privacy_policy.mode != Standard`.
+    pub fn with_admission_and_privacy_overlay(
+        server: &OmniNodeServer,
+        policy: Arc<ReputationStakeAdmissionPolicy>,
+        require_snapshot: bool,
+        privacy_policy: PrivacyOverlayPolicy,
+        overlay_probe: Arc<dyn OverlayProbe>,
+    ) -> Self {
+        let required_policy = require_snapshot.then_some(policy);
+        let overlay = (privacy_policy.mode != PrivacyMode::Standard)
+            .then_some((privacy_policy, overlay_probe));
+        Self::build(server, DEFAULT_HEARTBEAT_MAX_AGE, required_policy, overlay)
     }
 
     /// Cria o monitor de saúde com uma janela customizada de expiração do lease de batimento.
     pub fn with_heartbeat_max_age(server: &OmniNodeServer, max_age: Duration) -> Self {
-        Self::build(server, max_age, None)
+        Self::build(server, max_age, None, None)
     }
 
     fn build(
         server: &OmniNodeServer,
         max_age: Duration,
         required_admission_policy: Option<Arc<ReputationStakeAdmissionPolicy>>,
+        privacy_overlay: Option<(PrivacyOverlayPolicy, Arc<dyn OverlayProbe>)>,
     ) -> Self {
         let listener_ready = Arc::new(AtomicBool::new(false));
         let accept_loop_lease = HeartbeatLease::new_pending(max_age);
@@ -102,6 +119,28 @@ impl OmniNodeHealthMonitor {
         if let Some(policy) = required_admission_policy {
             registry = registry.with_check(SyncHealthCheck::new("admission_snapshot", move || {
                 policy.is_snapshot_ready()
+            }));
+        }
+
+        if let Some((overlay_policy, overlay_probe)) = privacy_overlay {
+            registry = registry.with_check(AsyncHealthCheck::new("privacy_overlay", move || {
+                let overlay_policy = overlay_policy.clone();
+                let overlay_probe = Arc::clone(&overlay_probe);
+                async move {
+                    let ready = match overlay_probe.probe(&overlay_policy).await {
+                        Ok(health) => health.is_healthy(),
+                        Err(err) => {
+                            tracing::warn!(
+                                service = "omninode",
+                                mode = %overlay_policy.mode,
+                                error = %err,
+                                "Sonda fail-closed de overlay de privacidade indisponível em /readyz"
+                            );
+                            false
+                        }
+                    };
+                    ComponentStatus::from_ready(ready)
+                }
             }));
         }
 

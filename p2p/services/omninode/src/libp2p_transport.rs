@@ -25,6 +25,7 @@ use libp2p_yamux as yamux;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::health::OmniNodeHealthMonitor;
+use crate::privacy_overlay::{OverlayProbe, PrivacyOverlayPolicy, SidecarOverlayProbe};
 use crate::server::{OmniNodeRequest, OmniNodeResponse, OmniNodeServer, MAX_REQUEST_BYTES};
 
 /// Protocolo `libp2p` request-response CBOR para chamadas RPC do `omninode`.
@@ -471,12 +472,53 @@ where
 /// Cliente `libp2p` autenticado para enviar uma requisição `OmniNodeRequest` sobre
 /// TCP + Noise + Yamux + CBOR (`/arkhe/omninode/rpc/1.0.0`), usando identidade persistente
 /// do cliente e autenticando o `PeerId` remoto no handshake Noise.
+///
+/// Em modo padrão (`PrivacyMode::Standard`), delega para [`send_request_with_privacy_policy`].
+/// Em Domínio B (`PrivacyMode != Standard`), utilize [`send_request_with_privacy_policy`]
+/// para substituir o dialer direto pelo portão fail-closed de overlay Tor/WireGuard.
 pub async fn send_request(
     client_identity: &Keypair,
     remote_peer_id: PeerId,
     remote_addr: Multiaddr,
     request: &OmniNodeRequest,
 ) -> io::Result<OmniNodeResponse> {
+    let policy = PrivacyOverlayPolicy::standard();
+    let probe = SidecarOverlayProbe::default();
+    send_request_with_privacy_policy(
+        client_identity,
+        remote_peer_id,
+        remote_addr,
+        request,
+        &policy,
+        &probe,
+    )
+    .await
+}
+
+/// Envia uma requisição `OmniNodeRequest` substituindo o dialer direto quando
+/// `policy.mode != PrivacyMode::Standard` (`I-06`, `P2P-AC13..AC15`).
+///
+/// Antes de abrir qualquer conexão de saída:
+/// 1. Valida `policy` em modo fail-closed (rejeitando `allow_clearnet_fallback=true` fora de `Standard`).
+/// 2. Executa `probe.probe(policy)` para confirmar saúde do sidecar Tor e/ou interface WireGuard.
+/// 3. Valida `policy.ensure_dial_permitted(&remote_addr, &health)`, bloqueando discagem clearnet
+///    direta sem nunca fazer fallback silencioso.
+pub async fn send_request_with_privacy_policy(
+    client_identity: &Keypair,
+    remote_peer_id: PeerId,
+    remote_addr: Multiaddr,
+    request: &OmniNodeRequest,
+    policy: &PrivacyOverlayPolicy,
+    probe: &dyn OverlayProbe,
+) -> io::Result<OmniNodeResponse> {
+    policy.validate().map_err(io::Error::from)?;
+    if !policy.mode.allows_direct_clearnet() {
+        let health = probe.probe(policy).await.map_err(io::Error::from)?;
+        policy
+            .ensure_dial_permitted(&remote_addr, &health)
+            .map_err(io::Error::from)?;
+    }
+
     let mut swarm = build_tcp_swarm(
         client_identity.clone(),
         request_response::Behaviour::with_codec(

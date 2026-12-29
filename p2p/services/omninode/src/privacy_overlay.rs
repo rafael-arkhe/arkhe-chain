@@ -9,6 +9,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::str::FromStr;
 use std::time::Duration;
@@ -17,6 +18,8 @@ use libp2p_core::multiaddr::Protocol;
 use libp2p_core::Multiaddr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 /// Tempo limite padrão aplicado às sondas de saúde do sidecar de privacidade (2 segundos).
 pub const DEFAULT_OVERLAY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -453,4 +456,193 @@ pub fn is_direct_clearnet_multiaddr(addr: &Multiaddr) -> bool {
     }
 
     !has_onion && has_clearnet_host
+}
+
+/// Diretório padrão do kernel Linux contendo metadados das interfaces de rede.
+pub const DEFAULT_SYS_NET_ROOT: &str = "/sys/class/net";
+
+/// Flag Linux `IFF_UP` (`0x1`) em `/sys/class/net/<iface>/flags`.
+const LINUX_IFF_UP: u32 = 0x1;
+
+/// Sonda concreta fail-closed que consulta o sidecar Tor (SOCKS5 em loopback) e a
+/// interface WireGuard (`/sys/class/net/<iface>/{operstate,flags}`) em Domínio B.
+#[derive(Clone, Debug)]
+pub struct SidecarOverlayProbe {
+    sys_net_root: PathBuf,
+}
+
+impl Default for SidecarOverlayProbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SidecarOverlayProbe {
+    /// Cria a sonda utilizando `/sys/class/net` para inspeção de interfaces WireGuard.
+    pub fn new() -> Self {
+        Self {
+            sys_net_root: PathBuf::from(DEFAULT_SYS_NET_ROOT),
+        }
+    }
+
+    /// Cria a sonda apontando para um diretório sysfs customizado (útil para testes herméticos).
+    pub fn with_sys_net_root(sys_net_root: impl Into<PathBuf>) -> Self {
+        Self {
+            sys_net_root: sys_net_root.into(),
+        }
+    }
+
+    /// Retorna o diretório base utilizado para inspecionar interfaces WireGuard.
+    pub fn sys_net_root(&self) -> &Path {
+        &self.sys_net_root
+    }
+}
+
+async fn probe_tor_socks5(addr: SocketAddr, timeout: Duration) -> Result<(), OverlayError> {
+    if !addr.ip().is_loopback() {
+        return Err(OverlayError::NonLoopbackSidecar { addr });
+    }
+
+    let handshake =
+        async move {
+            let mut stream = TcpStream::connect(addr).await.map_err(|err| {
+                OverlayError::TorSidecarUnreachable {
+                    addr,
+                    reason: format!("falha ao conectar via TCP ao sidecar Tor: {err}"),
+                }
+            })?;
+
+            // Saudação SOCKS5 (RFC 1928): versão 5, 1 método de autenticação, NO AUTH (0x00).
+            stream.write_all(&[0x05, 0x01, 0x00]).await.map_err(|err| {
+                OverlayError::TorSidecarUnreachable {
+                    addr,
+                    reason: format!("falha ao enviar saudação SOCKS5 ao sidecar Tor: {err}"),
+                }
+            })?;
+
+            let mut reply = [0u8; 2];
+            stream.read_exact(&mut reply).await.map_err(|err| {
+                OverlayError::TorSidecarUnreachable {
+                    addr,
+                    reason: format!("falha ao ler resposta SOCKS5 do sidecar Tor: {err}"),
+                }
+            })?;
+
+            if reply != [0x05, 0x00] {
+                return Err(OverlayError::TorSidecarUnreachable {
+                    addr,
+                    reason: format!(
+                        "resposta SOCKS5 inesperada do sidecar Tor: [{:#04x}, {:#04x}]",
+                        reply[0], reply[1]
+                    ),
+                });
+            }
+
+            Ok(())
+        };
+
+    tokio::time::timeout(timeout, handshake)
+        .await
+        .map_err(|_| OverlayError::TorSidecarUnreachable {
+            addr,
+            reason: format!(
+                "tempo limite de {}ms excedido na sonda SOCKS5",
+                timeout.as_millis()
+            ),
+        })?
+}
+
+fn probe_wireguard_interface(sys_net_root: &Path, iface: &str) -> Result<(), OverlayError> {
+    let iface_dir = sys_net_root.join(iface);
+    if !iface_dir.is_dir() {
+        return Err(OverlayError::WireGuardInterfaceAbsent {
+            interface: iface.to_string(),
+        });
+    }
+
+    let operstate_path = iface_dir.join("operstate");
+    let raw_state = std::fs::read_to_string(&operstate_path).map_err(|err| {
+        OverlayError::WireGuardInterfaceDown {
+            interface: iface.to_string(),
+            state: format!("operstate ilegível ({err})"),
+        }
+    })?;
+    let state = raw_state.trim().to_ascii_lowercase();
+
+    if state == "up" {
+        return Ok(());
+    }
+
+    // Interfaces WireGuard no Linux frequentemente reportam operstate="unknown" quando ativas;
+    // nesse caso validamos o bit IFF_UP (0x1) em /sys/class/net/<iface>/flags.
+    if state == "unknown" {
+        let flags_path = iface_dir.join("flags");
+        if let Ok(raw_flags) = std::fs::read_to_string(&flags_path) {
+            let trimmed = raw_flags.trim();
+            let parsed = if let Some(hex_str) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                u32::from_str_radix(hex_str, 16).ok()
+            } else {
+                trimmed.parse::<u32>().ok()
+            };
+            if let Some(flags) = parsed {
+                if (flags & LINUX_IFF_UP) != 0 {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    Err(OverlayError::WireGuardInterfaceDown {
+        interface: iface.to_string(),
+        state,
+    })
+}
+
+impl OverlayProbe for SidecarOverlayProbe {
+    fn probe<'a>(&'a self, policy: &'a PrivacyOverlayPolicy) -> ProbeFuture<'a> {
+        Box::pin(async move {
+            policy.validate()?;
+
+            if policy.mode == PrivacyMode::Standard {
+                return Ok(OverlayHealth {
+                    mode: PrivacyMode::Standard,
+                    tor_reachable: None,
+                    wireguard_up: None,
+                    clearnet_blocked: false,
+                });
+            }
+
+            let wireguard_up = if policy.mode.requires_wireguard() {
+                let iface = policy.wireguard_interface.as_deref().ok_or_else(|| {
+                    OverlayError::InvalidPolicy(
+                        "wireguard_interface ausente após validação".to_string(),
+                    )
+                })?;
+                probe_wireguard_interface(&self.sys_net_root, iface)?;
+                Some(true)
+            } else {
+                None
+            };
+
+            let tor_reachable = if policy.mode.requires_tor() {
+                let addr = policy.tor_socks_addr.ok_or_else(|| {
+                    OverlayError::InvalidPolicy("tor_socks_addr ausente após validação".to_string())
+                })?;
+                probe_tor_socks5(addr, policy.probe_timeout).await?;
+                Some(true)
+            } else {
+                None
+            };
+
+            Ok(OverlayHealth {
+                mode: policy.mode,
+                tor_reachable,
+                wireguard_up,
+                clearnet_blocked: true,
+            })
+        })
+    }
 }
