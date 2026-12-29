@@ -889,6 +889,7 @@ impl PhysicalCustodianQuorum {
     ///
     /// Prefira [`Self::commit_with`] para executar a mutação de estado e o commit de época em
     /// uma única seção crítica atômica.
+    #[deprecated(note = "use PhysicalCustodianQuorum::commit_with para commit atômico de época")]
     pub fn prepare_certificate(
         &self,
         cert: &CustodianQuorumCertificate,
@@ -915,6 +916,7 @@ impl PhysicalCustodianQuorum {
     ///
     /// Prefira [`Self::commit_with`] para executar a mutação de estado e o commit de época em
     /// uma única seção crítica atômica.
+    #[deprecated(note = "use PhysicalCustodianQuorum::commit_with para commit atômico de época")]
     pub fn commit_epoch(&self, epoch: u64) -> Result<(), CustodianQuorumError> {
         let mut epoch_guard = self
             .last_accepted_epoch
@@ -1006,7 +1008,8 @@ impl QuorumGuardedHardwareEStopDriver {
     }
 
     /// Limpa latches físicos (incluindo `quorum_kill` e `LEASH`) somente com certificado `3/5`
-    /// válido (`ClearHardwareLatch`) e após o driver FSoE subjacente confirmar reset.
+    /// válido (`ClearHardwareLatch`) e após o driver FSoE subjacente confirmar reset dentro da
+    /// seção crítica atômica do quórum.
     pub fn clear_latches_with_quorum(
         &self,
         cert: &CustodianQuorumCertificate,
@@ -1014,17 +1017,16 @@ impl QuorumGuardedHardwareEStopDriver {
         if self.inner.is_hardware_estop_asserted() {
             return Err("hardware_estop_input_still_asserted".into());
         }
-        let receipt = self
-            .quorum
-            .prepare_certificate(cert, CustodianAction::ClearHardwareLatch)
-            .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
-        self.inner.clear_latches()?;
         self.quorum
-            .commit_epoch(receipt.epoch)
-            .map_err(|e| format!("FAIL_CLOSED_QUORUM_REJECTED:{e}"))?;
-        self.quorum_kill_latched.store(false, Ordering::SeqCst);
-        self.leash_tripped.store(false, Ordering::SeqCst);
-        Ok(receipt)
+            .commit_with(cert, CustodianAction::ClearHardwareLatch, |_receipt| {
+                if self.inner.is_hardware_estop_asserted() {
+                    return Err("hardware_estop_input_still_asserted".into());
+                }
+                self.inner.clear_latches()?;
+                self.quorum_kill_latched.store(false, Ordering::SeqCst);
+                self.leash_tripped.store(false, Ordering::SeqCst);
+                Ok(())
+            })
     }
 }
 
