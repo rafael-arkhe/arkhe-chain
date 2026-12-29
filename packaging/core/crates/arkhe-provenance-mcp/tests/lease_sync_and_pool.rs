@@ -2532,3 +2532,331 @@ async fn quota_alert_evaluator_discovers_and_delivers_after_restart_from_postgre
     assert_eq!(second_report.alerts_triggered, 0);
     assert_eq!(delivered.lock().unwrap().len(), count_before);
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL with cloud-billing migrations 001..014 (set ARKHE_TEST_BILLING_DATABASE_URL and ARKHE_TEST_ANALYTICS_REFRESH_DATABASE_URL)"]
+async fn test_revenue_analytics_rls_isolation_refresh_and_scd2_cohorts() {
+    use arkhe_provenance_mcp::billing_pg::{
+        pg_query_retention_cohort_monthly, pg_query_tenant_mrr_monthly,
+        pg_refresh_revenue_analytics_mvs, SQL_SET_LOCAL_TENANT,
+    };
+    use chrono::{NaiveDate, TimeZone};
+
+    let app_url = std::env::var("ARKHE_TEST_BILLING_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .expect("ARKHE_TEST_BILLING_DATABASE_URL ou DATABASE_URL deve estar definido");
+    let refresh_url = std::env::var("ARKHE_TEST_ANALYTICS_REFRESH_DATABASE_URL")
+        .expect("ARKHE_TEST_ANALYTICS_REFRESH_DATABASE_URL deve estar definido");
+
+    let app_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect(app_url.trim())
+        .await
+        .expect("conectar ao PostgreSQL com arkhe_cloud_billing_app");
+    let refresh_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect(refresh_url.trim())
+        .await
+        .expect("conectar ao PostgreSQL com papel de refresh analítico");
+
+    // 1. Validar que ambos os papéis são não-superuser e NOBYPASSRLS.
+    for (label, pool) in [("app", &app_pool), ("refresh", &refresh_pool)] {
+        let (role_name, rolsuper, rolbypassrls): (String, bool, bool) = sqlx::query_as(
+            "SELECT current_user::text, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("consultar atributos do papel atual");
+        assert!(
+            !rolsuper && !rolbypassrls,
+            "papel {label} ({role_name}) deve ser NOSUPERUSER e NOBYPASSRLS"
+        );
+    }
+
+    // 2. Isolamento total das MVs e segregação de refresh para arkhe_cloud_billing_app.
+    for (label, sql) in [
+        (
+            "mv_tenant_mrr_monthly",
+            "SELECT COUNT(*) FROM public.mv_tenant_mrr_monthly",
+        ),
+        (
+            "mv_tenant_retention_cohort_monthly",
+            "SELECT COUNT(*) FROM public.mv_tenant_retention_cohort_monthly",
+        ),
+        (
+            "v_tenant_mrr_monthly",
+            "SELECT COUNT(*) FROM public.v_tenant_mrr_monthly",
+        ),
+    ] {
+        let res = sqlx::query(sql).fetch_one(&app_pool).await;
+        assert!(
+            res.is_err(),
+            "arkhe_cloud_billing_app não pode consultar {label} diretamente"
+        );
+    }
+    let app_refresh_res = pg_refresh_revenue_analytics_mvs(&app_pool).await;
+    assert!(
+        app_refresh_res.is_err(),
+        "arkhe_cloud_billing_app não pode executar arkhe_refresh_revenue_analytics_mvs()"
+    );
+
+    // Sem SET LOCAL app.tenant_id, a RPC SECURITY DEFINER deve falhar fechado via arkhe_assert_tenant().
+    let no_tenant_rpc =
+        sqlx::query("SELECT * FROM public.arkhe_query_tenant_mrr_monthly($1::date, $2::date)")
+            .bind(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap())
+            .bind(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap())
+            .fetch_all(&app_pool)
+            .await;
+    assert!(
+        no_tenant_rpc.is_err(),
+        "arkhe_query_tenant_mrr_monthly sem app.tenant_id deve falhar fechado"
+    );
+
+    // 3. Semear dois tenants distintos sob FORCE RLS com intervalos SCD2 multi-mês e fatos de receita.
+    let suffix = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let tenant_a = format!("tenant-analytics-a-{suffix}");
+    let tenant_b = format!("tenant-analytics-b-{suffix}");
+    let def_version = format!("saas-metrics-v1-test-{suffix}");
+
+    let jan_10 = Utc.with_ymd_and_hms(2026, 1, 10, 12, 0, 0).unwrap();
+    let feb_10 = Utc.with_ymd_and_hms(2026, 2, 10, 12, 0, 0).unwrap();
+    let mar_15 = Utc.with_ymd_and_hms(2026, 3, 15, 12, 0, 0).unwrap();
+
+    // Tenant A: ativo em jan..mar (intervalo [2026-01-10, 2026-03-15)), depois cancelamento voluntário em mar.
+    {
+        let mut tx = app_pool.begin().await.expect("begin tx tenant_a");
+        sqlx::query(SQL_SET_LOCAL_TENANT)
+            .bind(&tenant_a)
+            .execute(&mut *tx)
+            .await
+            .expect("set local tenant_a");
+
+        sqlx::query(
+            "INSERT INTO dim_tenant_subscription_scd2 \
+             (tenant_id, stripe_customer_id, stripe_subscription_id, plan_tier, status, churn_kind, \
+              definition_version, source_event_id, source_event_type, valid_from, valid_to, is_current) \
+             VALUES ($1, $2, $3, 'pro', 'active', NULL, $4, $5, 'customer.subscription.created', $6, $7, false)",
+        )
+        .bind(&tenant_a)
+        .bind(format!("cus_a_{suffix}"))
+        .bind(format!("sub_a_{suffix}"))
+        .bind(&def_version)
+        .bind(format!("evt_a_scd1_{suffix}"))
+        .bind(jan_10)
+        .bind(mar_15)
+        .execute(&mut *tx)
+        .await
+        .expect("insert scd2 v1 tenant_a");
+
+        sqlx::query(
+            "INSERT INTO dim_tenant_subscription_scd2 \
+             (tenant_id, stripe_customer_id, stripe_subscription_id, plan_tier, status, churn_kind, \
+              definition_version, source_event_id, source_event_type, valid_from, valid_to, is_current) \
+             VALUES ($1, $2, $3, 'pro', 'canceled', 'voluntary', $4, $5, 'customer.subscription.deleted', $6, NULL, true)",
+        )
+        .bind(&tenant_a)
+        .bind(format!("cus_a_{suffix}"))
+        .bind(format!("sub_a_{suffix}"))
+        .bind(&def_version)
+        .bind(format!("evt_a_scd2_{suffix}"))
+        .bind(mar_15)
+        .execute(&mut *tx)
+        .await
+        .expect("insert scd2 v2 tenant_a");
+
+        for (evt_id, occurred_at, gross, psp, tax, ai) in [
+            (
+                format!("evt_a_paid_jan_{suffix}"),
+                jan_10,
+                29_900i64,
+                900i64,
+                1_500i64,
+                500i64,
+            ),
+            (
+                format!("evt_a_paid_feb_{suffix}"),
+                feb_10,
+                29_900i64,
+                900i64,
+                1_500i64,
+                700i64,
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO fact_billing_revenue_events \
+                 (tenant_id, event_id, event_type, stripe_invoice_id, stripe_subscription_id, \
+                  plan_tier, status, currency, gross_amount_minor, psp_fees_minor, taxes_minor, \
+                  ai_inference_cost_minor, churn_kind, definition_version, occurred_at) \
+                 VALUES ($1, $2, 'invoice.paid', $3, $4, 'pro', 'paid', 'BRL', $5, $6, $7, $8, NULL, $9, $10)",
+            )
+            .bind(&tenant_a)
+            .bind(&evt_id)
+            .bind(format!("in_{evt_id}"))
+            .bind(format!("sub_a_{suffix}"))
+            .bind(gross)
+            .bind(psp)
+            .bind(tax)
+            .bind(ai)
+            .bind(&def_version)
+            .bind(occurred_at)
+            .execute(&mut *tx)
+            .await
+            .expect("insert fact tenant_a");
+        }
+        tx.commit().await.expect("commit tenant_a");
+    }
+
+    // Tenant B: ativo em jan..fev, depois churn involuntário em fev + receita em jan.
+    {
+        let mut tx = app_pool.begin().await.expect("begin tx tenant_b");
+        sqlx::query(SQL_SET_LOCAL_TENANT)
+            .bind(&tenant_b)
+            .execute(&mut *tx)
+            .await
+            .expect("set local tenant_b");
+
+        sqlx::query(
+            "INSERT INTO dim_tenant_subscription_scd2 \
+             (tenant_id, stripe_customer_id, stripe_subscription_id, plan_tier, status, churn_kind, \
+              definition_version, source_event_id, source_event_type, valid_from, valid_to, is_current) \
+             VALUES ($1, $2, $3, 'enterprise', 'active', NULL, $4, $5, 'customer.subscription.created', $6, $7, false)",
+        )
+        .bind(&tenant_b)
+        .bind(format!("cus_b_{suffix}"))
+        .bind(format!("sub_b_{suffix}"))
+        .bind(&def_version)
+        .bind(format!("evt_b_scd1_{suffix}"))
+        .bind(jan_10)
+        .bind(feb_10)
+        .execute(&mut *tx)
+        .await
+        .expect("insert scd2 v1 tenant_b");
+
+        sqlx::query(
+            "INSERT INTO dim_tenant_subscription_scd2 \
+             (tenant_id, stripe_customer_id, stripe_subscription_id, plan_tier, status, churn_kind, \
+              definition_version, source_event_id, source_event_type, valid_from, valid_to, is_current) \
+             VALUES ($1, $2, $3, 'enterprise', 'unpaid', 'involuntary', $4, $5, 'invoice.payment_failed', $6, NULL, true)",
+        )
+        .bind(&tenant_b)
+        .bind(format!("cus_b_{suffix}"))
+        .bind(format!("sub_b_{suffix}"))
+        .bind(&def_version)
+        .bind(format!("evt_b_scd2_{suffix}"))
+        .bind(feb_10)
+        .execute(&mut *tx)
+        .await
+        .expect("insert scd2 v2 tenant_b");
+
+        sqlx::query(
+            "INSERT INTO fact_billing_revenue_events \
+             (tenant_id, event_id, event_type, stripe_invoice_id, stripe_subscription_id, \
+              plan_tier, status, currency, gross_amount_minor, psp_fees_minor, taxes_minor, \
+              ai_inference_cost_minor, churn_kind, definition_version, occurred_at) \
+             VALUES ($1, $2, 'invoice.paid', $3, $4, 'enterprise', 'paid', 'USD', 99000, 2000, 5000, 3000, NULL, $5, $6)",
+        )
+        .bind(&tenant_b)
+        .bind(format!("evt_b_paid_jan_{suffix}"))
+        .bind(format!("in_b_jan_{suffix}"))
+        .bind(format!("sub_b_{suffix}"))
+        .bind(&def_version)
+        .bind(jan_10)
+        .execute(&mut *tx)
+        .await
+        .expect("insert fact tenant_b");
+
+        tx.commit().await.expect("commit tenant_b");
+    }
+
+    // 4. Refresh concorrente executado exclusivamente pelo papel dedicado.
+    pg_refresh_revenue_analytics_mvs(&refresh_pool)
+        .await
+        .expect(
+            "papel arkhe_cloud_billing_analytics_refresh deve executar refresh concorrente das MVs",
+        );
+
+    // 5. Consulta MRR via RPC SECURITY DEFINER com isolamento estrito por tenant.
+    let jan_1 = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let feb_1 = NaiveDate::from_ymd_opt(2026, 2, 1).unwrap();
+    let mar_1 = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
+
+    let mrr_a = pg_query_tenant_mrr_monthly(&app_pool, &tenant_a, jan_1, feb_1)
+        .await
+        .expect("consultar MRR do tenant_a via RPC");
+    assert_eq!(
+        mrr_a.len(),
+        2,
+        "tenant_a deve enxergar exatamente seus 2 meses (jan e fev)"
+    );
+    assert!(
+        mrr_a.iter().all(|r| r.tenant_id == tenant_a),
+        "RPC MRR jamais pode vazar dados de outro tenant para tenant_a"
+    );
+    assert_eq!(mrr_a[0].revenue_month, jan_1);
+    assert_eq!(mrr_a[0].gross_mrr_minor, 29_900);
+    assert_eq!(mrr_a[0].contribution_mrr_minor, 27_000);
+    assert_eq!(mrr_a[1].revenue_month, feb_1);
+    assert_eq!(mrr_a[1].contribution_mrr_minor, 26_800);
+
+    let mrr_b = pg_query_tenant_mrr_monthly(&app_pool, &tenant_b, jan_1, feb_1)
+        .await
+        .expect("consultar MRR do tenant_b via RPC");
+    assert_eq!(
+        mrr_b.len(),
+        1,
+        "tenant_b deve enxergar apenas seu mês pago (jan)"
+    );
+    assert_eq!(mrr_b[0].tenant_id, tenant_b);
+    assert_eq!(mrr_b[0].gross_mrr_minor, 99_000);
+    assert_eq!(mrr_b[0].contribution_mrr_minor, 89_000);
+
+    // 6. Verificar expansão mensal SCD2 via generate_series na MV de coortes usando o papel de analytics.
+    let cohorts = pg_query_retention_cohort_monthly(&refresh_pool, jan_1, feb_1)
+        .await
+        .expect("consultar MV de coortes pelo papel de analytics");
+    let pro_cohorts: Vec<_> = cohorts
+        .iter()
+        .filter(|r| r.definition_version == def_version && r.plan_tier == "pro")
+        .collect();
+    assert!(
+        pro_cohorts.iter().any(|r| {
+            r.cohort_month == jan_1
+                && r.activity_month == jan_1
+                && r.month_offset == 0
+                && r.retained_tenants == 1
+        }),
+        "coorte pro deve registrar retenção no mês 0 (jan): {pro_cohorts:?}"
+    );
+    assert!(
+        pro_cohorts.iter().any(|r| {
+            r.cohort_month == jan_1
+                && r.activity_month == feb_1
+                && r.month_offset == 1
+                && r.retained_tenants == 1
+        }),
+        "generate_series deve expandir o intervalo SCD2 de tenant_a para o mês intermediário (fev / offset 1): {pro_cohorts:?}"
+    );
+    assert!(
+        pro_cohorts.iter().any(|r| {
+            r.cohort_month == jan_1
+                && r.activity_month == mar_1
+                && r.month_offset == 2
+                && r.voluntary_churn_tenants == 1
+        }),
+        "coorte pro deve registrar churn voluntário no mês 2 (mar): {pro_cohorts:?}"
+    );
+
+    let enterprise_cohorts: Vec<_> = cohorts
+        .iter()
+        .filter(|r| r.definition_version == def_version && r.plan_tier == "enterprise")
+        .collect();
+    assert!(
+        enterprise_cohorts.iter().any(|r| {
+            r.cohort_month == jan_1
+                && r.activity_month == feb_1
+                && r.month_offset == 1
+                && r.involuntary_churn_tenants == 1
+        }),
+        "coorte enterprise deve registrar churn involuntário no mês 1 (fev): {enterprise_cohorts:?}"
+    );
+}

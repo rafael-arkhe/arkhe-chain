@@ -204,10 +204,7 @@ pub const SQL_SELECT_TENANT_MRR_MONTHLY: &str = "\
 SELECT tenant_id, revenue_month, currency, plan_tier, definition_version, \
        paid_event_count, gross_mrr_minor, total_psp_fees_minor, total_taxes_minor, \
        total_ai_inference_cost_minor, contribution_mrr_minor \
-FROM v_tenant_mrr_monthly \
-WHERE tenant_id = $1 \
-  AND revenue_month >= $2 \
-  AND revenue_month < $3 \
+FROM arkhe_query_tenant_mrr_monthly($1, $2) \
 ORDER BY revenue_month ASC, currency ASC, plan_tier ASC, definition_version ASC";
 
 pub const SQL_SELECT_RETENTION_COHORT_MONTHLY: &str = "\
@@ -1752,8 +1749,8 @@ pub async fn pg_list_subscription_scd2_history(
         .collect())
 }
 
-/// Consulta séries mensais de MRR e margem de contribuição de `tenant_id` via view
-/// `SECURITY INVOKER` `v_tenant_mrr_monthly` sob `SET LOCAL app.tenant_id`.
+/// Consulta séries mensais de MRR e margem de contribuição de `tenant_id` via RPC
+/// `SECURITY DEFINER` `arkhe_query_tenant_mrr_monthly(date, date)` sob `SET LOCAL app.tenant_id`.
 pub async fn pg_query_tenant_mrr_monthly(
     pool: &PgPool,
     tenant_id: &str,
@@ -1766,7 +1763,6 @@ pub async fn pg_query_tenant_mrr_monthly(
         .execute(&mut *tx)
         .await?;
     let rows = sqlx::query(SQL_SELECT_TENANT_MRR_MONTHLY)
-        .bind(tenant_id)
         .bind(from)
         .bind(to)
         .fetch_all(&mut *tx)
@@ -1790,7 +1786,8 @@ pub async fn pg_query_tenant_mrr_monthly(
         .collect())
 }
 
-/// Consulta séries agregadas de retenção por coorte e churn em `mv_tenant_retention_cohort_monthly`.
+/// Consulta séries agregadas de retenção por coorte e churn em `mv_tenant_retention_cohort_monthly`
+/// (requer conexão autenticada sob o papel dedicado `arkhe_cloud_billing_analytics_refresh`).
 pub async fn pg_query_retention_cohort_monthly(
     pool: &PgPool,
     from: NaiveDate,
@@ -1818,7 +1815,8 @@ pub async fn pg_query_retention_cohort_monthly(
 }
 
 /// Atualiza concorrentemente as Materialized Views analíticas (`mv_tenant_mrr_monthly` e
-/// `mv_tenant_retention_cohort_monthly`) via `arkhe_refresh_revenue_analytics_mvs()`.
+/// `mv_tenant_retention_cohort_monthly`) via `arkhe_refresh_revenue_analytics_mvs()`
+/// (restrito ao papel dedicado `arkhe_cloud_billing_analytics_refresh`).
 pub async fn pg_refresh_revenue_analytics_mvs(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query(SQL_REFRESH_REVENUE_ANALYTICS_MVS)
         .execute(pool)
