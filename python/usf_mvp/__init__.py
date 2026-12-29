@@ -23,7 +23,6 @@ from usf_mvp.agi_checklist_o06 import (
     audit_workspace_agi_checklist_48,
     build_agi_checklist_48_report,
     load_closed_report_from_json,
-    strict_json_loads,
     validate_closed_report_dict,
 )
 from usf_mvp.contracts import (
@@ -59,6 +58,7 @@ from usf_mvp.contracts import (
     canonical_json_bytes,
     default_usf_schema_dir,
     load_usf_schema_registry,
+    strict_json_loads,
     verify_usf_schema_registry_digests,
 )
 from usf_mvp.cross_repo_parity import (

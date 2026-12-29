@@ -1177,7 +1177,8 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         for mig_name in (
             "20261228000012_revenue_analytics_scd2_and_mvs.sql",
             "20261228000013_revenue_analytics_mv_views_and_refresh.sql",
-            "20261228000014_revenue_analytics_role_and_mrr_rpc.sql",
+            "20261228000014_harden_revenue_analytics_rls_and_cohorts.sql",
+            "20261228000015_revenue_analytics_role_and_mrr_rpc.sql",
         ):
             mig_path = ROOT / "packaging" / "core" / "deploy" / "cloud" / "migrations" / mig_name
             self.assertTrue(mig_path.is_file(), f"migração analítica ausente: {mig_path}")

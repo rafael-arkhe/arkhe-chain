@@ -1797,6 +1797,39 @@ def test_24_kahn_heap_parity_messagespec_contract_and_profile_cache() -> None:
         )
 
 
+def test_27_normative_profile_rejects_duplicate_profile_id_and_non_finite_json() -> None:
+    """Perfil normativo RC4 com chave duplicada (`profile_id`) ou `NaN`/`Infinity` falha fechado."""
+    src_json = default_rc4_schema_dir() / "usf_canon_v1_rc4_normative_profile.json"
+    base_text = src_json.read_text(encoding="utf-8")
+    target_key = '"profile_id":'
+    idx = base_text.rfind(target_key)
+    require_rc4(
+        idx != -1,
+        "PROFILE_ID_KEY_MISSING",
+        "campo profile_id esperado no perfil normativo RC4",
+    )
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
+
+        # 1. Chave duplicada sombreando `profile_id`
+        dup_dir = tmp_path / "dup_profile"
+        dup_dir.mkdir()
+        dup_text = base_text[:idx] + '"profile_id": "shadowed-profile", ' + base_text[idx:]
+        (dup_dir / "usf_canon_v1_rc4_normative_profile.json").write_text(dup_text, encoding="utf-8")
+        _expect_rc4_error("STRICT_JSON_ERROR", load_rc4_normative_profile, dup_dir)
+
+        # 2. Literais não finitos NaN e Infinity
+        for bad_num in ("NaN", "Infinity"):
+            nan_dir = tmp_path / f"nan_profile_{bad_num}"
+            nan_dir.mkdir()
+            nan_text = base_text[:idx] + f'"bad_metric": {bad_num}, ' + base_text[idx:]
+            (nan_dir / "usf_canon_v1_rc4_normative_profile.json").write_text(
+                nan_text, encoding="utf-8"
+            )
+            _expect_rc4_error("STRICT_JSON_ERROR", load_rc4_normative_profile, nan_dir)
+
+
 def run_all_rc4_checks() -> dict[str, Any]:
     """Executa toda a bateria sob `python` ou `python -O` e retorna relatório determinístico JSON."""
     test_fns = [

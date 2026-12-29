@@ -80,6 +80,13 @@ fn contract_in_memory() {
         2,
         "InMemoryHardwareStopSink must count both contract triggers"
     );
+
+    sink.clear_estop()
+        .expect("InMemoryHardwareStopSink::clear_estop must succeed");
+    assert!(
+        !sink.is_estop_active(),
+        "InMemoryHardwareStopSink must report inactive after clear_estop"
+    );
 }
 
 #[test]
@@ -97,6 +104,17 @@ fn contract_file() {
         on_disk, "ESTOP stage=DE_ENERGIZED reason=contract_escalated_estop\n",
         "FileHardwareStopSink must persist the latest structured E-stop line on disk"
     );
+
+    sink.clear_estop()
+        .expect("FileHardwareStopSink::clear_estop must succeed on writable file");
+    assert!(
+        !sink.is_estop_active(),
+        "FileHardwareStopSink must report inactive after clear_estop"
+    );
+    assert_eq!(
+        fs::read_to_string(&estop_path).expect("cleared E-stop file must exist on disk"),
+        "CLEAR\n"
+    );
 }
 
 #[test]
@@ -110,6 +128,14 @@ fn contract_file_gpio_active_high_and_low() {
         fs::read_to_string(&high_path).expect("active-high GPIO file must exist"),
         "1"
     );
+    high_sink
+        .clear_estop()
+        .expect("active-high GPIO clear_estop must succeed");
+    assert!(!high_sink.is_estop_active());
+    assert_eq!(
+        fs::read_to_string(&high_path).expect("active-high GPIO file after clear"),
+        "0"
+    );
 
     let low_path = dir.path().join("gpio_active_low");
     let low_sink = FileHardwareStopSink::gpio(low_path.clone(), false);
@@ -117,6 +143,14 @@ fn contract_file_gpio_active_high_and_low() {
     assert_eq!(
         fs::read_to_string(&low_path).expect("active-low GPIO file must exist"),
         "0"
+    );
+    low_sink
+        .clear_estop()
+        .expect("active-low GPIO clear_estop must succeed");
+    assert!(!low_sink.is_estop_active());
+    assert_eq!(
+        fs::read_to_string(&low_path).expect("active-low GPIO file after clear"),
+        "1"
     );
 }
 
@@ -136,5 +170,14 @@ fn contract_file_error_handling_fails_closed() {
     assert!(
         sink.is_estop_active(),
         "FileHardwareStopSink must latch active (fail-closed) even when disk I/O fails"
+    );
+
+    assert!(
+        sink.clear_estop().is_err(),
+        "FileHardwareStopSink::clear_estop must fail closed when disk I/O fails"
+    );
+    assert!(
+        sink.is_estop_active(),
+        "FileHardwareStopSink must remain latched active when clear_estop fails"
     );
 }

@@ -2534,7 +2534,7 @@ async fn quota_alert_evaluator_discovers_and_delivers_after_restart_from_postgre
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL with cloud-billing migrations 001..014 (set ARKHE_TEST_BILLING_DATABASE_URL and ARKHE_TEST_ANALYTICS_REFRESH_DATABASE_URL)"]
+#[ignore = "requires PostgreSQL with cloud-billing migrations 001..015 (set ARKHE_TEST_BILLING_DATABASE_URL and ARKHE_TEST_ANALYTICS_REFRESH_DATABASE_URL)"]
 async fn test_revenue_analytics_rls_isolation_refresh_and_scd2_cohorts() {
     use arkhe_provenance_mcp::billing_pg::{
         pg_query_retention_cohort_monthly, pg_query_tenant_mrr_monthly,
@@ -2630,7 +2630,6 @@ async fn test_revenue_analytics_rls_isolation_refresh_and_scd2_cohorts() {
             .execute(&mut *tx)
             .await
             .expect("set local tenant_a");
-
         sqlx::query(
             "INSERT INTO dim_tenant_subscription_scd2 \
              (tenant_id, stripe_customer_id, stripe_subscription_id, plan_tier, status, churn_kind, \
@@ -2714,7 +2713,6 @@ async fn test_revenue_analytics_rls_isolation_refresh_and_scd2_cohorts() {
             .execute(&mut *tx)
             .await
             .expect("set local tenant_b");
-
         sqlx::query(
             "INSERT INTO dim_tenant_subscription_scd2 \
              (tenant_id, stripe_customer_id, stripe_subscription_id, plan_tier, status, churn_kind, \

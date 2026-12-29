@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from usf_mvp.contracts import ComponentLifecycleState
+from usf_mvp.contracts import ComponentLifecycleState, UsfError
 from usf_mvp.labs.lab02_database import WalCorruptionError, WalDatabase
 from usf_mvp.labs.lab06_compiler import CompilationError, Lab06Compiler
 from usf_mvp.labs.lab11_cpu_emulator import CpuTrap, Lab11CpuEmulator
@@ -181,3 +181,25 @@ def test_usf_p7_repository_snapshot_is_deterministic_and_preserves_normative_gat
     crate_names = {c["crate_name"] for c in snap_a.architecture_registry_crates}
     assert "usf-contracts" in crate_names
     assert "arkhe-usf" in crate_names
+
+
+def test_lab02_snapshot_rejects_duplicate_base_lsn_and_non_finite_json(tmp_path: Path) -> None:
+    """LAB-02: snapshot.json com chave duplicada (base_lsn) ou NaN/Infinity deve falhar fechado."""
+    dup_dir = tmp_path / "lab02_dup_snapshot"
+    dup_dir.mkdir()
+    (dup_dir / "snapshot.json").write_text(
+        '{"base_lsn": 999, "base_lsn": 1, "state": {}}',
+        encoding="utf-8",
+    )
+    with pytest.raises((UsfError, ValueError)):
+        WalDatabase(dup_dir)
+
+    for bad_num in ("NaN", "Infinity", "-Infinity"):
+        nan_dir = tmp_path / f"lab02_nan_snapshot_{bad_num}"
+        nan_dir.mkdir()
+        (nan_dir / "snapshot.json").write_text(
+            f'{{"base_lsn": 1, "metric": {bad_num}, "state": {{}}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises((UsfError, ValueError)):
+            WalDatabase(nan_dir)
