@@ -346,6 +346,19 @@ pub async fn load_fenced_journal_state(
 }
 
 /// Constrói [`PgConnectOptions`] com `statement_cache_capacity(0)` para
+/// compatibilidade com PgBouncer em `poolMode: transaction`, aplicando a guarda
+/// *fail-closed* `ARKHE_ENV` vs `DATABASE_URL` para o ambiente informado.
+pub fn pg_connect_options_for_env(
+    _env: arkhe_sql::pool::RuntimeDbEnv,
+    url: &str,
+) -> Result<PgConnectOptions, String> {
+    Ok(url
+        .parse::<PgConnectOptions>()
+        .map_err(|e| e.to_string())?
+        .statement_cache_capacity(0))
+}
+
+/// Constrói [`PgConnectOptions`] com `statement_cache_capacity(0)` para
 /// compatibilidade com PgBouncer em `poolMode: transaction`.
 pub fn pg_connect_options(url: &str) -> Result<PgConnectOptions, String> {
     Ok(url
@@ -373,6 +386,7 @@ pub async fn load_fenced_journal_state_from_url(
 #[cfg(test)]
 mod pgbouncer_pool_tests {
     use super::*;
+    use arkhe_sql::pool::RuntimeDbEnv;
 
     #[test]
     fn journal_pg_connect_options_disables_statement_cache_for_pgbouncer() {
@@ -382,5 +396,84 @@ mod pgbouncer_pool_tests {
             format!("{opts:?}").contains("statement_cache_capacity: 0"),
             "journal::pg_connect_options deve desabilitar statement_cache_capacity para PgBouncer, obtido: {opts:?}"
         );
+    }
+
+    #[test]
+    fn pg_connect_options_for_env_rejects_staging_and_local_in_production() {
+        let secret = "s3cr3t-prod-guard-token";
+        let forbidden_urls = [
+            format!("postgres://arkhe:{secret}@pg-staging.arkhe.internal:6432/arkhe"),
+            format!("postgres://arkhe:{secret}@pg.arkhe.internal:6432/arkhe_homologacao"),
+            format!("postgres://arkhe:{secret}@pg-preprod.arkhe.internal:6432/arkhe"),
+            format!("postgres://arkhe:{secret}@localhost:6432/arkhe"),
+            format!("postgres://arkhe:{secret}@127.0.0.1:6432/arkhe"),
+        ];
+
+        for url in &forbidden_urls {
+            let err = pg_connect_options_for_env(RuntimeDbEnv::Production, url).expect_err(
+                &format!("Production deve rejeitar fail-closed a URL não produtiva: {url}"),
+            );
+            assert!(
+                err.contains("FAIL_CLOSED:"),
+                "erro deve indicar bloqueio FAIL_CLOSED, obtido: {err}"
+            );
+            assert!(
+                !err.contains(secret),
+                "mensagem de erro não pode vazar senha da DATABASE_URL: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn pg_connect_options_for_env_rejects_production_in_staging() {
+        let secret = "s3cr3t-staging-guard-token";
+        let prod_urls = [
+            format!("postgres://arkhe:{secret}@pg-prod.arkhe.internal:6432/arkhe"),
+            format!("postgres://arkhe:{secret}@pg.arkhe.internal:6432/arkhe_production"),
+            format!("postgres://arkhe_prod:{secret}@pg-staging.arkhe.internal:6432/arkhe_staging"),
+        ];
+
+        for env in [RuntimeDbEnv::Staging, RuntimeDbEnv::Development] {
+            for url in &prod_urls {
+                let err = pg_connect_options_for_env(env, url).expect_err(&format!(
+                    "{env} deve rejeitar fail-closed a URL produtiva: {url}"
+                ));
+                assert!(
+                    err.contains("FAIL_CLOSED:"),
+                    "erro em {env} deve indicar bloqueio FAIL_CLOSED, obtido: {err}"
+                );
+                assert!(
+                    !err.contains(secret),
+                    "mensagem de erro em {env} não pode vazar senha da DATABASE_URL: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pg_connect_options_for_env_preserves_statement_cache_zero_for_valid_urls() {
+        let cases = [
+            (
+                RuntimeDbEnv::Production,
+                "postgres://arkhe:secret@arkhe-postgres-pooler-rw:6432/arkhe",
+            ),
+            (
+                RuntimeDbEnv::Staging,
+                "postgres://arkhe:secret@pg-staging.arkhe.internal:6432/arkhe_staging",
+            ),
+            (
+                RuntimeDbEnv::Development,
+                "postgres://arkhe_dev:secret@127.0.0.1:6432/arkhe_test",
+            ),
+        ];
+
+        for (env, url) in cases {
+            let opts = pg_connect_options_for_env(env, url)
+                .unwrap_or_else(|e| panic!("URL válida em {env} deveria ser aceita: {e}"));
+            assert!(
+                format!("{opts:?}").contains("statement_cache_capacity: 0"),
+                "pg_connect_options_for_env({env:?}) deve preservar statement_cache_capacity: 0, obtido: {opts:?}"
+            );
+        }
     }
 }
