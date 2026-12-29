@@ -17,7 +17,11 @@ use arkhe_verify_core::custody::SignedTransfer;
 
 pub const CUSTODY_KIND: &str = "CustodyTransfer";
 
-pub fn custody_envelope(t: &CustodyTransfer, signed: &SignedTransfer) -> EvidenceEnvelope {
+pub fn custody_envelope(
+    t: &CustodyTransfer,
+    signed: &SignedTransfer,
+    parent_record_hash: Option<Digest32>,
+) -> EvidenceEnvelope {
     let payload = [
         signed.transfer_cbor.as_bytes(),
         b"\0",
@@ -26,33 +30,51 @@ pub fn custody_envelope(t: &CustodyTransfer, signed: &SignedTransfer) -> Evidenc
         signed.receiving_signature.as_bytes(),
     ]
     .concat();
-    EvidenceEnvelope {
-        record_hash: t.object_digest(),
-        kind: CUSTODY_KIND.into(),
-        subject: CustodyTransfer::asset_subject(&t.asset_id),
-        payload_digest: Digest32::blake3(b"AKG:CUSTODY:SIGNED:v1\0", &payload),
-        policy_digest: None,
-        causal_parents: t.prev_transfer.into_iter().collect(),
-    }
+    crate::WormGraph::build_canonical_envelope(
+        CUSTODY_KIND,
+        CustodyTransfer::asset_subject(&t.asset_id),
+        Digest32::blake3(b"AKG:CUSTODY:SIGNED:v1\0", &payload),
+        Some(t.object_digest()),
+        parent_record_hash.into_iter().collect(),
+    )
 }
 
-/// Verify signatures, require the predecessor to be a stored transfer of the
-/// same asset, then commit. Returns the transfer digest.
-pub async fn record_transfer<S>(store: &S, signed: &SignedTransfer) -> Result<Digest32, String>
+/// Verifica assinaturas, exige coerência fail-closed entre `prev_transfer` e
+/// `parent_record_hash` para um registro de custódia do mesmo ativo e confirma
+/// o envelope canônico no log. Retorna o `record_hash` canônico admitido.
+pub async fn record_transfer<S>(
+    store: &S,
+    signed: &SignedTransfer,
+    parent_record_hash: Option<Digest32>,
+) -> Result<Digest32, String>
 where
     S: EvidenceReader + EvidenceCommitter + ?Sized,
 {
     let t = signed.verify()?;
-    if let Some(prev) = t.prev_transfer {
-        let parent = store
-            .get(prev)
-            .await?
-            .ok_or("previous transfer is not in the evidence log")?;
-        if parent.kind != CUSTODY_KIND
-            || parent.subject != CustodyTransfer::asset_subject(&t.asset_id)
-        {
-            return Err("previous record is not a transfer of this asset".into());
+    match (t.prev_transfer, parent_record_hash) {
+        (None, None) => {}
+        (Some(_), None) => {
+            return Err("previous transfer is not in the evidence log".into());
+        }
+        (None, Some(_)) => {
+            return Err("genesis transfer cannot reference a parent record".into());
+        }
+        (Some(prev_obj), Some(parent_hash)) => {
+            let parent = store
+                .get(parent_hash)
+                .await?
+                .ok_or("previous transfer is not in the evidence log")?;
+            if parent.kind != CUSTODY_KIND
+                || parent.subject != CustodyTransfer::asset_subject(&t.asset_id)
+            {
+                return Err("previous record is not a transfer of this asset".into());
+            }
+            if parent.policy_digest != Some(prev_obj) {
+                return Err("previous record does not match transfer prev_transfer".into());
+            }
         }
     }
-    store.append_verified(custody_envelope(&t, signed)).await
+    store
+        .append_verified(custody_envelope(&t, signed, parent_record_hash))
+        .await
 }
