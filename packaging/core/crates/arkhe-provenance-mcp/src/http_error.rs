@@ -81,7 +81,7 @@ impl IntoResponse for ProblemDetails {
 /// com cabeçalhos de negociação de idioma (`Content-Language` e `Vary: Accept-Language`).
 #[derive(Debug, Clone)]
 pub struct StrictJsonRejection {
-    pub problem: ProblemDetails,
+    pub problem: Box<ProblemDetails>,
     pub locale: Locale,
 }
 
@@ -96,13 +96,16 @@ impl StrictJsonRejection {
         let problem = ProblemDetails::new(status, code, detail.clone())
             .with_extension("error", Value::String(detail.clone()))
             .with_extension("message", Value::String(detail));
-        Self { problem, locale }
+        Self {
+            problem: Box::new(problem),
+            locale,
+        }
     }
 }
 
 impl IntoResponse for StrictJsonRejection {
     fn into_response(self) -> Response {
-        let mut resp = self.problem.into_response();
+        let mut resp = (*self.problem).into_response();
         apply_language_headers(resp.headers_mut(), self.locale);
         resp
     }

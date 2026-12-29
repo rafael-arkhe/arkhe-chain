@@ -109,6 +109,12 @@ impl TenantRosters {
                 MAX_TENANT_ROSTERS_BYTES
             );
         }
+        arkhe_verify_core::parse_json_value_no_duplicate_keys(&raw).map_err(|err| {
+            anyhow::anyhow!(
+                "FAIL_CLOSED: arquivo TenantRosters '{}' contém JSON inválido ou chave duplicada: {err}",
+                path.display()
+            )
+        })?;
         let parsed: Self = serde_json::from_slice(&raw)?;
         if parsed.schema != TENANT_ROSTERS_SCHEMA {
             anyhow::bail!("tenant rosters schema is not {TENANT_ROSTERS_SCHEMA}");
@@ -1405,7 +1411,10 @@ fn read_frame(reader: &mut impl std::io::BufRead) -> anyhow::Result<Option<Value
     }
     let mut buffer = vec![0u8; length];
     reader.read_exact(&mut buffer)?;
-    Ok(Some(serde_json::from_slice(&buffer)?))
+    let parsed = arkhe_verify_core::parse_json_value_no_duplicate_keys(&buffer).map_err(|err| {
+        anyhow::anyhow!("FAIL_CLOSED: frame MCP contém JSON inválido ou chave duplicada: {err}")
+    })?;
+    Ok(Some(parsed))
 }
 
 fn write_frame(writer: &mut impl std::io::Write, message: &Value) -> anyhow::Result<()> {
@@ -2113,7 +2122,7 @@ async fn verify_http(
     State(state): State<AppState>,
     OptionalScopedCaller(scoped_caller): OptionalScopedCaller<VerifyRead>,
     headers: HeaderMap,
-    Json(request): Json<VerifyRequest>,
+    http_error::StrictJson(request): http_error::StrictJson<VerifyRequest>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 

@@ -190,7 +190,7 @@ pub struct CreateCheckoutSessionRequest {
 pub async fn create_checkout_session_http(
     State(state): State<AppState>,
     caller: ScopedCaller<BillingManage>,
-    Json(req): Json<CreateCheckoutSessionRequest>,
+    crate::http_error::StrictJson(req): crate::http_error::StrictJson<CreateCheckoutSessionRequest>,
 ) -> axum::response::Response {
     let tenant_id = caller.tenant_id();
     let (Some(checkout_cfg), Some(stripe_client)) =
@@ -329,7 +329,7 @@ pub struct CreatePortalSessionRequest {
 pub async fn create_portal_session_http(
     State(state): State<AppState>,
     caller: ScopedCaller<BillingManage>,
-    Json(req): Json<CreatePortalSessionRequest>,
+    crate::http_error::StrictJson(req): crate::http_error::StrictJson<CreatePortalSessionRequest>,
 ) -> axum::response::Response {
     let tenant_id = caller.tenant_id();
     let (Some(checkout_cfg), Some(stripe_client)) =
@@ -1211,7 +1211,7 @@ pub async fn billing_put_alerts_http(
     State(state): State<AppState>,
     caller: ScopedCaller<BillingManage>,
     headers: HeaderMap,
-    Json(input): Json<QuotaAlertsPutInput>,
+    crate::http_error::StrictJson(input): crate::http_error::StrictJson<QuotaAlertsPutInput>,
 ) -> axum::response::Response {
     let tenant_id = caller.tenant_id();
     if let Some(hdr_tenant) = header_text(&headers, "x-arkhe-tenant") {
