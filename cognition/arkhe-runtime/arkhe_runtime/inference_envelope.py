@@ -17,6 +17,7 @@ from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
 from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256, keccak256_hex
+from arkhe_runtime.f01_jcs_core import is_strict_hex, is_strict_sha256_hex
 
 # Marcador explícito obrigatório para execução local sem atestação de hardware TEE (SGX/TDX/WAVS).
 UNATTESTED_LOCAL_HARDWARE_QUOTE = "UNATTESTED_LOCAL"
@@ -73,12 +74,11 @@ ZERO_ADDRESS_HEX = "0x" + ("00" * 20)
 
 def _abi_bytes32(hex_value: str) -> bytes:
     cleaned = hex_value[2:] if hex_value.startswith(("0x", "0X")) else hex_value
-    if len(cleaned) != 64:
-        raise ValueError(f"bytes32 inválido: esperado 64 dígitos hex, obtido {len(cleaned)}")
-    raw = bytes.fromhex(cleaned)
-    if len(raw) != 32:
-        raise ValueError(f"bytes32 inválido: esperado 32 bytes, obtido {len(raw)}")
-    return raw
+    if not is_strict_hex(cleaned, length=64, lowercase_only=False):
+        raise ValueError(
+            f"bytes32 inválido: esperado 64 dígitos hexadecimais estritos, obtido {hex_value!r}"
+        )
+    return bytes.fromhex(cleaned)
 
 
 def _abi_uint256(value: int) -> bytes:
@@ -89,12 +89,11 @@ def _abi_uint256(value: int) -> bytes:
 
 def _abi_address(address_hex: str) -> bytes:
     cleaned = address_hex[2:] if address_hex.startswith(("0x", "0X")) else address_hex
-    if len(cleaned) != 40:
-        raise ValueError(f"endereço EVM inválido: esperado 40 dígitos hex, obtido {len(cleaned)}")
-    raw = bytes.fromhex(cleaned)
-    if len(raw) != 20:
-        raise ValueError(f"endereço EVM inválido: esperado 20 bytes, obtido {len(raw)}")
-    return (b"\x00" * 12) + raw
+    if not is_strict_hex(cleaned, length=40, lowercase_only=False):
+        raise ValueError(
+            f"endereço EVM inválido: esperado 40 dígitos hexadecimais estritos, obtido {address_hex!r}"
+        )
+    return (b"\x00" * 12) + bytes.fromhex(cleaned)
 
 
 def normalize_bytes32_strict(value: str | None) -> str | None:
@@ -104,13 +103,7 @@ def normalize_bytes32_strict(value: str | None) -> str | None:
     cleaned = value.strip().lower()
     if cleaned.startswith("0x"):
         cleaned = cleaned[2:]
-    if len(cleaned) != 64:
-        return None
-    try:
-        raw = bytes.fromhex(cleaned)
-    except ValueError:
-        return None
-    if len(raw) != 32:
+    if not is_strict_sha256_hex(cleaned, allow_zero=True, lowercase_only=True):
         return None
     return "0x" + cleaned
 
@@ -122,13 +115,7 @@ def normalize_evm_address_strict(value: str | None) -> str | None:
     cleaned = value.strip().lower()
     if cleaned.startswith("0x"):
         cleaned = cleaned[2:]
-    if len(cleaned) != 40:
-        return None
-    try:
-        raw = bytes.fromhex(cleaned)
-    except ValueError:
-        return None
-    if len(raw) != 20:
+    if not is_strict_hex(cleaned, length=40, lowercase_only=True):
         return None
     addr = "0x" + cleaned
     return None if addr == ZERO_ADDRESS_HEX else addr

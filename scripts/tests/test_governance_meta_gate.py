@@ -1311,10 +1311,21 @@ class GovernanceCrossFrameworkParityTests(unittest.TestCase):
         self.assertIn("test_ir_tabletop_chaos.py", ir_text)
         self.assertIn("security_recovery_drill.py", ir_text)
 
+    def test_gpai_sha256_validator_rejects_internal_whitespace_bypass(self) -> None:
+        """_is_non_zero_sha256_hex em check_eu_ai_act_gpai deve rejeitar espaços, tabs e newlines internos."""
+        malformed_digests = (
+            "aa" + (" " * 60) + "bb",
+            "aa" + ("\t" * 60) + "bb",
+            "aa" + ("\n" * 60) + "bb",
+            "aa" + ("\r" * 60) + "bb",
+        )
+        for bad_digest in malformed_digests:
+            with self.subTest(bad_digest=repr(bad_digest)):
+                self.assertFalse(ceag._is_non_zero_sha256_hex(bad_digest))
+        self.assertTrue(ceag._is_non_zero_sha256_hex("a" * 64))
+
     def test_eu_ai_act_gpai_sha256_hex_rejects_whitespace_bypass(self) -> None:
         """Fail-closed: _is_non_zero_sha256_hex rejeita espaços/tabs/newlines aceitos por bytes.fromhex."""
-        import check_eu_ai_act_gpai as ceag
-
         self.assertTrue(ceag._is_non_zero_sha256_hex("a" * 64))
         for bad_hex in (
             " " * 64,

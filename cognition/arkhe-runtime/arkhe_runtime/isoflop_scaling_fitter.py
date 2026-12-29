@@ -39,6 +39,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentManifest,
     ForecastRecord,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_sha256_hex
 
 ISOFLOP_SCALING_FITTER_VERSION = "arkhe.f4.isoflop-scaling-fitter.v1"
 ISOFLOP_EMPIRICAL_REPORT_VERSION = "arkhe.f4.isoflop-empirical-report.v1"
@@ -414,15 +415,7 @@ def verify_isoflop_empirical_report(
             reason="invalid_isoflop_empirical_report_digest",
             invariant="F0-I03",
         )
-    try:
-        raw = bytes.fromhex(digest)
-    except ValueError as exc:
-        raise IsoFlopScalingError(
-            "evidence_digest do relatório empírico IsoFLOP não é hexadecimal válido.",
-            reason="invalid_isoflop_empirical_report_digest",
-            invariant="F0-I03",
-        ) from exc
-    if len(raw) != 32:
+    if not is_strict_sha256_hex(digest, allow_zero=False, lowercase_only=True):
         raise IsoFlopScalingError(
             "evidence_digest do relatório empírico IsoFLOP não é hexadecimal válido.",
             reason="invalid_isoflop_empirical_report_digest",

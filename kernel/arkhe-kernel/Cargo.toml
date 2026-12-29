@@ -25,6 +25,7 @@ arkhe-safety-mcu = { path = "../../firmware/arkhe-safety-mcu" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", default-features = false, features = ["kernel-verifier", "tee-tdx"] }
 serde.workspace = true
+serde_jcs.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
@@ -60,6 +61,10 @@ arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", features =
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[[bin]]
+name = "arkhe-p9-wasmi"
+path = "src/bin/arkhe_p9_wasmi.rs"
 
 [[bench]]
 name = "authenticated_dispatch_bench"

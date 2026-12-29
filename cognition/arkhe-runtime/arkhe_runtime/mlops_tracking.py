@@ -35,6 +35,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from arkhe_runtime.aaca_algorithm_card import EpistemicState
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes, sha256_jcs_canonical
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 from arkhe_runtime.http_egress import HttpEgressError, fetch_bounded_bytes, read_bounded_bytes
 from arkhe_runtime.model_artifact_manifest import (
     HarnessArtifactBlock,
@@ -201,14 +202,7 @@ def _require_non_zero_hex(
             f"recebido {len(cleaned)}.",
             reason=f"invalid_{field_name}",
         )
-    try:
-        raw = bytes.fromhex(cleaned)
-    except ValueError as exc:
-        raise MlopsTrackingError(
-            f"Campo '{field_name}' contém caracteres hexadecimais inválidos.",
-            reason=f"invalid_{field_name}",
-        ) from exc
-    if len(raw) * 2 != len(cleaned):
+    if not is_strict_hex(cleaned, allowed_lengths=allowed_lengths, lowercase_only=True):
         raise MlopsTrackingError(
             f"Campo '{field_name}' contém caracteres hexadecimais inválidos.",
             reason=f"invalid_{field_name}",
