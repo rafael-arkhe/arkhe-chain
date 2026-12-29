@@ -776,7 +776,16 @@ def test_quantum_pipeline_respects_group_and_temporal_split() -> None:
     groups = np.array([f"sessao_{i // 10}" for i in range(n_samples)])
     timestamps = np.arange(1000, 1000 + n_samples, dtype=int)
 
-    # 0) Split estratificado padrão (NumPy puro, determinístico, sem grupos/timestamps).
+    # 0a) Contrato público de split é independente de qiskit/sklearn e exportado em __all__.
+    assert "split_train_test_indices" in quantum_pipeline.__all__
+    direct_tr, direct_te, direct_strategy = quantum_pipeline.split_train_test_indices(
+        X, y, test_size=0.25, seed=7, groups=groups, timestamps=timestamps
+    )
+    assert direct_strategy == "temporal_group"
+    assert int(timestamps[direct_tr].max()) <= int(timestamps[direct_te].min())
+    assert set(groups[direct_tr].tolist()).isdisjoint(set(groups[direct_te].tolist()))
+
+    # 0b) Split estratificado padrão (NumPy puro, determinístico, sem grupos/timestamps).
     tr_strat, te_strat, strat_name = split_train_test_indices(X, y, test_size=0.25, seed=7)
     assert strat_name == "stratified_random"
     assert len(tr_strat) == 30

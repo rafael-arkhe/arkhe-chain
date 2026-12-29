@@ -1217,6 +1217,95 @@ jobs:
       uv_sync_args: "--package arkhe-rf --extra analytics --group dev"
       timeout_minutes: 15
 
+  arkhe-rf-ml-quantum-tests:
+    name: arkhe-rf ML, Quantum & Non-Leakage Tests (CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Cache uv packages (arkhe-rf ML/Quantum CPU)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-py3.12-arkhe-rf-ml-${{ hashFiles('uv.lock') }}
+      - name: Install uv and sync arkhe-rf analytics, ml (CPU torch), and quantum extras
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir "uv>=0.6,<1.0"
+          uv sync --frozen --package arkhe-rf --extra analytics --extra ml --extra quantum --group dev
+          uv run --frozen --no-sync python -c "import torch; assert '+cpu' in torch.__version__, f'Esperado wheel CPU do PyTorch, obtido: {torch.__version__}'; print(f'PyTorch CPU verificado: {torch.__version__}')"
+      - name: Run arkhe-rf ML, Quantum & non-leakage suite with fail-closed zero-skip gate
+        run: |
+          set -euo pipefail
+          uv run --frozen --no-sync pytest \
+            python/packages/arkhe-rf/tests \
+            --import-mode=importlib \
+            --junitxml=/tmp/arkhe-rf-ml-junit.xml \
+            -v
+          python3 - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          xml_path = Path("/tmp/arkhe-rf-ml-junit.xml")
+          if not xml_path.is_file():
+              print("::error::FAIL_CLOSED: relatório JUnit não gerado em /tmp/arkhe-rf-ml-junit.xml")
+              sys.exit(1)
+
+          root = ET.fromstring(xml_path.read_text(encoding="utf-8"))
+          testcases = list(root.iter("testcase"))
+          if not testcases:
+              print("::error::FAIL_CLOSED: nenhum teste encontrado no relatório JUnit")
+              sys.exit(1)
+
+          required_modules = (
+              "test_autoencoder",
+              "test_quantum_pipeline",
+              "test_elt_duckdb_consumer",
+          )
+          executed_by_module = {mod: 0 for mod in required_modules}
+          skipped_cases = []
+
+          for tc in testcases:
+              classname = tc.attrib.get("classname", "")
+              name = tc.attrib.get("name", "")
+              is_skipped = tc.find("skipped") is not None
+              if is_skipped:
+                  skipped_cases.append(f"{classname}::{name}")
+              for mod in required_modules:
+                  if mod in classname:
+                      if not is_skipped:
+                          executed_by_module[mod] += 1
+
+          errors = []
+          if skipped_cases:
+              errors.append(
+                  f"FAIL_CLOSED: {len(skipped_cases)} teste(s) pulado(s) na suíte arkhe-rf ML/Quantum: {skipped_cases}"
+              )
+          for mod, count in executed_by_module.items():
+              if count == 0:
+                  errors.append(
+                      f"FAIL_CLOSED: módulo obrigatório '{mod}' não executou nenhum teste (0 executed)"
+                  )
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}")
+              sys.exit(1)
+
+          print(
+              f"OK: {len(testcases)} testes executados com 0 skipped; "
+              f"módulos obrigatórios verificados: {executed_by_module}"
+          )
+          PY
+
   openapi-contracts:
     name: OpenAPI 3.1 Breaking-Change Compatibility Gate
     runs-on: ubuntu-latest
@@ -1286,6 +1375,7 @@ jobs:
       - workflow-permissions-audit
       - pnpm-lockfile-guard
       - arkhe-rf-tests
+      - arkhe-rf-ml-quantum-tests
       - openapi-contracts
       - go-evidence-api
     if: always()
@@ -1318,6 +1408,7 @@ jobs:
           ARKHE_NEED_WORKFLOW_PERMISSIONS_AUDIT: ${{ needs.workflow-permissions-audit.result }}
           ARKHE_NEED_PNPM_LOCKFILE_GUARD: ${{ needs.pnpm-lockfile-guard.result }}
           ARKHE_NEED_ARKHE_RF_TESTS: ${{ needs.arkhe-rf-tests.result }}
+          ARKHE_NEED_ARKHE_RF_ML_QUANTUM_TESTS: ${{ needs.arkhe-rf-ml-quantum-tests.result }}
           ARKHE_NEED_OPENAPI_CONTRACTS: ${{ needs.openapi-contracts.result }}
           ARKHE_NEED_GO_EVIDENCE_API: ${{ needs.go-evidence-api.result }}
         run: |
@@ -1345,6 +1436,7 @@ jobs:
             "workflow-permissions-audit:${ARKHE_NEED_WORKFLOW_PERMISSIONS_AUDIT:-}" \
             "pnpm-lockfile-guard:${ARKHE_NEED_PNPM_LOCKFILE_GUARD:-}" \
             "arkhe-rf-tests:${ARKHE_NEED_ARKHE_RF_TESTS:-}" \
+            "arkhe-rf-ml-quantum-tests:${ARKHE_NEED_ARKHE_RF_ML_QUANTUM_TESTS:-}" \
             "openapi-contracts:${ARKHE_NEED_OPENAPI_CONTRACTS:-}" \
             "go-evidence-api:${ARKHE_NEED_GO_EVIDENCE_API:-}"; do
             job="${pair%%:*}"
@@ -1357,4 +1449,4 @@ jobs:
           if [[ "$failed" -ne 0 ]]; then
             exit 1
           fi
-          echo "OK: todos os 23 jobs obrigatórios de evidência concluíram com result == 'success'."
+          echo "OK: todos os 24 jobs obrigatórios de evidência concluíram com result == 'success'."

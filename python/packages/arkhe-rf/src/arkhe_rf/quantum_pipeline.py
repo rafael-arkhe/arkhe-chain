@@ -33,6 +33,7 @@ __all__ = [
     "QuantumSVMPipeline",
     "VQClassifier",
     "compare_quantum_classical",
+    "split_train_test_indices",
 ]
 
 
@@ -244,6 +245,9 @@ class VQClassifier:
         from sklearn.metrics import accuracy_score
 
         return float(accuracy_score(np.asarray(y), self.predict(X)))
+
+
+_split_train_test_indices = split_train_test_indices
 
 
 def compare_quantum_classical(
