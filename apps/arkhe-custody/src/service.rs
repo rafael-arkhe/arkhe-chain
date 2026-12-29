@@ -1941,4 +1941,116 @@ mod tests {
 
         handle.abort();
     }
+
+    #[tokio::test]
+    async fn commit_custody_generates_monotonic_uuidv7_receipt_ids() {
+        use crate::revocation::RevocationCollateral;
+        use crate::store::InMemoryCustodyStore;
+        use arkhe_verify_core::snapshot_checkpoint::{
+            SignedSnapshotCheckpoint, SnapshotCheckpointTrust, SNAPSHOT_CHECKPOINT_VERSION,
+        };
+        use ed25519_dalek::{Signer as _, SigningKey};
+        use uuid::{Uuid, Variant, Version};
+
+        struct StubKms;
+        #[async_trait]
+        impl KmsCheckpointSigner for StubKms {
+            async fn sign_commitment(
+                &self,
+                _commitment: &[u8; 32],
+            ) -> Result<(String, String), CustodyError> {
+                Ok((STANDARD.encode(b"stub-kms-sig"), "kms-stub-key".into()))
+            }
+        }
+
+        struct StubTsa;
+        #[async_trait]
+        impl TsaClient for StubTsa {
+            async fn timestamp_digest(
+                &self,
+                _commitment: &[u8; 32],
+            ) -> Result<Vec<u8>, CustodyError> {
+                Ok(vec![0x30, 0x00])
+            }
+        }
+
+        struct StubRevocation;
+        #[async_trait]
+        impl RevocationFetcher for StubRevocation {
+            async fn fetch_for_cms_token(
+                &self,
+                _cms_token_der: &[u8],
+            ) -> Result<RevocationCollateral, CustodyError> {
+                Ok(RevocationCollateral::default())
+            }
+        }
+
+        let snapshot_sk = SigningKey::from_bytes(&[0x33; 32]);
+        let snapshot_trust = SnapshotCheckpointTrust::single_key(
+            "snap-key-v7",
+            snapshot_sk.verifying_key().to_bytes(),
+        );
+        let service = CustodyService::new(
+            Arc::new(InMemoryCustodyStore::default()),
+            snapshot_trust,
+            Arc::new(StubKms),
+            Arc::new(StubTsa),
+            Vec::new(),
+            Arc::new(StubRevocation),
+            None,
+            None,
+        )
+        .with_verify_tsa_on_commit(false);
+
+        let build_req = |tag: &[u8]| {
+            let mmr_root = *blake3::hash(tag).as_bytes();
+            let mut checkpoint = SignedSnapshotCheckpoint {
+                version: SNAPSHOT_CHECKPOINT_VERSION,
+                tenant_id: "tenant-uuidv7".into(),
+                snapshot_id: "snap-uuidv7-001".into(),
+                mmr_root,
+                leaf_count: 1,
+                issued_at: 1_770_000_000,
+                key_id: "snap-key-v7".into(),
+                signature_hex: String::new(),
+            };
+            let sig = snapshot_sk.sign(&checkpoint.signing_bytes());
+            checkpoint.signature_hex = hex::encode(sig.to_bytes());
+            CustodyCommitRequest {
+                query_digest_hex: hex::encode(blake3::hash(tag).as_bytes()),
+                answer_digest_hex: hex::encode(blake3::hash(b"answer-v7").as_bytes()),
+                evidence_ids: vec!["doc-1#chunk-0".into()],
+                mmr_root_hex: hex::encode(mmr_root),
+                snapshot_checkpoint: checkpoint,
+                tenant_id: Some("tenant-uuidv7".into()),
+            }
+        };
+
+        let first = service
+            .commit(build_req(b"commit-1"))
+            .await
+            .expect("primeiro commit de custódia deve suceder");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let second = service
+            .commit(build_req(b"commit-2"))
+            .await
+            .expect("segundo commit de custódia deve suceder");
+
+        let id1 = Uuid::parse_str(&first.receipt_id).expect("receipt_id 1 deve ser UUID válido");
+        let id2 = Uuid::parse_str(&second.receipt_id).expect("receipt_id 2 deve ser UUID válido");
+
+        for id in [id1, id2] {
+            assert_eq!(
+                id.get_version(),
+                Some(Version::SortRand),
+                "receipt_id deve ser UUIDv7 (SortRand), obtido: {id}"
+            );
+            assert_eq!(id.get_version_num(), 7);
+            assert_eq!(id.get_variant(), Variant::RFC4122);
+        }
+        assert!(
+            id2 > id1,
+            "receipt_id UUIDv7 deve ordenar cronologicamente: {id1} < {id2}"
+        );
+    }
 }

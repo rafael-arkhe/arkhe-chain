@@ -914,3 +914,159 @@ impl AskCustodyConfig {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_verify_core::rfc3161::{
+        build_p256_tsa_chain_from_seeds, build_rfc3161_cms_token_from_seed,
+    };
+    use arkhe_wormgraph::anchor::TimestampProof;
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use uuid::{Uuid, Variant, Version};
+
+    struct StubSigner(SigningKey);
+    #[async_trait::async_trait]
+    impl WerSigner for StubSigner {
+        fn key_id(&self) -> Option<&str> {
+            Some("kms/test-epoch-uuidv7@v1")
+        }
+        fn public_key(&self) -> [u8; 32] {
+            self.0.verifying_key().to_bytes()
+        }
+        async fn sign(&self, message: &[u8]) -> Result<[u8; 64], String> {
+            Ok(self.0.sign(message).to_bytes())
+        }
+    }
+
+    struct StubTsa {
+        tsa_der: Vec<u8>,
+        tsa_seed: [u8; 32],
+    }
+    #[async_trait::async_trait]
+    impl TimestampProvider for StubTsa {
+        async fn timestamp_checkpoint(
+            &self,
+            checkpoint: &SignedCheckpoint,
+        ) -> Result<TimestampProof, String> {
+            let imprint = checkpoint.timestamp_imprint();
+            let token_der = build_rfc3161_cms_token_from_seed(
+                &imprint,
+                1,
+                checkpoint.issued_at,
+                &self.tsa_seed,
+                std::slice::from_ref(&self.tsa_der),
+            )?;
+            Ok(TimestampProof::Rfc3161CmsToken {
+                tsa_id: "stub-epoch-tsa@1".into(),
+                token_der_hex: hex::encode(token_der),
+                gen_time: checkpoint.issued_at,
+                message_imprint_hex: hex::encode(imprint),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_event_new_and_epoch_batch_generate_uuidv7_ids() {
+        let proof1 = CitationProof {
+            tenant_id: "tenant-epoch-v7".into(),
+            evidence_ids: vec!["ev-1".into()],
+            record_digest: Digest32::blake3(b"AKG:TEST:EV:v1\0", b"ev-1"),
+        };
+        let proof2 = CitationProof {
+            tenant_id: "tenant-epoch-v7".into(),
+            evidence_ids: vec!["ev-2".into()],
+            record_digest: Digest32::blake3(b"AKG:TEST:EV:v1\0", b"ev-2"),
+        };
+
+        let ev1 = VerifiedEvent::new(proof1);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let ev2 = VerifiedEvent::new(proof2);
+
+        let ev_id1 = Uuid::parse_str(&ev1.event_id).expect("event_id 1 deve ser UUID válido");
+        let ev_id2 = Uuid::parse_str(&ev2.event_id).expect("event_id 2 deve ser UUID válido");
+        for id in [ev_id1, ev_id2] {
+            assert_eq!(
+                id.get_version(),
+                Some(Version::SortRand),
+                "VerifiedEvent::new deve gerar UUIDv7 (SortRand), obtido: {id}"
+            );
+            assert_eq!(id.get_version_num(), 7);
+            assert_eq!(id.get_variant(), Variant::RFC4122);
+        }
+        assert!(
+            ev_id2 > ev_id1,
+            "event_id UUIDv7 deve ordenar cronologicamente: {ev_id1} < {ev_id2}"
+        );
+
+        let now_secs = 1_770_000_000u64;
+        let root_seed = [0x81u8; 32];
+        let tsa_seed = [0x92u8; 32];
+        let (root_der, tsa_der) = build_p256_tsa_chain_from_seeds(
+            &root_seed,
+            &tsa_seed,
+            now_secs.saturating_sub(3_600),
+            now_secs.saturating_add(86_400),
+        )
+        .expect("cadeia TSA P-256 de teste");
+
+        let signing_key = SigningKey::from_bytes(&[0x55u8; 32]);
+        let pk = signing_key.verifying_key().to_bytes();
+        let policy_digest = Digest32::blake3(b"AKG:TEST:POLICY:v1\0", b"uuidv7-epoch");
+        let log_id = Digest32::blake3(b"AKG:ASK:LOG-ID:v1\0", b"arkhe-ask").0;
+        let trust = CheckpointTrust {
+            log_id,
+            public_key: pk,
+            tenant_id: "arkhe-ask".into(),
+            stream_id: "citation-proofs".into(),
+            minimum_leaf_count: 1,
+            maximum_leaf_count: 100_000_000,
+            earliest_issued_at: 1,
+            latest_issued_at: u64::MAX / 2,
+            rotated_keys: vec![],
+            witness_quorum: None,
+            timestamp_trust: None,
+            timestamp_authority: Some(TimestampAuthorityTrust {
+                trusted_authorities: BTreeMap::new(),
+                pinned_tsa_root_certs_der_hex: vec![hex::encode(&root_der)],
+                max_skew_secs: 300,
+                required: true,
+                require_rfc3161_cms: true,
+            }),
+        };
+        let cfg = AskCustodyConfig {
+            policy_digest,
+            signer: Arc::new(StubSigner(signing_key)),
+            tsa_provider: Arc::new(StubTsa { tsa_der, tsa_seed }),
+            trust,
+            require_production_custody: true,
+        };
+
+        let sealed = cfg
+            .seal_batch_from_head_async(
+                &[ev1, ev2],
+                &MmrHead::default(),
+                now_secs,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("seal_batch_from_head_async deve suceder");
+        assert_eq!(sealed.len(), 2);
+
+        let batch_ckpt_id = &sealed[0]
+            .1
+            .epoch_proof
+            .as_ref()
+            .expect("epoch_proof presente")
+            .batch_checkpoint_id;
+        let ckpt_uuid =
+            Uuid::parse_str(batch_ckpt_id).expect("batch_checkpoint_id deve ser UUID válido");
+        assert_eq!(
+            ckpt_uuid.get_version(),
+            Some(Version::SortRand),
+            "batch_checkpoint_id deve ser UUIDv7 (SortRand), obtido: {ckpt_uuid}"
+        );
+        assert_eq!(ckpt_uuid.get_version_num(), 7);
+        assert_eq!(ckpt_uuid.get_variant(), Variant::RFC4122);
+    }
+}
