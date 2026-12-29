@@ -640,6 +640,20 @@ pub enum CustodianQuorumError {
     QuorumLockPoisoned,
 }
 
+/// Decodifica estritamente uma assinatura Ed25519 em hexadecimal canônico (F0.1):
+/// exige exatamente 128 bytes ASCII `[0-9a-f]` minúsculos, sem espaços ou prefixos.
+pub fn decode_strict_ed25519_sig_hex(raw: &str) -> Result<[u8; 64], &'static str> {
+    if raw.len() != 128 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(
+            "assinatura Ed25519 deve conter exatamente 128 caracteres hexadecimais minúsculos",
+        );
+    }
+    let mut out = [0u8; 64];
+    hex::decode_to_slice(raw, &mut out)
+        .map_err(|_| "falha ao decodificar assinatura Ed25519 em hexadecimal estrito")?;
+    Ok(out)
+}
+
 /// Calcula o digest BLAKE3 canônico com separador de domínio para assinatura dos custódios.
 pub fn canonical_custodian_vote_digest(
     action: CustodianAction,
@@ -750,6 +764,107 @@ impl PhysicalCustodianQuorum {
     /// Total de certificados `3/5` verificados com sucesso.
     pub fn verified_certificates(&self) -> u64 {
         self.verified_certificates.load(Ordering::Acquire)
+    }
+
+    /// Valida criptograficamente um certificado `3/5` para `expected_action` e verifica a
+    /// monotonicidade da época **sem** commitar `last_accepted_epoch` nem incrementar o contador
+    /// de certificados verificados.
+    pub fn prepare_certificate(
+        &self,
+        cert: &CustodianQuorumCertificate,
+        expected_action: CustodianAction,
+    ) -> Result<QuorumVerificationReceipt, CustodianQuorumError> {
+        if cert.action != expected_action {
+            return Err(CustodianQuorumError::ActionMismatch {
+                expected: expected_action,
+                found: cert.action,
+            });
+        }
+        let last_accepted = self.last_accepted_epoch()?;
+        if cert.epoch == 0 || cert.epoch <= last_accepted {
+            return Err(CustodianQuorumError::EpochRegression {
+                provided: cert.epoch,
+                last_accepted,
+            });
+        }
+
+        let digest = canonical_custodian_vote_digest(cert.action, cert.epoch, &cert.reason);
+        let mut seen_custodians = HashSet::with_capacity(cert.votes.len());
+        let mut valid_custodians = Vec::with_capacity(cert.votes.len());
+
+        for vote in &cert.votes {
+            if !seen_custodians.insert(vote.custodian_id.as_str()) {
+                return Err(CustodianQuorumError::DuplicateCustodianVote(
+                    vote.custodian_id.clone(),
+                ));
+            }
+            if vote.action != expected_action {
+                return Err(CustodianQuorumError::ActionMismatch {
+                    expected: expected_action,
+                    found: vote.action,
+                });
+            }
+            if vote.epoch != cert.epoch {
+                return Err(CustodianQuorumError::VoteEpochMismatch {
+                    custodian_id: vote.custodian_id.clone(),
+                    expected: cert.epoch,
+                    found: vote.epoch,
+                });
+            }
+            let Some(vk) = self.custodians.get(&vote.custodian_id) else {
+                return Err(CustodianQuorumError::UnknownCustodian(
+                    vote.custodian_id.clone(),
+                ));
+            };
+            let sig_bytes = decode_strict_ed25519_sig_hex(&vote.signature_hex).map_err(|_| {
+                CustodianQuorumError::InvalidSignature {
+                    custodian_id: vote.custodian_id.clone(),
+                }
+            })?;
+            let sig = Signature::from_bytes(&sig_bytes);
+            vk.verify_strict(&digest, &sig).map_err(|_| {
+                CustodianQuorumError::InvalidSignature {
+                    custodian_id: vote.custodian_id.clone(),
+                }
+            })?;
+            valid_custodians.push(vote.custodian_id.clone());
+        }
+
+        if valid_custodians.len() < PHYSICAL_CUSTODIAN_QUORUM_THRESHOLD {
+            return Err(CustodianQuorumError::InsufficientQuorum {
+                valid: valid_custodians.len(),
+                required: PHYSICAL_CUSTODIAN_QUORUM_THRESHOLD,
+            });
+        }
+
+        valid_custodians.sort();
+        Ok(QuorumVerificationReceipt {
+            action: cert.action,
+            epoch: cert.epoch,
+            valid_custodians,
+            threshold: PHYSICAL_CUSTODIAN_QUORUM_THRESHOLD,
+            total_custodians: PHYSICAL_CUSTODIAN_COUNT,
+            certificate_digest_hex: hex::encode(digest),
+        })
+    }
+
+    /// Confirma atomicamente a época `epoch` previamente validada por [`Self::prepare_certificate`],
+    /// rejeitando regressões concorrentes de forma fail-closed.
+    pub fn commit_epoch(&self, epoch: u64) -> Result<(), CustodianQuorumError> {
+        let mut epoch_guard = self
+            .last_accepted_epoch
+            .lock()
+            .map_err(|_| CustodianQuorumError::QuorumLockPoisoned)?;
+        if epoch == 0 || epoch <= *epoch_guard {
+            return Err(CustodianQuorumError::EpochRegression {
+                provided: epoch,
+                last_accepted: *epoch_guard,
+            });
+        }
+        *epoch_guard = epoch;
+        drop(epoch_guard);
+        self.verified_certificates.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     /// Verifica estritamente um certificado `3/5` para `expected_action`, avançando a época

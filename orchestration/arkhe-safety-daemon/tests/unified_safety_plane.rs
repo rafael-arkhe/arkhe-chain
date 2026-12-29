@@ -1304,3 +1304,481 @@ fn local_heartbeat_does_not_clear_watchdog_stage_under_estop() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Guardrail #1 (teste consumidor — falha em HEAD):
+/// Expiração do beacon `LEASH` entre ticks do watchdog DEVE bloquear imediatamente
+/// `ActuatorCommand` e `PreDispatch` (sem janela fail-open), escalando `watchdog_stage`
+/// para `DE_ENERGIZED` e acionando `SafeTorqueOff`.
+#[test]
+fn leash_expiry_between_watchdog_ticks_blocks_actuator_command_and_pre_dispatch() {
+    use arkhe_safety_daemon::watchdog::{
+        sign_leash_beacon, LeashBeaconConfig, LeashBeaconState, DEFAULT_LEASH_BEACON_ID,
+    };
+
+    let dir = unique_temp_dir("arkhe-unified-leash-between-ticks");
+    let uid = current_uid();
+    let cmd_key = SigningKey::from_bytes(&[0xd1u8; 32]);
+    let audit_key = SigningKey::from_bytes(&[0xd2u8; 32]);
+    let leash_key = SigningKey::from_bytes(&[0xd3u8; 32]);
+
+    let (journal, _writer) = AuditJournalHandle::spawn(
+        dir.join("audit.ndjson"),
+        audit_key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("spawn audit journal");
+    let clock = Arc::new(MockMonotonicClock::new(10_000_000_000));
+    let adapter = Arc::new(EtherCatHardwareEStopAdapter::new());
+    let leash_cfg = LeashBeaconConfig::try_new(
+        DEFAULT_LEASH_BEACON_ID,
+        leash_key.verifying_key(),
+        1_000_000_000,
+        true,
+    )
+    .expect("configuração LEASH válida");
+
+    let engine = SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![uid.saturating_add(1)],
+            limits: sample_limits(),
+            initial_joints: vec![],
+            verifying_key: Some(cmd_key.verifying_key()),
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: vec![],
+        },
+        clock.clone(),
+        audit_key,
+        journal,
+    )
+    .expect("SafetyPlaneEngine::new")
+    .with_hardware_driver(adapter.clone())
+    .with_leash_beacon(leash_cfg);
+
+    // Arma o LEASH com TTL de 100 ms e confirma estado nominal.
+    let arm_frame = sign_leash_beacon(
+        DEFAULT_LEASH_BEACON_ID,
+        1,
+        1,
+        100_000_000,
+        false,
+        &leash_key,
+    );
+    assert_eq!(
+        engine.record_leash_beacon(&arm_frame).expect("armar LEASH"),
+        LeashBeaconState::Armed
+    );
+    let (state, level) = engine.tick_watchdog();
+    assert_eq!(state, EStopState::Nominal);
+    assert_eq!(level, arkhe_safety_daemon::watchdog::WatchdogLevel::Healthy);
+
+    // Avança 150 ms (além do TTL de 100 ms do LEASH) e envia apenas Heartbeat local fresco,
+    // SEM chamar tick_watchdog() — simula chegada síncrona entre ticks do watchdog.
+    clock.advance_ms(150);
+    let _ = engine.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::Heartbeat {
+            seq: 1,
+            onchain_update: None,
+        },
+    );
+
+    let mut cmd = ActuatorCommand {
+        joint_id: "left_hip_pitch".into(),
+        torque_nm: 80.0,
+        velocity_rad_s: 1.0,
+        position_rad: 0.1,
+        payload_nonce: 42,
+        auth_token_hex: None,
+    };
+    sign_actuator_cmd(&mut cmd, &cmd_key);
+
+    let act_resp = engine.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::ActuatorCommand { payload: cmd },
+    );
+    assert!(
+        !act_resp.ok,
+        "ActuatorCommand DEVE falhar fechado quando LEASH expira entre ticks: {act_resp:?}"
+    );
+    assert!(!act_resp.allowed);
+    assert!(
+        act_resp.receipt.is_none(),
+        "não deve emitir recibo quando LEASH expirou"
+    );
+    let eval = act_resp
+        .command_evaluation
+        .as_ref()
+        .expect("command_evaluation presente");
+    assert!(!eval.released_to_wbc);
+    assert_eq!(eval.applied_torque_nm, 0.0);
+    assert_eq!(
+        engine.watchdog_stage(),
+        arkhe_gate::WatchdogStage::DeEnergized,
+        "expiração síncrona do LEASH deve escalar watchdog_stage para DeEnergized"
+    );
+    assert!(
+        adapter.is_sto_latched(),
+        "expiração síncrona do LEASH deve acionar SafeTorqueOff no driver de hardware"
+    );
+
+    let pre_resp = engine.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::PreDispatch {
+            intent_digest: "aa".repeat(32),
+            action: "Actuate".into(),
+            principal: "arkhe".into(),
+            policy_digest: None,
+            semantic_payload: None,
+        },
+    );
+    assert!(
+        !pre_resp.ok,
+        "PreDispatch DEVE falhar fechado quando LEASH expirou: {pre_resp:?}"
+    );
+    assert!(!pre_resp.allowed);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Guardrail #1 (teste consumidor — falha em HEAD):
+/// `Heartbeat` local NÃO pode restaurar `watchdog_level`/`watchdog_stage` nem reportar
+/// `allowed = true` / `health_report().ready = true` / `Status.ok = true` quando o `LEASH` expirou.
+#[test]
+fn heartbeat_does_not_clear_watchdog_or_report_ready_when_leash_expired() {
+    use arkhe_safety_daemon::watchdog::{
+        sign_leash_beacon, LeashBeaconConfig, LeashBeaconState, WatchdogLevel,
+        DEFAULT_LEASH_BEACON_ID,
+    };
+
+    let dir = unique_temp_dir("arkhe-unified-hb-leash-expired");
+    let uid = current_uid();
+    let audit_key = SigningKey::from_bytes(&[0xe1u8; 32]);
+    let leash_key = SigningKey::from_bytes(&[0xe2u8; 32]);
+
+    let (journal, _writer) = AuditJournalHandle::spawn(
+        dir.join("audit.ndjson"),
+        audit_key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("spawn audit journal");
+    let clock = Arc::new(MockMonotonicClock::new(20_000_000_000));
+    let leash_cfg = LeashBeaconConfig::try_new(
+        DEFAULT_LEASH_BEACON_ID,
+        leash_key.verifying_key(),
+        1_000_000_000,
+        true,
+    )
+    .expect("configuração LEASH válida");
+
+    let engine = SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![uid.saturating_add(1)],
+            limits: sample_limits(),
+            initial_joints: vec![],
+            verifying_key: None,
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: vec![],
+        },
+        clock.clone(),
+        audit_key,
+        journal,
+    )
+    .expect("SafetyPlaneEngine::new")
+    .with_leash_beacon(leash_cfg);
+
+    let arm_frame = sign_leash_beacon(
+        DEFAULT_LEASH_BEACON_ID,
+        1,
+        1,
+        100_000_000,
+        false,
+        &leash_key,
+    );
+    assert_eq!(
+        engine.record_leash_beacon(&arm_frame).expect("armar LEASH"),
+        LeashBeaconState::Armed
+    );
+    let (state, level) = engine.tick_watchdog();
+    assert_eq!(state, EStopState::Nominal);
+    assert_eq!(level, WatchdogLevel::Healthy);
+    assert!(engine.health_report().ready);
+
+    // Avança além do TTL de 100 ms do LEASH sem chamar tick_watchdog().
+    clock.advance_ms(150);
+
+    let hb_resp = engine.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::Heartbeat {
+            seq: 1,
+            onchain_update: None,
+        },
+    );
+    assert!(
+        !hb_resp.allowed,
+        "Heartbeat não pode reportar allowed=true com LEASH expirado: {hb_resp:?}"
+    );
+
+    let health = engine.health_report();
+    assert!(
+        !health.ready,
+        "health_report() não pode reportar ready=true com LEASH expirado: {health:?}"
+    );
+    assert!(
+        !health
+            .components
+            .get("watchdog")
+            .expect("componente watchdog")
+            .is_ready(),
+        "componente watchdog deve reportar não-pronto quando LEASH expirou"
+    );
+
+    let status_resp = engine.handle_command(uid, None, SafetyIpcCommand::Status);
+    assert!(
+        !status_resp.ok && !status_resp.allowed,
+        "Status não pode reportar nominal/allowed com LEASH expirado: {status_resp:?}"
+    );
+
+    // Após tick_watchdog escalar, um novo Heartbeat não pode limpar watchdog_level nem watchdog_stage.
+    let _ = engine.tick_watchdog();
+    clock.advance_ms(2);
+    let hb_after_tick = engine.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::Heartbeat {
+            seq: 2,
+            onchain_update: None,
+        },
+    );
+    assert!(!hb_after_tick.allowed);
+    assert_ne!(engine.watchdog_level(), WatchdogLevel::Healthy);
+    assert_ne!(engine.watchdog_stage(), arkhe_gate::WatchdogStage::Nominal);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Guardrail #1 (teste consumidor — falha em HEAD):
+/// `QuorumGuardedHardwareEStopDriver::clear_latches_with_quorum` NÃO pode queimar
+/// `last_accepted_epoch` quando `self.inner.clear_latches()` falha transitoriamente;
+/// a mesma época deve poder ser reaplicada assim que o driver subjacente se recuperar.
+#[test]
+fn clear_latches_with_quorum_does_not_burn_epoch_when_inner_driver_fails() {
+    use arkhe_safety_daemon::hardware::{
+        sign_custodian_vote, CustodianAction, CustodianKey, CustodianQuorumCertificate,
+        HardwareStopCommand, PhysicalCustodianQuorum, QuorumGuardedHardwareEStopDriver,
+        PHYSICAL_CUSTODIAN_COUNT,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct FlakyClearDriver {
+        sto_latched: AtomicBool,
+        clear_attempts: AtomicUsize,
+    }
+
+    impl HardwareEStopDriver for FlakyClearDriver {
+        fn command_stop(&self, mode: HardwareStopCommand, _reason: &str) -> Result<(), String> {
+            if mode == HardwareStopCommand::SafeTorqueOff {
+                self.sto_latched.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        fn is_sto_latched(&self) -> bool {
+            self.sto_latched.load(Ordering::Acquire)
+        }
+
+        fn is_quick_stop_latched(&self) -> bool {
+            false
+        }
+
+        fn is_hardware_estop_asserted(&self) -> bool {
+            false
+        }
+
+        fn clear_latches(&self) -> Result<(), String> {
+            let attempt = self.clear_attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                return Err("transient_fsoe_bus_error".into());
+            }
+            self.sto_latched.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let mut custodian_keys = Vec::with_capacity(PHYSICAL_CUSTODIAN_COUNT);
+    let mut custodian_signers = Vec::with_capacity(PHYSICAL_CUSTODIAN_COUNT);
+    for i in 0..PHYSICAL_CUSTODIAN_COUNT {
+        let sk = SigningKey::from_bytes(&[(i as u8) + 0x41; 32]);
+        custodian_keys.push(
+            CustodianKey::new(format!("custodio-{}", i + 1), sk.verifying_key())
+                .expect("custódio válido"),
+        );
+        custodian_signers.push(sk);
+    }
+    let quorum = Arc::new(PhysicalCustodianQuorum::new(custodian_keys).expect("quórum 3/5"));
+    let inner = Arc::new(FlakyClearDriver {
+        sto_latched: AtomicBool::new(false),
+        clear_attempts: AtomicUsize::new(0),
+    });
+    let guarded = QuorumGuardedHardwareEStopDriver::new(inner, quorum.clone());
+
+    guarded
+        .notify_leash_loss("leash_expired")
+        .expect("notify_leash_loss");
+    assert!(guarded.is_sto_latched());
+    assert!(guarded.is_leash_tripped());
+
+    let clear_cert = CustodianQuorumCertificate {
+        action: CustodianAction::ClearHardwareLatch,
+        epoch: 1,
+        reason: "reset_supervisionado_fsoe".into(),
+        votes: [0usize, 1, 2]
+            .into_iter()
+            .map(|idx| {
+                sign_custodian_vote(
+                    format!("custodio-{}", idx + 1),
+                    CustodianAction::ClearHardwareLatch,
+                    1,
+                    "reset_supervisionado_fsoe",
+                    &custodian_signers[idx],
+                )
+            })
+            .collect(),
+    };
+
+    // 1ª tentativa falha no driver interno — NÃO pode queimar a época 1.
+    let first_err = guarded
+        .clear_latches_with_quorum(&clear_cert)
+        .expect_err("falha transitória do driver interno deve retornar erro");
+    assert!(first_err.contains("transient_fsoe_bus_error"));
+    assert_eq!(
+        quorum.last_accepted_epoch().expect("last_accepted_epoch"),
+        0,
+        "época 1 não pode ser queimada quando inner.clear_latches() falha"
+    );
+    assert!(guarded.is_sto_latched());
+    assert!(guarded.is_leash_tripped());
+
+    // 2ª tentativa com o MESMO certificado (época 1) deve ser aceita quando o driver se recupera.
+    let receipt = guarded
+        .clear_latches_with_quorum(&clear_cert)
+        .expect("reaplicação da mesma época deve ser aceita após recuperação do driver");
+    assert_eq!(receipt.epoch, 1);
+    assert_eq!(
+        quorum.last_accepted_epoch().expect("last_accepted_epoch"),
+        1
+    );
+    assert!(!guarded.is_sto_latched());
+    assert!(!guarded.is_leash_tripped());
+}
+
+/// Guardrail #1 (teste consumidor — falha em HEAD):
+/// Validação F0.1 estrita de assinaturas Ed25519 em hexadecimal (exatamente 128 chars `[0-9a-f]`):
+/// tanto `LEASH` quanto `PhysicalCustodianQuorum` devem rejeitar espaços em volta e hex maiúsculo.
+#[test]
+fn leash_and_quorum_reject_non_strict_hex_signatures() {
+    use arkhe_safety_daemon::{
+        hardware::{
+            sign_custodian_vote, CustodianAction, CustodianKey, CustodianQuorumCertificate,
+            CustodianQuorumError, PhysicalCustodianQuorum, PHYSICAL_CUSTODIAN_COUNT,
+        },
+        watchdog::{
+            sign_leash_beacon, LeashBeaconConfig, LeashBeaconError, LeashBeaconState,
+            LeashBeaconWatchdog, DEFAULT_LEASH_BEACON_ID,
+        },
+    };
+
+    // 1. LEASH beacon rejeita hex maiúsculo e espaços em volta.
+    let leash_sk = SigningKey::from_bytes(&[0xf1u8; 32]);
+    let cfg = LeashBeaconConfig::new(leash_sk.verifying_key());
+    let mut leash = LeashBeaconWatchdog::new(1_000_000_000, cfg);
+    let valid_frame =
+        sign_leash_beacon(DEFAULT_LEASH_BEACON_ID, 1, 1, 500_000_000, false, &leash_sk);
+
+    let mut upper_frame = valid_frame.clone();
+    upper_frame.signature_hex = valid_frame.signature_hex.to_ascii_uppercase();
+    assert_eq!(
+        leash.record_beacon(1_000_000_000, &upper_frame),
+        Err(LeashBeaconError::InvalidSignature),
+        "LEASH deve rejeitar assinatura hex em maiúsculas"
+    );
+
+    let mut padded_frame = valid_frame.clone();
+    padded_frame.signature_hex = format!(" {} ", valid_frame.signature_hex);
+    assert_eq!(
+        leash.record_beacon(1_000_000_000, &padded_frame),
+        Err(LeashBeaconError::InvalidSignature),
+        "LEASH deve rejeitar assinatura hex com espaços em volta"
+    );
+
+    assert_eq!(
+        leash.record_beacon(1_000_000_000, &valid_frame),
+        Ok(LeashBeaconState::Armed),
+        "LEASH deve aceitar assinatura hex minúscula canônica de 128 chars"
+    );
+
+    // 2. Quórum 3/5 rejeita hex maiúsculo e espaços em volta.
+    let mut custodian_keys = Vec::with_capacity(PHYSICAL_CUSTODIAN_COUNT);
+    let mut custodian_signers = Vec::with_capacity(PHYSICAL_CUSTODIAN_COUNT);
+    for i in 0..PHYSICAL_CUSTODIAN_COUNT {
+        let sk = SigningKey::from_bytes(&[(i as u8) + 0x51; 32]);
+        custodian_keys.push(
+            CustodianKey::new(format!("custodio-{}", i + 1), sk.verifying_key())
+                .expect("custódio válido"),
+        );
+        custodian_signers.push(sk);
+    }
+    let quorum = PhysicalCustodianQuorum::new(custodian_keys).expect("quórum 3/5");
+
+    let valid_cert = CustodianQuorumCertificate {
+        action: CustodianAction::ClearHardwareLatch,
+        epoch: 1,
+        reason: "validacao_hex_estrito".into(),
+        votes: [0usize, 1, 2]
+            .into_iter()
+            .map(|idx| {
+                sign_custodian_vote(
+                    format!("custodio-{}", idx + 1),
+                    CustodianAction::ClearHardwareLatch,
+                    1,
+                    "validacao_hex_estrito",
+                    &custodian_signers[idx],
+                )
+            })
+            .collect(),
+    };
+
+    let mut upper_cert = valid_cert.clone();
+    upper_cert.votes[0].signature_hex = valid_cert.votes[0].signature_hex.to_ascii_uppercase();
+    assert!(
+        matches!(
+            quorum.verify_certificate(&upper_cert, CustodianAction::ClearHardwareLatch),
+            Err(CustodianQuorumError::InvalidSignature { .. })
+        ),
+        "quórum 3/5 deve rejeitar assinatura hex em maiúsculas"
+    );
+
+    let mut padded_cert = valid_cert.clone();
+    padded_cert.votes[1].signature_hex = format!("  {}\n", valid_cert.votes[1].signature_hex);
+    assert!(
+        matches!(
+            quorum.verify_certificate(&padded_cert, CustodianAction::ClearHardwareLatch),
+            Err(CustodianQuorumError::InvalidSignature { .. })
+        ),
+        "quórum 3/5 deve rejeitar assinatura hex com espaços em volta"
+    );
+
+    let receipt = quorum
+        .verify_certificate(&valid_cert, CustodianAction::ClearHardwareLatch)
+        .expect("quórum 3/5 deve aceitar assinatura hex minúscula canônica de 128 chars");
+    assert_eq!(receipt.epoch, 1);
+}
