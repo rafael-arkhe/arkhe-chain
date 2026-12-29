@@ -8,6 +8,10 @@ const {
   loadWasmVerifier,
   WasmVerifierUnavailableError,
 } = require("../dist/utils/wasm.js");
+const {
+  parseStrictJsonF01,
+  DuplicateJsonKeyError,
+} = require("../dist/utils/strict-json.js");
 const { verifyAfirTool } = require("../dist/tools/verify-afir.js");
 
 const SAMPLE_RECEIPT = JSON.stringify({
@@ -103,4 +107,78 @@ test("verifyAfirTool delega ao verificador WASM e aplica veredito criptográfico
     wasmVerifier: acceptingWasm,
   });
   assert.deepEqual(accepted, { valid: true });
+});
+
+test("parseStrictJsonF01 rejeita chaves duplicadas em qualquer profundidade e aceita JSON válido", () => {
+  assert.deepEqual(
+    parseStrictJsonF01('{"a":1,"b":[{"a":2},{"a":3}],"c":{"a":"a"}}'),
+    { a: 1, b: [{ a: 2 }, { a: 3 }], c: { a: "a" } }
+  );
+
+  // Chave duplicada na raiz
+  assert.throws(
+    () => parseStrictJsonF01('{"a":1,"a":2}'),
+    (err) => err instanceof DuplicateJsonKeyError && err.key === "a"
+  );
+
+  // Chave duplicada em objeto aninhado dentro de array
+  assert.throws(
+    () => parseStrictJsonF01('{"items":[{"k":1,"k":2}]}'),
+    (err) => err instanceof DuplicateJsonKeyError && err.key === "k"
+  );
+
+  // Chave duplicada equivalente após decodificação de escape Unicode
+  assert.throws(
+    () => parseStrictJsonF01('{"session_id":"x","\\u0073ession_id":"y"}'),
+    (err) => err instanceof DuplicateJsonKeyError && err.key === "session_id"
+  );
+});
+
+test("verifyAfirTool rejeita fail-closed chaves JSON duplicadas em receiptJson, trustedKeysJson e veredito WASM (F0.1)", async () => {
+  let wasmCalled = false;
+  const acceptingWasm = {
+    verify_bundle_json: () => JSON.stringify({ overall_valid: false }),
+    verify_afir_receipt_json: () => {
+      wasmCalled = true;
+      return JSON.stringify({ valid: true });
+    },
+  };
+
+  // 1. Chave duplicada em receiptJson (nível raiz e aninhado)
+  const dupReceiptRoot = SAMPLE_RECEIPT.replace(
+    '"session_id":"sess-forged-01"',
+    '"session_id":"sess-evil","session_id":"sess-forged-01"'
+  );
+  const resDupReceipt = await verifyAfirTool(dupReceiptRoot, {
+    trustedKeys: SAMPLE_TRUSTED_KEYS,
+    wasmVerifier: acceptingWasm,
+  });
+  assert.equal(resDupReceipt.valid, false);
+  assert.match(resDupReceipt.error ?? "", /duplicada/i);
+  assert.equal(wasmCalled, false, "WASM não deve ser invocado com receiptJson contendo chave duplicada");
+
+  // 2. Chave duplicada em trustedKeysJson (dentro de objeto de array)
+  const dupTrustedKeysJson = JSON.stringify(SAMPLE_TRUSTED_KEYS).replace(
+    '"key_bytes":[',
+    '"key_bytes":[0],"key_bytes":['
+  );
+  const resDupKeys = await verifyAfirTool(SAMPLE_RECEIPT, {
+    trustedKeysJson: dupTrustedKeysJson,
+    wasmVerifier: acceptingWasm,
+  });
+  assert.equal(resDupKeys.valid, false);
+  assert.match(resDupKeys.error ?? "", /duplicada/i);
+  assert.equal(wasmCalled, false, "WASM não deve ser invocado com trustedKeysJson contendo chave duplicada");
+
+  // 3. Chave duplicada no veredito retornado pelo módulo WASM
+  const dupVerdictWasm = {
+    verify_bundle_json: () => JSON.stringify({ overall_valid: false }),
+    verify_afir_receipt_json: () => '{"valid":false,"valid":true}',
+  };
+  const resDupVerdict = await verifyAfirTool(SAMPLE_RECEIPT, {
+    trustedKeys: SAMPLE_TRUSTED_KEYS,
+    wasmVerifier: dupVerdictWasm,
+  });
+  assert.equal(resDupVerdict.valid, false);
+  assert.match(resDupVerdict.error ?? "", /duplicada/i);
 });
