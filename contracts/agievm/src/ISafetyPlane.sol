@@ -395,3 +395,74 @@ interface ISafetyPlaneV4 is ISafetyPlaneV3 {
     /// @notice Retorna a sequência efetiva de endereços que aprovaram `proposalHash`.
     function getEpQuorumApprovalOrder(bytes32 proposalHash) external view returns (address[] memory);
 }
+
+/// @title ISafetyPlaneV5
+/// @notice Extensão retrocompatível de `ISafetyPlaneV4` com ancoragem on-chain de prova
+///         `LEASH full-chain` (`R-I36`) e metadados do bound `Zombie` (`R-I37`) para solicitações
+///         `EP-QUORUM` de risco `CRITICAL`.
+interface ISafetyPlaneV5 is ISafetyPlaneV4 {
+    /// @notice Prova on-chain de cadeia completa de beacons `LEASH` (`R-I36`).
+    struct LeashFullChainProof {
+        bytes32 rootBeaconHash;
+        bytes32 tipBeaconHash;
+        bytes32 chainCommitmentHash;
+        uint64 chainDepth;
+        uint64 leashEpoch;
+        uint64 attestedAt;
+        uint64 expiresAt;
+        bool fullChainVerified;
+    }
+
+    /// @notice Metadados on-chain do envelope de contenção `Zombie` (`R-I37`).
+    struct ZombieBoundMetadata {
+        uint64 maxZombieTtlSecs;
+        uint32 observedZombieCount;
+        uint32 maxZombieProcesses;
+        bytes32 boundCommitmentHash;
+        bool failClosedReaperArmed;
+    }
+
+    /// @notice Registro ancorado de `LEASH full-chain` (`R-I36`) e `Zombie` bound (`R-I37`) por proposta.
+    struct EpQuorumLeashZombieAnchor {
+        bool anchored;
+        bool revoked;
+        LeashFullChainProof leashProof;
+        ZombieBoundMetadata zombieBound;
+        address anchoredBy;
+        uint64 anchoredAt;
+    }
+
+    /// @notice Emitido quando a exigência de `LEASH full-chain` e bound `Zombie` em `CRITICAL` é alternada.
+    event EpQuorumLeashEnforcedUpdated(bool enforced);
+
+    /// @notice Emitido quando uma prova `LEASH full-chain` (`R-I36`) e metadados `Zombie` (`R-I37`) são ancorados.
+    event EpQuorumLeashZombieAnchored(
+        bytes32 indexed proposalHash,
+        bytes32 indexed chainCommitmentHash,
+        bytes32 indexed boundCommitmentHash,
+        uint64 leashEpoch,
+        uint64 expiresAt,
+        uint64 maxZombieTtlSecs,
+        address actor
+    );
+
+    /// @notice Emitido quando a ancoragem `LEASH`/`Zombie` de uma proposta é revogada em modo fail-closed.
+    event EpQuorumLeashZombieRevoked(bytes32 indexed proposalHash, address indexed actor, bytes32 reasonCode);
+
+    /// @notice Retorna verdadeiro quando o `SafetyPlane` exige prova `LEASH full-chain` (`R-I36`) e
+    ///         metadados `Zombie` (`R-I37`) para solicitações `EP-QUORUM` de risco `CRITICAL`.
+    function epQuorumLeashEnforced() external view returns (bool);
+
+    /// @notice Ancora a prova `LEASH full-chain` (`R-I36`) e os metadados `Zombie` (`R-I37`) de `proposalHash`.
+    function anchorEpQuorumLeashAndZombie(
+        bytes32 proposalHash,
+        LeashFullChainProof calldata leashProof,
+        ZombieBoundMetadata calldata zombieBound
+    ) external;
+
+    /// @notice Revoga imediatamente em modo fail-closed a ancoragem `LEASH`/`Zombie` de `proposalHash`.
+    function revokeEpQuorumLeashAnchor(bytes32 proposalHash, bytes32 reasonCode) external;
+
+    /// @notice Retorna o estado completo da ancoragem `LEASH full-chain` e `Zombie` bound para `proposalHash`.
+    function getEpQuorumLeashZombieAnchor(bytes32 proposalHash) external view returns (EpQuorumLeashZombieAnchor memory);
+}
