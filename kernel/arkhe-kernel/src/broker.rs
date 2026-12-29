@@ -704,20 +704,23 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         let op_hex = intent.operation_id().to_hex();
         let token = warden.check_address(tool_address, grant_id, &op_hex, now_secs)?;
         warden.verify_call_token(Some(&token), tool_address, &op_hex, now_secs)?;
-        // R-I35: verificação fail-closed da status-list imediatamente antes da execução da tool.
-        if let Some(status_list) = &self.revocation_status_list {
-            match status_list.is_revoked(grant_id, now_secs) {
-                Ok(true) => {
-                    return Err(crate::warden::WardenError::GrantPermanentlyRevoked {
-                        grant_id: grant_id.to_string(),
-                    });
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    return Err(crate::warden::WardenError::DispatchExecutionFailed {
-                        reason: err.to_string(),
-                    });
-                }
+        // R-I35: verificação obrigatória fail-closed da status-list imediatamente antes da execução da tool.
+        let status_list = self.revocation_status_list.as_ref().ok_or_else(|| {
+            crate::warden::WardenError::StatusListUnavailable {
+                reason: "status-list de revogação não configurada no CapabilityBroker".to_string(),
+            }
+        })?;
+        match status_list.is_revoked(grant_id, now_secs) {
+            Ok(true) => {
+                return Err(crate::warden::WardenError::GrantPermanentlyRevoked {
+                    grant_id: grant_id.to_string(),
+                });
+            }
+            Ok(false) => {}
+            Err(err) => {
+                return Err(crate::warden::WardenError::StatusListUnavailable {
+                    reason: err.to_string(),
+                });
             }
         }
         let receipt = self
@@ -747,20 +750,23 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         })?;
         let op_hex = intent.operation_id().to_hex();
         warden.verify_call_token(Some(token), tool_address, &op_hex, now_secs)?;
-        // R-I35: verificação fail-closed da status-list imediatamente antes da execução da tool.
-        if let Some(status_list) = &self.revocation_status_list {
-            match status_list.is_revoked(&token.claims.grant_id, now_secs) {
-                Ok(true) => {
-                    return Err(crate::warden::WardenError::GrantPermanentlyRevoked {
-                        grant_id: token.claims.grant_id.clone(),
-                    });
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    return Err(crate::warden::WardenError::DispatchExecutionFailed {
-                        reason: err.to_string(),
-                    });
-                }
+        // R-I35: verificação obrigatória fail-closed da status-list imediatamente antes da execução da tool.
+        let status_list = self.revocation_status_list.as_ref().ok_or_else(|| {
+            crate::warden::WardenError::StatusListUnavailable {
+                reason: "status-list de revogação não configurada no CapabilityBroker".to_string(),
+            }
+        })?;
+        match status_list.is_revoked(&token.claims.grant_id, now_secs) {
+            Ok(true) => {
+                return Err(crate::warden::WardenError::GrantPermanentlyRevoked {
+                    grant_id: token.claims.grant_id.clone(),
+                });
+            }
+            Ok(false) => {}
+            Err(err) => {
+                return Err(crate::warden::WardenError::StatusListUnavailable {
+                    reason: err.to_string(),
+                });
             }
         }
         self.executor
