@@ -1275,6 +1275,10 @@ def verify_release_manifest_checksums(
     )
 
 
+_STRICT_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+_STRICT_HEX_ANY_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
+
+
 def decode_strict_hex(
     value: object,
     *,
@@ -1283,4 +1287,33 @@ def decode_strict_hex(
     allow_empty: bool = False,
 ) -> bytes:
     """Decodifica string hexadecimal estrita sem espaços em branco (stdlib pura, fail-closed)."""
-    raise NotImplementedError("decode_strict_hex ainda não implementado")
+    if expected_bytes is not None and (
+        isinstance(expected_bytes, bool)
+        or not isinstance(expected_bytes, int)
+        or expected_bytes < 0
+    ):
+        raise ValueError(f"expected_bytes deve ser inteiro >= 0 (recebido {expected_bytes!r})")
+    if not isinstance(value, str):
+        raise ValueError(f"Valor hexadecimal deve ser str (recebido {type(value).__name__})")
+    if len(value) == 0:
+        if not allow_empty:
+            raise ValueError("String hexadecimal vazia não permitida")
+        if expected_bytes is not None and expected_bytes != 0:
+            raise ValueError(
+                f"String hexadecimal vazia não corresponde a expected_bytes={expected_bytes}"
+            )
+        return b""
+    if len(value) % 2 != 0:
+        raise ValueError(f"String hexadecimal deve ter comprimento par (recebido {len(value)})")
+    if expected_bytes is not None and len(value) != expected_bytes * 2:
+        raise ValueError(
+            f"String hexadecimal deve ter exatamente {expected_bytes * 2} caracteres "
+            f"({expected_bytes} bytes), recebido {len(value)}"
+        )
+    allowed_chars = _STRICT_HEX_LOWER_CHARS if require_lowercase else _STRICT_HEX_ANY_CHARS
+    if any(ch not in allowed_chars for ch in value):
+        raise ValueError(
+            "String hexadecimal contém caractere inválido (espaços em branco, prefixos ou "
+            "maiúsculas não permitidas são rejeitados fail-closed)"
+        )
+    return bytes.fromhex(value)
