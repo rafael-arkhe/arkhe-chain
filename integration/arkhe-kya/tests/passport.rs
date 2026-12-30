@@ -117,6 +117,18 @@ fn parser_rejects_unknown_duplicate_and_oversized_json() {
     );
     assert_eq!(
         verify(
+            &json.replacen(
+                "\"issued_at\":1100",
+                "\"issued_at\":1100,\"\\u0069ssued_at\":1100",
+                1
+            ),
+            &c
+        )
+        .unwrap_err(),
+        "INVALID_PASSPORT"
+    );
+    assert_eq!(
+        verify(
             &json.replacen("\"mandate\":", "\"mandate\":null,\"mandate\":", 1),
             &c
         )
@@ -134,6 +146,22 @@ fn parser_rejects_unknown_duplicate_and_oversized_json() {
     assert_eq!(
         verify(&" ".repeat(32769), &c).unwrap_err(),
         "INPUT_TOO_LARGE"
+    );
+    assert_eq!(
+        verify(&format!("\u{FEFF}{json}"), &c).unwrap_err(),
+        "INVALID_PASSPORT"
+    );
+    assert_eq!(
+        verify(&json, &format!("\u{FEFF}{c}")).unwrap_err(),
+        "INVALID_CONTEXT"
+    );
+    assert_eq!(
+        verify(&format!("{json} {{}}"), &c).unwrap_err(),
+        "INVALID_PASSPORT"
+    );
+    assert_eq!(
+        verify(&json, &format!("{c} {{}}")).unwrap_err(),
+        "INVALID_CONTEXT"
     );
 }
 

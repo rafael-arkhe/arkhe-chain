@@ -334,41 +334,47 @@ impl RtFrameShm {
         self.producer_ticket.load(Ordering::Acquire)
     }
 
-    /// Enfileira um quadro de forma lock-free (CAS Vyukov bounded MPMC) retornando o ticket
-    /// monotônico atribuído (`>= 1`), ou [`RtFrameShmError::Full`] caso o ring-buffer esteja
-    /// saturado.
+    /// Enfileira um quadro de forma estritamente não-bloqueante (*bounded lock-free*, CAS Vyukov
+    /// bounded MPMC), retornando o ticket monotônico atribuído (`>= 1`).
+    ///
+    /// Quando o ring-buffer estiver saturado (`RT_FRAME_SHM_SLOT_COUNT` slots pendentes
+    /// ainda não drenados), retorna imediatamente `Err(RtFrameShmError::Full { capacity: RT_FRAME_SHM_SLOT_COUNT })`
+    /// sem avançar `producer_ticket`.
     pub fn enqueue_lock_free(
         &self,
         kind: RtFrameKind,
         payload: &[u8; RT_FRAME_PAYLOAD_BYTES],
     ) -> Result<u64, RtFrameShmError> {
         let mut pos = self.producer_ticket.load(Ordering::Relaxed);
-        let slot = loop {
+        let (slot, ticket) = loop {
             let idx = (pos as usize) & (RT_FRAME_SHM_SLOT_COUNT - 1);
             let slot = &self.slots[idx];
             let seq = slot.sequence.load(Ordering::Acquire);
             let diff = seq.wrapping_sub(pos) as i64;
             if diff == 0 {
+                let next = pos.wrapping_add(1);
                 match self.producer_ticket.compare_exchange_weak(
                     pos,
-                    pos.wrapping_add(1),
+                    next,
                     Ordering::AcqRel,
                     Ordering::Relaxed,
                 ) {
-                    Ok(_) => break slot,
-                    Err(actual) => pos = actual,
+                    Ok(_) => break (slot, next),
+                    Err(next_pos) => {
+                        pos = next_pos;
+                        std::hint::spin_loop();
+                    }
                 }
             } else if diff < 0 {
                 return Err(RtFrameShmError::Full {
                     capacity: RT_FRAME_SHM_SLOT_COUNT,
                 });
             } else {
-                pos = self.producer_ticket.load(Ordering::Relaxed);
                 std::hint::spin_loop();
+                pos = self.producer_ticket.load(Ordering::Relaxed);
             }
         };
 
-        let ticket = pos.wrapping_add(1);
         slot.state.store(RT_SLOT_WRITING, Ordering::Relaxed);
         slot.write_payload(payload);
         slot.ticket.store(ticket, Ordering::Relaxed);
@@ -378,11 +384,13 @@ impl RtFrameShm {
         Ok(ticket)
     }
 
-    fn drain_ready_inner(
+    /// Drena todos os quadros prontos em ordem contígua de ticket para o lote do líder,
+    /// falhando fechado (`Err(RtFrameShmError::Corrupted(_))`) caso algum slot contenha
+    /// discriminante `RtFrameKind` inválido.
+    pub fn drain_ready_into(
         &self,
         out: &mut Vec<RtFrameRecord>,
         max_items: usize,
-        fail_on_invalid_kind: bool,
     ) -> Result<u64, RtFrameShmError> {
         let mut next_pos = self.consumer_ticket.load(Ordering::Relaxed);
         let limit = max_items.min(RT_FRAME_SHM_SLOT_COUNT);
@@ -410,14 +418,13 @@ impl RtFrameShm {
             let raw_kind = slot.kind.load(Ordering::Relaxed);
             let kind = match RtFrameKind::from_u8(raw_kind) {
                 Some(kind) => kind,
-                None if fail_on_invalid_kind => {
+                None => {
                     self.consumer_ticket.store(next_pos, Ordering::Release);
                     return Err(RtFrameShmError::Corrupted(format!(
-                        "tipo de quadro inválido em RtFrameShm no ticket {}: raw_kind={raw_kind}",
+                        "tipo de quadro inválido em RtFrameShm no slot {idx} (ticket {}): raw_kind={raw_kind}",
                         next_pos + 1
                     )));
                 }
-                None => RtFrameKind::NonceReserveSync,
             };
 
             slot.state.store(RT_SLOT_CONSUMING, Ordering::Relaxed);
@@ -439,6 +446,8 @@ impl RtFrameShm {
         Ok(next_pos)
     }
 
+    /// Alias explícito fail-closed para [`Self::drain_ready_into`].
+    ///
     /// Drena todos os quadros prontos em ordem contígua de ticket para o lote do líder,
     /// falhando fechado com [`RtFrameShmError::Corrupted`] caso algum slot apresente
     /// `RtFrameKind` inválido.
@@ -447,16 +456,7 @@ impl RtFrameShm {
         out: &mut Vec<RtFrameRecord>,
         max_items: usize,
     ) -> Result<u64, RtFrameShmError> {
-        self.drain_ready_inner(out, max_items, true)
-    }
-
-    /// Drena todos os quadros prontos em ordem contígua de ticket para o lote do líder.
-    #[deprecated(
-        note = "use `try_drain_ready_into` para falhar fechado em caso de `RtFrameKind` corrompido"
-    )]
-    pub fn drain_ready_into(&self, out: &mut Vec<RtFrameRecord>, max_items: usize) -> u64 {
-        self.drain_ready_inner(out, max_items, false)
-            .unwrap_or_else(|_| self.consumer_ticket.load(Ordering::Acquire))
+        self.drain_ready_into(out, max_items)
     }
 
     /// Publica o avanço do último ticket durável (`completed_ticket`) para liberar seguidores.
@@ -620,5 +620,71 @@ mod tests {
             .expect_err("slot corrompido não deve ser silenciosamente pulado");
         assert!(matches!(second_err, RtFrameShmError::Corrupted(_)));
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn enqueue_lock_free_returns_full_without_advancing_ticket_when_ring_saturated() {
+        let ring = RtFrameShm::new_in_memory();
+        let payload = [0xA5u8; RT_FRAME_PAYLOAD_BYTES];
+
+        for expected_ticket in 1..=(RT_FRAME_SHM_SLOT_COUNT as u64) {
+            let ticket = ring
+                .enqueue_lock_free(RtFrameKind::ControlCycleFrame, &payload)
+                .expect("enfileiramento até a capacidade do ring-buffer deve suceder");
+            assert_eq!(ticket, expected_ticket);
+        }
+        assert_eq!(ring.issued_ticket(), RT_FRAME_SHM_SLOT_COUNT as u64);
+
+        let err = ring
+            .enqueue_lock_free(RtFrameKind::ControlCycleFrame, &payload)
+            .expect_err("16.385ª chamada deve retornar Full sem travar");
+        assert_eq!(
+            err,
+            RtFrameShmError::Full {
+                capacity: RT_FRAME_SHM_SLOT_COUNT
+            }
+        );
+        assert_eq!(
+            ring.issued_ticket(),
+            RT_FRAME_SHM_SLOT_COUNT as u64,
+            "producer_ticket não pode avançar quando o ring-buffer está saturado"
+        );
+
+        let mut drained = Vec::with_capacity(64);
+        let last_ticket = ring
+            .drain_ready_into(&mut drained, 64)
+            .expect("drenagem de quadros válidos deve suceder");
+        assert_eq!(drained.len(), 64);
+        assert_eq!(last_ticket, 64);
+
+        let next_ticket = ring
+            .enqueue_lock_free(RtFrameKind::NonceCompleteDeferred, &payload)
+            .expect("re-enfileiramento após drenagem deve suceder");
+        assert_eq!(next_ticket, (RT_FRAME_SHM_SLOT_COUNT as u64) + 1);
+        assert_eq!(ring.issued_ticket(), (RT_FRAME_SHM_SLOT_COUNT as u64) + 1);
+    }
+
+    #[test]
+    fn drain_ready_into_rejects_corrupted_frame_kind_fail_closed() {
+        let ring = RtFrameShm::new_in_memory();
+        let payload = [0x5Au8; RT_FRAME_PAYLOAD_BYTES];
+
+        let ticket = ring
+            .enqueue_lock_free(RtFrameKind::NonceReserveSync, &payload)
+            .expect("enfileiramento inicial deve suceder");
+        assert_eq!(ticket, 1);
+
+        // Corrompe o discriminante kind do slot 0 para um valor inválido (0xFF).
+        ring.slots[0].kind.store(0xFF, Ordering::Release);
+
+        let mut drained = Vec::with_capacity(16);
+        let err = ring
+            .drain_ready_into(&mut drained, 16)
+            .expect_err("discriminante kind corrompido deve falhar fechado com Corrupted");
+        assert!(
+            matches!(err, RtFrameShmError::Corrupted(ref msg) if msg.contains("slot 0") && msg.contains("255")),
+            "erro inesperado para kind corrompido: {err:?}"
+        );
+        assert!(drained.is_empty());
     }
 }

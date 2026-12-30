@@ -383,6 +383,66 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(summary["second_release"], "deny")
         self.assertNotIn("Synthetic reference", (output / "receipts.json").read_text())
 
+    def test_string_and_bytes_rejected_for_id_lists(self):
+        self.denied(
+            lambda: self.gateway.prepare("g1", self.scope, "AB", ["A"]),  # type: ignore[arg-type]
+            "context_outside_candidates_or_invalid",
+        )
+        self.denied(
+            lambda: self.gateway.prepare("g1", self.scope, ["A", "B"], "A"),  # type: ignore[arg-type]
+            "context_outside_candidates_or_invalid",
+        )
+        self.denied(
+            lambda: self.gateway.prepare("g1", self.scope, b"AB", ["A"]),  # type: ignore[arg-type]
+            "context_outside_candidates_or_invalid",
+        )
+        self.prepared(["A", "B"])
+        self.denied(
+            lambda: self.gateway.complete("g1", self.scope, "PRIVATE-ANSWER", "A"),  # type: ignore[arg-type]
+            "invalid_answer",
+        )
+        self.denied(
+            lambda: self.gateway.complete("g1", self.scope, "PRIVATE-ANSWER", b"A"),  # type: ignore[arg-type]
+            "invalid_answer",
+        )
+
+    def test_duplicate_and_blank_citations_rejected(self):
+        self.prepared(["A", "B"])
+        self.denied(
+            lambda: self.gateway.complete("g1", self.scope, "PRIVATE-ANSWER", ["A", "A"]),
+            "invalid_answer",
+        )
+        self.denied(
+            lambda: self.gateway.complete("g1", self.scope, "PRIVATE-ANSWER", ["   "]),
+            "invalid_answer",
+        )
+
+    def test_whitespace_ids_and_invalid_content_rejected(self):
+        for source_id, tenant, version, content in (
+            ("   ", "tenant", "v1", b"data"),
+            ("D", "   ", "v1", b"data"),
+            ("D", "tenant", "   ", b"data"),
+            ("D", "tenant", "v1", "not-bytes"),
+            ("D", "tenant", "v1", b""),
+        ):
+            with self.subTest(source_id=source_id, tenant=tenant, version=version, content=content):
+                self.denied(
+                    lambda: self.gateway.add_source(source_id, tenant, version, content),  # type: ignore[arg-type]
+                    "invalid_source",
+                )
+        self.denied(
+            lambda: self.gateway.prepare("   ", self.scope, ["A"], ["A"]),
+            "context_outside_candidates_or_invalid",
+        )
+        self.denied(
+            lambda: self.gateway.prepare("g1", self.scope, ["A", "   "], ["A"]),
+            "context_outside_candidates_or_invalid",
+        )
+        self.denied(
+            lambda: self.gateway.prepare("g1", self.scope, ["A"], ["   "]),
+            "context_outside_candidates_or_invalid",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
