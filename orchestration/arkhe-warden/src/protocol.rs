@@ -9,7 +9,10 @@
 
 use arkhe_safety_protocol::{decode_json_line, encode_json_line};
 use async_trait::async_trait;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -31,6 +34,24 @@ pub const CODE_STORE_UNAVAILABLE: &str = "STORE_UNAVAILABLE";
 pub const CODE_WORKER_CANNOT_REPORT_UNKNOWN: &str = "WORKER_CANNOT_REPORT_UNKNOWN";
 pub const CODE_ZOMBIE_BOUND_EXCEEDED: &str = "ZOMBIE_BOUND_EXCEEDED";
 pub const CODE_NON_OPERATOR_AUTHORITY_REQUIRED: &str = "NON_OPERATOR_AUTHORITY_REQUIRED";
+pub const CODE_INVALID_ORDER_SIGNATURE: &str = "INVALID_ORDER_SIGNATURE";
+pub const CODE_STALE_ORDER: &str = "STALE_ORDER";
+pub const CODE_FUTURE_ORDER_TIMESTAMP: &str = "FUTURE_ORDER_TIMESTAMP";
+pub const CODE_REPLAYED_ORDER: &str = "REPLAYED_ORDER";
+pub const CODE_UNAUTHORIZED_ISSUER: &str = "UNAUTHORIZED_ISSUER";
+pub const CODE_INVALID_ORDER_PAYLOAD: &str = "INVALID_ORDER_PAYLOAD";
+
+/// Separação de domínio criptográfico para assinatura Ed25519 de ordens Warden (W1).
+pub const WARDEN_ORDER_DOMAIN: &[u8] = b"ARKHE:WARDEN:ORDER:v1\0";
+
+/// Janela máxima padrão de frescor de ordens Warden (em segundos).
+pub const DEFAULT_ORDER_MAX_AGE_SECS: u64 = 60;
+
+/// Tolerância máxima padrão de clock skew para timestamps (em segundos).
+pub const DEFAULT_MAX_CLOCK_SKEW_SECS: u64 = 5;
+
+/// Endereço coringa que representa o latch global do Warden.
+pub const WARDEN_GLOBAL_ADDRESS: &str = "*";
 
 /// Os 7 tipos canônicos de outcome de kill-hook conforme RED-ARKHE v4.2 (`R-I38`).
 ///
@@ -199,14 +220,272 @@ impl AuthorityRole {
     }
 }
 
-/// Ordem tipada de reset de latch no protocolo IPC do Warden (`R-I40`).
+/// Tipo de ordem operacional aceita pelo subsistema Warden (W1/W2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WardenOrderKind {
+    /// Trava (latch) o endereço alvo e revoga permanentemente os grants listados.
+    LatchAndRevoke,
+    /// Revoga permanentemente os grants listados sem travar o endereço.
+    RevokeGrant,
+    /// Limpa apenas o latch operacional do endereço alvo; NUNCA restaura grants revogados (`R-I28`).
+    ResetLatch,
+}
+
+/// Corpo canônico de uma ordem Warden assinada em Ed25519.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WardenOrderPayload {
+    pub order_id: String,
+    pub issuer: String,
+    pub kind: WardenOrderKind,
+    pub target_address: String,
+    pub revoke_grant_ids: Vec<String>,
+    pub reason: String,
+    pub issued_at: u64,
+    pub ttl_secs: u64,
+    #[serde(default)]
+    pub authority_role: Option<AuthorityRole>,
+}
+
+impl WardenOrderPayload {
+    /// Serialização canônica com separação de domínio para assinatura e verificação Ed25519.
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, WardenError> {
+        let mut out = WARDEN_ORDER_DOMAIN.to_vec();
+        let body = serde_json::to_vec(self).map_err(|e| WardenError::InvalidOrderPayload {
+            reason: format!("falha ao serializar payload da ordem: {e}"),
+        })?;
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+}
+
+/// Ordem tipada de reset de latch em W2 com papel explícito de autoridade (`R-I40`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResetLatchOrder {
     pub order_id: String,
+    pub issuer: String,
     pub target_address: String,
     pub role: AuthorityRole,
     pub reason: String,
+    pub issued_at: u64,
+    pub ttl_secs: u64,
+}
+
+impl ResetLatchOrder {
+    /// Converte a ordem tipada de reset em [`WardenOrderPayload`] para assinatura Ed25519 em W1.
+    pub fn to_order_payload(&self) -> WardenOrderPayload {
+        WardenOrderPayload {
+            order_id: self.order_id.clone(),
+            issuer: self.issuer.clone(),
+            kind: WardenOrderKind::ResetLatch,
+            target_address: self.target_address.clone(),
+            revoke_grant_ids: Vec::new(),
+            reason: self.reason.clone(),
+            issued_at: self.issued_at,
+            ttl_secs: self.ttl_secs,
+            authority_role: Some(self.role),
+        }
+    }
+
+    /// Assina a ordem de reset de latch com a chave Ed25519 do emissor autorizado.
+    pub fn sign(&self, signing_key: &SigningKey) -> Result<SignedWardenOrder, WardenError> {
+        SignedWardenOrder::sign(self.to_order_payload(), signing_key)
+    }
+}
+
+/// Ordem Warden assinada em Ed25519 pronta para validação em W1 e transporte IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedWardenOrder {
+    pub payload: WardenOrderPayload,
+    pub signature_hex: String,
+}
+
+impl SignedWardenOrder {
+    /// Assina uma ordem Warden com a chave Ed25519 do emissor autorizado.
+    pub fn sign(
+        payload: WardenOrderPayload,
+        signing_key: &SigningKey,
+    ) -> Result<Self, WardenError> {
+        let bytes = payload.canonical_signing_bytes()?;
+        let sig: Signature = signing_key.sign(&bytes);
+        Ok(Self {
+            payload,
+            signature_hex: hex::encode(sig.to_bytes()),
+        })
+    }
+}
+
+/// Ordem Warden já autenticada e validada por [`WardenOrderValidator`] (W1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedWardenOrder {
+    payload: WardenOrderPayload,
+    order_digest: [u8; 32],
+}
+
+impl ValidatedWardenOrder {
+    pub fn payload(&self) -> &WardenOrderPayload {
+        &self.payload
+    }
+
+    pub fn order_digest(&self) -> [u8; 32] {
+        self.order_digest
+    }
+}
+
+/// Contrato W1: valida assinatura Ed25519, autorização do emissor, frescor e anti-replay.
+pub trait WardenOrderValidator: Send + Sync {
+    fn validate_order(
+        &self,
+        order: &SignedWardenOrder,
+        now_secs: u64,
+    ) -> Result<ValidatedWardenOrder, WardenError>;
+}
+
+fn decode_ed25519_order_signature(signature_hex: &str) -> Result<Signature, WardenError> {
+    let raw =
+        hex::decode(signature_hex.trim()).map_err(|e| WardenError::InvalidOrderSignature {
+            reason: format!("hex inválido na assinatura Ed25519: {e}"),
+        })?;
+    let sig_bytes: [u8; 64] = raw
+        .try_into()
+        .map_err(|_| WardenError::InvalidOrderSignature {
+            reason: "assinatura Ed25519 deve conter exatamente 64 bytes".to_string(),
+        })?;
+    Ok(Signature::from_bytes(&sig_bytes))
+}
+
+/// Implementação Ed25519 canônica de W1 (`WardenOrderValidator`) compartilhada entre
+/// `arkhe-warden` e `arkhe-kernel`, com vinculação opcional de papel por emissor (`R-I40`).
+pub struct Ed25519WardenOrderValidator {
+    trusted_issuers: BTreeMap<String, VerifyingKey>,
+    issuer_roles: BTreeMap<String, AuthorityRole>,
+    max_order_age_secs: u64,
+    max_clock_skew_secs: u64,
+    seen_order_ids: Mutex<HashSet<String>>,
+}
+
+impl Ed25519WardenOrderValidator {
+    pub fn new(
+        trusted_issuers: BTreeMap<String, VerifyingKey>,
+        max_order_age_secs: u64,
+        max_clock_skew_secs: u64,
+    ) -> Self {
+        Self {
+            trusted_issuers,
+            issuer_roles: BTreeMap::new(),
+            max_order_age_secs,
+            max_clock_skew_secs,
+            seen_order_ids: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Cria um validador fail-closed vinculando cada emissor à sua chave pública Ed25519 e
+    /// papel de autoridade (`Operator`, `SafetyOfficer` ou `CustodianQuorum`).
+    pub fn with_trusted_authorities(
+        trusted_authorities: BTreeMap<String, (VerifyingKey, AuthorityRole)>,
+        max_order_age_secs: u64,
+        max_clock_skew_secs: u64,
+    ) -> Self {
+        let mut trusted_issuers = BTreeMap::new();
+        let mut issuer_roles = BTreeMap::new();
+        for (issuer, (vk, role)) in trusted_authorities {
+            trusted_issuers.insert(issuer.clone(), vk);
+            issuer_roles.insert(issuer, role);
+        }
+        Self {
+            trusted_issuers,
+            issuer_roles,
+            max_order_age_secs,
+            max_clock_skew_secs,
+            seen_order_ids: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn with_single_issuer(issuer: impl Into<String>, verifying_key: VerifyingKey) -> Self {
+        let mut issuers = BTreeMap::new();
+        issuers.insert(issuer.into(), verifying_key);
+        Self::new(
+            issuers,
+            DEFAULT_ORDER_MAX_AGE_SECS,
+            DEFAULT_MAX_CLOCK_SKEW_SECS,
+        )
+    }
+
+    /// Retorna o papel de autoridade vinculado criptograficamente a `issuer`, se configurado.
+    pub fn issuer_role(&self, issuer: &str) -> Option<AuthorityRole> {
+        self.issuer_roles.get(issuer).copied()
+    }
+}
+
+impl WardenOrderValidator for Ed25519WardenOrderValidator {
+    fn validate_order(
+        &self,
+        order: &SignedWardenOrder,
+        now_secs: u64,
+    ) -> Result<ValidatedWardenOrder, WardenError> {
+        let payload = &order.payload;
+        if payload.order_id.trim().is_empty()
+            || payload.issuer.trim().is_empty()
+            || payload.target_address.trim().is_empty()
+            || payload.reason.trim().is_empty()
+        {
+            return Err(WardenError::InvalidOrderPayload {
+                reason: "order_id, issuer, target_address e reason são obrigatórios".into(),
+            });
+        }
+
+        let verifying_key = self.trusted_issuers.get(&payload.issuer).ok_or_else(|| {
+            WardenError::UnauthorizedIssuer {
+                issuer: payload.issuer.clone(),
+            }
+        })?;
+
+        // 1. Verificação estrita da assinatura Ed25519 antes de registrar estado anti-replay.
+        let signing_bytes = payload.canonical_signing_bytes()?;
+        let signature = decode_ed25519_order_signature(&order.signature_hex)?;
+        verifying_key
+            .verify_strict(&signing_bytes, &signature)
+            .map_err(|e| WardenError::InvalidOrderSignature {
+                reason: format!("verificação Ed25519 falhou: {e}"),
+            })?;
+
+        // 2. Validação de frescor e janela de clock skew.
+        if payload.issued_at > now_secs.saturating_add(self.max_clock_skew_secs) {
+            return Err(WardenError::FutureOrderTimestamp {
+                issued_at: payload.issued_at,
+                now: now_secs,
+            });
+        }
+        let effective_max_age = payload.ttl_secs.min(self.max_order_age_secs);
+        if effective_max_age == 0 || now_secs.saturating_sub(payload.issued_at) > effective_max_age
+        {
+            return Err(WardenError::StaleOrder {
+                issued_at: payload.issued_at,
+                now: now_secs,
+                max_age_secs: effective_max_age,
+            });
+        }
+
+        // 3. Anti-replay de order_id (fail-closed em envenenamento de lock).
+        let mut seen = self
+            .seen_order_ids
+            .lock()
+            .map_err(|_| WardenError::LockPoisoned)?;
+        if !seen.insert(payload.order_id.clone()) {
+            return Err(WardenError::ReplayedOrder {
+                order_id: payload.order_id.clone(),
+            });
+        }
+
+        let digest = *blake3::hash(&signing_bytes).as_bytes();
+        Ok(ValidatedWardenOrder {
+            payload: payload.clone(),
+            order_digest: digest,
+        })
+    }
 }
 
 /// Registro persistido de relatório de outcome W4 (`R-I38`, `R-I39`) no SQLite WAL.
@@ -243,6 +522,24 @@ pub enum WardenError {
     ZombieBoundExceeded { age_ms: u64, bound_ms: u64 },
     #[error("FAIL_CLOSED: reset de latch em W2 exige autoridade não-operador (recebido {role:?}) (R-I40)")]
     NonOperatorAuthorityRequired { role: Option<AuthorityRole> },
+    #[error("FAIL_CLOSED: assinatura Ed25519 inválida na ordem Warden ({reason})")]
+    InvalidOrderSignature { reason: String },
+    #[error("FAIL_CLOSED: ordem Warden expirada ou fora da janela de frescor (issued_at={issued_at}, now={now}, max_age_secs={max_age_secs})")]
+    StaleOrder {
+        issued_at: u64,
+        now: u64,
+        max_age_secs: u64,
+    },
+    #[error("FAIL_CLOSED: ordem Warden com timestamp no futuro além do skew permitido (issued_at={issued_at}, now={now})")]
+    FutureOrderTimestamp { issued_at: u64, now: u64 },
+    #[error("FAIL_CLOSED: replay de order_id detectado em W1 ('{order_id}')")]
+    ReplayedOrder { order_id: String },
+    #[error("FAIL_CLOSED: emissor da ordem Warden não autorizado ('{issuer}')")]
+    UnauthorizedIssuer { issuer: String },
+    #[error("FAIL_CLOSED: payload da ordem Warden inválido ({reason})")]
+    InvalidOrderPayload { reason: String },
+    #[error("FAIL_CLOSED: lock interno do Warden envenenado")]
+    LockPoisoned,
     #[error("identificador de concessão (grant_id) obrigatório e não vazio")]
     InvalidGrantId,
     #[error("campo obrigatório ausente ou vazio: {field}")]
@@ -469,20 +766,24 @@ pub enum WardenCommand {
     },
     /// `W3`: aciona a parada global (halt) do Warden.
     EngageHalt { reason: String },
-    /// `W4`: reset supervisionado (restrito a `Operator` via `SO_PEERCRED` e autoridade não-operador `R-I40`);
-    /// limpa o latch de halt preservando integralmente `revoked_grants`.
-    Reset {
-        reason: String,
-        #[serde(default)]
-        authority_role: Option<AuthorityRole>,
-    },
+    /// `W4`: reset supervisionado autenticado por envelope criptográfico [`SignedWardenOrder`]
+    /// assinado em Ed25519 por autoridade não-operador (`SafetyOfficer` / `CustodianQuorum`, `R-I40`),
+    /// mantendo `SO_PEERCRED` como defesa em profundidade e preservando integralmente `revoked_grants`.
+    Reset { signed_order: SignedWardenOrder },
     /// `W4`: registra outcome de kill-hook v4.2 (`R-I38`, `R-I39`) na tabela append-only do SQLite WAL.
+    /// A origem (`OutcomeOrigin`) é derivada estritamente no servidor (nunca auto-declarada pelo peer).
     RecordOutcome {
         order_id: String,
         target_address: String,
         outcome: KillHookOutcome,
-        origin: OutcomeOrigin,
         detail: String,
+    },
+    /// `W4`: avalia limite de vida zumbi (`R-I37`) via `ZombieBoundMonitor` no servidor;
+    /// em estouro, falha fechado e registra `KillHookOutcome::Unknown` com `OutcomeOrigin::Warden`.
+    CheckZombieBound {
+        order_id: String,
+        target_address: String,
+        age_ms: u64,
     },
     /// Consulta somente-leitura do estado atual do Warden.
     Status {},
@@ -555,32 +856,33 @@ pub trait WardenService: Send + Sync {
         reason: String,
     ) -> Result<WardenHaltState, WardenError>;
 
-    /// `W4`: reset supervisionado (restrito a `Operator` via `SO_PEERCRED` e autoridade não-operador `R-I40`),
-    /// preservando `revoked_grants`.
-    async fn reset(
+    /// `W4`: reset supervisionado autenticado por [`SignedWardenOrder`] Ed25519 de autoridade
+    /// não-operador (`R-I40`), preservando integralmente `revoked_grants`.
+    async fn reset_with_signed_order(
         &self,
         peer: WardenPeerCredentials,
-        reason: String,
+        signed_order: SignedWardenOrder,
     ) -> Result<WardenHaltState, WardenError>;
 
-    /// `W4`: reset supervisionado com papel explícito de autoridade (`R-I40`).
-    async fn reset_with_authority(
-        &self,
-        peer: WardenPeerCredentials,
-        authority_role: AuthorityRole,
-        reason: String,
-    ) -> Result<WardenHaltState, WardenError>;
-
-    /// `W4`: registra outcome de kill-hook v4.2 (`R-I38`, `R-I39`) no store append-only.
+    /// `W4`: registra outcome de kill-hook v4.2 (`R-I38`, `R-I39`) derivando `origin` no servidor.
     async fn record_outcome(
         &self,
         peer: WardenPeerCredentials,
         order_id: String,
         target_address: String,
         outcome: KillHookOutcome,
-        origin: OutcomeOrigin,
         detail: String,
     ) -> Result<OutcomeReportRecord, WardenError>;
+
+    /// `W4`: verifica limite de vida zumbi (`R-I37`) via `ZombieBoundMonitor` no servidor;
+    /// em estouro, persiste `KillHookOutcome::Unknown` com `OutcomeOrigin::Warden` e falha fechado.
+    async fn check_zombie_bound(
+        &self,
+        peer: WardenPeerCredentials,
+        order_id: String,
+        target_address: String,
+        age_ms: u64,
+    ) -> Result<(), WardenError>;
 
     /// Consulta somente-leitura do estado atual.
     async fn status(&self, peer: WardenPeerCredentials) -> Result<WardenHaltState, WardenError>;
@@ -609,25 +911,29 @@ pub trait WardenClient: Send + Sync {
     /// `W3`: aciona a parada global junto ao daemon Warden.
     async fn engage_halt(&self, reason: &str) -> Result<WardenHaltState, WardenError>;
 
-    /// `W4`: solicita reset supervisionado junto ao daemon Warden (preservando `revoked_grants`).
-    async fn reset(&self, reason: &str) -> Result<WardenHaltState, WardenError>;
-
-    /// `W4`: solicita reset supervisionado informando explicitamente o papel da autoridade (`R-I40`).
-    async fn reset_with_authority(
+    /// `W4`: solicita reset supervisionado autenticado por [`SignedWardenOrder`] Ed25519 (`R-I40`).
+    async fn reset_with_signed_order(
         &self,
-        authority_role: AuthorityRole,
-        reason: &str,
+        signed_order: &SignedWardenOrder,
     ) -> Result<WardenHaltState, WardenError>;
 
-    /// `W4`: registra outcome de kill-hook v4.2 (`R-I38`, `R-I39`) junto ao daemon Warden.
+    /// `W4`: registra outcome de kill-hook v4.2 (`R-I38`, `R-I39`) junto ao daemon Warden
+    /// (com `origin` derivada estritamente no servidor).
     async fn record_outcome(
         &self,
         order_id: &str,
         target_address: &str,
         outcome: KillHookOutcome,
-        origin: OutcomeOrigin,
         detail: &str,
     ) -> Result<OutcomeReportRecord, WardenError>;
+
+    /// `W4`: solicita verificação do limite de vida zumbi (`R-I37`) junto ao daemon Warden.
+    async fn check_zombie_bound(
+        &self,
+        order_id: &str,
+        target_address: &str,
+        age_ms: u64,
+    ) -> Result<(), WardenError>;
 
     /// Consulta somente-leitura do estado atual do Warden.
     async fn status(&self) -> Result<WardenHaltState, WardenError>;
