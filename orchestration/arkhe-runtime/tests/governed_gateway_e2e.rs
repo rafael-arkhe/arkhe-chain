@@ -267,11 +267,15 @@ async fn governed_gateway_blocks_external_effect_on_warden_deny_or_missing_causa
         build_policy_bundle(vec![WorkIntentType::DraftDocument, WorkIntentType::Publish]);
     let target_hex = "aa".repeat(32);
 
-    // Caso A: GovernedGatewayState SEM Warden configurado -> falha fechado (503 WARDEN_UNAVAILABLE, 0 efeitos).
+    // Caso A: GovernedGatewayState com socket Warden inacessível -> falha fechado (503 WARDEN_UNAVAILABLE, 0 efeitos).
     let effect_calls_no_warden = Arc::new(AtomicUsize::new(0));
     let calls_a = Arc::clone(&effect_calls_no_warden);
     let store_a =
         SqliteActivationStore::open(&dir.path().join("act-a.sqlite"), BUSY_TIMEOUT_MS).unwrap();
+    let unreachable_warden = Arc::new(UnixSocketWardenClient::new(
+        dir.path().join("missing-warden.sock"),
+        Duration::from_secs(1),
+    ));
     let state_no_warden = Arc::new(
         GovernedGatewayState::new(
             store_a,
@@ -288,9 +292,10 @@ async fn governed_gateway_blocks_external_effect_on_warden_deny_or_missing_causa
                 calls_a.fetch_add(1, Ordering::SeqCst);
                 Ok(b"SHOULD-NOT-RUN".to_vec())
             }),
+            worm.clone(),
+            unreachable_warden,
         )
-        .with_evidence_mirror(worm.clone())
-        .with_evidence_reader(worm.clone()),
+        .with_evidence_mirror(worm.clone()),
     );
     let app_no_warden = router(Arc::clone(&state_no_warden));
     let (act_status, _) = post_json(
@@ -349,10 +354,10 @@ async fn governed_gateway_blocks_external_effect_on_warden_deny_or_missing_causa
                 calls_b.fetch_add(1, Ordering::SeqCst);
                 Ok(format!("EFFECT:{}", String::from_utf8_lossy(input)).into_bytes())
             }),
+            worm.clone(),
+            warden_client.clone(),
         )
-        .with_warden(warden_client.clone())
-        .with_evidence_mirror(worm.clone())
-        .with_evidence_reader(worm.clone()),
+        .with_evidence_mirror(worm.clone()),
     );
     let app = router(Arc::clone(&state));
     let (act_status, _) = post_json(
@@ -567,8 +572,6 @@ async fn governed_execute_rejects_forged_context_ref_in_mounted_production_route
     use axum::routing::post;
     use axum::Router;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
     let dir = TestTempDir::new("mounted-forged-causal");
     let uid = current_uid();
     let now = SystemTime::now()
@@ -668,26 +671,23 @@ async fn governed_execute_rejects_forged_context_ref_in_mounted_production_route
         operator_id: "operator:e2e-1".into(),
     };
 
-    // 4. Monta o router de produção via `build_mounted_router_with_options` com `EvidenceReader` vazio.
+    // 4. Monta o router de produção via `build_mounted_router_with_options` com `EvidenceReader` vazio e `WardenClient` explícito.
     let worm = Arc::new(InMemoryEvidenceStore::default());
+    let warden_client: Arc<dyn WardenClient> = Arc::new(UnixSocketWardenClient::new(
+        warden_sock,
+        Duration::from_secs(2),
+    ));
     let prod_opts = TrustStoreLoadOptions::production(now)
         .with_min_revocation_epoch(2)
         .with_snapshot_ttl_seconds(300);
-    let (state, app) = {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let prev = std::env::var(arkhe_kernel::warden_client::WARDEN_SOCKET_ENV).ok();
-        std::env::set_var(
-            arkhe_kernel::warden_client::WARDEN_SOCKET_ENV,
-            warden_sock.to_string_lossy().as_ref(),
-        );
-        let built =
-            build_mounted_router_with_options(&cfg, Some(worm.clone()), worm.clone(), prod_opts);
-        match prev {
-            Some(v) => std::env::set_var(arkhe_kernel::warden_client::WARDEN_SOCKET_ENV, v),
-            None => std::env::remove_var(arkhe_kernel::warden_client::WARDEN_SOCKET_ENV),
-        }
-        built.expect("build_mounted_router_with_options deve montar router de produção")
-    };
+    let (state, app) = build_mounted_router_with_options(
+        &cfg,
+        Some(worm.clone()),
+        worm.clone(),
+        warden_client,
+        prod_opts,
+    )
+    .expect("build_mounted_router_with_options deve montar router de produção");
 
     // 5. Desativa kill switch e ativa política válida permitindo DraftDocument.
     let (ks_status, ks_body) = post_json(
@@ -853,6 +853,10 @@ async fn reconcile_dispatch_records_non_empty_causal_parents_in_mirror_envelope(
     let act_store =
         SqliteActivationStore::open(&dir.path().join("activation.sqlite"), BUSY_TIMEOUT_MS)
             .unwrap();
+    let unused_warden: Arc<dyn WardenClient> = Arc::new(UnixSocketWardenClient::new(
+        dir.path().join("unused-warden.sock"),
+        Duration::from_millis(200),
+    ));
     let state = Arc::new(
         GovernedGatewayState::new(
             act_store,
@@ -866,12 +870,13 @@ async fn reconcile_dispatch_records_non_empty_causal_parents_in_mirror_envelope(
             checkpoint_signer(),
             Arc::new(|| NOW),
             Arc::new(|_intent, _input| Err("simulated upstream timeout".into())),
+            store_mirror.clone(),
+            unused_warden,
         )
         .with_operator_trust(trust_store("e2e-operator-key", &operator_signer))
         .with_operator_credentials(TOKEN, "operator:e2e-reconcile")
         .with_dispatch_broker(broker)
-        .with_evidence_mirror(store_mirror.clone())
-        .with_evidence_reader(store_mirror.clone()),
+        .with_evidence_mirror(store_mirror.clone()),
     );
     let app = router(Arc::clone(&state));
 

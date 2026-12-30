@@ -817,6 +817,11 @@ mod shutdown_tests {
             completed: Arc::clone(&completed),
         });
 
+        let evidence_reader: Arc<dyn arkhe_core::evidence::EvidenceReader> =
+            Arc::new(arkhe_wormgraph::WormGraph::new());
+        let warden: Arc<dyn arkhe_warden::WardenClient> = Arc::new(
+            arkhe_warden::UnixSocketWardenClient::with_default_timeout(dir.join("warden.sock")),
+        );
         let gov_state = Arc::new(
             GovernedGatewayState::new(
                 gov_store,
@@ -830,6 +835,8 @@ mod shutdown_tests {
                 SigningKey::from_bytes(&[12; 32]),
                 Arc::new(|| 1_796_000_000),
                 Arc::new(|_, _| Ok(b"ok".to_vec())),
+                evidence_reader,
+                warden,
             )
             .with_evidence_mirror(committer),
         );
