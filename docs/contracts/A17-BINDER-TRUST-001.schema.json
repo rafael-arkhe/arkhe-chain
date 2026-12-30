@@ -1,0 +1,248 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:arkhe:schema:a17-binder-trust-001:v0.1",
+  "title": "BinderCallerContext",
+  "description": "Contrato fechado (Draft 2020-12, fail-closed) para contexto de identidade e confiança de chamadores IPC Binder no Android 17 (A17-BINDER-TRUST-001).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "contract_id",
+    "android_api_level",
+    "transaction_id",
+    "captured_at_utc",
+    "kernel_identity",
+    "package_provenance",
+    "binder_boundary",
+    "trust_policy"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "a17.binder-trust.caller-context.v0.1"
+    },
+    "contract_id": {
+      "const": "A17-BINDER-TRUST-001"
+    },
+    "android_api_level": {
+      "type": "integer",
+      "minimum": 37,
+      "description": "Nível mínimo de API Android 17 (API 37)."
+    },
+    "transaction_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "description": "Identificador UUIDv4 canônico da transação Binder."
+    },
+    "captured_at_utc": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$",
+      "description": "Timestamp UTC em formato RFC 3339."
+    },
+    "kernel_identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "calling_uid",
+        "calling_pid",
+        "user_id",
+        "app_id",
+        "identity_source",
+        "is_isolated_process",
+        "clear_calling_identity_active"
+      ],
+      "properties": {
+        "calling_uid": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "calling_pid": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4194304
+        },
+        "user_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 214747
+        },
+        "app_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 99999
+        },
+        "identity_source": {
+          "const": "KERNEL_BINDER_UID_PID"
+        },
+        "is_isolated_process": {
+          "type": "boolean"
+        },
+        "clear_calling_identity_active": {
+          "const": false
+        }
+      }
+    },
+    "package_provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "package_name",
+        "uid_package_binding_verified",
+        "signing_cert_sha256",
+        "signing_scheme_version",
+        "key_rotation_lineage_verified",
+        "installer_package",
+        "debuggable"
+      ],
+      "properties": {
+        "package_name": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 255,
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$"
+        },
+        "uid_package_binding_verified": {
+          "const": true
+        },
+        "signing_cert_sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "signing_scheme_version": {
+          "type": "integer",
+          "minimum": 3,
+          "maximum": 4
+        },
+        "key_rotation_lineage_verified": {
+          "type": "boolean"
+        },
+        "installer_package": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "debuggable": {
+          "const": false
+        }
+      }
+    },
+    "binder_boundary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "interface_descriptor",
+        "transaction_code",
+        "selinux_context",
+        "binder_flags",
+        "permission_gate"
+      ],
+      "properties": {
+        "interface_descriptor": {
+          "type": "string",
+          "pattern": "^space\\.arkhe\\.[a-z0-9_.]+\\.I[A-Za-z0-9]+$"
+        },
+        "transaction_code": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16777215
+        },
+        "selinux_context": {
+          "type": "string",
+          "pattern": "^u:r:[a-z0-9_]+:s0(:c[0-9]+(,c[0-9]+)*)?$"
+        },
+        "binder_flags": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "is_oneway",
+            "cross_user_allowed"
+          ],
+          "properties": {
+            "is_oneway": {
+              "const": false
+            },
+            "cross_user_allowed": {
+              "const": false
+            }
+          }
+        },
+        "permission_gate": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "required_permission",
+            "protection_level",
+            "check_result"
+          ],
+          "properties": {
+            "required_permission": {
+              "type": "string",
+              "pattern": "^space\\.arkhe\\.permission\\.[A-Z0-9_]+$"
+            },
+            "protection_level": {
+              "type": "string",
+              "enum": [
+                "signature",
+                "signature|privileged"
+              ]
+            },
+            "check_result": {
+              "const": "PERMISSION_GRANTED"
+            }
+          }
+        }
+      }
+    },
+    "trust_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "trust_tier",
+        "fail_closed_mode",
+        "nonce_hex",
+        "ttl_seconds"
+      ],
+      "properties": {
+        "trust_tier": {
+          "type": "string",
+          "enum": [
+            "STRONGBOX_VERIFIED",
+            "TEE_VERIFIED",
+            "SIGNATURE_VERIFIED"
+          ]
+        },
+        "fail_closed_mode": {
+          "const": "STRICT"
+        },
+        "strongbox_attestation_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "nonce_hex": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32,64}$"
+        },
+        "ttl_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300
+        }
+      },
+      "if": {
+        "properties": {
+          "trust_tier": {
+            "const": "STRONGBOX_VERIFIED"
+          }
+        },
+        "required": [
+          "trust_tier"
+        ]
+      },
+      "then": {
+        "required": [
+          "strongbox_attestation_digest"
+        ]
+      }
+    }
+  }
+}
