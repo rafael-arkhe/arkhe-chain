@@ -50,7 +50,14 @@ pub const PHYSICAL_KILL_QUORUM_THRESHOLD: usize = 3;
 /// Separador de domínio BLAKE3 para assinatura Ed25519 de [`LeashBeaconFrame`].
 pub const LEASH_BEACON_SIGNING_DOMAIN: &[u8] = b"ARKHE:LEASH:BEACON:168B:v1\0";
 
-/// Separador de domínio BLAKE3 para MAC autenticado de [`LeashChildBeaconFrame`].
+/// Separador de domínio BLAKE3 para cadeia de hashes unidirecional (TESLA/Lamport)
+/// de [`LeashChildBeaconFrame`] (`17B`).
+pub const LEASH_CHILD_CHAIN_DOMAIN: &[u8] = b"ARKHE:LEASH:CHILD_CHAIN:17B:v1\0";
+
+/// Salto máximo permitido de `seq` por frame child para evitar DoS de CPU na verificação da hash-chain.
+pub const LEASH_CHILD_MAX_SEQ_GAP: u32 = 64;
+
+/// Separador de domínio BLAKE3 legado (substituído por [`LEASH_CHILD_CHAIN_DOMAIN`]).
 pub const LEASH_CHILD_MAC_DOMAIN: &[u8] = b"ARKHE:LEASH:CHILD:17B:v1\0";
 
 /// Separador de domínio BLAKE3 para assinatura Ed25519 de [`PhysicalCustodianShare`].
@@ -203,7 +210,7 @@ pub enum PhysicalKillError {
 /// - `16..24`: `monotonic_ts_ns` (`u64` LE)
 /// - `24..32`: `ttl_ms` (`u64` LE)
 /// - `32..64`: `worker_id_hash` (`[u8; 32]`)
-/// - `64..72`: `nonce` (`[u8; 8]`)
+/// - `64..72`: `chain_anchor` (`[u8; 8]`, âncora da hash-chain unidirecional BLAKE3 para frames child)
 /// - `72..104`: `signer_pubkey` (`[u8; 32]`, Ed25519)
 /// - `104..168`: `signature` (`[u8; 64]`, Ed25519 sobre digest BLAKE3 de `0..104`)
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,7 +223,7 @@ pub struct LeashBeaconFrame {
     pub monotonic_ts_ns: MonotonicTimestampNs,
     pub ttl_ms: u64,
     pub worker_id_hash: [u8; 32],
-    pub nonce: [u8; 8],
+    pub chain_anchor: [u8; 8],
     pub signer_pubkey: [u8; 32],
     pub signature: [u8; 64],
 }
@@ -272,11 +279,11 @@ impl LeashBeaconFrame {
                 reason: "worker_id_hash não pode ser nulo".into(),
             });
         }
-        if self.nonce == [0u8; 8] {
+        if self.chain_anchor == [0u8; 8] {
             return Err(LeashError::InvalidFrameEnvelope {
                 expected_bytes: LEASH_BEACON_FRAME_BYTES,
                 actual_bytes,
-                reason: "nonce não pode ser nulo".into(),
+                reason: "chain_anchor não pode ser nulo".into(),
             });
         }
         Ok(())
@@ -292,7 +299,7 @@ impl LeashBeaconFrame {
         buf[16..24].copy_from_slice(&self.monotonic_ts_ns.as_nanos().to_le_bytes());
         buf[24..32].copy_from_slice(&self.ttl_ms.to_le_bytes());
         buf[32..64].copy_from_slice(&self.worker_id_hash);
-        buf[64..72].copy_from_slice(&self.nonce);
+        buf[64..72].copy_from_slice(&self.chain_anchor);
         buf[72..104].copy_from_slice(&self.signer_pubkey);
         buf
     }
@@ -304,14 +311,14 @@ impl LeashBeaconFrame {
         *hasher.finalize().as_bytes()
     }
 
-    /// Constrói e assina um frame `LEASH` canônico de 168 bytes.
+    /// Constrói e assina um frame `LEASH` canônico de 168 bytes ancorando a hash-chain child.
     pub fn sign(
         signing_key: &SigningKey,
         epoch: u64,
         monotonic_ts_ns: MonotonicTimestampNs,
         ttl_ms: u64,
         worker_id_hash: [u8; 32],
-        nonce: [u8; 8],
+        chain_anchor: [u8; 8],
     ) -> Result<Self, LeashError> {
         let mut frame = Self {
             magic: LEASH_BEACON_MAGIC,
@@ -322,7 +329,7 @@ impl LeashBeaconFrame {
             monotonic_ts_ns,
             ttl_ms,
             worker_id_hash,
-            nonce,
+            chain_anchor,
             signer_pubkey: signing_key.verifying_key().to_bytes(),
             signature: [0u8; 64],
         };
@@ -362,8 +369,8 @@ impl LeashBeaconFrame {
         let ttl_ms = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
         let mut worker_id_hash = [0u8; 32];
         worker_id_hash.copy_from_slice(&bytes[32..64]);
-        let mut nonce = [0u8; 8];
-        nonce.copy_from_slice(&bytes[64..72]);
+        let mut chain_anchor = [0u8; 8];
+        chain_anchor.copy_from_slice(&bytes[64..72]);
         let mut signer_pubkey = [0u8; 32];
         signer_pubkey.copy_from_slice(&bytes[72..104]);
         let mut signature = [0u8; 64];
@@ -378,7 +385,7 @@ impl LeashBeaconFrame {
             monotonic_ts_ns,
             ttl_ms,
             worker_id_hash,
-            nonce,
+            chain_anchor,
             signer_pubkey,
             signature,
         };
@@ -408,16 +415,94 @@ impl LeashBeaconFrame {
 /// - `0`: `tag` (`0x17`)
 /// - `1..5`: `epoch` (`u32` LE)
 /// - `5..9`: `seq` (`u32` LE)
-/// - `9..17`: `auth_mac` (`[u8; 8]`, MAC BLAKE3 truncado)
+/// - `9..17`: `chain_preimage` (`[u8; 8]`, pré-imagem da hash-chain unidirecional BLAKE3 ancorada no beacon pai)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeashChildBeaconFrame {
     pub tag: u8,
     pub epoch: u32,
     pub seq: u32,
-    pub auth_mac: [u8; 8],
+    pub chain_preimage: [u8; 8],
 }
 
 impl LeashChildBeaconFrame {
+    /// Aplica um passo unidirecional da hash-chain BLAKE3 vinculado a `(worker_id_hash, parent_pubkey, epoch, seq)`.
+    #[must_use]
+    pub fn hash_chain_step(
+        worker_id_hash: [u8; 32],
+        parent_pubkey: [u8; 32],
+        epoch: u32,
+        seq: u32,
+        preimage: [u8; 8],
+    ) -> [u8; 8] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(LEASH_CHILD_CHAIN_DOMAIN);
+        hasher.update(&worker_id_hash);
+        hasher.update(&parent_pubkey);
+        hasher.update(&epoch.to_le_bytes());
+        hasher.update(&seq.to_le_bytes());
+        hasher.update(&preimage);
+        let digest = hasher.finalize();
+        let mut out = [0u8; 8];
+        out.copy_from_slice(&digest.as_bytes()[..8]);
+        out
+    }
+
+    /// Deriva a âncora `s_0 = H^chain_len(seed)` a ser assinada no [`LeashBeaconFrame`] pai.
+    pub fn derive_chain_anchor(
+        worker_id_hash: [u8; 32],
+        parent_pubkey: [u8; 32],
+        epoch: u32,
+        chain_len: u32,
+        seed: [u8; 8],
+    ) -> Result<[u8; 8], LeashError> {
+        if epoch == 0 || chain_len == 0 || seed == [0u8; 8] {
+            return Err(LeashError::InvalidFrameEnvelope {
+                expected_bytes: LEASH_CHILD_BEACON_BYTES,
+                actual_bytes: LEASH_CHILD_BEACON_BYTES,
+                reason: "epoch, chain_len e seed da hash-chain devem ser não nulos".into(),
+            });
+        }
+        let mut acc = seed;
+        for step_seq in (1..=chain_len).rev() {
+            acc = Self::hash_chain_step(worker_id_hash, parent_pubkey, epoch, step_seq, acc);
+        }
+        Ok(acc)
+    }
+
+    /// Deriva a pré-imagem `s_seq` correspondente ao índice `1 <= seq <= chain_len`.
+    pub fn derive_preimage(
+        worker_id_hash: [u8; 32],
+        parent_pubkey: [u8; 32],
+        epoch: u32,
+        chain_len: u32,
+        seed: [u8; 8],
+        seq: u32,
+    ) -> Result<[u8; 8], LeashError> {
+        if epoch == 0 || chain_len == 0 || seq == 0 || seq > chain_len || seed == [0u8; 8] {
+            return Err(LeashError::InvalidFrameEnvelope {
+                expected_bytes: LEASH_CHILD_BEACON_BYTES,
+                actual_bytes: LEASH_CHILD_BEACON_BYTES,
+                reason: "parâmetros inválidos para derivação de pré-imagem da hash-chain".into(),
+            });
+        }
+        let mut acc = seed;
+        for step_seq in ((seq + 1)..=chain_len).rev() {
+            acc = Self::hash_chain_step(worker_id_hash, parent_pubkey, epoch, step_seq, acc);
+        }
+        Ok(acc)
+    }
+
+    /// Constrói um frame child `LEASH` de 17 bytes revelando a pré-imagem `chain_preimage`.
+    #[must_use]
+    pub fn from_preimage(epoch: u32, seq: u32, chain_preimage: [u8; 8]) -> Self {
+        Self {
+            tag: LEASH_CHILD_TAG,
+            epoch,
+            seq,
+            chain_preimage,
+        }
+    }
+
     fn compute_mac(
         worker_id_hash: [u8; 32],
         parent_pubkey: [u8; 32],
@@ -436,15 +521,15 @@ impl LeashChildBeaconFrame {
         mac
     }
 
-    /// Constrói e autentica um frame child `LEASH` de 17 bytes vinculado ao worker e chave do pai.
+    /// Constrói um frame child legado (substituído por [`Self::from_preimage`]).
     #[must_use]
     pub fn build(worker_id_hash: [u8; 32], parent_pubkey: [u8; 32], epoch: u32, seq: u32) -> Self {
-        let auth_mac = Self::compute_mac(worker_id_hash, parent_pubkey, epoch, seq);
+        let chain_preimage = Self::compute_mac(worker_id_hash, parent_pubkey, epoch, seq);
         Self {
             tag: LEASH_CHILD_TAG,
             epoch,
             seq,
-            auth_mac,
+            chain_preimage,
         }
     }
 
@@ -455,7 +540,7 @@ impl LeashChildBeaconFrame {
         out[0] = self.tag;
         out[1..5].copy_from_slice(&self.epoch.to_le_bytes());
         out[5..9].copy_from_slice(&self.seq.to_le_bytes());
-        out[9..17].copy_from_slice(&self.auth_mac);
+        out[9..17].copy_from_slice(&self.chain_preimage);
         out
     }
 
@@ -485,17 +570,61 @@ impl LeashChildBeaconFrame {
                 reason: "epoch e seq do child beacon devem ser maiores que zero".into(),
             });
         }
-        let mut auth_mac = [0u8; 8];
-        auth_mac.copy_from_slice(&bytes[9..17]);
+        let mut chain_preimage = [0u8; 8];
+        chain_preimage.copy_from_slice(&bytes[9..17]);
         Ok(Self {
             tag,
             epoch,
             seq,
-            auth_mac,
+            chain_preimage,
         })
     }
 
-    /// Verifica o MAC autenticado do frame child em tempo constante.
+    /// Verifica em tempo constante se `self.chain_preimage` valida a hash-chain ancorada em `expected_tip`
+    /// a partir de `last_verified_seq`, respeitando o limite [`LEASH_CHILD_MAX_SEQ_GAP`].
+    pub fn verify_preimage(
+        &self,
+        worker_id_hash: [u8; 32],
+        parent_pubkey: [u8; 32],
+        expected_tip: [u8; 8],
+        last_verified_seq: u32,
+    ) -> Result<(), LeashError> {
+        if self.tag != LEASH_CHILD_TAG || self.epoch == 0 {
+            return Err(LeashError::InvalidFrameEnvelope {
+                expected_bytes: LEASH_CHILD_BEACON_BYTES,
+                actual_bytes: LEASH_CHILD_BEACON_BYTES,
+                reason: "cabeçalho do child beacon inválido".into(),
+            });
+        }
+        if self.seq <= last_verified_seq {
+            return Err(LeashError::NonMonotonicEpoch {
+                previous_epoch: u64::from(last_verified_seq),
+                received_epoch: u64::from(self.seq),
+            });
+        }
+        let gap = self.seq - last_verified_seq;
+        if gap > LEASH_CHILD_MAX_SEQ_GAP {
+            return Err(LeashError::InvalidSignature(format!(
+                "salto de sequência da hash-chain excede o limite máximo ({gap} > {LEASH_CHILD_MAX_SEQ_GAP})"
+            )));
+        }
+        let mut acc = self.chain_preimage;
+        for step_seq in ((last_verified_seq + 1)..=self.seq).rev() {
+            acc = Self::hash_chain_step(worker_id_hash, parent_pubkey, self.epoch, step_seq, acc);
+        }
+        let mut diff = 0u8;
+        for (a, b) in acc.iter().zip(expected_tip.iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return Err(LeashError::InvalidSignature(
+                "pré-imagem da hash-chain do child beacon LEASH inválida".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verifica o MAC legado do frame child (substituído por [`Self::verify_preimage`]).
     pub fn verify(
         &self,
         worker_id_hash: [u8; 32],
@@ -503,7 +632,7 @@ impl LeashChildBeaconFrame {
     ) -> Result<(), LeashError> {
         let expected = Self::compute_mac(worker_id_hash, parent_pubkey, self.epoch, self.seq);
         let mut diff = 0u8;
-        for (a, b) in self.auth_mac.iter().zip(expected.iter()) {
+        for (a, b) in self.chain_preimage.iter().zip(expected.iter()) {
             diff |= a ^ b;
         }
         if diff != 0 {
