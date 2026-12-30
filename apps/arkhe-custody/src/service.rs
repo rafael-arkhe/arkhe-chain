@@ -21,12 +21,15 @@ use arkhe_verify_core::rfc3161::{
 };
 use arkhe_verify_core::snapshot_checkpoint::SnapshotCheckpointTrust;
 use async_trait::async_trait;
-use axum::extract::{Path, State};
+use axum::body::Bytes;
+use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
@@ -1265,6 +1268,24 @@ pub fn build_health_registry(
     )
 }
 
+async fn require_bearer_auth(
+    State(state): State<Arc<CustodyAppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !state.authorize(request.headers()) {
+        return unauthorized_response();
+    }
+    next.run(request).await
+}
+
+fn parse_strict_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, CustodyError> {
+    let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(bytes)
+        .map_err(|err| CustodyError::InvalidRequest(format!("JSON inválido: {err}")))?;
+    serde_json::from_value(value)
+        .map_err(|err| CustodyError::InvalidRequest(format!("payload inválido: {err}")))
+}
+
 /// Constrói apenas as rotas de API autenticadas de `arkhe-custody` (sem `/healthz` e `/readyz`).
 pub fn build_api_router(state: Arc<CustodyAppState>) -> Router {
     Router::new()
@@ -1278,6 +1299,10 @@ pub fn build_api_router(state: Arc<CustodyAppState>) -> Router {
             "/v1/custody/proofs/{receipt_id}/compensate",
             post(compensate_proof_handler),
         )
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_bearer_auth,
+        ))
         .with_state(state)
 }
 
@@ -1339,11 +1364,12 @@ fn extract_idempotency_key_header(headers: &HeaderMap) -> Result<Option<String>,
 async fn commit_handler(
     State(state): State<Arc<CustodyAppState>>,
     headers: HeaderMap,
-    Json(req): Json<CustodyCommitRequest>,
+    body: Bytes,
 ) -> Response {
-    if !state.authorize(&headers) {
-        return unauthorized_response();
-    }
+    let req: CustodyCommitRequest = match parse_strict_json(&body) {
+        Ok(req) => req,
+        Err(err) => return error_response(err),
+    };
     let idempotency_key = match extract_idempotency_key_header(&headers) {
         Ok(k) => k,
         Err(resp) => return resp,
@@ -1405,9 +1431,6 @@ async fn get_proof_handler(
     headers: HeaderMap,
     Path(receipt_id): Path<String>,
 ) -> Response {
-    if !state.authorize(&headers) {
-        return unauthorized_response();
-    }
     let tenant_id = match extract_tenant_header(&headers) {
         Ok(t) => t,
         Err(err) => return error_response(err),
@@ -1449,9 +1472,6 @@ async fn anchor_proof_handler(
     headers: HeaderMap,
     Path(receipt_id): Path<String>,
 ) -> Response {
-    if !state.authorize(&headers) {
-        return unauthorized_response();
-    }
     let tenant_id = match extract_tenant_header(&headers) {
         Ok(t) => t,
         Err(err) => return error_response(err),
@@ -1466,11 +1486,12 @@ async fn compensate_proof_handler(
     State(state): State<Arc<CustodyAppState>>,
     headers: HeaderMap,
     Path(receipt_id): Path<String>,
-    Json(req): Json<CustodyCompensateRequest>,
+    body: Bytes,
 ) -> Response {
-    if !state.authorize(&headers) {
-        return unauthorized_response();
-    }
+    let req: CustodyCompensateRequest = match parse_strict_json(&body) {
+        Ok(req) => req,
+        Err(err) => return error_response(err),
+    };
     let tenant_id = match extract_tenant_header(&headers) {
         Ok(t) => t,
         Err(err) => return error_response(err),
