@@ -240,7 +240,11 @@ class WorkflowManifestsAuditTests(unittest.TestCase):
             "browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs",
             pw_runs,
         )
-        self.assertIn(
+        self.assertNotIn(
+            "browser/arkhe-agi-browser/tests/chromium_mv3_e2e_harness.playwright.test.mjs",
+            pw_runs,
+        )
+        self.assertNotIn(
             "browser/arkhe-agi-browser/tests/chromium_mv3_e2e_harness.playwright.mjs",
             pw_runs,
         )

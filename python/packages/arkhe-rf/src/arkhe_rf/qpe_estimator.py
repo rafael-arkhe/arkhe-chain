@@ -17,11 +17,18 @@ from typing import Any, Literal, NotRequired, TypedDict
 import numpy as np
 
 from .quantum_envelope import StatevectorSamplerAdapter
+from .quantum_pipeline import (
+    QuantumExecutionEnvelope,
+    assert_non_authority_envelope,
+    build_quantum_execution_envelope,
+)
 
 __all__ = [
     "QISKIT_AVAILABLE",
     "QPEResult",
+    "QuantumExecutionEnvelope",
     "add_plasma_phase_noise",
+    "assert_non_authority_envelope",
     "run_qpe",
     "run_qpe_with_plasma_noise",
 ]
@@ -35,6 +42,7 @@ class QPEResult(TypedDict):
     confidence: float
     counts: dict[str, int]
     n_est: int
+    execution_envelope: QuantumExecutionEnvelope
     execution_regime: Literal["local_aer_ideal"]
     noise_model: Literal["none", "classical_postprocess"]
     backend: Literal["qiskit.primitives.StatevectorSampler"]
@@ -110,6 +118,8 @@ def run_qpe(
     n_est = int(n_est)
     shots = int(shots)
     seed = int(seed)
+    if shots <= 0:
+        raise ValueError(f"shots deve ser positivo, obtido {shots}.")
     phase = float(unitary_phase) % 1.0
 
     q_est = QuantumRegister(n_est, "q_est")
@@ -135,7 +145,7 @@ def run_qpe(
     qc.measure(q_est, c_out)
 
     adapter = StatevectorSamplerAdapter(signer_id="arkhe-rf-qpe-estimator")
-    counts, envelope = adapter.run(
+    counts, signed_envelope = adapter.run(
         qc,
         shots=shots,
         seed=seed,
@@ -153,8 +163,16 @@ def run_qpe(
     phi_estimated = k_decimal / (2**n_est)
     confidence = float(top_count / total_shots)
 
-    if envelope["execution_regime"] != "local_aer_ideal":
-        raise ValueError(f"execution_regime inesperado: {envelope['execution_regime']!r}")
+    if signed_envelope["execution_regime"] != "local_aer_ideal":
+        raise ValueError(f"execution_regime inesperado: {signed_envelope['execution_regime']!r}")
+
+    execution_envelope = build_quantum_execution_envelope(
+        execution_regime="ideal_simulator",
+        backend="qiskit.primitives.StatevectorSampler",
+        seed=seed,
+        shots=shots,
+        noise_model="none",
+    )
 
     return {
         "phi_estimated": float(phi_estimated),
@@ -162,13 +180,14 @@ def run_qpe(
         "confidence": confidence,
         "counts": counts,
         "n_est": n_est,
+        "execution_envelope": execution_envelope,
         "execution_regime": "local_aer_ideal",
         "noise_model": "none",
         "backend": "qiskit.primitives.StatevectorSampler",
-        "sdk_version": str(envelope["sdk_version"]),
+        "sdk_version": str(signed_envelope["sdk_version"]),
         "seed": seed,
         "authority_eligible": False,
-        "quantum_execution_envelope": envelope,
+        "quantum_execution_envelope": signed_envelope,
     }
 
 
@@ -184,18 +203,27 @@ def run_qpe_with_plasma_noise(
 
     Quando `density_perturb > 0`, `phi_estimated`, `k_decimal` e
     `confidence` são degradados pelo modelo de saturação, e o resultado
-    ganha os campos `plasma_noise` e `density_perturb`.
+    ganha os campos `plasma_noise` e `density_perturb`, além de atualizar
+    `execution_envelope` para `execution_regime="noisy_simulator"`.
     """
     result = run_qpe(unitary_phase, n_est, shots, seed)
 
     if float(density_perturb) > 0.0:
-        noise = add_plasma_phase_noise(result["phi_estimated"], float(density_perturb), n_est)
+        dp = float(density_perturb)
+        noise = add_plasma_phase_noise(result["phi_estimated"], dp, n_est)
         result["phi_estimated"] = noise["phi_noisy"]
         result["k_decimal"] = noise["k_noisy"]
         result["confidence"] *= noise["confidence"]
         result["noise_model"] = "classical_postprocess"
         result["plasma_noise"] = noise["phase_noise"]
-        result["density_perturb"] = float(density_perturb)
+        result["density_perturb"] = dp
+        result["execution_envelope"] = build_quantum_execution_envelope(
+            execution_regime="noisy_simulator",
+            backend="qiskit.primitives.StatevectorSampler",
+            seed=int(seed),
+            shots=int(shots),
+            noise_model=f"dpdm_plasma_phase_noise(density_perturb={dp:g})",
+        )
 
     return result
 
