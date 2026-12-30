@@ -231,6 +231,14 @@ def generate(
     return observation
 
 
+def _strict_eq_number(a, b):
+    if isinstance(a, bool) or isinstance(b, bool):
+        return False
+    if not isinstance(a, (int, float)) or not isinstance(b, (int, float)):
+        return False
+    return a == b
+
+
 def check_matches_manifest(result, manifest):
     """The manifest is frozen before execution; the returned request must match it."""
     frozen = manifest["sampling"]
@@ -252,27 +260,18 @@ def check_matches_manifest(result, manifest):
     except ValueError as error:
         raise ManifestMismatch(str(error)) from error
     num_gpu = result["sampling"].get("num_gpu")
-    cpu_num_gpu = not isinstance(num_gpu, bool) and num_gpu == 0
     if (
-        isinstance(result["output_token_cap"], bool)
-        or isinstance(manifest["output_cap"], bool)
-        or isinstance(result["sampling"]["num_predict"], bool)
-        or isinstance(result["sampling"]["seed"], bool)
-        or isinstance(frozen["seed"], bool)
-        or isinstance(result["sampling"]["temperature"], bool)
-        or isinstance(frozen["temperature"], bool)
-        or isinstance(result["sampling"]["num_ctx"], bool)
-        or isinstance(frozen["num_ctx"], bool)
-        or result["model"] != manifest["config"]["model"]
+        result["model"] != manifest["config"]["model"]
         or result["model_digest"] != manifest["config"]["model_digest"]
         or result["prompt_sha256"] != manifest["prompt_sha256"]
-        or result["output_token_cap"] != manifest["output_cap"]
+        or not _strict_eq_number(result["output_token_cap"], manifest["output_cap"])
         or result["device_placement_requested"] != manifest["device_placement_requested"]
-        or result["sampling"]["num_predict"] != manifest["output_cap"]
-        or result["sampling"]["seed"] != frozen["seed"]
-        or result["sampling"]["temperature"] != frozen["temperature"]
-        or result["sampling"]["num_ctx"] != frozen["num_ctx"]
-        or (manifest["device_placement_requested"] == "cpu") != cpu_num_gpu
+        or not _strict_eq_number(result["sampling"]["num_predict"], manifest["output_cap"])
+        or not _strict_eq_number(result["sampling"]["seed"], frozen["seed"])
+        or not _strict_eq_number(result["sampling"]["temperature"], frozen["temperature"])
+        or not _strict_eq_number(result["sampling"]["num_ctx"], frozen["num_ctx"])
+        or isinstance(num_gpu, bool)
+        or (manifest["device_placement_requested"] == "cpu") != _strict_eq_number(num_gpu, 0)
     ):
         raise ManifestMismatch("generation result does not match the frozen manifest")
 

@@ -207,15 +207,21 @@ class BoundedTests(unittest.TestCase):
             "",
             "   ",
             " amd-sev-snp-1.0",
+            " v1 ",
             "amd\n1.0",
+            "v1\r\ninj",
             "amd\x001.0",
+            "v1\x00",
             "e\u0301",
             None,
+            True,
             123,
+            ["x"],
             "x" * 257,
         ):
-            with self.assertRaises(ValueError):
-                adapter.validate_tee_profile({**base_profile, "tcb_version": bad_tcb})
+            with self.subTest(tcb_version=bad_tcb):
+                with self.assertRaises(ValueError):
+                    adapter.validate_tee_profile({**base_profile, "tcb_version": bad_tcb})
 
 
 if __name__ == "__main__":

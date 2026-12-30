@@ -164,6 +164,7 @@ async fn connects_browser_peer_via_webtransport_or_webrtc() {
         allowlist.clone(),
         P2pGuardPolicy::default(),
     )
+    .with_insecure_no_kya_handshake()
     .with_webtransport_addr(Some("127.0.0.1:0".parse().unwrap()));
 
     let wt_health = OmniNodeHealthMonitor::new(&wt_server);
@@ -245,7 +246,8 @@ async fn connects_browser_peer_via_webtransport_or_webrtc() {
         OmniNodeConfig::default(),
         allowlist,
         P2pGuardPolicy::default(),
-    );
+    )
+    .with_insecure_no_kya_handshake();
 
     let health = OmniNodeHealthMonitor::new(&quic_server);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -366,7 +368,8 @@ async fn enforces_circuit_relay_v2_auth_and_rejects_silent_downgrade() {
         OmniNodeConfig::default(),
         relay_allowlist,
         guard_policy.clone(),
-    );
+    )
+    .with_insecure_no_kya_handshake();
     let relay_health = OmniNodeHealthMonitor::new(&relay_server);
     let (relay_shutdown_tx, relay_shutdown_rx) = oneshot::channel();
     let (relay_bound_tx, relay_bound_rx) = oneshot::channel();
@@ -413,7 +416,8 @@ async fn enforces_circuit_relay_v2_auth_and_rejects_silent_downgrade() {
         OmniNodeConfig::default(),
         target_allowlist,
         guard_policy,
-    );
+    )
+    .with_insecure_no_kya_handshake();
     let target_health = OmniNodeHealthMonitor::new(&target_server);
     let (target_shutdown_tx, target_shutdown_rx) = oneshot::channel();
     let (target_bound_tx, target_bound_rx) = oneshot::channel();
@@ -510,7 +514,8 @@ async fn records_explicit_nat_relay_mode_without_spoofing() {
         OmniNodeConfig::default(),
         Arc::new(PeerAllowlist::new([target_peer_id, client_peer_id])),
         P2pGuardPolicy::default(),
-    );
+    )
+    .with_insecure_no_kya_handshake();
     let relay_health = OmniNodeHealthMonitor::new(&relay_server);
     let (relay_shutdown_tx, relay_shutdown_rx) = oneshot::channel();
     let (relay_bound_tx, relay_bound_rx) = oneshot::channel();
@@ -551,7 +556,8 @@ async fn records_explicit_nat_relay_mode_without_spoofing() {
         OmniNodeConfig::default(),
         Arc::new(PeerAllowlist::new([relay_peer_id, client_peer_id])),
         P2pGuardPolicy::default(),
-    );
+    )
+    .with_insecure_no_kya_handshake();
     let target_health = OmniNodeHealthMonitor::new(&target_server);
     let (target_shutdown_tx, target_shutdown_rx) = oneshot::channel();
     let (target_bound_tx, target_bound_rx) = oneshot::channel();

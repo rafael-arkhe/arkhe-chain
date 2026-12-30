@@ -337,6 +337,104 @@ class AdapterTests(unittest.TestCase):
                     {**manifest, "config": {**self.config, "model": bad_model}},
                 )
 
+    def test_local_endpoint_rejects_control_chars_whitespace_and_empty_userinfo(self):
+        for bad_url in (
+            "http://127.0.0.1:11434\r\nX-Injected: 1",
+            "http://@127.0.0.1:11434",
+            " http://127.0.0.1:11434 ",
+            "http://127.0.0.1:11434\t",
+        ):
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(ValueError):
+                    adapter.local_endpoint(bad_url)
+
+    def test_manifest_check_rejects_non_false_raw_prompt_and_boolean_numeric_fields(self):
+        with patch.object(adapter.subprocess, "run", return_value=self.process()):
+            base_result = adapter.generate(
+                self.config, "2+2", self.broker, output_cap=20, require_hard_total_cap=False
+            )
+        base_manifest = {
+            "config": self.config,
+            "prompt_sha256": base_result["prompt_sha256"],
+            "output_cap": 20,
+            "device_placement_requested": "provider-default",
+            "sampling": {
+                "seed": adapter.SAMPLING_SEED,
+                "temperature": adapter.SAMPLING_TEMPERATURE,
+                "num_ctx": 4096,
+                "raw_prompt": False,
+            },
+        }
+        for bad_raw in ("true", 1):
+            with self.subTest(manifest_raw_prompt=bad_raw):
+                bad_manifest = {
+                    **base_manifest,
+                    "sampling": {**base_manifest["sampling"], "raw_prompt": bad_raw},
+                }
+                with self.assertRaises(adapter.ManifestMismatch):
+                    adapter.check_matches_manifest(base_result, bad_manifest)
+            with self.subTest(result_raw_prompt=bad_raw):
+                bad_result = {**base_result, "raw_prompt": bad_raw}
+                with self.assertRaises(adapter.ManifestMismatch):
+                    adapter.check_matches_manifest(bad_result, base_manifest)
+
+        bool_cases = [
+            (
+                "temperature",
+                {**base_result, "sampling": {**base_result["sampling"], "temperature": False}},
+                base_manifest,
+            ),
+            (
+                "seed",
+                {**base_result, "sampling": {**base_result["sampling"], "seed": True}},
+                {**base_manifest, "sampling": {**base_manifest["sampling"], "seed": 1}},
+            ),
+            (
+                "num_gpu_cpu",
+                {
+                    **base_result,
+                    "device_placement_requested": "cpu",
+                    "sampling": {**base_result["sampling"], "num_gpu": False},
+                },
+                {**base_manifest, "device_placement_requested": "cpu"},
+            ),
+            (
+                "num_gpu_default",
+                {
+                    **base_result,
+                    "sampling": {**base_result["sampling"], "num_gpu": True},
+                },
+                base_manifest,
+            ),
+            (
+                "num_ctx",
+                {**base_result, "sampling": {**base_result["sampling"], "num_ctx": True}},
+                {**base_manifest, "sampling": {**base_manifest["sampling"], "num_ctx": 1}},
+            ),
+            (
+                "num_predict",
+                {
+                    **base_result,
+                    "output_token_cap": 1,
+                    "sampling": {**base_result["sampling"], "num_predict": True},
+                },
+                {**base_manifest, "output_cap": 1},
+            ),
+            (
+                "output_token_cap",
+                {
+                    **base_result,
+                    "output_token_cap": True,
+                    "sampling": {**base_result["sampling"], "num_predict": 1},
+                },
+                {**base_manifest, "output_cap": 1},
+            ),
+        ]
+        for label, result_case, manifest_case in bool_cases:
+            with self.subTest(bool_field=label):
+                with self.assertRaises(adapter.ManifestMismatch):
+                    adapter.check_matches_manifest(result_case, manifest_case)
+
 
 if __name__ == "__main__":
     unittest.main()

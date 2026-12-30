@@ -23,6 +23,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       affected: ${{ steps.detect.outputs.affected }}
+      diff_physics_affected: ${{ steps.detect_diff_physics.outputs.affected }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,6 +45,15 @@ jobs:
             python/arkhe-validators/**
             pyproject.toml
             uv.lock
+            .github/workflows/python-heavy-ml-ci.yml
+      - name: Detect Reality Compiler differentiable physics backend paths
+        id: detect_diff_physics
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          extra-paths: |
+            python/reality_compiler/diff_physics_backend.py
+            python/reality_compiler/compiler_engine.py
+            python/reality_compiler/tests/test_diff_physics_backend.py
             .github/workflows/python-heavy-ml-ci.yml
 
   rsi-jax-cpu:
@@ -147,3 +157,43 @@ jobs:
             -m "not very_slow" \
             --import-mode=importlib \
             -v
+
+  reality-compiler-diff-physics:
+    name: Reality Compiler Differentiable Physics Backend (PyTorch CPU via uv)
+    needs: changes
+    if: needs.changes.outputs.diff_physics_affected == 'true' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      ARKHE_REQUIRE_DIFF_PHYSICS_BACKEND: "1"
+      PYTHONPATH: python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Cache uv packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-diff-physics-${{ hashFiles('python/reality_compiler/diff_physics_backend.py', 'python/reality_compiler/tests/test_diff_physics_backend.py') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-diff-physics-
+            ${{ runner.os }}-uv-
+
+      - name: Install uv
+        run: python -m pip install --no-cache-dir "uv>=0.6,<1.0"
+
+      - name: Run differentiable 2D mass-spring integration suite (PyTorch CPU, python -O)
+        run: |
+          uv run --no-project \
+            --with pytest==9.2.0 \
+            --with "torch>=2.0" \
+            --extra-index-url https://download.pytorch.org/whl/cpu \
+            python -O -m pytest python/reality_compiler/tests/test_diff_physics_backend.py -v

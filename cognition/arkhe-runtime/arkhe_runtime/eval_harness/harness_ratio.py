@@ -1,3 +1,5 @@
+from arkhe_runtime.f01_jcs_core import require_finite_float, require_finite_non_neg_float
+
 from .decomposition import DecompositionInstrument, TaskResult
 
 
@@ -20,10 +22,12 @@ class HarnessRatioCalculator:
         """
         decomposition = self.instrument.decompose(result)
 
-        bare_score = decomposition["model_capacity"]
-        scaffold_score = decomposition["scaffold_contribution"]
+        bare_score = require_finite_non_neg_float(decomposition["model_capacity"], "bare_score")
+        scaffold_score = require_finite_float(
+            decomposition["scaffold_contribution"], "scaffold_score"
+        )
 
-        if bare_score == 0:
-            return float("inf") if scaffold_score > 0 else 0.0
+        if bare_score == 0.0:
+            return float("inf") if scaffold_score > 0.0 else 0.0
 
         return scaffold_score / bare_score
