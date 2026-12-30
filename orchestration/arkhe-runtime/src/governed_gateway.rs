@@ -192,8 +192,12 @@ fn parse_hex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// Convert a signed [`ExecutionReceipt`] into an append-only [`EvidenceEnvelope`]
-/// keyed by its canonical MMR leaf hash so `/v1/evidence/{digest}` can serve it.
-pub fn receipt_to_evidence_envelope(receipt: &ExecutionReceipt) -> EvidenceEnvelope {
+/// keyed by its canonical MMR leaf hash so `/v1/evidence/{digest}` can serve it,
+/// preserving deterministic first-appearance `causal_parents`.
+pub fn receipt_to_evidence_envelope(
+    receipt: &ExecutionReceipt,
+    causal_parents: Vec<Digest32>,
+) -> EvidenceEnvelope {
     let record_hash = Digest32(receipt.leaf_hash());
     let subject = parse_blake3_digest(&receipt.intent_digest)
         .map(Digest32)
@@ -203,13 +207,19 @@ pub fn receipt_to_evidence_envelope(receipt: &ExecutionReceipt) -> EvidenceEnvel
         .as_deref()
         .and_then(parse_blake3_digest)
         .map(Digest32);
+    let mut deduped_parents = Vec::with_capacity(causal_parents.len());
+    for parent in causal_parents {
+        if !deduped_parents.contains(&parent) {
+            deduped_parents.push(parent);
+        }
+    }
     EvidenceEnvelope {
         record_hash,
         kind: "governed-execution-receipt".into(),
         subject,
         payload_digest: receipt.object_digest(),
         policy_digest,
-        causal_parents: vec![],
+        causal_parents: deduped_parents,
     }
 }
 
@@ -417,6 +427,7 @@ fn build_finalized_payload(
     store: &mut SqliteActivationStore,
     mmr: &MmrLog,
     outcome: GovernedOutcome,
+    causal_parents: Vec<Digest32>,
     now: i64,
     checkpoint_key_id: &str,
     checkpoint_signer: &SigningKey,
@@ -438,8 +449,14 @@ fn build_finalized_payload(
     let checkpoint = mmr
         .sign_checkpoint(now, checkpoint_key_id, checkpoint_signer)
         .map_err(|_| GovernedStageError::MmrCheckpoint)?;
-    enqueue_receipt_and_checkpoint_for_mirror(store, &outcome.receipt, &checkpoint, now)
-        .map_err(GovernedStageError::Storage)?;
+    enqueue_receipt_and_checkpoint_for_mirror(
+        store,
+        &outcome.receipt,
+        causal_parents,
+        &checkpoint,
+        now,
+    )
+    .map_err(GovernedStageError::Storage)?;
     Ok(FinalizedExecutionPayload {
         outcome,
         receipt_proof,
@@ -586,6 +603,7 @@ impl GovernedWriterHandle {
                         let _ = enqueue_receipt_and_checkpoint_for_mirror(
                             store,
                             &receipt,
+                            vec![],
                             &checkpoint,
                             now,
                         );
@@ -633,6 +651,7 @@ impl GovernedWriterHandle {
                                     store,
                                     &mmr,
                                     outcome,
+                                    vec![],
                                     now,
                                     &checkpoint_key_id,
                                     &checkpoint_signer,
@@ -674,6 +693,7 @@ impl GovernedWriterHandle {
                             store,
                             &mmr,
                             outcome,
+                            vec![],
                             now,
                             &checkpoint_key_id,
                             &checkpoint_signer,
@@ -1545,10 +1565,11 @@ pub fn spawn_mirror_replay_worker(
 fn enqueue_receipt_and_checkpoint_for_mirror(
     store: &mut SqliteActivationStore,
     receipt: &ExecutionReceipt,
+    causal_parents: Vec<Digest32>,
     checkpoint: &MmrCheckpoint,
     now: i64,
 ) -> Result<(), String> {
-    let receipt_env = receipt_to_evidence_envelope(receipt);
+    let receipt_env = receipt_to_evidence_envelope(receipt, causal_parents);
     let receipt_env_json =
         serde_json::to_string(&receipt_env).map_err(|e| format!("serialize receipt env: {e}"))?;
     let receipt_payload_json =
