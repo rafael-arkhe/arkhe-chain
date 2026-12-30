@@ -44,13 +44,24 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 
+try:
+    import pglast as _pglast
+    from pglast import ast as _pg_ast
+    from pglast import enums as _pg_enums
+    from pglast import parser as _pg_parser
+except ImportError:  # pragma: no cover - exercitado via testes de fallback fail-closed
+    _pglast = None  # type: ignore[assignment]
+    _pg_ast = None  # type: ignore[assignment]
+    _pg_enums = None  # type: ignore[assignment]
+    _pg_parser = None  # type: ignore[assignment]
+
 LockTimeoutScope = Literal["none", "local", "session"]
 SqlAstBackend = Literal["pglast", "fallback"]
 
 
 def sql_ast_backend() -> SqlAstBackend:
     """Retorna o backend ativo de inspeção AST PostgreSQL (`pglast` ou `fallback`)."""
-    return "fallback"
+    return "pglast" if _pglast is not None else "fallback"
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -468,6 +479,32 @@ POLYMORPHIC_TARGET_PREFIXES: frozenset[str] = frozenset(
     }
 )
 CHECK_CLAUSE_START_RE = re.compile(r"\bCHECK\s*\(", re.IGNORECASE)
+COLUMN_TYPE_TIMESTAMP_WITHOUT_TZ_RE = re.compile(
+    r"^\s*(?:pg_catalog\s*\.\s*)?TIMESTAMP\b"
+    r"(?!\s*(?:\(\s*\d+\s*\)\s*)?WITH\s+TIME\s+ZONE\b)",
+    re.IGNORECASE,
+)
+REFERENCES_CLAUSE_RE = re.compile(r"\bREFERENCES\b", re.IGNORECASE)
+ON_DELETE_CLAUSE_RE = re.compile(
+    r"\bON\s+DELETE\s+(?:CASCADE|RESTRICT|SET\s+NULL|SET\s+DEFAULT|NO\s+ACTION)\b",
+    re.IGNORECASE,
+)
+CONSTRAINT_NAME_RE = re.compile(
+    r"\bCONSTRAINT\s+(?P<name>\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)",
+    re.IGNORECASE,
+)
+FOREIGN_KEY_COLS_RE = re.compile(r"\bFOREIGN\s+KEY\s*\((?P<cols>[^)]+)\)", re.IGNORECASE)
+ALTER_ADD_COLUMN_ACTION_RE = re.compile(
+    r"^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?!CONSTRAINT\b|FOREIGN\b|PRIMARY\b|UNIQUE\b|CHECK\b|EXCLUDE\b)"
+    r"(?P<col>\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)\s+(?P<rest>.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+ALTER_COLUMN_TYPE_ACTION_RE = re.compile(
+    r"^ALTER\s+(?:COLUMN\s+)?(?P<col>\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)\s+"
+    r"(?:SET\s+DATA\s+)?TYPE\s+(?P<rest>.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
 RUST_UUID_V4_CALL_RE = re.compile(r"\b(?:uuid\s*::\s*)?Uuid\s*::\s*new_v4\s*\(")
 RUST_UUID_V4_ALLOW_RE = re.compile(
     r"//\s*uuidv4-allow:\s*security-token\s*\(\s*(?P<reason>[^)]+?)\s*\)",
@@ -917,6 +954,287 @@ def _extract_create_table_columns(stmt_text: str) -> tuple[str, list[str]] | Non
         if col_name:
             columns.append(col_name)
     return table_name, columns
+
+
+@dataclass(frozen=True)
+class _RelationalDdlInspection:
+    created_tables: list[tuple[str, list[str]]]
+    timestamp_without_tz: list[tuple[str, str]]
+    fk_missing_on_delete: list[tuple[str, str]]
+
+
+def _unquote_sql_ident(raw_ident: str) -> str:
+    ident = raw_ident.strip()
+    if len(ident) >= 2 and ident.startswith('"') and ident.endswith('"'):
+        return ident[1:-1].replace('""', '"').lower()
+    return ident.lower()
+
+
+def _is_ast_timestamp_without_tz(type_name: Any) -> bool:
+    """Retorna True se o nó `TypeName` representa `TIMESTAMP` sem timezone."""
+    if type_name is None:
+        return False
+    raw_names = getattr(type_name, "names", None) or ()
+    names = [str(getattr(n, "sval", "")).lower() for n in raw_names if getattr(n, "sval", None)]
+    if not names or names[-1] != "timestamp":
+        return False
+    return len(names) == 1 or (len(names) == 2 and names[0] == "pg_catalog")
+
+
+def _ast_fk_constraint_label(constr: Any) -> str:
+    conname = getattr(constr, "conname", None)
+    if conname:
+        return str(conname).lower()
+    fk_attrs = getattr(constr, "fk_attrs", None) or ()
+    col_names = [str(getattr(a, "sval", "")).lower() for a in fk_attrs if getattr(a, "sval", None)]
+    if col_names:
+        return ", ".join(col_names)
+    return "<unnamed>"
+
+
+def _ast_fk_has_explicit_on_delete(stmt_bytes: bytes, constr: Any) -> bool:
+    """Verifica se um nó `Constraint` (`CONSTR_FOREIGN`) declara `ON DELETE` explicitamente."""
+    del_action = getattr(constr, "fk_del_action", None)
+    if del_action in {"c", "r", "n", "d"}:
+        return True
+    if del_action != "a" or _pg_parser is None:
+        return False
+
+    loc = getattr(constr, "location", None)
+    if not isinstance(loc, int) or loc < 0 or loc >= len(stmt_bytes):
+        return False
+
+    tail = stmt_bytes[loc:].decode("utf-8", errors="ignore")
+    try:
+        tokens = list(_pg_parser.scan(tail))
+    except Exception:
+        return False
+
+    depth = 0
+    seen_references = False
+    for idx, tok in enumerate(tokens):
+        name = tok.name
+        if name == "ASCII_40":  # (
+            depth += 1
+            continue
+        if name == "ASCII_41":  # )
+            if depth == 0:
+                break
+            depth -= 1
+            continue
+        if depth > 0:
+            continue
+        if name in {"ASCII_44", "ASCII_59"}:  # , or ;
+            break
+        if name == "REFERENCES":
+            if seen_references:
+                break
+            seen_references = True
+            continue
+        if name == "ON" and idx + 1 < len(tokens) and tokens[idx + 1].name == "DELETE_P":
+            return True
+    return False
+
+
+def _inspect_relational_ddl_ast(stmt_text: str) -> _RelationalDdlInspection | None:
+    """Inspeciona `CREATE TABLE` / `ALTER TABLE` via AST PostgreSQL (`pglast`)."""
+    if _pglast is None or _pg_ast is None or _pg_enums is None:
+        return None
+    if not (CREATE_TABLE_NAME_RE.search(stmt_text) or ALTER_TABLE_RE.search(stmt_text)):
+        return _RelationalDdlInspection([], [], [])
+
+    try:
+        tree = _pglast.parse_sql(stmt_text)
+    except _pglast.Error:
+        return None
+
+    stmt_bytes = stmt_text.encode("utf-8")
+    created_tables: list[tuple[str, list[str]]] = []
+    timestamp_without_tz: list[tuple[str, str]] = []
+    fk_missing_on_delete: list[tuple[str, str]] = []
+
+    for raw_stmt in tree:
+        node = getattr(raw_stmt, "stmt", None)
+        if isinstance(node, _pg_ast.CreateStmt):
+            rel = getattr(node, "relation", None)
+            table_name = str(getattr(rel, "relname", None) or "<unknown>").lower()
+            columns: list[str] = []
+            for elt in getattr(node, "tableElts", None) or ():
+                if isinstance(elt, _pg_ast.ColumnDef):
+                    col_name = str(getattr(elt, "colname", None) or "").lower()
+                    if col_name:
+                        columns.append(col_name)
+                    if _is_ast_timestamp_without_tz(getattr(elt, "typeName", None)):
+                        timestamp_without_tz.append((table_name, col_name or "<unnamed>"))
+                    for constr in getattr(elt, "constraints", None) or ():
+                        if (
+                            isinstance(constr, _pg_ast.Constraint)
+                            and constr.contype == _pg_enums.ConstrType.CONSTR_FOREIGN
+                            and not _ast_fk_has_explicit_on_delete(stmt_bytes, constr)
+                        ):
+                            fk_label = (
+                                str(constr.conname).lower()
+                                if getattr(constr, "conname", None)
+                                else (col_name or "<unnamed>")
+                            )
+                            fk_missing_on_delete.append((table_name, fk_label))
+                elif (
+                    isinstance(elt, _pg_ast.Constraint)
+                    and elt.contype == _pg_enums.ConstrType.CONSTR_FOREIGN
+                    and not _ast_fk_has_explicit_on_delete(stmt_bytes, elt)
+                ):
+                    fk_missing_on_delete.append((table_name, _ast_fk_constraint_label(elt)))
+            if columns:
+                created_tables.append((table_name, columns))
+        elif isinstance(node, _pg_ast.AlterTableStmt):
+            rel = getattr(node, "relation", None)
+            table_name = str(getattr(rel, "relname", None) or "<unknown>").lower()
+            for cmd in getattr(node, "cmds", None) or ():
+                cmd_def = getattr(cmd, "def_", None)
+                if isinstance(cmd_def, _pg_ast.ColumnDef):
+                    col_name = str(
+                        getattr(cmd_def, "colname", None) or getattr(cmd, "name", None) or ""
+                    ).lower()
+                    if _is_ast_timestamp_without_tz(getattr(cmd_def, "typeName", None)):
+                        timestamp_without_tz.append((table_name, col_name or "<unnamed>"))
+                    for constr in getattr(cmd_def, "constraints", None) or ():
+                        if (
+                            isinstance(constr, _pg_ast.Constraint)
+                            and constr.contype == _pg_enums.ConstrType.CONSTR_FOREIGN
+                            and not _ast_fk_has_explicit_on_delete(stmt_bytes, constr)
+                        ):
+                            fk_label = (
+                                str(constr.conname).lower()
+                                if getattr(constr, "conname", None)
+                                else (col_name or "<unnamed>")
+                            )
+                            fk_missing_on_delete.append((table_name, fk_label))
+                elif (
+                    isinstance(cmd_def, _pg_ast.Constraint)
+                    and cmd_def.contype == _pg_enums.ConstrType.CONSTR_FOREIGN
+                    and not _ast_fk_has_explicit_on_delete(stmt_bytes, cmd_def)
+                ):
+                    fk_missing_on_delete.append((table_name, _ast_fk_constraint_label(cmd_def)))
+
+    return _RelationalDdlInspection(
+        created_tables=created_tables,
+        timestamp_without_tz=timestamp_without_tz,
+        fk_missing_on_delete=fk_missing_on_delete,
+    )
+
+
+def _fallback_fk_label(clause: str, default: str = "<unnamed>") -> str:
+    con_match = CONSTRAINT_NAME_RE.search(clause)
+    if con_match:
+        return _unquote_sql_ident(con_match.group("name"))
+    cols_match = FOREIGN_KEY_COLS_RE.search(clause)
+    if cols_match:
+        cols = [_unquote_sql_ident(c) for c in cols_match.group("cols").split(",") if c.strip()]
+        if cols:
+            return ", ".join(cols)
+    return default
+
+
+def _inspect_relational_ddl_fallback(masked_stmt: str) -> _RelationalDdlInspection:
+    """Fallback determinístico fail-closed quando `pglast` está ausente ou SQL é dinâmico parcial."""
+    created_tables: list[tuple[str, list[str]]] = []
+    timestamp_without_tz: list[tuple[str, str]] = []
+    fk_missing_on_delete: list[tuple[str, str]] = []
+
+    table_match = CREATE_TABLE_NAME_RE.match(masked_stmt)
+    if table_match:
+        table_name = _normalize_index_name(table_match.group("name"))
+        idx = table_match.end()
+        n = len(masked_stmt)
+        while idx < n and masked_stmt[idx].isspace():
+            idx += 1
+        if idx < n and masked_stmt[idx] == "(":
+            body = _extract_balanced_parens_body(masked_stmt, idx)
+            if body is not None:
+                columns: list[str] = []
+                for raw_item in _split_top_level_commas(body):
+                    item = raw_item.strip()
+                    if not item:
+                        continue
+                    ident_match = CREATE_TABLE_ITEM_IDENT_RE.match(item)
+                    is_table_constraint = False
+                    col_name = ""
+                    rest = ""
+                    if ident_match:
+                        quoted = ident_match.group("quoted")
+                        if quoted is not None:
+                            col_name = _unquote_sql_ident(quoted)
+                            rest = item[ident_match.end() :]
+                        else:
+                            unquoted = ident_match.group("unquoted")
+                            if unquoted.upper() in TABLE_CONSTRAINT_KEYWORDS:
+                                is_table_constraint = True
+                            else:
+                                col_name = unquoted.lower()
+                                rest = item[ident_match.end() :]
+                    else:
+                        is_table_constraint = True
+
+                    if not is_table_constraint and col_name:
+                        columns.append(col_name)
+                        if COLUMN_TYPE_TIMESTAMP_WITHOUT_TZ_RE.match(rest):
+                            timestamp_without_tz.append((table_name, col_name))
+                        if REFERENCES_CLAUSE_RE.search(rest) and not ON_DELETE_CLAUSE_RE.search(
+                            rest
+                        ):
+                            fk_missing_on_delete.append(
+                                (table_name, _fallback_fk_label(rest, col_name))
+                            )
+                    elif REFERENCES_CLAUSE_RE.search(item) and not ON_DELETE_CLAUSE_RE.search(item):
+                        fk_missing_on_delete.append((table_name, _fallback_fk_label(item)))
+                if columns:
+                    created_tables.append((table_name, columns))
+
+    alter_header = ALTER_TABLE_HEADER_RE.match(masked_stmt)
+    if alter_header:
+        alter_name_match = ALTER_TABLE_NAME_RE.match(masked_stmt)
+        table_name = (
+            _normalize_index_name(alter_name_match.group("name"))
+            if alter_name_match
+            else "<unknown>"
+        )
+        body = masked_stmt[alter_header.end() :]
+        for raw_action in _split_top_level_commas(body):
+            action = raw_action.strip()
+            if not action:
+                continue
+            add_col_match = ALTER_ADD_COLUMN_ACTION_RE.match(action)
+            if add_col_match:
+                col_name = _unquote_sql_ident(add_col_match.group("col"))
+                rest = add_col_match.group("rest")
+                if COLUMN_TYPE_TIMESTAMP_WITHOUT_TZ_RE.match(rest):
+                    timestamp_without_tz.append((table_name, col_name))
+                if REFERENCES_CLAUSE_RE.search(rest) and not ON_DELETE_CLAUSE_RE.search(rest):
+                    fk_missing_on_delete.append((table_name, _fallback_fk_label(rest, col_name)))
+                continue
+            alter_type_match = ALTER_COLUMN_TYPE_ACTION_RE.match(action)
+            if alter_type_match:
+                col_name = _unquote_sql_ident(alter_type_match.group("col"))
+                rest = alter_type_match.group("rest")
+                if COLUMN_TYPE_TIMESTAMP_WITHOUT_TZ_RE.match(rest):
+                    timestamp_without_tz.append((table_name, col_name))
+                continue
+            if REFERENCES_CLAUSE_RE.search(action) and not ON_DELETE_CLAUSE_RE.search(action):
+                fk_missing_on_delete.append((table_name, _fallback_fk_label(action)))
+
+    return _RelationalDdlInspection(
+        created_tables=created_tables,
+        timestamp_without_tz=timestamp_without_tz,
+        fk_missing_on_delete=fk_missing_on_delete,
+    )
+
+
+def _inspect_relational_ddl(stmt_text: str, masked_stmt: str) -> _RelationalDdlInspection:
+    """Inspeciona DDL relacional priorizando AST `pglast` com fallback fail-closed."""
+    ast_result = _inspect_relational_ddl_ast(stmt_text)
+    if ast_result is not None:
+        return ast_result
+    return _inspect_relational_ddl_fallback(masked_stmt)
 
 
 def _has_repeating_sequence(indices: set[int]) -> bool:
@@ -1431,10 +1749,11 @@ def _audit_statement_rules(
         RULE_REPEATING_COLUMN_GROUP not in allowed
         or RULE_POLYMORPHIC_ASSOCIATION_FORBIDDEN not in allowed
         or RULE_UNCONSTRAINED_POLYMORPHIC_REF not in allowed
+        or RULE_TIMESTAMP_WITHOUT_TZ not in allowed
+        or RULE_FK_MISSING_ON_DELETE not in allowed
     ):
-        created_table = _extract_create_table_columns(masked)
-        if created_table is not None:
-            table_name, columns = created_table
+        relational_inspection = _inspect_relational_ddl(stmt_text, masked)
+        for table_name, columns in relational_inspection.created_tables:
             if RULE_REPEATING_COLUMN_GROUP not in allowed:
                 for group_key, group_cols in _find_repeating_column_groups(columns):
                     cols_display = ", ".join(f"`{col}`" for col in group_cols)
@@ -1485,6 +1804,38 @@ def _audit_statement_rules(
                             ),
                         )
                     )
+        if RULE_TIMESTAMP_WITHOUT_TZ not in allowed:
+            for table_name, col_name in relational_inspection.timestamp_without_tz:
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=line,
+                        rule=RULE_TIMESTAMP_WITHOUT_TZ,
+                        message=(
+                            f"Coluna `{table_name}.{col_name}` usa `TIMESTAMP` sem fuso horário "
+                            "(`TIMESTAMP WITHOUT TIME ZONE`); utilize `TIMESTAMPTZ` "
+                            "(`TIMESTAMP WITH TIME ZONE`) para evitar ambiguidade de fuso e "
+                            "horário de verão, ou declare opt-out via "
+                            "`-- zero-downtime-allow: TIMESTAMP_WITHOUT_TZ (<justificativa>)`."
+                        ),
+                    )
+                )
+        if RULE_FK_MISSING_ON_DELETE not in allowed:
+            for table_name, fk_label in relational_inspection.fk_missing_on_delete:
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=line,
+                        rule=RULE_FK_MISSING_ON_DELETE,
+                        message=(
+                            f"Chave estrangeira `{table_name}.{fk_label}` (`REFERENCES`) não "
+                            "declara ação `ON DELETE` explícita (`CASCADE`, `RESTRICT`, "
+                            "`SET NULL`, `SET DEFAULT` ou `NO ACTION`); especifique a política "
+                            "referencial ou declare opt-out via "
+                            "`-- zero-downtime-allow: FK_MISSING_ON_DELETE (<justificativa>)`."
+                        ),
+                    )
+                )
 
 
 def _update_do_lock_timeout_state(
