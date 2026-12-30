@@ -13,6 +13,7 @@ use super::{
     build_evidence_cache, has_clause_antonym_or_role_inversion_from_analyzed,
     has_negation_mismatch_from_analyzed, validate_unicode_inputs, AnalyzedText, CitationError,
     CitationVerifier, Claim, Evidence, NliLabel, NliModelError, NliScore, OverlapVerifier,
+    UnitThreshold,
 };
 
 // ---- Pinned local ONNX NLI cross-encoder ----
@@ -743,6 +744,13 @@ impl NliEntailmentVerifier {
 
     pub fn model_digest(&self) -> &str {
         &self.model_digest
+    }
+
+    /// Retorna uma instância com limiar mínimo de entailment validado em `[0.0, 1.0]`.
+    pub fn with_min_entailment(mut self, min_entailment_score: f64) -> Result<Self, CitationError> {
+        let validated = UnitThreshold::try_new(min_entailment_score)?;
+        self.min_entailment_score = validated.get();
+        Ok(self)
     }
 
     pub(super) fn score_pair_analyzed(

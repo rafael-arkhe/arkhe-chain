@@ -55,14 +55,53 @@ pub struct NliScore {
     pub entailment: f64,
 }
 
+/// Limiar probabilístico validado no intervalo fechado `[0.0, 1.0]`.
+///
+/// Rejeita `NaN`, `±Inf` e valores fora de `[0.0, 1.0]` na construção,
+/// eliminando comparações *fail-open* como `score < f64::NAN`.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct UnitThreshold(f64);
+
+impl UnitThreshold {
+    /// Constrói um limiar validado garantindo finitude e intervalo `[0.0, 1.0]`.
+    pub fn try_new(value: f64) -> Result<Self, CitationError> {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err(CitationError::InvalidThreshold { value });
+        }
+        Ok(Self(if value == 0.0 { 0.0 } else { value }))
+    }
+
+    /// Retorna o valor `f64` garantidamente finito no intervalo `[0.0, 1.0]`.
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
 impl NliScore {
+    /// Converte as probabilidades NLI para basis points `(contradiction_bps, neutral_bps, entailment_bps)`
+    /// somando `10_000`, rejeitando `NaN`, `±Inf` ou valores fora de `[0.0, 1.0]`.
+    pub fn try_to_bps(&self) -> Result<(u32, u32, u32), CitationError> {
+        let valid = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
+        if !valid(self.contradiction) || !valid(self.neutral) || !valid(self.entailment) {
+            return Err(CitationError::InvalidNliScore {
+                contradiction: self.contradiction,
+                neutral: self.neutral,
+                entailment: self.entailment,
+            });
+        }
+        let c = (self.contradiction * 10_000.0).round() as u32;
+        let n = ((self.neutral * 10_000.0).round() as u32).min(10_000u32.saturating_sub(c));
+        let e = 10_000u32.saturating_sub(c.saturating_add(n));
+        Ok((c, n, e))
+    }
+
     /// Basis-point integer encoding `(contradiction_bps, neutral_bps, entailment_bps)`
     /// summing to 10_000 for deterministic integer-only JSON/CBOR reports.
+    ///
+    /// Em modo *fail-closed*, retorna `(10_000, 0, 0)` (100% contradição) caso qualquer
+    /// componente seja `NaN`, `±Inf` ou esteja fora de `[0.0, 1.0]`.
     pub fn to_bps(&self) -> (u32, u32, u32) {
-        let c = (self.contradiction.clamp(0.0, 1.0) * 10_000.0).round() as u32;
-        let n = (self.neutral.clamp(0.0, 1.0) * 10_000.0).round() as u32;
-        let e = 10_000u32.saturating_sub(c.saturating_add(n));
-        (c, n, e)
+        self.try_to_bps().unwrap_or((10_000, 0, 0))
     }
 }
 
@@ -116,6 +155,16 @@ pub enum CitationError {
     SuspiciousUnicodeObfuscation {
         codepoint: u32,
     },
+    /// Limiar probabilístico inválido (`NaN`, `±Inf` ou fora de `[0.0, 1.0]`).
+    InvalidThreshold {
+        value: f64,
+    },
+    /// Pontuação NLI inválida (`NaN`, `±Inf` ou componente fora de `[0.0, 1.0]`).
+    InvalidNliScore {
+        contradiction: f64,
+        neutral: f64,
+        entailment: f64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +209,21 @@ impl Default for OverlapVerifier {
         Self {
             min_keyword_overlap: 0.5,
         }
+    }
+}
+
+impl OverlapVerifier {
+    /// Constrói um `OverlapVerifier` com limiar mínimo validado em `[0.0, 1.0]`.
+    pub fn with_min_overlap(min_keyword_overlap: f64) -> Result<Self, CitationError> {
+        let validated = UnitThreshold::try_new(min_keyword_overlap)?;
+        Ok(Self {
+            min_keyword_overlap: validated.get(),
+        })
+    }
+
+    /// Retorna o limiar mínimo de sobreposição de palavras-chave validado.
+    pub fn min_keyword_overlap(&self) -> Result<UnitThreshold, CitationError> {
+        UnitThreshold::try_new(self.min_keyword_overlap)
     }
 }
 
