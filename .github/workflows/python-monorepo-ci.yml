@@ -169,13 +169,41 @@ jobs:
       - name: Run ActionGate -> Reality Compiler consumer test without cryptography
         run: PYTHONPATH=cognition/arkhe-runtime:python pytest -v cognition/arkhe-runtime/tests/test_reality_adapter_consumer.py
 
-      - name: Run Reality Compiler service_cli fail-closed smoke checks
+      - name: Verify Reality Compiler CLI fail-closed readiness and export-evidence
         run: |
           set -euo pipefail
           PYTHONPATH=python python -m reality_compiler.service_cli readiness --json > /tmp/rc-readiness.json
-          python -c 'import json; d = json.load(open("/tmp/rc-readiness.json", encoding="utf-8")); assert d["verdict"] == "FREEZE_NOT_AUTHORIZED", d["verdict"]'
-          PYTHONPATH=python python -m reality_compiler.service_cli export-evidence --output /tmp/rc-evidence.json > /dev/null
-          python -c 'import json; d = json.load(open("/tmp/rc-evidence.json", encoding="utf-8")); assert d["schema_version"] == "arkhe-reality-compiler-gate/v1" and d["subsystems"] and d["invariants"] and d["acceptance_criteria"], list(d.keys())'
+          set +e
+          PYTHONPATH=python python -m reality_compiler.service_cli readiness --json --strict > /tmp/rc-readiness-strict.json
+          strict_rc=$?
+          set -e
+          if [[ "$strict_rc" -ne 2 ]]; then
+            echo "Esperado código de saída 2 (fail-closed) em readiness --strict, obtido: $strict_rc" >&2
+            exit 1
+          fi
+          PYTHONPATH=python python -m reality_compiler.service_cli export-evidence --output /tmp/rc-gate-evidence.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          readiness = json.loads(Path("/tmp/rc-readiness.json").read_text(encoding="utf-8"))
+          strict_readiness = json.loads(Path("/tmp/rc-readiness-strict.json").read_text(encoding="utf-8"))
+          evidence = json.loads(Path("/tmp/rc-gate-evidence.json").read_text(encoding="utf-8"))
+
+          if readiness.get("total_criteria") != 25:
+              raise SystemExit(f"total_criteria inesperado: {readiness.get('total_criteria')}")
+          if readiness.get("verdict") != "FREEZE_NOT_AUTHORIZED":
+              raise SystemExit(f"verdict inesperado sem evidência assinada: {readiness.get('verdict')}")
+          if strict_readiness.get("verdict") != "FREEZE_NOT_AUTHORIZED":
+              raise SystemExit(f"verdict strict inesperado: {strict_readiness.get('verdict')}")
+          if evidence.get("schema_version") != "arkhe-reality-compiler-gate/v1":
+              raise SystemExit(f"schema_version inesperado: {evidence.get('schema_version')}")
+          if len(evidence.get("subsystems", {})) != 12 or len(evidence.get("invariants", {})) != 16:
+              raise SystemExit("export-evidence incompleto (subsystems/invariants)")
+          if len(evidence.get("tests", {})) != 16 or len(evidence.get("acceptance_criteria", {})) != 25:
+              raise SystemExit("export-evidence incompleto (tests/acceptance_criteria)")
+          print("ok: CLI service_cli readiness --json (--strict fail-closed) e export-evidence validados.")
+          PY
 
   uv-workspace-and-native:
     name: Unified uv Workspace, arkhe-native PyO3 & Integrated Tests
@@ -295,6 +323,10 @@ jobs:
       - name: Verify MLOps ExperimentTracker & fail-closed drift/latency gate
         run: |
           uv run --frozen --no-sync pytest cognition/arkhe-runtime/tests/test_mlops_tracking.py -v
+
+      - name: Verify ActionGate -> Reality Compiler canonical adapter consumer test
+        run: |
+          uv run --frozen --no-sync pytest cognition/arkhe-runtime/tests/test_reality_adapter_consumer.py -v
 
       - name: Run arkhe-rsi-jax hygiene and provenance test suite
         env:
