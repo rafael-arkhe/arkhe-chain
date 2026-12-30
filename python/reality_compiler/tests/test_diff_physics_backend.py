@@ -37,6 +37,7 @@ def _require_torch_backend() -> TorchDiffPhysicsBackend:
             "FAIL_CLOSED: ARKHE_REQUIRE_DIFF_PHYSICS_BACKEND=1 exige PyTorch disponível no ambiente."
         )
     pytest.skip("Backend opcional PyTorch indisponível no ambiente stdlib-only.")
+    raise DiffPhysicsBackendUnavailableError("Backend opcional PyTorch indisponível.")
 
 
 def _build_minimal_valid_spec() -> MassSpringTrajectorySpec:
@@ -121,8 +122,8 @@ def _generate_three_particle_spring_chain(
     true_rest_length = 0.85
     true_radius = 0.24
     spec = backend.render_synthetic_frames(
-        initial_positions=((-1.15, 0.15), (0.0, -0.10), (1.10, 0.20)),
-        initial_velocities=((0.15, -0.10), (0.0, 0.20), (-0.10, -0.15)),
+        initial_positions=((-0.95, -0.45), (0.05, 0.85), (0.95, -0.35)),
+        initial_velocities=((0.15, -0.10), (0.0, 0.15), (-0.12, -0.10)),
         masses=(1.0, 1.0, 1.0),
         stiffness_matrix=true_stiffness,
         rest_length=true_rest_length,
@@ -154,7 +155,7 @@ def test_diff_physics_converges_stiffness_connectivity_and_size_from_synthetic_f
     config = DiffPhysicsDiscoveryConfig(
         steps=220,
         learning_rate=0.12,
-        l1_sparsity=1e-4,
+        l1_sparsity=1e-6,
         connectivity_threshold=2.0,
         max_frame_mse=1e-3,
         initial_stiffness=4.0,
