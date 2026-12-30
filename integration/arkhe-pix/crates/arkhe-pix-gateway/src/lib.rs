@@ -254,6 +254,9 @@ impl PixGatewayServer {
         if map.contains_key(nonce) {
             return false;
         }
+        if map.len() >= self.config.max_seen_nonces {
+            return false;
+        }
         map.insert(nonce.to_owned(), now);
         true
     }
@@ -272,7 +275,7 @@ impl PixGatewayServer {
     }
 
     fn handle_sign(&self, body: &[u8], now: u64) -> (u16, Vec<u8>) {
-        let req: SignMessageRequest = match serde_json::from_slice(body) {
+        let req: SignMessageRequest = match parse_strict_json_slice(body) {
             Ok(v) => v,
             Err(err) => {
                 return (
@@ -308,7 +311,7 @@ impl PixGatewayServer {
     }
 
     fn handle_create_cob(&self, body: &[u8], now: u64) -> (u16, Vec<u8>) {
-        let req: GatewayCobRequest = match serde_json::from_slice(body) {
+        let req: GatewayCobRequest = match parse_strict_json_slice(body) {
             Ok(v) => v,
             Err(err) => {
                 return (
@@ -331,7 +334,7 @@ impl PixGatewayServer {
     }
 
     fn handle_put_cob(&self, body: &[u8], now: u64) -> (u16, Vec<u8>) {
-        let req: GatewayPutCobRequest = match serde_json::from_slice(body) {
+        let req: GatewayPutCobRequest = match parse_strict_json_slice(body) {
             Ok(v) => v,
             Err(err) => {
                 return (
@@ -358,7 +361,7 @@ impl PixGatewayServer {
     }
 
     fn handle_get_cob(&self, body: &[u8], now: u64) -> (u16, Vec<u8>) {
-        let req: GatewayCobLookupRequest = match serde_json::from_slice(body) {
+        let req: GatewayCobLookupRequest = match parse_strict_json_slice(body) {
             Ok(v) => v,
             Err(err) => {
                 return (
@@ -381,7 +384,7 @@ impl PixGatewayServer {
     }
 
     fn handle_get_settlement(&self, body: &[u8], now: u64) -> (u16, Vec<u8>) {
-        let req: GatewaySettlementRequest = match serde_json::from_slice(body) {
+        let req: GatewaySettlementRequest = match parse_strict_json_slice(body) {
             Ok(v) => v,
             Err(err) => {
                 return (
@@ -407,7 +410,7 @@ impl PixGatewayServer {
     }
 
     fn handle_attestations(&self, body: &[u8], now: u64) -> (u16, Vec<u8>) {
-        let req: GatewayAttestationsRequest = match serde_json::from_slice(body) {
+        let req: GatewayAttestationsRequest = match parse_strict_json_slice(body) {
             Ok(v) => v,
             Err(err) => {
                 return (
@@ -465,7 +468,7 @@ impl PixGatewayServer {
     }
 
     fn handle_verify_icp_brasil(&self, body: &[u8], now: u64) -> (u16, Vec<u8>) {
-        let req: GatewayIcpBrasilVerifyRequest = match serde_json::from_slice(body) {
+        let req: GatewayIcpBrasilVerifyRequest = match parse_strict_json_slice(body) {
             Ok(v) => v,
             Err(err) => {
                 return (
@@ -735,7 +738,10 @@ fn read_http_request<S: Read>(
     let version = parts
         .next()
         .ok_or_else(|| "missing HTTP version".to_owned())?;
-    if !version.starts_with("HTTP/1.") {
+    if parts.next().is_some() {
+        return Err("malformed HTTP request line: unexpected trailing tokens".into());
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return Err("unsupported HTTP version".into());
     }
 
@@ -747,7 +753,14 @@ fn read_http_request<S: Read>(
         let (k, v) = line
             .split_once(':')
             .ok_or_else(|| "malformed HTTP header".to_owned())?;
-        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        let name = k.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return Err("empty HTTP header name".into());
+        }
+        if headers.contains_key(&name) {
+            return Err(format!("duplicate HTTP header: {name}"));
+        }
+        headers.insert(name, v.trim().to_owned());
     }
 
     if headers.contains_key("transfer-encoding") {
@@ -764,6 +777,9 @@ fn read_http_request<S: Read>(
     }
 
     let mut body = buf[header_end + 4..].to_vec();
+    if body.len() > content_length {
+        return Err("request body length exceeds Content-Length".into());
+    }
     while body.len() < content_length {
         let n = stream
             .read(&mut tmp)
@@ -771,9 +787,14 @@ fn read_http_request<S: Read>(
         if n == 0 {
             return Err("unexpected EOF in request body".into());
         }
+        if body.len().saturating_add(n) > content_length {
+            return Err("request body length exceeds Content-Length".into());
+        }
         body.extend_from_slice(&tmp[..n]);
     }
-    body.truncate(content_length);
+    if body.len() != content_length {
+        return Err("request body length does not match Content-Length".into());
+    }
 
     Ok(ParsedHttpRequest {
         method,
