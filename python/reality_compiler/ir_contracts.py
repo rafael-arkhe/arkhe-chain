@@ -2485,3 +2485,725 @@ class RealityIRGraph:
             "@context": RO_CRATE_1_3_CONTEXT,
             "@graph": graph_entries,
         }
+
+
+# ---------------------------------------------------------------------------
+# Extensão especializada: Nanofotônica Quântica Experimental (Loop DSqVlhPf-uU)
+# Mapeamento fail-closed das 5 camadas epistêmicas para RealityIR.Physical /
+# RealityIR.Quantum, EpistemicCategory e DataOrigin (RC-M03, RC-M04, RC-I01, RC-I13)
+# ---------------------------------------------------------------------------
+
+EXPERIMENTAL_NANOPHOTONICS_PROFILE_ID = "DSqVlhPf-uU.ExperimentalNanophotonics.v0.1"
+EXPERIMENTAL_NANOPHOTONICS_SUPPORTED_EXTENSIONS: frozenset[RealityExtension] = frozenset(
+    {
+        RealityExtension.PHYSICAL,
+        RealityExtension.QUANTUM,
+    }
+)
+
+
+class ExperimentalEvidenceTier(str, Enum):
+    """As 5 camadas epistêmicas canônicas do loop ``DSqVlhPf-uU`` (Nanofotônica Quântica Experimental)."""
+
+    LITERATURE_REVIEW = "literature_review"
+    NUMERICAL_SIMULATION_FEM = "numerical_simulation_fem"
+    TEST_SUBSTRATE_CHARACTERIZATION = "test_substrate_characterization"
+    FABRICATED_DEVICE_CLASSICAL = "fabricated_device_classical"
+    FABRICATED_DEVICE_QUANTUM = "fabricated_device_quantum"
+
+
+@dataclass(frozen=True)
+class ExperimentalTierMappingSpec:
+    """Contrato imutável de mapeamento fail-closed para uma camada de ``ExperimentalEvidenceTier``."""
+
+    tier: ExperimentalEvidenceTier
+    epistemic_rank: int
+    allowed_categories: frozenset[EpistemicCategory]
+    allowed_origins: frozenset[DataOrigin]
+    allowed_extensions: frozenset[RealityExtension]
+    requires_synthetic: bool
+    forbids_synthetic: bool
+    requires_observation_record: bool
+    canonical_symbols: frozenset[str]
+
+
+EXPERIMENTAL_NANOPHOTONICS_TIER_SPECS: Mapping[
+    ExperimentalEvidenceTier, ExperimentalTierMappingSpec
+] = {
+    ExperimentalEvidenceTier.LITERATURE_REVIEW: ExperimentalTierMappingSpec(
+        tier=ExperimentalEvidenceTier.LITERATURE_REVIEW,
+        epistemic_rank=1,
+        allowed_categories=frozenset(
+            {
+                EpistemicCategory.ASSUMPTION,
+                EpistemicCategory.HYPOTHESIS,
+                EpistemicCategory.INFERENCE,
+                EpistemicCategory.MODEL,
+            }
+        ),
+        allowed_origins=frozenset(
+            {
+                DataOrigin.THEORETICAL,
+                DataOrigin.DERIVED,
+            }
+        ),
+        allowed_extensions=frozenset(
+            {
+                RealityExtension.PHYSICAL,
+                RealityExtension.QUANTUM,
+            }
+        ),
+        requires_synthetic=False,
+        forbids_synthetic=False,
+        requires_observation_record=False,
+        canonical_symbols=frozenset(
+            {
+                "NanophotonicLiteratureClaim",
+                "NanophotonicQuantumLiteratureClaim",
+            }
+        ),
+    ),
+    ExperimentalEvidenceTier.NUMERICAL_SIMULATION_FEM: ExperimentalTierMappingSpec(
+        tier=ExperimentalEvidenceTier.NUMERICAL_SIMULATION_FEM,
+        epistemic_rank=2,
+        allowed_categories=frozenset(
+            {
+                EpistemicCategory.MODEL,
+                EpistemicCategory.PREDICTION,
+                EpistemicCategory.HYPOTHESIS,
+            }
+        ),
+        allowed_origins=frozenset(
+            {
+                DataOrigin.SIMULATION,
+                DataOrigin.SYNTHETIC,
+            }
+        ),
+        allowed_extensions=frozenset(
+            {
+                RealityExtension.PHYSICAL,
+                RealityExtension.QUANTUM,
+            }
+        ),
+        requires_synthetic=True,
+        forbids_synthetic=False,
+        requires_observation_record=False,
+        canonical_symbols=frozenset(
+            {
+                "NanophotonicFemSimulation",
+                "NanophotonicQuantumSimulation",
+            }
+        ),
+    ),
+    ExperimentalEvidenceTier.TEST_SUBSTRATE_CHARACTERIZATION: ExperimentalTierMappingSpec(
+        tier=ExperimentalEvidenceTier.TEST_SUBSTRATE_CHARACTERIZATION,
+        epistemic_rank=3,
+        allowed_categories=frozenset(
+            {
+                EpistemicCategory.OBSERVATION,
+                EpistemicCategory.INTERVENTION,
+                EpistemicCategory.INFERENCE,
+            }
+        ),
+        allowed_origins=frozenset(
+            {
+                DataOrigin.SENSOR,
+                DataOrigin.EXPERIMENT,
+            }
+        ),
+        allowed_extensions=frozenset({RealityExtension.PHYSICAL}),
+        requires_synthetic=False,
+        forbids_synthetic=True,
+        requires_observation_record=True,
+        canonical_symbols=frozenset({"NanophotonicTestSubstrateMeasurement"}),
+    ),
+    ExperimentalEvidenceTier.FABRICATED_DEVICE_CLASSICAL: ExperimentalTierMappingSpec(
+        tier=ExperimentalEvidenceTier.FABRICATED_DEVICE_CLASSICAL,
+        epistemic_rank=4,
+        allowed_categories=frozenset(
+            {
+                EpistemicCategory.OBSERVATION,
+                EpistemicCategory.EVIDENCE,
+                EpistemicCategory.INTERVENTION,
+            }
+        ),
+        allowed_origins=frozenset(
+            {
+                DataOrigin.EXPERIMENT,
+                DataOrigin.SENSOR,
+            }
+        ),
+        allowed_extensions=frozenset({RealityExtension.PHYSICAL}),
+        requires_synthetic=False,
+        forbids_synthetic=True,
+        requires_observation_record=True,
+        canonical_symbols=frozenset({"NanophotonicFabricatedDeviceMeasurement"}),
+    ),
+    ExperimentalEvidenceTier.FABRICATED_DEVICE_QUANTUM: ExperimentalTierMappingSpec(
+        tier=ExperimentalEvidenceTier.FABRICATED_DEVICE_QUANTUM,
+        epistemic_rank=5,
+        allowed_categories=frozenset(
+            {
+                EpistemicCategory.OBSERVATION,
+                EpistemicCategory.EVIDENCE,
+                EpistemicCategory.INTERVENTION,
+            }
+        ),
+        allowed_origins=frozenset(
+            {
+                DataOrigin.EXPERIMENT,
+                DataOrigin.SENSOR,
+            }
+        ),
+        allowed_extensions=frozenset({RealityExtension.QUANTUM}),
+        requires_synthetic=False,
+        forbids_synthetic=True,
+        requires_observation_record=True,
+        canonical_symbols=frozenset({"NanophotonicQuantumDeviceMeasurement"}),
+    ),
+}
+
+_NANOPHOTONICS_SYMBOL_TO_TIER: Mapping[str, ExperimentalEvidenceTier] = {
+    symbol: tier
+    for tier, spec in EXPERIMENTAL_NANOPHOTONICS_TIER_SPECS.items()
+    for symbol in spec.canonical_symbols
+}
+
+
+def _coerce_experimental_tier(
+    value: ExperimentalEvidenceTier | str,
+) -> ExperimentalEvidenceTier:
+    if isinstance(value, ExperimentalEvidenceTier):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        try:
+            return ExperimentalEvidenceTier(normalized)
+        except ValueError as exc:
+            raise EpistemicLaunderingError(
+                f"Camada epistêmica experimental desconhecida: {value!r}."
+            ) from exc
+    raise EpistemicLaunderingError(
+        f"Tipo inválido para ExperimentalEvidenceTier: {type(value).__name__}."
+    )
+
+
+def _build_nanophotonics_ontology_catalog() -> tuple[
+    dict[RealityExtension, tuple[str, ...]],
+    dict[RealityExtension, tuple[ShaclNodeShape, ...]],
+]:
+    symbols: dict[RealityExtension, tuple[str, ...]] = {
+        RealityExtension.PHYSICAL: (
+            "NanophotonicLiteratureClaim",
+            "NanophotonicFemSimulation",
+            "NanophotonicTestSubstrateMeasurement",
+            "NanophotonicFabricatedDeviceMeasurement",
+        ),
+        RealityExtension.QUANTUM: (
+            "NanophotonicQuantumLiteratureClaim",
+            "NanophotonicQuantumSimulation",
+            "NanophotonicQuantumDeviceMeasurement",
+        ),
+    }
+    shapes: dict[RealityExtension, tuple[ShaclNodeShape, ...]] = {
+        RealityExtension.PHYSICAL: (
+            ShaclNodeShape(
+                shape_id="rc:shape:exp_qnp:physical:NanophotonicLiteratureClaim",
+                extension=RealityExtension.PHYSICAL,
+                target_symbol_type="NanophotonicLiteratureClaim",
+                properties=(
+                    ShaclPropertyConstraint(
+                        path="doi_or_ref", expected_type="str", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="metric_name", expected_type="str", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="reported_value", expected_type="number", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="unit", expected_type="str", min_count=1, max_count=1
+                    ),
+                ),
+                closed=True,
+            ),
+            ShaclNodeShape(
+                shape_id="rc:shape:exp_qnp:physical:NanophotonicFemSimulation",
+                extension=RealityExtension.PHYSICAL,
+                target_symbol_type="NanophotonicFemSimulation",
+                properties=(
+                    ShaclPropertyConstraint(
+                        path="solver", expected_type="str", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="mesh_ref", expected_type="str", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="metric_name", expected_type="str", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="simulated_value", expected_type="number", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="unit", expected_type="str", min_count=1, max_count=1
+                    ),
+                ),
+                closed=True,
+            ),
+            ShaclNodeShape(
+                shape_id="rc:shape:exp_qnp:physical:NanophotonicTestSubstrateMeasurement",
+                extension=RealityExtension.PHYSICAL,
+                target_symbol_type="NanophotonicTestSubstrateMeasurement",
+                properties=(
+                    ShaclPropertyConstraint(
+                        path="substrate_lot_id", expected_type="str", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="metric_name", expected_type="str", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="value", expected_type="number", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="uncertainty",
+                        expected_type="number",
+                        min_count=1,
+                        max_count=1,
+                        min_inclusive=0.0,
+                    ),
+                    ShaclPropertyConstraint(
+                        path="unit", expected_type="str", min_count=1, max_count=1
+                    ),
+                ),
+                closed=True,
+            ),
+            ShaclNodeShape(
+                shape_id="rc:shape:exp_qnp:physical:NanophotonicFabricatedDeviceMeasurement",
+                extension=RealityExtension.PHYSICAL,
+                target_symbol_type="NanophotonicFabricatedDeviceMeasurement",
+                properties=(
+                    ShaclPropertyConstraint(
+                        path="device_id", expected_type="str", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="wafer_run_id", expected_type="str", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="metric_name", expected_type="str", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="value", expected_type="number", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="uncertainty",
+                        expected_type="number",
+                        min_count=1,
+                        max_count=1,
+                        min_inclusive=0.0,
+                    ),
+                    ShaclPropertyConstraint(
+                        path="unit", expected_type="str", min_count=1, max_count=1
+                    ),
+                ),
+                closed=True,
+            ),
+        ),
+        RealityExtension.QUANTUM: (
+            ShaclNodeShape(
+                shape_id="rc:shape:exp_qnp:quantum:NanophotonicQuantumLiteratureClaim",
+                extension=RealityExtension.QUANTUM,
+                target_symbol_type="NanophotonicQuantumLiteratureClaim",
+                properties=(
+                    ShaclPropertyConstraint(
+                        path="doi_or_ref", expected_type="str", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="observable", expected_type="str", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="reported_value", expected_type="number", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="unit", expected_type="str", min_count=1, max_count=1
+                    ),
+                ),
+                closed=True,
+            ),
+            ShaclNodeShape(
+                shape_id="rc:shape:exp_qnp:quantum:NanophotonicQuantumSimulation",
+                extension=RealityExtension.QUANTUM,
+                target_symbol_type="NanophotonicQuantumSimulation",
+                properties=(
+                    ShaclPropertyConstraint(
+                        path="solver", expected_type="str", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="hilbert_dim",
+                        expected_type="int",
+                        min_count=1,
+                        max_count=1,
+                        min_inclusive=2,
+                    ),
+                    ShaclPropertyConstraint(
+                        path="observable", expected_type="str", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="simulated_value", expected_type="number", min_count=1, max_count=1
+                    ),
+                ),
+                closed=True,
+            ),
+            ShaclNodeShape(
+                shape_id="rc:shape:exp_qnp:quantum:NanophotonicQuantumDeviceMeasurement",
+                extension=RealityExtension.QUANTUM,
+                target_symbol_type="NanophotonicQuantumDeviceMeasurement",
+                properties=(
+                    ShaclPropertyConstraint(
+                        path="device_id", expected_type="str", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="wafer_run_id", expected_type="str", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="observable", expected_type="str", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="value", expected_type="number", min_count=1, max_count=1
+                    ),
+                    ShaclPropertyConstraint(
+                        path="uncertainty",
+                        expected_type="number",
+                        min_count=1,
+                        max_count=1,
+                        min_inclusive=0.0,
+                    ),
+                    ShaclPropertyConstraint(
+                        path="unit", expected_type="str", min_count=1, max_count=1
+                    ),
+                ),
+                closed=True,
+            ),
+        ),
+    }
+    return symbols, shapes
+
+
+@runtime_checkable
+class ExperimentalNanophotonicsProfileProtocol(Protocol):
+    """Protocolo do perfil especializado de Nanofotônica Quântica Experimental (``DSqVlhPf-uU``)."""
+
+    @property
+    def profile_id(self) -> str: ...
+
+    @property
+    def supported_extensions(self) -> frozenset[RealityExtension]: ...
+
+    def get_tier_spec(
+        self, tier: ExperimentalEvidenceTier | str
+    ) -> ExperimentalTierMappingSpec: ...
+
+    def register_ontology(self, registry: OntologyRegistry) -> None: ...
+
+    def parse_node(
+        self,
+        *,
+        node_id: str,
+        tier: ExperimentalEvidenceTier | str,
+        category: EpistemicCategory | str,
+        maturity: EpistemicMaturity | str,
+        extension: RealityExtension | str,
+        symbol_type: str,
+        payload: Mapping[str, Any],
+        origin: DataOrigin | str,
+        is_synthetic: bool | None = None,
+        source_tier: ExperimentalEvidenceTier | str | None = None,
+        source_category: EpistemicCategory | str | None = None,
+        source_id: str | None = None,
+        observation_record: RawObservationRecord | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> EpistemicNode: ...
+
+    def promote_node(
+        self,
+        node: EpistemicNode,
+        target_category: EpistemicCategory | str,
+        *,
+        target_tier: ExperimentalEvidenceTier | str | None = None,
+        target_maturity: EpistemicMaturity | str | None = None,
+    ) -> EpistemicNode: ...
+
+
+class ExperimentalNanophotonicsProfile:
+    """Extensão especializada fail-closed para o loop ``DSqVlhPf-uU`` sobre ``EpistemicParser``.
+
+    Mapeia as 5 camadas epistêmicas de ``ExperimentalEvidenceTier`` para ``EpistemicCategory``,
+    ``DataOrigin`` e ``RealityIR.Physical`` / ``RealityIR.Quantum``, bloqueando *epistemic
+    laundering* entre revisão de literatura, simulação numérica (FEM), substrato de teste e
+    dispositivo fabricado (caracterização clássica e quântica).
+    """
+
+    def __init__(self, parser: EpistemicParser | None = None) -> None:
+        self._parser = parser if parser is not None else EpistemicParser()
+
+    @property
+    def profile_id(self) -> str:
+        """Identificador normativo imutável do perfil."""
+        return EXPERIMENTAL_NANOPHOTONICS_PROFILE_ID
+
+    @property
+    def supported_extensions(self) -> frozenset[RealityExtension]:
+        """Extensões ontológicas permitidas pelo perfil (``RealityIR.Physical`` e ``RealityIR.Quantum``)."""
+        return EXPERIMENTAL_NANOPHOTONICS_SUPPORTED_EXTENSIONS
+
+    def get_tier_spec(self, tier: ExperimentalEvidenceTier | str) -> ExperimentalTierMappingSpec:
+        """Retorna a especificação normativa imutável de uma camada de ``ExperimentalEvidenceTier``."""
+        resolved_tier = _coerce_experimental_tier(tier)
+        return EXPERIMENTAL_NANOPHOTONICS_TIER_SPECS[resolved_tier]
+
+    def register_ontology(self, registry: OntologyRegistry) -> None:
+        """Registra explicitamente símbolos e shapes SHACL-like do perfil em ``registry`` (RC-I13)."""
+        if not isinstance(registry, OntologyRegistry):
+            raise OntologyValidationError(
+                f"registry deve ser uma instância de OntologyRegistry; recebido {type(registry).__name__}."
+            )
+        symbols, shapes = _build_nanophotonics_ontology_catalog()
+        for ext in (RealityExtension.PHYSICAL, RealityExtension.QUANTUM):
+            registry.register_extension(ext, symbols=symbols[ext], shapes=shapes[ext])
+
+    def extract_node_tier(self, node: EpistemicNode) -> ExperimentalEvidenceTier:
+        """Extrai e valida fail-closed a camada epistêmica gravada em ``node.metadata_jcs``."""
+        if not isinstance(node, EpistemicNode):
+            raise EpistemicLaunderingError(
+                f"Nó inválido fornecido ao perfil experimental: {type(node).__name__}."
+            )
+        try:
+            parsed_meta = json.loads(node.metadata_jcs)
+        except json.JSONDecodeError as exc:
+            raise EpistemicLaunderingError(
+                f"metadata_jcs inválido no nó {node.node_id!r}: {exc}."
+            ) from exc
+        if not isinstance(parsed_meta, dict) or "evidence_tier" not in parsed_meta:
+            raise EpistemicLaunderingError(
+                f"Nó {node.node_id!r} não possui 'evidence_tier' declarado em metadata_jcs."
+            )
+        return _coerce_experimental_tier(parsed_meta["evidence_tier"])
+
+    def parse_node(
+        self,
+        *,
+        node_id: str,
+        tier: ExperimentalEvidenceTier | str,
+        category: EpistemicCategory | str,
+        maturity: EpistemicMaturity | str,
+        extension: RealityExtension | str,
+        symbol_type: str,
+        payload: Mapping[str, Any],
+        origin: DataOrigin | str,
+        is_synthetic: bool | None = None,
+        source_tier: ExperimentalEvidenceTier | str | None = None,
+        source_category: EpistemicCategory | str | None = None,
+        source_id: str | None = None,
+        observation_record: RawObservationRecord | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> EpistemicNode:
+        """Valida o contrato fail-closed da camada experimental e delega a criação ao ``EpistemicParser``."""
+        resolved_tier = _coerce_experimental_tier(tier)
+        spec = EXPERIMENTAL_NANOPHOTONICS_TIER_SPECS[resolved_tier]
+        resolved_category = _coerce_category(category)
+        resolved_extension = _coerce_extension(extension)
+        resolved_origin, origin_is_synthetic = _coerce_origin(origin)
+
+        if not isinstance(payload, Mapping):
+            raise EpistemicLaunderingError(
+                f"Payload de nó experimental deve ser um mapeamento; recebido {type(payload).__name__}."
+            )
+        if metadata is not None and not isinstance(metadata, Mapping):
+            raise EpistemicLaunderingError(
+                f"Metadados de nó experimental devem ser um mapeamento; recebido {type(metadata).__name__}."
+            )
+
+        if resolved_extension not in EXPERIMENTAL_NANOPHOTONICS_SUPPORTED_EXTENSIONS:
+            raise OntologyValidationError(
+                f"Perfil {self.profile_id} aceita apenas RealityIR.Physical ou RealityIR.Quantum; "
+                f"recebido {resolved_extension.value!r}."
+            )
+        if resolved_extension not in spec.allowed_extensions:
+            allowed_ext_names = ", ".join(sorted(ext.value for ext in spec.allowed_extensions))
+            raise OntologyValidationError(
+                f"Camada {resolved_tier.value!r} não permite extensão {resolved_extension.value!r}; "
+                f"extensões permitidas: [{allowed_ext_names}]."
+            )
+
+        symbol_owner_tier = _NANOPHOTONICS_SYMBOL_TO_TIER.get(symbol_type)
+        if symbol_owner_tier is not None and symbol_owner_tier is not resolved_tier:
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: símbolo {symbol_type!r} pertence à camada "
+                f"{symbol_owner_tier.value!r} e não pode ser usado sob {resolved_tier.value!r}."
+            )
+
+        if resolved_category not in spec.allowed_categories:
+            allowed_cats = ", ".join(sorted(cat.value for cat in spec.allowed_categories))
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: camada {resolved_tier.value!r} não permite categoria "
+                f"{resolved_category.value}; permitidas: [{allowed_cats}]."
+            )
+
+        if resolved_origin not in spec.allowed_origins:
+            allowed_origins = ", ".join(sorted(orig.value for orig in spec.allowed_origins))
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: camada {resolved_tier.value!r} não permite origem "
+                f"{resolved_origin.value!r}; permitidas: [{allowed_origins}]."
+            )
+
+        if is_synthetic is not None and not isinstance(is_synthetic, bool):
+            raise EpistemicLaunderingError(
+                f"is_synthetic deve ser booleano ou None; recebido {type(is_synthetic).__name__}."
+            )
+
+        if spec.requires_synthetic and is_synthetic is False:
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: camada {resolved_tier.value!r} exige marcação sintética "
+                "(is_synthetic=True)."
+            )
+
+        effective_synthetic = (
+            (spec.requires_synthetic if is_synthetic is None else is_synthetic)
+            or origin_is_synthetic
+            or _mapping_indicates_synthetic(payload)
+            or _mapping_indicates_synthetic(metadata)
+        )
+
+        if spec.forbids_synthetic and effective_synthetic:
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: camada empírica {resolved_tier.value!r} rejeita "
+                f"dados sintéticos/simulados (origin={resolved_origin.value!r})."
+            )
+
+        if spec.requires_observation_record and observation_record is None:
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering (RC-I04): camada empírica {resolved_tier.value!r} "
+                "exige RawObservationRecord imutável ingerido via ObservationGateway."
+            )
+
+        if source_tier is not None:
+            resolved_source_tier = _coerce_experimental_tier(source_tier)
+            if resolved_source_tier is not resolved_tier:
+                raise EpistemicLaunderingError(
+                    f"Bloqueio anti-laundering entre camadas: derivação/promoção de "
+                    f"{resolved_source_tier.value!r} para {resolved_tier.value!r} é proibida."
+                )
+
+        enriched_metadata: dict[str, Any] = dict(metadata) if metadata is not None else {}
+        if "evidence_tier" in enriched_metadata:
+            declared_meta_tier = _coerce_experimental_tier(enriched_metadata["evidence_tier"])
+            if declared_meta_tier is not resolved_tier:
+                raise EpistemicLaunderingError(
+                    f"Conflito de metadados: metadata['evidence_tier']={declared_meta_tier.value!r} "
+                    f"diverge de tier={resolved_tier.value!r}."
+                )
+        enriched_metadata["profile_id"] = self.profile_id
+        enriched_metadata["evidence_tier"] = resolved_tier.value
+        enriched_metadata["evidence_tier_rank"] = spec.epistemic_rank
+
+        return self._parser.parse_node(
+            node_id=node_id,
+            category=resolved_category,
+            maturity=maturity,
+            extension=resolved_extension,
+            symbol_type=symbol_type,
+            payload=payload,
+            origin=resolved_origin,
+            is_synthetic=effective_synthetic,
+            source_category=source_category,
+            source_id=source_id,
+            observation_record=observation_record,
+            metadata=enriched_metadata,
+        )
+
+    def promote_node(
+        self,
+        node: EpistemicNode,
+        target_category: EpistemicCategory | str,
+        *,
+        target_tier: ExperimentalEvidenceTier | str | None = None,
+        target_maturity: EpistemicMaturity | str | None = None,
+    ) -> EpistemicNode:
+        """Avalia promoção epistêmica preservando isolamento estrito entre as 5 camadas experimentais."""
+        current_tier = self.extract_node_tier(node)
+        spec = EXPERIMENTAL_NANOPHOTONICS_TIER_SPECS[current_tier]
+        resolved_target_category = _coerce_category(target_category)
+
+        if target_tier is not None:
+            resolved_target_tier = _coerce_experimental_tier(target_tier)
+            if resolved_target_tier is not current_tier:
+                raise EpistemicLaunderingError(
+                    f"Bloqueio anti-laundering entre camadas: nó {node.node_id!r} da camada "
+                    f"{current_tier.value!r} não pode ser promovido para "
+                    f"{resolved_target_tier.value!r}."
+                )
+
+        if resolved_target_category not in spec.allowed_categories:
+            allowed_cats = ", ".join(sorted(cat.value for cat in spec.allowed_categories))
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: camada {current_tier.value!r} do nó {node.node_id!r} "
+                f"não permite promoção para {resolved_target_category.value}; "
+                f"permitidas: [{allowed_cats}]."
+            )
+
+        return self._parser.promote_node(
+            node,
+            resolved_target_category,
+            target_maturity=target_maturity,
+        )
+
+    def validate_node(
+        self,
+        node: EpistemicNode,
+        registry: OntologyRegistry,
+        active_extensions: frozenset[RealityExtension] | None = None,
+        *,
+        fail_closed: bool = True,
+    ) -> ShaclValidationReport:
+        """Valida consistência epistêmica da camada experimental e conformidade SHACL-like do nó."""
+        tier = self.extract_node_tier(node)
+        spec = EXPERIMENTAL_NANOPHOTONICS_TIER_SPECS[tier]
+
+        if node.extension not in spec.allowed_extensions:
+            if fail_closed:
+                raise OntologyValidationError(
+                    f"Nó {node.node_id!r} da camada {tier.value!r} usa extensão incompatível "
+                    f"{node.extension.value!r}."
+                )
+            return ShaclValidationReport(
+                conforms=False,
+                violations=(
+                    f"Nó {node.node_id!r} da camada {tier.value!r} usa extensão incompatível "
+                    f"{node.extension.value!r}.",
+                ),
+            )
+        if node.category not in spec.allowed_categories:
+            raise EpistemicLaunderingError(
+                f"Nó {node.node_id!r} da camada {tier.value!r} possui categoria proibida "
+                f"{node.category.value}."
+            )
+        if node.origin not in spec.allowed_origins:
+            raise EpistemicLaunderingError(
+                f"Nó {node.node_id!r} da camada {tier.value!r} possui origem proibida "
+                f"{node.origin.value!r}."
+            )
+        if spec.forbids_synthetic and node.is_synthetic:
+            raise EpistemicLaunderingError(
+                f"Nó {node.node_id!r} da camada empírica {tier.value!r} não pode ser sintético."
+            )
+        if spec.requires_observation_record and not node.observation_digest_sha256:
+            raise EpistemicLaunderingError(
+                f"Nó {node.node_id!r} da camada empírica {tier.value!r} sem observation_digest_sha256."
+            )
+
+        effective_active = (
+            active_extensions
+            if active_extensions is not None
+            else EXPERIMENTAL_NANOPHOTONICS_SUPPORTED_EXTENSIONS
+        )
+        validator = ShaclShapeValidator(registry)
+        return validator.validate_node(node, effective_active, fail_closed=fail_closed)

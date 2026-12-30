@@ -130,6 +130,20 @@ class SiliconMetasurface:
         """Bandwidth espectral em nanômetros."""
         return self.config.bandwidth_nm
 
+    @staticmethod
+    def _epistemic_metadata() -> dict[str, Any]:
+        """Retorna travas epistêmicas fail-closed do modelo analítico."""
+        return {
+            "evidence_tier": EPISTEMIC_LAYER,
+            "epistemic_layer": EPISTEMIC_LAYER,
+            "simulation_only": True,
+            "fdtd_fem_validated": False,
+            "device_fabricated": False,
+            "hardware_backed": HARDWARE_BACKED,
+            "simulation_fidelity": SIMULATION_FIDELITY,
+            "authority_eligible": AUTHORITY_ELIGIBLE,
+        }
+
     def estimate_throughput(self, cycles_per_second: float = 1e9) -> dict:
         """
         Estima a taxa de processamento em operações/segundo.
@@ -142,10 +156,7 @@ class SiliconMetasurface:
             "effective_rate_hz": float(effective_rate),
             "modulation_depth": self.config.modulation_depth,
             "bandwidth_nm": self.config.bandwidth_nm,
-            "epistemic_layer": EPISTEMIC_LAYER,
-            "authority_eligible": AUTHORITY_ELIGIBLE,
-            "hardware_backed": HARDWARE_BACKED,
-            "simulation_fidelity": SIMULATION_FIDELITY,
+            **self._epistemic_metadata(),
         }
 
     def get_status(self) -> dict:
@@ -158,8 +169,5 @@ class SiliconMetasurface:
             "kink_nonlinearity": self.config.kink_nonlinearity,
             "modulation_count": self.modulation_count,
             "total_modulation_applied": self.total_modulation_applied,
-            "epistemic_layer": EPISTEMIC_LAYER,
-            "authority_eligible": AUTHORITY_ELIGIBLE,
-            "hardware_backed": HARDWARE_BACKED,
-            "simulation_fidelity": SIMULATION_FIDELITY,
+            **self._epistemic_metadata(),
         }
