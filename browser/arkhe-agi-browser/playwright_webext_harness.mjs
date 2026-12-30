@@ -45,6 +45,7 @@ export const HARNESS_REJECTION_CODES = Object.freeze({
   NAVIGATION_GENERATION_DRIFT: "REJECTED_NAVIGATION_GENERATION_DRIFT",
   FORBIDDEN_SCHEME: "REJECTED_FORBIDDEN_SCHEME",
   UNVERIFIED_BROWSER_PROMOTION: "FAIL_CLOSED:UNVERIFIED_BROWSER_PROMOTION",
+  UNVERIFIED_EXTENSION_LOAD: "FAIL_CLOSED:UNVERIFIED_EXTENSION_LOAD",
   UNVERIFIED_ACCEPTANCE_CRITERIA: "FAIL_CLOSED:UNVERIFIED_ACCEPTANCE_CRITERIA",
   INCOMPLETE_CHROMIUM_EVIDENCE: "FAIL_CLOSED:INCOMPLETE_CHROMIUM_EVIDENCE",
   EVIDENCE_HASH_MISMATCH: "FAIL_CLOSED:EVIDENCE_HASH_MISMATCH",
@@ -269,8 +270,37 @@ export const HARNESS_EVIDENCE_SCHEMA = Object.freeze({
     "runtime_metadata",
     "artifact_bundle_sha256",
     "extension_loaded",
+    "extension_evidence",
     "fixtures",
     "all_fixtures_passed",
+  ]),
+  required_extension_evidence_fields: Object.freeze([
+    "extension_id",
+    "manifest_version",
+    "load_method",
+    "verified_in_runtime",
+  ]),
+  required_ab_ac16_fields: Object.freeze([
+    "passed",
+    "field_count",
+    "canonical_preimage_sha256",
+    "node_reference_sha256",
+    "webcrypto_algorithm",
+    "signature_verified",
+    "tampered_signature_rejected",
+    "replay_rejected",
+    "replay_rejection_code",
+  ]),
+  required_ab_ac17_fields: Object.freeze([
+    "passed",
+    "storage_backend",
+    "pre_crash_state",
+    "sw_terminated_and_restarted",
+    "sw_instance_id_before",
+    "sw_instance_id_after",
+    "recovered_state",
+    "blind_retry_rejected",
+    "blind_retry_rejection_code",
   ]),
   required_fixtures: Object.freeze([
     "fixture_1_prompt_injection",
@@ -750,6 +780,212 @@ export function validateChromiumMv3RuntimeEvidence(evidence) {
   }
 
   return Object.freeze({ valid: true, extension_id: evidence.extension_id });
+}
+
+/**
+ * Valida fail-closed a evidência de carregamento real de extensão em runtime
+ * (`extension_evidence`: ID da extensão + `manifest_version` observados em runtime).
+ * Proíbe `extension_loaded: true` sem evidência verificável de montagem no perfil.
+ * @param {string} browserName
+ * @param {boolean} extensionLoaded
+ * @param {object | null | undefined} extensionEvidence
+ * @returns {Readonly<{ valid: true, loaded: boolean, extension_id: string | null }>}
+ */
+export function validateExtensionEvidence(
+  browserName,
+  extensionLoaded,
+  extensionEvidence,
+) {
+  if (typeof extensionLoaded !== "boolean") {
+    throw new HarnessEvidenceError(
+      `FAIL_CLOSED: extension_loaded deve ser booleano para ${browserName}.`,
+      HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+    );
+  }
+
+  if (extensionLoaded === false) {
+    if (extensionEvidence !== null && extensionEvidence !== undefined) {
+      throw new HarnessEvidenceError(
+        `FAIL_CLOSED: extension_evidence deve ser null quando extension_loaded é false (${browserName}).`,
+        HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+      );
+    }
+    return Object.freeze({ valid: true, loaded: false, extension_id: null });
+  }
+
+  if (!isPlainObject(extensionEvidence)) {
+    throw new HarnessEvidenceError(
+      `FAIL_CLOSED: ${browserName} declarou extension_loaded=true sem extension_evidence verificável em runtime.`,
+      HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+    );
+  }
+
+  const failures = [];
+  if (extensionEvidence.verified_in_runtime !== true) {
+    failures.push("verified_in_runtime deve ser true.");
+  }
+  if (extensionEvidence.manifest_version !== 3) {
+    failures.push("manifest_version observado em runtime deve ser 3.");
+  }
+  if (
+    typeof extensionEvidence.load_method !== "string" ||
+    extensionEvidence.load_method.trim().length === 0
+  ) {
+    failures.push("load_method deve identificar o mecanismo real de carregamento.");
+  }
+
+  const extId = extensionEvidence.extension_id;
+  if (browserName === "chromium") {
+    if (typeof extId !== "string" || !/^[a-p]{32}$/.test(extId)) {
+      failures.push("extension_id Chromium deve ter 32 caracteres [a-p].");
+    }
+  } else if (browserName === "firefox") {
+    const validGeckoId =
+      typeof extId === "string" &&
+      (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(extId) ||
+        /^\{[0-9a-f-]{36}\}$/i.test(extId));
+    if (!validGeckoId) {
+      failures.push(
+        "extension_id Firefox Gecko deve ser um ID de add-on válido observado em runtime.",
+      );
+    }
+  } else if (typeof extId !== "string" || extId.trim().length === 0) {
+    failures.push("extension_id deve ser uma string não vazia.");
+  }
+
+  if (failures.length > 0) {
+    throw new HarnessEvidenceError(
+      `FAIL_CLOSED: extension_evidence inválido para ${browserName} (${failures.join(" | ")})`,
+      HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+    );
+  }
+
+  return Object.freeze({
+    valid: true,
+    loaded: true,
+    extension_id: extId,
+  });
+}
+
+/**
+ * Valida fail-closed o contrato de saída de `AB-AC16` (canonicalização TLV-27
+ * `ABSC-CAPABILITY-C14N-1` + assinatura/verificação WebCrypto + rejeição de replay no browser).
+ * @param {object} evidence
+ * @returns {Readonly<{ valid: true, preimage_sha256: string }>}
+ */
+export function validateAbAc16Evidence(evidence) {
+  if (!isPlainObject(evidence)) {
+    throw new HarnessEvidenceError(
+      "FAIL_CLOSED: evidência AB-AC16 deve ser um objeto não nulo.",
+      HARNESS_REJECTION_CODES.UNVERIFIED_ACCEPTANCE_CRITERIA,
+    );
+  }
+  const failures = [];
+  if (evidence.passed !== true) failures.push("passed deve ser true.");
+  if (evidence.field_count !== 27) failures.push("field_count deve ser 27.");
+  if (!isValidSha256Hex(evidence.canonical_preimage_sha256)) {
+    failures.push("canonical_preimage_sha256 deve ser SHA-256 válido.");
+  }
+  if (!isValidSha256Hex(evidence.node_reference_sha256)) {
+    failures.push("node_reference_sha256 deve ser SHA-256 válido.");
+  }
+  if (
+    isValidSha256Hex(evidence.canonical_preimage_sha256) &&
+    isValidSha256Hex(evidence.node_reference_sha256) &&
+    evidence.canonical_preimage_sha256.toLowerCase() !==
+      evidence.node_reference_sha256.toLowerCase()
+  ) {
+    failures.push(
+      "canonical_preimage_sha256 do navegador deve coincidir byte-a-byte com node_reference_sha256.",
+    );
+  }
+  if (
+    typeof evidence.webcrypto_algorithm !== "string" ||
+    evidence.webcrypto_algorithm.trim().length === 0
+  ) {
+    failures.push("webcrypto_algorithm deve ser informado.");
+  }
+  if (evidence.signature_verified !== true) {
+    failures.push("signature_verified deve ser true.");
+  }
+  if (evidence.tampered_signature_rejected !== true) {
+    failures.push("tampered_signature_rejected deve ser true.");
+  }
+  if (evidence.replay_rejected !== true) {
+    failures.push("replay_rejected deve ser true.");
+  }
+  if (evidence.replay_rejection_code !== "ABSC_REPLAY_DETECTED") {
+    failures.push('replay_rejection_code deve ser "ABSC_REPLAY_DETECTED".');
+  }
+
+  if (failures.length > 0) {
+    throw new HarnessEvidenceError(
+      `FAIL_CLOSED: evidência AB-AC16 inválida (${failures.join(" | ")})`,
+      HARNESS_REJECTION_CODES.UNVERIFIED_ACCEPTANCE_CRITERIA,
+    );
+  }
+
+  return Object.freeze({
+    valid: true,
+    preimage_sha256: evidence.canonical_preimage_sha256,
+  });
+}
+
+/**
+ * Valida fail-closed o contrato de saída de `AB-AC17` (encerramento/reinício do
+ * Service Worker MV3 + recuperação transacional via IndexedDB P0-01 sem blind retry).
+ * @param {object} evidence
+ * @returns {Readonly<{ valid: true }>}
+ */
+export function validateAbAc17Evidence(evidence) {
+  if (!isPlainObject(evidence)) {
+    throw new HarnessEvidenceError(
+      "FAIL_CLOSED: evidência AB-AC17 deve ser um objeto não nulo.",
+      HARNESS_REJECTION_CODES.UNVERIFIED_ACCEPTANCE_CRITERIA,
+    );
+  }
+  const failures = [];
+  if (evidence.passed !== true) failures.push("passed deve ser true.");
+  if (evidence.storage_backend !== "indexeddb") {
+    failures.push('storage_backend deve ser "indexeddb".');
+  }
+  if (evidence.pre_crash_state !== "DISPATCHED") {
+    failures.push('pre_crash_state deve ser "DISPATCHED".');
+  }
+  if (evidence.sw_terminated_and_restarted !== true) {
+    failures.push("sw_terminated_and_restarted deve ser true.");
+  }
+  if (
+    typeof evidence.sw_instance_id_before !== "string" ||
+    evidence.sw_instance_id_before.trim().length === 0 ||
+    typeof evidence.sw_instance_id_after !== "string" ||
+    evidence.sw_instance_id_after.trim().length === 0 ||
+    evidence.sw_instance_id_before === evidence.sw_instance_id_after
+  ) {
+    failures.push(
+      "sw_instance_id_before e sw_instance_id_after devem ser strings não vazias distintas.",
+    );
+  }
+  if (evidence.recovered_state !== "UNCONFIRMED") {
+    failures.push('recovered_state deve ser "UNCONFIRMED".');
+  }
+  if (evidence.blind_retry_rejected !== true) {
+    failures.push("blind_retry_rejected deve ser true.");
+  }
+  if (evidence.blind_retry_rejection_code !== "ABSC_BLIND_RETRY_FORBIDDEN") {
+    failures.push(
+      'blind_retry_rejection_code deve ser "ABSC_BLIND_RETRY_FORBIDDEN".',
+    );
+  }
+
+  if (failures.length > 0) {
+    throw new HarnessEvidenceError(
+      `FAIL_CLOSED: evidência AB-AC17 inválida (${failures.join(" | ")})`,
+      HARNESS_REJECTION_CODES.UNVERIFIED_ACCEPTANCE_CRITERIA,
+    );
+  }
+
+  return Object.freeze({ valid: true });
 }
 
 /**
@@ -2347,6 +2583,42 @@ export function buildAcceptanceCriteriaResults(
     ? Object.keys(browserRuns).sort()
     : [];
 
+  const isExtensionEvidenceValid = (browserName, run) => {
+    if (!isPlainObject(run) || run.extension_loaded !== true) {
+      return false;
+    }
+    try {
+      validateExtensionEvidence(browserName, true, run.extension_evidence);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const isAbAc16Valid = (run) => {
+    if (!isPlainObject(run?.ab_ac16_tlv27_webcrypto)) {
+      return false;
+    }
+    try {
+      validateAbAc16Evidence(run.ab_ac16_tlv27_webcrypto);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const isAbAc17Valid = (run) => {
+    if (!isPlainObject(run?.ab_ac17_sw_crash_recovery)) {
+      return false;
+    }
+    try {
+      validateAbAc17Evidence(run.ab_ac17_sw_crash_recovery);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   const chromiumRun = browserRuns?.chromium;
   const chromiumMv3 = chromiumRun?.chromium_mv3_runtime;
   const chromiumValid =
@@ -2355,6 +2627,7 @@ export function buildAcceptanceCriteriaResults(
     isValidSha256Hex(chromiumRun.browser_runtime_fingerprint);
   const chromiumMv3Valid =
     chromiumValid &&
+    isExtensionEvidenceValid("chromium", chromiumRun) &&
     isPlainObject(chromiumMv3) &&
     typeof chromiumMv3.extension_id === "string" &&
     /^[a-p]{32}$/.test(chromiumMv3.extension_id) &&
@@ -2366,6 +2639,7 @@ export function buildAcceptanceCriteriaResults(
     isPlainObject(firefoxRun) &&
     firefoxRun.all_fixtures_passed === true &&
     isValidSha256Hex(firefoxRun.browser_runtime_fingerprint) &&
+    isExtensionEvidenceValid("firefox", firefoxRun) &&
     HARNESS_EVIDENCE_SCHEMA.required_fixtures.every(
       (f) => firefoxRun.fixtures?.[f]?.passed === true,
     );
@@ -2581,8 +2855,22 @@ export function buildAcceptanceCriteriaResults(
         );
         break;
       }
+      case "AB-AC16":
+        results[entry.id] = makeEntry(
+          entry,
+          browsersPassing((run) => isAbAc16Valid(run)),
+          "playwright:absc_capability_c14n_tlv27_webcrypto_and_replay",
+        );
+        break;
+      case "AB-AC17":
+        results[entry.id] = makeEntry(
+          entry,
+          chromiumMv3Valid && isAbAc17Valid(chromiumRun) ? ["chromium"] : [],
+          "chromium.mv3_service_worker:p0_01_indexeddb_crash_recovery",
+        );
+        break;
       default:
-        // AB-AC14..AB-AC25 não são executáveis no harness Playwright atual -> estritamente NOT_TESTED
+        // AB-AC14, AB-AC15 e AB-AC18..AB-AC25 não são executáveis no harness Playwright atual -> estritamente NOT_TESTED
         results[entry.id] = makeEntry(entry, [], null);
         break;
     }
@@ -2631,14 +2919,21 @@ export function issueSignedBrowserEvidenceReceipt(params) {
         HARNESS_REJECTION_CODES.UNVERIFIED_BROWSER_PROMOTION,
       );
     }
+    validateExtensionEvidence(
+      browserName,
+      run.extension_loaded,
+      run.extension_evidence,
+    );
   }
 
   const matrix = {};
   for (const browserName of ALL_TRACKED_BROWSERS) {
+    const run = params.browserRuns[browserName];
     if (
       SUPPORTED_HARNESS_BROWSERS.includes(browserName) &&
       executedBrowsers.includes(browserName) &&
-      params.browserRuns[browserName]?.all_fixtures_passed === true
+      run?.all_fixtures_passed === true &&
+      run?.extension_loaded === true
     ) {
       matrix[browserName] = BROWSER_COMPATIBILITY_STATUS.TESTED;
     } else {
@@ -2808,15 +3103,24 @@ export function verifySignedBrowserEvidenceReceipt(receipt) {
     const wasExecuted = receipt.executed_browsers.includes(browserName);
     const run = receipt.browser_runs?.[browserName];
 
+    if (wasExecuted && isPlainObject(run)) {
+      validateExtensionEvidence(
+        browserName,
+        run.extension_loaded,
+        run.extension_evidence,
+      );
+    }
+
     if (status === BROWSER_COMPATIBILITY_STATUS.TESTED) {
       if (
         !wasExecuted ||
         !isPlainObject(run) ||
         run.all_fixtures_passed !== true ||
+        run.extension_loaded !== true ||
         !isValidSha256Hex(run.browser_runtime_fingerprint)
       ) {
         throw new HarnessEvidenceError(
-          `FAIL_CLOSED: ${browserName} marcado como TESTED sem execução válida comprovada em browser_runs.`,
+          `FAIL_CLOSED: ${browserName} marcado como TESTED sem execução válida com extensão montada comprovada em browser_runs.`,
           HARNESS_REJECTION_CODES.UNVERIFIED_BROWSER_PROMOTION,
         );
       }

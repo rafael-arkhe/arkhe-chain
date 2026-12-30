@@ -38,6 +38,9 @@ import {
   validateNavigationScheme,
   resolveValidatedCompatibilityStatus,
   validateChromiumMv3RuntimeEvidence,
+  validateExtensionEvidence,
+  validateAbAc16Evidence,
+  validateAbAc17Evidence,
   issueSignedBrowserEvidenceReceipt,
   verifySignedBrowserEvidenceReceipt,
   promoteManifestCompatibilityFromReceipt,
@@ -68,7 +71,54 @@ function buildSampleChromiumMv3Runtime(overrides = {}) {
   };
 }
 
-function buildSampleBrowserRun(browserName) {
+function buildSampleExtensionEvidence(browserName) {
+  if (browserName === "firefox") {
+    return {
+      extension_id: "arkhe-agi-browser@arkhe.network",
+      manifest_version: 3,
+      load_method: "firefox_rdp_installTemporaryAddon",
+      verified_in_runtime: true,
+    };
+  }
+  return {
+    extension_id: SAMPLE_EXTENSION_ID,
+    manifest_version: 3,
+    load_method: "chromium.launchPersistentContext(--load-extension)",
+    verified_in_runtime: true,
+  };
+}
+
+function buildSampleAbAc16Evidence(overrides = {}) {
+  return {
+    passed: true,
+    field_count: 27,
+    canonical_preimage_sha256: SAMPLE_VALID_SHA256,
+    node_reference_sha256: SAMPLE_VALID_SHA256,
+    webcrypto_algorithm: "Ed25519",
+    signature_verified: true,
+    tampered_signature_rejected: true,
+    replay_rejected: true,
+    replay_rejection_code: "ABSC_REPLAY_DETECTED",
+    ...overrides,
+  };
+}
+
+function buildSampleAbAc17Evidence(overrides = {}) {
+  return {
+    passed: true,
+    storage_backend: "indexeddb",
+    pre_crash_state: "DISPATCHED",
+    sw_terminated_and_restarted: true,
+    sw_instance_id_before: "sw-inst-before-001",
+    sw_instance_id_after: "sw-inst-after-002",
+    recovered_state: "UNCONFIRMED",
+    blind_retry_rejected: true,
+    blind_retry_rejection_code: "ABSC_BLIND_RETRY_FORBIDDEN",
+    ...overrides,
+  };
+}
+
+function buildSampleBrowserRun(browserName, overrides = {}) {
   return {
     browser: browserName,
     engine: browserName === "firefox" ? "gecko" : "chromium",
@@ -79,6 +129,7 @@ function buildSampleBrowserRun(browserName) {
     },
     artifact_bundle_sha256: SAMPLE_BUNDLE_HASH,
     extension_loaded: true,
+    extension_evidence: buildSampleExtensionEvidence(browserName),
     ...(browserName === "chromium"
       ? { chromium_mv3_runtime: buildSampleChromiumMv3Runtime() }
       : {}),
@@ -111,6 +162,7 @@ function buildSampleBrowserRun(browserName) {
       },
     },
     all_fixtures_passed: true,
+    ...overrides,
   };
 }
 
@@ -655,4 +707,169 @@ test("10. Consumidor AB-AC01..AB-AC25: recibo distingue estritamente VERIFIED_IN
       `Forjar VERIFIED_IN_REAL_BROWSER em ${forgedId} deve falhar fechado`,
     );
   }
+});
+
+test("firefox_without_loaded_extension_cannot_emit_extension_loaded_true", () => {
+  // Schema deve exigir extension_evidence em required_browser_run_fields
+  assert.ok(
+    HARNESS_EVIDENCE_SCHEMA.required_browser_run_fields.includes(
+      "extension_evidence",
+    ),
+  );
+  assert.deepEqual(
+    HARNESS_EVIDENCE_SCHEMA.required_extension_evidence_fields,
+    ["extension_id", "manifest_version", "load_method", "verified_in_runtime"],
+  );
+
+  // Negativo 1: Firefox declarando extension_loaded: true sem extension_evidence falha fechado
+  assert.throws(
+    () => validateExtensionEvidence("firefox", true, null),
+    (err) =>
+      err instanceof HarnessEvidenceError &&
+      err.code === HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+  );
+
+  // Negativo 2: Firefox com manifest_version != 3 ou verified_in_runtime != true falha fechado
+  for (const invalidEvidence of [
+    {
+      extension_id: "arkhe-agi-browser@arkhe.network",
+      manifest_version: 2,
+      load_method: "firefox_rdp_installTemporaryAddon",
+      verified_in_runtime: true,
+    },
+    {
+      extension_id: "arkhe-agi-browser@arkhe.network",
+      manifest_version: 3,
+      load_method: "firefox_rdp_installTemporaryAddon",
+      verified_in_runtime: false,
+    },
+    {
+      extension_id: "not-a-valid-gecko-id",
+      manifest_version: 3,
+      load_method: "firefox_rdp_installTemporaryAddon",
+      verified_in_runtime: true,
+    },
+  ]) {
+    assert.throws(
+      () => validateExtensionEvidence("firefox", true, invalidEvidence),
+      (err) =>
+        err instanceof HarnessEvidenceError &&
+        err.code === HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+    );
+  }
+
+  // Negativo 3: issueSignedBrowserEvidenceReceipt rejeita Firefox com extension_loaded: true sem evidência
+  assert.throws(
+    () =>
+      issueSignedBrowserEvidenceReceipt({
+        browserRuns: {
+          firefox: buildSampleBrowserRun("firefox", {
+            extension_loaded: true,
+            extension_evidence: null,
+          }),
+        },
+        verifiedAt: "2026-12-30T00:00:00.000Z",
+      }),
+    (err) =>
+      err instanceof HarnessEvidenceError &&
+      err.code === HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+  );
+
+  // Fail-closed válido: Firefox sem extensão montada emite extension_loaded: false,
+  // mantém matrix.firefox em SUPPORTED_BY_DOCUMENTATION e marca AB-AC12 como NOT_TESTED.
+  const unmountedFirefoxReceipt = issueSignedBrowserEvidenceReceipt({
+    browserRuns: {
+      firefox: buildSampleBrowserRun("firefox", {
+        extension_loaded: false,
+        extension_evidence: null,
+      }),
+    },
+    verifiedAt: "2026-12-30T00:00:00.000Z",
+  });
+  assert.equal(verifySignedBrowserEvidenceReceipt(unmountedFirefoxReceipt).valid, true);
+  assert.equal(
+    unmountedFirefoxReceipt.browser_compatibility_matrix.firefox,
+    BROWSER_COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION,
+  );
+  assert.equal(
+    unmountedFirefoxReceipt.acceptance_criteria_results["AB-AC12"].status,
+    ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
+  );
+  assert.deepEqual(
+    unmountedFirefoxReceipt.acceptance_criteria_results["AB-AC12"].verified_browsers,
+    [],
+  );
+});
+
+test("11. Contrato AB-AC16 (TLV-27 WebCrypto + replay) e AB-AC17 (SW MV3 crash recovery IndexedDB P0-01)", () => {
+  const validAc16 = buildSampleAbAc16Evidence();
+  assert.equal(validateAbAc16Evidence(validAc16).valid, true);
+
+  for (const mutation of [
+    { passed: false },
+    { field_count: 26 },
+    { canonical_preimage_sha256: "f".repeat(64) },
+    { signature_verified: false },
+    { tampered_signature_rejected: false },
+    { replay_rejected: false },
+    { replay_rejection_code: "WRONG_CODE" },
+  ]) {
+    assert.throws(
+      () => validateAbAc16Evidence({ ...validAc16, ...mutation }),
+      (err) =>
+        err instanceof HarnessEvidenceError &&
+        err.code === HARNESS_REJECTION_CODES.UNVERIFIED_ACCEPTANCE_CRITERIA,
+    );
+  }
+
+  const validAc17 = buildSampleAbAc17Evidence();
+  assert.equal(validateAbAc17Evidence(validAc17).valid, true);
+
+  for (const mutation of [
+    { passed: false },
+    { storage_backend: "chrome.storage.session" },
+    { sw_terminated_and_restarted: false },
+    { sw_instance_id_after: "sw-inst-before-001" },
+    { recovered_state: "COMPLETED" },
+    { blind_retry_rejected: false },
+    { blind_retry_rejection_code: "WRONG_CODE" },
+  ]) {
+    assert.throws(
+      () => validateAbAc17Evidence({ ...validAc17, ...mutation }),
+      (err) =>
+        err instanceof HarnessEvidenceError &&
+        err.code === HARNESS_REJECTION_CODES.UNVERIFIED_ACCEPTANCE_CRITERIA,
+    );
+  }
+
+  // Recibo com evidências válidas de AB-AC16 e AB-AC17 promove ambos para VERIFIED_IN_REAL_BROWSER
+  const receiptWithAc16Ac17 = issueSignedBrowserEvidenceReceipt({
+    browserRuns: {
+      chromium: buildSampleBrowserRun("chromium", {
+        ab_ac16_tlv27_webcrypto: validAc16,
+        ab_ac17_sw_crash_recovery: validAc17,
+      }),
+      firefox: buildSampleBrowserRun("firefox", {
+        ab_ac16_tlv27_webcrypto: validAc16,
+      }),
+    },
+    verifiedAt: "2026-12-30T00:00:00.000Z",
+  });
+  assert.equal(verifySignedBrowserEvidenceReceipt(receiptWithAc16Ac17).valid, true);
+  assert.equal(
+    receiptWithAc16Ac17.acceptance_criteria_results["AB-AC16"].status,
+    ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
+  );
+  assert.deepEqual(
+    receiptWithAc16Ac17.acceptance_criteria_results["AB-AC16"].verified_browsers,
+    ["chromium", "firefox"],
+  );
+  assert.equal(
+    receiptWithAc16Ac17.acceptance_criteria_results["AB-AC17"].status,
+    ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
+  );
+  assert.deepEqual(
+    receiptWithAc16Ac17.acceptance_criteria_results["AB-AC17"].verified_browsers,
+    ["chromium"],
+  );
 });
