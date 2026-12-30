@@ -482,7 +482,7 @@ mod js_bindings {
             return Err("MMR proof JSON too large".to_string());
         }
         let proof: arkhe_verify_core::mmr::InclusionProof =
-            serde_json::from_str(proof_json).map_err(|e| e.to_string())?;
+            arkhe_verify_core::from_json_str_strict(proof_json).map_err(|e| e.to_string())?;
         let root: [u8; 32] = root
             .try_into()
             .map_err(|_| "root must be 32 bytes".to_string())?;
@@ -499,6 +499,30 @@ mod js_bindings {
         verify_mmr_inner(leaf, proof_json, root).map_err(|e| JsValue::from_str(&e))
     }
 
+    pub(super) fn verify_mmr_consistency_v2_bytes_inner(
+        old_root: &[u8],
+        new_root: &[u8],
+        proof_json: &str,
+    ) -> Result<bool, String> {
+        if proof_json.len() > 65_536 {
+            return Err("MMR consistency proof JSON too large".to_string());
+        }
+        let old_root: [u8; 32] = old_root
+            .try_into()
+            .map_err(|_| "old_root must be 32 bytes".to_string())?;
+        let new_root: [u8; 32] = new_root
+            .try_into()
+            .map_err(|_| "new_root must be 32 bytes".to_string())?;
+        let proof: arkhe_verify_core::mmr::ConsistencyProof =
+            arkhe_verify_core::from_json_str_strict(proof_json).map_err(|e| e.to_string())?;
+        match arkhe_verify_core::mmr::verify_consistency_proof_checked(&old_root, &new_root, &proof)
+        {
+            Ok(()) => Ok(true),
+            Err(arkhe_verify_core::mmr::MmrError::RootMismatch) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     /// Verify an `AKG-MMR-v2` M-to-N consistency proof offline from raw 32-byte roots.
     #[wasm_bindgen]
     pub fn verify_mmr_consistency_v2_bytes(
@@ -506,23 +530,8 @@ mod js_bindings {
         new_root: &[u8],
         proof_json: &str,
     ) -> Result<bool, JsValue> {
-        if proof_json.len() > 65_536 {
-            return Err(JsValue::from_str("MMR consistency proof JSON too large"));
-        }
-        let old_root: [u8; 32] = old_root
-            .try_into()
-            .map_err(|_| JsValue::from_str("old_root must be 32 bytes"))?;
-        let new_root: [u8; 32] = new_root
-            .try_into()
-            .map_err(|_| JsValue::from_str("new_root must be 32 bytes"))?;
-        let proof: arkhe_verify_core::mmr::ConsistencyProof =
-            serde_json::from_str(proof_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        match arkhe_verify_core::mmr::verify_consistency_proof_checked(&old_root, &new_root, &proof)
-        {
-            Ok(()) => Ok(true),
-            Err(arkhe_verify_core::mmr::MmrError::RootMismatch) => Ok(false),
-            Err(e) => Err(JsValue::from_str(&e.to_string())),
-        }
+        verify_mmr_consistency_v2_bytes_inner(old_root, new_root, proof_json)
+            .map_err(|e| JsValue::from_str(&e))
     }
     fn decode_hex_strict(raw: &str) -> Option<Vec<u8>> {
         let trimmed = raw.trim();
@@ -603,8 +612,9 @@ mod js_bindings {
         let Some(expected_root) = decode_fixed_hex_32(root_hex) else {
             return false;
         };
-        let Ok(parsed) = serde_json::from_slice::<arkhe_verify_core::mmr::InclusionProof>(proof)
-        else {
+        let Ok(parsed) = arkhe_verify_core::from_json_slice_strict::<
+            arkhe_verify_core::mmr::InclusionProof,
+        >(proof) else {
             return false;
         };
         if parsed.leaf_index != leaf_index || parsed.total_leaves != tree_size {
@@ -633,9 +643,9 @@ mod js_bindings {
         let Some(second_root) = decode_fixed_hex_32(second_root_hex) else {
             return false;
         };
-        let Ok(proof) =
-            serde_json::from_str::<arkhe_verify_core::mmr::ConsistencyProof>(proof_json)
-        else {
+        let Ok(proof) = arkhe_verify_core::from_json_str_strict::<
+            arkhe_verify_core::mmr::ConsistencyProof,
+        >(proof_json) else {
             return false;
         };
         if proof.old_size != first_size || proof.new_size != second_size {
@@ -677,8 +687,9 @@ mod js_bindings {
         let Some(expected_root) = decode_fixed_hex_32(expected_root_hex) else {
             return false;
         };
-        let Ok(proof) = serde_json::from_str::<arkhe_verify_core::mmr::InclusionProof>(proof_json)
-        else {
+        let Ok(proof) = arkhe_verify_core::from_json_str_strict::<
+            arkhe_verify_core::mmr::InclusionProof,
+        >(proof_json) else {
             return false;
         };
         arkhe_verify_core::mmr::verify_inclusion_proof_checked(&leaf, &proof, &expected_root)
@@ -698,9 +709,9 @@ mod js_bindings {
         let Some(new_root) = decode_fixed_hex_32(new_root_hex) else {
             return false;
         };
-        let Ok(proof) =
-            serde_json::from_str::<arkhe_verify_core::mmr::ConsistencyProof>(proof_json)
-        else {
+        let Ok(proof) = arkhe_verify_core::from_json_str_strict::<
+            arkhe_verify_core::mmr::ConsistencyProof,
+        >(proof_json) else {
             return false;
         };
         arkhe_verify_core::mmr::verify_consistency_proof_checked(&old_root, &new_root, &proof)
@@ -746,6 +757,23 @@ mod js_bindings {
             &context,
         )
     }
+    pub(super) fn verify_gov_synthetic_inner(
+        credential: &[u8],
+        bundle_json: &str,
+        trusted_key_hex: &str,
+    ) -> Result<bool, String> {
+        if bundle_json.len() > 16384 {
+            return Err("bundle too large".to_string());
+        }
+        let bundle: arkhe_verify_core::gov::Bundle =
+            arkhe_verify_core::from_json_str_strict(bundle_json).map_err(|e| e.to_string())?;
+        let key: [u8; 32] = hex::decode(trusted_key_hex)
+            .map_err(|_| "invalid trust key".to_string())?
+            .try_into()
+            .map_err(|_| "invalid trust key length".to_string())?;
+        arkhe_verify_core::gov::verify(credential, &bundle, &key).map_err(|e| e.to_string())
+    }
+
     /// Synthetic CIN-like evidence only. Does not verify government identity or anchoring.
     #[wasm_bindgen]
     pub fn verify_gov_synthetic(
@@ -753,18 +781,27 @@ mod js_bindings {
         bundle_json: &str,
         trusted_key_hex: &str,
     ) -> Result<bool, JsValue> {
-        if bundle_json.len() > 16384 {
-            return Err(JsValue::from_str("bundle too large"));
-        }
-        let bundle: arkhe_verify_core::gov::Bundle =
-            serde_json::from_str(bundle_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let key: [u8; 32] = hex::decode(trusted_key_hex)
-            .map_err(|_| JsValue::from_str("invalid trust key"))?
-            .try_into()
-            .map_err(|_| JsValue::from_str("invalid trust key length"))?;
-        arkhe_verify_core::gov::verify(credential, &bundle, &key)
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+        verify_gov_synthetic_inner(credential, bundle_json, trusted_key_hex)
+            .map_err(|e| JsValue::from_str(&e))
     }
+
+    pub(super) fn verify_gov_lifecycle_inner(
+        receipt_json: &str,
+        trust_json: &str,
+        context_json: &str,
+    ) -> Result<bool, String> {
+        if receipt_json.len() > 16384 || trust_json.len() > 4096 || context_json.len() > 4096 {
+            return Err("lifecycle input too large".to_string());
+        }
+        let fail =
+            |e: arkhe_verify_core::StrictJsonParseError| format!("invalid lifecycle JSON: {e}");
+        let receipt = arkhe_verify_core::from_json_str_strict(receipt_json).map_err(fail)?;
+        let trust = arkhe_verify_core::from_json_str_strict(trust_json).map_err(fail)?;
+        let context = arkhe_verify_core::from_json_str_strict(context_json).map_err(fail)?;
+        arkhe_verify_core::gov_lifecycle::verify(&receipt, &trust, &context)
+            .map_err(|e| e.to_string())
+    }
+
     /// Checks a synthetic lifecycle receipt against explicit host trust, time and challenge.
     /// Does not validate native CIN/CMS signatures or fetch OCSP/CRLs.
     #[wasm_bindgen]
@@ -773,15 +810,8 @@ mod js_bindings {
         trust_json: &str,
         context_json: &str,
     ) -> Result<bool, JsValue> {
-        if receipt_json.len() > 16384 || trust_json.len() > 4096 || context_json.len() > 4096 {
-            return Err(JsValue::from_str("lifecycle input too large"));
-        }
-        let fail = |_| JsValue::from_str("invalid lifecycle JSON");
-        let receipt = serde_json::from_str(receipt_json).map_err(fail)?;
-        let trust = serde_json::from_str(trust_json).map_err(fail)?;
-        let context = serde_json::from_str(context_json).map_err(fail)?;
-        arkhe_verify_core::gov_lifecycle::verify(&receipt, &trust, &context)
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+        verify_gov_lifecycle_inner(receipt_json, trust_json, context_json)
+            .map_err(|e| JsValue::from_str(&e))
     }
 
     pub(super) fn absence_check(
@@ -794,7 +824,7 @@ mod js_bindings {
             return Err("expectation too large".into());
         }
         let spec: arkhe_verify_core::absence::ExpectationSpec =
-            serde_json::from_str(expectation_json).map_err(|e| e.to_string())?;
+            arkhe_verify_core::from_json_str_strict(expectation_json).map_err(|e| e.to_string())?;
         let verdict = arkhe_verify_core::absence::verify(&spec, window_index, record_hash, now)?;
         serde_json::to_string(&verdict).map_err(|e| e.to_string())
     }
@@ -812,6 +842,21 @@ mod js_bindings {
             .map_err(|m| JsValue::from_str(&m))
     }
 
+    pub(super) fn evaluate_solana_swap_message_v0_inner(
+        compiled_message_bytes: &[u8],
+        context_json: &str,
+    ) -> Result<String, String> {
+        if compiled_message_bytes.len() > 4096 || context_json.len() > 262_144 {
+            return Err("solana swap evaluation input too large".to_string());
+        }
+        let ctx: arkhe_verify_core::solana_swap::EvaluationContext =
+            arkhe_verify_core::from_json_str_strict(context_json)
+                .map_err(|e| format!("invalid evaluation context JSON: {e}"))?;
+        let eval =
+            arkhe_verify_core::solana_swap::evaluate_message_v0(compiled_message_bytes, &ctx)?;
+        serde_json::to_string(&eval).map_err(|e| e.to_string())
+    }
+
     /// Authoritative Rust evaluation of raw Solana MessageV0 wire bytes against Arkhe swap policy.
     /// Parses the v0 wire bytes, resolves static + ALT accounts, interprets compiled instructions,
     /// and returns a JSON verdict (`ELEGÍVEL` | `BLOQUEADO` | `INCONCLUSIVO`) with accounting.
@@ -821,16 +866,8 @@ mod js_bindings {
         compiled_message_bytes: &[u8],
         context_json: &str,
     ) -> Result<String, JsValue> {
-        if compiled_message_bytes.len() > 4096 || context_json.len() > 262_144 {
-            return Err(JsValue::from_str("solana swap evaluation input too large"));
-        }
-        let ctx: arkhe_verify_core::solana_swap::EvaluationContext =
-            serde_json::from_str(context_json)
-                .map_err(|e| JsValue::from_str(&format!("invalid evaluation context JSON: {e}")))?;
-        let eval =
-            arkhe_verify_core::solana_swap::evaluate_message_v0(compiled_message_bytes, &ctx)
-                .map_err(|e| JsValue::from_str(&e))?;
-        serde_json::to_string(&eval).map_err(|e| JsValue::from_str(&e.to_string()))
+        evaluate_solana_swap_message_v0_inner(compiled_message_bytes, context_json)
+            .map_err(|e| JsValue::from_str(&e))
     }
 
     pub(super) fn compile_solana_swap_inner(request_json: &str) -> Result<String, String> {
@@ -1589,6 +1626,362 @@ mod absence_tests {
         assert!(
             err.contains("duplicate JSON object key"),
             "esperava erro de chave duplicada em reconcile_solana_swap_inner, obtido: {err}"
+        );
+    }
+
+    #[test]
+    fn wasm_entrypoints_reject_duplicate_json_keys_and_unknown_eval_context_fields() {
+        use super::js_bindings::{
+            compile_solana_swap_inner, evaluate_solana_swap_message_v0_inner,
+            verify_gov_lifecycle_inner, verify_gov_synthetic_inner, verify_mmr_consistency,
+            verify_mmr_consistency_v2, verify_mmr_consistency_v2_bytes_inner, verify_mmr_inclusion,
+            verify_mmr_inclusion_v2, verify_mmr_inner,
+        };
+        use arkhe_verify_core::gov::{checkpoint_payload, credential_digest, evidence_leaf};
+        use arkhe_verify_core::gov_lifecycle::{
+            CredentialProfile, LifecycleContext, LifecycleReceipt, LifecycleTrust, Qualification,
+            RevocationState,
+        };
+        use arkhe_verify_core::rfc9421::{base64_decode_strict, base64_encode};
+        use arkhe_verify_core::solana_swap::base58_encode;
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let inject_dup_extra = |json: &str| {
+            format!(
+                r#"{{"_dup_f01":1,"_dup_f01":2,{}"#,
+                json.trim_start().strip_prefix('{').unwrap()
+            )
+        };
+
+        // --- MMR fixtures (inclusion + consistency) ---
+        let mut mmr_old = arkhe_verify_core::mmr::Mmr::new();
+        let mut mmr_new = arkhe_verify_core::mmr::Mmr::new();
+        let mut raw_leaves = Vec::new();
+        for i in 1u8..=5 {
+            let mut leaf = [0u8; 32];
+            leaf[31] = i;
+            raw_leaves.push(leaf);
+            if i <= 3 {
+                mmr_old.append(leaf);
+            }
+            mmr_new.append(leaf);
+        }
+        let old_root = mmr_old.root();
+        let new_root = mmr_new.root();
+        let old_root_hex = hex::encode(old_root);
+        let new_root_hex = hex::encode(new_root);
+        let leaf2_hex = hex::encode(raw_leaves[2]);
+
+        let inc_proof = mmr_new.generate_proof(2).expect("inclusion proof");
+        let inc_json = serde_json::to_string(&inc_proof).expect("serialize inclusion proof");
+        let dup_inc_json = inject_dup_extra(&inc_json);
+
+        let cons_proof = mmr_new
+            .generate_consistency_proof(3)
+            .expect("consistency proof");
+        let cons_json = serde_json::to_string(&cons_proof).expect("serialize consistency proof");
+        let dup_cons_json = inject_dup_extra(&cons_json);
+
+        // 1. verify_mmr_inner
+        assert_eq!(
+            verify_mmr_inner(&raw_leaves[2], &inc_json, &new_root),
+            Ok(true)
+        );
+        let err = verify_mmr_inner(&raw_leaves[2], &dup_inc_json, &new_root)
+            .expect_err("verify_mmr_inner deve rejeitar chave duplicada");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava duplicate JSON object key em verify_mmr_inner, obtido: {err}"
+        );
+
+        // 2. verify_mmr_consistency_v2_bytes_inner
+        assert_eq!(
+            verify_mmr_consistency_v2_bytes_inner(&old_root, &new_root, &cons_json),
+            Ok(true)
+        );
+        let err = verify_mmr_consistency_v2_bytes_inner(&old_root, &new_root, &dup_cons_json)
+            .expect_err("verify_mmr_consistency_v2_bytes deve rejeitar chave duplicada");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava duplicate JSON object key em verify_mmr_consistency_v2_bytes, obtido: {err}"
+        );
+
+        // 3. verify_mmr_inclusion
+        assert!(verify_mmr_inclusion(
+            &raw_leaves[2],
+            2,
+            5,
+            inc_json.as_bytes(),
+            &new_root_hex,
+        ));
+        assert!(
+            !verify_mmr_inclusion(&raw_leaves[2], 2, 5, dup_inc_json.as_bytes(), &new_root_hex,),
+            "verify_mmr_inclusion deve rejeitar chave duplicada"
+        );
+
+        // 4. verify_mmr_consistency
+        assert!(verify_mmr_consistency(
+            3,
+            5,
+            &old_root_hex,
+            &new_root_hex,
+            &cons_json,
+        ));
+        assert!(
+            !verify_mmr_consistency(3, 5, &old_root_hex, &new_root_hex, &dup_cons_json),
+            "verify_mmr_consistency deve rejeitar chave duplicada"
+        );
+
+        // 5. verify_mmr_inclusion_v2
+        assert!(verify_mmr_inclusion_v2(
+            &leaf2_hex,
+            &inc_json,
+            &new_root_hex,
+        ));
+        assert!(
+            !verify_mmr_inclusion_v2(&leaf2_hex, &dup_inc_json, &new_root_hex),
+            "verify_mmr_inclusion_v2 deve rejeitar chave duplicada"
+        );
+
+        // 6. verify_mmr_consistency_v2
+        assert!(verify_mmr_consistency_v2(
+            &old_root_hex,
+            &new_root_hex,
+            &cons_json,
+        ));
+        assert!(
+            !verify_mmr_consistency_v2(&old_root_hex, &new_root_hex, &dup_cons_json),
+            "verify_mmr_consistency_v2 deve rejeitar chave duplicada"
+        );
+
+        // 7. verify_gov_synthetic_inner
+        let cred = b"synthetic-cin-credential-payload";
+        let gov_sk = SigningKey::from_bytes(&[7u8; 32]);
+        let gov_vk_hex = hex::encode(gov_sk.verifying_key().to_bytes());
+        let evidence = arkhe_verify_core::gov::Evidence {
+            profile: "arkhe-gov-synthetic-v1".to_string(),
+            jurisdiction: "BR".to_string(),
+            credential_type: "CIN_SYNTHETIC".to_string(),
+            credential_digest: credential_digest(cred),
+            verifier: "fixture-only-not-vio".to_string(),
+        };
+        let ev_leaf = evidence_leaf(&evidence).expect("evidence leaf");
+        let gov_mmr = arkhe_verify_core::mmr::Mmr::from_raw_leaves(&[
+            ev_leaf.as_slice(),
+            &[1u8; 32],
+            &[2u8; 32],
+            &[3u8; 32],
+        ]);
+        let gov_root = gov_mmr.root();
+        let gov_proof = gov_mmr.generate_proof(0).expect("gov proof");
+        let gov_sig = gov_sk.sign(&checkpoint_payload(&gov_root, 4));
+        let gov_bundle = arkhe_verify_core::gov::Bundle {
+            evidence,
+            leaf_index: 0,
+            leaf_count: 4,
+            proof: gov_proof,
+            checkpoint_root: gov_root,
+            checkpoint_signature_hex: hex::encode(gov_sig.to_bytes()),
+        };
+        let gov_bundle_json = serde_json::to_string(&gov_bundle).expect("serialize gov bundle");
+        assert_eq!(
+            verify_gov_synthetic_inner(cred, &gov_bundle_json, &gov_vk_hex),
+            Ok(true)
+        );
+        let dup_gov_bundle = format!(
+            r#"{{"leaf_index":0,{}"#,
+            gov_bundle_json.strip_prefix('{').unwrap()
+        );
+        let err = verify_gov_synthetic_inner(cred, &dup_gov_bundle, &gov_vk_hex)
+            .expect_err("verify_gov_synthetic deve rejeitar chave duplicada");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava duplicate JSON object key em verify_gov_synthetic, obtido: {err}"
+        );
+
+        // 8. verify_gov_lifecycle_inner (all 3 JSON inputs)
+        let lc_sk = SigningKey::from_bytes(&[9u8; 32]);
+        let mut receipt = LifecycleReceipt {
+            version: 1,
+            qualification: Qualification::SyntheticReceipt,
+            credential_profile: CredentialProfile::CinVio,
+            credential_digest: [0x11; 32],
+            issuer_key_digest: [0x22; 32],
+            policy_digest: [0x33; 32],
+            validation_material_digest: [0x44; 32],
+            audience: "arkhe-wasm-test".to_string(),
+            challenge: [0x55; 32],
+            valid_from: 1000,
+            expires_at: 2000,
+            verified_at: 1500,
+            revocation: RevocationState::Good,
+            status_this_update: 1450,
+            status_next_update: 1800,
+            signature_hex: String::new(),
+        };
+        let lc_sig = lc_sk.sign(&receipt.signing_bytes().expect("signing_bytes"));
+        receipt.signature_hex = hex::encode(lc_sig.to_bytes());
+        let trust = LifecycleTrust {
+            verifier_key: lc_sk.verifying_key().to_bytes(),
+            credential_profile: CredentialProfile::CinVio,
+            issuer_key_digest: [0x22; 32],
+            policy_digest: [0x33; 32],
+            max_receipt_age: 600,
+            max_status_age: 600,
+        };
+        let context = LifecycleContext {
+            credential_digest: [0x11; 32],
+            audience: "arkhe-wasm-test".to_string(),
+            challenge: [0x55; 32],
+            now: 1550,
+        };
+        let receipt_json = serde_json::to_string(&receipt).expect("serialize receipt");
+        let trust_json = serde_json::to_string(&trust).expect("serialize trust");
+        let context_json = serde_json::to_string(&context).expect("serialize context");
+        assert_eq!(
+            verify_gov_lifecycle_inner(&receipt_json, &trust_json, &context_json),
+            Ok(true)
+        );
+        let dup_receipt = format!(
+            r#"{{"version":1,{}"#,
+            receipt_json.strip_prefix('{').unwrap()
+        );
+        let err = verify_gov_lifecycle_inner(&dup_receipt, &trust_json, &context_json)
+            .expect_err("verify_gov_lifecycle deve rejeitar chave duplicada em receipt");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava duplicate JSON object key em verify_gov_lifecycle(receipt), obtido: {err}"
+        );
+        let dup_trust = format!(
+            r#"{{"max_receipt_age":600,{}"#,
+            trust_json.strip_prefix('{').unwrap()
+        );
+        let err = verify_gov_lifecycle_inner(&receipt_json, &dup_trust, &context_json)
+            .expect_err("verify_gov_lifecycle deve rejeitar chave duplicada em trust");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava duplicate JSON object key em verify_gov_lifecycle(trust), obtido: {err}"
+        );
+        let dup_context = format!(
+            r#"{{"now":1550,{}"#,
+            context_json.strip_prefix('{').unwrap()
+        );
+        let err = verify_gov_lifecycle_inner(&receipt_json, &trust_json, &dup_context)
+            .expect_err("verify_gov_lifecycle deve rejeitar chave duplicada em context");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava duplicate JSON object key em verify_gov_lifecycle(context), obtido: {err}"
+        );
+
+        // 9. absence_check
+        let valid_hash = hash_for(2);
+        let absence_now = 1_790_000_000 + 4 * 3600;
+        assert!(absence_check(SPEC, 2, &valid_hash, absence_now).is_ok());
+        let dup_spec = inject_dup_extra(SPEC);
+        let err = absence_check(&dup_spec, 2, &valid_hash, absence_now)
+            .expect_err("absence_check deve rejeitar chave duplicada");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava duplicate JSON object key em absence_check, obtido: {err}"
+        );
+
+        // 10. evaluate_solana_swap_message_v0_inner (duplicate keys + deny_unknown_fields)
+        let key = |s: u8| {
+            let mut b = [s; 32];
+            b[0] = s.wrapping_add(1);
+            base58_encode(&b)
+        };
+        let taker = key(11);
+        let taker_in = key(12);
+        let recipient = key(13);
+        let dest_ata = key(14);
+        let in_mint = key(21);
+        let out_mint = key(22);
+        let swap_prog = key(31);
+        let pool_in = key(41);
+        let pool_out = key(42);
+        let blockhash = base58_encode(&[77u8; 32]);
+        let disc = [0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x08];
+        let mut ix_data = Vec::new();
+        ix_data.extend_from_slice(&disc);
+        ix_data.extend_from_slice(&80_000_000u64.to_le_bytes());
+        ix_data.extend_from_slice(&96_000_000u64.to_le_bytes());
+
+        let swap_payload = serde_json::json!({
+            "network": "solana-mainnet-beta",
+            "instructions": [{
+                "programId": swap_prog,
+                "accounts": [
+                    { "pubkey": taker, "isSigner": true, "isWritable": true },
+                    { "pubkey": taker_in, "isSigner": false, "isWritable": true },
+                    { "pubkey": dest_ata, "isSigner": false, "isWritable": true },
+                    { "pubkey": in_mint, "isSigner": false, "isWritable": false },
+                    { "pubkey": out_mint, "isSigner": false, "isWritable": false },
+                    { "pubkey": pool_in, "isSigner": false, "isWritable": true },
+                    { "pubkey": pool_out, "isSigner": false, "isWritable": true },
+                    { "pubkey": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "isSigner": false, "isWritable": false }
+                ],
+                "data": base64_encode(&ix_data)
+            }]
+        });
+        let compile_req = serde_json::json!({
+            "payer": taker,
+            "recentBlockhash": blockhash,
+            "swapInstructionsPayload": swap_payload,
+            "addressLookupTables": []
+        })
+        .to_string();
+        let compiled_json = compile_solana_swap_inner(&compile_req).expect("compile swap");
+        let compiled: serde_json::Value = serde_json::from_str(&compiled_json).unwrap();
+        let msg_bytes =
+            base64_decode_strict(compiled["compiledMessageBase64"].as_str().unwrap()).unwrap();
+
+        let eval_ctx = serde_json::json!({
+            "policy": {
+                "policyId": "wasm-eval-f01-test",
+                "network": "solana-mainnet-beta",
+                "taker": taker,
+                "takerInputTokenAccount": taker_in,
+                "authorizedRecipient": recipient,
+                "authorizedDestinationTokenAccount": dest_ata,
+                "inputMint": in_mint,
+                "outputMint": out_mint,
+                "maxInputAssetDebit": "100000000",
+                "maxSolAncillaryDebit": "3000000",
+                "minOutputNetCredit": "95000000",
+                "trustedAltAttesterKeys": {},
+                "coveredSwapPrograms": {}
+            },
+            "addressLookupTables": [],
+            "swapInstructionsPayload": swap_payload
+        });
+        let eval_ctx_json = eval_ctx.to_string();
+        assert!(evaluate_solana_swap_message_v0_inner(&msg_bytes, &eval_ctx_json).is_ok());
+
+        // Chave duplicada dentro de BTreeMap `trustedAltAttesterKeys` (silenciosamente aceita por serde_json::from_str).
+        let dup_map_ctx = eval_ctx_json.replacen(
+            r#""trustedAltAttesterKeys":{}"#,
+            r#""trustedAltAttesterKeys":{"k1":"00","k1":"11"}"#,
+            1,
+        );
+        let err = evaluate_solana_swap_message_v0_inner(&msg_bytes, &dup_map_ctx)
+            .expect_err("evaluate_solana_swap_message_v0 deve rejeitar chave duplicada");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava duplicate JSON object key em evaluate_solana_swap_message_v0, obtido: {err}"
+        );
+
+        // Campo desconhecido na raiz de EvaluationContext (`#[serde(deny_unknown_fields)]`).
+        let mut unknown_ctx = eval_ctx.clone();
+        unknown_ctx.as_object_mut().unwrap().insert(
+            "unexpectedContextField".to_string(),
+            serde_json::json!(true),
+        );
+        let err = evaluate_solana_swap_message_v0_inner(&msg_bytes, &unknown_ctx.to_string())
+            .expect_err("evaluate_solana_swap_message_v0 deve rejeitar campo desconhecido");
+        assert!(
+            err.contains("unknown field"),
+            "esperava unknown field em evaluate_solana_swap_message_v0, obtido: {err}"
         );
     }
 }
