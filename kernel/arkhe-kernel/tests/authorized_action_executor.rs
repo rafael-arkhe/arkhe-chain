@@ -974,9 +974,49 @@ mod cross_process_consumers {
                 Instant::now() < deadline,
                 "timeout aguardando socket Unix 0o600 do processo MCU isolado"
             );
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(2));
         }
         child
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    fn spawn_synced_uds_mcu_client(
+        sock_path: &Path,
+        mcu_sk: &SigningKey,
+        gov_sk: &SigningKey,
+        timeout: Duration,
+        policy_digest: [u8; 32],
+        token_ttl_ms: u64,
+        send_initial_heartbeat: bool,
+    ) -> (
+        std::process::Child,
+        McuSafetyPlaneClient<UnixSocketMcuTransport>,
+    ) {
+        let child = spawn_isolated_mcu_child(sock_path, mcu_sk, gov_sk);
+        let gov_sk_hex = hex::encode(gov_sk.to_bytes());
+        let mcu_vk_hex = hex::encode(mcu_sk.verifying_key().to_bytes());
+        let client = McuSafetyPlaneClient::connect_unix(
+            sock_path,
+            timeout,
+            current_uid_policy(),
+            Some(&gov_sk_hex),
+            None,
+            Some(&mcu_vk_hex),
+            None,
+            policy_digest,
+            token_ttl_ms,
+        )
+        .expect("falha ao conectar cliente UDS ao processo MCU isolado");
+        if send_initial_heartbeat {
+            assert_eq!(
+                client
+                    .forward_heartbeat(0)
+                    .expect("falha ao enviar heartbeat inicial após conexão UDS"),
+                WatchdogStage::Nominal,
+                "heartbeat inicial após conexão UDS deve sincronizar watchdog em Nominal"
+            );
+        }
+        (child, client)
     }
 
     /// Teste consumidor `CG-4`/`CG-7`: comprova que o relógio monotônico e o ticker periódico
