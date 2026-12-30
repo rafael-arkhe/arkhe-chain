@@ -8,10 +8,26 @@ Builds structured chat messages (never raw prompt concatenation) and disables
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 
 PROMPT_FIREWALL_VERSION = "prompt-firewall-v1"
+ALLOWED_CHUNK_KEYS: frozenset[str] = frozenset({"id", "text", "document_version", "digest"})
+DELIMITER_NONCE_HEX_LEN = 16
+
+
+def deterministic_delimiter_nonce(tag: str, payload: str) -> str:
+    """Derive a deterministic short SHA-256 hex suffix for an untrusted delimiter tag."""
+    digest_input = f"{PROMPT_FIREWALL_VERSION}:{tag}:{payload}".encode()
+    return hashlib.sha256(digest_input).hexdigest()[:DELIMITER_NONCE_HEX_LEN]
+
+
+def format_untrusted_block(tag: str, payload: str) -> tuple[str, str]:
+    """Wrap an untrusted payload in content-derived deterministic nonce delimiters."""
+    nonce = deterministic_delimiter_nonce(tag, payload)
+    return f"<{tag}_{nonce}>\n{payload}\n</{tag}_{nonce}>", nonce
+
 
 _CONTROL_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
