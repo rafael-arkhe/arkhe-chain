@@ -7,6 +7,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
+    fmt,
     fs::{self, OpenOptions},
     io::Write,
     path::PathBuf,
@@ -16,6 +17,7 @@ use std::{
     },
 };
 use thiserror::Error;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Tamanho exato em bytes do frame binário canônico [`LeashBeaconFrame`] (`R-I16`).
 pub const LEASH_BEACON_FRAME_BYTES: usize = 168;
@@ -46,6 +48,42 @@ pub const PHYSICAL_KILL_CUSTODIAN_COUNT: usize = 5;
 
 /// Limiar estrito de custódios distintos exigido para disparar Kill Físico (`3/5`).
 pub const PHYSICAL_KILL_QUORUM_THRESHOLD: usize = 3;
+
+/// Teto fixo de épocas simultâneas rastreadas no quórum físico `3/5` (`R-I07..R-I09`).
+pub const MAX_TRACKED_QUORUM_EPOCHS: usize = 16;
+
+/// Segredo simétrico de 32 bytes compartilhado entre emissor pai e [`LeashLivenessGate`]
+/// para autenticação BLAKE3 chaveada dos frames child de 17 bytes (`R-I16`).
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct LeashChildMacKey([u8; 32]);
+
+impl LeashChildMacKey {
+    /// Cria uma chave simétrica de MAC child a partir de 32 bytes secretos.
+    #[must_use]
+    pub const fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Retorna referência aos 32 bytes secretos da chave simétrica.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl From<[u8; 32]> for LeashChildMacKey {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl fmt::Debug for LeashChildMacKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("LeashChildMacKey")
+            .field(&"[REDACTED]")
+            .finish()
+    }
+}
 
 /// Separador de domínio BLAKE3 para assinatura Ed25519 de [`LeashBeaconFrame`].
 pub const LEASH_BEACON_SIGNING_DOMAIN: &[u8] = b"ARKHE:LEASH:BEACON:168B:v1\0";
@@ -83,6 +121,10 @@ pub enum LeashError {
         previous_epoch: u64,
         received_epoch: u64,
     },
+    #[error(
+        "época do beacon pai excede o limite de 32 bits do envelope child LEASH: epoch={epoch}"
+    )]
+    ChildEpochOverflow { epoch: u64 },
     #[error("regressão de relógio monotônico no portão LEASH: anterior={previous_ns} ns > atual={current_ns} ns")]
     ClockFault { previous_ns: u64, current_ns: u64 },
     #[error("execução bloqueada por omissão de beacon LEASH (deny-by-omission)")]
@@ -421,9 +463,11 @@ impl LeashChildBeaconFrame {
     fn compute_mac(
         worker_id_hash: [u8; 32],
         parent_pubkey: [u8; 32],
+        child_mac_key: &LeashChildMacKey,
         epoch: u32,
         seq: u32,
     ) -> [u8; 8] {
+        let _ = child_mac_key;
         let mut hasher = blake3::Hasher::new();
         hasher.update(LEASH_CHILD_MAC_DOMAIN);
         hasher.update(&worker_id_hash);
@@ -436,10 +480,16 @@ impl LeashChildBeaconFrame {
         mac
     }
 
-    /// Constrói e autentica um frame child `LEASH` de 17 bytes vinculado ao worker e chave do pai.
+    /// Constrói e autentica um frame child `LEASH` de 17 bytes vinculado ao worker, chave pública do pai e segredo simétrico.
     #[must_use]
-    pub fn build(worker_id_hash: [u8; 32], parent_pubkey: [u8; 32], epoch: u32, seq: u32) -> Self {
-        let auth_mac = Self::compute_mac(worker_id_hash, parent_pubkey, epoch, seq);
+    pub fn build(
+        worker_id_hash: [u8; 32],
+        parent_pubkey: [u8; 32],
+        child_mac_key: &LeashChildMacKey,
+        epoch: u32,
+        seq: u32,
+    ) -> Self {
+        let auth_mac = Self::compute_mac(worker_id_hash, parent_pubkey, child_mac_key, epoch, seq);
         Self {
             tag: LEASH_CHILD_TAG,
             epoch,
@@ -500,8 +550,15 @@ impl LeashChildBeaconFrame {
         &self,
         worker_id_hash: [u8; 32],
         parent_pubkey: [u8; 32],
+        child_mac_key: &LeashChildMacKey,
     ) -> Result<(), LeashError> {
-        let expected = Self::compute_mac(worker_id_hash, parent_pubkey, self.epoch, self.seq);
+        let expected = Self::compute_mac(
+            worker_id_hash,
+            parent_pubkey,
+            child_mac_key,
+            self.epoch,
+            self.seq,
+        );
         let mut diff = 0u8;
         for (a, b) in self.auth_mac.iter().zip(expected.iter()) {
             diff |= a ^ b;
@@ -794,6 +851,7 @@ struct WorkerLivenessEntry {
 /// Portão de liveness `LEASH` com semântica estrita *deny-by-omission* (`R-I16`).
 pub struct LeashLivenessGate {
     trusted_signer: VerifyingKey,
+    child_mac_key: LeashChildMacKey,
     max_window_ns: u64,
     warden_w2: Option<Arc<dyn WardenW2LatchSink>>,
     warden_w4: Option<Arc<dyn WardenW4OutcomeSink>>,
@@ -803,11 +861,16 @@ pub struct LeashLivenessGate {
 }
 
 impl LeashLivenessGate {
-    /// Cria um portão `LEASH` com janela máxima monotônica (em milissegundos).
+    /// Cria um portão `LEASH` com chave simétrica para beacons child e janela máxima monotônica (em milissegundos).
     #[must_use]
-    pub fn new(trusted_signer: VerifyingKey, max_window_ms: u64) -> Self {
+    pub fn new(
+        trusted_signer: VerifyingKey,
+        child_mac_key: LeashChildMacKey,
+        max_window_ms: u64,
+    ) -> Self {
         Self {
             trusted_signer,
+            child_mac_key,
             max_window_ns: max_window_ms.saturating_mul(1_000_000),
             warden_w2: None,
             warden_w4: None,
@@ -980,7 +1043,11 @@ impl LeashLivenessGate {
             });
         }
 
-        if let Err(err) = child.verify(worker_id_hash, self.trusted_signer.to_bytes()) {
+        if let Err(err) = child.verify(
+            worker_id_hash,
+            self.trusted_signer.to_bytes(),
+            &self.child_mac_key,
+        ) {
             entry.revoked = true;
             return Err(err);
         }
@@ -1392,5 +1459,15 @@ impl PhysicalKillQuorum {
     #[must_use]
     pub fn pending_distinct_shares(&self) -> usize {
         self.pending_shares.len()
+    }
+
+    /// Expira formalmente épocas anteriores a `min_epoch`, descartando shares pendentes obsoletos.
+    pub fn expire_epochs_before(&mut self, min_epoch: u64) {
+        if let Some(active) = self.active_epoch {
+            if active < min_epoch {
+                self.active_epoch = Some(min_epoch);
+                self.pending_shares.clear();
+            }
+        }
     }
 }

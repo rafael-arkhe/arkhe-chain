@@ -3,9 +3,10 @@
 
 use arkhe_heartbeat_bridge::leash_beacon::{
     verify_zombie_bound, InMemoryWardenW2Latch, InMemoryWardenW4Sink, LeashBeaconFrame,
-    LeashChildBeaconFrame, LeashError, LeashLivenessGate, OutcomeKind, PhysicalChannelFault,
-    PhysicalCustodianShare, PhysicalKillDecision, PhysicalKillError, PhysicalKillQuorum,
-    WardenW2LatchSink, ZombieBoundParams, LEASH_BEACON_FRAME_BYTES, LEASH_CHILD_BEACON_BYTES,
+    LeashChildBeaconFrame, LeashChildMacKey, LeashError, LeashLivenessGate, OutcomeKind,
+    PhysicalChannelFault, PhysicalCustodianShare, PhysicalKillDecision, PhysicalKillError,
+    PhysicalKillQuorum, WardenW2LatchSink, ZombieBoundParams, LEASH_BEACON_FRAME_BYTES,
+    LEASH_CHILD_BEACON_BYTES,
 };
 use arkhe_safety_protocol::MonotonicTimestampNs;
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -214,7 +215,8 @@ fn t_r_09_physical_channel_fault_or_corruption_enters_safe_latched_fail_closed()
 
     // 2. Portão LEASH acoplado ao mesmo Warden W2 deve bloquear execução imediatamente.
     let beacon_key = SigningKey::from_bytes(&[0x91; 32]);
-    let gate = LeashLivenessGate::new(beacon_key.verifying_key(), 5_000)
+    let child_mac_key = LeashChildMacKey::new([0xC1; 32]);
+    let gate = LeashLivenessGate::new(beacon_key.verifying_key(), child_mac_key, 5_000)
         .with_wardens(w2.clone(), w4.clone());
     let auth_err = gate
         .authorize_worker(worker_hash("worker-alpha"), corrupt_ts)
@@ -248,9 +250,11 @@ fn t_r_09_physical_channel_fault_or_corruption_enters_safe_latched_fail_closed()
 #[test]
 fn t_r_16_leash_beacon_omission_or_envelope_violation_blocks_execution_deny_by_omission() {
     let beacon_key = SigningKey::from_bytes(&[0x88; 32]);
+    let child_mac_key = LeashChildMacKey::new([0xC2; 32]);
     let w2 = Arc::new(InMemoryWardenW2Latch::new());
     let w4 = Arc::new(InMemoryWardenW4Sink::new());
-    let mut gate = LeashLivenessGate::new(beacon_key.verifying_key(), 2_000).with_wardens(w2, w4);
+    let mut gate = LeashLivenessGate::new(beacon_key.verifying_key(), child_mac_key.clone(), 2_000)
+        .with_wardens(w2, w4);
 
     let worker = worker_hash("capability-actuator-01");
     let t0 = MonotonicTimestampNs::from_millis(50_000);
@@ -325,12 +329,24 @@ fn t_r_16_leash_beacon_omission_or_envelope_violation_blocks_execution_deny_by_o
     gate.ingest_beacon_bytes(&frame2.encode(), t_child_base)
         .expect("ingerir beacon época 2");
 
-    let child1 = LeashChildBeaconFrame::build(worker, beacon_key.verifying_key().to_bytes(), 2, 1);
+    let child1 = LeashChildBeaconFrame::build(
+        worker,
+        beacon_key.verifying_key().to_bytes(),
+        &child_mac_key,
+        2,
+        1,
+    );
     assert_eq!(child1.encode().len(), LEASH_CHILD_BEACON_BYTES);
     gate.ingest_child_beacon_bytes(worker, &child1.encode(), t_child_base)
         .expect("1º child beacon 17B em 1s deve ser aceito");
 
-    let child2 = LeashChildBeaconFrame::build(worker, beacon_key.verifying_key().to_bytes(), 2, 2);
+    let child2 = LeashChildBeaconFrame::build(
+        worker,
+        beacon_key.verifying_key().to_bytes(),
+        &child_mac_key,
+        2,
+        2,
+    );
     let rate_err = gate
         .ingest_child_beacon_bytes(
             worker,
