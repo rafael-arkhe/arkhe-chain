@@ -36,10 +36,14 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_GPU_OPS_DIR = str(Path(__file__).resolve().parent)
+if _GPU_OPS_DIR not in sys.path:
+    sys.path.insert(0, _GPU_OPS_DIR)
 _SCRIPTS_DIR = str(REPO_ROOT / "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+from path_confinement import PathConfinementError, resolve_confined_path  # noqa: E402
 from verify_federation_contract import (  # noqa: E402
     STRICT_JSON_REASON_NON_FINITE,
     StrictJsonF01Error,
@@ -319,21 +323,16 @@ def _resolve_confined_repo_path(
     field_name: str,
     repo_root: Path | None = None,
 ) -> tuple[str, Path]:
-    rel = _require_non_empty_str(raw_path, field_name=field_name)
-    if "\x00" in rel:
-        raise ValidationError(f"{field_name} contem byte nulo invalido: {rel!r}")
-    candidate = Path(rel)
-    if candidate.is_absolute() or ".." in candidate.parts:
-        raise ValidationError(
-            f"{field_name} deve ser caminho relativo confinado ao repositorio: {rel!r}"
+    base = repo_root if repo_root is not None else REPO_ROOT
+    try:
+        return resolve_confined_path(
+            raw_path,
+            base_dir=base,
+            field_name=field_name,
+            base_label="diretorio raiz do repositorio",
         )
-    base = (repo_root if repo_root is not None else REPO_ROOT).resolve()
-    resolved = (base / candidate).resolve()
-    if resolved == base or not resolved.is_relative_to(base):
-        raise ValidationError(
-            f"{field_name} escapa do diretorio raiz do repositorio ({base}): {rel!r}"
-        )
-    return rel, resolved
+    except PathConfinementError as exc:
+        raise ValidationError(str(exc)) from exc
 
 
 def _validate_benchmark_paths(

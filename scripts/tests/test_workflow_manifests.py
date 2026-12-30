@@ -224,7 +224,7 @@ class WorkflowManifestsAuditTests(unittest.TestCase):
             str(step.get("run", "")) for step in steps if isinstance(step, dict) and step.get("run")
         )
         self.assertIn("browser/arkhe-agi-browser/tests/*.test.mjs", run_scripts)
-        self.assertIn("*.playwright.test.mjs", run_scripts)
+        self.assertNotIn("*.playwright.test.mjs", run_scripts)
         self.assertIn('node --test "${test_files[@]}"', run_scripts)
 
         ci_path = WORKFLOWS_DIR / "ci.yml"
@@ -240,8 +240,12 @@ class WorkflowManifestsAuditTests(unittest.TestCase):
             "browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs",
             pw_runs,
         )
-        self.assertIn(
+        self.assertNotIn(
             "browser/arkhe-agi-browser/tests/chromium_mv3_e2e_harness.playwright.test.mjs",
+            pw_runs,
+        )
+        self.assertNotIn(
+            "browser/arkhe-agi-browser/tests/chromium_mv3_e2e_harness.playwright.mjs",
             pw_runs,
         )
 

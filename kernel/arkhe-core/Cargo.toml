@@ -25,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+unicode-normalization = "0.1"
 async-trait.workspace = true
 arkhe-pqc-core = { workspace = true, features = ["std", "ml-dsa-65", "sign"], optional = true }
 ciborium = { workspace = true, optional = true }

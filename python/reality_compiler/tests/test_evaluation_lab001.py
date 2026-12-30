@@ -1,6 +1,8 @@
-"""Testes de consumidor e integração para RC-M11, RC-M12, RC-I03, RC-I08..RC-I10, RC-I12, RC-I15, RC-AC21 e RC-LAB-001.
+"""Testes de consumidor e integração para RC-M11, RC-M12, RC-I03, RC-I08..RC-I10, RC-I12, RC-I15, RC-AC21, RC-AC23 e RC-LAB-001.
 
-Cobre explicitamente os contratos canônicos RC-T003, RC-T008, RC-T009, RC-T010, RC-T012 e RC-T015
+Cobre explicitamente os contratos canônicos de separação de validação (RC-I03/RC-T003), holdout
+(RC-I08/RC-T008), verificação independente (RC-I09/RC-T009), preservação de evidência negativa
+(RC-I10/RC-T010), revisão reproduzível (RC-I12/RC-T012) e delimitação de escopo (RC-I15/RC-T015),
 com casos positivos e negativos fail-closed.
 """
 
@@ -19,6 +21,7 @@ if _PYTHON_ROOT not in sys.path:
 from reality_compiler.evaluation_revision import (  # noqa: E402
     GENESIS_HASH,
     AblationProtocol,
+    CircularVerificationError,
     ConsciousnessClaim,
     ConsciousnessClaimCategory,
     ConsciousnessResearchExtension,
@@ -32,12 +35,14 @@ from reality_compiler.evaluation_revision import (  # noqa: E402
     NegativeEvidenceTamperError,
     ObservationRecord,
     RevisionCycleStage,
+    ScopeBoundaryError,
     SealedHoldoutVault,
     SoftwareFormalProofStatus,
     TheoryHypothesis,
     TheoryRevisionEngine,
     UnfalsifiableConsciousnessClaimError,
     run_rc_lab_001,
+    verify_independent_evaluator,
 )
 from reality_compiler.service_cli import (  # noqa: E402
     EvidenceBundleInput,
@@ -344,7 +349,7 @@ def test_rc_t003_validation_separation_formal_proof_cannot_claim_empirical_valid
 
 
 def test_rc_t015_scope_bounded_claims_consciousness_extension_tau_discipline() -> None:
-    """RC-T015 (RC-I15/RC-AC23): rejeita alegação fenomenal/Phi sem ablação e admite indicador funcional pré-registrado."""
+    """RC-T015 (RC-I07/RC-I15/RC-AC23): rejeita alegação fenomenal/Phi sem ablação e admite indicador funcional pré-registrado."""
     extension = ConsciousnessResearchExtension()
     prereg_sha = hashlib.sha256(b"ablation-protocol-v1").hexdigest()
 
@@ -422,3 +427,112 @@ def test_rc_t015_scope_bounded_claims_consciousness_extension_tau_discipline() -
     assert verdict.tau_disciplined is True
     assert verdict.claim_id == "claim-func-04"
     assert verdict.preregistration_sha256 == prereg_sha
+
+
+def test_rc_t009_independent_verification_blocks_circular_evaluator() -> None:
+    """RC-T009 (RC-I09): rejeita avaliador circular ou com dependência compartilhada com o gerador."""
+    # Negativo 1: reviewer_id == generator_id
+    with pytest.raises(CircularVerificationError, match="RC-I09"):
+        verify_independent_evaluator(
+            reviewer_id="agent-gen-01",
+            generator_id="agent-gen-01",
+        )
+
+    # Negativo 2: dependência compartilhada entre revisor e gerador
+    with pytest.raises(CircularVerificationError, match="RC-I09"):
+        verify_independent_evaluator(
+            reviewer_id="verifier-b",
+            generator_id="generator-a",
+            reviewer_dependencies=("shared-surrogate-v1", "audit-tool"),
+            generator_dependencies=("shared-surrogate-v1", "symbolic-search"),
+        )
+
+    # Integração com TheoryRevisionEngine: avaliador circular é bloqueado fail-closed
+    ledger = NegativeEvidenceLedger()
+    engine = TheoryRevisionEngine(ledger)
+    hyp = TheoryHypothesis(
+        hypothesis_id="hyp-indep-v1",
+        model_family="quadratic_free_fall",
+        version=1,
+        parameters=(("k", 4.905),),
+        scope_domain="free_fall_t_in_[0.5,5.0]",
+    )
+    metrics = EmpiricalEvaluationMetrics(
+        hypothesis_id=hyp.hypothesis_id,
+        theory_version=hyp.version,
+        rmse=0.12,
+        max_abs_error=0.22,
+        sample_count=16,
+        holdout_commitment_sha256=hashlib.sha256(b"holdout-t009").hexdigest(),
+        audit_token_hash=hashlib.sha256(b"token-t009").hexdigest(),
+    )
+    with pytest.raises(CircularVerificationError, match="RC-I09"):
+        engine.evaluate_and_revise(
+            hypothesis=hyp,
+            metrics=metrics,
+            verification_rmse_threshold=0.5,
+            falsification_rmse_threshold=1.0,
+            reviewer_id="model-generator-01",
+            generator_id="model-generator-01",
+        )
+
+    # Positivo: avaliador independente com dependências disjuntas é aceito
+    verify_independent_evaluator(
+        reviewer_id="independent-verifier-02",
+        generator_id="model-generator-01",
+        reviewer_dependencies=("holdout-vault-verifier",),
+        generator_dependencies=("symbolic-discovery-engine",),
+    )
+    record = engine.evaluate_and_revise(
+        hypothesis=hyp,
+        metrics=metrics,
+        verification_rmse_threshold=0.5,
+        falsification_rmse_threshold=1.0,
+        reviewer_id="independent-verifier-02",
+        generator_id="model-generator-01",
+        reviewer_dependencies=("holdout-vault-verifier",),
+        generator_dependencies=("symbolic-discovery-engine",),
+    )
+    assert record.status == EmpiricalValidityStatus.VERIFIED_IN_SCOPE
+
+
+def test_rc_t015_theory_revision_enforces_scope_domain_boundary() -> None:
+    """RC-T015 (RC-I15): rejeita avaliação empírica cujo escopo diverge do domínio declarado."""
+    ledger = NegativeEvidenceLedger()
+    engine = TheoryRevisionEngine(ledger)
+    hyp = TheoryHypothesis(
+        hypothesis_id="hyp-scoped-v1",
+        model_family="quadratic_free_fall",
+        version=1,
+        parameters=(("k", 4.905),),
+        scope_domain="free_fall_t_in_[0.5,5.0]",
+    )
+    metrics = EmpiricalEvaluationMetrics(
+        hypothesis_id=hyp.hypothesis_id,
+        theory_version=hyp.version,
+        rmse=0.10,
+        max_abs_error=0.20,
+        sample_count=12,
+        holdout_commitment_sha256=hashlib.sha256(b"holdout-t015-scope").hexdigest(),
+        audit_token_hash=hashlib.sha256(b"token-t015-scope").hexdigest(),
+    )
+
+    # Negativo (fail-closed): domínio avaliado fora do escopo declarado
+    with pytest.raises(ScopeBoundaryError, match="RC-I15"):
+        engine.evaluate_and_revise(
+            hypothesis=hyp,
+            metrics=metrics,
+            verification_rmse_threshold=0.5,
+            falsification_rmse_threshold=1.0,
+            evaluated_scope_domain="orbital_mechanics_r_in_[1e6,1e9]",
+        )
+
+    # Positivo: domínio avaliado compatível com o escopo declarado
+    record = engine.evaluate_and_revise(
+        hypothesis=hyp,
+        metrics=metrics,
+        verification_rmse_threshold=0.5,
+        falsification_rmse_threshold=1.0,
+        evaluated_scope_domain="free_fall_t_in_[0.5,5.0]",
+    )
+    assert record.status == EmpiricalValidityStatus.VERIFIED_IN_SCOPE

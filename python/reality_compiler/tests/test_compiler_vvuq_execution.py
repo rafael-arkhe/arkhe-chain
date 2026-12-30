@@ -1,11 +1,11 @@
 """Testes de consumidor e integração do Reality Compiler (RC-T006, RC-T007, RC-T011, RC-T014..RC-T016).
 
-Cobre os contratos fail-closed de:
-- RC-M05 (RC-I07): HypothesisGenerator & HypothesisSpec
-- RC-M07 (RC-I03, RC-I15, RC-AC07): CausalGraph, CausalQueryKind & CausalAnalyzer
-- RC-M08 (RC-I06, RC-I07, RC-I14): SymbolicModelDiscovery & PySRAdapter
-- RC-M09 (RC-I06, RC-I14, RC-I16): VerifiedCompiler, CompilationTarget, VVUQReport & TransformationReceipt
-- RC-M10 (RC-I11, RC-I16, RC-AC20): ExecutionEngine, ExecutionMode & ActionGateAuthorization
+Cobre os contratos fail-closed alinhados ao catálogo canônico (CANONICAL_RC_CATALOG):
+- RC-M05 (RC-I07 / RC-T007): HypothesisGenerator & HypothesisSpec
+- RC-M07 (RC-I03 / RC-I15 / RC-AC07): CausalGraph, CausalQueryKind & CausalAnalyzer
+- RC-M08 (RC-I06 / RC-I07 / RC-I14): SymbolicModelDiscovery & PySRAdapter
+- RC-M09 (RC-I06 / RC-I14 / RC-I16): VerifiedCompiler, CompilationTarget, VVUQReport & TransformationReceipt
+- RC-M10 (RC-I11 / RC-I15 / RC-I16 / RC-AC20): ExecutionEngine, ExecutionMode & ActionGateAuthorization
 """
 
 from __future__ import annotations
@@ -31,17 +31,21 @@ from python.reality_compiler.compiler_engine import (
     ExecutionMode,
     HypothesisGenerator,
     HypothesisSpec,
+    MissingReproducibilityMetadataError,
     ModelSpec,
     NonFalsifiableHypothesisError,
     PySRAdapter,
+    ReproducibilityMetadata,
+    ScopeViolationError,
     SymbolicModelDiscovery,
     UnauthorizedPhysicalExecutionError,
+    UndeclaredApproximationError,
     VerifiedCompiler,
     VVUQStatus,
 )
 
 # =============================================================================
-# RC-M07 (RC-AC07): Causal Analyzer — Separação P(Y|X) vs P(Y|do(X)) e Critério Backdoor
+# RC-M07 (RC-I03 / RC-I15 / RC-AC07): Causal Analyzer — P(Y|X) vs P(Y|do(X)) e Critério Backdoor
 # =============================================================================
 
 
@@ -178,7 +182,7 @@ def test_rc_t007_hypothesis_competition_requires_falsification_criteria() -> Non
 
 
 # =============================================================================
-# RC-T007 (RC-I07): Symbolic Model Discovery — Fronteira de Pareto e Concorrência
+# RC-T007 (RC-I07 / RC-M08): Symbolic Model Discovery — Fronteira de Pareto e Concorrência
 # =============================================================================
 
 
@@ -218,7 +222,7 @@ def test_rc_t007_hypothesis_competition_symbolic_discovery_pareto_frontier() -> 
 
 
 # =============================================================================
-# RC-T006 (RC-I06): Verified Compiler — Preservação Semântica, VVUQ e Targets
+# RC-T006 (RC-I06): Verified Compiler — Preservação Semântica, Recibos, VVUQ e Targets
 # =============================================================================
 
 
@@ -303,7 +307,7 @@ def test_rc_t006_semantic_preservation_verified_compiler_vvuq_and_targets() -> N
 
 
 # =============================================================================
-# RC-T011: Execution Engine — Simulação Sintética vs Gate Físico Fail-Closed
+# RC-T011 (RC-I11): Execution Engine — Simulação Sintética vs Gate Físico Fail-Closed
 # =============================================================================
 
 
@@ -430,7 +434,7 @@ def test_rc_t011_execution_engine_separates_simulation_and_fail_closed_physical_
 
 
 def test_rc_t014_explicit_approximation_blocks_undeclared_approximation() -> None:
-    """RC-T014: aproximaçāo numérica não declarada falha fail-closed; aproximação declarada é caracterizada."""
+    """RC-T014: aproximação numérica não declarada falha fail-closed; aproximação declarada é caracterizada."""
     compiler = VerifiedCompiler()
     # Amostras exatas de y = 2*x^2 + 1; modelo aproximado introduz desvio sistemático de +0.05
     reference_samples = ((-2.0, 9.0), (0.0, 1.0), (2.0, 9.0), (3.0, 19.0))
@@ -476,6 +480,8 @@ def test_rc_t014_explicit_approximation_blocks_undeclared_approximation() -> Non
         max_verification_error=0.1,
         min_validation_coverage=1.0,
         uncertainty_band=0.06,
+        uses_approximation=True,
+        declared_approximations=("offset_sistematico_0_05_caracterizado_em_vvuq",),
     )
     compiled = compiler.compile(declared_approx_spec, CompilationTarget.FMI_3_0_2)
     assert compiled.receipt.vvuq_report.status is VVUQStatus.VERIFIED_IN_SCOPE
@@ -483,8 +489,56 @@ def test_rc_t014_explicit_approximation_blocks_undeclared_approximation() -> Non
     assert compiled.receipt.vvuq_report.uncertainty_band == pytest.approx(0.06, abs=1e-12)
 
 
+def test_rc_t014_explicit_approximation_blocks_undeclared_and_records_declared() -> None:
+    """RC-T014/RC-I14: bloqueia compilação com aproximação não declarada e aceita aproximação explícita."""
+    compiler = VerifiedCompiler()
+
+    # Negativo (fail-closed): uses_approximation=True sem declared_approximations falha.
+    undeclared_spec = ModelSpec(
+        model_id="mdl-approx-undeclared",
+        name="UndeclaredApprox",
+        expression="0.5 * 9.81 * x**2",
+        domain_min=0.0,
+        domain_max=5.0,
+        uses_approximation=True,
+        declared_approximations=(),
+    )
+    with pytest.raises(UndeclaredApproximationError, match="RC-I14"):
+        compiler.compile(undeclared_spec, CompilationTarget.FMI_3_0_2)
+
+    # Negativo (fail-closed): entrada vazia em declared_approximations falha.
+    blank_approx_spec = ModelSpec(
+        model_id="mdl-approx-blank",
+        name="BlankApprox",
+        expression="0.5 * 9.81 * x**2",
+        domain_min=0.0,
+        domain_max=5.0,
+        uses_approximation=True,
+        declared_approximations=("   ",),
+    )
+    with pytest.raises(UndeclaredApproximationError, match="RC-I14"):
+        compiler.compile(blank_approx_spec, CompilationTarget.MODELICA)
+
+    # Positivo: aproximação declarada explicitamente compila e aparece no recibo.
+    declared_spec = ModelSpec(
+        model_id="mdl-approx-declared",
+        name="DeclaredApprox",
+        expression="0.5 * 9.81 * x**2",
+        domain_min=0.0,
+        domain_max=5.0,
+        uses_approximation=True,
+        declared_approximations=(
+            "aproximacao_sem_arrasto_aerodinamico_v_menor_20_ms",
+            "gravidade_constante_g_9_81_nivel_do_mar",
+        ),
+    )
+    compiled = compiler.compile(declared_spec, CompilationTarget.FMI_3_0_2)
+    assert compiled.receipt.vvuq_report.status is VVUQStatus.VERIFIED_IN_SCOPE
+    assert compiled.receipt.declared_approximations == declared_spec.declared_approximations
+
+
 # =============================================================================
-# RC-T015 (RC-I15): Scope-Bounded Claims — Afirmação Fora do Escopo Rejeitada
+# RC-T015 (RC-I15): Scope-Bounded Claims — Afirmação e Execução Fora do Escopo Rejeitadas
 # =============================================================================
 
 
@@ -536,8 +590,31 @@ def test_rc_t015_scope_bounded_claims_rejects_out_of_scope_compilation() -> None
     assert "[0.0, 2.0]" in compiled.receipt.vvuq_report.details
 
 
+def test_rc_t015_scope_bounded_execution_blocks_out_of_domain_inputs() -> None:
+    """RC-T015/RC-I15: rejeita predição/execução fora de [domain_min, domain_max] e aceita no escopo."""
+    engine = ExecutionEngine(signing_secret="arkhe-scope-secret")
+    spec = ModelSpec(
+        model_id="mdl-scope-001",
+        name="ScopedModel",
+        expression="2.0 * x + 1.0",
+        domain_min=0.0,
+        domain_max=10.0,
+    )
+
+    # Negativo (fail-closed): entrada acima ou abaixo do domínio declarado falha.
+    with pytest.raises(ScopeViolationError, match="RC-I15"):
+        engine.execute(spec, [1.0, 12.5], ExecutionMode.CLASSICAL_SIMULATION)
+
+    with pytest.raises(ScopeViolationError, match="RC-I15"):
+        engine.execute(spec, [-0.1], ExecutionMode.CLASSICAL_SIMULATION)
+
+    # Positivo: entradas dentro de [0.0, 10.0] executam com sucesso.
+    result = engine.execute(spec, [0.0, 5.0, 10.0], ExecutionMode.CLASSICAL_SIMULATION)
+    assert result.outputs == ((0.0, 1.0), (5.0, 11.0), (10.0, 21.0))
+
+
 # =============================================================================
-# RC-T016 (RC-I16): Reproducibility Metadata — Metadados de Execução Obrigatórios
+# RC-T016 (RC-I16): Reproducibility Metadata — Metadados de Execução Obrigatórios e SHA-256
 # =============================================================================
 
 
@@ -601,3 +678,59 @@ def test_rc_t016_reproducibility_metadata_rejects_missing_execution_metadata() -
     sim_result = engine.execute(valid_spec, [1.0, 2.0], ExecutionMode.CLASSICAL_SIMULATION)
     assert sim_result.execution_id.startswith("sim-")
     assert sim_result.executed_at_utc.endswith("Z")
+
+
+def test_rc_t016_reproducibility_metadata_enforcement_and_receipt() -> None:
+    """RC-T016/RC-I16: rejeita execução/recibo sem metadados obrigatórios e valida pacote completo."""
+    engine = ExecutionEngine(signing_secret="arkhe-repro-secret")
+    spec = ModelSpec(
+        model_id="mdl-repro-001",
+        name="ReproModel",
+        expression="0.5 * 9.81 * x**2",
+        domain_min=0.0,
+        domain_max=5.0,
+    )
+
+    # Negativo (fail-closed): exigir metadados sem fornecê-los falha.
+    with pytest.raises(MissingReproducibilityMetadataError, match="RC-I16"):
+        engine.execute(
+            spec,
+            [1.0, 2.0],
+            ExecutionMode.CLASSICAL_SIMULATION,
+            require_reproducibility_metadata=True,
+        )
+
+    # Negativo (fail-closed): metadados com hash SHA-256 inválido ou versão vazia falham.
+    with pytest.raises(MissingReproducibilityMetadataError, match="RC-I16"):
+        ReproducibilityMetadata(
+            seed=42,
+            model_version="",
+            parameters=(("g", 9.81),),
+            input_digest_sha256="a" * 64,
+        )
+
+    with pytest.raises(MissingReproducibilityMetadataError, match="RC-I16"):
+        ReproducibilityMetadata(
+            seed=42,
+            model_version="1.0.0",
+            parameters=(("g", 9.81),),
+            input_digest_sha256="not-a-valid-sha256",
+        )
+
+    # Positivo: metadados completos são validados e anexados ao ExecutionResult.
+    meta = ReproducibilityMetadata(
+        seed=42,
+        model_version="1.0.0",
+        parameters=(("g", 9.81), ("domain_max", 5.0)),
+        input_digest_sha256=hashlib.sha256(b"mdl-repro-001-v1").hexdigest(),
+    )
+    res = engine.execute(
+        spec,
+        [1.0, 2.0],
+        ExecutionMode.CLASSICAL_SIMULATION,
+        reproducibility_metadata=meta,
+        require_reproducibility_metadata=True,
+    )
+    assert res.reproducibility_metadata == meta
+    assert len(res.reproducibility_metadata.input_digest_sha256) == 64
+    assert res.execution_id.startswith("sim-")

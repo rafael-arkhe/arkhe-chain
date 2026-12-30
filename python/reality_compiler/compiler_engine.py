@@ -3,10 +3,10 @@
 Especificação: REALITY-COMPILER-ARCHITECTURE-v0.1-draft
 Módulos cobertos:
 - RC-M05 (RC-I07): HypothesisGenerator & HypothesisSpec
-- RC-M07 (RC-I03, RC-I15, RC-AC07): CausalGraph, CausalQueryKind & CausalAnalyzer
-- RC-M08 (RC-I06, RC-I07, RC-I14): SymbolicModelDiscovery & PySRAdapter
+- RC-M07 (RC-I03, RC-I15): CausalGraph, CausalQueryKind & CausalAnalyzer
+- RC-M08 (RC-I06, RC-I14): SymbolicModelDiscovery & PySRAdapter
 - RC-M09 (RC-I06, RC-I14, RC-I16): VerifiedCompiler, CompilationTarget, VVUQReport & TransformationReceipt
-- RC-M10 (RC-I11, RC-I16, RC-AC20): ExecutionEngine, ExecutionMode & ActionGateAuthorization
+- RC-M10 (RC-I11, RC-I15, RC-I16, RC-AC20): ExecutionEngine, ExecutionMode & ActionGateAuthorization
 """
 
 from __future__ import annotations
@@ -37,19 +37,19 @@ class RealityCompilerError(Exception):
 
 
 class NonFalsifiableHypothesisError(RealityCompilerError):
-    """Lançada quando uma hipótese não declara critérios explícitos de falsificação (RC-I07)."""
+    """Lançada quando uma hipótese não declara critérios explícitos de falsificação (RC-I07/RC-T007)."""
 
 
 class CausalCycleError(RealityCompilerError):
-    """Lançada quando um grafo causal contém ciclos ou auto-laços (RC-M07/RC-AC07)."""
+    """Lançada quando um grafo causal contém ciclos ou auto-laços (RC-M07/RC-I03)."""
 
 
 class CausalConflationError(RealityCompilerError):
-    """Lançada ao tratar P(Y|X) sob confundidor aberto como P(Y|do(X)) (RC-M07/RC-AC07)."""
+    """Lançada ao tratar P(Y|X) sob confundidor aberto como P(Y|do(X)) (RC-M07/RC-I15)."""
 
 
 class CompilationVerificationError(RealityCompilerError):
-    """Lançada quando um modelo falha na verificação estrutural ou VVUQ (RC-I06/RC-I14)."""
+    """Lançada quando um modelo falha na verificação estrutural ou VVUQ (RC-I06/RC-T006)."""
 
     def __init__(
         self,
@@ -59,6 +59,18 @@ class CompilationVerificationError(RealityCompilerError):
     ) -> None:
         super().__init__(message)
         self.vvuq_report = vvuq_report
+
+
+class UndeclaredApproximationError(CompilationVerificationError):
+    """Lançada quando uma compilação/transformação usa aproximação não declarada (RC-I14/RC-T014)."""
+
+
+class ScopeViolationError(RealityCompilerError):
+    """Lançada quando uma predição ou afirmação ultrapassa o domínio/escopo declarado (RC-I15/RC-T015)."""
+
+
+class MissingReproducibilityMetadataError(RealityCompilerError):
+    """Lançada quando uma execução/recibo omite metadados obrigatórios de reprodução (RC-I16/RC-T016)."""
 
 
 class UnauthorizedPhysicalExecutionError(RealityCompilerError):
@@ -71,7 +83,7 @@ class UnauthorizedPhysicalExecutionError(RealityCompilerError):
 
 
 class CausalQueryKind(Enum):
-    """Separação epistêmica entre consulta observacional e intervencionista (RC-M07/RC-I01)."""
+    """Separação epistêmica entre consulta observacional e intervencionista (RC-M07/RC-I15)."""
 
     OBSERVATIONAL = "OBSERVATIONAL"
     INTERVENTIONAL = "INTERVENTIONAL"
@@ -88,7 +100,7 @@ class CompilationTarget(Enum):
 
 
 class VVUQStatus(Enum):
-    """Estado de verificação, validação e quantificação de incerteza (RC-I06/RC-I14)."""
+    """Estado de verificação, validação e quantificação de incerteza (RC-I06)."""
 
     VERIFIED_IN_SCOPE = "VERIFIED_IN_SCOPE"
     FAILED = "FAILED"
@@ -298,13 +310,13 @@ class HypothesisSpec:
         if not self.falsification_criteria:
             raise NonFalsifiableHypothesisError(
                 f"Hipótese '{self.hypothesis_id}' rejeitada fail-closed: "
-                "falsification_criteria explícito e não vazio é obrigatório (RC-I07)."
+                "falsification_criteria explícito e não vazio é obrigatório (RC-I07/RC-T007)."
             )
         for criterion in self.falsification_criteria:
             if not isinstance(criterion, str) or not criterion.strip():
                 raise NonFalsifiableHypothesisError(
                     f"Hipótese '{self.hypothesis_id}' rejeitada fail-closed: "
-                    "critério de falsificação vazio não é permitido (RC-I07)."
+                    "critério de falsificação vazio não é permitido (RC-I07/RC-T007)."
                 )
         for var_name, low, high in self.domain_bounds:
             if not var_name.strip() or not math.isfinite(low) or not math.isfinite(high):
@@ -365,7 +377,7 @@ class CausalGraph:
 
         if visited != len(self.nodes):
             raise CausalCycleError(
-                "Ciclo detectado no grafo causal: apenas DAGs acíclicos são aceitos (RC-M07/RC-AC07)."
+                "Ciclo detectado no grafo causal: apenas DAGs acíclicos são aceitos (RC-M07/RC-I03)."
             )
 
     def parents(self, node: str) -> frozenset[str]:
@@ -485,6 +497,8 @@ class ModelSpec:
     min_validation_coverage: float = 0.8
     uncertainty_band: float = 0.05
     qubits: int = 2
+    uses_approximation: bool = False
+    declared_approximations: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -508,6 +522,45 @@ class TransformationReceipt:
     artifact_digest_sha256: str
     vvuq_report: VVUQReport
     compiled_at_utc: str
+    declared_approximations: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReproducibilityMetadata:
+    """Metadados obrigatórios de reprodutibilidade de execução (RC-I16/RC-T016)."""
+
+    seed: int
+    model_version: str
+    parameters: tuple[tuple[str, float], ...]
+    input_digest_sha256: str
+
+    def __post_init__(self) -> None:
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int):
+            raise MissingReproducibilityMetadataError(
+                "FAIL_CLOSED: metadados de reprodução exigem 'seed' inteiro válido (RC-I16/RC-T016)."
+            )
+        if not isinstance(self.model_version, str) or not self.model_version.strip():
+            raise MissingReproducibilityMetadataError(
+                "FAIL_CLOSED: metadados de reprodução exigem 'model_version' não vazio (RC-I16/RC-T016)."
+            )
+        if not isinstance(self.parameters, tuple):
+            raise MissingReproducibilityMetadataError(
+                "FAIL_CLOSED: metadados de reprodução exigem 'parameters' como tupla imutável (RC-I16/RC-T016)."
+            )
+        for pname, pval in self.parameters:
+            if not isinstance(pname, str) or not pname.strip() or not math.isfinite(float(pval)):
+                raise MissingReproducibilityMetadataError(
+                    f"FAIL_CLOSED: parâmetro inválido em metadados de reprodução: {pname!r}={pval!r} (RC-I16/RC-T016)."
+                )
+        digest = (
+            self.input_digest_sha256.strip().lower()
+            if isinstance(self.input_digest_sha256, str)
+            else ""
+        )
+        if not _HEX64_RE.match(digest) or all(ch == "0" for ch in digest):
+            raise MissingReproducibilityMetadataError(
+                "FAIL_CLOSED: metadados de reprodução exigem 'input_digest_sha256' SHA-256 hex de 64 caracteres não-zero (RC-I16/RC-T016)."
+            )
 
 
 @dataclass(frozen=True)
@@ -543,6 +596,7 @@ class ExecutionResult:
     authorization_token_id: str | None
     action_gate_role: str
     executed_at_utc: str
+    reproducibility_metadata: ReproducibilityMetadata | None = None
 
 
 # =============================================================================
@@ -651,7 +705,7 @@ class HypothesisGenerator:
             not c.strip() for c in spec.falsification_criteria
         ):
             raise NonFalsifiableHypothesisError(
-                f"Hipótese '{spec.hypothesis_id}' sem falsification_criteria válido (RC-I07)."
+                f"Hipótese '{spec.hypothesis_id}' sem falsification_criteria válido (RC-I07/RC-T007)."
             )
         if spec.hypothesis_id in self._hypotheses:
             raise NonFalsifiableHypothesisError(
@@ -749,7 +803,7 @@ class HypothesisGenerator:
 
 
 # =============================================================================
-# RC-M07: Semantic & Causal Analyzer (RC-I03, RC-I15, RC-AC07)
+# RC-M07: Semantic & Causal Analyzer (RC-I03, RC-I15)
 # =============================================================================
 
 
@@ -961,7 +1015,7 @@ class CausalAnalyzer:
 
 
 # =============================================================================
-# RC-M08: Model Discovery & Optimization (RC-I06, RC-I07, RC-I14)
+# RC-M08: Model Discovery & Optimization (RC-I06, RC-I14)
 # =============================================================================
 
 
@@ -1309,6 +1363,19 @@ class VerifiedCompiler:
         for pname, pval in model_spec.parameters:
             if not _IDENT_RE.match(pname) or not math.isfinite(pval):
                 raise CompilationVerificationError(f"Parâmetro inválido: {pname!r}={pval!r}.")
+        if any(
+            not isinstance(item, str) or not item.strip()
+            for item in model_spec.declared_approximations
+        ):
+            raise UndeclaredApproximationError(
+                "FAIL_CLOSED: declared_approximations contém entrada vazia ou inválida (RC-I14/RC-T014)."
+            )
+        if model_spec.uses_approximation and not model_spec.declared_approximations:
+            raise UndeclaredApproximationError(
+                f"FAIL_CLOSED: compilação do modelo '{model_spec.model_id}' bloqueada por "
+                "aproximação não declarada (uses_approximation=True sem declared_approximations, "
+                "RC-I14/RC-T014)."
+            )
 
     @staticmethod
     def _eval_model(model_spec: ModelSpec, x_val: float) -> float:
@@ -1401,6 +1468,19 @@ class VerifiedCompiler:
                 ),
             )
             raise CompilationVerificationError(failed.details, vvuq_report=failed)
+
+        if verification_error > 1e-12 and not model_spec.declared_approximations:
+            failed = VVUQReport(
+                verification_error=verification_error,
+                validation_coverage=validation_coverage,
+                uncertainty_band=model_spec.uncertainty_band,
+                status=VVUQStatus.FAILED,
+                details=(
+                    f"FAIL_CLOSED: aproximação não declarada detectada (erro={verification_error:.6g} > 0 "
+                    "sem declared_approximations, RC-I14/RC-T014)."
+                ),
+            )
+            raise UndeclaredApproximationError(failed.details, vvuq_report=failed)
 
         return VVUQReport(
             verification_error=verification_error,
@@ -1635,6 +1715,7 @@ class VerifiedCompiler:
             artifact_digest_sha256=artifact_digest,
             vvuq_report=vvuq_report,
             compiled_at_utc=_utc_now_iso(),
+            declared_approximations=model_spec.declared_approximations,
         )
         return CompiledArtifact(
             target=target,
@@ -1746,6 +1827,18 @@ class ExecutionEngine:
         env[model_spec.input_var] = float(x_val)
         return _evaluate_expression(model_spec.expression, env)
 
+    @staticmethod
+    def validate_reproducibility_metadata(
+        metadata: ReproducibilityMetadata | None,
+    ) -> ReproducibilityMetadata:
+        """Valida metadados obrigatórios de reprodutibilidade (RC-I16/RC-T016)."""
+        if metadata is None or not isinstance(metadata, ReproducibilityMetadata):
+            raise MissingReproducibilityMetadataError(
+                "FAIL_CLOSED: execução/recibo rejeitado por ausência de ReproducibilityMetadata "
+                "(seed, model_version, parameters, input_digest_sha256, RC-I16/RC-T016)."
+            )
+        return metadata
+
     def execute(
         self,
         model_spec: ModelSpec,
@@ -1758,12 +1851,24 @@ class ExecutionEngine:
         artifact: CompiledArtifact | None = None,
         physical_executor: Callable[[ModelSpec, Sequence[float]], Sequence[tuple[float, float]]]
         | None = None,
+        reproducibility_metadata: ReproducibilityMetadata | None = None,
+        require_reproducibility_metadata: bool = False,
     ) -> ExecutionResult:
         if not inputs:
             raise ValueError("inputs não pode ser vazio.")
         xs = [float(x) for x in inputs]
         if any(not math.isfinite(x) for x in xs):
             raise ValueError("inputs contém valores não finitos.")
+        out_of_scope = [x for x in xs if x < model_spec.domain_min or x > model_spec.domain_max]
+        if out_of_scope:
+            raise ScopeViolationError(
+                f"FAIL_CLOSED: predição/execução fora do escopo declarado "
+                f"[{model_spec.domain_min}, {model_spec.domain_max}] para '{model_spec.model_id}': "
+                f"entradas inválidas={out_of_scope} (RC-I15/RC-T015)."
+            )
+        validated_metadata: ReproducibilityMetadata | None = None
+        if require_reproducibility_metadata or reproducibility_metadata is not None:
+            validated_metadata = self.validate_reproducibility_metadata(reproducibility_metadata)
 
         if mode is ExecutionMode.CLASSICAL_SIMULATION:
             outputs = tuple((x, self._eval_model(model_spec, x)) for x in xs)
@@ -1777,6 +1882,7 @@ class ExecutionEngine:
                 authorization_token_id=None,
                 action_gate_role=self.ACTION_GATE_ROLE,
                 executed_at_utc=_utc_now_iso(),
+                reproducibility_metadata=validated_metadata,
             )
 
         if mode is ExecutionMode.QUANTUM_SIMULATION:
@@ -1792,12 +1898,16 @@ class ExecutionEngine:
                 authorization_token_id=None,
                 action_gate_role=self.ACTION_GATE_ROLE,
                 executed_at_utc=_utc_now_iso(),
+                reproducibility_metadata=validated_metadata,
             )
 
         if mode is ExecutionMode.AUTHORIZED_PHYSICAL_EXECUTION:
             scope_to_check = required_scope or f"physical:{model_spec.model_id}"
             self.verify_authorization(authorization, scope_to_check, now_utc=now_utc)
-            assert authorization is not None  # Garantido por verify_authorization
+            if authorization is None:
+                raise UnauthorizedPhysicalExecutionError(
+                    "Execução física bloqueada fail-closed: ActionGateAuthorization ausente (RC-AC20)."
+                )
 
             if artifact is not None and (
                 artifact.receipt.vvuq_report.status is not VVUQStatus.VERIFIED_IN_SCOPE
@@ -1823,6 +1933,7 @@ class ExecutionEngine:
                 authorization_token_id=authorization.token_id,
                 action_gate_role=self.ACTION_GATE_ROLE,
                 executed_at_utc=_utc_now_iso(),
+                reproducibility_metadata=validated_metadata,
             )
 
         raise RealityCompilerError(f"Modo de execução não suportado: {mode!r}")

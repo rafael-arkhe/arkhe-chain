@@ -136,7 +136,14 @@ class Gateway:
     def add_source(
         self, source_id: str, tenant: str, document_version: str, content: bytes
     ) -> None:
-        if not source_id or not tenant or not document_version or not content:
+        if (
+            not all(
+                isinstance(value, str) and value.strip()
+                for value in (source_id, tenant, document_version)
+            )
+            or not isinstance(content, bytes)
+            or not content
+        ):
             raise Denied("invalid_source")
         with self._transaction():
             self._db.execute(
@@ -145,6 +152,8 @@ class Gateway:
             )
 
     def _source(self, source_id: str, tenant: str) -> sqlite3.Row:
+        if not isinstance(source_id, str) or not source_id.strip():
+            raise Denied("source_unavailable")
         row = self._db.execute(
             "SELECT * FROM sources WHERE id=? AND tenant=?", (source_id, tenant)
         ).fetchone()
@@ -249,8 +258,13 @@ class Gateway:
         """
         values = scope.values()
         if (
-            not generation_id
+            not isinstance(generation_id, str)
+            or not generation_id.strip()
+            or not isinstance(candidates, list)
+            or not isinstance(context, list)
             or not context
+            or not all(isinstance(item, str) and item.strip() for item in candidates)
+            or not all(isinstance(item, str) and item.strip() for item in context)
             or len(set(context)) != len(context)
             or len(set(candidates)) != len(candidates)
             or not set(context).issubset(candidates)
@@ -286,6 +300,8 @@ class Gateway:
         return bodies
 
     def _generation(self, generation_id: str, scope: Scope) -> sqlite3.Row:
+        if not isinstance(generation_id, str) or not generation_id.strip():
+            raise Denied("generation_unavailable")
         row = self._db.execute(
             "SELECT * FROM generations WHERE id=? AND tenant=? "
             "AND principal=? AND destination=? AND purpose=?",
@@ -307,7 +323,14 @@ class Gateway:
 
     def complete(self, generation_id: str, scope: Scope, answer: str, citations: list[str]) -> None:
         """Trusted adapter submits a draft. Draft storage is not disclosure."""
-        if not isinstance(answer, str) or not answer.strip() or not citations:
+        if (
+            not isinstance(answer, str)
+            or not answer.strip()
+            or not isinstance(citations, list)
+            or not citations
+            or not all(isinstance(item, str) and item.strip() for item in citations)
+            or len(set(citations)) != len(citations)
+        ):
             raise Denied("invalid_answer")
         with self._transaction():
             row = self._generation(generation_id, scope)
