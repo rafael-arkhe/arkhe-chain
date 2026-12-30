@@ -278,6 +278,14 @@ license = "Apache-2.0 OR MIT"
 layer = "state"
 description = "Estado durável content-addressed (DurableState) com WAL, retomada idempotente e rollback compensatório sem duplicação de efeitos externos"
 
+[reserved_crates.arkhe-sql-pool]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "storage/sql/crates/arkhe-sql-pool"
+min_rev = "85b4a29b10bca35b941ad1c600c49a63d3588930"
+license = "Apache-2.0 OR MIT"
+layer = "storage"
+description = "Crate folha de configuração e guarda fail-closed de pool PostgreSQL (PgPoolConfig, RuntimeDbEnv, validate_database_url_environment) compatível com PgBouncer sem acesso ao histórico/append_only"
+
 [reserved_crates.arkhe-probes]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "probes/arkhe-probes"

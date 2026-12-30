@@ -2412,6 +2412,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-sql-pool"
+version = "0.1.0"
+dependencies = [
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "arkhe-state"
 version = "0.1.0"
 dependencies = [

@@ -71,6 +71,7 @@ members = [
   "orchestration/arkhe-warden",
 
   # Storage (SQL)
+  "storage/sql/crates/arkhe-sql-pool",
   "storage/sql/crates/arkhe-sql",
   "storage/sql/crates/arkhe-sql-migrate",
   # Verification
