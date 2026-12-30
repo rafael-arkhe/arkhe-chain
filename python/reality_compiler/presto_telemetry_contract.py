@@ -15,16 +15,20 @@ Define no domínio do Reality Compiler (stdlib-only):
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
 from reality_compiler.ir_contracts import (
+    CanonicalizationError,
     DataOrigin,
     EpistemicLaunderingError,
     RealityCompilerError,
+    sha256_jcs_digest,
 )
 
 PRESTO_CONTRACT_VERSION = "presto-telemetry-contract.v1"
@@ -1695,8 +1699,63 @@ class TravisTorrentAdapter:
     )
 
     def validate_and_normalize(self, payload: Mapping[str, Any]) -> ProxyEvidenceRecord:
-        raise NotImplementedError(
-            "TravisTorrentAdapter.validate_and_normalize pendente (Commit 2)."
+        mapping = _require_mapping(payload, "TravisTorrent")
+        _validate_closed_keys(mapping, self.required_keys, self.allowed_keys, "TravisTorrent")
+        build_id = _require_strict_int(mapping["tr_build_id"], "tr_build_id", min_value=1)
+        project = _require_non_empty_str(mapping["gh_project_name"], "gh_project_name")
+        status = _require_enum_str(mapping["tr_status"], _TRAVIS_STATUSES, "tr_status")
+        duration = _require_finite_number(mapping["tr_duration"], "tr_duration", min_value=0.0)
+        observed_at = _require_utc_iso_timestamp(
+            mapping["gh_build_started_at"], "gh_build_started_at"
+        )
+
+        metrics: dict[str, float | int | str | bool | None] = {
+            "presto.build_ci.build_duration_seconds": duration,
+            "presto.build_ci.build_success_rate": 1.0 if status == "passed" else 0.0,
+            "presto.build_ci.build_failure_rate": 1.0 if status in {"failed", "errored"} else 0.0,
+        }
+        if "gh_is_pr" in mapping:
+            _require_bool(mapping["gh_is_pr"], "gh_is_pr")
+        if "git_num_all_built_commits" in mapping:
+            _require_strict_int(
+                mapping["git_num_all_built_commits"],
+                "git_num_all_built_commits",
+                min_value=0,
+            )
+        if "tr_tests_run" in mapping:
+            tests_run = _require_strict_int(mapping["tr_tests_run"], "tr_tests_run", min_value=0)
+            tests_failed = 0
+            if "tr_tests_failed" in mapping:
+                tests_failed = _require_strict_int(
+                    mapping["tr_tests_failed"], "tr_tests_failed", min_value=0
+                )
+            if tests_failed > tests_run:
+                raise PrestoSchemaValidationError(
+                    "Campo 'tr_tests_failed' não pode exceder 'tr_tests_run' em TravisTorrent."
+                )
+            if tests_run > 0:
+                metrics["presto.testing_qa.unit_test_pass_rate"] = round(
+                    (tests_run - tests_failed) / float(tests_run), 6
+                )
+        elif "tr_tests_failed" in mapping:
+            _require_strict_int(mapping["tr_tests_failed"], "tr_tests_failed", min_value=0)
+        if "git_diff_src_churn" in mapping:
+            metrics["presto.implementation.source_code_churn_lines"] = _require_strict_int(
+                mapping["git_diff_src_churn"], "git_diff_src_churn", min_value=0
+            )
+        if "git_diff_test_churn" in mapping:
+            metrics["presto.implementation.test_code_churn_lines"] = _require_strict_int(
+                mapping["git_diff_test_churn"], "git_diff_test_churn", min_value=0
+            )
+
+        return ProxyEvidenceRecord(
+            dataset_kind=self.dataset_kind,
+            data_origin=DataOrigin.DERIVED,
+            record_id=f"travis_torrent:{project}:{build_id}",
+            observed_at_utc=observed_at,
+            phase=SdlcPhase.BUILD_CI,
+            metrics=MappingProxyType(metrics),
+            raw_digest_sha256=_compute_digest_fail_closed(mapping, "TravisTorrent"),
         )
 
 
@@ -1724,7 +1783,42 @@ class PerfherderAdapter:
     )
 
     def validate_and_normalize(self, payload: Mapping[str, Any]) -> ProxyEvidenceRecord:
-        raise NotImplementedError("PerfherderAdapter.validate_and_normalize pendente (Commit 2).")
+        mapping = _require_mapping(payload, "Perfherder")
+        _validate_closed_keys(mapping, self.required_keys, self.allowed_keys, "Perfherder")
+        signature_id = _require_strict_int(mapping["signature_id"], "signature_id", min_value=1)
+        framework_id = _require_strict_int(mapping["framework_id"], "framework_id", min_value=1)
+        suite = _require_non_empty_str(mapping["suite"], "suite")
+        _require_finite_number(mapping["value"], "value")
+        observed_at = _require_utc_iso_timestamp(mapping["push_timestamp"], "push_timestamp")
+
+        metrics: dict[str, float | int | str | bool | None] = {}
+        if "test" in mapping:
+            _require_non_empty_str(mapping["test"], "test")
+        if "platform" in mapping:
+            _require_non_empty_str(mapping["platform"], "platform")
+        if "lower_is_better" in mapping:
+            _require_bool(mapping["lower_is_better"], "lower_is_better")
+        if "alert_status" in mapping:
+            alert_status = _require_enum_str(
+                mapping["alert_status"], _PERFHERDER_ALERT_STATUSES, "alert_status"
+            )
+            metrics["presto.testing_qa.perf_regression_alert_count"] = (
+                1 if alert_status in {"investigating", "untriaged", "acknowledged"} else 0
+            )
+        if "pct_change" in mapping:
+            metrics["presto.testing_qa.perf_benchmark_pct_change"] = _require_finite_number(
+                mapping["pct_change"], "pct_change"
+            )
+
+        return ProxyEvidenceRecord(
+            dataset_kind=self.dataset_kind,
+            data_origin=DataOrigin.DERIVED,
+            record_id=f"perfherder:{framework_id}:{signature_id}:{suite}",
+            observed_at_utc=observed_at,
+            phase=SdlcPhase.TESTING_QA,
+            metrics=MappingProxyType(metrics),
+            raw_digest_sha256=_compute_digest_fail_closed(mapping, "Perfherder"),
+        )
 
 
 class GHALogsAdapter:
@@ -1752,7 +1846,48 @@ class GHALogsAdapter:
     )
 
     def validate_and_normalize(self, payload: Mapping[str, Any]) -> ProxyEvidenceRecord:
-        raise NotImplementedError("GHALogsAdapter.validate_and_normalize pendente (Commit 2).")
+        mapping = _require_mapping(payload, "GHALogs")
+        _validate_closed_keys(mapping, self.required_keys, self.allowed_keys, "GHALogs")
+        run_id = _require_strict_int(mapping["run_id"], "run_id", min_value=1)
+        repository = _require_non_empty_str(mapping["repository"], "repository")
+        _require_non_empty_str(mapping["workflow_name"], "workflow_name")
+        conclusion = _require_enum_str(mapping["conclusion"], _GHA_CONCLUSIONS, "conclusion")
+        duration = _require_finite_number(
+            mapping["duration_seconds"], "duration_seconds", min_value=0.0
+        )
+        observed_at = _require_utc_iso_timestamp(mapping["completed_at"], "completed_at")
+
+        metrics: dict[str, float | int | str | bool | None] = {
+            "presto.build_ci.build_duration_seconds": duration,
+            "presto.build_ci.build_success_rate": 1.0 if conclusion == "success" else 0.0,
+            "presto.build_ci.build_failure_rate": (
+                1.0 if conclusion in {"failure", "timed_out", "startup_failure"} else 0.0
+            ),
+        }
+        if "head_branch" in mapping:
+            _require_non_empty_str(mapping["head_branch"], "head_branch")
+        if "head_sha" in mapping:
+            _require_non_empty_str(mapping["head_sha"], "head_sha")
+        if "jobs_count" in mapping:
+            _require_strict_int(mapping["jobs_count"], "jobs_count", min_value=0)
+        if "failed_steps_count" in mapping:
+            metrics["presto.build_ci.workflow_step_failure_count"] = _require_strict_int(
+                mapping["failed_steps_count"], "failed_steps_count", min_value=0
+            )
+        if "queue_wait_seconds" in mapping:
+            metrics["presto.build_ci.ci_queue_wait_seconds"] = _require_finite_number(
+                mapping["queue_wait_seconds"], "queue_wait_seconds", min_value=0.0
+            )
+
+        return ProxyEvidenceRecord(
+            dataset_kind=self.dataset_kind,
+            data_origin=DataOrigin.DERIVED,
+            record_id=f"ghalogs:{repository}:{run_id}",
+            observed_at_utc=observed_at,
+            phase=SdlcPhase.BUILD_CI,
+            metrics=MappingProxyType(metrics),
+            raw_digest_sha256=_compute_digest_fail_closed(mapping, "GHALogs"),
+        )
 
 
 class SQuaDAdapter:
@@ -1779,7 +1914,57 @@ class SQuaDAdapter:
     )
 
     def validate_and_normalize(self, payload: Mapping[str, Any]) -> ProxyEvidenceRecord:
-        raise NotImplementedError("SQuaDAdapter.validate_and_normalize pendente (Commit 2).")
+        mapping = _require_mapping(payload, "SQuaD")
+        _validate_closed_keys(mapping, self.required_keys, self.allowed_keys, "SQuaD")
+        build_version = _require_non_empty_str(mapping["build_version"], "build_version")
+        project_slug = _require_non_empty_str(mapping["project_slug"], "project_slug")
+        environment = _require_non_empty_str(mapping["environment"], "environment")
+        tests_pass = _require_strict_int(mapping["tests_pass"], "tests_pass", min_value=0)
+        tests_fail = _require_strict_int(mapping["tests_fail"], "tests_fail", min_value=0)
+        observed_at = _require_utc_iso_timestamp(mapping["created_at"], "created_at")
+
+        tests_skip = (
+            _require_strict_int(mapping["tests_skip"], "tests_skip", min_value=0)
+            if "tests_skip" in mapping
+            else 0
+        )
+        tests_xfail = (
+            _require_strict_int(mapping["tests_xfail"], "tests_xfail", min_value=0)
+            if "tests_xfail" in mapping
+            else 0
+        )
+        if "metrics_count" in mapping:
+            _require_strict_int(mapping["metrics_count"], "metrics_count", min_value=0)
+
+        total_executed = tests_pass + tests_fail
+        total_all = total_executed + tests_skip + tests_xfail
+        computed_pass_rate = (
+            round(tests_pass / float(total_executed), 6) if total_executed > 0 else 0.0
+        )
+        pass_rate = (
+            _require_finite_number(mapping["pass_rate"], "pass_rate", min_value=0.0, max_value=1.0)
+            if "pass_rate" in mapping
+            else computed_pass_rate
+        )
+        metrics: dict[str, float | int | str | bool | None] = {
+            "presto.testing_qa.unit_test_pass_rate": pass_rate,
+            "presto.testing_qa.skipped_test_ratio": (
+                round(tests_skip / float(total_all), 6) if total_all > 0 else 0.0
+            ),
+            "presto.testing_qa.xfail_test_ratio": (
+                round(tests_xfail / float(total_all), 6) if total_all > 0 else 0.0
+            ),
+        }
+
+        return ProxyEvidenceRecord(
+            dataset_kind=self.dataset_kind,
+            data_origin=DataOrigin.DERIVED,
+            record_id=f"squad:{project_slug}:{environment}:{build_version}",
+            observed_at_utc=observed_at,
+            phase=SdlcPhase.TESTING_QA,
+            metrics=MappingProxyType(metrics),
+            raw_digest_sha256=_compute_digest_fail_closed(mapping, "SQuaD"),
+        )
 
 
 PROXY_ADAPTERS: Mapping[ProxyDatasetKind, ProxyDatasetAdapterProtocol] = MappingProxyType(
@@ -1792,12 +1977,183 @@ PROXY_ADAPTERS: Mapping[ProxyDatasetKind, ProxyDatasetAdapterProtocol] = Mapping
 )
 
 
+_TRAVIS_STATUSES: frozenset[str] = frozenset({"passed", "failed", "errored", "canceled"})
+_PERFHERDER_ALERT_STATUSES: frozenset[str] = frozenset(
+    {
+        "untriaged",
+        "downstream",
+        "reassigned",
+        "invalid",
+        "improvement",
+        "investigating",
+        "wontfix",
+        "fixed",
+        "backedout",
+        "acknowledged",
+    }
+)
+_GHA_CONCLUSIONS: frozenset[str] = frozenset(
+    {
+        "success",
+        "failure",
+        "cancelled",
+        "timed_out",
+        "skipped",
+        "neutral",
+        "startup_failure",
+        "action_required",
+    }
+)
+_DORA_REPORT_ROOT_KEYS: frozenset[str] = frozenset(
+    {"schema_version", "generated_at", "windows_days", "repositories", "summary"}
+)
+_CLAIM_ITEM_REQUIRED_KEYS: frozenset[str] = frozenset({"dataset_kind", "claimed_scope"})
+_CLAIM_ITEM_ALLOWED_KEYS: frozenset[str] = _CLAIM_ITEM_REQUIRED_KEYS | frozenset(
+    {"data_origin", "metric_ids"}
+)
+
+
+def _require_mapping(value: Any, context: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise PrestoSchemaValidationError(
+            f"Payload de {context} deve ser um mapeamento JSON; recebido {type(value).__name__}."
+        )
+    return value
+
+
+def _validate_closed_keys(
+    mapping: Mapping[str, Any],
+    required: frozenset[str],
+    allowed: frozenset[str],
+    context: str,
+) -> None:
+    keys = set(mapping.keys())
+    unknown = sorted(keys - allowed)
+    if unknown:
+        raise PrestoSchemaValidationError(
+            f"Chave(s) desconhecida(s) proibida(s) no schema fechado de {context}: {unknown}."
+        )
+    missing = sorted(required - keys)
+    if missing:
+        raise PrestoSchemaValidationError(
+            f"Chave(s) obrigatória(s) ausente(s) no schema fechado de {context}: {missing}."
+        )
+
+
+def _require_non_empty_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise PrestoSchemaValidationError(
+            f"Campo {field_name!r} deve ser string não vazia; recebido {value!r}."
+        )
+    return value.strip()
+
+
+def _require_strict_int(value: Any, field_name: str, *, min_value: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+        raise PrestoSchemaValidationError(
+            f"Campo {field_name!r} deve ser inteiro >= {min_value} (não booleano); recebido {value!r}."
+        )
+    return value
+
+
+def _require_finite_number(
+    value: Any,
+    field_name: str,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise PrestoSchemaValidationError(
+            f"Campo {field_name!r} deve ser número finito (não booleano); recebido {value!r}."
+        )
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise PrestoSchemaValidationError(
+            f"Campo {field_name!r} rejeita valor não-finito (NaN/Infinity): {value!r}."
+        )
+    if min_value is not None and numeric < min_value:
+        raise PrestoSchemaValidationError(
+            f"Campo {field_name!r} deve ser >= {min_value}; recebido {numeric}."
+        )
+    if max_value is not None and numeric > max_value:
+        raise PrestoSchemaValidationError(
+            f"Campo {field_name!r} deve ser <= {max_value}; recebido {numeric}."
+        )
+    return numeric
+
+
+def _require_optional_finite_number(
+    value: Any,
+    field_name: str,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float | None:
+    if value is None:
+        return None
+    return _require_finite_number(value, field_name, min_value=min_value, max_value=max_value)
+
+
+def _require_bool(value: Any, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise PrestoSchemaValidationError(
+            f"Campo {field_name!r} deve ser booleano; recebido {type(value).__name__}."
+        )
+    return value
+
+
+def _require_enum_str(value: Any, allowed: frozenset[str], field_name: str) -> str:
+    raw = _require_non_empty_str(value, field_name).lower()
+    if raw not in allowed:
+        raise PrestoSchemaValidationError(
+            f"Valor inválido em {field_name!r}: {value!r}; permitido: {sorted(allowed)}."
+        )
+    return raw
+
+
+def _require_utc_iso_timestamp(value: Any, field_name: str) -> str:
+    raw = _require_non_empty_str(value, field_name)
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise PrestoSchemaValidationError(
+            f"Timestamp ISO-8601 inválido em {field_name!r}: {value!r}."
+        ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise PrestoSchemaValidationError(
+            f"Timestamp em {field_name!r} deve declarar fuso horário explícito (UTC): {value!r}."
+        )
+    return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _compute_digest_fail_closed(payload: Mapping[str, Any], context: str) -> str:
+    try:
+        return sha256_jcs_digest(payload)
+    except CanonicalizationError as exc:
+        raise PrestoSchemaValidationError(
+            f"Falha ao canonicalizar payload de {context} em RFC 8785 JCS: {exc}"
+        ) from exc
+
+
 def validate_proxy_record(
     dataset_kind: ProxyDatasetKind,
     payload: Mapping[str, Any],
 ) -> ProxyEvidenceRecord:
     """Valida e normaliza um registro de um dos 4 datasets de proxy reais em modo fail-closed."""
-    raise NotImplementedError("validate_proxy_record pendente (Commit 2).")
+    if not isinstance(dataset_kind, ProxyDatasetKind):
+        raise PrestoSchemaValidationError(f"Tipo de dataset proxy inválido: {dataset_kind!r}.")
+    if dataset_kind is ProxyDatasetKind.SYNTHETIC_GAUSSIAN_COPULA:
+        raise PrestoClaimBoundaryError(
+            "Dataset sintético SYNTHETIC_GAUSSIAN_COPULA não pode ser ingerido como adaptador de proxy real."
+        )
+    adapter = PROXY_ADAPTERS.get(dataset_kind)
+    if adapter is None:
+        raise PrestoSchemaValidationError(
+            f"Adaptador ausente para o dataset proxy: {dataset_kind.value!r}."
+        )
+    return adapter.validate_and_normalize(payload)
 
 
 def enforce_presto_claim_boundary(
@@ -1809,7 +2165,69 @@ def enforce_presto_claim_boundary(
     metric_ids: Sequence[str] = (),
 ) -> PrestoClaimAssessment:
     """Aplica trava epistêmica fail-closed impedindo overclaim de proxy/sintético para uptime causal."""
-    raise NotImplementedError("enforce_presto_claim_boundary pendente (Commit 2).")
+    report_id = _require_non_empty_str(model_or_report_id, "model_or_report_id")
+    if not isinstance(dataset_kind, ProxyDatasetKind):
+        raise PrestoSchemaValidationError(f"dataset_kind inválido: {dataset_kind!r}.")
+    if not isinstance(claimed_scope, ClaimScope):
+        raise PrestoSchemaValidationError(f"claimed_scope inválido: {claimed_scope!r}.")
+
+    resolved_origin = (
+        PROXY_DATASET_DEFAULT_ORIGIN[dataset_kind] if data_origin is None else data_origin
+    )
+    if not isinstance(resolved_origin, DataOrigin):
+        raise PrestoSchemaValidationError(f"data_origin inválido: {resolved_origin!r}.")
+
+    validated_metrics = tuple(get_presto_metric_spec(mid).metric_id for mid in metric_ids)
+
+    if dataset_kind is ProxyDatasetKind.SYNTHETIC_GAUSSIAN_COPULA and resolved_origin not in {
+        DataOrigin.SYNTHETIC,
+        DataOrigin.SIMULATION,
+    }:
+        raise PrestoClaimBoundaryError(
+            f"FAIL_CLOSED: relatório {report_id!r} tentou rotular dataset sintético "
+            f"{dataset_kind.value!r} com origem não-sintética {resolved_origin.value!r}."
+        )
+
+    if dataset_kind in REAL_PROXY_DATASETS and resolved_origin in {
+        DataOrigin.SENSOR,
+        DataOrigin.EXPERIMENT,
+    }:
+        raise PrestoClaimBoundaryError(
+            f"FAIL_CLOSED: relatório {report_id!r} tentou promover dataset proxy "
+            f"{dataset_kind.value!r} como sensor/experimento direto ({resolved_origin.value!r})."
+        )
+
+    if (
+        dataset_kind is ProxyDatasetKind.SYNTHETIC_GAUSSIAN_COPULA
+        and claimed_scope is ClaimScope.CI_OBSERVATIONAL_TELEMETRY
+    ):
+        raise PrestoClaimBoundaryError(
+            f"FAIL_CLOSED: dataset sintético {dataset_kind.value!r} não pode reivindicar "
+            "escopo CI_OBSERVATIONAL_TELEMETRY."
+        )
+
+    if claimed_scope is ClaimScope.PRODUCTION_UPTIME_CAUSAL and (
+        dataset_kind in NON_PRODUCTION_CAUSAL_DATASETS
+        or resolved_origin not in {DataOrigin.SENSOR, DataOrigin.EXPERIMENT}
+    ):
+        raise PrestoClaimBoundaryError(
+            f"FAIL_CLOSED: overclaim epistêmico bloqueado em {report_id!r} — evidência de "
+            f"{dataset_kind.value!r} (origem={resolved_origin.value!r}) não pode sustentar "
+            "predição causal de uptime em produção (PRODUCTION_UPTIME_CAUSAL)."
+        )
+
+    return PrestoClaimAssessment(
+        model_or_report_id=report_id,
+        dataset_kind=dataset_kind,
+        data_origin=resolved_origin,
+        claimed_scope=claimed_scope,
+        metric_ids=validated_metrics,
+        allowed=True,
+        boundary_note=(
+            f"Escopo {claimed_scope.value} permitido para {dataset_kind.value} "
+            f"(origem={resolved_origin.value}); causalidade de uptime em produção bloqueada."
+        ),
+    )
 
 
 def validate_report_epistemic_claims(
@@ -1818,14 +2236,142 @@ def validate_report_epistemic_claims(
     claims: Sequence[Mapping[str, Any]],
 ) -> tuple[PrestoClaimAssessment, ...]:
     """Valida todas as alegações epistêmicas de um relatório/modelo em lote (fail-closed)."""
-    raise NotImplementedError("validate_report_epistemic_claims pendente (Commit 2).")
+    normalized_report_id = _require_non_empty_str(report_id, "report_id")
+    if isinstance(claims, (str, bytes)) or not isinstance(claims, Sequence) or not claims:
+        raise PrestoSchemaValidationError(
+            "Lista 'claims' deve ser uma sequência não vazia de alegações epistêmicas."
+        )
+
+    assessments: list[PrestoClaimAssessment] = []
+    for idx, raw_claim in enumerate(claims):
+        claim = _require_mapping(raw_claim, f"claims[{idx}]")
+        _validate_closed_keys(
+            claim,
+            _CLAIM_ITEM_REQUIRED_KEYS,
+            _CLAIM_ITEM_ALLOWED_KEYS,
+            f"claims[{idx}]",
+        )
+        raw_metrics = claim.get("metric_ids", ())
+        if isinstance(raw_metrics, (str, bytes)) or not isinstance(raw_metrics, Sequence):
+            raise PrestoSchemaValidationError(
+                f"Campo 'metric_ids' em claims[{idx}] deve ser uma sequência de strings."
+            )
+        assessments.append(
+            enforce_presto_claim_boundary(
+                model_or_report_id=f"{normalized_report_id}#claim-{idx}",
+                dataset_kind=claim["dataset_kind"],
+                claimed_scope=claim["claimed_scope"],
+                data_origin=claim.get("data_origin"),
+                metric_ids=raw_metrics,
+            )
+        )
+    return tuple(assessments)
 
 
 def project_dora_v1_report_readonly(
     report_payload: Mapping[str, Any],
 ) -> DoraV1BridgeProjection:
     """Ponte somente leitura de `dora-report.v1` para métricas do catálogo PRESTO."""
-    raise NotImplementedError("project_dora_v1_report_readonly pendente (Commit 2).")
+    root = _require_mapping(report_payload, "dora-report.v1")
+    _validate_closed_keys(root, _DORA_REPORT_ROOT_KEYS, _DORA_REPORT_ROOT_KEYS, "dora-report.v1")
+
+    schema_version = _require_non_empty_str(root["schema_version"], "schema_version")
+    if schema_version != DORA_REPORT_SCHEMA_VERSION:
+        raise PrestoSchemaValidationError(
+            f"schema_version inválido na ponte DORA: esperado {DORA_REPORT_SCHEMA_VERSION!r}, "
+            f"obtido {schema_version!r}."
+        )
+    generated_at = _require_utc_iso_timestamp(root["generated_at"], "generated_at")
+
+    windows_days = root["windows_days"]
+    if (
+        not isinstance(windows_days, list)
+        or not windows_days
+        or not all(
+            not isinstance(item, bool) and isinstance(item, int) and item > 0
+            for item in windows_days
+        )
+    ):
+        raise PrestoSchemaValidationError(
+            "Campo 'windows_days' deve ser lista não vazia de inteiros positivos."
+        )
+
+    repositories = root["repositories"]
+    if not isinstance(repositories, list):
+        raise PrestoSchemaValidationError("Campo 'repositories' deve ser uma lista.")
+    _require_mapping(root["summary"], "dora-report.v1.summary")
+
+    projected: list[DoraProjectedMetric] = []
+    for repo_idx, raw_repo in enumerate(repositories):
+        repo_ctx = f"repositories[{repo_idx}]"
+        repo_entry = _require_mapping(raw_repo, repo_ctx)
+        repo_name = _require_non_empty_str(repo_entry.get("repository"), f"{repo_ctx}.repository")
+        windows = _require_mapping(repo_entry.get("windows"), f"{repo_ctx}.windows")
+        for win_key in sorted(windows.keys()):
+            win_ctx = f"{repo_ctx}.windows[{win_key!r}]"
+            win_data = _require_mapping(windows[win_key], win_ctx)
+            df = _require_mapping(
+                win_data.get("deployment_frequency"), f"{win_ctx}.deployment_frequency"
+            )
+            lt = _require_mapping(win_data.get("lead_time"), f"{win_ctx}.lead_time")
+            cfr = _require_mapping(
+                win_data.get("change_failure_rate"), f"{win_ctx}.change_failure_rate"
+            )
+            mttr = _require_mapping(win_data.get("mttr"), f"{win_ctx}.mttr")
+
+            values: tuple[tuple[str, float | None], ...] = (
+                (
+                    "deployment_frequency",
+                    _require_finite_number(
+                        df.get("deployments_per_day"),
+                        f"{win_ctx}.deployment_frequency.deployments_per_day",
+                        min_value=0.0,
+                    ),
+                ),
+                (
+                    "lead_time",
+                    _require_optional_finite_number(
+                        lt.get("median_minutes"),
+                        f"{win_ctx}.lead_time.median_minutes",
+                        min_value=0.0,
+                    ),
+                ),
+                (
+                    "change_failure_rate",
+                    _require_optional_finite_number(
+                        cfr.get("rate"),
+                        f"{win_ctx}.change_failure_rate.rate",
+                        min_value=0.0,
+                        max_value=1.0,
+                    ),
+                ),
+                (
+                    "mttr",
+                    _require_optional_finite_number(
+                        mttr.get("median_minutes"),
+                        f"{win_ctx}.mttr.median_minutes",
+                        min_value=0.0,
+                    ),
+                ),
+            )
+            for dora_name, metric_val in values:
+                projected.append(
+                    DoraProjectedMetric(
+                        repository=repo_name,
+                        window_key=str(win_key),
+                        dora_metric=dora_name,
+                        presto_metric_id=DORA_TO_PRESTO_METRIC_ID[dora_name],
+                        value=metric_val,
+                    )
+                )
+
+    return DoraV1BridgeProjection(
+        schema_version=schema_version,
+        generated_at=generated_at,
+        repositories_count=len(repositories),
+        projected_metrics=tuple(projected),
+        source_digest_sha256=_compute_digest_fail_closed(root, "dora-report.v1"),
+    )
 
 
 __all__ = [
