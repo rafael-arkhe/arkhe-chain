@@ -1,0 +1,687 @@
+{
+  "fixture_suite_id": "a17-binder-trust-fixtures-v0.1",
+  "contract_id": "A17-BINDER-TRUST-001",
+  "schema_path": "docs/contracts/A17-BINDER-TRUST-001.schema.json",
+  "positive_cases": [
+    {
+      "id": "BND-P001",
+      "description": "Chamador válido com atestação StrongBox (Android 17, API 37, permissão signature).",
+      "payload": {
+        "schema_version": "a17.binder-trust.caller-context.v0.1",
+        "contract_id": "A17-BINDER-TRUST-001",
+        "android_api_level": 37,
+        "transaction_id": "11111111-1111-4111-8111-111111111111",
+        "captured_at_utc": "2026-12-30T12:00:00Z",
+        "kernel_identity": {
+          "calling_uid": 10245,
+          "calling_pid": 4218,
+          "user_id": 0,
+          "app_id": 10245,
+          "identity_source": "KERNEL_BINDER_UID_PID",
+          "is_isolated_process": false,
+          "clear_calling_identity_active": false
+        },
+        "package_provenance": {
+          "package_name": "space.arkhe.mobile.field",
+          "uid_package_binding_verified": true,
+          "signing_cert_sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "signing_scheme_version": 4,
+          "key_rotation_lineage_verified": true,
+          "installer_package": "com.android.vending",
+          "debuggable": false
+        },
+        "binder_boundary": {
+          "interface_descriptor": "space.arkhe.mobile.binder.IArkheTrustBroker",
+          "transaction_code": 1,
+          "selinux_context": "u:r:untrusted_app:s0:c245,c256,c512,c768",
+          "binder_flags": {
+            "is_oneway": false,
+            "cross_user_allowed": false
+          },
+          "permission_gate": {
+            "required_permission": "space.arkhe.permission.BIND_TRUST_BROKER",
+            "protection_level": "signature",
+            "check_result": "PERMISSION_GRANTED"
+          }
+        },
+        "trust_policy": {
+          "trust_tier": "STRONGBOX_VERIFIED",
+          "fail_closed_mode": "STRICT",
+          "strongbox_attestation_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "nonce_hex": "0123456789abcdef0123456789abcdef",
+          "ttl_seconds": 60
+        }
+      }
+    },
+    {
+      "id": "BND-P002",
+      "description": "Chamador válido com atestação TEE e permissão signature|privileged (sem digest StrongBox).",
+      "payload": {
+        "schema_version": "a17.binder-trust.caller-context.v0.1",
+        "contract_id": "A17-BINDER-TRUST-001",
+        "android_api_level": 37,
+        "transaction_id": "22222222-2222-4222-9222-222222222222",
+        "captured_at_utc": "2026-12-30T12:01:00Z",
+        "kernel_identity": {
+          "calling_uid": 10246,
+          "calling_pid": 5102,
+          "user_id": 0,
+          "app_id": 10246,
+          "identity_source": "KERNEL_BINDER_UID_PID",
+          "is_isolated_process": false,
+          "clear_calling_identity_active": false
+        },
+        "package_provenance": {
+          "package_name": "space.arkhe.mobile.verifier",
+          "uid_package_binding_verified": true,
+          "signing_cert_sha256": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "signing_scheme_version": 3,
+          "key_rotation_lineage_verified": true,
+          "installer_package": "com.android.vending",
+          "debuggable": false
+        },
+        "binder_boundary": {
+          "interface_descriptor": "space.arkhe.mobile.binder.IArkheMmrSealer",
+          "transaction_code": 7,
+          "selinux_context": "u:r:priv_app:s0:c512,c768",
+          "binder_flags": {
+            "is_oneway": false,
+            "cross_user_allowed": false
+          },
+          "permission_gate": {
+            "required_permission": "space.arkhe.permission.SEAL_LOCAL_MMR",
+            "protection_level": "signature|privileged",
+            "check_result": "PERMISSION_GRANTED"
+          }
+        },
+        "trust_policy": {
+          "trust_tier": "TEE_VERIFIED",
+          "fail_closed_mode": "STRICT",
+          "nonce_hex": "fedcba9876543210fedcba9876543210",
+          "ttl_seconds": 120
+        }
+      }
+    },
+    {
+      "id": "BND-P003",
+      "description": "Chamador válido em processo isolado com SIGNATURE_VERIFIED.",
+      "payload": {
+        "schema_version": "a17.binder-trust.caller-context.v0.1",
+        "contract_id": "A17-BINDER-TRUST-001",
+        "android_api_level": 37,
+        "transaction_id": "33333333-3333-4333-a333-333333333333",
+        "captured_at_utc": "2026-12-30T12:02:00Z",
+        "kernel_identity": {
+          "calling_uid": 99012,
+          "calling_pid": 6330,
+          "user_id": 0,
+          "app_id": 99012,
+          "identity_source": "KERNEL_BINDER_UID_PID",
+          "is_isolated_process": true,
+          "clear_calling_identity_active": false
+        },
+        "package_provenance": {
+          "package_name": "space.arkhe.mobile.sandbox",
+          "uid_package_binding_verified": true,
+          "signing_cert_sha256": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "signing_scheme_version": 3,
+          "key_rotation_lineage_verified": false,
+          "installer_package": "com.android.packageinstaller",
+          "debuggable": false
+        },
+        "binder_boundary": {
+          "interface_descriptor": "space.arkhe.mobile.binder.IArkheEvidenceReader",
+          "transaction_code": 12,
+          "selinux_context": "u:r:isolated_app:s0:c12,c256,c512,c768",
+          "binder_flags": {
+            "is_oneway": false,
+            "cross_user_allowed": false
+          },
+          "permission_gate": {
+            "required_permission": "space.arkhe.permission.READ_ATTESTATION",
+            "protection_level": "signature",
+            "check_result": "PERMISSION_GRANTED"
+          }
+        },
+        "trust_policy": {
+          "trust_tier": "SIGNATURE_VERIFIED",
+          "fail_closed_mode": "STRICT",
+          "nonce_hex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+          "ttl_seconds": 30
+        }
+      }
+    }
+  ],
+  "negative_cases": [
+    {
+      "id": "BND-N001",
+      "invariant_ref": "BND-I01",
+      "description": "Rejeita identidade autodeclarada via Parcel em vez de KERNEL_BINDER_UID_PID.",
+      "expected_error_path": "kernel_identity.identity_source",
+      "expected_validator": "const",
+      "payload": {
+        "schema_version": "a17.binder-trust.caller-context.v0.1",
+        "contract_id": "A17-BINDER-TRUST-001",
+        "android_api_level": 37,
+        "transaction_id": "11111111-1111-4111-8111-111111111101",
+        "captured_at_utc": "2026-12-30T12:10:01Z",
+        "kernel_identity": {
+          "calling_uid": 10245,
+          "calling_pid": 4218,
+          "user_id": 0,
+          "app_id": 10245,
+          "identity_source": "PARCEL_SELF_DECLARED",
+          "is_isolated_process": false,
+          "clear_calling_identity_active": false
+        },
+        "package_provenance": {
+          "package_name": "space.arkhe.mobile.field",
+          "uid_package_binding_verified": true,
+          "signing_cert_sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "signing_scheme_version": 4,
+          "key_rotation_lineage_verified": true,
+          "installer_package": "com.android.vending",
+          "debuggable": false
+        },
+        "binder_boundary": {
+          "interface_descriptor": "space.arkhe.mobile.binder.IArkheTrustBroker",
+          "transaction_code": 1,
+          "selinux_context": "u:r:untrusted_app:s0:c245,c256,c512,c768",
+          "binder_flags": {
+            "is_oneway": false,
+            "cross_user_allowed": false
+          },
+          "permission_gate": {
+            "required_permission": "space.arkhe.permission.BIND_TRUST_BROKER",
+            "protection_level": "signature",
+            "check_result": "PERMISSION_GRANTED"
+          }
+        },
+        "trust_policy": {
+          "trust_tier": "STRONGBOX_VERIFIED",
+          "fail_closed_mode": "STRICT",
+          "strongbox_attestation_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "nonce_hex": "0123456789abcdef0123456789abcdef",
+          "ttl_seconds": 60
+        }
+      }
+    },
+    {
+      "id": "BND-N002",
+      "invariant_ref": "BND-I02",
+      "description": "Rejeita contexto capturado com clearCallingIdentity() ativo (escalação de identidade para UID do servidor).",
+      "expected_error_path": "kernel_identity.clear_calling_identity_active",
+      "expected_validator": "const",
+      "payload": {
+        "schema_version": "a17.binder-trust.caller-context.v0.1",
+        "contract_id": "A17-BINDER-TRUST-001",
+        "android_api_level": 37,
+        "transaction_id": "11111111-1111-4111-8111-111111111102",
+        "captured_at_utc": "2026-12-30T12:10:02Z",
+        "kernel_identity": {
+          "calling_uid": 1000,
+          "calling_pid": 4218,
+          "user_id": 0,
+          "app_id": 1000,
+          "identity_source": "KERNEL_BINDER_UID_PID",
+          "is_isolated_process": false,
+          "clear_calling_identity_active": true
+        },
+        "package_provenance": {
+          "package_name": "space.arkhe.mobile.field",
+          "uid_package_binding_verified": true,
+          "signing_cert_sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "signing_scheme_version": 4,
+          "key_rotation_lineage_verified": true,
+          "installer_package": "com.android.vending",
+          "debuggable": false
+        },
+        "binder_boundary": {
+          "interface_descriptor": "space.arkhe.mobile.binder.IArkheTrustBroker",
+          "transaction_code": 1,
+          "selinux_context": "u:r:untrusted_app:s0:c245,c256,c512,c768",
+          "binder_flags": {
+            "is_oneway": false,
+            "cross_user_allowed": false
+          },
+          "permission_gate": {
+            "required_permission": "space.arkhe.permission.BIND_TRUST_BROKER",
+            "protection_level": "signature",
+            "check_result": "PERMISSION_GRANTED"
+          }
+        },
+        "trust_policy": {
+          "trust_tier": "STRONGBOX_VERIFIED",
+          "fail_closed_mode": "STRICT",
+          "strongbox_attestation_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "nonce_hex": "0123456789abcdef0123456789abcdef",
+          "ttl_seconds": 60
+        }
+      }
+    },
+    {
+      "id": "BND-N003",
+      "invariant_ref": "BND-I03",
+      "description": "Rejeita pacote cujo vínculo UID->PackageName não foi verificado no PackageManager.",
+      "expected_error_path": "package_provenance.uid_package_binding_verified",
+      "expected_validator": "const",
+      "payload": {
+        "schema_version": "a17.binder-trust.caller-context.v0.1",
+        "contract_id": "A17-BINDER-TRUST-001",
+        "android_api_level": 37,
+        "transaction_id": "11111111-1111-4111-8111-111111111103",
+        "captured_at_utc": "2026-12-30T12:10:03Z",
+        "kernel_identity": {
+          "calling_uid": 10245,
+          "calling_pid": 4218,
+          "user_id": 0,
+          "app_id": 10245,
+          "identity_source": "KERNEL_BINDER_UID_PID",
+          "is_isolated_process": false,
+          "clear_calling_identity_active": false
+        },
+        "package_provenance": {
+          "package_name": "space.arkhe.mobile.field",
+          "uid_package_binding_verified": false,
+          "signing_cert_sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "signing_scheme_version": 4,
+          "key_rotation_lineage_verified": true,
+          "installer_package": "com.android.vending",
+          "debuggable": false
+        },
+        "binder_boundary": {
+          "interface_descriptor": "space.arkhe.mobile.binder.IArkheTrustBroker",
+          "transaction_code": 1,
+          "selinux_context": "u:r:untrusted_app:s0:c245,c256,c512,c768",
+          "binder_flags": {
+            "is_oneway": false,
+            "cross_user_allowed": false
+          },
+          "permission_gate": {
+            "required_permission": "space.arkhe.permission.BIND_TRUST_BROKER",
+            "protection_level": "signature",
+            "check_result": "PERMISSION_GRANTED"
+          }
+        },
+        "trust_policy": {
+          "trust_tier": "STRONGBOX_VERIFIED",
+          "fail_closed_mode": "STRICT",
+          "strongbox_attestation_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "nonce_hex": "0123456789abcdef0123456789abcdef",
+          "ttl_seconds": 60
+        }
+      }
+    },
+    {
+      "id": "BND-N004",
+      "invariant_ref": "BND-I04",
+      "description": "Rejeita aplicativo chamador com FLAG_DEBUGGABLE habilitada.",
+      "expected_error_path": "package_provenance.debuggable",
+      "expected_validator": "const",
+      "payload": {
+        "schema_version": "a17.binder-trust.caller-context.v0.1",
+        "contract_id": "A17-BINDER-TRUST-001",
+        "android_api_level": 37,
+        "transaction_id": "11111111-1111-4111-8111-111111111104",
+        "captured_at_utc": "2026-12-30T12:10:04Z",
+        "kernel_identity": {
+          "calling_uid": 10245,
+          "calling_pid": 4218,
+          "user_id": 0,
+          "app_id": 10245,
+          "identity_source": "KERNEL_BINDER_UID_PID",
+          "is_isolated_process": false,
+          "clear_calling_identity_active": false
+        },
+        "package_provenance": {
+          "package_name": "space.arkhe.mobile.field",
+          "uid_package_binding_verified": true,
+          "signing_cert_sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "signing_scheme_version": 4,
+          "key_rotation_lineage_verified": true,
+          "installer_package": "com.android.vending",
+          "debuggable": true
+        },
+        "binder_boundary": {
+          "interface_descriptor": "space.arkhe.mobile.binder.IArkheTrustBroker",
+          "transaction_code": 1,
+          "selinux_context": "u:r:untrusted_app:s0:c245,c256,c512,c768",
+          "binder_flags": {
+            "is_oneway": false,
+            "cross_user_allowed": false
+          },
+          "permission_gate": {
+            "required_permission": "space.arkhe.permission.BIND_TRUST_BROKER",
+            "protection_level": "signature",
+            "check_result": "PERMISSION_GRANTED"
+          }
+        },
+        "trust_policy": {
+          "trust_tier": "STRONGBOX_VERIFIED",
+          "fail_closed_mode": "STRICT",
+          "strongbox_attestation_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "nonce_hex": "0123456789abcdef0123456789abcdef",
+          "ttl_seconds": 60
+        }
+      }
+    },
+    {
+      "id": "BND-N005",
+      "invariant_ref": "BND-I05",
+      "description": "Rejeita pacote assinado com APK Signature Scheme v2 (inferior ao mínimo v3 do Android 17).",
+      "expected_error_path": "package_provenance.signing_scheme_version",
+      "expected_validator": "minimum",
+      "payload": {
+        "schema_version": "a17.binder-trust.caller-context.v0.1",
+        "contract_id": "A17-BINDER-TRUST-001",
+        "android_api_level": 37,
+        "transaction_id": "11111111-1111-4111-8111-111111111105",
+        "captured_at_utc": "2026-12-30T12:10:05Z",
+        "kernel_identity": {
+          "calling_uid": 10245,
+          "calling_pid": 4218,
+          "user_id": 0,
+          "app_id": 10245,
+          "identity_source": "KERNEL_BINDER_UID_PID",
+          "is_isolated_process": false,
+          "clear_calling_identity_active": false
+        },
+        "package_provenance": {
+          "package_name": "space.arkhe.mobile.field",
+          "uid_package_binding_verified": true,
+          "signing_cert_sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "signing_scheme_version": 2,
+          "key_rotation_lineage_verified": true,
+          "installer_package": "com.android.vending",
+          "debuggable": false
+        },
+        "binder_boundary": {
+          "interface_descriptor": "space.arkhe.mobile.binder.IArkheTrustBroker",
+          "transaction_code": 1,
+          "selinux_context": "u:r:untrusted_app:s0:c245,c256,c512,c768",
+          "binder_flags": {
+            "is_oneway": false,
+            "cross_user_allowed": false
+          },
+          "permission_gate": {
+            "required_permission": "space.arkhe.permission.BIND_TRUST_BROKER",
+            "protection_level": "signature",
+            "check_result": "PERMISSION_GRANTED"
+          }
+        },
+        "trust_policy": {
+          "trust_tier": "STRONGBOX_VERIFIED",
+          "fail_closed_mode": "STRICT",
+          "strongbox_attestation_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "nonce_hex": "0123456789abcdef0123456789abcdef",
+          "ttl_seconds": 60
+        }
+      }
+    },
+    {
+      "id": "BND-N006",
+      "invariant_ref": "BND-I06",
+      "description": "Rejeita permissão com protection_level normal fora de signature/signature|privileged.",
+      "expected_error_path": "binder_boundary.permission_gate.protection_level",
+      "expected_validator": "enum",
+      "payload": {
+        "schema_version": "a17.binder-trust.caller-context.v0.1",
+        "contract_id": "A17-BINDER-TRUST-001",
+        "android_api_level": 37,
+        "transaction_id": "11111111-1111-4111-8111-111111111106",
+        "captured_at_utc": "2026-12-30T12:10:06Z",
+        "kernel_identity": {
+          "calling_uid": 10245,
+          "calling_pid": 4218,
+          "user_id": 0,
+          "app_id": 10245,
+          "identity_source": "KERNEL_BINDER_UID_PID",
+          "is_isolated_process": false,
+          "clear_calling_identity_active": false
+        },
+        "package_provenance": {
+          "package_name": "space.arkhe.mobile.field",
+          "uid_package_binding_verified": true,
+          "signing_cert_sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "signing_scheme_version": 4,
+          "key_rotation_lineage_verified": true,
+          "installer_package": "com.android.vending",
+          "debuggable": false
+        },
+        "binder_boundary": {
+          "interface_descriptor": "space.arkhe.mobile.binder.IArkheTrustBroker",
+          "transaction_code": 1,
+          "selinux_context": "u:r:untrusted_app:s0:c245,c256,c512,c768",
+          "binder_flags": {
+            "is_oneway": false,
+            "cross_user_allowed": false
+          },
+          "permission_gate": {
+            "required_permission": "space.arkhe.permission.BIND_TRUST_BROKER",
+            "protection_level": "normal",
+            "check_result": "PERMISSION_GRANTED"
+          }
+        },
+        "trust_policy": {
+          "trust_tier": "STRONGBOX_VERIFIED",
+          "fail_closed_mode": "STRICT",
+          "strongbox_attestation_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "nonce_hex": "0123456789abcdef0123456789abcdef",
+          "ttl_seconds": 60
+        }
+      }
+    },
+    {
+      "id": "BND-N007",
+      "invariant_ref": "BND-I07",
+      "description": "Rejeita transação assíncrona FLAG_ONEWAY (is_oneway: true) na fronteira síncrona fail-closed.",
+      "expected_error_path": "binder_boundary.binder_flags.is_oneway",
+      "expected_validator": "const",
+      "payload": {
+        "schema_version": "a17.binder-trust.caller-context.v0.1",
+        "contract_id": "A17-BINDER-TRUST-001",
+        "android_api_level": 37,
+        "transaction_id": "11111111-1111-4111-8111-111111111107",
+        "captured_at_utc": "2026-12-30T12:10:07Z",
+        "kernel_identity": {
+          "calling_uid": 10245,
+          "calling_pid": 4218,
+          "user_id": 0,
+          "app_id": 10245,
+          "identity_source": "KERNEL_BINDER_UID_PID",
+          "is_isolated_process": false,
+          "clear_calling_identity_active": false
+        },
+        "package_provenance": {
+          "package_name": "space.arkhe.mobile.field",
+          "uid_package_binding_verified": true,
+          "signing_cert_sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "signing_scheme_version": 4,
+          "key_rotation_lineage_verified": true,
+          "installer_package": "com.android.vending",
+          "debuggable": false
+        },
+        "binder_boundary": {
+          "interface_descriptor": "space.arkhe.mobile.binder.IArkheTrustBroker",
+          "transaction_code": 1,
+          "selinux_context": "u:r:untrusted_app:s0:c245,c256,c512,c768",
+          "binder_flags": {
+            "is_oneway": true,
+            "cross_user_allowed": false
+          },
+          "permission_gate": {
+            "required_permission": "space.arkhe.permission.BIND_TRUST_BROKER",
+            "protection_level": "signature",
+            "check_result": "PERMISSION_GRANTED"
+          }
+        },
+        "trust_policy": {
+          "trust_tier": "STRONGBOX_VERIFIED",
+          "fail_closed_mode": "STRICT",
+          "strongbox_attestation_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "nonce_hex": "0123456789abcdef0123456789abcdef",
+          "ttl_seconds": 60
+        }
+      }
+    },
+    {
+      "id": "BND-N008",
+      "invariant_ref": "BND-I08",
+      "description": "Rejeita Android API level 36 (downgrade abaixo do mínimo Android 17 / API 37).",
+      "expected_error_path": "android_api_level",
+      "expected_validator": "minimum",
+      "payload": {
+        "schema_version": "a17.binder-trust.caller-context.v0.1",
+        "contract_id": "A17-BINDER-TRUST-001",
+        "android_api_level": 36,
+        "transaction_id": "11111111-1111-4111-8111-111111111108",
+        "captured_at_utc": "2026-12-30T12:10:08Z",
+        "kernel_identity": {
+          "calling_uid": 10245,
+          "calling_pid": 4218,
+          "user_id": 0,
+          "app_id": 10245,
+          "identity_source": "KERNEL_BINDER_UID_PID",
+          "is_isolated_process": false,
+          "clear_calling_identity_active": false
+        },
+        "package_provenance": {
+          "package_name": "space.arkhe.mobile.field",
+          "uid_package_binding_verified": true,
+          "signing_cert_sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "signing_scheme_version": 4,
+          "key_rotation_lineage_verified": true,
+          "installer_package": "com.android.vending",
+          "debuggable": false
+        },
+        "binder_boundary": {
+          "interface_descriptor": "space.arkhe.mobile.binder.IArkheTrustBroker",
+          "transaction_code": 1,
+          "selinux_context": "u:r:untrusted_app:s0:c245,c256,c512,c768",
+          "binder_flags": {
+            "is_oneway": false,
+            "cross_user_allowed": false
+          },
+          "permission_gate": {
+            "required_permission": "space.arkhe.permission.BIND_TRUST_BROKER",
+            "protection_level": "signature",
+            "check_result": "PERMISSION_GRANTED"
+          }
+        },
+        "trust_policy": {
+          "trust_tier": "STRONGBOX_VERIFIED",
+          "fail_closed_mode": "STRICT",
+          "strongbox_attestation_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "nonce_hex": "0123456789abcdef0123456789abcdef",
+          "ttl_seconds": 60
+        }
+      }
+    },
+    {
+      "id": "BND-N009",
+      "invariant_ref": "BND-I09",
+      "description": "Rejeita trust_tier STRONGBOX_VERIFIED sem strongbox_attestation_digest (regra condicional if/then).",
+      "expected_error_path": "trust_policy",
+      "expected_validator": "required",
+      "payload": {
+        "schema_version": "a17.binder-trust.caller-context.v0.1",
+        "contract_id": "A17-BINDER-TRUST-001",
+        "android_api_level": 37,
+        "transaction_id": "11111111-1111-4111-8111-111111111109",
+        "captured_at_utc": "2026-12-30T12:10:09Z",
+        "kernel_identity": {
+          "calling_uid": 10245,
+          "calling_pid": 4218,
+          "user_id": 0,
+          "app_id": 10245,
+          "identity_source": "KERNEL_BINDER_UID_PID",
+          "is_isolated_process": false,
+          "clear_calling_identity_active": false
+        },
+        "package_provenance": {
+          "package_name": "space.arkhe.mobile.field",
+          "uid_package_binding_verified": true,
+          "signing_cert_sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "signing_scheme_version": 4,
+          "key_rotation_lineage_verified": true,
+          "installer_package": "com.android.vending",
+          "debuggable": false
+        },
+        "binder_boundary": {
+          "interface_descriptor": "space.arkhe.mobile.binder.IArkheTrustBroker",
+          "transaction_code": 1,
+          "selinux_context": "u:r:untrusted_app:s0:c245,c256,c512,c768",
+          "binder_flags": {
+            "is_oneway": false,
+            "cross_user_allowed": false
+          },
+          "permission_gate": {
+            "required_permission": "space.arkhe.permission.BIND_TRUST_BROKER",
+            "protection_level": "signature",
+            "check_result": "PERMISSION_GRANTED"
+          }
+        },
+        "trust_policy": {
+          "trust_tier": "STRONGBOX_VERIFIED",
+          "fail_closed_mode": "STRICT",
+          "nonce_hex": "0123456789abcdef0123456789abcdef",
+          "ttl_seconds": 60
+        }
+      }
+    },
+    {
+      "id": "BND-N010",
+      "invariant_ref": "BND-I10",
+      "description": "Rejeita propriedade extra não declarada na raiz do objeto (additionalProperties: false).",
+      "expected_error_path": "$",
+      "expected_validator": "additionalProperties",
+      "payload": {
+        "schema_version": "a17.binder-trust.caller-context.v0.1",
+        "contract_id": "A17-BINDER-TRUST-001",
+        "android_api_level": 37,
+        "transaction_id": "11111111-1111-4111-8111-111111111110",
+        "captured_at_utc": "2026-12-30T12:10:10Z",
+        "spoofed_admin_override": true,
+        "kernel_identity": {
+          "calling_uid": 10245,
+          "calling_pid": 4218,
+          "user_id": 0,
+          "app_id": 10245,
+          "identity_source": "KERNEL_BINDER_UID_PID",
+          "is_isolated_process": false,
+          "clear_calling_identity_active": false
+        },
+        "package_provenance": {
+          "package_name": "space.arkhe.mobile.field",
+          "uid_package_binding_verified": true,
+          "signing_cert_sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "signing_scheme_version": 4,
+          "key_rotation_lineage_verified": true,
+          "installer_package": "com.android.vending",
+          "debuggable": false
+        },
+        "binder_boundary": {
+          "interface_descriptor": "space.arkhe.mobile.binder.IArkheTrustBroker",
+          "transaction_code": 1,
+          "selinux_context": "u:r:untrusted_app:s0:c245,c256,c512,c768",
+          "binder_flags": {
+            "is_oneway": false,
+            "cross_user_allowed": false
+          },
+          "permission_gate": {
+            "required_permission": "space.arkhe.permission.BIND_TRUST_BROKER",
+            "protection_level": "signature",
+            "check_result": "PERMISSION_GRANTED"
+          }
+        },
+        "trust_policy": {
+          "trust_tier": "STRONGBOX_VERIFIED",
+          "fail_closed_mode": "STRICT",
+          "strongbox_attestation_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "nonce_hex": "0123456789abcdef0123456789abcdef",
+          "ttl_seconds": 60
+        }
+      }
+    }
+  ]
+}
