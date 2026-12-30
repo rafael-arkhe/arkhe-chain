@@ -185,7 +185,7 @@ async fn json_rpc_call_with_trace_headers(
     let raw = read_http_body_bounded(resp, MAX_WITNESS_RESPONSE_BYTES, "resposta RPC")
         .await
         .map_err(GatewayError::RpcQuorum)?;
-    let body: Value = crate::parse_strict_json_slice(&raw)
+    let body: Value = arkhe_verify_core::parse_json_value_no_duplicate_keys(&raw)
         .map_err(|e| GatewayError::RpcQuorum(format!("JSON inválido em {endpoint}: {e}")))?;
     if let Some(err) = body.get("error").filter(|v| !v.is_null()) {
         return Err(GatewayError::RpcQuorum(format!(

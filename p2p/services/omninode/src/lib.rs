@@ -1,4 +1,5 @@
 pub mod admission;
+pub mod browser_ws;
 pub mod health;
 pub mod kya_handshake;
 pub mod libp2p_transport;
@@ -10,10 +11,12 @@ pub mod transport_route;
 #[cfg(feature = "risc0-prover")]
 pub mod zk_prover;
 
+pub use health::OmniNodeHealthSnapshot;
 pub use libp2p_core::Multiaddr;
 pub use libp2p_identity::{Keypair as Libp2pKeypair, PeerId};
 pub use privacy_overlay::{
     OverlayError, OverlayHealth, OverlayProbe, PrivacyMode, PrivacyOverlayEnforcer,
     PrivacyOverlayPolicy, SidecarOverlayHealth, SidecarOverlayProbe,
 };
+pub use storage::P4StorageMode;
 pub use transport_route::{P2TransportPolicy, TransportAntiDowngradePolicy, TransportRoute};

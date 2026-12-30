@@ -932,7 +932,9 @@ fn witness_and_rpc_reject_private_and_metadata_egress() {
 
 #[tokio::test]
 async fn unauthenticated_requests_return_401_before_reading_large_or_invalid_body() {
-    use arkhe_anchor_gateway::{build_api_router, MAX_ANCHOR_REQUEST_BYTES};
+    use arkhe_anchor_gateway::{
+        build_api_router, ANCHOR_REQUEST_BODY_LIMIT_BYTES, COSIGN_REQUEST_BODY_LIMIT_BYTES,
+    };
     use axum::body::Body;
     use axum::http::Request;
     use std::pin::Pin;
@@ -999,9 +1001,13 @@ async fn unauthenticated_requests_return_401_before_reading_large_or_invalid_bod
     });
 
     let client = reqwest::Client::new();
-    let oversized_body = vec![b'a'; MAX_ANCHOR_REQUEST_BYTES + 1024];
 
-    for path in ["/v1/anchor", "/v1/timestamp-and-cosign"] {
+    for (path, limit) in [
+        ("/v1/anchor", ANCHOR_REQUEST_BODY_LIMIT_BYTES),
+        ("/v1/timestamp-and-cosign", COSIGN_REQUEST_BODY_LIMIT_BYTES),
+    ] {
+        let oversized_body = vec![b'a'; limit + 1024];
+
         let unauth_large = client
             .post(format!("http://{addr}{path}"))
             .header("content-type", "application/json")
@@ -1032,14 +1038,14 @@ async fn unauthenticated_requests_return_401_before_reading_large_or_invalid_bod
             .post(format!("http://{addr}{path}"))
             .bearer_auth("secret-gateway-token")
             .header("content-type", "application/json")
-            .body(oversized_body.clone())
+            .body(oversized_body)
             .send()
             .await
             .unwrap();
         assert_eq!(
             auth_large.status(),
             reqwest::StatusCode::PAYLOAD_TOO_LARGE,
-            "payload acima de MAX_ANCHOR_REQUEST_BYTES com auth em {path} deve retornar 413"
+            "payload acima do limite com auth em {path} deve retornar 413"
         );
     }
 }
@@ -1068,7 +1074,7 @@ async fn strict_json_f01_rejects_duplicate_keys_and_unknown_fields_across_gatewa
     let client = reqwest::Client::new();
     let digest = "aa".repeat(32);
 
-    let invalid_anchor_payloads = [
+    let duplicate_key_anchor_payloads = [
         // Chave duplicada no topo
         format!(
             r#"{{"chain_id":"solana:devnet","chain_id":"solana:mainnet","payload_digest":"{digest}","chain":"solana","raw_tx_base64":"AQ=="}}"#
@@ -1077,6 +1083,25 @@ async fn strict_json_f01_rejects_duplicate_keys_and_unknown_fields_across_gatewa
         format!(
             r#"{{"chain_id":"solana:devnet","payload_digest":"{digest}","chain":"solana","raw_tx_base64":"AQ==","raw_tx_base64":"Ag=="}}"#
         ),
+    ];
+
+    for payload in &duplicate_key_anchor_payloads {
+        let resp = client
+            .post(format!("http://{addr}/v1/anchor"))
+            .bearer_auth("secret-gateway-token")
+            .header("content-type", "application/json")
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "POST /v1/anchor deve rejeitar chave duplicada F0.1 com 400: {payload}"
+        );
+    }
+
+    let unknown_field_anchor_payloads = [
         // Campo desconhecido no topo para Solana
         format!(
             r#"{{"chain_id":"solana:devnet","payload_digest":"{digest}","chain":"solana","raw_tx_base64":"AQ==","unexpected_top_field":true}}"#
@@ -1095,7 +1120,7 @@ async fn strict_json_f01_rejects_duplicate_keys_and_unknown_fields_across_gatewa
         ),
     ];
 
-    for payload in &invalid_anchor_payloads {
+    for payload in &unknown_field_anchor_payloads {
         let resp = client
             .post(format!("http://{addr}/v1/anchor"))
             .bearer_auth("secret-gateway-token")
@@ -1106,39 +1131,46 @@ async fn strict_json_f01_rejects_duplicate_keys_and_unknown_fields_across_gatewa
             .unwrap();
         assert_eq!(
             resp.status(),
-            reqwest::StatusCode::BAD_REQUEST,
-            "POST /v1/anchor deve rejeitar payload F0.1 inválido: {payload}"
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+            "POST /v1/anchor deve rejeitar campo desconhecido com 422: {payload}"
         );
     }
 
     let domain_hex = hex::encode(b"AKG:WORMGRAPH:WITNESS:v1\0");
-    let invalid_cosign_payloads = [
-        // Chave duplicada
-        format!(
-            r#"{{"checkpoint_digest_hex":"{digest}","checkpoint_digest_hex":"{}","timestamp_imprint_hex":"{digest}","witness_domain_hex":"{domain_hex}"}}"#,
-            "bb".repeat(32)
-        ),
-        // Campo desconhecido
-        format!(
-            r#"{{"checkpoint_digest_hex":"{digest}","timestamp_imprint_hex":"{digest}","witness_domain_hex":"{domain_hex}","extra_field":true}}"#
-        ),
-    ];
+    let dup_cosign_payload = format!(
+        r#"{{"checkpoint_digest_hex":"{digest}","checkpoint_digest_hex":"{}","timestamp_imprint_hex":"{digest}","witness_domain_hex":"{domain_hex}"}}"#,
+        "bb".repeat(32)
+    );
+    let dup_cosign_resp = client
+        .post(format!("http://{addr}/v1/timestamp-and-cosign"))
+        .bearer_auth("secret-gateway-token")
+        .header("content-type", "application/json")
+        .body(dup_cosign_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        dup_cosign_resp.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "POST /v1/timestamp-and-cosign deve rejeitar chave duplicada F0.1 com 400"
+    );
 
-    for payload in &invalid_cosign_payloads {
-        let resp = client
-            .post(format!("http://{addr}/v1/timestamp-and-cosign"))
-            .bearer_auth("secret-gateway-token")
-            .header("content-type", "application/json")
-            .body(payload.clone())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.status(),
-            reqwest::StatusCode::BAD_REQUEST,
-            "POST /v1/timestamp-and-cosign deve rejeitar payload F0.1 inválido: {payload}"
-        );
-    }
+    let unknown_cosign_payload = format!(
+        r#"{{"checkpoint_digest_hex":"{digest}","timestamp_imprint_hex":"{digest}","witness_domain_hex":"{domain_hex}","extra_field":true}}"#
+    );
+    let unknown_cosign_resp = client
+        .post(format!("http://{addr}/v1/timestamp-and-cosign"))
+        .bearer_auth("secret-gateway-token")
+        .header("content-type", "application/json")
+        .body(unknown_cosign_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unknown_cosign_resp.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        "POST /v1/timestamp-and-cosign deve rejeitar campo desconhecido com 422"
+    );
 
     // 2. Resposta JSON-RPC externa com chave duplicada (`{"error":"x","result":{},"error":null}`).
     let dup_rpc_app = Router::new().route(
@@ -1234,4 +1266,323 @@ async fn strict_json_f01_rejects_duplicate_keys_and_unknown_fields_across_gatewa
         unknown_err.to_string().contains("WITNESS_QUORUM"),
         "testemunha HTTP com campo desconhecido deve falhar fechado: {unknown_err}"
     );
+}
+
+#[tokio::test]
+async fn strict_json_enforces_pre_extraction_auth_content_type_body_limit_and_f01() {
+    use arkhe_anchor_gateway::{ANCHOR_REQUEST_BODY_LIMIT_BYTES, COSIGN_REQUEST_BODY_LIMIT_BYTES};
+
+    let (gateway, _) = build_gateway(vec![], vec![], vec![]);
+    let app = router(
+        gateway,
+        GatewayAuth {
+            bearer_tokens: vec!["strict-token".into()],
+            allowed_mtls_subjects: vec![],
+            trusted_proxy_ips: vec![],
+            proxy_hmac_secret: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let valid_cosign = serde_json::to_string(&CheckpointCosignRequest {
+        checkpoint_digest_hex: "12".repeat(32),
+        timestamp_imprint_hex: "34".repeat(32),
+        witness_domain_hex: hex::encode(b"AKG:WORMGRAPH:WITNESS:v1\0"),
+    })
+    .unwrap();
+
+    // 1. Pré-extração: sem autenticação deve retornar 401 antes de validar Content-Type,
+    //    limite de corpo ou chaves duplicadas F0.1.
+    for path in ["/v1/anchor", "/v1/timestamp-and-cosign"] {
+        // Sem Content-Type
+        let resp = client
+            .post(format!("http://{addr}{path}"))
+            .body("{\"a\":1,\"a\":2}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "requisição sem auth e sem Content-Type em {path} deve retornar 401"
+        );
+
+        // Content-Type inválido (text/plain)
+        let resp = client
+            .post(format!("http://{addr}{path}"))
+            .header(reqwest::header::CONTENT_TYPE, "text/plain")
+            .body("not-json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "requisição sem auth com text/plain em {path} deve retornar 401"
+        );
+
+        // Corpo acima do limite sem autenticação -> ainda 401 pré-extração
+        let oversized = vec![b'a'; COSIGN_REQUEST_BODY_LIMIT_BYTES + 1024];
+        let resp = client
+            .post(format!("http://{addr}{path}"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(oversized)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "requisição sem auth com corpo oversized em {path} deve retornar 401"
+        );
+    }
+
+    // 2. Autenticado sem Content-Type ou com Content-Type não-JSON -> 415 Unsupported Media Type.
+    for path in ["/v1/anchor", "/v1/timestamp-and-cosign"] {
+        let missing_ct = client
+            .post(format!("http://{addr}{path}"))
+            .bearer_auth("strict-token")
+            .body(valid_cosign.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            missing_ct.status(),
+            reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type ausente em {path} deve retornar 415"
+        );
+
+        let wrong_ct = client
+            .post(format!("http://{addr}{path}"))
+            .bearer_auth("strict-token")
+            .header(reqwest::header::CONTENT_TYPE, "text/plain")
+            .body(valid_cosign.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            wrong_ct.status(),
+            reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type text/plain em {path} deve retornar 415"
+        );
+    }
+
+    // 3. Autenticado com Content-Type: application/json; charset=utf-8 -> aceito (200 OK).
+    let ok_charset = client
+        .post(format!("http://{addr}/v1/timestamp-and-cosign"))
+        .bearer_auth("strict-token")
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/json; charset=utf-8",
+        )
+        .body(valid_cosign.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_charset.status(), reqwest::StatusCode::OK);
+
+    // 4. Autenticado excedendo DefaultBodyLimit -> 413 Payload Too Large.
+    let oversized_cosign = format!(
+        r#"{{"checkpoint_digest_hex":"{}","timestamp_imprint_hex":"{}","witness_domain_hex":"{}"}}"#,
+        "12".repeat(32),
+        "34".repeat(32),
+        "a".repeat(COSIGN_REQUEST_BODY_LIMIT_BYTES + 256)
+    );
+    let too_large_cosign = client
+        .post(format!("http://{addr}/v1/timestamp-and-cosign"))
+        .bearer_auth("strict-token")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(oversized_cosign)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        too_large_cosign.status(),
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+        "/v1/timestamp-and-cosign deve retornar 413 acima de COSIGN_REQUEST_BODY_LIMIT_BYTES"
+    );
+
+    let oversized_anchor = format!(
+        r#"{{"chain_id":"bitcoin:regtest","payload_digest":"{}","chain":"bitcoin","raw_tx_hex":"{}"}}"#,
+        "44".repeat(32),
+        "0".repeat(ANCHOR_REQUEST_BODY_LIMIT_BYTES + 256)
+    );
+    let too_large_anchor = client
+        .post(format!("http://{addr}/v1/anchor"))
+        .bearer_auth("strict-token")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(oversized_anchor)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        too_large_anchor.status(),
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+        "/v1/anchor deve retornar 413 acima de ANCHOR_REQUEST_BODY_LIMIT_BYTES"
+    );
+
+    // 5. F0.1: chaves duplicadas no topo ou em campos flattened/aninhados -> 400 Bad Request.
+    let dup_cosign = format!(
+        r#"{{"checkpoint_digest_hex":"{}","checkpoint_digest_hex":"{}","timestamp_imprint_hex":"{}","witness_domain_hex":"{}"}}"#,
+        "12".repeat(32),
+        "99".repeat(32),
+        "34".repeat(32),
+        hex::encode(b"AKG:WORMGRAPH:WITNESS:v1\0")
+    );
+    let dup_cosign_resp = client
+        .post(format!("http://{addr}/v1/timestamp-and-cosign"))
+        .bearer_auth("strict-token")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(dup_cosign)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        dup_cosign_resp.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "chave duplicada F0.1 em /v1/timestamp-and-cosign deve retornar 400"
+    );
+    let dup_cosign_json: Value = dup_cosign_resp.json().await.unwrap();
+    assert!(
+        dup_cosign_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("chave duplicada"),
+        "mensagem de erro F0.1 esperada, obtida: {dup_cosign_json}"
+    );
+
+    let dup_anchor = format!(
+        r#"{{"chain_id":"bitcoin:regtest","payload_digest":"{}","chain":"bitcoin","tx_id":"{}","tx_id":"{}"}}"#,
+        "44".repeat(32),
+        "11".repeat(32),
+        "22".repeat(32)
+    );
+    let dup_anchor_resp = client
+        .post(format!("http://{addr}/v1/anchor"))
+        .bearer_auth("strict-token")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(dup_anchor)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        dup_anchor_resp.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "chave duplicada F0.1 em /v1/anchor (campo flattened) deve retornar 400"
+    );
+
+    // 6. Campo desconhecido (deny_unknown_fields) -> 422 Unprocessable Entity.
+    let unknown_field_cosign = format!(
+        r#"{{"checkpoint_digest_hex":"{}","timestamp_imprint_hex":"{}","witness_domain_hex":"{}","extra":true}}"#,
+        "12".repeat(32),
+        "34".repeat(32),
+        hex::encode(b"AKG:WORMGRAPH:WITNESS:v1\0")
+    );
+    let unknown_resp = client
+        .post(format!("http://{addr}/v1/timestamp-and-cosign"))
+        .bearer_auth("strict-token")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(unknown_field_cosign)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unknown_resp.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        "campo desconhecido em /v1/timestamp-and-cosign deve retornar 422"
+    );
+}
+
+#[tokio::test]
+async fn rpc_and_witness_reject_duplicate_json_keys_f01() {
+    use arkhe_anchor_gateway::{HttpWitnessSigner, WitnessSignRequest};
+
+    // 1. Resposta JSON-RPC com chave duplicada ("result" duplicado) deve falhar fechado (F0.1).
+    let dup_rpc_app = Router::new().route(
+        "/",
+        post(|| async {
+            (
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                r#"{"jsonrpc":"2.0","id":1,"result":"11","result":"22"}"#,
+            )
+        }),
+    );
+    let rpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = rpc_listener.local_addr().unwrap();
+    let rpc_handle = tokio::spawn(async move {
+        let _ = axum::serve(rpc_listener, dup_rpc_app).await;
+    });
+
+    let rpc_cfg = RpcQuorumConfig {
+        endpoints: vec![format!("http://{rpc_addr}")],
+        min_agreement: 1,
+        timeout_ms: 2_000,
+    };
+    assert!(
+        !rpc_cfg.check_quorum_readiness("getblockcount").await,
+        "RpcQuorumConfig deve rejeitar resposta JSON-RPC com chave duplicada F0.1"
+    );
+
+    let btc_quorum = BitcoinRpcQuorum { config: rpc_cfg };
+    let rpc_err = btc_quorum
+        .broadcast_and_finalize(&BitcoinAnchorInput {
+            raw_tx_hex: Some("02000000".into()),
+            tx_id: None,
+            min_confirmations: 1,
+        })
+        .await
+        .expect_err("BitcoinRpcQuorum deve rejeitar resposta RPC com chave duplicada F0.1");
+    assert!(
+        rpc_err.to_string().contains("RPC_QUORUM"),
+        "erro RPC_QUORUM esperado, obtido: {rpc_err}"
+    );
+    rpc_handle.abort();
+
+    // 2. Resposta da testemunha HTTP com chave duplicada deve falhar fechado (F0.1).
+    let dup_witness_body = format!(
+        r#"{{"public_key_hex":"{}","public_key_hex":"{}","signature_hex":"{}"}}"#,
+        "11".repeat(32),
+        "22".repeat(32),
+        "33".repeat(64)
+    );
+    let dup_witness_app = Router::new().route(
+        "/sign",
+        post(move || {
+            let body = dup_witness_body.clone();
+            async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+            }
+        }),
+    );
+    let witness_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let witness_addr = witness_listener.local_addr().unwrap();
+    let witness_handle = tokio::spawn(async move {
+        let _ = axum::serve(witness_listener, dup_witness_app).await;
+    });
+
+    let signer = HttpWitnessSigner::new(format!("http://{witness_addr}/sign"), "w-token", 2_000)
+        .expect("HttpWitnessSigner válido");
+    let witness_err = signer
+        .cosign(&WitnessSignRequest {
+            domain_hex: hex::encode(b"AKG:WORMGRAPH:WITNESS:v1\0"),
+            object_digest_hex: "aa".repeat(32),
+        })
+        .await
+        .expect_err("HttpWitnessSigner::cosign deve rejeitar resposta com chave duplicada F0.1");
+    assert!(
+        witness_err.to_string().contains("WITNESS_QUORUM")
+            && witness_err
+                .to_string()
+                .contains("duplicate JSON object key"),
+        "erro WITNESS_QUORUM F0.1 esperado, obtido: {witness_err}"
+    );
+    witness_handle.abort();
 }
