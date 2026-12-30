@@ -1112,7 +1112,7 @@ jobs:
           CREATE ROLE arkhe_custody_ci LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT PASSWORD 'arkhe_custody_ci_pw';
           GRANT arkhe_custody_app TO arkhe_custody_ci;
           SQL
-          ARKHE_CUSTODY_TEST_DATABASE_URL="$CUSTODY_APP_DATABASE_URL" python scripts/record_gate.py custody-force-rls -- cargo test --locked -p arkhe-custody --test postgres_rls_isolation -- --nocapture
+          ARKHE_CUSTODY_TEST_DATABASE_URL="$CUSTODY_APP_DATABASE_URL" python scripts/record_gate.py custody-force-rls -- python3 scripts/rust_db_t_aggregator.py --protocol DB-T11 --output "${ARKHE_EVIDENCE_DIR}/rust-db-t-db-t11-${GITHUB_SHA}.json"
       - name: Provision restricted ritual role and run arkhe-ritual FORCE RLS PostgreSQL tests
         if: matrix.suite == 'arkhe-ritual'
         run: |
