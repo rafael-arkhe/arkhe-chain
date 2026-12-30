@@ -43,7 +43,11 @@ from arkhe_runtime.model_artifact_manifest import (
     ModelArtifactManifestError,
     is_mutable_model_alias,
 )
-from arkhe_runtime.presto_leakage_gate import PrestoLeakageVerdict, normalize_feature_name
+from arkhe_runtime.presto_leakage_gate import (
+    PrestoLeakageGateError,
+    PrestoLeakageVerdict,
+    normalize_feature_name,
+)
 
 MLOPS_TRACKING_SCHEMA_VERSION = "arkhe.mlops.eval-run-record.v1"
 DRIFT_VERDICT_SCHEMA_VERSION = "arkhe.mlops.drift-check-verdict.v1"
@@ -922,6 +926,7 @@ def evaluate_drift_envelope(
     metrics: dict[str, float] = canonical_record["metrics"]
     reasons: list[str] = []
     has_missing = False
+    has_presto_violation = False
     has_drift_violation = False
     has_latency_violation = False
 
@@ -1003,6 +1008,96 @@ def evaluate_drift_envelope(
         elif conformal_coverage + 1e-12 < min_conformal_coverage:
             reasons.append("conformal_coverage_under_shift_below_envelope")
 
+    presto_required = bool(
+        canonical_envelope.get("require_presto_leakage_audit")
+        or canonical_envelope.get("sdlc_predictive_model")
+    )
+    max_presto_r2 = canonical_envelope.get("max_presto_recoverable_r2")
+    record_presto_digest = canonical_record.get("presto_audit_receipt_digest")
+
+    if presto_verdict is not None:
+        if not isinstance(presto_verdict, PrestoLeakageVerdict):
+            raise MlopsTrackingError(
+                "presto_verdict deve implementar o protocolo PrestoLeakageVerdict.",
+                reason="invalid_presto_verdict",
+            )
+        try:
+            presto_verdict.verify_fail_closed()
+            computed_presto_digest = presto_verdict.compute_receipt_digest()
+        except PrestoLeakageGateError as exc:
+            raise MlopsTrackingError(str(exc), reason=exc.reason) from exc
+        if record_presto_digest is not None and record_presto_digest != computed_presto_digest:
+            reasons.append("presto_audit_receipt_digest_mismatch")
+            has_presto_violation = True
+        if not presto_verdict.passed:
+            has_presto_violation = True
+            for presto_reason in presto_verdict.reasons:
+                if presto_reason not in reasons:
+                    reasons.append(presto_reason)
+        if max_presto_r2 is not None and presto_verdict.max_recoverable_r2 > max_presto_r2 + 1e-12:
+            has_presto_violation = True
+            if "presto_recoverable_r2_exceeds_envelope" not in reasons:
+                reasons.append("presto_recoverable_r2_exceeds_envelope")
+
+    if presto_required:
+        if record_presto_digest is None:
+            reasons.append("missing_presto_audit_receipt_digest")
+            has_missing = True
+        else:
+            artifact_presto_digest = canonical_record["artifact_digests"].get(
+                "presto_audit_receipt_sha256"
+            )
+            if (
+                artifact_presto_digest is not None
+                and artifact_presto_digest != record_presto_digest
+            ):
+                if "presto_audit_receipt_digest_mismatch" not in reasons:
+                    reasons.append("presto_audit_receipt_digest_mismatch")
+                has_presto_violation = True
+
+        leakage_count = metrics.get("presto_same_row_leakage_count")
+        if leakage_count is None:
+            if presto_verdict is None:
+                reasons.append("missing_presto_same_row_leakage_count")
+                has_missing = True
+        elif leakage_count < 0.0:
+            reasons.append("invalid_presto_same_row_leakage_count")
+            has_missing = True
+        elif leakage_count > 0.0:
+            if "presto_same_row_leakage_detected" not in reasons:
+                reasons.append("presto_same_row_leakage_detected")
+            has_presto_violation = True
+
+        ablation_verified = metrics.get("presto_circular_ablation_verified")
+        if ablation_verified is None:
+            if presto_verdict is None:
+                reasons.append("missing_presto_circular_ablation_verified")
+                has_missing = True
+        elif ablation_verified not in (0.0, 1.0):
+            reasons.append("invalid_presto_circular_ablation_verified")
+            has_missing = True
+        elif ablation_verified != 1.0:
+            if (
+                "presto_missing_circular_ablation" not in reasons
+                and "presto_circular_feature_retained_in_candidate" not in reasons
+            ):
+                reasons.append("presto_missing_circular_ablation")
+            has_presto_violation = True
+
+        if max_presto_r2 is not None:
+            obs_r2 = metrics.get("presto_max_recoverable_r2")
+            if obs_r2 is None:
+                if presto_verdict is None:
+                    reasons.append("missing_presto_max_recoverable_r2")
+                    has_missing = True
+            elif obs_r2 < 0.0 or obs_r2 > 1.0:
+                reasons.append("invalid_presto_max_recoverable_r2")
+                has_missing = True
+            elif obs_r2 > max_presto_r2 + 1e-12:
+                if "presto_recoverable_r2_exceeds_envelope" not in reasons:
+                    reasons.append("presto_recoverable_r2_exceeds_envelope")
+                has_presto_violation = True
+
     derived_state = _derive_epistemic_state(
         canonical_record,
         passed_artifact_checks=not reasons,
@@ -1025,6 +1120,9 @@ def evaluate_drift_envelope(
     if not reasons:
         status = DriftVerdictStatus.PASS
         passed = True
+    elif has_presto_violation:
+        status = DriftVerdictStatus.REJECTED_PRESTO_LEAKAGE
+        passed = False
     elif has_missing:
         status = DriftVerdictStatus.REJECTED_INVALID_RECORD
         passed = False
