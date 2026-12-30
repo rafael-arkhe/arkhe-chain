@@ -3,7 +3,6 @@
 
 use crate::actuators::{JointCommand, DOF_COUNT};
 use crate::barrier::SafeStopMode;
-#[cfg(feature = "sim-test-only")]
 use crate::ring::RingDomain;
 use crate::telemetry::BusTelemetrySnapshot;
 use arkhe_barrier::{BarrierQualification, ChannelPolicyBinding};
@@ -163,15 +162,13 @@ pub enum IpcRequest {
     },
     /// Registra reconciliação explícita de operador após preempção.
     AcknowledgeReconciliation,
-    /// Injeta ruptura física de cabo em um segmento de um domínio do anel simulado (`sim-test-only` apenas).
-    #[cfg(feature = "sim-test-only")]
+    /// Injeta ruptura física de cabo em um segmento de um domínio do anel simulado (`sim-test-only` apenas no wire/daemon).
     InjectCableBreak {
         #[serde(default)]
         domain: Option<RingDomain>,
         segment: usize,
     },
-    /// Repara um segmento de cabo rompido em um domínio do anel simulado (`sim-test-only` apenas).
-    #[cfg(feature = "sim-test-only")]
+    /// Repara um segmento de cabo rompido em um domínio do anel simulado (`sim-test-only` apenas no wire/daemon).
     RepairCable {
         #[serde(default)]
         domain: Option<RingDomain>,
@@ -432,5 +429,37 @@ mod tests {
             ),
             Err(ProtocolError::DuplicateJsonKey(ref k)) if k == "target_position_rad"
         ));
+
+        // Operações de simulação devem ser rejeitadas no wire sem `sim-test-only` e aceitas com `sim-test-only`
+        let break_json = r#"{"op":"inject_cable_break","segment":1}"#;
+        let repair_json = r#"{"op":"repair_cable","segment":1}"#;
+        #[cfg(not(feature = "sim-test-only"))]
+        {
+            assert!(
+                decode_ethercat_ipc_json::<IpcRequest>(break_json).is_err(),
+                "inject_cable_break deve ser rejeitado no wire sem sim-test-only"
+            );
+            assert!(
+                decode_ethercat_ipc_json::<IpcRequest>(repair_json).is_err(),
+                "repair_cable deve ser rejeitado no wire sem sim-test-only"
+            );
+        }
+        #[cfg(feature = "sim-test-only")]
+        {
+            assert!(matches!(
+                decode_ethercat_ipc_json::<IpcRequest>(break_json),
+                Ok(IpcRequest::InjectCableBreak {
+                    domain: None,
+                    segment: 1
+                })
+            ));
+            assert!(matches!(
+                decode_ethercat_ipc_json::<IpcRequest>(repair_json),
+                Ok(IpcRequest::RepairCable {
+                    domain: None,
+                    segment: 1
+                })
+            ));
+        }
     }
 }
