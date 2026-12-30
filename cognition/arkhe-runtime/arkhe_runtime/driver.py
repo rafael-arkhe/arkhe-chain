@@ -143,16 +143,25 @@ class EndogenousSubgoalProposal:
             raise ValueError("action_chain inválido em subgoal_proposal")
         if not isinstance(raw_scope, Sequence) or isinstance(raw_scope, (str, bytes)):
             raise ValueError("authorized_scope inválido em subgoal_proposal")
+        raw_urgency = data.get("urgency", float("nan"))
+        raw_step_budget = data.get("step_budget", 0)
+        raw_expected_value = data.get("expected_value", float("nan"))
+        if isinstance(raw_urgency, bool):
+            raise ValueError("urgency não pode ser booleano em subgoal_proposal")
+        if isinstance(raw_step_budget, bool):
+            raise ValueError("step_budget não pode ser booleano em subgoal_proposal")
+        if isinstance(raw_expected_value, bool):
+            raise ValueError("expected_value não pode ser booleano em subgoal_proposal")
         return cls(
             subgoal_id=str(data.get("subgoal_id", "")),
             goal=str(data.get("goal", "")),
             source=str(data.get("source", "")),
             anchor=str(data.get("anchor", "")),
             action_chain=tuple(str(item) for item in raw_chain),
-            urgency=float(data.get("urgency", float("nan"))),
-            step_budget=int(data.get("step_budget", 0)),
+            urgency=float(raw_urgency),
+            step_budget=int(raw_step_budget),
             value_model_hash=str(data.get("value_model_hash", "")),
-            expected_value=float(data.get("expected_value", float("nan"))),
+            expected_value=float(raw_expected_value),
             authorized_scope=tuple(str(item) for item in raw_scope),
             rationale=str(data.get("rationale", "")),
         )
@@ -413,6 +422,23 @@ class IntrinsicDriver:
         sensory_energy: float,
         recent_vetoes: int,
     ) -> dict[str, float]:
+        for field_name, raw_val in (
+            ("arousal", arousal),
+            ("prediction_error", prediction_error),
+            ("sensory_energy", sensory_energy),
+        ):
+            if (
+                isinstance(raw_val, bool)
+                or not isinstance(raw_val, (int, float))
+                or not math.isfinite(raw_val)
+            ):
+                raise ValueError(f"{field_name} deve ser um número finito (não booleano)")
+        if (
+            isinstance(recent_vetoes, bool)
+            or not isinstance(recent_vetoes, int)
+            or recent_vetoes < 0
+        ):
+            raise ValueError("recent_vetoes deve ser um inteiro >= 0 (não booleano)")
         viability = {"CRITICAL_STRESS": 1.0, "NOMINAL_ACTIVE": 0.15, "NOMINAL_IDLE": 0.0}.get(
             anchor, 0.2
         )
