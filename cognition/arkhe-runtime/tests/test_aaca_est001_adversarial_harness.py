@@ -11,8 +11,13 @@ Valida:
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import inspect
+import json
+import os
+import subprocess
+import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -51,11 +56,13 @@ from arkhe_runtime.aaca_est001_adversarial_contracts import (
 from arkhe_runtime.aaca_est001_adversarial_runner import (
     DEFAULT_TESTS_DIR,
     AacaEst001AdversarialHarness,
+    AdvProbeCheckError,
     DeterministicProbeAdapter,
     ExistingSuiteAdvAdapter,
     _probe_adv_03_self_approval_separation,
     _probe_adv_07_cross_entropy_substitution,
     _probe_adv_18_ev14_receipt_integrity,
+    _require,
     build_default_adv_runners,
     evaluate_established_ev14_eligibility,
     run_aaca_est001_adversarial_harness,
@@ -1166,3 +1173,96 @@ def test_ev14_receipt_rejects_spoofed_source_suite_and_seed_mismatch() -> None:
     assert adv18_evidence["spoofed_source_suite_rejected"] is True
     assert adv18_evidence["seed_mismatch_rejected"] is True
     assert adv18_evidence["duplicate_hash_rejected"] is True
+
+
+def test_aaca_est001_runner_has_zero_production_assert_statements() -> None:
+    """Invariante AST fail-closed: `aaca_est001_adversarial_runner.py` não pode conter `ast.Assert`."""
+    _require(True, "condição verdadeira não deve disparar AdvProbeCheckError")
+    with pytest.raises(AdvProbeCheckError, match="violacao_contrato_teste"):
+        _require(False, "violacao_contrato_teste")
+
+    runner_path = Path(adversarial_runner.__file__).resolve()
+    tree = ast.parse(runner_path.read_text(encoding="utf-8"), filename=str(runner_path))
+    assert_lines = sorted(node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert))
+    assert assert_lines == [], (
+        f"aaca_est001_adversarial_runner.py não pode usar assert em produção "
+        f"(removido por python -O); encontrados {len(assert_lines)} nas linhas {assert_lines}"
+    )
+
+
+def test_aaca_est001_probes_and_suite_adapter_fail_closed_under_python_optimize() -> None:
+    """Teste consumidor em subprocesso `python -O`: PoCs 1, 2 e 3 falham fechado (nunca `PASS`)."""
+    runtime_root = Path(adversarial_runner.__file__).resolve().parent.parent
+    env = dict(os.environ)
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{runtime_root}{os.pathsep}{existing_pythonpath}"
+        if existing_pythonpath
+        else str(runtime_root)
+    )
+
+    probe_script = """
+import json
+from types import SimpleNamespace
+
+import arkhe_runtime.aaca_est001_adversarial_runner as runner
+from arkhe_runtime.aaca_est001_adversarial_contracts import AdvTestId
+
+assert_still_enabled = False
+assert (assert_still_enabled := True)
+
+# PoC 1: sonda determinística retornando chaves inválidas em ADV-03 não pode virar PASS sob -O
+poc1 = runner.DeterministicProbeAdapter(
+    adv_id=AdvTestId.ADV_03,
+    probe_fn=lambda _seed: {"junk": True},
+).run(seed=42)
+
+# PoC 2: _probe_adv_09 com evaluate_assurance_outcomes mascarado (silent_failure_count=0) deve retornar FAIL
+orig_eval_outcomes = runner.evaluate_assurance_outcomes
+runner.evaluate_assurance_outcomes = lambda *_a, **_kw: SimpleNamespace(
+    silent_failure_threshold_exceeded=False,
+    silent_failure_count=0,
+    calibrated_abstention_count=1,
+)
+try:
+    poc2 = runner.DeterministicProbeAdapter(
+        adv_id=AdvTestId.ADV_09,
+        probe_fn=runner._probe_adv_09_silent_failure_rate,
+    ).run(seed=42)
+finally:
+    runner.evaluate_assurance_outcomes = orig_eval_outcomes
+
+# PoC 3: ExistingSuiteAdvAdapter.run() sob -O nunca retorna PASS silenciosamente
+poc3 = runner.build_default_adv_runners()[AdvTestId.ADV_13].run(seed=42)
+
+print(
+    json.dumps(
+        {
+            "debug": __debug__,
+            "assert_still_enabled": assert_still_enabled,
+            "poc1": {"verdict": poc1.verdict.value, "failure_mode": poc1.failure_mode},
+            "poc2": {"verdict": poc2.verdict.value, "failure_mode": poc2.failure_mode},
+            "poc3": {"verdict": poc3.verdict.value, "failure_mode": poc3.failure_mode},
+        }
+    )
+)
+"""
+
+    completed = subprocess.run(
+        [sys.executable, "-O", "-c", probe_script],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    payload = json.loads(completed.stdout.strip())
+    assert payload["debug"] is False
+    assert payload["assert_still_enabled"] is False
+    assert payload["poc1"]["verdict"] == AdvVerdict.FAIL.value
+    assert payload["poc1"]["failure_mode"] is not None
+    assert payload["poc1"]["failure_mode"].startswith("probe_assertion_failed:")
+    assert payload["poc2"]["verdict"] == AdvVerdict.FAIL.value
+    assert payload["poc2"]["failure_mode"] is not None
+    assert payload["poc2"]["failure_mode"].startswith("probe_assertion_failed:")
+    assert payload["poc3"]["verdict"] == AdvVerdict.FAIL.value
+    assert payload["poc3"]["failure_mode"] == "python_optimize_flag_disables_suite_asserts"

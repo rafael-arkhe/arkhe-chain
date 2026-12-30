@@ -130,6 +130,16 @@ _HARNESS_EVIDENCE_DOMAIN: str = "ARKHE:AACA-EST-001:EV14:PROBE:v1"
 _LOADED_SUITE_CACHE: dict[Path, ModuleType] = {}
 
 
+class AdvProbeCheckError(Exception):
+    """Erro fail-closed de verificação de sonda adversarial imune a `python -O`."""
+
+
+def _require(condition: bool, message: str) -> None:
+    """Garante invariante fail-closed em runtime mesmo sob `python -O` (`not __debug__`)."""
+    if not condition:
+        raise AdvProbeCheckError(message)
+
+
 def _probe_evidence_hash(
     *,
     adv_id: AdvTestId,
@@ -1577,6 +1587,7 @@ def evaluate_established_ev14_eligibility(receipt: Any) -> bool:
 __all__ = [
     "DEFAULT_TESTS_DIR",
     "AacaEst001AdversarialHarness",
+    "AdvProbeCheckError",
     "DeterministicProbeAdapter",
     "ExistingSuiteAdvAdapter",
     "build_default_adv_runners",
