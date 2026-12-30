@@ -119,3 +119,24 @@ fn self_declared_success_cannot_replace_cryptographic_evidence() {
     );
     assert_eq!(r["decision"], "REJECT");
 }
+
+#[test]
+fn policy_rejects_duplicate_json_keys_fail_closed() {
+    let (p, c) = support::fixture();
+    let policy_json = serde_json::to_string(&VerifierPolicy::default())
+        .unwrap()
+        .replacen(
+            "\"require_tee\":false",
+            "\"require_tee\":true,\"require_tee\":false",
+            1,
+        );
+    let r = verify_under_policy(
+        &serde_json::to_string(&p).unwrap(),
+        &serde_json::to_string(&c).unwrap(),
+        None,
+        &policy_json,
+    );
+    assert_eq!(r["decision"], "REJECT");
+    assert_eq!(r["authorization_granted"], false);
+    assert_eq!(r["reasons"], serde_json::json!(["POLICY_INVALID"]));
+}

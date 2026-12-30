@@ -16,7 +16,7 @@ impl Presentation {
         if json.len() > 160 * 1024 {
             return Err("PRESENTATION_TOO_LARGE".into());
         }
-        let value: Self = serde_json::from_str(json).map_err(|_| "PRESENTATION_INVALID")?;
+        let value: Self = crate::parse_strict_json(json).map_err(|_| "PRESENTATION_INVALID")?;
         if value.format != PRESENTATION_FORMAT || value.label != crate::LABEL {
             return Err("PRESENTATION_PROFILE_INVALID".into());
         }
