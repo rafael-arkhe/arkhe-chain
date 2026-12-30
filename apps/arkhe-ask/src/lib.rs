@@ -600,20 +600,13 @@ fn ask_problem(status: StatusCode, code: &str, detail: &str) -> Response {
 async fn ask(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
-    Json(req): Json<AskRequest>,
+    req: ValidatedAskRequest,
 ) -> Response {
-    if let Err(code) = validate_ask_query(&req.query) {
-        return ask_problem(
-            StatusCode::BAD_REQUEST,
-            code,
-            "Consulta inválida ou fora dos limites permitidos.",
-        );
-    }
-    match state.pipeline.ask(&tenant, &req.query).await {
+    match state.pipeline.ask(&tenant, req.query()).await {
         Ok(mut response) => {
             metrics::counter!("arkhe_gate_decisions_total","decision"=>"accepted").increment(1);
             if let Err((code, detail)) =
-                orchestrate_outbox_and_custody(&state, &tenant, &req.query, &mut response).await
+                orchestrate_outbox_and_custody(&state, &tenant, req.query(), &mut response).await
             {
                 if let Some(internal_detail) = detail {
                     tracing::error!(
@@ -728,11 +721,9 @@ fn sse_error_frame(error: &str) -> Event {
 async fn ask_stream(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
-    Json(req): Json<AskRequest>,
+    req: ValidatedAskRequest,
 ) -> Response {
-    if req.query.trim().is_empty() {
-        return AskError::EmptyQuery.into_response();
-    }
+    let query = req.into_query();
     let stream_started = std::time::Instant::now();
 
     let permit = match tokio::time::timeout(
@@ -769,7 +760,7 @@ async fn ask_stream(
         let (delta_tx, mut delta_rx) = mpsc::channel::<String>(32);
         let mut emitted_native_delta = false;
 
-        let pipeline_fut = state.pipeline.ask_stream(&tenant, &req.query, delta_tx);
+        let pipeline_fut = state.pipeline.ask_stream(&tenant, &query, delta_tx);
         tokio::pin!(pipeline_fut);
 
         let result = loop {
@@ -814,9 +805,16 @@ async fn ask_stream(
             Ok(mut response) => {
                 metrics::counter!("arkhe_gate_decisions_total", "decision" => "accepted")
                     .increment(1);
-                if let Err((code, _detail)) =
-                    orchestrate_outbox_and_custody(&state, &tenant, &req.query, &mut response).await
+                if let Err((code, detail)) =
+                    orchestrate_outbox_and_custody(&state, &tenant, &query, &mut response).await
                 {
+                    if let Some(internal_detail) = detail {
+                        tracing::error!(
+                            code = %code,
+                            internal_detail = %internal_detail,
+                            "falha interna ao orquestrar outbox ou custódia durante streaming"
+                        );
+                    }
                     record_ttft("error");
                     let _ = tx.send(Ok(sse_error_frame(code))).await;
                     return;
