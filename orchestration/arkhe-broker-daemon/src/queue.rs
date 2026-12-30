@@ -431,7 +431,7 @@ impl PgBrokerDispatchStore {
         .bind(&self.tenant_id)
         .bind(requested_by)
         .bind(operation_id)
-        .bind(Uuid::now_v7())
+        .bind(next_execution_event_id())
         .bind(fence)
         .bind(state)
         .bind(details)
@@ -440,6 +440,10 @@ impl PgBrokerDispatchStore {
         .map_err(db_err)?;
         Ok(())
     }
+}
+
+fn next_execution_event_id() -> Uuid {
+    Uuid::now_v7()
 }
 
 fn db_err(err: sqlx::Error) -> String {
@@ -2575,6 +2579,16 @@ mod pgbouncer_pool_tests {
         assert!(
             format!("{opts:?}").contains("statement_cache_capacity: 0"),
             "PgBrokerDispatchStore deve desabilitar statement_cache_capacity para PgBouncer, obtido: {opts:?}"
+        );
+    }
+
+    #[test]
+    fn execution_event_id_uses_uuid_v7_for_btree_pk() {
+        let id = next_execution_event_id();
+        assert_eq!(
+            id.get_version_num(),
+            7,
+            "broker_execution_events.event_id deve usar UUIDv7 para evitar fragmentação de B-Tree"
         );
     }
 }

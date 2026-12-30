@@ -5687,6 +5687,12 @@ class AsmSlotCandidateAct:
             raise ValueError(
                 "proposal_digest_jcs deve ser um digest SHA-256 hexadecimal de 64 caracteres."
             )
+        if self.weight_delta is not None and (
+            isinstance(self.weight_delta, bool)
+            or not isinstance(self.weight_delta, (int, float))
+            or not math.isfinite(self.weight_delta)
+        ):
+            raise ValueError("weight_delta deve ser um número finito (não booleano).")
 
     def canonical_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -5724,6 +5730,12 @@ class AsmSlotCandidateAct:
             "target_slot_id": target_slot_id,
         }
         if weight_delta is not None:
+            if (
+                isinstance(weight_delta, bool)
+                or not isinstance(weight_delta, (int, float))
+                or not math.isfinite(weight_delta)
+            ):
+                raise ValueError("weight_delta deve ser um número finito (não booleano).")
             payload["weight_delta_micros"] = round(float(weight_delta) * 1_000_000)
         if compressed_summary is not None:
             payload["compressed_summary"] = compressed_summary

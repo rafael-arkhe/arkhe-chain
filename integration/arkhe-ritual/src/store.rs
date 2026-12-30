@@ -187,7 +187,7 @@ impl Store {
             .map_err(|_| Error::Rejected("secure randomness unavailable"))?;
         let mut tx = begin_tenant_tx(&self.pool, tenant).await?;
         let c = Challenge {
-            id: Uuid::now_v7(),
+            id: next_challenge_id(),
             tenant,
             nonce,
             request: request.commitment()?,
@@ -347,7 +347,7 @@ impl Store {
         }
         let epoch: i64=sqlx::query_scalar("UPDATE ritual_effects SET state='dispatched',epoch=epoch+1 WHERE id=$1 AND state='enqueued' RETURNING epoch")
             .bind(effect.as_slice()).fetch_one(&mut *tx).await?;
-        let attempt = Uuid::now_v7();
+        let attempt = next_attempt_id();
         sqlx::query("INSERT INTO ritual_attempts(id,effect,auth_id,worker,epoch,lease_until,acquired_at,state) SELECT $1,id,auth_id,$2,$3,$4,$6,'in_flight' FROM ritual_effects WHERE id=$5")
             .bind(attempt).bind(worker).bind(epoch).bind(now+lease_seconds).bind(effect.as_slice()).bind(now).execute(&mut *tx).await?;
         let acquired = Acquired {
@@ -667,4 +667,37 @@ fn verify_destination(
         "destination evidence mismatch",
     )?;
     Ok(e)
+}
+
+fn next_challenge_id() -> Uuid {
+    Uuid::now_v7()
+}
+
+fn next_attempt_id() -> Uuid {
+    Uuid::now_v7()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn challenge_id_uses_uuid_v7_for_btree_pk() {
+        let id = next_challenge_id();
+        assert_eq!(
+            id.get_version_num(),
+            7,
+            "ritual_challenges.id deve usar UUIDv7 para evitar fragmentação de B-Tree"
+        );
+    }
+
+    #[test]
+    fn attempt_id_uses_uuid_v7_for_btree_pk() {
+        let id = next_attempt_id();
+        assert_eq!(
+            id.get_version_num(),
+            7,
+            "ritual_attempts.id deve usar UUIDv7 para evitar fragmentação de B-Tree"
+        );
+    }
 }

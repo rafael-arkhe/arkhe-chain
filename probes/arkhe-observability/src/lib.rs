@@ -564,21 +564,21 @@ pub struct PolG1MetricSnapshot {
     pub region: String,
     /// Setor canônico pertencente a [`POL_G1_ALLOWED_SECTORS`].
     pub sector: String,
-    /// Índice HHI de mercado em inteiros `bps` (`0..=10_000`).
+    /// Índice HHI de mercado em inteiros `bps` (`1..=10_000`).
     pub market_hhi_bps: u32,
-    /// Índice HHI de compute em inteiros `bps` (`0..=10_000`).
+    /// Índice HHI de compute em inteiros `bps` (`1..=10_000`).
     pub compute_hhi_bps: u32,
-    /// Índice HHI de dados em inteiros `bps` (`0..=10_000`).
+    /// Índice HHI de dados em inteiros `bps` (`1..=10_000`).
     pub data_hhi_bps: u32,
-    /// Índice HHI de poder de barganha em inteiros `bps` (`0..=10_000`).
+    /// Índice HHI de poder de barganha em inteiros `bps` (`1..=10_000`).
     pub bargaining_power_hhi_bps: u32,
-    /// Participação do maior ator em mercado em inteiros `bps` (`0..=10_000`).
+    /// Participação do maior ator em mercado em inteiros `bps` (`1..=10_000`).
     pub market_top_share_bps: u32,
-    /// Participação do maior ator em compute em inteiros `bps` (`0..=10_000`).
+    /// Participação do maior ator em compute em inteiros `bps` (`1..=10_000`).
     pub compute_top_share_bps: u32,
-    /// Participação do maior ator em dados em inteiros `bps` (`0..=10_000`).
+    /// Participação do maior ator em dados em inteiros `bps` (`1..=10_000`).
     pub data_top_share_bps: u32,
-    /// Participação do maior ator em poder de barganha em inteiros `bps` (`0..=10_000`).
+    /// Participação do maior ator em poder de barganha em inteiros `bps` (`1..=10_000`).
     pub bargaining_power_top_share_bps: u32,
 }
 
@@ -645,13 +645,13 @@ impl PolG1OtlpInstruments {
             hhi_bps: meter
                 .u64_gauge(POL_G1_HHI_BPS_METRIC)
                 .with_description(
-                    "Índice HHI POL-G1 em inteiros bps [0, 10000], rotulado por service, region, sector e dimension.",
+                    "Índice HHI POL-G1 em inteiros bps [1, 10000], rotulado por service, region, sector e dimension.",
                 )
                 .build(),
             top_share_bps: meter
                 .u64_gauge(POL_G1_TOP_SHARE_BPS_METRIC)
                 .with_description(
-                    "Participação do maior ator POL-G1 em inteiros bps [0, 10000], rotulada por service, region, sector e dimension.",
+                    "Participação do maior ator POL-G1 em inteiros bps [1, 10000], rotulada por service, region, sector e dimension.",
                 )
                 .build(),
             snapshot_rejections_total: meter

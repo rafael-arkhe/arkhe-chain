@@ -282,6 +282,10 @@ impl PreviewQueue {
         Ok(result)
     }
 }
+fn next_preview_event_id() -> Uuid {
+    Uuid::now_v7()
+}
+
 async fn event(
     tx: &mut Transaction<'_, Postgres>,
     tenant: &str,
@@ -291,7 +295,7 @@ async fn event(
     state: &str,
     details: serde_json::Value,
 ) -> Result<(), String> {
-    sqlx::query("INSERT INTO preview_execution_events(tenant_id,requested_by,operation_id,event_id,fence,state,details) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(tenant).bind(actor).bind(op).bind(Uuid::now_v7()).bind(fence).bind(state).bind(details).execute(&mut **tx).await.map_err(db)?;
+    sqlx::query("INSERT INTO preview_execution_events(tenant_id,requested_by,operation_id,event_id,fence,state,details) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(tenant).bind(actor).bind(op).bind(next_preview_event_id()).bind(fence).bind(state).bind(details).execute(&mut **tx).await.map_err(db)?;
     Ok(())
 }
 fn db(_: sqlx::Error) -> String {
@@ -313,6 +317,16 @@ mod pgbouncer_pool_tests {
         assert!(
             format!("{opts:?}").contains("statement_cache_capacity: 0"),
             "PreviewQueue deve desabilitar statement_cache_capacity para PgBouncer, obtido: {opts:?}"
+        );
+    }
+
+    #[test]
+    fn preview_event_id_uses_uuid_v7_for_btree_pk() {
+        let id = next_preview_event_id();
+        assert_eq!(
+            id.get_version_num(),
+            7,
+            "preview_execution_events.event_id deve usar UUIDv7 para evitar fragmentação de B-Tree"
         );
     }
 }

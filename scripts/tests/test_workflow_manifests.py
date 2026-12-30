@@ -223,7 +223,27 @@ class WorkflowManifestsAuditTests(unittest.TestCase):
         run_scripts = "\n".join(
             str(step.get("run", "")) for step in steps if isinstance(step, dict) and step.get("run")
         )
-        self.assertIn("node --test browser/arkhe-agi-browser/tests/*.test.mjs", run_scripts)
+        self.assertIn("browser/arkhe-agi-browser/tests/*.test.mjs", run_scripts)
+        self.assertIn("*.playwright.test.mjs", run_scripts)
+        self.assertIn('node --test "${test_files[@]}"', run_scripts)
+
+        ci_path = WORKFLOWS_DIR / "ci.yml"
+        ci_doc = cwp._load_yaml_document(ci_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(ci_doc, dict)
+        pw_job = ci_doc.get("jobs", {}).get("playwright-e2e", {})
+        pw_runs = "\n".join(
+            str(step.get("run", ""))
+            for step in pw_job.get("steps", [])
+            if isinstance(step, dict) and step.get("run")
+        )
+        self.assertIn(
+            "browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs",
+            pw_runs,
+        )
+        self.assertIn(
+            "browser/arkhe-agi-browser/tests/chromium_mv3_e2e_harness.playwright.test.mjs",
+            pw_runs,
+        )
 
 
 if __name__ == "__main__":

@@ -444,6 +444,14 @@ $$ LANGUAGE plpgsql;
             self.assertIn("MISSING_LOCK_TIMEOUT", fail_res.stderr)
             self.assertIn("NON_CONCURRENT_INDEX", fail_res.stderr)
 
+    def test_ci_workflow_enables_check_rust_uuid_v4(self) -> None:
+        wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
+        self.assertRegex(
+            wf,
+            r"python3?\s+scripts/check_sql_migrations_zero_downtime\.py\b[^\n]*--check-rust-uuid-v4",
+            "multicloud-validate.yml deve invocar scripts/check_sql_migrations_zero_downtime.py com --check-rust-uuid-v4",
+        )
+
     def test_ci_workflow_enforces_zero_downtime_linter(self) -> None:
         wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("scripts/check_sql_migrations_zero_downtime.py --check-rust-uuid-v4", wf)
