@@ -272,5 +272,3 @@ def test_presto_leakage_gate_fails_closed_without_numpy(
             }
         )
     assert exc_payload.value.reason == presto_gate.REASON_NUMPY_UNAVAILABLE
-
-
