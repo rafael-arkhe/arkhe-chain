@@ -562,6 +562,122 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
 }
 
 #[tokio::test]
+async fn relayer_reports_estop_failed_on_stale_fsoe_sample_toctou() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = unique_dir("relayer-stale-fsoe-toctou");
+    let daemon_sock = dir.join("daemon.sock");
+
+    let uid = current_uid();
+    let clock = Arc::new(MockMonotonicClock::new(10_000_000_000));
+    let daemon_key = SigningKey::from_bytes(&[0x63u8; 32]);
+    let (daemon_journal, _daemon_writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("daemon-stale-fsoe-audit.ndjson"),
+        daemon_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid],
+                limits: HashMap::new(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            clock.clone(),
+            daemon_key,
+            daemon_journal,
+        )
+        .unwrap(),
+    );
+    let daemon_handle = serve_unix_socket(&daemon_sock, engine.clone())
+        .await
+        .unwrap();
+
+    let daemon_client = SafetyDaemonClient::new(&daemon_sock, Duration::from_millis(300));
+    let supervisor = Arc::new(MockXClockSupervisor {
+        state: Mutex::new(Ok(XClockHeartbeatState {
+            tick_count: 1,
+            last_block_height: 100,
+            last_block_time: 1_700_000_000,
+            last_hash: "block-hash-100".into(),
+            unjail_count: 0,
+            last_unjail_height: 0,
+            last_unjail_time: 0,
+        })),
+    });
+    let onchain = Arc::new(MockSafetyPlaneOnChain {
+        status: Mutex::new(EvmSafetyPlaneState {
+            circuit_breaker_tripped: false,
+            safety_veto_active: false,
+            heartbeat_enforced: true,
+            heartbeat_ttl_seconds: 30,
+            last_heartbeat_block_height: 99,
+            is_heartbeat_fresh: true,
+        }),
+        recorded: Mutex::new(Vec::new()),
+    });
+
+    let readiness = Arc::new(AtomicBool::new(true));
+    let relayer = HeartbeatRelayer::new(
+        supervisor,
+        onchain,
+        daemon_client,
+        RelayerConfig {
+            heartbeat_ttl_secs: 30,
+            poll_interval: Duration::from_secs(5),
+        },
+    )
+    .with_readiness_flag(Arc::clone(&readiness));
+
+    // Ciclo nominal mantém readiness=true.
+    let synced = relayer.sync_once_at(1_700_000_005).await;
+    assert!(matches!(
+        synced,
+        RelayerTickOutcome::Synced {
+            juno_height: 100,
+            ..
+        }
+    ));
+    assert!(relayer.is_ready());
+    assert!(readiness.load(Ordering::SeqCst));
+
+    // Avança o relógio monotônico em 1001 µs (> MAX_SAMPLE_AGE_US = 1000 µs) sem renovar o quadro
+    // FSoE, garantindo que TriggerEStop rejeite por StaleSampleToctou (fail-closed) e que o
+    // relayer degrade readiness=false retornando EStopFailed.
+    clock.advance_ns(1_001_000);
+    let outcome = relayer.sync_once_at(1_700_000_040).await;
+    match outcome {
+        RelayerTickOutcome::EStopFailed { ipc_error, .. } => {
+            assert!(
+                ipc_error.contains("StaleSampleToctou"),
+                "esperado StaleSampleToctou em ipc_error, obtido: {ipc_error}"
+            );
+        }
+        other => panic!(
+            "esperado RelayerTickOutcome::EStopFailed para quadro FSoE obsoleto, obtido: {other:?}"
+        ),
+    }
+    assert!(
+        !relayer.is_ready(),
+        "relayer deve degradar readiness para false em StaleSampleToctou"
+    );
+    assert!(
+        !readiness.load(Ordering::SeqCst),
+        "flag compartilhada de readiness do gateway deve ficar false"
+    );
+
+    daemon_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn coherence_drop_triggers_network_quarantine_across_peers() {
     use arkhe_federation_proto::{
         sign_coherence_report, sign_quarantine_ack, verify_quarantine_order, CoherenceReport,

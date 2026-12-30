@@ -266,6 +266,12 @@ impl HardwareEStopDriver for EtherCatHardwareEStopAdapter {
         if !ack.confirmed || ack.command != cmd {
             return Err(format!("fsoe_ack_not_confirmed:{cmd:?}"));
         }
+        #[cfg(any(test, feature = "sim-test-only"))]
+        if let Some(ref sim) = self.sim_bridge {
+            sim.update_frame_with(true, |frame| {
+                frame.sbc_brake = ack.sbc_brake;
+            });
+        }
         match mode {
             HardwareStopCommand::QuickStop => {
                 self.quick_stop_count.fetch_add(1, Ordering::AcqRel);
@@ -299,6 +305,12 @@ impl HardwareEStopDriver for EtherCatHardwareEStopAdapter {
             .map_err(|e| format!("fsoe_reset_failed:{e:?}"))?;
         if !ack.confirmed {
             return Err("fsoe_reset_not_confirmed".into());
+        }
+        #[cfg(any(test, feature = "sim-test-only"))]
+        if let Some(ref sim) = self.sim_bridge {
+            sim.update_frame_with(true, |frame| {
+                frame.sbc_brake = ack.sbc_brake;
+            });
         }
         Ok(())
     }
