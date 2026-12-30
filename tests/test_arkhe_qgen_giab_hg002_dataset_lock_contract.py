@@ -2,9 +2,11 @@
 
 Guardrail mecânico:
   - Qualquer remoção, movimentação ou adulteração de
-    `docs/contracts/ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1.md` (alteração de travas
-    epistêmicas, injeção de SHA-256 fabricado, omissão de artefatos/invariantes/testes/
-    bloqueadores ou mistura entre `GIAB_V4.2.1` e `GIAB_V5.0Q`) falha esta suíte imediatamente.
+    `docs/contracts/ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1.md` (alteração de qualquer uma
+    das 38 flags de estado final, injeção de digest SHA-256 fora da allowlist estrita de
+    evidência documental/secundária, omissão de níveis epistêmicos, campos FASTQ, estados de
+    integridade, portões DL-G01..G08, testes QGEN-DL-AT-001..022 ou bloqueadores DL-B01..B17,
+    ou mistura entre `GIAB_V4.2.1` e `GIAB_V5.0Q`) falha esta suíte imediatamente.
 """
 
 from __future__ import annotations
@@ -20,55 +22,118 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_DOC_PATH = REPO_ROOT / "docs" / "contracts" / "ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1.md"
 
-MANDATORY_LOCK_FLAGS: dict[str, str] = {
-    "ESTADO": "DATASET_LOCK_SPECIFIED_DRAFT",
-    "INTEGRIDADE_CRIPTOGRAFICA": "SHA256_PENDING_ACQUISITION",
-    "COMPATIBILIDADE_ASSEMBLY": "REQUIRES_LOCAL_VALIDATION",
-    "IMPLEMENTATION": "NOT_AUTHORIZED",
-    "DOWNLOAD": "NOT_PERFORMED",
-    "EXECUTION": "NOT_PERFORMED",
-    "TESTS": "NOT_RUN",
-    "FREEZE": "NOT_AUTHORIZED",
-    "READ_INDEX": "IDENTIFIED",
-    "READ_INDEX_SHA256": "NOT_COMPUTED",
-    "FASTQ_ACQUISITION": "NOT_PERFORMED",
+DEEPVARIANT_DOCUMENTARY_DIGEST_HEX = (
+    "962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6"
+)
+SAMTOOLS_SECONDARY_DIGEST_HEX = "d9652375d1cccafca56738b2c7c4fe6c5234dd798af3c3874f96f5f49f92c8a1"
+TRUTH_VCF_SECONDARY_MD5_HEX = "dc750b3807d4af1f7ffec852e9c2f771"
+
+ALLOWED_SHA256_HEX: frozenset[str] = frozenset(
+    {
+        DEEPVARIANT_DOCUMENTARY_DIGEST_HEX,
+        SAMTOOLS_SECONDARY_DIGEST_HEX,
+    }
+)
+ALLOWED_SHA256_PREFIXED: frozenset[str] = frozenset(
+    {
+        f"sha256:{DEEPVARIANT_DOCUMENTARY_DIGEST_HEX}",
+        f"sha256:{SAMTOOLS_SECONDARY_DIGEST_HEX}",
+    }
+)
+ALLOWED_MD5_HEX: frozenset[str] = frozenset({TRUTH_VCF_SECONDARY_MD5_HEX})
+
+FINAL_STATE_FLAGS: dict[str, str] = {
+    "DOCUMENT": "ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1",
+    "DOCUMENT_STATUS": "SPECIFIED_DRAFT",
+    "DOCUMENT_AUTHORIZATION": "AUTHORIZED",
+    "SAMPLE": "HG002_NA24385",
+    "READ_DATASET": "ILLUMINA_WGS_2X250",
+    "EXPECTED_READ_PAIRS": "34",
+    "EXPECTED_FASTQ_FILES": "68",
+    "FASTQ_INVENTORY": "PARTIALLY_IDENTIFIED",
+    "FASTQ_SIZES": "NOT_OBSERVED",
     "FASTQ_SHA256": "NOT_COMPUTED",
+    "REFERENCE": "GRCH38",
+    "REFERENCE_ACCESSION": "GCA_000001405.15",
+    "REFERENCE_PROFILE": "NO_ALT_ANALYSIS_SET",
     "REFERENCE_SHA256": "NOT_COMPUTED",
+    "TRUTH_SET": "GIAB_V4.2.1",
+    "TRUTH_SET_ROLE": "LEGACY_COMPATIBILITY_TRACK",
     "TRUTH_VCF_SHA256": "NOT_COMPUTED",
     "TRUTH_TBI_SHA256": "NOT_COMPUTED",
     "TRUTH_BED_SHA256": "NOT_COMPUTED",
-    "OCI_DIGESTS": "NOT_PINNED",
+    "DEEPVARIANT_OCI_DIGEST": "DOCUMENTED",
+    "GATK_OCI_DIGEST": "INCOMPLETE",
+    "BWA_MEM2_OCI_DIGEST": "NOT_PINNED",
+    "SAMTOOLS_OCI_DIGEST": "SECONDARY_EVIDENCE_PENDING_CONFIRMATION",
+    "BCFTOOLS_OCI_DIGEST": "NOT_PINNED",
+    "HTSLIB_OCI_DIGEST": "NOT_PINNED",
     "MODEL_SHA256": "NOT_COMPUTED",
-    "SBOM": "NOT_GENERATED",
-    "DATASET_ACQUISITION": "NOT_PERFORMED",
+    "DATASET_ACQUISITION": "NOT_AUTHORIZED",
     "DATASET_INTEGRITY": "NOT_VERIFIED",
     "ASSEMBLY_COMPATIBILITY": "NOT_VERIFIED",
+    "FORMAT_COMPATIBILITY": "NOT_TESTED",
     "DATASET_LOCK": "NOT_ESTABLISHED",
-    "SCIENTIFIC_RESULTS": "NONE",
+    "IMPLEMENTATION": "NOT_AUTHORIZED",
+    "EXECUTION": "NOT_AUTHORIZED",
+    "CPU_GPU_ALLOCATION": "NONE",
+    "TESTS": "NOT_RUN",
+    "RESULTS": "NONE",
     "HOMOLOGATION": "NOT_ESTABLISHED",
+    "FREEZE": "NOT_AUTHORIZED",
 }
 
-MANDATORY_SCOPE_TOKENS: tuple[str, ...] = (
+EXPECTED_VEREDITO = (
+    "SPECIFICATION_PARTIALLY_COMPLETE | DOCUMENTARY_IDENTITIES_PARTIALLY_FIXED | "
+    "CRYPTOGRAPHIC_LOCK_NOT_ESTABLISHED | EXECUTION_NOT_AUTHORIZED"
+)
+
+EPISTEMIC_LEVEL_TOKENS: tuple[str, ...] = (
+    "Identidade selecionada",
+    "Integridade publicada / evidência documental",
+    "Integridade verificada localmente",
+    "Lock criptográfico",
+)
+
+MANDATORY_DOCUMENTARY_TOKENS: tuple[str, ...] = (
     "QGEN-SRQ-001",
-    "SAMPLE=HG002",
-    "SAMPLE_ACCESSION=NA24385",
-    "SEQUENCING=ILLUMINA_WGS",
-    "PAIRED_END",
-    "2X250_BP",
-    "EXPECTED_READ_PAIRS=34",
-    "EXPECTED_FASTQ_FILES=68",
-    "L001",
-    "L002",
-    "001..017",
-    "AJtrio_Illumina_2x250bps_06012016_updated",
-    "ASSEMBLY=GRCh38",
-    "REFERENCE_ACCESSION=GCA_000001405.15",
-    "REFERENCE_PROFILE=NO_ALT_ANALYSIS_SET",
-    "TRUTH_BENCHMARK=GIAB_V4.2.1",
-    "LEGACY_COMPATIBILITY_TRACK",
-    "DEPRECATED_FOR_HG002",
+    "sequence.index.AJtrio_Illumina_2x250bps_06012016_updated.HG002",
+    "NIST_Illumina_2x250bps/reads/",
+    "GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz",
+    "ALT_CONTIGS=EXCLUDED",
+    "HS38D1_DECOYS=EXCLUDED",
+    "HLA_DECOY_SEQUENCES=NOT_INCLUDED",
+    "GRCh38_full_analysis_set_plus_decoy_hla.fa",
+    f"TRUTH_VCF_SOURCE_MD5_REPORTED={TRUTH_VCF_SECONDARY_MD5_HEX}",
     "GIAB_V5.0Q",
     "T2T_HG002_V1.1",
+    "google/deepvariant:1.10.0",
+    "linux/amd64",
+    f"OCI_MANIFEST_DIGEST=sha256:{DEEPVARIANT_DOCUMENTARY_DIGEST_HEX}",
+    "REGISTRY_SOURCE=DOCKER_HUB",
+    "DOCUMENTARY_DIGEST=AVAILABLE",
+    "LOCAL_PULL=NOT_PERFORMED",
+    "LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED",
+    "broadinstitute/gatk:4.7.0.0",
+    "OCI_DIGEST=INCOMPLETE_IN_AVAILABLE_DOCUMENTATION",
+    "HTSJDK 5.0.0",
+    "Picard 3.5.0",
+    "BWA-MEM2 2.3",
+    "OCI_IMAGE=NOT_SELECTED",
+    "OCI_DIGEST=NOT_PINNED",
+    "EXECUTABLE_SHA256=NOT_COMPUTED",
+    "CANDIDATE_IMAGE=quay.io/biocontainers/samtools:1.25--h9dcdb79_0",
+    f"CANDIDATE_DIGEST=sha256:{SAMTOOLS_SECONDARY_DIGEST_HEX}",
+    "DIGEST_EVIDENCE=SECONDARY_DOCUMENTATION",
+    "DIRECT_REGISTRY_VERIFICATION=NOT_PERFORMED",
+    "BCFtools 1.25",
+    "HTSlib 1.25",
+    "hap.py 0.3.15",
+    "SOM_PY=OUT_OF_SCOPE",
+    "DOCUMENTARY_COMPATIBILITY_PARTIALLY_SUPPORTED",
+    "PIPELINE_A",
+    "PIPELINE_B",
+    "Threat Model",
 )
 
 EXPECTED_INVARIANT_IDS: tuple[str, ...] = tuple(f"QGEN-DL-I{idx:02d}" for idx in range(1, 11))
@@ -78,48 +143,42 @@ MANDATORY_INVARIANT_PHRASES: tuple[str, ...] = (
     "epistemic separation",
 )
 
-CANDIDATE_TOOL_TOKENS: tuple[str, ...] = (
-    "BWA-MEM2 2.3",
-    "DeepVariant 1.10.0",
-    "GATK 4.7.0.0",
-    "SAMtools/BCFtools/HTSlib 1.25",
-    "hap.py 0.3.15",
-    "SOM_PY=OUT_OF_SCOPE",
-)
-
 EXPECTED_ARTIFACT_IDS: tuple[str, ...] = tuple(f"DL-{idx:03d}" for idx in range(1, 14))
 
 EXPECTED_FASTQ_FIELDS: tuple[str, ...] = (
-    "artifact_id",
+    "file_id",
     "sample_id",
-    "sample_accession",
-    "collection_id",
-    "lane_id",
-    "chunk_id",
-    "read_end",
-    "pair_id",
-    "filename",
-    "source_uri",
-    "upstream_md5_declared",
-    "local_sha256",
-    "byte_size",
-    "acquisition_status",
+    "lane",
+    "chunk",
+    "read_direction",
+    "source_url",
+    "file_name",
+    "file_size_bytes",
+    "source_md5",
+    "computed_md5",
+    "computed_sha256",
+    "acquisition_timestamp_utc",
+    "integrity_status",
 )
 
-EXPECTED_PROMOTION_STAGES: tuple[str, ...] = (
-    "DATASET_LOCK_CANDIDATE",
-    "DATASET_ACQUIRED_UNVERIFIED",
-    "DATASET_INTEGRITY_VERIFIED",
-    "DATASET_ASSEMBLY_AND_TOOLCHAIN_VERIFIED",
-    "DATASET_LOCKED",
+EXPECTED_INTEGRITY_STATES: tuple[str, ...] = (
+    "NOT_ACQUIRED",
+    "ACQUIRED",
+    "SOURCE_MD5_MATCH",
+    "SOURCE_MD5_MISMATCH",
+    "SHA256_COMPUTED",
+    "SHA256_VERIFIED",
+    "QUARANTINED",
 )
 
+EXPECTED_PROMOTION_GATES: tuple[str, ...] = tuple(f"DL-G{idx:02d}" for idx in range(1, 9))
 EXPECTED_ACCEPTANCE_TEST_IDS: tuple[str, ...] = tuple(
-    f"QGEN-DL-AT-{idx:03d}" for idx in range(1, 21)
+    f"QGEN-DL-AT-{idx:03d}" for idx in range(1, 23)
 )
-EXPECTED_BLOCKER_IDS: tuple[str, ...] = tuple(f"DL-B{idx:02d}" for idx in range(1, 17))
+EXPECTED_BLOCKER_IDS: tuple[str, ...] = tuple(f"DL-B{idx:02d}" for idx in range(1, 18))
 
 HEX64_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
+HEX32_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])")
 SHA256_PREFIXED_RE = re.compile(r"sha256:[0-9a-fA-F]{64}")
 JSON_FENCE_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
 
@@ -142,29 +201,44 @@ def _extract_manifest_json(content: str) -> dict[str, Any]:
     raise ValueError("Bloco JSON com manifest_name='qgen_hg002_dataset_lock.json' não encontrado.")
 
 
-def _assert_no_fabricated_digests(text: str, context: str) -> None:
-    prefixed = SHA256_PREFIXED_RE.findall(text)
-    if prefixed:
-        raise ValueError(f"Digest OCI/SHA-256 fabricado detectado em {context}: {prefixed[0]}")
-    hex64 = HEX64_RE.findall(text)
-    if hex64:
-        raise ValueError(f"Hash SHA-256 de 64 hex fabricado detectado em {context}: {hex64[0]}")
+def _assert_only_allowlisted_digests(text: str, context: str) -> None:
+    for prefixed in SHA256_PREFIXED_RE.findall(text):
+        if prefixed.lower() not in ALLOWED_SHA256_PREFIXED:
+            raise ValueError(f"Digest SHA-256 fora da allowlist detectado em {context}: {prefixed}")
+    for hex64 in HEX64_RE.findall(text):
+        if hex64.lower() not in ALLOWED_SHA256_HEX:
+            raise ValueError(
+                f"Hash SHA-256 de 64 hex fora da allowlist detectado em {context}: {hex64}"
+            )
+    for hex32 in HEX32_RE.findall(text):
+        if hex32.lower() not in ALLOWED_MD5_HEX:
+            raise ValueError(
+                f"Hash MD5 de 32 hex fora da allowlist detectado em {context}: {hex32}"
+            )
 
 
 def _validate_manifest_payload(manifest: dict[str, Any]) -> None:
     serialized = json.dumps(manifest, ensure_ascii=False)
-    _assert_no_fabricated_digests(serialized, "qgen_hg002_dataset_lock.json")
+    _assert_only_allowlisted_digests(serialized, "qgen_hg002_dataset_lock.json")
 
     if manifest.get("contract_id") != "ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1":
         raise ValueError("contract_id divergente no manifesto JSON.")
     if manifest.get("srq_id") != "QGEN-SRQ-001":
         raise ValueError("srq_id divergente no manifesto JSON.")
+    if manifest.get("veredito") != EXPECTED_VEREDITO:
+        raise ValueError("Veredito divergente no manifesto JSON.")
 
-    locks = manifest.get("epistemic_locks")
-    if not isinstance(locks, dict):
-        raise ValueError("Seção epistemic_locks ausente ou inválida no manifesto JSON.")
-    for key, expected_value in MANDATORY_LOCK_FLAGS.items():
-        actual = locks.get(key)
+    epistemic_levels = manifest.get("epistemic_levels")
+    if not isinstance(epistemic_levels, list) or len(epistemic_levels) != 4:
+        raise ValueError("epistemic_levels deve declarar exatamente os 4 níveis epistêmicos.")
+
+    flags = manifest.get("final_state_flags")
+    if not isinstance(flags, dict):
+        raise ValueError("Seção final_state_flags ausente ou inválida no manifesto JSON.")
+    if set(flags.keys()) != set(FINAL_STATE_FLAGS.keys()):
+        raise ValueError("Conjunto de chaves em final_state_flags diverge das 38 flags exatas.")
+    for key, expected_value in FINAL_STATE_FLAGS.items():
+        actual = flags.get(key)
         if actual != expected_value:
             raise ValueError(
                 f"Trava epistêmica violada no manifesto JSON: {key}={actual!r} "
@@ -174,37 +248,94 @@ def _validate_manifest_payload(manifest: dict[str, Any]) -> None:
     scope = manifest.get("scope")
     if not isinstance(scope, dict):
         raise ValueError("Seção scope ausente ou inválida no manifesto JSON.")
+    if scope.get("expected_read_pairs") != 34 or scope.get("expected_fastq_files") != 68:
+        raise ValueError("Cardinalidade paired-end deve ser 34 pares e 68 arquivos FASTQ.")
 
-    assembly = scope.get("assembly")
-    truth_benchmark = scope.get("truth_benchmark")
-    if assembly == "GRCh38" and truth_benchmark != "GIAB_V4.2.1":
+    ref = scope.get("reference")
+    truth = scope.get("truth_set")
+    if not isinstance(ref, dict) or not isinstance(truth, dict):
+        raise ValueError("Seções scope.reference e scope.truth_set são obrigatórias.")
+
+    assembly = ref.get("assembly")
+    truth_version = truth.get("version")
+    if assembly == "GRCH38" and truth_version != "GIAB_V4.2.1":
         raise ValueError(
             f"Mistura proibida de trilha detectada: assembly={assembly!r} com "
-            f"truth_benchmark={truth_benchmark!r}."
+            f"truth_set={truth_version!r}."
         )
-    if assembly == "T2T_HG002_V1.1" and truth_benchmark != "GIAB_V5.0Q":
+    if assembly == "T2T_HG002_V1.1" and truth_version != "GIAB_V5.0Q":
         raise ValueError(
             f"Mistura proibida de trilha detectada: assembly={assembly!r} com "
-            f"truth_benchmark={truth_benchmark!r}."
+            f"truth_set={truth_version!r}."
         )
-    if assembly != "GRCh38" or truth_benchmark != "GIAB_V4.2.1":
+    if assembly != "GRCH38" or truth_version != "GIAB_V4.2.1":
         raise ValueError(
             f"Trilha principal inválida para este contrato: assembly={assembly!r}, "
-            f"truth_benchmark={truth_benchmark!r}."
+            f"truth_set={truth_version!r}."
         )
+
+    if ref.get("file_name") != "GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz":
+        raise ValueError("Arquivo de referência GRCh38 divergente do perfil NO_ALT_ANALYSIS_SET.")
+    if ref.get("local_sha256") != "NOT_COMPUTED":
+        raise ValueError("scope.reference.local_sha256 deve permanecer NOT_COMPUTED.")
+    if "GRCh38_full_analysis_set_plus_decoy_hla.fa" not in ref.get("prohibited_substitutions", []):
+        raise ValueError(
+            "Substituição proibida GRCh38_full_analysis_set_plus_decoy_hla.fa deve ser declarada."
+        )
+
+    for truth_sha_field in ("truth_vcf_sha256", "truth_tbi_sha256", "truth_bed_sha256"):
+        if truth.get(truth_sha_field) != "NOT_COMPUTED":
+            raise ValueError(f"scope.truth_set.{truth_sha_field} deve permanecer NOT_COMPUTED.")
+    if truth.get("truth_vcf_source_md5_reported") != TRUTH_VCF_SECONDARY_MD5_HEX:
+        raise ValueError("MD5 secundário de truth VCF diverge da evidência documentada.")
 
     alt_track = scope.get("isolated_alternate_track")
     if not isinstance(alt_track, dict):
         raise ValueError("isolated_alternate_track ausente no manifesto JSON.")
-    if alt_track.get("truth_benchmark") != "GIAB_V5.0Q":
+    if alt_track.get("truth_set") != "GIAB_V5.0Q":
         raise ValueError("Trilha alternativa isolada deve declarar GIAB_V5.0Q.")
     if alt_track.get("assembly") != "T2T_HG002_V1.1":
         raise ValueError("Trilha alternativa isolada deve declarar T2T_HG002_V1.1.")
     if alt_track.get("cross_track_mixing_allowed") is not False:
         raise ValueError("Mistura entre trilhas v4.2.1 e v5.0q deve ser explicitamente false.")
 
-    if scope.get("expected_read_pairs") != 34 or scope.get("expected_fastq_files") != 68:
-        raise ValueError("Cardinalidade paired-end deve ser 34 pares e 68 arquivos FASTQ.")
+    compat = manifest.get("compatibility")
+    if not isinstance(compat, dict):
+        raise ValueError("Seção compatibility ausente no manifesto JSON.")
+    if compat.get("status") != "DOCUMENTARY_COMPATIBILITY_PARTIALLY_SUPPORTED":
+        raise ValueError(
+            "compatibility.status deve ser DOCUMENTARY_COMPATIBILITY_PARTIALLY_SUPPORTED."
+        )
+    pipelines = compat.get("pipelines", {})
+    if "PIPELINE_A" not in pipelines or "PIPELINE_B" not in pipelines:
+        raise ValueError("Separação explícita PIPELINE_A vs PIPELINE_B ausente no manifesto JSON.")
+
+    containers = manifest.get("containers")
+    if not isinstance(containers, dict):
+        raise ValueError("Seção containers ausente no manifesto JSON.")
+    if (
+        containers.get("deepvariant", {}).get("oci_manifest_digest")
+        != f"sha256:{DEEPVARIANT_DOCUMENTARY_DIGEST_HEX}"
+    ):
+        raise ValueError("Digest documental de DeepVariant 1.10.0 divergente no manifesto JSON.")
+    if containers.get("deepvariant", {}).get("model_sha256") != "NOT_COMPUTED":
+        raise ValueError("containers.deepvariant.model_sha256 deve permanecer NOT_COMPUTED.")
+    if containers.get("gatk", {}).get("oci_digest") != "INCOMPLETE_IN_AVAILABLE_DOCUMENTATION":
+        raise ValueError(
+            "containers.gatk.oci_digest deve permanecer INCOMPLETE_IN_AVAILABLE_DOCUMENTATION."
+        )
+    if containers.get("bwa_mem2", {}).get("oci_digest") != "NOT_PINNED":
+        raise ValueError("containers.bwa_mem2.oci_digest deve permanecer NOT_PINNED.")
+    if containers.get("bwa_mem2", {}).get("executable_sha256") != "NOT_COMPUTED":
+        raise ValueError("containers.bwa_mem2.executable_sha256 deve permanecer NOT_COMPUTED.")
+    if (
+        containers.get("samtools", {}).get("candidate_digest")
+        != f"sha256:{SAMTOOLS_SECONDARY_DIGEST_HEX}"
+    ):
+        raise ValueError("Digest candidato secundário de SAMtools 1.25 divergente no manifesto.")
+    for unpinned_tool in ("bcftools", "htslib", "happy"):
+        if containers.get(unpinned_tool, {}).get("oci_digest") != "NOT_PINNED":
+            raise ValueError(f"containers.{unpinned_tool}.oci_digest deve permanecer NOT_PINNED.")
 
     artifacts = manifest.get("artifacts")
     if not isinstance(artifacts, dict):
@@ -212,58 +343,78 @@ def _validate_manifest_payload(manifest: dict[str, Any]) -> None:
     missing_artifacts = [aid for aid in EXPECTED_ARTIFACT_IDS if aid not in artifacts]
     if missing_artifacts:
         raise ValueError(f"Artefatos ausentes no manifesto JSON: {missing_artifacts}")
+    for aid in EXPECTED_ARTIFACT_IDS:
+        artifact = artifacts[aid]
+        if "sha256" in artifact and artifact["sha256"] != "NOT_COMPUTED":
+            raise ValueError(f"Artefato {aid} não pode declarar sha256 local antes da aquisição.")
 
     fields = manifest.get("fastq_entry_schema_fields")
     if fields != list(EXPECTED_FASTQ_FIELDS):
-        raise ValueError("Lista fastq_entry_schema_fields diverge dos 14 campos obrigatórios.")
+        raise ValueError("Lista fastq_entry_schema_fields diverge dos 13 campos obrigatórios.")
+
+    states = manifest.get("fastq_integrity_states")
+    if states != list(EXPECTED_INTEGRITY_STATES):
+        raise ValueError("Lista fastq_integrity_states diverge dos 7 estados obrigatórios.")
 
     entries = manifest.get("fastq_entries_example")
     if not isinstance(entries, list) or not entries:
         raise ValueError("fastq_entries_example deve conter ao menos uma entrada ilustrativa.")
     for entry in entries:
         if list(entry.keys()) != list(EXPECTED_FASTQ_FIELDS):
-            raise ValueError("Entrada FASTQ ilustrativa deve conter exatamente os 14 campos.")
-        if entry.get("local_sha256") != "NOT_COMPUTED":
-            raise ValueError("Entrada FASTQ ilustrativa deve manter local_sha256='NOT_COMPUTED'.")
-        if entry.get("acquisition_status") != "NOT_PERFORMED":
+            raise ValueError("Entrada FASTQ ilustrativa deve conter exatamente os 13 campos.")
+        if entry.get("computed_sha256") != "NOT_COMPUTED":
             raise ValueError(
-                "Entrada FASTQ ilustrativa deve manter acquisition_status='NOT_PERFORMED'."
+                "Entrada FASTQ ilustrativa deve manter computed_sha256='NOT_COMPUTED'."
+            )
+        if entry.get("integrity_status") != "NOT_ACQUIRED":
+            raise ValueError(
+                "Entrada FASTQ ilustrativa deve manter integrity_status='NOT_ACQUIRED'."
             )
 
 
 def validate_contract_document(content: str) -> dict[str, Any]:
     """Valida em modo fail-closed o documento normativo e seu manifesto JSON embutido."""
-    _assert_no_fabricated_digests(content, "documento normativo")
+    _assert_only_allowlisted_digests(content, "documento normativo")
 
-    # 1. Verificar todas as 25 travas epistêmicas literalmente e sem contradição
-    for key, expected_value in MANDATORY_LOCK_FLAGS.items():
+    # 1. Verificar os 4 níveis epistêmicos
+    for level_token in EPISTEMIC_LEVEL_TOKENS:
+        if level_token not in content:
+            raise ValueError(f"Nível epistêmico obrigatório ausente: {level_token}")
+
+    # 2. Verificar todas as 38 flags de estado final literalmente e sem contradição
+    for key, expected_value in FINAL_STATE_FLAGS.items():
         literal = f"{key}={expected_value}"
         if literal not in content:
-            raise ValueError(f"Trava epistêmica obrigatória ausente: {literal}")
+            raise ValueError(f"Trava de estado final obrigatória ausente: {literal}")
 
-        assigned_values = set(re.findall(rf"(?<![A-Z0-9_]){re.escape(key)}=([A-Z0-9_]+)", content))
+        assigned_values = set(
+            re.findall(rf"(?<![A-Z0-9_]){re.escape(key)}=([A-Za-z0-9_.-]+)", content)
+        )
         unexpected = assigned_values - {expected_value}
         if unexpected:
             raise ValueError(
-                f"Contradição de trava epistêmica para {key}: valores {sorted(unexpected)} "
+                f"Contradição de trava de estado final para {key}: valores {sorted(unexpected)} "
                 f"contradizem {expected_value}."
             )
 
-    # 2. Verificar tokens de escopo e separação v4.2.1 vs v5.0q
-    for token in MANDATORY_SCOPE_TOKENS:
+    # 3. Verificar Veredito literal exato
+    if EXPECTED_VEREDITO not in content:
+        raise ValueError(f"Veredito normativo exato ausente: {EXPECTED_VEREDITO}")
+
+    # 4. Verificar tokens documentais, containers, referência GRCh38, separação PIPELINE_A/B e Threat Model
+    for token in MANDATORY_DOCUMENTARY_TOKENS:
         if token not in content:
-            raise ValueError(f"Token de escopo obrigatório ausente: {token}")
+            raise ValueError(f"Token documental obrigatório ausente: {token}")
 
-    if re.search(r"ASSEMBLY=T2T_HG002_V1\.1", content):
+    # 5. Proibição de mistura de trilha v4.2.1 vs v5.0q no texto
+    if re.search(r"REFERENCE=T2T_HG002_V1\.1", content):
         raise ValueError(
-            "Contrato da trilha GRCh38/v4.2.1 não pode declarar ASSEMBLY=T2T_HG002_V1.1."
+            "Contrato da trilha GRCh38/v4.2.1 não pode declarar REFERENCE=T2T_HG002_V1.1."
         )
-    if re.search(r"TRUTH_BENCHMARK=GIAB_V5\.0Q", content):
-        raise ValueError(
-            "Contrato da trilha GRCh38/v4.2.1 não pode declarar TRUTH_BENCHMARK=GIAB_V5.0Q."
-        )
+    if re.search(r"TRUTH_SET=GIAB_V5\.0Q", content):
+        raise ValueError("Contrato da trilha GRCh38/v4.2.1 não pode declarar TRUTH_SET=GIAB_V5.0Q.")
 
-    # 3. Verificar invariantes QGEN-DL-I01..I10 e frases obrigatórias
+    # 6. Verificar invariantes QGEN-DL-I01..I10 e frases obrigatórias
     for inv_id in EXPECTED_INVARIANT_IDS:
         if inv_id not in content:
             raise ValueError(f"Invariante normativo ausente: {inv_id}")
@@ -271,32 +422,34 @@ def validate_contract_document(content: str) -> dict[str, Any]:
         if phrase not in content:
             raise ValueError(f"Cláusula normativa obrigatória ausente: {phrase}")
 
-    # 4. Verificar ferramentas candidatas
-    for tool_token in CANDIDATE_TOOL_TOKENS:
-        if tool_token not in content:
-            raise ValueError(f"Ferramenta candidata ou restrição ausente: {tool_token}")
-
-    # 5. Verificar matriz de artefatos DL-001..DL-013
+    # 7. Verificar matriz de artefatos DL-001..DL-013
     for artifact_id in EXPECTED_ARTIFACT_IDS:
         if artifact_id not in content:
             raise ValueError(f"Artefato obrigatório ausente da matriz: {artifact_id}")
 
-    # 6. Verificar todos os 14 campos FASTQ
+    # 8. Verificar todos os 13 campos FASTQ e 7 estados de integridade (+ regra QUARANTINED)
     for field_name in EXPECTED_FASTQ_FIELDS:
         if f"`{field_name}`" not in content:
             raise ValueError(f"Campo obrigatório do schema FASTQ ausente: {field_name}")
+    for state_name in EXPECTED_INTEGRITY_STATES:
+        if f"`{state_name}`" not in content:
+            raise ValueError(f"Estado obrigatório de integridade FASTQ ausente: {state_name}")
+    if not re.search(r"`SOURCE_MD5_MISMATCH`[^\n]*`QUARANTINED`", content):
+        raise ValueError(
+            "Regra obrigatória de transição SOURCE_MD5_MISMATCH -> QUARANTINED ausente."
+        )
 
-    # 7. Verificar 5 estágios de promoção em ordem
-    stage_positions: list[int] = []
-    for stage in EXPECTED_PROMOTION_STAGES:
-        pos = content.find(f"`{stage}`")
-        if pos == -1:
-            raise ValueError(f"Estágio de promoção obrigatório ausente: {stage}")
-        stage_positions.append(pos)
-    if stage_positions != sorted(stage_positions):
-        raise ValueError("Os 5 estágios de promoção devem aparecer em ordem sequencial.")
+    # 9. Verificar os 8 portões de promoção DL-G01..DL-G08 em ordem sequencial
+    gate_positions: list[int] = []
+    for gate_id in EXPECTED_PROMOTION_GATES:
+        match = re.search(rf"^\|\s*`{re.escape(gate_id)}`", content, re.MULTILINE)
+        if not match:
+            raise ValueError(f"Portão de promoção obrigatório ausente: {gate_id}")
+        gate_positions.append(match.start())
+    if gate_positions != sorted(gate_positions):
+        raise ValueError("Os 8 portões de promoção DL-G01..DL-G08 devem aparecer em ordem.")
 
-    # 8. Verificar todos os 20 testes de aceitação QGEN-DL-AT-001..020 marcados como NOT_RUN
+    # 10. Verificar todos os 22 testes de aceitação QGEN-DL-AT-001..022 marcados como NOT_RUN
     for test_id in EXPECTED_ACCEPTANCE_TEST_IDS:
         row_match = re.search(rf"^\|\s*`{re.escape(test_id)}`.*$", content, re.MULTILINE)
         if not row_match:
@@ -304,29 +457,17 @@ def validate_contract_document(content: str) -> dict[str, Any]:
         row_text = row_match.group(0)
         if "`NOT_RUN`" not in row_text:
             raise ValueError(f"Teste de aceitação {test_id} deve estar marcado como `NOT_RUN`.")
+        if test_id == "QGEN-DL-AT-021" and "HASH_MISMATCH_REJECTION" not in row_text:
+            raise ValueError("QGEN-DL-AT-021 deve declarar HASH_MISMATCH_REJECTION.")
+        if test_id == "QGEN-DL-AT-022" and "BENCHMARK_VERSION_SEPARATION" not in row_text:
+            raise ValueError("QGEN-DL-AT-022 deve declarar BENCHMARK_VERSION_SEPARATION.")
 
-    # 9. Verificar todos os 16 bloqueadores formais DL-B01..DL-B16 e decisão v4.2.1 vs v5.0q
+    # 11. Verificar todos os 17 bloqueadores formais DL-B01..DL-B17
     for blocker_id in EXPECTED_BLOCKER_IDS:
-        if f"`{blocker_id}`" not in content:
-            raise ValueError(f"Bloqueador formal ausente: {blocker_id}")
+        if not re.search(rf"^\|\s*`{re.escape(blocker_id)}`", content, re.MULTILINE):
+            raise ValueError(f"Bloqueador formal ausente da tabela: {blocker_id}")
 
-    blocker_b01_match = re.search(r"^\|\s*`DL-B01`.*$", content, re.MULTILINE)
-    if not blocker_b01_match:
-        raise ValueError("Bloqueador DL-B01 ausente da tabela de bloqueadores.")
-    blocker_b01_row = blocker_b01_match.group(0)
-    for required_term in (
-        "GIAB_V4.2.1",
-        "LEGACY_COMPATIBILITY_TRACK",
-        "DEPRECATED_FOR_HG002",
-        "GIAB_V5.0Q",
-        "T2T_HG002_V1.1",
-    ):
-        if required_term not in blocker_b01_row:
-            raise ValueError(
-                f"Bloqueador DL-B01 deve registrar decisão formal cobrindo {required_term}."
-            )
-
-    # 10. Extrair e validar o JSON ilustrativo de qgen_hg002_dataset_lock.json
+    # 12. Extrair e validar o JSON ilustrativo de qgen_hg002_dataset_lock.json
     manifest = _extract_manifest_json(content)
     _validate_manifest_payload(manifest)
     return manifest
@@ -336,13 +477,15 @@ def test_contract_document_exists_and_passes_full_fail_closed_validation() -> No
     content = _load_contract_text()
     manifest = validate_contract_document(content)
     assert manifest["manifest_name"] == "qgen_hg002_dataset_lock.json"
-    assert len(MANDATORY_LOCK_FLAGS) == 25
+    assert len(FINAL_STATE_FLAGS) == 38
+    assert len(EPISTEMIC_LEVEL_TOKENS) == 4
     assert len(EXPECTED_INVARIANT_IDS) == 10
     assert len(EXPECTED_ARTIFACT_IDS) == 13
-    assert len(EXPECTED_FASTQ_FIELDS) == 14
-    assert len(EXPECTED_PROMOTION_STAGES) == 5
-    assert len(EXPECTED_ACCEPTANCE_TEST_IDS) == 20
-    assert len(EXPECTED_BLOCKER_IDS) == 16
+    assert len(EXPECTED_FASTQ_FIELDS) == 13
+    assert len(EXPECTED_INTEGRITY_STATES) == 7
+    assert len(EXPECTED_PROMOTION_GATES) == 8
+    assert len(EXPECTED_ACCEPTANCE_TEST_IDS) == 22
+    assert len(EXPECTED_BLOCKER_IDS) == 17
 
 
 def test_missing_contract_file_fails_immediately(tmp_path: Path) -> None:
@@ -355,21 +498,27 @@ def test_missing_contract_file_fails_immediately(tmp_path: Path) -> None:
     ("flag_key", "tampered_value"),
     [
         ("FREEZE", "AUTHORIZED"),
-        ("DOWNLOAD", "PERFORMED"),
-        ("EXECUTION", "PERFORMED"),
+        ("DATASET_ACQUISITION", "AUTHORIZED"),
+        ("EXECUTION", "AUTHORIZED"),
         ("DATASET_LOCK", "ESTABLISHED"),
         ("HOMOLOGATION", "ESTABLISHED"),
-        ("OCI_DIGESTS", "PINNED"),
+        ("BWA_MEM2_OCI_DIGEST", "PINNED"),
+        ("GATK_OCI_DIGEST", "PINNED"),
+        ("CPU_GPU_ALLOCATION", "ALLOCATED"),
+        ("TESTS", "PASSED"),
     ],
 )
 def test_adversarial_tampered_lock_flag_fails_closed(flag_key: str, tampered_value: str) -> None:
     content = _load_contract_text()
     tampered = content.replace(
-        f"{flag_key}={MANDATORY_LOCK_FLAGS[flag_key]}",
+        f"{flag_key}={FINAL_STATE_FLAGS[flag_key]}",
         f"{flag_key}={tampered_value}",
         1,
     )
-    with pytest.raises(ValueError, match="Trava epistêmica|Contradição de trava epistêmica"):
+    with pytest.raises(
+        ValueError,
+        match="Trava de estado final|Contradição de trava de estado final",
+    ):
         validate_contract_document(tampered)
 
 
@@ -378,38 +527,73 @@ def test_adversarial_tampered_lock_flag_fails_closed(flag_key: str, tampered_val
     [
         "a" * 64,
         f"sha256:{'0123456789abcdef' * 4}",
+        "1234567890abcdef1234567890abcdef",
     ],
 )
-def test_adversarial_fabricated_sha256_in_document_fails_closed(injected_digest: str) -> None:
+def test_adversarial_unallowlisted_digest_in_document_fails_closed(injected_digest: str) -> None:
     content = _load_contract_text()
     tampered = f"{content}\n<!-- injected: {injected_digest} -->\n"
-    with pytest.raises(ValueError, match="fabricado detectado"):
+    with pytest.raises(ValueError, match="fora da allowlist detectado"):
         validate_contract_document(tampered)
 
 
-def test_adversarial_fabricated_sha256_in_manifest_json_fails_closed() -> None:
+@pytest.mark.parametrize(
+    ("target_kind", "fake_digest"),
+    [
+        ("fastq", "b" * 64),
+        ("fasta", "c" * 64),
+        ("truth_vcf", "d" * 64),
+        ("model", "e" * 64),
+        ("gatk", f"sha256:{'f' * 64}"),
+        ("bwa_mem2", f"sha256:{'1' * 64}"),
+        ("bcftools", f"sha256:{'2' * 64}"),
+        ("htslib", f"sha256:{'3' * 64}"),
+    ],
+)
+def test_adversarial_unallowlisted_sha256_in_manifest_fails_closed(
+    target_kind: str,
+    fake_digest: str,
+) -> None:
     content = _load_contract_text()
     manifest = copy.deepcopy(_extract_manifest_json(content))
-    manifest["artifacts"]["DL-004"]["sha256"] = "b" * 64
-    with pytest.raises(ValueError, match="fabricado detectado"):
+    if target_kind == "fastq":
+        manifest["fastq_entries_example"][0]["computed_sha256"] = fake_digest
+    elif target_kind == "fasta":
+        manifest["scope"]["reference"]["local_sha256"] = fake_digest
+    elif target_kind == "truth_vcf":
+        manifest["scope"]["truth_set"]["truth_vcf_sha256"] = fake_digest
+    elif target_kind == "model":
+        manifest["containers"]["deepvariant"]["model_sha256"] = fake_digest
+    else:
+        manifest["containers"][target_kind]["oci_digest"] = fake_digest
+
+    with pytest.raises(ValueError, match="fora da allowlist detectado"):
+        _validate_manifest_payload(manifest)
+
+
+def test_adversarial_allowlisted_digest_reused_for_local_fasta_fails_closed() -> None:
+    content = _load_contract_text()
+    manifest = copy.deepcopy(_extract_manifest_json(content))
+    manifest["scope"]["reference"]["local_sha256"] = DEEPVARIANT_DOCUMENTARY_DIGEST_HEX
+    with pytest.raises(ValueError, match="local_sha256 deve permanecer NOT_COMPUTED"):
         _validate_manifest_payload(manifest)
 
 
 @pytest.mark.parametrize(
-    ("assembly", "truth_benchmark"),
+    ("assembly", "truth_version"),
     [
-        ("GRCh38", "GIAB_V5.0Q"),
+        ("GRCH38", "GIAB_V5.0Q"),
         ("T2T_HG002_V1.1", "GIAB_V4.2.1"),
     ],
 )
 def test_adversarial_v421_v50q_track_mixing_in_manifest_fails_closed(
     assembly: str,
-    truth_benchmark: str,
+    truth_version: str,
 ) -> None:
     content = _load_contract_text()
     manifest = copy.deepcopy(_extract_manifest_json(content))
-    manifest["scope"]["assembly"] = assembly
-    manifest["scope"]["truth_benchmark"] = truth_benchmark
+    manifest["scope"]["reference"]["assembly"] = assembly
+    manifest["scope"]["truth_set"]["version"] = truth_version
     with pytest.raises(ValueError, match="Mistura proibida de trilha"):
         _validate_manifest_payload(manifest)
 
@@ -424,18 +608,22 @@ def test_adversarial_enabling_cross_track_mixing_fails_closed() -> None:
 
 def test_adversarial_v421_v50q_track_mixing_in_document_fails_closed() -> None:
     content = _load_contract_text()
-    tampered = content.replace("TRUTH_BENCHMARK=GIAB_V4.2.1", "TRUTH_BENCHMARK=GIAB_V5.0Q", 1)
-    with pytest.raises(ValueError, match="Token de escopo|não pode declarar TRUTH_BENCHMARK"):
+    tampered = content.replace("TRUTH_SET=GIAB_V4.2.1", "TRUTH_SET=GIAB_V5.0Q", 1)
+    with pytest.raises(
+        ValueError,
+        match="Contradição de trava de estado final|não pode declarar TRUTH_SET",
+    ):
         validate_contract_document(tampered)
 
 
-def test_adversarial_acceptance_test_marked_passed_fails_closed() -> None:
+@pytest.mark.parametrize("test_id", ["QGEN-DL-AT-001", "QGEN-DL-AT-021", "QGEN-DL-AT-022"])
+def test_adversarial_acceptance_test_marked_passed_fails_closed(test_id: str) -> None:
     content = _load_contract_text()
     tampered = re.sub(
-        r"(\|\s*`QGEN-DL-AT-001`[^\n]*?)`NOT_RUN`",
+        rf"(\|\s*`{re.escape(test_id)}`[^\n]*?)`NOT_RUN`",
         r"\1`PASSED`",
         content,
         count=1,
     )
-    with pytest.raises(ValueError, match="QGEN-DL-AT-001 deve estar marcado como `NOT_RUN`"):
+    with pytest.raises(ValueError, match=f"{test_id} deve estar marcado como `NOT_RUN`"):
         validate_contract_document(tampered)
