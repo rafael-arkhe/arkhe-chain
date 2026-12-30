@@ -1326,12 +1326,20 @@ impl ChunkStorage {
 ///   SQLite em memória cifrado.
 /// - Caso contrário, falha de forma fechada (*fail-closed*).
 pub fn build_daemon_chunk_storage(
-    _storage_path: Option<&Path>,
-    _allow_volatile: bool,
+    storage_path: Option<&Path>,
+    allow_volatile: bool,
 ) -> Result<ChunkStorage, ChunkStorageError> {
-    Err(ChunkStorageError::Persistence(
-        "FAIL_CLOSED: bootstrap P4 do daemon omninode ainda não conectado".to_string(),
-    ))
+    let codec: Arc<dyn EncryptedChunkCodec> = Arc::new(XChaCha20Poly1305ChunkCodec);
+    if let Some(path) = storage_path {
+        ChunkStorage::open_encrypted(path, codec)
+    } else if allow_volatile {
+        ChunkStorage::in_memory_encrypted(codec)
+    } else {
+        Err(ChunkStorageError::Persistence(
+            "Inicialização bloqueada (fail-closed): defina OMNINODE_STORAGE_PATH para persistência durável SQLite WAL ou passe --allow-volatile-state explicitamente para autorizar execução volátil."
+                .to_string(),
+        ))
+    }
 }
 
 #[cfg(test)]

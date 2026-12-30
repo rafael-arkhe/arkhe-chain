@@ -15,7 +15,7 @@ use omninode_service::router_config::OmniNodeRouterConfig;
 use omninode_service::server::{
     parse_trusted_afir_keys_hex, restore_router_from_storage, OmniNodeServer,
 };
-use omninode_service::storage::ChunkStorage;
+use omninode_service::storage::build_daemon_chunk_storage;
 use omninode_service::Multiaddr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -156,36 +156,34 @@ async fn main() {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
 
-    let storage = if let Some(ref path) = storage_path {
-        match ChunkStorage::open(path) {
-            Ok(storage) => storage,
-            Err(err) => {
+    if storage_path.is_none() && allow_volatile {
+        tracing::warn!(
+            service = "omninode",
+            "Iniciando serviço Arkhe OmniNode em modo volátil explícito (--allow-volatile-state) com codec AEAD P4 (XChaCha20-Poly1305); defina OMNINODE_STORAGE_PATH para persistência durável SQLite WAL"
+        );
+    }
+
+    let storage = match build_daemon_chunk_storage(storage_path.as_deref(), allow_volatile) {
+        Ok(storage) => storage,
+        Err(err) => {
+            if let Some(ref path) = storage_path {
                 tracing::error!(
                     service = "omninode",
                     storage_path = %path.display(),
                     error = %err,
-                    "Falha ao abrir armazenamento SQLite WAL de chunks do OmniNode"
+                    "Falha ao abrir armazenamento SQLite WAL cifrado P4 de chunks do OmniNode"
                 );
                 eprintln!(
-                    "Falha ao abrir armazenamento SQLite WAL de chunks do OmniNode '{}': {err}",
+                    "Falha ao abrir armazenamento SQLite WAL cifrado P4 de chunks do OmniNode '{}': {err}",
                     path.display()
                 );
-                telemetry.shutdown().await;
-                std::process::exit(1);
+            } else {
+                tracing::error!(service = "omninode", error = %err, "{err}");
+                eprintln!("{err}");
             }
+            telemetry.shutdown().await;
+            std::process::exit(1);
         }
-    } else if allow_volatile {
-        tracing::warn!(
-            service = "omninode",
-            "Iniciando serviço Arkhe OmniNode em modo volátil explícito (--allow-volatile-state); defina OMNINODE_STORAGE_PATH para persistência durável SQLite WAL"
-        );
-        ChunkStorage::new()
-    } else {
-        let msg = "Inicialização bloqueada (fail-closed): defina OMNINODE_STORAGE_PATH para persistência durável SQLite WAL ou passe --allow-volatile-state explicitamente para autorizar execução volátil.";
-        tracing::error!(service = "omninode", "{msg}");
-        eprintln!("{msg}");
-        telemetry.shutdown().await;
-        std::process::exit(1);
     };
 
     let port: u16 = std::env::var("OMNINODE_PORT")

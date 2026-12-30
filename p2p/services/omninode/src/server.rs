@@ -1373,12 +1373,69 @@ impl OmniNodeServer {
                     },
                 }
             }
-            OmniNodeRequest::PutEncryptedChunk { .. }
-            | OmniNodeRequest::GetEncryptedChunk { .. } => OmniNodeResponse::Error {
-                message:
-                    "FAIL_CLOSED: rotas RPC de chunks cifrados P4 ainda não conectadas ao ChunkStorage"
-                        .to_string(),
-            },
+            OmniNodeRequest::PutEncryptedChunk {
+                cid,
+                envelope,
+                ciphertext,
+            } => {
+                if self.storage.p4_codec().is_none() {
+                    return OmniNodeResponse::Error {
+                        message:
+                            "FAIL_CLOSED: armazenamento do OmniNode sem codec P4 AEAD configurado (I-07)"
+                                .to_string(),
+                    };
+                }
+                let storage = self.storage.clone();
+                let cid_for_put = cid.clone();
+                match tokio::task::spawn_blocking(move || {
+                    storage.put_encrypted(cid_for_put, &envelope, &ciphertext)
+                })
+                .await
+                {
+                    Ok(Ok(())) => OmniNodeResponse::EncryptedChunkStored { cid },
+                    Ok(Err(err)) => OmniNodeResponse::Error {
+                        message: err.to_string(),
+                    },
+                    Err(join_err) => OmniNodeResponse::Error {
+                        message: format!(
+                            "FAIL_CLOSED: falha na tarefa bloqueante de persistência P4 de chunk: {join_err}"
+                        ),
+                    },
+                }
+            }
+            OmniNodeRequest::GetEncryptedChunk { cid } => {
+                if self.storage.p4_codec().is_none() {
+                    return OmniNodeResponse::Error {
+                        message:
+                            "FAIL_CLOSED: armazenamento do OmniNode sem codec P4 AEAD configurado (I-07)"
+                                .to_string(),
+                    };
+                }
+                let storage = self.storage.clone();
+                let cid_for_get = cid.clone();
+                match tokio::task::spawn_blocking(move || storage.get_encrypted(&cid_for_get))
+                    .await
+                {
+                    Ok(Ok(Some((envelope, ciphertext)))) => OmniNodeResponse::EncryptedChunk {
+                        envelope,
+                        ciphertext,
+                    },
+                    Ok(Ok(None)) => OmniNodeResponse::Error {
+                        message: format!(
+                            "FAIL_CLOSED: chunk cifrado P4 não encontrado para CID '{}'",
+                            cid.to_string_repr()
+                        ),
+                    },
+                    Ok(Err(err)) => OmniNodeResponse::Error {
+                        message: err.to_string(),
+                    },
+                    Err(join_err) => OmniNodeResponse::Error {
+                        message: format!(
+                            "FAIL_CLOSED: falha na tarefa bloqueante de leitura P4 de chunk: {join_err}"
+                        ),
+                    },
+                }
+            }
         }
     }
 
