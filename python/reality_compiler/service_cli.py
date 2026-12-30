@@ -61,157 +61,158 @@ _SYNTHETIC_ORIGIN_TOKENS: frozenset[str] = frozenset(
 
 _SERVICE_SUBSYSTEM: str = "reality_compiler.service_cli"
 
-# Catálogo normativo RC-AC01..RC-AC25: (id, título, subsistema, símbolos requeridos)
+# Catálogo normativo RC-AC01..RC-AC25 alinhado 1:1 com REALITY-COMPILER-ARCHITECTURE-v0.1-draft
+# (`ir_contracts.CANONICAL_ACCEPTANCE_CRITERIA_MANIFEST`): (id, título, subsistema, símbolos)
 _COMPLIANCE_CRITERIA_SPECS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     (
         "RC-AC01",
-        "Separação epistêmica estrita e bloqueio de promoção silenciosa (RC-I01)",
+        "A IR distingue observações, hipóteses, inferências e predições.",
         "reality_compiler.ir_contracts",
         ("EpistemicParser",),
     ),
     (
         "RC-AC02",
-        "Bloqueio de rotulagem de dados sintéticos como observação ou evidência (RC-I02)",
+        "Cada modelo declara seu domínio e escopo.",
         "reality_compiler.ir_contracts",
         ("EpistemicParser",),
     ),
     (
         "RC-AC03",
-        "Imutabilidade e digest SHA-256 de observações brutas no ObservationGateway (RC-I03)",
+        "Cada afirmação relevante possui proveniência.",
         "reality_compiler.ir_contracts",
         ("ObservationGateway",),
     ),
     (
         "RC-AC04",
-        "Análise dimensional SI e propagação de incerteza em primeira ordem (RC-I04)",
+        "Incertezas relevantes são preservadas.",
         "reality_compiler.ir_contracts",
         ("ObservationGateway", "EpistemicParser"),
     ),
     (
         "RC-AC05",
-        "Isolamento explícito de extensões ontológicas e validação estrutural SHACL (RC-I05)",
+        "A IR suporta extensões isoladas de domínio.",
         "reality_compiler.ir_contracts",
         ("EpistemicParser",),
     ),
     (
         "RC-AC06",
-        "Canonicalização determinística RFC 8785 JCS, PROV-DM e RO-Crate 1.3 (RC-I06)",
+        "A tipagem dimensional detecta incompatibilidades.",
         "reality_compiler.ir_contracts",
         ("ObservationGateway",),
     ),
     (
         "RC-AC07",
-        "Separação causal entre consulta observacional e intervencionista P(Y|do(X)) (RC-I07)",
+        "Relações causais declaram pressupostos.",
         "reality_compiler.compiler_engine",
         ("HypothesisGenerator",),
     ),
     (
         "RC-AC08",
-        "Exigência fail-closed de critérios explícitos de falsificabilidade (RC-I08)",
+        "Modelos concorrentes podem coexistir.",
         "reality_compiler.compiler_engine",
         ("HypothesisGenerator",),
     ),
     (
         "RC-AC09",
-        "Descoberta simbólica multiobjetivo com preservação da fronteira de Pareto (RC-I09)",
+        "Transformações possuem contratos semânticos.",
         "reality_compiler.compiler_engine",
         ("VerifiedCompiler",),
     ),
     (
         "RC-AC10",
-        "Compilação verificada com TransformationReceipt SHA-256 e relatório VVUQ (RC-I10)",
+        "Transformações críticas possuem validação independente.",
         "reality_compiler.compiler_engine",
         ("VerifiedCompiler",),
     ),
     (
         "RC-AC11",
-        "Separação entre simulação sintética (PREDICTION) e execução física (RC-I11)",
+        "Aproximações são explicitamente declaradas.",
+        "reality_compiler.compiler_engine",
+        ("VerifiedCompiler",),
+    ),
+    (
+        "RC-AC12",
+        "O sistema distingue simulação e execução física.",
         "reality_compiler.compiler_engine",
         ("ExecutionEngine",),
     ),
     (
-        "RC-AC12",
-        "Isolamento de holdout selado com commitment SHA-256 e rotação de token (RC-I12)",
-        "reality_compiler.evaluation_revision",
-        ("SealedHoldoutVault",),
-    ),
-    (
         "RC-AC13",
-        "Preservação append-only encadeada por SHA-256 de evidências negativas (RC-I13)",
-        "reality_compiler.evaluation_revision",
-        ("NegativeEvidenceLedger",),
+        "Backends declaram suas capacidades e limitações.",
+        _SERVICE_SUBSYSTEM,
+        ("RealityCompilerService", "discover_subsystems"),
     ),
     (
         "RC-AC14",
-        "Ciclo explícito e auditável de revisão de teorias RD-01..RD-04 (RC-I14)",
+        "O avaliador não depende exclusivamente do gerador.",
         "reality_compiler.evaluation_revision",
         ("TheoryRevisionEngine",),
     ),
     (
         "RC-AC15",
-        "Separação normativa entre prova formal de software e validade empírica (RC-I15)",
+        "Holdouts são protegidos.",
         "reality_compiler.evaluation_revision",
-        ("TheoryRevisionEngine",),
+        ("SealedHoldoutVault",),
     ),
     (
         "RC-AC16",
-        "Disciplina epistêmica tau na extensão de pesquisa cognitiva (RC-I16)",
+        "Resultados negativos são preservados.",
         "reality_compiler.evaluation_revision",
-        ("TheoryRevisionEngine",),
+        ("NegativeEvidenceLedger",),
     ),
     (
         "RC-AC17",
-        "Reprodutibilidade ponta-a-ponta do laboratório canônico RC-LAB-001",
+        "Execuções produzem recibos auditáveis.",
         "reality_compiler.evaluation_revision",
         ("run_rc_lab_001",),
     ),
     (
         "RC-AC18",
-        "Superfície HTTP /reality-compiler/v1 operacional em Python 3.12 stdlib",
+        "Artefatos podem ser empacotados para reprodução.",
         _SERVICE_SUBSYSTEM,
         ("RealityCompilerService", "RealityCompilerHTTPServer"),
     ),
     (
         "RC-AC19",
-        "Endpoint /reality-compiler/v1/health com inventário de subsistemas e versão v0.1-draft",
-        _SERVICE_SUBSYSTEM,
-        ("RealityCompilerService", "discover_subsystems"),
+        "O histórico de revisões é reconstruível.",
+        "reality_compiler.evaluation_revision",
+        ("TheoryRevisionEngine",),
     ),
     (
         "RC-AC20",
-        "Autorização física fail-closed via ActionGateAuthorization sem arbitrar verdade científica",
+        "Efeitos externos exigem autorização Arkhe.",
         "reality_compiler.compiler_engine",
         ("ExecutionEngine",),
     ),
     (
         "RC-AC21",
-        "Bloqueio fail-closed de promoção empírica apenas por prova formal de software sem holdout",
+        "Uma prova formal de compilação não é tratada como prova empírica.",
         "reality_compiler.evaluation_revision",
         ("TheoryRevisionEngine",),
     ),
     (
         "RC-AC22",
-        "Canonicalização JSON determinística e digest SHA-256 na borda HTTP de ingestão",
-        _SERVICE_SUBSYSTEM,
-        ("RealityCompilerService",),
+        "Uma hipótese informacional não é pressuposta pelo Core.",
+        "reality_compiler.ir_contracts",
+        ("EpistemicParser",),
     ),
     (
         "RC-AC23",
-        "CLI executável python -m reality_compiler.service_cli com códigos de saída determinísticos",
-        _SERVICE_SUBSYSTEM,
-        ("build_arg_parser", "main"),
+        "Teorias de consciência são avaliadas como modelos concorrentes.",
+        "reality_compiler.evaluation_revision",
+        ("TheoryRevisionEngine",),
     ),
     (
         "RC-AC24",
-        "Adaptador opcional lazy build_fastapi_app sem dependência obrigatória em runtime stdlib",
-        _SERVICE_SUBSYSTEM,
-        ("build_fastapi_app",),
+        "Ciclos recursivos exigem avaliações independentes.",
+        "reality_compiler.evaluation_revision",
+        ("TheoryRevisionEngine",),
     ),
     (
         "RC-AC25",
-        "Portão de prontidão FREEZE_NOT_AUTHORIZED fail-closed sem mascarar ausência de subsistemas",
-        _SERVICE_SUBSYSTEM,
-        ("evaluate_readiness",),
+        "O sistema pode rejeitar uma hipótese sem perder sua proveniência.",
+        "reality_compiler.evaluation_revision",
+        ("NegativeEvidenceLedger", "TheoryRevisionEngine"),
     ),
 )
 
@@ -610,10 +611,12 @@ def evaluate_readiness(
                         criterion_id=criterion_id,
                         title=title,
                         subsystem=subsystem_name,
-                        status=ComplianceStatus.PASS,
+                        status=ComplianceStatus.PENDING,
                         rationale=(
-                            f"Superfície {_SERVICE_SUBSYSTEM} verificada com "
-                            f"{', '.join(required_symbols)}."
+                            f"IMPLEMENTED_UNVERIFIED: superfície '{_SERVICE_SUBSYSTEM}' contém os "
+                            f"símbolos {', '.join(required_symbols)}, mas presença de símbolo não "
+                            f"constitui evidência verificada para promoção de {criterion_id} "
+                            f"(FAIL_CLOSED)."
                         ),
                     )
                 )
@@ -658,10 +661,12 @@ def evaluate_readiness(
                 criterion_id=criterion_id,
                 title=title,
                 subsystem=subsystem_name,
-                status=ComplianceStatus.PASS,
+                status=ComplianceStatus.PENDING,
                 rationale=(
-                    f"Subsistema '{subsystem_name}' disponível com símbolos "
-                    f"verificados: {', '.join(required_symbols)}."
+                    f"IMPLEMENTED_UNVERIFIED: subsistema '{subsystem_name}' descoberto via "
+                    f"importlib/hasattr() com símbolos presentes ({', '.join(required_symbols)}), "
+                    f"mas presença de símbolo não comprova execução nem validação independente "
+                    f"para promover {criterion_id} (FAIL_CLOSED)."
                 ),
             )
         )
@@ -1751,6 +1756,10 @@ def _format_readiness_text(report: ReadinessReport) -> str:
         lines.append(f"Subsistemas ausentes: {', '.join(report.missing_subsystems)}")
     if report.failing_criteria:
         lines.append(f"Critérios bloqueantes: {', '.join(report.failing_criteria)}")
+    if report.pending_criteria:
+        lines.append(
+            f"Critérios pendentes (IMPLEMENTED_UNVERIFIED): {', '.join(report.pending_criteria)}"
+        )
     for chk in report.checks:
         lines.append(f"  - {chk.criterion_id} [{chk.status.value}] {chk.title}")
     lines.append(f"Digest SHA-256: {report.report_digest_sha256}")
