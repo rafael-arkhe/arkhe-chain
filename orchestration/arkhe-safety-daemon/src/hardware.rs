@@ -263,7 +263,7 @@ impl HardwareEStopDriver for EtherCatHardwareEStopAdapter {
         #[cfg(any(test, feature = "sim-test-only"))]
         if let Some(ref sim) = self.sim_bridge {
             sim.update_frame_with(true, |frame| {
-                frame.sbc_brake = arkhe_safety_core::SbcBrakeState::Engaged;
+                frame.sbc_brake = ack.sbc_brake;
                 for joint in &mut frame.joints {
                     joint.velocity_radps = 0.0;
                 }
@@ -298,7 +298,7 @@ impl HardwareEStopDriver for EtherCatHardwareEStopAdapter {
         #[cfg(any(test, feature = "sim-test-only"))]
         if let Some(ref sim) = self.sim_bridge {
             sim.update_frame_with(true, |frame| {
-                frame.sbc_brake = arkhe_safety_core::SbcBrakeState::Released;
+                frame.sbc_brake = ack.sbc_brake;
             });
         }
         Ok(())
