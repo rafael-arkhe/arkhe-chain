@@ -224,6 +224,107 @@ class TestGpuRentalKit(unittest.TestCase):
             with self.assertRaises(runner.ValidationError):
                 runner.load_strict_manifest(p_surrogate)
 
+    def test_manifest_rejects_benchmark_path_traversal_and_empty_list(self) -> None:
+        base_manifest = json.loads(MANIFEST_EXAMPLE.read_text(encoding="utf-8"))
+        invalid_benchmarks: list[object] = [
+            ["../../../../etc/passwd"],
+            ["/etc/passwd"],
+            [""],
+            [],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            for idx, bad_benchmarks in enumerate(invalid_benchmarks):
+                manifest_data = json.loads(json.dumps(base_manifest))
+                manifest_data["benchmarks"] = bad_benchmarks
+                manifest_path = tmp_path / f"bad_benchmarks_{idx}.json"
+                manifest_path.write_text(json.dumps(manifest_data), encoding="utf-8")
+
+                with self.subTest(case="load_strict_manifest", benchmarks=bad_benchmarks):
+                    with self.assertRaises(runner.ValidationError):
+                        runner.load_strict_manifest(manifest_path)
+
+                with self.subTest(case="execute_dry_run", benchmarks=bad_benchmarks):
+                    with self.assertRaises(runner.ValidationError):
+                        runner.execute("dry-run", tmp_path / f"out_{idx}", manifest_path, None)
+
+                with self.subTest(case="verify_benchmark_files", benchmarks=bad_benchmarks):
+                    with self.assertRaises(runner.ValidationError):
+                        runner.verify_benchmark_files(manifest_data)
+
+    def test_manifest_rejects_invalid_numeric_epistemic_and_profile_fields(self) -> None:
+        base_manifest = json.loads(MANIFEST_EXAMPLE.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            def write_manifest(name: str, mutate: object) -> Path:
+                payload = json.loads(json.dumps(base_manifest))
+                if not callable(mutate):
+                    raise TypeError("mutate deve ser callable")
+                mutate(payload)
+                path = tmp_path / f"{name}.json"
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                return path
+
+            # 1. budget.max_tool_calls: apenas int nao-bool >= 0
+            for idx, bad_val in enumerate((True, False, -1, "0")):
+                p = write_manifest(
+                    f"bad_max_tool_calls_{idx}",
+                    lambda d, v=bad_val: d["budget"].__setitem__("max_tool_calls", v),
+                )
+                with self.subTest(field="budget.max_tool_calls", value=bad_val):
+                    with self.assertRaises(runner.ValidationError):
+                        runner.load_strict_manifest(p)
+                    with self.assertRaises(runner.ValidationError):
+                        runner.execute("dry-run", tmp_path / f"out_mtc_{idx}", p, None)
+
+            # 2. seed: apenas int nao-bool >= 0
+            for idx, bad_val in enumerate((True, False, "abc", -1, 1.5)):
+                p = write_manifest(
+                    f"bad_seed_{idx}",
+                    lambda d, v=bad_val: d.__setitem__("seed", v),
+                )
+                with self.subTest(field="seed", value=bad_val):
+                    with self.assertRaises(runner.ValidationError):
+                        runner.load_strict_manifest(p)
+
+            # 3. temperature: apenas int|float nao-bool finito em [0.0, 2.0]
+            for idx, bad_val in enumerate((True, False, "0.0", -0.1, 2.5)):
+                p = write_manifest(
+                    f"bad_temperature_{idx}",
+                    lambda d, v=bad_val: d.__setitem__("temperature", v),
+                )
+                with self.subTest(field="temperature", value=bad_val):
+                    with self.assertRaises(runner.ValidationError):
+                        runner.load_strict_manifest(p)
+
+            # 4. epistemic_limits: capability_demonstrated=False e requires_independent_external_review=True
+            p_cap = write_manifest(
+                "bad_capability_demonstrated",
+                lambda d: d["epistemic_limits"].__setitem__("capability_demonstrated", True),
+            )
+            with self.assertRaises(runner.ValidationError):
+                runner.load_strict_manifest(p_cap)
+
+            p_rev = write_manifest(
+                "bad_independent_review",
+                lambda d: d["epistemic_limits"].__setitem__(
+                    "requires_independent_external_review", False
+                ),
+            )
+            with self.assertRaises(runner.ValidationError):
+                runner.load_strict_manifest(p_rev)
+
+            # 5. run_profile: str nao vazia sem caracteres de controle
+            for idx, bad_profile in enumerate(("", "   ", 123, None, "bad\nprofile")):
+                p = write_manifest(
+                    f"bad_run_profile_{idx}",
+                    lambda d, v=bad_profile: d.__setitem__("run_profile", v),
+                )
+                with self.subTest(field="run_profile", value=bad_profile):
+                    with self.assertRaises(runner.ValidationError):
+                        runner.load_strict_manifest(p)
+
     def test_kernel_parity_contract_rejects_unverified_or_divergent_results(self) -> None:
         valid_record = {
             "schema": "arkhe-gpu-kernel-parity/v1",
