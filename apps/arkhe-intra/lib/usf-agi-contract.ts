@@ -7,6 +7,7 @@
  */
 
 import type { Tau } from '@arkhe/ui';
+import { isValidCanonicalSha256Digest } from './sha256-digest-guard.mjs';
 
 export const SCHEMA_USF_AGI_TELEMETRY_V1 = 'usf.telemetry.agi-studio.v1' as const;
 export const USF_AGI_NO_SECURITY_AUTHORITY = 'Sem autoridade de segurança' as const;
@@ -283,7 +284,6 @@ export const USF_AGI_CANONICAL_INV_IDS: readonly string[] = Object.freeze(
   Array.from({ length: 18 }, (_, index) => `INV-ARKHE-${String(index + 1).padStart(2, '0')}`),
 );
 
-const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const VALID_FRESHNESS = new Set<UsfAgiFreshnessStatus>(['VERIFIED', 'MISSING', 'EXPIRED', 'INVALID']);
 const VALID_TAU = new Set<UsfAgiTauLabel>(['VERIFIED', 'HOLD', 'EXPIRED', 'INVALID']);
 const VALID_ASM_IDS = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7'] as const;
@@ -746,7 +746,7 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     if (item.tau === 'VERIFIED' && item.multi_seed_runs < 3) {
       return `asm_invariants[${i}] declarou VERIFIED sem ablação multi-seed (>= 3 seeds).`;
     }
-    if (!SHA256_DIGEST_RE.test(String(item.evidence_digest))) {
+    if (!isValidCanonicalSha256Digest(item.evidence_digest)) {
       return `asm_invariants[${i}].evidence_digest inválido.`;
     }
   }
@@ -756,7 +756,7 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     !VALID_TAU.has(dream.consolidation_tau) ||
     dream.phi_claim_blocked !== true ||
     dream.self_report_blocked !== true ||
-    !SHA256_DIGEST_RE.test(String(dream.evidence_digest))
+    !isValidCanonicalSha256Digest(dream.evidence_digest)
   ) {
     return 'cognition.dream_rsi deve bloquear alegações de Phi e auto-relato com digest SHA-256 válido.';
   }
@@ -785,7 +785,7 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     if (!VALID_GATE_VERDICTS.has(gate.verdict) || gate.fail_closed !== true) {
       return `action_gates[${i}] deve declarar fail_closed=true e veredito fechado.`;
     }
-    if (!SHA256_DIGEST_RE.test(String(gate.evidence_digest))) {
+    if (!isValidCanonicalSha256Digest(gate.evidence_digest)) {
       return `action_gates[${i}].evidence_digest inválido.`;
     }
   }
@@ -845,7 +845,7 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     ) {
       return `evaluation.dimensions[${i}] declarou VERIFIED com colapso jagged frontier ou calibração ECE/Brier fora do limiar.`;
     }
-    if (!SHA256_DIGEST_RE.test(String(dim.evidence_digest))) {
+    if (!isValidCanonicalSha256Digest(dim.evidence_digest)) {
       return `evaluation.dimensions[${i}].evidence_digest inválido.`;
     }
   }
@@ -869,7 +869,7 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     if (inv.tau === 'VERIFIED' && (inv.sorry_count > 0 || inv.wasm_parity !== 'VERIFIED')) {
       return `formal_invariants[${i}] declarou VERIFIED com sorry_count=${inv.sorry_count} ou paridade WASM ausente.`;
     }
-    if (!SHA256_DIGEST_RE.test(String(inv.proof_digest))) {
+    if (!isValidCanonicalSha256Digest(inv.proof_digest)) {
       return `formal_invariants[${i}].proof_digest inválido.`;
     }
   }
@@ -890,7 +890,7 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
       typeof m.l10_quarantine !== 'boolean' ||
       typeof m.bn254_proof_verified !== 'boolean' ||
       typeof m.tee_workload_id !== 'string' ||
-      !SHA256_DIGEST_RE.test(String(m.agievm_replay_digest))
+      !isValidCanonicalSha256Digest(m.agievm_replay_digest)
     ) {
       return `governance.model_registry[${i}] inválido.`;
     }
@@ -902,7 +902,7 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     }
   }
 
-  if (typeof snap.jcs_sha256 !== 'string' || !SHA256_DIGEST_RE.test(snap.jcs_sha256)) {
+  if (!isValidCanonicalSha256Digest(snap.jcs_sha256)) {
     return 'jcs_sha256 em formato inválido (esperado sha256:<64 hex lowercase>).';
   }
   const expectedDigest = computeUsfAgiJcsSha256(snap);
@@ -1167,7 +1167,7 @@ export function validateAgiModelPromotion(
   if (!VALID_EXPRESSIVITY.has(input.expressivity)) {
     errors.push('Classe de expressividade inválida (permitido: TC0, NC1, Hybrid).');
   }
-  if (!SHA256_DIGEST_RE.test(input.evidenceDigest.trim())) {
+  if (!isValidCanonicalSha256Digest(input.evidenceDigest.trim())) {
     errors.push('Digest de evidência SHA-256 inválido (formato sha256:<64 hex>).');
   }
   if (input.pendingGatesCount > 0) {

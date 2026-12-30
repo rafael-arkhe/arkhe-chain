@@ -19,6 +19,7 @@ import { demand, Fault } from './documents.mjs';
 import { verifySignature } from './crypto.mjs';
 import { askOllama } from './ollama.mjs';
 import { claimLab, labBusy } from './lab-lock.mjs';
+import { isValidCanonicalSha256Digest } from './sha256-digest-guard.mjs';
 import { evaluateUsfAgiTelemetryJson, parseStrictUsfAgiJson } from './usf-agi-contract.ts';
 const execute = promisify(execFile);
 const sha = value => createHash('sha256').update(value).digest('hex');
@@ -362,7 +363,6 @@ const USF_AC_MATRIX_AUTHORITY_NOTICE =
 const USF_AC_MATRIX_POLICY_AUTHORITY_REF = 'USF-FND-003';
 const USF_AC_MATRIX_ORIGINAL_RC4_LABEL = 'ORIGINAL_RC4_SOURCE_127ED848 = NOT_RECOVERED';
 const USF_AC_MATRIX_MAX_AGE_LIMIT_SECONDS = 86_400;
-const USF_SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const USF_UTC_TIMESTAMP_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
 
@@ -734,7 +734,7 @@ function validateClosedUsfAcMatrixTelemetry(snapshot) {
     if (!USF_VALID_EVIDENCE_VERDICTS.has(entry.verdict)) {
       return `ac_gates[${i}].verdict inválido para '${spec.id}'.`;
     }
-    if (typeof entry.evidence_digest !== 'string' || !USF_SHA256_DIGEST_RE.test(entry.evidence_digest)) {
+    if (!isValidCanonicalSha256Digest(entry.evidence_digest)) {
       return `ac_gates[${i}].evidence_digest inválido para '${spec.id}'.`;
     }
     if (typeof entry.summary_pt_br !== 'string' || !entry.summary_pt_br.trim()) {
@@ -759,7 +759,7 @@ function validateClosedUsfAcMatrixTelemetry(snapshot) {
     if (!USF_VALID_EVIDENCE_VERDICTS.has(lab.verdict)) {
       return `labs[${i}].verdict inválido para '${expectedId}'.`;
     }
-    if (typeof lab.probe_digest !== 'string' || !USF_SHA256_DIGEST_RE.test(lab.probe_digest)) {
+    if (!isValidCanonicalSha256Digest(lab.probe_digest)) {
       return `labs[${i}].probe_digest inválido para '${expectedId}'.`;
     }
     if (typeof lab.summary_pt_br !== 'string' || !lab.summary_pt_br.trim()) {
@@ -778,7 +778,7 @@ function validateClosedUsfAcMatrixTelemetry(snapshot) {
     return 'snapshot declarou VERIFIED enquanto há critério AC-01..AC-16 fora de PASS.';
   }
 
-  if (typeof snapshot.jcs_sha256 !== 'string' || !USF_SHA256_DIGEST_RE.test(snapshot.jcs_sha256)) {
+  if (!isValidCanonicalSha256Digest(snapshot.jcs_sha256)) {
     return 'jcs_sha256 em formato inválido (esperado sha256:<64 hex lowercase>).';
   }
   const expectedDigest = computeUsfAcMatrixJcsSha256(snapshot);
