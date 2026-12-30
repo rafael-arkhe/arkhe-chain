@@ -2,8 +2,11 @@ use arkhe_afir::verifier::AfirReplaySnapshot;
 use arkhe_core::{to_canonical_cbor, Digest32};
 use arkhe_omninode_client::CidV1;
 use arkhe_p2p::{
-    p4_storage::{EncryptedStorageEnvelope, XCHACHA20_KEY_BYTES},
-    EncryptedChunkCodec, XChaCha20Poly1305ChunkCodec,
+    p4_storage::{
+        DealVerdict, EncryptedStorageEnvelope, FilecoinDealQuery, IpfsPinningClient,
+        KuboIpfsClient, P4StorageError, PinReceipt, DEFAULT_MAX_STORAGE_BYTES, XCHACHA20_KEY_BYTES,
+    },
+    EncryptedChunkCodec, EndpointPolicy, XChaCha20Poly1305ChunkCodec,
 };
 use arkhe_p2p_guard::{
     InMemoryQuarantineStore, QuarantineError, QuarantineRecord, QuarantineStore, ViolationKind,
@@ -11,6 +14,7 @@ use arkhe_p2p_guard::{
 use arkhe_spice::{InferenceChain, InferenceStepNode};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -59,6 +63,149 @@ pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_millis(BUSY_TIMEOUT_MS
 /// Tempo limite padrão para verificações assíncronas de saúde do armazenamento de chunks.
 pub const DEFAULT_HEALTH_CHECK_TIMEOUT: Duration = Duration::from_millis(1_000);
 
+/// Variável de ambiente com a URL da API RPC do IPFS Kubo para pinning cifrado P4.
+pub const OMNINODE_IPFS_API_URL_ENV: &str = "OMNINODE_IPFS_API_URL";
+
+/// Variável de ambiente opcional que autoriza HTTP em claro apenas em loopback (`127.0.0.1` / `::1`)
+/// para a API RPC do IPFS Kubo (uso exclusivo em testes locais).
+pub const OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV: &str =
+    "OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK";
+
+/// Variável de ambiente opcional com o limite máximo de bytes por ciphertext enviado/baixado do Kubo.
+pub const OMNINODE_IPFS_MAX_BYTES_ENV: &str = "OMNINODE_IPFS_MAX_BYTES";
+
+/// Configuração explícita de pinning remoto IPFS Kubo acoplado ao [`ChunkStorage`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpfsPinningConfig {
+    /// URL base da API RPC do IPFS Kubo (ex.: `https://ipfs.internal:5001`).
+    pub api_url: String,
+    /// Permite HTTP em claro somente em loopback (`127.0.0.1` / `::1`) para testes locais.
+    pub allow_cleartext_loopback: bool,
+    /// Limite máximo de bytes por payload cifrado no transporte Kubo.
+    pub max_bytes: usize,
+}
+
+impl IpfsPinningConfig {
+    /// Cria uma configuração Kubo *fail-closed* (HTTPS obrigatório e limite padrão de 16 MiB).
+    pub fn new(api_url: impl Into<String>) -> Self {
+        Self {
+            api_url: api_url.into(),
+            allow_cleartext_loopback: false,
+            max_bytes: DEFAULT_MAX_STORAGE_BYTES,
+        }
+    }
+
+    /// Configura permissão explícita de HTTP em claro apenas em loopback.
+    #[must_use]
+    pub const fn with_allow_cleartext_loopback(mut self, allow: bool) -> Self {
+        self.allow_cleartext_loopback = allow;
+        self
+    }
+
+    /// Configura o limite máximo de bytes por ciphertext no transporte Kubo.
+    #[must_use]
+    pub const fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Constrói a [`EndpointPolicy`] correspondente a esta configuração.
+    #[must_use]
+    pub const fn endpoint_policy(&self) -> EndpointPolicy {
+        EndpointPolicy {
+            allow_cleartext_loopback: self.allow_cleartext_loopback,
+        }
+    }
+
+    /// Valida a política de endpoint e constrói o [`KuboIpfsClient`] endurecido.
+    pub fn build_client(&self) -> Result<KuboIpfsClient, ChunkStorageError> {
+        KuboIpfsClient::new(&self.api_url, self.endpoint_policy(), self.max_bytes)
+            .map_err(|err| ChunkStorageError::IpfsPinning(err.to_string()))
+    }
+
+    /// Carrega a configuração opcional de pinning Kubo a partir das variáveis de ambiente.
+    ///
+    /// Retorna `Ok(None)` quando `OMNINODE_IPFS_API_URL` não está definida ou está vazia.
+    /// Falha de forma fechada (`Err`) diante de qualquer valor malformado.
+    pub fn from_env() -> Result<Option<Self>, ChunkStorageError> {
+        let api_url = match std::env::var(OMNINODE_IPFS_API_URL_ENV) {
+            Ok(raw) => {
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() {
+                    return Ok(None);
+                }
+                trimmed
+            }
+            Err(std::env::VarError::NotPresent) => return Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(ChunkStorageError::IpfsPinning(format!(
+                    "{OMNINODE_IPFS_API_URL_ENV} contém bytes UTF-8 inválidos"
+                )));
+            }
+        };
+
+        let allow_cleartext_loopback = match std::env::var(
+            OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV,
+        ) {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "" | "false" | "0" => false,
+                "true" | "1" => true,
+                other => {
+                    return Err(ChunkStorageError::IpfsPinning(format!(
+                        "{OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV} inválido ('{other}'): use true/false ou 1/0"
+                    )));
+                }
+            },
+            Err(std::env::VarError::NotPresent) => false,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(ChunkStorageError::IpfsPinning(format!(
+                    "{OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK_ENV} contém bytes UTF-8 inválidos"
+                )));
+            }
+        };
+
+        let max_bytes = match std::env::var(OMNINODE_IPFS_MAX_BYTES_ENV) {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    DEFAULT_MAX_STORAGE_BYTES
+                } else {
+                    let parsed: usize = trimmed.parse().map_err(|err| {
+                        ChunkStorageError::IpfsPinning(format!(
+                            "{OMNINODE_IPFS_MAX_BYTES_ENV} inválido ('{trimmed}'): {err}"
+                        ))
+                    })?;
+                    if parsed == 0 || parsed > DEFAULT_MAX_STORAGE_BYTES {
+                        return Err(ChunkStorageError::IpfsPinning(format!(
+                            "{OMNINODE_IPFS_MAX_BYTES_ENV} fora do intervalo permitido (1..={DEFAULT_MAX_STORAGE_BYTES}): {parsed}"
+                        )));
+                    }
+                    parsed
+                }
+            }
+            Err(std::env::VarError::NotPresent) => DEFAULT_MAX_STORAGE_BYTES,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(ChunkStorageError::IpfsPinning(format!(
+                    "{OMNINODE_IPFS_MAX_BYTES_ENV} contém bytes UTF-8 inválidos"
+                )));
+            }
+        };
+
+        Ok(Some(Self {
+            api_url,
+            allow_cleartext_loopback,
+            max_bytes,
+        }))
+    }
+}
+
+/// Resultado verificado de escrita e pinning cifrado no IPFS Kubo com digest `SHA-256` do ciphertext.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpfsPinResult {
+    pub receipt: PinReceipt,
+    pub ciphertext_sha256: [u8; 32],
+}
+
 /// Erros tipados do armazenamento durável de chunks do OmniNode.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ChunkStorageError {
@@ -70,6 +217,10 @@ pub enum ChunkStorageError {
     Persistence(String),
     #[error("FAIL_CLOSED: chunk P4 rejeitado na validação de envelope AEAD/digest: {0}")]
     EncryptedChunkRejected(String),
+    #[error("FAIL_CLOSED: falha no cliente IPFS Kubo: {0}")]
+    IpfsPinning(String),
+    #[error("FAIL_CLOSED: divergência de digest SHA-256 do ciphertext IPFS (esperado {expected}, obtido {actual})")]
+    IpfsDigestMismatch { expected: String, actual: String },
 }
 
 /// Par `(chain_cbor, replay_cbor)` serializado em CBOR canônico no SQLite WAL.
@@ -946,6 +1097,7 @@ pub struct ChunkStorage {
     store: Arc<dyn ChunkStore>,
     quarantine_store: Arc<dyn QuarantineStore>,
     encrypted_codec: Option<Arc<dyn EncryptedChunkCodec>>,
+    ipfs_client: Option<Arc<KuboIpfsClient>>,
     read_semaphore: Arc<Semaphore>,
     health_semaphore: Arc<Semaphore>,
     read_timeout: Duration,
@@ -1039,11 +1191,39 @@ impl ChunkStorage {
             store,
             quarantine_store: Arc::new(InMemoryQuarantineStore::new()),
             encrypted_codec: None,
+            ipfs_client: None,
             read_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_READS)),
             health_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_HEALTH_CHECKS)),
             read_timeout: DEFAULT_READ_TIMEOUT,
             health_check_timeout: DEFAULT_HEALTH_CHECK_TIMEOUT,
         }
+    }
+
+    /// Acopla um cliente [`KuboIpfsClient`] validado via [`IpfsPinningConfig`] para pinning
+    /// cifrado P4 e leitura verificada por digest `BLAKE3-256` + `SHA-256`.
+    pub fn with_ipfs_pinning(
+        mut self,
+        config: &IpfsPinningConfig,
+    ) -> Result<Self, ChunkStorageError> {
+        let client = config.build_client()?;
+        self.ipfs_client = Some(Arc::new(client));
+        Ok(self)
+    }
+
+    /// Acopla diretamente uma instância compartilhada de [`KuboIpfsClient`].
+    pub fn with_ipfs_client(mut self, client: Arc<KuboIpfsClient>) -> Self {
+        self.ipfs_client = Some(client);
+        self
+    }
+
+    /// Retorna o [`KuboIpfsClient`] configurado, caso o pinning IPFS Kubo esteja ativo.
+    pub fn ipfs_client(&self) -> Option<&Arc<KuboIpfsClient>> {
+        self.ipfs_client.as_ref()
+    }
+
+    /// Retorna `true` quando o pinning remoto IPFS Kubo está acoplado a este armazenamento.
+    pub fn has_ipfs_pinning(&self) -> bool {
+        self.ipfs_client.is_some()
     }
 
     /// Acopla o [`EncryptedChunkCodec`] P4 para exigir validação de envelope cifrado e digest
@@ -1441,6 +1621,82 @@ impl ChunkStorage {
             tokio::time::timeout(remaining, handle).await,
             Ok(Ok(Ok(())))
         )
+    }
+
+    /// Envia e fixa um ciphertext cifrado P4 no nó IPFS Kubo acoplado, retornando o recibo de
+    /// pinning e o digest `SHA-256` do ciphertext para verificação posterior.
+    pub async fn pin_encrypted_chunk(
+        &self,
+        envelope: &EncryptedStorageEnvelope,
+        ciphertext: &[u8],
+    ) -> Result<IpfsPinResult, ChunkStorageError> {
+        let client = self.ipfs_client.as_ref().ok_or_else(|| {
+            ChunkStorageError::IpfsPinning(
+                "cliente IPFS Kubo não configurado neste ChunkStorage".to_string(),
+            )
+        })?;
+        let receipt = client
+            .add_and_pin_encrypted(envelope, ciphertext)
+            .await
+            .map_err(map_p4_storage_error)?;
+        let ciphertext_sha256: [u8; 32] = Sha256::digest(ciphertext).into();
+        Ok(IpfsPinResult {
+            receipt,
+            ciphertext_sha256,
+        })
+    }
+
+    /// Baixa o ciphertext do IPFS Kubo via [`KuboIpfsClient::fetch_verified_ciphertext`]
+    /// (validando envelope AEAD e digest `BLAKE3-256`) e verifica *fail-closed* o digest
+    /// `SHA-256` esperado em tempo constante.
+    pub async fn fetch_verified_ciphertext(
+        &self,
+        envelope: &EncryptedStorageEnvelope,
+        expected_sha256: &[u8; 32],
+    ) -> Result<Vec<u8>, ChunkStorageError> {
+        let client = self.ipfs_client.as_ref().ok_or_else(|| {
+            ChunkStorageError::IpfsPinning(
+                "cliente IPFS Kubo não configurado neste ChunkStorage".to_string(),
+            )
+        })?;
+        let ciphertext = client
+            .fetch_verified_ciphertext(envelope)
+            .await
+            .map_err(map_p4_storage_error)?;
+        let actual_sha256: [u8; 32] = Sha256::digest(&ciphertext).into();
+        let mut diff = 0u8;
+        for (a, b) in actual_sha256.iter().zip(expected_sha256.iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return Err(ChunkStorageError::IpfsDigestMismatch {
+                expected: hex::encode(expected_sha256),
+                actual: hex::encode(actual_sha256),
+            });
+        }
+        Ok(ciphertext)
+    }
+
+    /// Consulta o veredito de deal Filecoin para o envelope cifrado.
+    ///
+    /// Na fase 1 (acoplamento exclusivo de [`KuboIpfsClient`]), retorna explicitamente
+    /// [`DealVerdict::Hold`] para toda consulta Filecoin até a ativação da fase 2.
+    pub fn query_filecoin_deal_verdict(
+        &self,
+        _envelope: &EncryptedStorageEnvelope,
+        _query: &FilecoinDealQuery,
+    ) -> DealVerdict {
+        DealVerdict::Hold
+    }
+}
+
+fn map_p4_storage_error(err: P4StorageError) -> ChunkStorageError {
+    match err {
+        P4StorageError::DigestMismatch { .. }
+        | P4StorageError::PlaintextUploadForbidden { .. }
+        | P4StorageError::InvalidEnvelope(_)
+        | P4StorageError::AeadFailure => ChunkStorageError::EncryptedChunkRejected(err.to_string()),
+        other => ChunkStorageError::IpfsPinning(other.to_string()),
     }
 }
 
