@@ -17,6 +17,7 @@ kms-aws = ["arkhe-pix-bcb-native/kms-aws"]
 anyhow = "1"
 arkhe-pix-bcb = { workspace = true }
 arkhe-pix-bcb-native = { workspace = true }
+arkhe-verify-core = { path = "../../../../verification/crates/arkhe-verify-core", default-features = false, features = ["wasm-verifier"] }
 base64 = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { workspace = true }
