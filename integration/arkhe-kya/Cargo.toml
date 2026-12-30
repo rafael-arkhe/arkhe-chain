@@ -24,4 +24,4 @@ serde_json = "1"
 serde_jcs = "=0.2.0"
 wasm-bindgen.workspace = true
 base64 = "=0.22.1"
-flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
