@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.error import URLError
@@ -21,6 +22,51 @@ from arkhe_runtime.http_egress import fetch_bounded_json
 VALID_HUMAN_DECISION_TYPES: frozenset[str] = frozenset(
     {"APPROVE", "EDIT_AND_APPROVE", "ESCALATE", "REJECT"}
 )
+
+
+def _require_finite_float(value: Any, *, field_name: str) -> float:
+    """Valida escalar numérico finito em modo fail-closed, rejeitando `bool` e `NaN`/`±Inf`."""
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} não pode ser bool (recebido: {value!r})")
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} deve ser número finito (recebido: {value!r})") from exc
+    if not math.isfinite(numeric):
+        raise ValueError(f"{field_name} deve ser número finito (recebido: {value!r})")
+    return numeric
+
+
+def _is_valid_tx_hash(value: Any) -> bool:
+    """Valida hash de transação EVM (`0x` + 64 hex estritos) e rejeita `ZERO_BYTES32_HEX`."""
+    return (
+        isinstance(value, str)
+        and value.startswith("0x")
+        and is_strict_hex(value[2:], expected_len=64)
+        and value != ZERO_BYTES32_HEX
+    )
+
+
+def _is_valid_mmr_root(value: Any) -> bool:
+    """Valida raiz MMR (64 hex estritos, com ou sem prefixo `0x`) e rejeita `ZERO_BYTES32_HEX`."""
+    if not isinstance(value, str) or not is_strict_hex(
+        value, expected_len=64, allow_0x_prefix=True
+    ):
+        return False
+    normalized = value if value.startswith("0x") else f"0x{value}"
+    return normalized != ZERO_BYTES32_HEX
+
+
+def is_valid_onchain_finality(
+    evm_tx_hash: Any,
+    mmr_root: Any,
+    *,
+    finalized_onchain: bool = True,
+) -> bool:
+    """Valida em modo fail-closed finalização on-chain (`evm_tx_hash` e `mmr_root` hex estritos não nulos)."""
+    if not bool(finalized_onchain):
+        return False
+    return _is_valid_tx_hash(evm_tx_hash) and _is_valid_mmr_root(mmr_root)
 
 
 def _normalize_bytes32(value: str | None) -> str:
@@ -100,12 +146,10 @@ class AnchoredEpisode:
     @property
     def is_onchain_finalized(self) -> bool:
         """Validação fail-closed de finalização on-chain (tx EVM + raiz MMR)."""
-        return bool(
-            self.finalized_onchain
-            and self.evm_tx_hash
-            and self.evm_tx_hash.startswith("0x")
-            and len(self.evm_tx_hash) == 66
-            and self.mmr_root
+        return is_valid_onchain_finality(
+            self.evm_tx_hash,
+            self.mmr_root,
+            finalized_onchain=self.finalized_onchain,
         )
 
     @property
@@ -512,13 +556,16 @@ class WormGraphEpisodicMemoryAdapter:
         gate_rejection_reason: str | None = None,
     ) -> None:
         """Associa metadados cognitivos locais (incluindo rejeições do ActionGate) a um `receipt_hash`."""
+        validated_reward = (
+            None if reward is None else _require_finite_float(reward, field_name="reward")
+        )
         key = _normalize_bytes32(receipt_hash)
         self._local_metadata[key] = {
             "action": str(action),
             "goal": None if goal is None else str(goal),
             "anchor_state": None if anchor_state is None else str(anchor_state),
             "outcome": str(outcome),
-            "reward": None if reward is None else float(reward),
+            "reward": validated_reward,
             "gate_rejection_reason": (
                 None if gate_rejection_reason is None else str(gate_rejection_reason)
             ),

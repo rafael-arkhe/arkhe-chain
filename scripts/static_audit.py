@@ -54,6 +54,42 @@ _REQWEST_BUILDER_RE = re.compile(
 _REQWEST_IMPORT_RE = re.compile(r"\breqwest\b")
 _CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 
+ARKHE_SQL_SRC_PREFIX = "storage/sql/crates/arkhe-sql/src/"
+
+# Allowlist congelada de helpers legítimos fora de `arkhe-sql` que já invocam
+# explicitamente `arkhe_sql::pool::validate_database_url_environment(...)` antes de
+# construir `PgConnectOptions`. Crates migrados (incluindo `state/arkhe-state/src/journal.rs`,
+# `apps/arkhe-ask/src/events_pool_config.rs`, `storage/sql/crates/arkhe-sql-migrate/src/main.rs`)
+# NÃO podem constar aqui.
+DIRECT_PG_CONNECTION_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "packaging/core/crates/arkhe-provenance-mcp/src/lib.rs",
+    }
+)
+
+_DIRECT_PG_CONNECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "PgPool::connect",
+        re.compile(r"\b(?:sqlx::(?:postgres::)?)?PgPool::connect(?:_lazy)?(?:_with)?\s*\("),
+    ),
+    (
+        "PgConnectOptions::from_str",
+        re.compile(r"\b(?:sqlx::(?:postgres::)?)?PgConnectOptions::from_str\s*\("),
+    ),
+    (
+        "parse::<PgConnectOptions>",
+        re.compile(r"\.parse::<[^>\n]*PgConnectOptions>\s*\("),
+    ),
+    (
+        "PgPoolOptions::new().connect",
+        re.compile(
+            r"\b(?:sqlx::(?:postgres::)?)?PgPoolOptions::new\s*\(\s*\)(?:[^;]{0,300})\.connect(?:_lazy)?\s*\("
+        ),
+    ),
+)
+
+_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+
 
 def _read_text_or_empty(path: Path) -> str:
     if not path.is_file():
@@ -139,6 +175,42 @@ def audit_unhardened_http_clients(
     return violations
 
 
+def _strip_line_comments(source: str) -> str:
+    """Remove comentários de linha `//...` preservando a numeração original das linhas."""
+    return _LINE_COMMENT_RE.sub("", source)
+
+
+def audit_direct_pg_connections(
+    root: Path,
+    allowlist: frozenset[str] = DIRECT_PG_CONNECTION_ALLOWLIST,
+) -> list[str]:
+    """Retorna violações `arquivo:linha (padrão)` de conexão PostgreSQL direta em `src/` fora de `arkhe-sql`."""
+    violations: list[str] = []
+    for rs_path in sorted(root.rglob("*.rs")):
+        rel_parts = rs_path.relative_to(root).parts
+        if any(part in EXCLUDED_RUST_DIRS for part in rel_parts):
+            continue
+        if "src" not in rel_parts:
+            continue
+        if rs_path.name.endswith("_test.rs"):
+            continue
+        rel_posix = rs_path.relative_to(root).as_posix()
+        if rel_posix.startswith(ARKHE_SQL_SRC_PREFIX) or rel_posix in allowlist:
+            continue
+        source = _read_text_or_empty(rs_path)
+        if "PgPool" not in source and "PgConnectOptions" not in source:
+            continue
+        prod_source = _strip_line_comments(_strip_cfg_test_blocks(source))
+        file_hits: list[tuple[int, str]] = []
+        for label, pattern in _DIRECT_PG_CONNECTION_PATTERNS:
+            for match in pattern.finditer(prod_source):
+                line_no = prod_source[: match.start()].count("\n") + 1
+                file_hits.append((line_no, label))
+        for line_no, label in sorted(set(file_hits)):
+            violations.append(f"{rel_posix}:{line_no} ({label})")
+    return violations
+
+
 def run_audit(root: Path) -> dict[str, bool]:
     """Executa verificações estáticas canônicas sobre a raiz `root` do repositório."""
     checks: dict[str, bool] = {}
@@ -161,6 +233,7 @@ def run_audit(root: Path) -> dict[str, bool]:
         _read_text_or_empty(root / "docs/STATUS.md")
     )
     checks["hardened http egress clients"] = not audit_unhardened_http_clients(root)
+    checks["centralized sqlx pg connections"] = not audit_direct_pg_connections(root)
     return checks
 
 
@@ -186,6 +259,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         for violation in audit_unhardened_http_clients(args.root):
             print(
                 f"  VIOLATION reqwest Client::builder() sem .dns_resolver( ou .no_proxy(): {violation}"
+            )
+    if "centralized sqlx pg connections" in bad:
+        for violation in audit_direct_pg_connections(args.root):
+            print(
+                f"  VIOLATION conexão PostgreSQL direta fora de arkhe-sql (use arkhe_sql::pool): {violation}"
             )
     return 1 if bad else 0
 

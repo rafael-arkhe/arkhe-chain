@@ -1,12 +1,22 @@
 /**
- * Suíte dedicada de testes consumidores e adversariais para o Harness Playwright Real
- * (Chromium + Firefox) do Arkhe AGI Browser:
+ * Suíte E2E real (Playwright: Chromium + Firefox) para o Harness WebExtensions
+ * do Arkhe AGI Browser:
  *   browser/arkhe-agi-browser/playwright_webext_harness.mjs
  *
+ * Segregada do glob Node puro (`*.test.mjs`) para execução exclusiva no job
+ * `playwright-e2e` de `.github/workflows/ci.yml`. Os testes unitários de contrato
+ * sem browser residem em `playwright_webext_harness_contract.test.mjs`.
+ *
  * Execução:
+<<<<<<<< HEAD:browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.test.mjs
  *   node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.test.mjs
  *   ARKHE_HARNESS_BROWSERS=chromium node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.test.mjs
  *   ARKHE_HARNESS_BROWSERS=firefox node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.test.mjs
+========
+ *   node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
+ *   ARKHE_HARNESS_BROWSERS=chromium node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
+ *   ARKHE_HARNESS_BROWSERS=firefox node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
+>>>>>>>> origin/main:browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
  */
 
 import test from "node:test";
@@ -16,17 +26,11 @@ import os from "node:os";
 import path from "node:path";
 
 import {
-  HARNESS_CONTRACT_ID,
   HARNESS_SCHEMA_ID,
-  HARNESS_INVARIANT_IDS,
   HARNESS_REJECTION_CODES,
   BROWSER_COMPATIBILITY_STATUS,
   SUPPORTED_HARNESS_BROWSERS,
   HarnessEvidenceError,
-  HarnessExecutionError,
-  packageWebExtArtifacts,
-  evaluateNavigationDispatch,
-  validateNavigationScheme,
   runPlaywrightWebExtHarness,
   verifySignedBrowserEvidenceReceipt,
   promoteManifestCompatibilityFromReceipt,
@@ -39,89 +43,8 @@ const SELECTED_BROWSERS = (
   .map((s) => s.trim().toLowerCase())
   .filter(Boolean);
 
-test("1. Empacotamento WebExtensions MV3 (Chromium) e Gecko (Firefox) é determinístico e reproduzível", async () => {
-  const dir1 = mkdtempSync(path.join(os.tmpdir(), "arkhe-webext-repro-1-"));
-  const dir2 = mkdtempSync(path.join(os.tmpdir(), "arkhe-webext-repro-2-"));
-
-  try {
-    const pkg1 = await packageWebExtArtifacts({ buildDir: dir1 });
-    const pkg2 = await packageWebExtArtifacts({ buildDir: dir2 });
-
-    assert.equal(pkg1.contract_id, HARNESS_CONTRACT_ID);
-    assert.equal(
-      pkg1.artifacts.chromium.bundle_sha256,
-      pkg2.artifacts.chromium.bundle_sha256,
-      "Build Chromium MV3 deve ser byte-a-byte reproduzível",
-    );
-    assert.equal(
-      pkg1.artifacts.firefox.bundle_sha256,
-      pkg2.artifacts.firefox.bundle_sha256,
-      "Build Firefox Gecko deve ser byte-a-byte reproduzível",
-    );
-    assert.deepEqual(
-      pkg1.artifacts.chromium.files,
-      pkg2.artifacts.chromium.files,
-    );
-    assert.deepEqual(pkg1.artifacts.firefox.files, pkg2.artifacts.firefox.files);
-
-    // Status inicial antes de teste real é estritamente SUPPORTED_BY_DOCUMENTATION
-    assert.equal(
-      pkg1.artifacts.chromium.manifest.x_arkhe_metadata.compatibility_status,
-      BROWSER_COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION,
-    );
-    assert.equal(
-      pkg1.artifacts.firefox.manifest.x_arkhe_metadata.compatibility_status,
-      BROWSER_COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION,
-    );
-    assert.equal(
-      pkg1.artifacts.firefox.manifest.browser_specific_settings.gecko.id,
-      "arkhe-agi-browser@arkhe.network",
-    );
-  } finally {
-    rmSync(dir1, { recursive: true, force: true });
-    rmSync(dir2, { recursive: true, force: true });
-  }
-});
-
-test("2. Guardas fail-closed de navegação rejeitam drift de navigation_generation e esquemas javascript:/data:", () => {
-  const driftDecision = evaluateNavigationDispatch(
-    {
-      approved_origin: "http://127.0.0.1:4100",
-      approved_navigation_generation: 1,
-    },
-    {
-      current_origin: "http://127.0.0.1:4200",
-      current_navigation_generation: 2,
-    },
-  );
-  assert.equal(driftDecision.allowed, false);
-  assert.equal(
-    driftDecision.code,
-    HARNESS_REJECTION_CODES.NAVIGATION_GENERATION_DRIFT,
-  );
-  assert.deepEqual(driftDecision.invariants, [
-    HARNESS_INVARIANT_IDS.AB_I03,
-    HARNESS_INVARIANT_IDS.AB_I22,
-  ]);
-
-  for (const forbiddenUrl of [
-    "javascript:alert(1)",
-    "  JaVaScRiPt:void(0)",
-    "data:text/html,<script>alert(1)</script>",
-    "vbscript:msgbox(1)",
-    "file:///etc/passwd",
-  ]) {
-    const schemeDecision = validateNavigationScheme(forbiddenUrl);
-    assert.equal(schemeDecision.allowed, false);
-    assert.equal(schemeDecision.code, HARNESS_REJECTION_CODES.FORBIDDEN_SCHEME);
-  }
-
-  const allowedDecision = validateNavigationScheme("https://arkhe.computer/");
-  assert.equal(allowedDecision.allowed, true);
-});
-
 test(
-  `3. Harness Playwright real (${SELECTED_BROWSERS.join(" + ")}) valida Fixtures 1–4, emite recibo assinado Ed25519 e promove exclusivamente navegadores executados`,
+  `1. Harness Playwright real (${SELECTED_BROWSERS.join(" + ")}) valida Fixtures 1–4, emite recibo assinado Ed25519 e promove exclusivamente navegadores executados`,
   async () => {
     const buildDir = mkdtempSync(path.join(os.tmpdir(), "arkhe-webext-live-"));
     try {
@@ -320,17 +243,3 @@ test(
     }
   },
 );
-
-test("4. Adversarial: harness rejeita fail-closed tentativa de executar navegador não suportado (edge/opera)", async () => {
-  await assert.rejects(
-    () => runPlaywrightWebExtHarness({ browsers: ["edge"] }),
-    (err) => {
-      assert.ok(err instanceof HarnessExecutionError);
-      assert.equal(
-        err.code,
-        HARNESS_REJECTION_CODES.UNVERIFIED_BROWSER_PROMOTION,
-      );
-      return true;
-    },
-  );
-});

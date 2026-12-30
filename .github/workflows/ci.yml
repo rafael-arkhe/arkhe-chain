@@ -355,7 +355,7 @@ jobs:
         if: matrix.browser == 'chromium' || matrix.browser == 'firefox'
         env:
           ARKHE_HARNESS_BROWSERS: ${{ matrix.browser }}
-        run: python scripts/record_gate.py playwright-webext-harness-${{ matrix.browser }} -- node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.test.mjs
+        run: python scripts/record_gate.py playwright-webext-harness-${{ matrix.browser }} -- node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
       - name: Run Arkhe AGI Browser Chromium MV3 E2E harness (${{ matrix.browser }})
         if: matrix.browser == 'chromium'
         run: python scripts/record_gate.py chromium-mv3-e2e-harness-${{ matrix.browser }} -- node --test browser/arkhe-agi-browser/tests/chromium_mv3_e2e_harness.playwright.test.mjs

@@ -237,7 +237,7 @@ class WorkflowManifestsAuditTests(unittest.TestCase):
             if isinstance(step, dict) and step.get("run")
         )
         self.assertIn(
-            "browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.test.mjs",
+            "browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs",
             pw_runs,
         )
         self.assertIn(
