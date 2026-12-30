@@ -782,6 +782,40 @@ class CausalAnalyzer:
                     return True
         return False
 
+    @staticmethod
+    def detect_collider_bias(
+        graph: CausalGraph,
+        treatment: str,
+        outcome: str,
+        adjustment_set: frozenset[str],
+        *,
+        open_paths: Sequence[tuple[str, ...]] | None = None,
+    ) -> tuple[str, ...]:
+        """Retorna colisores em caminhos backdoor abertos pelo condicionamento (M-bias)."""
+        if not adjustment_set:
+            return ()
+        paths = (
+            tuple(open_paths)
+            if open_paths is not None
+            else tuple(
+                path
+                for path in graph.backdoor_paths(treatment, outcome)
+                if not CausalAnalyzer._is_path_blocked(graph, path, adjustment_set)
+            )
+        )
+        edges = graph.edges
+        opened_colliders: list[str] = []
+        for path in paths:
+            if len(path) < 3:
+                continue
+            for idx in range(1, len(path) - 1):
+                left, mid, right = path[idx - 1], path[idx], path[idx + 1]
+                if (left, mid) in edges and (right, mid) in edges:
+                    mid_and_desc = graph.descendants(mid) | {mid}
+                    if not adjustment_set.isdisjoint(mid_and_desc):
+                        opened_colliders.append(mid)
+        return tuple(dict.fromkeys(opened_colliders))
+
     def analyze(self, graph: CausalGraph, query: CausalQuery) -> CausalAnalysisResult:
         treatment = query.treatment
         outcome = query.outcome
@@ -841,9 +875,22 @@ class CausalAnalyzer:
             )
 
         if open_paths:
+            opened_colliders = self.detect_collider_bias(
+                graph,
+                treatment,
+                outcome,
+                query.adjustment_set,
+                open_paths=open_paths,
+            )
             formatted_paths = "; ".join(" - ".join(p) for p in open_paths)
+            if opened_colliders:
+                raise CausalConflationError(
+                    f"Conflação causal bloqueada fail-closed (collider_bias, RC-M07): "
+                    f"condicionar em colisor(es) {list(opened_colliders)} abriu caminho(s) "
+                    f"backdoor espúrio(s) entre {treatment} e {outcome}: {formatted_paths}."
+                )
             raise CausalConflationError(
-                f"Conflação causal bloqueada fail-closed (RC-I07): P({outcome}|{treatment}) "
+                f"Conflação causal bloqueada fail-closed (RC-M07): P({outcome}|{treatment}) "
                 f"não identifica P({outcome}|do({treatment})) devido a caminho(s) backdoor "
                 f"aberto(s): {formatted_paths}."
             )

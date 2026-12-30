@@ -631,6 +631,51 @@ impl WardenGate for WardenIpcJobGate {
     }
 }
 
+/// Adaptador `WardenGate` encapsulado por dispatch dinâmico (`Box<dyn WardenGate>`) para permitir
+/// acoplamento de [`SidecarJobProtocolEngine`] no [`crate::SidecarServer`] independentemente do
+/// backend (`WardenIpcJobGate`, `SqliteWardenJobGate` ou testes dedicados).
+pub struct BoxedWardenGate(Box<dyn WardenGate>);
+
+impl BoxedWardenGate {
+    /// Envolve qualquer implementação `WardenGate + 'static` em um `BoxedWardenGate`.
+    pub fn new<W: WardenGate + 'static>(gate: W) -> Self {
+        Self(Box::new(gate))
+    }
+}
+
+impl WardenGate for BoxedWardenGate {
+    fn check_warden_allowance(
+        &self,
+        grant_id: &str,
+        principal: &str,
+        action: &str,
+        scope: &str,
+        now_unix: u64,
+    ) -> Result<(), JobProtocolError> {
+        self.0
+            .check_warden_allowance(grant_id, principal, action, scope, now_unix)
+    }
+
+    fn persist_token_revocation(
+        &self,
+        token_id: &str,
+        principal: &str,
+        reason: &str,
+        now_unix: u64,
+    ) -> Result<RevokedTokenRecord, JobProtocolError> {
+        self.0
+            .persist_token_revocation(token_id, principal, reason, now_unix)
+    }
+
+    fn is_token_revoked(&self, token_id: &str) -> Result<bool, JobProtocolError> {
+        self.0.is_token_revoked(token_id)
+    }
+
+    fn engage_warden_halt(&self, reason: &str) -> Result<(), JobProtocolError> {
+        self.0.engage_warden_halt(reason)
+    }
+}
+
 /// Alias ergonômico do motor `ARKHE-JOB-PROTOCOL-v0.1` acoplado ao `governance-sidecar`.
 pub type SidecarJobProtocolEngine<W> = JobProtocolEngine<
     AllowlistAddressChecker,
@@ -638,6 +683,10 @@ pub type SidecarJobProtocolEngine<W> = JobProtocolEngine<
     Ed25519JobProtocolCrypto,
     Ed25519JobProtocolCrypto,
 >;
+
+/// Alias concreto do motor `ARKHE-JOB-PROTOCOL-v0.1` respaldado por [`BoxedWardenGate`] para uso
+/// direto no [`crate::SidecarServer`] e no binário `governance-sidecar`.
+pub type BoxedSidecarJobProtocolEngine = SidecarJobProtocolEngine<BoxedWardenGate>;
 
 /// Constrói um [`SidecarJobProtocolEngine`] com o mesmo conjunto de chaves Ed25519 para emissão
 /// de `CallToken` e verificação independente de `JobReceipt`/`WorkerTerminationProof`.

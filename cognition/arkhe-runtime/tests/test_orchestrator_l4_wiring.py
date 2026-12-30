@@ -5159,3 +5159,148 @@ def test_asm_retro_reweight_rejects_non_finite_and_bool_weight_delta():
     assert gate_calls == []
     assert len(cycle.asm_rejection_events) == len(invalid_deltas)
     assert all(ev["reason"] == "ASM_INVALID_WEIGHT_DELTA" for ev in cycle.asm_rejection_events)
+
+
+def test_asm_retro_reweight_rejects_non_finite_and_bool_weight_delta_fail_closed():
+    from arkhe_runtime.operational_governance import ASM_ACTION_SCOPE, AsmSlotCandidateAct
+
+    valid_digest = "a" * 64
+    bad_deltas = (float("nan"), float("inf"), float("-inf"), True, False)
+
+    # 1. Contrato AsmSlotCandidateAct rejeita NaN, ±Inf e bool em __post_init__ e build()
+    for bad in bad_deltas:
+        with pytest.raises(ValueError):
+            AsmSlotCandidateAct(
+                op="ASM_RETRO_REWEIGHT",
+                target_slot_id="wm-slot-reweight-1",
+                proposal_digest_jcs=valid_digest,
+                rationale_tau="tau:reweight_guard",
+                weight_delta=bad,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError):
+            AsmSlotCandidateAct.build(
+                op="ASM_RETRO_REWEIGHT",
+                target_slot_id="wm-slot-reweight-1",
+                rationale_tau="tau:reweight_guard",
+                weight_delta=bad,  # type: ignore[arg-type]
+            )
+
+    # 2. Defesa em profundidade no orquestrador: ASM_RETRO_REWEIGHT nunca promove
+    # relevance_score para 1.0 quando weight_delta ou existing_slot.relevance_score é NaN/±Inf/bool.
+    cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    cycle.asm_controller.retain_with_uncertainty(
+        "wm-slot-reweight-1",
+        "digest-reweight-1",
+        uncertainty=0.1,
+        relevance_score=0.4,
+        provenance_refs=("test:reweight-1",),
+    )
+
+    class _BypassedAct:
+        def __init__(self, weight_delta: object) -> None:
+            self.op = "ASM_RETRO_REWEIGHT"
+            self.target_slot_id = "wm-slot-reweight-1"
+            self.proposal_digest_jcs = valid_digest
+            self.rationale_tau = "tau:reweight_bypass"
+            self.action_scope = ASM_ACTION_SCOPE
+            self.weight_delta = weight_delta
+            self.compressed_summary = None
+
+        def compute_proposal_digest_jcs(self) -> str:
+            return valid_digest
+
+    for bad in bad_deltas:
+        applied, receipt, _ = cycle.apply_asm_transition(_BypassedAct(bad))  # type: ignore[arg-type]
+        assert applied is False
+        assert receipt.verdict == "DENY"
+        slot = cycle.asm_controller.get_slot("wm-slot-reweight-1")
+        assert slot is not None
+        assert slot.relevance_score == pytest.approx(0.4)
+        assert slot.relevance_score != 1.0
+
+    # Slot corrompido com relevance_score não finito ou bool também falha fechado
+    valid_act = AsmSlotCandidateAct.build(
+        op="ASM_RETRO_REWEIGHT",
+        target_slot_id="wm-slot-reweight-1",
+        rationale_tau="tau:reweight_valid",
+        weight_delta=0.1,
+    )
+    for bad_rel in (float("nan"), float("inf"), float("-inf"), True, False):
+        slot = cycle.asm_controller.get_slot("wm-slot-reweight-1")
+        assert slot is not None
+        object.__setattr__(slot, "relevance_score", bad_rel)
+        applied, receipt, _ = cycle.apply_asm_transition(valid_act)
+        assert applied is False
+        assert receipt.verdict == "DENY"
+        current = cycle.asm_controller.get_slot("wm-slot-reweight-1")
+        assert current is not None
+        if isinstance(bad_rel, bool):
+            assert current.relevance_score is bad_rel
+        else:
+            assert current.relevance_score != 1.0
+
+
+def test_intrinsic_driver_and_subgoal_from_dict_reject_non_finite_bool_and_negative_vetoes():
+    from arkhe_runtime.driver import EndogenousSubgoalProposal, IntrinsicDriver
+
+    driver = IntrinsicDriver()
+    bad_scalars = (float("nan"), float("inf"), float("-inf"), True, False)
+
+    for bad in bad_scalars:
+        with pytest.raises(ValueError):
+            driver._compute_deficit_scores(
+                anchor="CRITICAL_STRESS",
+                arousal=bad,  # type: ignore[arg-type]
+                prediction_error=0.2,
+                sensory_energy=0.2,
+                recent_vetoes=0,
+            )
+        with pytest.raises(ValueError):
+            driver.propose("CRITICAL_STRESS", bad, 0.2, 0.2, 0)  # type: ignore[arg-type]
+
+        with pytest.raises(ValueError):
+            driver._compute_deficit_scores(
+                anchor="NOMINAL_ACTIVE",
+                arousal=0.3,
+                prediction_error=bad,  # type: ignore[arg-type]
+                sensory_energy=0.2,
+                recent_vetoes=0,
+            )
+        with pytest.raises(ValueError):
+            driver.propose("NOMINAL_ACTIVE", 0.3, bad, 0.2, 0)  # type: ignore[arg-type]
+
+        with pytest.raises(ValueError):
+            driver._compute_deficit_scores(
+                anchor="NOMINAL_ACTIVE",
+                arousal=0.3,
+                prediction_error=0.2,
+                sensory_energy=bad,  # type: ignore[arg-type]
+                recent_vetoes=0,
+            )
+        with pytest.raises(ValueError):
+            driver.propose("NOMINAL_ACTIVE", 0.3, 0.2, bad, 0)  # type: ignore[arg-type]
+
+    for bad_vetoes in (-1, -10, True, False, 1.5, float("nan")):
+        with pytest.raises(ValueError):
+            driver._compute_deficit_scores(
+                anchor="NOMINAL_ACTIVE",
+                arousal=0.3,
+                prediction_error=0.2,
+                sensory_energy=0.2,
+                recent_vetoes=bad_vetoes,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError):
+            driver.propose("NOMINAL_ACTIVE", 0.3, 0.2, 0.2, bad_vetoes)  # type: ignore[arg-type]
+
+    valid_proposal = driver.propose("NOMINAL_ACTIVE", 0.3, 0.2, 0.2, 0)["subgoal_proposal"]
+    for field in ("urgency", "step_budget", "expected_value"):
+        for bad_bool in (True, False):
+            bad_dict = dict(valid_proposal)
+            bad_dict[field] = bad_bool
+            with pytest.raises(ValueError):
+                EndogenousSubgoalProposal.from_dict(bad_dict)

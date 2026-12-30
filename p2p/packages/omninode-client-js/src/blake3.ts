@@ -171,7 +171,7 @@ function chunkOutput(
   chunkLen: number,
   chunkCounter: number
 ): OutputNode {
-  let cv = new Uint32Array(IV);
+  let cv: Uint32Array = new Uint32Array(IV);
   const blocks = Math.max(1, Math.ceil(chunkLen / BLOCK_LEN));
   for (let b = 0; b < blocks; b += 1) {
     const start = b * BLOCK_LEN;

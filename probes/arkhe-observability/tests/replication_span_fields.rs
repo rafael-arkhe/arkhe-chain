@@ -337,3 +337,86 @@ fn pol_g1_snapshot_rejects_unlisted_region_or_out_of_range_bps() {
         "setor rejeitado não pode vazar para métricas Prometheus"
     );
 }
+
+#[test]
+fn pol_g1_rejects_zero_bps_share_and_zero_snapshot_metrics() {
+    use arkhe_observability::{
+        compute_pol_g1_hhi_bps, record_pol_g1_snapshot, PolG1MetricSnapshot, PolG1ValidationError,
+        POL_G1_HHI_BPS_METRIC, POL_G1_SNAPSHOT_REJECTIONS_TOTAL_METRIC,
+        POL_G1_TOP_SHARE_BPS_METRIC,
+    };
+
+    // Participação zerada (0 bps) deve falhar fechado em compute_pol_g1_hhi_bps.
+    assert_eq!(
+        compute_pol_g1_hhi_bps(&[10_000, 0]),
+        Err(PolG1ValidationError::OutOfRangeBps {
+            field: "shares_bps",
+            value: 0,
+        })
+    );
+
+    let base_valid = PolG1MetricSnapshot {
+        region: "BR".to_string(),
+        sector: "CNAE-6201".to_string(),
+        market_hhi_bps: 3_800,
+        compute_hhi_bps: 5_800,
+        data_hhi_bps: 3_600,
+        bargaining_power_hhi_bps: 5_200,
+        market_top_share_bps: 5_000,
+        compute_top_share_bps: 7_000,
+        data_top_share_bps: 4_000,
+        bargaining_power_top_share_bps: 6_000,
+    };
+
+    let service = "arkhe-pol-g1-zero-bps-svc";
+
+    let mut zero_hhi_snapshot = base_valid.clone();
+    zero_hhi_snapshot.market_hhi_bps = 0;
+    assert_eq!(
+        record_pol_g1_snapshot(service, &zero_hhi_snapshot),
+        Err(PolG1ValidationError::OutOfRangeBps {
+            field: "market_hhi_bps",
+            value: 0,
+        })
+    );
+
+    let mut zero_top_share_snapshot = base_valid;
+    zero_top_share_snapshot.compute_top_share_bps = 0;
+    assert_eq!(
+        record_pol_g1_snapshot(service, &zero_top_share_snapshot),
+        Err(PolG1ValidationError::OutOfRangeBps {
+            field: "compute_top_share_bps",
+            value: 0,
+        })
+    );
+
+    let metrics_text = render_metrics();
+    let rejection_line = metrics_text
+        .lines()
+        .find(|line| {
+            line.starts_with(POL_G1_SNAPSHOT_REJECTIONS_TOTAL_METRIC)
+                && line.contains(&format!("service=\"{service}\""))
+                && line.contains("reason=\"out_of_range_bps\"")
+        })
+        .expect("rejeições por 0 bps devem incrementar arkhe_pol_g1_snapshot_rejections_total com reason=\"out_of_range_bps\"");
+    let rejection_count: u64 = rejection_line
+        .split_whitespace()
+        .last()
+        .expect("linha Prometheus deve conter valor numérico")
+        .parse()
+        .expect("contador de rejeições deve ser inteiro");
+    assert!(
+        rejection_count >= 2,
+        "esperava ao menos 2 rejeições por 0 bps, obtido {rejection_count}"
+    );
+
+    // Nenhuma série zerada de HHI ou top_share pode ser emitida para o serviço rejeitado.
+    assert!(
+        !metrics_text.lines().any(|line| {
+            (line.starts_with(POL_G1_HHI_BPS_METRIC)
+                || line.starts_with(POL_G1_TOP_SHARE_BPS_METRIC))
+                && line.contains(&format!("service=\"{service}\""))
+        }),
+        "snapshots rejeitados com 0 bps não podem emitir séries no Prometheus"
+    );
+}

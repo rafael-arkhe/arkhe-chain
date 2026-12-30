@@ -634,6 +634,123 @@ class CognitiveHardeningTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     planner._rollout_continuation(CRITICAL, 0.8, horizon=2, discount=bad)
 
+    def test_affective_controller_rejects_non_finite_and_bool_preserving_state(self):
+        from arkhe_runtime.affect import AffectiveController
+
+        controller = AffectiveController()
+        controller.update("NOMINAL_ACTIVE", 0.25, 0.1, 0.5)
+
+        def _state_bits(ctrl: AffectiveController) -> tuple[bytes, bytes, bytes]:
+            return (
+                struct.pack("!d", ctrl.valence),
+                struct.pack("!d", ctrl.arousal),
+                struct.pack("!d", ctrl.curiosity),
+            )
+
+        before = _state_bits(controller)
+        bad_scalars = (float("nan"), float("inf"), float("-inf"), True, False)
+
+        for bad in bad_scalars:
+            with self.subTest(param="prediction_error", bad=bad):
+                with self.assertRaises(ValueError):
+                    controller.update("NOMINAL_ACTIVE", bad, 0.1, 0.5)
+                self.assertEqual(_state_bits(controller), before)
+
+            with self.subTest(param="ethics_penalty", bad=bad):
+                with self.assertRaises(ValueError):
+                    controller.update("NOMINAL_ACTIVE", 0.25, bad, 0.5)
+                self.assertEqual(_state_bits(controller), before)
+
+            with self.subTest(param="goal_progress", bad=bad):
+                with self.assertRaises(ValueError):
+                    controller.update("NOMINAL_ACTIVE", 0.25, 0.1, bad)
+                self.assertEqual(_state_bits(controller), before)
+
+    def test_transition_model_and_curiosity_reject_invalid_lr_and_non_finite_vectors_atomically(
+        self,
+    ):
+        for bad_lr in (0.0, -0.1, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(fn="LatentTransitionModel.__init__", bad_lr=bad_lr):
+                with self.assertRaises(ValueError):
+                    LatentTransitionModel(dim=2, seed=100, lr=bad_lr)
+
+        model = LatentTransitionModel(dim=2, seed=100, lr=0.15)
+        valid_vec = np.array([0.6, 0.8], dtype=float)
+        valid_embed = np.array([0.2, -0.3], dtype=float)
+        bad_vectors = (
+            np.array([float("nan"), 0.5], dtype=float),
+            np.array([float("inf"), 0.5], dtype=float),
+            np.array([float("-inf"), 0.5], dtype=float),
+            np.array([True, False], dtype=bool),
+            [True, 0.5],
+        )
+
+        t_before = model.T.copy()
+        b_before = model.B.copy()
+
+        for bad_vec in bad_vectors:
+            with self.subTest(fn="predict_raw_latent", bad_vec=bad_vec):
+                with self.assertRaises(ValueError):
+                    model.predict_raw(bad_vec, action_embedding=valid_embed)
+            with self.subTest(fn="predict_raw_embed", bad_vec=bad_vec):
+                with self.assertRaises(ValueError):
+                    model.predict_raw(valid_vec, action_embedding=bad_vec)
+            with self.subTest(fn="predict_latent", bad_vec=bad_vec):
+                with self.assertRaises(ValueError):
+                    model.predict(bad_vec, action_embedding=valid_embed)
+            with self.subTest(fn="predict_embed", bad_vec=bad_vec):
+                with self.assertRaises(ValueError):
+                    model.predict(valid_vec, action_embedding=bad_vec)
+            with self.subTest(fn="learn_previous", bad_vec=bad_vec):
+                with self.assertRaises(ValueError):
+                    model.learn(bad_vec, valid_vec, action_embedding=valid_embed)
+                self.assertTrue(np.array_equal(model.T, t_before))
+                self.assertTrue(np.array_equal(model.B, b_before))
+            with self.subTest(fn="learn_actual", bad_vec=bad_vec):
+                with self.assertRaises(ValueError):
+                    model.learn(valid_vec, bad_vec, action_embedding=valid_embed)
+                self.assertTrue(np.array_equal(model.T, t_before))
+                self.assertTrue(np.array_equal(model.B, b_before))
+            with self.subTest(fn="learn_embed", bad_vec=bad_vec):
+                with self.assertRaises(ValueError):
+                    model.learn(valid_vec, valid_vec, action_embedding=bad_vec)
+                self.assertTrue(np.array_equal(model.T, t_before))
+                self.assertTrue(np.array_equal(model.B, b_before))
+
+        curiosity = DisagreementCuriosity(dim=2)
+        fast_t_before = curiosity.fast.T.copy()
+        fast_b_before = curiosity.fast.B.copy()
+        slow_t_before = curiosity.slow.T.copy()
+        slow_b_before = curiosity.slow.B.copy()
+
+        for bad_vec in bad_vectors:
+            with self.subTest(fn="disagreement_previous", bad_vec=bad_vec):
+                with self.assertRaises(ValueError):
+                    curiosity.disagreement(bad_vec, valid_vec, action="SCALE_UP_RESOURCES")
+            with self.subTest(fn="disagreement_actual", bad_vec=bad_vec):
+                with self.assertRaises(ValueError):
+                    curiosity.disagreement(valid_vec, bad_vec, action="SCALE_UP_RESOURCES")
+            with self.subTest(fn="bonus_known_action", bad_vec=bad_vec):
+                with self.assertRaises(ValueError):
+                    curiosity.bonus(bad_vec, action="SCALE_UP_RESOURCES")
+            with self.subTest(fn="bonus_unknown_action", bad_vec=bad_vec):
+                with self.assertRaises(ValueError):
+                    curiosity.bonus(bad_vec, action="UNKNOWN_ACTION")
+            with self.subTest(fn="curiosity_learn_previous", bad_vec=bad_vec):
+                with self.assertRaises(ValueError):
+                    curiosity.learn(bad_vec, valid_vec, action="SCALE_UP_RESOURCES")
+                self.assertTrue(np.array_equal(curiosity.fast.T, fast_t_before))
+                self.assertTrue(np.array_equal(curiosity.fast.B, fast_b_before))
+                self.assertTrue(np.array_equal(curiosity.slow.T, slow_t_before))
+                self.assertTrue(np.array_equal(curiosity.slow.B, slow_b_before))
+            with self.subTest(fn="curiosity_learn_actual", bad_vec=bad_vec):
+                with self.assertRaises(ValueError):
+                    curiosity.learn(valid_vec, bad_vec, action="SCALE_UP_RESOURCES")
+                self.assertTrue(np.array_equal(curiosity.fast.T, fast_t_before))
+                self.assertTrue(np.array_equal(curiosity.fast.B, fast_b_before))
+                self.assertTrue(np.array_equal(curiosity.slow.T, slow_t_before))
+                self.assertTrue(np.array_equal(curiosity.slow.B, slow_b_before))
+
     def test_transition_model_rejects_non_finite_and_bool_atomically(self):
         model = LatentTransitionModel(dim=2, seed=100, lr=0.25)
         valid_prev = np.array([0.6, 0.8], dtype=float)
