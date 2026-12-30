@@ -19,7 +19,6 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 
 import {
-  AbscRuntimeTransitionAdapter,
   ArkheAgiBrowserRuntime,
   IndependentEvaluationHarness,
   PIPELINE_STAGES,
@@ -645,7 +644,7 @@ test("E2E-07 (ADR-032 Scope Freeze): runtime bloqueia fail-closed nativeMessagin
   }
 });
 
-test("E2E-07 (Consumidor ABSC-I29/I30): crash pós-INTENT_DURABLE/DISPATCHED reconcilia para UNCONFIRMED e bloqueia blind retry no ArkheAgiBrowserRuntime", async () => {
+test("E2E-07B (Consumidor ABSC-I29/I30): crash pós-INTENT_DURABLE/DISPATCHED reconcilia para UNCONFIRMED e bloqueia blind retry no ArkheAgiBrowserRuntime", async () => {
   const runtime = createRuntime();
   runtime.policyEngine.registerRule({
     id: "rule_allow_submit_crash",
@@ -1058,11 +1057,12 @@ test("E2E-12 (absc_strict fail-closed na inicialização): exige AbscCapabilityG
     (err) => err instanceof AbscCapabilityError && err.code === ABSC_ERROR_CODES.ABSC_INVALID_SCHEMA,
   );
 
-  // Runtime padrão já acopla Mv3RecoveryCoordinator nativamente sem ativar o adaptador estrito
+  // Runtime padrão já opera na trilha unificada ABSC TLV-27 + Mv3RecoveryCoordinator
   const defaultRuntime = createRuntime();
   assert.equal(defaultRuntime.abscStrict, false);
   assert.equal(defaultRuntime.getMetrics().absc_strict, false);
-  assert.equal(defaultRuntime.getMetrics().absc_adapter_active, false);
+  assert.equal(defaultRuntime.getMetrics().absc_unified, true);
+  assert.ok(defaultRuntime.platformCapabilityRegistry instanceof PlatformCapabilityRegistry);
   const rec = defaultRuntime.reconcileAfterCrash();
   assert.deepEqual(rec.unconfirmed, []);
   assert.deepEqual(rec.cancelled_before_dispatch, []);
@@ -1071,10 +1071,13 @@ test("E2E-12 (absc_strict fail-closed na inicialização): exige AbscCapabilityG
 test("E2E-13 (absc_strict: true fluxo feliz): valida Capability ABSC-CAPABILITY-C14N-1 (27 campos TLV Ed25519), persiste INTENT_DURABLE no IndexedDB e mantém EffectLedger íntegro", async () => {
   const { runtime, journal } = createAbscStrictRuntime();
 
-  assert.ok(runtime.abscTransitionAdapter instanceof AbscRuntimeTransitionAdapter);
+  assert.ok(runtime.abscCapabilityGate instanceof AbscCapabilityGate);
+  assert.ok(runtime.mv3RecoveryCoordinator instanceof Mv3RecoveryCoordinator);
+  assert.ok(runtime.credentialBroker instanceof CredentialBroker);
+  assert.ok(runtime.platformCapabilityRegistry instanceof PlatformCapabilityRegistry);
   assert.equal(runtime.abscStrict, true);
   assert.equal(runtime.getMetrics().absc_strict, true);
-  assert.equal(runtime.getMetrics().absc_adapter_active, true);
+  assert.equal(runtime.getMetrics().absc_unified, true);
 
   runtime.policyEngine.registerRule({
     id: "rule_absc_strict_approve",
