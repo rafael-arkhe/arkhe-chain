@@ -1,0 +1,13 @@
+[package]
+name = "arkhe-sql-pool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Configuração folha de pool PostgreSQL e guarda fail-closed ARKHE_ENV vs DATABASE_URL compatível com PgBouncer em transaction pooling."
+
+[dependencies]
+sqlx.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

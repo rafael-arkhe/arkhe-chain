@@ -126,43 +126,28 @@ impl EtherCatHardwareEStopAdapter {
     /// In production builds (`--no-default-features`), defaults to [`FailClosedFsoePlcBridge`]
     /// until a certified physical FSoE Safety PLC bridge is injected via [`Self::with_fsoe_bridge`].
     pub fn new() -> Self {
-        #[cfg(any(test, feature = "sim-test-only"))]
-        {
-            Self::new_at_us(0)
-        }
-        #[cfg(not(any(test, feature = "sim-test-only")))]
-        {
-            let plc_key = [0x42u8; 32];
-            let bridge: Arc<dyn FsoePlcBridge + Send + Sync> = Arc::new(FailClosedFsoePlcBridge);
-            let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
-            let quick_stop_driver = EtherCatPreemptionDriver::with_fsoe_bridge(
-                Arc::clone(&bridge),
-                SafeStopMode::QuickStop,
-            );
-            let sto_driver = EtherCatPreemptionDriver::with_fsoe_bridge(
-                Arc::clone(&bridge),
-                SafeStopMode::SafeTorqueOff,
-            );
-            Self {
-                quick_stop_driver,
-                sto_driver,
-                fsoe_bridge: bridge,
-                safety_layer: layer,
-                quick_stop_count: Arc::new(AtomicU64::new(0)),
-                sto_count: Arc::new(AtomicU64::new(0)),
-            }
-        }
+        Self::new_at_us(0)
     }
 
-    /// Cria um adaptador simulado com o timestamp inicial do [`SimulatedFsoePlcBridge`]
-    /// alinhado a `initial_timestamp_us` (em microssegundos).
+    /// Cria um adaptador respaldado pela ponte FSoE PLC com timestamp inicial (em microssegundos)
+    /// alinhado ao relógio monotônico do motor quando compilado em testes ou com `sim-test-only`.
     ///
-    /// Disponível apenas em testes ou com a feature `sim-test-only`.
-    #[cfg(any(test, feature = "sim-test-only"))]
+    /// Em builds de produção (`--no-default-features`), mantém [`FailClosedFsoePlcBridge`]
+    /// estritamente fail-closed até injeção explícita via [`Self::with_fsoe_bridge`].
     pub fn new_at_us(initial_timestamp_us: u64) -> Self {
         let plc_key = [0x42u8; 32];
-        let sim = Arc::new(SimulatedFsoePlcBridge::new(plc_key, initial_timestamp_us));
-        let bridge: Arc<dyn FsoePlcBridge + Send + Sync> = sim.clone();
+        #[cfg(any(test, feature = "sim-test-only"))]
+        let (bridge, sim_bridge): (
+            Arc<dyn FsoePlcBridge + Send + Sync>,
+            Option<Arc<SimulatedFsoePlcBridge>>,
+        ) = {
+            let sim = Arc::new(SimulatedFsoePlcBridge::new(plc_key, initial_timestamp_us));
+            (sim.clone(), Some(sim))
+        };
+        #[cfg(not(any(test, feature = "sim-test-only")))]
+        let _ = initial_timestamp_us;
+        #[cfg(not(any(test, feature = "sim-test-only")))]
+        let bridge: Arc<dyn FsoePlcBridge + Send + Sync> = Arc::new(FailClosedFsoePlcBridge);
         let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
         let quick_stop_driver = EtherCatPreemptionDriver::with_fsoe_bridge(
             Arc::clone(&bridge),
@@ -176,7 +161,8 @@ impl EtherCatHardwareEStopAdapter {
             quick_stop_driver,
             sto_driver,
             fsoe_bridge: bridge,
-            sim_bridge: Some(sim),
+            #[cfg(any(test, feature = "sim-test-only"))]
+            sim_bridge,
             safety_layer: layer,
             quick_stop_count: Arc::new(AtomicU64::new(0)),
             sto_count: Arc::new(AtomicU64::new(0)),
@@ -266,12 +252,6 @@ impl HardwareEStopDriver for EtherCatHardwareEStopAdapter {
         if !ack.confirmed || ack.command != cmd {
             return Err(format!("fsoe_ack_not_confirmed:{cmd:?}"));
         }
-        #[cfg(any(test, feature = "sim-test-only"))]
-        if let Some(ref sim) = self.sim_bridge {
-            sim.update_frame_with(true, |frame| {
-                frame.sbc_brake = ack.sbc_brake;
-            });
-        }
         match mode {
             HardwareStopCommand::QuickStop => {
                 self.quick_stop_count.fetch_add(1, Ordering::AcqRel);
@@ -279,6 +259,15 @@ impl HardwareEStopDriver for EtherCatHardwareEStopAdapter {
             HardwareStopCommand::SafeTorqueOff => {
                 self.sto_count.fetch_add(1, Ordering::AcqRel);
             }
+        }
+        #[cfg(any(test, feature = "sim-test-only"))]
+        if let Some(ref sim) = self.sim_bridge {
+            sim.update_frame_with(true, |frame| {
+                frame.sbc_brake = ack.sbc_brake;
+                for joint in &mut frame.joints {
+                    joint.velocity_radps = 0.0;
+                }
+            });
         }
         Ok(())
     }

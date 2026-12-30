@@ -345,9 +345,9 @@ pub async fn load_fenced_journal_state(
 /// Retorna a configuração canônica de pool PostgreSQL do journal de retomada,
 /// aplicando `statement_cache_capacity(0)` (compatível com PgBouncer em `poolMode: transaction`),
 /// `max_connections(2)`, `acquire_timeout(5s)` e guarda fail-closed `ARKHE_ENV` vs `DATABASE_URL`
-/// via `arkhe-sql`.
-pub fn journal_pool_config() -> arkhe_sql::pool::PgPoolConfig {
-    arkhe_sql::pool::PgPoolConfig::from_env_or_defaults(2, Duration::from_secs(5))
+/// via `arkhe-sql-pool`.
+pub fn journal_pool_config() -> arkhe_sql_pool::PgPoolConfig {
+    arkhe_sql_pool::PgPoolConfig::from_env_or_defaults(2, Duration::from_secs(5))
         .with_statement_cache_capacity(0)
 }
 
@@ -355,7 +355,7 @@ pub fn journal_pool_config() -> arkhe_sql::pool::PgPoolConfig {
 /// compatibilidade com PgBouncer em `poolMode: transaction`, aplicando a guarda
 /// *fail-closed* `ARKHE_ENV` vs `DATABASE_URL` para o ambiente informado.
 pub fn pg_connect_options_for_env(
-    env: arkhe_sql::pool::RuntimeDbEnv,
+    env: arkhe_sql_pool::RuntimeDbEnv,
     url: &str,
 ) -> Result<PgConnectOptions, String> {
     journal_pool_config()
@@ -364,11 +364,11 @@ pub fn pg_connect_options_for_env(
         .map_err(|e| e.to_string())
 }
 
-/// Constrói [`PgConnectOptions`] validando fail-closed `ARKHE_ENV` vs `url` via `arkhe-sql`
+/// Constrói [`PgConnectOptions`] validando fail-closed `ARKHE_ENV` vs `url` via `arkhe-sql-pool`
 /// e aplicando `statement_cache_capacity(0)` para compatibilidade com PgBouncer em
 /// `poolMode: transaction`.
 pub fn pg_connect_options(url: &str) -> Result<PgConnectOptions, String> {
-    pg_connect_options_for_env(arkhe_sql::pool::RuntimeDbEnv::from_env(), url)
+    pg_connect_options_for_env(arkhe_sql_pool::RuntimeDbEnv::from_env(), url)
 }
 
 pub async fn load_fenced_journal_state_from_url(
@@ -387,7 +387,7 @@ pub async fn load_fenced_journal_state_from_url(
 #[cfg(test)]
 mod pgbouncer_pool_tests {
     use super::*;
-    use arkhe_sql::pool::RuntimeDbEnv;
+    use arkhe_sql_pool::RuntimeDbEnv;
 
     #[test]
     fn journal_pg_connect_options_disables_statement_cache_for_pgbouncer() {
@@ -431,7 +431,7 @@ mod pgbouncer_pool_tests {
 
         // Quando ARKHE_ENV está ausente (padrão fail-closed = Production),
         // pg_connect_options também rejeita URL de staging.
-        if std::env::var(arkhe_sql::pool::ENV_ARKHE_ENV).is_err() {
+        if std::env::var(arkhe_sql_pool::ENV_ARKHE_ENV).is_err() {
             let err = pg_connect_options("postgres://arkhe:secret@127.0.0.1:6432/arkhe")
                 .expect_err("pg_connect_options deve rejeitar 127.0.0.1 sob padrão Production");
             assert!(

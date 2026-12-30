@@ -890,3 +890,192 @@ def test_build_fastapi_app_lazy_adapter(monkeypatch: pytest.MonkeyPatch) -> None
         assert f"{API_PREFIX}/compile" in paths
         assert f"{API_PREFIX}/evaluate" in paths
         assert f"{API_PREFIX}/lab/rc-lab-001" in paths
+
+
+def test_canonical_criteria_ids_match_spec() -> None:
+    """Teste consumidor fail-closed: garante paridade 1:1 entre service_cli e a spec canônica.
+
+    Verifica ponta-a-ponta (HTTP /readiness e CLI readiness --json) os 16 invariantes
+    RC-I01..RC-I16, os 16 testes RC-T001..RC-T016 e os 25 critérios RC-AC01..RC-AC25
+    definidos em REALITY-COMPILER-ARCHITECTURE-v0.1-draft.
+    """
+    from reality_compiler.canonical_ids import (
+        ACCEPTANCE_CRITERIA_IDS,
+        ACCEPTANCE_CRITERIA_MANIFEST,
+        CANONICAL_SPEC_DOCUMENT_ID,
+        INVARIANT_IDS,
+        INVARIANT_MANIFEST,
+        TEST_IDS,
+        TEST_MANIFEST,
+        canonical_test_ids_for_criterion,
+    )
+
+    expected_invariant_ids = tuple(f"RC-I{i:02d}" for i in range(1, 17))
+    expected_test_ids = tuple(f"RC-T{i:03d}" for i in range(1, 17))
+    expected_criteria_ids = tuple(f"RC-AC{i:02d}" for i in range(1, 26))
+
+    assert INVARIANT_IDS == expected_invariant_ids
+    assert TEST_IDS == expected_test_ids
+    assert ACCEPTANCE_CRITERIA_IDS == expected_criteria_ids
+    assert len(INVARIANT_MANIFEST) == 16
+    assert len(TEST_MANIFEST) == 16
+    assert len(ACCEPTANCE_CRITERIA_MANIFEST) == 25
+
+    # Paridade 1:1 entre invariantes RC-I01..RC-I16 e testes RC-T001..RC-T016
+    for inv_spec, test_spec in zip(INVARIANT_MANIFEST, TEST_MANIFEST, strict=True):
+        assert inv_spec.test_id == test_spec.test_id
+        assert test_spec.invariant_id == inv_spec.invariant_id
+
+    # Mapa canônico normativo RC-AC01..RC-AC25 -> (statement, invariant_ids, test_ids)
+    expected_ac_matrix: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
+        "RC-AC01": (
+            "A IR distingue observações, hipóteses, inferências e predições.",
+            ("RC-I01",),
+            ("RC-T001",),
+        ),
+        "RC-AC02": (
+            "Cada modelo declara seu domínio e escopo.",
+            ("RC-I02", "RC-I15"),
+            ("RC-T002", "RC-T015"),
+        ),
+        "RC-AC03": (
+            "Cada afirmação relevante possui proveniência.",
+            ("RC-I04",),
+            ("RC-T004",),
+        ),
+        "RC-AC04": (
+            "Incertezas relevantes são preservadas.",
+            ("RC-I05",),
+            ("RC-T005",),
+        ),
+        "RC-AC05": (
+            "A IR suporta extensões isoladas de domínio.",
+            ("RC-I13",),
+            ("RC-T013",),
+        ),
+        "RC-AC06": (
+            "A tipagem dimensional detecta incompatibilidades.",
+            ("RC-I03", "RC-I06"),
+            ("RC-T003", "RC-T006"),
+        ),
+        "RC-AC07": (
+            "Relações causais declaram pressupostos.",
+            ("RC-I01", "RC-I15"),
+            ("RC-T001", "RC-T015"),
+        ),
+        "RC-AC08": (
+            "Modelos concorrentes podem coexistir.",
+            ("RC-I07",),
+            ("RC-T007",),
+        ),
+        "RC-AC09": (
+            "Transformações possuem contratos semânticos.",
+            ("RC-I06",),
+            ("RC-T006",),
+        ),
+        "RC-AC10": (
+            "Transformações críticas possuem validação independente.",
+            ("RC-I06", "RC-I09"),
+            ("RC-T006", "RC-T009"),
+        ),
+        "RC-AC11": (
+            "Aproximações são explicitamente declaradas.",
+            ("RC-I14",),
+            ("RC-T014",),
+        ),
+        "RC-AC12": (
+            "O sistema distingue simulação e execução física.",
+            ("RC-I02", "RC-I11"),
+            ("RC-T002", "RC-T011"),
+        ),
+        "RC-AC13": (
+            "Backends declaram suas capacidades e limitações.",
+            ("RC-I15", "RC-I16"),
+            ("RC-T015", "RC-T016"),
+        ),
+        "RC-AC14": (
+            "O avaliador não depende exclusivamente do gerador.",
+            ("RC-I09",),
+            ("RC-T009",),
+        ),
+        "RC-AC15": (
+            "Holdouts são protegidos.",
+            ("RC-I08",),
+            ("RC-T008",),
+        ),
+        "RC-AC16": (
+            "Resultados negativos são preservados.",
+            ("RC-I10",),
+            ("RC-T010",),
+        ),
+        "RC-AC17": (
+            "Execuções produzem recibos auditáveis.",
+            ("RC-I04", "RC-I16"),
+            ("RC-T004", "RC-T016"),
+        ),
+        "RC-AC18": (
+            "Artefatos podem ser empacotados para reprodução.",
+            ("RC-I16",),
+            ("RC-T016",),
+        ),
+        "RC-AC19": (
+            "O histórico de revisões é reconstruível.",
+            ("RC-I12",),
+            ("RC-T012",),
+        ),
+        "RC-AC20": (
+            "Efeitos externos exigem autorização Arkhe.",
+            ("RC-I11",),
+            ("RC-T011",),
+        ),
+        "RC-AC21": (
+            "Uma prova formal de compilação não é tratada como prova empírica.",
+            ("RC-I03", "RC-I15"),
+            ("RC-T003", "RC-T015"),
+        ),
+        "RC-AC22": (
+            "Uma hipótese informacional não é pressuposta pelo Core.",
+            ("RC-I02", "RC-I13"),
+            ("RC-T002", "RC-T013"),
+        ),
+        "RC-AC23": (
+            "Teorias de consciência são avaliadas como modelos concorrentes.",
+            ("RC-I07", "RC-I15"),
+            ("RC-T007", "RC-T015"),
+        ),
+        "RC-AC24": (
+            "Ciclos recursivos exigem avaliações independentes.",
+            ("RC-I09", "RC-I12"),
+            ("RC-T009", "RC-T012"),
+        ),
+        "RC-AC25": (
+            "O sistema pode rejeitar uma hipótese sem perder sua proveniência.",
+            ("RC-I04", "RC-I10"),
+            ("RC-T004", "RC-T010"),
+        ),
+    }
+
+    service = RealityCompilerService(backend=_ReadyStubBackend())
+    with _running_http_server(service) as server:
+        status, http_readiness = _http_json(server.base_url, "GET", f"{API_PREFIX}/readiness")
+        assert status == 200
+
+    cli_out = io.StringIO()
+    cli_code = main(["readiness", "--json"], service=service, stdout=cli_out, stderr=io.StringIO())
+    assert cli_code == EXIT_OK
+    cli_readiness = json.loads(cli_out.getvalue())
+
+    for report in (http_readiness, cli_readiness):
+        assert report["canonical_spec_document_id"] == CANONICAL_SPEC_DOCUMENT_ID
+        assert tuple(report["canonical_invariant_ids"]) == expected_invariant_ids
+        assert tuple(report["canonical_test_ids"]) == expected_test_ids
+        assert tuple(report["canonical_criteria_ids"]) == expected_criteria_ids
+        assert len(report["checks"]) == 25
+
+        for chk in report["checks"]:
+            cid = chk["criterion_id"]
+            expected_stmt, expected_invs, expected_tests = expected_ac_matrix[cid]
+            assert chk["title"] == expected_stmt
+            assert tuple(chk["invariant_ids"]) == expected_invs
+            assert tuple(chk["test_ids"]) == expected_tests
+            assert canonical_test_ids_for_criterion(cid) == expected_tests

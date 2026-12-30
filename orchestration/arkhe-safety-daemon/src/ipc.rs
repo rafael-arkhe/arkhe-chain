@@ -500,12 +500,6 @@ impl SafetyPlaneEngine {
             return Err("audit journal already in failed state (fail-closed)".into());
         }
         let now_ns = clock.now_ns();
-        #[cfg(any(test, feature = "sim-test-only"))]
-        let hardware_driver: Arc<dyn HardwareEStopDriver> =
-            Arc::new(EtherCatHardwareEStopAdapter::new_at_us(now_ns / 1_000));
-        #[cfg(not(any(test, feature = "sim-test-only")))]
-        let hardware_driver: Arc<dyn HardwareEStopDriver> =
-            Arc::new(EtherCatHardwareEStopAdapter::new());
         Ok(Self {
             instance_id: std::env::var("ARKHE_INSTANCE_ID")
                 .unwrap_or_else(|_| "arkhe-safety-daemon".into()),
@@ -527,7 +521,7 @@ impl SafetyPlaneEngine {
             },
             clock,
             pinned_cpu: config.pinned_cpu,
-            hardware_driver,
+            hardware_driver: Arc::new(EtherCatHardwareEStopAdapter::new_at_us(now_ns / 1_000)),
             audit_journal,
             lease_verifier: None,
             lease_bus: None,
