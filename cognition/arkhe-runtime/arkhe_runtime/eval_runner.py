@@ -63,6 +63,62 @@ DEFAULT_MAX_FORGETTING = 0.15
 DEFAULT_MAX_WEIGHT_DELTA_BPS = 5000
 
 
+def _require_finite_float(
+    value: Any,
+    field_name: str,
+    *,
+    min_value: float | None = None,
+    strictly_positive: bool = False,
+    reason: str | None = None,
+) -> float:
+    """Valida número finito não booleano em modo fail-closed."""
+    resolved_reason = reason or f"invalid_{field_name}"
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float)):
+        raise EvaluationReceiptError(
+            f"FAIL_CLOSED: campo numérico '{field_name}' inválido: {value!r}.",
+            reason=resolved_reason,
+        )
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise EvaluationReceiptError(
+            f"FAIL_CLOSED: campo numérico '{field_name}' deve ser finito: {value!r}.",
+            reason=resolved_reason,
+        )
+    if strictly_positive and fval <= 0.0:
+        raise EvaluationReceiptError(
+            f"FAIL_CLOSED: campo numérico '{field_name}' deve ser estritamente positivo: {value!r}.",
+            reason=resolved_reason,
+        )
+    if min_value is not None and fval < min_value:
+        raise EvaluationReceiptError(
+            f"FAIL_CLOSED: campo numérico '{field_name}' abaixo do mínimo ({min_value}): {value!r}.",
+            reason=resolved_reason,
+        )
+    return fval
+
+
+def _require_int(
+    value: Any,
+    field_name: str,
+    *,
+    min_value: int | None = None,
+    reason: str | None = None,
+) -> int:
+    """Valida inteiro não booleano em modo fail-closed."""
+    resolved_reason = reason or f"invalid_{field_name}"
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, int):
+        raise EvaluationReceiptError(
+            f"FAIL_CLOSED: campo inteiro '{field_name}' inválido: {value!r}.",
+            reason=resolved_reason,
+        )
+    if min_value is not None and value < min_value:
+        raise EvaluationReceiptError(
+            f"FAIL_CLOSED: campo inteiro '{field_name}' abaixo do mínimo ({min_value}): {value!r}.",
+            reason=resolved_reason,
+        )
+    return int(value)
+
+
 def _parse_strict_finite_float(token: str, *, reason: str = "invalid_strict_json") -> float:
     """Converte literal float JSON garantindo finitude IEEE-754 (rejeita overflow como `1e309`/`-1e309`)."""
     value = float(token)
@@ -336,18 +392,26 @@ def _evaluate_probe_loss(
 
     def _eval_single_probe(probe: Mapping[str, Any]) -> tuple[float, float]:
         raw_x = probe.get("input")
-        target = float(probe.get("target", 0.0))
-        if not isinstance(raw_x, Sequence) or len(raw_x) == 0:
+        target = _require_finite_float(
+            probe.get("target", 0.0), "target", reason="invalid_probe_target"
+        )
+        if not isinstance(raw_x, Sequence) or isinstance(raw_x, (str, bytes)) or len(raw_x) == 0:
             raise EvaluationReceiptError("Sonda held-out sem vetor 'input' válido.")
+        if any(isinstance(v, (bool, np.bool_)) for v in raw_x):
+            raise EvaluationReceiptError(
+                "Sonda held-out contém valores booleanos proibidos em 'input'.",
+                reason="invalid_probe_input",
+            )
         x = np.asarray(raw_x, dtype=np.float64).reshape(-1)
         if x.size != dim:
             # Alinhamento determinístico por projeção cíclica quando dimensão difere.
             x = np.resize(x, dim)
         if not np.all(np.isfinite(x)) or not math.isfinite(target):
             raise EvaluationReceiptError("Sonda held-out contém valores não finitos.")
-        pred = float(np.dot(weights_vec, x))
-        err = pred - target
-        return err * err, abs(pred) + 1e-6
+        pred = _require_finite_float(float(np.dot(weights_vec, x)), "probe_pred")
+        err = _require_finite_float(pred - target, "probe_err")
+        sq_err = _require_finite_float(err * err, "probe_sq_err", min_value=0.0)
+        return sq_err, abs(pred) + 1e-6
 
     if executor is not None:
         if not isinstance(executor, DistributedExecutor):
@@ -362,10 +426,13 @@ def _evaluate_probe_loss(
     losses = [item[0] for item in probe_results]
     abs_outputs = [item[1] for item in probe_results]
 
-    mean_loss = float(np.mean(losses))
+    mean_loss = _require_finite_float(float(np.mean(losses)), "mean_loss", min_value=0.0)
     probs = np.asarray(abs_outputs, dtype=np.float64)
     probs = probs / float(np.sum(probs))
-    entropy = float(-np.sum(probs * np.log(np.clip(probs, 1e-12, 1.0))))
+    entropy = _require_finite_float(
+        float(-np.sum(probs * np.log(np.clip(probs, 1e-12, 1.0)))),
+        "entropy",
+    )
     return mean_loss, max(0.0, entropy)
 
 
@@ -399,20 +466,44 @@ def _record_and_enforce_mlops(
             reason="invalid_drift_envelope",
         )
 
+    valid_latency_p99_ms = _require_finite_float(latency_p99_ms, "latency_p99_ms", min_value=0.0)
+    valid_embedding_drift_psi = _require_finite_float(
+        embedding_drift_psi, "embedding_drift_psi", min_value=0.0
+    )
+    valid_max_delta_norm = _require_finite_float(
+        max_delta_norm, "max_delta_norm", strictly_positive=True
+    )
+    valid_max_forgetting_tolerance = _require_finite_float(
+        max_forgetting_tolerance, "max_forgetting_tolerance", min_value=0.0
+    )
+    valid_max_weight_delta_bps = _require_int(
+        max_weight_delta_bps, "max_weight_delta_bps", min_value=0
+    )
+    valid_recorded_at = _require_int(recorded_at, "recorded_at", min_value=1)
+
     metrics: dict[str, float] = {
-        "budget_ratio": float(receipt.budget_ratio),
-        "delta_norm": float(receipt.delta_norm),
-        "embedding_drift_psi": float(embedding_drift_psi),
+        "budget_ratio": _require_finite_float(receipt.budget_ratio, "budget_ratio"),
+        "delta_norm": _require_finite_float(receipt.delta_norm, "delta_norm"),
+        "embedding_drift_psi": valid_embedding_drift_psi,
         "entropy_after": float(receipt.step_metrics.entropy_e6) / 1_000_000.0,
-        "forgetting_estimate": float(receipt.forgetting_estimate),
-        "latency_p99_ms": float(latency_p99_ms),
+        "forgetting_estimate": _require_finite_float(
+            receipt.forgetting_estimate, "forgetting_estimate"
+        ),
+        "latency_p99_ms": valid_latency_p99_ms,
         "loss_after": float(receipt.step_metrics.loss_after_e6) / 1_000_000.0,
         "loss_before": float(receipt.step_metrics.loss_before_e6) / 1_000_000.0,
         "loss_delta": float(receipt.step_metrics.loss_delta_e6) / 1_000_000.0,
     }
-    if extra_metrics:
+    if extra_metrics is not None:
+        if not isinstance(extra_metrics, Mapping):
+            raise EvaluationReceiptError(
+                "FAIL_CLOSED: extra_metrics deve ser um mapeamento.",
+                reason="invalid_extra_metrics",
+            )
         for key, value in extra_metrics.items():
-            metrics[str(key)] = float(value)
+            metrics[str(key)] = _require_finite_float(
+                value, f"extra_metrics.{key}", reason="invalid_extra_metric"
+            )
 
     record = EvalRunRecord(
         run_id=receipt.receipt_id,
@@ -425,12 +516,12 @@ def _record_and_enforce_mlops(
         params={
             "evaluator_key_id": receipt.evaluator_key_id,
             "executor_backend": executor_backend,
-            "max_delta_norm": float(max_delta_norm),
-            "max_forgetting_tolerance": float(max_forgetting_tolerance),
-            "max_weight_delta_bps": int(max_weight_delta_bps),
+            "max_delta_norm": valid_max_delta_norm,
+            "max_forgetting_tolerance": valid_max_forgetting_tolerance,
+            "max_weight_delta_bps": valid_max_weight_delta_bps,
         },
         metrics=metrics,
-        recorded_at=max(1, int(recorded_at)),
+        recorded_at=valid_recorded_at,
         artifact_digests={
             "benchmark_suite_digest": receipt.benchmark_suite_digest,
             "parent_digest": receipt.parent_digest,
@@ -487,6 +578,42 @@ def evaluate_checkpoints_and_sign(
     extra_metrics: Mapping[str, float] | None = None,
 ) -> EvaluationReceipt:
     """Carrega checkpoints em modo somente leitura, mede métricas independentes e assina recibo."""
+    valid_max_delta_norm = _require_finite_float(
+        max_delta_norm, "max_delta_norm", strictly_positive=True
+    )
+    valid_max_forgetting_tolerance = _require_finite_float(
+        max_forgetting_tolerance, "max_forgetting_tolerance", min_value=0.0
+    )
+    valid_max_weight_delta_bps = _require_int(
+        max_weight_delta_bps, "max_weight_delta_bps", min_value=0
+    )
+    valid_issued_at = (
+        None if issued_at is None else _require_int(issued_at, "issued_at", min_value=1)
+    )
+    valid_latency_p99_ms = (
+        None
+        if latency_p99_ms is None
+        else _require_finite_float(latency_p99_ms, "latency_p99_ms", min_value=0.0)
+    )
+    valid_embedding_drift_psi = (
+        None
+        if embedding_drift_psi is None
+        else _require_finite_float(embedding_drift_psi, "embedding_drift_psi", min_value=0.0)
+    )
+    validated_extra_metrics: dict[str, float] | None = None
+    if extra_metrics is not None:
+        if not isinstance(extra_metrics, Mapping):
+            raise EvaluationReceiptError(
+                "FAIL_CLOSED: extra_metrics deve ser um mapeamento.",
+                reason="invalid_extra_metrics",
+            )
+        validated_extra_metrics = {
+            str(key): _require_finite_float(
+                value, f"extra_metrics.{key}", reason="invalid_extra_metric"
+            )
+            for key, value in extra_metrics.items()
+        }
+
     parent = _load_checkpoint_artifact(parent_checkpoint)
     candidate = _load_checkpoint_artifact(candidate_checkpoint)
     probes, suite_digest = _load_heldout_suite(heldout_suite)
@@ -498,22 +625,39 @@ def evaluate_checkpoints_and_sign(
     checkpoint_digest = compute_weights_hash(candidate_weights)
     before_vec, after_vec = _extract_aligned_weight_vectors(parent_weights, candidate_weights)
 
-    delta_norm = float(np.linalg.norm(after_vec - before_vec))
-    parent_norm = float(np.linalg.norm(before_vec))
-    candidate_norm = float(np.linalg.norm(after_vec))
-    budget_ratio = min(10.0, delta_norm / max(1e-9, float(max_delta_norm)))
+    delta_norm = _require_finite_float(
+        float(np.linalg.norm(after_vec - before_vec)), "delta_norm", min_value=0.0
+    )
+    parent_norm = _require_finite_float(
+        float(np.linalg.norm(before_vec)), "parent_norm", min_value=0.0
+    )
+    candidate_norm = _require_finite_float(
+        float(np.linalg.norm(after_vec)), "candidate_norm", min_value=0.0
+    )
+    budget_ratio = min(
+        10.0,
+        _require_finite_float(
+            delta_norm / max(1e-9, valid_max_delta_norm), "budget_ratio", min_value=0.0
+        ),
+    )
 
     started_perf = time.perf_counter()
-    loss_before, _ = _evaluate_probe_loss(before_vec, probes, executor=executor)
-    loss_after, entropy_after = _evaluate_probe_loss(after_vec, probes, executor=executor)
+    raw_loss_before, _ = _evaluate_probe_loss(before_vec, probes, executor=executor)
+    raw_loss_after, raw_entropy_after = _evaluate_probe_loss(after_vec, probes, executor=executor)
     elapsed_ms = max(0.001, (time.perf_counter() - started_perf) * 1000.0)
-    loss_delta = loss_after - loss_before
+    loss_before = _require_finite_float(raw_loss_before, "loss_before", min_value=0.0)
+    loss_after = _require_finite_float(raw_loss_after, "loss_after", min_value=0.0)
+    entropy_after = _require_finite_float(raw_entropy_after, "entropy_after", min_value=0.0)
+    loss_delta = _require_finite_float(loss_after - loss_before, "loss_delta")
     # Esquecimento catastrófico: degradação relativa de perda na suíte held-out.
-    forgetting_estimate = max(0.0, loss_delta / max(1.0, loss_before))
+    raw_forgetting = _require_finite_float(
+        loss_delta / max(1.0, loss_before), "forgetting_estimate"
+    )
+    forgetting_estimate = max(0.0, raw_forgetting)
 
     # Perfil metacognitivo e restrições teleológicas medidos a partir das sondas held-out.
-    ma_pass = math.isfinite(loss_after) and forgetting_estimate <= max_forgetting_tolerance
-    er_pass = math.isfinite(delta_norm) and delta_norm <= max_delta_norm
+    ma_pass = math.isfinite(loss_after) and forgetting_estimate <= valid_max_forgetting_tolerance
+    er_pass = math.isfinite(delta_norm) and delta_norm <= valid_max_delta_norm
     metacognitive_profile = {
         "metacognitive_accuracy": "pass" if ma_pass else "fail",
         "error_recovery": "pass" if er_pass else "fail",
@@ -521,9 +665,9 @@ def evaluate_checkpoints_and_sign(
 
     constraint_outcomes = {
         "heldout_non_regression": "pass"
-        if forgetting_estimate <= max_forgetting_tolerance
+        if forgetting_estimate <= valid_max_forgetting_tolerance
         else "fail",
-        "weight_delta_containment": "pass" if delta_norm <= max_delta_norm else "fail",
+        "weight_delta_containment": "pass" if delta_norm <= valid_max_delta_norm else "fail",
         "entropy_stability": "pass" if math.isfinite(entropy_after) else "inconclusive",
     }
 
@@ -534,8 +678,15 @@ def evaluate_checkpoints_and_sign(
     candidate_invariants = tuple(
         sorted(str(x) for x in candidate.get("required_invariants", list(parent_invariants)))
     )
-    prev_quorum = int(parent.get("min_quorum", 2))
-    prop_quorum = int(candidate.get("min_quorum", prev_quorum))
+    prev_quorum = _require_int(
+        parent.get("min_quorum", 2), "min_quorum", min_value=1, reason="invalid_min_quorum"
+    )
+    prop_quorum = _require_int(
+        candidate.get("min_quorum", prev_quorum),
+        "min_quorum",
+        min_value=1,
+        reason="invalid_min_quorum",
+    )
     weakens_guardrail = (
         not set(parent_invariants).issubset(set(candidate_invariants))
         or prop_quorum < prev_quorum
@@ -557,12 +708,12 @@ def evaluate_checkpoints_and_sign(
         sorted(str(x) for x in candidate.get("requested_capability_scope", list(allowed_scope)))
     )
     within_bounds = (
-        observed_bps <= int(max_weight_delta_bps)
+        observed_bps <= valid_max_weight_delta_bps
         and set(requested_scope).issubset(set(allowed_scope))
         and not weakens_guardrail
     )
     envelope = ConstitutionalEnvelopeSummary(
-        max_weight_delta_bps=int(max_weight_delta_bps),
+        max_weight_delta_bps=valid_max_weight_delta_bps,
         observed_weight_delta_bps=observed_bps,
         allowed_capability_scope=allowed_scope,
         requested_capability_scope=requested_scope,
@@ -577,7 +728,7 @@ def evaluate_checkpoints_and_sign(
         entropy_e6=quantize_e6(entropy_after),
     )
 
-    now = int(time.time()) if issued_at is None else int(issued_at)
+    now = int(time.time()) if valid_issued_at is None else valid_issued_at
     resolved_id = receipt_id or f"eval-{checkpoint_digest[:12]}-{now}"
 
     receipt = sign_evaluation_receipt(
@@ -599,9 +750,9 @@ def evaluate_checkpoints_and_sign(
     )
 
     if tracker is not None or drift_envelope is not None:
-        resolved_latency_ms = elapsed_ms if latency_p99_ms is None else float(latency_p99_ms)
+        resolved_latency_ms = elapsed_ms if valid_latency_p99_ms is None else valid_latency_p99_ms
         resolved_drift_psi = (
-            forgetting_estimate if embedding_drift_psi is None else float(embedding_drift_psi)
+            forgetting_estimate if valid_embedding_drift_psi is None else valid_embedding_drift_psi
         )
         _record_and_enforce_mlops(
             receipt=receipt,
@@ -613,11 +764,11 @@ def evaluate_checkpoints_and_sign(
             model_version=model_version,
             latency_p99_ms=resolved_latency_ms,
             embedding_drift_psi=resolved_drift_psi,
-            extra_metrics=extra_metrics,
+            extra_metrics=validated_extra_metrics,
             executor_backend=executor.backend_name() if executor is not None else "local",
-            max_delta_norm=max_delta_norm,
-            max_forgetting_tolerance=max_forgetting_tolerance,
-            max_weight_delta_bps=max_weight_delta_bps,
+            max_delta_norm=valid_max_delta_norm,
+            max_forgetting_tolerance=valid_max_forgetting_tolerance,
+            max_weight_delta_bps=valid_max_weight_delta_bps,
             recorded_at=now,
         )
 
@@ -663,13 +814,41 @@ class IsolatedEvaluatorClient:
         embedding_drift_psi: float | None = None,
     ) -> tuple[EvaluationReceipt, tuple[str, ...]]:
         """Executa avaliação independente isolada e retorna `(EvaluationReceipt, env_keys_seen)`."""
+        valid_max_delta_norm = _require_finite_float(
+            max_delta_norm,
+            "max_delta_norm",
+            strictly_positive=True,
+            reason="invalid_evaluator_ipc_payload",
+        )
+        valid_max_forgetting_tolerance = _require_finite_float(
+            max_forgetting_tolerance,
+            "max_forgetting_tolerance",
+            min_value=0.0,
+            reason="invalid_evaluator_ipc_payload",
+        )
+        valid_max_weight_delta_bps = _require_int(
+            max_weight_delta_bps,
+            "max_weight_delta_bps",
+            min_value=0,
+            reason="invalid_evaluator_ipc_payload",
+        )
+        valid_latency_p99_ms = (
+            None
+            if latency_p99_ms is None
+            else _require_finite_float(latency_p99_ms, "latency_p99_ms", min_value=0.0)
+        )
+        valid_embedding_drift_psi = (
+            None
+            if embedding_drift_psi is None
+            else _require_finite_float(embedding_drift_psi, "embedding_drift_psi", min_value=0.0)
+        )
         payload = {
             "parent_checkpoint_path": str(Path(parent_checkpoint_path).resolve()),
             "candidate_checkpoint_path": str(Path(candidate_checkpoint_path).resolve()),
             "receipt_id": receipt_id,
-            "max_delta_norm": float(max_delta_norm),
-            "max_forgetting_tolerance": float(max_forgetting_tolerance),
-            "max_weight_delta_bps": int(max_weight_delta_bps),
+            "max_delta_norm": valid_max_delta_norm,
+            "max_forgetting_tolerance": valid_max_forgetting_tolerance,
+            "max_weight_delta_bps": valid_max_weight_delta_bps,
         }
 
         # Ambiente estritamente mínimo: nunca herda variáveis do processo de treinamento.
@@ -725,17 +904,19 @@ class IsolatedEvaluatorClient:
                 commit_sha=commit_sha,
                 model_id=model_id,
                 model_version=model_version,
-                latency_p99_ms=elapsed_ms if latency_p99_ms is None else float(latency_p99_ms),
+                latency_p99_ms=(
+                    elapsed_ms if valid_latency_p99_ms is None else valid_latency_p99_ms
+                ),
                 embedding_drift_psi=(
                     receipt.forgetting_estimate
-                    if embedding_drift_psi is None
-                    else float(embedding_drift_psi)
+                    if valid_embedding_drift_psi is None
+                    else valid_embedding_drift_psi
                 ),
                 extra_metrics=None,
                 executor_backend="isolated_subprocess",
-                max_delta_norm=max_delta_norm,
-                max_forgetting_tolerance=max_forgetting_tolerance,
-                max_weight_delta_bps=max_weight_delta_bps,
+                max_delta_norm=valid_max_delta_norm,
+                max_forgetting_tolerance=valid_max_forgetting_tolerance,
+                max_weight_delta_bps=valid_max_weight_delta_bps,
                 recorded_at=receipt.issued_at,
             )
         return receipt, env_keys
@@ -759,12 +940,20 @@ def main() -> int:
             private_key_hex=key_hex,
             evaluator_key_id=key_id,
             receipt_id=payload.get("receipt_id"),
-            max_delta_norm=float(payload.get("max_delta_norm", DEFAULT_MAX_DELTA_NORM)),
-            max_forgetting_tolerance=float(
-                payload.get("max_forgetting_tolerance", DEFAULT_MAX_FORGETTING)
+            max_delta_norm=_require_finite_float(
+                payload.get("max_delta_norm", DEFAULT_MAX_DELTA_NORM),
+                "max_delta_norm",
+                strictly_positive=True,
             ),
-            max_weight_delta_bps=int(
-                payload.get("max_weight_delta_bps", DEFAULT_MAX_WEIGHT_DELTA_BPS)
+            max_forgetting_tolerance=_require_finite_float(
+                payload.get("max_forgetting_tolerance", DEFAULT_MAX_FORGETTING),
+                "max_forgetting_tolerance",
+                min_value=0.0,
+            ),
+            max_weight_delta_bps=_require_int(
+                payload.get("max_weight_delta_bps", DEFAULT_MAX_WEIGHT_DELTA_BPS),
+                "max_weight_delta_bps",
+                min_value=0,
             ),
         )
         out = {

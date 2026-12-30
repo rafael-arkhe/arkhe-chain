@@ -5304,3 +5304,37 @@ def test_intrinsic_driver_and_subgoal_from_dict_reject_non_finite_bool_and_negat
             bad_dict[field] = bad_bool
             with pytest.raises(ValueError):
                 EndogenousSubgoalProposal.from_dict(bad_dict)
+
+
+@pytest.mark.parametrize(
+    "bad_telemetry",
+    [
+        {"cpu_usage": float("nan"), "network_latency": 20.0, "active_connections": 10},
+        {"cpu_usage": float("inf"), "network_latency": 20.0, "active_connections": 10},
+        {"cpu_usage": float("-inf"), "network_latency": 20.0, "active_connections": 10},
+        {"cpu_usage": 30.0, "network_latency": float("inf"), "active_connections": 10},
+        {"cpu_usage": 30.0, "network_latency": float("nan"), "active_connections": 10},
+        {"cpu_usage": 30.0, "network_latency": 20.0, "active_connections": True},
+        {"cpu_usage": 30.0, "network_latency": 20.0, "active_connections": False},
+        {"cpu_usage": 30.0, "network_latency": 20.0, "memory_usage": float("nan")},
+        {"cpu_usage": True, "network_latency": 20.0, "active_connections": 10},
+    ],
+)
+def test_bridge_worker_handle_request_rejects_non_finite_and_bool_telemetry_fail_closed(
+    bad_telemetry: dict,
+):
+    """Telemetria corrompida (NaN, ±Inf, bool) falha fechado em bridge_worker (nunca NOMINAL_ACTIVE)."""
+    with pytest.raises(ValueError):
+        handle_request({"op": "propose", "telemetry": bad_telemetry})
+
+    with pytest.raises(ValueError):
+        handle_request({"op": "propose", "backend": "rsi_jax", "telemetry": bad_telemetry})
+
+    with pytest.raises(ValueError):
+        handle_request(
+            {
+                "op": "snapshot_layers",
+                "advance_step": True,
+                "telemetry": bad_telemetry,
+            }
+        )

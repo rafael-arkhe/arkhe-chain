@@ -3,7 +3,7 @@ use crate::Error;
 use arkhe_core::Digest32;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 
 pub const ID_JAG: &str = "oauth-id-jag+jwt";
@@ -117,6 +117,11 @@ pub fn token_digest(token: &str) -> Digest32 {
     Digest32::blake3(b"AKG:AUTH:TOKEN:v1\0", token.as_bytes())
 }
 
+/// Rejeita chaves JSON duplicadas (literais, por escape Unicode ou colisão NFC) e bytes residuais (RFC 7515 §4 / F0.1).
+fn parse_strict_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
+    arkhe_core::canonical::from_strict_json_slice(bytes).map_err(|_| Error::InvalidToken)
+}
+
 pub fn verify(
     token: &str,
     typ: &str,
@@ -133,8 +138,7 @@ pub fn verify(
         return Err(Error::InvalidToken);
     }
     let decode = |s: &str| B64.decode(s).map_err(|_| Error::InvalidToken);
-    let header: Header = arkhe_core::canonical::from_strict_json_slice(&decode(parts[0])?)
-        .map_err(|_| Error::InvalidToken)?;
+    let header: Header = parse_strict_json(&decode(parts[0])?)?;
     if header.alg != "EdDSA" || header.typ != typ || header.kid != trust.kid {
         return Err(Error::Untrusted);
     }
@@ -143,8 +147,7 @@ pub fn verify(
         .key
         .verify_strict(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig)
         .map_err(|_| Error::InvalidToken)?;
-    let claims: Claims = arkhe_core::canonical::from_strict_json_slice(&decode(parts[1])?)
-        .map_err(|_| Error::InvalidToken)?;
+    let claims: Claims = parse_strict_json(&decode(parts[1])?)?;
     if claims.iss != trust.issuer
         || claims.aud != trust.audience
         || claims.client_id != trust.client_id
@@ -207,4 +210,33 @@ pub fn verify_registration(
         return Err(Error::Replay);
     }
     Ok(verified)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_duplicate_json_keys_at_any_depth() {
+        assert!(
+            parse_strict_json::<serde_json::Value>(br#"{"a":1,"b":{"c":2,"d":[1,{"e":3}]}}"#)
+                .is_ok()
+        );
+        assert_eq!(
+            parse_strict_json::<serde_json::Value>(br#"{"alg":"EdDSA","alg":"EdDSA"}"#),
+            Err(Error::InvalidToken)
+        );
+        assert_eq!(
+            parse_strict_json::<serde_json::Value>(br#"{"\u0061lg":"EdDSA","alg":"EdDSA"}"#),
+            Err(Error::InvalidToken)
+        );
+        assert_eq!(
+            parse_strict_json::<serde_json::Value>(br#"{"outer":{"k":1,"k":2}}"#),
+            Err(Error::InvalidToken)
+        );
+        assert_eq!(
+            parse_strict_json::<serde_json::Value>(br#"{"arr":[{"k":1,"k":2}]}"#),
+            Err(Error::InvalidToken)
+        );
+    }
 }

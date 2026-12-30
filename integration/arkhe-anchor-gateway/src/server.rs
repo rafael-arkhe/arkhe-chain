@@ -2,11 +2,15 @@
 
 use crate::{AnchorGateway, AnchorRequest, CheckpointCosignRequest, GatewayError};
 use arkhe_health::{AsyncHealthCheck, ComponentStatus, HealthRegistry, SyncHealthCheck};
-use axum::extract::{ConnectInfo, State};
-use axum::http::{HeaderMap, StatusCode};
+use arkhe_verify_core::{parse_json_value_no_duplicate_keys, StrictJsonParseError};
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use serde::de::DeserializeOwned;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr};
@@ -14,6 +18,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::{Choice, ConstantTimeEq};
+
+/// Limite explícito do corpo HTTP para `POST /v1/anchor` (1 MiB).
+pub const ANCHOR_REQUEST_BODY_LIMIT_BYTES: usize = 1024 * 1024;
+/// Limite explícito do corpo HTTP para `POST /v1/timestamp-and-cosign` (64 KiB).
+pub const COSIGN_REQUEST_BODY_LIMIT_BYTES: usize = 64 * 1024;
 
 /// Cabeçalho HTTP com a assinatura HMAC-SHA256 (hex) emitida pelo proxy reverso confiável.
 pub const PROXY_HMAC_SIG_HEADER: &str = "x-arkhe-proxy-sig";
@@ -268,40 +277,139 @@ impl IntoResponse for GatewayError {
     }
 }
 
-async fn handle_anchor(
+/// Rejeição estruturada do extrator [`StrictJson`], preservando respostas JSON em `pt-BR`.
+pub struct StrictJsonRejection {
+    status: StatusCode,
+    error: String,
+}
+
+impl StrictJsonRejection {
+    fn new(status: StatusCode, error: impl Into<String>) -> Self {
+        Self {
+            status,
+            error: error.into(),
+        }
+    }
+}
+
+impl IntoResponse for StrictJsonRejection {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.error }))).into_response()
+    }
+}
+
+/// Extrator JSON estrito que exige `Content-Type: application/json`, respeita `DefaultBodyLimit`,
+/// rejeita chaves duplicadas em qualquer nível de aninhamento (F0.1) com `400 Bad Request` via
+/// [`arkhe_verify_core::parse_json_value_no_duplicate_keys`] antes da deserialização em `T`, e
+/// preserva `422 Unprocessable Entity` / `400 Bad Request` para erros de esquema ou formato.
+pub struct StrictJson<T>(pub T);
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(content_type) = headers.get(header::CONTENT_TYPE) else {
+        return false;
+    };
+    let Ok(raw) = content_type.to_str() else {
+        return false;
+    };
+    let essence = raw.split(';').next().unwrap_or("").trim();
+    if essence.eq_ignore_ascii_case("application/json") {
+        return true;
+    }
+    if let Some((ty, sub)) = essence.split_once('/') {
+        ty.eq_ignore_ascii_case("application")
+            && sub
+                .rsplit_once('+')
+                .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("json"))
+    } else {
+        false
+    }
+}
+
+impl<S, T> FromRequest<S> for StrictJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = StrictJsonRejection;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        if !is_json_content_type(req.headers()) {
+            return Err(StrictJsonRejection::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "FAIL_CLOSED: INVALID_REQUEST: cabeçalho Content-Type deve ser application/json",
+            ));
+        }
+
+        let bytes = Bytes::from_request(req, state).await.map_err(|rejection| {
+            StrictJsonRejection::new(
+                rejection.status(),
+                format!(
+                    "FAIL_CLOSED: INVALID_REQUEST: falha ao ler corpo HTTP da requisição: {}",
+                    rejection.body_text()
+                ),
+            )
+        })?;
+
+        parse_json_value_no_duplicate_keys(&bytes).map_err(|err| match err {
+            StrictJsonParseError::DuplicateKey(msg) => StrictJsonRejection::new(
+                StatusCode::BAD_REQUEST,
+                format!("FAIL_CLOSED: INVALID_REQUEST: JSON inválido (chave duplicada): {msg}"),
+            ),
+            StrictJsonParseError::Syntax(msg) => StrictJsonRejection::new(
+                StatusCode::BAD_REQUEST,
+                format!("FAIL_CLOSED: INVALID_REQUEST: JSON inválido: {msg}"),
+            ),
+        })?;
+
+        let value = serde_json::from_slice::<T>(&bytes).map_err(|err| {
+            let status = if err.is_data() {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            StrictJsonRejection::new(
+                status,
+                format!("FAIL_CLOSED: INVALID_REQUEST: payload JSON inválido: {err}"),
+            )
+        })?;
+
+        Ok(Self(value))
+    }
+}
+
+/// Middleware Axum que exige autenticação (Bearer, mTLS nativo ou proxy confiável com HMAC)
+/// antes da leitura do corpo HTTP, validação de `Content-Type` ou parsing JSON.
+async fn require_gateway_auth_middleware(
     State(state): State<AppState>,
-    extensions: axum::http::Extensions,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Result<impl IntoResponse, GatewayError> {
-    let peer_ip = extensions
+    request: Request,
+    next: Next,
+) -> Response {
+    let peer_ip = request
+        .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(addr)| addr.ip());
-    let client_identity = extensions.get::<VerifiedClientIdentity>();
-    state
+    let client_identity = request.extensions().get::<VerifiedClientIdentity>();
+    if let Err(err) = state
         .auth
-        .authenticate(peer_ip, &headers, client_identity)?;
-    let req: AnchorRequest = serde_json::from_slice(&body)
-        .map_err(|e| GatewayError::InvalidRequest(format!("JSON inválido: {e}")))?;
+        .authenticate(peer_ip, request.headers(), client_identity)
+    {
+        return err.into_response();
+    }
+    next.run(request).await
+}
+
+async fn handle_anchor(
+    State(state): State<AppState>,
+    StrictJson(req): StrictJson<AnchorRequest>,
+) -> Result<impl IntoResponse, GatewayError> {
     let attestation = state.gateway.anchor(req).await?;
     Ok(Json(attestation))
 }
 
 async fn handle_timestamp_and_cosign(
     State(state): State<AppState>,
-    extensions: axum::http::Extensions,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
+    StrictJson(req): StrictJson<CheckpointCosignRequest>,
 ) -> Result<impl IntoResponse, GatewayError> {
-    let peer_ip = extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip());
-    let client_identity = extensions.get::<VerifiedClientIdentity>();
-    state
-        .auth
-        .authenticate(peer_ip, &headers, client_identity)?;
-    let req: CheckpointCosignRequest = serde_json::from_slice(&body)
-        .map_err(|e| GatewayError::InvalidRequest(format!("JSON inválido: {e}")))?;
     let response = state.gateway.timestamp_and_cosign(req).await?;
     Ok(Json(response))
 }
@@ -362,11 +470,19 @@ pub fn build_health_registry(
 pub fn build_api_router(gateway: Arc<AnchorGateway>, auth: GatewayAuth) -> Router {
     let state = AppState { gateway, auth };
     Router::new()
-        .route("/v1/anchor", post(handle_anchor))
+        .route(
+            "/v1/anchor",
+            post(handle_anchor).layer(DefaultBodyLimit::max(ANCHOR_REQUEST_BODY_LIMIT_BYTES)),
+        )
         .route(
             "/v1/timestamp-and-cosign",
-            post(handle_timestamp_and_cosign),
+            post(handle_timestamp_and_cosign)
+                .layer(DefaultBodyLimit::max(COSIGN_REQUEST_BODY_LIMIT_BYTES)),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_gateway_auth_middleware,
+        ))
         .with_state(state)
 }
 
