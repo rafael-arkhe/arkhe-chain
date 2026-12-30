@@ -257,6 +257,68 @@ class RepoHygieneGuardTests(unittest.TestCase):
             self.assertEqual(crh.find_unsafe_pickle_calls(repo, [safe_rel]), [])
             self.assertEqual(crh.main(["--root", str(repo)]), 0)
 
+    def test_go_mod_requires_sibling_go_sum(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_temp_git_repo(
+                repo,
+                {"evidence/svc/go.mod": "module example.invalid/svc\n\ngo 1.24\n"},
+            )
+            self.assertEqual(crh.main(["--root", str(repo)]), 1)
+
+            (repo / "evidence/svc/go.sum").write_text("", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(repo), "add", "-f", "--", "evidence/svc/go.sum"], check=True
+            )
+            self.assertEqual(crh.main(["--root", str(repo)]), 0)
+
+    def test_go_mod_with_external_require_rejects_empty_go_sum(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_temp_git_repo(
+                repo,
+                {
+                    "evidence/svc/go.mod": (
+                        "module example.invalid/svc\n\ngo 1.24\n\n"
+                        "require (\n\tgolang.org/x/sys v0.30.0\n)\n"
+                    ),
+                    "evidence/svc/go.sum": "",
+                },
+            )
+            self.assertEqual(crh.main(["--root", str(repo)]), 1)
+
+            (repo / "evidence/svc/go.sum").write_text(
+                "golang.org/x/sys v0.30.0 h1:abc=\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["git", "-C", str(repo), "add", "-f", "--", "evidence/svc/go.sum"], check=True
+            )
+            self.assertEqual(crh.main(["--root", str(repo)]), 0)
+
+    def test_polyglot_lang_001_015_inventory_blocks_uninventoried_kt_and_stale_allowlist(
+        self,
+    ) -> None:
+        self.assertEqual(len(crh.CANONICAL_LANGUAGE_INVENTORY), 15)
+        self.assertTrue(
+            crh.CANONICAL_LANGUAGE_EXTENSIONS.isdisjoint(crh.MONITORED_OUT_OF_INVENTORY_EXTENSIONS)
+        )
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_temp_git_repo(repo, {"mobile/App.kt": "package mobile\n"})
+            self.assertEqual(crh.main(["--root", str(repo)]), 1)
+
+            allowlist = repo / ".github" / "repo-hygiene-allowlist.txt"
+            allowlist.parent.mkdir(parents=True, exist_ok=True)
+            allowlist.write_text("lang-inventory:mobile/App.kt\n", encoding="utf-8")
+            self.assertEqual(crh.main(["--root", str(repo)]), 0)
+
+            allowlist.write_text(
+                "lang-inventory:mobile/App.kt\nlang-inventory:mobile/Deleted.kt\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(crh.main(["--root", str(repo)]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
