@@ -260,6 +260,15 @@ impl HardwareEStopDriver for EtherCatHardwareEStopAdapter {
                 self.sto_count.fetch_add(1, Ordering::AcqRel);
             }
         }
+        #[cfg(any(test, feature = "sim-test-only"))]
+        if let Some(ref sim) = self.sim_bridge {
+            sim.update_frame_with(true, |frame| {
+                frame.sbc_brake = arkhe_safety_core::SbcBrakeState::Engaged;
+                for joint in &mut frame.joints {
+                    joint.velocity_radps = 0.0;
+                }
+            });
+        }
         Ok(())
     }
 
@@ -285,6 +294,12 @@ impl HardwareEStopDriver for EtherCatHardwareEStopAdapter {
             .map_err(|e| format!("fsoe_reset_failed:{e:?}"))?;
         if !ack.confirmed {
             return Err("fsoe_reset_not_confirmed".into());
+        }
+        #[cfg(any(test, feature = "sim-test-only"))]
+        if let Some(ref sim) = self.sim_bridge {
+            sim.update_frame_with(true, |frame| {
+                frame.sbc_brake = arkhe_safety_core::SbcBrakeState::Released;
+            });
         }
         Ok(())
     }

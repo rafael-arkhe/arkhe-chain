@@ -521,7 +521,7 @@ impl SafetyPlaneEngine {
             },
             clock,
             pinned_cpu: config.pinned_cpu,
-            hardware_driver: Arc::new(EtherCatHardwareEStopAdapter::new()),
+            hardware_driver: Arc::new(EtherCatHardwareEStopAdapter::new_at_us(now_ns / 1_000)),
             audit_journal,
             lease_verifier: None,
             lease_bus: None,

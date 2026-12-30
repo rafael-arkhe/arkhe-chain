@@ -1160,9 +1160,15 @@ impl HeartbeatRelayer {
 
     /// Despacha `trigger_e_stop` ao `arkhe-safety-daemon` em modo fail-closed.
     ///
-    /// Em caso de erro de transporte/timeout ou rejeição pelo daemon, emite
-    /// `tracing::error!`, incrementa `arkhe_safety_relayer_estop_ipc_errors_total`,
-    /// degrada `readiness` para `false` e retorna [`RelayerTickOutcome::EStopFailed`].
+    /// - Quando `resp.ok == true`, retorna [`RelayerTickOutcome::EStopTriggered`].
+    /// - Quando `resp.ok == false` mas `resp.safety_state != EStopState::Nominal` (por exemplo,
+    ///   `FAIL_CLOSED_ACTIVE_STOP_STALE_SAMPLE` com latch local confirmado), emite
+    ///   `tracing::error!`, incrementa `arkhe_safety_relayer_estop_ipc_errors_total` e
+    ///   `arkhe_safety_gateway_relayer_estop_ipc_errors_total{kind="daemon_rejected"}`,
+    ///   degrada `readiness` para `false` e retorna [`RelayerTickOutcome::EStopLatchedDegraded`].
+    /// - Quando `resp.ok == false` com `resp.safety_state == EStopState::Nominal` ou em falha
+    ///   de transporte/timeout IPC (estado do daemon desconhecido), degrada `readiness` para
+    ///   `false`, incrementa os contadores de erro IPC e retorna [`RelayerTickOutcome::EStopFailed`].
     async fn dispatch_e_stop_fail_closed(&self, reason: String) -> RelayerTickOutcome {
         match self.daemon.trigger_e_stop(&reason).await {
             Ok(resp) if resp.ok => {
@@ -1172,6 +1178,19 @@ impl HeartbeatRelayer {
                     "relayer acionou E-stop fail-closed no arkhe-safety-daemon"
                 );
                 RelayerTickOutcome::EStopTriggered { reason }
+            }
+            Ok(resp) if resp.safety_state != EStopState::Nominal => {
+                let code = resp.code;
+                let safety_state = resp.safety_state;
+                let ipc_error = resp
+                    .error
+                    .unwrap_or_else(|| format!("daemon_estop_latched_degraded:{code}"));
+                self.record_estop_ipc_failure("daemon_rejected", &reason, &ipc_error);
+                RelayerTickOutcome::EStopLatchedDegraded {
+                    reason,
+                    safety_state,
+                    code,
+                }
             }
             Ok(resp) => {
                 let ipc_error = resp
@@ -1652,6 +1671,12 @@ mod tests {
             "outcome",
             "e_stop_triggered",
         );
+        let estop_degraded_before = parse_labeled_prometheus_counter(
+            &rendered_before,
+            METRIC_RELAYER_TICKS_TOTAL,
+            "outcome",
+            "e_stop_latched_degraded",
+        );
         let estop_failed_before = parse_labeled_prometheus_counter(
             &rendered_before,
             METRIC_RELAYER_TICKS_TOTAL,
@@ -1668,6 +1693,11 @@ mod tests {
         });
         HeartbeatRelayer::record_tick_outcome(&RelayerTickOutcome::EStopTriggered {
             reason: "test_estop".into(),
+        });
+        HeartbeatRelayer::record_tick_outcome(&RelayerTickOutcome::EStopLatchedDegraded {
+            reason: "test_estop".into(),
+            safety_state: EStopState::ActiveStop,
+            code: "FAIL_CLOSED_ACTIVE_STOP_STALE_SAMPLE".into(),
         });
         HeartbeatRelayer::record_tick_outcome(&RelayerTickOutcome::EStopFailed {
             reason: "test_estop".into(),
@@ -1701,6 +1731,15 @@ mod tests {
                 "e_stop_triggered",
             ),
             estop_before + 1
+        );
+        assert_eq!(
+            parse_labeled_prometheus_counter(
+                &rendered_after,
+                METRIC_RELAYER_TICKS_TOTAL,
+                "outcome",
+                "e_stop_latched_degraded",
+            ),
+            estop_degraded_before + 1
         );
         assert_eq!(
             parse_labeled_prometheus_counter(
