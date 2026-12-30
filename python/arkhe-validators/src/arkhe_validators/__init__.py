@@ -9,6 +9,7 @@ from . import (
     cluster_client,
     governance_validators,
     likelihood_analysis,
+    tem_entanglement_tomography,
     thermodynamics_simulator,
     toon_ledger,
 )
@@ -18,6 +19,7 @@ __all__ = [
     "cluster_client",
     "governance_validators",
     "likelihood_analysis",
+    "tem_entanglement_tomography",
     "thermodynamics_simulator",
     "toon_ledger",
 ]
