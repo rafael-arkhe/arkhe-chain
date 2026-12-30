@@ -28,7 +28,7 @@ pub use barrier::{
 pub use cia402::{Cia402State, OperationMode, RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
 pub use ipc::{
     decode_ethercat_ipc_json, AuthorizationRequest, AuthorizedStepRequest, IpcRequest, IpcResponse,
-    PreemptionSummary, DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
+    PreemptionSummary, DEFAULT_SOCKET_PATH, IPC_ERR_FAULT_INJECTION_DISABLED, MAX_IPC_FRAME_BYTES,
 };
 pub use kinematic_parity::{
     validate_canonical_humanoid_33dof_models, validate_urdf_mjcf_parity,
