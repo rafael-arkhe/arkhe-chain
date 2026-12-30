@@ -5,22 +5,27 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import re
 from pathlib import Path
 
 import jsonschema
 import pytest
+import qiskit
 
 from arkhe_quantum_validator import grover_corrected
 from arkhe_quantum_validator.statevector_oracle import (
+    StatevectorOracleError,
     compute_oracle_provenance_payload_sha256,
     validate_oracle_envelope,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SCHEMA_PATH = REPO_ROOT / "schemas" / "quantum-execution-envelope.schema.json"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _load_schema_validator() -> jsonschema.Draft202012Validator:
+    assert SCHEMA_PATH.is_file(), f"Schema ausente em {SCHEMA_PATH}"
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     jsonschema.Draft202012Validator.check_schema(schema)
     return jsonschema.Draft202012Validator(schema)
@@ -57,8 +62,9 @@ def test_import_has_no_filesystem_side_effects(
 
 def test_run_grover_is_deterministic_with_seed() -> None:
     """Execuções repetidas com a mesma seed produzem contagens e QASM idênticos."""
-    first = grover_corrected.run_grover(shots=2048, seed=42)
-    second = grover_corrected.run_grover(shots=2048, seed=42)
+    fixed_ts = "2026-12-30T00:00:00Z"
+    first = grover_corrected.run_grover(shots=2048, seed=42, signed_at=fixed_ts)
+    second = grover_corrected.run_grover(shots=2048, seed=42, signed_at=fixed_ts)
 
     assert first["marked"] == "011001"
     assert first["fidelity"] > 0.9
@@ -102,26 +108,33 @@ def test_run_grover_emits_non_authoritative_envelope() -> None:
         seed=42,
         execution_regime="local_aer_ideal",
     )
+    assert "backend" not in ideal
     assert ideal["execution_regime"] == "local_aer_ideal"
     assert ideal["noise_model_applied"] is False
     assert ideal["authority_eligible"] is False
-    assert isinstance(ideal["sdk_version"], str) and "qiskit==" in ideal["sdk_version"]
-    assert ideal["backend"] == "aer_simulator"
+    assert ideal["sdk_version"].startswith(f"qiskit=={qiskit.__version__};qiskit-aer==")
 
     env_ideal = ideal["quantum_execution_envelope"]
+    assert ideal["execution_envelope"] == env_ideal
     schema_validator.validate(env_ideal)
     validate_oracle_envelope(env_ideal)
     expected_ideal_digest = _rust_parity_provenance_sha256(env_ideal)
     assert env_ideal["provenance_signature"]["payload_sha256"] == expected_ideal_digest
     assert env_ideal["provenance_signature"]["signature_hex"] == expected_ideal_digest
+    assert (
+        env_ideal["provenance_signature"]["signer_id"] == "arkhe-quantum-validator-grover-corrected"
+    )
     assert compute_oracle_provenance_payload_sha256(env_ideal) == expected_ideal_digest
     assert env_ideal["execution_regime"] == "local_aer_ideal"
     assert env_ideal["provider"] == "qiskit_aer_simulator"
+    assert env_ideal["backend_name"] == "aer_simulator"
     assert env_ideal["noise_model_applied"] is False
     assert env_ideal["calibration_timestamp"] is None
     assert env_ideal["authority_eligible"] is False
     assert env_ideal["circuit_ir_format"] == "openqasm3"
-    assert len(env_ideal["circuit_hash"]) == 64
+    assert _SHA256_HEX_RE.fullmatch(env_ideal["circuit_hash"])
+    assert env_ideal["payload"]["marked"] == "1010"
+    assert env_ideal["payload"]["n"] == 4
 
     noise_model = NoiseModel()
     noise_model.add_all_qubit_quantum_error(depolarizing_error(0.02, 1), ["h", "x", "rz", "p"])
@@ -136,12 +149,14 @@ def test_run_grover_emits_non_authoritative_envelope() -> None:
         noise_model=noise_model,
         calibration_timestamp="2026-12-30T00:00:00Z",
     )
+    assert "backend" not in noisy
     assert noisy["execution_regime"] == "local_aer_noisy"
     assert noisy["noise_model_applied"] is True
     assert noisy["authority_eligible"] is False
     assert noisy["fidelity"] < ideal["fidelity"]
 
     env_noisy = noisy["quantum_execution_envelope"]
+    assert noisy["execution_envelope"] == env_noisy
     schema_validator.validate(env_noisy)
     validate_oracle_envelope(env_noisy)
     expected_noisy_digest = _rust_parity_provenance_sha256(env_noisy)
@@ -150,6 +165,11 @@ def test_run_grover_emits_non_authoritative_envelope() -> None:
     assert env_noisy["noise_model_applied"] is True
     assert env_noisy["calibration_timestamp"] == "2026-12-30T00:00:00Z"
     assert env_noisy["authority_eligible"] is False
+
+    with pytest.raises(StatevectorOracleError, match="seed"):
+        grover_corrected.run_grover(shots=256, seed=None)
+    with pytest.raises(StatevectorOracleError, match="seed"):
+        grover_corrected.run_grover(shots=256, seed=-1)
 
 
 def test_run_grover_rejects_qpu_without_credentials_and_invalid_regimes(

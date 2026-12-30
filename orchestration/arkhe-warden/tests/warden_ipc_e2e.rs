@@ -647,3 +647,205 @@ async fn unix_socket_peercred_enforces_roles_permissions_and_protocol_hardening(
     let _ = tx.send(true);
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn test_warden_w4_pending_orders_survive_restart_and_synthesize_unknown_r_i37_r_i39() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("warden-restart-r37.sqlite");
+    let sock_path = dir.path().join("warden-restart-r37.sock");
+    let uid = current_effective_uid().unwrap();
+
+    // bound_ms = 30 + 10 + 5 = 45 ms.
+    let zombie_cfg = ZombieBoundConfig::new(30, 10, 5);
+    let policy1 =
+        WardenPeerPolicy::new(vec![uid], vec![], vec![uid.saturating_add(1)], None).unwrap();
+    let engine1 = Arc::new(
+        WardenEngine::open_with_mode(&db_path, policy1, InitialWardenMode::Open)
+            .unwrap()
+            .with_zombie_bound_monitor(ZombieBoundMonitor::new(zombie_cfg)),
+    );
+
+    let (tx1, rx1) = watch::channel(false);
+    let sock1 = sock_path.clone();
+    let server1 = tokio::spawn(async move {
+        arkhe_warden::server::serve_unix_socket_with_sweep_interval(
+            &sock1,
+            engine1,
+            rx1,
+            Duration::from_millis(10),
+        )
+        .await
+    });
+    wait_for_socket(&sock_path).await;
+
+    // 1. Revoga grant via IPC sem reportar record_outcome e derruba a instância #1 imediatamente.
+    let client = UnixSocketWardenClient::new(sock_path.clone(), Duration::from_secs(2));
+    let revoked = client
+        .revoke_grant(
+            "grant-restart-zombie-01",
+            "agent-worker",
+            "revogacao_antes_do_restart",
+        )
+        .await
+        .unwrap();
+    let expected_order_id = format!("revoke-epoch-{}-{}", revoked.epoch, revoked.grant_id);
+
+    let _ = tx1.send(true);
+    server1.await.unwrap().unwrap();
+
+    // 2. Reinicia WardenEngine sobre o mesmo SQLite WAL sem nenhuma chamada IPC CheckZombieBounds.
+    let policy2 =
+        WardenPeerPolicy::new(vec![uid], vec![], vec![uid.saturating_add(1)], None).unwrap();
+    let engine2 = Arc::new(
+        WardenEngine::open_with_mode(&db_path, policy2, InitialWardenMode::Open)
+            .unwrap()
+            .with_zombie_bound_monitor(ZombieBoundMonitor::new(zombie_cfg)),
+    );
+    let (tx2, rx2) = watch::channel(false);
+    let sock2 = sock_path.clone();
+    let engine2_ref = Arc::clone(&engine2);
+    let server2 = tokio::spawn(async move {
+        arkhe_warden::server::serve_unix_socket_with_sweep_interval(
+            &sock2,
+            engine2_ref,
+            rx2,
+            Duration::from_millis(10),
+        )
+        .await
+    });
+    wait_for_socket(&sock_path).await;
+
+    // 3. Aguarda varredura periódica autônoma sintetizar KillHookOutcome::Unknown (Origin::Warden).
+    let mut synthesized = Vec::new();
+    for _ in 0..100 {
+        synthesized = engine2.list_outcomes(&expected_order_id).unwrap();
+        if !synthesized.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        synthesized.len(),
+        1,
+        "daemon reiniciado deve sintetizar automaticamente 1 KillHookOutcome::Unknown sem IPC externo"
+    );
+    assert_eq!(synthesized[0].order_id, expected_order_id);
+    assert_eq!(
+        synthesized[0].target_address,
+        "grant:grant-restart-zombie-01"
+    );
+    assert_eq!(synthesized[0].outcome, KillHookOutcome::Unknown);
+    assert_eq!(synthesized[0].origin, OutcomeOrigin::Warden);
+
+    // 4. Múltiplos ciclos extras do sweeper não podem duplicar o registro Unknown no WAL.
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    assert_eq!(
+        engine2.list_outcomes(&expected_order_id).unwrap().len(),
+        1,
+        "varredura autônoma recorrente não deve duplicar KillHookOutcome::Unknown"
+    );
+
+    // 5. R-I39: nenhum worker externo consegue forjar Unknown ou OutcomeOrigin::Warden após restart.
+    let worker_unknown = client
+        .record_outcome(
+            &expected_order_id,
+            "grant:grant-restart-zombie-01",
+            KillHookOutcome::Unknown,
+            "tentativa_worker_forjar_unknown",
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        worker_unknown,
+        WardenError::WorkerCannotReportUnknown
+    ));
+
+    let _ = tx2.send(true);
+    server2.await.unwrap().unwrap();
+}
+
+#[test]
+fn test_warden_startup_rejects_zero_zombie_w_max_ms_fail_closed() {
+    assert!(
+        arkhe_warden::server::validate_positive_zombie_bound_config(ZombieBoundConfig::new(
+            0, 10, 5
+        ))
+        .is_err()
+    );
+    assert!(
+        arkhe_warden::server::validate_positive_zombie_bound_config(ZombieBoundConfig::new(
+            1, 0, 0
+        ))
+        .is_ok()
+    );
+
+    let bin = env!("CARGO_BIN_EXE_arkhe-warden");
+    let uid = current_effective_uid().unwrap();
+    let dir = tempdir().unwrap();
+
+    // Caso 1: --zombie-w-max-ms 0 explícito falha fechado.
+    let sock2 = dir.path().join("warden-zero-cli.sock");
+    let db2 = dir.path().join("warden-zero-cli.sqlite");
+    let out2 = std::process::Command::new(bin)
+        .args([
+            "--socket",
+            sock2.to_str().unwrap(),
+            "--db-path",
+            db2.to_str().unwrap(),
+            "--allowed-client-uids",
+            &uid.to_string(),
+            "--expected-uid",
+            &uid.to_string(),
+            "--zombie-w-max-ms",
+            "0",
+        ])
+        .env_remove("ARKHE_WARDEN_ZOMBIE_W_MAX_MS")
+        .output()
+        .expect("executar binário arkhe-warden com --zombie-w-max-ms 0");
+    assert!(
+        !out2.status.success(),
+        "arkhe-warden deve falhar fechado com --zombie-w-max-ms 0"
+    );
+    let log2 = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(
+        log2.contains("zombie_w_max_ms"),
+        "erro de startup deve citar zombie_w_max_ms: {log2}"
+    );
+    assert!(!sock2.exists());
+
+    // Caso 2: ARKHE_WARDEN_ZOMBIE_W_MAX_MS=0 via ambiente falha fechado.
+    let sock3 = dir.path().join("warden-zero-env.sock");
+    let db3 = dir.path().join("warden-zero-env.sqlite");
+    let out3 = std::process::Command::new(bin)
+        .args([
+            "--socket",
+            sock3.to_str().unwrap(),
+            "--db-path",
+            db3.to_str().unwrap(),
+            "--allowed-client-uids",
+            &uid.to_string(),
+            "--expected-uid",
+            &uid.to_string(),
+        ])
+        .env("ARKHE_WARDEN_ZOMBIE_W_MAX_MS", "0")
+        .output()
+        .expect("executar binário arkhe-warden com ARKHE_WARDEN_ZOMBIE_W_MAX_MS=0");
+    assert!(
+        !out3.status.success(),
+        "arkhe-warden deve falhar fechado com ARKHE_WARDEN_ZOMBIE_W_MAX_MS=0"
+    );
+    let log3 = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out3.stdout),
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    assert!(
+        log3.contains("zombie_w_max_ms"),
+        "erro de startup deve citar zombie_w_max_ms: {log3}"
+    );
+    assert!(!sock3.exists());
+}

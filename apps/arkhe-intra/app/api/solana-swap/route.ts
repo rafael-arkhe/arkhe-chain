@@ -2,6 +2,7 @@ import { session } from '../../../lib/auth.mjs';
 import {
   allowedOrigins,
   cookie,
+  readBoundedJsonBody,
   readBoundedResponseText,
   validateOutboundGatewayUrl,
 } from '../../../lib/http.mjs';
@@ -52,16 +53,21 @@ export async function POST(request: Request) {
   if (request.headers.get('content-type')?.split(';')[0] !== 'application/json') {
     return json({ error: 'Envie JSON.' }, 415);
   }
-  const text = await request.text();
-  if (text.length > MAX_BODY_CHARS) {
-    return json({ error: 'Requisição maior que 512 KiB.' }, 413);
-  }
-
   let body: { action?: string; receiptId?: string; limit?: number; offset?: number; payload?: unknown };
   try {
-    body = JSON.parse(text);
-  } catch {
-    return json({ error: 'JSON inválido.' }, 400);
+    body = (await readBoundedJsonBody(request, MAX_BODY_CHARS)) as typeof body;
+  } catch (err) {
+    const status =
+      err && typeof err === 'object' && 'status' in err && typeof err.status === 'number'
+        ? err.status
+        : 400;
+    const message =
+      err instanceof Error && err.message
+        ? err.message
+        : status === 413
+          ? 'Requisição maior que 512 KiB.'
+          : 'JSON inválido.';
+    return json({ error: message }, status);
   }
 
   const cfg = gatewayConfig();
@@ -139,9 +145,7 @@ export async function POST(request: Request) {
       return json({ status: upstream.status, body: raw }, upstream.status);
     }
   } catch (cause) {
-    return json(
-      { error: `Falha ao contatar gateway Solana Swap: ${cause instanceof Error ? cause.message : 'erro desconhecido'}` },
-      502,
-    );
+    console.error('solana-swap upstream error', cause);
+    return json({ error: 'Falha ao contatar gateway Solana Swap.' }, 502);
   }
 }

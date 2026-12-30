@@ -14,13 +14,13 @@ from arkhe_quantum_validator.statevector_oracle import (
     _RFC3339_RE,
     QUANTUM_ENVELOPE_SCHEMA_VERSION,
     VALID_EXECUTION_REGIMES,
+    StatevectorOracleError,
     compute_oracle_provenance_payload_sha256,
     validate_oracle_envelope,
 )
 
 try:
     import qiskit
-    import qiskit.qasm2 as qasm2
     import qiskit.qasm3 as qasm3
     import qiskit_aer
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
@@ -34,6 +34,7 @@ except ImportError as exc:  # pragma: no cover
     ) from exc
 
 _BASIS_GATES = ["cx", "t", "tdg", "p", "h", "rz", "x", "ccx", "measure"]
+_VALIDATOR_SIGNER_ID = "arkhe-quantum-validator-v3"
 _DEFAULT_DETERMINISTIC_SIGNED_AT = "1970-01-01T00:00:00Z"
 
 
@@ -354,16 +355,20 @@ class QuantumResilienceValidatorV3:
         - ``execution_regime`` aceita ``local_aer_ideal`` (padrão) e ``local_aer_noisy`` (exige
           ``noise_model`` do ``qiskit_aer`` e ``calibration_timestamp`` RFC 3339); regimes QPU
           (``ibm_quantum_qpu``, ``azure_quantum_qpu``) falham fechado sem credenciais.
-        - ``seed`` (padrão ``42``; quando informado) garante determinismo na transpilação e na
+        - ``seed`` (padrão ``42``; obrigatório >= 0) garante determinismo na transpilação e na
           simulação.
         - O retorno inclui ``execution_regime``, ``sdk_version``, ``noise_model_applied``,
-          ``authority_eligible: False`` e ``quantum_execution_envelope`` validado contra
-          ``schemas/quantum-execution-envelope.schema.json``.
+          ``authority_eligible: False``, ``quantum_execution_envelope`` (e alias compatível
+          ``execution_envelope``) validado contra ``schemas/quantum-execution-envelope.schema.json``.
         """
         if shots <= 0:
             raise ValueError(f"shots deve ser positivo, obtido {shots}.")
         if iters <= 0:
             raise ValueError(f"iters deve ser positivo, obtido {iters}.")
+        if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+            raise StatevectorOracleError(
+                f"FAIL_CLOSED: seed determinística obrigatória (inteiro >= 0), obtido {seed!r}"
+            )
 
         resolved_target = self._resolve_target(latent_vector, target)
 
@@ -389,6 +394,7 @@ class QuantumResilienceValidatorV3:
                 "fidelity": sim_fidelity,
                 "is_resilient": sim_fidelity > 0.9,
                 "decomposition": decomposition,
+                "iters": iters,
                 "counts_total": len(sim_counts),
             }
 
@@ -400,18 +406,17 @@ class QuantumResilienceValidatorV3:
             noise_model=noise_model,
             calibration_timestamp=calibration_timestamp,
             signed_at=signed_at,
-            signer_id="arkhe-quantum-validator-v3",
+            signer_id=_VALIDATOR_SIGNER_ID,
             payload_builder=_build_payload,
         )
         fidelity = counts.get(resolved_target, 0) / shots
-        qasm_src = qasm2.dumps(qc_t)
+        is_resilient = fidelity > 0.9
 
         return {
             "marked_state": resolved_target,
             "fidelity": fidelity,
-            "is_resilient": fidelity > 0.9,
-            "circuit_hash": hashlib.sha3_256(qasm_src.encode()).hexdigest()[:16],
-            "backend": "aer_simulator",
+            "is_resilient": is_resilient,
+            "circuit_hash": envelope["circuit_hash"],
             "decomposition": decomposition,
             "shots": shots,
             "counts_total": len(counts),
@@ -420,6 +425,7 @@ class QuantumResilienceValidatorV3:
             "noise_model_applied": envelope["noise_model_applied"],
             "authority_eligible": False,
             "quantum_execution_envelope": envelope,
+            "execution_envelope": envelope,
         }
 
 
