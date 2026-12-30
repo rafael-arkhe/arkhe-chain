@@ -212,6 +212,8 @@ jobs:
       - run: python scripts/record_gate.py governance-duckdb-backend -- cargo test --locked -p arkhe-governance --features duckdb-backend
       - run: python scripts/record_gate.py rag-eval-gate -- cargo test --locked -p arkhe-ask --test rag_eval_gate
       - run: python scripts/record_gate.py cargo-test -- cargo test --workspace --locked
+      - name: Run Rust DB-T protocol aggregator (mapped protocols)
+        run: python scripts/record_gate.py rust-db-t-aggregator -- python3 scripts/rust_db_t_aggregator.py --output target/db-t-report.json
       - run: python scripts/record_gate.py work-vectors -- python scripts/generate_work_vectors.py --check
       - run: python scripts/record_gate.py release-vectors -- python scripts/generate_release_manifest_vectors.py --check
       - run: python scripts/record_gate.py idbind-vectors -- python scripts/generate_identity_binding_vectors.py --check
