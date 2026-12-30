@@ -12,9 +12,11 @@ instalado, apenas o modelo de ruído (numpy puro) fica disponível.
 
 from __future__ import annotations
 
-from typing import Literal, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 import numpy as np
+
+from .quantum_envelope import StatevectorSamplerAdapter
 
 __all__ = [
     "QISKIT_AVAILABLE",
@@ -33,26 +35,24 @@ class QPEResult(TypedDict):
     confidence: float
     counts: dict[str, int]
     n_est: int
-    execution_regime: Literal["ideal_statevector"]
+    execution_regime: Literal["local_aer_ideal"]
     noise_model: Literal["none", "classical_postprocess"]
     backend: Literal["qiskit.primitives.StatevectorSampler"]
     sdk_version: str
     seed: int
     authority_eligible: Literal[False]
+    quantum_execution_envelope: dict[str, Any]
     plasma_noise: NotRequired[float]
     density_perturb: NotRequired[float]
 
 
 try:
-    import qiskit
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
-    from qiskit.primitives import StatevectorSampler
+    from qiskit.primitives import StatevectorSampler  # noqa: F401
 
     QISKIT_AVAILABLE = True
-    QISKIT_VERSION = str(qiskit.__version__)
 except ImportError:  # pragma: no cover
     QISKIT_AVAILABLE = False
-    QISKIT_VERSION = ""
 
 
 def add_plasma_phase_noise(
@@ -134,9 +134,14 @@ def run_qpe(
 
     qc.measure(q_est, c_out)
 
-    sampler = StatevectorSampler(seed=seed)
-    job = sampler.run([qc], shots=shots)
-    counts = job.result()[0].data.c.get_counts()
+    adapter = StatevectorSamplerAdapter(signer_id="arkhe-rf-qpe-estimator")
+    counts, envelope = adapter.run(
+        qc,
+        shots=shots,
+        seed=seed,
+        classical_register="c",
+        payload={"n_est": n_est, "unitary_phase": phase},
+    )
 
     total_shots = int(sum(counts.values()))
     if total_shots <= 0:
@@ -148,18 +153,22 @@ def run_qpe(
     phi_estimated = k_decimal / (2**n_est)
     confidence = float(top_count / total_shots)
 
+    if envelope["execution_regime"] != "local_aer_ideal":
+        raise ValueError(f"execution_regime inesperado: {envelope['execution_regime']!r}")
+
     return {
         "phi_estimated": float(phi_estimated),
         "k_decimal": int(k_decimal),
         "confidence": confidence,
         "counts": counts,
         "n_est": n_est,
-        "execution_regime": "ideal_statevector",
+        "execution_regime": "local_aer_ideal",
         "noise_model": "none",
         "backend": "qiskit.primitives.StatevectorSampler",
-        "sdk_version": QISKIT_VERSION,
+        "sdk_version": str(envelope["sdk_version"]),
         "seed": seed,
         "authority_eligible": False,
+        "quantum_execution_envelope": envelope,
     }
 
 

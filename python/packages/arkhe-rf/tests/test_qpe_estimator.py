@@ -88,27 +88,30 @@ def test_qpe_provenance_and_authority_boundary():
         "sdk_version",
         "seed",
         "authority_eligible",
+        "quantum_execution_envelope",
     }
     assert required_fields.issubset(QPEResult.__required_keys__)
 
     raw = run_qpe(0.30, n_est=5, shots=1024, seed=42)
-    assert raw["execution_regime"] == "ideal_statevector"
+    assert raw["execution_regime"] == "local_aer_ideal"
     assert raw["noise_model"] == "none"
     assert raw["backend"] == "qiskit.primitives.StatevectorSampler"
     assert isinstance(raw["sdk_version"], str) and len(raw["sdk_version"]) > 0
     assert raw["seed"] == 42
     assert raw["authority_eligible"] is False
+    assert raw["quantum_execution_envelope"]["execution_regime"] == "local_aer_ideal"
 
     clean = run_qpe_with_plasma_noise(0.30, n_est=5, shots=1024, density_perturb=0.0, seed=42)
-    assert clean["execution_regime"] == "ideal_statevector"
+    assert clean["execution_regime"] == "local_aer_ideal"
     assert clean["noise_model"] == "none"
     assert clean["backend"] == "qiskit.primitives.StatevectorSampler"
     assert clean["sdk_version"] == raw["sdk_version"]
     assert clean["seed"] == 42
     assert clean["authority_eligible"] is False
+    assert clean["quantum_execution_envelope"]["execution_regime"] == "local_aer_ideal"
 
     noisy = run_qpe_with_plasma_noise(0.30, n_est=5, shots=1024, density_perturb=10.0, seed=42)
-    assert noisy["execution_regime"] == "ideal_statevector"
+    assert noisy["execution_regime"] == "local_aer_ideal"
     assert noisy["noise_model"] == "classical_postprocess"
     assert noisy["backend"] == "qiskit.primitives.StatevectorSampler"
     assert noisy["sdk_version"] == raw["sdk_version"]

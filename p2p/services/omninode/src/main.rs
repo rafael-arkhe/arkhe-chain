@@ -184,10 +184,10 @@ async fn main() {
                     service = "omninode",
                     storage_path = %path.display(),
                     error = %err,
-                    "Falha ao abrir armazenamento SQLite WAL de chunks do OmniNode"
+                    "Falha ao abrir armazenamento SQLite WAL cifrado P4 de chunks do OmniNode"
                 );
                 eprintln!(
-                    "Falha ao abrir armazenamento SQLite WAL de chunks do OmniNode '{}': {err}",
+                    "Falha ao abrir armazenamento SQLite WAL cifrado P4 de chunks do OmniNode '{}': {err}",
                     path.display()
                 );
                 telemetry.shutdown().await;

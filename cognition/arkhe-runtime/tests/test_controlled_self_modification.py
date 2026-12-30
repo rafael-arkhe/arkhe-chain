@@ -380,6 +380,79 @@ def test_ed25519_signed_proposal_accepted_and_forged_signature_rejected() -> Non
     assert res_stale.reason_code == "STATE_DIGEST_MISMATCH"
 
 
+@pytest.mark.parametrize(
+    ("label", "transform"),
+    [
+        ("leading_trailing_space", lambda s: f" {s} "),
+        ("tab_and_newline", lambda s: f"\t{s}\n"),
+        ("uppercase", lambda s: s.upper()),
+        ("mixed_case", lambda s: s[:16].upper() + s[16:]),
+        ("internal_whitespace", lambda s: s[:62] + "  " + s[64:]),
+    ],
+)
+def test_ed25519_proposal_signature_rejects_whitespace_and_uppercase_hex(
+    label: str, transform: Any
+) -> None:
+    """Fail-closed: assinatura Ed25519 de proposta rejeita espaços e hex maiúsculo/misto."""
+    priv, pub_hex = _make_ed25519_keypair()
+    cycle = AgenticCognitiveCycle(
+        identity=f"b4-strict-hex-{label}",
+        trusted_self_mod_pubkey_hex=pub_hex,
+        episodic_memory=_make_episodic_memory(),
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        allow_simulation_fallback=True,
+    )
+    state_before = copy.deepcopy(cycle.capture_modifiable_state())
+
+    base = cycle.propose_self_modification(
+        proposal_id=f"b4-strict-hex-{label}",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 46.0},
+    )
+    valid_sig = priv.sign(base.proposal_digest.encode("ascii")).hex()
+    bad_sig = transform(valid_sig)
+
+    ok_helper, reason_helper = self_modification_module._verify_ed25519_proposal_signature(
+        proposal_digest=base.proposal_digest,
+        signature_hex=bad_sig,
+        pubkey_hex=pub_hex,
+    )
+    assert ok_helper is False
+    assert reason_helper == "missing_or_malformed_signature_hex"
+
+    mutated = SelfModificationProposal(
+        proposal_id=base.proposal_id,
+        target_domain=base.target_domain,
+        parameter_updates=base.parameter_updates,
+        skill_updates=base.skill_updates,
+        state_digest_before=base.state_digest_before,
+        proposal_digest=base.proposal_digest,
+        rationale=base.rationale,
+        signature_hex=bad_sig,
+        metadata=base.metadata,
+    )
+    res_bad = cycle.apply_self_modification(mutated)
+    assert res_bad.applied is False
+    assert res_bad.reason_code == "INVALID_PROPOSAL_SIGNATURE"
+    assert cycle.capture_modifiable_state() == state_before
+
+    # Assinatura canônica em hex minúsculo sem espaços continua sendo aceita.
+    canonical = SelfModificationProposal(
+        proposal_id=base.proposal_id,
+        target_domain=base.target_domain,
+        parameter_updates=base.parameter_updates,
+        skill_updates=base.skill_updates,
+        state_digest_before=base.state_digest_before,
+        proposal_digest=base.proposal_digest,
+        rationale=base.rationale,
+        signature_hex=valid_sig,
+        metadata=base.metadata,
+    )
+    res_ok = cycle.apply_self_modification(canonical)
+    assert res_ok.applied is True
+    assert cycle.meta.alpha == pytest.approx(46.0)
+
+
 def test_rejects_validator_exception_or_indeterminate_state_fail_closed() -> None:
     """Erro em validador ou estado indeterminado bloqueia a proposta fail-closed sem mutação."""
     cycle = AgenticCognitiveCycle(identity="b4-indeterminate-node", allow_simulation_fallback=True)
