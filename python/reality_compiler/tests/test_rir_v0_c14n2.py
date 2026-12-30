@@ -12,6 +12,8 @@ import ast
 import hashlib
 import json
 import math
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -491,3 +493,153 @@ def test_digest_and_json_value_fail_closed_checks() -> None:
 
     with pytest.raises(RealityIrSemanticError, match="NaN/Inf"):
         JsonValue.from_python({"bad": math.nan})
+
+
+def test_browser_bridge_payload_matches_rir_v0_c14n2_digest() -> None:
+    """Teste consumidor cross-runtime: Node.js (AB-M17) == Python stdlib (RIR-C14N-2) + /reality-compiler/v1."""
+    from reality_compiler.service_cli import API_PREFIX, ApiRequest, RealityCompilerService
+
+    repo_root = Path(__file__).resolve().parents[3]
+    fixture_path = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "browser_bridge_rir_v0_c14n2.fixture.json"
+    )
+    bridge_path = repo_root / "browser" / "arkhe-agi-browser" / "cognitive_research_bridge.mjs"
+    assert fixture_path.is_file(), f"Fixture compartilhada ausente: {fixture_path}"
+    assert bridge_path.is_file(), f"Ponte cognitiva ausente: {bridge_path}"
+
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    contract = fixture["contract"]
+
+    node_script = (
+        "import fs from 'node:fs';"
+        "import { pathToFileURL } from 'node:url';"
+        "const [bridgeFile, fixtureFile] = process.argv.slice(1);"
+        "const mod = await import(pathToFileURL(bridgeFile).href);"
+        "const fixture = JSON.parse(fs.readFileSync(fixtureFile, 'utf8'));"
+        "const bridge = new mod.RealityCompilerBridge();"
+        "const observation = bridge.compileCapturedPageToObservation(fixture.captured_page);"
+        "const candidate_claim = bridge.compileCandidateClaim(observation, fixture.candidate_claim);"
+        "const typed_artifact = bridge.compileTypedArtifact("
+        "  fixture.typed_artifact.node_type,"
+        "  fixture.typed_artifact.payload"
+        ");"
+        "process.stdout.write(JSON.stringify({ observation, candidate_claim, typed_artifact }));"
+    )
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script, str(bridge_path), str(fixture_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    emitted = json.loads(proc.stdout)
+
+    for artifact_key in ("observation", "candidate_claim", "typed_artifact"):
+        artifact = emitted[artifact_key]
+        assert artifact["schema_version"] == contract["schema_version"]
+        assert artifact["schema_version"] != "RC-M01..M12/v0.1"
+        assert artifact["canonicalization_profile"] == RIR_C14N_2_PROFILE
+        assert artifact["can_authorize_browser_action"] is False
+
+        rir_doc = artifact["reality_ir_document"]
+        assert rir_doc["format"] == REALITY_IR_FORMAT
+        assert rir_doc["format_version"] == REALITY_IR_FORMAT_VERSION
+        assert rir_doc["canonicalization_profile"] == RIR_C14N_2_PROFILE
+
+        report = validate_reality_ir_v0(rir_doc)
+        assert report.valid is True
+        c14n = canonicalize_rir_c14n_2(rir_doc)
+
+        assert artifact["artifact_sha256"] == c14n.digest.hex
+        assert artifact["rir_c14n_2_digest"] == {
+            "algorithm": "sha256",
+            "hex": c14n.digest.hex,
+            "domain_separator": RIR_C14N_2_DOMAIN_SEPARATOR,
+        }
+        assert rir_doc["provenance"]["canonical_digest"] == artifact["rir_c14n_2_digest"]
+        assert report.digest == c14n.digest
+
+    # Valida ingestão da observação emitida pela ponte na superfície /reality-compiler/v1
+    obs = emitted["observation"]
+    service = RealityCompilerService()
+    response = service.handle(
+        ApiRequest(
+            method="POST",
+            path=f"{API_PREFIX}/observations",
+            body={
+                "observation_id": obs["observation_id"],
+                "source_id": obs["provenance"]["source_url"],
+                "epistemic_category": "OBSERVATION",
+                "is_synthetic": False,
+                "observed_at_utc": obs["provenance"]["captured_at"],
+                "payload": obs["reality_ir_document"],
+                "metadata": {
+                    "schema_version": obs["schema_version"],
+                    "canonicalization_profile": obs["canonicalization_profile"],
+                    "artifact_sha256": obs["artifact_sha256"],
+                },
+            },
+        )
+    )
+    assert response.status_code == 201, response.body
+    assert response.body["observation_id"] == obs["observation_id"]
+    assert response.body["epistemic_category"] == "OBSERVATION"
+    assert response.body["is_synthetic"] is False
+    assert len(response.body["raw_digest_sha256"]) == 64
+
+
+def test_ab_m17_to_reality_ir_v0_envelope_validates_with_rir_c14n_2() -> None:
+    """Valida envelopes emitidos por `cognitive_research_bridge.mjs::toRealityIrV0Envelope()`."""
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node runtime indisponível neste ambiente")
+        return
+
+    repo_root = Path(__file__).resolve().parents[3]
+    bridge_path = repo_root / "browser" / "arkhe-agi-browser" / "cognitive_research_bridge.mjs"
+    script = f"""
+import {{ RealityCompilerBridge, KnowledgeNodeType }} from {json.dumps(bridge_path.as_uri())};
+const bridge = new RealityCompilerBridge();
+const obs = bridge.compileCapturedPageToObservation({{
+  source_url: "https://example.org/benchmark",
+  captured_at: "2026-12-29T12:10:00Z",
+  tab_identity: {{ tab_id: "tab-17", origin: "https://example.org" }},
+  content: "latencia_p99_ms=42",
+  title: "Benchmark Público",
+}});
+const claim = bridge.compileCandidateClaim(obs, {{
+  statement: "A latência p99 observada na captura foi de 42ms.",
+}});
+const evalRec = bridge.compileTypedArtifact(KnowledgeNodeType.EVALUATION_RECORD, {{
+  summary: "Registro inicial sem validação independente",
+}});
+console.log(JSON.stringify({{
+  obs_schema: obs.schema_version,
+  claim_schema: claim.schema_version,
+  envelopes: [
+    bridge.toRealityIrV0Envelope(obs),
+    bridge.toRealityIrV0Envelope(claim, {{ createdAt: "2026-12-29T12:15:00Z" }}),
+    bridge.toRealityIrV0Envelope(evalRec, {{ createdAt: "2026-12-29T12:20:00Z" }}),
+  ],
+}}));
+"""
+    proc = subprocess.run(
+        [node_bin, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    emitted = json.loads(proc.stdout)
+    assert emitted["obs_schema"] == REALITY_IR_PROTO_PACKAGE
+    assert emitted["claim_schema"] == REALITY_IR_PROTO_PACKAGE
+
+    for envelope in emitted["envelopes"]:
+        report = validate_reality_ir_v0(envelope)
+        assert report.valid is True
+        assert report.format == REALITY_IR_FORMAT
+        assert report.format_version == REALITY_IR_FORMAT_VERSION
+        assert report.canonicalization_profile == RIR_C14N_2_PROFILE
+        c14n = canonicalize_rir_c14n_2(envelope)
+        assert c14n.digest == report.digest

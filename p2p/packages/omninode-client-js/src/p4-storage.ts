@@ -667,7 +667,7 @@ function normalizeHttpEndpoint(rawUrl: string): string {
   return rawUrl.replace(/\/+$/, "");
 }
 
-function buildMultipartBody(boundary: string, ciphertext: Uint8Array): Uint8Array {
+function buildMultipartBody(boundary: string, ciphertext: Uint8Array) {
   const enc = new TextEncoder();
   const head = enc.encode(
     `--${boundary}\r\n` +
