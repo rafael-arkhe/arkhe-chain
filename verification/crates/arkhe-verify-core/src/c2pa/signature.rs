@@ -10,7 +10,7 @@ use crate::hash::blake3_256;
 #[cfg(feature = "c2pa-standard")]
 use der::Decode;
 use ed25519_dalek::{Signature, VerifyingKey};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 #[cfg(feature = "c2pa-standard")]
@@ -101,6 +101,12 @@ pub struct SignatureVerification {
     pub findings: Vec<String>,
 }
 
+fn parse_strict_json<T: DeserializeOwned>(raw: &str, err_msg: &str) -> Result<T, VerifyError> {
+    let value = crate::parse_json_str_no_duplicate_keys(raw)
+        .map_err(|e| VerifyError::InvalidInput(format!("{err_msg}: {e}")))?;
+    serde_json::from_value(value).map_err(|_| VerifyError::InvalidInput(err_msg.into()))
+}
+
 fn parse_key(text: &str) -> Result<VerifyingKey, VerifyError> {
     let bytes = hex::decode(text)
         .map_err(|_| VerifyError::InvalidInput("trust root public key is not hex".into()))?;
@@ -178,10 +184,10 @@ pub fn verify_standard(
             "standard C2PA input exceeds maximum size limit".into(),
         ));
     }
-    let envelope: StandardEnvelope = serde_json::from_str(envelope_json)
-        .map_err(|_| VerifyError::InvalidInput("standard C2PA envelope is malformed".into()))?;
-    let roots: StandardTrustRoots = serde_json::from_str(trust_roots_json)
-        .map_err(|_| VerifyError::InvalidInput("standard C2PA trust roots are malformed".into()))?;
+    let envelope: StandardEnvelope =
+        parse_strict_json(envelope_json, "standard C2PA envelope is malformed")?;
+    let roots: StandardTrustRoots =
+        parse_strict_json(trust_roots_json, "standard C2PA trust roots are malformed")?;
 
     if envelope.schema != 1 || roots.schema != 1 {
         return Err(VerifyError::InvalidInput(
@@ -289,10 +295,9 @@ pub fn verify(
         }
     }
 
-    let envelope: Envelope = serde_json::from_str(envelope_json)
+    let envelope: Envelope = serde_json::from_value(raw)
         .map_err(|_| VerifyError::InvalidInput("signature envelope is malformed".into()))?;
-    let roots: TrustRoots = serde_json::from_str(trust_roots_json)
-        .map_err(|_| VerifyError::InvalidInput("trust roots are malformed".into()))?;
+    let roots: TrustRoots = parse_strict_json(trust_roots_json, "trust roots are malformed")?;
 
     if envelope.schema != 1 || roots.schema != 1 {
         return Err(VerifyError::InvalidInput(
@@ -428,8 +433,8 @@ fn envelope_claim_canonical_sha256(
             VerifyError::InvalidInput("verified standard envelope missing claim digest".into())
         })
     } else {
-        let envelope: Envelope = serde_json::from_str(envelope_json)
-            .map_err(|_| VerifyError::InvalidInput("signature envelope is malformed".into()))?;
+        let envelope: Envelope =
+            parse_strict_json(envelope_json, "signature envelope is malformed")?;
         let canonical = canonicalize_claim_v2(&envelope.claim)?;
         Ok(hex::encode(Sha256::digest(&canonical)))
     }
@@ -586,8 +591,8 @@ fn verify_sidecar_dsse_receipt(
             "sidecar trust roots exceed maximum size limit".into(),
         ));
     }
-    let sidecar_roots: TrustRoots = serde_json::from_str(raw_sidecar_roots)
-        .map_err(|_| VerifyError::InvalidInput("sidecar trust roots are malformed".into()))?;
+    let sidecar_roots: TrustRoots =
+        parse_strict_json(raw_sidecar_roots, "sidecar trust roots are malformed")?;
     if sidecar_roots.schema != 1 {
         return Err(VerifyError::InvalidInput(
             "sidecar trust roots require schema 1".into(),
@@ -777,8 +782,8 @@ pub fn verify_with_sidecar_verdict(
             "sidecar_trust_roots_json is required when verifying a sidecar verdict".into(),
         )
     })?;
-    let sidecar: SidecarStandardVerdict = serde_json::from_str(raw_sidecar)
-        .map_err(|_| VerifyError::InvalidInput("sidecar standard verdict is malformed".into()))?;
+    let sidecar: SidecarStandardVerdict =
+        parse_strict_json(raw_sidecar, "sidecar standard verdict is malformed")?;
     if sidecar.schema != 1 {
         return Err(VerifyError::InvalidInput(
             "sidecar verdict requires schema 1".into(),

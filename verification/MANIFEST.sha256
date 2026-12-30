@@ -72,7 +72,7 @@ cd79db5d23980b77e200d5a3f47915dceb5ab48ed6f9e3cdee36601cf05dfb92  crates/arkhe-v
 0004ca7c699c3547d48072d50455cb99b53c13998f01bac554354f19991d1960  crates/arkhe-verify-core/src/c2pa/cose.rs
 84209a3eb25edc79534bff3da2e4d09ae44131ba65508b1d7c1bc8e62fec7c03  crates/arkhe-verify-core/src/c2pa/jumbf.rs
 23013f796b74a001271fcc604732472977555f63454276d9286dfb786a0f0b48  crates/arkhe-verify-core/src/c2pa/mod.rs
-42f193956b19e08795c6abfa2bbb271c13b1019419a6979bb063000fd948f6dc  crates/arkhe-verify-core/src/c2pa/signature.rs
+1f7e62dbf948de4a934fe0e024efffd82f53de4b42ca8e3cc3eb871f4aec219d  crates/arkhe-verify-core/src/c2pa/signature.rs
 e24e24abd6eef79a768a1991265bdc4c01ef626578df03cafd164e2b5d36184d  crates/arkhe-verify-core/src/c2pa/x509.rs
 65e5791cc4087d3c6826bfd02bd21b94758bdae9de0c362aa163c4b07a36e35c  crates/arkhe-verify-core/src/cbor/canonical.rs
 062c7d23610f4c45947371076cca384cd12e9787f7fe578e52b29520fcb22038  crates/arkhe-verify-core/src/cbor/domain.rs
@@ -132,7 +132,7 @@ a78c3f913091b9672e8ed8fb31e6db5d37e3ab46bbd1282fdfc1af9c9455229e  crates/arkhe-v
 e29eaf747eeb67b8e82cdec9f7139c18967f7f8cd26c20b9ecf03803997ed785  crates/arkhe-verify-core/tests/aid_v06.rs
 fbbb6b338c0da8b0ff2e4f25d61cd4238f821112debba02db711a41c53b30fba  crates/arkhe-verify-core/tests/aid_v07.rs
 43e72e0d05887c229903f2d317a69c88e3196e975462925ecb62222740a1f40e  crates/arkhe-verify-core/tests/arc_reconciliation.rs
-071089048585e2eabd869fdfd54e68f369da231329ac849c818b0d77fe246d9b  crates/arkhe-verify-core/tests/c2pa_signature.rs
+9dee4cb06828c47dd5460609c7f97c3cb790cf604b3db46c61afd2cc8116a184  crates/arkhe-verify-core/tests/c2pa_signature.rs
 d42118d0658764ef4b05addb15ba5fe04d5d1bb1fd79fddb3a7f6d3b77ee7481  crates/arkhe-verify-core/tests/cbor.rs
 00538df2b1b3d8d2d556580b867220175f3d391aba3e9c49d1b3a5271e875510  crates/arkhe-verify-core/tests/custody.rs
 8f8b37347034b3d3e7402cf1aae2fbabc870f635be102f094d241042db8e251c  crates/arkhe-verify-core/tests/entitlement.rs
