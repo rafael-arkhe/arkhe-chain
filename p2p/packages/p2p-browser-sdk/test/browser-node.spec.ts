@@ -1040,7 +1040,10 @@ test("pos_handshake_against_live_omninode_ws_server", async () => {
 
   if (omninodeBin) {
     const idKeyPath = path.join("/tmp", `omninode-test-id-${Date.now()}-${randomBytes(4).toString("hex")}.key`);
-    const child = spawn(omninodeBin, ["--allow-volatile-state"], {
+    const child = spawn(
+      omninodeBin,
+      ["--allow-volatile-state", "--allow-insecure-no-kya-handshake"],
+      {
       env: {
         ...process.env,
         OMNINODE_LISTEN_ADDR: "/ip4/127.0.0.1/tcp/0",
