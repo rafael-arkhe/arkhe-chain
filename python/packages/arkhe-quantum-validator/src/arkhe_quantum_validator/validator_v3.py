@@ -6,22 +6,170 @@ Gera circuito (Qiskit ou síntese v-chain com ancillas), simula e certifica. (v1
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
-from pathlib import Path
+import os
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from arkhe_quantum_validator.statevector_oracle import (
+    _RFC3339_RE,
+    QUANTUM_ENVELOPE_SCHEMA_VERSION,
+    VALID_EXECUTION_REGIMES,
+    compute_oracle_provenance_payload_sha256,
+    validate_oracle_envelope,
+)
+
 try:
+    import qiskit
     import qiskit.qasm2 as qasm2
+    import qiskit.qasm3 as qasm3
+    import qiskit_aer
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
     from qiskit.circuit.library import grover_operator
-    from qiskit.providers.basic_provider import BasicSimulator
     from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
+    from qiskit_aer import AerSimulator
+    from qiskit_aer.noise import NoiseModel
 except ImportError as exc:  # pragma: no cover
     raise RuntimeError(
-        "validator_v3 requires qiskit (instale o extra 'quantum' no workspace uv)"
+        "validator_v3 requires qiskit e qiskit-aer (instale o extra 'quantum' no workspace uv)"
     ) from exc
 
 _BASIS_GATES = ["cx", "t", "tdg", "p", "h", "rz", "x", "ccx", "measure"]
+_DEFAULT_DETERMINISTIC_SIGNED_AT = "1970-01-01T00:00:00Z"
+
+
+def _detect_sdk_version() -> str:
+    qiskit_ver = getattr(qiskit, "__version__", "unknown")
+    aer_ver = getattr(qiskit_aer, "__version__", "unknown")
+    return f"qiskit=={qiskit_ver};qiskit-aer=={aer_ver}"
+
+
+def _execute_aer_and_build_envelope(
+    qc_t: QuantumCircuit,
+    *,
+    shots: int,
+    seed: int | None,
+    execution_regime: str,
+    noise_model: Any | None,
+    calibration_timestamp: str | None,
+    signed_at: str | None,
+    signer_id: str,
+    payload_builder: Callable[[dict[str, int]], Mapping[str, Any]],
+) -> tuple[dict[str, int], dict[str, Any], str]:
+    """Executa circuito transpilado no AerSimulator e emite envelope validado fail-closed."""
+    if not isinstance(execution_regime, str) or execution_regime not in VALID_EXECUTION_REGIMES:
+        raise ValueError(
+            f"FAIL_CLOSED: execution_regime inválido: {execution_regime!r}. "
+            f"Valores aceitos: {sorted(VALID_EXECUTION_REGIMES)}."
+        )
+
+    if execution_regime == "ibm_quantum_qpu":
+        token = os.environ.get("IBM_QUANTUM_TOKEN", "").strip()
+        if not token:
+            raise RuntimeError(
+                "FAIL_CLOSED: credenciais IBM Quantum Runtime ausentes "
+                "(IBM_QUANTUM_TOKEN não configurado)."
+            )
+        raise RuntimeError(
+            "FAIL_CLOSED: execução QPU remota em ibm_quantum_qpu bloqueada sem sessão "
+            "IBM Quantum Runtime autenticada."
+        )
+
+    if execution_regime == "azure_quantum_qpu":
+        resource_id = os.environ.get("AZURE_QUANTUM_RESOURCE_ID", "").strip()
+        location = os.environ.get("AZURE_QUANTUM_LOCATION", "").strip()
+        if not resource_id or not location:
+            raise RuntimeError(
+                "FAIL_CLOSED: credenciais Azure Quantum ausentes "
+                "(AZURE_QUANTUM_RESOURCE_ID / AZURE_QUANTUM_LOCATION)."
+            )
+        raise RuntimeError(
+            "FAIL_CLOSED: execução QPU remota em azure_quantum_qpu bloqueada sem workspace "
+            "Azure Quantum autenticado."
+        )
+
+    if execution_regime == "local_aer_ideal":
+        if noise_model is not None:
+            raise ValueError(
+                "FAIL_CLOSED: noise_model não pode ser informado no regime local_aer_ideal; "
+                "utilize execution_regime='local_aer_noisy'."
+            )
+        if calibration_timestamp is not None and (
+            not isinstance(calibration_timestamp, str)
+            or not _RFC3339_RE.fullmatch(calibration_timestamp)
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: calibration_timestamp fora do formato RFC 3339: "
+                f"{calibration_timestamp!r}"
+            )
+        noise_model_applied = False
+    else:
+        # local_aer_noisy
+        if noise_model is None or not isinstance(noise_model, NoiseModel):
+            raise ValueError(
+                "FAIL_CLOSED: local_aer_noisy exige uma instância válida de "
+                "qiskit_aer.noise.NoiseModel."
+            )
+        if not isinstance(calibration_timestamp, str) or not _RFC3339_RE.fullmatch(
+            calibration_timestamp
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: local_aer_noisy exige calibration_timestamp válido no formato RFC 3339."
+            )
+        noise_model_applied = True
+
+    sim_kwargs: dict[str, Any] = {}
+    if noise_model is not None:
+        sim_kwargs["noise_model"] = noise_model
+    if seed is not None:
+        sim_kwargs["seed_simulator"] = seed
+
+    run_kwargs: dict[str, Any] = {"shots": shots}
+    if seed is not None:
+        run_kwargs["seed_simulator"] = seed
+
+    counts = dict(AerSimulator(**sim_kwargs).run(qc_t, **run_kwargs).result().get_counts())
+
+    qasm3_src = str(qasm3.dumps(qc_t))
+    circuit_hash_sha256 = hashlib.sha256(qasm3_src.encode("utf-8")).hexdigest()
+    sdk_version = _detect_sdk_version()
+    resolved_signed_at = (
+        signed_at
+        if signed_at is not None
+        else (
+            calibration_timestamp
+            if calibration_timestamp is not None
+            else _DEFAULT_DETERMINISTIC_SIGNED_AT
+        )
+    )
+
+    envelope: dict[str, Any] = {
+        "schema_version": QUANTUM_ENVELOPE_SCHEMA_VERSION,
+        "execution_regime": execution_regime,
+        "provider": "qiskit_aer_simulator",
+        "backend_name": "aer_simulator",
+        "sdk_version": sdk_version,
+        "circuit_ir_format": "openqasm3",
+        "circuit_hash": circuit_hash_sha256,
+        "seed": seed,
+        "shots": shots,
+        "calibration_timestamp": calibration_timestamp,
+        "noise_model_applied": noise_model_applied,
+        "authority_eligible": False,
+        "provenance_signature": {
+            "algorithm": "sha256-envelope-digest-v1",
+            "payload_sha256": "",
+            "signature_hex": "",
+            "signer_id": signer_id,
+            "signed_at": resolved_signed_at,
+        },
+        "payload": dict(payload_builder(counts)),
+    }
+    digest = compute_oracle_provenance_payload_sha256(envelope)
+    envelope["provenance_signature"]["payload_sha256"] = digest
+    envelope["provenance_signature"]["signature_hex"] = digest
+
+    validated_envelope = validate_oracle_envelope(envelope)
+    return counts, validated_envelope, sdk_version
 
 
 def _validate_bitstring(marked: str) -> str:
@@ -82,7 +230,6 @@ def _apply_vchain_mcx(
 class QuantumResilienceValidatorV3:
     def __init__(self, use_ancilla: bool = False):
         self.use_ancilla = use_ancilla
-        self.script_path = Path(__file__).with_name("grover_corrected.py")
 
     @staticmethod
     def _resolve_target(
@@ -233,11 +380,28 @@ class QuantumResilienceValidatorV3:
             seed_transpiler=seed,
         )
         qc_t = pm.run(qc)
-        counts = (
-            BasicSimulator()
-            .run(qc_t, shots=shots, seed_simulator=seed)
-            .result()
-            .get_counts()
+        decomposition = "ancilla" if self.use_ancilla else "qiskit"
+
+        def _build_payload(sim_counts: dict[str, int]) -> dict[str, Any]:
+            sim_fidelity = sim_counts.get(resolved_target, 0) / shots
+            return {
+                "marked_state": resolved_target,
+                "fidelity": sim_fidelity,
+                "is_resilient": sim_fidelity > 0.9,
+                "decomposition": decomposition,
+                "counts_total": len(sim_counts),
+            }
+
+        counts, envelope, sdk_version = _execute_aer_and_build_envelope(
+            qc_t,
+            shots=shots,
+            seed=seed,
+            execution_regime=execution_regime,
+            noise_model=noise_model,
+            calibration_timestamp=calibration_timestamp,
+            signed_at=signed_at,
+            signer_id="arkhe-quantum-validator-v3",
+            payload_builder=_build_payload,
         )
         fidelity = counts.get(resolved_target, 0) / shots
         qasm_src = qasm2.dumps(qc_t)
@@ -247,10 +411,15 @@ class QuantumResilienceValidatorV3:
             "fidelity": fidelity,
             "is_resilient": fidelity > 0.9,
             "circuit_hash": hashlib.sha3_256(qasm_src.encode()).hexdigest()[:16],
-            "backend": "basic_simulator",
-            "decomposition": "ancilla" if self.use_ancilla else "qiskit",
+            "backend": "aer_simulator",
+            "decomposition": decomposition,
             "shots": shots,
             "counts_total": len(counts),
+            "execution_regime": execution_regime,
+            "sdk_version": sdk_version,
+            "noise_model_applied": envelope["noise_model_applied"],
+            "authority_eligible": False,
+            "quantum_execution_envelope": envelope,
         }
 
 
