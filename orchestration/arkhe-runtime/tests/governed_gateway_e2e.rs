@@ -228,7 +228,7 @@ async fn governed_gateway_blocks_external_effect_on_warden_deny_or_missing_causa
             AuthorityRole::SafetyOfficer,
         ),
     );
-    let warden_policy = WardenPeerPolicy::new(vec![], vec![uid], None).unwrap();
+    let warden_policy = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
     let warden_engine = Arc::new(
         WardenEngine::open_with_mode(&warden_db, warden_policy, InitialWardenMode::Open)
             .unwrap()

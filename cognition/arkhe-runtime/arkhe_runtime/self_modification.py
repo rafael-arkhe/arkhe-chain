@@ -803,9 +803,9 @@ def _verify_ed25519_proposal_signature(
 ) -> tuple[bool, str]:
     if _Ed25519PublicKey is None:
         return False, "ed25519_crypto_unavailable"
-    if not isinstance(signature_hex, str) or not is_strict_hex(signature_hex, 128):
+    if not isinstance(signature_hex, str) or not is_strict_hex(signature_hex, expected_len=128):
         return False, "missing_or_malformed_signature_hex"
-    if not is_strict_hex(pubkey_hex, 64):
+    if not is_strict_hex(pubkey_hex, expected_len=64):
         return False, "invalid_trusted_proposer_pubkey_hex"
     try:
         vk = _Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex))

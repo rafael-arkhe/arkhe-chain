@@ -1444,6 +1444,30 @@ impl ChunkStorage {
     }
 }
 
+/// Inicializa o [`ChunkStorage`] do daemon `omninode` em modo P4 estrito com
+/// [`XChaCha20Poly1305ChunkCodec`] (`I-07`, `I-08`, `P2P-AC15`, `P2P-AC16`).
+///
+/// - Se `storage_path` for `Some(path)`, abre o armazenamento SQLite WAL cifrado.
+/// - Se `storage_path` for `None` e `allow_volatile` for `true`, abre o armazenamento
+///   SQLite em memória cifrado.
+/// - Caso contrário, falha de forma fechada (*fail-closed*).
+pub fn build_daemon_chunk_storage(
+    storage_path: Option<&Path>,
+    allow_volatile: bool,
+) -> Result<ChunkStorage, ChunkStorageError> {
+    let codec: Arc<dyn EncryptedChunkCodec> = Arc::new(XChaCha20Poly1305ChunkCodec);
+    if let Some(path) = storage_path {
+        ChunkStorage::open_encrypted(path, codec)
+    } else if allow_volatile {
+        ChunkStorage::in_memory_encrypted(codec)
+    } else {
+        Err(ChunkStorageError::Persistence(
+            "Inicialização bloqueada (fail-closed): defina OMNINODE_STORAGE_PATH para persistência durável SQLite WAL ou passe --allow-volatile-state explicitamente para autorizar execução volátil."
+                .to_string(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

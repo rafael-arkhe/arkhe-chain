@@ -80,6 +80,10 @@ impl WardenClient for AllowAllTestWarden {
         Err(WardenError::Protocol("unused in test fixture".into()))
     }
 
+    async fn check_zombie_bounds(&self) -> Result<usize, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
     async fn check_zombie_bound(
         &self,
         _order_id: &str,

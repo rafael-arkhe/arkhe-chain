@@ -26,6 +26,12 @@ from typing import Any
 import numpy as np
 
 from .elt_contract import split_train_test_indices
+from .quantum_envelope import (
+    build_quantum_execution_envelope,
+    compute_circuit_ir_hash,
+    detect_qiskit_sdk_version,
+    export_circuit_openqasm3,
+)
 
 __all__ = [
     "QISKIT_AVAILABLE",
@@ -120,6 +126,7 @@ class QuantumSVMPipeline:
         svc_c: float = 1.0,
     ):
         self._rng = np.random.default_rng(seed)
+        self.seed = int(seed)
         self.kernel_obj = QuantumKernel(n_qubits=n_qubits, reps=reps, seed=seed)
         from sklearn.decomposition import PCA
         from sklearn.preprocessing import StandardScaler
@@ -159,7 +166,7 @@ class QuantumSVMPipeline:
         return float(accuracy_score(np.asarray(y), self.predict(X)))
 
     def report(self, X_test=None, y_test=None, dataset_note: str = "sintético") -> dict:
-        result = {"dataset_regime": dataset_note, "n_qubits": self.embed_dim}
+        result: dict[str, Any] = {"dataset_regime": dataset_note, "n_qubits": self.embed_dim}
         if X_test is not None and y_test is not None:
             result["acc_test"] = self.score(X_test, y_test)
         if self.train_emb_ is not None:
@@ -172,6 +179,30 @@ class QuantumSVMPipeline:
             "(≥10 h RF+ELF). Comparação final exige o mesmo dataset "
             "calibrado para clássico e quântico."
         )
+        sdk_version = detect_qiskit_sdk_version()
+        qasm3_src = export_circuit_openqasm3(self.kernel_obj.feature_map)
+        envelope = build_quantum_execution_envelope(
+            execution_regime="local_aer_ideal",
+            provider="qiskit_statevector_sampler",
+            backend_name="statevector_exact",
+            sdk_version=sdk_version,
+            circuit_ir_format="openqasm3",
+            circuit_hash=compute_circuit_ir_hash(qasm3_src),
+            seed=self.seed,
+            shots=1,
+            calibration_timestamp=None,
+            noise_model_applied=False,
+            authority_eligible=False,
+            signer_id="arkhe-rf-quantum-svm",
+            payload={
+                "dataset_regime": dataset_note,
+                "n_qubits": self.embed_dim,
+            },
+        )
+        result["execution_regime"] = envelope["execution_regime"]
+        result["sdk_version"] = sdk_version
+        result["authority_eligible"] = False
+        result["quantum_execution_envelope"] = envelope
         return result
 
 
@@ -188,6 +219,7 @@ class VQClassifier:
         if not QISKIT_AVAILABLE:
             raise ImportError("qiskit necessário. `pip install 'arkhe-rf[quantum]'`")
         self._rng = np.random.default_rng(seed)
+        self.seed = int(seed)
         self.n_qubits = int(n_qubits)
         self.feature_map = zz_feature_map(feature_dimension=self.n_qubits, reps=1)
         self._data_params = list(self.feature_map.parameters)
@@ -246,6 +278,47 @@ class VQClassifier:
 
         return float(accuracy_score(np.asarray(y), self.predict(X)))
 
+    def report(self, X_test=None, y_test=None, dataset_note: str = "sintético") -> dict:
+        """Emite relatório honesto com envelope de proveniência quântica validado."""
+        result: dict[str, Any] = {
+            "dataset_regime": dataset_note,
+            "n_qubits": self.n_qubits,
+            "fitted": bool(self.fitted_),
+        }
+        if X_test is not None and y_test is not None:
+            result["acc_test"] = self.score(X_test, y_test)
+        result["disclaimer"] = (
+            "Classificador VQC experimental em Statevector ideal; sem alegação de "
+            "vantagem quântica nem elegibilidade de autoridade."
+        )
+        sdk_version = detect_qiskit_sdk_version()
+        template_circuit = self.feature_map.compose(self.ansatz)
+        qasm3_src = export_circuit_openqasm3(template_circuit)
+        envelope = build_quantum_execution_envelope(
+            execution_regime="local_aer_ideal",
+            provider="qiskit_statevector_sampler",
+            backend_name="statevector_exact",
+            sdk_version=sdk_version,
+            circuit_ir_format="openqasm3",
+            circuit_hash=compute_circuit_ir_hash(qasm3_src),
+            seed=self.seed,
+            shots=1,
+            calibration_timestamp=None,
+            noise_model_applied=False,
+            authority_eligible=False,
+            signer_id="arkhe-rf-vqc",
+            payload={
+                "dataset_regime": dataset_note,
+                "n_qubits": self.n_qubits,
+                "fitted": bool(self.fitted_),
+            },
+        )
+        result["execution_regime"] = envelope["execution_regime"]
+        result["sdk_version"] = sdk_version
+        result["authority_eligible"] = False
+        result["quantum_execution_envelope"] = envelope
+        return result
+
 
 _split_train_test_indices = split_train_test_indices
 
@@ -302,6 +375,8 @@ def compare_quantum_classical(
     rbf.fit(X_tr, y_tr)
     acc_c = float(accuracy_score(y_te, rbf.predict(X_te)))
 
+    qpipe_report = qpipe.report()
+
     return {
         "acc_quantum_qkm": acc_q,
         "acc_classical_rbf": acc_c,
@@ -315,6 +390,10 @@ def compare_quantum_classical(
             "Mesmo feature space; diferença observada NÃO constitui "
             "vantagem quântica até validação em dataset real."
         ),
+        "execution_regime": qpipe_report["execution_regime"],
+        "sdk_version": qpipe_report["sdk_version"],
+        "authority_eligible": False,
+        "quantum_execution_envelope": qpipe_report["quantum_execution_envelope"],
     }
 
 

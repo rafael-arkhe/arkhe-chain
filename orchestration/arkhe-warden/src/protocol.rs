@@ -32,6 +32,7 @@ pub const CODE_PEER_CRED_UNAVAILABLE: &str = "PEER_CRED_UNAVAILABLE";
 pub const CODE_INVALID_REQUEST: &str = "INVALID_REQUEST";
 pub const CODE_STORE_UNAVAILABLE: &str = "STORE_UNAVAILABLE";
 pub const CODE_WORKER_CANNOT_REPORT_UNKNOWN: &str = "WORKER_CANNOT_REPORT_UNKNOWN";
+pub const CODE_UNTRUSTED_OUTCOME_ORIGIN: &str = "UNTRUSTED_OUTCOME_ORIGIN";
 pub const CODE_ZOMBIE_BOUND_EXCEEDED: &str = "ZOMBIE_BOUND_EXCEEDED";
 pub const CODE_NON_OPERATOR_AUTHORITY_REQUIRED: &str = "NON_OPERATOR_AUTHORITY_REQUIRED";
 pub const CODE_INVALID_ORDER_SIGNATURE: &str = "INVALID_ORDER_SIGNATURE";
@@ -158,6 +159,17 @@ impl ZombieBoundConfig {
         self.w_max_ms
             .saturating_add(self.delta_h_ms)
             .saturating_add(self.epsilon_ms)
+    }
+}
+
+/// Configuração padrão fail-closed de limite de vida zumbi em W4 (`R-I37`):
+/// `w_max_ms = 5000`, `delta_h_ms = 1000`, `epsilon_ms = 500` (`bound_ms = 6500`).
+pub const DEFAULT_ZOMBIE_BOUND_CONFIG: ZombieBoundConfig =
+    ZombieBoundConfig::new(5_000, 1_000, 500);
+
+impl Default for ZombieBoundConfig {
+    fn default() -> Self {
+        DEFAULT_ZOMBIE_BOUND_CONFIG
     }
 }
 
@@ -505,19 +517,30 @@ pub struct OutcomeReportRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum WardenError {
     #[error(
-        "política de UIDs SO_PEERCRED vazia: ao menos um UID de cliente ou operador é obrigatório"
+        "política de UIDs SO_PEERCRED vazia: ao menos um UID de cliente, operador ou autoridade de reset é obrigatório"
     )]
     EmptyAllowedUids,
+    #[error(
+        "FAIL_CLOSED: política SO_PEERCRED inválida: UID {uid} aparece em múltiplos conjuntos de papéis (client/operator/reset_authority devem ser disjuntos) (R-I40)"
+    )]
+    OverlappingPeerRoleUids { uid: u32 },
     #[error("política de PIDs SO_PEERCRED inválida: lista não pode conter PID <= 0")]
     InvalidAllowedPids,
     #[error("UID de peer não autorizado via SO_PEERCRED: {uid}")]
     UnauthorizedPeerUid { uid: u32 },
     #[error("PID de peer ausente ou não autorizado via SO_PEERCRED: {pid:?}")]
     UnauthorizedPeerPid { pid: Option<i32> },
-    #[error("operação W4 (reset) restrita a UID de operador autorizado via SO_PEERCRED: {uid}")]
+    #[error("operação W4 (reset) restrita a UID de autoridade de reset autenticada via SO_PEERCRED: {uid}")]
     OperatorRoleRequired { uid: u32 },
     #[error("FAIL_CLOSED: worker não pode reportar outcome UNKNOWN; exclusivo do Warden (R-I39)")]
     WorkerCannotReportUnknown,
+    #[error(
+        "FAIL_CLOSED: peer {peer_role:?} autenticado via SO_PEERCRED não pode reivindicar origin {claimed_origin:?} (R-I39)"
+    )]
+    UntrustedOutcomeOrigin {
+        peer_role: Option<WardenPeerRole>,
+        claimed_origin: OutcomeOrigin,
+    },
     #[error("FAIL_CLOSED: limite de vida zumbi excedido em W4 (age_ms={age_ms}, bound_ms={bound_ms}) (R-I37)")]
     ZombieBoundExceeded { age_ms: u64, bound_ms: u64 },
     #[error("FAIL_CLOSED: reset de latch em W2 exige autoridade não-operador (recebido {role:?}) (R-I40)")]
@@ -581,31 +604,50 @@ impl WardenPeerCredentials {
 #[serde(rename_all = "snake_case")]
 pub enum WardenPeerRole {
     /// Cliente operacional autorizado (ex.: `arkhe-broker-daemon` ou `arkhe-kernel`):
-    /// pode executar `W1` (`check_grant`), `W2` (`revoke_grant`), `W3` (`engage_halt`), `status` e `health`,
+    /// pode executar `W1` (`check_grant`), `W2` (`revoke_grant`), `W3` (`engage_halt`),
+    /// `record_outcome` (sempre como `OutcomeOrigin::Worker`), `check_zombie_bounds`, `status` e `health`,
     /// mas NUNCA `W4` (`reset`).
     Client,
-    /// Operador supervisionado autorizado: pode executar todas as operações `W1–W4`, incluindo `W4` (`reset`).
+    /// Operador operacional autorizado: pode executar `W1–W3`, `record_outcome`, `check_zombie_bounds`,
+    /// `status` e `health`, mas NUNCA `W4` (`reset`) (`R-I40`).
     Operator,
+    /// Autoridade não-operador distinta autenticada via `SO_PEERCRED` (`SafetyOfficer` / `CustodianQuorum`):
+    /// único papel autorizado a executar `W4` (`reset_with_authority`) (`R-I40`).
+    ResetAuthority,
 }
 
-/// Política fail-closed de autorização via `SO_PEERCRED` (UID + PID positivo).
+/// Política fail-closed de autorização via `SO_PEERCRED` (UID + PID positivo) com três conjuntos
+/// estritamente disjuntos: `client_uids`, `operator_uids` e `reset_authority_uids`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WardenPeerPolicy {
     client_uids: Vec<u32>,
     operator_uids: Vec<u32>,
+    reset_authority_uids: Vec<u32>,
     allowed_pids: Option<Vec<i32>>,
 }
 
 impl WardenPeerPolicy {
-    /// Cria uma política explícita de UIDs, falhando fechado se ambas as listas estiverem vazias
+    /// Cria uma política explícita de UIDs, falhando fechado se todas as listas estiverem vazias,
+    /// se houver qualquer interseção entre `client_uids`, `operator_uids` e `reset_authority_uids` (`R-I40`),
     /// ou se `allowed_pids` contiver lista vazia ou `PID <= 0`.
     pub fn new(
         client_uids: Vec<u32>,
         operator_uids: Vec<u32>,
+        reset_authority_uids: Vec<u32>,
         allowed_pids: Option<Vec<i32>>,
     ) -> Result<Self, WardenError> {
-        if client_uids.is_empty() && operator_uids.is_empty() {
+        if client_uids.is_empty() && operator_uids.is_empty() && reset_authority_uids.is_empty() {
             return Err(WardenError::EmptyAllowedUids);
+        }
+        for &uid in &operator_uids {
+            if reset_authority_uids.contains(&uid) || client_uids.contains(&uid) {
+                return Err(WardenError::OverlappingPeerRoleUids { uid });
+            }
+        }
+        for &uid in &client_uids {
+            if reset_authority_uids.contains(&uid) {
+                return Err(WardenError::OverlappingPeerRoleUids { uid });
+            }
         }
         if let Some(ref pids) = allowed_pids {
             if pids.is_empty() || pids.iter().any(|&p| p <= 0) {
@@ -615,6 +657,7 @@ impl WardenPeerPolicy {
         Ok(Self {
             client_uids,
             operator_uids,
+            reset_authority_uids,
             allowed_pids,
         })
     }
@@ -627,15 +670,20 @@ impl WardenPeerPolicy {
         &self.operator_uids
     }
 
+    pub fn reset_authority_uids(&self) -> &[u32] {
+        &self.reset_authority_uids
+    }
+
     pub fn allowed_pids(&self) -> Option<&[i32]> {
         self.allowed_pids.as_deref()
     }
 
-    /// Classifica o peer autenticado pelo kernel via `SO_PEERCRED`.
-    /// Se o UID constar em `operator_uids`, recebe papel `Operator`; caso contrário, se constar em
-    /// `client_uids`, recebe papel `Client`. Qualquer outro UID ou `PID <= 0` falha fechado.
+    /// Classifica o peer autenticado pelo kernel via `SO_PEERCRED` nos três conjuntos disjuntos
+    /// (`ResetAuthority`, `Operator`, `Client`). Qualquer outro UID ou `PID <= 0` falha fechado.
     pub fn authorize(&self, creds: WardenPeerCredentials) -> Result<WardenPeerRole, WardenError> {
-        let role = if self.operator_uids.contains(&creds.uid) {
+        let role = if self.reset_authority_uids.contains(&creds.uid) {
+            WardenPeerRole::ResetAuthority
+        } else if self.operator_uids.contains(&creds.uid) {
             WardenPeerRole::Operator
         } else if self.client_uids.contains(&creds.uid) {
             WardenPeerRole::Client
@@ -767,17 +815,26 @@ pub enum WardenCommand {
     /// `W3`: aciona a parada global (halt) do Warden.
     EngageHalt { reason: String },
     /// `W4`: reset supervisionado autenticado por envelope criptográfico [`SignedWardenOrder`]
-    /// assinado em Ed25519 por autoridade não-operador (`SafetyOfficer` / `CustodianQuorum`, `R-I40`),
-    /// mantendo `SO_PEERCRED` como defesa em profundidade e preservando integralmente `revoked_grants`.
+    /// assinado em Ed25519 por autoridade não-operador (`SafetyOfficer` / `CustodianQuorum`, `R-I40`)
+    /// e restrito a peer [`WardenPeerRole::ResetAuthority`] via `SO_PEERCRED`,
+    /// preservando integralmente `revoked_grants`.
     Reset { signed_order: SignedWardenOrder },
     /// `W4`: registra outcome de kill-hook v4.2 (`R-I38`, `R-I39`) na tabela append-only do SQLite WAL.
-    /// A origem (`OutcomeOrigin`) é derivada estritamente no servidor (nunca auto-declarada pelo peer).
+    ///
+    /// A origem efetiva é sempre derivada no servidor a partir do `SO_PEERCRED` (`OutcomeOrigin::Worker`
+    /// para peers externos). Qualquer tentativa de reivindicar `origin: Some(OutcomeOrigin::Warden)`
+    /// via JSON falha fechado com `CODE_UNTRUSTED_OUTCOME_ORIGIN`.
     RecordOutcome {
         order_id: String,
         target_address: String,
         outcome: KillHookOutcome,
+        #[serde(default)]
+        origin: Option<OutcomeOrigin>,
         detail: String,
     },
+    /// `W4`: varre ordens de parada pendentes contra o [`ZombieBoundMonitor`] (`R-I37`),
+    /// sintetizando `KillHookOutcome::Unknown` com `OutcomeOrigin::Warden` quando o prazo expira.
+    CheckZombieBounds {},
     /// `W4`: avalia limite de vida zumbi (`R-I37`) via `ZombieBoundMonitor` no servidor;
     /// em estouro, falha fechado e registra `KillHookOutcome::Unknown` com `OutcomeOrigin::Warden`.
     CheckZombieBound {
@@ -857,14 +914,16 @@ pub trait WardenService: Send + Sync {
     ) -> Result<WardenHaltState, WardenError>;
 
     /// `W4`: reset supervisionado autenticado por [`SignedWardenOrder`] Ed25519 de autoridade
-    /// não-operador (`R-I40`), preservando integralmente `revoked_grants`.
+    /// não-operador (`R-I40`), exigindo peer [`WardenPeerRole::ResetAuthority`] via `SO_PEERCRED`
+    /// e preservando integralmente `revoked_grants`.
     async fn reset_with_signed_order(
         &self,
         peer: WardenPeerCredentials,
         signed_order: SignedWardenOrder,
     ) -> Result<WardenHaltState, WardenError>;
 
-    /// `W4`: registra outcome de kill-hook v4.2 (`R-I38`, `R-I39`) derivando `origin` no servidor.
+    /// `W4`: registra outcome de kill-hook v4.2 (`R-I38`, `R-I39`) no store append-only,
+    /// derivando [`OutcomeOrigin`] exclusivamente do papel autenticado via `SO_PEERCRED`.
     async fn record_outcome(
         &self,
         peer: WardenPeerCredentials,
@@ -873,6 +932,10 @@ pub trait WardenService: Send + Sync {
         outcome: KillHookOutcome,
         detail: String,
     ) -> Result<OutcomeReportRecord, WardenError>;
+
+    /// `W4`: verifica prazos de ordens de parada pendentes no [`ZombieBoundMonitor`] (`R-I37`),
+    /// sintetizando `OutcomeReportRecord { outcome: Unknown, origin: Warden }` em caso de expiração.
+    async fn check_zombie_bounds(&self, peer: WardenPeerCredentials) -> Result<usize, WardenError>;
 
     /// `W4`: verifica limite de vida zumbi (`R-I37`) via `ZombieBoundMonitor` no servidor;
     /// em estouro, persiste `KillHookOutcome::Unknown` com `OutcomeOrigin::Warden` e falha fechado.
@@ -917,8 +980,8 @@ pub trait WardenClient: Send + Sync {
         signed_order: &SignedWardenOrder,
     ) -> Result<WardenHaltState, WardenError>;
 
-    /// `W4`: registra outcome de kill-hook v4.2 (`R-I38`, `R-I39`) junto ao daemon Warden
-    /// (com `origin` derivada estritamente no servidor).
+    /// `W4`: registra outcome de kill-hook v4.2 (`R-I38`, `R-I39`) junto ao daemon Warden.
+    /// A origem é sempre derivada no servidor a partir do `SO_PEERCRED` do peer conectado.
     async fn record_outcome(
         &self,
         order_id: &str,
@@ -926,6 +989,9 @@ pub trait WardenClient: Send + Sync {
         outcome: KillHookOutcome,
         detail: &str,
     ) -> Result<OutcomeReportRecord, WardenError>;
+
+    /// `W4`: aciona varredura do [`ZombieBoundMonitor`] (`R-I37`) no daemon Warden.
+    async fn check_zombie_bounds(&self) -> Result<usize, WardenError>;
 
     /// `W4`: solicita verificação do limite de vida zumbi (`R-I37`) junto ao daemon Warden.
     async fn check_zombie_bound(
