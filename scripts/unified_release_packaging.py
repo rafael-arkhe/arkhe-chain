@@ -683,6 +683,139 @@ def _smoke_desktop_linux(root: Path) -> ReleaseSmokeStatus:
     )
 
 
+_DOCKER_HTTP_RUNTIME_BASES = frozenset(
+    {"node", "python", "python3", "deno", "bun", "nginx", "caddy", "httpd", "traefik"}
+)
+_DOCKER_HTTP_PROBE_TOOL_RE = re.compile(r"\b(?:curl|wget)\b", re.IGNORECASE)
+_DOCKER_FROM_RE = re.compile(r"^FROM\s+(.+)$", re.IGNORECASE)
+_DOCKER_USER_RE = re.compile(r"^USER\s+(.+)$", re.IGNORECASE)
+_DOCKER_HEALTHCHECK_RE = re.compile(r"^HEALTHCHECK\s+(.+)$", re.IGNORECASE)
+_DOCKER_RUN_RE = re.compile(r"^RUN\s+(.+)$", re.IGNORECASE)
+
+
+def _iter_dockerfile_instructions(text: str) -> list[str]:
+    """Extrai instruções lógicas de um Dockerfile resolvendo continuações com `\\`."""
+    instructions: list[str] = []
+    buffer = ""
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.endswith("\\"):
+            buffer += stripped[:-1].rstrip() + " "
+            continue
+        instructions.append((buffer + stripped).strip())
+        buffer = ""
+    if buffer.strip():
+        instructions.append(buffer.strip())
+    return instructions
+
+
+def _parse_dockerfile_from_image(from_args: str) -> str:
+    """Extrai o nome normalizado da imagem base em uma instrução `FROM`."""
+    for token in from_args.split():
+        if token.startswith("--"):
+            continue
+        return token.strip().strip("\"'").lower()
+    return ""
+
+
+def _validate_dockerfile_prod_hardening(rel: str, text: str) -> None:
+    """Valida endurecimento de produção no último estágio `FROM` de um Dockerfile.
+
+    Regras fail-closed:
+    - Exige ao menos uma instrução `FROM` válida;
+    - Exige `USER <não-root>` efetivo no último estágio (rejeita ausência, `root` ou UID `0`);
+    - Para estágios finais `distroless`/`scratch`, rejeita `HEALTHCHECK` baseado em `CMD-SHELL`
+      ou forma shell;
+    - Para estágios finais não-`distroless`/não-`scratch` com shell/runtime HTTP (ex.: imagem base
+      `node`/`python` ou `RUN` instalando `curl`/`wget`), exige `HEALTHCHECK` declarado (sem
+      `HEALTHCHECK NONE`).
+    """
+    instructions = _iter_dockerfile_instructions(text)
+    stages: list[tuple[str, list[str]]] = []
+    for instr in instructions:
+        from_match = _DOCKER_FROM_RE.match(instr)
+        if from_match is not None:
+            base_image = _parse_dockerfile_from_image(from_match.group(1))
+            stages.append((base_image, []))
+        elif stages:
+            stages[-1][1].append(instr)
+
+    if not stages:
+        raise RuntimeError(f"Dockerfile inválido (sem instrução FROM): {rel}")
+
+    base_image, final_stage = stages[-1]
+    if not base_image:
+        raise RuntimeError(f"Dockerfile inválido (estágio final FROM sem imagem base): {rel}")
+
+    last_user: str | None = None
+    healthchecks: list[str] = []
+    has_http_probe_tool = False
+
+    for instr in final_stage:
+        user_match = _DOCKER_USER_RE.match(instr)
+        if user_match is not None:
+            last_user = user_match.group(1).strip()
+            continue
+        hc_match = _DOCKER_HEALTHCHECK_RE.match(instr)
+        if hc_match is not None:
+            healthchecks.append(hc_match.group(1).strip())
+            continue
+        run_match = _DOCKER_RUN_RE.match(instr)
+        if run_match is not None and _DOCKER_HTTP_PROBE_TOOL_RE.search(run_match.group(1)):
+            has_http_probe_tool = True
+
+    if last_user is None:
+        raise RuntimeError(
+            f"Dockerfile sem diretiva USER não-root no estágio final ({base_image}): {rel}"
+        )
+
+    user_principal = last_user.split(":", 1)[0].strip().strip("\"'")
+    if (
+        not user_principal
+        or user_principal.lower() == "root"
+        or (user_principal.isdigit() and int(user_principal) == 0)
+    ):
+        raise RuntimeError(
+            f"Dockerfile proibido com USER root/0 no estágio final (`USER {last_user}`): {rel}"
+        )
+
+    is_distroless_or_scratch = base_image == "scratch" or "distroless" in base_image
+    if is_distroless_or_scratch:
+        for hc_args in healthchecks:
+            if "cmd-shell" in hc_args.lower() or re.search(
+                r"\bCMD\s+(?!\[)", hc_args, re.IGNORECASE
+            ):
+                raise RuntimeError(
+                    "Dockerfile distroless/scratch sem shell não pode declarar HEALTHCHECK "
+                    f"baseado em CMD-SHELL/shell: {rel}"
+                )
+        return
+
+    image_without_digest = base_image.split("@", 1)[0]
+    image_without_tag = image_without_digest.split(":", 1)[0]
+    image_repo = image_without_tag.rsplit("/", 1)[-1]
+    requires_healthcheck = image_repo in _DOCKER_HTTP_RUNTIME_BASES or has_http_probe_tool
+
+    last_hc = healthchecks[-1] if healthchecks else None
+    if last_hc is not None and re.match(r"^NONE\b", last_hc, re.IGNORECASE):
+        raise RuntimeError(
+            f"Dockerfile não pode desabilitar sonda com `HEALTHCHECK NONE` no estágio final: {rel}"
+        )
+
+    if requires_healthcheck:
+        if last_hc is None:
+            raise RuntimeError(
+                "Dockerfile não-distroless com shell/runtime HTTP exige instrução HEALTHCHECK "
+                f"no estágio final ({base_image}): {rel}"
+            )
+        if not re.search(r"\bCMD\b", last_hc, re.IGNORECASE):
+            raise RuntimeError(
+                f"Dockerfile com HEALTHCHECK inválido (sem CMD) no estágio final: {rel}"
+            )
+
+
 def _smoke_docker_compose(root: Path) -> ReleaseSmokeStatus:
     compose_files = (
         "docker-compose.yml",
