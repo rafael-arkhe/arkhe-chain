@@ -1,4 +1,7 @@
-use arkhe_core::canonical::{encode_map_with_bytes, encode_value};
+use arkhe_core::canonical::{
+    encode_map_with_bytes, encode_value, from_strict_json_slice, StrictJsonError,
+};
+use serde::Deserialize;
 use serde_json::{json, Map};
 
 #[test]
@@ -60,4 +63,73 @@ fn duplicate_keys_cannot_create_ambiguous_cbor() {
         encode_map_with_bytes(fields.as_object().unwrap(), &[]).unwrap(),
         encode_value(&fields)
     );
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct StrictPayload {
+    id: String,
+    count: u64,
+}
+
+#[test]
+fn strict_json_accepts_valid_and_sibling_keys() {
+    let input = br#"{"left":{"k":1},"right":{"k":2},"items":[{"id":1},{"id":2}]}"#;
+    let parsed: serde_json::Value = from_strict_json_slice(input).expect("JSON válido");
+    assert_eq!(parsed["left"]["k"], 1);
+    assert_eq!(parsed["right"]["k"], 2);
+    assert_eq!(parsed["items"][1]["id"], 2);
+
+    let typed: StrictPayload =
+        from_strict_json_slice(br#"{"id":"abc","count":42}"#).expect("payload tipado válido");
+    assert_eq!(
+        typed,
+        StrictPayload {
+            id: "abc".into(),
+            count: 42
+        }
+    );
+}
+
+#[test]
+fn strict_json_rejects_duplicate_keys_nfc_collisions_trailing_and_unknown_fields() {
+    assert_eq!(
+        from_strict_json_slice::<serde_json::Value>(br#"{"a":1,"a":2}"#),
+        Err(StrictJsonError::DuplicateKey("a".to_string()))
+    );
+
+    assert_eq!(
+        from_strict_json_slice::<serde_json::Value>(br#"{"outer":{"inner":1,"inner":2}}"#),
+        Err(StrictJsonError::DuplicateKey("inner".to_string()))
+    );
+
+    assert_eq!(
+        from_strict_json_slice::<serde_json::Value>(br#"{"items":[{"x":1},{"y":2,"y":3}]}"#),
+        Err(StrictJsonError::DuplicateKey("y".to_string()))
+    );
+
+    assert_eq!(
+        from_strict_json_slice::<serde_json::Value>(br#"{"a":1,"\u0061":2}"#),
+        Err(StrictJsonError::DuplicateKey("a".to_string()))
+    );
+
+    assert_eq!(
+        from_strict_json_slice::<serde_json::Value>(br#"{"caf\u00e9":1,"cafe\u0301":2}"#),
+        Err(StrictJsonError::DuplicateKey("caf\u{00e9}".to_string()))
+    );
+
+    assert!(matches!(
+        from_strict_json_slice::<serde_json::Value>(br#"{"a":1} {"b":2}"#),
+        Err(StrictJsonError::InvalidJson(_))
+    ));
+
+    assert!(matches!(
+        from_strict_json_slice::<serde_json::Value>(br#"{"a": "#),
+        Err(StrictJsonError::InvalidJson(_))
+    ));
+
+    assert!(matches!(
+        from_strict_json_slice::<StrictPayload>(br#"{"id":"abc","count":42,"extra":true}"#),
+        Err(StrictJsonError::InvalidJson(_))
+    ));
 }

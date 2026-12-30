@@ -91,6 +91,12 @@ pub mod policy;
 pub mod pqc;
 #[cfg(feature = "full")]
 pub mod provenance_broker;
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+pub mod quantum_envelope;
 #[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod rbb;
 #[cfg(feature = "full")]

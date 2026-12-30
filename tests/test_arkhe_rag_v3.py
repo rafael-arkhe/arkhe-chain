@@ -68,6 +68,89 @@ class GatewayTests(unittest.TestCase):
     def test_empty_context_rejected(self):
         self.denied(lambda: self.prepared([]), "context_outside_candidates_or_invalid")
 
+    def test_add_source_rejects_whitespace_and_non_str_or_non_bytes(self):
+        for args in (
+            ("   ", "tenant", "v1", b"data"),
+            ("D", "   ", "v1", b"data"),
+            ("D", "tenant", "   ", b"data"),
+            (123, "tenant", "v1", b"data"),
+            ("D", 123, "v1", b"data"),
+            ("D", "tenant", 123, b"data"),
+            ("D", "tenant", "v1", "not-bytes"),
+            ("D", "tenant", "v1", bytearray(b"data")),
+            ("D", "tenant", "v1", b""),
+        ):
+            with self.subTest(args=args):
+                self.denied(lambda a=args: self.gateway.add_source(*a), "invalid_source")
+
+    def test_prepare_rejects_string_candidates_and_context(self):
+        self.denied(
+            lambda: self.gateway.prepare("g1", self.scope, "AB", ["A"]),
+            "context_outside_candidates_or_invalid",
+        )
+        self.denied(
+            lambda: self.gateway.prepare("g2", self.scope, ["A", "B"], "A"),
+            "context_outside_candidates_or_invalid",
+        )
+
+    def test_prepare_rejects_invalid_generation_id_and_element_types(self):
+        for generation_id, candidates, context in (
+            ("   ", ["A"], ["A"]),
+            (123, ["A"], ["A"]),
+            ("g1", ["A", "   "], ["A"]),
+            ("g1", ["A", 123], ["A"]),
+            ("g1", [["A"]], [["A"]]),
+            ("g1", ["A"], ["   "]),
+            ("g1", ["A"], [123]),
+        ):
+            with self.subTest(generation_id=generation_id, candidates=candidates, context=context):
+                self.denied(
+                    lambda g=generation_id, c=candidates, ctx=context: self.gateway.prepare(
+                        g, self.scope, c, ctx
+                    ),
+                    "context_outside_candidates_or_invalid",
+                )
+
+    def test_prepare_rejects_duplicate_context_and_candidates(self):
+        self.denied(
+            lambda: self.prepared(["A", "A"]),
+            "context_outside_candidates_or_invalid",
+        )
+        self.denied(
+            lambda: self.prepared(["A"], candidates=["A", "A", "B"]),
+            "context_outside_candidates_or_invalid",
+        )
+
+    def test_complete_rejects_string_citations(self):
+        self.prepared()
+        self.denied(
+            lambda: self.gateway.complete("g1", self.scope, "PRIVATE-ANSWER", "A"),
+            "invalid_answer",
+        )
+
+    def test_complete_rejects_duplicate_citations(self):
+        self.prepared()
+        self.denied(
+            lambda: self.gateway.complete("g1", self.scope, "PRIVATE-ANSWER", ["A", "A"]),
+            "invalid_answer",
+        )
+
+    def test_complete_rejects_invalid_citation_elements(self):
+        self.prepared()
+        for answer, citations in (
+            ("   ", ["A"]),
+            (123, ["A"]),
+            ("PRIVATE-ANSWER", []),
+            ("PRIVATE-ANSWER", ["   "]),
+            ("PRIVATE-ANSWER", [123]),
+            ("PRIVATE-ANSWER", [["A"]]),
+        ):
+            with self.subTest(answer=answer, citations=citations):
+                self.denied(
+                    lambda a=answer, c=citations: self.gateway.complete("g1", self.scope, a, c),
+                    "invalid_answer",
+                )
+
     def test_generation_requires_permission(self):
         self.permission("B", "generate", active=False)
         self.denied(self.prepared, "permission_denied")
@@ -299,6 +382,66 @@ class GatewayTests(unittest.TestCase):
         self.assertFalse(summary["llm_used"])
         self.assertEqual(summary["second_release"], "deny")
         self.assertNotIn("Synthetic reference", (output / "receipts.json").read_text())
+
+    def test_string_and_bytes_rejected_for_id_lists(self):
+        self.denied(
+            lambda: self.gateway.prepare("g1", self.scope, "AB", ["A"]),  # type: ignore[arg-type]
+            "context_outside_candidates_or_invalid",
+        )
+        self.denied(
+            lambda: self.gateway.prepare("g1", self.scope, ["A", "B"], "A"),  # type: ignore[arg-type]
+            "context_outside_candidates_or_invalid",
+        )
+        self.denied(
+            lambda: self.gateway.prepare("g1", self.scope, b"AB", ["A"]),  # type: ignore[arg-type]
+            "context_outside_candidates_or_invalid",
+        )
+        self.prepared(["A", "B"])
+        self.denied(
+            lambda: self.gateway.complete("g1", self.scope, "PRIVATE-ANSWER", "A"),  # type: ignore[arg-type]
+            "invalid_answer",
+        )
+        self.denied(
+            lambda: self.gateway.complete("g1", self.scope, "PRIVATE-ANSWER", b"A"),  # type: ignore[arg-type]
+            "invalid_answer",
+        )
+
+    def test_duplicate_and_blank_citations_rejected(self):
+        self.prepared(["A", "B"])
+        self.denied(
+            lambda: self.gateway.complete("g1", self.scope, "PRIVATE-ANSWER", ["A", "A"]),
+            "invalid_answer",
+        )
+        self.denied(
+            lambda: self.gateway.complete("g1", self.scope, "PRIVATE-ANSWER", ["   "]),
+            "invalid_answer",
+        )
+
+    def test_whitespace_ids_and_invalid_content_rejected(self):
+        for source_id, tenant, version, content in (
+            ("   ", "tenant", "v1", b"data"),
+            ("D", "   ", "v1", b"data"),
+            ("D", "tenant", "   ", b"data"),
+            ("D", "tenant", "v1", "not-bytes"),
+            ("D", "tenant", "v1", b""),
+        ):
+            with self.subTest(source_id=source_id, tenant=tenant, version=version, content=content):
+                self.denied(
+                    lambda: self.gateway.add_source(source_id, tenant, version, content),  # type: ignore[arg-type]
+                    "invalid_source",
+                )
+        self.denied(
+            lambda: self.gateway.prepare("   ", self.scope, ["A"], ["A"]),
+            "context_outside_candidates_or_invalid",
+        )
+        self.denied(
+            lambda: self.gateway.prepare("g1", self.scope, ["A", "   "], ["A"]),
+            "context_outside_candidates_or_invalid",
+        )
+        self.denied(
+            lambda: self.gateway.prepare("g1", self.scope, ["A"], ["   "]),
+            "context_outside_candidates_or_invalid",
+        )
 
 
 if __name__ == "__main__":
