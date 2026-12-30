@@ -858,7 +858,9 @@ impl Ap2RoleVerifier {
             .checked_add(ttl_secs)
             .ok_or("challenge expiration overflow")?;
         let mut raw = [0u8; 32];
+        // uuidv4-allow: security-token (entropia CSPRNG de challenge/nonce AP2)
         raw[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        // uuidv4-allow: security-token (entropia CSPRNG de challenge/nonce AP2)
         raw[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         Ok((b64url_encode(&raw), expires_at))
     }
@@ -1333,6 +1335,7 @@ impl HttpAp2RoleConnector {
             scope: AP2_SCOPE_ATTEST.to_owned(),
             iat: now,
             exp: now + 60,
+            // uuidv4-allow: security-token (jti criptográfico anti-replay de token delegado)
             jti: uuid::Uuid::new_v4().to_string(),
         };
         sign_delegated_runtime_token(&claims, &self.delegation_key)

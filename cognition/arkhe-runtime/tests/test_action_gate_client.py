@@ -3911,6 +3911,181 @@ def test_inference_envelope_hex_validators_reject_whitespace_bypass() -> None:
         _abi_address("0x" + "bb " * 20)
 
 
+@pytest.mark.parametrize(
+    "bad_value",
+    [True, False, 1.5, float("nan"), -1, 1 << 256],
+    ids=["bool_true", "bool_false", "float_1_5", "float_nan", "negative", "uint256_overflow"],
+)
+def test_f01_token_validators_reject_bool_float_negative_and_uint256_overflow(
+    bad_value: Any,
+) -> None:
+    """Fail-closed F0.1: rejeita bool, float/NaN, negativo e >= 2**256 em tokens de inferência."""
+    from arkhe_runtime.action_gate_client import (
+        InMemoryModelWeightsRegistry,
+        validate_inference_envelope,
+    )
+    from arkhe_runtime.inference_envelope import (
+        REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+        AgencyTier,
+        BitLlmInferenceReceiptPayload,
+        InferenceEnvelope,
+        _abi_uint256,
+        compute_accounted_tokens,
+        compute_bitllm_receipt_digest,
+        compute_sha256_hex,
+    )
+
+    with pytest.raises(ValueError):
+        _abi_uint256(bad_value)
+
+    with pytest.raises(ValueError):
+        compute_accounted_tokens(bad_value, 1)
+
+    with pytest.raises(ValueError):
+        compute_accounted_tokens(4, bad_value)
+
+    proposal_hash = keccak256_hex(b"proposal:f01-uint256-strict")
+    model_id = keccak256_hex(b"model:f01-uint256-strict")
+    weights_sha256 = keccak256_hex(b"weights:f01-uint256-strict")
+    seed = keccak256_hex(b"seed:f01-uint256-strict")
+    response_bytes = b"bitllm-f01-strict-response"
+    response_sha256 = compute_sha256_hex(response_bytes)
+    client_signer = "0x" + ("11" * 20)
+    server_signer = "0x" + ("22" * 20)
+    registry = InMemoryModelWeightsRegistry({model_id: weights_sha256})
+
+    for field_name in ("prompt_tokens", "completion_tokens", "accounted_tokens"):
+        digest_kwargs: dict[str, Any] = {
+            "proposal_hash": proposal_hash,
+            "model_id": model_id,
+            "weights_sha256": weights_sha256,
+            "response_sha256": response_sha256,
+            "prompt_tokens": 4,
+            "completion_tokens": 1,
+            "accounted_tokens": 2,
+            "client_signer": client_signer,
+            "server_signer": server_signer,
+        }
+        digest_kwargs[field_name] = bad_value
+        with pytest.raises(ValueError):
+            compute_bitllm_receipt_digest(**digest_kwargs)
+
+        valid_receipt_kwargs: dict[str, Any] = {
+            "weights": weights_sha256,
+            "response_bytes": response_bytes,
+            "response_sha256": response_sha256,
+            "prompt_tokens": 4,
+            "completion_tokens": 1,
+            "accounted_tokens": 2,
+            "client_signer": client_signer,
+            "server_signer": server_signer,
+            "client_sig": b"\x33" * 65,
+            "server_sig": b"\x44" * 65,
+        }
+        if field_name == "accounted_tokens" and bad_value is True:
+            valid_receipt_kwargs["prompt_tokens"] = 4
+            valid_receipt_kwargs["completion_tokens"] = 0
+            valid_receipt_kwargs["accounted_tokens"] = 1
+
+        invalid_receipt_kwargs = dict(valid_receipt_kwargs)
+        invalid_receipt_kwargs[field_name] = bad_value
+        with pytest.raises(ValueError):
+            BitLlmInferenceReceiptPayload(**invalid_receipt_kwargs)
+
+        tampered_receipt = BitLlmInferenceReceiptPayload(**valid_receipt_kwargs)
+        object.__setattr__(tampered_receipt, field_name, bad_value)
+
+        envelope = InferenceEnvelope(
+            proposal_hash=proposal_hash,
+            model_id=model_id,
+            weights_sha256=weights_sha256,
+            seed=seed,
+            quantization_profile="bitllm-1.58b-ternary",
+            workload_id="workload:f01-strict",
+            hardware_quote="SGX:enclave-arkhe-quote-0123456789abcdef",
+            receipt=tampered_receipt,
+            receipt_digest=keccak256_hex(b"dummy-receipt"),
+            envelope_digest=keccak256_hex(b"dummy-envelope"),
+            envelope_sig=b"\x55" * 65,
+            envelope_signer=server_signer,
+        )
+        result = validate_inference_envelope(
+            envelope,
+            model_registry=registry,
+            expected_proposal_hash=proposal_hash,
+            expected_model_id=model_id,
+            require_tee_attestation=True,
+            agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+        )
+        assert result.valid is False
+        assert result.reason_code == REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX
+        assert "tokens" in result.detail.lower()
+
+
+@pytest.mark.parametrize(
+    "bad_quote",
+    [
+        "SGX:aaaa\x00bbbb",
+        "SGX:aaaa\nbbbb",
+        "SGX:aaaa\rbbbb",
+        "SGX:aaaa\tbbbb",
+        "SGX:a        b",
+        "SGX:aaaaaaaa\n",
+        " SGX:aaaaaaaa",
+        "0x" + ("ab" * 32) + "\n",
+    ],
+    ids=[
+        "sgx_nul",
+        "sgx_newline",
+        "sgx_cr",
+        "sgx_tab",
+        "sgx_internal_spaces",
+        "sgx_trailing_newline",
+        "sgx_leading_space",
+        "hex_trailing_newline",
+    ],
+)
+def test_f01_hardware_quote_and_tee_anchoring_reject_control_and_whitespace(
+    bad_quote: str,
+) -> None:
+    """Fail-closed F0.1: rejeita caracteres de controle e whitespace externo/interno em cotações TEE."""
+    import hashlib
+
+    from arkhe_runtime.inference_envelope import AgencyTier, is_valid_hardware_quote
+    from arkhe_runtime.model_artifact_manifest import (
+        REASON_OPEN_WEIGHT_TEE_ANCHORING_REQUIRED,
+        AllowedInterface,
+        AttestedEvidentiaryAnchoring,
+        ModelArtifactManifestError,
+        OpenWeightBundleSpec,
+    )
+
+    assert (
+        is_valid_hardware_quote(
+            bad_quote,
+            require_tee=True,
+            agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+        )
+        is False
+    )
+
+    weights_hash = hashlib.sha256(b"weights:f01-quote-check").hexdigest()
+    evidence_digest = hashlib.sha256(b"evidence:f01-quote-check").hexdigest()
+    bundle = OpenWeightBundleSpec(
+        provenance="hf://arkhe-org/open-weight-10m@9f8e7d6c",
+        integrity_hash=weights_hash,
+        allowed_interface=AllowedInterface.EXECUTABLE_WITH_TEE,
+    )
+    anchoring = AttestedEvidentiaryAnchoring(
+        tee_quote=bad_quote,
+        weights_integrity_hash=weights_hash,
+        evidence_digest=evidence_digest,
+    )
+    with pytest.raises(ModelArtifactManifestError) as exc_info:
+        anchoring.validate_for_bundle(bundle)
+    assert exc_info.value.reason == REASON_OPEN_WEIGHT_TEE_ANCHORING_REQUIRED
+
+
 def test_inference_envelope_strict_uint256_and_token_accounting_rejects_bool_float_overflow() -> (
     None
 ):

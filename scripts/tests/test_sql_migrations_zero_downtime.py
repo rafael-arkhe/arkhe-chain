@@ -444,9 +444,17 @@ $$ LANGUAGE plpgsql;
             self.assertIn("MISSING_LOCK_TIMEOUT", fail_res.stderr)
             self.assertIn("NON_CONCURRENT_INDEX", fail_res.stderr)
 
+    def test_ci_workflow_enables_check_rust_uuid_v4(self) -> None:
+        wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
+        self.assertRegex(
+            wf,
+            r"python3?\s+scripts/check_sql_migrations_zero_downtime\.py\b[^\n]*--check-rust-uuid-v4",
+            "multicloud-validate.yml deve invocar scripts/check_sql_migrations_zero_downtime.py com --check-rust-uuid-v4",
+        )
+
     def test_ci_workflow_enforces_zero_downtime_linter(self) -> None:
         wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("scripts/check_sql_migrations_zero_downtime.py", wf)
+        self.assertIn("scripts/check_sql_migrations_zero_downtime.py --check-rust-uuid-v4", wf)
         self.assertIn("scripts/tests/test_sql_migrations_zero_downtime.py", wf)
 
         # Extrai explicitamente as entradas sob on.pull_request.paths sem depender de PyYAML.
@@ -495,6 +503,15 @@ $$ LANGUAGE plpgsql;
                 f"{mig_dir}/**",
                 pr_paths,
                 f"multicloud-validate.yml on.pull_request.paths omite '{mig_dir}/**'",
+            )
+        for rust_dir in linter.DEFAULT_RUST_PERSISTENCE_DIRS:
+            covered = any(
+                p == f"{rust_dir}/**" or (p.endswith("/**") and rust_dir.startswith(p[:-2]))
+                for p in pr_paths
+            )
+            self.assertTrue(
+                covered,
+                f"multicloud-validate.yml on.pull_request.paths omite cobertura para '{rust_dir}'",
             )
 
     def test_rejects_duplicate_index_definition(self) -> None:
@@ -1852,6 +1869,18 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         )
 
     def test_cli_check_rust_uuid_v4_enforces_persistence_modules(self) -> None:
+        self.assertEqual(
+            linter.DEFAULT_RUST_PERSISTENCE_DIRS,
+            (
+                "apps/arkhe-ask/src",
+                "apps/arkhe-custody/src",
+                "storage/sql/crates/arkhe-sql/src",
+                "orchestration/arkhe-broker-daemon/src",
+                "orchestration/arkhe-runtime/src",
+                "integration/arkhe-bugbounty/src",
+                "integration/arkhe-ritual/src",
+            ),
+        )
         # 1. Repositório real deve passar limpo com --check-rust-uuid-v4 após migração para UUIDv7.
         repo_proc = subprocess.run(
             [
@@ -1874,6 +1903,17 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         repo_payload = json.loads(repo_proc.stdout)
         self.assertEqual(repo_payload["status"], "ok")
         self.assertEqual(repo_payload["violations"], [])
+        for expected_file in (
+            "orchestration/arkhe-broker-daemon/src/queue.rs",
+            "orchestration/arkhe-runtime/src/preview/dispatch.rs",
+            "integration/arkhe-bugbounty/src/postgres.rs",
+            "integration/arkhe-ritual/src/store.rs",
+        ):
+            self.assertIn(
+                expected_file,
+                repo_payload["checked_files"],
+                f"gate --check-rust-uuid-v4 deve auditar {expected_file}",
+            )
 
         # 2. Diretório temporário com uso não justificado de Uuid::new_v4() deve falhar fechado.
         with tempfile.TemporaryDirectory() as tmpdir:

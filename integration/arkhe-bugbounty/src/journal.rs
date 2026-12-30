@@ -62,6 +62,7 @@ impl Journal for OperationJournal {
                 None => Claim::Pending,
             });
         }
+        // uuidv4-allow: security-token (token opaco de lease/fencing não usado como PK B-Tree)
         let owner = Uuid::new_v4();
         entries.insert(
             key,
@@ -186,6 +187,7 @@ mod tests {
             panic!("first claim must acquire");
         };
         assert!(matches!(
+            // uuidv4-allow: security-token (token opaco falso de lease em teste unitário)
             journal.mark_dispatched(&alice, uuid::Uuid::new_v4()).await,
             Err(Error::Uncertain)
         ));

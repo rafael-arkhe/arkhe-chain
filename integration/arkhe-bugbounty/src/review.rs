@@ -231,7 +231,7 @@ impl FileReviewQueue {
         if changed {
             let temp = self
                 .path
-                .with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+                .with_extension(format!("{}.tmp", uuid::Uuid::now_v7()));
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)

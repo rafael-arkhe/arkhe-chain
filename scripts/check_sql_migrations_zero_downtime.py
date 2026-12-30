@@ -57,6 +57,10 @@ DEFAULT_RUST_PERSISTENCE_DIRS: tuple[str, ...] = (
     "apps/arkhe-ask/src",
     "apps/arkhe-custody/src",
     "storage/sql/crates/arkhe-sql/src",
+    "orchestration/arkhe-broker-daemon/src",
+    "orchestration/arkhe-runtime/src",
+    "integration/arkhe-bugbounty/src",
+    "integration/arkhe-ritual/src",
 )
 
 # Allowlist explícita apenas para migrações históricas de apps/arkhe-ask já seladas em config/migrations.lock.json.
@@ -1795,7 +1799,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Diretório Rust de persistência a auditar quando --check-rust-uuid-v4 está ativo "
             "(pode ser repetido; padrão: apps/arkhe-ask/src, apps/arkhe-custody/src, "
-            "storage/sql/crates/arkhe-sql/src)."
+            "storage/sql/crates/arkhe-sql/src, orchestration/arkhe-broker-daemon/src, "
+            "orchestration/arkhe-runtime/src, integration/arkhe-bugbounty/src, "
+            "integration/arkhe-ritual/src)."
         ),
     )
     return parser

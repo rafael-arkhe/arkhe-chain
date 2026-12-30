@@ -614,7 +614,7 @@ async fn evaluate_swap_internal(
 
     let now = (state.clock)();
     let policy_digest = state.policy_digest_hex();
-    let receipt_id = format!("rcpt-{}", uuid::Uuid::new_v4());
+    let receipt_id = format!("rcpt-{}", uuid::Uuid::now_v7());
 
     // Invariant 1: RFC 9421 Ed25519 verification against server-pinned keys & clock
     // Offloaded to blocking pool so cryptographic verification never blocks Tokio workers or writer actor.
@@ -804,6 +804,7 @@ async fn evaluate_swap_internal(
             })??;
 
             if eval.verdict == VERDICT_ELIGIBLE {
+                // uuidv4-allow: security-token (identificador opaco de autorização de swap)
                 let auth_id = format!("auth-{}", uuid::Uuid::new_v4());
                 let expires_at = now + state.auth_ttl_seconds;
                 let msg_sha256 = eval.compiled_message.sha256.clone();
@@ -2290,7 +2291,7 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
         .and_then(|v| v.to_str().ok())
         .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_graphic()))
         .map(ToString::to_string)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
 
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
@@ -2438,14 +2439,18 @@ fn load_or_create_key_for_mount(
             )?));
         }
         let mut seed = [0u8; 32];
+        // uuidv4-allow: security-token (entropia CSPRNG para seed de chave Ed25519)
         seed[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        // uuidv4-allow: security-token (entropia CSPRNG para seed de chave Ed25519)
         seed[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         std::fs::write(&path, hex::encode(seed))
             .map_err(|e| format!("failed writing {}: {e}", path.display()))?;
         return Ok(SigningKey::from_bytes(&seed));
     }
     let mut seed = [0u8; 32];
+    // uuidv4-allow: security-token (entropia CSPRNG para seed de chave Ed25519)
     seed[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    // uuidv4-allow: security-token (entropia CSPRNG para seed de chave Ed25519)
     seed[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     Ok(SigningKey::from_bytes(&seed))
 }
@@ -3837,7 +3842,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!(
             "arkhe-solana-gw-idem-timeout-{}",
-            uuid::Uuid::new_v4()
+            uuid::Uuid::now_v7()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("swap.sqlite");

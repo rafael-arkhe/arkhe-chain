@@ -144,6 +144,7 @@ impl PreviewQueue {
         };
         let actor: String = row.get("requested_by");
         let op: Vec<u8> = row.get("operation_id");
+        // uuidv4-allow: security-token (token opaco de lease/fencing não usado como PK B-Tree)
         let owner = Uuid::new_v4();
         let row=sqlx::query("UPDATE preview_dispatches SET state='LEASED',attempts=attempts+1,fence=fence+1,owner_token=$3,lease_until=clock_timestamp()+make_interval(secs=>$4),updated_at=clock_timestamp(),result=NULL WHERE requested_by=$1 AND operation_id=$2 RETURNING fence,attempts")
             .bind(&actor).bind(&op).bind(owner).bind(f64::from(seconds)).fetch_one(&mut *tx).await.map_err(db)?;
@@ -281,6 +282,10 @@ impl PreviewQueue {
         Ok(result)
     }
 }
+fn next_preview_event_id() -> Uuid {
+    Uuid::now_v7()
+}
+
 async fn event(
     tx: &mut Transaction<'_, Postgres>,
     tenant: &str,
@@ -290,7 +295,7 @@ async fn event(
     state: &str,
     details: serde_json::Value,
 ) -> Result<(), String> {
-    sqlx::query("INSERT INTO preview_execution_events(tenant_id,requested_by,operation_id,event_id,fence,state,details) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(tenant).bind(actor).bind(op).bind(Uuid::new_v4()).bind(fence).bind(state).bind(details).execute(&mut **tx).await.map_err(db)?;
+    sqlx::query("INSERT INTO preview_execution_events(tenant_id,requested_by,operation_id,event_id,fence,state,details) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(tenant).bind(actor).bind(op).bind(next_preview_event_id()).bind(fence).bind(state).bind(details).execute(&mut **tx).await.map_err(db)?;
     Ok(())
 }
 fn db(_: sqlx::Error) -> String {
@@ -312,6 +317,16 @@ mod pgbouncer_pool_tests {
         assert!(
             format!("{opts:?}").contains("statement_cache_capacity: 0"),
             "PreviewQueue deve desabilitar statement_cache_capacity para PgBouncer, obtido: {opts:?}"
+        );
+    }
+
+    #[test]
+    fn preview_event_id_uses_uuid_v7_for_btree_pk() {
+        let id = next_preview_event_id();
+        assert_eq!(
+            id.get_version_num(),
+            7,
+            "preview_execution_events.event_id deve usar UUIDv7 para evitar fragmentação de B-Tree"
         );
     }
 }

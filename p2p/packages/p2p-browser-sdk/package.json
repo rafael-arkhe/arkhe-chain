@@ -20,9 +20,10 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --experimental-strip-types --test test/browser-node.spec.ts"
+    "build": "sh -c 'if command -v tsc >/dev/null 2>&1; then tsc -p tsconfig.json; else npx --yes -p typescript@5.4.5 tsc -p tsconfig.json; fi'",
+    "typecheck": "sh -c 'if command -v tsc >/dev/null 2>&1; then tsc -p tsconfig.json --noEmit; else npx --yes -p typescript@5.4.5 tsc -p tsconfig.json --noEmit; fi'",
+    "pretest": "npm run build",
+    "test": "node --experimental-strip-types --test test/browser-node.spec.ts"
   },
   "devDependencies": {
     "typescript": "^5.4.0"

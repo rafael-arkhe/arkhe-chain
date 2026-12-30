@@ -7,6 +7,7 @@ on:
       - 'plugins/paybox/**'
       - 'packages/**'
       - 'p2p/packages/**'
+      - 'p2p/package.json'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
@@ -19,6 +20,7 @@ on:
       - 'plugins/paybox/**'
       - 'packages/**'
       - 'p2p/packages/**'
+      - 'p2p/package.json'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
@@ -318,7 +320,19 @@ jobs:
         with:
           node-version: "24"
       - name: Run Arkhe AGI Browser Node tests
-        run: node --test browser/arkhe-agi-browser/tests/*.test.mjs
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          test_files=()
+          for f in browser/arkhe-agi-browser/tests/*.test.mjs; do
+            [[ "$f" == *.playwright.test.mjs ]] && continue
+            test_files+=("$f")
+          done
+          if (( ${#test_files[@]} == 0 )); then
+            echo "::error::Nenhum arquivo de teste Node puro encontrado em browser/arkhe-agi-browser/tests/*.test.mjs (fail-closed)."
+            exit 1
+          fi
+          node --test "${test_files[@]}"
 
   paybox-typecheck:
     name: TypeScript Typecheck (plugins/paybox)
@@ -334,16 +348,18 @@ jobs:
     name: TypeScript Typecheck (p2p/packages/omninode-client-js)
     uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
     with:
-      working_directory: p2p/packages/omninode-client-js
-      package_manager: npm
+      working_directory: .
+      package_manager: pnpm
       node_version: "24"
-      typecheck_command: npm run typecheck
+      install_command: pnpm --dir p2p install --no-lockfile --filter @arkhe/omninode-client-js...
+      typecheck_command: pnpm --dir p2p --filter @arkhe/omninode-client-js run typecheck
 
   p2p-browser-sdk-typecheck:
     name: TypeScript Typecheck (p2p/packages/p2p-browser-sdk)
     uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
     with:
-      working_directory: p2p/packages/p2p-browser-sdk
-      package_manager: npm
+      working_directory: .
+      package_manager: pnpm
       node_version: "24"
-      typecheck_command: npm run typecheck
+      install_command: pnpm --dir p2p install --no-lockfile --filter @arkhe/p2p-browser-sdk...
+      typecheck_command: pnpm --dir p2p --filter @arkhe/p2p-browser-sdk run typecheck

@@ -1520,4 +1520,23 @@ fn test_tr32_broker_warden_dispatch_fails_closed_when_status_list_missing() {
         0,
         "executor não pode ser invocado quando status-list está indisponível"
     );
+
+    // 4. Controle positivo: ao acoplar status-list fresca e não revogada, ambos os caminhos executam.
+    let fresh_status_list = Arc::new(InMemoryRevocationStatusList::new(now_secs, 60));
+    let mut broker_with_status_list =
+        broker_missing_list.with_revocation_status_list(fresh_status_list);
+    let (_token, receipt) = broker_with_status_list
+        .dispatch_tool_with_warden(&intent, tool_address, grant_id, now_secs)
+        .expect("dispatch_tool_with_warden com status-list fresca deve executar");
+    assert_eq!(receipt, b"p9-executed-ok");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let fresh_receive_token = warden
+        .check_address(tool_address, grant_id, &op_hex, now_secs)
+        .expect("novo CallToken válido para receptor");
+    let receive_receipt = broker_with_status_list
+        .receive_tool_dispatch(&intent, tool_address, Some(&fresh_receive_token), now_secs)
+        .expect("receive_tool_dispatch com status-list fresca deve executar");
+    assert_eq!(receive_receipt, b"p9-executed-ok");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

@@ -13,7 +13,7 @@ pub mod store;
 pub use client::UnixSocketWardenClient;
 pub use protocol::{
     canonical_grant_id, decode_warden_line, encode_warden_line, AuthorityRole, CheckGrantRequest,
-    GrantCheckDecision, GrantDenyReason, KillHookOutcomeV42, OutcomeOrigin, OutcomeReportRecord,
+    GrantCheckDecision, GrantDenyReason, KillHookOutcome, OutcomeOrigin, OutcomeReportRecord,
     ResetLatchOrder, RevokedGrantRecord, WardenClient, WardenCommand, WardenError, WardenHaltState,
     WardenPeerCredentials, WardenPeerPolicy, WardenPeerRole, WardenResponse, WardenService,
     ZombieBoundConfig, ZombieBoundMonitor, CODE_GRANT_REVOKED, CODE_INVALID_REQUEST,

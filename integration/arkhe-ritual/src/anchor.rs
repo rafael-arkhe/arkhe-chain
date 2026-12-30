@@ -1136,7 +1136,7 @@ mod tests {
 
     #[test]
     fn tenant_mmr_state_matches_full_rebuild_and_proofs_bit_for_bit() {
-        let tenant = Uuid::new_v4();
+        let tenant = Uuid::now_v7();
         let mut state = TenantMmrState::empty(tenant);
         let mut nodes = BTreeMap::new();
         let mut records = Vec::new();

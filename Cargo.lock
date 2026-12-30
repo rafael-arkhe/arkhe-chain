@@ -1921,10 +1921,7 @@ dependencies = [
 name = "arkhe-policy-verify-wasm"
 version = "0.1.0"
 dependencies = [
- "arkhe-auth-md",
- "arkhe-mmr",
  "arkhe-verify-core",
- "arkhe-verify-primitives",
  "ed25519-dalek",
  "getrandom 0.2.17",
  "hex",
@@ -8285,6 +8282,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bs58",
+ "chrono",
  "ed25519-dalek",
  "flate2",
  "futures",
@@ -8313,6 +8311,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "wtransport",
 ]

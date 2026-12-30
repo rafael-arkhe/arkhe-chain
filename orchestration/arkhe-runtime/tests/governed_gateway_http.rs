@@ -22,7 +22,7 @@ use arkhe_kernel::governed_execution::{
 };
 use arkhe_runtime::governed_gateway::{
     router, ActivatePolicyRequest, GovernedExecuteRequest, GovernedExecuteResponse,
-    GovernedGatewayState,
+    GovernedGatewayState, MmrCounts,
 };
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
@@ -816,4 +816,120 @@ async fn http_gateway_enforces_trust_registry_v2_revocation_epoch_and_snapshot_t
         StatusCode::OK,
         "ativação com snapshot fresco na época >= 2 deve ser aceita: body={body_c}"
     );
+}
+
+#[tokio::test]
+async fn governed_gateway_fails_closed_when_mmr_snapshot_lock_poisoned() {
+    let dir = TestTempDir::new("mmr-poison-fail-closed");
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let (state, app, dest_log) = build_gateway(dir.path(), Arc::clone(&clock));
+
+    // 1. Ativa uma política que permite DraftDocument sem revisão obrigatória para provar
+    //    que a ausência de efeito externo decorre exclusivamente da trava fail-closed.
+    let (bundle_v1, cand_v1) = build_policy_bundle(
+        1,
+        0x71,
+        None,
+        vec![WorkIntentType::DraftDocument],
+        vec![],
+        EXPIRES_AT,
+    );
+    let (act_status, act_body) = post_json(
+        &app,
+        "/v1/policies/activate",
+        Some(TOKEN),
+        &ActivatePolicyRequest {
+            bundle: bundle_v1,
+            candidate_bytes_hex: hex::encode(&cand_v1),
+        },
+    )
+    .await;
+    assert_eq!(act_status, StatusCode::OK, "activation body={act_body}");
+    assert!(!state.is_mmr_corrupted_latched());
+
+    // 2. Envenena o RwLock interno de mmr_snapshot em uma thread dedicada.
+    state.poison_mmr_snapshot_lock_for_test();
+
+    // 3. /v1/governed/execute deve falhar fechado com 503 MMR_SNAPSHOT_POISONED e 0 efeitos.
+    let exec_req = GovernedExecuteRequest {
+        policy_id: POLICY_ID.into(),
+        intent_type: WorkIntentType::DraftDocument,
+        target_hex: target_hex(),
+        action_input_hex: hex::encode(b"poisoned-mmr-payload"),
+        request_key: "req-mmr-poison-001".into(),
+        claimed_created_at: NOW,
+        context_refs_hex: vec![],
+        approval: None,
+    };
+    let (exec_status, exec_body) =
+        post_json(&app, "/v1/governed/execute", Some(TOKEN), &exec_req).await;
+    assert_eq!(
+        exec_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "execute deve retornar 503 quando mmr_snapshot está envenenado: body={exec_body}"
+    );
+    assert_eq!(exec_body["code"], "MMR_SNAPSHOT_POISONED");
+    assert_eq!(
+        count_external_effects(&dest_log),
+        0,
+        "nenhum efeito externo pode ser executado quando mmr_snapshot está envenenado"
+    );
+    assert!(
+        state.is_mmr_corrupted_latched(),
+        "a trava permanente mmr_corrupted deve permanecer acionada após o envenenamento"
+    );
+
+    // 4. /v1/policies/activate deve falhar fechado com 503 MMR_SNAPSHOT_POISONED.
+    let prev_digest = candidate_digest(&cand_v1);
+    let (bundle_v2, cand_v2) = build_policy_bundle(
+        2,
+        0x72,
+        Some(&prev_digest),
+        vec![WorkIntentType::DraftDocument],
+        vec![],
+        EXPIRES_AT,
+    );
+    let (act2_status, act2_body) = post_json(
+        &app,
+        "/v1/policies/activate",
+        Some(TOKEN),
+        &ActivatePolicyRequest {
+            bundle: bundle_v2,
+            candidate_bytes_hex: hex::encode(&cand_v2),
+        },
+    )
+    .await;
+    assert_eq!(
+        act2_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "activate deve retornar 503 quando mmr_snapshot está envenenado: body={act2_body}"
+    );
+    assert_eq!(act2_body["code"], "MMR_SNAPSHOT_POISONED");
+
+    // 5. /v1/governed/checkpoint deve falhar fechado com 503 MMR_SNAPSHOT_POISONED.
+    let cp_req = Request::builder()
+        .method("GET")
+        .uri("/v1/governed/checkpoint")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let cp_resp = app.clone().oneshot(cp_req).await.unwrap();
+    let cp_status = cp_resp.status();
+    let cp_bytes = to_bytes(cp_resp.into_body(), 1_048_576).await.unwrap();
+    let cp_body: Value = serde_json::from_slice(&cp_bytes).unwrap();
+    assert_eq!(
+        cp_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "checkpoint deve retornar 503 quando mmr_snapshot está envenenado: body={cp_body}"
+    );
+    assert_eq!(cp_body["code"], "MMR_SNAPSHOT_POISONED");
+
+    // 6. Getters de MMR devem falhar fechado sem recuperar dados do lock envenenado.
+    assert!(state.prove_leaf(0).is_err());
+    assert!(state.mmr_root_and_count().is_err());
+    assert_eq!(state.mmr_counts(), MmrCounts::default());
+    assert_eq!(count_external_effects(&dest_log), 0);
+    assert!(state.is_mmr_corrupted_latched());
+
+    state.shutdown().await;
 }

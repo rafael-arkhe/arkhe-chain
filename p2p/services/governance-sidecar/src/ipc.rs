@@ -1,15 +1,20 @@
 use crate::constitutional::ConstitutionalUpdatePackage;
 use crate::gate::{MetacognitiveProfile, VerificationOutcome};
+use crate::job_protocol::BoxedSidecarJobProtocolEngine;
 use crate::lease::GateDecisionLease;
 use crate::ledger::{AuditLedgerEntry, LedgerHealthSnapshot, LedgerVerificationStatus};
 use crate::policy::AuthorityPolicyManifest;
 use crate::promotion::{PromotionMetrics, PromotionRequest};
 use crate::quorum::{
-    GovernanceEngine, ProposalEvaluationResult, WeightGateEvaluationResult,
+    current_unix_timestamp, GovernanceEngine, ProposalEvaluationResult, WeightGateEvaluationResult,
     WeightGateStateSnapshot, DEFAULT_WEIGHT_GATE_ID,
 };
 use crate::receipt::EvaluationReceipt;
 use arkhe_ann_spec::RsiEvidenceBundle;
+use arkhe_core::{
+    AddressCheckEvidence, CallToken, Digest32, JobDescriptor, JobProtocolError, JobReceipt,
+    JobRecord, WorkerTerminationProof,
+};
 use arkhe_crypto::RsiAdmissionCertificate;
 use arkhe_metacognition::{
     GatePolicy as WeightGatePolicy, GateProposal as WeightGateProposal, WeightPayload,
@@ -54,6 +59,17 @@ fn default_ipc_protocol_version() -> u16 {
 
 fn default_weight_gate_id() -> String {
     DEFAULT_WEIGHT_GATE_ID.to_string()
+}
+
+/// Entrada verificável exigida em `IpcRequest::ConfirmJobStopped` para concluir a transição
+/// `HALT_REQUESTED / HALT_ACK -> STOPPED` (`I-15`, `P2P-AC27`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum JobStopConfirmationInput {
+    /// Prova assinada criptograficamente pelo worker confirmando encerramento efetivo.
+    SignedWorkerTermination { proof: WorkerTerminationProof },
+    /// Expiração confirmada do lease do `CallToken` acompanhada de digest de evidência de isolamento.
+    LeaseExpiredWithIsolation { isolation_evidence_digest: Digest32 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -145,6 +161,59 @@ pub enum IpcRequest {
         #[serde(default)]
         verify_full: bool,
     },
+    /// Etapa `CHECK_ADDRESS` de `ARKHE-JOB-PROTOCOL-v0.1` (`I-09`, `P2P-AC19`).
+    CheckJobAddress {
+        descriptor: JobDescriptor,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    /// Etapa `CALL_TOKEN` de `ARKHE-JOB-PROTOCOL-v0.1` (`I-09`, `I-12`, `P2P-AC19..AC20`).
+    IssueJobCallToken {
+        job_id: String,
+        nonce: String,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    /// Etapa `DISPATCH` de `ARKHE-JOB-PROTOCOL-v0.1` exigindo `call_token` válido (`I-09`, `I-12`).
+    DispatchJob {
+        job_id: String,
+        #[serde(default)]
+        call_token: Option<CallToken>,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    /// Etapas `VERIFY_RECEIPT -> SETTLED | QUARANTINE` de `ARKHE-JOB-PROTOCOL-v0.1` (`I-10`, `I-15`).
+    VerifyJobReceipt {
+        job_id: String,
+        receipt: JobReceipt,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    /// Parada Fase 1 (`HALT_REQUESTED`) com revogação durável em WAL (`I-15`, `P2P-AC27`).
+    RequestJobHalt {
+        job_id: String,
+        reason: String,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    /// Parada Fase 2 (`HALT_ACK`): registra aceite do worker sem transicionar para `STOPPED` (`I-15`).
+    RecordJobHaltAck {
+        job_id: String,
+        worker_did: String,
+        #[serde(default)]
+        acked_at: Option<u64>,
+    },
+    /// Parada Fase 3 (`STOPPED`) condicionada à revogação WAL e prova/expiração verificada (`I-15`).
+    ConfirmJobStopped {
+        job_id: String,
+        confirmation: JobStopConfirmationInput,
+        #[serde(default)]
+        now_unix: Option<u64>,
+    },
+    /// Consulta somente leitura do registro atual de um job em `ARKHE-JOB-PROTOCOL-v0.1`.
+    GetJobState {
+        job_id: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -205,6 +274,19 @@ pub enum IpcResponse {
     },
     WeightGateState {
         state: WeightGateStateSnapshot,
+    },
+    JobAddressChecked {
+        evidence: AddressCheckEvidence,
+    },
+    JobCallTokenIssued {
+        token: CallToken,
+    },
+    JobState {
+        record: Box<JobRecord>,
+    },
+    JobHaltUpdated {
+        record: Box<JobRecord>,
+        stopped: bool,
     },
     Error {
         message: String,
@@ -276,12 +358,23 @@ pub async fn dispatch_request(
     engine: &Arc<RwLock<GovernanceEngine>>,
     request: IpcRequest,
 ) -> IpcResponse {
-    dispatch_request_with_health(engine, None, request).await
+    dispatch_request_with_health(engine, None, None, request).await
+}
+
+/// Processa uma única [`IpcRequest`] contra o `GovernanceEngine` compartilhado e um motor
+/// opcional [`BoxedSidecarJobProtocolEngine`] (`ARKHE-JOB-PROTOCOL-v0.1`).
+pub async fn dispatch_request_with_job_protocol(
+    engine: &Arc<RwLock<GovernanceEngine>>,
+    job_protocol_engine: Option<&Arc<RwLock<BoxedSidecarJobProtocolEngine>>>,
+    request: IpcRequest,
+) -> IpcResponse {
+    dispatch_request_with_health(engine, None, job_protocol_engine, request).await
 }
 
 async fn dispatch_request_with_health(
     engine: &Arc<RwLock<GovernanceEngine>>,
     health_ctx: Option<&HealthProbeContext>,
+    job_protocol_engine: Option<&Arc<RwLock<BoxedSidecarJobProtocolEngine>>>,
     request: IpcRequest,
 ) -> IpcResponse {
     let start = Instant::now();
@@ -300,6 +393,14 @@ async fn dispatch_request_with_health(
         IpcRequest::EvaluateWeightProposal { .. } => "evaluate_weight_proposal",
         IpcRequest::GetWeightGateState { .. } => "get_weight_gate_state",
         IpcRequest::GetAuditLedger { .. } => "get_audit_ledger",
+        IpcRequest::CheckJobAddress { .. } => "check_job_address",
+        IpcRequest::IssueJobCallToken { .. } => "issue_job_call_token",
+        IpcRequest::DispatchJob { .. } => "dispatch_job",
+        IpcRequest::VerifyJobReceipt { .. } => "verify_job_receipt",
+        IpcRequest::RequestJobHalt { .. } => "request_job_halt",
+        IpcRequest::RecordJobHaltAck { .. } => "record_job_halt_ack",
+        IpcRequest::ConfirmJobStopped { .. } => "confirm_job_stopped",
+        IpcRequest::GetJobState { .. } => "get_job_state",
     };
     let response = match request {
         IpcRequest::Health => {
@@ -472,6 +573,50 @@ async fn dispatch_request_with_health(
                         }
                     }
                 }
+            }
+        }
+        IpcRequest::GetJobState { job_id } => {
+            let Some(job_engine) = job_protocol_engine else {
+                return IpcResponse::Error {
+                    message: "FAIL_CLOSED: motor ARKHE-JOB-PROTOCOL-v0.1 não configurado no governance-sidecar"
+                        .to_string(),
+                };
+            };
+            let guard = job_engine.read().await;
+            match guard.job(&job_id) {
+                Some(record) => IpcResponse::JobState {
+                    record: Box::new(record.clone()),
+                },
+                None => IpcResponse::Error {
+                    message: JobProtocolError::JobNotFound { job_id }.to_string(),
+                },
+            }
+        }
+        job_request @ (IpcRequest::CheckJobAddress { .. }
+        | IpcRequest::IssueJobCallToken { .. }
+        | IpcRequest::DispatchJob { .. }
+        | IpcRequest::VerifyJobReceipt { .. }
+        | IpcRequest::RequestJobHalt { .. }
+        | IpcRequest::RecordJobHaltAck { .. }
+        | IpcRequest::ConfirmJobStopped { .. }) => {
+            let Some(job_engine) = job_protocol_engine else {
+                return IpcResponse::Error {
+                    message: "FAIL_CLOSED: motor ARKHE-JOB-PROTOCOL-v0.1 não configurado no governance-sidecar"
+                        .to_string(),
+                };
+            };
+            let mut guard = Arc::clone(job_engine).write_owned().await;
+            match tokio::task::spawn_blocking(move || {
+                dispatch_job_protocol_request(&mut guard, job_request)
+            })
+            .await
+            {
+                Ok(resp) => resp,
+                Err(err) => IpcResponse::Error {
+                    message: format!(
+                        "falha na tarefa bloqueante do protocolo de jobs do governance-sidecar: {err}"
+                    ),
+                },
             }
         }
         mutating_request => {
@@ -666,9 +811,165 @@ fn dispatch_mutating_request(guard: &mut GovernanceEngine, request: IpcRequest) 
         IpcRequest::Health
         | IpcRequest::GetPolicyManifest
         | IpcRequest::GetWeightGateState { .. }
-        | IpcRequest::GetAuditLedger { .. } => {
-            unreachable!("rotas somente leitura tratadas sob RwLock::read ou HealthProbeContext")
+        | IpcRequest::GetAuditLedger { .. }
+        | IpcRequest::CheckJobAddress { .. }
+        | IpcRequest::IssueJobCallToken { .. }
+        | IpcRequest::DispatchJob { .. }
+        | IpcRequest::VerifyJobReceipt { .. }
+        | IpcRequest::RequestJobHalt { .. }
+        | IpcRequest::RecordJobHaltAck { .. }
+        | IpcRequest::ConfirmJobStopped { .. }
+        | IpcRequest::GetJobState { .. } => {
+            unreachable!("rotas somente leitura ou de job_protocol tratadas fora de dispatch_mutating_request")
         }
+    }
+}
+
+fn dispatch_job_protocol_request(
+    job_engine: &mut BoxedSidecarJobProtocolEngine,
+    request: IpcRequest,
+) -> IpcResponse {
+    match request {
+        IpcRequest::CheckJobAddress {
+            descriptor,
+            now_unix,
+        } => {
+            let now = now_unix.unwrap_or_else(current_unix_timestamp);
+            let job_id = descriptor.job_id.clone();
+            if job_engine.job(&job_id).is_none() {
+                if let Err(err) = job_engine.discover(descriptor) {
+                    return IpcResponse::Error {
+                        message: err.to_string(),
+                    };
+                }
+                if let Err(err) = job_engine.negotiate(&job_id) {
+                    return IpcResponse::Error {
+                        message: err.to_string(),
+                    };
+                }
+            }
+            match job_engine.check_address(&job_id, now) {
+                Ok(evidence) => IpcResponse::JobAddressChecked {
+                    evidence: evidence.clone(),
+                },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::IssueJobCallToken {
+            job_id,
+            nonce,
+            now_unix,
+        } => {
+            let now = now_unix.unwrap_or_else(current_unix_timestamp);
+            match job_engine.issue_call_token(&job_id, &nonce, now) {
+                Ok(token) => IpcResponse::JobCallTokenIssued { token },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::DispatchJob {
+            job_id,
+            call_token,
+            now_unix,
+        } => {
+            let Some(token) = call_token else {
+                return IpcResponse::Error {
+                    message: JobProtocolError::InvalidCallToken {
+                        job_id,
+                        reason: "call_token obrigatório ausente em DispatchJob (I-09)".to_string(),
+                    }
+                    .to_string(),
+                };
+            };
+            let now = now_unix.unwrap_or_else(current_unix_timestamp);
+            match job_engine.dispatch(&job_id, &token, now) {
+                Ok(record) => IpcResponse::JobState {
+                    record: Box::new(record.clone()),
+                },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::VerifyJobReceipt {
+            job_id,
+            receipt,
+            now_unix,
+        } => {
+            let now = now_unix.unwrap_or_else(current_unix_timestamp);
+            match job_engine.verify_receipt_and_settle(&job_id, receipt, now) {
+                Ok(record) => IpcResponse::JobState {
+                    record: Box::new(record.clone()),
+                },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::RequestJobHalt {
+            job_id,
+            reason,
+            now_unix,
+        } => {
+            let now = now_unix.unwrap_or_else(current_unix_timestamp);
+            match job_engine.request_halt(&job_id, &reason, now) {
+                Ok(record) => IpcResponse::JobHaltUpdated {
+                    stopped: record.is_stopped(),
+                    record: Box::new(record.clone()),
+                },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::RecordJobHaltAck {
+            job_id,
+            worker_did,
+            acked_at,
+        } => {
+            let ack_ts = acked_at.unwrap_or_else(current_unix_timestamp);
+            match job_engine.record_halt_ack(&job_id, &worker_did, ack_ts) {
+                Ok(record) => IpcResponse::JobHaltUpdated {
+                    stopped: record.is_stopped(),
+                    record: Box::new(record.clone()),
+                },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::ConfirmJobStopped {
+            job_id,
+            confirmation,
+            now_unix,
+        } => {
+            let now = now_unix.unwrap_or_else(current_unix_timestamp);
+            let result = match confirmation {
+                JobStopConfirmationInput::SignedWorkerTermination { proof } => {
+                    job_engine.confirm_stopped_with_worker_proof(&job_id, proof, now)
+                }
+                JobStopConfirmationInput::LeaseExpiredWithIsolation {
+                    isolation_evidence_digest,
+                } => job_engine.confirm_stopped_with_lease_expiry(
+                    &job_id,
+                    isolation_evidence_digest,
+                    now,
+                ),
+            };
+            match result {
+                Ok(record) => IpcResponse::JobHaltUpdated {
+                    stopped: record.is_stopped(),
+                    record: Box::new(record.clone()),
+                },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        _ => unreachable!("somente requisições mutantes de job_protocol devem chegar aqui"),
     }
 }
 
@@ -677,6 +978,7 @@ pub struct SidecarServer {
     socket_path: PathBuf,
     listener: UnixListener,
     engine: Arc<RwLock<GovernanceEngine>>,
+    job_protocol_engine: Option<Arc<RwLock<BoxedSidecarJobProtocolEngine>>>,
     verify_interval: Duration,
     health_ctx: HealthProbeContext,
 }
@@ -699,6 +1001,7 @@ impl SidecarServer {
             socket_path,
             listener,
             engine: Arc::new(RwLock::new(engine)),
+            job_protocol_engine: None,
             verify_interval: DEFAULT_LEDGER_VERIFY_INTERVAL,
             health_ctx,
         })
@@ -715,6 +1018,16 @@ impl SidecarServer {
         Self::bind(socket_path, engine.with_bft_proof_dispatcher(dispatcher))
     }
 
+    /// Conecta o motor [`BoxedSidecarJobProtocolEngine`] (`ARKHE-JOB-PROTOCOL-v0.1`) aos
+    /// handlers IPC reais do [`SidecarServer`].
+    pub fn with_job_protocol_engine(
+        mut self,
+        job_protocol_engine: BoxedSidecarJobProtocolEngine,
+    ) -> Self {
+        self.job_protocol_engine = Some(Arc::new(RwLock::new(job_protocol_engine)));
+        self
+    }
+
     /// Configures the cadence of the background blocking `AuditLedger` verification task.
     pub fn with_verify_interval(mut self, interval: Duration) -> Self {
         self.verify_interval = interval.max(Duration::from_millis(1));
@@ -727,6 +1040,11 @@ impl SidecarServer {
 
     pub fn engine(&self) -> Arc<RwLock<GovernanceEngine>> {
         Arc::clone(&self.engine)
+    }
+
+    /// Retorna referência compartilhada ao motor `ARKHE-JOB-PROTOCOL-v0.1`, quando configurado.
+    pub fn job_protocol_engine(&self) -> Option<Arc<RwLock<BoxedSidecarJobProtocolEngine>>> {
+        self.job_protocol_engine.as_ref().map(Arc::clone)
     }
 
     /// Executa o loop de aceite IPC até receber o sinal de encerramento `shutdown`,
@@ -747,6 +1065,7 @@ impl SidecarServer {
             socket_path,
             listener,
             engine,
+            job_protocol_engine,
             verify_interval,
             health_ctx,
         } = self;
@@ -765,9 +1084,16 @@ impl SidecarServer {
                     match accepted {
                         Ok((stream, _)) => {
                             let engine = Arc::clone(&engine);
+                            let job_protocol_engine = job_protocol_engine.as_ref().map(Arc::clone);
                             let health_ctx = health_ctx.clone();
                             tokio::spawn(async move {
-                                let _ = handle_connection(stream, engine, health_ctx).await;
+                                let _ = handle_connection(
+                                    stream,
+                                    engine,
+                                    job_protocol_engine,
+                                    health_ctx,
+                                )
+                                .await;
                             });
                         }
                         Err(err) => break Err(err),
@@ -906,6 +1232,7 @@ fn encode_ipc_response(response: &IpcResponse) -> String {
 async fn handle_connection(
     stream: UnixStream,
     engine: Arc<RwLock<GovernanceEngine>>,
+    job_protocol_engine: Option<Arc<RwLock<BoxedSidecarJobProtocolEngine>>>,
     health_ctx: HealthProbeContext,
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
@@ -959,7 +1286,13 @@ async fn handle_connection(
                         ),
                     }
                 } else {
-                    dispatch_request_with_health(&engine, Some(&health_ctx), req).await
+                    dispatch_request_with_health(
+                        &engine,
+                        Some(&health_ctx),
+                        job_protocol_engine.as_ref(),
+                        req,
+                    )
+                    .await
                 }
             }
             Err(err) => IpcResponse::Error {
@@ -1090,6 +1423,19 @@ mod tests {
             "IpcRequest deve rejeitar campos desconhecidos em get_weight_gate_state"
         );
 
+        let req_job_token_unknown = r#"{"type":"issue_job_call_token","job_id":"job-1","nonce":"n-1","shadow_bypass":true}"#;
+        assert!(
+            serde_json::from_str::<IpcRequest>(req_job_token_unknown).is_err(),
+            "IpcRequest::IssueJobCallToken deve rejeitar campos desconhecidos"
+        );
+
+        let req_job_halt_unknown =
+            r#"{"type":"request_job_halt","job_id":"job-1","reason":"stop","extra":1}"#;
+        assert!(
+            serde_json::from_str::<IpcRequest>(req_job_halt_unknown).is_err(),
+            "IpcRequest::RequestJobHalt deve rejeitar campos desconhecidos"
+        );
+
         // 2. Rejeita campos desconhecidos em IpcResponse.
         let resp_unknown = r#"{"status":"error","message":"falha","injected_field":123}"#;
         assert!(
@@ -1207,7 +1553,7 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("aceitar conexão UDS");
-            handle_connection(stream, shared_engine, health_ctx).await
+            handle_connection(stream, shared_engine, None, health_ctx).await
         });
 
         let stream = UnixStream::connect(&socket_path)

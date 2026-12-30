@@ -17,8 +17,10 @@ use omninode_service::libp2p_transport::{
 use omninode_service::server::{OmniNodeConfig, OmniNodeRequest, OmniNodeResponse, OmniNodeServer};
 use omninode_service::storage::ChunkStorage;
 use omninode_service::transport_route::{
-    relay_server_config_from_guard, ExplicitNatRelayRecord, NatReachability, NatRelayMode,
-    P2TransportPolicy, TransportAntiDowngradePolicy, TransportRoute, TransportSecurityError,
+    relay_server_config_from_guard, DisabledWebRtcBridgeSidecar, ExplicitNatRelayRecord,
+    NatReachability, NatRelayMode, P2TransportPolicy, TransportAntiDowngradePolicy, TransportRoute,
+    TransportSecurityError, WebRtcBridgeError, WebRtcBridgeForwardRequest,
+    WebRtcBridgeQualification, WebRtcBridgeSidecar, WEBRTC_BRIDGE_QUALIFICATION_STATUS,
 };
 use omninode_service::{Libp2pKeypair, Multiaddr, PeerId};
 use tokio::sync::oneshot;
@@ -150,8 +152,9 @@ async fn connects_browser_peer_via_webtransport_or_webrtc() {
         Arc::new(TransportAntiDowngradePolicy::browser_strict());
 
     // 1. Caminho browser Onda 1: WebTransport (HTTP/3 + QUIC + TLS 1.3 com certhash Ed25519).
-    // WebRTC permanece programado para a Onda 2 (transport_route.rs) até o upstream
-    // `webrtc-dtls` migrar de `p256 0.13` / `crypto-bigint 0.5.5` (RUSTSEC-2026-0387).
+    // WebRTC permanece isolado no sidecar experimental `p2p/experimental/webrtc-bridge`
+    // (`NOT_PRODUCTION_QUALIFIED`) e programado para a Onda 2 (transport_route.rs) até o
+    // upstream `webrtc-dtls` migrar de `p256 0.13` / `crypto-bigint 0.5.5` (RUSTSEC-2026-0387).
     let wt_server = OmniNodeServer::with_libp2p(
         ChunkStorage::new(),
         listen_tcp.clone(),
@@ -289,6 +292,36 @@ async fn connects_browser_peer_via_webtransport_or_webrtc() {
     assert!(matches!(
         quic_resp,
         OmniNodeResponse::ChainStatus { chain_len: 0, .. }
+    ));
+
+    // 3. Valida fronteira IPC fail-closed para o sidecar experimental WebRTC (NOT_PRODUCTION_QUALIFIED).
+    let webrtc_sidecar = DisabledWebRtcBridgeSidecar;
+    assert_eq!(
+        webrtc_sidecar.qualification(),
+        WebRtcBridgeQualification::NotProductionQualified
+    );
+    assert_eq!(
+        webrtc_sidecar.qualification().as_str(),
+        WEBRTC_BRIDGE_QUALIFICATION_STATUS
+    );
+    let sample_webrtc_addr: Multiaddr = format!(
+        "/ip4/127.0.0.1/udp/4002/webrtc-direct/certhash/uEiCrq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urqw/p2p/{server_peer_id}"
+    )
+    .parse()
+    .expect("multiaddr WebRTC de contrato válido");
+    assert_eq!(
+        webrtc_sidecar
+            .validate_webrtc_dial(&sample_webrtc_addr, policy.as_ref())
+            .expect("política deve continuar reconhecendo Multiaddr DirectWebRtc"),
+        TransportRoute::DirectWebRtc
+    );
+    assert!(matches!(
+        webrtc_sidecar.forward_cbor_rpc(WebRtcBridgeForwardRequest {
+            remote_peer_id: server_peer_id.to_string(),
+            remote_multiaddr: sample_webrtc_addr.to_string(),
+            payload_cbor: vec![0xa0],
+        }),
+        Err(WebRtcBridgeError::SidecarUnavailable { .. })
     ));
 
     let _ = shutdown_tx.send(());

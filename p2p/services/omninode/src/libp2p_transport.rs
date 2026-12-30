@@ -1,7 +1,8 @@
 //! Transporte unificado multi-transporte `libp2p` Onda 1 (TCP + Noise + Yamux + QUIC v1 +
 //! `Circuit Relay v2` autenticado + `AutoNAT` + `DCUtR` + CBOR) e listener `WebTransport`
 //! (HTTP/3 sobre QUIC + TLS 1.3 com `certhash` Ed25519 rotacionável) do `omninode`
-//! (`I-05`, `P2P-AC09..AC12`).
+//! (`I-05`, `P2P-AC09..AC12`). O suporte experimental a WebRTC permanece isolado no sidecar
+//! `p2p/experimental/webrtc-bridge` (`NOT_PRODUCTION_QUALIFIED`).
 //!
 //! WebRTC (`libp2p-webrtc`) permanece programado para a Onda 2 (alinhado a
 //! `transport_route::TransportWaveStatus`) até que o upstream `webrtc-dtls` migre de
@@ -225,8 +226,9 @@ fn build_unified_transport(
 }
 
 /// Construtor unificado multi-transporte `libp2p` Onda 1 (QUIC v1, Circuit Relay v2
-/// autenticado e TCP+Noise+Yamux; WebRTC programado para a Onda 2 até correção upstream de
-/// `RUSTSEC-2026-0387`) que substitui o antigo construtor TCP-only.
+/// autenticado e TCP+Noise+Yamux; suporte experimental a WebRTC isolado no sidecar
+/// `p2p/experimental/webrtc-bridge` — `NOT_PRODUCTION_QUALIFIED` — e programado para a Onda 2
+/// até correção upstream de `RUSTSEC-2026-0387`) que substitui o antigo construtor TCP-only.
 fn build_unified_swarm<B, F>(
     identity: Keypair,
     behaviour_fn: F,
@@ -1635,6 +1637,15 @@ async fn execute_rpc_over_multiaddr(
         DEFAULT_RPC_CLIENT_TIMEOUT,
     )?;
 
+    let needs_webrtc_sidecar = effective_addr
+        .iter()
+        .any(|proto| matches!(proto, libp2p_core::multiaddr::Protocol::WebRTCDirect));
+    if needs_webrtc_sidecar {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "transporte WebRTC isolado no sidecar experimental p2p/experimental/webrtc-bridge (NOT_PRODUCTION_QUALIFIED; RUSTSEC-2026-0387)",
+        ));
+    }
     let dial_opts = if is_relayed {
         DialOpts::unknown_peer_id().address(effective_addr).build()
     } else {

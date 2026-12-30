@@ -78,7 +78,7 @@ pub const DEFAULT_WEBTRANSPORT_CERT_VALIDITY_SECS: u64 = 10 * 24 * 60 * 60;
 pub enum TransportRoute {
     /// Conexão direta browser/nó via `WebTransport` (QUIC + HTTP/3 + TLS 1.3 + `certhash` Ed25519).
     DirectWebTransport,
-    /// Conexão direta browser/nó via `WebRTC` (`libp2p-webrtc`, `/webrtc-direct/certhash/...`).
+    /// Conexão direta browser/nó via `WebRTC` por sidecar experimental isolado (`/webrtc-direct/certhash/...`).
     DirectWebRtc,
     /// Conexão direta nó-a-nó via TCP + Noise + Yamux.
     DirectTcpNoise,
@@ -1169,6 +1169,132 @@ impl ActiveRouteTracker {
     }
 }
 
+/// Status canônico de qualificação do sidecar experimental de ponte WebRTC.
+///
+/// Mantido explicitamente como `NOT_PRODUCTION_QUALIFIED` até a correção upstream
+/// da cadeia transitiva `webrtc-dtls` -> `p256`/`p384` -> `crypto-bigint 0.5.5` (`RUSTSEC-2026-0387`).
+pub const WEBRTC_BRIDGE_QUALIFICATION_STATUS: &str = "NOT_PRODUCTION_QUALIFIED";
+
+/// Qualificação operacional do sidecar opcional de ponte WebRTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WebRtcBridgeQualification {
+    /// Ponte experimental isolada fora do workspace raiz; proibida para produção
+    /// enquanto persistir `RUSTSEC-2026-0387` na pilha `webrtc-dtls`.
+    NotProductionQualified,
+}
+
+impl WebRtcBridgeQualification {
+    /// Retorna a etiqueta normativa canônica (`NOT_PRODUCTION_QUALIFIED`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotProductionQualified => WEBRTC_BRIDGE_QUALIFICATION_STATUS,
+        }
+    }
+}
+
+/// Descritor de fronteira IPC exposto por um sidecar opcional de ponte WebRTC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebRtcBridgeEndpoint {
+    /// Endereço IPC local (ex.: socket Unix ou loopback restrito) entre `omninode-service` e o sidecar.
+    pub ipc_endpoint: String,
+    /// `Multiaddr` WebRTC anunciado pelo sidecar (`/webrtc-direct/certhash/...`).
+    pub advertised_multiaddr: String,
+    /// Qualificação explícita do sidecar (`NOT_PRODUCTION_QUALIFIED`).
+    pub qualification: WebRtcBridgeQualification,
+}
+
+/// Requisição IPC delimitada encaminhada do `omninode-service` ao sidecar WebRTC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebRtcBridgeForwardRequest {
+    pub remote_peer_id: String,
+    pub remote_multiaddr: String,
+    pub payload_cbor: Vec<u8>,
+}
+
+/// Resposta IPC retornada pelo sidecar WebRTC ao `omninode-service`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebRtcBridgeForwardResponse {
+    pub payload_cbor: Vec<u8>,
+}
+
+/// Erros fail-closed da fronteira IPC com o sidecar experimental de ponte WebRTC.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub enum WebRtcBridgeError {
+    #[error("sidecar experimental de ponte WebRTC indisponível (fail-closed): {reason}")]
+    SidecarUnavailable { reason: String },
+
+    #[error("ponte WebRTC não qualificada para produção ({status}): {reason}")]
+    NotProductionQualified { status: String, reason: String },
+
+    #[error("endereço WebRTC inválido na fronteira IPC do sidecar: {address}")]
+    InvalidMultiaddr { address: String },
+
+    #[error("falha de transporte IPC na ponte WebRTC: {reason}")]
+    IpcTransportFailed { reason: String },
+}
+
+/// Contrato de fronteira (trait/IPC) entre `omninode-service` e um sidecar opcional de ponte WebRTC.
+///
+/// Mantém o núcleo do workspace independente de `libp2p-webrtc`, permitindo acoplar o sidecar
+/// isolado em `p2p/experimental/webrtc-bridge/` somente em ambientes explicitamente autorizados.
+pub trait WebRtcBridgeSidecar: Send + Sync {
+    /// Retorna o endpoint IPC e o `Multiaddr` anunciado pelo sidecar, ou falha fechado se ausente.
+    fn endpoint(&self) -> Result<WebRtcBridgeEndpoint, WebRtcBridgeError>;
+
+    /// Retorna a qualificação operacional do sidecar (`NOT_PRODUCTION_QUALIFIED`).
+    fn qualification(&self) -> WebRtcBridgeQualification {
+        WebRtcBridgeQualification::NotProductionQualified
+    }
+
+    /// Valida que `addr` é uma rota `DirectWebRtc` autorizada por `policy` antes de encaminhar ao sidecar.
+    fn validate_webrtc_dial(
+        &self,
+        addr: &Multiaddr,
+        policy: &dyn P2TransportPolicy,
+    ) -> Result<TransportRoute, TransportSecurityError> {
+        let route = policy.validate_dial_addr(addr)?;
+        if route != TransportRoute::DirectWebRtc {
+            return Err(TransportSecurityError::TransportNotSupported {
+                address: addr.to_string(),
+            });
+        }
+        Ok(route)
+    }
+
+    /// Encaminha um frame CBOR RPC pelo canal IPC do sidecar WebRTC.
+    fn forward_cbor_rpc(
+        &self,
+        request: WebRtcBridgeForwardRequest,
+    ) -> Result<WebRtcBridgeForwardResponse, WebRtcBridgeError>;
+}
+
+/// Implementação padrão fail-closed usada no núcleo do `omninode-service` quando o sidecar
+/// experimental `p2p/experimental/webrtc-bridge` não está anexado.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DisabledWebRtcBridgeSidecar;
+
+impl WebRtcBridgeSidecar for DisabledWebRtcBridgeSidecar {
+    fn endpoint(&self) -> Result<WebRtcBridgeEndpoint, WebRtcBridgeError> {
+        Err(WebRtcBridgeError::SidecarUnavailable {
+            reason: format!(
+                "suporte WebRTC isolado em p2p/experimental/webrtc-bridge ({WEBRTC_BRIDGE_QUALIFICATION_STATUS}; RUSTSEC-2026-0387)"
+            ),
+        })
+    }
+
+    fn forward_cbor_rpc(
+        &self,
+        _request: WebRtcBridgeForwardRequest,
+    ) -> Result<WebRtcBridgeForwardResponse, WebRtcBridgeError> {
+        Err(WebRtcBridgeError::SidecarUnavailable {
+            reason: format!(
+                "encaminhamento RPC WebRTC indisponível sem sidecar isolado ({WEBRTC_BRIDGE_QUALIFICATION_STATUS})"
+            ),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1316,5 +1442,54 @@ mod tests {
         let snap4 = tracker.snapshot();
         assert_eq!(snap4.rejected_plaintext_attempts, 1);
         assert_ne!(snap4.active_route, Some(TransportRoute::Plaintext));
+    }
+
+    #[test]
+    fn disabled_webrtc_bridge_sidecar_fails_closed_and_marks_not_production_qualified() {
+        const SAMPLE_CERTHASH: &str = "uEiCrq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urqw";
+        let sidecar = DisabledWebRtcBridgeSidecar;
+        let policy = TransportAntiDowngradePolicy::browser_strict();
+        let target = Keypair::generate_ed25519().public().to_peer_id();
+
+        assert_eq!(
+            sidecar.qualification(),
+            WebRtcBridgeQualification::NotProductionQualified
+        );
+        assert_eq!(
+            sidecar.qualification().as_str(),
+            WEBRTC_BRIDGE_QUALIFICATION_STATUS
+        );
+        assert!(matches!(
+            sidecar.endpoint(),
+            Err(WebRtcBridgeError::SidecarUnavailable { .. })
+        ));
+        assert!(matches!(
+            sidecar.forward_cbor_rpc(WebRtcBridgeForwardRequest {
+                remote_peer_id: target.to_string(),
+                remote_multiaddr: format!(
+                    "/ip4/127.0.0.1/udp/4002/webrtc-direct/certhash/{SAMPLE_CERTHASH}/p2p/{target}"
+                ),
+                payload_cbor: vec![0xa0],
+            }),
+            Err(WebRtcBridgeError::SidecarUnavailable { .. })
+        ));
+
+        let webrtc_addr: Multiaddr = format!(
+            "/ip4/127.0.0.1/udp/4002/webrtc-direct/certhash/{SAMPLE_CERTHASH}/p2p/{target}"
+        )
+        .parse()
+        .expect("multiaddr WebRTC válido");
+        assert_eq!(
+            sidecar.validate_webrtc_dial(&webrtc_addr, &policy).unwrap(),
+            TransportRoute::DirectWebRtc
+        );
+
+        let plaintext_ws: Multiaddr = format!("/ip4/127.0.0.1/tcp/8080/ws/p2p/{target}")
+            .parse()
+            .expect("multiaddr ws válido");
+        assert!(matches!(
+            sidecar.validate_webrtc_dial(&plaintext_ws, &policy),
+            Err(TransportSecurityError::PlaintextFallbackForbidden { .. })
+        ));
     }
 }
