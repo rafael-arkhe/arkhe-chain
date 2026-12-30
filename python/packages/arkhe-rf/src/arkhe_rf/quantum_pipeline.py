@@ -26,6 +26,14 @@ from typing import Any, Literal, TypedDict
 import numpy as np
 
 from .elt_contract import split_train_test_indices
+from .quantum_envelope import (
+    build_quantum_execution_envelope as build_signed_quantum_execution_envelope,
+)
+from .quantum_envelope import (
+    compute_circuit_ir_hash,
+    detect_qiskit_sdk_version,
+    export_circuit_openqasm3,
+)
 
 ExecutionRegime = Literal["ideal_simulator", "noisy_simulator", "qpu_hardware"]
 ALLOWED_EXECUTION_REGIMES: tuple[str, ...] = (
@@ -307,7 +315,7 @@ class QuantumSVMPipeline:
         return float(accuracy_score(np.asarray(y), self.predict(X)))
 
     def report(self, X_test=None, y_test=None, dataset_note: str = "sintético") -> dict:
-        envelope = build_quantum_execution_envelope(
+        execution_envelope = build_quantum_execution_envelope(
             execution_regime="ideal_simulator",
             backend="qiskit.quantum_info.Statevector",
             seed=self.seed,
@@ -317,7 +325,7 @@ class QuantumSVMPipeline:
         result: dict[str, Any] = {
             "dataset_regime": dataset_note,
             "n_qubits": self.embed_dim,
-            "execution_envelope": envelope,
+            "execution_envelope": execution_envelope,
         }
         if X_test is not None and y_test is not None:
             result["acc_test"] = self.score(X_test, y_test)
@@ -331,6 +339,30 @@ class QuantumSVMPipeline:
             "(≥10 h RF+ELF). Comparação final exige o mesmo dataset "
             "calibrado para clássico e quântico."
         )
+        sdk_version = detect_qiskit_sdk_version()
+        qasm3_src = export_circuit_openqasm3(self.kernel_obj.feature_map)
+        signed_envelope = build_signed_quantum_execution_envelope(
+            execution_regime="local_aer_ideal",
+            provider="qiskit_statevector_sampler",
+            backend_name="statevector_exact",
+            sdk_version=sdk_version,
+            circuit_ir_format="openqasm3",
+            circuit_hash=compute_circuit_ir_hash(qasm3_src),
+            seed=self.seed,
+            shots=1,
+            calibration_timestamp=None,
+            noise_model_applied=False,
+            authority_eligible=False,
+            signer_id="arkhe-rf-quantum-svm",
+            payload={
+                "dataset_regime": dataset_note,
+                "n_qubits": self.embed_dim,
+            },
+        )
+        result["execution_regime"] = signed_envelope["execution_regime"]
+        result["sdk_version"] = sdk_version
+        result["authority_eligible"] = False
+        result["quantum_execution_envelope"] = signed_envelope
         return result
 
 
@@ -410,7 +442,8 @@ class VQClassifier:
         return float(accuracy_score(np.asarray(y), self.predict(X)))
 
     def report(self, X_test=None, y_test=None, dataset_note: str = "sintético") -> dict:
-        envelope = build_quantum_execution_envelope(
+        """Emite relatório honesto com envelope de proveniência quântica validado."""
+        execution_envelope = build_quantum_execution_envelope(
             execution_regime="ideal_simulator",
             backend="qiskit.quantum_info.Statevector",
             seed=self.seed,
@@ -421,8 +454,8 @@ class VQClassifier:
             "dataset_regime": dataset_note,
             "n_qubits": self.n_qubits,
             "reps": self.reps,
-            "fitted": self.fitted_,
-            "execution_envelope": envelope,
+            "fitted": bool(self.fitted_),
+            "execution_envelope": execution_envelope,
         }
         if self.last_fit_result_ is not None:
             result["fit_loss"] = self.last_fit_result_["fun"]
@@ -434,6 +467,32 @@ class VQClassifier:
             "(≥10 h RF+ELF). VQC experimental em simulador Statevector ideal "
             "não confere autoridade de execução."
         )
+        sdk_version = detect_qiskit_sdk_version()
+        template_circuit = self.feature_map.compose(self.ansatz)
+        qasm3_src = export_circuit_openqasm3(template_circuit)
+        signed_envelope = build_signed_quantum_execution_envelope(
+            execution_regime="local_aer_ideal",
+            provider="qiskit_statevector_sampler",
+            backend_name="statevector_exact",
+            sdk_version=sdk_version,
+            circuit_ir_format="openqasm3",
+            circuit_hash=compute_circuit_ir_hash(qasm3_src),
+            seed=self.seed,
+            shots=1,
+            calibration_timestamp=None,
+            noise_model_applied=False,
+            authority_eligible=False,
+            signer_id="arkhe-rf-vqc",
+            payload={
+                "dataset_regime": dataset_note,
+                "n_qubits": self.n_qubits,
+                "fitted": bool(self.fitted_),
+            },
+        )
+        result["execution_regime"] = signed_envelope["execution_regime"]
+        result["sdk_version"] = sdk_version
+        result["authority_eligible"] = False
+        result["quantum_execution_envelope"] = signed_envelope
         return result
 
 
@@ -492,13 +551,7 @@ def compare_quantum_classical(
     rbf.fit(X_tr, y_tr)
     acc_c = float(accuracy_score(y_te, rbf.predict(X_te)))
 
-    envelope = build_quantum_execution_envelope(
-        execution_regime="ideal_simulator",
-        backend="qiskit.quantum_info.Statevector",
-        seed=int(seed),
-        shots=None,
-        noise_model="none",
-    )
+    qpipe_report = qpipe.report()
 
     return {
         "acc_quantum_qkm": acc_q,
@@ -509,11 +562,15 @@ def compare_quantum_classical(
         "n_test": int(len(y_te)),
         "split_strategy": split_strategy,
         "dataset_regime": "sintético (rotulagem controlada) — sem dados reais",
-        "execution_envelope": envelope,
+        "execution_envelope": qpipe_report["execution_envelope"],
         "conclusion": (
             "Mesmo feature space; diferença observada NÃO constitui "
             "vantagem quântica até validação em dataset real."
         ),
+        "execution_regime": qpipe_report["execution_regime"],
+        "sdk_version": qpipe_report["sdk_version"],
+        "authority_eligible": False,
+        "quantum_execution_envelope": qpipe_report["quantum_execution_envelope"],
     }
 
 

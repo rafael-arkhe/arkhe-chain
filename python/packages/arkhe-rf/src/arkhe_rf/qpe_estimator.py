@@ -12,6 +12,7 @@ instalado, apenas o modelo de ruído (numpy puro) fica disponível.
 
 import numpy as np
 
+from .quantum_envelope import StatevectorSamplerAdapter
 from .quantum_pipeline import (
     QuantumExecutionEnvelope,
     assert_non_authority_envelope,
@@ -29,7 +30,7 @@ __all__ = [
 
 try:
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
-    from qiskit.primitives import StatevectorSampler
+    from qiskit.primitives import StatevectorSampler  # noqa: F401
 
     QISKIT_AVAILABLE = True
 except ImportError:  # pragma: no cover
@@ -114,15 +115,20 @@ def run_qpe(
 
     qc.measure(q_est, c_out)
 
-    sampler = StatevectorSampler(seed=int(seed))
-    job = sampler.run([qc], shots=int(shots))
-    counts = job.result()[0].data.c.get_counts()
+    adapter = StatevectorSamplerAdapter(signer_id="arkhe-rf-qpe-estimator")
+    counts, signed_envelope = adapter.run(
+        qc,
+        shots=int(shots),
+        seed=int(seed),
+        classical_register="c",
+        payload={"n_est": n_est, "unitary_phase": phase},
+    )
 
-    top_bitstring = max(counts, key=counts.get)
+    top_bitstring = max(counts, key=counts.__getitem__)
     k_decimal = int(top_bitstring, 2)
     phi_estimated = k_decimal / (2**n_est)
 
-    envelope = build_quantum_execution_envelope(
+    execution_envelope = build_quantum_execution_envelope(
         execution_regime="ideal_simulator",
         backend="qiskit.primitives.StatevectorSampler",
         seed=seed,
@@ -136,7 +142,11 @@ def run_qpe(
         "confidence": 1.0,
         "counts": counts,
         "n_est": n_est,
-        "execution_envelope": envelope,
+        "execution_envelope": execution_envelope,
+        "execution_regime": signed_envelope["execution_regime"],
+        "sdk_version": signed_envelope["sdk_version"],
+        "authority_eligible": False,
+        "quantum_execution_envelope": signed_envelope,
     }
 
 

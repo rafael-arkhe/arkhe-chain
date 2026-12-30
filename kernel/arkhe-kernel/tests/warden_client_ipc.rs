@@ -76,7 +76,7 @@ async fn kernel_warden_capability_checker_enforces_w1_to_w4_and_fails_closed() {
             AuthorityRole::SafetyOfficer,
         ),
     );
-    let policy = WardenPeerPolicy::new(vec![], vec![uid], None).unwrap();
+    let policy = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
     let engine = Arc::new(
         WardenEngine::open_with_mode(&db_path, policy, InitialWardenMode::Open)
             .unwrap()
