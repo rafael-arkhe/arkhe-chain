@@ -135,6 +135,11 @@ impl OmniNodeHealthMonitor {
             }));
         }
 
+        let privacy_overlay = privacy_overlay.or_else(|| {
+            let policy = server.privacy_overlay_policy();
+            (policy.mode != PrivacyMode::Standard).then(|| (policy.clone(), server.overlay_probe()))
+        });
+
         if let Some((overlay_policy, overlay_probe)) = privacy_overlay {
             registry = registry.with_check(AsyncHealthCheck::new("privacy_overlay", move || {
                 let overlay_policy = overlay_policy.clone();

@@ -564,6 +564,8 @@ async fn main() {
         }
     }
 
+    let server = server.with_privacy_overlay(privacy_policy.clone(), overlay_probe.clone());
+
     let health = OmniNodeHealthMonitor::with_admission_and_privacy_overlay(
         &server,
         Arc::clone(&admission_policy),
