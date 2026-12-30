@@ -10,14 +10,38 @@ O circuito QPE usa a API do Qiskit 2.x (StatevectorSampler). Sem qiskit
 instalado, apenas o modelo de ruído (numpy puro) fica disponível.
 """
 
+from __future__ import annotations
+
+from typing import Literal, NotRequired, TypedDict
+
 import numpy as np
 
 __all__ = [
     "QISKIT_AVAILABLE",
+    "QPEResult",
     "add_plasma_phase_noise",
     "run_qpe",
     "run_qpe_with_plasma_noise",
 ]
+
+
+class QPEResult(TypedDict):
+    """Contrato de saída do estimador QPE com proveniência e fronteira de autoridade."""
+
+    phi_estimated: float
+    k_decimal: int
+    confidence: float
+    counts: dict[str, int]
+    n_est: int
+    execution_regime: Literal["ideal_statevector"]
+    noise_model: Literal["none", "classical_postprocess"]
+    backend: Literal["qiskit.primitives.StatevectorSampler"]
+    sdk_version: str
+    seed: int
+    authority_eligible: Literal[False]
+    plasma_noise: NotRequired[float]
+    density_perturb: NotRequired[float]
+
 
 try:
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
@@ -66,7 +90,7 @@ def run_qpe(
     n_est: int = 6,
     shots: int = 4096,
     seed: int = 0,
-) -> dict:
+) -> QPEResult:
     """
     QPE de um unitário diagonal U = diag(1, e^{2πiφ}) por phase kickback.
 
@@ -125,7 +149,7 @@ def run_qpe_with_plasma_noise(
     shots: int = 4096,
     density_perturb: float = 0.0,
     seed: int = 0,
-) -> dict:
+) -> QPEResult:
     """
     Executa o QPE e aplica o ruído de plasma DPDM sobre a fase estimada.
 
