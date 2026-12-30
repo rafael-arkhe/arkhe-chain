@@ -541,23 +541,36 @@ def compute_welch_t_test(xs: Sequence[float], ys: Sequence[float]) -> tuple[floa
     n1, n2 = len(x_vals), len(y_vals)
     if n1 < 2 or n2 < 2:
         return 0.0, 0.0, 1.0
-    m1 = _require_finite_float(statistics.fmean(x_vals), "welch_mean_x")
-    m2 = _require_finite_float(statistics.fmean(y_vals), "welch_mean_y")
-    v1 = _require_finite_float(statistics.variance(x_vals), "welch_var_x", min_value=0.0)
-    v2 = _require_finite_float(statistics.variance(y_vals), "welch_var_y", min_value=0.0)
-    se_sq = _require_finite_float((v1 / n1) + (v2 / n2), "welch_se_sq", min_value=0.0)
+    try:
+        m1 = _require_finite_float(statistics.fmean(x_vals), "welch_mean_x")
+        m2 = _require_finite_float(statistics.fmean(y_vals), "welch_mean_y")
+        v1 = _require_finite_float(statistics.variance(x_vals), "welch_var_x", min_value=0.0)
+        v2 = _require_finite_float(statistics.variance(y_vals), "welch_var_y", min_value=0.0)
+        se_sq = _require_finite_float((v1 / n1) + (v2 / n2), "welch_se_sq", min_value=0.0)
+    except OverflowError as exc:
+        raise AblationVerdictContractError(
+            "Estatística intermediária não finita no teste t de Welch.",
+            reason="non_finite_welch_intermediate",
+        ) from exc
     if se_sq <= 1e-18:
         if abs(m1 - m2) <= 1e-12:
             return 0.0, float(n1 + n2 - 2), 1.0
         return math.copysign(1e6, m1 - m2), float(n1 + n2 - 2), 0.0
-    se = math.sqrt(se_sq)
-    t_stat = _require_finite_float((m1 - m2) / se, "welch_t_statistic")
-    num = se_sq * se_sq
-    den = 0.0
-    if v1 > 0.0:
-        den += ((v1 / n1) ** 2) / (n1 - 1)
-    if v2 > 0.0:
-        den += ((v2 / n2) ** 2) / (n2 - 1)
+    try:
+        se = _require_finite_float(math.sqrt(se_sq), "welch_se", min_value=0.0)
+        t_stat = _require_finite_float((m1 - m2) / se, "welch_t_statistic")
+        num = _require_finite_float(se_sq * se_sq, "welch_df_num", min_value=0.0)
+        den = 0.0
+        if v1 > 0.0:
+            den += ((v1 / n1) ** 2) / (n1 - 1)
+        if v2 > 0.0:
+            den += ((v2 / n2) ** 2) / (n2 - 1)
+        den = _require_finite_float(den, "welch_df_den", min_value=0.0)
+    except OverflowError as exc:
+        raise AblationVerdictContractError(
+            "Estatística intermediária não finita no teste t de Welch.",
+            reason="non_finite_welch_intermediate",
+        ) from exc
     df_raw = float(n1 + n2 - 2) if den <= 1e-30 else max(1.0, num / den)
     df = _require_finite_float(df_raw, "welch_df", min_value=1.0)
     x = _require_finite_float(df / (df + t_stat * t_stat), "welch_beta_x")
