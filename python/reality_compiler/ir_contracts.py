@@ -1356,6 +1356,77 @@ class ShaclValidationReport:
     violations: tuple[str, ...] = ()
 
 
+BIOLOGICAL_MECHANISM_MODES: frozenset[str] = frozenset({"GROWTH", "MOTILITY", "MIXED"})
+
+
+def _require_finite_non_negative(value: float, field_name: str) -> float:
+    """Valida que um valor dimensional ou incerteza é numérico finito e >= 0 (fail-closed)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise OntologyValidationError(
+            f"Campo '{field_name}' de MorphologicalPlasticityState deve ser numérico; "
+            f"recebido {type(value).__name__}."
+        )
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise OntologyValidationError(
+            f"Campo '{field_name}' de MorphologicalPlasticityState deve ser finito; "
+            f"recebido {value!r}."
+        )
+    if numeric < 0.0:
+        raise OntologyValidationError(
+            f"Campo '{field_name}' de MorphologicalPlasticityState deve ser >= 0; "
+            f"recebido {numeric!r}."
+        )
+    return numeric
+
+
+@dataclass(frozen=True)
+class MorphologicalPlasticityState:
+    """Estado dimensional de plasticidade morfológica em materiais biológicos não fixos (RC-M04)."""
+
+    mass_kg: float
+    stiffness_n_m: float
+    size_m: float
+    connectivity_index: float
+    mechanism_mode: str
+    mass_uncertainty_kg: float = 0.0
+    stiffness_uncertainty_n_m: float = 0.0
+    size_uncertainty_m: float = 0.0
+    connectivity_uncertainty: float = 0.0
+
+    def __post_init__(self) -> None:
+        _require_finite_non_negative(self.mass_kg, "mass_kg")
+        _require_finite_non_negative(self.stiffness_n_m, "stiffness_n_m")
+        _require_finite_non_negative(self.size_m, "size_m")
+        _require_finite_non_negative(self.connectivity_index, "connectivity_index")
+        _require_finite_non_negative(self.mass_uncertainty_kg, "mass_uncertainty_kg")
+        _require_finite_non_negative(self.stiffness_uncertainty_n_m, "stiffness_uncertainty_n_m")
+        _require_finite_non_negative(self.size_uncertainty_m, "size_uncertainty_m")
+        _require_finite_non_negative(self.connectivity_uncertainty, "connectivity_uncertainty")
+        if (
+            not isinstance(self.mechanism_mode, str)
+            or self.mechanism_mode not in BIOLOGICAL_MECHANISM_MODES
+        ):
+            allowed = ", ".join(sorted(BIOLOGICAL_MECHANISM_MODES))
+            raise OntologyValidationError(
+                f"mechanism_mode inválido {self.mechanism_mode!r}; permitidos: [{allowed}]."
+            )
+
+    def to_payload(self) -> dict[str, Any]:
+        """Serializa o estado para payload compatível com o shape SHACL fechado."""
+        return {
+            "mass_kg": float(self.mass_kg),
+            "stiffness_n_m": float(self.stiffness_n_m),
+            "size_m": float(self.size_m),
+            "connectivity_index": float(self.connectivity_index),
+            "mechanism_mode": self.mechanism_mode,
+            "mass_uncertainty_kg": float(self.mass_uncertainty_kg),
+            "stiffness_uncertainty_n_m": float(self.stiffness_uncertainty_n_m),
+            "size_uncertainty_m": float(self.size_uncertainty_m),
+            "connectivity_uncertainty": float(self.connectivity_uncertainty),
+        }
+
+
 @dataclass(frozen=True)
 class RealityIREdge:
     """Aresta tipada causal ou derivacional entre dois nós no Reality IR (RC-M06)."""
@@ -1862,7 +1933,14 @@ def _default_extension_catalog() -> tuple[
         RealityExtension.CORE: ("GenericEntity", "ObservationRecord", "ClaimStatement"),
         RealityExtension.PHYSICAL: ("PhysicalMeasurement", "PhysicalSystem", "ConservationLaw"),
         RealityExtension.QUANTUM: ("QuantumState", "HamiltonianOperator", "BellTestOutcome"),
-        RealityExtension.BIOLOGICAL: ("BiologicalAssay", "MetabolicPathway", "OrganismPhenotype"),
+        RealityExtension.BIOLOGICAL: (
+            "BiologicalAssay",
+            "MetabolicPathway",
+            "OrganismPhenotype",
+            "MorphologicalPlasticityState",
+            "NonFixedMaterialDynamics",
+            "CounterfactualMechanismAttribution",
+        ),
         RealityExtension.COGNITIVE: ("CognitiveTask", "BeliefUpdate", "AblationTrial"),
         RealityExtension.INFORMATION: ("ChannelCapacity", "EntropyEstimate", "CompressionBound"),
         RealityExtension.CAUSAL: ("CausalMechanism", "InterventionPlan", "CounterfactualQuery"),
@@ -1938,6 +2016,163 @@ def _default_extension_catalog() -> tuple[
                     expected_type="bool",
                     min_count=1,
                     max_count=1,
+                ),
+            ),
+            closed=True,
+        ),
+        ShaclNodeShape(
+            shape_id="rc:shape:biological:MorphologicalPlasticityState",
+            extension=RealityExtension.BIOLOGICAL,
+            target_symbol_type="MorphologicalPlasticityState",
+            properties=(
+                ShaclPropertyConstraint(
+                    path="mass_kg",
+                    expected_type="number",
+                    min_count=1,
+                    max_count=1,
+                    min_inclusive=0.0,
+                ),
+                ShaclPropertyConstraint(
+                    path="stiffness_n_m",
+                    expected_type="number",
+                    min_count=1,
+                    max_count=1,
+                    min_inclusive=0.0,
+                ),
+                ShaclPropertyConstraint(
+                    path="size_m",
+                    expected_type="number",
+                    min_count=1,
+                    max_count=1,
+                    min_inclusive=0.0,
+                ),
+                ShaclPropertyConstraint(
+                    path="connectivity_index",
+                    expected_type="number",
+                    min_count=1,
+                    max_count=1,
+                    min_inclusive=0.0,
+                ),
+                ShaclPropertyConstraint(
+                    path="mechanism_mode",
+                    expected_type="str",
+                    min_count=1,
+                    max_count=1,
+                    in_values=("GROWTH", "MOTILITY", "MIXED"),
+                ),
+                ShaclPropertyConstraint(
+                    path="mass_uncertainty_kg",
+                    expected_type="number",
+                    min_count=1,
+                    max_count=1,
+                    min_inclusive=0.0,
+                ),
+                ShaclPropertyConstraint(
+                    path="stiffness_uncertainty_n_m",
+                    expected_type="number",
+                    min_count=1,
+                    max_count=1,
+                    min_inclusive=0.0,
+                ),
+                ShaclPropertyConstraint(
+                    path="size_uncertainty_m",
+                    expected_type="number",
+                    min_count=1,
+                    max_count=1,
+                    min_inclusive=0.0,
+                ),
+                ShaclPropertyConstraint(
+                    path="connectivity_uncertainty",
+                    expected_type="number",
+                    min_count=1,
+                    max_count=1,
+                    min_inclusive=0.0,
+                ),
+            ),
+            closed=True,
+        ),
+        ShaclNodeShape(
+            shape_id="rc:shape:biological:NonFixedMaterialDynamics",
+            extension=RealityExtension.BIOLOGICAL,
+            target_symbol_type="NonFixedMaterialDynamics",
+            properties=(
+                ShaclPropertyConstraint(
+                    path="specimen_id", expected_type="str", min_count=1, max_count=1
+                ),
+                ShaclPropertyConstraint(
+                    path="mass_rate_kg_s", expected_type="number", min_count=1, max_count=1
+                ),
+                ShaclPropertyConstraint(
+                    path="stiffness_rate_n_m_s", expected_type="number", min_count=1, max_count=1
+                ),
+                ShaclPropertyConstraint(
+                    path="size_rate_m_s", expected_type="number", min_count=1, max_count=1
+                ),
+                ShaclPropertyConstraint(
+                    path="connectivity_rate_s", expected_type="number", min_count=1, max_count=1
+                ),
+                ShaclPropertyConstraint(
+                    path="uncertainty_sigma",
+                    expected_type="number",
+                    min_count=1,
+                    max_count=1,
+                    min_inclusive=0.0,
+                ),
+            ),
+            closed=True,
+        ),
+        ShaclNodeShape(
+            shape_id="rc:shape:biological:CounterfactualMechanismAttribution",
+            extension=RealityExtension.BIOLOGICAL,
+            target_symbol_type="CounterfactualMechanismAttribution",
+            properties=(
+                ShaclPropertyConstraint(
+                    path="model_id", expected_type="str", min_count=1, max_count=1
+                ),
+                ShaclPropertyConstraint(
+                    path="model_class",
+                    expected_type="str",
+                    min_count=1,
+                    max_count=1,
+                    in_values=("MECHANISTIC_DIFFERENTIABLE",),
+                ),
+                ShaclPropertyConstraint(
+                    path="attributed_mechanism",
+                    expected_type="str",
+                    min_count=1,
+                    max_count=1,
+                    in_values=("GROWTH", "MOTILITY", "MIXED"),
+                ),
+                ShaclPropertyConstraint(
+                    path="growth_displacement_m",
+                    expected_type="number",
+                    min_count=1,
+                    max_count=1,
+                    min_inclusive=0.0,
+                ),
+                ShaclPropertyConstraint(
+                    path="motility_displacement_m",
+                    expected_type="number",
+                    min_count=1,
+                    max_count=1,
+                    min_inclusive=0.0,
+                ),
+                ShaclPropertyConstraint(
+                    path="total_displacement_m",
+                    expected_type="number",
+                    min_count=1,
+                    max_count=1,
+                    min_inclusive=0.0,
+                ),
+                ShaclPropertyConstraint(
+                    path="attribution_uncertainty_m",
+                    expected_type="number",
+                    min_count=1,
+                    max_count=1,
+                    min_inclusive=0.0,
+                ),
+                ShaclPropertyConstraint(
+                    path="receipt_sha256", expected_type="str", min_count=1, max_count=1
                 ),
             ),
             closed=True,
@@ -2131,6 +2366,11 @@ class ShaclShapeValidator:
                             f"fora do conjunto permitido {prop.in_values!r}."
                         )
                     if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        if not math.isfinite(float(val)):
+                            violations.append(
+                                f"Shape {shape.shape_id}: valor não finito {val!r} "
+                                f"em {prop.path!r}."
+                            )
                         if prop.min_inclusive is not None and val < prop.min_inclusive:
                             violations.append(
                                 f"Shape {shape.shape_id}: valor {val!r} de {prop.path!r} "

@@ -94,9 +94,10 @@ impl NliScore {
                 entailment: self.entailment,
             });
         }
-        let c = (self.contradiction * 10_000.0).round() as u32;
-        let n = ((self.neutral * 10_000.0).round() as u32).min(10_000u32.saturating_sub(c));
-        let e = 10_000u32.saturating_sub(c.saturating_add(n));
+        let c_min = ((self.contradiction * 10_000.0).round() as u32).min(10_000);
+        let n = ((self.neutral * 10_000.0).round() as u32).min(10_000 - c_min);
+        let e = ((self.entailment * 10_000.0).round() as u32).min(10_000 - c_min - n);
+        let c = 10_000 - n - e;
         Ok((c, n, e))
     }
 
@@ -684,7 +685,7 @@ impl OverlapVerifier {
         if !score.is_finite() || score < self.min_keyword_overlap.get() {
             return Err(CitationError::InsufficientSupport {
                 claim: claim.text.to_string(),
-                score,
+                score: if score.is_finite() { score } else { 0.0 },
             });
         }
         Ok(())

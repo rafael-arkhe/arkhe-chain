@@ -77,6 +77,31 @@ class UnauthorizedPhysicalExecutionError(RealityCompilerError):
     """Lançada quando execução física carece de ActionGateAuthorization válido (RC-I11/RC-AC20)."""
 
 
+class PixelOnlyMechanismAmbiguityError(RealityCompilerError):
+    """Lançada quando preditor puramente em pixels ou sem intervenção contrafactual tenta atribuição mecanística (RC-M08/RC-I07)."""
+
+
+class DiffPhysicsDiscoveryError(RealityCompilerError):
+    """Erro base fail-closed para descoberta de física diferenciável 2D massa-mola (RC-M08)."""
+
+
+class DiffPhysicsBackendUnavailableError(DiffPhysicsDiscoveryError):
+    """Lançada quando o backend opcional de física diferenciável (ex.: PyTorch) não está instalado."""
+
+
+class DiffPhysicsConvergenceError(DiffPhysicsDiscoveryError):
+    """Lançada quando a otimização diferenciável não converge dentro da tolerância ou sob congelamento de tamanho."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        result: DiffPhysicsDiscoveryResult | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.result = result
+
+
 # =============================================================================
 # Enumerações Canônicas
 # =============================================================================
@@ -480,6 +505,385 @@ class DiscoveryResult:
     best_model: CandidateModel
 
 
+MODEL_CLASS_MECHANISTIC_DIFFERENTIABLE = "MECHANISTIC_DIFFERENTIABLE"
+MODEL_CLASS_PIXEL_ONLY_PREDICTOR = "PIXEL_ONLY_PREDICTOR"
+REQUIRED_DIFFERENTIABLE_PARAMETERS: frozenset[str] = frozenset(
+    {"mass", "stiffness", "size", "connectivity"}
+)
+ALLOWED_MECHANISM_ATTRIBUTIONS: frozenset[str] = frozenset({"GROWTH", "MOTILITY", "MIXED"})
+
+
+@dataclass(frozen=True)
+class DifferentiablePhysicsModelSpec:
+    """Especificação de modelo físico diferenciável para materiais biológicos não fixos (RC-M08)."""
+
+    model_id: str
+    model_class: str
+    specimen_type: str
+    differentiable_parameters: tuple[tuple[str, float], ...]
+    growth_rate_m_s: float = 0.0
+    motility_velocity_m_s: float = 0.0
+    stiffness_coupling: float = 1.0
+    connectivity_coupling: float = 1.0
+    parameter_uncertainties: tuple[tuple[str, float], ...] = ()
+    falsification_criteria: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.model_id, str) or not self.model_id.strip():
+            raise ValueError("model_id deve ser uma string não vazia.")
+        if not isinstance(self.model_class, str) or not self.model_class.strip():
+            raise ValueError("model_class deve ser uma string não vazia.")
+        if not isinstance(self.specimen_type, str) or not self.specimen_type.strip():
+            raise ValueError("specimen_type deve ser uma string não vazia.")
+        for fname, fval in (
+            ("growth_rate_m_s", self.growth_rate_m_s),
+            ("motility_velocity_m_s", self.motility_velocity_m_s),
+            ("stiffness_coupling", self.stiffness_coupling),
+            ("connectivity_coupling", self.connectivity_coupling),
+        ):
+            if isinstance(fval, bool) or not isinstance(fval, (int, float)):
+                raise ValueError(f"{fname} deve ser numérico.")
+            if not math.isfinite(float(fval)):
+                raise ValueError(f"{fname} deve ser finito.")
+        if float(self.growth_rate_m_s) < 0.0:
+            raise ValueError("growth_rate_m_s deve ser >= 0.")
+        if float(self.motility_velocity_m_s) < 0.0:
+            raise ValueError("motility_velocity_m_s deve ser >= 0.")
+        if float(self.stiffness_coupling) <= 0.0:
+            raise ValueError("stiffness_coupling deve ser > 0.")
+        if float(self.connectivity_coupling) <= 0.0:
+            raise ValueError("connectivity_coupling deve ser > 0.")
+        for pname, pval in self.differentiable_parameters:
+            if not isinstance(pname, str) or not pname.strip():
+                raise ValueError("Nome de parâmetro diferenciável deve ser string não vazia.")
+            if isinstance(pval, bool) or not isinstance(pval, (int, float)):
+                raise ValueError(f"Parâmetro diferenciável '{pname}' deve ser numérico.")
+            if not math.isfinite(float(pval)):
+                raise ValueError(f"Parâmetro diferenciável '{pname}' deve ser finito.")
+        for uname, uval in self.parameter_uncertainties:
+            if not isinstance(uname, str) or not uname.strip():
+                raise ValueError("Nome de incerteza de parâmetro deve ser string não vazia.")
+            if isinstance(uval, bool) or not isinstance(uval, (int, float)):
+                raise ValueError(f"Incerteza de '{uname}' deve ser numérica.")
+            if not math.isfinite(float(uval)) or float(uval) < 0.0:
+                raise ValueError(f"Incerteza de '{uname}' deve ser finita e >= 0.")
+
+    def parameter_map(self) -> dict[str, float]:
+        """Retorna mapa determinístico de parâmetros diferenciáveis."""
+        return {name: float(val) for name, val in self.differentiable_parameters}
+
+    def uncertainty_map(self) -> dict[str, float]:
+        """Retorna mapa determinístico de incertezas dos parâmetros."""
+        return {name: float(val) for name, val in self.parameter_uncertainties}
+
+
+@dataclass(frozen=True)
+class CounterfactualInterventionProbe:
+    """Sonda de intervenção contrafactual explícita (ex.: do(size=size_t0)) (RC-M08)."""
+
+    probe_id: str
+    intervention_variable: str
+    frozen_value: float
+    duration_s: float
+    steps: int = 10
+    dominant_threshold_ratio: float = 0.75
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.probe_id, str) or not self.probe_id.strip():
+            raise ValueError("probe_id deve ser uma string não vazia.")
+        if (
+            not isinstance(self.intervention_variable, str)
+            or not self.intervention_variable.strip()
+        ):
+            raise ValueError("intervention_variable deve ser uma string não vazia.")
+        if isinstance(self.frozen_value, bool) or not isinstance(self.frozen_value, (int, float)):
+            raise ValueError("frozen_value deve ser numérico.")
+        if not math.isfinite(float(self.frozen_value)) or float(self.frozen_value) <= 0.0:
+            raise ValueError("frozen_value deve ser finito e > 0.")
+        if isinstance(self.duration_s, bool) or not isinstance(self.duration_s, (int, float)):
+            raise ValueError("duration_s deve ser numérico.")
+        if not math.isfinite(float(self.duration_s)) or float(self.duration_s) <= 0.0:
+            raise ValueError("duration_s deve ser finito e > 0.")
+        if isinstance(self.steps, bool) or not isinstance(self.steps, int) or self.steps < 1:
+            raise ValueError("steps deve ser inteiro >= 1.")
+        if isinstance(self.dominant_threshold_ratio, bool) or not isinstance(
+            self.dominant_threshold_ratio, (int, float)
+        ):
+            raise ValueError("dominant_threshold_ratio deve ser numérico.")
+        ratio = float(self.dominant_threshold_ratio)
+        if not math.isfinite(ratio) or ratio <= 0.5 or ratio > 1.0:
+            raise ValueError("dominant_threshold_ratio deve estar no intervalo (0.5, 1.0].")
+
+
+@dataclass(frozen=True)
+class CounterfactualMechanismAttribution:
+    """Resultado auditável de atribuição contrafactual de mecanismo físico (RC-M08)."""
+
+    model_id: str
+    model_class: str
+    specimen_type: str
+    intervention_expression: str
+    free_trajectory_positions_m: tuple[float, ...]
+    frozen_size_trajectory_positions_m: tuple[float, ...]
+    total_displacement_m: float
+    motility_displacement_m: float
+    growth_displacement_m: float
+    growth_fraction: float
+    motility_fraction: float
+    attributed_mechanism: str
+    parameter_sensitivities: tuple[tuple[str, float], ...]
+    attribution_uncertainty_m: float
+    receipt_sha256: str
+
+    def to_biological_payload(self) -> dict[str, object]:
+        """Serializa atribuição para payload compatível com o shape SHACL biológico fechado."""
+        return {
+            "model_id": self.model_id,
+            "model_class": self.model_class,
+            "attributed_mechanism": self.attributed_mechanism,
+            "growth_displacement_m": float(self.growth_displacement_m),
+            "motility_displacement_m": float(self.motility_displacement_m),
+            "total_displacement_m": float(self.total_displacement_m),
+            "attribution_uncertainty_m": float(self.attribution_uncertainty_m),
+            "receipt_sha256": self.receipt_sha256,
+        }
+
+
+@dataclass(frozen=True)
+class MassSpringFrame:
+    """Frame 2D sintético representando a densidade espacial de partículas massa-mola (RC-M08)."""
+
+    time_step: int
+    pixels: tuple[tuple[float, ...], ...]
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.time_step, bool)
+            or not isinstance(self.time_step, int)
+            or self.time_step < 0
+        ):
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: time_step do frame sintético deve ser inteiro >= 0."
+            )
+        if not self.pixels or not self.pixels[0]:
+            raise DiffPhysicsDiscoveryError("FAIL_CLOSED: frame sintético 2D não pode ser vazio.")
+        width = len(self.pixels[0])
+        for row in self.pixels:
+            if len(row) != width:
+                raise DiffPhysicsDiscoveryError(
+                    "FAIL_CLOSED: frame sintético 2D deve ser retangular (todas as linhas com a mesma largura)."
+                )
+            for pixel in row:
+                if (
+                    isinstance(pixel, bool)
+                    or not isinstance(pixel, (int, float))
+                    or not math.isfinite(float(pixel))
+                ):
+                    raise DiffPhysicsDiscoveryError(
+                        "FAIL_CLOSED: frame sintético 2D contém valor de pixel não finito ou inválido."
+                    )
+
+    @property
+    def height(self) -> int:
+        return len(self.pixels)
+
+    @property
+    def width(self) -> int:
+        return len(self.pixels[0])
+
+
+@dataclass(frozen=True)
+class MassSpringTrajectorySpec:
+    """Especificação auditável de sequência de frames sintéticos 2D massa-mola (RC-M08/RC-I02)."""
+
+    frames: tuple[MassSpringFrame, ...]
+    initial_positions: tuple[tuple[float, float], ...]
+    initial_velocities: tuple[tuple[float, float], ...]
+    masses: tuple[float, ...]
+    dt: float
+    damping: float = 0.05
+    grid_min: float = -2.0
+    grid_max: float = 2.0
+    is_synthetic: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.is_synthetic:
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: sequência de frames do backend diferenciável deve declarar is_synthetic=True (RC-I02/RC-T002)."
+            )
+        if len(self.frames) < 3:
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: sequência de frames sintéticos exige ao menos 3 frames para otimização de trajetória."
+            )
+        expected_h = self.frames[0].height
+        expected_w = self.frames[0].width
+        for expected_idx, frame in enumerate(self.frames):
+            if not isinstance(frame, MassSpringFrame):
+                raise DiffPhysicsDiscoveryError(
+                    "FAIL_CLOSED: todos os frames devem ser instâncias de MassSpringFrame."
+                )
+            if frame.height != expected_h or frame.width != expected_w:
+                raise DiffPhysicsDiscoveryError(
+                    "FAIL_CLOSED: todos os frames da sequência devem possuir as mesmas dimensões (H, W)."
+                )
+            if frame.time_step != expected_idx:
+                raise DiffPhysicsDiscoveryError(
+                    f"FAIL_CLOSED: time_step fora de ordem sequencial (esperado {expected_idx}, obtido {frame.time_step})."
+                )
+        n_particles = len(self.initial_positions)
+        if n_particles < 2:
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: sistema massa-mola 2D exige ao menos 2 partículas."
+            )
+        if len(self.initial_velocities) != n_particles or len(self.masses) != n_particles:
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: initial_positions, initial_velocities e masses devem ter o mesmo número de partículas."
+            )
+        for pair in (*self.initial_positions, *self.initial_velocities):
+            if len(pair) != 2 or any(
+                isinstance(coord, bool) or not math.isfinite(float(coord)) for coord in pair
+            ):
+                raise DiffPhysicsDiscoveryError(
+                    "FAIL_CLOSED: posições e velocidades 2D devem conter pares finitos (x, y)."
+                )
+        for mass in self.masses:
+            if isinstance(mass, bool) or not math.isfinite(float(mass)) or float(mass) <= 0.0:
+                raise DiffPhysicsDiscoveryError(
+                    "FAIL_CLOSED: todas as massas devem ser finitas e estritamente positivas."
+                )
+        if isinstance(self.dt, bool) or not math.isfinite(float(self.dt)) or float(self.dt) <= 0.0:
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: dt deve ser finito e estritamente positivo."
+            )
+        if (
+            isinstance(self.damping, bool)
+            or not math.isfinite(float(self.damping))
+            or float(self.damping) < 0.0
+        ):
+            raise DiffPhysicsDiscoveryError("FAIL_CLOSED: damping deve ser finito e >= 0.")
+        if (
+            not math.isfinite(float(self.grid_min))
+            or not math.isfinite(float(self.grid_max))
+            or float(self.grid_min) >= float(self.grid_max)
+        ):
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: grid_min deve ser finito e estritamente menor que grid_max."
+            )
+
+    @property
+    def num_particles(self) -> int:
+        return len(self.initial_positions)
+
+    @property
+    def frame_shape(self) -> tuple[int, int]:
+        return (self.frames[0].height, self.frames[0].width)
+
+
+@dataclass(frozen=True)
+class DiffPhysicsDiscoveryConfig:
+    """Hiperparâmetros auditáveis de otimização diferenciável 2D massa-mola (RC-M08)."""
+
+    steps: int = 200
+    learning_rate: float = 0.08
+    l1_sparsity: float = 1e-4
+    connectivity_threshold: float = 1.0
+    max_frame_mse: float = 1e-3
+    initial_stiffness: float = 3.0
+    initial_rest_length: float = 1.0
+    initial_particle_radius: float = 0.22
+    freeze_size: bool = False
+    fail_on_non_convergence: bool = True
+    seed: int = 42
+
+    def __post_init__(self) -> None:
+        if isinstance(self.steps, bool) or not isinstance(self.steps, int) or self.steps < 1:
+            raise DiffPhysicsDiscoveryError("FAIL_CLOSED: steps deve ser inteiro >= 1.")
+        if (
+            isinstance(self.learning_rate, bool)
+            or not math.isfinite(float(self.learning_rate))
+            or float(self.learning_rate) <= 0.0
+        ):
+            raise DiffPhysicsDiscoveryError("FAIL_CLOSED: learning_rate deve ser finito e > 0.")
+        if (
+            isinstance(self.l1_sparsity, bool)
+            or not math.isfinite(float(self.l1_sparsity))
+            or float(self.l1_sparsity) < 0.0
+        ):
+            raise DiffPhysicsDiscoveryError("FAIL_CLOSED: l1_sparsity deve ser finito e >= 0.")
+        if (
+            isinstance(self.connectivity_threshold, bool)
+            or not math.isfinite(float(self.connectivity_threshold))
+            or float(self.connectivity_threshold) < 0.0
+        ):
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: connectivity_threshold deve ser finito e >= 0."
+            )
+        if (
+            isinstance(self.max_frame_mse, bool)
+            or not math.isfinite(float(self.max_frame_mse))
+            or float(self.max_frame_mse) <= 0.0
+        ):
+            raise DiffPhysicsDiscoveryError("FAIL_CLOSED: max_frame_mse deve ser finito e > 0.")
+        if (
+            isinstance(self.initial_stiffness, bool)
+            or not math.isfinite(float(self.initial_stiffness))
+            or float(self.initial_stiffness) < 0.0
+        ):
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: initial_stiffness deve ser finito e >= 0."
+            )
+        if (
+            isinstance(self.initial_rest_length, bool)
+            or not math.isfinite(float(self.initial_rest_length))
+            or float(self.initial_rest_length) <= 0.0
+        ):
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: initial_rest_length deve ser finito e > 0."
+            )
+        if (
+            isinstance(self.initial_particle_radius, bool)
+            or not math.isfinite(float(self.initial_particle_radius))
+            or float(self.initial_particle_radius) <= 0.0
+        ):
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: initial_particle_radius deve ser finito e > 0."
+            )
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int):
+            raise DiffPhysicsDiscoveryError("FAIL_CLOSED: seed deve ser inteiro válido.")
+
+
+@dataclass(frozen=True)
+class MassSpringSpringEstimate:
+    """Estimativa de rigidez e conectividade para um par não-ordenado de partículas (i < j)."""
+
+    particle_i: int
+    particle_j: int
+    stiffness: float
+    connected: bool
+    rest_length: float
+
+
+@dataclass(frozen=True)
+class DiffPhysicsDiscoveryResult:
+    """Resultado auditável da descoberta diferenciável de rigidez/conectividade 2D massa-mola (RC-M08)."""
+
+    backend: str
+    converged: bool
+    steps_executed: int
+    initial_frame_mse: float
+    final_frame_mse: float
+    estimated_rest_length: float
+    estimated_particle_radius: float
+    freeze_size: bool
+    size_grad_norm: float
+    springs: tuple[MassSpringSpringEstimate, ...]
+    stiffness_matrix: tuple[tuple[float, ...], ...]
+    adjacency_matrix: tuple[tuple[bool, ...], ...]
+    is_synthetic: bool
+    epistemic_category: str
+    reproducibility_metadata: ReproducibilityMetadata
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     """Especificação de modelo para compilação verificada e execução (RC-M09/RC-M10)."""
@@ -647,6 +1051,64 @@ class ModelDiscoveryProtocol(Protocol):
     """Interface pública de descoberta simbólica multiobjetivo (RC-M08)."""
 
     def discover(self, dataset: Sequence[tuple[float, float]]) -> DiscoveryResult: ...
+
+
+@runtime_checkable
+class DifferentiablePhysicsDiscoveryProtocol(Protocol):
+    """Interface pública de descoberta física diferenciável e atribuição contrafactual (RC-M08)."""
+
+    def freeze_size_intervention(
+        self,
+        model_spec: DifferentiablePhysicsModelSpec,
+        probe: CounterfactualInterventionProbe | None,
+    ) -> CounterfactualMechanismAttribution: ...
+
+    def attribute_mechanism(
+        self,
+        model_spec: DifferentiablePhysicsModelSpec,
+        probe: CounterfactualInterventionProbe | None,
+    ) -> CounterfactualMechanismAttribution: ...
+
+    def promote_causal_hypothesis(
+        self,
+        model_spec: DifferentiablePhysicsModelSpec,
+        probe: CounterfactualInterventionProbe | None,
+        *,
+        hypothesis_generator: HypothesisGenerator | None = None,
+    ) -> tuple[HypothesisSpec, CounterfactualMechanismAttribution]: ...
+
+
+@runtime_checkable
+class DiffPhysicsBackendProtocol(Protocol):
+    """Interface pública para backends opcionais de física diferenciável 2D massa-mola (RC-M08)."""
+
+    def is_available(self) -> bool: ...
+
+    @property
+    def backend_name(self) -> str: ...
+
+    def render_synthetic_frames(
+        self,
+        *,
+        initial_positions: Sequence[tuple[float, float]],
+        initial_velocities: Sequence[tuple[float, float]],
+        masses: Sequence[float],
+        stiffness_matrix: Sequence[Sequence[float]],
+        rest_length: float,
+        particle_radius: float,
+        num_frames: int,
+        dt: float,
+        damping: float = 0.05,
+        frame_size: int = 16,
+        grid_min: float = -2.0,
+        grid_max: float = 2.0,
+    ) -> MassSpringTrajectorySpec: ...
+
+    def discover_mass_spring(
+        self,
+        spec: MassSpringTrajectorySpec,
+        config: DiffPhysicsDiscoveryConfig | None = None,
+    ) -> DiffPhysicsDiscoveryResult: ...
 
 
 @runtime_checkable
@@ -1319,6 +1781,298 @@ class SymbolicModelDiscovery:
             pareto_frontier=frontier,
             best_model=best_model,
         )
+
+
+class DifferentiablePhysicsDiscoveryEngine:
+    """Motor stdlib-only de descoberta física diferenciável com atribuição contrafactual (RC-M08).
+
+    Separa crescimento morfológico de motilidade ativa via intervenção contrafactual
+    ``do(size=size_t0)`` (congelamento de tamanho) e bloqueia fail-closed modelos
+    ``PIXEL_ONLY_PREDICTOR`` ou sem intervenção contrafactual explícita.
+    """
+
+    @staticmethod
+    def _validate_mechanistic_contract(
+        model_spec: DifferentiablePhysicsModelSpec,
+        probe: CounterfactualInterventionProbe | None,
+    ) -> tuple[dict[str, float], CounterfactualInterventionProbe]:
+        if not isinstance(model_spec, DifferentiablePhysicsModelSpec):
+            raise PixelOnlyMechanismAmbiguityError(
+                "FAIL_CLOSED: model_spec deve ser uma instância de DifferentiablePhysicsModelSpec."
+            )
+        if model_spec.model_class == MODEL_CLASS_PIXEL_ONLY_PREDICTOR:
+            raise PixelOnlyMechanismAmbiguityError(
+                f"FAIL_CLOSED: modelo '{model_spec.model_id}' classificado como "
+                f"{MODEL_CLASS_PIXEL_ONLY_PREDICTOR} é rejeitado para atribuição mecanística "
+                "ou promoção de hipótese causal devido a ambiguidade de mecanismo em pixels (RC-M08)."
+            )
+        if model_spec.model_class != MODEL_CLASS_MECHANISTIC_DIFFERENTIABLE:
+            raise PixelOnlyMechanismAmbiguityError(
+                f"FAIL_CLOSED: model_class {model_spec.model_class!r} não suportado para "
+                f"atribuição mecanística; exigido {MODEL_CLASS_MECHANISTIC_DIFFERENTIABLE!r}."
+            )
+        if probe is None:
+            raise PixelOnlyMechanismAmbiguityError(
+                f"FAIL_CLOSED: modelo '{model_spec.model_id}' sem intervenção contrafactual "
+                "explícita (do(size=const)) não pode emitir atribuição mecanística (RC-M08)."
+            )
+        if not isinstance(probe, CounterfactualInterventionProbe):
+            raise PixelOnlyMechanismAmbiguityError(
+                "FAIL_CLOSED: probe deve ser uma instância de CounterfactualInterventionProbe."
+            )
+        if probe.intervention_variable != "size":
+            raise PixelOnlyMechanismAmbiguityError(
+                f"FAIL_CLOSED: atribuição crescimento vs. motilidade exige intervenção "
+                f"do(size=const); recebido do({probe.intervention_variable}={probe.frozen_value})."
+            )
+
+        params = model_spec.parameter_map()
+        missing = sorted(REQUIRED_DIFFERENTIABLE_PARAMETERS - set(params.keys()))
+        if missing:
+            raise PixelOnlyMechanismAmbiguityError(
+                f"FAIL_CLOSED: modelo '{model_spec.model_id}' omitiu parâmetros diferenciáveis "
+                f"obrigatórios: {missing} (RC-M08)."
+            )
+        for req_name in sorted(REQUIRED_DIFFERENTIABLE_PARAMETERS):
+            val = params[req_name]
+            if not math.isfinite(val) or val <= 0.0:
+                raise PixelOnlyMechanismAmbiguityError(
+                    f"FAIL_CLOSED: parâmetro diferenciável '{req_name}' deve ser finito e > 0; "
+                    f"recebido {val!r}."
+                )
+        return params, probe
+
+    @staticmethod
+    def _effective_mobility(
+        mass: float,
+        stiffness: float,
+        size: float,
+        connectivity: float,
+        stiffness_coupling: float,
+        connectivity_coupling: float,
+    ) -> float:
+        """Fator suave e diferenciável de mobilidade mecânica em (mass, stiffness, size, connectivity)."""
+        eff_stiffness = stiffness * stiffness_coupling
+        eff_connectivity = connectivity * connectivity_coupling
+        denom = eff_stiffness * size + mass
+        if denom <= 0.0 or not math.isfinite(denom):
+            raise PixelOnlyMechanismAmbiguityError(
+                "FAIL_CLOSED: denominador mecânico não positivo na dinâmica diferenciável."
+            )
+        return (eff_connectivity * eff_stiffness * size) / denom
+
+    @classmethod
+    def _simulate_trajectory(
+        cls,
+        params: Mapping[str, float],
+        *,
+        growth_rate_m_s: float,
+        motility_velocity_m_s: float,
+        stiffness_coupling: float,
+        connectivity_coupling: float,
+        duration_s: float,
+        steps: int,
+        frozen_size_m: float | None = None,
+    ) -> tuple[float, ...]:
+        """Integra deterministicamente a posição da frente/centroide em trajetória livre ou do(size=const)."""
+        dt = duration_s / float(steps)
+        mass = params["mass"]
+        stiffness = params["stiffness"]
+        size_t0 = params["size"]
+        connectivity = params["connectivity"]
+
+        positions: list[float] = [0.0]
+        pos = 0.0
+        for step_idx in range(steps):
+            t_cur = step_idx * dt
+            if frozen_size_m is not None:
+                size_cur = frozen_size_m
+                growth_step = 0.0
+            else:
+                size_cur = size_t0 + growth_rate_m_s * t_cur
+                growth_step = growth_rate_m_s * dt
+            mobility = cls._effective_mobility(
+                mass=mass,
+                stiffness=stiffness,
+                size=size_cur,
+                connectivity=connectivity,
+                stiffness_coupling=stiffness_coupling,
+                connectivity_coupling=connectivity_coupling,
+            )
+            motility_step = motility_velocity_m_s * mobility * dt
+            pos += motility_step + growth_step
+            positions.append(round(pos, 12))
+        return tuple(positions)
+
+    def freeze_size_intervention(
+        self,
+        model_spec: DifferentiablePhysicsModelSpec,
+        probe: CounterfactualInterventionProbe | None,
+    ) -> CounterfactualMechanismAttribution:
+        """Executa intervenção contrafactual do(size=frozen_value) isolando growth vs. motility."""
+        params, resolved_probe = self._validate_mechanistic_contract(model_spec, probe)
+
+        free_traj = self._simulate_trajectory(
+            params,
+            growth_rate_m_s=float(model_spec.growth_rate_m_s),
+            motility_velocity_m_s=float(model_spec.motility_velocity_m_s),
+            stiffness_coupling=float(model_spec.stiffness_coupling),
+            connectivity_coupling=float(model_spec.connectivity_coupling),
+            duration_s=float(resolved_probe.duration_s),
+            steps=resolved_probe.steps,
+            frozen_size_m=None,
+        )
+        frozen_traj = self._simulate_trajectory(
+            params,
+            growth_rate_m_s=float(model_spec.growth_rate_m_s),
+            motility_velocity_m_s=float(model_spec.motility_velocity_m_s),
+            stiffness_coupling=float(model_spec.stiffness_coupling),
+            connectivity_coupling=float(model_spec.connectivity_coupling),
+            duration_s=float(resolved_probe.duration_s),
+            steps=resolved_probe.steps,
+            frozen_size_m=float(resolved_probe.frozen_value),
+        )
+
+        total_disp = max(0.0, free_traj[-1] - free_traj[0])
+        motility_disp = max(0.0, frozen_traj[-1] - frozen_traj[0])
+        growth_disp = max(0.0, total_disp - motility_disp)
+
+        if total_disp <= 1e-15:
+            growth_fraction = 0.0
+            motility_fraction = 0.0
+            attributed = "MIXED"
+        else:
+            growth_fraction = min(1.0, max(0.0, growth_disp / total_disp))
+            motility_fraction = min(1.0, max(0.0, motility_disp / total_disp))
+            threshold = float(resolved_probe.dominant_threshold_ratio)
+            if growth_fraction >= threshold:
+                attributed = "GROWTH"
+            elif motility_fraction >= threshold:
+                attributed = "MOTILITY"
+            else:
+                attributed = "MIXED"
+
+        # Sensibilidades diferenciáveis determinísticas por diferença finita central
+        sensitivities: list[tuple[str, float]] = []
+        for pname in ("mass", "stiffness", "size", "connectivity"):
+            base_val = params[pname]
+            eps = min(base_val * 0.1, 1e-6 * max(1.0, abs(base_val)))
+            plus_params = dict(params)
+            minus_params = dict(params)
+            plus_params[pname] = base_val + eps
+            minus_params[pname] = max(1e-12, base_val - eps)
+            delta = plus_params[pname] - minus_params[pname]
+            disp_plus = self._simulate_trajectory(
+                plus_params,
+                growth_rate_m_s=float(model_spec.growth_rate_m_s),
+                motility_velocity_m_s=float(model_spec.motility_velocity_m_s),
+                stiffness_coupling=float(model_spec.stiffness_coupling),
+                connectivity_coupling=float(model_spec.connectivity_coupling),
+                duration_s=float(resolved_probe.duration_s),
+                steps=resolved_probe.steps,
+                frozen_size_m=None,
+            )[-1]
+            disp_minus = self._simulate_trajectory(
+                minus_params,
+                growth_rate_m_s=float(model_spec.growth_rate_m_s),
+                motility_velocity_m_s=float(model_spec.motility_velocity_m_s),
+                stiffness_coupling=float(model_spec.stiffness_coupling),
+                connectivity_coupling=float(model_spec.connectivity_coupling),
+                duration_s=float(resolved_probe.duration_s),
+                steps=resolved_probe.steps,
+                frozen_size_m=None,
+            )[-1]
+            grad = (disp_plus - disp_minus) / delta
+            sensitivities.append((pname, round(grad, 12)))
+
+        unc_map = model_spec.uncertainty_map()
+        variance = 0.0
+        for pname, grad in sensitivities:
+            sigma_p = unc_map.get(pname, 0.0)
+            variance += (grad * sigma_p) ** 2
+        attribution_uncertainty = math.sqrt(variance) if variance > 0.0 else 0.0
+
+        intervention_expr = (
+            f"do({resolved_probe.intervention_variable}={resolved_probe.frozen_value:g})"
+        )
+        canonical_receipt_body = {
+            "attributed_mechanism": attributed,
+            "attribution_uncertainty_m": round(attribution_uncertainty, 12),
+            "free_trajectory_positions_m": list(free_traj),
+            "frozen_size_trajectory_positions_m": list(frozen_traj),
+            "growth_displacement_m": round(growth_disp, 12),
+            "growth_fraction": round(growth_fraction, 12),
+            "intervention_expression": intervention_expr,
+            "model_class": model_spec.model_class,
+            "model_id": model_spec.model_id,
+            "motility_displacement_m": round(motility_disp, 12),
+            "motility_fraction": round(motility_fraction, 12),
+            "parameter_sensitivities": [[k, v] for k, v in sensitivities],
+            "probe_id": resolved_probe.probe_id,
+            "specimen_type": model_spec.specimen_type,
+            "total_displacement_m": round(total_disp, 12),
+        }
+        receipt_sha256 = _sha256_text(
+            json.dumps(
+                canonical_receipt_body,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+        )
+        return CounterfactualMechanismAttribution(
+            model_id=model_spec.model_id,
+            model_class=model_spec.model_class,
+            specimen_type=model_spec.specimen_type,
+            intervention_expression=intervention_expr,
+            free_trajectory_positions_m=free_traj,
+            frozen_size_trajectory_positions_m=frozen_traj,
+            total_displacement_m=round(total_disp, 12),
+            motility_displacement_m=round(motility_disp, 12),
+            growth_displacement_m=round(growth_disp, 12),
+            growth_fraction=round(growth_fraction, 12),
+            motility_fraction=round(motility_fraction, 12),
+            attributed_mechanism=attributed,
+            parameter_sensitivities=tuple(sensitivities),
+            attribution_uncertainty_m=round(attribution_uncertainty, 12),
+            receipt_sha256=receipt_sha256,
+        )
+
+    def attribute_mechanism(
+        self,
+        model_spec: DifferentiablePhysicsModelSpec,
+        probe: CounterfactualInterventionProbe | None,
+    ) -> CounterfactualMechanismAttribution:
+        """Atribui mecanismo físico via intervenção contrafactual explícita (fail-closed)."""
+        return self.freeze_size_intervention(model_spec, probe)
+
+    def promote_causal_hypothesis(
+        self,
+        model_spec: DifferentiablePhysicsModelSpec,
+        probe: CounterfactualInterventionProbe | None,
+        *,
+        hypothesis_generator: HypothesisGenerator | None = None,
+    ) -> tuple[HypothesisSpec, CounterfactualMechanismAttribution]:
+        """Promove hipótese causal falsificável somente após atribuição contrafactual verificada."""
+        attribution = self.attribute_mechanism(model_spec, probe)
+        spec = HypothesisSpec(
+            hypothesis_id=f"causal-{model_spec.model_id}-{attribution.receipt_sha256[:12]}",
+            statement=(
+                f"Espécime '{model_spec.specimen_type}' sob {attribution.intervention_expression} "
+                f"atribuído ao mecanismo {attribution.attributed_mechanism} "
+                f"(recibo={attribution.receipt_sha256[:16]})"
+            ),
+            variables=("mass", "stiffness", "size", "connectivity", "displacement_m"),
+            falsification_criteria=model_spec.falsification_criteria,
+            predicted_observable="displacement_m",
+            prior_rationale=(
+                f"Atribuição contrafactual diferenciável ({attribution.attributed_mechanism}; "
+                f"growth={attribution.growth_fraction:.3f}, motility={attribution.motility_fraction:.3f})"
+            ),
+        )
+        if hypothesis_generator is not None:
+            hypothesis_generator.register(spec)
+        return spec, attribution
 
 
 # =============================================================================

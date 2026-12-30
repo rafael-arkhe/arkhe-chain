@@ -240,7 +240,8 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
         server_identity,
         router,
         admission_policy,
-    );
+    )
+    .with_insecure_no_kya_handshake();
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (bound_tx, bound_rx) = oneshot::channel();
@@ -633,7 +634,8 @@ async fn test_e2e_omninode_rejects_peer_below_stake_and_reputation_threshold() {
         server_identity,
         router,
         admission_policy,
-    );
+    )
+    .with_insecure_no_kya_handshake();
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (bound_tx, bound_rx) = oneshot::channel();

@@ -438,7 +438,8 @@ async fn allows_wireguard_dial_when_interface_up_and_rejects_non_loopback_sideca
         "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
         server_kp,
         Arc::new(AllowAllAdmissionPolicy),
-    );
+    )
+    .with_insecure_no_kya_handshake();
     let monitor = OmniNodeHealthMonitor::new(&server);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (bound_tx, bound_rx) = oneshot::channel();

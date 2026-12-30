@@ -748,6 +748,28 @@ fn test_citation_verifiers_and_nli_score_fail_closed_on_nan_and_out_of_range_thr
     assert!(overlap_ok.verify(&claims, &evidence).is_ok());
     assert!(nli_ok.verify(&claims, &evidence).is_ok());
 
+    // Limiares válidos nos limites [0.0, 1.0] aceitam claim idêntica.
+    let exact_evidence = [Evidence {
+        id: "e1",
+        text: "Policy Alpha requires human approval for external transfer.",
+    }];
+    let exact_claims = [Claim {
+        text: "Policy Alpha requires human approval for external transfer.",
+        evidence_id: "e1",
+    }];
+    for valid_threshold in [0.0, 1.0] {
+        let overlap =
+            OverlapVerifier::with_min_overlap(valid_threshold).expect("limiar de borda válido");
+        assert!(
+            overlap.verify(&exact_claims, &exact_evidence).is_ok(),
+            "OverlapVerifier deve aceitar claim idêntica com limiar válido {valid_threshold}"
+        );
+    }
+    let valid_nli = NliEntailmentVerifier::default_pinned()
+        .with_min_entailment(0.0)
+        .expect("limiar 0.0 válido");
+    assert!(valid_nli.verify(&exact_claims, &exact_evidence).is_ok());
+
     // NliScore::to_bps e try_to_bps devem ser fail-closed em NaN, ±Inf e fora de [0.0, 1.0].
     let invalid_scores = [
         NliScore {
@@ -755,6 +777,12 @@ fn test_citation_verifiers_and_nli_score_fail_closed_on_nan_and_out_of_range_thr
             contradiction: f64::NAN,
             neutral: f64::NAN,
             entailment: f64::NAN,
+        },
+        NliScore {
+            label: NliLabel::Entailment,
+            contradiction: f64::NAN,
+            neutral: 0.0,
+            entailment: 1.0,
         },
         NliScore {
             label: NliLabel::Entailment,
@@ -771,20 +799,32 @@ fn test_citation_verifiers_and_nli_score_fail_closed_on_nan_and_out_of_range_thr
         NliScore {
             label: NliLabel::Entailment,
             contradiction: 0.0,
-            neutral: f64::NEG_INFINITY,
-            entailment: 1.0,
+            neutral: f64::INFINITY,
+            entailment: 0.5,
         },
         NliScore {
             label: NliLabel::Entailment,
-            contradiction: -0.1,
-            neutral: 0.0,
+            contradiction: 0.0,
+            neutral: f64::NEG_INFINITY,
             entailment: 1.0,
         },
         NliScore {
             label: NliLabel::Entailment,
             contradiction: 0.0,
             neutral: 0.0,
-            entailment: 1.1,
+            entailment: f64::NEG_INFINITY,
+        },
+        NliScore {
+            label: NliLabel::Entailment,
+            contradiction: -0.1,
+            neutral: 0.1,
+            entailment: 1.0,
+        },
+        NliScore {
+            label: NliLabel::Entailment,
+            contradiction: 0.0,
+            neutral: 0.0,
+            entailment: 1.5,
         },
     ];
 
@@ -803,6 +843,7 @@ fn test_citation_verifiers_and_nli_score_fail_closed_on_nan_and_out_of_range_thr
         );
     }
 
+    // Valores finitos mantêm consistência com entailment e soma exata 10_000.
     let valid_score = NliScore {
         label: NliLabel::Entailment,
         contradiction: 0.125,
@@ -811,4 +852,33 @@ fn test_citation_verifiers_and_nli_score_fail_closed_on_nan_and_out_of_range_thr
     };
     assert_eq!(valid_score.try_to_bps(), Ok((1_250, 2_500, 6_250)));
     assert_eq!(valid_score.to_bps(), (1_250, 2_500, 6_250));
+
+    let valid_score_dec = NliScore {
+        label: NliLabel::Entailment,
+        contradiction: 0.1,
+        neutral: 0.2,
+        entailment: 0.7,
+    };
+    assert_eq!(valid_score_dec.try_to_bps(), Ok((1_000, 2_000, 7_000)));
+    assert_eq!(valid_score_dec.to_bps(), (1_000, 2_000, 7_000));
+
+    let zero_score = NliScore {
+        label: NliLabel::Neutral,
+        contradiction: 0.0,
+        neutral: 0.0,
+        entailment: 0.0,
+    };
+    assert_eq!(zero_score.try_to_bps(), Ok((10_000, 0, 0)));
+    assert_eq!(zero_score.to_bps(), (10_000, 0, 0));
+
+    let oversum_score = NliScore {
+        label: NliLabel::Contradiction,
+        contradiction: 0.6,
+        neutral: 0.6,
+        entailment: 0.6,
+    };
+    let (c, n, e) = oversum_score.try_to_bps().expect("oversum finito válido");
+    assert_eq!(c + n + e, 10_000);
+    assert_eq!(e, 0);
+    assert_eq!(oversum_score.to_bps(), (c, n, e));
 }
