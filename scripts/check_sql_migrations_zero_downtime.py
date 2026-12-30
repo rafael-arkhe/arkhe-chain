@@ -19,7 +19,9 @@ Bloqueia novas migrações em ``apps/arkhe-ask/migrations/``,
 10. ``DUPLICATE_INDEX_DEFINITION``: ``CREATE [UNIQUE] INDEX`` redeclarando nome de índice já ativo na mesma migração ou em migração anterior sem ``DROP INDEX`` intermediário;
 11. ``UNKNOWN_ALLOW_PRAGMA``: diretiva ``-- zero-downtime-allow: <TOKEN>`` fora do enum fechado ``KNOWN_RULES`` / ``LEGACY_RULE_ALIASES``;
 12. ``MISSING_MIGRATIONS_DIR``: diretório configurado em ``--migrations-dir`` ausente ou inacessível;
-13. ``UUID_V4_DEFAULT``: ``DEFAULT gen_random_uuid()`` ou ``DEFAULT uuid_generate_v4()`` em novas migrações (use ``arkhe_uuidv7()`` para evitar fragmentação B-Tree).
+13. ``UUID_V4_DEFAULT``: ``DEFAULT gen_random_uuid()`` ou ``DEFAULT uuid_generate_v4()`` em novas migrações (use ``arkhe_uuidv7()`` para evitar fragmentação B-Tree);
+14. ``REPEATING_COLUMN_GROUP``: ``CREATE TABLE`` com grupos de colunas repetitivas numeradas sequencialmente (ex.: ``tag_1``/``tag_2``, ``address1``/``address2``), violando 1NF/BCNF;
+15. ``UNCONSTRAINED_POLYMORPHIC_REF``: ``CREATE TABLE`` com par polimórfico ``<prefix>_type`` + ``<prefix>_id``/``<prefix>_uuid`` sem ``CHECK (... <prefix>_type IN (...))`` ou padrão *Exclusive Arc*.
 
 Migrações históricas imutáveis já seladas antes da introdução deste gate são
 isoladas na allowlist congelada (``HISTORICAL_MIGRATIONS_ALLOWLIST`` /
@@ -196,6 +198,8 @@ RULE_MISSING_MIGRATIONS_DIR = "MISSING_MIGRATIONS_DIR"
 RULE_FINANCIAL_FLOAT_TYPE = "FINANCIAL_FLOAT_TYPE"
 RULE_MV_MISSING_UNIQUE_INDEX = "MV_MISSING_UNIQUE_INDEX"
 RULE_UUID_V4_DEFAULT = "UUID_V4_DEFAULT"
+RULE_REPEATING_COLUMN_GROUP = "REPEATING_COLUMN_GROUP"
+RULE_UNCONSTRAINED_POLYMORPHIC_REF = "UNCONSTRAINED_POLYMORPHIC_REF"
 RULE_RUST_UUID_V4_UNJUSTIFIED = "RUST_UUID_V4_UNJUSTIFIED"
 RULE_MISSING_PERSISTENCE_DIR = "MISSING_PERSISTENCE_DIR"
 
@@ -216,6 +220,8 @@ KNOWN_RULES: frozenset[str] = frozenset(
         RULE_FINANCIAL_FLOAT_TYPE,
         RULE_MV_MISSING_UNIQUE_INDEX,
         RULE_UUID_V4_DEFAULT,
+        RULE_REPEATING_COLUMN_GROUP,
+        RULE_UNCONSTRAINED_POLYMORPHIC_REF,
     }
 )
 RULE_ENUM: frozenset[str] = KNOWN_RULES
@@ -414,6 +420,29 @@ UUID_V4_DEFAULT_RE = re.compile(
     r"\bDEFAULT\s+(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\.\s*)?(?:gen_random_uuid|uuid_generate_v4)\s*\(\s*\)",
     re.IGNORECASE,
 )
+TABLE_CONSTRAINT_START_RE = re.compile(
+    r"^(?:CONSTRAINT\b|PRIMARY\s+KEY\b|UNIQUE\b|CHECK\s*\(|FOREIGN\s+KEY\b|EXCLUDE\b|LIKE\b)",
+    re.IGNORECASE,
+)
+CREATE_TABLE_COLUMN_NAME_RE = re.compile(
+    r'^(?:"(?P<quoted>(?:[^"]|"")+)"|(?P<plain>[A-Za-z_][A-Za-z0-9_$]*))\s+'
+)
+REPEATING_COLUMN_GROUP_RE = re.compile(
+    r"^(?P<prefix>[a-z][a-z0-9_]*?)(?P<sep>_?)(?P<num>[1-9]\d*)$"
+)
+POLYMORPHIC_TARGET_PREFIXES: frozenset[str] = frozenset(
+    {
+        "entity",
+        "target",
+        "object",
+        "parent",
+        "resource",
+        "subject",
+        "owner",
+        "actor",
+    }
+)
+CHECK_CLAUSE_START_RE = re.compile(r"\bCHECK\s*\(", re.IGNORECASE)
 RUST_UUID_V4_CALL_RE = re.compile(r"\b(?:uuid\s*::\s*)?Uuid\s*::\s*new_v4\s*\(")
 RUST_UUID_V4_ALLOW_RE = re.compile(
     r"//\s*uuidv4-allow:\s*security-token\s*\(\s*(?P<reason>[^)]+?)\s*\)",
@@ -708,6 +737,128 @@ def _split_top_level_commas(text: str) -> list[str]:
     if buf:
         parts.append("".join(buf))
     return parts
+
+
+def _extract_balanced_parens_body(text: str, open_paren_idx: int) -> str | None:
+    """Retorna o conteúdo entre parênteses balanceados iniciando em `open_paren_idx`."""
+    n = len(text)
+    if open_paren_idx < 0 or open_paren_idx >= n or text[open_paren_idx] != "(":
+        return None
+    depth = 0
+    in_double_quote = False
+    i = open_paren_idx
+    while i < n:
+        ch = text[i]
+        if in_double_quote:
+            if ch == '"' and i + 1 < n and text[i + 1] == '"':
+                i += 2
+                continue
+            if ch == '"':
+                in_double_quote = False
+        elif ch == '"':
+            in_double_quote = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren_idx + 1 : i]
+        i += 1
+    return None
+
+
+def _extract_create_table_columns(masked_stmt: str) -> list[str]:
+    """Extrai nomes normalizados das colunas declaradas em `CREATE TABLE (...)`."""
+    table_match = CREATE_TABLE_NAME_RE.match(masked_stmt)
+    if not table_match:
+        return []
+    pos = table_match.end()
+    n = len(masked_stmt)
+    if pos < n and masked_stmt[pos] == '"':
+        pos += 1
+    while pos < n and masked_stmt[pos].isspace():
+        pos += 1
+    if pos >= n or masked_stmt[pos] != "(":
+        return []
+    body = _extract_balanced_parens_body(masked_stmt, pos)
+    if body is None:
+        return []
+    columns: list[str] = []
+    for raw_item in _split_top_level_commas(body):
+        item = raw_item.strip()
+        if not item or TABLE_CONSTRAINT_START_RE.match(item):
+            continue
+        col_match = CREATE_TABLE_COLUMN_NAME_RE.match(item)
+        if col_match:
+            quoted = col_match.group("quoted")
+            col_name = quoted.replace('""', '"') if quoted is not None else col_match.group("plain")
+            columns.append(col_name.lower())
+    return columns
+
+
+def _find_repeating_column_groups(columns: Sequence[str]) -> list[tuple[str, list[str]]]:
+    """Detecta grupos de colunas repetitivas numeradas sequencialmente (com sufixos `1` e `2`)."""
+    grouped: dict[str, dict[int, str]] = {}
+    for col in columns:
+        match = REPEATING_COLUMN_GROUP_RE.match(col)
+        if not match:
+            continue
+        prefix = match.group("prefix").rstrip("_")
+        if not prefix:
+            continue
+        num = int(match.group("num"))
+        grouped.setdefault(prefix, {})[num] = col
+
+    findings: list[tuple[str, list[str]]] = []
+    for prefix in sorted(grouped):
+        nums_map = grouped[prefix]
+        if 1 in nums_map and 2 in nums_map:
+            ordered_cols = [nums_map[num] for num in sorted(nums_map)]
+            findings.append((prefix, ordered_cols))
+    return findings
+
+
+def _has_check_in_constraint(masked_stmt: str, column_name: str) -> bool:
+    """Verifica se há `CHECK (... <column_name> IN (...))` na instrução `CREATE TABLE`."""
+    in_pattern = re.compile(
+        rf'(?:(?<![A-Za-z0-9_])|"){re.escape(column_name)}(?:(?![A-Za-z0-9_])|")\s+IN\s*\(',
+        re.IGNORECASE,
+    )
+    for match in CHECK_CLAUSE_START_RE.finditer(masked_stmt):
+        check_body = _extract_balanced_parens_body(masked_stmt, match.end() - 1)
+        if check_body is not None and in_pattern.search(check_body):
+            return True
+    return False
+
+
+def _is_polymorphic_target_prefix(prefix: str) -> bool:
+    """Retorna True para prefixos polimórficos de alvo ou terminados em `able`."""
+    return prefix in POLYMORPHIC_TARGET_PREFIXES or (prefix.endswith("able") and len(prefix) > 4)
+
+
+def _find_unconstrained_polymorphic_refs(
+    masked_stmt: str,
+    columns: Sequence[str],
+) -> list[tuple[str, str]]:
+    """Detecta pares `<prefix>_type` + `<prefix>_id`/`<prefix>_uuid` sem `CHECK (... IN (...))`."""
+    col_set = set(columns)
+    unconstrained: list[tuple[str, str]] = []
+    for col in columns:
+        if not col.endswith("_type"):
+            continue
+        prefix = col[:-5]
+        if not _is_polymorphic_target_prefix(prefix):
+            continue
+        ref_col: str | None = None
+        if f"{prefix}_id" in col_set:
+            ref_col = f"{prefix}_id"
+        elif f"{prefix}_uuid" in col_set:
+            ref_col = f"{prefix}_uuid"
+        if ref_col is None:
+            continue
+        if not _has_check_in_constraint(masked_stmt, col):
+            unconstrained.append((col, ref_col))
+    return unconstrained
 
 
 def _extract_dropped_columns(stmt_text: str) -> list[str]:
@@ -1431,6 +1582,49 @@ def lint_migration_text(
                         ),
                     )
                 )
+
+        create_table_match = CREATE_TABLE_NAME_RE.search(text)
+        if create_table_match and (
+            RULE_REPEATING_COLUMN_GROUP not in allowed
+            or RULE_UNCONSTRAINED_POLYMORPHIC_REF not in allowed
+        ):
+            table_name = _normalize_index_name(create_table_match.group("name"))
+            masked_stmt = _mask_string_literals(text)
+            table_columns = _extract_create_table_columns(masked_stmt)
+
+            if RULE_REPEATING_COLUMN_GROUP not in allowed:
+                for _prefix, group_cols in _find_repeating_column_groups(table_columns):
+                    cols_display = ", ".join(f"`{col}`" for col in group_cols)
+                    findings.append(
+                        LintFinding(
+                            file=filename,
+                            line=stmt.start_line,
+                            rule=RULE_REPEATING_COLUMN_GROUP,
+                            message=(
+                                f"Tabela `{table_name}` declara grupo repetitivo de colunas "
+                                f"numeradas ({cols_display}); extraia para uma tabela filha 1:N "
+                                "para preservar 1NF/BCNF."
+                            ),
+                        )
+                    )
+
+            if RULE_UNCONSTRAINED_POLYMORPHIC_REF not in allowed:
+                for type_col, ref_col in _find_unconstrained_polymorphic_refs(
+                    masked_stmt, table_columns
+                ):
+                    findings.append(
+                        LintFinding(
+                            file=filename,
+                            line=stmt.start_line,
+                            rule=RULE_UNCONSTRAINED_POLYMORPHIC_REF,
+                            message=(
+                                f"Tabela `{table_name}` declara associação polimórfica sem "
+                                f"restrição (`{type_col}` + `{ref_col}`); prefira o padrão "
+                                "Exclusive Arc (FKs nullable + `CHECK (num_nonnulls(...) = 1)`) "
+                                f"ou adicione discriminador `CHECK ({type_col} IN (...))`."
+                            ),
+                        )
+                    )
 
         created_index = _extract_created_index_name(text)
         if created_index is not None:
