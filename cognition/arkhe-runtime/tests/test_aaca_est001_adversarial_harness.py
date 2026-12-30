@@ -13,6 +13,9 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import os
+import subprocess
+import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -44,6 +47,7 @@ from arkhe_runtime.aaca_est001_adversarial_contracts import (
     AdvVerdict,
     Ev14AdversarialReceipt,
     Ev14ContractError,
+    OptimizeModeUnsupportedError,
     build_ev14_adversarial_receipt,
     validate_adv13_required_tests,
     verify_ev14_adversarial_receipt,
@@ -1166,3 +1170,82 @@ def test_ev14_receipt_rejects_spoofed_source_suite_and_seed_mismatch() -> None:
     assert adv18_evidence["spoofed_source_suite_rejected"] is True
     assert adv18_evidence["seed_mismatch_rejected"] is True
     assert adv18_evidence["duplicate_hash_rejected"] is True
+
+
+def test_aaca_est001_runner_fails_closed_under_python_optimize_mode() -> None:
+    """Teste consumidor obrigatório (Guardrail #1): `python -O` aborta fail-closed nos 3 entrypoints."""
+    assert issubclass(OptimizeModeUnsupportedError, RuntimeError)
+    assert adversarial_runner.OptimizeModeUnsupportedError is OptimizeModeUnsupportedError
+
+    env = dict(os.environ)
+    runtime_root = str(DEFAULT_TESTS_DIR.parent)
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{runtime_root}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else runtime_root
+    )
+
+    # 1. Todos os 3 entrypoints devem levantar OptimizeModeUnsupportedError sob `python -O`
+    #    (sem usar `assert` no snippet, pois `-O` remove instruções `assert`).
+    probe_snippet = "\n".join(
+        [
+            "from arkhe_runtime.aaca_est001_adversarial_contracts import (",
+            "    AdvTestId,",
+            "    OptimizeModeUnsupportedError,",
+            ")",
+            "from arkhe_runtime.aaca_est001_adversarial_runner import (",
+            "    AacaEst001AdversarialHarness,",
+            "    DeterministicProbeAdapter,",
+            "    ExistingSuiteAdvAdapter,",
+            ")",
+            "if __debug__:",
+            "    raise SystemExit('expected __debug__ to be False under python -O')",
+            "expected_msg = 'AACA-EST-001 runner cannot execute under python -O'",
+            "entrypoints = (",
+            "    ('AacaEst001AdversarialHarness.run_all', lambda: AacaEst001AdversarialHarness().run_all(run_id='opt-check', seed=42)),",
+            "    ('DeterministicProbeAdapter.run', lambda: DeterministicProbeAdapter(adv_id=AdvTestId.ADV_03, probe_fn=lambda _s: {'junk': True}).run(seed=42)),",
+            "    ('ExistingSuiteAdvAdapter.run', lambda: ExistingSuiteAdvAdapter(adv_id=AdvTestId.ADV_01, suite_filename='test_adversarial_contamination.py', test_names=('test_detects_and_rejects_contaminated_eval_submission',)).run(seed=42)),",
+            ")",
+            "for name, fn in entrypoints:",
+            "    try:",
+            "        res = fn()",
+            "    except OptimizeModeUnsupportedError as exc:",
+            "        if not isinstance(exc, RuntimeError):",
+            "            raise SystemExit(f'{name}: expected RuntimeError subclass')",
+            "        if expected_msg not in str(exc):",
+            "            raise SystemExit(f'{name}: unexpected message {exc!r}')",
+            "    else:",
+            "        raise SystemExit(f'{name}: returned {res!r} instead of raising OptimizeModeUnsupportedError')",
+        ]
+    )
+    proc = subprocess.run(
+        [sys.executable, "-O", "-c", probe_snippet],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Subprocesso python -O falhou (rc={proc.returncode}): "
+        f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )
+
+    # 2. Invocação direta sem captura sob `python -O` termina com código != 0 e erro explícito.
+    uncaught_proc = subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            "-c",
+            (
+                "from arkhe_runtime.aaca_est001_adversarial_runner import "
+                "run_aaca_est001_adversarial_harness; "
+                "run_aaca_est001_adversarial_harness(run_id='opt-uncaught', seed=42)"
+            ),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert uncaught_proc.returncode != 0
+    assert "OptimizeModeUnsupportedError" in uncaught_proc.stderr
+    assert "AACA-EST-001 runner cannot execute under python -O" in uncaught_proc.stderr

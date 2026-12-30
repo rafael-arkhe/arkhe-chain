@@ -78,7 +78,7 @@ Todos os 34 invariantes normativos do contrato possuem enforcement executável m
 |---|---|---|---|
 | `ABSC-I01` | `browser/arkhe-agi-browser/trust_layer.mjs` | `canonicalizeJcs` + `parseStrictJsonObject` (RFC 8785, rejeição de chaves duplicadas e não-finitos) | `crypto_c14n` |
 | `ABSC-I02` | `browser/arkhe-agi-browser/trust_layer.mjs` | `PrincipalIdentity` + `AgentIdentity` (prova criptográfica Ed25519/HMAC-SHA256) | `identity` |
-| `ABSC-I03` | `browser/arkhe-agi-browser/trust_layer.mjs` / `absc_c14n_recovery.mjs` | `CapabilityRegistry` + `ABSC-CAPABILITY-C14N-1` (codificação determinística de 27 campos TLV + `timingSafeEqual`) | `capability` |
+| `ABSC-I03` | `browser/arkhe-agi-browser/trust_layer.mjs` + `browser/arkhe-agi-browser/absc_c14n_recovery.mjs` | `CapabilityRegistry` + `AbscCapabilityGate` (`ABSC-CAPABILITY-C14N-1`: codificação determinística de 27 campos TLV + `timingSafeEqual`) | `capability` |
 | `ABSC-I04` | `browser/arkhe-agi-browser/trust_layer.mjs` / `absc_c14n_recovery.mjs` | TTL estrito (`now >= expires_at_ms`), `max_uses`, anti-replay e `token_id != nonce` | `capability` |
 | `ABSC-I05` | `browser/arkhe-agi-browser/trust_layer.mjs` / `absc_c14n_recovery.mjs` | Revogação imediata e validação de `audience_id == receiver_id` | `capability` |
 | `ABSC-I06` | `browser/arkhe-agi-browser/trust_layer.mjs` | `ScopeValidator` (*binding* estrito de 8 campos de alvo) | `scope_binding` |
@@ -96,16 +96,16 @@ Todos os 34 invariantes normativos do contrato possuem enforcement executável m
 | `ABSC-I18` | `browser/arkhe-agi-browser/browser_platform.mjs` | `NavigationEngine` (normalização estrita de URL/origem) | `platform` |
 | `ABSC-I19` | `browser/arkhe-agi-browser/browser_platform.mjs` | `StorageAdapter` (isolamento de credenciais e cookies) | `platform` |
 | `ABSC-I20` | `browser/arkhe-agi-browser/cognitive_research_bridge.mjs` | `CognitiveGateway` (`PROPOSAL_ONLY`, sem execução direta nem emissão de `Capability`) | `cognitive` |
-| `ABSC-I21` | `browser/arkhe-agi-browser/absc_native_credential_broker.mjs` | `PlatformCapabilityRegistry` (schema obrigatório de 8 campos) | `epistemic_ctrl` |
-| `ABSC-I22` | `browser/arkhe-agi-browser/absc_native_credential_broker.mjs` | `PlatformCapabilityRegistry` (`SUPPORTED_BY_DOCUMENTATION != TESTED`) | `epistemic_ctrl` |
-| `ABSC-I23` | `browser/arkhe-agi-browser/absc_native_credential_broker.mjs` | `PlatformCapabilityRegistry` + `ControlRegistry` (evidência SHA-256 + teste negativo em runtime) | `epistemic_ctrl` |
-| `ABSC-I24` | `browser/arkhe-agi-browser/absc_native_credential_broker.mjs` | `buildIntegratedTrustMonitorView` (6 limites *extension-only* + `CTRL-I08`) | `epistemic_ctrl` |
+| `ABSC-I21` | `browser/arkhe-agi-browser/absc_native_credential_broker.mjs` + `browser/arkhe-agi-browser/runtime_orchestrator.mjs` | `PlatformCapabilityRegistry` acoplado em `ArkheAgiBrowserRuntime` (schema obrigatório de 8 campos) | `epistemic_ctrl` |
+| `ABSC-I22` | `browser/arkhe-agi-browser/absc_native_credential_broker.mjs` + `browser/arkhe-agi-browser/runtime_orchestrator.mjs` | `PlatformCapabilityRegistry` (`SUPPORTED_BY_DOCUMENTATION != TESTED`) | `epistemic_ctrl` |
+| `ABSC-I23` | `browser/arkhe-agi-browser/absc_native_credential_broker.mjs` + `browser/arkhe-agi-browser/runtime_orchestrator.mjs` | `PlatformCapabilityRegistry` + `ControlRegistry` (evidência SHA-256 + teste negativo em runtime) | `epistemic_ctrl` |
+| `ABSC-I24` | `browser/arkhe-agi-browser/absc_native_credential_broker.mjs` + `browser/arkhe-agi-browser/runtime_orchestrator.mjs` | `ArkheAgiBrowserRuntime.buildTrustMonitorView()` -> `buildIntegratedTrustMonitorView` (6 limites *extension-only* + `CTRL-I08` + `PlatformCapabilityRegistry`) | `epistemic_ctrl` |
 | `ABSC-I25` | `browser/arkhe-agi-browser/cognitive_research_bridge.mjs` | `KnowledgeGraph` (nunca auto-promove `VERIFIED_FACT`) | `cognitive` |
 | `ABSC-I26` | `browser/arkhe-agi-browser/absc_native_credential_broker.mjs` | `createBrowserSourceRecord` + `verifyBrowserSourceRecord` (proveniência imutável SHA-256) | `provenance` |
-| `ABSC-I27` | `browser/arkhe-agi-browser/extension_webext.mjs` / `absc_c14n_recovery.mjs` | Manifestos WebExtensions com permissões mínimas e ponto de linearização atômico pré-despacho | `webext` |
-| `ABSC-I28` | `browser/arkhe-agi-browser/extension_webext.mjs` / `absc_c14n_recovery.mjs` | Bloqueio de permissões amplas/CSP insegura e vínculo criptográfico de consentimento humano (`approval_ref`) | `webext` |
-| `ABSC-I29` | `browser/arkhe-agi-browser/extension_webext.mjs` / `absc_c14n_recovery.mjs` | `assertExtensionScopeTruth` (`CTRL-EXT-LIMIT-01..06`) e persistência durável `INTENT_DURABLE` em `IndexedDB` (`P0-01`) | `webext` |
-| `ABSC-I30` | `browser/arkhe-agi-browser/extension_webext.mjs` / `absc_c14n_recovery.mjs` | Trust Monitor UI (`CTRL-I08`) e proibição estrita de *blind retry* a partir de `UNCONFIRMED` (`P0-01`) | `webext` |
+| `ABSC-I27` | `browser/arkhe-agi-browser/extension_webext.mjs` + `browser/arkhe-agi-browser/absc_c14n_recovery.mjs` | WebExt: `buildChromeMv3Manifest` + `buildFirefoxWebExtManifest` (permissões mínimas) \| Linearização: `AbscActionStateMachine.linearizeAndDispatch` | `webext_linearization` |
+| `ABSC-I28` | `browser/arkhe-agi-browser/extension_webext.mjs` + `browser/arkhe-agi-browser/absc_c14n_recovery.mjs` | WebExt: `validateExtensionManifest` (bloqueio de permissões amplas/CSP insegura) \| Consentimento: `verifyHumanConsentBinding` (`approval_ref`) | `webext_consent` |
+| `ABSC-I29` | `browser/arkhe-agi-browser/extension_webext.mjs` + `browser/arkhe-agi-browser/absc_c14n_recovery.mjs` | WebExt: `assertExtensionScopeTruth` (`CTRL-EXT-LIMIT-01..06`) \| P0-01: `IndexedDbEffectJournalAdapter` + `Mv3RecoveryCoordinator` (`INTENT_DURABLE`) | `webext_p0_01_recovery` |
+| `ABSC-I30` | `browser/arkhe-agi-browser/extension_webext.mjs` + `browser/arkhe-agi-browser/absc_c14n_recovery.mjs` | WebExt: `buildTrustMonitorSnapshot` + `renderTrustMonitorHtml` (`CTRL-I08`) \| P0-01: `Mv3RecoveryCoordinator.attemptBlindRetry` (bloqueio de *blind retry* em `UNCONFIRMED`) | `webext_p0_01_recovery` |
 | `ABSC-I31` | `browser/arkhe-agi-browser/absc_native_credential_broker.mjs` | `NativeMessagingHost` (`P0-02`: handshake mútuo em 4 passos + allowlist fechada de 7 operações + `DEFERRED_POST_G5`) | `native_host` |
 | `ABSC-I32` | `browser/arkhe-agi-browser/absc_native_credential_broker.mjs` | `CredentialBroker` + `assertNoSecretLeakage` (`P0-03`: sigilo estrito sem vazamento) | `credential_broker` |
 | `ABSC-I33` | `browser/arkhe-agi-browser/absc_native_credential_broker.mjs` | `CredentialBroker` (`P0-03`: Page-Origin Binding exato + `TabIdentity` + `navigation_generation`) | `credential_broker` |

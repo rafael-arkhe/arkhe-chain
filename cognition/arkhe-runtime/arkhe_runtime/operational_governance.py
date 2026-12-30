@@ -44,11 +44,16 @@ try:
 except ImportError:  # pragma: no cover - fallback apenas sem extensão blake3
     _blake3 = None  # type: ignore[assignment]
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
-)
+try:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+    )
+except ImportError:
+    InvalidSignature = None  # type: ignore[assignment,misc]
+    Ed25519PrivateKey = None  # type: ignore[assignment,misc]
+    Ed25519PublicKey = None  # type: ignore[assignment,misc]
 
 from arkhe_runtime.aaca_gates import (
     REASON_REJECTED_GATE_INFERENCE,
@@ -89,6 +94,7 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
 )
 from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
+    _require_cryptography,
     canonical_json_bytes,
     sha256_canonical,
 )
@@ -767,6 +773,7 @@ def _sign_payload_ed25519(
     *,
     use_jcs: bool = False,
 ) -> str:
+    _require_cryptography("operational_governance._sign_payload_ed25519")
     priv_hex = _require_lower_hex(private_key_hex, 64, "private_key_hex")
     priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
     encoded = jcs_canonical_bytes(payload) if use_jcs else canonical_json_bytes(payload)
@@ -808,6 +815,7 @@ def _verify_payload_ed25519(
     sig_bytes = bytes.fromhex(sig_hex)
     encoded = jcs_canonical_bytes(payload) if use_jcs else canonical_json_bytes(payload)
     message = domain + encoded
+    _require_cryptography("operational_governance._verify_payload_ed25519")
     for pub_hex in sorted(trusted):
         pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex))
         try:
@@ -4929,6 +4937,7 @@ class CapabilityVsAuthorityGate:
         message = PREREG_MANIFEST_SIGNATURE_DOMAIN + canonical_json_bytes(
             self.prereg_signing_payload()
         )
+        _require_cryptography("CapabilityVsAuthorityGate.verify_prereg_manifest")
         try:
             pub = Ed25519PublicKey.from_public_bytes(
                 bytes.fromhex(self.prereg_signer_public_key_hex)
@@ -5416,6 +5425,7 @@ def verify_independent_replication_quorum(
                 reason="missing_independent_non_coi_replication",
                 invariant="F0-I04",
             )
+        _require_cryptography("verify_blind_replication_attestation")
         try:
             pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(verifier_pub_hex))
             pub.verify(

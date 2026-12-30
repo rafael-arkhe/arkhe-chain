@@ -239,6 +239,9 @@ impl WitnessSigner for HttpWitnessSigner {
             )));
         }
         let body = read_witness_body_bounded(resp, MAX_WITNESS_RESPONSE_BYTES).await?;
+        arkhe_verify_core::parse_json_value_no_duplicate_keys(&body).map_err(|e| {
+            GatewayError::WitnessQuorum(format!("resposta JSON inválida da testemunha: {e}"))
+        })?;
         serde_json::from_slice::<AnchorWitnessSignature>(&body).map_err(|e| {
             GatewayError::WitnessQuorum(format!("resposta inválida da testemunha: {e}"))
         })

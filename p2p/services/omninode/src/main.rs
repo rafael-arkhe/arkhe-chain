@@ -6,7 +6,7 @@ use arkhe_p2p_guard::{PeerAdmissionPolicy, StakeAdmissionConfig};
 use omninode_service::admission::{
     load_admission_snapshot_from_path, ReputationStakeAdmissionPolicy,
 };
-use omninode_service::health::{spawn_loopback_health_server, OmniNodeHealthMonitor};
+use omninode_service::health::{spawn_loopback_health_server_for_monitor, OmniNodeHealthMonitor};
 use omninode_service::libp2p_transport::load_or_create_persistent_keypair;
 use omninode_service::privacy_overlay::{
     ensure_domain_b_runtime, OverlayProbe, PrivacyMode, PrivacyOverlayPolicy, SidecarOverlayProbe,
@@ -15,7 +15,7 @@ use omninode_service::router_config::OmniNodeRouterConfig;
 use omninode_service::server::{
     parse_trusted_afir_keys_hex, restore_router_from_storage, OmniNodeServer,
 };
-use omninode_service::storage::ChunkStorage;
+use omninode_service::storage::{ChunkStorage, P4StorageMode};
 use omninode_service::Multiaddr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -24,15 +24,27 @@ use std::time::Duration;
 
 const DEFAULT_ADMISSION_RELOAD_SECS: u64 = 30;
 
-fn parse_allow_volatile_flag() -> Result<bool, String> {
+struct CliFlags {
+    allow_volatile: bool,
+    p4_storage_mode: P4StorageMode,
+}
+
+fn parse_cli_flags() -> Result<CliFlags, String> {
     let mut allow_volatile = false;
+    let mut p4_storage_mode = P4StorageMode::StrictAead;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--allow-volatile-state" => allow_volatile = true,
+            "--allow-unencrypted-chunks" => {
+                p4_storage_mode = P4StorageMode::LegacyUnencryptedOptOut;
+            }
             other => return Err(format!("argumento desconhecido: {other}")),
         }
     }
-    Ok(allow_volatile)
+    Ok(CliFlags {
+        allow_volatile,
+        p4_storage_mode,
+    })
 }
 
 fn parse_optional_env_path(var_name: &str) -> Option<PathBuf> {
@@ -140,8 +152,8 @@ async fn main() {
         }
     };
 
-    let allow_volatile = match parse_allow_volatile_flag() {
-        Ok(flag) => flag,
+    let cli_flags = match parse_cli_flags() {
+        Ok(flags) => flags,
         Err(err) => {
             tracing::error!(service = "omninode", error = %err, "Argumento CLI inválido");
             eprintln!("Erro de CLI no OmniNode: {err}");
@@ -150,6 +162,14 @@ async fn main() {
         }
     };
 
+    if !cli_flags.p4_storage_mode.is_strict_aead() {
+        tracing::warn!(
+            service = "omninode",
+            p4_strict_aead = false,
+            "Modo P4 estrito desabilitado explicitamente via --allow-unencrypted-chunks (janela de migração legada auditável; sinalizado em /healthz)"
+        );
+    }
+
     let storage_path: Option<PathBuf> = std::env::var("OMNINODE_STORAGE_PATH")
         .ok()
         .map(|s| s.trim().to_string())
@@ -157,29 +177,44 @@ async fn main() {
         .map(PathBuf::from);
 
     let storage = if let Some(ref path) = storage_path {
-        match ChunkStorage::open(path) {
+        match ChunkStorage::open_with_mode(path, cli_flags.p4_storage_mode) {
             Ok(storage) => storage,
             Err(err) => {
                 tracing::error!(
                     service = "omninode",
                     storage_path = %path.display(),
                     error = %err,
-                    "Falha ao abrir armazenamento SQLite WAL de chunks do OmniNode"
+                    "Falha ao abrir armazenamento SQLite WAL cifrado P4 de chunks do OmniNode"
                 );
                 eprintln!(
-                    "Falha ao abrir armazenamento SQLite WAL de chunks do OmniNode '{}': {err}",
+                    "Falha ao abrir armazenamento SQLite WAL cifrado P4 de chunks do OmniNode '{}': {err}",
                     path.display()
                 );
                 telemetry.shutdown().await;
                 std::process::exit(1);
             }
         }
-    } else if allow_volatile {
+    } else if cli_flags.allow_volatile {
         tracing::warn!(
             service = "omninode",
+            p4_strict_aead = cli_flags.p4_storage_mode.is_strict_aead(),
             "Iniciando serviço Arkhe OmniNode em modo volátil explícito (--allow-volatile-state); defina OMNINODE_STORAGE_PATH para persistência durável SQLite WAL"
         );
-        ChunkStorage::new()
+        match ChunkStorage::in_memory_with_mode(cli_flags.p4_storage_mode) {
+            Ok(storage) => storage,
+            Err(err) => {
+                tracing::error!(
+                    service = "omninode",
+                    error = %err,
+                    "Falha ao inicializar armazenamento SQLite em memória do OmniNode"
+                );
+                eprintln!(
+                    "Falha ao inicializar armazenamento SQLite em memória do OmniNode: {err}"
+                );
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+        }
     } else {
         let msg = "Inicialização bloqueada (fail-closed): defina OMNINODE_STORAGE_PATH para persistência durável SQLite WAL ou passe --allow-volatile-state explicitamente para autorizar execução volátil.";
         tracing::error!(service = "omninode", "{msg}");
@@ -612,7 +647,7 @@ async fn main() {
         (cancel_tx, handle)
     });
 
-    let health_task = match spawn_loopback_health_server(health_addr, health.registry()).await {
+    let health_task = match spawn_loopback_health_server_for_monitor(health_addr, &health).await {
         Ok((addr, handle)) => {
             tracing::info!(
                 service = "omninode",
@@ -688,6 +723,7 @@ async fn main() {
         peer_id = %server.peer_id(),
         listen_addr = %listen_addr,
         privacy_mode = %privacy_mode,
+        p4_strict_aead = cli_flags.p4_storage_mode.is_strict_aead(),
         storage_path = ?storage_path,
         trusted_afir_keys = trusted_afir_keys_count,
         "Servidor OmniNode libp2p inicializado com identidade persistente"
