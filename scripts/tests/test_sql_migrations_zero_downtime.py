@@ -620,6 +620,8 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
                 linter.RULE_REPEATING_COLUMN_GROUP,
                 linter.RULE_POLYMORPHIC_ASSOCIATION_FORBIDDEN,
                 linter.RULE_UNCONSTRAINED_POLYMORPHIC_REF,
+                linter.RULE_TIMESTAMP_WITHOUT_TZ,
+                linter.RULE_FK_MISSING_ON_DELETE,
             }
         )
         self.assertEqual(linter.KNOWN_RULES, expected_rules)
@@ -2632,6 +2634,27 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
             ),
             [],
         )
+
+    def test_ast_rules_contract_in_known_rules_and_allow_pragmas(self) -> None:
+        self.assertEqual(linter.RULE_TIMESTAMP_WITHOUT_TZ, "TIMESTAMP_WITHOUT_TZ")
+        self.assertEqual(linter.RULE_FK_MISSING_ON_DELETE, "FK_MISSING_ON_DELETE")
+        self.assertIn(linter.RULE_TIMESTAMP_WITHOUT_TZ, linter.KNOWN_RULES)
+        self.assertIn(linter.RULE_FK_MISSING_ON_DELETE, linter.KNOWN_RULES)
+        self.assertIn(linter.RULE_TIMESTAMP_WITHOUT_TZ, linter.RULE_ENUM)
+        self.assertIn(linter.RULE_FK_MISSING_ON_DELETE, linter.RULE_ENUM)
+        self.assertIn(linter.sql_ast_backend(), {"pglast", "fallback"})
+
+        allow_sql = (
+            "-- zero-downtime-allow: TIMESTAMP_WITHOUT_TZ (compatibilidade legada documentada)\n"
+            "-- zero-downtime-allow: FK_MISSING_ON_DELETE (restrição explícita revisada)\n"
+            "SET lock_timeout = '5s';\n"
+        )
+        allowed, unknown_findings = linter._parse_allow_pragmas(
+            "storage/sql/migrations/20261230000100_ast_contract.sql", allow_sql
+        )
+        self.assertEqual(unknown_findings, [])
+        self.assertIn(linter.RULE_TIMESTAMP_WITHOUT_TZ, allowed)
+        self.assertIn(linter.RULE_FK_MISSING_ON_DELETE, allowed)
 
 
 def test_rejects_blocking_index_and_missing_lock_timeout() -> None:
