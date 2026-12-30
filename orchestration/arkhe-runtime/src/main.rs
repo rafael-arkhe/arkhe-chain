@@ -621,7 +621,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = match arkhe_runtime::governed_gateway::build_router_from_env(
         &api_token_for_mount,
         &actor_for_mount,
-        Some(store_for_mount as Arc<dyn arkhe_core::evidence::EvidenceCommitter>),
+        Some(Arc::clone(&store_for_mount) as Arc<dyn arkhe_core::evidence::EvidenceCommitter>),
+        store_for_mount as Arc<dyn arkhe_core::evidence::EvidenceReader>,
     )
     .map_err(std::io::Error::other)?
     {

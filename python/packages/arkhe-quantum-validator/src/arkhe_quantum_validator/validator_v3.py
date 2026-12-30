@@ -5,12 +5,12 @@ Gera circuito (Qiskit ou síntese v-chain com ancillas), simula e certifica. (v1
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Sequence
 from pathlib import Path
 
 try:
-    import qiskit.qasm2 as qasm2
+    import qiskit
+    import qiskit.qasm3 as qasm3
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
     from qiskit.circuit.library import grover_operator
     from qiskit.providers.basic_provider import BasicSimulator
@@ -20,7 +20,16 @@ except ImportError as exc:  # pragma: no cover
         "validator_v3 requires qiskit (instale o extra 'quantum' no workspace uv)"
     ) from exc
 
+from arkhe_quantum_validator.statevector_oracle import (
+    ORACLE_EXECUTION_REGIME,
+    ORACLE_PROVIDER,
+    StatevectorOracleError,
+    build_oracle_envelope,
+)
+
 _BASIS_GATES = ["cx", "t", "tdg", "p", "h", "rz", "x", "ccx", "measure"]
+_VALIDATOR_BACKEND_NAME = "basic_simulator"
+_VALIDATOR_SIGNER_ID = "arkhe-quantum-validator-v3"
 
 
 def _validate_bitstring(marked: str) -> str:
@@ -188,6 +197,7 @@ class QuantumResilienceValidatorV3:
         iters: int = 6,
         seed: int | None = 42,
         target: str | None = None,
+        signed_at: str | None = None,
     ) -> dict:
         """Executa a validação quântica de resiliência via busca de Grover.
 
@@ -199,13 +209,17 @@ class QuantumResilienceValidatorV3:
           decomposição ``v-chain`` para o ``target`` arbitrário (sem arquivo QASM estático nem
           sobrescrita fixa de ``target``).
         - Quando ``use_ancilla=False``, propaga ``marked=target`` para o circuito corrigido.
-        - ``seed`` (padrão ``42``; quando informado) garante determinismo na transpilação e na
-          simulação.
+        - ``seed`` (padrão ``42``; obrigatório >= 0) garante determinismo na transpilação e na
+          simulação e compõe o envelope ``local_aer_ideal`` com ``authority_eligible=False``.
         """
         if shots <= 0:
             raise ValueError(f"shots deve ser positivo, obtido {shots}.")
         if iters <= 0:
             raise ValueError(f"iters deve ser positivo, obtido {iters}.")
+        if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+            raise StatevectorOracleError(
+                f"FAIL_CLOSED: seed determinística obrigatória (inteiro >= 0), obtido {seed!r}"
+            )
 
         resolved_target = self._resolve_target(latent_vector, target)
 
@@ -222,24 +236,42 @@ class QuantumResilienceValidatorV3:
             seed_transpiler=seed,
         )
         qc_t = pm.run(qc)
-        counts = (
-            BasicSimulator()
-            .run(qc_t, shots=shots, seed_simulator=seed)
-            .result()
-            .get_counts()
-        )
+        counts = BasicSimulator().run(qc_t, shots=shots, seed_simulator=seed).result().get_counts()
         fidelity = counts.get(resolved_target, 0) / shots
-        qasm_src = qasm2.dumps(qc_t)
+        is_resilient = fidelity > 0.9
+        decomposition = "ancilla" if self.use_ancilla else "qiskit"
+        qasm3_src = qasm3.dumps(qc_t)
+
+        provenance = build_oracle_envelope(
+            openqasm3_source=qasm3_src,
+            seed=seed,
+            shots=shots,
+            execution_regime=ORACLE_EXECUTION_REGIME,
+            provider=ORACLE_PROVIDER,
+            backend_name=_VALIDATOR_BACKEND_NAME,
+            sdk_version=f"qiskit=={qiskit.__version__}",
+            authority_eligible=False,
+            signer_id=_VALIDATOR_SIGNER_ID,
+            signed_at=signed_at,
+            payload={
+                "marked_state": resolved_target,
+                "fidelity": fidelity,
+                "is_resilient": is_resilient,
+                "decomposition": decomposition,
+                "iters": iters,
+                "counts_total": len(counts),
+            },
+        )
 
         return {
             "marked_state": resolved_target,
             "fidelity": fidelity,
-            "is_resilient": fidelity > 0.9,
-            "circuit_hash": hashlib.sha3_256(qasm_src.encode()).hexdigest()[:16],
-            "backend": "basic_simulator",
-            "decomposition": "ancilla" if self.use_ancilla else "qiskit",
+            "is_resilient": is_resilient,
+            "circuit_hash": provenance.circuit_hash,
+            "decomposition": decomposition,
             "shots": shots,
             "counts_total": len(counts),
+            "execution_envelope": provenance.to_dict(),
         }
 
 
