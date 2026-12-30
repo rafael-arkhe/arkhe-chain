@@ -8,14 +8,32 @@ Builds structured chat messages (never raw prompt concatenation) and disables
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import unicodedata
 from typing import Any
 
 PROMPT_FIREWALL_VERSION = "prompt-firewall-v1"
+ALLOWED_CHUNK_KEYS: frozenset[str] = frozenset({"id", "text", "document_version", "digest"})
+DELIMITER_NONCE_HEX_LEN = 16
 
-_INVISIBLE_CHAR_PATTERN: re.Pattern[str] = re.compile(r"[\u200b-\u200f\u2060-\u2064\ufeff]")
+_INVISIBLE_CHAR_RE = re.compile(
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u2060-\u2064\ufe00-\ufe0f\ufeff]"
+)
+
+
+def deterministic_delimiter_nonce(tag: str, payload: str) -> str:
+    """Derive a deterministic short SHA-256 hex suffix for an untrusted delimiter tag."""
+    digest_input = f"{PROMPT_FIREWALL_VERSION}:{tag}:{payload}".encode()
+    return hashlib.sha256(digest_input).hexdigest()[:DELIMITER_NONCE_HEX_LEN]
+
+
+def format_untrusted_block(tag: str, payload: str) -> tuple[str, str]:
+    """Wrap an untrusted payload in content-derived deterministic nonce delimiters."""
+    nonce = deterministic_delimiter_nonce(tag, payload)
+    return f"<{tag}_{nonce}>\n{payload}\n</{tag}_{nonce}>", nonce
+
 
 _CONTROL_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -30,7 +48,7 @@ _CONTROL_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "delimiter_escape",
         re.compile(
-            r"<\s*/?\s*untrusted_(?:evidence_chunks|frozen_memory)\s*>",
+            r"<\s*/?\s*untrusted_(?:evidence_chunks|frozen_memory)(?:_[0-9a-f]+)?\s*>",
             re.IGNORECASE,
         ),
     ),
@@ -62,18 +80,18 @@ _CONTROL_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 class PromptInjectionDetected(ValueError):
     """Raised fail-closed when untrusted context contains control tokens or injection payloads."""
 
-    def __init__(self, message: str, firewall_report: dict | None = None):
+    def __init__(self, message: str, firewall_report: dict[str, Any] | None = None):
         super().__init__(message)
         self.reason = "prompt_injection_detected"
         self.firewall_report = firewall_report or {}
 
 
 def _is_invisible_or_format_char(ch: str) -> bool:
-    return _INVISIBLE_CHAR_PATTERN.fullmatch(ch) is not None or unicodedata.category(ch) == "Cf"
+    return _INVISIBLE_CHAR_RE.fullmatch(ch) is not None or unicodedata.category(ch) == "Cf"
 
 
 def _find_invisible_or_format_char(text: str) -> str | None:
-    match = _INVISIBLE_CHAR_PATTERN.search(text)
+    match = _INVISIBLE_CHAR_RE.search(text)
     if match is not None:
         return match.group(0)
     for ch in text:
@@ -84,6 +102,10 @@ def _find_invisible_or_format_char(text: str) -> str | None:
 
 def _strip_invisible_chars(text: str) -> str:
     return "".join(ch for ch in text if not _is_invisible_or_format_char(ch))
+
+
+def _normalize_for_scan(text: str) -> str:
+    return _strip_invisible_chars(unicodedata.normalize("NFKC", _strip_invisible_chars(text)))
 
 
 def _extract_untrusted_strings(obj: Any) -> list[str]:
@@ -111,14 +133,55 @@ def _extract_untrusted_strings(obj: Any) -> list[str]:
             seen_containers.add(container_id)
             for element in reversed(current):
                 stack.append(element)
+        elif current is not None:
+            extracted.append(str(current))
 
     return extracted
 
 
-def scan_untrusted_text(text: str, *, item_index: int = 0) -> list[dict]:
+def _validate_and_sanitize_chunks(
+    untrusted_chunks: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]]]:
+    if not isinstance(untrusted_chunks, list):
+        raise ValueError("untrusted_chunks must be a list of dicts")
+    sanitized_chunks: list[dict[str, Any]] = []
+    texts_to_scan: list[str] = []
+    structural_findings: list[dict[str, Any]] = []
+
+    for idx, chunk in enumerate(untrusted_chunks):
+        texts_to_scan.extend(_extract_untrusted_strings(chunk))
+        if not isinstance(chunk, dict):
+            structural_findings.append(
+                {
+                    "index": idx,
+                    "rule": "invalid_chunk_type",
+                    "match": type(chunk).__name__,
+                }
+            )
+            continue
+        for key in chunk:
+            if not isinstance(key, str) or key not in ALLOWED_CHUNK_KEYS:
+                structural_findings.append(
+                    {
+                        "index": idx,
+                        "rule": "disallowed_chunk_key",
+                        "match": str(key)[:64],
+                    }
+                )
+        sanitized_chunks.append(
+            {
+                key: chunk[key]
+                for key in sorted(chunk)
+                if isinstance(key, str) and key in ALLOWED_CHUNK_KEYS
+            }
+        )
+    return sanitized_chunks, texts_to_scan, structural_findings
+
+
+def scan_untrusted_text(text: str, *, item_index: int = 0) -> list[dict[str, Any]]:
     if not isinstance(text, str):
         raise ValueError("untrusted context item must be a string")
-    findings: list[dict] = []
+    findings: list[dict[str, Any]] = []
 
     invisible_char = _find_invisible_or_format_char(text)
     if invisible_char is not None:
@@ -130,31 +193,31 @@ def scan_untrusted_text(text: str, *, item_index: int = 0) -> list[dict]:
             }
         )
 
-    normalized_text = _strip_invisible_chars(
-        unicodedata.normalize("NFKC", _strip_invisible_chars(text))
-    )
-    candidates = (text,) if normalized_text == text else (text, normalized_text)
-
-    matched_rules: set[str] = set()
-    for candidate in candidates:
-        for rule, pattern in _CONTROL_TOKEN_PATTERNS:
-            if rule in matched_rules:
-                continue
+    nfkc_text = unicodedata.normalize("NFKC", text)
+    normalized = _normalize_for_scan(text)
+    for rule, pattern in _CONTROL_TOKEN_PATTERNS:
+        if rule == "bidi_or_control_char":
+            candidates = (text,) if nfkc_text == text else (text, nfkc_text)
+        else:
+            candidates = (text,) if normalized == text else (text, normalized)
+        match: re.Match[str] | None = None
+        for candidate in candidates:
             match = pattern.search(candidate)
             if match is not None:
-                matched_rules.add(rule)
-                findings.append(
-                    {
-                        "index": item_index,
-                        "rule": rule,
-                        "match": match.group(0)[:64],
-                    }
-                )
+                break
+        if match is not None:
+            findings.append(
+                {
+                    "index": item_index,
+                    "rule": rule,
+                    "match": match.group(0)[:64],
+                }
+            )
     return findings
 
 
-def scan_untrusted_items(items: list[str]) -> dict:
-    findings: list[dict] = []
+def scan_untrusted_items(items: list[str]) -> dict[str, Any]:
+    findings: list[dict[str, Any]] = []
     for idx, text in enumerate(items):
         findings.extend(scan_untrusted_text(text, item_index=idx))
     return {
@@ -172,25 +235,35 @@ def build_structured_messages(
     task_prompt: str,
     *,
     untrusted_memory: str = "",
-    untrusted_chunks: list[dict] | None = None,
-) -> tuple[list[dict[str, str]], dict]:
+    untrusted_chunks: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, str]], dict[str, Any]]:
     """Scan untrusted inputs and return structured chat messages plus firewall audit report.
 
     Trusted instructions live in the `system` channel, untrusted retrieved chunks or
-    frozen memory live in a dedicated delimited context message, and the user task
-    lives in a separate `user` message.
+    frozen memory live in a dedicated delimited context message with a deterministic
+    content-derived nonce suffix, and the user task lives in a separate `user` message.
     """
     texts_to_scan: list[str] = []
+    structural_findings: list[dict[str, Any]] = []
     if untrusted_memory:
+        if not isinstance(untrusted_memory, str):
+            raise ValueError("untrusted_memory must be a string")
         texts_to_scan.append(untrusted_memory)
-
     serialized_chunks: str | None = None
     if untrusted_chunks is not None:
-        texts_to_scan.extend(_extract_untrusted_strings(untrusted_chunks))
-        serialized_chunks = json.dumps(untrusted_chunks, ensure_ascii=False, separators=(",", ":"))
+        sanitized_chunks, chunk_texts, structural_findings = _validate_and_sanitize_chunks(
+            untrusted_chunks
+        )
+        texts_to_scan.extend(chunk_texts)
+        serialized_chunks = json.dumps(
+            sanitized_chunks, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        )
         texts_to_scan.append(serialized_chunks)
 
     report = scan_untrusted_items(texts_to_scan)
+    if structural_findings:
+        report["findings"].extend(structural_findings)
+        report["status"] = "BLOCKED"
     if report["status"] != "CLEAN":
         raise PromptInjectionDetected(
             f"prompt firewall blocked untrusted context ({len(report['findings'])} finding(s))",
@@ -200,25 +273,19 @@ def build_structured_messages(
     messages: list[dict[str, str]] = [
         {"role": "system", "content": system_instruction},
     ]
+    delimiter_nonce: str | None = None
     if serialized_chunks is not None:
-        messages.append(
-            {
-                "role": "user",
-                "content": "<untrusted_evidence_chunks>\n"
-                + serialized_chunks
-                + "\n</untrusted_evidence_chunks>",
-            }
+        content, delimiter_nonce = format_untrusted_block(
+            "untrusted_evidence_chunks", serialized_chunks
         )
+        messages.append({"role": "user", "content": content})
     elif untrusted_memory:
-        messages.append(
-            {
-                "role": "user",
-                "content": "<untrusted_frozen_memory>\n"
-                + untrusted_memory
-                + "\n</untrusted_frozen_memory>",
-            }
+        content, delimiter_nonce = format_untrusted_block(
+            "untrusted_frozen_memory", untrusted_memory
         )
+        messages.append({"role": "user", "content": content})
 
+    report["delimiter_nonce"] = delimiter_nonce
     messages.append({"role": "user", "content": task_prompt})
     return messages, report
 

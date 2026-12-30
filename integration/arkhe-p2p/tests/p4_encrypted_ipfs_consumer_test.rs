@@ -576,7 +576,7 @@ struct ProxyEnvGuard {
 
 impl ProxyEnvGuard {
     fn set(proxy_url: &str) -> Self {
-        let keys = [
+        let proxy_keys = [
             "HTTP_PROXY",
             "HTTPS_PROXY",
             "ALL_PROXY",
@@ -584,11 +584,15 @@ impl ProxyEnvGuard {
             "https_proxy",
             "all_proxy",
         ];
-        let saved = keys
-            .iter()
-            .map(|&k| (k, std::env::var(k).ok()))
-            .collect::<Vec<_>>();
-        for &k in &keys {
+        let no_proxy_keys = ["NO_PROXY", "no_proxy"];
+        let mut saved = Vec::with_capacity(proxy_keys.len() + no_proxy_keys.len());
+        for &k in proxy_keys.iter().chain(no_proxy_keys.iter()) {
+            saved.push((k, std::env::var(k).ok()));
+        }
+        for &k in &no_proxy_keys {
+            std::env::remove_var(k);
+        }
+        for &k in &proxy_keys {
             std::env::set_var(k, proxy_url);
         }
         Self { saved }
@@ -644,18 +648,28 @@ fn test_map_kubo_error_contract_preserves_fail_closed_semantics() {
 /// Teste consumidor obrigatório (Guardrail Mecânico #1):
 /// Falha imediatamente se `KuboIpfsClient` ou `LotusFilecoinProofVerifier` deixarem de usar
 /// `build_hardened_http_client` (`.no_proxy()` + `SafeEgressResolver`), permitindo desvio
-/// via `HTTP_PROXY`/`HTTPS_PROXY` ou bypass de resolução DNS anti-rebinding.
+/// via `HTTP_PROXY`/`HTTPS_PROXY` (incluindo vazamento de `Authorization: Bearer`) ou bypass
+/// de resolução DNS anti-rebinding.
 #[tokio::test]
 async fn test_kubo_and_lotus_ignore_proxy_env_and_enforce_safe_egress() {
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy_listener.local_addr().unwrap();
     let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_captured = Arc::new(Mutex::new(Vec::<String>::new()));
     let proxy_hits_bg = Arc::clone(&proxy_hits);
+    let proxy_captured_bg = Arc::clone(&proxy_captured);
     let proxy_task = tokio::spawn(async move {
         while let Ok((mut socket, _)) = proxy_listener.accept().await {
             proxy_hits_bg.fetch_add(1, Ordering::SeqCst);
-            let mut buf = [0u8; 2048];
-            let _ = socket.read(&mut buf).await;
+            let mut buf = [0u8; 4096];
+            if let Ok(n) = socket.read(&mut buf).await {
+                if n > 0 {
+                    proxy_captured_bg
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                }
+            }
             let _ = socket
                 .write_all(
                     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 10\r\nConnection: close\r\n\r\nproxy-trap",
@@ -666,7 +680,6 @@ async fn test_kubo_and_lotus_ignore_proxy_env_and_enforce_safe_egress() {
     });
 
     let _proxy_guard = ProxyEnvGuard::set(&format!("http://{proxy_addr}"));
-
     let (kubo_url, _kubo_state) = spawn_loopback_kubo_server().await;
     let verified_rpc_json = format!(
         r#"{{
@@ -694,7 +707,13 @@ async fn test_kubo_and_lotus_ignore_proxy_env_and_enforce_safe_egress() {
         allow_cleartext_loopback: true,
     };
     let kubo = KuboIpfsClient::new(&kubo_url, loopback_policy, DEFAULT_MAX_STORAGE_BYTES).unwrap();
-    let lotus = LotusFilecoinProofVerifier::new(&lotus_url, loopback_policy, None).unwrap();
+    let secret_token = "arkhe-secret-lotus-bearer-token-do-not-leak";
+    let lotus = LotusFilecoinProofVerifier::new(
+        &lotus_url,
+        loopback_policy,
+        Some(secret_token.to_string()),
+    )
+    .unwrap();
 
     // 1. Com HTTP_PROXY configurado para o proxy-armadilha, Kubo deve falar direto com o loopback.
     let key = [0x33u8; 32];
@@ -715,7 +734,7 @@ async fn test_kubo_and_lotus_ignore_proxy_env_and_enforce_safe_egress() {
         .expect("KuboIpfsClient::fetch_verified_ciphertext deve ignorar HTTP_PROXY");
     assert_eq!(fetched, ciphertext);
 
-    // 2. Com HTTP_PROXY configurado, Lotus deve falar direto com o endpoint JSON-RPC.
+    // 2. Com HTTP_PROXY configurado, Lotus deve falar direto com o endpoint JSON-RPC sem vazar Bearer.
     let query = FilecoinDealQuery {
         deal_id: 9001,
         expected_piece_cid: SAMPLE_PIECE_CID.to_string(),
@@ -752,7 +771,7 @@ async fn test_kubo_and_lotus_ignore_proxy_env_and_enforce_safe_egress() {
     let strict_lotus = LotusFilecoinProofVerifier::new(
         "https://lotus-rebinding.invalid:1234/rpc/v0",
         strict_policy,
-        None,
+        Some(secret_token.to_string()),
     )
     .unwrap();
     assert!(
@@ -763,10 +782,86 @@ async fn test_kubo_and_lotus_ignore_proxy_env_and_enforce_safe_egress() {
         "LotusFilecoinProofVerifier em modo estrito deve falhar fechado sem usar HTTPS_PROXY"
     );
 
+    // 4. Quando o ambiente resolve `ip6-localhost` ou `ip6-loopback` para `::1`, comprova que
+    // `SafeEgressResolver` bloqueia DNS rebinding para loopback antes de abrir socket TCP.
+    if let Ok(v6_listener) = TcpListener::bind("[::1]:0").await {
+        let v6_port = v6_listener.local_addr().unwrap().port();
+        let mut rebind_host = None;
+        for candidate in ["ip6-localhost", "ip6-loopback"] {
+            if tokio::net::lookup_host((candidate, v6_port))
+                .await
+                .ok()
+                .and_then(|mut it| it.next())
+                .is_some_and(|a| a.ip().is_loopback())
+            {
+                rebind_host = Some(candidate);
+                break;
+            }
+        }
+        if let Some(host) = rebind_host {
+            let v6_hits = Arc::new(AtomicUsize::new(0));
+            let v6_hits_bg = Arc::clone(&v6_hits);
+            let v6_task = tokio::spawn(async move {
+                while let Ok((_socket, _)) = v6_listener.accept().await {
+                    v6_hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+
+            let rebind_kubo = KuboIpfsClient::new(
+                &format!("https://{host}:{v6_port}"),
+                strict_policy,
+                DEFAULT_MAX_STORAGE_BYTES,
+            )
+            .unwrap();
+            let mut fresh_env = envelope.clone();
+            fresh_env.cid.clear();
+            let kubo_rebind_err = rebind_kubo
+                .add_and_pin_encrypted(&fresh_env, &ciphertext)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(kubo_rebind_err, P4StorageError::Transport(_)),
+                "KuboIpfsClient deve falhar fechado ao resolver IP loopback em modo estrito: {kubo_rebind_err:?}"
+            );
+
+            let rebind_lotus = LotusFilecoinProofVerifier::new(
+                &format!("https://{host}:{v6_port}/rpc/v0"),
+                strict_policy,
+                Some(secret_token.to_string()),
+            )
+            .unwrap();
+            let lotus_rebind_err = rebind_lotus
+                .verify_deal_proof(&envelope, &query)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    lotus_rebind_err,
+                    P4StorageError::UnverifiedDealProof {
+                        verdict: DealVerdict::Hold,
+                        ..
+                    }
+                ),
+                "LotusFilecoinProofVerifier deve falhar fechado ao resolver IP loopback em modo estrito: {lotus_rebind_err:?}"
+            );
+            assert_eq!(
+                v6_hits.load(Ordering::SeqCst),
+                0,
+                "SafeEgressResolver deve bloquear conexão antes de abrir socket TCP para IP loopback/privado"
+            );
+            v6_task.abort();
+        }
+    }
+
     assert_eq!(
         proxy_hits.load(Ordering::SeqCst),
         0,
         "nenhuma requisição Kubo ou Lotus pode ser desviada para HTTP_PROXY/HTTPS_PROXY"
+    );
+    let captured_all = proxy_captured.lock().unwrap().join("\n");
+    assert!(
+        !captured_all.contains(secret_token) && !captured_all.contains("Authorization"),
+        "nenhum cabeçalho Authorization: Bearer pode vazar ao proxy armadilha"
     );
     proxy_task.abort();
 }

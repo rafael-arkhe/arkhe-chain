@@ -28,6 +28,7 @@ import {
   ResearchOrchestrator,
   KnowledgeGraph,
   RealityCompilerBridge,
+  toRealityIrV0Envelope,
   ResearchReproductionPackager,
 } from "../cognitive_research_bridge.mjs";
 
@@ -517,7 +518,12 @@ test("AB-T017 (AB-M17 RealityCompilerBridge): converte CapturedPage -> Observati
     title: "Benchmark Público",
   });
 
-  assert.equal(obs.schema_version, "RC-M01..M12/v0.1");
+  assert.equal(obs.schema_version, "arkhe.reality_ir.v0");
+  assert.equal(obs.canonicalization_profile, "RIR-C14N-2");
+  assert.equal(obs.reality_ir_document.format, "arkhe.reality-ir");
+  assert.equal(obs.reality_ir_document.format_version, "0");
+  assert.equal(obs.artifact_sha256, obs.rir_c14n_2_digest.hex);
+  assert.equal(obs.rir_c14n_2_digest.domain_separator, "arkhe.reality-ir.v0:RIR-C14N-2");
   assert.equal(obs.node_type, KnowledgeNodeType.OBSERVATION);
   assert.equal(obs.epistemic_status, EpistemicStatus.UNVERIFIED_OBSERVATION);
   assert.equal(obs.can_authorize_browser_action, false);
@@ -527,6 +533,9 @@ test("AB-T017 (AB-M17 RealityCompilerBridge): converte CapturedPage -> Observati
     statement: "A latência p99 observada na captura foi de 42ms.",
   });
 
+  assert.equal(claim.schema_version, "arkhe.reality_ir.v0");
+  assert.equal(claim.canonicalization_profile, "RIR-C14N-2");
+  assert.equal(claim.artifact_sha256, claim.rir_c14n_2_digest.hex);
   assert.equal(claim.node_type, KnowledgeNodeType.CANDIDATE_CLAIM);
   assert.equal(claim.epistemic_status, EpistemicStatus.CANDIDATE_CLAIM);
   assert.equal(claim.can_authorize_browser_action, false);
@@ -555,6 +564,98 @@ test("AB-T017 (AB-M17 RealityCompilerBridge): converte CapturedPage -> Observati
     (err) =>
       err instanceof CognitiveBridgeError &&
       err.code === RejectionCode.REJECTED_BROWSER_ACTION_AUTH_FORBIDDEN
+  );
+});
+
+test("AB-T017b (AB-M17 toRealityIrV0Envelope): emite envelope Reality IR v0 (RIR-C14N-2) preservando schema_version canônico", () => {
+  const bridge = new RealityCompilerBridge();
+
+  const obs = bridge.compileCapturedPageToObservation({
+    source_url: "https://example.org/benchmark",
+    captured_at: "2026-12-29T12:10:00Z",
+    tab_identity: { tab_id: "tab-17", origin: "https://example.org" },
+    content: "latencia_p99_ms=42",
+    title: "Benchmark Público",
+  });
+
+  const obsEnvelope = bridge.toRealityIrV0Envelope(obs);
+  const obsEnvelopeStandalone = toRealityIrV0Envelope(obs);
+
+  // Contrato canônico arkhe.reality_ir.v0 preservado
+  assert.equal(obs.schema_version, "arkhe.reality_ir.v0");
+  assert.equal(obs.epistemic_status, EpistemicStatus.UNVERIFIED_OBSERVATION);
+  assert.equal(obs.can_authorize_browser_action, false);
+
+  // Envelope Reality IR v0 determinístico e imutável
+  assert.deepEqual(obsEnvelope, obsEnvelopeStandalone);
+  assert.equal(Object.isFrozen(obsEnvelope), true);
+  assert.equal(obsEnvelope.format, "arkhe.reality-ir");
+  assert.equal(obsEnvelope.format_version, "0");
+  assert.equal(obsEnvelope.canonicalization_profile, "RIR-C14N-2");
+  assert.equal(obsEnvelope.header.document_id, `rir_${obs.observation_id}`);
+  assert.equal(obsEnvelope.header.created_at, "2026-12-29T12:10:00Z");
+  assert.equal(obsEnvelope.header.epistemic_state, "UNASSESSED");
+  assert.equal(obsEnvelope.header.validation_state, "NOT_VALIDATED");
+  assert.equal(obsEnvelope.header.source_digest.algorithm, "sha256");
+  assert.equal(obsEnvelope.header.source_digest.hex, obs.artifact_sha256);
+  assert.equal(obsEnvelope.collection_presence.observations, "PRESENT");
+  assert.equal(obsEnvelope.collection_presence.hypotheses, "ABSENT");
+  assert.equal(obsEnvelope.observations.length, 1);
+  assert.equal(obsEnvelope.observations[0].id, obs.observation_id);
+  assert.equal(obsEnvelope.extensions.ab_m17_legacy_schema_version, "arkhe.reality_ir.v0");
+  assert.equal(obsEnvelope.extensions.can_authorize_browser_action, false);
+
+  // CandidateClaim mapeado para hypotheses com createdAt explícito
+  const claim = bridge.compileCandidateClaim(obs, {
+    statement: "A latência p99 observada na captura foi de 42ms.",
+  });
+  const claimEnvelope = bridge.toRealityIrV0Envelope(claim, {
+    createdAt: "2026-12-29T12:15:00Z",
+    domain: "performance-benchmark",
+    scope: "browser-capture-v0",
+  });
+  assert.equal(claim.schema_version, "arkhe.reality_ir.v0");
+  assert.equal(claimEnvelope.header.epistemic_state, "PROPOSED");
+  assert.equal(claimEnvelope.semantic_contract.domain, "performance-benchmark");
+  assert.equal(claimEnvelope.collection_presence.hypotheses, "PRESENT");
+  assert.equal(claimEnvelope.collection_presence.observations, "ABSENT");
+  assert.equal(claimEnvelope.hypotheses[0].id, claim.claim_id);
+
+  // EvaluationRecord mapeado para evidence com Belnap NEITHER
+  const evalArtifact = bridge.compileTypedArtifact(KnowledgeNodeType.EVALUATION_RECORD, {
+    summary: "Registro inicial sem validação independente",
+  });
+  const evalEnvelope = bridge.toRealityIrV0Envelope(evalArtifact, {
+    createdAt: "2026-12-29T12:20:00Z",
+  });
+  assert.equal(evalEnvelope.collection_presence.evidence, "PRESENT");
+  assert.equal(evalEnvelope.evidence[0].evidence_truth, "NEITHER");
+  assert.equal(evalEnvelope.evidence[0].epistemic_state, "UNASSESSED");
+
+  // Negativos fail-closed
+  assert.throws(
+    () => bridge.toRealityIrV0Envelope(claim),
+    (err) =>
+      err instanceof CognitiveBridgeError &&
+      err.code === RejectionCode.REJECTED_NON_DETERMINISTIC_INPUT
+  );
+  assert.throws(
+    () => bridge.toRealityIrV0Envelope({ ...obs, epistemic_status: "VERIFIED_FACT" }),
+    (err) =>
+      err instanceof CognitiveBridgeError &&
+      err.code === RejectionCode.REJECTED_AUTO_VERIFIED_FACT_FORBIDDEN
+  );
+  assert.throws(
+    () => bridge.toRealityIrV0Envelope({ ...obs, can_authorize_browser_action: true }),
+    (err) =>
+      err instanceof CognitiveBridgeError &&
+      err.code === RejectionCode.REJECTED_BROWSER_ACTION_AUTH_FORBIDDEN
+  );
+  assert.throws(
+    () => bridge.toRealityIrV0Envelope({ ...obs, artifact_sha256: "not-a-sha256" }),
+    (err) =>
+      err instanceof CognitiveBridgeError &&
+      err.code === RejectionCode.REJECTED_INTEGRITY_MISMATCH
   );
 });
 

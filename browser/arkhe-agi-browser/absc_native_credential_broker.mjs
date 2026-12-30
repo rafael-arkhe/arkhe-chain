@@ -36,6 +36,12 @@ import {
   renderTrustMonitorHtml,
   getExtensionOnlyLimits,
 } from "./extension_webext.mjs";
+import {
+  COMPANION_DEFER_STATE,
+  SCOPE_FREEZE_ADR_ID,
+  REQUIRED_POST_G5_PREREQUISITES,
+  evaluatePostG5UnfreezeEligibility,
+} from "./scope_freeze.mjs";
 
 /**
  * Identificador e versão do contrato de segurança do Arkhe AGI Browser.
@@ -53,6 +59,66 @@ export const ABSC_CONTRACT_VERSION = Object.freeze({
  * @readonly
  */
 export const ABSC_PROTOCOL_VERSION = "absc-native-host/0.1.0";
+
+/**
+ * Status normativo explícito de diferimento do Native Messaging Host (P0-02)
+ * sob o congelamento extension-only pré-G5 (`ADR-032` / `scope_freeze.mjs`).
+ * @readonly
+ */
+export const NATIVE_HOST_SCOPE_STATUS = COMPANION_DEFER_STATE;
+
+/**
+ * Identificador do ADR que governa o diferimento pós-G5 do Native Messaging Host.
+ * @readonly
+ */
+export const NATIVE_HOST_SCOPE_FREEZE_ADR = SCOPE_FREEZE_ADR_ID;
+
+/**
+ * Versão mínima da ABI do Linux Landlock LSM exigida com confinamento de rede TCP
+ * (`LANDLOCK_ACCESS_NET_BIND_TCP` / `LANDLOCK_ACCESS_NET_CONNECT_TCP`), em paridade com
+ * `barrier/arkhe-barrier/src/host_isolation.rs::MIN_LANDLOCK_NET_ABI_VERSION`.
+ * @readonly
+ */
+export const MIN_LANDLOCK_NET_ABI_VERSION = 4;
+
+/**
+ * Variáveis de ambiente de fallback permissivo proibidas em produção, em paridade com
+ * `barrier/arkhe-barrier/src/host_isolation.rs::FORBIDDEN_PRODUCTION_SANDBOX_FALLBACK_ENVS`.
+ * @readonly
+ */
+export const FORBIDDEN_PRODUCTION_SANDBOX_FALLBACK_ENVS = Object.freeze([
+  "ARKHE_SANDBOX_PERMISSIVE_FALLBACK",
+  "ARKHE_ALLOW_PERMISSIVE_SANDBOX",
+  "ARKHE_SANDBOX_FALLBACK",
+  "ARKHE_ALLOW_UNCONFINED",
+  "ARKHE_DISABLE_SANDBOX",
+]);
+
+/**
+ * Parâmetros canônicos de isolamento Landlock/Firecracker em `arkhe-chain` para ativação pós-G5.
+ * @readonly
+ */
+export const ARKHE_CHAIN_ISOLATION_DEFAULTS = Object.freeze({
+  landlock_min_net_abi_version: MIN_LANDLOCK_NET_ABI_VERSION,
+  firecracker_cgroup_cpu_max: "50000 100000",
+  firecracker_cgroup_pids_max: 16,
+  firecracker_cgroup_swap_max: 0,
+  host_isolation_source: "barrier/arkhe-barrier/src/host_isolation.rs",
+  kill_switch_daemon_source: "orchestration/arkhe-broker-daemon/src/kill_switch.rs",
+  kill_switch_kernel_model: "kernel/arkhe-kernel/src/kill_switch_model.rs",
+});
+
+/**
+ * Backends de isolamento de processo aceitos pós-G5 para o Native Messaging Host (P0-02).
+ * @readonly
+ */
+export const ISOLATION_BACKENDS = Object.freeze({
+  LANDLOCK_LSM: "landlock_lsm",
+  FIRECRACKER_MICRO_VM: "firecracker_micro_vm",
+});
+
+const ALLOWED_DISABLED_ENV_VALUES = new Set(["", "0", "false", "no", "off"]);
+const SHA256_PREFIXED_REGEX = /^sha256:[0-9a-f]{64}$/;
 
 /**
  * Separadores de domínio criptográfico imutáveis para prevenir confusão entre protocolos.
@@ -235,6 +301,9 @@ export const BROKER_REJECTION_CODES = Object.freeze({
   REJECTED_INVALID_SOURCE_TRUST_LEVEL: "REJECTED_INVALID_SOURCE_TRUST_LEVEL",
   REJECTED_INVALID_PLATFORM_CAPABILITY: "REJECTED_INVALID_PLATFORM_CAPABILITY",
   REJECTED_EPISTEMIC_PROMOTION_VIOLATION: "REJECTED_EPISTEMIC_PROMOTION_VIOLATION",
+  REJECTED_INVALID_ISOLATION_PROFILE: "REJECTED_INVALID_ISOLATION_PROFILE",
+  REJECTED_PERMISSIVE_SANDBOX_FALLBACK: "REJECTED_PERMISSIVE_SANDBOX_FALLBACK",
+  REJECTED_DEFERRED_POST_G5: "REJECTED_DEFERRED_POST_G5",
 });
 
 /* -------------------------------------------------------------------------- */
@@ -851,11 +920,155 @@ const OPERATION_PARAM_SCHEMAS = Object.freeze({
 });
 
 /**
+ * Valida o perfil de isolamento Landlock LSM / Firecracker microVM para ativação pós-G5
+ * do Native Messaging Host (P0-02), em paridade com `barrier/arkhe-barrier/src/host_isolation.rs`.
+ * Permanece explicitamente marcado como `DEFERRED_POST_G5` até o cumprimento dos pré-requisitos de `ADR-032`.
+ *
+ * @param {Record<string, unknown>} profile
+ * @param {Record<string, string|undefined>} [env]
+ * @returns {Readonly<Record<string, unknown>>}
+ */
+export function validateIsolationProfile(profile, env = {}) {
+  if (!isPlainObject(profile)) {
+    throw new NativeHostProtocolError(
+      BROKER_REJECTION_CODES.REJECTED_INVALID_ISOLATION_PROFILE,
+      "Perfil de isolamento Landlock/Firecracker ausente ou inválido.",
+    );
+  }
+
+  const rawMode = String(profile.runtime_mode ?? "production").trim().toLowerCase();
+  const isProduction = !["development", "dev", "local", "test"].includes(rawMode);
+
+  if (isProduction && isPlainObject(env)) {
+    for (const varName of FORBIDDEN_PRODUCTION_SANDBOX_FALLBACK_ENVS) {
+      const rawVal = env[varName];
+      if (typeof rawVal === "string") {
+        const normalized = rawVal.trim().toLowerCase();
+        if (!ALLOWED_DISABLED_ENV_VALUES.has(normalized)) {
+          throw new NativeHostProtocolError(
+            BROKER_REJECTION_CODES.REJECTED_PERMISSIVE_SANDBOX_FALLBACK,
+            `FAIL_CLOSED: variável de fallback permissivo '${varName}=${rawVal}' é proibida em produção.`,
+            { env_var: varName },
+          );
+        }
+      }
+    }
+  }
+
+  const backend = profile.backend;
+  if (backend === ISOLATION_BACKENDS.LANDLOCK_LSM) {
+    const abiVersion = Number(profile.abi_version);
+    if (!Number.isInteger(abiVersion) || abiVersion < MIN_LANDLOCK_NET_ABI_VERSION) {
+      throw new NativeHostProtocolError(
+        BROKER_REJECTION_CODES.REJECTED_INVALID_ISOLATION_PROFILE,
+        `FAIL_CLOSED: Landlock LSM requer ABI >= ${MIN_LANDLOCK_NET_ABI_VERSION} com confinamento de rede TCP.`,
+        { backend, abi_version: profile.abi_version },
+      );
+    }
+    if (profile.restrict_network !== true || profile.restrict_filesystem !== true) {
+      throw new NativeHostProtocolError(
+        BROKER_REJECTION_CODES.REJECTED_INVALID_ISOLATION_PROFILE,
+        "FAIL_CLOSED: Landlock LSM exige restrict_network=true e restrict_filesystem=true.",
+        { backend },
+      );
+    }
+    return deepFreeze({
+      backend,
+      runtime_mode: isProduction ? "production" : rawMode,
+      abi_version: abiVersion,
+      restrict_network: true,
+      restrict_filesystem: true,
+      scope_status: NATIVE_HOST_SCOPE_STATUS,
+      scope_freeze_adr: NATIVE_HOST_SCOPE_FREEZE_ADR,
+      arkhe_chain_reference: ARKHE_CHAIN_ISOLATION_DEFAULTS.host_isolation_source,
+    });
+  }
+
+  if (backend === ISOLATION_BACKENDS.FIRECRACKER_MICRO_VM) {
+    if (profile.seccomp_strict !== true) {
+      throw new NativeHostProtocolError(
+        BROKER_REJECTION_CODES.REJECTED_INVALID_ISOLATION_PROFILE,
+        "FAIL_CLOSED: Firecracker microVM exige seccomp_strict=true.",
+        { backend },
+      );
+    }
+    if (
+      typeof profile.jailer_binary !== "string" ||
+      profile.jailer_binary.trim().length === 0 ||
+      typeof profile.firecracker_binary !== "string" ||
+      profile.firecracker_binary.trim().length === 0
+    ) {
+      throw new NativeHostProtocolError(
+        BROKER_REJECTION_CODES.REJECTED_INVALID_ISOLATION_PROFILE,
+        "FAIL_CLOSED: Firecracker microVM exige caminhos explícitos de jailer_binary e firecracker_binary.",
+        { backend },
+      );
+    }
+    if (
+      typeof profile.kernel_digest !== "string" ||
+      !SHA256_PREFIXED_REGEX.test(profile.kernel_digest) ||
+      typeof profile.rootfs_digest !== "string" ||
+      !SHA256_PREFIXED_REGEX.test(profile.rootfs_digest)
+    ) {
+      throw new NativeHostProtocolError(
+        BROKER_REJECTION_CODES.REJECTED_INVALID_ISOLATION_PROFILE,
+        "FAIL_CLOSED: Firecracker microVM exige kernel_digest e rootfs_digest no formato sha256:<64-hex>.",
+        { backend },
+      );
+    }
+    const cgroup = isPlainObject(profile.cgroup_v2) ? profile.cgroup_v2 : {};
+    const pidsMax = Number(cgroup.pids_max);
+    const swapMax = Number(cgroup.swap_max);
+    if (
+      cgroup.cpu_max !== ARKHE_CHAIN_ISOLATION_DEFAULTS.firecracker_cgroup_cpu_max ||
+      !Number.isInteger(pidsMax) ||
+      pidsMax <= 0 ||
+      pidsMax > ARKHE_CHAIN_ISOLATION_DEFAULTS.firecracker_cgroup_pids_max ||
+      swapMax !== ARKHE_CHAIN_ISOLATION_DEFAULTS.firecracker_cgroup_swap_max
+    ) {
+      throw new NativeHostProtocolError(
+        BROKER_REJECTION_CODES.REJECTED_INVALID_ISOLATION_PROFILE,
+        "FAIL_CLOSED: limites cgroup v2 do Firecracker fora do contrato canônico de arkhe-chain.",
+        { backend, cgroup_v2: cgroup },
+      );
+    }
+    return deepFreeze({
+      backend,
+      runtime_mode: isProduction ? "production" : rawMode,
+      seccomp_strict: true,
+      jailer_binary: profile.jailer_binary,
+      firecracker_binary: profile.firecracker_binary,
+      kernel_digest: profile.kernel_digest,
+      rootfs_digest: profile.rootfs_digest,
+      cgroup_v2: {
+        cpu_max: cgroup.cpu_max,
+        pids_max: pidsMax,
+        swap_max: swapMax,
+      },
+      scope_status: NATIVE_HOST_SCOPE_STATUS,
+      scope_freeze_adr: NATIVE_HOST_SCOPE_FREEZE_ADR,
+      arkhe_chain_reference: ARKHE_CHAIN_ISOLATION_DEFAULTS.host_isolation_source,
+    });
+  }
+
+  throw new NativeHostProtocolError(
+    BROKER_REJECTION_CODES.REJECTED_INVALID_ISOLATION_PROFILE,
+    `FAIL_CLOSED: backend de isolamento não suportado ou ausente ('${String(backend)}').`,
+    { backend },
+  );
+}
+
+/**
  * P0-02 — Host de Mensageria Nativa (*Native Messaging Host*) fail-closed (`ABSC-I31`).
+ * Interface única consolidada de contrato Native Messaging sob `browser/arkhe-agi-browser/`,
+ * marcada explicitamente como `DEFERRED_POST_G5` até o cumprimento dos pré-requisitos de `ADR-032`.
  * Implementa handshake mútuo em 4 passos, allowlist fechada de 7 operações e validação
  * estrita de campos conhecidos.
  */
 export class NativeMessagingHost {
+  static SCOPE_STATUS = NATIVE_HOST_SCOPE_STATUS;
+  static SCOPE_FREEZE_ADR = NATIVE_HOST_SCOPE_FREEZE_ADR;
+
   #keyPair;
   #hostPubkeyFingerprint;
   #trustedExtensions;
@@ -874,6 +1087,7 @@ export class NativeMessagingHost {
   #receipts;
   #revokedCapabilities;
   #containmentActive;
+  #isolationProfile;
 
   /**
    * @param {{
@@ -919,6 +1133,50 @@ export class NativeMessagingHost {
     this.#receipts = new Map();
     this.#revokedCapabilities = new Set();
     this.#containmentActive = false;
+    this.#isolationProfile =
+      options.isolationProfile !== undefined && options.isolationProfile !== null
+        ? validateIsolationProfile(options.isolationProfile, options.isolationEnv)
+        : null;
+
+    if (options.enforcePostG5Gate === true) {
+      NativeMessagingHost.assertPostG5ActivationAuthorized(options.postG5Evidence);
+    }
+  }
+
+  /**
+   * Valida fail-closed se a ativação em runtime do Native Messaging Host (P0-02)
+   * cumpriu todos os pré-requisitos pós-G5 exigidos por `ADR-032`.
+   * @param {Record<string, unknown>} [evidence]
+   * @returns {Readonly<Record<string, unknown>>}
+   */
+  static assertPostG5ActivationAuthorized(evidence = {}) {
+    const eligibility = evaluatePostG5UnfreezeEligibility(evidence);
+    if (!eligibility.eligible) {
+      throw new NativeHostProtocolError(
+        BROKER_REJECTION_CODES.REJECTED_DEFERRED_POST_G5,
+        `FAIL_CLOSED: NativeMessagingHost permanece em ${NATIVE_HOST_SCOPE_STATUS} (${NATIVE_HOST_SCOPE_FREEZE_ADR}) até conclusão verificada de G0–G5.`,
+        {
+          scope_status: NATIVE_HOST_SCOPE_STATUS,
+          adr_id: NATIVE_HOST_SCOPE_FREEZE_ADR,
+          missing_prerequisites: eligibility.missing_prerequisites,
+          missing_gates: eligibility.missing_gates,
+        },
+      );
+    }
+    return eligibility;
+  }
+
+  /**
+   * Retorna o status explícito de diferimento pós-G5 (`ADR-032`) e o perfil de isolamento validado.
+   * @returns {Readonly<Record<string, unknown>>}
+   */
+  getScopeDeferralStatus() {
+    return deepFreeze({
+      scope_status: NATIVE_HOST_SCOPE_STATUS,
+      adr_id: NATIVE_HOST_SCOPE_FREEZE_ADR,
+      required_prerequisites: [...REQUIRED_POST_G5_PREREQUISITES],
+      isolation_profile: this.#isolationProfile,
+    });
   }
 
   /**

@@ -134,6 +134,10 @@ impl Journal for PgOperations {
         Ok(())
     }
 }
+fn next_operational_log_event_id() -> Uuid {
+    Uuid::now_v7()
+}
+
 #[async_trait]
 impl OperationalLog for PgOperations {
     async fn record(
@@ -145,7 +149,7 @@ impl OperationalLog for PgOperations {
     ) -> Result<(), String> {
         let mut tx = self.begin().await.map_err(|e| e.to_string())?;
         sqlx::query("INSERT INTO bugbounty_operational_log(tenant_id,event_id,report_id,operation_id,stage,error) VALUES($1,$2,$3,$4,$5,$6)")
-   .bind(&self.tenant).bind(Uuid::new_v4()).bind(id).bind(op.map(|h|h.0.to_vec())).bind(stage).bind(error).execute(&mut *tx).await.map_err(|e|e.to_string())?;
+   .bind(&self.tenant).bind(next_operational_log_event_id()).bind(id).bind(op.map(|h|h.0.to_vec())).bind(stage).bind(error).execute(&mut *tx).await.map_err(|e|e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())
     }
 }
@@ -298,6 +302,16 @@ mod tests {
         assert!(
             format!("{opts:?}").contains("statement_cache_capacity: 0"),
             "PgConnectOptions deve aplicar statement_cache_capacity: 0, obtido: {opts:?}"
+        );
+    }
+
+    #[test]
+    fn operational_log_event_id_uses_uuid_v7_for_btree_pk() {
+        let id = super::next_operational_log_event_id();
+        assert_eq!(
+            id.get_version_num(),
+            7,
+            "bugbounty_operational_log.event_id deve usar UUIDv7 para evitar fragmentação de B-Tree"
         );
     }
 }

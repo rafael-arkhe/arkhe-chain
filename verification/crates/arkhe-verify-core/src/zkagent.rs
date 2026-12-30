@@ -515,15 +515,16 @@ pub fn decode_zkagent_bytes(bytes: &[u8]) -> Result<ZkAgentPackage, ZkAgentError
         return Err(ZkAgentError::InvalidMagic);
     }
     let json_bytes = &bytes[ZKAGENT_MAGIC.len()..];
-    let raw: serde_json::Value =
-        serde_json::from_slice(json_bytes).map_err(|err| ZkAgentError::MalformedEnvelope {
+    let raw = crate::parse_json_value_no_duplicate_keys(json_bytes).map_err(|err| {
+        ZkAgentError::MalformedEnvelope {
             reason: format!("falha ao desserializar pacote `.zkagent`: {err}"),
-        })?;
-    let package: ZkAgentPackage =
-        serde_json::from_slice(json_bytes).map_err(|err| ZkAgentError::MalformedEnvelope {
-            reason: format!("falha ao desserializar pacote `.zkagent`: {err}"),
-        })?;
+        }
+    })?;
     validate_mmr_inclusion_proof_exact_keys(&raw)?;
+    let package: ZkAgentPackage =
+        serde_json::from_value(raw).map_err(|err| ZkAgentError::MalformedEnvelope {
+            reason: format!("falha ao desserializar pacote `.zkagent`: {err}"),
+        })?;
     Ok(package)
 }
 
