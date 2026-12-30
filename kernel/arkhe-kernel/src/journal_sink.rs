@@ -9,7 +9,7 @@ use crate::authorized_action_executor::CachePadded;
 use crate::authorized_action_executor::{
     write_exact_at, JOURNAL_ENTRY_BYTES, JOURNAL_HEADER_BYTES,
 };
-use crate::rt_frame_shm::{RtFrameKind, RtFrameRecord, RtFrameShm};
+use crate::rt_frame_shm::{RtFrameKind, RtFrameRecord, RtFrameShm, RT_FRAME_SHM_SLOT_COUNT};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -62,9 +62,10 @@ impl Default for JournalSinkConfig {
 }
 
 impl JournalSinkConfig {
-    /// Cria uma configuração com limite explícito de entradas pendentes na fila de checkpoint.
+    /// Cria uma configuração com limite explícito de entradas pendentes na fila de checkpoint,
+    /// limitado ao intervalo `[1, RT_FRAME_SHM_SLOT_COUNT]`.
     pub fn with_max_pending_entries(mut self, max_pending_entries: usize) -> Self {
-        self.max_pending_entries = max_pending_entries.max(1);
+        self.max_pending_entries = max_pending_entries.clamp(1, RT_FRAME_SHM_SLOT_COUNT);
         self
     }
 
@@ -359,7 +360,9 @@ fn drain_ring_into_pending(
     target_disk_batch: Option<&mut PendingDiskWrites>,
 ) -> Result<usize, String> {
     ring_buf.clear();
-    let last_ticket = ring.drain_ready_into(ring_buf, RING_DRAIN_BATCH_LIMIT);
+    let last_ticket = ring
+        .try_drain_ready_into(ring_buf, RING_DRAIN_BATCH_LIMIT)
+        .map_err(|e| format!("falha ao drenar quadros RT do RtFrameShm: {e}"))?;
     if ring_buf.is_empty() {
         return Ok(0);
     }
@@ -722,7 +725,7 @@ impl ShmDiskCheckpointSink {
             .try_clone()
             .map_err(|e| format!("falha ao clonar descritor SHM para worker de checkpoint: {e}"))?;
 
-        let max_pending_entries = config.max_pending_entries.max(1);
+        let max_pending_entries = config.max_pending_entries.clamp(1, RT_FRAME_SHM_SLOT_COUNT);
         let notify_threshold = DEFAULT_CHECKPOINT_NOTIFY_THRESHOLD
             .min(max_pending_entries / 2)
             .max(1);
@@ -1146,5 +1149,134 @@ mod tests {
             let default_shm = shm_journal_path_for_disk(disk, None);
             assert!(default_shm.starts_with("/dev/shm"));
         }
+    }
+
+    #[test]
+    fn journal_sink_config_clamps_max_pending_entries_to_ring_capacity() {
+        assert_eq!(
+            JournalSinkConfig::default()
+                .with_max_pending_entries(0)
+                .max_pending_entries,
+            1
+        );
+        assert_eq!(
+            JournalSinkConfig::default()
+                .with_max_pending_entries(256)
+                .max_pending_entries,
+            256
+        );
+        assert_eq!(
+            JournalSinkConfig::default()
+                .with_max_pending_entries(RT_FRAME_SHM_SLOT_COUNT)
+                .max_pending_entries,
+            RT_FRAME_SHM_SLOT_COUNT
+        );
+        assert_eq!(
+            JournalSinkConfig::default()
+                .with_max_pending_entries(RT_FRAME_SHM_SLOT_COUNT + 4_096)
+                .max_pending_entries,
+            RT_FRAME_SHM_SLOT_COUNT
+        );
+    }
+
+    #[test]
+    fn drain_ring_into_pending_fails_closed_on_corrupted_frame_kind() {
+        let ring = RtFrameShm::new_in_memory();
+        let payload = [0u8; JOURNAL_ENTRY_BYTES];
+        ring.enqueue_lock_free(RtFrameKind::NonceReserveSync, &payload)
+            .expect("enfileiramento inicial deve ter sucesso");
+        ring.slots[0].kind.store(0xFE, Ordering::Release);
+
+        let shm_path = std::env::temp_dir().join(format!(
+            "arkhe-journal-sink-corrupt-kind-{}.shm",
+            std::process::id()
+        ));
+        let shm_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&shm_path)
+            .expect("deve abrir arquivo SHM temporário");
+
+        let mut ring_buf = Vec::with_capacity(4);
+        let err = drain_ring_into_pending(&ring, &mut ring_buf, &shm_file, None)
+            .expect_err("drain_ring_into_pending deve falhar fechado em kind corrompido");
+        assert!(
+            err.contains("raw_kind=254"),
+            "mensagem de erro deve detalhar kind corrompido: {err}"
+        );
+        assert_eq!(ring.completed_ticket(), 0);
+
+        drop(shm_file);
+        let _ = std::fs::remove_file(&shm_path);
+    }
+
+    #[test]
+    fn shm_disk_checkpoint_sink_fails_closed_when_ring_is_saturated() {
+        let ring = Arc::new(RtFrameShm::new_in_memory());
+        let frame = [0u8; JOURNAL_ENTRY_BYTES];
+
+        let unique = format!(
+            "arkhe-journal-sink-sat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("deve criar diretório temporário");
+        let disk_path = dir.join("nonce.mmap-journal");
+        let disk_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&disk_path)
+            .expect("deve criar arquivo de disco temporário");
+        let header = [0u8; JOURNAL_HEADER_BYTES];
+        let config = JournalSinkConfig::default()
+            .with_shm_dir(&dir)
+            .with_max_pending_entries(RT_FRAME_SHM_SLOT_COUNT);
+        let telemetry = Arc::new(JournalSinkTelemetry::default());
+
+        let sink = ShmDiskCheckpointSink::start(
+            disk_file,
+            &disk_path,
+            16,
+            &header,
+            &config,
+            telemetry,
+            Arc::clone(&ring),
+        )
+        .expect("deve iniciar ShmDiskCheckpointSink");
+
+        // Pausa e estaciona o worker antes de saturar o ring para evitar qualquer drenagem concorrente.
+        sink.set_checkpoint_paused_for_test(true);
+        sink.shared.queue_cv.notify_all();
+        std::thread::sleep(Duration::from_millis(25));
+
+        for _ in 0..RT_FRAME_SHM_SLOT_COUNT {
+            ring.enqueue_lock_free(RtFrameKind::NonceReserveSync, &frame)
+                .expect("saturação inicial do ring-buffer deve ter sucesso");
+        }
+
+        let err = sink
+            .try_enqueue_rt_frame(0, &frame, RtFrameKind::NonceReserveSync)
+            .expect_err("try_enqueue_rt_frame com ring saturado deve falhar fechado");
+        assert!(
+            err.contains("saturado"),
+            "erro deve propagar saturação de RtFrameShm: {err}"
+        );
+        assert_eq!(sink.pending_checkpoint_entries(), 0);
+        assert!(
+            sink.health_check().is_err(),
+            "sink deve permanecer fail-closed após saturação do ring-buffer"
+        );
+
+        sink.abort();
+        drop(sink);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

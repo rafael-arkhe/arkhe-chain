@@ -334,33 +334,47 @@ impl RtFrameShm {
         self.producer_ticket.load(Ordering::Acquire)
     }
 
-    /// Enfileira um quadro de forma lock-free retornando o ticket monotônico atribuído (`>= 1`).
+    /// Enfileira um quadro de forma lock-free (CAS Vyukov bounded MPMC) retornando o ticket
+    /// monotônico atribuído (`>= 1`), ou [`RtFrameShmError::Full`] caso o ring-buffer esteja
+    /// saturado.
     pub fn enqueue_lock_free(
         &self,
         kind: RtFrameKind,
         payload: &[u8; RT_FRAME_PAYLOAD_BYTES],
     ) -> Result<u64, RtFrameShmError> {
-        let pos = self.producer_ticket.fetch_add(1, Ordering::AcqRel);
-        let ticket = pos + 1;
-        let idx = (pos as usize) & (RT_FRAME_SHM_SLOT_COUNT - 1);
-        let slot = &self.slots[idx];
-
-        let mut spins = 0u32;
-        while slot.sequence.load(Ordering::Acquire) != pos {
-            spins = spins.saturating_add(1);
-            if spins < 64 {
-                std::hint::spin_loop();
+        let mut pos = self.producer_ticket.load(Ordering::Relaxed);
+        let slot = loop {
+            let idx = (pos as usize) & (RT_FRAME_SHM_SLOT_COUNT - 1);
+            let slot = &self.slots[idx];
+            let seq = slot.sequence.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos) as i64;
+            if diff == 0 {
+                match self.producer_ticket.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break slot,
+                    Err(actual) => pos = actual,
+                }
+            } else if diff < 0 {
+                return Err(RtFrameShmError::Full {
+                    capacity: RT_FRAME_SHM_SLOT_COUNT,
+                });
             } else {
-                std::thread::yield_now();
+                pos = self.producer_ticket.load(Ordering::Relaxed);
+                std::hint::spin_loop();
             }
-        }
+        };
 
+        let ticket = pos.wrapping_add(1);
         slot.state.store(RT_SLOT_WRITING, Ordering::Relaxed);
         slot.write_payload(payload);
         slot.ticket.store(ticket, Ordering::Relaxed);
         slot.kind.store(kind as u8, Ordering::Relaxed);
         slot.state.store(RT_SLOT_READY, Ordering::Relaxed);
-        slot.sequence.store(pos + 1, Ordering::Release);
+        slot.sequence.store(ticket, Ordering::Release);
         Ok(ticket)
     }
 
@@ -469,5 +483,142 @@ impl RtFrameShm {
 impl Drop for RtFrameShm {
     fn drop(&mut self) {
         let _ = self.sync_header();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn enqueue_lock_free_fails_closed_when_ring_is_full_and_recovers_after_drain() {
+        let shm = RtFrameShm::new_in_memory();
+        let payload = [0xABu8; RT_FRAME_PAYLOAD_BYTES];
+
+        for i in 0..RT_FRAME_SHM_SLOT_COUNT {
+            let ticket = shm
+                .enqueue_lock_free(RtFrameKind::NonceReserveSync, &payload)
+                .expect("enfileiramento dentro da capacidade deve ter sucesso");
+            assert_eq!(ticket, (i + 1) as u64);
+        }
+
+        let err = shm
+            .enqueue_lock_free(RtFrameKind::NonceReserveSync, &payload)
+            .expect_err("ring-buffer saturado deve falhar fechado sem travar");
+        assert_eq!(
+            err,
+            RtFrameShmError::Full {
+                capacity: RT_FRAME_SHM_SLOT_COUNT,
+            }
+        );
+        assert_eq!(shm.issued_ticket(), RT_FRAME_SHM_SLOT_COUNT as u64);
+
+        let mut drained = Vec::with_capacity(1);
+        let consumed = shm
+            .try_drain_ready_into(&mut drained, 1)
+            .expect("drenagem de slot válido deve ter sucesso");
+        assert_eq!(consumed, 1);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].ticket, 1);
+        assert_eq!(drained[0].kind, RtFrameKind::NonceReserveSync);
+
+        let next_ticket = shm
+            .enqueue_lock_free(RtFrameKind::ControlCycleFrame, &payload)
+            .expect("após drenar um slot, novo enfileiramento deve ter sucesso");
+        assert_eq!(next_ticket, (RT_FRAME_SHM_SLOT_COUNT + 1) as u64);
+    }
+
+    #[test]
+    fn enqueue_lock_free_concurrent_producers_bound_at_capacity_without_deadlock() {
+        let shm = Arc::new(RtFrameShm::new_in_memory());
+        let threads = 4usize;
+        let per_thread = (RT_FRAME_SHM_SLOT_COUNT / threads) + 64;
+        let mut handles = Vec::with_capacity(threads);
+
+        for tid in 0..threads {
+            let shm_clone = Arc::clone(&shm);
+            handles.push(std::thread::spawn(move || {
+                let payload = [tid as u8; RT_FRAME_PAYLOAD_BYTES];
+                let mut accepted = Vec::new();
+                let mut full_errors = 0usize;
+                for _ in 0..per_thread {
+                    match shm_clone.enqueue_lock_free(RtFrameKind::NonceCompleteDeferred, &payload)
+                    {
+                        Ok(ticket) => accepted.push(ticket),
+                        Err(RtFrameShmError::Full { capacity }) => {
+                            assert_eq!(capacity, RT_FRAME_SHM_SLOT_COUNT);
+                            full_errors += 1;
+                        }
+                        Err(other) => panic!("erro inesperado no enqueue concorrente: {other:?}"),
+                    }
+                }
+                (accepted, full_errors)
+            }));
+        }
+
+        let mut all_tickets = Vec::with_capacity(RT_FRAME_SHM_SLOT_COUNT);
+        let mut total_full = 0usize;
+        for handle in handles {
+            let (accepted, full_errors) = handle
+                .join()
+                .expect("thread produtora não deve entrar em panic");
+            all_tickets.extend(accepted);
+            total_full += full_errors;
+        }
+
+        assert_eq!(all_tickets.len(), RT_FRAME_SHM_SLOT_COUNT);
+        assert_eq!(total_full, threads * 64);
+        assert_eq!(shm.issued_ticket(), RT_FRAME_SHM_SLOT_COUNT as u64);
+        all_tickets.sort_unstable();
+        assert_eq!(
+            all_tickets,
+            (1..=RT_FRAME_SHM_SLOT_COUNT as u64).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn try_drain_ready_into_fails_closed_on_corrupted_kind() {
+        let shm = RtFrameShm::new_in_memory();
+        let payload_ok = [0x11u8; RT_FRAME_PAYLOAD_BYTES];
+        let payload_bad = [0x22u8; RT_FRAME_PAYLOAD_BYTES];
+
+        assert_eq!(
+            shm.enqueue_lock_free(RtFrameKind::NonceReserveSync, &payload_ok)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            shm.enqueue_lock_free(RtFrameKind::NonceCompleteDeferred, &payload_bad)
+                .unwrap(),
+            2
+        );
+
+        // Corrompe deliberadamente o discriminante `kind` do segundo slot (ticket 2).
+        shm.slots[1].kind.store(0xFF, Ordering::Release);
+
+        let mut out = Vec::with_capacity(4);
+        let err = shm
+            .try_drain_ready_into(&mut out, 4)
+            .expect_err("kind corrompido deve falhar fechado em try_drain_ready_into");
+        assert!(
+            matches!(err, RtFrameShmError::Corrupted(ref msg) if msg.contains("raw_kind=255")),
+            "erro inesperado: {err:?}"
+        );
+        assert_eq!(
+            out.len(),
+            1,
+            "apenas o quadro válido anterior deve ter sido drenado"
+        );
+        assert_eq!(out[0].ticket, 1);
+        assert_eq!(out[0].kind, RtFrameKind::NonceReserveSync);
+
+        // Nova tentativa deve continuar falhando fechado no mesmo slot corrompido.
+        out.clear();
+        let second_err = shm
+            .try_drain_ready_into(&mut out, 4)
+            .expect_err("slot corrompido não deve ser silenciosamente pulado");
+        assert!(matches!(second_err, RtFrameShmError::Corrupted(_)));
+        assert!(out.is_empty());
     }
 }
