@@ -309,3 +309,63 @@ pub fn from_json_str_strict<T: serde::de::DeserializeOwned>(
 ) -> Result<T, StrictJsonParseError> {
     from_json_slice_strict(s.as_bytes())
 }
+
+#[cfg(all(
+    test,
+    any(
+        feature = "full",
+        feature = "wasm-verifier",
+        feature = "kernel-verifier"
+    )
+))]
+mod strict_json_tests {
+    use super::*;
+    use serde::Deserialize;
+
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SamplePayload {
+        name: String,
+        nested: SampleNested,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SampleNested {
+        count: u64,
+    }
+
+    #[test]
+    fn strict_json_deserializers_accept_valid_and_reject_duplicate_or_unknown_fields() {
+        let valid = r#"{"name":"ok","nested":{"count":7}}"#;
+        let parsed: SamplePayload = from_json_str_strict(valid).expect("JSON válido deve passar");
+        assert_eq!(
+            parsed,
+            SamplePayload {
+                name: "ok".to_string(),
+                nested: SampleNested { count: 7 },
+            }
+        );
+        let parsed_slice: SamplePayload =
+            from_json_slice_strict(valid.as_bytes()).expect("slice JSON válido deve passar");
+        assert_eq!(parsed_slice, parsed);
+
+        let dup_root = r#"{"name":"ok","name":"evil","nested":{"count":7}}"#;
+        let err = from_json_str_strict::<SamplePayload>(dup_root)
+            .expect_err("chave duplicada na raiz deve falhar fechado");
+        assert!(matches!(err, StrictJsonParseError::DuplicateKey(_)));
+        assert!(err.to_string().contains("duplicate JSON object key"));
+
+        let dup_nested = r#"{"name":"ok","nested":{"count":7,"count":8}}"#;
+        let err = from_json_slice_strict::<SamplePayload>(dup_nested.as_bytes())
+            .expect_err("chave duplicada aninhada deve falhar fechado");
+        assert!(matches!(err, StrictJsonParseError::DuplicateKey(_)));
+        assert!(err.to_string().contains("duplicate JSON object key"));
+
+        let unknown = r#"{"name":"ok","nested":{"count":7},"extra":true}"#;
+        let err = from_json_str_strict::<SamplePayload>(unknown)
+            .expect_err("campo desconhecido deve falhar fechado");
+        assert!(matches!(err, StrictJsonParseError::Syntax(_)));
+        assert!(err.to_string().contains("unknown field"));
+    }
+}

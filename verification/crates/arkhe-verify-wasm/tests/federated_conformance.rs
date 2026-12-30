@@ -116,3 +116,108 @@ fn federated_conformance_wasm_mldsa65_mmr_v2_and_tee_blake3() {
             .unwrap()
     );
 }
+
+#[test]
+fn f01_static_guard_forbids_direct_serde_json_deserialization_in_wasm_prod_src() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).expect("ler diretório src de arkhe-verify-wasm") {
+            let path = entry.expect("entrada válida").path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn is_cfg_test_attr(trimmed: &str) -> bool {
+        if !trimmed.starts_with("#[cfg(") {
+            return false;
+        }
+        trimmed.contains("cfg(test)")
+            || trimmed.contains("(test,")
+            || trimmed.contains(", test)")
+            || trimmed.contains(", test,")
+    }
+
+    fn scan_prod_source(rel: &str, source: &str) -> Vec<String> {
+        let mut violations = Vec::new();
+        let mut pending_cfg_test = false;
+        let mut test_brace_depth: usize = 0;
+
+        for (idx, raw_line) in source.lines().enumerate() {
+            let line_no = idx + 1;
+            let code = raw_line.split("//").next().unwrap_or("");
+            let trimmed = code.trim();
+
+            if test_brace_depth > 0 {
+                let opens = code.matches('{').count();
+                let closes = code.matches('}').count();
+                test_brace_depth = test_brace_depth
+                    .saturating_add(opens)
+                    .saturating_sub(closes);
+                continue;
+            }
+
+            if is_cfg_test_attr(trimmed) {
+                pending_cfg_test = true;
+                continue;
+            }
+
+            if pending_cfg_test {
+                if code.contains('{') {
+                    let opens = code.matches('{').count();
+                    let closes = code.matches('}').count();
+                    test_brace_depth = opens.saturating_sub(closes);
+                    pending_cfg_test = false;
+                    continue;
+                }
+                if trimmed.ends_with(';') {
+                    pending_cfg_test = false;
+                    continue;
+                }
+                if trimmed.is_empty() || trimmed.starts_with("#[") {
+                    continue;
+                }
+                continue;
+            }
+
+            if code.contains("serde_json::from_str") || code.contains("serde_json::from_slice") {
+                violations.push(format!(
+                    "{rel}:{line_no}: uso direto proibido de serde_json::from_str/from_slice fora de #[cfg(test)] (F0.1)"
+                ));
+            }
+        }
+        violations
+    }
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_dir, &mut files);
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "esperava ao menos um arquivo .rs em {}",
+        src_dir.display()
+    );
+
+    let mut violations = Vec::new();
+    for file in files {
+        let rel = file
+            .strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")))
+            .unwrap()
+            .display()
+            .to_string();
+        let content = fs::read_to_string(&file).expect("ler arquivo .rs");
+        violations.extend(scan_prod_source(&rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "violação da fronteira estrita F0.1 em arkhe-verify-wasm/src/:\n{}",
+        violations.join("\n")
+    );
+}

@@ -3247,6 +3247,7 @@ def main():
     errors.extend(check_connector_blueprints(ROOT))
     errors.extend(check_slo_budgets_parity(ROOT))
     errors.extend(check_adr_catalog(ROOT))
+    errors.extend(check_verify_wasm_strict_json_boundary(ROOT))
     if errors:
         for error in errors:
             print("FAIL " + error)
@@ -3254,6 +3255,63 @@ def main():
     print(
         f"PASS unified architecture: {len(names)} Rust crates, {len(node_names)} Node packages, {total_migrations} immutable migrations; historical and packaged boundaries preserved"
     )
+
+
+def check_verify_wasm_strict_json_boundary(root: Path) -> list[str]:
+    """Bloqueia chamadas diretas a serde_json::from_str/from_slice fora de #[cfg(test)] em arkhe-verify-wasm/src/ (F0.1)."""
+    wasm_src = root / "verification" / "crates" / "arkhe-verify-wasm" / "src"
+    if not wasm_src.is_dir():
+        return [
+            "verify-wasm F0.1 boundary: diretório ausente verification/crates/arkhe-verify-wasm/src"
+        ]
+
+    rs_files = sorted(wasm_src.rglob("*.rs"))
+    if not rs_files:
+        return [
+            "verify-wasm F0.1 boundary: nenhum arquivo .rs encontrado em verification/crates/arkhe-verify-wasm/src"
+        ]
+
+    cfg_test_re = re.compile(r"^#\[cfg\([^]]*\btest\b[^]]*\)\]")
+    forbidden_re = re.compile(
+        r"\bserde_json::from_(?:str|slice)\b|\buse\s+serde_json::(?:\{[^}]*\bfrom_(?:str|slice)\b[^}]*\}|from_(?:str|slice)\b)"
+    )
+
+    errors: list[str] = []
+    for file_path in rs_files:
+        rel_path = file_path.relative_to(root).as_posix()
+        pending_cfg_test = False
+        test_brace_depth = 0
+
+        for line_no, raw_line in enumerate(
+            file_path.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            code = raw_line.split("//", 1)[0]
+            trimmed = code.strip()
+
+            if test_brace_depth > 0:
+                test_brace_depth = max(0, test_brace_depth + code.count("{") - code.count("}"))
+                continue
+
+            if cfg_test_re.match(trimmed):
+                pending_cfg_test = True
+                continue
+
+            if pending_cfg_test:
+                if "{" in code:
+                    test_brace_depth = max(0, code.count("{") - code.count("}"))
+                    pending_cfg_test = False
+                    continue
+                if trimmed.endswith(";"):
+                    pending_cfg_test = False
+                    continue
+                continue
+
+            if forbidden_re.search(code):
+                errors.append(
+                    f"verify-wasm F0.1 boundary: uso direto proibido de serde_json::from_str/from_slice fora de #[cfg(test)] em {rel_path}:{line_no}"
+                )
+
+    return errors
 
 
 if __name__ == "__main__":
