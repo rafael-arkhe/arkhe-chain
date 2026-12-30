@@ -236,12 +236,19 @@ jobs:
           NODE
 
   arkhe-agi-browser-playwright:
-    name: Harness Playwright Real (Chromium MV3 + Firefox Gecko, AB-AC01..AB-AC13)
+    name: Harness Playwright Real (${{ matrix.browser }}, AB-AC01..AB-AC17)
     needs: [arkhe-agi-browser-verify]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox]
+    env:
+      ARKHE_HARNESS_BROWSERS: ${{ matrix.browser }}
+      ARKHE_HARNESS_RECEIPT_OUT: arkhe-webext-evidence/arkhe-webext-receipt-${{ matrix.browser }}.json
     steps:
       - name: Checkout do repositório
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -260,25 +267,27 @@ jobs:
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
 
-      - name: Instalar dependências bloqueadas do @arkhe/intra (Playwright)
-        run: pnpm install --frozen-lockfile --filter @arkhe/intra...
-
-      - name: Instalar navegadores Playwright (Chromium e Firefox)
-        run: pnpm --filter @arkhe/intra exec playwright install --with-deps chromium firefox
-
-      - name: Executar harness Playwright real (Chromium MV3 + Firefox Gecko, AB-AC01..AB-AC13)
-        env:
-          ARKHE_HARNESS_BROWSERS: chromium,firefox
-          ARKHE_HARNESS_RECEIPT_OUT: /tmp/arkhe-webext-receipt.json
+      - name: Instalar Playwright leve (sem compilar @arkhe/intra, @arkhe/govtech ou @arkhe/enterprise)
         run: |
           set -euo pipefail
-          node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
+          pnpm install --frozen-lockfile --filter @arkhe/preflight-ui
+          pnpm --filter @arkhe/preflight-ui exec playwright install --with-deps ${{ matrix.browser }}
 
-      - name: Publicar recibo assinado Ed25519 (AB-AC01..AB-AC25)
+      - name: Executar harness WebExtensions Playwright (${{ matrix.browser }}) e emitir recibo Ed25519
+        run: |
+          set -euo pipefail
+          mkdir -p arkhe-webext-evidence
+          node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
+          if [[ ! -s "${ARKHE_HARNESS_RECEIPT_OUT}" ]]; then
+            echo "::error::FAIL_CLOSED: recibo Ed25519 ausente em ${ARKHE_HARNESS_RECEIPT_OUT}."
+            exit 1
+          fi
+
+      - name: Publicar recibo Ed25519 como artifact (${{ matrix.browser }})
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: arkhe-agi-browser-webext-receipt-${{ github.run_attempt }}
-          path: /tmp/arkhe-webext-receipt.json
-          if-no-files-found: warn
+          name: arkhe-webext-receipt-${{ matrix.browser }}-${{ github.run_attempt }}
+          path: ${{ env.ARKHE_HARNESS_RECEIPT_OUT }}
+          if-no-files-found: error
           retention-days: 30

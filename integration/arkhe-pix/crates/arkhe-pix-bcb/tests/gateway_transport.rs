@@ -415,6 +415,49 @@ fn gateway_rejects_tampered_response_signature_and_enforces_timeouts() {
 }
 
 #[test]
+fn gateway_client_rejects_duplicate_headers_transfer_encoding_and_trailing_bytes() {
+    use arkhe_pix_bcb::{HttparseStrictCodec, StrictHttpCodec, StrictHttpError, StrictHttpLimits};
+
+    let codec = HttparseStrictCodec;
+    let limits = StrictHttpLimits::new(DEFAULT_MAX_RESPONSE_BYTES);
+
+    // 1. Duplicate header rejected.
+    let dup_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+    assert!(matches!(
+        codec.parse_response(dup_resp, limits),
+        Err(StrictHttpError::DuplicateHeader(ref h)) if h == "content-length"
+    ));
+
+    // 2. Transfer-Encoding rejected.
+    let te_resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}";
+    assert!(matches!(
+        codec.parse_response(te_resp, limits),
+        Err(StrictHttpError::UnsupportedTransferEncoding)
+    ));
+
+    // 3. Trailing bytes beyond Content-Length rejected.
+    let trailing_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}EXTRA";
+    assert!(matches!(
+        codec.parse_response(trailing_resp, limits),
+        Err(StrictHttpError::TrailingBytes)
+    ));
+
+    // 4. Missing Content-Length rejected.
+    let no_cl_resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}";
+    assert!(matches!(
+        codec.parse_response(no_cl_resp, limits),
+        Err(StrictHttpError::MissingContentLength)
+    ));
+
+    // 5. HTTP/1.0 rejected.
+    let http10_resp = b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+    assert!(matches!(
+        codec.parse_response(http10_resp, limits),
+        Err(StrictHttpError::UnsupportedHttpVersion)
+    ));
+}
+
+#[test]
 fn gateway_client_rejects_duplicate_response_headers_and_duplicate_json_keys() {
     let now = now_secs();
     let client_sk = SigningKey::from_bytes(&[71; 32]);
@@ -498,8 +541,8 @@ fn gateway_client_rejects_duplicate_response_headers_and_duplicate_json_keys() {
         .prepare_message_signing(&certpia_reg, &[7; 32], Environment::Pix, now, b"pacs.008")
         .unwrap_err();
     assert!(
-        matches!(err1, BcbError::InvalidGatewayResponse(ref msg) if msg.contains("duplicate HTTP response header")),
-        "expected duplicate HTTP response header error, got {err1:?}"
+        matches!(err1, BcbError::InvalidGatewayResponse(ref msg) if msg.contains("duplicate HTTP/1.1 header")),
+        "expected duplicate HTTP/1.1 header error, got {err1:?}"
     );
     server1.join().unwrap();
 

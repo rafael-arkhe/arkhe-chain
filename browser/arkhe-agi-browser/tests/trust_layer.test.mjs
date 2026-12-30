@@ -1282,6 +1282,14 @@ test("security_contract_spec_matches_27_capability_fields", () => {
     .split(/\r?\n/)
     .find((line) => /^\|\s*`AB-M20`\s*\|\s*`CapabilityRegistry`\s*\|/.test(line));
   assert.ok(abM20Line, "Linha da tabela §3 para AB-M20 (CapabilityRegistry) ausente na especificação.");
+  assert.ok(
+    abM20Line.includes(`${CAPABILITY_SCHEMA_FIELDS.length} campos TLV obrigatórios (ABSC-CAPABILITY-C14N-1)`),
+    `Linha AB-M20 na §3 deve declarar ${CAPABILITY_SCHEMA_FIELDS.length} campos TLV obrigatórios (ABSC-CAPABILITY-C14N-1).`,
+  );
+  assert.ok(
+    abM20Line.includes("CAPABILITY_SCHEMA_FIELDS"),
+    "§3 AB-M20 deve referenciar CAPABILITY_SCHEMA_FIELDS.",
+  );
   assert.equal(
     abM20Line.includes("17 campos"),
     false,
@@ -1291,9 +1299,5 @@ test("security_contract_spec_matches_27_capability_fields", () => {
     specContent.includes("17 campos"),
     false,
     "ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1.md não pode conter referências legadas a '17 campos'.",
-  );
-  assert.ok(
-    abM20Line.includes(`${CAPABILITY_SCHEMA_FIELDS.length} campos TLV obrigatórios (ABSC-CAPABILITY-C14N-1)`),
-    `Linha AB-M20 na §3 deve declarar ${CAPABILITY_SCHEMA_FIELDS.length} campos TLV obrigatórios (ABSC-CAPABILITY-C14N-1).`,
   );
 });

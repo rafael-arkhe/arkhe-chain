@@ -1286,6 +1286,7 @@ jobs:
               "test_validator_v3",
               "test_grover_corrected",
               "test_statevector_oracle_catalog",
+              "test_qec_513_and_s2_estimators",
               "test_variational_benchmarks",
           )
           executed_by_module = {mod: 0 for mod in required_modules}

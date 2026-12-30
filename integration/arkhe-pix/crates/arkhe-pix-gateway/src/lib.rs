@@ -10,9 +10,9 @@ use arkhe_pix_bcb::{
     sign_gateway_response, verify_gateway_request, GatewayAttestationsRequest,
     GatewayAttestationsResponse, GatewayCobLookupRequest, GatewayCobRequest,
     GatewayIcpBrasilVerifyRequest, GatewayIcpBrasilVerifyResponse, GatewayPutCobRequest,
-    GatewaySettlementRequest, SignMessageRequest, SignedMessageResponse,
-    DEFAULT_MAX_CLOCK_SKEW_SECS, HEADER_GATEWAY_KEY_ID, HEADER_NONCE, HEADER_SIGNATURE,
-    HEADER_TIMESTAMP,
+    GatewaySettlementRequest, HttparseStrictCodec, SignMessageRequest, SignedMessageResponse,
+    StrictHttpCodec, StrictHttpLimits, DEFAULT_MAX_CLOCK_SKEW_SECS, HEADER_GATEWAY_KEY_ID,
+    HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
 };
 use arkhe_pix_bcb_native::certificates::{
     NativeCertificateError, NativeCertificateRegistry, RevocationChecker,
@@ -40,15 +40,13 @@ use thiserror::Error;
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 256 * 1024;
 pub const DEFAULT_SERVER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_ATTESTATION_TTL_SECS: u64 = 900;
-/// Limite padrão de nonces ativos rastreados em `seen_nonces` antes de rejeição fail-closed.
-pub const DEFAULT_MAX_SEEN_NONCES: usize = 100_000;
+/// Teto padrão de nonces ativos mantidos em memória na janela de anti-replay.
+pub const DEFAULT_MAX_SEEN_NONCES: usize = 65_536;
 
 /// Faz parsing JSON estrito F0.1 rejeitando chaves duplicadas em qualquer profundidade
 /// via [`arkhe_verify_core::parse_json_value_no_duplicate_keys`] antes de desserializar `T`.
 pub fn parse_strict_json_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(bytes)
-        .map_err(|err| err.to_string())?;
-    serde_json::from_value(value).map_err(|err| err.to_string())
+    parse_strict_json_body(bytes)
 }
 
 #[derive(Debug, Error)]
@@ -72,9 +70,12 @@ pub struct PixGatewayConfig {
     pub max_clock_skew_secs: u64,
     pub io_timeout: Duration,
     pub attestation_ttl_secs: u64,
-    /// Capacidade máxima da tabela `seen_nonces` para proteção anti-replay com memória limitada.
+    /// Teto máximo de nonces ativos mantidos em `seen_nonces` dentro da janela de replay.
     pub max_seen_nonces: usize,
 }
+
+/// Alias canônico de configuração do servidor de gateway Pix.
+pub type GatewayServerConfig = PixGatewayConfig;
 
 impl PixGatewayConfig {
     pub fn validate(&self) -> Result<(), GatewayServerError> {
@@ -203,10 +204,12 @@ impl PixGatewayServer {
         stream: &mut S,
         now: u64,
     ) -> Result<(), GatewayServerError> {
-        let parsed = match read_http_request(stream, self.config.max_request_bytes) {
+        let parsed = match HttparseStrictCodec
+            .read_request(stream, StrictHttpLimits::new(self.config.max_request_bytes))
+        {
             Ok(req) => req,
-            Err(err_msg) => {
-                let body = error_json(&err_msg);
+            Err(err) => {
+                let body = error_json(&err.to_string());
                 let _ = write_unsigned_error(stream, 400, &body);
                 return Ok(());
             }
@@ -229,10 +232,18 @@ impl PixGatewayServer {
             }
         };
 
-        if !self.record_nonce(&nonce, now) {
-            let body = error_json("replayed gateway request nonce");
-            self.write_signed_response(stream, 401, now, &nonce, &body)?;
-            return Ok(());
+        match self.record_nonce(&nonce, now) {
+            Ok(()) => {}
+            Err(NonceRejection::Replayed) => {
+                let body = error_json("replayed gateway request nonce");
+                self.write_signed_response(stream, 401, now, &nonce, &body)?;
+                return Ok(());
+            }
+            Err(NonceRejection::CapacityExceeded) => {
+                let body = error_json("gateway nonce cache capacity exceeded");
+                self.write_signed_response(stream, 429, now, &nonce, &body)?;
+                return Ok(());
+            }
         }
 
         let (status, resp_body) = if parsed.method != "POST" {
@@ -244,21 +255,21 @@ impl PixGatewayServer {
         self.write_signed_response(stream, status, now, &nonce, &resp_body)
     }
 
-    fn record_nonce(&self, nonce: &str, now: u64) -> bool {
+    fn record_nonce(&self, nonce: &str, now: u64) -> Result<(), NonceRejection> {
         let Ok(mut map) = self.seen_nonces.lock() else {
-            return false;
+            return Err(NonceRejection::CapacityExceeded);
         };
         let window = self.config.max_clock_skew_secs.saturating_mul(2).max(60);
         let cutoff = now.saturating_sub(window);
         map.retain(|_, ts| *ts >= cutoff);
         if map.contains_key(nonce) {
-            return false;
+            return Err(NonceRejection::Replayed);
         }
         if map.len() >= self.config.max_seen_nonces {
-            return false;
+            return Err(NonceRejection::CapacityExceeded);
         }
         map.insert(nonce.to_owned(), now);
-        true
+        Ok(())
     }
 
     fn dispatch_post(&self, path: &str, body: &[u8], now: u64) -> (u16, Vec<u8>) {
@@ -275,7 +286,7 @@ impl PixGatewayServer {
     }
 
     fn handle_sign(&self, body: &[u8], now: u64) -> (u16, Vec<u8>) {
-        let req: SignMessageRequest = match parse_strict_json_slice(body) {
+        let req: SignMessageRequest = match parse_strict_json_body(body) {
             Ok(v) => v,
             Err(err) => {
                 return (
@@ -311,7 +322,7 @@ impl PixGatewayServer {
     }
 
     fn handle_create_cob(&self, body: &[u8], now: u64) -> (u16, Vec<u8>) {
-        let req: GatewayCobRequest = match parse_strict_json_slice(body) {
+        let req: GatewayCobRequest = match parse_strict_json_body(body) {
             Ok(v) => v,
             Err(err) => {
                 return (
@@ -334,7 +345,7 @@ impl PixGatewayServer {
     }
 
     fn handle_put_cob(&self, body: &[u8], now: u64) -> (u16, Vec<u8>) {
-        let req: GatewayPutCobRequest = match parse_strict_json_slice(body) {
+        let req: GatewayPutCobRequest = match parse_strict_json_body(body) {
             Ok(v) => v,
             Err(err) => {
                 return (
@@ -361,7 +372,7 @@ impl PixGatewayServer {
     }
 
     fn handle_get_cob(&self, body: &[u8], now: u64) -> (u16, Vec<u8>) {
-        let req: GatewayCobLookupRequest = match parse_strict_json_slice(body) {
+        let req: GatewayCobLookupRequest = match parse_strict_json_body(body) {
             Ok(v) => v,
             Err(err) => {
                 return (
@@ -384,7 +395,7 @@ impl PixGatewayServer {
     }
 
     fn handle_get_settlement(&self, body: &[u8], now: u64) -> (u16, Vec<u8>) {
-        let req: GatewaySettlementRequest = match parse_strict_json_slice(body) {
+        let req: GatewaySettlementRequest = match parse_strict_json_body(body) {
             Ok(v) => v,
             Err(err) => {
                 return (
@@ -410,7 +421,7 @@ impl PixGatewayServer {
     }
 
     fn handle_attestations(&self, body: &[u8], now: u64) -> (u16, Vec<u8>) {
-        let req: GatewayAttestationsRequest = match parse_strict_json_slice(body) {
+        let req: GatewayAttestationsRequest = match parse_strict_json_body(body) {
             Ok(v) => v,
             Err(err) => {
                 return (
@@ -468,7 +479,7 @@ impl PixGatewayServer {
     }
 
     fn handle_verify_icp_brasil(&self, body: &[u8], now: u64) -> (u16, Vec<u8>) {
-        let req: GatewayIcpBrasilVerifyRequest = match parse_strict_json_slice(body) {
+        let req: GatewayIcpBrasilVerifyRequest = match parse_strict_json_body(body) {
             Ok(v) => v,
             Err(err) => {
                 return (
@@ -660,6 +671,7 @@ fn status_reason(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Error",
@@ -685,121 +697,17 @@ fn write_unsigned_error<S: Write>(
     stream.flush()
 }
 
-struct ParsedHttpRequest {
-    method: String,
-    path: String,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NonceRejection {
+    Replayed,
+    CapacityExceeded,
 }
 
-/// Lê e valida fail-closed uma requisição HTTP/1.1.
-///
-/// Contrato de erro: rejeita cabeçalhos duplicados, tokens extras na request-line após a versão
-/// HTTP, `Transfer-Encoding` e qualquer divergência `body.len() != content_length`.
-fn read_http_request<S: Read>(
-    stream: &mut S,
-    max_body_bytes: usize,
-) -> Result<ParsedHttpRequest, String> {
-    let max_header_bytes = 16 * 1024;
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
-
-    let header_end = loop {
-        let n = stream
-            .read(&mut tmp)
-            .map_err(|err| format!("read request headers: {err}"))?;
-        if n == 0 {
-            return Err("unexpected EOF before HTTP header terminator".into());
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        if buf.len() > max_header_bytes {
-            return Err("HTTP request headers exceeded maximum size".into());
-        }
-    };
-
-    let head = std::str::from_utf8(&buf[..header_end])
-        .map_err(|_| "non-UTF-8 HTTP request headers".to_owned())?;
-    let mut lines = head.split("\r\n");
-    let req_line = lines
-        .next()
-        .ok_or_else(|| "missing HTTP request line".to_owned())?;
-    let mut parts = req_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or_else(|| "missing HTTP method".to_owned())?
-        .to_owned();
-    let path = parts
-        .next()
-        .ok_or_else(|| "missing HTTP path".to_owned())?
-        .to_owned();
-    let version = parts
-        .next()
-        .ok_or_else(|| "missing HTTP version".to_owned())?;
-    if parts.next().is_some() {
-        return Err("malformed HTTP request line: unexpected trailing tokens".into());
-    }
-    if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        return Err("unsupported HTTP version".into());
-    }
-
-    let mut headers = HashMap::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let (k, v) = line
-            .split_once(':')
-            .ok_or_else(|| "malformed HTTP header".to_owned())?;
-        let name = k.trim().to_ascii_lowercase();
-        if name.is_empty() {
-            return Err("empty HTTP header name".into());
-        }
-        if headers.contains_key(&name) {
-            return Err(format!("duplicate HTTP header: {name}"));
-        }
-        headers.insert(name, v.trim().to_owned());
-    }
-
-    if headers.contains_key("transfer-encoding") {
-        return Err("chunked transfer-encoding is not supported".into());
-    }
-
-    let content_length: usize = headers
-        .get("content-length")
-        .ok_or_else(|| "missing Content-Length header".to_owned())?
-        .parse()
-        .map_err(|_| "invalid Content-Length header".to_owned())?;
-    if content_length > max_body_bytes {
-        return Err("request body exceeds maximum allowed size".into());
-    }
-
-    let mut body = buf[header_end + 4..].to_vec();
-    if body.len() > content_length {
-        return Err("request body length exceeds Content-Length".into());
-    }
-    while body.len() < content_length {
-        let n = stream
-            .read(&mut tmp)
-            .map_err(|err| format!("read request body: {err}"))?;
-        if n == 0 {
-            return Err("unexpected EOF in request body".into());
-        }
-        if body.len().saturating_add(n) > content_length {
-            return Err("request body length exceeds Content-Length".into());
-        }
-        body.extend_from_slice(&tmp[..n]);
-    }
-    if body.len() != content_length {
-        return Err("request body length does not match Content-Length".into());
-    }
-
-    Ok(ParsedHttpRequest {
-        method,
-        path,
-        headers,
-        body,
-    })
+/// Decodifica um corpo JSON sob a camada F0.1 estrita, rejeitando chaves duplicadas
+/// em qualquer profundidade via [`arkhe_verify_core::parse_json_value_no_duplicate_keys`]
+/// antes de desserializar `T`.
+pub fn parse_strict_json_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, String> {
+    let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(body)
+        .map_err(|err| err.to_string())?;
+    serde_json::from_value(value).map_err(|err| err.to_string())
 }

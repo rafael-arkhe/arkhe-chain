@@ -3831,5 +3831,9 @@ mod tests {
             matches!(err, crate::StrictJsonParseError::DuplicateKey(_)),
             "esperava StrictJsonParseError::DuplicateKey, obtido: {err:?}"
         );
+        assert!(
+            err.to_string().contains("duplicate JSON object key"),
+            "esperava erro de chave duplicada em EvaluationContext, obtido: {err}"
+        );
     }
 }

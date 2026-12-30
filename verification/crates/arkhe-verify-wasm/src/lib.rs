@@ -581,7 +581,9 @@ mod js_bindings {
         {
             return false;
         }
-        let Ok(trust_entries) = serde_json::from_str::<Vec<String>>(trust_root_json) else {
+        let Ok(trust_entries) =
+            arkhe_verify_core::from_json_str_strict::<Vec<String>>(trust_root_json)
+        else {
             return false;
         };
         let mut trusted = false;
@@ -659,7 +661,9 @@ mod js_bindings {
     /// Contrato alinhado a `arkhe/safe-core-monorepo/crates/arkhe-verify-wasm/src/wasm.rs`.
     #[wasm_bindgen]
     pub fn mmr_root_hex(leaves_hex_json: &str) -> String {
-        let Ok(leaves_hex) = serde_json::from_str::<Vec<String>>(leaves_hex_json) else {
+        let Ok(leaves_hex) =
+            arkhe_verify_core::from_json_str_strict::<Vec<String>>(leaves_hex_json)
+        else {
             return String::new();
         };
         let mut leaves = Vec::with_capacity(leaves_hex.len());
@@ -1632,10 +1636,11 @@ mod absence_tests {
     #[test]
     fn wasm_entrypoints_reject_duplicate_json_keys_and_unknown_eval_context_fields() {
         use super::js_bindings::{
-            compile_solana_swap_inner, evaluate_solana_swap_message_v0_inner,
-            verify_gov_lifecycle_inner, verify_gov_synthetic_inner, verify_mmr_consistency,
-            verify_mmr_consistency_v2, verify_mmr_consistency_v2_bytes_inner, verify_mmr_inclusion,
-            verify_mmr_inclusion_v2, verify_mmr_inner,
+            absence_check, compile_solana_swap_inner, evaluate_solana_swap_message_v0_inner,
+            mmr_root_hex, verify_gov_lifecycle_inner, verify_gov_synthetic_inner, verify_ml_dsa_65,
+            verify_mmr_consistency, verify_mmr_consistency_v2,
+            verify_mmr_consistency_v2_bytes_inner, verify_mmr_inclusion, verify_mmr_inclusion_v2,
+            verify_mmr_inner,
         };
         use arkhe_verify_core::gov::{checkpoint_payload, credential_digest, evidence_leaf};
         use arkhe_verify_core::gov_lifecycle::{
@@ -1753,6 +1758,16 @@ mod absence_tests {
             !verify_mmr_consistency_v2(&old_root_hex, &new_root_hex, &dup_cons_json),
             "verify_mmr_consistency_v2 deve rejeitar chave duplicada"
         );
+
+        // mmr_root_hex e verify_ml_dsa_65 rejeitam objetos maliciosos com chaves duplicadas.
+        assert!(!mmr_root_hex(&serde_json::json!([leaf2_hex]).to_string()).is_empty());
+        assert!(mmr_root_hex(r#"{"a":"00","a":"01"}"#).is_empty());
+        assert!(!verify_ml_dsa_65(
+            b"msg",
+            &[0u8; 32],
+            "00",
+            r#"{"k":"00","k":"01"}"#
+        ));
 
         // 7. verify_gov_synthetic_inner
         let cred = b"synthetic-cin-credential-payload";
