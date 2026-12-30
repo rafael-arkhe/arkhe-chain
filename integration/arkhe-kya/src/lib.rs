@@ -103,8 +103,9 @@ pub fn verify(passport_json: &str, context_json: &str) -> Result<serde_json::Val
     if passport_json.len() > 32768 || context_json.len() > 4096 {
         return Err("INPUT_TOO_LARGE".into());
     }
-    let p: Passport = serde_json::from_str(passport_json).map_err(|_| "INVALID_PASSPORT")?;
-    let c: Context = serde_json::from_str(context_json).map_err(|_| "INVALID_CONTEXT")?;
+    let p: Passport =
+        canonical::parse_strict_json(passport_json).map_err(|_| "INVALID_PASSPORT")?;
+    let c: Context = canonical::parse_strict_json(context_json).map_err(|_| "INVALID_CONTEXT")?;
     let m = &p.mandate;
     let r = &p.record;
     if m.profile != PROFILE || r.profile != PROFILE || m.label != LABEL || r.label != LABEL {

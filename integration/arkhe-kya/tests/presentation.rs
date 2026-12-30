@@ -24,4 +24,12 @@ fn container_preserves_signed_receipt_but_rejects_embedded_trust_and_declaration
         1
     ))
     .is_err());
+    assert_eq!(
+        Presentation::parse(&format!("\u{FEFF}{json}")).unwrap_err(),
+        "PRESENTATION_INVALID"
+    );
+    assert_eq!(
+        Presentation::parse(&format!("{json} {{}}")).unwrap_err(),
+        "PRESENTATION_INVALID"
+    );
 }

@@ -24,15 +24,16 @@ pub fn verify_with_status(
     if status_json.len() > 100_000 {
         return failure("STATUS_INPUT_TOO_LARGE");
     }
-    let Ok(envelope) = serde_json::from_str::<StatusEnvelope>(status_json) else {
+    let Ok(envelope) = crate::canonical::parse_strict_json::<StatusEnvelope>(status_json) else {
         return failure("STATUS_INPUT_INVALID");
     };
     if envelope.binding.status_purpose != required_purpose {
         return failure("STATUS_PURPOSE_POLICY_MISMATCH");
     }
     // Both values were parsed and checked already by the base verifier.
-    let p: Passport = serde_json::from_str(passport_json).expect("validated passport");
-    let c: Context = serde_json::from_str(context_json).expect("validated context");
+    let p: Passport =
+        crate::canonical::parse_strict_json(passport_json).expect("validated passport");
+    let c: Context = crate::canonical::parse_strict_json(context_json).expect("validated context");
     let trust = StatusTrust {
         trusted_issuer: c.trusted_principal_did,
         expected_passport_digest: match passport_digest(&p) {

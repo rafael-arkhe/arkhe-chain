@@ -1287,6 +1287,7 @@ dependencies = [
  "hex",
  "serde",
  "serde_jcs",
+ "serde_json",
 ]
 
 [[package]]
