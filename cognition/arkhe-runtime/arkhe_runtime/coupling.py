@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from arkhe_runtime.f01_jcs_core import require_strict_non_neg_int
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.perception import l2_normalize
 
@@ -84,6 +85,8 @@ def measure_connection_actions(steps_per_anchor: int = 120, seed: int = 0) -> di
     correction nudges the code by the current linear residual. Both are
     counterfactuals on the baseline state.
     """
+    steps_per_anchor = require_strict_non_neg_int(steps_per_anchor, "steps_per_anchor")
+    seed = require_strict_non_neg_int(seed, "seed")
     rng = np.random.RandomState(seed)
     cycle = AgenticCognitiveCycle(
         require_authority_token=False,

@@ -17,8 +17,9 @@ pub use libp2p_core::Multiaddr;
 pub use libp2p_identity::{Keypair as Libp2pKeypair, PeerId};
 pub use p4_distributed::KuboLotusP4Backend;
 pub use privacy_overlay::{
-    OverlayError, OverlayHealth, OverlayProbe, PrivacyMode, PrivacyOverlayEnforcer,
-    PrivacyOverlayPolicy, SidecarOverlayHealth, SidecarOverlayProbe,
+    spawn_overlay_watchdog, OverlayError, OverlayHealth, OverlayProbe, OverlayWatchdog,
+    PrivacyMode, PrivacyOverlayEnforcer, PrivacyOverlayPolicy, SidecarOverlayHealth,
+    SidecarOverlayProbe, DEFAULT_OVERLAY_WATCHDOG_SECS,
 };
 pub use storage::{DistributedP4Backend, P4DistributedConfig, P4StorageMode};
 pub use transport_route::{P2TransportPolicy, TransportAntiDowngradePolicy, TransportRoute};
