@@ -235,8 +235,8 @@ jobs:
           );
           NODE
 
-  playwright-webext-harness:
-    name: Playwright WebExtensions Harness (${{ matrix.browser }})
+  arkhe-agi-browser-playwright:
+    name: Harness Playwright Real (${{ matrix.browser }}, AB-AC01..AB-AC17)
     needs: [arkhe-agi-browser-verify]
     runs-on: ubuntu-latest
     timeout-minutes: 15

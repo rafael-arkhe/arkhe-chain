@@ -54,6 +54,7 @@ export const HARNESS_REJECTION_CODES = Object.freeze({
   UNVERIFIED_EXTENSION_LOAD: "FAIL_CLOSED:UNVERIFIED_EXTENSION_LOAD",
   UNVERIFIED_ACCEPTANCE_CRITERIA: "FAIL_CLOSED:UNVERIFIED_ACCEPTANCE_CRITERIA",
   INCOMPLETE_CHROMIUM_EVIDENCE: "FAIL_CLOSED:INCOMPLETE_CHROMIUM_EVIDENCE",
+  UNVERIFIED_EXTENSION_LOAD: "FAIL_CLOSED:UNVERIFIED_EXTENSION_LOAD",
   EVIDENCE_HASH_MISMATCH: "FAIL_CLOSED:EVIDENCE_HASH_MISMATCH",
   INVALID_SIGNATURE: "FAIL_CLOSED:INVALID_SIGNATURE",
   INVALID_RECEIPT_SCHEMA: "FAIL_CLOSED:INVALID_RECEIPT_SCHEMA",
@@ -277,9 +278,11 @@ export const HARNESS_EVIDENCE_SCHEMA = Object.freeze({
     "artifact_bundle_sha256",
     "extension_loaded",
     "extension_evidence",
+    "extension_runtime_id",
     "fixtures",
     "all_fixtures_passed",
   ]),
+  extension_loaded_requires_runtime_id: true,
   required_extension_evidence_fields: Object.freeze([
     "extension_id",
     "manifest_version",
@@ -3235,6 +3238,7 @@ async function runChromiumHarness({
       artifact_bundle_sha256: chromiumArtifact.bundle_sha256,
       extension_loaded: true,
       extension_evidence: extensionEvidence,
+      extension_runtime_id: extensionId,
       chromium_mv3_runtime: chromiumMv3Runtime,
       ab_ac16_tlv27_webcrypto: abAc16Evidence,
       ab_ac17_sw_crash_recovery: abAc17Evidence,
@@ -3344,6 +3348,9 @@ export async function runFirefoxHarness({
 
     const extensionLoaded = rdpMount.loaded === true;
     const extensionEvidence = extensionLoaded ? rdpMount.evidence : null;
+    const extensionRuntimeId = extensionLoaded
+      ? extensionEvidence.extension_id
+      : null;
     validateExtensionEvidence("firefox", extensionLoaded, extensionEvidence);
 
     return {
@@ -3354,6 +3361,7 @@ export async function runFirefoxHarness({
       artifact_bundle_sha256: firefoxArtifact.bundle_sha256,
       extension_loaded: extensionLoaded,
       extension_evidence: extensionEvidence,
+      extension_runtime_id: extensionRuntimeId,
       ab_ac16_tlv27_webcrypto: abAc16Evidence,
       fixtures: fixtureRun.fixtures,
       all_fixtures_passed: fixtureRun.all_fixtures_passed,
@@ -3678,6 +3686,66 @@ export function buildAcceptanceCriteriaResults(
 }
 
 /**
+ * Valida fail-closed o contrato `CTRL-BASE-001` de carregamento de extensão em um `browser_run`:
+ * `extension_loaded === true` exige `extension_runtime_id` não-vazio verificado em runtime;
+ * `extension_loaded === false` exige `extension_runtime_id === null`.
+ * @param {string} browserName
+ * @param {object} run
+ * @returns {object}
+ */
+export function validateBrowserRunExtensionEvidence(browserName, run) {
+  if (!isPlainObject(run)) {
+    throw new HarnessEvidenceError(
+      `FAIL_CLOSED: execução de ${browserName} ausente ou inválida em browser_runs.`,
+      HARNESS_REJECTION_CODES.INVALID_RECEIPT_SCHEMA,
+    );
+  }
+
+  if (typeof run.extension_loaded !== "boolean") {
+    throw new HarnessEvidenceError(
+      `FAIL_CLOSED: ${browserName} deve declarar extension_loaded como booleano.`,
+      HARNESS_REJECTION_CODES.INVALID_RECEIPT_SCHEMA,
+    );
+  }
+
+  const runtimeId = run.extension_runtime_id;
+  const hasNonEmptyRuntimeId =
+    typeof runtimeId === "string" && runtimeId.trim().length > 0;
+
+  if (run.extension_loaded === true) {
+    if (!hasNonEmptyRuntimeId) {
+      throw new HarnessEvidenceError(
+        `FAIL_CLOSED: ${browserName} declarou extension_loaded=true sem extension_runtime_id não-vazio verificado em runtime (CTRL-BASE-001).`,
+        HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+      );
+    }
+    if (
+      browserName === "chromium" &&
+      isPlainObject(run.chromium_mv3_runtime) &&
+      typeof run.chromium_mv3_runtime.extension_id === "string" &&
+      run.chromium_mv3_runtime.extension_id !== runtimeId
+    ) {
+      throw new HarnessEvidenceError(
+        "FAIL_CLOSED: extension_runtime_id de chromium diverge de chromium_mv3_runtime.extension_id.",
+        HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+      );
+    }
+  } else if (runtimeId !== null) {
+    throw new HarnessEvidenceError(
+      `FAIL_CLOSED: ${browserName} com extension_loaded=false deve declarar extension_runtime_id=null.`,
+      HARNESS_REJECTION_CODES.INVALID_RECEIPT_SCHEMA,
+    );
+  }
+
+  return deepFreeze({
+    valid: true,
+    browser: browserName,
+    extension_loaded: run.extension_loaded,
+    extension_runtime_id: runtimeId,
+  });
+}
+
+/**
  * Emite recibo assinado (Ed25519 + SHA-256) promovendo EXCLUSIVAMENTE os navegadores
  * efetivamente executados para `TESTED`, mantendo Edge e Opera em `SUPPORTED_BY_DOCUMENTATION`.
  * @param {object} params
@@ -3722,6 +3790,7 @@ export function issueSignedBrowserEvidenceReceipt(params) {
       run.extension_loaded,
       run.extension_evidence,
     );
+    validateBrowserRunExtensionEvidence(browserName, run);
   }
 
   const matrix = {};
@@ -3907,6 +3976,7 @@ export function verifySignedBrowserEvidenceReceipt(receipt) {
         run.extension_loaded,
         run.extension_evidence,
       );
+      validateBrowserRunExtensionEvidence(browserName, run);
     }
 
     if (status === BROWSER_COMPATIBILITY_STATUS.TESTED) {

@@ -3,9 +3,11 @@
  * do Arkhe AGI Browser:
  *   browser/arkhe-agi-browser/playwright_webext_harness.mjs
  *
- * Segregada do glob Node puro (`*.test.mjs`) para execução exclusiva no job
- * `playwright-e2e` de `.github/workflows/ci.yml`. Os testes unitários de contrato
- * sem browser residem em `playwright_webext_harness_contract.test.mjs`.
+ * Segregada do glob Node puro (`*.test.mjs`) para execução dedicada no job
+ * `arkhe-agi-browser-playwright` de `.github/workflows/arkhe-agi-browser.yml`
+ * (e execução complementar em `playwright-e2e` de `.github/workflows/ci.yml`).
+ * Os testes unitários de contrato sem browser residem em
+ * `playwright_webext_harness_contract.test.mjs`.
  *
  * Execução:
  *   node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
@@ -67,13 +69,30 @@ test(
         assert.ok(run, `Execução de ${browserName} deve constar em browser_runs`);
         assert.equal(run.all_fixtures_passed, true);
         assert.equal(typeof run.extension_loaded, "boolean");
+        if (browserName === "chromium") {
+          assert.equal(run.extension_loaded, true);
+        }
         if (run.extension_loaded) {
-          assert.ok(run.extension_evidence, `extension_evidence obrigatório quando extension_loaded=true (${browserName})`);
+          assert.ok(
+            run.extension_evidence,
+            `extension_evidence obrigatório quando extension_loaded=true (${browserName})`,
+          );
           assert.equal(run.extension_evidence.verified_in_runtime, true);
           assert.equal(run.extension_evidence.manifest_version, 3);
-          assert.ok(typeof run.extension_evidence.extension_id === "string" && run.extension_evidence.extension_id.length > 0);
+          assert.ok(
+            typeof run.extension_evidence.extension_id === "string" &&
+              run.extension_evidence.extension_id.length > 0,
+          );
+          assert.equal(
+            run.extension_runtime_id,
+            run.extension_evidence.extension_id,
+          );
+          if (browserName === "chromium") {
+            assert.match(run.extension_runtime_id, /^[a-p]{32}$/);
+          }
         } else {
           assert.equal(run.extension_evidence, null);
+          assert.equal(run.extension_runtime_id, null);
         }
         assert.match(run.browser_runtime_fingerprint, /^[a-f0-9]{64}$/);
 

@@ -39,6 +39,7 @@ import {
   resolveValidatedCompatibilityStatus,
   validateChromiumMv3RuntimeEvidence,
   validateExtensionEvidence,
+  validateBrowserRunExtensionEvidence,
   validateAbAc16Evidence,
   validateAbAc17Evidence,
   issueSignedBrowserEvidenceReceipt,
@@ -120,6 +121,7 @@ function buildSampleAbAc17Evidence(overrides = {}) {
 }
 
 function buildSampleBrowserRun(browserName, overrides = {}) {
+  const sampleEvidence = buildSampleExtensionEvidence(browserName);
   return {
     browser: browserName,
     engine: browserName === "firefox" ? "gecko" : "chromium",
@@ -130,7 +132,8 @@ function buildSampleBrowserRun(browserName, overrides = {}) {
     },
     artifact_bundle_sha256: SAMPLE_BUNDLE_HASH,
     extension_loaded: true,
-    extension_evidence: buildSampleExtensionEvidence(browserName),
+    extension_evidence: sampleEvidence,
+    extension_runtime_id: sampleEvidence.extension_id,
     ...(browserName === "chromium"
       ? { chromium_mv3_runtime: buildSampleChromiumMv3Runtime() }
       : {}),
@@ -711,11 +714,21 @@ test("10. Consumidor AB-AC01..AB-AC25: recibo distingue estritamente VERIFIED_IN
 });
 
 test("firefox_without_loaded_extension_cannot_emit_extension_loaded_true", async () => {
-  // Schema deve exigir extension_evidence em required_browser_run_fields
+  // Schema deve exigir extension_evidence e extension_runtime_id em required_browser_run_fields
   assert.ok(
     HARNESS_EVIDENCE_SCHEMA.required_browser_run_fields.includes(
       "extension_evidence",
     ),
+  );
+  assert.ok(
+    HARNESS_EVIDENCE_SCHEMA.required_browser_run_fields.includes(
+      "extension_runtime_id",
+    ),
+    "HARNESS_EVIDENCE_SCHEMA deve exigir extension_runtime_id em browser_runs",
+  );
+  assert.equal(
+    HARNESS_EVIDENCE_SCHEMA.extension_loaded_requires_runtime_id,
+    true,
   );
   assert.deepEqual(
     HARNESS_EVIDENCE_SCHEMA.required_extension_evidence_fields,
@@ -759,7 +772,7 @@ test("firefox_without_loaded_extension_cannot_emit_extension_loaded_true", async
     );
   }
 
-  // Negativo 3: issueSignedBrowserEvidenceReceipt rejeita Firefox com extension_loaded: true sem evidência
+  // Negativo 3: issueSignedBrowserEvidenceReceipt rejeita Firefox com extension_loaded: true sem evidência ou sem extension_runtime_id
   assert.throws(
     () =>
       issueSignedBrowserEvidenceReceipt({
@@ -776,8 +789,42 @@ test("firefox_without_loaded_extension_cannot_emit_extension_loaded_true", async
       err.code === HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
   );
 
-  // Negativo 4 (consumidor direto de runFirefoxHarness): sem servidor RDP/extensão montada,
-  // runFirefoxHarness NUNCA pode emitir extension_loaded: true (deve emitir false e extension_evidence: null).
+  for (const invalidRuntimeId of [null, undefined, "", "   "]) {
+    const forgedFirefoxRun = buildSampleBrowserRun("firefox", {
+      extension_loaded: true,
+      extension_runtime_id: invalidRuntimeId,
+    });
+    assert.throws(
+      () =>
+        issueSignedBrowserEvidenceReceipt({
+          browserRuns: { firefox: forgedFirefoxRun },
+          verifiedAt: "2026-12-30T00:00:00.000Z",
+        }),
+      (err) =>
+        err instanceof HarnessEvidenceError &&
+        err.code === HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+      `Firefox com extension_loaded=true e extension_runtime_id=${JSON.stringify(invalidRuntimeId)} deve falhar fechado`,
+    );
+  }
+
+  // Negativo 4: inconsistência extension_loaded=false com extension_runtime_id preenchido falha fechado
+  assert.throws(
+    () =>
+      validateBrowserRunExtensionEvidence(
+        "firefox",
+        buildSampleBrowserRun("firefox", {
+          extension_loaded: false,
+          extension_evidence: null,
+          extension_runtime_id: "arkhe-agi-browser@arkhe.network",
+        }),
+      ),
+    (err) =>
+      err instanceof HarnessEvidenceError &&
+      err.code === HARNESS_REJECTION_CODES.INVALID_RECEIPT_SCHEMA,
+  );
+
+  // Negativo 5 (consumidor direto de runFirefoxHarness): sem servidor RDP/extensão montada,
+  // runFirefoxHarness NUNCA pode emitir extension_loaded: true (deve emitir false, extension_runtime_id: null e extension_evidence: null).
   const buildDir = mkdtempSync(path.join(os.tmpdir(), "arkhe-ff-noext-"));
   try {
     const packaged = await packageWebExtArtifacts({ buildDir });
@@ -850,48 +897,32 @@ test("firefox_without_loaded_extension_cannot_emit_extension_loaded_true", async
       close: async () => {},
     });
 
+    // Segundo contexto isolado (agente) não possui cookies
+    let ctxIdx = 0;
     const stubFirefox = {
       launch: async () => ({
         version: () => "135.0-stub",
-        newContext: async () => ({
-          newPage: async () => makeFakePage(),
-          cookies: async () => [
-            {
-              name: "arkhe_secret_session",
-              httpOnly: true,
-              value: "TOP_SECRET_HTTPONLY_TOKEN_987654",
-            },
-          ],
-          close: async () => {},
-        }),
+        newContext: async () => {
+          const isUserCtx = ctxIdx === 0;
+          ctxIdx += 1;
+          return {
+            newPage: async () => makeFakePage(),
+            cookies: async () =>
+              isUserCtx
+                ? [
+                    {
+                      name: "arkhe_secret_session",
+                      httpOnly: true,
+                      value: "TOP_SECRET_HTTPONLY_TOKEN_987654",
+                    },
+                  ]
+                : [],
+            close: async () => {},
+          };
+        },
         close: async () => {},
       }),
     };
-
-    // Segundo contexto isolado (agente) não possui cookies
-    let ctxIdx = 0;
-    stubFirefox.launch = async () => ({
-      version: () => "135.0-stub",
-      newContext: async () => {
-        const isUserCtx = ctxIdx === 0;
-        ctxIdx += 1;
-        return {
-          newPage: async () => makeFakePage(),
-          cookies: async () =>
-            isUserCtx
-              ? [
-                  {
-                    name: "arkhe_secret_session",
-                    httpOnly: true,
-                    value: "TOP_SECRET_HTTPONLY_TOKEN_987654",
-                  },
-                ]
-              : [],
-          close: async () => {},
-        };
-      },
-      close: async () => {},
-    });
 
     const fakeFixtureServer = {
       originA,
@@ -919,6 +950,7 @@ test("firefox_without_loaded_extension_cannot_emit_extension_loaded_true", async
       "runFirefoxHarness sem extensão montada no perfil Gecko NUNCA pode emitir extension_loaded: true",
     );
     assert.equal(ffRun.extension_evidence, null);
+    assert.equal(ffRun.extension_runtime_id, null);
     assert.equal(ffRun.all_fixtures_passed, true);
     assert.equal(ffRun.ab_ac16_tlv27_webcrypto.passed, true);
 
@@ -938,6 +970,26 @@ test("firefox_without_loaded_extension_cannot_emit_extension_loaded_true", async
     assert.equal(
       unmountedReceipt.acceptance_criteria_results["AB-AC16"].status,
       ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
+    );
+
+    // Negativo 6: recibo legítimo adulterado para Firefox extension_loaded=true sem runtime_id/evidência falha fechado na verificação
+    const forgedVerifyReceipt = {
+      ...unmountedReceipt,
+      browser_runs: {
+        ...unmountedReceipt.browser_runs,
+        firefox: {
+          ...unmountedReceipt.browser_runs.firefox,
+          extension_loaded: true,
+          extension_evidence: null,
+          extension_runtime_id: null,
+        },
+      },
+    };
+    assert.throws(
+      () => verifySignedBrowserEvidenceReceipt(forgedVerifyReceipt),
+      (err) =>
+        err instanceof HarnessEvidenceError &&
+        err.code === HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
     );
   } finally {
     rmSync(buildDir, { recursive: true, force: true });
