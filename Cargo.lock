@@ -1802,7 +1802,7 @@ dependencies = [
  "cryptoki",
  "der 0.7.10",
  "hex",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "p256",
  "p384",
  "rand_core 0.6.4",
@@ -2156,7 +2156,7 @@ dependencies = [
  "chrono",
  "ed25519-dalek",
  "hex",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -4532,7 +4532,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.10",
+ "syn 1.0.109",
 ]
 
 [[package]]
