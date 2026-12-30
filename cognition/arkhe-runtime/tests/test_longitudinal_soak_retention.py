@@ -986,3 +986,144 @@ def test_longitudinal_soak_digests_enforce_f01_nfc_jcs_fail_closed(tmp_path: Pat
     with pytest.raises(ExperimentContractError) as exc_state_surr:
         state_surrogate.compute_state_digest()
     assert exc_state_surr.value.reason == "invalid_jcs_utf8_string"
+
+
+def test_soak_manifest_sign_and_verify_reject_non_strict_hex(tmp_path: Path) -> None:
+    """Fail-closed: SoakManifestState.sign() e verify() rejeitam hex com whitespace, maiúsculas ou tamanho inválido."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+
+    base_state = SoakManifestState(
+        contract_id="soak-strict-hex-contract",
+        contract_digest=_hex64("1"),
+        manifest_digest=manifest.artifact_digest(),
+        checkpoint_db_path=str(tmp_path / "strict_hex.sqlite3"),
+    )
+
+    bad_privkeys = (
+        eval_priv.upper(),
+        f" {eval_priv} ",
+        f"{eval_priv}\n",
+        f"{eval_priv[:32]} {eval_priv[32:]}",
+        "aa" + (" " * 60) + "bb",
+        eval_priv[:-2],
+    )
+    for bad_priv in bad_privkeys:
+        with pytest.raises(LongitudinalSoakError) as exc_sign:
+            base_state.sign(bad_priv)
+        assert exc_sign.value.reason == "invalid_soak_manifest_signing_key"
+
+    signed = base_state.sign(eval_priv)
+    signed.verify(key_registry=registry)
+
+    bad_sigs = (
+        signed.signature_hex.upper(),
+        f" {signed.signature_hex} ",
+        f"{signed.signature_hex}\n",
+        f"{signed.signature_hex[:64]} {signed.signature_hex[64:]}",
+        "aa" + (" " * 124) + "bb",
+    )
+    for bad_sig in bad_sigs:
+        tampered_sig = SoakManifestState(
+            contract_id=signed.contract_id,
+            contract_digest=signed.contract_digest,
+            manifest_digest=signed.manifest_digest,
+            checkpoint_db_path=signed.checkpoint_db_path,
+            evaluator_key_id=signed.evaluator_key_id,
+            evaluator_public_key_hex=signed.evaluator_public_key_hex,
+            signature_hex=bad_sig,
+            state_digest=signed.state_digest,
+            global_agi_validated=False,
+            schema_version=signed.schema_version,
+        )
+        with pytest.raises(LongitudinalSoakError) as exc_sig:
+            tampered_sig.verify(key_registry=registry)
+        assert exc_sig.value.reason == "invalid_soak_manifest_signature"
+
+    bad_pubs = (
+        signed.evaluator_public_key_hex.upper(),
+        f" {signed.evaluator_public_key_hex} ",
+        f"{signed.evaluator_public_key_hex}\n",
+        f"{signed.evaluator_public_key_hex[:32]} {signed.evaluator_public_key_hex[32:]}",
+        "aa" + (" " * 60) + "bb",
+    )
+    for bad_pub in bad_pubs:
+        tampered_pub = SoakManifestState(
+            contract_id=signed.contract_id,
+            contract_digest=signed.contract_digest,
+            manifest_digest=signed.manifest_digest,
+            checkpoint_db_path=signed.checkpoint_db_path,
+            evaluator_key_id=signed.evaluator_key_id,
+            evaluator_public_key_hex=bad_pub,
+            signature_hex=signed.signature_hex,
+            state_digest=signed.state_digest,
+            global_agi_validated=False,
+            schema_version=signed.schema_version,
+        )
+        with pytest.raises(LongitudinalSoakError) as exc_pub:
+            tampered_pub.verify(key_registry=registry)
+        assert exc_pub.value.reason in (
+            "invalid_soak_manifest_signature",
+            "soak_manifest_digest_mismatch",
+        )
+
+    bad_digests = (
+        signed.state_digest.upper(),
+        f" {signed.state_digest} ",
+        f"{signed.state_digest}\n",
+    )
+    for bad_digest in bad_digests:
+        tampered_digest = SoakManifestState(
+            contract_id=signed.contract_id,
+            contract_digest=signed.contract_digest,
+            manifest_digest=signed.manifest_digest,
+            checkpoint_db_path=signed.checkpoint_db_path,
+            evaluator_key_id=signed.evaluator_key_id,
+            evaluator_public_key_hex=signed.evaluator_public_key_hex,
+            signature_hex=signed.signature_hex,
+            state_digest=bad_digest,
+            global_agi_validated=False,
+            schema_version=signed.schema_version,
+        )
+        with pytest.raises(LongitudinalSoakError) as exc_dig:
+            tampered_digest.verify(key_registry=registry)
+        assert exc_dig.value.reason == "soak_manifest_digest_mismatch"
+
+
+def test_longitudinal_soak_json_dumps_rejects_nan_and_infinity(tmp_path: Path) -> None:
+    """Fail-closed: _atomic_write_json e todas as chamadas json.dumps em longitudinal_soak rejeitam NaN/Infinity."""
+    import ast
+    import inspect
+
+    from arkhe_runtime import longitudinal_soak as soak_module
+    from arkhe_runtime.longitudinal_soak import _atomic_write_json
+
+    for bad_value in (float("nan"), float("inf"), float("-inf")):
+        target = tmp_path / f"bad_{repr(bad_value)}.json"
+        with pytest.raises(ValueError):
+            _atomic_write_json(target, {"metric": bad_value})
+        assert not target.exists()
+
+    # Contrato estrutural: todas as chamadas json.dumps(...) em longitudinal_soak.py devem fixar allow_nan=False.
+    source = inspect.getsource(soak_module)
+    tree = ast.parse(source)
+    dumps_calls: list[ast.Call] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "json"
+            and node.func.attr == "dumps"
+        ):
+            dumps_calls.append(node)
+
+    assert len(dumps_calls) >= 6
+    for call in dumps_calls:
+        allow_nan_kw = [kw for kw in call.keywords if kw.arg == "allow_nan"]
+        assert len(allow_nan_kw) == 1, f"json.dumps na linha {call.lineno} sem allow_nan=False"
+        assert (
+            isinstance(allow_nan_kw[0].value, ast.Constant) and allow_nan_kw[0].value.value is False
+        ), f"json.dumps na linha {call.lineno} não define allow_nan=False"
