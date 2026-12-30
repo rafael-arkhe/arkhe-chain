@@ -283,3 +283,29 @@ pub fn parse_json_str_no_duplicate_keys(
 ) -> Result<serde_json::Value, StrictJsonParseError> {
     parse_json_value_no_duplicate_keys(s.as_bytes())
 }
+
+/// Faz parsing estrito de bytes JSON rejeitando chaves duplicadas em qualquer
+/// profundidade (F0.1 / V-01 / RFC 7515 §4) e desserializa para `T`.
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+pub fn from_json_slice_strict<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, StrictJsonParseError> {
+    let value = parse_json_value_no_duplicate_keys(bytes)?;
+    serde_json::from_value(value).map_err(|e| StrictJsonParseError::Syntax(e.to_string()))
+}
+
+/// Wrapper `&str` para [`from_json_slice_strict`].
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+pub fn from_json_str_strict<T: serde::de::DeserializeOwned>(
+    s: &str,
+) -> Result<T, StrictJsonParseError> {
+    from_json_slice_strict(s.as_bytes())
+}

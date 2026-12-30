@@ -663,7 +663,7 @@ pub fn normalize_raw_0x_payload(raw: &serde_json::Value) -> Result<Raw0xSwapPayl
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EvaluationContext {
     pub policy: SolanaSwapPolicy,
     #[serde(default)]
@@ -3771,5 +3771,65 @@ mod tests {
         )
         .expect_err("evaluate_message_v0 must reject oversized tx fail-closed");
         assert!(err_eval.contains(TX_PACKET_SIZE_EXCEEDED));
+    }
+
+    #[test]
+    fn evaluation_context_rejects_unknown_fields() {
+        let taker = base58_encode(&key_bytes(11));
+        let taker_in = base58_encode(&key_bytes(12));
+        let recipient = base58_encode(&key_bytes(13));
+        let dest_ata = base58_encode(&key_bytes(14));
+        let in_mint = base58_encode(&key_bytes(21));
+        let out_mint = base58_encode(&key_bytes(22));
+
+        let valid_json = serde_json::json!({
+            "policy": {
+                "policyId": "eval-ctx-deny-unknown-test",
+                "network": "solana-mainnet-beta",
+                "taker": taker,
+                "takerInputTokenAccount": taker_in,
+                "authorizedRecipient": recipient,
+                "authorizedDestinationTokenAccount": dest_ata,
+                "inputMint": in_mint,
+                "outputMint": out_mint,
+                "maxInputAssetDebit": "100000000",
+                "maxSolAncillaryDebit": "3000000",
+                "minOutputNetCredit": "95000000",
+                "trustedAltAttesterKeys": {},
+                "coveredSwapPrograms": {}
+            },
+            "addressLookupTables": [],
+            "swapInstructionsPayload": {
+                "network": "solana-mainnet-beta",
+                "instructions": []
+            }
+        });
+
+        let parsed: EvaluationContext = crate::from_json_str_strict(&valid_json.to_string())
+            .expect("EvaluationContext válido deve desserializar");
+        assert_eq!(parsed.policy.policy_id, "eval-ctx-deny-unknown-test");
+
+        let mut with_unknown = valid_json.clone();
+        with_unknown.as_object_mut().unwrap().insert(
+            "unexpectedContextField".to_string(),
+            serde_json::json!(true),
+        );
+        let err = crate::from_json_str_strict::<EvaluationContext>(&with_unknown.to_string())
+            .expect_err("EvaluationContext deve rejeitar campos desconhecidos");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "esperava rejeição por unknown field em EvaluationContext, obtido: {err}"
+        );
+
+        let raw_dup = format!(
+            "{{\"addressLookupTables\":[],{}",
+            valid_json.to_string().strip_prefix('{').unwrap()
+        );
+        let err = crate::from_json_str_strict::<EvaluationContext>(&raw_dup)
+            .expect_err("from_json_str_strict deve rejeitar chaves duplicadas");
+        assert!(
+            matches!(err, crate::StrictJsonParseError::DuplicateKey(_)),
+            "esperava StrictJsonParseError::DuplicateKey, obtido: {err:?}"
+        );
     }
 }

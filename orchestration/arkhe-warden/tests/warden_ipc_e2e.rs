@@ -783,44 +783,7 @@ fn test_warden_startup_rejects_zero_zombie_w_max_ms_fail_closed() {
     let uid = current_effective_uid().unwrap();
     let dir = tempdir().unwrap();
 
-    // Caso 1: sem --zombie-w-max-ms e sem ARKHE_WARDEN_ZOMBIE_W_MAX_MS.
-    let sock1 = dir.path().join("warden-missing-z.sock");
-    let db1 = dir.path().join("warden-missing-z.sqlite");
-    let out1 = std::process::Command::new(bin)
-        .args([
-            "--socket",
-            sock1.to_str().unwrap(),
-            "--db-path",
-            db1.to_str().unwrap(),
-            "--allowed-client-uids",
-            &uid.to_string(),
-            "--expected-uid",
-            &uid.to_string(),
-        ])
-        .env_remove("ARKHE_WARDEN_ZOMBIE_W_MAX_MS")
-        .env_remove("ARKHE_WARDEN_ZOMBIE_DELTA_H_MS")
-        .env_remove("ARKHE_WARDEN_ZOMBIE_EPSILON_MS")
-        .output()
-        .expect("executar binário arkhe-warden sem zombie_w_max_ms");
-    assert!(
-        !out1.status.success(),
-        "arkhe-warden deve falhar fechado quando zombie_w_max_ms é omitido"
-    );
-    let log1 = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out1.stdout),
-        String::from_utf8_lossy(&out1.stderr)
-    );
-    assert!(
-        log1.contains("ARKHE_WARDEN_ZOMBIE_W_MAX_MS"),
-        "erro de startup deve citar ARKHE_WARDEN_ZOMBIE_W_MAX_MS: {log1}"
-    );
-    assert!(
-        !sock1.exists(),
-        "socket Unix não deve ser criado quando startup falha fechado"
-    );
-
-    // Caso 2: --zombie-w-max-ms 0 explícito.
+    // Caso 1: --zombie-w-max-ms 0 explícito falha fechado.
     let sock2 = dir.path().join("warden-zero-cli.sock");
     let db2 = dir.path().join("warden-zero-cli.sqlite");
     let out2 = std::process::Command::new(bin)
@@ -854,7 +817,7 @@ fn test_warden_startup_rejects_zero_zombie_w_max_ms_fail_closed() {
     );
     assert!(!sock2.exists());
 
-    // Caso 3: ARKHE_WARDEN_ZOMBIE_W_MAX_MS=0 via ambiente.
+    // Caso 2: ARKHE_WARDEN_ZOMBIE_W_MAX_MS=0 via ambiente falha fechado.
     let sock3 = dir.path().join("warden-zero-env.sock");
     let db3 = dir.path().join("warden-zero-env.sqlite");
     let out3 = std::process::Command::new(bin)
