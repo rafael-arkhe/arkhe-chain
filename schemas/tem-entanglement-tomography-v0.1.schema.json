@@ -1,0 +1,645 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/tem-entanglement-tomography-v0.1.schema.json",
+  "title": "Arkhe TEM Entanglement Tomography v0.1",
+  "description": "Contrato JSON Schema versionado e fail-closed para auditoria de reconstruções MCMC de matrizes densidade 4x4 de emaranhamento elétron livre–fóton em microscopia eletrônica de transmissão (TEM, referência Henke et al., Nature Physics 2026), separando explicitamente fidelidade bruta, fidelidade corrigida por modelo, critério PPT (Peres–Horodecki) e extensões prospectivas compatíveis com RealityIR.Quantum.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "experiment_id",
+    "platform",
+    "hilbert_space",
+    "authority_eligible",
+    "provenance",
+    "raw_fidelity",
+    "corrected_fidelity",
+    "ppt_criterion",
+    "mcmc_reconstruction",
+    "prospective_extensions"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "0.1.0",
+      "description": "Versão canônica do contrato de tomografia de emaranhamento em TEM."
+    },
+    "experiment_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._:/-]+$",
+      "description": "Identificador único e determinístico do experimento ou conjunto tomográfico auditado."
+    },
+    "platform": {
+      "type": "string",
+      "const": "tem_free_electron_photon",
+      "description": "Plataforma física alvo: emaranhamento bipartido elétron livre–fóton em TEM."
+    },
+    "hilbert_space": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "subsystem_a",
+        "subsystem_b",
+        "dim_a",
+        "dim_b",
+        "dimension"
+      ],
+      "properties": {
+        "subsystem_a": {
+          "type": "string",
+          "const": "free_electron_qubit",
+          "description": "Subsistema A (qubit de elétron livre)."
+        },
+        "subsystem_b": {
+          "type": "string",
+          "const": "photon_qubit",
+          "description": "Subsistema B (qubit fotônico, alvo padrão da transposta parcial)."
+        },
+        "dim_a": {
+          "type": "integer",
+          "const": 2,
+          "description": "Dimensão do espaço de Hilbert do subsistema A."
+        },
+        "dim_b": {
+          "type": "integer",
+          "const": 2,
+          "description": "Dimensão do espaço de Hilbert do subsistema B."
+        },
+        "dimension": {
+          "type": "integer",
+          "const": 4,
+          "description": "Dimensão total do espaço bipartido (2 x 2 = 4)."
+        }
+      },
+      "description": "Especificação imutável do espaço de Hilbert bipartido 2x2."
+    },
+    "authority_eligible": {
+      "type": "boolean",
+      "const": false,
+      "description": "Barreira epistêmica obrigatória: reconstruções tomográficas nunca são elegíveis como prova de autoridade."
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "data_origin",
+        "is_synthetic",
+        "recorded_at",
+        "source_reference",
+        "dataset_sha256",
+        "operator_id"
+      ],
+      "properties": {
+        "data_origin": {
+          "type": "string",
+          "enum": [
+            "experiment",
+            "simulation",
+            "synthetic"
+          ],
+          "description": "Origem epistêmica declarada dos dados de entrada."
+        },
+        "is_synthetic": {
+          "type": "boolean",
+          "description": "Indica se os dados são simulados ou sintéticos (deve ser verdadeiro para simulation/synthetic e falso para experiment)."
+        },
+        "recorded_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+          "description": "Timestamp RFC 3339 do registro tomográfico."
+        },
+        "source_reference": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Referência bibliográfica, DOI ou identificador de corrida laboratorial (ex.: doi:10.1038/s41567-026-00000-0)."
+        },
+        "dataset_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Digest SHA-256 hexadecimal minúsculo (64 caracteres) do conjunto bruto de coincidências ou amostras."
+        },
+        "operator_id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Identificador do operador ou pipeline responsável pela reconstrução."
+        }
+      },
+      "description": "Metadados verificáveis de proveniência e origem dos dados."
+    },
+    "raw_fidelity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "epistemic_category",
+        "target_state",
+        "value",
+        "uncertainty",
+        "ci_lower",
+        "ci_upper"
+      ],
+      "properties": {
+        "epistemic_category": {
+          "type": "string",
+          "enum": [
+            "OBSERVATION",
+            "MODEL"
+          ],
+          "description": "Categoria epistêmica da fidelidade bruta: OBSERVATION para experimento real; MODEL para simulação/sintético."
+        },
+        "target_state": {
+          "type": "string",
+          "enum": [
+            "bell_phi_plus",
+            "bell_phi_minus",
+            "bell_psi_plus",
+            "bell_psi_minus",
+            "custom_pure_state"
+          ],
+          "description": "Estado puro de referência usado no cálculo da fidelidade F = <psi|rho|psi>."
+        },
+        "custom_target_state_amplitudes": {
+          "$ref": "#/$defs/complexVector4",
+          "description": "Vetor de amplitudes normalizado em C^4 obrigatório quando target_state é custom_pure_state."
+        },
+        "value": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "description": "Fidelidade bruta (sem subtração de fundo ou deconvolução de perdas)."
+        },
+        "uncertainty": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "description": "Incerteza estatística (1-sigma ou desvio padrão posterior) da fidelidade bruta."
+        },
+        "ci_lower": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "description": "Limite inferior do intervalo de credibilidade de 95% da fidelidade bruta."
+        },
+        "ci_upper": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "description": "Limite superior do intervalo de credibilidade de 95% da fidelidade bruta."
+        }
+      },
+      "description": "Fidelidade bruta medida/reconstruída diretamente sem correção de modelo instrumental."
+    },
+    "corrected_fidelity": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "epistemic_category",
+            "correction_model_id",
+            "correction_assumptions",
+            "value",
+            "uncertainty",
+            "ci_lower",
+            "ci_upper"
+          ],
+          "properties": {
+            "epistemic_category": {
+              "type": "string",
+              "const": "INFERENCE",
+              "description": "Fidelidade corrigida por modelo é estritamente uma INFERENCE, nunca OBSERVATION ou EVIDENCE."
+            },
+            "correction_model_id": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S",
+              "description": "Identificador versionado do modelo de correção (ex.: accidental-coincidence-deconv-v1)."
+            },
+            "correction_assumptions": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "description": "Lista explícita e auditável de pressupostos físicos usados na correção."
+            },
+            "value": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 1.0,
+              "description": "Fidelidade corrigida após aplicação do modelo instrumental explícito."
+            },
+            "uncertainty": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 1.0,
+              "description": "Incerteza propagada da fidelidade corrigida."
+            },
+            "ci_lower": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 1.0,
+              "description": "Limite inferior do intervalo de credibilidade de 95% da fidelidade corrigida."
+            },
+            "ci_upper": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 1.0,
+              "description": "Limite superior do intervalo de credibilidade de 95% da fidelidade corrigida."
+            }
+          }
+        }
+      ],
+      "description": "Fidelidade corrigida por modelo físico explícito, isolada da fidelidade bruta (pode ser nula se não houver correção)."
+    },
+    "ppt_criterion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "epistemic_category",
+        "partial_transpose_subsystem",
+        "min_eigenvalue_mean",
+        "min_eigenvalue_ci_lower",
+        "min_eigenvalue_ci_upper",
+        "negativity_mean",
+        "negativity_ci_lower",
+        "negativity_ci_upper",
+        "entanglement_probability",
+        "claimed_entangled",
+        "eigenvalue_tolerance"
+      ],
+      "properties": {
+        "epistemic_category": {
+          "type": "string",
+          "const": "INFERENCE",
+          "description": "O veredito PPT sobre amostras MCMC é uma inferência matemática auditável."
+        },
+        "partial_transpose_subsystem": {
+          "type": "string",
+          "enum": [
+            "A",
+            "B"
+          ],
+          "description": "Subsistema sobre o qual a transposta parcial é aplicada (padrão B para rho^{T_B})."
+        },
+        "min_eigenvalue_mean": {
+          "type": "number",
+          "minimum": -0.500001,
+          "maximum": 0.250001,
+          "description": "Média posterior declarada do menor autovalor de rho^{T_B}."
+        },
+        "min_eigenvalue_ci_lower": {
+          "type": "number",
+          "minimum": -0.500001,
+          "maximum": 0.250001,
+          "description": "Limite inferior do intervalo de credibilidade de 95% do menor autovalor de rho^{T_B}."
+        },
+        "min_eigenvalue_ci_upper": {
+          "type": "number",
+          "minimum": -0.500001,
+          "maximum": 0.250001,
+          "description": "Limite superior do intervalo de credibilidade de 95% do menor autovalor de rho^{T_B}."
+        },
+        "negativity_mean": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 0.500001,
+          "description": "Média posterior declarada da negatividade N(rho) = -sum(lambda_i < 0)."
+        },
+        "negativity_ci_lower": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 0.500001,
+          "description": "Limite inferior do intervalo de credibilidade de 95% da negatividade."
+        },
+        "negativity_ci_upper": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 0.500001,
+          "description": "Limite superior do intervalo de credibilidade de 95% da negatividade."
+        },
+        "entanglement_probability": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "description": "Probabilidade posterior P(lambda_min(rho^{T_B}) < -eigenvalue_tolerance)."
+        },
+        "claimed_entangled": {
+          "type": "boolean",
+          "description": "Alegação explícita sobre certificação de emaranhamento pelo critério PPT."
+        },
+        "eigenvalue_tolerance": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 0.01,
+          "description": "Tolerância numérica positiva aplicada ao limiar negativo de autovalores de rho^{T_B}."
+        }
+      },
+      "description": "Resumo declarado do critério de Peres–Horodecki (PPT) a ser auditado numericamente via numpy.linalg.eigvalsh."
+    },
+    "mcmc_reconstruction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sampler",
+        "seed",
+        "num_chains",
+        "burn_in",
+        "num_samples_total",
+        "ess_min",
+        "r_hat_max",
+        "samples"
+      ],
+      "properties": {
+        "sampler": {
+          "type": "string",
+          "enum": [
+            "metropolis_hastings",
+            "hmc",
+            "nuts",
+            "gibbs",
+            "cholesky_mcmc",
+            "smc"
+          ],
+          "description": "Algoritmo MCMC empregado na reconstrução Bayesiana da matriz densidade."
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Semente determinística registrada para reprodutibilidade da cadeia MCMC."
+        },
+        "num_chains": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Número de cadeias MCMC paralelas."
+        },
+        "burn_in": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Número de passos de burn-in descartados por cadeia."
+        },
+        "num_samples_total": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Total de amostras posteriores geradas na reconstrução."
+        },
+        "ess_min": {
+          "type": "number",
+          "minimum": 1.0,
+          "description": "Tamanho efetivo mínimo de amostra (ESS) entre os parâmetros da matriz densidade."
+        },
+        "r_hat_max": {
+          "type": "number",
+          "minimum": 0.99,
+          "maximum": 1.2,
+          "description": "Estatística máxima de convergência Gelman–Rubin R-hat."
+        },
+        "samples": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/densityMatrixSample4x4"
+          },
+          "description": "Amostras posteriores 4x4 submetidas à auditoria direta de fisicalidade e autovalores PPT."
+        }
+      },
+      "description": "Metadados de amostragem e amostras posteriores MCMC da matriz densidade 4x4."
+    },
+    "prospective_extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "extension_id",
+          "title",
+          "description",
+          "epistemic_category",
+          "maturity",
+          "empirical_claim_allowed"
+        ],
+        "properties": {
+          "extension_id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9._-]+$",
+            "description": "Identificador estável da extensão prospectiva."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "Título conciso da extensão prospectiva."
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "Descrição técnica delimitando o caráter prospectivo ou teórico."
+          },
+          "epistemic_category": {
+            "type": "string",
+            "enum": [
+              "HYPOTHESIS",
+              "PREDICTION",
+              "MODEL"
+            ],
+            "description": "Extensões prospectivas são estritamente limitadas a HYPOTHESIS, PREDICTION ou MODEL."
+          },
+          "maturity": {
+            "type": "string",
+            "enum": [
+              "SPECIFICATION_READY",
+              "UNDERDETERMINED"
+            ],
+            "description": "Maturidade epistêmica não verificada empiricamente."
+          },
+          "empirical_claim_allowed": {
+            "type": "boolean",
+            "const": false,
+            "description": "Bloqueio fail-closed impedindo promoção de extensões prospectivas a alegações empíricas."
+          }
+        }
+      },
+      "description": "Extensões prospectivas e teóricas explicitamente isoladas das métricas empíricas e da auditoria PPT."
+    }
+  },
+  "$defs": {
+    "matrixRow4": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {
+        "type": "number"
+      }
+    },
+    "matrix4x4": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {
+        "$ref": "#/$defs/matrixRow4"
+      }
+    },
+    "complexVector4": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "real",
+        "imag"
+      ],
+      "properties": {
+        "real": {
+          "$ref": "#/$defs/matrixRow4"
+        },
+        "imag": {
+          "$ref": "#/$defs/matrixRow4"
+        }
+      }
+    },
+    "densityMatrixSample4x4": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "real",
+        "imag"
+      ],
+      "properties": {
+        "sample_id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Identificador opcional da amostra MCMC."
+        },
+        "weight": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "description": "Peso positivo opcional da amostra posterior."
+        },
+        "real": {
+          "$ref": "#/$defs/matrix4x4",
+          "description": "Parte real 4x4 da matriz densidade complexa rho."
+        },
+        "imag": {
+          "$ref": "#/$defs/matrix4x4",
+          "description": "Parte imaginária 4x4 da matriz densidade complexa rho."
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "raw_fidelity": {
+            "properties": {
+              "target_state": {
+                "const": "custom_pure_state"
+              }
+            },
+            "required": [
+              "target_state"
+            ]
+          }
+        },
+        "required": [
+          "raw_fidelity"
+        ]
+      },
+      "then": {
+        "properties": {
+          "raw_fidelity": {
+            "required": [
+              "custom_target_state_amplitudes"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "provenance": {
+            "properties": {
+              "data_origin": {
+                "const": "experiment"
+              }
+            },
+            "required": [
+              "data_origin"
+            ]
+          }
+        },
+        "required": [
+          "provenance"
+        ]
+      },
+      "then": {
+        "properties": {
+          "provenance": {
+            "properties": {
+              "is_synthetic": {
+                "const": false
+              }
+            }
+          },
+          "raw_fidelity": {
+            "properties": {
+              "epistemic_category": {
+                "const": "OBSERVATION"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "provenance": {
+            "properties": {
+              "data_origin": {
+                "enum": [
+                  "simulation",
+                  "synthetic"
+                ]
+              }
+            },
+            "required": [
+              "data_origin"
+            ]
+          }
+        },
+        "required": [
+          "provenance"
+        ]
+      },
+      "then": {
+        "properties": {
+          "provenance": {
+            "properties": {
+              "is_synthetic": {
+                "const": true
+              }
+            }
+          },
+          "raw_fidelity": {
+            "properties": {
+              "epistemic_category": {
+                "const": "MODEL"
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

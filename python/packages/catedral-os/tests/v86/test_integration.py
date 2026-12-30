@@ -81,3 +81,33 @@ class TestCatedralOSv86Integration:
         state = cat.get_state()
         serialized = json.dumps(state, default=str)
         assert len(serialized) > 0
+
+    def test_metasurface_epistemic_metadata_propagated(self):
+        """Verifica que CatedralOSv86 propaga as travas epistêmicas sem removê-las."""
+        expected_locks = {
+            "evidence_tier": "ANALYTICAL_MODEL",
+            "simulation_only": True,
+            "fdtd_fem_validated": False,
+            "device_fabricated": False,
+            "authority_eligible": False,
+        }
+        cat = CatedralOSv86()
+
+        initial_ms = cat.get_state()["metasurface"]
+        for key, expected in expected_locks.items():
+            assert (
+                initial_ms.get(key) is expected
+                if isinstance(expected, bool)
+                else initial_ms.get(key) == expected
+            )
+
+        cat.run(n_cycles=5, verbose=False)
+        post_cycle_state = cat.get_state()
+        post_cycle_ms = post_cycle_state["metasurface"]
+        serialized_ms = json.loads(json.dumps(post_cycle_state, default=str))["metasurface"]
+
+        for payload in (post_cycle_ms, serialized_ms):
+            for key, expected in expected_locks.items():
+                assert key in payload, f"CatedralOSv86 removeu trava epistêmica obrigatória: {key}"
+                assert payload[key] == expected
+                assert type(payload[key]) is type(expected)

@@ -58,6 +58,7 @@ use crate::health::OmniNodeHealthMonitor;
 use crate::privacy_overlay::{
     bridge_overlay_connection_to_loopback, ensure_domain_b_runtime, OverlayDialer, OverlayProbe,
     OverlayTarget, PolymorphicOverlayDialer, PrivacyMode, PrivacyOverlayPolicy,
+    SidecarOverlayHealth, TorSocks5Config,
 };
 use crate::server::{OmniNodeRequest, OmniNodeResponse, OmniNodeServer, MAX_REQUEST_BYTES};
 use crate::transport_route::{
@@ -136,6 +137,8 @@ pub struct WebTransportCertRotation {
     pub multiaddr: Multiaddr,
 }
 
+type DialPeerCommand = (PeerId, Multiaddr, oneshot::Sender<io::Result<()>>);
+
 /// Metadados de runtime e controle de rotação de certificado expostos após o bind do `omninode`.
 #[derive(Clone, Debug)]
 pub struct BoundTransportInfo {
@@ -146,9 +149,34 @@ pub struct BoundTransportInfo {
     pub webtransport_multiaddr: Option<Multiaddr>,
     pub certhash: Option<CerthashDigest>,
     rotate_cert_tx: Option<mpsc::Sender<oneshot::Sender<io::Result<WebTransportCertRotation>>>>,
+    dial_peer_tx: Option<mpsc::Sender<DialPeerCommand>>,
 }
 
 impl BoundTransportInfo {
+    /// Solicita uma discagem de saída no swarm em execução do `omninode`, sujeita à validação
+    /// contínua fail-closed da [`PrivacyOverlayPolicy`] e [`OverlayProbe`] acopladas ao servidor.
+    pub async fn dial_peer(&self, peer_id: PeerId, addr: Multiaddr) -> io::Result<()> {
+        let Some(tx) = &self.dial_peer_tx else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "canal de discagem de saída do swarm não está habilitado nesta instância do OmniNode",
+            ));
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send((peer_id, addr, reply_tx)).await.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "loop do OmniNode encerrado antes da discagem de saída",
+            )
+        })?;
+        reply_rx.await.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "canal de confirmação da discagem de saída encerrado",
+            )
+        })?
+    }
+
     /// Solicita rotação imediata do certificado Ed25519 do listener `WebTransport` em runtime
     /// via `Endpoint::reload_config(..., false)`, invalidando o `certhash` anterior.
     pub async fn rotate_webtransport_cert(&self) -> io::Result<WebTransportCertRotation> {
@@ -700,7 +728,11 @@ where
     let guard_policy = server.guard_policy().clone();
     let admission_policy = server.admission_policy();
     let transport_policy = server.transport_policy().clone();
+    let privacy_policy = server.privacy_overlay_policy().clone();
+    let overlay_probe = server.overlay_probe();
     let route_tracker = server.route_tracker();
+
+    validate_runtime_privacy_overlay(&privacy_policy, overlay_probe.as_ref(), None).await?;
     let rate_limiter = TokenBucketRateLimiter::<PeerId>::from_policy(&guard_policy);
     let worker_pool = BoundedWorkerPool::from_policy(&guard_policy);
     let reply_capacity = guard_policy
@@ -781,6 +813,12 @@ where
 
     let mut relayed_listen_addr = None;
     if let Some(circuit_addr) = relay_circuit_listen_addr {
+        validate_runtime_privacy_overlay(
+            &privacy_policy,
+            overlay_probe.as_ref(),
+            Some(&circuit_addr),
+        )
+        .await?;
         transport_policy
             .validate_route(TransportRoute::RelayedCircuitV2)
             .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
@@ -877,6 +915,8 @@ where
         "Servidor OmniNode libp2p multi-transporte escutando (QUIC v1 + WebTransport + Circuit Relay v2 + AutoNAT + DCUtR + TCP/Noise/Yamux; WebRTC Onda 2)"
     );
 
+    let (dial_peer_tx, mut dial_peer_rx) = mpsc::channel::<DialPeerCommand>(16);
+
     if let Some(tx) = bound_info_tx {
         let _ = tx.send(BoundTransportInfo {
             peer_id: local_peer_id,
@@ -886,6 +926,7 @@ where
             webtransport_multiaddr: wt_multiaddr,
             certhash: wt_certhash,
             rotate_cert_tx: wt_rotate_tx,
+            dial_peer_tx: Some(dial_peer_tx),
         });
     }
     if let Some(tx) = bound_addrs_tx {
@@ -894,6 +935,7 @@ where
 
     let mut nat_reachability = NatReachability::Unknown;
     let mut dcutr_upgraded_peers: HashSet<PeerId> = HashSet::new();
+    let mut overlay_degraded: Option<String> = None;
     let mut heartbeat_ticker = tokio::time::interval(health.heartbeat_interval());
     heartbeat_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -916,10 +958,93 @@ where
                 break;
             }
             _ = heartbeat_ticker.tick() => {
+                if !privacy_policy.mode.allows_direct_clearnet() {
+                    match validate_runtime_privacy_overlay(
+                        &privacy_policy,
+                        overlay_probe.as_ref(),
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            overlay_degraded = None;
+                        }
+                        Err(err) => {
+                            let reason = err.to_string();
+                            tracing::error!(
+                                service = "omninode",
+                                privacy_mode = %privacy_policy.mode,
+                                error = %reason,
+                                "Overlay de privacidade degradado em revalidação periódica; desconectando pares ativos (fail-closed, sem fallback clearnet)"
+                            );
+                            overlay_degraded = Some(reason);
+                            let active_peers: Vec<PeerId> =
+                                swarm.connected_peers().copied().collect();
+                            for peer in active_peers {
+                                let _ = swarm.disconnect_peer_id(peer);
+                            }
+                        }
+                    }
+                }
                 health.beat();
+            }
+            Some((peer_id, addr, reply_tx)) = dial_peer_rx.recv() => {
+                let dial_result = match validate_runtime_privacy_overlay(
+                    &privacy_policy,
+                    overlay_probe.as_ref(),
+                    Some(&addr),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        overlay_degraded = None;
+                        let dial_opts = DialOpts::peer_id(peer_id)
+                            .addresses(vec![addr])
+                            .build();
+                        swarm.dial(dial_opts).map_err(|err| {
+                            io::Error::new(io::ErrorKind::ConnectionRefused, err.to_string())
+                        })
+                    }
+                    Err(err) => {
+                        if !privacy_policy.mode.allows_direct_clearnet()
+                            && err.kind() == io::ErrorKind::ConnectionRefused
+                        {
+                            overlay_degraded = Some(err.to_string());
+                        }
+                        tracing::warn!(
+                            service = "omninode",
+                            peer_id = %peer_id,
+                            target = %addr,
+                            privacy_mode = %privacy_policy.mode,
+                            error = %err,
+                            "Discagem de saída do swarm bloqueada pela política de overlay de privacidade (fail-closed)"
+                        );
+                        Err(err)
+                    }
+                };
+                let _ = reply_tx.send(dial_result);
             }
             incoming_wt = accept_wt => {
                 health.beat();
+                if !privacy_policy.mode.allows_direct_clearnet() {
+                    if let Err(err) = validate_runtime_privacy_overlay(
+                        &privacy_policy,
+                        overlay_probe.as_ref(),
+                        None,
+                    )
+                    .await
+                    {
+                        overlay_degraded = Some(err.to_string());
+                        tracing::warn!(
+                            service = "omninode",
+                            privacy_mode = %privacy_policy.mode,
+                            error = %err,
+                            "Sessão WebTransport rejeitada: overlay de privacidade degradado em runtime (fail-closed)"
+                        );
+                        drop(incoming_wt);
+                        continue;
+                    }
+                }
                 let srv = server.clone();
                 let rl = rate_limiter.clone();
                 if worker_pool
@@ -980,6 +1105,27 @@ where
                 health.beat();
                 match event {
                     SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+                        if !privacy_policy.mode.allows_direct_clearnet() {
+                            if let Err(err) = validate_runtime_privacy_overlay(
+                                &privacy_policy,
+                                overlay_probe.as_ref(),
+                                None,
+                            )
+                            .await
+                            {
+                                overlay_degraded = Some(err.to_string());
+                                tracing::warn!(
+                                    service = "omninode",
+                                    peer_id = %peer_id,
+                                    privacy_mode = %privacy_policy.mode,
+                                    error = %err,
+                                    "Conexão encerrada: overlay de privacidade degradado em runtime (fail-closed)"
+                                );
+                                let _ = swarm.disconnect_peer_id(peer_id);
+                                continue;
+                            }
+                            overlay_degraded = None;
+                        }
                         let mut observed_addr = match &endpoint {
                             ConnectedPoint::Dialer { address, .. } => address.clone(),
                             ConnectedPoint::Listener {
@@ -1116,7 +1262,9 @@ where
                     SwarmEvent::Behaviour(OmniNodeBehaviourEvent::RelayServer(relay_event)) => {
                         match relay_event {
                             relay::Event::ReservationReqAccepted { src_peer_id, .. } => {
-                                if let Err(reason) = admission_policy.check_peer(&src_peer_id) {
+                                if overlay_degraded.is_some() {
+                                    let _ = swarm.disconnect_peer_id(src_peer_id);
+                                } else if let Err(reason) = admission_policy.check_peer(&src_peer_id) {
                                     tracing::warn!(
                                         service = "omninode",
                                         peer_id = %src_peer_id,
@@ -1135,7 +1283,8 @@ where
                                 }
                             }
                             relay::Event::CircuitReqAccepted { src_peer_id, dst_peer_id } => {
-                                if admission_policy.check_peer(&src_peer_id).is_err()
+                                if overlay_degraded.is_some()
+                                    || admission_policy.check_peer(&src_peer_id).is_err()
                                     || admission_policy.check_peer(&dst_peer_id).is_err()
                                 {
                                     tracing::warn!(
@@ -1170,6 +1319,35 @@ where
                             ..
                         }
                     )) => {
+                        if !privacy_policy.mode.allows_direct_clearnet() {
+                            if let Err(err) = validate_runtime_privacy_overlay(
+                                &privacy_policy,
+                                overlay_probe.as_ref(),
+                                None,
+                            )
+                            .await
+                            {
+                                overlay_degraded = Some(err.to_string());
+                                tracing::warn!(
+                                    service = "omninode",
+                                    peer_id = %peer,
+                                    privacy_mode = %privacy_policy.mode,
+                                    error = %err,
+                                    "Requisição RPC recusada: overlay de privacidade degradado em runtime (fail-closed)"
+                                );
+                                let _ = swarm.behaviour_mut().rpc.send_response(
+                                    channel,
+                                    OmniNodeResponse::Error {
+                                        message: format!(
+                                            "FAIL_CLOSED: overlay de privacidade indisponível em runtime: {err}"
+                                        ),
+                                    },
+                                );
+                                let _ = swarm.disconnect_peer_id(peer);
+                                continue;
+                            }
+                            overlay_degraded = None;
+                        }
                         if let Err(reason) = admission_policy.check_peer(&peer) {
                             if !matches!(
                                 reason,
@@ -1350,6 +1528,31 @@ where
                             ..
                         }
                     )) => {
+                        if !privacy_policy.mode.allows_direct_clearnet() {
+                            if let Err(err) = validate_runtime_privacy_overlay(
+                                &privacy_policy,
+                                overlay_probe.as_ref(),
+                                None,
+                            )
+                            .await
+                            {
+                                overlay_degraded = Some(err.to_string());
+                                tracing::warn!(
+                                    service = "omninode",
+                                    peer_id = %peer,
+                                    privacy_mode = %privacy_policy.mode,
+                                    error = %err,
+                                    "Requisição de chunk recusada: overlay de privacidade degradado em runtime (fail-closed)"
+                                );
+                                let _ = swarm
+                                    .behaviour_mut()
+                                    .chunks
+                                    .send_response(channel, ChunkResponse { data: None });
+                                let _ = swarm.disconnect_peer_id(peer);
+                                continue;
+                            }
+                            overlay_degraded = None;
+                        }
                         if let Err(reason) = admission_policy.check_peer(&peer) {
                             if !matches!(
                                 reason,
@@ -1521,6 +1724,111 @@ pub async fn send_request_with_policy(
     .await
 }
 
+/// Valida continuamente em runtime a [`PrivacyOverlayPolicy`] e a saúde real do sidecar via
+/// [`OverlayProbe`] (`TorOnion`/`WireGuard`), opcionalmente verificando se o `outbound_target`
+/// é permitido sem fallback clearnet (`I-06`, `P2P-AC13..AC15`).
+pub async fn validate_runtime_privacy_overlay(
+    policy: &PrivacyOverlayPolicy,
+    probe: &dyn OverlayProbe,
+    outbound_target: Option<&Multiaddr>,
+) -> io::Result<SidecarOverlayHealth> {
+    policy.validate().map_err(io::Error::from)?;
+    if policy.mode.allows_direct_clearnet() {
+        return Ok(SidecarOverlayHealth {
+            mode: PrivacyMode::Standard,
+            tor_reachable: None,
+            wireguard_up: None,
+            clearnet_blocked: false,
+        });
+    }
+
+    let health = probe.probe(policy).await.map_err(io::Error::from)?;
+    if !health.is_healthy() || health.mode != policy.mode {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!(
+                "FAIL_CLOSED: overlay de privacidade '{}' degradado em runtime (saúde observada: {:?}); fallback clearnet bloqueado",
+                policy.mode, health
+            ),
+        ));
+    }
+
+    if let Some(target) = outbound_target {
+        policy
+            .ensure_dial_permitted(target, &health)
+            .map_err(io::Error::from)?;
+    }
+
+    Ok(health)
+}
+
+/// Envia uma requisição `OmniNodeRequest` de saída utilizando a identidade, a política
+/// anti-downgrade, a [`PrivacyOverlayPolicy`] e a [`OverlayProbe`] acopladas a `server`
+/// (substituindo o dialer fixo `PolymorphicOverlayDialer::standard()` no caminho do daemon).
+pub async fn send_request_from_server(
+    server: &OmniNodeServer,
+    remote_peer_id: PeerId,
+    remote_addr: Multiaddr,
+    request: &OmniNodeRequest,
+) -> io::Result<OmniNodeResponse> {
+    let has_plaintext = remote_addr.iter().any(|p| {
+        matches!(
+            p,
+            libp2p_core::multiaddr::Protocol::Http | libp2p_core::multiaddr::Protocol::Ws(_)
+        )
+    });
+    let is_direct_quic_v1 = remote_addr
+        .iter()
+        .any(|p| matches!(p, libp2p_core::multiaddr::Protocol::QuicV1))
+        && !remote_addr
+            .iter()
+            .any(|p| matches!(p, libp2p_core::multiaddr::Protocol::WebTransport));
+
+    if !is_direct_quic_v1 || has_plaintext {
+        server
+            .transport_policy()
+            .validate_multiaddr(&remote_addr, true)
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+    }
+
+    let policy = server.privacy_overlay_policy();
+    let probe = server.overlay_probe();
+    validate_runtime_privacy_overlay(policy, probe.as_ref(), Some(&remote_addr)).await?;
+
+    if policy.mode == PrivacyMode::TorOnion {
+        if let Ok(OverlayTarget::OnionV3 { .. }) = OverlayTarget::from_multiaddr(&remote_addr) {
+            let proxy_addr = policy.tor_socks_addr.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "tor_socks_addr ausente na política TorOnion",
+                )
+            })?;
+            let cfg = TorSocks5Config::new(proxy_addr, policy.probe_timeout)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+            let dialer = PolymorphicOverlayDialer::tor_required(cfg);
+            return send_request_with_overlay(
+                server.identity(),
+                remote_peer_id,
+                remote_addr,
+                request,
+                &dialer,
+            )
+            .await;
+        }
+    }
+
+    let is_relayed = TransportRoute::classify_multiaddr(&remote_addr, true).is_relayed();
+    execute_rpc_over_multiaddr(
+        server.identity(),
+        remote_peer_id,
+        remote_addr,
+        request,
+        None,
+        is_relayed,
+    )
+    .await
+}
+
 /// Envia uma requisição `OmniNodeRequest` substituindo o dialer direto quando
 /// `policy.mode != PrivacyMode::Standard` (`I-06`, `P2P-AC13..AC15`).
 ///
@@ -1537,13 +1845,7 @@ pub async fn send_request_with_privacy_policy(
     policy: &PrivacyOverlayPolicy,
     probe: &dyn OverlayProbe,
 ) -> io::Result<OmniNodeResponse> {
-    policy.validate().map_err(io::Error::from)?;
-    if !policy.mode.allows_direct_clearnet() {
-        let health = probe.probe(policy).await.map_err(io::Error::from)?;
-        policy
-            .ensure_dial_permitted(&remote_addr, &health)
-            .map_err(io::Error::from)?;
-    }
+    validate_runtime_privacy_overlay(policy, probe, Some(&remote_addr)).await?;
 
     let is_relayed = TransportRoute::classify_multiaddr(&remote_addr, true).is_relayed();
     execute_rpc_over_multiaddr(

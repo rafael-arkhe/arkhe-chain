@@ -2775,3 +2775,446 @@ def test_mlops_and_finetuning_hex_validators_reject_whitespace_bypass() -> None:
         with pytest.raises(FineTuningPipelineError) as exc_ft:
             ft_require_non_zero_hex(bad_hex, "digest")
         assert exc_ft.value.reason == "invalid_digest"
+
+
+def test_sdlc_predictive_eval_rejects_same_row_leakage_and_missing_circular_ablation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor obrigatório PRESTO: rejeita leakage same-row (diff_k/pct_change_k) e ablação circular ausente."""
+    import os
+    import subprocess
+
+    from arkhe_runtime.eval_receipt import generate_evaluator_keypair
+    from arkhe_runtime.eval_runner import evaluate_checkpoints_and_sign
+    from arkhe_runtime.presto_leakage_gate import (
+        CircularAblationRecord,
+        DefaultPrestoLeakageAuditor,
+        PrestoLeakageAuditor,
+        PrestoLeakageVerdict,
+        PrestoVerdictStatus,
+        SameRowRecoveryKind,
+        audit_presto_sdlc_payload,
+    )
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    auditor = DefaultPrestoLeakageAuditor()
+    assert isinstance(auditor, PrestoLeakageAuditor)
+
+    # Dataset SDLC limpo (sem recuperabilidade algébrica same-row)
+    clean_features = ["commit_churn_log", "author_experience_days", "files_touched_count"]
+    clean_rows = [
+        [1.2, 42.0, 3.0],
+        [2.7, 15.0, 9.0],
+        [0.4, 120.0, 1.0],
+        [3.1, 8.0, 14.0],
+        [1.8, 67.0, 5.0],
+        [2.2, 31.0, 7.0],
+        [0.9, 95.0, 2.0],
+        [2.9, 19.0, 11.0],
+    ]
+    clean_targets = [18.5, 41.0, 11.2, 29.4, 36.8, 15.0, 24.3, 52.1]
+
+    valid_ablations = (
+        CircularAblationRecord(
+            feature_name="tr_log_testduration",
+            metric_name="f1",
+            baseline_metric=0.91,
+            ablated_metric=0.81,
+            ablation_applied_to_candidate=True,
+        ),
+        CircularAblationRecord(
+            feature_name="mean_n_steps",
+            metric_name="f1",
+            baseline_metric=0.89,
+            ablated_metric=0.82,
+            ablation_applied_to_candidate=True,
+        ),
+    )
+
+    # 1. Caminho saudável no tracker: dataset limpo + ablação completa -> PASS.
+    clean_receipt = auditor.audit_dataset_and_ablation(
+        feature_names=clean_features,
+        rows=clean_rows,
+        targets=clean_targets,
+        circular_ablations=valid_ablations,
+        candidate_feature_names=clean_features,
+    )
+    assert isinstance(clean_receipt, PrestoLeakageVerdict)
+    assert clean_receipt.passed is True
+    assert clean_receipt.status is PrestoVerdictStatus.PASS
+    assert clean_receipt.same_row_findings == ()
+    assert clean_receipt.missing_circular_ablations == ()
+    assert clean_receipt.circular_ablation_verified is True
+    clean_presto_digest = clean_receipt.compute_receipt_digest()
+
+    manifest = _sample_model_manifest()
+    tracker = MlflowOrLocalTracker(tmp_path / "sdlc_presto_ledger.jsonl")
+    sdlc_envelope = DriftEnvelope(
+        max_latency_p99_ms=95.0,
+        max_embedding_drift_psi=0.20,
+        sdlc_predictive_model=True,
+        require_presto_leakage_audit=True,
+        max_presto_recoverable_r2=0.95,
+        required_circular_ablation_features=("tr_log_testduration", "mean_n_steps"),
+    )
+
+    healthy_record = EvalRunRecord.from_model_manifest(
+        run_id="eval-sdlc-presto-clean-001",
+        experiment_name="arkhe-sdlc-predictive",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"model_family": "gbdt-sdlc"},
+        metrics={
+            "latency_p99_ms": 48.0,
+            "embedding_drift_psi": 0.04,
+            "presto_same_row_leakage_count": 0.0,
+            "presto_circular_ablation_verified": 1.0,
+            "presto_max_recoverable_r2": clean_receipt.max_recoverable_r2,
+        },
+        recorded_at=RECORDED_AT,
+        presto_audit_receipt_digest=clean_presto_digest,
+        artifact_digests={"presto_audit_receipt_sha256": clean_presto_digest},
+    )
+    tracker.log_run(healthy_record)
+    healthy_verdict = tracker.evaluate_drift(
+        healthy_record,
+        sdlc_envelope,
+        checked_at=RECORDED_AT + 10,
+        presto_verdict=clean_receipt,
+    )
+    assert healthy_verdict.passed is True
+    assert healthy_verdict.status is DriftVerdictStatus.PASS
+    assert tracker.read_records()[0].presto_audit_receipt_digest == clean_presto_digest
+
+    # 2. Leakage same-row via diff_k: y = lag_1 + diff_1 -> REJECTED_PRESTO_LEAKAGE.
+    lag_values = [15.0, 22.0, 10.0, 25.0, 30.0, 18.0, 20.0, 44.0]
+    diff_rows = [
+        [lag_values[i], clean_targets[i] - lag_values[i], clean_rows[i][0]]
+        for i in range(len(clean_targets))
+    ]
+    diff_receipt = auditor.audit_dataset_and_ablation(
+        feature_names=["build_duration_lag_1", "build_duration_diff_1", "commit_churn_log"],
+        rows=diff_rows,
+        targets=clean_targets,
+        circular_ablations=valid_ablations,
+    )
+    assert diff_receipt.passed is False
+    assert diff_receipt.status is PrestoVerdictStatus.REJECTED_SAME_ROW_LEAKAGE
+    assert any(
+        f.kind is SameRowRecoveryKind.DIFF_K_ADDITIVE for f in diff_receipt.same_row_findings
+    )
+
+    diff_record = EvalRunRecord.from_model_manifest(
+        run_id="eval-sdlc-presto-diff-leak-002",
+        experiment_name="arkhe-sdlc-predictive",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"model_family": "gbdt-sdlc"},
+        metrics={
+            "latency_p99_ms": 48.0,
+            "embedding_drift_psi": 0.04,
+            "presto_same_row_leakage_count": float(len(diff_receipt.same_row_findings)),
+            "presto_circular_ablation_verified": 1.0,
+            "presto_max_recoverable_r2": diff_receipt.max_recoverable_r2,
+        },
+        recorded_at=RECORDED_AT + 20,
+        presto_audit_receipt_digest=diff_receipt.compute_receipt_digest(),
+    )
+    diff_verdict = tracker.evaluate_drift(
+        diff_record,
+        sdlc_envelope,
+        checked_at=RECORDED_AT + 25,
+        presto_verdict=diff_receipt,
+    )
+    assert diff_verdict.passed is False
+    assert diff_verdict.status is DriftVerdictStatus.REJECTED_PRESTO_LEAKAGE
+    assert "presto_same_row_leakage_detected" in diff_verdict.reasons
+    assert "presto_same_row_diff_k_additive" in diff_verdict.reasons
+
+    # 3. Leakage same-row via pct_change_k: y = lag_1 * (1 + pct_change_1) -> REJECTED_PRESTO_LEAKAGE.
+    pct_rows = [
+        [lag_values[i], (clean_targets[i] - lag_values[i]) / lag_values[i], clean_rows[i][1]]
+        for i in range(len(clean_targets))
+    ]
+    pct_receipt = auditor.audit_dataset_and_ablation(
+        feature_names=[
+            "build_duration_lag_1",
+            "build_duration_pct_change_1",
+            "author_experience_days",
+        ],
+        rows=pct_rows,
+        targets=clean_targets,
+        circular_ablations=valid_ablations,
+    )
+    assert pct_receipt.passed is False
+    assert pct_receipt.status is PrestoVerdictStatus.REJECTED_SAME_ROW_LEAKAGE
+    assert any(
+        f.kind is SameRowRecoveryKind.PCT_CHANGE_K_RATIO for f in pct_receipt.same_row_findings
+    )
+
+    # 4. Ablação circular obrigatória ausente (`mean_n_steps`) -> REJECTED_PRESTO_LEAKAGE.
+    missing_ablation_receipt = auditor.audit_dataset_and_ablation(
+        feature_names=clean_features,
+        rows=clean_rows,
+        targets=clean_targets,
+        circular_ablations=(valid_ablations[0],),
+    )
+    assert missing_ablation_receipt.passed is False
+    assert missing_ablation_receipt.status is PrestoVerdictStatus.REJECTED_MISSING_CIRCULAR_ABLATION
+    assert missing_ablation_receipt.missing_circular_ablations == ("mean_n_steps",)
+    assert missing_ablation_receipt.circular_ablation_verified is False
+
+    # 5. Feature circular retida no candidato (`ablation_applied_to_candidate=False`) -> REJECTED.
+    retained_receipt = auditor.audit_dataset_and_ablation(
+        feature_names=clean_features,
+        rows=clean_rows,
+        targets=clean_targets,
+        circular_ablations=(
+            CircularAblationRecord(
+                feature_name="tr_log_testduration",
+                metric_name="f1",
+                baseline_metric=0.91,
+                ablated_metric=0.81,
+                ablation_applied_to_candidate=False,
+            ),
+            valid_ablations[1],
+        ),
+    )
+    assert retained_receipt.passed is False
+    assert retained_receipt.status is PrestoVerdictStatus.REJECTED_CIRCULAR_FEATURE_DEPENDENCE
+    assert "presto_circular_feature_retained_in_candidate" in retained_receipt.reasons
+
+    # 6. Envelope SDLC sem recibo PRESTO -> REJECTED_INVALID_RECORD fail-closed.
+    no_presto_record = EvalRunRecord.from_model_manifest(
+        run_id="eval-sdlc-missing-presto-003",
+        experiment_name="arkhe-sdlc-predictive",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"model_family": "gbdt-sdlc"},
+        metrics={"latency_p99_ms": 48.0, "embedding_drift_psi": 0.04},
+        recorded_at=RECORDED_AT + 30,
+    )
+    no_presto_verdict = tracker.evaluate_drift(
+        no_presto_record,
+        sdlc_envelope,
+        checked_at=RECORDED_AT + 35,
+    )
+    assert no_presto_verdict.passed is False
+    assert no_presto_verdict.status is DriftVerdictStatus.REJECTED_INVALID_RECORD
+    assert "missing_presto_audit_receipt_digest" in no_presto_verdict.reasons
+
+    # 7. Digest PRESTO forjado/divergente -> REJECTED_PRESTO_LEAKAGE fail-closed.
+    forged_record = replace(healthy_record, presto_audit_receipt_digest=_hex64("f"))
+    forged_verdict = tracker.evaluate_drift(
+        forged_record,
+        sdlc_envelope,
+        checked_at=RECORDED_AT + 40,
+        presto_verdict=clean_receipt,
+    )
+    assert forged_verdict.passed is False
+    assert forged_verdict.status is DriftVerdictStatus.REJECTED_PRESTO_LEAKAGE
+    assert "presto_audit_receipt_digest_mismatch" in forged_verdict.reasons
+
+    # 8. Validação end-to-end via CLI `scripts/record_mlops_eval.py --presto-audit-json`.
+    cli_script_path = REPO_ROOT / "scripts" / "record_mlops_eval.py"
+    eval_priv_hex, eval_pub_hex = generate_evaluator_keypair()
+    eval_receipt = evaluate_checkpoints_and_sign(
+        parent_checkpoint={"weights": [1.0, -2.0, 0.5, 0.25]},
+        candidate_checkpoint={"weights": [1.02, -2.0, 0.5, 0.25]},
+        heldout_suite={
+            "suite_id": "heldout-presto-sdlc-cli-v1",
+            "probes": [
+                {"input": [1.0, 0.0, 0.0, 0.0], "target": 1.0},
+                {"input": [0.0, 1.0, 0.0, 0.0], "target": -2.0},
+                {"input": [0.0, 0.0, 1.0, 0.0], "target": 0.5},
+                {"input": [0.0, 0.0, 0.0, 1.0], "target": 0.25},
+            ],
+        },
+        private_key_hex=eval_priv_hex,
+        evaluator_key_id="eval-kms-presto-cli",
+        receipt_id="eval-presto-cli-2026-001",
+        issued_at=RECORDED_AT + 50,
+    )
+
+    cli_receipt_path = tmp_path / "presto_cli_receipt.json"
+    cli_receipt_path.write_text(
+        json.dumps(
+            {
+                "receipt": eval_receipt.to_dict(),
+                "receipt_hash": eval_receipt.receipt_hash(),
+                "metrics": {"latency_p99_ms": 48.0, "embedding_drift_psi": 0.04},
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    cli_envelope_path = tmp_path / "presto_cli_envelope.json"
+    cli_envelope_path.write_text(
+        json.dumps(
+            {
+                "max_latency_p99_ms": 95.0,
+                "max_embedding_drift_psi": 0.20,
+                "sdlc_predictive_model": True,
+                "require_presto_leakage_audit": True,
+                "max_presto_recoverable_r2": 0.95,
+                "required_circular_ablation_features": ["tr_log_testduration", "mean_n_steps"],
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+    valid_presto_payload = {
+        "feature_names": clean_features,
+        "rows": clean_rows,
+        "targets": clean_targets,
+        "candidate_feature_names": clean_features,
+        "circular_ablations": [
+            {
+                "feature_name": "tr_log_testduration",
+                "metric_name": "f1",
+                "baseline_metric": 0.91,
+                "ablated_metric": 0.81,
+                "ablation_applied_to_candidate": True,
+            },
+            {
+                "feature_name": "mean_n_steps",
+                "metric_name": "f1",
+                "baseline_metric": 0.89,
+                "ablated_metric": 0.82,
+                "ablation_applied_to_candidate": True,
+            },
+        ],
+    }
+    assert audit_presto_sdlc_payload(valid_presto_payload).passed is True
+
+    cli_presto_clean_path = tmp_path / "presto_audit_clean.json"
+    cli_presto_clean_path.write_text(json.dumps(valid_presto_payload), encoding="utf-8")
+
+    cli_presto_diff_path = tmp_path / "presto_audit_diff_leak.json"
+    cli_presto_diff_path.write_text(
+        json.dumps(
+            {
+                **valid_presto_payload,
+                "feature_names": ["build_duration_lag_1", "build_duration_diff_1", "commit_churn"],
+                "rows": diff_rows,
+                "candidate_feature_names": [
+                    "build_duration_lag_1",
+                    "build_duration_diff_1",
+                    "commit_churn",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cli_presto_pct_path = tmp_path / "presto_audit_pct_leak.json"
+    cli_presto_pct_path.write_text(
+        json.dumps(
+            {
+                **valid_presto_payload,
+                "feature_names": [
+                    "build_duration_lag_1",
+                    "build_duration_pct_change_1",
+                    "author_experience_days",
+                ],
+                "rows": pct_rows,
+                "candidate_feature_names": [
+                    "build_duration_lag_1",
+                    "build_duration_pct_change_1",
+                    "author_experience_days",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cli_presto_no_ablation_path = tmp_path / "presto_audit_missing_ablation.json"
+    cli_presto_no_ablation_path.write_text(
+        json.dumps({**valid_presto_payload, "circular_ablations": []}),
+        encoding="utf-8",
+    )
+
+    cli_presto_unknown_key_path = tmp_path / "presto_audit_unknown_key.json"
+    cli_presto_unknown_key_path.write_text(
+        json.dumps({**valid_presto_payload, "bypass_presto_gate": True}),
+        encoding="utf-8",
+    )
+
+    cli_env = dict(os.environ)
+    cli_env.pop("MLFLOW_TRACKING_URI", None)
+
+    def _run_presto_cli(
+        presto_path: Path | None,
+        case_name: str,
+        extra_args: list[str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = [
+            sys.executable,
+            str(cli_script_path),
+            "--receipt",
+            str(cli_receipt_path),
+            "--envelope",
+            str(cli_envelope_path),
+            "--ledger",
+            str(tmp_path / f"cli_ledger_{case_name}.jsonl"),
+            "--commit-sha",
+            COMMIT_SHA,
+            "--trusted-pubkey",
+            eval_pub_hex,
+        ]
+        if presto_path is not None:
+            cmd.extend(["--presto-audit-json", str(presto_path)])
+        if extra_args:
+            cmd.extend(extra_args)
+        return subprocess.run(cmd, capture_output=True, text=True, env=cli_env, check=False)
+
+    # 8a. CLI saudável -> rc=0 e PASS.
+    proc_clean = _run_presto_cli(cli_presto_clean_path, "clean")
+    assert proc_clean.returncode == 0, f"CLI PRESTO limpo falhou: {proc_clean.stderr}"
+    clean_summary = json.loads(proc_clean.stdout)
+    assert clean_summary["verdict"]["passed"] is True
+    assert clean_summary["verdict"]["status"] == DriftVerdictStatus.PASS.value
+
+    # 8b. CLI com diff_k leakage -> rc=2 (mesmo tentando sobrescrever via --metric).
+    proc_diff = _run_presto_cli(
+        cli_presto_diff_path,
+        "diff_leak",
+        extra_args=["--metric", "presto_same_row_leakage_count=0"],
+    )
+    assert proc_diff.returncode == 2
+    diff_summary = json.loads(proc_diff.stdout)
+    assert diff_summary["verdict"]["passed"] is False
+    assert diff_summary["verdict"]["status"] == DriftVerdictStatus.REJECTED_PRESTO_LEAKAGE.value
+    assert "presto_same_row_leakage_detected" in diff_summary["verdict"]["reasons"]
+
+    # 8c. CLI com pct_change_k leakage -> rc=2.
+    proc_pct = _run_presto_cli(cli_presto_pct_path, "pct_leak")
+    assert proc_pct.returncode == 2
+    pct_summary = json.loads(proc_pct.stdout)
+    assert pct_summary["verdict"]["passed"] is False
+    assert pct_summary["verdict"]["status"] == DriftVerdictStatus.REJECTED_PRESTO_LEAKAGE.value
+    assert "presto_same_row_pct_change_k_ratio" in pct_summary["verdict"]["reasons"]
+
+    # 8d. CLI sem ablação de features circulares -> rc=2.
+    proc_no_ablation = _run_presto_cli(cli_presto_no_ablation_path, "no_ablation")
+    assert proc_no_ablation.returncode == 2
+    no_ablation_summary = json.loads(proc_no_ablation.stdout)
+    assert no_ablation_summary["verdict"]["passed"] is False
+    assert (
+        no_ablation_summary["verdict"]["status"] == DriftVerdictStatus.REJECTED_PRESTO_LEAKAGE.value
+    )
+    assert "presto_missing_circular_ablation" in no_ablation_summary["verdict"]["reasons"]
+
+    # 8e. CLI sem --presto-audit-json em envelope SDLC -> rc=2 (fail-closed).
+    proc_missing = _run_presto_cli(None, "missing_presto")
+    assert proc_missing.returncode == 2
+    missing_summary = json.loads(proc_missing.stdout)
+    assert missing_summary["verdict"]["passed"] is False
+    assert "missing_presto_audit_receipt_digest" in missing_summary["verdict"]["reasons"]
+
+    # 8f. CLI com chave desconhecida no payload PRESTO -> rc=1 (erro de contrato fail-closed).
+    proc_unknown = _run_presto_cli(cli_presto_unknown_key_path, "unknown_key")
+    assert proc_unknown.returncode == 1
+    assert "FAIL_CLOSED:" in proc_unknown.stderr

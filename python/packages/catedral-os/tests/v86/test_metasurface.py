@@ -64,3 +64,40 @@ class TestSiliconMetasurface:
         ms = SiliconMetasurface(config)
         assert ms.modulation_depth == 0.5
         assert ms.speed_ps == 10.0
+
+
+EXPECTED_EPISTEMIC_LOCKS = {
+    "evidence_tier": "ANALYTICAL_MODEL",
+    "simulation_only": True,
+    "fdtd_fem_validated": False,
+    "device_fabricated": False,
+    "authority_eligible": False,
+}
+
+
+def test_epistemic_metadata_fail_closed():
+    """Teste consumidor fail-closed: exige travas epistêmicas em get_status() e estimate_throughput()."""
+    default_ms = SiliconMetasurface()
+    custom_ms = SiliconMetasurface(MetasurfaceConfig(modulation_depth=0.4, speed_ps=15.0))
+    custom_ms.modulate(PauliSpinor(1.0, 0.0))
+
+    for ms in (default_ms, custom_ms):
+        status = ms.get_status()
+        throughput = ms.estimate_throughput()
+        for payload in (status, throughput):
+            for key, expected in EXPECTED_EPISTEMIC_LOCKS.items():
+                assert key in payload, f"Trava epistêmica obrigatória ausente: {key}"
+                assert payload[key] == expected, (
+                    f"Trava epistêmica violada para {key}: obtido {payload[key]!r}, esperado {expected!r}"
+                )
+                assert type(payload[key]) is type(expected), (
+                    f"Tipo inválido para trava epistêmica {key}: {type(payload[key]).__name__}"
+                )
+
+    # Garante cópia defensiva: mutar o dicionário retornado não pode contaminar chamadas futuras.
+    mutated = default_ms.get_status()
+    mutated["authority_eligible"] = True
+    mutated["evidence_tier"] = "FABRICATED_DEVICE"
+    fresh = default_ms.get_status()
+    assert fresh["authority_eligible"] is False
+    assert fresh["evidence_tier"] == "ANALYTICAL_MODEL"
