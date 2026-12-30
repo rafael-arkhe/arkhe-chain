@@ -7,6 +7,8 @@
 
 use crate::actuators::{JointCommand, DOF_COUNT};
 use crate::barrier::SafeStopMode;
+#[cfg(not(feature = "sim-test-only"))]
+use crate::ipc::IPC_ERR_FAULT_INJECTION_DISABLED;
 use crate::ipc::{
     decode_ethercat_ipc_json, AuthorizationRequest, IpcRequest, IpcResponse, PreemptionSummary,
     MAX_IPC_FRAME_BYTES,
@@ -1697,6 +1699,16 @@ fn dispatch_request(
             None,
             RT_REPLY_TIMEOUT,
         ),
+        #[cfg(not(feature = "sim-test-only"))]
+        _ => IpcResponse::Error {
+            code: IPC_ERR_FAULT_INJECTION_DISABLED.into(),
+            message: "injeção de falhas desabilitada em build de produção".into(),
+        },
+        #[cfg(feature = "sim-test-only")]
+        _ => IpcResponse::Error {
+            code: "unsupported_request".into(),
+            message: "requisição IPC não suportada pelo daemon".into(),
+        },
     }
 }
 
@@ -1997,5 +2009,87 @@ mod tests {
         let err = read_bounded_ipc_line(&mut bad_utf8, &mut line, 16).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(line.is_empty());
+    }
+
+    #[cfg(not(feature = "sim-test-only"))]
+    #[test]
+    fn production_build_rejects_fault_injection_fail_closed_under_feature_unification() {
+        let pool = FixedIpcCommandPool::new();
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("prod_feature_unification.sock");
+        let signing_key = SigningKey::from_bytes(&[95u8; 32]);
+        let verifying_key = signing_key.verifying_key().to_bytes();
+
+        let mut cfg = DaemonConfig::hardware(
+            sock.clone(),
+            "eth0".into(),
+            "eth1".into(),
+            "eth2".into(),
+            "eth3".into(),
+            verifying_key,
+        );
+        cfg.realtime = false;
+        cfg.cycle_period_us = 2_000;
+
+        let daemon =
+            EtherCatDaemonHandle::spawn_with_hardware_seam(cfg, InMemoryRedundantRing::new())
+                .expect("daemon com seam de hardware deve iniciar para teste de IPC");
+        let telemetry = daemon.telemetry_seqlock();
+
+        let mut client = UnixStream::connect(&sock).unwrap();
+
+        for raw in [
+            r#"{"op":"inject_cable_break","segment":18}"#,
+            r#"{"op":"repair_cable","segment":18}"#,
+        ] {
+            let decoded = decode_ethercat_ipc_json::<IpcRequest>(raw);
+
+            // 1. Verificação direta em `dispatch_request` quando `arkhe-ethercat-types/sim-test-only`
+            //    está ativo por unificação de features no workspace.
+            let expected_code = match decoded {
+                Ok(req) => {
+                    match dispatch_request(&pool, &telemetry, "ethercrab-dual-group", req) {
+                        IpcResponse::Error { code, .. } => {
+                            assert_eq!(code, IPC_ERR_FAULT_INJECTION_DISABLED);
+                        }
+                        other => panic!(
+                            "dispatch_request em produção deve rejeitar fail-closed com {IPC_ERR_FAULT_INJECTION_DISABLED}, obtido {other:?}"
+                        ),
+                    }
+                    assert_eq!(
+                        pool.total_enqueued(),
+                        0,
+                        "injeção de falha rejeitada nunca deve ser enfileirada no pool RT"
+                    );
+                    IPC_ERR_FAULT_INJECTION_DISABLED
+                }
+                Err(_) => "invalid_request",
+            };
+
+            // 2. Verificação ponta a ponta via socket Unix IPC do daemon.
+            client.write_all(raw.as_bytes()).unwrap();
+            client.write_all(b"\n").unwrap();
+            client.flush().unwrap();
+
+            let mut reader = BufReader::new(client.try_clone().unwrap());
+            let mut resp_line = String::new();
+            reader.read_line(&mut resp_line).unwrap();
+            let resp: IpcResponse =
+                serde_json::from_str(&resp_line).expect("resposta JSON válida do daemon");
+            match resp {
+                IpcResponse::Error { code, .. } => assert_eq!(code, expected_code),
+                other => panic!(
+                    "daemon em produção deve rejeitar {raw} com {expected_code}, obtido {other:?}"
+                ),
+            }
+            assert_eq!(
+                daemon.command_pool_enqueued_count(),
+                0,
+                "injeção de falha nunca deve alcançar o laço RT em build de produção"
+            );
+        }
+
+        daemon.shutdown();
     }
 }
