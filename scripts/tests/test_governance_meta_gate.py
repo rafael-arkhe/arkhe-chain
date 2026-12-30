@@ -1485,5 +1485,66 @@ class GovernanceCrossFrameworkParityTests(unittest.TestCase):
             )
 
 
+class LangInventoryAndLockfileProvenanceTests(unittest.TestCase):
+    def test_rejects_unregistered_kotlin_and_missing_adr033(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rogue_kt = root / "services" / "Rogue.kt"
+            rogue_kt.parent.mkdir(parents=True)
+            rogue_kt.write_text("package rogue\n", encoding="utf-8")
+            errors = cfl.validate_lang_inventory_and_lockfiles(root)
+            self.assertTrue(any("unregistered Kotlin file" in e for e in errors), errors)
+            rogue_kt.unlink()
+
+            allowed_rel = next(iter(sorted(cfl.ALLOWED_KOTLIN_MOBILE_PATHS)))
+            allowed_kt = root / allowed_rel
+            allowed_kt.parent.mkdir(parents=True, exist_ok=True)
+            allowed_kt.write_text("package ok\n", encoding="utf-8")
+            errors_no_adr = cfl.validate_lang_inventory_and_lockfiles(root)
+            self.assertTrue(
+                any(cfl.ADR_KOTLIN_EXCEPTION_REL in e for e in errors_no_adr),
+                errors_no_adr,
+            )
+
+            adr_path = root / cfl.ADR_KOTLIN_EXCEPTION_REL
+            adr_path.parent.mkdir(parents=True, exist_ok=True)
+            adr_path.write_text("# ADR-033\n", encoding="utf-8")
+            self.assertEqual(cfl.validate_lang_inventory_and_lockfiles(root), [])
+
+    def test_rejects_missing_go_sum_and_unhashed_python_requirements(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            go_mod = root / "evidence" / "svc" / "go.mod"
+            go_mod.parent.mkdir(parents=True)
+            go_mod.write_text("module example.com/svc\n\ngo 1.24\n", encoding="utf-8")
+            errors_go = cfl.validate_lang_inventory_and_lockfiles(root)
+            self.assertTrue(any("missing sibling `go.sum`" in e for e in errors_go), errors_go)
+
+            go_sum = go_mod.with_name("go.sum")
+            go_sum.write_text("", encoding="utf-8")
+            self.assertEqual(cfl.validate_lang_inventory_and_lockfiles(root), [])
+
+            req = root / "scripts" / "requirements-demo.txt"
+            req.parent.mkdir(parents=True)
+            req.write_text("cryptography==50.0.0\n", encoding="utf-8")
+            errors_req = cfl.validate_lang_inventory_and_lockfiles(root)
+            self.assertTrue(
+                any("missing `--hash=sha256:...`" in e for e in errors_req),
+                errors_req,
+            )
+
+            req.write_text(
+                "cryptography==50.0.0 \\\n    --hash=sha256:" + ("a" * 64) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(cfl.validate_lang_inventory_and_lockfiles(root), [])
+
+            (root / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+            errors_uv = cfl.validate_lang_inventory_and_lockfiles(root)
+            self.assertTrue(any("uv.lock" in e for e in errors_uv), errors_uv)
+            (root / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+            self.assertEqual(cfl.validate_lang_inventory_and_lockfiles(root), [])
+
+
 if __name__ == "__main__":
     unittest.main()

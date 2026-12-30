@@ -29,6 +29,7 @@ def test_qpe_contract_exposes_execution_regimes_and_result_keys():
         "shots",
         "seed",
         "simulation_mode",
+        "execution_envelope",
         "execution_regime",
         "backend",
         "authority",
@@ -204,3 +205,37 @@ def test_qpe_rejects_unconfigured_qpu_hardware_and_invalid_regime():
 
     with pytest.raises(ValueError, match="readout_error"):
         run_qpe(0.25, n_est=4, shots=64, simulation_mode="noisy_simulator", readout_error=0.8)
+
+
+@pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
+def test_qpe_results_expose_quantum_execution_envelope_and_deny_authority():
+    """run_qpe e run_qpe_with_plasma_noise devem expor QuantumExecutionEnvelope não-autoritativo."""
+    from arkhe_rf.quantum_pipeline import assert_non_authority_envelope
+
+    ideal = run_qpe(0.25, n_est=6, shots=1024, seed=7)
+    assert "execution_envelope" in ideal
+    ideal_env = assert_non_authority_envelope(ideal["execution_envelope"])
+    assert ideal_env["execution_regime"] == "ideal_simulator"
+    assert ideal_env["backend"] == "qiskit.primitives.StatevectorSampler"
+    assert ideal_env["sdk_version"].startswith("qiskit==")
+    assert ideal_env["seed"] == 7
+    assert ideal_env["shots"] == 1024
+    assert ideal_env["noise_model"] == "none"
+    assert ideal_env["authority_eligible"] is False
+
+    clean = run_qpe_with_plasma_noise(0.25, n_est=6, shots=1024, density_perturb=0.0, seed=7)
+    clean_env = assert_non_authority_envelope(clean["execution_envelope"])
+    assert clean_env["execution_regime"] == "ideal_simulator"
+    assert clean_env["noise_model"] == "none"
+    assert clean_env["authority_eligible"] is False
+
+    noisy = run_qpe_with_plasma_noise(0.25, n_est=6, shots=1024, density_perturb=10.0, seed=7)
+    noisy_env = assert_non_authority_envelope(noisy["execution_envelope"])
+    assert noisy_env["execution_regime"] == "noisy_simulator"
+    assert "dpdm_plasma_phase_noise" in noisy_env["noise_model"]
+    assert noisy_env["shots"] == 1024
+    assert noisy_env["seed"] == 7
+    assert noisy_env["authority_eligible"] is False
+
+    with pytest.raises(ValueError, match="authority_eligible"):
+        assert_non_authority_envelope({**noisy_env, "authority_eligible": True})

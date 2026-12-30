@@ -1027,12 +1027,23 @@ async fn broker_fails_closed_when_warden_absent_or_denied() {
         "nenhum efeito externo pode ser executado sem verificação W1 do Warden"
     );
 
-    // 2. Warden presente, mas negando W1 (concessão revogada via W2): DEVE falhar fechado.
+    // 2. Warden real via IPC Unix negando W1 (W2 revoke_grant e W3 engage_halt): DEVE falhar fechado.
     let warden_db = dir.join("warden-denied.sqlite");
     let warden_sock = dir.join("warden-denied.sock");
-    let policy = WardenPeerPolicy::new(vec![uid], vec![], vec![], None).unwrap();
+    let safety_officer_sk = SigningKey::from_bytes(&[0xB2u8; 32]);
+    let mut trusted_authorities = BTreeMap::new();
+    trusted_authorities.insert(
+        "key-safety-officer".to_string(),
+        (
+            safety_officer_sk.verifying_key(),
+            AuthorityRole::SafetyOfficer,
+        ),
+    );
+    let policy = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
     let engine = Arc::new(
-        WardenEngine::open_with_mode(&warden_db, policy, InitialWardenMode::Open).unwrap(),
+        WardenEngine::open_with_mode(&warden_db, policy, InitialWardenMode::Open)
+            .unwrap()
+            .with_trusted_authorities(trusted_authorities),
     );
     let (tx, rx) = watch::channel(false);
     let sock_clone = warden_sock.clone();
@@ -1040,15 +1051,9 @@ async fn broker_fails_closed_when_warden_absent_or_denied() {
     wait_for_socket(&warden_sock).await;
 
     let warden_client = UnixSocketWardenClient::new(warden_sock.clone(), Duration::from_secs(2));
-    let grant_id = canonical_grant_id("agent-prod", "publish", "prod-api");
-    warden_client
-        .revoke_grant(&grant_id, "agent-prod", "fail-closed-denied-test")
-        .await
-        .unwrap();
-
-    let cfg_denied = build_broker_config(&dir, &qual_signer, uid, now, warden_sock, 2_000);
-    let daemon_denied = BrokerDaemon::new(
-        cfg_denied,
+    let cfg_ipc = build_broker_config(&dir, &qual_signer, uid, now, warden_sock, 2_000);
+    let daemon_ipc = BrokerDaemon::new(
+        cfg_ipc,
         store.clone(),
         ks,
         executor.clone(),
@@ -1056,8 +1061,14 @@ async fn broker_fails_closed_when_warden_absent_or_denied() {
         receipt_signer,
     );
 
+    // 2a. W2: revoga concessão `publish` -> broker bloqueia com 0 efeitos.
+    let grant_id = canonical_grant_id("agent-prod", "publish", "prod-api");
+    warden_client
+        .revoke_grant(&grant_id, "agent-prod", "fail-closed-denied-test")
+        .await
+        .unwrap();
     enqueue_job(&store, 51, "agent-prod", "publish", "prod-api");
-    let out_denied = daemon_denied.process_one(now).await.unwrap();
+    let out_denied = daemon_ipc.process_one(now).await.unwrap();
     assert!(
         matches!(
             out_denied,
@@ -1071,6 +1082,41 @@ async fn broker_fails_closed_when_warden_absent_or_denied() {
         0,
         "nenhum efeito externo pode ser executado quando Warden nega W1"
     );
+
+    // 2b. W3: halt global -> bloqueia até concessão não revogada (`read`).
+    warden_client.engage_halt("halt-w3-e2e").await.unwrap();
+    enqueue_job(&store, 52, "agent-prod", "read", "prod-api");
+    let out_halted = daemon_ipc.process_one(now).await.unwrap();
+    assert!(
+        matches!(
+            out_halted,
+            ProcessOutcome::BlockedByWarden { ref reason, .. }
+                if reason.contains("FAIL_CLOSED") && reason.contains("WardenHalted")
+        ),
+        "broker deve falhar fechado quando Warden está em halt: {out_halted:?}"
+    );
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+
+    // 3. Após reset W4 assinado por autoridade não-operadora (`SafetyOfficer`), concessão não revogada (`read`) executa normalmente.
+    let reset_order = sign_reset_order(
+        "ord-w4-reset-absent-or-denied",
+        "key-safety-officer",
+        AuthorityRole::SafetyOfficer,
+        "reset-w4-e2e",
+        current_unix_secs(),
+        &safety_officer_sk,
+    );
+    warden_client
+        .reset_with_signed_order(&reset_order)
+        .await
+        .unwrap();
+    enqueue_job(&store, 53, "agent-prod", "read", "prod-api");
+    let out_allowed = daemon_ipc.process_one(now).await.unwrap();
+    assert!(
+        matches!(out_allowed, ProcessOutcome::Succeeded { .. }),
+        "concessão válida deve executar após W1 Allow: {out_allowed:?}"
+    );
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
 
     let _ = tx.send(true);
     server.await.unwrap().unwrap();

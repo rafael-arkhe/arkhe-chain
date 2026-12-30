@@ -13,6 +13,18 @@ Este diretório pertence canonicamente a `rafael-arkhe/arkhe-chain` (registrado 
 
 ## Execução dos Testes
 
+### Testes Unitários e de Contrato em Node Puro (sem Playwright)
+
 ```bash
 node --test browser/arkhe-agi-browser/tests/*.test.mjs
+```
+
+### Harness E2E em Navegador Real (Playwright: Chromium MV3 + Firefox Gecko)
+
+Requer Playwright instalado no workspace (`pnpm install --frozen-lockfile`) e emite recibo JSON assinado em Ed25519 com a matriz executável `AB-AC01..AB-AC25`:
+
+```bash
+ARKHE_HARNESS_BROWSERS=chromium,firefox \
+ARKHE_HARNESS_RECEIPT_OUT=/tmp/arkhe-webext-receipt.json \
+node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
 ```

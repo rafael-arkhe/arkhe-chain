@@ -6735,6 +6735,16 @@ test('USF P7 telemetria viva UsfAcMatrixTelemetryV1: RFC 8785 JCS, TTL fail-clos
   // 9. Guarda anti-regressão: sem contagem estática hardcoded em development.mjs ou page.tsx
   const devSrc = readFileSync(join(root, 'lib/development.mjs'), 'utf8');
   assert.equal(
+    devSrc.includes('USF_SHA256_DIGEST_RE'),
+    false,
+    'lib/development.mjs não pode reintroduzir regex duplicada USF_SHA256_DIGEST_RE',
+  );
+  assert.equal(
+    devSrc.includes('USF_PLACEHOLDER_SHA256_DIGEST_RE'),
+    false,
+    'lib/development.mjs não pode reintroduzir regex duplicada USF_PLACEHOLDER_SHA256_DIGEST_RE',
+  );
+  assert.equal(
     /canonical_labs_count\s*:\s*25\b/.test(devSrc),
     false,
     'lib/development.mjs não pode reintroduzir canonical_labs_count: 25 estático',
@@ -7350,6 +7360,18 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
   });
   assert.equal(promotionValid.allowed, true);
   assert.equal(promotionValid.verdict, 'ALLOWED');
+
+  const agiContractSrc = readFileSync(join(root, 'lib/usf-agi-contract.ts'), 'utf8');
+  assert.equal(
+    agiContractSrc.includes('SHA256_DIGEST_RE'),
+    false,
+    'lib/usf-agi-contract.ts não pode reintroduzir regex duplicada SHA256_DIGEST_RE',
+  );
+  assert.equal(
+    agiContractSrc.includes('PLACEHOLDER_SHA256_DIGEST_RE'),
+    false,
+    'lib/usf-agi-contract.ts não pode reintroduzir regex duplicada PLACEHOLDER_SHA256_DIGEST_RE',
+  );
 
   // 3. Exportação JCS preservando os 4 portões normativos
   const exported = agi.buildAgiJcsExportPayload({
