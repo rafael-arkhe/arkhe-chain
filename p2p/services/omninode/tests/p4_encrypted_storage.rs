@@ -1,20 +1,23 @@
 //! Testes de consumidor e negativos *fail-closed* do plano P4 no armazenamento SQLite WAL
-//! do OmniNode (`I-07` / `I-08` / `P2P-AC16` / `P2P-AC17`).
+//! do OmniNode (`I-07` / `I-08` / `P2P-AC16..AC18`).
 //!
 //! Valida que o `ChunkStore` / `ChunkStorage` conectado ao codec único
 //! [`arkhe_p2p::XChaCha20Poly1305ChunkCodec`] (compatível com `omninode-client-js`):
 //! 1. Rejeita qualquer tentativa de persistir texto claro ou envelope sem AEAD válido;
 //! 2. Persiste e recupera chunks cifrados `XChaCha20-Poly1305` com durabilidade SQLite WAL;
 //! 3. Detecta e rejeita *fail-closed* corrupção de ciphertext (divergência de digest `BLAKE3-256`)
-//!    e adulteração de envelope/tag Poly1305 mesmo se o digest externo for forjado em disco.
+//!    e adulteração de envelope/tag Poly1305 mesmo se o digest externo for forjado em disco;
+//! 4. Mantém o adaptador Filecoin Fase 4B (Lotus/Boost) *fail-closed* (`HOLD`) atrás de flag explícita.
 
 use arkhe_omninode_client::CidV1;
 use arkhe_p2p::{
     p4_storage::{
-        EncryptedStorageEnvelope, PinStatus, AEAD_ALG_XCHACHA20_POLY1305, ENVELOPE_VERSION,
-        XCHACHA20_KEY_BYTES, XCHACHA20_NONCE_BYTES,
+        seal_encrypted_payload, DealVerdict, EncryptedStorageEnvelope, FilecoinDealQuery,
+        FilecoinPhase4bConfig, FilecoinProofVerifier, GatedFilecoinProofVerifier, P4StorageError,
+        PinStatus, AEAD_ALG_XCHACHA20_POLY1305, ENVELOPE_VERSION, XCHACHA20_KEY_BYTES,
+        XCHACHA20_NONCE_BYTES,
     },
-    EncryptedChunkCodec, XChaCha20Poly1305ChunkCodec,
+    EncryptedChunkCodec, EndpointPolicy, XChaCha20Poly1305ChunkCodec,
 };
 use omninode_service::storage::{ChunkStorage, ChunkStorageError};
 use rusqlite::{params, Connection};
@@ -249,4 +252,41 @@ fn omninode_p4_codec_matches_deterministic_xchacha20_omninode_client_js_vector()
         .expect("decifrar chunk determinístico")
         .expect("plaintext recuperado");
     assert_eq!(decrypted, plaintext);
+}
+
+#[tokio::test]
+async fn filecoin_phase4b_adapter_fails_closed_when_flag_disabled() {
+    let verifier = GatedFilecoinProofVerifier::from_config(
+        &FilecoinPhase4bConfig::disabled(),
+        EndpointPolicy::default(),
+    )
+    .expect("construção com Fase 4B desabilitada deve retornar verificador fail-closed");
+    assert!(!verifier.is_enabled());
+
+    let query = FilecoinDealQuery {
+        deal_id: 42,
+        expected_piece_cid: "baga6ea4seaqexamplepiececid000000000000000000000000000000000"
+            .to_string(),
+        expected_piece_size: Some(2048),
+        expected_provider: None,
+        current_epoch: Some(100),
+        inclusion_proof: None,
+    };
+
+    let (envelope, _ct) =
+        seal_encrypted_payload(&[0x11u8; 32], b"prova-filecoin-fase4b").expect("envelope válido");
+    let err = verifier
+        .verify_deal_proof(&envelope, &query)
+        .await
+        .expect_err("verificador Filecoin Fase 4B desabilitado deve falhar fechado com HOLD");
+    assert!(
+        matches!(
+            err,
+            P4StorageError::UnverifiedDealProof {
+                verdict: DealVerdict::Hold,
+                ..
+            }
+        ),
+        "esperado UnverifiedDealProof(Hold), obtido: {err:?}"
+    );
 }
