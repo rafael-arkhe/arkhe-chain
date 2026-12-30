@@ -458,7 +458,7 @@ async fn dast_http_input_validation_blocks_traversal_injection_and_crlf_without_
     }
 
     // Query com NUL, CRLF ou tamanho acima do limite é rejeitada com 400 sem vazar stack trace
-    // tanto em /v1/ask quanto em /v1/ask/stream.
+    // tanto em POST /v1/ask quanto em POST /v1/ask/stream.
     for endpoint in ["/v1/ask", "/v1/ask/stream"] {
         for malicious_query in [
             "hello\r\nX-Injected: true".to_string(),
@@ -475,7 +475,7 @@ async fn dast_http_input_validation_blocks_traversal_injection_and_crlf_without_
             assert_eq!(
                 resp.status(),
                 reqwest::StatusCode::BAD_REQUEST,
-                "{endpoint} deveria rejeitar query maliciosa com 400"
+                "endpoint {endpoint} deveria rejeitar query maliciosa com 400"
             );
             let body = resp.text().await.unwrap();
             assert!(!body.contains("panicked at") && !body.contains("src/"));

@@ -196,7 +196,8 @@ pub fn validate_receipt_id(receipt_id: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Valida `query` de `POST /v1/ask` contra bytes NUL/CRLF e payloads excessivos.
+/// Valida `query` de `POST /v1/ask` e `POST /v1/ask/stream` contra consulta vazia,
+/// bytes NUL/CRLF, caracteres de controle e payloads excessivos.
 pub fn validate_ask_query(query: &str) -> Result<(), &'static str> {
     if query.len() > MAX_ASK_QUERY_BYTES {
         return Err("query_too_large");
@@ -206,6 +207,9 @@ pub fn validate_ask_query(query: &str) -> Result<(), &'static str> {
         .any(|b| b == 0 || b == b'\r' || (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7f)
     {
         return Err("invalid_query");
+    }
+    if query.trim().is_empty() {
+        return Err("empty_query");
     }
     Ok(())
 }
@@ -384,15 +388,14 @@ where
         })?;
 
         if let Err(code) = validate_ask_query(&parsed.query) {
+            if code == "empty_query" {
+                return Err(AskError::EmptyQuery.into_response());
+            }
             return Err(ask_problem(
                 StatusCode::BAD_REQUEST,
                 code,
                 "Consulta inválida ou fora dos limites permitidos.",
             ));
-        }
-
-        if parsed.query.trim().is_empty() {
-            return Err(AskError::EmptyQuery.into_response());
         }
 
         Ok(Self(parsed))

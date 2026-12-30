@@ -1834,14 +1834,15 @@ async fn ask_stream_redacts_internal_saga_and_custody_errors_in_sse_frame() {
     use arkhe_ask::custody_client::CustodyClient;
     use arkhe_ask::events::{ProofJournal, SagaState};
     use arkhe_ask::pipeline::CitationProof;
-    use arkhe_ask::providers::invariant::{
-        InvariantRetriever, SignedSnapshotCheckpoint, SnapshotCheckpointTrust,
-    };
+    use arkhe_ask::providers::invariant::InvariantRetriever;
     use arkhe_ask::providers::EchoProvider;
     use arkhe_ask::{router_with_readiness_and_custody, ReadinessState};
     use arkhe_custody::bundle::{
         CustodyCommitRequest, CustodyCommitResponse, CustodyCompensateRequest,
         CustodyCompensateResponse, MultiRailCustodyBundle,
+    };
+    use arkhe_verify_core::snapshot_checkpoint::{
+        SignedSnapshotCheckpoint, SnapshotCheckpointTrust, SNAPSHOT_CHECKPOINT_VERSION,
     };
     use ed25519_dalek::{Signer as _, SigningKey};
     use std::collections::BTreeMap;
@@ -1854,7 +1855,6 @@ async fn ask_stream_redacts_internal_saga_and_custody_errors_in_sse_frame() {
     let snapshot_sk = SigningKey::from_bytes(&[9u8; 32]);
     let snapshot_trust =
         SnapshotCheckpointTrust::single_key("snap-key-1", snapshot_sk.verifying_key().to_bytes());
-
     let base = InvariantRetriever::new(
         InMemoryStore {
             chunks: chunks.clone(),
@@ -1868,7 +1868,7 @@ async fn ask_stream_redacts_internal_saga_and_custody_errors_in_sse_frame() {
     .unwrap();
     let root = base.snapshot_root("demo-tenant").unwrap();
     let mut checkpoint = SignedSnapshotCheckpoint {
-        version: 1,
+        version: SNAPSHOT_CHECKPOINT_VERSION,
         tenant_id: "demo-tenant".into(),
         snapshot_id: "snap-sse-redact".into(),
         mmr_root: root,

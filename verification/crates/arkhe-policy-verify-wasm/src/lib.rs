@@ -15,16 +15,7 @@ getrandom::register_custom_getrandom!(fail_closed_getrandom);
 /// Context is authoritative host input, not part of the agent's request.
 #[cfg(feature = "js-bindings")]
 fn policy_check_bytes(request: &[u8], context: &[u8]) -> i32 {
-    if request.len() > 1_048_576 || context.len() > 65_536 {
-        return -1;
-    }
-    let Ok(request) = serde_json::from_slice(request) else {
-        return -1;
-    };
-    let Ok(context) = serde_json::from_slice(context) else {
-        return -1;
-    };
-    i32::from(arkhe_verify_core::policy::evaluate(&request, &context).is_ok())
+    arkhe_verify_core::policy::evaluate_json_bytes(request, context)
 }
 
 #[cfg(feature = "js-bindings")]
@@ -216,276 +207,86 @@ pub fn verify_p9_spt_txn_receipt(
     .map_err(JsValue::from_str)
 }
 
-#[cfg(feature = "js-bindings")]
-mod js_bindings_legacy {
-    use super::*;
-
-    /// Offline cryptographic/claims check for the Arkhe Ed25519 ID-JAG profile.
-    /// The caller must supply trusted key/issuer/audience/client, current time and enforce
-    /// live registration revocation and replay separately. This function grants no authority.
-    #[wasm_bindgen]
-    pub fn verify_auth_assertion(
-        token: &str,
-        public_key_hex: &str,
-        issuer: &str,
-        kid: &str,
-        audience: &str,
-        client_id: &str,
-        now: i64,
-    ) -> Result<String, JsValue> {
-        use arkhe_auth_md::token::{verify, TokenState, Trust, ID_JAG};
-        let fail = |message: &str| JsValue::from_str(message);
-        let bytes: [u8; 32] = hex::decode(public_key_hex)
-            .map_err(|_| fail("invalid public key"))?
-            .try_into()
-            .map_err(|_| fail("invalid public key length"))?;
-        let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
-            .map_err(|_| fail("invalid public key"))?;
-        let trust = Trust {
-            issuer: issuer.into(),
-            kid: kid.into(),
-            key,
-            audience: audience.into(),
-            client_id: client_id.into(),
-            max_lifetime: 600,
-            max_auth_age: 3600,
-        };
-        let verified = verify(token, ID_JAG, &trust, now, &[], &mut TokenState::default())
-            .map_err(|e| fail(&e.to_string()))?;
-        Ok(verified.digest().to_hex())
-    }
-
-    #[wasm_bindgen]
-    pub fn blake3_hex(input: &[u8]) -> String {
-        hex::encode(arkhe_verify_core::hash::blake3_256(input))
-    }
-
-    #[wasm_bindgen]
-    pub fn canonicalize_gguf_json(json: &str) -> Result<String, JsValue> {
-        let v: serde_json::Value =
-            serde_json::from_str(json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let bytes = arkhe_verify_core::gguf::canonical::canonicalize_metadata(&v)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        Ok(hex::encode(bytes))
-    }
-
-    #[wasm_bindgen]
-    pub fn canonicalize_c2pa_json(json: &str) -> Result<String, JsValue> {
-        let v: serde_json::Value =
-            serde_json::from_str(json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let bytes = arkhe_verify_core::c2pa::claim::canonicalize_claim_v2(&v)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        Ok(hex::encode(bytes))
-    }
-
-    /// Build the exact hex payload an Arkhe C2PA claim signer must sign. This only
-    /// prepares bytes; it does not sign, authenticate the signer or grant authority.
-    #[wasm_bindgen]
-    pub fn c2pa_claim_signing_payload(
-        claim_json: &str,
-        kid: &str,
-        issuer: &str,
-        alg: &str,
-    ) -> Result<String, JsValue> {
-        let claim: serde_json::Value =
-            serde_json::from_str(claim_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let payload = arkhe_verify_core::c2pa::signature::signing_payload(&claim, kid, issuer, alg)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        Ok(hex::encode(payload))
-    }
-
-    /// Verify an Arkhe C2PA claim signature against pinned Ed25519 or ML-DSA-65 trust roots.
-    /// Standard C2PA/COSE validation, trust-root provenance and signer intent are
-    /// explicitly not performed by this profile.
-    #[wasm_bindgen]
-    pub fn verify_c2pa_claim_signature(
-        envelope_json: &str,
-        trust_roots_json: &str,
-    ) -> Result<String, JsValue> {
-        let result = arkhe_verify_core::c2pa::signature::verify(envelope_json, trust_roots_json)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        serde_json::to_string(&result).map_err(|e| JsValue::from_str(&e.to_string()))
-    }
-
-    pub(super) fn decode_non_empty_fips204_context(
-        fips204_context_hex: &str,
-    ) -> Result<Vec<u8>, &'static str> {
-        let ctx = hex::decode(fips204_context_hex).map_err(|_| "invalid fips204_context_hex")?;
-        if ctx.is_empty() {
-            return Err("empty FIPS 204 context is forbidden; provide a registered context");
-        }
-        Ok(ctx)
-    }
-
-    /// Verifica uma assinatura ML-DSA-65 (FIPS 204) localmente via `arkhe-verify-primitives`,
-    /// exigindo um contexto FIPS 204 registrado em `Fips204Context::ALL` e não vazio codificado em hex (rejeita `&[]` fail-closed).
-    /// O pacote WASM canônico é `arkhe/safe-core-monorepo/crates/arkhe-verify-wasm`.
-    #[wasm_bindgen]
-    pub fn verify_ml_dsa_65(
-        message: &[u8],
-        signature_hex: &str,
-        public_key_hex: &str,
-        fips204_context_hex: &str,
-    ) -> Result<bool, JsValue> {
-        let sig =
-            hex::decode(signature_hex).map_err(|_| JsValue::from_str("invalid signature_hex"))?;
-        let pk =
-            hex::decode(public_key_hex).map_err(|_| JsValue::from_str("invalid public_key_hex"))?;
-        let ctx =
-            decode_non_empty_fips204_context(fips204_context_hex).map_err(JsValue::from_str)?;
-        match arkhe_verify_primitives::ml_dsa_65::verify_ml_dsa_65(message, &sig, &pk, &ctx) {
-            Ok(()) => Ok(true),
-            Err(arkhe_verify_primitives::ml_dsa_65::MlDsa65Error::InvalidSignature) => Ok(false),
-            Err(e) => Err(JsValue::from_str(&e.to_string())),
-        }
-    }
-
-    pub(super) fn verify_mmr_inner(
-        leaf: &[u8],
-        proof_json: &str,
-        root: &[u8],
-    ) -> Result<bool, String> {
-        if proof_json.len() > 65_536 {
-            return Err("MMR proof JSON too large".to_string());
-        }
-        let proof: arkhe_verify_core::mmr::InclusionProof =
-            serde_json::from_str(proof_json).map_err(|e| e.to_string())?;
-        let root: [u8; 32] = root
-            .try_into()
-            .map_err(|_| "root must be 32 bytes".to_string())?;
-        match arkhe_verify_core::mmr::verify_inclusion_proof_bytes_checked(leaf, &proof, &root) {
-            Ok(()) => Ok(true),
-            Err(arkhe_verify_core::mmr::MmrError::RootMismatch) => Ok(false),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    /// Verify an `AKG-MMR-v2` BLAKE3 MMR inclusion proof offline; anchoring transport is not an authority.
-    #[wasm_bindgen]
-    pub fn verify_mmr(leaf: &[u8], proof_json: &str, root: &[u8]) -> Result<bool, JsValue> {
-        verify_mmr_inner(leaf, proof_json, root).map_err(|e| JsValue::from_str(&e))
-    }
-
-    /// Verify an `AKG-MMR-v2` M-to-N consistency proof offline.
-    #[wasm_bindgen]
-    pub fn verify_mmr_consistency_v2(
-        old_root: &[u8],
-        new_root: &[u8],
-        proof_json: &str,
-    ) -> Result<bool, JsValue> {
-        if proof_json.len() > 65_536 {
-            return Err(JsValue::from_str("MMR consistency proof JSON too large"));
-        }
-        let old_root: [u8; 32] = old_root
-            .try_into()
-            .map_err(|_| JsValue::from_str("old_root must be 32 bytes"))?;
-        let new_root: [u8; 32] = new_root
-            .try_into()
-            .map_err(|_| JsValue::from_str("new_root must be 32 bytes"))?;
-        let proof: arkhe_verify_core::mmr::ConsistencyProof =
-            serde_json::from_str(proof_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        match arkhe_verify_core::mmr::verify_consistency_proof_checked(&old_root, &new_root, &proof)
-        {
-            Ok(()) => Ok(true),
-            Err(arkhe_verify_core::mmr::MmrError::RootMismatch) => Ok(false),
-            Err(e) => Err(JsValue::from_str(&e.to_string())),
-        }
-    }
-    /// Synthetic CIN-like evidence only. Does not verify government identity or anchoring.
-    #[wasm_bindgen]
-    pub fn verify_gov_synthetic(
-        credential: &[u8],
-        bundle_json: &str,
-        trusted_key_hex: &str,
-    ) -> Result<bool, JsValue> {
-        if bundle_json.len() > 16384 {
-            return Err(JsValue::from_str("bundle too large"));
-        }
-        let bundle: arkhe_verify_core::gov::Bundle =
-            serde_json::from_str(bundle_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let key: [u8; 32] = hex::decode(trusted_key_hex)
-            .map_err(|_| JsValue::from_str("invalid trust key"))?
-            .try_into()
-            .map_err(|_| JsValue::from_str("invalid trust key length"))?;
-        arkhe_verify_core::gov::verify(credential, &bundle, &key)
-            .map_err(|e| JsValue::from_str(&e.to_string()))
-    }
-    /// Checks a synthetic lifecycle receipt against explicit host trust, time and challenge.
-    /// Does not validate native CIN/CMS signatures or fetch OCSP/CRLs.
-    #[wasm_bindgen]
-    pub fn verify_gov_lifecycle(
-        receipt_json: &str,
-        trust_json: &str,
-        context_json: &str,
-    ) -> Result<bool, JsValue> {
-        if receipt_json.len() > 16384 || trust_json.len() > 4096 || context_json.len() > 4096 {
-            return Err(JsValue::from_str("lifecycle input too large"));
-        }
-        let fail = |_| JsValue::from_str("invalid lifecycle JSON");
-        let receipt = serde_json::from_str(receipt_json).map_err(fail)?;
-        let trust = serde_json::from_str(trust_json).map_err(fail)?;
-        let context = serde_json::from_str(context_json).map_err(fail)?;
-        arkhe_verify_core::gov_lifecycle::verify(&receipt, &trust, &context)
-            .map_err(|e| JsValue::from_str(&e.to_string()))
-    }
-}
-
-#[cfg(feature = "js-bindings")]
-pub use js_bindings_legacy::{
-    blake3_hex, c2pa_claim_signing_payload, canonicalize_c2pa_json, canonicalize_gguf_json,
-    verify_auth_assertion, verify_c2pa_claim_signature, verify_gov_lifecycle, verify_gov_synthetic,
-    verify_ml_dsa_65, verify_mmr, verify_mmr_consistency_v2,
-};
-
 #[cfg(all(test, feature = "js-bindings"))]
 mod tests {
-    use super::js_bindings_legacy::{decode_non_empty_fips204_context, verify_mmr_inner};
+    use super::policy_check_bytes;
 
-    #[test]
-    fn verify_mmr_accepts_akg_mmr_v2_and_rejects_v1_fail_closed() {
-        let mut mmr = arkhe_verify_core::mmr::Mmr::new();
-        let leaves: Vec<[u8; 32]> = (1u8..=5)
-            .map(|i| {
-                let mut l = [0u8; 32];
-                l[31] = i;
-                mmr.append(l);
-                l
-            })
-            .collect();
-        let root = mmr.root();
-        let proof = mmr.generate_proof(2).expect("proof");
-        let proof_json = serde_json::to_string(&proof).expect("serialize");
+    fn sample_policy_request_json() -> String {
+        let zero32 = vec![0u8; 32];
+        let zero64 = vec![0u8; 64];
+        let action = serde_json::json!({
+            "operation_id": "op-1",
+            "amount_cents": 100,
+            "module_id": "mod.a",
+            "module_version": "1.0.0",
+            "payload": []
+        });
+        serde_json::json!({
+            "action": action,
+            "parameters_digest": zero32,
+            "record_hash": zero32,
+            "worker_record": {
+                "worker_id": "worker-1",
+                "action": action,
+                "intent_digest": zero32,
+                "signature": zero64
+            },
+            "signed_intent": {
+                "intent": {
+                    "principal_id": "alice",
+                    "audience": "arkhe-test",
+                    "policy_digest": zero32,
+                    "not_before": 100,
+                    "expires_at": 200,
+                    "action": action
+                },
+                "signature": zero64
+            }
+        })
+        .to_string()
+    }
 
-        assert_eq!(verify_mmr_inner(&leaves[2], &proof_json, &root), Ok(true));
-
-        let mut bad_root = root;
-        bad_root[0] ^= 0xff;
-        assert_eq!(
-            verify_mmr_inner(&leaves[2], &proof_json, &bad_root),
-            Ok(false)
-        );
-
-        let zero = [0u8; 32];
-        let v1_json = serde_json::json!([
-            {"kind": "node", "direction": "left", "hash": zero}
-        ])
-        .to_string();
-        assert!(verify_mmr_inner(&leaves[2], &v1_json, &root).is_err());
+    fn sample_policy_context_json(extra_principal_entry: bool) -> String {
+        let zero32 = serde_json::to_string(&vec![0u8; 32]).expect("serialize zero32");
+        let one32 = serde_json::to_string(&vec![1u8; 32]).expect("serialize one32");
+        let principal_keys = if extra_principal_entry {
+            format!(r#"{{"alice":{zero32},"alice":{one32}}}"#)
+        } else {
+            format!(r#"{{"alice":{zero32}}}"#)
+        };
+        format!(
+            r#"{{"policy":{{"policy_id":"p1","max_amount_cents":1000,"allowed":[["mod.a","1.0.0"]]}},"principal_keys":{principal_keys},"worker_keys":{{"worker-1":{zero32}}},"audience":"arkhe-test","now":150}}"#
+        )
     }
 
     #[test]
-    fn rejects_empty_fips204_context_hex() {
+    fn policy_check_bytes_rejects_duplicate_json_keys_fail_closed() {
+        let req = sample_policy_request_json();
+        let valid_ctx = sample_policy_context_json(false);
+        // Valid JSON parses and reaches policy::evaluate (returns 0 for dummy signature, not -1).
         assert_eq!(
-            decode_non_empty_fips204_context(""),
-            Err("empty FIPS 204 context is forbidden; provide a registered context")
+            policy_check_bytes(req.as_bytes(), valid_ctx.as_bytes()),
+            0,
+            "valid JSON must reach policy evaluation instead of failing parse"
         );
-    }
 
-    #[test]
-    fn accepts_non_empty_fips204_context_hex() {
+        // Duplicate key inside BTreeMap `principal_keys` must be rejected fail-closed (-1).
+        let dup_ctx = sample_policy_context_json(true);
         assert_eq!(
-            decode_non_empty_fips204_context("61726b68652d616669722d7632"),
-            Ok(b"arkhe-afir-v2".to_vec())
+            policy_check_bytes(req.as_bytes(), dup_ctx.as_bytes()),
+            -1,
+            "duplicate JSON key in context.principal_keys must fail closed with -1"
+        );
+
+        // Duplicate top-level key in request must also fail closed (-1).
+        let dup_req = format!(
+            r#"{{"record_hash":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],{}"#,
+            req.strip_prefix('{').expect("json object")
+        );
+        assert_eq!(
+            policy_check_bytes(dup_req.as_bytes(), valid_ctx.as_bytes()),
+            -1,
+            "duplicate JSON key in request must fail closed with -1"
         );
     }
 }

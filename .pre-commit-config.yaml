@@ -307,6 +307,18 @@ repos:
         language: system
         files: '^p2p/'
         pass_filenames: false
+      - id: typecheck-omninode-client-js
+        name: TypeScript typecheck (p2p/packages/omninode-client-js)
+        entry: pnpm --dir p2p --filter @arkhe/omninode-client-js run typecheck
+        language: system
+        files: '^p2p/packages/omninode-client-js/'
+        pass_filenames: false
+      - id: typecheck-p2p-browser-sdk
+        name: TypeScript typecheck (p2p/packages/p2p-browser-sdk)
+        entry: pnpm --dir p2p --filter @arkhe/p2p-browser-sdk run typecheck
+        language: system
+        files: '^p2p/packages/p2p-browser-sdk/'
+        pass_filenames: false
       - id: foundry-fmt-agievm
         name: Foundry format check (contracts/agievm)
         entry: bash -c 'cd contracts/agievm && forge fmt --check'
