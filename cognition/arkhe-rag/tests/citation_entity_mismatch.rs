@@ -1,6 +1,7 @@
 use arkhe_rag::citation::{
     extract_entities, has_negation_mismatch, keyword_overlap, CitationError, CitationVerifier,
     Claim, EntityKind, Evidence, NliEntailmentVerifier, NliLabel, NliScore, OverlapVerifier,
+    UnitThreshold,
 };
 
 #[test]
@@ -30,9 +31,7 @@ fn generic_claim_without_entity_passes() {
         text: "the capital city is large",
         evidence_id: "e1",
     }];
-    let v = OverlapVerifier {
-        min_keyword_overlap: 0.5,
-    };
+    let v = OverlapVerifier::with_min_overlap(0.5).expect("valid overlap threshold");
     assert!(v.verify(&claims, &evidence).is_ok());
 }
 
@@ -493,8 +492,9 @@ fn nli_default_pinned_multi_evidence_batch_parity_and_unknown_evidence_rejection
 
 #[test]
 fn nli_score_pair_and_batch_verify_bit_exact_parity_with_repeated_evidence() {
-    let mut strict_nli = NliEntailmentVerifier::default_pinned();
-    strict_nli.min_entailment_score = 0.999_999;
+    let strict_nli = NliEntailmentVerifier::default_pinned()
+        .with_min_entailment(0.999_999)
+        .expect("valid strict entailment threshold");
 
     let default_nli = NliEntailmentVerifier::default_pinned();
 
@@ -555,8 +555,9 @@ fn nli_score_pair_and_batch_verify_bit_exact_parity_with_repeated_evidence() {
         // para garantir que o caminho em lote usa a entrada em cache de evidence_id.
         let mut batch = Vec::new();
         if idx > 0 {
-            let mut warm_nli = NliEntailmentVerifier::default_pinned();
-            warm_nli.min_entailment_score = expected.entailment + 1e-12;
+            let warm_nli = NliEntailmentVerifier::default_pinned()
+                .with_min_entailment(expected.entailment + 1e-12)
+                .expect("valid warm entailment threshold");
             // Se a claim anterior tiver entailment maior que a alvo, ela passa e aquece o cache.
             let prev = passing_claims[0];
             let prev_chunk = evidence
@@ -566,7 +567,7 @@ fn nli_score_pair_and_batch_verify_bit_exact_parity_with_repeated_evidence() {
             let prev_score = warm_nli
                 .score_pair(prev_chunk.text, prev.text)
                 .expect("prev score");
-            if prev_score.entailment >= warm_nli.min_entailment_score {
+            if prev_score.entailment >= warm_nli.min_entailment_score().get() {
                 batch.push(prev);
             }
             batch.push(*claim);
@@ -692,64 +693,84 @@ fn overlap_verifier_resolves_evidence_id_via_hashmap_in_large_batch() {
 
 #[test]
 fn test_citation_verifiers_and_nli_score_fail_closed_on_nan_and_out_of_range_thresholds() {
+    let invalid_thresholds = [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.000_001,
+        -1.0,
+        1.000_001,
+        2.0,
+    ];
+
+    for bad in invalid_thresholds {
+        assert!(
+            matches!(
+                UnitThreshold::try_new(bad),
+                Err(CitationError::InvalidThreshold { .. })
+            ),
+            "UnitThreshold::try_new({bad:?}) deve rejeitar em modo fail-closed"
+        );
+        assert!(
+            matches!(
+                OverlapVerifier::with_min_overlap(bad),
+                Err(CitationError::InvalidThreshold { .. })
+            ),
+            "OverlapVerifier::with_min_overlap({bad:?}) deve rejeitar em modo fail-closed"
+        );
+        assert!(
+            matches!(
+                NliEntailmentVerifier::default_pinned().with_min_entailment(bad),
+                Err(CitationError::InvalidThreshold { .. })
+            ),
+            "NliEntailmentVerifier::with_min_entailment({bad:?}) deve rejeitar em modo fail-closed"
+        );
+    }
+
+    // Bordas válidas e canonicalização de -0.0 para 0.0.
+    let zero = UnitThreshold::try_new(-0.0).expect("-0.0 deve ser aceito e canonicalizado");
+    assert_eq!(zero.get().to_bits(), 0.0_f64.to_bits());
+    assert_eq!(UnitThreshold::try_new(0.0).expect("0.0 válido").get(), 0.0);
+    assert_eq!(UnitThreshold::try_new(1.0).expect("1.0 válido").get(), 1.0);
+
+    let overlap_ok = OverlapVerifier::with_min_overlap(0.5).expect("limiar 0.5 válido");
+    let nli_ok = NliEntailmentVerifier::default_pinned()
+        .with_min_entailment(0.6)
+        .expect("limiar 0.6 válido");
     let evidence = [Evidence {
+        id: "e1",
+        text: "The capital city is large and populated.",
+    }];
+    let claims = [Claim {
+        text: "the capital city is large",
+        evidence_id: "e1",
+    }];
+    assert!(overlap_ok.verify(&claims, &evidence).is_ok());
+    assert!(nli_ok.verify(&claims, &evidence).is_ok());
+
+    // Limiares válidos nos limites [0.0, 1.0] aceitam claim idêntica.
+    let exact_evidence = [Evidence {
         id: "e1",
         text: "Policy Alpha requires human approval for external transfer.",
     }];
-    let claims = [Claim {
+    let exact_claims = [Claim {
         text: "Policy Alpha requires human approval for external transfer.",
         evidence_id: "e1",
     }];
-
-    // 1. OverlapVerifier deve falhar fechado para limiares não-finitos ou fora de [0.0, 1.0].
-    for invalid_threshold in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 1.5] {
-        let overlap = OverlapVerifier {
-            min_keyword_overlap: invalid_threshold,
-        };
-        assert!(
-            matches!(
-                overlap.verify(&claims, &evidence),
-                Err(CitationError::InsufficientSupport { score, .. }) if score == 0.0
-            ),
-            "OverlapVerifier deve rejeitar limiar inválido {invalid_threshold:?} em modo fail-closed"
-        );
-    }
-
-    // Limiar válido nos limites [0.0, 1.0] continua aceitando claim idêntica.
     for valid_threshold in [0.0, 1.0] {
-        let overlap = OverlapVerifier {
-            min_keyword_overlap: valid_threshold,
-        };
+        let overlap =
+            OverlapVerifier::with_min_overlap(valid_threshold).expect("limiar de borda válido");
         assert!(
-            overlap.verify(&claims, &evidence).is_ok(),
+            overlap.verify(&exact_claims, &exact_evidence).is_ok(),
             "OverlapVerifier deve aceitar claim idêntica com limiar válido {valid_threshold}"
         );
     }
+    let valid_nli = NliEntailmentVerifier::default_pinned()
+        .with_min_entailment(0.0)
+        .expect("limiar 0.0 válido");
+    assert!(valid_nli.verify(&exact_claims, &exact_evidence).is_ok());
 
-    // 2. NliEntailmentVerifier deve falhar fechado para limiares não-finitos ou fora de [0.0, 1.0].
-    for invalid_threshold in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 1.5] {
-        let mut nli = NliEntailmentVerifier::default_pinned();
-        nli.min_entailment_score = invalid_threshold;
-        assert!(
-            matches!(
-                nli.verify(&claims, &evidence),
-                Err(CitationError::SemanticContradiction {
-                    verdict: NliLabel::Contradiction,
-                    entailment_score,
-                    contradiction_score,
-                    ..
-                }) if entailment_score == 0.0 && contradiction_score == 1.0
-            ),
-            "NliEntailmentVerifier deve rejeitar limiar inválido {invalid_threshold:?} em modo fail-closed"
-        );
-    }
-
-    // Limiar válido 0.0 continua aceitando claim idêntica.
-    let mut valid_nli = NliEntailmentVerifier::default_pinned();
-    valid_nli.min_entailment_score = 0.0;
-    assert!(valid_nli.verify(&claims, &evidence).is_ok());
-
-    // 3. NliScore::to_bps() deve retornar (10_000, 0, 0) para qualquer componente não-finito ou fora de [0.0, 1.0].
+    // NliScore::to_bps e try_to_bps devem ser fail-closed em NaN, ±Inf e fora de [0.0, 1.0].
     let invalid_scores = [
         NliScore {
             label: NliLabel::Entailment,
@@ -766,8 +787,26 @@ fn test_citation_verifiers_and_nli_score_fail_closed_on_nan_and_out_of_range_thr
         NliScore {
             label: NliLabel::Entailment,
             contradiction: 0.0,
+            neutral: 0.0,
+            entailment: f64::NAN,
+        },
+        NliScore {
+            label: NliLabel::Entailment,
+            contradiction: f64::INFINITY,
+            neutral: 0.0,
+            entailment: 0.0,
+        },
+        NliScore {
+            label: NliLabel::Entailment,
+            contradiction: 0.0,
             neutral: f64::INFINITY,
             entailment: 0.5,
+        },
+        NliScore {
+            label: NliLabel::Entailment,
+            contradiction: 0.0,
+            neutral: f64::NEG_INFINITY,
+            entailment: 1.0,
         },
         NliScore {
             label: NliLabel::Entailment,
@@ -788,22 +827,40 @@ fn test_citation_verifiers_and_nli_score_fail_closed_on_nan_and_out_of_range_thr
             entailment: 1.5,
         },
     ];
-    for score in invalid_scores {
+
+    for bad_score in invalid_scores {
+        assert!(
+            matches!(
+                bad_score.try_to_bps(),
+                Err(CitationError::InvalidNliScore { .. })
+            ),
+            "try_to_bps deve rejeitar {bad_score:?}"
+        );
         assert_eq!(
-            score.to_bps(),
+            bad_score.to_bps(),
             (10_000, 0, 0),
-            "NliScore::to_bps() deve falhar fechado para {score:?}"
+            "to_bps deve retornar (10_000, 0, 0) fail-closed para {bad_score:?}"
         );
     }
 
-    // 4. NliScore::to_bps() com valores finitos mantém consistência com entailment e soma exata 10_000.
+    // Valores finitos mantêm consistência com entailment e soma exata 10_000.
     let valid_score = NliScore {
+        label: NliLabel::Entailment,
+        contradiction: 0.125,
+        neutral: 0.25,
+        entailment: 0.625,
+    };
+    assert_eq!(valid_score.try_to_bps(), Ok((1_250, 2_500, 6_250)));
+    assert_eq!(valid_score.to_bps(), (1_250, 2_500, 6_250));
+
+    let valid_score_dec = NliScore {
         label: NliLabel::Entailment,
         contradiction: 0.1,
         neutral: 0.2,
         entailment: 0.7,
     };
-    assert_eq!(valid_score.to_bps(), (1_000, 2_000, 7_000));
+    assert_eq!(valid_score_dec.try_to_bps(), Ok((1_000, 2_000, 7_000)));
+    assert_eq!(valid_score_dec.to_bps(), (1_000, 2_000, 7_000));
 
     let zero_score = NliScore {
         label: NliLabel::Neutral,
@@ -811,6 +868,7 @@ fn test_citation_verifiers_and_nli_score_fail_closed_on_nan_and_out_of_range_thr
         neutral: 0.0,
         entailment: 0.0,
     };
+    assert_eq!(zero_score.try_to_bps(), Ok((10_000, 0, 0)));
     assert_eq!(zero_score.to_bps(), (10_000, 0, 0));
 
     let oversum_score = NliScore {
@@ -819,7 +877,8 @@ fn test_citation_verifiers_and_nli_score_fail_closed_on_nan_and_out_of_range_thr
         neutral: 0.6,
         entailment: 0.6,
     };
-    let (c, n, e) = oversum_score.to_bps();
+    let (c, n, e) = oversum_score.try_to_bps().expect("oversum finito válido");
     assert_eq!(c + n + e, 10_000);
     assert_eq!(e, 0);
+    assert_eq!(oversum_score.to_bps(), (c, n, e));
 }

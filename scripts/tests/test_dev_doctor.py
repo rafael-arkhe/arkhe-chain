@@ -788,18 +788,32 @@ def test_release_gate_workflows_pin_pyyaml_with_hashes() -> None:
         f"pyyaml=={expected_version}",
         f"--hash={expected_wheel_hash}",
     )
-    for rel_path in (
-        ".github/workflows/gate0-report-verify.yml",
-        ".github/workflows/monorepo-ci.yml",
-    ):
-        workflow_path = REPO_ROOT / rel_path
-        assert workflow_path.is_file(), f"Workflow obrigatório ausente: {workflow_path}"
-        content = workflow_path.read_text(encoding="utf-8")
-        missing = [token for token in required_tokens if token not in content]
-        assert not missing, (
-            f"{rel_path} deve instalar `pyyaml=={expected_version}` pinado com hash de `uv.lock`; "
-            f"tokens ausentes: {missing}"
-        )
+    gate0_path = REPO_ROOT / ".github/workflows/gate0-report-verify.yml"
+    assert gate0_path.is_file(), f"Workflow obrigatório ausente: {gate0_path}"
+    gate0_content = gate0_path.read_text(encoding="utf-8")
+    missing = [token for token in required_tokens if token not in gate0_content]
+    assert not missing, (
+        f".github/workflows/gate0-report-verify.yml deve instalar `pyyaml=={expected_version}` "
+        f"pinado com hash de `uv.lock`; tokens ausentes: {missing}"
+    )
+
+    monorepo_path = REPO_ROOT / ".github/workflows/monorepo-ci.yml"
+    assert monorepo_path.is_file(), f"Workflow obrigatório ausente: {monorepo_path}"
+    monorepo_content = monorepo_path.read_text(encoding="utf-8")
+    monorepo_required_tokens = (
+        "sha256sum -c -",
+        'uv" sync --frozen',
+        "uv run --frozen --no-sync python -m unittest discover -s scripts/tests",
+        "uv run --frozen --no-sync python -c",
+    )
+    monorepo_missing = [
+        token for token in monorepo_required_tokens if token not in monorepo_content
+    ]
+    assert not monorepo_missing, (
+        ".github/workflows/monorepo-ci.yml deve executar o job `python-runtime` sob "
+        "`uv sync --frozen` + `uv run --frozen --no-sync` com binário `uv` verificado por SHA-256 "
+        f"(resolvendo `pyyaml=={expected_version}` via `uv.lock`); tokens ausentes: {monorepo_missing}"
+    )
 
 
 def test_release_gates_trivy_test_supports_dual_yaml_and_stdlib_paths() -> None:

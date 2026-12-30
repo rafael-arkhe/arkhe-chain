@@ -601,7 +601,7 @@ mod cross_process_consumers {
                 Instant::now() < deadline,
                 "timeout aguardando socket Unix ADR-001"
             );
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(2));
         }
 
         let client = McuSafetyPlaneClient::connect_unix(
@@ -616,6 +616,19 @@ mod cross_process_consumers {
             5_000,
         )
         .expect("cliente UDS ADR-001 conectado");
+
+        let hb_ack = client
+            .evaluate_control_command(SafetyCommand::Heartbeat, 5_000_000)
+            .expect("heartbeat nominal inicial ADR-001");
+        assert!(
+            matches!(
+                hb_ack,
+                SafetyDecision::HeartbeatAck {
+                    stage: WatchdogStage::Nominal
+                }
+            ),
+            "heartbeat inicial ADR-001 deve manter watchdog Nominal: {hb_ack:?}"
+        );
 
         // 1. Validar propagação de joint_index (0..32) sem hardcode de joint_index: 0:
         // junta 32 possui limite de 8.0 Nm (distinto dos 20.0 Nm da junta 0).
@@ -702,6 +715,12 @@ mod cross_process_consumers {
             (proposal, token)
         };
 
+        assert_eq!(
+            executor
+                .forward_heartbeat(15_000_000)
+                .expect("falha ao enviar heartbeat nominal antes da execução ADR-001"),
+            WatchdogStage::Nominal
+        );
         let (p_ok, t_ok) = make_signed(1, 32);
         let ok_decision = executor.execute(&p_ok, &t_ok, state_hash, 20_000_000);
         match ok_decision {

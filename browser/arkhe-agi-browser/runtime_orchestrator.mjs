@@ -483,18 +483,6 @@ export class ArkheAgiBrowserRuntime {
         clock,
       });
     this.controlRegistry = options.controlRegistry ?? new ControlRegistry({ clock });
-    if (
-      options.platformCapabilityRegistry !== undefined &&
-      options.platformCapabilityRegistry !== null &&
-      !(options.platformCapabilityRegistry instanceof PlatformCapabilityRegistry)
-    ) {
-      throw new PlatformCapabilityError(
-        BROKER_REJECTION_CODES.REJECTED_INVALID_PLATFORM_CAPABILITY,
-        "platformCapabilityRegistry deve ser uma instância válida de PlatformCapabilityRegistry.",
-      );
-    }
-    this.platformCapabilityRegistry =
-      options.platformCapabilityRegistry ?? new PlatformCapabilityRegistry({ clock });
 
     if (options.absc_strict !== undefined && typeof options.absc_strict !== "boolean") {
       throw new TrustLayerError(
