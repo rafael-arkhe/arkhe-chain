@@ -37,6 +37,7 @@ from release_manifest_contract import (  # noqa: E402
     FamilySmokeResult,
     UnifiedReleaseManifest,
     load_unified_manifest,
+    loads_strict_json_object,
     sha256_file,
     verify_unified_manifest,
     write_sha256sums,
@@ -413,7 +414,10 @@ def build_and_smoke_unified_release(
     api_dir = out_dir / "api-http-grpc"
     api_dir.mkdir(parents=True, exist_ok=True)
     ports_src = repo_root / "config" / "ports.json"
-    ports_data = json.loads(ports_src.read_text(encoding="utf-8"))
+    ports_data = loads_strict_json_object(
+        ports_src.read_text(encoding="utf-8"),
+        context="config/ports.json",
+    )
     api_contract_path = api_dir / "api-http-grpc-contract.json"
     api_contract = {
         "version": version,
