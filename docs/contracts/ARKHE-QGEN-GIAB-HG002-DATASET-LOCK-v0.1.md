@@ -9,372 +9,524 @@
 
 ---
 
-## 1. Travas Epistêmicas e de Não-Autorização Obrigatórias
+## 1. Separação Epistêmica em 4 Níveis e Travas de Estado Final
 
-Este documento constitui **exclusivamente** uma especificação normativa em rascunho (*draft*). Nenhuma aquisição de dados, cálculo de checksum local, fixação de digest OCI, execução de pipeline bioinformático, execução de teste de aceitação ou emissão de resultado científico foi realizada ou autorizada por este contrato.
+Este documento constitui **exclusivamente** uma especificação normativa em rascunho (*draft*) com autorização documental (`DOCUMENT_AUTHORIZATION=AUTHORIZED`), mas **sem** autorização de aquisição de dataset, implementação, alocação de CPU/GPU, execução de pipeline, execução de testes ou congelamento.
 
-Todas as **25 travas epistêmicas e de não-autorização** abaixo são normativas, imutáveis neste estado e devem ser verificadas literalmente em modo *fail-closed*:
+### 1.1 Os 4 Níveis Epistêmicos Obrigatórios
 
-- `ESTADO=DATASET_LOCK_SPECIFIED_DRAFT`
-- `INTEGRIDADE_CRIPTOGRAFICA=SHA256_PENDING_ACQUISITION`
-- `COMPATIBILIDADE_ASSEMBLY=REQUIRES_LOCAL_VALIDATION`
-- `IMPLEMENTATION=NOT_AUTHORIZED`
-- `DOWNLOAD=NOT_PERFORMED`
-- `EXECUTION=NOT_PERFORMED`
-- `TESTS=NOT_RUN`
-- `FREEZE=NOT_AUTHORIZED`
-- `READ_INDEX=IDENTIFIED`
-- `READ_INDEX_SHA256=NOT_COMPUTED`
-- `FASTQ_ACQUISITION=NOT_PERFORMED`
+Toda afirmação sobre artefatos, containers, modelos ou integridade neste contrato deve classificar-se estritamente em um dos **4 níveis epistêmicos** abaixo, sendo proibida qualquer promoção implícita entre níveis:
+
+| Nível | Identificação Epistêmica (pt-BR / EN) | Significado Normativo | Estado Atual neste Contrato |
+| --- | --- | --- | --- |
+| **Nível 1** | **Identidade selecionada** (*selected identity*) | Identificação nominal de amostra, coleção de leituras, acesso de referência, versão de truth set e ferramentas candidatas escolhidas para o escopo `QGEN-SRQ-001`. | Parcialmente fixado documentalmente |
+| **Nível 2** | **Integridade publicada / evidência documental** (*published documentary evidence*) | Metadados, digests OCI de manifesto ou MD5 secundários reportados em documentação oficial ou secundária **sem** download, `pull` ou recálculo local. Não constitui validação criptográfica local. | Parcialmente disponível (DeepVariant OCI documental; SAMtools OCI e Truth VCF MD5 apenas como evidência secundária) |
+| **Nível 3** | **Integridade verificada localmente** (*locally verified integrity*) | Aquisição local auditada, verificação de tamanho em bytes, conferência de MD5 de origem (quando aplicável) e cálculo local independente de `SHA-256` em disco/runtime isolado. | **Não realizado** (`DATASET_INTEGRITY=NOT_VERIFIED`, `LOCAL_PULL=NOT_PERFORMED`) |
+| **Nível 4** | **Lock criptográfico** (*cryptographic lock*) | Congelamento imutável e assinado de todos os artefatos (`DL-001..DL-013`), containers, pesos de modelo e SBOM no manifesto `qgen_hg002_dataset_lock.json` após aprovação dos portões `DL-G01..DL-G08`, execução de `QGEN-DL-AT-001..022` e encerramento de `DL-B01..DL-B17`. | **Não estabelecido** (`DATASET_LOCK=NOT_ESTABLISHED`, `FREEZE=NOT_AUTHORIZED`) |
+
+### 1.2 Travas de Estado Final Obrigatórias (38 Flags Literais)
+
+Todas as **38 flags de estado final** abaixo são normativas, imutáveis neste rascunho e verificadas literalmente em modo *fail-closed*:
+
+- `DOCUMENT=ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1`
+- `DOCUMENT_STATUS=SPECIFIED_DRAFT`
+- `DOCUMENT_AUTHORIZATION=AUTHORIZED`
+- `SAMPLE=HG002_NA24385`
+- `READ_DATASET=ILLUMINA_WGS_2X250`
+- `EXPECTED_READ_PAIRS=34`
+- `EXPECTED_FASTQ_FILES=68`
+- `FASTQ_INVENTORY=PARTIALLY_IDENTIFIED`
+- `FASTQ_SIZES=NOT_OBSERVED`
 - `FASTQ_SHA256=NOT_COMPUTED`
+- `REFERENCE=GRCH38`
+- `REFERENCE_ACCESSION=GCA_000001405.15`
+- `REFERENCE_PROFILE=NO_ALT_ANALYSIS_SET`
 - `REFERENCE_SHA256=NOT_COMPUTED`
+- `TRUTH_SET=GIAB_V4.2.1`
+- `TRUTH_SET_ROLE=LEGACY_COMPATIBILITY_TRACK`
 - `TRUTH_VCF_SHA256=NOT_COMPUTED`
 - `TRUTH_TBI_SHA256=NOT_COMPUTED`
 - `TRUTH_BED_SHA256=NOT_COMPUTED`
-- `OCI_DIGESTS=NOT_PINNED`
+- `DEEPVARIANT_OCI_DIGEST=DOCUMENTED`
+- `GATK_OCI_DIGEST=INCOMPLETE`
+- `BWA_MEM2_OCI_DIGEST=NOT_PINNED`
+- `SAMTOOLS_OCI_DIGEST=SECONDARY_EVIDENCE_PENDING_CONFIRMATION`
+- `BCFTOOLS_OCI_DIGEST=NOT_PINNED`
+- `HTSLIB_OCI_DIGEST=NOT_PINNED`
 - `MODEL_SHA256=NOT_COMPUTED`
-- `SBOM=NOT_GENERATED`
-- `DATASET_ACQUISITION=NOT_PERFORMED`
+- `DATASET_ACQUISITION=NOT_AUTHORIZED`
 - `DATASET_INTEGRITY=NOT_VERIFIED`
 - `ASSEMBLY_COMPATIBILITY=NOT_VERIFIED`
+- `FORMAT_COMPATIBILITY=NOT_TESTED`
 - `DATASET_LOCK=NOT_ESTABLISHED`
-- `SCIENTIFIC_RESULTS=NONE`
+- `IMPLEMENTATION=NOT_AUTHORIZED`
+- `EXECUTION=NOT_AUTHORIZED`
+- `CPU_GPU_ALLOCATION=NONE`
+- `TESTS=NOT_RUN`
+- `RESULTS=NONE`
 - `HOMOLOGATION=NOT_ESTABLISHED`
+- `FREEZE=NOT_AUTHORIZED`
 
-### Regra Absoluta de Zero Hashes Fabricados e Zero Downloads Reais
+**Veredito Normativo:**
+`SPECIFICATION_PARTIALLY_COMPLETE | DOCUMENTARY_IDENTITIES_PARTIALLY_FIXED | CRYPTOGRAPHIC_LOCK_NOT_ESTABLISHED | EXECUTION_NOT_AUTHORIZED`
 
-1. **Zero downloads reais:** nenhum arquivo FASTQ, FASTA de referência, VCF/TBI/BED de verdade-base, imagem OCI ou peso de modelo foi baixado durante a redação deste contrato (`DOWNLOAD=NOT_PERFORMED`, `DATASET_ACQUISITION=NOT_PERFORMED`).
-2. **Zero hashes fabricados ou presumidos:** é estritamente proibido inserir digests SHA-256 hexadecimais de 64 caracteres, digests MD5 hexadecimais de 32 caracteres ou digests OCI no formato `sha256:...` fabricados, copiados de memória ou presumidos neste documento ou no template `qgen_hg002_dataset_lock.json`. Todo campo criptográfico permanece obrigatoriamente com valor pendente (`NOT_COMPUTED` ou `NOT_PINNED`) até aquisição local auditável.
+### 1.3 Regra Absoluta de Evidência Documental vs. Verificação Local (Zero Hashes Locais Fabricados)
 
----
-
-## 2. Escopo Científico e Separação Estrita `v4.2.1` vs `v5.0q` (`QGEN-SRQ-001`)
-
-Este contrato especifica o congelamento futuro dos insumos de dados e ferramentas para a questão de pesquisa `QGEN-SRQ-001`, ancorada no genoma de referência do consórcio GIAB (*Genome in a Bottle*) para a amostra **HG002**.
-
-### 2.1 Identificação da Amostra, Sequenciamento e Referência (Trilha Legada `GRCh38` / `GIAB_V4.2.1`)
-
-| Dimensão | Especificação Normativa Literal | Observação |
-| --- | --- | --- |
-| Pergunta de Pesquisa | `QGEN-SRQ-001` | Escopo de linha de base clássica WGS humana |
-| Amostra | `SAMPLE=HG002` | Filho do trio Ashkenazim (GIAB / NIST) |
-| Acesso da Amostra | `SAMPLE_ACCESSION=NA24385` | Coriell / NIST RM 8391 |
-| Tecnologia de Sequenciamento | `SEQUENCING=ILLUMINA_WGS`, `PAIRED_END`, `2X250_BP` | Leituras pareadas Illumina 2x250 pb |
-| Cardinalidade de Leituras | `EXPECTED_READ_PAIRS=34`, `EXPECTED_FASTQ_FILES=68` | Lanes `L001`/`L002`, `chunks 001..017` (`2 lanes × 17 chunks × 2 extremidades R1/R2 = 68 arquivos`) |
-| Coleção Canônica | `AJtrio_Illumina_2x250bps_06012016_updated` | Índice de reads identificado (`READ_INDEX=IDENTIFIED`), aquisição não realizada (`FASTQ_ACQUISITION=NOT_PERFORMED`) |
-| Assembly de Referência | `ASSEMBLY=GRCh38` | Sistema de coordenadas desta trilha |
-| Acesso da Referência | `REFERENCE_ACCESSION=GCA_000001405.15` | GenBank / INSDC GRCh38 |
-| Perfil da Referência | `REFERENCE_PROFILE=NO_ALT_ANALYSIS_SET` | Conjunto de análise sem contigs alternativos (*no-alt*) |
-| Conjunto de Verdade-Base | `TRUTH_BENCHMARK=GIAB_V4.2.1` | Classificado como `LEGACY_COMPATIBILITY_TRACK` e `DEPRECATED_FOR_HG002` |
-
-### 2.2 Isolamento Rígido de Trilha: `GRCh38` / `GIAB_V4.2.1` vs `T2T_HG002_V1.1` / `GIAB_V5.0Q`
-
-O consórcio GIAB promoveu o benchmark `GIAB_V5.0Q` ancorado na montagem diploide telômero-a-telômero `T2T_HG002_V1.1`, marcando `GIAB_V4.2.1` como `DEPRECATED_FOR_HG002` e mantendo-o apenas como `LEGACY_COMPATIBILITY_TRACK` para reprodutibilidade comparativa histórica com pipelines clássicos em `GRCh38`.
-
-**Proibição Estrita de Mistura de Trilhas (*Hard Isolation Rule*):**
-
-1. `GIAB_V4.2.1` (`ASSEMBLY=GRCh38`, `REFERENCE_ACCESSION=GCA_000001405.15`, `REFERENCE_PROFILE=NO_ALT_ANALYSIS_SET`) e `GIAB_V5.0Q` (`T2T_HG002_V1.1`) pertencem a **trilhas de benchmark mutuamente exclusivas**.
-2. É **terminantemente proibido** misturar coordenadas genômicas, arquivos FASTA de referência, índices `.fai`/`.dict`/BWA-MEM2, VCFs de verdade-base, índices `.tbi`, regiões de alta confiança BED ou métricas de avaliação entre `GRCh38`/`GIAB_V4.2.1` e `T2T_HG002_V1.1`/`GIAB_V5.0Q`.
-3. Qualquer tentativa de validar chamadas alinhadas em `GRCh38` contra VCF/BED de `GIAB_V5.0Q`, ou chamadas alinhadas em `T2T_HG002_V1.1` contra VCF/BED de `GIAB_V4.2.1`, deve ser rejeitada imediatamente em modo *fail-closed*.
-4. A adoção da trilha `GIAB_V5.0Q` (`T2T_HG002_V1.1`) exige um contrato de trava de dataset dedicado e independente, não sendo coberta pelo lock de artefatos desta trilha `LEGACY_COMPATIBILITY_TRACK`.
+1. **Zero aquisições locais e zero pulls de imagem:** nenhum arquivo FASTQ, FASTA de referência, VCF/TBI/BED de verdade-base, peso de modelo ou imagem OCI foi baixado ou verificado localmente (`DATASET_ACQUISITION=NOT_AUTHORIZED`, `LOCAL_PULL=NOT_PERFORMED`, `LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED`).
+2. **Allowlist estrita de evidência documental/secundária:** os únicos digests externos citados neste documento pertencem estritamente ao **Nível 2 (Integridade publicada / evidência documental)**:
+   - Digest OCI de manifesto documental do `google/deepvariant:1.10.0` (`linux/amd64`): `sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6`;
+   - Digest OCI candidato de evidência secundária do `quay.io/biocontainers/samtools:1.25--h9dcdb79_0`: `sha256:d9652375d1cccafca56738b2c7c4fe6c5234dd798af3c3874f96f5f49f92c8a1`;
+   - MD5 reportado em referência secundária para o Truth VCF GIAB v4.2.1: `dc750b3807d4af1f7ffec852e9c2f771`.
+3. **Zero hashes locais fabricados:** qualquer outro digest SHA-256 de 64 hexadecimais (para FASTQ, FASTA, VCF, TBI, BED, pesos de modelo ou imagens GATK/BWA-MEM2/BCFtools/HTSlib) é estritamente proibido neste contrato e deve falhar imediatamente em validação *fail-closed*.
 
 ---
 
-## 3. Invariantes Normativos (`QGEN-DL-I01..I10`) e Ferramentas Candidatas
+## 2. Evidência Documental vs. Verificação Local por Artefato (`QGEN-SRQ-001`)
 
-### 3.1 Catálogo de Invariantes (`QGEN-DL-I01` a `QGEN-DL-I10`)
+### 2.1 Leituras Illumina WGS 2x250 (`READ_DATASET=ILLUMINA_WGS_2X250`)
 
-| ID | Título Normativo | Regra *Fail-Closed* |
-| --- | --- | --- |
-| `QGEN-DL-I01` | `MD5 ≠ SHA-256` | Somas MD5 publicadas em índices upstream servem apenas como verificação auxiliar de transporte e **jamais** substituem o cálculo e a verificação local de integridade criptográfica por SHA-256 (`INTEGRIDADE_CRIPTOGRAFICA=SHA256_PENDING_ACQUISITION`). |
-| `QGEN-DL-I02` | `no silent substitution` | É proibida qualquer substituição silenciosa de referência FASTA, arquivos FASTQ, arquivos de verdade-base (VCF/TBI/BED), pesos de modelo ou imagens OCI de ferramentas. Qualquer alteração de URI, versão ou digest invalida o lock e exige nova versão de contrato. |
-| `QGEN-DL-I03` | `epistemic separation` | Separação epistêmica estrita entre especificação (`DATASET_LOCK_SPECIFIED_DRAFT`), aquisição (`DOWNLOAD=NOT_PERFORMED`), verificação criptográfica (`DATASET_INTEGRITY=NOT_VERIFIED`), execução (`EXECUTION=NOT_PERFORMED`) e resultado científico (`SCIENTIFIC_RESULTS=NONE`). Nenhuma etapa pode inferir ou presumir a conclusão da etapa seguinte. |
-| `QGEN-DL-I04` | Isolamento Estrito `v4.2.1` vs `v5.0q` | Proibição absoluta de cruzamento de coordenadas, FASTAs, VCFs ou BEDs entre a trilha `GRCh38` / `GIAB_V4.2.1` (`LEGACY_COMPATIBILITY_TRACK`, `DEPRECATED_FOR_HG002`) e a trilha separada `T2T_HG002_V1.1` / `GIAB_V5.0Q`. |
-| `QGEN-DL-I05` | Completude Paired-End (`34` pares / `68` FASTQs) | A coleção `AJtrio_Illumina_2x250bps_06012016_updated` exige exatamente `EXPECTED_READ_PAIRS=34` pares e `EXPECTED_FASTQ_FILES=68` arquivos (`R1` e `R2`) distribuídos nas lanes `L001` e `L002`, cobrindo integralmente `chunks 001..017`, sem lacunas, duplicatas ou extremidades órfãs. |
-| `QGEN-DL-I06` | Compatibilidade de Assembly, Cabeçalhos e Dicionário | Os cabeçalhos de contigs (`.fai`, `.dict`, `@SQ` em BAM/CRAM, `##contig` em VCF e nomes de cromossomos em BED) devem corresponder exatamente ao perfil `ASSEMBLY=GRCh38` / `REFERENCE_ACCESSION=GCA_000001405.15` / `REFERENCE_PROFILE=NO_ALT_ANALYSIS_SET` (`COMPATIBILIDADE_ASSEMBLY=REQUIRES_LOCAL_VALIDATION`). |
-| `QGEN-DL-I07` | Pré-Condição de Lock Imutável Antes de Benchmark | Nenhuma execução de alinhamento, chamada de variantes ou avaliação (`hap.py`) é permitida enquanto `DATASET_LOCK=NOT_ESTABLISHED` ou `EXECUTION=NOT_PERFORMED` não forem formalmente promovidos mediante evidência verificada. |
-| `QGEN-DL-I08` | Fixação de Digests OCI, SHA-256 de Modelo e SBOM | Antes de qualquer execução, todas as imagens OCI candidatas devem ter digest imutável fixado (saindo de `OCI_DIGESTS=NOT_PINNED`), os pesos do modelo DeepVariant devem ter `MODEL_SHA256` computado localmente e um SBOM verificável deve ser emitido (saindo de `SBOM=NOT_GENERATED`). |
-| `QGEN-DL-I09` | Rejeição *Fail-Closed* em Checksums Ausentes ou Divergentes | Qualquer artefato da matriz `DL-001..DL-013` com SHA-256 ausente, `NOT_COMPUTED`, corrompido ou divergente do manifesto bloqueia imediatamente a promoção de estágio e aborta qualquer operação dependente. |
-| `QGEN-DL-I10` | Não-Autorização de Freeze e Homologação Prematuros | Enquanto qualquer bloqueador `DL-B01..DL-B16` permanecer aberto ou qualquer teste `QGEN-DL-AT-001..020` permanecer `NOT_RUN`, prevalecem obrigatoriamente `IMPLEMENTATION=NOT_AUTHORIZED`, `FREEZE=NOT_AUTHORIZED` e `HOMOLOGATION=NOT_ESTABLISHED`. |
+- **Amostra:** `SAMPLE=HG002_NA24385` (filho do trio Ashkenazim, GIAB / NIST RM 8391).
+- **Índice oficial de referência:** `sequence.index.AJtrio_Illumina_2x250bps_06012016_updated.HG002`
+- **Diretório oficial de leituras:** `NIST_Illumina_2x250bps/reads/`
+- **Cardinalidade esperada:** `EXPECTED_READ_PAIRS=34` pares e `EXPECTED_FASTQ_FILES=68` arquivos FASTQ (lanes `L001`/`L002`, `chunks 001..017`, extremidades `R1`/`R2`).
+- **Estado atual:** `FASTQ_INVENTORY=PARTIALLY_IDENTIFIED`, `FASTQ_SIZES=NOT_OBSERVED`, `FASTQ_SHA256=NOT_COMPUTED`, `DATASET_ACQUISITION=NOT_AUTHORIZED`.
 
-### 3.2 Ferramentas Candidatas (Somente Candidatas — `OCI_DIGESTS=NOT_PINNED`)
+#### Schema Obrigatório por Entrada FASTQ (13 Campos Exatos)
 
-As versões listadas abaixo são **candidatas normativas** para a trilha clássica `QGEN-SRQ-001`. Nenhum digest OCI foi fixado (`OCI_DIGESTS=NOT_PINNED`) e nenhuma execução foi autorizada (`IMPLEMENTATION=NOT_AUTHORIZED`, `EXECUTION=NOT_PERFORMED`):
-
-| Ferramenta Candidata | Papel na Pipeline | Restrição de Escopo | Estado OCI / Binário |
-| --- | --- | --- | --- |
-| `BWA-MEM2 2.3` | Alinhamento de leituras curtas `ILLUMINA_WGS` (`PAIRED_END`, `2X250_BP`) contra `GRCh38` (`NO_ALT_ANALYSIS_SET`) | Sem substituição silenciosa de versão ou parâmetros de índice | `OCI_DIGESTS=NOT_PINNED` |
-| `DeepVariant 1.10.0` | Chamada de variantes germinativas (`WGS`) | Exige fixação do perfil de modelo `WGS` com `MODEL_SHA256=NOT_COMPUTED` | `OCI_DIGESTS=NOT_PINNED` |
-| `GATK 4.7.0.0` | Pré-processamento / marcação de duplicatas / linha de base HaplotypeCaller | Apenas trilha `GRCh38` com `.dict` compatível | `OCI_DIGESTS=NOT_PINNED` |
-| `SAMtools/BCFtools/HTSlib 1.25` | Indexação `.fai`, manipulação BAM/CRAM/VCF, verificação de cabeçalhos `@SQ` e integridade BGZF | Paridade obrigatória entre componentes da suíte 1.25 | `OCI_DIGESTS=NOT_PINNED` |
-| `hap.py 0.3.15` | Avaliação comparativa germinativa contra `GIAB_V4.2.1` | `SOM_PY=OUT_OF_SCOPE` (avaliação somática via `som.py` está estritamente fora de escopo) | `OCI_DIGESTS=NOT_PINNED` |
-
----
-
-## 4. Matriz de Artefatos (`DL-001..DL-013`)
-
-Todos os 13 artefatos abaixo encontram-se em estado pendente de aquisição, geração ou verificação local. Nenhum digest criptográfico é declarado ou presumido.
-
-| ID | Artefato | Escopo / Especificação | Estado de Aquisição / Geração | Estado Criptográfico / Pin |
-| --- | --- | --- | --- | --- |
-| `DL-001` | Índice de Reads GIAB HG002 | Índice da coleção `AJtrio_Illumina_2x250bps_06012016_updated` (`READ_INDEX=IDENTIFIED`) | `DOWNLOAD=NOT_PERFORMED` | `READ_INDEX_SHA256=NOT_COMPUTED` |
-| `DL-002` | Conjunto FASTQ `L001` (`chunks 001..017`, `R1`/`R2`) | 17 pares / 34 arquivos FASTQ da lane `L001` (`SAMPLE=HG002`, `NA24385`) | `FASTQ_ACQUISITION=NOT_PERFORMED` | `FASTQ_SHA256=NOT_COMPUTED` |
-| `DL-003` | Conjunto FASTQ `L002` (`chunks 001..017`, `R1`/`R2`) | 17 pares / 34 arquivos FASTQ da lane `L002` (totalizando `EXPECTED_READ_PAIRS=34`, `EXPECTED_FASTQ_FILES=68`) | `FASTQ_ACQUISITION=NOT_PERFORMED` | `FASTQ_SHA256=NOT_COMPUTED` |
-| `DL-004` | Referência FASTA `GRCh38` | `ASSEMBLY=GRCh38`, `REFERENCE_ACCESSION=GCA_000001405.15`, `REFERENCE_PROFILE=NO_ALT_ANALYSIS_SET` | `DATASET_ACQUISITION=NOT_PERFORMED` | `REFERENCE_SHA256=NOT_COMPUTED` |
-| `DL-005` | Índice FASTA `.fai` (`SAMtools 1.25`) | Índice de contigs derivado exclusivamente de `DL-004` (`COMPATIBILIDADE_ASSEMBLY=REQUIRES_LOCAL_VALIDATION`) | `EXECUTION=NOT_PERFORMED` | `REFERENCE_SHA256=NOT_COMPUTED` |
-| `DL-006` | Dicionário de Sequência `.dict` (`GATK 4.7.0.0`) | Dicionário `@SQ` (nomes, comprimentos e MD5 de contig) derivado exclusivamente de `DL-004` | `EXECUTION=NOT_PERFORMED` | `REFERENCE_SHA256=NOT_COMPUTED` |
-| `DL-007` | Índices de Alinhamento `BWA-MEM2 2.3` | Conjunto de arquivos de índice BWA-MEM2 construídos deterministicamente sobre `DL-004` | `EXECUTION=NOT_PERFORMED` | `REFERENCE_SHA256=NOT_COMPUTED` |
-| `DL-008` | Truth VCF `GIAB_V4.2.1` (`HG002`, `GRCh38`) | Conjunto de variantes verdade-base da trilha `LEGACY_COMPATIBILITY_TRACK` (`DEPRECATED_FOR_HG002`) | `DATASET_ACQUISITION=NOT_PERFORMED` | `TRUTH_VCF_SHA256=NOT_COMPUTED` |
-| `DL-009` | Índice Tabix `.tbi` do Truth VCF `GIAB_V4.2.1` | Índice BGZF/Tabix pareado exclusivamente a `DL-008` | `DATASET_ACQUISITION=NOT_PERFORMED` | `TRUTH_TBI_SHA256=NOT_COMPUTED` |
-| `DL-010` | BED de Regiões de Alta Confiança `GIAB_V4.2.1` | Intervalos de alta confiança em coordenadas `GRCh38` pareados a `DL-008` | `DATASET_ACQUISITION=NOT_PERFORMED` | `TRUTH_BED_SHA256=NOT_COMPUTED` |
-| `DL-011` | Imagens OCI das Ferramentas Candidatas | `BWA-MEM2 2.3`, `DeepVariant 1.10.0`, `GATK 4.7.0.0`, `SAMtools/BCFtools/HTSlib 1.25`, `hap.py 0.3.15` (`SOM_PY=OUT_OF_SCOPE`) | `DOWNLOAD=NOT_PERFORMED` | `OCI_DIGESTS=NOT_PINNED` |
-| `DL-012` | Pesos do Modelo `DeepVariant 1.10.0` (`WGS`) | Artefato de checkpoint/pesos do modelo germinativo `WGS` correspondente à versão candidata | `DOWNLOAD=NOT_PERFORMED` | `MODEL_SHA256=NOT_COMPUTED` |
-| `DL-013` | SBOM e Manifesto de Lock (`qgen_hg002_dataset_lock.json`) | Lista de materiais de software (`SBOM=NOT_GENERATED`) e manifesto consolidado (`DATASET_LOCK=NOT_ESTABLISHED`) | `FREEZE=NOT_AUTHORIZED` | `DATASET_INTEGRITY=NOT_VERIFIED` |
-
----
-
-## 5. Schema Obrigatório por Entrada FASTQ (14 Campos)
-
-Cada um dos `EXPECTED_FASTQ_FILES=68` arquivos FASTQ (organizados em `EXPECTED_READ_PAIRS=34` pares nas lanes `L001`/`L002`, `chunks 001..017`) deve ser representado no manifesto `qgen_hg002_dataset_lock.json` contendo obrigatoriamente os **14 campos** abaixo, sem omissões nem propriedades extras não declaradas:
+Cada uma das `68` entradas FASTQ no manifesto `qgen_hg002_dataset_lock.json` deve declarar exatamente os **13 campos** abaixo:
 
 | # | Campo | Tipo Esperado | Regra Normativa |
 | --- | --- | --- | --- |
-| 1 | `artifact_id` | `string` | Identificador lógico único da entrada FASTQ vinculada a `DL-002` (`L001`) ou `DL-003` (`L002`). |
-| 2 | `sample_id` | `string` | Deve ser literalmente `"HG002"`. |
-| 3 | `sample_accession` | `string` | Deve ser literalmente `"NA24385"`. |
-| 4 | `collection_id` | `string` | Deve ser literalmente `"AJtrio_Illumina_2x250bps_06012016_updated"`. |
-| 5 | `lane_id` | `string` | Enum estrito: `"L001"` ou `"L002"`. |
-| 6 | `chunk_id` | `string` | Sequência formatada de 3 dígitos de `"001"` até `"017"` (`001..017`). |
-| 7 | `read_end` | `string` | Enum estrito: `"R1"` ou `"R2"` (`PAIRED_END`). |
-| 8 | `pair_id` | `string` | Chave determinística de pareamento (ex.: `HG002_L001_001`) garantindo exatamente 1 `R1` e 1 `R2` por par. |
-| 9 | `filename` | `string` | Nome canônico do arquivo FASTQ conforme listado no índice `DL-001`. |
-| 10 | `source_uri` | `string` | URI canônica de origem registrada no índice `DL-001` (sem redirecionamento silencioso). |
-| 11 | `upstream_md5_declared` | `string` | Valor MD5 declarado pelo índice upstream ou `"NOT_COMPUTED"` antes da aquisição; nunca substitui SHA-256 (`QGEN-DL-I01`). |
-| 12 | `local_sha256` | `string` | Digest SHA-256 computado localmente após aquisição; obrigatório `"NOT_COMPUTED"` enquanto `FASTQ_SHA256=NOT_COMPUTED`. |
-| 13 | `byte_size` | `integer \| string` | Tamanho exato em bytes verificado localmente; `"NOT_COMPUTED"` enquanto `FASTQ_ACQUISITION=NOT_PERFORMED`. |
-| 14 | `acquisition_status` | `string` | Estado epistêmico da entrada (`"NOT_PERFORMED"` neste rascunho; só evolui mediante auditoria). |
+| 1 | `file_id` | `string` | Identificador lógico determinístico e único da entrada FASTQ (ex.: `HG002_L001_001_R1`). |
+| 2 | `sample_id` | `string` | Deve ser literalmente `"HG002_NA24385"`. |
+| 3 | `lane` | `string` | Enum estrito: `"L001"` ou `"L002"`. |
+| 4 | `chunk` | `string` | Sequência formatada de 3 dígitos de `"001"` até `"017"`. |
+| 5 | `read_direction` | `string` | Enum estrito: `"R1"` ou `"R2"` (paired-end). |
+| 6 | `source_url` | `string` | URL oficial registrada no índice `sequence.index.AJtrio_Illumina_2x250bps_06012016_updated.HG002` sob `NIST_Illumina_2x250bps/reads/`. |
+| 7 | `file_name` | `string` | Nome exato do arquivo FASTQ no diretório oficial. |
+| 8 | `file_size_bytes` | `integer \| string` | Tamanho exato observado localmente em bytes; `"NOT_OBSERVED"` enquanto `FASTQ_SIZES=NOT_OBSERVED`. |
+| 9 | `source_md5` | `string` | MD5 publicado no índice upstream (Nível 2) ou `"NOT_OBSERVED"` antes da leitura verificada do índice; nunca substitui SHA-256 (`QGEN-DL-I01`). |
+| 10 | `computed_md5` | `string` | MD5 computado localmente após aquisição para conferência de transporte; `"NOT_COMPUTED"` enquanto não adquirido. |
+| 11 | `computed_sha256` | `string` | SHA-256 computado localmente (Nível 3); obrigatoriamente `"NOT_COMPUTED"` enquanto `FASTQ_SHA256=NOT_COMPUTED`. |
+| 12 | `acquisition_timestamp_utc` | `string` | Timestamp ISO-8601 UTC da aquisição local; `"NOT_ACQUIRED"` enquanto `DATASET_ACQUISITION=NOT_AUTHORIZED`. |
+| 13 | `integrity_status` | `string` | Estado da máquina de integridade (enum estrito de 7 estados abaixo). |
+
+#### Máquina de Estados de Integridade por Entrada FASTQ (7 Estados Exatos)
+
+Cada entrada FASTQ transita exclusivamente pelos **7 estados** abaixo:
+
+1. `NOT_ACQUIRED` — arquivo ainda não baixado localmente (estado obrigatório neste rascunho).
+2. `ACQUIRED` — transferência concluída em área de quarentena/staging local, ainda sem verificação de soma.
+3. `SOURCE_MD5_MATCH` — `computed_md5` coincide exatamente com `source_md5` do índice oficial (verificação auxiliar de transporte; não conclui integridade criptográfica).
+4. `SOURCE_MD5_MISMATCH` — divergência entre `computed_md5` e `source_md5`; **dispara obrigatoriamente transição imediata para `QUARANTINED`** (`SOURCE_MD5_MISMATCH` -> `QUARANTINED`), bloqueando uso e promoção.
+5. `SHA256_COMPUTED` — `computed_sha256` calculado localmente após `SOURCE_MD5_MATCH`.
+6. `SHA256_VERIFIED` — `computed_sha256` auditado, consistente com o manifesto candidato e elegível para o Nível 4.
+7. `QUARANTINED` — artefato isolado e rejeitado em modo *fail-closed* (acionado por `SOURCE_MD5_MISMATCH`, truncamento, falha de descompressão gzip/BGZF ou divergência de `SHA-256`).
+
+### 2.2 Referência Genômica `GRCh38` (`REFERENCE=GRCH38`)
+
+- **Acesso e perfil:** `REFERENCE=GRCH38`, `REFERENCE_ACCESSION=GCA_000001405.15`, `REFERENCE_PROFILE=NO_ALT_ANALYSIS_SET`.
+- **Arquivo normativo:** `GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz`.
+- **Flags estruturais obrigatórias:**
+  - `ALT_CONTIGS=EXCLUDED`
+  - `HS38D1_DECOYS=EXCLUDED`
+  - `HLA_DECOY_SEQUENCES=NOT_INCLUDED`
+- **Proibição explícita de substituição:** `GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz` **NÃO** é substituível por `GRCh38_full_analysis_set_plus_decoy_hla.fa` (nem por variantes com contigs `ALT`, decoys `hs38d1` ou sequências `HLA`). Qualquer substituição viola `QGEN-DL-I02` (`no silent substitution`) e invalida o lock.
+- **Integridade local:** `REFERENCE_SHA256=NOT_COMPUTED`, `ASSEMBLY_COMPATIBILITY=NOT_VERIFIED`.
+
+### 2.3 Conjunto de Verdade-Base `GIAB_V4.2.1` e Separação Estrita de `GIAB_V5.0Q` / `T2T_HG002_V1.1`
+
+- **Trilha deste contrato:** `TRUTH_SET=GIAB_V4.2.1`, `TRUTH_SET_ROLE=LEGACY_COMPATIBILITY_TRACK` (`DEPRECATED_FOR_HG002` para novos benchmarks T2T, mantido exclusivamente para reprodutibilidade histórica em `GRCh38`).
+- **Evidência secundária qualificada (Nível 2 apenas):**
+  - `TRUTH_VCF_SOURCE_MD5_REPORTED=dc750b3807d4af1f7ffec852e9c2f771`
+  - **Qualificação normativa obrigatória:** este valor MD5 constitui **exclusivamente referência secundária para conferência cruzada** (*secondary reference for cross-check*); **não** representa validação direta do NIST e **jamais** substitui o cálculo local de `SHA-256` (`TRUTH_VCF_SHA256=NOT_COMPUTED`, `TRUTH_TBI_SHA256=NOT_COMPUTED`, `TRUTH_BED_SHA256=NOT_COMPUTED`).
+- **Isolamento rígido frente a `GIAB_V5.0Q` (`T2T_HG002_V1.1`):**
+  1. `GIAB_V4.2.1` (`GRCh38` / `GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz`) e `GIAB_V5.0Q` (`T2T_HG002_V1.1`) pertencem a **trilhas de benchmark mutuamente exclusivas**.
+  2. É terminantemente proibido misturar coordenadas, FASTAs de referência, índices `.fai`/`.dict`/BWA-MEM2, VCFs, índices `.tbi`, regiões BED ou métricas entre `GIAB_V4.2.1` e `GIAB_V5.0Q` (`QGEN-DL-I04`, `QGEN-DL-AT-022`).
+  3. Qualquer adoção de `GIAB_V5.0Q` (`T2T_HG002_V1.1`) exige um contrato de trava de dataset separado e independente.
+
+### 2.4 Containers, Ferramentas Candidatas e Evidência Documental de Digests OCI
+
+Nenhuma imagem OCI foi baixada ou verificada localmente (`LOCAL_PULL=NOT_PERFORMED`, `LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED`). O estado documental por ferramenta é estritamente separado:
+
+| Ferramenta | Imagem / Candidata | Evidência Documental de Digest OCI (Nível 2) | Estado de Verificação Local (Nível 3) e Flag |
+| --- | --- | --- | --- |
+| **DeepVariant 1.10.0** (`WGS`) | `google/deepvariant:1.10.0` (`linux/amd64`) | `OCI_MANIFEST_DIGEST=sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6`, `REGISTRY_SOURCE=DOCKER_HUB`, `DOCUMENTARY_DIGEST=AVAILABLE` | `LOCAL_PULL=NOT_PERFORMED`, `LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED`, hashes individuais de pesos do modelo não extraídos (`MODEL_SHA256=NOT_COMPUTED`), `DEEPVARIANT_OCI_DIGEST=DOCUMENTED` |
+| **GATK 4.7.0.0** (HTSJDK 5.0.0 / Picard 3.5.0) | `broadinstitute/gatk:4.7.0.0` | `OCI_DIGEST=INCOMPLETE_IN_AVAILABLE_DOCUMENTATION` | `LOCAL_PULL=NOT_PERFORMED`, `GATK_OCI_DIGEST=INCOMPLETE` |
+| **BWA-MEM2 2.3** | `OCI_IMAGE=NOT_SELECTED` | `OCI_DIGEST=NOT_PINNED` | `EXECUTABLE_SHA256=NOT_COMPUTED`, `BWA_MEM2_OCI_DIGEST=NOT_PINNED` |
+| **SAMtools 1.25** | `CANDIDATE_IMAGE=quay.io/biocontainers/samtools:1.25--h9dcdb79_0` | `CANDIDATE_DIGEST=sha256:d9652375d1cccafca56738b2c7c4fe6c5234dd798af3c3874f96f5f49f92c8a1`, `DIGEST_EVIDENCE=SECONDARY_DOCUMENTATION`, `DIRECT_REGISTRY_VERIFICATION=NOT_PERFORMED` | `LOCAL_PULL=NOT_PERFORMED`, `SAMTOOLS_OCI_DIGEST=SECONDARY_EVIDENCE_PENDING_CONFIRMATION` |
+| **BCFtools 1.25** | `OCI_IMAGE=NOT_SELECTED` | `OCI_DIGEST=NOT_PINNED` | `LOCAL_PULL=NOT_PERFORMED`, `BCFTOOLS_OCI_DIGEST=NOT_PINNED` |
+| **HTSlib 1.25** | `OCI_IMAGE=NOT_SELECTED` | `OCI_DIGEST=NOT_PINNED` | `LOCAL_PULL=NOT_PERFORMED`, `HTSLIB_OCI_DIGEST=NOT_PINNED` |
+| **hap.py 0.3.15** | Avaliação germinativa contra `GIAB_V4.2.1` | `SOM_PY=OUT_OF_SCOPE` (avaliação somática via `som.py` estritamente fora de escopo) | `LOCAL_PULL=NOT_PERFORMED`, `FORMAT_COMPATIBILITY=NOT_TESTED` |
+
+---
+
+## 3. Matriz de Compatibilidade Documental e Separação de Pipelines
+
+**Estado consolidado da matriz:** `DOCUMENTARY_COMPATIBILITY_PARTIALLY_SUPPORTED` (`ASSEMBLY_COMPATIBILITY=NOT_VERIFIED`, `FORMAT_COMPATIBILITY=NOT_TESTED`).
+
+Para eliminar contaminação cruzada de dependências, cabeçalhos e parâmetros de chamada de variantes, a execução futura (quando autorizada) separa explicitamente duas trilhas independentes de chamada sobre os mesmos dados congelados de `GRCh38` / `GIAB_V4.2.1`:
+
+- **`PIPELINE_A` (DeepVariant):** Alinhamento com `BWA-MEM2 2.3` + manipulação/indexação `SAMtools 1.25` / `HTSlib 1.25` + chamada germinativa com `DeepVariant 1.10.0` (`google/deepvariant:1.10.0`, modelo `WGS`, `MODEL_SHA256=NOT_COMPUTED`) + avaliação germinativa com `hap.py 0.3.15` (`SOM_PY=OUT_OF_SCOPE`).
+- **`PIPELINE_B` (GATK):** Alinhamento com `BWA-MEM2 2.3` + manipulação/indexação `SAMtools 1.25` / `BCFtools 1.25` / `HTSlib 1.25` + pré-processamento e chamada germinativa com `GATK 4.7.0.0` (`broadinstitute/gatk:4.7.0.0`, HTSJDK 5.0.0 / Picard 3.5.0) + avaliação germinativa com `hap.py 0.3.15` (`SOM_PY=OUT_OF_SCOPE`).
+
+| Interface / Fronteira | `PIPELINE_A` (DeepVariant) | `PIPELINE_B` (GATK) | Evidência Documental | Verificação Local |
+| --- | --- | --- | --- | --- |
+| Reads FASTQ -> `BWA-MEM2 2.3` | 34 pares / 68 FASTQs `ILLUMINA_WGS_2X250` | 34 pares / 68 FASTQs `ILLUMINA_WGS_2X250` | Suportada documentalmente | `FORMAT_COMPATIBILITY=NOT_TESTED` |
+| Referência `GRCh38` (`NO_ALT_ANALYSIS_SET`) -> Índices | `.fai` (`SAMtools 1.25`) + índice `BWA-MEM2 2.3` | `.fai` + `.dict` (`GATK 4.7.0.0` / Picard 3.5.0) + índice `BWA-MEM2 2.3` | Suportada documentalmente | `ASSEMBLY_COMPATIBILITY=NOT_VERIFIED` |
+| BAM/CRAM -> Chamador de Variantes | `DeepVariant 1.10.0` (`linux/amd64`) | `GATK 4.7.0.0` (HTSJDK 5.0.0 / Picard 3.5.0) | Parcialmente suportada (digests GATK/BWA-MEM2/BCFtools/HTSlib pendentes) | `EXECUTION=NOT_AUTHORIZED` |
+| VCF de Saída -> `hap.py 0.3.15` (`GIAB_V4.2.1`) | Comparação germinativa em `GRCh38` (`SOM_PY=OUT_OF_SCOPE`) | Comparação germinativa em `GRCh38` (`SOM_PY=OUT_OF_SCOPE`) | Suportada documentalmente | `TESTS=NOT_RUN` |
+
+---
+
+## 4. Invariantes Normativos (`QGEN-DL-I01..I10`) e Matriz de Artefatos (`DL-001..DL-013`)
+
+### 4.1 Catálogo de Invariantes (`QGEN-DL-I01` a `QGEN-DL-I10`)
+
+| ID | Título Normativo | Regra *Fail-Closed* |
+| --- | --- | --- |
+| `QGEN-DL-I01` | `MD5 ≠ SHA-256` | Somas MD5 publicadas em índices upstream ou fontes secundárias (incluindo `TRUTH_VCF_SOURCE_MD5_REPORTED=dc750b3807d4af1f7ffec852e9c2f771`) servem apenas como conferência auxiliar de transporte/cross-check e **jamais** substituem o cálculo e a verificação local de `SHA-256`. |
+| `QGEN-DL-I02` | `no silent substitution` | É proibida qualquer substituição silenciosa de referência FASTA (ex.: trocar `GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz` por `GRCh38_full_analysis_set_plus_decoy_hla.fa`), arquivos FASTQ, truth set (VCF/TBI/BED), pesos de modelo ou imagens OCI. |
+| `QGEN-DL-I03` | `epistemic separation` | Separação epistêmica estrita entre os 4 níveis (Identidade selecionada, Integridade publicada / evidência documental, Integridade verificada localmente e Lock criptográfico). Evidência de Nível 2 nunca promove automaticamente artefatos para Nível 3 ou Nível 4. |
+| `QGEN-DL-I04` | Isolamento Estrito `GIAB_V4.2.1` vs `GIAB_V5.0Q` | Proibição absoluta de cruzamento de coordenadas, FASTAs, VCFs ou BEDs entre `GRCh38` / `GIAB_V4.2.1` (`LEGACY_COMPATIBILITY_TRACK`) e `T2T_HG002_V1.1` / `GIAB_V5.0Q`. |
+| `QGEN-DL-I05` | Completude Paired-End (`34` pares / `68` FASTQs) | O dataset `ILLUMINA_WGS_2X250` exige exatamente `EXPECTED_READ_PAIRS=34` pares e `EXPECTED_FASTQ_FILES=68` arquivos (`L001`/`L002`, `chunks 001..017`, `R1`/`R2`) sem lacunas, duplicatas ou extremidades órfãs. |
+| `QGEN-DL-I06` | Compatibilidade de Assembly, Cabeçalhos e Dicionário | Contigs em `.fai`, `.dict`, `@SQ`, `##contig` e BED devem corresponder exatamente a `GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz` (`ALT_CONTIGS=EXCLUDED`, `HS38D1_DECOYS=EXCLUDED`, `HLA_DECOY_SEQUENCES=NOT_INCLUDED`). |
+| `QGEN-DL-I07` | Separação e Pré-Condição de Lock Antes de Execução | Nenhuma execução de `PIPELINE_A` ou `PIPELINE_B` nem alocação de recursos (`CPU_GPU_ALLOCATION=NONE`) é permitida enquanto `DATASET_LOCK=NOT_ESTABLISHED` ou `EXECUTION=NOT_AUTHORIZED`. |
+| `QGEN-DL-I08` | Fixação Verificada de Containers, Pesos e SBOM | Todas as imagens OCI (`DeepVariant 1.10.0`, `GATK 4.7.0.0`, `BWA-MEM2 2.3`, `SAMtools 1.25`, `BCFtools 1.25`, `HTSlib 1.25`, `hap.py 0.3.15`) devem passar por verificação direta de registro e `pull` local com conferência de digest, além de cálculo local de `MODEL_SHA256` e emissão de SBOM antes de qualquer execução. |
+| `QGEN-DL-I09` | Rejeição *Fail-Closed* e Quarentena em Divergência | Qualquer `SOURCE_MD5_MISMATCH` dispara obrigatoriamente `QUARANTINED`; qualquer `SHA-256` ausente, `NOT_COMPUTED` ou divergente bloqueia imediatamente os portões `DL-G01..DL-G08`. |
+| `QGEN-DL-I10` | Não-Autorização de Freeze e Homologação Prematuros | Enquanto qualquer bloqueador `DL-B01..DL-B17` permanecer aberto ou qualquer teste `QGEN-DL-AT-001..022` permanecer `NOT_RUN`, prevalecem obrigatoriamente `IMPLEMENTATION=NOT_AUTHORIZED`, `EXECUTION=NOT_AUTHORIZED`, `FREEZE=NOT_AUTHORIZED` e `HOMOLOGATION=NOT_ESTABLISHED`. |
+
+### 4.2 Matriz de Artefatos (`DL-001..DL-013`)
+
+| ID | Artefato | Escopo / Especificação | Nível Epistêmico Atual | Estado Criptográfico Local |
+| --- | --- | --- | --- | --- |
+| `DL-001` | Índice de Reads Oficial | `sequence.index.AJtrio_Illumina_2x250bps_06012016_updated.HG002` (`NIST_Illumina_2x250bps/reads/`) | Nível 1/2 (`FASTQ_INVENTORY=PARTIALLY_IDENTIFIED`) | `DATASET_INTEGRITY=NOT_VERIFIED` |
+| `DL-002` | Conjunto FASTQ `L001` (`001..017`, `R1`/`R2`) | 17 pares / 34 arquivos FASTQ (`SAMPLE=HG002_NA24385`) | Nível 1 (`FASTQ_SIZES=NOT_OBSERVED`) | `FASTQ_SHA256=NOT_COMPUTED` |
+| `DL-003` | Conjunto FASTQ `L002` (`001..017`, `R1`/`R2`) | 17 pares / 34 arquivos FASTQ (total `34` pares / `68` arquivos) | Nível 1 (`FASTQ_SIZES=NOT_OBSERVED`) | `FASTQ_SHA256=NOT_COMPUTED` |
+| `DL-004` | Referência FASTA `GRCh38` | `GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz` (`NO_ALT_ANALYSIS_SET`) | Nível 1 (`ALT_CONTIGS=EXCLUDED`, `HS38D1_DECOYS=EXCLUDED`, `HLA_DECOY_SEQUENCES=NOT_INCLUDED`) | `REFERENCE_SHA256=NOT_COMPUTED` |
+| `DL-005` | Índice FASTA `.fai` (`SAMtools 1.25`) | Derivado exclusivamente de `DL-004` | Nível 1 (`EXECUTION=NOT_AUTHORIZED`) | `REFERENCE_SHA256=NOT_COMPUTED` |
+| `DL-006` | Dicionário `.dict` (`GATK 4.7.0.0` / Picard 3.5.0) | Derivado exclusivamente de `DL-004` para `PIPELINE_B` | Nível 1 (`EXECUTION=NOT_AUTHORIZED`) | `REFERENCE_SHA256=NOT_COMPUTED` |
+| `DL-007` | Índices `BWA-MEM2 2.3` | Construídos deterministicamente sobre `DL-004` | Nível 1 (`EXECUTION=NOT_AUTHORIZED`) | `REFERENCE_SHA256=NOT_COMPUTED` |
+| `DL-008` | Truth VCF `GIAB_V4.2.1` | `TRUTH_SET=GIAB_V4.2.1` (`LEGACY_COMPATIBILITY_TRACK`); MD5 secundário `dc750b3807d4af1f7ffec852e9c2f771` apenas para cross-check | Nível 2 (evidência secundária não-NIST) | `TRUTH_VCF_SHA256=NOT_COMPUTED` |
+| `DL-009` | Índice Tabix `.tbi` (`GIAB_V4.2.1`) | Pareado exclusivamente a `DL-008` | Nível 1 (`DATASET_ACQUISITION=NOT_AUTHORIZED`) | `TRUTH_TBI_SHA256=NOT_COMPUTED` |
+| `DL-010` | BED de Alta Confiança (`GIAB_V4.2.1`) | Coordenadas `GRCh38` pareadas a `DL-008` | Nível 1 (`DATASET_ACQUISITION=NOT_AUTHORIZED`) | `TRUTH_BED_SHA256=NOT_COMPUTED` |
+| `DL-011` | Imagens OCI (`PIPELINE_A` & `PIPELINE_B`) | DeepVariant 1.10.0 (`DOCUMENTED`), SAMtools 1.25 (`SECONDARY_EVIDENCE_PENDING_CONFIRMATION`), GATK 4.7.0.0 (`INCOMPLETE`), BWA-MEM2/BCFtools/HTSlib (`NOT_PINNED`), hap.py 0.3.15 (`SOM_PY=OUT_OF_SCOPE`) | Nível 1/2 (`LOCAL_PULL=NOT_PERFORMED`) | `LOCAL_DIGEST_VERIFICATION=NOT_PERFORMED` |
+| `DL-012` | Pesos do Modelo `DeepVariant 1.10.0` (`WGS`) | Checkpoints individuais do modelo `WGS` para `PIPELINE_A` | Nível 1 (`LOCAL_PULL=NOT_PERFORMED`) | `MODEL_SHA256=NOT_COMPUTED` |
+| `DL-013` | SBOM e Manifesto `qgen_hg002_dataset_lock.json` | Consolidação final do lock criptográfico (Nível 4) | Nível 1 (`FREEZE=NOT_AUTHORIZED`) | `DATASET_LOCK=NOT_ESTABLISHED` |
+
+---
+
+## 5. Modelo de Ameaças (*Threat Model*)
+
+| ID | Ameaça (STRIDE) | Vetor de Ataque / Falha | Controle Normativo e Mitigação *Fail-Closed* |
+| --- | --- | --- | --- |
+| `DL-TM-01` | **Tampering** — Substituição silenciosa de referência `GRCh38` | Trocar `GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz` por `GRCh38_full_analysis_set_plus_decoy_hla.fa` ou variante com contigs `ALT`/`HLA`/`hs38d1`. | `QGEN-DL-I02`, `QGEN-DL-I06`, `ALT_CONTIGS=EXCLUDED`, `HS38D1_DECOYS=EXCLUDED`, `HLA_DECOY_SEQUENCES=NOT_INCLUDED`, `DL-G04`, `QGEN-DL-AT-009`. |
+| `DL-TM-02` | **Tampering** — Corrupção ou adulteração em trânsito de FASTQs | Arquivo FASTQ truncado, alterado em mirror ou com `SOURCE_MD5_MISMATCH`. | Máquina de 7 estados exige transição imediata `SOURCE_MD5_MISMATCH` -> `QUARANTINED`, além de `QGEN-DL-I01`, `QGEN-DL-I09` e `QGEN-DL-AT-021` (`HASH_MISMATCH_REJECTION`). |
+| `DL-TM-03` | **Spoofing / Repudiation** — Fabricação ou promoção indevida de hashes | Apresentar evidência documental/secundária (Nível 2) como se fosse verificação local (Nível 3), ou fabricar `SHA-256` locais sem aquisição. | Separação em 4 níveis epistêmicos (`QGEN-DL-I03`), allowlist estrita de evidência documental e suíte consumidora *fail-closed* rejeitando qualquer `SHA-256` não permitido. |
+| `DL-TM-04` | **Tampering / Supply Chain** — Mutação de tags OCI não fixadas | Uso de tags mutáveis (ex.: `:4.7.0.0` ou `:1.25`) sem digest verificado diretamente no registro e após `LOCAL_PULL`. | Exigência de confirmação direta no registro, `LOCAL_DIGEST_VERIFICATION`, `QGEN-DL-I08`, `DL-G05` e `DL-B12..DL-B14`. |
+| `DL-TM-05` | **Integrity / Scientific Drift** — Contaminação entre `GIAB_V4.2.1` e `GIAB_V5.0Q` | Comparar chamadas alinhadas em `GRCh38` contra VCF/BED de `GIAB_V5.0Q` (`T2T_HG002_V1.1`) ou misturar métricas entre versões de benchmark. | Isolamento rígido `QGEN-DL-I04`, `DL-G01`, `QGEN-DL-AT-022` (`BENCHMARK_VERSION_SEPARATION`) e bloqueador `DL-B01`. |
+| `DL-TM-06` | **Elevation of Privilege** — Execução ou congelamento prematuro | Alocar CPU/GPU, executar `PIPELINE_A`/`PIPELINE_B` ou declarar `DATASET_LOCK` / `HOMOLOGATION` com portões `DL-G01..DL-G08` ou bloqueadores `DL-B01..DL-B17` abertos. | `QGEN-DL-I07`, `QGEN-DL-I10`, travas `IMPLEMENTATION=NOT_AUTHORIZED`, `EXECUTION=NOT_AUTHORIZED`, `CPU_GPU_ALLOCATION=NONE`, `FREEZE=NOT_AUTHORIZED`. |
 
 ---
 
 ## 6. Template Ilustrativo do Manifesto `qgen_hg002_dataset_lock.json`
 
-O bloco JSON abaixo define o formato canônico ilustrativo de `qgen_hg002_dataset_lock.json`. Todos os campos de integridade, aquisição, fixação OCI e homologação permanecem estritamente em estado pendente, com **zero hashes fabricados**:
+O bloco JSON abaixo permanece sincronizado com todas as **38 flags de estado final**, os **4 níveis epistêmicos**, os **13 campos obrigatórios de entrada FASTQ**, os **7 estados de integridade**, a separação **`PIPELINE_A` vs `PIPELINE_B`** e a allowlist estrita de evidência documental/secundária (com zero hashes locais fabricados):
 
 ```json
 {
   "manifest_name": "qgen_hg002_dataset_lock.json",
   "contract_id": "ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1",
   "srq_id": "QGEN-SRQ-001",
-  "epistemic_locks": {
-    "ESTADO": "DATASET_LOCK_SPECIFIED_DRAFT",
-    "INTEGRIDADE_CRIPTOGRAFICA": "SHA256_PENDING_ACQUISITION",
-    "COMPATIBILIDADE_ASSEMBLY": "REQUIRES_LOCAL_VALIDATION",
-    "IMPLEMENTATION": "NOT_AUTHORIZED",
-    "DOWNLOAD": "NOT_PERFORMED",
-    "EXECUTION": "NOT_PERFORMED",
-    "TESTS": "NOT_RUN",
-    "FREEZE": "NOT_AUTHORIZED",
-    "READ_INDEX": "IDENTIFIED",
-    "READ_INDEX_SHA256": "NOT_COMPUTED",
-    "FASTQ_ACQUISITION": "NOT_PERFORMED",
+  "veredito": "SPECIFICATION_PARTIALLY_COMPLETE | DOCUMENTARY_IDENTITIES_PARTIALLY_FIXED | CRYPTOGRAPHIC_LOCK_NOT_ESTABLISHED | EXECUTION_NOT_AUTHORIZED",
+  "epistemic_levels": [
+    "IDENTIDADE_SELECIONADA",
+    "INTEGRIDADE_PUBLICADA_EVIDENCIA_DOCUMENTAL",
+    "INTEGRIDADE_VERIFICADA_LOCALMENTE",
+    "LOCK_CRIPTOGRAFICO"
+  ],
+  "final_state_flags": {
+    "DOCUMENT": "ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1",
+    "DOCUMENT_STATUS": "SPECIFIED_DRAFT",
+    "DOCUMENT_AUTHORIZATION": "AUTHORIZED",
+    "SAMPLE": "HG002_NA24385",
+    "READ_DATASET": "ILLUMINA_WGS_2X250",
+    "EXPECTED_READ_PAIRS": "34",
+    "EXPECTED_FASTQ_FILES": "68",
+    "FASTQ_INVENTORY": "PARTIALLY_IDENTIFIED",
+    "FASTQ_SIZES": "NOT_OBSERVED",
     "FASTQ_SHA256": "NOT_COMPUTED",
+    "REFERENCE": "GRCH38",
+    "REFERENCE_ACCESSION": "GCA_000001405.15",
+    "REFERENCE_PROFILE": "NO_ALT_ANALYSIS_SET",
     "REFERENCE_SHA256": "NOT_COMPUTED",
+    "TRUTH_SET": "GIAB_V4.2.1",
+    "TRUTH_SET_ROLE": "LEGACY_COMPATIBILITY_TRACK",
     "TRUTH_VCF_SHA256": "NOT_COMPUTED",
     "TRUTH_TBI_SHA256": "NOT_COMPUTED",
     "TRUTH_BED_SHA256": "NOT_COMPUTED",
-    "OCI_DIGESTS": "NOT_PINNED",
+    "DEEPVARIANT_OCI_DIGEST": "DOCUMENTED",
+    "GATK_OCI_DIGEST": "INCOMPLETE",
+    "BWA_MEM2_OCI_DIGEST": "NOT_PINNED",
+    "SAMTOOLS_OCI_DIGEST": "SECONDARY_EVIDENCE_PENDING_CONFIRMATION",
+    "BCFTOOLS_OCI_DIGEST": "NOT_PINNED",
+    "HTSLIB_OCI_DIGEST": "NOT_PINNED",
     "MODEL_SHA256": "NOT_COMPUTED",
-    "SBOM": "NOT_GENERATED",
-    "DATASET_ACQUISITION": "NOT_PERFORMED",
+    "DATASET_ACQUISITION": "NOT_AUTHORIZED",
     "DATASET_INTEGRITY": "NOT_VERIFIED",
     "ASSEMBLY_COMPATIBILITY": "NOT_VERIFIED",
+    "FORMAT_COMPATIBILITY": "NOT_TESTED",
     "DATASET_LOCK": "NOT_ESTABLISHED",
-    "SCIENTIFIC_RESULTS": "NONE",
-    "HOMOLOGATION": "NOT_ESTABLISHED"
+    "IMPLEMENTATION": "NOT_AUTHORIZED",
+    "EXECUTION": "NOT_AUTHORIZED",
+    "CPU_GPU_ALLOCATION": "NONE",
+    "TESTS": "NOT_RUN",
+    "RESULTS": "NONE",
+    "HOMOLOGATION": "NOT_ESTABLISHED",
+    "FREEZE": "NOT_AUTHORIZED"
   },
   "scope": {
-    "sample": "HG002",
-    "sample_accession": "NA24385",
-    "sequencing": "ILLUMINA_WGS",
-    "read_layout": "PAIRED_END",
-    "read_length": "2X250_BP",
-    "collection_id": "AJtrio_Illumina_2x250bps_06012016_updated",
+    "sample": "HG002_NA24385",
+    "read_dataset": "ILLUMINA_WGS_2X250",
+    "read_index_reference": "sequence.index.AJtrio_Illumina_2x250bps_06012016_updated.HG002",
+    "reads_directory": "NIST_Illumina_2x250bps/reads/",
     "lanes": ["L001", "L002"],
     "chunks": "001..017",
     "expected_read_pairs": 34,
     "expected_fastq_files": 68,
-    "assembly": "GRCh38",
-    "reference_accession": "GCA_000001405.15",
-    "reference_profile": "NO_ALT_ANALYSIS_SET",
-    "truth_benchmark": "GIAB_V4.2.1",
-    "truth_benchmark_track": "LEGACY_COMPATIBILITY_TRACK",
-    "truth_benchmark_status": "DEPRECATED_FOR_HG002",
+    "reference": {
+      "assembly": "GRCH38",
+      "accession": "GCA_000001405.15",
+      "profile": "NO_ALT_ANALYSIS_SET",
+      "file_name": "GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz",
+      "alt_contigs": "EXCLUDED",
+      "hs38d1_decoys": "EXCLUDED",
+      "hla_decoy_sequences": "NOT_INCLUDED",
+      "prohibited_substitutions": [
+        "GRCh38_full_analysis_set_plus_decoy_hla.fa"
+      ],
+      "local_sha256": "NOT_COMPUTED"
+    },
+    "truth_set": {
+      "version": "GIAB_V4.2.1",
+      "role": "LEGACY_COMPATIBILITY_TRACK",
+      "status": "DEPRECATED_FOR_HG002",
+      "truth_vcf_source_md5_reported": "dc750b3807d4af1f7ffec852e9c2f771",
+      "truth_vcf_source_md5_evidence_level": "SECONDARY_REFERENCE_CROSS_CHECK_ONLY",
+      "truth_vcf_sha256": "NOT_COMPUTED",
+      "truth_tbi_sha256": "NOT_COMPUTED",
+      "truth_bed_sha256": "NOT_COMPUTED"
+    },
     "isolated_alternate_track": {
-      "truth_benchmark": "GIAB_V5.0Q",
+      "truth_set": "GIAB_V5.0Q",
       "assembly": "T2T_HG002_V1.1",
       "cross_track_mixing_allowed": false
     }
   },
-  "candidate_tools": [
-    {
-      "name": "BWA-MEM2",
-      "version": "2.3",
-      "oci_digest": "NOT_PINNED",
-      "status": "CANDIDATE_ONLY"
-    },
-    {
-      "name": "DeepVariant",
+  "compatibility": {
+    "status": "DOCUMENTARY_COMPATIBILITY_PARTIALLY_SUPPORTED",
+    "pipelines": {
+      "PIPELINE_A": {
+        "caller": "DeepVariant 1.10.0",
+        "aligner": "BWA-MEM2 2.3",
+        "utilities": ["SAMtools 1.25", "HTSlib 1.25"],
+        "evaluator": "hap.py 0.3.15",
+        "som_py": "OUT_OF_SCOPE"
+      },
+      "PIPELINE_B": {
+        "caller": "GATK 4.7.0.0",
+        "aligner": "BWA-MEM2 2.3",
+        "utilities": ["SAMtools 1.25", "BCFtools 1.25", "HTSlib 1.25"],
+        "evaluator": "hap.py 0.3.15",
+        "som_py": "OUT_OF_SCOPE"
+      }
+    }
+  },
+  "containers": {
+    "deepvariant": {
       "version": "1.10.0",
-      "profile": "WGS",
-      "oci_digest": "NOT_PINNED",
-      "model_sha256": "NOT_COMPUTED",
-      "status": "CANDIDATE_ONLY"
+      "image": "google/deepvariant:1.10.0",
+      "platform": "linux/amd64",
+      "oci_manifest_digest": "sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6",
+      "registry_source": "DOCKER_HUB",
+      "documentary_digest": "AVAILABLE",
+      "local_pull": "NOT_PERFORMED",
+      "local_digest_verification": "NOT_PERFORMED",
+      "model_sha256": "NOT_COMPUTED"
     },
-    {
-      "name": "GATK",
+    "gatk": {
       "version": "4.7.0.0",
-      "oci_digest": "NOT_PINNED",
-      "status": "CANDIDATE_ONLY"
+      "image": "broadinstitute/gatk:4.7.0.0",
+      "components": ["HTSJDK 5.0.0", "Picard 3.5.0"],
+      "oci_digest": "INCOMPLETE_IN_AVAILABLE_DOCUMENTATION",
+      "local_pull": "NOT_PERFORMED"
     },
-    {
-      "name": "SAMtools/BCFtools/HTSlib",
+    "bwa_mem2": {
+      "version": "2.3",
+      "oci_image": "NOT_SELECTED",
+      "oci_digest": "NOT_PINNED",
+      "executable_sha256": "NOT_COMPUTED"
+    },
+    "samtools": {
       "version": "1.25",
-      "oci_digest": "NOT_PINNED",
-      "status": "CANDIDATE_ONLY"
+      "candidate_image": "quay.io/biocontainers/samtools:1.25--h9dcdb79_0",
+      "candidate_digest": "sha256:d9652375d1cccafca56738b2c7c4fe6c5234dd798af3c3874f96f5f49f92c8a1",
+      "digest_evidence": "SECONDARY_DOCUMENTATION",
+      "direct_registry_verification": "NOT_PERFORMED",
+      "local_pull": "NOT_PERFORMED"
     },
-    {
-      "name": "hap.py",
+    "bcftools": {
+      "version": "1.25",
+      "oci_image": "NOT_SELECTED",
+      "oci_digest": "NOT_PINNED"
+    },
+    "htslib": {
+      "version": "1.25",
+      "oci_image": "NOT_SELECTED",
+      "oci_digest": "NOT_PINNED"
+    },
+    "happy": {
       "version": "0.3.15",
       "som_py": "OUT_OF_SCOPE",
-      "oci_digest": "NOT_PINNED",
-      "status": "CANDIDATE_ONLY"
+      "oci_digest": "NOT_PINNED"
     }
-  ],
+  },
   "artifacts": {
-    "DL-001": { "role": "read_index", "sha256": "NOT_COMPUTED", "status": "NOT_PERFORMED" },
-    "DL-002": { "role": "fastq_L001_001_to_017", "sha256": "NOT_COMPUTED", "status": "NOT_PERFORMED" },
-    "DL-003": { "role": "fastq_L002_001_to_017", "sha256": "NOT_COMPUTED", "status": "NOT_PERFORMED" },
-    "DL-004": { "role": "reference_grch38_no_alt_fasta", "sha256": "NOT_COMPUTED", "status": "NOT_PERFORMED" },
-    "DL-005": { "role": "reference_fai", "sha256": "NOT_COMPUTED", "status": "NOT_PERFORMED" },
-    "DL-006": { "role": "reference_dict", "sha256": "NOT_COMPUTED", "status": "NOT_PERFORMED" },
-    "DL-007": { "role": "bwa_mem2_indexes", "sha256": "NOT_COMPUTED", "status": "NOT_PERFORMED" },
-    "DL-008": { "role": "truth_vcf_giab_v4_2_1", "sha256": "NOT_COMPUTED", "status": "NOT_PERFORMED" },
-    "DL-009": { "role": "truth_tbi_giab_v4_2_1", "sha256": "NOT_COMPUTED", "status": "NOT_PERFORMED" },
-    "DL-010": { "role": "truth_bed_giab_v4_2_1", "sha256": "NOT_COMPUTED", "status": "NOT_PERFORMED" },
-    "DL-011": { "role": "candidate_tool_oci_images", "oci_digest": "NOT_PINNED", "status": "NOT_PERFORMED" },
-    "DL-012": { "role": "deepvariant_wgs_model_weights", "sha256": "NOT_COMPUTED", "status": "NOT_PERFORMED" },
-    "DL-013": { "role": "sbom_and_dataset_lock_manifest", "sbom_status": "NOT_GENERATED", "lock_status": "NOT_ESTABLISHED" }
+    "DL-001": { "role": "read_index", "sha256": "NOT_COMPUTED", "status": "NOT_ACQUIRED" },
+    "DL-002": { "role": "fastq_L001_001_to_017", "sha256": "NOT_COMPUTED", "status": "NOT_ACQUIRED" },
+    "DL-003": { "role": "fastq_L002_001_to_017", "sha256": "NOT_COMPUTED", "status": "NOT_ACQUIRED" },
+    "DL-004": { "role": "reference_grch38_no_alt_fasta", "sha256": "NOT_COMPUTED", "status": "NOT_ACQUIRED" },
+    "DL-005": { "role": "reference_fai", "sha256": "NOT_COMPUTED", "status": "NOT_ACQUIRED" },
+    "DL-006": { "role": "reference_dict", "sha256": "NOT_COMPUTED", "status": "NOT_ACQUIRED" },
+    "DL-007": { "role": "bwa_mem2_indexes", "sha256": "NOT_COMPUTED", "status": "NOT_ACQUIRED" },
+    "DL-008": { "role": "truth_vcf_giab_v4_2_1", "sha256": "NOT_COMPUTED", "status": "NOT_ACQUIRED" },
+    "DL-009": { "role": "truth_tbi_giab_v4_2_1", "sha256": "NOT_COMPUTED", "status": "NOT_ACQUIRED" },
+    "DL-010": { "role": "truth_bed_giab_v4_2_1", "sha256": "NOT_COMPUTED", "status": "NOT_ACQUIRED" },
+    "DL-011": { "role": "candidate_tool_oci_images", "local_digest_verification": "NOT_PERFORMED", "status": "NOT_ACQUIRED" },
+    "DL-012": { "role": "deepvariant_wgs_model_weights", "sha256": "NOT_COMPUTED", "status": "NOT_ACQUIRED" },
+    "DL-013": { "role": "sbom_and_dataset_lock_manifest", "lock_status": "NOT_ESTABLISHED" }
   },
   "fastq_entry_schema_fields": [
-    "artifact_id",
+    "file_id",
     "sample_id",
-    "sample_accession",
-    "collection_id",
-    "lane_id",
-    "chunk_id",
-    "read_end",
-    "pair_id",
-    "filename",
-    "source_uri",
-    "upstream_md5_declared",
-    "local_sha256",
-    "byte_size",
-    "acquisition_status"
+    "lane",
+    "chunk",
+    "read_direction",
+    "source_url",
+    "file_name",
+    "file_size_bytes",
+    "source_md5",
+    "computed_md5",
+    "computed_sha256",
+    "acquisition_timestamp_utc",
+    "integrity_status"
+  ],
+  "fastq_integrity_states": [
+    "NOT_ACQUIRED",
+    "ACQUIRED",
+    "SOURCE_MD5_MATCH",
+    "SOURCE_MD5_MISMATCH",
+    "SHA256_COMPUTED",
+    "SHA256_VERIFIED",
+    "QUARANTINED"
   ],
   "fastq_entries_example": [
     {
-      "artifact_id": "DL-002",
-      "sample_id": "HG002",
-      "sample_accession": "NA24385",
-      "collection_id": "AJtrio_Illumina_2x250bps_06012016_updated",
-      "lane_id": "L001",
-      "chunk_id": "001",
-      "read_end": "R1",
-      "pair_id": "HG002_L001_001",
-      "filename": "PENDING_FROM_READ_INDEX",
-      "source_uri": "PENDING_FROM_READ_INDEX",
-      "upstream_md5_declared": "NOT_COMPUTED",
-      "local_sha256": "NOT_COMPUTED",
-      "byte_size": "NOT_COMPUTED",
-      "acquisition_status": "NOT_PERFORMED"
+      "file_id": "HG002_L001_001_R1",
+      "sample_id": "HG002_NA24385",
+      "lane": "L001",
+      "chunk": "001",
+      "read_direction": "R1",
+      "source_url": "PENDING_FROM_SEQUENCE_INDEX",
+      "file_name": "PENDING_FROM_SEQUENCE_INDEX",
+      "file_size_bytes": "NOT_OBSERVED",
+      "source_md5": "NOT_OBSERVED",
+      "computed_md5": "NOT_COMPUTED",
+      "computed_sha256": "NOT_COMPUTED",
+      "acquisition_timestamp_utc": "NOT_ACQUIRED",
+      "integrity_status": "NOT_ACQUIRED"
     }
-  ],
-  "promotion_stage": "DATASET_LOCK_CANDIDATE",
-  "sbom": "NOT_GENERATED"
+  ]
 }
 ```
 
 ---
 
-## 7. Estágios de Promoção (5 Estágios *Fail-Closed*)
+## 7. Portões de Promoção (`DL-G01..DL-G08`)
 
-A transição do rascunho normativo até um lock de dataset válido ocorre exclusivamente por meio dos **5 estágios sequenciais** abaixo. É proibido saltar estágios; qualquer falha em critério de saída mantém o sistema no estágio anterior ou aciona rejeição *fail-closed*.
+A progressão do Nível 1/2 (especificação documental) até o Nível 4 (lock criptográfico) é governada por **8 portões sequenciais e *fail-closed***. Nenhum portão pode ser saltado:
 
-| Estágio | Identificador | Critérios de Entrada (*Entry Criteria*) | Critérios de Saída (*Exit Criteria Fail-Closed*) |
+| Portão | Nome Normativo | Critério de Entrada | Critério de Saída *Fail-Closed* |
 | --- | --- | --- | --- |
-| 1 | `DATASET_LOCK_CANDIDATE` | Contrato `ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1` aprovado em revisão e decisão formal de governança sobre `GIAB_V4.2.1` vs `GIAB_V5.0Q` (`DL-B01`) registrada. | Todas as 25 travas epistêmicas consistentes, zero hashes fabricados e autorização explícita de aquisição emitida por governança. |
-| 2 | `DATASET_ACQUIRED_UNVERIFIED` | Autorização formal de download ativa e ambiente de armazenamento isolado provisionado. | Índice `DL-001`, 68 arquivos FASTQ (`DL-002`/`DL-003`), referência `DL-004` e verdade-base `DL-008..DL-010` transferidos integralmente sem arquivos truncados ou pares incompletos (`34` pares / `68` FASTQs). |
-| 3 | `DATASET_INTEGRITY_VERIFIED` | Conclusão do Estágio 2 com inventário completo de 68 FASTQs e artefatos de referência/verdade-base em disco local. | Todos os digests `SHA-256` computados localmente (`READ_INDEX_SHA256`, `FASTQ_SHA256`, `REFERENCE_SHA256`, `TRUTH_VCF_SHA256`, `TRUTH_TBI_SHA256`, `TRUTH_BED_SHA256`), reconciliados com `QGEN-DL-I01` (`MD5 ≠ SHA-256`) e zero divergências em `QGEN-DL-I09`. |
-| 4 | `DATASET_ASSEMBLY_AND_TOOLCHAIN_VERIFIED` | Conclusão do Estágio 3 com `DATASET_INTEGRITY` verificada localmente. | Índices `.fai` (`DL-005`), `.dict` (`DL-006`) e `BWA-MEM2` (`DL-007`) gerados sobre `GRCh38` (`GCA_000001405.15`, `NO_ALT_ANALYSIS_SET`); cabeçalhos VCF/BED validados sem mistura `v4.2.1`/`v5.0q`; digests OCI (`DL-011`) fixados, `MODEL_SHA256` (`DL-012`) computado e `SBOM` (`DL-013`) gerado. |
-| 5 | `DATASET_LOCKED` | Conclusão do Estágio 4 com todos os testes `QGEN-DL-AT-001..020` executados e aprovados e todos os bloqueadores `DL-B01..DL-B16` encerrados. | Manifesto `qgen_hg002_dataset_lock.json` selado com hash imutável, assinatura de governança e autorização formal de congelamento antes de qualquer benchmark `QGEN-SRQ-001`. |
+| `DL-G01` | Governança de Trilha e Escopo (`v4.2.1` vs `v5.0q`) | Contrato `ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1` revisado com as 38 flags consistentes. | Decisão formal de governança assinada (`DL-B01`) confirmando `GIAB_V4.2.1` como `LEGACY_COMPATIBILITY_TRACK` em `GRCh38` e isolamento total de `GIAB_V5.0Q` (`T2T_HG002_V1.1`). |
+| `DL-G02` | Autorização de Aquisição e Inventário Completo de Reads | `DL-G01` aprovado. | Autorização formal de aquisição emitida (`DL-B02`), leitura auditada de `sequence.index.AJtrio_Illumina_2x250bps_06012016_updated.HG002` e enumeração integral dos 68 FASTQs (`34` pares) com os 13 campos preenchidos. |
+| `DL-G03` | Aquisição Local e Conferência de Integridade de Dados | `DL-G02` aprovado e armazenamento isolado provisionado. | Transferência integral dos 68 FASTQs, `GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz` e arquivos `GIAB_V4.2.1` (VCF/TBI/BED); zero `SOURCE_MD5_MISMATCH` (`QUARANTINED`) e `SHA-256` local computado e verificado para todos os arquivos (`SHA256_VERIFIED`). |
+| `DL-G04` | Compatibilidade de Assembly, Contigs e Índices Derivados | `DL-G03` aprovado (`DATASET_INTEGRITY` verificada localmente). | Verificação local de `ALT_CONTIGS=EXCLUDED`, `HS38D1_DECOYS=EXCLUDED`, `HLA_DECOY_SEQUENCES=NOT_INCLUDED` (rejeitando `GRCh38_full_analysis_set_plus_decoy_hla.fa`), geração determinística de `.fai`, `.dict` e índices `BWA-MEM2 2.3`, e paridade de cabeçalhos com VCF/BED `GIAB_V4.2.1`. |
+| `DL-G05` | Pinning Direto de Containers OCI e Verificação Local | `DL-G04` aprovado. | Seleção de imagens para `BWA-MEM2 2.3`, `BCFtools 1.25` e `HTSlib 1.25`; confirmação direta em registro para `GATK 4.7.0.0`, `SAMtools 1.25` e `hap.py 0.3.15`; `LOCAL_PULL` e `LOCAL_DIGEST_VERIFICATION` aprovados para todas as imagens (incluindo `google/deepvariant:1.10.0`). |
+| `DL-G06` | Extração e Verificação de Pesos de Modelo e SBOM | `DL-G05` aprovado. | Cálculo local de `MODEL_SHA256` para todos os pesos do modelo `DeepVariant 1.10.0` (`WGS`) e geração de SBOM auditável para `PIPELINE_A` e `PIPELINE_B`. |
+| `DL-G07` | Verificação de Compatibilidade de Formato e Aceitação Integral | `DL-G06` aprovado. | Testes de formato e aceitação `QGEN-DL-AT-001..022` integralmente executados e aprovados em ambiente controlado, validando rejeição de hash divergente (`QGEN-DL-AT-021`) e separação de versões (`QGEN-DL-AT-022`). |
+| `DL-G08` | Selagem do Lock Criptográfico e Autorização de Congelamento | `DL-G07` aprovado e bloqueadores `DL-B01..DL-B16` encerrados. | Assinatura final do manifesto `qgen_hg002_dataset_lock.json`, encerramento de `DL-B17` e promoção formal ao Nível 4 (Lock criptográfico) antes de qualquer autorização de execução científica. |
 
 ---
 
-## 8. Matriz de Testes de Aceitação (`QGEN-DL-AT-001..020`)
+## 8. Matriz de Testes de Aceitação (`QGEN-DL-AT-001..022`)
 
-Todos os **20 testes de aceitação** abaixo estão formalmente especificados e obrigatoriamente marcados como **`NOT_RUN`** (`TESTS=NOT_RUN`):
+Todos os **22 testes de aceitação** abaixo estão formalmente especificados e obrigatoriamente marcados como **`NOT_RUN`** (`TESTS=NOT_RUN`):
 
-| ID | Critério de Verificação | Invariante(s) | Estado |
+| ID | Nome / Critério de Verificação | Invariante(s) | Estado |
 | --- | --- | --- | --- |
-| `QGEN-DL-AT-001` | Verificar presença e integridade das 25 travas epistêmicas e de não-autorização no contrato e no manifesto. | `QGEN-DL-I03`, `QGEN-DL-I10` | `NOT_RUN` |
-| `QGEN-DL-AT-002` | Confirmar ausência absoluta de hashes SHA-256 ou digests OCI fabricados na fase `DATASET_LOCK_SPECIFIED_DRAFT`. | `QGEN-DL-I01`, `QGEN-DL-I03` | `NOT_RUN` |
-| `QGEN-DL-AT-003` | Validar download íntegro e cálculo local de SHA-256 do índice de reads `DL-001`. | `QGEN-DL-I01`, `QGEN-DL-I09` | `NOT_RUN` |
-| `QGEN-DL-AT-004` | Validar contagem exata de `EXPECTED_READ_PAIRS=34` e `EXPECTED_FASTQ_FILES=68` na coleção `AJtrio_Illumina_2x250bps_06012016_updated`. | `QGEN-DL-I05` | `NOT_RUN` |
-| `QGEN-DL-AT-005` | Validar cobertura completa das lanes `L001` e `L002` e de todos os `chunks 001..017` com pareamento `R1`/`R2`. | `QGEN-DL-I05` | `NOT_RUN` |
-| `QGEN-DL-AT-006` | Validar conformidade de todas as 68 entradas FASTQ com os 14 campos obrigatórios do schema. | `QGEN-DL-I05`, `QGEN-DL-I09` | `NOT_RUN` |
-| `QGEN-DL-AT-007` | Validar recusa *fail-closed* quando apenas MD5 upstream é fornecido sem SHA-256 local (`MD5 ≠ SHA-256`). | `QGEN-DL-I01`, `QGEN-DL-I09` | `NOT_RUN` |
-| `QGEN-DL-AT-008` | Validar integridade BGZF/gzip e SHA-256 local de todos os 68 arquivos FASTQ (`DL-002`, `DL-003`). | `QGEN-DL-I01`, `QGEN-DL-I09` | `NOT_RUN` |
-| `QGEN-DL-AT-009` | Validar perfil `NO_ALT_ANALYSIS_SET` e acesso `GCA_000001405.15` da referência `GRCh38` (`DL-004`). | `QGEN-DL-I02`, `QGEN-DL-I06` | `NOT_RUN` |
-| `QGEN-DL-AT-010` | Validar consistência entre `DL-004`, `.fai` (`DL-005`), `.dict` (`DL-006`) e índices `BWA-MEM2 2.3` (`DL-007`). | `QGEN-DL-I06` | `NOT_RUN` |
-| `QGEN-DL-AT-011` | Validar SHA-256 local e integridade BGZF/Tabix do Truth VCF (`DL-008`) e `.tbi` (`DL-009`) de `GIAB_V4.2.1`. | `QGEN-DL-I01`, `QGEN-DL-I09` | `NOT_RUN` |
-| `QGEN-DL-AT-012` | Validar SHA-256 local e correspondência de contigs do BED de alta confiança (`DL-010`) contra `GRCh38`. | `QGEN-DL-I06`, `QGEN-DL-I09` | `NOT_RUN` |
-| `QGEN-DL-AT-013` | Validar rejeição *fail-closed* ao tentar combinar artefatos de `GIAB_V4.2.1` (`GRCh38`) com `GIAB_V5.0Q` (`T2T_HG002_V1.1`). | `QGEN-DL-I04` | `NOT_RUN` |
-| `QGEN-DL-AT-014` | Validar fixação imutável de digests OCI (`DL-011`) para `BWA-MEM2 2.3`, `DeepVariant 1.10.0`, `GATK 4.7.0.0`, `SAMtools/BCFtools/HTSlib 1.25` e `hap.py 0.3.15`. | `QGEN-DL-I02`, `QGEN-DL-I08` | `NOT_RUN` |
-| `QGEN-DL-AT-015` | Validar exclusão explícita de `som.py` (`SOM_PY=OUT_OF_SCOPE`) na configuração de avaliação `hap.py 0.3.15`. | `QGEN-DL-I02`, `QGEN-DL-I08` | `NOT_RUN` |
-| `QGEN-DL-AT-016` | Validar SHA-256 local e compatibilidade dos pesos do modelo `DeepVariant 1.10.0` (`WGS`) (`DL-012`). | `QGEN-DL-I02`, `QGEN-DL-I08` | `NOT_RUN` |
-| `QGEN-DL-AT-017` | Validar geração e verificação do SBOM (`DL-013`) cobrindo todas as ferramentas candidatas e dependências de runtime. | `QGEN-DL-I08` | `NOT_RUN` |
+| `QGEN-DL-AT-001` | Verificar presença literal e consistência das 38 flags de estado final e dos 4 níveis epistêmicos no contrato e no manifesto. | `QGEN-DL-I03`, `QGEN-DL-I10` | `NOT_RUN` |
+| `QGEN-DL-AT-002` | Confirmar ausência absoluta de hashes locais fabricados fora da allowlist estrita de evidência documental/secundária. | `QGEN-DL-I01`, `QGEN-DL-I03` | `NOT_RUN` |
+| `QGEN-DL-AT-003` | Validar obtenção e integridade `SHA-256` local do índice oficial `sequence.index.AJtrio_Illumina_2x250bps_06012016_updated.HG002`. | `QGEN-DL-I01`, `QGEN-DL-I09` | `NOT_RUN` |
+| `QGEN-DL-AT-004` | Validar contagem exata de `EXPECTED_READ_PAIRS=34` e `EXPECTED_FASTQ_FILES=68` em `NIST_Illumina_2x250bps/reads/`. | `QGEN-DL-I05` | `NOT_RUN` |
+| `QGEN-DL-AT-005` | Validar cobertura completa das lanes `L001`/`L002`, `chunks 001..017` e direções `R1`/`R2` sem arquivos órfãos. | `QGEN-DL-I05` | `NOT_RUN` |
+| `QGEN-DL-AT-006` | Validar conformidade das 68 entradas FASTQ com os 13 campos obrigatórios (`file_id` até `integrity_status`). | `QGEN-DL-I05`, `QGEN-DL-I09` | `NOT_RUN` |
+| `QGEN-DL-AT-007` | Validar recusa *fail-closed* quando apenas `source_md5` é fornecido sem `computed_sha256` local (`MD5 ≠ SHA-256`). | `QGEN-DL-I01`, `QGEN-DL-I09` | `NOT_RUN` |
+| `QGEN-DL-AT-008` | Validar integridade gzip/BGZF, `file_size_bytes` e transição até `SHA256_VERIFIED` para os 68 FASTQs (`DL-002`, `DL-003`). | `QGEN-DL-I01`, `QGEN-DL-I09` | `NOT_RUN` |
+| `QGEN-DL-AT-009` | Validar perfil `NO_ALT_ANALYSIS_SET` de `GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz` (`ALT_CONTIGS=EXCLUDED`, `HS38D1_DECOYS=EXCLUDED`, `HLA_DECOY_SEQUENCES=NOT_INCLUDED`) e rejeição de `GRCh38_full_analysis_set_plus_decoy_hla.fa`. | `QGEN-DL-I02`, `QGEN-DL-I06` | `NOT_RUN` |
+| `QGEN-DL-AT-010` | Validar paridade de contigs entre `DL-004`, `.fai` (`DL-005`), `.dict` (`DL-006`) e índices `BWA-MEM2 2.3` (`DL-007`). | `QGEN-DL-I06` | `NOT_RUN` |
+| `QGEN-DL-AT-011` | Validar `SHA-256` local e integridade BGZF/Tabix do Truth VCF (`DL-008`) e `.tbi` (`DL-009`) de `GIAB_V4.2.1`, tratando `dc750b3807d4af1f7ffec852e9c2f771` apenas como cross-check secundário. | `QGEN-DL-I01`, `QGEN-DL-I09` | `NOT_RUN` |
+| `QGEN-DL-AT-012` | Validar `SHA-256` local e correspondência de contigs do BED de alta confiança (`DL-010`) contra `GRCh38`. | `QGEN-DL-I06`, `QGEN-DL-I09` | `NOT_RUN` |
+| `QGEN-DL-AT-013` | Validar separação operacional e de dependências entre `PIPELINE_A` (DeepVariant) e `PIPELINE_B` (GATK). | `QGEN-DL-I07`, `QGEN-DL-I08` | `NOT_RUN` |
+| `QGEN-DL-AT-014` | Validar `LOCAL_PULL` e `LOCAL_DIGEST_VERIFICATION` de `google/deepvariant:1.10.0` contra `sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6`. | `QGEN-DL-I03`, `QGEN-DL-I08` | `NOT_RUN` |
+| `QGEN-DL-AT-015` | Validar confirmação direta em registro e `LOCAL_PULL` de `GATK 4.7.0.0`, `SAMtools 1.25`, `BWA-MEM2 2.3`, `BCFtools 1.25`, `HTSlib 1.25` e `hap.py 0.3.15` (`SOM_PY=OUT_OF_SCOPE`). | `QGEN-DL-I02`, `QGEN-DL-I08` | `NOT_RUN` |
+| `QGEN-DL-AT-016` | Validar extração e `SHA-256` local de todos os pesos do modelo `DeepVariant 1.10.0` (`WGS`) (`DL-012`). | `QGEN-DL-I02`, `QGEN-DL-I08` | `NOT_RUN` |
+| `QGEN-DL-AT-017` | Validar geração e verificação do SBOM (`DL-013`) cobrindo `PIPELINE_A` e `PIPELINE_B`. | `QGEN-DL-I08` | `NOT_RUN` |
 | `QGEN-DL-AT-018` | Validar detecção *fail-closed* de substituição silenciosa em qualquer artefato `DL-001..DL-013`. | `QGEN-DL-I02`, `QGEN-DL-I09` | `NOT_RUN` |
-| `QGEN-DL-AT-019` | Validar bloqueio de execução de benchmark enquanto `DATASET_LOCK=NOT_ESTABLISHED` ou qualquer estágio anterior não estiver concluído. | `QGEN-DL-I07`, `QGEN-DL-I10` | `NOT_RUN` |
-| `QGEN-DL-AT-020` | Validar selagem final determinística de `qgen_hg002_dataset_lock.json` na transição para `DATASET_LOCKED`. | `QGEN-DL-I07`, `QGEN-DL-I10` | `NOT_RUN` |
+| `QGEN-DL-AT-019` | Validar bloqueio de execução e alocação (`CPU_GPU_ALLOCATION=NONE`, `EXECUTION=NOT_AUTHORIZED`) enquanto `DATASET_LOCK=NOT_ESTABLISHED`. | `QGEN-DL-I07`, `QGEN-DL-I10` | `NOT_RUN` |
+| `QGEN-DL-AT-020` | Validar selagem final determinística de `qgen_hg002_dataset_lock.json` na passagem do portão `DL-G08`. | `QGEN-DL-I07`, `QGEN-DL-I10` | `NOT_RUN` |
+| `QGEN-DL-AT-021` | `HASH_MISMATCH_REJECTION` — Validar que qualquer `SOURCE_MD5_MISMATCH` aciona transição obrigatória para `QUARANTINED` e que qualquer divergência de `SHA-256` aborta imediatamente o pipeline em modo *fail-closed*. | `QGEN-DL-I01`, `QGEN-DL-I09` | `NOT_RUN` |
+| `QGEN-DL-AT-022` | `BENCHMARK_VERSION_SEPARATION` — Validar rejeição *fail-closed* de qualquer tentativa de combinar artefatos, coordenadas ou métricas de `GIAB_V4.2.1` (`GRCh38`) com `GIAB_V5.0Q` (`T2T_HG002_V1.1`). | `QGEN-DL-I04`, `QGEN-DL-I06` | `NOT_RUN` |
 
 ---
 
-## 9. Bloqueadores Formais (`DL-B01..B16`)
+## 9. Bloqueadores Formais (`DL-B01..DL-B17`)
 
-Enquanto qualquer um dos **16 bloqueadores formais** abaixo permanecer aberto, é proibido promover o dataset para `DATASET_LOCKED`, autorizar execução (`EXECUTION=NOT_PERFORMED`) ou declarar homologação (`HOMOLOGATION=NOT_ESTABLISHED`):
+Enquanto qualquer um dos **17 bloqueadores formais** abaixo permanecer aberto, é proibido estabelecer `DATASET_LOCK`, autorizar implementação/execução (`IMPLEMENTATION=NOT_AUTHORIZED`, `EXECUTION=NOT_AUTHORIZED`) ou declarar homologação (`HOMOLOGATION=NOT_ESTABLISHED`):
 
 | ID | Bloqueador Formal | Condição de Desbloqueio | Estado |
 | --- | --- | --- | --- |
-| `DL-B01` | **Decisão formal de governança sobre trilha legada `GIAB_V4.2.1` vs `GIAB_V5.0Q`:** confirmar formalmente a justificativa científica e o escopo de manutenção da trilha `GIAB_V4.2.1` (`LEGACY_COMPATIBILITY_TRACK` / `DEPRECATED_FOR_HG002` em `GRCh38`) versus migração ou trilha paralela isolada em `GIAB_V5.0Q` (`T2T_HG002_V1.1`). | Ata/ADR de governança `ARKHE-QGEN` assinada definindo explicitamente o escopo da trilha legada `v4.2.1` e o cronograma da trilha isolada `v5.0q`. | `OPEN` |
-| `DL-B02` | Ausência de autorização formal de implementação e aquisição de dados (`IMPLEMENTATION=NOT_AUTHORIZED`, `DOWNLOAD=NOT_PERFORMED`). | Emissão de autorização formal de aquisição para o Estágio 2. | `OPEN` |
-| `DL-B03` | SHA-256 local do índice de reads `DL-001` não computado (`READ_INDEX_SHA256=NOT_COMPUTED`). | Aquisição do índice e registro auditável do SHA-256 local. | `OPEN` |
-| `DL-B04` | Aquisição pendente dos 68 arquivos FASTQ (`DL-002`/`DL-003`) da coleção `AJtrio_Illumina_2x250bps_06012016_updated` (`FASTQ_ACQUISITION=NOT_PERFORMED`). | Transferência integral dos `34` pares (`L001`/`L002`, `001..017`). | `OPEN` |
-| `DL-B05` | SHA-256 local dos 68 arquivos FASTQ não computado (`FASTQ_SHA256=NOT_COMPUTED`). | Cálculo e verificação local de SHA-256 para cada uma das 68 entradas (`MD5 ≠ SHA-256`). | `OPEN` |
-| `DL-B06` | Referência `GRCh38` (`GCA_000001405.15`, `NO_ALT_ANALYSIS_SET`, `DL-004`) não adquirida e sem SHA-256 local (`REFERENCE_SHA256=NOT_COMPUTED`). | Aquisição verificada da referência `NO_ALT_ANALYSIS_SET` e registro do SHA-256 local. | `OPEN` |
-| `DL-B07` | Índices derivados da referência (`.fai` `DL-005`, `.dict` `DL-006`, `BWA-MEM2` `DL-007`) não gerados e não validados localmente. | Geração determinística dos índices sobre `DL-004` e validação de cabeçalhos `@SQ`. | `OPEN` |
-| `DL-B08` | Truth VCF `GIAB_V4.2.1` (`DL-008`) sem aquisição nem SHA-256 local (`TRUTH_VCF_SHA256=NOT_COMPUTED`). | Aquisição do VCF `v4.2.1` em `GRCh38` e verificação de SHA-256 local. | `OPEN` |
-| `DL-B09` | Índice `.tbi` (`DL-009`) sem aquisição nem SHA-256 local (`TRUTH_TBI_SHA256=NOT_COMPUTED`). | Aquisição do `.tbi` correspondente a `DL-008` e verificação de SHA-256 local. | `OPEN` |
-| `DL-B10` | BED de alta confiança `GIAB_V4.2.1` (`DL-010`) sem aquisição nem SHA-256 local (`TRUTH_BED_SHA256=NOT_COMPUTED`). | Aquisição do BED `v4.2.1` em `GRCh38` e verificação de SHA-256 local. | `OPEN` |
-| `DL-B11` | Validação local de compatibilidade de assembly e contigs pendente (`COMPATIBILIDADE_ASSEMBLY=REQUIRES_LOCAL_VALIDATION`, `ASSEMBLY_COMPATIBILITY=NOT_VERIFIED`). | Execução bem-sucedida de `QGEN-DL-AT-009`, `QGEN-DL-AT-010`, `QGEN-DL-AT-012` e `QGEN-DL-AT-013`. | `OPEN` |
-| `DL-B12` | Digests OCI das ferramentas candidatas (`BWA-MEM2 2.3`, `DeepVariant 1.10.0`, `GATK 4.7.0.0`, `SAMtools/BCFtools/HTSlib 1.25`, `hap.py 0.3.15`) não fixados (`OCI_DIGESTS=NOT_PINNED`). | Pinning por digest imutável de todas as imagens OCI em `DL-011`. | `OPEN` |
-| `DL-B13` | Pesos do modelo `DeepVariant 1.10.0` (`WGS`, `DL-012`) sem SHA-256 local (`MODEL_SHA256=NOT_COMPUTED`). | Aquisição e verificação local do SHA-256 dos pesos `WGS`. | `OPEN` |
-| `DL-B14` | SBOM da pilha de ferramentas e ambiente de execução não gerado (`SBOM=NOT_GENERATED`, `DL-013`). | Geração e verificação do SBOM completo em formato auditável. | `OPEN` |
-| `DL-B15` | Suíte de testes de aceitação `QGEN-DL-AT-001..020` não executada (`TESTS=NOT_RUN`). | Execução integral em ambiente local validado com 20/20 aprovações e evidência preservada. | `OPEN` |
-| `DL-B16` | Congelamento e homologação não autorizados (`FREEZE=NOT_AUTHORIZED`, `DATASET_LOCK=NOT_ESTABLISHED`, `HOMOLOGATION=NOT_ESTABLISHED`). | Encerramento formal de `DL-B01..DL-B15` e assinatura do manifesto `qgen_hg002_dataset_lock.json` no Estágio 5 (`DATASET_LOCKED`). | `OPEN` |
+| `DL-B01` | **Decisão formal de governança sobre `GIAB_V4.2.1` vs `GIAB_V5.0Q`:** confirmar o escopo da trilha `LEGACY_COMPATIBILITY_TRACK` (`GIAB_V4.2.1` / `GRCh38`) versus trilha separada `GIAB_V5.0Q` (`T2T_HG002_V1.1`). | Ata/ADR de governança `ARKHE-QGEN` assinada encerrando `DL-G01`. | `OPEN` |
+| `DL-B02` | Ausência de autorização formal de aquisição, implementação e execução (`DATASET_ACQUISITION=NOT_AUTHORIZED`, `IMPLEMENTATION=NOT_AUTHORIZED`, `EXECUTION=NOT_AUTHORIZED`). | Emissão de autorização formal de aquisição para o portão `DL-G02`. | `OPEN` |
+| `DL-B03` | Inventário FASTQ ainda parcial (`FASTQ_INVENTORY=PARTIALLY_IDENTIFIED`) e tamanhos não observados (`FASTQ_SIZES=NOT_OBSERVED`). | Leitura auditada de `sequence.index.AJtrio_Illumina_2x250bps_06012016_updated.HG002` listando todos os 68 arquivos. | `OPEN` |
+| `DL-B04` | Aquisição pendente dos 68 arquivos FASTQ (`34` pares) em `NIST_Illumina_2x250bps/reads/`. | Transferência integral dos 68 FASTQs sem arquivos truncados ou em `QUARANTINED`. | `OPEN` |
+| `DL-B05` | `SHA-256` local dos 68 FASTQs não computado (`FASTQ_SHA256=NOT_COMPUTED`). | Verificação `SOURCE_MD5_MATCH` e cálculo local até `SHA256_VERIFIED` para as 68 entradas. | `OPEN` |
+| `DL-B06` | Referência `GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz` não adquirida e sem `SHA-256` local (`REFERENCE_SHA256=NOT_COMPUTED`). | Aquisição verificada da referência `NO_ALT_ANALYSIS_SET` com registro do `SHA-256` local. | `OPEN` |
+| `DL-B07` | Índices derivados (`.fai` `DL-005`, `.dict` `DL-006`, `BWA-MEM2` `DL-007`) não gerados nem validados localmente. | Geração determinística sobre `DL-004` e conferência de cabeçalhos `@SQ`. | `OPEN` |
+| `DL-B08` | Truth VCF `GIAB_V4.2.1` (`DL-008`) sem aquisição nem `SHA-256` local (`TRUTH_VCF_SHA256=NOT_COMPUTED`; MD5 secundário não substitui validação local). | Aquisição direta do VCF `GIAB_V4.2.1` e registro de `TRUTH_VCF_SHA256`. | `OPEN` |
+| `DL-B09` | Índice `.tbi` (`DL-009`) sem aquisição nem `SHA-256` local (`TRUTH_TBI_SHA256=NOT_COMPUTED`). | Aquisição do `.tbi` pareado a `DL-008` e registro de `TRUTH_TBI_SHA256`. | `OPEN` |
+| `DL-B10` | BED de alta confiança `GIAB_V4.2.1` (`DL-010`) sem aquisição nem `SHA-256` local (`TRUTH_BED_SHA256=NOT_COMPUTED`). | Aquisição do BED `GIAB_V4.2.1` em `GRCh38` e registro de `TRUTH_BED_SHA256`. | `OPEN` |
+| `DL-B11` | Validação local de compatibilidade de assembly e formato pendente (`ASSEMBLY_COMPATIBILITY=NOT_VERIFIED`, `FORMAT_COMPATIBILITY=NOT_TESTED`). | Conclusão bem-sucedida dos portões `DL-G04` e `DL-G07`. | `OPEN` |
+| `DL-B12` | `DeepVariant 1.10.0` possui apenas digest documental (`DEEPVARIANT_OCI_DIGEST=DOCUMENTED`), sem `LOCAL_PULL` nem `LOCAL_DIGEST_VERIFICATION`. | Execução auditada de `pull` local e confirmação do digest `sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6`. | `OPEN` |
+| `DL-B13` | `GATK 4.7.0.0` (`GATK_OCI_DIGEST=INCOMPLETE`) e `SAMtools 1.25` (`SAMTOOLS_OCI_DIGEST=SECONDARY_EVIDENCE_PENDING_CONFIRMATION`) sem confirmação direta no registro oficial. | Verificação direta no Docker Hub / Quay.io e `LOCAL_PULL` auditado. | `OPEN` |
+| `DL-B14` | `BWA-MEM2 2.3` (`BWA_MEM2_OCI_DIGEST=NOT_PINNED`), `BCFtools 1.25` (`BCFTOOLS_OCI_DIGEST=NOT_PINNED`), `HTSlib 1.25` (`HTSLIB_OCI_DIGEST=NOT_PINNED`) e `hap.py 0.3.15` sem imagem selecionada nem digest fixado. | Seleção de imagens OCI imutáveis, confirmação de digest e `EXECUTABLE_SHA256` verificado. | `OPEN` |
+| `DL-B15` | Pesos individuais do modelo `DeepVariant 1.10.0` (`WGS`) sem `SHA-256` local (`MODEL_SHA256=NOT_COMPUTED`) e SBOM pendente (`DL-013`). | Extração e verificação de `MODEL_SHA256` e emissão do SBOM (`DL-G06`). | `OPEN` |
+| `DL-B16` | Suíte de testes de aceitação `QGEN-DL-AT-001..022` não executada (`TESTS=NOT_RUN`), incluindo `HASH_MISMATCH_REJECTION` e `BENCHMARK_VERSION_SEPARATION`. | Execução integral em ambiente validado com 22/22 aprovações (`DL-G07`). | `OPEN` |
+| `DL-B17` | Lock criptográfico, congelamento e homologação não autorizados (`DATASET_LOCK=NOT_ESTABLISHED`, `FREEZE=NOT_AUTHORIZED`, `HOMOLOGATION=NOT_ESTABLISHED`). | Encerramento formal de `DL-B01..DL-B16` e selagem do manifesto `qgen_hg002_dataset_lock.json` em `DL-G08`. | `OPEN` |
 
 ---
 
 ## 10. Guardrail Mecânico
 
-- **Se `docs/contracts/ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1.md` for removido, movido ou adulterado (por exemplo, alteração de qualquer uma das 25 travas epistêmicas, injeção de hash SHA-256 fabricado ou mistura entre `GIAB_V4.2.1` e `GIAB_V5.0Q`), qual teste consumidor falha imediatamente?**
+- **Se `docs/contracts/ARKHE-QGEN-GIAB-HG002-DATASET-LOCK-v0.1.md` for removido, movido ou adulterado (alteração de qualquer uma das 38 flags de estado final, injeção de hash SHA-256 fora da allowlist documental, omissão de níveis epistêmicos/campos FASTQ/estados/portões/testes/bloqueadores ou mistura entre `GIAB_V4.2.1` e `GIAB_V5.0Q`), qual teste consumidor falha imediatamente?**
   - `tests/test_arkhe_qgen_giab_hg002_dataset_lock_contract.py` falha imediatamente em modo *fail-closed*.
