@@ -15,6 +15,7 @@ sqlx.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 
+arkhe-sql-pool = { path = "../arkhe-sql-pool" }
 arkhe-verify-core = { path = "../../../../verification/crates/arkhe-verify-core" }
 
 [dev-dependencies]
