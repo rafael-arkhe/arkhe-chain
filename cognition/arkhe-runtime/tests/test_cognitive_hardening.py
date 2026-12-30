@@ -34,7 +34,7 @@ from arkhe_runtime.local_testing_authority import (
     LocalAuthorityAdapter,
     LocalReceiptIssuer,
 )
-from arkhe_runtime.metalearning import MetaController
+from arkhe_runtime.metalearning import GateRejectionFeedback, MetaController
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.perception import (
     PerceptionCore,
@@ -633,6 +633,119 @@ class CognitiveHardeningTests(unittest.TestCase):
             with self.subTest(fn="_rollout_continuation_discount", bad=bad):
                 with self.assertRaises(ValueError):
                     planner._rollout_continuation(CRITICAL, 0.8, horizon=2, discount=bad)
+
+    def test_meta_controller_fail_closed_on_invalid_scalars(self):
+        bad_scalars = (float("nan"), float("inf"), float("-inf"), True, False)
+        init_params = (
+            "kp_alpha_error",
+            "kp_alpha_regret",
+            "kp_lr_error",
+            "kp_lr_regret",
+            "kp_horizon_regret",
+            "kp_horizon_error",
+            "high_error_threshold",
+        )
+        for param in init_params:
+            for bad in bad_scalars:
+                with self.subTest(target="init", param=param, bad=bad):
+                    with self.assertRaises(ValueError):
+                        MetaController(
+                            authority_client=LocalAuthorityAdapter(),
+                            receipt_issuer=LocalReceiptIssuer(),
+                            **{param: bad},
+                        )
+
+        meta = MetaController(
+            authority_client=LocalAuthorityAdapter(),
+            receipt_issuer=LocalReceiptIssuer(),
+        )
+        for bad in bad_scalars:
+            for field_name in ("penalty_delta", "prediction_error", "regret"):
+                for trigger_reflect in (True, False):
+                    penalties_before = meta.gate_rejection_penalties
+                    history_before = meta.gate_rejection_history
+                    kwargs = {
+                        "action": "SCALE_UP_RESOURCES",
+                        "goal": "VIABILITY",
+                        "anchor": "CRITICAL_STRESS",
+                        "reason_code": "SAFETY_VETO",
+                        "step_index": 1,
+                        "prediction_error": 0.1,
+                        "regret": 1.0,
+                        "penalty_delta": 1.0,
+                    }
+                    kwargs[field_name] = bad
+                    with self.subTest(
+                        target="record_gate_rejection",
+                        field=field_name,
+                        bad=bad,
+                        trigger_reflect=trigger_reflect,
+                    ):
+                        with self.assertRaises(ValueError):
+                            meta.record_gate_rejection(
+                                GateRejectionFeedback(**kwargs),
+                                trigger_reflect=trigger_reflect,
+                            )
+                        self.assertEqual(meta.gate_rejection_penalties, penalties_before)
+                        self.assertEqual(meta.gate_rejection_history, history_before)
+
+        for trigger_reflect in (True, False):
+            penalties_before = meta.gate_rejection_penalties
+            history_before = meta.gate_rejection_history
+            with self.subTest(
+                target="record_gate_rejection_negative_penalty", trigger_reflect=trigger_reflect
+            ):
+                with self.assertRaises(ValueError):
+                    meta.record_gate_rejection(
+                        GateRejectionFeedback(
+                            action="SCALE_UP_RESOURCES",
+                            goal="VIABILITY",
+                            anchor="CRITICAL_STRESS",
+                            reason_code="SAFETY_VETO",
+                            step_index=2,
+                            prediction_error=0.1,
+                            regret=1.0,
+                            penalty_delta=-0.5,
+                        ),
+                        trigger_reflect=trigger_reflect,
+                    )
+                self.assertEqual(meta.gate_rejection_penalties, penalties_before)
+                self.assertEqual(meta.gate_rejection_history, history_before)
+
+        for bad in bad_scalars:
+            state_before = (
+                meta.alpha,
+                meta.lr,
+                meta.horizon,
+                meta._horizon_score,
+                meta._high_error_streak,
+            )
+            with self.subTest(target="reflect_prediction_error", bad=bad):
+                with self.assertRaises(ValueError):
+                    meta.reflect(prediction_error=bad, action_regret=1.0)
+                self.assertEqual(
+                    (
+                        meta.alpha,
+                        meta.lr,
+                        meta.horizon,
+                        meta._horizon_score,
+                        meta._high_error_streak,
+                    ),
+                    state_before,
+                )
+            with self.subTest(target="reflect_action_regret", bad=bad):
+                with self.assertRaises(ValueError):
+                    meta.reflect(prediction_error=0.1, action_regret=bad)
+                self.assertEqual(
+                    (
+                        meta.alpha,
+                        meta.lr,
+                        meta.horizon,
+                        meta._horizon_score,
+                        meta._high_error_streak,
+                    ),
+                    state_before,
+                )
 
     def test_affective_controller_rejects_non_finite_and_bool_preserving_state(self):
         from arkhe_runtime.affect import AffectiveController
