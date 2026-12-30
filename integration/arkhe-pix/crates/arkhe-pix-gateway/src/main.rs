@@ -13,7 +13,7 @@ use arkhe_pix_bcb_native::x509::{
 use arkhe_pix_bcb_native::{NativeBcbClient, OAuth2Config};
 use arkhe_pix_gateway::{
     PixGatewayConfig, PixGatewayServer, DEFAULT_ATTESTATION_TTL_SECS, DEFAULT_MAX_REQUEST_BYTES,
-    DEFAULT_SERVER_IO_TIMEOUT,
+    DEFAULT_MAX_SEEN_NONCES, DEFAULT_SERVER_IO_TIMEOUT,
 };
 use clap::{Parser, ValueEnum};
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -731,6 +731,7 @@ fn main() -> Result<()> {
             max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
             io_timeout: DEFAULT_SERVER_IO_TIMEOUT,
             attestation_ttl_secs: DEFAULT_ATTESTATION_TTL_SECS,
+            max_seen_nonces: DEFAULT_MAX_SEEN_NONCES,
         },
         Arc::new(client),
         Arc::new(registry),

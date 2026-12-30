@@ -1522,6 +1522,239 @@ test('frontend production directories forbid console.log and console.debug acros
   );
 });
 
+test('solana-swap and e02/verify abort oversized request streams early, reject duplicate JSON keys, and sanitize 502 upstream errors', async () => {
+  const { createServer } = await import('node:http');
+  const { login } = await import('../lib/auth.mjs');
+  const { db } = await import('../lib/store.mjs');
+  const { POST: solanaSwapPost } = await import('../app/api/solana-swap/route.ts');
+  const { POST: e02VerifyPost } = await import('../app/api/e02/verify/route.ts');
+
+  // 1. Contrato estático: ambas as rotas usam readBoundedJsonBody e não usam request.text() nem vazam cause.message no 502
+  const solanaSwapSrc = readFileSync(
+    fileURLToPath(new URL('../app/api/solana-swap/route.ts', import.meta.url)),
+    'utf8',
+  );
+  const e02VerifySrc = readFileSync(
+    fileURLToPath(new URL('../app/api/e02/verify/route.ts', import.meta.url)),
+    'utf8',
+  );
+  for (const [label, src] of [
+    ['solana-swap/route.ts', solanaSwapSrc],
+    ['e02/verify/route.ts', e02VerifySrc],
+  ]) {
+    assert.equal(src.includes('request.text('), false, `${label} não deve chamar request.text()`);
+    assert.match(
+      src,
+      /\breadBoundedJsonBody\(\s*request\s*,\s*MAX_BODY_CHARS\s*\)/,
+      `${label} deve delegar a leitura limitada F0.1 para readBoundedJsonBody(request, MAX_BODY_CHARS)`,
+    );
+  }
+  assert.equal(
+    solanaSwapSrc.includes('cause.message'),
+    false,
+    'solana-swap/route.ts não deve expor cause.message na resposta 502',
+  );
+
+  const credentials = await ensureTestCredentials();
+  db().exec('DELETE FROM login_attempts');
+  const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
+  const intraOrigin = process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
+
+  function createTrackedOversizedStream(totalChunks = 32, chunkBytes = 64 * 1024) {
+    let chunksPulled = 0;
+    let cancelled = false;
+    const filler = Buffer.alloc(chunkBytes, 0x61);
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (chunksPulled >= totalChunks) {
+          controller.close();
+          return;
+        }
+        chunksPulled += 1;
+        controller.enqueue(filler);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return {
+      stream,
+      stats: () => ({ chunksPulled, cancelled }),
+    };
+  }
+
+  // 2. Streaming acima de 512 KiB (sem Content-Length) cancela o stream antecipadamente e retorna 413 em ambas as rotas
+  {
+    const trackedSwap = createTrackedOversizedStream(32, 64 * 1024);
+    const swapStreamReq = new Request(`${intraOrigin}/api/solana-swap`, {
+      method: 'POST',
+      headers: {
+        Origin: intraOrigin,
+        'Content-Type': 'application/json',
+        Cookie: `arkhe_session=${ownerSession.token}`,
+      },
+      body: trackedSwap.stream,
+      duplex: 'half',
+    });
+    const swapStreamRes = await solanaSwapPost(swapStreamReq);
+    assert.equal(swapStreamRes.status, 413, 'solana-swap deve retornar 413 para stream > 512 KiB');
+    const swapStats = trackedSwap.stats();
+    assert.equal(swapStats.cancelled, true, 'solana-swap deve cancelar o stream assim que exceder 512 KiB');
+    assert.ok(
+      swapStats.chunksPulled < 32,
+      `solana-swap deve abortar leitura antes de consumir os 32 chunks (consumiu ${swapStats.chunksPulled})`,
+    );
+
+    const trackedE02 = createTrackedOversizedStream(32, 64 * 1024);
+    const e02StreamReq = new Request(`${intraOrigin}/api/e02/verify`, {
+      method: 'POST',
+      headers: {
+        Origin: intraOrigin,
+        'Content-Type': 'application/json',
+      },
+      body: trackedE02.stream,
+      duplex: 'half',
+    });
+    const e02StreamRes = await e02VerifyPost(e02StreamReq);
+    assert.equal(e02StreamRes.status, 413, 'e02/verify deve retornar 413 para stream > 512 KiB');
+    const e02Stats = trackedE02.stats();
+    assert.equal(e02Stats.cancelled, true, 'e02/verify deve cancelar o stream assim que exceder 512 KiB');
+    assert.ok(
+      e02Stats.chunksPulled < 32,
+      `e02/verify deve abortar leitura antes de consumir os 32 chunks (consumiu ${e02Stats.chunksPulled})`,
+    );
+  }
+
+  // 3. Content-Length declarado > 512 KiB rejeita com 413 antes de ler qualquer chunk
+  {
+    const trackedSwapCl = createTrackedOversizedStream(32, 64 * 1024);
+    const swapClRes = await solanaSwapPost(
+      new Request(`${intraOrigin}/api/solana-swap`, {
+        method: 'POST',
+        headers: {
+          Origin: intraOrigin,
+          'Content-Type': 'application/json',
+          'Content-Length': String(600 * 1024),
+          Cookie: `arkhe_session=${ownerSession.token}`,
+        },
+        body: trackedSwapCl.stream,
+        duplex: 'half',
+      }),
+    );
+    assert.equal(swapClRes.status, 413, 'solana-swap deve retornar 413 para Content-Length > 512 KiB');
+    assert.equal(trackedSwapCl.stats().chunksPulled, 0, 'solana-swap não deve ler chunks quando Content-Length excede o limite');
+
+    const trackedE02Cl = createTrackedOversizedStream(32, 64 * 1024);
+    const e02ClRes = await e02VerifyPost(
+      new Request(`${intraOrigin}/api/e02/verify`, {
+        method: 'POST',
+        headers: {
+          Origin: intraOrigin,
+          'Content-Type': 'application/json',
+          'Content-Length': String(600 * 1024),
+        },
+        body: trackedE02Cl.stream,
+        duplex: 'half',
+      }),
+    );
+    assert.equal(e02ClRes.status, 413, 'e02/verify deve retornar 413 para Content-Length > 512 KiB');
+    assert.equal(trackedE02Cl.stats().chunksPulled, 0, 'e02/verify não deve ler chunks quando Content-Length excede o limite');
+  }
+
+  // 4. Rejeição F0.1 de chaves JSON duplicadas (incluindo aninhadas e colisão NFC/NFD) -> 400 em ambas as rotas
+  for (const duplicatePayload of [
+    '{"action":"health","action":"policy"}',
+    '{"action":"verify-bundle","payload":{"amount":1,"amount":2}}',
+    '{"action":"verify-bundle","payload":{"caf\\u00e9":"a","cafe\\u0301":"b"}}',
+  ]) {
+    const swapDupRes = await solanaSwapPost(
+      new Request(`${intraOrigin}/api/solana-swap`, {
+        method: 'POST',
+        headers: {
+          Origin: intraOrigin,
+          'Content-Type': 'application/json',
+          Cookie: `arkhe_session=${ownerSession.token}`,
+        },
+        body: duplicatePayload,
+      }),
+    );
+    assert.equal(swapDupRes.status, 400, `solana-swap deve rejeitar chave duplicada com 400: ${duplicatePayload}`);
+  }
+
+  for (const duplicatePayload of [
+    '{"dataset":"a","dataset":"b","ref":{}}',
+    '{"dataset":"a","ref":{"sig":"1","sig":"2"}}',
+    '{"dataset":"a","ref":{"caf\\u00e9":"1","cafe\\u0301":"2"}}',
+  ]) {
+    const e02DupRes = await e02VerifyPost(
+      new Request(`${intraOrigin}/api/e02/verify`, {
+        method: 'POST',
+        headers: {
+          Origin: intraOrigin,
+          'Content-Type': 'application/json',
+        },
+        body: duplicatePayload,
+      }),
+    );
+    assert.equal(e02DupRes.status, 400, `e02/verify deve rejeitar chave duplicada com 400: ${duplicatePayload}`);
+  }
+
+  // 5. Erro upstream em solana-swap retorna 502 genérico sem vazar cause.message e registra via console.error no servidor
+  const failingUpstream = createServer((_req, res) => {
+    res.writeHead(302, { Location: 'http://127.0.0.1:9/internal-secret-hop' });
+    res.end();
+  });
+  await new Promise(resolve => failingUpstream.listen(0, '127.0.0.1', resolve));
+  const { port } = failingUpstream.address();
+
+  const prevUrl = process.env.ARKHE_SOLANA_SWAP_GATEWAY_URL;
+  const prevToken = process.env.ARKHE_SOLANA_SWAP_TOKEN;
+  const prevAllowLoopback = process.env.ARKHE_ALLOW_LOOPBACK_UPSTREAMS;
+  const origConsoleError = console.error;
+  const loggedErrors = [];
+  console.error = (...args) => {
+    loggedErrors.push(args);
+  };
+
+  try {
+    process.env.ARKHE_SOLANA_SWAP_GATEWAY_URL = `http://127.0.0.1:${port}`;
+    process.env.ARKHE_SOLANA_SWAP_TOKEN = 'synthetic-solana-swap-token';
+    process.env.ARKHE_ALLOW_LOOPBACK_UPSTREAMS = '1';
+
+    const res502 = await solanaSwapPost(
+      new Request(`${intraOrigin}/api/solana-swap`, {
+        method: 'POST',
+        headers: {
+          Origin: intraOrigin,
+          'Content-Type': 'application/json',
+          Cookie: `arkhe_session=${ownerSession.token}`,
+        },
+        body: JSON.stringify({ action: 'health' }),
+      }),
+    );
+    assert.equal(res502.status, 502);
+    const body502 = await res502.json();
+    assert.deepEqual(body502, { error: 'Falha ao contatar gateway Solana Swap.' });
+    assert.equal(body502.error.includes('fetch failed'), false, '502 não deve vazar cause.message');
+    assert.equal(body502.error.includes('redirect'), false, '502 não deve vazar detalhes de redirect');
+    assert.equal(body502.error.includes('127.0.0.1'), false, '502 não deve vazar endereço upstream');
+    assert.ok(
+      loggedErrors.some(args => args[0] === 'solana-swap upstream error' && args[1] instanceof Error),
+      'solana-swap deve registrar cause via console.error no servidor',
+    );
+  } finally {
+    console.error = origConsoleError;
+    if (prevUrl === undefined) delete process.env.ARKHE_SOLANA_SWAP_GATEWAY_URL;
+    else process.env.ARKHE_SOLANA_SWAP_GATEWAY_URL = prevUrl;
+    if (prevToken === undefined) delete process.env.ARKHE_SOLANA_SWAP_TOKEN;
+    else process.env.ARKHE_SOLANA_SWAP_TOKEN = prevToken;
+    if (prevAllowLoopback === undefined) delete process.env.ARKHE_ALLOW_LOOPBACK_UPSTREAMS;
+    else process.env.ARKHE_ALLOW_LOOPBACK_UPSTREAMS = prevAllowLoopback;
+    await new Promise(resolve => failingUpstream.close(resolve));
+  }
+});
+
 
 
 

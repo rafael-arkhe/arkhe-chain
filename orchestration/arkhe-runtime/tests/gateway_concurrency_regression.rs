@@ -529,7 +529,8 @@ async fn concurrent_slow_webhooks_do_not_starve_cohosted_health_or_checkpoint() 
     let tmp = TestTempDir::new("nonblocking");
     let webhook_url = spawn_slow_webhook(Duration::from_millis(500)).await;
     let cfg = write_governed_mount_files(tmp.path(), &webhook_url);
-    let (_gov_state, gov_router) = build_mounted_router(&cfg, None).unwrap();
+    let worm = Arc::new(arkhe_wormgraph::WormGraph::new());
+    let (_gov_state, gov_router) = build_mounted_router(&cfg, None, worm).unwrap();
 
     let app = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
@@ -690,7 +691,8 @@ async fn benchmark_mixed_concurrent_swaps_and_webhooks() {
     let tmp = TestTempDir::new("benchmark");
     let webhook_url = spawn_slow_webhook(Duration::from_millis(500)).await;
     let cfg = write_governed_mount_files(tmp.path(), &webhook_url);
-    let (_gov_state, gov_router) = build_mounted_router(&cfg, None).unwrap();
+    let worm = Arc::new(arkhe_wormgraph::WormGraph::new());
+    let (_gov_state, gov_router) = build_mounted_router(&cfg, None, worm).unwrap();
 
     let swap_fixture = Arc::new(SwapFixture::new());
     let swap_store = SqliteSolanaSwapStore::open(tmp.path().join("swap.sqlite")).unwrap();

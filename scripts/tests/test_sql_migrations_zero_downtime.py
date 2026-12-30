@@ -2695,11 +2695,18 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         CREATE TABLE ledger_events_good (
             id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
             occurred_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamptz(6) NOT NULL DEFAULT clock_timestamp(),
             recorded_at timestamp WITH TIME ZONE NOT NULL DEFAULT now(),
             exported_at timestamp(3) WITH TIME ZONE,
             audited_at pg_catalog.timestamptz,
+            "timestamp" timestamptz NOT NULL DEFAULT clock_timestamp(),
+            note text NOT NULL DEFAULT 'TIMESTAMP WITHOUT TIME ZONE',
+            doc text DEFAULT 'REFERENCES fake_table(id)',
+            epoch_secs bigint GENERATED ALWAYS AS (
+                EXTRACT(EPOCH FROM occurred_at AT TIME ZONE 'UTC')
+            ) STORED,
             account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
-            parent_id uuid REFERENCES ledger_events_good(id) ON DELETE SET NULL,
+            parent_id uuid REFERENCES ledger_events_good(id) ON UPDATE CASCADE ON DELETE SET NULL,
             owner_id uuid REFERENCES owners(id) ON DELETE CASCADE,
             fallback_id uuid REFERENCES fallbacks(id) ON DELETE SET DEFAULT,
             explicit_no_action_id uuid REFERENCES refs(id) ON DELETE NO ACTION,
@@ -2709,8 +2716,9 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
 
         ALTER TABLE ledger_events_good
             ADD COLUMN IF NOT EXISTS settled_at timestamptz,
+            ADD COLUMN IF NOT EXISTS verified_at timestamp(3) WITH TIME ZONE,
             ADD COLUMN IF NOT EXISTS tenant_ref uuid REFERENCES tenants(id) ON DELETE CASCADE,
-            ADD CONSTRAINT fk_ledger_actor FOREIGN KEY (actor_id) REFERENCES actors(id) ON DELETE NO ACTION NOT VALID;
+            ADD CONSTRAINT fk_ledger_actor FOREIGN KEY (actor_id) REFERENCES public.actors(id) ON DELETE NO ACTION NOT VALID;
         """
 
         opt_out_sql = """

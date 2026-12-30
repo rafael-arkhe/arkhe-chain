@@ -413,3 +413,153 @@ fn gateway_rejects_tampered_response_signature_and_enforces_timeouts() {
         Err(BcbError::GatewayTransport(_))
     ));
 }
+
+#[test]
+fn gateway_client_rejects_duplicate_response_headers_and_duplicate_json_keys() {
+    let now = now_secs();
+    let client_sk = SigningKey::from_bytes(&[71; 32]);
+    let gateway_sk = SigningKey::from_bytes(&[72; 32]);
+    let client_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
+        "node-strict",
+        client_sk.verifying_key(),
+        now - 100,
+        now + 1000,
+    )
+    .unwrap()])
+    .unwrap();
+    let gateway_keys = TrustBrokerKeySet::new(vec![TrustBrokerKey::new(
+        "gw-strict",
+        gateway_sk.verifying_key(),
+        now - 100,
+        now + 1000,
+    )
+    .unwrap()])
+    .unwrap();
+
+    let certpia_reg = attested_registry(Purpose::CertpiaMessage, now);
+
+    // Case 1: Resposta HTTP com cabeçalho duplicado falha fechado com InvalidGatewayResponse.
+    let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    let ck1 = client_keys.clone();
+    let gw_sk1 = gateway_sk.clone();
+    let server1 = thread::spawn(move || {
+        let (mut stream, _) = listener1.accept().unwrap();
+        let (method, path, headers, body) = read_http_request(&mut stream);
+        let nonce = verify_gateway_request(
+            &method,
+            &path,
+            &headers,
+            &body,
+            &ck1,
+            now,
+            DEFAULT_MAX_CLOCK_SKEW_SECS,
+        )
+        .unwrap();
+        let resp_body = serde_json::to_vec(&SignedMessageResponse {
+            certificate_sha256: hex::encode([7; 32]),
+            algorithm: "PS256".into(),
+            signature_b64: "Z2F0ZXdheS1oc20tc2lnbmF0dXJl".into(),
+            signed_at: now,
+        })
+        .unwrap();
+        let sig = sign_gateway_response(200, "gw-strict", now, &nonce, &resp_body, &gw_sk1);
+        let wire_head = format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {len}\r\n\
+             Content-Length: {len}\r\n\
+             Connection: close\r\n\
+             {HEADER_GATEWAY_KEY_ID}: gw-strict\r\n\
+             {HEADER_TIMESTAMP}: {now}\r\n\
+             {HEADER_NONCE}: {nonce}\r\n\
+             {HEADER_SIGNATURE}: {sig}\r\n\
+             \r\n",
+            len = resp_body.len(),
+        );
+        stream.write_all(wire_head.as_bytes()).unwrap();
+        stream.write_all(&resp_body).unwrap();
+        stream.flush().unwrap();
+    });
+
+    let gw1 = GatewayHttpClient::new(GatewayClientConfig {
+        endpoint: GatewayEndpoint::Tcp(addr1),
+        host_header: "pix-gateway.internal".into(),
+        connect_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_secs(2),
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        client_auth: GatewayClientAuth::new("node-strict", client_sk.clone()).unwrap(),
+        gateway_keys: gateway_keys.clone(),
+    })
+    .unwrap();
+    let client1 = BcbClient::new("https://psp.internal", gw1);
+    let err1 = client1
+        .prepare_message_signing(&certpia_reg, &[7; 32], Environment::Pix, now, b"pacs.008")
+        .unwrap_err();
+    assert!(
+        matches!(err1, BcbError::InvalidGatewayResponse(ref msg) if msg.contains("duplicate HTTP response header")),
+        "expected duplicate HTTP response header error, got {err1:?}"
+    );
+    server1.join().unwrap();
+
+    // Case 2: Resposta JSON assinada com chaves duplicadas (F0.1) falha fechado com InvalidGatewayResponse.
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let server2 = thread::spawn(move || {
+        let (mut stream, _) = listener2.accept().unwrap();
+        let (method, path, headers, body) = read_http_request(&mut stream);
+        let nonce = verify_gateway_request(
+            &method,
+            &path,
+            &headers,
+            &body,
+            &client_keys,
+            now,
+            DEFAULT_MAX_CLOCK_SKEW_SECS,
+        )
+        .unwrap();
+        let dup_json = format!(
+            r#"{{"certificate_sha256":"{}","algorithm":"PS256","algorithm":"RS256","signature_b64":"Z2F0ZXdheS1oc20tc2lnbmF0dXJl","signed_at":{now}}}"#,
+            hex::encode([7; 32])
+        );
+        let resp_body = dup_json.into_bytes();
+        let sig = sign_gateway_response(200, "gw-strict", now, &nonce, &resp_body, &gateway_sk);
+        let wire_head = format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {len}\r\n\
+             Connection: close\r\n\
+             {HEADER_GATEWAY_KEY_ID}: gw-strict\r\n\
+             {HEADER_TIMESTAMP}: {now}\r\n\
+             {HEADER_NONCE}: {nonce}\r\n\
+             {HEADER_SIGNATURE}: {sig}\r\n\
+             \r\n",
+            len = resp_body.len(),
+        );
+        stream.write_all(wire_head.as_bytes()).unwrap();
+        stream.write_all(&resp_body).unwrap();
+        stream.flush().unwrap();
+    });
+
+    let gw2 = GatewayHttpClient::new(GatewayClientConfig {
+        endpoint: GatewayEndpoint::Tcp(addr2),
+        host_header: "pix-gateway.internal".into(),
+        connect_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_secs(2),
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        client_auth: GatewayClientAuth::new("node-strict", client_sk).unwrap(),
+        gateway_keys,
+    })
+    .unwrap();
+    let client2 = BcbClient::new("https://psp.internal", gw2);
+    let err2 = client2
+        .prepare_message_signing(&certpia_reg, &[7; 32], Environment::Pix, now, b"pacs.008")
+        .unwrap_err();
+    assert!(
+        matches!(err2, BcbError::InvalidGatewayResponse(_)),
+        "expected InvalidGatewayResponse on duplicate JSON keys, got {err2:?}"
+    );
+    server2.join().unwrap();
+}
