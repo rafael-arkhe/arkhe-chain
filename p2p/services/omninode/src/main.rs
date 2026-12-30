@@ -8,6 +8,7 @@ use omninode_service::admission::{
 };
 use omninode_service::health::{spawn_loopback_health_server_for_monitor, OmniNodeHealthMonitor};
 use omninode_service::libp2p_transport::load_or_create_persistent_keypair;
+use omninode_service::p4_distributed::KuboLotusP4Backend;
 use omninode_service::privacy_overlay::{
     ensure_domain_b_runtime, OverlayProbe, PrivacyMode, PrivacyOverlayPolicy, SidecarOverlayProbe,
 };
@@ -15,7 +16,7 @@ use omninode_service::router_config::OmniNodeRouterConfig;
 use omninode_service::server::{
     parse_trusted_afir_keys_hex, restore_router_from_storage, OmniNodeServer,
 };
-use omninode_service::storage::{ChunkStorage, P4StorageMode};
+use omninode_service::storage::{ChunkStorage, P4DistributedConfig, P4StorageMode};
 use omninode_service::Multiaddr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -475,6 +476,35 @@ async fn main() {
                 .expect("OMNINODE_WEBTRANSPORT_ADDR deve ser um SocketAddr UDP válido")
         });
 
+    let p4_distributed_config = match P4DistributedConfig::from_env() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::error!(
+                service = "omninode",
+                error = %err,
+                "Configuração P4 distribuída (Kubo/Lotus) inválida na inicialização (fail-closed)"
+            );
+            eprintln!("Erro de configuração P4 distribuída no OmniNode (fail-closed): {err}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+    let distributed_p4_backend = match KuboLotusP4Backend::from_config(&p4_distributed_config) {
+        Ok(backend) => backend,
+        Err(err) => {
+            tracing::error!(
+                service = "omninode",
+                error = %err,
+                "Falha fail-closed ao inicializar backend P4 distribuído (Kubo/Lotus)"
+            );
+            eprintln!(
+                "Inicialização bloqueada (fail-closed): falha ao inicializar backend P4 distribuído (Kubo/Lotus): {err}"
+            );
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+
     let admission_policy_trait: Arc<dyn PeerAdmissionPolicy> = admission_policy.clone();
     let server = OmniNodeServer::with_router(
         storage,
@@ -484,6 +514,17 @@ async fn main() {
         admission_policy_trait,
     )
     .with_webtransport_addr(webtransport_addr);
+    let server = if let Some(backend) = distributed_p4_backend {
+        tracing::info!(
+            service = "omninode",
+            p4_ipfs_kubo_configured = true,
+            p4_filecoin_lotus_configured = p4_distributed_config.is_lotus_enabled(),
+            "Backend P4 distribuído (IPFS Kubo + verificador Filecoin Lotus) acoplado ao OmniNodeServer"
+        );
+        server.with_distributed_p4_backend(Arc::new(backend))
+    } else {
+        server
+    };
     let server = if let Some(sidecar_socket) =
         parse_optional_env_path("OMNINODE_GOVERNANCE_SIDECAR_SOCKET")
     {
@@ -724,6 +765,8 @@ async fn main() {
         listen_addr = %listen_addr,
         privacy_mode = %privacy_mode,
         p4_strict_aead = cli_flags.p4_storage_mode.is_strict_aead(),
+        p4_ipfs_kubo_configured = server.has_distributed_p4_backend(),
+        p4_filecoin_lotus_configured = server.is_filecoin_lotus_configured(),
         storage_path = ?storage_path,
         trusted_afir_keys = trusted_afir_keys_count,
         "Servidor OmniNode libp2p inicializado com identidade persistente"

@@ -14,7 +14,9 @@ use arkhe_inference_router::{
     verify_prepared_async, AttestationProof, RoutedInferenceEnvelope, RouterPersistedState,
     RoutingError, SemanticInferenceRouter,
 };
-use arkhe_p2p::p4_storage::EncryptedStorageEnvelope;
+use arkhe_p2p::p4_storage::{
+    DealVerdict, EncryptedStorageEnvelope, FilecoinDealProof, FilecoinDealQuery, P4StorageError,
+};
 use arkhe_p2p_guard::{
     BroadcastRevocationBroadcaster, DenyAllQuarantineStore, GuardAdmissionPolicy, P2pGuardPolicy,
     PeerAdmissionPolicy, PeerQuarantineManager, QuarantineDecision, QuarantineError,
@@ -38,7 +40,9 @@ use crate::kya_handshake::{
 use crate::libp2p_transport::{
     serve_libp2p_until_with_health, serve_libp2p_with_health_and_shutdown,
 };
-use crate::storage::{ChunkStorage, PersistedReplayNonce, PersistedStepRecord};
+use crate::storage::{
+    ChunkStorage, DistributedP4Backend, PersistedReplayNonce, PersistedStepRecord,
+};
 use crate::transport_route::{
     ActiveRouteTracker, RouteTelemetrySnapshot, TransportAntiDowngradePolicy,
 };
@@ -293,6 +297,11 @@ pub enum OmniNodeRequest {
     },
     /// Recupera e valida *fail-closed* um chunk cifrado P4 persistido pelo seu `cid` (`I-07` / `I-08`).
     GetEncryptedChunk { cid: String },
+    /// Verifica uma prova de deal Filecoin via Lotus/Boost JSON-RPC e anexa ao envelope do chunk (`P2P-AC18`).
+    VerifyFilecoinDeal {
+        cid: String,
+        query: FilecoinDealQuery,
+    },
 }
 
 /// Respostas retornadas pelo servidor TCP assíncrono do `omninode`.
@@ -338,6 +347,10 @@ pub enum OmniNodeResponse {
         envelope: EncryptedStorageEnvelope,
         ciphertext: Vec<u8>,
     },
+    FilecoinDealVerified {
+        cid: String,
+        proof: FilecoinDealProof,
+    },
     Error {
         message: String,
     },
@@ -366,6 +379,7 @@ pub struct OmniNodeServer {
     verification_semaphore: Arc<Semaphore>,
     browser_ws_metrics: Arc<BrowserWsRejectionCounters>,
     sidecar_ipc_client: Option<SidecarIpcClient>,
+    distributed_p4_backend: Option<Arc<dyn DistributedP4Backend>>,
     #[cfg(feature = "risc0-prover")]
     inference_proof_dispatcher: Option<Arc<crate::zk_prover::InferenceProofDispatcher>>,
 }
@@ -480,6 +494,7 @@ impl OmniNodeServer {
             verification_semaphore,
             browser_ws_metrics: Arc::new(BrowserWsRejectionCounters::default()),
             sidecar_ipc_client: None,
+            distributed_p4_backend: None,
             #[cfg(feature = "risc0-prover")]
             inference_proof_dispatcher: None,
         }
@@ -501,6 +516,80 @@ impl OmniNodeServer {
     /// Retorna o cliente IPC do `governance-sidecar`, se configurado.
     pub fn governance_sidecar_client(&self) -> Option<&SidecarIpcClient> {
         self.sidecar_ipc_client.as_ref()
+    }
+
+    /// Acopla um backend P4 distribuído (IPFS Kubo + verificador Filecoin Lotus/Boost)
+    /// ao `OmniNodeServer`, substituindo o armazenamento P4 exclusivamente local.
+    pub fn with_distributed_p4_backend(mut self, backend: Arc<dyn DistributedP4Backend>) -> Self {
+        self.distributed_p4_backend = Some(backend);
+        self
+    }
+
+    /// Retorna o backend P4 distribuído acoplado, se configurado.
+    pub fn distributed_p4_backend(&self) -> Option<&Arc<dyn DistributedP4Backend>> {
+        self.distributed_p4_backend.as_ref()
+    }
+
+    /// Indica honestamente se o backend P4 distribuído (IPFS Kubo) está acoplado.
+    pub fn has_distributed_p4_backend(&self) -> bool {
+        self.distributed_p4_backend.is_some()
+    }
+
+    /// Indica honestamente se o verificador de deals Filecoin (Lotus/Boost) está configurado.
+    pub fn is_filecoin_lotus_configured(&self) -> bool {
+        self.distributed_p4_backend
+            .as_deref()
+            .is_some_and(DistributedP4Backend::is_lotus_configured)
+    }
+
+    /// Verifica *fail-closed* uma prova de deal Filecoin para o chunk identificado por `cid`
+    /// via backend distribuído (Lotus/Boost JSON-RPC) e persiste a prova verificada no envelope.
+    pub async fn verify_filecoin_deal(
+        &self,
+        cid: &str,
+        query: &FilecoinDealQuery,
+    ) -> Result<FilecoinDealProof, P4StorageError> {
+        if self.storage.p4_codec().is_none() {
+            return Err(P4StorageError::InvalidEnvelope(
+                "armazenamento do OmniNode sem codec P4 AEAD configurado (I-07)".to_string(),
+            ));
+        }
+        if cid.trim().is_empty() {
+            return Err(P4StorageError::InvalidEnvelope(
+                "cid vazio não é permitido em VerifyFilecoinDeal".to_string(),
+            ));
+        }
+        let Some(backend) = &self.distributed_p4_backend else {
+            return Err(P4StorageError::UnverifiedDealProof {
+                verdict: DealVerdict::Hold,
+                reason: "backend P4 distribuído (Kubo/Lotus) não configurado neste OmniNode"
+                    .to_string(),
+            });
+        };
+        let (mut envelope, ciphertext) = self
+            .storage
+            .get_encrypted_by_cid_str_async(cid.to_string())
+            .await
+            .map_err(|err| P4StorageError::Transport(err.to_string()))?
+            .ok_or_else(|| P4StorageError::UnverifiedDealProof {
+                verdict: DealVerdict::Hold,
+                reason: format!("chunk cifrado P4 não encontrado para cid '{cid}'"),
+            })?;
+
+        let proof = backend.verify_deal(&envelope, query).await?;
+        envelope.filecoin_deal_proof = Some(proof.clone());
+
+        self.storage
+            .put_encrypted_by_cid_str_async(cid.to_string(), envelope.clone(), ciphertext.clone())
+            .await
+            .map_err(|err| P4StorageError::Transport(err.to_string()))?;
+        if !envelope.cid.is_empty() && envelope.cid != cid {
+            self.storage
+                .put_encrypted_by_cid_str_async(envelope.cid.clone(), envelope, ciphertext)
+                .await
+                .map_err(|err| P4StorageError::Transport(err.to_string()))?;
+        }
+        Ok(proof)
     }
 
     /// Injeta opcionalmente o despachante assíncrono RISC Zero 3.1.0 de provas de inferência.
@@ -809,6 +898,7 @@ impl OmniNodeServer {
             OmniNodeRequest::ConfirmJobStopped { .. } => "confirm_job_stopped",
             OmniNodeRequest::PutEncryptedChunk { .. } => "put_encrypted_chunk",
             OmniNodeRequest::GetEncryptedChunk { .. } => "get_encrypted_chunk",
+            OmniNodeRequest::VerifyFilecoinDeal { .. } => "verify_filecoin_deal",
         };
         let response = self.handle_request_inner(request).await;
         Self::record_omninode_metrics(
@@ -1214,35 +1304,97 @@ impl OmniNodeServer {
             }
             OmniNodeRequest::PutEncryptedChunk {
                 cid,
-                envelope,
+                mut envelope,
                 ciphertext,
             } => {
-                if self.storage.p4_codec().is_none() {
+                let Some(codec) = self.storage.p4_codec() else {
                     return OmniNodeResponse::Error {
                         message:
                             "FAIL_CLOSED: armazenamento do OmniNode sem codec P4 AEAD configurado (I-07)"
                                 .to_string(),
                     };
-                }
+                };
                 if cid.trim().is_empty() {
                     return OmniNodeResponse::Error {
                         message: "FAIL_CLOSED: cid vazio não é permitido em PutEncryptedChunk"
                             .to_string(),
                     };
                 }
-                let ciphertext_blake3 = envelope.ciphertext_blake3.clone();
-                match self
-                    .storage
-                    .put_encrypted_by_cid_str_async(cid.clone(), envelope, ciphertext)
-                    .await
-                {
-                    Ok(()) => OmniNodeResponse::EncryptedChunkStored {
-                        cid,
-                        ciphertext_blake3,
-                    },
-                    Err(err) => OmniNodeResponse::Error {
+                if let Some(ref deal_proof) = envelope.filecoin_deal_proof {
+                    if deal_proof.verdict != DealVerdict::Verified {
+                        return OmniNodeResponse::Error {
+                            message: format!(
+                                "FAIL_CLOSED: prova de deal Filecoin não verificada [{:?}] rejeitada em PutEncryptedChunk",
+                                deal_proof.verdict
+                            ),
+                        };
+                    }
+                }
+                if let Err(err) = codec.validate_encrypted_chunk(&envelope, &ciphertext) {
+                    return OmniNodeResponse::Error {
                         message: err.to_string(),
-                    },
+                    };
+                }
+                let ciphertext_blake3 = envelope.ciphertext_blake3.clone();
+
+                if let Some(backend) = &self.distributed_p4_backend {
+                    let receipt = match backend.pin_ciphertext(&envelope, &ciphertext).await {
+                        Ok(receipt) => receipt,
+                        Err(err) => {
+                            return OmniNodeResponse::Error {
+                                message: err.to_string(),
+                            };
+                        }
+                    };
+                    envelope.cid = receipt.cid.clone();
+                    envelope.pin_status = receipt.pin_status;
+
+                    if let Err(err) = self
+                        .storage
+                        .put_encrypted_by_cid_str_async(
+                            cid.clone(),
+                            envelope.clone(),
+                            ciphertext.clone(),
+                        )
+                        .await
+                    {
+                        return OmniNodeResponse::Error {
+                            message: err.to_string(),
+                        };
+                    }
+                    if receipt.cid != cid {
+                        if let Err(err) = self
+                            .storage
+                            .put_encrypted_by_cid_str_async(
+                                receipt.cid.clone(),
+                                envelope,
+                                ciphertext,
+                            )
+                            .await
+                        {
+                            return OmniNodeResponse::Error {
+                                message: err.to_string(),
+                            };
+                        }
+                    }
+                    OmniNodeResponse::EncryptedChunkStored {
+                        cid: receipt.cid,
+                        ciphertext_blake3,
+                    }
+                } else {
+                    match self
+                        .storage
+                        .put_encrypted_by_cid_str_async(cid.clone(), envelope, ciphertext)
+                        .await
+                    {
+                        Ok(()) => OmniNodeResponse::EncryptedChunkStored {
+                            cid,
+                            ciphertext_blake3,
+                        },
+                        Err(err) => OmniNodeResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
                 }
             }
             OmniNodeRequest::GetEncryptedChunk { cid } => {
@@ -1264,16 +1416,49 @@ impl OmniNodeServer {
                     .get_encrypted_by_cid_str_async(cid.clone())
                     .await
                 {
-                    Ok(Some((envelope, ciphertext))) => OmniNodeResponse::EncryptedChunk {
-                        cid,
-                        envelope,
-                        ciphertext,
-                    },
+                    Ok(Some((envelope, local_ciphertext))) => {
+                        if let Some(ref deal_proof) = envelope.filecoin_deal_proof {
+                            if deal_proof.verdict != DealVerdict::Verified {
+                                return OmniNodeResponse::Error {
+                                    message: format!(
+                                        "FAIL_CLOSED: prova de deal Filecoin não verificada [{:?}] rejeitada em GetEncryptedChunk",
+                                        deal_proof.verdict
+                                    ),
+                                };
+                            }
+                        }
+                        if let Some(backend) = &self.distributed_p4_backend {
+                            match backend.fetch_verified_ciphertext(&envelope).await {
+                                Ok(verified_ciphertext) => OmniNodeResponse::EncryptedChunk {
+                                    cid,
+                                    envelope,
+                                    ciphertext: verified_ciphertext,
+                                },
+                                Err(err) => OmniNodeResponse::Error {
+                                    message: err.to_string(),
+                                },
+                            }
+                        } else {
+                            OmniNodeResponse::EncryptedChunk {
+                                cid,
+                                envelope,
+                                ciphertext: local_ciphertext,
+                            }
+                        }
+                    }
                     Ok(None) => OmniNodeResponse::Error {
                         message: format!(
                             "FAIL_CLOSED: chunk cifrado P4 não encontrado para cid '{cid}'"
                         ),
                     },
+                    Err(err) => OmniNodeResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            OmniNodeRequest::VerifyFilecoinDeal { cid, query } => {
+                match self.verify_filecoin_deal(&cid, &query).await {
+                    Ok(proof) => OmniNodeResponse::FilecoinDealVerified { cid, proof },
                     Err(err) => OmniNodeResponse::Error {
                         message: err.to_string(),
                     },
