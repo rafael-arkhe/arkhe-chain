@@ -42,6 +42,14 @@ pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 256 * 1024;
 pub const DEFAULT_MAX_CLOCK_SKEW_SECS: u64 = 60;
 
+/// Faz parsing JSON estrito F0.1 rejeitando chaves duplicadas em qualquer profundidade
+/// via [`arkhe_verify_core::parse_json_value_no_duplicate_keys`] antes de desserializar `T`.
+pub fn parse_strict_json_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(bytes)
+        .map_err(|err| err.to_string())?;
+    serde_json::from_value(value).map_err(|err| err.to_string())
+}
+
 /// Request sent to the operator-managed signing gateway for CERTPIA HSM signing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -376,7 +384,7 @@ impl GatewayHttpClient {
             });
         }
 
-        serde_json::from_slice(&parsed.body).map_err(|err| {
+        parse_strict_json_slice(&parsed.body).map_err(|err| {
             BcbError::InvalidGatewayResponse(format!("failed to parse gateway JSON body: {err}"))
         })
     }
@@ -659,6 +667,10 @@ struct ParsedHttpResponse {
     body: Vec<u8>,
 }
 
+/// Faz parsing fail-closed de respostas HTTP/1.1 do gateway.
+///
+/// Contrato de erro: rejeita cabeçalhos duplicados, status-line malformada ou com versão
+/// não suportada, `Transfer-Encoding` e divergência `body.len() != content_length`.
 fn parse_http_response(raw: &[u8], max_body_bytes: usize) -> Result<ParsedHttpResponse, BcbError> {
     let header_end = raw
         .windows(4)
@@ -670,18 +682,35 @@ fn parse_http_response(raw: &[u8], max_body_bytes: usize) -> Result<ParsedHttpRe
     let status_line = lines
         .next()
         .ok_or_else(|| BcbError::InvalidGatewayResponse("missing HTTP status line".into()))?;
+    if status_line
+        .bytes()
+        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err(BcbError::InvalidGatewayResponse(
+            "malformed HTTP status line: control character".into(),
+        ));
+    }
     let mut parts = status_line.split_whitespace();
     let version = parts
         .next()
         .ok_or_else(|| BcbError::InvalidGatewayResponse("missing HTTP version".into()))?;
-    if !version.starts_with("HTTP/1.") {
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return Err(BcbError::InvalidGatewayResponse(
             "unsupported HTTP response version".into(),
         ));
     }
-    let status: u16 = parts
+    let status_str = parts
         .next()
-        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| BcbError::InvalidGatewayResponse("missing HTTP status code".into()))?;
+    if status_str.len() != 3 || !status_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BcbError::InvalidGatewayResponse(
+            "invalid HTTP status code".into(),
+        ));
+    }
+    let status: u16 = status_str
+        .parse()
+        .ok()
+        .filter(|code| (100..=599).contains(code))
         .ok_or_else(|| BcbError::InvalidGatewayResponse("invalid HTTP status code".into()))?;
 
     let mut headers = HashMap::new();
@@ -692,7 +721,18 @@ fn parse_http_response(raw: &[u8], max_body_bytes: usize) -> Result<ParsedHttpRe
         let (name, value) = line.split_once(':').ok_or_else(|| {
             BcbError::InvalidGatewayResponse("malformed HTTP response header".into())
         })?;
-        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        let key = name.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Err(BcbError::InvalidGatewayResponse(
+                "empty HTTP response header name".into(),
+            ));
+        }
+        if headers.contains_key(&key) {
+            return Err(BcbError::InvalidGatewayResponse(format!(
+                "duplicate HTTP response header: {key}"
+            )));
+        }
+        headers.insert(key, value.trim().to_owned());
     }
 
     if headers.contains_key("transfer-encoding") {

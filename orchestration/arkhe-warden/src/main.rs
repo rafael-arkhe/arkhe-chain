@@ -5,9 +5,9 @@
 //! sobre store SQLite WAL estritamente append-only onde `W4` (`reset`) preserva `revoked_grants`.
 
 use arkhe_warden::{
-    serve_unix_socket, verify_process_isolation, AuthorityRole, InitialWardenMode,
-    UnixSocketWardenClient, WardenClient, WardenEngine, WardenPeerPolicy, ZombieBoundConfig,
-    ZombieBoundMonitor,
+    serve_unix_socket, server::validate_positive_zombie_bound_config, verify_process_isolation,
+    AuthorityRole, InitialWardenMode, UnixSocketWardenClient, WardenClient, WardenEngine,
+    WardenPeerPolicy, ZombieBoundConfig, ZombieBoundMonitor, DEFAULT_ZOMBIE_BOUND_CONFIG,
 };
 use clap::Parser;
 use ed25519_dalek::VerifyingKey;
@@ -76,6 +76,31 @@ fn parse_env_u64(var: &str) -> Result<Option<u64>, String> {
             .map_err(|e| format!("valor inválido em {var} ('{raw}'): {e}")),
         _ => Ok(None),
     }
+}
+
+fn resolve_zombie_bound_config(
+    arg_w_max_ms: Option<u64>,
+    env_w_max_ms: Option<u64>,
+    arg_delta_h_ms: Option<u64>,
+    env_delta_h_ms: Option<u64>,
+    arg_epsilon_ms: Option<u64>,
+    env_epsilon_ms: Option<u64>,
+) -> Result<ZombieBoundConfig, String> {
+    let w_max_ms = arg_w_max_ms
+        .or(env_w_max_ms)
+        .unwrap_or(DEFAULT_ZOMBIE_BOUND_CONFIG.w_max_ms);
+    let delta_h_ms = arg_delta_h_ms
+        .or(env_delta_h_ms)
+        .unwrap_or(DEFAULT_ZOMBIE_BOUND_CONFIG.delta_h_ms);
+    let epsilon_ms = arg_epsilon_ms
+        .or(env_epsilon_ms)
+        .unwrap_or(DEFAULT_ZOMBIE_BOUND_CONFIG.epsilon_ms);
+    validate_positive_zombie_bound_config(ZombieBoundConfig::new(w_max_ms, delta_h_ms, epsilon_ms))
+        .map_err(|err| {
+            format!(
+                "FAIL_CLOSED: --zombie-w-max-ms / ARKHE_WARDEN_ZOMBIE_W_MAX_MS deve ser maior que zero (R-I37): {err}"
+            )
+        })
 }
 
 fn parse_trusted_authorities(
@@ -281,23 +306,15 @@ async fn run() -> Result<(), String> {
         args.trusted_authority
     };
     let trusted_authorities = parse_trusted_authorities(&authority_specs)?;
-    let zombie_w_max_ms = match args.zombie_w_max_ms {
-        Some(v) => v,
-        None => parse_env_u64("ARKHE_WARDEN_ZOMBIE_W_MAX_MS")?.unwrap_or(0),
-    };
-    let zombie_delta_h_ms = match args.zombie_delta_h_ms {
-        Some(v) => v,
-        None => parse_env_u64("ARKHE_WARDEN_ZOMBIE_DELTA_H_MS")?.unwrap_or(0),
-    };
-    let zombie_epsilon_ms = match args.zombie_epsilon_ms {
-        Some(v) => v,
-        None => parse_env_u64("ARKHE_WARDEN_ZOMBIE_EPSILON_MS")?.unwrap_or(0),
-    };
-    let zombie_monitor = ZombieBoundMonitor::new(ZombieBoundConfig::new(
-        zombie_w_max_ms,
-        zombie_delta_h_ms,
-        zombie_epsilon_ms,
-    ));
+    let zombie_config = resolve_zombie_bound_config(
+        args.zombie_w_max_ms,
+        parse_env_u64("ARKHE_WARDEN_ZOMBIE_W_MAX_MS")?,
+        args.zombie_delta_h_ms,
+        parse_env_u64("ARKHE_WARDEN_ZOMBIE_DELTA_H_MS")?,
+        args.zombie_epsilon_ms,
+        parse_env_u64("ARKHE_WARDEN_ZOMBIE_EPSILON_MS")?,
+    )?;
+    let zombie_monitor = ZombieBoundMonitor::new(zombie_config);
 
     let engine = Arc::new(
         WardenEngine::open_with_mode(&db_path, policy, initial_mode)
@@ -321,4 +338,40 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|e| format!("falha ao aguardar tarefa do servidor Warden: {e}"))?
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_zombie_bound_config_uses_positive_default_when_omitted() {
+        let cfg = resolve_zombie_bound_config(None, None, None, None, None, None)
+            .expect("omissão deve usar DEFAULT_ZOMBIE_BOUND_CONFIG positivo");
+        assert_eq!(cfg, DEFAULT_ZOMBIE_BOUND_CONFIG);
+        assert!(cfg.w_max_ms > 0);
+        let monitor = ZombieBoundMonitor::new(cfg);
+        assert!(monitor.check_age(0).is_ok());
+        assert!(monitor.check_age(cfg.bound_ms()).is_ok());
+        assert!(monitor.check_age(cfg.bound_ms() + 1).is_err());
+    }
+
+    #[test]
+    fn resolve_zombie_bound_config_prefers_cli_over_env() {
+        let cfg =
+            resolve_zombie_bound_config(Some(1_200), Some(9_000), None, Some(300), Some(50), None)
+                .expect("sobrescritas positivas devem ser aceitas");
+        assert_eq!(cfg, ZombieBoundConfig::new(1_200, 300, 50));
+    }
+
+    #[test]
+    fn resolve_zombie_bound_config_rejects_explicit_zero_w_max() {
+        let err_cli = resolve_zombie_bound_config(Some(0), None, None, None, None, None)
+            .expect_err("w_max_ms=0 via CLI deve falhar fechado na inicialização");
+        assert!(err_cli.contains("maior que zero"));
+
+        let err_env = resolve_zombie_bound_config(None, Some(0), None, None, None, None)
+            .expect_err("w_max_ms=0 via env deve falhar fechado na inicialização");
+        assert!(err_env.contains("maior que zero"));
+    }
 }

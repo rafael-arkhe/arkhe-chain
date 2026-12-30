@@ -10,7 +10,7 @@
 //! 7. Ed25519 receipt signing (key held exclusively by the broker daemon)
 
 use crate::{
-    config::BrokerDaemonConfig,
+    config::{BrokerDaemonConfig, DEFAULT_WARDEN_ZOMBIE_SWEEP_INTERVAL_MS},
     kill_switch::KillSwitchController,
     kms::BrokerReceiptSigner,
     queue::{BrokerDispatchStore, BrokerJobOutcome, LeasedBrokerJob},
@@ -93,6 +93,99 @@ pub trait BrokerEffectExecutor: Send + Sync {
         job: &LeasedBrokerJob,
         grants: &[MediatedGrant],
     ) -> Result<Vec<u8>, String>;
+}
+
+/// Contrato de varredura periódica de limites zumbi (`R-I37`) acionado pelo
+/// `arkhe-broker-daemon` contra o `arkhe-warden` via IPC.
+#[async_trait]
+pub trait WardenZombieSweeper: Send + Sync {
+    /// Executa uma varredura de limites zumbi no `arkhe-warden` via `check_zombie_bounds`.
+    async fn sweep_zombie_bounds_once(&self) -> Result<usize, arkhe_warden::WardenError>;
+
+    /// Intervalo efetivo entre rodadas periódicas de varredura.
+    fn zombie_sweep_interval(&self) -> std::time::Duration;
+}
+
+/// Worker periódico do `arkhe-broker-daemon` que aciona `WardenClient::check_zombie_bounds()`
+/// via IPC para disparar a varredura `sweep_zombie_bounds` (`R-I37`) no `arkhe-warden`.
+pub struct WardenZombieSweepWorker {
+    warden: Arc<dyn WardenClient>,
+    interval: std::time::Duration,
+}
+
+impl WardenZombieSweepWorker {
+    /// Cria um worker de varredura periódica com fallback seguro para
+    /// [`DEFAULT_WARDEN_ZOMBIE_SWEEP_INTERVAL_MS`] caso `interval` seja zero.
+    pub fn new(warden: Arc<dyn WardenClient>, interval: std::time::Duration) -> Self {
+        let effective_interval = if interval.is_zero() {
+            std::time::Duration::from_millis(DEFAULT_WARDEN_ZOMBIE_SWEEP_INTERVAL_MS)
+        } else {
+            interval
+        };
+        Self {
+            warden,
+            interval: effective_interval,
+        }
+    }
+
+    /// Constrói o worker em modo fail-closed a partir da configuração do broker.
+    pub fn from_config(config: &BrokerDaemonConfig) -> Result<Self, String> {
+        let warden = config.require_warden_client()?;
+        Ok(Self::new(warden, config.warden_zombie_sweep_interval()))
+    }
+
+    /// Inicia o loop assíncrono periódico de varredura de limites zumbi até o sinal `shutdown`.
+    pub fn spawn_loop(
+        self: Arc<Self>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let interval = self.zombie_sweep_interval();
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    res = shutdown.changed() => {
+                        if res.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(interval) => {
+                        match self.sweep_zombie_bounds_once().await {
+                            Ok(_pending) => {}
+                            Err(arkhe_warden::WardenError::ZombieBoundExceeded { age_ms, bound_ms }) => {
+                                tracing::warn!(
+                                    worker = "warden_zombie_sweep_task",
+                                    age_ms,
+                                    bound_ms,
+                                    "varredura periódica detectou estouro do limite zumbi no arkhe-warden (R-I37); outcome Unknown sintetizado pelo Warden"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    worker = "warden_zombie_sweep_task",
+                                    error = %err,
+                                    "falha na varredura periódica de limites zumbi via IPC do arkhe-warden"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+#[async_trait]
+impl WardenZombieSweeper for WardenZombieSweepWorker {
+    async fn sweep_zombie_bounds_once(&self) -> Result<usize, arkhe_warden::WardenError> {
+        self.warden.check_zombie_bounds().await
+    }
+
+    fn zombie_sweep_interval(&self) -> std::time::Duration {
+        self.interval
+    }
 }
 
 /// Outcome of a single [`BrokerDaemon::process_one`] invocation.
@@ -179,6 +272,20 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
     pub fn with_warden(mut self, warden: Arc<dyn WardenClient>) -> Self {
         self.warden = Some(warden);
         self
+    }
+
+    /// Inicia a task periódica de varredura de limites zumbi (`R-I37`) chamando
+    /// `WardenClient::check_zombie_bounds()` quando há cliente Warden configurado.
+    pub fn spawn_warden_zombie_sweep_loop(
+        &self,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let warden = Arc::clone(self.warden.as_ref()?);
+        let worker = Arc::new(WardenZombieSweepWorker::new(
+            warden,
+            self.config.warden_zombie_sweep_interval(),
+        ));
+        Some(worker.spawn_loop(shutdown))
     }
 
     /// Finaliza de forma cercada (*fenced*) um job no [`BrokerDispatchStore`].

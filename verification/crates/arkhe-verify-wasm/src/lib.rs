@@ -797,7 +797,8 @@ mod js_bindings {
         if receipt_json.len() > 16384 || trust_json.len() > 4096 || context_json.len() > 4096 {
             return Err("lifecycle input too large".to_string());
         }
-        let fail = |_| "invalid lifecycle JSON".to_string();
+        let fail =
+            |e: arkhe_verify_core::StrictJsonParseError| format!("invalid lifecycle JSON: {e}");
         let receipt = arkhe_verify_core::from_json_str_strict(receipt_json).map_err(fail)?;
         let trust = arkhe_verify_core::from_json_str_strict(trust_json).map_err(fail)?;
         let context = arkhe_verify_core::from_json_str_strict(context_json).map_err(fail)?;
@@ -1641,110 +1642,118 @@ mod absence_tests {
             verify_mmr_consistency_v2_bytes_inner, verify_mmr_inclusion, verify_mmr_inclusion_v2,
             verify_mmr_inner,
         };
+        use arkhe_verify_core::gov::{checkpoint_payload, credential_digest, evidence_leaf};
+        use arkhe_verify_core::gov_lifecycle::{
+            CredentialProfile, LifecycleContext, LifecycleReceipt, LifecycleTrust, Qualification,
+            RevocationState,
+        };
         use arkhe_verify_core::rfc9421::{base64_decode_strict, base64_encode};
         use arkhe_verify_core::solana_swap::base58_encode;
         use ed25519_dalek::{Signer, SigningKey};
 
-        let inject_dup_key = |json: &str, key: &str, val_json: &str| -> String {
+        let inject_dup_extra = |json: &str| {
             format!(
-                "{{\"{key}\":{val_json},{}",
-                json.strip_prefix('{').expect("objeto JSON válido")
+                r#"{{"_dup_f01":1,"_dup_f01":2,{}"#,
+                json.trim_start().strip_prefix('{').unwrap()
             )
         };
 
-        // 1. Entrypoints MMR (inclusão e consistência, str e slice).
+        // --- MMR fixtures (inclusion + consistency) ---
         let mut mmr_old = arkhe_verify_core::mmr::Mmr::new();
-        let mut leaves: Vec<[u8; 32]> = Vec::new();
-        for i in 1u8..=4 {
-            let mut l = [0u8; 32];
-            l[31] = i;
-            mmr_old.append(l);
-            leaves.push(l);
+        let mut mmr_new = arkhe_verify_core::mmr::Mmr::new();
+        let mut raw_leaves = Vec::new();
+        for i in 1u8..=5 {
+            let mut leaf = [0u8; 32];
+            leaf[31] = i;
+            raw_leaves.push(leaf);
+            if i <= 3 {
+                mmr_old.append(leaf);
+            }
+            mmr_new.append(leaf);
         }
         let old_root = mmr_old.root();
-        let mut mmr_new = mmr_old.clone();
-        for i in 5u8..=6 {
-            let mut l = [0u8; 32];
-            l[31] = i;
-            mmr_new.append(l);
-            leaves.push(l);
-        }
         let new_root = mmr_new.root();
-
-        let inc_proof = mmr_new.generate_proof(2).expect("prova de inclusão");
-        let inc_json = serde_json::to_string(&inc_proof).expect("serializar inclusão");
-        let dup_inc_json = inject_dup_key(&inc_json, "leaf_index", "2");
-
-        let leaf2_hex = hex::encode(leaves[2]);
-        let new_root_hex = hex::encode(new_root);
         let old_root_hex = hex::encode(old_root);
+        let new_root_hex = hex::encode(new_root);
+        let leaf2_hex = hex::encode(raw_leaves[2]);
 
-        // Baseline válido passa em todos os entrypoints de inclusão.
-        assert_eq!(verify_mmr_inner(&leaves[2], &inc_json, &new_root), Ok(true));
-        assert!(verify_mmr_inclusion(
-            &leaves[2],
-            2,
-            6,
-            inc_json.as_bytes(),
-            &new_root_hex
-        ));
-        assert!(verify_mmr_inclusion_v2(
-            &leaf2_hex,
-            &inc_json,
-            &new_root_hex
-        ));
+        let inc_proof = mmr_new.generate_proof(2).expect("inclusion proof");
+        let inc_json = serde_json::to_string(&inc_proof).expect("serialize inclusion proof");
+        let dup_inc_json = inject_dup_extra(&inc_json);
 
-        // Chave duplicada é rejeitada fail-closed em todos os entrypoints de inclusão.
-        let err = verify_mmr_inner(&leaves[2], &dup_inc_json, &new_root)
+        let cons_proof = mmr_new
+            .generate_consistency_proof(3)
+            .expect("consistency proof");
+        let cons_json = serde_json::to_string(&cons_proof).expect("serialize consistency proof");
+        let dup_cons_json = inject_dup_extra(&cons_json);
+
+        // 1. verify_mmr_inner
+        assert_eq!(
+            verify_mmr_inner(&raw_leaves[2], &inc_json, &new_root),
+            Ok(true)
+        );
+        let err = verify_mmr_inner(&raw_leaves[2], &dup_inc_json, &new_root)
             .expect_err("verify_mmr_inner deve rejeitar chave duplicada");
         assert!(
             err.contains("duplicate JSON object key"),
-            "esperava erro de chave duplicada em verify_mmr_inner, obtido: {err}"
+            "esperava duplicate JSON object key em verify_mmr_inner, obtido: {err}"
         );
+
+        // 2. verify_mmr_consistency_v2_bytes_inner
+        assert_eq!(
+            verify_mmr_consistency_v2_bytes_inner(&old_root, &new_root, &cons_json),
+            Ok(true)
+        );
+        let err = verify_mmr_consistency_v2_bytes_inner(&old_root, &new_root, &dup_cons_json)
+            .expect_err("verify_mmr_consistency_v2_bytes deve rejeitar chave duplicada");
         assert!(
-            !verify_mmr_inclusion(&leaves[2], 2, 6, dup_inc_json.as_bytes(), &new_root_hex),
+            err.contains("duplicate JSON object key"),
+            "esperava duplicate JSON object key em verify_mmr_consistency_v2_bytes, obtido: {err}"
+        );
+
+        // 3. verify_mmr_inclusion
+        assert!(verify_mmr_inclusion(
+            &raw_leaves[2],
+            2,
+            5,
+            inc_json.as_bytes(),
+            &new_root_hex,
+        ));
+        assert!(
+            !verify_mmr_inclusion(&raw_leaves[2], 2, 5, dup_inc_json.as_bytes(), &new_root_hex,),
             "verify_mmr_inclusion deve rejeitar chave duplicada"
         );
+
+        // 4. verify_mmr_consistency
+        assert!(verify_mmr_consistency(
+            3,
+            5,
+            &old_root_hex,
+            &new_root_hex,
+            &cons_json,
+        ));
+        assert!(
+            !verify_mmr_consistency(3, 5, &old_root_hex, &new_root_hex, &dup_cons_json),
+            "verify_mmr_consistency deve rejeitar chave duplicada"
+        );
+
+        // 5. verify_mmr_inclusion_v2
+        assert!(verify_mmr_inclusion_v2(
+            &leaf2_hex,
+            &inc_json,
+            &new_root_hex,
+        ));
         assert!(
             !verify_mmr_inclusion_v2(&leaf2_hex, &dup_inc_json, &new_root_hex),
             "verify_mmr_inclusion_v2 deve rejeitar chave duplicada"
         );
 
-        let cons_proof = mmr_new
-            .generate_consistency_proof(4)
-            .expect("prova de consistência");
-        let cons_json = serde_json::to_string(&cons_proof).expect("serializar consistência");
-        let dup_cons_json = inject_dup_key(&cons_json, "old_size", "4");
-
-        // Baseline válido passa em todos os entrypoints de consistência.
-        assert_eq!(
-            verify_mmr_consistency_v2_bytes_inner(&old_root, &new_root, &cons_json),
-            Ok(true)
-        );
-        assert!(verify_mmr_consistency(
-            4,
-            6,
-            &old_root_hex,
-            &new_root_hex,
-            &cons_json
-        ));
+        // 6. verify_mmr_consistency_v2
         assert!(verify_mmr_consistency_v2(
             &old_root_hex,
             &new_root_hex,
-            &cons_json
+            &cons_json,
         ));
-
-        // Chave duplicada é rejeitada fail-closed em todos os entrypoints de consistência.
-        let err = verify_mmr_consistency_v2_bytes_inner(&old_root, &new_root, &dup_cons_json)
-            .expect_err("verify_mmr_consistency_v2_bytes_inner deve rejeitar chave duplicada");
-        assert!(
-            err.contains("duplicate JSON object key"),
-            "esperava erro de chave duplicada em verify_mmr_consistency_v2_bytes_inner, obtido: {err}"
-        );
-        assert!(
-            !verify_mmr_consistency(4, 6, &old_root_hex, &new_root_hex, &dup_cons_json),
-            "verify_mmr_consistency deve rejeitar chave duplicada"
-        );
         assert!(
             !verify_mmr_consistency_v2(&old_root_hex, &new_root_hex, &dup_cons_json),
             "verify_mmr_consistency_v2 deve rejeitar chave duplicada"
@@ -1760,129 +1769,138 @@ mod absence_tests {
             r#"{"k":"00","k":"01"}"#
         ));
 
-        // 2. verify_gov_synthetic_inner: baseline válido e rejeição de chave duplicada.
+        // 7. verify_gov_synthetic_inner
+        let cred = b"synthetic-cin-credential-payload";
         let gov_sk = SigningKey::from_bytes(&[7u8; 32]);
         let gov_vk_hex = hex::encode(gov_sk.verifying_key().to_bytes());
-        let cred_bytes = b"synthetic-cin-credential-f01";
-        let ev = arkhe_verify_core::gov::Evidence {
+        let evidence = arkhe_verify_core::gov::Evidence {
             profile: "arkhe-gov-synthetic-v1".to_string(),
             jurisdiction: "BR".to_string(),
             credential_type: "CIN_SYNTHETIC".to_string(),
-            credential_digest: arkhe_verify_core::gov::credential_digest(cred_bytes),
+            credential_digest: credential_digest(cred),
             verifier: "fixture-only-not-vio".to_string(),
         };
-        let ev_leaf = arkhe_verify_core::gov::evidence_leaf(&ev).expect("folha sintética");
+        let ev_leaf = evidence_leaf(&evidence).expect("evidence leaf");
         let gov_mmr = arkhe_verify_core::mmr::Mmr::from_raw_leaves(&[
             ev_leaf.as_slice(),
-            b"other-leaf-1",
-            b"other-leaf-2",
-            b"other-leaf-3",
+            &[1u8; 32],
+            &[2u8; 32],
+            &[3u8; 32],
         ]);
         let gov_root = gov_mmr.root();
-        let gov_proof = gov_mmr.generate_proof(0).expect("prova gov");
-        let gov_sig = gov_sk.sign(&arkhe_verify_core::gov::checkpoint_payload(&gov_root, 4));
+        let gov_proof = gov_mmr.generate_proof(0).expect("gov proof");
+        let gov_sig = gov_sk.sign(&checkpoint_payload(&gov_root, 4));
         let gov_bundle = arkhe_verify_core::gov::Bundle {
-            evidence: ev,
+            evidence,
             leaf_index: 0,
             leaf_count: 4,
             proof: gov_proof,
             checkpoint_root: gov_root,
             checkpoint_signature_hex: hex::encode(gov_sig.to_bytes()),
         };
-        let gov_bundle_json = serde_json::to_string(&gov_bundle).expect("serializar bundle");
+        let gov_bundle_json = serde_json::to_string(&gov_bundle).expect("serialize gov bundle");
         assert_eq!(
-            verify_gov_synthetic_inner(cred_bytes, &gov_bundle_json, &gov_vk_hex),
+            verify_gov_synthetic_inner(cred, &gov_bundle_json, &gov_vk_hex),
             Ok(true)
         );
-        let dup_gov_bundle = inject_dup_key(&gov_bundle_json, "leaf_count", "4");
-        let err = verify_gov_synthetic_inner(cred_bytes, &dup_gov_bundle, &gov_vk_hex)
-            .expect_err("verify_gov_synthetic_inner deve rejeitar chave duplicada");
+        let dup_gov_bundle = format!(
+            r#"{{"leaf_index":0,{}"#,
+            gov_bundle_json.strip_prefix('{').unwrap()
+        );
+        let err = verify_gov_synthetic_inner(cred, &dup_gov_bundle, &gov_vk_hex)
+            .expect_err("verify_gov_synthetic deve rejeitar chave duplicada");
         assert!(
             err.contains("duplicate JSON object key"),
-            "esperava erro de chave duplicada em verify_gov_synthetic_inner, obtido: {err}"
+            "esperava duplicate JSON object key em verify_gov_synthetic, obtido: {err}"
         );
 
-        // 3. verify_gov_lifecycle_inner: baseline válido e rejeição de chave duplicada nas 3 entradas.
+        // 8. verify_gov_lifecycle_inner (all 3 JSON inputs)
         let lc_sk = SigningKey::from_bytes(&[9u8; 32]);
-        let mut receipt = arkhe_verify_core::gov_lifecycle::LifecycleReceipt {
+        let mut receipt = LifecycleReceipt {
             version: 1,
-            qualification: arkhe_verify_core::gov_lifecycle::Qualification::SyntheticReceipt,
-            credential_profile: arkhe_verify_core::gov_lifecycle::CredentialProfile::CinVio,
+            qualification: Qualification::SyntheticReceipt,
+            credential_profile: CredentialProfile::CinVio,
             credential_digest: [0x11; 32],
             issuer_key_digest: [0x22; 32],
             policy_digest: [0x33; 32],
             validation_material_digest: [0x44; 32],
-            audience: "arkhe-f01".to_string(),
+            audience: "arkhe-wasm-test".to_string(),
             challenge: [0x55; 32],
-            valid_from: 1_700_000_000,
-            expires_at: 1_700_010_000,
-            verified_at: 1_700_000_100,
-            revocation: arkhe_verify_core::gov_lifecycle::RevocationState::Good,
-            status_this_update: 1_700_000_050,
-            status_next_update: 1_700_005_000,
+            valid_from: 1000,
+            expires_at: 2000,
+            verified_at: 1500,
+            revocation: RevocationState::Good,
+            status_this_update: 1450,
+            status_next_update: 1800,
             signature_hex: String::new(),
         };
-        let lc_sig = lc_sk.sign(&receipt.signing_bytes().expect("signing bytes"));
+        let lc_sig = lc_sk.sign(&receipt.signing_bytes().expect("signing_bytes"));
         receipt.signature_hex = hex::encode(lc_sig.to_bytes());
-        let trust = arkhe_verify_core::gov_lifecycle::LifecycleTrust {
+        let trust = LifecycleTrust {
             verifier_key: lc_sk.verifying_key().to_bytes(),
-            credential_profile: arkhe_verify_core::gov_lifecycle::CredentialProfile::CinVio,
+            credential_profile: CredentialProfile::CinVio,
             issuer_key_digest: [0x22; 32],
             policy_digest: [0x33; 32],
             max_receipt_age: 600,
             max_status_age: 600,
         };
-        let context = arkhe_verify_core::gov_lifecycle::LifecycleContext {
+        let context = LifecycleContext {
             credential_digest: [0x11; 32],
-            audience: "arkhe-f01".to_string(),
+            audience: "arkhe-wasm-test".to_string(),
             challenge: [0x55; 32],
-            now: 1_700_000_200,
+            now: 1550,
         };
-        let receipt_json = serde_json::to_string(&receipt).expect("serializar receipt");
-        let trust_json = serde_json::to_string(&trust).expect("serializar trust");
-        let context_json = serde_json::to_string(&context).expect("serializar context");
+        let receipt_json = serde_json::to_string(&receipt).expect("serialize receipt");
+        let trust_json = serde_json::to_string(&trust).expect("serialize trust");
+        let context_json = serde_json::to_string(&context).expect("serialize context");
         assert_eq!(
             verify_gov_lifecycle_inner(&receipt_json, &trust_json, &context_json),
             Ok(true)
         );
-        assert_eq!(
-            verify_gov_lifecycle_inner(
-                &inject_dup_key(&receipt_json, "version", "1"),
-                &trust_json,
-                &context_json
-            ),
-            Err("invalid lifecycle JSON".to_string())
+        let dup_receipt = format!(
+            r#"{{"version":1,{}"#,
+            receipt_json.strip_prefix('{').unwrap()
         );
-        assert_eq!(
-            verify_gov_lifecycle_inner(
-                &receipt_json,
-                &inject_dup_key(&trust_json, "max_receipt_age", "600"),
-                &context_json
-            ),
-            Err("invalid lifecycle JSON".to_string())
+        let err = verify_gov_lifecycle_inner(&dup_receipt, &trust_json, &context_json)
+            .expect_err("verify_gov_lifecycle deve rejeitar chave duplicada em receipt");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava duplicate JSON object key em verify_gov_lifecycle(receipt), obtido: {err}"
         );
-        assert_eq!(
-            verify_gov_lifecycle_inner(
-                &receipt_json,
-                &trust_json,
-                &inject_dup_key(&context_json, "now", "1700000200")
-            ),
-            Err("invalid lifecycle JSON".to_string())
+        let dup_trust = format!(
+            r#"{{"max_receipt_age":600,{}"#,
+            trust_json.strip_prefix('{').unwrap()
+        );
+        let err = verify_gov_lifecycle_inner(&receipt_json, &dup_trust, &context_json)
+            .expect_err("verify_gov_lifecycle deve rejeitar chave duplicada em trust");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava duplicate JSON object key em verify_gov_lifecycle(trust), obtido: {err}"
+        );
+        let dup_context = format!(
+            r#"{{"now":1550,{}"#,
+            context_json.strip_prefix('{').unwrap()
+        );
+        let err = verify_gov_lifecycle_inner(&receipt_json, &trust_json, &dup_context)
+            .expect_err("verify_gov_lifecycle deve rejeitar chave duplicada em context");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava duplicate JSON object key em verify_gov_lifecycle(context), obtido: {err}"
         );
 
-        // 4. absence_check: baseline válido e rejeição de chave duplicada.
-        let hash2 = hash_for(2);
-        let now_abs = 1_790_000_000 + 4 * 3600;
-        assert!(absence_check(SPEC, 2, &hash2, now_abs).is_ok());
-        let dup_spec = inject_dup_key(SPEC, "version", "1");
-        let err = absence_check(&dup_spec, 2, &hash2, now_abs)
+        // 9. absence_check
+        let valid_hash = hash_for(2);
+        let absence_now = 1_790_000_000 + 4 * 3600;
+        assert!(absence_check(SPEC, 2, &valid_hash, absence_now).is_ok());
+        let dup_spec = inject_dup_extra(SPEC);
+        let err = absence_check(&dup_spec, 2, &valid_hash, absence_now)
             .expect_err("absence_check deve rejeitar chave duplicada");
         assert!(
             err.contains("duplicate JSON object key"),
-            "esperava erro de chave duplicada em absence_check, obtido: {err}"
+            "esperava duplicate JSON object key em absence_check, obtido: {err}"
         );
 
-        // 5. evaluate_solana_swap_message_v0_inner: baseline válido, chave duplicada e unknown field em EvaluationContext.
+        // 10. evaluate_solana_swap_message_v0_inner (duplicate keys + deny_unknown_fields)
         let key = |s: u8| {
             let mut b = [s; 32];
             b[0] = s.wrapping_add(1);
@@ -1903,6 +1921,7 @@ mod absence_tests {
         ix_data.extend_from_slice(&disc);
         ix_data.extend_from_slice(&80_000_000u64.to_le_bytes());
         ix_data.extend_from_slice(&96_000_000u64.to_le_bytes());
+
         let swap_payload = serde_json::json!({
             "network": "solana-mainnet-beta",
             "instructions": [{
@@ -1925,10 +1944,11 @@ mod absence_tests {
             "recentBlockhash": blockhash,
             "swapInstructionsPayload": swap_payload,
             "addressLookupTables": []
-        });
-        let compiled_json = compile_solana_swap_inner(&compile_req.to_string()).unwrap();
+        })
+        .to_string();
+        let compiled_json = compile_solana_swap_inner(&compile_req).expect("compile swap");
         let compiled: serde_json::Value = serde_json::from_str(&compiled_json).unwrap();
-        let wire_bytes =
+        let msg_bytes =
             base64_decode_strict(compiled["compiledMessageBase64"].as_str().unwrap()).unwrap();
 
         let eval_ctx = serde_json::json!({
@@ -1951,29 +1971,32 @@ mod absence_tests {
             "swapInstructionsPayload": swap_payload
         });
         let eval_ctx_json = eval_ctx.to_string();
-        assert!(
-            evaluate_solana_swap_message_v0_inner(&wire_bytes, &eval_ctx_json).is_ok(),
-            "EvaluationContext válido deve ser aceito em evaluate_solana_swap_message_v0_inner"
-        );
+        assert!(evaluate_solana_swap_message_v0_inner(&msg_bytes, &eval_ctx_json).is_ok());
 
-        let dup_eval_ctx = inject_dup_key(&eval_ctx_json, "addressLookupTables", "[]");
-        let err = evaluate_solana_swap_message_v0_inner(&wire_bytes, &dup_eval_ctx)
-            .expect_err("evaluate_solana_swap_message_v0_inner deve rejeitar chave duplicada");
+        // Chave duplicada dentro de BTreeMap `trustedAltAttesterKeys` (silenciosamente aceita por serde_json::from_str).
+        let dup_map_ctx = eval_ctx_json.replacen(
+            r#""trustedAltAttesterKeys":{}"#,
+            r#""trustedAltAttesterKeys":{"k1":"00","k1":"11"}"#,
+            1,
+        );
+        let err = evaluate_solana_swap_message_v0_inner(&msg_bytes, &dup_map_ctx)
+            .expect_err("evaluate_solana_swap_message_v0 deve rejeitar chave duplicada");
         assert!(
             err.contains("duplicate JSON object key"),
-            "esperava erro de chave duplicada em evaluate_solana_swap_message_v0_inner, obtido: {err}"
+            "esperava duplicate JSON object key em evaluate_solana_swap_message_v0, obtido: {err}"
         );
 
-        let mut unknown_eval_ctx = eval_ctx.clone();
-        unknown_eval_ctx
-            .as_object_mut()
-            .unwrap()
-            .insert("unexpectedField".to_string(), serde_json::json!(true));
-        let err = evaluate_solana_swap_message_v0_inner(&wire_bytes, &unknown_eval_ctx.to_string())
-            .expect_err("EvaluationContext deve rejeitar campo desconhecido fail-closed");
+        // Campo desconhecido na raiz de EvaluationContext (`#[serde(deny_unknown_fields)]`).
+        let mut unknown_ctx = eval_ctx.clone();
+        unknown_ctx.as_object_mut().unwrap().insert(
+            "unexpectedContextField".to_string(),
+            serde_json::json!(true),
+        );
+        let err = evaluate_solana_swap_message_v0_inner(&msg_bytes, &unknown_ctx.to_string())
+            .expect_err("evaluate_solana_swap_message_v0 deve rejeitar campo desconhecido");
         assert!(
             err.contains("unknown field"),
-            "esperava erro de unknown field em EvaluationContext, obtido: {err}"
+            "esperava unknown field em evaluate_solana_swap_message_v0, obtido: {err}"
         );
     }
 }

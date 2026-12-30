@@ -284,8 +284,8 @@ pub fn parse_json_str_no_duplicate_keys(
     parse_json_value_no_duplicate_keys(s.as_bytes())
 }
 
-/// Desserializa `T` a partir de bytes JSON com validação estrita sem chaves duplicadas
-/// em qualquer profundidade (F0.1 / V-01 / RFC 7515 §4).
+/// Faz parsing estrito de bytes JSON rejeitando chaves duplicadas em qualquer
+/// profundidade (F0.1 / V-01 / RFC 7515 §4) e desserializa para `T`.
 #[cfg(any(
     feature = "full",
     feature = "wasm-verifier",

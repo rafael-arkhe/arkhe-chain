@@ -3774,19 +3774,21 @@ mod tests {
     }
 
     #[test]
-    fn evaluation_context_rejects_unknown_fields_and_duplicate_keys() {
+    fn evaluation_context_rejects_unknown_fields() {
         let taker = base58_encode(&key_bytes(11));
         let taker_in = base58_encode(&key_bytes(12));
+        let recipient = base58_encode(&key_bytes(13));
         let dest_ata = base58_encode(&key_bytes(14));
         let in_mint = base58_encode(&key_bytes(21));
         let out_mint = base58_encode(&key_bytes(22));
-        let base_json = serde_json::json!({
+
+        let valid_json = serde_json::json!({
             "policy": {
-                "policyId": "eval-ctx-strict-test",
+                "policyId": "eval-ctx-deny-unknown-test",
                 "network": "solana-mainnet-beta",
                 "taker": taker,
                 "takerInputTokenAccount": taker_in,
-                "authorizedRecipient": taker,
+                "authorizedRecipient": recipient,
                 "authorizedDestinationTokenAccount": dest_ata,
                 "inputMint": in_mint,
                 "outputMint": out_mint,
@@ -3803,29 +3805,32 @@ mod tests {
             }
         });
 
-        let valid: EvaluationContext = crate::from_json_str_strict(&base_json.to_string())
+        let parsed: EvaluationContext = crate::from_json_str_strict(&valid_json.to_string())
             .expect("EvaluationContext válido deve desserializar");
-        assert_eq!(valid.policy.policy_id, "eval-ctx-strict-test");
+        assert_eq!(parsed.policy.policy_id, "eval-ctx-deny-unknown-test");
 
-        let mut with_unknown = base_json.clone();
-        with_unknown
-            .as_object_mut()
-            .unwrap()
-            .insert("unexpectedField".to_string(), serde_json::json!(true));
+        let mut with_unknown = valid_json.clone();
+        with_unknown.as_object_mut().unwrap().insert(
+            "unexpectedContextField".to_string(),
+            serde_json::json!(true),
+        );
         let err = crate::from_json_str_strict::<EvaluationContext>(&with_unknown.to_string())
-            .expect_err("EvaluationContext deve rejeitar campo desconhecido");
+            .expect_err("EvaluationContext deve rejeitar campos desconhecidos");
         assert!(
             err.to_string().contains("unknown field"),
-            "esperava erro de unknown field em EvaluationContext, obtido: {err}"
+            "esperava rejeição por unknown field em EvaluationContext, obtido: {err}"
         );
 
-        let raw_valid = base_json.to_string();
-        let dup_json = format!(
+        let raw_dup = format!(
             "{{\"addressLookupTables\":[],{}",
-            raw_valid.strip_prefix('{').unwrap()
+            valid_json.to_string().strip_prefix('{').unwrap()
         );
-        let err = crate::from_json_str_strict::<EvaluationContext>(&dup_json)
-            .expect_err("EvaluationContext deve rejeitar chave JSON duplicada");
+        let err = crate::from_json_str_strict::<EvaluationContext>(&raw_dup)
+            .expect_err("from_json_str_strict deve rejeitar chaves duplicadas");
+        assert!(
+            matches!(err, crate::StrictJsonParseError::DuplicateKey(_)),
+            "esperava StrictJsonParseError::DuplicateKey, obtido: {err:?}"
+        );
         assert!(
             err.to_string().contains("duplicate JSON object key"),
             "esperava erro de chave duplicada em EvaluationContext, obtido: {err}"

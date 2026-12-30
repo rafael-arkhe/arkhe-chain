@@ -1024,6 +1024,35 @@ impl<I: IpfsPinningClient, F: FilecoinProofVerifier> P4EncryptedStorageClient<I,
         open_encrypted_payload(key, envelope, &ciphertext)
     }
 
+    /// Envia e fixa no IPFS Kubo um ciphertext já cifrado no cliente, validando o envelope
+    /// *fail-closed* antes de qualquer chamada de rede (`I-07`).
+    pub async fn pin_encrypted_ciphertext(
+        &self,
+        envelope: &EncryptedStorageEnvelope,
+        ciphertext: &[u8],
+    ) -> Result<PinReceipt, P4StorageError> {
+        self.ipfs.add_and_pin_encrypted(envelope, ciphertext).await
+    }
+
+    /// Baixa o ciphertext do IPFS Kubo pelo CID do envelope e valida *fail-closed* o digest
+    /// `BLAKE3-256` contra `envelope.ciphertext_blake3` (`I-08`, `P2P-AC17`).
+    pub async fn fetch_verified_ciphertext(
+        &self,
+        envelope: &EncryptedStorageEnvelope,
+    ) -> Result<Vec<u8>, P4StorageError> {
+        self.ipfs.fetch_verified_ciphertext(envelope).await
+    }
+
+    /// Verifica uma prova de deal Filecoin via Lotus/Boost JSON-RPC e inclusão Merkle em modo
+    /// *fail-closed* (`P2P-AC18`), sem mutar o envelope.
+    pub async fn verify_deal_proof(
+        &self,
+        envelope: &EncryptedStorageEnvelope,
+        query: &FilecoinDealQuery,
+    ) -> Result<FilecoinDealProof, P4StorageError> {
+        self.filecoin.verify_deal_proof(envelope, query).await
+    }
+
     /// Verifica e anexa uma prova de deal Filecoin verificada ao envelope.
     pub async fn verify_and_attach_deal_proof(
         &self,

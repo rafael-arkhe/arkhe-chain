@@ -38,6 +38,7 @@ import {
   validateNavigationScheme,
   resolveValidatedCompatibilityStatus,
   validateChromiumMv3RuntimeEvidence,
+  validateBrowserRunExtensionEvidence,
   issueSignedBrowserEvidenceReceipt,
   verifySignedBrowserEvidenceReceipt,
   promoteManifestCompatibilityFromReceipt,
@@ -68,7 +69,8 @@ function buildSampleChromiumMv3Runtime(overrides = {}) {
   };
 }
 
-function buildSampleBrowserRun(browserName) {
+function buildSampleBrowserRun(browserName, overrides = {}) {
+  const isChromium = browserName === "chromium";
   return {
     browser: browserName,
     engine: browserName === "firefox" ? "gecko" : "chromium",
@@ -78,8 +80,9 @@ function buildSampleBrowserRun(browserName) {
       version: "contract-test",
     },
     artifact_bundle_sha256: SAMPLE_BUNDLE_HASH,
-    extension_loaded: true,
-    ...(browserName === "chromium"
+    extension_loaded: isChromium,
+    extension_runtime_id: isChromium ? SAMPLE_EXTENSION_ID : null,
+    ...(isChromium
       ? { chromium_mv3_runtime: buildSampleChromiumMv3Runtime() }
       : {}),
     fixtures: {
@@ -111,6 +114,7 @@ function buildSampleBrowserRun(browserName) {
       },
     },
     all_fixtures_passed: true,
+    ...overrides,
   };
 }
 
@@ -655,4 +659,95 @@ test("10. Consumidor AB-AC01..AB-AC25: recibo distingue estritamente VERIFIED_IN
       `Forjar VERIFIED_IN_REAL_BROWSER em ${forgedId} deve falhar fechado`,
     );
   }
+});
+
+test("firefox_without_loaded_extension_cannot_emit_extension_loaded_true", () => {
+  assert.ok(
+    HARNESS_EVIDENCE_SCHEMA.required_browser_run_fields.includes(
+      "extension_runtime_id",
+    ),
+    "HARNESS_EVIDENCE_SCHEMA deve exigir extension_runtime_id em browser_runs",
+  );
+  assert.equal(
+    HARNESS_EVIDENCE_SCHEMA.extension_loaded_requires_runtime_id,
+    true,
+  );
+
+  // Negativo 1: Firefox declarando extension_loaded=true sem extension_runtime_id não-vazio falha fechado na emissão
+  for (const invalidRuntimeId of [null, undefined, "", "   "]) {
+    const forgedFirefoxRun = buildSampleBrowserRun("firefox", {
+      extension_loaded: true,
+      extension_runtime_id: invalidRuntimeId,
+    });
+    assert.throws(
+      () =>
+        issueSignedBrowserEvidenceReceipt({
+          browserRuns: { firefox: forgedFirefoxRun },
+          verifiedAt: "2026-12-29T00:00:00.000Z",
+        }),
+      (err) => {
+        assert.ok(err instanceof HarnessEvidenceError);
+        assert.equal(
+          err.code,
+          HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
+        );
+        return true;
+      },
+      `Firefox com extension_loaded=true e extension_runtime_id=${JSON.stringify(invalidRuntimeId)} deve falhar fechado`,
+    );
+  }
+
+  // Negativo 2: recibo legítimo adulterado para Firefox extension_loaded=true sem runtime_id falha fechado na verificação
+  const validFirefoxReceipt = issueSignedBrowserEvidenceReceipt({
+    browserRuns: {
+      firefox: buildSampleBrowserRun("firefox"),
+    },
+    verifiedAt: "2026-12-29T00:00:00.000Z",
+  });
+  assert.equal(validFirefoxReceipt.browser_runs.firefox.extension_loaded, false);
+  assert.equal(
+    validFirefoxReceipt.browser_runs.firefox.extension_runtime_id,
+    null,
+  );
+  assert.equal(
+    validFirefoxReceipt.acceptance_criteria_results["AB-AC12"].status,
+    ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
+  );
+
+  const forgedVerifyReceipt = {
+    ...validFirefoxReceipt,
+    browser_runs: {
+      ...validFirefoxReceipt.browser_runs,
+      firefox: {
+        ...validFirefoxReceipt.browser_runs.firefox,
+        extension_loaded: true,
+        extension_runtime_id: null,
+      },
+    },
+  };
+  assert.throws(
+    () => verifySignedBrowserEvidenceReceipt(forgedVerifyReceipt),
+    (err) => {
+      assert.ok(err instanceof HarnessEvidenceError);
+      assert.equal(err.code, HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD);
+      return true;
+    },
+  );
+
+  // Negativo 3: inconsistência extension_loaded=false com extension_runtime_id preenchido falha fechado
+  assert.throws(
+    () =>
+      validateBrowserRunExtensionEvidence(
+        "firefox",
+        buildSampleBrowserRun("firefox", {
+          extension_loaded: false,
+          extension_runtime_id: "arkhe-agi-browser@arkhe.network",
+        }),
+      ),
+    (err) => {
+      assert.ok(err instanceof HarnessEvidenceError);
+      assert.equal(err.code, HARNESS_REJECTION_CODES.INVALID_RECEIPT_SCHEMA);
+      return true;
+    },
+  );
 });
