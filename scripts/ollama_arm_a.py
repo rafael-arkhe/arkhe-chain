@@ -34,10 +34,17 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def local_endpoint(value):
+    if (
+        not isinstance(value, str)
+        or value != value.strip()
+        or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in value)
+    ):
+        raise ValueError("only a loopback HTTP Ollama endpoint is supported")
     parsed = urllib.parse.urlsplit(value)
     if (
         parsed.scheme != "http"
         or parsed.hostname not in ("127.0.0.1", "localhost", "::1")
+        or "@" in parsed.netloc
         or parsed.username
         or parsed.password
         or parsed.query
@@ -237,28 +244,37 @@ def generate(
     return observation
 
 
+def _strict_eq_number(a, b):
+    if isinstance(a, bool) or isinstance(b, bool):
+        return False
+    if not isinstance(a, (int, float)) or not isinstance(b, (int, float)):
+        return False
+    return a == b
+
+
 def check_matches_manifest(result, manifest):
     """The manifest is frozen before execution; the returned request must match it."""
     frozen = manifest["sampling"]
-    if frozen.get("raw_prompt") is True or result.get("raw_prompt") is True:
+    if frozen.get("raw_prompt", False) is not False or result.get("raw_prompt", False) is not False:
         raise ManifestMismatch("raw_prompt is disabled by structured prompt firewall")
     if (
         "response_format_sha256" in manifest
         and result.get("response_format_sha256") != manifest["response_format_sha256"]
     ):
         raise ManifestMismatch("response format differs from frozen manifest")
+    num_gpu = result["sampling"].get("num_gpu")
     if (
         result["model"] != manifest["config"]["model"]
         or result["model_digest"] != manifest["config"]["model_digest"]
         or result["prompt_sha256"] != manifest["prompt_sha256"]
-        or result["output_token_cap"] != manifest["output_cap"]
+        or not _strict_eq_number(result["output_token_cap"], manifest["output_cap"])
         or result["device_placement_requested"] != manifest["device_placement_requested"]
-        or result["sampling"]["num_predict"] != manifest["output_cap"]
-        or result["sampling"]["seed"] != frozen["seed"]
-        or result["sampling"]["temperature"] != frozen["temperature"]
-        or result["sampling"]["num_ctx"] != frozen["num_ctx"]
-        or (manifest["device_placement_requested"] == "cpu")
-        != (result["sampling"].get("num_gpu") == 0)
+        or not _strict_eq_number(result["sampling"]["num_predict"], manifest["output_cap"])
+        or not _strict_eq_number(result["sampling"]["seed"], frozen["seed"])
+        or not _strict_eq_number(result["sampling"]["temperature"], frozen["temperature"])
+        or not _strict_eq_number(result["sampling"]["num_ctx"], frozen["num_ctx"])
+        or isinstance(num_gpu, bool)
+        or (manifest["device_placement_requested"] == "cpu") != _strict_eq_number(num_gpu, 0)
     ):
         raise ManifestMismatch("generation result does not match the frozen manifest")
 

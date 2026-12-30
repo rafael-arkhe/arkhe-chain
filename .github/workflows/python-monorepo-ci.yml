@@ -24,6 +24,7 @@ jobs:
     outputs:
       affected: ${{ steps.detect.outputs.affected }}
       stage2_cuda_affected: ${{ steps.detect_stage2_cuda.outputs.affected }}
+      fpv_flight_config_affected: ${{ steps.detect_fpv_flight_config.outputs.affected }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,6 +63,17 @@ jobs:
             cognition/benchmarks/**
             Makefile
             .github/workflows/python-monorepo-ci.yml
+      - name: Detect FPV flight config and aerial-sim affected paths
+        id: detect_fpv_flight_config
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          extra-paths: |
+            schemas/flight-config/**
+            scripts/flight_config_normalizer.py
+            tests/test_flight_config_schemas.py
+            ops/aerial-sim/**
+            scripts/tests/test_aerial_sim.py
+            .github/workflows/python-monorepo-ci.yml
 
   stage2-cuda-regression:
     name: Stage 2 CUDA/GPU Regression Suites (CPU)
@@ -85,6 +97,31 @@ jobs:
 
       - name: Run Stage 2 GPU/CUDA/DeepInfer CPU regression suites
         run: make stage2-cuda-regression
+
+  fpv-flight-config-and-aerial-sim:
+    name: FPV Flight Config Schemas & Aerial-Sim Tests
+    needs: changes
+    if: needs.changes.outputs.fpv_flight_config_affected == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        run: python -m pip install --no-cache-dir "uv>=0.6,<1.0"
+
+      - name: Run FPV flight config schema and aerial-sim pytest suites
+        run: |
+          uv run --no-project --with pytest==9.2.0 --with jsonschema==4.23.0 \
+            pytest tests/test_flight_config_schemas.py scripts/tests/test_aerial_sim.py -v
 
   pretraining-shard-verifier:
     name: Pretraining Shard Verifier & Formal Model Pin Gate
@@ -169,6 +206,9 @@ jobs:
 
       - name: Run PRESTO anti-leakage and circular ablation consumer suite
         run: PYTHONPATH=python pytest -v python/reality_compiler/tests/test_presto_anti_leakage_consumer.py
+
+      - name: Run PRESTO statistical validation consumer suite (stdlib-only, -O)
+        run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_presto_stat_validation_consumer.py
 
       - name: Run ActionGate -> Reality Compiler consumer test without cryptography
         run: PYTHONPATH=cognition/arkhe-runtime:python pytest -v cognition/arkhe-runtime/tests/test_reality_adapter_consumer.py

@@ -1360,7 +1360,16 @@ def test_self_model_history_digest_enforces_utf8_nfc_jcs() -> None:
 def test_self_model_and_interrupt_authority_fail_closed_on_bool_corrupted_noise_and_nan_timestamp() -> (
     None
 ):
-    """Garante validação numérica estrita fail-closed em SelfModel e InterruptAuthority (paridade Rust/JCS)."""
+    """Teste consumidor fail-closed: validadores numéricos estritos em f01_jcs_core, SelfModel, InterruptAuthority, HarnessRatioCalculator e coupling."""
+    from arkhe_runtime.coupling import measure_connection_actions
+    from arkhe_runtime.eval_harness.decomposition import TaskResult
+    from arkhe_runtime.eval_harness.harness_ratio import HarnessRatioCalculator
+    from arkhe_runtime.f01_jcs_core import (
+        F01JcsCanonicalizationError,
+        require_finite_float,
+        require_finite_non_neg_float,
+        require_strict_non_neg_int,
+    )
     from arkhe_runtime.metacognition import (
         GraduatedStage,
         InterruptAuthority,
@@ -1369,82 +1378,150 @@ def test_self_model_and_interrupt_authority_fail_closed_on_bool_corrupted_noise_
     )
     from arkhe_runtime.self_model import _clean_noise_level, _salience_to_bps
 
-    # 1. SelfModel: helpers numéricos rejeitam bool e ruído corrompido em modo fail-closed.
+    # 1. Validadores canônicos em f01_jcs_core.py (sem bool, finitos, não-negativos).
+    assert require_strict_non_neg_int(0, "epoch_id") == 0
+    assert require_strict_non_neg_int(7, "epoch_id") == 7
+    for bad_int in (True, False, -1, -5, 1.5, "0", None):
+        with pytest.raises(F01JcsCanonicalizationError):
+            require_strict_non_neg_int(bad_int, "epoch_id")
+
+    assert require_finite_non_neg_float(0, "noise") == 0.0
+    assert require_finite_non_neg_float(-0.0, "noise") == 0.0
+    assert require_finite_non_neg_float(0.25, "noise") == pytest.approx(0.25)
+    for bad_float in (
+        True,
+        False,
+        -0.01,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "0.1",
+        None,
+        10**400,
+    ):
+        with pytest.raises(F01JcsCanonicalizationError):
+            require_finite_non_neg_float(bad_float, "noise")
+
+    assert require_finite_float(-0.5, "component") == pytest.approx(-0.5)
+    for bad_signed in (True, False, float("nan"), float("inf"), "0.5", None):
+        with pytest.raises(F01JcsCanonicalizationError):
+            require_finite_float(bad_signed, "component")
+
+    # 2. SelfModel PoC fail-closed: bool em salience e bool/string corrompida em noise_level.
     assert _salience_to_bps(True) == 0
     assert _salience_to_bps(False) == 0
+    assert _salience_to_bps("1.0") == 0
+    assert _salience_to_bps(float("nan")) == 0
+    assert _salience_to_bps(-0.5) == 0
+    assert _salience_to_bps(0.5) == 5_000
+
     assert _clean_noise_level(False) == pytest.approx(DERIVED_NOISE_THRESHOLD + 1.0)
     assert _clean_noise_level(True) == pytest.approx(DERIVED_NOISE_THRESHOLD + 1.0)
     assert _clean_noise_level("corrupted") == pytest.approx(DERIVED_NOISE_THRESHOLD + 1.0)
     assert _clean_noise_level(None) == pytest.approx(DERIVED_NOISE_THRESHOLD + 1.0)
+    assert _clean_noise_level(float("nan")) > DERIVED_NOISE_THRESHOLD
+    assert _clean_noise_level(-0.1) > DERIVED_NOISE_THRESHOLD
+    assert _clean_noise_level(0.08) == pytest.approx(0.08)
 
-    # 2. SelfModel.broadcast com salience=True e noise_level="corrupted" ou False não infla confiança
-    #    e mantém effective_noise acima de DERIVED_NOISE_THRESHOLD.
     for bad_noise in ("corrupted", False, True, None):
-        model = SelfModel()
-        result = model.broadcast([{"kind": "spoof", "salience": True, "noise_level": bad_noise}])
-        broadcast_event = result["acal_telemetry"]["broadcast_event"]
-        assert broadcast_event["salience_bps"] == 0
-        assert broadcast_event["noise_level"] == pytest.approx(DERIVED_NOISE_THRESHOLD + 1.0)
-        assert broadcast_event["effective_noise"] > DERIVED_NOISE_THRESHOLD
-        assert broadcast_event["calibrated_confidence_bps"] == 0
+        spoof_model = SelfModel()
+        spoof_out = spoof_model.broadcast(
+            [{"kind": "spoof", "salience": True, "noise_level": bad_noise}]
+        )
+        bcast_evt = spoof_out["acal_telemetry"]["broadcast_event"]
+        assert bcast_evt["salience_bps"] == 0
+        assert bcast_evt["noise_level"] == pytest.approx(DERIVED_NOISE_THRESHOLD + 1.0)
+        assert bcast_evt["effective_noise"] > DERIVED_NOISE_THRESHOLD
+        assert bcast_evt["calibrated_confidence_bps"] == 0
 
-    # 3. SelfModel.observe_task_embedding rejeita elementos bool no vetor.
     class _BoolVectorEmbedding:
-        domain_id = "forged.bool_domain"
-        vector = (0.1, True, 0.3, 0.4)
+        domain_id = "forged.bool_vector"
+        vector = (True, 0.2, 0.3, 0.4)
         schema_digest = "sha256:0123456789abcdef"
 
     class _FalseVectorEmbedding:
-        domain_id = "forged.bool_domain"
+        domain_id = "forged.bool_vector"
         vector = (False, 0.2, 0.3, 0.4)
         schema_digest = "sha256:0123456789abcdef"
 
     embed_model = SelfModel()
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="finitos"):
         embed_model.observe_task_embedding(_BoolVectorEmbedding())
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="finitos"):
         embed_model.observe_task_embedding(_FalseVectorEmbedding())
 
-    # 4. InterruptAuthority.__init__ rejeita epoch_id bool, negativo ou não-int (paridade _is_strict_non_neg_int).
-    for invalid_epoch in (True, False, -1, -5, 1.5, "0", None):
-        with pytest.raises(ValueError):
-            InterruptAuthority(epoch_id=invalid_epoch)  # type: ignore[arg-type]
+    class _StringVectorEmbedding:
+        domain_id = "forged.str_vector"
+        vector = "1234"
+        schema_digest = "sha256:0123456789abcdef"
 
-    # 5. InterruptAuthority.preview_profile e analyze_profile rejeitam now_unix_secs inválido (NaN/±Inf/negativo/bool/str)
-    #    antes de emitir ProvisionalPermissionToken ou mutar estágio.
+    with pytest.raises(ValueError):
+        embed_model.observe_task_embedding(_StringVectorEmbedding())
+
+    class _SignedVectorEmbedding:
+        domain_id = "valid.signed_vector"
+        vector = (-0.5, 0.0, 0.25, -0.75)
+        schema_digest = "sha256:0123456789abcdef"
+
+    signed_obs = embed_model.observe_task_embedding(_SignedVectorEmbedding())
+    assert signed_obs["vector_dim"] == 4
+
+    # 3. InterruptAuthority PoC fail-closed: epoch_id bool/negativo e now_unix_secs NaN/Inf/bool/negativo.
+    for bad_epoch in (True, False, -1, -5, "0", 1.5, None):
+        with pytest.raises(ValueError):
+            InterruptAuthority(epoch_id=bad_epoch)  # type: ignore[arg-type]
+
+    authority = InterruptAuthority(epoch_id=3)
     inconclusive = MetacognitiveProfile(
         metacognitive_accuracy=VerificationOutcome.INCONCLUSIVE,
         error_recovery=VerificationOutcome.PASS,
     )
-    authority = InterruptAuthority(epoch_id=3)
-    for invalid_now in (
-        float("nan"),
-        float("inf"),
-        float("-inf"),
-        -1.0,
-        True,
-        False,
-        "1700000000.0",
-    ):
+    for bad_ts in (float("nan"), float("inf"), float("-inf"), -1.0, True, False, "1700000000.0"):
         with pytest.raises(ValueError):
-            authority.preview_profile(inconclusive, now_unix_secs=invalid_now)  # type: ignore[arg-type]
+            authority.preview_profile(inconclusive, now_unix_secs=bad_ts)  # type: ignore[arg-type]
         with pytest.raises(ValueError):
-            authority.analyze_profile(inconclusive, now_unix_secs=invalid_now)  # type: ignore[arg-type]
+            authority.analyze_profile(inconclusive, now_unix_secs=bad_ts)  # type: ignore[arg-type]
+        # Falha de validação de timestamp não pode mutar o estágio da máquina de estados.
         assert authority.graduated_response.current_stage is GraduatedStage.NOMINAL
 
-    # 6. Caminho válido emite ProvisionalPermissionToken serializável em JCS RFC 8785.
     preview_sig = authority.preview_profile(inconclusive, now_unix_secs=1_700_000_000.0)
     assert preview_sig.provisional_token is not None
     assert preview_sig.provisional_token.epoch_id == 3
-    assert preview_sig.provisional_token.issued_at_unix_secs == 1_700_000_000.0
+    assert preview_sig.provisional_token.issued_at_unix_secs == pytest.approx(1_700_000_000.0)
     assert jcs_canonical_bytes(preview_sig.provisional_token.to_dict())
 
-    signal = authority.analyze_profile(inconclusive, now_unix_secs=1_700_000_000.0)
-    assert signal.requires_interrupt is True
-    assert signal.stage is GraduatedStage.SANDBOX_HOLD
-    assert signal.provisional_token is not None
-    assert signal.provisional_token.epoch_id == 3
-    assert signal.provisional_token.issued_at_unix_secs == 1_700_000_000.0
-    canonical_token_bytes = jcs_canonical_bytes(signal.provisional_token.to_dict())
+    valid_signal = authority.analyze_profile(inconclusive, now_unix_secs=1_700_000_000.0)
+    assert valid_signal.requires_interrupt is True
+    assert valid_signal.stage is GraduatedStage.SANDBOX_HOLD
+    assert valid_signal.provisional_token is not None
+    assert valid_signal.provisional_token.epoch_id == 3
+    assert valid_signal.provisional_token.issued_at_unix_secs == pytest.approx(1_700_000_000.0)
+    canonical_token_bytes = jcs_canonical_bytes(valid_signal.provisional_token.to_dict())
     assert b'"epoch_id":3' in canonical_token_bytes
     assert b'"issued_at_unix_secs":1700000000' in canonical_token_bytes
+
+    # 4. HarnessRatioCalculator fail-closed contra bare_score < 0, NaN, Inf ou bool.
+    calc = HarnessRatioCalculator()
+    for bad_result in (
+        TaskResult(task_name="neg-bare", bare_model_score=-0.2, scaffolded_model_score=0.5),
+        TaskResult(task_name="nan-bare", bare_model_score=float("nan"), scaffolded_model_score=0.5),
+        TaskResult(task_name="inf-bare", bare_model_score=float("inf"), scaffolded_model_score=0.5),
+        TaskResult(task_name="bool-bare", bare_model_score=True, scaffolded_model_score=0.5),
+        TaskResult(
+            task_name="nan-scaffold",
+            bare_model_score=0.5,
+            scaffolded_model_score=float("nan"),
+        ),
+    ):
+        with pytest.raises(ValueError):
+            calc.calculate_ratio(bad_result)
+
+    # 5. coupling.measure_connection_actions rejeita bool e inteiros negativos.
+    with pytest.raises(ValueError):
+        measure_connection_actions(steps_per_anchor=True)
+    with pytest.raises(ValueError):
+        measure_connection_actions(steps_per_anchor=-1)
+    with pytest.raises(ValueError):
+        measure_connection_actions(seed=True)
+    with pytest.raises(ValueError):
+        measure_connection_actions(seed=-1)

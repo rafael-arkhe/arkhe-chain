@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import math
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any
 
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+from arkhe_runtime.f01_jcs_core import (
+    require_finite_float,
+    require_finite_non_neg_float,
+    require_strict_non_neg_int,
+)
 from arkhe_runtime.self_model_contracts import (
     ACAL_CONTROL_TRANSITIONS,
     ACAL_CONTROL_TRANSITIONS_SET,
@@ -79,13 +83,11 @@ def _signal_id_for_item(item: dict, index: int) -> str:
 
 
 def _salience_to_bps(raw_salience: Any) -> int:
-    if isinstance(raw_salience, bool):
-        return 0
     try:
-        val = float(raw_salience)
-    except (TypeError, ValueError):
+        val = require_finite_non_neg_float(raw_salience, "salience")
+    except ValueError:
         return 0
-    if not math.isfinite(val) or val <= 0.0:
+    if val <= 0.0:
         return 0
     if val <= 1.0:
         return int(round(val * 10_000.0))
@@ -93,15 +95,10 @@ def _salience_to_bps(raw_salience: Any) -> int:
 
 
 def _clean_noise_level(raw_noise: Any) -> float:
-    if isinstance(raw_noise, bool):
-        return DERIVED_NOISE_THRESHOLD + 1.0
     try:
-        val = float(raw_noise)
-    except (TypeError, ValueError):
+        return require_finite_non_neg_float(raw_noise, "noise_level")
+    except ValueError:
         return DERIVED_NOISE_THRESHOLD + 1.0
-    if not math.isfinite(val) or val < 0.0:
-        return DERIVED_NOISE_THRESHOLD + 1.0
-    return 0.0 if val == 0.0 else val
 
 
 class SelfModel:
@@ -113,12 +110,11 @@ class SelfModel:
         *,
         max_history_entries: int = DEFAULT_SELF_MODEL_HISTORY_LIMIT,
     ):
-        if (
-            isinstance(max_history_entries, bool)
-            or not isinstance(max_history_entries, int)
-            or max_history_entries < 1
-        ):
-            raise ValueError("max_history_entries deve ser inteiro >= 1")
+        max_history_entries = require_strict_non_neg_int(
+            max_history_entries,
+            "max_history_entries",
+            min_value=1,
+        )
         self.identity = identity
         self.workspace: list[dict] = []
         self.capabilities = (
@@ -226,25 +222,15 @@ class SelfModel:
             raise ValueError("`task_embedding.domain_id` deve ser uma string não vazia")
         if not isinstance(schema_digest, str) or not schema_digest.strip():
             raise ValueError("`task_embedding.schema_digest` deve ser uma string não vazia")
-        if vector is None:
+        if vector is None or isinstance(vector, (str, bytes)):
             raise ValueError("`task_embedding.vector` deve ser uma sequência numérica não vazia")
         try:
-            raw_items = tuple(vector)
-        except TypeError as exc:
-            raise ValueError(
-                "`task_embedding.vector` deve conter apenas escalares finitos"
-            ) from exc
-        if any(isinstance(v, bool) for v in raw_items):
-            raise ValueError(
-                "`task_embedding.vector` deve conter apenas escalares finitos (bool não permitido)"
-            )
-        try:
-            values = tuple(float(v) for v in raw_items)
+            values = tuple(require_finite_float(v, "task_embedding.vector") for v in vector)
         except (TypeError, ValueError) as exc:
             raise ValueError(
                 "`task_embedding.vector` deve conter apenas escalares finitos"
             ) from exc
-        if not values or not all(math.isfinite(v) for v in values):
+        if not values:
             raise ValueError("`task_embedding.vector` deve ser não vazio e conter valores finitos")
 
         cleaned_domain = domain_id.strip()
