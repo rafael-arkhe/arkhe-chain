@@ -291,6 +291,285 @@ async fn filecoin_phase4b_adapter_fails_closed_when_flag_disabled() {
     );
 }
 
+mod p4_daemon_storage_gate {
+    use super::*;
+    use arkhe_p2p_guard::PeerAllowlist;
+    use libp2p_identity::Keypair;
+    use omninode_service::server::{OmniNodeRequest, OmniNodeResponse, OmniNodeServer};
+    use omninode_service::storage::build_daemon_chunk_storage;
+    use omninode_service::Multiaddr;
+
+    fn build_test_server(storage: ChunkStorage) -> OmniNodeServer {
+        let identity = Keypair::generate_ed25519();
+        let listen_addr: Multiaddr = "/ip4/127.0.0.1/tcp/0"
+            .parse()
+            .expect("multiaddr loopback válido");
+        OmniNodeServer::new(
+            storage,
+            listen_addr,
+            identity,
+            Arc::new(PeerAllowlist::new(std::iter::empty())),
+        )
+    }
+
+    /// Teste de consumidor negativo obrigatório (`I-07`, `I-08`, `P2P-AC15`, `P2P-AC16`):
+    /// Exercita `build_daemon_chunk_storage` e `OmniNodeServer::handle_request` garantindo
+    /// bloqueio fail-closed para texto claro, envelopes sem AEAD válido, ciphertext adulterado
+    /// em trânsito ou corrompido em disco, e servidores sem codec P4 configurado.
+    #[tokio::test]
+    async fn neg_rejects_plaintext_and_tampered_chunk_via_server_rpc() {
+        // 1. Bootstrap sem path e sem --allow-volatile-state deve falhar fechado.
+        let err_missing_path = build_daemon_chunk_storage(None, false)
+            .err()
+            .expect("bootstrap sem path e sem modo volátil deve falhar fechado");
+        assert!(
+            matches!(err_missing_path, ChunkStorageError::Persistence(_)),
+            "esperado erro Persistence no bootstrap fail-closed, obtido: {err_missing_path:?}"
+        );
+
+        // 2. Bootstrap em modo volátil explícito deve ativar codec P4 e rejeitar texto claro.
+        let volatile_storage = build_daemon_chunk_storage(None, true)
+            .expect("bootstrap volátil deve inicializar ChunkStorage em modo P4");
+        assert!(
+            volatile_storage.p4_codec().is_some(),
+            "bootstrap volátil deve acoplar XChaCha20Poly1305ChunkCodec"
+        );
+        let plain_bytes = b"payload-texto-claro-proibido-p4-rpc";
+        let plain_cid = CidV1::from_bytes(plain_bytes);
+        let cid_str = plain_cid.to_string_repr();
+        assert!(
+            matches!(
+                volatile_storage.put(plain_cid.clone(), plain_bytes.to_vec()),
+                Err(ChunkStorageError::EncryptedChunkRejected(_))
+            ),
+            "storage volátil do daemon deve rejeitar texto claro"
+        );
+
+        // 3. Bootstrap durável SQLite WAL via build_daemon_chunk_storage + OmniNodeServer.
+        let (dir, db_path) = unique_temp_db("daemon-rpc-neg");
+        let storage = build_daemon_chunk_storage(Some(&db_path), false)
+            .expect("bootstrap durável SQLite WAL em modo P4");
+        assert!(
+            storage.p4_codec().is_some(),
+            "bootstrap durável deve acoplar XChaCha20Poly1305ChunkCodec"
+        );
+        let server = build_test_server(storage);
+
+        let codec = XChaCha20Poly1305ChunkCodec;
+        let key = [0x5Au8; XCHACHA20_KEY_BYTES];
+        let (valid_env, valid_ct) = codec
+            .seal_chunk_with_nonce(&key, &[0x42u8; XCHACHA20_NONCE_BYTES], plain_bytes)
+            .expect("selagem P4 válida");
+
+        // 3a. PutEncryptedChunk com envelope forjado (aead_alg = "none" + plaintext) -> Error.
+        let forged_plain_env = EncryptedStorageEnvelope {
+            version: ENVELOPE_VERSION,
+            aead_alg: "none".to_string(),
+            nonce: hex::encode([0x42u8; XCHACHA20_NONCE_BYTES]),
+            ciphertext_blake3: valid_env.plaintext_blake3.clone(),
+            plaintext_blake3: valid_env.plaintext_blake3.clone(),
+            cid: String::new(),
+            pin_status: PinStatus::Unpinned,
+            filecoin_deal_proof: None,
+        };
+        let resp_plain = server
+            .handle_request(OmniNodeRequest::PutEncryptedChunk {
+                cid: cid_str.clone(),
+                envelope: forged_plain_env,
+                ciphertext: plain_bytes.to_vec(),
+            })
+            .await;
+        assert!(
+            matches!(resp_plain, OmniNodeResponse::Error { ref message } if message.contains("FAIL_CLOSED")),
+            "PutEncryptedChunk deve rejeitar envelope sem AEAD/texto claro, obtido: {resp_plain:?}"
+        );
+
+        // 3b. PutEncryptedChunk com ciphertext adulterado (divergência de digest BLAKE3) -> Error.
+        let mut tampered_ct = valid_ct.clone();
+        tampered_ct[0] ^= 0xFF;
+        let resp_tampered_put = server
+            .handle_request(OmniNodeRequest::PutEncryptedChunk {
+                cid: cid_str.clone(),
+                envelope: valid_env.clone(),
+                ciphertext: tampered_ct,
+            })
+            .await;
+        assert!(
+            matches!(resp_tampered_put, OmniNodeResponse::Error { ref message } if message.contains("FAIL_CLOSED")),
+            "PutEncryptedChunk deve rejeitar ciphertext adulterado, obtido: {resp_tampered_put:?}"
+        );
+
+        // 3c. Nada foi persistido após rejeições: GetEncryptedChunk deve falhar fechado.
+        let resp_missing = server
+            .handle_request(OmniNodeRequest::GetEncryptedChunk {
+                cid: cid_str.clone(),
+            })
+            .await;
+        assert!(
+            matches!(resp_missing, OmniNodeResponse::Error { .. }),
+            "GetEncryptedChunk para CID inexistente deve retornar Error, obtido: {resp_missing:?}"
+        );
+
+        // 3d. Persiste chunk válido via RPC e corrompe 1 bit diretamente no SQLite WAL ->
+        //     GetEncryptedChunk deve rejeitar fail-closed.
+        let resp_stored = server
+            .handle_request(OmniNodeRequest::PutEncryptedChunk {
+                cid: cid_str.clone(),
+                envelope: valid_env.clone(),
+                ciphertext: valid_ct.clone(),
+            })
+            .await;
+        assert!(
+            matches!(
+                resp_stored,
+                OmniNodeResponse::EncryptedChunkStored {
+                    ref cid,
+                    ref ciphertext_blake3,
+                } if cid == &cid_str && ciphertext_blake3 == &valid_env.ciphertext_blake3
+            ),
+            "PutEncryptedChunk válido deve persistir antes da corrupção, obtido: {resp_stored:?}"
+        );
+
+        {
+            let conn = Connection::open(&db_path).expect("abrir SQLite para corromper blob");
+            let mut blob: Vec<u8> = conn
+                .query_row(
+                    "SELECT data FROM omninode_chunks WHERE cid = ?1",
+                    params![&cid_str],
+                    |row| row.get(0),
+                )
+                .expect("ler blob armazenado");
+            let last = blob.len() - 1;
+            blob[last] ^= 0x01;
+            conn.execute(
+                "UPDATE omninode_chunks SET data = ?1 WHERE cid = ?2",
+                params![&blob, &cid_str],
+            )
+            .expect("gravar blob corrompido no SQLite");
+        }
+
+        let resp_corrupted_get = server
+            .handle_request(OmniNodeRequest::GetEncryptedChunk {
+                cid: cid_str.clone(),
+            })
+            .await;
+        assert!(
+            matches!(resp_corrupted_get, OmniNodeResponse::Error { ref message } if message.contains("FAIL_CLOSED")),
+            "GetEncryptedChunk deve rejeitar blob corrompido em disco, obtido: {resp_corrupted_get:?}"
+        );
+
+        // 3e. Injeção direta de plaintext no SQLite também deve ser rejeitada via GetEncryptedChunk.
+        {
+            let conn = Connection::open(&db_path).expect("abrir SQLite para injeção de plaintext");
+            conn.execute(
+                "UPDATE omninode_chunks SET data = ?1 WHERE cid = ?2",
+                params![plain_bytes.as_slice(), &cid_str],
+            )
+            .expect("injetar plaintext no SQLite");
+        }
+        let resp_injected_plain = server
+            .handle_request(OmniNodeRequest::GetEncryptedChunk {
+                cid: cid_str.clone(),
+            })
+            .await;
+        assert!(
+            matches!(resp_injected_plain, OmniNodeResponse::Error { ref message } if message.contains("FAIL_CLOSED")),
+            "GetEncryptedChunk deve rejeitar plaintext injetado no SQLite, obtido: {resp_injected_plain:?}"
+        );
+
+        // 4. Servidor mal configurado sem codec P4 (ChunkStorage::new()) deve falhar fechado nas rotas P4.
+        let unencrypted_server = build_test_server(ChunkStorage::new());
+        let resp_no_codec = unencrypted_server
+            .handle_request(OmniNodeRequest::PutEncryptedChunk {
+                cid: cid_str,
+                envelope: valid_env,
+                ciphertext: valid_ct,
+            })
+            .await;
+        assert!(
+            matches!(resp_no_codec, OmniNodeResponse::Error { ref message } if message.contains("FAIL_CLOSED")),
+            "OmniNodeServer sem codec P4 deve rejeitar PutEncryptedChunk fail-closed, obtido: {resp_no_codec:?}"
+        );
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Teste de consumidor positivo obrigatório (`I-07`, `I-08`, `P2P-AC15`, `P2P-AC16`):
+    /// Valida roundtrip completo `PutEncryptedChunk` -> reinício do SQLite WAL via
+    /// `build_daemon_chunk_storage` -> `GetEncryptedChunk` -> decifragem AEAD `XChaCha20-Poly1305`.
+    #[tokio::test]
+    async fn pos_roundtrip_encrypted_chunk_over_omninode_server() {
+        let (dir, db_path) = unique_temp_db("daemon-rpc-pos");
+        let codec = XChaCha20Poly1305ChunkCodec;
+        let key = [0xA5u8; XCHACHA20_KEY_BYTES];
+        let plaintext = b"chunk-cifrado-p4-roundtrip-omninode-server-rpc";
+        let cid = CidV1::from_bytes(plaintext);
+        let cid_str = cid.to_string_repr();
+
+        let (envelope, ciphertext) = codec
+            .seal_chunk(&key, plaintext)
+            .expect("selagem XChaCha20-Poly1305 válida");
+        assert_eq!(envelope.aead_alg, AEAD_ALG_XCHACHA20_POLY1305);
+
+        {
+            let storage = build_daemon_chunk_storage(Some(&db_path), false)
+                .expect("abrir armazenamento durável P4 via build_daemon_chunk_storage");
+            let server = build_test_server(storage);
+
+            let put_resp = server
+                .handle_request(OmniNodeRequest::PutEncryptedChunk {
+                    cid: cid_str.clone(),
+                    envelope: envelope.clone(),
+                    ciphertext: ciphertext.clone(),
+                })
+                .await;
+            assert!(
+                matches!(
+                    put_resp,
+                    OmniNodeResponse::EncryptedChunkStored {
+                        cid: ref stored_cid,
+                        ref ciphertext_blake3,
+                    } if stored_cid == &cid_str && ciphertext_blake3 == &envelope.ciphertext_blake3
+                ),
+                "PutEncryptedChunk válido deve retornar EncryptedChunkStored, obtido: {put_resp:?}"
+            );
+        }
+
+        // Reabre o banco SQLite WAL via helper de bootstrap do daemon e lê pelo OmniNodeServer::handle_request.
+        let reopened_storage = build_daemon_chunk_storage(Some(&db_path), false)
+            .expect("reabrir armazenamento durável P4 após reinício");
+        let reopened_server = build_test_server(reopened_storage);
+
+        let get_resp = reopened_server
+            .handle_request(OmniNodeRequest::GetEncryptedChunk {
+                cid: cid_str.clone(),
+            })
+            .await;
+        match get_resp {
+            OmniNodeResponse::EncryptedChunk {
+                cid: fetched_cid,
+                envelope: fetched_env,
+                ciphertext: fetched_ct,
+            } => {
+                assert_eq!(fetched_cid, cid_str);
+                assert_eq!(fetched_env, envelope);
+                assert_eq!(fetched_ct, ciphertext);
+                let decrypted = codec
+                    .open_chunk(&key, &fetched_env, &fetched_ct)
+                    .expect("decifragem AEAD XChaCha20-Poly1305 deve suceder");
+                assert_eq!(decrypted, plaintext);
+            }
+            other => panic!(
+                "esperado OmniNodeResponse::EncryptedChunk após reinício WAL, obtido: {other:?}"
+            ),
+        }
+
+        drop(reopened_server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 fn reserve_loopback_addr() -> std::net::SocketAddr {
     let listener =
         std::net::TcpListener::bind("127.0.0.1:0").expect("reservar porta loopback efêmera");

@@ -1217,6 +1217,13 @@ impl OmniNodeServer {
                 envelope,
                 ciphertext,
             } => {
+                if self.storage.p4_codec().is_none() {
+                    return OmniNodeResponse::Error {
+                        message:
+                            "FAIL_CLOSED: armazenamento do OmniNode sem codec P4 AEAD configurado (I-07)"
+                                .to_string(),
+                    };
+                }
                 if cid.trim().is_empty() {
                     return OmniNodeResponse::Error {
                         message: "FAIL_CLOSED: cid vazio não é permitido em PutEncryptedChunk"
@@ -1239,6 +1246,13 @@ impl OmniNodeServer {
                 }
             }
             OmniNodeRequest::GetEncryptedChunk { cid } => {
+                if self.storage.p4_codec().is_none() {
+                    return OmniNodeResponse::Error {
+                        message:
+                            "FAIL_CLOSED: armazenamento do OmniNode sem codec P4 AEAD configurado (I-07)"
+                                .to_string(),
+                    };
+                }
                 if cid.trim().is_empty() {
                     return OmniNodeResponse::Error {
                         message: "FAIL_CLOSED: cid vazio não é permitido em GetEncryptedChunk"
@@ -1256,7 +1270,9 @@ impl OmniNodeServer {
                         ciphertext,
                     },
                     Ok(None) => OmniNodeResponse::Error {
-                        message: format!("chunk cifrado P4 não encontrado para cid '{cid}'"),
+                        message: format!(
+                            "FAIL_CLOSED: chunk cifrado P4 não encontrado para cid '{cid}'"
+                        ),
                     },
                     Err(err) => OmniNodeResponse::Error {
                         message: err.to_string(),
