@@ -771,7 +771,7 @@ dependencies = [
  "sha2 0.10.9",
  "sigstore-crypto",
  "sigstore-trust-root",
- "sigstore-types",
+ "sigstore-types 0.18.0",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -10434,6 +10434,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6518fc26bced4d53678a22d6e423e9d8716377def84545fe328236e3af070e7f"
 
 [[package]]
+name = "ryu-js"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f232fd0249f55adbe7f15bee58bbbd3d40708000b84e6482066d2ba599e08a9"
+
+[[package]]
 name = "salsa20"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10705,7 +10711,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3a60f3fda61525e439ef6d67422118f11e986566997d9021c56867ad814a0aa"
 dependencies = [
- "ryu-js",
+ "ryu-js 0.2.2",
  "serde",
  "serde_json",
 ]
@@ -10723,6 +10729,17 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_json_canonicalizer"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87f7bb64f8c7e9f783fdfe883b5fe93a90bee1597c63705baa91842c5f698620"
+dependencies = [
+ "ryu-js 1.0.4",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -10971,7 +10988,7 @@ dependencies = [
  "rand_core 0.10.1",
  "sha2 0.10.9",
  "signature 2.2.0",
- "sigstore-types",
+ "sigstore-types 0.6.6",
  "spki 0.7.3",
  "thiserror 2.0.21",
  "tracing",
@@ -10993,7 +11010,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sigstore-crypto",
- "sigstore-types",
+ "sigstore-types 0.6.6",
  "thiserror 2.0.21",
  "tokio",
  "tough",
@@ -11014,6 +11031,22 @@ dependencies = [
  "pem 3.0.6",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sigstore-types"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "caca510dea05b62c4f5a974cde221ed724e72ec8831a47111dba2fe79263153d"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "jiff 1.1.1",
+ "pem 4.0.0",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
  "thiserror 2.0.21",
 ]
 

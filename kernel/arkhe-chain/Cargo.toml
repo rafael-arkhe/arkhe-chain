@@ -49,7 +49,7 @@ hex = "0.4"
 sha2.workspace = true
 sigstore-crypto = "=0.6.6"
 sigstore-trust-root = "=0.6.6"
-sigstore-types = "=0.6.6"
+sigstore-types = "=0.18.0"
 p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdsa", "pkcs8"] }
 
 [dev-dependencies]
