@@ -19,8 +19,8 @@ use omninode_service::admission::ReputationStakeAdmissionPolicy;
 use omninode_service::health::{spawn_loopback_health_server, OmniNodeHealthMonitor};
 use omninode_service::libp2p_transport::send_request_with_privacy_policy;
 use omninode_service::privacy_overlay::{
-    OverlayError, OverlayProbe, PrivacyMode, PrivacyOverlayEnforcer, PrivacyOverlayPolicy,
-    SidecarOverlayHealth, SidecarOverlayProbe,
+    spawn_overlay_watchdog, OverlayError, OverlayProbe, PrivacyMode, PrivacyOverlayEnforcer,
+    PrivacyOverlayPolicy, SidecarOverlayHealth, SidecarOverlayProbe,
 };
 use omninode_service::server::{OmniNodeRequest, OmniNodeResponse, OmniNodeServer};
 use omninode_service::storage::ChunkStorage;
@@ -528,4 +528,132 @@ fn domain_b_manifests_enforce_default_deny_and_no_clearnet_fallback() {
     assert!(systemd_omni.contains("BindsTo=arkhe-omninode-wg.service arkhe-omninode-tor.service"));
     assert!(systemd_omni.contains("OMNINODE_PRIVACY_MODE=tor_over_wireguard"));
     assert!(systemd_omni.contains("OMNINODE_ALLOW_CLEARNET_FALLBACK=false"));
+}
+
+#[tokio::test]
+async fn overlay_watchdog_triggers_shutdown_on_sidecar_loss() {
+    let probe: Arc<dyn OverlayProbe> = Arc::new(SidecarOverlayProbe::new());
+
+    // 1. Em PrivacyMode::Standard o watchdog não deve ser iniciado.
+    assert!(
+        spawn_overlay_watchdog(
+            PrivacyOverlayPolicy::standard(),
+            Arc::clone(&probe),
+            Duration::from_millis(50),
+        )
+        .is_none(),
+        "watchdog de overlay não deve ser ativado em PrivacyMode::Standard"
+    );
+
+    // 2. Com sidecar Tor saudável no boot, o servidor sobe normalmente e permanece ativo.
+    let (tor_addr, tor_stop_tx, tor_handle) = spawn_mock_tor_socks5_sidecar().await;
+    let policy =
+        PrivacyOverlayPolicy::tor_only(tor_addr).with_probe_timeout(Duration::from_millis(250));
+    let boot_health = probe
+        .probe(&policy)
+        .await
+        .expect("sonda inicial deve aprovar com sidecar Tor saudável");
+    assert!(boot_health.is_healthy());
+
+    let server = OmniNodeServer::new(
+        ChunkStorage::new(),
+        "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+        Keypair::generate_ed25519(),
+        Arc::new(AllowAllAdmissionPolicy),
+    );
+    let admission_policy = Arc::new(ReputationStakeAdmissionPolicy::empty(
+        StakeAdmissionConfig::default(),
+    ));
+    let monitor = OmniNodeHealthMonitor::with_admission_and_privacy_overlay(
+        &server,
+        admission_policy,
+        false,
+        policy.clone(),
+        Arc::clone(&probe),
+    );
+
+    let watchdog = spawn_overlay_watchdog(
+        policy.clone(),
+        Arc::clone(&probe),
+        Duration::from_millis(50),
+    )
+    .expect("watchdog deve ser iniciado quando mode != Standard");
+    let overlay_failure: Arc<std::sync::Mutex<Option<OverlayError>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let overlay_failure_clone = Arc::clone(&overlay_failure);
+    let shutdown_rx = watchdog.shutdown_rx;
+    let cancel_tx = watchdog.cancel_tx;
+    let watchdog_handle = watchdog.handle;
+
+    let server_task = tokio::spawn({
+        let server = server.clone();
+        let monitor = monitor.clone();
+        async move {
+            let monitor_for_shutdown = monitor.clone();
+            let shutdown_fut = async move {
+                if let Ok(err) = shutdown_rx.await {
+                    monitor_for_shutdown.mark_unhealthy();
+                    if let Ok(mut guard) = overlay_failure_clone.lock() {
+                        *guard = Some(err);
+                    }
+                }
+            };
+            server.run_with_shutdown(&monitor, shutdown_fut).await
+        }
+    });
+
+    // Aguarda múltiplos ticks saudáveis; servidor não pode encerrar prematuramente.
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert!(
+        !server_task.is_finished(),
+        "servidor não deve encerrar enquanto o sidecar Tor permanece saudável"
+    );
+
+    // 3. Simula queda abrupta do sidecar Tor após o boot.
+    let _ = tor_stop_tx.send(());
+    let _ = tor_handle.await;
+
+    let server_result = tokio::time::timeout(Duration::from_secs(3), server_task)
+        .await
+        .expect("watchdog deve acionar shutdown fail-closed do servidor após queda do sidecar")
+        .expect("tarefa do servidor deve concluir sem pânico");
+    assert!(
+        server_result.is_ok(),
+        "run_with_shutdown deve encerrar ordenadamente ao receber sinal fail-closed do watchdog"
+    );
+
+    let recorded_err = overlay_failure
+        .lock()
+        .expect("mutex de erro do watchdog íntegro")
+        .take()
+        .expect("watchdog deve reportar OverlayError ao acionar shutdown");
+    assert!(
+        matches!(recorded_err, OverlayError::TorSidecarUnreachable { .. }),
+        "erro esperado TorSidecarUnreachable após queda do sidecar Tor, obtido: {recorded_err:?}"
+    );
+
+    drop(cancel_tx);
+    tokio::time::timeout(Duration::from_secs(1), watchdog_handle)
+        .await
+        .expect("tarefa do watchdog deve encerrar após disparar shutdown")
+        .expect("watchdog não deve entrar em pânico");
+
+    // 4. Cancelamento cooperativo encerra watchdog saudável sem disparar shutdown_rx.
+    let (tor_addr_2, tor_stop_tx_2, tor_handle_2) = spawn_mock_tor_socks5_sidecar().await;
+    let policy_2 =
+        PrivacyOverlayPolicy::tor_only(tor_addr_2).with_probe_timeout(Duration::from_millis(250));
+    let watchdog_2 = spawn_overlay_watchdog(policy_2, probe, Duration::from_millis(50))
+        .expect("watchdog deve ser iniciado para cancelamento cooperativo");
+    let _ = watchdog_2.cancel_tx.send(());
+    tokio::time::timeout(Duration::from_secs(1), watchdog_2.handle)
+        .await
+        .expect("watchdog deve encerrar rapidamente ao receber cancelamento")
+        .expect("watchdog cancelado não deve entrar em pânico");
+    assert!(
+        watchdog_2.shutdown_rx.await.is_err(),
+        "cancelamento cooperativo não deve emitir erro de shutdown fail-closed"
+    );
+
+    let _ = tor_stop_tx_2.send(());
+    let _ = tor_handle_2.await;
 }
