@@ -281,18 +281,35 @@ def _require_strict_int(value: Any, *, field_name: str, minimum: int) -> int:
     return value
 
 
-def _require_strict_finite_number(value: Any, *, field_name: str, minimum: float) -> float:
+def _require_strict_finite_number(
+    value: Any,
+    *,
+    field_name: str,
+    minimum: float,
+    maximum: float | None = None,
+) -> float:
+    bounds_msg = (
+        f"numero finito no intervalo [{minimum}, {maximum}]"
+        if maximum is not None
+        else f"numero finito >= {minimum}"
+    )
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValidationError(f"{field_name} deve ser numero finito >= {minimum}")
+        raise ValidationError(f"{field_name} deve ser {bounds_msg}")
     numeric = float(value)
-    if not math.isfinite(numeric) or numeric < minimum:
-        raise ValidationError(f"{field_name} deve ser numero finito >= {minimum}")
+    if (
+        not math.isfinite(numeric)
+        or numeric < minimum
+        or (maximum is not None and numeric > maximum)
+    ):
+        raise ValidationError(f"{field_name} deve ser {bounds_msg}")
     return numeric
 
 
-def _require_non_empty_str(value: Any, *, field_name: str) -> str:
+def _require_non_empty_str(value: Any, *, field_name: str, require_printable: bool = False) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValidationError(f"{field_name} deve ser string nao vazia")
+    if require_printable and not value.isprintable():
+        raise ValidationError(f"{field_name} deve ser string nao vazia sem caracteres de controle")
     return value
 
 
@@ -487,7 +504,7 @@ class GpuEvalManifest:
             raise ValidationError(f"schema nao suportado: {self.schema!r}")
         if self.authority is not False:
             raise ValidationError("manifesto deve declarar authority=false")
-        _require_non_empty_str(self.run_profile, field_name="run_profile")
+        _require_non_empty_str(self.run_profile, field_name="run_profile", require_printable=True)
         if (
             not isinstance(self.expected_weights_sha256, str)
             or not SHA256_RE.match(self.expected_weights_sha256)
@@ -498,7 +515,9 @@ class GpuEvalManifest:
         if not isinstance(self.budget, GpuEvalBudget):
             raise ValidationError("budget deve ser instancia valida de GpuEvalBudget")
         _require_strict_int(self.seed, field_name="seed", minimum=0)
-        _require_strict_finite_number(self.temperature, field_name="temperature", minimum=0.0)
+        _require_strict_finite_number(
+            self.temperature, field_name="temperature", minimum=0.0, maximum=2.0
+        )
         if not isinstance(self.benchmarks, tuple) or not self.benchmarks:
             raise ValidationError("benchmarks deve ser uma lista nao vazia de caminhos relativos")
         for idx, rel in enumerate(self.benchmarks):
@@ -529,7 +548,9 @@ class GpuEvalManifest:
         return cls(
             schema=data["schema"],
             authority=data["authority"],
-            run_profile=_require_non_empty_str(data["run_profile"], field_name="run_profile"),
+            run_profile=_require_non_empty_str(
+                data["run_profile"], field_name="run_profile", require_printable=True
+            ),
             expected_weights_sha256=data["expected_weights_sha256"],
             min_gpu_vram_mb=_require_strict_int(
                 data["min_gpu_vram_mb"],
@@ -542,6 +563,7 @@ class GpuEvalManifest:
                 data["temperature"],
                 field_name="temperature",
                 minimum=0.0,
+                maximum=2.0,
             ),
             benchmarks=_validate_benchmark_paths(data["benchmarks"]),
             epistemic_limits=GpuEvalEpistemicLimits.from_dict(data["epistemic_limits"]),
