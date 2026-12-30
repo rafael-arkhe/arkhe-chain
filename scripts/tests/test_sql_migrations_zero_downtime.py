@@ -11,6 +11,7 @@ import tempfile
 import unicodedata
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -2635,146 +2636,168 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
             [],
         )
 
-    def test_rejects_timestamp_without_tz_and_fk_missing_on_delete(self) -> None:
-        # 1. Contrato no enum fechado KNOWN_RULES.
+    def test_ast_rules_contract_in_known_rules_and_allow_pragmas(self) -> None:
         self.assertEqual(linter.RULE_TIMESTAMP_WITHOUT_TZ, "TIMESTAMP_WITHOUT_TZ")
         self.assertEqual(linter.RULE_FK_MISSING_ON_DELETE, "FK_MISSING_ON_DELETE")
         self.assertIn(linter.RULE_TIMESTAMP_WITHOUT_TZ, linter.KNOWN_RULES)
         self.assertIn(linter.RULE_FK_MISSING_ON_DELETE, linter.KNOWN_RULES)
+        self.assertIn(linter.RULE_TIMESTAMP_WITHOUT_TZ, linter.RULE_ENUM)
+        self.assertIn(linter.RULE_FK_MISSING_ON_DELETE, linter.RULE_ENUM)
+        self.assertIn(linter.sql_ast_backend(), {"pglast", "fallback"})
 
-        # 2. Rejeita TIMESTAMP / TIMESTAMP(n) / TIMESTAMP WITHOUT TIME ZONE em CREATE TABLE e ALTER TABLE.
-        unsafe_ts_sql = """
+        allow_sql = (
+            "-- zero-downtime-allow: TIMESTAMP_WITHOUT_TZ (compatibilidade legada documentada)\n"
+            "-- zero-downtime-allow: FK_MISSING_ON_DELETE (restrição explícita revisada)\n"
+            "SET lock_timeout = '5s';\n"
+        )
+        allowed, unknown_findings = linter._parse_allow_pragmas(
+            "storage/sql/migrations/20261230000100_ast_contract.sql", allow_sql
+        )
+        self.assertEqual(unknown_findings, [])
+        self.assertIn(linter.RULE_TIMESTAMP_WITHOUT_TZ, allowed)
+        self.assertIn(linter.RULE_FK_MISSING_ON_DELETE, allowed)
+
+    def test_rejects_timestamp_without_tz_and_fk_missing_on_delete(self) -> None:
+        unsafe_sql = """
+        -- zero-downtime-allow: BLOCKING_ALTER_COLUMN_TYPE (teste isolado de TIMESTAMP_WITHOUT_TZ)
         SET lock_timeout = '5s';
 
-        CREATE TABLE bad_timestamps (
+        CREATE TABLE ledger_events_bad (
             id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
-            created_at TIMESTAMP NOT NULL,
-            updated_at TIMESTAMP(6) NOT NULL,
-            deleted_at TIMESTAMP WITHOUT TIME ZONE,
-            archived_at TIMESTAMP(3) WITHOUT TIME ZONE
+            occurred_at timestamp NOT NULL,
+            recorded_at timestamp(6) WITHOUT TIME ZONE,
+            exported_at pg_catalog.timestamp,
+            account_id uuid NOT NULL REFERENCES accounts(id),
+            parent_id uuid REFERENCES ledger_events_bad(id) ON UPDATE CASCADE,
+            batch_id uuid NOT NULL,
+            CONSTRAINT fk_ledger_batch FOREIGN KEY (batch_id) REFERENCES batches(id)
         );
 
-        ALTER TABLE bad_timestamps
-            ADD COLUMN IF NOT EXISTS synced_at TIMESTAMP,
-            ADD COLUMN processed_at TIMESTAMP(6) WITHOUT TIME ZONE;
-        """
-        ts_findings = linter.lint_migration_text(
-            "storage/sql/migrations/20261230000100_bad_timestamps.sql",
-            unsafe_ts_sql,
-        )
-        self.assertEqual(
-            [f.rule for f in ts_findings],
-            [linter.RULE_TIMESTAMP_WITHOUT_TZ] * 6,
-        )
+        ALTER TABLE ledger_events_bad
+            ADD COLUMN IF NOT EXISTS settled_at timestamp,
+            ADD COLUMN IF NOT EXISTS tenant_ref uuid REFERENCES tenants(id),
+            ALTER COLUMN settled_at TYPE timestamp(3) WITHOUT TIME ZONE,
+            ADD CONSTRAINT fk_ledger_actor FOREIGN KEY (actor_id) REFERENCES actors(id) NOT VALID;
 
-        # 3. Aceita TIMESTAMPTZ / TIMESTAMP WITH TIME ZONE / TIMESTAMP(n) WITH TIME ZONE
-        #    e evita falsos positivos em EXTRACT(...), AT TIME ZONE, nome de coluna e literais.
-        safe_ts_sql = """
+        DO $$
+        BEGIN
+            CREATE TABLE do_bad_rel (
+                id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+                seen_at timestamp NOT NULL,
+                owner_ref uuid REFERENCES owners(id)
+            );
+        END $$;
+        """
+
+        safe_sql = """
         SET lock_timeout = '5s';
 
-        CREATE TABLE good_timestamps (
+        CREATE TABLE ledger_events_good (
             id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
-            created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-            updated_at TIMESTAMPTZ(6) NOT NULL DEFAULT clock_timestamp(),
-            expires_at TIMESTAMP WITH TIME ZONE,
-            settled_at TIMESTAMP(6) WITH TIME ZONE,
-            "timestamp" TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-            note TEXT NOT NULL DEFAULT 'TIMESTAMP WITHOUT TIME ZONE',
-            epoch_secs BIGINT GENERATED ALWAYS AS (
-                EXTRACT(EPOCH FROM created_at AT TIME ZONE 'UTC')
-            ) STORED
+            occurred_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamptz(6) NOT NULL DEFAULT clock_timestamp(),
+            recorded_at timestamp WITH TIME ZONE NOT NULL DEFAULT now(),
+            exported_at timestamp(3) WITH TIME ZONE,
+            audited_at pg_catalog.timestamptz,
+            "timestamp" timestamptz NOT NULL DEFAULT clock_timestamp(),
+            note text NOT NULL DEFAULT 'TIMESTAMP WITHOUT TIME ZONE',
+            doc text DEFAULT 'REFERENCES fake_table(id)',
+            epoch_secs bigint GENERATED ALWAYS AS (
+                EXTRACT(EPOCH FROM occurred_at AT TIME ZONE 'UTC')
+            ) STORED,
+            account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+            parent_id uuid REFERENCES ledger_events_good(id) ON UPDATE CASCADE ON DELETE SET NULL,
+            owner_id uuid REFERENCES owners(id) ON DELETE CASCADE,
+            fallback_id uuid REFERENCES fallbacks(id) ON DELETE SET DEFAULT,
+            explicit_no_action_id uuid REFERENCES refs(id) ON DELETE NO ACTION,
+            batch_id uuid NOT NULL,
+            CONSTRAINT fk_ledger_batch FOREIGN KEY (batch_id) REFERENCES batches(id) ON DELETE RESTRICT
         );
 
-        ALTER TABLE good_timestamps
-            ADD COLUMN IF NOT EXISTS verified_at TIMESTAMPTZ,
-            ADD COLUMN audited_at TIMESTAMP(3) WITH TIME ZONE;
+        ALTER TABLE ledger_events_good
+            ADD COLUMN IF NOT EXISTS settled_at timestamptz,
+            ADD COLUMN IF NOT EXISTS verified_at timestamp(3) WITH TIME ZONE,
+            ADD COLUMN IF NOT EXISTS tenant_ref uuid REFERENCES tenants(id) ON DELETE CASCADE,
+            ADD CONSTRAINT fk_ledger_actor FOREIGN KEY (actor_id) REFERENCES public.actors(id) ON DELETE NO ACTION NOT VALID;
         """
-        self.assertEqual(
-            linter.lint_migration_text(
-                "storage/sql/migrations/20261230000101_good_timestamps.sql",
-                safe_ts_sql,
-            ),
-            [],
-        )
 
-        # 4. Rejeita REFERENCES tabela(col) sem ON DELETE explícito em CREATE TABLE e ALTER TABLE.
-        unsafe_fk_sql = """
-        SET lock_timeout = '5s';
-
-        CREATE TABLE bad_fks (
-            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
-            parent_id uuid NOT NULL REFERENCES parents(id),
-            owner_id uuid REFERENCES public.owners(id) ON UPDATE CASCADE,
-            tenant_id uuid NOT NULL,
-            CONSTRAINT fk_bad_tenant FOREIGN KEY (tenant_id) REFERENCES tenants(id)
-        );
-
-        ALTER TABLE bad_fks
-            ADD COLUMN IF NOT EXISTS reviewer_id uuid REFERENCES reviewers(id);
-
-        ALTER TABLE bad_fks
-            ADD CONSTRAINT fk_bad_approver
-            FOREIGN KEY (owner_id) REFERENCES approvers(id) NOT VALID;
-        """
-        fk_findings = linter.lint_migration_text(
-            "storage/sql/migrations/20261230000102_bad_fks.sql",
-            unsafe_fk_sql,
-        )
-        self.assertEqual(
-            [f.rule for f in fk_findings],
-            [linter.RULE_FK_MISSING_ON_DELETE] * 5,
-        )
-
-        # 5. Aceita quando ON DELETE (RESTRICT|NO ACTION|CASCADE|SET NULL|SET DEFAULT) está presente
-        #    e evita falsos positivos em literais de string.
-        safe_fk_sql = """
-        SET lock_timeout = '5s';
-
-        CREATE TABLE good_fks (
-            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
-            a_id uuid NOT NULL REFERENCES tbl_a(id) ON DELETE RESTRICT,
-            b_id uuid NOT NULL REFERENCES tbl_b(id) ON DELETE NO ACTION,
-            c_id uuid NOT NULL REFERENCES tbl_c(id) ON DELETE CASCADE,
-            d_id uuid REFERENCES tbl_d(id) ON UPDATE CASCADE ON DELETE SET NULL,
-            e_id uuid DEFAULT arkhe_uuidv7() REFERENCES tbl_e(id) ON DELETE SET DEFAULT,
-            doc TEXT DEFAULT 'REFERENCES fake_table(id)',
-            CONSTRAINT fk_good_a FOREIGN KEY (a_id) REFERENCES tbl_a(id) ON DELETE RESTRICT
-        );
-
-        ALTER TABLE good_fks
-            ADD COLUMN IF NOT EXISTS f_id uuid REFERENCES tbl_f(id) ON DELETE CASCADE;
-
-        ALTER TABLE good_fks
-            ADD CONSTRAINT fk_good_b
-            FOREIGN KEY (b_id) REFERENCES public.tbl_b(id) ON DELETE RESTRICT NOT VALID;
-        """
-        self.assertEqual(
-            linter.lint_migration_text(
-                "storage/sql/migrations/20261230000103_good_fks.sql",
-                safe_fk_sql,
-            ),
-            [],
-        )
-
-        # 6. Suporte a opt-out documentado via pragmas -- zero-downtime-allow:.
         opt_out_sql = """
-        -- zero-downtime-allow: TIMESTAMP_WITHOUT_TZ (compatibilidade com timestamp local fiscal)
-        -- zero-downtime-allow: FK_MISSING_ON_DELETE (política de exclusão gerenciada por trigger legado)
+        -- zero-downtime-allow: TIMESTAMP_WITHOUT_TZ (calendário fiscal local sem timezone)
+        -- zero-downtime-allow: FK_MISSING_ON_DELETE (política padrão auditada em revisão)
         SET lock_timeout = '5s';
 
-        CREATE TABLE opt_out_legacy (
+        CREATE TABLE local_fiscal_events (
             id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
-            local_ts TIMESTAMP NOT NULL,
-            parent_id uuid NOT NULL REFERENCES parents(id)
+            local_ts timestamp NOT NULL,
+            account_id uuid REFERENCES accounts(id)
         );
         """
-        self.assertEqual(
-            linter.lint_migration_text(
-                "storage/sql/migrations/20261230000104_opt_out_ts_fk.sql",
-                opt_out_sql,
-            ),
-            [],
-        )
+
+        def _assert_contract(mode_label: str) -> None:
+            findings = linter.lint_migration_text(
+                f"storage/sql/migrations/20261230000101_unsafe_{mode_label}.sql",
+                unsafe_sql,
+            )
+            ts_findings = [f for f in findings if f.rule == linter.RULE_TIMESTAMP_WITHOUT_TZ]
+            fk_findings = [f for f in findings if f.rule == linter.RULE_FK_MISSING_ON_DELETE]
+            other_findings = [
+                f
+                for f in findings
+                if f.rule
+                not in {linter.RULE_TIMESTAMP_WITHOUT_TZ, linter.RULE_FK_MISSING_ON_DELETE}
+            ]
+            self.assertEqual(
+                other_findings, [], f"[{mode_label}] achados inesperados: {other_findings}"
+            )
+            self.assertEqual(
+                len(ts_findings),
+                6,
+                f"[{mode_label}] esperadas 6 violações TIMESTAMP_WITHOUT_TZ, obtidas: {ts_findings}",
+            )
+            self.assertEqual(
+                len(fk_findings),
+                6,
+                f"[{mode_label}] esperadas 6 violações FK_MISSING_ON_DELETE, obtidas: {fk_findings}",
+            )
+            joined_ts = "\n".join(f.message for f in ts_findings)
+            self.assertIn("`ledger_events_bad.occurred_at`", joined_ts)
+            self.assertIn("`ledger_events_bad.recorded_at`", joined_ts)
+            self.assertIn("`ledger_events_bad.exported_at`", joined_ts)
+            self.assertIn("`ledger_events_bad.settled_at`", joined_ts)
+            self.assertIn("`do_bad_rel.seen_at`", joined_ts)
+
+            joined_fk = "\n".join(f.message for f in fk_findings)
+            self.assertIn("`ledger_events_bad.account_id`", joined_fk)
+            self.assertIn("`ledger_events_bad.parent_id`", joined_fk)
+            self.assertIn("`ledger_events_bad.fk_ledger_batch`", joined_fk)
+            self.assertIn("`ledger_events_bad.tenant_ref`", joined_fk)
+            self.assertIn("`ledger_events_bad.fk_ledger_actor`", joined_fk)
+            self.assertIn("`do_bad_rel.owner_ref`", joined_fk)
+
+            self.assertEqual(
+                linter.lint_migration_text(
+                    f"storage/sql/migrations/20261230000102_safe_{mode_label}.sql",
+                    safe_sql,
+                ),
+                [],
+                f"[{mode_label}] migração conforme não deve disparar falsos positivos",
+            )
+            self.assertEqual(
+                linter.lint_migration_text(
+                    f"storage/sql/migrations/20261230000103_opt_out_{mode_label}.sql",
+                    opt_out_sql,
+                ),
+                [],
+                f"[{mode_label}] opt-out explícito deve ser respeitado",
+            )
+
+        # 1. Valida o backend ativo (pglast AST quando instalado, ou fallback).
+        _assert_contract(linter.sql_ast_backend())
+
+        # 2. Força o caminho fallback fail-closed para garantir proteção mesmo sem pglast.
+        with mock.patch.object(linter, "_pglast", None):
+            self.assertEqual(linter.sql_ast_backend(), "fallback")
+            _assert_contract("forced_fallback")
 
 
 def test_rejects_blocking_index_and_missing_lock_timeout() -> None:
@@ -2785,6 +2808,11 @@ def test_rejects_blocking_index_and_missing_lock_timeout() -> None:
 def test_rejects_duplicate_index_definition() -> None:
     """Ponto de entrada compatível com pytest (::test_rejects_duplicate_index_definition)."""
     SqlMigrationsZeroDowntimeTests().test_rejects_duplicate_index_definition()
+
+
+def test_rejects_timestamp_without_tz_and_fk_missing_on_delete() -> None:
+    """Ponto de entrada compatível com pytest (::test_rejects_timestamp_without_tz_and_fk_missing_on_delete)."""
+    TestZeroDowntimeMigrationsLinter().test_rejects_timestamp_without_tz_and_fk_missing_on_delete()
 
 
 if __name__ == "__main__":
