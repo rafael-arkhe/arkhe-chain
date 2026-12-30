@@ -8,6 +8,7 @@ still passes through the metacognitive gate.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -22,6 +23,21 @@ from arkhe_runtime.gate import (
     SelfImprovementProposal,
     compute_weights_hash,
 )
+
+
+def _require_finite_float(value: Any, name: str, *, allow_negative: bool = True) -> float:
+    """Valida escalar numérico real finito (rejeita bool, não-numéricos, NaN/±Inf e negativos se proibido)."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} deve ser um número real finito, recebido bool: {value!r}")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} deve ser um número real finito, recebido {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} deve ser finito, recebido {value!r}")
+    if not allow_negative and parsed < 0.0:
+        raise ValueError(f"{name} deve ser não negativo, recebido {value!r}")
+    return parsed
 
 
 @dataclass(frozen=True)
@@ -82,13 +98,15 @@ class MetaController:
         self.horizon = 2
         self._horizon_score = float(self.horizon)
         self.replay_capacity = 32
-        self.kp_alpha_error = float(kp_alpha_error)
-        self.kp_alpha_regret = float(kp_alpha_regret)
-        self.kp_lr_error = float(kp_lr_error)
-        self.kp_lr_regret = float(kp_lr_regret)
-        self.kp_horizon_regret = float(kp_horizon_regret)
-        self.kp_horizon_error = float(kp_horizon_error)
-        self.high_error_threshold = float(high_error_threshold)
+        self.kp_alpha_error = _require_finite_float(kp_alpha_error, "kp_alpha_error")
+        self.kp_alpha_regret = _require_finite_float(kp_alpha_regret, "kp_alpha_regret")
+        self.kp_lr_error = _require_finite_float(kp_lr_error, "kp_lr_error")
+        self.kp_lr_regret = _require_finite_float(kp_lr_regret, "kp_lr_regret")
+        self.kp_horizon_regret = _require_finite_float(kp_horizon_regret, "kp_horizon_regret")
+        self.kp_horizon_error = _require_finite_float(kp_horizon_error, "kp_horizon_error")
+        self.high_error_threshold = _require_finite_float(
+            high_error_threshold, "high_error_threshold"
+        )
         self._high_error_streak = 0
         self._proposal_seq = 0
         self._gate_rejection_penalties: dict[str, float] = {}
@@ -166,9 +184,11 @@ class MetaController:
         trigger_reflect: bool = True,
     ) -> dict[str, Any]:
         """Registra rejeição do ActionGate após rollback e executa `reflect()` com sinal negativo."""
-        penalty_delta = max(0.0, float(feedback.penalty_delta))
-        if not np.isfinite(penalty_delta):
-            penalty_delta = 1.0
+        penalty_delta = _require_finite_float(
+            feedback.penalty_delta, "feedback.penalty_delta", allow_negative=False
+        )
+        safe_error = _require_finite_float(feedback.prediction_error, "feedback.prediction_error")
+        safe_regret = _require_finite_float(feedback.regret, "feedback.regret")
         if feedback.action:
             current = self._gate_rejection_penalties.get(feedback.action, 0.0)
             self._gate_rejection_penalties[feedback.action] = current + penalty_delta
@@ -187,10 +207,6 @@ class MetaController:
                 "rejection_count": len(self._gate_rejection_history),
             }
 
-        raw_error = float(feedback.prediction_error)
-        safe_error = raw_error if np.isfinite(raw_error) else 0.0
-        raw_regret = float(feedback.regret)
-        safe_regret = raw_regret if np.isfinite(raw_regret) else 0.0
         negative_regret = max(
             safe_regret,
             self.TARGET_REGRET + 5.0 * max(1.0, penalty_delta),
@@ -217,10 +233,8 @@ class MetaController:
         effective_declared_effect = (
             self._declared_effect if declared_effect is None else declared_effect
         )
-        raw_error = float(prediction_error)
-        raw_regret = float(action_regret)
-        safe_error = raw_error if np.isfinite(raw_error) else 0.0
-        safe_regret = raw_regret if np.isfinite(raw_regret) else 0.0
+        safe_error = _require_finite_float(prediction_error, "prediction_error")
+        safe_regret = _require_finite_float(action_regret, "action_regret")
         error_gate = float(np.tanh(max(0.0, safe_error) / 0.15))
         regret_gate = float(np.tanh(max(0.0, safe_regret) / 10.0))
 
@@ -316,9 +330,7 @@ class MetaController:
                     else effective_phi_c
                 ),
                 declared_effect=(
-                    "simulate"
-                    if effective_declared_effect is None
-                    else effective_declared_effect
+                    "simulate" if effective_declared_effect is None else effective_declared_effect
                 ),
             )
             decision = self.gate.evaluate_proposal(proposal)
@@ -380,9 +392,7 @@ class MetaController:
                     else effective_phi_c
                 ),
                 declared_effect=(
-                    "simulate"
-                    if effective_declared_effect is None
-                    else effective_declared_effect
+                    "simulate" if effective_declared_effect is None else effective_declared_effect
                 ),
             )
             decision = self.gate.evaluate_proposal(proposal)

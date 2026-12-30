@@ -24,6 +24,8 @@ from pathlib import Path
 
 import numpy as np
 
+from arkhe_runtime.experiment_contract import ExperimentContractError, strict_json_loads
+
 UPPER_DOF_COUNT = 18
 LOWER_DOF_COUNT = 15
 DOF_COUNT = UPPER_DOF_COUNT + LOWER_DOF_COUNT
@@ -279,9 +281,24 @@ class _RustEtherCatBridge:
                 self.close()
                 raise
 
+    def _decode_ffi_json(self, written: int, *, context: str) -> dict:
+        try:
+            raw_text = self._buf.raw[:written].decode("utf-8", errors="strict")
+            decoded = strict_json_loads(raw_text)
+        except (UnicodeDecodeError, ExperimentContractError, ValueError) as exc:
+            raise EtherCatTransportError(
+                f"FAIL_CLOSED: resposta JSON FFI inválida em {context}: {exc}"
+            ) from exc
+        if not isinstance(decoded, dict):
+            raise EtherCatTransportError(
+                f"FAIL_CLOSED: resposta JSON FFI em {context} deve ser objeto JSON, "
+                f"recebido {type(decoded).__name__}"
+            )
+        return decoded
+
     def authorize_json(self, payload: str | bytes | dict) -> dict:
         if isinstance(payload, dict):
-            encoded = json.dumps(payload).encode("utf-8")
+            encoded = json.dumps(payload, allow_nan=False).encode("utf-8")
         elif isinstance(payload, str):
             encoded = payload.encode("utf-8")
         else:
@@ -297,7 +314,7 @@ class _RustEtherCatBridge:
             raise EtherCatTransportError(
                 f"falha na concessão mediada da arkhe-barrier (código {written})"
             )
-        return json.loads(self._buf.raw[:written].decode("utf-8"))
+        return self._decode_ffi_json(written, context="authorize_json")
 
     def authorize(self, payload: str | bytes | dict) -> dict:
         return self.authorize_json(payload)
@@ -325,7 +342,7 @@ class _RustEtherCatBridge:
         )
         if written < 0:
             raise EtherCatTransportError(f"erro no ciclo PDO da ponte EtherCAT (código {written})")
-        return json.loads(self._buf.raw[:written].decode("utf-8"))
+        return self._decode_ffi_json(written, context="step_action")
 
     def snapshot(self) -> dict:
         written = self._lib.arkhe_ethercat_snapshot_json(
@@ -335,7 +352,7 @@ class _RustEtherCatBridge:
         )
         if written < 0:
             raise RuntimeError(f"erro ao ler snapshot da ponte EtherCAT (código {written})")
-        return json.loads(self._buf.raw[:written].decode("utf-8"))
+        return self._decode_ffi_json(written, context="snapshot")
 
     def inject_cable_break(self, segment: int) -> None:
         if not self._has_fault_injection:
@@ -367,7 +384,7 @@ class _RustEtherCatBridge:
             raise EtherCatTransportError(
                 f"falha ao preemptar barramento EtherCAT (código {written})"
             )
-        return json.loads(self._buf.raw[:written].decode("utf-8"))
+        return self._decode_ffi_json(written, context="trigger_preemption")
 
     def acknowledge_reconciliation(self) -> None:
         rc = self._lib.arkhe_ethercat_acknowledge_reconciliation(self._handle)
