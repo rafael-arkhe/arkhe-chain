@@ -267,6 +267,76 @@ class AdapterTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 adapter.local_endpoint(url)
 
+    def test_local_endpoint_rejects_control_chars_empty_userinfo_and_bad_ports(self):
+        for bad_url in (
+            None,
+            123,
+            "http://127.0.0.1:11434\r\n",
+            "http://127.0.0.1:11434\t",
+            "http://@127.0.0.1:11434",
+            "http://127.0.0.1:11434?",
+            "http://127.0.0.1:11434#",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:abc",
+            "http://127.0.0.1:",
+        ):
+            with self.assertRaises(ValueError):
+                adapter.local_endpoint(bad_url)
+
+    def test_manifest_check_rejects_bool_coercion_non_printable_and_raw_prompt_truthy(self):
+        with patch.object(adapter.subprocess, "run", return_value=self.process()):
+            result = adapter.generate(
+                self.config, "2+2", self.broker, output_cap=20, require_hard_total_cap=False
+            )
+        manifest = {
+            "config": self.config,
+            "prompt_sha256": result["prompt_sha256"],
+            "output_cap": 20,
+            "device_placement_requested": "provider-default",
+            "sampling": {
+                "seed": adapter.SAMPLING_SEED,
+                "temperature": adapter.SAMPLING_TEMPERATURE,
+                "num_ctx": 4096,
+            },
+        }
+        # Truthy non-bool raw_prompt must be rejected by the prompt firewall.
+        for bad_raw in (1, "true", "yes"):
+            with self.assertRaises(adapter.ManifestMismatch):
+                adapter.check_matches_manifest(
+                    result,
+                    {**manifest, "sampling": {**manifest["sampling"], "raw_prompt": bad_raw}},
+                )
+            with self.assertRaises(adapter.ManifestMismatch):
+                adapter.check_matches_manifest({**result, "raw_prompt": bad_raw}, manifest)
+
+        # Boolean False == 0 coercion in sampling fields must be rejected.
+        with self.assertRaises(adapter.ManifestMismatch):
+            adapter.check_matches_manifest(
+                {**result, "sampling": {**result["sampling"], "temperature": False}}, manifest
+            )
+        with self.assertRaises(adapter.ManifestMismatch):
+            adapter.check_matches_manifest(
+                {
+                    **result,
+                    "device_placement_requested": "cpu",
+                    "sampling": {**result["sampling"], "num_gpu": False},
+                },
+                {**manifest, "device_placement_requested": "cpu"},
+            )
+
+        # Unexpected response_format_sha256 in result must be rejected.
+        with self.assertRaises(adapter.ManifestMismatch):
+            adapter.check_matches_manifest({**result, "response_format_sha256": "abc"}, manifest)
+
+        # Non-printable or empty model identifiers must be rejected even when equal.
+        for bad_model in ("", "bad\nmodel", " lead", None):
+            with self.assertRaises(adapter.ManifestMismatch):
+                adapter.check_matches_manifest(
+                    {**result, "model": bad_model},
+                    {**manifest, "config": {**self.config, "model": bad_model}},
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

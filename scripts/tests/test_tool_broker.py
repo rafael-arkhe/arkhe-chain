@@ -75,6 +75,80 @@ class BrokerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ToolBroker({**self.limits, "max_tokens": bad})
 
+    def test_settle_tokens_rejects_boolean_and_non_integer_grants(self):
+        broker = ToolBroker(self.limits)
+        grant_zero = broker.reserve_tokens(4)
+        grant_one = broker.reserve_tokens(4)
+        self.assertEqual(grant_zero, 0)
+        self.assertEqual(grant_one, 1)
+        for bad_grant in (False, True, 0.0, 1.0, -1, "0", None):
+            with self.assertRaises(ValueError):
+                broker.settle_tokens(bad_grant, 1)
+        # Neither grant 0 nor grant 1 may be settled by coerced keys.
+        self.assertEqual(broker.usage()["reserved_tokens"], 8)
+        broker.settle_tokens(grant_zero, 2)
+        broker.settle_tokens(grant_one, 3)
+        self.assertEqual(broker.finish()["tokens"], 5)
+
+    def test_strict_printable_str_and_loopback_url_helpers(self):
+        import tool_broker
+
+        self.assertEqual(
+            tool_broker.strict_printable_str("amd-sev-snp-1.0", "tcb"), "amd-sev-snp-1.0"
+        )
+        for bad in (
+            "",
+            "   ",
+            " lead",
+            "trail ",
+            "a\nb",
+            "a\rb",
+            "a\tb",
+            "a\x00b",
+            "a\u200bb",
+            "e\u0301",
+            123,
+            None,
+            "x" * 257,
+        ):
+            with self.assertRaises(ValueError):
+                tool_broker.strict_printable_str(bad, "field")
+
+        self.assertEqual(
+            tool_broker.strict_loopback_http_url("http://127.0.0.1:11434/"),
+            "http://127.0.0.1:11434",
+        )
+        self.assertEqual(
+            tool_broker.strict_loopback_http_url("http://localhost:11434"),
+            "http://localhost:11434",
+        )
+        self.assertEqual(
+            tool_broker.strict_loopback_http_url("http://[::1]:11434"),
+            "http://[::1]:11434",
+        )
+        for bad_url in (
+            None,
+            123,
+            "",
+            "http://127.0.0.1:11434\r\n",
+            "http://127.0.0.1:11434\t",
+            " http://127.0.0.1:11434",
+            "http://127.0.0.1:11434 /",
+            "http://@127.0.0.1:11434",
+            "http://:@127.0.0.1:11434",
+            "http://127.0.0.1:11434?",
+            "http://127.0.0.1:11434#",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:65536",
+            "http://127.0.0.1:abc",
+            "http://127.0.0.1:",
+            "https://127.0.0.1:11434",
+            "http://example.com:11434",
+            "http://127.0.0.1:11434/api",
+        ):
+            with self.assertRaises(ValueError):
+                tool_broker.strict_loopback_http_url(bad_url)
+
 
 class RunnerTests(unittest.TestCase):
     def setUp(self):

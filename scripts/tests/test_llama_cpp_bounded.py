@@ -201,6 +201,22 @@ class BoundedTests(unittest.TestCase):
                 device_placement="confidential_gpu",
             )
 
+    def test_validate_tee_profile_rejects_invalid_tcb_version(self):
+        base_profile = {"platform": "amd-sev-snp", "measurement_pcr": "b" * 64}
+        for bad_tcb in (
+            "",
+            "   ",
+            " amd-sev-snp-1.0",
+            "amd\n1.0",
+            "amd\x001.0",
+            "e\u0301",
+            None,
+            123,
+            "x" * 257,
+        ):
+            with self.assertRaises(ValueError):
+                adapter.validate_tee_profile({**base_profile, "tcb_version": bad_tcb})
+
 
 if __name__ == "__main__":
     unittest.main()
