@@ -10,6 +10,7 @@ use arkhe_p2p_guard::{
 };
 use arkhe_spice::{InferenceChain, InferenceStepNode};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,28 @@ use tokio::sync::Semaphore;
 
 /// Alias de compatibilidade para erros de armazenamento local de chunks do OmniNode.
 pub type StorageError = ChunkStorageError;
+
+/// Modo de imposição criptográfica P4 (`XChaCha20-Poly1305` + `BLAKE3-256`) no armazenamento
+/// local de chunks do OmniNode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum P4StorageMode {
+    /// Modo padrão *fail-closed*: toda escrita e leitura de chunk exige envelope AEAD
+    /// `XChaCha20-Poly1305` válido e integridade `BLAKE3-256`.
+    #[default]
+    StrictAead,
+    /// Opt-out explícito auditável (`--allow-unencrypted-chunks`) destinado exclusivamente
+    /// a janelas de migração de bancos SQLite legados; sinalizado em `/healthz`.
+    LegacyUnencryptedOptOut,
+}
+
+impl P4StorageMode {
+    /// Retorna `true` quando o armazenamento opera em modo P4 AEAD estrito (`StrictAead`).
+    #[must_use]
+    pub const fn is_strict_aead(self) -> bool {
+        matches!(self, Self::StrictAead)
+    }
+}
 
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 const ROUTER_STATE_SCHEMA_VERSION: i64 = 1;

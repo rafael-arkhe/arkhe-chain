@@ -14,6 +14,7 @@ use arkhe_inference_router::{
     verify_prepared_async, AttestationProof, RoutedInferenceEnvelope, RouterPersistedState,
     RoutingError, SemanticInferenceRouter,
 };
+use arkhe_p2p::p4_storage::EncryptedStorageEnvelope;
 use arkhe_p2p_guard::{
     BroadcastRevocationBroadcaster, DenyAllQuarantineStore, GuardAdmissionPolicy, P2pGuardPolicy,
     PeerAdmissionPolicy, PeerQuarantineManager, QuarantineDecision, QuarantineError,
@@ -436,6 +437,14 @@ pub enum OmniNodeRequest {
         #[serde(default)]
         now_unix: Option<u64>,
     },
+    /// Valida e persiste um chunk cifrado P4 (`EncryptedStorageEnvelope` + `ciphertext`) no armazenamento local (`I-07` / `I-08`).
+    PutEncryptedChunk {
+        cid: String,
+        envelope: EncryptedStorageEnvelope,
+        ciphertext: Vec<u8>,
+    },
+    /// Recupera e valida *fail-closed* um chunk cifrado P4 persistido pelo seu `cid` (`I-07` / `I-08`).
+    GetEncryptedChunk { cid: String },
 }
 
 /// Respostas retornadas pelo servidor TCP assíncrono do `omninode`.
@@ -471,6 +480,15 @@ pub enum OmniNodeResponse {
     },
     JobStopped {
         record: JobRecord,
+    },
+    EncryptedChunkStored {
+        cid: String,
+        ciphertext_blake3: String,
+    },
+    EncryptedChunk {
+        cid: String,
+        envelope: EncryptedStorageEnvelope,
+        ciphertext: Vec<u8>,
     },
     Error {
         message: String,
@@ -951,6 +969,8 @@ impl OmniNodeServer {
             OmniNodeRequest::RequestJobHalt { .. } => "request_job_halt",
             OmniNodeRequest::AckJobHalt { .. } => "ack_job_halt",
             OmniNodeRequest::ConfirmJobStopped { .. } => "confirm_job_stopped",
+            OmniNodeRequest::PutEncryptedChunk { .. } => "put_encrypted_chunk",
+            OmniNodeRequest::GetEncryptedChunk { .. } => "get_encrypted_chunk",
         };
         let response = self.handle_request_inner(request).await;
         Self::record_omninode_metrics(
@@ -1354,6 +1374,12 @@ impl OmniNodeServer {
                     },
                 }
             }
+            OmniNodeRequest::PutEncryptedChunk { .. }
+            | OmniNodeRequest::GetEncryptedChunk { .. } => OmniNodeResponse::Error {
+                message:
+                    "FAIL_CLOSED: manipulador P4 de chunks cifrados ainda não ativado neste commit de interface"
+                        .to_string(),
+            },
         }
     }
 

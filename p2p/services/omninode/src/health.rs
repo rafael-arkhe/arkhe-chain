@@ -6,6 +6,7 @@ use crate::privacy_overlay::{OverlayProbe, PrivacyMode, PrivacyOverlayPolicy};
 use crate::server::OmniNodeServer;
 use arkhe_health::heartbeat::{HeartbeatCheck, HeartbeatLease};
 use arkhe_health::{AsyncHealthCheck, ComponentStatus, HealthRegistry, SyncHealthCheck};
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -18,6 +19,16 @@ pub const DEFAULT_HEARTBEAT_MAX_AGE: Duration = Duration::from_secs(15);
 
 /// Timeout explícito aplicado à sonda assíncrona de saúde do `chunk_storage`.
 pub const DEFAULT_STORAGE_HEALTH_TIMEOUT: Duration = arkhe_health::DEFAULT_CHECK_TIMEOUT;
+
+/// Snapshot de vivacidade (`/healthz`) exposto pelo `omninode`, incluindo o indicador
+/// auditável `p4_strict_aead` de imposição AEAD P4 no armazenamento de chunks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmniNodeHealthSnapshot {
+    pub service: String,
+    pub status: String,
+    pub alive: bool,
+    pub p4_strict_aead: bool,
+}
 
 /// Monitor de saúde e prontidão do `omninode` apoiado por [`HealthRegistry`] e [`HeartbeatLease`].
 #[derive(Clone)]
