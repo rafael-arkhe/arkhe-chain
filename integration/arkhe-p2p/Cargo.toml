@@ -29,7 +29,7 @@ url = "2"
 # Hashtree CHK (AES-256-GCM, HKDF-SHA256) and nhash (bech32) decoding.
 aes-gcm = "=0.10.3"
 hkdf = "0.12"
-bech32 = "0.11"
+bech32 = "0.12"
 arkhe-openclaw.workspace = true
 arkhe-telemetry.workspace = true
 
