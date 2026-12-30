@@ -31,9 +31,7 @@ fn generic_claim_without_entity_passes() {
         text: "the capital city is large",
         evidence_id: "e1",
     }];
-    let v = OverlapVerifier {
-        min_keyword_overlap: 0.5,
-    };
+    let v = OverlapVerifier::with_min_overlap(0.5).expect("valid overlap threshold");
     assert!(v.verify(&claims, &evidence).is_ok());
 }
 
@@ -494,8 +492,9 @@ fn nli_default_pinned_multi_evidence_batch_parity_and_unknown_evidence_rejection
 
 #[test]
 fn nli_score_pair_and_batch_verify_bit_exact_parity_with_repeated_evidence() {
-    let mut strict_nli = NliEntailmentVerifier::default_pinned();
-    strict_nli.min_entailment_score = 0.999_999;
+    let strict_nli = NliEntailmentVerifier::default_pinned()
+        .with_min_entailment(0.999_999)
+        .expect("valid strict entailment threshold");
 
     let default_nli = NliEntailmentVerifier::default_pinned();
 
@@ -556,8 +555,9 @@ fn nli_score_pair_and_batch_verify_bit_exact_parity_with_repeated_evidence() {
         // para garantir que o caminho em lote usa a entrada em cache de evidence_id.
         let mut batch = Vec::new();
         if idx > 0 {
-            let mut warm_nli = NliEntailmentVerifier::default_pinned();
-            warm_nli.min_entailment_score = expected.entailment + 1e-12;
+            let warm_nli = NliEntailmentVerifier::default_pinned()
+                .with_min_entailment(expected.entailment + 1e-12)
+                .expect("valid warm entailment threshold");
             // Se a claim anterior tiver entailment maior que a alvo, ela passa e aquece o cache.
             let prev = passing_claims[0];
             let prev_chunk = evidence
@@ -567,7 +567,7 @@ fn nli_score_pair_and_batch_verify_bit_exact_parity_with_repeated_evidence() {
             let prev_score = warm_nli
                 .score_pair(prev_chunk.text, prev.text)
                 .expect("prev score");
-            if prev_score.entailment >= warm_nli.min_entailment_score {
+            if prev_score.entailment >= warm_nli.min_entailment_score().get() {
                 batch.push(prev);
             }
             batch.push(*claim);

@@ -696,7 +696,7 @@ pub struct NliEntailmentVerifier {
     prefilter: OverlapVerifier,
     graph: OnnxGraph,
     model_digest: String,
-    pub min_entailment_score: f64,
+    min_entailment_score: UnitThreshold,
 }
 
 impl NliEntailmentVerifier {
@@ -731,7 +731,7 @@ impl NliEntailmentVerifier {
             prefilter: OverlapVerifier::default(),
             graph,
             model_digest: actual,
-            min_entailment_score: 0.60,
+            min_entailment_score: UnitThreshold::from_valid_const(0.60),
         })
     }
 
@@ -748,9 +748,13 @@ impl NliEntailmentVerifier {
 
     /// Retorna uma instância com limiar mínimo de entailment validado em `[0.0, 1.0]`.
     pub fn with_min_entailment(mut self, min_entailment_score: f64) -> Result<Self, CitationError> {
-        let validated = UnitThreshold::try_new(min_entailment_score)?;
-        self.min_entailment_score = validated.get();
+        self.min_entailment_score = UnitThreshold::try_new(min_entailment_score)?;
         Ok(self)
+    }
+
+    /// Retorna o limiar mínimo de entailment validado.
+    pub const fn min_entailment_score(&self) -> UnitThreshold {
+        self.min_entailment_score
     }
 
     pub(super) fn score_pair_analyzed(
@@ -830,7 +834,10 @@ impl CitationVerifier for NliEntailmentVerifier {
                     contradiction_score: 0.0,
                 })?;
 
-            if score.label != NliLabel::Entailment || score.entailment < self.min_entailment_score {
+            if score.label != NliLabel::Entailment
+                || !score.entailment.is_finite()
+                || score.entailment < self.min_entailment_score.get()
+            {
                 return Err(CitationError::SemanticContradiction {
                     claim: claim.text.to_string(),
                     chunk: chunk.id.to_string(),

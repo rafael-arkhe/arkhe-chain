@@ -75,6 +75,11 @@ impl UnitThreshold {
     pub const fn get(self) -> f64 {
         self.0
     }
+
+    /// Construtor interno `const` para constantes pré-validadas em `[0.0, 1.0]`.
+    pub(crate) const fn from_valid_const(value: f64) -> Self {
+        Self(value)
+    }
 }
 
 impl NliScore {
@@ -201,13 +206,13 @@ pub trait CitationVerifier: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub struct OverlapVerifier {
-    pub min_keyword_overlap: f64,
+    min_keyword_overlap: UnitThreshold,
 }
 
 impl Default for OverlapVerifier {
     fn default() -> Self {
         Self {
-            min_keyword_overlap: 0.5,
+            min_keyword_overlap: UnitThreshold::from_valid_const(0.5),
         }
     }
 }
@@ -215,15 +220,14 @@ impl Default for OverlapVerifier {
 impl OverlapVerifier {
     /// Constrói um `OverlapVerifier` com limiar mínimo validado em `[0.0, 1.0]`.
     pub fn with_min_overlap(min_keyword_overlap: f64) -> Result<Self, CitationError> {
-        let validated = UnitThreshold::try_new(min_keyword_overlap)?;
         Ok(Self {
-            min_keyword_overlap: validated.get(),
+            min_keyword_overlap: UnitThreshold::try_new(min_keyword_overlap)?,
         })
     }
 
     /// Retorna o limiar mínimo de sobreposição de palavras-chave validado.
-    pub fn min_keyword_overlap(&self) -> Result<UnitThreshold, CitationError> {
-        UnitThreshold::try_new(self.min_keyword_overlap)
+    pub const fn min_keyword_overlap(&self) -> UnitThreshold {
+        self.min_keyword_overlap
     }
 }
 
@@ -677,7 +681,7 @@ impl OverlapVerifier {
 
         // 4. Keyword overlap for generic claims.
         let score = keyword_overlap_from_analyzed(claim_analyzed, chunk_analyzed);
-        if score < self.min_keyword_overlap {
+        if !score.is_finite() || score < self.min_keyword_overlap.get() {
             return Err(CitationError::InsufficientSupport {
                 claim: claim.text.to_string(),
                 score,
