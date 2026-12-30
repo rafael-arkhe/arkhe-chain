@@ -137,6 +137,32 @@ jobs:
       - name: Run arkhe-learn-slice structural attestation unit tests (arkhe_native-independent)
         run: python -m unittest work/arkhe-learn-slice/test_attest.py -v
 
+  reality-compiler-tests:
+    name: Reality Compiler Stdlib-Only Test Suite (Python 3.12)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned pytest
+        run: python -m pip install --no-cache-dir pytest==9.2.0
+
+      - name: Run Reality Compiler stdlib-only test suite
+        run: PYTHONPATH=python pytest -v python/reality_compiler/tests
+
+      - name: Run Reality IR Core RC-T001..T006 tests without cryptography
+        run: PYTHONPATH=cognition/arkhe-runtime pytest -v cognition/arkhe-runtime/tests/test_reality_ir_core_rc_t001_t006.py
+
   uv-workspace-and-native:
     name: Unified uv Workspace, arkhe-native PyO3 & Integrated Tests
     needs: changes
