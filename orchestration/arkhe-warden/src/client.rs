@@ -2,12 +2,13 @@
 
 use crate::protocol::{
     decode_warden_line, encode_warden_line, CheckGrantRequest, GrantCheckDecision, KillHookOutcome,
-    OutcomeReportRecord, RevokedGrantRecord, SignedWardenOrder, WardenClient, WardenCommand,
-    WardenError, WardenHaltState, WardenResponse, CODE_FUTURE_ORDER_TIMESTAMP,
+    OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, SignedWardenOrder, WardenClient,
+    WardenCommand, WardenError, WardenHaltState, WardenResponse, CODE_FUTURE_ORDER_TIMESTAMP,
     CODE_INVALID_ORDER_PAYLOAD, CODE_INVALID_ORDER_SIGNATURE, CODE_NON_OPERATOR_AUTHORITY_REQUIRED,
     CODE_OPERATOR_REQUIRED, CODE_REPLAYED_ORDER, CODE_STALE_ORDER, CODE_UNAUTHORIZED_ISSUER,
-    CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID, CODE_WORKER_CANNOT_REPORT_UNKNOWN,
-    CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
+    CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID, CODE_UNTRUSTED_OUTCOME_ORIGIN,
+    CODE_WORKER_CANNOT_REPORT_UNKNOWN, CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_WARDEN_IPC_TIMEOUT,
+    MAX_WARDEN_IPC_LINE_BYTES,
 };
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
@@ -117,6 +118,10 @@ impl UnixSocketWardenClient {
                 uid: resp.peer_uid.unwrap_or(u32::MAX),
             },
             CODE_WORKER_CANNOT_REPORT_UNKNOWN => WardenError::WorkerCannotReportUnknown,
+            CODE_UNTRUSTED_OUTCOME_ORIGIN => WardenError::UntrustedOutcomeOrigin {
+                peer_role: None,
+                claimed_origin: OutcomeOrigin::Warden,
+            },
             CODE_ZOMBIE_BOUND_EXCEEDED => WardenError::ZombieBoundExceeded {
                 age_ms: Self::parse_u64_field(&msg, "age_ms="),
                 bound_ms: Self::parse_u64_field(&msg, "bound_ms="),
@@ -224,6 +229,7 @@ impl WardenClient for UnixSocketWardenClient {
                 order_id: order_id.to_owned(),
                 target_address: target_address.to_owned(),
                 outcome,
+                origin: None,
                 detail: detail.to_owned(),
             })
             .await?;
@@ -233,6 +239,16 @@ impl WardenClient for UnixSocketWardenClient {
         resp.outcome_report.ok_or_else(|| {
             WardenError::Protocol("resposta W4 sem campo outcome_report (fail-closed)".into())
         })
+    }
+
+    async fn check_zombie_bounds(&self) -> Result<usize, WardenError> {
+        let resp = self
+            .send_command(&WardenCommand::CheckZombieBounds {})
+            .await?;
+        if !resp.ok {
+            return Err(Self::map_response_error(&resp));
+        }
+        Ok(0)
     }
 
     async fn check_zombie_bound(
