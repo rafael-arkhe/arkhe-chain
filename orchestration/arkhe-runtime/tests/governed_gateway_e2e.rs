@@ -555,3 +555,394 @@ async fn governed_gateway_blocks_external_effect_on_warden_deny_or_missing_causa
     let _ = warden_tx.send(true);
     warden_task.await.unwrap().unwrap();
 }
+
+#[cfg(feature = "sqlite-dispatch")]
+#[tokio::test]
+async fn governed_execute_rejects_forged_context_ref_in_mounted_production_router() {
+    use arkhe_runtime::{
+        governed_executor::{
+            AllowlistedCapabilitiesConfig, AllowlistedCapabilityEntry, CapabilityTarget,
+        },
+        governed_gateway::{
+            build_mounted_router_with_options, GovernedMountConfig, GovernedSigningKeysConfig,
+            GovernedTrustStoreConfig, KillSwitchToggleRequest, TrustAnchorEntry,
+        },
+        policy::TrustStoreLoadOptions,
+    };
+    use axum::routing::post;
+    use axum::Router;
+
+    let dir = TestTempDir::new("mounted-forged-causal");
+    let uid = current_uid();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    // 1. Sobe daemon real `arkhe-warden` em modo Open para garantir que a rejeição
+    //    venha estritamente da verificação causal fail-closed (e não de WARDEN_UNAVAILABLE).
+    let warden_db = dir.path().join("warden.sqlite");
+    let warden_sock = dir.path().join("warden.sock");
+    let warden_policy = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
+    let warden_engine = Arc::new(
+        WardenEngine::open_with_mode(&warden_db, warden_policy, InitialWardenMode::Open).unwrap(),
+    );
+    let (warden_tx, warden_rx) = watch::channel(false);
+    let warden_sock_clone = warden_sock.clone();
+    let warden_task = tokio::spawn(async move {
+        serve_warden_unix_socket(&warden_sock_clone, warden_engine, warden_rx).await
+    });
+    wait_for_socket(&warden_sock).await;
+
+    // 2. Sobe webhook local real para contar qualquer execução indevida do efeito externo.
+    let webhook_hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_handler = Arc::clone(&webhook_hits);
+    let webhook_app = Router::new().route(
+        "/hook",
+        post(move || {
+            let hits = Arc::clone(&hits_for_handler);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let webhook_url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let webhook_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, webhook_app).await;
+    });
+
+    // 3. Escreve arquivos de configuração de produção com Trust Registry v2 fresco.
+    let operator_signer = SigningKey::from_bytes(&[55; 32]);
+    let trust_cfg = GovernedTrustStoreConfig {
+        revocation_epoch: Some(2),
+        min_revocation_epoch: Some(2),
+        snapshot_ttl_seconds: Some(300),
+        snapshot_fetched_at: Some(now - 5),
+        policy_trust: vec![TrustAnchorEntry {
+            key_id: POLICY_KEY_ID.into(),
+            public_key_hex: hex::encode(policy_signer().verifying_key().to_bytes()),
+        }],
+        reviewer_trust: vec![TrustAnchorEntry {
+            key_id: REVIEWER_KEY_ID.into(),
+            public_key_hex: hex::encode(reviewer_signer().verifying_key().to_bytes()),
+        }],
+        operator_trust: vec![TrustAnchorEntry {
+            key_id: "e2e-operator-key".into(),
+            public_key_hex: hex::encode(operator_signer.verifying_key().to_bytes()),
+        }],
+        ..Default::default()
+    };
+    let trust_path = dir.path().join("trust_store.json");
+    std::fs::write(&trust_path, serde_json::to_vec_pretty(&trust_cfg).unwrap()).unwrap();
+
+    let keys_cfg = GovernedSigningKeysConfig {
+        receipt_key_id: RECEIPT_KEY_ID.into(),
+        receipt_signing_key_hex: hex::encode(receipt_signer().to_bytes()),
+        checkpoint_key_id: CHECKPOINT_KEY_ID.into(),
+        checkpoint_signing_key_hex: hex::encode(checkpoint_signer().to_bytes()),
+    };
+    let keys_path = dir.path().join("signing_keys.json");
+    std::fs::write(&keys_path, serde_json::to_vec_pretty(&keys_cfg).unwrap()).unwrap();
+
+    let caps_cfg = AllowlistedCapabilitiesConfig {
+        capabilities: vec![AllowlistedCapabilityEntry {
+            intent_type: WorkIntentType::DraftDocument,
+            target: CapabilityTarget::HttpWebhook {
+                url: webhook_url,
+                authorization_header: None,
+                timeout_ms: 2_000,
+            },
+        }],
+    };
+    let caps_path = dir.path().join("capabilities.json");
+    std::fs::write(&caps_path, serde_json::to_vec_pretty(&caps_cfg).unwrap()).unwrap();
+
+    let cfg = GovernedMountConfig {
+        activation_db_path: dir.path().join("activation.sqlite"),
+        dispatch_db_path: dir.path().join("dispatch.sqlite"),
+        trust_store_path: trust_path,
+        signing_keys_path: keys_path,
+        capabilities_path: Some(caps_path),
+        token: TOKEN.into(),
+        actor: ACTOR.into(),
+        operator_token: TOKEN.into(),
+        operator_id: "operator:e2e-1".into(),
+    };
+
+    // 4. Monta o router de produção via `build_mounted_router_with_options` com `EvidenceReader` vazio e `WardenClient` explícito.
+    let worm = Arc::new(InMemoryEvidenceStore::default());
+    let warden_client: Arc<dyn WardenClient> = Arc::new(UnixSocketWardenClient::new(
+        warden_sock,
+        Duration::from_secs(2),
+    ));
+    let prod_opts = TrustStoreLoadOptions::production(now)
+        .with_min_revocation_epoch(2)
+        .with_snapshot_ttl_seconds(300);
+    let (state, app) = build_mounted_router_with_options(
+        &cfg,
+        Some(worm.clone()),
+        worm.clone(),
+        warden_client,
+        prod_opts,
+    )
+    .expect("build_mounted_router_with_options deve montar router de produção");
+
+    // 5. Desativa kill switch e ativa política válida permitindo DraftDocument.
+    let (ks_status, ks_body) = post_json(
+        &app,
+        "/v1/governed/admin/kill-switch/disengage",
+        &KillSwitchToggleRequest {
+            reason: "e2e-mounted-causal-check".into(),
+        },
+    )
+    .await;
+    assert_eq!(ks_status, StatusCode::OK, "disengage falhou: {ks_body}");
+
+    let doc = ActivePolicyDocument {
+        schema: ACTIVE_POLICY_SCHEMA.into(),
+        allowed_intents: vec![WorkIntentType::DraftDocument],
+        review_required_intents: vec![],
+    };
+    let candidate_bytes = doc.to_bytes().unwrap();
+    let proposal = Proposal {
+        schema: PROPOSAL_SCHEMA.into(),
+        proposal_id: "02".repeat(16),
+        agent_id: AGENT_ID.into(),
+        previous_candidate_digest: None,
+        target_kind: TargetKind::Policy,
+        candidate_digest: candidate_digest(&candidate_bytes),
+        context_digest: format!("blake3:{}", "ab".repeat(32)),
+        scope: "engineering".into(),
+    };
+    let bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: POLICY_ID.into(),
+            statements: serde_json::to_value(&proposal).unwrap(),
+        },
+        1,
+        1,
+        "arkhe-founder",
+        POLICY_KEY_ID,
+        now - 60,
+        now + 3600,
+        &policy_signer(),
+    );
+    let (act_status, act_body) = post_json(
+        &app,
+        "/v1/policies/activate",
+        &ActivatePolicyRequest {
+            bundle,
+            candidate_bytes_hex: hex::encode(&candidate_bytes),
+        },
+    )
+    .await;
+    assert_eq!(act_status, StatusCode::OK, "ativação falhou: {act_body}");
+
+    // 6. Envia `context_refs_hex` com hash sintético inexistente ("00..00") e asserta 403 MISSING_CAUSAL_PROOF + 0 execuções.
+    let (status, body) = post_json(
+        &app,
+        "/v1/governed/execute",
+        &GovernedExecuteRequest {
+            policy_id: POLICY_ID.into(),
+            intent_type: WorkIntentType::DraftDocument,
+            target_hex: "bb".repeat(32),
+            request_key: "req-forged-causal-mounted".into(),
+            claimed_created_at: now,
+            action_input_hex: hex::encode(b"forged-payload"),
+            context_refs_hex: vec!["00".repeat(32)],
+            approval: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "hash causal forjado em router montado de produção deve retornar 403 FORBIDDEN: {body}"
+    );
+    assert_eq!(body["code"], "MISSING_CAUSAL_PROOF");
+    assert_eq!(body["decision"], "DENIED");
+    assert_eq!(
+        webhook_hits.load(Ordering::SeqCst),
+        0,
+        "efeito externo não pode executar quando prova causal é forjada"
+    );
+
+    state.shutdown().await;
+    webhook_task.abort();
+    let _ = warden_tx.send(true);
+    warden_task.await.unwrap().unwrap();
+}
+
+#[cfg(feature = "sqlite-dispatch")]
+#[tokio::test]
+async fn reconcile_dispatch_records_non_empty_causal_parents_in_mirror_envelope() {
+    use arkhe_governance::DevPolicyResolver;
+    use arkhe_runtime::authenticated_dispatch;
+    use arkhe_runtime::governed_executor::{
+        AllowlistedCapabilitiesConfig, AllowlistedCapabilityExecutor,
+    };
+    use arkhe_runtime::governed_gateway::{
+        ReconcileUncertainRequest, ReconciliationVerdictOutcome, SignedReconciliationVerdict,
+        DISPATCH_RECONCILIATION_SCHEMA,
+    };
+
+    #[derive(Default)]
+    struct RecordingStore {
+        envelopes: Mutex<Vec<EvidenceEnvelope>>,
+    }
+
+    #[async_trait]
+    impl EvidenceCommitter for RecordingStore {
+        async fn append_verified(&self, envelope: EvidenceEnvelope) -> Result<Digest32, String> {
+            let hash = envelope.record_hash;
+            self.envelopes.lock().unwrap().push(envelope);
+            Ok(hash)
+        }
+    }
+
+    #[async_trait]
+    impl EvidenceReader for RecordingStore {
+        async fn get(&self, record_hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
+            Ok(self
+                .envelopes
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|env| env.record_hash == record_hash)
+                .cloned())
+        }
+    }
+
+    let dir = TestTempDir::new("reconcile-causal-parents");
+
+    let store_mirror = Arc::new(RecordingStore::default());
+    let operator_signer = SigningKey::from_bytes(&[77; 32]);
+    let broker_ctx = arkhe_verify_core::policy::Context {
+        policy: arkhe_verify_core::policy::Policy {
+            policy_id: "reconcile-e2e".into(),
+            max_amount_cents: 0,
+            allowed: std::collections::BTreeSet::new(),
+        },
+        principal_keys: BTreeMap::new(),
+        worker_keys: BTreeMap::new(),
+        audience: "reconcile-e2e".into(),
+        now: 0,
+    };
+    let mut broker = authenticated_dispatch::open(
+        DevPolicyResolver,
+        broker_ctx,
+        &dir.path().join("dispatch.sqlite"),
+        AllowlistedCapabilityExecutor::new(AllowlistedCapabilitiesConfig::default()).unwrap(),
+    )
+    .unwrap();
+
+    // Reserva um despacho durável no SqliteDispatchJournal sem completá-lo -> estado UNCERTAIN.
+    let op_digest = Digest32::blake3(b"TEST:RECONCILE:OP\0", b"uncertain-op-001");
+    let binding = Digest32::blake3(b"TEST:RECONCILE:BINDING\0", b"uncertain-op-001");
+    let operator = arkhe_kernel::broker_sqlite::AuthenticatedOperator::from_verified_boundary(
+        "operator:e2e-reconcile",
+    )
+    .unwrap();
+    broker
+        .disengage_global_kill_switch_as(&operator, "reconcile-causal-test", 1)
+        .unwrap();
+    broker.reserve_dispatch(ACTOR, op_digest, binding).unwrap();
+
+    let act_store =
+        SqliteActivationStore::open(&dir.path().join("activation.sqlite"), BUSY_TIMEOUT_MS)
+            .unwrap();
+    let unused_warden: Arc<dyn WardenClient> = Arc::new(UnixSocketWardenClient::new(
+        dir.path().join("unused-warden.sock"),
+        Duration::from_millis(200),
+    ));
+    let state = Arc::new(
+        GovernedGatewayState::new(
+            act_store,
+            TOKEN,
+            ACTOR,
+            trust_store(POLICY_KEY_ID, &policy_signer()),
+            trust_store(REVIEWER_KEY_ID, &reviewer_signer()),
+            RECEIPT_KEY_ID,
+            receipt_signer(),
+            CHECKPOINT_KEY_ID,
+            checkpoint_signer(),
+            Arc::new(|| NOW),
+            Arc::new(|_intent, _input| Err("simulated upstream timeout".into())),
+            store_mirror.clone(),
+            unused_warden,
+        )
+        .with_operator_trust(trust_store("e2e-operator-key", &operator_signer))
+        .with_operator_credentials(TOKEN, "operator:e2e-reconcile")
+        .with_dispatch_broker(broker)
+        .with_evidence_mirror(store_mirror.clone()),
+    );
+    let app = router(Arc::clone(&state));
+
+    // Lista despachos UNCERTAIN e executa reconciliação assinada pelo operador via HTTP.
+    let list_req = Request::builder()
+        .method("GET")
+        .uri("/v1/governed/admin/reconciliations/uncertain")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let list_resp = app.clone().oneshot(list_req).await.unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_bytes = to_bytes(list_resp.into_body(), 1_048_576).await.unwrap();
+    let list_json: Value = serde_json::from_slice(&list_bytes).unwrap();
+    let rows = list_json["uncertain"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let op_hex = rows[0]["operation_hex"].as_str().unwrap().to_string();
+    let binding_hex = rows[0]["binding_hex"].as_str().unwrap().to_string();
+    let caller = rows[0]["caller"].as_str().unwrap().to_string();
+    assert_eq!(op_hex, op_digest.to_hex());
+
+    let mut verdict = SignedReconciliationVerdict {
+        schema: DISPATCH_RECONCILIATION_SCHEMA.into(),
+        caller,
+        operation_hex: op_hex,
+        binding_hex,
+        outcome: ReconciliationVerdictOutcome::Completed {
+            external_reference: "ext-reconcile-001".into(),
+            output_hex: hex::encode(b"reconciled-output"),
+        },
+        reconciled_at: NOW + 10,
+        operator_key_id: "e2e-operator-key".into(),
+        signature_hex: String::new(),
+    };
+    verdict.sign(&operator_signer);
+
+    let (rec_status, rec_body) = post_json(
+        &app,
+        "/v1/governed/admin/reconciliations/resolve",
+        &ReconcileUncertainRequest { verdict },
+    )
+    .await;
+    assert_eq!(
+        rec_status,
+        StatusCode::OK,
+        "reconciliação falhou: {rec_body}"
+    );
+    assert_eq!(rec_body["decision"], "RECONCILED");
+
+    // Asserta que o EvidenceEnvelope `governed-dispatch-reconciliation` contém `causal_parents`
+    // não-vazio apontando para a operação incerta original.
+    let envelopes = store_mirror.envelopes.lock().unwrap();
+    let rec_env = envelopes
+        .iter()
+        .find(|env| env.kind == "governed-dispatch-reconciliation")
+        .expect("EvidenceEnvelope governed-dispatch-reconciliation deve ser espelhado");
+    assert!(
+        !rec_env.causal_parents.is_empty(),
+        "causal_parents do envelope de reconciliação não pode estar vazio"
+    );
+    assert_eq!(
+        rec_env.causal_parents,
+        vec![op_digest],
+        "causal_parents deve apontar para o digest da operação incerta original"
+    );
+    assert_eq!(rec_env.subject, op_digest);
+
+    state.shutdown().await;
+}

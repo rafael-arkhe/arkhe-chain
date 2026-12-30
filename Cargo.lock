@@ -1779,10 +1779,12 @@ dependencies = [
 name = "arkhe-pix-bcb"
 version = "0.1.0"
 dependencies = [
+ "arkhe-verify-core",
  "base64 0.22.1",
  "blake3",
  "ed25519-dalek",
  "hex",
+ "httparse",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -1850,6 +1852,7 @@ dependencies = [
  "anyhow",
  "arkhe-pix-bcb",
  "arkhe-pix-bcb-native",
+ "arkhe-verify-core",
  "base64 0.22.1",
  "clap",
  "const-oid 0.9.6",

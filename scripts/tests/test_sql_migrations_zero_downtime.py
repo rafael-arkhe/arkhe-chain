@@ -620,6 +620,8 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
                 linter.RULE_REPEATING_COLUMN_GROUP,
                 linter.RULE_POLYMORPHIC_ASSOCIATION_FORBIDDEN,
                 linter.RULE_UNCONSTRAINED_POLYMORPHIC_REF,
+                linter.RULE_TIMESTAMP_WITHOUT_TZ,
+                linter.RULE_FK_MISSING_ON_DELETE,
             }
         )
         self.assertEqual(linter.KNOWN_RULES, expected_rules)
@@ -1371,7 +1373,7 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         );
 
         CREATE TABLE catalog_item_tags (
-            item_id uuid NOT NULL REFERENCES catalog_items(id),
+            item_id uuid NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
             tag text NOT NULL,
             PRIMARY KEY (item_id, tag)
         );
@@ -1495,8 +1497,8 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
 
         CREATE TABLE payment_allocations (
             id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
-            order_id uuid REFERENCES orders(id),
-            invoice_id uuid REFERENCES invoices(id),
+            order_id uuid REFERENCES orders(id) ON DELETE RESTRICT,
+            invoice_id uuid REFERENCES invoices(id) ON DELETE RESTRICT,
             CHECK (num_nonnulls(order_id, invoice_id) = 1)
         );
         """
@@ -2628,6 +2630,147 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
         self.assertEqual(
             linter.lint_migration_text(
                 "storage/sql/migrations/20261229000112_opt_out_polymorphic.sql",
+                opt_out_sql,
+            ),
+            [],
+        )
+
+    def test_rejects_timestamp_without_tz_and_fk_missing_on_delete(self) -> None:
+        # 1. Contrato no enum fechado KNOWN_RULES.
+        self.assertEqual(linter.RULE_TIMESTAMP_WITHOUT_TZ, "TIMESTAMP_WITHOUT_TZ")
+        self.assertEqual(linter.RULE_FK_MISSING_ON_DELETE, "FK_MISSING_ON_DELETE")
+        self.assertIn(linter.RULE_TIMESTAMP_WITHOUT_TZ, linter.KNOWN_RULES)
+        self.assertIn(linter.RULE_FK_MISSING_ON_DELETE, linter.KNOWN_RULES)
+
+        # 2. Rejeita TIMESTAMP / TIMESTAMP(n) / TIMESTAMP WITHOUT TIME ZONE em CREATE TABLE e ALTER TABLE.
+        unsafe_ts_sql = """
+        SET lock_timeout = '5s';
+
+        CREATE TABLE bad_timestamps (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            created_at TIMESTAMP NOT NULL,
+            updated_at TIMESTAMP(6) NOT NULL,
+            deleted_at TIMESTAMP WITHOUT TIME ZONE,
+            archived_at TIMESTAMP(3) WITHOUT TIME ZONE
+        );
+
+        ALTER TABLE bad_timestamps
+            ADD COLUMN IF NOT EXISTS synced_at TIMESTAMP,
+            ADD COLUMN processed_at TIMESTAMP(6) WITHOUT TIME ZONE;
+        """
+        ts_findings = linter.lint_migration_text(
+            "storage/sql/migrations/20261230000100_bad_timestamps.sql",
+            unsafe_ts_sql,
+        )
+        self.assertEqual(
+            [f.rule for f in ts_findings],
+            [linter.RULE_TIMESTAMP_WITHOUT_TZ] * 6,
+        )
+
+        # 3. Aceita TIMESTAMPTZ / TIMESTAMP WITH TIME ZONE / TIMESTAMP(n) WITH TIME ZONE
+        #    e evita falsos positivos em EXTRACT(...), AT TIME ZONE, nome de coluna e literais.
+        safe_ts_sql = """
+        SET lock_timeout = '5s';
+
+        CREATE TABLE good_timestamps (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+            updated_at TIMESTAMPTZ(6) NOT NULL DEFAULT clock_timestamp(),
+            expires_at TIMESTAMP WITH TIME ZONE,
+            settled_at TIMESTAMP(6) WITH TIME ZONE,
+            "timestamp" TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+            note TEXT NOT NULL DEFAULT 'TIMESTAMP WITHOUT TIME ZONE',
+            epoch_secs BIGINT GENERATED ALWAYS AS (
+                EXTRACT(EPOCH FROM created_at AT TIME ZONE 'UTC')
+            ) STORED
+        );
+
+        ALTER TABLE good_timestamps
+            ADD COLUMN IF NOT EXISTS verified_at TIMESTAMPTZ,
+            ADD COLUMN audited_at TIMESTAMP(3) WITH TIME ZONE;
+        """
+        self.assertEqual(
+            linter.lint_migration_text(
+                "storage/sql/migrations/20261230000101_good_timestamps.sql",
+                safe_ts_sql,
+            ),
+            [],
+        )
+
+        # 4. Rejeita REFERENCES tabela(col) sem ON DELETE explícito em CREATE TABLE e ALTER TABLE.
+        unsafe_fk_sql = """
+        SET lock_timeout = '5s';
+
+        CREATE TABLE bad_fks (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            parent_id uuid NOT NULL REFERENCES parents(id),
+            owner_id uuid REFERENCES public.owners(id) ON UPDATE CASCADE,
+            tenant_id uuid NOT NULL,
+            CONSTRAINT fk_bad_tenant FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+        );
+
+        ALTER TABLE bad_fks
+            ADD COLUMN IF NOT EXISTS reviewer_id uuid REFERENCES reviewers(id);
+
+        ALTER TABLE bad_fks
+            ADD CONSTRAINT fk_bad_approver
+            FOREIGN KEY (owner_id) REFERENCES approvers(id) NOT VALID;
+        """
+        fk_findings = linter.lint_migration_text(
+            "storage/sql/migrations/20261230000102_bad_fks.sql",
+            unsafe_fk_sql,
+        )
+        self.assertEqual(
+            [f.rule for f in fk_findings],
+            [linter.RULE_FK_MISSING_ON_DELETE] * 5,
+        )
+
+        # 5. Aceita quando ON DELETE (RESTRICT|NO ACTION|CASCADE|SET NULL|SET DEFAULT) está presente
+        #    e evita falsos positivos em literais de string.
+        safe_fk_sql = """
+        SET lock_timeout = '5s';
+
+        CREATE TABLE good_fks (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            a_id uuid NOT NULL REFERENCES tbl_a(id) ON DELETE RESTRICT,
+            b_id uuid NOT NULL REFERENCES tbl_b(id) ON DELETE NO ACTION,
+            c_id uuid NOT NULL REFERENCES tbl_c(id) ON DELETE CASCADE,
+            d_id uuid REFERENCES tbl_d(id) ON UPDATE CASCADE ON DELETE SET NULL,
+            e_id uuid DEFAULT arkhe_uuidv7() REFERENCES tbl_e(id) ON DELETE SET DEFAULT,
+            doc TEXT DEFAULT 'REFERENCES fake_table(id)',
+            CONSTRAINT fk_good_a FOREIGN KEY (a_id) REFERENCES tbl_a(id) ON DELETE RESTRICT
+        );
+
+        ALTER TABLE good_fks
+            ADD COLUMN IF NOT EXISTS f_id uuid REFERENCES tbl_f(id) ON DELETE CASCADE;
+
+        ALTER TABLE good_fks
+            ADD CONSTRAINT fk_good_b
+            FOREIGN KEY (b_id) REFERENCES public.tbl_b(id) ON DELETE RESTRICT NOT VALID;
+        """
+        self.assertEqual(
+            linter.lint_migration_text(
+                "storage/sql/migrations/20261230000103_good_fks.sql",
+                safe_fk_sql,
+            ),
+            [],
+        )
+
+        # 6. Suporte a opt-out documentado via pragmas -- zero-downtime-allow:.
+        opt_out_sql = """
+        -- zero-downtime-allow: TIMESTAMP_WITHOUT_TZ (compatibilidade com timestamp local fiscal)
+        -- zero-downtime-allow: FK_MISSING_ON_DELETE (política de exclusão gerenciada por trigger legado)
+        SET lock_timeout = '5s';
+
+        CREATE TABLE opt_out_legacy (
+            id uuid PRIMARY KEY DEFAULT arkhe_uuidv7(),
+            local_ts TIMESTAMP NOT NULL,
+            parent_id uuid NOT NULL REFERENCES parents(id)
+        );
+        """
+        self.assertEqual(
+            linter.lint_migration_text(
+                "storage/sql/migrations/20261230000104_opt_out_ts_fk.sql",
                 opt_out_sql,
             ),
             [],

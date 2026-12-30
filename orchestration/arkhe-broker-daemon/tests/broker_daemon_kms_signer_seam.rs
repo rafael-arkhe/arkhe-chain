@@ -315,6 +315,7 @@ fn build_config(
         host_isolation: None,
         warden_socket: None,
         warden_timeout_ms: 1_000,
+        warden_zombie_sweep_interval_ms: 1_000,
         allow_insecure_no_warden_for_tests: true,
     }
 }

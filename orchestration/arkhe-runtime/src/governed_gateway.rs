@@ -2981,6 +2981,14 @@ async fn admin_reconcile_uncertain(
             "http.error.INVALID_OPERATION_HEX",
         )
     })?);
+    if operation == Digest32::ZERO {
+        return Err(governed_error(
+            StatusCode::BAD_REQUEST,
+            locale,
+            "INVALID_OPERATION_HEX",
+            "http.error.INVALID_OPERATION_HEX",
+        ));
+    }
     let binding = Digest32(parse_hex32(&req.verdict.binding_hex).ok_or_else(|| {
         governed_error(
             StatusCode::BAD_REQUEST,

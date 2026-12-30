@@ -27,6 +27,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
 
 const REQUEST_AUTH_DOMAIN: &[u8] = b"arkhe-pix-bcb:gateway-req:v1\0";
 const RESPONSE_AUTH_DOMAIN: &[u8] = b"arkhe-pix-bcb:gateway-resp:v1\0";
@@ -41,6 +42,112 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 256 * 1024;
 pub const DEFAULT_MAX_CLOCK_SKEW_SECS: u64 = 60;
+/// Tamanho máximo padrão do bloco de cabeçalhos HTTP/1.1 aceito pelo gateway.
+pub const DEFAULT_MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+/// Número máximo padrão de cabeçalhos HTTP/1.1 aceitos por mensagem.
+pub const DEFAULT_MAX_HTTP_HEADERS: usize = 64;
+
+/// Limites estruturais aplicados pela camada HTTP/1.1 estrita do gateway Pix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StrictHttpLimits {
+    /// Limite máximo em bytes para a linha inicial e cabeçalhos HTTP/1.1.
+    pub max_header_bytes: usize,
+    /// Número máximo de cabeçalhos HTTP/1.1 permitidos na mensagem.
+    pub max_headers: usize,
+    /// Limite máximo em bytes para o corpo HTTP/1.1 declarado em `Content-Length`.
+    pub max_body_bytes: usize,
+}
+
+impl StrictHttpLimits {
+    /// Cria limites estritos com o teto padrão de cabeçalhos e o limite informado de corpo.
+    pub const fn new(max_body_bytes: usize) -> Self {
+        Self {
+            max_header_bytes: DEFAULT_MAX_HTTP_HEADER_BYTES,
+            max_headers: DEFAULT_MAX_HTTP_HEADERS,
+            max_body_bytes,
+        }
+    }
+}
+
+/// Requisição HTTP/1.1 validada pela camada estrita do gateway Pix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrictHttpRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+/// Resposta HTTP/1.1 validada pela camada estrita do cliente de gateway Pix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrictHttpResponse {
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+/// Erros fail-closed emitidos pela camada HTTP/1.1 estrita.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum StrictHttpError {
+    #[error("unexpected EOF while reading HTTP/1.1 message")]
+    UnexpectedEof,
+    #[error("incomplete HTTP/1.1 headers")]
+    IncompleteHeaders,
+    #[error("HTTP/1.1 headers exceeded maximum size")]
+    HeadersTooLarge,
+    #[error("HTTP/1.1 message exceeded maximum header count")]
+    TooManyHeaders,
+    #[error("malformed HTTP/1.1 message: {0}")]
+    MalformedHttp(String),
+    #[error("unsupported HTTP version (expected HTTP/1.1)")]
+    UnsupportedHttpVersion,
+    #[error("duplicate HTTP/1.1 header: {0}")]
+    DuplicateHeader(String),
+    #[error("Transfer-Encoding is not supported")]
+    UnsupportedTransferEncoding,
+    #[error("missing Content-Length header")]
+    MissingContentLength,
+    #[error("invalid Content-Length header")]
+    InvalidContentLength,
+    #[error("HTTP/1.1 body exceeds maximum allowed size")]
+    BodyTooLarge,
+    #[error("HTTP/1.1 body length does not match Content-Length")]
+    ContentLengthMismatch,
+    #[error("unexpected trailing bytes after HTTP/1.1 body")]
+    TrailingBytes,
+    #[error("HTTP/1.1 I/O error: {0}")]
+    Io(String),
+}
+
+/// Contrato da camada HTTP/1.1 estrita para leitura de requisições e respostas
+/// sem alterar o protocolo wire Ed25519 definido neste módulo.
+pub trait StrictHttpCodec {
+    /// Lê e valida uma requisição HTTP/1.1 estrita a partir de `stream`.
+    fn read_request<S: Read>(
+        &self,
+        stream: &mut S,
+        limits: StrictHttpLimits,
+    ) -> Result<StrictHttpRequest, StrictHttpError>;
+
+    /// Analisa e valida uma resposta HTTP/1.1 estrita a partir de `raw`.
+    fn parse_response(
+        &self,
+        raw: &[u8],
+        limits: StrictHttpLimits,
+    ) -> Result<StrictHttpResponse, StrictHttpError>;
+}
+
+/// Implementação estrita de [`StrictHttpCodec`] baseada em `httparse`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HttparseStrictCodec;
+
+/// Faz parsing JSON estrito F0.1 rejeitando chaves duplicadas em qualquer profundidade
+/// via [`arkhe_verify_core::parse_json_value_no_duplicate_keys`] antes de desserializar `T`.
+pub fn parse_strict_json_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(bytes)
+        .map_err(|err| err.to_string())?;
+    serde_json::from_value(value).map_err(|err| err.to_string())
+}
 
 /// Request sent to the operator-managed signing gateway for CERTPIA HSM signing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,7 +463,12 @@ impl GatewayHttpClient {
         wire.extend_from_slice(&body);
 
         let raw_response = self.exchange(&wire)?;
-        let parsed = parse_http_response(&raw_response, self.config.max_response_bytes)?;
+        let parsed = HttparseStrictCodec
+            .parse_response(
+                &raw_response,
+                StrictHttpLimits::new(self.config.max_response_bytes),
+            )
+            .map_err(|err| BcbError::InvalidGatewayResponse(err.to_string()))?;
 
         let verify_now = Self::current_unix_secs()?;
         verify_gateway_response(
@@ -376,7 +488,7 @@ impl GatewayHttpClient {
             });
         }
 
-        serde_json::from_slice(&parsed.body).map_err(|err| {
+        parse_strict_json_slice(&parsed.body).map_err(|err| {
             BcbError::InvalidGatewayResponse(format!("failed to parse gateway JSON body: {err}"))
         })
     }
@@ -629,8 +741,8 @@ fn write_and_read_bounded<S: Read + Write>(
     stream.write_all(request_bytes).map_err(map_io_error)?;
     stream.flush().map_err(map_io_error)?;
 
-    // Allow up to 16 KiB of HTTP headers plus max_response_bytes of body.
-    let limit = max_response_bytes.saturating_add(16 * 1024);
+    // Allow up to DEFAULT_MAX_HTTP_HEADER_BYTES of HTTP headers plus max_response_bytes of body.
+    let limit = max_response_bytes.saturating_add(DEFAULT_MAX_HTTP_HEADER_BYTES);
     let mut response = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -653,82 +765,201 @@ fn write_and_read_bounded<S: Read + Write>(
     Ok(response)
 }
 
-struct ParsedHttpResponse {
-    status: u16,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
+impl StrictHttpCodec for HttparseStrictCodec {
+    fn read_request<S: Read>(
+        &self,
+        stream: &mut S,
+        limits: StrictHttpLimits,
+    ) -> Result<StrictHttpRequest, StrictHttpError> {
+        if limits.max_header_bytes == 0 || limits.max_headers == 0 {
+            return Err(StrictHttpError::MalformedHttp(
+                "strict HTTP header limits must be non-zero".into(),
+            ));
+        }
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+
+        let (method, path, headers, header_end) = loop {
+            let n = match stream.read(&mut tmp) {
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(StrictHttpError::Io(err.to_string())),
+            };
+            if n == 0 {
+                return Err(StrictHttpError::UnexpectedEof);
+            }
+            buf.extend_from_slice(&tmp[..n]);
+
+            let mut raw_headers = vec![httparse::EMPTY_HEADER; limits.max_headers];
+            let mut req = httparse::Request::new(&mut raw_headers);
+            match req.parse(&buf) {
+                Ok(httparse::Status::Complete(header_end)) => {
+                    if header_end > limits.max_header_bytes {
+                        return Err(StrictHttpError::HeadersTooLarge);
+                    }
+                    if req.version != Some(1) {
+                        return Err(StrictHttpError::UnsupportedHttpVersion);
+                    }
+                    let method = req
+                        .method
+                        .filter(|m| !m.is_empty())
+                        .ok_or_else(|| {
+                            StrictHttpError::MalformedHttp("missing HTTP method".into())
+                        })?
+                        .to_owned();
+                    let path = req
+                        .path
+                        .filter(|p| !p.is_empty() && p.starts_with('/'))
+                        .ok_or_else(|| {
+                            StrictHttpError::MalformedHttp("invalid HTTP request target".into())
+                        })?
+                        .to_owned();
+                    let headers = collect_strict_headers(req.headers)?;
+                    break (method, path, headers, header_end);
+                }
+                Ok(httparse::Status::Partial) => {
+                    if buf.len() > limits.max_header_bytes {
+                        return Err(StrictHttpError::HeadersTooLarge);
+                    }
+                }
+                Err(httparse::Error::TooManyHeaders) => {
+                    return Err(StrictHttpError::TooManyHeaders);
+                }
+                Err(err) => {
+                    return Err(StrictHttpError::MalformedHttp(err.to_string()));
+                }
+            }
+        };
+
+        let content_length = validate_strict_body_headers(&headers, limits.max_body_bytes)?;
+
+        let mut body = buf[header_end..].to_vec();
+        if body.len() > content_length {
+            return Err(StrictHttpError::TrailingBytes);
+        }
+        while body.len() < content_length {
+            let n = match stream.read(&mut tmp) {
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(StrictHttpError::Io(err.to_string())),
+            };
+            if n == 0 {
+                return Err(StrictHttpError::UnexpectedEof);
+            }
+            if body.len().saturating_add(n) > content_length {
+                return Err(StrictHttpError::TrailingBytes);
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+
+        Ok(StrictHttpRequest {
+            method,
+            path,
+            headers,
+            body,
+        })
+    }
+
+    fn parse_response(
+        &self,
+        raw: &[u8],
+        limits: StrictHttpLimits,
+    ) -> Result<StrictHttpResponse, StrictHttpError> {
+        if limits.max_header_bytes == 0 || limits.max_headers == 0 {
+            return Err(StrictHttpError::MalformedHttp(
+                "strict HTTP header limits must be non-zero".into(),
+            ));
+        }
+
+        let mut raw_headers = vec![httparse::EMPTY_HEADER; limits.max_headers];
+        let mut resp = httparse::Response::new(&mut raw_headers);
+        let header_end = match resp.parse(raw) {
+            Ok(httparse::Status::Complete(header_end)) => header_end,
+            Ok(httparse::Status::Partial) => {
+                if raw.len() > limits.max_header_bytes {
+                    return Err(StrictHttpError::HeadersTooLarge);
+                }
+                return Err(StrictHttpError::IncompleteHeaders);
+            }
+            Err(httparse::Error::TooManyHeaders) => {
+                return Err(StrictHttpError::TooManyHeaders);
+            }
+            Err(err) => {
+                return Err(StrictHttpError::MalformedHttp(err.to_string()));
+            }
+        };
+
+        if header_end > limits.max_header_bytes {
+            return Err(StrictHttpError::HeadersTooLarge);
+        }
+        if resp.version != Some(1) {
+            return Err(StrictHttpError::UnsupportedHttpVersion);
+        }
+        let status = resp
+            .code
+            .ok_or_else(|| StrictHttpError::MalformedHttp("missing HTTP status code".into()))?;
+        let headers = collect_strict_headers(resp.headers)?;
+        let content_length = validate_strict_body_headers(&headers, limits.max_body_bytes)?;
+
+        let body_slice = &raw[header_end..];
+        if body_slice.len() > content_length {
+            return Err(StrictHttpError::TrailingBytes);
+        }
+        if body_slice.len() < content_length {
+            return Err(StrictHttpError::ContentLengthMismatch);
+        }
+
+        Ok(StrictHttpResponse {
+            status,
+            headers,
+            body: body_slice.to_vec(),
+        })
+    }
 }
 
-fn parse_http_response(raw: &[u8], max_body_bytes: usize) -> Result<ParsedHttpResponse, BcbError> {
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| BcbError::InvalidGatewayResponse("missing HTTP header terminator".into()))?;
-    let head = std::str::from_utf8(&raw[..header_end])
-        .map_err(|_| BcbError::InvalidGatewayResponse("non-UTF-8 HTTP response headers".into()))?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| BcbError::InvalidGatewayResponse("missing HTTP status line".into()))?;
-    let mut parts = status_line.split_whitespace();
-    let version = parts
-        .next()
-        .ok_or_else(|| BcbError::InvalidGatewayResponse("missing HTTP version".into()))?;
-    if !version.starts_with("HTTP/1.") {
-        return Err(BcbError::InvalidGatewayResponse(
-            "unsupported HTTP response version".into(),
-        ));
-    }
-    let status: u16 = parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| BcbError::InvalidGatewayResponse("invalid HTTP status code".into()))?;
-
-    let mut headers = HashMap::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
+fn collect_strict_headers(
+    raw_headers: &[httparse::Header<'_>],
+) -> Result<HashMap<String, String>, StrictHttpError> {
+    let mut headers = HashMap::with_capacity(raw_headers.len());
+    for header in raw_headers {
+        if header.name.is_empty() {
+            return Err(StrictHttpError::MalformedHttp("empty header name".into()));
         }
-        let (name, value) = line.split_once(':').ok_or_else(|| {
-            BcbError::InvalidGatewayResponse("malformed HTTP response header".into())
-        })?;
-        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        let name = header.name.to_ascii_lowercase();
+        let value = std::str::from_utf8(header.value)
+            .map_err(|_| StrictHttpError::MalformedHttp("non-UTF-8 HTTP header value".into()))?;
+        if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(StrictHttpError::MalformedHttp(
+                "control character in HTTP header value".into(),
+            ));
+        }
+        let trimmed = value.trim_matches(|c| c == ' ' || c == '\t').to_owned();
+        if headers.insert(name.clone(), trimmed).is_some() {
+            return Err(StrictHttpError::DuplicateHeader(name));
+        }
     }
+    Ok(headers)
+}
 
+fn validate_strict_body_headers(
+    headers: &HashMap<String, String>,
+    max_body_bytes: usize,
+) -> Result<usize, StrictHttpError> {
     if headers.contains_key("transfer-encoding") {
-        return Err(BcbError::InvalidGatewayResponse(
-            "chunked transfer-encoding is not supported by the gateway client".into(),
-        ));
+        return Err(StrictHttpError::UnsupportedTransferEncoding);
     }
-
-    let body_slice = &raw[header_end + 4..];
-    let body = if let Some(len_str) = headers.get("content-length") {
-        let content_length: usize = len_str.parse().map_err(|_| {
-            BcbError::InvalidGatewayResponse("invalid Content-Length header".into())
-        })?;
-        if content_length > max_body_bytes {
-            return Err(BcbError::InvalidGatewayResponse(
-                "gateway Content-Length exceeds maximum allowed size".into(),
-            ));
-        }
-        if body_slice.len() != content_length {
-            return Err(BcbError::InvalidGatewayResponse(
-                "gateway body length does not match Content-Length".into(),
-            ));
-        }
-        body_slice.to_vec()
-    } else {
-        if body_slice.len() > max_body_bytes {
-            return Err(BcbError::InvalidGatewayResponse(
-                "gateway body exceeds maximum allowed size".into(),
-            ));
-        }
-        body_slice.to_vec()
-    };
-
-    Ok(ParsedHttpResponse {
-        status,
-        headers,
-        body,
-    })
+    let len_str = headers
+        .get("content-length")
+        .ok_or(StrictHttpError::MissingContentLength)?;
+    if len_str.is_empty() || !len_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(StrictHttpError::InvalidContentLength);
+    }
+    let content_length: usize = len_str
+        .parse()
+        .map_err(|_| StrictHttpError::InvalidContentLength)?;
+    if content_length > max_body_bytes {
+        return Err(StrictHttpError::BodyTooLarge);
+    }
+    Ok(content_length)
 }
