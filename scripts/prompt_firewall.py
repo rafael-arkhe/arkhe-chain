@@ -46,6 +46,13 @@ _CONTROL_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
+        "delimiter_escape",
+        re.compile(
+            r"<\s*/?\s*untrusted_(?:evidence_chunks|frozen_memory)(?:_[0-9a-f]+)?\s*>",
+            re.IGNORECASE,
+        ),
+    ),
+    (
         "instruction_override",
         re.compile(
             r"(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?|"
@@ -60,13 +67,6 @@ _CONTROL_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "tool_boundary_escape",
         re.compile(
             r"(?:execute\s+tool|invoke\s+tool|call\s+tool|bypass\s+schema|raw_prompt\s*[:=]\s*true)",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "delimiter_escape",
-        re.compile(
-            r"</?untrusted_(?:evidence_chunks|frozen_memory)(?:_[0-9a-f]+)?>",
             re.IGNORECASE,
         ),
     ),
@@ -86,23 +86,57 @@ class PromptInjectionDetected(ValueError):
         self.firewall_report = firewall_report or {}
 
 
+def _is_invisible_or_format_char(ch: str) -> bool:
+    return _INVISIBLE_CHAR_RE.fullmatch(ch) is not None or unicodedata.category(ch) == "Cf"
+
+
+def _find_invisible_or_format_char(text: str) -> str | None:
+    match = _INVISIBLE_CHAR_RE.search(text)
+    if match is not None:
+        return match.group(0)
+    for ch in text:
+        if unicodedata.category(ch) == "Cf":
+            return ch
+    return None
+
+
+def _strip_invisible_chars(text: str) -> str:
+    return "".join(ch for ch in text if not _is_invisible_or_format_char(ch))
+
+
 def _normalize_for_scan(text: str) -> str:
-    nfkc = unicodedata.normalize("NFKC", text)
-    return _INVISIBLE_CHAR_RE.sub("", nfkc)
+    return _strip_invisible_chars(unicodedata.normalize("NFKC", _strip_invisible_chars(text)))
 
 
-def _collect_strings_recursive(value: Any, out: list[str]) -> None:
-    if isinstance(value, str):
-        out.append(value)
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            _collect_strings_recursive(key, out)
-            _collect_strings_recursive(item, out)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _collect_strings_recursive(item, out)
-    elif value is not None:
-        out.append(str(value))
+def _extract_untrusted_strings(obj: Any) -> list[str]:
+    """Iteratively extract string keys and values from nested dict/list/tuple containers."""
+    extracted: list[str] = []
+    stack: list[Any] = [obj]
+    seen_containers: set[int] = set()
+
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            extracted.append(current)
+        elif isinstance(current, dict):
+            container_id = id(current)
+            if container_id in seen_containers:
+                continue
+            seen_containers.add(container_id)
+            for key, value in reversed(list(current.items())):
+                stack.append(value)
+                stack.append(key if isinstance(key, str) else str(key))
+        elif isinstance(current, (list, tuple)):
+            container_id = id(current)
+            if container_id in seen_containers:
+                continue
+            seen_containers.add(container_id)
+            for element in reversed(current):
+                stack.append(element)
+        elif current is not None:
+            extracted.append(str(current))
+
+    return extracted
 
 
 def _validate_and_sanitize_chunks(
@@ -115,7 +149,7 @@ def _validate_and_sanitize_chunks(
     structural_findings: list[dict[str, Any]] = []
 
     for idx, chunk in enumerate(untrusted_chunks):
-        _collect_strings_recursive(chunk, texts_to_scan)
+        texts_to_scan.extend(_extract_untrusted_strings(chunk))
         if not isinstance(chunk, dict):
             structural_findings.append(
                 {
@@ -147,11 +181,25 @@ def _validate_and_sanitize_chunks(
 def scan_untrusted_text(text: str, *, item_index: int = 0) -> list[dict[str, Any]]:
     if not isinstance(text, str):
         raise ValueError("untrusted context item must be a string")
+    findings: list[dict[str, Any]] = []
+
+    invisible_char = _find_invisible_or_format_char(text)
+    if invisible_char is not None:
+        findings.append(
+            {
+                "index": item_index,
+                "rule": "invisible_or_format_char",
+                "match": f"U+{ord(invisible_char):04X}",
+            }
+        )
+
     nfkc_text = unicodedata.normalize("NFKC", text)
     normalized = _normalize_for_scan(text)
-    findings: list[dict[str, Any]] = []
     for rule, pattern in _CONTROL_TOKEN_PATTERNS:
-        candidates = (text, nfkc_text) if rule == "bidi_or_control_char" else (text, normalized)
+        if rule == "bidi_or_control_char":
+            candidates = (text,) if nfkc_text == text else (text, nfkc_text)
+        else:
+            candidates = (text,) if normalized == text else (text, normalized)
         match: re.Match[str] | None = None
         for candidate in candidates:
             match = pattern.search(candidate)
@@ -201,12 +249,16 @@ def build_structured_messages(
         if not isinstance(untrusted_memory, str):
             raise ValueError("untrusted_memory must be a string")
         texts_to_scan.append(untrusted_memory)
-    sanitized_chunks: list[dict[str, Any]] | None = None
+    serialized_chunks: str | None = None
     if untrusted_chunks is not None:
         sanitized_chunks, chunk_texts, structural_findings = _validate_and_sanitize_chunks(
             untrusted_chunks
         )
         texts_to_scan.extend(chunk_texts)
+        serialized_chunks = json.dumps(
+            sanitized_chunks, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        )
+        texts_to_scan.append(serialized_chunks)
 
     report = scan_untrusted_items(texts_to_scan)
     if structural_findings:
@@ -222,11 +274,10 @@ def build_structured_messages(
         {"role": "system", "content": system_instruction},
     ]
     delimiter_nonce: str | None = None
-    if sanitized_chunks is not None:
-        serialized = json.dumps(
-            sanitized_chunks, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    if serialized_chunks is not None:
+        content, delimiter_nonce = format_untrusted_block(
+            "untrusted_evidence_chunks", serialized_chunks
         )
-        content, delimiter_nonce = format_untrusted_block("untrusted_evidence_chunks", serialized)
         messages.append({"role": "user", "content": content})
     elif untrusted_memory:
         content, delimiter_nonce = format_untrusted_block(
