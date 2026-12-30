@@ -5,6 +5,7 @@
 use anyhow::Context;
 use arkhe_verify_core::entitlement::{self, Entitlement, PROFILE};
 use axum::{
+    body::Bytes,
     extract::{MatchedPath, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
@@ -199,6 +200,9 @@ pub fn issue(
                 .map_err(|_| "license expiry before epoch")?,
         ),
     };
+    if now == 0 {
+        return Err("clock unavailable");
+    }
     let e = Entitlement {
         profile: PROFILE.into(),
         product: product.clone(),
@@ -316,8 +320,25 @@ async fn read_bounded_body(
 
 async fn activate(
     State((cfg, http)): State<(Arc<Config>, reqwest::Client)>,
-    Json(req): Json<ActivateRequest>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Reply {
+    if !is_json_content_type(&headers) {
+        return refuse(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "content-type must be application/json",
+        );
+    }
+    let req = match parse_activate_request(&body) {
+        Ok(req) => req,
+        Err("invalid activation request payload") => {
+            return refuse(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid activation request payload",
+            );
+        }
+        Err(reason) => return refuse(StatusCode::BAD_REQUEST, reason),
+    };
     let key = req.key.trim();
     let name: String = req.instance_name.chars().take(64).collect();
     if key.is_empty() || key.len() > 128 || name.trim().is_empty() {
@@ -353,14 +374,20 @@ async fn activate(
             return refuse(StatusCode::BAD_GATEWAY, "unexpected provider response");
         }
     };
-    let license: CreemLicense = match serde_json::from_slice(&body) {
+    let license = match parse_creem_license(&body) {
         Ok(l) => l,
-        Err(_) => return refuse(StatusCode::BAD_GATEWAY, "unexpected provider response"),
+        Err(reason) => {
+            tracing::warn!(reason, "creem activate response rejected");
+            return refuse(StatusCode::BAD_GATEWAY, "unexpected provider response");
+        }
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = match current_unix_secs() {
+        Ok(now) => now,
+        Err(reason) => {
+            tracing::error!(reason, "system clock unavailable during license activation");
+            return refuse(StatusCode::SERVICE_UNAVAILABLE, "clock unavailable");
+        }
+    };
     match issue(&license, &cfg, now) {
         Ok(token) => (StatusCode::OK, Json(serde_json::to_value(token).unwrap())),
         Err(msg) => refuse(StatusCode::FORBIDDEN, msg),
@@ -519,9 +546,7 @@ async fn main() -> anyhow::Result<()> {
                 mode,
                 license_id,
                 instance_id,
-                issued_at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_secs(),
+                issued_at: current_unix_secs().map_err(anyhow::Error::msg)?,
                 expires_at,
                 key_id: hex::encode(signing.verifying_key().to_bytes()),
             };
@@ -968,5 +993,149 @@ mod tests {
         let not_ready_json: serde_json::Value = not_ready.json().await.unwrap();
         assert_eq!(not_ready_json["ready"], false);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn activate_rejects_duplicate_json_keys_in_request_and_creem_response() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let creem_hits = Arc::new(AtomicUsize::new(0));
+        let creem_hits_handler = Arc::clone(&creem_hits);
+
+        let creem = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let creem_addr = creem.local_addr().unwrap();
+        let creem_server = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/v1/licenses/activate",
+                post(move |Json(b): Json<serde_json::Value>| {
+                    let hits = Arc::clone(&creem_hits_handler);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        match b["key"].as_str() {
+                            Some("DUP-TOP-KEY") => (
+                                StatusCode::OK,
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                r#"{"id":"lic_1","mode":"test","product_id":"prod_team","status":"disabled","status":"active","expires_at":null,"instance":{"id":"ins_1","status":"active"}}"#,
+                            )
+                                .into_response(),
+                            Some("DUP-INSTANCE-KEY") => (
+                                StatusCode::OK,
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                r#"{"id":"lic_1","mode":"test","product_id":"prod_team","status":"active","expires_at":null,"instance":{"id":"ins_1","status":"deactivated","status":"active"}}"#,
+                            )
+                                .into_response(),
+                            Some("EXTRA-FIELDS-KEY") => (
+                                StatusCode::OK,
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                r#"{"id":"lic_1","mode":"test","object":"license","product_id":"prod_team","status":"active","activation":1,"activation_limit":3,"expires_at":null,"instance":{"id":"ins_1","object":"license-instance","name":"ci","status":"active"}}"#,
+                            )
+                                .into_response(),
+                            _ => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                }),
+            );
+            let _ = axum::serve(creem, app).await;
+        });
+
+        let creem_base = validate_creem_base(&format!("http://{creem_addr}")).unwrap();
+        let c = Arc::new(cfg(creem_base));
+        let issuer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer_addr = issuer.local_addr().unwrap();
+        let issuer_server = tokio::spawn(async move {
+            let _ = axum::serve(issuer, router(c).unwrap()).await;
+        });
+
+        let http = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap();
+
+        // 1. Chave duplicada no corpo de POST /v1/activate deve falhar em 400 sem acionar o Creem.
+        let dup_req = http
+            .post(format!("http://{issuer_addr}/v1/activate"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(r#"{"key":"BAD-KEY","key":"EXTRA-FIELDS-KEY","instance_name":"ci"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_req.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            creem_hits.load(Ordering::SeqCst),
+            0,
+            "requisição com chave JSON duplicada não deve alcançar o provedor Creem"
+        );
+
+        // 2. Content-Type ausente ou inválido deve ser recusado com 415.
+        let wrong_ct = http
+            .post(format!("http://{issuer_addr}/v1/activate"))
+            .header(reqwest::header::CONTENT_TYPE, "text/plain")
+            .body(r#"{"key":"EXTRA-FIELDS-KEY","instance_name":"ci"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(creem_hits.load(Ordering::SeqCst), 0);
+
+        // 3. Chave duplicada na raiz de CreemLicense deve retornar 502 Bad Gateway.
+        let dup_top = http
+            .post(format!("http://{issuer_addr}/v1/activate"))
+            .json(&serde_json::json!({ "key": "DUP-TOP-KEY", "instance_name": "ci" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_top.status(), StatusCode::BAD_GATEWAY);
+
+        // 4. Chave duplicada em CreemInstance aninhado deve retornar 502 Bad Gateway.
+        let dup_instance = http
+            .post(format!("http://{issuer_addr}/v1/activate"))
+            .json(&serde_json::json!({ "key": "DUP-INSTANCE-KEY", "instance_name": "ci" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_instance.status(), StatusCode::BAD_GATEWAY);
+
+        // 5. Campos extras legítimos na resposta da API Creem continuam sendo aceitos.
+        let ok_extra = http
+            .post(format!("http://{issuer_addr}/v1/activate"))
+            .json(&serde_json::json!({ "key": "EXTRA-FIELDS-KEY", "instance_name": "ci" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_extra.status(), StatusCode::OK);
+
+        // 6. Verificação direta dos parsers auxiliares.
+        assert!(parse_activate_request(br#"{"key":"a","key":"b","instance_name":"ci"}"#).is_err());
+        assert!(parse_creem_license(
+            br#"{"id":"lic_1","mode":"test","product_id":"prod_team","status":"active","expires_at":null,"instance":{"id":"ins_1","status":"deactivated","status":"active"}}"#
+        )
+        .is_err());
+
+        issuer_server.abort();
+        creem_server.abort();
+    }
+
+    #[test]
+    fn current_unix_secs_and_issue_refuse_zero_clock() {
+        let now = current_unix_secs().expect("wall clock deve retornar timestamp Unix positivo");
+        assert!(now > 0);
+
+        assert_eq!(
+            unix_secs_from(std::time::SystemTime::UNIX_EPOCH),
+            Err("clock unavailable")
+        );
+        if let Some(before_epoch) =
+            std::time::SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(1))
+        {
+            assert_eq!(unix_secs_from(before_epoch), Err("clock unavailable"));
+        }
+
+        let c = cfg(String::new());
+        let active = license("prod_team", "active", Some("active"));
+        assert_eq!(issue(&active, &c, 0).err(), Some("clock unavailable"));
+        assert!(issue(&active, &c, now).is_ok());
     }
 }
