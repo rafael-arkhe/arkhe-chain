@@ -284,6 +284,34 @@ export const USF_AGI_CANONICAL_INV_IDS: readonly string[] = Object.freeze(
 );
 
 const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const PLACEHOLDER_SHA256_DIGEST_RE = /^(?:sha256:)?([0-9a-f])\1{63}$/i;
+
+/**
+ * Identifica digests SHA-256 placeholder triviais compostos por 64 dígitos
+ * hexadecimais idênticos (`/^(?:sha256:)?([0-9a-f])\1{63}$/i`, ex.: `0000...`,
+ * `aaaa...`, `ffff...`), em paridade com `isPlaceholderSha256Hex()`.
+ *
+ * Contratos consumidores devem rejeitar tais valores em modo fail-closed
+ * (`INVALID` na telemetria AGI ou `VALIDATION_ERROR` na promoção de modelos).
+ */
+export function isPlaceholderSha256Digest(value: unknown): boolean {
+  return typeof value === 'string' && PLACEHOLDER_SHA256_DIGEST_RE.test(value.trim());
+}
+
+/**
+ * Valida que o valor é um digest SHA-256 canônico (`sha256:<64 hex lowercase>`)
+ * e não é um digest placeholder trivial (`/^(?:sha256:)?([0-9a-f])\1{63}$/i`).
+ *
+ * Em caso de rejeição, os validadores de telemetria e modais falham fechado
+ * (`INVALID` / `VALIDATION_ERROR`) com motivo explícito em `pt-BR`.
+ */
+export function isNonPlaceholderSha256Digest(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    SHA256_DIGEST_RE.test(value) &&
+    !PLACEHOLDER_SHA256_DIGEST_RE.test(value)
+  );
+}
 const VALID_FRESHNESS = new Set<UsfAgiFreshnessStatus>(['VERIFIED', 'MISSING', 'EXPIRED', 'INVALID']);
 const VALID_TAU = new Set<UsfAgiTauLabel>(['VERIFIED', 'HOLD', 'EXPIRED', 'INVALID']);
 const VALID_ASM_IDS = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7'] as const;
