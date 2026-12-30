@@ -90,3 +90,17 @@ O binário mínimo `genomic_eval_bridge` (em `cognition/arkhe-cognition-sdk/src/
   - `3` (`GENOMIC_EVAL_BRIDGE_EXIT_INPUT_TOO_LARGE`): entrada excedeu `1 MiB` (`InputTooLarge`).
   - `4` (`GENOMIC_EVAL_BRIDGE_EXIT_IO_ERROR`): falha de leitura/escrita em `stdin`/`stdout` (`IoError`).
 
+## 6. Escopo Delimitado face ao Observatório `ARKHE-QGEN` (`QG-1`)
+
+> **Nota normativa de fronteira (`FAIL-CLOSED`):** o módulo `genomic_eval` em `rafael-arkhe/arkhe-chain` **não** implementa nem absorve o observatório genômico **`ARKHE-QGEN` (`QG-1`)** especificado em `rafael-arkhe/arkhe-os` (`docs/contracts/ARKHE-QGEN-GENOMICS-PIPELINE-CONTRACT-v0.1.md`), tampouco o domínio de simulação molecular **`QG-3`** (`docs/contracts/ARKHE-QGEN-MOLECULAR-SIMULATION-CONTRACT-v0.1.md`).
+
+1. **Escopo estritamente restrito de `genomic_eval`:** este contrato permanece limitado exclusivamente a:
+   - cálculo determinístico e puro de métricas de sequência em inteiros / *basis points* (`count_tandem_repeats`, `kmer_overlap_bps`, `cpg_oe_bps`, sem ponto flutuante bruto);
+   - aplicação *fail-closed* da regra de desempate **`GEN-I2`** (`RequireThirdAdjudicator`) com deduplicação anti-*echo chamber* por família de adjudicador;
+   - emissão determinística de `GenomicEvalReport` (`v0.3.3`) e conversão para `arkhe_core::review::ReviewDecision` destinada à verificação independente em `ContainmentGate::authorize_routed_admitted`.
+2. **Responsabilidades fora de escopo (delegadas ao contrato `ARKHE-QGEN-GENOMICS-PIPELINE-CONTRACT-v0.1` em `arkhe-os`):**
+   - orquestração de estágios de pipeline genômico (`QG-1`), ingestão/QC de arquivos de sequenciamento, alinhamento/montagem, anotação de variantes, custódia de consentimento LGPD de pipeline e triagem ampla de biossegurança de fluxo;
+   - qualquer simulação molecular, cálculo de energia/Hamiltoniano ou dobramento estrutural (domínio `QG-3`, regido por `ARKHE-QGEN-MOLECULAR-SIMULATION-CONTRACT-v0.1`).
+3. **Relação de consumo unidirecional e preservação da fronteira selada:**
+   - o observatório `ARKHE-QGEN` (`QG-1`) pode consumir `genomic_eval` (via `evaluate_genomic_candidate` ou `genomic_eval_bridge`) exclusivamente como primitiva determinística de triagem de sequência e arbitragem `GEN-I2`;
+   - permanecem imutáveis `GENOMIC_EVAL_HOLDS_KEYS = false`, `GENOMIC_EVAL_WRITES_EVIDENCE = false`, `GENOMIC_EVAL_RELEASES_EFFECT = false`, `NOT_FROZEN`, `RATTLE / AnTT NOT_RUN`, bem como a proibição absoluta de uso clínico/diagnóstico e de execução autônoma de wet-lab.
