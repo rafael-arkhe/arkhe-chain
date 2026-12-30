@@ -1,19 +1,23 @@
 use arkhe_crypto::GatewayTrustPolicy;
-use arkhe_warden::DEFAULT_WARDEN_IPC_TIMEOUT;
 use ed25519_dalek::{SigningKey, VerifyingKey};
+#[cfg(unix)]
+use governance_sidecar::WardenIpcJobGate;
 use governance_sidecar::{
     build_sidecar_job_engine, verifying_key_from_hex, AllowlistAddressChecker,
-    AuthorityPolicyManifest, Ed25519JobProtocolCrypto, EvaluatorKeyRegistry, GovernanceConfig,
-    GovernanceEngine, IpcRequest, IpcResponse, SidecarIpcClient, SidecarServer, SidecarWardenGate,
+    AuthorityPolicyManifest, BoxedWardenGate, Ed25519JobProtocolCrypto, EvaluatorKeyRegistry,
+    GovernanceConfig, GovernanceEngine, IpcRequest, IpcResponse, SidecarIpcClient, SidecarServer,
 };
 use rand::rngs::OsRng;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 use unicode_normalization::{is_nfc, UnicodeNormalization};
 
 const DEFAULT_METRICS_ADDR: &str = "127.0.0.1:9105";
+const DEFAULT_WARDEN_SOCKET_PATH: &str = "/run/arkhe/warden.sock";
+const DEFAULT_EPHEMERAL_WARDEN_SOCKET_PATH: &str = "/tmp/arkhe-warden.sock";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,9 +52,21 @@ struct SidecarFileConfig {
     #[serde(default)]
     warden_socket_path: Option<PathBuf>,
     #[serde(default)]
-    job_provider_allowlist: BTreeMap<String, Vec<String>>,
+    warden_ipc_timeout_ms: Option<u64>,
     #[serde(default)]
-    job_provider_pubkeys: HashMap<String, String>,
+    job_protocol_allowed_providers: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    job_protocol_provider_pubkeys: HashMap<String, String>,
+    #[serde(default)]
+    job_protocol_issuer_id: Option<String>,
+}
+
+struct JobProtocolRuntimeConfig {
+    warden_socket_path: PathBuf,
+    warden_ipc_timeout: Duration,
+    allowed_providers: HashMap<String, Vec<String>>,
+    provider_keys: BTreeMap<String, VerifyingKey>,
+    issuer_id: Option<String>,
 }
 
 fn default_lease_ttl() -> u64 {
@@ -62,7 +78,7 @@ fn default_lease_ttl() -> u64 {
 ///
 /// Complexidade: tempo linear `O(L_k)` no comprimento total das chaves e espaço `O(K)`
 /// para o conjunto de chaves normalizadas.
-fn validate_nfc_key_map(map: &HashMap<String, String>, field_name: &str) -> Result<(), String> {
+fn validate_nfc_key_map<V>(map: &HashMap<String, V>, field_name: &str) -> Result<(), String> {
     let mut seen_nfc = HashSet::with_capacity(map.len());
     for key in map.keys() {
         let normalized: String = key.nfc().collect();
@@ -94,7 +110,14 @@ fn parse_sidecar_file_config(raw: &[u8]) -> Result<SidecarFileConfig, String> {
         .map_err(|e| format!("FAIL_CLOSED: configuração JSON inválida: {e}"))?;
     validate_nfc_key_map(&cfg.validators, "validators")?;
     validate_nfc_key_map(&cfg.human_operators, "human_operators")?;
-    validate_nfc_key_map(&cfg.job_provider_pubkeys, "job_provider_pubkeys")?;
+    validate_nfc_key_map(
+        &cfg.job_protocol_allowed_providers,
+        "job_protocol_allowed_providers",
+    )?;
+    validate_nfc_key_map(
+        &cfg.job_protocol_provider_pubkeys,
+        "job_protocol_provider_pubkeys",
+    )?;
     Ok(cfg)
 }
 
@@ -150,6 +173,7 @@ async fn main() {
     let mut ledger_override: Option<PathBuf> = None;
     let mut replay_journal_override: Option<PathBuf> = None;
     let mut signing_key_path_override: Option<PathBuf> = None;
+    let mut warden_socket_override: Option<PathBuf> = None;
     let mut metrics_addr_override: Option<SocketAddr> = None;
     let mut ephemeral_dev = false;
     let mut check_health = false;
@@ -170,6 +194,9 @@ async fn main() {
             }
             "--signing-key-path" | "--signing-key-file" => {
                 signing_key_path_override = args.next().map(PathBuf::from);
+            }
+            "--warden-socket" => {
+                warden_socket_override = args.next().map(PathBuf::from);
             }
             "--ephemeral-dev" => {
                 ephemeral_dev = true;
@@ -339,248 +366,271 @@ async fn main() {
             None => None,
         };
 
-    let (
-        socket_path,
-        metrics_addr,
-        gov_config,
-        evaluator_registry,
-        warden_socket_path,
-        job_provider_allowlist,
-        job_provider_pubkeys,
-    ) = if let Some(cfg_path) = config_path {
-        let raw = match std::fs::read_to_string(&cfg_path) {
-            Ok(raw) => raw,
-            Err(e) => {
-                tracing::error!(
-                    service = "governance-sidecar",
-                    path = %cfg_path.display(),
-                    error = %e,
-                    "Falha ao ler configuração"
-                );
-                telemetry.shutdown().await;
-                std::process::exit(1);
-            }
-        };
-        let file_cfg = match parse_sidecar_file_config(raw.as_bytes()) {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                tracing::error!(service = "governance-sidecar", error = %e, "Configuração JSON inválida");
-                telemetry.shutdown().await;
-                std::process::exit(1);
-            }
-        };
+    let env_warden_socket: Option<PathBuf> = std::env::var("GOVERNANCE_SIDECAR_WARDEN_SOCKET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("ARKHE_WARDEN_SOCKET_PATH")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(PathBuf::from);
 
-        if file_cfg.sidecar_signing_key_hex.is_some() {
-            let msg = "Inicialização bloqueada (fail-closed): sidecar_signing_key_hex em texto puro no JSON não é permitido; informe sidecar_signing_key_path (ou sidecar_signing_key_file) apontando para arquivo 0600.";
-            tracing::error!(service = "governance-sidecar", "{msg}");
-            eprintln!("{msg}");
-            telemetry.shutdown().await;
-            std::process::exit(1);
-        }
-
-        let signing_key_path = signing_key_path_override
-            .or_else(|| {
-                std::env::var("GOVERNANCE_SIDECAR_SIGNING_KEY_PATH")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(PathBuf::from)
-            })
-            .or_else(|| {
-                std::env::var("ARKHE_SIDECAR_SIGNING_KEY_FILE")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(PathBuf::from)
-            })
-            .or(file_cfg.sidecar_signing_key_path)
-            .or(file_cfg.sidecar_signing_key_file);
-
-        let signing_key = if let Some(ref key_path) = signing_key_path {
-            match arkhe_crypto::key_custody::load_ed25519_signing_key_file(
-                key_path,
-                "governance-sidecar-ed25519",
-            ) {
-                Ok(key) => key,
+    let (socket_path, metrics_addr, gov_config, evaluator_registry, job_protocol_cfg) =
+        if let Some(cfg_path) = config_path {
+            let raw = match std::fs::read_to_string(&cfg_path) {
+                Ok(raw) => raw,
                 Err(e) => {
                     tracing::error!(
                         service = "governance-sidecar",
-                        path = %key_path.display(),
+                        path = %cfg_path.display(),
                         error = %e,
-                        "Falha ao carregar chave privada 0600 do sidecar"
-                    );
-                    eprintln!("Erro de custódia de chaves do governance-sidecar: {e}");
-                    telemetry.shutdown().await;
-                    std::process::exit(1);
-                }
-            }
-        } else if ephemeral_dev {
-            tracing::warn!(
-                service = "governance-sidecar",
-                "Modo --ephemeral-dev ativo: gerando chave de assinatura efêmera em memória"
-            );
-            SigningKey::generate(&mut OsRng)
-        } else {
-            let msg = "Inicialização bloqueada (fail-closed): sidecar_signing_key_path (--signing-key-path/--signing-key-file) é obrigatório; geração efêmera de chaves exige --ephemeral-dev.";
-            tracing::error!(service = "governance-sidecar", "{msg}");
-            eprintln!("{msg}");
-            telemetry.shutdown().await;
-            std::process::exit(1);
-        };
-
-        let ledger_path = ledger_override.or(file_cfg.ledger_path);
-        let replay_journal_path = replay_journal_override.or(file_cfg.replay_journal_path);
-        if !ephemeral_dev && (ledger_path.is_none() || replay_journal_path.is_none()) {
-            let msg = "Inicialização bloqueada (fail-closed): ledger_path (--ledger) e replay_journal_path (--replay-journal) são obrigatórios fora do modo --ephemeral-dev.";
-            tracing::error!(service = "governance-sidecar", "{msg}");
-            eprintln!("{msg}");
-            telemetry.shutdown().await;
-            std::process::exit(1);
-        }
-
-        let validators = match parse_key_map(&file_cfg.validators) {
-            Ok(map) => map,
-            Err(e) => {
-                tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves dos validadores");
-                telemetry.shutdown().await;
-                std::process::exit(1);
-            }
-        };
-        let human_operators = match parse_key_map(&file_cfg.human_operators) {
-            Ok(map) => map,
-            Err(e) => {
-                tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves dos operadores humanos");
-                telemetry.shutdown().await;
-                std::process::exit(1);
-            }
-        };
-        let trusted_telemetry_pubkeys: Vec<[u8; 32]> = match file_cfg
-            .trusted_telemetry_pubkeys
-            .iter()
-            .map(|hex_pk| {
-                let raw = hex::decode(hex_pk.trim())
-                    .map_err(|e| format!("chave pública de telemetria inválida (hex): {e}"))?;
-                let bytes: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
-                    format!(
-                        "chave pública de telemetria inválida: esperado 32 bytes, obtido {}",
-                        v.len()
-                    )
-                })?;
-                Ok::<[u8; 32], String>(bytes)
-            })
-            .collect::<Result<Vec<_>, _>>()
-        {
-            Ok(keys) => keys,
-            Err(e) => {
-                tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves de telemetria");
-                telemetry.shutdown().await;
-                std::process::exit(1);
-            }
-        };
-        let parse_eval_keys = |items: &[String]| -> Result<Vec<[u8; 32]>, String> {
-            items
-                .iter()
-                .map(|hex_pk| {
-                    verifying_key_from_hex(hex_pk)
-                        .map(|vk| vk.to_bytes())
-                        .map_err(|e| format!("chave pública de avaliador inválida: {e}"))
-                })
-                .collect()
-        };
-        let trusted_eval = match parse_eval_keys(&file_cfg.trusted_evaluator_pubkeys) {
-            Ok(keys) => keys,
-            Err(e) => {
-                tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves confiáveis do avaliador");
-                arkhe_telemetry::shutdown(telemetry).await;
-                std::process::exit(1);
-            }
-        };
-        let revoked_eval = match parse_eval_keys(&file_cfg.revoked_evaluator_pubkeys) {
-            Ok(keys) => keys,
-            Err(e) => {
-                tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves revogadas do avaliador");
-                arkhe_telemetry::shutdown(telemetry).await;
-                std::process::exit(1);
-            }
-        };
-        let evaluator_registry = EvaluatorKeyRegistry::new(trusted_eval, revoked_eval);
-        let job_provider_pubkeys: BTreeMap<String, VerifyingKey> =
-            match parse_key_map(&file_cfg.job_provider_pubkeys) {
-                Ok(map) => map.into_iter().collect(),
-                Err(e) => {
-                    tracing::error!(
-                        service = "governance-sidecar",
-                        error = %e,
-                        "Falha ao carregar chaves públicas dos provedores de jobs"
+                        "Falha ao ler configuração"
                     );
                     telemetry.shutdown().await;
                     std::process::exit(1);
                 }
             };
-        let warden_socket_path = std::env::var("GOVERNANCE_SIDECAR_WARDEN_SOCKET")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .or(file_cfg.warden_socket_path);
-        let socket_path = socket_override
-            .or(file_cfg.socket_path)
-            .unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
-        let metrics_addr = metrics_addr_override
-            .or(env_metrics_addr)
-            .or(file_cfg.metrics_addr)
-            .unwrap_or_else(|| DEFAULT_METRICS_ADDR.parse().expect("default metrics addr"));
+            let file_cfg = match parse_sidecar_file_config(raw.as_bytes()) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    tracing::error!(service = "governance-sidecar", error = %e, "Configuração JSON inválida");
+                    telemetry.shutdown().await;
+                    std::process::exit(1);
+                }
+            };
 
-        (
-            socket_path,
-            metrics_addr,
-            GovernanceConfig {
-                sidecar_signing_key: signing_key,
-                validators,
-                byzantine_nodes: file_cfg.byzantine_nodes,
-                human_operators,
-                human_quorum_threshold: file_cfg.human_quorum_threshold,
-                lease_ttl_secs: file_cfg.lease_ttl_secs,
-                ledger_path,
-                replay_journal_path,
-                trusted_telemetry_pubkeys,
-                policy_manifest: file_cfg.policy_manifest,
-                gateway_policy: file_cfg.gateway_policy,
-                allowed_weights_dir: file_cfg.allowed_weights_dir,
-            },
-            evaluator_registry,
-            warden_socket_path,
-            file_cfg.job_provider_allowlist,
-            job_provider_pubkeys,
-        )
-    } else if ephemeral_dev {
-        tracing::warn!(
+            if file_cfg.sidecar_signing_key_hex.is_some() {
+                let msg = "Inicialização bloqueada (fail-closed): sidecar_signing_key_hex em texto puro no JSON não é permitido; informe sidecar_signing_key_path (ou sidecar_signing_key_file) apontando para arquivo 0600.";
+                tracing::error!(service = "governance-sidecar", "{msg}");
+                eprintln!("{msg}");
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+
+            let signing_key_path = signing_key_path_override
+                .or_else(|| {
+                    std::env::var("GOVERNANCE_SIDECAR_SIGNING_KEY_PATH")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                })
+                .or_else(|| {
+                    std::env::var("ARKHE_SIDECAR_SIGNING_KEY_FILE")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                })
+                .or(file_cfg.sidecar_signing_key_path)
+                .or(file_cfg.sidecar_signing_key_file);
+
+            let signing_key = if let Some(ref key_path) = signing_key_path {
+                match arkhe_crypto::key_custody::load_ed25519_signing_key_file(
+                    key_path,
+                    "governance-sidecar-ed25519",
+                ) {
+                    Ok(key) => key,
+                    Err(e) => {
+                        tracing::error!(
+                            service = "governance-sidecar",
+                            path = %key_path.display(),
+                            error = %e,
+                            "Falha ao carregar chave privada 0600 do sidecar"
+                        );
+                        eprintln!("Erro de custódia de chaves do governance-sidecar: {e}");
+                        telemetry.shutdown().await;
+                        std::process::exit(1);
+                    }
+                }
+            } else if ephemeral_dev {
+                tracing::warn!(
+                    service = "governance-sidecar",
+                    "Modo --ephemeral-dev ativo: gerando chave de assinatura efêmera em memória"
+                );
+                SigningKey::generate(&mut OsRng)
+            } else {
+                let msg = "Inicialização bloqueada (fail-closed): sidecar_signing_key_path (--signing-key-path/--signing-key-file) é obrigatório; geração efêmera de chaves exige --ephemeral-dev.";
+                tracing::error!(service = "governance-sidecar", "{msg}");
+                eprintln!("{msg}");
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            };
+
+            let ledger_path = ledger_override.or(file_cfg.ledger_path);
+            let replay_journal_path = replay_journal_override.or(file_cfg.replay_journal_path);
+            if !ephemeral_dev && (ledger_path.is_none() || replay_journal_path.is_none()) {
+                let msg = "Inicialização bloqueada (fail-closed): ledger_path (--ledger) e replay_journal_path (--replay-journal) são obrigatórios fora do modo --ephemeral-dev.";
+                tracing::error!(service = "governance-sidecar", "{msg}");
+                eprintln!("{msg}");
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+
+            let validators = match parse_key_map(&file_cfg.validators) {
+                Ok(map) => map,
+                Err(e) => {
+                    tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves dos validadores");
+                    telemetry.shutdown().await;
+                    std::process::exit(1);
+                }
+            };
+            let human_operators = match parse_key_map(&file_cfg.human_operators) {
+                Ok(map) => map,
+                Err(e) => {
+                    tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves dos operadores humanos");
+                    telemetry.shutdown().await;
+                    std::process::exit(1);
+                }
+            };
+            let trusted_telemetry_pubkeys: Vec<[u8; 32]> = match file_cfg
+                .trusted_telemetry_pubkeys
+                .iter()
+                .map(|hex_pk| {
+                    let raw = hex::decode(hex_pk.trim())
+                        .map_err(|e| format!("chave pública de telemetria inválida (hex): {e}"))?;
+                    let bytes: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
+                        format!(
+                            "chave pública de telemetria inválida: esperado 32 bytes, obtido {}",
+                            v.len()
+                        )
+                    })?;
+                    Ok::<[u8; 32], String>(bytes)
+                })
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(keys) => keys,
+                Err(e) => {
+                    tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves de telemetria");
+                    telemetry.shutdown().await;
+                    std::process::exit(1);
+                }
+            };
+            let parse_eval_keys = |items: &[String]| -> Result<Vec<[u8; 32]>, String> {
+                items
+                    .iter()
+                    .map(|hex_pk| {
+                        verifying_key_from_hex(hex_pk)
+                            .map(|vk| vk.to_bytes())
+                            .map_err(|e| format!("chave pública de avaliador inválida: {e}"))
+                    })
+                    .collect()
+            };
+            let trusted_eval = match parse_eval_keys(&file_cfg.trusted_evaluator_pubkeys) {
+                Ok(keys) => keys,
+                Err(e) => {
+                    tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves confiáveis do avaliador");
+                    arkhe_telemetry::shutdown(telemetry).await;
+                    std::process::exit(1);
+                }
+            };
+            let revoked_eval = match parse_eval_keys(&file_cfg.revoked_evaluator_pubkeys) {
+                Ok(keys) => keys,
+                Err(e) => {
+                    tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves revogadas do avaliador");
+                    arkhe_telemetry::shutdown(telemetry).await;
+                    std::process::exit(1);
+                }
+            };
+            let evaluator_registry = EvaluatorKeyRegistry::new(trusted_eval, revoked_eval);
+            let socket_path = socket_override
+                .or(file_cfg.socket_path)
+                .unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
+            let metrics_addr = metrics_addr_override
+                .or(env_metrics_addr)
+                .or(file_cfg.metrics_addr)
+                .unwrap_or_else(|| DEFAULT_METRICS_ADDR.parse().expect("default metrics addr"));
+
+            let job_protocol_provider_keys = match parse_key_map(
+                &file_cfg.job_protocol_provider_pubkeys,
+            ) {
+                Ok(map) => map.into_iter().collect::<BTreeMap<String, VerifyingKey>>(),
+                Err(e) => {
+                    tracing::error!(
+                        service = "governance-sidecar",
+                        error = %e,
+                        "Falha ao carregar chaves públicas de provedores do ARKHE-JOB-PROTOCOL-v0.1"
+                    );
+                    telemetry.shutdown().await;
+                    std::process::exit(1);
+                }
+            };
+            let warden_socket_path = warden_socket_override
+                .or(env_warden_socket)
+                .or(file_cfg.warden_socket_path)
+                .unwrap_or_else(|| {
+                    if ephemeral_dev {
+                        PathBuf::from(DEFAULT_EPHEMERAL_WARDEN_SOCKET_PATH)
+                    } else {
+                        PathBuf::from(DEFAULT_WARDEN_SOCKET_PATH)
+                    }
+                });
+            let warden_ipc_timeout = file_cfg
+                .warden_ipc_timeout_ms
+                .map(Duration::from_millis)
+                .unwrap_or_else(|| Duration::from_secs(0));
+            let job_protocol_cfg = JobProtocolRuntimeConfig {
+                warden_socket_path,
+                warden_ipc_timeout,
+                allowed_providers: file_cfg.job_protocol_allowed_providers,
+                provider_keys: job_protocol_provider_keys,
+                issuer_id: file_cfg.job_protocol_issuer_id,
+            };
+
+            (
+                socket_path,
+                metrics_addr,
+                GovernanceConfig {
+                    sidecar_signing_key: signing_key,
+                    validators,
+                    byzantine_nodes: file_cfg.byzantine_nodes,
+                    human_operators,
+                    human_quorum_threshold: file_cfg.human_quorum_threshold,
+                    lease_ttl_secs: file_cfg.lease_ttl_secs,
+                    ledger_path,
+                    replay_journal_path,
+                    trusted_telemetry_pubkeys,
+                    policy_manifest: file_cfg.policy_manifest,
+                    gateway_policy: file_cfg.gateway_policy,
+                    allowed_weights_dir: file_cfg.allowed_weights_dir,
+                },
+                evaluator_registry,
+                job_protocol_cfg,
+            )
+        } else if ephemeral_dev {
+            tracing::warn!(
             service = "governance-sidecar",
             "Modo --ephemeral-dev ativo: inicializando configuração efêmera em memória (proibido em produção)"
         );
-        let socket_path =
-            socket_override.unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
-        let metrics_addr = metrics_addr_override
-            .or(env_metrics_addr)
-            .unwrap_or_else(|| DEFAULT_METRICS_ADDR.parse().expect("default metrics addr"));
-        let cfg = build_ephemeral_dev_config(ledger_override, replay_journal_override);
-        let warden_socket_path = std::env::var("GOVERNANCE_SIDECAR_WARDEN_SOCKET")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from);
-        (
-            socket_path,
-            metrics_addr,
-            cfg,
-            EvaluatorKeyRegistry::default(),
-            warden_socket_path,
-            BTreeMap::new(),
-            BTreeMap::new(),
-        )
-    } else {
-        let msg = "Inicialização bloqueada (fail-closed): --config <caminho> com chave 0600, --ledger e --replay-journal são obrigatórios (ou passe --ephemeral-dev explicitamente).";
-        tracing::error!(service = "governance-sidecar", "{msg}");
-        eprintln!("{msg}");
-        telemetry.shutdown().await;
-        std::process::exit(1);
-    };
+            let socket_path = socket_override
+                .unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
+            let metrics_addr = metrics_addr_override
+                .or(env_metrics_addr)
+                .unwrap_or_else(|| DEFAULT_METRICS_ADDR.parse().expect("default metrics addr"));
+            let cfg = build_ephemeral_dev_config(ledger_override, replay_journal_override);
+            let warden_socket_path = warden_socket_override
+                .or(env_warden_socket)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_EPHEMERAL_WARDEN_SOCKET_PATH));
+            let job_protocol_cfg = JobProtocolRuntimeConfig {
+                warden_socket_path,
+                warden_ipc_timeout: Duration::from_secs(0),
+                allowed_providers: HashMap::new(),
+                provider_keys: BTreeMap::new(),
+                issuer_id: None,
+            };
+            (
+                socket_path,
+                metrics_addr,
+                cfg,
+                EvaluatorKeyRegistry::default(),
+                job_protocol_cfg,
+            )
+        } else {
+            let msg = "Inicialização bloqueada (fail-closed): --config <caminho> com chave 0600, --ledger e --replay-journal são obrigatórios (ou passe --ephemeral-dev explicitamente).";
+            tracing::error!(service = "governance-sidecar", "{msg}");
+            eprintln!("{msg}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        };
 
     if !metrics_addr.ip().is_loopback() {
         let msg = format!(
@@ -592,12 +642,7 @@ async fn main() {
         std::process::exit(1);
     }
 
-    let job_signing_key = gov_config.sidecar_signing_key.clone();
-    let job_wal_path = gov_config
-        .ledger_path
-        .clone()
-        .unwrap_or_else(|| socket_path.with_extension("job-warden.sqlite"));
-
+    let job_protocol_signing_key = gov_config.sidecar_signing_key.clone();
     let engine = match GovernanceEngine::new(gov_config) {
         Ok(engine) => engine.with_evaluator_keys(evaluator_registry),
         Err(e) => {
@@ -649,39 +694,8 @@ async fn main() {
         };
 
     let pubkey_hex = engine.sidecar_pubkey_hex();
-    let mut address_checker = AllowlistAddressChecker::new();
-    for (provider_did, addrs) in job_provider_allowlist {
-        for addr in addrs {
-            address_checker.allow_provider(provider_did.clone(), addr);
-        }
-    }
-    let warden_gate = if let Some(ref warden_sock) = warden_socket_path {
-        SidecarWardenGate::from_warden_ipc(warden_sock, DEFAULT_WARDEN_IPC_TIMEOUT)
-    } else {
-        match SidecarWardenGate::open_sqlite_wal(&job_wal_path, "governance-sidecar") {
-            Ok(gate) => gate,
-            Err(err) => {
-                metrics_task.abort();
-                tracing::error!(
-                    service = "governance-sidecar",
-                    wal_path = %job_wal_path.display(),
-                    error = %err,
-                    "Falha ao abrir store SQLite WAL de revogações de call_token"
-                );
-                telemetry.shutdown().await;
-                std::process::exit(1);
-            }
-        }
-    };
-    let job_crypto = Ed25519JobProtocolCrypto::new(
-        format!("governance-sidecar:{pubkey_hex}"),
-        job_signing_key,
-        job_provider_pubkeys,
-    );
-    let job_engine = build_sidecar_job_engine(address_checker, warden_gate, job_crypto);
-
     let server = match SidecarServer::bind(&socket_path, engine) {
-        Ok(server) => server.with_job_protocol_engine(job_engine),
+        Ok(server) => server,
         Err(e) => {
             metrics_task.abort();
             tracing::error!(
@@ -693,6 +707,30 @@ async fn main() {
             telemetry.shutdown().await;
             std::process::exit(1);
         }
+    };
+
+    #[cfg(unix)]
+    let server = {
+        let mut address_checker = AllowlistAddressChecker::new();
+        for (provider_did, addrs) in &job_protocol_cfg.allowed_providers {
+            for addr in addrs {
+                address_checker.allow_provider(provider_did.clone(), addr.clone());
+            }
+        }
+        let issuer_id = job_protocol_cfg
+            .issuer_id
+            .unwrap_or_else(|| format!("governance-sidecar:{pubkey_hex}"));
+        let crypto = Ed25519JobProtocolCrypto::new(
+            issuer_id,
+            job_protocol_signing_key,
+            job_protocol_cfg.provider_keys,
+        );
+        let warden_gate = BoxedWardenGate::new(WardenIpcJobGate::new(
+            &job_protocol_cfg.warden_socket_path,
+            job_protocol_cfg.warden_ipc_timeout,
+        ));
+        let job_engine = build_sidecar_job_engine(address_checker, warden_gate, crypto);
+        server.with_job_protocol_engine(job_engine)
     };
 
     // Emite banner JSON de prontidão em stdout para orquestradores e testes de integração.
@@ -860,5 +898,40 @@ mod tests {
             err_op_nfc.contains("NFC"),
             "erro deve indicar violação Unicode NFC em human_operators: {err_op_nfc}"
         );
+    }
+
+    #[test]
+    fn sidecar_file_config_parses_job_protocol_fields() {
+        let valid_pk_a = "11".repeat(32);
+        let valid_pk_b = "22".repeat(32);
+        let job_proto_json = format!(
+            r#"{{
+                "validators": {{ "validator_0": "{valid_pk_a}" }},
+                "human_operators": {{ "operator_0": "{valid_pk_b}" }},
+                "human_quorum_threshold": 1,
+                "warden_socket_path": "/tmp/warden-test.sock",
+                "warden_ipc_timeout_ms": 1500,
+                "job_protocol_issuer_id": "sidecar-issuer-test",
+                "job_protocol_allowed_providers": {{
+                    "did:arkhe:provider-01": ["/ip4/10.20.0.10/tcp/4001"]
+                }},
+                "job_protocol_provider_pubkeys": {{
+                    "did:arkhe:provider-01": "{valid_pk_a}"
+                }}
+            }}"#
+        );
+        let parsed_job = parse_sidecar_file_config(job_proto_json.as_bytes())
+            .expect("configuração com campos do ARKHE-JOB-PROTOCOL-v0.1 deve ser aceita");
+        assert_eq!(
+            parsed_job.warden_socket_path.as_deref(),
+            Some(std::path::Path::new("/tmp/warden-test.sock"))
+        );
+        assert_eq!(parsed_job.warden_ipc_timeout_ms, Some(1500));
+        assert_eq!(
+            parsed_job.job_protocol_issuer_id.as_deref(),
+            Some("sidecar-issuer-test")
+        );
+        assert_eq!(parsed_job.job_protocol_allowed_providers.len(), 1);
+        assert_eq!(parsed_job.job_protocol_provider_pubkeys.len(), 1);
     }
 }

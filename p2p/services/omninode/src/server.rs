@@ -20,7 +20,7 @@ use arkhe_p2p_guard::{
     QuarantinePolicy, RevocationBroadcaster, RevocationSignal, ViolationKind,
 };
 use arkhe_spice::{InferenceChain, InferenceStepNode};
-use governance_sidecar::{IpcRequest, IpcResponse, SidecarIpcClient};
+use governance_sidecar::{IpcRequest, IpcResponse, JobStopConfirmationInput, SidecarIpcClient};
 use libp2p_core::multiaddr::Protocol;
 use libp2p_core::Multiaddr;
 use libp2p_identity::{Keypair, PeerId};
@@ -912,12 +912,13 @@ impl OmniNodeServer {
                 match client
                     .send(&IpcRequest::DispatchJob {
                         job_id,
-                        call_token,
+                        call_token: Some(call_token),
                         now_unix,
                     })
                     .await
                 {
-                    Ok(IpcResponse::JobDispatched { record }) => {
+                    Ok(IpcResponse::JobState { record }) => {
+                        let record = *record;
                         if record.state != JobState::Dispatch || record.halt_state.is_halted() {
                             return OmniNodeResponse::Error {
                                 message: format!(
@@ -961,7 +962,8 @@ impl OmniNodeServer {
                     })
                     .await
                 {
-                    Ok(IpcResponse::JobReceiptVerified { record }) => {
+                    Ok(IpcResponse::JobState { record }) => {
+                        let record = *record;
                         if record.state != JobState::Settled || record.halt_state.is_halted() {
                             return OmniNodeResponse::Error {
                                 message: format!(
@@ -1005,8 +1007,9 @@ impl OmniNodeServer {
                     })
                     .await
                 {
-                    Ok(IpcResponse::JobHaltRequested { record }) => {
-                        if record.is_stopped() {
+                    Ok(IpcResponse::JobHaltUpdated { record, stopped }) => {
+                        let record = *record;
+                        if stopped || record.is_stopped() {
                             return OmniNodeResponse::Error {
                                 message:
                                     "FAIL_CLOSED: RequestJobHalt não pode transicionar diretamente para STOPPED (I-15)"
@@ -1041,15 +1044,17 @@ impl OmniNodeServer {
                     };
                 };
                 match client
-                    .send(&IpcRequest::AckJobHalt {
+                    .send(&IpcRequest::RecordJobHaltAck {
                         job_id,
                         worker_did,
                         acked_at,
                     })
                     .await
                 {
-                    Ok(IpcResponse::JobHaltAcked { record }) => {
-                        if record.is_stopped()
+                    Ok(IpcResponse::JobHaltUpdated { record, stopped }) => {
+                        let record = *record;
+                        if stopped
+                            || record.is_stopped()
                             || !matches!(record.halt_state, HaltState::HaltAck { .. })
                         {
                             return OmniNodeResponse::Error {
@@ -1085,6 +1090,17 @@ impl OmniNodeServer {
                                 .to_string(),
                     };
                 };
+                let confirmation = match confirmation {
+                    StopConfirmation::SignedWorkerTermination(proof) => {
+                        JobStopConfirmationInput::SignedWorkerTermination { proof }
+                    }
+                    StopConfirmation::LeaseExpiredWithIsolationConfirmed {
+                        isolation_evidence_digest,
+                        ..
+                    } => JobStopConfirmationInput::LeaseExpiredWithIsolation {
+                        isolation_evidence_digest,
+                    },
+                };
                 match client
                     .send(&IpcRequest::ConfirmJobStopped {
                         job_id,
@@ -1093,8 +1109,9 @@ impl OmniNodeServer {
                     })
                     .await
                 {
-                    Ok(IpcResponse::JobStoppedConfirmed { record }) => {
-                        if !record.is_stopped() {
+                    Ok(IpcResponse::JobHaltUpdated { record, stopped }) => {
+                        let record = *record;
+                        if !stopped || !record.is_stopped() {
                             return OmniNodeResponse::Error {
                                 message:
                                     "FAIL_CLOSED: confirmação de parada não atingiu estado terminal STOPPED (I-15)"

@@ -19,7 +19,12 @@
 
 import crypto from "node:crypto";
 import {
+  ABSC_ACTION_STATES,
+  ABSC_ALLOWED_TRANSITIONS,
+  ABSC_CAPABILITY_FIELDS,
+  CAPABILITY_DOMAIN_SEPARATOR,
   OutcomeVerifier,
+  RECONCILIATION_POLICIES,
   REJECTION_CODES,
   TrustLayerError,
   canonicalizeJcs,
@@ -31,6 +36,13 @@ import {
   LIFECYCLE_STATE,
   NavigationEngine,
 } from "./browser_platform.mjs";
+
+export {
+  ABSC_ACTION_STATES,
+  ABSC_ALLOWED_TRANSITIONS,
+  ABSC_CAPABILITY_FIELDS,
+  RECONCILIATION_POLICIES,
+};
 
 /**
  * Identificador canônico do contrato de segurança do Arkhe AGI Browser.
@@ -49,89 +61,28 @@ export const ABSC_SPEC_REVISION = "0.1.0-draft";
  * `ABSC-CAPABILITY-C14N-1` (`"ARKHE-AGI-BROWSER/CAPABILITY/v1\0"` em ASCII).
  * @readonly
  */
-export const DOMAIN_SEPARATOR = Buffer.from("ARKHE-AGI-BROWSER/CAPABILITY/v1\0", "ascii");
+export const DOMAIN_SEPARATOR = CAPABILITY_DOMAIN_SEPARATOR;
 
-const INTERNAL_DOMAIN_SEPARATOR = Buffer.from("ARKHE-AGI-BROWSER/CAPABILITY/v1\0", "ascii");
+const INTERNAL_DOMAIN_SEPARATOR = Buffer.from(CAPABILITY_DOMAIN_SEPARATOR);
 const INTERNAL_JOURNAL_DOMAIN = "ARKHE-AGI-BROWSER/EFFECT-JOURNAL/v1\0";
 const INTERNAL_REMOTE_PROOF_DOMAIN = "ARKHE-AGI-BROWSER/REMOTE-RECONCILIATION/v1\0";
 const GENESIS_PREV_HASH = "0".repeat(64);
 const HEX_RE = /^[0-9a-fA-F]+$/;
 const HEX_64_LOWER_RE = /^[0-9a-f]{64}$/;
 
-/**
- * Definição ordenada canônica dos 27 campos TLV (`n = 1..27`) de `ABSC-CAPABILITY-C14N-1`.
- * Cada campo é codificado como `U16BE(n) || U32BE(len(value_bytes)) || value_bytes`.
- * @readonly
- */
-export const ABSC_CAPABILITY_FIELDS = Object.freeze([
-  Object.freeze({ number: 1, name: "token_version", encoding: "utf8" }),
-  Object.freeze({ number: 2, name: "token_id", encoding: "bytes16" }),
-  Object.freeze({ number: 3, name: "nonce", encoding: "bytes32" }),
-  Object.freeze({ number: 4, name: "issuer_id", encoding: "utf8" }),
-  Object.freeze({ number: 5, name: "audience_id", encoding: "utf8" }),
-  Object.freeze({ number: 6, name: "principal_id", encoding: "utf8" }),
-  Object.freeze({ number: 7, name: "agent_id", encoding: "utf8" }),
-  Object.freeze({ number: 8, name: "session_id", encoding: "utf8" }),
-  Object.freeze({ number: 9, name: "task_id", encoding: "utf8" }),
-  Object.freeze({ number: 10, name: "action_type", encoding: "utf8" }),
-  Object.freeze({ number: 11, name: "action_hash", encoding: "hex64_utf8" }),
-  Object.freeze({ number: 12, name: "browser_family", encoding: "utf8" }),
-  Object.freeze({ number: 13, name: "profile_id", encoding: "id_utf8" }),
-  Object.freeze({ number: 14, name: "window_id", encoding: "id_utf8" }),
-  Object.freeze({ number: 15, name: "tab_id", encoding: "id_utf8" }),
-  Object.freeze({ number: 16, name: "frame_id", encoding: "id_utf8" }),
-  Object.freeze({ number: 17, name: "origin", encoding: "utf8" }),
-  Object.freeze({ number: 18, name: "resource_url", encoding: "utf8" }),
-  Object.freeze({ number: 19, name: "navigation_generation", encoding: "u64be" }),
-  Object.freeze({ number: 20, name: "issued_at_ms", encoding: "u64be" }),
-  Object.freeze({ number: 21, name: "expires_at_ms", encoding: "u64be" }),
-  Object.freeze({ number: 22, name: "max_uses", encoding: "u64be" }),
-  Object.freeze({ number: 23, name: "idempotency_key", encoding: "utf8" }),
-  Object.freeze({ number: 24, name: "reconciliation_policy", encoding: "utf8" }),
-  Object.freeze({ number: 25, name: "approval_ref", encoding: "utf8_optional" }),
-  Object.freeze({ number: 26, name: "policy_version", encoding: "utf8" }),
-  Object.freeze({ number: 27, name: "risk_class", encoding: "utf8" }),
-]);
-
 const EXPECTED_FIELD_NAMES = new Set(ABSC_CAPABILITY_FIELDS.map((f) => f.name));
-
-/**
- * Políticas explícitas de reconciliação permitidas para resolução de estado `UNCONFIRMED`.
- * @readonly
- */
-export const RECONCILIATION_POLICIES = Object.freeze({
-  AT_MOST_ONCE: "AT_MOST_ONCE",
-  IDEMPOTENT_RETRY: "IDEMPOTENT_RETRY",
-  REMOTE_RECONCILIATION: "REMOTE_RECONCILIATION",
-});
-
 const VALID_RECONCILIATION_POLICIES = new Set(Object.values(RECONCILIATION_POLICIES));
-
-/**
- * Estados canônicos da máquina de estados estendida (`ABSC-I13..ABSC-I16`, `ABSC-I27`).
- * @readonly
- */
-export const ABSC_ACTION_STATES = Object.freeze({
-  CREATED: "CREATED",
-  VALIDATING: "VALIDATING",
-  DENIED: "DENIED",
-  AUTHORIZED: "AUTHORIZED",
-  INTENT_DURABLE: "INTENT_DURABLE",
-  DISPATCH_READY: "DISPATCH_READY",
-  DISPATCHED: "DISPATCHED",
-  ACKNOWLEDGED: "ACKNOWLEDGED",
-  OUTCOME_PENDING: "OUTCOME_PENDING",
-  COMPLETED: "COMPLETED",
-  FAILED: "FAILED",
-  UNCONFIRMED: "UNCONFIRMED",
-  CANCELLED_BEFORE_DISPATCH: "CANCELLED_BEFORE_DISPATCH",
-});
 
 const TERMINAL_STATES = new Set([
   ABSC_ACTION_STATES.DENIED,
   ABSC_ACTION_STATES.COMPLETED,
   ABSC_ACTION_STATES.FAILED,
+  ABSC_ACTION_STATES.FAILED_OUTCOME_UNVERIFIED,
+  ABSC_ACTION_STATES.REJECTED,
+  ABSC_ACTION_STATES.ABORTED,
+  ABSC_ACTION_STATES.ABORTED_REVOKED,
   ABSC_ACTION_STATES.CANCELLED_BEFORE_DISPATCH,
+  ABSC_ACTION_STATES.CONTAINED,
 ]);
 
 const PRE_LINEARIZATION_CANCELLABLE_STATES = new Set([
@@ -150,59 +101,6 @@ const PRE_DISPATCH_CRASH_STATES = new Set([
   ABSC_ACTION_STATES.INTENT_DURABLE,
   ABSC_ACTION_STATES.DISPATCH_READY,
 ]);
-
-/**
- * Grafo estrito e fechado de transições permitidas na máquina de estados estendida.
- * @readonly
- */
-export const ABSC_ALLOWED_TRANSITIONS = Object.freeze({
-  [ABSC_ACTION_STATES.CREATED]: Object.freeze([
-    ABSC_ACTION_STATES.VALIDATING,
-    ABSC_ACTION_STATES.DENIED,
-  ]),
-  [ABSC_ACTION_STATES.VALIDATING]: Object.freeze([
-    ABSC_ACTION_STATES.AUTHORIZED,
-    ABSC_ACTION_STATES.DENIED,
-  ]),
-  [ABSC_ACTION_STATES.AUTHORIZED]: Object.freeze([
-    ABSC_ACTION_STATES.INTENT_DURABLE,
-    ABSC_ACTION_STATES.CANCELLED_BEFORE_DISPATCH,
-    ABSC_ACTION_STATES.DENIED,
-  ]),
-  [ABSC_ACTION_STATES.INTENT_DURABLE]: Object.freeze([
-    ABSC_ACTION_STATES.DISPATCH_READY,
-    ABSC_ACTION_STATES.CANCELLED_BEFORE_DISPATCH,
-  ]),
-  [ABSC_ACTION_STATES.DISPATCH_READY]: Object.freeze([
-    ABSC_ACTION_STATES.DISPATCHED,
-    ABSC_ACTION_STATES.CANCELLED_BEFORE_DISPATCH,
-  ]),
-  [ABSC_ACTION_STATES.DISPATCHED]: Object.freeze([
-    ABSC_ACTION_STATES.ACKNOWLEDGED,
-    ABSC_ACTION_STATES.OUTCOME_PENDING,
-    ABSC_ACTION_STATES.FAILED,
-    ABSC_ACTION_STATES.UNCONFIRMED,
-  ]),
-  [ABSC_ACTION_STATES.ACKNOWLEDGED]: Object.freeze([
-    ABSC_ACTION_STATES.OUTCOME_PENDING,
-    ABSC_ACTION_STATES.COMPLETED,
-    ABSC_ACTION_STATES.FAILED,
-    ABSC_ACTION_STATES.UNCONFIRMED,
-  ]),
-  [ABSC_ACTION_STATES.OUTCOME_PENDING]: Object.freeze([
-    ABSC_ACTION_STATES.COMPLETED,
-    ABSC_ACTION_STATES.FAILED,
-    ABSC_ACTION_STATES.UNCONFIRMED,
-  ]),
-  [ABSC_ACTION_STATES.UNCONFIRMED]: Object.freeze([
-    ABSC_ACTION_STATES.COMPLETED,
-    ABSC_ACTION_STATES.FAILED,
-  ]),
-  [ABSC_ACTION_STATES.DENIED]: Object.freeze([]),
-  [ABSC_ACTION_STATES.COMPLETED]: Object.freeze([]),
-  [ABSC_ACTION_STATES.FAILED]: Object.freeze([]),
-  [ABSC_ACTION_STATES.CANCELLED_BEFORE_DISPATCH]: Object.freeze([]),
-});
 
 /**
  * Tipos reconhecidos de backends de armazenamento para o diário de efeitos (P0-01).

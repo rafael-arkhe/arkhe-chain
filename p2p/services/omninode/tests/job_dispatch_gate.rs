@@ -9,8 +9,9 @@ use arkhe_crypto::GatewayTrustPolicy;
 use arkhe_p2p_guard::PeerAllowlist;
 use ed25519_dalek::SigningKey;
 use governance_sidecar::{
-    build_sidecar_job_engine, AllowlistAddressChecker, Ed25519JobProtocolCrypto, GovernanceConfig,
-    GovernanceEngine, IpcRequest, IpcResponse, SidecarIpcClient, SidecarServer, SidecarWardenGate,
+    build_sidecar_job_engine, AllowlistAddressChecker, BoxedWardenGate, Ed25519JobProtocolCrypto,
+    GovernanceConfig, GovernanceEngine, IpcRequest, IpcResponse, SidecarIpcClient, SidecarServer,
+    SqliteWardenJobGate,
 };
 use libp2p_identity::Keypair;
 use omninode_service::server::{OmniNodeRequest, OmniNodeResponse, OmniNodeServer};
@@ -106,8 +107,10 @@ impl SidecarAndOmniNodeHarness {
         );
         let crypto =
             Ed25519JobProtocolCrypto::new("omninode-sidecar-issuer", sidecar_key, provider_keys);
-        let warden_gate = SidecarWardenGate::open_sqlite_wal(&wal_path, "governance-sidecar:test")
-            .expect("abrir WAL SQLite para revogações de call_token");
+        let warden_gate = BoxedWardenGate::new(
+            SqliteWardenJobGate::open_sqlite_wal(&wal_path, "governance-sidecar:test")
+                .expect("abrir WAL SQLite para revogações de call_token"),
+        );
         let job_engine = build_sidecar_job_engine(checker, warden_gate, crypto);
 
         let sidecar = SidecarServer::bind(&socket_path, gov_engine)
