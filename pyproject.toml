@@ -24,10 +24,12 @@ dependencies = [
     "catedral-os",
     "sophia-v5",
     "arkhe-rf",
+    "arkhe-quantum-validator",
 ]
 
 [project.optional-dependencies]
 analytics = ["arkhe-rf[analytics]"]
+quantum = ["arkhe-rf[quantum]", "arkhe-quantum-validator[quantum]"]
 rsi-jax = ["arkhe-rsi-jax[jax]"]
 cpsat = ["quadratic-agi[cpsat]"]
 ml = ["torch>=2.0"]
@@ -69,6 +71,7 @@ members = [
     "python/packages/catedral-os",
     "python/packages/sophia-v5",
     "python/packages/arkhe-rf",
+    "python/packages/arkhe-quantum-validator",
 ]
 exclude = [
     "packaging/skills/claims-ledger-workspace/**",
@@ -91,6 +94,7 @@ cathedral-arkhe = { workspace = true }
 catedral-os = { workspace = true }
 sophia-v5 = { workspace = true }
 arkhe-rf = { workspace = true }
+arkhe-quantum-validator = { workspace = true }
 torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
 
 [[tool.uv.index]]

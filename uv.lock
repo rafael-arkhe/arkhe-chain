@@ -23,6 +23,7 @@ members = [
     "arkhe-ecosystem",
     "arkhe-native",
     "arkhe-python-runtime",
+    "arkhe-quantum-validator",
     "arkhe-rf",
     "arkhe-rsi-jax",
     "arkhe-runtime",
@@ -286,6 +287,7 @@ dependencies = [
     { name = "arkhe-attestation", extra = ["solidity"] },
     { name = "arkhe-native" },
     { name = "arkhe-python-runtime" },
+    { name = "arkhe-quantum-validator" },
     { name = "arkhe-rf" },
     { name = "arkhe-rsi-jax" },
     { name = "arkhe-runtime" },
@@ -317,6 +319,10 @@ ml = [
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
     { name = "torch", version = "2.16.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'linux'" },
 ]
+quantum = [
+    { name = "arkhe-quantum-validator", extra = ["quantum"] },
+    { name = "arkhe-rf", extra = ["quantum"] },
+]
 rsi-jax = [
     { name = "arkhe-rsi-jax", extra = ["jax"] },
 ]
@@ -336,8 +342,11 @@ requires-dist = [
     { name = "arkhe-attestation", extras = ["solidity"], editable = "python/arkhe-attestation" },
     { name = "arkhe-native", editable = "python/arkhe-native" },
     { name = "arkhe-python-runtime", editable = "integrations/arkhe-python-runtime" },
+    { name = "arkhe-quantum-validator", editable = "python/packages/arkhe-quantum-validator" },
+    { name = "arkhe-quantum-validator", extras = ["quantum"], marker = "extra == 'quantum'", editable = "python/packages/arkhe-quantum-validator" },
     { name = "arkhe-rf", editable = "python/packages/arkhe-rf" },
     { name = "arkhe-rf", extras = ["analytics"], marker = "extra == 'analytics'", editable = "python/packages/arkhe-rf" },
+    { name = "arkhe-rf", extras = ["quantum"], marker = "extra == 'quantum'", editable = "python/packages/arkhe-rf" },
     { name = "arkhe-rsi-jax", editable = "python/packages/arkhe-rsi-jax" },
     { name = "arkhe-rsi-jax", extras = ["jax"], marker = "extra == 'rsi-jax'", editable = "python/packages/arkhe-rsi-jax" },
     { name = "arkhe-runtime", editable = "cognition/arkhe-runtime" },
@@ -358,7 +367,7 @@ requires-dist = [
     { name = "torch", marker = "sys_platform == 'linux' and extra == 'ml'", specifier = ">=2.0", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torch", marker = "sys_platform != 'linux' and extra == 'ml'", specifier = ">=2.0" },
 ]
-provides-extras = ["analytics", "rsi-jax", "cpsat", "ml", "dev"]
+provides-extras = ["analytics", "quantum", "rsi-jax", "cpsat", "ml", "dev"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -405,6 +414,28 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'api'", specifier = ">=0.30" },
 ]
 provides-extras = ["api", "test"]
+
+[[package]]
+name = "arkhe-quantum-validator"
+version = "0.1.0"
+source = { editable = "python/packages/arkhe-quantum-validator" }
+
+[package.optional-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "ruff" },
+]
+quantum = [
+    { name = "qiskit" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
+    { name = "qiskit", marker = "extra == 'quantum'", specifier = ">=2.0" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4" },
+]
+provides-extras = ["quantum", "dev"]
 
 [[package]]
 name = "arkhe-rf"

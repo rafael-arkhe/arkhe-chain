@@ -38,7 +38,7 @@ pub fn verify_under_policy(
     if policy_json.len() > 4096 {
         return reject("POLICY_TOO_LARGE");
     }
-    let Ok(policy) = crate::parse_strict_json::<VerifierPolicy>(policy_json) else {
+    let Ok(policy) = crate::canonical::parse_strict_json::<VerifierPolicy>(policy_json) else {
         return reject("POLICY_INVALID");
     };
     if policy.max_status_age_seconds == 0 || policy.max_status_age_seconds > 3600 {

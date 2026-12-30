@@ -1,0 +1,258 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/quantum-execution-envelope.schema.json",
+  "title": "Arkhe Quantum Execution Envelope v1",
+  "description": "Contrato JSON Schema versionado e fail-closed para envelopes de execução quântica, governando provedores (local_aer_ideal, local_aer_noisy, ibm_quantum_qpu, azure_quantum_qpu), proveniência de circuito (OpenQASM 3 / QIR hash, seed, shots, calibration_timestamp, sdk_version) e barreira de autoridade (authority_eligible: false).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "execution_regime",
+    "provider",
+    "backend_name",
+    "sdk_version",
+    "circuit_ir_format",
+    "circuit_hash",
+    "seed",
+    "shots",
+    "calibration_timestamp",
+    "noise_model_applied",
+    "authority_eligible",
+    "provenance_signature",
+    "payload"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0",
+      "description": "Versão canônica do contrato do envelope de execução quântica."
+    },
+    "execution_regime": {
+      "type": "string",
+      "enum": [
+        "local_aer_ideal",
+        "local_aer_noisy",
+        "ibm_quantum_qpu",
+        "azure_quantum_qpu"
+      ],
+      "description": "Regime físico ou de simulação em que o circuito quântico foi executado."
+    },
+    "provider": {
+      "type": "string",
+      "enum": [
+        "qiskit_statevector_sampler",
+        "qiskit_aer_simulator",
+        "ibm_quantum_runtime",
+        "azure_quantum"
+      ],
+      "description": "Adaptador de provedor responsável pela execução do circuito."
+    },
+    "backend_name": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "Identificador explícito do backend (ex.: statevector_sampler, aer_simulator, ibm_fez, ionq.qpu.aria-1)."
+    },
+    "sdk_version": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "Versão exata do SDK quântico utilizado na geração e execução do circuito."
+    },
+    "circuit_ir_format": {
+      "type": "string",
+      "enum": [
+        "openqasm3",
+        "qir"
+      ],
+      "description": "Representação intermediária canônica do circuito submetido ao hash criptográfico."
+    },
+    "circuit_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Digest SHA-256 hexadecimal minúsculo (64 caracteres) da representação OpenQASM 3 ou QIR do circuito."
+    },
+    "seed": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Semente determinística de transpilação/simulação quando aplicável; pode ser nula em hardware QPU real."
+    },
+    "shots": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Número estritamente positivo de amostras (shots) executadas."
+    },
+    "calibration_timestamp": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+      "description": "Timestamp RFC 3339 da calibração de ruído/QPU; obrigatório para local_aer_noisy, ibm_quantum_qpu e azure_quantum_qpu."
+    },
+    "noise_model_applied": {
+      "type": "boolean",
+      "description": "Indica se um modelo de ruído físico/calibrado (ou ruído real de QPU) esteve ativo na execução."
+    },
+    "authority_eligible": {
+      "type": "boolean",
+      "const": false,
+      "description": "Barreira epistêmica obrigatória: resultados quânticos nunca são elegíveis como prova de autoridade sem verificação independente."
+    },
+    "provenance_signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "algorithm",
+        "payload_sha256",
+        "signature_hex",
+        "signer_id",
+        "signed_at"
+      ],
+      "properties": {
+        "algorithm": {
+          "type": "string",
+          "enum": [
+            "sha256-envelope-digest-v1",
+            "ed25519",
+            "ml-dsa-65"
+          ],
+          "description": "Algoritmo de assinatura ou selagem determinística dos metadados de proveniência."
+        },
+        "payload_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "SHA-256 canônico dos metadados de circuito (schema_version, execution_regime, provider, backend_name, sdk_version, circuit_ir_format, circuit_hash, seed, shots, calibration_timestamp, noise_model_applied, authority_eligible)."
+        },
+        "signature_hex": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64,16384}$",
+          "description": "Assinatura ou selo hexadecimal vinculando os metadados de proveniência."
+        },
+        "signer_id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Identificador do emissor da proveniência."
+        },
+        "signed_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+          "description": "Timestamp RFC 3339 da geração da assinatura de proveniência."
+        }
+      },
+      "description": "Assinatura de proveniência vinculada aos metadados do circuito."
+    },
+    "payload": {
+      "type": "object",
+      "description": "Métricas e artefatos observacionais produzidos pela execução quântica (não autoritativos)."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "execution_regime": {
+            "const": "local_aer_ideal"
+          }
+        },
+        "required": [
+          "execution_regime"
+        ]
+      },
+      "then": {
+        "properties": {
+          "provider": {
+            "enum": [
+              "qiskit_statevector_sampler",
+              "qiskit_aer_simulator"
+            ]
+          },
+          "noise_model_applied": {
+            "const": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "execution_regime": {
+            "const": "local_aer_noisy"
+          }
+        },
+        "required": [
+          "execution_regime"
+        ]
+      },
+      "then": {
+        "properties": {
+          "provider": {
+            "const": "qiskit_aer_simulator"
+          },
+          "noise_model_applied": {
+            "const": true
+          },
+          "calibration_timestamp": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "execution_regime": {
+            "const": "ibm_quantum_qpu"
+          }
+        },
+        "required": [
+          "execution_regime"
+        ]
+      },
+      "then": {
+        "properties": {
+          "provider": {
+            "const": "ibm_quantum_runtime"
+          },
+          "noise_model_applied": {
+            "const": true
+          },
+          "calibration_timestamp": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "execution_regime": {
+            "const": "azure_quantum_qpu"
+          }
+        },
+        "required": [
+          "execution_regime"
+        ]
+      },
+      "then": {
+        "properties": {
+          "provider": {
+            "const": "azure_quantum"
+          },
+          "noise_model_applied": {
+            "const": true
+          },
+          "calibration_timestamp": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ]
+}

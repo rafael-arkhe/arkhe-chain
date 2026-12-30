@@ -1244,13 +1244,14 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --no-cache-dir "uv>=0.6,<1.0"
-          uv sync --frozen --package arkhe-rf --extra analytics --extra ml --extra quantum --group dev
+          uv sync --frozen --package arkhe-rf --package arkhe-quantum-validator --extra analytics --extra ml --extra quantum --extra dev
           uv run --frozen --no-sync python -c "import torch; assert '+cpu' in torch.__version__, f'Esperado wheel CPU do PyTorch, obtido: {torch.__version__}'; print(f'PyTorch CPU verificado: {torch.__version__}')"
       - name: Run arkhe-rf ML, Quantum & non-leakage suite with fail-closed zero-skip gate
         run: |
           set -euo pipefail
           uv run --frozen --no-sync pytest \
             python/packages/arkhe-rf/tests \
+            python/packages/arkhe-quantum-validator/tests \
             --import-mode=importlib \
             --junitxml=/tmp/arkhe-rf-ml-junit.xml \
             -v
@@ -1275,6 +1276,8 @@ jobs:
               "test_quantum_pipeline",
               "test_qpe_estimator",
               "test_elt_duckdb_consumer",
+              "test_validator_v3",
+              "test_grover_corrected",
           )
           executed_by_module = {mod: 0 for mod in required_modules}
           skipped_cases = []

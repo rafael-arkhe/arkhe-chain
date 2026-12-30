@@ -15,9 +15,11 @@ clássico (numpy puro) fica disponível.
 from __future__ import annotations
 
 import math
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
 import numpy as np
+
+from .quantum_envelope import AerSimulatorAdapter, StatevectorSamplerAdapter
 
 ExecutionRegime = Literal["ideal_statevector", "noisy_simulator", "qpu_hardware"]
 
@@ -35,9 +37,13 @@ class _QPEResultRequired(TypedDict):
     n_est: int
     shots: int
     seed: int
-    execution_regime: ExecutionRegime
+    simulation_mode: ExecutionRegime
+    execution_regime: str
     backend: str
     authority: str
+    sdk_version: str
+    authority_eligible: bool
+    quantum_execution_envelope: dict[str, Any]
 
 
 class QPEResult(_QPEResultRequired, total=False):
@@ -62,7 +68,7 @@ __all__ = [
 
 try:
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister, transpile
-    from qiskit.primitives import StatevectorSampler
+    from qiskit.primitives import StatevectorSampler  # noqa: F401
 
     QISKIT_AVAILABLE = True
 except ImportError:  # pragma: no cover
@@ -236,9 +242,14 @@ def run_qpe(
 
     noise_metadata: dict[str, float] | None = None
     if regime == "ideal_statevector":
-        sampler = StatevectorSampler(seed=seed_int)
-        job = sampler.run([qc], shots=shots_int)
-        raw_counts = job.result()[0].data.c.get_counts()
+        adapter = StatevectorSamplerAdapter(signer_id="arkhe-rf-qpe-estimator")
+        raw_counts, envelope = adapter.run(
+            qc,
+            shots=shots_int,
+            seed=seed_int,
+            classical_register="c",
+            payload={"n_est": n_est_int, "unitary_phase": phase, "simulation_mode": regime},
+        )
         backend_name = "qiskit.primitives.StatevectorSampler"
     else:
         if not QISKIT_AER_AVAILABLE:
@@ -249,8 +260,23 @@ def run_qpe(
         noise_model = _build_aer_noise_model(p1, p2, ro)
         simulator = AerSimulator(noise_model=noise_model, seed_simulator=seed_int)
         transpiled = transpile(qc, simulator, optimization_level=0)
-        job = simulator.run(transpiled, shots=shots_int, seed_simulator=seed_int)
-        raw_counts = job.result().get_counts()
+        aer_adapter = AerSimulatorAdapter(
+            noise_model=noise_model,
+            signer_id="arkhe-rf-qpe-estimator",
+        )
+        raw_counts, envelope = aer_adapter.run(
+            transpiled,
+            shots=shots_int,
+            seed=seed_int,
+            payload={
+                "n_est": n_est_int,
+                "unitary_phase": phase,
+                "simulation_mode": regime,
+                "depolarizing_1q": p1,
+                "depolarizing_2q": p2,
+                "readout_error": ro,
+            },
+        )
         backend_name = "qiskit_aer.AerSimulator"
         noise_metadata = {
             "depolarizing_1q": p1,
@@ -276,9 +302,13 @@ def run_qpe(
         "n_est": n_est_int,
         "shots": shots_int,
         "seed": seed_int,
-        "execution_regime": regime,
+        "simulation_mode": regime,
+        "execution_regime": str(envelope["execution_regime"]),
         "backend": backend_name,
         "authority": SIMULATION_AUTHORITY,
+        "sdk_version": str(envelope["sdk_version"]),
+        "authority_eligible": False,
+        "quantum_execution_envelope": envelope,
     }
     if noise_metadata is not None:
         result["noise_model"] = noise_metadata

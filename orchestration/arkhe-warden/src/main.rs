@@ -31,9 +31,12 @@ struct Args {
     /// Lista separada por vírgulas de UIDs de clientes autorizados (W1–W3, status, health) via SO_PEERCRED.
     #[arg(long, value_delimiter = ',')]
     allowed_client_uids: Vec<u32>,
-    /// Lista separada por vírgulas de UIDs de operadores autorizados (W1–W4 incluindo reset) via SO_PEERCRED.
+    /// Lista separada por vírgulas de UIDs de operadores autorizados (W1–W3, status, health) via SO_PEERCRED.
     #[arg(long, value_delimiter = ',')]
     allowed_operator_uids: Vec<u32>,
+    /// Lista separada por vírgulas de UIDs de autoridades de reset não-operador (W4 reset — R-I40) via SO_PEERCRED.
+    #[arg(long, value_delimiter = ',')]
+    allowed_reset_authority_uids: Vec<u32>,
     /// Lista opcional separada por vírgulas de PIDs autorizados via SO_PEERCRED.
     #[arg(long, value_delimiter = ',')]
     allowed_pids: Option<Vec<i32>>,
@@ -242,12 +245,22 @@ async fn run() -> Result<(), String> {
     } else {
         args.allowed_operator_uids
     };
+    let reset_authority_uids = if args.allowed_reset_authority_uids.is_empty() {
+        parse_env_u32_list("ARKHE_WARDEN_RESET_AUTHORITY_UIDS")?
+    } else {
+        args.allowed_reset_authority_uids
+    };
     let allowed_pids = match args.allowed_pids {
         Some(pids) => Some(pids),
         None => parse_env_i32_list("ARKHE_WARDEN_ALLOWED_PIDS")?,
     };
-    let policy = WardenPeerPolicy::new(client_uids, operator_uids, allowed_pids)
-        .map_err(|e| e.to_string())?;
+    let policy = WardenPeerPolicy::new(
+        client_uids,
+        operator_uids,
+        reset_authority_uids,
+        allowed_pids,
+    )
+    .map_err(|e| e.to_string())?;
     let initial_mode = if args.open_initial {
         InitialWardenMode::Open
     } else {
