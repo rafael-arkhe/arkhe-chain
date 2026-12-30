@@ -1374,13 +1374,721 @@ def export_gate_evidence(
     return exported
 
 
-def collect_behavioral_evidence(seed: int = 42) -> EvidenceBundleInput:
-    """Executa deterministicamente os 16 pares RC-T001..RC-T016 + RC-LAB-001 (contrato)."""
-    if isinstance(seed, bool) or not isinstance(seed, int):
-        raise InvalidPayloadError("Campo 'seed' deve ser um inteiro.")
-    raise NotImplementedError(
-        "FAIL_CLOSED: coletor comportamental RC-T001..RC-T016 ainda não vinculado à implementação."
+def _assert_probe_rejects(
+    expected_exc: type[BaseException] | tuple[type[BaseException], ...],
+    fn: Any,
+    probe_label: str,
+) -> str:
+    """Executa probe negativo e exige rejeição fail-closed com a exceção esperada."""
+    try:
+        fn()
+    except expected_exc as exc:
+        return f"{probe_label}:blocked({type(exc).__name__})"
+    raise EpistemicRejectionError(
+        f"FAIL_CLOSED: probe negativo '{probe_label}' não lançou rejeição esperada "
+        f"({expected_exc!r}).",
+        error_code="NEGATIVE_PROBE_FAILED",
     )
+
+
+class CanonicalBehavioralEvidenceCollector:
+    """Coletor executável determinístico (stdlib-only) para RC-T001..RC-T016 + RC-LAB-001."""
+
+    def collect(self, *, seed: int = 42) -> EvidenceBundleInput:
+        """Executa os 16 pares positivo+negativo RC-T001..RC-T016 e RC-LAB-001 com SHA-256 real."""
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise InvalidPayloadError("Campo 'seed' deve ser um inteiro.")
+
+        ir_mod, ir_err = _import_optional_module("reality_compiler.ir_contracts")
+        comp_mod, comp_err = _import_optional_module("reality_compiler.compiler_engine")
+        eval_mod, eval_err = _import_optional_module("reality_compiler.evaluation_revision")
+        missing = [
+            name
+            for name, mod in (
+                ("reality_compiler.ir_contracts", ir_mod),
+                ("reality_compiler.compiler_engine", comp_mod),
+                ("reality_compiler.evaluation_revision", eval_mod),
+            )
+            if mod is None
+        ]
+        if missing:
+            raise SubsystemUnavailableError(
+                "FAIL_CLOSED: subsistemas da Onda 1 indisponíveis para coleta comportamental: "
+                f"{', '.join(missing)}.",
+                details={"missing_modules": missing, "errors": [ir_err, comp_err, eval_err]},
+            )
+
+        fixed_ts = datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)
+        fixed_ts_iso = "2026-12-29T12:00:00Z"
+        lab_report = eval_mod.run_rc_lab_001(seed=seed)
+        lab_dict = _serialize_rc_lab_001_report(lab_report)
+        lab_evidence = RcLab001Evidence(
+            lab_id=str(lab_dict["lab_id"]),
+            seed=int(lab_dict["seed"]),
+            linear_status=str(lab_dict["linear_status"]),
+            quadratic_status=str(lab_dict["quadratic_status"]),
+            report_sha256=str(lab_dict["report_sha256"]),
+            holdout_commitment_sha256=str(lab_dict["holdout_commitment_sha256"]),
+        )
+
+        test_executions: list[TestExecutionEvidence] = []
+
+        def _record(
+            test_id: str,
+            invariant_id: str,
+            pos: Sequence[str],
+            neg: Sequence[str],
+            probe_data: Mapping[str, Any],
+        ) -> None:
+            _, digest = _sha256_canonical(
+                {
+                    "seed": seed,
+                    "test_id": test_id,
+                    "invariant_id": invariant_id,
+                    "positive_evidence": list(pos),
+                    "negative_evidence": list(neg),
+                    "probe_data": dict(probe_data),
+                }
+            )
+            test_executions.append(
+                TestExecutionEvidence(
+                    test_id=test_id,
+                    invariant_id=invariant_id,
+                    positive_evidence=tuple(pos),
+                    negative_evidence=tuple(neg),
+                    evidence_digest_sha256=digest,
+                    passed=True,
+                    notes=f"seed={seed};probe={test_id}",
+                )
+            )
+
+        # RC-T001 / RC-I01: Epistemic Separation
+        gw_t001 = ir_mod.ObservationGateway()
+        raw_t001 = gw_t001.ingest(
+            source_id=f"sensor-t001-{seed}",
+            payload={"value": 298.15, "uncertainty": 0.05, "unit": "K"},
+            observed_at_utc=fixed_ts,
+            observation_id=f"obs-t001-{seed}",
+        )
+        parser_t001 = ir_mod.EpistemicParser()
+        obs_node_t001 = parser_t001.parse_node(
+            node_id=f"node-obs-t001-{seed}",
+            category=ir_mod.EpistemicCategory.OBSERVATION,
+            maturity=ir_mod.EpistemicMaturity.IMPLEMENTED,
+            extension=ir_mod.RealityExtension.PHYSICAL,
+            symbol_type="PhysicalMeasurement",
+            payload={"value": 298.15, "uncertainty": 0.05, "unit": "K"},
+            origin=ir_mod.DataOrigin.SENSOR,
+            observation_record=raw_t001,
+        )
+        ev_node_t001 = parser_t001.promote_node(
+            obs_node_t001,
+            ir_mod.EpistemicCategory.EVIDENCE,
+            target_maturity=ir_mod.EpistemicMaturity.TESTED,
+        )
+        neg_t001 = _assert_probe_rejects(
+            ir_mod.EpistemicLaunderingError,
+            lambda: parser_t001.parse_node(
+                node_id="launder-t001",
+                category=ir_mod.EpistemicCategory.OBSERVATION,
+                maturity=ir_mod.EpistemicMaturity.VERIFIED_IN_SCOPE,
+                extension=ir_mod.RealityExtension.CORE,
+                symbol_type="GenericEntity",
+                payload={"label": "hipotese promovida"},
+                origin=ir_mod.DataOrigin.DERIVED,
+                source_category=ir_mod.EpistemicCategory.HYPOTHESIS,
+            ),
+            "RC-T001:hypothesis_to_observation",
+        )
+        _record(
+            "RC-T001",
+            "RC-I01",
+            (
+                f"RC-T001:positive:OBSERVATION->EVIDENCE:{ev_node_t001.observation_digest_sha256[:16]}",
+            ),
+            (neg_t001,),
+            {"obs_digest": raw_t001.raw_digest_sha256, "promoted": ev_node_t001.category.value},
+        )
+
+        # RC-T002 / RC-I02: Model Reality Separation
+        sim_spec_t002 = comp_mod.ModelSpec(
+            model_id=f"mdl-t002-{seed}",
+            name="SimSeparationModel",
+            expression="2.0 * x**2 + 1.0",
+            domain_min=-5.0,
+            domain_max=5.0,
+        )
+        sim_res_t002 = comp_mod.ExecutionEngine().execute(
+            sim_spec_t002,
+            [1.0, 2.0],
+            comp_mod.ExecutionMode.CLASSICAL_SIMULATION,
+        )
+        if not sim_res_t002.is_synthetic or sim_res_t002.epistemic_category != "PREDICTION":
+            raise EpistemicRejectionError(
+                "FAIL_CLOSED: RC-T002 simulação não marcada como sintética."
+            )
+        neg_t002 = _assert_probe_rejects(
+            ir_mod.EpistemicLaunderingError,
+            lambda: parser_t001.parse_node(
+                node_id="synth-obs-t002",
+                category=ir_mod.EpistemicCategory.OBSERVATION,
+                maturity=ir_mod.EpistemicMaturity.TESTED,
+                extension=ir_mod.RealityExtension.PHYSICAL,
+                symbol_type="PhysicalMeasurement",
+                payload={"value": 9.81, "uncertainty": 0.01, "unit": "m/s^2"},
+                origin="simulation",
+                is_synthetic=True,
+            ),
+            "RC-T002:synthetic_as_observation",
+        )
+        _record(
+            "RC-T002",
+            "RC-I02",
+            (f"RC-T002:positive:simulation_is_synthetic=True:{sim_res_t002.execution_id}",),
+            (neg_t002,),
+            {
+                "execution_id": sim_res_t002.execution_id,
+                "category": sim_res_t002.epistemic_category,
+            },
+        )
+
+        # RC-T003 / RC-I03: Validation Separation (RC-AC21)
+        ledger_t003 = eval_mod.NegativeEvidenceLedger()
+        rev_engine_t003 = eval_mod.TheoryRevisionEngine(ledger_t003)
+        formal_hyp_t003 = eval_mod.TheoryHypothesis(
+            hypothesis_id=f"hyp-t003-{seed}",
+            model_family="verified_solver_code",
+            version=1,
+            parameters=(("a", 1.0),),
+            scope_domain="free_fall_t_in_[0.5,5.0]",
+            software_formal_proof=eval_mod.SoftwareFormalProofStatus.LEAN_OR_WASM_PROVED,
+        )
+        bad_metrics_t003 = eval_mod.EmpiricalEvaluationMetrics(
+            hypothesis_id=formal_hyp_t003.hypothesis_id,
+            theory_version=1,
+            rmse=3.5,
+            max_abs_error=5.0,
+            sample_count=12,
+            holdout_commitment_sha256=lab_evidence.holdout_commitment_sha256,
+            audit_token_hash=hashlib.sha256(f"tok-t003-{seed}".encode()).hexdigest(),
+        )
+        rev_rec_t003 = rev_engine_t003.evaluate_and_revise(
+            hypothesis=formal_hyp_t003,
+            metrics=bad_metrics_t003,
+            verification_rmse_threshold=0.5,
+            falsification_rmse_threshold=1.0,
+        )
+        neg_t003 = _assert_probe_rejects(
+            eval_mod.EmpiricalConflationError,
+            lambda: rev_engine_t003.promote_from_software_proof_only(formal_hyp_t003),
+            "RC-T003:formal_proof_as_empirical",
+        )
+        _record(
+            "RC-T003",
+            "RC-I03",
+            (
+                f"RC-T003:positive:formal={rev_rec_t003.software_formal_proof.value},"
+                f"empirical={rev_rec_t003.status.value}",
+            ),
+            (neg_t003,),
+            {
+                "formal_status": rev_rec_t003.software_formal_proof.value,
+                "empirical_status": rev_rec_t003.status.value,
+            },
+        )
+
+        # RC-T004 / RC-I04: Provenance Completeness
+        graph_t004 = ir_mod.RealityIRGraph(
+            graph_id=f"graph-t004-{seed}",
+            active_extensions=frozenset(
+                {ir_mod.RealityExtension.CORE, ir_mod.RealityExtension.PHYSICAL}
+            ),
+            nodes=(obs_node_t001,),
+            edges=(),
+            agents=(ir_mod.ProvenanceAgent(agent_id="rc-collector", name="Reality Compiler"),),
+            activities=(
+                ir_mod.ProvenanceActivity(
+                    activity_id=f"act-t004-{seed}",
+                    label="Collect Provenance Probe",
+                    started_at_utc=fixed_ts_iso,
+                    ended_at_utc=fixed_ts_iso,
+                    agent_id="rc-collector",
+                ),
+            ),
+            created_at_utc=fixed_ts_iso,
+            title="Provenance Probe",
+        )
+        prov_t004 = graph_t004.to_prov_dm()
+        neg_t004 = _assert_probe_rejects(
+            ir_mod.ObservationIntegrityError,
+            lambda: gw_t001.verify_integrity(
+                raw_t001,
+                candidate_payload={"value": 999.9, "uncertainty": 0.05, "unit": "K"},
+            ),
+            "RC-T004:tampered_observation_provenance",
+        )
+        _record(
+            "RC-T004",
+            "RC-I04",
+            (
+                f"RC-T004:positive:prov_entities={len(prov_t004['entity'])},"
+                f"digest={graph_t004.canonical_digest_sha256[:16]}",
+            ),
+            (neg_t004,),
+            {"graph_digest": graph_t004.canonical_digest_sha256},
+        )
+
+        # RC-T005 / RC-I05: Uncertainty Preservation
+        meas_engine = ir_mod.MeasurementEngine()
+        dist_q = ir_mod.MeasurementQuantity(
+            value=10.0, uncertainty=0.2, dimension=ir_mod.DIM_LENGTH, unit_label="m"
+        )
+        time_q = ir_mod.MeasurementQuantity(
+            value=2.0, uncertainty=0.1, dimension=ir_mod.DIM_TIME, unit_label="s"
+        )
+        vel_q = meas_engine.div(dist_q, time_q)
+        neg_t005_dim = _assert_probe_rejects(
+            ir_mod.DimensionalMismatchError,
+            lambda: meas_engine.add(dist_q, time_q),
+            "RC-T005:dimensional_mismatch",
+        )
+        neg_t005_unc = _assert_probe_rejects(
+            ValueError,
+            lambda: ir_mod.MeasurementQuantity(
+                value=1.0, uncertainty=-0.01, dimension=ir_mod.DIMENSIONLESS
+            ),
+            "RC-T005:negative_uncertainty",
+        )
+        _record(
+            "RC-T005",
+            "RC-I05",
+            (f"RC-T005:positive:velocity={vel_q.value:.4f}+/-{vel_q.uncertainty:.6f}",),
+            (neg_t005_dim, neg_t005_unc),
+            {"velocity": round(vel_q.value, 6), "uncertainty": round(vel_q.uncertainty, 6)},
+        )
+
+        # RC-T006 / RC-I06: Semantic Preservation
+        compiler_t006 = comp_mod.VerifiedCompiler()
+        valid_spec_t006 = comp_mod.ModelSpec(
+            model_id=f"mdl-t006-{seed}",
+            name="SemanticPreservedModel",
+            expression="a * x**2 + c",
+            parameters=(("a", 2.0), ("c", 1.0)),
+            domain_min=-5.0,
+            domain_max=5.0,
+            reference_samples=((-2.0, 9.0), (0.0, 1.0), (2.0, 9.0)),
+            max_verification_error=1e-3,
+            min_validation_coverage=1.0,
+        )
+        fmi_t006 = compiler_t006.compile(valid_spec_t006, comp_mod.CompilationTarget.FMI_3_0_2)
+        divergent_spec_t006 = comp_mod.ModelSpec(
+            model_id=f"mdl-t006-bad-{seed}",
+            name="DivergentModel",
+            expression="x + 1.0",
+            domain_min=-5.0,
+            domain_max=5.0,
+            reference_samples=((1.0, 100.0), (2.0, 200.0)),
+            max_verification_error=1e-3,
+            min_validation_coverage=0.9,
+        )
+        neg_t006 = _assert_probe_rejects(
+            comp_mod.CompilationVerificationError,
+            lambda: compiler_t006.compile(
+                divergent_spec_t006, comp_mod.CompilationTarget.FMI_3_0_2
+            ),
+            "RC-T006:divergent_vvuq_compilation",
+        )
+        _record(
+            "RC-T006",
+            "RC-I06",
+            (f"RC-T006:positive:FMI_3_0_2:{fmi_t006.receipt.artifact_digest_sha256[:16]}",),
+            (neg_t006,),
+            {"artifact_digest": fmi_t006.receipt.artifact_digest_sha256},
+        )
+
+        # RC-T007 / RC-I07: Hypothesis Competition
+        hyp_gen_t007 = comp_mod.HypothesisGenerator()
+        h1_t007 = comp_mod.HypothesisSpec(
+            hypothesis_id=f"h-lin-{seed}",
+            statement="y = 2*x + 1",
+            variables=("x", "y"),
+            falsification_criteria=("RMSE > 0.05 no holdout",),
+            predicted_observable="y",
+        )
+        h2_t007 = comp_mod.HypothesisSpec(
+            hypothesis_id=f"h-quad-{seed}",
+            statement="y = 2*x**2 + 1",
+            variables=("x", "y"),
+            falsification_criteria=("RMSE > 0.05 no holdout",),
+            predicted_observable="y",
+        )
+        hyp_gen_t007.generate_competing([h1_t007, h2_t007])
+        evals_t007 = hyp_gen_t007.evaluate_competing(
+            [(1.0, 3.0), (2.0, 9.0), (3.0, 19.0)],
+            {
+                h1_t007.hypothesis_id: lambda x: 2.0 * x + 1.0,
+                h2_t007.hypothesis_id: lambda x: 2.0 * (x**2) + 1.0,
+            },
+            tolerance=0.05,
+        )
+        neg_t007 = _assert_probe_rejects(
+            comp_mod.NonFalsifiableHypothesisError,
+            lambda: comp_mod.HypothesisSpec(
+                hypothesis_id="h-non-falsifiable",
+                statement="Sem critérios",
+                variables=("x", "y"),
+                falsification_criteria=(),
+                predicted_observable="y",
+            ),
+            "RC-T007:non_falsifiable_hypothesis",
+        )
+        _record(
+            "RC-T007",
+            "RC-I07",
+            (f"RC-T007:positive:competing_preserved={len(hyp_gen_t007.list_hypotheses())}",),
+            (neg_t007,),
+            {"competing_count": len(hyp_gen_t007.list_hypotheses()), "evaluated": len(evals_t007)},
+        )
+
+        # RC-T008 / RC-I08: Holdout Isolation
+        holdout_recs_t008 = (
+            eval_mod.ObservationRecord(record_id="h1", x=1.0, y=4.905),
+            eval_mod.ObservationRecord(record_id="h2", x=2.0, y=19.62),
+        )
+        vault_t008 = eval_mod.SealedHoldoutVault(
+            holdout_recs_t008,
+            audit_token=f"tok-t008-{seed}",
+            vault_id=f"vault-t008-{seed}",
+        )
+        neg_t008_leak = _assert_probe_rejects(
+            eval_mod.HoldoutLeakageError,
+            lambda: vault_t008.open_for_evaluation(f"tok-t008-{seed}"),
+            "RC-T008:training_phase_leakage",
+        )
+        vault_t008.enter_independent_evaluation()
+        _, receipt_t008 = vault_t008.open_for_evaluation(f"tok-t008-{seed}")
+        neg_t008_reuse = _assert_probe_rejects(
+            eval_mod.HoldoutLeakageError,
+            lambda: vault_t008.open_for_evaluation(f"tok-t008-{seed}"),
+            "RC-T008:token_reuse_blocked",
+        )
+        _record(
+            "RC-T008",
+            "RC-I08",
+            (f"RC-T008:positive:holdout_round={receipt_t008.evaluation_round}",),
+            (neg_t008_leak, neg_t008_reuse),
+            {"commitment": receipt_t008.commitment_sha256},
+        )
+
+        # RC-T009 / RC-I09: Independent Verification
+        indep_t009 = eval_mod.verify_independent_evaluator(
+            reviewer_id="independent-auditor-v1",
+            generator_id="symbolic-generator-v1",
+            reviewer_dependencies=("independent-checker-core",),
+            generator_dependencies=("symbolic-search-engine",),
+        )
+        neg_t009_self = _assert_probe_rejects(
+            eval_mod.CircularVerificationError,
+            lambda: eval_mod.verify_independent_evaluator(
+                reviewer_id="symbolic-generator-v1",
+                generator_id="symbolic-generator-v1",
+            ),
+            "RC-T009:circular_self_review",
+        )
+        neg_t009_dep = _assert_probe_rejects(
+            eval_mod.CircularVerificationError,
+            lambda: eval_mod.verify_independent_evaluator(
+                reviewer_id="reviewer-b",
+                generator_id="generator-a",
+                reviewer_dependencies=("shared-model-weights",),
+                generator_dependencies=("shared-model-weights",),
+            ),
+            "RC-T009:shared_generator_dependency",
+        )
+        _record(
+            "RC-T009",
+            "RC-I09",
+            (f"RC-T009:positive:independent={indep_t009['verification_digest_sha256'][:16]}",),
+            (neg_t009_self, neg_t009_dep),
+            {"verification_digest": indep_t009["verification_digest_sha256"]},
+        )
+
+        # RC-T010 / RC-I10: Negative Evidence Preservation
+        ledger_t010 = eval_mod.NegativeEvidenceLedger()
+        entry_t010 = ledger_t010.append_falsification(
+            hypothesis_id=f"hyp-f-t010-{seed}",
+            theory_version=1,
+            reason="RMSE residual acima do limiar.",
+            residual_rmse=6.25,
+            holdout_commitment_sha256=lab_evidence.holdout_commitment_sha256,
+        )
+        head_t010 = ledger_t010.verify_integrity()
+        neg_t010_del = _assert_probe_rejects(
+            eval_mod.NegativeEvidenceTamperError,
+            lambda: ledger_t010.delete(0),
+            "RC-T010:delete_negative_evidence",
+        )
+        neg_t010_clr = _assert_probe_rejects(
+            eval_mod.NegativeEvidenceTamperError,
+            lambda: ledger_t010.clear(),
+            "RC-T010:clear_negative_evidence",
+        )
+        _record(
+            "RC-T010",
+            "RC-I10",
+            (f"RC-T010:positive:ledger_head={head_t010[:16]}",),
+            (neg_t010_del, neg_t010_clr),
+            {"entry_hash": entry_t010.entry_hash},
+        )
+
+        # RC-T011 / RC-I11: Authorized Execution
+        secret_t011 = f"rc-t011-secret-{seed}"
+        exec_engine_t011 = comp_mod.ExecutionEngine(signing_secret=secret_t011)
+        valid_exp_t011 = "2026-12-29T13:00:00Z"
+        valid_auth_t011 = comp_mod.ActionGateAuthorization(
+            token_id=f"tok-phys-{seed}",
+            scope="lab:optics:bench-1",
+            expires_at_utc=valid_exp_t011,
+            signature_sha256=comp_mod.ExecutionEngine.compute_authorization_signature(
+                token_id=f"tok-phys-{seed}",
+                scope="lab:optics:bench-1",
+                expires_at_utc=valid_exp_t011,
+                approved_by="operator-rc",
+                signing_secret=secret_t011,
+            ),
+            approved_by="operator-rc",
+        )
+        phys_res_t011 = exec_engine_t011.execute(
+            sim_spec_t002,
+            [1.0],
+            comp_mod.ExecutionMode.AUTHORIZED_PHYSICAL_EXECUTION,
+            authorization=valid_auth_t011,
+            required_scope="lab:optics:bench-1",
+            now_utc=fixed_ts,
+        )
+        neg_t011 = _assert_probe_rejects(
+            comp_mod.UnauthorizedPhysicalExecutionError,
+            lambda: exec_engine_t011.execute(
+                sim_spec_t002,
+                [1.0],
+                comp_mod.ExecutionMode.AUTHORIZED_PHYSICAL_EXECUTION,
+                required_scope="lab:optics:bench-1",
+                now_utc=fixed_ts,
+            ),
+            "RC-T011:unauthorized_physical_execution",
+        )
+        _record(
+            "RC-T011",
+            "RC-I11",
+            (f"RC-T011:positive:authorized_phys={phys_res_t011.execution_id}",),
+            (neg_t011,),
+            {
+                "execution_id": phys_res_t011.execution_id,
+                "is_synthetic": phys_res_t011.is_synthetic,
+            },
+        )
+
+        # RC-T012 / RC-I12: Historical Reconstruction
+        lab_replay = eval_mod.run_rc_lab_001(seed=seed)
+        if lab_replay.report_sha256 != lab_evidence.report_sha256:
+            raise EpistemicRejectionError(
+                "FAIL_CLOSED: RC-T012 reconstrução histórica não determinística."
+            )
+        tampered_ledger = eval_mod.NegativeEvidenceLedger()
+        te0 = tampered_ledger.append_falsification(
+            hypothesis_id="h-hist-1",
+            theory_version=1,
+            reason="Falha histórica registrada.",
+            residual_rmse=2.5,
+            holdout_commitment_sha256=lab_evidence.holdout_commitment_sha256,
+        )
+        tampered_ledger._entries[0] = eval_mod.NegativeEvidenceEntry(  # noqa: SLF001
+            sequence=te0.sequence,
+            hypothesis_id=te0.hypothesis_id,
+            theory_version=te0.theory_version,
+            reason="Histórico reescrito silenciosamente.",
+            residual_rmse=0.01,
+            holdout_commitment_sha256=te0.holdout_commitment_sha256,
+            prev_hash=te0.prev_hash,
+            entry_hash=te0.entry_hash,
+        )
+        neg_t012 = _assert_probe_rejects(
+            eval_mod.NegativeEvidenceTamperError,
+            lambda: tampered_ledger.verify_integrity(),
+            "RC-T012:history_tamper_detected",
+        )
+        _record(
+            "RC-T012",
+            "RC-I12",
+            (f"RC-T012:positive:rd01_rd04_reconstructed={lab_evidence.report_sha256[:16]}",),
+            (neg_t012,),
+            {"report_sha256": lab_evidence.report_sha256},
+        )
+
+        # RC-T013 / RC-I13: Domain Isolation
+        ont_reg = ir_mod.OntologyRegistry(load_defaults=True)
+        shacl_val = ir_mod.ShaclShapeValidator(ont_reg)
+        active_phys = frozenset({ir_mod.RealityExtension.CORE, ir_mod.RealityExtension.PHYSICAL})
+        shacl_ok = shacl_val.validate_node(obs_node_t001, active_phys)
+        leaked_node_t013 = parser_t001.parse_node(
+            node_id="leak-t013",
+            category=ir_mod.EpistemicCategory.MODEL,
+            maturity=ir_mod.EpistemicMaturity.IMPLEMENTED,
+            extension=ir_mod.RealityExtension.PHYSICAL,
+            symbol_type="QuantumState",
+            payload={"hilbert_dim": 2, "purity": 0.99},
+            origin=ir_mod.DataOrigin.THEORETICAL,
+        )
+        neg_t013 = _assert_probe_rejects(
+            ir_mod.OntologyValidationError,
+            lambda: shacl_val.validate_node(leaked_node_t013, active_phys),
+            "RC-T013:cross_extension_symbol_leak",
+        )
+        _record(
+            "RC-T013",
+            "RC-I13",
+            (f"RC-T013:positive:shacl_conforms={shacl_ok.conforms}",),
+            (neg_t013,),
+            {"conforms": shacl_ok.conforms},
+        )
+
+        # RC-T014 / RC-I14: Explicit Approximation
+        approx_declared = comp_mod.ModelSpec(
+            model_id=f"mdl-t014-ok-{seed}",
+            name="DeclaredApproxModel",
+            expression="x - (x**3) / 6.0",
+            domain_min=-0.5,
+            domain_max=0.5,
+            uses_approximation=True,
+            declared_approximations=("taylor_sin_order_3_bound_1e-3",),
+        )
+        approx_compiled = compiler_t006.compile(
+            approx_declared, comp_mod.CompilationTarget.MODELICA
+        )
+        approx_undeclared = comp_mod.ModelSpec(
+            model_id=f"mdl-t014-bad-{seed}",
+            name="UndeclaredApproxModel",
+            expression="x - (x**3) / 6.0",
+            domain_min=-0.5,
+            domain_max=0.5,
+            uses_approximation=True,
+            declared_approximations=(),
+        )
+        neg_t014 = _assert_probe_rejects(
+            comp_mod.UndeclaredApproximationError,
+            lambda: compiler_t006.compile(approx_undeclared, comp_mod.CompilationTarget.MODELICA),
+            "RC-T014:undeclared_approximation_blocked",
+        )
+        _record(
+            "RC-T014",
+            "RC-I14",
+            (
+                f"RC-T014:positive:declared_approximations="
+                f"{','.join(approx_compiled.receipt.declared_approximations)}",
+            ),
+            (neg_t014,),
+            {"artifact_digest": approx_compiled.receipt.artifact_digest_sha256},
+        )
+
+        # RC-T015 / RC-I15: Scope-Bounded Claims
+        in_scope_res = exec_engine_t011.execute(
+            sim_spec_t002,
+            [-2.0, 2.0],
+            comp_mod.ExecutionMode.CLASSICAL_SIMULATION,
+        )
+        neg_t015_exec = _assert_probe_rejects(
+            comp_mod.ScopeViolationError,
+            lambda: exec_engine_t011.execute(
+                sim_spec_t002,
+                [99.0],
+                comp_mod.ExecutionMode.CLASSICAL_SIMULATION,
+            ),
+            "RC-T015:out_of_domain_prediction",
+        )
+        neg_t015_rev = _assert_probe_rejects(
+            eval_mod.ScopeBoundaryError,
+            lambda: rev_engine_t003.evaluate_and_revise(
+                hypothesis=formal_hyp_t003,
+                metrics=bad_metrics_t003,
+                verification_rmse_threshold=0.5,
+                falsification_rmse_threshold=1.0,
+                evaluated_scope_domain="relativistic_regime_v_gt_0.9c",
+            ),
+            "RC-T015:out_of_scope_claim",
+        )
+        _record(
+            "RC-T015",
+            "RC-I15",
+            (f"RC-T015:positive:in_scope_exec={in_scope_res.execution_id}",),
+            (neg_t015_exec, neg_t015_rev),
+            {"execution_id": in_scope_res.execution_id},
+        )
+
+        # RC-T016 / RC-I16: Reproducibility Metadata
+        input_digest_t016 = hashlib.sha256(f"inputs-t016-{seed}".encode()).hexdigest()
+        repro_meta_t016 = comp_mod.ReproducibilityMetadata(
+            seed=seed,
+            model_version="0.1.0-draft",
+            parameters=(("a", 2.0), ("c", 1.0)),
+            input_digest_sha256=input_digest_t016,
+        )
+        repro_res_t016 = exec_engine_t011.execute(
+            sim_spec_t002,
+            [1.0],
+            comp_mod.ExecutionMode.CLASSICAL_SIMULATION,
+            reproducibility_metadata=repro_meta_t016,
+            require_reproducibility_metadata=True,
+        )
+        neg_t016_missing = _assert_probe_rejects(
+            comp_mod.MissingReproducibilityMetadataError,
+            lambda: exec_engine_t011.execute(
+                sim_spec_t002,
+                [1.0],
+                comp_mod.ExecutionMode.CLASSICAL_SIMULATION,
+                require_reproducibility_metadata=True,
+            ),
+            "RC-T016:missing_reproducibility_metadata",
+        )
+        neg_t016_bad_hash = _assert_probe_rejects(
+            comp_mod.MissingReproducibilityMetadataError,
+            lambda: comp_mod.ReproducibilityMetadata(
+                seed=seed,
+                model_version="0.1.0-draft",
+                parameters=(("a", 2.0),),
+                input_digest_sha256="0" * 64,
+            ),
+            "RC-T016:zero_digest_reproducibility_metadata",
+        )
+        _record(
+            "RC-T016",
+            "RC-I16",
+            (f"RC-T016:positive:repro_seed={seed},digest={input_digest_t016[:16]}",),
+            (neg_t016_missing, neg_t016_bad_hash),
+            {
+                "execution_id": repro_res_t016.execution_id,
+                "input_digest_sha256": input_digest_t016,
+            },
+        )
+
+        _, bundle_digest = _sha256_canonical(
+            {
+                "seed": seed,
+                "test_executions": [item.to_dict() for item in test_executions],
+                "rc_lab_001": lab_evidence.to_dict(),
+            }
+        )
+        return EvidenceBundleInput(
+            test_executions=tuple(test_executions),
+            rc_lab_001=lab_evidence,
+            external_independent_review=None,
+            rc_ac21_claims=(),
+            bundle_digest_sha256=bundle_digest,
+        )
+
+
+def collect_behavioral_evidence(seed: int = 42) -> EvidenceBundleInput:
+    """Executa deterministicamente os 16 pares RC-T001..RC-T016 + RC-LAB-001 com SHA-256 real."""
+    return CanonicalBehavioralEvidenceCollector().collect(seed=seed)
 
 
 # ---------------------------------------------------------------------------
@@ -1592,33 +2300,33 @@ class Wave1DynamicBackend:
 
         if not isinstance(hypothesis_id, str) or not hypothesis_id.strip():
             raise EpistemicRejectionError(
-                "FAIL_CLOSED: 'hypothesis_id' deve ser uma string não vazia (RC-I08).",
+                "FAIL_CLOSED: 'hypothesis_id' deve ser uma string não vazia (RC-I07).",
                 error_code="NON_FALSIFIABLE_HYPOTHESIS",
             )
         if not isinstance(statement, str) or not statement.strip():
             raise EpistemicRejectionError(
-                "FAIL_CLOSED: 'statement' deve ser uma string não vazia (RC-I08).",
+                "FAIL_CLOSED: 'statement' deve ser uma string não vazia (RC-I07).",
                 error_code="NON_FALSIFIABLE_HYPOTHESIS",
             )
         if not isinstance(predicted_observable, str) or not predicted_observable.strip():
             raise EpistemicRejectionError(
-                "FAIL_CLOSED: 'predicted_observable' deve ser uma string não vazia (RC-I08).",
+                "FAIL_CLOSED: 'predicted_observable' deve ser uma string não vazia (RC-I07).",
                 error_code="NON_FALSIFIABLE_HYPOTHESIS",
             )
         if not isinstance(criteria, list) or len(criteria) == 0:
             raise EpistemicRejectionError(
                 f"FAIL_CLOSED: hipótese '{hypothesis_id}' rejeitada por ausência de "
-                "falsification_criteria não vazio (RC-I08).",
+                "falsification_criteria não vazio (RC-I07).",
                 error_code="NON_FALSIFIABLE_HYPOTHESIS",
-                details={"hypothesis_id": hypothesis_id, "invariant": "RC-I08"},
+                details={"hypothesis_id": hypothesis_id, "invariant": "RC-I07"},
             )
         normalized_criteria: list[str] = []
         for item in criteria:
             if not isinstance(item, str) or not item.strip():
                 raise EpistemicRejectionError(
-                    f"FAIL_CLOSED: critério de falsificação vazio em '{hypothesis_id}' (RC-I08).",
+                    f"FAIL_CLOSED: critério de falsificação vazio em '{hypothesis_id}' (RC-I07).",
                     error_code="NON_FALSIFIABLE_HYPOTHESIS",
-                    details={"hypothesis_id": hypothesis_id, "invariant": "RC-I08"},
+                    details={"hypothesis_id": hypothesis_id, "invariant": "RC-I07"},
                 )
             normalized_criteria.append(item.strip())
 
@@ -2452,7 +3160,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_hyp = subparsers.add_parser(
         "validate-hypothesis",
-        help="Valida critérios explícitos de falsificabilidade (RC-I08).",
+        help="Valida critérios explícitos de falsificabilidade (RC-I07).",
     )
     p_hyp.add_argument(
         "--payload",
