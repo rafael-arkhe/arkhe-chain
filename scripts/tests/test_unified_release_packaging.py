@@ -2206,6 +2206,88 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             msg=f"Esperava rejeição de etapa pesada no job rápido; obtido: {heavy_errors}",
         )
 
+    def test_smoke_docker_compose_enforces_nonroot_distroless_and_probe_readyz_healthcheck(
+        self,
+    ) -> None:
+        """Falha se _smoke_docker_compose deixar de impor USER não-root, distroless ou HEALTHCHECK --probe-readyz."""
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+
+        # 1. Repositório real deve passar integralmente.
+        status = unified._smoke_docker_compose(ROOT)
+        self.assertEqual(status.status, "PASS")
+        self.assertIn("ops/runtime/Dockerfile", status.checked_targets)
+        self.assertIn("ops/mcp/Dockerfile", status.checked_targets)
+        self.assertIn("deploy/federation/Dockerfile.arkhe-runtime", status.checked_targets)
+
+        # 2. Controles negativos fail-closed em `_validate_dockerfile_hardening`:
+        # 2a. Dockerfile sem USER ou com USER root/0 no estágio final deve falhar.
+        for bad_user in ("", "USER root", "USER 0", "USER 0:0"):
+            with self.subTest(bad_user=bad_user or "<missing>"):
+                df = (
+                    "FROM gcr.io/distroless/cc-debian12:nonroot\n"
+                    f"{bad_user}\n"
+                    'ENTRYPOINT ["/usr/local/bin/app"]\n'
+                )
+                errs = unified._validate_dockerfile_hardening("ops/health-agent/Dockerfile", df)
+                self.assertTrue(
+                    any("USER não-root" in e for e in errs),
+                    msg=f"Esperava falha de USER não-root para {bad_user!r}, obtido: {errs}",
+                )
+
+        # 2b. Dockerfile não-distroless sem HEALTHCHECK, com HEALTHCHECK NONE ou em forma shell deve falhar.
+        for bad_hc in (
+            "",
+            "HEALTHCHECK NONE",
+            "HEALTHCHECK CMD node src/index.js --probe-readyz",
+        ):
+            with self.subTest(bad_hc=bad_hc or "<missing>"):
+                df = (
+                    "FROM docker.io/library/node:24-alpine\n"
+                    "USER node\n"
+                    f"{bad_hc}\n"
+                    'CMD ["node", "src/index.js"]\n'
+                )
+                errs = unified._validate_dockerfile_hardening("ops/custom/Dockerfile", df)
+                self.assertTrue(
+                    any("HEALTHCHECK" in e for e in errs),
+                    msg=f"Esperava falha de HEALTHCHECK para {bad_hc!r}, obtido: {errs}",
+                )
+
+        # 2c. ops/runtime/Dockerfile e deploy/federation/Dockerfile.arkhe-runtime devem rejeitar
+        #     base não-distroless, uso de curl/apt-get/bash ou ausência de --probe-readyz.
+        for runtime_df_rel in (
+            "ops/runtime/Dockerfile",
+            "deploy/federation/Dockerfile.arkhe-runtime",
+        ):
+            with self.subTest(runtime_df=runtime_df_rel):
+                non_distroless = (
+                    "FROM docker.io/library/debian:bookworm-slim\n"
+                    "RUN apt-get update && apt-get install -y curl\n"
+                    "USER 65532:65532\n"
+                    'HEALTHCHECK CMD ["/usr/local/bin/arkhe-runtime", "--probe-readyz"]\n'
+                )
+                errs = unified._validate_dockerfile_hardening(runtime_df_rel, non_distroless)
+                self.assertTrue(any("gcr.io/distroless/cc-debian12:nonroot" in e for e in errs))
+                self.assertTrue(any("apt-get/bash/curl" in e for e in errs))
+
+                missing_probe = (
+                    "FROM gcr.io/distroless/cc-debian12:nonroot\n"
+                    "USER 65532:65532\n"
+                    'ENTRYPOINT ["/usr/local/bin/arkhe-runtime"]\n'
+                )
+                errs_probe = unified._validate_dockerfile_hardening(runtime_df_rel, missing_probe)
+                self.assertTrue(any("--probe-readyz" in e for e in errs_probe))
+
+        # 2d. ops/mcp/Dockerfile sem HEALTHCHECK --probe-readyz deve falhar.
+        mcp_no_probe = (
+            "FROM docker.io/library/node:24-alpine\n"
+            "USER node\n"
+            'HEALTHCHECK CMD ["node", "-e", "process.exit(0)"]\n'
+            'CMD ["node", "src/index.js"]\n'
+        )
+        errs_mcp = unified._validate_dockerfile_hardening("ops/mcp/Dockerfile", mcp_no_probe)
+        self.assertTrue(any("--probe-readyz" in e for e in errs_mcp))
+
 
 if __name__ == "__main__":
     unittest.main()
