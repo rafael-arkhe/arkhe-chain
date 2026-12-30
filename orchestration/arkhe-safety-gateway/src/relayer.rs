@@ -17,6 +17,7 @@ use arkhe_federation_proto::{
     FederationQuarantineServiceServer, MtlsMaterials, NetworkQuarantineOrder, OodHoldState,
     QuarantineAck, DEFAULT_RPC_TIMEOUT, PROTOCOL_VERSION,
 };
+use arkhe_kernel::kill_switch_model::EStopState;
 pub use arkhe_kernel::safety_lease::derive_evm_proof_hash;
 pub use arkhe_lease_distributor::{
     encode_approve_recovery_action_calldata, encode_disarm_circuit_breaker_calldata,
@@ -46,10 +47,28 @@ const METRIC_RELAYER_TICKS_TOTAL: &str = "arkhe_safety_gateway_relayer_ticks_tot
 /// Resultado de um ciclo do relayer de heartbeat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayerTickOutcome {
-    Synced { juno_height: u64, ttl_secs: u64 },
-    HeartbeatAlreadyCurrent { juno_height: u64 },
-    EStopTriggered { reason: String },
-    EStopFailed { reason: String, ipc_error: String },
+    Synced {
+        juno_height: u64,
+        ttl_secs: u64,
+    },
+    HeartbeatAlreadyCurrent {
+        juno_height: u64,
+    },
+    EStopTriggered {
+        reason: String,
+    },
+    /// O daemon retornou `ok = false` (por exemplo, `FAIL_CLOSED_ACTIVE_STOP_STALE_SAMPLE`),
+    /// porém confirmou `safety_state != EStopState::Nominal`. O relayer preserva postura
+    /// fail-closed (`readiness = false` e incremento das métricas de erro IPC).
+    EStopLatchedDegraded {
+        reason: String,
+        safety_state: EStopState,
+        code: String,
+    },
+    EStopFailed {
+        reason: String,
+        ipc_error: String,
+    },
 }
 
 impl RelayerTickOutcome {
@@ -60,6 +79,7 @@ impl RelayerTickOutcome {
             Self::Synced { .. } => "synced",
             Self::HeartbeatAlreadyCurrent { .. } => "already_current",
             Self::EStopTriggered { .. } => "estop_triggered",
+            Self::EStopLatchedDegraded { .. } => "estop_latched_degraded",
             Self::EStopFailed { .. } => "estop_failed",
         }
     }
@@ -819,6 +839,23 @@ impl HeartbeatRelayer {
                     "ciclo do relayer acionou E-stop fail-closed"
                 );
             }
+            RelayerTickOutcome::EStopLatchedDegraded {
+                reason,
+                safety_state,
+                code,
+            } => {
+                metrics::counter!(
+                    METRIC_RELAYER_TICKS_TOTAL,
+                    "outcome" => "e_stop_latched_degraded",
+                )
+                .increment(1);
+                tracing::error!(
+                    reason = %reason,
+                    safety_state = ?safety_state,
+                    daemon_code = %code,
+                    "FAIL_CLOSED: ciclo do relayer travou E-stop em estado degradado no daemon"
+                );
+            }
             RelayerTickOutcome::EStopFailed { reason, ipc_error } => {
                 metrics::counter!(
                     METRIC_RELAYER_TICKS_TOTAL,
@@ -861,6 +898,16 @@ impl HeartbeatRelayer {
             );
             match self.dispatch_e_stop_fail_closed(reason.clone()).await {
                 RelayerTickOutcome::EStopTriggered { .. } => {}
+                RelayerTickOutcome::EStopLatchedDegraded {
+                    safety_state, code, ..
+                } => {
+                    tracing::error!(
+                        reason = %reason,
+                        safety_state = ?safety_state,
+                        daemon_code = %code,
+                        "prosseguindo com broadcast de quarentena federada após E-stop degradado no daemon"
+                    );
+                }
                 RelayerTickOutcome::EStopFailed { ipc_error, .. } => {
                     tracing::error!(
                         reason = %reason,

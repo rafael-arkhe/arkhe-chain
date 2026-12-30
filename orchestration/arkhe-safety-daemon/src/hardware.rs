@@ -126,15 +126,26 @@ impl EtherCatHardwareEStopAdapter {
     /// In production builds (`--no-default-features`), defaults to [`FailClosedFsoePlcBridge`]
     /// until a certified physical FSoE Safety PLC bridge is injected via [`Self::with_fsoe_bridge`].
     pub fn new() -> Self {
+        Self::new_at_us(0)
+    }
+
+    /// Cria um adaptador respaldado pela ponte FSoE PLC com timestamp inicial (em microssegundos)
+    /// alinhado ao relógio monotônico do motor quando compilado em testes ou com `sim-test-only`.
+    ///
+    /// Em builds de produção (`--no-default-features`), mantém [`FailClosedFsoePlcBridge`]
+    /// estritamente fail-closed até injeção explícita via [`Self::with_fsoe_bridge`].
+    pub fn new_at_us(initial_timestamp_us: u64) -> Self {
         let plc_key = [0x42u8; 32];
         #[cfg(any(test, feature = "sim-test-only"))]
         let (bridge, sim_bridge): (
             Arc<dyn FsoePlcBridge + Send + Sync>,
             Option<Arc<SimulatedFsoePlcBridge>>,
         ) = {
-            let sim = Arc::new(SimulatedFsoePlcBridge::new(plc_key, 0));
+            let sim = Arc::new(SimulatedFsoePlcBridge::new(plc_key, initial_timestamp_us));
             (sim.clone(), Some(sim))
         };
+        #[cfg(not(any(test, feature = "sim-test-only")))]
+        let _ = initial_timestamp_us;
         #[cfg(not(any(test, feature = "sim-test-only")))]
         let bridge: Arc<dyn FsoePlcBridge + Send + Sync> = Arc::new(FailClosedFsoePlcBridge);
         let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
