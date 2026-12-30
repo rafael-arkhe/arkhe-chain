@@ -526,3 +526,19 @@ def test_compute_welch_t_test_rejects_nan_inf_bool_and_overflow(
     """Controle adversarial: NaN/±Inf/bool/overflow em compute_welch_t_test falham fechado sem forjar p_value=0.0."""
     with pytest.raises(AblationVerdictContractError):
         compute_welch_t_test(xs, ys)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf"), True, False])
+def test_compute_welch_t_test_rejects_non_finite_and_bool_fail_closed(
+    bad_value: float | bool,
+) -> None:
+    """Controle negativo: `compute_welch_t_test` rejeita NaN, ±Inf e bool (nunca p_value == 0.0)."""
+    with pytest.raises(AblationVerdictContractError):
+        compute_welch_t_test([0.8, 0.85, bad_value], [0.2, 0.25, 0.3])  # type: ignore[list-item]
+
+    with pytest.raises(AblationVerdictContractError):
+        compute_welch_t_test([0.8, 0.85, 0.9], [0.2, bad_value, 0.3])  # type: ignore[list-item]
+
+    # Mesmo com sequências curtas (n < 2), valores corrompidos devem falhar fechado.
+    with pytest.raises(AblationVerdictContractError):
+        compute_welch_t_test([bad_value], [0.2, 0.3])  # type: ignore[list-item]

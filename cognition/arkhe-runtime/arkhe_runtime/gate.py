@@ -61,6 +61,7 @@ from arkhe_runtime.eval_receipt import (
     verify_evaluation_receipt,
 )
 from arkhe_runtime.experiment_contract import strict_json_loads
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 from arkhe_runtime.operational_governance import (
     Camada0ConstitutionAnchor,
     PhiCBoundaryVerdict,
@@ -102,10 +103,7 @@ def verify_gate_decision_lease(
     """
     if not isinstance(lease, Mapping):
         raise AuthorityVerificationError("GateDecisionLease ausente ou malformado")
-    if (
-        not isinstance(pinned_sidecar_pubkey_hex, str)
-        or len(pinned_sidecar_pubkey_hex.strip()) != 64
-    ):
+    if not is_strict_hex(pinned_sidecar_pubkey_hex, 64):
         raise AuthorityVerificationError("pinned_sidecar_pubkey_hex inválido (requer 64 hex chars)")
 
     now = int(time.time()) if now_unix is None else int(now_unix)
@@ -114,7 +112,7 @@ def verify_gate_decision_lease(
         try:
             _arkhe_ann_py.verify_gate_decision_lease(
                 json.dumps(dict(lease), sort_keys=True, separators=(",", ":"), allow_nan=False),
-                pinned_sidecar_pubkey_hex.strip(),
+                pinned_sidecar_pubkey_hex,
                 expected_checkpoint_digest=expected_checkpoint_digest,
                 now_unix=now,
             )
@@ -155,7 +153,7 @@ def verify_gate_decision_lease(
         )
 
     sig_hex = lease.get("signature_hex")
-    if not isinstance(sig_hex, str) or len(sig_hex.strip()) != 128:
+    if not isinstance(sig_hex, str) or not is_strict_hex(sig_hex, 128):
         raise AuthorityVerificationError("signature_hex ausente ou malformado")
 
     payload = {
@@ -178,8 +176,8 @@ def verify_gate_decision_lease(
     digest = _blake3.blake3(GATE_LEASE_DOMAIN + canonical).digest()
 
     try:
-        vk = _Ed25519PublicKey.from_public_bytes(bytes.fromhex(pinned_sidecar_pubkey_hex.strip()))
-        vk.verify(bytes.fromhex(sig_hex.strip()), digest)
+        vk = _Ed25519PublicKey.from_public_bytes(bytes.fromhex(pinned_sidecar_pubkey_hex))
+        vk.verify(bytes.fromhex(sig_hex), digest)
     except Exception as exc:
         raise AuthorityVerificationError(
             f"Assinatura Ed25519 do GateDecisionLease inválida: {exc}"

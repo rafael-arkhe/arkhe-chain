@@ -24,6 +24,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { EXTENSION_ONLY_LIMITS } from "./trust_layer.mjs";
+
+export { EXTENSION_ONLY_LIMITS };
+
 export const CONTRACT_ID = "ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1";
 export const BASE_CONTROL_ID = "CTRL-BASE-001";
 export const TRUST_MONITOR_CONTROL_ID = "CTRL-I08";
@@ -77,51 +81,6 @@ export const FORBIDDEN_EXTENSION_PERMISSIONS = Object.freeze([
   "nativeMessaging",
   "proxy",
   "webRequestBlocking",
-]);
-
-export const EXTENSION_ONLY_LIMITS = Object.freeze([
-  Object.freeze({
-    control_id: "CTRL-EXT-LIMIT-01",
-    category: "os_process_isolation",
-    title_pt_br: "Isolamento de processo no sistema operacional (SO)",
-    control_state: "NOT_ENFORCEABLE_IN_SCOPE",
-    audit_state: "EXTERNAL_DEPENDENCY",
-  }),
-  Object.freeze({
-    control_id: "CTRL-EXT-LIMIT-02",
-    category: "hardware_hsm_custody",
-    title_pt_br: "Custódia criptográfica em hardware / HSM",
-    control_state: "NOT_ENFORCEABLE_IN_SCOPE",
-    audit_state: "EXTERNAL_DEPENDENCY",
-  }),
-  Object.freeze({
-    control_id: "CTRL-EXT-LIMIT-03",
-    category: "out_of_browser_egress_blocking",
-    title_pt_br: "Bloqueio de egress de rede fora do navegador",
-    control_state: "NOT_ENFORCEABLE_IN_SCOPE",
-    audit_state: "EXTERNAL_DEPENDENCY",
-  }),
-  Object.freeze({
-    control_id: "CTRL-EXT-LIMIT-04",
-    category: "corporate_managed_policy_enforcement",
-    title_pt_br: "Imposição de política gerenciada corporativa",
-    control_state: "NOT_ENFORCEABLE_IN_SCOPE",
-    audit_state: "EXTERNAL_DEPENDENCY",
-  }),
-  Object.freeze({
-    control_id: "CTRL-EXT-LIMIT-05",
-    category: "os_kernel_persistence_protection",
-    title_pt_br: "Proteção de persistência em nível de SO / kernel",
-    control_state: "NOT_ENFORCEABLE_IN_SCOPE",
-    audit_state: "EXTERNAL_DEPENDENCY",
-  }),
-  Object.freeze({
-    control_id: "CTRL-EXT-LIMIT-06",
-    category: "external_app_exfiltration_prevention",
-    title_pt_br: "Prevenção de exfiltração por aplicativos externos",
-    control_state: "NOT_ENFORCEABLE_IN_SCOPE",
-    audit_state: "EXTERNAL_DEPENDENCY",
-  }),
 ]);
 
 const FORBIDDEN_PERMISSIONS_SET = new Set(FORBIDDEN_EXTENSION_PERMISSIONS);
@@ -928,7 +887,7 @@ async function bootstrapTrustMonitor() {
         const li = document.createElement("li");
         li.dataset.controlId = limit.control_id;
         const left = document.createElement("span");
-        left.textContent = limit.control_id + " — " + limit.title_pt_br;
+        left.textContent = limit.control_id + " — " + limit.limitations;
         const right = document.createElement("code");
         right.textContent = limit.control_state + " / " + limit.audit_state;
         li.append(left, right);

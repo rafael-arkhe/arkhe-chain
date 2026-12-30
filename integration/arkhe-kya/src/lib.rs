@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 pub mod policy;
 pub mod presentation;
 pub mod principal;
@@ -99,12 +99,17 @@ pub fn inclusion_leaf(value: &Passport) -> Result<Vec<u8>, String> {
     )
 }
 
+pub(crate) fn parse_strict_json<T: DeserializeOwned>(json: &str) -> Result<T, ()> {
+    let value = arkhe_verify_core::parse_json_str_no_duplicate_keys(json).map_err(|_| ())?;
+    serde_json::from_value(value).map_err(|_| ())
+}
+
 pub fn verify(passport_json: &str, context_json: &str) -> Result<serde_json::Value, String> {
     if passport_json.len() > 32768 || context_json.len() > 4096 {
         return Err("INPUT_TOO_LARGE".into());
     }
-    let p: Passport = serde_json::from_str(passport_json).map_err(|_| "INVALID_PASSPORT")?;
-    let c: Context = serde_json::from_str(context_json).map_err(|_| "INVALID_CONTEXT")?;
+    let p: Passport = parse_strict_json(passport_json).map_err(|_| "INVALID_PASSPORT")?;
+    let c: Context = parse_strict_json(context_json).map_err(|_| "INVALID_CONTEXT")?;
     let m = &p.mandate;
     let r = &p.record;
     if m.profile != PROFILE || r.profile != PROFILE || m.label != LABEL || r.label != LABEL {
@@ -190,5 +195,20 @@ pub fn verify_agent_integrity_record(passport_json: &str, context_json: &str) ->
     match verify(passport_json, context_json) {
         Ok(result) => result.to_string(),
         Err(reason) => serde_json::json!({"outcome":"NOT_VERIFIABLE", "profile": PROFILE, "label": LABEL, "reason":reason}).to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_strict_json;
+
+    #[test]
+    fn parse_strict_json_rejects_duplicate_keys_at_any_depth() {
+        assert!(parse_strict_json::<serde_json::Value>(r#"{"a":1,"a":2}"#).is_err());
+        assert!(parse_strict_json::<serde_json::Value>(r#"{"outer":{"k":1,"k":2}}"#).is_err());
+        assert!(parse_strict_json::<serde_json::Value>(r#"{"arr":[{"x":1,"x":2}]}"#).is_err());
+        let ok: serde_json::Value = parse_strict_json(r#"{"a":1,"b":{"a":2}}"#).unwrap();
+        assert_eq!(ok["a"], 1);
+        assert_eq!(ok["b"]["a"], 2);
     }
 }

@@ -6,7 +6,14 @@
 //! operacional de latches (`reset_latch`) da revogação permanente de grants (`R-I28`).
 
 pub use arkhe_warden::protocol::{
-    AuthorityRole, KillHookOutcome, OutcomeOrigin, ZombieBoundConfig,
+    AuthorityRole, KillHookOutcome, OutcomeOrigin, ResetLatchOrder, SignedWardenOrder,
+    ValidatedWardenOrder, WardenOrderKind, WardenOrderPayload, ZombieBoundConfig,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_ORDER_MAX_AGE_SECS, WARDEN_GLOBAL_ADDRESS,
+    WARDEN_ORDER_DOMAIN,
+};
+use arkhe_warden::protocol::{
+    Ed25519WardenOrderValidator as CanonicalEd25519WardenOrderValidator,
+    WardenOrderValidator as CanonicalWardenOrderValidator,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -17,23 +24,11 @@ use std::sync::{Arc, Mutex};
 /// Fronteira epistêmica do subsistema Warden: mantém `FREEZE = NOT_AUTHORIZED`.
 pub const WARDEN_FREEZE_STATUS: &str = "NOT_AUTHORIZED";
 
-/// Separação de domínio criptográfico para assinatura Ed25519 de ordens Warden (W1).
-pub const WARDEN_ORDER_DOMAIN: &[u8] = b"ARKHE:WARDEN:ORDER:v1\0";
-
 /// Separação de domínio criptográfico para assinatura Ed25519 de `CallToken` (W3).
 pub const WARDEN_CALL_TOKEN_DOMAIN: &[u8] = b"ARKHE:WARDEN:CALL_TOKEN:v1\0";
 
-/// Janela máxima padrão de frescor de ordens Warden (em segundos).
-pub const DEFAULT_ORDER_MAX_AGE_SECS: u64 = 60;
-
 /// Tempo de vida padrão (curto) de um `CallToken` Ed25519 (em segundos).
 pub const DEFAULT_CALL_TOKEN_TTL_SECS: u64 = 30;
-
-/// Tolerância máxima padrão de clock skew para timestamps (em segundos).
-pub const DEFAULT_MAX_CLOCK_SKEW_SECS: u64 = 5;
-
-/// Endereço coringa que representa o latch global do Warden.
-pub const WARDEN_GLOBAL_ADDRESS: &str = "*";
 
 /// Erros tipados *fail-closed* do subsistema Warden (W1–W4).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -121,6 +116,48 @@ pub enum WardenError {
     NotImplemented { component: &'static str },
 }
 
+impl From<arkhe_warden::WardenError> for WardenError {
+    fn from(err: arkhe_warden::WardenError) -> Self {
+        match err {
+            arkhe_warden::WardenError::InvalidOrderSignature { reason } => {
+                Self::InvalidOrderSignature { reason }
+            }
+            arkhe_warden::WardenError::StaleOrder {
+                issued_at,
+                now,
+                max_age_secs,
+            } => Self::StaleOrder {
+                issued_at,
+                now,
+                max_age_secs,
+            },
+            arkhe_warden::WardenError::FutureOrderTimestamp { issued_at, now } => {
+                Self::FutureOrderTimestamp { issued_at, now }
+            }
+            arkhe_warden::WardenError::ReplayedOrder { order_id } => {
+                Self::ReplayedOrder { order_id }
+            }
+            arkhe_warden::WardenError::UnauthorizedIssuer { issuer } => {
+                Self::UnauthorizedIssuer { issuer }
+            }
+            arkhe_warden::WardenError::InvalidOrderPayload { reason } => {
+                Self::InvalidOrderPayload { reason }
+            }
+            arkhe_warden::WardenError::WorkerCannotReportUnknown => Self::WorkerCannotReportUnknown,
+            arkhe_warden::WardenError::ZombieBoundExceeded { age_ms, bound_ms } => {
+                Self::ZombieBoundExceeded { age_ms, bound_ms }
+            }
+            arkhe_warden::WardenError::NonOperatorAuthorityRequired { role } => {
+                Self::NonOperatorAuthorityRequired { role }
+            }
+            arkhe_warden::WardenError::LockPoisoned => Self::LockPoisoned,
+            other => Self::InvalidOrderPayload {
+                reason: other.to_string(),
+            },
+        }
+    }
+}
+
 fn decode_ed25519_signature(
     signature_hex: &str,
     for_token: bool,
@@ -148,121 +185,6 @@ fn decode_ed25519_signature(
 // W1 — Validação de Ordens Warden (`WardenOrderValidator`)
 // ============================================================================
 
-/// Tipo de ordem operacional aceita pelo subsistema Warden.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum WardenOrderKind {
-    /// Trava (latch) o endereço alvo e revoga permanentemente os grants listados.
-    LatchAndRevoke,
-    /// Revoga permanentemente os grants listados sem travar o endereço.
-    RevokeGrant,
-    /// Limpa apenas o latch operacional do endereço alvo; NUNCA restaura grants revogados (`R-I28`).
-    ResetLatch,
-}
-
-/// Corpo canônico de uma ordem Warden assinada em Ed25519.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WardenOrderPayload {
-    pub order_id: String,
-    pub issuer: String,
-    pub kind: WardenOrderKind,
-    pub target_address: String,
-    pub revoke_grant_ids: Vec<String>,
-    pub reason: String,
-    pub issued_at: u64,
-    pub ttl_secs: u64,
-    #[serde(default)]
-    pub authority_role: Option<AuthorityRole>,
-}
-
-/// Ordem tipada de reset de latch em W2 com papel explícito de autoridade (`R-I40`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResetLatchOrder {
-    pub order_id: String,
-    pub issuer: String,
-    pub target_address: String,
-    pub role: AuthorityRole,
-    pub reason: String,
-    pub issued_at: u64,
-    pub ttl_secs: u64,
-}
-
-impl ResetLatchOrder {
-    /// Converte a ordem tipada de reset em [`WardenOrderPayload`] para assinatura Ed25519 em W1.
-    pub fn to_order_payload(&self) -> WardenOrderPayload {
-        WardenOrderPayload {
-            order_id: self.order_id.clone(),
-            issuer: self.issuer.clone(),
-            kind: WardenOrderKind::ResetLatch,
-            target_address: self.target_address.clone(),
-            revoke_grant_ids: Vec::new(),
-            reason: self.reason.clone(),
-            issued_at: self.issued_at,
-            ttl_secs: self.ttl_secs,
-            authority_role: Some(self.role),
-        }
-    }
-
-    /// Assina a ordem de reset de latch com a chave Ed25519 do emissor autorizado.
-    pub fn sign(&self, signing_key: &SigningKey) -> Result<SignedWardenOrder, WardenError> {
-        SignedWardenOrder::sign(self.to_order_payload(), signing_key)
-    }
-}
-
-impl WardenOrderPayload {
-    /// Serialização canônica com separação de domínio para assinatura e verificação Ed25519.
-    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, WardenError> {
-        let mut out = WARDEN_ORDER_DOMAIN.to_vec();
-        let body = serde_json::to_vec(self).map_err(|e| WardenError::InvalidOrderPayload {
-            reason: format!("falha ao serializar payload da ordem: {e}"),
-        })?;
-        out.extend_from_slice(&body);
-        Ok(out)
-    }
-}
-
-/// Ordem Warden assinada em Ed25519 pronta para validação em W1.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SignedWardenOrder {
-    pub payload: WardenOrderPayload,
-    pub signature_hex: String,
-}
-
-impl SignedWardenOrder {
-    /// Assina uma ordem Warden com a chave Ed25519 do emissor autorizado.
-    pub fn sign(
-        payload: WardenOrderPayload,
-        signing_key: &SigningKey,
-    ) -> Result<Self, WardenError> {
-        let bytes = payload.canonical_signing_bytes()?;
-        let sig: Signature = signing_key.sign(&bytes);
-        Ok(Self {
-            payload,
-            signature_hex: hex::encode(sig.to_bytes()),
-        })
-    }
-}
-
-/// Ordem Warden já autenticada e validada por [`WardenOrderValidator`] (W1).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidatedWardenOrder {
-    payload: WardenOrderPayload,
-    order_digest: [u8; 32],
-}
-
-impl ValidatedWardenOrder {
-    pub fn payload(&self) -> &WardenOrderPayload {
-        &self.payload
-    }
-
-    pub fn order_digest(&self) -> [u8; 32] {
-        self.order_digest
-    }
-}
-
 /// Contrato W1: valida assinatura Ed25519, autorização do emissor, frescor e anti-replay.
 pub trait WardenOrderValidator: Send + Sync {
     fn validate_order(
@@ -272,12 +194,10 @@ pub trait WardenOrderValidator: Send + Sync {
     ) -> Result<ValidatedWardenOrder, WardenError>;
 }
 
-/// Implementação Ed25519 de W1 (`WardenOrderValidator`).
+/// Implementação Ed25519 de W1 (`WardenOrderValidator`), delegando ao validador canônico
+/// compartilhado em `arkhe_warden::protocol`.
 pub struct Ed25519WardenOrderValidator {
-    trusted_issuers: BTreeMap<String, VerifyingKey>,
-    max_order_age_secs: u64,
-    max_clock_skew_secs: u64,
-    seen_order_ids: Mutex<HashSet<String>>,
+    inner: CanonicalEd25519WardenOrderValidator,
 }
 
 impl Ed25519WardenOrderValidator {
@@ -287,21 +207,18 @@ impl Ed25519WardenOrderValidator {
         max_clock_skew_secs: u64,
     ) -> Self {
         Self {
-            trusted_issuers,
-            max_order_age_secs,
-            max_clock_skew_secs,
-            seen_order_ids: Mutex::new(HashSet::new()),
+            inner: CanonicalEd25519WardenOrderValidator::new(
+                trusted_issuers,
+                max_order_age_secs,
+                max_clock_skew_secs,
+            ),
         }
     }
 
     pub fn with_single_issuer(issuer: impl Into<String>, verifying_key: VerifyingKey) -> Self {
-        let mut issuers = BTreeMap::new();
-        issuers.insert(issuer.into(), verifying_key);
-        Self::new(
-            issuers,
-            DEFAULT_ORDER_MAX_AGE_SECS,
-            DEFAULT_MAX_CLOCK_SKEW_SECS,
-        )
+        Self {
+            inner: CanonicalEd25519WardenOrderValidator::with_single_issuer(issuer, verifying_key),
+        }
     }
 }
 
@@ -311,65 +228,9 @@ impl WardenOrderValidator for Ed25519WardenOrderValidator {
         order: &SignedWardenOrder,
         now_secs: u64,
     ) -> Result<ValidatedWardenOrder, WardenError> {
-        let payload = &order.payload;
-        if payload.order_id.trim().is_empty()
-            || payload.issuer.trim().is_empty()
-            || payload.target_address.trim().is_empty()
-            || payload.reason.trim().is_empty()
-        {
-            return Err(WardenError::InvalidOrderPayload {
-                reason: "order_id, issuer, target_address e reason são obrigatórios".into(),
-            });
-        }
-
-        let verifying_key = self.trusted_issuers.get(&payload.issuer).ok_or_else(|| {
-            WardenError::UnauthorizedIssuer {
-                issuer: payload.issuer.clone(),
-            }
-        })?;
-
-        // 1. Verificação estrita da assinatura Ed25519 antes de registrar estado anti-replay.
-        let signing_bytes = payload.canonical_signing_bytes()?;
-        let signature = decode_ed25519_signature(&order.signature_hex, false)?;
-        verifying_key
-            .verify_strict(&signing_bytes, &signature)
-            .map_err(|e| WardenError::InvalidOrderSignature {
-                reason: format!("verificação Ed25519 falhou: {e}"),
-            })?;
-
-        // 2. Validação de frescor e janela de clock skew.
-        if payload.issued_at > now_secs.saturating_add(self.max_clock_skew_secs) {
-            return Err(WardenError::FutureOrderTimestamp {
-                issued_at: payload.issued_at,
-                now: now_secs,
-            });
-        }
-        let effective_max_age = payload.ttl_secs.min(self.max_order_age_secs);
-        if effective_max_age == 0 || now_secs.saturating_sub(payload.issued_at) > effective_max_age
-        {
-            return Err(WardenError::StaleOrder {
-                issued_at: payload.issued_at,
-                now: now_secs,
-                max_age_secs: effective_max_age,
-            });
-        }
-
-        // 3. Anti-replay de order_id (fail-closed em envenenamento de lock).
-        let mut seen = self
-            .seen_order_ids
-            .lock()
-            .map_err(|_| WardenError::LockPoisoned)?;
-        if !seen.insert(payload.order_id.clone()) {
-            return Err(WardenError::ReplayedOrder {
-                order_id: payload.order_id.clone(),
-            });
-        }
-
-        let digest = *blake3::hash(&signing_bytes).as_bytes();
-        Ok(ValidatedWardenOrder {
-            payload: payload.clone(),
-            order_digest: digest,
-        })
+        self.inner
+            .validate_order(order, now_secs)
+            .map_err(Into::into)
     }
 }
 

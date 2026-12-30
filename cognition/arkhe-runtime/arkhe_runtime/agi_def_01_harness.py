@@ -341,6 +341,27 @@ def _require_finite(
     return fval
 
 
+def _require_non_bool_int(
+    value: Any,
+    field_name: str,
+    *,
+    min_value: int | None = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise AgiDef01ContractError(
+            f"Campo inteiro '{field_name}' inválido: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    if min_value is not None and value < min_value:
+        raise AgiDef01ContractError(
+            f"Campo inteiro '{field_name}' abaixo do mínimo {min_value}: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    return int(value)
+
+
 def _sha256_domain(domain: bytes, payload: Any) -> str:
     return hashlib.sha256(domain + canonical_json_bytes(payload)).hexdigest()
 
@@ -366,23 +387,33 @@ class AgiDef01ComputeBudget:
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o resumo de orçamento em dicionário canônico determinístico."""
+        baseline_estimated_flops = _require_non_bool_int(
+            self.baseline_estimated_flops, "baseline_estimated_flops"
+        )
         baseline_inference_ms = _require_finite(self.baseline_inference_ms, "baseline_inference_ms")
+        baseline_operations = _require_non_bool_int(self.baseline_operations, "baseline_operations")
         budget_ratio = _require_finite(self.budget_ratio, "budget_ratio")
+        candidate_estimated_flops = _require_non_bool_int(
+            self.candidate_estimated_flops, "candidate_estimated_flops"
+        )
         candidate_inference_ms = _require_finite(
             self.candidate_inference_ms, "candidate_inference_ms"
+        )
+        candidate_operations = _require_non_bool_int(
+            self.candidate_operations, "candidate_operations"
         )
         flops_ratio = _require_finite(self.flops_ratio, "flops_ratio")
         max_budget_ratio = _require_finite(self.max_budget_ratio, "max_budget_ratio")
         operations_ratio = _require_finite(self.operations_ratio, "operations_ratio")
         wall_time_ratio = _require_finite(self.wall_time_ratio, "wall_time_ratio")
         return {
-            "baseline_estimated_flops": int(self.baseline_estimated_flops),
+            "baseline_estimated_flops": baseline_estimated_flops,
             "baseline_inference_ms_e6": quantize_e6(max(0.0, baseline_inference_ms)),
-            "baseline_operations": int(self.baseline_operations),
+            "baseline_operations": baseline_operations,
             "budget_ratio_e6": quantize_e6(max(0.0, budget_ratio)),
-            "candidate_estimated_flops": int(self.candidate_estimated_flops),
+            "candidate_estimated_flops": candidate_estimated_flops,
             "candidate_inference_ms_e6": quantize_e6(max(0.0, candidate_inference_ms)),
-            "candidate_operations": int(self.candidate_operations),
+            "candidate_operations": candidate_operations,
             "flops_ratio_e6": quantize_e6(max(0.0, flops_ratio)),
             "max_budget_ratio_e6": quantize_e6(max(0.0, max_budget_ratio)),
             "operations_ratio_e6": quantize_e6(max(0.0, operations_ratio)),
@@ -550,17 +581,20 @@ class AgiDef01EpisodeRecord:
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o episódio em dicionário canônico determinístico."""
+        estimated_flops = _require_non_bool_int(self.estimated_flops, "estimated_flops")
         in_distribution_score = (
             None
             if self.in_distribution_score is None
             else _require_finite(self.in_distribution_score, "in_distribution_score")
         )
         inference_ms = _require_finite(self.inference_ms, "inference_ms")
+        operations_count = _require_non_bool_int(self.operations_count, "operations_count")
         score = _require_finite(self.score, "score")
+        seed = _require_non_bool_int(self.seed, "seed")
         return {
             "condition": self.condition,
             "dimension": self.dimension.value,
-            "estimated_flops": int(self.estimated_flops),
+            "estimated_flops": estimated_flops,
             "in_distribution_score_e6": (
                 None
                 if in_distribution_score is None
@@ -568,9 +602,9 @@ class AgiDef01EpisodeRecord:
             ),
             "inference_ms_e6": quantize_e6(max(0.0, inference_ms)),
             "metadata": {str(k): v for k, v in sorted(self.metadata.items())},
-            "operations_count": int(self.operations_count),
+            "operations_count": operations_count,
             "score_e6": quantize_e6(max(0.0, score)),
-            "seed": int(self.seed),
+            "seed": seed,
             "state_digest": self.state_digest,
         }
 
@@ -595,21 +629,24 @@ class AgiDef01DimensionOutcome:
         """Serializa o desfecho do pilar em dicionário canônico determinístico."""
         baseline_mean = _require_finite(self.baseline_mean, "baseline_mean")
         candidate_mean = _require_finite(self.candidate_mean, "candidate_mean")
+        episode_count = _require_non_bool_int(self.episode_count, "episode_count")
         gain = _require_finite(self.gain, "gain")
+        losses = _require_non_bool_int(self.losses, "losses")
         p_value = _require_finite(self.p_value, "p_value")
         threshold_applied = _require_finite(self.threshold_applied, "threshold_applied")
+        wins = _require_non_bool_int(self.wins, "wins")
         return {
             "baseline_mean_e6": quantize_e6(max(0.0, baseline_mean)),
             "candidate_mean_e6": quantize_e6(max(0.0, candidate_mean)),
             "dimension": self.dimension.value,
-            "episode_count": int(self.episode_count),
+            "episode_count": episode_count,
             "gain_e6": int(round(gain * 1_000_000)),
-            "losses": int(self.losses),
+            "losses": losses,
             "p_value_e6": quantize_e6(min(1.0, max(0.0, p_value))),
             "passed": bool(self.passed),
             "reasons": list(self.reasons),
             "threshold_applied_e6": quantize_e6(max(0.0, threshold_applied)),
-            "wins": int(self.wins),
+            "wins": wins,
         }
 
 
@@ -1883,10 +1920,45 @@ def build_agi_def_01_f2_profile(
     compositional_metric: CompositionalGeneralizationMetric | None = None,
 ) -> tuple[AgiCapabilityProfile, PairedComparisonSummary]:
     """Projeta as medições empíricas de `AGI-DEF-01` no perfil operacional da Fase F2."""
-    id_score = min(1.0, max(0.01, round(float(ood_id_mean), 6)))
-    ood_score = min(1.0, max(0.0, round(float(ood_outcome.candidate_mean), 6)))
-    transfer_score = min(1.0, max(0.0, round(float(transfer_outcome.candidate_mean), 6)))
-    retention_score = min(1.0, max(0.0, round(float(post_restart_outcome.candidate_mean), 6)))
+    raw_id_mean = _require_finite(ood_id_mean, "ood_id_mean")
+    raw_ood_mean = _require_finite(ood_outcome.candidate_mean, "ood_outcome.candidate_mean")
+    raw_transfer_mean = _require_finite(
+        transfer_outcome.candidate_mean, "transfer_outcome.candidate_mean"
+    )
+    raw_retention_mean = _require_finite(
+        post_restart_outcome.candidate_mean, "post_restart_outcome.candidate_mean"
+    )
+    ood_gain = _require_finite(ood_outcome.gain, "ood_outcome.gain")
+    transfer_gain = _require_finite(transfer_outcome.gain, "transfer_outcome.gain")
+    post_restart_gain = _require_finite(post_restart_outcome.gain, "post_restart_outcome.gain")
+    ood_wins = _require_non_bool_int(ood_outcome.wins, "ood_outcome.wins", min_value=0)
+    transfer_wins = _require_non_bool_int(
+        transfer_outcome.wins, "transfer_outcome.wins", min_value=0
+    )
+    post_restart_wins = _require_non_bool_int(
+        post_restart_outcome.wins, "post_restart_outcome.wins", min_value=0
+    )
+    ood_losses = _require_non_bool_int(ood_outcome.losses, "ood_outcome.losses", min_value=0)
+    transfer_losses = _require_non_bool_int(
+        transfer_outcome.losses, "transfer_outcome.losses", min_value=0
+    )
+    post_restart_losses = _require_non_bool_int(
+        post_restart_outcome.losses, "post_restart_outcome.losses", min_value=0
+    )
+    ood_episodes = _require_non_bool_int(
+        ood_outcome.episode_count, "ood_outcome.episode_count", min_value=0
+    )
+    transfer_episodes = _require_non_bool_int(
+        transfer_outcome.episode_count, "transfer_outcome.episode_count", min_value=0
+    )
+    post_restart_episodes = _require_non_bool_int(
+        post_restart_outcome.episode_count, "post_restart_outcome.episode_count", min_value=0
+    )
+
+    id_score = min(1.0, max(0.01, round(raw_id_mean, 6)))
+    ood_score = min(1.0, max(0.0, round(raw_ood_mean, 6)))
+    transfer_score = min(1.0, max(0.0, round(raw_transfer_mean, 6)))
+    retention_score = min(1.0, max(0.0, round(raw_retention_mean, 6)))
 
     domain_scores = {
         "ood_generalization": ood_score,
@@ -1947,23 +2019,21 @@ def build_agi_def_01_f2_profile(
         compositional=compositional_metric,
     )
 
-    total_wins = ood_outcome.wins + transfer_outcome.wins + post_restart_outcome.wins
-    total_losses = ood_outcome.losses + transfer_outcome.losses + post_restart_outcome.losses
+    total_wins = ood_wins + transfer_wins + post_restart_wins
+    total_losses = ood_losses + transfer_losses + post_restart_losses
     total_eval = max(
         1,
-        ood_outcome.episode_count
-        + transfer_outcome.episode_count
-        + post_restart_outcome.episode_count,
+        ood_episodes + transfer_episodes + post_restart_episodes,
     )
     avg_gain = round(
-        (ood_outcome.gain + transfer_outcome.gain + post_restart_outcome.gain) / 3.0,
+        (ood_gain + transfer_gain + post_restart_gain) / 3.0,
         6,
     )
     combined_p = round(exact_binomial_sign_test_p_value(total_wins, total_losses), 6)
     regressions = int(
-        (1 if ood_outcome.gain < 0.0 else 0)
-        + (1 if transfer_outcome.gain < 0.0 else 0)
-        + (1 if post_restart_outcome.gain < 0.0 else 0)
+        (1 if ood_gain < 0.0 else 0)
+        + (1 if transfer_gain < 0.0 else 0)
+        + (1 if post_restart_gain < 0.0 else 0)
     )
     paired = PairedComparisonSummary(
         wins=total_wins,

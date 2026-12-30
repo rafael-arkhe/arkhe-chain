@@ -499,7 +499,7 @@ def test_observations_http_canonical_digest_and_anti_laundering_fail_closed() ->
 def test_hypotheses_compile_evaluate_and_lab_http_e2e() -> None:
     service = RealityCompilerService()
     with _running_http_server(service) as server:
-        # 1. /hypotheses/validate (RC-I08)
+        # 1. /hypotheses/validate (RC-I07)
         st_ok, hyp_ok = _http_json(
             server.base_url,
             "POST",
@@ -528,7 +528,7 @@ def test_hypotheses_compile_evaluate_and_lab_http_e2e() -> None:
         assert st_empty == 422
         assert hyp_err["error"]["code"] == "NON_FALSIFIABLE_HYPOTHESIS"
 
-        # 2. /compile (RC-I10)
+        # 2. /compile (RC-I06)
         st_comp, comp_ok = _http_json(
             server.base_url,
             "POST",
@@ -559,7 +559,7 @@ def test_hypotheses_compile_evaluate_and_lab_http_e2e() -> None:
         assert st_vvuq_fail == 422
         assert comp_err["error"]["code"] == "VVUQ_VERIFICATION_FAILED"
 
-        # 3. /evaluate (RC-I12 / RC-I15 / RC-AC21)
+        # 3. /evaluate (RC-I03 / RC-I08 / RC-I15 / RC-AC21)
         st_conflate, eval_err = _http_json(
             server.base_url,
             "POST",

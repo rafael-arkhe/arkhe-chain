@@ -5,10 +5,13 @@
 //! sobre store SQLite WAL estritamente append-only onde `W4` (`reset`) preserva `revoked_grants`.
 
 use arkhe_warden::{
-    serve_unix_socket, verify_process_isolation, InitialWardenMode, UnixSocketWardenClient,
-    WardenClient, WardenEngine, WardenPeerPolicy,
+    serve_unix_socket, verify_process_isolation, AuthorityRole, InitialWardenMode,
+    UnixSocketWardenClient, WardenClient, WardenEngine, WardenPeerPolicy, ZombieBoundConfig,
+    ZombieBoundMonitor,
 };
 use clap::Parser;
+use ed25519_dalek::VerifyingKey;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,6 +49,69 @@ struct Args {
     /// Executa sonda de prontidão IPC no socket e encerra com código 0 (saudável) ou != 0.
     #[arg(long, default_value_t = false)]
     check_health: bool,
+    /// Autoridades Ed25519 confiáveis para ordens assinadas (`<issuer>:<ROLE>:<verifying_key_hex>`,
+    /// onde ROLE é `OPERATOR`, `SAFETY_OFFICER` ou `CUSTODIAN_QUORUM`; env: ARKHE_WARDEN_TRUSTED_AUTHORITIES).
+    #[arg(long, value_delimiter = ',')]
+    trusted_authority: Vec<String>,
+    /// Limite `w_max_ms` do `ZombieBoundMonitor` (`R-I37`; env: ARKHE_WARDEN_ZOMBIE_W_MAX_MS).
+    #[arg(long)]
+    zombie_w_max_ms: Option<u64>,
+    /// Folga `delta_h_ms` do `ZombieBoundMonitor` (`R-I37`; env: ARKHE_WARDEN_ZOMBIE_DELTA_H_MS).
+    #[arg(long)]
+    zombie_delta_h_ms: Option<u64>,
+    /// Folga `epsilon_ms` do `ZombieBoundMonitor` (`R-I37`; env: ARKHE_WARDEN_ZOMBIE_EPSILON_MS).
+    #[arg(long)]
+    zombie_epsilon_ms: Option<u64>,
+}
+
+fn parse_env_u64(var: &str) -> Result<Option<u64>, String> {
+    match std::env::var(var) {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|e| format!("valor inválido em {var} ('{raw}'): {e}")),
+        _ => Ok(None),
+    }
+}
+
+fn parse_trusted_authorities(
+    specs: &[String],
+) -> Result<BTreeMap<String, (VerifyingKey, AuthorityRole)>, String> {
+    let mut out = BTreeMap::new();
+    for raw in specs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(3, ':');
+        let issuer = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("autoridade confiável inválida (issuer ausente): '{raw}'"))?;
+        let role_str = parts
+            .next()
+            .map(str::trim)
+            .ok_or_else(|| format!("autoridade confiável inválida (role ausente): '{raw}'"))?;
+        let key_hex = parts.next().map(str::trim).ok_or_else(|| {
+            format!("autoridade confiável inválida (verifying_key_hex ausente): '{raw}'")
+        })?;
+        let role = AuthorityRole::parse_str(role_str).ok_or_else(|| {
+            format!(
+                "papel de autoridade inválido '{role_str}' para '{issuer}' (esperado OPERATOR, SAFETY_OFFICER ou CUSTODIAN_QUORUM)"
+            )
+        })?;
+        let key_bytes = hex::decode(key_hex)
+            .map_err(|e| format!("chave pública Ed25519 inválida em hex para '{issuer}': {e}"))?;
+        let key_arr: [u8; 32] = key_bytes.try_into().map_err(|_| {
+            format!("chave pública Ed25519 para '{issuer}' deve conter exatamente 32 bytes")
+        })?;
+        let vk = VerifyingKey::from_bytes(&key_arr)
+            .map_err(|e| format!("chave pública Ed25519 malformada para '{issuer}': {e}"))?;
+        out.insert(issuer.to_owned(), (vk, role));
+    }
+    Ok(out)
 }
 
 fn parse_env_u32_list(var: &str) -> Result<Vec<u32>, String> {
@@ -188,8 +254,43 @@ async fn run() -> Result<(), String> {
         InitialWardenMode::Halted
     };
 
+    let authority_specs = if args.trusted_authority.is_empty() {
+        std::env::var("ARKHE_WARDEN_TRUSTED_AUTHORITIES")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    } else {
+        args.trusted_authority
+    };
+    let trusted_authorities = parse_trusted_authorities(&authority_specs)?;
+    let zombie_w_max_ms = match args.zombie_w_max_ms {
+        Some(v) => v,
+        None => parse_env_u64("ARKHE_WARDEN_ZOMBIE_W_MAX_MS")?.unwrap_or(0),
+    };
+    let zombie_delta_h_ms = match args.zombie_delta_h_ms {
+        Some(v) => v,
+        None => parse_env_u64("ARKHE_WARDEN_ZOMBIE_DELTA_H_MS")?.unwrap_or(0),
+    };
+    let zombie_epsilon_ms = match args.zombie_epsilon_ms {
+        Some(v) => v,
+        None => parse_env_u64("ARKHE_WARDEN_ZOMBIE_EPSILON_MS")?.unwrap_or(0),
+    };
+    let zombie_monitor = ZombieBoundMonitor::new(ZombieBoundConfig::new(
+        zombie_w_max_ms,
+        zombie_delta_h_ms,
+        zombie_epsilon_ms,
+    ));
+
     let engine = Arc::new(
-        WardenEngine::open_with_mode(&db_path, policy, initial_mode).map_err(|e| e.to_string())?,
+        WardenEngine::open_with_mode(&db_path, policy, initial_mode)
+            .map_err(|e| e.to_string())?
+            .with_trusted_authorities(trusted_authorities)
+            .with_zombie_bound_monitor(zombie_monitor),
     );
     tracing::info!(
         service = "arkhe-warden",

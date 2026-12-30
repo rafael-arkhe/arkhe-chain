@@ -47,6 +47,8 @@ jobs:
             integrations/arkhe-python-runtime/**
             work/arkhe-learn-slice/**
             scripts/sync_agi_params.py
+            browser/arkhe-agi-browser/cognitive_research_bridge.mjs
+            python/reality_compiler/fixtures/browser_bridge_rir_v0_c14n2.fixture.json
             .github/workflows/python-monorepo-ci.yml
       - name: Detect Stage 2 GPU/CUDA/DeepInfer affected paths
         id: detect_stage2_cuda
@@ -154,14 +156,26 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
       - name: Install pinned pytest
         run: python -m pip install --no-cache-dir pytest==9.2.0
 
       - name: Run Reality Compiler stdlib-only test suite
         run: PYTHONPATH=python pytest -v python/reality_compiler/tests
 
-      - name: Run Reality IR Core RC-T001..T006 tests without cryptography
-        run: PYTHONPATH=cognition/arkhe-runtime pytest -v cognition/arkhe-runtime/tests/test_reality_ir_core_rc_t001_t006.py
+      - name: Run ActionGate -> Reality Compiler consumer test without cryptography
+        run: PYTHONPATH=cognition/arkhe-runtime:python pytest -v cognition/arkhe-runtime/tests/test_reality_adapter_consumer.py
+
+      - name: Run Reality Compiler service_cli fail-closed smoke checks
+        run: |
+          set -euo pipefail
+          PYTHONPATH=python python -m reality_compiler.service_cli readiness --json > /tmp/rc-readiness.json
+          python -c 'import json; d = json.load(open("/tmp/rc-readiness.json", encoding="utf-8")); assert d["verdict"] == "FREEZE_NOT_AUTHORIZED", d["verdict"]'
+          PYTHONPATH=python python -m reality_compiler.service_cli export-evidence --output /tmp/rc-evidence.json > /dev/null
+          python -c 'import json; d = json.load(open("/tmp/rc-evidence.json", encoding="utf-8")); assert d["schema_version"] == "arkhe-reality-compiler-gate/v1" and d["subsystems"] and d["invariants"] and d["acceptance_criteria"], list(d.keys())'
 
   uv-workspace-and-native:
     name: Unified uv Workspace, arkhe-native PyO3 & Integrated Tests
