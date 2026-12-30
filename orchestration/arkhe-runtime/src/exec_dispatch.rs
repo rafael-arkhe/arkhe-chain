@@ -1066,7 +1066,7 @@ fn persist_outbox_wal_tail_anchor_atomic(
             .and_then(|n| n.to_str())
             .unwrap_or("exec-outbox-anchor"),
         std::process::id(),
-        uuid::Uuid::new_v4()
+        uuid::Uuid::now_v7()
     );
     let tmp_path = anchor_path.with_file_name(tmp_name);
     let encoded = serde_json::to_vec(anchor).map_err(|e| {
@@ -1503,7 +1503,7 @@ impl OutboxWalActor {
                 .and_then(|n| n.to_str())
                 .unwrap_or("exec-outbox"),
             std::process::id(),
-            uuid::Uuid::new_v4()
+            uuid::Uuid::now_v7()
         );
         let tmp_path = self.path.with_file_name(tmp_name);
         let tmp_file = fs::File::create(&tmp_path).map_err(|e| {
@@ -3445,7 +3445,7 @@ mod tests {
             let path = env::temp_dir().join(format!(
                 "{prefix}-{}-{}",
                 std::process::id(),
-                Uuid::new_v4()
+                Uuid::now_v7()
             ));
             fs::create_dir_all(&path).expect("diretório temporário deve ser criado");
             Self(path)
@@ -3645,7 +3645,7 @@ mod tests {
         env::temp_dir().join(format!(
             "arkhe-exec-dispatch-{label}-{}-{}.wal.ndjson",
             std::process::id(),
-            uuid::Uuid::new_v4()
+            uuid::Uuid::now_v7()
         ))
     }
 

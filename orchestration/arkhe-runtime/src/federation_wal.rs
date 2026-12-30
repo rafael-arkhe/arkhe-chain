@@ -479,7 +479,7 @@ impl WalQuarantineLedgerStore {
         let path = env::temp_dir().join(format!(
             "arkhe-quarantine-wal-{}-{}.ndjson",
             std::process::id(),
-            Uuid::new_v4()
+            Uuid::now_v7()
         ));
         Self::open_internal(path, true)
     }
@@ -1118,7 +1118,7 @@ impl WalSeamS7AuthorityStore {
         let path = env::temp_dir().join(format!(
             "arkhe-seam-s7-wal-{}-{}.ndjson",
             std::process::id(),
-            Uuid::new_v4()
+            Uuid::now_v7()
         ));
         Self::open_internal(path, true)
     }
@@ -1457,7 +1457,7 @@ mod tests {
         let wal_path = env::temp_dir().join(format!(
             "arkhe-seam-s7-unit-{}-{}.seam_s7.wal.ndjson",
             std::process::id(),
-            Uuid::new_v4()
+            Uuid::now_v7()
         ));
         let auth = sample_authority("tok-s7-1", 10_000);
         {
@@ -1485,7 +1485,7 @@ mod tests {
         let wal_path = env::temp_dir().join(format!(
             "arkhe-seam-s7-corrupt-{}-{}.seam_s7.wal.ndjson",
             std::process::id(),
-            Uuid::new_v4()
+            Uuid::now_v7()
         ));
         std::fs::write(&wal_path, "{\"kind\":\"published\",\"broken\":true\n").unwrap();
         let err = WalSeamS7AuthorityStore::open(wal_path.clone())
@@ -1503,7 +1503,7 @@ mod tests {
         let wal_path = env::temp_dir().join(format!(
             "arkhe-seam-s7-prune-{}-{}.seam_s7.wal.ndjson",
             std::process::id(),
-            Uuid::new_v4()
+            Uuid::now_v7()
         ));
         let expired = sample_authority("tok-expired", 100);
         let valid = sample_authority("tok-valid", 500);
@@ -1528,7 +1528,7 @@ mod tests {
         let wal_path = env::temp_dir().join(format!(
             "arkhe-seam-s7-pending-{}-{}.seam_s7.wal.ndjson",
             std::process::id(),
-            Uuid::new_v4()
+            Uuid::now_v7()
         ));
         let mut pending_confirm = sample_authority("tok-s7-pending-confirm", 10_000);
         pending_confirm.tx_hash = String::new();
@@ -1681,7 +1681,7 @@ mod tests {
         let wal_path = env::temp_dir().join(format!(
             "arkhe-quarantine-index-{}-{}.wal.ndjson",
             std::process::id(),
-            Uuid::new_v4()
+            Uuid::now_v7()
         ));
         let now = 1_760_000_000;
         let receipt_digest = "dd".repeat(32);
@@ -1810,7 +1810,7 @@ mod tests {
         let wal_path = env::temp_dir().join(format!(
             "arkhe-quarantine-non-nfc-{}-{}.wal.ndjson",
             std::process::id(),
-            Uuid::new_v4()
+            Uuid::now_v7()
         ));
         let order_id = "q-bad-nfc".to_owned();
         let bad_entry = QuarantineLedgerEntry {
@@ -1845,7 +1845,7 @@ mod tests {
         let wal_path = env::temp_dir().join(format!(
             "arkhe-quarantine-rollback-{}-{}.wal.ndjson",
             std::process::id(),
-            Uuid::new_v4()
+            Uuid::now_v7()
         ));
         let now = 1_760_000_000i64;
         {

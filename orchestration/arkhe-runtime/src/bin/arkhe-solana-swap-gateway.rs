@@ -167,7 +167,9 @@ fn load_or_create_signing_key(
         }
         // Generate new random 32-byte seed using two UUIDv4 values (OS CSPRNG via uuid::v4)
         let mut seed = [0u8; 32];
+        // uuidv4-allow: security-token (entropia CSPRNG para seed de chave Ed25519)
         seed[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        // uuidv4-allow: security-token (entropia CSPRNG para seed de chave Ed25519)
         seed[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         fs::write(&path, hex::encode(seed))
             .map_err(|e| format!("failed writing key {}: {e}", path.display()))?;
@@ -175,7 +177,9 @@ fn load_or_create_signing_key(
     }
     // Ephemeral in-memory key via OS CSPRNG
     let mut seed = [0u8; 32];
+    // uuidv4-allow: security-token (entropia CSPRNG para seed de chave Ed25519)
     seed[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    // uuidv4-allow: security-token (entropia CSPRNG para seed de chave Ed25519)
     seed[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     Ok(SigningKey::from_bytes(&seed))
 }

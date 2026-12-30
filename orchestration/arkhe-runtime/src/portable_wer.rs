@@ -739,7 +739,9 @@ impl TeeEnclaveSigner {
     ) -> Self {
         let measurement_pcr = measurement_pcr.into();
         let mut entropy = Vec::with_capacity(64 + measurement_pcr.len());
+        // uuidv4-allow: security-token (entropia CSPRNG para geração de chave/nonce WER)
         entropy.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+        // uuidv4-allow: security-token (entropia CSPRNG para geração de chave/nonce WER)
         entropy.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
         entropy.extend_from_slice(&measurement_pcr);
         entropy.extend_from_slice(&nonce);
