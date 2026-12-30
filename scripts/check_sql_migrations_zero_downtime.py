@@ -22,7 +22,9 @@ Bloqueia novas migrações em ``apps/arkhe-ask/migrations/``,
 13. ``UUID_V4_DEFAULT``: ``DEFAULT gen_random_uuid()`` ou ``DEFAULT uuid_generate_v4()`` em novas migrações (use ``arkhe_uuidv7()`` para evitar fragmentação B-Tree);
 14. ``REPEATING_COLUMN_GROUP``: grupo repetitivo de colunas numeradas em ``CREATE TABLE`` (violação de 1NF, Módulo 04 — ex.: ``tag1``/``tag2`` ou ``phone_1``/``phone_2``); normalize em tabela filha ``1:N``;
 15. ``POLYMORPHIC_ASSOCIATION_FORBIDDEN``: par polimórfico ``<prefix>_type`` + ``<prefix>_id`` em ``CREATE TABLE`` (mesmo com ``CHECK (<prefix>_type IN (...))``); exige *Exclusive Arc* (FKs nullable distintas com ``REFERENCES`` + ``CHECK (num_nonnulls(...) = 1)``), salvo opt-out documentado via ``-- zero-downtime-allow: POLYMORPHIC_ASSOCIATION_FORBIDDEN``;
-16. ``UNCONSTRAINED_POLYMORPHIC_REF``: ``CREATE TABLE`` com par polimórfico ``<prefix>_type`` + ``<prefix>_id``/``<prefix>_uuid`` sem ``CHECK (... <prefix>_type IN (...))`` ou padrão *Exclusive Arc*.
+16. ``UNCONSTRAINED_POLYMORPHIC_REF``: ``CREATE TABLE`` com par polimórfico ``<prefix>_type`` + ``<prefix>_id``/``<prefix>_uuid`` sem ``CHECK (... <prefix>_type IN (...))`` ou padrão *Exclusive Arc*;
+17. ``TIMESTAMP_WITHOUT_TZ``: definição de coluna ``TIMESTAMP`` / ``TIMESTAMP(n)`` / ``TIMESTAMP WITHOUT TIME ZONE`` em ``CREATE TABLE`` ou ``ALTER TABLE`` (use ``TIMESTAMPTZ`` ou ``TIMESTAMP WITH TIME ZONE``);
+18. ``FK_MISSING_ON_DELETE``: cláusula ``REFERENCES tabela(col)`` em ``CREATE TABLE`` ou ``ALTER TABLE`` sem política explícita ``ON DELETE (RESTRICT|NO ACTION|CASCADE|SET NULL|SET DEFAULT)``.
 
 Migrações históricas imutáveis já seladas antes da introdução deste gate são
 isoladas na allowlist congelada (``HISTORICAL_MIGRATIONS_ALLOWLIST`` /
@@ -202,6 +204,8 @@ RULE_UUID_V4_DEFAULT = "UUID_V4_DEFAULT"
 RULE_REPEATING_COLUMN_GROUP = "REPEATING_COLUMN_GROUP"
 RULE_POLYMORPHIC_ASSOCIATION_FORBIDDEN = "POLYMORPHIC_ASSOCIATION_FORBIDDEN"
 RULE_UNCONSTRAINED_POLYMORPHIC_REF = "UNCONSTRAINED_POLYMORPHIC_REF"
+RULE_TIMESTAMP_WITHOUT_TZ = "TIMESTAMP_WITHOUT_TZ"
+RULE_FK_MISSING_ON_DELETE = "FK_MISSING_ON_DELETE"
 RULE_RUST_UUID_V4_UNJUSTIFIED = "RUST_UUID_V4_UNJUSTIFIED"
 RULE_MISSING_PERSISTENCE_DIR = "MISSING_PERSISTENCE_DIR"
 
@@ -225,6 +229,8 @@ KNOWN_RULES: frozenset[str] = frozenset(
         RULE_REPEATING_COLUMN_GROUP,
         RULE_POLYMORPHIC_ASSOCIATION_FORBIDDEN,
         RULE_UNCONSTRAINED_POLYMORPHIC_REF,
+        RULE_TIMESTAMP_WITHOUT_TZ,
+        RULE_FK_MISSING_ON_DELETE,
     }
 )
 RULE_ENUM: frozenset[str] = KNOWN_RULES
