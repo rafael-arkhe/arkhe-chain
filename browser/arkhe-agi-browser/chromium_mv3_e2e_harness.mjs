@@ -164,6 +164,26 @@ function isValidSha256Hex(value) {
 }
 
 /**
+ * Resolve o status de compatibilidade de navegador somente após validação fail-closed
+ * de execução real verificada e hash SHA-256 não zerado (CTRL-BASE-001).
+ * @param {boolean} realBrowserVerified
+ * @param {string | null | undefined} browserExecutionEvidenceHash
+ * @returns {string}
+ */
+export function resolveValidatedCompatibilityStatus(
+  realBrowserVerified,
+  browserExecutionEvidenceHash,
+) {
+  if (
+    realBrowserVerified === true &&
+    isValidSha256Hex(browserExecutionEvidenceHash)
+  ) {
+    return COMPATIBILITY_STATUS.TESTED_IN_REAL_BROWSER;
+  }
+  return COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION;
+}
+
+/**
  * @param {unknown} perm
  * @returns {boolean}
  */
@@ -439,33 +459,110 @@ function buildServiceWorkerSource() {
 const CONTRACT_ID = ${JSON.stringify(CONTRACT_ID)};
 const HARNESS_PHASE = ${JSON.stringify(HARNESS_PHASE)};
 const EXTENSION_ONLY_LIMITS = ${limitsJson};
+const VERIFIED_EVIDENCE_BADGE = ${JSON.stringify(EVIDENCE_BADGE.TESTED)};
+const VERIFIED_BROWSER_STATUS = ${JSON.stringify(COMPATIBILITY_STATUS.TESTED_IN_REAL_BROWSER)};
+const RUNTIME_EVIDENCE_STORAGE_KEY = "arkhe_chromium_runtime_evidence";
 
 const INITIAL_COMPATIBILITY_STATE = Object.freeze({
-  chromium: {
+  chromium: Object.freeze({
     browser: "chromium",
-    evidence_status: "TESTED",
-    compatibility_status: "TESTED_IN_REAL_BROWSER",
-    note_pt_br: "Validado em Chromium MV3 real via launchPersistentContext (--load-extension).",
-  },
-  firefox: {
+    evidence_status: "SUPPORTED_BY_DOCUMENTATION",
+    compatibility_status: "SUPPORTED_BY_DOCUMENTATION",
+    real_browser_verified: false,
+    browser_execution_evidence_hash: null,
+    note_pt_br:
+      "Inicializado em SUPPORTED_BY_DOCUMENTATION; promovido somente após evidência SHA-256 verificada em runtime.",
+  }),
+  firefox: Object.freeze({
     browser: "firefox",
     evidence_status: "SUPPORTED_BY_DOCUMENTATION",
     compatibility_status: "SUPPORTED_BY_DOCUMENTATION",
+    real_browser_verified: false,
+    browser_execution_evidence_hash: null,
     note_pt_br: "Adiado para o PR seguinte (fase Firefox Gecko).",
-  },
-  edge: {
+  }),
+  edge: Object.freeze({
     browser: "edge",
     evidence_status: "SUPPORTED_BY_DOCUMENTATION",
     compatibility_status: "SUPPORTED_BY_DOCUMENTATION",
+    real_browser_verified: false,
+    browser_execution_evidence_hash: null,
     note_pt_br: "Mantido em SUPPORTED_BY_DOCUMENTATION até validação em navegador real.",
-  },
-  opera: {
+  }),
+  opera: Object.freeze({
     browser: "opera",
     evidence_status: "SUPPORTED_BY_DOCUMENTATION",
     compatibility_status: "SUPPORTED_BY_DOCUMENTATION",
+    real_browser_verified: false,
+    browser_execution_evidence_hash: null,
     note_pt_br: "Mantido em SUPPORTED_BY_DOCUMENTATION até validação em navegador real.",
-  },
+  }),
 });
+
+let chromiumRuntimeEvidence = null;
+
+function isValidSha256Hex(value) {
+  return (
+    typeof value === "string" &&
+    /^[a-f0-9]{64}$/i.test(value) &&
+    !/^0{64}$/.test(value)
+  );
+}
+
+function buildCompatibilitySnapshot(verifiedEvidence) {
+  const hasVerifiedEvidence = Boolean(
+    verifiedEvidence &&
+      verifiedEvidence.real_browser_verified === true &&
+      isValidSha256Hex(verifiedEvidence.browser_execution_evidence_hash),
+  );
+  const chromiumEntry = hasVerifiedEvidence
+    ? Object.freeze({
+        browser: "chromium",
+        evidence_status: VERIFIED_EVIDENCE_BADGE,
+        compatibility_status: VERIFIED_BROWSER_STATUS,
+        real_browser_verified: true,
+        browser_execution_evidence_hash:
+          verifiedEvidence.browser_execution_evidence_hash,
+        note_pt_br:
+          "Validado em Chromium MV3 real via launchPersistentContext (--load-extension) com evidência SHA-256.",
+      })
+    : INITIAL_COMPATIBILITY_STATE.chromium;
+
+  return {
+    browsers: {
+      chromium: chromiumEntry,
+      firefox: INITIAL_COMPATIBILITY_STATE.firefox,
+      edge: INITIAL_COMPATIBILITY_STATE.edge,
+      opera: INITIAL_COMPATIBILITY_STATE.opera,
+    },
+    counts: {
+      ENFORCED_VERIFIED: hasVerifiedEvidence ? 1 : 0,
+      IMPLEMENTED_UNVERIFIED: hasVerifiedEvidence ? 0 : 1,
+      SPECIFIED_OR_PLANNED: 3,
+      NOT_ENFORCEABLE_IN_SCOPE: EXTENSION_ONLY_LIMITS.length,
+    },
+  };
+}
+
+async function loadVerifiedChromiumEvidence() {
+  if (chromiumRuntimeEvidence) {
+    return chromiumRuntimeEvidence;
+  }
+  const stored = await chrome.storage.local.get([RUNTIME_EVIDENCE_STORAGE_KEY]);
+  const candidate = stored[RUNTIME_EVIDENCE_STORAGE_KEY];
+  if (
+    candidate &&
+    candidate.real_browser_verified === true &&
+    isValidSha256Hex(candidate.browser_execution_evidence_hash)
+  ) {
+    chromiumRuntimeEvidence = Object.freeze({
+      real_browser_verified: true,
+      browser_execution_evidence_hash: candidate.browser_execution_evidence_hash,
+    });
+    return chromiumRuntimeEvidence;
+  }
+  return null;
+}
 
 chrome.runtime.onInstalled.addListener(async () => {
   await chrome.storage.local.set({
@@ -516,19 +613,44 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       return;
     }
 
-    if (message.type === "ARKHE_GET_COMPATIBILITY_STATE") {
+    if (message.type === "ARKHE_PROMOTE_CHROMIUM_EVIDENCE") {
+      if (
+        message.real_browser_verified !== true ||
+        !isValidSha256Hex(message.browser_execution_evidence_hash)
+      ) {
+        sendResponse({
+          ok: false,
+          error: "FAIL_CLOSED:INVALID_RUNTIME_EVIDENCE",
+        });
+        return;
+      }
+      const verified = Object.freeze({
+        real_browser_verified: true,
+        browser_execution_evidence_hash: message.browser_execution_evidence_hash,
+      });
+      chromiumRuntimeEvidence = verified;
+      await chrome.storage.local.set({ [RUNTIME_EVIDENCE_STORAGE_KEY]: verified });
+      const snapshot = buildCompatibilitySnapshot(verified);
       sendResponse({
         ok: true,
         contract_id: CONTRACT_ID,
         harness_phase: HARNESS_PHASE,
         extension_id: chrome.runtime.id,
-        browsers: INITIAL_COMPATIBILITY_STATE,
-        counts: {
-          ENFORCED_VERIFIED: 1,
-          IMPLEMENTED_UNVERIFIED: 0,
-          SPECIFIED_OR_PLANNED: 3,
-          NOT_ENFORCEABLE_IN_SCOPE: EXTENSION_ONLY_LIMITS.length,
-        },
+        chromium: snapshot.browsers.chromium,
+      });
+      return;
+    }
+
+    if (message.type === "ARKHE_GET_COMPATIBILITY_STATE") {
+      const verified = await loadVerifiedChromiumEvidence();
+      const snapshot = buildCompatibilitySnapshot(verified);
+      sendResponse({
+        ok: true,
+        contract_id: CONTRACT_ID,
+        harness_phase: HARNESS_PHASE,
+        extension_id: chrome.runtime.id,
+        browsers: snapshot.browsers,
+        counts: snapshot.counts,
         extension_only_limits: EXTENSION_ONLY_LIMITS,
       });
       return;
@@ -949,8 +1071,19 @@ export function buildBrowserCompatibilityMatrix(chromiumEvidence) {
     );
   }
 
+  const validatedChromiumStatus = resolveValidatedCompatibilityStatus(
+    chromiumEvidence.real_browser_verified,
+    chromiumEvidence.browser_execution_evidence_hash,
+  );
+  if (validatedChromiumStatus !== COMPATIBILITY_STATUS.TESTED_IN_REAL_BROWSER) {
+    throw new ChromiumMv3HarnessError(
+      "FAIL_CLOSED: evidência de execução Chromium insuficiente para promover status de compatibilidade.",
+      "FAIL_CLOSED:INCOMPLETE_CHROMIUM_EVIDENCE",
+    );
+  }
+
   const promotedManifest = buildChromiumMv3ExtensionManifest({
-    compatibilityStatus: COMPATIBILITY_STATUS.TESTED_IN_REAL_BROWSER,
+    compatibilityStatus: validatedChromiumStatus,
     realBrowserVerified: true,
     browserExecutionEvidenceHash: chromiumEvidence.browser_execution_evidence_hash,
     supportedBrowsers: ["chromium"],
@@ -969,7 +1102,7 @@ export function buildBrowserCompatibilityMatrix(chromiumEvidence) {
         engine: "Blink/V8",
         manifest_version: 3,
         evidence_status: EVIDENCE_BADGE.TESTED,
-        compatibility_status: COMPATIBILITY_STATUS.TESTED_IN_REAL_BROWSER,
+        compatibility_status: validatedChromiumStatus,
         real_browser_verified: true,
         browser_execution_evidence_hash:
           chromiumEvidence.browser_execution_evidence_hash,
@@ -1280,6 +1413,14 @@ export async function runChromiumMv3E2eHarness(options = {}) {
 
     const probeNonce = randomBytes(16).toString("hex");
     const runtimeProbe = await page.evaluate(async (nonce) => {
+      const initialCompatibilityState = await chrome.runtime.sendMessage({
+        type: "ARKHE_GET_COMPATIBILITY_STATE",
+      });
+      const rejectedPromotionWithoutHash = await chrome.runtime.sendMessage({
+        type: "ARKHE_PROMOTE_CHROMIUM_EVIDENCE",
+        real_browser_verified: true,
+        browser_execution_evidence_hash: "0".repeat(64),
+      });
       const ping = await chrome.runtime.sendMessage({ type: "ARKHE_RUNTIME_PING" });
       const storage = await chrome.runtime.sendMessage({
         type: "ARKHE_STORAGE_ROUNDTRIP",
@@ -1305,6 +1446,8 @@ export async function runChromiumMv3E2eHarness(options = {}) {
       ).map((el) => el.getAttribute("data-summary-state"));
 
       return {
+        initialCompatibilityState,
+        rejectedPromotionWithoutHash,
         ping,
         storage,
         rejectedUnknown,
@@ -1316,16 +1459,24 @@ export async function runChromiumMv3E2eHarness(options = {}) {
       };
     }, probeNonce);
 
-    if (screenshotPath) {
-      await mkdir(path.dirname(screenshotPath), { recursive: true });
-      await page.screenshot({ path: screenshotPath, fullPage: true });
-    }
-
     const browserVersion =
       typeof context.browser === "function" && context.browser()
         ? context.browser().version()
         : "chromium-mv3-persistent-context";
 
+    const initialStateUnpromoted =
+      runtimeProbe?.initialCompatibilityState?.ok === true &&
+      runtimeProbe?.initialCompatibilityState?.browsers?.chromium
+        ?.compatibility_status ===
+        COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION &&
+      runtimeProbe?.initialCompatibilityState?.browsers?.chromium
+        ?.real_browser_verified === false &&
+      runtimeProbe?.initialCompatibilityState?.browsers?.chromium
+        ?.browser_execution_evidence_hash === null;
+    const promotionWithoutHashRejected =
+      runtimeProbe?.rejectedPromotionWithoutHash?.ok === false &&
+      runtimeProbe?.rejectedPromotionWithoutHash?.error ===
+        "FAIL_CLOSED:INVALID_RUNTIME_EVIDENCE";
     const serviceWorkerActive =
       runtimeProbe?.ping?.ok === true &&
       runtimeProbe?.ping?.extension_id === extensionId &&
@@ -1335,7 +1486,8 @@ export async function runChromiumMv3E2eHarness(options = {}) {
       runtimeProbe?.storage?.echoed_nonce === probeNonce;
     const failClosedProbeRejected =
       runtimeProbe?.rejectedUnknown?.ok === false &&
-      runtimeProbe?.rejectedUnknown?.error === "FAIL_CLOSED:UNKNOWN_MESSAGE_TYPE";
+      runtimeProbe?.rejectedUnknown?.error === "FAIL_CLOSED:UNKNOWN_MESSAGE_TYPE" &&
+      promotionWithoutHashRejected;
     const popupRenderedOk =
       runtimeProbe?.htmlLang === "pt-BR" &&
       runtimeProbe?.runtimeVerifiedAttr === "true" &&
@@ -1343,6 +1495,7 @@ export async function runChromiumMv3E2eHarness(options = {}) {
       runtimeProbe?.summaryStates?.length === 4;
 
     if (
+      !initialStateUnpromoted ||
       !serviceWorkerActive ||
       !storageRoundtripOk ||
       !failClosedProbeRejected ||
@@ -1354,6 +1507,8 @@ export async function runChromiumMv3E2eHarness(options = {}) {
         "FAIL_CLOSED: verificação E2E em Chromium MV3 falhou em uma ou mais asserções de runtime.",
         "FAIL_CLOSED:E2E_RUNTIME_ASSERTION_FAILED",
         [
+          `initialStateUnpromoted=${initialStateUnpromoted}`,
+          `promotionWithoutHashRejected=${promotionWithoutHashRejected}`,
           `serviceWorkerActive=${serviceWorkerActive}`,
           `storageRoundtripOk=${storageRoundtripOk}`,
           `failClosedProbeRejected=${failClosedProbeRejected}`,
@@ -1390,6 +1545,41 @@ export async function runChromiumMv3E2eHarness(options = {}) {
     };
 
     const browserExecutionEvidenceHash = sha256Canonical(evidenceCore);
+
+    const promotedRuntime = await page.evaluate(async (evidenceHash) => {
+      const promoteResponse = await chrome.runtime.sendMessage({
+        type: "ARKHE_PROMOTE_CHROMIUM_EVIDENCE",
+        real_browser_verified: true,
+        browser_execution_evidence_hash: evidenceHash,
+      });
+      const updatedState = await chrome.runtime.sendMessage({
+        type: "ARKHE_GET_COMPATIBILITY_STATE",
+      });
+      return { promoteResponse, updatedState };
+    }, browserExecutionEvidenceHash);
+
+    if (
+      promotedRuntime?.promoteResponse?.ok !== true ||
+      promotedRuntime?.updatedState?.ok !== true ||
+      promotedRuntime?.updatedState?.browsers?.chromium?.compatibility_status !==
+        COMPATIBILITY_STATUS.TESTED_IN_REAL_BROWSER ||
+      promotedRuntime?.updatedState?.browsers?.chromium
+        ?.browser_execution_evidence_hash !== browserExecutionEvidenceHash
+    ) {
+      throw new ChromiumMv3HarnessError(
+        "FAIL_CLOSED: Service Worker MV3 não promoveu Chromium após evidência SHA-256 em runtime.",
+        "FAIL_CLOSED:SERVICE_WORKER_PROMOTION_FAILED",
+      );
+    }
+
+    if (screenshotPath) {
+      await page.reload({ waitUntil: "domcontentloaded", timeout: timeoutMs });
+      await page
+        .locator('[data-runtime-verified="true"]')
+        .waitFor({ state: "attached", timeout: timeoutMs });
+      await mkdir(path.dirname(screenshotPath), { recursive: true });
+      await page.screenshot({ path: screenshotPath, fullPage: true });
+    }
     const evidence = deepFreeze({
       ...evidenceCore,
       browser_execution_evidence_hash: browserExecutionEvidenceHash,

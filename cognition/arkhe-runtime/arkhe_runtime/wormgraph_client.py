@@ -37,6 +37,26 @@ def _require_finite_float(value: Any, *, field_name: str) -> float:
     return numeric
 
 
+def _is_valid_tx_hash(value: Any) -> bool:
+    """Valida hash de transação EVM (`0x` + 64 hex estritos) e rejeita `ZERO_BYTES32_HEX`."""
+    return (
+        isinstance(value, str)
+        and value.startswith("0x")
+        and is_strict_hex(value[2:], expected_len=64)
+        and value != ZERO_BYTES32_HEX
+    )
+
+
+def _is_valid_mmr_root(value: Any) -> bool:
+    """Valida raiz MMR (64 hex estritos, com ou sem prefixo `0x`) e rejeita `ZERO_BYTES32_HEX`."""
+    if not isinstance(value, str) or not is_strict_hex(
+        value, expected_len=64, allow_0x_prefix=True
+    ):
+        return False
+    normalized = value if value.startswith("0x") else f"0x{value}"
+    return normalized != ZERO_BYTES32_HEX
+
+
 def is_valid_onchain_finality(
     evm_tx_hash: Any,
     mmr_root: Any,
@@ -46,28 +66,7 @@ def is_valid_onchain_finality(
     """Valida em modo fail-closed finalização on-chain (`evm_tx_hash` e `mmr_root` hex estritos não nulos)."""
     if not bool(finalized_onchain):
         return False
-    if not isinstance(evm_tx_hash, str) or not evm_tx_hash.startswith("0x"):
-        return False
-    if not is_strict_hex(
-        evm_tx_hash,
-        expected_len=64,
-        lowercase_only=False,
-        allow_0x_prefix=True,
-    ):
-        return False
-    if evm_tx_hash.lower() == ZERO_BYTES32_HEX:
-        return False
-    if not isinstance(mmr_root, str):
-        return False
-    if not is_strict_hex(
-        mmr_root,
-        expected_len=64,
-        lowercase_only=False,
-        allow_0x_prefix=True,
-    ):
-        return False
-    mmr_body = mmr_root[2:] if mmr_root.startswith("0x") else mmr_root
-    return ("0x" + mmr_body.lower()) != ZERO_BYTES32_HEX
+    return _is_valid_tx_hash(evm_tx_hash) and _is_valid_mmr_root(mmr_root)
 
 
 def _normalize_bytes32(value: str | None) -> str:

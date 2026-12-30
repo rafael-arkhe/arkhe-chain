@@ -9,7 +9,6 @@ use std::{
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
-use tokio::net::TcpStream;
 use tokio_tungstenite::{
     client_async_tls_with_config,
     tungstenite::{protocol::WebSocketConfig, Message},
@@ -302,14 +301,17 @@ impl NostrDiscovery {
             let config = WebSocketConfig::default()
                 .max_message_size(Some(64 * 1024))
                 .max_frame_size(Some(64 * 1024));
-            let validated_addrs = resolve_and_validate_relay_addrs(relay, self.policy)
-                .await
-                .map_err(|_| ())?;
-            let stream = TcpStream::connect(validated_addrs.as_slice())
-                .await
-                .map_err(|_| ())?;
+            let host = relay.host_str().ok_or(())?;
+            let port = relay.port_or_known_default().ok_or(())?;
+            let tcp_stream = arkhe_core::egress::connect_validated_tcp(
+                host,
+                port,
+                self.policy.allow_cleartext_loopback,
+            )
+            .await
+            .map_err(|_| ())?;
             let (mut socket, _) =
-                client_async_tls_with_config(relay.as_str(), stream, Some(config), None)
+                client_async_tls_with_config(relay.as_str(), tcp_stream, Some(config), None)
                     .await
                     .map_err(|_| ())?;
             socket

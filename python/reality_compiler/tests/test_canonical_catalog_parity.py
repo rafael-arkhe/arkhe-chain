@@ -1,0 +1,172 @@
+"""Testes consumidores de paridade do catálogo normativo `CANONICAL_RC_CATALOG`.
+
+Garante alinhamento 100% entre `python/reality_compiler/` (`ir_contracts.py`,
+`service_cli.py`, `__init__.py`) e `REALITY-COMPILER-ARCHITECTURE-v0.1-draft`
+(espelhado em `rafael-arkhe/arkhe/scripts/check_reality_compiler_gate.py`).
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+_PYTHON_ROOT = str(Path(__file__).resolve().parents[2])
+if _PYTHON_ROOT not in sys.path:
+    sys.path.insert(0, _PYTHON_ROOT)
+
+from reality_compiler import (  # noqa: E402
+    CANONICAL_PACKAGE_NAME,
+    CANONICAL_RC_CATALOG,
+    REALITY_COMPILER_SPEC_DOCUMENT_ID,
+    CanonicalRealityCompilerRegistry,
+    RealityCompilerCatalogProtocol,
+    RealityCompilerReexportProtocol,
+)
+from reality_compiler.service_cli import (  # noqa: E402
+    _COMPLIANCE_CRITERIA_SPECS,
+    evaluate_readiness,
+)
+
+EXPECTED_SUBSYSTEMS: dict[str, str] = {
+    "RC-M01": "Observation Gateway",
+    "RC-M02": "Measurement & Calibration Engine",
+    "RC-M03": "Epistemic Parser",
+    "RC-M04": "Ontology & Domain Registry",
+    "RC-M05": "Hypothesis Generator",
+    "RC-M06": "Reality Intermediate Representation",
+    "RC-M07": "Semantic & Causal Analyzer",
+    "RC-M08": "Model Discovery & Optimization",
+    "RC-M09": "Verified Compilation Engine",
+    "RC-M10": "Execution & Experiment Engine",
+    "RC-M11": "Independent Evaluation Engine",
+    "RC-M12": "Theory Revision Engine",
+}
+
+EXPECTED_INVARIANTS: dict[str, tuple[str, str]] = {
+    "RC-I01": ("Epistemic Separation", "RC-T001"),
+    "RC-I02": ("Model Reality Separation", "RC-T002"),
+    "RC-I03": ("Validation Separation", "RC-T003"),
+    "RC-I04": ("Provenance Completeness", "RC-T004"),
+    "RC-I05": ("Uncertainty Preservation", "RC-T005"),
+    "RC-I06": ("Semantic Preservation", "RC-T006"),
+    "RC-I07": ("Hypothesis Competition", "RC-T007"),
+    "RC-I08": ("Holdout Isolation", "RC-T008"),
+    "RC-I09": ("Independent Verification", "RC-T009"),
+    "RC-I10": ("Negative Evidence Preservation", "RC-T010"),
+    "RC-I11": ("Authorized Execution", "RC-T011"),
+    "RC-I12": ("Historical Reconstruction", "RC-T012"),
+    "RC-I13": ("Domain Isolation", "RC-T013"),
+    "RC-I14": ("Explicit Approximation", "RC-T014"),
+    "RC-I15": ("Scope-Bounded Claims", "RC-T015"),
+    "RC-I16": ("Reproducibility Metadata", "RC-T016"),
+}
+
+EXPECTED_ACCEPTANCE_CRITERIA: dict[str, tuple[str, tuple[str, ...]]] = {
+    "RC-AC01": ("A IR distingue observações, hipóteses, inferências e predições.", ("RC-I01",)),
+    "RC-AC02": ("Cada modelo declara seu domínio e escopo.", ("RC-I02", "RC-I15")),
+    "RC-AC03": ("Cada afirmação relevante possui proveniência.", ("RC-I04",)),
+    "RC-AC04": ("Incertezas relevantes são preservadas.", ("RC-I05",)),
+    "RC-AC05": ("A IR suporta extensões isoladas de domínio.", ("RC-I13",)),
+    "RC-AC06": ("A tipagem dimensional detecta incompatibilidades.", ("RC-I03", "RC-I06")),
+    "RC-AC07": ("Relações causais declaram pressupostos.", ("RC-I01", "RC-I15")),
+    "RC-AC08": ("Modelos concorrentes podem coexistir.", ("RC-I07",)),
+    "RC-AC09": ("Transformações possuem contratos semânticos.", ("RC-I06",)),
+    "RC-AC10": ("Transformações críticas possuem validação independente.", ("RC-I06", "RC-I09")),
+    "RC-AC11": ("Aproximações são explicitamente declaradas.", ("RC-I14",)),
+    "RC-AC12": ("O sistema distingue simulação e execução física.", ("RC-I02", "RC-I11")),
+    "RC-AC13": ("Backends declaram suas capacidades e limitações.", ("RC-I15", "RC-I16")),
+    "RC-AC14": ("O avaliador não depende exclusivamente do gerador.", ("RC-I09",)),
+    "RC-AC15": ("Holdouts são protegidos.", ("RC-I08",)),
+    "RC-AC16": ("Resultados negativos são preservados.", ("RC-I10",)),
+    "RC-AC17": ("Execuções produzem recibos auditáveis.", ("RC-I04", "RC-I16")),
+    "RC-AC18": ("Artefatos podem ser empacotados para reprodução.", ("RC-I16",)),
+    "RC-AC19": ("O histórico de revisões é reconstruível.", ("RC-I12",)),
+    "RC-AC20": ("Efeitos externos exigem autorização Arkhe.", ("RC-I11",)),
+    "RC-AC21": (
+        "Uma prova formal de compilação não é tratada como prova empírica.",
+        ("RC-I03", "RC-I15"),
+    ),
+    "RC-AC22": ("Uma hipótese informacional não é pressuposta pelo Core.", ("RC-I02", "RC-I13")),
+    "RC-AC23": (
+        "Teorias de consciência são avaliadas como modelos concorrentes.",
+        ("RC-I07", "RC-I15"),
+    ),
+    "RC-AC24": ("Ciclos recursivos exigem avaliações independentes.", ("RC-I09", "RC-I12")),
+    "RC-AC25": (
+        "O sistema pode rejeitar uma hipótese sem perder sua proveniência.",
+        ("RC-I04", "RC-I10"),
+    ),
+}
+
+
+def test_rc_catalog_matches_normative_spec_ids() -> None:
+    """Teste consumidor obrigatório: falha se o catálogo normativo divergir da especificação."""
+    registry = CanonicalRealityCompilerRegistry()
+    assert isinstance(registry, RealityCompilerCatalogProtocol)
+    assert isinstance(registry, RealityCompilerReexportProtocol)
+    assert registry.document_id == REALITY_COMPILER_SPEC_DOCUMENT_ID
+    assert registry.canonical_package == CANONICAL_PACKAGE_NAME == "reality_compiler"
+
+    catalog = registry.get_catalog()
+    assert catalog is CANONICAL_RC_CATALOG
+
+    # 1. Subsistemas RC-M01..RC-M12
+    subsystems = catalog["subsystems"]
+    assert list(subsystems.keys()) == [f"RC-M{i:02d}" for i in range(1, 13)]
+    for sub_id, expected_name in EXPECTED_SUBSYSTEMS.items():
+        assert subsystems[sub_id].name == expected_name
+        assert subsystems[sub_id].canonical_module.startswith("reality_compiler.")
+
+    # 2. Invariantes RC-I01..RC-I16 e testes obrigatórios RC-T001..RC-T016
+    invariants = catalog["invariants"]
+    tests = catalog["tests"]
+    assert list(invariants.keys()) == [f"RC-I{i:02d}" for i in range(1, 17)]
+    assert list(tests.keys()) == [f"RC-T{i:03d}" for i in range(1, 17)]
+    for inv_id, (expected_name, expected_test_id) in EXPECTED_INVARIANTS.items():
+        inv_spec = invariants[inv_id]
+        assert inv_spec.name == expected_name
+        assert inv_spec.test_id == expected_test_id
+        assert tests[expected_test_id].invariant_id == inv_id
+
+    # Verificações explícitas de correção de drift histórico
+    assert invariants["RC-I08"].name == "Holdout Isolation"
+    assert invariants["RC-I08"].test_id == "RC-T008"
+    assert invariants["RC-I10"].name == "Negative Evidence Preservation"
+    assert invariants["RC-I10"].test_id == "RC-T010"
+
+    # 3. Critérios de aceitação RC-AC01..RC-AC25
+    criteria = catalog["acceptance_criteria"]
+    assert list(criteria.keys()) == [f"RC-AC{i:02d}" for i in range(1, 26)]
+    for ac_id, (expected_statement, expected_invs) in EXPECTED_ACCEPTANCE_CRITERIA.items():
+        ac_spec = criteria[ac_id]
+        assert ac_spec.statement == expected_statement
+        assert ac_spec.invariant_ids == expected_invs
+
+    assert criteria["RC-AC25"].statement == (
+        "O sistema pode rejeitar uma hipótese sem perder sua proveniência."
+    )
+    assert criteria["RC-AC25"].invariant_ids == ("RC-I04", "RC-I10")
+
+    # 4. Paridade entre service_cli._COMPLIANCE_CRITERIA_SPECS e CANONICAL_RC_CATALOG
+    assert len(_COMPLIANCE_CRITERIA_SPECS) == 25
+    for criterion_id, title, subsystem_mod, _symbols in _COMPLIANCE_CRITERIA_SPECS:
+        assert title == criteria[criterion_id].statement
+        assert subsystem_mod == criteria[criterion_id].canonical_module
+
+    readiness = evaluate_readiness()
+    assert len(readiness.checks) == 25
+    for chk in readiness.checks:
+        assert chk.title == criteria[chk.criterion_id].statement
+
+
+def test_no_duplicate_reality_compiler_modules_in_arkhe_runtime() -> None:
+    """Garante que os 10 módulos duplicados e 6 testes legados não existam mais em arkhe-runtime."""
+    repo_root = Path(__file__).resolve().parents[3]
+    runtime_pkg = repo_root / "cognition" / "arkhe-runtime" / "arkhe_runtime"
+    runtime_tests = repo_root / "cognition" / "arkhe-runtime" / "tests"
+
+    remaining_runtime_modules = sorted(p.name for p in runtime_pkg.glob("reality_*.py"))
+    assert remaining_runtime_modules == ["reality_adapter.py"]
+
+    remaining_runtime_tests = sorted(p.name for p in runtime_tests.glob("test_reality_*.py"))
+    assert remaining_runtime_tests == ["test_reality_adapter_consumer.py"]

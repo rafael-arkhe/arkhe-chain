@@ -17,7 +17,7 @@ ed25519-dalek = "2.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid.workspace = true
 sqlx.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 hex = "0.4"
