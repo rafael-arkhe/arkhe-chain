@@ -15,10 +15,18 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from arkhe_runtime.operational_governance import AsmSlotCandidateAct
+    from arkhe_runtime.operational_governance import (
+        AsmCandidateAct as AsmCandidateAct,
+    )
+    from arkhe_runtime.operational_governance import (
+        AsmSlotCandidateAct as AsmSlotCandidateAct,
+    )
+    from arkhe_runtime.operational_governance import (
+        AsmTransitionKind as AsmTransitionKind,
+    )
 
 from arkhe_runtime.aaca_operational_seams import (
     REASON_REJECTED_ALGORITHM_MISMATCH,
@@ -34,6 +42,7 @@ from arkhe_runtime.aaca_operational_seams import (
     validate_containment_level,
 )
 from arkhe_runtime.autonomous_state_management import (
+    ACTION_TYPE_STATE_TRANSITION,
     AsmDecisionKind,
     AsmError,
     AsmTransitionProposal,
@@ -98,13 +107,6 @@ from arkhe_runtime.model_artifact_manifest import (
     OpenWeightBundleSpec,
     is_executable_threshold,
 )
-from arkhe_runtime.operational_governance import (
-    ACTION_TYPE_STATE_TRANSITION,
-    AsmCandidateAct,
-)
-from arkhe_runtime.operational_governance import (
-    AsmTransitionKind as AsmTransitionKind,
-)
 from arkhe_runtime.teleology.evaluator import (
     REASON_REJECTED_CAUTION_WITHOUT_STOP,
     REASON_REJECTED_UNSAFE_TRAJECTORY,
@@ -140,6 +142,43 @@ class ActionType(IntEnum):
     CHAT = 0
     TOOL_CALL = 1
     STATE_TRANSITION = ACTION_TYPE_STATE_TRANSITION
+
+
+@runtime_checkable
+class AsmTransitionKindProtocol(Protocol):
+    """Protocolo mínimo para tipos de transição ASM na fronteira `ActionGate`."""
+
+    @property
+    def value(self) -> str: ...
+
+
+@runtime_checkable
+class AsmCandidateActProtocol(Protocol):
+    """Protocolo estrutural mínimo para `AsmCandidateAct` na fronteira `ActionGate`."""
+
+    transition_kind: AsmTransitionKindProtocol
+    target_keys: tuple[str, ...]
+    action_scope: str
+    causal_parents: tuple[str, ...]
+
+    def canonical_payload(self) -> dict[str, Any]: ...
+
+    def digest(self) -> str: ...
+
+
+@runtime_checkable
+class AsmSlotCandidateActProtocol(Protocol):
+    """Protocolo estrutural mínimo para `AsmSlotCandidateAct` na fronteira `ActionGate`."""
+
+    op: str
+    target_slot_id: str
+    proposal_digest_jcs: str
+    rationale_tau: str
+    action_scope: str
+    weight_delta: float | None
+    compressed_summary: str | None
+
+    def compute_proposal_digest_jcs(self) -> str: ...
 
 
 SCHEME_ECDSA_SECP256K1_HEX = keccak256_hex(b"ECDSA_SECP256K1")
@@ -470,11 +509,11 @@ def build_g_fail_payload(
     }
 
 
-_ASM_DECISION_TO_TRANSITION_KIND: dict[AsmDecisionKind, AsmTransitionKind] = {
-    AsmDecisionKind.RETAIN: AsmTransitionKind.ASM_RETAIN,
-    AsmDecisionKind.COMPRESS: AsmTransitionKind.ASM_COMPRESS,
-    AsmDecisionKind.RETIRE: AsmTransitionKind.ASM_RETIRE,
-    AsmDecisionKind.RETRO_REWEIGHT: AsmTransitionKind.ASM_RETRO_REWEIGHT,
+_ASM_DECISION_TO_TRANSITION_KIND_NAME: dict[AsmDecisionKind, str] = {
+    AsmDecisionKind.RETAIN: "ASM_RETAIN",
+    AsmDecisionKind.COMPRESS: "ASM_COMPRESS",
+    AsmDecisionKind.RETIRE: "ASM_RETIRE",
+    AsmDecisionKind.RETRO_REWEIGHT: "ASM_RETRO_REWEIGHT",
 }
 
 
@@ -484,8 +523,10 @@ def asm_proposal_to_candidate_act(
     action_scope: str = "scope:asm:working-memory:v1",
 ) -> AsmCandidateAct:
     """Converte uma `AsmTransitionProposal` no contrato canônico `AsmCandidateAct`."""
+    from arkhe_runtime.operational_governance import AsmCandidateAct, AsmTransitionKind
+
     return AsmCandidateAct(
-        transition_kind=_ASM_DECISION_TO_TRANSITION_KIND[proposal.decision],
+        transition_kind=AsmTransitionKind(_ASM_DECISION_TO_TRANSITION_KIND_NAME[proposal.decision]),
         target_keys=(proposal.slot_id,),
         rationale_digest=proposal.canonical_digest,
         action_scope=action_scope,
@@ -3344,7 +3385,7 @@ class ActionGateClient:
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
         action_type: int = ActionType.CHAT,
         capability_flags: int | None = None,
-        asm_candidate_act: AsmCandidateAct | None = None,
+        asm_candidate_act: AsmCandidateActProtocol | None = None,
         dapp_name: str = "",
         skill_id: str = ZERO_BYTES32_HEX,
         skill_hash: str = ZERO_BYTES32_HEX,
@@ -3826,7 +3867,7 @@ class ActionGateClient:
 
     def execute_state_transition(
         self,
-        candidate_act: AsmCandidateAct,
+        candidate_act: AsmCandidateActProtocol,
         *,
         goal: str = "asm:working_memory",
         anchor: str = "state:asm",
@@ -3846,7 +3887,7 @@ class ActionGateClient:
         capability_flags: int | None = None,
     ) -> ActionGateReceipt:
         """Executa um `AsmCandidateAct` via `ActionGate.ActionType.STATE_TRANSITION` (ASM-G3)."""
-        if not isinstance(candidate_act, AsmCandidateAct):
+        if not isinstance(candidate_act, AsmCandidateActProtocol):
             raise TypeError("candidate_act deve ser uma instância válida de AsmCandidateAct")
         merged_telemetry: dict[str, Any] = dict(telemetry) if telemetry is not None else {}
         merged_telemetry["asm_candidate_act"] = candidate_act.canonical_payload()
@@ -3924,7 +3965,7 @@ class ActionGateClient:
 
     def submit_asm_candidate_act(
         self,
-        act: AsmSlotCandidateAct,
+        act: AsmSlotCandidateActProtocol,
         *,
         step_index: int = 0,
         causal_parents: tuple[str, ...] = (),
@@ -5312,7 +5353,7 @@ class EvmActionGateAdapter:
 
     def submit_asm_candidate_act(
         self,
-        act: AsmSlotCandidateAct,
+        act: AsmSlotCandidateActProtocol,
         *,
         step_index: int = 0,
         causal_parents: tuple[str, ...] = (),
@@ -5508,3 +5549,17 @@ class EvmActionGateAdapter:
             reply=("0x" + receipt.reply.hex()) if receipt.approved else "",
             metadata=receipt.to_dict(),
         )
+
+
+_LAZY_OPERATIONAL_GOVERNANCE_EXPORTS: frozenset[str] = frozenset(
+    {"AsmCandidateAct", "AsmSlotCandidateAct", "AsmTransitionKind"}
+)
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve re-exports legados de `operational_governance` sob demanda (PEP 562)."""
+    if name in _LAZY_OPERATIONAL_GOVERNANCE_EXPORTS:
+        from arkhe_runtime import operational_governance as _operational_governance
+
+        return getattr(_operational_governance, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

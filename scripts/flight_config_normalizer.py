@@ -77,7 +77,7 @@ def _parse_int(raw: str, field_name: str) -> int:
         return int(raw)
     except ValueError as exc:
         raise FlightConfigNormalizationError(
-            f"FAIL_CLOSED [BF_PARSE_ERROR]: valor inteiro inválido para `{field_name}`: {raw!r}"
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] valor inteiro inválido para `{field_name}`: {raw!r}"
         ) from exc
 
 
@@ -86,12 +86,12 @@ def _parse_non_negative_int(token: str, line_no: int, directive: str, field_name
         parsed = int(token)
     except ValueError as exc:
         raise FlightConfigNormalizationError(
-            f"FAIL_CLOSED [BF_PARSE_ERROR]: linha {line_no}: inteiro inválido para "
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: inteiro inválido para "
             f"`{field_name}` na diretiva `{directive}`: `{token}`."
         ) from exc
     if parsed < 0:
         raise FlightConfigNormalizationError(
-            f"FAIL_CLOSED [BF_PARSE_ERROR]: linha {line_no}: valor negativo proibido para "
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: valor negativo proibido para "
             f"`{field_name}` na diretiva `{directive}`: `{parsed}`."
         )
     return parsed
@@ -111,7 +111,7 @@ def _parse_set_directive(line: str, line_no: int) -> tuple[str, str]:
     rest = line[3:].lstrip()
     if "=" not in rest:
         raise FlightConfigNormalizationError(
-            f"FAIL_CLOSED [BF_PARSE_ERROR]: linha {line_no}: diretiva `set` malformada "
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: diretiva `set` malformada "
             "(esperado `set <chave> = <valor>`)."
         )
     raw_key, raw_val = rest.split("=", 1)
@@ -119,12 +119,12 @@ def _parse_set_directive(line: str, line_no: int) -> tuple[str, str]:
     val = raw_val.strip()
     if not _is_ascii_ident(key, allow_underscore=True):
         raise FlightConfigNormalizationError(
-            f"FAIL_CLOSED [BF_PARSE_ERROR]: linha {line_no}: nome de parâmetro inválido na "
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: nome de parâmetro inválido na "
             f"diretiva `set`: `{key}`."
         )
-    if not val:
+    if not val or any(ch.isspace() for ch in val):
         raise FlightConfigNormalizationError(
-            f"FAIL_CLOSED [BF_PARSE_ERROR]: linha {line_no}: valor vazio na diretiva `set {key} =`."
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: valor inválido na diretiva `set {key} = {val}`."
         )
     return key.lower(), val
 
@@ -132,21 +132,21 @@ def _parse_set_directive(line: str, line_no: int) -> tuple[str, str]:
 def _parse_feature_directive(tokens: list[str], line_no: int) -> None:
     if len(tokens) != 2:
         raise FlightConfigNormalizationError(
-            f"FAIL_CLOSED [BF_PARSE_ERROR]: linha {line_no}: diretiva `feature` malformada "
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: diretiva `feature` malformada "
             f"(esperados 2 tokens, recebidos {len(tokens)})."
         )
     raw = tokens[1].strip()
     name = raw[1:] if raw.startswith("-") else raw
     if not _is_ascii_ident(name, allow_underscore=True):
         raise FlightConfigNormalizationError(
-            f"FAIL_CLOSED [BF_PARSE_ERROR]: linha {line_no}: identificador inválido em `feature`: `{raw}`."
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: identificador inválido em `feature`: `{raw}`."
         )
 
 
 def _parse_serial_directive(tokens: list[str], line_no: int) -> None:
     if len(tokens) != 7:
         raise FlightConfigNormalizationError(
-            f"FAIL_CLOSED [BF_PARSE_ERROR]: linha {line_no}: diretiva `serial` malformada "
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: diretiva `serial` malformada "
             f"(esperados 7 tokens, recebidos {len(tokens)})."
         )
     field_names = (
@@ -164,13 +164,13 @@ def _parse_serial_directive(tokens: list[str], line_no: int) -> None:
 def _parse_map_directive(tokens: list[str], line_no: int) -> str:
     if len(tokens) != 2:
         raise FlightConfigNormalizationError(
-            f"FAIL_CLOSED [BF_PARSE_ERROR]: linha {line_no}: diretiva `map` malformada "
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: diretiva `map` malformada "
             f"(esperados 2 tokens, recebidos {len(tokens)})."
         )
     map_val = tokens[1].strip().upper()
     if not _is_ascii_ident(map_val, allow_underscore=False):
         raise FlightConfigNormalizationError(
-            f"FAIL_CLOSED [BF_PARSE_ERROR]: linha {line_no}: ordem de canais inválida em `map`: `{map_val}`."
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: ordem de canais inválida em `map`: `{map_val}`."
         )
     return map_val
 
@@ -178,7 +178,7 @@ def _parse_map_directive(tokens: list[str], line_no: int) -> str:
 def _parse_aux_directive(tokens: list[str], line_no: int) -> tuple[int, int, int, int, int]:
     if len(tokens) not in (6, 8):
         raise FlightConfigNormalizationError(
-            f"FAIL_CLOSED [BF_PARSE_ERROR]: linha {line_no}: diretiva `aux` malformada "
+            f"FAIL_CLOSED: [BF_PARSE_ERROR] linha {line_no}: diretiva `aux` malformada "
             f"(esperados 6 ou 8 tokens, recebidos {len(tokens)})."
         )
     slot_index = _parse_non_negative_int(tokens[1], line_no, "aux", "slot_index")
@@ -214,15 +214,15 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
     policy = _load_canonical_policy()
     if policy.get("forbid_utf8_bom", True) and raw_text.startswith("\ufeff"):
         raise FlightConfigNormalizationError(
-            "FAIL_CLOSED [BF_PARSE_ERROR]: BOM UTF-8 proibido em entrada `diff all`."
+            "FAIL_CLOSED: [BF_PARSE_ERROR] BOM UTF-8 proibido em entrada `diff all`."
         )
     if not raw_text or not raw_text.strip():
         raise FlightConfigNormalizationError(
-            "FAIL_CLOSED [BF_PARSE_ERROR]: entrada `diff all` vazia."
+            "FAIL_CLOSED: [BF_PARSE_ERROR] entrada `diff all` vazia."
         )
     if policy.get("require_unicode_nfc", True) and not unicodedata.is_normalized("NFC", raw_text):
         raise FlightConfigNormalizationError(
-            "FAIL_CLOSED [BF_PARSE_ERROR]: entrada `diff all` fora da forma normal Unicode NFC."
+            "FAIL_CLOSED: [BF_PARSE_ERROR] entrada `diff all` fora da forma normal Unicode NFC."
         )
 
     aux_min_us, aux_max_us = policy["aux_active_range_us"]
@@ -291,20 +291,21 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
             "FAIL_CLOSED: cabeçalho de firmware Betaflight/iNav ausente ou não reconhecido."
         )
 
-    arm_candidates: list[dict[str, Any]] = []
     additional_modes: list[dict[str, Any]] = []
     for _slot_index, (mode_id, aux_index, range_start, range_end) in sorted(aux_slots.items()):
         if not (aux_min_us <= range_start < range_end <= aux_max_us):
             continue
         aux_channel = f"AUX{aux_index + 1}"
         if mode_id == 0:
-            arm_candidates.append(
-                {
-                    "aux_channel": aux_channel,
-                    "range_start": range_start,
-                    "range_end": range_end,
-                }
-            )
+            if "arm" in modes:
+                raise FlightConfigNormalizationError(
+                    "FAIL_CLOSED: múltiplos slots ativos para o modo ARM não são permitidos."
+                )
+            modes["arm"] = {
+                "aux_channel": aux_channel,
+                "range_start": range_start,
+                "range_end": range_end,
+            }
         else:
             additional_modes.append(
                 {
@@ -314,10 +315,6 @@ def normalize_diff_all(raw_text: str) -> dict[str, Any]:
                     "range_end": range_end,
                 }
             )
-
-    if arm_candidates:
-        aux1_arms = [entry for entry in arm_candidates if entry["aux_channel"] == "AUX1"]
-        modes["arm"] = aux1_arms[-1] if aux1_arms else arm_candidates[-1]
 
     if additional_modes:
         modes["additional_modes"] = additional_modes

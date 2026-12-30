@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from ..f01_jcs_core import require_finite_non_neg_float, require_strict_non_neg_int
 from ..teleology.constraint_engine import VerificationOutcome
 from .graduated_response import (
     AuthorityKeyRegistry,
@@ -66,7 +67,7 @@ class InterruptAuthority:
             )
         self._lock = threading.RLock()
         self.graduated_response = GraduatedResponse(initial_stage)
-        self.epoch_id = int(epoch_id)
+        self.epoch_id = require_strict_non_neg_int(epoch_id, "epoch_id")
         self.replay_registry: DitlReplayRegistry = (
             replay_registry if replay_registry is not None else DitlReplayRegistry()
         )
@@ -81,6 +82,11 @@ class InterruptAuthority:
         Pure read-only evaluation of a discrete metacognitive profile without mutating
         self.graduated_response or consuming entries in self.replay_registry.
         """
+        validated_now = (
+            None
+            if now_unix_secs is None
+            else require_finite_non_neg_float(now_unix_secs, "now_unix_secs")
+        )
         with self._lock:
             prev_stage = self.graduated_response.current_stage
 
@@ -148,7 +154,7 @@ class InterruptAuthority:
                 )
 
             if ma is VerificationOutcome.INCONCLUSIVE or er is VerificationOutcome.INCONCLUSIVE:
-                now = time.time() if now_unix_secs is None else float(now_unix_secs)
+                now = time.time() if validated_now is None else validated_now
                 reason = (
                     f"EpistemicHold on inconclusive metacognitive outcomes: "
                     f"MA={ma.value}, ER={er.value}."
@@ -204,6 +210,11 @@ class InterruptAuthority:
         Transitions self.graduated_response step-by-step (|next - prev| <= 1) under self._lock so
         current_stage always matches the emitted InterruptSignal.stage.
         """
+        validated_now = (
+            None
+            if now_unix_secs is None
+            else require_finite_non_neg_float(now_unix_secs, "now_unix_secs")
+        )
         with self._lock:
             prev_stage = self.graduated_response.current_stage
 
@@ -246,7 +257,7 @@ class InterruptAuthority:
                         isinstance(ditl_token, ProvisionalPermissionToken)
                         and ditl_token.is_actuation_allowed(
                             trusted_keys,
-                            now_unix_secs=now_unix_secs,
+                            now_unix_secs=validated_now,
                             expected_epoch_id=self.epoch_id,
                         )
                         and isinstance(ditl_token.ditl_envelope, DitlApprovalEnvelope)
@@ -360,7 +371,7 @@ class InterruptAuthority:
                 )
 
             if ma is VerificationOutcome.INCONCLUSIVE or er is VerificationOutcome.INCONCLUSIVE:
-                now = time.time() if now_unix_secs is None else float(now_unix_secs)
+                now = time.time() if validated_now is None else validated_now
                 reason = (
                     f"EpistemicHold on inconclusive metacognitive outcomes: "
                     f"MA={ma.value}, ER={er.value}."

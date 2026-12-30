@@ -58,10 +58,23 @@ pub struct NliScore {
 impl NliScore {
     /// Basis-point integer encoding `(contradiction_bps, neutral_bps, entailment_bps)`
     /// summing to 10_000 for deterministic integer-only JSON/CBOR reports.
+    ///
+    /// Falha fechado com `(10_000, 0, 0)` caso qualquer componente seja não-finito
+    /// (`NaN`, `±Inf`) ou fora de `[0.0, 1.0]`.
     pub fn to_bps(&self) -> (u32, u32, u32) {
-        let c = (self.contradiction.clamp(0.0, 1.0) * 10_000.0).round() as u32;
-        let n = (self.neutral.clamp(0.0, 1.0) * 10_000.0).round() as u32;
-        let e = 10_000u32.saturating_sub(c.saturating_add(n));
+        if !self.contradiction.is_finite()
+            || !self.neutral.is_finite()
+            || !self.entailment.is_finite()
+            || !(0.0..=1.0).contains(&self.contradiction)
+            || !(0.0..=1.0).contains(&self.neutral)
+            || !(0.0..=1.0).contains(&self.entailment)
+        {
+            return (10_000, 0, 0);
+        }
+        let c_min = ((self.contradiction * 10_000.0).round() as u32).min(10_000);
+        let n = ((self.neutral * 10_000.0).round() as u32).min(10_000 - c_min);
+        let e = ((self.entailment * 10_000.0).round() as u32).min(10_000 - c_min - n);
+        let c = 10_000 - n - e;
         (c, n, e)
     }
 }
@@ -586,6 +599,14 @@ impl OverlapVerifier {
         chunk: &Evidence<'_>,
         chunk_cache: &mut Option<AnalyzedText>,
     ) -> Result<(), CitationError> {
+        if !self.min_keyword_overlap.is_finite() || !(0.0..=1.0).contains(&self.min_keyword_overlap)
+        {
+            return Err(CitationError::InsufficientSupport {
+                claim: claim.text.to_string(),
+                score: 0.0,
+            });
+        }
+
         // 2. Entity exactness — case-sensitive, no normalization.
         for entity in &claim_analyzed.entities {
             if !chunk.text.contains(&entity.text) {
@@ -613,10 +634,13 @@ impl OverlapVerifier {
 
         // 4. Keyword overlap for generic claims.
         let score = keyword_overlap_from_analyzed(claim_analyzed, chunk_analyzed);
-        if score < self.min_keyword_overlap {
+        if !matches!(
+            score.partial_cmp(&self.min_keyword_overlap),
+            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+        ) {
             return Err(CitationError::InsufficientSupport {
                 claim: claim.text.to_string(),
-                score,
+                score: if score.is_finite() { score } else { 0.0 },
             });
         }
         Ok(())
@@ -625,6 +649,16 @@ impl OverlapVerifier {
 
 impl CitationVerifier for OverlapVerifier {
     fn verify(&self, claims: &[Claim<'_>], evidence: &[Evidence<'_>]) -> Result<(), CitationError> {
+        if !self.min_keyword_overlap.is_finite() || !(0.0..=1.0).contains(&self.min_keyword_overlap)
+        {
+            return Err(CitationError::InsufficientSupport {
+                claim: claims
+                    .first()
+                    .map(|c| c.text.to_string())
+                    .unwrap_or_default(),
+                score: 0.0,
+            });
+        }
         if claims.is_empty() {
             return Err(CitationError::InsufficientSupport {
                 claim: String::new(),

@@ -777,6 +777,21 @@ impl NliEntailmentVerifier {
 
 impl CitationVerifier for NliEntailmentVerifier {
     fn verify(&self, claims: &[Claim<'_>], evidence: &[Evidence<'_>]) -> Result<(), CitationError> {
+        if !self.min_entailment_score.is_finite()
+            || !(0.0..=1.0).contains(&self.min_entailment_score)
+        {
+            let (claim, chunk) = claims
+                .first()
+                .map(|c| (c.text.to_string(), c.evidence_id.to_string()))
+                .unwrap_or_default();
+            return Err(CitationError::SemanticContradiction {
+                claim,
+                chunk,
+                verdict: NliLabel::Contradiction,
+                entailment_score: 0.0,
+                contradiction_score: 1.0,
+            });
+        }
         if claims.is_empty() {
             return Err(CitationError::InsufficientSupport {
                 claim: String::new(),
@@ -822,7 +837,12 @@ impl CitationVerifier for NliEntailmentVerifier {
                     contradiction_score: 0.0,
                 })?;
 
-            if score.label != NliLabel::Entailment || score.entailment < self.min_entailment_score {
+            if score.label != NliLabel::Entailment
+                || !matches!(
+                    score.entailment.partial_cmp(&self.min_entailment_score),
+                    Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+                )
+            {
                 return Err(CitationError::SemanticContradiction {
                     claim: claim.text.to_string(),
                     chunk: chunk.id.to_string(),

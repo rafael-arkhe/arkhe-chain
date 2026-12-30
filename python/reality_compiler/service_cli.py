@@ -726,6 +726,8 @@ class RealityCompilerBackend(Protocol):
 
     def run_rc_lab_001(self, *, seed: int = 42) -> dict[str, Any]: ...
 
+    def run_rc_lab_002(self, *, seed: int = 42, dimensions: int = 2) -> dict[str, Any]: ...
+
 
 @runtime_checkable
 class ComplianceGateProtocol(Protocol):
@@ -1583,6 +1585,15 @@ class CanonicalBehavioralEvidenceCollector:
             lambda: rev_engine_t003.promote_from_software_proof_only(formal_hyp_t003),
             "RC-T003:formal_proof_as_empirical",
         )
+        rc_ac21_claim_t003: dict[str, Any] = {
+            "claim_id": f"rc-t003-formal-software-proof-only-seed-{seed}",
+            "proof_kind": "FORMAL_SOFTWARE_PROOF_ONLY",
+            "claimed_validity": "FORMAL_SOFTWARE_PROOF_ONLY",
+            "provenance": "in_memory_simulation",
+            "tau_status": "DERIVADO",
+            "attestation_digest": None,
+            "lesion_mode": "none",
+        }
         _record(
             "RC-T003",
             "RC-I03",
@@ -1594,6 +1605,7 @@ class CanonicalBehavioralEvidenceCollector:
             {
                 "formal_status": rev_rec_t003.software_formal_proof.value,
                 "empirical_status": rev_rec_t003.status.value,
+                "rc_ac21_claim_id": rc_ac21_claim_t003["claim_id"],
             },
         )
 
@@ -1742,12 +1754,65 @@ class CanonicalBehavioralEvidenceCollector:
             ),
             "RC-T007:non_falsifiable_hypothesis",
         )
+        diff_engine_t007 = comp_mod.DifferentiablePhysicsDiscoveryEngine()
+        bio_probe_t007 = comp_mod.CounterfactualInterventionProbe(
+            probe_id=f"probe-t007-{seed}",
+            intervention_variable="size",
+            frozen_value=0.01,
+            duration_s=10.0,
+            steps=10,
+        )
+        bio_mech_model_t007 = comp_mod.DifferentiablePhysicsModelSpec(
+            model_id=f"physarum-t007-{seed}",
+            model_class=comp_mod.MODEL_CLASS_MECHANISTIC_DIFFERENTIABLE,
+            specimen_type="physarum_polycephalum",
+            differentiable_parameters=(
+                ("mass", 2.0e-4),
+                ("stiffness", 0.35),
+                ("size", 0.01),
+                ("connectivity", 0.90),
+            ),
+            growth_rate_m_s=0.002,
+            motility_velocity_m_s=0.0,
+            parameter_uncertainties=(("size", 1.0e-4),),
+            falsification_criteria=("do(size=const) reduz deslocamento em > 75%",),
+        )
+        bio_attr_t007 = diff_engine_t007.freeze_size_intervention(
+            bio_mech_model_t007, bio_probe_t007
+        )
+        pixel_only_model_t007 = comp_mod.DifferentiablePhysicsModelSpec(
+            model_id=f"pixel-only-t007-{seed}",
+            model_class=comp_mod.MODEL_CLASS_PIXEL_ONLY_PREDICTOR,
+            specimen_type="physarum_polycephalum",
+            differentiable_parameters=(
+                ("mass", 2.0e-4),
+                ("stiffness", 0.35),
+                ("size", 0.01),
+                ("connectivity", 0.90),
+            ),
+            growth_rate_m_s=0.002,
+            falsification_criteria=("MSE em pixels < 0.01",),
+        )
+        neg_t007_pixel = _assert_probe_rejects(
+            comp_mod.PixelOnlyMechanismAmbiguityError,
+            lambda: diff_engine_t007.promote_causal_hypothesis(
+                pixel_only_model_t007, bio_probe_t007
+            ),
+            "RC-T007:pixel_only_mechanism_ambiguity",
+        )
         _record(
             "RC-T007",
             "RC-I07",
-            (f"RC-T007:positive:competing_preserved={len(hyp_gen_t007.list_hypotheses())}",),
-            (neg_t007,),
-            {"competing_count": len(hyp_gen_t007.list_hypotheses()), "evaluated": len(evals_t007)},
+            (
+                f"RC-T007:positive:competing_preserved={len(hyp_gen_t007.list_hypotheses())}",
+                f"RC-T007:positive:differentiable_physics={bio_attr_t007.attributed_mechanism}",
+            ),
+            (neg_t007, neg_t007_pixel),
+            {
+                "competing_count": len(hyp_gen_t007.list_hypotheses()),
+                "evaluated": len(evals_t007),
+                "differentiable_physics_receipt": bio_attr_t007.receipt_sha256,
+            },
         )
 
         # RC-T008 / RC-I08: Holdout Isolation
@@ -1944,12 +2009,54 @@ class CanonicalBehavioralEvidenceCollector:
             lambda: shacl_val.validate_node(leaked_node_t013, active_phys),
             "RC-T013:cross_extension_symbol_leak",
         )
+        active_bio = frozenset({ir_mod.RealityExtension.CORE, ir_mod.RealityExtension.BIOLOGICAL})
+        bio_state_t013 = ir_mod.MorphologicalPlasticityState(
+            mass_kg=1.2e-4,
+            stiffness_n_m=0.45,
+            size_m=0.015,
+            connectivity_index=0.82,
+            mechanism_mode="GROWTH",
+            mass_uncertainty_kg=1.0e-6,
+            stiffness_uncertainty_n_m=0.02,
+            size_uncertainty_m=2.0e-4,
+            connectivity_uncertainty=0.01,
+        )
+        bio_node_t013 = parser_t001.parse_node(
+            node_id="bio-plasticity-t013",
+            category=ir_mod.EpistemicCategory.MODEL,
+            maturity=ir_mod.EpistemicMaturity.IMPLEMENTED,
+            extension=ir_mod.RealityExtension.BIOLOGICAL,
+            symbol_type="MorphologicalPlasticityState",
+            payload=bio_state_t013.to_payload(),
+            origin=ir_mod.DataOrigin.THEORETICAL,
+        )
+        shacl_bio_ok = shacl_val.validate_node(bio_node_t013, active_bio)
+        leaked_bio_node_t013 = parser_t001.parse_node(
+            node_id="bio-leak-t013",
+            category=ir_mod.EpistemicCategory.MODEL,
+            maturity=ir_mod.EpistemicMaturity.IMPLEMENTED,
+            extension=ir_mod.RealityExtension.PHYSICAL,
+            symbol_type="MorphologicalPlasticityState",
+            payload=bio_state_t013.to_payload(),
+            origin=ir_mod.DataOrigin.THEORETICAL,
+        )
+        neg_t013_bio_leak = _assert_probe_rejects(
+            ir_mod.OntologyValidationError,
+            lambda: shacl_val.validate_node(leaked_bio_node_t013, active_phys),
+            "RC-T013:biological_plasticity_cross_extension_leak",
+        )
         _record(
             "RC-T013",
             "RC-I13",
-            (f"RC-T013:positive:shacl_conforms={shacl_ok.conforms}",),
-            (neg_t013,),
-            {"conforms": shacl_ok.conforms},
+            (
+                f"RC-T013:positive:shacl_conforms={shacl_ok.conforms}",
+                f"RC-T013:positive:biological_plasticity_conforms={shacl_bio_ok.conforms}",
+            ),
+            (neg_t013, neg_t013_bio_leak),
+            {
+                "conforms": shacl_ok.conforms,
+                "biological_plasticity_conforms": shacl_bio_ok.conforms,
+            },
         )
 
         # RC-T014 / RC-I14: Explicit Approximation
@@ -2070,18 +2177,20 @@ class CanonicalBehavioralEvidenceCollector:
             },
         )
 
+        rc_ac21_claims: tuple[Mapping[str, Any], ...] = (rc_ac21_claim_t003,)
         _, bundle_digest = _sha256_canonical(
             {
                 "seed": seed,
                 "test_executions": [item.to_dict() for item in test_executions],
                 "rc_lab_001": lab_evidence.to_dict(),
+                "rc_ac21_claims": [dict(claim) for claim in rc_ac21_claims],
             }
         )
         return EvidenceBundleInput(
             test_executions=tuple(test_executions),
             rc_lab_001=lab_evidence,
             external_independent_review=None,
-            rc_ac21_claims=(),
+            rc_ac21_claims=rc_ac21_claims,
             bundle_digest_sha256=bundle_digest,
         )
 
@@ -2103,6 +2212,7 @@ class Wave1DynamicBackend:
         self._ir_mod, _ = _import_optional_module("reality_compiler.ir_contracts")
         self._compiler_mod, _ = _import_optional_module("reality_compiler.compiler_engine")
         self._eval_mod, _ = _import_optional_module("reality_compiler.evaluation_revision")
+        self._lab002_mod, _ = _import_optional_module("reality_compiler.lab_002_mechanics_2d")
 
         self._observation_gateway = (
             self._ir_mod.ObservationGateway()
@@ -2678,6 +2788,44 @@ class Wave1DynamicBackend:
         report = self._eval_mod.run_rc_lab_001(seed=seed)
         return _serialize_rc_lab_001_report(report)
 
+    def run_rc_lab_002(self, *, seed: int = 42, dimensions: int = 2) -> dict[str, Any]:
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise InvalidPayloadError("Campo 'seed' deve ser um inteiro.")
+        if isinstance(dimensions, bool) or not isinstance(dimensions, int):
+            raise InvalidPayloadError("Campo 'dimensions' deve ser um inteiro.")
+        if self._lab002_mod is None or not hasattr(self._lab002_mod, "run_rc_lab_002"):
+            raise SubsystemUnavailableError(
+                "FAIL_CLOSED: subsistema 'reality_compiler.lab_002_mechanics_2d' indisponível "
+                "para executar o laboratório canônico RC-LAB-002.",
+                error_code="SUBSYSTEM_UNAVAILABLE",
+                details={
+                    "missing_module": "reality_compiler.lab_002_mechanics_2d",
+                    "required_symbol": "run_rc_lab_002",
+                },
+            )
+        scope_err_cls = getattr(self._eval_mod, "ScopeBoundaryError", None)
+        try:
+            report = self._lab002_mod.run_rc_lab_002(seed=seed, dimensions=dimensions)
+        except Exception as exc:
+            if (scope_err_cls is not None and isinstance(exc, scope_err_cls)) or (
+                type(exc).__name__ == "ScopeBoundaryError"
+            ):
+                raise EpistemicRejectionError(
+                    str(exc),
+                    error_code="DIMENSIONAL_SCOPE_REJECTED",
+                    details={
+                        "lab_id": "RC-LAB-002",
+                        "dimensions": dimensions,
+                        "allowed_dimensions": 2,
+                    },
+                ) from exc
+            raise
+        if hasattr(report, "to_dict"):
+            return dict(report.to_dict())
+        if isinstance(report, Mapping):
+            return dict(report)
+        raise InvalidPayloadError("Retorno inesperado de run_rc_lab_002.")
+
 
 # ---------------------------------------------------------------------------
 # Superfície de Serviço HTTP /reality-compiler/v1
@@ -2750,6 +2898,7 @@ class RealityCompilerService:
             f"{API_PREFIX}/compile": {"POST"},
             f"{API_PREFIX}/evaluate": {"POST"},
             f"{API_PREFIX}/lab/rc-lab-001": {"POST"},
+            f"{API_PREFIX}/lab/rc-lab-002": {"POST"},
         }
 
         if path not in routes:
@@ -2806,6 +2955,16 @@ class RealityCompilerService:
                 if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
                     raise InvalidPayloadError("Campo 'seed' deve ser um inteiro.")
                 result = self._backend.run_rc_lab_001(seed=raw_seed)
+                return ApiResponse(status_code=200, body=result)
+
+            if path == f"{API_PREFIX}/lab/rc-lab-002":
+                raw_seed = payload.get("seed", 42)
+                if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
+                    raise InvalidPayloadError("Campo 'seed' deve ser um inteiro.")
+                raw_dimensions = payload.get("dimensions", 2)
+                if isinstance(raw_dimensions, bool) or not isinstance(raw_dimensions, int):
+                    raise InvalidPayloadError("Campo 'dimensions' deve ser um inteiro.")
+                result = self._backend.run_rc_lab_002(seed=raw_seed, dimensions=raw_dimensions)
                 return ApiResponse(status_code=200, body=result)
 
             return ApiResponse(
@@ -3170,13 +3329,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_lab = subparsers.add_parser(
         "run-lab",
-        help="Executa o laboratório canônico RC-LAB-001.",
+        help="Executa um laboratório canônico (RC-LAB-001 ou RC-LAB-002).",
+    )
+    p_lab.add_argument(
+        "--lab",
+        choices=("RC-LAB-001", "RC-LAB-002"),
+        default="RC-LAB-001",
+        help="Identificador do laboratório executável (padrão: RC-LAB-001).",
     )
     p_lab.add_argument(
         "--seed",
         type=int,
         default=42,
-        help="Semente determinística para o laboratório RC-LAB-001 (padrão: 42).",
+        help="Semente determinística para o laboratório (padrão: 42).",
+    )
+    p_lab.add_argument(
+        "--dimensions",
+        type=int,
+        default=2,
+        help="Dimensionalidade de entrada para validação de escopo em RC-LAB-002 (padrão: 2).",
     )
 
     p_serve = subparsers.add_parser(
@@ -3371,9 +3542,22 @@ def main(
         return EXIT_OK if resp.status_code < 400 else EXIT_EPISTEMIC_OR_GATE_REJECTED
 
     if args.command == "run-lab":
-        resp = svc.handle(
-            ApiRequest(method="POST", path=f"{API_PREFIX}/lab/rc-lab-001", body={"seed": args.seed})
-        )
+        if args.lab == "RC-LAB-002":
+            resp = svc.handle(
+                ApiRequest(
+                    method="POST",
+                    path=f"{API_PREFIX}/lab/rc-lab-002",
+                    body={"seed": args.seed, "dimensions": args.dimensions},
+                )
+            )
+        else:
+            resp = svc.handle(
+                ApiRequest(
+                    method="POST",
+                    path=f"{API_PREFIX}/lab/rc-lab-001",
+                    body={"seed": args.seed},
+                )
+            )
         target_stream = out if resp.status_code < 400 else err
         target_stream.write(json.dumps(resp.body, ensure_ascii=False) + "\n")
         return EXIT_OK if resp.status_code < 400 else EXIT_EPISTEMIC_OR_GATE_REJECTED
