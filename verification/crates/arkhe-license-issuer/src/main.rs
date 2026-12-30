@@ -225,6 +225,66 @@ struct ActivateRequest {
     instance_name: String,
 }
 
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let essence = raw.split(';').next().unwrap_or("").trim();
+    if essence.eq_ignore_ascii_case("application/json") {
+        return true;
+    }
+    essence.split_once('/').is_some_and(|(ty, sub)| {
+        ty.eq_ignore_ascii_case("application")
+            && sub.len() > 5
+            && sub.as_bytes()[sub.len() - 5..].eq_ignore_ascii_case(b"+json")
+    })
+}
+
+/// Faz parsing JSON estrito (F0.1, sem chaves duplicadas) do corpo de `POST /v1/activate`.
+fn parse_activate_request(body: &[u8]) -> Result<ActivateRequest, &'static str> {
+    let value =
+        arkhe_verify_core::parse_json_value_no_duplicate_keys(body).map_err(|err| match err {
+            arkhe_verify_core::StrictJsonParseError::DuplicateKey(_) => {
+                "duplicate JSON key in request"
+            }
+            arkhe_verify_core::StrictJsonParseError::Syntax(_) => "invalid JSON request",
+        })?;
+    serde_json::from_value(value).map_err(|_| "invalid activation request payload")
+}
+
+/// Faz parsing JSON estrito (F0.1, sem chaves duplicadas) da resposta `CreemLicense`.
+fn parse_creem_license(body: &[u8]) -> Result<CreemLicense, &'static str> {
+    let value =
+        arkhe_verify_core::parse_json_value_no_duplicate_keys(body).map_err(|err| match err {
+            arkhe_verify_core::StrictJsonParseError::DuplicateKey(_) => {
+                "duplicate JSON key in provider response"
+            }
+            arkhe_verify_core::StrictJsonParseError::Syntax(_) => {
+                "invalid JSON in provider response"
+            }
+        })?;
+    serde_json::from_value(value).map_err(|_| "unexpected provider response")
+}
+
+fn unix_secs_from(now: std::time::SystemTime) -> Result<u64, &'static str> {
+    let secs = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "clock unavailable")?
+        .as_secs();
+    if secs == 0 {
+        return Err("clock unavailable");
+    }
+    Ok(secs)
+}
+
+/// Lê o relógio de parede em segundos Unix de forma fail-closed (recusa pré-epoch ou `0`).
+fn current_unix_secs() -> Result<u64, &'static str> {
+    unix_secs_from(std::time::SystemTime::now())
+}
+
 type Reply = (StatusCode, Json<serde_json::Value>);
 
 fn refuse(code: StatusCode, msg: &str) -> Reply {
