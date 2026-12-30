@@ -981,18 +981,24 @@ def validate_oracle_envelope(envelope: Mapping[str, Any]) -> dict[str, Any]:
 
 def build_oracle_envelope(
     *,
-    circuit: CircuitSpec,
+    circuit: CircuitSpec | None = None,
+    openqasm3_source: str | None = None,
     seed: int | None,
     shots: int,
     execution_regime: str = ORACLE_EXECUTION_REGIME,
+    provider: str = ORACLE_PROVIDER,
+    backend_name: str = ORACLE_BACKEND_NAME,
+    sdk_version: str | None = None,
     authority_eligible: bool = False,
     signer_id: str = ORACLE_SIGNER_ID,
     signed_at: str | None = None,
     payload: Mapping[str, Any] | None = None,
 ) -> ProvenanceEnvelope:
     """Constrói e valida fail-closed o envelope ``quantum-execution-envelope.schema.json``."""
-    if not isinstance(circuit, CircuitSpec):
-        raise StatevectorOracleError("FAIL_CLOSED: circuit deve ser um CircuitSpec válido.")
+    if (circuit is None) == (openqasm3_source is None):
+        raise StatevectorOracleError(
+            "FAIL_CLOSED: informe exatamente um entre 'circuit' (CircuitSpec) ou 'openqasm3_source'."
+        )
     if authority_eligible is not False:
         raise StatevectorOracleError(
             "FAIL_CLOSED: authority_eligible != false é proibido; resultados do simulador "
@@ -1000,7 +1006,7 @@ def build_oracle_envelope(
         )
     if execution_regime != ORACLE_EXECUTION_REGIME:
         raise StatevectorOracleError(
-            f"FAIL_CLOSED: o oráculo statevector ideal opera exclusivamente em "
+            f"FAIL_CLOSED: o envelope ideal opera exclusivamente em "
             f"{ORACLE_EXECUTION_REGIME!r}, obtido {execution_regime!r}"
         )
 
@@ -1009,24 +1015,42 @@ def build_oracle_envelope(
     if not isinstance(signer_id, str) or not signer_id.strip():
         raise StatevectorOracleError("FAIL_CLOSED: signer_id obrigatório e não vazio.")
 
-    openqasm3 = circuit.to_openqasm3()
+    merged_payload: dict[str, Any] = dict(payload) if payload is not None else {}
+    if circuit is not None:
+        if not isinstance(circuit, CircuitSpec):
+            raise StatevectorOracleError("FAIL_CLOSED: circuit deve ser um CircuitSpec válido.")
+        openqasm3 = circuit.to_openqasm3()
+        resolved_sdk_version = (
+            sdk_version
+            if sdk_version is not None
+            else f"arkhe-numpy-statevector-oracle=={ORACLE_ENGINE_VERSION};numpy=={np.__version__}"
+        )
+        merged_payload.setdefault("oracle_engine", "pure_numpy_linear_algebra")
+        merged_payload.setdefault("qiskit_dependency_in_engine", False)
+        merged_payload.setdefault("circuit_name", circuit.name)
+        merged_payload.setdefault("num_qubits", circuit.num_qubits)
+        merged_payload.setdefault("gate_count", len(circuit.instructions))
+    else:
+        if not isinstance(openqasm3_source, str) or not openqasm3_source.strip():
+            raise StatevectorOracleError(
+                "FAIL_CLOSED: openqasm3_source deve ser uma string OpenQASM 3 não vazia."
+            )
+        if not isinstance(sdk_version, str) or not sdk_version.strip():
+            raise StatevectorOracleError(
+                "FAIL_CLOSED: sdk_version obrigatório e não vazio ao usar openqasm3_source."
+            )
+        openqasm3 = openqasm3_source
+        resolved_sdk_version = sdk_version
+
     circuit_hash = hashlib.sha256(openqasm3.encode("utf-8")).hexdigest()
     resolved_signed_at = signed_at if signed_at is not None else _default_utc_timestamp()
-    sdk_version = f"arkhe-numpy-statevector-oracle=={ORACLE_ENGINE_VERSION};numpy=={np.__version__}"
-
-    merged_payload: dict[str, Any] = dict(payload) if payload is not None else {}
-    merged_payload.setdefault("oracle_engine", "pure_numpy_linear_algebra")
-    merged_payload.setdefault("qiskit_dependency_in_engine", False)
-    merged_payload.setdefault("circuit_name", circuit.name)
-    merged_payload.setdefault("num_qubits", circuit.num_qubits)
-    merged_payload.setdefault("gate_count", len(circuit.instructions))
 
     envelope: dict[str, Any] = {
         "schema_version": QUANTUM_ENVELOPE_SCHEMA_VERSION,
         "execution_regime": ORACLE_EXECUTION_REGIME,
-        "provider": ORACLE_PROVIDER,
-        "backend_name": ORACLE_BACKEND_NAME,
-        "sdk_version": sdk_version,
+        "provider": provider,
+        "backend_name": backend_name,
+        "sdk_version": resolved_sdk_version,
         "circuit_ir_format": ORACLE_CIRCUIT_IR_FORMAT,
         "circuit_hash": circuit_hash,
         "seed": validated_seed,
