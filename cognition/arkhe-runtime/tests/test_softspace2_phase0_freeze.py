@@ -493,3 +493,35 @@ def test_phase0_evidence_and_manifest_enforce_utf8_nfc_jcs() -> None:
     assert nfc_key != nfd_key
     with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:"):
         _compute_freeze_manifest_sha256({nfc_key: 1, nfd_key: 2})
+
+
+@pytest.mark.parametrize(
+    "bad_hex64",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "aa" + ("\r" * 60) + "bb",
+    ],
+)
+def test_softspace2_phase0_sha256_validator_rejects_internal_whitespace(bad_hex64: str) -> None:
+    """Validador _is_valid_sha256_hex em softspace2_phase0 deve rejeitar whitespace interno."""
+    from arkhe_runtime.softspace2_phase0 import _is_valid_sha256_hex
+
+    assert _is_valid_sha256_hex(bad_hex64) is False
+    assert _is_valid_sha256_hex("b" * 64) is True
+
+
+def test_softspace2_phase0_sha256_hex_rejects_whitespace_bypass() -> None:
+    """Fail-closed: _is_valid_sha256_hex em softspace2_phase0 rejeita whitespace aceito por bytes.fromhex."""
+    from arkhe_runtime.softspace2_phase0 import _is_valid_sha256_hex
+
+    assert _is_valid_sha256_hex("b" * 64) is True
+    for bad_sha in (
+        " " * 64,
+        "a" * 30 + "  " + "b" * 32,
+        "0" * 62 + "  ",
+        "a" * 31 + "\t\n" + "b" * 31,
+        "  " + "a" * 62,
+    ):
+        assert _is_valid_sha256_hex(bad_sha) is False, f"SHA-256 inválido aceito: {bad_sha!r}"

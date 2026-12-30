@@ -109,6 +109,7 @@ from arkhe_runtime.f01_jcs_core import (
 )
 from arkhe_runtime.f01_jcs_core import (
     F01JcsCanonicalizationError,
+    is_strict_hex,
 )
 from arkhe_runtime.f01_jcs_core import (
     jcs_canonical_bytes as _core_jcs_canonical_bytes,
@@ -523,14 +524,12 @@ def _require_hex(value: Any, length: int, field_name: str) -> str:
             reason=f"invalid_{field_name}",
             invariant="F0-I03",
         )
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
+    if not is_strict_hex(value, length=length, lowercase_only=True):
         raise ExperimentContractError(
             f"Campo '{field_name}' contém bytes hexadecimais inválidos.",
             reason=f"invalid_{field_name}",
             invariant="F0-I03",
-        ) from exc
+        )
     return value
 
 
@@ -2732,14 +2731,14 @@ class PretrainingDataTokenizerContract:
                     invariant="F0-I03",
                 )
             canonical_prov = []
-            for entry in self.training_data_provenance:
-                if not isinstance(entry, TrainingDataProvenanceRecord):
+            for prov_entry in self.training_data_provenance:
+                if not isinstance(prov_entry, TrainingDataProvenanceRecord):
                     raise ExperimentContractError(
                         "Cada entrada de training_data_provenance deve ser TrainingDataProvenanceRecord.",
                         reason="invalid_training_data_provenance_record",
                         invariant="F0-I03",
                     )
-                canonical_prov.append(entry.to_canonical_dict())
+                canonical_prov.append(prov_entry.to_canonical_dict())
             canonical_prov.sort(key=lambda item: (item["source"], item["license"]))
             result["training_data_provenance"] = canonical_prov
         if self.data_card is not None:

@@ -30,6 +30,11 @@ const FORBIDDEN_PATTERNS = [
     regex: /\btest\.fixme\s*\(/,
     reason: 'test.fixme( mascara regressões; corrija o cenário em vez de adiar',
   },
+  {
+    id: 'cross-app-package-json',
+    regex: /\.\.\/\.\.\/[^/]+\/package\.json/,
+    reason: 'evite resolução cross-workspace via ../../<app>/package.json; declare a dependência no package.json do próprio app',
+  },
 ];
 
 function toPosixRelative(filePath) {
@@ -93,15 +98,16 @@ test('detector de determinismo Playwright falha fechado para todos os padrões p
     'await page.waitForTimeout(250);',
     "test.skip('flaky', async () => {});",
     "test.fixme('pendente', async () => {});",
+    "createRequire(resolve(__dirname, '../../arkhe-enterprise/package.json'));",
   ].join('\n');
   const found = scanPlaywrightSource(badSource, 'bad.spec.ts');
   assert.deepEqual(
     found.map((item) => item.rule),
-    ['networkidle', 'waitForTimeout', 'test.skip(', 'test.fixme('],
+    ['networkidle', 'waitForTimeout', 'test.skip(', 'test.fixme(', 'cross-app-package-json'],
   );
   assert.deepEqual(
     found.map((item) => item.line),
-    [1, 2, 3, 4],
+    [1, 2, 3, 4, 5],
   );
 });
 
@@ -163,9 +169,34 @@ test('contrato test:e2e:lint está acoplado em package.json, Makefile check-cont
     /^[ \t]*-[ \t]+surfaces-and-wasm\b/m,
     'Job agregador `ci-evidence-gate` em .github/workflows/ci.yml deve listar `surfaces-and-wasm` em `needs`',
   );
+
+  const intraPkgPath = path.join(ROOT_DIR, 'apps', 'arkhe-intra', 'package.json');
+  assert.ok(existsSync(intraPkgPath), 'apps/arkhe-intra/package.json ausente');
+  const intraPkg = JSON.parse(readFileSync(intraPkgPath, 'utf8'));
+  assert.match(
+    intraPkg?.scripts?.test ?? '',
+    /\btest:e2e:lint\b/,
+    'apps/arkhe-intra/package.json deve invocar test:e2e:lint em scripts["test"]',
+  );
+  assert.match(
+    intraPkg?.scripts?.['test:e2e'] ?? '',
+    /\btest:e2e:lint\b/,
+    'apps/arkhe-intra/package.json deve invocar test:e2e:lint em scripts["test:e2e"]',
+  );
+
+  const jsLintWorkflowPath = path.join(ROOT_DIR, '.github', 'workflows', 'js-lint.yml');
+  assert.ok(existsSync(jsLintWorkflowPath), '.github/workflows/js-lint.yml ausente');
+  const jsLintWorkflow = readFileSync(jsLintWorkflowPath, 'utf8');
+  const intraTypecheckBody = extractActiveYamlJobBlock(jsLintWorkflow, 'intra-typecheck');
+  assert.ok(intraTypecheckBody, 'Job `intra-typecheck` não encontrado em .github/workflows/js-lint.yml');
+  assert.match(
+    intraTypecheckBody,
+    /^[ \t]*run:[ \t]+[^\r\n]*\bpnpm\s+test:e2e:lint\b/m,
+    'Job `intra-typecheck` em .github/workflows/js-lint.yml deve invocar `pnpm test:e2e:lint`',
+  );
 });
 
-test('suítes Playwright não usam networkidle, waitForTimeout, test.skip ou test.fixme', () => {
+test('suítes Playwright não usam networkidle, waitForTimeout, test.skip, test.fixme ou createRequire cross-app', () => {
   const files = discoverPlaywrightFiles(APPS_DIR).sort((a, b) => a.relPosix.localeCompare(b.relPosix));
   assert.ok(
     files.length > 0,

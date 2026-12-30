@@ -12,6 +12,7 @@ serde_json.workspace = true
 ciborium.workspace = true
 hex.workspace = true
 thiserror.workspace = true
+unicode-normalization = "0.1"
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]

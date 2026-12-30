@@ -107,11 +107,16 @@ export function PixVerifier({ enterprise = false }: { enterprise?: boolean }) {
 
   function downloadResultJson() {
     if (!result || !formattedResult) return;
-    triggerBlobDownload(
+    const downloaded = triggerBlobDownload(
       `${formattedResult}\n`,
       'application/json',
       buildPixVerificationExportFilename(result),
     );
+    if (!downloaded) {
+      setError('Não foi possível exportar o resultado JSON da verificação Pix neste ambiente.');
+      return;
+    }
+    setError('');
   }
 
   const outcome = result ? classifyPixOutcome(result) : null;

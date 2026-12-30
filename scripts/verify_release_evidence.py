@@ -150,6 +150,7 @@ from release_governance_contract import (  # noqa: E402
     compute_pol_g3_atrophy_audit_digest,
     compute_pol_g3_delta_bps,
     compute_pol_g3_residual_claims_audit_digest,
+    decode_strict_hex,
 )
 from verify_federation_contract import (  # noqa: E402
     loads_strict_json,
@@ -1392,12 +1393,10 @@ def verify_ed25519_envelope(
         return False, "ed25519-detached-v1 requires public_key_id"
 
     sig_hex = signature.get("signature_hex")
-    if not isinstance(sig_hex, str) or len(sig_hex) != 128 or sig_hex != sig_hex.lower():
-        return False, "ed25519-detached-v1 requires 128-char lowercase hex signature_hex"
     try:
-        sig_bytes = bytes.fromhex(sig_hex)
+        sig_bytes = decode_strict_hex(sig_hex, expected_bytes=64, require_lowercase=True)
     except ValueError:
-        return False, "ed25519-detached-v1 signature_hex is not valid hexadecimal"
+        return False, "ed25519-detached-v1 requires 128-char lowercase hex signature_hex"
     if sig_bytes == b"\x00" * 64:
         return False, "All-zero Ed25519 signature_hex is forbidden"
 
@@ -1409,7 +1408,7 @@ def verify_ed25519_envelope(
         pub_bytes = raw_pubkey
     elif isinstance(raw_pubkey, str):
         try:
-            pub_bytes = bytes.fromhex(raw_pubkey.strip())
+            pub_bytes = decode_strict_hex(raw_pubkey, expected_bytes=32, require_lowercase=True)
         except ValueError:
             return False, f"Trusted Ed25519 public key for {key_id!r} is not valid hexadecimal"
     else:
@@ -1985,12 +1984,9 @@ def validate_prereg_manifest_ref(
 
     if "signature_hex" in ref:
         sig_hex = ref.get("signature_hex")
-        if (
-            not isinstance(sig_hex, str)
-            or len(sig_hex) != 128
-            or sig_hex != sig_hex.lower()
-            or sig_hex == "0" * 128
-        ):
+        try:
+            sig_bytes = decode_strict_hex(sig_hex, expected_bytes=64, require_lowercase=True)
+        except ValueError:
             _add_error(
                 errors,
                 EVIDENCE_PREREG_SIGNATURE_MISSING,
@@ -1998,14 +1994,12 @@ def validate_prereg_manifest_ref(
                 "prereg_manifest_ref.signature_hex must be a non-zero 128-char lowercase hex signature",
             )
         else:
-            try:
-                bytes.fromhex(sig_hex)
-            except ValueError:
+            if sig_bytes == b"\x00" * 64:
                 _add_error(
                     errors,
                     EVIDENCE_PREREG_SIGNATURE_MISSING,
                     f"{PREREG_MANIFEST_REF_KEY}.signature_hex",
-                    "prereg_manifest_ref.signature_hex is not valid hexadecimal",
+                    "prereg_manifest_ref.signature_hex must be a non-zero 128-char lowercase hex signature",
                 )
 
     if "cosign_bundle_path" in ref:
@@ -4360,13 +4354,15 @@ def validate_pol_g1_bundle(
                         )
                         continue
                     dim_val = dimensions[dim]
-                    if not _is_strict_bps_int(dim_val):
+                    if not _is_strict_bps_int(dim_val) or dim_val == 0:
                         _add_error(
                             errors,
                             EVIDENCE_POL_G1_BPS_OUT_OF_RANGE,
                             f"{prefix}.dimensions.{dim}",
-                            f"{dim} deve ser inteiro em [0, {POL_G1_BPS_MAX}] (obtido {dim_val!r})",
+                            f"{dim} deve ser inteiro em [1, {POL_G1_BPS_MAX}] (obtido {dim_val!r})",
                         )
+                        if _is_strict_bps_int(dim_val):
+                            parsed_dims[dim] = dim_val
                         continue
                     parsed_dims[dim] = dim_val
                     threshold_key = f"max_{dim}"
@@ -4448,25 +4444,41 @@ def validate_pol_g1_bundle(
                                     ),
                                 )
                         else:
-                            if dim in parsed_dims and parsed_dims[dim] not in shares:
+                            max_share_bps = max(shares)
+                            if dim in parsed_dims and parsed_dims[dim] != max_share_bps:
                                 _add_error(
                                     errors,
                                     POL_G1_HHI_MISMATCH,
                                     f"{prefix}.dimensions.{dim}",
                                     (
-                                        f"Valor declarado {dim}={parsed_dims[dim]} bps não consta em "
+                                        f"Valor declarado {dim}={parsed_dims[dim]} bps diverge do "
+                                        f"maior ator (top_actor_share_bps={max_share_bps} bps) em "
                                         f"participant_shares_bps.{dim}"
                                     ),
                                 )
                             dim_hhi_by_dim[dim] = _compute_pol_g1_hhi_bps(shares)
+                            threshold_key = f"max_{dim}"
+                            if (
+                                threshold_key in valid_thresholds
+                                and max_share_bps > valid_thresholds[threshold_key]
+                            ):
+                                _add_error(
+                                    errors,
+                                    EVIDENCE_POL_G1_THRESHOLD_EXCEEDED,
+                                    f"{prefix}.participant_shares_bps.{dim}",
+                                    (
+                                        f"Participante dominante em {dim}={max_share_bps} bps "
+                                        f"excede limiar {threshold_key}={valid_thresholds[threshold_key]} bps"
+                                    ),
+                                )
 
             hhi_bps = seg.get("hhi_bps")
-            if not _is_strict_bps_int(hhi_bps):
+            if not _is_strict_bps_int(hhi_bps) or hhi_bps == 0:
                 _add_error(
                     errors,
                     EVIDENCE_POL_G1_BPS_OUT_OF_RANGE,
                     f"{prefix}.hhi_bps",
-                    f"hhi_bps deve ser inteiro em [0, {POL_G1_BPS_MAX}] (obtido {hhi_bps!r})",
+                    f"hhi_bps deve ser inteiro em [1, {POL_G1_BPS_MAX}] (obtido {hhi_bps!r})",
                 )
             else:
                 recomputed_max_hhi: int | None = None

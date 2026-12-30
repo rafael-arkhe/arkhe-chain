@@ -445,7 +445,7 @@ pub async fn mint_caller_token_http(
     State(state): State<AppState>,
     scoped_caller: crate::ScopedCaller<crate::AuthenticatedAny>,
     headers: HeaderMap,
-    Json(req): Json<MintTokenRequest>,
+    crate::http_error::StrictJson(req): crate::http_error::StrictJson<MintTokenRequest>,
 ) -> axum::response::Response {
     let locale = crate::http_error::resolve_locale(&headers);
     let traceparent = resolve_traceparent(&headers);
@@ -982,7 +982,7 @@ pub fn spawn_revocation_pruner(
 pub async fn revoke_token_http(
     State(state): State<AppState>,
     scoped_caller: Result<crate::ScopedCaller<crate::KeysManage>, crate::http_error::HttpApiError>,
-    Json(req): Json<RevokeRequest>,
+    crate::http_error::StrictJson(req): crate::http_error::StrictJson<RevokeRequest>,
 ) -> axum::response::Response {
     let Some(revocations) = &state.cloud.revocations else {
         return (
@@ -1274,21 +1274,22 @@ pub async fn stripe_webhook_http(
             .into_response();
     }
     let payload_sha256 = hex::encode(Sha256::digest(&body));
-    let raw_json: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(err) => {
-            state
-                .cloud
-                .metrics
-                .webhook_rejected
-                .fetch_add(1, Ordering::Relaxed);
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("payload de webhook do Stripe inválido: {err}")})),
-            )
-                .into_response();
-        }
-    };
+    let raw_json: serde_json::Value =
+        match arkhe_verify_core::parse_json_value_no_duplicate_keys(&body) {
+            Ok(v) => v,
+            Err(err) => {
+                state
+                    .cloud
+                    .metrics
+                    .webhook_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": format!("payload de webhook do Stripe inválido: {err}")})),
+                )
+                    .into_response();
+            }
+        };
     let mut event = match arkhe_platform::StripeBillingWebhookEvent::parse(&raw_json) {
         Ok(ev) => ev,
         Err(err) => {
@@ -1309,8 +1310,8 @@ pub async fn stripe_webhook_http(
         None => {
             let cus = event.stripe_customer_id();
             match ledger.tenant_for_customer(cus) {
-                Some(tid) => Some(tid),
-                None => {
+                Ok(Some(tid)) => Some(tid),
+                Ok(None) => {
                     if let Some(pool) = &state.pool {
                         match crate::billing_api::pg_resolve_tenant_by_stripe_customer(pool, cus)
                             .await
@@ -1333,23 +1334,74 @@ pub async fn stripe_webhook_http(
                         None
                     }
                 }
+                Err(err) => {
+                    state
+                        .cloud
+                        .metrics
+                        .webhook_rejected
+                        .fetch_add(1, Ordering::Relaxed);
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({
+                            "code": "BILLING_LEDGER_UNAVAILABLE",
+                            "error": format!("billing ledger unavailable: {err}")
+                        })),
+                    )
+                        .into_response();
+                }
             }
         }
     };
     if let Some(tid) = resolved_tenant {
         event = event.with_resolved_tenant(tid.clone());
-        if ledger.get_account(&tid).is_none() {
-            if let Some(pool) = &state.pool {
-                if let Ok(Some(acc)) = crate::billing_api::pg_get_billing_account(pool, &tid).await
-                {
-                    let _ = ledger.upsert_account(acc);
+        match ledger.get_account(&tid) {
+            Ok(None) => {
+                if let Some(pool) = &state.pool {
+                    if let Ok(Some(acc)) =
+                        crate::billing_api::pg_get_billing_account(pool, &tid).await
+                    {
+                        let _ = ledger.upsert_account(acc);
+                    }
                 }
+            }
+            Ok(Some(_)) => {}
+            Err(err) => {
+                state
+                    .cloud
+                    .metrics
+                    .webhook_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "code": "BILLING_LEDGER_UNAVAILABLE",
+                        "error": format!("billing ledger unavailable: {err}")
+                    })),
+                )
+                    .into_response();
             }
         }
     }
     match ledger.apply_billing_webhook(&event, cfg) {
         Ok(arkhe_platform::WebhookApplyOutcome::Invoice(invoice)) => {
-            let updated_account = ledger.get_account(&invoice.tenant_id);
+            let updated_account = match ledger.get_account(&invoice.tenant_id) {
+                Ok(acc) => acc,
+                Err(err) => {
+                    state
+                        .cloud
+                        .metrics
+                        .webhook_rejected
+                        .fetch_add(1, Ordering::Relaxed);
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({
+                            "code": "BILLING_LEDGER_UNAVAILABLE",
+                            "error": format!("billing ledger unavailable: {err}")
+                        })),
+                    )
+                        .into_response();
+                }
+            };
             if let Some(pool) = &state.pool {
                 match crate::billing_api::pg_record_webhook_atomically(
                     pool,
@@ -1500,6 +1552,16 @@ pub async fn stripe_webhook_http(
                 .metrics
                 .webhook_rejected
                 .fetch_add(1, Ordering::Relaxed);
+            if err.to_string().contains("poisoned") {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "code": "BILLING_LEDGER_UNAVAILABLE",
+                        "error": format!("billing ledger unavailable: {err}")
+                    })),
+                )
+                    .into_response();
+            }
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(json!({"error": format!("falha ao aplicar webhook do Stripe no ledger de faturamento: {err}")})),

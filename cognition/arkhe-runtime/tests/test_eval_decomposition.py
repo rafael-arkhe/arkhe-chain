@@ -249,3 +249,24 @@ def test_rejects_static_fixed_rule_and_malformed_rule_shift_vectors_fail_closed(
     with pytest.raises(ExperimentContractError) as exc_bad_type:
         detect_jagged_frontier_rule_shift("not-a-vector")  # type: ignore[arg-type]
     assert exc_bad_type.value.reason == "invalid_rule_shift_vector"
+
+
+@pytest.mark.parametrize(
+    "bad_hex",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa\t" + ("0" * 60) + "bb",
+        "0x" + ("a" * 62),
+    ],
+)
+def test_generic_harness_policy_rejects_whitespace_policy_digest(bad_hex: str) -> None:
+    """Fail-closed: GenericHarnessPolicy.validate rejeita policy_digest com whitespace ou prefixo 0x."""
+    from arkhe_runtime.eval_harness.decomposition import GenericHarnessPolicy
+
+    valid_policy = GenericHarnessPolicy(harness_id="generic-hex-ok", policy_digest="a" * 64)
+    assert valid_policy.policy_digest == "a" * 64
+
+    with pytest.raises(ExperimentContractError) as exc_info:
+        GenericHarnessPolicy(harness_id="generic-hex-bad", policy_digest=bad_hex)
+    assert exc_info.value.reason == "invalid_policy_digest"
+    assert exc_info.value.invariant == "F0-I03"

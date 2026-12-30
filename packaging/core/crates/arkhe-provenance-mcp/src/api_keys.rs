@@ -1542,7 +1542,7 @@ pub async fn create_api_key_http(
     State(state): State<AppState>,
     caller: ScopedCaller<KeysManage>,
     headers: HeaderMap,
-    Json(req): Json<CreateApiKeyRequest>,
+    crate::http_error::StrictJson(req): crate::http_error::StrictJson<CreateApiKeyRequest>,
 ) -> Response {
     let locale = crate::http_error::resolve_locale(&headers);
     let traceparent = arkhe_telemetry::current_traceparent()
@@ -1622,10 +1622,10 @@ pub async fn rotate_api_key_http(
     State(state): State<AppState>,
     caller: ScopedCaller<KeysManage>,
     Path(id): Path<String>,
-    body: Option<Json<RotateApiKeyRequest>>,
+    body: Option<crate::http_error::StrictJson<RotateApiKeyRequest>>,
 ) -> Response {
     let tenant_id = caller.tenant_id();
-    let grace_seconds = body.and_then(|Json(req)| req.grace_seconds);
+    let grace_seconds = body.and_then(|crate::http_error::StrictJson(req)| req.grace_seconds);
     match state
         .cloud
         .api_keys

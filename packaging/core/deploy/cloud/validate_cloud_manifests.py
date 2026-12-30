@@ -72,6 +72,7 @@ REQUIRED_EGRESS_EXCEPT_CIDRS = (
 REQUIRED_EGRESS_EXCEPT_CIDRS_SET = frozenset(REQUIRED_EGRESS_EXCEPT_CIDRS)
 POOLER_INGRESS_ALLOWED_PORTS = frozenset({("TCP", 6432), ("TCP", 9127)})
 POOLER_EGRESS_ALLOWED_PORTS = frozenset({("TCP", 5432), ("UDP", 53), ("TCP", 53)})
+ANALYTICS_REFRESH_EGRESS_ALLOWED_PORTS = frozenset({("TCP", 6432), ("UDP", 53), ("TCP", 53)})
 CLUSTER_INGRESS_ALLOWED_PORTS = frozenset({("TCP", 5432), ("TCP", 8000), ("TCP", 9187)})
 CLUSTER_EGRESS_ALLOWED_PORTS = frozenset({("TCP", 5432), ("UDP", 53), ("TCP", 53), ("TCP", 443)})
 DNS_REQUIRED_PORTS = frozenset({("UDP", 53), ("TCP", 53)})
@@ -344,120 +345,148 @@ def _is_namespace_peer(peer: dict, namespace_name: str) -> bool:
     )
 
 
-def _validate_postgres_pooler_netpol(netpol: dict | None) -> list[str]:
-    """Validate NetworkPolicy/arkhe-postgres-pooler-netpol in O(R)."""
+def _validate_postgres_pooler_netpol(
+    netpol: dict | None,
+    *,
+    netpol_name: str = "arkhe-postgres-pooler-netpol",
+    pooler_name: str = "arkhe-postgres-pooler-rw",
+    allowed_6432_apps: tuple[str, ...] = ("arkhe-verify-api",),
+) -> list[str]:
+    """Validate a PostgreSQL Pooler NetworkPolicy in O(R)."""
     errors: list[str] = []
     if not isinstance(netpol, dict):
-        return ["postgres-ha.yaml missing NetworkPolicy/arkhe-postgres-pooler-netpol"]
+        return [f"postgres-ha.yaml missing NetworkPolicy/{netpol_name}"]
+
+    allowed_apps_ordered = tuple(
+        dict.fromkeys(app for app in allowed_6432_apps if isinstance(app, str) and app)
+    )
+    if not allowed_apps_ordered:
+        return [
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} validator requires non-empty allowed_6432_apps"
+        ]
+    allowed_apps_desc = (
+        f"podSelector app: {allowed_apps_ordered[0]}"
+        if len(allowed_apps_ordered) == 1
+        else f"podSelector app in {list(allowed_apps_ordered)}"
+    )
 
     meta = netpol.get("metadata") or {}
     if meta.get("namespace") != "arkhe-verify-cloud":
         errors.append(
-            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol must declare "
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must declare "
             "metadata.namespace == 'arkhe-verify-cloud'"
         )
 
     spec = netpol.get("spec") or {}
     pod_labels = (spec.get("podSelector") or {}).get("matchLabels") or {}
-    if pod_labels.get("cnpg.io/poolerName") != "arkhe-postgres-pooler-rw":
+    if pod_labels.get("cnpg.io/poolerName") != pooler_name:
         errors.append(
-            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol must select "
-            "podSelector.matchLabels['cnpg.io/poolerName'] == 'arkhe-postgres-pooler-rw'"
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must select "
+            f"podSelector.matchLabels['cnpg.io/poolerName'] == '{pooler_name}'"
         )
 
     policy_types = {str(t) for t in (spec.get("policyTypes") or []) if isinstance(t, str)}
     if not REQUIRED_POLICY_TYPES.issubset(policy_types):
         errors.append(
-            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol must enforce "
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must enforce "
             "policyTypes Ingress and Egress"
         )
 
-    has_verify_api_6432 = False
+    seen_6432_apps: set[str] = set()
     ingress_rules = spec.get("ingress")
     if not isinstance(ingress_rules, list) or not ingress_rules:
         errors.append(
-            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol must declare non-empty spec.ingress"
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must declare non-empty spec.ingress"
         )
     else:
         for idx, rule in enumerate(ingress_rules):
             if not isinstance(rule, dict):
                 errors.append(
-                    f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol ingress rule #{idx} must be a mapping"
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} ingress rule #{idx} must be a mapping"
                 )
                 continue
             ports = _extract_netpol_ports(rule)
             if not ports or not ports.issubset(POOLER_INGRESS_ALLOWED_PORTS):
                 errors.append(
-                    f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol ingress rule #{idx} "
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} ingress rule #{idx} "
                     f"has forbidden or empty ports: {sorted(ports)}"
                 )
                 continue
             from_peers = rule.get("from")
             if not isinstance(from_peers, list) or not from_peers:
                 errors.append(
-                    f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol ingress rule #{idx} "
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} ingress rule #{idx} "
                     "must declare a non-empty 'from' block"
                 )
                 continue
             for peer_idx, peer in enumerate(from_peers):
                 if not isinstance(peer, dict) or not peer:
                     errors.append(
-                        f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol ingress rule #{idx} "
+                        f"postgres-ha.yaml NetworkPolicy/{netpol_name} ingress rule #{idx} "
                         f"peer #{peer_idx} must be a non-empty selector"
                     )
                     continue
                 if ("TCP", 6432) in ports:
-                    if _is_same_ns_pod_peer(peer, "app", "arkhe-verify-api"):
-                        has_verify_api_6432 = True
+                    matched_app = next(
+                        (
+                            app_name
+                            for app_name in allowed_apps_ordered
+                            if _is_same_ns_pod_peer(peer, "app", app_name)
+                        ),
+                        None,
+                    )
+                    if matched_app is not None:
+                        seen_6432_apps.add(matched_app)
                     else:
                         errors.append(
-                            f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol ingress rule #{idx} "
-                            "must restrict TCP 6432 exclusively to podSelector app: arkhe-verify-api"
+                            f"postgres-ha.yaml NetworkPolicy/{netpol_name} ingress rule #{idx} "
+                            f"must restrict TCP 6432 exclusively to {allowed_apps_desc}"
                         )
                 if ("TCP", 9127) in ports and not _is_namespace_peer(peer, "monitoring"):
                     errors.append(
-                        f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol ingress rule #{idx} "
+                        f"postgres-ha.yaml NetworkPolicy/{netpol_name} ingress rule #{idx} "
                         "must restrict TCP 9127 exclusively to namespaceSelector monitoring"
                     )
 
-    if not has_verify_api_6432:
-        errors.append(
-            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol must allow ingress "
-            "TCP 6432 from podSelector app: arkhe-verify-api"
-        )
+    for required_app in allowed_apps_ordered:
+        if required_app not in seen_6432_apps:
+            errors.append(
+                f"postgres-ha.yaml NetworkPolicy/{netpol_name} must allow ingress "
+                f"TCP 6432 from podSelector app: {required_app}"
+            )
 
     has_cluster_5432_egress = False
     dns_ports_seen: set[tuple[str, object]] = set()
     egress_rules = spec.get("egress")
     if not isinstance(egress_rules, list) or not egress_rules:
         errors.append(
-            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol must declare non-empty spec.egress"
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must declare non-empty spec.egress"
         )
     else:
         for idx, rule in enumerate(egress_rules):
             if not isinstance(rule, dict):
                 errors.append(
-                    f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol egress rule #{idx} must be a mapping"
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} must be a mapping"
                 )
                 continue
             ports = _extract_netpol_ports(rule)
             if not ports or not ports.issubset(POOLER_EGRESS_ALLOWED_PORTS):
                 errors.append(
-                    f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol egress rule #{idx} "
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
                     f"has forbidden or empty ports: {sorted(ports)}"
                 )
                 continue
             to_peers = rule.get("to")
             if not isinstance(to_peers, list) or not to_peers:
                 errors.append(
-                    f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol egress rule #{idx} "
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
                     "must declare a non-empty 'to' block"
                 )
                 continue
             for peer_idx, peer in enumerate(to_peers):
                 if not isinstance(peer, dict) or not peer:
                     errors.append(
-                        f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol egress rule #{idx} "
+                        f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
                         f"peer #{peer_idx} must be a non-empty selector"
                     )
                     continue
@@ -466,7 +495,7 @@ def _validate_postgres_pooler_netpol(netpol: dict | None) -> list[str]:
                         has_cluster_5432_egress = True
                     else:
                         errors.append(
-                            f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol egress rule #{idx} "
+                            f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
                             "must restrict TCP 5432 exclusively to podSelector cnpg.io/cluster: arkhe-postgres"
                         )
                 rule_dns_ports = ports & DNS_REQUIRED_PORTS
@@ -475,18 +504,121 @@ def _validate_postgres_pooler_netpol(netpol: dict | None) -> list[str]:
                         dns_ports_seen.update(rule_dns_ports)
                     else:
                         errors.append(
-                            f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol egress rule #{idx} "
+                            f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
                             "must restrict DNS 53 exclusively to kube-system/kube-dns"
                         )
 
     if not has_cluster_5432_egress:
         errors.append(
-            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol must allow egress "
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must allow egress "
             "TCP 5432 to podSelector cnpg.io/cluster: arkhe-postgres"
         )
     if not DNS_REQUIRED_PORTS.issubset(dns_ports_seen):
         errors.append(
-            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol must allow DNS "
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must allow DNS "
+            "UDP/TCP 53 egress to kube-system (k8s-app: kube-dns)"
+        )
+
+    return errors
+
+
+def _validate_analytics_refresh_netpol(netpol: dict | None) -> list[str]:
+    """Validate NetworkPolicy/arkhe-revenue-analytics-refresh-netpol in O(R)."""
+    netpol_name = "arkhe-revenue-analytics-refresh-netpol"
+    errors: list[str] = []
+    if not isinstance(netpol, dict):
+        return [f"postgres-ha.yaml missing NetworkPolicy/{netpol_name}"]
+
+    meta = netpol.get("metadata") or {}
+    if meta.get("namespace") != "arkhe-verify-cloud":
+        errors.append(
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must declare "
+            "metadata.namespace == 'arkhe-verify-cloud'"
+        )
+
+    spec = netpol.get("spec") or {}
+    pod_labels = (spec.get("podSelector") or {}).get("matchLabels") or {}
+    if not isinstance(pod_labels, dict) or pod_labels != {"app": "arkhe-revenue-analytics-refresh"}:
+        errors.append(
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must select "
+            "podSelector.matchLabels == {'app': 'arkhe-revenue-analytics-refresh'}"
+        )
+
+    policy_types = {str(t) for t in (spec.get("policyTypes") or []) if isinstance(t, str)}
+    if not REQUIRED_POLICY_TYPES.issubset(policy_types):
+        errors.append(
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must enforce "
+            "policyTypes Ingress and Egress"
+        )
+
+    ingress_rules = spec.get("ingress")
+    if not isinstance(ingress_rules, list) or len(ingress_rules) != 0:
+        errors.append(
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must declare empty spec.ingress: []"
+        )
+
+    has_pooler_rw_6432_egress = False
+    dns_ports_seen: set[tuple[str, object]] = set()
+    egress_rules = spec.get("egress")
+    if not isinstance(egress_rules, list) or not egress_rules:
+        errors.append(
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must declare non-empty spec.egress"
+        )
+    else:
+        for idx, rule in enumerate(egress_rules):
+            if not isinstance(rule, dict):
+                errors.append(
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} must be a mapping"
+                )
+                continue
+            ports = _extract_netpol_ports(rule)
+            if not ports or not ports.issubset(ANALYTICS_REFRESH_EGRESS_ALLOWED_PORTS):
+                errors.append(
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
+                    f"has forbidden or empty ports: {sorted(ports)}"
+                )
+                continue
+            to_peers = rule.get("to")
+            if not isinstance(to_peers, list) or not to_peers:
+                errors.append(
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
+                    "must declare a non-empty 'to' block"
+                )
+                continue
+            for peer_idx, peer in enumerate(to_peers):
+                if not isinstance(peer, dict) or not peer:
+                    errors.append(
+                        f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
+                        f"peer #{peer_idx} must be a non-empty selector"
+                    )
+                    continue
+                if ("TCP", 6432) in ports:
+                    if _is_same_ns_pod_peer(peer, "cnpg.io/poolerName", "arkhe-postgres-pooler-rw"):
+                        has_pooler_rw_6432_egress = True
+                    else:
+                        errors.append(
+                            f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
+                            "must restrict TCP 6432 exclusively to podSelector "
+                            "cnpg.io/poolerName: arkhe-postgres-pooler-rw"
+                        )
+                rule_dns_ports = ports & DNS_REQUIRED_PORTS
+                if rule_dns_ports:
+                    if _is_kube_dns_peer(peer):
+                        dns_ports_seen.update(rule_dns_ports)
+                    else:
+                        errors.append(
+                            f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
+                            "must restrict DNS 53 exclusively to kube-system/kube-dns"
+                        )
+
+    if not has_pooler_rw_6432_egress:
+        errors.append(
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must allow egress "
+            "TCP 6432 to podSelector cnpg.io/poolerName: arkhe-postgres-pooler-rw"
+        )
+    if not DNS_REQUIRED_PORTS.issubset(dns_ports_seen):
+        errors.append(
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must allow DNS "
             "UDP/TCP 53 egress to kube-system (k8s-app: kube-dns)"
         )
 
@@ -521,7 +653,8 @@ def _validate_postgres_cluster_netpol(netpol: dict | None) -> list[str]:
             "policyTypes Ingress and Egress"
         )
 
-    has_pooler_5432 = False
+    has_pooler_rw_5432 = False
+    has_pooler_ro_5432 = False
     has_intra_5432 = False
     has_cnpg_operator_8000 = False
     has_monitoring_9187 = False
@@ -571,7 +704,11 @@ def _validate_postgres_cluster_netpol(netpol: dict | None) -> list[str]:
                     continue
                 if ("TCP", 5432) in ports:
                     if _is_same_ns_pod_peer(peer, "cnpg.io/poolerName", "arkhe-postgres-pooler-rw"):
-                        has_pooler_5432 = True
+                        has_pooler_rw_5432 = True
+                    elif _is_same_ns_pod_peer(
+                        peer, "cnpg.io/poolerName", "arkhe-postgres-pooler-ro"
+                    ):
+                        has_pooler_ro_5432 = True
                     elif _is_same_ns_pod_peer(peer, "cnpg.io/cluster", "arkhe-postgres"):
                         has_intra_5432 = True
                     else:
@@ -596,10 +733,15 @@ def _validate_postgres_cluster_netpol(netpol: dict | None) -> list[str]:
                             "must restrict TCP 9187 exclusively to namespaceSelector monitoring"
                         )
 
-    if not has_pooler_5432:
+    if not has_pooler_rw_5432:
         errors.append(
             "postgres-ha.yaml NetworkPolicy/arkhe-postgres-cluster-netpol must allow TCP 5432 "
             "ingress from cnpg.io/poolerName: arkhe-postgres-pooler-rw"
+        )
+    if not has_pooler_ro_5432:
+        errors.append(
+            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-cluster-netpol must allow TCP 5432 "
+            "ingress from cnpg.io/poolerName: arkhe-postgres-pooler-ro"
         )
     if not has_intra_5432:
         errors.append(
@@ -726,7 +868,7 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
         return errors
 
     cluster: dict | None = None
-    pooler: dict | None = None
+    poolers_by_name: dict[str, dict] = {}
     netpols_by_name: dict[str, dict] = {}
     for doc in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8")):
         if not isinstance(doc, dict):
@@ -735,7 +877,13 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
         if kind == "Cluster":
             cluster = doc
         elif kind == "Pooler":
-            pooler = doc
+            pooler_name = (doc.get("metadata") or {}).get("name")
+            if isinstance(pooler_name, str) and pooler_name:
+                if pooler_name in poolers_by_name:
+                    errors.append(f"postgres-ha.yaml duplicate Pooler/{pooler_name}")
+                poolers_by_name[pooler_name] = doc
+            else:
+                errors.append("postgres-ha.yaml Pooler missing metadata.name")
         elif kind == "NetworkPolicy":
             np_name = (doc.get("metadata") or {}).get("name")
             if isinstance(np_name, str) and np_name:
@@ -783,68 +931,99 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
                         f"{dest!r} (got: {data_encryption!r})"
                     )
 
-    if not isinstance(pooler, dict):
+    expected_poolers = (
+        ("arkhe-postgres-pooler-rw", "rw"),
+        ("arkhe-postgres-pooler-ro", "ro"),
+    )
+    if not poolers_by_name:
         errors.append("postgres-ha.yaml missing Pooler document")
     else:
-        pooler_spec = pooler.get("spec", {})
-        pgb_params = pooler_spec.get("pgbouncer", {}).get("parameters", {})
-        if str(pgb_params.get("reserve_pool_size", "")).strip() != "5":
-            errors.append(
-                'postgres-ha.yaml Pooler.spec.pgbouncer.parameters.reserve_pool_size must be "5"'
-            )
-        constraints = (
-            pooler_spec.get("template", {}).get("spec", {}).get("topologySpreadConstraints")
-        )
-        if not isinstance(constraints, list) or not constraints:
-            errors.append(
-                "postgres-ha.yaml Pooler.spec.template.spec.topologySpreadConstraints must be configured"
-            )
-        else:
-            has_zone_spread = any(
-                isinstance(c, dict)
-                and c.get("topologyKey") == "topology.kubernetes.io/zone"
-                and c.get("whenUnsatisfiable") == "DoNotSchedule"
-                and c.get("maxSkew") == 1
-                and c.get("labelSelector", {}).get("matchLabels", {}).get("cnpg.io/poolerName")
-                == "arkhe-postgres-pooler-rw"
-                for c in constraints
-            )
-            if not has_zone_spread:
+        for pooler_name, expected_type in expected_poolers:
+            pooler = poolers_by_name.get(pooler_name)
+            if not isinstance(pooler, dict):
+                errors.append(f"postgres-ha.yaml missing Pooler/{pooler_name}")
+                continue
+            pooler_spec = pooler.get("spec", {})
+            if pooler_spec.get("type") != expected_type:
                 errors.append(
-                    "postgres-ha.yaml Pooler topologySpreadConstraints must spread by "
-                    "topology.kubernetes.io/zone with maxSkew: 1, whenUnsatisfiable: DoNotSchedule, "
-                    "and labelSelector.matchLabels['cnpg.io/poolerName'] == 'arkhe-postgres-pooler-rw'"
+                    f"postgres-ha.yaml Pooler/{pooler_name} spec.type must be {expected_type!r} "
+                    f"(got: {pooler_spec.get('type')!r})"
                 )
-
-        pooler_pod_spec = pooler_spec.get("template", {}).get("spec", {})
-        pod_seccomp_type = (
-            pooler_pod_spec.get("securityContext", {}).get("seccompProfile", {}).get("type")
-        )
-        pooler_containers = pooler_pod_spec.get("containers", [])
-        if not isinstance(pooler_containers, list) or not pooler_containers:
-            errors.append(
-                "postgres-ha.yaml Pooler.spec.template.spec.containers must declare pgbouncer with seccompProfile"
+            pgb_params = pooler_spec.get("pgbouncer", {}).get("parameters", {})
+            if str(pgb_params.get("reserve_pool_size", "")).strip() != "5":
+                errors.append(
+                    f'postgres-ha.yaml Pooler/{pooler_name} spec.pgbouncer.parameters.reserve_pool_size must be "5"'
+                )
+            constraints = (
+                pooler_spec.get("template", {}).get("spec", {}).get("topologySpreadConstraints")
             )
-        else:
-            for container in pooler_containers:
-                if not isinstance(container, dict):
-                    continue
-                c_name = container.get("name", "<unnamed>")
-                c_seccomp_type = (
-                    container.get("securityContext", {}).get("seccompProfile", {}).get("type")
+            if not isinstance(constraints, list) or not constraints:
+                errors.append(
+                    f"postgres-ha.yaml Pooler/{pooler_name} spec.template.spec.topologySpreadConstraints must be configured"
                 )
-                effective_seccomp = c_seccomp_type or pod_seccomp_type
-                if effective_seccomp != "RuntimeDefault":
+            else:
+                has_zone_spread = any(
+                    isinstance(c, dict)
+                    and c.get("topologyKey") == "topology.kubernetes.io/zone"
+                    and c.get("whenUnsatisfiable") == "DoNotSchedule"
+                    and c.get("maxSkew") == 1
+                    and c.get("labelSelector", {}).get("matchLabels", {}).get("cnpg.io/poolerName")
+                    == pooler_name
+                    for c in constraints
+                )
+                if not has_zone_spread:
                     errors.append(
-                        f"postgres-ha.yaml Pooler container {c_name!r} must enforce "
-                        f"seccompProfile.type == 'RuntimeDefault' (got: {effective_seccomp!r})"
+                        f"postgres-ha.yaml Pooler/{pooler_name} topologySpreadConstraints must spread by "
+                        "topology.kubernetes.io/zone with maxSkew: 1, whenUnsatisfiable: DoNotSchedule, "
+                        f"and labelSelector.matchLabels['cnpg.io/poolerName'] == {pooler_name!r}"
                     )
 
+            pooler_pod_spec = pooler_spec.get("template", {}).get("spec", {})
+            pod_seccomp_type = (
+                pooler_pod_spec.get("securityContext", {}).get("seccompProfile", {}).get("type")
+            )
+            pooler_containers = pooler_pod_spec.get("containers", [])
+            if not isinstance(pooler_containers, list) or not pooler_containers:
+                errors.append(
+                    f"postgres-ha.yaml Pooler/{pooler_name} spec.template.spec.containers must declare pgbouncer with seccompProfile"
+                )
+            else:
+                for container in pooler_containers:
+                    if not isinstance(container, dict):
+                        continue
+                    c_name = container.get("name", "<unnamed>")
+                    c_seccomp_type = (
+                        container.get("securityContext", {}).get("seccompProfile", {}).get("type")
+                    )
+                    effective_seccomp = c_seccomp_type or pod_seccomp_type
+                    if effective_seccomp != "RuntimeDefault":
+                        errors.append(
+                            f"postgres-ha.yaml Pooler/{pooler_name} container {c_name!r} must enforce "
+                            f"seccompProfile.type == 'RuntimeDefault' (got: {effective_seccomp!r})"
+                        )
+
     errors.extend(
-        _validate_postgres_pooler_netpol(netpols_by_name.get("arkhe-postgres-pooler-netpol"))
+        _validate_postgres_pooler_netpol(
+            netpols_by_name.get("arkhe-postgres-pooler-netpol"),
+            netpol_name="arkhe-postgres-pooler-netpol",
+            pooler_name="arkhe-postgres-pooler-rw",
+            allowed_6432_apps=("arkhe-verify-api", "arkhe-revenue-analytics-refresh"),
+        )
+    )
+    errors.extend(
+        _validate_postgres_pooler_netpol(
+            netpols_by_name.get("arkhe-postgres-pooler-ro-netpol"),
+            netpol_name="arkhe-postgres-pooler-ro-netpol",
+            pooler_name="arkhe-postgres-pooler-ro",
+        )
     )
     errors.extend(
         _validate_postgres_cluster_netpol(netpols_by_name.get("arkhe-postgres-cluster-netpol"))
+    )
+    errors.extend(
+        _validate_analytics_refresh_netpol(
+            netpols_by_name.get("arkhe-revenue-analytics-refresh-netpol")
+        )
     )
 
     return errors
@@ -1298,7 +1477,11 @@ def check_deployment_hpa_replicas_conflict(deploy_path: Path, hpa_path: Path) ->
     return errors
 
 
-def check_hpa_scale_down_stability(hpa_path: Path) -> list[str]:
+def check_hpa_scale_down_stability(
+    hpa_path: Path,
+    min_window_seconds: int = 60,
+    max_window_seconds: int = 3600,
+) -> list[str]:
     """Fail closed if any HorizontalPodAutoscaler omits spec.behavior.scaleDown.stabilizationWindowSeconds in [60, 3600]."""
     errors: list[str] = []
     if not hpa_path.is_file():
@@ -1331,23 +1514,24 @@ def check_hpa_scale_down_stability(hpa_path: Path) -> list[str]:
             if not match:
                 errors.append(
                     f"{hpa_path.name} HorizontalPodAutoscaler #{idx} must declare "
-                    "spec.behavior.scaleDown.stabilizationWindowSeconds as an integer in [60, 3600]"
+                    f"spec.behavior.scaleDown.stabilizationWindowSeconds as an integer in "
+                    f"[{min_window_seconds}, {max_window_seconds}]"
                 )
                 continue
             raw_val = match.group(match.lastindex or 3).strip()
             if not re.fullmatch(r"-?\d+", raw_val):
                 errors.append(
                     f"{hpa_path.name} HorizontalPodAutoscaler #{idx} "
-                    "spec.behavior.scaleDown.stabilizationWindowSeconds must be an integer in [60, 3600] "
-                    f"(got: {raw_val!r})"
+                    f"spec.behavior.scaleDown.stabilizationWindowSeconds must be an integer in "
+                    f"[{min_window_seconds}, {max_window_seconds}] (got: {raw_val!r})"
                 )
                 continue
             val = int(raw_val)
-            if val < 60 or val > 3600:
+            if val < min_window_seconds or val > max_window_seconds:
                 errors.append(
                     f"{hpa_path.name} HorizontalPodAutoscaler #{idx} "
-                    "spec.behavior.scaleDown.stabilizationWindowSeconds must be in [60, 3600] "
-                    f"(got: {val})"
+                    f"spec.behavior.scaleDown.stabilizationWindowSeconds must be in "
+                    f"[{min_window_seconds}, {max_window_seconds}] (got: {val})"
                 )
         return errors
 
@@ -1366,13 +1550,15 @@ def check_hpa_scale_down_stability(hpa_path: Path) -> list[str]:
         )
 
         window_valid = (
-            not isinstance(window, bool) and isinstance(window, int) and 60 <= window <= 3600
+            not isinstance(window, bool)
+            and isinstance(window, int)
+            and min_window_seconds <= window <= max_window_seconds
         )
         if not window_valid:
             errors.append(
                 f"{hpa_path.name} HorizontalPodAutoscaler/{name} must declare "
-                "spec.behavior.scaleDown.stabilizationWindowSeconds as an integer in [60, 3600] "
-                f"(got: {window!r})"
+                f"spec.behavior.scaleDown.stabilizationWindowSeconds as an integer in "
+                f"[{min_window_seconds}, {max_window_seconds}] (got: {window!r})"
             )
 
     return errors
@@ -1475,6 +1661,108 @@ def check_deployment_graceful_shutdown(deploy_path: Path) -> list[str]:
                 f"lifecycle.preStop.sleep.seconds ({sleep_secs}) must be strictly less than "
                 f"terminationGracePeriodSeconds ({term_grace})"
             )
+
+    return errors
+
+
+def check_deployment_graceful_drain(deploy_path: Path) -> list[str]:
+    """Fail closed if a Deployment lacks terminationGracePeriodSeconds >= 15 or lifecycle.preStop."""
+    errors: list[str] = []
+    if not deploy_path.is_file():
+        return [f"missing manifest: {deploy_path.name}"]
+
+    deploy_text = deploy_path.read_text(encoding="utf-8")
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        grace_match = re.search(
+            r"^\s*terminationGracePeriodSeconds\s*:\s*([0-9]+)\b",
+            deploy_text,
+            flags=re.MULTILINE,
+        )
+        if not grace_match or int(grace_match.group(1)) < 15:
+            errors.append(
+                f"{deploy_path.name} must define spec.template.spec.terminationGracePeriodSeconds >= 15"
+            )
+        if "preStop:" not in deploy_text:
+            errors.append(
+                f"{deploy_path.name} must define lifecycle.preStop on service container for graceful drain"
+            )
+        return errors
+
+    deploy_docs = [doc for doc in yaml.safe_load_all(deploy_text) if isinstance(doc, dict)]
+    deployments = [doc for doc in deploy_docs if doc.get("kind") == "Deployment"]
+    if not deployments:
+        return [f"{deploy_path.name} missing Deployment document"]
+
+    sidecar_names = {"arkhe-health-agent", "pgbouncer"}
+
+    for doc in deployments:
+        name = doc.get("metadata", {}).get("name", "<unnamed>")
+        pod_spec = doc.get("spec", {}).get("template", {}).get("spec", {})
+        if not isinstance(pod_spec, dict):
+            errors.append(f"{deploy_path.name} Deployment/{name} missing spec.template.spec")
+            continue
+
+        grace = pod_spec.get("terminationGracePeriodSeconds")
+        grace_valid = not isinstance(grace, bool) and isinstance(grace, int) and grace >= 15
+        if not grace_valid:
+            errors.append(
+                f"{deploy_path.name} Deployment/{name} must set "
+                f"spec.template.spec.terminationGracePeriodSeconds >= 15 (got: {grace!r})"
+            )
+
+        containers = pod_spec.get("containers", [])
+        if not isinstance(containers, list) or not containers:
+            errors.append(
+                f"{deploy_path.name} Deployment/{name} must declare at least one service container"
+            )
+            continue
+
+        for container in containers:
+            if not isinstance(container, dict):
+                continue
+            c_name = container.get("name", "<unnamed>")
+            if c_name in sidecar_names:
+                continue
+            lifecycle = container.get("lifecycle")
+            pre_stop = lifecycle.get("preStop") if isinstance(lifecycle, dict) else None
+            if not isinstance(pre_stop, dict) or not pre_stop:
+                errors.append(
+                    f"{deploy_path.name} Deployment/{name} container {c_name!r} must define "
+                    "lifecycle.preStop for graceful drain"
+                )
+                continue
+
+            sleep_cfg = pre_stop.get("sleep")
+            exec_cfg = pre_stop.get("exec")
+            http_get = pre_stop.get("httpGet")
+
+            has_valid_sleep = (
+                isinstance(sleep_cfg, dict)
+                and not isinstance(sleep_cfg.get("seconds"), bool)
+                and isinstance(sleep_cfg.get("seconds"), int)
+                and sleep_cfg["seconds"] >= 1
+            )
+            has_valid_exec = (
+                isinstance(exec_cfg, dict)
+                and isinstance(exec_cfg.get("command"), list)
+                and len(exec_cfg["command"]) > 0
+            )
+            has_valid_http = isinstance(http_get, dict) and len(http_get) > 0
+
+            if not (has_valid_sleep or has_valid_exec or has_valid_http):
+                errors.append(
+                    f"{deploy_path.name} Deployment/{name} container {c_name!r} lifecycle.preStop "
+                    "must configure sleep.seconds >= 1, non-empty exec.command, or httpGet"
+                )
+            elif has_valid_sleep and grace_valid and sleep_cfg["seconds"] >= grace:
+                errors.append(
+                    f"{deploy_path.name} Deployment/{name} container {c_name!r} "
+                    f"lifecycle.preStop.sleep.seconds ({sleep_cfg['seconds']}) must be less than "
+                    f"terminationGracePeriodSeconds ({grace})"
+                )
 
     return errors
 
@@ -1607,6 +1895,8 @@ def main() -> int:
         "arkhe-postgres-pooler-rw",
         ":6432",
         "ARKHE_PG_TRANSACTION_POOLING",
+        "terminationGracePeriodSeconds:",
+        "preStop:",
     ]:
         if token not in deployment:
             errors.append(f"deployment.yaml missing required setting: {token}")
@@ -1619,6 +1909,7 @@ def main() -> int:
     )
     errors.extend(check_hpa_scale_down_stability(CLOUD_DIR / "hpa-pdb.yaml"))
     errors.extend(check_deployment_graceful_shutdown(CLOUD_DIR / "deployment.yaml"))
+    errors.extend(check_deployment_graceful_drain(CLOUD_DIR / "deployment.yaml"))
 
     netpol_path = CLOUD_DIR / "networkpolicy.yaml"
     netpol = netpol_path.read_text(encoding="utf-8")
@@ -1627,6 +1918,7 @@ def main() -> int:
         "name: arkhe-verify-api-netpol",
         "app: arkhe-verify-api",
         "cnpg.io/poolerName: arkhe-postgres-pooler-rw",
+        "cnpg.io/poolerName: arkhe-postgres-pooler-ro",
         "port: 6432",
         "port: 4222",
         "app: arkhe-nats",
@@ -1696,6 +1988,9 @@ def main() -> int:
         "method: barmanObjectStore",
         "kind: Pooler",
         "name: arkhe-postgres-pooler-rw",
+        "name: arkhe-postgres-pooler-ro",
+        "type: rw",
+        "type: ro",
         "poolMode: transaction",
         'max_client_conn: "1000"',
         'default_pool_size: "25"',
@@ -1704,10 +1999,12 @@ def main() -> int:
         "topologySpreadConstraints:",
         "whenUnsatisfiable: DoNotSchedule",
         "cnpg.io/poolerName: arkhe-postgres-pooler-rw",
+        "cnpg.io/poolerName: arkhe-postgres-pooler-ro",
         "seccompProfile:",
         "type: RuntimeDefault",
         "kind: NetworkPolicy",
         "name: arkhe-postgres-pooler-netpol",
+        "name: arkhe-postgres-pooler-ro-netpol",
         "name: arkhe-postgres-cluster-netpol",
     ]:
         if token not in pg_ha:
@@ -1799,6 +2096,166 @@ def main() -> int:
                     f"20261201000003_api_keys_rls.sql missing required security invariant: {token}"
                 )
 
+    sql_analytics_path = (
+        CLOUD_DIR / "migrations" / "20261228000012_revenue_analytics_scd2_and_mvs.sql"
+    )
+    if not sql_analytics_path.is_file():
+        errors.append("missing migration: 20261228000012_revenue_analytics_scd2_and_mvs.sql")
+    else:
+        sql_analytics = sql_analytics_path.read_text(encoding="utf-8")
+        for token in [
+            "dim_tenant_subscription_scd2",
+            "fact_billing_revenue_events",
+            "mv_tenant_mrr_monthly",
+            "mv_tenant_retention_cohort_monthly",
+            "valid_from",
+            "valid_to",
+            "is_current",
+            "churn_kind",
+            "definition_version",
+            "CREATE MATERIALIZED VIEW",
+            "arkhe_assert_tenant()",
+            "arkhe_reject_mutation()",
+            "ENABLE ROW LEVEL SECURITY",
+            "FORCE ROW LEVEL SECURITY",
+            "REVOKE ALL ON",
+        ]:
+            if token not in sql_analytics:
+                errors.append(
+                    "20261228000012_revenue_analytics_scd2_and_mvs.sql missing required "
+                    f"analytics/security invariant: {token}"
+                )
+        sql_analytics_no_comments = re.sub(r"--[^\n]*", "", sql_analytics)
+        if re.search(
+            r"\b(?:FLOAT|FLOAT4|FLOAT8|DOUBLE\s+PRECISION|DOUBLE|REAL)\b",
+            sql_analytics_no_comments,
+            re.IGNORECASE,
+        ):
+            errors.append(
+                "20261228000012_revenue_analytics_scd2_and_mvs.sql must not use FLOAT/DOUBLE/REAL in financial tables"
+            )
+        if "ON TENANT_BILLING_ACCOUNTS" in sql_analytics.upper():
+            errors.append(
+                "20261228000012_revenue_analytics_scd2_and_mvs.sql must keep SCD2 explicit "
+                "in the application layer (no SQL trigger on tenant_billing_accounts)"
+            )
+        if "GRANT BYPASSRLS" in sql_analytics.upper() or "ALTER ROLE" in sql_analytics.upper():
+            errors.append(
+                "20261228000012_revenue_analytics_scd2_and_mvs.sql must not grant BYPASSRLS "
+                "or alter roles"
+            )
+
+    sql_analytics_views_path = (
+        CLOUD_DIR / "migrations" / "20261228000013_revenue_analytics_mv_views_and_refresh.sql"
+    )
+    if not sql_analytics_views_path.is_file():
+        errors.append(
+            "missing migration: 20261228000013_revenue_analytics_mv_views_and_refresh.sql"
+        )
+    else:
+        sql_analytics_views = sql_analytics_views_path.read_text(encoding="utf-8")
+        for token in [
+            "SET LOCAL lock_timeout",
+            "CREATE OR REPLACE VIEW v_tenant_mrr_monthly",
+            "security_invoker = true",
+            "WHERE tenant_id = arkhe_assert_tenant()",
+            "REVOKE ALL ON v_tenant_mrr_monthly FROM PUBLIC",
+            "CREATE OR REPLACE FUNCTION arkhe_refresh_revenue_analytics_mvs()",
+            "REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv_tenant_mrr_monthly",
+            "REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv_tenant_retention_cohort_monthly",
+            "REVOKE ALL ON FUNCTION arkhe_refresh_revenue_analytics_mvs() FROM PUBLIC",
+        ]:
+            if token not in sql_analytics_views:
+                errors.append(
+                    "20261228000013_revenue_analytics_mv_views_and_refresh.sql missing required "
+                    f"analytics/security invariant: {token}"
+                )
+
+    sql_analytics_harden_path = (
+        CLOUD_DIR / "migrations" / "20261228000014_harden_revenue_analytics_rls_and_cohorts.sql"
+    )
+    if not sql_analytics_harden_path.is_file():
+        errors.append(
+            "missing migration: 20261228000014_harden_revenue_analytics_rls_and_cohorts.sql"
+        )
+    else:
+        sql_analytics_harden = sql_analytics_harden_path.read_text(encoding="utf-8")
+        for token in [
+            "SET LOCAL lock_timeout",
+            "REVOKE ALL ON mv_tenant_mrr_monthly FROM PUBLIC, arkhe_cloud_billing_app",
+            "CREATE OR REPLACE VIEW v_tenant_mrr_monthly",
+            "security_invoker = false",
+            "security_barrier = true",
+            "WHERE tenant_id = arkhe_assert_tenant()",
+            "REVOKE ALL ON v_tenant_mrr_monthly FROM PUBLIC",
+            "GRANT SELECT ON v_tenant_mrr_monthly TO arkhe_cloud_billing_app",
+            "CREATE OR REPLACE FUNCTION arkhe_refresh_revenue_analytics_mvs()",
+            "SECURITY DEFINER",
+            "SET search_path = pg_catalog, public",
+            "REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv_tenant_mrr_monthly",
+            "REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv_tenant_retention_cohort_monthly",
+            "REVOKE ALL ON FUNCTION arkhe_refresh_revenue_analytics_mvs() FROM PUBLIC",
+            "GRANT EXECUTE ON FUNCTION arkhe_refresh_revenue_analytics_mvs() TO arkhe_cloud_billing_app",
+            "DROP MATERIALIZED VIEW IF EXISTS mv_tenant_retention_cohort_monthly",
+            "CREATE MATERIALIZED VIEW mv_tenant_retention_cohort_monthly",
+            "generate_series(",
+            "CREATE UNIQUE INDEX uq_mv_tenant_retention_cohort_monthly_pk",
+            "REVOKE ALL ON mv_tenant_retention_cohort_monthly FROM PUBLIC",
+            "GRANT SELECT ON mv_tenant_retention_cohort_monthly TO arkhe_cloud_billing_app",
+        ]:
+            if token not in sql_analytics_harden:
+                errors.append(
+                    "20261228000014_harden_revenue_analytics_rls_and_cohorts.sql missing required "
+                    f"analytics/security invariant: {token}"
+                )
+        sql_analytics_harden_no_comments = re.sub(r"--[^\n]*", "", sql_analytics_harden)
+        if re.search(
+            r"\b(?:FLOAT|FLOAT4|FLOAT8|DOUBLE\s+PRECISION|DOUBLE|REAL)\b",
+            sql_analytics_harden_no_comments,
+            re.IGNORECASE,
+        ):
+            errors.append(
+                "20261228000014_harden_revenue_analytics_rls_and_cohorts.sql must not use "
+                "FLOAT/DOUBLE/REAL in financial views"
+            )
+        if (
+            "GRANT BYPASSRLS" in sql_analytics_harden.upper()
+            or "ALTER ROLE" in sql_analytics_harden.upper()
+        ):
+            errors.append(
+                "20261228000014_harden_revenue_analytics_rls_and_cohorts.sql must not grant "
+                "BYPASSRLS or alter roles"
+            )
+
+    sql_analytics_role_rpc_path = (
+        CLOUD_DIR / "migrations" / "20261228000015_revenue_analytics_role_and_mrr_rpc.sql"
+    )
+    if not sql_analytics_role_rpc_path.is_file():
+        errors.append("missing migration: 20261228000015_revenue_analytics_role_and_mrr_rpc.sql")
+    else:
+        sql_analytics_role_rpc = sql_analytics_role_rpc_path.read_text(encoding="utf-8")
+        for token in [
+            "SET LOCAL lock_timeout",
+            "arkhe_cloud_billing_analytics_refresh",
+            "NOLOGIN NOSUPERUSER NOBYPASSRLS",
+            "REVOKE ALL ON public.mv_tenant_mrr_monthly FROM PUBLIC, arkhe_cloud_billing_app",
+            "REVOKE ALL ON public.mv_tenant_retention_cohort_monthly FROM PUBLIC, arkhe_cloud_billing_app",
+            "DROP VIEW IF EXISTS public.v_tenant_mrr_monthly",
+            "CREATE OR REPLACE FUNCTION public.arkhe_query_tenant_mrr_monthly",
+            "SECURITY DEFINER",
+            "SET search_path = pg_catalog, public",
+            "arkhe_assert_tenant()",
+            "BETWEEN p_from AND p_to",
+            "generate_series(",
+            "REVOKE ALL ON FUNCTION public.arkhe_refresh_revenue_analytics_mvs() FROM PUBLIC, arkhe_cloud_billing_app",
+            "GRANT EXECUTE ON FUNCTION public.arkhe_refresh_revenue_analytics_mvs() TO arkhe_cloud_billing_analytics_refresh",
+        ]:
+            if token not in sql_analytics_role_rpc:
+                errors.append(
+                    "20261228000015_revenue_analytics_role_and_mrr_rpc.sql missing required "
+                    f"analytics/security invariant: {token}"
+                )
+
     migrations_dir = CLOUD_DIR / "migrations"
     errors.extend(check_migration_prefixes(migrations_dir))
     actual_checksums: dict[str, str] = {}
@@ -1816,6 +2273,16 @@ def main() -> int:
             lock_data = {}
         cloud_suite = lock_data.get("suites", {}).get("cloud-billing", {})
         expected_cloud = cloud_suite.get("migrations", {}) if isinstance(cloud_suite, dict) else {}
+        if isinstance(cloud_suite, dict) and cloud_suite:
+            rls_tables = set(cloud_suite.get("rls_tables", []))
+            for required_rls_table in (
+                "dim_tenant_subscription_scd2",
+                "fact_billing_revenue_events",
+            ):
+                if required_rls_table not in rls_tables:
+                    errors.append(
+                        f"config/migrations.lock.json cloud-billing rls_tables missing {required_rls_table}"
+                    )
         for key in sorted(set(actual_checksums) - set(expected_cloud)):
             errors.append(f"unlocked cloud migration file: {CLOUD_MIGRATIONS_REL}/{key}")
         for key in sorted(set(expected_cloud) - set(actual_checksums)):

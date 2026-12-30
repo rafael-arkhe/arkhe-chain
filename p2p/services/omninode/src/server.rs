@@ -1,14 +1,20 @@
+use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use arkhe_afir::verifier::AfirReplaySnapshot;
 use arkhe_core::{from_canonical_cbor, Digest32};
 use arkhe_crypto::{MlDsa65PublicKey, MLDSA65_PUBLIC_KEY_LEN};
+pub use arkhe_inference_router::MAX_PERSISTED_CHAIN_STEPS;
 use arkhe_inference_router::{
     verify_prepared_async, AttestationProof, RoutedInferenceEnvelope, RouterPersistedState,
-    SemanticInferenceRouter,
+    RoutingError, SemanticInferenceRouter,
 };
-use arkhe_p2p_guard::{P2pGuardPolicy, PeerAdmissionPolicy};
+use arkhe_p2p_guard::{
+    BroadcastRevocationBroadcaster, DenyAllQuarantineStore, GuardAdmissionPolicy, P2pGuardPolicy,
+    PeerAdmissionPolicy, PeerQuarantineManager, QuarantineDecision, QuarantineError,
+    QuarantinePolicy, RevocationBroadcaster, RevocationSignal, ViolationKind,
+};
 use arkhe_spice::{InferenceChain, InferenceStepNode};
 use libp2p_core::multiaddr::Protocol;
 use libp2p_core::Multiaddr;
@@ -19,12 +25,18 @@ use std::collections::HashMap;
 use tokio::sync::{oneshot, Mutex as AsyncMutex, Semaphore};
 
 use crate::health::OmniNodeHealthMonitor;
+use crate::kya_handshake::{
+    PeerAdmissionVerifier, PeerHandshakeCredentials, PeerHandshakeError, VerifiedPeerAdmission,
+};
 use crate::libp2p_transport::{
     serve_libp2p_until_with_health, serve_libp2p_with_health_and_shutdown,
 };
 use crate::storage::{ChunkStorage, PersistedReplayNonce, PersistedStepRecord};
+use crate::transport_route::{
+    ActiveRouteTracker, RouteTelemetrySnapshot, TransportAntiDowngradePolicy,
+};
 
-pub use crate::libp2p_transport::{send_request, OMNINODE_RPC_PROTOCOL};
+pub use crate::libp2p_transport::{send_request, send_request_with_overlay, OMNINODE_RPC_PROTOCOL};
 
 /// Limite máximo de bytes por frame CBOR de requisição recebida via `libp2p`.
 pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
@@ -220,6 +232,10 @@ pub enum OmniNodeRequest {
     },
     /// Consulta o estado atual da `InferenceChain`.
     ChainStatus,
+    /// Executa o handshake P0 de admissão autenticando DID/assinatura, Mandate monotônico e BSL v1.0.
+    PeerHandshake {
+        credentials: Box<PeerHandshakeCredentials>,
+    },
 }
 
 /// Respostas retornadas pelo servidor TCP assíncrono do `omninode`.
@@ -238,6 +254,9 @@ pub enum OmniNodeResponse {
         inference_root: Digest32,
         chain_len: usize,
     },
+    HandshakeAdmitted {
+        admission: VerifiedPeerAdmission,
+    },
     Error {
         message: String,
     },
@@ -249,8 +268,16 @@ pub struct OmniNodeServer {
     pub storage: ChunkStorage,
     pub port: u16,
     listen_addr: Multiaddr,
+    webtransport_addr: Option<SocketAddr>,
+    transport_policy: TransportAntiDowngradePolicy,
+    route_tracker: Arc<ActiveRouteTracker>,
     identity: Keypair,
+    inner_admission_policy: Arc<dyn PeerAdmissionPolicy>,
     admission_policy: Arc<dyn PeerAdmissionPolicy>,
+    quarantine_manager: Arc<PeerQuarantineManager>,
+    revocation_broadcaster: Arc<BroadcastRevocationBroadcaster>,
+    handshake_verifier: Option<Arc<dyn PeerAdmissionVerifier>>,
+    verified_peers: Arc<RwLock<HashMap<PeerId, VerifiedPeerAdmission>>>,
     guard_policy: P2pGuardPolicy,
     router: Arc<RwLock<SemanticInferenceRouter>>,
     commit_mutex: Arc<AsyncMutex<()>>,
@@ -320,13 +347,49 @@ impl OmniNodeServer {
             })
             .unwrap_or(0);
 
+        let revocation_broadcaster = Arc::new(BroadcastRevocationBroadcaster::default());
+        let broadcaster_trait: Arc<dyn RevocationBroadcaster> =
+            Arc::clone(&revocation_broadcaster) as Arc<dyn RevocationBroadcaster>;
+        let quarantine_manager = Arc::new(
+            PeerQuarantineManager::new(
+                guard_policy.quarantine,
+                storage.quarantine_store(),
+                Arc::clone(&broadcaster_trait),
+            )
+            .unwrap_or_else(|err| {
+                tracing::error!(
+                    service = "omninode",
+                    error = %err,
+                    "Política de quarentena inválida; ativando modo fail-closed (DenyAllQuarantineStore)"
+                );
+                PeerQuarantineManager::new(
+                    QuarantinePolicy::default(),
+                    Arc::new(DenyAllQuarantineStore),
+                    broadcaster_trait,
+                )
+                .expect("QuarantinePolicy::default() é sempre válida")
+            }),
+        );
+        let guarded_admission: Arc<dyn PeerAdmissionPolicy> = Arc::new(GuardAdmissionPolicy::new(
+            Arc::clone(&admission_policy),
+            Arc::clone(&quarantine_manager),
+        ));
+
         Self {
             node_id: format!("omninode-{peer_id}"),
             storage,
             port,
             listen_addr,
+            webtransport_addr: None,
+            transport_policy: TransportAntiDowngradePolicy::strict(),
+            route_tracker: Arc::new(ActiveRouteTracker::new()),
             identity,
-            admission_policy,
+            inner_admission_policy: admission_policy,
+            admission_policy: guarded_admission,
+            quarantine_manager,
+            revocation_broadcaster,
+            handshake_verifier: None,
+            verified_peers: Arc::new(RwLock::new(HashMap::new())),
             guard_policy,
             router: Arc::new(RwLock::new(router)),
             commit_mutex: Arc::new(AsyncMutex::new(())),
@@ -370,9 +433,165 @@ impl OmniNodeServer {
         &self.listen_addr
     }
 
-    /// Retorna a política fail-closed de admissão de pares.
+    /// Configura opcionalmente o endereço UDP de escuta `WebTransport` (HTTP/3 + QUIC + certhash Ed25519).
+    pub fn with_webtransport_addr(mut self, addr: Option<SocketAddr>) -> Self {
+        self.webtransport_addr = addr;
+        self
+    }
+
+    /// Configura a política anti-downgrade fail-closed de transporte do `OmniNodeServer`.
+    pub fn with_transport_policy(mut self, policy: TransportAntiDowngradePolicy) -> Self {
+        self.transport_policy = policy;
+        self
+    }
+
+    /// Retorna o endereço UDP configurado para o listener `WebTransport`, se habilitado.
+    pub fn webtransport_addr(&self) -> Option<SocketAddr> {
+        self.webtransport_addr
+    }
+
+    /// Retorna a política anti-downgrade fail-closed vigente neste servidor.
+    pub fn transport_policy(&self) -> &TransportAntiDowngradePolicy {
+        &self.transport_policy
+    }
+
+    /// Retorna o rastreador concorrente de telemetria honesta de rotas ativas.
+    pub fn route_tracker(&self) -> Arc<ActiveRouteTracker> {
+        Arc::clone(&self.route_tracker)
+    }
+
+    /// Retorna o snapshot determinístico de telemetria honesta de rota ativa (consumo P6).
+    pub fn route_telemetry_snapshot(&self) -> RouteTelemetrySnapshot {
+        self.route_tracker.snapshot()
+    }
+
+    /// Retorna a política fail-closed de admissão de pares (composta com quarentena persistente).
     pub fn admission_policy(&self) -> Arc<dyn PeerAdmissionPolicy> {
         Arc::clone(&self.admission_policy)
+    }
+
+    /// Substitui o gerenciador de quarentena persistente (ex.: relógio determinístico ou
+    /// emissor de revogação customizado em testes) e recompõe o [`GuardAdmissionPolicy`].
+    pub fn with_quarantine_manager(mut self, manager: Arc<PeerQuarantineManager>) -> Self {
+        self.admission_policy = Arc::new(GuardAdmissionPolicy::new(
+            Arc::clone(&self.inner_admission_policy),
+            Arc::clone(&manager),
+        ));
+        self.quarantine_manager = manager;
+        self
+    }
+
+    /// Retorna o gerenciador de quarentena persistente acoplado ao `OmniNodeServer`.
+    pub fn quarantine_manager(&self) -> Arc<PeerQuarantineManager> {
+        Arc::clone(&self.quarantine_manager)
+    }
+
+    /// Inscreve um consumidor de status/governança para receber [`RevocationSignal`]
+    /// emitido sempre que um peer entra em quarentena persistente (`P2P-AC26`).
+    pub fn subscribe_revocation_signals(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<RevocationSignal> {
+        self.revocation_broadcaster.subscribe()
+    }
+
+    /// Registra uma violação P2P para `peer_id` no [`PeerQuarantineManager`] persistente.
+    pub fn record_peer_violation(
+        &self,
+        peer_id: &PeerId,
+        kind: ViolationKind,
+    ) -> Result<QuarantineDecision, QuarantineError> {
+        self.quarantine_manager
+            .record_violation(&peer_id.to_string(), kind)
+    }
+
+    /// Revoga imediatamente a admissão de handshake KYA em memória para `peer_id`.
+    pub fn revoke_peer_handshake(&self, peer_id: &PeerId) {
+        if let Ok(mut guard) = self.verified_peers.write() {
+            guard.remove(peer_id);
+        }
+    }
+
+    /// Acopla um verificador P0 fail-closed de handshake KYA/BSL ao `OmniNodeServer`.
+    ///
+    /// Quando configurado, nenhum peer pode executar chamadas RPC (`PreviewNextRoot`,
+    /// `RouteInference`, `ChainStatus`) ou leituras de chunks antes de concluir
+    /// `OmniNodeRequest::PeerHandshake` com credenciais válidas e dentro da janela temporal.
+    pub fn with_handshake_verifier(mut self, verifier: Arc<dyn PeerAdmissionVerifier>) -> Self {
+        self.handshake_verifier = Some(verifier);
+        self
+    }
+
+    /// Indica se o verificador P0 de handshake KYA/BSL está acoplado a este servidor.
+    pub fn has_handshake_verifier(&self) -> bool {
+        self.handshake_verifier.is_some()
+    }
+
+    /// Executa a verificação P0 fail-closed de handshake KYA/BSL para `peer_id`.
+    ///
+    /// Em caso de sucesso, registra a admissão com janela limitada por `expires_at_unix_secs`.
+    /// Em caso de falha, remove qualquer admissão anterior de `peer_id` (fail-closed).
+    pub fn verify_peer_handshake(
+        &self,
+        peer_id: &PeerId,
+        credentials: &PeerHandshakeCredentials,
+    ) -> Result<VerifiedPeerAdmission, PeerHandshakeError> {
+        let Some(verifier) = &self.handshake_verifier else {
+            return Err(PeerHandshakeError::VerifierNotConfigured);
+        };
+        match verifier.verify_peer_handshake(peer_id, credentials) {
+            Ok(admission) => {
+                if let Ok(mut guard) = self.verified_peers.write() {
+                    guard.insert(*peer_id, admission.clone());
+                }
+                Ok(admission)
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.verified_peers.write() {
+                    guard.remove(peer_id);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Verifica se `peer_id` possui handshake P0 KYA/BSL ativo e não expirado.
+    pub fn check_peer_handshake_admission(
+        &self,
+        peer_id: &PeerId,
+    ) -> Result<(), PeerHandshakeError> {
+        let Some(verifier) = &self.handshake_verifier else {
+            return Ok(());
+        };
+        let now = verifier.current_unix_secs();
+        let expired_at = {
+            let Ok(guard) = self.verified_peers.read() else {
+                return Err(PeerHandshakeError::HandshakeRequired {
+                    peer_id: peer_id.to_string(),
+                });
+            };
+            match guard.get(peer_id) {
+                None => {
+                    return Err(PeerHandshakeError::HandshakeRequired {
+                        peer_id: peer_id.to_string(),
+                    });
+                }
+                Some(admission) if now >= admission.expires_at_unix_secs => {
+                    Some(admission.expires_at_unix_secs)
+                }
+                Some(_) => None,
+            }
+        };
+        if let Some(expired_at) = expired_at {
+            if let Ok(mut guard) = self.verified_peers.write() {
+                guard.remove(peer_id);
+            }
+            return Err(PeerHandshakeError::AdmissionExpired {
+                peer_id: peer_id.to_string(),
+                expired_at,
+                now,
+            });
+        }
+        Ok(())
     }
 
     /// Retorna a política P2P (`connection_limits`, rate limiting e worker pool).
@@ -429,6 +648,7 @@ impl OmniNodeServer {
             OmniNodeRequest::PreviewNextRoot { .. } => "preview_next_root",
             OmniNodeRequest::RouteInference { .. } => "route_inference",
             OmniNodeRequest::ChainStatus => "chain_status",
+            OmniNodeRequest::PeerHandshake { .. } => "peer_handshake",
         };
         let response = self.handle_request_inner(request).await;
         Self::record_omninode_metrics(
@@ -465,6 +685,12 @@ impl OmniNodeServer {
             } => {
                 let prepared = {
                     let router = self.router.read().unwrap_or_else(|e| e.into_inner());
+                    let max_steps = router.max_chain_steps();
+                    if router.chain_len() >= max_steps {
+                        return OmniNodeResponse::Error {
+                            message: RoutingError::ChainCapacityExceeded { max_steps }.to_string(),
+                        };
+                    }
                     router.prepare_verification(input_digest, output_digest)
                 };
                 let expected_chain_len = prepared.expected_chain_len();
@@ -578,6 +804,11 @@ impl OmniNodeServer {
                     chain_len,
                 }
             }
+            OmniNodeRequest::PeerHandshake { .. } => OmniNodeResponse::Error {
+                message:
+                    "PeerHandshake exige autenticação de PeerId no transporte libp2p (fail-closed)"
+                        .to_string(),
+            },
         }
     }
 
@@ -1571,6 +1802,317 @@ mod tests {
         assert!(
             exported.replay_snapshot.sessions.is_empty(),
             "replay_guard deve ser revertido após falha WAL"
+        );
+    }
+
+    #[tokio::test]
+    async fn chain_status_uses_frontier_root_and_route_inference_rejects_above_max_steps() {
+        use crate::storage::{ChunkStorageError, ChunkStore};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ToggleFailStore {
+            fail_saves: AtomicBool,
+            inner: ChunkStorage,
+        }
+
+        impl ChunkStore for ToggleFailStore {
+            fn put_chunk(&self, _cid: &str, _data: &[u8]) -> Result<(), ChunkStorageError> {
+                Ok(())
+            }
+
+            fn get_chunk(&self, _cid: &str) -> Result<Option<Vec<u8>>, ChunkStorageError> {
+                Ok(None)
+            }
+
+            fn health_check(&self) -> Result<(), ChunkStorageError> {
+                Ok(())
+            }
+
+            fn load_router_state(&self) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
+                self.inner.load_router_state()
+            }
+
+            fn save_router_state(
+                &self,
+                chain_cbor: &[u8],
+                replay_cbor: &[u8],
+            ) -> Result<(), ChunkStorageError> {
+                if self.fail_saves.load(Ordering::SeqCst) {
+                    return Err(ChunkStorageError::Persistence(
+                        "falha transitória simulada WAL".to_string(),
+                    ));
+                }
+                self.inner.save_router_state(chain_cbor, replay_cbor)
+            }
+
+            fn append_router_step(
+                &self,
+                step: &PersistedStepRecord,
+                nonce: Option<&PersistedReplayNonce>,
+            ) -> Result<(), ChunkStorageError> {
+                if self.fail_saves.load(Ordering::SeqCst) {
+                    return Err(ChunkStorageError::Persistence(
+                        "falha transitória simulada WAL".to_string(),
+                    ));
+                }
+                self.inner.append_router_step(step, nonce)
+            }
+
+            fn load_incremental_router_state(
+                &self,
+            ) -> Result<Option<crate::storage::PersistedIncrementalRouterState>, ChunkStorageError>
+            {
+                self.inner.load_incremental_router_state()
+            }
+
+            fn load_legacy_router_state(
+                &self,
+            ) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
+                self.inner.load_legacy_router_state()
+            }
+
+            fn migrate_legacy_router_state(
+                &self,
+                steps: &[PersistedStepRecord],
+                nonces: &[PersistedReplayNonce],
+            ) -> Result<(), ChunkStorageError> {
+                self.inner.migrate_legacy_router_state(steps, nonces)
+            }
+        }
+
+        // Garante que o teto padrão exportado é aplicado por padrão no roteador.
+        assert_eq!(
+            SemanticInferenceRouter::new().max_chain_steps(),
+            MAX_PERSISTED_CHAIN_STEPS
+        );
+
+        let toggle_store = Arc::new(ToggleFailStore {
+            fail_saves: AtomicBool::new(false),
+            inner: ChunkStorage::new(),
+        });
+        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let router = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()])
+            .with_replay_policy_and_clock(ReplayPolicy::new(16, 16, 60, 10), || TEST_NOW)
+            .with_max_chain_steps(2);
+
+        let server = OmniNodeServer::with_router(
+            ChunkStorage::with_store(Arc::clone(&toggle_store) as Arc<dyn ChunkStore>),
+            "/ip4/127.0.0.1/tcp/0".parse().expect("loopback multiaddr"),
+            Keypair::generate_ed25519(),
+            router,
+            Arc::new(PeerAllowlist::new(Vec::new())),
+        );
+
+        // 1. Passo 1: roteia com sucesso e valida paridade entre ChainStatus (cached_root) e compute_root.
+        let in0 = arkhe_core::hash_blake3(b"frontier-in-0");
+        let out0 = arkhe_core::hash_blake3(b"frontier-out-0");
+        let root0 = match server
+            .handle_request(OmniNodeRequest::PreviewNextRoot {
+                input_digest: in0,
+                output_digest: out0,
+            })
+            .await
+        {
+            OmniNodeResponse::NextRoot {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 0);
+                inference_root
+            }
+            other => panic!("esperado NextRoot, obtido: {other:?}"),
+        };
+        let receipt0 = signer
+            .issue_receipt(
+                "sess-frontier",
+                1,
+                TEST_NOW,
+                [0x01; 16],
+                "bafk2-frontier-model",
+                in0,
+                out0,
+                root0,
+            )
+            .expect("recibo 0");
+        match server
+            .handle_request(OmniNodeRequest::RouteInference {
+                session_id: "sess-frontier".to_string(),
+                input_digest: in0,
+                output_digest: out0,
+                proof: AttestationProof::Afir(receipt0),
+            })
+            .await
+        {
+            OmniNodeResponse::Routed { envelope } => {
+                assert_eq!(envelope.inference_root, root0);
+            }
+            other => panic!("esperado Routed no passo 1, obtido: {other:?}"),
+        }
+
+        match server.handle_request(OmniNodeRequest::ChainStatus).await {
+            OmniNodeResponse::ChainStatus {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 1);
+                assert_eq!(inference_root, root0);
+                let persisted = server.router.read().unwrap().export_persisted_state();
+                assert_eq!(inference_root, persisted.chain.cached_root());
+                assert_eq!(inference_root, persisted.chain.compute_root());
+            }
+            other => panic!("esperado ChainStatus, obtido: {other:?}"),
+        }
+
+        // 2. Passo 2 com falha transitória WAL: rollback por delta preserva passo 1 e permite reenvio do mesmo nonce.
+        let in1 = arkhe_core::hash_blake3(b"frontier-in-1");
+        let out1 = arkhe_core::hash_blake3(b"frontier-out-1");
+        let root1 = match server
+            .handle_request(OmniNodeRequest::PreviewNextRoot {
+                input_digest: in1,
+                output_digest: out1,
+            })
+            .await
+        {
+            OmniNodeResponse::NextRoot {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 1);
+                inference_root
+            }
+            other => panic!("esperado NextRoot, obtido: {other:?}"),
+        };
+        let receipt1 = signer
+            .issue_receipt(
+                "sess-frontier",
+                2,
+                TEST_NOW,
+                [0x02; 16],
+                "bafk2-frontier-model",
+                in1,
+                out1,
+                root1,
+            )
+            .expect("recibo 1");
+
+        toggle_store.fail_saves.store(true, Ordering::SeqCst);
+        let failed_resp = server
+            .handle_request(OmniNodeRequest::RouteInference {
+                session_id: "sess-frontier".to_string(),
+                input_digest: in1,
+                output_digest: out1,
+                proof: AttestationProof::Afir(receipt1.clone()),
+            })
+            .await;
+        assert!(
+            matches!(failed_resp, OmniNodeResponse::Error { ref message } if message.contains("falha transitória simulada WAL")),
+            "falha WAL deve retornar erro fail-closed, obtido: {failed_resp:?}"
+        );
+        match server.handle_request(OmniNodeRequest::ChainStatus).await {
+            OmniNodeResponse::ChainStatus {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 1, "rollback por delta deve manter chain_len=1");
+                assert_eq!(
+                    inference_root, root0,
+                    "rollback por delta deve restaurar frontier root0"
+                );
+            }
+            other => panic!("esperado ChainStatus, obtido: {other:?}"),
+        }
+
+        // Recupera WAL e reenvia o mesmo recibo/nonce: só funciona se o rollback reverteu o nonce.
+        toggle_store.fail_saves.store(false, Ordering::SeqCst);
+        match server
+            .handle_request(OmniNodeRequest::RouteInference {
+                session_id: "sess-frontier".to_string(),
+                input_digest: in1,
+                output_digest: out1,
+                proof: AttestationProof::Afir(receipt1),
+            })
+            .await
+        {
+            OmniNodeResponse::Routed { envelope } => {
+                assert_eq!(envelope.inference_root, root1);
+            }
+            other => panic!("reenvio após rollback por delta deve rotear, obtido: {other:?}"),
+        }
+        match server.handle_request(OmniNodeRequest::ChainStatus).await {
+            OmniNodeResponse::ChainStatus {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 2);
+                assert_eq!(inference_root, root1);
+            }
+            other => panic!("esperado ChainStatus, obtido: {other:?}"),
+        }
+
+        // 3. Passo 3 acima de max_chain_steps (=2): rejeição fail-closed sem mutar cadeia nem replay_guard.
+        let in2 = arkhe_core::hash_blake3(b"frontier-in-2");
+        let out2 = arkhe_core::hash_blake3(b"frontier-out-2");
+        let root2 = match server
+            .handle_request(OmniNodeRequest::PreviewNextRoot {
+                input_digest: in2,
+                output_digest: out2,
+            })
+            .await
+        {
+            OmniNodeResponse::NextRoot {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 2);
+                inference_root
+            }
+            other => panic!("esperado NextRoot, obtido: {other:?}"),
+        };
+        let receipt2 = signer
+            .issue_receipt(
+                "sess-frontier",
+                3,
+                TEST_NOW,
+                [0x03; 16],
+                "bafk2-frontier-model",
+                in2,
+                out2,
+                root2,
+            )
+            .expect("recibo 2");
+
+        let capped_resp = server
+            .handle_request(OmniNodeRequest::RouteInference {
+                session_id: "sess-frontier".to_string(),
+                input_digest: in2,
+                output_digest: out2,
+                proof: AttestationProof::Afir(receipt2),
+            })
+            .await;
+        assert!(
+            matches!(
+                capped_resp,
+                OmniNodeResponse::Error { ref message }
+                    if message.contains("Capacidade máxima") && message.contains("2")
+            ),
+            "RouteInference acima do teto deve falhar fechado com ChainCapacityExceeded, obtido: {capped_resp:?}"
+        );
+        match server.handle_request(OmniNodeRequest::ChainStatus).await {
+            OmniNodeResponse::ChainStatus {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 2, "cadeia não deve avançar acima do teto");
+                assert_eq!(inference_root, root1);
+            }
+            other => panic!("esperado ChainStatus, obtido: {other:?}"),
+        }
+        let persisted_final = server.router.read().unwrap().export_persisted_state();
+        assert_eq!(
+            persisted_final.replay_snapshot.sessions["sess-frontier"].len(),
+            2,
+            "replay_guard não deve registrar nonce de inferência rejeitada pelo teto"
         );
     }
 

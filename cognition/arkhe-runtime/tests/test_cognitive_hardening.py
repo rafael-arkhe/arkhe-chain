@@ -11,6 +11,8 @@ Covers:
 from __future__ import annotations
 
 import json
+import math
+import struct
 import tempfile
 import threading
 import unittest
@@ -34,7 +36,18 @@ from arkhe_runtime.local_testing_authority import (
 )
 from arkhe_runtime.metalearning import MetaController
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
-from arkhe_runtime.planning import PlanningCore
+from arkhe_runtime.perception import (
+    PerceptionCore,
+    cognitive_anchor,
+    l2_normalize,
+    raw_vector,
+)
+from arkhe_runtime.planning import (
+    PlanningCore,
+    _critical_purge_precondition,
+    _optimize_congestion_precondition,
+    compute_receipt_utility_adjustment,
+)
 from arkhe_runtime.transition import DisagreementCuriosity, LatentTransitionModel
 
 NOMINAL = {
@@ -294,6 +307,332 @@ class CognitiveHardeningTests(unittest.TestCase):
             service.shutdown()
             thread.join(timeout=2)
             service.server_close()
+
+    def test_perception_rejects_non_finite_and_bool_telemetry_and_vectors_fail_closed(self):
+        core = PerceptionCore()
+        bad_scalars = (float("nan"), float("inf"), float("-inf"), True, False)
+        telemetry_fields = (
+            "cpu_usage",
+            "network_latency",
+            "active_connections",
+            "memory_usage",
+        )
+
+        for field in telemetry_fields:
+            for bad in bad_scalars:
+                payload = dict(NOMINAL)
+                payload[field] = bad
+                with self.subTest(fn="raw_vector", field=field, bad=bad):
+                    with self.assertRaises(ValueError):
+                        raw_vector(payload)
+                with self.subTest(fn="process_telemetry", field=field, bad=bad):
+                    with self.assertRaises(ValueError):
+                        core.process_telemetry(payload)
+
+        for field in ("cpu_usage", "network_latency"):
+            for bad in bad_scalars:
+                payload = dict(NOMINAL)
+                payload[field] = bad
+                with self.subTest(fn="cognitive_anchor", field=field, bad=bad):
+                    with self.assertRaises(ValueError):
+                        cognitive_anchor(payload)
+
+        bad_vectors = (
+            np.array([float("nan"), 1.0, 0.0, 0.0], dtype=float),
+            np.array([float("inf"), 1.0, 0.0, 0.0], dtype=float),
+            np.array([float("-inf"), 1.0, 0.0, 0.0], dtype=float),
+            np.array([True, False, True, False], dtype=bool),
+            [True, 0.5, 0.5, 0.5],
+        )
+        for vec in bad_vectors:
+            with self.subTest(fn="l2_normalize", vec=vec):
+                with self.assertRaises(ValueError):
+                    l2_normalize(vec)
+
+    def test_decision_engine_rejects_non_finite_and_bool_and_preserves_weights_atomically(self):
+        engine = CausalDecisionEngine()
+        bad_scalars = (float("nan"), float("inf"), float("-inf"), True, False)
+
+        for bad in bad_scalars:
+            with self.subTest(fn="estimate_probabilities_cpu", bad=bad):
+                with self.assertRaises(ValueError):
+                    engine.estimate_probabilities(bad, 20.0)
+            with self.subTest(fn="estimate_probabilities_latency", bad=bad):
+                with self.assertRaises(ValueError):
+                    engine.estimate_probabilities(50.0, bad)
+            with self.subTest(fn="evaluate_decisions_cpu", bad=bad):
+                with self.assertRaises(ValueError):
+                    engine.evaluate_decisions(bad, 20.0)
+            with self.subTest(fn="evaluate_decisions_latency", bad=bad):
+                with self.assertRaises(ValueError):
+                    engine.evaluate_decisions(50.0, bad)
+
+        def _weight_bits(eng: CausalDecisionEngine) -> tuple[bytes, bytes, bytes]:
+            return (
+                struct.pack("!d", eng.cpu_weight),
+                struct.pack("!d", eng.latency_weight),
+                struct.pack("!d", eng.bias),
+            )
+
+        before_bits = _weight_bits(engine)
+        valid_samples = [(20.0, 25.0, False), (90.0, 400.0, True)]
+
+        for bad_lr in (0.0, -0.1, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(fn="calibrate_bad_lr", bad_lr=bad_lr):
+                with self.assertRaises(ValueError):
+                    engine.calibrate(valid_samples, lr=bad_lr, epochs=5)
+                self.assertEqual(_weight_bits(engine), before_bits)
+
+        bad_sample_batches = [
+            [(float("nan"), 10.0, True), (50.0, 20.0, False)],
+            [(50.0, float("inf"), True), (20.0, 10.0, False)],
+            [(50.0, float("-inf"), False), (20.0, 10.0, False)],
+            [(True, 10.0, True), (50.0, 20.0, False)],
+            [(50.0, False, True), (50.0, 20.0, False)],
+            [(50.0, 20.0, float("nan")), (20.0, 10.0, False)],
+            [(50.0, 20.0, float("inf")), (20.0, 10.0, False)],
+            [{"cpu_usage": float("nan"), "network_latency": 10.0, "saturated": True}],
+            [{"cpu_usage": 50.0, "network_latency": True, "saturated": False}],
+            [{"cpu_usage": 50.0, "network_latency": 20.0, "saturated": float("nan")}],
+        ]
+        for batch in bad_sample_batches:
+            with self.subTest(fn="calibrate_bad_samples", batch=batch):
+                with self.assertRaises(ValueError):
+                    engine.calibrate(batch, lr=0.05, epochs=5)
+                self.assertEqual(_weight_bits(engine), before_bits)
+
+        # Overflow during gradient update must also roll back atomically.
+        with self.subTest(fn="calibrate_overflow_rollback"):
+            with self.assertRaises(ValueError):
+                engine.calibrate([(1e308, 1e308, False)], lr=1e10, epochs=2)
+            self.assertEqual(_weight_bits(engine), before_bits)
+
+    def test_planning_preconditions_and_utilities_fail_closed_under_non_finite_inputs(self):
+        bad_scalars = (float("nan"), float("inf"), float("-inf"), True, False)
+
+        for bad in bad_scalars:
+            with self.subTest(fn="_critical_purge_precondition_cpu", bad=bad):
+                self.assertFalse(
+                    _critical_purge_precondition(
+                        {
+                            "anchor": "CRITICAL_STRESS",
+                            "telemetry": {"cpu_usage": bad, "network_latency": 10.0},
+                        }
+                    )
+                )
+            with self.subTest(fn="_critical_purge_precondition_latency", bad=bad):
+                self.assertFalse(
+                    _critical_purge_precondition(
+                        {
+                            "anchor": "CRITICAL_STRESS",
+                            "telemetry": {"cpu_usage": 95.0, "network_latency": bad},
+                        }
+                    )
+                )
+            with self.subTest(fn="_optimize_congestion_precondition_cpu", bad=bad):
+                self.assertFalse(
+                    _optimize_congestion_precondition(
+                        {
+                            "anchor": "NOMINAL_ACTIVE",
+                            "telemetry": {"cpu_usage": bad, "network_latency": 10.0},
+                        }
+                    )
+                )
+            with self.subTest(fn="_optimize_congestion_precondition_latency", bad=bad):
+                self.assertFalse(
+                    _optimize_congestion_precondition(
+                        {
+                            "anchor": "NOMINAL_ACTIVE",
+                            "telemetry": {"cpu_usage": 30.0, "network_latency": bad},
+                        }
+                    )
+                )
+
+        for bad in bad_scalars:
+            receipts = [{"action": "SCALE_UP_RESOURCES", "outcome": "APPROVED", "reward": bad}]
+            with self.subTest(fn="compute_receipt_utility_adjustment_reward", bad=bad):
+                with self.assertRaises(ValueError):
+                    compute_receipt_utility_adjustment("SCALE_UP_RESOURCES", receipts)
+            with self.subTest(fn="compute_receipt_utility_adjustment_weight", bad=bad):
+                with self.assertRaises(ValueError):
+                    compute_receipt_utility_adjustment(
+                        "SCALE_UP_RESOURCES",
+                        [{"action": "SCALE_UP_RESOURCES", "outcome": "APPROVED", "reward": 0.5}],
+                        weight=bad,
+                    )
+
+        core = PlanningCore()
+        for bad_latent in (
+            np.array([float("nan"), 0.5], dtype=float),
+            np.array([float("inf"), 0.5], dtype=float),
+            np.array([float("-inf"), 0.5], dtype=float),
+            np.array([True, False], dtype=bool),
+            [True, 0.5],
+        ):
+            with self.subTest(fn="generate_plans_bad_latent", bad_latent=bad_latent):
+                with self.assertRaises(ValueError):
+                    core.generate_plans("CRITICAL_STRESS", bad_latent, horizon=2)
+
+        for bad_discount in bad_scalars:
+            with self.subTest(fn="generate_plans_bad_discount", bad_discount=bad_discount):
+                with self.assertRaises(ValueError):
+                    core.generate_plans(
+                        "CRITICAL_STRESS",
+                        np.array([0.7, 0.7], dtype=float),
+                        horizon=2,
+                        discount=bad_discount,
+                    )
+
+        class _NanTransitionModel:
+            def predict(self, latent, action_embedding=None):
+                return np.array([float("nan"), float("nan")], dtype=float)
+
+        with self.subTest(fn="generate_plans_nan_rollout_transition"):
+            with self.assertRaises(ValueError):
+                core.generate_plans(
+                    "CRITICAL_STRESS",
+                    np.array([0.7, 0.7], dtype=float),
+                    horizon=2,
+                    transition_model=_NanTransitionModel(),
+                )
+
+        nan_pool = {
+            "CRITICAL_STRESS": [
+                {"name": "TRIGGER_AGRESSIVE_PURGE", "utility_matrix": [float("nan"), -50.0]},
+                {"name": "SCALE_UP_RESOURCES", "utility_matrix": [90.0, -10.0]},
+            ]
+        }
+        with self.subTest(fn="generate_plans_nan_utility_matrix"):
+            with self.assertRaises(ValueError):
+                PlanningCore(actions_pool=nan_pool).generate_plans(
+                    "CRITICAL_STRESS", np.array([0.7, 0.7], dtype=float), horizon=1
+                )
+
+    def test_ethics_vetoes_out_of_range_and_non_finite_saturation_probabilities(self):
+        ethics = EthicsModule()
+        out_of_range = (-1.0, -0.001, 1.001, 2.0)
+
+        for p_sat in out_of_range:
+            with self.subTest(fn="evaluate_purge_out_of_range", p_sat=p_sat):
+                res = ethics.evaluate("TRIGGER_AGRESSIVE_PURGE", "CRITICAL_STRESS", p_sat)
+                self.assertEqual(res["verdict"], "VETO")
+                self.assertIn("saturation probability out of [0, 1] range", res["reasons"])
+                self.assertTrue(math.isfinite(res["value_score"]))
+
+            with self.subTest(fn="evaluate_nominal_out_of_range", p_sat=p_sat):
+                res = ethics.evaluate("MAINTAIN_STEADY_STATE", "NOMINAL_ACTIVE", p_sat)
+                self.assertEqual(res["verdict"], "VETO")
+                self.assertIn("saturation probability out of [0, 1] range", res["reasons"])
+
+            with self.subTest(fn="evaluate_action_chain_out_of_range", p_sat=p_sat):
+                chain_res = ethics.evaluate_action_chain(
+                    ["MAINTAIN_STEADY_STATE", "COLLECT_METRICS"],
+                    "NOMINAL_ACTIVE",
+                    p_sat,
+                )
+                self.assertEqual(chain_res["verdict"], "VETO")
+                self.assertIn("saturation probability out of [0, 1] range", chain_res["reasons"])
+
+        for bad_sat in (float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(fn="evaluate_non_finite", bad_sat=bad_sat):
+                res = ethics.evaluate("MAINTAIN_STEADY_STATE", "NOMINAL_ACTIVE", bad_sat)
+                self.assertEqual(res["verdict"], "VETO")
+                self.assertIn("non-finite saturation probability", res["reasons"])
+
+            with self.subTest(fn="evaluate_action_chain_non_finite", bad_sat=bad_sat):
+                chain_res = ethics.evaluate_action_chain(
+                    ["MAINTAIN_STEADY_STATE"], "NOMINAL_ACTIVE", bad_sat
+                )
+                self.assertEqual(chain_res["verdict"], "VETO")
+                self.assertIn("non-finite saturation probability", chain_res["reasons"])
+
+    def test_hierarchical_planner_rejects_non_finite_and_bool_scalars_fail_closed(self):
+        planner = HierarchicalPlanner()
+        latent = np.array([0.7, 0.7], dtype=float)
+        valid_bonuses = {
+            "SCALE_UP_RESOURCES": 0.05,
+            "SHED_LIGHT_LOAD": 0.04,
+            "TRIGGER_AGRESSIVE_PURGE": 0.03,
+        }
+        bad_scalars = (float("nan"), float("inf"), float("-inf"), True, False)
+
+        for bad in bad_scalars:
+            with self.subTest(param="alpha", bad=bad):
+                with self.assertRaises(ValueError):
+                    planner.plan(
+                        "VIABILITY",
+                        "CRITICAL_STRESS",
+                        CRITICAL,
+                        latent,
+                        valid_bonuses,
+                        alpha=bad,
+                        horizon=2,
+                    )
+
+            with self.subTest(param="discount", bad=bad):
+                with self.assertRaises(ValueError):
+                    planner.plan(
+                        "VIABILITY",
+                        "CRITICAL_STRESS",
+                        CRITICAL,
+                        latent,
+                        valid_bonuses,
+                        alpha=1.0,
+                        horizon=2,
+                        discount=bad,
+                    )
+
+            with self.subTest(param="curiosity_bonus", bad=bad):
+                with self.assertRaises(ValueError):
+                    planner.plan(
+                        "VIABILITY",
+                        "CRITICAL_STRESS",
+                        CRITICAL,
+                        latent,
+                        {"SHED_LIGHT_LOAD": bad},
+                        alpha=1.0,
+                        horizon=1,
+                    )
+
+            with self.subTest(param="social_action_bias", bad=bad):
+                with self.assertRaises(ValueError):
+                    planner.plan(
+                        "VIABILITY",
+                        "CRITICAL_STRESS",
+                        CRITICAL,
+                        latent,
+                        valid_bonuses,
+                        alpha=1.0,
+                        horizon=1,
+                        social_context={"action_bias": {"SHED_LIGHT_LOAD": bad}},
+                    )
+
+            with self.subTest(param="action_penalties", bad=bad):
+                with self.assertRaises(ValueError):
+                    planner.plan(
+                        "VIABILITY",
+                        "CRITICAL_STRESS",
+                        CRITICAL,
+                        latent,
+                        valid_bonuses,
+                        alpha=1.0,
+                        horizon=1,
+                        action_penalties={"SHED_LIGHT_LOAD": bad},
+                    )
+
+            with self.subTest(fn="_summarize_recalled", bad=bad):
+                with self.assertRaises(ValueError):
+                    planner._summarize_recalled(
+                        [{"action": "SHED_LIGHT_LOAD", "outcome": "APPROVED", "reward": bad}]
+                    )
+
+            with self.subTest(fn="_rollout_continuation_saturation", bad=bad):
+                with self.assertRaises(ValueError):
+                    planner._rollout_continuation(CRITICAL, bad, horizon=2, discount=0.85)
+
+            with self.subTest(fn="_rollout_continuation_discount", bad=bad):
+                with self.assertRaises(ValueError):
+                    planner._rollout_continuation(CRITICAL, 0.8, horizon=2, discount=bad)
 
 
 if __name__ == "__main__":

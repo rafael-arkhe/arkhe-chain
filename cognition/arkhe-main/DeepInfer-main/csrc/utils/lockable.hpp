@@ -1,39 +1,59 @@
 #pragma once
 
-#include <errno.h>
-#include <pthread.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
+#include <chrono>
+#include <mutex>
 
 #include <torch/extension.h>
 
 namespace deepinfer {
 
 class Lockable {
-protected:
-    void lock_() {
-        TORCH_CHECK(PyGILState_Check() == 0, "调用本函数时禁止持有 GIL 以避免死锁!");
-        if (pthread_mutex_trylock(&mutex_) == 0) { // 快速路径
-            return;
-        }
-        struct timespec deadline;
-        TORCH_CHECK(clock_gettime(CLOCK_MONOTONIC, &deadline) == 0, "clock_gettime failed: ", strerror(errno));
-        deadline.tv_sec += 20;
-        int ret = pthread_mutex_clocklock(&mutex_, CLOCK_MONOTONIC, &deadline);
-        TORCH_CHECK(ret == 0, "failed to lock mutex: ", strerror(ret));
-    }
-    int unlock_nothrow_() noexcept {
-        return pthread_mutex_unlock(&mutex_);
-    }
-    void unlock_() {
-        int ret = unlock_nothrow_();
-        TORCH_CHECK(ret == 0, "failed to unlock mutex: ", strerror(ret));
+public:
+    static constexpr std::chrono::milliseconds kDefaultLockTimeout{20000};
+
+    explicit Lockable(std::chrono::milliseconds lock_timeout = kDefaultLockTimeout)
+        : lock_timeout_(lock_timeout) {
+        TORCH_CHECK(lock_timeout_ >= std::chrono::milliseconds::zero(),
+            "FAIL_CLOSED: lock_timeout negativo em Lockable: ", lock_timeout_.count());
     }
 
+    Lockable(const Lockable &) = delete;
+    Lockable &operator=(const Lockable &) = delete;
+    Lockable(Lockable &&) = delete;
+    Lockable &operator=(Lockable &&) = delete;
+
+    void set_lock_timeout(std::chrono::milliseconds timeout) {
+        TORCH_CHECK(timeout >= std::chrono::milliseconds::zero(),
+            "FAIL_CLOSED: lock_timeout negativo em Lockable: ", timeout.count());
+        lock_timeout_ = timeout;
+    }
+
+    std::chrono::milliseconds lock_timeout() const noexcept { return lock_timeout_; }
+
+protected:
+    std::unique_lock<std::timed_mutex> acquire_lock_(std::chrono::milliseconds timeout) {
+        TORCH_CHECK(PyGILState_Check() == 0,
+            "FAIL_CLOSED: proibido adquirir mutex enquanto o GIL estiver retido para evitar deadlock");
+        std::unique_lock<std::timed_mutex> guard(mutex_, std::defer_lock);
+        if (!guard.try_lock()) { // caminho rápido sem contenção
+            TORCH_CHECK(guard.try_lock_for(timeout),
+                "FAIL_CLOSED: timeout ao adquirir std::timed_mutex apos ", timeout.count(), " ms");
+        }
+        return guard;
+    }
+
+    std::unique_lock<std::timed_mutex> acquire_lock_() { return acquire_lock_(lock_timeout_); }
+
+    void lock_() {
+        auto guard = acquire_lock_();
+        guard.release();
+    }
+
+    void unlock_() noexcept { mutex_.unlock(); }
+
 private:
-    pthread_mutex_t mutex_ = PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP;
+    std::timed_mutex mutex_;
+    std::chrono::milliseconds lock_timeout_{kDefaultLockTimeout};
 };
 
 } // namespace deepinfer

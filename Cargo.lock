@@ -459,6 +459,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-health",
  "arkhe-observability",
+ "arkhe-supervisor",
  "arkhe-telemetry",
  "arkhe-verify-core",
  "async-trait",
@@ -469,7 +470,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "rcgen",
+ "rcgen 0.14.12",
  "reqwest 0.12.28",
  "rustls",
  "rustls-pemfile",
@@ -542,6 +543,7 @@ dependencies = [
  "arkhe-ollama",
  "arkhe-rag",
  "arkhe-runtime",
+ "arkhe-sql",
  "arkhe-supervisor",
  "arkhe-telemetry",
  "arkhe-verify-core",
@@ -653,6 +655,7 @@ dependencies = [
  "arkhe-state",
  "arkhe-supervisor",
  "arkhe-telemetry",
+ "arkhe-warden",
  "async-trait",
  "blake3",
  "clap",
@@ -1091,6 +1094,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "sha3",
 ]
 
 [[package]]
@@ -1120,6 +1124,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower 0.5.3",
+ "tracing",
 ]
 
 [[package]]
@@ -1233,6 +1238,7 @@ dependencies = [
  "arkhe-safety-protocol",
  "arkhe-safety-transport",
  "arkhe-verify-core",
+ "arkhe-warden",
  "async-trait",
  "base64 0.22.1",
  "blake3",
@@ -1242,6 +1248,7 @@ dependencies = [
  "libc",
  "rusqlite",
  "serde",
+ "serde_jcs",
  "serde_json",
  "sha2 0.10.9",
  "sha3",
@@ -1309,7 +1316,6 @@ dependencies = [
  "ed25519-dalek",
  "serde",
  "serde_json",
- "unicode-normalization",
 ]
 
 [[package]]
@@ -1629,20 +1635,26 @@ dependencies = [
  "arkhe-core",
  "arkhe-openclaw",
  "arkhe-telemetry",
+ "async-trait",
  "bao",
  "bech32",
  "blake3",
+ "chacha20poly1305",
  "ed25519-dalek",
  "futures-util",
+ "getrandom 0.2.17",
  "hex",
  "hkdf 0.12.4",
  "k256",
  "nostr",
  "opentelemetry",
  "opentelemetry_sdk",
+ "rand 0.8.8",
  "reqwest 0.12.28",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
@@ -1651,6 +1663,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber 0.3.23",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -1665,6 +1678,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "unicode-normalization",
  "zeroize",
 ]
 
@@ -1733,6 +1747,7 @@ dependencies = [
  "arkhe-cognition-sdk",
  "arkhe-metacognition",
  "arkhe-perception-posix",
+ "libc",
  "llguidance",
  "serde",
  "serde_json",
@@ -1913,7 +1928,9 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
  "hex",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "wasm-bindgen",
 ]
 
@@ -1952,6 +1969,7 @@ dependencies = [
  "arkhe-platform",
  "arkhe-pqc-core",
  "arkhe-runtime-client",
+ "arkhe-sql",
  "arkhe-telemetry",
  "arkhe-verify-core",
  "arkhe-verify-primitives",
@@ -2101,7 +2119,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
- "rcgen",
+ "rcgen 0.14.12",
  "reqwest 0.12.28",
  "rustls",
  "serde",
@@ -2209,7 +2227,7 @@ dependencies = [
  "hex",
  "libc",
  "metrics",
- "rcgen",
+ "rcgen 0.14.12",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2386,6 +2404,7 @@ name = "arkhe-sql-migrate"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arkhe-sql",
  "clap",
  "hex",
  "serde",
@@ -2399,6 +2418,7 @@ dependencies = [
 name = "arkhe-state"
 version = "0.1.0"
 dependencies = [
+ "arkhe-sql",
  "blake3",
  "serde",
  "serde_json",
@@ -2644,6 +2664,24 @@ dependencies = [
  "hex",
  "serde_json",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "arkhe-warden"
+version = "0.1.0"
+dependencies = [
+ "arkhe-safety-protocol",
+ "arkhe-safety-transport",
+ "arkhe-telemetry",
+ "async-trait",
+ "clap",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -5200,6 +5238,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
+name = "fastbloom"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef975e30683b2d965054bb0a836f8973857c4ebf6acf274fe46617cd285060d8"
+dependencies = [
+ "foldhash 0.2.0",
+ "libm",
+ "portable-atomic",
+ "siphasher",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5492,6 +5542,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "futures-rustls"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8f2f12607f92c69b12ed746fabf9ca4f5c482cba46679c1a75b874ed7c26adb"
+dependencies = [
+ "futures-io",
+ "rustls",
+ "rustls-pki-types",
+]
+
+[[package]]
 name = "futures-sink"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5625,11 +5686,13 @@ dependencies = [
  "arkhe-crypto",
  "arkhe-governance-journal",
  "arkhe-health",
+ "arkhe-heartbeat-bridge",
  "arkhe-metacognition",
  "arkhe-observability",
  "arkhe-openclaw",
  "arkhe-p2p-core",
  "arkhe-telemetry",
+ "arkhe-warden",
  "arkhe-zkvm-prover",
  "async-trait",
  "blake3",
@@ -6045,6 +6108,12 @@ name = "hmac-sha256"
 version = "1.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85cee263a262c89b17538eb1e14bda909041bd04697952806b2e5511afa42fc6"
+
+[[package]]
+name = "httlib-huffman"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a9fcbcc408c5526c3ab80d534e5c86e7967c1fb7aa0a8c76abd1edc27deb877"
 
 [[package]]
 name = "http"
@@ -6974,6 +7043,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libp2p-autonat"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fab5e25c49a7d48dac83d95d8f3bac0a290d8a5df717012f6e34ce9886396c0b"
+dependencies = [
+ "async-trait",
+ "asynchronous-codec",
+ "either",
+ "futures",
+ "futures-bounded",
+ "futures-timer",
+ "libp2p-core",
+ "libp2p-identity",
+ "libp2p-request-response",
+ "libp2p-swarm",
+ "quick-protobuf",
+ "quick-protobuf-codec",
+ "rand 0.8.8",
+ "rand_core 0.6.4",
+ "thiserror 2.0.21",
+ "tracing",
+ "web-time",
+]
+
+[[package]]
 name = "libp2p-connection-limits"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7007,6 +7101,49 @@ dependencies = [
  "tracing",
  "unsigned-varint 0.8.0",
  "web-time",
+]
+
+[[package]]
+name = "libp2p-dcutr"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b4107305e12158af3e66960b6181789c547394c9c9a8696f721521602bfc73a"
+dependencies = [
+ "asynchronous-codec",
+ "either",
+ "futures",
+ "futures-bounded",
+ "futures-timer",
+ "hashlink 0.10.0",
+ "libp2p-core",
+ "libp2p-identity",
+ "libp2p-swarm",
+ "quick-protobuf",
+ "quick-protobuf-codec",
+ "thiserror 2.0.21",
+ "tracing",
+ "web-time",
+]
+
+[[package]]
+name = "libp2p-identify"
+version = "0.47.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ab792a8b68fdef443a62155b01970c81c3aadab5e659621b063ef252a8e65e8"
+dependencies = [
+ "asynchronous-codec",
+ "either",
+ "futures",
+ "futures-bounded",
+ "futures-timer",
+ "libp2p-core",
+ "libp2p-identity",
+ "libp2p-swarm",
+ "quick-protobuf",
+ "quick-protobuf-codec",
+ "smallvec",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -7048,6 +7185,53 @@ dependencies = [
  "tracing",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "libp2p-quic"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9dcc597d70bf7f6f30cbe07081802c836184e48416e89e9ce73a0ba2c56a319e"
+dependencies = [
+ "futures",
+ "futures-timer",
+ "if-watch",
+ "libp2p-core",
+ "libp2p-identity",
+ "libp2p-tls",
+ "quinn",
+ "quinn-proto",
+ "rand 0.8.8",
+ "ring",
+ "rustls",
+ "socket2 0.5.10",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "libp2p-relay"
+version = "0.21.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8b9b0392ed623243ad298326b9f806d51191829ac7585cc825c54c6c67b04d9"
+dependencies = [
+ "asynchronous-codec",
+ "bytes",
+ "either",
+ "futures",
+ "futures-bounded",
+ "futures-timer",
+ "libp2p-core",
+ "libp2p-identity",
+ "libp2p-swarm",
+ "quick-protobuf",
+ "quick-protobuf-codec",
+ "rand 0.8.8",
+ "static_assertions",
+ "thiserror 2.0.21",
+ "tracing",
+ "web-time",
 ]
 
 [[package]]
@@ -7116,6 +7300,25 @@ dependencies = [
  "socket2 0.6.7",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "libp2p-tls"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96ff65a82e35375cbc31ebb99cacbbf28cb6c4fefe26bf13756ddcf708d40080"
+dependencies = [
+ "futures",
+ "futures-rustls",
+ "libp2p-core",
+ "libp2p-identity",
+ "rcgen 0.13.2",
+ "ring",
+ "rustls",
+ "rustls-webpki 0.103.17",
+ "thiserror 2.0.21",
+ "x509-parser 0.17.0",
+ "yasna 0.5.2",
 ]
 
 [[package]]
@@ -8021,6 +8224,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "octets"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d59d30d3ad7f7e1c9a66e51c9cb71ae1c794b28ffe7053fd785defb0d180069"
+
+[[package]]
 name = "oid-registry"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8060,9 +8269,13 @@ dependencies = [
  "arkhe-crypto",
  "arkhe-health",
  "arkhe-inference-router",
+ "arkhe-kya-experimental",
+ "arkhe-kya-primitives",
+ "arkhe-kya-status",
  "arkhe-observability",
  "arkhe-omninode-client",
  "arkhe-openclaw",
+ "arkhe-p2p",
  "arkhe-p2p-core",
  "arkhe-p2p-guard",
  "arkhe-spice",
@@ -8070,25 +8283,38 @@ dependencies = [
  "arkhe-telemetry",
  "arkhe-zkvm-prover",
  "async-trait",
+ "base64 0.22.1",
+ "bs58",
  "ed25519-dalek",
+ "flate2",
  "futures",
  "hex",
+ "libp2p-autonat",
  "libp2p-connection-limits",
  "libp2p-core",
+ "libp2p-dcutr",
+ "libp2p-identify",
  "libp2p-identity",
  "libp2p-noise",
+ "libp2p-quic",
+ "libp2p-relay",
  "libp2p-request-response",
  "libp2p-swarm",
  "libp2p-tcp",
  "libp2p-yamux",
  "opentelemetry",
  "rand 0.8.8",
+ "rcgen 0.14.12",
  "rusqlite",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "wtransport",
 ]
 
 [[package]]
@@ -9167,6 +9393,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-protobuf-codec"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15a0580ab32b169745d7a39db2ba969226ca16738931be152a3209b409de2474"
+dependencies = [
+ "asynchronous-codec",
+ "bytes",
+ "quick-protobuf",
+ "thiserror 1.0.69",
+ "unsigned-varint 0.8.0",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9174,6 +9413,7 @@ checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
 dependencies = [
  "bytes",
  "cfg_aliases",
+ "futures-io",
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",
@@ -9194,6 +9434,7 @@ checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "aws-lc-rs",
  "bytes",
+ "fastbloom",
  "getrandom 0.4.4",
  "lru-slab",
  "rand 0.10.5",
@@ -9420,6 +9661,19 @@ dependencies = [
 
 [[package]]
 name = "rcgen"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
+dependencies = [
+ "pem 3.0.6",
+ "ring",
+ "rustls-pki-types",
+ "time",
+ "yasna 0.5.2",
+]
+
+[[package]]
+name = "rcgen"
 version = "0.14.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
@@ -9429,7 +9683,7 @@ dependencies = [
  "rustls-pki-types",
  "time",
  "x509-parser 0.18.1",
- "yasna",
+ "yasna 0.6.0",
 ]
 
 [[package]]
@@ -13341,6 +13595,42 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
+name = "wtransport"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4273ce3157a3262a68665f8d3f20a0ac0c5b8a69ffd67f05ae986832ebec036"
+dependencies = [
+ "bytes",
+ "pem 3.0.6",
+ "quinn",
+ "rcgen 0.14.12",
+ "rustls",
+ "rustls-native-certs 0.8.5",
+ "rustls-pki-types",
+ "sha2 0.11.3",
+ "socket2 0.6.7",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tracing",
+ "url",
+ "wtransport-proto",
+ "x509-parser 0.18.1",
+]
+
+[[package]]
+name = "wtransport-proto"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aad9059572c7dbd6901ccef37f3b7321678cd708dcf58a64b1921dbeab7bfede"
+dependencies = [
+ "httlib-huffman",
+ "octets",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
 name = "wyz"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13413,6 +13703,23 @@ dependencies = [
  "oid-registry 0.7.1",
  "rusticata-macros",
  "thiserror 1.0.69",
+ "time",
+]
+
+[[package]]
+name = "x509-parser"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4569f339c0c402346d4a75a9e39cf8dad310e287eef1ff56d4c68e5067f53460"
+dependencies = [
+ "asn1-rs 0.7.2",
+ "data-encoding",
+ "der-parser 10.0.0",
+ "lazy_static",
+ "nom",
+ "oid-registry 0.8.1",
+ "rusticata-macros",
+ "thiserror 2.0.21",
  "time",
 ]
 
@@ -13492,6 +13799,15 @@ dependencies = [
  "rand 0.9.5",
  "static_assertions",
  "web-time",
+]
+
+[[package]]
+name = "yasna"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
+dependencies = [
+ "time",
 ]
 
 [[package]]

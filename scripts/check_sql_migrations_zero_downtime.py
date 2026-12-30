@@ -7,17 +7,19 @@ Bloqueia novas migrações em ``apps/arkhe-ask/migrations/``,
 ``packaging/core/deploy/cloud/migrations/`` e
 ``evidence/aaca-evidence-api/migrations/`` que contenham operações bloqueantes em PostgreSQL:
 
-1. ``MISSING_LOCK_TIMEOUT``: DDL sem ``SET [LOCAL|SESSION] lock_timeout`` ou ``set_config('lock_timeout', ...)``;
+1. ``MISSING_LOCK_TIMEOUT``: DDL sem ``SET [LOCAL|SESSION] lock_timeout`` ou ``set_config('lock_timeout', ...)`` ativo com valor estritamente positivo (``> 0ms``) antes da sentença;
 2. ``NON_CONCURRENT_INDEX``: ``CREATE [UNIQUE] INDEX`` sem ``CONCURRENTLY``;
 3. ``NON_CONCURRENT_DROP_INDEX``: ``DROP INDEX`` sem ``CONCURRENTLY``;
 4. ``BLOCKING_ADD_CONSTRAINT``: ``ALTER TABLE ... ADD CONSTRAINT`` sem ``NOT VALID``;
 5. ``UNSAFE_ADD_NOT_NULL``: ``ALTER TABLE ... ADD COLUMN ... NOT NULL`` sem ``DEFAULT``;
 6. ``BLOCKING_SET_NOT_NULL``: ``ALTER TABLE ... ALTER [COLUMN] ... SET NOT NULL``;
 7. ``BLOCKING_ALTER_COLUMN_TYPE``: ``ALTER TABLE ... ALTER [COLUMN] ... [SET DATA] TYPE``;
-8. ``UNPAGINATED_UPDATE``: ``UPDATE``/``DELETE`` de nível superior sem paginação (``LIMIT``/lote por ``ctid``);
-9. ``DUPLICATE_INDEX_DEFINITION``: ``CREATE [UNIQUE] INDEX`` redeclarando nome de índice já ativo na mesma migração ou em migração anterior sem ``DROP INDEX`` intermediário;
-10. ``UNKNOWN_ALLOW_PRAGMA``: diretiva ``-- zero-downtime-allow: <TOKEN>`` fora do enum fechado ``KNOWN_RULES`` / ``LEGACY_RULE_ALIASES``;
-11. ``MISSING_MIGRATIONS_DIR``: diretório configurado em ``--migrations-dir`` ausente ou inacessível.
+8. ``UNSAFE_DROP_COLUMN``: ``ALTER TABLE ... DROP [COLUMN] [IF EXISTS]`` sem guarda explícita de fase *contract* do ciclo *expand-and-contract* (exige ``-- zero-downtime-allow: UNSAFE_DROP_COLUMN (<justificativa com referência à fase contract/expand>)``);
+9. ``UNPAGINATED_UPDATE``: ``UPDATE``/``DELETE`` de nível superior sem paginação (``LIMIT``/lote por ``ctid``);
+10. ``DUPLICATE_INDEX_DEFINITION``: ``CREATE [UNIQUE] INDEX`` redeclarando nome de índice já ativo na mesma migração ou em migração anterior sem ``DROP INDEX`` intermediário;
+11. ``UNKNOWN_ALLOW_PRAGMA``: diretiva ``-- zero-downtime-allow: <TOKEN>`` fora do enum fechado ``KNOWN_RULES`` / ``LEGACY_RULE_ALIASES``;
+12. ``MISSING_MIGRATIONS_DIR``: diretório configurado em ``--migrations-dir`` ausente ou inacessível;
+13. ``UUID_V4_DEFAULT``: ``DEFAULT gen_random_uuid()`` ou ``DEFAULT uuid_generate_v4()`` em novas migrações (use ``arkhe_uuidv7()`` para evitar fragmentação B-Tree).
 
 Migrações históricas imutáveis já seladas antes da introdução deste gate são
 isoladas na allowlist congelada (``HISTORICAL_MIGRATIONS_ALLOWLIST`` /
@@ -33,8 +35,11 @@ import sys
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+LockTimeoutScope = Literal["none", "local", "session"]
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = "2"
@@ -47,6 +52,11 @@ DEFAULT_MIGRATION_DIRS: tuple[str, ...] = (
     "integration/arkhe-ritual/migrations",
     "packaging/core/deploy/cloud/migrations",
     "evidence/aaca-evidence-api/migrations",
+)
+DEFAULT_RUST_PERSISTENCE_DIRS: tuple[str, ...] = (
+    "apps/arkhe-ask/src",
+    "apps/arkhe-custody/src",
+    "storage/sql/crates/arkhe-sql/src",
 )
 
 # Allowlist explícita apenas para migrações históricas de apps/arkhe-ask já seladas em config/migrations.lock.json.
@@ -174,10 +184,16 @@ RULE_BLOCKING_ADD_CONSTRAINT = "BLOCKING_ADD_CONSTRAINT"
 RULE_UNSAFE_ADD_NOT_NULL = "UNSAFE_ADD_NOT_NULL"
 RULE_BLOCKING_SET_NOT_NULL = "BLOCKING_SET_NOT_NULL"
 RULE_BLOCKING_ALTER_COLUMN_TYPE = "BLOCKING_ALTER_COLUMN_TYPE"
+RULE_UNSAFE_DROP_COLUMN = "UNSAFE_DROP_COLUMN"
 RULE_UNPAGINATED_UPDATE = "UNPAGINATED_UPDATE"
 RULE_DUPLICATE_INDEX_DEFINITION = "DUPLICATE_INDEX_DEFINITION"
 RULE_UNKNOWN_ALLOW_PRAGMA = "UNKNOWN_ALLOW_PRAGMA"
 RULE_MISSING_MIGRATIONS_DIR = "MISSING_MIGRATIONS_DIR"
+RULE_FINANCIAL_FLOAT_TYPE = "FINANCIAL_FLOAT_TYPE"
+RULE_MV_MISSING_UNIQUE_INDEX = "MV_MISSING_UNIQUE_INDEX"
+RULE_UUID_V4_DEFAULT = "UUID_V4_DEFAULT"
+RULE_RUST_UUID_V4_UNJUSTIFIED = "RUST_UUID_V4_UNJUSTIFIED"
+RULE_MISSING_PERSISTENCE_DIR = "MISSING_PERSISTENCE_DIR"
 
 KNOWN_RULES: frozenset[str] = frozenset(
     {
@@ -188,10 +204,14 @@ KNOWN_RULES: frozenset[str] = frozenset(
         RULE_UNSAFE_ADD_NOT_NULL,
         RULE_BLOCKING_SET_NOT_NULL,
         RULE_BLOCKING_ALTER_COLUMN_TYPE,
+        RULE_UNSAFE_DROP_COLUMN,
         RULE_UNPAGINATED_UPDATE,
         RULE_DUPLICATE_INDEX_DEFINITION,
         RULE_UNKNOWN_ALLOW_PRAGMA,
         RULE_MISSING_MIGRATIONS_DIR,
+        RULE_FINANCIAL_FLOAT_TYPE,
+        RULE_MV_MISSING_UNIQUE_INDEX,
+        RULE_UUID_V4_DEFAULT,
     }
 )
 RULE_ENUM: frozenset[str] = KNOWN_RULES
@@ -201,10 +221,55 @@ LEGACY_RULE_ALIASES: dict[str, str] = {
 }
 
 ALLOW_PRAGMA_RE = re.compile(r"--\s*zero-downtime-allow:\s*([^\s(,;]+)", re.IGNORECASE)
-SET_LOCK_TIMEOUT_RE = re.compile(
-    r"(?:^\s*SET\s+(?:LOCAL\s+|SESSION\s+)?lock_timeout\s*(?:=|TO)\s*|\bset_config\s*\(\s*'lock_timeout'\s*,)",
+DROP_COLUMN_CONTRACT_EVIDENCE_RE = re.compile(r"^\s*\((?P<reason>[^)]+)\)")
+DROP_COLUMN_CONTRACT_MARKER_RE = re.compile(
+    r"\b(?:contract|expand(?:[-_\s]+(?:and[-_\s]+contract|migration|phase|ref))?)\b",
     re.IGNORECASE,
 )
+SET_LOCK_TIMEOUT_RE = re.compile(
+    r"(?:^\s*SET\s+(?:(?:LOCAL|SESSION)\s+)?\"?lock_timeout\"?\s*(?:=|TO)\s*|\b(?:pg_catalog\s*\.\s*)?set_config\s*\(\s*'lock_timeout'\s*,)",
+    re.IGNORECASE,
+)
+SET_LOCK_TIMEOUT_STMT_RE = re.compile(
+    r"^\s*SET\s+(?:(?P<scope>LOCAL|SESSION)\s+)?\"?lock_timeout\"?\s*(?:=|TO)\s*(?P<value>.+?)\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+SET_LOCK_TIMEOUT_INLINE_RE = re.compile(
+    r"\bSET\s+(?:(?P<scope>LOCAL|SESSION)\s+)?\"?lock_timeout\"?\s*(?:=|TO)\s*(?P<value>[^;]+?)\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+SET_CONFIG_LOCK_TIMEOUT_RE = re.compile(
+    r"\b(?:pg_catalog\s*\.\s*)?set_config\s*\(\s*'lock_timeout'\s*,\s*"
+    r"(?P<value>'[^']*'|[^,)]+?)\s*,\s*"
+    r"(?P<is_local>true|false|'true'|'false'|'t'|'f')\s*\)",
+    re.IGNORECASE,
+)
+RESET_LOCK_TIMEOUT_RE = re.compile(
+    r"^\s*RESET\s+(?:\"?lock_timeout\"?|ALL)\b",
+    re.IGNORECASE,
+)
+ROLLBACK_TO_SAVEPOINT_RE = re.compile(
+    r"^\s*ROLLBACK\s+(?:(?:WORK|TRANSACTION)\s+)?TO\b",
+    re.IGNORECASE,
+)
+TRANSACTION_END_RE = re.compile(
+    r"^\s*(?:COMMIT|END|ROLLBACK)(?:\s+(?:WORK|TRANSACTION))?(?:\s+AND\s+(?:NO\s+)?CHAIN)?\s*$",
+    re.IGNORECASE,
+)
+DO_TRANSACTION_END_RE = re.compile(
+    r"^\s*(?:(?:COMMIT|ROLLBACK)(?:\s+(?:WORK|TRANSACTION))?|END\s+(?:WORK|TRANSACTION))(?:\s+AND\s+(?:NO\s+)?CHAIN)?\s*$",
+    re.IGNORECASE,
+)
+LOCK_TIMEOUT_VALUE_RE = re.compile(
+    r"^\s*(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>us|ms|s|min)?\s*$",
+    re.IGNORECASE,
+)
+_LOCK_TIMEOUT_UNIT_MS: dict[str, Decimal] = {
+    "us": Decimal("0.001"),
+    "ms": Decimal("1"),
+    "s": Decimal("1000"),
+    "min": Decimal("60000"),
+}
 DDL_STATEMENT_RE = re.compile(
     r"\b(?:ALTER\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX|CREATE\s+TABLE|DROP\s+TABLE|TRUNCATE)\b",
     re.IGNORECASE,
@@ -232,6 +297,25 @@ DROP_INDEX_RE = re.compile(
     re.IGNORECASE,
 )
 ALTER_TABLE_RE = re.compile(r"^\s*ALTER\s+TABLE\b", re.IGNORECASE)
+ALTER_TABLE_HEADER_RE = re.compile(
+    r"^\s*ALTER\s+TABLE\s+"
+    r"(?:IF\s+EXISTS\s+)?"
+    r"(?:ONLY\s+)?"
+    r"(?:(?:\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)\s*\.\s*)?"
+    r"(?:\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)"
+    r"(?:\s*\*)?\s+",
+    re.IGNORECASE,
+)
+DROP_COLUMN_ACTION_RE = re.compile(
+    r"^DROP\s+"
+    r"(?:"
+    r"COLUMN\s+(?:IF\s+EXISTS\s+)?(?P<col_explicit>\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)"
+    r"|"
+    r"(?!CONSTRAINT\b|DEFAULT\b|NOT\s+NULL\b|EXPRESSION\b|IDENTITY\b)"
+    r"(?:IF\s+EXISTS\s+)?(?P<col_implicit>\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)"
+    r")(?=\s|$)",
+    re.IGNORECASE,
+)
 ADD_CONSTRAINT_RE = re.compile(r"\bADD\s+CONSTRAINT\b", re.IGNORECASE)
 NOT_VALID_RE = re.compile(r"\bNOT\s+VALID\b", re.IGNORECASE)
 ADD_COLUMN_NOT_NULL_RE = re.compile(
@@ -252,12 +336,83 @@ CREATE_ROUTINE_RE = re.compile(
     re.IGNORECASE,
 )
 DO_BLOCK_RE = re.compile(r"^\s*DO\b", re.IGNORECASE)
+DO_EXECUTE_RE = re.compile(r"\bEXECUTE\b(?!\s+(?:FUNCTION|PROCEDURE)\b)", re.IGNORECASE)
+DO_FORMAT_CALL_RE = re.compile(r"^\s*format\s*\(", re.IGNORECASE)
+FORMAT_SPECIFIER_RE = re.compile(r"%(?:\d+\$)?[IsL]")
+PLPGSQL_PREFIX_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\s*<<[A-Za-z_][A-Za-z0-9_]*>>\s*", re.IGNORECASE),
+    re.compile(r"^\s*BEGIN\b\s*", re.IGNORECASE),
+    re.compile(r"^\s*ELSE\b\s*", re.IGNORECASE),
+    re.compile(r"^\s*LOOP\b\s*", re.IGNORECASE),
+    re.compile(r"^\s*EXCEPTION\b\s*", re.IGNORECASE),
+    re.compile(r"^\s*(?:IF|ELSIF|ELSEIF|WHEN)\b[\s\S]*?\bTHEN\b\s*", re.IGNORECASE),
+    re.compile(r"^\s*(?:FOR|FOREACH|WHILE)\b[\s\S]*?\bLOOP\b\s*", re.IGNORECASE),
+)
+INLINE_RESET_LOCK_TIMEOUT_RE = re.compile(
+    r"\bRESET\s+(?:\"?lock_timeout\"?|ALL)\b",
+    re.IGNORECASE,
+)
 TOP_LEVEL_DML_RE = re.compile(
     r"^\s*(?:WITH\b[\s\S]*?\b)?(?:UPDATE\s+(?:ONLY\s+)?[A-Za-z_\"][A-Za-z0-9_.\"]*[\s\S]*?\bSET\b|DELETE\s+FROM\s+[A-Za-z_\"][A-Za-z0-9_.\"]*\b)",
     re.IGNORECASE,
 )
 PAGINATION_GUARD_RE = re.compile(
     r"\b(?:LIMIT\s+\d+|ctid\b|FOR\s+UPDATE\s+SKIP\s+LOCKED|FETCH\s+FIRST\s+\d+\s+ROWS\s+ONLY)\b",
+    re.IGNORECASE,
+)
+CREATE_TABLE_NAME_RE = re.compile(
+    r"^\s*CREATE\s+(?:(?:TEMP(?:ORARY)?|UNLOGGED)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\.\s*)?"
+    r"(?P<name>\"?[A-Za-z_][A-Za-z0-9_]*\"?)\b",
+    re.IGNORECASE,
+)
+ALTER_TABLE_NAME_RE = re.compile(
+    r"^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?"
+    r"(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\.\s*)?"
+    r"(?P<name>\"?[A-Za-z_][A-Za-z0-9_]*\"?)\b",
+    re.IGNORECASE,
+)
+CREATE_MV_NAME_RE = re.compile(
+    r"^\s*CREATE\s+MATERIALIZED\s+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\.\s*)?"
+    r"(?P<name>\"?[A-Za-z_][A-Za-z0-9_]*\"?)\b",
+    re.IGNORECASE,
+)
+CREATE_INDEX_TARGET_RE = re.compile(
+    r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+"
+    r"(?:CONCURRENTLY\s+)?"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?\.)?\"?[A-Za-z_][A-Za-z0-9_]*\"?\s+)?"
+    r"ON\s+(?:ONLY\s+)?"
+    r"(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\.\s*)?"
+    r"(?P<target>\"?[A-Za-z_][A-Za-z0-9_]*\"?)\b",
+    re.IGNORECASE,
+)
+CREATE_UNIQUE_INDEX_TARGET_RE = re.compile(
+    r"\bCREATE\s+UNIQUE\s+INDEX\s+"
+    r"(?:CONCURRENTLY\s+)?"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?\.)?\"?[A-Za-z_][A-Za-z0-9_]*\"?\s+)?"
+    r"ON\s+(?:ONLY\s+)?"
+    r"(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\.\s*)?"
+    r"(?P<target>\"?[A-Za-z_][A-Za-z0-9_]*\"?)\b",
+    re.IGNORECASE,
+)
+FINANCIAL_TABLE_NAME_RE = re.compile(
+    r"(?:billing|revenue|invoice|payout|fee|mrr|subscription|scd2|charge|payment|pricing)",
+    re.IGNORECASE,
+)
+FINANCIAL_FLOAT_TYPE_RE = re.compile(
+    r"\b(?:DOUBLE\s+PRECISION|FLOAT8|FLOAT4|FLOAT|DOUBLE|REAL)\b",
+    re.IGNORECASE,
+)
+UUID_V4_DEFAULT_RE = re.compile(
+    r"\bDEFAULT\s+(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\.\s*)?(?:gen_random_uuid|uuid_generate_v4)\s*\(\s*\)",
+    re.IGNORECASE,
+)
+RUST_UUID_V4_CALL_RE = re.compile(r"\b(?:uuid\s*::\s*)?Uuid\s*::\s*new_v4\s*\(")
+RUST_UUID_V4_ALLOW_RE = re.compile(
+    r"//\s*uuidv4-allow:\s*security-token\s*\(\s*(?P<reason>[^)]+?)\s*\)",
     re.IGNORECASE,
 )
 DOLLAR_TAG_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
@@ -320,6 +475,19 @@ def canonical_json(payload: Any) -> str:
     return json.dumps(_normalize_nfc(payload), indent=2, sort_keys=True, ensure_ascii=False)
 
 
+def _has_valid_drop_column_contract_evidence(trailing_text: str) -> bool:
+    """Exige evidência explícita da fase contract/expand na justificativa do pragma UNSAFE_DROP_COLUMN."""
+    evidence_match = DROP_COLUMN_CONTRACT_EVIDENCE_RE.match(trailing_text)
+    if not evidence_match:
+        return False
+    reason = evidence_match.group("reason").strip()
+    if not DROP_COLUMN_CONTRACT_MARKER_RE.search(reason):
+        return False
+    residual = DROP_COLUMN_CONTRACT_MARKER_RE.sub("", reason)
+    residual_cleaned = re.sub(r"[\s:;,\-./()]+", "", residual)
+    return len(residual_cleaned) >= 4
+
+
 def _parse_allow_pragmas(filename: str, raw_sql: str) -> tuple[set[str], list[LintFinding]]:
     """Extrai e valida pragmas `-- zero-downtime-allow:` contra o enum fechado KNOWN_RULES."""
     allowed: set[str] = set()
@@ -331,6 +499,9 @@ def _parse_allow_pragmas(filename: str, raw_sql: str) -> tuple[set[str], list[Li
             token = unicodedata.normalize("NFC", match.group(1)).upper()
             if token in LEGACY_RULE_ALIASES:
                 allowed.add(LEGACY_RULE_ALIASES[token])
+            elif token == RULE_UNSAFE_DROP_COLUMN:
+                if _has_valid_drop_column_contract_evidence(raw_line[match.end() :]):
+                    allowed.add(token)
             elif token in KNOWN_RULES:
                 allowed.add(token)
             elif token not in valid_tokens:
@@ -456,6 +627,106 @@ def _strip_comments_and_split_statements(sql: str) -> list[Statement]:
     return statements
 
 
+def _mask_string_literals(sql: str) -> str:
+    """Substitui o conteúdo de strings SQL ('...' e $tag$...$tag$) por '' preservando quebras de linha."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append("''")
+            i += 1
+            while i < n:
+                if sql[i] == "'" and i + 1 < n and sql[i + 1] == "'":
+                    i += 2
+                    continue
+                if sql[i] == "'":
+                    i += 1
+                    break
+                if sql[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if ch == "$":
+            match = DOLLAR_TAG_RE.match(sql, i)
+            if match:
+                tag = match.group(0)
+                out.append("''")
+                i += len(tag)
+                end_idx = sql.find(tag, i)
+                if end_idx == -1:
+                    out.append("\n" * sql[i:].count("\n"))
+                    break
+                out.append("\n" * sql[i:end_idx].count("\n"))
+                i = end_idx + len(tag)
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    """Divide cláusulas separadas por vírgula no nível superior (fora de parênteses e aspas duplas)."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_double_quote = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_double_quote:
+            buf.append(ch)
+            if ch == '"' and i + 1 < n and text[i + 1] == '"':
+                buf.append('"')
+                i += 2
+                continue
+            if ch == '"':
+                in_double_quote = False
+            i += 1
+            continue
+        if ch == '"':
+            in_double_quote = True
+            buf.append(ch)
+        elif ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    if buf:
+        parts.append("".join(buf))
+    return parts
+
+
+def _extract_dropped_columns(stmt_text: str) -> list[str]:
+    """Extrai nomes de colunas removidas por `ALTER TABLE ... DROP [COLUMN] [IF EXISTS]`."""
+    masked = _mask_string_literals(stmt_text)
+    header = ALTER_TABLE_HEADER_RE.match(masked)
+    if not header:
+        return []
+    body = masked[header.end() :]
+    dropped: list[str] = []
+    for raw_action in _split_top_level_commas(body):
+        action = raw_action.strip()
+        if not action:
+            continue
+        match = DROP_COLUMN_ACTION_RE.match(action)
+        if match:
+            col = match.group("col_explicit") or match.group("col_implicit")
+            if col:
+                cleaned = col[1:-1].replace('""', '"') if col.startswith('"') else col
+                dropped.append(cleaned)
+    return dropped
+
+
 def _normalize_index_name(raw_name: str) -> str:
     """Normaliza nome de índice PostgreSQL (remove qualificação de schema e aspas)."""
     unqualified = raw_name.strip().split(".")[-1]
@@ -469,6 +740,13 @@ def _extract_created_index_name(stmt_text: str) -> str | None:
     return _normalize_index_name(match.group("name"))
 
 
+def _extract_created_index_target(stmt_text: str) -> str | None:
+    match = CREATE_INDEX_TARGET_RE.search(stmt_text)
+    if not match:
+        return None
+    return _normalize_index_name(match.group("target"))
+
+
 def _extract_dropped_index_names(stmt_text: str) -> list[str]:
     match = DROP_INDEX_RE.search(stmt_text.strip())
     if not match:
@@ -479,6 +757,537 @@ def _extract_dropped_index_names(stmt_text: str) -> list[str]:
         if cleaned:
             names.append(cleaned)
     return names
+
+
+def _parse_lock_timeout_duration_ms(raw_value: str) -> int | None:
+    """Converte literal de duração PostgreSQL em milissegundos positivos (> 0); falha fechado em None."""
+    token = raw_value.strip()
+    if not token:
+        return None
+    if token.startswith("'") or token.endswith("'"):
+        if len(token) < 2 or not (token.startswith("'") and token.endswith("'")):
+            return None
+        token = token[1:-1].strip()
+        if "'" in token:
+            return None
+    if not token or token.upper() == "DEFAULT":
+        return None
+
+    match = LOCK_TIMEOUT_VALUE_RE.match(token)
+    if not match:
+        return None
+
+    unit = (match.group("unit") or "ms").lower()
+    multiplier = _LOCK_TIMEOUT_UNIT_MS.get(unit)
+    if multiplier is None:
+        return None
+
+    try:
+        ms_value = Decimal(match.group("num")) * multiplier
+    except InvalidOperation:
+        return None
+
+    ms_int = int(ms_value)
+    return ms_int if ms_int > 0 else None
+
+
+def _parse_positive_lock_timeout(
+    stmt_text: str,
+    *,
+    allow_inline: bool = False,
+) -> tuple[int, LockTimeoutScope] | None:
+    """Extrai (duração em ms > 0, escopo 'local'|'session') de SET lock_timeout ou set_config."""
+    set_match = (
+        SET_LOCK_TIMEOUT_INLINE_RE.search(stmt_text)
+        if allow_inline
+        else SET_LOCK_TIMEOUT_STMT_RE.match(stmt_text)
+    )
+    if set_match:
+        ms = _parse_lock_timeout_duration_ms(set_match.group("value"))
+        if ms is None:
+            return None
+        raw_scope = (set_match.group("scope") or "SESSION").upper()
+        scope: LockTimeoutScope = "local" if raw_scope == "LOCAL" else "session"
+        return ms, scope
+
+    config_matches = list(SET_CONFIG_LOCK_TIMEOUT_RE.finditer(stmt_text))
+    if config_matches:
+        last_match = config_matches[-1]
+        ms = _parse_lock_timeout_duration_ms(last_match.group("value"))
+        if ms is None:
+            return None
+        is_local_token = last_match.group("is_local").strip().strip("'").lower()
+        scope = "local" if is_local_token in {"true", "t"} else "session"
+        return ms, scope
+
+    return None
+
+
+def _parse_positive_lock_timeout_ms(stmt_text: str) -> int | None:
+    """Extrai duração estritamente positiva (> 0ms) de SET lock_timeout ou set_config('lock_timeout', ...)."""
+    parsed = _parse_positive_lock_timeout(stmt_text)
+    return parsed[0] if parsed is not None else None
+
+
+def _is_transaction_end(stmt_text: str) -> bool:
+    """Retorna True se a sentença encerra uma transação PostgreSQL (exceto ROLLBACK TO SAVEPOINT)."""
+    if ROLLBACK_TO_SAVEPOINT_RE.match(stmt_text):
+        return False
+    return bool(TRANSACTION_END_RE.match(stmt_text))
+
+
+def _is_do_transaction_end(stmt_text: str) -> bool:
+    """Retorna True se a sentença interna de DO $$ encerra transação (COMMIT/ROLLBACK, exceto SAVEPOINT)."""
+    if ROLLBACK_TO_SAVEPOINT_RE.match(stmt_text):
+        return False
+    return bool(DO_TRANSACTION_END_RE.match(stmt_text))
+
+
+def _extract_string_literal_at(text: str, start: int) -> tuple[str, int] | None:
+    """Extrai o conteúdo de um literal SQL ('...' ou $tag$...$tag$) a partir de `start`."""
+    n = len(text)
+    if start >= n:
+        return None
+    if text[start] == "'":
+        buf: list[str] = []
+        i = start + 1
+        while i < n:
+            if text[i] == "'" and i + 1 < n and text[i + 1] == "'":
+                buf.append("'")
+                i += 2
+                continue
+            if text[i] == "'":
+                return "".join(buf), i + 1
+            buf.append(text[i])
+            i += 1
+        return "".join(buf), n
+    if text[start] == "$":
+        match = DOLLAR_TAG_RE.match(text, start)
+        if not match:
+            return None
+        tag = match.group(0)
+        body_start = start + len(tag)
+        end_idx = text.find(tag, body_start)
+        if end_idx == -1:
+            return text[body_start:], n
+        return text[body_start:end_idx], end_idx + len(tag)
+    return None
+
+
+def _extract_do_block_body(stmt_text: str) -> tuple[str, int]:
+    """Extrai o corpo de um bloco `DO $$...$$` (ou `DO '...'`) e seu deslocamento de linha."""
+    i = 0
+    n = len(stmt_text)
+    while i < n:
+        ch = stmt_text[i]
+        if ch == "'":
+            extracted = _extract_string_literal_at(stmt_text, i)
+            if extracted is not None:
+                return extracted[0], stmt_text[: i + 1].count("\n")
+        elif ch == "$":
+            match = DOLLAR_TAG_RE.match(stmt_text, i)
+            if match:
+                tag = match.group(0)
+                body_start = i + len(tag)
+                end_idx = stmt_text.find(tag, body_start)
+                body = stmt_text[body_start:] if end_idx == -1 else stmt_text[body_start:end_idx]
+                return body, stmt_text[:body_start].count("\n")
+        i += 1
+    return stmt_text, 0
+
+
+def _parse_concat_sql_expression(expr: str) -> str | None:
+    """Reconstrói uma expressão SQL concatenada com `||`, preservando literais e marcando partes dinâmicas."""
+    parts: list[str] = []
+    has_literal = False
+    i = 0
+    n = len(expr)
+    depth = 0
+    token_buf: list[str] = []
+
+    def _flush_token() -> None:
+        raw = "".join(token_buf).strip()
+        token_buf.clear()
+        if raw:
+            parts.append(" __dyn__ ")
+
+    while i < n:
+        ch = expr[i]
+        if depth == 0 and (ch == "'" or (ch == "$" and DOLLAR_TAG_RE.match(expr, i))):
+            extracted = _extract_string_literal_at(expr, i)
+            if extracted is not None:
+                _flush_token()
+                parts.append(extracted[0])
+                has_literal = True
+                i = extracted[1]
+                continue
+        if ch == "'" or (ch == "$" and DOLLAR_TAG_RE.match(expr, i)):
+            extracted = _extract_string_literal_at(expr, i)
+            if extracted is not None:
+                token_buf.append(expr[i : extracted[1]])
+                i = extracted[1]
+                continue
+        if ch == "(":
+            depth += 1
+            token_buf.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            if depth == 0:
+                break
+            depth -= 1
+            token_buf.append(ch)
+            i += 1
+            continue
+        if depth == 0 and ch == "|" and i + 1 < n and expr[i + 1] == "|":
+            _flush_token()
+            i += 2
+            continue
+        if depth == 0 and ch.isalpha():
+            kw_match = re.match(r"(?:INTO|USING)\b", expr[i:], re.IGNORECASE)
+            if kw_match and (i == 0 or not (expr[i - 1].isalnum() or expr[i - 1] == "_")):
+                break
+        token_buf.append(ch)
+        i += 1
+
+    _flush_token()
+    if not has_literal:
+        return None
+    return "".join(parts)
+
+
+def _extract_first_call_arg(text: str, open_paren_idx: int) -> str:
+    """Extrai o primeiro argumento de uma chamada SQL `func(arg1, ...)` a partir do `(`."""
+    i = open_paren_idx + 1
+    n = len(text)
+    depth = 0
+    start = i
+    while i < n:
+        ch = text[i]
+        if ch == "'" or (ch == "$" and DOLLAR_TAG_RE.match(text, i)):
+            extracted = _extract_string_literal_at(text, i)
+            if extracted is not None:
+                i = extracted[1]
+                continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                return text[start:i]
+            depth -= 1
+        elif ch == "," and depth == 0:
+            return text[start:i]
+        i += 1
+    return text[start:]
+
+
+def _extract_execute_sql_fragments(stmt_text: str) -> list[str]:
+    """Extrai fragmentos SQL de chamadas `EXECUTE` (literal, `format(...)` ou concatenação `||`)."""
+    fragments: list[str] = []
+    i = 0
+    n = len(stmt_text)
+    while i < n:
+        ch = stmt_text[i]
+        if ch == "'" or (ch == "$" and DOLLAR_TAG_RE.match(stmt_text, i)):
+            extracted = _extract_string_literal_at(stmt_text, i)
+            if extracted is not None:
+                i = extracted[1]
+                continue
+        if ch in ("E", "e") and (
+            i == 0 or not (stmt_text[i - 1].isalnum() or stmt_text[i - 1] == "_")
+        ):
+            exec_match = DO_EXECUTE_RE.match(stmt_text, i)
+            if exec_match:
+                rest = stmt_text[exec_match.end() :]
+                fmt_match = DO_FORMAT_CALL_RE.match(rest)
+                if fmt_match:
+                    first_arg = _extract_first_call_arg(rest, fmt_match.end() - 1)
+                    reconstructed = _parse_concat_sql_expression(first_arg)
+                    if reconstructed:
+                        fragments.append(FORMAT_SPECIFIER_RE.sub("__format_arg__", reconstructed))
+                else:
+                    reconstructed = _parse_concat_sql_expression(rest)
+                    if reconstructed:
+                        fragments.append(reconstructed)
+                break
+        i += 1
+    return fragments
+
+
+def _strip_plpgsql_control_prefix(stmt_text: str) -> str:
+    """Remove prefixos de controle PL/pgSQL (`BEGIN`, `IF ... THEN`, `LOOP`, etc.) do início de uma sentença."""
+    current = stmt_text.strip()
+    while current:
+        for pattern in PLPGSQL_PREFIX_PATTERNS:
+            match = pattern.match(current)
+            if match:
+                current = current[match.end() :].lstrip()
+                break
+        else:
+            break
+    return current
+
+
+def _audit_statement_rules(
+    *,
+    filename: str,
+    line: int,
+    stmt_text: str,
+    allowed: set[str],
+    findings: list[LintFinding],
+    exempt_index_tables: set[str] | None = None,
+    in_do_block: bool = False,
+) -> None:
+    """Audita regras de DDL/DML bloqueantes em uma sentença SQL (nível superior ou interna a `DO $$`)."""
+    masked = _mask_string_literals(stmt_text)
+
+    if (
+        RULE_NON_CONCURRENT_INDEX not in allowed
+        and CREATE_INDEX_RE.search(masked)
+        and not CREATE_INDEX_CONCURRENTLY_RE.search(masked)
+    ):
+        target_table = _extract_created_index_target(masked)
+        if not (exempt_index_tables and target_table and target_table in exempt_index_tables):
+            findings.append(
+                LintFinding(
+                    file=filename,
+                    line=line,
+                    rule=RULE_NON_CONCURRENT_INDEX,
+                    message=(
+                        "CREATE [UNIQUE] INDEX sem CONCURRENTLY adquire SHARE lock e bloqueia "
+                        "escritas; use CREATE [UNIQUE] INDEX CONCURRENTLY."
+                    ),
+                )
+            )
+
+    if (
+        RULE_NON_CONCURRENT_DROP_INDEX not in allowed
+        and DROP_INDEX_STMT_RE.search(masked)
+        and not DROP_INDEX_CONCURRENTLY_RE.search(masked)
+    ):
+        findings.append(
+            LintFinding(
+                file=filename,
+                line=line,
+                rule=RULE_NON_CONCURRENT_DROP_INDEX,
+                message=(
+                    "DROP INDEX sem CONCURRENTLY adquire ACCESS EXCLUSIVE lock e bloqueia "
+                    "leituras/escritas; use DROP INDEX CONCURRENTLY."
+                ),
+            )
+        )
+
+    if (
+        RULE_BLOCKING_ADD_CONSTRAINT not in allowed
+        and ALTER_TABLE_RE.search(masked)
+        and ADD_CONSTRAINT_RE.search(masked)
+        and not NOT_VALID_RE.search(masked)
+    ):
+        findings.append(
+            LintFinding(
+                file=filename,
+                line=line,
+                rule=RULE_BLOCKING_ADD_CONSTRAINT,
+                message=(
+                    "ALTER TABLE ... ADD CONSTRAINT sem NOT VALID exige varredura com "
+                    "ACCESS EXCLUSIVE; adicione NOT VALID e valide em etapa separada."
+                ),
+            )
+        )
+
+    if (
+        RULE_UNSAFE_ADD_NOT_NULL not in allowed
+        and ALTER_TABLE_RE.search(masked)
+        and ADD_COLUMN_NOT_NULL_RE.search(masked)
+    ):
+        for match in ADD_COLUMN_NOT_NULL_RE.finditer(masked):
+            if not DEFAULT_CLAUSE_RE.search(match.group(0)):
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=line,
+                        rule=RULE_UNSAFE_ADD_NOT_NULL,
+                        message=(
+                            "`ADD COLUMN ... NOT NULL` sem `DEFAULT` falha em tabelas não vazias "
+                            "ou exige rewrite; adicione nullable ou com `DEFAULT` seguro."
+                        ),
+                    )
+                )
+
+    if (
+        RULE_BLOCKING_SET_NOT_NULL not in allowed
+        and ALTER_TABLE_RE.search(masked)
+        and SET_NOT_NULL_RE.search(masked)
+    ):
+        findings.append(
+            LintFinding(
+                file=filename,
+                line=line,
+                rule=RULE_BLOCKING_SET_NOT_NULL,
+                message=(
+                    "`ALTER TABLE ... ALTER [COLUMN] ... SET NOT NULL` adquire ACCESS EXCLUSIVE "
+                    "e realiza varredura completa da tabela; use CHECK (...) NOT VALID seguido "
+                    "de VALIDATE CONSTRAINT."
+                ),
+            )
+        )
+
+    if (
+        RULE_BLOCKING_ALTER_COLUMN_TYPE not in allowed
+        and ALTER_TABLE_RE.search(masked)
+        and ALTER_COLUMN_TYPE_RE.search(masked)
+    ):
+        findings.append(
+            LintFinding(
+                file=filename,
+                line=line,
+                rule=RULE_BLOCKING_ALTER_COLUMN_TYPE,
+                message=(
+                    "`ALTER TABLE ... ALTER [COLUMN] ... [SET DATA] TYPE` adquire ACCESS "
+                    "EXCLUSIVE e pode reescrever a tabela; aplique expand-and-contract com "
+                    "nova coluna e backfill em lotes."
+                ),
+            )
+        )
+
+    if RULE_UNSAFE_DROP_COLUMN not in allowed and ALTER_TABLE_RE.search(masked):
+        scope_suffix = " em bloco DO $$" if in_do_block else ""
+        for dropped_col in _extract_dropped_columns(masked):
+            findings.append(
+                LintFinding(
+                    file=filename,
+                    line=line,
+                    rule=RULE_UNSAFE_DROP_COLUMN,
+                    message=(
+                        f"`ALTER TABLE ... DROP [COLUMN]` na coluna `{dropped_col}`{scope_suffix} exige "
+                        "evidência explícita de fase contract do ciclo expand-and-contract "
+                        "(adicione `-- zero-downtime-allow: UNSAFE_DROP_COLUMN "
+                        "(<justificativa da fase contract/expand>)` após remover todas as "
+                        "referências ativas na aplicação)."
+                    ),
+                )
+            )
+
+    if (
+        RULE_UNPAGINATED_UPDATE not in allowed
+        and TOP_LEVEL_DML_RE.search(masked)
+        and not PAGINATION_GUARD_RE.search(masked)
+    ):
+        findings.append(
+            LintFinding(
+                file=filename,
+                line=line,
+                rule=RULE_UNPAGINATED_UPDATE,
+                message=(
+                    "UPDATE/DELETE em nível superior sem paginação (`LIMIT` / lote por `ctid`) "
+                    "pode reter locks longos e saturar WAL/bloat em produção."
+                ),
+            )
+        )
+
+
+def _update_do_lock_timeout_state(
+    stmt_text: str,
+    lock_timeout_scope: LockTimeoutScope,
+    reported_missing_lock_timeout: bool,
+) -> tuple[LockTimeoutScope, bool]:
+    """Atualiza o estado local de `lock_timeout` para uma sentença interna de bloco `DO $$`."""
+    normalized = _strip_plpgsql_control_prefix(stmt_text)
+    if _is_do_transaction_end(normalized):
+        if lock_timeout_scope == "local":
+            return "none", False
+        return lock_timeout_scope, reported_missing_lock_timeout
+    parsed = _parse_positive_lock_timeout(normalized, allow_inline=True)
+    if parsed is not None and parsed[0] > 0:
+        return parsed[1], False
+    masked = _mask_string_literals(normalized)
+    if (
+        INLINE_RESET_LOCK_TIMEOUT_RE.search(masked)
+        or SET_LOCK_TIMEOUT_INLINE_RE.search(masked)
+        or SET_LOCK_TIMEOUT_RE.search(masked)
+    ):
+        return "none", False
+    return lock_timeout_scope, reported_missing_lock_timeout
+
+
+def _audit_do_block(
+    *,
+    filename: str,
+    stmt: Statement,
+    lock_timeout_scope: LockTimeoutScope,
+    reported_missing_lock_timeout: bool,
+    allowed: set[str],
+    findings: list[LintFinding],
+) -> tuple[LockTimeoutScope, bool]:
+    """Audita `lock_timeout` e regras de DDL/DML (diretas ou via `EXECUTE`) dentro de blocos `DO $$`."""
+    do_body, body_line_offset = _extract_do_block_body(stmt.text)
+    do_lock_timeout_scope: LockTimeoutScope = lock_timeout_scope
+    do_created_tables: set[str] = set()
+
+    for inner_stmt in _strip_comments_and_split_statements(do_body):
+        inner_line = stmt.start_line + body_line_offset + inner_stmt.start_line - 1
+        inner_text = inner_stmt.text
+
+        do_lock_timeout_scope, reported_missing_lock_timeout = _update_do_lock_timeout_state(
+            inner_text,
+            do_lock_timeout_scope,
+            reported_missing_lock_timeout,
+        )
+
+        candidates: list[str] = []
+        masked_inner = _strip_plpgsql_control_prefix(_mask_string_literals(inner_text))
+        if masked_inner and not CREATE_ROUTINE_RE.search(masked_inner):
+            candidates.append(masked_inner)
+
+        for exec_sql in _extract_execute_sql_fragments(inner_text):
+            for exec_stmt in _strip_comments_and_split_statements(exec_sql):
+                exec_text = exec_stmt.text
+                do_lock_timeout_scope, reported_missing_lock_timeout = (
+                    _update_do_lock_timeout_state(
+                        exec_text,
+                        do_lock_timeout_scope,
+                        reported_missing_lock_timeout,
+                    )
+                )
+                if CREATE_ROUTINE_RE.search(exec_text):
+                    continue
+                candidates.append(_mask_string_literals(exec_text))
+
+        for candidate_sql in candidates:
+            created_table_match = CREATE_TABLE_NAME_RE.search(candidate_sql)
+            if created_table_match:
+                do_created_tables.add(_normalize_index_name(created_table_match.group("name")))
+
+            if (
+                DDL_STATEMENT_RE.search(candidate_sql)
+                and do_lock_timeout_scope == "none"
+                and not reported_missing_lock_timeout
+                and RULE_MISSING_LOCK_TIMEOUT not in allowed
+            ):
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=inner_line,
+                        rule=RULE_MISSING_LOCK_TIMEOUT,
+                        message=(
+                            "Migração executa DDL em bloco DO $$ sem 'SET [LOCAL|SESSION] lock_timeout' ou "
+                            "set_config('lock_timeout', ...) ativo com valor positivo (> 0ms) "
+                            "antes da sentença, podendo bloquear tráfego em produção."
+                        ),
+                    )
+                )
+                reported_missing_lock_timeout = True
+
+            _audit_statement_rules(
+                filename=filename,
+                line=inner_line,
+                stmt_text=candidate_sql,
+                allowed=allowed,
+                findings=findings,
+                exempt_index_tables=do_created_tables,
+                in_do_block=True,
+            )
+    return do_lock_timeout_scope, reported_missing_lock_timeout
 
 
 def _update_active_indexes(
@@ -512,75 +1321,112 @@ def lint_migration_text(
     findings: list[LintFinding] = list(pragma_findings)
     active_indexes: dict[str, str] = dict(prior_indexes) if prior_indexes is not None else {}
 
-    has_lock_timeout = any(SET_LOCK_TIMEOUT_RE.search(stmt.text) for stmt in statements)
-    first_ddl_stmt = next(
-        (
-            stmt
-            for stmt in statements
-            if not CREATE_ROUTINE_RE.search(stmt.text)
-            and not DO_BLOCK_RE.search(stmt.text)
-            and DDL_STATEMENT_RE.search(stmt.text)
-        ),
-        None,
-    )
-    if (
-        first_ddl_stmt is not None
-        and not has_lock_timeout
-        and RULE_MISSING_LOCK_TIMEOUT not in allowed
-    ):
-        findings.append(
-            LintFinding(
-                file=filename,
-                line=first_ddl_stmt.start_line,
-                rule=RULE_MISSING_LOCK_TIMEOUT,
-                message=(
-                    "Migração executa DDL sem declarar 'SET lock_timeout' "
-                    "(ou 'SET LOCAL lock_timeout' / set_config('lock_timeout', ...)), "
-                    "podendo bloquear tráfego em produção."
-                ),
-            )
-        )
+    lock_timeout_scope: LockTimeoutScope = "none"
+    reported_missing_lock_timeout = False
+
+    created_mvs: dict[str, int] = {}
+    unique_index_targets: set[str] = set()
+    is_cloud_billing_migration = "deploy/cloud/migrations" in filename
 
     for stmt in statements:
         text = stmt.text
 
-        # Definições de funções/triggers e blocos DO $$...$$ (ex.: backfill paginado) não são DDL/DML simples de topo.
-        if CREATE_ROUTINE_RE.search(text) or DO_BLOCK_RE.search(text):
+        # Definições de funções/procedimentos/triggers não são DDL/DML simples de topo.
+        if CREATE_ROUTINE_RE.search(text):
             continue
 
-        if (
-            RULE_NON_CONCURRENT_INDEX not in allowed
-            and CREATE_INDEX_RE.search(text)
-            and not CREATE_INDEX_CONCURRENTLY_RE.search(text)
-        ):
-            findings.append(
-                LintFinding(
-                    file=filename,
-                    line=stmt.start_line,
-                    rule=RULE_NON_CONCURRENT_INDEX,
-                    message=(
-                        "CREATE [UNIQUE] INDEX sem CONCURRENTLY adquire SHARE lock e bloqueia "
-                        "escritas; use CREATE [UNIQUE] INDEX CONCURRENTLY."
-                    ),
-                )
+        # Blocos DO $$...$$ são auditados para escopo de lock_timeout e regras de DDL/DML (direto ou via EXECUTE).
+        if DO_BLOCK_RE.search(text):
+            lock_timeout_scope, reported_missing_lock_timeout = _audit_do_block(
+                filename=filename,
+                stmt=stmt,
+                lock_timeout_scope=lock_timeout_scope,
+                reported_missing_lock_timeout=reported_missing_lock_timeout,
+                allowed=allowed,
+                findings=findings,
             )
+            continue
+
+        if _is_transaction_end(text):
+            if lock_timeout_scope == "local":
+                lock_timeout_scope = "none"
+                reported_missing_lock_timeout = False
+            continue
+
+        parsed_lock_timeout = _parse_positive_lock_timeout(text)
+        if parsed_lock_timeout is not None and parsed_lock_timeout[0] > 0:
+            lock_timeout_scope = parsed_lock_timeout[1]
+            reported_missing_lock_timeout = False
+        elif RESET_LOCK_TIMEOUT_RE.search(text) or SET_LOCK_TIMEOUT_RE.search(text):
+            lock_timeout_scope = "none"
+            reported_missing_lock_timeout = False
 
         if (
-            RULE_NON_CONCURRENT_DROP_INDEX not in allowed
-            and DROP_INDEX_STMT_RE.search(text)
-            and not DROP_INDEX_CONCURRENTLY_RE.search(text)
+            DDL_STATEMENT_RE.search(text)
+            and lock_timeout_scope == "none"
+            and not reported_missing_lock_timeout
+            and RULE_MISSING_LOCK_TIMEOUT not in allowed
         ):
             findings.append(
                 LintFinding(
                     file=filename,
                     line=stmt.start_line,
-                    rule=RULE_NON_CONCURRENT_DROP_INDEX,
+                    rule=RULE_MISSING_LOCK_TIMEOUT,
                     message=(
-                        "DROP INDEX sem CONCURRENTLY adquire ACCESS EXCLUSIVE lock e bloqueia "
-                        "leituras/escritas; use DROP INDEX CONCURRENTLY."
+                        "Migração executa DDL sem 'SET [LOCAL|SESSION] lock_timeout' ou "
+                        "set_config('lock_timeout', ...) ativo com valor positivo (> 0ms) "
+                        "antes da sentença, podendo bloquear tráfego em produção."
                     ),
                 )
             )
+            reported_missing_lock_timeout = True
+
+        mv_match = CREATE_MV_NAME_RE.search(text)
+        if mv_match:
+            mv_name = _normalize_index_name(mv_match.group("name"))
+            created_mvs[mv_name] = stmt.start_line
+
+        uniq_target_match = CREATE_UNIQUE_INDEX_TARGET_RE.search(text)
+        if uniq_target_match:
+            unique_index_targets.add(_normalize_index_name(uniq_target_match.group("target")))
+
+        if RULE_FINANCIAL_FLOAT_TYPE not in allowed:
+            table_match = CREATE_TABLE_NAME_RE.search(text) or ALTER_TABLE_NAME_RE.search(text)
+            if table_match:
+                table_name = _normalize_index_name(table_match.group("name"))
+                if is_cloud_billing_migration or FINANCIAL_TABLE_NAME_RE.search(table_name):
+                    masked_stmt = _mask_string_literals(text)
+                    float_match = FINANCIAL_FLOAT_TYPE_RE.search(masked_stmt)
+                    if float_match:
+                        findings.append(
+                            LintFinding(
+                                file=filename,
+                                line=stmt.start_line,
+                                rule=RULE_FINANCIAL_FLOAT_TYPE,
+                                message=(
+                                    f"Tabela financeira `{table_name}` declara tipo de ponto flutuante "
+                                    f"`{float_match.group(0)}`; use valores inteiros em centavos (`bigint`)."
+                                ),
+                            )
+                        )
+
+        if RULE_UUID_V4_DEFAULT not in allowed and (
+            CREATE_TABLE_NAME_RE.search(text) or ALTER_TABLE_RE.search(text)
+        ):
+            masked_stmt = _mask_string_literals(text)
+            uuid_v4_match = UUID_V4_DEFAULT_RE.search(masked_stmt)
+            if uuid_v4_match:
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=stmt.start_line,
+                        rule=RULE_UUID_V4_DEFAULT,
+                        message=(
+                            f"Coluna declara `{uuid_v4_match.group(0)}` (UUIDv4 aleatório), "
+                            "que fragmenta índices B-Tree; utilize `DEFAULT arkhe_uuidv7()`."
+                        ),
+                    )
+                )
 
         created_index = _extract_created_index_name(text)
         if created_index is not None:
@@ -604,95 +1450,28 @@ def lint_migration_text(
         for dropped_index in _extract_dropped_index_names(text):
             active_indexes.pop(dropped_index, None)
 
-        if (
-            RULE_BLOCKING_ADD_CONSTRAINT not in allowed
-            and ALTER_TABLE_RE.search(text)
-            and ADD_CONSTRAINT_RE.search(text)
-            and not NOT_VALID_RE.search(text)
-        ):
-            findings.append(
-                LintFinding(
-                    file=filename,
-                    line=stmt.start_line,
-                    rule=RULE_BLOCKING_ADD_CONSTRAINT,
-                    message=(
-                        "ALTER TABLE ... ADD CONSTRAINT sem NOT VALID exige varredura com "
-                        "ACCESS EXCLUSIVE; adicione NOT VALID e valide em etapa separada."
-                    ),
-                )
-            )
+        _audit_statement_rules(
+            filename=filename,
+            line=stmt.start_line,
+            stmt_text=text,
+            allowed=allowed,
+            findings=findings,
+        )
 
-        if (
-            RULE_UNSAFE_ADD_NOT_NULL not in allowed
-            and ALTER_TABLE_RE.search(text)
-            and ADD_COLUMN_NOT_NULL_RE.search(text)
-        ):
-            for match in ADD_COLUMN_NOT_NULL_RE.finditer(text):
-                if not DEFAULT_CLAUSE_RE.search(match.group(0)):
-                    findings.append(
-                        LintFinding(
-                            file=filename,
-                            line=stmt.start_line,
-                            rule=RULE_UNSAFE_ADD_NOT_NULL,
-                            message=(
-                                "`ADD COLUMN ... NOT NULL` sem `DEFAULT` falha em tabelas não vazias "
-                                "ou exige rewrite; adicione nullable ou com `DEFAULT` seguro."
-                            ),
-                        )
+    if RULE_MV_MISSING_UNIQUE_INDEX not in allowed:
+        for mv_name, mv_line in created_mvs.items():
+            if mv_name not in unique_index_targets:
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=mv_line,
+                        rule=RULE_MV_MISSING_UNIQUE_INDEX,
+                        message=(
+                            f"Materialized View `{mv_name}` não possui `CREATE UNIQUE INDEX` "
+                            "obrigatório para `REFRESH MATERIALIZED VIEW CONCURRENTLY` (ADR-026)."
+                        ),
                     )
-
-        if (
-            RULE_BLOCKING_SET_NOT_NULL not in allowed
-            and ALTER_TABLE_RE.search(text)
-            and SET_NOT_NULL_RE.search(text)
-        ):
-            findings.append(
-                LintFinding(
-                    file=filename,
-                    line=stmt.start_line,
-                    rule=RULE_BLOCKING_SET_NOT_NULL,
-                    message=(
-                        "`ALTER TABLE ... ALTER [COLUMN] ... SET NOT NULL` adquire ACCESS EXCLUSIVE "
-                        "e realiza varredura completa da tabela; use CHECK (...) NOT VALID seguido "
-                        "de VALIDATE CONSTRAINT."
-                    ),
                 )
-            )
-
-        if (
-            RULE_BLOCKING_ALTER_COLUMN_TYPE not in allowed
-            and ALTER_TABLE_RE.search(text)
-            and ALTER_COLUMN_TYPE_RE.search(text)
-        ):
-            findings.append(
-                LintFinding(
-                    file=filename,
-                    line=stmt.start_line,
-                    rule=RULE_BLOCKING_ALTER_COLUMN_TYPE,
-                    message=(
-                        "`ALTER TABLE ... ALTER [COLUMN] ... [SET DATA] TYPE` adquire ACCESS "
-                        "EXCLUSIVE e pode reescrever a tabela; aplique expand-and-contract com "
-                        "nova coluna e backfill em lotes."
-                    ),
-                )
-            )
-
-        if (
-            RULE_UNPAGINATED_UPDATE not in allowed
-            and TOP_LEVEL_DML_RE.search(text)
-            and not PAGINATION_GUARD_RE.search(text)
-        ):
-            findings.append(
-                LintFinding(
-                    file=filename,
-                    line=stmt.start_line,
-                    rule=RULE_UNPAGINATED_UPDATE,
-                    message=(
-                        "UPDATE/DELETE em nível superior sem paginação (`LIMIT` / lote por `ctid`) "
-                        "pode reter locks longos e saturar WAL/bloat em produção."
-                    ),
-                )
-            )
 
     return findings
 
@@ -724,10 +1503,187 @@ def lint_migrations_dir(
     return findings
 
 
+def _strip_rust_block_comments(content: str) -> str:
+    """Remove comentários de bloco Rust (`/* ... */`) preservando quebras de linha."""
+    out: list[str] = []
+    i = 0
+    n = len(content)
+    depth = 0
+    in_string = False
+    while i < n:
+        ch = content[i]
+        nxt = content[i + 1] if i + 1 < n else ""
+        if depth == 0:
+            if in_string:
+                out.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    out.append(nxt)
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_string = False
+                i += 1
+                continue
+            if ch == '"':
+                in_string = True
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "/" and nxt == "/":
+                end = content.find("\n", i)
+                if end == -1:
+                    out.append(content[i:])
+                    break
+                out.append(content[i:end])
+                i = end
+                continue
+            if ch == "/" and nxt == "*":
+                depth = 1
+                out.append("  ")
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+        else:
+            if ch == "/" and nxt == "*":
+                depth += 1
+                out.append("  ")
+                i += 2
+                continue
+            if ch == "*" and nxt == "/":
+                depth -= 1
+                out.append("  ")
+                i += 2
+                continue
+            out.append("\n" if ch == "\n" else " ")
+            i += 1
+    return "".join(out)
+
+
+def _split_rust_line_code_and_comment(line: str) -> tuple[str, str]:
+    """Separa código Rust (com literais de string mascarados) e comentário `//` da linha."""
+    code_chars: list[str] = []
+    in_string = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if in_string:
+            if ch == "\\" and i + 1 < n:
+                code_chars.append("  ")
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+                code_chars.append('"')
+            else:
+                code_chars.append(" ")
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            code_chars.append('"')
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            return "".join(code_chars), line[i:]
+        code_chars.append(ch)
+        i += 1
+    return "".join(code_chars), ""
+
+
+def _has_rust_uuidv4_security_token_allow(comment: str) -> bool:
+    match = RUST_UUID_V4_ALLOW_RE.search(comment)
+    return bool(match and match.group("reason").strip())
+
+
+def lint_rust_uuid_v4_text(filename: str, content: str) -> list[LintFinding]:
+    """Verifica usos de `Uuid::new_v4()` em código Rust sem pragma de token de segurança."""
+    stripped = _strip_rust_block_comments(content)
+    lines = stripped.splitlines()
+    findings: list[LintFinding] = []
+
+    for idx, line in enumerate(lines):
+        code, inline_comment = _split_rust_line_code_and_comment(line)
+        if not RUST_UUID_V4_CALL_RE.search(code):
+            continue
+
+        allowed = _has_rust_uuidv4_security_token_allow(inline_comment)
+        if not allowed:
+            prev = idx - 1
+            while prev >= 0:
+                prev_code, prev_comment = _split_rust_line_code_and_comment(lines[prev])
+                if prev_code.strip():
+                    break
+                if prev_comment:
+                    if _has_rust_uuidv4_security_token_allow(prev_comment):
+                        allowed = True
+                        break
+                    prev -= 1
+                    continue
+                break
+
+        if not allowed:
+            findings.append(
+                LintFinding(
+                    file=filename,
+                    line=idx + 1,
+                    rule=RULE_RUST_UUID_V4_UNJUSTIFIED,
+                    message=(
+                        "`Uuid::new_v4()` em módulo de persistência exige migração para "
+                        "`Uuid::now_v7()` (PKs B-Tree) ou justificativa explícita de token de "
+                        "segurança (`// uuidv4-allow: security-token (<justificativa>)`)."
+                    ),
+                )
+            )
+    return findings
+
+
+def lint_rust_uuid_v4_dirs(
+    repo_root: Path,
+    rust_dirs: Sequence[str] = DEFAULT_RUST_PERSISTENCE_DIRS,
+) -> tuple[list[str], list[LintFinding]]:
+    """Audita arquivos `.rs` em diretórios de persistência contra `Uuid::new_v4()` não justificado."""
+    checked_files: list[str] = []
+    findings: list[LintFinding] = []
+    for rel_dir in rust_dirs:
+        candidate = Path(rel_dir)
+        dir_path = candidate if candidate.is_absolute() else (repo_root / candidate)
+        if not dir_path.is_dir():
+            try:
+                display_dir = dir_path.relative_to(repo_root).as_posix()
+            except ValueError:
+                display_dir = str(rel_dir)
+            findings.append(
+                LintFinding(
+                    file=unicodedata.normalize("NFC", display_dir),
+                    line=0,
+                    rule=RULE_MISSING_PERSISTENCE_DIR,
+                    message=(
+                        f"Diretório de persistência Rust ausente ou inacessível: '{rel_dir}' "
+                        f"(resolvido para '{dir_path}')."
+                    ),
+                )
+            )
+            continue
+        for rs_file in sorted(dir_path.rglob("*.rs")):
+            try:
+                rel_path = rs_file.relative_to(repo_root).as_posix()
+            except ValueError:
+                rel_path = rs_file.name
+            checked_files.append(rel_path)
+            findings.extend(lint_rust_uuid_v4_text(rel_path, rs_file.read_text(encoding="utf-8")))
+    return checked_files, findings
+
+
 def run_lint(
     repo_root: Path,
     migration_dirs: Sequence[str] = DEFAULT_MIGRATION_DIRS,
     allowlist: frozenset[str] = HISTORICAL_MIGRATIONS_ALLOWLIST,
+    *,
+    check_rust_uuid_v4: bool = False,
+    rust_persistence_dirs: Sequence[str] = DEFAULT_RUST_PERSISTENCE_DIRS,
 ) -> LintReport:
     """Executa o linter sobre todos os arquivos `.sql` dos diretórios configurados."""
     checked_files: list[str] = []
@@ -768,6 +1724,11 @@ def run_lint(
             checked_files.append(rel_path)
             violations.extend(lint_migration_text(rel_path, content, prior_indexes=active_indexes))
             _update_active_indexes(rel_path, content, active_indexes)
+
+    if check_rust_uuid_v4:
+        rust_checked, rust_findings = lint_rust_uuid_v4_dirs(repo_root, rust_persistence_dirs)
+        checked_files.extend(rust_checked)
+        violations.extend(rust_findings)
 
     status = "ok" if not violations else "failed"
     return LintReport(
@@ -819,18 +1780,43 @@ def build_parser() -> argparse.ArgumentParser:
         dest="no_baseline",
         help="Ignora a allowlist/baseline histórico e valida todos os arquivos .sql encontrados.",
     )
+    parser.add_argument(
+        "--check-rust-uuid-v4",
+        action="store_true",
+        help=(
+            "Ativa checagem estática opcional de `Uuid::new_v4()` em módulos Rust de persistência, "
+            "exigindo `// uuidv4-allow: security-token (<justificativa>)`."
+        ),
+    )
+    parser.add_argument(
+        "--rust-persistence-dir",
+        action="append",
+        dest="rust_persistence_dirs",
+        help=(
+            "Diretório Rust de persistência a auditar quando --check-rust-uuid-v4 está ativo "
+            "(pode ser repetido; padrão: apps/arkhe-ask/src, apps/arkhe-custody/src, "
+            "storage/sql/crates/arkhe-sql/src)."
+        ),
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     migration_dirs = tuple(args.migration_dirs) if args.migration_dirs else DEFAULT_MIGRATION_DIRS
+    rust_persistence_dirs = (
+        tuple(args.rust_persistence_dirs)
+        if args.rust_persistence_dirs
+        else DEFAULT_RUST_PERSISTENCE_DIRS
+    )
     allowlist = frozenset() if args.no_baseline else HISTORICAL_MIGRATIONS_ALLOWLIST
 
     report = run_lint(
         repo_root=args.repo_root.resolve(),
         migration_dirs=migration_dirs,
         allowlist=allowlist,
+        check_rust_uuid_v4=args.check_rust_uuid_v4,
+        rust_persistence_dirs=rust_persistence_dirs,
     )
 
     if args.json or args.format == "json":

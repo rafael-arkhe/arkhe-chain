@@ -18,8 +18,9 @@ use arkhe_cognition_sdk::model_provider::{
     ComparableProposal, FinishReason, ModelFuture, ModelProposal, ModelProvider,
     ModelProviderError, ModelRequest, WeightPin,
 };
+use arkhe_core::egress::{hardened_http_client_builder, validate_rpc_or_http_endpoint};
 use arkhe_core::Digest32;
-use reqwest::{Client, Url};
+use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -129,20 +130,27 @@ pub trait HttpTransport: Send + Sync {
 }
 
 /// Implementação de [`HttpTransport`] baseada em `reqwest` com redirecionamentos,
-/// proxy implícito e retentativas desabilitados (*fail-closed*).
+/// proxy implícito, retentativas desabilitados e resolução DNS fail-closed via
+/// [`arkhe_core::egress::SafeEgressResolver`] (*fail-closed*).
 #[derive(Clone)]
 pub struct ReqwestHttpTransport {
     client: Client,
 }
 
 impl ReqwestHttpTransport {
-    /// Cria um transporte `reqwest` com timeout explícito.
+    /// Cria um transporte `reqwest` endurecido com timeout explícito e loopback permitido
+    /// (compatível com testes offline e endpoints locais explícitos).
     pub fn new(timeout: Duration) -> Result<Self, ModelProviderError> {
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(timeout)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
+        Self::with_loopback_policy(timeout, true)
+    }
+
+    /// Cria um transporte `reqwest` endurecido com política explícita de loopback
+    /// (`allow_loopback = false` para endpoints remotos em produção contra DNS rebinding).
+    pub fn with_loopback_policy(
+        timeout: Duration,
+        allow_loopback: bool,
+    ) -> Result<Self, ModelProviderError> {
+        let client = hardened_http_client_builder(timeout, Duration::from_secs(5), allow_loopback)
             .retry(reqwest::retry::never())
             .build()
             .map_err(|_| {
@@ -385,33 +393,22 @@ impl RemoteProviderConfig {
         Ok(self)
     }
 
-    /// Valida invariantes *fail-closed* de endpoint, credencial, identificação e limites.
+    /// Valida invariantes *fail-closed* de endpoint anti-SSRF (delegando esquema,
+    /// userinfo, hostnames de metadata e IPs literais bloqueados a
+    /// [`arkhe_core::egress::validate_rpc_or_http_endpoint`], rejeitando `query`/`fragment`
+    /// e `http://` fora de loopback explícito), credencial, identificação e limites.
     pub fn validate(&self) -> Result<(), ModelProviderError> {
-        let parsed = Url::parse(&self.base_url).map_err(|_| {
-            ModelProviderError::InvalidRequest("base_url inválida para provedor remoto".into())
+        let parsed = validate_rpc_or_http_endpoint(&self.base_url, true).map_err(|err| {
+            ModelProviderError::InvalidRequest(format!(
+                "base_url bloqueada por política de egresso anti-SSRF: {err}"
+            ))
         })?;
-        let Some(host_raw) = parsed.host_str() else {
-            return Err(ModelProviderError::InvalidRequest(
-                "base_url deve ser HTTP(S) sem credenciais embutidas, query ou fragmento".into(),
-            ));
-        };
-        if !matches!(parsed.scheme(), "http" | "https")
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-        {
+        if parsed.query().is_some() || parsed.fragment().is_some() {
             return Err(ModelProviderError::InvalidRequest(
                 "base_url deve ser HTTP(S) sem credenciais embutidas, query ou fragmento".into(),
             ));
         }
-        let host = unbracket_host(host_raw);
-        if host.parse::<IpAddr>().is_ok_and(is_blocked_ip) {
-            return Err(ModelProviderError::InvalidRequest(
-                "base_url não pode apontar para endereços link-local, metadata ou indefinidos"
-                    .into(),
-            ));
-        }
+        let host = unbracket_host(parsed.host_str().unwrap_or_default());
         if parsed.scheme() != "https" && !is_explicit_loopback_host(host) {
             return Err(ModelProviderError::InvalidRequest(
                 "base_url deve usar HTTPS fora de loopback explícito (127.0.0.1, ::1, localhost)"
@@ -479,27 +476,22 @@ impl RemoteProviderConfig {
         let path = suffix.trim_start_matches('/');
         format!("{base}/{path}")
     }
+    /// Indica se `base_url` aponta explicitamente para um host de loopback local.
+    fn is_loopback_endpoint(&self) -> bool {
+        validate_rpc_or_http_endpoint(&self.base_url, true)
+            .ok()
+            .and_then(|url| {
+                url.host_str()
+                    .map(|h| is_explicit_loopback_host(unbracket_host(h)))
+            })
+            .unwrap_or(false)
+    }
 }
 
 fn unbracket_host(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host)
-}
-
-fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
-    ip.is_link_local() || ip.is_unspecified()
-}
-
-fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_ipv4(v4),
-        IpAddr::V6(v6) => {
-            v6.is_unspecified()
-                || v6.is_unicast_link_local()
-                || v6.to_ipv4_mapped().is_some_and(is_blocked_ipv4)
-        }
-    }
 }
 
 fn is_explicit_loopback_host(host: &str) -> bool {
@@ -742,7 +734,10 @@ impl OpenAiCompatibleAdapter<ReqwestHttpTransport> {
     /// Cria um adapter OpenAI-compatible usando [`ReqwestHttpTransport`].
     pub fn new(config: RemoteProviderConfig) -> Result<Self, ModelProviderError> {
         config.validate()?;
-        let transport = ReqwestHttpTransport::new(Duration::from_secs(config.timeout_seconds))?;
+        let transport = ReqwestHttpTransport::with_loopback_policy(
+            Duration::from_secs(config.timeout_seconds),
+            config.is_loopback_endpoint(),
+        )?;
         Self::with_transport(config, transport)
     }
 
@@ -1036,7 +1031,10 @@ impl GoogleGeminiAdapter<ReqwestHttpTransport> {
     /// Cria um adapter Google Gemini usando [`ReqwestHttpTransport`].
     pub fn new(config: RemoteProviderConfig) -> Result<Self, ModelProviderError> {
         config.validate()?;
-        let transport = ReqwestHttpTransport::new(Duration::from_secs(config.timeout_seconds))?;
+        let transport = ReqwestHttpTransport::with_loopback_policy(
+            Duration::from_secs(config.timeout_seconds),
+            config.is_loopback_endpoint(),
+        )?;
         Self::with_transport(config, transport)
     }
 }
@@ -1186,7 +1184,10 @@ impl AnthropicAdapter<ReqwestHttpTransport> {
     /// Cria um adapter Anthropic usando [`ReqwestHttpTransport`].
     pub fn new(config: RemoteProviderConfig) -> Result<Self, ModelProviderError> {
         config.validate()?;
-        let transport = ReqwestHttpTransport::new(Duration::from_secs(config.timeout_seconds))?;
+        let transport = ReqwestHttpTransport::with_loopback_policy(
+            Duration::from_secs(config.timeout_seconds),
+            config.is_loopback_endpoint(),
+        )?;
         Self::with_transport(config, transport)
     }
 }

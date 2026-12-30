@@ -6,6 +6,7 @@ in the hierarchical planner.
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -32,6 +33,17 @@ ALLOWED_SATURATION_CONFIG_KEYS: frozenset[str] = frozenset(
 )
 ALLOWED_UTILITY_BUCKETS: frozenset[str] = frozenset({"saturated", "stable"})
 ALLOWED_PURGE_POLICIES: frozenset[str] = frozenset({"SUAVE", "MODERADA", "AGRESSIVA"})
+
+
+def _require_finite_float(value: object, field_name: str) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{field_name} must be a finite number, not bool")
+    if not isinstance(value, (int, float, np.number)):
+        raise ValueError(f"{field_name} must be a finite number, got {type(value).__name__}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{field_name} must be finite")
+    return fval
 
 
 @dataclass(frozen=True)
@@ -183,6 +195,12 @@ class CausalDecisionEngine:
         Each sample may be a mapping providing `cpu_usage`, `network_latency`,
         and `saturated` (bool/0/1), or a 3-tuple `(cpu_usage, network_latency, label)`.
         """
+        lr_val = _require_finite_float(lr, "lr")
+        if lr_val <= 0.0:
+            raise ValueError("lr must be finite and strictly positive")
+        if isinstance(epochs, (bool, np.bool_)) or not isinstance(epochs, (int, np.integer)):
+            raise ValueError("epochs must be an integer")
+
         rows = list(samples)
         if not rows:
             raise ValueError("calibration requires at least one telemetry sample")
@@ -191,21 +209,23 @@ class CausalDecisionEngine:
         target_vals: list[float] = []
         for item in rows:
             if isinstance(item, Mapping):
-                cpus.append(float(item["cpu_usage"]))
-                latencies.append(float(item["network_latency"]))
+                cpus.append(_require_finite_float(item["cpu_usage"], "cpu_usage"))
+                latencies.append(_require_finite_float(item["network_latency"], "network_latency"))
                 raw_label = item["saturated"]
-                if isinstance(raw_label, bool):
+                if isinstance(raw_label, (bool, np.bool_)):
                     target_vals.append(1.0 if raw_label else 0.0)
                 else:
-                    target_vals.append(float(np.clip(float(raw_label), 0.0, 1.0)))
+                    label_val = _require_finite_float(raw_label, "saturated")
+                    target_vals.append(float(np.clip(label_val, 0.0, 1.0)))
             elif isinstance(item, (tuple, list)) and len(item) == 3:
                 c, lat, label = item
-                cpus.append(float(c))
-                latencies.append(float(lat))
-                if isinstance(label, bool):
+                cpus.append(_require_finite_float(c, "cpu_usage"))
+                latencies.append(_require_finite_float(lat, "network_latency"))
+                if isinstance(label, (bool, np.bool_)):
                     target_vals.append(1.0 if label else 0.0)
                 else:
-                    target_vals.append(float(np.clip(float(label), 0.0, 1.0)))
+                    label_val = _require_finite_float(label, "label")
+                    target_vals.append(float(np.clip(label_val, 0.0, 1.0)))
             else:
                 raise ValueError(
                     "each calibration sample must be a mapping or a 3-tuple (cpu, latency, label)"
@@ -224,28 +244,48 @@ class CausalDecisionEngine:
 
         n = float(len(rows))
         for _ in range(max(1, int(epochs))):
-            logits = np.clip(w_cpu * cpu_scaled + w_lat * latency_scaled + b, -40.0, 40.0)
+            raw_logits = w_cpu * cpu_scaled + w_lat * latency_scaled + b
+            if not np.all(np.isfinite(raw_logits)):
+                raise ValueError("calibration produced non-finite logits; state preserved")
+            logits = np.clip(raw_logits, -40.0, 40.0)
             preds = 1.0 / (1.0 + np.exp(-logits))
             diff = preds - targets
-            w_cpu -= lr * float(np.dot(diff, cpu_scaled) / n)
-            w_lat -= lr * float(np.dot(diff, latency_scaled) / n)
-            b -= lr * float(np.sum(diff) / n)
+            grad_cpu = float(np.dot(diff, cpu_scaled) / n)
+            grad_lat = float(np.dot(diff, latency_scaled) / n)
+            grad_b = float(np.sum(diff) / n)
+            w_cpu -= lr_val * grad_cpu
+            w_lat -= lr_val * grad_lat
+            b -= lr_val * grad_b
+            if not (math.isfinite(w_cpu) and math.isfinite(w_lat) and math.isfinite(b)):
+                raise ValueError("calibration produced non-finite weights; state preserved")
 
-        self.cpu_weight = float(w_cpu / 100.0)
-        self.latency_weight = float(w_lat / 500.0)
-        self.bias = float(b)
+        new_cpu_weight = float(w_cpu / 100.0)
+        new_latency_weight = float(w_lat / 500.0)
+        new_bias = float(b)
+        if not (
+            math.isfinite(new_cpu_weight)
+            and math.isfinite(new_latency_weight)
+            and math.isfinite(new_bias)
+        ):
+            raise ValueError("calibration produced non-finite weights; state preserved")
+
+        self.cpu_weight = new_cpu_weight
+        self.latency_weight = new_latency_weight
+        self.bias = new_bias
         return self.weights
 
     def estimate_probabilities(self, cpu_load: float, network_latency: float) -> dict:
         if self.temperature <= 0.0 or not np.isfinite(self.temperature):
             raise ValueError("temperature must be finite and strictly positive")
+        cpu = _require_finite_float(cpu_load, "cpu_load")
+        latency = _require_finite_float(network_latency, "network_latency")
         raw_logit = (
-            self.cpu_weight * float(cpu_load)
-            + self.latency_weight * float(network_latency)
-            + self.bias
+            self.cpu_weight * cpu + self.latency_weight * latency + self.bias
         ) / self.temperature
         logit = float(np.clip(raw_logit, -40.0, 40.0))
         prob_saturation = float(1.0 / (1.0 + np.exp(-logit)))
+        if not math.isfinite(prob_saturation):
+            raise ValueError("estimated saturation probability must be finite")
         return {"Saturação": prob_saturation, "Estabilidade": 1.0 - prob_saturation}
 
     def calculate_utility(self, purge_policy: str, is_saturated: bool) -> float:

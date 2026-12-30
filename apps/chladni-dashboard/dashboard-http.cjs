@@ -2,13 +2,14 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const ASSETS = {'/':'index.html','/dashboard':'index.html','/index.html':'index.html','/dashboard.js':'dashboard.js','/dashboard.css':'dashboard.css','/protocol.js':'protocol.js','/a11y.js':'a11y.js','/event-filter.mjs':'event-filter.mjs','/three.min.js':'three.min.js','/i18n/pt-BR.json':'i18n/pt-BR.json'};
+const ASSETS = {'/':'index.html','/dashboard':'index.html','/index.html':'index.html','/dashboard.js':'dashboard.js','/dashboard.css':'dashboard.css','/protocol.js':'protocol.js','/a11y.js':'a11y.js','/blob-download.mjs':'blob-download.mjs','/event-filter.mjs':'event-filter.mjs','/three.min.js':'three.min.js','/i18n/pt-BR.json':'i18n/pt-BR.json'};
 const ASSET_BUDGET_BYTES = Object.freeze({
   'index.html': 32 * 1024,
   'dashboard.js': 130 * 1024,
   'dashboard.css': 48 * 1024,
   'protocol.js': 48 * 1024,
   'a11y.js': 24 * 1024,
+  'blob-download.mjs': 8 * 1024,
   'event-filter.mjs': 12 * 1024,
   'three.min.js': 650 * 1024,
   'i18n/pt-BR.json': 32 * 1024,

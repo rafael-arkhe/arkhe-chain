@@ -325,10 +325,16 @@ def _build_fixture_trust_store(
 
 
 def test_01_zero_ast_assert_nodes_optimization_proof() -> None:
-    """Garante que nem o validador nem esta suíte usam `assert` (ativos sob `python -O`)."""
+    """Garante que os 3 módulos do validador e esta suíte não usam `assert` (ativos sob `python -O`)."""
     here = Path(__file__).resolve()
-    validator_py = here.parents[1] / "rc4_canon_validator.py"
-    for target in (here, validator_py):
+    usf_mvp_dir = here.parents[1]
+    targets = (
+        here,
+        usf_mvp_dir / "rc4_canon_validator.py",
+        usf_mvp_dir / "rc4_wire_codec.py",
+        usf_mvp_dir / "rc4_semantic_gate.py",
+    )
+    for target in targets:
         tree = ast.parse(target.read_text(encoding="utf-8"), filename=str(target))
         assert_nodes = [n for n in ast.walk(tree) if isinstance(n, ast.Assert)]
         require_rc4(
@@ -1789,6 +1795,61 @@ def test_24_kahn_heap_parity_messagespec_contract_and_profile_cache() -> None:
             "PROFILE_CACHE_NOT_INVALIDATED_ON_MTIME_CHANGE",
             "load_rc4_normative_profile deve invalidar cache quando st_mtime_ns muda",
         )
+
+
+def test_21_rc4_normative_profile_rejects_non_strict_json_f01() -> None:
+    """F0.1: `load_rc4_normative_profile` falha fechado para chaves duplicadas, NFC, NaN/Inf e surrogate."""
+    src_json = default_rc4_schema_dir() / "usf_canon_v1_rc4_normative_profile.json"
+    valid_text = src_json.read_text(encoding="utf-8").strip()
+
+    adulterated_fragments = (
+        ("duplicate_key", '"f01_dup": 1, "f01_dup": 2'),
+        ("nfc_key_collision", '"caf\\u00e9": 1, "cafe\\u0301": 2'),
+        ("nan_constant", '"f01_metric": NaN'),
+        ("infinity_constant", '"f01_metric": Infinity'),
+        ("lone_surrogate", '"f01_label": "\\ud800"'),
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        base_tmp = Path(tmp_dir)
+        for case_id, fragment in adulterated_fragments:
+            case_dir = base_tmp / case_id
+            case_dir.mkdir(parents=True)
+            dst_json = case_dir / "usf_canon_v1_rc4_normative_profile.json"
+            dst_json.write_text("{" + fragment + ", " + valid_text[1:], encoding="utf-8")
+            _expect_rc4_error("STRICT_JSON_ERROR", load_rc4_normative_profile, case_dir)
+
+
+def test_27_normative_profile_rejects_duplicate_profile_id_and_non_finite_json() -> None:
+    """Perfil normativo RC4 com chave duplicada (`profile_id`) ou `NaN`/`Infinity` falha fechado."""
+    src_json = default_rc4_schema_dir() / "usf_canon_v1_rc4_normative_profile.json"
+    base_text = src_json.read_text(encoding="utf-8")
+    target_key = '"profile_id":'
+    idx = base_text.rfind(target_key)
+    require_rc4(
+        idx != -1,
+        "PROFILE_ID_KEY_MISSING",
+        "campo profile_id esperado no perfil normativo RC4",
+    )
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
+
+        # 1. Chave duplicada sombreando `profile_id`
+        dup_dir = tmp_path / "dup_profile"
+        dup_dir.mkdir()
+        dup_text = base_text[:idx] + '"profile_id": "shadowed-profile", ' + base_text[idx:]
+        (dup_dir / "usf_canon_v1_rc4_normative_profile.json").write_text(dup_text, encoding="utf-8")
+        _expect_rc4_error("STRICT_JSON_ERROR", load_rc4_normative_profile, dup_dir)
+
+        # 2. Literais não finitos NaN e Infinity
+        for bad_num in ("NaN", "Infinity"):
+            nan_dir = tmp_path / f"nan_profile_{bad_num}"
+            nan_dir.mkdir()
+            nan_text = base_text[:idx] + f'"bad_metric": {bad_num}, ' + base_text[idx:]
+            (nan_dir / "usf_canon_v1_rc4_normative_profile.json").write_text(
+                nan_text, encoding="utf-8"
+            )
+            _expect_rc4_error("STRICT_JSON_ERROR", load_rc4_normative_profile, nan_dir)
 
 
 def run_all_rc4_checks() -> dict[str, Any]:

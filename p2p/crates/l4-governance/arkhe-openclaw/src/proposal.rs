@@ -7,6 +7,7 @@ use arkhe_rsi_verifier::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SelfImprovementProposal {
     pub proposal_id: Digest32,
     pub proposer_id: String,

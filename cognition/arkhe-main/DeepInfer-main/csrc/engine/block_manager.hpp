@@ -6,9 +6,11 @@
 #include "sequence.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 enum class AllocStatus {
@@ -120,9 +122,8 @@ struct BlockManager : public deepinfer::Lockable {
     BlockManager(int _num_blocks) : num_blocks(_num_blocks), blocks(_num_blocks) {}
 
     void reset() {
-        lock();
+        auto guard = acquire_lock();
         blocks.reset();
-        unlock();
     }
 
     AllocStatus can_allocate_nolock(int to_allocate_blocks) {
@@ -149,9 +150,8 @@ struct BlockManager : public deepinfer::Lockable {
     }
 
     void free_blocks(const std::vector<int> &block_ids) {
-        lock();
+        auto guard = acquire_lock();
         free_blocks_nolock(block_ids);
-        unlock();
     }
 
     void pin_blocks_nolock(const std::vector<int> &block_ids) {
@@ -161,15 +161,13 @@ struct BlockManager : public deepinfer::Lockable {
     }
 
     void pin_blocks(const std::vector<int> &block_ids) {
-        lock();
+        auto guard = acquire_lock();
         pin_blocks_nolock(block_ids);
-        unlock();
     }
 
     void pin_block(int block_id) {
-        lock();
+        auto guard = acquire_lock();
         blocks.pin_block(block_id);
-        unlock();
     }
 
     bool can_allocate_single_nolock() { return blocks.num_free_blocks() >= 1; }
@@ -178,11 +176,13 @@ struct BlockManager : public deepinfer::Lockable {
 
     int get_num_free_blocks() { return blocks.num_free_blocks(); }
 
+    std::unique_lock<std::timed_mutex> acquire_lock() { return acquire_lock_(); }
+
+    std::unique_lock<std::timed_mutex> acquire_lock(std::chrono::milliseconds timeout) { return acquire_lock_(timeout); }
+
     void lock() { lock_(); }
 
-    void unlock() { unlock_(); }
-
-    int unlock_nothrow() noexcept { return unlock_nothrow_(); }
+    void unlock() noexcept { unlock_(); }
 
     int num_blocks;
     Blocks blocks;
@@ -190,48 +190,15 @@ struct BlockManager : public deepinfer::Lockable {
 
 struct BlockManagerMutexAcquire {
     BlockManagerMutexAcquire(std::shared_ptr<BlockManager> &_block_manager, std::shared_ptr<BlockManager> &_state_manager)
-        : block_manager(_block_manager), state_manager(_state_manager) {
-        if (state_manager) {
-            state_manager->lock();
-        }
-        try {
-            TORCH_CHECK(block_manager != nullptr, "block_manager must not be null");
-            block_manager->lock();
-        } catch (...) {
-            if (state_manager) {
-                const int ret = state_manager->unlock_nothrow();
-                if (ret != 0) {
-                    std::fprintf(
-                        stderr,
-                        "BlockManagerMutexAcquire rollback failed to unlock state_manager: %s\n",
-                        strerror(ret));
-                }
-            }
-            throw;
-        }
-    }
+        : block_manager(_block_manager),
+          state_manager(_state_manager),
+          state_lock_(state_manager ? state_manager->acquire_lock() : std::unique_lock<std::timed_mutex>{}),
+          block_lock_(acquire_block_manager_lock(block_manager, state_manager)) {}
     BlockManagerMutexAcquire(const BlockManagerMutexAcquire &) = delete;
     BlockManagerMutexAcquire(BlockManagerMutexAcquire &&) = delete;
-    ~BlockManagerMutexAcquire() noexcept {
-        if (block_manager) {
-            const int ret = block_manager->unlock_nothrow();
-            if (ret != 0) {
-                std::fprintf(
-                    stderr,
-                    "BlockManagerMutexAcquire destructor failed to unlock block_manager: %s\n",
-                    strerror(ret));
-            }
-        }
-        if (state_manager) {
-            const int ret = state_manager->unlock_nothrow();
-            if (ret != 0) {
-                std::fprintf(
-                    stderr,
-                    "BlockManagerMutexAcquire destructor failed to unlock state_manager: %s\n",
-                    strerror(ret));
-            }
-        }
-    }
+    BlockManagerMutexAcquire &operator=(const BlockManagerMutexAcquire &) = delete;
+    BlockManagerMutexAcquire &operator=(BlockManagerMutexAcquire &&) = delete;
+    ~BlockManagerMutexAcquire() noexcept = default;
 
     /// 调用者需要自行保证存在充足资源
     void allocate_seq(Sequence &seq) {
@@ -270,4 +237,17 @@ struct BlockManagerMutexAcquire {
 
     std::shared_ptr<BlockManager> &block_manager;
     std::shared_ptr<BlockManager> &state_manager;
+
+private:
+    static std::unique_lock<std::timed_mutex> acquire_block_manager_lock(
+        const std::shared_ptr<BlockManager> &bm, const std::shared_ptr<BlockManager> &sm) {
+        TORCH_CHECK(bm != nullptr, "FAIL_CLOSED: block_manager nulo em BlockManagerMutexAcquire");
+        TORCH_CHECK(bm.get() != sm.get(),
+            "FAIL_CLOSED: block_manager e state_manager nao podem apontar para o mesmo BlockManager");
+        return bm->acquire_lock();
+    }
+
+    // Ordem de declaracao garante aquisicao (state_lock_ -> block_lock_) e liberacao LIFO (block_lock_ -> state_lock_).
+    std::unique_lock<std::timed_mutex> state_lock_;
+    std::unique_lock<std::timed_mutex> block_lock_;
 };

@@ -77,6 +77,20 @@ pub const MAX_MCP_HEADER_LINE_BYTES: usize = 8_192;
 /// Limite máximo de linhas de cabeçalho MCP stdio por frame.
 pub const MAX_MCP_HEADER_LINES: usize = 64;
 
+/// Faz parsing estrito (F0.1) de bytes JSON em `T`, rejeitando chaves duplicadas
+/// em qualquer profundidade via [`arkhe_verify_core::parse_json_value_no_duplicate_keys`].
+pub fn parse_strict_json_slice<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
+    let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(bytes).map_err(|err| {
+        anyhow::anyhow!("FAIL_CLOSED: JSON inválido ou com chaves duplicadas (F0.1): {err}")
+    })?;
+    serde_json::from_value(value).map_err(Into::into)
+}
+
+/// Extrator Axum estrito (F0.1) que rejeita chaves JSON duplicadas em qualquer
+/// profundidade retornando HTTP `400 Bad Request` (`ProblemDetails` / RFC 9457)
+/// antes de desserializar `T`.
+pub use http_error::StrictJson;
+
 /// Per-tenant trust rosters (P-05).
 ///
 /// Each tenant maps to one or more allowed [`Trust`] rosters so key rotation
@@ -109,7 +123,7 @@ impl TenantRosters {
                 MAX_TENANT_ROSTERS_BYTES
             );
         }
-        let parsed: Self = serde_json::from_slice(&raw)?;
+        let parsed: Self = parse_strict_json_slice(&raw)?;
         if parsed.schema != TENANT_ROSTERS_SCHEMA {
             anyhow::bail!("tenant rosters schema is not {TENANT_ROSTERS_SCHEMA}");
         }
@@ -709,14 +723,15 @@ pub struct VerifyRequest {
     pub workload_identity: Option<WorkloadIdentity>,
 }
 
-/// PostgreSQL connection pool configuration with safe production defaults,
-/// overridable via environment variables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Configuração do pool de conexões PostgreSQL com padrões seguros para produção,
+/// sobrescrevíveis via variáveis de ambiente.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgPoolConfig {
     pub max_connections: u32,
     pub acquire_timeout: std::time::Duration,
     pub idle_timeout: std::time::Duration,
     pub max_lifetime: std::time::Duration,
+    pub runtime_env: Option<arkhe_platform::RuntimeEnvironment>,
 }
 
 impl Default for PgPoolConfig {
@@ -726,6 +741,7 @@ impl Default for PgPoolConfig {
             acquire_timeout: std::time::Duration::from_secs(5),
             idle_timeout: std::time::Duration::from_secs(300),
             max_lifetime: std::time::Duration::from_secs(1800),
+            runtime_env: None,
         }
     }
 }
@@ -774,12 +790,28 @@ impl PgPoolConfig {
             "ARKHE_PG_MAX_LIFETIME_SECS",
             defaults.max_lifetime,
         );
+        let runtime_env = Some(arkhe_platform::RuntimeEnvironment::from_lookup(&lookup));
         Self {
             max_connections,
             acquire_timeout: std::time::Duration::from_secs(acquire_timeout_secs),
             idle_timeout: std::time::Duration::from_secs(idle_timeout_secs),
             max_lifetime: std::time::Duration::from_secs(max_lifetime_secs),
+            runtime_env,
         }
+    }
+
+    /// Define explicitamente o ambiente de execução (`ARKHE_ENV`) para validação
+    /// determinística de `DATABASE_URL` sem mutar variáveis de ambiente globais.
+    pub fn with_runtime_env(mut self, env: impl Into<arkhe_platform::RuntimeEnvironment>) -> Self {
+        self.runtime_env = Some(env.into());
+        self
+    }
+
+    /// Retorna o [`arkhe_platform::RuntimeEnvironment`] efetivo deste pool (resolvido
+    /// fail-closed a partir do ambiente do processo quando não definido explicitamente).
+    pub fn runtime_environment(&self) -> arkhe_platform::RuntimeEnvironment {
+        self.runtime_env
+            .unwrap_or_else(arkhe_platform::RuntimeEnvironment::from_env)
     }
 
     pub fn build_options(&self) -> PgPoolOptions {
@@ -808,12 +840,28 @@ impl PgPoolConfig {
             .unwrap_or(0)
     }
 
-    /// Constrói [`sqlx::postgres::PgConnectOptions`] com `statement_cache_capacity(0)`
-    /// por padrão para compatibilidade com PgBouncer em `poolMode: transaction`.
+    fn resolve_runtime_env(&self) -> arkhe_sql::pool::RuntimeDbEnv {
+        match self.runtime_environment() {
+            arkhe_platform::RuntimeEnvironment::Development => {
+                arkhe_sql::pool::RuntimeDbEnv::Development
+            }
+            arkhe_platform::RuntimeEnvironment::Staging => arkhe_sql::pool::RuntimeDbEnv::Staging,
+            arkhe_platform::RuntimeEnvironment::Production => {
+                arkhe_sql::pool::RuntimeDbEnv::Production
+            }
+        }
+    }
+
+    /// Constrói [`sqlx::postgres::PgConnectOptions`] validando `ARKHE_ENV` vs `database_url`
+    /// (fail-closed via `arkhe_sql::pool::validate_database_url_environment`) e aplicando
+    /// `statement_cache_capacity(0)` por padrão para compatibilidade com PgBouncer em
+    /// `poolMode: transaction`.
     pub fn connect_options(
         &self,
         database_url: &str,
     ) -> Result<sqlx::postgres::PgConnectOptions, sqlx::Error> {
+        let runtime_env = self.resolve_runtime_env();
+        arkhe_sql::pool::validate_database_url_environment(runtime_env, database_url)?;
         let capacity = Self::resolve_statement_cache_capacity_with(|k| std::env::var(k).ok());
         Ok(database_url
             .parse::<sqlx::postgres::PgConnectOptions>()?
@@ -822,9 +870,37 @@ impl PgPoolConfig {
 }
 
 #[cfg(test)]
+static DATABASE_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
 mod pg_pool_config_tests {
     use super::*;
     use std::collections::HashMap;
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let previous = std::env::var(key).ok();
+            match value {
+                Some(val) => std::env::set_var(key, val),
+                None => std::env::remove_var(key),
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(val) => std::env::set_var(self.key, val),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 
     #[test]
     fn pg_pool_config_supports_arkhe_pg_fallback_and_db_precedence() {
@@ -853,6 +929,147 @@ mod pg_pool_config_tests {
         let precedence = PgPoolConfig::from_lookup(|k| both.get(k).map(|v| (*v).to_string()));
         assert_eq!(precedence.max_connections, 12);
     }
+
+    #[test]
+    fn rejects_staging_url_in_production_env() {
+        let cfg = PgPoolConfig::default().with_runtime_env("production");
+        for (url, expected_marker) in [
+            (
+                "postgres://arkhe:secret@pg-staging.arkhe.internal:5432/arkhe_staging",
+                "staging",
+            ),
+            (
+                "postgres://arkhe:secret@pg-homolog.arkhe.internal:5432/arkhe",
+                "homolog",
+            ),
+            (
+                "postgres://arkhe:secret@pg-preprod.arkhe.internal:5432/arkhe",
+                "preprod",
+            ),
+            (
+                "postgres://arkhe:secret@pg-dev.arkhe.internal:5432/arkhe_dev",
+                "dev",
+            ),
+        ] {
+            let err = cfg.connect_options(url).expect_err(&format!(
+                "production deve rejeitar URL não produtiva fail-closed: {url}"
+            ));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("FAIL_CLOSED") && msg.contains(expected_marker),
+                "erro esperado com FAIL_CLOSED e marcador '{expected_marker}', obtido: {msg}"
+            );
+        }
+
+        let prod_opts = cfg
+            .connect_options("postgres://arkhe:secret@arkhe-postgres-pooler-rw:6432/arkhe")
+            .expect("URL produtiva válida deve ser aceita em production");
+        assert!(
+            format!("{prod_opts:?}").contains("statement_cache_capacity: 0"),
+            "PgConnectOptions deve preservar statement_cache_capacity: 0, obtido: {prod_opts:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_production_url_in_staging_env() {
+        let cfg = PgPoolConfig::default().with_runtime_env("staging");
+        let err = cfg
+            .connect_options("postgres://arkhe:secret@pg-prod.arkhe.internal:5432/arkhe_prod")
+            .expect_err("staging deve rejeitar URL produtiva fail-closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("FAIL_CLOSED") && msg.contains("prod"),
+            "erro esperado com FAIL_CLOSED e marcador 'prod', obtido: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_if_configured_fails_closed_before_connecting_on_env_mismatch() {
+        let cfg = PgPoolConfig {
+            acquire_timeout: std::time::Duration::from_millis(200),
+            ..PgPoolConfig::default()
+        }
+        .with_runtime_env("production");
+        let err = connect_if_configured_with(
+            Some("postgres://arkhe:secret@127.0.0.1:1/arkhe_staging"),
+            cfg,
+        )
+        .await
+        .expect_err("connect_if_configured deve falhar fechado antes de conectar");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("FAIL_CLOSED"),
+            "erro deve originar da guarda fail-closed antes de tentar conexão TCP, obtido: {msg}"
+        );
+        assert!(
+            !msg.contains("PostgreSQL did not connect"),
+            "não deve tentar abrir conexão TCP quando há incompatibilidade de ambiente: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_if_configured_rejects_env_mismatch() {
+        let _env_lock = DATABASE_ENV_LOCK.lock().await;
+
+        let cases = [
+            (
+                None,
+                "postgres://arkhe:secret@127.0.0.1:1/arkhe",
+                arkhe_sql::pool::RuntimeDbEnv::Production,
+                "host",
+                "127.0.0.1",
+            ),
+            (
+                Some("production"),
+                "postgres://arkhe:secret@127.0.0.1:1/arkhe_staging",
+                arkhe_sql::pool::RuntimeDbEnv::Production,
+                "host",
+                "127.0.0.1",
+            ),
+            (
+                Some("staging"),
+                "postgres://arkhe:secret@db.prod.internal:5432/arkhe_prod",
+                arkhe_sql::pool::RuntimeDbEnv::Staging,
+                "host",
+                "prod",
+            ),
+            (
+                Some("development"),
+                "postgres://arkhe:secret@db.production.internal:5432/arkhe",
+                arkhe_sql::pool::RuntimeDbEnv::Development,
+                "host",
+                "production",
+            ),
+        ];
+
+        for (arkhe_env, database_url, expected_env, expected_component, expected_marker) in cases {
+            let _arkhe_env_guard = EnvVarGuard::set("ARKHE_ENV", arkhe_env);
+            let _database_url_guard = EnvVarGuard::set("DATABASE_URL", Some(database_url));
+
+            let err = connect_if_configured().await.expect_err(
+                "connect_if_configured deve rejeitar fail-closed DATABASE_URL incompatível com ARKHE_ENV",
+            );
+            let env_err = err
+                .downcast_ref::<arkhe_sql::pool::DatabaseUrlEnvError>()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "erro esperado DatabaseUrlEnvError para ARKHE_ENV={arkhe_env:?}, obtido: {err:?}"
+                    )
+                });
+            assert_eq!(
+                *env_err,
+                arkhe_sql::pool::DatabaseUrlEnvError::EnvironmentMismatch {
+                    env: expected_env,
+                    component: expected_component,
+                    marker: expected_marker,
+                }
+            );
+            assert!(
+                err.to_string().contains("FAIL_CLOSED"),
+                "mensagem de erro deve indicar FAIL_CLOSED: {err}"
+            );
+        }
+    }
 }
 
 pub async fn connect_if_configured() -> anyhow::Result<Option<PgPool>> {
@@ -860,10 +1077,22 @@ pub async fn connect_if_configured() -> anyhow::Result<Option<PgPool>> {
         Ok(url) if !url.is_empty() => url,
         _ => return Ok(None),
     };
-    let pool_cfg = PgPoolConfig::from_env();
-    let connect_opts = pool_cfg
-        .connect_options(&url)
-        .map_err(|error| anyhow::anyhow!("DATABASE_URL is invalid for PostgreSQL: {error}"))?;
+    connect_if_configured_with(Some(&url), PgPoolConfig::from_env()).await
+}
+
+pub async fn connect_if_configured_with(
+    database_url: Option<&str>,
+    pool_cfg: PgPoolConfig,
+) -> anyhow::Result<Option<PgPool>> {
+    let url = match database_url {
+        Some(url) if !url.is_empty() => url,
+        _ => return Ok(None),
+    };
+    let runtime_env = pool_cfg.resolve_runtime_env();
+    arkhe_sql::pool::validate_database_url_environment(runtime_env, url)?;
+    let connect_opts = pool_cfg.connect_options(url).map_err(|error| {
+        anyhow::anyhow!("DATABASE_URL inválida ou incompatível com ARKHE_ENV: {error}")
+    })?;
     let pool = pool_cfg
         .build_options()
         .connect_with(connect_opts)
@@ -880,6 +1109,56 @@ pub async fn connect_if_configured() -> anyhow::Result<Option<PgPool>> {
             )
         })?;
     Ok(Some(pool))
+}
+
+/// Carrega e valida [`arkhe_platform::StripeCheckoutConfig`] a partir das variáveis de
+/// ambiente do processo, aplicando validação fail-closed conforme [`arkhe_platform::RuntimeEnvironment`].
+pub fn load_stripe_checkout_config_from_env(
+) -> anyhow::Result<Option<arkhe_platform::StripeCheckoutConfig>> {
+    load_stripe_checkout_config_from_lookup(|key| std::env::var(key).ok())
+}
+
+/// Carrega e valida [`arkhe_platform::StripeCheckoutConfig`] usando uma função determinística
+/// de leitura de variáveis de ambiente (permite validação sem mutar `std::env`).
+pub fn load_stripe_checkout_config_from_lookup<F>(
+    lookup: F,
+) -> anyhow::Result<Option<arkhe_platform::StripeCheckoutConfig>>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let secret_key = match lookup("ARKHE_STRIPE_SECRET_KEY") {
+        Some(secret_key) if !secret_key.is_empty() => secret_key,
+        _ => return Ok(None),
+    };
+    let runtime_env = arkhe_platform::RuntimeEnvironment::from_lookup(&lookup);
+    let allowed_redirect_origins: Vec<String> = lookup("ARKHE_BILLING_ALLOWED_REDIRECT_ORIGINS")
+        .or_else(|| lookup("ARKHE_BILLING_ALLOWED_ORIGINS"))
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let require_price = |env_name: &str| -> anyhow::Result<String> {
+        lookup(env_name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("{env_name} is required when ARKHE_STRIPE_SECRET_KEY is configured")
+            })
+    };
+    let cfg = arkhe_platform::StripeCheckoutConfig {
+        api_base_url: lookup("ARKHE_STRIPE_API_BASE_URL")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| arkhe_platform::DEFAULT_STRIPE_API_BASE_URL.into()),
+        secret_key,
+        allowed_redirect_origins,
+        starter_price_id: require_price("ARKHE_STRIPE_PRICE_STARTER")?,
+        pro_price_id: require_price("ARKHE_STRIPE_PRICE_PRO")?,
+        enterprise_price_id: require_price("ARKHE_STRIPE_PRICE_ENTERPRISE")?,
+    };
+    cfg.validate_in(runtime_env)?;
+    Ok(Some(cfg))
 }
 
 pub fn handle_mcp_message(message: &Value) -> Option<Value> {
@@ -1190,7 +1469,11 @@ fn read_frame(reader: &mut impl std::io::BufRead) -> anyhow::Result<Option<Value
     }
     let mut buffer = vec![0u8; length];
     reader.read_exact(&mut buffer)?;
-    Ok(Some(serde_json::from_slice(&buffer)?))
+    let text = std::str::from_utf8(&buffer)
+        .map_err(|err| anyhow::anyhow!("FAIL_CLOSED: frame MCP contém UTF-8 inválido: {err}"))?;
+    let value = arkhe_verify_core::parse_json_value_no_duplicate_keys(text.as_bytes())
+        .map_err(|err| anyhow::anyhow!("FAIL_CLOSED: frame MCP rejeitado (F0.1): {err}"))?;
+    Ok(Some(value))
 }
 
 fn write_frame(writer: &mut impl std::io::Write, message: &Value) -> anyhow::Result<()> {
@@ -1898,7 +2181,7 @@ async fn verify_http(
     State(state): State<AppState>,
     OptionalScopedCaller(scoped_caller): OptionalScopedCaller<VerifyRead>,
     headers: HeaderMap,
-    Json(request): Json<VerifyRequest>,
+    StrictJson(request): StrictJson<VerifyRequest>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
@@ -2070,12 +2353,22 @@ async fn verify_http(
                             .into_response();
                     }
                 }
+            } else if let Some(ledger) = &state.cloud.billing_ledger {
+                match ledger.get_account(&tid) {
+                    Ok(acc) => acc,
+                    Err(err) => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({
+                                "code": "BILLING_LEDGER_UNAVAILABLE",
+                                "error": format!("billing ledger unavailable: {err}")
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
             } else {
-                state
-                    .cloud
-                    .billing_ledger
-                    .as_ref()
-                    .and_then(|ledger| ledger.get_account(&tid))
+                None
             };
             match account {
                 Some(acc) if matches!(acc.status.as_str(), "active" | "trialing") => {}
@@ -2279,12 +2572,22 @@ async fn verify_http(
                         .fetch_add(1, Ordering::Relaxed);
                 }
                 Err(error) => {
+                    let raw = error.to_string();
+                    if raw.contains("poisoned") {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({
+                                "code": "BILLING_LEDGER_UNAVAILABLE",
+                                "error": format!("falha ao registrar medição no ledger de faturamento: {raw}")
+                            })),
+                        )
+                            .into_response();
+                    }
                     state
                         .cloud
                         .metrics
                         .meter_conflict
                         .fetch_add(1, Ordering::Relaxed);
-                    let raw = error.to_string();
                     let status = if raw.contains("another receipt") {
                         StatusCode::CONFLICT
                     } else {
@@ -2328,12 +2631,22 @@ async fn verify_http(
                     .fetch_add(1, Ordering::Relaxed);
             }
             Err(error) => {
+                let raw = error.to_string();
+                if raw.contains("poisoned") {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({
+                            "code": "METER_INDEX_UNAVAILABLE",
+                            "error": format!("falha ao registrar evento de medição: {raw}")
+                        })),
+                    )
+                        .into_response();
+                }
                 state
                     .cloud
                     .metrics
                     .meter_conflict
                     .fetch_add(1, Ordering::Relaxed);
-                let raw = error.to_string();
                 let status = if raw.contains("another receipt") {
                     StatusCode::CONFLICT
                 } else {
@@ -2581,6 +2894,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_serves_without_database_url() {
+        let _env_lock = DATABASE_ENV_LOCK.lock().await;
         let previous = std::env::var("DATABASE_URL").ok();
         std::env::remove_var("DATABASE_URL");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6886,6 +7200,213 @@ mod tests {
         assert!(
             err.to_string().contains("FAIL_CLOSED"),
             "erro inesperado para excesso de cabeçalhos: {err}"
+        );
+    }
+
+    #[test]
+    fn stripe_startup_rejects_test_key_in_production() {
+        fn build_env<'a>(
+            arkhe_env: Option<&'a str>,
+            secret_key: &'a str,
+        ) -> std::collections::HashMap<&'static str, &'a str> {
+            let mut vars = std::collections::HashMap::from([
+                ("ARKHE_STRIPE_SECRET_KEY", secret_key),
+                ("ARKHE_STRIPE_PRICE_STARTER", "price_1QkStarterReal"),
+                ("ARKHE_STRIPE_PRICE_PRO", "price_1QkProReal"),
+                ("ARKHE_STRIPE_PRICE_ENTERPRISE", "price_1QkEnterpriseReal"),
+                (
+                    "ARKHE_BILLING_ALLOWED_REDIRECT_ORIGINS",
+                    "https://verify.arkhe.cloud",
+                ),
+            ]);
+            if let Some(env_val) = arkhe_env {
+                vars.insert("ARKHE_ENV", env_val);
+            }
+            vars
+        }
+
+        // Em produção explícita e com ARKHE_ENV ausente (padrão fail-closed = Production),
+        // chaves de teste devem falhar fechado na inicialização.
+        for arkhe_env in [Some("production"), None] {
+            for bad_key in ["sk_test_12345", "rk_test_12345", "pk_test_12345"] {
+                let vars = build_env(arkhe_env, bad_key);
+                let err = load_stripe_checkout_config_from_lookup(|k| {
+                    vars.get(k).map(|v| (*v).to_string())
+                })
+                .expect_err(&format!(
+                    "startup Stripe deve rejeitar '{bad_key}' quando ARKHE_ENV={arkhe_env:?}"
+                ));
+                assert!(
+                    err.to_string().contains("FAIL_CLOSED"),
+                    "esperava erro FAIL_CLOSED para '{bad_key}', obteve: {err}"
+                );
+            }
+        }
+
+        // Em produção com chave live válida, o startup deve aceitar.
+        for live_key in ["sk_live_prod_valid_key", "rk_live_prod_valid_key"] {
+            let vars = build_env(Some("production"), live_key);
+            let cfg =
+                load_stripe_checkout_config_from_lookup(|k| vars.get(k).map(|v| (*v).to_string()))
+                    .expect("startup Stripe deve aceitar chave live em produção")
+                    .expect("configuração Stripe deve estar presente");
+            assert_eq!(cfg.secret_key, live_key);
+        }
+
+        // Em development e staging, chaves de teste são aceitas.
+        for non_prod in ["development", "staging"] {
+            let vars = build_env(Some(non_prod), "sk_test_12345");
+            let cfg =
+                load_stripe_checkout_config_from_lookup(|k| vars.get(k).map(|v| (*v).to_string()))
+                    .expect("startup Stripe deve aceitar chave de teste fora de produção")
+                    .expect("configuração Stripe deve estar presente");
+            assert_eq!(cfg.secret_key, "sk_test_12345");
+        }
+    }
+
+    #[test]
+    fn read_frame_rejects_duplicate_json_keys_fail_closed() {
+        use std::io::Cursor;
+
+        // 1. Chave duplicada no nível raiz (`method` sombreado) deve falhar fechado (F0.1).
+        let dup_root = br#"{"jsonrpc":"2.0","id":1,"method":"ping","method":"tools/call"}"#;
+        let frame_root = format!(
+            "Content-Length: {}\r\n\r\n{}",
+            dup_root.len(),
+            std::str::from_utf8(dup_root).unwrap()
+        );
+        let mut cursor_root = Cursor::new(frame_root.into_bytes());
+        let err_root = read_frame(&mut cursor_root)
+            .expect_err("read_frame deve rejeitar chave JSON duplicada no nível raiz (F0.1)");
+        assert!(
+            err_root.to_string().contains("duplicate JSON object key"),
+            "erro esperado mencionando chave duplicada, obtido: {err_root}"
+        );
+
+        // 2. Chave duplicada aninhada em `params.arguments` também deve falhar fechado.
+        let dup_nested = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"verify_receipt","arguments":{"tenant":"a","tenant":"b"}}}"#;
+        let frame_nested = format!(
+            "Content-Length: {}\r\n\r\n{}",
+            dup_nested.len(),
+            std::str::from_utf8(dup_nested).unwrap()
+        );
+        let mut cursor_nested = Cursor::new(frame_nested.into_bytes());
+        let err_nested = read_frame(&mut cursor_nested)
+            .expect_err("read_frame deve rejeitar chave JSON duplicada aninhada (F0.1)");
+        assert!(
+            err_nested.to_string().contains("duplicate JSON object key"),
+            "erro esperado mencionando chave duplicada aninhada, obtido: {err_nested}"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_http_rejects_duplicate_json_keys_with_400() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router_with(AppState::default()))
+                .await
+                .unwrap();
+        });
+
+        let dup_payload = br#"{"tenant":"a","tenant":"b","receipt":{},"trust":{}}"#;
+        let (st, raw) = raw_http_request(addr, "POST", "/v1/verify", &[], dup_payload).await;
+        assert_eq!(
+            st, 400,
+            "POST /v1/verify deve rejeitar chave JSON duplicada com HTTP 400: {raw}"
+        );
+        assert!(
+            raw.contains("DUPLICATE_JSON_KEY") || raw.contains("duplicate JSON object key"),
+            "resposta HTTP 400 deve sinalizar chave duplicada F0.1: {raw}"
+        );
+    }
+
+    #[test]
+    fn tenant_rosters_load_rejects_duplicate_json_keys_fail_closed() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("arkhe-rosters-dup-{stamp}.json"));
+        let trust_raw = include_str!("../../../fixtures/gate0/trust.json");
+        let dup_rosters = format!(
+            r#"{{"schema":"{TENANT_ROSTERS_SCHEMA}","tenants":{{"gate0":[{trust_raw}],"gate0":[{trust_raw}]}}}}"#
+        );
+        std::fs::write(&path, dup_rosters).unwrap();
+
+        let result = TenantRosters::load(&path);
+        let _ = std::fs::remove_file(&path);
+
+        let err = result.expect_err(
+            "TenantRosters::load deve rejeitar chaves JSON duplicadas em tenants (F0.1)",
+        );
+        assert!(
+            err.to_string().contains("duplicate"),
+            "erro esperado mencionando chave duplicada, obtido: {err}"
+        );
+    }
+
+    #[test]
+    fn tenant_rosters_load_rejects_duplicate_keys() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("arkhe-rosters-dup-simple-{stamp}.json"));
+        let dup_rosters = r#"{"schema":"arkhe-tenant-rosters/v1","tenants":{"acme":[],"acme":[]}}"#;
+        std::fs::write(&path, dup_rosters).unwrap();
+
+        let err = TenantRosters::load(&path)
+            .expect_err("TenantRosters::load deve rejeitar chave de tenant duplicada (F0.1)");
+        let _ = std::fs::remove_file(&path);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("duplicate JSON object key") || msg.contains("chaves duplicadas"),
+            "erro inesperado para chave duplicada em TenantRosters::load: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_http_rejects_duplicate_json_keys_with_problem_details() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(None);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let receipt_raw = include_str!("../../../fixtures/gate0/admission.json");
+        // Duplicação de chave dentro de `trust.keys` (`BTreeMap`) seria aceita silenciosamente por `axum::Json`.
+        let dup_payload = format!(
+            r#"{{"receipt":{receipt_raw},"trust":{{"schema":"arkhe-trust/v1","purpose":"gate0-lab","keys":{{"flow":"{}","flow":"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"}}}},"expect_purpose":"gate0-lab"}}"#,
+            "00".repeat(32)
+        );
+
+        let (status, raw) =
+            raw_http_request(addr, "POST", "/v1/verify", &[], dup_payload.as_bytes()).await;
+        assert_eq!(
+            status, 400,
+            "POST /v1/verify deve retornar 400 Bad Request para chave JSON duplicada: {raw}"
+        );
+        assert!(
+            raw.to_ascii_lowercase()
+                .contains("content-type: application/problem+json"),
+            "esperado Content-Type application/problem+json (RFC 9457): {raw}"
+        );
+        let body: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["status"], 400, "body={body}");
+        assert_eq!(body["code"], "DUPLICATE_JSON_KEY", "body={body}");
+        assert!(
+            body["type"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("urn:arkhe:problem:")),
+            "ProblemDetails.type inválido: {body}"
+        );
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("duplicate")),
+            "ProblemDetails.detail deve mencionar duplicate: {body}"
         );
     }
 }

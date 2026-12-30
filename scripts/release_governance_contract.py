@@ -15,11 +15,18 @@ import hashlib
 import json
 import math
 import re
+import sys
 import unicodedata
 from collections.abc import Mapping
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, NamedTuple
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import loads_strict_json  # noqa: E402
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -710,7 +717,7 @@ def load_pol_g1_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     schema_path = root / POL_G1_EVIDENCE_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Schema POL-G1 não encontrado: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Schema POL-G1 deve ser objeto JSON: {schema_path}")
     return data
@@ -721,7 +728,7 @@ def load_pol_g2_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     schema_path = root / POL_G2_EVIDENCE_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Schema POL-G2 não encontrado: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Schema POL-G2 deve ser objeto JSON: {schema_path}")
     return data
@@ -732,7 +739,7 @@ def load_pol_g3_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     schema_path = root / POL_G3_EVIDENCE_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Schema POL-G3 não encontrado: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Schema POL-G3 deve ser objeto JSON: {schema_path}")
     return data
@@ -854,7 +861,7 @@ def load_trusted_base_manifest_schema(root: Path = DEFAULT_ROOT) -> dict[str, An
     schema_path = root / TRUSTED_BASE_MANIFEST_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Trusted base manifest schema not found: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Trusted base manifest schema must be a JSON object: {schema_path}")
     return data
@@ -865,7 +872,7 @@ def load_gate0_v2_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     schema_path = root / GATE0_V2_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Gate 0 v2 schema not found: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Gate 0 v2 schema must be a JSON object: {schema_path}")
     return data
@@ -879,7 +886,11 @@ def _matches_json_type(value: Any, expected_type: str) -> bool:
     if expected_type == "integer":
         return isinstance(value, int) and not isinstance(value, bool)
     if expected_type == "number":
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and (isinstance(value, int) or math.isfinite(value))
+        )
     if expected_type == "string":
         return isinstance(value, str)
     if expected_type == "array":
@@ -1009,55 +1020,12 @@ class ReleaseManifestVerificationResult(NamedTuple):
     errors: tuple[str, ...]
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Constrói objeto JSON em O(N) rejeitando chaves duplicadas (inclusive colisões NFC)."""
-    obj: dict[str, Any] = {}
-    seen_nfc: set[str] = set()
-    for key, value in pairs:
-        try:
-            key.encode("utf-8", errors="strict")
-        except UnicodeEncodeError as exc:
-            raise ValueError(
-                "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida em modo estrito."
-            ) from exc
-        nfc_key = unicodedata.normalize("NFC", key)
-        if key in obj or nfc_key in seen_nfc:
-            raise ValueError(f"FAIL_CLOSED: chave JSON duplicada detectada: {key!r}")
-        seen_nfc.add(nfc_key)
-        obj[key] = value
-    return obj
-
-
-def _reject_non_finite_json_constant(constant: str) -> Any:
-    """Rejeita constantes JSON não finitas (`NaN`, `Infinity`, `-Infinity`)."""
-    raise ValueError(f"FAIL_CLOSED: constante JSON não finita proibida: {constant!r}")
-
-
-def loads_strict_json(raw_text: str) -> Any:
-    """Desserializa JSON em modo estrito fail-closed (sem chaves duplicadas ou NaN/Infinity)."""
-    if not isinstance(raw_text, str):
-        raise ValueError(
-            f"FAIL_CLOSED: entrada JSON estrita deve ser str, obtido {type(raw_text).__name__}"
-        )
-    try:
-        raw_text.encode("utf-8", errors="strict")
-    except UnicodeEncodeError as exc:
-        raise ValueError(
-            "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida em modo estrito."
-        ) from exc
-    return json.loads(
-        raw_text,
-        object_pairs_hook=_reject_duplicate_json_keys,
-        parse_constant=_reject_non_finite_json_constant,
-    )
-
-
 def load_release_manifest_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     """Carrega `schemas/release-evidence/release-manifest.v1.schema.json`."""
     schema_path = root / RELEASE_MANIFEST_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Schema do manifesto de release não encontrado: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Schema do manifesto de release deve ser objeto JSON: {schema_path}")
     return data
@@ -1241,6 +1209,7 @@ def verify_release_manifest_checksums(
         for iface in interfaces:
             if not isinstance(iface, dict):
                 continue
+            family = str(iface.get("family") or "desconhecida")
             for rel_build in iface.get("build_paths", []):
                 if not isinstance(rel_build, str):
                     continue
@@ -1292,8 +1261,9 @@ def verify_release_manifest_checksums(
                         error_codes,
                         errors,
                         ERR_RELEASE_MANIFEST_SHA256_MISMATCH,
-                        f"Divergência de integridade em {rel_path}: esperado sha256={expected_sha} "
-                        f"({expected_size} B), obtido sha256={actual_sha} ({actual_size} B).",
+                        f"Divergência de integridade em {rel_path} (família={family}): "
+                        f"esperado sha256={expected_sha} ({expected_size} B), "
+                        f"obtido sha256={actual_sha} ({actual_size} B).",
                     )
 
     return ReleaseManifestVerificationResult(
@@ -1303,3 +1273,47 @@ def verify_release_manifest_checksums(
         error_codes=tuple(error_codes),
         errors=tuple(errors),
     )
+
+
+_STRICT_HEX_LOWER_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+_STRICT_HEX_ANY_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
+
+
+def decode_strict_hex(
+    value: object,
+    *,
+    expected_bytes: int | None = None,
+    require_lowercase: bool = True,
+    allow_empty: bool = False,
+) -> bytes:
+    """Decodifica string hexadecimal estrita sem espaços em branco (stdlib pura, fail-closed)."""
+    if expected_bytes is not None and (
+        isinstance(expected_bytes, bool)
+        or not isinstance(expected_bytes, int)
+        or expected_bytes < 0
+    ):
+        raise ValueError(f"expected_bytes deve ser inteiro >= 0 (recebido {expected_bytes!r})")
+    if not isinstance(value, str):
+        raise ValueError(f"Valor hexadecimal deve ser str (recebido {type(value).__name__})")
+    if len(value) == 0:
+        if not allow_empty:
+            raise ValueError("String hexadecimal vazia não permitida")
+        if expected_bytes is not None and expected_bytes != 0:
+            raise ValueError(
+                f"String hexadecimal vazia não corresponde a expected_bytes={expected_bytes}"
+            )
+        return b""
+    if len(value) % 2 != 0:
+        raise ValueError(f"String hexadecimal deve ter comprimento par (recebido {len(value)})")
+    if expected_bytes is not None and len(value) != expected_bytes * 2:
+        raise ValueError(
+            f"String hexadecimal deve ter exatamente {expected_bytes * 2} caracteres "
+            f"({expected_bytes} bytes), recebido {len(value)}"
+        )
+    allowed_chars = _STRICT_HEX_LOWER_CHARS if require_lowercase else _STRICT_HEX_ANY_CHARS
+    if any(ch not in allowed_chars for ch in value):
+        raise ValueError(
+            "String hexadecimal contém caractere inválido (espaços em branco, prefixos ou "
+            "maiúsculas não permitidas são rejeitados fail-closed)"
+        )
+    return bytes.fromhex(value)

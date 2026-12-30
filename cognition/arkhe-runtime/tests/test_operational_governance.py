@@ -10677,7 +10677,7 @@ def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
                 "schema": canonical_obj["payload"]["statements"]["schema"],
                 "effects": list(canonical_obj["payload"]["statements"]["effects"]),
                 "reserved": list(canonical_obj["payload"]["statements"]["reserved"]),
-                "jurisdictions": ["BR"],
+                "jurisdictions": list(canonical_obj["payload"]["statements"]["jurisdictions"]),
             },
         },
         "version": 1,
@@ -10827,7 +10827,7 @@ def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
 def test_camada0_anchor_rejects_missing_jurisdictions_and_case_whitespace_effect_reserved_overlap() -> (
     None
 ):
-    """Guardrail 1: falha se jurisdictions voltar a ser opcional ou se disjunção/matching deixar de aplicar .strip().lower()."""
+    """Guardrail 1: valida tabela compartilhada de vetores negativos F0.1, contrato obrigatório de jurisdictions e normalização strip/lower."""
     import copy
     import json
 
@@ -10836,6 +10836,19 @@ def test_camada0_anchor_rejects_missing_jurisdictions_and_case_whitespace_effect
         PhiCBoundaryVerdict,
         _default_camada0_constitution_path,
     )
+
+    # 0. Tabela compartilhada de vetores negativos F0.1 (executada em paridade com gate.rs).
+    vectors_path = (
+        _default_camada0_constitution_path().parent
+        / "camada0-anchor-negative-parity-vectors-v1.json"
+    )
+    vectors_doc = json.loads(vectors_path.read_text(encoding="utf-8"))
+    vectors = vectors_doc["vectors"]
+    assert len(vectors) >= 10
+
+    for vector in vectors:
+        with pytest.raises(ValueError, match="CONSTITUTION-v1.json"):
+            Camada0ConstitutionAnchor.from_json(vector["raw_json"])
 
     canonical_raw = _default_camada0_constitution_path().read_text(encoding="utf-8")
     canonical_obj = json.loads(canonical_raw)
@@ -10851,7 +10864,7 @@ def test_camada0_anchor_rejects_missing_jurisdictions_and_case_whitespace_effect
             sha256="0" * 64,
         )
 
-    # 2. Ausência ou null em `statements.jurisdictions` falha fechado (paridade gate.rs:417-428).
+    # 2. Ausência ou null em `statements.jurisdictions` falha fechado (paridade gate.rs).
     missing_jurisdictions = copy.deepcopy(canonical_obj)
     del missing_jurisdictions["payload"]["statements"]["jurisdictions"]
     with pytest.raises(ValueError, match="jurisdictions"):
@@ -10862,7 +10875,7 @@ def test_camada0_anchor_rejects_missing_jurisdictions_and_case_whitespace_effect
     with pytest.raises(ValueError, match="jurisdictions"):
         Camada0ConstitutionAnchor.from_json(json.dumps(null_jurisdictions))
 
-    # 3. Disjunção normalizada `effects ∩ reserved` rejeita colisão com caixa/espaços (paridade gate.rs:519-544).
+    # 3. Disjunção normalizada `effects ∩ reserved` rejeita colisão com caixa/espaços (paridade gate.rs).
     overlap_effect_ws_case = copy.deepcopy(canonical_obj)
     overlap_effect_ws_case["payload"]["statements"]["effects"] = ["  MODIFY_CONSTITUTION  "]
     overlap_effect_ws_case["payload"]["statements"]["reserved"] = ["modify_constitution"]
@@ -12006,3 +12019,283 @@ def test_capability_token_and_envelope_enforce_root_policy_jurisdictions_fail_cl
         now=NOW,
     )
     assert decision.approved is True
+
+
+def test_verify_capability_token_rejects_out_of_policy_jurisdiction() -> None:
+    """Valida jurisdição alvo contra `root_policy.jurisdictions` sem alterar payload assinado."""
+    fx = _make_fixture()
+    token: CapabilityToken = fx["token"]
+    root_policy: RootPolicy = fx["root_policy"]
+    registry: EvaluatorKeyRegistry = fx["registry"]
+    controller: OperationalGovernanceController = fx["controller"]
+
+    # 1. O payload assinado do CapabilityToken permanece inalterado (Rank 2: sem campo jurisdiction).
+    assert "jurisdiction" not in token.canonical_signing_payload()
+    assert root_policy.jurisdictions == ("BR",)
+
+    # 2. Jurisdição autorizada na RootPolicy passa sem erro em verify_capability_token.
+    verify_capability_token(
+        token,
+        root_policy=root_policy,
+        key_registry=registry,
+        now=NOW,
+        jurisdiction="BR",
+    )
+
+    # 3. Jurisdição fora da RootPolicy é rejeitada fail-closed em verify_capability_token.
+    with pytest.raises(CapabilityViolationError) as exc_out:
+        verify_capability_token(
+            token,
+            root_policy=root_policy,
+            key_registry=registry,
+            now=NOW,
+            jurisdiction="US",
+        )
+    assert exc_out.value.reason == "jurisdiction_outside_root_policy"
+    assert exc_out.value.invariant == "F0-I07"
+
+    # 4. Códigos ISO-3166-1 alpha-2 malformados são rejeitados fail-closed.
+    for invalid_jurisdiction in ("", "br", "BRA", "B1"):
+        with pytest.raises(CapabilityViolationError) as exc_invalid:
+            verify_capability_token(
+                token,
+                root_policy=root_policy,
+                key_registry=registry,
+                now=NOW,
+                jurisdiction=invalid_jurisdiction,
+            )
+        assert exc_invalid.value.reason == "invalid_jurisdiction"
+        assert exc_invalid.value.invariant == "F0-I07"
+
+    # 5. Integração consumidor (ActionGate / OperationalEnvelope):
+    #    - Jurisdição fora da RootPolicy no envelope ou request é bloqueada fail-closed.
+    out_of_policy_envelope = replace(fx["envelope"], jurisdiction="US")
+    out_of_policy_req = _make_request(
+        fx,
+        op_char="8",
+        idem_key="idem-jur-out-env",
+        envelope=out_of_policy_envelope,
+    )
+    with pytest.raises(CapabilityViolationError) as exc_gate_env:
+        controller.prepare_action(out_of_policy_req, now=NOW)
+    assert exc_gate_env.value.reason == "jurisdiction_outside_root_policy"
+    assert exc_gate_env.value.invariant == "F0-I07"
+
+    out_of_policy_req_only = _make_request(
+        fx,
+        op_char="9",
+        idem_key="idem-jur-out-req",
+        jurisdiction="US",
+    )
+    with pytest.raises(CapabilityViolationError) as exc_gate_req:
+        controller.prepare_action(out_of_policy_req_only, now=NOW)
+    assert exc_gate_req.value.reason == "jurisdiction_outside_root_policy"
+    assert exc_gate_req.value.invariant == "F0-I07"
+
+    #    - Divergência entre jurisdição do request e do envelope bloqueia fail-closed.
+    br_envelope = replace(fx["envelope"], jurisdiction="BR")
+    mismatch_req = _make_request(
+        fx,
+        op_char="a",
+        idem_key="idem-jur-mismatch",
+        envelope=br_envelope,
+        jurisdiction="US",
+    )
+    with pytest.raises(EnvelopeViolationError) as exc_mismatch:
+        controller.prepare_action(mismatch_req, now=NOW)
+    assert exc_mismatch.value.reason == "envelope_jurisdiction_mismatch"
+    assert exc_mismatch.value.invariant == "F0-I07"
+
+    #    - Envelope com código de jurisdição malformado falha na construção.
+    with pytest.raises(EnvelopeViolationError) as exc_env_invalid:
+        replace(fx["envelope"], jurisdiction="br")
+    assert exc_env_invalid.value.reason == "invalid_envelope_jurisdiction"
+
+    #    - Caminho válido no consumidor aprova normalmente com jurisdição autorizada ("BR").
+    valid_req = _make_request(
+        fx,
+        op_char="b",
+        idem_key="idem-jur-valid",
+        envelope=br_envelope,
+        jurisdiction="BR",
+    )
+    decision = controller.prepare_action(valid_req, now=NOW)
+    assert decision.approved is True
+
+
+@pytest.mark.parametrize(
+    ("bad_hex", "expected_len"),
+    [
+        ("aa" + (" " * 60) + "bb", 64),
+        ("aa" + ("\t" * 60) + "bb", 64),
+        ("aa" + ("\n" * 60) + "bb", 64),
+        ("0xaa" + (" " * 60) + "bb", 64),
+        ("A" * 64, 64),
+        ("aa" + (" " * 124) + "bb", 128),
+        ("aa" + ("\t" * 124) + "bb", 128),
+        ("aa" + ("\n" * 124) + "bb", 128),
+        ("A" * 128, 128),
+    ],
+)
+def test_operational_governance_require_lower_hex_rejects_whitespace_and_uppercase(
+    bad_hex: str, expected_len: int
+) -> None:
+    """Validador _require_lower_hex de operational_governance deve rejeitar whitespace interno e maiúsculas."""
+    from arkhe_runtime.operational_governance import (
+        OperationalGovernanceError,
+        _require_lower_hex,
+    )
+
+    with pytest.raises(OperationalGovernanceError) as exc_info:
+        _require_lower_hex(bad_hex, expected_len, "digest")
+    assert exc_info.value.reason == "invalid_digest"
+
+
+@pytest.mark.parametrize(
+    "bad_env_digest",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+    ],
+)
+def test_verify_independent_replication_quorum_rejects_whitespace_env_digest(
+    bad_env_digest: str,
+) -> None:
+    """verify_independent_replication_quorum deve rejeitar environment_digest com whitespace interno."""
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
+    from arkhe_runtime.independent_assurance import (
+        AssuranceGateStatus,
+        ExternalEvaluatorIdentity,
+        ExternalEvaluatorRole,
+        ReplicationMode,
+        sign_blind_replication_attestation,
+    )
+    from arkhe_runtime.operational_governance import (
+        CapabilityViolationError,
+        IndependentReplicationQuorum,
+        verify_independent_replication_quorum,
+    )
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding,
+        NoEncryption,
+        PrivateFormat,
+        PublicFormat,
+    )
+
+    priv = Ed25519PrivateKey.generate()
+    priv_hex = priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()).hex()
+    pub_hex = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys={pub_hex})
+    evaluator = ExternalEvaluatorIdentity(
+        evaluator_id="ext-strict-hex-rep",
+        organization="org-independent-strict-hex",
+        credential_id="cred-strict-hex",
+        process_id="proc-strict-hex",
+        pubkey_hex=pub_hex,
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+    att = sign_blind_replication_attestation(
+        replication_id="rep-strict-hex",
+        evaluator=evaluator,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=_hex64("a"),
+        replicated_artifact_digest=_hex64("b"),
+        replicated_dependency_root_digest=_hex64("c"),
+        environment_digest=_hex64("d"),
+        replicated_metrics={"avc_composite_index": 0.91},
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=NOW - 20,
+        expires_at=NOW + 600,
+        evaluator_private_key_hex=priv_hex,
+    )
+    object.__setattr__(att, "environment_digest", bad_env_digest)
+    quorum = IndependentReplicationQuorum(
+        trainer_org_id="org-trainer-strict-hex",
+        trainer_key_fingerprint=_hex64("1"),
+        attestations=(att,),
+        min_independent_verifiers=1,
+        trainer_environment_digest=_hex64("e"),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_info:
+        verify_independent_replication_quorum(quorum, key_registry=registry, now=NOW)
+    assert exc_info.value.reason == "missing_independent_non_coi_replication"
+    assert "environment_digest" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("bad_hex", "length"),
+    [
+        ("aa" + (" " * 60) + "bb", 64),
+        ("aa\t" + ("0" * 60) + "bb", 64),
+        ("0x" + ("a" * 62), 64),
+        ("aa" + (" " * 124) + "bb", 128),
+    ],
+)
+def test_operational_governance_hex_validators_reject_whitespace_bypass(
+    bad_hex: str, length: int
+) -> None:
+    """Fail-closed: _require_lower_hex e env_digest em verify_independent_replication_quorum rejeitam whitespace."""
+    from arkhe_runtime.independent_assurance import (
+        BlindReplicationAttestation,
+        EvaluatorKeyRegistry,
+        ExternalEvaluatorIdentity,
+        ExternalEvaluatorRole,
+    )
+    from arkhe_runtime.operational_governance import (
+        IndependentReplicationQuorum,
+        OperationalGovernanceError,
+        _require_lower_hex,
+        verify_independent_replication_quorum,
+    )
+
+    assert _require_lower_hex("a" * length, length, "digest") == "a" * length
+    with pytest.raises(OperationalGovernanceError) as exc_lower:
+        _require_lower_hex(bad_hex, length, "digest")
+    assert exc_lower.value.reason == "invalid_digest"
+
+    if length == 64:
+        evaluator = ExternalEvaluatorIdentity(
+            evaluator_id="eval-hex-guard-1",
+            organization="org-independent-audit",
+            credential_id="cred-hex-guard-1",
+            process_id="proc-hex-guard-1",
+            pubkey_hex="1" * 64,
+            role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+        )
+        # Construção direta com environment_digest malformado (whitespace interno)
+        # para testar a barreira independente de verify_independent_replication_quorum.
+        attestation = BlindReplicationAttestation(
+            replication_id="rep-hex-guard-1",
+            evaluator=evaluator,
+            replication_mode=ReplicationMode.BLIND,
+            replicated_bundle_digest="a" * 64,
+            replicated_artifact_digest="b" * 64,
+            replicated_dependency_root_digest="c" * 64,
+            environment_digest=bad_hex,
+            replicated_metrics={"avc_composite_index": 0.91},
+            replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+            criteria_satisfied=True,
+            replicated_at=NOW - 10,
+            expires_at=NOW + 600,
+            signature_hex="d" * 128,
+        )
+        quorum = IndependentReplicationQuorum(
+            trainer_org_id="org-trainer-main",
+            trainer_key_fingerprint="e" * 64,
+            trainer_environment_digest="f" * 64,
+            min_independent_verifiers=1,
+            attestations=(attestation,),
+        )
+        with pytest.raises(CapabilityViolationError) as exc_env:
+            verify_independent_replication_quorum(
+                quorum,
+                key_registry=EvaluatorKeyRegistry(),
+                expected_manifest_digest="b" * 64,
+                expected_dependency_root_digest="c" * 64,
+                now=NOW,
+            )
+        assert exc_env.value.reason == "missing_independent_non_coi_replication"
+        assert "environment_digest" in str(exc_env.value)

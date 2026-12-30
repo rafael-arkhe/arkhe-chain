@@ -180,6 +180,28 @@ def _build_egress_opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler)
 
 
+def _no_duplicate_object_pairs(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"FAIL_CLOSED: chave JSON duplicada detectada: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_json_constant(token):
+    raise ValueError(f"FAIL_CLOSED: constante JSON não finita rejeitada: {token!r}")
+
+
+def _loads_strict_json(raw):
+    """Faz parsing estrito de JSON rejeitando chaves duplicadas e constantes não finitas."""
+    return json.loads(
+        raw,
+        object_pairs_hook=_no_duplicate_object_pairs,
+        parse_constant=_reject_json_constant,
+    )
+
+
 def _safe_urlopen_json(
     request,
     *,
@@ -193,7 +215,7 @@ def _safe_urlopen_json(
     opener = _build_egress_opener()
     with opener.open(request, timeout=timeout_secs) as response:
         raw = _read_bounded_bytes(response, max_bytes=max_bytes)
-    return json.loads(raw.decode("utf-8"))
+    return _loads_strict_json(raw.decode("utf-8"))
 
 
 _OPTIONAL_BINDING_KEYS = (
@@ -243,7 +265,7 @@ def verify_http(base_url, receipt, trust, expect_purpose, accept_language=None, 
         detail = raw or str(exc.reason)
         if raw:
             try:
-                payload = json.loads(raw)
+                payload = _loads_strict_json(raw)
                 if isinstance(payload, dict):
                     code = payload.get("code")
                     detail = payload.get("message") or payload.get("error") or detail
@@ -348,7 +370,7 @@ def verify_mcp(binary, receipt, trust, expect_purpose, **bindings):
         content = response["result"].get("content") or []
         msg = content[0].get("text") if content and isinstance(content[0], dict) else ""
         raise RuntimeError(msg or t("sdk.mcp_tool_error"))
-    return json.loads(response["result"]["content"][0]["text"])
+    return _loads_strict_json(response["result"]["content"][0]["text"])
 
 
 def _request(process, message):
@@ -374,4 +396,4 @@ def _read(stdout):
             length = int(line.split(b":", 1)[1].strip())
     if length is None:
         raise RuntimeError("quadro MCP sem cabeçalho Content-Length")
-    return json.loads(stdout.read(length).decode())
+    return _loads_strict_json(stdout.read(length).decode())

@@ -1,4 +1,6 @@
 pub mod canonical;
+pub mod job_protocol;
+pub mod privacy_overlay;
 
 use std::fs::OpenOptions;
 use std::io::{self, Read};
@@ -9,6 +11,23 @@ pub use arkhe_core::{
     Digest32,
 };
 pub use canonical::{from_strict_json_slice, CanonicalError};
+pub use job_protocol::{
+    AddressCheckEvidence, AddressChecker, CallToken, CallTokenSigner, HaltState, JobDescriptor,
+    JobProtocolEngine, JobProtocolError, JobReceipt, JobReceiptVerifier, JobRecord, JobState,
+    RevokedTokenRecord, StopConfirmation, WardenGate, WorkerTerminationProof,
+    ARKHE_JOB_PROTOCOL_VERSION, CALL_TOKEN_SIGNING_DOMAIN, JOB_RECEIPT_SIGNING_DOMAIN,
+    WORKER_TERMINATION_SIGNING_DOMAIN,
+};
+pub use privacy_overlay::{
+    validate_daemon_hosting, FallbackPolicy, GatewayHealthStatus, GatewaySessionBinding,
+    OverlayDaemonKind, OverlayGatewayHealthProbe, OverlayGatewayTarget, PrivacyAuditEventKind,
+    PrivacyMode, PrivacyOverlayAuditEvent, PrivacyOverlayAuditSink, PrivacyOverlayEnforcer,
+    PrivacyOverlayError, PrivacySessionRequest, RuntimeDomain, TorGatewayConfig,
+    VerifiedPrivacySession, WireGuardGatewayConfig, PRIVACY_OVERLAY_AUDIT_DOMAIN,
+    PRIVACY_OVERLAY_POLICY_VERSION, PRIVACY_SESSION_DIGEST_DOMAIN, STANDARD_IP_EXPOSURE_NOTICE,
+    TOR_ONION_PRIVACY_NOTICE, TOR_V3_ONION_LABEL_LEN, TOR_V3_ONION_SUFFIX, TOR_V3_VERSION_BYTE,
+    WIREGUARD_PRIVACY_NOTICE,
+};
 pub use zeroize::Zeroizing;
 
 /// Lê atomicamente um arquivo regular em `path` com limite rígido de `max_bytes`,

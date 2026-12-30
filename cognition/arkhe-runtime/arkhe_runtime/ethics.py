@@ -242,11 +242,14 @@ class EthicsModule:
             and not isinstance(saturation_probability, bool)
             and math.isfinite(saturation_probability)
         )
+        sat_valid = sat_finite and 0.0 <= saturation_probability <= 1.0
 
         if not self.intact():
             reasons.append("value model integrity violation (fail-closed)")
         elif not sat_finite:
             reasons.append("non-finite saturation probability")
+        elif not sat_valid:
+            reasons.append("saturation probability out of [0, 1] range")
         elif normalized == _PURGE_CANONICAL:
             if (
                 anchor != "CRITICAL_STRESS"
@@ -275,7 +278,7 @@ class EthicsModule:
         value_score = self.value_model.score_action(
             normalized,
             anchor,
-            saturation_probability if sat_finite else 1.0,
+            saturation_probability if sat_valid else 1.0,
             verdict=verdict,
             penalty=penalty,
         )

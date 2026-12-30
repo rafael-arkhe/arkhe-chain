@@ -20,6 +20,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
+from arkhe_runtime.f01_jcs_core import is_strict_hex
+
 RVF_SCHEMA_VERSION: str = "arkhe.rvf.container.v1"
 RVF_FORMAT_TAG: str = "RVF"
 
@@ -118,20 +120,16 @@ def _require_strict_non_neg_int(value: Any, field_name: str, code: RvfRvqsErrorC
 
 
 def _require_hex64(value: Any, field_name: str, code: RvfRvqsErrorCode) -> str:
-    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+    if not isinstance(value, str) or not is_strict_hex(
+        value,
+        expected_len=64,
+        lowercase_only=True,
+    ):
         raise RvfRvqsContractError(
-            f"Campo '{field_name}' deve ser digest hexadecimal minúsculo de 64 caracteres.",
+            f"Campo '{field_name}' deve ser digest hexadecimal minúsculo estrito de 64 caracteres.",
             code=code,
             details={"field": field_name},
         )
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
-        raise RvfRvqsContractError(
-            f"Campo '{field_name}' contém caracteres hexadecimais inválidos.",
-            code=code,
-            details={"field": field_name},
-        ) from exc
     return value
 
 
@@ -142,29 +140,18 @@ def _require_bytes32_hex(
     *,
     allow_zero: bool = True,
 ) -> str:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not is_strict_hex(
+        value,
+        expected_len=64,
+        lowercase_only=True,
+        allow_0x_prefix=True,
+    ):
         raise RvfRvqsContractError(
-            f"Campo bytes32 '{field_name}' deve ser string hexadecimal.",
+            f"Campo bytes32 '{field_name}' exige 64 caracteres hexadecimais minúsculos estritos.",
             code=code,
             details={"field": field_name},
         )
-    raw = value.strip().lower()
-    if raw.startswith("0x"):
-        raw = raw[2:]
-    if len(raw) != 64:
-        raise RvfRvqsContractError(
-            f"Campo bytes32 '{field_name}' exige exatamente 64 caracteres hexadecimais.",
-            code=code,
-            details={"field": field_name, "length": len(raw)},
-        )
-    try:
-        bytes.fromhex(raw)
-    except ValueError as exc:
-        raise RvfRvqsContractError(
-            f"Campo bytes32 '{field_name}' contém bytes hexadecimais inválidos.",
-            code=code,
-            details={"field": field_name},
-        ) from exc
+    raw = value[2:] if value.startswith("0x") else value
     if not allow_zero and raw == ("00" * 32):
         raise RvfRvqsContractError(
             f"Campo bytes32 '{field_name}' não pode ser totalmente nulo.",

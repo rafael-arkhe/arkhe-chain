@@ -156,7 +156,7 @@ repos:
         name: Verificador fail-closed do manifesto único de release e checksums SHA-256
         entry: python3 scripts/unified_release_packaging.py --check
         language: system
-        files: '^(config/release-manifest\.json|scripts/(unified_release_packaging|release_governance_contract)\.py|verification/crates/arkhe-verify-cli/Cargo\.toml|packaging/core/crates/arkhe-provenance-mcp/Cargo\.toml|integration/arkhe-pix/crates/arkhe-pix-cli/Cargo\.toml|packaging/e01/cli\.mjs|packaging/windows/(build\.py|Arkhe\.Launcher\.csproj|verify-artifacts\.py)|packaging/linux/build\.py|docker-compose\.yml|ops/(runtime|mcp|health-agent)/Dockerfile|packaging/core/deploy/(compose\.yaml|Dockerfile)|deploy/federation/(docker-compose\.yml|Dockerfile\.arkhe-runtime)|orchestration/arkhe-runtime/openapi\.json|apps/(arkhe-ask|arkhe-custody)/openapi\.json|integrations/arkhe-python-runtime/openapi\.json|integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation\.proto|integrations/mcp-server/(package\.json|src/index\.js)|integrations/verify-mcp/package\.json|packaging/core/sdk/arkhe_sdk\.py|cognition/arkhe-cognition-sdk/Cargo\.toml|orchestration/arkhe-runtime-client/Cargo\.toml|python/(arkhe-attestation|arkhe-native)/pyproject\.toml|packages/i18n-kit/package\.json)$'
+        files: '^(Cargo\.toml|config/release-manifest\.json|scripts/(unified_release_packaging|release_governance_contract)\.py|verification/crates/arkhe-verify-cli/Cargo\.toml|packaging/core/crates/arkhe-provenance-mcp/Cargo\.toml|integration/arkhe-pix/crates/arkhe-pix-cli/Cargo\.toml|packaging/e01/cli\.mjs|packaging/windows/(build\.py|Arkhe\.Launcher\.csproj|verify-artifacts\.py)|packaging/linux/build\.py|docker-compose\.yml|ops/(runtime|mcp|health-agent)/Dockerfile|packaging/core/deploy/(compose\.yaml|Dockerfile)|deploy/federation/(docker-compose\.yml|Dockerfile\.arkhe-runtime)|orchestration/arkhe-runtime/openapi\.json|apps/(arkhe-ask|arkhe-custody)/openapi\.json|integrations/arkhe-python-runtime/openapi\.json|integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation\.proto|integrations/mcp-server/(package\.json|src/index\.js)|integrations/verify-mcp/package\.json|packaging/core/sdk/arkhe_sdk\.py|cognition/arkhe-cognition-sdk/Cargo\.toml|orchestration/arkhe-runtime-client/Cargo\.toml|python/(arkhe-attestation|arkhe-native)/pyproject\.toml|packages/i18n-kit/package\.json)$'
         pass_filenames: false
       - id: softspace2-manifest-sync
         name: Verificador fail-closed de sincronização do manifesto Softspace² (SS-I18/SS-I19)
@@ -235,18 +235,6 @@ repos:
         language: system
         files: '^integration/arkhe-pix/.*\.(rs|toml)$'
         pass_filenames: false
-      - id: biome-site
-        name: Biome check (site)
-        entry: npm --prefix site run lint
-        language: system
-        files: '^site/'
-        pass_filenames: false
-      - id: site-lockfile-integrity
-        name: Verificador de integridade do package-lock.json do site contra tarballs em vendor/
-        entry: python3 -m unittest scripts/tests/test_site_lockfile_integrity.py
-        language: system
-        files: '^(vendor/.*\.tgz|site/package-lock\.json)$'
-        pass_filenames: false
       - id: ng-lint-melodic-lab
         name: Angular ESLint (apps/melodic-lab)
         entry: pnpm --filter @arkhe/melodic-lab lint
@@ -271,17 +259,35 @@ repos:
         language: system
         files: '^apps/preflight/'
         pass_filenames: false
+      - id: lint-enterprise
+        name: ESLint (apps/arkhe-enterprise)
+        entry: pnpm --filter @arkhe/enterprise lint
+        language: system
+        files: '^apps/arkhe-enterprise/'
+        pass_filenames: false
       - id: typecheck-enterprise
         name: TypeScript typecheck (apps/arkhe-enterprise)
         entry: pnpm --filter @arkhe/enterprise typecheck
         language: system
         files: '^apps/arkhe-enterprise/'
         pass_filenames: false
+      - id: lint-govtech
+        name: ESLint (apps/arkhe-govtech)
+        entry: pnpm --filter @arkhe/govtech lint
+        language: system
+        files: '^apps/arkhe-govtech/'
+        pass_filenames: false
       - id: typecheck-govtech
         name: TypeScript typecheck (apps/arkhe-govtech)
         entry: pnpm --filter @arkhe/govtech typecheck
         language: system
         files: '^apps/arkhe-govtech/'
+        pass_filenames: false
+      - id: lint-intra
+        name: ESLint (apps/arkhe-intra)
+        entry: pnpm --filter @arkhe/intra lint
+        language: system
+        files: '^apps/arkhe-intra/'
         pass_filenames: false
       - id: typecheck-intra
         name: TypeScript typecheck (apps/arkhe-intra)
@@ -300,6 +306,18 @@ repos:
         entry: pnpm --dir p2p run lint
         language: system
         files: '^p2p/'
+        pass_filenames: false
+      - id: typecheck-omninode-client-js
+        name: TypeScript typecheck (p2p/packages/omninode-client-js)
+        entry: npm --prefix p2p/packages/omninode-client-js run typecheck
+        language: system
+        files: '^p2p/packages/omninode-client-js/'
+        pass_filenames: false
+      - id: typecheck-p2p-browser-sdk
+        name: TypeScript typecheck (p2p/packages/p2p-browser-sdk)
+        entry: npm --prefix p2p/packages/p2p-browser-sdk run typecheck
+        language: system
+        files: '^p2p/packages/p2p-browser-sdk/'
         pass_filenames: false
       - id: foundry-fmt-agievm
         name: Foundry format check (contracts/agievm)

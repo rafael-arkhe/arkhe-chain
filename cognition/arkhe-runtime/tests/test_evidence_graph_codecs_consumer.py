@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import unicodedata
+from pathlib import Path
 
 import pytest
 from arkhe_runtime.evidence_graph_codecs import (
@@ -18,6 +20,7 @@ from arkhe_runtime.evidence_graph_codecs import (
     REASON_DUPLICATE_JSON_KEY,
     REASON_DUPLICATE_NODE_ID,
     REASON_INVALID_SCHEMA_VERSION,
+    REASON_INVALID_UTF8,
     REASON_MALFORMED_DOT,
     REASON_MALFORMED_GAI,
     REASON_MALFORMED_OG,
@@ -404,3 +407,160 @@ def test_undirected_graph_roundtrip_across_all_four_codecs() -> None:
         assert decoded == undirected
         assert decoded.directed is False
         assert decoded.canonical_digest() == undirected.canonical_digest()
+
+
+def test_codecs_reject_lone_surrogate_and_overflow_with_typed_error() -> None:
+    """`decode_gai`, `decode_og` e `decode_graphml` rejeitam `\\ud800` e `1e309` com `EvidenceGraphCodecError`."""
+    graph = _sample_evidence_graph()
+
+    # 1. `.gai` — lone surrogate (\ud800) e overflow IEEE-754 (1e309)
+    raw_gai = encode_gai(graph)
+    with pytest.raises(EvidenceGraphCodecError) as exc_gai_surrogate:
+        decode_gai(raw_gai.replace("Recibo AFiR #1", "\\ud800"))
+    assert exc_gai_surrogate.value.reason == REASON_INVALID_UTF8
+
+    with pytest.raises(EvidenceGraphCodecError) as exc_gai_overflow:
+        decode_gai('{"overflow": 1e309}')
+    assert exc_gai_overflow.value.reason == REASON_NON_FINITE_VALUE
+
+    # 2. `.og` — lone surrogate (\ud800) e overflow IEEE-754 (1e309)
+    raw_og = encode_og(graph)
+    with pytest.raises(EvidenceGraphCodecError) as exc_og_surrogate:
+        decode_og(raw_og.replace("Recibo AFiR #1", "\\ud800"))
+    assert exc_og_surrogate.value.reason == REASON_INVALID_UTF8
+
+    with pytest.raises(EvidenceGraphCodecError) as exc_og_overflow:
+        decode_og(raw_og.replace('"evgraph-f0-4-audit-01"', "1e309", 1))
+    assert exc_og_overflow.value.reason == REASON_NON_FINITE_VALUE
+
+    # 3. `.graphml` — lone surrogate (\ud800) e overflow IEEE-754 (1e309)
+    raw_gml = encode_graphml(graph)
+    assert "F0.4" in raw_gml
+    assert "0.975" in raw_gml
+
+    with pytest.raises(EvidenceGraphCodecError) as exc_gml_surrogate:
+        decode_graphml(raw_gml.replace("F0.4", "\\ud800"))
+    assert exc_gml_surrogate.value.reason == REASON_INVALID_UTF8
+
+    with pytest.raises(EvidenceGraphCodecError) as exc_gml_overflow:
+        decode_graphml(raw_gml.replace("0.975", "1e309"))
+    assert exc_gml_overflow.value.reason == REASON_NON_FINITE_VALUE
+
+
+def test_gai_codec_strict_json_f01_negative_guards() -> None:
+    """Valida que `decode_gai` herda as rejeições F0.1 de `strict_json_loads`."""
+    # Colisão de chaves após normalização NFC (NFC vs NFD via escape \uXXXX)
+    nfc_collision = '{"\\u00e9": 1, "e\\u0301": 2}'
+    with pytest.raises(EvidenceGraphCodecError) as exc_nfc:
+        decode_gai(nfc_collision)
+    assert exc_nfc.value.reason == REASON_DUPLICATE_JSON_KEY
+
+    # Overflow IEEE-754 (1e309) e constantes não finitas (NaN / Infinity / -Infinity)
+    for bad_num in ("1e309", "-1e309", "NaN", "Infinity", "-Infinity"):
+        with pytest.raises(EvidenceGraphCodecError) as exc_num:
+            decode_gai(f'{{"format": "gai", "val": {bad_num}}}')
+        assert exc_num.value.reason == REASON_NON_FINITE_VALUE
+
+    # Surrogate UTF-16 isolado via escape JSON (\ud800)
+    with pytest.raises(EvidenceGraphCodecError) as exc_surrogate:
+        decode_gai('{"format": "\\ud800"}')
+    assert exc_surrogate.value.reason == REASON_INVALID_UTF8
+
+    # JSON sintaticamente malformado
+    with pytest.raises(EvidenceGraphCodecError) as exc_syntax:
+        decode_gai('{"format": ')
+    assert exc_syntax.value.reason == REASON_MALFORMED_GAI
+
+
+def test_usf_and_codec_modules_delegate_json_parsing_to_f01_strict_json_loads() -> None:
+    """Guarda AST anti-regressão: proíbe `json.loads`/`json.load` direto nos 3 módulos de codec/USF."""
+    runtime_dir = Path(__file__).resolve().parent.parent / "arkhe_runtime"
+    target_modules = (
+        runtime_dir / "evidence_graph_codecs.py",
+        runtime_dir / "universal_systems_foundry_mvp_contracts.py",
+        runtime_dir / "universal_systems_foundry_store.py",
+    )
+
+    forbidden_json_funcs = {"loads", "load"}
+    violations: list[str] = []
+    missing_f01_import: list[str] = []
+    missing_strict_call: list[str] = []
+
+    for module_path in target_modules:
+        assert module_path.is_file(), f"Módulo esperado ausente: {module_path}"
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+
+        json_module_aliases: set[str] = set()
+        direct_loader_aliases: set[str] = set()
+        imports_strict_from_f01 = False
+        calls_strict_json_loads = False
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "json":
+                        json_module_aliases.add(alias.asname or "json")
+            elif isinstance(node, ast.ImportFrom):
+                if node.module == "json":
+                    for alias in node.names:
+                        if alias.name in forbidden_json_funcs:
+                            direct_loader_aliases.add(alias.asname or alias.name)
+                elif node.module in {"arkhe_runtime.f01_jcs_core", "f01_jcs_core"}:
+                    for alias in node.names:
+                        if alias.name == "strict_json_loads":
+                            imports_strict_from_f01 = True
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr in forbidden_json_funcs
+                and isinstance(func.value, ast.Name)
+                and func.value.id in json_module_aliases
+            ):
+                violations.append(
+                    f"{module_path.name}:{node.lineno}: chamada direta proibida a "
+                    f"{func.value.id}.{func.attr}(...)"
+                )
+            elif isinstance(func, ast.Name) and func.id in direct_loader_aliases:
+                violations.append(
+                    f"{module_path.name}:{node.lineno}: chamada direta proibida a "
+                    f"{func.id}(...) importada de json"
+                )
+            elif (
+                isinstance(func, ast.Name)
+                and func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in json_module_aliases
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value in forbidden_json_funcs
+            ):
+                violations.append(
+                    f"{module_path.name}:{node.lineno}: acesso dinâmico proibido "
+                    f"getattr({node.args[0].id}, {node.args[1].value!r})"
+                )
+            elif isinstance(func, ast.Name) and func.id == "strict_json_loads":
+                calls_strict_json_loads = True
+            elif isinstance(func, ast.Attribute) and func.attr == "strict_json_loads":
+                calls_strict_json_loads = True
+
+        if not imports_strict_from_f01:
+            missing_f01_import.append(module_path.name)
+        if not calls_strict_json_loads:
+            missing_strict_call.append(module_path.name)
+
+    assert not violations, (
+        "Módulos de codec/contrato USF não podem invocar `json.loads` ou `json.load` diretamente; "
+        f"delegue a `f01_jcs_core.strict_json_loads`. Violações AST: {violations}"
+    )
+    assert not missing_f01_import, (
+        "Módulos de codec/contrato USF devem importar `strict_json_loads` de `f01_jcs_core`: "
+        f"ausente em {missing_f01_import}"
+    )
+    assert not missing_strict_call, (
+        "Módulos de codec/contrato USF devem invocar `strict_json_loads`: "
+        f"ausente em {missing_strict_call}"
+    )

@@ -106,8 +106,9 @@ jobs:
           echo "223ba936714cc861a9cdedad5a8eb664dfdd69d6fbdf6cea6aa8184f523290dc  /tmp/arkhe-nextest.tar.gz" | sha256sum --check
           tar -xzf /tmp/arkhe-nextest.tar.gz -C "$HOME/.cargo/bin" cargo-nextest
           cargo nextest --version
-      - run: python scripts/record_gate.py readiness-tests-tcb-release -- python -m unittest discover -s scripts/tests -p "test_*release_*.py" -v
-      - run: python scripts/record_gate.py readiness-tests -- python -c 'import fnmatch, pathlib, sys, unittest; d = pathlib.Path("scripts/tests").resolve(); sys.path.insert(0, str(d)); loader = unittest.TestLoader(); suite = unittest.TestSuite(loader.loadTestsFromName(p.stem) for p in sorted(d.glob("test_*.py")) if not fnmatch.fnmatch(p.name, "test_*release_*.py")); sys.exit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)'
+      - run: python scripts/record_gate.py readiness-tests-release-tcb -- python -m unittest discover -s scripts/tests -p "test_*release_*.py" -v
+      - run: python scripts/record_gate.py readiness-tests-evidence-tcb -- python -m unittest scripts/tests/test_evidence_harnesses.py -v
+      - run: python scripts/record_gate.py readiness-tests -- python -c "import fnmatch, pathlib, sys, unittest; files = sorted(p.name for p in pathlib.Path('scripts/tests').glob('test_*.py') if not fnmatch.fnmatch(p.name, 'test_*release_*.py') and p.name != 'test_evidence_harnesses.py'); suite = unittest.TestSuite(unittest.defaultTestLoader.discover('scripts/tests', pattern=f) for f in files); sys.exit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)"
       - run: python scripts/record_gate.py windows-packaging-tests -- python -m unittest discover -s packaging/windows/tests -p 'test_*.py' -v
       - run: python scripts/record_gate.py ci-ignored-tests -- python scripts/check_ci_ignored_tests.py
       - run: python scripts/record_gate.py architecture -- python scripts/check_architecture.py
@@ -252,11 +253,6 @@ jobs:
           node-version: "24"
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
-      - name: Cache site npm packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.npm
-          key: npm-${{ runner.os }}-node-24-${{ hashFiles('site/package-lock.json') }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
       - name: Cache compiled WASM verifier artifacts
@@ -294,8 +290,6 @@ jobs:
       - run: python scripts/record_gate.py enterprise-typecheck -- pnpm --filter @arkhe/enterprise run typecheck
       - run: python scripts/record_gate.py govtech-typecheck -- pnpm --filter @arkhe/govtech run typecheck
       - run: python scripts/record_gate.py intra-typecheck -- pnpm --filter @arkhe/intra run typecheck
-      - run: python scripts/record_gate.py site-install --cwd site -- npm ci
-      - run: python scripts/record_gate.py site-lint --cwd site -- npm run lint
       - run: python scripts/record_gate.py seo-metadata -- pnpm test:seo
       - run: python scripts/record_gate.py e2e-determinism -- pnpm test:e2e:lint
       - run: python scripts/record_gate.py load-budgets -- pnpm test:load:budgets
@@ -357,6 +351,11 @@ jobs:
         run: python scripts/record_gate.py playwright-e2e-govtech-${{ matrix.browser }} -- pnpm --filter @arkhe/govtech exec playwright test --project=${{ matrix.browser }}
       - name: Run Enterprise Playwright E2E suite (${{ matrix.browser }})
         run: python scripts/record_gate.py playwright-e2e-enterprise-${{ matrix.browser }} -- pnpm --filter @arkhe/enterprise exec playwright test --project=${{ matrix.browser }}
+      - name: Run Arkhe AGI Browser WebExtensions Playwright harness (${{ matrix.browser }})
+        if: matrix.browser == 'chromium' || matrix.browser == 'firefox'
+        env:
+          ARKHE_HARNESS_BROWSERS: ${{ matrix.browser }}
+        run: python scripts/record_gate.py playwright-webext-harness-${{ matrix.browser }} -- node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
       - name: Upload Playwright report and traces
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1043,6 +1042,7 @@ jobs:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}-${{ matrix.suite }}
       ARKHE_ADMIN_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/arkhe_matrix_ci
       CLOUD_BILLING_DATABASE_URL: postgresql://arkhe_cloud_billing_app:arkhe_cloud_billing_ci@127.0.0.1:5432/arkhe_matrix_ci
+      CLOUD_BILLING_ANALYTICS_REFRESH_DATABASE_URL: postgresql://arkhe_cloud_billing_analytics_refresh_ci:arkhe_cloud_billing_analytics_refresh_ci_pw@127.0.0.1:5432/arkhe_matrix_ci
       AP2_ROLE_DATABASE_URL: postgresql://arkhe_ap2_role_ci:arkhe_ap2_role_ci_pw@127.0.0.1:5432/arkhe_matrix_ci
       CUSTODY_APP_DATABASE_URL: postgresql://arkhe_custody_ci:arkhe_custody_ci_pw@127.0.0.1:5432/arkhe_matrix_ci
       RITUAL_APP_DATABASE_URL: postgresql://arkhe_ritual_ci:arkhe_ritual_ci_pw@127.0.0.1:5432/arkhe_matrix_ci
@@ -1075,11 +1075,13 @@ jobs:
           set -euo pipefail
           psql -X -v ON_ERROR_STOP=1 "$ARKHE_ADMIN_DATABASE_URL" <<'SQL'
           ALTER ROLE arkhe_cloud_billing_app LOGIN PASSWORD 'arkhe_cloud_billing_ci';
+          CREATE ROLE arkhe_cloud_billing_analytics_refresh_ci LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT PASSWORD 'arkhe_cloud_billing_analytics_refresh_ci_pw';
+          GRANT arkhe_cloud_billing_analytics_refresh TO arkhe_cloud_billing_analytics_refresh_ci;
           SQL
           DATABASE_URL="$ARKHE_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite cloud-billing rls-audit
           DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-consolidated-postgres -- cargo test --locked -p arkhe-provenance-mcp --test consolidated_billing -- --ignored --nocapture
           DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-auth-postgres -- cargo test --locked -p arkhe-provenance-mcp --lib -- --ignored --nocapture
-          ARKHE_TEST_BILLING_DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-lease-sync-postgres -- cargo test --locked -p arkhe-provenance-mcp --test lease_sync_and_pool -- --ignored --nocapture
+          ARKHE_TEST_BILLING_DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" ARKHE_TEST_ANALYTICS_REFRESH_DATABASE_URL="$CLOUD_BILLING_ANALYTICS_REFRESH_DATABASE_URL" python scripts/record_gate.py cloud-billing-lease-sync-postgres -- cargo test --locked -p arkhe-provenance-mcp --test lease_sync_and_pool -- --ignored --nocapture
           DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-api-key-async-postgres -- cargo test --locked -p arkhe-provenance-mcp --test api_key_async_last_used -- --ignored --nocapture
       - name: Provision restricted AP2 role and run AP2 and rls-audit PostgreSQL tests
         if: matrix.suite == 'storage-sql'
@@ -1215,6 +1217,95 @@ jobs:
       uv_sync_args: "--package arkhe-rf --extra analytics --group dev"
       timeout_minutes: 15
 
+  arkhe-rf-ml-quantum-tests:
+    name: arkhe-rf ML, Quantum & Non-Leakage Tests (CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Cache uv packages (arkhe-rf ML/Quantum CPU)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-py3.12-arkhe-rf-ml-${{ hashFiles('uv.lock') }}
+      - name: Install uv and sync arkhe-rf analytics, ml (CPU torch), and quantum extras
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir "uv>=0.6,<1.0"
+          uv sync --frozen --package arkhe-rf --extra analytics --extra ml --extra quantum --group dev
+          uv run --frozen --no-sync python -c "import torch; assert '+cpu' in torch.__version__, f'Esperado wheel CPU do PyTorch, obtido: {torch.__version__}'; print(f'PyTorch CPU verificado: {torch.__version__}')"
+      - name: Run arkhe-rf ML, Quantum & non-leakage suite with fail-closed zero-skip gate
+        run: |
+          set -euo pipefail
+          uv run --frozen --no-sync pytest \
+            python/packages/arkhe-rf/tests \
+            --import-mode=importlib \
+            --junitxml=/tmp/arkhe-rf-ml-junit.xml \
+            -v
+          python3 - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          xml_path = Path("/tmp/arkhe-rf-ml-junit.xml")
+          if not xml_path.is_file():
+              print("::error::FAIL_CLOSED: relatório JUnit não gerado em /tmp/arkhe-rf-ml-junit.xml")
+              sys.exit(1)
+
+          root = ET.fromstring(xml_path.read_text(encoding="utf-8"))
+          testcases = list(root.iter("testcase"))
+          if not testcases:
+              print("::error::FAIL_CLOSED: nenhum teste encontrado no relatório JUnit")
+              sys.exit(1)
+
+          required_modules = (
+              "test_autoencoder",
+              "test_quantum_pipeline",
+              "test_elt_duckdb_consumer",
+          )
+          executed_by_module = {mod: 0 for mod in required_modules}
+          skipped_cases = []
+
+          for tc in testcases:
+              classname = tc.attrib.get("classname", "")
+              name = tc.attrib.get("name", "")
+              is_skipped = tc.find("skipped") is not None
+              if is_skipped:
+                  skipped_cases.append(f"{classname}::{name}")
+              for mod in required_modules:
+                  if mod in classname:
+                      if not is_skipped:
+                          executed_by_module[mod] += 1
+
+          errors = []
+          if skipped_cases:
+              errors.append(
+                  f"FAIL_CLOSED: {len(skipped_cases)} teste(s) pulado(s) na suíte arkhe-rf ML/Quantum: {skipped_cases}"
+              )
+          for mod, count in executed_by_module.items():
+              if count == 0:
+                  errors.append(
+                      f"FAIL_CLOSED: módulo obrigatório '{mod}' não executou nenhum teste (0 executed)"
+                  )
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}")
+              sys.exit(1)
+
+          print(
+              f"OK: {len(testcases)} testes executados com 0 skipped; "
+              f"módulos obrigatórios verificados: {executed_by_module}"
+          )
+          PY
+
   openapi-contracts:
     name: OpenAPI 3.1 Breaking-Change Compatibility Gate
     runs-on: ubuntu-latest
@@ -1284,6 +1375,7 @@ jobs:
       - workflow-permissions-audit
       - pnpm-lockfile-guard
       - arkhe-rf-tests
+      - arkhe-rf-ml-quantum-tests
       - openapi-contracts
       - go-evidence-api
     if: always()
@@ -1316,6 +1408,7 @@ jobs:
           ARKHE_NEED_WORKFLOW_PERMISSIONS_AUDIT: ${{ needs.workflow-permissions-audit.result }}
           ARKHE_NEED_PNPM_LOCKFILE_GUARD: ${{ needs.pnpm-lockfile-guard.result }}
           ARKHE_NEED_ARKHE_RF_TESTS: ${{ needs.arkhe-rf-tests.result }}
+          ARKHE_NEED_ARKHE_RF_ML_QUANTUM_TESTS: ${{ needs.arkhe-rf-ml-quantum-tests.result }}
           ARKHE_NEED_OPENAPI_CONTRACTS: ${{ needs.openapi-contracts.result }}
           ARKHE_NEED_GO_EVIDENCE_API: ${{ needs.go-evidence-api.result }}
         run: |
@@ -1343,6 +1436,7 @@ jobs:
             "workflow-permissions-audit:${ARKHE_NEED_WORKFLOW_PERMISSIONS_AUDIT:-}" \
             "pnpm-lockfile-guard:${ARKHE_NEED_PNPM_LOCKFILE_GUARD:-}" \
             "arkhe-rf-tests:${ARKHE_NEED_ARKHE_RF_TESTS:-}" \
+            "arkhe-rf-ml-quantum-tests:${ARKHE_NEED_ARKHE_RF_ML_QUANTUM_TESTS:-}" \
             "openapi-contracts:${ARKHE_NEED_OPENAPI_CONTRACTS:-}" \
             "go-evidence-api:${ARKHE_NEED_GO_EVIDENCE_API:-}"; do
             job="${pair%%:*}"
@@ -1355,4 +1449,4 @@ jobs:
           if [[ "$failed" -ne 0 ]]; then
             exit 1
           fi
-          echo "OK: todos os 23 jobs obrigatórios de evidência concluíram com result == 'success'."
+          echo "OK: todos os 24 jobs obrigatórios de evidência concluíram com result == 'success'."

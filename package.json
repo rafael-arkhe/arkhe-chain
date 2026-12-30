@@ -65,6 +65,7 @@
     "i18n:migrate": "node packages/i18n-kit/bin/arkhe-i18n.mjs migrate --write",
     "i18n:test": "node --test packages/i18n-kit/tests/*.test.mjs",
     "test:seo": "node --test tests/seo-metadata.test.mjs",
+    "check:seo": "node scripts/check-seo-onpage.mjs",
     "check:lhci": "node scripts/run_lhci.mjs --config=.lighthouserc.json",
     "slop:gate": "node packages/tokens/scripts/slop-gate.mjs --all-apps"
   },

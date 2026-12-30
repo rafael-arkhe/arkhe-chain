@@ -12,10 +12,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -68,24 +70,72 @@ def _reject_non_finite_constant(value: str) -> Any:
     raise OciosoError(f"valor JSON nao finito: {value}")
 
 
+def _parse_strict_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise OciosoError(f"valor JSON nao finito (overflow IEEE-754): {token!r}")
+    return value
+
+
+def _validate_decoded_json_utf8_iterative(root: Any) -> None:
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise OciosoError("string JSON decodificada com surrogate/UTF-8 invalido") from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+
+
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
     for key, value in pairs:
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise OciosoError("chave JSON com surrogate/UTF-8 invalido") from exc
+        nfc_key = unicodedata.normalize("NFC", key)
         if key in obj:
             raise OciosoError(f"chave JSON duplicada: {key!r}")
+        if nfc_key in seen_nfc:
+            raise OciosoError(f"colisao de chaves JSON apos normalizacao NFC: {nfc_key!r}")
+        seen_nfc.add(nfc_key)
         obj[key] = value
     return obj
 
 
 def parse_strict_json(raw: str, *, context: str = "payload JSON") -> Any:
+    """Desserializa JSON em modo estrito fail-closed AACA/F0.1 (stdlib-only), emitindo `OciosoError`.
+
+    Rejeita constantes não-finitas (`NaN`, `Infinity`, `-Infinity`), overflow IEEE-754
+    (`1e309`, `-1e309`), chaves duplicadas e colisões Unicode NFC/NFD, bem como
+    surrogates escapados (`\\uD800`..`\\uDFFF`) em chaves ou valores.
+    """
+    if not isinstance(raw, str):
+        raise OciosoError(
+            f"entrada JSON invalida de {context}: esperado str, obtido {type(raw).__name__}"
+        )
     try:
-        return json.loads(
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise OciosoError(f"entrada JSON com surrogate/UTF-8 invalido de {context}") from exc
+    try:
+        parsed = json.loads(
             raw,
             parse_constant=_reject_non_finite_constant,
             object_pairs_hook=_reject_duplicate_keys,
+            parse_float=_parse_strict_finite_float,
         )
     except json.JSONDecodeError as exc:
         raise OciosoError(f"resposta nao-JSON de {context}: {exc}") from exc
+    _validate_decoded_json_utf8_iterative(parsed)
+    return parsed
 
 
 def write_manifest(output_dir: Path, filenames: list[str]) -> Path:

@@ -74,6 +74,8 @@ from .nca001_adapter import (
 # ---------------------------------------------------------------------------
 
 HOMOLOGATION_SCHEMA = "aaca-ledger-homologation-matrix-v0.6.17"
+HOMOLOGATION_CLI_ADVERSARIAL_COMMIT_SHA_MISSING = "HOMOLOGATION_CLI_ADVERSARIAL_COMMIT_SHA_MISSING"
+HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH = "HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH"
 BENCHMARK_K1_K24_SCHEMA = "aaca-benchmark-k1-k24-report-v0.6.17"
 PLATFORM_NATIVE_PROBE_SCHEMA = "aaca-platform-native-probe-v0.6.17"
 G12_APPROVAL_SIGN_DOMAIN = "aaca-g12-approval-v0.6.17"
@@ -162,6 +164,16 @@ REQUIRED_CLOSING_EVIDENCE_FIELDS: tuple[str, ...] = (
     "summary",
 )
 
+# Códigos canônicos de bloqueio para amarração uniforme ao commit alvo (expected_commit_sha):
+# - ``EVIDENCE_COMMIT_SHA_MISMATCH:<evidence_id>`` para ``EvidenceRecord`` em ``G0–G12``
+#   (incluindo todos os pré-requisitos ``G0–G11``).
+# - ``G11_BENCHMARK_COMMIT_SHA_MISMATCH`` para ``BenchmarkK1K24Report`` em ``G11``.
+# - ``G11_ADVERSARIAL_COMMIT_SHA_MISSING`` e ``G11_ADVERSARIAL_COMMIT_SHA_MISMATCH``
+#   para ``AdversarialCoverageReport`` em ``G11``.
+EVIDENCE_COMMIT_SHA_MISMATCH_PREFIX = "EVIDENCE_COMMIT_SHA_MISMATCH"
+G11_BENCHMARK_COMMIT_SHA_MISMATCH_CODE = "G11_BENCHMARK_COMMIT_SHA_MISMATCH"
+G11_ADVERSARIAL_COMMIT_SHA_MISMATCH_CODE = "G11_ADVERSARIAL_COMMIT_SHA_MISMATCH"
+G11_ADVERSARIAL_COMMIT_SHA_MISSING_CODE = "G11_ADVERSARIAL_COMMIT_SHA_MISSING"
 
 # ---------------------------------------------------------------------------
 # Enums fechados (disciplina epistêmica estrita)
@@ -1783,8 +1795,15 @@ def _validate_evidence_record(record: EvidenceRecord) -> tuple[list[str], bool]:
 def _aggregate_gate_evidence(
     gate_id: GateId,
     records: Sequence[EvidenceRecord],
+    *,
+    expected_commit_sha: str | None = None,
 ) -> tuple[ChecklistItemState, tuple[str, ...], tuple[str, ...], list[str]]:
-    """Agrega evidências de um único gate em O(len(records))."""
+    """Agrega evidências de um único gate em O(len(records)).
+
+    Quando ``expected_commit_sha`` é informado, exige ``rec.commit_sha == expected_commit_sha``
+    em ``O(1)`` por registro, registrando ``EVIDENCE_COMMIT_SHA_MISMATCH:<evidence_id>`` e
+    rebaixando o gate para ``BLOCKED`` (preservando ``TESTED_FAIL`` caso já tenha falhado).
+    """
     evidence_ids: list[str] = []
     artifact_shas: list[str] = []
     reasons: list[str] = []
@@ -1803,6 +1822,10 @@ def _aggregate_gate_evidence(
         rec_reasons, can_close = _validate_evidence_record(rec)
         if rec_reasons:
             reasons.extend(rec_reasons)
+            has_block = True
+
+        if expected_commit_sha is not None and rec.commit_sha != expected_commit_sha:
+            reasons.append(f"{EVIDENCE_COMMIT_SHA_MISMATCH_PREFIX}:{rec.evidence_id or '<sem_id>'}")
             has_block = True
 
         if rec.claimed_state is ChecklistItemState.TESTED_FAIL:
@@ -2183,15 +2206,28 @@ def _evaluate_g8_manifest_verification(
 def _evaluate_g11_adversarial_report(
     effective_state: ChecklistItemState,
     adversarial_report: AdversarialCoverageReport,
+    *,
+    expected_commit_sha: str | None = None,
 ) -> tuple[ChecklistItemState, list[str], list[str]]:
     """Aplica regras contratuais fail-closed do catálogo ``T-001..T-115`` sobre ``G11``.
 
     ``G11`` só pode manter ``TESTED_PASS`` quando ``tested_pass_count == 115`` e
     ``failed_ids == ()`` (sem casos bloqueados ou pendentes em ``NOT_STARTED``).
+    Quando ``expected_commit_sha`` é informado, exige ``adversarial_report.commit_sha == expected_commit_sha``;
+    caso ausente ou divergente, rebaixa ``G11`` para ``BLOCKED`` (preservando ``TESTED_FAIL``)
+    com ``G11_ADVERSARIAL_COMMIT_SHA_MISSING`` ou ``G11_ADVERSARIAL_COMMIT_SHA_MISMATCH``.
     """
     reasons: list[str] = []
     details: list[str] = []
     state = effective_state
+
+    commit_missing = expected_commit_sha is not None and adversarial_report.commit_sha is None
+    commit_mismatch = (
+        expected_commit_sha is not None
+        and adversarial_report.commit_sha is not None
+        and adversarial_report.commit_sha != expected_commit_sha
+    )
+    commit_blocked = commit_missing or commit_mismatch
 
     if adversarial_report.failed_ids or adversarial_report.tested_fail_count > 0:
         state = ChecklistItemState.TESTED_FAIL
@@ -2240,10 +2276,27 @@ def _evaluate_g11_adversarial_report(
                 f"Catálogo adversarial T-001..T-115 sem execuções aprovadas em G11 "
                 f"(0/{ADVERSARIAL_CATALOG_TOTAL_CASES})."
             )
-    else:
+    elif not commit_blocked:
         details.append(
             f"Catálogo adversarial T-001..T-115 completo aprovado em G11 "
             f"({ADVERSARIAL_CATALOG_TOTAL_CASES}/{ADVERSARIAL_CATALOG_TOTAL_CASES}, failed_ids=())."
+        )
+
+    if commit_missing:
+        if state is not ChecklistItemState.TESTED_FAIL:
+            state = ChecklistItemState.BLOCKED
+        reasons.append(G11_ADVERSARIAL_COMMIT_SHA_MISSING_CODE)
+        details.append(
+            "Catálogo adversarial T-001..T-115 bloqueado em G11 por ausência de commit_sha "
+            f"(esperado={expected_commit_sha}, recebido=None)."
+        )
+    elif commit_mismatch:
+        if state is not ChecklistItemState.TESTED_FAIL:
+            state = ChecklistItemState.BLOCKED
+        reasons.append(G11_ADVERSARIAL_COMMIT_SHA_MISMATCH_CODE)
+        details.append(
+            "Catálogo adversarial T-001..T-115 bloqueado em G11 por divergência de commit_sha "
+            f"(esperado={expected_commit_sha}, recebido={adversarial_report.commit_sha})."
         )
 
     return state, reasons, details
@@ -2252,16 +2305,24 @@ def _evaluate_g11_adversarial_report(
 def _evaluate_g11_benchmark_report(
     effective_state: ChecklistItemState,
     benchmark_report: BenchmarkK1K24Report,
+    *,
+    expected_commit_sha: str | None = None,
 ) -> tuple[ChecklistItemState, list[str], list[str]]:
     """Aplica regras contratuais fail-closed da bateria ``K1–K24`` sobre o gate ``G11``.
 
     Rebaixa ``G11`` para ``TESTED_FAIL`` sempre que ``quadratic_regression_detected`` for
-    ``True`` ou ``not all_passed``, em tempo ``O(K)`` (``K=24``).
+    ``True`` ou ``not all_passed``, em tempo ``O(K)`` (``K=24``). Quando
+    ``expected_commit_sha`` é informado e diverge de ``benchmark_report.commit_sha``,
+    rebaixa ``G11`` para ``BLOCKED`` (preservando ``TESTED_FAIL`` se já falhou) com
+    o código ``G11_BENCHMARK_COMMIT_SHA_MISMATCH``.
     """
     reasons: list[str] = []
     details: list[str] = []
     state = effective_state
 
+    commit_mismatch = (
+        expected_commit_sha is not None and benchmark_report.commit_sha != expected_commit_sha
+    )
     failed_case_ids = [case.case_id for case in benchmark_report.cases if not case.passed]
     if benchmark_report.quadratic_regression_detected or not benchmark_report.all_passed:
         state = ChecklistItemState.TESTED_FAIL
@@ -2279,10 +2340,19 @@ def _evaluate_g11_benchmark_report(
                 )
             elif not benchmark_report.quadratic_regression_detected:
                 details.append("Bateria K1–K24 reprovada fail-closed em G11.")
-    else:
+    elif not commit_mismatch:
         details.append(
             "Bateria de benchmarks e anti-DoS K1–K24 aprovada em G11 "
             "(24/24 casos aprovados, sem regressão quadrática)."
+        )
+
+    if commit_mismatch:
+        if state is not ChecklistItemState.TESTED_FAIL:
+            state = ChecklistItemState.BLOCKED
+        reasons.append(G11_BENCHMARK_COMMIT_SHA_MISMATCH_CODE)
+        details.append(
+            "Bateria K1–K24 bloqueada em G11 por divergência de commit_sha "
+            f"(esperado={expected_commit_sha}, recebido={benchmark_report.commit_sha})."
         )
 
     return state, reasons, details
@@ -2315,9 +2385,12 @@ def evaluate_homologation_matrix(
     """Avalia deterministicamente a matriz de homologação ``G0–G12`` em tempo ``O(G + E + P + K)``.
 
     Rejeita evidência declarada sem ``artifact_sha256`` válido, bloqueia fechamento
-    sem qualquer campo obrigatório, impõe ``NFS/SMB = NOT_ESTABLISHED``, exige as 4
-    plataformas em ``G9`` (ingerindo ``platform_probes`` fail-closed), bloqueia ``G8``
-    quando ``MANIFEST.sha256`` contiver arquivos não manifestados ou falhar, exige
+    sem qualquer campo obrigatório, impõe amarração uniforme ao ``expected_commit_sha``
+    em ``G0–G12`` (emitindo ``EVIDENCE_COMMIT_SHA_MISMATCH:<evidence_id>`` para
+    ``EvidenceRecord`` divergentes e ``G11_BENCHMARK_COMMIT_SHA_MISMATCH`` para
+    ``BenchmarkK1K24Report`` divergente em ``G11``), impõe ``NFS/SMB = NOT_ESTABLISHED``,
+    exige as 4 plataformas em ``G9`` (ingerindo ``platform_probes`` fail-closed), bloqueia
+    ``G8`` quando ``MANIFEST.sha256`` contiver arquivos não manifestados ou falhar, exige
     ``115/115`` sem falhas em ``G11`` quando ``adversarial_report`` for fornecido,
     reprova ``G11`` em caso de falha ou regressão quadrática em ``benchmark_report``,
     bloqueia auto-aprovação em ``G12`` e preserva ``agi_status == "NOT_DEMONSTRATED"``.
@@ -2385,7 +2458,11 @@ def evaluate_homologation_matrix(
 
     for gid in PREREQUISITE_GATE_IDS:
         desc = GATE_CATALOG[gid]
-        base_state, ev_ids, art_shas, reasons = _aggregate_gate_evidence(gid, evidence_by_gate[gid])
+        base_state, ev_ids, art_shas, reasons = _aggregate_gate_evidence(
+            gid,
+            evidence_by_gate[gid],
+            expected_commit_sha=expected_commit_sha,
+        )
         effective_state = base_state
         detail_parts: list[str] = []
 
@@ -2451,7 +2528,9 @@ def evaluate_homologation_matrix(
         # Integração real de G11 com AdversarialCoverageReport (T-001..T-115)
         if gid is GateId.G11 and adversarial_report is not None:
             effective_state, g11_adv_reasons, g11_adv_details = _evaluate_g11_adversarial_report(
-                effective_state, adversarial_report
+                effective_state,
+                adversarial_report,
+                expected_commit_sha=expected_commit_sha,
             )
             reasons.extend(g11_adv_reasons)
             detail_parts.extend(g11_adv_details)
@@ -2460,7 +2539,9 @@ def evaluate_homologation_matrix(
         # Integração real de G11 com BenchmarkK1K24Report (K1–K24)
         if gid is GateId.G11 and benchmark_report is not None:
             effective_state, g11_bench_reasons, g11_bench_details = _evaluate_g11_benchmark_report(
-                effective_state, benchmark_report
+                effective_state,
+                benchmark_report,
+                expected_commit_sha=expected_commit_sha,
             )
             reasons.extend(g11_bench_reasons)
             detail_parts.extend(g11_bench_details)
@@ -2512,7 +2593,9 @@ def evaluate_homologation_matrix(
     # 4. Avaliação fail-closed de G12 (exige G0–G11 em TESTED_PASS + aprovação independente)
     g12_desc = GATE_CATALOG[GateId.G12]
     g12_base_state, g12_ev_ids, g12_shas, g12_reasons = _aggregate_gate_evidence(
-        GateId.G12, evidence_by_gate[GateId.G12]
+        GateId.G12,
+        evidence_by_gate[GateId.G12],
+        expected_commit_sha=expected_commit_sha,
     )
     non_passing_prereqs = [
         gid
@@ -2856,6 +2939,10 @@ def _read_strict_json_object(
 def _load_adversarial_coverage_report_dict(data: object) -> AdversarialCoverageReport:
     if not isinstance(data, Mapping):
         raise IntegrityError("ADVERSARIAL_COVERAGE_REPORT_MUST_BE_DICT")
+    if "commit_sha" in data and data["commit_sha"] is not None:
+        raw_commit_sha = data["commit_sha"]
+        if not _is_valid_commit_sha(raw_commit_sha):
+            raise IntegrityError(f"INVALID_ADVERSARIAL_COMMIT_SHA ({raw_commit_sha!r})")
     return AdversarialCoverageReport.from_dict(data)
 
 
@@ -2934,6 +3021,51 @@ def _adversarial_report_to_g11_evidence(
         ),
         checklist_id=ChecklistId.L,
         manifest_ids=("M22",),
+    )
+
+
+def _require_cli_commit_sha_match(
+    *,
+    artifact_kind: str,
+    artifact_commit_sha: str | None,
+    expected_commit_sha: str,
+    artifact_path: str,
+) -> None:
+    if artifact_commit_sha is None:
+        raise IntegrityError(
+            f"{HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH} "
+            f"(artifact={artifact_kind}, expected={expected_commit_sha!r}, "
+            f"got=None, reason={G11_ADVERSARIAL_COMMIT_SHA_MISSING_CODE}, "
+            f"path={artifact_path!r})"
+        )
+    if artifact_commit_sha != expected_commit_sha:
+        raise IntegrityError(
+            f"{HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH} "
+            f"(artifact={artifact_kind}, expected={expected_commit_sha!r}, "
+            f"got={artifact_commit_sha!r}, path={artifact_path!r})"
+        )
+
+
+def _require_cli_adversarial_commit_sha_match(
+    *,
+    doc: Mapping[str, Any],
+    expected_commit_sha: str,
+    artifact_path: str,
+) -> None:
+    raw_commit_sha = doc.get("commit_sha")
+    if not isinstance(raw_commit_sha, str) or not _is_valid_commit_sha(raw_commit_sha):
+        raise IntegrityError(
+            f"{HOMOLOGATION_CLI_ADVERSARIAL_COMMIT_SHA_MISSING} / "
+            f"{HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH} "
+            f"(artifact=adversarial_coverage, expected={expected_commit_sha!r}, "
+            f"got={raw_commit_sha!r}, reason={G11_ADVERSARIAL_COMMIT_SHA_MISSING_CODE}, "
+            f"path={artifact_path!r})"
+        )
+    _require_cli_commit_sha_match(
+        artifact_kind="adversarial_coverage",
+        artifact_commit_sha=raw_commit_sha,
+        expected_commit_sha=expected_commit_sha,
+        artifact_path=artifact_path,
     )
 
 
@@ -3044,6 +3176,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"existing={adversarial_path!r}, duplicate={full_path!r})"
                     )
                 adversarial_report = _load_adversarial_coverage_report_dict(doc)
+                _require_cli_adversarial_commit_sha_match(
+                    doc=doc,
+                    expected_commit_sha=args.commit_sha,
+                    artifact_path=full_path,
+                )
                 adversarial_path = full_path
             elif schema == BENCHMARK_K1_K24_SCHEMA:
                 if benchmark_report is not None:
@@ -3053,9 +3190,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"existing={benchmark_path!r}, duplicate={full_path!r})"
                     )
                 benchmark_report = BenchmarkK1K24Report.from_dict(doc)
+                _require_cli_commit_sha_match(
+                    artifact_kind="benchmark_k1_k24",
+                    artifact_commit_sha=benchmark_report.commit_sha,
+                    expected_commit_sha=args.commit_sha,
+                    artifact_path=full_path,
+                )
                 benchmark_path = full_path
             elif schema == PLATFORM_NATIVE_PROBE_SCHEMA:
                 probe = PlatformNativeProbeResult.from_dict(doc)
+                _require_cli_commit_sha_match(
+                    artifact_kind="platform_j1_j12",
+                    artifact_commit_sha=probe.commit_sha,
+                    expected_commit_sha=args.commit_sha,
+                    artifact_path=full_path,
+                )
                 if probe.probe_sha256 not in seen_probe_shas:
                     seen_probe_shas.add(probe.probe_sha256)
                     platform_probes.append(probe)
@@ -3070,19 +3219,35 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.adversarial_coverage is not None:
         adv_file = _resolve_artifact_file(args.adversarial_coverage, ADVERSARIAL_CATALOG_SCHEMA)
-        adversarial_report = _load_adversarial_coverage_report_dict(
-            _read_strict_json_object(adv_file)
+        adv_doc = _read_strict_json_object(adv_file)
+        adversarial_report = _load_adversarial_coverage_report_dict(adv_doc)
+        _require_cli_adversarial_commit_sha_match(
+            doc=adv_doc,
+            expected_commit_sha=args.commit_sha,
+            artifact_path=adv_file,
         )
         adversarial_path = adv_file
 
     if args.benchmarks_k1_k24 is not None:
         bench_file = _resolve_artifact_file(args.benchmarks_k1_k24, BENCHMARK_K1_K24_SCHEMA)
         benchmark_report = BenchmarkK1K24Report.from_dict(_read_strict_json_object(bench_file))
+        _require_cli_commit_sha_match(
+            artifact_kind="benchmark_k1_k24",
+            artifact_commit_sha=benchmark_report.commit_sha,
+            expected_commit_sha=args.commit_sha,
+            artifact_path=bench_file,
+        )
         benchmark_path = bench_file
 
     for raw_probe in args.platform_j1_j12 or ():
         probe_file = _resolve_artifact_file(raw_probe, PLATFORM_NATIVE_PROBE_SCHEMA)
         probe = PlatformNativeProbeResult.from_dict(_read_strict_json_object(probe_file))
+        _require_cli_commit_sha_match(
+            artifact_kind="platform_j1_j12",
+            artifact_commit_sha=probe.commit_sha,
+            expected_commit_sha=args.commit_sha,
+            artifact_path=probe_file,
+        )
         if probe.probe_sha256 not in seen_probe_shas:
             seen_probe_shas.add(probe.probe_sha256)
             platform_probes.append(probe)
@@ -3118,10 +3283,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     if adversarial_report is not None and adversarial_path is not None:
+        if adversarial_report.commit_sha is None:
+            raise IntegrityError(
+                f"{HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH} "
+                f"(artifact=adversarial_coverage, expected={args.commit_sha!r}, "
+                f"got=None, reason={G11_ADVERSARIAL_COMMIT_SHA_MISSING_CODE}, "
+                f"path={adversarial_path!r})"
+            )
         evidence.append(
             _adversarial_report_to_g11_evidence(
                 adversarial_report,
-                commit_sha=args.commit_sha,
+                commit_sha=adversarial_report.commit_sha,
                 verifier_id=args.verifier_id,
                 artifact_path=adversarial_path,
             )
@@ -3139,6 +3311,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     matrix_report = evaluate_homologation_matrix(
         evidence,
         g12_approval=None,
+        expected_commit_sha=args.commit_sha,
         adversarial_report=adversarial_report,
         manifest_verification=manifest_verification,
         benchmark_report=benchmark_report,
@@ -3185,6 +3358,8 @@ __all__ = [
     "HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA",
     "HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES",
     "HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED",
+    "HOMOLOGATION_CLI_ADVERSARIAL_COMMIT_SHA_MISSING",
+    "HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH",
     "HOMOLOGATION_SCHEMA",
     "HomologationMatrixReport",
     "MANIFEST_CATALOG",

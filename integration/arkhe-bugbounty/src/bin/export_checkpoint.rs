@@ -29,7 +29,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = std::env::args().nth(1).ok_or("output file required")?;
     let graph = arkhe_wormgraph::postgres::PgWormGraph::connect(&url, &tenant).await?;
     graph.health().await?;
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = arkhe_sql::pool::connect(&url, 2).await?;
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL ROLE arkhe_append")
         .execute(&mut *tx)

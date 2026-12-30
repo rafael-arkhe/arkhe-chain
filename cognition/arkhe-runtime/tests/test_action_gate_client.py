@@ -3853,3 +3853,394 @@ def test_execute_state_candidate_act_enforces_state_transition_agency_threshold(
     assert adapter_approved.reason_code == REASON_APPROVED_HEX
     assert client.last_request_v2["action_type"] == int(ActionType.STATE_TRANSITION)
     assert len(executor_calls) == 2
+
+
+def test_inference_envelope_hex_validators_reject_whitespace_bypass() -> None:
+    """Fail-closed: validadores hex de inference_envelope rejeitam whitespace aceito por bytes.fromhex."""
+    from arkhe_runtime.inference_envelope import (
+        AgencyTier,
+        _abi_address,
+        _abi_bytes32,
+        is_valid_hardware_quote,
+        normalize_bytes32_strict,
+        normalize_evm_address_strict,
+    )
+
+    assert normalize_bytes32_strict("0x" + "ab" * 32) == "0x" + "ab" * 32
+    assert normalize_evm_address_strict("0x" + "cd" * 20) == "0x" + "cd" * 20
+    assert (
+        is_valid_hardware_quote(
+            "0x" + "ef" * 32,
+            require_tee=True,
+            agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+        )
+        is True
+    )
+
+    for bad_b32 in (
+        "0x" + "a" * 30 + "  " + "b" * 32,
+        "0x" + "a" * 31 + "\t\n" + "b" * 31,
+        "a" * 30 + "  " + "b" * 32,
+    ):
+        assert normalize_bytes32_strict(bad_b32) is None, f"bytes32 inválido aceito: {bad_b32!r}"
+
+    for bad_addr in (
+        "0x" + "a" * 18 + "  " + "b" * 20,
+        "0x" + "0" * 18 + "  " + "0" * 20,
+        "0x" + "a" * 19 + "\t\n" + "b" * 19,
+    ):
+        assert normalize_evm_address_strict(bad_addr) is None, f"addr inválido aceito: {bad_addr!r}"
+
+    for bad_quote in (
+        "0x" + "aa" + " " * 60 + "bb",
+        "0x" + "a" * 30 + "\t\n" + "b" * 32,
+    ):
+        assert (
+            is_valid_hardware_quote(
+                bad_quote,
+                require_tee=True,
+                agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+            )
+            is False
+        ), f"hardware_quote inválido aceito: {bad_quote!r}"
+
+    with pytest.raises(ValueError):
+        _abi_bytes32("0x" + "aa " * 32)
+
+    with pytest.raises(ValueError):
+        _abi_address("0x" + "bb " * 20)
+
+
+def test_inference_envelope_strict_uint256_and_token_accounting_rejects_bool_float_overflow() -> (
+    None
+):
+    """Fail-closed: _abi_uint256 e compute_accounted_tokens rejeitam bool, float, negativos e overflow."""
+    from arkhe_runtime.inference_envelope import (
+        UINT256_MAX,
+        _abi_uint256,
+        compute_accounted_tokens,
+        is_strict_uint256,
+    )
+
+    assert is_strict_uint256(0) is True
+    assert is_strict_uint256(42) is True
+    assert is_strict_uint256(UINT256_MAX) is True
+    assert _abi_uint256(0) == b"\x00" * 32
+    assert _abi_uint256(UINT256_MAX) == b"\xff" * 32
+    assert compute_accounted_tokens(0, 0) == 0
+    assert compute_accounted_tokens(80, 20) == 40
+
+    invalid_values: tuple[Any, ...] = (
+        True,
+        False,
+        1.0,
+        1.9,
+        float("nan"),
+        float("inf"),
+        -1,
+        UINT256_MAX + 1,
+        "42",
+        None,
+    )
+    for bad in invalid_values:
+        assert is_strict_uint256(bad) is False, f"uint256 inválido aceito: {bad!r}"
+        with pytest.raises(ValueError):
+            _abi_uint256(bad)
+        with pytest.raises(ValueError):
+            compute_accounted_tokens(bad, 1)
+        with pytest.raises(ValueError):
+            compute_accounted_tokens(4, bad)
+
+    # Overflow na soma prompt_tokens // 4 + completion_tokens > UINT256_MAX
+    with pytest.raises(ValueError):
+        compute_accounted_tokens(4, UINT256_MAX)
+
+
+def test_hardware_quote_rejects_control_chars_and_whitespace_bypass() -> None:
+    """Fail-closed: is_valid_hardware_quote rejeita caracteres de controle, whitespace de borda e interno."""
+    from arkhe_runtime.inference_envelope import (
+        UNATTESTED_LOCAL_HARDWARE_QUOTE,
+        AgencyTier,
+        is_valid_hardware_quote,
+    )
+
+    assert (
+        is_valid_hardware_quote(
+            UNATTESTED_LOCAL_HARDWARE_QUOTE,
+            require_tee=False,
+            agency_tier=AgencyTier.EPISTEMIC_ADVISORY,
+        )
+        is True
+    )
+    assert (
+        is_valid_hardware_quote(
+            "TDX:attestation-quote-0123456789abcdef",
+            require_tee=True,
+            agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+        )
+        is True
+    )
+
+    invalid_quotes: tuple[Any, ...] = (
+        None,
+        123,
+        "",
+        "   ",
+        " UNATTESTED_LOCAL",
+        "UNATTESTED_LOCAL ",
+        "UNATTESTED_LOCAL\n",
+        " TDX:attestation-quote-0123456789abcdef",
+        "TDX:attestation-quote-0123456789abcdef ",
+        "TDX:attestation-quote-0123456789abcdef\n",
+        "TDX:attestation\x00quote-0123456789abcdef",
+        "SGX:attestation\rquote-0123456789abcdef",
+        "WAVS:attestation\tquote-0123456789abcdef",
+        "TDX:attestation\x7fquote-0123456789abcdef",
+        "TDX:attestation\u2028quote-0123456789abcdef",
+        "TDX:attestation\u200bquote-0123456789abcdef",
+        "SGX:        ",
+        "SGX: 12345678",
+        "TDX:abcd efgh",
+        "0x" + ("ab" * 32) + "\n",
+        " 0x" + ("ab" * 32),
+    )
+    for bad_quote in invalid_quotes:
+        assert (
+            is_valid_hardware_quote(
+                bad_quote,
+                require_tee=False,
+                agency_tier=AgencyTier.EPISTEMIC_ADVISORY,
+            )
+            is False
+        ), f"hardware_quote inválido aceito (advisory): {bad_quote!r}"
+        assert (
+            is_valid_hardware_quote(
+                bad_quote,
+                require_tee=True,
+                agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+            )
+            is False
+        ), f"hardware_quote inválido aceito (infra): {bad_quote!r}"
+
+
+def test_receipt_payload_and_inference_envelope_post_init_fail_closed() -> None:
+    """Fail-closed: __post_init__ impede construção em memória de objetos com tokens ou hardware_quote inválidos."""
+    from arkhe_runtime.inference_envelope import (
+        UINT256_MAX,
+        BitLlmInferenceReceiptPayload,
+        InferenceEnvelope,
+        compute_accounted_tokens,
+        compute_sha256_hex,
+    )
+
+    weights = keccak256_hex(b"weights:post-init-test")
+    response_bytes = b"bitllm-response"
+    response_sha = compute_sha256_hex(response_bytes)
+    client_signer = "0x" + ("11" * 20)
+    server_signer = "0x" + ("22" * 20)
+
+    valid_receipt = BitLlmInferenceReceiptPayload(
+        weights=weights,
+        response_bytes=response_bytes,
+        response_sha256=response_sha,
+        prompt_tokens=64,
+        completion_tokens=16,
+        accounted_tokens=compute_accounted_tokens(64, 16),
+        client_signer=client_signer,
+        server_signer=server_signer,
+        client_sig=b"\x01" * 65,
+        server_sig=b"\x02" * 65,
+    )
+
+    bad_tokens: tuple[Any, ...] = (True, False, 1.0, 1.5, -1, UINT256_MAX + 1, "16", None)
+    for bad in bad_tokens:
+        with pytest.raises(ValueError):
+            BitLlmInferenceReceiptPayload(
+                weights=weights,
+                response_bytes=response_bytes,
+                response_sha256=response_sha,
+                prompt_tokens=bad,
+                completion_tokens=16,
+                accounted_tokens=32,
+                client_signer=client_signer,
+                server_signer=server_signer,
+                client_sig=b"\x01" * 65,
+                server_sig=b"\x02" * 65,
+            )
+        with pytest.raises(ValueError):
+            BitLlmInferenceReceiptPayload(
+                weights=weights,
+                response_bytes=response_bytes,
+                response_sha256=response_sha,
+                prompt_tokens=64,
+                completion_tokens=bad,
+                accounted_tokens=32,
+                client_signer=client_signer,
+                server_signer=server_signer,
+                client_sig=b"\x01" * 65,
+                server_sig=b"\x02" * 65,
+            )
+        with pytest.raises(ValueError):
+            BitLlmInferenceReceiptPayload(
+                weights=weights,
+                response_bytes=response_bytes,
+                response_sha256=response_sha,
+                prompt_tokens=64,
+                completion_tokens=16,
+                accounted_tokens=bad,
+                client_signer=client_signer,
+                server_signer=server_signer,
+                client_sig=b"\x01" * 65,
+                server_sig=b"\x02" * 65,
+            )
+
+    base_kwargs: dict[str, Any] = {
+        "proposal_hash": keccak256_hex(b"proposal:post-init"),
+        "model_id": keccak256_hex(b"model:post-init"),
+        "weights_sha256": weights,
+        "seed": keccak256_hex(b"seed:post-init"),
+        "quantization_profile": "bitnet-1.58b",
+        "workload_id": "workload:post-init",
+        "receipt": valid_receipt,
+        "receipt_digest": keccak256_hex(b"receipt:post-init"),
+        "envelope_digest": keccak256_hex(b"envelope:post-init"),
+        "envelope_sig": b"\x03" * 65,
+        "envelope_signer": server_signer,
+    }
+    valid_env = InferenceEnvelope(
+        hardware_quote="TDX:attestation-quote-0123456789abcdef",
+        **base_kwargs,
+    )
+    assert valid_env.hardware_quote == "TDX:attestation-quote-0123456789abcdef"
+
+    for bad_quote in (
+        None,
+        123,
+        "   ",
+        " UNATTESTED_LOCAL",
+        "UNATTESTED_LOCAL ",
+        "TDX:attestation-quote-0123456789abcdef\n",
+        "TDX:attestation\x00quote-0123456789abcdef",
+        "SGX:attestation\rquote-0123456789abcdef",
+        "WAVS:attestation\tquote-0123456789abcdef",
+        "TDX:attestation\x7fquote-0123456789abcdef",
+        "TDX:attestation\u2028quote-0123456789abcdef",
+    ):
+        with pytest.raises(ValueError):
+            InferenceEnvelope(hardware_quote=bad_quote, **base_kwargs)
+
+
+def test_validate_inference_envelope_rejects_tampered_tokens_and_quote_bypass() -> None:
+    """Fail-closed: validate_inference_envelope rejeita bypass via object.__setattr__ em tokens e hardware_quote."""
+    from copy import copy
+
+    from arkhe_runtime.action_gate_client import (
+        BitLlmGatewayAdapter,
+        InMemoryModelWeightsRegistry,
+        validate_inference_envelope,
+    )
+    from arkhe_runtime.inference_envelope import (
+        REASON_APPROVED_HEX,
+        REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
+        UINT256_MAX,
+        AgencyTier,
+        BitLlmInferenceOutput,
+    )
+
+    model_id = keccak256_hex(b"model:bitllm-strict-validation")
+    weights_sha256 = keccak256_hex(b"weights:bitllm-strict-validation")
+    seed = keccak256_hex(b"seed:bitllm-strict-validation")
+    proposal_hash = keccak256_hex(b"proposal:bitllm-strict-validation")
+    registry = InMemoryModelWeightsRegistry({model_id: weights_sha256})
+
+    class _StubBackend:
+        def infer(
+            self,
+            *,
+            prompt: bytes,
+            model_id: str,
+            seed: str,
+            quantization_profile: str,
+            timeout_secs: float,
+        ) -> BitLlmInferenceOutput:
+            del model_id, seed, timeout_secs
+            return BitLlmInferenceOutput(
+                response_bytes=b"strict-ok:" + prompt[:8],
+                prompt_tokens=16,
+                completion_tokens=8,
+                weights_sha256=weights_sha256,
+                quantization_profile=quantization_profile,
+                workload_id="workload:strict-tee",
+                hardware_quote="TDX:attestation-quote-0123456789abcdef",
+            )
+
+    gateway = BitLlmGatewayAdapter(
+        backend=_StubBackend(),
+        client_private_key="0x" + ("11" * 32),
+        server_private_key="0x" + ("22" * 32),
+    )
+    valid_env = gateway.infer_and_sign(
+        proposal_hash=proposal_hash,
+        model_id=model_id,
+        prompt=b"strict validation prompt",
+        seed=seed,
+    )
+    ok = validate_inference_envelope(
+        valid_env,
+        model_registry=registry,
+        expected_proposal_hash=proposal_hash,
+        expected_model_id=model_id,
+        agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+    )
+    assert ok.valid is True
+    assert ok.reason_code == REASON_APPROVED_HEX
+
+    # 1. Bypass de __post_init__ em campos de token via object.__setattr__
+    token_mutations: list[dict[str, Any]] = [
+        {"prompt_tokens": True},
+        {"prompt_tokens": 16.0},
+        {"prompt_tokens": -1},
+        {"prompt_tokens": UINT256_MAX + 1},
+        {"prompt_tokens": "16"},
+        {"completion_tokens": False},
+        {"completion_tokens": 8.5},
+        {"accounted_tokens": True},
+        {"accounted_tokens": float(valid_env.receipt.accounted_tokens)},
+        {"accounted_tokens": UINT256_MAX + 1},
+        {"prompt_tokens": 4, "completion_tokens": UINT256_MAX, "accounted_tokens": 0},
+    ]
+    for mutation in token_mutations:
+        tampered_receipt = copy(valid_env.receipt)
+        for field_name, bad_val in mutation.items():
+            object.__setattr__(tampered_receipt, field_name, bad_val)
+        tampered_env = copy(valid_env)
+        object.__setattr__(tampered_env, "receipt", tampered_receipt)
+
+        res = validate_inference_envelope(
+            tampered_env,
+            model_registry=registry,
+            expected_proposal_hash=proposal_hash,
+            expected_model_id=model_id,
+            agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+        )
+        assert res.valid is False, f"mutação de tokens aceita: {mutation!r}"
+        assert res.reason_code == REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX
+
+    # 2. Bypass de __post_init__ em hardware_quote via object.__setattr__
+    for bad_quote in (
+        "TDX:attestation-quote-0123456789abcdef\n",
+        "TDX:attestation\x00quote-0123456789abcdef",
+        " UNATTESTED_LOCAL ",
+        "TDX:attestation-quote-0123456789abcdef ",
+    ):
+        tampered_env = copy(valid_env)
+        object.__setattr__(tampered_env, "hardware_quote", bad_quote)
+        res = validate_inference_envelope(
+            tampered_env,
+            model_registry=registry,
+            expected_proposal_hash=proposal_hash,
+            expected_model_id=model_id,
+            agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+        )
+        assert res.valid is False, f"hardware_quote adulterado aceito: {bad_quote!r}"
+        assert res.reason_code == REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX

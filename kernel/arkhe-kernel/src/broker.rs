@@ -1,6 +1,14 @@
 //! Host-side effect boundary. Agent processes must not possess the executor or
 //! its credentials. OS isolation and durable storage are deployment obligations.
-use crate::{AuthorizationDecision, ContainmentGate};
+use crate::{
+    intent_action_name,
+    scope_enforcement::{
+        verify_consumer_scope_outcome, ConsumerScopeVerdict, DelegationGrant,
+        DeterministicScopeEnforcer, RevocationStatusList, ScopeDispatchContext, ScopeEnforcer,
+        ScopeError, ScopeEvaluationRequest, ScopePolicy, SptTxnReceipt,
+    },
+    AuthorizationDecision, ContainmentGate,
+};
 use arkhe_core::{
     evidence::EvidenceReader, work::WorkIntent, worker::WorkerExecutionRecord, Digest32,
 };
@@ -578,6 +586,14 @@ impl<R: PolicyResolver, X: CapabilityExecutor>
     }
 }
 
+/// Resultado de um despacho protegido por **P9 Scope Enforcement** contendo tanto
+/// o recibo do executor quanto o recibo canônico `SPT-Txn` (RFC 8785 JCS + SHA-256).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedDispatchResult {
+    pub execution_receipt: Vec<u8>,
+    pub spt_txn_receipt: SptTxnReceipt,
+}
+
 pub struct CapabilityBroker<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> {
     gate: ContainmentGate<R>,
     journal: J,
@@ -585,6 +601,11 @@ pub struct CapabilityBroker<R: PolicyResolver, J: DispatchJournal, X: Capability
     agi_metrics: Option<crate::agi_gate::AgiAuthorizationMetrics>,
     constitutional_attestation: Option<crate::SignedConstitutionalAttestation>,
     authorized_bindings: std::collections::BTreeSet<(String, Digest32, Digest32)>,
+    warden: Option<Arc<dyn crate::warden::WardenCheckAddress>>,
+    scope_policy: Option<ScopePolicy>,
+    scope_enforcer: Option<Arc<dyn ScopeEnforcer>>,
+    revocation_status_list: Option<Arc<dyn RevocationStatusList>>,
+    spt_txn_receipts: Vec<SptTxnReceipt>,
 }
 impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBroker<R, J, X> {
     pub fn new(gate: ContainmentGate<R>, journal: J, executor: X) -> Self {
@@ -595,7 +616,183 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             agi_metrics: None,
             constitutional_attestation: None,
             authorized_bindings: std::collections::BTreeSet::new(),
+            warden: None,
+            scope_policy: None,
+            scope_enforcer: None,
+            revocation_status_list: None,
+            spt_txn_receipts: Vec::new(),
         }
+    }
+
+    pub fn with_warden(mut self, warden: Arc<dyn crate::warden::WardenCheckAddress>) -> Self {
+        self.warden = Some(warden);
+        self
+    }
+
+    /// Acopla a [`RevocationStatusList`] *fail-closed* verificada no ponto exato de
+    /// consumo/dispatch (`R-I35`).
+    pub fn with_revocation_status_list(
+        mut self,
+        status_list: Arc<dyn RevocationStatusList>,
+    ) -> Self {
+        self.revocation_status_list = Some(status_list);
+        self
+    }
+
+    /// Despacha uma ferramenta exigindo TTL monotônico de delegação (`R-I34`) e
+    /// verificação *fail-closed* da `status-list` de revogação no exato ponto de
+    /// consumo/dispatch (`R-I35`), antes da execução da ferramenta.
+    pub fn dispatch_tool_with_delegation_grant(
+        &mut self,
+        intent: &WorkIntent,
+        grant: &DelegationGrant,
+        now_secs: u64,
+    ) -> Result<Vec<u8>, ScopeError> {
+        // R-I34: enforçamento fail-closed de TTL monotônico e validade temporal.
+        grant.validate_at(now_secs)?;
+
+        // R-I35: consulta obrigatória à status-list no ponto exato de consumo/dispatch.
+        let status_list = self.revocation_status_list.as_ref().ok_or_else(|| {
+            ScopeError::StatusListUnavailable {
+                reason: "status-list de revogação não configurada no CapabilityBroker".to_string(),
+            }
+        })?;
+        if status_list.is_revoked(&grant.grant_id, now_secs)? {
+            return Err(ScopeError::GrantRevoked {
+                grant_id: grant.grant_id.clone(),
+            });
+        }
+
+        // Defesa em profundidade: se o Warden W3 também estiver acoplado, exige check_address + CallToken.
+        if let Some(warden) = &self.warden {
+            let address = format!("tool:{}", crate::intent_action_name(&intent.intent_type));
+            let op_hex = intent.operation_id().to_hex();
+            let token = warden
+                .check_address(&address, &grant.grant_id, &op_hex, now_secs)
+                .map_err(|err| ScopeError::DispatchExecutionFailed {
+                    reason: err.to_string(),
+                })?;
+            warden
+                .verify_call_token(Some(&token), &address, &op_hex, now_secs)
+                .map_err(|err| ScopeError::DispatchExecutionFailed {
+                    reason: err.to_string(),
+                })?;
+        }
+
+        self.executor
+            .execute(intent)
+            .map_err(|reason| ScopeError::DispatchExecutionFailed { reason })
+    }
+
+    /// Executa consulta pré-tool obrigatória (`R-I26`) via Warden W3 antes de despachar
+    /// a ferramenta no executor, emitindo e validando `CallToken` de vida curta (`R-I27`),
+    /// e exigindo verificação *fail-closed* da `status-list` de revogação (`R-I35`) no ponto
+    /// exato de dispatch. Falha fechado com [`crate::warden::WardenError::StatusListUnavailable`]
+    /// se `revocation_status_list` não estiver configurada, estiver indisponível ou stale.
+    pub fn dispatch_tool_with_warden(
+        &mut self,
+        intent: &WorkIntent,
+        tool_address: &str,
+        grant_id: &str,
+        now_secs: u64,
+    ) -> Result<(crate::warden::CallToken, Vec<u8>), crate::warden::WardenError> {
+        let warden = self.warden.as_ref().ok_or_else(|| {
+            crate::warden::WardenError::MissingCheckAddress {
+                address: tool_address.to_string(),
+            }
+        })?;
+        let op_hex = intent.operation_id().to_hex();
+        let token = warden.check_address(tool_address, grant_id, &op_hex, now_secs)?;
+        warden.verify_call_token(Some(&token), tool_address, &op_hex, now_secs)?;
+        // R-I35: verificação obrigatória fail-closed da status-list imediatamente antes da execução da tool.
+        let status_list = self.revocation_status_list.as_ref().ok_or_else(|| {
+            crate::warden::WardenError::StatusListUnavailable {
+                reason: "status-list de revogação não configurada no CapabilityBroker".to_string(),
+            }
+        })?;
+        match status_list.is_revoked(grant_id, now_secs) {
+            Ok(true) => {
+                return Err(crate::warden::WardenError::GrantPermanentlyRevoked {
+                    grant_id: grant_id.to_string(),
+                });
+            }
+            Ok(false) => {}
+            Err(err) => {
+                return Err(crate::warden::WardenError::StatusListUnavailable {
+                    reason: err.to_string(),
+                });
+            }
+        }
+        let receipt = self
+            .executor
+            .execute(intent)
+            .map_err(|reason| crate::warden::WardenError::DispatchExecutionFailed { reason })?;
+        Ok((token, receipt))
+    }
+
+    /// Receptor de dispatch (`R-I27`): exige e valida `CallToken` Ed25519 (presença,
+    /// assinatura, escopo, expiração e uso único anti-replay) e exige verificação
+    /// *fail-closed* da `status-list` de revogação (`R-I35`) antes de invocar o executor.
+    /// Falha fechado com [`crate::warden::WardenError::StatusListUnavailable`] se
+    /// `revocation_status_list` não estiver configurada, estiver indisponível ou stale.
+    pub fn receive_tool_dispatch(
+        &mut self,
+        intent: &WorkIntent,
+        tool_address: &str,
+        token: Option<&crate::warden::CallToken>,
+        now_secs: u64,
+    ) -> Result<Vec<u8>, crate::warden::WardenError> {
+        let token = token.ok_or(crate::warden::WardenError::MissingCallToken)?;
+        let warden = self.warden.as_ref().ok_or_else(|| {
+            crate::warden::WardenError::MissingCheckAddress {
+                address: tool_address.to_string(),
+            }
+        })?;
+        let op_hex = intent.operation_id().to_hex();
+        warden.verify_call_token(Some(token), tool_address, &op_hex, now_secs)?;
+        // R-I35: verificação obrigatória fail-closed da status-list imediatamente antes da execução da tool.
+        let status_list = self.revocation_status_list.as_ref().ok_or_else(|| {
+            crate::warden::WardenError::StatusListUnavailable {
+                reason: "status-list de revogação não configurada no CapabilityBroker".to_string(),
+            }
+        })?;
+        match status_list.is_revoked(&token.claims.grant_id, now_secs) {
+            Ok(true) => {
+                return Err(crate::warden::WardenError::GrantPermanentlyRevoked {
+                    grant_id: token.claims.grant_id.clone(),
+                });
+            }
+            Ok(false) => {}
+            Err(err) => {
+                return Err(crate::warden::WardenError::StatusListUnavailable {
+                    reason: err.to_string(),
+                });
+            }
+        }
+        self.executor
+            .execute(intent)
+            .map_err(|reason| crate::warden::WardenError::DispatchExecutionFailed { reason })
+    }
+
+    /// Acopla uma política P9 e um [`ScopeEnforcer`] explícito ao broker.
+    pub fn with_scope_enforcement(
+        mut self,
+        policy: ScopePolicy,
+        enforcer: Arc<dyn ScopeEnforcer>,
+    ) -> Self {
+        self.scope_policy = Some(policy);
+        self.scope_enforcer = Some(enforcer);
+        self
+    }
+
+    /// Acopla o avaliador determinístico canônico [`DeterministicScopeEnforcer`] com `policy`.
+    pub fn with_default_scope_enforcement(self, policy: ScopePolicy) -> Self {
+        self.with_scope_enforcement(policy, Arc::new(DeterministicScopeEnforcer))
+    }
+
+    /// Retorna todos os recibos canônicos `SPT-Txn` emitidos (`ALLOW` e `DENY`).
+    pub fn spt_txn_receipts(&self) -> &[SptTxnReceipt] {
+        &self.spt_txn_receipts
     }
 
     pub fn with_agi_metrics(mut self, metrics: crate::agi_gate::AgiAuthorizationMetrics) -> Self {
@@ -659,12 +856,29 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         policy: &PolicyBinding,
         evidence: &E,
     ) -> Result<Vec<u8>, String> {
+        if self.scope_policy.is_some() || self.scope_enforcer.is_some() {
+            return Err(
+                "FAIL_CLOSED: P9 scope enforcement ativo bloqueia execute_payment sem avaliação de escopo"
+                    .into(),
+            );
+        }
         self.journal.check_global_kill_switch()?;
         // Ordem canônica: safety -> token -> execution.
         if let Err(AuthorizationDecision::Reject { reason }) =
             self.gate.check_safety_pre_dispatch(intent).await
         {
             return Err(reason);
+        }
+        if let Some(warden) = &self.warden {
+            let now_secs = current_unix_secs();
+            let address = format!("tool:{}", crate::intent_action_name(&intent.intent_type));
+            let op_hex = intent.operation_id().to_hex();
+            let token = warden
+                .check_address(&address, &policy.policy_id, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
+            warden
+                .verify_call_token(Some(&token), &address, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
         }
         if !matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),
@@ -722,6 +936,79 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             .complete(&intent.requested_by, id, binding, &receipt)?;
         Ok(receipt)
     }
+    /// Executa um despacho protegido por **P9 Scope Enforcement** (`R-I01..R-I03`,
+    /// `R-I13..R-I15`, `R-I19..R-I21`) acoplado ao [`CapabilityBroker`].
+    ///
+    /// Ordem canônica: `kill_switch -> safety -> P9 scope enforcement -> token/gate -> journal -> executor`.
+    /// Emite e registra recibo canônico `SPT-Txn` (RFC 8785 JCS + SHA-256) tanto em `ALLOW` quanto em `DENY`;
+    /// falha fechado se o recibo estiver ausente ou adulterado (`R-I19`) ou se `delegation_depth > max_delegation_depth` (`R-I21`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_scoped<E: EvidenceReader>(
+        &mut self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        proof: &ActionProof,
+        trust: &Trust,
+        scope_context: &ScopeDispatchContext,
+    ) -> Result<ScopedDispatchResult, String> {
+        self.journal.check_global_kill_switch()?;
+        // Ordem canônica: safety -> scope -> token -> execution.
+        if let Err(AuthorizationDecision::Reject { reason }) =
+            self.gate.check_safety_pre_dispatch(intent).await
+        {
+            return Err(reason);
+        }
+        let (Some(scope_policy), Some(scope_enforcer)) =
+            (self.scope_policy.as_ref(), self.scope_enforcer.as_ref())
+        else {
+            return Err(
+                "FAIL_CLOSED: P9 scope enforcement não configurado no CapabilityBroker".into(),
+            );
+        };
+        let request = ScopeEvaluationRequest {
+            principal: intent.requested_by.clone(),
+            action: intent_action_name(&intent.intent_type).to_string(),
+            target_scope: policy.policy_id.clone(),
+            operation_id: hex::encode(intent.operation_id().0),
+            scope_tier: scope_context.scope_tier,
+            raw_scope_tier: scope_context.raw_scope_tier.clone(),
+            reversible: scope_context.reversible,
+            inverse_action: scope_context.inverse_action.clone(),
+            explicit_elevation: scope_context.explicit_elevation,
+            provenance: scope_context.provenance.clone(),
+            delegation_depth: scope_context.delegation_depth,
+            evaluated_at_unix: scope_context.evaluated_at_unix,
+            grant_id: scope_context.grant_id.clone(),
+            grant_ttl: scope_context.grant_ttl.clone(),
+            status_list_snapshot: scope_context.status_list_snapshot.clone(),
+        };
+        let outcome = scope_enforcer.evaluate(scope_policy, &request);
+        let spt_txn_receipt = match verify_consumer_scope_outcome(scope_policy, &request, outcome) {
+            ConsumerScopeVerdict::Allow(receipt) => {
+                self.spt_txn_receipts.push(receipt.clone());
+                receipt
+            }
+            ConsumerScopeVerdict::Deny {
+                reason,
+                receipt: maybe_receipt,
+            } => {
+                if let Some(receipt) = maybe_receipt {
+                    self.spt_txn_receipts.push(receipt);
+                }
+                return Err(reason.to_string());
+            }
+        };
+        let execution_receipt = self
+            .execute_after_safety(intent, worker, policy, evidence, proof, trust)
+            .await?;
+        Ok(ScopedDispatchResult {
+            execution_receipt,
+            spt_txn_receipt,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn execute<E: EvidenceReader>(
         &mut self,
@@ -732,12 +1019,43 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         proof: &ActionProof,
         trust: &Trust,
     ) -> Result<Vec<u8>, String> {
+        if self.scope_policy.is_some() || self.scope_enforcer.is_some() {
+            return Err(
+                "FAIL_CLOSED: P9 scope enforcement ativo exige despacho via execute_scoped com contexto de escopo e proveniência"
+                    .into(),
+            );
+        }
         self.journal.check_global_kill_switch()?;
         // Ordem canônica: safety -> token -> execution.
         if let Err(AuthorizationDecision::Reject { reason }) =
             self.gate.check_safety_pre_dispatch(intent).await
         {
             return Err(reason);
+        }
+        self.execute_after_safety(intent, worker, policy, evidence, proof, trust)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_after_safety<E: EvidenceReader>(
+        &mut self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        proof: &ActionProof,
+        trust: &Trust,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(warden) = &self.warden {
+            let now_secs = current_unix_secs();
+            let address = format!("tool:{}", crate::intent_action_name(&intent.intent_type));
+            let op_hex = intent.operation_id().to_hex();
+            let token = warden
+                .check_address(&address, &policy.policy_id, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
+            warden
+                .verify_call_token(Some(&token), &address, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
         }
         if matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),
@@ -924,6 +1242,13 @@ fn auth_nonce(intent: &WorkIntent) -> Digest32 {
     Digest32::blake3(b"AKG:BROKER:AUTH-NONCE:v1\0", &n)
 }
 
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Concurrent async counterpart to [`CapabilityBroker`] using shared `&self`
 /// references across gate verification, durable journal transactions, and
 /// host-side capability execution.
@@ -936,6 +1261,10 @@ pub struct AsyncCapabilityBroker<
     journal: J,
     executor: X,
     agi_metrics: Option<crate::agi_gate::AgiAuthorizationMetrics>,
+    warden: Option<Arc<dyn crate::warden::WardenCheckAddress>>,
+    scope_policy: Option<ScopePolicy>,
+    scope_enforcer: Option<Arc<dyn ScopeEnforcer>>,
+    spt_txn_receipts: std::sync::Mutex<Vec<SptTxnReceipt>>,
 }
 
 impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
@@ -947,9 +1276,41 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
             journal,
             executor,
             agi_metrics: None,
+            warden: None,
+            scope_policy: None,
+            scope_enforcer: None,
+            spt_txn_receipts: std::sync::Mutex::new(Vec::new()),
         }
     }
 
+    pub fn with_warden(mut self, warden: Arc<dyn crate::warden::WardenCheckAddress>) -> Self {
+        self.warden = Some(warden);
+        self
+    }
+
+    /// Acopla uma política P9 e um [`ScopeEnforcer`] explícito ao broker assíncrono.
+    pub fn with_scope_enforcement(
+        mut self,
+        policy: ScopePolicy,
+        enforcer: Arc<dyn ScopeEnforcer>,
+    ) -> Self {
+        self.scope_policy = Some(policy);
+        self.scope_enforcer = Some(enforcer);
+        self
+    }
+
+    /// Acopla o avaliador determinístico canônico [`DeterministicScopeEnforcer`] com `policy`.
+    pub fn with_default_scope_enforcement(self, policy: ScopePolicy) -> Self {
+        self.with_scope_enforcement(policy, Arc::new(DeterministicScopeEnforcer))
+    }
+
+    /// Retorna cópia dos recibos canônicos `SPT-Txn` emitidos (`ALLOW` e `DENY`).
+    pub fn spt_txn_receipts(&self) -> Result<Vec<SptTxnReceipt>, String> {
+        self.spt_txn_receipts
+            .lock()
+            .map(|guard| guard.clone())
+            .map_err(|_| "FAIL_CLOSED: lock de recibos SPT-Txn envenenado".to_string())
+    }
     pub fn with_agi_metrics(mut self, metrics: crate::agi_gate::AgiAuthorizationMetrics) -> Self {
         self.agi_metrics = Some(metrics);
         self
@@ -991,12 +1352,29 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
         policy: &PolicyBinding,
         evidence: &E,
     ) -> Result<Vec<u8>, String> {
+        if self.scope_policy.is_some() || self.scope_enforcer.is_some() {
+            return Err(
+                "FAIL_CLOSED: P9 scope enforcement ativo bloqueia execute_payment sem avaliação de escopo"
+                    .into(),
+            );
+        }
         self.journal.check_global_kill_switch().await?;
         // Ordem canônica: safety -> token -> execution.
         if let Err(AuthorizationDecision::Reject { reason }) =
             self.gate.check_safety_pre_dispatch(intent).await
         {
             return Err(reason);
+        }
+        if let Some(warden) = &self.warden {
+            let now_secs = current_unix_secs();
+            let address = format!("tool:{}", crate::intent_action_name(&intent.intent_type));
+            let op_hex = intent.operation_id().to_hex();
+            let token = warden
+                .check_address(&address, &policy.policy_id, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
+            warden
+                .verify_call_token(Some(&token), &address, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
         }
         if !matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),
@@ -1048,6 +1426,80 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
         Ok(receipt)
     }
 
+    /// Executa despacho assíncrono protegido por **P9 Scope Enforcement**.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_scoped<E: EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        proof: &ActionProof,
+        trust: &Trust,
+        scope_context: &ScopeDispatchContext,
+    ) -> Result<ScopedDispatchResult, String> {
+        self.journal.check_global_kill_switch().await?;
+        // Ordem canônica: safety -> scope -> token -> execution.
+        if let Err(AuthorizationDecision::Reject { reason }) =
+            self.gate.check_safety_pre_dispatch(intent).await
+        {
+            return Err(reason);
+        }
+        let (Some(scope_policy), Some(scope_enforcer)) =
+            (self.scope_policy.as_ref(), self.scope_enforcer.as_ref())
+        else {
+            return Err(
+                "FAIL_CLOSED: P9 scope enforcement não configurado no AsyncCapabilityBroker".into(),
+            );
+        };
+        let request = ScopeEvaluationRequest {
+            principal: intent.requested_by.clone(),
+            action: intent_action_name(&intent.intent_type).to_string(),
+            target_scope: policy.policy_id.clone(),
+            operation_id: hex::encode(intent.operation_id().0),
+            scope_tier: scope_context.scope_tier,
+            raw_scope_tier: scope_context.raw_scope_tier.clone(),
+            reversible: scope_context.reversible,
+            inverse_action: scope_context.inverse_action.clone(),
+            explicit_elevation: scope_context.explicit_elevation,
+            provenance: scope_context.provenance.clone(),
+            delegation_depth: scope_context.delegation_depth,
+            evaluated_at_unix: scope_context.evaluated_at_unix,
+            grant_id: scope_context.grant_id.clone(),
+            grant_ttl: scope_context.grant_ttl.clone(),
+            status_list_snapshot: scope_context.status_list_snapshot.clone(),
+        };
+        let outcome = scope_enforcer.evaluate(scope_policy, &request);
+        let spt_txn_receipt = match verify_consumer_scope_outcome(scope_policy, &request, outcome) {
+            ConsumerScopeVerdict::Allow(receipt) => {
+                let mut guard = self
+                    .spt_txn_receipts
+                    .lock()
+                    .map_err(|_| "FAIL_CLOSED: lock de recibos SPT-Txn envenenado".to_string())?;
+                guard.push(receipt.clone());
+                receipt
+            }
+            ConsumerScopeVerdict::Deny {
+                reason,
+                receipt: maybe_receipt,
+            } => {
+                if let Some(receipt) = maybe_receipt {
+                    if let Ok(mut guard) = self.spt_txn_receipts.lock() {
+                        guard.push(receipt);
+                    }
+                }
+                return Err(reason.to_string());
+            }
+        };
+        let execution_receipt = self
+            .execute_after_safety(intent, worker, policy, evidence, proof, trust)
+            .await?;
+        Ok(ScopedDispatchResult {
+            execution_receipt,
+            spt_txn_receipt,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn execute<E: EvidenceReader>(
         &self,
@@ -1058,12 +1510,43 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
         proof: &ActionProof,
         trust: &Trust,
     ) -> Result<Vec<u8>, String> {
+        if self.scope_policy.is_some() || self.scope_enforcer.is_some() {
+            return Err(
+                "FAIL_CLOSED: P9 scope enforcement ativo exige despacho via execute_scoped com contexto de escopo e proveniência"
+                    .into(),
+            );
+        }
         self.journal.check_global_kill_switch().await?;
         // Ordem canônica: safety -> token -> execution.
         if let Err(AuthorizationDecision::Reject { reason }) =
             self.gate.check_safety_pre_dispatch(intent).await
         {
             return Err(reason);
+        }
+        self.execute_after_safety(intent, worker, policy, evidence, proof, trust)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_after_safety<E: EvidenceReader>(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        proof: &ActionProof,
+        trust: &Trust,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(warden) = &self.warden {
+            let now_secs = current_unix_secs();
+            let address = format!("tool:{}", crate::intent_action_name(&intent.intent_type));
+            let op_hex = intent.operation_id().to_hex();
+            let token = warden
+                .check_address(&address, &policy.policy_id, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
+            warden
+                .verify_call_token(Some(&token), &address, &op_hex, now_secs)
+                .map_err(|e| e.to_string())?;
         }
         if matches!(
             self.gate.resolver.required_formal_predicate(intent, policy),

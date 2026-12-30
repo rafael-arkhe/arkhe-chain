@@ -646,3 +646,86 @@ def test_f02_validates_all_five_aaca_f0_v1_schema_contracts_with_parity() -> Non
         assert all(
             (not r.ok) and r.rejection_code == "ERR_F00_SCHEMA_VIOLATION" for r in results
         ), f"Vetor inválido {label} deveria falhar fechado em todos os verificadores: {results}"
+
+
+def test_aaca_f02_merkle_rejects_whitespace_hex_digests() -> None:
+    """Guardrail #1: caminhos Merkle F0.2 rejeitam digests hex com whitespace ou maiúsculas fail-closed."""
+    import hashlib
+
+    leaf0 = hashlib.sha256(b"\x00leaf-0").digest()
+    leaf1 = hashlib.sha256(b"\x00leaf-1").digest()
+    root2 = hashlib.sha256(b"\x01" + leaf0 + leaf1).digest()
+
+    leaf0_hex = leaf0.hex()
+    leaf1_hex = leaf1.hex()
+    root2_hex = root2.hex()
+
+    verifiers = [PythonReferenceF02Verifier(), IsolatedCleanRoomF02Verifier()]
+
+    # Linha de base nominal: provas válidas em hex estrito minúsculo passam em ambos os verificadores.
+    for v in verifiers:
+        ok_inc = v.verify_merkle_inclusion(leaf0_hex, 0, 2, [leaf1_hex], root2_hex)
+        assert ok_inc.ok is True
+        assert ok_inc.computed_root_hex == root2_hex
+        assert ok_inc.rejection_code is None
+
+        ok_cons = v.verify_merkle_consistency(1, 2, leaf0_hex, root2_hex, [leaf1_hex])
+        assert ok_cons.ok is True
+        assert ok_cons.computed_root_hex == root2_hex
+        assert ok_cons.rejection_code is None
+
+    def _corrupt_variants(valid_hex: str) -> tuple[str, ...]:
+        return (
+            " " + valid_hex,
+            valid_hex + " ",
+            valid_hex[:32] + " " + valid_hex[32:],
+            valid_hex[:16] + "\t" + valid_hex[16:],
+            valid_hex[:16] + "\n" + valid_hex[16:],
+            valid_hex[:16] + "\r" + valid_hex[16:],
+            valid_hex.upper(),
+        )
+
+    for v in verifiers:
+        # 1. verify_merkle_inclusion: leaf_hash_hex, expected_root_hex e audit_path_hex[0].
+        for bad_leaf in _corrupt_variants(leaf0_hex):
+            res_leaf = v.verify_merkle_inclusion(bad_leaf, 0, 2, [leaf1_hex], root2_hex)
+            assert res_leaf.ok is False, (
+                f"{type(v).__name__} aceitou leaf_hash_hex inválido: {bad_leaf!r}"
+            )
+            assert res_leaf.rejection_code == "ERR_B25_INVALID_LEAF_HASH"
+
+        for bad_root in _corrupt_variants(root2_hex):
+            res_root = v.verify_merkle_inclusion(leaf0_hex, 0, 2, [leaf1_hex], bad_root)
+            assert res_root.ok is False, (
+                f"{type(v).__name__} aceitou expected_root_hex inválido: {bad_root!r}"
+            )
+            assert res_root.rejection_code == "REJECTED_RFC9162_INCLUSION"
+
+        for bad_node in _corrupt_variants(leaf1_hex):
+            res_node = v.verify_merkle_inclusion(leaf0_hex, 0, 2, [bad_node], root2_hex)
+            assert res_node.ok is False, (
+                f"{type(v).__name__} aceitou audit_path_hex inválido: {bad_node!r}"
+            )
+            assert res_node.rejection_code == "ERR_B25_INVALID_PATH_NODE"
+
+        # 2. verify_merkle_consistency: first_root_hex, second_root_hex e consistency_path_hex[0].
+        for bad_first in _corrupt_variants(leaf0_hex):
+            res_first = v.verify_merkle_consistency(1, 2, bad_first, root2_hex, [leaf1_hex])
+            assert res_first.ok is False, (
+                f"{type(v).__name__} aceitou first_root_hex inválido: {bad_first!r}"
+            )
+            assert res_first.rejection_code == "REJECTED_RFC9162_CONSISTENCY"
+
+        for bad_second in _corrupt_variants(root2_hex):
+            res_second = v.verify_merkle_consistency(1, 2, leaf0_hex, bad_second, [leaf1_hex])
+            assert res_second.ok is False, (
+                f"{type(v).__name__} aceitou second_root_hex inválido: {bad_second!r}"
+            )
+            assert res_second.rejection_code == "REJECTED_RFC9162_CONSISTENCY"
+
+        for bad_cnode in _corrupt_variants(leaf1_hex):
+            res_cnode = v.verify_merkle_consistency(1, 2, leaf0_hex, root2_hex, [bad_cnode])
+            assert res_cnode.ok is False, (
+                f"{type(v).__name__} aceitou consistency_path_hex inválido: {bad_cnode!r}"
+            )
+            assert res_cnode.rejection_code == "REJECTED_RFC9162_CONSISTENCY"

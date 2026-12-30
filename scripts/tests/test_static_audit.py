@@ -341,6 +341,8 @@ class TestStaticAudit(unittest.TestCase):
             "apps/arkhe-custody/src/service.rs",
             "integration/arkhe-anchor-gateway/src/witness.rs",
             "integration/arkhe-bugbounty/src/mcp.rs",
+            "integration/arkhe-ollama/src/lib.rs",
+            "integration/arkhe-ollama/src/providers.rs",
             "integration/arkhe-ritual/src/anchor_gateway.rs",
             "integration/arkhe-p2p/src/transport.rs",
             "integrations/superapp-pilot/src/lib.rs",
@@ -385,6 +387,129 @@ class TestStaticAudit(unittest.TestCase):
                 static_audit.audit_unhardened_http_clients(tmp_root),
                 ["packaging/core/crates/arkhe-provenance-mcp/src/meter_worker.rs:2"],
             )
+
+    def test_static_audit_fails_closed_on_direct_pg_connections_in_src(self) -> None:
+        """Falha fechado quando `src/` fora de `arkhe-sql` usa `PgPool::connect` ou `PgConnectOptions::from_str`."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            _create_minimal_repo(
+                tmp_root,
+                status_content="# Status\n\n| Alegação de AGI | PENDENTE / NÃO DEMONSTRADA |\n",
+            )
+            bad_file = tmp_root / "state/demo-state/src/journal.rs"
+            bad_file.parent.mkdir(parents=True, exist_ok=True)
+            bad_file.write_text(
+                "pub async fn bad_connect(url: &str) {\n"
+                "    let _ = sqlx::PgPool::connect(url).await;\n"
+                "    let _ = sqlx::postgres::PgConnectOptions::from_str(url);\n"
+                "    let _ = url.parse::<PgConnectOptions>();\n"
+                "    let _ = PgPoolOptions::new().max_connections(2).connect(url).await;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            completed = subprocess.run(
+                [sys.executable, str(STATIC_AUDIT_SCRIPT), "--root", str(tmp_root)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                completed.returncode,
+                1,
+                msg=(
+                    "scripts/static_audit.py deveria falhar (exit 1) para conexões PG diretas fora de arkhe-sql.\n"
+                    f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
+                ),
+            )
+            self.assertIn("FAIL centralized sqlx pg connections", completed.stdout)
+            self.assertIn("state/demo-state/src/journal.rs:2 (PgPool::connect)", completed.stdout)
+            self.assertIn(
+                "state/demo-state/src/journal.rs:3 (PgConnectOptions::from_str)", completed.stdout
+            )
+            self.assertIn(
+                "state/demo-state/src/journal.rs:4 (parse::<PgConnectOptions>)", completed.stdout
+            )
+            self.assertIn(
+                "state/demo-state/src/journal.rs:5 (PgPoolOptions::new().connect)", completed.stdout
+            )
+
+            # Ao delegar para `arkhe_sql::pool::PgPoolConfig`, a auditoria deve passar.
+            bad_file.write_text(
+                "pub async fn good_connect(url: &str) {\n"
+                "    let _ = arkhe_sql::pool::PgPoolConfig::from_env(2).connect(url).await;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            passed = subprocess.run(
+                [sys.executable, str(STATIC_AUDIT_SCRIPT), "--root", str(tmp_root)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                passed.returncode,
+                0,
+                msg=f"Esperado sucesso ao delegar para arkhe_sql::pool.\nstdout:\n{passed.stdout}\nstderr:\n{passed.stderr}",
+            )
+            self.assertIn("PASS centralized sqlx pg connections", passed.stdout)
+
+    def test_static_audit_allows_direct_pg_connections_in_arkhe_sql_tests_and_comments(
+        self,
+    ) -> None:
+        """Permite `PgConnectOptions::from_str` em `arkhe-sql/src/`, em `tests/`, em `#[cfg(test)]` e em comentários."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            _create_minimal_repo(
+                tmp_root,
+                status_content="# Status\n\n| Alegação de AGI | PENDENTE / NÃO DEMONSTRADA |\n",
+            )
+            arkhe_sql_file = tmp_root / "storage/sql/crates/arkhe-sql/src/pool.rs"
+            arkhe_sql_file.parent.mkdir(parents=True, exist_ok=True)
+            arkhe_sql_file.write_text(
+                "pub fn central(url: &str) {\n    let _ = PgConnectOptions::from_str(url);\n}\n",
+                encoding="utf-8",
+            )
+            integration_test = tmp_root / "state/demo-state/tests/postgres_resume.rs"
+            integration_test.parent.mkdir(parents=True, exist_ok=True)
+            integration_test.write_text(
+                "async fn it(url: &str) { let _ = PgPool::connect(url).await; }\n",
+                encoding="utf-8",
+            )
+            unit_and_comment = tmp_root / "state/demo-state/src/lib.rs"
+            unit_and_comment.parent.mkdir(parents=True, exist_ok=True)
+            unit_and_comment.write_text(
+                "/// Nunca use PgPool::connect(url) ou PgConnectOptions::from_str(url) diretamente.\n"
+                "pub fn prod() {}\n\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    async fn helper(url: &str) { let _ = PgPool::connect(url).await; }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            if str(SCRIPTS_DIR) not in sys.path:
+                sys.path.insert(0, str(SCRIPTS_DIR))
+            static_audit = importlib.import_module("static_audit")
+            self.assertEqual(static_audit.audit_direct_pg_connections(tmp_root, frozenset()), [])
+
+    def test_static_audit_pg_allowlist_forbids_migrated_production_crates(self) -> None:
+        """Crates de produção migrados nunca podem entrar na allowlist de conexão PG direta."""
+        if str(SCRIPTS_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS_DIR))
+        static_audit = importlib.import_module("static_audit")
+        forbidden_in_allowlist = (
+            "state/arkhe-state/src/journal.rs",
+            "apps/arkhe-ask/src/events_pool_config.rs",
+            "storage/sql/crates/arkhe-sql-migrate/src/main.rs",
+            "evidence/arkhe-wormgraph/src/postgres.rs",
+            "integration/arkhe-bugbounty/src/postgres.rs",
+            "orchestration/arkhe-broker-daemon/src/queue.rs",
+            "orchestration/arkhe-runtime/src/pg_broker.rs",
+        )
+        for rel in forbidden_in_allowlist:
+            self.assertNotIn(rel, static_audit.DIRECT_PG_CONNECTION_ALLOWLIST)
 
 
 if __name__ == "__main__":

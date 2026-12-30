@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::Instrument;
 
 /// Requisição enviada a cada testemunha independente para coassinatura.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +34,15 @@ pub trait WitnessSigner: Send + Sync {
     /// Verificação leve de alcançabilidade para sondas `/readyz`.
     async fn health_check(&self) -> bool {
         true
+    }
+
+    /// Verificação leve de alcançabilidade para sondas `/readyz` usando cabeçalhos W3C
+    /// pré-capturados antes de `JoinSet::spawn`.
+    async fn health_check_with_trace_headers(
+        &self,
+        _trace_headers: &[(&'static str, String)],
+    ) -> bool {
+        self.health_check().await
     }
 }
 
@@ -235,19 +245,23 @@ impl WitnessSigner for HttpWitnessSigner {
     }
 
     async fn health_check(&self) -> bool {
-        let req = self
+        let trace_headers = arkhe_telemetry::current_w3c_headers();
+        self.health_check_with_trace_headers(&trace_headers).await
+    }
+
+    async fn health_check_with_trace_headers(
+        &self,
+        trace_headers: &[(&'static str, String)],
+    ) -> bool {
+        let mut req = self
             .client
             .head(&self.endpoint)
             .timeout(self.health_timeout)
             .bearer_auth(&self.bearer_token);
-        match arkhe_telemetry::apply_w3c_trace_headers(
-            req,
-            |_, _| false,
-            |req, name, value| req.header(name, value),
-        )
-        .send()
-        .await
-        {
+        for (name, value) in trace_headers {
+            req = req.header(*name, value);
+        }
+        match req.send().await {
             Ok(resp) => !resp.status().is_server_error() && !resp.status().is_redirection(),
             Err(_) => false,
         }
@@ -304,10 +318,15 @@ impl WitnessQuorumCollector {
         if threshold < 2 || self.signers.len() < threshold {
             return false;
         }
+        let trace_headers = arkhe_telemetry::current_w3c_headers();
         let mut set = tokio::task::JoinSet::new();
         for signer in &self.signers {
             let signer = Arc::clone(signer);
-            set.spawn(async move { signer.health_check().await });
+            let trace_headers = trace_headers.clone();
+            set.spawn(
+                async move { signer.health_check_with_trace_headers(&trace_headers).await }
+                    .in_current_span(),
+            );
         }
         let mut healthy = 0usize;
         while let Some(res) = set.join_next().await {

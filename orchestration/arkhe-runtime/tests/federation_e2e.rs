@@ -186,6 +186,7 @@ impl SafetyPlaneClient for NominalSafetyPlane {
         let receipt = self.sign_receipt("pre_dispatch_clamp", &cmd.joint_id);
         Ok(PreDispatchClampResult {
             ok: true,
+            allowed: true,
             code: "OK".into(),
             safety_state: EStopState::Nominal,
             watchdog_level: "HEALTHY".into(),
@@ -2075,6 +2076,7 @@ async fn federated_work_blocks_fail_closed_on_emergent_effect_violation() {
         max_resource_e6: 1_500_000,
         max_blast_radius_bps: 6_000,
         max_clock_skew: 64,
+        ..EmergentPolicyBudget::default()
     }));
     let heavy_profile = EffectProfile {
         risk_cost_e6: 900_000,
@@ -2293,6 +2295,7 @@ async fn federated_work_hedges_slow_cognition_and_fans_out_quorum_over_warm_chan
         initial_latency_ms: 50.0,
         failure_threshold: 2,
         circuit_open_duration: Duration::from_millis(40),
+        ..HubHealthConfig::default()
     });
     assert_eq!(tracker.rank_hub_indices(&["h0", "h1", "h2"]), vec![0, 1, 2]);
     tracker.record_failure("h0", Duration::from_millis(200));
@@ -2827,6 +2830,7 @@ async fn runtime_binary_wires_quarantine_fanout_and_durable_audit() {
         max_resource_e6: 1_000_000,
         max_blast_radius_bps: 5_000,
         max_clock_skew: 64,
+        ..EmergentPolicyBudget::default()
     };
     let shared_agg = Arc::new(FleetEmergentEffectAggregator::new(shared_budget.clone()));
     let coord_b = FederationCoordinator::try_new_production(cfg_b, Some(shared_agg.clone()))
@@ -4028,6 +4032,230 @@ async fn federation_blocks_authority_token_when_acal_monitor_lesioned() {
 }
 
 #[tokio::test]
+async fn federation_blocks_authority_token_when_acal_monitor_lock_poisoned() {
+    use arkhe_federation_proto::verify_correlated_audit_record;
+    use arkhe_runtime::acal_monitor::{AcalMonitor, AcalMonitorService};
+    use arkhe_runtime::emergent_aggregator::InMemoryCorrelatedAuditSink;
+
+    let (cfg, gateway_key, _, _, rt_key, _) = spawn_mesh(false, false).await;
+
+    // 1. Envenena o lock interno `state` do AcalMonitorService e comprova trava permanente fail-closed.
+    let monitor = Arc::new(AcalMonitorService::new());
+    assert!(
+        !monitor.is_corrupted_latched(),
+        "trava fail-closed deve iniciar desligada em monitor saudável"
+    );
+    assert!(
+        monitor.is_epistemically_healthy().is_ok(),
+        "monitor recém-criado deve estar epistemicamente saudável"
+    );
+
+    // Envenena o RwLock interno `state` simulando panic durante seção crítica.
+    monitor.poison_state_for_test();
+
+    let health_err = monitor
+        .is_epistemically_healthy()
+        .expect_err("lock envenenado deve forçar is_epistemically_healthy() a falhar fechado");
+    assert!(
+        health_err.starts_with("FAIL_CLOSED:"),
+        "erro de integridade deve iniciar com prefixo FAIL_CLOSED:: {health_err}"
+    );
+    assert!(
+        monitor.is_corrupted_latched(),
+        "trava permanente monitor_corrupted deve permanecer ativa após detecção de PoisonError"
+    );
+
+    let degraded_snap = monitor.snapshot_shared();
+    assert!(
+        !degraded_snap.schema_active
+            && !degraded_snap.process_model_active
+            && !degraded_snap.broadcast_active
+            && !degraded_snap.metacognition_active,
+        "snapshot_shared com lock state envenenado deve degradar todos os módulos para false: {degraded_snap:?}"
+    );
+    assert_eq!(
+        degraded_snap.last_tau_label.as_deref(),
+        Some("HOLD"),
+        "snapshot_shared com lock state envenenado deve reportar HOLD"
+    );
+    assert!(
+        monitor.verify_authority_eligibility().is_err(),
+        "verify_authority_eligibility deve falhar fechado com lock state envenenado"
+    );
+
+    let audit_sink = Arc::new(InMemoryCorrelatedAuditSink::new());
+    let coordinator = FederationCoordinator::try_new(cfg.clone())
+        .unwrap()
+        .with_acal_monitor(monitor.clone())
+        .with_audit_sink(audit_sink.clone());
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-poison-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x56; 32]),
+    };
+    let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
+
+    let err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent.clone(),
+            &telemetry,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err(
+            "lock envenenado em AcalMonitorService deve recusar emissão de AuthorityToken em modo fail-closed",
+        );
+
+    match err {
+        FederationError::ContractRejected { stage, reason } => {
+            assert_eq!(stage, "acal_monitor");
+            assert!(
+                reason.contains("FAIL_CLOSED:"),
+                "motivo da rejeição deve preservar diagnóstico FAIL_CLOSED:: {reason}"
+            );
+        }
+        other => panic!("esperava ContractRejected em acal_monitor, obteve {other:?}"),
+    }
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        0,
+        "executor não pode ser acionado quando AcalMonitorService está corrompido"
+    );
+    assert_eq!(store.kinds(), vec!["federation-blocked"]);
+
+    let audit_records = audit_sink.snapshot();
+    assert_eq!(audit_records.len(), 1);
+    assert_eq!(audit_records[0].stage, "acal_monitor");
+    assert_eq!(audit_records[0].error_code, "CONTRACT_REJECTED");
+    verify_correlated_audit_record(&audit_records[0], &rt_key.verifying_key())
+        .expect("CorrelatedAuditRecord emitido pelo portão ACAL deve estar assinado");
+
+    // Falha crítica de lock envenenado aciona quarentena local e impede recuperação.
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let active_order = coordinator
+        .active_quarantine(now_unix)
+        .expect("envenenamento do AcalMonitorService deve ativar quarentena local");
+    assert!(
+        active_order.order_id.starts_with("acal-q-"),
+        "ordem de quarentena ACAL deve usar prefixo acal-q-: {}",
+        active_order.order_id
+    );
+    assert!(
+        matches!(
+            coordinator.clear_acal_quarantine_if_recovered(),
+            Err(FederationError::ContractRejected {
+                stage: "acal_monitor",
+                ..
+            })
+        ),
+        "recuperação de quarentena deve falhar fechado enquanto trava permanente estiver ativa"
+    );
+
+    let err_subsequent = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent,
+            &telemetry,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("despacho subsequente deve ser bloqueado pela quarentena ACAL local");
+    assert!(
+        matches!(err_subsequent, FederationError::NetworkQuarantined { .. }),
+        "esperava NetworkQuarantined no despacho subsequente, obteve {err_subsequent:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Envenena o lock interno `published_snapshot` e comprova a mesma trava permanente fail-closed.
+    let monitor_pub_poisoned = Arc::new(AcalMonitorService::new());
+    monitor_pub_poisoned.poison_published_snapshot_lock_for_test();
+
+    let pub_health_err = monitor_pub_poisoned.is_epistemically_healthy().expect_err(
+        "lock published_snapshot envenenado deve falhar fechado em is_epistemically_healthy",
+    );
+    assert!(
+        pub_health_err.starts_with("FAIL_CLOSED:"),
+        "erro de saúde epistêmica deve iniciar com FAIL_CLOSED:: {pub_health_err}"
+    );
+    assert!(
+        monitor_pub_poisoned.is_corrupted_latched(),
+        "trava permanente monitor_corrupted deve permanecer ativa após envenenamento de published_snapshot"
+    );
+
+    let pub_degraded_snap = monitor_pub_poisoned.snapshot_shared();
+    assert!(
+        !pub_degraded_snap.schema_active
+            && !pub_degraded_snap.process_model_active
+            && !pub_degraded_snap.broadcast_active
+            && !pub_degraded_snap.metacognition_active,
+        "snapshot_shared com lock published_snapshot envenenado deve degradar módulos para false: {pub_degraded_snap:?}"
+    );
+    assert_eq!(
+        pub_degraded_snap.last_tau_label.as_deref(),
+        Some("HOLD"),
+        "snapshot_shared com lock published_snapshot envenenado deve reportar HOLD"
+    );
+    assert!(
+        monitor_pub_poisoned.verify_authority_eligibility().is_err(),
+        "verify_authority_eligibility deve falhar fechado com lock published_snapshot envenenado"
+    );
+
+    let pub_coordinator = FederationCoordinator::try_new(cfg)
+        .unwrap()
+        .with_acal_monitor(monitor_pub_poisoned);
+    let mut intent_pub = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_pub.request_identity = vec![0x43u8; 32];
+    sign_work_intent(&mut intent_pub, &gateway_key);
+    let telemetry_pub = signed_host_telemetry(&intent_pub, &telemetry_sk);
+
+    let err_pub = pub_coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_pub,
+            &telemetry_pub,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err(
+            "lock published_snapshot envenenado deve recusar AuthorityToken em modo fail-closed",
+        );
+    match err_pub {
+        FederationError::ContractRejected { stage, reason } => {
+            assert_eq!(stage, "acal_monitor");
+            assert!(
+                reason.contains("FAIL_CLOSED:"),
+                "motivo deve indicar FAIL_CLOSED: para published_snapshot envenenado: {reason}"
+            );
+        }
+        other => panic!("esperava ContractRejected em acal_monitor, obteve {other:?}"),
+    }
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_tau_violation() {
     use arkhe_cognition_bridge::{AcalBridgeIngestReport, AcalSchemaError, AcalTelemetryIpc};
     use arkhe_federation_proto::{
@@ -4961,29 +5189,47 @@ async fn test_l9_commit_publishes_seam_s7_authority_and_cascades_revocation() {
 }
 
 #[tokio::test]
-async fn test_seam_s7_not_published_when_containment_or_emergent_gate_rejects() {
-    use arkhe_lease_distributor::{keccak256_bytes, EvmJsonRpcSeamS7AuthorityPublisher};
+async fn test_seam_s7_compensating_revoke_on_containment_or_emergent_rejection() {
+    use arkhe_lease_distributor::{
+        keccak256_bytes, solidity_selector, EvmJsonRpcSeamS7AuthorityPublisher,
+        REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG, REVOKE_AUTHORITY_TOKEN_SIG,
+    };
     use arkhe_runtime::{
-        emergent_aggregator::{EmergentPolicyBudget, FleetEmergentEffectAggregator},
+        emergent_aggregator::{
+            EmergentPolicyBudget, FleetEmergentEffectAggregator, NdjsonCorrelatedAuditSink,
+        },
         federation::{EffectProfile, SeamS7EnvelopeConfig},
     };
     use axum::{extract::State, routing::post, Json, Router};
 
     #[derive(Clone)]
-    struct MockSeamS7RpcState {
+    struct MockCompensatingSeamS7RpcState {
         captured_calldata: Arc<Mutex<Vec<Vec<u8>>>>,
+        fail_next_revoke: Arc<AtomicBool>,
     }
 
     async fn handle_rpc(
-        State(state): State<MockSeamS7RpcState>,
+        State(state): State<MockCompensatingSeamS7RpcState>,
         Json(req): Json<serde_json::Value>,
     ) -> Json<serde_json::Value> {
         let req_id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        assert_eq!(method, "eth_sendTransaction");
         let data_hex = req["params"][0]["data"]
             .as_str()
             .expect("missing calldata in eth_sendTransaction");
         let raw = hex::decode(data_hex.strip_prefix("0x").unwrap_or(data_hex))
             .expect("valid hex calldata");
+        let sel_rev = solidity_selector(REVOKE_AUTHORITY_TOKEN_SIG);
+
+        if raw.starts_with(&sel_rev) && state.fail_next_revoke.load(Ordering::SeqCst) {
+            return Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32000, "message": "simulated SeamS7 compensating revoke revert" }
+            }));
+        }
+
         let idx = {
             let mut guard = state.captured_calldata.lock().unwrap();
             guard.push(raw);
@@ -4996,8 +5242,9 @@ async fn test_seam_s7_not_published_when_containment_or_emergent_gate_rejects() 
         }))
     }
 
-    let rpc_state = MockSeamS7RpcState {
+    let rpc_state = MockCompensatingSeamS7RpcState {
         captured_calldata: Arc::new(Mutex::new(Vec::new())),
+        fail_next_revoke: Arc::new(AtomicBool::new(false)),
     };
     let rpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rpc_addr = rpc_listener.local_addr().unwrap();
@@ -5009,10 +5256,16 @@ async fn test_seam_s7_not_published_when_containment_or_emergent_gate_rejects() 
     });
     let rpc_url = format!("http://{rpc_addr}/");
 
-    let (cfg, gateway_key, _cog_key, _ver_keys, _rt_key, _) = spawn_mesh(false, false).await;
+    let (mut cfg, gateway_key, _cog_key, _ver_keys, _rt_key, _) = spawn_mesh(false, false).await;
+    let audit_path = std::env::temp_dir().join(format!(
+        "arkhe-seam-s7-compensating-revoke-{}.ndjson",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&audit_path);
+    cfg.correlated_audit_path = Some(audit_path.clone());
 
-    let hw_profile = keccak256_bytes(b"arkhe-kvm-sgx-profile-l9-reject-v1");
-    let prereg_refutation_hash = keccak256_bytes(b"arkhe-prereg-refutation-l9-reject-v1");
+    let hw_profile = keccak256_bytes(b"arkhe-kvm-sgx-profile-compensating-v1");
+    let prereg_refutation_hash = keccak256_bytes(b"arkhe-prereg-refutation-compensating-v1");
     let envelope_cfg = SeamS7EnvelopeConfig {
         chain_id: 421_614,
         max_latency_ms: 250,
@@ -5028,29 +5281,6 @@ async fn test_seam_s7_not_published_when_containment_or_emergent_gate_rejects() 
         .expect("construir publicador SeamS7"),
     );
 
-    // Orçamento emergente L10 menor que o perfil de risco da intenção para forçar rejeição em L10
-    // após a aprovação pelo ContainmentGate no segundo caso.
-    let tight_aggregator = Arc::new(FleetEmergentEffectAggregator::new(EmergentPolicyBudget {
-        max_risk_e6: 500_000,
-        max_resource_e6: 500_000,
-        max_blast_radius_bps: 2_000,
-        max_clock_skew: 64,
-    }));
-    let heavy_profile = EffectProfile {
-        risk_cost_e6: 900_000,
-        resource_delta_e6: 900_000,
-        blast_radius_bps: 3_500,
-    };
-
-    let coordinator = FederationCoordinator::try_new(cfg)
-        .unwrap()
-        .with_seam_s7_publisher(publisher)
-        .with_strict_seam_s7_publishing(true)
-        .with_seam_s7_envelope_config(envelope_cfg)
-        .with_seam_s7_prereg_refutation_hash(prereg_refutation_hash)
-        .with_emergent_aggregator(tight_aggregator)
-        .with_effect_profile(heavy_profile);
-
     let gate = test_gate();
     let store = InMemoryEvidenceStore::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
@@ -5064,16 +5294,24 @@ async fn test_seam_s7_not_published_when_containment_or_emergent_gate_rejects() 
     };
     let telemetry_sk = test_telemetry_signing_key();
     let telemetry_vk = telemetry_sk.verifying_key();
+    let sel_reg = solidity_selector(REGISTER_AUTHORITY_TOKEN_WITH_ENVELOPE_SIG);
+    let sel_rev = solidity_selector(REVOKE_AUTHORITY_TOKEN_SIG);
 
-    // Caso (a): Intenção válida em L9 rejeitada pelo ContainmentGate (regressão de safety_e6).
-    let mut intent_containment = signed_intent(&gateway_key, PROTOCOL_VERSION);
-    intent_containment.request_identity = vec![0xE1; 32];
-    sign_work_intent(&mut intent_containment, &gateway_key);
+    // 1. Rejeição no ContainmentGate deve disparar revogação compensatória Seam S7 e esvaziar o WAL ativo.
+    let audit_sink = Arc::new(NdjsonCorrelatedAuditSink::open(audit_path.clone()).unwrap());
+    let coordinator = FederationCoordinator::try_new(cfg.clone())
+        .unwrap()
+        .with_audit_sink(audit_sink.clone())
+        .with_seam_s7_publisher(publisher.clone())
+        .with_strict_seam_s7_publishing(true)
+        .with_seam_s7_envelope_config(envelope_cfg.clone())
+        .with_seam_s7_prereg_refutation_hash(prereg_refutation_hash);
+
+    let intent_containment = signed_intent(&gateway_key, PROTOCOL_VERSION);
     let mut payload_containment = valid_telemetry_payload(&intent_containment);
     payload_containment.next_safety_e6 = 700_000;
-    let telemetry_containment =
+    let bundle_containment =
         SignedHostTelemetryBundle::sign(payload_containment, &telemetry_sk).unwrap();
-
     let containment_err = coordinator
         .execute_federated_work(
             &gate,
@@ -5081,35 +5319,62 @@ async fn test_seam_s7_not_published_when_containment_or_emergent_gate_rejects() 
             &executor,
             &policy,
             intent_containment,
-            &telemetry_containment,
+            &bundle_containment,
             &telemetry_vk,
         )
         .await
-        .expect_err("ContainmentGate deve rejeitar regressão de safety_e6");
+        .expect_err("regressão de safety_e6 deve falhar no ContainmentGate");
     assert!(
         matches!(containment_err, FederationError::ContainmentRejected(_)),
-        "esperado ContainmentRejected, obtido: {containment_err:?}"
+        "esperado ContainmentRejected após revogação compensatória, obtido: {containment_err:?}"
     );
     assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
-    assert!(
-        rpc_state.captured_calldata.lock().unwrap().is_empty(),
-        "Seam S7 NÃO pode publicar registerAuthorityTokenWithEnvelope quando ContainmentGate rejeita"
-    );
     assert!(
         coordinator
             .active_seam_s7_authorities()
             .expect("listar autoridades Seam S7 ativas")
             .is_empty(),
-        "WalSeamS7AuthorityStore NÃO pode registrar autoridade ativa quando ContainmentGate rejeita"
+        "active_seam_s7_authorities() deve ficar vazio após revogação compensatória no ContainmentGate"
     );
+    {
+        let calls = rpc_state.captured_calldata.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            2,
+            "rejeição no ContainmentGate deve emitir register + revokeAuthorityToken compensatório"
+        );
+        assert_eq!(&calls[0][0..4], &sel_reg);
+        assert_eq!(&calls[1][0..4], &sel_rev);
+        assert_eq!(&calls[1][4..132], &calls[0][4..132]);
+    }
 
-    // Caso (b): Intenção válida em L9 e ContainmentGate, mas rejeitada pelo EmergentEffectAggregator (estouro L10).
+    // 2. Rejeição no EmergentEffectAggregator deve disparar revogação compensatória Seam S7 e esvaziar o WAL ativo.
+    let tight_aggregator = Arc::new(FleetEmergentEffectAggregator::new(EmergentPolicyBudget {
+        max_risk_e6: 500_000,
+        max_resource_e6: 500_000,
+        max_blast_radius_bps: 2_000,
+        max_clock_skew: 64,
+        ..EmergentPolicyBudget::default()
+    }));
+    let coord_emergent = FederationCoordinator::try_new(cfg.clone())
+        .unwrap()
+        .with_audit_sink(audit_sink.clone())
+        .with_seam_s7_publisher(publisher.clone())
+        .with_strict_seam_s7_publishing(true)
+        .with_seam_s7_envelope_config(envelope_cfg.clone())
+        .with_seam_s7_prereg_refutation_hash(prereg_refutation_hash)
+        .with_emergent_aggregator(tight_aggregator)
+        .with_effect_profile(EffectProfile {
+            risk_cost_e6: 900_000,
+            resource_delta_e6: 900_000,
+            blast_radius_bps: 3_500,
+        });
+
     let mut intent_emergent = signed_intent(&gateway_key, PROTOCOL_VERSION);
-    intent_emergent.request_identity = vec![0xE2; 32];
+    intent_emergent.request_identity = vec![0xD1; 32];
     sign_work_intent(&mut intent_emergent, &gateway_key);
     let telemetry_emergent = signed_host_telemetry(&intent_emergent, &telemetry_sk);
-
-    let emergent_err = coordinator
+    let emergent_err = coord_emergent
         .execute_federated_work(
             &gate,
             &store,
@@ -5120,28 +5385,76 @@ async fn test_seam_s7_not_published_when_containment_or_emergent_gate_rejects() 
             &telemetry_vk,
         )
         .await
-        .expect_err("EmergentEffectAggregator deve rejeitar estouro de orçamento emergente L10");
+        .expect_err("excesso de orçamento emergente deve falhar no EmergentEffectAggregator");
     assert!(
         matches!(
             emergent_err,
             FederationError::EmergentInvariantViolated { .. }
         ),
-        "esperado EmergentInvariantViolated, obtido: {emergent_err:?}"
+        "esperado EmergentInvariantViolated após revogação compensatória, obtido: {emergent_err:?}"
     );
     assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
     assert!(
-        rpc_state.captured_calldata.lock().unwrap().is_empty(),
-        "Seam S7 NÃO pode publicar registerAuthorityTokenWithEnvelope quando EmergentEffectAggregator rejeita"
-    );
-    assert!(
-        coordinator
+        coord_emergent
             .active_seam_s7_authorities()
             .expect("listar autoridades Seam S7 ativas")
             .is_empty(),
-        "WalSeamS7AuthorityStore NÃO pode registrar autoridade ativa quando EmergentEffectAggregator rejeita"
+        "active_seam_s7_authorities() deve ficar vazio após revogação compensatória no EmergentEffectAggregator"
     );
+    {
+        let calls = rpc_state.captured_calldata.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            4,
+            "rejeição no EmergentEffectAggregator deve emitir register + revokeAuthorityToken compensatório"
+        );
+        assert_eq!(&calls[2][0..4], &sel_reg);
+        assert_eq!(&calls[3][0..4], &sel_rev);
+        assert_eq!(&calls[3][4..132], &calls[2][4..132]);
+    }
+
+    // 3. Falha na própria revogação compensatória deve retornar SeamS7CompensationFailed e preservar o token no WAL para retry fail-closed.
+    rpc_state.fail_next_revoke.store(true, Ordering::SeqCst);
+    let mut intent_comp_fail = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_comp_fail.request_identity = vec![0xD2; 32];
+    sign_work_intent(&mut intent_comp_fail, &gateway_key);
+    let telemetry_comp_fail = signed_host_telemetry(&intent_comp_fail, &telemetry_sk);
+    let comp_err = coord_emergent
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_comp_fail,
+            &telemetry_comp_fail,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("falha na revogação compensatória deve retornar erro composto fail-closed");
+    assert!(
+        matches!(
+            comp_err,
+            FederationError::SeamS7CompensationFailed {
+                stage: "emergent_aggregation",
+                ..
+            }
+        ),
+        "esperado SeamS7CompensationFailed em emergent_aggregation, obtido: {comp_err:?}"
+    );
+    assert_eq!(
+        coord_emergent
+            .active_seam_s7_authorities()
+            .expect("listar autoridades Seam S7 ativas")
+            .len(),
+        1,
+        "token cuja revogação compensatória falhou deve permanecer ativo no WAL para retry fail-closed"
+    );
+    let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(audit_contents.contains("seam_s7_compensating_revocation"));
+    assert!(audit_contents.contains("SEAM_S7_COMPENSATION_FAILED"));
 
     rpc_server.abort();
+    let _ = std::fs::remove_file(&audit_path);
 }
 
 #[tokio::test]
@@ -6895,6 +7208,21 @@ async fn cascade_revoke_seam_s7_fails_closed_when_authority_store_errors() {
     struct CorruptedSeamS7AuthorityStore;
 
     impl SeamS7AuthorityStore for CorruptedSeamS7AuthorityStore {
+        fn record_pending(
+            &self,
+            _authority: PublishedSeamS7Authority,
+        ) -> Result<(), SeamS7AuthorityStoreError> {
+            Ok(())
+        }
+
+        fn abort_pending(
+            &self,
+            _token_id: &str,
+            _reason: &str,
+        ) -> Result<(), SeamS7AuthorityStoreError> {
+            Ok(())
+        }
+
         fn record_published(
             &self,
             _authority: PublishedSeamS7Authority,
@@ -7961,4 +8289,162 @@ async fn correlated_audit_sink_io_failure_does_not_advance_clock_or_hash() {
         .expect("resume_chain_state deve aceitar log após recuperação de falha de I/O");
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_emergent_aggregator_bounded_cardinality_and_in_place_check() {
+    use arkhe_federation_proto::EffectVector;
+    use arkhe_runtime::emergent_aggregator::{
+        EmergentEffectAggregator, EmergentPolicyBudget, FleetEmergentEffectAggregator,
+    };
+
+    let aggregator = FleetEmergentEffectAggregator::new(EmergentPolicyBudget {
+        max_risk_e6: 1_000,
+        max_resource_e6: 1_000,
+        max_blast_radius_bps: 5_000,
+        max_clock_skew: 10,
+        max_tracked_instances: 3,
+    });
+
+    // 1. Insere 5 instâncias distintas com relógios crescentes; a cardinalidade deve ficar limitada a 3 (FIFO).
+    for (idx, clock) in [10u64, 20, 30, 40, 50].into_iter().enumerate() {
+        let inst = format!("inst-{}", idx + 1);
+        let verdict = aggregator
+            .evaluate_and_reserve(EffectVector {
+                instance_id: inst,
+                region_id: "sa-east-1".into(),
+                logical_clock: clock,
+                risk_cost_e6: 100,
+                resource_delta_e6: 100,
+                blast_radius_bps: 100,
+                intent_digest: vec![idx as u8; 32],
+                ..EffectVector::default()
+            })
+            .await
+            .expect("reserva dentro do orçamento deve ser avaliada");
+        assert!(verdict.allowed);
+        assert!(
+            verdict.contributing_instances.len() <= 3,
+            "contributing_instances excedeu max_tracked_instances=3: {:?}",
+            verdict.contributing_instances
+        );
+    }
+
+    // Verifica que apenas as 3 instâncias mais recentes permanecem rastreadas (FIFO).
+    let update_verdict = aggregator
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "inst-5".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 51,
+            risk_cost_e6: 50,
+            resource_delta_e6: 50,
+            blast_radius_bps: 50,
+            intent_digest: vec![0x51; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .expect("atualização de instância existente deve ser permitida");
+    assert!(update_verdict.allowed);
+    assert_eq!(
+        update_verdict.contributing_instances,
+        vec![
+            "inst-3".to_string(),
+            "inst-4".to_string(),
+            "inst-5".to_string()
+        ]
+    );
+
+    // 2. Evicção FIFO não pode perder a monotonicidade de max_observed_clock (51 - 1 = 50 > 10).
+    let skew_err = aggregator
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "inst-1".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 1,
+            risk_cost_e6: 10,
+            resource_delta_e6: 10,
+            blast_radius_bps: 10,
+            intent_digest: vec![0x99; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .expect_err("skew de relógio lógico após evicção deve continuar falhando fechado");
+    assert!(
+        skew_err.contains("logical clock skew exceeded"),
+        "erro inesperado de skew: {skew_err}"
+    );
+
+    // 3. Checagem de orçamento in-place antes de mutar o conjunto: efeito rejeitado não contamina estado.
+    let denied = aggregator
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "inst-over-budget".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 52,
+            risk_cost_e6: 900,
+            resource_delta_e6: 10,
+            blast_radius_bps: 10,
+            intent_digest: vec![0xaa; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .expect("rejeição por orçamento deve retornar veredito allowed=false");
+    assert!(!denied.allowed);
+    assert!(denied
+        .contributing_instances
+        .contains(&"inst-over-budget".to_string()));
+
+    let after_denied = aggregator
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "inst-5".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 52,
+            risk_cost_e6: 10,
+            resource_delta_e6: 10,
+            blast_radius_bps: 10,
+            intent_digest: vec![0xab; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .expect("estado após rejeição deve permanecer intacto");
+    assert!(after_denied.allowed);
+    assert_eq!(
+        after_denied.contributing_instances,
+        vec![
+            "inst-3".to_string(),
+            "inst-4".to_string(),
+            "inst-5".to_string()
+        ]
+    );
+
+    // 4. Mínimo fail-closed = 1 quando max_tracked_instances = 0.
+    let min_one = FleetEmergentEffectAggregator::new(EmergentPolicyBudget {
+        max_tracked_instances: 0,
+        ..EmergentPolicyBudget::default()
+    });
+    let _ = min_one
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "only-a".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 1,
+            risk_cost_e6: 1,
+            resource_delta_e6: 1,
+            blast_radius_bps: 1,
+            intent_digest: vec![1; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .unwrap();
+    let v_b = min_one
+        .evaluate_and_reserve(EffectVector {
+            instance_id: "only-b".into(),
+            region_id: "sa-east-1".into(),
+            logical_clock: 2,
+            risk_cost_e6: 1,
+            resource_delta_e6: 1,
+            blast_radius_bps: 1,
+            intent_digest: vec![2; 32],
+            ..EffectVector::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(v_b.contributing_instances, vec!["only-b".to_string()]);
 }

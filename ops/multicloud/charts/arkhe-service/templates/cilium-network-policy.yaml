@@ -175,4 +175,56 @@ spec:
               {{- end }}
           {{- end }}
     {{- end }}
+{{- $hostQ := $cilium.hostQuarantine | default dict -}}
+{{- if $hostQ.enabled -}}
+{{- $quarantinedNodes := $hostQ.quarantinedNodes | default list -}}
+{{- if eq (len $quarantinedNodes) 0 -}}
+  {{- fail "ciliumL7.hostQuarantine.quarantinedNodes must not be empty when ciliumL7.hostQuarantine.enabled=true" -}}
+{{- end -}}
+{{- $cpPort := int ($hostQ.controlPlanePort | default 6443) -}}
+{{- if lt $cpPort 1 -}}
+  {{- fail "ciliumL7.hostQuarantine.controlPlanePort must be >= 1 to preserve kube-apiserver access" -}}
+{{- end -}}
+{{- $forensicNs := $hostQ.forensicNamespace | default "monitoring" -}}
+{{- $forensicSelector := $hostQ.forensicPodSelector | default (dict "app.kubernetes.io/part-of" "arkhe-forensics") -}}
+{{- $forensicPorts := $hostQ.forensicPorts | default (list 4317 9090) -}}
+{{- range $nidx, $node := $quarantinedNodes -}}
+  {{- if or (not $node) (contains "*" $node) -}}
+    {{- fail (printf "ciliumL7.hostQuarantine.quarantinedNodes[%d] (%v) must be an explicit node hostname without wildcards" $nidx $node) -}}
+  {{- end }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: {{ printf "host-quarantine-%s" ($node | lower | replace "." "-" | trunc 47 | trimSuffix "-") }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    arkhe.io/quarantine: "true"
+    arkhe.io/host-quarantine: "true"
+    security.arkhe.io/policy: host-quarantine
+spec:
+  description: {{ printf "Isolamento fail-closed de host via Cilium Host Firewall para nó %s (ingress: [], egress restrito ao plano de controle e coleta forense)" $node | quote }}
+  nodeSelector:
+    matchLabels:
+      kubernetes.io/hostname: {{ $node | quote }}
+  ingress: []
+  egress:
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" $cpPort | quote }}
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: {{ $forensicNs | quote }}
+            {{- toYaml $forensicSelector | nindent 12 }}
+      toPorts:
+        - ports:
+            {{- range $fport := $forensicPorts }}
+            - port: {{ printf "%d" (int $fport) | quote }}
+              protocol: TCP
+            {{- end }}
+{{- end -}}
+{{- end -}}
 {{- end }}

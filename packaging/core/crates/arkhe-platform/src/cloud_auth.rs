@@ -542,12 +542,16 @@ struct Bucket {
     last_refill_ms: u64,
 }
 
+/// Limite padrão de buckets simultâneos mantidos em memória por [`TenantRateLimiter`].
+pub const DEFAULT_MAX_BUCKETS: usize = 10_000;
+
 /// Per-tenant token-bucket rate limiter ensuring strict tenant isolation:
 /// exhausting tenant A's bucket never throttles tenant B.
 #[derive(Debug)]
 pub struct TenantRateLimiter {
     capacity: f64,
     refill_per_second: f64,
+    max_buckets: usize,
     buckets: Mutex<HashMap<String, Bucket>>,
 }
 
@@ -559,13 +563,64 @@ impl TenantRateLimiter {
         Ok(Self {
             capacity: capacity as f64,
             refill_per_second: refill_per_second as f64,
+            max_buckets: DEFAULT_MAX_BUCKETS,
             buckets: Mutex::new(HashMap::new()),
         })
     }
 
+    /// Configura explicitamente o limite máximo de buckets mantidos em memória.
+    /// Rejeita `max_buckets == 0`.
+    pub fn with_max_buckets(mut self, max_buckets: usize) -> anyhow::Result<Self> {
+        if max_buckets == 0 {
+            anyhow::bail!("rate limit max_buckets must be >= 1");
+        }
+        self.max_buckets = max_buckets;
+        Ok(self)
+    }
+
+    fn is_bucket_idle_or_full(&self, bucket: &Bucket, now_ms: u64) -> bool {
+        let elapsed_secs = now_ms.saturating_sub(bucket.last_refill_ms) as f64 / 1000.0;
+        let effective_tokens =
+            (bucket.tokens + elapsed_secs * self.refill_per_second).min(self.capacity);
+        let full_refill_secs = self.capacity / self.refill_per_second;
+        effective_tokens >= self.capacity || elapsed_secs >= full_refill_secs
+    }
+
     /// Consume 1 token for `tenant_key` at `now_ms` (milliseconds since epoch).
     pub fn check_at(&self, tenant_key: &str, now_ms: u64) -> RateLimitDecision {
-        let mut guard = self.buckets.lock().expect("rate limiter lock");
+        let mut guard = match self.buckets.lock() {
+            Ok(guard) => guard,
+            Err(err) => {
+                tracing::error!(
+                    tenant_key = %tenant_key,
+                    error = %err,
+                    "mutex do TenantRateLimiter envenenado; aplicando recusa fail-closed"
+                );
+                return RateLimitDecision {
+                    allowed: false,
+                    remaining: 0,
+                    retry_after_seconds: 1,
+                };
+            }
+        };
+
+        if !guard.contains_key(tenant_key) && guard.len() >= self.max_buckets {
+            guard.retain(|_, bucket| !self.is_bucket_idle_or_full(bucket, now_ms));
+            if guard.len() >= self.max_buckets {
+                tracing::warn!(
+                    tenant_key = %tenant_key,
+                    bucket_count = guard.len(),
+                    max_buckets = self.max_buckets,
+                    "limite de buckets do TenantRateLimiter atingido; recusando nova chave em modo fail-closed"
+                );
+                return RateLimitDecision {
+                    allowed: false,
+                    remaining: 0,
+                    retry_after_seconds: 1,
+                };
+            }
+        }
+
         let bucket = guard.entry(tenant_key.to_string()).or_insert(Bucket {
             tokens: self.capacity,
             last_refill_ms: now_ms,
@@ -785,6 +840,74 @@ mod tests {
 
         // After 1000ms, tenant A refills 1 token.
         assert!(limiter.check_at("tenant-a", 2_000).allowed);
+    }
+
+    #[test]
+    fn rate_limiter_bounds_buckets_and_prunes_refilled_entries() {
+        assert!(TenantRateLimiter::new(2, 1)
+            .unwrap()
+            .with_max_buckets(0)
+            .is_err());
+
+        let limiter = TenantRateLimiter::new(2, 1)
+            .unwrap()
+            .with_max_buckets(2)
+            .unwrap();
+
+        // Preenche os 2 buckets permitidos.
+        assert!(limiter.check_at("tenant-a", 1_000).allowed);
+        assert!(limiter.check_at("tenant-b", 1_000).allowed);
+        assert_eq!(limiter.buckets.lock().unwrap().len(), 2);
+
+        // Nova chave excedente com buckets ainda ativos é recusada em fail-closed sem crescer o mapa.
+        let rejected = limiter.check_at("tenant-c", 1_000);
+        assert!(!rejected.allowed);
+        assert_eq!(rejected.remaining, 0);
+        assert_eq!(rejected.retry_after_seconds, 1);
+        assert_eq!(limiter.buckets.lock().unwrap().len(), 2);
+        assert!(!limiter.buckets.lock().unwrap().contains_key("tenant-c"));
+
+        // Chave já existente continua funcionando mesmo com o mapa no limite.
+        assert!(limiter.check_at("tenant-a", 1_000).allowed);
+        assert_eq!(limiter.buckets.lock().unwrap().len(), 2);
+
+        // Após 1000ms: tenant-b (1 token restante) recarrega totalmente (2/2) e deve ser limpo;
+        // tenant-a (0 tokens restantes) está em 1/2 e permanece ativo.
+        let accepted = limiter.check_at("tenant-c", 2_000);
+        assert!(accepted.allowed);
+        assert_eq!(accepted.remaining, 1);
+        {
+            let guard = limiter.buckets.lock().unwrap();
+            assert_eq!(guard.len(), 2);
+            assert!(guard.contains_key("tenant-a"));
+            assert!(guard.contains_key("tenant-c"));
+            assert!(!guard.contains_key("tenant-b"));
+        }
+
+        // Com tenant-a e tenant-c ainda ativos em t=2000, nova chave excedente volta a ser recusada.
+        let rejected_again = limiter.check_at("tenant-d", 2_000);
+        assert!(!rejected_again.allowed);
+        assert_eq!(rejected_again.remaining, 0);
+        assert_eq!(rejected_again.retry_after_seconds, 1);
+        assert_eq!(limiter.buckets.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn rate_limiter_fails_closed_on_poisoned_mutex() {
+        let limiter = std::sync::Arc::new(TenantRateLimiter::new(2, 1).unwrap());
+        let cloned = std::sync::Arc::clone(&limiter);
+
+        let _ = std::thread::spawn(move || {
+            let _guard = cloned.buckets.lock().unwrap();
+            panic!("simulated panic while holding rate limiter mutex");
+        })
+        .join();
+
+        assert!(limiter.buckets.is_poisoned());
+        let decision = limiter.check_at("tenant-a", 1_000);
+        assert!(!decision.allowed);
+        assert_eq!(decision.remaining, 0);
+        assert!(decision.retry_after_seconds >= 1);
     }
 
     #[test]

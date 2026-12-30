@@ -379,6 +379,27 @@ impl EvidenceReader for WormGraph {
         }
         Ok(results)
     }
+
+    async fn find_by_policy_digest(
+        &self,
+        kind: &str,
+        subject: Digest32,
+        policy_digest: Digest32,
+    ) -> Result<Option<EvidenceEnvelope>, String> {
+        let records = self.records.read().await;
+        let order = self.insertion_order.read().await;
+        for hash in order.iter() {
+            if let Some(envelope) = records.get(hash) {
+                if envelope.kind == kind
+                    && envelope.subject == subject
+                    && envelope.policy_digest == Some(policy_digest)
+                {
+                    return Ok(Some(envelope.clone()));
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -766,5 +787,220 @@ mod tests {
         assert_eq!(fetched.get(&hash_a), Some(&env_a));
         assert_eq!(fetched.get(&hash_b), Some(&env_b));
         assert!(!fetched.contains_key(&missing));
+    }
+
+    fn contains_ident(haystack: &str, needle: &str) -> bool {
+        let bytes = haystack.as_bytes();
+        let needle_bytes = needle.as_bytes();
+        let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let mut start = 0;
+        while let Some(pos) = haystack[start..].find(needle) {
+            let abs = start + pos;
+            let before_ok = abs == 0 || !is_ident_char(bytes[abs - 1]);
+            let after_idx = abs + needle_bytes.len();
+            let after_ok = after_idx == bytes.len() || !is_ident_char(bytes[after_idx]);
+            if before_ok && after_ok {
+                return true;
+            }
+            start = abs + 1;
+        }
+        false
+    }
+
+    fn extract_struct_name(trimmed_line: &str) -> Option<String> {
+        let rest = if let Some(after_pub) = trimmed_line.strip_prefix("pub") {
+            let after_pub = after_pub.trim_start();
+            if let Some(after_paren) = after_pub.strip_prefix('(') {
+                let close = after_paren.find(')')?;
+                after_paren[close + 1..].trim_start()
+            } else if trimmed_line
+                .as_bytes()
+                .get(3)
+                .is_some_and(|b| b.is_ascii_whitespace())
+            {
+                after_pub
+            } else {
+                return None;
+            }
+        } else {
+            trimmed_line
+        };
+        let after_struct = rest.strip_prefix("struct")?;
+        if !after_struct
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_whitespace())
+        {
+            return None;
+        }
+        let name: String = after_struct
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
+
+    fn scan_deserialize_structs(source: &str) -> (Vec<String>, Vec<(usize, String)>) {
+        let mut checked = Vec::new();
+        let mut violations = Vec::new();
+        let mut pending_attrs: Vec<String> = Vec::new();
+        let mut current_attr: Option<(String, usize)> = None;
+
+        for (idx, line) in source.lines().enumerate() {
+            let trimmed = line.trim();
+
+            if let Some((mut buf, mut depth)) = current_attr.take() {
+                buf.push(' ');
+                buf.push_str(trimmed);
+                for ch in trimmed.chars() {
+                    match ch {
+                        '[' => depth += 1,
+                        ']' => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                if depth == 0 {
+                    pending_attrs.push(buf);
+                } else {
+                    current_attr = Some((buf, depth));
+                }
+                continue;
+            }
+
+            if trimmed.starts_with("#[") {
+                let mut depth = 0usize;
+                for ch in trimmed.chars() {
+                    match ch {
+                        '[' => depth += 1,
+                        ']' => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                if depth == 0 {
+                    pending_attrs.push(trimmed.to_string());
+                } else {
+                    current_attr = Some((trimmed.to_string(), depth));
+                }
+                continue;
+            }
+
+            if trimmed.is_empty() || trimmed.starts_with("//") {
+                continue;
+            }
+
+            if let Some(struct_name) = extract_struct_name(trimmed) {
+                let has_deserialize = pending_attrs.iter().any(|attr| {
+                    attr.starts_with("#[derive(") && contains_ident(attr, "Deserialize")
+                });
+                if has_deserialize {
+                    checked.push(struct_name.clone());
+                    let has_deny_unknown = pending_attrs.iter().any(|attr| {
+                        attr.starts_with("#[serde(") && contains_ident(attr, "deny_unknown_fields")
+                    });
+                    if !has_deny_unknown {
+                        violations.push((idx + 1, struct_name));
+                    }
+                }
+            }
+
+            pending_attrs.clear();
+        }
+
+        (checked, violations)
+    }
+
+    /// Guarda de regressão de contrato `serde`: toda `struct` com `#[derive(..., Deserialize)]`
+    /// em `evidence/arkhe-wormgraph/src/*.rs` deve declarar `#[serde(deny_unknown_fields)]`.
+    #[test]
+    fn all_deserialize_structs_in_src_enforce_deny_unknown_fields() {
+        // Auto-verificação anti-vacuidade do scanner (snippets montados via concat! para não
+        // introduzir declarações literais no próprio arquivo auditado).
+        let open_snippet = concat!(
+            "#[derive(Debug, ",
+            "Deserialize)]\n",
+            "pub struct OpenPayload {\n    pub x: u32,\n}\n",
+            "#[derive(\n    Debug,\n    serde::",
+            "Deserialize,\n)]\n",
+            "pub(crate) struct MultilineOpenPayload {\n    pub y: u32,\n}\n",
+        );
+        let (synth_checked, synth_violations) = scan_deserialize_structs(open_snippet);
+        assert_eq!(
+            synth_checked,
+            vec!["OpenPayload", "MultilineOpenPayload"],
+            "scanner deve detectar structs Deserialize simples e multilinhas"
+        );
+        assert_eq!(
+            synth_violations.len(),
+            2,
+            "scanner deve acusar ausência de deny_unknown_fields em ambos os casos"
+        );
+
+        let closed_snippet = concat!(
+            "#[serde(rename_all = \"camelCase\", deny_unknown_fields)]\n",
+            "#[derive(Debug, ",
+            "Deserialize)]\n",
+            "pub struct ClosedPayload {\n    pub x: u32,\n}\n",
+        );
+        let (closed_checked, closed_violations) = scan_deserialize_structs(closed_snippet);
+        assert_eq!(closed_checked, vec!["ClosedPayload"]);
+        assert!(closed_violations.is_empty());
+
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut rs_files: Vec<std::path::PathBuf> = std::fs::read_dir(&src_dir)
+            .unwrap_or_else(|e| panic!("falha ao listar {}: {e}", src_dir.display()))
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    Some(path)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        rs_files.sort();
+        assert!(
+            !rs_files.is_empty(),
+            "nenhum arquivo src/*.rs encontrado em {}",
+            src_dir.display()
+        );
+
+        let mut all_checked = Vec::new();
+        let mut all_violations = Vec::new();
+        for path in &rs_files {
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("<desconhecido>");
+            let content = std::fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("falha ao ler {}: {e}", path.display()));
+            let (checked, violations) = scan_deserialize_structs(&content);
+            all_checked.extend(checked);
+            for (line_no, struct_name) in violations {
+                all_violations.push(format!("src/{file_name}:{line_no} struct {struct_name}"));
+            }
+        }
+
+        for required in [
+            "RetractionEvent",
+            "SocialProof",
+            "ThurinRecord",
+            "IdentityNode",
+        ] {
+            assert!(
+                all_checked.iter().any(|name| name == required),
+                "guarda de regressão deveria ter auditado a struct {required} em src/*.rs"
+            );
+        }
+
+        assert!(
+            all_violations.is_empty(),
+            "structs com Deserialize sem #[serde(deny_unknown_fields)] em src/*.rs:\n{}",
+            all_violations.join("\n")
+        );
     }
 }

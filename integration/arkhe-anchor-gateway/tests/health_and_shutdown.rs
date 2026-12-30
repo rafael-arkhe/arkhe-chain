@@ -579,14 +579,18 @@ async fn anchor_gateway_router_exposes_prometheus_metrics_and_accepts_w3c_tracep
     tsa_handle.abort();
 }
 
-#[tokio::test]
-async fn http_witness_signer_propagates_w3c_traceparent_on_cosign_and_health_check() {
+async fn ensure_telemetry_init() {
     static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
     TELEMETRY_INIT
         .get_or_init(|| async {
             let _ = arkhe_telemetry::init("arkhe-anchor-gateway-witness-test", "info").await;
         })
         .await;
+}
+
+#[tokio::test]
+async fn http_witness_signer_propagates_w3c_traceparent_on_cosign_and_health_check() {
+    ensure_telemetry_init().await;
 
     type ObservedWitnessTraceHeaders =
         Arc<Mutex<Vec<(&'static str, Option<String>, Option<String>)>>>;
@@ -885,4 +889,226 @@ async fn http_witness_signer_rejects_cosign_response_exceeding_2mib_cap() {
         "erro esperado de limite de 2 MiB (chunked), obtido: {err_chunked}"
     );
     chunked_handle.abort();
+}
+
+#[tokio::test]
+async fn readyz_propagates_w3c_traceparent_to_rpc_and_witness_probes() {
+    use serde_json::json;
+
+    ensure_telemetry_init().await;
+
+    type ObservedProbeHeaders =
+        Arc<Mutex<Vec<(&'static str, &'static str, Option<String>, Option<String>)>>>;
+    let observed: ObservedProbeHeaders = Arc::new(Mutex::new(Vec::new()));
+
+    let record_headers = |observed: ObservedProbeHeaders,
+                          target: &'static str,
+                          method: &'static str,
+                          headers: HeaderMap| {
+        let tp = headers
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let ts = headers
+            .get("tracestate")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        observed.lock().unwrap().push((target, method, tp, ts));
+    };
+
+    let (tsa_url, tsa_handle) =
+        spawn_mock_server(Router::new().route("/tsa", head(|| async { StatusCode::OK }))).await;
+
+    let obs_w1 = Arc::clone(&observed);
+    let (w1_url, w1_handle) = spawn_mock_server(Router::new().route(
+        "/sign",
+        head(move |headers: HeaderMap| {
+            let obs = Arc::clone(&obs_w1);
+            async move {
+                record_headers(obs, "witness_1", "HEAD", headers);
+                StatusCode::OK
+            }
+        }),
+    ))
+    .await;
+
+    let obs_w2 = Arc::clone(&observed);
+    let (w2_url, w2_handle) = spawn_mock_server(Router::new().route(
+        "/sign",
+        head(move |headers: HeaderMap| {
+            let obs = Arc::clone(&obs_w2);
+            async move {
+                record_headers(obs, "witness_2", "HEAD", headers);
+                StatusCode::OK
+            }
+        }),
+    ))
+    .await;
+
+    let obs_rpc1_head = Arc::clone(&observed);
+    let obs_rpc1_post = Arc::clone(&observed);
+    let (btc1_url, btc1_handle) = spawn_mock_server(
+        Router::new().route(
+            "/",
+            head(move |headers: HeaderMap| {
+                let obs = Arc::clone(&obs_rpc1_head);
+                async move {
+                    record_headers(obs, "btc_rpc_1", "HEAD", headers);
+                    StatusCode::OK
+                }
+            })
+            .post(move |headers: HeaderMap| {
+                let obs = Arc::clone(&obs_rpc1_post);
+                async move {
+                    record_headers(obs, "btc_rpc_1", "POST", headers);
+                    Json(json!({ "jsonrpc": "2.0", "id": 1, "result": 100 }))
+                }
+            }),
+        ),
+    )
+    .await;
+
+    let obs_rpc2_head = Arc::clone(&observed);
+    let obs_rpc2_post = Arc::clone(&observed);
+    let (btc2_url, btc2_handle) = spawn_mock_server(
+        Router::new().route(
+            "/",
+            head(move |headers: HeaderMap| {
+                let obs = Arc::clone(&obs_rpc2_head);
+                async move {
+                    record_headers(obs, "btc_rpc_2", "HEAD", headers);
+                    StatusCode::OK
+                }
+            })
+            .post(move |headers: HeaderMap| {
+                let obs = Arc::clone(&obs_rpc2_post);
+                async move {
+                    record_headers(obs, "btc_rpc_2", "POST", headers);
+                    Json(json!({ "jsonrpc": "2.0", "id": 1, "result": 100 }))
+                }
+            }),
+        ),
+    )
+    .await;
+
+    let rpc_cfg = RpcQuorumConfig {
+        endpoints: vec![btc1_url, btc2_url],
+        min_agreement: 2,
+        timeout_ms: 1_000,
+    };
+
+    let gateway = Arc::new(AnchorGateway {
+        bitcoin_rpc: Some(BitcoinRpcQuorum {
+            config: rpc_cfg.clone(),
+        }),
+        ethereum_rpc: None,
+        solana_rpc: None,
+        timestamp_provider: Arc::new(HttpRfc3161TsaProvider {
+            tsa_id: "test-tsa".into(),
+            endpoint: format!("{tsa_url}/tsa"),
+            pinned_root_certs_der: vec![vec![0x30, 0x03, 0x01, 0x01, 0xff]],
+            timeout_ms: 1_000,
+        }),
+        witness_collector: WitnessQuorumCollector {
+            signers: vec![
+                Arc::new(
+                    HttpWitnessSigner::new(format!("{w1_url}/sign"), "w-token", 1_000)
+                        .expect("HttpWitnessSigner 1 válido"),
+                ) as Arc<dyn WitnessSigner>,
+                Arc::new(
+                    HttpWitnessSigner::new(format!("{w2_url}/sign"), "w-token", 1_000)
+                        .expect("HttpWitnessSigner 2 válido"),
+                ) as Arc<dyn WitnessSigner>,
+            ],
+        },
+        trust_policy: AnchorTrustPolicy {
+            witness_public_keys: vec![[1u8; 32], [2u8; 32]],
+            witness_threshold: 2,
+            pinned_tsa_root_certs_der_hex: vec!["30030101ff".into()],
+            allow_rekor: false,
+        },
+    });
+
+    let registry = build_health_registry(Arc::clone(&gateway), Arc::new(AtomicBool::new(false)));
+    let app = router_with_health(
+        gateway,
+        GatewayAuth {
+            bearer_tokens: vec!["gw-token".into()],
+            allowed_mtls_subjects: vec![],
+            trusted_proxy_ips: vec![],
+            proxy_hmac_secret: None,
+        },
+        registry,
+    );
+
+    let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let incoming_traceparent = format!("00-{parent_trace_id}-00f067aa0ba902b7-01");
+    let incoming_tracestate = "arkhe=readyz";
+
+    let resp = app
+        .oneshot(
+            Request::get("/readyz")
+                .header("traceparent", &incoming_traceparent)
+                .header("tracestate", incoming_tracestate)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["ready"], true);
+
+    // Também verifica RpcQuorumConfig::check_quorum_readiness (POST JSON-RPC em JoinSet::spawn).
+    let mut incoming_trace = HashMap::new();
+    incoming_trace.insert("traceparent".to_string(), incoming_traceparent);
+    incoming_trace.insert("tracestate".to_string(), incoming_tracestate.to_string());
+    let quorum_span = tracing::info_span!("test.rpc_quorum.check_quorum_readiness");
+    arkhe_telemetry::restore_parent(&quorum_span, &incoming_trace);
+    assert!(
+        rpc_cfg
+            .check_quorum_readiness("getblockcount")
+            .instrument(quorum_span)
+            .await,
+        "RpcQuorumConfig::check_quorum_readiness deve retornar true"
+    );
+
+    {
+        let recorded = observed.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            6,
+            "esperadas 6 sondas (2 testemunhas HEAD + 2 RPC HEAD + 2 RPC POST), obtidas: {recorded:?}"
+        );
+        for (target, method, tp, ts) in recorded.iter() {
+            let received_tp = tp.as_deref().unwrap_or_else(|| {
+                panic!("sonda {target} ({method}) deve propagar cabeçalho W3C traceparent")
+            });
+            let parts: Vec<&str> = received_tp.split('-').collect();
+            assert_eq!(
+                parts.len(),
+                4,
+                "traceparent W3C em {target} ({method}) deve ter 4 segmentos, obtido: {received_tp}"
+            );
+            assert_eq!(parts[0], "00");
+            assert_eq!(
+                parts[1], parent_trace_id,
+                "traceparent em {target} ({method}) deve preservar o trace_id pai, obtido: {received_tp}"
+            );
+            assert_eq!(parts[2].len(), 16);
+            assert_eq!(parts[3].len(), 2);
+            assert_eq!(
+                ts.as_deref(),
+                Some(incoming_tracestate),
+                "sonda {target} ({method}) deve propagar cabeçalho W3C tracestate"
+            );
+        }
+    }
+
+    tsa_handle.abort();
+    w1_handle.abort();
+    w2_handle.abort();
+    btc1_handle.abort();
+    btc2_handle.abort();
 }

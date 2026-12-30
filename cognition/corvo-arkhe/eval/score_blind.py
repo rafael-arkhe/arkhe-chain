@@ -69,6 +69,12 @@ def classify_blind_accuracy(right: int, n: int) -> dict[str, object]:
         ]
 
     return {
+        "n": n,
+        "acertos": right,
+        "acuracia": round(acc, 4),
+        "ic95_chute": [round(lo, 4), round(hi, 4)],
+        "veredito": verdict,
+        "mensagem": lines,
         "verdict": verdict,
         "acc": acc,
         "lo": lo,
@@ -125,16 +131,19 @@ def main():
             print(f"  {i:2d}. (ver blind-test.md)")
     print()
     print("Pra registrar o resultado no honesty-note, item 18, anote:")
-    print(f"  n={n}, acerto={100 * acc:.1f}%, faixa de chute {100 * lo:.1f}% a {100 * hi:.1f}%")
+    print(
+        f"  n={n}, acerto={100 * acc:.1f}%, faixa de chute {100 * lo:.1f}% a {100 * hi:.1f}%, "
+        f"veredito={result['veredito']}"
+    )
 
     with open(os.path.join(HERE, "blind-result.json"), "w", encoding="utf-8") as fh:
         json.dump(
             {
                 "n": n,
                 "acertos": right,
-                "acuracia": round(acc, 4),
-                "ic95_chute": [round(lo, 4), round(hi, 4)],
-                "veredito": result["verdict"],
+                "acuracia": result["acuracia"],
+                "ic95_chute": result["ic95_chute"],
+                "veredito": result["veredito"],
                 "falso_g": false_g,
                 "falso_r": false_r,
                 "respostas": ans,

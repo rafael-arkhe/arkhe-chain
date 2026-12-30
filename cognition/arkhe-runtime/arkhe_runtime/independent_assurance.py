@@ -271,6 +271,7 @@ from arkhe_runtime.experiment_contract import (
     validate_gpai_training_data_provenance,
     verify_measurement,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 from arkhe_runtime.operational_governance import (
     AuthorityStatus,
     EffectLedgerState,
@@ -362,6 +363,7 @@ REASON_V6_RECOVERY_VERIFICATION_FAILED = "v6_recovery_verification_failed"
 MISSING_EST001_EV14_RECEIPT = "missing_est001_ev14_receipt"
 EV14_MATRIX_ADV_DIGEST_MISMATCH = "ev14_matrix_adv_digest_mismatch"
 EV14_MANIFEST_RECEIPT_DIGEST_MISMATCH = "ev14_manifest_receipt_digest_mismatch"
+EV05_MANIFEST_CALIBRATION_DIGEST_MISMATCH = "ev05_manifest_calibration_digest_mismatch"
 
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
@@ -796,13 +798,7 @@ class PretrainingPromotionError(IndependentAssuranceError):
 
 
 def _is_hex_len(value: Any, length: int) -> bool:
-    if not isinstance(value, str) or len(value) != length:
-        return False
-    try:
-        bytes.fromhex(value)
-    except ValueError:
-        return False
-    return value == value.lower()
+    return is_strict_hex(value, expected_len=length)
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -6341,8 +6337,9 @@ class AGIValidationGate:
         bloqueando qualquer ausência de item (`355/355` `B0–B15`, `30/30` `ASI-A/B/C`
         para `ASI`), teste adversarial (`18/18` `ADV`), recibo adversarial `EV-14`
         verificado e reconciliado contra `matrix.adv_tests`, portão (`EST-G0..EST-G6`),
-        invariante (`EST-I01..EST-I12`) ou prontidão quantitativa/manifesto
-        (`metrics_snapshot` + `evidence_manifest` via `evaluate_est001_gate_readiness`).
+        invariante (`EST-I01..EST-I12`) ou prontidão quantitativa/manifesto com
+        reconciliação ponta a ponta de `metrics_snapshot` + `EV-05` + `EV-14`
+        (via `evaluate_est001_gate_readiness`).
         """
         from arkhe_runtime.aaca_est001_contracts import (
             AacaEst001Error,
@@ -6351,6 +6348,8 @@ class AGIValidationGate:
         )
         from arkhe_runtime.aaca_est001_metrics import evaluate_est001_gate_readiness
         from arkhe_runtime.aaca_est001_metrics_contracts import (
+            EV05_CALIBRATION_DIGEST_MISMATCH,
+            MISSING_CALIBRATION_AUDIT_DIGEST,
             Est001EvidenceManifest,
             Est001MetricsContractError,
         )
@@ -6524,6 +6523,24 @@ class AGIValidationGate:
                     est_metadata["est001_metrics_evaluation_jcs_sha256"] = (
                         readiness.evaluation_jcs_sha256
                     )
+                    manifest_ev05 = evidence_manifest.get_artifact(EvidenceClassId.EV_05)
+                    est_metadata["est001_ev05_manifest_digest"] = (
+                        manifest_ev05.sha256_digest if manifest_ev05 is not None else None
+                    )
+                    est_metadata["est001_ev05_calibration_digest"] = (
+                        metrics_snapshot.calibration_audit_digest
+                    )
+                    ev05_mismatch = (
+                        EV05_CALIBRATION_DIGEST_MISMATCH in readiness.reasons
+                        or MISSING_CALIBRATION_AUDIT_DIGEST in readiness.reasons
+                    )
+                    est_metadata["est001_ev05_manifest_bound"] = (
+                        manifest_ev05 is not None
+                        and metrics_snapshot.calibration_audit_digest is not None
+                        and not ev05_mismatch
+                    )
+                    if ev05_mismatch:
+                        hard_failure_reasons.append(EV05_MANIFEST_CALIBRATION_DIGEST_MISMATCH)
                     if not readiness.eligible_for_established:
                         if readiness.status == "HOLD_THRESHOLD_PENDING_VALIDATION":
                             hold_reasons.extend((readiness.status, *readiness.reasons))

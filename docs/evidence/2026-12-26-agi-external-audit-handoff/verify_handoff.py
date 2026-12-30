@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sys
+import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
@@ -66,27 +68,79 @@ DOC_COUNT_CROSS_CHECK_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Constrói objeto JSON em O(1) amortizado por chave rejeitando duplicatas (F0.1)."""
+    """Constrói objeto JSON em O(1) amortizado por chave rejeitando duplicatas, colisões NFC e UTF-8 inválido (F0.1)."""
     obj: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
     for key, value in pairs:
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                f"chave JSON com UTF-8 inválido/surrogate proibida (F0.1): {key!r}"
+            ) from exc
+        nfc_key = unicodedata.normalize("NFC", key)
         if key in obj:
             raise ValueError(f"chave JSON duplicada detectada (F0.1): {key!r}")
+        if nfc_key in seen_nfc:
+            raise ValueError(
+                f"colisão de chaves JSON após normalização NFC detectada (F0.1): {nfc_key!r}"
+            )
+        seen_nfc.add(nfc_key)
         obj[key] = value
     return obj
 
 
-def _reject_non_finite_json_constant(token: str) -> Any:
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
     """Rejeita constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) conforme F0.1."""
     raise ValueError(f"constante JSON não-finita proibida (F0.1): {token!r}")
 
 
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal numérico JSON em float finito O(1), rejeitando overflow IEEE-754 (F0.1)."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(
+            f"literal numérico JSON não-finito (overflow IEEE-754) proibido (F0.1): {token!r}"
+        )
+    return value
+
+
+def _validate_decoded_json_utf8_iterative(root: Any) -> None:
+    """Valida iterativamente em O(N) que todas as strings (chaves e valores) são UTF-8 válidas sem surrogates (F0.1)."""
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "string JSON decodificada com surrogate/UTF-8 inválido proibida (F0.1)"
+                ) from exc
+        elif isinstance(current, dict):
+            for key, val in current.items():
+                stack.append(key)
+                stack.append(val)
+        elif isinstance(current, list):
+            stack.extend(current)
+
+
 def _strict_json_loads(raw: str) -> Any:
-    """Parser JSON estrito 100% stdlib (F0.1): rejeita chaves duplicadas e NaN/Infinity."""
-    return json.loads(
+    """Parser JSON estrito 100% stdlib (F0.1): rejeita UTF-8/surrogates, duplicatas/colisões NFC, NaN/Infinity e overflow IEEE-754."""
+    if not isinstance(raw, str):
+        raise ValueError(f"entrada JSON estrita (F0.1) deve ser str, obtido {type(raw).__name__}")
+    try:
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError("entrada JSON com UTF-8 inválido/surrogate proibida (F0.1)") from exc
+    parsed = json.loads(
         raw,
         object_pairs_hook=_reject_duplicate_json_keys,
         parse_constant=_reject_non_finite_json_constant,
+        parse_float=_parse_strict_finite_float,
     )
+    _validate_decoded_json_utf8_iterative(parsed)
+    return parsed
 
 
 def sha256_file(path: Path) -> str:
@@ -108,6 +162,17 @@ class HandoffVerificationError(Exception):
 def _is_strict_int(value: Any) -> bool:
     """Retorna True somente para inteiros reais, rejeitando bool (subclasse de int em Python)."""
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_valid_approved_value(value: Any) -> bool:
+    """Valida approved_value de limiar APPROVED: rejeita None, bool, str vazia/whitespace e não-finitos."""
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return math.isfinite(value)
+    if isinstance(value, str):
+        return bool(value.strip())
+    return False
 
 
 def _validate_manifest_rel_path(
@@ -215,7 +280,13 @@ def verify_threshold_matrix_payload(
     spec_line_count: int,
     spec_occ_count: int,
 ) -> tuple[bool, list[str]]:
-    """Valida payload de threshold-matrix.json com enum fechado e recomputação independente."""
+    """Valida payload de threshold-matrix.json com enum fechado e recomputação independente.
+
+    Invariante EST-I12: a promoção somente pode ser desbloqueada (`est_i12_blocks_promotion=False`)
+    quando todas as entradas estiverem aprovadas (`recomputed_approved == len(entries)` e
+    `recomputed_pending == 0` e `recomputed_rejected == 0`), cada qual com `approved_value` válido
+    segundo `_is_valid_approved_value`.
+    """
     if not isinstance(matrix, dict):
         return False, ["threshold-matrix.json deve conter um objeto JSON na raiz"]
 
@@ -248,6 +319,7 @@ def verify_threshold_matrix_payload(
 
     recomputed_pending = 0
     recomputed_approved = 0
+    recomputed_rejected = 0
     for idx, entry in enumerate(entries, start=1):
         if not isinstance(entry, dict):
             errors.append(f"entrada inválida em threshold-matrix.json no índice #{idx}")
@@ -262,12 +334,17 @@ def verify_threshold_matrix_payload(
         if approval in ("PENDING", "REJECTED"):
             if approval == "PENDING":
                 recomputed_pending += 1
+            else:
+                recomputed_rejected += 1
             if entry.get("approved_value") is not None:
                 errors.append(f"valor fabricado detectado para item {approval} #{entry_id}")
         elif approval == "APPROVED":
             recomputed_approved += 1
-            if entry.get("approved_value") is None:
-                errors.append(f"item APPROVED sem approved_value em #{entry_id}")
+            approved_val = entry.get("approved_value")
+            if not _is_valid_approved_value(approved_val):
+                errors.append(
+                    f"item APPROVED sem approved_value válido em #{entry_id}: {approved_val!r}"
+                )
 
     declared_pending = matrix.get("pending_count")
     if not _is_strict_int(declared_pending) or declared_pending != recomputed_pending:
@@ -283,14 +360,21 @@ def verify_threshold_matrix_payload(
             f"recomputado={recomputed_approved}"
         )
 
-    expected_blocks_promotion = recomputed_pending > 0
+    expected_blocks_promotion = (
+        recomputed_approved < len(entries) or recomputed_pending > 0 or recomputed_rejected > 0
+    )
     declared_blocks_promotion = matrix.get("est_i12_blocks_promotion")
     if (
         not isinstance(declared_blocks_promotion, bool)
         or declared_blocks_promotion is not expected_blocks_promotion
     ):
         if expected_blocks_promotion:
-            errors.append("EST-I12 violado: pending_count > 0 exige est_i12_blocks_promotion=true")
+            errors.append(
+                "EST-I12 violado: entradas não aprovadas "
+                f"(approved={recomputed_approved}/{len(entries)}, "
+                f"pending={recomputed_pending}, rejected={recomputed_rejected}) "
+                "exigem est_i12_blocks_promotion=true"
+            )
         else:
             errors.append(
                 f"est_i12_blocks_promotion divergente: declarado={declared_blocks_promotion!r}, "

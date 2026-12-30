@@ -1,0 +1,305 @@
+"""Testes consumidores fail-closed para schemas fechados e normalizador `diff all` FPV.
+
+Verifica:
+1. Validade Draft 2020-12 e fechamento estrito (`additionalProperties: false`) em todos os objetos
+   dos schemas em `schemas/flight-config/`.
+2. Aceitação de configurações seguras normalizadas de `Betaflight`, `iNav`, `EdgeTX`/`ExpressLRS`
+   e pacote integrado com travas de bancada.
+3. Rejeição fail-closed obrigatória de:
+   - `failsafe != DROP` (ou ausência de `failsafe_procedure`);
+   - mismatch de versão major entre TX e RX no ExpressLRS (mesmo com adulteração de sinalizador);
+   - ausência de `ARM` em `AUX1` (sem `ARM`, faixa inativa `900 900`, ou `ARM` em `AUX2`);
+   - propriedades extras não declaradas (`additionalProperties: false`), protocolo != `CRSF`,
+     ordem != `AETR` e tensão mínima LiPo abaixo de `3.0 V/célula`.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from jsonschema import Draft202012Validator
+
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMAS_DIR = ROOT / "schemas" / "flight-config"
+NORMALIZER_SCRIPT = ROOT / "scripts" / "flight_config_normalizer.py"
+
+sys.path.insert(0, str(ROOT))
+from scripts import flight_config_normalizer as normalizer  # noqa: E402
+
+VALID_BETAFLIGHT_DIFF_ALL = """\
+# diff all
+
+# version
+# Betaflight / STM32F405 (S405) 4.5.1 Jun 10 2024 / 12:00:00 (abc1234) MSP API: 1.46
+
+# feature
+feature RX_SERIAL
+
+# map
+map AETR1234
+
+# aux
+aux 0 0 0 1700 2100 0 0
+aux 1 1 1 1300 1700 0 0
+aux 2 0 0 900 900 0 0
+
+# master
+set serialrx_provider = CRSF
+set failsafe_procedure = DROP
+set failsafe_delay = 15
+set failsafe_throttle_low_delay = 100
+set vbat_min_cell_voltage = 330
+set vbat_warning_cell_voltage = 350
+set force_battery_cell_count = 6
+"""
+
+VALID_INAV_DIFF_ALL = """\
+# diff all
+
+# version
+# INAV / MATEKF405SE 7.1.2 May 01 2024 / 10:00:00 (def5678)
+
+map AETR1234
+
+aux 0 0 0 1700 2100 0 0
+aux 1 13 2 1700 2100 0 0
+
+set rx_serial_provider = CRSF
+set failsafe_procedure = DROP
+set failsafe_delay = 10
+"""
+
+
+def _iter_object_schemas(node: Any, path: str = "$") -> list[tuple[str, dict[str, Any]]]:
+    found: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(node, dict):
+        if node.get("type") == "object":
+            found.append((path, node))
+        for key, value in node.items():
+            found.extend(_iter_object_schemas(value, f"{path}.{key}"))
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            found.extend(_iter_object_schemas(item, f"{path}[{idx}]"))
+    return found
+
+
+def _valid_radio_profile() -> dict[str, Any]:
+    return normalizer.normalize_radio_profile(
+        edgetx_version="2.10.4",
+        elrs_tx_version="3.4.3",
+        elrs_rx_version="3.3.2",
+        arm_switch_name="SA",
+    )
+
+
+def test_all_flight_config_schemas_are_valid_draft_2020_12_and_strictly_closed() -> None:
+    schema_files = sorted(SCHEMAS_DIR.glob("*.schema.json"))
+    expected = {
+        normalizer.FC_PROFILE_SCHEMA,
+        normalizer.RADIO_PROFILE_SCHEMA,
+        normalizer.BUNDLE_SCHEMA,
+    }
+    assert {p.name for p in schema_files} == expected
+
+    for schema_path in schema_files:
+        doc = json.loads(schema_path.read_text(encoding="utf-8"))
+        Draft202012Validator.check_schema(doc)
+        object_nodes = _iter_object_schemas(doc)
+        assert object_nodes, f"Schema {schema_path.name} deve definir objetos JSON."
+        for node_path, node in object_nodes:
+            assert node.get("additionalProperties") is False, (
+                f"{schema_path.name}:{node_path} deve declarar `additionalProperties: false`."
+            )
+
+
+def test_valid_betaflight_and_inav_diff_all_normalize_and_pass_schema() -> None:
+    bf_profile = normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL)
+    assert bf_profile["firmware"] == {
+        "family": "Betaflight",
+        "version": "4.5.1",
+        "board": "STM32F405",
+    }
+    assert bf_profile["receiver"] == {"protocol": "CRSF", "channel_map": "AETR"}
+    assert bf_profile["failsafe"]["procedure"] == "DROP"
+    assert bf_profile["modes"]["arm"] == {
+        "aux_channel": "AUX1",
+        "range_start": 1700,
+        "range_end": 2100,
+    }
+    assert bf_profile["battery"] == {
+        "cell_count": 6,
+        "min_cell_voltage": 3.3,
+        "warning_cell_voltage": 3.5,
+    }
+    assert normalizer.validate_profile(bf_profile, normalizer.FC_PROFILE_SCHEMA) == []
+
+    inav_profile = normalizer.normalize_diff_all(VALID_INAV_DIFF_ALL)
+    assert inav_profile["firmware"]["family"] == "iNav"
+    assert normalizer.validate_profile(inav_profile, normalizer.FC_PROFILE_SCHEMA) == []
+
+
+def test_valid_radio_profile_and_bundle_pass_schema() -> None:
+    radio = _valid_radio_profile()
+    assert radio["link"]["tx_major"] == 3
+    assert radio["link"]["rx_major"] == 3
+    assert radio["link"]["major_version_match"] is True
+    assert normalizer.validate_profile(radio, normalizer.RADIO_PROFILE_SCHEMA) == []
+
+    bundle = {
+        "schema_version": "arkhe.flight-config.bundle.v1",
+        "flight_controller": normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL),
+        "radio": radio,
+        "bench_safety": {
+            "props_removed": True,
+            "smoke_stopper_used": True,
+            "vtx_antenna_connected": True,
+            "failsafe_bench_verified": True,
+        },
+    }
+    assert normalizer.validate_profile(bundle, normalizer.BUNDLE_SCHEMA) == []
+
+
+@pytest.mark.parametrize(
+    "unsafe_procedure",
+    ["AUTO-LAND", "HOLD", "RTH", "SET-THR", "GPS-RESCUE"],
+)
+def test_rejects_failsafe_different_from_drop(unsafe_procedure: str) -> None:
+    unsafe_diff = VALID_BETAFLIGHT_DIFF_ALL.replace(
+        "set failsafe_procedure = DROP",
+        f"set failsafe_procedure = {unsafe_procedure}",
+    )
+    profile = normalizer.normalize_diff_all(unsafe_diff)
+    errors = normalizer.validate_profile(profile, normalizer.FC_PROFILE_SCHEMA)
+    assert errors, f"Failsafe `{unsafe_procedure}` deveria ser rejeitado."
+    assert any("failsafe.procedure" in err for err in errors)
+
+
+def test_rejects_missing_failsafe_procedure_fail_closed() -> None:
+    diff_without_failsafe = "\n".join(
+        line for line in VALID_BETAFLIGHT_DIFF_ALL.splitlines() if "failsafe_procedure" not in line
+    )
+    profile = normalizer.normalize_diff_all(diff_without_failsafe)
+    errors = normalizer.validate_profile(profile, normalizer.FC_PROFILE_SCHEMA)
+    assert errors
+    assert any("failsafe" in err and "procedure" in err for err in errors)
+
+
+def test_rejects_elrs_major_version_mismatch_via_normalizer_and_raw_schema() -> None:
+    mismatched = normalizer.normalize_radio_profile(
+        edgetx_version="2.10.4",
+        elrs_tx_version="3.4.3",
+        elrs_rx_version="2.5.1",
+    )
+    assert mismatched["link"]["major_version_match"] is False
+    errors = normalizer.validate_profile(mismatched, normalizer.RADIO_PROFILE_SCHEMA)
+    assert errors, "Mismatch major ELRS (3.x vs 2.x) deve ser rejeitado."
+
+    # Mesmo se alguém adulterar `major_version_match: true` no JSON bruto,
+    # o schema Draft 2020-12 (`oneOf`) ainda rejeita TX 3.x vs RX 2.x nativamente.
+    forged = copy.deepcopy(mismatched)
+    forged["link"]["major_version_match"] = True
+    forged_errors = normalizer.validate_profile(forged, normalizer.RADIO_PROFILE_SCHEMA)
+    assert forged_errors, (
+        "JSON Schema deve rejeitar mismatch major ELRS mesmo com major_version_match adulterado."
+    )
+
+
+def test_rejects_missing_arm_on_aux1() -> None:
+    # 1. Ausência total de modo ARM
+    diff_no_arm = "\n".join(
+        line for line in VALID_BETAFLIGHT_DIFF_ALL.splitlines() if not line.startswith("aux 0 0 ")
+    )
+    profile_no_arm = normalizer.normalize_diff_all(diff_no_arm)
+    errors_no_arm = normalizer.validate_profile(profile_no_arm, normalizer.FC_PROFILE_SCHEMA)
+    assert errors_no_arm
+    assert any("arm" in err for err in errors_no_arm)
+
+    # 2. ARM com faixa inativa (900 900)
+    diff_inactive_arm = VALID_BETAFLIGHT_DIFF_ALL.replace(
+        "aux 0 0 0 1700 2100 0 0",
+        "aux 0 0 0 900 900 0 0",
+    )
+    profile_inactive = normalizer.normalize_diff_all(diff_inactive_arm)
+    assert normalizer.validate_profile(profile_inactive, normalizer.FC_PROFILE_SCHEMA)
+
+    # 3. ARM configurado em AUX2 em vez de AUX1
+    diff_arm_aux2 = VALID_BETAFLIGHT_DIFF_ALL.replace(
+        "aux 0 0 0 1700 2100 0 0",
+        "aux 0 0 1 1700 2100 0 0",
+    )
+    profile_aux2 = normalizer.normalize_diff_all(diff_arm_aux2)
+    errors_aux2 = normalizer.validate_profile(profile_aux2, normalizer.FC_PROFILE_SCHEMA)
+    assert errors_aux2
+    assert any("modes.arm.aux_channel" in err for err in errors_aux2)
+
+
+def test_rejects_unknown_properties_and_unsafe_radio_or_battery_values() -> None:
+    # Propriedade extra deve falhar por `additionalProperties: false`
+    fc_extra = normalizer.normalize_diff_all(VALID_BETAFLIGHT_DIFF_ALL)
+    fc_extra["unexpected_field"] = "bypass"
+    assert normalizer.validate_profile(fc_extra, normalizer.FC_PROFILE_SCHEMA)
+
+    radio_extra = _valid_radio_profile()
+    radio_extra["link"]["unknown_flag"] = True
+    assert normalizer.validate_profile(radio_extra, normalizer.RADIO_PROFILE_SCHEMA)
+
+    # Ordem de canais diferente de AETR e protocolo diferente de CRSF devem falhar
+    diff_taer_sbus = VALID_BETAFLIGHT_DIFF_ALL.replace("map AETR1234", "map TAER1234").replace(
+        "set serialrx_provider = CRSF",
+        "set serialrx_provider = SBUS",
+    )
+    bad_rx = normalizer.normalize_diff_all(diff_taer_sbus)
+    rx_errors = normalizer.validate_profile(bad_rx, normalizer.FC_PROFILE_SCHEMA)
+    assert any("receiver.channel_map" in err for err in rx_errors)
+    assert any("receiver.protocol" in err for err in rx_errors)
+
+    # Tensão mínima LiPo abaixo de 3.0 V/célula deve falhar
+    diff_low_lipo = VALID_BETAFLIGHT_DIFF_ALL.replace(
+        "set vbat_min_cell_voltage = 330",
+        "set vbat_min_cell_voltage = 280",
+    )
+    low_lipo = normalizer.normalize_diff_all(diff_low_lipo)
+    lipo_errors = normalizer.validate_profile(low_lipo, normalizer.FC_PROFILE_SCHEMA)
+    assert any("battery.min_cell_voltage" in err for err in lipo_errors)
+
+
+def test_cli_accepts_safe_diff_all_and_fails_closed_on_unsafe_input(tmp_path: Path) -> None:
+    safe_file = tmp_path / "safe_diff_all.txt"
+    safe_file.write_text(VALID_BETAFLIGHT_DIFF_ALL, encoding="utf-8")
+
+    ok_proc = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), str(safe_file), "--validate"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stderr
+    parsed = json.loads(ok_proc.stdout)
+    assert parsed["failsafe"]["procedure"] == "DROP"
+    assert parsed["modes"]["arm"]["aux_channel"] == "AUX1"
+
+    unsafe_file = tmp_path / "unsafe_diff_all.txt"
+    unsafe_file.write_text(
+        VALID_BETAFLIGHT_DIFF_ALL.replace(
+            "set failsafe_procedure = DROP",
+            "set failsafe_procedure = HOLD",
+        ),
+        encoding="utf-8",
+    )
+
+    fail_proc = subprocess.run(
+        [sys.executable, str(NORMALIZER_SCRIPT), str(unsafe_file), "--validate"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_proc.returncode != 0
+    assert "FAIL_CLOSED:" in fail_proc.stderr

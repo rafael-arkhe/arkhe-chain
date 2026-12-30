@@ -1,0 +1,604 @@
+"""Testes E2E de consumidor/integração para /reality-compiler/v1, CLI e gate RC-AC01..RC-AC25.
+
+Exercita o servidor HTTP real (ThreadingHTTPServer em porta efêmera 127.0.0.1:0,
+sem mocks de rede) e o CLI executável (main e python -m reality_compiler.service_cli).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+import types
+import urllib.error
+import urllib.request
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+_PYTHON_ROOT = str(Path(__file__).resolve().parents[2])
+if _PYTHON_ROOT not in sys.path:
+    sys.path.insert(0, _PYTHON_ROOT)
+
+from reality_compiler.service_cli import (  # noqa: E402
+    API_PREFIX,
+    CONTRACT_VERSION,
+    EXIT_EPISTEMIC_OR_GATE_REJECTED,
+    EXIT_OK,
+    WAVE1_SUBSYSTEM_SPECS,
+    ComplianceStatus,
+    ReadinessVerdict,
+    RealityCompilerBackend,
+    RealityCompilerHTTPServer,
+    RealityCompilerService,
+    RealityCompilerServiceProtocol,
+    SubsystemBinding,
+    Wave1DynamicBackend,
+    build_fastapi_app,
+    evaluate_readiness,
+    main,
+)
+
+
+class _ReadyStubBackend(Wave1DynamicBackend):
+    """Backend injetável com símbolos presentes para testar readiness fail-closed e RC-LAB-001."""
+
+    def discover_subsystems(self) -> tuple[SubsystemBinding, ...]:
+        return tuple(
+            SubsystemBinding(
+                module_name=module_name,
+                available=True,
+                expected_symbols=symbols,
+                present_symbols=symbols,
+                missing_symbols=(),
+                error=None,
+            )
+            for module_name, symbols in WAVE1_SUBSYSTEM_SPECS
+        )
+
+    def run_rc_lab_001(self, *, seed: int = 42) -> dict[str, Any]:
+        return {
+            "lab_id": "RC-LAB-001",
+            "seed": seed,
+            "true_law_equation": "y = 0.5 * 9.81 * x^2",
+            "linear_status": "FALSIFIED",
+            "quadratic_status": "VERIFIED_IN_SCOPE",
+            "cycle_stages_completed": [
+                "RD_01_INGEST_AND_MODEL",
+                "RD_02_PREDICT_AND_INTERVENE",
+                "RD_03_INDEPENDENT_EVALUATION",
+                "RD_04_THEORY_REVISION",
+            ],
+            "report_sha256": hashlib.sha256(f"rc-lab-001:{seed}".encode()).hexdigest(),
+        }
+
+
+@contextmanager
+def _running_http_server(
+    service: RealityCompilerService | None = None,
+) -> Iterator[RealityCompilerHTTPServer]:
+    server = RealityCompilerHTTPServer(("127.0.0.1", 0), service=service, quiet=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
+def _http_json(
+    base_url: str,
+    method: str,
+    path: str,
+    payload: Mapping[str, Any] | None = None,
+    *,
+    raw_bytes: bytes | None = None,
+) -> tuple[int, dict[str, Any]]:
+    data: bytes | None = raw_bytes
+    headers: dict[str, str] = {}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    elif raw_bytes is not None:
+        headers["Content-Type"] = "application/json; charset=utf-8"
+
+    req = urllib.request.Request(
+        f"{base_url}{path}",
+        data=data,
+        headers=headers,
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            return resp.status, body
+    except urllib.error.HTTPError as err:
+        body = json.loads(err.read().decode("utf-8"))
+        return err.code, body
+
+
+def test_protocols_and_health_readiness_http_e2e() -> None:
+    backend = Wave1DynamicBackend()
+    service = RealityCompilerService(backend=backend)
+    assert isinstance(backend, RealityCompilerBackend)
+    assert isinstance(service, RealityCompilerServiceProtocol)
+
+    with _running_http_server(service) as server:
+        status_h, health = _http_json(server.base_url, "GET", f"{API_PREFIX}/health")
+        assert status_h == 200
+        assert health["contract_version"] == CONTRACT_VERSION
+        assert health["api_prefix"] == API_PREFIX
+        assert len(health["subsystems"]) == 3
+
+        status_r, readiness = _http_json(server.base_url, "GET", f"{API_PREFIX}/readiness")
+        assert status_r == 200
+        assert readiness["contract_version"] == CONTRACT_VERSION
+        assert readiness["total_criteria"] == 25
+        criterion_ids = [chk["criterion_id"] for chk in readiness["checks"]]
+        assert criterion_ids == [f"RC-AC{i:02d}" for i in range(1, 26)]
+
+        # Sem os módulos da Onda 1 no main, o portão DEVE ser fail-closed FREEZE_NOT_AUTHORIZED
+        if not health["all_wave1_subsystems_available"]:
+            assert readiness["verdict"] == ReadinessVerdict.FREEZE_NOT_AUTHORIZED.value
+            assert len(readiness["missing_subsystems"]) > 0
+            assert len(readiness["failing_criteria"]) > 0
+            missing_statuses = {
+                chk["status"]
+                for chk in readiness["checks"]
+                if chk["subsystem"] in readiness["missing_subsystems"]
+            }
+            assert missing_statuses == {ComplianceStatus.MISSING_SUBSYSTEM.value}
+
+
+def test_readiness_never_emits_ready_for_review_from_hasattr_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Garante fail-closed: presença de símbolos via importlib/hasattr nunca gera READY_FOR_REVIEW."""
+    # 1. Descoberta real (ou módulos sintéticos contendo apenas atributos dummy via hasattr)
+    fake_modules: dict[str, types.SimpleNamespace] = {
+        module_name: types.SimpleNamespace(**dict.fromkeys(symbols, object()))
+        for module_name, symbols in WAVE1_SUBSYSTEM_SPECS
+    }
+    real_import_module = importlib.import_module
+
+    def _stub_import_module(name: str, package: str | None = None) -> Any:
+        if name in fake_modules:
+            return fake_modules[name]
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _stub_import_module)
+    report_from_hasattr = evaluate_readiness()
+    assert report_from_hasattr.verdict is ReadinessVerdict.FREEZE_NOT_AUTHORIZED
+    assert report_from_hasattr.verdict is not ReadinessVerdict.READY_FOR_REVIEW
+    assert report_from_hasattr.missing_subsystems == ()
+    assert report_from_hasattr.failing_criteria == ()
+    assert len(report_from_hasattr.pending_criteria) == 25
+    assert all(chk.status is ComplianceStatus.PENDING for chk in report_from_hasattr.checks)
+    assert all("IMPLEMENTED_UNVERIFIED" in chk.rationale for chk in report_from_hasattr.checks)
+    monkeypatch.undo()
+
+    # 2. HTTP /readiness com backend cujos subsistemas só reportam símbolos disponíveis
+    service = RealityCompilerService(backend=_ReadyStubBackend())
+    with _running_http_server(service) as server:
+        status, readiness = _http_json(server.base_url, "GET", f"{API_PREFIX}/readiness")
+        assert status == 200
+        assert readiness["verdict"] == ReadinessVerdict.FREEZE_NOT_AUTHORIZED.value
+        assert readiness["passed_criteria"] == 0
+        assert readiness["missing_subsystems"] == []
+        assert readiness["failing_criteria"] == []
+        assert len(readiness["pending_criteria"]) == 25
+        assert all(
+            chk["status"] == ComplianceStatus.PENDING.value
+            and "IMPLEMENTED_UNVERIFIED" in chk["rationale"]
+            for chk in readiness["checks"]
+        )
+        assert len(readiness["report_digest_sha256"]) == 64
+
+
+def test_observations_http_canonical_digest_and_anti_laundering_fail_closed() -> None:
+    service = RealityCompilerService()
+    with _running_http_server(service) as server:
+        status1, obs1 = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/observations",
+            {
+                "source_id": "sensor-pendulum-01",
+                "epistemic_category": "OBSERVATION",
+                "is_synthetic": False,
+                "payload": {"y": 4.905, "x": 1.0},
+            },
+        )
+        status2, obs2 = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/observations",
+            {
+                "source_id": "sensor-pendulum-01",
+                "epistemic_category": "OBSERVATION",
+                "is_synthetic": False,
+                "payload": {"x": 1.0, "y": 4.905},
+            },
+        )
+        assert status1 == 201
+        assert status2 == 201
+        assert obs1["canonical_payload_json"] == obs2["canonical_payload_json"]
+        assert obs1["canonical_payload_json"] == '{"x":1,"y":4.905}'
+        assert obs1["raw_digest_sha256"] == obs2["raw_digest_sha256"]
+        assert len(obs1["raw_digest_sha256"]) == 64
+
+        # Bloqueio fail-closed: mesmo observation_id com conteúdo divergente -> 422
+        status_fixed1, obs_fixed1 = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/observations",
+            {
+                "observation_id": "obs-immutable-check-01",
+                "source_id": "sensor-pendulum-01",
+                "epistemic_category": "OBSERVATION",
+                "is_synthetic": False,
+                "payload": {"x": 1.0, "y": 4.905},
+            },
+        )
+        assert status_fixed1 == 201
+        assert obs_fixed1["observation_id"] == "obs-immutable-check-01"
+
+        # Reenvio idempotente com mesmo observation_id e mesmo payload canônico -> 201
+        status_fixed_idem, obs_fixed_idem = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/observations",
+            {
+                "observation_id": "obs-immutable-check-01",
+                "source_id": "sensor-pendulum-01",
+                "epistemic_category": "OBSERVATION",
+                "is_synthetic": False,
+                "payload": {"y": 4.905, "x": 1.0},
+            },
+        )
+        assert status_fixed_idem == 201
+        assert obs_fixed_idem["raw_digest_sha256"] == obs_fixed1["raw_digest_sha256"]
+
+        # Mesmo observation_id com conteúdo divergente -> 422 fail-closed
+        status_divergent, err_divergent = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/observations",
+            {
+                "observation_id": "obs-immutable-check-01",
+                "source_id": "sensor-pendulum-01",
+                "epistemic_category": "OBSERVATION",
+                "is_synthetic": False,
+                "payload": {"x": 1.0, "y": 9.81},
+            },
+        )
+        assert status_divergent == 422
+        assert err_divergent["error"]["code"] == "EPISTEMIC_LAUNDERING_BLOCKED"
+
+        # Bloqueio fail-closed: is_synthetic=True
+        status_syn, err_syn = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/observations",
+            {
+                "source_id": "sim-generator-01",
+                "epistemic_category": "OBSERVATION",
+                "is_synthetic": True,
+                "payload": {"x": 1.0, "y": 4.905},
+            },
+        )
+        assert status_syn == 422
+        assert err_syn["error"]["code"] == "SYNTHETIC_OBSERVATION_BLOCKED"
+
+        # Bloqueio fail-closed: epistemic_category != "OBSERVATION"
+        status_cat, err_cat = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/observations",
+            {
+                "source_id": "model-pred-01",
+                "epistemic_category": "PREDICTION",
+                "is_synthetic": False,
+                "payload": {"x": 1.0, "y": 4.905},
+            },
+        )
+        assert status_cat == 422
+        assert err_cat["error"]["code"] == "EPISTEMIC_LAUNDERING_BLOCKED"
+
+        # JSON malformado -> 400
+        status_bad, err_bad = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/observations",
+            raw_bytes=b"{invalid-json",
+        )
+        assert status_bad == 400
+        assert err_bad["error"]["code"] == "INVALID_JSON"
+
+
+def test_hypotheses_compile_evaluate_and_lab_http_e2e() -> None:
+    service = RealityCompilerService()
+    with _running_http_server(service) as server:
+        # 1. /hypotheses/validate (RC-I08)
+        st_ok, hyp_ok = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/hypotheses/validate",
+            {
+                "hypothesis_id": "hyp-free-fall-quad",
+                "statement": "y = 0.5 * 9.81 * x^2",
+                "falsification_criteria": ["RMSE em holdout selado > 1.0 m"],
+                "predicted_observable": "position_y",
+            },
+        )
+        assert st_ok == 200
+        assert hyp_ok["valid"] is True
+        assert hyp_ok["falsifiable"] is True
+
+        st_empty, hyp_err = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/hypotheses/validate",
+            {
+                "hypothesis_id": "hyp-unfalsifiable",
+                "statement": "tudo pode acontecer",
+                "falsification_criteria": [],
+            },
+        )
+        assert st_empty == 422
+        assert hyp_err["error"]["code"] == "NON_FALSIFIABLE_HYPOTHESIS"
+
+        # 2. /compile (RC-I10)
+        st_comp, comp_ok = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/compile",
+            {
+                "model_id": "free-fall-v1",
+                "name": "FreeFallModel",
+                "expression": "0.5 * 9.81 * x**2",
+                "target": "FMI_3_0_2",
+            },
+        )
+        assert st_comp == 200
+        assert len(comp_ok["source_digest_sha256"]) == 64
+        assert len(comp_ok["artifact_digest_sha256"]) == 64
+        assert comp_ok["vvuq_status"] == "VERIFIED_IN_SCOPE"
+
+        st_vvuq_fail, comp_err = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/compile",
+            {
+                "model_id": "free-fall-broken",
+                "name": "FreeFallBroken",
+                "expression": "0.5 * 9.81 * x**2",
+                "vvuq_status": "FAILED",
+            },
+        )
+        assert st_vvuq_fail == 422
+        assert comp_err["error"]["code"] == "VVUQ_VERIFICATION_FAILED"
+
+        # 3. /evaluate (RC-I12 / RC-I15 / RC-AC21)
+        st_conflate, eval_err = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/evaluate",
+            {
+                "hypothesis_id": "hyp-formal-only",
+                "software_formal_proof": "LEAN_OR_WASM_PROVED",
+                "requested_status": "VERIFIED_IN_SCOPE",
+            },
+        )
+        assert st_conflate == 422
+        assert eval_err["error"]["code"] == "EMPIRICAL_CONFLATION_BLOCKED"
+
+        st_eval_ok, eval_ok = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/evaluate",
+            {
+                "hypothesis_id": "hyp-free-fall-quad",
+                "software_formal_proof": "LEAN_OR_WASM_PROVED",
+                "holdout_evidence": {
+                    "sample_count": 16,
+                    "rmse": 0.14,
+                    "max_abs_error": 0.25,
+                    "holdout_commitment_sha256": "a" * 64,
+                    "audit_token_hash": "b" * 64,
+                },
+            },
+        )
+        assert st_eval_ok == 200
+        assert eval_ok["empirical_status"] == "VERIFIED_IN_SCOPE"
+        assert len(eval_ok["evaluation_digest_sha256"]) == 64
+
+        # 4. /lab/rc-lab-001 (503 SUBSYSTEM_UNAVAILABLE quando evaluation_revision ausente)
+        st_lab, lab_body = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/lab/rc-lab-001",
+            {"seed": 42},
+        )
+        if service.health()["all_wave1_subsystems_available"]:
+            assert st_lab == 200
+            assert lab_body["lab_id"] == "RC-LAB-001"
+        else:
+            assert st_lab == 503
+            assert lab_body["error"]["code"] == "SUBSYSTEM_UNAVAILABLE"
+
+        # 5. Rota inexistente (404) e método inválido (405)
+        st_404, _ = _http_json(server.base_url, "GET", f"{API_PREFIX}/unknown")
+        assert st_404 == 404
+        st_405, _ = _http_json(server.base_url, "GET", f"{API_PREFIX}/observations")
+        assert st_405 == 405
+
+    # Com backend completo injetado, /lab/rc-lab-001 retorna 200
+    ready_service = RealityCompilerService(backend=_ReadyStubBackend())
+    with _running_http_server(ready_service) as server:
+        st_lab_ok, lab_ok = _http_json(
+            server.base_url,
+            "POST",
+            f"{API_PREFIX}/lab/rc-lab-001",
+            {"seed": 7},
+        )
+        assert st_lab_ok == 200
+        assert lab_ok["lab_id"] == "RC-LAB-001"
+        assert lab_ok["seed"] == 7
+        assert lab_ok["quadratic_status"] == "VERIFIED_IN_SCOPE"
+
+
+def test_cli_main_and_module_execution_exit_codes() -> None:
+    # 1. readiness --json e --strict (fail-closed)
+    out = io.StringIO()
+    err = io.StringIO()
+    code_json = main(["readiness", "--json"], stdout=out, stderr=err)
+    assert code_json == EXIT_OK
+    parsed = json.loads(out.getvalue())
+    assert parsed["total_criteria"] == 25
+
+    out_strict = io.StringIO()
+    code_strict = main(["readiness", "--strict"], stdout=out_strict, stderr=io.StringIO())
+    if parsed["verdict"] == ReadinessVerdict.FREEZE_NOT_AUTHORIZED.value:
+        assert code_strict == EXIT_EPISTEMIC_OR_GATE_REJECTED
+    else:
+        assert code_strict == EXIT_OK
+
+    # 2. readiness --strict com backend apenas por presença de símbolos -> exit 2 (FREEZE_NOT_AUTHORIZED)
+    ready_svc = RealityCompilerService(backend=_ReadyStubBackend())
+    out_ready = io.StringIO()
+    code_ready = main(
+        ["readiness", "--json", "--strict"],
+        service=ready_svc,
+        stdout=out_ready,
+        stderr=io.StringIO(),
+    )
+    assert code_ready == EXIT_EPISTEMIC_OR_GATE_REJECTED
+    ready_payload = json.loads(out_ready.getvalue())
+    assert ready_payload["verdict"] == ReadinessVerdict.FREEZE_NOT_AUTHORIZED.value
+    assert ready_payload["passed_criteria"] == 0
+    assert len(ready_payload["pending_criteria"]) == 25
+
+    # 3. ingest (stdin '-' válido -> 0; sintético -> 2)
+    valid_obs = json.dumps(
+        {
+            "source_id": "cli-sensor-01",
+            "epistemic_category": "OBSERVATION",
+            "is_synthetic": False,
+            "payload": {"temp_k": 298.15},
+        }
+    )
+    out_ing = io.StringIO()
+    assert (
+        main(["ingest", "--payload", "-"], stdin=io.StringIO(valid_obs), stdout=out_ing) == EXIT_OK
+    )
+    assert len(json.loads(out_ing.getvalue())["raw_digest_sha256"]) == 64
+
+    syn_obs = json.dumps(
+        {
+            "source_id": "cli-sim-01",
+            "epistemic_category": "OBSERVATION",
+            "is_synthetic": True,
+            "payload": {"temp_k": 298.15},
+        }
+    )
+    err_ing = io.StringIO()
+    assert (
+        main(["ingest", "--payload", syn_obs], stdout=io.StringIO(), stderr=err_ing)
+        == EXIT_EPISTEMIC_OR_GATE_REJECTED
+    )
+    assert json.loads(err_ing.getvalue())["error"]["code"] == "SYNTHETIC_OBSERVATION_BLOCKED"
+
+    # 4. validate-hypothesis (válido -> 0; vazio -> 2)
+    valid_hyp = json.dumps(
+        {
+            "hypothesis_id": "cli-hyp-1",
+            "statement": "F = m * a",
+            "falsification_criteria": ["Desvio > 5% em dinamômetro calibrado"],
+        }
+    )
+    assert main(["validate-hypothesis", "--payload", valid_hyp], stdout=io.StringIO()) == EXIT_OK
+
+    invalid_hyp = json.dumps(
+        {
+            "hypothesis_id": "cli-hyp-bad",
+            "statement": "sem critério",
+            "falsification_criteria": [],
+        }
+    )
+    assert (
+        main(
+            ["validate-hypothesis", "--payload", invalid_hyp],
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        == EXIT_EPISTEMIC_OR_GATE_REJECTED
+    )
+
+    # 5. run-lab (sem subsistema -> 2; com backend completo -> 0)
+    out_lab_ok = io.StringIO()
+    assert main(["run-lab", "--seed", "99"], service=ready_svc, stdout=out_lab_ok) == EXIT_OK
+    assert json.loads(out_lab_ok.getvalue())["seed"] == 99
+
+    if parsed["missing_subsystems"]:
+        assert (
+            main(["run-lab", "--seed", "42"], stdout=io.StringIO(), stderr=io.StringIO())
+            == EXIT_EPISTEMIC_OR_GATE_REJECTED
+        )
+
+    # 6. Execução real como módulo `python -m reality_compiler.service_cli`
+    env = dict(os.environ)
+    env["PYTHONPATH"] = _PYTHON_ROOT + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "reality_compiler.service_cli", "readiness", "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=10,
+    )
+    assert proc.returncode == EXIT_OK
+    cli_report = json.loads(proc.stdout)
+    assert cli_report["contract_version"] == CONTRACT_VERSION
+    assert cli_report["total_criteria"] == 25
+
+
+def test_build_fastapi_app_lazy_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = RealityCompilerService(backend=_ReadyStubBackend())
+
+    # Simula ambiente sem fastapi instalado -> ImportError claro
+    real_import_module = importlib.import_module
+
+    def _blocked_fastapi(name: str, package: str | None = None) -> Any:
+        if name == "fastapi" or name.startswith("fastapi."):
+            raise ImportError("No module named 'fastapi'")
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _blocked_fastapi)
+    with pytest.raises(ImportError, match="fastapi"):
+        build_fastapi_app(service)
+
+    # Restaura import_module: se fastapi estiver disponível, deve montar rotas corretamente
+    monkeypatch.undo()
+    if importlib.util.find_spec("fastapi") is not None:
+        app = build_fastapi_app(service)
+        paths = {route.path for route in app.routes}
+        assert f"{API_PREFIX}/health" in paths
+        assert f"{API_PREFIX}/readiness" in paths
+        assert f"{API_PREFIX}/observations" in paths
+        assert f"{API_PREFIX}/hypotheses/validate" in paths
+        assert f"{API_PREFIX}/compile" in paths
+        assert f"{API_PREFIX}/evaluate" in paths
+        assert f"{API_PREFIX}/lab/rc-lab-001" in paths

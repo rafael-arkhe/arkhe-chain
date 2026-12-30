@@ -31,10 +31,11 @@ Compila os headers e fontes C++20 reais (`csrc/tensor_boundary_utils.hpp`, `csrc
   destrutor, rejeição fail-closed em handle `0`/movido antes de qualquer `reinterpret_cast`/chamada
   CUDA, holder `std::unique_ptr` em `pybind.cpp` e retenção de `graph_owner_` em
   `EventRecordNodeHandle`;
-- `Lockable` (`csrc/utils/lockable.hpp`) e `BlockManagerMutexAcquire` (`csrc/engine/block_manager.hpp`)
-  garantem rollback de `state_manager` quando o segundo lock (`block_manager->lock()`) lança exceção,
-  destrutor `~BlockManagerMutexAcquire() noexcept` via `unlock_nothrow()` sem `std::terminate` mesmo
-  sob erro de `pthread_mutex_unlock`, e ausência de `abort()` em `clock_gettime`;
+- `csrc/utils/lockable.hpp` e `csrc/engine/block_manager.hpp` (`Lockable`, `BlockManager` e
+  `BlockManagerMutexAcquire`) migram para `std::timed_mutex` (`try_lock_for(20s)`) +
+  `std::unique_lock<std::timed_mutex>`, garantindo rollback RAII em exceção no construtor,
+  destrutor `noexcept`, rejeição fail-closed com GIL retido e remoção de `pthread_mutex_t`/
+  `clock_gettime`/`abort()`;
 - `prepare_tensor_input_v4.cpp` (`prepare_prompt_v4` e `prepare_decode_v4`) rejeita fail-closed
   `p_seq == nullptr`, `block_table` fora dos limites (prompt e decode), `swa_block_size <= 0`,
   `state_id < 0`, `window_size < 0`, `block_size <= 0` e `seq_data == nullptr` no modo YoCo;
@@ -43,7 +44,11 @@ Compila os headers e fontes C++20 reais (`csrc/tensor_boundary_utils.hpp`, `csrc
   (quando `max_ngram_size > 0`), `seqlen_q < 0`, overflow `int32_t` em `total_q`,
   `SequenceData::get_last_token_id()` em vetor vazio, `Sequence::get_num_blocks()` com
   `block_size <= 0`, `update_prompt_logprobs()` com `seq_metadata == nullptr` e
-  `encode_compressed` com `n == 0`, tabela vazia, `table.shape(0) < 0` ou `table.shape(0) > INT32_MAX`.
+  `encode_compressed` com `n == 0`, tabela vazia, `table.shape(0) < 0` ou `table.shape(0) > INT32_MAX`;
+- `csrc/engine/flops_estimator.hpp` (`FlopsEstimator`) valida fail-closed `n_layer >= 0`,
+  `0 <= n_prefill_layer <= n_layer`, comprimento `>= n_layer` nos 12 vetores por camada,
+  `ratio > 0` sempre que `packed`/`local_index`/`add_pairs`/`kproj_coefs` forem usados e
+  `index_candidate_block_size[i] > 0` quando `index_candidate_blocks[i] > 0`, sob ASAN/UBSAN.
 """
 
 from __future__ import annotations
@@ -370,6 +375,7 @@ struct CopyCall {
 };
 
 inline std::vector<CopyCall> g_copy_calls;
+inline int g_py_gil_held = 0;
 
 inline void reset_copy_calls() { g_copy_calls.clear(); }
 
@@ -389,7 +395,7 @@ inline void reset_copy_calls() { g_copy_calls.clear(); }
 #define TORCH_CHECK_LT(a, b) TORCH_CHECK((a) < (b), "TORCH_CHECK_LT failed")
 #define TORCH_CHECK_LE(a, b) TORCH_CHECK((a) <= (b), "TORCH_CHECK_LE failed")
 
-inline int PyGILState_Check() { return 0; }
+inline int PyGILState_Check() { return ::deepinfer_engine_stub::g_py_gil_held; }
 
 namespace c10 {
 
@@ -4240,13 +4246,15 @@ def test_prepare_v4_zos_and_block_load_plan_boundaries(tmp_path: Path) -> None:
     )
 
 
-_BLOCK_MANAGER_EXCEPTION_SAFETY_HARNESS_CPP = r"""
-#include <cerrno>
+_LOCKABLE_RAII_HARNESS_CPP = r"""
+#include <chrono>
+#include <functional>
+#include <future>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <sys/time.h>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -4257,126 +4265,238 @@ namespace py = pybind11;
 
 #include "engine/block_manager.hpp"
 
-static_assert(
-    noexcept(std::declval<BlockManager &>().unlock_nothrow()),
-    "BlockManager::unlock_nothrow() deve ser noexcept");
-static_assert(
-    std::is_nothrow_destructible_v<BlockManagerMutexAcquire>,
-    "~BlockManagerMutexAcquire() deve ser noexcept");
+static_assert(std::is_nothrow_destructible_v<BlockManagerMutexAcquire>,
+    "BlockManagerMutexAcquire destructor must be noexcept");
+static_assert(!std::is_copy_constructible_v<BlockManagerMutexAcquire>,
+    "BlockManagerMutexAcquire must not be copy-constructible");
+static_assert(!std::is_copy_assignable_v<BlockManagerMutexAcquire>,
+    "BlockManagerMutexAcquire must not be copy-assignable");
+static_assert(!std::is_move_constructible_v<BlockManagerMutexAcquire>,
+    "BlockManagerMutexAcquire must not be move-constructible");
+static_assert(!std::is_move_assignable_v<BlockManagerMutexAcquire>,
+    "BlockManagerMutexAcquire must not be move-assignable");
+static_assert(noexcept(std::declval<BlockManager &>().unlock()),
+    "BlockManager::unlock() must be noexcept");
+static_assert(std::is_same_v<decltype(std::declval<BlockManager &>().acquire_lock()), std::unique_lock<std::timed_mutex>>,
+    "BlockManager::acquire_lock() must return std::unique_lock<std::timed_mutex>");
+static_assert(deepinfer::Lockable::kDefaultLockTimeout == std::chrono::seconds(20),
+    "Lockable default timeout must remain 20s");
+
+static void expect_fail_closed(const std::string &label, const std::function<void()> &fn) {
+    bool threw = false;
+    std::string msg;
+    try {
+        fn();
+    } catch (const std::runtime_error &e) {
+        threw = true;
+        msg = e.what();
+    }
+    if (!threw) {
+        std::cerr << "EXPECTED FAIL_CLOSED exception for " << label << " but succeeded\n";
+        std::exit(1);
+    }
+    if (msg.find("FAIL_CLOSED") == std::string::npos) {
+        std::cerr << "EXPECTED FAIL_CLOSED prefix for " << label << ", got: " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+static bool can_acquire_from_other_thread(const std::shared_ptr<BlockManager> &mgr, std::chrono::milliseconds timeout) {
+    bool acquired = false;
+    std::thread probe([&] {
+        try {
+            auto guard = mgr->acquire_lock(timeout);
+            acquired = guard.owns_lock();
+        } catch (const std::runtime_error &) {
+            acquired = false;
+        }
+    });
+    probe.join();
+    return acquired;
+}
 
 int main() {
     auto block_manager = std::make_shared<BlockManager>(8);
-    auto state_manager = std::make_shared<BlockManager>(4);
-    std::shared_ptr<BlockManager> null_manager;
+    auto state_manager = std::make_shared<BlockManager>(8);
 
-    // 1. Caminho positivo: aquisicao e liberacao normal (com e sem state_manager).
-    {
-        BlockManagerMutexAcquire guard(block_manager, state_manager);
-        (void)guard;
-    }
-    if (block_manager->unlock_nothrow() != EPERM || state_manager->unlock_nothrow() != EPERM) {
-        std::cerr << "Esperava ambos os mutexes liberados apos saida normal de escopo\n";
+    // 1. Default timeout is 20s; negative timeout fails closed.
+    if (block_manager->lock_timeout() != std::chrono::seconds(20)) {
+        std::cerr << "unexpected default lock_timeout\n";
         return 1;
     }
-    {
-        BlockManagerMutexAcquire guard_no_state(block_manager, null_manager);
-        (void)guard_no_state;
-    }
-    if (block_manager->unlock_nothrow() != EPERM) {
-        std::cerr << "Esperava block_manager liberado quando state_manager e nulo\n";
-        return 1;
-    }
-
-    // 2. Rollback quando o 2o lock (block_manager->lock()) falha com excecao:
-    //    Com PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP, manter block_manager travado na mesma thread
-    //    faz block_manager->lock() retornar EDEADLK e lancar std::runtime_error imediatamente.
-    //    state_manager DEVE ser liberado no catch (...) sem vazar o lock nem causar deadlock.
-    block_manager->lock();
-    bool second_lock_threw = false;
-    try {
-        BlockManagerMutexAcquire guard(block_manager, state_manager);
-        (void)guard;
-    } catch (const std::runtime_error &) {
-        second_lock_threw = true;
-    }
-    if (!second_lock_threw) {
-        std::cerr << "Esperava std::runtime_error ao falhar o 2o lock (block_manager->lock())\n";
-        block_manager->unlock_nothrow();
-        return 1;
-    }
-
-    // Verifica que state_manager nao ficou travado (mesma thread e outra thread conseguem adquirir).
-    if (state_manager->unlock_nothrow() != EPERM) {
-        std::cerr << "Vazamento de lock: state_manager permaneceu travado apos falha em block_manager->lock()\n";
-        block_manager->unlock_nothrow();
-        return 1;
-    }
-    bool peer_acquired_state = false;
-    std::thread peer([&]() {
-        state_manager->lock();
-        peer_acquired_state = true;
-        state_manager->unlock();
+    expect_fail_closed("negative lock_timeout", [&] {
+        block_manager->set_lock_timeout(std::chrono::milliseconds(-1));
     });
-    peer.join();
-    if (!peer_acquired_state) {
-        std::cerr << "Thread auxiliar nao conseguiu adquirir state_manager apos rollback\n";
-        block_manager->unlock_nothrow();
+
+    block_manager->set_lock_timeout(std::chrono::milliseconds(50));
+    state_manager->set_lock_timeout(std::chrono::milliseconds(50));
+
+    // 2. RAII rollback: when block_manager is contended and times out, state_manager
+    //    must be automatically unlocked before the exception propagates.
+    {
+        std::promise<void> bm_locked;
+        std::promise<void> release_bm;
+        auto bm_locked_fut = bm_locked.get_future();
+        auto release_bm_fut = release_bm.get_future();
+
+        std::thread holder([&] {
+            auto hold_guard = block_manager->acquire_lock();
+            bm_locked.set_value();
+            release_bm_fut.wait();
+        });
+        bm_locked_fut.wait();
+
+        expect_fail_closed("BlockManagerMutexAcquire contended block_manager timeout", [&] {
+            BlockManagerMutexAcquire guard(block_manager, state_manager);
+            (void)guard;
+        });
+
+        // While holder STILL owns block_manager, state_manager MUST be free (rollback succeeded).
+        if (!can_acquire_from_other_thread(state_manager, std::chrono::milliseconds(50))) {
+            std::cerr << "state_manager remained locked after BlockManagerMutexAcquire constructor exception!\n";
+            release_bm.set_value();
+            holder.join();
+            return 1;
+        }
+
+        release_bm.set_value();
+        holder.join();
+    }
+
+    // 3. RAII rollback on null block_manager and aliased managers.
+    {
+        std::shared_ptr<BlockManager> null_bm;
+        expect_fail_closed("BlockManagerMutexAcquire null block_manager", [&] {
+            BlockManagerMutexAcquire guard(null_bm, state_manager);
+            (void)guard;
+        });
+        if (!can_acquire_from_other_thread(state_manager, std::chrono::milliseconds(50))) {
+            std::cerr << "state_manager leaked after null block_manager rejection!\n";
+            return 1;
+        }
+
+        expect_fail_closed("BlockManagerMutexAcquire aliased managers", [&] {
+            BlockManagerMutexAcquire guard(state_manager, state_manager);
+            (void)guard;
+        });
+        if (!can_acquire_from_other_thread(state_manager, std::chrono::milliseconds(50))) {
+            std::cerr << "state_manager leaked after aliased manager rejection!\n";
+            return 1;
+        }
+    }
+
+    // 4. GIL held rejection is fail-closed and leaves both mutexes unlocked.
+    deepinfer_engine_stub::g_py_gil_held = 1;
+    expect_fail_closed("acquire_lock with GIL held", [&] { (void)block_manager->acquire_lock(); });
+    expect_fail_closed("BlockManagerMutexAcquire with GIL held", [&] {
+        BlockManagerMutexAcquire guard(block_manager, state_manager);
+        (void)guard;
+    });
+    deepinfer_engine_stub::g_py_gil_held = 0;
+    if (!can_acquire_from_other_thread(state_manager, std::chrono::milliseconds(50)) ||
+        !can_acquire_from_other_thread(block_manager, std::chrono::milliseconds(50))) {
+        std::cerr << "mutexes remained locked after GIL-held rejection!\n";
+        return 1;
+    }
+
+    // 5. Active mutual exclusion during BlockManagerMutexAcquire scope and clean release on scope exit.
+    {
+        BlockManagerMutexAcquire guard(block_manager, state_manager);
+        if (can_acquire_from_other_thread(state_manager, std::chrono::milliseconds(20))) {
+            std::cerr << "state_manager was not actually locked by BlockManagerMutexAcquire!\n";
+            return 1;
+        }
+        if (can_acquire_from_other_thread(block_manager, std::chrono::milliseconds(20))) {
+            std::cerr << "block_manager was not actually locked by BlockManagerMutexAcquire!\n";
+            return 1;
+        }
+    }
+    if (!can_acquire_from_other_thread(state_manager, std::chrono::milliseconds(50)) ||
+        !can_acquire_from_other_thread(block_manager, std::chrono::milliseconds(50))) {
+        std::cerr << "mutexes were not released when BlockManagerMutexAcquire exited scope!\n";
+        return 1;
+    }
+
+    // 6. Single-lock mode (state_manager == nullptr).
+    {
+        std::shared_ptr<BlockManager> null_state;
+        BlockManagerMutexAcquire guard(block_manager, null_state);
+        if (can_acquire_from_other_thread(block_manager, std::chrono::milliseconds(20))) {
+            std::cerr << "block_manager was not locked in single-lock mode!\n";
+            return 1;
+        }
+    }
+    if (!can_acquire_from_other_thread(block_manager, std::chrono::milliseconds(50))) {
+        std::cerr << "block_manager was not released after single-lock scope exit!\n";
+        return 1;
+    }
+
+    // 7. BlockManager::reset() exception safety: throwing inside blocks.reset() must release the lock.
+    auto allocated = block_manager->allocate_nolock(1);
+    bool reset_threw = false;
+    try {
+        block_manager->reset();
+    } catch (const std::runtime_error &) {
+        reset_threw = true;
+    }
+    if (!reset_threw) {
+        std::cerr << "expected BlockManager::reset() to throw while blocks are allocated\n";
+        return 1;
+    }
+    if (!can_acquire_from_other_thread(block_manager, std::chrono::milliseconds(50))) {
+        std::cerr << "BlockManager::reset() leaked mutex on exception!\n";
+        return 1;
+    }
+    block_manager->free_blocks(allocated);
+    block_manager->reset();
+
+    // 8. Manual lock()/unlock() compatibility for Python bindings.
+    block_manager->lock();
+    if (can_acquire_from_other_thread(block_manager, std::chrono::milliseconds(20))) {
+        std::cerr << "BlockManager::lock() did not hold mutex!\n";
         return 1;
     }
     block_manager->unlock();
-
-    // 3. Rollback quando block_manager e nulo: state_manager deve ser liberado sem vazamento.
-    bool null_bm_threw = false;
-    try {
-        BlockManagerMutexAcquire guard(null_manager, state_manager);
-        (void)guard;
-    } catch (const std::runtime_error &) {
-        null_bm_threw = true;
-    }
-    if (!null_bm_threw || state_manager->unlock_nothrow() != EPERM) {
-        std::cerr << "Esperava excecao e liberacao de state_manager quando block_manager e nulo\n";
+    if (!can_acquire_from_other_thread(block_manager, std::chrono::milliseconds(50))) {
+        std::cerr << "BlockManager::unlock() did not release mutex!\n";
         return 1;
     }
-
-    // 4. Destrutor noexcept quando pthread_mutex_unlock retorna erro (EPERM):
-    //    Desbloquear manualmente antes do fim do escopo forca pthread_mutex_unlock a retornar EPERM
-    //    no destrutor. Antes da correcao isso disparava TORCH_CHECK -> std::terminate().
-    {
-        BlockManagerMutexAcquire guard(block_manager, state_manager);
-        block_manager->unlock();
-        state_manager->unlock();
-    }
-
-    // Confirma que ambos os mutexes permanecem utilizaveis apos o destrutor noexcept registrar o erro.
-    {
-        BlockManagerMutexAcquire guard_after(block_manager, state_manager);
-        (void)guard_after;
-    }
-
     return 0;
 }
 """
 
 
-def test_block_manager_mutex_acquire_exception_safety(tmp_path: Path) -> None:
-    """Compila `lockable.hpp` e `block_manager.hpp` reais com ASan/UBSan e valida exception safety.
+def test_block_manager_timed_mutex_raii_rollback(tmp_path: Path) -> None:
+    """Compila e executa `lockable.hpp` e `block_manager.hpp` reais com ASan/UBSan validando `std::timed_mutex` e rollback RAII.
 
-    Valida rollback de `state_manager` quando o 2o lock (`block_manager->lock()`) falha com excecao,
-    destrutor `~BlockManagerMutexAcquire() noexcept` sob erro de `pthread_mutex_unlock` (`EPERM`)
-    sem `std::terminate()`, e remocao de `abort()` em `Lockable::lock_()`.
+    Falha imediatamente se `Lockable` reintroduzir `pthread_mutex_t`/`clock_gettime`/`abort()` ou se
+    `BlockManagerMutexAcquire` vazar `state_manager` em exceção no construtor ou perder destrutor `noexcept`.
     """
+    lockable_src = (_CSRC_DIR / "utils" / "lockable.hpp").read_text(encoding="utf-8")
+    assert "std::timed_mutex" in lockable_src
+    assert "std::unique_lock<std::timed_mutex>" in lockable_src
+    assert "try_lock_for" in lockable_src
+    for forbidden in (
+        "pthread_mutex_t",
+        "PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP",
+        "pthread_mutex_clocklock",
+        "clock_gettime",
+        "abort(",
+    ):
+        assert forbidden not in lockable_src, f"Símbolo legado proibido encontrado em lockable.hpp: {forbidden}"
     compiler = _find_cxx_compiler()
     stub_inc = tmp_path / "stubs"
     (stub_inc / "torch").mkdir(parents=True)
     (stub_inc / "pybind11").mkdir(parents=True)
 
     (stub_inc / "torch" / "extension.h").write_text(_ENGINE_TORCH_EXTENSION_H, encoding="utf-8")
+    (stub_inc / "torch" / "torch.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
     (stub_inc / "pybind11" / "pybind11.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
     (stub_inc / "pybind11" / "numpy.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
 
-    harness = tmp_path / "block_manager_exception_safety_harness.cpp"
-    harness.write_text(_BLOCK_MANAGER_EXCEPTION_SAFETY_HARNESS_CPP, encoding="utf-8")
-    binary = tmp_path / "block_manager_exception_safety_harness"
+    harness = tmp_path / "lockable_raii_harness.cpp"
+    harness.write_text(_LOCKABLE_RAII_HARNESS_CPP, encoding="utf-8")
+    binary = tmp_path / "lockable_raii_harness"
 
     cmd = [
         compiler,
@@ -4401,14 +4521,9 @@ def test_block_manager_mutex_acquire_exception_safety(tmp_path: Path) -> None:
     assert res_compile.returncode == 0, f"Falha ao compilar lockable.hpp/block_manager.hpp com ASan/UBSan:\n{res_compile.stderr}"
 
     res_run = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
-    assert res_run.returncode == 0, f"Harness BlockManagerMutexAcquire falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"
-    assert "BlockManagerMutexAcquire destructor failed to unlock block_manager" in res_run.stderr
-    assert "BlockManagerMutexAcquire destructor failed to unlock state_manager" in res_run.stderr
-
-    lockable_src = (_CSRC_DIR / "utils" / "lockable.hpp").read_text(encoding="utf-8")
-    assert "abort()" not in lockable_src
-    assert "TORCH_CHECK(clock_gettime(" in lockable_src
-    assert "int unlock_nothrow_() noexcept" in lockable_src
+    assert res_run.returncode == 0, (
+        f"Harness lockable/BlockManagerMutexAcquire falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"
+    )
 
 
 _SCHEDULER_OUTPUTS_CAPSULE_HARNESS_CPP = r"""
@@ -5777,3 +5892,409 @@ def test_sequence_and_process_output_fail_closed(tmp_path: Path) -> None:
     assert res_run.returncode == 0, (
         f"Harness sequence/process_output/pybind_sequence (ASan+UBSan) falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"
     )
+
+
+_FLOPS_TORCH_EXTENSION_H = r"""
+#pragma once
+
+#include <cstdint>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace deepinfer_flops_stub {
+
+template <typename... Args>
+inline std::string format_check_msg(Args &&...args) {
+    std::ostringstream oss;
+    (oss << ... << std::forward<Args>(args));
+    return oss.str();
+}
+
+} // namespace deepinfer_flops_stub
+
+#define TORCH_CHECK(cond, ...)                                                                     \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            throw std::runtime_error(::deepinfer_flops_stub::format_check_msg(__VA_ARGS__));       \
+        }                                                                                          \
+    } while (0)
+
+#define TORCH_CHECK_GT(a, b) TORCH_CHECK((a) > (b), "FAIL_CLOSED: TORCH_CHECK_GT failed: ", (a), " <= ", (b))
+
+namespace pybind11 {
+
+struct dict;
+
+struct object {
+    bool none_ = false;
+    std::unordered_map<std::string, int> int_attrs_;
+    std::unordered_map<std::string, bool> bool_attrs_;
+    std::unordered_map<std::string, std::vector<int>> vec_int_attrs_;
+    std::unordered_map<std::string, std::vector<bool>> vec_bool_attrs_;
+    std::unordered_map<std::string, object> obj_attrs_;
+
+    int scalar_int_ = 0;
+    bool scalar_bool_ = false;
+    std::vector<int> vec_int_val_;
+    std::vector<bool> vec_bool_val_;
+    bool is_dict_ = false;
+
+    object() = default;
+    explicit object(bool is_none) : none_(is_none) {}
+
+    bool is_none() const { return none_; }
+
+    object attr(const char *name) const {
+        std::string key(name);
+        if (auto it = obj_attrs_.find(key); it != obj_attrs_.end()) {
+            return it->second;
+        }
+        object res(false);
+        if (auto it = int_attrs_.find(key); it != int_attrs_.end()) {
+            res.scalar_int_ = it->second;
+            return res;
+        }
+        if (auto it = bool_attrs_.find(key); it != bool_attrs_.end()) {
+            res.scalar_bool_ = it->second;
+            return res;
+        }
+        if (auto it = vec_int_attrs_.find(key); it != vec_int_attrs_.end()) {
+            res.vec_int_val_ = it->second;
+            return res;
+        }
+        if (auto it = vec_bool_attrs_.find(key); it != vec_bool_attrs_.end()) {
+            res.vec_bool_val_ = it->second;
+            return res;
+        }
+        throw std::runtime_error("missing attribute in stub: " + key);
+    }
+
+    template <typename T>
+    T cast() const;
+};
+
+struct dict : object {
+    std::unordered_map<std::string, object> entries_;
+
+    dict() : object(false) { is_dict_ = true; }
+
+    bool empty() const { return entries_.empty(); }
+
+    object operator[](const char *key) const {
+        auto it = entries_.find(key);
+        if (it == entries_.end()) {
+            throw std::runtime_error(std::string("missing dict key in stub: ") + key);
+        }
+        return it->second;
+    }
+};
+
+template <typename T>
+inline T object::cast() const {
+    if constexpr (std::is_same_v<T, int>) {
+        return scalar_int_;
+    } else if constexpr (std::is_same_v<T, bool>) {
+        return scalar_bool_;
+    } else if constexpr (std::is_same_v<T, std::vector<int>>) {
+        return vec_int_val_;
+    } else if constexpr (std::is_same_v<T, std::vector<bool>>) {
+        return vec_bool_val_;
+    } else if constexpr (std::is_same_v<T, dict>) {
+        dict d;
+        for (const auto &[k, v] : vec_int_attrs_) {
+            object item(false);
+            item.vec_int_val_ = v;
+            d.entries_[k] = std::move(item);
+        }
+        return d;
+    } else {
+        return T{};
+    }
+}
+
+inline object none() { return object(true); }
+
+} // namespace pybind11
+
+namespace py = pybind11;
+"""
+
+_FLOPS_HARNESS_CPP = r"""
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "engine/flops_estimator.hpp"
+
+static py::object make_valid_metadata(int n_layer = 2, int n_prefill_layer = 1) {
+    py::object shared(false);
+    shared.vec_int_attrs_["index_candidate_blocks"] = std::vector<int>{4, 0};
+    shared.vec_int_attrs_["index_candidate_block_size"] = std::vector<int>{2, 0};
+    shared.vec_bool_attrs_["is_kv_source_list"] = std::vector<bool>{true, true};
+    shared.vec_bool_attrs_["is_index_source_list"] = std::vector<bool>{true, false};
+    shared.vec_bool_attrs_["is_index_k_source_list"] = std::vector<bool>{true, false};
+
+    py::object engram(false);
+    engram.vec_int_attrs_["n_embed_per_ngram"] = std::vector<int>{16, 16};
+    engram.vec_int_attrs_["engram_layer_ids"] = std::vector<int>{0};
+
+    py::object meta(false);
+    meta.int_attrs_["n_layer"] = n_layer;
+    meta.int_attrs_["n_prefill_layer"] = n_prefill_layer;
+    meta.int_attrs_["n_embed"] = 64;
+    meta.int_attrs_["vocab_size"] = 256;
+    meta.bool_attrs_["fp8_mlp"] = true;
+    meta.int_attrs_["moe_intermediate_size"] = 128;
+    meta.int_attrs_["moe_top_k"] = 2;
+    meta.int_attrs_["n_shared_experts"] = 1;
+    meta.int_attrs_["n_routed_experts"] = 4;
+    meta.bool_attrs_["hc_enabled"] = true;
+    meta.int_attrs_["hc_mult"] = 2;
+    meta.bool_attrs_["hc_shifted"] = false;
+    meta.bool_attrs_["engram_fp8_proj"] = true;
+    meta.int_attrs_["n_head"] = 4;
+    meta.int_attrs_["q_lora_rank"] = 32;
+    meta.int_attrs_["q_head_dim"] = 16;
+    meta.int_attrs_["o_head_dim"] = 16;
+    meta.int_attrs_["n_wv_group"] = 4;
+    meta.bool_attrs_["fp8_attn"] = true;
+    meta.bool_attrs_["indexer_use_fp4"] = false;
+    meta.int_attrs_["window_size"] = 8;
+
+    meta.vec_int_attrs_["kv_compress_ratio_list"] = std::vector<int>{2, 4};
+    meta.vec_int_attrs_["topk_tokens"] = std::vector<int>{16, 0};
+    meta.vec_int_attrs_["index_attn_num_heads"] = std::vector<int>{2, 2};
+    meta.vec_int_attrs_["index_attn_head_dim"] = std::vector<int>{8, 8};
+    meta.vec_bool_attrs_["has_packed_kv_list"] = std::vector<bool>{true, true};
+    meta.vec_bool_attrs_["use_swa_list"] = std::vector<bool>{true, true};
+    meta.vec_bool_attrs_["indexer_use_kproj_list"] = std::vector<bool>{true, false};
+
+    meta.obj_attrs_["shared_layer_metadata"] = shared;
+    meta.obj_attrs_["engram_cfg"] = engram;
+    return meta;
+}
+
+static void expect_fail_closed(const std::string &label, const std::function<void()> &fn) {
+    bool threw = false;
+    std::string msg;
+    try {
+        fn();
+    } catch (const std::runtime_error &e) {
+        threw = true;
+        msg = e.what();
+    }
+    if (!threw) {
+        std::cerr << "EXPECTED FAIL_CLOSED exception for " << label << " but succeeded\n";
+        std::exit(1);
+    }
+    if (msg.find("FAIL_CLOSED") == std::string::npos) {
+        std::cerr << "EXPECTED FAIL_CLOSED prefix for " << label << ", got: " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+int main() {
+    // 1. None metadata / shared_layer_metadata.
+    expect_fail_closed("metadata is None", [] { FlopsEstimator est(py::none()); (void)est; });
+    {
+        auto m = make_valid_metadata();
+        m.obj_attrs_["shared_layer_metadata"] = py::none();
+        expect_fail_closed("shared_layer_metadata is None", [&] { FlopsEstimator est(m); (void)est; });
+    }
+
+    // 2. Layer bounds: n_layer < 0, n_prefill_layer < 0, n_prefill_layer > n_layer.
+    {
+        auto m = make_valid_metadata(-1, 0);
+        expect_fail_closed("n_layer < 0", [&] { FlopsEstimator est(m); (void)est; });
+    }
+    {
+        auto m = make_valid_metadata(2, -1);
+        expect_fail_closed("n_prefill_layer < 0", [&] { FlopsEstimator est(m); (void)est; });
+    }
+    {
+        auto m = make_valid_metadata(2, 3);
+        expect_fail_closed("n_prefill_layer > n_layer", [&] { FlopsEstimator est(m); (void)est; });
+    }
+
+    // 3. Every one of the 12 per-layer metadata vectors shorter than n_layer must fail closed without OOB.
+    const std::vector<std::string> meta_int_vecs = {
+        "kv_compress_ratio_list", "topk_tokens", "index_attn_num_heads", "index_attn_head_dim"};
+    for (const auto &key : meta_int_vecs) {
+        auto m = make_valid_metadata(2, 1);
+        m.vec_int_attrs_[key].resize(1);
+        expect_fail_closed("short metadata." + key, [&] { FlopsEstimator est(m); (void)est; });
+    }
+
+    const std::vector<std::string> meta_bool_vecs = {
+        "has_packed_kv_list", "use_swa_list", "indexer_use_kproj_list"};
+    for (const auto &key : meta_bool_vecs) {
+        auto m = make_valid_metadata(2, 1);
+        m.vec_bool_attrs_[key].resize(1);
+        expect_fail_closed("short metadata." + key, [&] { FlopsEstimator est(m); (void)est; });
+    }
+
+    const std::vector<std::string> shared_int_vecs = {
+        "index_candidate_blocks", "index_candidate_block_size"};
+    for (const auto &key : shared_int_vecs) {
+        auto m = make_valid_metadata(2, 1);
+        m.obj_attrs_["shared_layer_metadata"].vec_int_attrs_[key].resize(1);
+        expect_fail_closed("short shared_layer_metadata." + key, [&] { FlopsEstimator est(m); (void)est; });
+    }
+
+    const std::vector<std::string> shared_bool_vecs = {
+        "is_kv_source_list", "is_index_source_list", "is_index_k_source_list"};
+    for (const auto &key : shared_bool_vecs) {
+        auto m = make_valid_metadata(2, 1);
+        m.obj_attrs_["shared_layer_metadata"].vec_bool_attrs_[key].resize(1);
+        expect_fail_closed("short shared_layer_metadata." + key, [&] { FlopsEstimator est(m); (void)est; });
+    }
+
+    // 4. ratio <= 0 when packed[i] is true.
+    for (int bad_ratio : {0, -2}) {
+        auto m = make_valid_metadata(2, 1);
+        m.vec_int_attrs_["kv_compress_ratio_list"][0] = bad_ratio;
+        expect_fail_closed("packed ratio=" + std::to_string(bad_ratio), [&] { FlopsEstimator est(m); (void)est; });
+    }
+
+    // 5. ratio == 0 with local_index == true (packed[i] == false):
+    //    (a) kproj_coefs[ratio] path, (b) candidate_blocks > 0 path, (c) uncapped local_index path.
+    {
+        auto m = make_valid_metadata(2, 1);
+        m.vec_bool_attrs_["has_packed_kv_list"][0] = false;
+        expect_fail_closed("local_index with packed=false (kproj+candidate_blocks)", [&] {
+            FlopsEstimator est(m);
+            (void)est.calc_flops(4, 12, true, 12, 0);
+        });
+    }
+    {
+        auto m = make_valid_metadata(2, 1);
+        m.vec_bool_attrs_["has_packed_kv_list"][0] = false;
+        m.obj_attrs_["shared_layer_metadata"].vec_bool_attrs_["is_index_k_source_list"][0] = false;
+        expect_fail_closed("local_index with packed=false (candidate_blocks)", [&] {
+            FlopsEstimator est(m);
+            (void)est.calc_flops(4, 12, true, 12, 0);
+        });
+    }
+    {
+        auto m = make_valid_metadata(2, 1);
+        m.vec_bool_attrs_["has_packed_kv_list"][0] = false;
+        m.obj_attrs_["shared_layer_metadata"].vec_bool_attrs_["is_index_k_source_list"][0] = false;
+        m.obj_attrs_["shared_layer_metadata"].vec_int_attrs_["index_candidate_blocks"][0] = 0;
+        m.obj_attrs_["shared_layer_metadata"].vec_int_attrs_["index_candidate_block_size"][0] = 0;
+        expect_fail_closed("local_index with packed=false (uncapped add_pairs)", [&] {
+            FlopsEstimator est(m);
+            (void)est.calc_flops(4, 12, true, 12, 0);
+        });
+    }
+
+    // 6. candidate_sizes[i] <= 0 when candidate_blocks[i] > 0 (both local_index true and false).
+    for (int bad_size : {0, -4}) {
+        auto m = make_valid_metadata(2, 1);
+        m.obj_attrs_["shared_layer_metadata"].vec_int_attrs_["index_candidate_block_size"][0] = bad_size;
+        expect_fail_closed("local_index candidate_size=" + std::to_string(bad_size), [&] {
+            FlopsEstimator est(m);
+            (void)est.calc_flops(4, 12, true, 12, 0);
+        });
+
+        auto m2 = make_valid_metadata(2, 1);
+        m2.obj_attrs_["shared_layer_metadata"].vec_int_attrs_["index_candidate_blocks"][1] = 2;
+        m2.obj_attrs_["shared_layer_metadata"].vec_int_attrs_["index_candidate_block_size"][1] = bad_size;
+        expect_fail_closed("non-local_index candidate_size=" + std::to_string(bad_size), [&] {
+            FlopsEstimator est(m2);
+            (void)est;
+        });
+    }
+
+    // 7. Positive controls: valid 2-layer metadata across off/mask/compact and prefill/decode, plus n_layer == 0.
+    {
+        auto m = make_valid_metadata(2, 1);
+        FlopsEstimator est_off(m, "off", 2);
+        FlopsEstimator est_mask(m, "mask", 2);
+        FlopsEstimator est_compact(m, "compact", 2);
+
+        const auto [attn_off, total_off] = est_off.calc_flops(4, 12, true, 12, 0);
+        const auto [attn_mask, total_mask] = est_mask.calc_flops(4, 12, true, 12, 0);
+        const auto [attn_compact, total_compact] = est_compact.calc_flops(4, 12, true, 12, 0);
+        const auto [attn_dec, total_dec] = est_compact.calc_flops(2, 14, false, 14, 0);
+
+        if (attn_off <= 0 || total_off <= attn_off) {
+            std::cerr << "positive prefill off returned invalid FLOPs\n";
+            return 1;
+        }
+        if (attn_mask <= 0 || total_mask <= attn_mask || attn_mask > attn_off) {
+            std::cerr << "positive prefill mask returned invalid FLOPs\n";
+            return 1;
+        }
+        if (attn_compact <= 0 || total_compact <= attn_compact || total_compact > total_off) {
+            std::cerr << "positive prefill compact returned invalid FLOPs\n";
+            return 1;
+        }
+        if (attn_dec <= 0 || total_dec <= attn_dec) {
+            std::cerr << "positive decode returned invalid FLOPs\n";
+            return 1;
+        }
+    }
+    {
+        auto m_zero = make_valid_metadata(0, 0);
+        FlopsEstimator est_zero(m_zero, "off", 0);
+        const auto [attn_z, total_z] = est_zero.calc_flops(1, 1, true, 1, 0);
+        if (attn_z != 0 || total_z <= 0) {
+            std::cerr << "positive n_layer=0 returned unexpected FLOPs\n";
+            return 1;
+        }
+    }
+
+    return 0;
+}
+"""
+
+
+def test_flops_estimator_metadata_bounds_and_zero_ratio(tmp_path: Path) -> None:
+    """Compila `csrc/engine/flops_estimator.hpp` real com `-fsanitize=address,undefined`.
+
+    Valida rejeição fail-closed para vetor mais curto que `n_layer`, `n_prefill_layer > n_layer`,
+    `ratio == 0` com `local_index == true`, `candidate_sizes[i] == 0` e controle positivo.
+    """
+    compiler = _find_cxx_compiler()
+    stub_inc = tmp_path / "stubs"
+    (stub_inc / "torch").mkdir(parents=True)
+    (stub_inc / "pybind11").mkdir(parents=True)
+
+    (stub_inc / "torch" / "extension.h").write_text(_FLOPS_TORCH_EXTENSION_H, encoding="utf-8")
+    (stub_inc / "pybind11" / "pybind11.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
+
+    harness = tmp_path / "flops_estimator_harness.cpp"
+    harness.write_text(_FLOPS_HARNESS_CPP, encoding="utf-8")
+    binary = tmp_path / "flops_estimator_harness"
+
+    cmd = [
+        compiler,
+        "-std=c++20",
+        "-O1",
+        "-g",
+        "-fsanitize=address,undefined",
+        "-fno-omit-frame-pointer",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-I",
+        str(stub_inc),
+        "-I",
+        str(_CSRC_DIR),
+        str(harness),
+        "-o",
+        str(binary),
+    ]
+    res_compile = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert res_compile.returncode == 0, f"Falha ao compilar flops_estimator.hpp com ASAN/UBSAN:\n{res_compile.stderr}"
+
+    res_run = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
+    assert res_run.returncode == 0, f"Harness FlopsEstimator ASAN/UBSAN falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"

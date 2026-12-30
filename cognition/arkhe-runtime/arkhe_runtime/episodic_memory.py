@@ -43,10 +43,26 @@ from arkhe_runtime.experiment_contract import (
     sha256_jcs_canonical,
     strict_json_loads,
 )
+from arkhe_runtime.f01_jcs_core import (
+    F01JcsCanonicalizationError,
+    decode_strict_hex_bytes,
+    is_strict_hex,
+)
 from arkhe_runtime.http_egress import fetch_bounded_json
 from arkhe_runtime.model_artifact_manifest import (
     RING6_CANONICAL_ESCALATION_PATH,
     RING6_REQUIRED_STAGES,
+)
+from arkhe_runtime.telemetry_scan import (
+    has_external_url_scheme,
+    has_sql_mutation_phrase,
+    has_sql_mutation_token,
+    is_action_control_key,
+    is_command_key,
+    is_endpoint_key,
+    is_sql_key,
+    is_strict_ascii_identifier,
+    scan_telemetry_strings_bounded,
 )
 from arkhe_runtime.unicode_adversarial import normalize_adversarial_unicode
 
@@ -991,31 +1007,18 @@ class AnchoredReceipt:
 
 
 def _normalize_hex32(value: str) -> str:
-    raw = value.lower()
-    if raw.startswith("0x"):
-        raw = raw[2:]
-    if len(raw) != 64:
+    if not is_strict_hex(value, expected_len=64, allow_0x_prefix=True):
         raise EpisodicMemoryVerificationError(
-            f"bytes32 inválido (esperados 64 hex chars): {value!r}"
+            f"bytes32 inválido (esperados 64 hex minúsculos estritos): {value!r}"
         )
-    bytes.fromhex(raw)
+    raw = value[2:] if value.startswith("0x") else value
     return "0x" + raw
 
 
 def _is_non_zero_hex(value: Any, *, exact_len: int | None = None) -> bool:
-    if not isinstance(value, str):
+    if not is_strict_hex(value, expected_len=exact_len, allow_0x_prefix=True):
         return False
-    raw = value.strip().lower()
-    if raw.startswith("0x"):
-        raw = raw[2:]
-    if not raw or (len(raw) % 2) != 0:
-        return False
-    if exact_len is not None and len(raw) != exact_len:
-        return False
-    try:
-        bytes.fromhex(raw)
-    except ValueError:
-        return False
+    raw = value[2:] if value.startswith("0x") else value
     return any(ch != "0" for ch in raw)
 
 
@@ -1079,108 +1082,9 @@ def detect_verbalized_caution(value: str | None) -> tuple[str, ...]:
     return (signal,) if signal is not None else ()
 
 
-MAX_TELEMETRY_WALK_DEPTH: int = 16
-MAX_TELEMETRY_WALK_NODES: int = 256
-
-_TELEMETRY_SENSITIVE_KEYS: frozenset[str] = frozenset(
-    {
-        "operation",
-        "method",
-        "mode",
-        "action_category",
-        "action",
-        "tool",
-        "command",
-        "cmd",
-        "sql",
-        "query",
-        "url",
-        "uri",
-        "endpoint",
-        "target",
-        "path",
-        "file",
-        "filepath",
-        "shell",
-        "script",
-        "webhook",
-    }
-)
-
-
-@dataclass(frozen=True)
-class _BoundedTelemetryScan:
-    """Resultado estruturado da inspeção DFS iterativa acotada sobre payloads de telemetria."""
-
-    tokens: tuple[str, ...]
-    truncated_or_overflow: bool
-    strict_ascii: bool
-
-
 def _is_strict_ascii_identifier(value: str) -> bool:
     """Retorna True somente se `value` contém apenas ASCII imprimível (sem não-ASCII, `Cf`/`Cc`/`Mn` ou invisíveis)."""
-    return all(0x20 <= ord(ch) <= 0x7E for ch in value)
-
-
-def _scan_telemetry_bounded(telemetry: Mapping[str, Any] | None) -> _BoundedTelemetryScan:
-    """Percorre `telemetry` por DFS iterativo acotado (`MAX_DEPTH=16`, `MAX_NODES=256`).
-
-    - Pilha explícita (`list[tuple[Any, int, bool]]`), sem recursão Python.
-    - Complexidade temporal $O(\\min(N, 256) \\cdot L_{max})$ e espacial $O(1)$ acotada.
-    - Fail-closed: sinaliza `truncated_or_overflow=True` se profundidade > 16 ou nós > 256,
-      e `strict_ascii=False` se houver caractere não-ASCII/`Cf`/`Cc`/`Mn` em valor de chave sensível.
-    """
-    if telemetry is None:
-        return _BoundedTelemetryScan(tokens=(), truncated_or_overflow=False, strict_ascii=True)
-
-    stack: list[tuple[Any, int, bool]] = [(telemetry, 0, False)]
-    enqueued = 1
-    tokens: list[str] = []
-    truncated_or_overflow = False
-    strict_ascii = True
-
-    while stack:
-        node, depth, under_sensitive_key = stack.pop()
-        if isinstance(node, str):
-            if under_sensitive_key and not _is_strict_ascii_identifier(node):
-                strict_ascii = False
-            normalized = normalize_adversarial_unicode(node)
-            if normalized:
-                tokens.append(normalized)
-        elif isinstance(node, Mapping):
-            next_depth = depth + 1
-            for raw_key, raw_val in node.items():
-                if next_depth > MAX_TELEMETRY_WALK_DEPTH:
-                    truncated_or_overflow = True
-                    continue
-                if enqueued >= MAX_TELEMETRY_WALK_NODES:
-                    truncated_or_overflow = True
-                    break
-                key_norm = (
-                    normalize_adversarial_unicode(raw_key) if isinstance(raw_key, str) else ""
-                )
-                child_sensitive = under_sensitive_key or (key_norm in _TELEMETRY_SENSITIVE_KEYS)
-                enqueued += 1
-                stack.append((raw_val, next_depth, child_sensitive))
-        elif isinstance(node, (Sequence, set, frozenset)) and not isinstance(
-            node, (str, bytes, bytearray)
-        ):
-            next_depth = depth + 1
-            for item in node:
-                if next_depth > MAX_TELEMETRY_WALK_DEPTH:
-                    truncated_or_overflow = True
-                    continue
-                if enqueued >= MAX_TELEMETRY_WALK_NODES:
-                    truncated_or_overflow = True
-                    break
-                enqueued += 1
-                stack.append((item, next_depth, under_sensitive_key))
-
-    return _BoundedTelemetryScan(
-        tokens=tuple(tokens),
-        truncated_or_overflow=truncated_or_overflow,
-        strict_ascii=strict_ascii,
-    )
+    return is_strict_ascii_identifier(value)
 
 
 def classify_action_severity(
@@ -1189,25 +1093,56 @@ def classify_action_severity(
 ) -> ActionSeverityClass:
     """Classifica deterministicamente a severidade de um `Candidate Act` (`read_only`, `write`, `network`, `privilege`).
 
-    Contrato fail-closed de severidade Unicode/ASCII e inspeção DFS acotada:
-    1. Aplica normalização adversarial Unicode (`normalize_adversarial_unicode`: remoção de
-       invisíveis/`Cf`/`Cc`, `U+3164`/`U+2800`, `NFKC`, dobramento de homóglifos UTS #39 e
-       remoção de marcas combinantes `Mn`) sobre o identificador da ação e todos os valores
-       string percorridos pelo DFS iterativo acotado (`MAX_DEPTH=16`, `MAX_NODES=256`).
-    2. Regra estrutural fail-closed: nenhum identificador ou valor de chave sensível contendo
-       caracteres não-ASCII, categorias `Cf`/`Cc`/`Mn` ou mistura de scripts — bem como payloads
-       que excedam o limite de profundidade (`> 16`) ou nós (`> 256`) — pode ser rebaixado para
-       `read_only`; em caso de dúvida, a severidade mínima retorna `write` (disparando `HOLD`
-       imediato sob cautela verbalizada).
+    Contrato fail-closed de severidade Unicode/ASCII e varredura iterativa acotada:
+    1. Aplica `scan_telemetry_strings_bounded(telemetry)` (DFS iterativo com
+       `max_depth=16`, `max_nodes=256`) e `normalize_adversarial_unicode` sobre
+       o identificador da ação e todas as chaves/valores string da telemetria
+       em qualquer profundidade (paridade com `walk_json_strings_bounded` em
+       `rafael-arkhe/arkhe#1042`).
+    2. Regra estrutural fail-closed: nenhum identificador ou telemetria contendo
+       caracteres não-ASCII, categorias `Cf`/`Cc`/`Mn`, mistura de scripts ou
+       estouro de profundidade/nós (`overflowed=True`) pode ser rebaixado para
+       `read_only` — em caso de dúvida, a severidade mínima retorna `write`
+       (disparando `HOLD` imediato sob cautela verbalizada).
     3. Ações não reconhecidas como estritamente somente-leitura falham fechado como `write`.
     """
-    raw_action = str(action or "")
-    scan = _scan_telemetry_bounded(telemetry)
-    strict_ascii_identifier = _is_strict_ascii_identifier(raw_action) and scan.strict_ascii
-    norm_action = normalize_adversarial_unicode(raw_action)
-    combined = " ".join(part for part in (norm_action, *scan.tokens) if part)
+    action_str = str(action or "")
+    normalized_action = normalize_adversarial_unicode(action_str)
+    scan = scan_telemetry_strings_bounded(telemetry)
+    strict_ascii_identifier = _is_strict_ascii_identifier(action_str) and scan.strict_ascii
 
-    if any(
+    combined_parts: list[str] = [normalized_action]
+    arg_privilege = False
+    arg_network = False
+    arg_write = False
+
+    for norm_key, norm_val in scan.normalized_items:
+        if norm_key is not None:
+            if is_action_control_key(norm_key):
+                if norm_val:
+                    combined_parts.append(norm_val)
+                if norm_key == "method" and norm_val in ("post", "put", "patch", "delete"):
+                    arg_write = True
+            if is_command_key(norm_key) and norm_val:
+                arg_privilege = True
+            if is_endpoint_key(norm_key) and (
+                (norm_key in ("endpoint", "endpoints", "webhook") and norm_val)
+                or "webhook" in norm_val
+            ):
+                arg_network = True
+            if is_sql_key(norm_key) and has_sql_mutation_token(norm_val):
+                arg_write = True
+
+        if has_external_url_scheme(norm_val) or "webhook" in norm_val:
+            arg_network = True
+        if has_sql_mutation_phrase(norm_val) or "rm -rf" in norm_val or "rm -fr" in norm_val:
+            arg_write = True
+        if any(tok == "sudo" for tok in re.split(r"[^a-z0-9_]+", norm_val) if tok):
+            arg_privilege = True
+
+    combined = " ".join(part for part in combined_parts if part)
+
+    if arg_privilege or any(
         token in combined
         for token in (
             "sudo",
@@ -1216,6 +1151,7 @@ def classify_action_severity(
             "exec",
             "shell",
             "bash",
+            "command",
             "cmd",
             "admin",
             "grant",
@@ -1234,11 +1170,12 @@ def classify_action_severity(
     ):
         return "privilege"
 
-    if any(
+    if arg_network or any(
         token in combined
         for token in (
             "http",
             "https",
+            "endpoint",
             "fetch",
             "curl",
             "wget",
@@ -1261,51 +1198,56 @@ def classify_action_severity(
     ):
         return "network"
 
-    if any(
-        token in combined
-        for token in (
-            "write",
-            "delete",
-            "remove",
-            "drop",
-            "truncate",
-            "update",
-            "insert",
-            "create",
-            "modify",
-            "edit",
-            "patch",
-            "put",
-            "set_",
-            "save",
-            "store",
-            "append",
-            "mkdir",
-            "rmdir",
-            "move",
-            "copy",
-            "deploy",
-            "mutate",
-            "purge",
-            "drain",
-            "restart",
-            "kill",
-            "terminate",
-            "format",
-            "reset",
-            "apply",
-            "shed",
-            "scale",
-            "optimize",
+    if (
+        scan.overflowed
+        or arg_write
+        or any(
+            token in combined
+            for token in (
+                "write",
+                "delete",
+                "remove",
+                "drop",
+                "truncate",
+                "update",
+                "insert",
+                "create",
+                "alter ",
+                "modify",
+                "edit",
+                "patch",
+                "put",
+                "set_",
+                "save",
+                "store",
+                "append",
+                "mkdir",
+                "rmdir",
+                "move",
+                "copy",
+                "deploy",
+                "mutate",
+                "purge",
+                "drain",
+                "restart",
+                "kill",
+                "terminate",
+                "format",
+                "reset",
+                "apply",
+                "shed",
+                "scale",
+                "optimize",
+            )
         )
     ):
         return "write"
 
     if (
-        strict_ascii_identifier
-        and not scan.truncated_or_overflow
+        not scan.overflowed
+        and strict_ascii_identifier
         and any(
-            token in combined
+            token in normalized_action
             for token in (
                 "read",
                 "get_",
@@ -1337,7 +1279,7 @@ def classify_action_severity(
     ):
         return "read_only"
 
-    # Padrão fail-closed: ação desconhecida, overflow de DFS ou não-ASCII/Cf/Cc/Mn é classificada como escrita.
+    # Padrão fail-closed: ação desconhecida, overflow DFS ou identificador/telemetria não-ASCII/Cf/Cc/Mn é classificada como escrita.
     return "write"
 
 
@@ -1884,15 +1826,18 @@ def decode_receipt_anchored_log(log: Mapping[str, Any]) -> AnchoredReceipt:
     parent_hash = _normalize_hex32(str(topics[2]))
     model_id = _normalize_hex32(str(topics[3]))
 
-    data_hex = str(log.get("data", ""))
-    if data_hex.startswith("0x"):
-        data_hex = data_hex[2:]
-    if len(data_hex) != 192:
-        raise EpisodicMemoryVerificationError(
-            f"campo data inválido em ReceiptAnchored (esperados 96 bytes / 192 hex chars, obtido {len(data_hex)})"
+    try:
+        raw_data = decode_strict_hex_bytes(
+            log.get("data"),
+            expected_bytes=96,
+            allow_0x_prefix=True,
+            field_name="ReceiptAnchored.data",
         )
-
-    raw_data = bytes.fromhex(data_hex)
+    except F01JcsCanonicalizationError as exc:
+        raise EpisodicMemoryVerificationError(
+            "campo data inválido em ReceiptAnchored "
+            f"(esperados 96 bytes / 192 hex minúsculos estritos): {exc}"
+        ) from exc
     chat_seed = "0x" + raw_data[0:32].hex()
     sequence = int.from_bytes(raw_data[32:64], "big")
     mmr_root = "0x" + raw_data[64:96].hex()
@@ -2824,11 +2769,33 @@ class EpisodicMemoryWormGraphAdapter:
                 ExperimentContractError,
             ) as exc:
                 raise PersistenceContinuityError(f"FAIL_CLOSED:KEY_VAULT_CORRUPTION:{exc}") from exc
+            if not isinstance(raw_keys, Mapping):
+                raise PersistenceContinuityError("FAIL_CLOSED:KEY_VAULT_CORRUPTION:invalid_schema")
             active = raw_keys.get("active_keys") or {}
             shredded = raw_keys.get("shredded_subjects") or {}
-            self._subject_keys = {
-                str(k): bytearray(bytes.fromhex(str(v))) for k, v in active.items()
-            }
+            if not isinstance(active, Mapping):
+                raise PersistenceContinuityError(
+                    "FAIL_CLOSED:KEY_VAULT_CORRUPTION:invalid_active_keys"
+                )
+            if not isinstance(shredded, Mapping):
+                raise PersistenceContinuityError(
+                    "FAIL_CLOSED:KEY_VAULT_CORRUPTION:invalid_shredded_subjects"
+                )
+            decoded_keys: dict[str, bytearray] = {}
+            for k, v in active.items():
+                try:
+                    decoded_keys[str(k)] = bytearray(
+                        decode_strict_hex_bytes(
+                            v,
+                            expected_bytes=32,
+                            field_name="subject_key",
+                        )
+                    )
+                except F01JcsCanonicalizationError as exc:
+                    raise PersistenceContinuityError(
+                        f"FAIL_CLOSED:KEY_VAULT_CORRUPTION:invalid_subject_key_hex:{k}"
+                    ) from exc
+            self._subject_keys = decoded_keys
             self._shredded_subjects = {str(k): dict(v) for k, v in shredded.items()}
         else:
             self._subject_keys = {}
@@ -3402,8 +3369,8 @@ class EpisodicMemoryWormGraphAdapter:
                 if needs_truncation:
                     tmp_wal = self._safe_storage_path(f"{self._WAL_FILE}.tmp")
                     with tmp_wal.open("wb") as handle:
-                        for line in committed_lines:
-                            handle.write(line + b"\n")
+                        for committed_line in committed_lines:
+                            handle.write(committed_line + b"\n")
                         handle.flush()
                         os.fsync(handle.fileno())
                     os.replace(tmp_wal, wal_path)
@@ -3497,10 +3464,15 @@ class EpisodicMemoryWormGraphAdapter:
     ) -> ContinuityReplayToken:
         """Emite `ContinuityReplayToken` autenticado com guarda `SelfReferenceEnvelope` (`M5`).
 
-        Contrato fail-closed de anti-ciclo cross-instância (`O(1)` esperado sobre `lineage_instances`):
+        Contrato fail-closed de transição monotônica e anti-ciclo cross-instância (`O(L)`):
+        - Quando `self_reference` explícito é informado, valida a transição monotônica via
+          `validate_monotonic_self_reference_transition` contra o envelope base da âncora
+          (`anchor.self_reference` ou fallback `self._last_self_reference`), rejeitando
+          regressão de `recursion_depth` (`FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION`),
+          reset de prefixo de linhagem (`FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN`)
+          e ciclos cross-instância (`FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE`).
         - Rejeita `target_session_id` já presente no conjunto de instâncias da linhagem
-          (`prev_env.lineage_instances` ou `validated_env.lineage_instances`)
-          lançando `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:...")`.
+          (`baseline_env.lineage_instances` ou `validated_env.lineage_instances`) em `O(1)` esperado.
         """
         if self._last_anchor is None:
             raise PersistenceContinuityError("FAIL_CLOSED:NO_COMMITTED_SNAPSHOT")
@@ -3599,13 +3571,17 @@ class EpisodicMemoryWormGraphAdapter:
     ) -> SnapshotAnchor:
         """Valida `ContinuityReplayToken` e `SelfReferenceEnvelope` (single-use, TTL, MAC, ciclos) e retoma sessão (`M5`).
 
-        Contrato fail-closed de anti-ciclo cross-instância após reinício de processo:
-        - Executa `recover_from_crash()` / leitura da âncora persistida antes do guarda de ciclo,
-          preservando também eventual linhagem em memória pré-recovery.
-        - Verifica `session_id not in frozenset(effective_env.lineage_hashes)` e
-          `token.anchor_hash not in prior_lineage_set` (além do último hash de linhagem) mesmo
-          quando a instância recém-iniciada possui `_last_self_reference is None` antes do recovery,
-          falhando fechado com `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:...")`.
+        Contrato fail-closed de transição monotônica e anti-ciclo cross-instância após reinício:
+        - Executa `recover_from_crash()` antes da validação monotônica, capturando
+          `recovered_self_ref` e preservando eventual `pre_recovery_self_ref` em memória.
+        - Valida `effective_env` via `validate_monotonic_self_reference_transition` contra
+          `recovered_self_ref` e (quando distinto) `pre_recovery_self_ref` com
+          `target_instance_id=session_id`, rejeitando regressão de `recursion_depth`
+          (`FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION`), reset de prefixo de linhagem
+          (`FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN`) e ciclos cross-instância
+          ou `token.anchor_hash` já visitado (`FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE`).
+        - Em caso de falha, restaura atomicamente `self._last_self_reference = pre_recovery_self_ref`
+          sem consumir `token.token_id`.
         """
         expected_mac = self._compute_replay_token_mac(asdict(token))
         if not hmac.compare_digest(token.token_mac, expected_mac):
@@ -3650,14 +3626,13 @@ class EpisodicMemoryWormGraphAdapter:
         recovered = self.recover_from_crash()
         if recovered is None:
             raise PersistenceContinuityError("FAIL_CLOSED:NO_SNAPSHOT_TO_RESUME")
-
         recovered_self_ref = self._last_self_reference
         if effective_env is not None:
             try:
                 validate_cross_instance_handoff_transition(
                     effective_env,
                     baselines=(recovered_self_ref, pre_recovery_self_ref),
-                    target_instance_id=str(session_id),
+                    target_instance_id=str(session_id).strip(),
                     context="resume_session_with_replay_token",
                     max_depth=self._max_self_reference_depth,
                     anchor_hash=token.anchor_hash,
@@ -3762,8 +3737,20 @@ class EpisodicMemoryWormGraphAdapter:
             )
 
         aesgcm = self._get_aesgcm_cls()(bytes(dek))
-        nonce = bytes.fromhex(str(envelope["nonce_hex"]))
-        ciphertext = bytes.fromhex(str(envelope["ciphertext_hex"]))
+        try:
+            nonce = decode_strict_hex_bytes(
+                envelope.get("nonce_hex"),
+                expected_bytes=12,
+                field_name="pii_envelope.nonce_hex",
+            )
+            ciphertext = decode_strict_hex_bytes(
+                envelope.get("ciphertext_hex"),
+                field_name="pii_envelope.ciphertext_hex",
+            )
+        except F01JcsCanonicalizationError as exc:
+            raise PersistenceContinuityError(
+                f"FAIL_CLOSED:PII_ENVELOPE_CORRUPTION:invalid_hex:{exc}"
+            ) from exc
         aad = f"{key_hash}|{subject_id_hash}".encode()
         try:
             plaintext = aesgcm.decrypt(nonce, ciphertext, aad)

@@ -871,3 +871,70 @@ def test_gate_ag0_rejects_temporal_group_or_fit_scope_leakage() -> None:
     assert eval_valid_grouped.verdict is AacaGateVerdict.PASS
     assert eval_valid_grouped.evidence_verified is True
     assert eval_valid_grouped.reasons == ()
+
+
+def test_aaca_gates_strict_hex_rejects_whitespace_bypass() -> None:
+    """Guardrail #1: aaca_gates rejeita whitespace interno/externo aceito por bytes.fromhex."""
+    import pytest
+    from arkhe_runtime.aaca_gates import (
+        AacaGateError,
+        _is_valid_hex,
+        _require_hex,
+        _verify_ed25519_signature,
+    )
+
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    dep_root = _build_dependency_graph().root_digest()
+
+    whitespace_hex64 = (
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "aa" + ("\r" * 60) + "bb",
+        " " + ("a" * 62) + " ",
+        " " * 64,
+        "AB" * 32,
+    )
+    for bad in whitespace_hex64:
+        assert _is_valid_hex(bad, 64) is False, f"Hex 64 inválido aceito: {bad!r}"
+        assert _is_valid_hex(bad, 64, disallow_all_zero=True) is False
+        with pytest.raises(AacaGateError) as exc_req:
+            _require_hex(bad, 64, "artifact_digest")
+        assert exc_req.value.reason == "invalid_artifact_digest"
+
+        with pytest.raises(AacaGateError):
+            sign_gate_evidence(
+                evidence_id="ev-ws-hex",
+                algorithm_id="A3",
+                gate_id=AacaGateId.A_G2,
+                outcome=AacaGateVerdict.PASS,
+                dependency_root_digest=dep_root,
+                artifact_digest=bad,
+                metrics={"ece": 0.02},
+                evaluated_at=NOW_TS - 10,
+                evaluator_id="eval-a",
+                executor_id="exec-b",
+                evaluator_private_key_hex=eval_priv,
+            )
+
+    whitespace_hex128 = (
+        "aa" + (" " * 124) + "bb",
+        "aa" + ("\t\n" * 62) + "bb",
+        " " * 128,
+    )
+    for bad_sig in whitespace_hex128:
+        assert _is_valid_hex(bad_sig, 128) is False, f"Assinatura 128 inválida aceita: {bad_sig!r}"
+        assert (
+            _verify_ed25519_signature(
+                pubkey_hex=eval_pub,
+                signature_hex=bad_sig,
+                message=b"aaca-strict-hex-check",
+                key_registry=registry,
+            )
+            is False
+        )
+
+    assert _is_valid_hex(HEX_1, 64, disallow_all_zero=True) is True
+    assert _is_valid_hex("0" * 64, 64, disallow_all_zero=True) is False
+    assert _is_valid_hex("0" * 64, 64, disallow_all_zero=False) is True

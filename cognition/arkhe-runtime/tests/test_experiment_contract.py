@@ -4543,3 +4543,288 @@ def test_run_pretraining_steps_gradient_accumulation_equivalence_and_rank_shardi
     assert summary_r0.loss_history != summary_r1.loss_history
     assert summary_r0.rank == 0 and summary_r0.world_size == 2
     assert summary_r1.rank == 1 and summary_r1.world_size == 2
+
+
+def test_is_strict_sha256_hex_and_pretraining_digest_normalization_fail_closed() -> None:
+    """Valida is_strict_sha256_hex e _normalize_digest_hex contra whitespace, tabs/newlines e maiúsculas."""
+    from arkhe_runtime.f01_jcs_core import is_strict_sha256_hex
+    from arkhe_runtime.pretraining_pipeline import _normalize_digest_hex
+
+    valid_hex = "0123456789abcdef" * 4
+
+    assert is_strict_sha256_hex(valid_hex) is True
+    assert is_strict_sha256_hex("0" * 64) is True
+    assert is_strict_sha256_hex(f"sha256:{valid_hex}") is False
+    assert is_strict_sha256_hex(f"sha256:{valid_hex}", allow_sha256_prefix=True) is True
+    assert is_strict_sha256_hex(f"0x{valid_hex}") is False
+    assert is_strict_sha256_hex(f"0x{valid_hex}", allow_0x_prefix=True) is True
+    assert (
+        is_strict_sha256_hex(
+            f"sha256:0x{valid_hex}",
+            allow_sha256_prefix=True,
+            allow_0x_prefix=True,
+        )
+        is False
+    )
+
+    invalid_digests: tuple[object, ...] = (
+        None,
+        123,
+        b"a" * 64,
+        "aa" + (" " * 60) + "bb",
+        ("a" * 60) + "\t\nbb",
+        ("a" * 63) + "\n",
+        "\t" + ("a" * 63),
+        " " + valid_hex,
+        valid_hex + " ",
+        "A" * 64,
+        ("a" * 63) + "F",
+        "SHA256:" + valid_hex,
+        "0X" + valid_hex,
+    )
+    for bad in invalid_digests:
+        assert is_strict_sha256_hex(bad) is False, f"Deveria rejeitar {bad!r}"
+        assert is_strict_sha256_hex(bad, allow_sha256_prefix=True) is False
+        assert is_strict_sha256_hex(bad, allow_0x_prefix=True) is False
+        assert _normalize_digest_hex(bad) is None, f"pretraining_pipeline deveria rejeitar {bad!r}"
+
+    for bad_prefixed in (
+        "0x" + "aa" + (" " * 60) + "bb",
+        "0x" + ("a" * 60) + "\t\nbb",
+        "0x" + ("A" * 64),
+        "0x" + ("0" * 64),
+        "0" * 64,
+    ):
+        assert _normalize_digest_hex(bad_prefixed) is None
+
+    assert _normalize_digest_hex(valid_hex) == valid_hex
+    assert _normalize_digest_hex(f"0x{valid_hex}") == valid_hex
+
+
+@pytest.mark.parametrize(
+    "bad_hex64",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "aa" + ("\r" * 60) + "bb",
+    ],
+)
+def test_strict_hex_validators_reject_internal_whitespace_bypass(bad_hex64: str) -> None:
+    """Regra F0.1: validadores hexadecimais devem rejeitar whitespace interno (bypass bytes.fromhex)."""
+    from dataclasses import replace
+
+    from arkhe_runtime.experiment_contract import _require_hex
+    from arkhe_runtime.f01_jcs_core import is_strict_hex, is_strict_sha256_hex
+    from arkhe_runtime.finetuning_pipeline import (
+        FineTuningPipelineError,
+    )
+    from arkhe_runtime.finetuning_pipeline import (
+        _require_non_zero_hex as ft_require_non_zero_hex,
+    )
+    from arkhe_runtime.inference_envelope import (
+        _abi_address,
+        _abi_bytes32,
+        normalize_bytes32_strict,
+        normalize_evm_address_strict,
+    )
+    from arkhe_runtime.isoflop_scaling_fitter import (
+        IsoFlopEmpiricalRunReport,
+        IsoFlopScalingError,
+        verify_isoflop_empirical_report,
+    )
+    from arkhe_runtime.pretraining_arch_contract import (
+        PretrainingArchContractError,
+        _require_hex64,
+    )
+
+    assert not is_strict_hex(bad_hex64, length=64)
+    assert not is_strict_sha256_hex(bad_hex64)
+
+    with pytest.raises(ExperimentContractError) as exc_exp:
+        _require_hex(bad_hex64, 64, "digest")
+    assert exc_exp.value.reason == "invalid_digest"
+
+    with pytest.raises(PretrainingArchContractError) as exc_pre:
+        _require_hex64(bad_hex64, "weights_sha256")
+    assert exc_pre.value.reason == "invalid_weights_sha256"
+
+    with pytest.raises(FineTuningPipelineError) as exc_ft:
+        ft_require_non_zero_hex(bad_hex64, "dataset_digest")
+    assert exc_ft.value.reason == "invalid_dataset_digest"
+
+    report = IsoFlopEmpiricalRunReport.from_measurement(
+        predicted_loss=2.15,
+        actual_loss=2.18,
+        forecast_id="isoflop-whitespace-test",
+    )
+    tampered_report = replace(report, evidence_digest=bad_hex64)
+    with pytest.raises(IsoFlopScalingError) as exc_iso:
+        verify_isoflop_empirical_report(tampered_report)
+    assert exc_iso.value.reason == "invalid_isoflop_empirical_report_digest"
+
+    assert normalize_bytes32_strict(bad_hex64) is None
+    assert normalize_bytes32_strict("0x" + bad_hex64) is None
+
+    bad_hex40 = bad_hex64[:2] + bad_hex64[2:38] + bad_hex64[-2:]
+    assert len(bad_hex40) == 40
+    assert normalize_evm_address_strict(bad_hex40) is None
+    assert normalize_evm_address_strict("0x" + bad_hex40) is None
+
+    with pytest.raises(ValueError):
+        _abi_bytes32("0x" + ("00" * 32) + " ")
+    with pytest.raises(ValueError):
+        _abi_address("0x" + ("11" * 20) + " ")
+
+
+def test_experiment_pretraining_isoflop_hex_validators_reject_whitespace_bypass() -> None:
+    """Fail-closed: validadores hex de experiment_contract, pretraining_arch_contract e isoflop rejeitam whitespace."""
+    from dataclasses import replace
+
+    from arkhe_runtime.experiment_contract import _require_hex
+    from arkhe_runtime.isoflop_scaling_fitter import (
+        IsoFlopEmpiricalRunReport,
+        IsoFlopScalingError,
+        verify_isoflop_empirical_report,
+    )
+    from arkhe_runtime.pretraining_arch_contract import (
+        PretrainingArchContractError,
+        _require_hex64,
+    )
+
+    assert _require_hex("a" * 64, 64, "digest") == "a" * 64
+    assert _require_hex64("b" * 64, "digest") == "b" * 64
+
+    bad_hex64_cases = (
+        " " * 64,
+        "a" * 30 + "  " + "b" * 32,
+        "0" * 62 + "  ",
+        "a" * 31 + "\t\n" + "b" * 31,
+        "  " + "a" * 62,
+    )
+    for bad_hex in bad_hex64_cases:
+        with pytest.raises(ExperimentContractError) as exc_exp:
+            _require_hex(bad_hex, 64, "digest")
+        assert exc_exp.value.reason == "invalid_digest"
+
+        with pytest.raises(PretrainingArchContractError) as exc_pre:
+            _require_hex64(bad_hex, "digest")
+        assert exc_pre.value.reason == "invalid_digest"
+
+    base_report = IsoFlopEmpiricalRunReport.from_measurement(
+        predicted_loss=2.15,
+        actual_loss=2.16,
+        forecast_id="fc-isoflop-whitespace-test",
+    )
+    for bad_digest in ("a" * 30 + "  " + "b" * 32, "a" * 31 + "\t\n" + "b" * 31):
+        tampered = replace(base_report, evidence_digest=bad_digest)
+        with pytest.raises(IsoFlopScalingError) as exc_iso:
+            verify_isoflop_empirical_report(tampered)
+        assert exc_iso.value.reason == "invalid_isoflop_empirical_report_digest"
+
+
+def test_f01_jcs_core_decode_strict_hex_bytes() -> None:
+    """Guardrail #1: decode_strict_hex_bytes decodifica hex estrito e rejeita whitespace/inválidos fail-closed."""
+    from arkhe_runtime.f01_jcs_core import (
+        F01JcsCanonicalizationError,
+        decode_strict_hex_bytes,
+    )
+
+    assert decode_strict_hex_bytes("deadbeef") == b"\xde\xad\xbe\xef"
+    assert decode_strict_hex_bytes("deadbeef", expected_bytes=4) == b"\xde\xad\xbe\xef"
+    assert decode_strict_hex_bytes("deadbeef", expected_len=8) == b"\xde\xad\xbe\xef"
+    assert (
+        decode_strict_hex_bytes("0xdeadbeef", expected_bytes=4, allow_0x_prefix=True)
+        == b"\xde\xad\xbe\xef"
+    )
+    assert (
+        decode_strict_hex_bytes(
+            "sha256:" + ("ab" * 32),
+            expected_bytes=32,
+            allow_sha256_prefix=True,
+        )
+        == b"\xab" * 32
+    )
+    assert (
+        decode_strict_hex_bytes("DeAdBeEf", expected_bytes=4, lowercase_only=False)
+        == b"\xde\xad\xbe\xef"
+    )
+    assert decode_strict_hex_bytes("", allow_empty=True) == b""
+    assert decode_strict_hex_bytes("", expected_bytes=0, allow_empty=True) == b""
+
+    invalid_cases: tuple[object, ...] = (
+        None,
+        1234,
+        b"deadbeef",
+        "",
+        "abc",
+        "dead beef",
+        " deadbeef",
+        "deadbeef ",
+        "dead\tbeef",
+        "dead\nbeef",
+        "dead\rbeef",
+        "DEADBEEF",
+        "0xdeadbeef",
+        "sha256:deadbeef",
+        "zzzz",
+    )
+    for bad in invalid_cases:
+        with pytest.raises(F01JcsCanonicalizationError) as exc_info:
+            decode_strict_hex_bytes(bad, field_name="test_digest")
+        assert exc_info.value.invariant == "F0-I03"
+        assert exc_info.value.reason == "invalid_strict_hex"
+
+    # Rejeita comprimento divergente, prefixo duplo e parâmetros conflitantes.
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes("deadbeef", expected_bytes=8)
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes("0xdead  beef", expected_bytes=5, allow_0x_prefix=True)
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes(
+            "sha256:0xdeadbeef",
+            expected_bytes=4,
+            allow_0x_prefix=True,
+            allow_sha256_prefix=True,
+        )
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes("deadbeef", expected_bytes=4, expected_len=6)
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes("deadbeef", expected_bytes=-1)
+    with pytest.raises(F01JcsCanonicalizationError):
+        decode_strict_hex_bytes("deadbeef", expected_len=7)
+
+
+def test_model_pin_helpers_accept_custom_pathlike(tmp_path: Path) -> None:
+    """Teste consumidor: load_model_pin e validate_promoted_pretraining_pin aceitam os.PathLike[str]."""
+    import inspect
+    import os
+
+    from arkhe_runtime.pretraining_shard_verifier import (
+        load_model_pin,
+        validate_promoted_pretraining_pin,
+    )
+
+    class _CustomPinPath(os.PathLike[str]):
+        def __init__(self, target: Path) -> None:
+            self._target = target
+
+        def __fspath__(self) -> str:
+            return os.fspath(self._target)
+
+    for fn in (load_model_pin, validate_promoted_pretraining_pin):
+        pin_annotation = str(inspect.signature(fn).parameters["pin_path"].annotation)
+        assert "PathLike" in pin_annotation, (
+            f"{fn.__name__} deve declarar pin_path com os.PathLike[str], obtido: {pin_annotation}"
+        )
+
+    pin_file = tmp_path / "promoted-pin.toml"
+    pin_file.write_text(
+        'id = "arkhe-pretrain-pin-v1"\nsnapshot = "2026-12-28T00:00:00Z"\n',
+        encoding="utf-8",
+    )
+    custom_path = _CustomPinPath(pin_file)
+
+    loaded = load_model_pin(custom_path)
+    assert loaded["id"] == "arkhe-pretrain-pin-v1"
+    assert validate_promoted_pretraining_pin(custom_path) == "arkhe-pretrain-pin-v1"

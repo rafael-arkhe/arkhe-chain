@@ -274,18 +274,18 @@ pub fn verify(
             "signature verification input exceeds maximum size limit".into(),
         ));
     }
-    if let Ok(raw) = serde_json::from_str::<Value>(envelope_json) {
-        if raw.get("profile").and_then(Value::as_str) == Some(STANDARD_PROFILE) {
-            #[cfg(feature = "c2pa-standard")]
-            {
-                return verify_standard(envelope_json, trust_roots_json);
-            }
-            #[cfg(not(feature = "c2pa-standard"))]
-            {
-                return Err(VerifyError::Unsupported(format!(
-                    "standard C2PA profile {STANDARD_PROFILE} requires the c2pa-standard feature"
-                )));
-            }
+    let raw = crate::parse_json_str_no_duplicate_keys(envelope_json)
+        .map_err(|e| VerifyError::InvalidInput(format!("signature envelope is malformed: {e}")))?;
+    if raw.get("profile").and_then(Value::as_str) == Some(STANDARD_PROFILE) {
+        #[cfg(feature = "c2pa-standard")]
+        {
+            return verify_standard(envelope_json, trust_roots_json);
+        }
+        #[cfg(not(feature = "c2pa-standard"))]
+        {
+            return Err(VerifyError::Unsupported(format!(
+                "standard C2PA profile {STANDARD_PROFILE} requires the c2pa-standard feature"
+            )));
         }
     }
 
@@ -665,8 +665,10 @@ fn verify_sidecar_dsse_receipt(
         ));
     }
 
-    let statement: Value = serde_json::from_slice(&payload_bytes)
-        .map_err(|_| VerifyError::InvalidInput("DSSE receipt payload is not valid JSON".into()))?;
+    let statement: Value =
+        crate::parse_json_value_no_duplicate_keys(&payload_bytes).map_err(|e| {
+            VerifyError::InvalidInput(format!("DSSE receipt payload is not valid JSON: {e}"))
+        })?;
     if statement.get("_type").and_then(Value::as_str) != Some(IN_TOTO_STATEMENT_TYPE) {
         return Err(VerifyError::InvalidInput(
             "DSSE statement _type must be in-toto Statement v1".into(),

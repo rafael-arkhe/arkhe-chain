@@ -2286,3 +2286,107 @@ def test_social_digests_enforce_f01_nfc_jcs_and_reject_non_finite() -> None:
             own_anchor="peer-0",
         )
     assert exc_sig_surr.value.reason == "invalid_jcs_utf8_string"
+
+
+@pytest.mark.parametrize(
+    "bad_receipt_hash",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "0x" + "aa" + (" " * 60) + "bb",
+        "aa" + (" " * 124) + "bb",
+        "aa" + ("\t" * 124) + "bb",
+        "aa" + ("\n" * 124) + "bb",
+    ],
+)
+def test_social_is_valid_receipt_hash_rejects_internal_whitespace(bad_receipt_hash: str) -> None:
+    """Validador _is_valid_receipt_hash de social deve rejeitar whitespace interno."""
+    from arkhe_runtime.social import _is_valid_receipt_hash
+
+    assert _is_valid_receipt_hash(bad_receipt_hash) is False
+
+
+@pytest.mark.parametrize(
+    "bad_hex",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa\t" + ("0" * 60) + "bb",
+        "0x" + "aa" + (" " * 60) + "bb",
+        "aa" + (" " * 124) + "bb",
+        "a" * 17,
+    ],
+)
+def test_social_is_valid_receipt_hash_rejects_whitespace_and_odd_length(bad_hex: str) -> None:
+    """Fail-closed: social._is_valid_receipt_hash exige hex par >= 16 sem whitespace interno."""
+    from arkhe_runtime.social import _is_valid_receipt_hash
+
+    assert _is_valid_receipt_hash("0x" + ("aB" * 32)) is True
+    assert _is_valid_receipt_hash("ab" * 8) is True
+    assert _is_valid_receipt_hash(bad_hex) is False
+
+
+@pytest.mark.parametrize(
+    "bad_weight",
+    [
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+    ],
+)
+def test_social_clamp_weight_rejects_bool_and_non_finite_values(bad_weight: object) -> None:
+    """Fail-closed: _clamp_weight e PeerTopologyEdge.from_dict rejeitam bool e NaN/±Inf com ValueError."""
+    import numpy as np
+    from arkhe_runtime.social import PeerTopologyEdge, _clamp_weight
+
+    assert _clamp_weight(-0.5) == 0.0
+    assert _clamp_weight(0.4) == 0.4
+    assert _clamp_weight(1.5) == 1.0
+
+    with pytest.raises(ValueError):
+        _clamp_weight(bad_weight)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError):
+        _clamp_weight(np.bool_(True))  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError):
+        PeerTopologyEdge.from_dict({"peer_id": "peer-bad-coop", "cooperation_weight": bad_weight})
+
+    with pytest.raises(ValueError):
+        PeerTopologyEdge.from_dict(
+            {
+                "peer_id": "peer-bad-iso",
+                "cooperation_weight": 0.5,
+                "isolation_weight": bad_weight,
+            }
+        )
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf"), True, False])
+def test_social_numeric_guards_reject_non_finite_and_bool_fail_closed(bad_value: object) -> None:
+    """Fail-closed: social.py rejeita NaN/±Inf/bool em pesos, topologia, observe e delegação."""
+    from arkhe_runtime.social import PeerTopologyEdge, TheoryOfMind, _clamp_weight
+
+    with pytest.raises(ValueError):
+        _clamp_weight(bad_value)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError):
+        PeerTopologyEdge.from_dict({"peer_id": "peer-a", "cooperation_weight": bad_value})
+
+    with pytest.raises(ValueError):
+        PeerTopologyEdge.from_dict(
+            {"peer_id": "peer-a", "cooperation_weight": 0.5, "isolation_weight": bad_value}
+        )
+
+    tom = TheoryOfMind()
+    with pytest.raises(ValueError):
+        tom.observe("peer-a", load=bad_value)  # type: ignore[arg-type]
+    assert "peer-a" not in tom.beliefs
+
+    with pytest.raises(ValueError):
+        tom.select_delegation_peer(
+            candidate_peers=("peer-a", "peer-b"),
+            peer_weights={"peer-a": bad_value, "peer-b": 0.5},  # type: ignore[dict-item]
+        )

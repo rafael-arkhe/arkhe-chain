@@ -3074,6 +3074,7 @@ async fn federated_work(
                 | FederationError::ReceiptVerificationFailed(_)
                 | FederationError::SeamS7PublicationFailed { .. }
                 | FederationError::SeamS7RevocationFailed { .. }
+                | FederationError::SeamS7CompensationFailed { .. }
                 | FederationError::SeamS7RevocationSlaExceeded { .. }
                 | FederationError::FleetOodReportFailed { .. } => StatusCode::SERVICE_UNAVAILABLE,
             };
@@ -5018,6 +5019,7 @@ mod tests {
             let receipt = self.sign_receipt("pre_dispatch_clamp", &cmd.joint_id);
             Ok(arkhe_kernel::PreDispatchClampResult {
                 ok: true,
+                allowed: true,
                 code: "OK".into(),
                 safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
                 watchdog_level: "HEALTHY".into(),

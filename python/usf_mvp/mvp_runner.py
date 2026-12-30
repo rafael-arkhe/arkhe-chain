@@ -24,6 +24,9 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from usf_mvp.agi_checklist_o06 import (
+    audit_workspace_agi_checklist_48,
+)
 from usf_mvp.contracts import (
     CANONICAL_LABS,
     ORIGINAL_RC4_SOURCE_127ED848_STATUS,
@@ -46,6 +49,9 @@ from usf_mvp.contracts import (
     UsfRc4CanonStatus,
     canonical_digest,
     verify_usf_schema_registry_digests,
+)
+from usf_mvp.cross_repo_parity import (
+    verify_workspace_cross_repo_parity,
 )
 from usf_mvp.labs.lab02_database import WalDatabase
 from usf_mvp.labs.lab06_compiler import Lab06Compiler
@@ -413,17 +419,142 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--verify-p7",
         action="store_true",
-        help="Verifica fail-closed a integridade USF P7 (schemas, RC4 e tríade F5).",
+        help="Verifica fail-closed a integridade USF P7 (schemas, RC4, tríade F5 e paridade cross-repo).",
+    )
+    parser.add_argument(
+        "--verify-cross-repo-parity",
+        action="store_true",
+        help="Executa o verificador determinístico RFC 8785 JCS de paridade cross-repo USF P7.",
+    )
+    parser.add_argument(
+        "--verify-agi-checklist-o06",
+        action="store_true",
+        help="Executa o verificador determinístico da Checklist AGI 48 itens e trava fail-closed O-06.",
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=None,
+        help="Raiz do repositório SSOT arkhe-chain (padrão: repositório atual).",
+    )
+    parser.add_argument(
+        "--arkhe-root",
+        type=Path,
+        default=None,
+        help="Caminho explícito do repositório rafael-arkhe/arkhe (governance/usf-p7-contract.v1.json).",
+    )
+    parser.add_argument(
+        "--arkhe-os-root",
+        type=Path,
+        default=None,
+        help="Caminho explícito do repositório rafael-arkhe/arkhe-os (crates/arkhe-usf).",
+    )
+    parser.add_argument(
+        "--quadratic-agi-root",
+        type=Path,
+        default=None,
+        help="Caminho explícito do repositório rafael-arkhe/quadratic-agi (usf_p7_studio.py).",
+    )
+    parser.add_argument(
+        "--projection-file",
+        type=Path,
+        action="append",
+        default=[],
+        help="Arquivo JSON fechado de projeção contratual adicional para verificação.",
+    )
+    parser.add_argument(
+        "--require-all-repos",
+        action="store_true",
+        help="Falha fechado caso qualquer repositório irmão (arkhe, arkhe-os, quadratic-agi) esteja ausente.",
     )
     args = parser.parse_args(argv)
 
     if args.export_p7_snapshot:
-        snapshot = build_usf_p7_repository_snapshot()
+        snapshot = build_usf_p7_repository_snapshot(args.repo_root)
         print(json.dumps(snapshot.to_dict(), indent=2, ensure_ascii=False))
         return
 
+    if args.verify_agi_checklist_o06:
+        try:
+            checklist_report = audit_workspace_agi_checklist_48(
+                repo_root=args.repo_root,
+                arkhe_root=args.arkhe_root,
+                arkhe_os_root=args.arkhe_os_root,
+                quadratic_agi_root=args.quadratic_agi_root,
+                require_all_repos=args.require_all_repos,
+            )
+        except UsfError as exc:
+            error_payload = {
+                "status": "FAIL",
+                "error_code": exc.code.value,
+                "checklist_code": exc.details.get("checklist_code", exc.code.value),
+                "message": exc.message,
+                "details": exc.details,
+            }
+            print(json.dumps(error_payload, indent=2, ensure_ascii=False), file=sys.stderr)
+            raise SystemExit(1) from exc
+        print(json.dumps(checklist_report.to_dict(), indent=2, ensure_ascii=False))
+        return
+
+    if args.verify_cross_repo_parity:
+        try:
+            parity_report = verify_workspace_cross_repo_parity(
+                repo_root=args.repo_root,
+                arkhe_root=args.arkhe_root,
+                arkhe_os_root=args.arkhe_os_root,
+                quadratic_agi_root=args.quadratic_agi_root,
+                projection_files=tuple(args.projection_file),
+                require_all_repos=args.require_all_repos,
+            )
+        except UsfError as exc:
+            error_payload = {
+                "status": "FAIL",
+                "error_code": exc.code.value,
+                "parity_code": exc.details.get("parity_code", exc.code.value),
+                "message": exc.message,
+                "details": exc.details,
+            }
+            print(json.dumps(error_payload, indent=2, ensure_ascii=False), file=sys.stderr)
+            raise SystemExit(1) from exc
+
+        output_stream = sys.stdout if parity_report.passed else sys.stderr
+        print(json.dumps(parity_report.to_dict(), indent=2, ensure_ascii=False), file=output_stream)
+        if not parity_report.passed:
+            raise SystemExit(1)
+        return
+
     if args.verify_p7:
-        snapshot = build_usf_p7_repository_snapshot()
+        snapshot = build_usf_p7_repository_snapshot(args.repo_root)
+        try:
+            parity_report = verify_workspace_cross_repo_parity(
+                repo_root=args.repo_root,
+                arkhe_root=args.arkhe_root,
+                arkhe_os_root=args.arkhe_os_root,
+                quadratic_agi_root=args.quadratic_agi_root,
+                projection_files=tuple(args.projection_file),
+                require_all_repos=args.require_all_repos,
+            )
+        except UsfError as exc:
+            error_payload = {
+                "status": "FAIL",
+                "error_code": exc.code.value,
+                "parity_code": exc.details.get("parity_code", exc.code.value),
+                "message": exc.message,
+                "details": exc.details,
+            }
+            print(json.dumps(error_payload, indent=2, ensure_ascii=False), file=sys.stderr)
+            raise SystemExit(1) from exc
+        if not parity_report.passed:
+            print(
+                json.dumps(
+                    {"status": "FAIL", "cross_repo_parity": parity_report.to_dict()},
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+
         with tempfile.TemporaryDirectory(prefix="usf_mvp_f5_") as tmp:
             triad_report = run_mvp_f5_triad(Path(tmp))
         if triad_report.get("status") != "PASS":
@@ -444,6 +575,14 @@ def main(argv: list[str] | None = None) -> None:
             "rc4_enums": snapshot.rc4_canon.enum_count,
             "snapshot_digest": snapshot.snapshot_digest,
             "triad_status": triad_report["status"],
+            "cross_repo_parity": {
+                "status": parity_report.status,
+                "checked_repos": list(parity_report.checked_repos),
+                "out_of_scope_repos": list(parity_report.out_of_scope_repos),
+                "ssot_jcs_digest": parity_report.ssot_jcs_digest,
+                "report_jcs_digest": parity_report.report_jcs_digest,
+            },
+            "agi_checklist_o06": parity_report.agi_checklist_o06,
         }
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return

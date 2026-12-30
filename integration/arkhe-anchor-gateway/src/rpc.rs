@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
+use tracing::Instrument;
 
 /// Configuração de quórum de endpoints RPC independentes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,16 +60,27 @@ impl RpcQuorumConfig {
         ) else {
             return false;
         };
+        let trace_headers = arkhe_telemetry::current_w3c_headers();
         let mut set = tokio::task::JoinSet::new();
         for endpoint in &self.endpoints {
             let client = client.clone();
             let endpoint = endpoint.clone();
-            set.spawn(async move {
-                match client.head(&endpoint).send().await {
-                    Ok(resp) => !resp.status().is_server_error() && !resp.status().is_redirection(),
-                    Err(_) => false,
+            let trace_headers = trace_headers.clone();
+            set.spawn(
+                async move {
+                    let mut req = client.head(&endpoint);
+                    for (name, value) in &trace_headers {
+                        req = req.header(*name, value);
+                    }
+                    match req.send().await {
+                        Ok(resp) => {
+                            !resp.status().is_server_error() && !resp.status().is_redirection()
+                        }
+                        Err(_) => false,
+                    }
                 }
-            });
+                .in_current_span(),
+            );
         }
         let mut healthy = 0usize;
         while let Some(res) = set.join_next().await {
@@ -90,16 +102,27 @@ impl RpcQuorumConfig {
         ) else {
             return false;
         };
+        let trace_headers = arkhe_telemetry::current_w3c_headers();
         let mut set = tokio::task::JoinSet::new();
         for endpoint in &self.endpoints {
             let client = client.clone();
             let endpoint = endpoint.clone();
             let method = method.to_string();
-            set.spawn(async move {
-                json_rpc_call(&client, &endpoint, &method, json!([]))
+            let trace_headers = trace_headers.clone();
+            set.spawn(
+                async move {
+                    json_rpc_call_with_trace_headers(
+                        &client,
+                        &endpoint,
+                        &method,
+                        json!([]),
+                        &trace_headers,
+                    )
                     .await
                     .is_ok()
-            });
+                }
+                .in_current_span(),
+            );
         }
         let mut healthy = 0usize;
         while let Some(res) = set.join_next().await {
@@ -126,6 +149,17 @@ async fn json_rpc_call(
     method: &str,
     params: Value,
 ) -> Result<Value, GatewayError> {
+    let trace_headers = arkhe_telemetry::current_w3c_headers();
+    json_rpc_call_with_trace_headers(client, endpoint, method, params, &trace_headers).await
+}
+
+async fn json_rpc_call_with_trace_headers(
+    client: &reqwest::Client,
+    endpoint: &str,
+    method: &str,
+    params: Value,
+    trace_headers: &[(&'static str, String)],
+) -> Result<Value, GatewayError> {
     let endpoint =
         validate_egress_endpoint(endpoint, "endpoint RPC").map_err(GatewayError::RpcQuorum)?;
     let payload = json!({
@@ -134,15 +168,14 @@ async fn json_rpc_call(
         "method": method,
         "params": params,
     });
-    let req = client.post(&endpoint).json(&payload);
-    let resp = arkhe_telemetry::apply_w3c_trace_headers(
-        req,
-        |_, _| false,
-        |req, name, value| req.header(name, value),
-    )
-    .send()
-    .await
-    .map_err(|e| GatewayError::RpcQuorum(format!("falha RPC {endpoint}: {e}")))?;
+    let mut req = client.post(&endpoint).json(&payload);
+    for (name, value) in trace_headers {
+        req = req.header(*name, value);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| GatewayError::RpcQuorum(format!("falha RPC {endpoint}: {e}")))?;
     if !resp.status().is_success() {
         return Err(GatewayError::RpcQuorum(format!(
             "HTTP {} em {endpoint}",

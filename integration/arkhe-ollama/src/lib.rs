@@ -270,14 +270,14 @@ impl OllamaClient {
             ));
         }
         base.set_path("/");
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(config.timeout_seconds))
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(|_| Error::Configuration("HTTP client failed".into()))?;
+        let client = arkhe_core::egress::hardened_http_client_builder(
+            Duration::from_secs(config.timeout_seconds),
+            Duration::from_secs(5),
+            true,
+        )
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|_| Error::Configuration("HTTP client failed".into()))?;
         Ok(Self {
             client,
             base,

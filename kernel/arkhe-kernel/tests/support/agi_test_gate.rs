@@ -89,6 +89,7 @@ pub fn sign_nominal_constitutional_attestation(
         issued_at: now.saturating_sub(1),
         expires_at: now.saturating_add(60),
         compute_receipt_digest: None,
+        model_attestation_digest: None,
     };
     arkhe_kernel::SignedConstitutionalAttestation::sign(payload, &test_attestation_signing_key())
         .expect("assinar atestação constitucional nominal de teste")
@@ -255,6 +256,7 @@ impl arkhe_kernel::SafetyPlaneClient for NominalTestSafetyClient {
         let receipt = self.sign("pre_dispatch_clamp", &cmd.joint_id, cmd.torque_nm);
         Ok(arkhe_kernel::PreDispatchClampResult {
             ok: true,
+            allowed: true,
             code: "OK".into(),
             safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
             watchdog_level: "HEALTHY".into(),

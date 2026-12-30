@@ -27,6 +27,13 @@ GPU_COMPOSE_FILE = ROOT / "ops" / "gpu" / "docker-compose.gpu.yml"
 GPU_DOCKERFILE = ROOT / "ops" / "gpu" / "Dockerfile.gpu"
 KERNEL_TESTNET_COMPOSE_FILE = ROOT / "kernel" / "arkhe-chain" / "testnet" / "docker-compose.yml"
 RUST_TOOLCHAIN_FILE = ROOT / "rust-toolchain.toml"
+DEPENDABOT_FILE = ROOT / ".github" / "dependabot.yml"
+DEPENDABOT_ECOSYSTEM_ORDER = ("github-actions", "cargo", "pip", "npm", "docker", "gomod")
+DEPENDABOT_EXCLUDED_DIR_PARTS = frozenset(
+    {".git", "target", "node_modules", ".venv", "venv", "__pycache__", ".tox"}
+)
+DEPENDABOT_PIP_MANIFESTS = frozenset({"pyproject.toml", "setup.py", "Pipfile"})
+MAX_DEPENDABOT_OPEN_PRS = 5
 
 
 def _load_min_rust_version(toolchain_path: Path = RUST_TOOLCHAIN_FILE) -> tuple[int, int, int]:
@@ -251,6 +258,189 @@ def _is_tmp_root_or_subdir(path_value: str) -> bool:
     return val == "/tmp" or _is_tmp_cache_subdir(val)
 
 
+def _discover_repo_ecosystems(root: Path = ROOT) -> set[str]:
+    """Descobre ecossistemas de dependências ativos no repositório a partir de manifestos reais."""
+    ecosystems: set[str] = set()
+    workflows_dir = root / ".github" / "workflows"
+    if workflows_dir.is_dir():
+        for wf in workflows_dir.iterdir():
+            if wf.is_file() and wf.suffix in {".yml", ".yaml"}:
+                if wf.read_text(encoding="utf-8", errors="ignore").strip():
+                    ecosystems.add("github-actions")
+                    break
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_parts = Path(dirpath).relative_to(root).parts
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d not in DEPENDABOT_EXCLUDED_DIR_PARTS
+            and not any(
+                (rel_parts + (d,))[: len(prefix)] == prefix
+                for prefix in EXCLUDED_DOCKERFILE_PREFIXES
+            )
+        ]
+        if any(rel_parts[: len(prefix)] == prefix for prefix in EXCLUDED_DOCKERFILE_PREFIXES):
+            continue
+
+        for name in filenames:
+            if name == "Cargo.toml":
+                ecosystems.add("cargo")
+            elif name in DEPENDABOT_PIP_MANIFESTS or (
+                name.startswith("requirements") and name.endswith(".txt")
+            ):
+                ecosystems.add("pip")
+            elif name == "package.json":
+                ecosystems.add("npm")
+            elif name == "Dockerfile" or name.startswith("Dockerfile.") or name.endswith(".Dockerfile"):
+                ecosystems.add("docker")
+            elif name == "go.mod":
+                ecosystems.add("gomod")
+
+        if len(ecosystems) == len(DEPENDABOT_ECOSYSTEM_ORDER):
+            break
+
+    return ecosystems
+
+
+def _normalize_dependabot_dir(raw_dir: str) -> str:
+    cleaned = raw_dir.strip()
+    if not cleaned or cleaned == "/":
+        return "/"
+    return "/" + cleaned.strip("/")
+
+
+def _audit_dependabot_multi_ecosystem(
+    repo_root: Path = ROOT, dependabot_path: Path | None = None
+) -> list[str]:
+    """Audita .github/dependabot.yml em modo fail-closed para todos os ecossistemas."""
+    cfg_path = dependabot_path or (repo_root / ".github" / "dependabot.yml")
+    detected = _discover_repo_ecosystems(repo_root)
+    if not detected:
+        return []
+
+    violations: list[str] = []
+    if not cfg_path.is_file() or not cfg_path.read_text(encoding="utf-8").strip():
+        return [
+            f"dependabot-missing: `.github/dependabot.yml` ausente ou vazio "
+            f"(ecossistemas detectados: {', '.join(sorted(detected))})."
+        ]
+
+    parsed = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict):
+        return ["dependabot-invalid-yaml: `.github/dependabot.yml` deve ser um mapeamento YAML."]
+
+    if parsed.get("version") != 2:
+        violations.append(
+            f"dependabot-invalid-version: esperado `version: 2`, encontrado {parsed.get('version')!r}."
+        )
+
+    updates = parsed.get("updates")
+    if not isinstance(updates, list) or not updates:
+        violations.append("dependabot-missing-updates: lista `updates` ausente ou vazia.")
+        return violations
+
+    by_ecosystem: dict[str, list[dict[str, object]]] = {}
+    for item in updates:
+        if not isinstance(item, dict):
+            continue
+        eco = str(item.get("package-ecosystem", "")).strip().lower()
+        if eco:
+            by_ecosystem.setdefault(eco, []).append(item)
+
+    docker_configured_dirs: set[str] = set()
+    for eco in [e for e in DEPENDABOT_ECOSYSTEM_ORDER if e in detected]:
+        entries = by_ecosystem.get(eco, [])
+        if not entries:
+            violations.append(
+                f"dependabot-missing-ecosystem: ecossistema `{eco}` detectado no repositório "
+                "não está configurado em `.github/dependabot.yml`."
+            )
+            continue
+
+        for entry in entries:
+            raw_dirs: list[str] = []
+            if isinstance(entry.get("directory"), str) and str(entry["directory"]).strip():
+                raw_dirs.append(str(entry["directory"]).strip())
+            if isinstance(entry.get("directories"), list):
+                raw_dirs.extend(
+                    str(d).strip() for d in entry["directories"] if str(d).strip()
+                )
+            if not raw_dirs:
+                violations.append(
+                    f"dependabot-missing-directory: entrada `{eco}` sem `directory` ou `directories`."
+                )
+            else:
+                for dir_spec in raw_dirs:
+                    norm = _normalize_dependabot_dir(dir_spec)
+                    if eco == "docker":
+                        docker_configured_dirs.add(norm)
+                    if any(ch in dir_spec for ch in ("*", "?", "[")):
+                        continue
+                    rel = norm.lstrip("/")
+                    target = repo_root if not rel else (repo_root / rel)
+                    if not target.is_dir():
+                        violations.append(
+                            f"dependabot-missing-directory: entrada `{eco}` referencia diretório "
+                            f"inexistente `{dir_spec}`."
+                        )
+
+            schedule = entry.get("schedule")
+            interval = (
+                str(schedule.get("interval", "")).strip().lower()
+                if isinstance(schedule, dict)
+                else ""
+            )
+            if interval != "weekly":
+                violations.append(
+                    f"dependabot-schedule-not-weekly: entrada `{eco}` deve declarar "
+                    f"`schedule.interval: \"weekly\"` (encontrado: {interval!r})."
+                )
+
+            pr_limit = entry.get("open-pull-requests-limit")
+            if (
+                not isinstance(pr_limit, int)
+                or isinstance(pr_limit, bool)
+                or not (1 <= pr_limit <= MAX_DEPENDABOT_OPEN_PRS)
+            ):
+                violations.append(
+                    f"dependabot-invalid-pr-limit: entrada `{eco}` deve declarar "
+                    f"`open-pull-requests-limit` entre 1 e {MAX_DEPENDABOT_OPEN_PRS} "
+                    f"(encontrado: {pr_limit!r})."
+                )
+
+            groups = entry.get("groups")
+            has_valid_group = False
+            if isinstance(groups, dict):
+                for grp_cfg in groups.values():
+                    if isinstance(grp_cfg, dict):
+                        pats = grp_cfg.get("patterns")
+                        if isinstance(pats, list) and any(str(p).strip() for p in pats):
+                            has_valid_group = True
+                            break
+            if not has_valid_group:
+                violations.append(
+                    f"dependabot-missing-groups: entrada `{eco}` deve declarar `groups` "
+                    "semanal com `patterns` não vazios."
+                )
+
+    if "docker" in detected and by_ecosystem.get("docker"):
+        expected_docker_dirs = {
+            _normalize_dependabot_dir(str(Path(rel).parent.as_posix()))
+            if Path(rel).parent.as_posix() != "."
+            else "/"
+            for rel in _discover_dockerfiles(repo_root)
+        }
+        missing_docker_dirs = sorted(expected_docker_dirs - docker_configured_dirs)
+        if missing_docker_dirs:
+            violations.append(
+                "dependabot-uncovered-docker-dirs: diretórios com Dockerfile sem cobertura em "
+                f"`.github/dependabot.yml`: {', '.join(missing_docker_dirs)}."
+            )
+
+    return violations
+
+
 class ContainerHardeningTests(unittest.TestCase):
     def test_compose_healthchecks_and_nonroot_dockerfiles(self) -> None:
         compose_text = COMPOSE_FILE.read_text(encoding="utf-8")
@@ -466,6 +656,51 @@ class ContainerHardeningTests(unittest.TestCase):
                     f"Serviço '{service_name}' deve declarar `security_opt: [\"no-new-privileges:true\"]`.",
                 )
 
+                cap_drop = svc.get("cap_drop", [])
+                self.assertIsInstance(
+                    cap_drop,
+                    list,
+                    f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar `cap_drop` como lista.",
+                )
+                self.assertIn(
+                    "ALL",
+                    cap_drop,
+                    f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar `cap_drop: [\"ALL\"]`.",
+                )
+                self.assertIs(
+                    svc.get("read_only"),
+                    True,
+                    f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar `read_only: true`.",
+                )
+                raw_tmpfs = svc.get("tmpfs", [])
+                tmpfs_entries = (
+                    [raw_tmpfs]
+                    if isinstance(raw_tmpfs, str)
+                    else [str(item) for item in raw_tmpfs]
+                    if isinstance(raw_tmpfs, list)
+                    else []
+                )
+                tmpfs_by_target = dict(_parse_tmpfs_spec(entry) for entry in tmpfs_entries)
+                self.assertIn(
+                    "/tmp",
+                    tmpfs_by_target,
+                    f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar "
+                    f"`tmpfs` limitado para '/tmp' (encontrado: {raw_tmpfs!r}).",
+                )
+                tmp_opts = tmpfs_by_target["/tmp"]
+                for required_opt in ("nosuid", "nodev"):
+                    self.assertIn(
+                        required_opt,
+                        tmp_opts,
+                        f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar "
+                        f"`{required_opt}` no `tmpfs` de '/tmp' (encontrado: {raw_tmpfs!r}).",
+                    )
+                self.assertTrue(
+                    _has_positive_tmpfs_size(tmp_opts),
+                    f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar "
+                    f"`size=<limite>` explícito no `tmpfs` de '/tmp' (encontrado: {raw_tmpfs!r}).",
+                )
+
                 env_map = svc.get("environment", {})
                 secret_expr = str(env_map.get(secret_env_var, ""))
                 self.assertTrue(
@@ -573,6 +808,15 @@ class ContainerHardeningTests(unittest.TestCase):
             with self.subTest(rendered_service=service_name):
                 svc = rendered_services[service_name]
                 self.assertIn("no-new-privileges:true", svc.get("security_opt", []))
+                self.assertIn("ALL", svc.get("cap_drop", []))
+                self.assertIs(svc.get("read_only"), True)
+                rendered_tmpfs = dict(
+                    _parse_tmpfs_spec(str(item)) for item in svc.get("tmpfs", [])
+                )
+                self.assertIn("/tmp", rendered_tmpfs)
+                self.assertIn("nosuid", rendered_tmpfs["/tmp"])
+                self.assertIn("nodev", rendered_tmpfs["/tmp"])
+                self.assertTrue(_has_positive_tmpfs_size(rendered_tmpfs["/tmp"]))
 
     def test_operational_compose_hardening_and_loopback_binds(self) -> None:
         compose_specs = (
@@ -644,7 +888,22 @@ class ContainerHardeningTests(unittest.TestCase):
                     "arkhe-federation-dev-password",
                     "0123456789abcdef0123456789abcdef",
                 ),
-                {},
+                {
+                    svc_name: {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    }
+                    for svc_name in (
+                        "cert-init",
+                        "arkhe-cognition",
+                        "arkhe-lean-verifier",
+                        "arkhe-evidence-anchor",
+                        "arkhe-runtime",
+                        "arkhe-safety-gateway",
+                    )
+                },
                 (),
                 False,
             ),
@@ -661,7 +920,38 @@ class ContainerHardeningTests(unittest.TestCase):
                     ),
                 ),
                 ("change-me-local-only",),
-                {},
+                {
+                    "solana-swap-gateway": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                    "arkhe-intra": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                    "otel-collector": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                    "prometheus": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/prometheus"),
+                        "bounded_tmpfs": ("/tmp", "/prometheus"),
+                    },
+                    "grafana": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/var/lib/grafana"),
+                        "bounded_tmpfs": ("/tmp", "/var/lib/grafana"),
+                    },
+                },
                 (),
                 False,
             ),
@@ -698,9 +988,101 @@ class ContainerHardeningTests(unittest.TestCase):
                 "ops/jobplan/docker-compose.yml",
                 JOBPLAN_COMPOSE_FILE,
                 {},
-                (),
-                (),
-                {},
+                (
+                    (
+                        "postgres",
+                        "POSTGRES_PASSWORD",
+                        "ARKHE_JOBPLAN_POSTGRES_PASSWORD",
+                        True,
+                    ),
+                    (
+                        "pgbouncer",
+                        "DB_PASSWORD",
+                        "ARKHE_JOBPLAN_POSTGRES_PASSWORD",
+                        True,
+                    ),
+                    (
+                        "keycloak",
+                        "KC_BOOTSTRAP_ADMIN_PASSWORD",
+                        "ARKHE_JOBPLAN_KC_ADMIN_PASSWORD",
+                        True,
+                    ),
+                    (
+                        "postgres-exporter",
+                        "DATA_SOURCE_NAME",
+                        "ARKHE_JOBPLAN_POSTGRES_PASSWORD",
+                        False,
+                    ),
+                    (
+                        "grafana",
+                        "GF_SECURITY_ADMIN_PASSWORD",
+                        "ARKHE_JOBPLAN_GRAFANA_PASSWORD",
+                        True,
+                    ),
+                    (
+                        "ask",
+                        "DATABASE_URL",
+                        "ARKHE_JOBPLAN_POSTGRES_PASSWORD",
+                        False,
+                    ),
+                ),
+                ("arkhe-dev", "admin-dev", "local-dev-only"),
+                {
+                    "postgres": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/var/run/postgresql"),
+                        "bounded_tmpfs": ("/tmp", "/var/run/postgresql"),
+                    },
+                    "pgbouncer": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/etc/pgbouncer", "/var/run/pgbouncer"),
+                        "bounded_tmpfs": ("/tmp", "/etc/pgbouncer", "/var/run/pgbouncer"),
+                    },
+                    "keycloak": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/opt/keycloak/data"),
+                        "bounded_tmpfs": ("/tmp", "/opt/keycloak/data"),
+                    },
+                    "kafka": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                    "postgres-exporter": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                    "grafana": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/var/lib/grafana"),
+                        "bounded_tmpfs": ("/tmp", "/var/lib/grafana"),
+                    },
+                    "otel-collector": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                    "prometheus": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/prometheus"),
+                        "bounded_tmpfs": ("/tmp", "/prometheus"),
+                    },
+                    "ask": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                },
                 (),
                 False,
             ),
@@ -731,8 +1113,16 @@ class ContainerHardeningTests(unittest.TestCase):
                     "observer": {"127.0.0.1:19004:19004"},
                 },
                 (),
-                (),
-                {},
+                ("../../../../:/workspace",),
+                {
+                    svc_name: {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    }
+                    for svc_name in ("node1", "node2", "node3", "observer")
+                },
                 (),
                 False,
             ),
@@ -992,6 +1382,33 @@ class ContainerHardeningTests(unittest.TestCase):
                 "POSTGRES_PASSWORD",
                 {},
             ),
+            (
+                "ops/jobplan/docker-compose.yml",
+                JOBPLAN_COMPOSE_FILE,
+                "ARKHE_JOBPLAN_POSTGRES_PASSWORD",
+                {
+                    "ARKHE_JOBPLAN_KC_ADMIN_PASSWORD": "ci-jobplan-kc-secret",
+                    "ARKHE_JOBPLAN_GRAFANA_PASSWORD": "ci-jobplan-grafana-secret",
+                },
+            ),
+            (
+                "ops/jobplan/docker-compose.yml",
+                JOBPLAN_COMPOSE_FILE,
+                "ARKHE_JOBPLAN_KC_ADMIN_PASSWORD",
+                {
+                    "ARKHE_JOBPLAN_POSTGRES_PASSWORD": "ci-jobplan-pg-secret",
+                    "ARKHE_JOBPLAN_GRAFANA_PASSWORD": "ci-jobplan-grafana-secret",
+                },
+            ),
+            (
+                "ops/jobplan/docker-compose.yml",
+                JOBPLAN_COMPOSE_FILE,
+                "ARKHE_JOBPLAN_GRAFANA_PASSWORD",
+                {
+                    "ARKHE_JOBPLAN_POSTGRES_PASSWORD": "ci-jobplan-pg-secret",
+                    "ARKHE_JOBPLAN_KC_ADMIN_PASSWORD": "ci-jobplan-kc-secret",
+                },
+            ),
         )
 
         for rel_path, compose_path, required_var, extra_env in dynamic_checks:
@@ -1121,6 +1538,127 @@ class ContainerHardeningTests(unittest.TestCase):
                     },
                 },
             ),
+            (
+                "deploy/federation/docker-compose.yml",
+                [
+                    docker,
+                    "compose",
+                    "-f",
+                    str(FEDERATION_COMPOSE_FILE),
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                {
+                    "ARKHE_FEDERATION_POSTGRES_PASSWORD": "ci-federation-pg-secret",
+                    "ARKHE_API_TOKEN": "ci-federation-api-token",
+                },
+                {
+                    svc_name: {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    }
+                    for svc_name in (
+                        "cert-init",
+                        "arkhe-cognition",
+                        "arkhe-lean-verifier",
+                        "arkhe-evidence-anchor",
+                        "arkhe-runtime",
+                        "arkhe-safety-gateway",
+                    )
+                },
+            ),
+            (
+                "ops/solana-swap-firewall/docker-compose.yml",
+                [
+                    docker,
+                    "compose",
+                    "-f",
+                    str(SOLANA_FIREWALL_COMPOSE_FILE),
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                {
+                    "ARKHE_SOLANA_SWAP_TOKEN": "ci-solana-swap-token",
+                    "GRAFANA_ADMIN_PASSWORD": "ci-solana-grafana-secret",
+                },
+                {
+                    svc_name: {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    }
+                    for svc_name in (
+                        "solana-swap-gateway",
+                        "arkhe-intra",
+                        "otel-collector",
+                        "prometheus",
+                        "grafana",
+                    )
+                },
+            ),
+            (
+                "ops/jobplan/docker-compose.yml",
+                [
+                    docker,
+                    "compose",
+                    "-f",
+                    str(JOBPLAN_COMPOSE_FILE),
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                {
+                    "ARKHE_JOBPLAN_POSTGRES_PASSWORD": "ci-jobplan-pg-secret",
+                    "ARKHE_JOBPLAN_KC_ADMIN_PASSWORD": "ci-jobplan-kc-secret",
+                    "ARKHE_JOBPLAN_GRAFANA_PASSWORD": "ci-jobplan-grafana-secret",
+                },
+                {
+                    svc_name: {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    }
+                    for svc_name in (
+                        "postgres",
+                        "pgbouncer",
+                        "keycloak",
+                        "kafka",
+                        "postgres-exporter",
+                        "grafana",
+                        "otel-collector",
+                        "prometheus",
+                        "ask",
+                    )
+                },
+            ),
+            (
+                "kernel/arkhe-chain/testnet/docker-compose.yml",
+                [
+                    docker,
+                    "compose",
+                    "-f",
+                    str(KERNEL_TESTNET_COMPOSE_FILE),
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                {},
+                {
+                    svc_name: {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    }
+                    for svc_name in ("node1", "node2", "node3", "observer")
+                },
+            ),
         )
 
         for rel_path, cmd, extra_env, strict_rendered in rendered_compose_checks:
@@ -1172,6 +1710,110 @@ class ContainerHardeningTests(unittest.TestCase):
                                 f"Serviço renderizado '{service_name}' em {rel_path} deve declarar "
                                 f"`size=<limite>` no `tmpfs` de {mount!r} (encontrado: {tmpfs_list!r}).",
                             )
+
+    def test_kernel_testnet_compose_restricts_workspace_mounts(self) -> None:
+        self.assertTrue(
+            KERNEL_TESTNET_COMPOSE_FILE.is_file(),
+            "Manifesto esperado não encontrado: kernel/arkhe-chain/testnet/docker-compose.yml",
+        )
+        raw_text = KERNEL_TESTNET_COMPOSE_FILE.read_text(encoding="utf-8")
+        self.assertNotIn(
+            "../../../../:/workspace",
+            raw_text,
+            "kernel/arkhe-chain/testnet/docker-compose.yml não pode montar o monorepo inteiro em `/workspace:rw`.",
+        )
+
+        parsed = yaml.safe_load(raw_text)
+        self.assertIsInstance(parsed, dict)
+        services = parsed.get("services", {})
+        expected_ro_targets = {
+            "/workspace/target",
+            "/workspace/kernel/arkhe-chain/testnet/scripts",
+        }
+        expected_rw_target = "/workspace/kernel/arkhe-chain/testnet/local"
+
+        for service_name in ("node1", "node2", "node3", "observer"):
+            with self.subTest(source="yaml", service=service_name):
+                svc = services.get(service_name)
+                self.assertIsInstance(svc, dict)
+                assert isinstance(svc, dict)
+                volumes = svc.get("volumes", [])
+                self.assertIsInstance(volumes, list)
+                ro_targets: set[str] = set()
+                rw_targets: set[str] = set()
+                for entry in volumes:
+                    spec = str(entry).strip()
+                    parts = spec.split(":")
+                    self.assertGreaterEqual(
+                        len(parts),
+                        2,
+                        f"Volume malformado em {service_name}: {spec!r}",
+                    )
+                    target = parts[1].strip()
+                    mode = parts[2].strip() if len(parts) >= 3 else "rw"
+                    self.assertNotEqual(
+                        target,
+                        "/workspace",
+                        f"Serviço '{service_name}' não pode montar `/workspace` inteiro ({spec!r}).",
+                    )
+                    if mode == "ro":
+                        ro_targets.add(target)
+                    else:
+                        rw_targets.add(target)
+                self.assertEqual(
+                    ro_targets,
+                    expected_ro_targets,
+                    f"Serviço '{service_name}' deve montar binário e scripts em modo `:ro`.",
+                )
+                self.assertEqual(
+                    rw_targets,
+                    {expected_rw_target},
+                    f"Serviço '{service_name}' deve restringir escrita apenas ao volume isolado `{expected_rw_target}`.",
+                )
+
+        docker = shutil.which("docker")
+        if not docker:
+            return
+        compose_check = subprocess.run(
+            [docker, "compose", "version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if compose_check.returncode != 0:
+            return
+
+        rendered_res = subprocess.run(
+            [
+                docker,
+                "compose",
+                "-f",
+                str(KERNEL_TESTNET_COMPOSE_FILE),
+                "config",
+                "--format",
+                "json",
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(rendered_res.returncode, 0, rendered_res.stderr)
+        rendered_services = json.loads(rendered_res.stdout).get("services", {})
+        for service_name in ("node1", "node2", "node3", "observer"):
+            with self.subTest(source="rendered", service=service_name):
+                svc = rendered_services[service_name]
+                ro_targets = set()
+                rw_targets = set()
+                for vol in svc.get("volumes", []):
+                    target = str(vol.get("target", "")).strip()
+                    self.assertNotEqual(target, "/workspace")
+                    if vol.get("read_only") is True:
+                        ro_targets.add(target)
+                    else:
+                        rw_targets.add(target)
+                self.assertEqual(ro_targets, expected_ro_targets)
+                self.assertEqual(rw_targets, {expected_rw_target})
 
     def test_gpu_readonly_cache_env_and_bounded_tmpfs(self) -> None:
         required_cache_subdir_vars = (
@@ -1305,6 +1947,157 @@ class ContainerHardeningTests(unittest.TestCase):
         self.assertIn("nosuid", rendered_tmpfs["/tmp"])
         self.assertIn("nodev", rendered_tmpfs["/tmp"])
         self.assertTrue(_has_positive_tmpfs_size(rendered_tmpfs["/tmp"]))
+
+    def test_dependabot_multi_ecosystem_gate_fail_closed_negative_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            (tmp_root / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+            (tmp_root / ".github" / "workflows" / "ci.yml").write_text(
+                "name: CI\non: [push]\n", encoding="utf-8"
+            )
+            (tmp_root / "Cargo.toml").write_text('[workspace]\nmembers = []\n', encoding="utf-8")
+            (tmp_root / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+            (tmp_root / "package.json").write_text('{"name": "demo"}\n', encoding="utf-8")
+            (tmp_root / "ops" / "app").mkdir(parents=True, exist_ok=True)
+            (tmp_root / "ops" / "app" / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            (tmp_root / "svc").mkdir(parents=True, exist_ok=True)
+            (tmp_root / "svc" / "go.mod").write_text("module example.com/svc\n", encoding="utf-8")
+
+            missing_violations = _audit_dependabot_multi_ecosystem(tmp_root)
+            self.assertEqual(len(missing_violations), 1)
+            self.assertIn("dependabot-missing:", missing_violations[0])
+
+            cfg_file = tmp_root / ".github" / "dependabot.yml"
+            cfg_file.write_text(
+                """\
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 10
+    groups:
+      cargo-minor:
+        patterns: ["*"]
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      docker-minor:
+        patterns: ["*"]
+""",
+                encoding="utf-8",
+            )
+            bad_violations = _audit_dependabot_multi_ecosystem(tmp_root)
+            joined_bad = "\n".join(bad_violations)
+            self.assertIn("dependabot-schedule-not-weekly:", joined_bad)
+            self.assertIn("dependabot-invalid-pr-limit:", joined_bad)
+            self.assertIn("dependabot-missing-groups:", joined_bad)
+            self.assertIn("ecossistema `pip`", joined_bad)
+            self.assertIn("ecossistema `npm`", joined_bad)
+            self.assertIn("ecossistema `gomod`", joined_bad)
+            self.assertIn("dependabot-uncovered-docker-dirs:", joined_bad)
+            self.assertIn("/ops/app", joined_bad)
+
+            cfg_file.write_text(
+                """\
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      pip-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+  - package-ecosystem: "docker"
+    directories:
+      - "/ops/app"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      docker-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+  - package-ecosystem: "gomod"
+    directory: "/svc"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      gomod-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+""",
+                encoding="utf-8",
+            )
+            self.assertEqual(_audit_dependabot_multi_ecosystem(tmp_root), [])
+
+    def test_repo_dependabot_covers_all_ecosystems_with_weekly_groups(self) -> None:
+        detected = _discover_repo_ecosystems(ROOT)
+        self.assertEqual(
+            detected,
+            {"github-actions", "cargo", "pip", "npm", "docker", "gomod"},
+        )
+        violations = _audit_dependabot_multi_ecosystem(ROOT, DEPENDABOT_FILE)
+        self.assertEqual(
+            violations,
+            [],
+            msg="Violações fail-closed em .github/dependabot.yml:\n"
+            + "\n".join(f"  - {v}" for v in violations),
+        )
 
 
 if __name__ == "__main__":

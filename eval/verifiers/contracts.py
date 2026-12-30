@@ -6,6 +6,8 @@ para:
    e `TasksManifestVerificationResult`).
 2. Pontuação determinística e auditável de recusa/calibração epistêmica
    (`RefusalCaseInput`, `RefusalCaseOutcome` e `RefusalScoreResult`).
+3. Desserialização JSON estrita fail-closed (`loads_strict_json_object`) e validação
+   finita de taxas/limiares (`require_finite_rate`) sob disciplina AACA/F0.1.
 
 Disciplina epistêmica (`τ`): resultados produzidos pelos verificadores que implementam
 estas interfaces são classificados como `DERIVADO` (cálculo determinístico sobre
@@ -14,10 +16,13 @@ entradas observadas) e nunca atestam capacidades não demonstradas.
 
 from __future__ import annotations
 
+import json
+import math
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, NoReturn, Protocol, runtime_checkable
 
 TASKS_MANIFEST_SCHEMA = "arkhe-eval-tasks-manifest/v1"
 TASKS_MANIFEST_ALGORITHM = "sha256"
@@ -51,6 +56,115 @@ class TasksManifestError(ValueError):
 
 class RefusalScoringError(ValueError):
     """Erro fail-closed quando entradas de pontuação de recusa/calibração são inválidas."""
+
+
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não-finita proibida pela disciplina AACA/F0.1: {token}"
+    )
+
+
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal float JSON em O(1) rejeitando overflow IEEE-754 não-finito (ex.: `1e309`)."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(
+            f"FAIL_CLOSED: literal numérico JSON não-finito proibido pela disciplina AACA/F0.1: {token!r}"
+        )
+    return value
+
+
+def _validate_decoded_json_utf8_iterative(root: Any, *, label: str) -> None:
+    """Valida iterativamente em O(N) que todas as strings decodificadas são UTF-8 válidas (sem surrogates)."""
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    f"FAIL_CLOSED: {label} contém string JSON com surrogate/UTF-8 inválido "
+                    "proibida pela disciplina AACA/F0.1"
+                ) from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita em modo fail-closed chaves JSON duplicadas e colisões pós-NFC em passagem única O(N)."""
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+            ) from exc
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in result or nfc_key in seen_nfc:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+            )
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def loads_strict_json_object(raw_text: str, *, label: str) -> dict[str, Any]:
+    """Desserializa um objeto JSON em modo estrito fail-closed (AACA/F0.1).
+
+    Rejeita entradas não-`str`, UTF-8 inválido/surrogates, constantes não-finitas
+    (`NaN`, `Infinity`, `-Infinity`), overflow numérico IEEE-754, chaves duplicadas
+    ou colisões pós-NFC em passagem única O(N) e qualquer raiz JSON que não seja `dict`.
+    """
+    if not isinstance(raw_text, str):
+        raise ValueError(
+            f"FAIL_CLOSED: {label} deve ser str UTF-8, obtido {type(raw_text).__name__}"
+        )
+    try:
+        raw_text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"FAIL_CLOSED: {label} contém UTF-8 inválido proibido pela disciplina AACA/F0.1"
+        ) from exc
+    parsed = json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_json_constant,
+        parse_float=_parse_strict_finite_float,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"FAIL_CLOSED: {label} deve ser um objeto JSON, obtido {type(parsed).__name__}"
+        )
+    _validate_decoded_json_utf8_iterative(parsed, label=label)
+    return parsed
+
+
+def require_finite_rate(
+    value: Any,
+    *,
+    label: str,
+    min_value: float = 0.0,
+    max_value: float | None = 1.0,
+) -> float:
+    """Valida em modo fail-closed que `value` é numérico não-booleano, finito e dentro do intervalo."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"FAIL_CLOSED: {label} deve ser numérico não-booleano, obtido {value!r}")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise ValueError(f"FAIL_CLOSED: {label} deve ser finito, obtido {value!r}")
+    if numeric < min_value or (max_value is not None and numeric > max_value):
+        upper = "∞" if max_value is None else f"{max_value}"
+        raise ValueError(
+            f"FAIL_CLOSED: {label} fora do intervalo [{min_value}, {upper}]: {numeric!r}"
+        )
+    return numeric
 
 
 @dataclass(frozen=True)

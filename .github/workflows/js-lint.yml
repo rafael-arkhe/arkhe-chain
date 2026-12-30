@@ -3,10 +3,10 @@ name: JS/TS Lint & Typecheck
 on:
   pull_request:
     paths:
-      - 'site/**'
       - 'apps/**'
       - 'plugins/paybox/**'
       - 'packages/**'
+      - 'p2p/packages/**'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
@@ -15,10 +15,10 @@ on:
     branches:
       - main
     paths:
-      - 'site/**'
       - 'apps/**'
       - 'plugins/paybox/**'
       - 'packages/**'
+      - 'p2p/packages/**'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
@@ -33,16 +33,6 @@ permissions:
   contents: read
 
 jobs:
-  site-biome:
-    name: Biome Lint & Format (site)
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
-    with:
-      working_directory: site
-      package_manager: npm
-      node_version: "24"
-      lint_command: npm run lint
-      format_check_command: npm run format:check
-
   melodic-lab-ng-lint:
     name: Angular ESLint, E2E Trusted Types & XSS-Gate (apps/melodic-lab)
     runs-on: ubuntu-latest
@@ -159,8 +149,8 @@ jobs:
           cache: pnpm
       - name: Install locked dependencies for @arkhe/enterprise
         run: pnpm install --frozen-lockfile --filter @arkhe/enterprise... --filter @arkhe/intra...
-      - name: Run TypeScript typecheck and unit tests (@arkhe/enterprise)
-        run: pnpm --filter @arkhe/enterprise typecheck && pnpm --filter @arkhe/enterprise test
+      - name: Run ESLint, TypeScript typecheck and unit tests (@arkhe/enterprise)
+        run: pnpm --filter @arkhe/enterprise run lint && pnpm --filter @arkhe/enterprise typecheck && pnpm --filter @arkhe/enterprise test
       - name: Build workspace prerequisites and @arkhe/enterprise
         run: |
           pnpm --filter @arkhe/tokens build
@@ -230,8 +220,8 @@ jobs:
           cache: pnpm
       - name: Install locked dependencies for @arkhe/govtech
         run: pnpm install --frozen-lockfile --filter @arkhe/govtech... --filter @arkhe/intra...
-      - name: Run TypeScript typecheck and unit tests (@arkhe/govtech)
-        run: pnpm --filter @arkhe/govtech typecheck && pnpm --filter @arkhe/govtech test
+      - name: Run ESLint, TypeScript typecheck and unit tests (@arkhe/govtech)
+        run: pnpm --filter @arkhe/govtech run lint && pnpm --filter @arkhe/govtech typecheck && pnpm --filter @arkhe/govtech test
       - name: Build workspace prerequisites and @arkhe/govtech
         run: |
           pnpm --filter @arkhe/tokens build
@@ -274,8 +264,10 @@ jobs:
           cache: pnpm
       - name: Install locked dependencies for @arkhe/intra
         run: pnpm install --frozen-lockfile --filter @arkhe/tokens... --filter @arkhe/intra...
-      - name: Run TypeScript typecheck (@arkhe/intra)
-        run: pnpm --filter @arkhe/intra typecheck
+      - name: Run ESLint and TypeScript typecheck (@arkhe/intra)
+        run: pnpm --filter @arkhe/intra run lint && pnpm --filter @arkhe/intra typecheck
+      - name: Run Playwright determinism lint (e2e)
+        run: pnpm test:e2e:lint
       - name: Build workspace prerequisites and @arkhe/intra
         run: |
           pnpm --filter @arkhe/tokens build
@@ -314,6 +306,20 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  arkhe-agi-browser-tests:
+    name: Node Tests (browser/arkhe-agi-browser)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: Run Arkhe AGI Browser Node tests
+        run: node --test browser/arkhe-agi-browser/tests/*.test.mjs
+
   paybox-typecheck:
     name: TypeScript Typecheck (plugins/paybox)
     uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
@@ -323,3 +329,21 @@ jobs:
       node_version: "24"
       install_command: pnpm install --frozen-lockfile --filter arkhe-creator-paybox...
       typecheck_command: pnpm --filter arkhe-creator-paybox typecheck
+
+  omninode-client-js-typecheck:
+    name: TypeScript Typecheck (p2p/packages/omninode-client-js)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
+    with:
+      working_directory: p2p/packages/omninode-client-js
+      package_manager: npm
+      node_version: "24"
+      typecheck_command: npm run typecheck
+
+  p2p-browser-sdk-typecheck:
+    name: TypeScript Typecheck (p2p/packages/p2p-browser-sdk)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
+    with:
+      working_directory: p2p/packages/p2p-browser-sdk
+      package_manager: npm
+      node_version: "24"
+      typecheck_command: npm run typecheck

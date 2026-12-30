@@ -97,6 +97,96 @@ pub const SIGNED_SLA_WINDOW_DOMAIN: &[u8] = b"ARKHE-SLA-WINDOW-V1\n";
 /// Limite máximo de bytes por linha em `events.jsonl` para evitar alocação ilimitada.
 pub const MAX_METER_LINE_BYTES: usize = 64 * 1024;
 
+/// Ordem canônica de variáveis de ambiente consultadas para resolver [`RuntimeEnvironment`].
+pub const RUNTIME_ENV_VAR_KEYS: [&str; 3] = ["ARKHE_ENV", "APP_ENV", "ENV"];
+
+/// Ambiente de execução canônico resolvido a partir de `ARKHE_ENV` (com fallback
+/// para `APP_ENV` e `ENV`).
+///
+/// Segue a política fail-closed do Arkhe: valores ausentes, vazios ou desconhecidos
+/// assumem [`Self::Production`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeEnvironment {
+    /// Desenvolvimento, teste ou execução local.
+    Development,
+    /// Homologação / staging.
+    Staging,
+    /// Produção (padrão fail-closed quando `ARKHE_ENV` está ausente ou desconhecido).
+    Production,
+}
+
+impl RuntimeEnvironment {
+    /// Resolve o ambiente a partir das variáveis de ambiente do processo
+    /// (`ARKHE_ENV`, `APP_ENV`, `ENV`), assumindo [`Self::Production`] em modo fail-closed.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Resolve o ambiente usando uma função determinística de consulta (sem ler `std::env`),
+    /// assumindo [`Self::Production`] quando nenhuma variável estiver definida ou reconhecida.
+    #[must_use]
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let raw = RUNTIME_ENV_VAR_KEYS.into_iter().find_map(|key| {
+            lookup(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        });
+        Self::from_env_value(raw.as_deref())
+    }
+
+    /// Interpreta um valor opcional de `ARKHE_ENV`; ausente, vazio ou desconhecido resolve
+    /// fail-closed para [`Self::Production`].
+    #[must_use]
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("development" | "dev" | "local" | "test" | "testing") => Self::Development,
+            Some("staging" | "stage" | "stg" | "homolog" | "homologacao" | "preprod") => {
+                Self::Staging
+            }
+            _ => Self::Production,
+        }
+    }
+
+    /// Retorna `true` quando o ambiente resolvido é [`Self::Production`].
+    #[must_use]
+    pub const fn is_production(self) -> bool {
+        matches!(self, Self::Production)
+    }
+
+    /// Retorna o rótulo textual canônico do ambiente.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Development => "development",
+            Self::Staging => "staging",
+            Self::Production => "production",
+        }
+    }
+}
+
+impl std::fmt::Display for RuntimeEnvironment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<&str> for RuntimeEnvironment {
+    fn from(value: &str) -> Self {
+        Self::from_env_value(Some(value))
+    }
+}
+
+impl From<String> for RuntimeEnvironment {
+    fn from(value: String) -> Self {
+        Self::from_env_value(Some(value.as_str()))
+    }
+}
+
 /// Operator public key used to verify signed caller identity tokens (P-03).
 /// Separate from `X-Arkhe-Seat` (which remains strictly a metering unit).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -859,15 +949,22 @@ fn meter_index_registry() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<MeterInde
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn meter_index_for_dir(dir: &Path) -> Arc<Mutex<MeterIndex>> {
+fn meter_index_for_dir_in(
+    registry_mutex: &Mutex<HashMap<PathBuf, Arc<Mutex<MeterIndex>>>>,
+    dir: &Path,
+) -> anyhow::Result<Arc<Mutex<MeterIndex>>> {
     let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let mut registry = meter_index_registry()
+    let mut registry = registry_mutex
         .lock()
-        .expect("meter index registry lock");
-    registry
+        .map_err(|_| anyhow::anyhow!("meter index registry mutex poisoned (fail-closed)"))?;
+    Ok(registry
         .entry(key)
         .or_insert_with(|| Arc::new(Mutex::new(MeterIndex::default())))
-        .clone()
+        .clone())
+}
+
+fn meter_index_for_dir(dir: &Path) -> anyhow::Result<Arc<Mutex<MeterIndex>>> {
+    meter_index_for_dir_in(meter_index_registry(), dir)
 }
 
 /// Registra um evento de medição em `events.jsonl` com idempotência e persistência durável
@@ -885,8 +982,10 @@ pub fn record(dir: &Path, event: &MeterEvent) -> anyhow::Result<MeterOutcome> {
     }
     fs::create_dir_all(dir)?;
     let path = dir.join("events.jsonl");
-    let dir_index = meter_index_for_dir(dir);
-    let mut index = dir_index.lock().expect("meter index lock");
+    let dir_index = meter_index_for_dir(dir)?;
+    let mut index = dir_index
+        .lock()
+        .map_err(|_| anyhow::anyhow!("meter index mutex poisoned (fail-closed)"))?;
     index.sync_from_disk(&path)?;
     if let Some((prior_seat, prior_receipt_id)) = index.keys.get(&event.idempotency_key) {
         if prior_seat != &event.seat || prior_receipt_id != &event.receipt_id {
@@ -1989,5 +2088,54 @@ mod tests {
             );
             let _ = fs::remove_dir_all(&over_dir);
         }
+    }
+
+    #[test]
+    fn meter_index_for_dir_in_fails_closed_on_poisoned_registry_mutex() {
+        let dir = unique_temp_dir("poison-registry");
+        fs::create_dir_all(&dir).unwrap();
+        let registry: Mutex<HashMap<PathBuf, Arc<Mutex<MeterIndex>>>> = Mutex::new(HashMap::new());
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _guard = registry.lock().unwrap();
+                    panic!("simulated panic while holding meter index registry lock");
+                })
+                .join();
+        });
+
+        let err = meter_index_for_dir_in(&registry, &dir).unwrap_err();
+        assert!(
+            err.to_string().contains("poisoned"),
+            "esperava erro de mutex envenenado em meter_index_for_dir_in, recebeu: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_fails_closed_on_poisoned_dir_meter_index_mutex() {
+        let dir = unique_temp_dir("poison-dir-index");
+        fs::create_dir_all(&dir).unwrap();
+        let dir_index = meter_index_for_dir(&dir).unwrap();
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _guard = dir_index.lock().unwrap();
+                    panic!("simulated panic while holding per-dir meter index lock");
+                })
+                .join();
+        });
+
+        let ev = event("k-poison-1");
+        let err = record(&dir, &ev).unwrap_err();
+        assert!(
+            err.to_string().contains("poisoned"),
+            "esperava erro de mutex envenenado em record(), recebeu: {err}"
+        );
+        let canonical = fs::canonicalize(&dir).unwrap();
+        let _ = meter_index_registry()
+            .lock()
+            .map(|mut reg| reg.remove(&canonical));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

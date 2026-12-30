@@ -1,0 +1,58 @@
+---
+# Política base fail-closed para Domínio B: bloqueia todo tráfego Ingress e Egress por padrão
+# (incluindo DNS clearnet UDP/TCP 53 e saídas TCP/UDP arbitrárias — invariante I-06).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omninode-domain-b-default-deny
+  namespace: arkhe-domain-b
+  labels:
+    app.kubernetes.io/name: omninode-domain-b
+    arkhe.io/domain: domain-b
+    security.arkhe.io/policy: default-deny
+    security.arkhe.io/privacy-overlay: tor-wireguard
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: omninode-domain-b
+      arkhe.io/domain: domain-b
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []
+---
+# Política restritiva explícita para Domínio B: autoriza apenas saída UDP 51820 para o
+# gateway WireGuard dedicado do enclave. Nenhum tráfego clearnet ou DNS (53) é permitido.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: omninode-domain-b-allow-wireguard-only
+  namespace: arkhe-domain-b
+  labels:
+    app.kubernetes.io/name: omninode-domain-b
+    arkhe.io/domain: domain-b
+    security.arkhe.io/policy: allow-wireguard-egress-only
+    security.arkhe.io/privacy-overlay: tor-wireguard
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: omninode-domain-b
+      arkhe.io/domain: domain-b
+    matchExpressions:
+      - key: arkhe.io/quarantine
+        operator: NotIn
+        values:
+          - "true"
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - ipBlock:
+            # Substituir pelo CIDR /32 do gateway WireGuard de Domínio B no deploy.
+            cidr: 198.51.100.10/32
+      ports:
+        - protocol: UDP
+          port: 51820

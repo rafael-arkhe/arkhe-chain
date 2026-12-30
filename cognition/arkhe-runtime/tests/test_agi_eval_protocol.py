@@ -4138,6 +4138,221 @@ def test_build_manifest_from_multiple_junit_xmls_fails_closed_when_required_test
     assert exc_missing.value.item_id == "H4"
 
 
+def test_validate_junit_tree_invariants_closes_fail_open_gaps_and_enforces_status_allowlist(
+    tmp_path: Path,
+) -> None:
+    """Consumidor fail-closed: cobre as 4 brechas JUnit + allowlist status/result e compatibilidade pytest/nextest."""
+    from arkhe_runtime.patchwork_audit import (
+        _JUNIT_ALLOWED_TESTCASE_STATUSES,
+        PatchworkAuditError,
+        _validate_junit_tree_invariants,
+        build_default_patchwork_scorecard_v2,
+        build_execution_receipt_from_junit_xml,
+        derive_required_test_ids_by_item,
+    )
+
+    assert isinstance(_JUNIT_ALLOWED_TESTCASE_STATUSES, frozenset)
+    assert {"passed", "ok", "run", "completed"}.issubset(_JUNIT_ALLOWED_TESTCASE_STATUSES)
+    assert callable(_validate_junit_tree_invariants)
+
+    required = derive_required_test_ids_by_item()
+    e1_ids = required["E1"]
+    assert len(e1_ids) >= 2
+
+    def _render_cases(extra_attrs: str = "") -> str:
+        cases: list[str] = []
+        for test_id in e1_ids:
+            test_path, test_name = test_id.split("::", 1)
+            classname = test_path.removesuffix(".py").replace("/", ".")
+            cases.append(
+                f'<testcase classname="{classname}" name="{test_name}" time="0.010"{extra_attrs} />'
+            )
+        return "".join(cases)
+
+    valid_cases = _render_cases()
+    n_cases = len(e1_ids)
+
+    # 1. Brecha 1: <testsuites failures/errors/skipped/disabled> > 0 -> rejeitado fail-closed.
+    for attr in ("failures", "errors", "skipped", "disabled"):
+        xml_path = tmp_path / f"root_{attr}.xml"
+        xml_path.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            f'<testsuites name="pytest tests" {attr}="1">'
+            f'<testsuite name="pytest" tests="{n_cases}" failures="0" errors="0" skipped="0">'
+            f"{valid_cases}"
+            "</testsuite></testsuites>",
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_root_attr:
+            build_execution_receipt_from_junit_xml(
+                xml_path,
+                item_ids=("E1",),
+                git_commit="abc1234",
+                suite_name="dim-e",
+                command=f"pytest --junitxml=root_{attr}.xml",
+            )
+        assert exc_root_attr.value.reason == "junit_xml_contains_failures_or_skipped"
+
+    # 2. Brecha 2: <testsuite disabled="1"> -> rejeitado fail-closed.
+    disabled_suite_xml = tmp_path / "suite_disabled.xml"
+    disabled_suite_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuites name="nextest-run">'
+        f'<testsuite name="dim-e" tests="{n_cases}" disabled="1" failures="0" errors="0">'
+        f"{valid_cases}"
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_disabled:
+        build_execution_receipt_from_junit_xml(
+            disabled_suite_xml,
+            item_ids=("E1",),
+            git_commit="abc1234",
+            suite_name="dim-e",
+            command="cargo nextest run",
+        )
+    assert exc_disabled.value.reason == "junit_xml_contains_failures_or_skipped"
+
+    # 3. Brecha 3: truncamento tests != len(testcases) em <testsuite> e em <testsuites>.
+    truncated_suite_xml = tmp_path / "truncated_suite.xml"
+    truncated_suite_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuites name="pytest tests">'
+        f'<testsuite name="pytest" tests="{n_cases + 1}" failures="0" errors="0" skipped="0">'
+        f"{valid_cases}"
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_trunc_suite:
+        build_execution_receipt_from_junit_xml(
+            truncated_suite_xml,
+            item_ids=("E1",),
+            git_commit="abc1234",
+            suite_name="dim-e",
+            command="pytest --junitxml=truncated_suite.xml",
+        )
+    assert exc_trunc_suite.value.reason == "invalid_junit_xml"
+
+    truncated_root_xml = tmp_path / "truncated_root.xml"
+    truncated_root_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        f'<testsuites name="nextest-run" tests="{n_cases + 2}" failures="0" errors="0">'
+        f'<testsuite name="dim-e" tests="{n_cases}" disabled="0" failures="0" errors="0">'
+        f"{valid_cases}"
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_trunc_root:
+        build_execution_receipt_from_junit_xml(
+            truncated_root_xml,
+            item_ids=("E1",),
+            git_commit="abc1234",
+            suite_name="dim-e",
+            command="cargo nextest run",
+        )
+    assert exc_trunc_root.value.reason == "invalid_junit_xml"
+
+    # 4. Brecha 4: <error>/<failure>/<skipped> em nível de <testsuite> e de <testsuites>.
+    for tag in ("error", "failure", "skipped"):
+        suite_level_xml = tmp_path / f"suite_level_{tag}.xml"
+        suite_level_xml.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<testsuites name="pytest tests">'
+            f'<testsuite name="pytest" tests="{n_cases}" failures="0" errors="0" skipped="0">'
+            f'<{tag} message="suite level {tag}" />'
+            f"{valid_cases}"
+            "</testsuite></testsuites>",
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_suite_tag:
+            build_execution_receipt_from_junit_xml(
+                suite_level_xml,
+                item_ids=("E1",),
+                git_commit="abc1234",
+                suite_name="dim-e",
+                command=f"pytest --junitxml=suite_level_{tag}.xml",
+            )
+        assert exc_suite_tag.value.reason == "junit_xml_contains_failures_or_skipped"
+
+        root_level_xml = tmp_path / f"root_level_{tag}.xml"
+        root_level_xml.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<testsuites name="pytest tests">'
+            f'<{tag} message="root level {tag}" />'
+            f'<testsuite name="pytest" tests="{n_cases}" failures="0" errors="0" skipped="0">'
+            f"{valid_cases}"
+            "</testsuite></testsuites>",
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_root_tag:
+            build_execution_receipt_from_junit_xml(
+                root_level_xml,
+                item_ids=("E1",),
+                git_commit="abc1234",
+                suite_name="dim-e",
+                command=f"pytest --junitxml=root_level_{tag}.xml",
+            )
+        assert exc_root_tag.value.reason == "junit_xml_contains_failures_or_skipped"
+
+    # 5. Allowlist status/result em <testcase>: valores fora da allowlist falham fechado.
+    for attr_name, bad_val in (
+        ("status", "failed"),
+        ("result", "skipped"),
+        ("status", "notrun"),
+        ("result", "suppressed"),
+        ("status", ""),
+    ):
+        bad_status_xml = tmp_path / f"tc_{attr_name}_{bad_val or 'empty'}.xml"
+        bad_attr_fragment = f' {attr_name}="{bad_val}"'
+        bad_cases = _render_cases(extra_attrs=bad_attr_fragment)
+        bad_status_xml.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<testsuites name="pytest tests">'
+            f'<testsuite name="pytest" tests="{n_cases}" failures="0" errors="0" skipped="0">'
+            f"{bad_cases}"
+            "</testsuite></testsuites>",
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_status:
+            build_execution_receipt_from_junit_xml(
+                bad_status_xml,
+                item_ids=("E1",),
+                git_commit="abc1234",
+                suite_name="dim-e",
+                command="pytest --junitxml=bad_status.xml",
+            )
+        assert exc_status.value.reason == "junit_xml_contains_failures_or_skipped"
+
+    # 6. Compatibilidade positiva: pytest, cargo nextest e atributos status/result permitidos.
+    nextest_xml = tmp_path / "nextest_valid.xml"
+    allowed_cases = _render_cases(extra_attrs=' status="passed" result="completed"')
+    nextest_xml.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f'<testsuites name="nextest-run" tests="{n_cases}" failures="0" errors="0">'
+        f'<testsuite name="arkhe-runtime" tests="{n_cases}" disabled="0" errors="0" failures="0">'
+        f"{allowed_cases}"
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    receipt = build_execution_receipt_from_junit_xml(
+        nextest_xml,
+        item_ids=("E1",),
+        git_commit="abc1234",
+        suite_name="nextest-e1",
+        command="cargo nextest run --profile ci",
+    )
+    assert set(receipt.passed_tests) == set(e1_ids)
+    assert receipt.failed_tests == ()
+
+    repo_root = Path(__file__).resolve().parents[3]
+    scorecard = build_default_patchwork_scorecard_v2(
+        repo_root=repo_root,
+        execution_receipts=(receipt,),
+    )
+    assert scorecard.to_dict()["c2_score"] == 0
+    assert scorecard.global_agi_validated is False
+
+
 def test_strict_json_loads_ood_preregistration_and_run_ood_evaluation_fail_closed(
     tmp_path: Path,
 ) -> None:
@@ -4873,3 +5088,62 @@ def test_patchwork_audit_local_isfinite_guard_rejects_ieee754_overflow(tmp_path:
         with pytest.raises(PatchworkAuditError) as exc_aaca:
             load_aaca_bundles_file(aaca_path)
         assert exc_aaca.value.reason == _NON_FINITE_JSON_ERROR_REASON
+
+
+@pytest.mark.parametrize(
+    "bad_hex64",
+    [
+        "aa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "0xaa" + (" " * 60) + "bb",
+        "A" * 64,
+    ],
+)
+def test_agi_eval_protocol_hex64_validators_reject_whitespace_and_uppercase(
+    bad_hex64: str,
+) -> None:
+    """Validadores hex64 de agi_eval_protocol devem rejeitar whitespace interno e hex maiúsculo."""
+    from arkhe_runtime.agi_eval_protocol import (
+        AgiEvalProtocolError,
+        VersionedHumanBaseline,
+        _require_hex64,
+    )
+
+    with pytest.raises(AgiEvalProtocolError) as exc_req:
+        _require_hex64(bad_hex64, "digest")
+    assert exc_req.value.reason == "invalid_digest"
+
+    with pytest.raises(AgiEvalProtocolError) as exc_baseline:
+        VersionedHumanBaseline(
+            version="v1.0.0",
+            collection_protocol="blinded_human_v1",
+            scores={"reasoning": 0.85},
+            sha256_digest=bad_hex64,
+        )
+    assert exc_baseline.value.reason == "invalid_human_baseline_digest"
+
+
+@pytest.mark.parametrize(
+    "bad_bytes32",
+    [
+        "0xaa" + (" " * 60) + "bb",
+        "0xaa" + ("\t" * 60) + "bb",
+        "0xaa" + ("\n" * 60) + "bb",
+        "0x" + ("A" * 64),
+    ],
+)
+def test_agi_eval_protocol_bytes32_validators_reject_whitespace_and_uppercase(
+    bad_bytes32: str,
+) -> None:
+    """Validadores bytes32 de agi_eval_protocol devem rejeitar whitespace interno e hex maiúsculo."""
+    from arkhe_runtime.agi_eval_protocol import (
+        AgiEvalProtocolError,
+        _validate_asm_g2_bytes32_hex,
+        _validate_bytes32_hex,
+    )
+
+    with pytest.raises(AgiEvalProtocolError):
+        _validate_bytes32_hex(bad_bytes32, field_name="claim_hash")
+    with pytest.raises(AgiEvalProtocolError):
+        _validate_asm_g2_bytes32_hex(bad_bytes32, field_name="receipt_digest")

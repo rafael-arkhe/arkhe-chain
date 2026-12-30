@@ -31,6 +31,7 @@ from arkhe_runtime.experiment_contract import (
     jcs_canonical_bytes,
     strict_json_loads,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 
 AUTHORITY_TOKEN_SIGNATURE_DOMAIN = b"ARKHE:L8:AUTHORITY_TOKEN:v1\x00"
 DITL_APPROVAL_SIGNATURE_DOMAIN = b"ARKHE:L8:DITL_APPROVAL:v1\x00"
@@ -57,13 +58,7 @@ _DITL_APPROVAL_ALLOWED_FIELDS: frozenset[str] = frozenset(
 
 
 def _is_hex_len(value: Any, length: int) -> bool:
-    if not isinstance(value, str) or len(value) != length:
-        return False
-    try:
-        bytes.fromhex(value)
-    except ValueError:
-        return False
-    return value == value.lower()
+    return is_strict_hex(value, expected_len=length)
 
 
 def _is_strict_non_neg_int(value: Any) -> bool:
@@ -742,9 +737,10 @@ class AuthorityToken:
 
         Contrato fail-closed:
         - Para emissão não-shadow em estágio `>= ASI-2` ou `requested_c2_level >= 2`, exige
-          `HumanEscalationBudget` validado via `validate_for_high_autonomy()`
-          (`enforcement_mode='ENFORCE'`, `min_deliberation_ms > 0` e
-          `max_resolutions_per_reviewer_per_window > 0`) antes de `evaluate()`, falhando em
+          `HumanEscalationBudget` avaliado via `evaluate_for_high_autonomy()`
+          (`enforcement_mode='ENFORCE'`, `min_deliberation_ms > 0`,
+          `max_resolutions_per_reviewer_per_window > 0`, `suspected_rubber_stamp_count == 0` e
+          `reviewer_high_load_count == 0`), falhando em
           `AuthorityTokenError("authority_token_hold:...")` quando inválido ou em HOLD;
         - Para emissão não-shadow com `autonomy_stage >= ASI-2` ou `requested_c2_level >= 2`,
           exige `cascade_revocation_sla_digest` não-nulo (SHA-256 hex 64 chars) em paridade
@@ -796,7 +792,6 @@ class AuthorityToken:
             from arkhe_runtime.fleet_quarantine import (
                 HUMAN_ESCALATION_INVALID_BUDGET_CODE,
                 HumanEscalationBudgetError,
-                assert_high_autonomy_escalation_decision_clean,
                 coerce_human_escalation_tracker,
             )
 
@@ -809,13 +804,6 @@ class AuthorityToken:
                     f"authority_token_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
                     "rastreador de HumanEscalationBudget indisponível."
                 )
-            if requires_high_autonomy_budget:
-                try:
-                    escalation_tracker.budget.validate_for_high_autonomy()
-                except HumanEscalationBudgetError as exc:
-                    raise AuthorityTokenError(
-                        f"authority_token_hold:{exc.reason_code}: {exc}"
-                    ) from exc
             if escalation_now_unix_ms is None:
                 if (
                     isinstance(issued_at_unix_secs, bool)
@@ -830,18 +818,16 @@ class AuthorityToken:
                 resolved_now_ms = round(float(issued_at_unix_secs) * 1000.0)
             else:
                 resolved_now_ms = escalation_now_unix_ms
-            escalation_decision = escalation_tracker.evaluate(now_unix_ms=resolved_now_ms)
-            if requires_high_autonomy_budget:
-                try:
-                    assert_high_autonomy_escalation_decision_clean(
-                        escalation_decision,
-                        operation_label="emissão de AuthorityToken",
+            try:
+                if requires_high_autonomy_budget:
+                    escalation_decision = escalation_tracker.evaluate_for_high_autonomy(
+                        now_unix_ms=resolved_now_ms
                     )
-                except HumanEscalationBudgetError as exc:
-                    raise AuthorityTokenError(
-                        f"authority_token_hold:{exc.reason_code}: {exc}"
-                    ) from exc
-            elif not escalation_decision.allowed:
+                else:
+                    escalation_decision = escalation_tracker.evaluate(now_unix_ms=resolved_now_ms)
+            except HumanEscalationBudgetError as exc:
+                raise AuthorityTokenError(f"authority_token_hold:{exc.reason_code}: {exc}") from exc
+            if not escalation_decision.allowed:
                 raise AuthorityTokenError(
                     f"authority_token_hold:{escalation_decision.reason_code}: "
                     f"emissão de AuthorityToken bloqueada em HOLD "
@@ -850,7 +836,9 @@ class AuthorityToken:
                     f"pending={escalation_decision.pending_review_count}/"
                     f"{escalation_decision.max_pending_reviews}, "
                     f"oldest_age_ms={escalation_decision.oldest_pending_age_ms}/"
-                    f"{escalation_decision.review_sla_ms})."
+                    f"{escalation_decision.review_sla_ms}, "
+                    f"suspected_rubber_stamp_count={escalation_decision.suspected_rubber_stamp_count}, "
+                    f"reviewer_high_load_count={escalation_decision.reviewer_high_load_count})."
                 )
         transition_preconditions_digest: str | None = None
         go_no_go_snapshot_digest: str | None = None
@@ -930,6 +918,14 @@ class AuthorityToken:
                 transition_decision.asi3_supervised_rsi_evidence_digest,
                 token_id=token_id,
                 required=bound_stage_level >= 3 or bound_requested_c2_level >= 3,
+            )
+        if (
+            isinstance(issued_at_unix_secs, bool)
+            or not isinstance(issued_at_unix_secs, (int, float))
+            or not math.isfinite(float(issued_at_unix_secs))
+        ):
+            raise AuthorityTokenError(
+                "authority_token_invalid: issued_at_unix_secs deve ser número finito."
             )
         pub_hex = authority_pubkey_hex_from_private_hex(private_key_hex)
         priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex.strip().lower()))

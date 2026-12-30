@@ -12,7 +12,6 @@ import { execFileSync } from 'node:child_process';
 const ROOT = process.cwd();
 
 const HTML_LANG_TARGETS = [
-  'site/index.html',
   'apps/melodic-lab/src/index.html',
   'apps/preflight/src/index.html',
   'apps/arkhe-intra/app/layout.tsx',
@@ -21,8 +20,6 @@ const HTML_LANG_TARGETS = [
 ];
 
 const PT_PT_SCAN_ROOTS = [
-  'site/index.html',
-  'site/src',
   'apps/melodic-lab/src',
   'apps/preflight/src',
   'apps/arkhe-intra/app',
