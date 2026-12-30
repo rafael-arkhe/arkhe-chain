@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
+import type { Duplex } from "node:stream";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -11,11 +12,16 @@ import {
   ArkheBrowserP2PClient,
   BROWSER_NODE_LIMITATIONS,
   FailClosedBrowserP2PError,
+  P2P_BROWSER_HANDSHAKE_PATH,
   P2P_BROWSER_INVARIANTS,
   WebCryptoBrowserIdentityStore,
+  buildChallengeTranscript,
   buildHandshakeTranscript,
+  buildReceiptTranscript,
   buildSignedFrameTranscript,
+  bytesToHex,
   decodeEd25519DidKey,
+  encodeEd25519PeerId,
   hexToBytes,
   type HonestNetworkTelemetry,
   type P2PTransportAdapter,
@@ -29,11 +35,35 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(__dirname, "..");
 const DIST_DIR = path.join(PKG_ROOT, "dist");
 
+async function generateTestEd25519RelayIdentity(): Promise<{
+  privateKey: CryptoKey;
+  publicKeyRaw: Uint8Array;
+  publicKeyHex: string;
+  peerId: string;
+}> {
+  const generated = (await crypto.subtle.generateKey(
+    { name: "Ed25519" } as AlgorithmIdentifier,
+    true,
+    ["sign", "verify"]
+  )) as CryptoKeyPair;
+  const publicKeyRaw = new Uint8Array(
+    await crypto.subtle.exportKey("raw", generated.publicKey)
+  );
+  return {
+    privateKey: generated.privateKey,
+    publicKeyRaw,
+    publicKeyHex: bytesToHex(publicKeyRaw),
+    peerId: encodeEd25519PeerId(publicKeyRaw),
+  };
+}
+
 function createLoopbackP2RelayTransport(options: {
-  relayId?: string;
   initialPeerCount?: number;
   overrideNonce?: string;
   overrideExpiresAt?: string;
+  forgeChallengeSignature?: boolean;
+  forgeReceiptSignature?: boolean;
+  omitReceiptSignature?: boolean;
   onSignedFrame?: (frame: SignedP2PFrame, verified: boolean) => void;
 }): {
   adapter: P2PTransportAdapter;
@@ -43,11 +73,18 @@ function createLoopbackP2RelayTransport(options: {
   let activeEmitMessage: ((msg: RelayInboundMessage) => void) | null = null;
   let activeEmitClose: ((info: { code: number; reason: string }) => void) | null = null;
 
-  const relayId = options.relayId ?? "relay-p2-test-01";
   const initialPeerCount = options.initialPeerCount ?? 2;
+  const relayIdentityPromise = generateTestEd25519RelayIdentity();
+  const initialPeerIds = Array.from({ length: initialPeerCount }, (_, idx) => {
+    const pub = new Uint8Array(32);
+    pub.fill(idx + 17);
+    return encodeEd25519PeerId(pub);
+  });
 
   const adapter: P2PTransportAdapter = {
     async connect(relayUrl: string): Promise<P2PTransportConnection> {
+      const relayIdentity = await relayIdentityPromise;
+      const relayId = relayIdentity.peerId;
       const messageListeners = new Set<(msg: RelayInboundMessage) => void>();
       const closeListeners = new Set<(info: { code: number; reason: string }) => void>();
       const errorListeners = new Set<(err: Error) => void>();
@@ -84,21 +121,42 @@ function createLoopbackP2RelayTransport(options: {
           if (outbound.type === "hello") {
             pendingDid = outbound.did;
             pendingPubKeyRaw = decodeEd25519DidKey(outbound.did);
-            pendingNonce = options.overrideNonce ?? randomBytes(16).toString("hex");
+            pendingNonce = options.overrideNonce ?? randomBytes(32).toString("hex");
             pendingIssuedAt = new Date().toISOString();
             pendingExpiresAt =
               options.overrideExpiresAt ??
               new Date(Date.now() + 30_000).toISOString();
 
-            queueMicrotask(() => {
-              emitMessage({
-                type: "challenge",
-                relayId,
+            void (async () => {
+              const challengeTranscript = buildChallengeTranscript({
+                relayPeerId: relayId,
+                relayPublicKeyHex: relayIdentity.publicKeyHex,
+                clientDid: pendingDid,
                 nonce: pendingNonce!,
                 issuedAt: pendingIssuedAt,
                 expiresAt: pendingExpiresAt,
               });
-            });
+              const challengeSigBytes = new Uint8Array(
+                await crypto.subtle.sign(
+                  { name: "Ed25519" } as AlgorithmIdentifier,
+                  relayIdentity.privateKey,
+                  new Uint8Array(challengeTranscript)
+                )
+              );
+              if (options.forgeChallengeSignature) {
+                challengeSigBytes[0] ^= 0xff;
+              }
+              emitMessage({
+                type: "challenge",
+                relayId,
+                relayPeerId: relayId,
+                relayPublicKeyHex: relayIdentity.publicKeyHex,
+                nonce: pendingNonce!,
+                issuedAt: pendingIssuedAt,
+                expiresAt: pendingExpiresAt,
+                challengeSignatureHex: bytesToHex(challengeSigBytes),
+              });
+            })();
             return;
           }
 
@@ -145,12 +203,42 @@ function createLoopbackP2RelayTransport(options: {
               }
 
               activeSessionId = `sess-${randomBytes(8).toString("hex")}`;
+              const serverTime = new Date().toISOString();
+              const receiptTranscript = buildReceiptTranscript({
+                relayPeerId: relayId,
+                sessionId: activeSessionId,
+                clientDid: pendingDid,
+                nonce: pendingNonce,
+                activeTransport: "circuit-relay-v2",
+                verifiedPeerIds: initialPeerIds,
+                verifiedPeerCount: initialPeerIds.length,
+                serverTime,
+              });
+              const receiptSigBytes = new Uint8Array(
+                await crypto.subtle.sign(
+                  { name: "Ed25519" } as AlgorithmIdentifier,
+                  relayIdentity.privateKey,
+                  new Uint8Array(receiptTranscript)
+                )
+              );
+              if (options.forgeReceiptSignature) {
+                receiptSigBytes[0] ^= 0xff;
+              }
               emitMessage({
                 type: "authenticated",
                 relayId,
+                relayPeerId: relayId,
+                relayPublicKeyHex: relayIdentity.publicKeyHex,
                 sessionId: activeSessionId,
-                verifiedPeerCount: initialPeerCount,
-                serverTime: new Date().toISOString(),
+                nonce: pendingNonce,
+                clientDid: pendingDid,
+                activeTransport: "circuit-relay-v2",
+                verifiedPeerIds: initialPeerIds,
+                verifiedPeerCount: initialPeerIds.length,
+                serverTime,
+                receiptSignatureHex: options.omitReceiptSignature
+                  ? ""
+                  : bytesToHex(receiptSigBytes),
               });
             })();
             return;
@@ -305,7 +393,6 @@ test("test_authenticated_p2_relay_handshake_and_fail_closed_disconnect", async (
   const verifiedFrames: Array<{ frame: SignedP2PFrame; verified: boolean }> = [];
 
   const relay = createLoopbackP2RelayTransport({
-    relayId: "relay-p2-sp-01",
     initialPeerCount: 3,
     onSignedFrame(frame, verified) {
       verifiedFrames.push({ frame, verified });
@@ -639,5 +726,397 @@ test("test_headless_chromium_webcrypto_non_extractable_ed25519", async () => {
     ws?.close();
     chrome.kill("SIGKILL");
     server.close();
+  }
+});
+
+test("neg_rejects_forged_relay_signature", async () => {
+  const store = new WebCryptoBrowserIdentityStore({ enableIndexedDb: false });
+  const relayUrl = `wss://relay-p2.arkhe.computer${P2P_BROWSER_HANDSHAKE_PATH}`;
+
+  // 1. Desafio com assinatura Ed25519 adulterada DEVE falhar fechado.
+  const forgedChallengeRelay = createLoopbackP2RelayTransport({
+    forgeChallengeSignature: true,
+  });
+  const forgedChallengeClient = new ArkheBrowserP2PClient({
+    allowedRelays: [relayUrl],
+    identityStore: store,
+    transport: forgedChallengeRelay.adapter,
+  });
+  await assert.rejects(
+    () => forgedChallengeClient.connect(relayUrl),
+    (error: unknown) => {
+      assert.ok(error instanceof FailClosedBrowserP2PError);
+      assert.equal(error.code, "HANDSHAKE_SIGNATURE_INVALID");
+      return true;
+    }
+  );
+  assert.equal(forgedChallengeClient.getTelemetry().connectionState, "ERROR");
+  assert.equal(forgedChallengeClient.getTelemetry().connectedPeerCount, 0);
+  assert.deepEqual(forgedChallengeClient.getTelemetry().verifiedPeerIds, []);
+  assert.equal(forgedChallengeClient.getTelemetry().telemetrySource, "offline-fail-closed");
+
+  // 2. Recibo com assinatura Ed25519 adulterada DEVE falhar fechado.
+  const forgedReceiptRelay = createLoopbackP2RelayTransport({
+    forgeReceiptSignature: true,
+  });
+  const forgedReceiptClient = new ArkheBrowserP2PClient({
+    allowedRelays: [relayUrl],
+    identityStore: store,
+    transport: forgedReceiptRelay.adapter,
+  });
+  await assert.rejects(
+    () => forgedReceiptClient.connect(relayUrl),
+    (error: unknown) => {
+      assert.ok(error instanceof FailClosedBrowserP2PError);
+      assert.equal(error.code, "HANDSHAKE_SIGNATURE_INVALID");
+      return true;
+    }
+  );
+  assert.equal(forgedReceiptClient.getTelemetry().connectionState, "ERROR");
+  assert.equal(forgedReceiptClient.getTelemetry().connectedPeerCount, 0);
+
+  // 3. Recibo sem assinatura DEVE falhar fechado.
+  const unsignedReceiptRelay = createLoopbackP2RelayTransport({
+    omitReceiptSignature: true,
+  });
+  const unsignedReceiptClient = new ArkheBrowserP2PClient({
+    allowedRelays: [relayUrl],
+    identityStore: store,
+    transport: unsignedReceiptRelay.adapter,
+  });
+  await assert.rejects(
+    () => unsignedReceiptClient.connect(relayUrl),
+    (error: unknown) => {
+      assert.ok(error instanceof FailClosedBrowserP2PError);
+      assert.equal(error.code, "HANDSHAKE_SIGNATURE_INVALID");
+      return true;
+    }
+  );
+  assert.equal(unsignedReceiptClient.getTelemetry().connectedPeerCount, 0);
+});
+
+function encodeWsTextFrame(text: string): Buffer {
+  const payload = Buffer.from(text, "utf8");
+  if (payload.length < 126) {
+    return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
+  }
+  const header = Buffer.alloc(4);
+  header[0] = 0x81;
+  header[1] = 126;
+  header.writeUInt16BE(payload.length, 2);
+  return Buffer.concat([header, payload]);
+}
+
+function decodeWsClientFrames(chunk: Buffer): string[] {
+  const messages: string[] = [];
+  let offset = 0;
+  while (offset + 2 <= chunk.length) {
+    const opcode = chunk[offset]! & 0x0f;
+    const masked = (chunk[offset + 1]! & 0x80) !== 0;
+    let payloadLen = chunk[offset + 1]! & 0x7f;
+    offset += 2;
+    if (payloadLen === 126) {
+      payloadLen = chunk.readUInt16BE(offset);
+      offset += 2;
+    } else if (payloadLen === 127) {
+      payloadLen = Number(chunk.readBigUInt64BE(offset));
+      offset += 8;
+    }
+    const maskKey = masked ? chunk.subarray(offset, offset + 4) : null;
+    if (masked) offset += 4;
+    const payload = Buffer.from(chunk.subarray(offset, offset + payloadLen));
+    offset += payloadLen;
+    if (maskKey) {
+      for (let i = 0; i < payload.length; i += 1) {
+        payload[i] = payload[i]! ^ maskKey[i % 4]!;
+      }
+    }
+    if (opcode === 0x1) {
+      messages.push(payload.toString("utf8"));
+    }
+  }
+  return messages;
+}
+
+async function startFallbackOmniNodeWsServer(): Promise<{
+  wsUrl: string;
+  relayPeerId: string;
+  close: () => Promise<void>;
+}> {
+  const relayIdentity = await generateTestEd25519RelayIdentity();
+  const sockets = new Set<Duplex>();
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end("not found");
+  });
+
+  server.on("upgrade", (req, socket) => {
+    if ((req.url ?? "").split("?")[0]?.replace(/\/+$/, "") !== P2P_BROWSER_HANDSHAKE_PATH) {
+      socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const key = req.headers["sec-websocket-key"];
+    if (typeof key !== "string") {
+      socket.destroy();
+      return;
+    }
+    const accept = createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      [
+        "HTTP/1.1 101 Switching Protocols",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Accept: ${accept}`,
+        "",
+        "",
+      ].join("\r\n")
+    );
+    sockets.add(socket);
+
+    let pendingDid = "";
+    let pendingPubKeyRaw: Uint8Array | null = null;
+    let pendingNonce = "";
+    let pendingIssuedAt = "";
+    let pendingExpiresAt = "";
+    let pendingRelayUrl = "";
+
+    socket.on("data", (chunk: Buffer) => {
+      for (const raw of decodeWsClientFrames(chunk)) {
+        void (async () => {
+          const msg = JSON.parse(raw) as RelayOutboundMessage;
+          if (msg.type === "hello") {
+            pendingDid = msg.did;
+            pendingPubKeyRaw = decodeEd25519DidKey(msg.did);
+            pendingNonce = randomBytes(32).toString("hex");
+            pendingIssuedAt = new Date().toISOString();
+            pendingExpiresAt = new Date(Date.now() + 30_000).toISOString();
+            pendingRelayUrl = msg.relayUrl ?? `ws://${req.headers.host}${P2P_BROWSER_HANDSHAKE_PATH}`;
+            const challengeTranscript = buildChallengeTranscript({
+              relayPeerId: relayIdentity.peerId,
+              relayPublicKeyHex: relayIdentity.publicKeyHex,
+              clientDid: pendingDid,
+              nonce: pendingNonce,
+              issuedAt: pendingIssuedAt,
+              expiresAt: pendingExpiresAt,
+            });
+            const sig = new Uint8Array(
+              await crypto.subtle.sign(
+                { name: "Ed25519" } as AlgorithmIdentifier,
+                relayIdentity.privateKey,
+                new Uint8Array(challengeTranscript)
+              )
+            );
+            socket.write(
+              encodeWsTextFrame(
+                JSON.stringify({
+                  type: "challenge",
+                  relayId: relayIdentity.peerId,
+                  relayPeerId: relayIdentity.peerId,
+                  relayPublicKeyHex: relayIdentity.publicKeyHex,
+                  nonce: pendingNonce,
+                  issuedAt: pendingIssuedAt,
+                  expiresAt: pendingExpiresAt,
+                  challengeSignatureHex: bytesToHex(sig),
+                })
+              )
+            );
+          } else if (msg.type === "authenticate" && pendingPubKeyRaw) {
+            const transcript = buildHandshakeTranscript({
+              relayUrl: pendingRelayUrl,
+              relayId: relayIdentity.peerId,
+              did: msg.did,
+              nonce: pendingNonce,
+              issuedAt: pendingIssuedAt,
+              expiresAt: pendingExpiresAt,
+            });
+            const pubKey = await crypto.subtle.importKey(
+              "raw",
+              new Uint8Array(pendingPubKeyRaw),
+              { name: "Ed25519" } as AlgorithmIdentifier,
+              true,
+              ["verify"]
+            );
+            const verified = await crypto.subtle.verify(
+              { name: "Ed25519" } as AlgorithmIdentifier,
+              pubKey,
+              new Uint8Array(hexToBytes(msg.signatureHex)),
+              new Uint8Array(transcript)
+            );
+            if (!verified) {
+              socket.write(
+                encodeWsTextFrame(
+                  JSON.stringify({
+                    type: "error",
+                    code: "INVALID_SIGNATURE",
+                    message: "Assinatura inválida.",
+                  })
+                )
+              );
+              socket.end();
+              return;
+            }
+            const sessionId = `sess-${randomBytes(8).toString("hex")}`;
+            const serverTime = new Date().toISOString();
+            const receiptTranscript = buildReceiptTranscript({
+              relayPeerId: relayIdentity.peerId,
+              sessionId,
+              clientDid: pendingDid,
+              nonce: pendingNonce,
+              activeTransport: "circuit-relay-v2",
+              verifiedPeerIds: [],
+              verifiedPeerCount: 0,
+              serverTime,
+            });
+            const receiptSig = new Uint8Array(
+              await crypto.subtle.sign(
+                { name: "Ed25519" } as AlgorithmIdentifier,
+                relayIdentity.privateKey,
+                new Uint8Array(receiptTranscript)
+              )
+            );
+            socket.write(
+              encodeWsTextFrame(
+                JSON.stringify({
+                  type: "authenticated",
+                  relayId: relayIdentity.peerId,
+                  relayPeerId: relayIdentity.peerId,
+                  relayPublicKeyHex: relayIdentity.publicKeyHex,
+                  sessionId,
+                  nonce: pendingNonce,
+                  clientDid: pendingDid,
+                  activeTransport: "circuit-relay-v2",
+                  verifiedPeerIds: [],
+                  verifiedPeerCount: 0,
+                  serverTime,
+                  receiptSignatureHex: bytesToHex(receiptSig),
+                })
+              )
+            );
+          }
+        })();
+      }
+    });
+    socket.on("close", () => {
+      sockets.delete(socket);
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+  return {
+    wsUrl: `ws://127.0.0.1:${addr.port}${P2P_BROWSER_HANDSHAKE_PATH}`,
+    relayPeerId: relayIdentity.peerId,
+    async close() {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+function resolveOmniNodeBinary(): string | null {
+  const repoRoot = path.resolve(PKG_ROOT, "..", "..", "..");
+  const candidates = [
+    process.env.OMNINODE_BIN,
+    path.join(repoRoot, "target", "debug", "omninode-service"),
+    path.join(repoRoot, "target", "release", "omninode-service"),
+  ].filter((p): p is string => Boolean(p));
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+test("pos_handshake_against_live_omninode_ws_server", async () => {
+  const omninodeBin = resolveOmniNodeBinary();
+  let wsUrl: string;
+  let expectedRelayPeerId: string;
+  let cleanup: () => Promise<void>;
+
+  if (omninodeBin) {
+    const idKeyPath = path.join("/tmp", `omninode-test-id-${Date.now()}-${randomBytes(4).toString("hex")}.key`);
+    const child = spawn(omninodeBin, ["--allow-volatile-state"], {
+      env: {
+        ...process.env,
+        OMNINODE_LISTEN_ADDR: "/ip4/127.0.0.1/tcp/0",
+        OMNINODE_HEALTH_ADDR: "127.0.0.1:0",
+        OMNINODE_BROWSER_WS_ADDR: "127.0.0.1:0",
+        OMNINODE_IDENTITY_KEY_PATH: idKeyPath,
+        RUST_LOG: "warn",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const ready = await new Promise<{ addr: string; peerId: string }>((resolve, reject) => {
+      let stdoutBuf = "";
+      let stderrBuf = "";
+      const timeout = setTimeout(() => {
+        reject(new Error(`Timeout aguardando omninode WS ready. stdout=${stdoutBuf} stderr=${stderrBuf}`));
+      }, 15_000);
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdoutBuf += chunk.toString("utf8");
+        const match = stdoutBuf.match(/OMNINODE_BROWSER_WS_READY=(\S+)\s+PEER_ID=(\S+)/);
+        if (match?.[1] && match?.[2]) {
+          clearTimeout(timeout);
+          resolve({ addr: match[1], peerId: match[2] });
+        }
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderrBuf += chunk.toString("utf8");
+      });
+      child.once("exit", (code) => {
+        clearTimeout(timeout);
+        reject(new Error(`omninode encerrou prematuramente (code=${code}): ${stderrBuf}`));
+      });
+    });
+
+    wsUrl = `ws://${ready.addr}${P2P_BROWSER_HANDSHAKE_PATH}`;
+    expectedRelayPeerId = ready.peerId;
+    cleanup = async () => {
+      child.kill("SIGTERM");
+      await new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+        setTimeout(() => {
+          child.kill("SIGKILL");
+          resolve();
+        }, 2_000);
+      });
+    };
+  } else {
+    const fallback = await startFallbackOmniNodeWsServer();
+    wsUrl = fallback.wsUrl;
+    expectedRelayPeerId = fallback.relayPeerId;
+    cleanup = fallback.close;
+  }
+
+  try {
+    const store = new WebCryptoBrowserIdentityStore({ enableIndexedDb: false });
+    const client = new ArkheBrowserP2PClient({
+      allowedRelays: [wsUrl],
+      expectedRelayPeerIds: { [wsUrl]: expectedRelayPeerId },
+      identityStore: store,
+      allowInsecureLoopbackForTesting: true,
+    });
+
+    const telemetry = await client.connect(wsUrl);
+    assert.equal(telemetry.connectionState, "CONNECTED");
+    assert.equal(telemetry.telemetrySource, "live-session");
+    assert.equal(telemetry.connectedRelayUrl, wsUrl);
+    assert.equal(telemetry.connectedRelayPeerId, expectedRelayPeerId);
+    assert.ok(telemetry.authenticatedRelaySessionId?.startsWith("sess-"));
+    assert.equal(telemetry.connectedPeerCount, 0);
+    assert.deepEqual(telemetry.verifiedPeerIds, []);
+
+    const disconnected = await client.disconnect();
+    assert.equal(disconnected.connectionState, "DISCONNECTED");
+    assert.equal(disconnected.connectedRelayPeerId, null);
+    assert.equal(disconnected.connectedPeerCount, 0);
+  } finally {
+    await cleanup();
   }
 });

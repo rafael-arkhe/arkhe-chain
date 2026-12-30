@@ -19,10 +19,14 @@ import {
   type TelemetryListener,
 } from "./contracts.js";
 import {
+  buildChallengeTranscript,
   buildHandshakeTranscript,
+  buildReceiptTranscript,
   buildSignedFrameTranscript,
   bytesToBase64,
   bytesToHex,
+  decodeEd25519PeerId,
+  hexToBytes,
 } from "./did.js";
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5_000;
@@ -68,14 +72,41 @@ function normalizeRelayUrl(
   return `${parsed.protocol}//${parsed.host}${normalizedPath}${parsed.search}`;
 }
 
-function validateChallenge(challenge: RelayHandshakeChallenge): void {
+async function validateChallenge(
+  challenge: RelayHandshakeChallenge,
+  did: string,
+  expectedRelayPeerId: string | undefined,
+  identityStore: BrowserIdentityStore
+): Promise<Uint8Array> {
   if (
     typeof challenge.relayId !== "string" ||
-    challenge.relayId.trim().length === 0
+    challenge.relayId.trim().length === 0 ||
+    typeof challenge.relayPeerId !== "string" ||
+    challenge.relayPeerId.trim().length === 0 ||
+    challenge.relayId !== challenge.relayPeerId
   ) {
     throw new FailClosedBrowserP2PError(
       "HANDSHAKE_CHALLENGE_INVALID",
-      "Desafio do relay P2 ausente ou sem relayId."
+      "Desafio do relay P2 ausente, sem relayPeerId ou com relayId divergente."
+    );
+  }
+
+  if (expectedRelayPeerId && challenge.relayPeerId !== expectedRelayPeerId) {
+    throw new FailClosedBrowserP2PError(
+      "HANDSHAKE_CHALLENGE_INVALID",
+      "relayPeerId recebido diverge do pin configurado na allowlist (fail-closed)."
+    );
+  }
+
+  const relayPubKeyRaw = decodeEd25519PeerId(challenge.relayPeerId);
+  const expectedPubKeyHex = bytesToHex(relayPubKeyRaw);
+  if (
+    typeof challenge.relayPublicKeyHex !== "string" ||
+    challenge.relayPublicKeyHex.toLowerCase() !== expectedPubKeyHex
+  ) {
+    throw new FailClosedBrowserP2PError(
+      "HANDSHAKE_CHALLENGE_INVALID",
+      "relayPublicKeyHex diverge da chave pública derivada do relayPeerId Ed25519."
     );
   }
 
@@ -97,9 +128,52 @@ function validateChallenge(challenge: RelayHandshakeChallenge): void {
       "Desafio do relay P2 expirado ou com timestamp inválido."
     );
   }
+
+  if (
+    typeof challenge.challengeSignatureHex !== "string" ||
+    challenge.challengeSignatureHex.length !== 128
+  ) {
+    throw new FailClosedBrowserP2PError(
+      "HANDSHAKE_SIGNATURE_INVALID",
+      "Desafio do relay P2 sem assinatura Ed25519 válida (fail-closed)."
+    );
+  }
+
+  const challengeSig = hexToBytes(challenge.challengeSignatureHex);
+  const challengeTranscript = buildChallengeTranscript({
+    relayPeerId: challenge.relayPeerId,
+    relayPublicKeyHex: challenge.relayPublicKeyHex,
+    clientDid: did,
+    nonce: challenge.nonce,
+    issuedAt: challenge.issuedAt,
+    expiresAt: challenge.expiresAt,
+  });
+
+  const verified = await identityStore.verify(
+    challengeTranscript,
+    challengeSig,
+    relayPubKeyRaw
+  );
+  if (!verified) {
+    throw new FailClosedBrowserP2PError(
+      "HANDSHAKE_SIGNATURE_INVALID",
+      "Assinatura Ed25519 do desafio do relay P2 inválida ou forjada (fail-closed)."
+    );
+  }
+
+  return relayPubKeyRaw;
 }
 
-function validateReceipt(receipt: RelayHandshakeReceipt): void {
+async function validateReceipt(
+  receipt: RelayHandshakeReceipt,
+  params: {
+    expectedRelayPeerId: string;
+    relayPubKeyRaw: Uint8Array;
+    expectedNonce: string;
+    expectedClientDid: string;
+    identityStore: BrowserIdentityStore;
+  }
+): Promise<readonly string[]> {
   if (
     typeof receipt.sessionId !== "string" ||
     receipt.sessionId.trim().length < 8
@@ -111,14 +185,109 @@ function validateReceipt(receipt: RelayHandshakeReceipt): void {
   }
 
   if (
-    !Number.isInteger(receipt.verifiedPeerCount) ||
-    receipt.verifiedPeerCount < 0
+    receipt.relayPeerId !== params.expectedRelayPeerId ||
+    receipt.relayId !== params.expectedRelayPeerId
+  ) {
+    throw new FailClosedBrowserP2PError(
+      "HANDSHAKE_SIGNATURE_INVALID",
+      "relayPeerId no recibo diverge do desafio autenticado."
+    );
+  }
+
+  if (
+    typeof receipt.relayPublicKeyHex !== "string" ||
+    receipt.relayPublicKeyHex.toLowerCase() !== bytesToHex(params.relayPubKeyRaw)
+  ) {
+    throw new FailClosedBrowserP2PError(
+      "HANDSHAKE_SIGNATURE_INVALID",
+      "relayPublicKeyHex no recibo diverge da identidade Ed25519 do relay."
+    );
+  }
+
+  if (receipt.nonce !== params.expectedNonce) {
+    throw new FailClosedBrowserP2PError(
+      "HANDSHAKE_SIGNATURE_INVALID",
+      "Nonce do recibo diverge do desafio autenticado."
+    );
+  }
+
+  if (receipt.clientDid !== params.expectedClientDid) {
+    throw new FailClosedBrowserP2PError(
+      "HANDSHAKE_SIGNATURE_INVALID",
+      "clientDid do recibo diverge do DID local do Browser Node."
+    );
+  }
+
+  if (
+    receipt.activeTransport !== "webrtc" &&
+    receipt.activeTransport !== "webtransport" &&
+    receipt.activeTransport !== "circuit-relay-v2"
   ) {
     throw new FailClosedBrowserP2PError(
       "TELEMETRY_INTEGRITY_VIOLATION",
-      "Contagem de peers retornada pelo relay P2 é inválida."
+      "Transporte reportado no recibo do relay P2 não é suportado."
     );
   }
+
+  if (
+    !Array.isArray(receipt.verifiedPeerIds) ||
+    !Number.isInteger(receipt.verifiedPeerCount) ||
+    receipt.verifiedPeerCount < 0 ||
+    receipt.verifiedPeerCount !== receipt.verifiedPeerIds.length
+  ) {
+    throw new FailClosedBrowserP2PError(
+      "TELEMETRY_INTEGRITY_VIOLATION",
+      "Lista verifiedPeerIds ou contagem de peers retornada pelo relay P2 é inválida."
+    );
+  }
+
+  const seenPeers = new Set<string>();
+  for (const peerId of receipt.verifiedPeerIds) {
+    if (typeof peerId !== "string" || seenPeers.has(peerId)) {
+      throw new FailClosedBrowserP2PError(
+        "TELEMETRY_INTEGRITY_VIOLATION",
+        "Lista verifiedPeerIds contém entrada inválida ou duplicada."
+      );
+    }
+    decodeEd25519PeerId(peerId);
+    seenPeers.add(peerId);
+  }
+
+  if (
+    typeof receipt.receiptSignatureHex !== "string" ||
+    receipt.receiptSignatureHex.length !== 128
+  ) {
+    throw new FailClosedBrowserP2PError(
+      "HANDSHAKE_SIGNATURE_INVALID",
+      "Recibo do relay P2 sem assinatura Ed25519 válida (fail-closed)."
+    );
+  }
+
+  const receiptSig = hexToBytes(receipt.receiptSignatureHex);
+  const receiptTranscript = buildReceiptTranscript({
+    relayPeerId: receipt.relayPeerId,
+    sessionId: receipt.sessionId,
+    clientDid: receipt.clientDid,
+    nonce: receipt.nonce,
+    activeTransport: receipt.activeTransport,
+    verifiedPeerIds: receipt.verifiedPeerIds,
+    verifiedPeerCount: receipt.verifiedPeerCount,
+    serverTime: receipt.serverTime,
+  });
+
+  const verified = await params.identityStore.verify(
+    receiptTranscript,
+    receiptSig,
+    params.relayPubKeyRaw
+  );
+  if (!verified) {
+    throw new FailClosedBrowserP2PError(
+      "HANDSHAKE_SIGNATURE_INVALID",
+      "Assinatura Ed25519 do recibo do relay P2 inválida ou forjada (fail-closed)."
+    );
+  }
+
+  return Object.freeze([...receipt.verifiedPeerIds]);
 }
 
 function createWebSocketTransportAdapter(): P2PTransportAdapter {
@@ -256,6 +425,7 @@ function createWebSocketTransportAdapter(): P2PTransportAdapter {
  */
 export class ArkheBrowserP2PClient implements BrowserP2PClient {
   private readonly allowedRelays: Set<string>;
+  private readonly expectedRelayPeerIds: Map<string, string>;
   private readonly identityStore: BrowserIdentityStore;
   private readonly transport: P2PTransportAdapter;
   private readonly handshakeTimeoutMs: number;
@@ -274,6 +444,17 @@ export class ArkheBrowserP2PClient implements BrowserP2PClient {
         normalizeRelayUrl(url, this.allowInsecureLoopbackForTesting)
       )
     );
+    this.expectedRelayPeerIds = new Map();
+    if (config.expectedRelayPeerIds) {
+      for (const [rawUrl, peerId] of Object.entries(config.expectedRelayPeerIds)) {
+        decodeEd25519PeerId(peerId);
+        const normalized = normalizeRelayUrl(
+          rawUrl,
+          this.allowInsecureLoopbackForTesting
+        );
+        this.expectedRelayPeerIds.set(normalized, peerId);
+      }
+    }
     this.identityStore = config.identityStore;
     this.transport = config.transport ?? createWebSocketTransportAdapter();
     this.handshakeTimeoutMs =
@@ -283,8 +464,10 @@ export class ArkheBrowserP2PClient implements BrowserP2PClient {
       connectionState: "DISCONNECTED",
       did: null,
       connectedRelayUrl: null,
+      connectedRelayPeerId: null,
       authenticatedRelaySessionId: null,
       connectedPeerCount: 0,
+      verifiedPeerIds: Object.freeze([]),
       lastHandshakeAt: null,
       lastErrorCode: null,
       lastErrorMessage: null,
@@ -310,8 +493,10 @@ export class ArkheBrowserP2PClient implements BrowserP2PClient {
     connectionState: ConnectionState;
     did: string | null;
     connectedRelayUrl: string | null;
+    connectedRelayPeerId: string | null;
     authenticatedRelaySessionId: string | null;
     connectedPeerCount: number;
+    verifiedPeerIds: readonly string[];
     lastHandshakeAt: string | null;
     lastErrorCode: P2PErrorCode | null;
     lastErrorMessage: string | null;
@@ -322,7 +507,11 @@ export class ArkheBrowserP2PClient implements BrowserP2PClient {
     const safeConnectedPeerCount = isConnected
       ? Math.max(0, Math.trunc(params.connectedPeerCount))
       : 0;
+    const safeVerifiedPeerIds = isConnected
+      ? Object.freeze([...params.verifiedPeerIds])
+      : Object.freeze([]);
     const safeRelayUrl = isConnected ? params.connectedRelayUrl : null;
+    const safeRelayPeerId = isConnected ? params.connectedRelayPeerId : null;
     const safeSessionId = isConnected ? params.authenticatedRelaySessionId : null;
     const telemetrySource = isConnected ? "live-session" : "offline-fail-closed";
 
@@ -334,8 +523,10 @@ export class ArkheBrowserP2PClient implements BrowserP2PClient {
       did: params.did,
       keyExtractable: false as const,
       connectedRelayUrl: safeRelayUrl,
+      connectedRelayPeerId: safeRelayPeerId,
       authenticatedRelaySessionId: safeSessionId,
       connectedPeerCount: safeConnectedPeerCount,
+      verifiedPeerIds: safeVerifiedPeerIds,
       lastHandshakeAt: params.lastHandshakeAt,
       lastErrorCode: params.lastErrorCode,
       lastErrorMessage: params.lastErrorMessage,
@@ -383,8 +574,10 @@ export class ArkheBrowserP2PClient implements BrowserP2PClient {
         connectionState: "ERROR",
         did,
         connectedRelayUrl: null,
+        connectedRelayPeerId: null,
         authenticatedRelaySessionId: null,
         connectedPeerCount: 0,
+        verifiedPeerIds: Object.freeze([]),
         lastHandshakeAt: this.telemetry.lastHandshakeAt,
         lastErrorCode: typed.code,
         lastErrorMessage: typed.message,
@@ -421,8 +614,10 @@ export class ArkheBrowserP2PClient implements BrowserP2PClient {
         connectionState: "CONNECTING",
         did: identity.did,
         connectedRelayUrl: null,
+        connectedRelayPeerId: null,
         authenticatedRelaySessionId: null,
         connectedPeerCount: 0,
+        verifiedPeerIds: Object.freeze([]),
         lastHandshakeAt: this.telemetry.lastHandshakeAt,
         lastErrorCode: null,
         lastErrorMessage: null,
@@ -473,8 +668,10 @@ export class ArkheBrowserP2PClient implements BrowserP2PClient {
                 connectionState: "CONNECTED",
                 did: identity.did,
                 connectedRelayUrl: normalizedUrl,
+                connectedRelayPeerId: receipt.relayPeerId,
                 authenticatedRelaySessionId: receipt.sessionId,
                 connectedPeerCount: message.verifiedPeerCount,
+                verifiedPeerIds: this.telemetry.verifiedPeerIds,
                 lastHandshakeAt: this.telemetry.lastHandshakeAt,
                 lastErrorCode: null,
                 lastErrorMessage: null,
@@ -490,8 +687,10 @@ export class ArkheBrowserP2PClient implements BrowserP2PClient {
                 connectionState: "DISCONNECTED",
                 did: identity.did,
                 connectedRelayUrl: null,
+                connectedRelayPeerId: null,
                 authenticatedRelaySessionId: null,
                 connectedPeerCount: 0,
+                verifiedPeerIds: Object.freeze([]),
                 lastHandshakeAt: this.telemetry.lastHandshakeAt,
                 lastErrorCode: null,
                 lastErrorMessage: null,
@@ -511,8 +710,10 @@ export class ArkheBrowserP2PClient implements BrowserP2PClient {
           connectionState: "CONNECTED",
           did: identity.did,
           connectedRelayUrl: normalizedUrl,
+          connectedRelayPeerId: receipt.relayPeerId,
           authenticatedRelaySessionId: receipt.sessionId,
           connectedPeerCount: receipt.verifiedPeerCount,
+          verifiedPeerIds: receipt.verifiedPeerIds,
           lastHandshakeAt: new Date().toISOString(),
           lastErrorCode: null,
           lastErrorMessage: null,
@@ -534,7 +735,10 @@ export class ArkheBrowserP2PClient implements BrowserP2PClient {
     return new Promise<RelayHandshakeReceipt>((resolve, reject) => {
       let awaitingReceipt = false;
       let expectedNonce: string | null = null;
+      let authenticatedRelayPeerId: string | null = null;
+      let authenticatedRelayPubKeyRaw: Uint8Array | null = null;
       let done = false;
+      const pinnedRelayPeerId = this.expectedRelayPeerIds.get(normalizedUrl);
 
       const finish = (cb: () => void) => {
         if (done) {
@@ -590,27 +794,30 @@ export class ArkheBrowserP2PClient implements BrowserP2PClient {
         }
 
         if (!awaitingReceipt && message.type === "challenge") {
-          try {
-            validateChallenge(message);
-          } catch (error) {
-            finish(() => reject(error));
-            return;
-          }
-
           awaitingReceipt = true;
           expectedNonce = message.nonce;
-          const transcript = buildHandshakeTranscript({
-            relayUrl: normalizedUrl,
-            relayId: message.relayId,
-            did,
-            nonce: message.nonce,
-            issuedAt: message.issuedAt,
-            expiresAt: message.expiresAt,
-          });
 
-          void this.identityStore
-            .sign(transcript)
-            .then((signatureBytes) => {
+          void validateChallenge(
+            message,
+            did,
+            pinnedRelayPeerId,
+            this.identityStore
+          )
+            .then(async (relayPubKeyRaw) => {
+              if (done || expectedNonce !== message.nonce) {
+                return;
+              }
+              authenticatedRelayPeerId = message.relayPeerId;
+              authenticatedRelayPubKeyRaw = relayPubKeyRaw;
+              const transcript = buildHandshakeTranscript({
+                relayUrl: normalizedUrl,
+                relayId: message.relayId,
+                did,
+                nonce: message.nonce,
+                issuedAt: message.issuedAt,
+                expiresAt: message.expiresAt,
+              });
+              const signatureBytes = await this.identityStore.sign(transcript);
               if (done || expectedNonce !== message.nonce) {
                 return;
               }
@@ -628,13 +835,40 @@ export class ArkheBrowserP2PClient implements BrowserP2PClient {
         }
 
         if (awaitingReceipt && message.type === "authenticated") {
-          try {
-            validateReceipt(message);
-          } catch (error) {
-            finish(() => reject(error));
+          if (
+            !authenticatedRelayPeerId ||
+            !authenticatedRelayPubKeyRaw ||
+            !expectedNonce
+          ) {
+            finish(() =>
+              reject(
+                new FailClosedBrowserP2PError(
+                  "HANDSHAKE_SIGNATURE_INVALID",
+                  "Recibo recebido antes da verificação criptográfica do desafio do relay."
+                )
+              )
+            );
             return;
           }
-          finish(() => resolve(message));
+          void validateReceipt(message, {
+            expectedRelayPeerId: authenticatedRelayPeerId,
+            relayPubKeyRaw: authenticatedRelayPubKeyRaw,
+            expectedNonce,
+            expectedClientDid: did,
+            identityStore: this.identityStore,
+          })
+            .then((verifiedPeerIds) => {
+              finish(() =>
+                resolve({
+                  ...message,
+                  verifiedPeerIds,
+                  verifiedPeerCount: verifiedPeerIds.length,
+                })
+              );
+            })
+            .catch((error) => {
+              finish(() => reject(error));
+            });
           return;
         }
 
@@ -654,6 +888,7 @@ export class ArkheBrowserP2PClient implements BrowserP2PClient {
         clientRole: "browser-light-client",
         did,
         publicKeyHex,
+        relayUrl: normalizedUrl,
       });
     });
   }
@@ -665,8 +900,10 @@ export class ArkheBrowserP2PClient implements BrowserP2PClient {
         connectionState: "DISCONNECTED",
         did: this.telemetry.did,
         connectedRelayUrl: null,
+        connectedRelayPeerId: null,
         authenticatedRelaySessionId: null,
         connectedPeerCount: 0,
+        verifiedPeerIds: Object.freeze([]),
         lastHandshakeAt: this.telemetry.lastHandshakeAt,
         lastErrorCode: null,
         lastErrorMessage: null,
