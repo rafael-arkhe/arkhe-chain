@@ -186,6 +186,31 @@ class ReleaseGovernanceContractTests(unittest.TestCase):
             msg="governance-meta-gate.yml deve permanecer fail-closed (sem continue-on-error: true).",
         )
 
+    def test_merge_compile_gate_workflow_enforces_f02_rust_verifier_tests(
+        self,
+    ) -> None:
+        """Falha se merge-compile-gate.yml omitir os testes Rust F0.2 (`aaca_f02`) ou não for fail-closed."""
+        workflow_path = ROOT / ".github" / "workflows" / "merge-compile-gate.yml"
+        self.assertTrue(workflow_path.is_file(), msg=f"Workflow ausente: {workflow_path}")
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+
+        f02_test_cmd = (
+            "cargo test --locked -p arkhe-verify-core --features f02-verifier --lib aaca_f02"
+        )
+        self.assertIn(
+            f02_test_cmd,
+            workflow_text,
+            msg=(
+                "merge-compile-gate.yml deve executar os 5 testes de paridade Rust F0.2 "
+                f"(`{f02_test_cmd}`)."
+            ),
+        )
+        self.assertNotIn(
+            "continue-on-error: true",
+            workflow_text,
+            msg="merge-compile-gate.yml deve permanecer fail-closed (sem continue-on-error: true).",
+        )
+
 
 class StaticUndefinedNamesTests(unittest.TestCase):
     def test_governance_scripts_have_zero_undefined_names(self) -> None:
@@ -355,6 +380,7 @@ class GovernanceCliSmokeTests(unittest.TestCase):
             [sys.executable, str(ROOT / "scripts/sync_constitutional_invariants.py"), "--check"],
             [sys.executable, str(ROOT / "scripts/check_ci_ignored_tests.py")],
             [sys.executable, str(ROOT / "scripts/check_nist_ai_rmf_matrix.py")],
+            [sys.executable, str(ROOT / "scripts/rust_db_t_aggregator.py"), "--validate-only"],
             [sys.executable, str(ROOT / "tools/scripts/check_repo_hygiene.py")],
         ):
             with self.subTest(cmd=cmd[1:]):
