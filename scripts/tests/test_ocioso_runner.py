@@ -1,4 +1,5 @@
 """Testes unitarios fail-closed para ops/gpu/ocioso_runner.py (sem chamadas reais de rede)."""
+
 from __future__ import annotations
 
 import argparse
@@ -30,7 +31,9 @@ class TestOciosoRunner(unittest.TestCase):
     def test_rejects_insecure_http_remote_url(self) -> None:
         with self.assertRaises(ocioso.OciosoError):
             ocioso.validate_base_url("http://example.com")
-        self.assertEqual(ocioso.validate_base_url("http://127.0.0.1:8080/"), "http://127.0.0.1:8080")
+        self.assertEqual(
+            ocioso.validate_base_url("http://127.0.0.1:8080/"), "http://127.0.0.1:8080"
+        )
 
     def test_submit_refuses_without_confirm_price(self) -> None:
         calls: list[tuple[str, str]] = []
@@ -452,7 +455,9 @@ class TestOciosoRunner(unittest.TestCase):
                         return {"preco_h_cent": 39, "preco_gb_cent": 50, "total_max_cent": 120}
                     if method == "POST" and url.endswith("/api/tarefas"):
                         return {"id": _bad_id, "estado": "fila"}
-                    raise AssertionError(f"GET nao deveria ser chamado para task_id invalido: {url}")
+                    raise AssertionError(
+                        f"GET nao deveria ser chamado para task_id invalido: {url}"
+                    )
 
                 with tempfile.TemporaryDirectory() as tmp:
                     args = ocioso.build_parser().parse_args(
@@ -503,6 +508,232 @@ class TestOciosoRunner(unittest.TestCase):
                 ns = argparse.Namespace(**{**base_kwargs, **override})
                 with self.assertRaises(ocioso.OciosoError):
                     ocioso.build_task_payload(ns)
+
+    def test_validate_base_url_rejects_malformed_and_credentials_fail_closed(self) -> None:
+        """Vetor 1 fail-closed: rejeita URL sem host, credenciais, query/fragmento, porta invalida e controle."""
+        bad_urls = (
+            "",
+            "   ",
+            "https://",
+            "https:///api",
+            "https://user:oc_secret123456@ocioso.genesisinnovation.io",
+            "https://ocioso.genesisinnovation.io?debug=1",
+            "https://ocioso.genesisinnovation.io#frag",
+            "https://ocioso.genesisinnovation.io;param=1",
+            "https://ocioso.genesisinnovation.io:notaport",
+            "https://ocioso.genesisinnovation.io\n",
+            " https://ocioso.genesisinnovation.io",
+            "http://example.com",
+        )
+        for bad in bad_urls:
+            with self.subTest(url=bad):
+                with self.assertRaises(ocioso.OciosoError):
+                    ocioso.validate_base_url(bad)
+        self.assertEqual(
+            ocioso.validate_base_url("https://ocioso.genesisinnovation.io/"),
+            "https://ocioso.genesisinnovation.io",
+        )
+        self.assertEqual(
+            ocioso.validate_base_url("http://[::1]:8080/"),
+            "http://[::1]:8080",
+        )
+
+    def test_write_manifest_enforces_path_confinement_and_existing_files(self) -> None:
+        """Vetor 2 fail-closed: confinamento de caminhos via helper compartilhado e erro em arquivo ausente."""
+        with tempfile.TemporaryDirectory() as outer_tmp:
+            outer = Path(outer_tmp)
+            secret = outer / "secret.txt"
+            secret.write_text("segredo\n", encoding="utf-8")
+            out = outer / "out"
+            out.mkdir()
+            (out / "quote.json").write_text("{}\n", encoding="utf-8")
+            escaped_link = out / "escape_link.txt"
+            escaped_link.symlink_to(secret)
+
+            for bad_name in (
+                "../secret.txt",
+                str(secret),
+                "escape_link.txt",
+                "quote.json\x00",
+                "quote.json\nfake",
+                ".",
+                "",
+                "missing.json",
+            ):
+                with self.subTest(filename=bad_name):
+                    with self.assertRaises(ocioso.OciosoError):
+                        ocioso.write_manifest(out, [bad_name])
+
+            manifest = ocioso.write_manifest(out, ["quote.json"])
+            self.assertTrue(manifest.is_file())
+            self.assertIn("quote.json", manifest.read_text(encoding="utf-8"))
+
+    def test_declarative_frozen_dataclasses_and_quote_price_lock_fail_closed(self) -> None:
+        """Vetor 3 fail-closed: dataclasses congeladas e trava obrigatoria de preco/saldo/orcamento."""
+        from dataclasses import FrozenInstanceError
+
+        req = ocioso.OciosoTaskRequest(
+            modo="gpu",
+            imagem="nvidia/cuda:12.4.1-runtime-ubuntu22.04",
+            comando="nvidia-smi",
+            limite_min=5,
+            modelo="RTX 3090",
+            vram_gb=24,
+        )
+        self.assertTrue(ocioso.OciosoTaskRequest.strict)
+        self.assertEqual(ocioso.OciosoTaskRequest.extra, "forbid")
+        with self.assertRaises(FrozenInstanceError):
+            req.limite_min = 10  # type: ignore[misc]
+
+        for bad_kwargs in (
+            {"modo": "invalido", "imagem": "img", "comando": "cmd", "limite_min": 5},
+            {"modo": "ci", "imagem": " ", "comando": "cmd", "limite_min": 5},
+            {"modo": "ci", "imagem": "img", "comando": "", "limite_min": 5},
+            {"modo": "ci", "imagem": "img", "comando": "cmd", "limite_min": True},
+            {"modo": "ci", "imagem": "img", "comando": "cmd", "limite_min": 0},
+            {"modo": "gpu", "imagem": "img", "comando": "cmd", "limite_min": 5},
+            {
+                "modo": "gpu",
+                "imagem": "img",
+                "comando": "cmd",
+                "limite_min": 5,
+                "modelo": "A100",
+                "vram_gb": True,
+            },
+        ):
+            with self.subTest(task_kwargs=bad_kwargs):
+                with self.assertRaises(ocioso.OciosoError):
+                    ocioso.OciosoTaskRequest(**bad_kwargs)  # type: ignore[arg-type]
+
+        qc = ocioso.OciosoQuoteCheck.from_quote(
+            {"preco_h_cent": 39, "preco_gb_cent": 50, "total_max_cent": 120, "saldo_ok": True}
+        )
+        self.assertTrue(ocioso.OciosoQuoteCheck.strict)
+        self.assertEqual(ocioso.OciosoQuoteCheck.extra, "forbid")
+        with self.assertRaises(FrozenInstanceError):
+            qc.preco_h_cent = 1  # type: ignore[misc]
+
+        bad_quotes = (
+            {"preco_gb_cent": 50, "total_max_cent": 100},
+            {"preco_h_cent": 39, "total_max_cent": 100},
+            {"preco_h_cent": None, "preco_gb_cent": 50},
+            {"preco_h_cent": True, "preco_gb_cent": 50},
+            {"preco_h_cent": -1, "preco_gb_cent": 50},
+            {"preco_h_cent": 39, "preco_gb_cent": "50"},
+            {"preco_h_cent": 39, "preco_gb_cent": 50, "saldo_ok": "false"},
+            {"preco_h_cent": 39, "preco_gb_cent": 50, "saldo_ok": 0},
+        )
+        for bad_quote in bad_quotes:
+            with self.subTest(quote=bad_quote):
+                calls: list[str] = []
+
+                def fake_http(
+                    method: str, url: str, *, api_key=None, body=None, timeout=30, _q=bad_quote
+                ):
+                    calls.append(url)
+                    return _q
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    with mock.patch.dict(os.environ, {"OCIOSO_API_KEY": "oc_test_secret_123456"}):
+                        with mock.patch.object(ocioso, "http_json", side_effect=fake_http):
+                            with self.assertRaises(ocioso.OciosoError):
+                                ocioso.cmd_submit(
+                                    ocioso.build_parser().parse_args(
+                                        [
+                                            "submit",
+                                            "--comando",
+                                            "nvidia-smi",
+                                            "--output-dir",
+                                            tmp,
+                                            "--confirm-price",
+                                        ]
+                                    )
+                                )
+                    self.assertEqual(len(calls), 1)
+                    self.assertTrue((Path(tmp) / "MANIFEST.sha256").is_file())
+
+    def test_poll_timeout_and_task_id_injection_fail_closed(self) -> None:
+        """Vetor 4 fail-closed: rejeita task_id com path traversal/query e falha fechado no timeout de polling."""
+        for bad_id in (
+            "",
+            " ",
+            "../orcamento",
+            "t-1/cancelar",
+            "t-1?x=1",
+            "t-1#frag",
+            "t..1",
+            ".hidden",
+        ):
+            with self.subTest(bad_task_id=bad_id):
+                with mock.patch.dict(os.environ, {"OCIOSO_API_KEY": "oc_test_secret_123456"}):
+                    with mock.patch.object(ocioso, "http_json") as mock_http:
+                        with self.assertRaises(ocioso.OciosoError):
+                            ocioso.cmd_status(
+                                ocioso.build_parser().parse_args(["status", "--task-id", bad_id])
+                            )
+                        mock_http.assert_not_called()
+
+        def fake_never_finishes(method: str, url: str, *, api_key=None, body=None, timeout=30):
+            if url.endswith("/api/tarefas/orcamento"):
+                return {
+                    "preco_h_cent": 39,
+                    "preco_gb_cent": 50,
+                    "total_max_cent": 120,
+                    "saldo_ok": True,
+                }
+            return {"id": "t-99", "estado": "executando", "log": "rodando\n"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"OCIOSO_API_KEY": "oc_test_secret_123456"}):
+                with mock.patch.object(ocioso, "http_json", side_effect=fake_never_finishes):
+                    with mock.patch.object(ocioso.time, "sleep", return_value=None):
+                        with mock.patch.object(ocioso.time, "monotonic", side_effect=[0.0, 2.0]):
+                            with self.assertRaises(ocioso.OciosoError) as ctx:
+                                ocioso.cmd_submit(
+                                    ocioso.build_parser().parse_args(
+                                        [
+                                            "submit",
+                                            "--comando",
+                                            "nvidia-smi",
+                                            "--output-dir",
+                                            tmp,
+                                            "--confirm-price",
+                                            "--poll",
+                                            "--poll-interval-seconds",
+                                            "0.1",
+                                            "--poll-timeout-seconds",
+                                            "1.0",
+                                        ]
+                                    )
+                                )
+            self.assertIn("timeout", str(ctx.exception))
+            self.assertTrue((Path(tmp) / "task.json").is_file())
+            self.assertTrue((Path(tmp) / "MANIFEST.sha256").is_file())
+
+    def test_shared_path_confinement_loads_cleanly_via_spec_from_file_location(self) -> None:
+        """Garante que ocioso_runner e run_gpu_validation reutilizam path_confinement sem sys.path previo."""
+        import subprocess
+
+        probe = (
+            "import importlib.util, pathlib, sys; "
+            f"p = pathlib.Path({str(RUNNER_PATH)!r}); "
+            "sys.path = [x for x in sys.path if 'ops/gpu' not in x]; "
+            "spec = importlib.util.spec_from_file_location('ocioso_iso', p); "
+            "mod = importlib.util.module_from_spec(spec); "
+            "sys.modules['ocioso_iso'] = mod; "
+            "spec.loader.exec_module(mod); "
+            "assert mod.resolve_confined_path.__module__ == 'path_confinement'; "
+            "print('OK')"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd="/tmp",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "OK")
 
 
 if __name__ == "__main__":

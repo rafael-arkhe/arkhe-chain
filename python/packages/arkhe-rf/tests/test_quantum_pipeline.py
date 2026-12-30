@@ -13,6 +13,8 @@ from arkhe_rf.quantum_pipeline import (  # noqa: E402
     QuantumSVMPipeline,
     VQClassifier,
     _wrap_transform,
+    assert_non_authority_envelope,
+    build_quantum_execution_envelope,
     compare_quantum_classical,
 )
 
@@ -192,3 +194,84 @@ def test_quantum_classes_do_not_mutate_global_numpy_rng():
     assert np.array_equal(state_before[1], state_after[1])
     assert state_before[2:] == state_after[2:]
     assert np.array_equal(v1.theta_, v2.theta_)
+
+
+def test_assert_non_authority_envelope_contract_fail_closed():
+    """Contrato fail-closed bloqueia authority_eligible=True, regimes inválidos e ruído incoerente."""
+    valid = build_quantum_execution_envelope(
+        execution_regime="ideal_simulator",
+        backend="qiskit.quantum_info.Statevector",
+        seed=7,
+        shots=None,
+        noise_model="none",
+    )
+    assert valid["authority_eligible"] is False
+    assert valid["execution_regime"] == "ideal_simulator"
+    assert valid["sdk_version"].startswith("qiskit==")
+
+    # Promover authority_eligible=True deve falhar com ValueError.
+    with pytest.raises(ValueError, match="authority_eligible"):
+        assert_non_authority_envelope({**valid, "authority_eligible": True})
+    with pytest.raises(ValueError, match="authority_eligible"):
+        build_quantum_execution_envelope(
+            execution_regime="ideal_simulator",
+            backend="qiskit.quantum_info.Statevector",
+            authority_eligible=True,
+        )
+
+    # Regime desconhecido ou ausente falha de forma fechada.
+    with pytest.raises(ValueError, match="execution_regime"):
+        assert_non_authority_envelope({**valid, "execution_regime": "magic_qpu"})
+
+    # Ideal simulator não pode declarar noise_model != 'none'; noisy não pode declarar 'none'.
+    with pytest.raises(ValueError, match="noise_model"):
+        assert_non_authority_envelope({**valid, "noise_model": "depolarizing"})
+    with pytest.raises(ValueError, match="noise_model"):
+        assert_non_authority_envelope({**valid, "execution_regime": "noisy_simulator", "noise_model": "none"})
+
+    # Campos obrigatórios ausentes ou shots inválidos falham.
+    incomplete = dict(valid)
+    incomplete.pop("sdk_version")
+    with pytest.raises(ValueError, match="ausentes"):
+        assert_non_authority_envelope(incomplete)
+    with pytest.raises(ValueError, match="shots"):
+        assert_non_authority_envelope({**valid, "shots": 0})
+
+
+def test_quantum_reports_expose_regime_and_deny_execution_authority():
+    """Teste consumidor: QuantumSVMPipeline.report() e VQClassifier.report() expõem envelope não-autoritativo."""
+    X, y = _labeled_binary(n=36, dim=4, seed=17)
+
+    q = QuantumSVMPipeline(n_qubits=4, reps=1, seed=17)
+    q.fit(X, y)
+    q_rep = q.report(X, y)
+    assert "execution_envelope" in q_rep
+    q_env = assert_non_authority_envelope(q_rep["execution_envelope"])
+    assert q_env["execution_regime"] == "ideal_simulator"
+    assert q_env["backend"] == "qiskit.quantum_info.Statevector"
+    assert q_env["sdk_version"].startswith("qiskit==")
+    assert q_env["seed"] == 17
+    assert q_env["shots"] is None
+    assert q_env["noise_model"] == "none"
+    assert q_env["authority_eligible"] is False
+
+    v = VQClassifier(n_qubits=3, reps=1, seed=19)
+    v.fit(X[:, :3], y, maxiter=20)
+    v_rep = v.report(X[:, :3], y)
+    assert "execution_envelope" in v_rep
+    v_env = assert_non_authority_envelope(v_rep["execution_envelope"])
+    assert v_env["execution_regime"] == "ideal_simulator"
+    assert v_env["backend"] == "qiskit.quantum_info.Statevector"
+    assert v_env["sdk_version"].startswith("qiskit==")
+    assert v_env["seed"] == 19
+    assert v_env["shots"] is None
+    assert v_env["noise_model"] == "none"
+    assert v_env["authority_eligible"] is False
+    assert v_rep["fitted"] is True
+    assert "acc_test" in v_rep
+
+    # Qualquer tentativa de elevar authority_eligible nos relatórios falha com ValueError.
+    with pytest.raises(ValueError, match="authority_eligible"):
+        assert_non_authority_envelope({**q_env, "authority_eligible": True})
+    with pytest.raises(ValueError, match="authority_eligible"):
+        assert_non_authority_envelope({**v_env, "authority_eligible": True})

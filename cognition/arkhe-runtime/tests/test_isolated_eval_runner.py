@@ -449,6 +449,119 @@ class IsolatedEvalRunnerTests(unittest.TestCase):
             _load_heldout_suite(suite_sur_path)
         self.assertEqual(ctx_suite_sur.exception.reason, "invalid_heldout_suite_json")
 
+    def test_evaluate_checkpoints_rejects_non_finite_bool_and_corrupted_metrics_fail_closed(
+        self,
+    ) -> None:
+        w_good = self.w_parent + np.array([0.05, 0.0, 0.0, 0.0], dtype=float)
+        cand_path = _write_json(
+            self.tmp_dir / "candidate_num_check.json",
+            {"weights": w_good.tolist()},
+        )
+
+        # 1. max_delta_norm não finito, <= 0 ou booleano falha fechado.
+        for bad_norm in (float("inf"), float("-inf"), float("nan"), 0.0, -1.0, True, False):
+            with self.assertRaises(EvaluationReceiptError):
+                evaluate_checkpoints_and_sign(
+                    parent_checkpoint=self.parent_path,
+                    candidate_checkpoint=cand_path,
+                    heldout_suite=self.probes_path,
+                    private_key_hex=self.eval_priv_hex,
+                    max_delta_norm=bad_norm,  # type: ignore[arg-type]
+                )
+
+        # 2. max_forgetting_tolerance não finito, < 0 ou booleano falha fechado.
+        for bad_tol in (float("inf"), float("-inf"), float("nan"), -0.1, True, False):
+            with self.assertRaises(EvaluationReceiptError):
+                evaluate_checkpoints_and_sign(
+                    parent_checkpoint=self.parent_path,
+                    candidate_checkpoint=cand_path,
+                    heldout_suite=self.probes_path,
+                    private_key_hex=self.eval_priv_hex,
+                    max_forgetting_tolerance=bad_tol,  # type: ignore[arg-type]
+                )
+
+        # 3. max_weight_delta_bps booleano ou negativo falha fechado.
+        for bad_bps in (True, False, -1):
+            with self.assertRaises(EvaluationReceiptError):
+                evaluate_checkpoints_and_sign(
+                    parent_checkpoint=self.parent_path,
+                    candidate_checkpoint=cand_path,
+                    heldout_suite=self.probes_path,
+                    private_key_hex=self.eval_priv_hex,
+                    max_weight_delta_bps=bad_bps,  # type: ignore[arg-type]
+                )
+
+        # 4. loss_delta/loss_before NaN nunca pode ser mascarado para forgetting_estimate == 0.0.
+        with mock.patch(
+            "arkhe_runtime.eval_runner._evaluate_probe_loss",
+            side_effect=[(1.0, 0.5), (float("nan"), 0.5)],
+        ):
+            with self.assertRaises(EvaluationReceiptError):
+                evaluate_checkpoints_and_sign(
+                    parent_checkpoint=self.parent_path,
+                    candidate_checkpoint=cand_path,
+                    heldout_suite=self.probes_path,
+                    private_key_hex=self.eval_priv_hex,
+                )
+
+        # 5. min_quorum booleano (False/True) em parent ou candidate falha fechado.
+        for bad_quorum in (False, True, 0):
+            with self.assertRaises(EvaluationReceiptError):
+                evaluate_checkpoints_and_sign(
+                    parent_checkpoint={"weights": self.w_parent.tolist(), "min_quorum": bad_quorum},
+                    candidate_checkpoint={"weights": w_good.tolist()},
+                    heldout_suite=self.probes_path,
+                    private_key_hex=self.eval_priv_hex,
+                )
+            with self.assertRaises(EvaluationReceiptError):
+                evaluate_checkpoints_and_sign(
+                    parent_checkpoint={"weights": self.w_parent.tolist()},
+                    candidate_checkpoint={"weights": w_good.tolist(), "min_quorum": bad_quorum},
+                    heldout_suite=self.probes_path,
+                    private_key_hex=self.eval_priv_hex,
+                )
+
+        # 6. extra_metrics, latency_p99_ms e embedding_drift_psi não finitos ou booleanos falham fechado.
+        for bad_metric in (float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(EvaluationReceiptError):
+                evaluate_checkpoints_and_sign(
+                    parent_checkpoint=self.parent_path,
+                    candidate_checkpoint=cand_path,
+                    heldout_suite=self.probes_path,
+                    private_key_hex=self.eval_priv_hex,
+                    extra_metrics={"custom_probe": bad_metric},  # type: ignore[dict-item]
+                )
+            with self.assertRaises(EvaluationReceiptError):
+                evaluate_checkpoints_and_sign(
+                    parent_checkpoint=self.parent_path,
+                    candidate_checkpoint=cand_path,
+                    heldout_suite=self.probes_path,
+                    private_key_hex=self.eval_priv_hex,
+                    latency_p99_ms=bad_metric,  # type: ignore[arg-type]
+                )
+            with self.assertRaises(EvaluationReceiptError):
+                evaluate_checkpoints_and_sign(
+                    parent_checkpoint=self.parent_path,
+                    candidate_checkpoint=cand_path,
+                    heldout_suite=self.probes_path,
+                    private_key_hex=self.eval_priv_hex,
+                    embedding_drift_psi=bad_metric,  # type: ignore[arg-type]
+                )
+
+        # 7. target booleano ou não finito em sonda held-out falha fechado.
+        for bad_target in (True, False, float("nan"), float("inf")):
+            bad_suite = {
+                "suite_id": "heldout-bad-target",
+                "probes": [{"input": [1.0, 0.0, 0.0, 0.0], "target": bad_target}],
+            }
+            with self.assertRaises(EvaluationReceiptError):
+                evaluate_checkpoints_and_sign(
+                    parent_checkpoint=self.parent_path,
+                    candidate_checkpoint=cand_path,
+                    heldout_suite=bad_suite,
+                    private_key_hex=self.eval_priv_hex,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

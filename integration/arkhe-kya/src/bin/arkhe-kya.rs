@@ -28,7 +28,8 @@ fn run() -> Result<serde_json::Value, String> {
         let presentation = Presentation::parse(&read(&a[1], 160 * 1024)?)?;
         let context = read(&a[2], 4096)?;
         let mut policy: VerifierPolicy =
-            serde_json::from_str(&read(&a[3], 4096)?).map_err(|_| "POLICY_INVALID")?;
+            arkhe_kya_experimental::canonical::parse_strict_json(&read(&a[3], 4096)?)
+                .map_err(|_| "POLICY_INVALID")?;
         let mut state = state::Guard::open(&a[4])?;
         let (receipt, status) = presentation.parts()?;
         let scope = presentation

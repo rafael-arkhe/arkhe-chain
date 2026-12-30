@@ -65,6 +65,7 @@ from arkhe_runtime.experiment_contract import (
     sha256_jcs_canonical,
     strict_json_loads,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_hex
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle, CheckpointIntegrityError
 
 LONGITUDINAL_SOAK_SCHEMA_VERSION = "arkhe.longitudinal.soak.v1"
@@ -658,8 +659,13 @@ class SoakManifestState:
                 "Chave privada Ed25519 ausente para assinar SoakManifestState.",
                 reason="missing_soak_manifest_signing_key",
             )
+        if not is_strict_hex(private_key_hex, 64):
+            raise LongitudinalSoakError(
+                "Chave privada Ed25519 inválida para SoakManifestState (requer 64 hex chars minúsculos estritos).",
+                reason="invalid_soak_manifest_signing_key",
+            )
         try:
-            priv_bytes = bytes.fromhex(private_key_hex.strip())
+            priv_bytes = bytes.fromhex(private_key_hex)
             priv = Ed25519PrivateKey.from_private_bytes(priv_bytes)
         except Exception as exc:
             raise LongitudinalSoakError(
@@ -715,25 +721,23 @@ class SoakManifestState:
                 reason="global_agi_claim_forbidden",
             )
         expected_digest = self.compute_state_digest()
-        if (
-            not isinstance(self.state_digest, str)
-            or self.state_digest.strip().lower() != expected_digest
-        ):
+        if not is_strict_hex(self.state_digest, 64) or self.state_digest != expected_digest:
             raise LongitudinalSoakError(
                 "state_digest do SoakManifestState diverge do payload canônico (possível adulteração).",
                 reason="soak_manifest_digest_mismatch",
             )
-        pub_hex = (
-            self.evaluator_public_key_hex.strip().lower()
-            if isinstance(self.evaluator_public_key_hex, str)
-            else ""
-        )
-        sig_hex = self.signature_hex.strip().lower() if isinstance(self.signature_hex, str) else ""
-        if len(pub_hex) != 64 or len(sig_hex) != 128:
+        if (
+            not isinstance(self.evaluator_public_key_hex, str)
+            or not is_strict_hex(self.evaluator_public_key_hex, 64)
+            or not isinstance(self.signature_hex, str)
+            or not is_strict_hex(self.signature_hex, 128)
+        ):
             raise LongitudinalSoakError(
                 "Assinatura Ed25519 ou chave pública ausente/malformada no SoakManifestState.",
                 reason="invalid_soak_manifest_signature",
             )
+        pub_hex = self.evaluator_public_key_hex
+        sig_hex = self.signature_hex
         if key_registry is not None:
             trusted = {k.strip().lower() for k in key_registry.trusted_pubkeys}
             if pub_hex not in trusted:
@@ -837,7 +841,7 @@ def _atomic_write_json(target_path: Path, payload: Mapping[str, Any]) -> None:
     """Escreve JSON canônico de forma atômica em disco via arquivo temporário + `os.replace`."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target_path.with_name(f".{target_path.name}.tmp.{os.getpid()}")
-    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    serialized = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
     try:
         tmp_path.write_text(serialized, encoding="utf-8")
         os.replace(tmp_path, target_path)
@@ -963,7 +967,9 @@ class RealCognitiveSoakExecutor:
         projector_deltas: list[float] = []
         selected_actions: list[str] = []
         anchors_seen: list[str] = []
-        input_chars = len(json.dumps(domain.to_heldout_suite_dict(), sort_keys=True))
+        input_chars = len(
+            json.dumps(domain.to_heldout_suite_dict(), sort_keys=True, allow_nan=False)
+        )
         output_chars = 0
 
         for step_idx in range(self._steps_per_epoch):
@@ -979,7 +985,7 @@ class RealCognitiveSoakExecutor:
                 epoch_index=domain.epoch_index,
                 step_idx=step_idx + 1,
             )
-            input_chars += len(json.dumps(telemetry, sort_keys=True))
+            input_chars += len(json.dumps(telemetry, sort_keys=True, allow_nan=False))
 
             # Aciona o ciclo cognitivo completo (LifelongProjector + HierarchicalPlanner + SelfModel + Ethics).
             decision = cycle.decide(telemetry, mutate=True)
@@ -1037,6 +1043,7 @@ class RealCognitiveSoakExecutor:
                         "selected_value": selected_value,
                     },
                     sort_keys=True,
+                    allow_nan=False,
                 )
             )
 
@@ -1066,7 +1073,7 @@ class RealCognitiveSoakExecutor:
         )
         score_bps = int(np.clip(round(raw_score), 0, 10_000))
 
-        output_chars += len(json.dumps([round(float(v), 6) for v in updated_w]))
+        output_chars += len(json.dumps([round(float(v), 6) for v in updated_w], allow_nan=False))
         # Contexto WAL aumenta moderadamente os tokens de prompt de forma estritamente sub-quadrática.
         wal_context_chars = prior_wal_epochs * 48
         prompt_tokens = max(64, (input_chars + wal_context_chars) // 4)
@@ -1949,7 +1956,7 @@ def main(argv: list[str] | None = None) -> int:
             for rec in new_records
         ],
     }
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
     return 0
 
 

@@ -15,6 +15,11 @@ use arkhe_broker_daemon::{
 use arkhe_core::Digest32;
 use arkhe_kernel::broker_sqlite::InitialKillSwitchMode;
 use arkhe_state::Kind as StateKind;
+use arkhe_warden::{
+    CheckGrantRequest, GrantCheckDecision, KillHookOutcome, OutcomeReportRecord,
+    RevokedGrantRecord, SignedWardenOrder, WardenClient, WardenError, WardenHaltState,
+};
+use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde_json::{json, Value};
 use std::{
@@ -28,6 +33,72 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::Instrument;
+
+struct AllowAllTestWarden;
+
+#[async_trait]
+impl WardenClient for AllowAllTestWarden {
+    async fn check_grant(
+        &self,
+        request: &CheckGrantRequest,
+    ) -> Result<GrantCheckDecision, WardenError> {
+        Ok(GrantCheckDecision::Allow {
+            epoch: 1,
+            checked_at_unix: request.now_unix,
+        })
+    }
+
+    async fn revoke_grant(
+        &self,
+        _grant_id: &str,
+        _principal: &str,
+        _reason: &str,
+    ) -> Result<RevokedGrantRecord, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn engage_halt(&self, _reason: &str) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn reset_with_signed_order(
+        &self,
+        _signed_order: &SignedWardenOrder,
+    ) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn record_outcome(
+        &self,
+        _order_id: &str,
+        _target_address: &str,
+        _outcome: KillHookOutcome,
+        _detail: &str,
+    ) -> Result<OutcomeReportRecord, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn check_zombie_bounds(&self) -> Result<usize, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn check_zombie_bound(
+        &self,
+        _order_id: &str,
+        _target_address: &str,
+        _age_ms: u64,
+    ) -> Result<(), WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn status(&self) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+
+    async fn health(&self) -> Result<WardenHaltState, WardenError> {
+        Err(WardenError::Protocol("unused in test fixture".into()))
+    }
+}
 
 struct NoopDriver;
 impl PreemptionDriver for NoopDriver {
@@ -237,6 +308,7 @@ fn build_config(
         host_isolation: None,
         warden_socket: None,
         warden_timeout_ms: 1_000,
+        allow_insecure_no_warden_for_tests: true,
     };
     (cfg, sealed_digest_hex)
 }
@@ -336,7 +408,8 @@ async fn broker_daemon_executes_real_provider_adapter_signs_via_kms_and_fails_cl
         registry.clone(),
         Arc::new(NoopDriver),
         kms_signer.clone(),
-    );
+    )
+    .with_warden(Arc::new(AllowAllTestWarden));
 
     let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
     let mut incoming_trace = HashMap::new();
@@ -490,7 +563,8 @@ async fn broker_daemon_executes_real_provider_adapter_signs_via_kms_and_fails_cl
         registry,
         Arc::new(NoopDriver),
         kms_signer,
-    );
+    )
+    .with_warden(Arc::new(AllowAllTestWarden));
     store.enqueue_ready(
         "tenant-prod",
         "agent-prod",
