@@ -1078,8 +1078,24 @@ class AgenticCognitiveCycle:
             to_status = existing_slot.status
             content_digest = existing_slot.content_digest
             uncertainty = existing_slot.uncertainty
-            delta = float(act.weight_delta) if act.weight_delta is not None else 0.0
-            relevance_score = max(0.0, min(1.0, existing_slot.relevance_score + delta))
+            raw_delta = 0.0 if act.weight_delta is None else act.weight_delta
+            if (
+                isinstance(raw_delta, bool)
+                or not isinstance(raw_delta, (int, float))
+                or not math.isfinite(raw_delta)
+            ):
+                return _reject("ASM_INVALID_WEIGHT_DELTA")
+            raw_relevance = existing_slot.relevance_score
+            if (
+                isinstance(raw_relevance, bool)
+                or not isinstance(raw_relevance, (int, float))
+                or not math.isfinite(raw_relevance)
+            ):
+                return _reject("ASM_INVALID_RELEVANCE_SCORE")
+            computed_relevance = float(raw_relevance) + float(raw_delta)
+            if not math.isfinite(computed_relevance):
+                return _reject("ASM_NON_FINITE_RELEVANCE_SCORE")
+            relevance_score = max(0.0, min(1.0, computed_relevance))
             retired_pointer = existing_slot.retired_pointer
         else:
             return _reject(f"ASM_UNSUPPORTED_OP:{act.op}")

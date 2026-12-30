@@ -1,0 +1,21 @@
+[package]
+name = "arkhe-webrtc-bridge-experimental"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+publish = false
+description = "NOT_PRODUCTION_QUALIFIED: sidecar experimental isolado para libp2p-webrtc 0.9.0-alpha (excluído do workspace raiz até correção upstream de webrtc-dtls/p256/crypto-bigint / RUSTSEC-2026-0387)."
+
+[package.metadata.arkhe]
+qualification = "NOT_PRODUCTION_QUALIFIED"
+blocking_advisory = "RUSTSEC-2026-0387"
+isolation_reason = "Mantém libp2p-webrtc 0.9.0-alpha (webrtc-dtls -> p256/p384 -> crypto-bigint 0.5.5) fora do Cargo.lock raiz."
+
+[dependencies]
+libp2p-core = "0.43"
+libp2p-identity = { version = "0.2", features = ["ed25519", "rand"] }
+libp2p-webrtc = { version = "0.9.0-alpha", features = ["tokio"] }
+rand = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
