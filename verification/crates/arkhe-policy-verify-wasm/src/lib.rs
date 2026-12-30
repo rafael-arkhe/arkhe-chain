@@ -260,22 +260,43 @@ mod js_bindings_legacy {
         hex::encode(arkhe_verify_core::hash::blake3_256(input))
     }
 
+    pub(super) fn canonicalize_gguf_json_inner(json: &str) -> Result<String, String> {
+        let v =
+            arkhe_verify_core::parse_json_str_no_duplicate_keys(json).map_err(|e| e.to_string())?;
+        let bytes = arkhe_verify_core::gguf::canonical::canonicalize_metadata(&v)
+            .map_err(|e| e.to_string())?;
+        Ok(hex::encode(bytes))
+    }
+
     #[wasm_bindgen]
     pub fn canonicalize_gguf_json(json: &str) -> Result<String, JsValue> {
-        let v: serde_json::Value =
-            serde_json::from_str(json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let bytes = arkhe_verify_core::gguf::canonical::canonicalize_metadata(&v)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        canonicalize_gguf_json_inner(json).map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub(super) fn canonicalize_c2pa_json_inner(json: &str) -> Result<String, String> {
+        let v =
+            arkhe_verify_core::parse_json_str_no_duplicate_keys(json).map_err(|e| e.to_string())?;
+        let bytes =
+            arkhe_verify_core::c2pa::claim::canonicalize_claim_v2(&v).map_err(|e| e.to_string())?;
         Ok(hex::encode(bytes))
     }
 
     #[wasm_bindgen]
     pub fn canonicalize_c2pa_json(json: &str) -> Result<String, JsValue> {
-        let v: serde_json::Value =
-            serde_json::from_str(json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let bytes = arkhe_verify_core::c2pa::claim::canonicalize_claim_v2(&v)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        Ok(hex::encode(bytes))
+        canonicalize_c2pa_json_inner(json).map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub(super) fn c2pa_claim_signing_payload_inner(
+        claim_json: &str,
+        kid: &str,
+        issuer: &str,
+        alg: &str,
+    ) -> Result<String, String> {
+        let claim = arkhe_verify_core::parse_json_str_no_duplicate_keys(claim_json)
+            .map_err(|e| e.to_string())?;
+        let payload = arkhe_verify_core::c2pa::signature::signing_payload(&claim, kid, issuer, alg)
+            .map_err(|e| e.to_string())?;
+        Ok(hex::encode(payload))
     }
 
     /// Build the exact hex payload an Arkhe C2PA claim signer must sign. This only
@@ -287,11 +308,8 @@ mod js_bindings_legacy {
         issuer: &str,
         alg: &str,
     ) -> Result<String, JsValue> {
-        let claim: serde_json::Value =
-            serde_json::from_str(claim_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let payload = arkhe_verify_core::c2pa::signature::signing_payload(&claim, kid, issuer, alg)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        Ok(hex::encode(payload))
+        c2pa_claim_signing_payload_inner(claim_json, kid, issuer, alg)
+            .map_err(|e| JsValue::from_str(&e))
     }
 
     /// Verify an Arkhe C2PA claim signature against pinned Ed25519 or ML-DSA-65 trust roots.
@@ -439,7 +457,10 @@ pub use js_bindings_legacy::{
 
 #[cfg(all(test, feature = "js-bindings"))]
 mod tests {
-    use super::js_bindings_legacy::{decode_non_empty_fips204_context, verify_mmr_inner};
+    use super::js_bindings_legacy::{
+        c2pa_claim_signing_payload_inner, canonicalize_c2pa_json_inner,
+        canonicalize_gguf_json_inner, decode_non_empty_fips204_context, verify_mmr_inner,
+    };
 
     #[test]
     fn verify_mmr_accepts_akg_mmr_v2_and_rejects_v1_fail_closed() {
@@ -487,5 +508,102 @@ mod tests {
             decode_non_empty_fips204_context("61726b68652d616669722d7632"),
             Ok(b"arkhe-afir-v2".to_vec())
         );
+    }
+
+    #[test]
+    fn canonicalize_gguf_json_rejects_duplicate_keys() {
+        let err = canonicalize_gguf_json_inner(r#"{"a":1,"a":2}"#)
+            .expect_err("canonicalize_gguf_json deve rejeitar chave duplicada na raiz");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava erro de chave duplicada em GGUF raiz, obtido: {err}"
+        );
+
+        let err_nested = canonicalize_gguf_json_inner(
+            r#"{"general.architecture":"llama","nested":{"a":1,"a":2}}"#,
+        )
+        .expect_err("canonicalize_gguf_json deve rejeitar chave duplicada aninhada");
+        assert!(
+            err_nested.contains("duplicate JSON object key"),
+            "esperava erro de chave duplicada em GGUF aninhado, obtido: {err_nested}"
+        );
+    }
+
+    #[test]
+    fn canonicalize_c2pa_json_rejects_duplicate_keys() {
+        let dup_root = r#"{"instanceID":"urn:uuid:1","claim_generator_info":[],"signature":"sig","created_assertions":[],"alg":"Ed25519","alg":"sha256"}"#;
+        let err = canonicalize_c2pa_json_inner(dup_root)
+            .expect_err("canonicalize_c2pa_json deve rejeitar chave duplicada na raiz");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava erro de chave duplicada em C2PA raiz, obtido: {err}"
+        );
+
+        let dup_nested = r#"{"instanceID":"urn:uuid:1","claim_generator_info":[{"name":"a","name":"b"}],"signature":"sig","created_assertions":[],"alg":"sha256"}"#;
+        let err_nested = canonicalize_c2pa_json_inner(dup_nested)
+            .expect_err("canonicalize_c2pa_json deve rejeitar chave duplicada aninhada");
+        assert!(
+            err_nested.contains("duplicate JSON object key"),
+            "esperava erro de chave duplicada em C2PA aninhado, obtido: {err_nested}"
+        );
+    }
+
+    #[test]
+    fn c2pa_claim_signing_payload_rejects_duplicate_keys() {
+        let dup_root = r#"{"issuer":"A","issuer":"B","instanceID":"urn:uuid:1","claim_generator_info":[],"signature":"sig","created_assertions":[],"alg":"sha256"}"#;
+        let err = c2pa_claim_signing_payload_inner(dup_root, "kid-1", "arkhe-test", "Ed25519")
+            .expect_err("c2pa_claim_signing_payload deve rejeitar chave duplicada na raiz");
+        assert!(
+            err.contains("duplicate JSON object key"),
+            "esperava erro de chave duplicada em c2pa_claim_signing_payload raiz, obtido: {err}"
+        );
+
+        let dup_nested = r#"{"instanceID":"urn:uuid:1","claim_generator_info":[{"issuer":"A","issuer":"B"}],"signature":"sig","created_assertions":[],"alg":"sha256"}"#;
+        let err_nested =
+            c2pa_claim_signing_payload_inner(dup_nested, "kid-1", "arkhe-test", "Ed25519")
+                .expect_err("c2pa_claim_signing_payload deve rejeitar chave duplicada aninhada");
+        assert!(
+            err_nested.contains("duplicate JSON object key"),
+            "esperava erro de chave duplicada em c2pa_claim_signing_payload aninhado, obtido: {err_nested}"
+        );
+    }
+
+    #[test]
+    fn canonicalizers_and_signing_payload_produce_deterministic_hex_for_valid_json() {
+        let gguf_a = canonicalize_gguf_json_inner(r#"{"b":2,"a":1}"#).expect("gguf válido a");
+        let gguf_b = canonicalize_gguf_json_inner(r#"{"a":1,"b":2}"#).expect("gguf válido b");
+        assert!(!gguf_a.is_empty());
+        assert_eq!(gguf_a, gguf_b);
+        assert!(hex::decode(&gguf_a).is_ok());
+
+        let c2pa_a = canonicalize_c2pa_json_inner(
+            r#"{"alg":"sha256","created_assertions":[],"signature":"sig","claim_generator_info":[],"instanceID":"urn:uuid:1"}"#,
+        )
+        .expect("c2pa válido a");
+        let c2pa_b = canonicalize_c2pa_json_inner(
+            r#"{"instanceID":"urn:uuid:1","claim_generator_info":[],"signature":"sig","created_assertions":[],"alg":"sha256"}"#,
+        )
+        .expect("c2pa válido b");
+        assert!(!c2pa_a.is_empty());
+        assert_eq!(c2pa_a, c2pa_b);
+        assert!(hex::decode(&c2pa_a).is_ok());
+
+        let payload_a = c2pa_claim_signing_payload_inner(
+            r#"{"alg":"sha256","created_assertions":[],"signature":"sig","claim_generator_info":[],"instanceID":"urn:uuid:1"}"#,
+            "kid-1",
+            "arkhe-test",
+            "Ed25519",
+        )
+        .expect("payload válido a");
+        let payload_b = c2pa_claim_signing_payload_inner(
+            r#"{"instanceID":"urn:uuid:1","claim_generator_info":[],"signature":"sig","created_assertions":[],"alg":"sha256"}"#,
+            "kid-1",
+            "arkhe-test",
+            "Ed25519",
+        )
+        .expect("payload válido b");
+        assert!(!payload_a.is_empty());
+        assert_eq!(payload_a, payload_b);
+        assert!(hex::decode(&payload_a).is_ok());
     }
 }
