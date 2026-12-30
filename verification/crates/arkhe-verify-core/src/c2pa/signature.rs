@@ -10,7 +10,7 @@ use crate::hash::blake3_256;
 #[cfg(feature = "c2pa-standard")]
 use der::Decode;
 use ed25519_dalek::{Signature, VerifyingKey};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 #[cfg(feature = "c2pa-standard")]
@@ -101,10 +101,13 @@ pub struct SignatureVerification {
     pub findings: Vec<String>,
 }
 
-fn parse_strict_json<T: DeserializeOwned>(raw: &str, err_msg: &str) -> Result<T, VerifyError> {
-    let value = crate::parse_json_str_no_duplicate_keys(raw)
-        .map_err(|e| VerifyError::InvalidInput(format!("{err_msg}: {e}")))?;
-    serde_json::from_value(value).map_err(|_| VerifyError::InvalidInput(err_msg.into()))
+fn parse_strict_json<T: serde::de::DeserializeOwned>(
+    input: &str,
+    label: &str,
+) -> Result<T, VerifyError> {
+    let raw = crate::parse_json_str_no_duplicate_keys(input)
+        .map_err(|e| VerifyError::InvalidInput(format!("{label}: {e}")))?;
+    serde_json::from_value(raw).map_err(|_| VerifyError::InvalidInput(label.into()))
 }
 
 fn parse_key(text: &str) -> Result<VerifyingKey, VerifyError> {
@@ -184,8 +187,19 @@ pub fn verify_standard(
             "standard C2PA input exceeds maximum size limit".into(),
         ));
     }
-    let envelope: StandardEnvelope =
-        parse_strict_json(envelope_json, "standard C2PA envelope is malformed")?;
+    let raw = crate::parse_json_str_no_duplicate_keys(envelope_json).map_err(|e| {
+        VerifyError::InvalidInput(format!("standard C2PA envelope is malformed: {e}"))
+    })?;
+    verify_standard_parsed(raw, trust_roots_json)
+}
+
+#[cfg(feature = "c2pa-standard")]
+fn verify_standard_parsed(
+    raw_envelope: Value,
+    trust_roots_json: &str,
+) -> Result<SignatureVerification, VerifyError> {
+    let envelope: StandardEnvelope = serde_json::from_value(raw_envelope)
+        .map_err(|_| VerifyError::InvalidInput("standard C2PA envelope is malformed".into()))?;
     let roots: StandardTrustRoots =
         parse_strict_json(trust_roots_json, "standard C2PA trust roots are malformed")?;
 
@@ -285,7 +299,7 @@ pub fn verify(
     if raw.get("profile").and_then(Value::as_str) == Some(STANDARD_PROFILE) {
         #[cfg(feature = "c2pa-standard")]
         {
-            return verify_standard(envelope_json, trust_roots_json);
+            return verify_standard_parsed(raw, trust_roots_json);
         }
         #[cfg(not(feature = "c2pa-standard"))]
         {

@@ -196,7 +196,8 @@ pub fn validate_receipt_id(receipt_id: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Valida `query` de `POST /v1/ask` contra bytes NUL/CRLF e payloads excessivos.
+/// Valida `query` de `POST /v1/ask` e `POST /v1/ask/stream` contra consulta vazia,
+/// bytes NUL/CRLF, caracteres de controle e payloads excessivos.
 pub fn validate_ask_query(query: &str) -> Result<(), &'static str> {
     if query.len() > MAX_ASK_QUERY_BYTES {
         return Err("query_too_large");
@@ -206,6 +207,9 @@ pub fn validate_ask_query(query: &str) -> Result<(), &'static str> {
         .any(|b| b == 0 || b == b'\r' || (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7f)
     {
         return Err("invalid_query");
+    }
+    if query.trim().is_empty() {
+        return Err("empty_query");
     }
     Ok(())
 }
@@ -605,12 +609,10 @@ fn sse_frame(event: &AskStreamEvent) -> Event {
         .data(event.to_sse_json().to_string())
 }
 
-fn sse_error_frame(error: &str, detail: Option<&str>) -> Event {
-    let payload = match detail {
-        Some(d) => json!({ "error": error, "detail": d }),
-        None => json!({ "error": error }),
-    };
-    Event::default().event("error").data(payload.to_string())
+fn sse_error_frame(error: &str) -> Event {
+    Event::default()
+        .event("error")
+        .data(json!({ "error": error }).to_string())
 }
 
 async fn ask_stream(
@@ -618,8 +620,12 @@ async fn ask_stream(
     Extension(Tenant(tenant)): Extension<Tenant>,
     Json(req): Json<AskRequest>,
 ) -> Response {
-    if req.query.trim().is_empty() {
-        return AskError::EmptyQuery.into_response();
+    if let Err(code) = validate_ask_query(&req.query) {
+        return ask_problem(
+            StatusCode::BAD_REQUEST,
+            code,
+            "Consulta inválida ou fora dos limites permitidos.",
+        );
     }
     let stream_started = std::time::Instant::now();
 
@@ -705,8 +711,15 @@ async fn ask_stream(
                 if let Err((code, detail)) =
                     orchestrate_outbox_and_custody(&state, &tenant, &req.query, &mut response).await
                 {
+                    if let Some(internal_detail) = detail {
+                        tracing::error!(
+                            code = %code,
+                            internal_detail = %internal_detail,
+                            "falha interna ao orquestrar outbox ou custódia durante streaming"
+                        );
+                    }
                     record_ttft("error");
-                    let _ = tx.send(Ok(sse_error_frame(code, detail.as_deref()))).await;
+                    let _ = tx.send(Ok(sse_error_frame(code))).await;
                     return;
                 }
 
@@ -732,21 +745,21 @@ async fn ask_stream(
             }
             Err(AskError::EmptyQuery) => {
                 record_ttft("error");
-                let _ = tx.send(Ok(sse_error_frame("empty_query", None))).await;
+                let _ = tx.send(Ok(sse_error_frame("empty_query"))).await;
             }
             Err(AskError::Unauthorized) => {
                 record_ttft("error");
-                let _ = tx.send(Ok(sse_error_frame("unauthorized", None))).await;
+                let _ = tx.send(Ok(sse_error_frame("unauthorized"))).await;
             }
             Err(AskError::Store(detail)) => {
                 tracing::error!(error = %detail, "falha no armazenamento de evidências durante streaming");
                 record_ttft("error");
-                let _ = tx.send(Ok(sse_error_frame("store", None))).await;
+                let _ = tx.send(Ok(sse_error_frame("store"))).await;
             }
             Err(AskError::Llm(detail)) => {
                 tracing::error!(error = %detail, "falha no provedor LLM upstream durante streaming");
                 record_ttft("error");
-                let _ = tx.send(Ok(sse_error_frame("llm", None))).await;
+                let _ = tx.send(Ok(sse_error_frame("llm"))).await;
             }
         }
     });
