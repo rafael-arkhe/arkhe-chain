@@ -38,7 +38,7 @@ fn load_pricing_boot_config(
             MAX_PRICING_BOOT_CONFIG_BYTES
         );
     }
-    serde_json::from_slice(&raw).map_err(|err| {
+    arkhe_provenance_mcp::parse_strict_json_slice(&raw).map_err(|err| {
         anyhow::anyhow!(
             "FAIL_CLOSED: ARKHE_PRICING_BOOT_CONFIG JSON inválido '{}': {err}",
             path.display()
@@ -277,9 +277,10 @@ async fn main() -> anyhow::Result<()> {
             if let Ok(raw_links) = std::env::var("ARKHE_STRIPE_PAYMENT_LINKS") {
                 if !raw_links.trim().is_empty() {
                     let parsed: std::collections::BTreeMap<String, String> =
-                        serde_json::from_str(&raw_links).map_err(|e| {
-                            anyhow::anyhow!("invalid ARKHE_STRIPE_PAYMENT_LINKS JSON: {e}")
-                        })?;
+                        arkhe_provenance_mcp::parse_strict_json_slice(raw_links.as_bytes())
+                            .map_err(|e| {
+                                anyhow::anyhow!("invalid ARKHE_STRIPE_PAYMENT_LINKS JSON: {e}")
+                            })?;
                     payment_links.extend(parsed);
                 }
             }
@@ -669,7 +670,9 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli_verify::parse_workload_identity;
+    use crate::cli_verify::{
+        evaluate_verify, parse_workload_identity, read_strict_json_file, MAX_CLI_JSON_BYTES,
+    };
     use arkhe_core::{Digest32, WorkloadAttestationKind, WorkloadIdentity};
 
     fn sample_workload_identity() -> WorkloadIdentity {
@@ -897,5 +900,182 @@ mod tests {
                 "startup em {dev_env} deve rejeitar chave publicável pk_test_ como secret_key"
             );
         }
+    }
+
+    #[test]
+    fn cli_verify_rejects_duplicate_json_keys_in_gate0_receipt_body() {
+        let fixtures_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/gate0");
+        let admission_path = fixtures_dir.join("admission.json");
+        let trust_path = fixtures_dir.join("trust.json");
+        let subject_path = fixtures_dir.join("subject.bin");
+        let policy_path = fixtures_dir.join("policy.json");
+
+        // Controle positivo: fixture gate0 íntegro deve retornar PASS via evaluate_verify.
+        let baseline_cli = Cli::try_parse_from([
+            "arkhe-provenance-mcp",
+            "verify",
+            "--receipt",
+            admission_path.to_str().expect("caminho UTF-8"),
+            "--trust",
+            trust_path.to_str().expect("caminho UTF-8"),
+            "--expect-purpose",
+            "gate0-lab",
+            "--subject",
+            subject_path.to_str().expect("caminho UTF-8"),
+            "--policy",
+            policy_path.to_str().expect("caminho UTF-8"),
+        ])
+        .expect("parse CLI baseline gate0");
+        let baseline_args = match baseline_cli.command {
+            Command::Verify(args) => *args,
+            _ => panic!("esperado Command::Verify"),
+        };
+        let baseline_verdict =
+            evaluate_verify(baseline_args).expect("fixture gate0 íntegro deve ser avaliado");
+        assert_eq!(
+            baseline_verdict.overall, "PASS",
+            "fixture gate0 íntegro deve aprovar: {baseline_verdict:?}"
+        );
+
+        // Injeta chave "kind" duplicada em body (onde a segunda mantém "admission",
+        // caso que serde_json padrão aceitaria silenciosamente sobrescrevendo a primeira).
+        let original =
+            std::fs::read_to_string(&admission_path).expect("ler fixtures/gate0/admission.json");
+        assert!(
+            original.contains("\"kind\": \"admission\","),
+            "fixture admission.json deve conter campo kind esperado"
+        );
+        let tampered = original.replacen(
+            "\"kind\": \"admission\",",
+            "\"kind\": \"tampered\",\n    \"kind\": \"admission\",",
+            1,
+        );
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let tampered_path = std::env::temp_dir().join(format!(
+            "arkhe-cli-dup-kind-{}-{stamp}.json",
+            std::process::id()
+        ));
+        std::fs::write(&tampered_path, tampered).expect("gravar admission.json adulterado");
+
+        let tampered_cli = Cli::try_parse_from([
+            "arkhe-provenance-mcp",
+            "verify",
+            "--receipt",
+            tampered_path.to_str().expect("caminho UTF-8"),
+            "--trust",
+            trust_path.to_str().expect("caminho UTF-8"),
+            "--expect-purpose",
+            "gate0-lab",
+            "--subject",
+            subject_path.to_str().expect("caminho UTF-8"),
+            "--policy",
+            policy_path.to_str().expect("caminho UTF-8"),
+        ])
+        .expect("parse CLI gate0 adulterado");
+        let tampered_args = match tampered_cli.command {
+            Command::Verify(args) => *args,
+            _ => panic!("esperado Command::Verify"),
+        };
+        let err = evaluate_verify(tampered_args).expect_err(
+            "CLI verify deve falhar fechado quando receipt.body contém chave 'kind' duplicada (F0.1)",
+        );
+        let _ = std::fs::remove_file(&tampered_path);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("FAIL_CLOSED"),
+            "erro deve sinalizar rejeição FAIL_CLOSED (F0.1), obteve: {msg}"
+        );
+
+        // Também valida teto explícito de tamanho MAX_CLI_JSON_BYTES.
+        let oversized_path = std::env::temp_dir().join(format!(
+            "arkhe-cli-oversized-{}-{stamp}.json",
+            std::process::id()
+        ));
+        let mut oversized = b"{".to_vec();
+        oversized.resize(MAX_CLI_JSON_BYTES + 1, b' ');
+        std::fs::write(&oversized_path, &oversized).expect("gravar JSON acima do limite");
+        let size_err = read_strict_json_file::<serde_json::Value>(&oversized_path)
+            .expect_err("read_strict_json_file deve rejeitar arquivo acima de MAX_CLI_JSON_BYTES");
+        let _ = std::fs::remove_file(&oversized_path);
+        assert!(
+            size_err.to_string().contains("excede o limite"),
+            "erro de limite de tamanho esperado, obteve: {size_err}"
+        );
+    }
+
+    #[test]
+    fn parse_workload_identity_rejects_duplicate_keys() {
+        let wi = sample_workload_identity();
+        let valid_json = serde_json::to_string(&wi).expect("serializar WorkloadIdentity");
+        let needle = "\"workload_id\":";
+        assert!(
+            valid_json.contains(needle),
+            "WorkloadIdentity serializada deve conter workload_id"
+        );
+        let dup_json = valid_json.replacen(
+            needle,
+            "\"workload_id\":\"spiffe://attacker.invalid/ns/evil/sa/dup\",\"workload_id\":",
+            1,
+        );
+
+        // 1. JSON inline com chave duplicada deve falhar fechado.
+        let inline_err = parse_workload_identity(Some(dup_json.clone())).expect_err(
+            "parse_workload_identity deve rejeitar chave duplicada em JSON inline (F0.1)",
+        );
+        assert!(
+            inline_err.to_string().contains("FAIL_CLOSED"),
+            "erro inline deve indicar FAIL_CLOSED, obteve: {inline_err}"
+        );
+
+        // 2. Arquivo JSON com chave duplicada deve falhar fechado.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-cli-wi-dup-{}-{stamp}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, &dup_json).expect("gravar workload_identity duplicado");
+        let file_err = parse_workload_identity(Some(path.to_string_lossy().into_owned()))
+            .expect_err("parse_workload_identity deve rejeitar chave duplicada em arquivo (F0.1)");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            file_err.to_string().contains("FAIL_CLOSED"),
+            "erro de arquivo deve indicar FAIL_CLOSED, obteve: {file_err}"
+        );
+    }
+
+    #[test]
+    fn load_pricing_boot_config_rejects_duplicate_keys() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-pricing-boot-dup-{}-{stamp}.json",
+            std::process::id()
+        ));
+        // Chave aninhada duplicada dentro de current_plan_entitlements (rejeitada recursivamente em F0.1).
+        let dup_payload = r#"{
+  "current_plan_entitlements": {
+    "starter": ["verify"],
+    "starter": ["verify", "enterprise_export"]
+  }
+}"#;
+        std::fs::write(&path, dup_payload).expect("gravar pricing boot config com chave duplicada");
+
+        let err = load_pricing_boot_config(&path)
+            .expect_err("load_pricing_boot_config deve rejeitar chave JSON duplicada (F0.1)");
+        let _ = std::fs::remove_file(&path);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("FAIL_CLOSED"),
+            "erro deve sinalizar rejeição FAIL_CLOSED (F0.1), obteve: {msg}"
+        );
     }
 }
