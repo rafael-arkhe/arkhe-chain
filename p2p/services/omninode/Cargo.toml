@@ -48,7 +48,7 @@ libp2p-yamux = "0.47"
 opentelemetry.workspace = true
 # Justificativa: emissão de certificado X.509 Ed25519 rotacionável (<= 14 dias) para certhash WebTransport (já presente no Cargo.lock).
 rcgen = "0.14"
-# Justificativa: verificação TLS 1.3 estrita com pinning de certhash Ed25519 no cliente WebTransport e provider aws_lc_rs para QUIC/WebRTC (já presente no Cargo.lock).
+# Justificativa: verificação TLS 1.3 estrita com pinning de certhash Ed25519 no cliente WebTransport e provider aws_lc_rs para QUIC (já presente no Cargo.lock).
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std"] }
 rustls-pki-types = "1"
 sha2.workspace = true

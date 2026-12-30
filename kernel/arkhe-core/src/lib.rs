@@ -27,7 +27,7 @@ pub use belief_state::{
 pub use digest::Digest32;
 #[cfg(feature = "egress")]
 pub use egress::{
-    build_hardened_http_client, build_hardened_http_client_with_root_ca,
+    build_hardened_http_client, build_hardened_http_client_with_root_ca, connect_validated_tcp,
     hardened_http_client_builder, validate_rpc_or_http_endpoint,
 };
 pub use egress::{
