@@ -18,6 +18,7 @@ from pathlib import Path
 
 from python.reality_compiler.canonical_ids import TEST_MANIFEST
 from python.reality_compiler.service_cli import (
+    _ALLOWED_RC_AC21_CLAIM_KEYS,
     EXIT_EPISTEMIC_OR_GATE_REJECTED,
     EXIT_OK,
     BehavioralEvidenceCollectorProtocol,
@@ -27,6 +28,7 @@ from python.reality_compiler.service_cli import (
     ReadinessVerdict,
     collect_behavioral_evidence,
     evaluate_readiness,
+    export_gate_evidence,
     main,
 )
 
@@ -178,3 +180,28 @@ def test_dedicated_probes_cover_rc_t009_rc_t014_rc_t015_rc_t016() -> None:
         assert item.negative_evidence
         assert all(entry.strip() for entry in item.negative_evidence)
         assert _SHA256_RE.fullmatch(item.evidence_digest_sha256)
+
+
+def test_canonical_collector_emits_rc_ac21_claims_from_rc_t003_and_exports_for_gate() -> None:
+    """Coletor emite rc_ac21_claims reais do probe RC-T003 (FORMAL_SOFTWARE_PROOF_ONLY != EMPIRICAL_VALIDITY)."""
+    bundle_a = collect_behavioral_evidence(seed=42)
+    bundle_b = collect_behavioral_evidence(seed=42)
+
+    assert bundle_a.rc_ac21_claims != ()
+    assert len(bundle_a.rc_ac21_claims) >= 1
+    assert bundle_a.rc_ac21_claims == bundle_b.rc_ac21_claims
+
+    claim = bundle_a.rc_ac21_claims[0]
+    assert set(claim.keys()) == _ALLOWED_RC_AC21_CLAIM_KEYS
+    assert claim["claim_id"] == "rc-t003-formal-software-proof-only-seed-42"
+    assert claim["proof_kind"] == "FORMAL_SOFTWARE_PROOF_ONLY"
+    assert claim["claimed_validity"] == "FORMAL_SOFTWARE_PROOF_ONLY"
+    assert claim["claimed_validity"] != "EMPIRICAL_VALIDITY"
+    assert claim["provenance"] == "in_memory_simulation"
+    assert claim["tau_status"] == "DERIVADO"
+    assert claim["attestation_digest"] is None
+    assert claim["lesion_mode"] == "none"
+
+    exported = export_gate_evidence(evidence=bundle_a)
+    assert len(exported["rc_ac21_claims"]) == len(bundle_a.rc_ac21_claims)
+    assert exported["rc_ac21_claims"][0] == dict(claim)

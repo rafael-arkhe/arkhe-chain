@@ -1583,6 +1583,15 @@ class CanonicalBehavioralEvidenceCollector:
             lambda: rev_engine_t003.promote_from_software_proof_only(formal_hyp_t003),
             "RC-T003:formal_proof_as_empirical",
         )
+        rc_ac21_claim_t003: dict[str, Any] = {
+            "claim_id": f"rc-t003-formal-software-proof-only-seed-{seed}",
+            "proof_kind": "FORMAL_SOFTWARE_PROOF_ONLY",
+            "claimed_validity": "FORMAL_SOFTWARE_PROOF_ONLY",
+            "provenance": "in_memory_simulation",
+            "tau_status": "DERIVADO",
+            "attestation_digest": None,
+            "lesion_mode": "none",
+        }
         _record(
             "RC-T003",
             "RC-I03",
@@ -1594,6 +1603,7 @@ class CanonicalBehavioralEvidenceCollector:
             {
                 "formal_status": rev_rec_t003.software_formal_proof.value,
                 "empirical_status": rev_rec_t003.status.value,
+                "rc_ac21_claim_id": rc_ac21_claim_t003["claim_id"],
             },
         )
 
@@ -2070,18 +2080,20 @@ class CanonicalBehavioralEvidenceCollector:
             },
         )
 
+        rc_ac21_claims: tuple[Mapping[str, Any], ...] = (rc_ac21_claim_t003,)
         _, bundle_digest = _sha256_canonical(
             {
                 "seed": seed,
                 "test_executions": [item.to_dict() for item in test_executions],
                 "rc_lab_001": lab_evidence.to_dict(),
+                "rc_ac21_claims": [dict(claim) for claim in rc_ac21_claims],
             }
         )
         return EvidenceBundleInput(
             test_executions=tuple(test_executions),
             rc_lab_001=lab_evidence,
             external_independent_review=None,
-            rc_ac21_claims=(),
+            rc_ac21_claims=rc_ac21_claims,
             bundle_digest_sha256=bundle_digest,
         )
 
