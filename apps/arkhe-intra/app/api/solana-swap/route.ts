@@ -10,7 +10,7 @@ import {
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const MAX_BODY_CHARS = 524_288;
+const MAX_BODY_BYTES = 524_288;
 const MAX_UPSTREAM_RESPONSE_BYTES = 2 * 1024 * 1024;
 const UPSTREAM_TIMEOUT_MS = 15_000;
 
@@ -50,15 +50,18 @@ export async function POST(request: Request) {
   if (!session(cookie(request))) {
     return json({ error: 'Entre com sua conta para continuar.' }, 401);
   }
-  if (request.headers.get('content-type')?.split(';')[0] !== 'application/json') {
-    return json({ error: 'Envie JSON.' }, 415);
-  }
   let body: { action?: string; receiptId?: string; limit?: number; offset?: number; payload?: unknown };
   try {
-    body = (await readBoundedJsonBody(request, MAX_BODY_CHARS)) as typeof body;
+    body = (await readBoundedJsonBody(request, MAX_BODY_BYTES)) as {
+      action?: string;
+      receiptId?: string;
+      limit?: number;
+      offset?: number;
+      payload?: unknown;
+    };
   } catch (err) {
     const status =
-      err && typeof err === 'object' && 'status' in err && typeof err.status === 'number'
+      typeof err === 'object' && err !== null && 'status' in err && typeof err.status === 'number'
         ? err.status
         : 400;
     const message =
@@ -145,7 +148,13 @@ export async function POST(request: Request) {
       return json({ status: upstream.status, body: raw }, upstream.status);
     }
   } catch (cause) {
-    console.error('solana-swap upstream error', cause);
-    return json({ error: 'Falha ao contatar gateway Solana Swap.' }, 502);
+    console.error('solana-swap upstream failed', {
+      code: typeof cause === 'object' && cause !== null && 'code' in cause ? String(cause.code) : 'UPSTREAM_ERROR',
+      name: cause instanceof Error ? cause.name : 'UnknownError',
+    });
+    return json(
+      { error: 'Falha ao contatar gateway Solana Swap. Tente novamente mais tarde.' },
+      502,
+    );
   }
 }

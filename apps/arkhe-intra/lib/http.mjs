@@ -258,6 +258,8 @@ export async function readBoundedJsonBody(request, maxBytes = 262144) {
       code: 'INVALID_BODY_LIMIT',
     });
   }
+  const contentType = request?.headers?.get?.('content-type')?.split(';')[0]?.trim().toLowerCase();
+  demand(contentType === 'application/json', 415, 'Envie JSON.');
   const maxKib = Math.max(1, Math.round(maxBytes / 1024));
   const declaredLength = request?.headers?.get?.('content-length');
   if (typeof declaredLength === 'string') {
@@ -319,7 +321,6 @@ export async function readBoundedJsonBody(request, maxBytes = 262144) {
 
 function json(value, status = 200, headers = {}) { return Response.json(value, { status, headers: { ...SECURITY_HEADERS, ...headers } }); }
 async function body(request, maxBytes = 262144) {
-  demand(request.headers.get('content-type')?.split(';')[0] === 'application/json', 415, 'Envie JSON.');
   return readBoundedJsonBody(request, maxBytes);
 }
 async function dispatch(request, segments = []) {
