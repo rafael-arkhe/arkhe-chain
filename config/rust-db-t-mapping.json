@@ -252,13 +252,13 @@
     {
       "protocol_id": "DB-T17",
       "status": "MAPPED",
-      "phase": "phase-2-rust-reuse",
+      "phase": "phase-3-native-rust",
       "invariant_ids": [
         "DB-ASI-I01",
         "DB-ASI-I11"
       ],
       "threat_id": "TM-DB-20",
-      "description": "Verificação offline da trilha de auditoria de detecção rejeitando mutação, supressão, reordenação, assinante inválido e alteração de cadeia causal em evidence/arkhe-wormgraph/src/detection.rs.",
+      "description": "Detecção fail-closed de adulteração, supressão, reordenação e assinatura inválida de recibos na trilha de auditoria exportada (evidence/arkhe-wormgraph/src/detection.rs).",
       "cargo_test": {
         "package": "arkhe-wormgraph",
         "test_kind": "lib",
@@ -421,13 +421,13 @@
     {
       "protocol_id": "DB-T28",
       "status": "MAPPED",
-      "phase": "phase-2-rust-reuse",
+      "phase": "phase-3-native-rust",
       "invariant_ids": [
         "DB-ASI-I11",
         "DB-ASI-I12"
       ],
       "threat_id": "TM-DB-17",
-      "description": "Coordenação federada exige quórum k-de-n de verificadores (2-de-3) e recusa fail-closed execuções sob perda de quórum em orchestration/arkhe-runtime/tests/federation_e2e.rs.",
+      "description": "Recusa fail-closed de commit federado sob perda de quórum k-de-n verificadores sem execução ou histórico divergente (orchestration/arkhe-runtime/tests/federation_e2e.rs).",
       "cargo_test": {
         "package": "arkhe-runtime",
         "test_kind": "integration",

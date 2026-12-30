@@ -8,6 +8,8 @@ import math
 import subprocess
 import sys
 import time
+import unicodedata
+import urllib.parse
 from pathlib import Path
 from threading import RLock
 
@@ -22,6 +24,44 @@ def natural(value, name):
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{name} must be a nonnegative integer")
     return value
+
+
+def strict_printable_str(value, name, *, max_len=256):
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > max_len
+        or value != value.strip()
+        or not value.isprintable()
+        or not unicodedata.is_normalized("NFC", value)
+    ):
+        raise ValueError(f"{name} must be a non-empty printable NFC string")
+    return value
+
+
+def strict_loopback_http_url(value, name="base_url"):
+    url = strict_printable_str(value, name, max_len=2048)
+    if any(c.isspace() for c in url) or "?" in url or "#" in url:
+        raise ValueError(f"{name} must be a loopback HTTP endpoint")
+    parsed = urllib.parse.urlsplit(url)
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError(f"{name} has an invalid port") from error
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname not in ("127.0.0.1", "localhost", "::1")
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or parsed.netloc.endswith(":")
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in ("", "/")
+        or (port is not None and not (1 <= port <= 65535))
+    ):
+        raise ValueError(f"{name} must be a loopback HTTP endpoint")
+    return url.rstrip("/")
 
 
 class ToolBroker:

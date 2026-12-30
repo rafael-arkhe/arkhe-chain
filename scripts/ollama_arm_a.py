@@ -8,12 +8,17 @@ import argparse
 import json
 import subprocess
 import sys
-import urllib.parse
 import urllib.request
 from pathlib import Path
 
 from generality_pilot import digest
-from tool_broker import BudgetExceeded, ToolBroker, natural
+from tool_broker import (
+    BudgetExceeded,
+    ToolBroker,
+    natural,
+    strict_loopback_http_url,
+    strict_printable_str,
+)
 
 
 class UnsupportedBudget(ValueError):
@@ -34,25 +39,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def local_endpoint(value):
-    if (
-        not isinstance(value, str)
-        or value != value.strip()
-        or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in value)
-    ):
-        raise ValueError("only a loopback HTTP Ollama endpoint is supported")
-    parsed = urllib.parse.urlsplit(value)
-    if (
-        parsed.scheme != "http"
-        or parsed.hostname not in ("127.0.0.1", "localhost", "::1")
-        or "@" in parsed.netloc
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-        or parsed.path not in ("", "/")
-    ):
-        raise ValueError("only a loopback HTTP Ollama endpoint is supported")
-    return value.rstrip("/")
+    return strict_loopback_http_url(value, "base_url")
 
 
 def request_json(base, route, payload, timeout):
@@ -257,11 +244,21 @@ def check_matches_manifest(result, manifest):
     frozen = manifest["sampling"]
     if frozen.get("raw_prompt", False) is not False or result.get("raw_prompt", False) is not False:
         raise ManifestMismatch("raw_prompt is disabled by structured prompt firewall")
-    if (
-        "response_format_sha256" in manifest
-        and result.get("response_format_sha256") != manifest["response_format_sha256"]
-    ):
+    if result.get("response_format_sha256") != manifest.get("response_format_sha256"):
         raise ManifestMismatch("response format differs from frozen manifest")
+    try:
+        strict_printable_str(manifest["config"]["model"], "manifest.config.model")
+        strict_printable_str(manifest["config"]["model_digest"], "manifest.config.model_digest")
+        strict_printable_str(manifest["prompt_sha256"], "manifest.prompt_sha256")
+        strict_printable_str(result["model"], "result.model")
+        strict_printable_str(result["model_digest"], "result.model_digest")
+        strict_printable_str(result["prompt_sha256"], "result.prompt_sha256")
+        if manifest.get("response_format_sha256") is not None:
+            strict_printable_str(
+                manifest["response_format_sha256"], "manifest.response_format_sha256"
+            )
+    except ValueError as error:
+        raise ManifestMismatch(str(error)) from error
     num_gpu = result["sampling"].get("num_gpu")
     if (
         result["model"] != manifest["config"]["model"]

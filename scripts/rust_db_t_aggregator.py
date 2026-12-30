@@ -55,6 +55,23 @@ ERR_MAPPED_TEST_MISSING = "DB_T_MAPPED_TEST_FUNCTION_MISSING"
 ERR_IGNORED_MISMATCH = "DB_T_MAPPED_TEST_IGNORE_MISMATCH"
 ERR_DUPLICATE_RUST_TEST_MAPPING = "DB_T_DUPLICATE_RUST_TEST_MAPPING"
 ERR_SEMANTIC_SPEC_MISMATCH = "ERR_SEMANTIC_SPEC_MISMATCH"
+ERR_MERGE_FILE_MISSING = "DB_T_MERGE_FILE_MISSING"
+ERR_MERGE_INVALID_JSON = "DB_T_MERGE_INVALID_JSON"
+ERR_MERGE_SCHEMA_MISMATCH = "DB_T_MERGE_SCHEMA_MISMATCH"
+ERR_MERGE_SHA_MISMATCH = "DB_T_MERGE_SHA_MISMATCH"
+ERR_MERGE_MANIFEST_MISMATCH = "DB_T_MERGE_MANIFEST_MISMATCH"
+ERR_MERGE_PROTOCOL_CONFLICT = "DB_T_MERGE_PROTOCOL_CONFLICT"
+ERR_MERGE_PROTOCOL_SET_MISMATCH = "DB_T_MERGE_PROTOCOL_SET_MISMATCH"
+
+ALLOWED_EXECUTION_STATUSES: frozenset[str] = frozenset({"PASSED", "FAILED", "IGNORED", "NOT_RUN"})
+_MERGE_STATIC_FIELDS: tuple[str, ...] = (
+    "invariant_ids",
+    "threat_id",
+    "package",
+    "test_kind",
+    "test_target",
+    "source_file",
+)
 
 _SPEC_PROTOCOL_ROW_RE = re.compile(
     r"^\|\s*`(DB-T\d{2}b?)`\s*\|[^|]+\|\s*([^|]+?)\s*\|",
@@ -1182,6 +1199,476 @@ def collect_results(
     }
 
 
+def _build_merge_failure_report(
+    violations: list[MappingViolation],
+    *,
+    manifest_path: str | None = None,
+    manifest_sha256: str | None = None,
+    github_sha: str | None = None,
+    source_reports: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "manifest_path": manifest_path or DEFAULT_MANIFEST_REL,
+        "manifest_sha256": manifest_sha256,
+        "github_sha": github_sha,
+        "mode": "merge",
+        "source_reports": source_reports or [],
+        "status": "FAIL",
+        "summary": {
+            "total_protocols": EXPECTED_TOTAL_PROTOCOLS,
+            "mapped_protocols": 0,
+            "unmapped_protocols": EXPECTED_TOTAL_PROTOCOLS,
+            "passed_protocols": 0,
+            "failed_protocols": 0,
+            "ignored_protocols": 0,
+            "not_run_protocols": EXPECTED_TOTAL_PROTOCOLS,
+            "mapped_coverage": 0.0,
+            "failure_injection_coverage": 0.0,
+        },
+        "violations": [asdict(v) for v in violations],
+        "protocols": [],
+    }
+
+
+def merge_reports(
+    report_paths: Sequence[Path],
+    *,
+    expected_github_sha: str | None = None,
+) -> dict[str, Any]:
+    """Consolida fail-closed dois ou mais relatórios JSON DB-T do mesmo GITHUB_SHA e manifesto.
+
+    Rejeita fail-closed qualquer ausência de arquivo, JSON inválido, divergência de
+    `schema_version`, `github_sha` ausente ou divergente (inclusive cross-commit ou contra
+    `expected_github_sha`/`GITHUB_SHA`), divergência de `manifest_sha256`, violações de
+    entrada ou conflito estrutural entre protocolos. Preserva precedência fail-closed por
+    protocolo (`FAILED` > `PASSED` > `IGNORED` > `NOT_RUN`).
+    """
+    violations: list[MappingViolation] = []
+    if len(report_paths) < 2:
+        violations.append(
+            MappingViolation(
+                protocol_id="MERGE",
+                code=ERR_MERGE_SCHEMA_MISMATCH,
+                message=(
+                    "FAIL_CLOSED: --merge exige ao menos 2 relatórios JSON "
+                    f"(recebidos: {len(report_paths)})."
+                ),
+                file="MERGE",
+            )
+        )
+        return _build_merge_failure_report(violations)
+
+    loaded_docs: list[tuple[Path, dict[str, Any]]] = []
+    for raw_path in report_paths:
+        path_str = str(raw_path)
+        if not raw_path.is_file():
+            violations.append(
+                MappingViolation(
+                    protocol_id="MERGE",
+                    code=ERR_MERGE_FILE_MISSING,
+                    message=f"FAIL_CLOSED: relatório de entrada ausente para --merge: '{path_str}'.",
+                    file=path_str,
+                )
+            )
+            continue
+        try:
+            doc = json.loads(raw_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            violations.append(
+                MappingViolation(
+                    protocol_id="MERGE",
+                    code=ERR_MERGE_INVALID_JSON,
+                    message=f"FAIL_CLOSED: JSON inválido em '{path_str}': {exc}",
+                    file=path_str,
+                )
+            )
+            continue
+        if not isinstance(doc, dict):
+            violations.append(
+                MappingViolation(
+                    protocol_id="MERGE",
+                    code=ERR_MERGE_SCHEMA_MISMATCH,
+                    message=f"FAIL_CLOSED: raiz do relatório '{path_str}' deve ser um objeto JSON.",
+                    file=path_str,
+                )
+            )
+            continue
+        loaded_docs.append((raw_path, doc))
+
+    if violations:
+        return _build_merge_failure_report(violations)
+
+    common_github_sha: str | None = None
+    common_manifest_sha: str | None = None
+    common_manifest_path: str | None = None
+    source_reports: list[dict[str, Any]] = []
+    indexed_protocols: list[tuple[Path, dict[str, dict[str, Any]]]] = []
+
+    env_github_sha = (
+        expected_github_sha
+        if expected_github_sha is not None
+        else (os.environ.get("GITHUB_SHA") or None)
+    )
+
+    for raw_path, doc in loaded_docs:
+        path_str = str(raw_path)
+        schema_ver = doc.get("schema_version")
+        if schema_ver != SCHEMA_VERSION:
+            violations.append(
+                MappingViolation(
+                    protocol_id="MERGE",
+                    code=ERR_MERGE_SCHEMA_MISMATCH,
+                    message=(
+                        f"FAIL_CLOSED: schema_version incompatível em '{path_str}': "
+                        f"esperado '{SCHEMA_VERSION}', obtido {schema_ver!r}."
+                    ),
+                    file=path_str,
+                )
+            )
+
+        doc_github_sha = doc.get("github_sha")
+        if not _is_non_empty_str(doc_github_sha):
+            violations.append(
+                MappingViolation(
+                    protocol_id="MERGE",
+                    code=ERR_MERGE_SHA_MISMATCH,
+                    message=(
+                        f"FAIL_CLOSED: 'github_sha' ausente ou vazio em '{path_str}'; "
+                        "merge sem vínculo de commit é proibido."
+                    ),
+                    file=path_str,
+                )
+            )
+        else:
+            stripped_sha = doc_github_sha.strip()
+            if common_github_sha is None:
+                common_github_sha = stripped_sha
+            elif stripped_sha != common_github_sha:
+                violations.append(
+                    MappingViolation(
+                        protocol_id="MERGE",
+                        code=ERR_MERGE_SHA_MISMATCH,
+                        message=(
+                            f"FAIL_CLOSED: divergência cross-commit de 'github_sha' em '{path_str}': "
+                            f"esperado '{common_github_sha}', obtido '{stripped_sha}'."
+                        ),
+                        file=path_str,
+                    )
+                )
+            if env_github_sha is not None and stripped_sha != env_github_sha.strip():
+                violations.append(
+                    MappingViolation(
+                        protocol_id="MERGE",
+                        code=ERR_MERGE_SHA_MISMATCH,
+                        message=(
+                            f"FAIL_CLOSED: 'github_sha' de '{path_str}' ('{stripped_sha}') "
+                            f"diverge do GITHUB_SHA esperado ('{env_github_sha.strip()}')."
+                        ),
+                        file=path_str,
+                    )
+                )
+
+        doc_manifest_sha = doc.get("manifest_sha256")
+        if not _is_non_empty_str(doc_manifest_sha):
+            violations.append(
+                MappingViolation(
+                    protocol_id="MERGE",
+                    code=ERR_MERGE_MANIFEST_MISMATCH,
+                    message=(
+                        f"FAIL_CLOSED: 'manifest_sha256' ausente ou vazio em '{path_str}'; "
+                        "merge sem vínculo de manifesto é proibido."
+                    ),
+                    file=path_str,
+                )
+            )
+        else:
+            stripped_manifest_sha = doc_manifest_sha.strip()
+            if common_manifest_sha is None:
+                common_manifest_sha = stripped_manifest_sha
+            elif stripped_manifest_sha != common_manifest_sha:
+                violations.append(
+                    MappingViolation(
+                        protocol_id="MERGE",
+                        code=ERR_MERGE_MANIFEST_MISMATCH,
+                        message=(
+                            f"FAIL_CLOSED: divergência de 'manifest_sha256' em '{path_str}': "
+                            f"esperado '{common_manifest_sha}', obtido '{stripped_manifest_sha}'."
+                        ),
+                        file=path_str,
+                    )
+                )
+
+        if common_manifest_path is None and _is_non_empty_str(doc.get("manifest_path")):
+            common_manifest_path = str(doc["manifest_path"])
+
+        doc_violations = doc.get("violations")
+        if not isinstance(doc_violations, list) or doc_violations:
+            violations.append(
+                MappingViolation(
+                    protocol_id="MERGE",
+                    code=ERR_MERGE_SCHEMA_MISMATCH,
+                    message=(
+                        f"FAIL_CLOSED: relatório '{path_str}' contém violações de validação "
+                        "ou campo 'violations' inválido e não pode ser consolidado."
+                    ),
+                    file=path_str,
+                )
+            )
+
+        protocols_list = doc.get("protocols")
+        if not isinstance(protocols_list, list):
+            violations.append(
+                MappingViolation(
+                    protocol_id="MERGE",
+                    code=ERR_MERGE_PROTOCOL_SET_MISMATCH,
+                    message=f"FAIL_CLOSED: campo 'protocols' inválido em '{path_str}'.",
+                    file=path_str,
+                )
+            )
+            continue
+
+        by_id: dict[str, dict[str, Any]] = {}
+        duplicate_ids: list[str] = []
+        for entry in protocols_list:
+            if not isinstance(entry, dict) or not _is_non_empty_str(entry.get("protocol_id")):
+                violations.append(
+                    MappingViolation(
+                        protocol_id="MERGE",
+                        code=ERR_MERGE_SCHEMA_MISMATCH,
+                        message=f"FAIL_CLOSED: entrada de protocolo malformada em '{path_str}'.",
+                        file=path_str,
+                    )
+                )
+                continue
+            pid = str(entry["protocol_id"])
+            if pid in by_id:
+                duplicate_ids.append(pid)
+                continue
+            by_id[pid] = entry
+
+        expected_set = set(EXPECTED_PROTOCOL_IDS)
+        found_set = set(by_id.keys())
+        if duplicate_ids or found_set != expected_set:
+            missing = sorted(expected_set - found_set)
+            unexpected = sorted(found_set - expected_set)
+            violations.append(
+                MappingViolation(
+                    protocol_id="MERGE",
+                    code=ERR_MERGE_PROTOCOL_SET_MISMATCH,
+                    message=(
+                        f"FAIL_CLOSED: conjunto de protocolos divergente em '{path_str}' "
+                        f"(ausentes={missing}, inesperados={unexpected}, duplicados={duplicate_ids})."
+                    ),
+                    file=path_str,
+                )
+            )
+            continue
+
+        doc_summary = doc.get("summary") if isinstance(doc.get("summary"), dict) else {}
+        doc_status = doc.get("status")
+        if doc_status not in {"PASS", "FAIL"}:
+            violations.append(
+                MappingViolation(
+                    protocol_id="MERGE",
+                    code=ERR_MERGE_SCHEMA_MISMATCH,
+                    message=(
+                        f"FAIL_CLOSED: status de relatório inválido em '{path_str}': {doc_status!r}."
+                    ),
+                    file=path_str,
+                )
+            )
+        elif doc_status == "FAIL" and not any(
+            entry.get("execution_status") == "FAILED" for entry in by_id.values()
+        ):
+            violations.append(
+                MappingViolation(
+                    protocol_id="MERGE",
+                    code=ERR_MERGE_SCHEMA_MISMATCH,
+                    message=(
+                        f"FAIL_CLOSED: relatório '{path_str}' declara status='FAIL' "
+                        "sem protocolo FAILED nem violações."
+                    ),
+                    file=path_str,
+                )
+            )
+
+        source_reports.append(
+            {
+                "path": path_str,
+                "mode": doc.get("mode"),
+                "status": doc_status,
+                "passed_protocols": doc_summary.get("passed_protocols", 0),
+                "failed_protocols": doc_summary.get("failed_protocols", 0),
+                "not_run_protocols": doc_summary.get("not_run_protocols", 0),
+            }
+        )
+        indexed_protocols.append((raw_path, by_id))
+
+    if violations:
+        return _build_merge_failure_report(
+            violations,
+            manifest_path=common_manifest_path,
+            manifest_sha256=common_manifest_sha,
+            github_sha=common_github_sha,
+            source_reports=source_reports,
+        )
+
+    merged_protocols: list[dict[str, Any]] = []
+    mapped_count = 0
+    unmapped_count = 0
+    passed_count = 0
+    failed_count = 0
+    ignored_count = 0
+    not_run_count = 0
+
+    for protocol_id in EXPECTED_PROTOCOL_IDS:
+        entries = [(path, by_id[protocol_id]) for path, by_id in indexed_protocols]
+        manifest_statuses = {entry.get("manifest_status") for _, entry in entries}
+        if len(manifest_statuses) != 1:
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_MERGE_PROTOCOL_CONFLICT,
+                    message=(
+                        f"FAIL_CLOSED: divergência de manifest_status para '{protocol_id}' "
+                        f"entre relatórios: {sorted(str(s) for s in manifest_statuses)}."
+                    ),
+                    file=str(entries[0][0]),
+                )
+            )
+            continue
+
+        manifest_status = next(iter(manifest_statuses))
+        if manifest_status not in ALLOWED_MANIFEST_STATUSES:
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_MERGE_SCHEMA_MISMATCH,
+                    message=(
+                        f"FAIL_CLOSED: manifest_status inválido para '{protocol_id}': "
+                        f"{manifest_status!r}."
+                    ),
+                    file=str(entries[0][0]),
+                )
+            )
+            continue
+
+        invalid_exec = [
+            (str(p), e.get("execution_status"))
+            for p, e in entries
+            if e.get("execution_status") not in ALLOWED_EXECUTION_STATUSES
+        ]
+        if invalid_exec:
+            violations.append(
+                MappingViolation(
+                    protocol_id=protocol_id,
+                    code=ERR_MERGE_SCHEMA_MISMATCH,
+                    message=(
+                        f"FAIL_CLOSED: execution_status inválido para '{protocol_id}': "
+                        f"{invalid_exec}."
+                    ),
+                    file=invalid_exec[0][0],
+                )
+            )
+            continue
+
+        if manifest_status == "NOT_RUN":
+            if any(e.get("execution_status") != "NOT_RUN" for _, e in entries):
+                violations.append(
+                    MappingViolation(
+                        protocol_id=protocol_id,
+                        code=ERR_MERGE_PROTOCOL_CONFLICT,
+                        message=(
+                            f"FAIL_CLOSED: protocolo não mapeado '{protocol_id}' "
+                            "não pode possuir execution_status diferente de NOT_RUN."
+                        ),
+                        file=str(entries[0][0]),
+                    )
+                )
+                continue
+            unmapped_count += 1
+            not_run_count += 1
+            merged_protocols.append(json.loads(json.dumps(entries[0][1])))
+            continue
+
+        base_entry = entries[0][1]
+        for other_path, other_entry in entries[1:]:
+            for field in _MERGE_STATIC_FIELDS:
+                if base_entry.get(field) != other_entry.get(field):
+                    violations.append(
+                        MappingViolation(
+                            protocol_id=protocol_id,
+                            code=ERR_MERGE_PROTOCOL_CONFLICT,
+                            message=(
+                                f"FAIL_CLOSED: metadado '{field}' divergente para '{protocol_id}' "
+                                f"em '{other_path}': esperado {base_entry.get(field)!r}, "
+                                f"obtido {other_entry.get(field)!r}."
+                            ),
+                            file=str(other_path),
+                        )
+                    )
+                    break
+
+        mapped_count += 1
+        failed_entries = [e for _, e in entries if e["execution_status"] == "FAILED"]
+        passed_entries = [e for _, e in entries if e["execution_status"] == "PASSED"]
+        ignored_entries = [e for _, e in entries if e["execution_status"] == "IGNORED"]
+
+        if failed_entries:
+            chosen = json.loads(json.dumps(failed_entries[0]))
+            failed_count += 1
+        elif passed_entries:
+            chosen = json.loads(json.dumps(passed_entries[0]))
+            chosen.pop("reason", None)
+            passed_count += 1
+        elif ignored_entries:
+            chosen = json.loads(json.dumps(ignored_entries[0]))
+            ignored_count += 1
+        else:
+            chosen = json.loads(json.dumps(base_entry))
+            not_run_count += 1
+
+        merged_protocols.append(chosen)
+
+    if violations:
+        return _build_merge_failure_report(
+            violations,
+            manifest_path=common_manifest_path,
+            manifest_sha256=common_manifest_sha,
+            github_sha=common_github_sha,
+            source_reports=source_reports,
+        )
+
+    total = EXPECTED_TOTAL_PROTOCOLS
+    mapped_coverage = round(mapped_count / total, 6)
+    failure_injection_coverage = round(passed_count / total, 6)
+    overall_status = "PASS" if failed_count == 0 else "FAIL"
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "manifest_path": common_manifest_path or DEFAULT_MANIFEST_REL,
+        "manifest_sha256": common_manifest_sha,
+        "github_sha": common_github_sha,
+        "mode": "merge",
+        "source_reports": source_reports,
+        "status": overall_status,
+        "summary": {
+            "total_protocols": total,
+            "mapped_protocols": mapped_count,
+            "unmapped_protocols": unmapped_count,
+            "passed_protocols": passed_count,
+            "failed_protocols": failed_count,
+            "ignored_protocols": ignored_count,
+            "not_run_protocols": not_run_count,
+            "mapped_coverage": mapped_coverage,
+            "failure_injection_coverage": failure_injection_coverage,
+        },
+        "violations": [],
+        "protocols": merged_protocols,
+    }
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -1236,6 +1723,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Filtra a execução para um ou mais IDs DB-T específicos (pode ser repetido).",
     )
     parser.add_argument(
+        "--merge",
+        nargs="+",
+        type=Path,
+        default=None,
+        metavar="REPORT_JSON",
+        help=(
+            "Consolida fail-closed dois ou mais relatórios JSON DB-T do mesmo GITHUB_SHA "
+            "e manifest_sha256 (ex.: --merge offline.json online.json)."
+        ),
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=None,
@@ -1254,15 +1752,38 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
-    report = collect_results(
-        args.repo_root,
-        manifest_path=args.manifest,
-        spec_path=args.spec,
-        run_cargo=not args.validate_only,
-        include_ignored=args.include_ignored,
-        exclude_external_deps=args.exclude_external_deps,
-        selected_protocols=args.protocols,
-    )
+    if args.merge is not None:
+        if (
+            args.validate_only
+            or args.include_ignored
+            or args.exclude_external_deps
+            or args.protocols
+        ):
+            report = _build_merge_failure_report(
+                [
+                    MappingViolation(
+                        protocol_id="MERGE",
+                        code=ERR_MERGE_SCHEMA_MISMATCH,
+                        message=(
+                            "FAIL_CLOSED: --merge não pode ser combinado com "
+                            "--validate-only, --include-ignored, --exclude-external-deps ou --protocol."
+                        ),
+                        file="MERGE",
+                    )
+                ]
+            )
+        else:
+            report = merge_reports(args.merge)
+    else:
+        report = collect_results(
+            args.repo_root,
+            manifest_path=args.manifest,
+            spec_path=args.spec,
+            run_cargo=not args.validate_only,
+            include_ignored=args.include_ignored,
+            exclude_external_deps=args.exclude_external_deps,
+            selected_protocols=args.protocols,
+        )
 
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
