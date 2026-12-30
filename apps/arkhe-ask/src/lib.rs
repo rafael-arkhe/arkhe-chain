@@ -605,12 +605,10 @@ fn sse_frame(event: &AskStreamEvent) -> Event {
         .data(event.to_sse_json().to_string())
 }
 
-fn sse_error_frame(error: &str, detail: Option<&str>) -> Event {
-    let payload = match detail {
-        Some(d) => json!({ "error": error, "detail": d }),
-        None => json!({ "error": error }),
-    };
-    Event::default().event("error").data(payload.to_string())
+fn sse_error_frame(error: &str) -> Event {
+    Event::default()
+        .event("error")
+        .data(json!({ "error": error }).to_string())
 }
 
 async fn ask_stream(
@@ -702,11 +700,11 @@ async fn ask_stream(
             Ok(mut response) => {
                 metrics::counter!("arkhe_gate_decisions_total", "decision" => "accepted")
                     .increment(1);
-                if let Err((code, detail)) =
+                if let Err((code, _detail)) =
                     orchestrate_outbox_and_custody(&state, &tenant, &req.query, &mut response).await
                 {
                     record_ttft("error");
-                    let _ = tx.send(Ok(sse_error_frame(code, detail.as_deref()))).await;
+                    let _ = tx.send(Ok(sse_error_frame(code))).await;
                     return;
                 }
 
@@ -732,21 +730,21 @@ async fn ask_stream(
             }
             Err(AskError::EmptyQuery) => {
                 record_ttft("error");
-                let _ = tx.send(Ok(sse_error_frame("empty_query", None))).await;
+                let _ = tx.send(Ok(sse_error_frame("empty_query"))).await;
             }
             Err(AskError::Unauthorized) => {
                 record_ttft("error");
-                let _ = tx.send(Ok(sse_error_frame("unauthorized", None))).await;
+                let _ = tx.send(Ok(sse_error_frame("unauthorized"))).await;
             }
             Err(AskError::Store(detail)) => {
                 tracing::error!(error = %detail, "falha no armazenamento de evidências durante streaming");
                 record_ttft("error");
-                let _ = tx.send(Ok(sse_error_frame("store", None))).await;
+                let _ = tx.send(Ok(sse_error_frame("store"))).await;
             }
             Err(AskError::Llm(detail)) => {
                 tracing::error!(error = %detail, "falha no provedor LLM upstream durante streaming");
                 record_ttft("error");
-                let _ = tx.send(Ok(sse_error_frame("llm", None))).await;
+                let _ = tx.send(Ok(sse_error_frame("llm"))).await;
             }
         }
     });
