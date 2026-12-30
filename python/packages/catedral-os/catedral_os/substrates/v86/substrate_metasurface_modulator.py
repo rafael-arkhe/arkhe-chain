@@ -23,13 +23,39 @@ Selo: CATEDRAL-OS-v86.0-SUBSTRATE-METASURFACE-MODULATOR
 
 import logging
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 
 from catedral_os.substrates.v86.substrate_spinor_cayley import PauliSpinor
 
 logger = logging.getLogger("substrate.metasurface_modulator")
+
+EPISTEMIC_LAYER = "ANALYTICAL_MODEL"
+SIMULATION_FIDELITY = "analytical_spinor_toy_model"
+AUTHORITY_ELIGIBLE = False
+HARDWARE_BACKED = False
+
+
+def assert_non_authority_metasurface_payload(payload: dict[str, Any]) -> None:
+    """Valida em modo fail-closed que o payload da metasuperfície não eleva autoridade."""
+    if not isinstance(payload, dict):
+        raise ValueError("FAIL_CLOSED: payload da metasuperfície deve ser um dicionário")
+    if payload.get("authority_eligible") is not False:
+        raise ValueError(
+            "FAIL_CLOSED: authority_eligible deve ser estritamente False "
+            "(modelo analítico não-autoritativo)"
+        )
+    if payload.get("epistemic_layer") != EPISTEMIC_LAYER:
+        raise ValueError(
+            f"FAIL_CLOSED: epistemic_layer deve ser {EPISTEMIC_LAYER!r}, "
+            f"recebido {payload.get('epistemic_layer')!r}"
+        )
+    if payload.get("hardware_backed") is not False:
+        raise ValueError(
+            "FAIL_CLOSED: hardware_backed deve ser estritamente False "
+            "(sem fabricação ou caracterização experimental)"
+        )
 
 
 @dataclass
@@ -41,6 +67,10 @@ class MetasurfaceConfig:
     bandwidth_nm: float = 14.0  # 14 nm
     polarization: str = "y"
     kink_nonlinearity: float = 0.05  # coeficiente cúbico do perfil kink
+
+    def __post_init__(self) -> None:
+        if self.speed_ps <= 0:
+            raise ValueError("speed_ps deve ser estritamente positivo")
 
 
 class SiliconMetasurface:
@@ -101,14 +131,17 @@ class SiliconMetasurface:
         return self.config.bandwidth_nm
 
     @staticmethod
-    def _epistemic_metadata() -> dict:
+    def _epistemic_metadata() -> dict[str, Any]:
         """Retorna travas epistêmicas fail-closed do modelo analítico."""
         return {
-            "evidence_tier": "ANALYTICAL_MODEL",
+            "evidence_tier": EPISTEMIC_LAYER,
+            "epistemic_layer": EPISTEMIC_LAYER,
             "simulation_only": True,
             "fdtd_fem_validated": False,
             "device_fabricated": False,
-            "authority_eligible": False,
+            "hardware_backed": HARDWARE_BACKED,
+            "simulation_fidelity": SIMULATION_FIDELITY,
+            "authority_eligible": AUTHORITY_ELIGIBLE,
         }
 
     def estimate_throughput(self, cycles_per_second: float = 1e9) -> dict:

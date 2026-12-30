@@ -1355,3 +1355,161 @@ def test_self_model_history_digest_enforces_utf8_nfc_jcs() -> None:
     with pytest.raises(ExperimentContractError) as exc_collision:
         model_nfc._compute_history_state_digest(run_index=0, step_index=1)
     assert exc_collision.value.reason == "jcs_nfc_key_collision"
+
+
+def test_self_model_and_interrupt_authority_fail_closed_on_bool_corrupted_noise_and_nan_timestamp() -> (
+    None
+):
+    """Teste consumidor fail-closed: validadores numéricos estritos em f01_jcs_core, SelfModel, InterruptAuthority, HarnessRatioCalculator e coupling."""
+    from arkhe_runtime.coupling import measure_connection_actions
+    from arkhe_runtime.eval_harness.decomposition import TaskResult
+    from arkhe_runtime.eval_harness.harness_ratio import HarnessRatioCalculator
+    from arkhe_runtime.f01_jcs_core import (
+        F01JcsCanonicalizationError,
+        require_finite_float,
+        require_finite_non_neg_float,
+        require_strict_non_neg_int,
+    )
+    from arkhe_runtime.metacognition import (
+        GraduatedStage,
+        InterruptAuthority,
+        MetacognitiveProfile,
+        VerificationOutcome,
+    )
+    from arkhe_runtime.self_model import _clean_noise_level, _salience_to_bps
+
+    # 1. Validadores canônicos em f01_jcs_core.py (sem bool, finitos, não-negativos).
+    assert require_strict_non_neg_int(0, "epoch_id") == 0
+    assert require_strict_non_neg_int(7, "epoch_id") == 7
+    for bad_int in (True, False, -1, -5, 1.5, "0", None):
+        with pytest.raises(F01JcsCanonicalizationError):
+            require_strict_non_neg_int(bad_int, "epoch_id")
+
+    assert require_finite_non_neg_float(0, "noise") == 0.0
+    assert require_finite_non_neg_float(-0.0, "noise") == 0.0
+    assert require_finite_non_neg_float(0.25, "noise") == pytest.approx(0.25)
+    for bad_float in (
+        True,
+        False,
+        -0.01,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "0.1",
+        None,
+        10**400,
+    ):
+        with pytest.raises(F01JcsCanonicalizationError):
+            require_finite_non_neg_float(bad_float, "noise")
+
+    assert require_finite_float(-0.5, "component") == pytest.approx(-0.5)
+    for bad_signed in (True, False, float("nan"), float("inf"), "0.5", None):
+        with pytest.raises(F01JcsCanonicalizationError):
+            require_finite_float(bad_signed, "component")
+
+    # 2. SelfModel PoC fail-closed: bool em salience e bool/string corrompida em noise_level.
+    assert _salience_to_bps(True) == 0
+    assert _salience_to_bps(False) == 0
+    assert _salience_to_bps("1.0") == 0
+    assert _salience_to_bps(float("nan")) == 0
+    assert _salience_to_bps(-0.5) == 0
+    assert _salience_to_bps(0.5) == 5_000
+
+    assert _clean_noise_level(False) > DERIVED_NOISE_THRESHOLD
+    assert _clean_noise_level(True) > DERIVED_NOISE_THRESHOLD
+    assert _clean_noise_level("corrupted") > DERIVED_NOISE_THRESHOLD
+    assert _clean_noise_level(None) > DERIVED_NOISE_THRESHOLD
+    assert _clean_noise_level(float("nan")) > DERIVED_NOISE_THRESHOLD
+    assert _clean_noise_level(-0.1) > DERIVED_NOISE_THRESHOLD
+    assert _clean_noise_level(0.08) == pytest.approx(0.08)
+
+    spoof_model = SelfModel()
+    spoof_out = spoof_model.broadcast(
+        [{"kind": "spoof", "salience": True, "noise_level": "corrupted"}]
+    )
+    bcast_evt = spoof_out["acal_telemetry"]["broadcast_event"]
+    assert bcast_evt["salience_bps"] == 0
+    assert bcast_evt["noise_level"] > DERIVED_NOISE_THRESHOLD
+    assert bcast_evt["effective_noise"] > DERIVED_NOISE_THRESHOLD
+    assert bcast_evt["calibrated_confidence_bps"] == 0
+
+    class _BoolVectorEmbedding:
+        domain_id = "forged.bool_vector"
+        vector = (True, 0.2, 0.3, 0.4)
+        schema_digest = "sha256:0123456789abcdef"
+
+    with pytest.raises(ValueError, match="finitos"):
+        spoof_model.observe_task_embedding(_BoolVectorEmbedding())
+
+    class _StringVectorEmbedding:
+        domain_id = "forged.str_vector"
+        vector = "1234"
+        schema_digest = "sha256:0123456789abcdef"
+
+    with pytest.raises(ValueError):
+        spoof_model.observe_task_embedding(_StringVectorEmbedding())
+
+    class _SignedVectorEmbedding:
+        domain_id = "valid.signed_vector"
+        vector = (-0.5, 0.0, 0.25, -0.75)
+        schema_digest = "sha256:0123456789abcdef"
+
+    signed_obs = spoof_model.observe_task_embedding(_SignedVectorEmbedding())
+    assert signed_obs["vector_dim"] == 4
+
+    # 3. InterruptAuthority PoC fail-closed: epoch_id bool/negativo e now_unix_secs NaN/Inf/bool/negativo.
+    for bad_epoch in (True, False, -5, "0", 1.5):
+        with pytest.raises(ValueError):
+            InterruptAuthority(epoch_id=bad_epoch)  # type: ignore[arg-type]
+
+    authority = InterruptAuthority(epoch_id=3)
+    inconclusive = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.INCONCLUSIVE,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    for bad_ts in (float("nan"), float("inf"), float("-inf"), -1.0, True, False, "100.0"):
+        with pytest.raises(ValueError):
+            authority.preview_profile(inconclusive, now_unix_secs=bad_ts)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            authority.analyze_profile(inconclusive, now_unix_secs=bad_ts)  # type: ignore[arg-type]
+        # Falha de validação de timestamp não pode mutar o estágio da máquina de estados.
+        assert authority.graduated_response.current_stage is GraduatedStage.NOMINAL
+
+    valid_signal = authority.analyze_profile(inconclusive, now_unix_secs=1_700_000_000.0)
+    assert valid_signal.provisional_token is not None
+    assert valid_signal.provisional_token.epoch_id == 3
+    assert valid_signal.provisional_token.issued_at_unix_secs == pytest.approx(1_700_000_000.0)
+    canonical_token_bytes = jcs_canonical_bytes(
+        {
+            "epoch_id": valid_signal.provisional_token.epoch_id,
+            "issued_at_unix_secs": valid_signal.provisional_token.issued_at_unix_secs,
+            "token_id": valid_signal.provisional_token.token_id,
+        }
+    )
+    assert b"1700000000" in canonical_token_bytes
+
+    # 4. HarnessRatioCalculator fail-closed contra bare_score < 0, NaN, Inf ou bool.
+    calc = HarnessRatioCalculator()
+    for bad_result in (
+        TaskResult(task_name="neg-bare", bare_model_score=-0.2, scaffolded_model_score=0.5),
+        TaskResult(task_name="nan-bare", bare_model_score=float("nan"), scaffolded_model_score=0.5),
+        TaskResult(task_name="inf-bare", bare_model_score=float("inf"), scaffolded_model_score=0.5),
+        TaskResult(task_name="bool-bare", bare_model_score=True, scaffolded_model_score=0.5),
+        TaskResult(
+            task_name="nan-scaffold",
+            bare_model_score=0.5,
+            scaffolded_model_score=float("nan"),
+        ),
+    ):
+        with pytest.raises(ValueError):
+            calc.calculate_ratio(bad_result)
+
+    # 5. coupling.measure_connection_actions rejeita bool e inteiros negativos.
+    with pytest.raises(ValueError):
+        measure_connection_actions(steps_per_anchor=True)
+    with pytest.raises(ValueError):
+        measure_connection_actions(steps_per_anchor=-1)
+    with pytest.raises(ValueError):
+        measure_connection_actions(seed=True)
+    with pytest.raises(ValueError):
+        measure_connection_actions(seed=-1)

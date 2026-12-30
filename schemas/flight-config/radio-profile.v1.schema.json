@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://arkhe.dev/schemas/flight-config/radio-profile.v1.schema.json",
   "title": "Perfil de Rádio e Enlace FPV (EdgeTX / ExpressLRS)",
-  "description": "Schema JSON normativo fechado (fail-closed) para perfis de rádio EdgeTX e enlace ExpressLRS. Exige protocolo CRSF, ordem AETR, chave ARM em AUX1 e correspondência estrita da versão major entre TX e RX.",
+  "description": "Schema JSON normativo fechado (fail-closed) para perfis de rádio EdgeTX e enlace ExpressLRS. Exige protocolo CRSF, ordem AETR, chave ARM em AUX1 e correspondência estrita da versão major (>= 3) entre TX e RX.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -79,25 +79,25 @@
         },
         "tx_version": {
           "type": "string",
-          "pattern": "^[1-9]\\d*\\.\\d+\\.\\d+([-.][0-9A-Za-z.]+)?$",
-          "description": "Versão semântica do firmware no módulo TX ExpressLRS."
+          "pattern": "^[3-9]\\d*\\.\\d+\\.\\d+([-.][0-9A-Za-z.]+)?$",
+          "description": "Versão semântica do firmware no módulo TX ExpressLRS (>= 3.0.0)."
         },
         "rx_version": {
           "type": "string",
-          "pattern": "^[1-9]\\d*\\.\\d+\\.\\d+([-.][0-9A-Za-z.]+)?$",
-          "description": "Versão semântica do firmware no receptor RX ExpressLRS."
+          "pattern": "^[3-9]\\d*\\.\\d+\\.\\d+([-.][0-9A-Za-z.]+)?$",
+          "description": "Versão semântica do firmware no receptor RX ExpressLRS (>= 3.0.0)."
         },
         "tx_major": {
           "type": "integer",
-          "minimum": 1,
+          "minimum": 3,
           "maximum": 9,
-          "description": "Versão major do firmware TX ExpressLRS."
+          "description": "Versão major do firmware TX ExpressLRS (>= 3)."
         },
         "rx_major": {
           "type": "integer",
-          "minimum": 1,
+          "minimum": 3,
           "maximum": 9,
-          "description": "Versão major do firmware RX ExpressLRS."
+          "description": "Versão major do firmware RX ExpressLRS (>= 3)."
         },
         "major_version_match": {
           "type": "boolean",
@@ -106,22 +106,6 @@
         }
       },
       "oneOf": [
-        {
-          "properties": {
-            "tx_version": { "pattern": "^1\\." },
-            "rx_version": { "pattern": "^1\\." },
-            "tx_major": { "const": 1 },
-            "rx_major": { "const": 1 }
-          }
-        },
-        {
-          "properties": {
-            "tx_version": { "pattern": "^2\\." },
-            "rx_version": { "pattern": "^2\\." },
-            "tx_major": { "const": 2 },
-            "rx_major": { "const": 2 }
-          }
-        },
         {
           "properties": {
             "tx_version": { "pattern": "^3\\." },
