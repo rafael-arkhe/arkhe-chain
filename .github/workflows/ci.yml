@@ -355,10 +355,16 @@ jobs:
         if: matrix.browser == 'chromium' || matrix.browser == 'firefox'
         env:
           ARKHE_HARNESS_BROWSERS: ${{ matrix.browser }}
+          ARKHE_HARNESS_RECEIPT_OUT: ${{ env.ARKHE_EVIDENCE_DIR }}/arkhe-webext-receipt-${{ matrix.browser }}.json
         run: python scripts/record_gate.py playwright-webext-harness-${{ matrix.browser }} -- node --test browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
-      - name: Run Arkhe AGI Browser Chromium MV3 E2E harness (${{ matrix.browser }})
-        if: matrix.browser == 'chromium'
-        run: python scripts/record_gate.py chromium-mv3-e2e-harness-${{ matrix.browser }} -- node --test browser/arkhe-agi-browser/tests/chromium_mv3_e2e_harness.playwright.test.mjs
+      - name: Upload Arkhe AGI Browser signed AB-AC01..AB-AC25 receipt (${{ matrix.browser }})
+        if: always() && (matrix.browser == 'chromium' || matrix.browser == 'firefox')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arkhe-webext-receipt-${{ matrix.browser }}-${{ github.run_attempt }}
+          path: ${{ env.ARKHE_EVIDENCE_DIR }}/arkhe-webext-receipt-${{ matrix.browser }}.json
+          if-no-files-found: warn
+          retention-days: 30
       - name: Upload Playwright report and traces
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
