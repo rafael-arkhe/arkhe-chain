@@ -128,6 +128,10 @@ pub struct BrokerDaemonConfig {
     /// IPC timeout in milliseconds for `arkhe-warden` calls (defaults to 1000ms).
     #[serde(default = "default_warden_timeout_ms")]
     pub warden_timeout_ms: u64,
+    /// Intervalo em milissegundos da varredura periódica de limites zumbi (`R-I37`)
+    /// no `arkhe-warden` via `WardenClient::check_zombie_bounds()` (padrão: 1000ms).
+    #[serde(default = "default_warden_zombie_sweep_interval_ms")]
+    pub warden_zombie_sweep_interval_ms: u64,
     /// Flag explícita restrita a builds de teste (`cfg(test)` ou feature `test-utils`)
     /// para permitir testes isolados de outros subsistemas sem daemon `arkhe-warden`.
     /// Inexistente em builds de produção.
@@ -160,8 +164,16 @@ fn default_reconcile_batch_limit() -> usize {
     crate::reconciler::DEFAULT_RECONCILE_BATCH_LIMIT
 }
 
+/// Intervalo padrão (em milissegundos) da varredura periódica de limites zumbi (`R-I37`)
+/// no `arkhe-warden` via `WardenClient::check_zombie_bounds()`.
+pub const DEFAULT_WARDEN_ZOMBIE_SWEEP_INTERVAL_MS: u64 = 1_000;
+
 fn default_warden_timeout_ms() -> u64 {
     1_000
+}
+
+fn default_warden_zombie_sweep_interval_ms() -> u64 {
+    DEFAULT_WARDEN_ZOMBIE_SWEEP_INTERVAL_MS
 }
 
 impl BrokerDaemonConfig {
@@ -183,6 +195,18 @@ impl BrokerDaemonConfig {
         {
             false
         }
+    }
+
+    /// Retorna o intervalo efetivo de varredura periódica de limites zumbi (`R-I37`)
+    /// no `arkhe-warden`, aplicando fallback seguro para [`DEFAULT_WARDEN_ZOMBIE_SWEEP_INTERVAL_MS`]
+    /// quando configurado como `0`.
+    pub fn warden_zombie_sweep_interval(&self) -> std::time::Duration {
+        let interval_ms = if self.warden_zombie_sweep_interval_ms == 0 {
+            DEFAULT_WARDEN_ZOMBIE_SWEEP_INTERVAL_MS
+        } else {
+            self.warden_zombie_sweep_interval_ms
+        };
+        std::time::Duration::from_millis(interval_ms)
     }
 
     /// Construct the fail-closed [`arkhe_warden::UnixSocketWardenClient`] when `warden_socket` is configured.

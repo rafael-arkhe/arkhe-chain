@@ -118,7 +118,7 @@ jobs:
             echo "rust_os=$(check_match '^(\.gitmodules|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|os$|os/|evidence/arkhe-wormgraph/)')"
             echo "rust_isolated=$(check_match '^(apps/arkhe-shmup/backend/|integration/arkhe-kya/|integration/arkhe-ritual/|integrations/superapp-pilot/|verification/c2pa-sidecar/|verification/crates/arkhe-verify-core/|kernel/|governance/|evidence/|.github/workflows/monorepo-ci\.yml)')"
             echo "lean_formal=$(check_match '^formal/lean-llm-agi/')"
-            echo "python_runtime=$(check_match '^(scripts/|tools/)')"
+            echo "python_runtime=$(check_match '^(scripts/|tools/|pyproject\.toml|uv\.lock|\.github/workflows/monorepo-ci\.yml)')"
           } >> "$GITHUB_OUTPUT"
 
   rust-core:
@@ -517,22 +517,27 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Instalar PyYAML pinado por hash (6.0.4) para validação dual (PyYAML + stdlib)
+      - name: Cache de pacotes uv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock') }}
+      - name: Instalar uv 0.13.10 pinado com verificação SHA-256 e sincronizar workspace congelado
         shell: bash
         run: |
           set -euo pipefail
-          req="$(mktemp)"
-          trap 'rm -f "$req"' EXIT
-          cat <<'EOF' > "$req"
-          pyyaml==6.0.4 \
-            --hash=sha256:93bfb2459195406a518e2f487a9bbf01df240175f31e06f5a252ac6734c7bbf0 \
-            --hash=sha256:45e37dd647db9d67b757444c74060c064ace5fdaa08f42bf4fda3812275d423e \
-            --hash=sha256:e24bf71af8a432d7808fabff134d38dfe16d3cbb41f2873bb4b1e42422de0a1a
-          EOF
-          python3 -m pip install --no-cache-dir --require-hashes --no-deps -r "$req"
+          mkdir -p "$HOME/.local/bin"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://github.com/astral-sh/uv/releases/download/0.13.10/uv-x86_64-unknown-linux-gnu.tar.gz \
+            -o /tmp/uv-x86_64-unknown-linux-gnu.tar.gz
+          echo "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c  /tmp/uv-x86_64-unknown-linux-gnu.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/uv-x86_64-unknown-linux-gnu.tar.gz --strip-components=1 -C "$HOME/.local/bin" uv-x86_64-unknown-linux-gnu/uv
+          rm -f /tmp/uv-x86_64-unknown-linux-gnu.tar.gz
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/uv" sync --frozen --no-install-package arkhe-native --no-install-package arkhe-ann-py
       - name: Executar testes Python de scripts (fronteira TCB de release isolada)
         run: |
-          python3 -m unittest discover -s scripts/tests -p "test_*release_*.py" -v
-          python3 -m unittest scripts/tests/test_evidence_harnesses.py -v
+          uv run --frozen --no-sync python -m unittest discover -s scripts/tests -p "test_*release_*.py" -v
+          uv run --frozen --no-sync python -m unittest scripts/tests/test_evidence_harnesses.py -v
       - name: Executar testes Python de scripts (suítes não-TCB)
-        run: python3 -c "import fnmatch, pathlib, sys, unittest; files = sorted(p.name for p in pathlib.Path('scripts/tests').glob('test_*.py') if not fnmatch.fnmatch(p.name, 'test_*release_*.py') and p.name != 'test_evidence_harnesses.py'); suite = unittest.TestSuite(unittest.defaultTestLoader.discover('scripts/tests', pattern=f) for f in files); sys.exit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)"
+        run: uv run --frozen --no-sync python -c "import fnmatch, pathlib, sys, unittest; files = sorted(p.name for p in pathlib.Path('scripts/tests').glob('test_*.py') if not fnmatch.fnmatch(p.name, 'test_*release_*.py') and p.name != 'test_evidence_harnesses.py'); suite = unittest.TestSuite(unittest.defaultTestLoader.discover('scripts/tests', pattern=f) for f in files); sys.exit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)"

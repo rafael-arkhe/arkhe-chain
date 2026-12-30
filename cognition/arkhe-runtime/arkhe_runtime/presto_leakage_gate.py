@@ -26,17 +26,16 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 
-try:
-    import numpy as np
+_NUMPY_UNLOADED: Any = object()
 
-    _NUMPY_IMPORT_ERROR: ModuleNotFoundError | None = None
-except ModuleNotFoundError as _numpy_import_exc:
-    np = None  # type: ignore[assignment]
-    _NUMPY_IMPORT_ERROR = _numpy_import_exc
+if TYPE_CHECKING:
+    import numpy as np
+else:
+    np: Any = _NUMPY_UNLOADED
 
 PRESTO_GATE_SCHEMA_VERSION = "arkhe.mlops.presto-audit-receipt.v1"
 PRESTO_GATE_INVARIANT = "INV-ARKHE-PRESTO-01"
@@ -73,13 +72,22 @@ class PrestoLeakageGateError(ValueError):
 
 
 def _require_numpy(operation: str = "presto_numeric_audit") -> Any:
-    """Garante fail-closed que `numpy` está instalado antes de executar álgebra linear / OLS."""
+    """Importa `numpy` sob demanda em modo fail-closed antes de executar álgebra linear / OLS."""
     if np is None:
         raise PrestoLeakageGateError(
             f"FAIL_CLOSED: operação numérica PRESTO '{operation}' exige o pacote `numpy` instalado.",
             reason=REASON_NUMPY_UNAVAILABLE,
-        ) from _NUMPY_IMPORT_ERROR
-    return np
+        )
+    if np is not _NUMPY_UNLOADED:
+        return np
+    try:
+        import numpy as numpy_mod
+    except ModuleNotFoundError as exc:
+        raise PrestoLeakageGateError(
+            f"FAIL_CLOSED: operação numérica PRESTO '{operation}' exige o pacote `numpy` instalado.",
+            reason=REASON_NUMPY_UNAVAILABLE,
+        ) from exc
+    return numpy_mod
 
 
 class PrestoVerdictStatus(str, Enum):
@@ -466,7 +474,7 @@ _ALLOWED_CIRCULAR_ABLATION_FIELDS: frozenset[str] = frozenset(
 )
 
 
-def _compute_r2(y_true: Any, y_pred: Any) -> float:
+def _compute_r2(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     """Calcula coeficiente de determinação R² limitado a [0.0, 1.0] em modo determinístico."""
     numpy_mod = _require_numpy("_compute_r2")
     ss_tot = float(numpy_mod.sum((y_true - numpy_mod.mean(y_true)) ** 2))
@@ -486,7 +494,7 @@ def _validate_numeric_matrix(
     feature_names: Sequence[str],
     rows: Sequence[Sequence[float]],
     targets: Sequence[float],
-) -> tuple[tuple[str, ...], Any, Any]:
+) -> tuple[tuple[str, ...], np.ndarray, np.ndarray]:
     """Valida em modo fail-closed nomes de features, matriz tabular e vetor alvo."""
     numpy_mod = _require_numpy("_validate_numeric_matrix")
     if isinstance(feature_names, (str, bytes)) or not isinstance(feature_names, Sequence):
