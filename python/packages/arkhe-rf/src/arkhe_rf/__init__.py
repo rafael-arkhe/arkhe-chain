@@ -81,9 +81,12 @@ try:  # Qiskit é opcional (extra "quantum").
     from .qpe_estimator import run_qpe, run_qpe_with_plasma_noise
     from .quantum_pipeline import (
         QISKIT_AVAILABLE,
+        QuantumExecutionEnvelope,
         QuantumKernel,
         QuantumSVMPipeline,
         VQClassifier,
+        assert_non_authority_envelope,
+        build_quantum_execution_envelope,
         compare_quantum_classical,
     )
 
@@ -141,9 +144,12 @@ if TORCH_OK:  # pragma: no cover
     ]
 if QISKIT_OK:  # pragma: no cover
     __all__ += [
+        "QuantumExecutionEnvelope",
         "QuantumKernel",
         "QuantumSVMPipeline",
         "VQClassifier",
+        "assert_non_authority_envelope",
+        "build_quantum_execution_envelope",
         "compare_quantum_classical",
         "run_qpe",
         "run_qpe_with_plasma_noise",
