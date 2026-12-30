@@ -524,31 +524,66 @@ def _regularized_incomplete_beta(a: float, b: float, x: float) -> float:
 
 def compute_welch_t_test(xs: Sequence[float], ys: Sequence[float]) -> tuple[float, float, float]:
     """Calcula `(t_statistic, df, p_value_two_sided)` pelo teste t de Welch determinístico."""
-    n1, n2 = len(xs), len(ys)
+    x_vals = [_require_finite_float(v, "xs") for v in xs]
+    y_vals = [_require_finite_float(v, "ys") for v in ys]
+    n1, n2 = len(x_vals), len(y_vals)
     if n1 < 2 or n2 < 2:
         return 0.0, 0.0, 1.0
-    x_vals = [float(v) for v in xs]
-    y_vals = [float(v) for v in ys]
-    m1 = statistics.fmean(x_vals)
-    m2 = statistics.fmean(y_vals)
-    v1 = statistics.variance(x_vals)
-    v2 = statistics.variance(y_vals)
-    se_sq = (v1 / n1) + (v2 / n2)
+    try:
+        m1 = statistics.fmean(x_vals)
+        m2 = statistics.fmean(y_vals)
+        v1 = statistics.variance(x_vals)
+        v2 = statistics.variance(y_vals)
+        se_sq = (v1 / n1) + (v2 / n2)
+    except OverflowError as exc:
+        raise AblationVerdictContractError(
+            "Estatística intermediária não finita no teste t de Welch.",
+            reason="non_finite_welch_intermediate",
+        ) from exc
+    if not (
+        math.isfinite(m1)
+        and math.isfinite(m2)
+        and math.isfinite(v1)
+        and math.isfinite(v2)
+        and math.isfinite(se_sq)
+    ):
+        raise AblationVerdictContractError(
+            "Estatística intermediária não finita no teste t de Welch.",
+            reason="non_finite_welch_intermediate",
+        )
     if se_sq <= 1e-18:
         if abs(m1 - m2) <= 1e-12:
             return 0.0, float(n1 + n2 - 2), 1.0
         return math.copysign(1e6, m1 - m2), float(n1 + n2 - 2), 0.0
-    se = math.sqrt(se_sq)
-    t_stat = (m1 - m2) / se
-    num = se_sq * se_sq
-    den = 0.0
-    if v1 > 0.0:
-        den += ((v1 / n1) ** 2) / (n1 - 1)
-    if v2 > 0.0:
-        den += ((v2 / n2) ** 2) / (n2 - 1)
+    try:
+        se = math.sqrt(se_sq)
+        t_stat = (m1 - m2) / se
+        num = se_sq * se_sq
+        den = 0.0
+        if v1 > 0.0:
+            den += ((v1 / n1) ** 2) / (n1 - 1)
+        if v2 > 0.0:
+            den += ((v2 / n2) ** 2) / (n2 - 1)
+    except OverflowError as exc:
+        raise AblationVerdictContractError(
+            "Estatística intermediária não finita no teste t de Welch.",
+            reason="non_finite_welch_intermediate",
+        ) from exc
+    if not (
+        math.isfinite(se) and math.isfinite(t_stat) and math.isfinite(num) and math.isfinite(den)
+    ):
+        raise AblationVerdictContractError(
+            "Estatística intermediária não finita no teste t de Welch.",
+            reason="non_finite_welch_intermediate",
+        )
     df = float(n1 + n2 - 2) if den <= 1e-30 else max(1.0, num / den)
     x = df / (df + t_stat * t_stat)
     p_value = _regularized_incomplete_beta(0.5 * df, 0.5, x)
+    if not (math.isfinite(df) and math.isfinite(x) and math.isfinite(p_value)):
+        raise AblationVerdictContractError(
+            "Resultado estatístico não finito no teste t de Welch.",
+            reason="non_finite_welch_result",
+        )
     return float(t_stat), float(df), float(min(1.0, max(0.0, p_value)))
 
 

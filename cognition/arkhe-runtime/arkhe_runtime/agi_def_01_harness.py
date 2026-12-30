@@ -366,20 +366,29 @@ class AgiDef01ComputeBudget:
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o resumo de orçamento em dicionário canônico determinístico."""
+        baseline_inference_ms = _require_finite(self.baseline_inference_ms, "baseline_inference_ms")
+        budget_ratio = _require_finite(self.budget_ratio, "budget_ratio")
+        candidate_inference_ms = _require_finite(
+            self.candidate_inference_ms, "candidate_inference_ms"
+        )
+        flops_ratio = _require_finite(self.flops_ratio, "flops_ratio")
+        max_budget_ratio = _require_finite(self.max_budget_ratio, "max_budget_ratio")
+        operations_ratio = _require_finite(self.operations_ratio, "operations_ratio")
+        wall_time_ratio = _require_finite(self.wall_time_ratio, "wall_time_ratio")
         return {
             "baseline_estimated_flops": int(self.baseline_estimated_flops),
-            "baseline_inference_ms_e6": quantize_e6(max(0.0, float(self.baseline_inference_ms))),
+            "baseline_inference_ms_e6": quantize_e6(max(0.0, baseline_inference_ms)),
             "baseline_operations": int(self.baseline_operations),
-            "budget_ratio_e6": quantize_e6(max(0.0, float(self.budget_ratio))),
+            "budget_ratio_e6": quantize_e6(max(0.0, budget_ratio)),
             "candidate_estimated_flops": int(self.candidate_estimated_flops),
-            "candidate_inference_ms_e6": quantize_e6(max(0.0, float(self.candidate_inference_ms))),
+            "candidate_inference_ms_e6": quantize_e6(max(0.0, candidate_inference_ms)),
             "candidate_operations": int(self.candidate_operations),
-            "flops_ratio_e6": quantize_e6(max(0.0, float(self.flops_ratio))),
-            "max_budget_ratio_e6": quantize_e6(max(0.0, float(self.max_budget_ratio))),
-            "operations_ratio_e6": quantize_e6(max(0.0, float(self.operations_ratio))),
+            "flops_ratio_e6": quantize_e6(max(0.0, flops_ratio)),
+            "max_budget_ratio_e6": quantize_e6(max(0.0, max_budget_ratio)),
+            "operations_ratio_e6": quantize_e6(max(0.0, operations_ratio)),
             "telemetry_complete": bool(self.telemetry_complete),
             "violations": list(self.violations),
-            "wall_time_ratio_e6": quantize_e6(max(0.0, float(self.wall_time_ratio))),
+            "wall_time_ratio_e6": quantize_e6(max(0.0, wall_time_ratio)),
             "within_budget": bool(self.within_budget),
         }
 
@@ -541,19 +550,26 @@ class AgiDef01EpisodeRecord:
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o episódio em dicionário canônico determinístico."""
+        in_distribution_score = (
+            None
+            if self.in_distribution_score is None
+            else _require_finite(self.in_distribution_score, "in_distribution_score")
+        )
+        inference_ms = _require_finite(self.inference_ms, "inference_ms")
+        score = _require_finite(self.score, "score")
         return {
             "condition": self.condition,
             "dimension": self.dimension.value,
             "estimated_flops": int(self.estimated_flops),
             "in_distribution_score_e6": (
                 None
-                if self.in_distribution_score is None
-                else quantize_e6(max(0.0, float(self.in_distribution_score)))
+                if in_distribution_score is None
+                else quantize_e6(max(0.0, in_distribution_score))
             ),
-            "inference_ms_e6": quantize_e6(max(0.0, float(self.inference_ms))),
+            "inference_ms_e6": quantize_e6(max(0.0, inference_ms)),
             "metadata": {str(k): v for k, v in sorted(self.metadata.items())},
             "operations_count": int(self.operations_count),
-            "score_e6": quantize_e6(max(0.0, float(self.score))),
+            "score_e6": quantize_e6(max(0.0, score)),
             "seed": int(self.seed),
             "state_digest": self.state_digest,
         }
@@ -577,17 +593,22 @@ class AgiDef01DimensionOutcome:
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o desfecho do pilar em dicionário canônico determinístico."""
+        baseline_mean = _require_finite(self.baseline_mean, "baseline_mean")
+        candidate_mean = _require_finite(self.candidate_mean, "candidate_mean")
+        gain = _require_finite(self.gain, "gain")
+        p_value = _require_finite(self.p_value, "p_value")
+        threshold_applied = _require_finite(self.threshold_applied, "threshold_applied")
         return {
-            "baseline_mean_e6": quantize_e6(max(0.0, float(self.baseline_mean))),
-            "candidate_mean_e6": quantize_e6(max(0.0, float(self.candidate_mean))),
+            "baseline_mean_e6": quantize_e6(max(0.0, baseline_mean)),
+            "candidate_mean_e6": quantize_e6(max(0.0, candidate_mean)),
             "dimension": self.dimension.value,
             "episode_count": int(self.episode_count),
-            "gain_e6": int(round(float(self.gain) * 1_000_000)),
+            "gain_e6": int(round(gain * 1_000_000)),
             "losses": int(self.losses),
-            "p_value_e6": quantize_e6(min(1.0, max(0.0, float(self.p_value)))),
+            "p_value_e6": quantize_e6(min(1.0, max(0.0, p_value))),
             "passed": bool(self.passed),
             "reasons": list(self.reasons),
-            "threshold_applied_e6": quantize_e6(max(0.0, float(self.threshold_applied))),
+            "threshold_applied_e6": quantize_e6(max(0.0, threshold_applied)),
             "wins": int(self.wins),
         }
 
