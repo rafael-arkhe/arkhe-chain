@@ -156,11 +156,15 @@ class CognitiveUpgradesTests(unittest.TestCase):
         self.assertLess(ctrl.horizon, peak_horizon)
         self.assertEqual(ctrl.horizon, MetaController.HORIZON_MIN)
 
-        # Negative and non-finite inputs clamp error_gate and regret_gate to 0.0
-        for bad_val in (-0.5, float("nan"), float("inf"), float("-inf")):
-            out_bad = ctrl.reflect(prediction_error=bad_val, action_regret=bad_val)
-            self.assertEqual(out_bad["error_gate"], 0.0)
-            self.assertEqual(out_bad["regret_gate"], 0.0)
+        # Negative finite inputs clamp error_gate and regret_gate to 0.0
+        out_neg = ctrl.reflect(prediction_error=-0.5, action_regret=-0.5)
+        self.assertEqual(out_neg["error_gate"], 0.0)
+        self.assertEqual(out_neg["regret_gate"], 0.0)
+
+        # Non-finite inputs fail closed with ValueError
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                ctrl.reflect(prediction_error=bad_val, action_regret=bad_val)
 
     def test_configurable_and_calibrated_saturation_decision_engine(self):
         custom = SaturationCalibration(
