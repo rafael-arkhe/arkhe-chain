@@ -8,11 +8,11 @@ version = "0.1.0"
 description = "Validador quântico de resiliência V3 (Grover v-chain e gerador QASM determinístico) governado no workspace uv do Arkhe"
 requires-python = ">=3.11,<3.14"
 license = { text = "Apache-2.0 OR MIT" }
-dependencies = []
+dependencies = ["numpy>=1.24"]
 
 [project.optional-dependencies]
 quantum = ["qiskit>=2.0"]
-dev = ["pytest>=8.0", "ruff>=0.4"]
+dev = ["pytest>=8.0", "ruff>=0.4", "jsonschema>=4.23,<5"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
