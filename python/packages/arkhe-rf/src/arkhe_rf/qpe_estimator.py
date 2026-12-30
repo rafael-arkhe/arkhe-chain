@@ -13,10 +13,17 @@ instalado, apenas o modelo de ruído (numpy puro) fica disponível.
 import numpy as np
 
 from .quantum_envelope import StatevectorSamplerAdapter
+from .quantum_pipeline import (
+    QuantumExecutionEnvelope,
+    assert_non_authority_envelope,
+    build_quantum_execution_envelope,
+)
 
 __all__ = [
     "QISKIT_AVAILABLE",
+    "QuantumExecutionEnvelope",
     "add_plasma_phase_noise",
+    "assert_non_authority_envelope",
     "run_qpe",
     "run_qpe_with_plasma_noise",
 ]
@@ -80,6 +87,10 @@ def run_qpe(
         raise ImportError("qiskit necessário. `pip install 'arkhe-rf[quantum]'`")
 
     n_est = int(n_est)
+    shots = int(shots)
+    seed = int(seed)
+    if shots <= 0:
+        raise ValueError(f"shots deve ser positivo, obtido {shots}.")
     phase = float(unitary_phase) % 1.0
 
     q_est = QuantumRegister(n_est, "q_est")
@@ -105,7 +116,7 @@ def run_qpe(
     qc.measure(q_est, c_out)
 
     adapter = StatevectorSamplerAdapter(signer_id="arkhe-rf-qpe-estimator")
-    counts, envelope = adapter.run(
+    counts, signed_envelope = adapter.run(
         qc,
         shots=int(shots),
         seed=int(seed),
@@ -113,9 +124,17 @@ def run_qpe(
         payload={"n_est": n_est, "unitary_phase": phase},
     )
 
-    top_bitstring = max(counts, key=counts.get)
+    top_bitstring = max(counts, key=counts.__getitem__)
     k_decimal = int(top_bitstring, 2)
     phi_estimated = k_decimal / (2**n_est)
+
+    execution_envelope = build_quantum_execution_envelope(
+        execution_regime="ideal_simulator",
+        backend="qiskit.primitives.StatevectorSampler",
+        seed=seed,
+        shots=shots,
+        noise_model="none",
+    )
 
     return {
         "phi_estimated": float(phi_estimated),
@@ -123,10 +142,11 @@ def run_qpe(
         "confidence": 1.0,
         "counts": counts,
         "n_est": n_est,
-        "execution_regime": envelope["execution_regime"],
-        "sdk_version": envelope["sdk_version"],
+        "execution_envelope": execution_envelope,
+        "execution_regime": signed_envelope["execution_regime"],
+        "sdk_version": signed_envelope["sdk_version"],
         "authority_eligible": False,
-        "quantum_execution_envelope": envelope,
+        "quantum_execution_envelope": signed_envelope,
     }
 
 
@@ -142,17 +162,26 @@ def run_qpe_with_plasma_noise(
 
     Quando `density_perturb > 0`, `phi_estimated`, `k_decimal` e
     `confidence` são degradados pelo modelo de saturação, e o resultado
-    ganha os campos `plasma_noise` e `density_perturb`.
+    ganha os campos `plasma_noise` e `density_perturb`, além de atualizar
+    `execution_envelope` para `execution_regime="noisy_simulator"`.
     """
     result = run_qpe(unitary_phase, n_est, shots, seed)
 
     if float(density_perturb) > 0.0:
-        noise = add_plasma_phase_noise(result["phi_estimated"], float(density_perturb), n_est)
+        dp = float(density_perturb)
+        noise = add_plasma_phase_noise(result["phi_estimated"], dp, n_est)
         result["phi_estimated"] = noise["phi_noisy"]
         result["k_decimal"] = noise["k_noisy"]
         result["confidence"] *= noise["confidence"]
         result["plasma_noise"] = noise["phase_noise"]
-        result["density_perturb"] = float(density_perturb)
+        result["density_perturb"] = dp
+        result["execution_envelope"] = build_quantum_execution_envelope(
+            execution_regime="noisy_simulator",
+            backend="qiskit.primitives.StatevectorSampler",
+            seed=int(seed),
+            shots=int(shots),
+            noise_model=f"dpdm_plasma_phase_noise(density_perturb={dp:g})",
+        )
 
     return result
 

@@ -68,6 +68,9 @@ forbidden-dir:vendor/arkhe-ui-0.1.0.tgz
 # Audited negative unit test verifying ModelConfig.__setstate__ fails closed on tampered checkpoint via pickle.loads
 unsafe-pickle:cognition/arkhe-main/DeepInfer-main/tests/test_model_digest_boot.py
 
+# Stdlib-only Go module (zero external dependencies; versioned go.sum required by LANG-I06)
+zero-byte:evidence/aaca-evidence-api/go.sum
+
 # Reconciliação auditada do baseline poliglota (LANG-001..015): 5 arquivos Kotlin/Android
 # legítimos (Expo React Native em mobile/arkhe-field e ponte JNI em p2p/mobile/app).
 # Novos arquivos .kt ou extensões fora de LANG-001..015 falham fail-closed no CI.
