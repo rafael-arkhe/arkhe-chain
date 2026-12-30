@@ -94,9 +94,11 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-release-publish.yml@6e668df9dd1361e4f5ff8abc59f82eedb81651d7
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-release-publish.yml@9ab0dbcf7e34852102900a21e746c15806966b8b
     with:
       artifact_pattern: ${{ needs.build-and-sign-windows.outputs.artifact_name }}
       release_tag: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('intra-v{0}', needs.build-and-sign-windows.outputs.version) }}
       release_name: "Arkhe Intra ${{ needs.build-and-sign-windows.outputs.version }} (Windows x64 Signed)"
+      allowed_branch: main
+      require_changelog_entry: true
       generate_release_notes: true

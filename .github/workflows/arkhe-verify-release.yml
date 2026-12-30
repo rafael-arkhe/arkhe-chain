@@ -524,9 +524,11 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-release-publish.yml@6e668df9dd1361e4f5ff8abc59f82eedb81651d7
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-release-publish.yml@9ab0dbcf7e34852102900a21e746c15806966b8b
     with:
       artifact_pattern: arkhe-verify-release-assets
       release_tag: ${{ github.ref_name }}
+      allowed_branch: main
+      require_changelog_entry: true
       oci_image_name: ${{ needs.docker-image.outputs.oci_image_name }}
       oci_image_digest: ${{ needs.docker-image.outputs.oci_image_digest }}
