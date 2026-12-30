@@ -593,3 +593,62 @@ fn zkagent_rejects_unknown_fields_in_afir_receipt_and_mmr_inclusion_proof() {
         Err(ZkAgentError::MalformedEnvelope { .. })
     ));
 }
+
+#[test]
+fn zkagent_rejects_duplicate_json_keys_fail_closed() {
+    let (package, policy, verifier) = build_valid_fixture();
+    let valid_wire = encode_zkagent_bytes(&package).expect("codificação .zkagent válida");
+    let valid_json =
+        std::str::from_utf8(&valid_wire[ZKAGENT_MAGIC.len()..]).expect("payload JSON UTF-8 válido");
+
+    // 1. Chave duplicada no top-level do envelope `.zkagent` (`schema`).
+    let dup_top_json = valid_json.replacen(
+        r#""schema":"arkhe-zkagent/v1""#,
+        r#""schema":"arkhe-zkagent/shadow","schema":"arkhe-zkagent/v1""#,
+        1,
+    );
+    assert_ne!(dup_top_json, valid_json);
+    let mut dup_top_wire = ZKAGENT_MAGIC.to_vec();
+    dup_top_wire.extend_from_slice(dup_top_json.as_bytes());
+    match decode_zkagent_bytes(&dup_top_wire) {
+        Err(ZkAgentError::MalformedEnvelope { reason }) => assert!(
+            reason.contains("duplicate JSON object key"),
+            "esperado erro do parser JSON estrito sem chaves duplicadas, obtido: {reason}"
+        ),
+        other => {
+            panic!("esperado MalformedEnvelope para chave duplicada no envelope, obtido: {other:?}")
+        }
+    }
+    match verifier.verify_bytes(&dup_top_wire, &policy) {
+        Err(ZkAgentError::MalformedEnvelope { reason }) => assert!(
+            reason.contains("duplicate JSON object key"),
+            "esperado erro do parser JSON estrito sem chaves duplicadas, obtido: {reason}"
+        ),
+        other => panic!("esperado MalformedEnvelope em verify_bytes, obtido: {other:?}"),
+    }
+
+    // 2. Chave duplicada em `afir_mmr.mmr_inclusion_proof` (`leaf_index`).
+    let leaf_idx = package.afir_mmr.mmr_inclusion_proof.leaf_index;
+    let needle = format!(r#""leaf_index":{leaf_idx}"#);
+    let replacement = format!(r#""leaf_index":999,"leaf_index":{leaf_idx}"#);
+    let dup_mmr_json = valid_json.replacen(&needle, &replacement, 1);
+    assert_ne!(dup_mmr_json, valid_json);
+    let mut dup_mmr_wire = ZKAGENT_MAGIC.to_vec();
+    dup_mmr_wire.extend_from_slice(dup_mmr_json.as_bytes());
+    match decode_zkagent_bytes(&dup_mmr_wire) {
+        Err(ZkAgentError::MalformedEnvelope { reason }) => assert!(
+            reason.contains("duplicate JSON object key"),
+            "esperado erro do parser JSON estrito em mmr_inclusion_proof, obtido: {reason}"
+        ),
+        other => panic!(
+            "esperado MalformedEnvelope para chave duplicada em mmr_inclusion_proof, obtido: {other:?}"
+        ),
+    }
+    match verifier.verify_bytes(&dup_mmr_wire, &policy) {
+        Err(ZkAgentError::MalformedEnvelope { reason }) => assert!(
+            reason.contains("duplicate JSON object key"),
+            "esperado erro do parser JSON estrito em mmr_inclusion_proof, obtido: {reason}"
+        ),
+        other => panic!("esperado MalformedEnvelope em verify_bytes, obtido: {other:?}"),
+    }
+}
