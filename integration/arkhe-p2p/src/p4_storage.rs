@@ -21,6 +21,23 @@ use url::Url;
 /// Versão canônica do envelope criptografado P4.
 pub const ENVELOPE_VERSION: u8 = 1;
 
+/// Prefixo mágico canônico para enquadramento binário de chunks P4 persistidos no `omninode`.
+///
+/// Layout wire: `P4_CHUNK_FRAME_MAGIC (8 bytes) || envelope_json_len (u32 BE) || envelope_json || ciphertext`.
+pub const P4_CHUNK_FRAME_MAGIC: &[u8; 8] = b"ARKP4V1\0";
+
+/// Variável de ambiente que habilita explicitamente o adaptador Filecoin Fase 4B (Lotus/Boost).
+///
+/// Por invariante *fail-closed*, permanece desabilitado (`false`) por padrão até configuração
+/// explícita de endpoint Lotus/Boost validado pela `EndpointPolicy`.
+pub const FILECOIN_PHASE4B_ENABLED_ENV: &str = "ARKHE_P4_FILECOIN_PHASE4B_ENABLED";
+
+/// Variável de ambiente com a URL JSON-RPC do nó Lotus/Boost na Fase 4B.
+pub const FILECOIN_PHASE4B_RPC_URL_ENV: &str = "ARKHE_P4_FILECOIN_LOTUS_RPC_URL";
+
+/// Variável de ambiente opcional com o token Bearer para o endpoint Lotus/Boost na Fase 4B.
+pub const FILECOIN_PHASE4B_TOKEN_ENV: &str = "ARKHE_P4_FILECOIN_LOTUS_TOKEN";
+
 /// Identificador canônico do algoritmo AEAD obrigatório.
 pub const AEAD_ALG_XCHACHA20_POLY1305: &str = "xchacha20-poly1305";
 
@@ -1016,5 +1033,189 @@ impl<I: IpfsPinningClient, F: FilecoinProofVerifier> P4EncryptedStorageClient<I,
         let proof = self.filecoin.verify_deal_proof(envelope, query).await?;
         envelope.filecoin_deal_proof = Some(proof.clone());
         Ok(proof)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enquadramento binário canônico de chunks P4 para persistência no `omninode`
+// ---------------------------------------------------------------------------
+
+const MAX_ENVELOPE_JSON_BYTES: usize = 64 * 1024;
+
+/// Valida *fail-closed* `(envelope, ciphertext)` e serializa no formato binário canônico P4:
+/// `P4_CHUNK_FRAME_MAGIC (8B) || envelope_json_len (u32 BE) || envelope_json || ciphertext`.
+pub fn encode_encrypted_chunk_frame(
+    envelope: &EncryptedStorageEnvelope,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, P4StorageError> {
+    validate_encrypted_upload_envelope(envelope, ciphertext)?;
+    let env_json = serde_json::to_vec(envelope).map_err(|e| {
+        P4StorageError::InvalidEnvelope(format!("falha ao serializar envelope: {e}"))
+    })?;
+    if env_json.is_empty() || env_json.len() > MAX_ENVELOPE_JSON_BYTES {
+        return Err(P4StorageError::InvalidEnvelope(
+            "tamanho do envelope JSON excede limite canônico".to_string(),
+        ));
+    }
+    let env_len = u32::try_from(env_json.len())
+        .map_err(|_| P4StorageError::InvalidEnvelope("envelope JSON excede u32".to_string()))?;
+    let mut out =
+        Vec::with_capacity(P4_CHUNK_FRAME_MAGIC.len() + 4 + env_json.len() + ciphertext.len());
+    out.extend_from_slice(P4_CHUNK_FRAME_MAGIC);
+    out.extend_from_slice(&env_len.to_be_bytes());
+    out.extend_from_slice(&env_json);
+    out.extend_from_slice(ciphertext);
+    Ok(out)
+}
+
+/// Decodifica um chunk binário P4 canônico e revalida *fail-closed* o envelope AEAD e o digest
+/// `BLAKE3-256` do ciphertext (`I-07`, `I-08`).
+pub fn decode_encrypted_chunk_frame(
+    bytes: &[u8],
+) -> Result<(EncryptedStorageEnvelope, Vec<u8>), P4StorageError> {
+    if bytes.len() < P4_CHUNK_FRAME_MAGIC.len() + 4 || !bytes.starts_with(P4_CHUNK_FRAME_MAGIC) {
+        return Err(P4StorageError::PlaintextUploadForbidden {
+            reason:
+                "chunk sem enquadramento AEAD P4 canônico (ARKP4V1); persistência em claro bloqueada"
+                    .to_string(),
+        });
+    }
+    let len_start = P4_CHUNK_FRAME_MAGIC.len();
+    let len_bytes: [u8; 4] = bytes[len_start..len_start + 4].try_into().map_err(|_| {
+        P4StorageError::InvalidEnvelope("cabeçalho de comprimento truncado".to_string())
+    })?;
+    let env_len = u32::from_be_bytes(len_bytes) as usize;
+    if env_len == 0 || env_len > MAX_ENVELOPE_JSON_BYTES {
+        return Err(P4StorageError::InvalidEnvelope(
+            "comprimento do envelope JSON inválido no frame P4".to_string(),
+        ));
+    }
+    let env_start = len_start + 4;
+    let ct_start = env_start
+        .checked_add(env_len)
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| {
+            P4StorageError::InvalidEnvelope(
+                "frame P4 truncado antes do fim do envelope".to_string(),
+            )
+        })?;
+    let envelope: EncryptedStorageEnvelope = serde_json::from_slice(&bytes[env_start..ct_start])
+        .map_err(|e| {
+            P4StorageError::InvalidEnvelope(format!("envelope JSON P4 malformado: {e}"))
+        })?;
+    let ciphertext = bytes[ct_start..].to_vec();
+    validate_encrypted_upload_envelope(&envelope, &ciphertext)?;
+    Ok((envelope, ciphertext))
+}
+
+// ---------------------------------------------------------------------------
+// Flag fail-closed explícita para adaptador Filecoin Fase 4B (Lotus / Boost)
+// ---------------------------------------------------------------------------
+
+/// Configuração explícita da Fase 4B (adaptador Filecoin Lotus/Boost JSON-RPC).
+///
+/// Por invariante *fail-closed* (`P2P-AC18`), `enabled` é `false` por padrão: qualquer tentativa
+/// de verificar deals Filecoin sem ativação explícita e endpoint validado retorna
+/// `P4StorageError::UnverifiedDealProof { verdict: DealVerdict::Hold, .. }`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilecoinPhase4bConfig {
+    pub enabled: bool,
+    pub rpc_url: Option<String>,
+    pub bearer_token: Option<String>,
+}
+
+impl FilecoinPhase4bConfig {
+    /// Configuração padrão *fail-closed* (Fase 4B desabilitada).
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    /// Carrega a configuração da Fase 4B a partir de variáveis de ambiente (`fail-closed` por padrão).
+    pub fn from_env() -> Result<Self, P4StorageError> {
+        let enabled = match std::env::var(FILECOIN_PHASE4B_ENABLED_ENV) {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "" | "false" | "0" => false,
+                "true" | "1" => true,
+                other => {
+                    return Err(P4StorageError::InvalidEndpoint(format!(
+                        "{FILECOIN_PHASE4B_ENABLED_ENV} inválido ('{other}'): use true/false ou 1/0"
+                    )));
+                }
+            },
+            Err(std::env::VarError::NotPresent) => false,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(P4StorageError::InvalidEndpoint(format!(
+                    "{FILECOIN_PHASE4B_ENABLED_ENV} contém bytes UTF-8 inválidos"
+                )));
+            }
+        };
+        let rpc_url = std::env::var(FILECOIN_PHASE4B_RPC_URL_ENV)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let bearer_token = std::env::var(FILECOIN_PHASE4B_TOKEN_ENV)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        Ok(Self {
+            enabled,
+            rpc_url,
+            bearer_token,
+        })
+    }
+}
+
+/// Verificador Filecoin Fase 4B protegido por flag *fail-closed* explícita (`P2P-AC18`).
+///
+/// Quando a flag `FilecoinPhase4bConfig::enabled` está desligada (`false`), toda consulta falha
+/// fechado com `DealVerdict::Hold`. Quando habilitada, delega ao [`LotusFilecoinProofVerifier`].
+#[derive(Clone, Debug)]
+pub struct GatedFilecoinProofVerifier {
+    inner: Option<LotusFilecoinProofVerifier>,
+}
+
+impl GatedFilecoinProofVerifier {
+    /// Constrói o verificador Filecoin Fase 4B respeitando a flag *fail-closed*.
+    pub fn from_config(
+        config: &FilecoinPhase4bConfig,
+        policy: EndpointPolicy,
+    ) -> Result<Self, P4StorageError> {
+        if !config.enabled {
+            return Ok(Self { inner: None });
+        }
+        let rpc_url = config.rpc_url.as_deref().ok_or_else(|| {
+            P4StorageError::InvalidEndpoint(format!(
+                "{FILECOIN_PHASE4B_ENABLED_ENV}=true exige {FILECOIN_PHASE4B_RPC_URL_ENV} configurado"
+            ))
+        })?;
+        let verifier =
+            LotusFilecoinProofVerifier::new(rpc_url, policy, config.bearer_token.clone())?;
+        Ok(Self {
+            inner: Some(verifier),
+        })
+    }
+
+    /// Retorna `true` somente quando o adaptador Lotus/Boost Fase 4B está explicitamente habilitado.
+    pub fn is_enabled(&self) -> bool {
+        self.inner.is_some()
+    }
+}
+
+#[async_trait]
+impl FilecoinProofVerifier for GatedFilecoinProofVerifier {
+    async fn verify_deal_proof(
+        &self,
+        envelope: &EncryptedStorageEnvelope,
+        query: &FilecoinDealQuery,
+    ) -> Result<FilecoinDealProof, P4StorageError> {
+        let Some(ref verifier) = self.inner else {
+            return Err(P4StorageError::UnverifiedDealProof {
+                verdict: DealVerdict::Hold,
+                reason: format!(
+                    "FAIL_CLOSED: adaptador Filecoin Fase 4B (Lotus/Boost) desabilitado por padrão (defina {FILECOIN_PHASE4B_ENABLED_ENV}=true e {FILECOIN_PHASE4B_RPC_URL_ENV})"
+                ),
+            });
+        };
+        verifier.verify_deal_proof(envelope, query).await
     }
 }

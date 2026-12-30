@@ -2480,7 +2480,7 @@ impl FederationCoordinator {
         let correlation_id = if !intent.request_identity.is_empty() {
             hex::encode(&intent.request_identity)
         } else {
-            format!("corr-{}", Uuid::new_v4())
+            format!("corr-{}", Uuid::now_v7())
         };
 
         // Layer 0: Fail-closed collective network quarantine & reconciliation check.
@@ -3117,7 +3117,7 @@ impl FederationCoordinator {
             );
             let mut order = NetworkQuarantineOrder {
                 protocol_version: PROTOCOL_VERSION.into(),
-                order_id: format!("acal-q-{}", Uuid::new_v4()),
+                order_id: format!("acal-q-{}", Uuid::now_v7()),
                 issuer_hub_id: self.config.instance_id.clone(),
                 region_id: self.config.region_id.clone(),
                 reason: format!("acal_epistemic_failure:{detail}"),
@@ -3249,6 +3249,7 @@ impl FederationCoordinator {
                 stage: "containment",
                 reason,
             })?;
+        // uuidv4-allow: security-token (identificador opaco de authority token federado)
         let token_id = format!("auth-{}", Uuid::new_v4());
         let mut proto_authority_token = ProtoAuthorityToken {
             protocol_version: PROTOCOL_VERSION.into(),
@@ -3527,7 +3528,7 @@ impl FederationCoordinator {
         let receipt_clock = advance_logical_clock(Some(&commit_clock), None, "runtime-receipt");
         let mut proto_receipt = ExecutionReceipt {
             protocol_version: PROTOCOL_VERSION.into(),
-            receipt_id: format!("rcpt-{}", Uuid::new_v4()),
+            receipt_id: format!("rcpt-{}", Uuid::now_v7()),
             intent_digest: intent_digest.to_vec(),
             proposal_digest: proposal_digest.to_vec(),
             verdict_digest: verdict_digest.to_vec(),
@@ -4030,7 +4031,7 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
         if !quarantine_triggers.is_empty() {
             let mut order = NetworkQuarantineOrder {
                 protocol_version: PROTOCOL_VERSION.into(),
-                order_id: format!("q-{}", Uuid::new_v4()),
+                order_id: format!("q-{}", Uuid::now_v7()),
                 issuer_hub_id: self.coordinator.config.instance_id.clone(),
                 region_id: self.coordinator.config.region_id.clone(),
                 reason: format!("{}:{}", quarantine_triggers.join(";"), report.reason),
@@ -4969,7 +4970,7 @@ mod tests {
         let tmp_dir = std::env::temp_dir().join(format!(
             "arkhe-federation-db-t27-{}-{}",
             std::process::id(),
-            Uuid::new_v4()
+            Uuid::now_v7()
         ));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let audit_path = tmp_dir.join("correlated_audit.ndjson");
@@ -5227,7 +5228,7 @@ mod tests {
         let tmp_dir = std::env::temp_dir().join(format!(
             "arkhe-federation-poison-test-{}-{}",
             std::process::id(),
-            Uuid::new_v4()
+            Uuid::now_v7()
         ));
         std::fs::create_dir_all(&tmp_dir).expect("criar diretório temporário de auditoria");
         let audit_path = tmp_dir.join("correlated_audit.ndjson");
@@ -6320,7 +6321,7 @@ mod tests {
         let wal_path_1 = std::env::temp_dir().join(format!(
             "arkhe-s7-wal-fail-pending-{}-{}.wal.ndjson",
             std::process::id(),
-            Uuid::new_v4()
+            Uuid::now_v7()
         ));
         let inner_wal_1 = Arc::new(WalSeamS7AuthorityStore::open(wal_path_1.clone()).unwrap());
         let failing_pending_store = Arc::new(FaultInjectingSeamS7AuthorityStore {
@@ -6370,7 +6371,7 @@ mod tests {
         let wal_path_2 = std::env::temp_dir().join(format!(
             "arkhe-s7-wal-abort-pending-{}-{}.wal.ndjson",
             std::process::id(),
-            Uuid::new_v4()
+            Uuid::now_v7()
         ));
         let wal_2 = Arc::new(WalSeamS7AuthorityStore::open(wal_path_2.clone()).unwrap());
         let publisher_2 = Arc::new(SeamS7MockPublisher::new());
@@ -6417,7 +6418,7 @@ mod tests {
         let wal_path_3 = std::env::temp_dir().join(format!(
             "arkhe-s7-wal-fail-confirm-{}-{}.wal.ndjson",
             std::process::id(),
-            Uuid::new_v4()
+            Uuid::now_v7()
         ));
         let inner_wal_3 = Arc::new(WalSeamS7AuthorityStore::open(wal_path_3.clone()).unwrap());
         let failing_confirm_store = Arc::new(FaultInjectingSeamS7AuthorityStore {
@@ -6508,7 +6509,7 @@ mod tests {
         let wal_path = std::env::temp_dir().join(format!(
             "arkhe-s7-crash-pending-{}-{}.wal.ndjson",
             std::process::id(),
-            Uuid::new_v4()
+            Uuid::now_v7()
         ));
         let publisher = Arc::new(SeamS7MockPublisher::new());
 

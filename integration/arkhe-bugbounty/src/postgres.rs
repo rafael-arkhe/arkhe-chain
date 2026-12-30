@@ -78,6 +78,7 @@ impl Journal for PgOperations {
 
     async fn claim(&self, i: &WorkIntent) -> Result<Claim, Error> {
         let mut tx = self.begin().await?;
+        // uuidv4-allow: security-token (token opaco de lease/fencing não usado como PK B-Tree)
         let owner = Uuid::new_v4();
         let inserted:Option<Uuid>=sqlx::query_scalar("INSERT INTO operation_journal(tenant_id,requested_by,operation_id,request_identity,intent_type,target_digest,parameters_digest,owner_token,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'PREPARED') ON CONFLICT DO NOTHING RETURNING owner_token")
    .bind(&self.tenant).bind(&i.requested_by).bind(i.operation_id().0.to_vec()).bind(i.request_identity.0.0.to_vec()).bind(format!("{:?}",i.intent_type)).bind(i.target.0.to_vec()).bind(i.parameters_digest.0.to_vec()).bind(owner).fetch_optional(&mut *tx).await.map_err(db)?;

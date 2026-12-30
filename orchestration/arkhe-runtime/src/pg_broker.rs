@@ -540,6 +540,7 @@ impl PgDispatchJournal {
             ReserveOutcome::Acquire => {}
         }
 
+        // uuidv4-allow: security-token (token opaco de lease/fencing não usado como PK B-Tree)
         let owner = uuid::Uuid::new_v4();
         let inserted = sqlx::query(
             "INSERT INTO broker_dispatches

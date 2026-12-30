@@ -25,8 +25,13 @@ from arkhe_runtime.gate import (
 )
 
 
-def _require_finite_float(value: Any, *, field_name: str) -> float:
-    """Valida escalar numérico finito em modo fail-closed, rejeitando `bool` e `NaN`/`±Inf`."""
+def _require_finite_float(
+    value: Any,
+    field_name: str,
+    *,
+    allow_negative: bool = True,
+) -> float:
+    """Valida escalar numérico real finito (rejeita bool/np.bool_, não-numéricos, NaN/±Inf e negativos se proibido)."""
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{field_name} não pode ser bool (recebido: {value!r})")
     try:
@@ -35,6 +40,8 @@ def _require_finite_float(value: Any, *, field_name: str) -> float:
         raise ValueError(f"{field_name} deve ser número finito (recebido: {value!r})") from exc
     if not math.isfinite(numeric):
         raise ValueError(f"{field_name} deve ser número finito (recebido: {value!r})")
+    if not allow_negative and numeric < 0.0:
+        raise ValueError(f"{field_name} deve ser não negativo (recebido: {value!r})")
     return numeric
 
 
@@ -186,12 +193,15 @@ class MetaController:
         trigger_reflect: bool = True,
     ) -> dict[str, Any]:
         """Registra rejeição do ActionGate após rollback e executa `reflect()` com sinal negativo."""
-        penalty_delta = max(
-            0.0,
-            _require_finite_float(feedback.penalty_delta, field_name="penalty_delta"),
+        penalty_delta = _require_finite_float(
+            feedback.penalty_delta,
+            field_name="feedback.penalty_delta",
+            allow_negative=False,
         )
-        safe_error = _require_finite_float(feedback.prediction_error, field_name="prediction_error")
-        safe_regret = _require_finite_float(feedback.regret, field_name="regret")
+        safe_error = _require_finite_float(
+            feedback.prediction_error, field_name="feedback.prediction_error"
+        )
+        safe_regret = _require_finite_float(feedback.regret, field_name="feedback.regret")
         if feedback.action:
             current = self._gate_rejection_penalties.get(feedback.action, 0.0)
             self._gate_rejection_penalties[feedback.action] = current + penalty_delta
@@ -335,9 +345,7 @@ class MetaController:
                     else effective_phi_c
                 ),
                 declared_effect=(
-                    "simulate"
-                    if effective_declared_effect is None
-                    else effective_declared_effect
+                    "simulate" if effective_declared_effect is None else effective_declared_effect
                 ),
             )
             decision = self.gate.evaluate_proposal(proposal)
@@ -399,9 +407,7 @@ class MetaController:
                     else effective_phi_c
                 ),
                 declared_effect=(
-                    "simulate"
-                    if effective_declared_effect is None
-                    else effective_declared_effect
+                    "simulate" if effective_declared_effect is None else effective_declared_effect
                 ),
             )
             decision = self.gate.evaluate_proposal(proposal)

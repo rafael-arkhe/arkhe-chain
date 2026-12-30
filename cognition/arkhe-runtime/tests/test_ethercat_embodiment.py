@@ -650,5 +650,79 @@ class ActuationGrantTests(unittest.TestCase):
             self.assertEqual(step_spy.call_count, 1)
 
 
+class RustEtherCatBridgeFailClosedJsonTests(unittest.TestCase):
+    """Testes fail-closed de JSON FFI estrito (F0.1) e allow_nan=False em _RustEtherCatBridge."""
+
+    def _make_fake_bridge(self, response_bytes: bytes):
+        bridge = object.__new__(embodiment._RustEtherCatBridge)
+        bridge._handle = 1
+        bridge._buf = ctypes.create_string_buffer(4096)
+        calls: list[str] = []
+
+        def _write_resp(buf, capacity):
+            n = len(response_bytes)
+            assert n <= capacity
+            buf[:n] = response_bytes
+            return n
+
+        class _FakeLib:
+            def arkhe_ethercat_authorize_json(self, _h, _in, _in_len, buf, cap):
+                calls.append("authorize_json")
+                return _write_resp(buf, cap)
+
+            def arkhe_ethercat_step_action_json(self, _h, _in, _in_len, buf, cap):
+                calls.append("step_action")
+                return _write_resp(buf, cap)
+
+            def arkhe_ethercat_snapshot_json(self, _h, buf, cap):
+                calls.append("snapshot")
+                return _write_resp(buf, cap)
+
+            def arkhe_ethercat_trigger_preempt_json(self, _h, buf, cap):
+                calls.append("trigger_preemption")
+                return _write_resp(buf, cap)
+
+            def arkhe_ethercat_session_free(self, _h):
+                return None
+
+        bridge._lib = _FakeLib()
+        return bridge, calls
+
+    def test_ffi_json_rejects_duplicate_keys_nfc_collision_and_non_finite_numbers(self):
+        malicious_payloads = {
+            "duplicate_key": b'{"energized": true, "energized": false}',
+            "nfc_nfd_collision": '{"caf\u00e9": 1, "cafe\u0301": 2}'.encode("utf-8"),
+            "nan_value": b'{"value": NaN}',
+            "infinity_value": b'{"value": Infinity}',
+            "neg_infinity_value": b'{"value": -Infinity}',
+        }
+        methods = (
+            ("authorize_json", lambda b: b.authorize_json("{}")),
+            ("step_action", lambda b: b.step_action("NOOP")),
+            ("snapshot", lambda b: b.snapshot()),
+            ("trigger_preemption", lambda b: b.trigger_preemption()),
+        )
+        for case_name, raw_bytes in malicious_payloads.items():
+            for method_name, invoker in methods:
+                with self.subTest(case=case_name, method=method_name):
+                    bridge, _calls = self._make_fake_bridge(raw_bytes)
+                    try:
+                        with self.assertRaises(EtherCatTransportError):
+                            invoker(bridge)
+                    finally:
+                        bridge._handle = None
+
+    def test_authorize_json_dict_rejects_nan_serialization_without_calling_ffi(self):
+        bridge, calls = self._make_fake_bridge(b'{"ok": true}')
+        try:
+            for bad_val in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(bad_val=bad_val):
+                    with self.assertRaises(ValueError):
+                        bridge.authorize_json({"metric": bad_val})
+            self.assertEqual(calls, [])
+        finally:
+            bridge._handle = None
+
+
 if __name__ == "__main__":
     unittest.main()

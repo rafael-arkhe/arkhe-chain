@@ -6863,6 +6863,51 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     'INVALID',
   );
 
+  // Colisão NFC/NFD (escapada e literal), caractere de controle < 0x20 e UTF-8 inválido devem falhar fechado
+  assert.throws(
+    () => agi.parseStrictUsfAgiJson('{"caf\\u00e9":"FORGED","cafe\\u0301":"REAL"}'),
+    /Chave JSON duplicada proibida/,
+    'parseStrictUsfAgiJson deve rejeitar colisão NFC/NFD via escapes \\uXXXX',
+  );
+  assert.throws(
+    () => agi.parseStrictUsfAgiJson('{"caf\u00e9":"FORGED","cafe\u0301":"REAL"}'),
+    /Chave JSON duplicada proibida/,
+    'parseStrictUsfAgiJson deve rejeitar colisão NFC/NFD literal',
+  );
+  assert.throws(
+    () => agi.parseStrictUsfAgiJson('{"a":"valor\u0001invalido"}'),
+    /Caractere de controle não escapado/,
+    'parseStrictUsfAgiJson deve rejeitar caractere de controle < 0x20 não escapado',
+  );
+  assert.throws(
+    () => agi.parseStrictUsfAgiJson('{"msg":"linha1\nlinha2"}'),
+    /Caractere de controle não escapado/,
+    'parseStrictUsfAgiJson deve rejeitar quebra de linha não escapada (< 0x20)',
+  );
+  assert.throws(
+    () => agi.parseStrictUsfAgiJson(new Uint8Array([0x7b, 0xff, 0x7d])),
+    'parseStrictUsfAgiJson deve rejeitar sequência UTF-8 inválida em Uint8Array',
+  );
+  assert.throws(
+    () => agi.parseStrictUsfAgiJson('{"ok":true} trailing'),
+    /Conteúdo excedente/,
+    'parseStrictUsfAgiJson deve rejeitar conteúdo excedente após JSON',
+  );
+  const nfcCollisionEval = agi.evaluateUsfAgiTelemetryJson(
+    '{"caf\\u00e9":"FORGED","cafe\\u0301":"REAL"}',
+    '2026-12-28T03:05:00Z',
+  );
+  assert.equal(
+    nfcCollisionEval.status,
+    'INVALID',
+    'evaluateUsfAgiTelemetryJson deve rejeitar colisão NFC/NFD como INVALID',
+  );
+  assert.match(
+    nfcCollisionEval.reason_pt_br,
+    /Chave JSON duplicada/i,
+    'evaluateUsfAgiTelemetryJson deve informar motivo de chave duplicada na colisão NFC/NFD',
+  );
+
   // Violação de prova formal (sorry_count > 0 com tau VERIFIED) deve falhar fechado (INVALID)
   const badProof = makeValidAgiSnapshot({
     evaluation: {

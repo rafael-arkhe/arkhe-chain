@@ -37,7 +37,7 @@ pub const CODE_NON_OPERATOR_AUTHORITY_REQUIRED: &str = "NON_OPERATOR_AUTHORITY_R
 /// Substitui o enum de 4 estados v4.0 pelos 7 outcomes completos do protocolo v4.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum KillHookOutcomeV42 {
+pub enum KillHookOutcome {
     Committed,
     Aborted,
     Partial,
@@ -47,7 +47,7 @@ pub enum KillHookOutcomeV42 {
     Unknown,
 }
 
-impl KillHookOutcomeV42 {
+impl KillHookOutcome {
     /// Lista exaustiva dos 7 outcomes canônicos RED-ARKHE v4.2 (`R-I38`).
     pub const ALL: [Self; 7] = [
         Self::Committed,
@@ -87,7 +87,7 @@ impl KillHookOutcomeV42 {
 
 /// Origem autenticada de um relatório de outcome em W4 (`R-I39`).
 ///
-/// `KillHookOutcomeV42::Unknown` é exclusivo do `Warden`; se `Worker` tentar reportar
+/// `KillHookOutcome::Unknown` é exclusivo do `Warden`; se `Worker` tentar reportar
 /// `Unknown`, o subsistema falha fechado com [`WardenError::WorkerCannotReportUnknown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -215,7 +215,7 @@ pub struct ResetLatchOrder {
 pub struct OutcomeReportRecord {
     pub order_id: String,
     pub target_address: String,
-    pub outcome: KillHookOutcomeV42,
+    pub outcome: KillHookOutcome,
     pub origin: OutcomeOrigin,
     pub detail: String,
     pub recorded_at_unix: i64,
@@ -480,7 +480,7 @@ pub enum WardenCommand {
     RecordOutcome {
         order_id: String,
         target_address: String,
-        outcome: KillHookOutcomeV42,
+        outcome: KillHookOutcome,
         origin: OutcomeOrigin,
         detail: String,
     },
@@ -577,7 +577,7 @@ pub trait WardenService: Send + Sync {
         peer: WardenPeerCredentials,
         order_id: String,
         target_address: String,
-        outcome: KillHookOutcomeV42,
+        outcome: KillHookOutcome,
         origin: OutcomeOrigin,
         detail: String,
     ) -> Result<OutcomeReportRecord, WardenError>;
@@ -624,7 +624,7 @@ pub trait WardenClient: Send + Sync {
         &self,
         order_id: &str,
         target_address: &str,
-        outcome: KillHookOutcomeV42,
+        outcome: KillHookOutcome,
         origin: OutcomeOrigin,
         detail: &str,
     ) -> Result<OutcomeReportRecord, WardenError>;

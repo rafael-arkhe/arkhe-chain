@@ -270,8 +270,11 @@ def _normalize_address(addr: str) -> bytes:
         raise ValueError("address must be a hex string")
     raw = addr[2:] if addr.startswith(("0x", "0X")) else addr
     if not is_strict_hex(raw, expected_len=40, lowercase_only=False):
-        raise ValueError(f"EVM address must be 20 bytes (40 hex chars), got {addr!r}")
-    return bytes.fromhex(raw)
+        raise ValueError(f"EVM address must be 20 bytes (40 strict hex chars), got {addr!r}")
+    addr_bytes = bytes.fromhex(raw)
+    if len(addr_bytes) != 20:
+        raise ValueError(f"EVM address must be 20 bytes, got {len(addr_bytes)}")
+    return addr_bytes
 
 
 def _bytes32_from_str_or_hex(value: str | bytes) -> bytes:
@@ -473,20 +476,16 @@ class MetacognitiveGateSubmissionAdapter:
         if signer is not None:
             self._private_key: Ed25519PrivateKey | None = None
             raw_pubkey_hex = signer.pubkey_hex
-            if (
-                not isinstance(raw_pubkey_hex, str)
-                or not raw_pubkey_hex
-                or raw_pubkey_hex != raw_pubkey_hex.strip()
-            ):
+            if not isinstance(raw_pubkey_hex, str) or not raw_pubkey_hex:
                 raise ValueError(
                     "FAIL_CLOSED: signer deve expor pubkey_hex Ed25519 pinada de 32 bytes na inicialização"
                 )
             normalized_pubkey_hex = (
-                raw_pubkey_hex[2:] if raw_pubkey_hex.lower().startswith("0x") else raw_pubkey_hex
+                raw_pubkey_hex[2:] if raw_pubkey_hex.startswith(("0x", "0X")) else raw_pubkey_hex
             )
             if not is_strict_hex(normalized_pubkey_hex, expected_len=64, lowercase_only=False):
                 raise ValueError(
-                    "FAIL_CLOSED: signer.pubkey_hex deve ter exatamente 32 bytes (64 chars hex)"
+                    "FAIL_CLOSED: signer.pubkey_hex deve ter exatamente 32 bytes (64 chars hex estritos)"
                 )
             try:
                 pinned_pubkey = bytes.fromhex(normalized_pubkey_hex)

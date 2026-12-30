@@ -371,10 +371,11 @@ async fn mcp_rejects_duplicate_json_keys_in_json_and_sse_f01() {
         .unwrap();
 
     // Modo 9: application/json tools/call com chave "isError" duplicada
-    // Modo 10: application/json tools/list com chave "description" duplicada
+    // Modo 10: application/json tools/list com chave "description" duplicada (não deve invocar tools/call)
     // Modo 11: text/event-stream tools/call com chave "isError" duplicada
     // Modo 12: text/event-stream notificação precedente com chave duplicada
     for mode in [9, 10, 11, 12] {
+        let calls_before = s.calls.load(Ordering::SeqCst);
         s.mode.store(mode, Ordering::SeqCst);
         let err = client
             .call_tool("triage_report", json!({}))
@@ -390,6 +391,13 @@ async fn mcp_rejects_duplicate_json_keys_in_json_and_sse_f01() {
                 );
             }
             other => panic!("modo {mode}: esperado Permanent, obtido {other:?}"),
+        }
+        if mode == 10 {
+            assert_eq!(
+                s.calls.load(Ordering::SeqCst),
+                calls_before,
+                "modo 10: rejeição em tools/list não deve invocar tools/call"
+            );
         }
     }
 

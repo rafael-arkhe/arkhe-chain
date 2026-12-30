@@ -118,6 +118,99 @@ class ReleaseGovernanceContractTests(unittest.TestCase):
             msg="governance-meta-gate.yml deve permanecer fail-closed (sem continue-on-error: true).",
         )
 
+    def test_governance_meta_gate_workflow_enforces_rust_db_t_and_canonical_spec_contracts(
+        self,
+    ) -> None:
+        """Teste consumidor fail-first: exige rust_db_t_aggregator e spec canônica AACA-ASI-DB-ARCH no governance-meta-gate."""
+        workflow_path = ROOT / ".github" / "workflows" / "governance-meta-gate.yml"
+        self.assertTrue(workflow_path.is_file(), msg=f"Workflow ausente: {workflow_path}")
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+
+        # 1. Dependências Python devem instalar pyyaml e cryptography para os testes de contrato.
+        self.assertTrue(
+            any(
+                "pip install" in line and "pyyaml" in line and "cryptography" in line
+                for line in workflow_text.splitlines()
+            ),
+            msg=(
+                "governance-meta-gate.yml deve instalar pyyaml e cryptography no passo de "
+                "dependências Python do job governance-meta-gate."
+            ),
+        )
+
+        # 2. Smoke check --help deve incluir scripts/rust_db_t_aggregator.py.
+        smoke_marker = "Governance CLI smoke checks (--help)"
+        smoke_end_marker = 'python3 "$script" --help'
+        self.assertIn(smoke_marker, workflow_text)
+        self.assertIn(smoke_end_marker, workflow_text)
+        smoke_block = workflow_text[
+            workflow_text.index(smoke_marker) : workflow_text.index(smoke_end_marker)
+        ]
+        self.assertIn(
+            "scripts/rust_db_t_aggregator.py",
+            smoke_block,
+            msg="governance-meta-gate.yml deve incluir scripts/rust_db_t_aggregator.py no smoke check --help.",
+        )
+
+        # 3. Suíte de testes unitários deve executar scripts/tests/test_rust_db_t_aggregator.py.
+        self.assertIn(
+            "scripts/tests/test_rust_db_t_aggregator.py",
+            workflow_text,
+            msg="governance-meta-gate.yml deve executar scripts/tests/test_rust_db_t_aggregator.py.",
+        )
+
+        # 4. Passo fail-closed deve validar o mapeamento Rust DB-T (--validate-only).
+        self.assertIn(
+            "python3 scripts/rust_db_t_aggregator.py --validate-only",
+            workflow_text,
+            msg="governance-meta-gate.yml deve executar `python3 scripts/rust_db_t_aggregator.py --validate-only`.",
+        )
+
+        # 5. Passo fail-closed deve executar test_aaca_asi_db_arch_canonical_spec.py com PYTHONPATH=cognition/arkhe-runtime.
+        self.assertTrue(
+            any(
+                "PYTHONPATH=cognition/arkhe-runtime" in line
+                and "scripts/tests/test_aaca_asi_db_arch_canonical_spec.py" in line
+                for line in workflow_text.splitlines()
+            ),
+            msg=(
+                "governance-meta-gate.yml deve executar scripts/tests/test_aaca_asi_db_arch_canonical_spec.py "
+                "com PYTHONPATH=cognition/arkhe-runtime."
+            ),
+        )
+
+        # 6. Fail-closed: nenhuma etapa pode usar continue-on-error: true.
+        self.assertNotIn(
+            "continue-on-error: true",
+            workflow_text,
+            msg="governance-meta-gate.yml deve permanecer fail-closed (sem continue-on-error: true).",
+        )
+
+    def test_merge_compile_gate_workflow_enforces_f02_rust_verifier_tests(
+        self,
+    ) -> None:
+        """Falha se merge-compile-gate.yml omitir os testes Rust F0.2 (`aaca_f02`) ou não for fail-closed."""
+        workflow_path = ROOT / ".github" / "workflows" / "merge-compile-gate.yml"
+        self.assertTrue(workflow_path.is_file(), msg=f"Workflow ausente: {workflow_path}")
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+
+        f02_test_cmd = (
+            "cargo test --locked -p arkhe-verify-core --features f02-verifier --lib aaca_f02"
+        )
+        self.assertIn(
+            f02_test_cmd,
+            workflow_text,
+            msg=(
+                "merge-compile-gate.yml deve executar os 5 testes de paridade Rust F0.2 "
+                f"(`{f02_test_cmd}`)."
+            ),
+        )
+        self.assertNotIn(
+            "continue-on-error: true",
+            workflow_text,
+            msg="merge-compile-gate.yml deve permanecer fail-closed (sem continue-on-error: true).",
+        )
+
 
 class StaticUndefinedNamesTests(unittest.TestCase):
     def test_governance_scripts_have_zero_undefined_names(self) -> None:
@@ -260,6 +353,7 @@ class GovernanceCliSmokeTests(unittest.TestCase):
         "scripts/sync_constitutional_invariants.py",
         "scripts/check_ci_ignored_tests.py",
         "scripts/check_nist_ai_rmf_matrix.py",
+        "scripts/rust_db_t_aggregator.py",
         "tools/scripts/check_repo_hygiene.py",
     )
 
@@ -286,6 +380,7 @@ class GovernanceCliSmokeTests(unittest.TestCase):
             [sys.executable, str(ROOT / "scripts/sync_constitutional_invariants.py"), "--check"],
             [sys.executable, str(ROOT / "scripts/check_ci_ignored_tests.py")],
             [sys.executable, str(ROOT / "scripts/check_nist_ai_rmf_matrix.py")],
+            [sys.executable, str(ROOT / "scripts/rust_db_t_aggregator.py"), "--validate-only"],
             [sys.executable, str(ROOT / "tools/scripts/check_repo_hygiene.py")],
         ):
             with self.subTest(cmd=cmd[1:]):

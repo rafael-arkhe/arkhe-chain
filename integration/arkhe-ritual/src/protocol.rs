@@ -233,7 +233,7 @@ impl GateIssuer {
         )?;
         gate.authorize(verified).await?;
         let auth = Authorization {
-            id: Uuid::new_v4(),
+            id: Uuid::now_v7(),
             challenge: challenge.id,
             tenant: a.request.tenant,
             request: a.request.commitment()?,

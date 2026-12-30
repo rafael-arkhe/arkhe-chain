@@ -14,21 +14,53 @@
 //!    expõem `is_relayed = true` no snapshot e nas métricas OpenTelemetry (consumo P6),
 //!    nunca mascarando tráfego roteado via relay como conexão direta.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroU32;
 use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arkhe_core::Zeroizing;
+use arkhe_p2p_guard::P2pGuardPolicy;
 use libp2p_core::multiaddr::multihash::Multihash;
 use libp2p_core::multiaddr::Protocol;
 use libp2p_core::Multiaddr;
 use libp2p_identity::PeerId;
+use libp2p_relay as relay;
 use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+/// Duração máxima de cada circuito `Circuit Relay v2` servido pelo `omninode` (em segundos).
+pub const DEFAULT_RELAY_MAX_CIRCUIT_DURATION_SECS: u64 = 120;
+
+/// Limite mínimo de bytes por circuito `Circuit Relay v2` (4 MiB, alinhado a `MAX_REQUEST_BYTES`).
+pub const DEFAULT_RELAY_MAX_CIRCUIT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Constrói a configuração do servidor `Circuit Relay v2` (`libp2p-relay`) herdando
+/// quotas diretamente da política [`P2pGuardPolicy`] de `arkhe-p2p-guard`.
+pub fn relay_server_config_from_guard(policy: &P2pGuardPolicy) -> relay::Config {
+    let max_reservations = (policy.max_established_incoming.max(1)) as usize;
+    let max_reservations_per_peer = (policy.max_established_per_peer.max(1)) as usize;
+    let max_circuits = (policy.max_established_total.max(1)) as usize;
+    let max_circuits_per_peer = (policy.max_established_per_peer.max(1)) as usize;
+    let per_peer_rate =
+        NonZeroU32::new(policy.rate_limit_capacity.clamp(1, 1024)).unwrap_or(NonZeroU32::MIN);
+
+    relay::Config {
+        max_reservations,
+        max_reservations_per_peer,
+        max_circuits,
+        max_circuits_per_peer,
+        max_circuit_duration: Duration::from_secs(DEFAULT_RELAY_MAX_CIRCUIT_DURATION_SECS),
+        max_circuit_bytes: DEFAULT_RELAY_MAX_CIRCUIT_BYTES,
+        ..relay::Config::default()
+    }
+    .reservation_rate_per_peer(per_peer_rate, Duration::from_secs(60))
+    .circuit_src_per_peer(per_peer_rate, Duration::from_secs(60))
+}
 
 /// Código multicodec SHA-256 (`0x12`) conforme tabela multihash usada em `/certhash/...`.
 pub const MULTIHASH_SHA2_256_CODE: u64 = 0x12;
@@ -40,15 +72,17 @@ pub const MAX_WEBTRANSPORT_CERT_VALIDITY_SECS: u64 = 14 * 24 * 60 * 60;
 /// Validade padrão adotada pelo `omninode` para certificados Ed25519 rotacionáveis (10 dias).
 pub const DEFAULT_WEBTRANSPORT_CERT_VALIDITY_SECS: u64 = 10 * 24 * 60 * 60;
 
-/// Rota efetiva de transporte negociada ou solicitada no `omninode`.
+/// Rota canônica de transporte negociada ou solicitada no `omninode` (fonte única P2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportRoute {
     /// Conexão direta browser/nó via `WebTransport` (QUIC + HTTP/3 + TLS 1.3 + `certhash` Ed25519).
     DirectWebTransport,
+    /// Conexão direta browser/nó via `WebRTC` por sidecar experimental isolado (`/webrtc-direct/certhash/...`).
+    DirectWebRtc,
     /// Conexão direta nó-a-nó via TCP + Noise + Yamux.
     DirectTcpNoise,
-    /// Conexão roteada via `Circuit Relay v2` autenticado (`/p2p-circuit` + Noise + Yamux).
+    /// Conexão roteada via `Circuit Relay v2` autenticado (`/p2p/<relay>/p2p-circuit/p2p/<destino>` + Noise + Yamux).
     RelayedCircuitV2,
     /// Transporte sem cifragem/autenticação (sempre bloqueado em modo fail-closed).
     Plaintext,
@@ -67,10 +101,13 @@ impl TransportRoute {
         matches!(self, Self::RelayedCircuitV2)
     }
 
-    /// Retorna `true` quando a rota é compatível com clientes de navegador na Onda 1.
+    /// Retorna `true` quando a rota é compatível com clientes de navegador.
     #[must_use]
     pub const fn is_browser_compatible(self) -> bool {
-        matches!(self, Self::DirectWebTransport | Self::RelayedCircuitV2)
+        matches!(
+            self,
+            Self::DirectWebTransport | Self::DirectWebRtc | Self::RelayedCircuitV2
+        )
     }
 
     /// Rótulo estável para métricas OpenTelemetry, logs estruturados e telemetria P6.
@@ -78,6 +115,7 @@ impl TransportRoute {
     pub const fn as_label(self) -> &'static str {
         match self {
             Self::DirectWebTransport => "direct_webtransport",
+            Self::DirectWebRtc => "direct_webrtc",
             Self::DirectTcpNoise => "direct_tcp_noise",
             Self::RelayedCircuitV2 => "relayed_circuit_v2",
             Self::Plaintext => "plaintext",
@@ -97,6 +135,8 @@ impl TransportRoute {
 
         let mut has_circuit = false;
         let mut has_webtransport = false;
+        let mut has_webrtc_direct = false;
+        let mut has_webrtc = false;
         let mut has_quic_v1 = false;
         let mut has_certhash = false;
         let mut has_tcp = false;
@@ -106,6 +146,8 @@ impl TransportRoute {
             match proto {
                 Protocol::P2pCircuit => has_circuit = true,
                 Protocol::WebTransport => has_webtransport = true,
+                Protocol::WebRTCDirect => has_webrtc_direct = true,
+                Protocol::WebRTC => has_webrtc = true,
                 Protocol::QuicV1 => has_quic_v1 = true,
                 Protocol::Certhash(_) => has_certhash = true,
                 Protocol::Tcp(_) => has_tcp = true,
@@ -123,6 +165,9 @@ impl TransportRoute {
         if has_webtransport && has_quic_v1 && has_certhash {
             return Self::DirectWebTransport;
         }
+        if (has_webrtc_direct && has_certhash) || has_webrtc {
+            return Self::DirectWebRtc;
+        }
         if has_tcp && !has_webtransport {
             return Self::DirectTcpNoise;
         }
@@ -130,9 +175,44 @@ impl TransportRoute {
     }
 }
 
+/// Estado de alcançabilidade NAT observado pelo `AutoNAT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NatReachability {
+    /// Alcançabilidade ainda não confirmada por sondas `AutoNAT`.
+    Unknown,
+    /// Nó diretamente alcançável em endereço público.
+    Public,
+    /// Nó atrás de NAT/firewall privado, exigindo relay autenticado ou upgrade via `DCUtR`.
+    Private,
+}
+
+/// Modo explícito de NAT/relay registrado para uma conexão sem *spoofing*.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NatRelayMode {
+    /// Alcançabilidade direta pública confirmada sem relay.
+    PublicDirect,
+    /// Tráfego explicitamente roteado via `Circuit Relay v2` autenticado pelo par `relay_peer`.
+    PrivateRelayed { relay_peer: String },
+    /// Conexão promovida de relay para rota direta via `DCUtR` (*hole punching*).
+    DirectUpgradedViaDcutr,
+}
+
+/// Registro auditável e anti-*spoofing* da rota ativa e do modo NAT/relay de uma conexão.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplicitNatRelayRecord {
+    pub route: TransportRoute,
+    pub nat_reachability: NatReachability,
+    pub mode: NatRelayMode,
+    pub observed_addr: String,
+    pub relay_peer: Option<String>,
+}
+
 /// Erros fail-closed emitidos pela política anti-downgrade e pelo contrato de transporte P2.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum TransportSecurityError {
+    #[error("política de transporte P2 inválida (fail-closed): {reason}")]
+    InvalidPolicy { reason: String },
+
     #[error("fallback para transporte plaintext bloqueado (fail-closed): {reason}")]
     PlaintextFallbackForbidden { reason: String },
 
@@ -143,7 +223,18 @@ pub enum TransportSecurityError {
         reason: String,
     },
 
-    #[error("multiaddr WebTransport sem certhash SHA-256 obrigatório (fail-closed): {addr}")]
+    #[error("downgrade silencioso de transporte rejeitado (fail-closed): {from:?} -> {to:?}")]
+    SilentDowngradeRejected {
+        from: TransportRoute,
+        to: TransportRoute,
+    },
+
+    #[error("rota de transporte fora da ordem declarada na política (fail-closed): {route:?}")]
+    RouteNotAllowed { route: TransportRoute },
+
+    #[error(
+        "multiaddr WebTransport/WebRTC sem certhash SHA-256 obrigatório (fail-closed): {addr}"
+    )]
     MissingCerthash { addr: String },
 
     #[error(
@@ -154,6 +245,11 @@ pub enum TransportSecurityError {
     #[error("Circuit Relay v2 recusado sem autenticação de peer (fail-closed): {peer_id}")]
     RelayAuthenticationRequired { peer_id: String },
 
+    #[error(
+        "Circuit Relay v2 sem autenticação mútua de PeerId rejeitado (fail-closed): {address}"
+    )]
+    UnauthenticatedCircuitRelayRejected { address: String },
+
     #[error("fallback para Circuit Relay v2 desabilitado pela política de transporte")]
     RelayedFallbackDisabled,
 
@@ -162,8 +258,61 @@ pub enum TransportSecurityError {
     )]
     CertificateValidityExceeded { validity_secs: u64, max_secs: u64 },
 
+    #[error("tentativa de spoofing de modo NAT/relay rejeitada (fail-closed): rota alegada {claimed_route:?} incompatível com endereço observado '{observed_addr}'")]
+    NatRelaySpoofingRejected {
+        claimed_route: TransportRoute,
+        observed_addr: String,
+    },
+
+    #[error("nenhum transporte suportado encontrado no endereço: {address}")]
+    TransportNotSupported { address: String },
+
     #[error("recurso '{feature}' programado para a Onda 2 de P2 (WebRTC + STUN/TURN + DCUtR)")]
     Wave2NotEnabled { feature: &'static str },
+}
+
+/// Trait canônico único de política de transporte e anti-downgrade P2 (`I-05`, `P2P-AC09..AC12`).
+pub trait P2TransportPolicy: Send + Sync {
+    /// Ordem declarada de preferência de transporte (índice 0 = rota mais forte).
+    fn declared_fallback_order(&self) -> &[TransportRoute];
+
+    /// Indica se downgrade silencioso é permitido (políticas válidas devem retornar `false`).
+    fn allow_silent_downgrade(&self) -> bool;
+
+    /// Valida invariantes estruturais da política (fail-closed).
+    fn validate_policy(&self) -> Result<(), TransportSecurityError>;
+
+    /// Valida se `route` é permitida pela política anti-downgrade (fail-closed).
+    fn validate_route(&self, route: TransportRoute) -> Result<(), TransportSecurityError>;
+
+    /// Classifica um `Multiaddr` em [`TransportRoute`] rejeitando plaintext e relays sem autenticação mútua.
+    fn classify_dial_multiaddr(
+        &self,
+        addr: &Multiaddr,
+    ) -> Result<TransportRoute, TransportSecurityError>;
+
+    /// Valida um `Multiaddr` de discagem exigindo autenticação, `/certhash/...` e adesão à ordem declarada.
+    fn validate_dial_addr(
+        &self,
+        addr: &Multiaddr,
+    ) -> Result<TransportRoute, TransportSecurityError>;
+
+    /// Valida transição de rota entre `current` e `candidate`, bloqueando plaintext e downgrade silencioso.
+    fn validate_route_transition(
+        &self,
+        current: TransportRoute,
+        candidate: TransportRoute,
+        explicit_fallback_authorized: bool,
+    ) -> Result<(), TransportSecurityError>;
+
+    /// Registra o modo NAT/relay explícito validando coerência contra o endereço observado (anti-*spoofing*).
+    fn verify_nat_relay_mode(
+        &self,
+        claimed_route: TransportRoute,
+        observed_addr: &Multiaddr,
+        nat_reachability: NatReachability,
+        upgraded_via_dcutr: bool,
+    ) -> Result<ExplicitNatRelayRecord, TransportSecurityError>;
 }
 
 /// Política anti-downgrade fail-closed aplicada a todas as rotas do `omninode`.
@@ -172,9 +321,13 @@ pub enum TransportSecurityError {
 /// qualquer tentativa de fallback ou negociação em texto claro é sempre recusada.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransportAntiDowngradePolicy {
+    /// Ordem declarada de preferência de transporte (índice 0 = rota mais forte).
+    pub declared_order: Vec<TransportRoute>,
     /// Permite fallback explícito e autenticado para [`TransportRoute::RelayedCircuitV2`].
     pub allow_relayed_fallback: bool,
-    /// Exige presença de `/certhash/<sha256>` em rotas `WebTransport`.
+    /// Permite downgrade silencioso (invariante fail-closed exige `false`).
+    pub allow_silent_downgrade: bool,
+    /// Exige presença de `/certhash/<sha256>` em rotas `WebTransport` e `WebRTC-Direct`.
     pub require_certhash_for_webtransport: bool,
     /// Exige autenticação de peer (Noise + `PeerAdmissionPolicy`) em conexões `Circuit Relay v2`.
     pub require_authenticated_relay: bool,
@@ -189,13 +342,38 @@ impl Default for TransportAntiDowngradePolicy {
 }
 
 impl TransportAntiDowngradePolicy {
-    /// Política estrita padrão da Onda 1: plaintext sempre bloqueado, `certhash`
-    /// obrigatório para `WebTransport` e `Circuit Relay v2` autenticado permitido com
-    /// telemetria honesta.
+    /// Política estrita padrão: plaintext sempre bloqueado, `certhash` obrigatório para
+    /// `WebTransport`/`WebRTC-Direct`, sem downgrade silencioso e `Circuit Relay v2`
+    /// autenticado permitido com telemetria honesta.
     #[must_use]
-    pub const fn strict() -> Self {
+    pub fn strict() -> Self {
         Self {
+            declared_order: vec![
+                TransportRoute::DirectWebTransport,
+                TransportRoute::DirectWebRtc,
+                TransportRoute::DirectTcpNoise,
+                TransportRoute::RelayedCircuitV2,
+            ],
             allow_relayed_fallback: true,
+            allow_silent_downgrade: false,
+            require_certhash_for_webtransport: true,
+            require_authenticated_relay: true,
+            max_cert_validity_secs: DEFAULT_WEBTRANSPORT_CERT_VALIDITY_SECS,
+        }
+    }
+
+    /// Política estrita para rotas browser-compatíveis:
+    /// `DirectWebTransport > DirectWebRtc > RelayedCircuitV2`.
+    #[must_use]
+    pub fn browser_strict() -> Self {
+        Self {
+            declared_order: vec![
+                TransportRoute::DirectWebTransport,
+                TransportRoute::DirectWebRtc,
+                TransportRoute::RelayedCircuitV2,
+            ],
+            allow_relayed_fallback: true,
+            allow_silent_downgrade: false,
             require_certhash_for_webtransport: true,
             require_authenticated_relay: true,
             max_cert_validity_secs: DEFAULT_WEBTRANSPORT_CERT_VALIDITY_SECS,
@@ -204,12 +382,83 @@ impl TransportAntiDowngradePolicy {
 
     /// Política que bloqueia inclusive fallback para relay (somente rotas diretas cifradas).
     #[must_use]
-    pub const fn direct_only() -> Self {
+    pub fn direct_only() -> Self {
         Self {
+            declared_order: vec![
+                TransportRoute::DirectWebTransport,
+                TransportRoute::DirectWebRtc,
+                TransportRoute::DirectTcpNoise,
+            ],
             allow_relayed_fallback: false,
+            allow_silent_downgrade: false,
             require_certhash_for_webtransport: true,
             require_authenticated_relay: true,
             max_cert_validity_secs: DEFAULT_WEBTRANSPORT_CERT_VALIDITY_SECS,
+        }
+    }
+
+    /// Cria uma política com ordem declarada customizada (validada em modo fail-closed).
+    pub fn with_declared_order(
+        declared_order: Vec<TransportRoute>,
+    ) -> Result<Self, TransportSecurityError> {
+        let allow_relayed_fallback = declared_order.contains(&TransportRoute::RelayedCircuitV2);
+        let policy = Self {
+            declared_order,
+            allow_relayed_fallback,
+            allow_silent_downgrade: false,
+            require_certhash_for_webtransport: true,
+            require_authenticated_relay: true,
+            max_cert_validity_secs: DEFAULT_WEBTRANSPORT_CERT_VALIDITY_SECS,
+        };
+        policy.validate_policy()?;
+        Ok(policy)
+    }
+
+    /// Extrai o `PeerId` do nó relay quando o `Multiaddr` contém `/p2p/<relay>/p2p-circuit`.
+    #[must_use]
+    pub fn extract_relay_peer(addr: &Multiaddr) -> Option<PeerId> {
+        let mut last_peer: Option<PeerId> = None;
+        for proto in addr.iter() {
+            match proto {
+                Protocol::P2p(peer) => last_peer = Some(peer),
+                Protocol::P2pCircuit => return last_peer,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn contains_plaintext_protocol(addr: &Multiaddr) -> bool {
+        addr.iter()
+            .any(|proto| matches!(proto, Protocol::Ws(_) | Protocol::Http))
+    }
+
+    fn has_certhash(addr: &Multiaddr) -> bool {
+        addr.iter()
+            .any(|proto| matches!(proto, Protocol::Certhash(_)))
+    }
+
+    fn validate_circuit_relay_auth(addr: &Multiaddr) -> Result<PeerId, TransportSecurityError> {
+        let mut seen_circuit = false;
+        let mut relay_peer: Option<PeerId> = None;
+        let mut target_peer: Option<PeerId> = None;
+
+        for proto in addr.iter() {
+            match proto {
+                Protocol::P2p(peer) if !seen_circuit => relay_peer = Some(peer),
+                Protocol::P2pCircuit => seen_circuit = true,
+                Protocol::P2p(peer) if seen_circuit => target_peer = Some(peer),
+                _ => {}
+            }
+        }
+
+        match (seen_circuit, relay_peer, target_peer) {
+            (true, Some(relay), Some(_target)) => Ok(relay),
+            _ => Err(
+                TransportSecurityError::UnauthenticatedCircuitRelayRejected {
+                    address: addr.to_string(),
+                },
+            ),
         }
     }
 
@@ -223,12 +472,13 @@ impl TransportAntiDowngradePolicy {
                 Err(TransportSecurityError::RelayedFallbackDisabled)
             }
             TransportRoute::DirectWebTransport
+            | TransportRoute::DirectWebRtc
             | TransportRoute::DirectTcpNoise
             | TransportRoute::RelayedCircuitV2 => Ok(()),
         }
     }
 
-    /// Valida transição ou fallback entre uma rota `current` e uma rota `candidate`.
+    /// Valida transição ou fallback explícito entre uma rota `current` e uma rota `candidate`.
     ///
     /// Bloqueia qualquer rebaixamento para [`TransportRoute::Plaintext`] e rejeita
     /// transição para relay caso `allow_relayed_fallback == false`.
@@ -308,6 +558,227 @@ impl TransportAntiDowngradePolicy {
             });
         }
         Ok(())
+    }
+}
+
+impl P2TransportPolicy for TransportAntiDowngradePolicy {
+    fn declared_fallback_order(&self) -> &[TransportRoute] {
+        &self.declared_order
+    }
+
+    fn allow_silent_downgrade(&self) -> bool {
+        self.allow_silent_downgrade
+    }
+
+    fn validate_policy(&self) -> Result<(), TransportSecurityError> {
+        if self.declared_order.is_empty() {
+            return Err(TransportSecurityError::InvalidPolicy {
+                reason: "ordem declarada de rotas P2 não pode ser vazia".to_string(),
+            });
+        }
+        if self.allow_silent_downgrade {
+            return Err(TransportSecurityError::InvalidPolicy {
+                reason: "downgrade silencioso não pode ser habilitado".to_string(),
+            });
+        }
+        let mut seen = HashSet::new();
+        for &route in &self.declared_order {
+            if matches!(route, TransportRoute::Plaintext) {
+                return Err(TransportSecurityError::PlaintextFallbackForbidden {
+                    reason: "Plaintext não pode constar na ordem declarada de rotas".to_string(),
+                });
+            }
+            if !seen.insert(route) {
+                return Err(TransportSecurityError::InvalidPolicy {
+                    reason: format!("rota duplicada na ordem declarada: {route:?}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_route(&self, route: TransportRoute) -> Result<(), TransportSecurityError> {
+        TransportAntiDowngradePolicy::validate_route(self, route)
+    }
+
+    fn classify_dial_multiaddr(
+        &self,
+        addr: &Multiaddr,
+    ) -> Result<TransportRoute, TransportSecurityError> {
+        self.validate_policy()?;
+
+        if Self::contains_plaintext_protocol(addr) {
+            return Err(TransportSecurityError::PlaintextFallbackForbidden {
+                reason: format!("transporte em plaintext rejeitado (fail-closed): {addr}"),
+            });
+        }
+
+        let has_circuit = addr
+            .iter()
+            .any(|proto| matches!(proto, Protocol::P2pCircuit));
+        if has_circuit {
+            Self::validate_circuit_relay_auth(addr)?;
+            return Ok(TransportRoute::RelayedCircuitV2);
+        }
+
+        let has_webtransport = addr
+            .iter()
+            .any(|proto| matches!(proto, Protocol::WebTransport));
+        let has_quic_v1 = addr.iter().any(|proto| matches!(proto, Protocol::QuicV1));
+        if has_webtransport {
+            if !has_quic_v1 {
+                return Err(TransportSecurityError::TransportNotSupported {
+                    address: addr.to_string(),
+                });
+            }
+            if self.require_certhash_for_webtransport && !Self::has_certhash(addr) {
+                return Err(TransportSecurityError::MissingCerthash {
+                    addr: addr.to_string(),
+                });
+            }
+            return Ok(TransportRoute::DirectWebTransport);
+        }
+
+        let has_webrtc_direct = addr
+            .iter()
+            .any(|proto| matches!(proto, Protocol::WebRTCDirect));
+        let has_webrtc = addr.iter().any(|proto| matches!(proto, Protocol::WebRTC));
+        if has_webrtc_direct {
+            if self.require_certhash_for_webtransport && !Self::has_certhash(addr) {
+                return Err(TransportSecurityError::MissingCerthash {
+                    addr: addr.to_string(),
+                });
+            }
+            return Ok(TransportRoute::DirectWebRtc);
+        }
+        if has_webrtc {
+            return Ok(TransportRoute::DirectWebRtc);
+        }
+
+        if has_quic_v1 && Self::has_certhash(addr) {
+            return Ok(TransportRoute::DirectWebTransport);
+        }
+
+        Err(TransportSecurityError::TransportNotSupported {
+            address: addr.to_string(),
+        })
+    }
+
+    fn validate_dial_addr(
+        &self,
+        addr: &Multiaddr,
+    ) -> Result<TransportRoute, TransportSecurityError> {
+        let route = self.classify_dial_multiaddr(addr)?;
+        self.validate_route(route)?;
+        if !self.declared_order.contains(&route) {
+            return Err(TransportSecurityError::RouteNotAllowed { route });
+        }
+        Ok(route)
+    }
+
+    fn validate_route_transition(
+        &self,
+        current: TransportRoute,
+        candidate: TransportRoute,
+        explicit_fallback_authorized: bool,
+    ) -> Result<(), TransportSecurityError> {
+        self.validate_policy()?;
+
+        if matches!(candidate, TransportRoute::Plaintext) {
+            return Err(TransportSecurityError::DowngradeForbidden {
+                from: current,
+                to: candidate,
+                reason: "downgrade para transporte plaintext é proibido (fail-closed)".to_string(),
+            });
+        }
+        self.validate_route(candidate)?;
+
+        let current_rank = self
+            .declared_order
+            .iter()
+            .position(|&r| r == current)
+            .ok_or(TransportSecurityError::RouteNotAllowed { route: current })?;
+        let candidate_rank = self
+            .declared_order
+            .iter()
+            .position(|&r| r == candidate)
+            .ok_or(TransportSecurityError::RouteNotAllowed { route: candidate })?;
+
+        if candidate_rank > current_rank && !explicit_fallback_authorized {
+            return Err(TransportSecurityError::SilentDowngradeRejected {
+                from: current,
+                to: candidate,
+            });
+        }
+        Ok(())
+    }
+
+    fn verify_nat_relay_mode(
+        &self,
+        claimed_route: TransportRoute,
+        observed_addr: &Multiaddr,
+        nat_reachability: NatReachability,
+        upgraded_via_dcutr: bool,
+    ) -> Result<ExplicitNatRelayRecord, TransportSecurityError> {
+        let observed_route = self.validate_dial_addr(observed_addr)?;
+        if claimed_route != observed_route {
+            return Err(TransportSecurityError::NatRelaySpoofingRejected {
+                claimed_route,
+                observed_addr: observed_addr.to_string(),
+            });
+        }
+
+        let relay_peer = Self::extract_relay_peer(observed_addr).map(|peer| peer.to_string());
+        let mode = match observed_route {
+            TransportRoute::RelayedCircuitV2 => {
+                let Some(relay) = relay_peer.clone() else {
+                    return Err(
+                        TransportSecurityError::UnauthenticatedCircuitRelayRejected {
+                            address: observed_addr.to_string(),
+                        },
+                    );
+                };
+                NatRelayMode::PrivateRelayed { relay_peer: relay }
+            }
+            TransportRoute::DirectWebTransport
+            | TransportRoute::DirectWebRtc
+            | TransportRoute::DirectTcpNoise => {
+                if relay_peer.is_some() {
+                    return Err(TransportSecurityError::NatRelaySpoofingRejected {
+                        claimed_route,
+                        observed_addr: observed_addr.to_string(),
+                    });
+                }
+                match nat_reachability {
+                    NatReachability::Private if upgraded_via_dcutr => {
+                        NatRelayMode::DirectUpgradedViaDcutr
+                    }
+                    NatReachability::Private => {
+                        return Err(TransportSecurityError::NatRelaySpoofingRejected {
+                            claimed_route,
+                            observed_addr: observed_addr.to_string(),
+                        });
+                    }
+                    NatReachability::Public | NatReachability::Unknown => {
+                        NatRelayMode::PublicDirect
+                    }
+                }
+            }
+            TransportRoute::Plaintext => {
+                return Err(TransportSecurityError::PlaintextFallbackForbidden {
+                    reason: "Plaintext não pode ser registrado em ExplicitNatRelayRecord"
+                        .to_string(),
+                });
+            }
+        };
+
+        Ok(ExplicitNatRelayRecord {
+            route: observed_route,
+            nat_reachability,
+            mode,
+            observed_addr: observed_addr.to_string(),
+            relay_peer,
+        })
     }
 }
 
@@ -594,7 +1065,7 @@ impl ActiveRouteTracker {
                     guard.direct_webtransport_connections =
                         guard.direct_webtransport_connections.saturating_add(1);
                 }
-                TransportRoute::DirectTcpNoise => {
+                TransportRoute::DirectWebRtc | TransportRoute::DirectTcpNoise => {
                     guard.direct_tcp_noise_connections =
                         guard.direct_tcp_noise_connections.saturating_add(1);
                 }
@@ -695,6 +1166,132 @@ impl ActiveRouteTracker {
             active_peer_routes: guard.active_peer_routes.clone(),
             wave_status: TransportWaveStatus::default(),
         }
+    }
+}
+
+/// Status canônico de qualificação do sidecar experimental de ponte WebRTC.
+///
+/// Mantido explicitamente como `NOT_PRODUCTION_QUALIFIED` até a correção upstream
+/// da cadeia transitiva `webrtc-dtls` -> `p256`/`p384` -> `crypto-bigint 0.5.5` (`RUSTSEC-2026-0387`).
+pub const WEBRTC_BRIDGE_QUALIFICATION_STATUS: &str = "NOT_PRODUCTION_QUALIFIED";
+
+/// Qualificação operacional do sidecar opcional de ponte WebRTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WebRtcBridgeQualification {
+    /// Ponte experimental isolada fora do workspace raiz; proibida para produção
+    /// enquanto persistir `RUSTSEC-2026-0387` na pilha `webrtc-dtls`.
+    NotProductionQualified,
+}
+
+impl WebRtcBridgeQualification {
+    /// Retorna a etiqueta normativa canônica (`NOT_PRODUCTION_QUALIFIED`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotProductionQualified => WEBRTC_BRIDGE_QUALIFICATION_STATUS,
+        }
+    }
+}
+
+/// Descritor de fronteira IPC exposto por um sidecar opcional de ponte WebRTC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebRtcBridgeEndpoint {
+    /// Endereço IPC local (ex.: socket Unix ou loopback restrito) entre `omninode-service` e o sidecar.
+    pub ipc_endpoint: String,
+    /// `Multiaddr` WebRTC anunciado pelo sidecar (`/webrtc-direct/certhash/...`).
+    pub advertised_multiaddr: String,
+    /// Qualificação explícita do sidecar (`NOT_PRODUCTION_QUALIFIED`).
+    pub qualification: WebRtcBridgeQualification,
+}
+
+/// Requisição IPC delimitada encaminhada do `omninode-service` ao sidecar WebRTC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebRtcBridgeForwardRequest {
+    pub remote_peer_id: String,
+    pub remote_multiaddr: String,
+    pub payload_cbor: Vec<u8>,
+}
+
+/// Resposta IPC retornada pelo sidecar WebRTC ao `omninode-service`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebRtcBridgeForwardResponse {
+    pub payload_cbor: Vec<u8>,
+}
+
+/// Erros fail-closed da fronteira IPC com o sidecar experimental de ponte WebRTC.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub enum WebRtcBridgeError {
+    #[error("sidecar experimental de ponte WebRTC indisponível (fail-closed): {reason}")]
+    SidecarUnavailable { reason: String },
+
+    #[error("ponte WebRTC não qualificada para produção ({status}): {reason}")]
+    NotProductionQualified { status: String, reason: String },
+
+    #[error("endereço WebRTC inválido na fronteira IPC do sidecar: {address}")]
+    InvalidMultiaddr { address: String },
+
+    #[error("falha de transporte IPC na ponte WebRTC: {reason}")]
+    IpcTransportFailed { reason: String },
+}
+
+/// Contrato de fronteira (trait/IPC) entre `omninode-service` e um sidecar opcional de ponte WebRTC.
+///
+/// Mantém o núcleo do workspace independente de `libp2p-webrtc`, permitindo acoplar o sidecar
+/// isolado em `p2p/experimental/webrtc-bridge/` somente em ambientes explicitamente autorizados.
+pub trait WebRtcBridgeSidecar: Send + Sync {
+    /// Retorna o endpoint IPC e o `Multiaddr` anunciado pelo sidecar, ou falha fechado se ausente.
+    fn endpoint(&self) -> Result<WebRtcBridgeEndpoint, WebRtcBridgeError>;
+
+    /// Retorna a qualificação operacional do sidecar (`NOT_PRODUCTION_QUALIFIED`).
+    fn qualification(&self) -> WebRtcBridgeQualification {
+        WebRtcBridgeQualification::NotProductionQualified
+    }
+
+    /// Valida que `addr` é uma rota `DirectWebRtc` autorizada por `policy` antes de encaminhar ao sidecar.
+    fn validate_webrtc_dial(
+        &self,
+        addr: &Multiaddr,
+        policy: &dyn P2TransportPolicy,
+    ) -> Result<TransportRoute, TransportSecurityError> {
+        let route = policy.validate_dial_addr(addr)?;
+        if route != TransportRoute::DirectWebRtc {
+            return Err(TransportSecurityError::TransportNotSupported {
+                address: addr.to_string(),
+            });
+        }
+        Ok(route)
+    }
+
+    /// Encaminha um frame CBOR RPC pelo canal IPC do sidecar WebRTC.
+    fn forward_cbor_rpc(
+        &self,
+        request: WebRtcBridgeForwardRequest,
+    ) -> Result<WebRtcBridgeForwardResponse, WebRtcBridgeError>;
+}
+
+/// Implementação padrão fail-closed usada no núcleo do `omninode-service` quando o sidecar
+/// experimental `p2p/experimental/webrtc-bridge` não está anexado.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DisabledWebRtcBridgeSidecar;
+
+impl WebRtcBridgeSidecar for DisabledWebRtcBridgeSidecar {
+    fn endpoint(&self) -> Result<WebRtcBridgeEndpoint, WebRtcBridgeError> {
+        Err(WebRtcBridgeError::SidecarUnavailable {
+            reason: format!(
+                "suporte WebRTC isolado em p2p/experimental/webrtc-bridge ({WEBRTC_BRIDGE_QUALIFICATION_STATUS}; RUSTSEC-2026-0387)"
+            ),
+        })
+    }
+
+    fn forward_cbor_rpc(
+        &self,
+        _request: WebRtcBridgeForwardRequest,
+    ) -> Result<WebRtcBridgeForwardResponse, WebRtcBridgeError> {
+        Err(WebRtcBridgeError::SidecarUnavailable {
+            reason: format!(
+                "encaminhamento RPC WebRTC indisponível sem sidecar isolado ({WEBRTC_BRIDGE_QUALIFICATION_STATUS})"
+            ),
+        })
     }
 }
 
@@ -845,5 +1442,54 @@ mod tests {
         let snap4 = tracker.snapshot();
         assert_eq!(snap4.rejected_plaintext_attempts, 1);
         assert_ne!(snap4.active_route, Some(TransportRoute::Plaintext));
+    }
+
+    #[test]
+    fn disabled_webrtc_bridge_sidecar_fails_closed_and_marks_not_production_qualified() {
+        const SAMPLE_CERTHASH: &str = "uEiCrq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urqw";
+        let sidecar = DisabledWebRtcBridgeSidecar;
+        let policy = TransportAntiDowngradePolicy::browser_strict();
+        let target = Keypair::generate_ed25519().public().to_peer_id();
+
+        assert_eq!(
+            sidecar.qualification(),
+            WebRtcBridgeQualification::NotProductionQualified
+        );
+        assert_eq!(
+            sidecar.qualification().as_str(),
+            WEBRTC_BRIDGE_QUALIFICATION_STATUS
+        );
+        assert!(matches!(
+            sidecar.endpoint(),
+            Err(WebRtcBridgeError::SidecarUnavailable { .. })
+        ));
+        assert!(matches!(
+            sidecar.forward_cbor_rpc(WebRtcBridgeForwardRequest {
+                remote_peer_id: target.to_string(),
+                remote_multiaddr: format!(
+                    "/ip4/127.0.0.1/udp/4002/webrtc-direct/certhash/{SAMPLE_CERTHASH}/p2p/{target}"
+                ),
+                payload_cbor: vec![0xa0],
+            }),
+            Err(WebRtcBridgeError::SidecarUnavailable { .. })
+        ));
+
+        let webrtc_addr: Multiaddr = format!(
+            "/ip4/127.0.0.1/udp/4002/webrtc-direct/certhash/{SAMPLE_CERTHASH}/p2p/{target}"
+        )
+        .parse()
+        .expect("multiaddr WebRTC válido");
+        assert_eq!(
+            sidecar.validate_webrtc_dial(&webrtc_addr, &policy).unwrap(),
+            TransportRoute::DirectWebRtc
+        );
+
+        let plaintext_ws: Multiaddr = format!("/ip4/127.0.0.1/tcp/8080/ws/p2p/{target}")
+            .parse()
+            .expect("multiaddr ws válido");
+        assert!(matches!(
+            sidecar.validate_webrtc_dial(&plaintext_ws, &policy),
+            Err(TransportSecurityError::PlaintextFallbackForbidden { .. })
+        ));
     }
 }

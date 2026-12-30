@@ -110,10 +110,11 @@ impl OverlayDaemonKind {
 }
 
 /// Modo de privacidade de rede do Plano P3 (`P2P-AC13`, `P2P-AC14`, `P2P-AC15`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrivacyMode {
     /// Modo padrão clearnet: **explicitamente marcado como IP visível ao peer e STUN/TURN**.
+    #[default]
     Standard,
     /// Modo privado via gateway dedicado Tor `.onion` v3 (sem fallback para clearnet).
     TorOnion,
@@ -141,12 +142,52 @@ impl PrivacyMode {
         matches!(self, Self::TorOnion | Self::WireGuard)
     }
 
+    /// Indica se o modo exige gateway/sidecar Tor saudável (`P2P-AC13`/`P2P-AC14`).
+    pub const fn requires_tor(&self) -> bool {
+        matches!(self, Self::TorOnion)
+    }
+
+    /// Indica se o modo exige gateway/túnel WireGuard ativo (`P2P-AC15`).
+    pub const fn requires_wireguard(&self) -> bool {
+        matches!(self, Self::WireGuard)
+    }
+
+    /// Indica se a discagem clearnet direta é permitida (apenas em `PrivacyMode::Standard`).
+    pub const fn allows_direct_clearnet(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
+
     /// Retorna o aviso normativo de exposição/proteção de IP correspondente ao modo.
     pub const fn ip_disclosure_notice(&self) -> &'static str {
         match self {
             Self::Standard => STANDARD_IP_EXPOSURE_NOTICE,
             Self::TorOnion => TOR_ONION_PRIVACY_NOTICE,
             Self::WireGuard => WIREGUARD_PRIVACY_NOTICE,
+        }
+    }
+}
+
+impl std::fmt::Display for PrivacyMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for PrivacyMode {
+    type Err = PrivacyOverlayError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "standard" => Ok(Self::Standard),
+            "tor" | "tor_onion" | "tor-onion" | "tor_required" | "tor-required" | "tor_only"
+            | "tor-only" => Ok(Self::TorOnion),
+            "wireguard" | "wg" | "wireguard_required" | "wireguard-required" | "wireguard_only"
+            | "wireguard-only" => Ok(Self::WireGuard),
+            other => Err(PrivacyOverlayError::InvalidTorConfig {
+                reason: format!(
+                    "PrivacyMode inválido ('{other}'): use standard, tor_onion ou wireguard"
+                ),
+            }),
         }
     }
 }

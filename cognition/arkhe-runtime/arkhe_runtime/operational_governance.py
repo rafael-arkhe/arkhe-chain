@@ -5648,6 +5648,17 @@ ASM_ALLOWED_OPS: frozenset[str] = frozenset(
 ASM_ALLOWED_VERDICTS: frozenset[str] = frozenset({"ALLOW", "DENY"})
 
 
+def _require_optional_finite_weight_delta(weight_delta: Any) -> float | None:
+    if weight_delta is None:
+        return None
+    if isinstance(weight_delta, bool) or not isinstance(weight_delta, (int, float)):
+        raise ValueError(f"weight_delta deve ser numérico finito (não bool): {weight_delta!r}")
+    fval = float(weight_delta)
+    if not math.isfinite(fval) or not math.isfinite(fval * 1_000_000):
+        raise ValueError(f"weight_delta deve ser finito (NaN/±Inf rejeitado): {weight_delta!r}")
+    return fval
+
+
 @dataclass(frozen=True)
 class AsmSlotCandidateAct:
     """Candidate Act canônico para transições de estado de working memory do ASM.
@@ -5678,6 +5689,7 @@ class AsmSlotCandidateAct:
             raise ValueError("target_slot_id não pode ser vazio.")
         if not isinstance(self.rationale_tau, str) or not self.rationale_tau.strip():
             raise ValueError("rationale_tau não pode ser vazio.")
+        _require_optional_finite_weight_delta(self.weight_delta)
         digest = (
             self.proposal_digest_jcs.strip().lower()
             if isinstance(self.proposal_digest_jcs, str)
@@ -5687,12 +5699,6 @@ class AsmSlotCandidateAct:
             raise ValueError(
                 "proposal_digest_jcs deve ser um digest SHA-256 hexadecimal de 64 caracteres."
             )
-        if self.weight_delta is not None and (
-            isinstance(self.weight_delta, bool)
-            or not isinstance(self.weight_delta, (int, float))
-            or not math.isfinite(self.weight_delta)
-        ):
-            raise ValueError("weight_delta deve ser um número finito (não booleano).")
 
     def canonical_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -5701,8 +5707,9 @@ class AsmSlotCandidateAct:
             "rationale_tau": self.rationale_tau,
             "target_slot_id": self.target_slot_id,
         }
-        if self.weight_delta is not None:
-            payload["weight_delta_micros"] = round(float(self.weight_delta) * 1_000_000)
+        validated_delta = _require_optional_finite_weight_delta(self.weight_delta)
+        if validated_delta is not None:
+            payload["weight_delta_micros"] = round(validated_delta * 1_000_000)
         if self.compressed_summary is not None:
             payload["compressed_summary"] = self.compressed_summary
         return payload
@@ -5729,14 +5736,9 @@ class AsmSlotCandidateAct:
             "rationale_tau": rationale_tau,
             "target_slot_id": target_slot_id,
         }
-        if weight_delta is not None:
-            if (
-                isinstance(weight_delta, bool)
-                or not isinstance(weight_delta, (int, float))
-                or not math.isfinite(weight_delta)
-            ):
-                raise ValueError("weight_delta deve ser um número finito (não booleano).")
-            payload["weight_delta_micros"] = round(float(weight_delta) * 1_000_000)
+        validated_delta = _require_optional_finite_weight_delta(weight_delta)
+        if validated_delta is not None:
+            payload["weight_delta_micros"] = round(validated_delta * 1_000_000)
         if compressed_summary is not None:
             payload["compressed_summary"] = compressed_summary
         digest = sha256_jcs_canonical(payload)
@@ -5746,7 +5748,7 @@ class AsmSlotCandidateAct:
             proposal_digest_jcs=digest,
             rationale_tau=rationale_tau,
             action_scope=action_scope,
-            weight_delta=weight_delta,
+            weight_delta=validated_delta,
             compressed_summary=compressed_summary,
         )
 

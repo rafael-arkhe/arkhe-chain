@@ -68,8 +68,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Install PyYAML
-        run: python -m pip install --no-cache-dir pyyaml
+      - name: Install Python governance dependencies (PyYAML & cryptography)
+        run: python -m pip install --no-cache-dir pyyaml cryptography
       - name: Static undefined-name lint across governance scripts and tests
         run: python3 scripts/check_python_undefined_names.py
       - name: Governance CLI smoke checks (--help)
@@ -83,6 +83,7 @@ jobs:
             scripts/check_ci_ignored_tests.py \
             scripts/check_nist_ai_rmf_matrix.py \
             scripts/check_l2_manifest_audit.py \
+            scripts/rust_db_t_aggregator.py \
             scripts/verify_federated_sovereignty_contract.py \
             tools/scripts/check_repo_hygiene.py; do
             python3 "$script" --help > /dev/null
@@ -108,8 +109,13 @@ jobs:
             scripts/tests/test_static_audit.py \
             scripts/tests/test_evidence_harnesses.py \
             scripts/tests/test_orin_trt_vision_worker.py \
+            scripts/tests/test_rust_db_t_aggregator.py \
             scripts/tests/test_verify_federated_sovereignty_contract.py \
             ops/multicloud/tests/test_admission_policy.py -v
+      - name: Verify Rust DB-T mapping and AACA-ASI-DB-ARCH canonical spec
+        run: |
+          python3 scripts/rust_db_t_aggregator.py --validate-only
+          PYTHONPATH=cognition/arkhe-runtime python3 -m unittest scripts/tests/test_aaca_asi_db_arch_canonical_spec.py -v
       - name: Run static structure and hardened HTTP egress audit
         run: python3 scripts/static_audit.py
       - name: Audit L2 model manifests (expressivity_class & permutation composition)

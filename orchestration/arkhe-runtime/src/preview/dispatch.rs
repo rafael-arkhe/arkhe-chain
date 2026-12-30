@@ -144,6 +144,7 @@ impl PreviewQueue {
         };
         let actor: String = row.get("requested_by");
         let op: Vec<u8> = row.get("operation_id");
+        // uuidv4-allow: security-token (token opaco de lease/fencing não usado como PK B-Tree)
         let owner = Uuid::new_v4();
         let row=sqlx::query("UPDATE preview_dispatches SET state='LEASED',attempts=attempts+1,fence=fence+1,owner_token=$3,lease_until=clock_timestamp()+make_interval(secs=>$4),updated_at=clock_timestamp(),result=NULL WHERE requested_by=$1 AND operation_id=$2 RETURNING fence,attempts")
             .bind(&actor).bind(&op).bind(owner).bind(f64::from(seconds)).fetch_one(&mut *tx).await.map_err(db)?;

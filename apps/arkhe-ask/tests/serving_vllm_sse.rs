@@ -965,18 +965,24 @@ async fn ask_request_and_grounded_answer_reject_unknown_and_duplicate_fields_fai
         (
             "campo desconhecido em AskRequest",
             r#"{"query":"capital of Australia","tenant_override":"admin"}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            None,
         ),
         (
             "chave duplicada em AskRequest",
             r#"{"query":"benign","query":"capital of Australia"}"#,
+            StatusCode::BAD_REQUEST,
+            Some("duplicate_json_key"),
         ),
         (
             "chave duplicada com escape Unicode em AskRequest",
             r#"{"\u0071uery":"benign","query":"capital of Australia"}"#,
+            StatusCode::BAD_REQUEST,
+            Some("duplicate_json_key"),
         ),
     ];
     for endpoint in ["/v1/ask", "/v1/ask/stream"] {
-        for (label, body) in bad_ask_bodies {
+        for (label, body, expected_status, expected_code) in bad_ask_bodies {
             let resp = app
                 .clone()
                 .oneshot(
@@ -988,11 +994,20 @@ async fn ask_request_and_grounded_answer_reject_unknown_and_duplicate_fields_fai
                 )
                 .await
                 .unwrap();
-            assert!(
-                resp.status().is_client_error(),
-                "{endpoint} deve rejeitar fail-closed com 4xx ({label}), obtido {}",
+            assert_eq!(
+                resp.status(),
+                expected_status,
+                "{endpoint} deve rejeitar fail-closed com {expected_status} ({label}), obtido {}",
                 resp.status()
             );
+            if let Some(code) = expected_code {
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                let payload: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    payload["code"], code,
+                    "{endpoint} deve retornar código F0.1 {code} ({label}), obtido {payload}"
+                );
+            }
         }
     }
 
@@ -1837,7 +1852,7 @@ async fn ask_stream_redacts_internal_saga_and_custody_errors_in_sse_frame() {
         id: "e1".into(),
         text: "Canberra is the capital of Australia.".into(),
     }];
-    let snapshot_sk = SigningKey::from_bytes(&[0x47; 32]);
+    let snapshot_sk = SigningKey::from_bytes(&[9u8; 32]);
     let snapshot_trust =
         SnapshotCheckpointTrust::single_key("snap-key-1", snapshot_sk.verifying_key().to_bytes());
     let base = InvariantRetriever::new(
@@ -1855,7 +1870,7 @@ async fn ask_stream_redacts_internal_saga_and_custody_errors_in_sse_frame() {
     let mut checkpoint = SignedSnapshotCheckpoint {
         version: SNAPSHOT_CHECKPOINT_VERSION,
         tenant_id: "demo-tenant".into(),
-        snapshot_id: "snap-sse-redact-1".into(),
+        snapshot_id: "snap-sse-redact".into(),
         mmr_root: root,
         leaf_count: 1,
         issued_at: 1_770_000_000,
@@ -1866,7 +1881,7 @@ async fn ask_stream_redacts_internal_saga_and_custody_errors_in_sse_frame() {
     checkpoint.signature_hex = hex::encode(sig.to_bytes());
     let mut checkpoints = BTreeMap::new();
     checkpoints.insert("demo-tenant".to_string(), checkpoint);
-    let retriever = base
+    let evidenced_store = base
         .with_signed_checkpoints(checkpoints, &snapshot_trust)
         .unwrap();
 
@@ -1875,7 +1890,7 @@ async fn ask_stream_redacts_internal_saga_and_custody_errors_in_sse_frame() {
     #[async_trait]
     impl ProofJournal for FailingSagaJournal {
         async fn record(&self, _proof: &CitationProof) -> Result<String, String> {
-            Ok("evt-sse-redact".into())
+            Ok("evt-sse-saga-redact".into())
         }
 
         async fn record_saga_transition(
@@ -1889,7 +1904,7 @@ async fn ask_stream_redacts_internal_saga_and_custody_errors_in_sse_frame() {
         ) -> Result<(), String> {
             if state == SagaState::CompensationRequired {
                 return Err(
-                    "sqlx error: relation proof_outbox_saga write timeout on postgres://arkhe:supersecret@db.internal:5432/ask"
+                    "pg write timeout: postgres://admin:supersecret_saga_pass@db.internal:5432/arkhe"
                         .into(),
                 );
             }
@@ -1905,7 +1920,7 @@ async fn ask_stream_redacts_internal_saga_and_custody_errors_in_sse_frame() {
             &self,
             _req: &CustodyCommitRequest,
         ) -> Result<CustodyCommitResponse, String> {
-            Err("internal custody rpc failure: sqlstate 57P01".into())
+            Err("custody upstream internal error: bearer=secret_custody_token".into())
         }
 
         async fn get_proof(
@@ -1926,9 +1941,9 @@ async fn ask_stream_redacts_internal_saga_and_custody_errors_in_sse_frame() {
         }
     }
 
-    // 1. Falha de persistência de transição Saga após erro de commit de custódia.
-    let app_saga = router_with_readiness_and_custody(
-        Box::new(retriever),
+    // 1. Falha de persistência Saga (saga_transition_persist_failed) não pode vazar `detail` nem URI/credenciais no SSE.
+    let saga_app = router_with_readiness_and_custody(
+        Box::new(evidenced_store),
         Box::new(EchoProvider),
         None,
         Some(Arc::new(FailingSagaJournal)),
@@ -1936,58 +1951,13 @@ async fn ask_stream_redacts_internal_saga_and_custody_errors_in_sse_frame() {
         Some(snapshot_trust),
         ReadinessState::default(),
     );
-
-    let resp = app_saga
+    let saga_resp = saga_app
         .oneshot(stream_request("capital of Australia", "demo-tenant"))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = String::from_utf8(
-        resp.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    let frames = parse_sse_frames(&body);
-    let err_frame = frames
-        .iter()
-        .find(|f| f.event == "error")
-        .expect("falha em orchestrate_outbox_and_custody deve emitir evento SSE error");
-    assert_eq!(err_frame.data["error"], "custody_service_unavailable");
-    assert!(
-        err_frame.data.get("detail").is_none(),
-        "frame SSE error não pode expor campo detail: {:?}",
-        err_frame.data
-    );
-    assert!(
-        !body.contains("saga_transition_persist_failed")
-            && !body.contains("sqlx")
-            && !body.contains("proof_outbox_saga")
-            && !body.contains("supersecret")
-            && !body.contains("sqlstate"),
-        "frame SSE error não pode vazar detalhes internos/SQL: {body}"
-    );
-
-    // 2. Erro de custody_commit_invalid (sem chunk_evidence) também deve omitir detail.
-    let app_invalid = router_with_readiness_and_custody(
-        Box::new(store_with("Canberra is the capital of Australia.")),
-        Box::new(EchoProvider),
-        None,
-        None,
-        Some(Arc::new(FailingCustodyClient)),
-        None,
-        ReadinessState::default(),
-    );
-    let resp_invalid = app_invalid
-        .oneshot(stream_request("capital of Australia", "demo-tenant"))
-        .await
-        .unwrap();
-    assert_eq!(resp_invalid.status(), StatusCode::OK);
-    let body_invalid = String::from_utf8(
-        resp_invalid
+    assert_eq!(saga_resp.status(), StatusCode::OK);
+    let saga_body = String::from_utf8(
+        saga_resp
             .into_body()
             .collect()
             .await
@@ -1996,15 +1966,63 @@ async fn ask_stream_redacts_internal_saga_and_custody_errors_in_sse_frame() {
             .to_vec(),
     )
     .unwrap();
-    let frames_invalid = parse_sse_frames(&body_invalid);
-    let err_invalid = frames_invalid
+    let saga_frames = parse_sse_frames(&saga_body);
+    let saga_err = saga_frames
         .iter()
         .find(|f| f.event == "error")
-        .expect("falha custody_commit_invalid deve emitir evento SSE error");
-    assert_eq!(err_invalid.data["error"], "custody_commit_invalid");
+        .expect("falha de Saga deve emitir frame SSE error");
+    assert_eq!(saga_err.data["error"], "custody_service_unavailable");
     assert!(
-        err_invalid.data.get("detail").is_none(),
-        "frame SSE error de custody_commit_invalid não pode expor detail: {:?}",
-        err_invalid.data
+        saga_err.data.get("detail").is_none(),
+        "frame SSE de erro não pode expor campo detail: {}",
+        saga_err.data
+    );
+    assert!(
+        !saga_body.contains("saga_transition_persist_failed")
+            && !saga_body.contains("supersecret_saga_pass")
+            && !saga_body.contains("postgres://")
+            && !saga_body.contains("secret_custody_token"),
+        "stream SSE não pode vazar detalhes internos de Saga/custódia: {saga_body}"
+    );
+
+    // 2. Erro interno de montagem do commit de custódia (custody_commit_invalid) também é redigido no frame SSE.
+    let custody_invalid_app = router_with_readiness_and_custody(
+        Box::new(store_with("Canberra is the capital of Australia.")),
+        Box::new(EchoProvider),
+        None,
+        None,
+        Some(Arc::new(FailingCustodyClient)),
+        None,
+        ReadinessState::default(),
+    );
+    let custody_resp = custody_invalid_app
+        .oneshot(stream_request("capital of Australia", "demo-tenant"))
+        .await
+        .unwrap();
+    assert_eq!(custody_resp.status(), StatusCode::OK);
+    let custody_body = String::from_utf8(
+        custody_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let custody_frames = parse_sse_frames(&custody_body);
+    let custody_err = custody_frames
+        .iter()
+        .find(|f| f.event == "error")
+        .expect("erro interno de custódia deve emitir frame SSE error");
+    assert_eq!(custody_err.data["error"], "custody_commit_invalid");
+    assert!(
+        custody_err.data.get("detail").is_none(),
+        "frame SSE de erro de custódia não pode expor campo detail: {}",
+        custody_err.data
+    );
+    assert!(
+        !custody_body.contains("missing signed snapshot checkpoint"),
+        "stream SSE não pode vazar detalhe interno de build_custody_commit_request: {custody_body}"
     );
 }

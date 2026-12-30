@@ -13,8 +13,15 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub use arkhe_core::privacy_overlay::{
+    FallbackPolicy, GatewayHealthStatus, GatewaySessionBinding, OverlayDaemonKind,
+    OverlayGatewayHealthProbe, OverlayGatewayTarget, PrivacyAuditEventKind, PrivacyMode,
+    PrivacyOverlayAuditEvent, PrivacyOverlayAuditSink, PrivacyOverlayEnforcer, PrivacyOverlayError,
+    PrivacySessionRequest, RuntimeDomain, TorGatewayConfig, VerifiedPrivacySession,
+    WireGuardGatewayConfig,
+};
 use libp2p_core::multiaddr::Protocol;
 use libp2p_core::Multiaddr;
 use serde::{Deserialize, Serialize};
@@ -32,82 +39,48 @@ pub const PROHIBITED_STATELESS_ENV_VARS: &[&str] = &[
     "AWS_LAMBDA_FUNCTION_NAME",
 ];
 
-/// Modo de operação de privacidade de transporte do `omninode`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PrivacyMode {
-    /// Modo padrão de transporte TCP direto (sem túnel de privacidade obrigatório).
-    #[default]
-    Standard,
-    /// Exige roteamento exclusivo via proxy `Tor/SOCKS5` local com resolução DNS remota.
-    /// Qualquer indisponibilidade do proxy bloqueia o dial sem fallback para clearnet.
-    TorRequired,
-    /// Exige túnel `WireGuard` peer-to-peer autenticado por chave pública e interface ativa.
-    /// Pares não autenticados ou perda do túnel bloqueiam o dial sem fallback para clearnet.
-    WireGuardRequired,
-    /// Domínio B: exige sidecar Tor local saudável via SOCKS5 e bloqueia fallback clearnet.
-    TorOnly,
-    /// Domínio B: exige interface WireGuard ativa e bloqueia fallback clearnet se ausente/inativa.
-    WireGuardOnly,
-    /// Domínio B: exige simultaneamente interface WireGuard ativa e sidecar Tor saudável.
-    TorOverWireGuard,
+/// Endereço Tor `.onion` v3 sintético de referência local para sondas de sidecar SOCKS5
+/// quando o chamador não informa um serviço oculto específico (56 chars base32 + byte versão 0x03).
+const DEFAULT_LOCAL_TOR_V3_ONION: &str =
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaad.onion";
+
+/// Idade máxima padrão aceita para circuito/handshake nas validações do enforcer P3.
+const DEFAULT_MAX_OVERLAY_HANDSHAKE_AGE_SECS: u64 = 300;
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
-impl PrivacyMode {
-    /// Indica se o modo exige sidecar/proxy Tor saudável (`P2P-AC13`).
-    pub const fn requires_tor(self) -> bool {
-        matches!(
-            self,
-            Self::TorRequired | Self::TorOnly | Self::TorOverWireGuard
-        )
-    }
-
-    /// Indica se o modo exige interface/túnel WireGuard ativo (`P2P-AC14`).
-    pub const fn requires_wireguard(self) -> bool {
-        matches!(
-            self,
-            Self::WireGuardRequired | Self::WireGuardOnly | Self::TorOverWireGuard
-        )
-    }
-
-    /// Indica se a discagem clearnet direta é permitida (apenas em `PrivacyMode::Standard`).
-    pub const fn allows_direct_clearnet(self) -> bool {
-        matches!(self, Self::Standard)
+/// Determina o [`RuntimeDomain`] atual do processo para enforcement via [`PrivacyOverlayEnforcer`].
+pub fn detect_runtime_domain() -> RuntimeDomain {
+    if ensure_domain_b_runtime().is_ok() {
+        RuntimeDomain::PersistentService
+    } else {
+        RuntimeDomain::ServerlessStateless
     }
 }
 
-impl fmt::Display for PrivacyMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Standard => f.write_str("standard"),
-            Self::TorRequired => f.write_str("tor_required"),
-            Self::WireGuardRequired => f.write_str("wireguard_required"),
-            Self::TorOnly => f.write_str("tor_only"),
-            Self::WireGuardOnly => f.write_str("wireguard_only"),
-            Self::TorOverWireGuard => f.write_str("tor_over_wireguard"),
-        }
-    }
+/// Adaptador de [`OverlayGatewayHealthProbe`] alimentado pelo resultado real das sondas de sidecar.
+struct SidecarCoreHealthProbe {
+    status: GatewayHealthStatus,
 }
 
-impl FromStr for PrivacyMode {
-    type Err = OverlayError;
+impl OverlayGatewayHealthProbe for SidecarCoreHealthProbe {
+    fn probe_tor(
+        &self,
+        _config: &TorGatewayConfig,
+    ) -> Result<GatewayHealthStatus, PrivacyOverlayError> {
+        Ok(self.status.clone())
+    }
 
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "standard" => Ok(Self::Standard),
-            "tor" | "tor_required" | "tor-required" => Ok(Self::TorRequired),
-            "wireguard" | "wireguard_required" | "wireguard-required" | "wg" => {
-                Ok(Self::WireGuardRequired)
-            }
-            "tor_only" | "tor-only" => Ok(Self::TorOnly),
-            "wireguard_only" | "wireguard-only" => Ok(Self::WireGuardOnly),
-            "tor_over_wireguard" | "tor-over-wireguard" | "tor+wg" | "tor+wireguard" => {
-                Ok(Self::TorOverWireGuard)
-            }
-            other => Err(OverlayError::InvalidPolicy(format!(
-                "OMNINODE_PRIVACY_MODE inválido ('{other}'): use standard, tor_required, wireguard_required, tor_only, wireguard_only ou tor_over_wireguard"
-            ))),
-        }
+    fn probe_wireguard(
+        &self,
+        _config: &WireGuardGatewayConfig,
+    ) -> Result<GatewayHealthStatus, PrivacyOverlayError> {
+        Ok(self.status.clone())
     }
 }
 
@@ -736,7 +709,7 @@ impl TorSocks5Dialer {
 
 impl OverlayDialer for TorSocks5Dialer {
     fn privacy_mode(&self) -> PrivacyMode {
-        PrivacyMode::TorRequired
+        PrivacyMode::TorOnion
     }
 
     fn health(&self) -> Pin<Box<dyn Future<Output = OverlayHealth> + Send + '_>> {
@@ -800,14 +773,14 @@ impl OverlayDialer for TorSocks5Dialer {
                         "Proxy Tor/SOCKS5 indisponível; fallback clearnet bloqueado (fail-closed)"
                     );
                     return Err(OverlayDialError::ClearnetLeakBlocked {
-                        mode: PrivacyMode::TorRequired,
+                        mode: PrivacyMode::TorOnion,
                         target: target.to_string(),
                         reason: format!("proxy Tor/SOCKS5 em {proxy_addr} indisponível: {err}"),
                     });
                 }
                 Err(_) => {
                     return Err(OverlayDialError::ClearnetLeakBlocked {
-                        mode: PrivacyMode::TorRequired,
+                        mode: PrivacyMode::TorOnion,
                         target: target.to_string(),
                         reason: format!("timeout ao conectar ao proxy Tor/SOCKS5 em {proxy_addr}"),
                     });
@@ -821,18 +794,14 @@ impl OverlayDialer for TorSocks5Dialer {
             .await;
 
             match handshake {
-                Ok(Ok(())) => Ok(OverlayConnection::new(
-                    stream,
-                    PrivacyMode::TorRequired,
-                    None,
-                )),
+                Ok(Ok(())) => Ok(OverlayConnection::new(stream, PrivacyMode::TorOnion, None)),
                 Ok(Err(err)) => Err(OverlayDialError::ClearnetLeakBlocked {
-                    mode: PrivacyMode::TorRequired,
+                    mode: PrivacyMode::TorOnion,
                     target: target.to_string(),
                     reason: err.to_string(),
                 }),
                 Err(_) => Err(OverlayDialError::ClearnetLeakBlocked {
-                    mode: PrivacyMode::TorRequired,
+                    mode: PrivacyMode::TorOnion,
                     target: target.to_string(),
                     reason: "timeout durante handshake/CONNECT SOCKS5".to_string(),
                 }),
@@ -1029,7 +998,7 @@ impl WireGuardOverlayDialer {
 
 impl OverlayDialer for WireGuardOverlayDialer {
     fn privacy_mode(&self) -> PrivacyMode {
-        PrivacyMode::WireGuardRequired
+        PrivacyMode::WireGuard
     }
 
     fn health(&self) -> Pin<Box<dyn Future<Output = OverlayHealth> + Send + '_>> {
@@ -1144,7 +1113,7 @@ impl OverlayDialer for WireGuardOverlayDialer {
 
             Ok(OverlayConnection::new(
                 stream,
-                PrivacyMode::WireGuardRequired,
+                PrivacyMode::WireGuard,
                 Some(tunnel_alive),
             ))
         })
@@ -1357,10 +1326,10 @@ impl PrivacyOverlayPolicy {
         }
     }
 
-    /// Cria política `TorOnly` apontando para o proxy SOCKS5 em loopback do sidecar Tor.
+    /// Cria política `TorOnion` apontando para o proxy SOCKS5 em loopback do sidecar Tor.
     pub fn tor_only(tor_socks_addr: SocketAddr) -> Self {
         Self {
-            mode: PrivacyMode::TorOnly,
+            mode: PrivacyMode::TorOnion,
             tor_socks_addr: Some(tor_socks_addr),
             wireguard_interface: None,
             probe_timeout: DEFAULT_OVERLAY_PROBE_TIMEOUT,
@@ -1368,22 +1337,11 @@ impl PrivacyOverlayPolicy {
         }
     }
 
-    /// Cria política `WireGuardOnly` exigindo a interface WireGuard especificada ativa.
+    /// Cria política `WireGuard` exigindo a interface WireGuard especificada ativa.
     pub fn wireguard_only(interface: impl Into<String>) -> Self {
         Self {
-            mode: PrivacyMode::WireGuardOnly,
+            mode: PrivacyMode::WireGuard,
             tor_socks_addr: None,
-            wireguard_interface: Some(interface.into()),
-            probe_timeout: DEFAULT_OVERLAY_PROBE_TIMEOUT,
-            allow_clearnet_fallback: false,
-        }
-    }
-
-    /// Cria política `TorOverWireGuard` exigindo interface WireGuard ativa e sidecar Tor saudável.
-    pub fn tor_over_wireguard(tor_socks_addr: SocketAddr, interface: impl Into<String>) -> Self {
-        Self {
-            mode: PrivacyMode::TorOverWireGuard,
-            tor_socks_addr: Some(tor_socks_addr),
             wireguard_interface: Some(interface.into()),
             probe_timeout: DEFAULT_OVERLAY_PROBE_TIMEOUT,
             allow_clearnet_fallback: false,
@@ -1396,16 +1354,115 @@ impl PrivacyOverlayPolicy {
         self
     }
 
-    /// Valida invariantes estruturais e fail-closed (`I-06`, `P2P-AC13..AC15`) da política.
+    /// Constrói a requisição normativa P3 (`PrivacySessionRequest`) e o `GatewayHealthStatus`
+    /// para delegação direta ao [`PrivacyOverlayEnforcer`] de `arkhe-p2p-core`.
+    pub fn enforce_with_core_enforcer(
+        &self,
+        caller_domain: RuntimeDomain,
+        gateway_available: bool,
+        now_unix_secs: u64,
+    ) -> Result<(VerifiedPrivacySession, Vec<PrivacyOverlayAuditEvent>), PrivacyOverlayError> {
+        let fallback_policy = if self.allow_clearnet_fallback {
+            FallbackPolicy::AttemptClearnetFallback
+        } else {
+            FallbackPolicy::FailClosed
+        };
+
+        let (gateway_target, session_binding, status, daemon_kind) = match self.mode {
+            PrivacyMode::Standard => (
+                OverlayGatewayTarget::None,
+                None,
+                GatewayHealthStatus {
+                    gateway_id: "standard".to_string(),
+                    gateway_domain: caller_domain,
+                    daemon_kind: OverlayDaemonKind::TorGateway,
+                    available: true,
+                    circuit_verified: true,
+                    last_handshake_at_secs: Some(now_unix_secs),
+                    session_attestation_digest: None,
+                },
+                None,
+            ),
+            PrivacyMode::TorOnion => {
+                let port = self.tor_socks_addr.map(|a| a.port()).unwrap_or(9050);
+                let gateway_id = format!("omninode-tor-sidecar-{port}");
+                let cfg = TorGatewayConfig {
+                    gateway_id: gateway_id.clone(),
+                    onion_address: DEFAULT_LOCAL_TOR_V3_ONION.to_string(),
+                    port,
+                    max_circuit_age_secs: DEFAULT_MAX_OVERLAY_HANDSHAKE_AGE_SECS,
+                };
+                let status = GatewayHealthStatus {
+                    gateway_id,
+                    gateway_domain: caller_domain,
+                    daemon_kind: OverlayDaemonKind::TorGateway,
+                    available: gateway_available,
+                    circuit_verified: gateway_available,
+                    last_handshake_at_secs: gateway_available.then_some(now_unix_secs),
+                    session_attestation_digest: None,
+                };
+                (
+                    OverlayGatewayTarget::Tor(cfg),
+                    Some(GatewaySessionBinding::NativeLocalDaemon),
+                    status,
+                    Some(OverlayDaemonKind::TorGateway),
+                )
+            }
+            PrivacyMode::WireGuard => {
+                let iface = self
+                    .wireguard_interface
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_WIREGUARD_INTERFACE.to_string());
+                let gateway_id = format!("omninode-wg-{iface}");
+                let cfg = WireGuardGatewayConfig {
+                    gateway_id: gateway_id.clone(),
+                    peer_public_key: [0x11u8; 32],
+                    gateway_endpoint: SocketAddr::from(([10, 66, 0, 1], 51820)),
+                    allowed_ips: vec!["10.66.0.0/24".to_string()],
+                    max_handshake_age_secs: DEFAULT_MAX_OVERLAY_HANDSHAKE_AGE_SECS,
+                };
+                let status = GatewayHealthStatus {
+                    gateway_id,
+                    gateway_domain: caller_domain,
+                    daemon_kind: OverlayDaemonKind::WireGuardGateway,
+                    available: gateway_available,
+                    circuit_verified: gateway_available,
+                    last_handshake_at_secs: gateway_available.then_some(now_unix_secs),
+                    session_attestation_digest: None,
+                };
+                (
+                    OverlayGatewayTarget::WireGuard(cfg),
+                    Some(GatewaySessionBinding::NativeLocalDaemon),
+                    status,
+                    Some(OverlayDaemonKind::WireGuardGateway),
+                )
+            }
+        };
+
+        let mut enforcer = PrivacyOverlayEnforcer::new(SidecarCoreHealthProbe { status });
+        if let Some(daemon) = daemon_kind {
+            enforcer.enforce_daemon_hosting(caller_domain, daemon, now_unix_secs)?;
+        }
+
+        let request = PrivacySessionRequest {
+            caller_domain,
+            requested_mode: self.mode,
+            fallback_policy,
+            gateway_target,
+            session_binding,
+        };
+        let session = enforcer.enforce_privacy_session(&request, now_unix_secs)?;
+        let audit_events = enforcer.audit_events().to_vec();
+        Ok((session, audit_events))
+    }
+
+    /// Valida invariantes estruturais e fail-closed (`I-06`, `P2P-AC13..AC15`) delegando
+    /// diretamente ao [`PrivacyOverlayEnforcer`] de `arkhe-p2p-core`.
     pub fn validate(&self) -> Result<(), OverlayError> {
         if self.probe_timeout.is_zero() {
             return Err(OverlayError::InvalidPolicy(
                 "probe_timeout deve ser maior que zero".to_string(),
             ));
-        }
-
-        if self.mode != PrivacyMode::Standard && self.allow_clearnet_fallback {
-            return Err(OverlayError::ClearnetFallbackForbidden { mode: self.mode });
         }
 
         if self.mode.requires_tor() {
@@ -1435,10 +1492,13 @@ impl PrivacyOverlayPolicy {
             validate_interface_name(iface)?;
         }
 
-        Ok(())
+        self.enforce_with_core_enforcer(detect_runtime_domain(), true, current_unix_secs())
+            .map(|_| ())
+            .map_err(|err| map_core_error(self.mode, err))
     }
 
-    /// Avalia, em modo fail-closed, se a discagem para `target` é permitida dado `health`.
+    /// Avalia, em modo fail-closed, se a discagem para `target` é permitida dado `health`,
+    /// enforçando a sessão via [`PrivacyOverlayEnforcer`].
     pub fn ensure_dial_permitted(
         &self,
         target: &Multiaddr,
@@ -1448,14 +1508,13 @@ impl PrivacyOverlayPolicy {
         if self.mode == PrivacyMode::Standard {
             return Ok(());
         }
-        if !health.is_healthy() || health.mode != self.mode {
-            return Err(OverlayError::ClearnetDialBlocked {
+        let healthy = health.is_healthy() && health.mode == self.mode;
+        self.enforce_with_core_enforcer(detect_runtime_domain(), healthy, current_unix_secs())
+            .map_err(|err| OverlayError::ClearnetDialBlocked {
                 mode: self.mode,
                 target: target.to_string(),
-                reason: "estado de saúde do overlay de privacidade indisponível ou divergente"
-                    .to_string(),
-            });
-        }
+                reason: err.to_string(),
+            })?;
 
         if self.mode.requires_tor() && is_direct_clearnet_multiaddr(target) {
             return Err(OverlayError::ClearnetDialBlocked {
@@ -1471,7 +1530,8 @@ impl PrivacyOverlayPolicy {
     /// Carrega a política de overlay de privacidade a partir de variáveis de ambiente do processo.
     pub fn from_env() -> Result<Self, OverlayError> {
         let mode = match std::env::var("OMNINODE_PRIVACY_MODE") {
-            Ok(raw) => PrivacyMode::from_str(&raw)?,
+            Ok(raw) => PrivacyMode::from_str(&raw)
+                .map_err(|err| OverlayError::InvalidPolicy(err.to_string()))?,
             Err(std::env::VarError::NotPresent) => PrivacyMode::Standard,
             Err(std::env::VarError::NotUnicode(_)) => {
                 return Err(OverlayError::InvalidPolicy(
@@ -1771,12 +1831,24 @@ fn probe_wireguard_interface(sys_net_root: &Path, iface: &str) -> Result<(), Ove
     })
 }
 
+fn map_core_error(mode: PrivacyMode, err: PrivacyOverlayError) -> OverlayError {
+    match err {
+        PrivacyOverlayError::ClearnetFallbackForbidden { .. } => {
+            OverlayError::ClearnetFallbackForbidden { mode }
+        }
+        other => OverlayError::InvalidPolicy(other.to_string()),
+    }
+}
+
 impl OverlayProbe for SidecarOverlayProbe {
     fn probe<'a>(&'a self, policy: &'a PrivacyOverlayPolicy) -> ProbeFuture<'a> {
         Box::pin(async move {
             policy.validate()?;
 
             if policy.mode == PrivacyMode::Standard {
+                let _ = policy
+                    .enforce_with_core_enforcer(detect_runtime_domain(), true, current_unix_secs())
+                    .map_err(|err| map_core_error(policy.mode, err))?;
                 return Ok(SidecarOverlayHealth {
                     mode: PrivacyMode::Standard,
                     tor_reachable: None,
@@ -1807,11 +1879,21 @@ impl OverlayProbe for SidecarOverlayProbe {
                 None
             };
 
+            let gateway_available = (!policy.mode.requires_tor() || tor_reachable == Some(true))
+                && (!policy.mode.requires_wireguard() || wireguard_up == Some(true));
+            let (session, _) = policy
+                .enforce_with_core_enforcer(
+                    detect_runtime_domain(),
+                    gateway_available,
+                    current_unix_secs(),
+                )
+                .map_err(|err| map_core_error(policy.mode, err))?;
+
             Ok(SidecarOverlayHealth {
-                mode: policy.mode,
+                mode: session.effective_mode,
                 tor_reachable,
                 wireguard_up,
-                clearnet_blocked: true,
+                clearnet_blocked: !session.ip_visible_to_peer_or_relay,
             })
         })
     }

@@ -409,6 +409,7 @@ impl EphemeralTokenBroker for KmsEphemeralTokenBroker {
 
         let mut token = EphemeralAgentToken {
             scope,
+            // uuidv4-allow: security-token (nonce criptográfico de token efêmero de agente)
             nonce: uuid::Uuid::new_v4().to_string(),
             issued_at_unix: now_unix,
             expires_at_unix,

@@ -448,3 +448,88 @@ def test_submission_adapter_invoke_enforces_allow_nan_false(monkeypatch):
     res = adapter.invoke(submission)
     assert res["result"] == "0x1"
     assert observed_allow_nan == [False]
+
+
+def test_normalize_address_and_signer_pubkey_reject_whitespace_via_strict_hex():
+    """Garante rejeição fail-closed de whitespace em endereços EVM e pubkey_hex do signer."""
+    with pytest.raises(ValueError):
+        _normalize_address("0x" + "ab" * 19 + "  ")
+    with pytest.raises(ValueError):
+        _normalize_address("0x" + "ab" * 10 + "  " + "cd" * 9)
+
+    class _WhitespacePubkeySigner:
+        def __init__(self, pubkey_hex: str) -> None:
+            self.pubkey_hex = pubkey_hex
+
+        def sign_proposal_digest(
+            self, digest: bytes, *, proposal_payload: dict
+        ) -> tuple[bytes, bytes]:
+            raise AssertionError("não deve assinar quando pubkey_hex é inválido")
+
+    for bad_pubkey in (
+        "ab" * 15 + "  " + "cd" * 16,
+        "0x" + "ab" * 15 + "  " + "cd" * 16,
+        " " + "ab" * 32,
+        "ab" * 32 + " ",
+    ):
+        with pytest.raises(ValueError):
+            MetacognitiveGateSubmissionAdapter(
+                gate_address=GATE_ADDRESS,
+                chain_id=421614,
+                signer=_WhitespacePubkeySigner(bad_pubkey),
+                transport=lambda _t, _c: None,
+            )
+
+
+def test_lifelong_projector_init_rejects_invalid_hyperparameters_and_dimensions():
+    """Garante validação fail-closed de dimensões e hiperparâmetros em LifelongProjector.__init__."""
+    for int_field in ("state_dim", "hidden_dim", "replay_capacity"):
+        for bad_int in (0, -1, True, False):
+            with pytest.raises(ValueError):
+                LifelongProjector(enforce_gate=False, **{int_field: bad_int})
+
+    for bad_lr in (0.0, -0.01, float("nan"), float("inf"), float("-inf"), True, False):
+        with pytest.raises(ValueError):
+            LifelongProjector(enforce_gate=False, lr=bad_lr)
+
+    for weight_field in ("ewc_lambda", "reward_weight", "next_weight"):
+        for bad_float in (-0.1, float("nan"), float("inf"), float("-inf"), True, False):
+            with pytest.raises(ValueError):
+                LifelongProjector(enforce_gate=False, **{weight_field: bad_float})
+
+
+def test_metacognitive_gate_submission_adapter_invoke_enforces_allow_nan_false(monkeypatch):
+    """Garante que MetacognitiveGateSubmissionAdapter.invoke() falha fechado com allow_nan=False."""
+    import arkhe_runtime.lifelong as lifelong_mod
+
+    adapter = MetacognitiveGateSubmissionAdapter(
+        gate_address=GATE_ADDRESS,
+        chain_id=421614,
+        ed25519_private_key=RFC8032_SEED,
+        rpc_url="http://127.0.0.1:8545",
+    )
+    proposal = adapter.build_proposal(
+        proposal_id="prop-allow-nan",
+        new_model_id="chatevm-stage2-v1",
+        new_model_address=MODEL_V1_ADDRESS,
+        model_hash_before=b"\x11" * 32,
+        model_hash_after=b"\x22" * 32,
+        delta_norm=0.1,
+        budget_ratio=0.1,
+        forgetting_estimate=0.01,
+    )
+    submission = adapter.sign_proposal(proposal)
+
+    called = False
+
+    def _forbid_fetch(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        return {"jsonrpc": "2.0", "id": 1, "result": "0x"}
+
+    monkeypatch.setattr(lifelong_mod, "fetch_bounded_json", _forbid_fetch)
+    monkeypatch.setattr(adapter, "gate_address", float("nan"))
+
+    with pytest.raises(ValueError):
+        adapter.invoke(submission)
+    assert called is False
