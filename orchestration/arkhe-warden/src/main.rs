@@ -5,9 +5,9 @@
 //! sobre store SQLite WAL estritamente append-only onde `W4` (`reset`) preserva `revoked_grants`.
 
 use arkhe_warden::{
-    serve_unix_socket, verify_process_isolation, AuthorityRole, InitialWardenMode,
-    UnixSocketWardenClient, WardenClient, WardenEngine, WardenPeerPolicy, ZombieBoundConfig,
-    ZombieBoundMonitor, DEFAULT_ZOMBIE_BOUND_CONFIG,
+    serve_unix_socket, server::validate_positive_zombie_bound_config, verify_process_isolation,
+    AuthorityRole, InitialWardenMode, UnixSocketWardenClient, WardenClient, WardenEngine,
+    WardenPeerPolicy, ZombieBoundConfig, ZombieBoundMonitor, DEFAULT_ZOMBIE_BOUND_CONFIG,
 };
 use clap::Parser;
 use ed25519_dalek::VerifyingKey;
@@ -89,19 +89,18 @@ fn resolve_zombie_bound_config(
     let w_max_ms = arg_w_max_ms
         .or(env_w_max_ms)
         .unwrap_or(DEFAULT_ZOMBIE_BOUND_CONFIG.w_max_ms);
-    if w_max_ms == 0 {
-        return Err(
-            "FAIL_CLOSED: --zombie-w-max-ms / ARKHE_WARDEN_ZOMBIE_W_MAX_MS deve ser maior que zero (R-I37)"
-                .to_owned(),
-        );
-    }
     let delta_h_ms = arg_delta_h_ms
         .or(env_delta_h_ms)
         .unwrap_or(DEFAULT_ZOMBIE_BOUND_CONFIG.delta_h_ms);
     let epsilon_ms = arg_epsilon_ms
         .or(env_epsilon_ms)
         .unwrap_or(DEFAULT_ZOMBIE_BOUND_CONFIG.epsilon_ms);
-    Ok(ZombieBoundConfig::new(w_max_ms, delta_h_ms, epsilon_ms))
+    validate_positive_zombie_bound_config(ZombieBoundConfig::new(w_max_ms, delta_h_ms, epsilon_ms))
+        .map_err(|err| {
+            format!(
+                "FAIL_CLOSED: --zombie-w-max-ms / ARKHE_WARDEN_ZOMBIE_W_MAX_MS deve ser maior que zero (R-I37): {err}"
+            )
+        })
 }
 
 fn parse_trusted_authorities(
