@@ -444,18 +444,6 @@ impl SqliteWardenStore {
         Ok(state)
     }
 
-    /// `W4`: reset supervisionado do latch de parada global (`halted = 0`).
-    ///
-    /// Delega para [`Self::reset_with_authority`] usando `AuthorityRole::SafetyOfficer`.
-    pub fn reset(
-        &mut self,
-        operator: &str,
-        reason: &str,
-        now_unix: i64,
-    ) -> Result<WardenHaltState, WardenError> {
-        self.reset_with_authority(operator, AuthorityRole::SafetyOfficer, reason, now_unix)
-    }
-
     /// `W4`: reset supervisionado do latch de parada global exigindo autoridade não-operador (`R-I40`).
     ///
     /// **Invariantes obrigatórias**:

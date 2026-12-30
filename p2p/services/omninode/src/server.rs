@@ -14,6 +14,7 @@ use arkhe_inference_router::{
     verify_prepared_async, AttestationProof, RoutedInferenceEnvelope, RouterPersistedState,
     RoutingError, SemanticInferenceRouter,
 };
+use arkhe_p2p::p4_storage::EncryptedStorageEnvelope;
 use arkhe_p2p_guard::{
     BroadcastRevocationBroadcaster, DenyAllQuarantineStore, GuardAdmissionPolicy, P2pGuardPolicy,
     PeerAdmissionPolicy, PeerQuarantineManager, QuarantineDecision, QuarantineError,
@@ -284,6 +285,14 @@ pub enum OmniNodeRequest {
         #[serde(default)]
         now_unix: Option<u64>,
     },
+    /// Valida e persiste um chunk cifrado P4 (`EncryptedStorageEnvelope` + `ciphertext`) no armazenamento local (`I-07` / `I-08`).
+    PutEncryptedChunk {
+        cid: String,
+        envelope: EncryptedStorageEnvelope,
+        ciphertext: Vec<u8>,
+    },
+    /// Recupera e valida *fail-closed* um chunk cifrado P4 persistido pelo seu `cid` (`I-07` / `I-08`).
+    GetEncryptedChunk { cid: String },
 }
 
 /// Respostas retornadas pelo servidor TCP assíncrono do `omninode`.
@@ -319,6 +328,15 @@ pub enum OmniNodeResponse {
     },
     JobStopped {
         record: JobRecord,
+    },
+    EncryptedChunkStored {
+        cid: String,
+        ciphertext_blake3: String,
+    },
+    EncryptedChunk {
+        cid: String,
+        envelope: EncryptedStorageEnvelope,
+        ciphertext: Vec<u8>,
     },
     Error {
         message: String,
@@ -789,6 +807,8 @@ impl OmniNodeServer {
             OmniNodeRequest::RequestJobHalt { .. } => "request_job_halt",
             OmniNodeRequest::AckJobHalt { .. } => "ack_job_halt",
             OmniNodeRequest::ConfirmJobStopped { .. } => "confirm_job_stopped",
+            OmniNodeRequest::PutEncryptedChunk { .. } => "put_encrypted_chunk",
+            OmniNodeRequest::GetEncryptedChunk { .. } => "get_encrypted_chunk",
         };
         let response = self.handle_request_inner(request).await;
         Self::record_omninode_metrics(
@@ -1189,6 +1209,57 @@ impl OmniNodeServer {
                         message: format!(
                             "FAIL_CLOSED: falha de comunicação IPC com governance-sidecar em ConfirmJobStopped: {err}"
                         ),
+                    },
+                }
+            }
+            OmniNodeRequest::PutEncryptedChunk {
+                cid,
+                envelope,
+                ciphertext,
+            } => {
+                if cid.trim().is_empty() {
+                    return OmniNodeResponse::Error {
+                        message: "FAIL_CLOSED: cid vazio não é permitido em PutEncryptedChunk"
+                            .to_string(),
+                    };
+                }
+                let ciphertext_blake3 = envelope.ciphertext_blake3.clone();
+                match self
+                    .storage
+                    .put_encrypted_by_cid_str_async(cid.clone(), envelope, ciphertext)
+                    .await
+                {
+                    Ok(()) => OmniNodeResponse::EncryptedChunkStored {
+                        cid,
+                        ciphertext_blake3,
+                    },
+                    Err(err) => OmniNodeResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            OmniNodeRequest::GetEncryptedChunk { cid } => {
+                if cid.trim().is_empty() {
+                    return OmniNodeResponse::Error {
+                        message: "FAIL_CLOSED: cid vazio não é permitido em GetEncryptedChunk"
+                            .to_string(),
+                    };
+                }
+                match self
+                    .storage
+                    .get_encrypted_by_cid_str_async(cid.clone())
+                    .await
+                {
+                    Ok(Some((envelope, ciphertext))) => OmniNodeResponse::EncryptedChunk {
+                        cid,
+                        envelope,
+                        ciphertext,
+                    },
+                    Ok(None) => OmniNodeResponse::Error {
+                        message: format!("chunk cifrado P4 não encontrado para cid '{cid}'"),
+                    },
+                    Err(err) => OmniNodeResponse::Error {
+                        message: err.to_string(),
                     },
                 }
             }
