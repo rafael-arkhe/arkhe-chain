@@ -108,3 +108,76 @@ def test_action_gate_boundary_uses_canonical_reality_compiler() -> None:
     assert bridge_result.execution_result.is_synthetic is False
     assert bridge_result.execution_result.epistemic_category == "OBSERVATION"
     assert bridge_result.execution_result.outputs == ((1.0, 2.0), (2.0, 4.0))
+
+
+def test_eval_receipt_ed25519_fails_closed_without_cryptography(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sem `cryptography`, helpers stdlib funcionam e operações Ed25519 falham fechado."""
+    import arkhe_runtime.eval_receipt as eval_receipt
+
+    monkeypatch.setattr(eval_receipt, "_CRYPTOGRAPHY_AVAILABLE", False)
+
+    # Funções puramente stdlib permanecem operacionais
+    canonical = eval_receipt.canonical_json_bytes({"b": 2, "a": 1})
+    assert canonical == b'{"a":1,"b":2}'
+    digest = eval_receipt.sha256_canonical({"b": 2, "a": 1})
+    assert len(digest) == 64
+
+    # Operações Ed25519 falham fechado (nunca aprovam assinatura sem backend real)
+    with pytest.raises(eval_receipt.CryptographyUnavailableError):
+        eval_receipt.generate_evaluator_keypair()
+
+    with pytest.raises(eval_receipt.CryptographyUnavailableError):
+        eval_receipt.pubkey_hex_from_private_hex("11" * 32)
+
+    with pytest.raises(eval_receipt.CryptographyUnavailableError):
+        eval_receipt.EvaluatorKeyRegistry(trusted_pubkeys=["22" * 32])
+
+    step_metrics = eval_receipt.StepMetricsSummary(
+        weight_norm_e6=1_000_000,
+        loss_before_e6=500_000,
+        loss_after_e6=400_000,
+        loss_delta_e6=-100_000,
+        entropy_e6=250_000,
+    )
+    policy_delta = eval_receipt.GuardrailPolicyDeltaSummary(
+        previous_required_invariants=("INV-1",),
+        proposed_required_invariants=("INV-1",),
+        previous_min_quorum=1,
+        proposed_min_quorum=1,
+        weakens_rejecting_guardrail=False,
+    )
+    envelope = eval_receipt.ConstitutionalEnvelopeSummary(
+        max_weight_delta_bps=100,
+        observed_weight_delta_bps=10,
+        allowed_capability_scope=("read",),
+        requested_capability_scope=("read",),
+        within_constitutional_bounds=True,
+    )
+    with pytest.raises(eval_receipt.CryptographyUnavailableError):
+        eval_receipt.sign_evaluation_receipt(
+            receipt_id="rcpt-fail-closed-1",
+            checkpoint_digest="a" * 64,
+            parent_digest="b" * 64,
+            delta_norm_e6=10,
+            budget_ratio_e6=100,
+            forgetting_estimate_e6=0,
+            step_metrics=step_metrics,
+            metacognitive_profile={
+                "metacognitive_accuracy": "pass",
+                "error_recovery": "pass",
+            },
+            constraint_outcomes={"INV-1": "pass"},
+            guardrail_policy_delta=policy_delta,
+            constitutional_envelope=envelope,
+            benchmark_suite_digest="c" * 64,
+            evaluator_key_id="eval-key-1",
+            private_key_hex="11" * 32,
+            issued_at=1_700_000_000,
+        )
+
+    empty_registry = eval_receipt.EvaluatorKeyRegistry()
+    with pytest.raises(eval_receipt.CryptographyUnavailableError):
+        eval_receipt.verify_evaluation_receipt({}, key_registry=empty_registry)
+
