@@ -77,6 +77,27 @@ class UnauthorizedPhysicalExecutionError(RealityCompilerError):
     """Lançada quando execução física carece de ActionGateAuthorization válido (RC-I11/RC-AC20)."""
 
 
+class DiffPhysicsDiscoveryError(RealityCompilerError):
+    """Erro base fail-closed para descoberta de física diferenciável 2D massa-mola (RC-M08)."""
+
+
+class DiffPhysicsBackendUnavailableError(DiffPhysicsDiscoveryError):
+    """Lançada quando o backend opcional de física diferenciável (ex.: PyTorch) não está instalado."""
+
+
+class DiffPhysicsConvergenceError(DiffPhysicsDiscoveryError):
+    """Lançada quando a otimização diferenciável não converge dentro da tolerância ou sob congelamento de tamanho."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        result: DiffPhysicsDiscoveryResult | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.result = result
+
+
 # =============================================================================
 # Enumerações Canônicas
 # =============================================================================
@@ -481,6 +502,241 @@ class DiscoveryResult:
 
 
 @dataclass(frozen=True)
+class MassSpringFrame:
+    """Frame 2D sintético representando a densidade espacial de partículas massa-mola (RC-M08)."""
+
+    time_step: int
+    pixels: tuple[tuple[float, ...], ...]
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.time_step, bool)
+            or not isinstance(self.time_step, int)
+            or self.time_step < 0
+        ):
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: time_step do frame sintético deve ser inteiro >= 0."
+            )
+        if not self.pixels or not self.pixels[0]:
+            raise DiffPhysicsDiscoveryError("FAIL_CLOSED: frame sintético 2D não pode ser vazio.")
+        width = len(self.pixels[0])
+        for row in self.pixels:
+            if len(row) != width:
+                raise DiffPhysicsDiscoveryError(
+                    "FAIL_CLOSED: frame sintético 2D deve ser retangular (todas as linhas com a mesma largura)."
+                )
+            for pixel in row:
+                if (
+                    isinstance(pixel, bool)
+                    or not isinstance(pixel, (int, float))
+                    or not math.isfinite(float(pixel))
+                ):
+                    raise DiffPhysicsDiscoveryError(
+                        "FAIL_CLOSED: frame sintético 2D contém valor de pixel não finito ou inválido."
+                    )
+
+    @property
+    def height(self) -> int:
+        return len(self.pixels)
+
+    @property
+    def width(self) -> int:
+        return len(self.pixels[0])
+
+
+@dataclass(frozen=True)
+class MassSpringTrajectorySpec:
+    """Especificação auditável de sequência de frames sintéticos 2D massa-mola (RC-M08/RC-I02)."""
+
+    frames: tuple[MassSpringFrame, ...]
+    initial_positions: tuple[tuple[float, float], ...]
+    initial_velocities: tuple[tuple[float, float], ...]
+    masses: tuple[float, ...]
+    dt: float
+    damping: float = 0.05
+    grid_min: float = -2.0
+    grid_max: float = 2.0
+    is_synthetic: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.is_synthetic:
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: sequência de frames do backend diferenciável deve declarar is_synthetic=True (RC-I02/RC-T002)."
+            )
+        if len(self.frames) < 3:
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: sequência de frames sintéticos exige ao menos 3 frames para otimização de trajetória."
+            )
+        expected_h = self.frames[0].height
+        expected_w = self.frames[0].width
+        for expected_idx, frame in enumerate(self.frames):
+            if not isinstance(frame, MassSpringFrame):
+                raise DiffPhysicsDiscoveryError(
+                    "FAIL_CLOSED: todos os frames devem ser instâncias de MassSpringFrame."
+                )
+            if frame.height != expected_h or frame.width != expected_w:
+                raise DiffPhysicsDiscoveryError(
+                    "FAIL_CLOSED: todos os frames da sequência devem possuir as mesmas dimensões (H, W)."
+                )
+            if frame.time_step != expected_idx:
+                raise DiffPhysicsDiscoveryError(
+                    f"FAIL_CLOSED: time_step fora de ordem sequencial (esperado {expected_idx}, obtido {frame.time_step})."
+                )
+        n_particles = len(self.initial_positions)
+        if n_particles < 2:
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: sistema massa-mola 2D exige ao menos 2 partículas."
+            )
+        if len(self.initial_velocities) != n_particles or len(self.masses) != n_particles:
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: initial_positions, initial_velocities e masses devem ter o mesmo número de partículas."
+            )
+        for pair in (*self.initial_positions, *self.initial_velocities):
+            if len(pair) != 2 or any(
+                isinstance(coord, bool) or not math.isfinite(float(coord)) for coord in pair
+            ):
+                raise DiffPhysicsDiscoveryError(
+                    "FAIL_CLOSED: posições e velocidades 2D devem conter pares finitos (x, y)."
+                )
+        for mass in self.masses:
+            if isinstance(mass, bool) or not math.isfinite(float(mass)) or float(mass) <= 0.0:
+                raise DiffPhysicsDiscoveryError(
+                    "FAIL_CLOSED: todas as massas devem ser finitas e estritamente positivas."
+                )
+        if isinstance(self.dt, bool) or not math.isfinite(float(self.dt)) or float(self.dt) <= 0.0:
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: dt deve ser finito e estritamente positivo."
+            )
+        if (
+            isinstance(self.damping, bool)
+            or not math.isfinite(float(self.damping))
+            or float(self.damping) < 0.0
+        ):
+            raise DiffPhysicsDiscoveryError("FAIL_CLOSED: damping deve ser finito e >= 0.")
+        if (
+            not math.isfinite(float(self.grid_min))
+            or not math.isfinite(float(self.grid_max))
+            or float(self.grid_min) >= float(self.grid_max)
+        ):
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: grid_min deve ser finito e estritamente menor que grid_max."
+            )
+
+    @property
+    def num_particles(self) -> int:
+        return len(self.initial_positions)
+
+    @property
+    def frame_shape(self) -> tuple[int, int]:
+        return (self.frames[0].height, self.frames[0].width)
+
+
+@dataclass(frozen=True)
+class DiffPhysicsDiscoveryConfig:
+    """Hiperparâmetros auditáveis de otimização diferenciável 2D massa-mola (RC-M08)."""
+
+    steps: int = 200
+    learning_rate: float = 0.08
+    l1_sparsity: float = 1e-4
+    connectivity_threshold: float = 1.0
+    max_frame_mse: float = 1e-3
+    initial_stiffness: float = 3.0
+    initial_rest_length: float = 1.0
+    initial_particle_radius: float = 0.22
+    freeze_size: bool = False
+    fail_on_non_convergence: bool = True
+    seed: int = 42
+
+    def __post_init__(self) -> None:
+        if isinstance(self.steps, bool) or not isinstance(self.steps, int) or self.steps < 1:
+            raise DiffPhysicsDiscoveryError("FAIL_CLOSED: steps deve ser inteiro >= 1.")
+        if (
+            isinstance(self.learning_rate, bool)
+            or not math.isfinite(float(self.learning_rate))
+            or float(self.learning_rate) <= 0.0
+        ):
+            raise DiffPhysicsDiscoveryError("FAIL_CLOSED: learning_rate deve ser finito e > 0.")
+        if (
+            isinstance(self.l1_sparsity, bool)
+            or not math.isfinite(float(self.l1_sparsity))
+            or float(self.l1_sparsity) < 0.0
+        ):
+            raise DiffPhysicsDiscoveryError("FAIL_CLOSED: l1_sparsity deve ser finito e >= 0.")
+        if (
+            isinstance(self.connectivity_threshold, bool)
+            or not math.isfinite(float(self.connectivity_threshold))
+            or float(self.connectivity_threshold) < 0.0
+        ):
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: connectivity_threshold deve ser finito e >= 0."
+            )
+        if (
+            isinstance(self.max_frame_mse, bool)
+            or not math.isfinite(float(self.max_frame_mse))
+            or float(self.max_frame_mse) <= 0.0
+        ):
+            raise DiffPhysicsDiscoveryError("FAIL_CLOSED: max_frame_mse deve ser finito e > 0.")
+        if (
+            isinstance(self.initial_stiffness, bool)
+            or not math.isfinite(float(self.initial_stiffness))
+            or float(self.initial_stiffness) < 0.0
+        ):
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: initial_stiffness deve ser finito e >= 0."
+            )
+        if (
+            isinstance(self.initial_rest_length, bool)
+            or not math.isfinite(float(self.initial_rest_length))
+            or float(self.initial_rest_length) <= 0.0
+        ):
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: initial_rest_length deve ser finito e > 0."
+            )
+        if (
+            isinstance(self.initial_particle_radius, bool)
+            or not math.isfinite(float(self.initial_particle_radius))
+            or float(self.initial_particle_radius) <= 0.0
+        ):
+            raise DiffPhysicsDiscoveryError(
+                "FAIL_CLOSED: initial_particle_radius deve ser finito e > 0."
+            )
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int):
+            raise DiffPhysicsDiscoveryError("FAIL_CLOSED: seed deve ser inteiro válido.")
+
+
+@dataclass(frozen=True)
+class MassSpringSpringEstimate:
+    """Estimativa de rigidez e conectividade para um par não-ordenado de partículas (i < j)."""
+
+    particle_i: int
+    particle_j: int
+    stiffness: float
+    connected: bool
+    rest_length: float
+
+
+@dataclass(frozen=True)
+class DiffPhysicsDiscoveryResult:
+    """Resultado auditável da descoberta diferenciável de rigidez/conectividade 2D massa-mola (RC-M08)."""
+
+    backend: str
+    converged: bool
+    steps_executed: int
+    initial_frame_mse: float
+    final_frame_mse: float
+    estimated_rest_length: float
+    estimated_particle_radius: float
+    freeze_size: bool
+    size_grad_norm: float
+    springs: tuple[MassSpringSpringEstimate, ...]
+    stiffness_matrix: tuple[tuple[float, ...], ...]
+    adjacency_matrix: tuple[tuple[bool, ...], ...]
+    is_synthetic: bool
+    epistemic_category: str
+    reproducibility_metadata: ReproducibilityMetadata
+
+
+@dataclass(frozen=True)
 class ModelSpec:
     """Especificação de modelo para compilação verificada e execução (RC-M09/RC-M10)."""
 
@@ -647,6 +903,39 @@ class ModelDiscoveryProtocol(Protocol):
     """Interface pública de descoberta simbólica multiobjetivo (RC-M08)."""
 
     def discover(self, dataset: Sequence[tuple[float, float]]) -> DiscoveryResult: ...
+
+
+@runtime_checkable
+class DifferentiablePhysicsDiscoveryProtocol(Protocol):
+    """Interface pública para backends opcionais de física diferenciável 2D massa-mola (RC-M08)."""
+
+    def is_available(self) -> bool: ...
+
+    @property
+    def backend_name(self) -> str: ...
+
+    def render_synthetic_frames(
+        self,
+        *,
+        initial_positions: Sequence[tuple[float, float]],
+        initial_velocities: Sequence[tuple[float, float]],
+        masses: Sequence[float],
+        stiffness_matrix: Sequence[Sequence[float]],
+        rest_length: float,
+        particle_radius: float,
+        num_frames: int,
+        dt: float,
+        damping: float = 0.05,
+        frame_size: int = 16,
+        grid_min: float = -2.0,
+        grid_max: float = 2.0,
+    ) -> MassSpringTrajectorySpec: ...
+
+    def discover_mass_spring(
+        self,
+        spec: MassSpringTrajectorySpec,
+        config: DiffPhysicsDiscoveryConfig | None = None,
+    ) -> DiffPhysicsDiscoveryResult: ...
 
 
 @runtime_checkable
