@@ -96,16 +96,26 @@ def test_plasma_noise_degrades_qpe_output():
 
 
 @pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
-@pytest.mark.parametrize("phase", [0.30, 10.5 / 32])
-def test_qpe_non_dyadic_confidence_matches_empirical_shots(phase: float):
+@pytest.mark.parametrize(
+    ("phase", "expected_approx"),
+    [
+        (0.30, 0.5635),
+        (10.5 / 32, 0.418),
+    ],
+)
+def test_qpe_non_dyadic_confidence_matches_empirical_shots(phase: float, expected_approx: float):
     r = run_qpe(phase, n_est=5, shots=1024, seed=42)
-    total_shots = sum(r["counts"].values())
-    expected_conf = max(r["counts"].values()) / total_shots
+    counts = r["counts"]
+    total_shots = sum(counts.values())
+    expected_conf = max(counts.values()) / total_shots
     assert total_shots == 1024
+    assert len(counts) > 1
     assert r["confidence"] == pytest.approx(expected_conf, abs=1e-12)
     assert 0.0 < r["confidence"] < 0.9
+    assert r["confidence"] == pytest.approx(expected_approx, abs=0.05)
     assert r["simulation_mode"] == "ideal_statevector"
     assert r["execution_regime"] == "local_aer_ideal"
+    assert r["noise_model"] == "none"
     assert r["backend"] == "qiskit.primitives.StatevectorSampler"
     assert r["authority"] == SIMULATION_AUTHORITY
     assert r["authority_eligible"] is False
@@ -205,6 +215,49 @@ def test_qpe_rejects_unconfigured_qpu_hardware_and_invalid_regime():
 
     with pytest.raises(ValueError, match="readout_error"):
         run_qpe(0.25, n_est=4, shots=64, simulation_mode="noisy_simulator", readout_error=0.8)
+
+
+@pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")
+def test_qpe_provenance_and_authority_boundary():
+    required_fields = {
+        "confidence",
+        "execution_envelope",
+        "execution_regime",
+        "noise_model",
+        "backend",
+        "sdk_version",
+        "seed",
+        "authority_eligible",
+        "quantum_execution_envelope",
+    }
+    assert required_fields.issubset(QPEResult.__required_keys__)
+
+    raw = run_qpe(0.30, n_est=5, shots=1024, seed=42)
+    assert raw["execution_regime"] == "local_aer_ideal"
+    assert raw["noise_model"] == "none"
+    assert raw["backend"] == "qiskit.primitives.StatevectorSampler"
+    assert isinstance(raw["sdk_version"], str) and len(raw["sdk_version"]) > 0
+    assert raw["seed"] == 42
+    assert raw["authority_eligible"] is False
+    assert raw["quantum_execution_envelope"]["execution_regime"] == "local_aer_ideal"
+
+    clean = run_qpe_with_plasma_noise(0.30, n_est=5, shots=1024, density_perturb=0.0, seed=42)
+    assert clean["execution_regime"] == "local_aer_ideal"
+    assert clean["noise_model"] == "none"
+    assert clean["backend"] == "qiskit.primitives.StatevectorSampler"
+    assert clean["sdk_version"] == raw["sdk_version"]
+    assert clean["seed"] == 42
+    assert clean["authority_eligible"] is False
+    assert clean["quantum_execution_envelope"]["execution_regime"] == "local_aer_ideal"
+
+    noisy = run_qpe_with_plasma_noise(0.30, n_est=5, shots=1024, density_perturb=10.0, seed=42)
+    assert noisy["execution_regime"] == "local_aer_ideal"
+    assert noisy["noise_model"] == "classical_postprocess"
+    assert noisy["backend"] == "qiskit.primitives.StatevectorSampler"
+    assert noisy["sdk_version"] == raw["sdk_version"]
+    assert noisy["seed"] == 42
+    assert noisy["authority_eligible"] is False
+    assert noisy["confidence"] < raw["confidence"] < 1.0
 
 
 @pytest.mark.skipif(not QISKIT_OK, reason="Qiskit não disponível (extra 'quantum')")

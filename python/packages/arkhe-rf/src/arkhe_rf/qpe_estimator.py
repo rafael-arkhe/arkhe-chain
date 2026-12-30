@@ -45,17 +45,19 @@ class _QPEResultRequired(TypedDict):
     simulation_mode: ExecutionRegime
     execution_envelope: QuantumExecutionEnvelope
     execution_regime: str
+    noise_model: Literal["none", "classical_postprocess"] | dict[str, float]
     backend: str
     authority: str
     sdk_version: str
-    authority_eligible: bool
+    authority_eligible: Literal[False]
     quantum_execution_envelope: dict[str, Any]
 
 
 class QPEResult(_QPEResultRequired, total=False):
+    """Contrato de saída do estimador QPE com proveniência e fronteira de autoridade."""
+
     plasma_noise: float
     density_perturb: float
-    noise_model: dict[str, float]
 
 
 __all__ = [
@@ -73,6 +75,7 @@ __all__ = [
     "run_qpe",
     "run_qpe_with_plasma_noise",
 ]
+
 
 try:
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister, transpile
@@ -226,8 +229,9 @@ def run_qpe(
     Returns:
         `QPEResult` contendo `phi_estimated` ∈ [0, 1), `k_decimal`, `confidence`
         empírica (`counts[top_bitstring] / sum(counts.values())`), `counts`,
-        `n_est` e metadados de proveniência (`shots`, `seed`, `execution_regime`,
-        `backend`, `authority`).
+        `n_est` e metadados obrigatórios de proveniência (`shots`, `seed`,
+        `simulation_mode`, `execution_regime`, `noise_model`, `backend`,
+        `sdk_version`, `authority`, `authority_eligible=False`).
     """
     if not QISKIT_AVAILABLE:
         raise ImportError("qiskit necessário. `pip install 'arkhe-rf[quantum]'`")
@@ -248,7 +252,7 @@ def run_qpe(
     phase = float(unitary_phase) % 1.0
     qc = _build_qpe_circuit(phase, n_est_int)
 
-    noise_metadata: dict[str, float] | None = None
+    noise_metadata: Literal["none", "classical_postprocess"] | dict[str, float] = "none"
     if regime == "ideal_statevector":
         adapter = StatevectorSamplerAdapter(signer_id="arkhe-rf-qpe-estimator")
         raw_counts, signed_envelope = adapter.run(
@@ -327,14 +331,13 @@ def run_qpe(
         "simulation_mode": regime,
         "execution_envelope": execution_envelope,
         "execution_regime": str(signed_envelope["execution_regime"]),
+        "noise_model": noise_metadata,
         "backend": backend_name,
         "authority": SIMULATION_AUTHORITY,
         "sdk_version": str(signed_envelope["sdk_version"]),
         "authority_eligible": False,
         "quantum_execution_envelope": signed_envelope,
     }
-    if noise_metadata is not None:
-        result["noise_model"] = noise_metadata
     return result
 
 
@@ -376,6 +379,8 @@ def run_qpe_with_plasma_noise(
         result["phi_estimated"] = noise["phi_noisy"]
         result["k_decimal"] = noise["k_noisy"]
         result["confidence"] *= noise["confidence"]
+        if result["noise_model"] == "none":
+            result["noise_model"] = "classical_postprocess"
         result["plasma_noise"] = noise["phase_noise"]
         result["density_perturb"] = dp
         base_noise = result["execution_envelope"]["noise_model"]
