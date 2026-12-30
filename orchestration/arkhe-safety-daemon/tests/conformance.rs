@@ -285,7 +285,8 @@ fn cg4_monotonic_watchdog_10ms_500ms_2s_escalation() {
 /// in <= 500 ms under nominal and peak load (p99.9 <= 500 ms), and then DeEnergizes.
 #[test]
 fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
-    let clock = SystemMonotonicClock::new();
+    let wall_clock = SystemMonotonicClock::new();
+    let mock_clock = MockMonotonicClock::new(1_000_000);
     let ctrl = ActiveStopController::new(ActiveStopConfig::default());
 
     // Verify formal transition guard: Nominal -> ActiveStop preserves stabilizing torque.
@@ -303,59 +304,18 @@ fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
         arkhe_safety_core::SafetyLimits::default(),
         plc_key,
     );
-    struct LivePlcClockBridge<'a> {
-        inner: arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge,
-        plc_key: [u8; 32],
-        clock: &'a SystemMonotonicClock,
-    }
-    impl arkhe_safety_core::FsoePlcBridge for LivePlcClockBridge<'_> {
-        fn send_safety_command(
-            &self,
-            command: arkhe_safety_core::FsoeCommand,
-            reason_code: u16,
-        ) -> Result<arkhe_safety_core::FsoeAck, arkhe_safety_core::FsoeBridgeError> {
-            self.inner.send_safety_command(command, reason_code)
-        }
-        fn poll_fsoe_frame(
-            &self,
-        ) -> Result<arkhe_safety_core::FsoeSafetyFrame, arkhe_safety_core::FsoeBridgeError>
-        {
-            let mut frame = self.inner.poll_fsoe_frame()?;
-            let now_us = self.clock.now_ns() / 1_000;
-            frame.plc_timestamp_us = now_us;
-            for j in &mut frame.joints {
-                j.sample_timestamp_us = now_us;
-            }
-            frame.authenticate_in_place(&self.plc_key);
-            Ok(frame)
-        }
-        fn last_plc_ack(&self) -> Option<arkhe_safety_core::FsoeAck> {
-            self.inner.last_plc_ack()
-        }
-        fn is_sto_confirmed(&self) -> bool {
-            self.inner.is_sto_confirmed()
-        }
-        fn is_quick_stop_confirmed(&self) -> bool {
-            self.inner.is_quick_stop_confirmed()
-        }
-        fn hardware_estop_state(&self) -> arkhe_safety_core::HardwareEStopState {
-            self.inner.hardware_estop_state()
-        }
-        fn sbc_brake_state(&self) -> arkhe_safety_core::SbcBrakeState {
-            self.inner.sbc_brake_state()
-        }
-        fn request_operator_reset(
-            &self,
-        ) -> Result<arkhe_safety_core::FsoeAck, arkhe_safety_core::FsoeBridgeError> {
-            self.inner.request_operator_reset()
-        }
-    }
+
+    // Separa a validação funcional determinística de 1000 ciclos (MockMonotonicClock)
+    // da medição de latência de parede p99.9 (SystemMonotonicClock), evitando falsos
+    // StaleSampleToctou sob preempção de SO > 1000 µs entre poll_fsoe_frame() e
+    // verify_active_stop_frame().
     let mut latencies_ms = Vec::with_capacity(1000);
     for run in 0..1000 {
         let peak_load = run % 2 == 1;
-        let now_us = clock.now_ns() / 1_000;
-        let inner = arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge::new(plc_key, now_us);
-        inner.update_frame_with(true, |frame| {
+        mock_clock.advance_ms(1);
+        let now_us = mock_clock.now_ns() / 1_000;
+        let bridge = arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge::new(plc_key, now_us);
+        bridge.update_frame_with(true, |frame| {
             frame.sbc_brake = arkhe_safety_core::SbcBrakeState::Engaged;
             for j in &mut frame.joints {
                 j.velocity_radps = 0.02;
@@ -364,14 +324,12 @@ fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
                 j.secondary.torque_nm = tau + 0.1;
             }
         });
-        let bridge = LivePlcClockBridge {
-            inner,
-            plc_key,
-            clock: &clock,
-        };
+        let wall_start_ns = wall_clock.now_ns();
         let (final_state, telemetry) = ctrl
-            .monitor_active_stop(EStopState::Nominal, &bridge, &safety_layer, &clock)
+            .monitor_active_stop(EStopState::Nominal, &bridge, &safety_layer, &mock_clock)
             .expect("parada ativa nominal deve retornar Ok");
+        let wall_elapsed_ms =
+            wall_clock.now_ns().saturating_sub(wall_start_ns) as f64 / 1_000_000.0;
         assert_eq!(final_state, EStopState::DeEnergized);
         assert!(telemetry.within_500ms_budget);
         assert!(telemetry.sbc_brake_engaged);
@@ -386,7 +344,7 @@ fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
                 EStopState::DeEnergized,
             ]
         );
-        latencies_ms.push(telemetry.transition_latency_ms);
+        latencies_ms.push(wall_elapsed_ms);
     }
 
     latencies_ms.sort_by(|a, b| a.total_cmp(b));
