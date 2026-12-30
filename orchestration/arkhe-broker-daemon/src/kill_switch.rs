@@ -13,11 +13,13 @@ use arkhe_core::Digest32;
 use arkhe_kernel::broker_sqlite::{
     AuthenticatedOperator, GlobalKillSwitchState, InitialKillSwitchMode, SqliteDispatchJournal,
 };
+pub use arkhe_kernel::warden::{
+    AuthorityRole, KillHookOutcome, ZombieBoundConfig, ZombieBoundMonitor,
+};
 use arkhe_kernel::warden::{
-    AuthorityRole, CallToken, CallTokenClaims, KillHookOutcome, KillHookOutcomeReport,
-    OutcomeOrigin, OutcomeReportProducer, SignedWardenOrder, WardenCheckAddress, WardenError,
-    WardenOrderKind, WardenStateSnapshot, WardenSubsystem, ZombieBoundMonitor,
-    WARDEN_GLOBAL_ADDRESS,
+    CallToken, CallTokenClaims, KillHookOutcomeReport, OutcomeOrigin, OutcomeReportProducer,
+    SignedWardenOrder, WardenCheckAddress, WardenError, WardenOrderKind, WardenStateSnapshot,
+    WardenSubsystem, WARDEN_GLOBAL_ADDRESS,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1044,7 +1046,7 @@ mod health_tests {
     use arkhe_barrier::preempt::{PreemptionDriver, PreemptionTarget, TerminationResult};
     use arkhe_health::heartbeat::{HeartbeatCheck, HeartbeatLease};
 
-    struct DummyPreemptionDriver;
+    pub(super) struct DummyPreemptionDriver;
 
     impl PreemptionDriver for DummyPreemptionDriver {
         fn terminate(&self, _target: &PreemptionTarget) -> TerminationResult {
@@ -1804,6 +1806,164 @@ mod health_tests {
         assert!(matches!(
             worker_unknown,
             WardenError::WorkerCannotReportUnknown
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::health_tests::DummyPreemptionDriver;
+    use super::*;
+
+    #[test]
+    fn kill_switch_controller_rejects_operator_reset_r_i40() {
+        use arkhe_kernel::warden::{ResetLatchOrder, WardenOrderPayload, WARDEN_FREEZE_STATUS};
+        use ed25519_dalek::SigningKey;
+        use std::collections::BTreeMap;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-broker-warden-ri40-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("kill_switch_warden_ri40.db");
+
+        let authority_sk = SigningKey::from_bytes(&[0x81u8; 32]);
+        let token_sk = SigningKey::from_bytes(&[0x83u8; 32]);
+        let mut issuers = BTreeMap::new();
+        issuers.insert("warden-ops".to_string(), authority_sk.verifying_key());
+
+        let warden = Arc::new(WardenSubsystem::new(issuers, token_sk));
+        let zombie_monitor = ZombieBoundMonitor::new(ZombieBoundConfig::new(500, 150, 50));
+
+        let controller = KillSwitchController::open(&db_path, InitialKillSwitchMode::Open)
+            .unwrap()
+            .with_warden(Arc::clone(&warden))
+            .with_zombie_bound_monitor(zombie_monitor);
+
+        let now = 1_700_002_000;
+
+        // 1. LatchAndRevoke com alvo PostDispatch emite outcome canônico Indeterminate (R-I38).
+        let op_id = Digest32([0xDD; 32]);
+        controller
+            .register_in_flight(
+                op_id,
+                PreemptionTarget::Custom("job-post-dispatch-ri40".into()),
+                PreemptionPhase::PostDispatch,
+            )
+            .unwrap();
+
+        let latch_order = SignedWardenOrder::sign(
+            WardenOrderPayload {
+                order_id: "ord-broker-ri40-latch".into(),
+                issuer: "warden-ops".into(),
+                kind: WardenOrderKind::LatchAndRevoke,
+                target_address: "tool:payments.transfer".into(),
+                revoke_grant_ids: vec!["grant-ri40-revoked".into()],
+                reason: "contenção para teste R-I40".into(),
+                issued_at: now,
+                ttl_secs: 60,
+                authority_role: None,
+            },
+            &authority_sk,
+        )
+        .unwrap();
+        let (_, report) = controller
+            .apply_warden_order(&latch_order, now, &DummyPreemptionDriver)
+            .expect("LatchAndRevoke válida deve aplicar latch e emitir relatório W4");
+        let report = report.expect("relatório W4 deve existir");
+        assert_eq!(report.current_state, KillHookOutcome::Indeterminate);
+        assert_eq!(report.freeze_status, WARDEN_FREEZE_STATUS);
+
+        // 2. R-I40: ResetLatch com AuthorityRole::Operator DEVE ser rejeitado fail-closed.
+        let operator_reset = ResetLatchOrder {
+            order_id: "ord-broker-ri40-reset-operator".into(),
+            issuer: "warden-ops".into(),
+            target_address: "tool:payments.transfer".into(),
+            role: AuthorityRole::Operator,
+            reason: "tentativa de auto-reset pelo operador".into(),
+            issued_at: now + 1,
+            ttl_secs: 60,
+        }
+        .sign(&authority_sk)
+        .unwrap();
+        let err_op = controller
+            .apply_warden_order(&operator_reset, now + 1, &DummyPreemptionDriver)
+            .expect_err("ResetLatch com AuthorityRole::Operator deve falhar fechado (R-I40)");
+        assert!(
+            matches!(
+                err_op,
+                WardenError::NonOperatorAuthorityRequired {
+                    role: Some(AuthorityRole::Operator)
+                }
+            ),
+            "esperado NonOperatorAuthorityRequired(Some(Operator)), obtido: {err_op:?}"
+        );
+        assert!(
+            matches!(
+                controller.check_address("tool:payments.transfer", "grant-ok", "op-1", now + 1),
+                Err(WardenError::AddressLatched { .. })
+            ),
+            "latch deve permanecer ativo após rejeição de Operator"
+        );
+
+        // 3. R-I40: ResetLatch sem authority_role também DEVE falhar fechado.
+        let missing_role_reset = SignedWardenOrder::sign(
+            WardenOrderPayload {
+                order_id: "ord-broker-ri40-reset-none".into(),
+                issuer: "warden-ops".into(),
+                kind: WardenOrderKind::ResetLatch,
+                target_address: "tool:payments.transfer".into(),
+                revoke_grant_ids: vec![],
+                reason: "reset sem papel de autoridade".into(),
+                issued_at: now + 2,
+                ttl_secs: 60,
+                authority_role: None,
+            },
+            &authority_sk,
+        )
+        .unwrap();
+        let err_none = controller
+            .apply_warden_order(&missing_role_reset, now + 2, &DummyPreemptionDriver)
+            .expect_err("ResetLatch sem authority_role deve falhar fechado (R-I40)");
+        assert!(matches!(
+            err_none,
+            WardenError::NonOperatorAuthorityRequired { role: None }
+        ));
+
+        // 4. R-I40 + R-I28: ResetLatch por SafetyOfficer limpa o latch, mas mantém grant revogado.
+        let officer_reset = ResetLatchOrder {
+            order_id: "ord-broker-ri40-reset-officer".into(),
+            issuer: "warden-ops".into(),
+            target_address: "tool:payments.transfer".into(),
+            role: AuthorityRole::SafetyOfficer,
+            reason: "reset supervisionado por SafetyOfficer".into(),
+            issued_at: now + 3,
+            ttl_secs: 60,
+        }
+        .sign(&authority_sk)
+        .unwrap();
+        controller
+            .apply_warden_order(&officer_reset, now + 3, &DummyPreemptionDriver)
+            .expect("ResetLatch por SafetyOfficer deve limpar latch (R-I40)");
+
+        assert!(controller
+            .check_address("tool:payments.transfer", "grant-ok", "op-2", now + 4)
+            .is_ok());
+        assert!(matches!(
+            controller.check_address(
+                "tool:payments.transfer",
+                "grant-ri40-revoked",
+                "op-3",
+                now + 4
+            ),
+            Err(WardenError::GrantPermanentlyRevoked { .. })
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
