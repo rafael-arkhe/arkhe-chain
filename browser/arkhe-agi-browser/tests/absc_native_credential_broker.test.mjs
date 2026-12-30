@@ -1157,7 +1157,7 @@ test("ABSC-FX-040: PlatformCapability impõe SUPPORTED_BY_DOCUMENTATION != TESTE
 /* Integração dos 34 Invariantes (ABSC-I01..ABSC-I34) + CTRL-BASE-001         */
 /* -------------------------------------------------------------------------- */
 
-test("Matriz de conformidade integra todos os 34 invariantes (ABSC-I01..ABSC-I34) e CTRL-BASE-001 sem dependência de absc_c14n_recovery.mjs", () => {
+test("Matriz de conformidade integra todos os 34 invariantes (ABSC-I01..ABSC-I34) e CTRL-BASE-001 em coerência com absc_c14n_recovery.mjs", () => {
   const matrix = buildAbscComplianceMatrix();
   assert.equal(matrix.contract_id, ABSC_CONTRACT_VERSION.contract_id);
   assert.equal(matrix.spec_version, "0.1.0-draft");
@@ -1168,11 +1168,27 @@ test("Matriz de conformidade integra todos os 34 invariantes (ABSC-I01..ABSC-I34
     [...ABSC_INVARIANT_IDS],
   );
 
-  // Confirma que nenhum invariante referencia absc_c14n_recovery.mjs (PR 5 paralelo)
-  for (const item of matrix.invariants) {
+  const byId = new Map(matrix.invariants.map((item) => [item.invariant_id, item]));
+
+  // ABSC-I03 declara 27 campos TLV (ABSC-CAPABILITY-C14N-1) e referencia absc_c14n_recovery.mjs
+  const i03 = byId.get("ABSC-I03");
+  assert.ok(i03);
+  assert.ok(i03.enforced_by.includes("27 campos TLV"));
+  assert.ok(!i03.enforced_by.includes("17 campos"));
+  assert.ok(i03.module_path.includes("trust_layer.mjs"));
+  assert.ok(i03.module_path.includes("absc_c14n_recovery.mjs"));
+
+  // ABSC-I27..ABSC-I30 refletem a cobertura conjunta de extension_webext.mjs e absc_c14n_recovery.mjs
+  for (const invId of ["ABSC-I27", "ABSC-I28", "ABSC-I29", "ABSC-I30"]) {
+    const entry = byId.get(invId);
+    assert.ok(entry, `Invariante ausente na matriz: ${invId}`);
     assert.ok(
-      !item.module_path.includes("absc_c14n_recovery"),
-      `Referência indevida a PR 5 paralelo em ${item.invariant_id}`,
+      entry.module_path.includes("extension_webext.mjs"),
+      `${invId} deve referenciar extension_webext.mjs`,
+    );
+    assert.ok(
+      entry.module_path.includes("absc_c14n_recovery.mjs"),
+      `${invId} deve referenciar absc_c14n_recovery.mjs`,
     );
   }
 

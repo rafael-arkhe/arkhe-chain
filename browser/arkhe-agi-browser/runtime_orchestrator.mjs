@@ -101,6 +101,9 @@ import {
   CredentialBroker,
   CredentialBrokerError,
   INSTRUCTION_HIERARCHY_LEVELS,
+  PLATFORM_ASSURANCE_LEVELS,
+  PlatformCapabilityError,
+  PlatformCapabilityRegistry,
   SecretLeakageError,
   createBrowserSourceRecord,
   validateInstructionHierarchy,
@@ -1109,6 +1112,18 @@ export class ArkheAgiBrowserRuntime {
         clock,
       });
     this.controlRegistry = options.controlRegistry ?? new ControlRegistry({ clock });
+    if (
+      options.platformCapabilityRegistry !== undefined &&
+      options.platformCapabilityRegistry !== null &&
+      !(options.platformCapabilityRegistry instanceof PlatformCapabilityRegistry)
+    ) {
+      throw new PlatformCapabilityError(
+        BROKER_REJECTION_CODES.REJECTED_INVALID_PLATFORM_CAPABILITY,
+        "platformCapabilityRegistry deve ser uma instância válida de PlatformCapabilityRegistry.",
+      );
+    }
+    this.platformCapabilityRegistry =
+      options.platformCapabilityRegistry ?? new PlatformCapabilityRegistry({ clock });
 
     // Valida injeção explícita e modo absc_strict fail-closed via AbscRuntimeTransitionAdapter
     const abscIssuerPrivateKey =
@@ -2292,6 +2307,34 @@ export class ArkheAgiBrowserRuntime {
   }
 
   /**
+   * Registra uma capacidade de plataforma no `PlatformCapabilityRegistry` (`ABSC-I21..I24`).
+   * @param {Record<string, unknown>} capability
+   * @returns {Readonly<Record<string, unknown>>}
+   */
+  registerPlatformCapability(capability) {
+    return this.platformCapabilityRegistry.register(capability);
+  }
+
+  /**
+   * Promove uma capacidade de plataforma mediante `verification_artifact` SHA-256 válido
+   * e teste negativo/adversarial aprovado em runtime (`ABSC-I22..I23`).
+   * @param {string} capabilityId
+   * @param {Record<string, unknown>} promotionRequest
+   * @returns {Readonly<Record<string, unknown>>}
+   */
+  promotePlatformCapability(capabilityId, promotionRequest) {
+    return this.platformCapabilityRegistry.promote(capabilityId, promotionRequest);
+  }
+
+  /**
+   * Lista todas as capacidades de plataforma registradas (`ABSC-I21..I24`).
+   * @returns {readonly Readonly<Record<string, unknown>>[]}
+   */
+  listPlatformCapabilities() {
+    return this.platformCapabilityRegistry.list();
+  }
+
+  /**
    * Valida fail-closed uma configuração ou manifesto contra o congelamento pré-G5 (`ADR-032`).
    * @param {Record<string, unknown>} configOrManifest
    * @returns {Readonly<Record<string, unknown>>}
@@ -2320,13 +2363,37 @@ export class ArkheAgiBrowserRuntime {
 
   /**
    * Constrói snapshot auditável do Trust Monitor (`CTRL-I08`) com os 4 contadores
-   * estritamente separados e validação fail-closed dos limites `CTRL-EXT-LIMIT-01..06`.
+   * estritamente separados, validação fail-closed dos limites `CTRL-EXT-LIMIT-01..06`
+   * e exposição segregada das capacidades de plataforma (`PlatformCapabilityRegistry`, `ABSC-I21..I24`).
    * @param {{ mode?: string, overrideRecords?: object[] }} [options]
    * @returns {Readonly<Record<string, unknown>>}
    */
   getTrustMonitorSnapshot(options = {}) {
     const mode = options.mode ?? EXECUTION_MODE.EXTENSION_ONLY;
     assertPreG5ExtensionOnlyScope({ execution_mode: mode });
+
+    const attachPlatformCapabilities = (baseSnapshot) => {
+      const platformCapabilities = this.platformCapabilityRegistry.list();
+      const platformCapabilityCounts = Object.freeze({
+        [PLATFORM_ASSURANCE_LEVELS.ENFORCED_VERIFIED]: platformCapabilities.filter(
+          (cap) => cap.assurance_level === PLATFORM_ASSURANCE_LEVELS.ENFORCED_VERIFIED,
+        ).length,
+        [PLATFORM_ASSURANCE_LEVELS.TESTED]: platformCapabilities.filter(
+          (cap) => cap.assurance_level === PLATFORM_ASSURANCE_LEVELS.TESTED,
+        ).length,
+        [PLATFORM_ASSURANCE_LEVELS.SUPPORTED_BY_DOCUMENTATION]: platformCapabilities.filter(
+          (cap) => cap.assurance_level === PLATFORM_ASSURANCE_LEVELS.SUPPORTED_BY_DOCUMENTATION,
+        ).length,
+        [PLATFORM_ASSURANCE_LEVELS.UNSUPPORTED]: platformCapabilities.filter(
+          (cap) => cap.assurance_level === PLATFORM_ASSURANCE_LEVELS.UNSUPPORTED,
+        ).length,
+      });
+      return deepFreeze({
+        ...baseSnapshot,
+        platform_capabilities: platformCapabilities,
+        platform_capability_counts: platformCapabilityCounts,
+      });
+    };
 
     if (Array.isArray(options.overrideRecords)) {
       assertExtensionScopeTruth(options.overrideRecords, { mode });
@@ -2335,7 +2402,7 @@ export class ArkheAgiBrowserRuntime {
         counts: overrideSnapshot.counts,
         limits: overrideSnapshot.extension_only_limits,
       });
-      return overrideSnapshot;
+      return attachPlatformCapabilities(overrideSnapshot);
     }
 
     const defaultLimitsById = new Map(
@@ -2392,7 +2459,7 @@ export class ArkheAgiBrowserRuntime {
       counts: snapshot.counts,
       limits: snapshot.extension_only_limits,
     });
-    return snapshot;
+    return attachPlatformCapabilities(snapshot);
   }
 
   /**
@@ -2437,6 +2504,7 @@ export class ArkheAgiBrowserRuntime {
       contained_global: this.containmentManager.isContained("GLOBAL"),
       absc_strict: this.abscStrict,
       absc_adapter_active: this.abscTransitionAdapter.isActive(),
+      platform_capabilities_count: this.platformCapabilityRegistry.list().length,
     });
   }
 }

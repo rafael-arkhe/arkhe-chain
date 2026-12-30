@@ -17,6 +17,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   AbscRuntimeTransitionAdapter,
@@ -40,12 +43,18 @@ import {
 } from "../absc_c14n_recovery.mjs";
 
 import {
+  ABSC_INVARIANT_IDS,
   BROKER_REJECTION_CODES,
   CREDENTIAL_FILL_STATES,
   CredentialBroker,
   CredentialBrokerError,
   INSTRUCTION_HIERARCHY_LEVELS,
+  PLATFORM_ASSURANCE_LEVELS,
+  PLATFORM_CAPABILITY_SCHEMA_FIELDS,
+  PlatformCapabilityError,
+  PlatformCapabilityRegistry,
   SecretLeakageError,
+  buildAbscComplianceMatrix,
   verifyBrowserSourceRecord,
 } from "../absc_native_credential_broker.mjs";
 
@@ -641,7 +650,7 @@ test("E2E-07 (ADR-032 Scope Freeze): runtime bloqueia fail-closed nativeMessagin
   }
 });
 
-test("E2E-07 (Consumidor ABSC-I29/I30): crash pós-INTENT_DURABLE/DISPATCHED reconcilia para UNCONFIRMED e bloqueia blind retry no ArkheAgiBrowserRuntime", async () => {
+test("E2E-08 (Consumidor ABSC-I29/I30): crash pós-INTENT_DURABLE/DISPATCHED reconcilia para UNCONFIRMED e bloqueia blind retry no ArkheAgiBrowserRuntime", async () => {
   const runtime = createRuntime();
   runtime.policyEngine.registerRule({
     id: "rule_allow_submit_crash",
@@ -715,7 +724,7 @@ test("E2E-07 (Consumidor ABSC-I29/I30): crash pós-INTENT_DURABLE/DISPATCHED rec
   assert.equal(runtime.effectJournal.verifyIntegrity().valid, true);
 });
 
-test("E2E-08 (Consumidor ABSC-I29): crash após INTENT_DURABLE antes de DISPATCHED reconcilia para CANCELLED_BEFORE_DISPATCH", async () => {
+test("E2E-09 (Consumidor ABSC-I29): crash após INTENT_DURABLE antes de DISPATCHED reconcilia para CANCELLED_BEFORE_DISPATCH", async () => {
   const runtime = createRuntime();
   runtime.policyEngine.registerRule({
     id: "rule_allow_click_predispatch",
@@ -757,7 +766,7 @@ test("E2E-08 (Consumidor ABSC-I29): crash após INTENT_DURABLE antes de DISPATCH
   );
 });
 
-test("E2E-09 (Consumidor ABSC-I31/I32): CredentialBroker executa blind autofill sem expor segredo e bloqueia vazamento no EffectLedger", async () => {
+test("E2E-10 (Consumidor ABSC-I31/I32): CredentialBroker executa blind autofill sem expor segredo e bloqueia vazamento no EffectLedger", async () => {
   const runtime = createRuntime();
   runtime.registerTab({
     profile_id: "profile_main",
@@ -813,7 +822,7 @@ test("E2E-09 (Consumidor ABSC-I31/I32): CredentialBroker executa blind autofill 
   assert.equal(runtime.effectLedger.getEntries().length, entriesBefore);
 });
 
-test("E2E-10 (Consumidor ABSC-I26/I34): capturePageContext emite BrowserSourceRecord verificado e bloqueia prompt injection via validateInstructionHierarchy", async () => {
+test("E2E-11 (Consumidor ABSC-I26/I34): capturePageContext emite BrowserSourceRecord verificado e bloqueia prompt injection via validateInstructionHierarchy", async () => {
   const runtime = createRuntime();
   runtime.policyEngine.registerRule({
     id: "rule_allow_nav_hierarchy",
@@ -867,7 +876,7 @@ test("E2E-10 (Consumidor ABSC-I26/I34): capturePageContext emite BrowserSourceRe
   );
 });
 
-test("E2E-11 (Consumidor ABSC-CAPABILITY-C14N-1): AbscCapabilityGate lineariza capability TLV-27 e bloqueia revogação concorrente antes do dispatch", async () => {
+test("E2E-12 (Consumidor ABSC-CAPABILITY-C14N-1): AbscCapabilityGate lineariza capability TLV-27 e bloqueia revogação concorrente antes do dispatch", async () => {
   const runtime = createRuntime();
   runtime.policyEngine.registerRule({
     id: "rule_allow_click_gate",
@@ -985,7 +994,7 @@ function createAbscStrictRuntime(overrides = {}) {
   };
 }
 
-test("E2E-12 (absc_strict fail-closed na inicialização): exige AbscCapabilityGate, Mv3RecoveryCoordinator e CredentialBroker válidos", () => {
+test("E2E-13 (absc_strict fail-closed na inicialização): exige AbscCapabilityGate, Mv3RecoveryCoordinator e CredentialBroker válidos", () => {
   const fixedNow = 1_767_000_000_000;
   const clock = () => fixedNow;
   const issuerKeyPair = crypto.generateKeyPairSync("ed25519");
@@ -1064,7 +1073,7 @@ test("E2E-12 (absc_strict fail-closed na inicialização): exige AbscCapabilityG
   assert.deepEqual(rec.cancelled_before_dispatch, []);
 });
 
-test("E2E-13 (absc_strict: true fluxo feliz): valida Capability ABSC-CAPABILITY-C14N-1 (27 campos TLV Ed25519), persiste INTENT_DURABLE no IndexedDB e mantém EffectLedger íntegro", async () => {
+test("E2E-14 (absc_strict: true fluxo feliz): valida Capability ABSC-CAPABILITY-C14N-1 (27 campos TLV Ed25519), persiste INTENT_DURABLE no IndexedDB e mantém EffectLedger íntegro", async () => {
   const { runtime, journal } = createAbscStrictRuntime();
 
   assert.ok(runtime.abscTransitionAdapter instanceof AbscRuntimeTransitionAdapter);
@@ -1152,7 +1161,7 @@ test("E2E-13 (absc_strict: true fluxo feliz): valida Capability ABSC-CAPABILITY-
   assert.equal(runtime.verifyLedgerChain().valid, true);
 });
 
-test("E2E-14 (absc_strict provas negativas): chave ausente, revogação concorrente, TOCTOU navigation_generation e ACK != COMPLETED falham fechado", async () => {
+test("E2E-15 (absc_strict provas negativas): chave ausente, revogação concorrente, TOCTOU navigation_generation e ACK != COMPLETED falham fechado", async () => {
   // 1. Sem chave privada Ed25519 (e sem absc_capability pré-assinada) => ABSC_INVALID_SIGNATURE
   {
     const { runtime } = createAbscStrictRuntime({
@@ -1316,7 +1325,7 @@ test("E2E-14 (absc_strict provas negativas): chave ausente, revogação concorre
   }
 });
 
-test("E2E-15 (absc_strict P0-01 Recuperação MV3): crash pós-INTENT_DURABLE bloqueia despacho e crash pós-DISPATCHED reconcilia para UNCONFIRMED sem blind retry", async () => {
+test("E2E-16 (absc_strict P0-01 Recuperação MV3): crash pós-INTENT_DURABLE bloqueia despacho e crash pós-DISPATCHED reconcilia para UNCONFIRMED sem blind retry", async () => {
   const { runtime, journal, mv3RecoveryCoordinator } = createAbscStrictRuntime();
   runtime.policyEngine.registerRule({
     id: "rule_allow_mv3",
@@ -1388,7 +1397,7 @@ test("E2E-15 (absc_strict P0-01 Recuperação MV3): crash pós-INTENT_DURABLE bl
   assert.equal(journal.verifyIntegrity().valid, true);
 });
 
-test("E2E-16 (absc_strict P0-03 CredentialBroker): blind autofill na origem exata sem vazamento de segredo e rejeição fail-closed em origem divergente, cofre indisponível ou vazamento", async () => {
+test("E2E-17 (absc_strict P0-03 CredentialBroker): blind autofill na origem exata sem vazamento de segredo e rejeição fail-closed em origem divergente, cofre indisponível ou vazamento", async () => {
   const { runtime, credentialBroker, journal } = createAbscStrictRuntime();
   const secretValue = "S3gr3d0-Ultr4-C0nf1d3nc14l-Arkhe!";
 
@@ -1539,4 +1548,175 @@ test("E2E-16 (absc_strict P0-03 CredentialBroker): blind autofill na origem exat
   assert.equal(leakRes.ok, false);
   assert.equal(leakRes.reason_code, BROKER_REJECTION_CODES.REJECTED_SECRET_LEAKAGE_DETECTED);
   assert.equal(JSON.stringify(leakRes).includes(secretValue), false);
+});
+
+test("E2E-18 (Consumidor ABSC-I21..I24 + Matriz ABSC): PlatformCapabilityRegistry integrado ao ArkheAgiBrowserRuntime/Trust Monitor e buildAbscComplianceMatrix() coerente com ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1.md", () => {
+  // 1. Injeção inválida de platformCapabilityRegistry falha fechado
+  assert.throws(
+    () => createRuntime({ platformCapabilityRegistry: { fake: true } }),
+    (err) =>
+      err instanceof PlatformCapabilityError &&
+      err.code === BROKER_REJECTION_CODES.REJECTED_INVALID_PLATFORM_CAPABILITY,
+  );
+
+  const runtime = createRuntime();
+  assert.ok(runtime.platformCapabilityRegistry instanceof PlatformCapabilityRegistry);
+  assert.equal(runtime.listPlatformCapabilities().length, 0);
+
+  // 2. Registro de capacidade em SUPPORTED_BY_DOCUMENTATION (schema de 8 campos, ABSC-I21..I22)
+  const docCap = runtime.registerPlatformCapability({
+    capability_id: "webext.tabs.originBinding",
+    browser_name: "chromium",
+    browser_version: "132.0",
+    manifest_version: 3,
+    supported: true,
+    assurance_level: PLATFORM_ASSURANCE_LEVELS.SUPPORTED_BY_DOCUMENTATION,
+    limitations: ["Requer validação adversarial em navegador Chromium MV3 real."],
+    verification_artifact: null,
+  });
+
+  for (const field of PLATFORM_CAPABILITY_SCHEMA_FIELDS) {
+    assert.ok(Object.prototype.hasOwnProperty.call(docCap, field), `Campo ausente: ${field}`);
+  }
+  assert.equal(docCap.assurance_level, PLATFORM_ASSURANCE_LEVELS.SUPPORTED_BY_DOCUMENTATION);
+
+  // 3. Prova negativa ABSC-I22/I23: promoção sem teste negativo ou com hash zerado falha fechado
+  assert.throws(
+    () =>
+      runtime.promotePlatformCapability("webext.tabs.originBinding", {
+        target_level: PLATFORM_ASSURANCE_LEVELS.TESTED,
+        verification_artifact: {
+          artifact_sha256: "0".repeat(64),
+          verification_method: "runtime_adversarial_test",
+          negative_test_passed: true,
+          runtime_fingerprint: "chromium-mv3-132.0-linux",
+        },
+      }),
+    (err) =>
+      err instanceof PlatformCapabilityError &&
+      err.code === BROKER_REJECTION_CODES.REJECTED_EPISTEMIC_PROMOTION_VIOLATION,
+  );
+
+  assert.throws(
+    () =>
+      runtime.promotePlatformCapability("webext.tabs.originBinding", {
+        target_level: PLATFORM_ASSURANCE_LEVELS.TESTED,
+        verification_artifact: {
+          artifact_sha256: sha256Hex("doc-only-forged"),
+          verification_method: "documentation_review",
+          negative_test_passed: true,
+          runtime_fingerprint: "chromium-mv3-132.0-linux",
+        },
+      }),
+    (err) =>
+      err instanceof PlatformCapabilityError &&
+      err.code === BROKER_REJECTION_CODES.REJECTED_EPISTEMIC_PROMOTION_VIOLATION,
+  );
+
+  // 4. Registro adicional não suportado e promoção válida da capacidade testada
+  runtime.registerPlatformCapability({
+    capability_id: "os.native.hardwareKeystore",
+    browser_name: "chromium",
+    browser_version: "132.0",
+    manifest_version: 3,
+    supported: false,
+    assurance_level: PLATFORM_ASSURANCE_LEVELS.UNSUPPORTED,
+    limitations: ["Diferido para pós-G5 (ADR-032)."],
+    verification_artifact: null,
+  });
+
+  const evidenceSha = sha256Hex("chromium-mv3-132.0:webext.tabs.originBinding:negative-pass");
+  const promoted = runtime.promotePlatformCapability("webext.tabs.originBinding", {
+    target_level: PLATFORM_ASSURANCE_LEVELS.TESTED,
+    verification_artifact: {
+      artifact_sha256: evidenceSha,
+      verification_method: "runtime_adversarial_test",
+      negative_test_passed: true,
+      runtime_fingerprint: "chromium-mv3-132.0-linux",
+    },
+  });
+  assert.equal(promoted.assurance_level, PLATFORM_ASSURANCE_LEVELS.TESTED);
+  assert.equal(promoted.verification_artifact.artifact_sha256, evidenceSha);
+
+  // 5. Exposição no Trust Monitor preserva separação estrita CTRL-I08 e inclui capacidades de plataforma
+  const snapshot = runtime.getTrustMonitorSnapshot();
+  assert.deepEqual(Object.keys(snapshot.counts).sort(), [
+    TRUST_MONITOR_BUCKET.ENFORCED_VERIFIED,
+    TRUST_MONITOR_BUCKET.IMPLEMENTED_UNVERIFIED,
+    TRUST_MONITOR_BUCKET.NOT_ENFORCEABLE_IN_SCOPE,
+    TRUST_MONITOR_BUCKET.SPECIFIED_OR_PLANNED,
+  ]);
+  assert.equal(snapshot.counts.NOT_ENFORCEABLE_IN_SCOPE, 6);
+  assert.equal(snapshot.extension_only_limits.length, 6);
+  assert.equal(snapshot.platform_capabilities.length, 2);
+  assert.deepEqual(snapshot.platform_capability_counts, {
+    [PLATFORM_ASSURANCE_LEVELS.ENFORCED_VERIFIED]: 0,
+    [PLATFORM_ASSURANCE_LEVELS.TESTED]: 1,
+    [PLATFORM_ASSURANCE_LEVELS.SUPPORTED_BY_DOCUMENTATION]: 0,
+    [PLATFORM_ASSURANCE_LEVELS.UNSUPPORTED]: 1,
+  });
+  assert.equal(runtime.getMetrics().platform_capabilities_count, 2);
+
+  const html = runtime.renderTrustMonitorHtml();
+  assert.ok(html.includes('data-section="platform-capabilities"'));
+  assert.ok(html.includes("webext.tabs.originBinding"));
+  assert.ok(html.includes("os.native.hardwareKeystore"));
+  assert.ok(html.includes(evidenceSha));
+
+  // 6. Coerência de buildAbscComplianceMatrix() com ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1.md
+  const matrix = buildAbscComplianceMatrix();
+  assert.equal(matrix.total_invariants, 34);
+  assert.deepEqual(
+    matrix.invariants.map((item) => item.invariant_id),
+    [...ABSC_INVARIANT_IDS],
+  );
+
+  const thisDir = path.dirname(fileURLToPath(import.meta.url));
+  const specPath = path.resolve(
+    thisDir,
+    "../../../specs/arkhe-agi-browser/ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1.md",
+  );
+  const specContent = fs.readFileSync(specPath, "utf8");
+
+  // Extrai linhas da tabela normativa da seção 4 (| `ABSC-Ixx` | módulo | mecanismo | categoria |)
+  const specRows = new Map();
+  for (const line of specContent.split(/\r?\n/)) {
+    const match = line.match(/^\|\s*`(ABSC-I\d{2})`\s*\|\s*([^|]+)\|\s*([^|]+)\|\s*`([^`]+)`\s*\|/);
+    if (match) {
+      specRows.set(match[1], {
+        module_col: match[2].trim(),
+        mechanism_col: match[3].trim(),
+        category: match[4].trim(),
+      });
+    }
+  }
+  assert.equal(specRows.size, 34, "Especificação normativa deve conter exatamente 34 invariantes ABSC-I01..I34");
+
+  const matrixById = new Map(matrix.invariants.map((item) => [item.invariant_id, item]));
+  for (const [invId, specRow] of specRows.entries()) {
+    const matrixRow = matrixById.get(invId);
+    assert.ok(matrixRow, `Invariante ${invId} ausente em buildAbscComplianceMatrix()`);
+    assert.equal(
+      matrixRow.category,
+      specRow.category,
+      `Categoria divergente entre spec e matriz para ${invId}`,
+    );
+  }
+
+  // Validação específica de ABSC-I03 (27 campos TLV) e ABSC-I27..ABSC-I30 (extension_webext + absc_c14n_recovery)
+  const i03 = matrixById.get("ABSC-I03");
+  assert.ok(specRows.get("ABSC-I03").mechanism_col.includes("27 campos TLV"));
+  assert.ok(i03.enforced_by.includes("27 campos TLV"));
+  assert.ok(!i03.enforced_by.includes("17 campos"));
+  assert.ok(i03.module_path.includes("trust_layer.mjs"));
+  assert.ok(i03.module_path.includes("absc_c14n_recovery.mjs"));
+
+  for (const invId of ["ABSC-I27", "ABSC-I28", "ABSC-I29", "ABSC-I30"]) {
+    const specRow = specRows.get(invId);
+    const matrixRow = matrixById.get(invId);
+    assert.ok(specRow.module_col.includes("extension_webext.mjs"));
+    assert.ok(specRow.module_col.includes("absc_c14n_recovery.mjs"));
+    assert.ok(matrixRow.module_path.includes("extension_webext.mjs"));
+    assert.ok(matrixRow.module_path.includes("absc_c14n_recovery.mjs"));
+  }
 });
