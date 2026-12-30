@@ -22,6 +22,7 @@ arkhe-spice.workspace = true
 arkhe-inference-router.workspace = true
 arkhe-omninode-client.workspace = true
 arkhe-openclaw.workspace = true
+arkhe-p2p.workspace = true
 arkhe-consensus-core.workspace = true
 arkhe-kya-experimental = { path = "../../../integration/arkhe-kya" }
 arkhe-kya-primitives = { path = "../../../integration/arkhe-kya/crates/arkhe-kya-primitives" }
