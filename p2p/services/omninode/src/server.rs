@@ -20,25 +20,16 @@ use arkhe_p2p_guard::{
     QuarantinePolicy, RevocationBroadcaster, RevocationSignal, ViolationKind,
 };
 use arkhe_spice::{InferenceChain, InferenceStepNode};
-use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
-use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey as Ed25519VerifyingKey};
-use futures::{SinkExt, StreamExt};
 use governance_sidecar::{IpcRequest, IpcResponse, JobStopConfirmationInput, SidecarIpcClient};
 use libp2p_core::multiaddr::Protocol;
 use libp2p_core::Multiaddr;
 use libp2p_identity::{Keypair, PeerId};
 use opentelemetry::KeyValue;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Mutex as AsyncMutex, Semaphore};
-use tokio_tungstenite::tungstenite::{
-    handshake::server::{ErrorResponse, Request as WsRequest, Response as WsResponse},
-    http::StatusCode,
-    Message as WsMessage,
-};
 
+use crate::browser_ws::{BrowserWsConfig, BrowserWsRejectionCounters, BrowserWsRejectionSnapshot};
 use crate::health::OmniNodeHealthMonitor;
 use crate::kya_handshake::{
     PeerAdmissionVerifier, PeerHandshakeCredentials, PeerHandshakeError, VerifiedPeerAdmission,
@@ -51,159 +42,16 @@ use crate::transport_route::{
     ActiveRouteTracker, RouteTelemetrySnapshot, TransportAntiDowngradePolicy,
 };
 
+pub use crate::browser_ws::{
+    build_browser_challenge_transcript, build_browser_handshake_transcript,
+    build_browser_receipt_transcript, BrowserHandshakeInbound, RelayAuthenticateMessage,
+    RelayHandshakeChallenge, RelayHandshakeErrorMessage, RelayHandshakeReceipt, RelayHelloMessage,
+    BROWSER_HANDSHAKE_PATH, BROWSER_HANDSHAKE_PROTOCOL_VERSION, MAX_BROWSER_WS_FRAME_BYTES,
+};
 pub use crate::libp2p_transport::{send_request, send_request_with_overlay, OMNINODE_RPC_PROTOCOL};
 
 /// Limite máximo de bytes por frame CBOR de requisição recebida via `libp2p`.
 pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
-
-/// Versão canônica do protocolo de handshake autenticado do Browser Node (`@arkhe/p2p-browser-sdk`).
-pub const BROWSER_HANDSHAKE_PROTOCOL_VERSION: &str = "arkhe-p2p-browser/1";
-
-/// Rota WebSocket canônica exposta pelo `omninode` para o handshake autenticado do Browser Node.
-pub const BROWSER_HANDSHAKE_PATH: &str = "/p2p/browser-handshake";
-
-const BROWSER_CHALLENGE_DOMAIN_SEPARATOR: &str = "arkhe-p2p-browser-challenge-v1";
-const BROWSER_HANDSHAKE_DOMAIN_SEPARATOR: &str = "arkhe-p2p-browser-handshake-v1";
-const BROWSER_RECEIPT_DOMAIN_SEPARATOR: &str = "arkhe-p2p-browser-receipt-v1";
-
-/// Mensagem inicial enviada pelo Browser Node no handshake autenticado (`/p2p/browser-handshake`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RelayHelloMessage {
-    pub protocol_version: String,
-    pub client_role: String,
-    pub did: String,
-    pub public_key_hex: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay_url: Option<String>,
-}
-
-/// Desafio assinado em Ed25519 emitido pelo `omninode` com seu `PeerId` real.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RelayHandshakeChallenge {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub relay_id: String,
-    pub relay_peer_id: String,
-    pub relay_public_key_hex: String,
-    pub nonce: String,
-    pub issued_at: String,
-    pub expires_at: String,
-    pub challenge_signature_hex: String,
-}
-
-/// Resposta de autenticação assinada pela chave Ed25519 não-extraível do Browser Node.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RelayAuthenticateMessage {
-    pub did: String,
-    pub nonce: String,
-    pub signature_hex: String,
-}
-
-/// Recibo de autenticação assinado em Ed25519 pelo `omninode` contendo apenas peers verificados.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RelayHandshakeReceipt {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub relay_id: String,
-    pub relay_peer_id: String,
-    pub relay_public_key_hex: String,
-    pub session_id: String,
-    pub nonce: String,
-    pub client_did: String,
-    pub active_transport: String,
-    pub verified_peer_ids: Vec<String>,
-    pub verified_peer_count: usize,
-    pub server_time: String,
-    pub receipt_signature_hex: String,
-}
-
-/// Erro estruturado fail-closed retornado pelo `omninode` durante o handshake WebSocket.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RelayHandshakeErrorMessage {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub code: String,
-    pub message: String,
-}
-
-/// Envelope de mensagens enviadas pelo Browser Node ao `omninode`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case")]
-pub enum BrowserHandshakeInbound {
-    Hello(RelayHelloMessage),
-    Authenticate(RelayAuthenticateMessage),
-    #[serde(rename = "signed-frame")]
-    SignedFrame {
-        #[serde(rename = "frameType")]
-        frame_type: String,
-        did: String,
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        #[serde(rename = "sentAt")]
-        sent_at: String,
-        #[serde(rename = "payloadBase64")]
-        payload_base64: String,
-        #[serde(rename = "signatureHex")]
-        signature_hex: String,
-    },
-}
-
-/// Constrói o transcript canônico assinado pela chave Ed25519 do relay em [`RelayHandshakeChallenge`].
-#[must_use]
-pub fn build_browser_challenge_transcript(
-    relay_peer_id: &str,
-    relay_public_key_hex: &str,
-    client_did: &str,
-    nonce: &str,
-    issued_at: &str,
-    expires_at: &str,
-) -> Vec<u8> {
-    format!(
-        "{BROWSER_CHALLENGE_DOMAIN_SEPARATOR}\nrelayPeerId={relay_peer_id}\nrelayPublicKeyHex={relay_public_key_hex}\nclientDid={client_did}\nnonce={nonce}\nissuedAt={issued_at}\nexpiresAt={expires_at}"
-    )
-    .into_bytes()
-}
-
-/// Constrói o transcript canônico assinado pela chave Ed25519 do Browser Node em [`RelayAuthenticateMessage`].
-#[must_use]
-pub fn build_browser_handshake_transcript(
-    relay_url: &str,
-    relay_id: &str,
-    did: &str,
-    nonce: &str,
-    issued_at: &str,
-    expires_at: &str,
-) -> Vec<u8> {
-    format!(
-        "{BROWSER_HANDSHAKE_DOMAIN_SEPARATOR}\nrelayUrl={relay_url}\nrelayId={relay_id}\ndid={did}\nnonce={nonce}\nissuedAt={issued_at}\nexpiresAt={expires_at}"
-    )
-    .into_bytes()
-}
-
-/// Constrói o transcript canônico assinado pela chave Ed25519 do relay em [`RelayHandshakeReceipt`].
-#[allow(clippy::too_many_arguments)]
-#[must_use]
-pub fn build_browser_receipt_transcript(
-    relay_peer_id: &str,
-    session_id: &str,
-    client_did: &str,
-    nonce: &str,
-    active_transport: &str,
-    verified_peer_ids: &[String],
-    verified_peer_count: usize,
-    server_time: &str,
-) -> Vec<u8> {
-    let peers_csv = verified_peer_ids.join(",");
-    format!(
-        "{BROWSER_RECEIPT_DOMAIN_SEPARATOR}\nrelayPeerId={relay_peer_id}\nsessionId={session_id}\nclientDid={client_did}\nnonce={nonce}\nactiveTransport={active_transport}\nverifiedPeerIds={peers_csv}\nverifiedPeerCount={verified_peer_count}\nserverTime={server_time}"
-    )
-    .into_bytes()
-}
 
 /// Capacidade padrão do canal limitado `mpsc` do ator de commit.
 const DEFAULT_COMMIT_CHANNEL_CAPACITY: usize = 256;
@@ -498,6 +346,7 @@ pub struct OmniNodeServer {
     commit_mutex: Arc<AsyncMutex<()>>,
     config: OmniNodeConfig,
     verification_semaphore: Arc<Semaphore>,
+    browser_ws_metrics: Arc<BrowserWsRejectionCounters>,
     sidecar_ipc_client: Option<SidecarIpcClient>,
     #[cfg(feature = "risc0-prover")]
     inference_proof_dispatcher: Option<Arc<crate::zk_prover::InferenceProofDispatcher>>,
@@ -611,6 +460,7 @@ impl OmniNodeServer {
             commit_mutex: Arc::new(AsyncMutex::new(())),
             config,
             verification_semaphore,
+            browser_ws_metrics: Arc::new(BrowserWsRejectionCounters::default()),
             sidecar_ipc_client: None,
             #[cfg(feature = "risc0-prover")]
             inference_proof_dispatcher: None,
@@ -721,45 +571,33 @@ impl OmniNodeServer {
         peers
     }
 
+    /// Retorna os contadores estruturados de rejeição do servidor WebSocket `/p2p/browser-handshake`.
+    pub fn browser_ws_metrics(&self) -> Arc<BrowserWsRejectionCounters> {
+        Arc::clone(&self.browser_ws_metrics)
+    }
+
+    /// Retorna um instantâneo imutável dos contadores de rejeição do servidor WebSocket do Browser Node.
+    pub fn browser_ws_metrics_snapshot(&self) -> BrowserWsRejectionSnapshot {
+        self.browser_ws_metrics.snapshot()
+    }
+
     /// Inicia o servidor WebSocket do handshake autenticado do Browser Node na rota
     /// `/p2p/browser-handshake` (assinatura Ed25519 mútua com o `Keypair` real do nó).
     pub async fn spawn_browser_handshake_ws_server(
         &self,
         bind_addr: SocketAddr,
     ) -> std::io::Result<(SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
-        // Garante fail-closed no startup que a identidade do nó é Ed25519.
-        let _ = self.identity.clone().try_into_ed25519().map_err(|err| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("identidade do omninode deve ser Ed25519 para handshake browser: {err}"),
-            )
-        })?;
+        crate::browser_ws::spawn_browser_handshake_ws_server(self, bind_addr).await
+    }
 
-        let listener = TcpListener::bind(bind_addr).await?;
-        let local_addr = listener.local_addr()?;
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-        let server = self.clone();
-
-        let handle = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => {
-                        break;
-                    }
-                    accepted = listener.accept() => {
-                        let Ok((stream, _peer_addr)) = accepted else {
-                            break;
-                        };
-                        let srv = server.clone();
-                        tokio::spawn(async move {
-                            handle_browser_handshake_connection(srv, stream).await;
-                        });
-                    }
-                }
-            }
-        });
-
-        Ok((local_addr, shutdown_tx, handle))
+    /// Inicia o servidor WebSocket do handshake autenticado do Browser Node com [`BrowserWsConfig`] explícita.
+    pub async fn spawn_browser_handshake_ws_server_with_config(
+        &self,
+        bind_addr: SocketAddr,
+        config: BrowserWsConfig,
+    ) -> std::io::Result<(SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
+        crate::browser_ws::spawn_browser_handshake_ws_server_with_config(self, bind_addr, config)
+            .await
     }
 
     /// Retorna a política fail-closed de admissão de pares (composta com quarentena persistente).
@@ -1430,420 +1268,6 @@ impl OmniNodeServer {
     pub async fn run_with_health(&self, health: &OmniNodeHealthMonitor) -> std::io::Result<()> {
         self.run_with_shutdown(health, arkhe_telemetry::shutdown_signal())
             .await
-    }
-}
-
-const MAX_BROWSER_WS_FRAME_BYTES: usize = 64 * 1024;
-const BROWSER_CHALLENGE_TTL_SECS: i64 = 30;
-const ED25519_DID_KEY_MULTICODEC_PREFIX: [u8; 2] = [0xed, 0x01];
-
-fn decode_ed25519_did_key(did: &str) -> Result<[u8; 32], String> {
-    let multibase = did
-        .strip_prefix("did:key:z")
-        .ok_or_else(|| "DID deve usar prefixo W3C did:key:z".to_string())?;
-    let decoded = bs58::decode(multibase)
-        .into_vec()
-        .map_err(|err| format!("DID Base58BTC inválido: {err}"))?;
-    if decoded.len() != 34 || decoded[..2] != ED25519_DID_KEY_MULTICODEC_PREFIX {
-        return Err(
-            "Prefixo multicodec Ed25519 (0xed01) ou comprimento inválido no DID".to_string(),
-        );
-    }
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&decoded[2..34]);
-    Ok(key)
-}
-
-async fn send_ws_json<S, T>(ws_tx: &mut S, payload: &T) -> bool
-where
-    S: futures::Sink<WsMessage> + Unpin,
-    T: Serialize,
-{
-    let Ok(text) = serde_json::to_string(payload) else {
-        return false;
-    };
-    ws_tx.send(WsMessage::Text(text.into())).await.is_ok()
-}
-
-async fn send_ws_error<S>(ws_tx: &mut S, code: &str, message: impl Into<String>)
-where
-    S: futures::Sink<WsMessage> + Unpin,
-{
-    let err_msg = RelayHandshakeErrorMessage {
-        kind: "error".to_string(),
-        code: code.to_string(),
-        message: message.into(),
-    };
-    let _ = send_ws_json(ws_tx, &err_msg).await;
-    let _ = ws_tx.send(WsMessage::Close(None)).await;
-}
-
-fn resolve_browser_relay_url(
-    hello_relay_url: Option<&str>,
-    host_header: Option<&str>,
-) -> Result<String, String> {
-    if let Some(raw) = hello_relay_url {
-        let trimmed = raw.trim();
-        let valid_scheme = trimmed.starts_with("wss://") || trimmed.starts_with("ws://");
-        if !valid_scheme {
-            return Err("relayUrl inválido: esquema deve ser wss:// ou ws://".to_string());
-        }
-        let after_scheme = trimmed
-            .strip_prefix("wss://")
-            .or_else(|| trimmed.strip_prefix("ws://"))
-            .unwrap_or("");
-        let path = after_scheme
-            .find('/')
-            .map(|idx| &after_scheme[idx..])
-            .unwrap_or("/");
-        let path_only = path.split('?').next().unwrap_or(path);
-        if path_only.trim_end_matches('/') != BROWSER_HANDSHAKE_PATH {
-            return Err(format!(
-                "relayUrl inválido: rota deve ser {BROWSER_HANDSHAKE_PATH}"
-            ));
-        }
-        return Ok(trimmed.to_string());
-    }
-
-    let host = host_header.unwrap_or("127.0.0.1");
-    let scheme = if host.starts_with("127.0.0.1")
-        || host.starts_with("localhost")
-        || host.starts_with("[::1]")
-    {
-        "ws"
-    } else {
-        "wss"
-    };
-    Ok(format!("{scheme}://{host}{BROWSER_HANDSHAKE_PATH}"))
-}
-
-async fn handle_browser_handshake_connection(
-    server: OmniNodeServer,
-    stream: tokio::net::TcpStream,
-) {
-    let mut captured_host: Option<String> = None;
-    let ws_stream = match tokio_tungstenite::accept_hdr_async(
-        stream,
-        |req: &WsRequest, response: WsResponse| -> Result<WsResponse, ErrorResponse> {
-            let path = req.uri().path().trim_end_matches('/');
-            if path != BROWSER_HANDSHAKE_PATH {
-                let mut err = ErrorResponse::new(Some(format!(
-                    "Rota WebSocket não suportada; utilize {BROWSER_HANDSHAKE_PATH}"
-                )));
-                *err.status_mut() = StatusCode::NOT_FOUND;
-                return Err(err);
-            }
-            if let Some(host) = req.headers().get("host").and_then(|v| v.to_str().ok()) {
-                captured_host = Some(host.to_string());
-            }
-            Ok(response)
-        },
-    )
-    .await
-    {
-        Ok(ws) => ws,
-        Err(_) => return,
-    };
-
-    let (mut ws_tx, mut ws_rx) = ws_stream.split();
-
-    let Ok(relay_ed25519) = server.identity().clone().try_into_ed25519() else {
-        send_ws_error(
-            &mut ws_tx,
-            "RELAY_KEY_INVALID",
-            "Identidade Ed25519 do omninode indisponível.",
-        )
-        .await;
-        return;
-    };
-    let relay_peer_id = server.peer_id().to_string();
-    let relay_pub_hex = hex::encode(relay_ed25519.public().to_bytes());
-
-    // 1. Aguardar mensagem inicial `hello`.
-    let hello = match tokio::time::timeout(std::time::Duration::from_secs(5), ws_rx.next()).await {
-        Ok(Some(Ok(WsMessage::Text(text)))) if text.len() <= MAX_BROWSER_WS_FRAME_BYTES => {
-            match serde_json::from_str::<BrowserHandshakeInbound>(text.as_str()) {
-                Ok(BrowserHandshakeInbound::Hello(hello)) => hello,
-                _ => {
-                    send_ws_error(
-                        &mut ws_tx,
-                        "INVALID_HELLO",
-                        "Primeira mensagem do handshake deve ser um envelope hello válido.",
-                    )
-                    .await;
-                    return;
-                }
-            }
-        }
-        _ => {
-            send_ws_error(
-                &mut ws_tx,
-                "HANDSHAKE_TIMEOUT",
-                "Timeout ou frame inválido ao aguardar mensagem hello.",
-            )
-            .await;
-            return;
-        }
-    };
-
-    if hello.protocol_version != BROWSER_HANDSHAKE_PROTOCOL_VERSION
-        || hello.client_role != "browser-light-client"
-    {
-        send_ws_error(
-            &mut ws_tx,
-            "UNSUPPORTED_PROTOCOL",
-            "Versão de protocolo ou papel do cliente Browser Node incompatível.",
-        )
-        .await;
-        return;
-    }
-
-    let client_pub_bytes = match decode_ed25519_did_key(&hello.did) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            send_ws_error(&mut ws_tx, "INVALID_DID_FORMAT", err).await;
-            return;
-        }
-    };
-    if hello.public_key_hex.to_ascii_lowercase() != hex::encode(client_pub_bytes) {
-        send_ws_error(
-            &mut ws_tx,
-            "INVALID_DID_FORMAT",
-            "publicKeyHex diverge da chave pública Ed25519 derivada do DID:key.",
-        )
-        .await;
-        return;
-    }
-    let Ok(client_verifying_key) = Ed25519VerifyingKey::from_bytes(&client_pub_bytes) else {
-        send_ws_error(
-            &mut ws_tx,
-            "INVALID_DID_FORMAT",
-            "Chave pública Ed25519 do cliente rejeitada criptograficamente.",
-        )
-        .await;
-        return;
-    };
-
-    let relay_url =
-        match resolve_browser_relay_url(hello.relay_url.as_deref(), captured_host.as_deref()) {
-            Ok(url) => url,
-            Err(err) => {
-                send_ws_error(&mut ws_tx, "INVALID_RELAY_URL", err).await;
-                return;
-            }
-        };
-
-    // 2. Emitir desafio assinado em Ed25519 pela chave real do omninode.
-    let mut nonce_bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce = hex::encode(nonce_bytes);
-    let now = Utc::now();
-    let expires = now + ChronoDuration::seconds(BROWSER_CHALLENGE_TTL_SECS);
-    let issued_at = now.to_rfc3339_opts(SecondsFormat::Millis, true);
-    let expires_at = expires.to_rfc3339_opts(SecondsFormat::Millis, true);
-
-    let challenge_transcript = build_browser_challenge_transcript(
-        &relay_peer_id,
-        &relay_pub_hex,
-        &hello.did,
-        &nonce,
-        &issued_at,
-        &expires_at,
-    );
-    let challenge_signature_hex = hex::encode(relay_ed25519.sign(&challenge_transcript));
-
-    let challenge = RelayHandshakeChallenge {
-        kind: "challenge".to_string(),
-        relay_id: relay_peer_id.clone(),
-        relay_peer_id: relay_peer_id.clone(),
-        relay_public_key_hex: relay_pub_hex.clone(),
-        nonce: nonce.clone(),
-        issued_at: issued_at.clone(),
-        expires_at: expires_at.clone(),
-        challenge_signature_hex,
-    };
-    if !send_ws_json(&mut ws_tx, &challenge).await {
-        return;
-    }
-
-    // 3. Aguardar `authenticate` e verificar assinatura Ed25519 do cliente.
-    let auth = match tokio::time::timeout(std::time::Duration::from_secs(5), ws_rx.next()).await {
-        Ok(Some(Ok(WsMessage::Text(text)))) if text.len() <= MAX_BROWSER_WS_FRAME_BYTES => {
-            match serde_json::from_str::<BrowserHandshakeInbound>(text.as_str()) {
-                Ok(BrowserHandshakeInbound::Authenticate(auth)) => auth,
-                _ => {
-                    send_ws_error(
-                        &mut ws_tx,
-                        "INVALID_AUTHENTICATE",
-                        "Esperada mensagem authenticate assinada pelo Browser Node.",
-                    )
-                    .await;
-                    return;
-                }
-            }
-        }
-        _ => {
-            send_ws_error(
-                &mut ws_tx,
-                "HANDSHAKE_TIMEOUT",
-                "Timeout ou frame inválido ao aguardar authenticate.",
-            )
-            .await;
-            return;
-        }
-    };
-
-    if Utc::now() > expires {
-        send_ws_error(
-            &mut ws_tx,
-            "CHALLENGE_EXPIRED",
-            "Desafio de handshake expirado antes da autenticação.",
-        )
-        .await;
-        return;
-    }
-    if auth.did != hello.did || auth.nonce != nonce {
-        send_ws_error(
-            &mut ws_tx,
-            "HANDSHAKE_MISMATCH",
-            "DID ou nonce em authenticate diverge do desafio emitido.",
-        )
-        .await;
-        return;
-    }
-
-    let Ok(sig_bytes) = hex::decode(&auth.signature_hex) else {
-        send_ws_error(
-            &mut ws_tx,
-            "INVALID_SIGNATURE",
-            "Assinatura hexadecimal malformada em authenticate.",
-        )
-        .await;
-        return;
-    };
-    let Ok(sig_array): Result<[u8; 64], _> = sig_bytes.try_into() else {
-        send_ws_error(
-            &mut ws_tx,
-            "INVALID_SIGNATURE",
-            "Assinatura Ed25519 em authenticate deve ter exatamente 64 bytes.",
-        )
-        .await;
-        return;
-    };
-    let client_sig = Ed25519Signature::from_bytes(&sig_array);
-    let handshake_transcript = build_browser_handshake_transcript(
-        &relay_url,
-        &relay_peer_id,
-        &hello.did,
-        &nonce,
-        &issued_at,
-        &expires_at,
-    );
-    if client_verifying_key
-        .verify_strict(&handshake_transcript, &client_sig)
-        .is_err()
-    {
-        send_ws_error(
-            &mut ws_tx,
-            "INVALID_SIGNATURE",
-            "Assinatura Ed25519 do Browser Node falhou na verificação estrita (fail-closed).",
-        )
-        .await;
-        return;
-    }
-
-    // 4. Emitir `RelayHandshakeReceipt` assinado listando apenas peers verificados do libp2p_transport.
-    let mut sess_bytes = [0u8; 8];
-    rand::rngs::OsRng.fill_bytes(&mut sess_bytes);
-    let session_id = format!("sess-{}", hex::encode(sess_bytes));
-    let active_transport = "circuit-relay-v2".to_string();
-    let verified_peer_ids = server.verified_libp2p_peer_ids();
-    let verified_peer_count = verified_peer_ids.len();
-    let server_time = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-
-    let receipt_transcript = build_browser_receipt_transcript(
-        &relay_peer_id,
-        &session_id,
-        &hello.did,
-        &nonce,
-        &active_transport,
-        &verified_peer_ids,
-        verified_peer_count,
-        &server_time,
-    );
-    let receipt_signature_hex = hex::encode(relay_ed25519.sign(&receipt_transcript));
-
-    let receipt = RelayHandshakeReceipt {
-        kind: "authenticated".to_string(),
-        relay_id: relay_peer_id.clone(),
-        relay_peer_id,
-        relay_public_key_hex: relay_pub_hex,
-        session_id: session_id.clone(),
-        nonce,
-        client_did: hello.did.clone(),
-        active_transport,
-        verified_peer_ids,
-        verified_peer_count,
-        server_time,
-        receipt_signature_hex,
-    };
-    if !send_ws_json(&mut ws_tx, &receipt).await {
-        return;
-    }
-
-    // Mantém a sessão autenticada aberta até o cliente encerrar ou enviar frames assinados.
-    while let Some(Ok(msg)) = ws_rx.next().await {
-        match msg {
-            WsMessage::Close(_) => break,
-            WsMessage::Ping(payload) => {
-                if ws_tx.send(WsMessage::Pong(payload)).await.is_err() {
-                    break;
-                }
-            }
-            WsMessage::Text(text) if text.len() <= MAX_BROWSER_WS_FRAME_BYTES => {
-                if let Ok(BrowserHandshakeInbound::SignedFrame {
-                    frame_type,
-                    did,
-                    session_id: frame_session_id,
-                    sent_at,
-                    payload_base64,
-                    signature_hex,
-                }) = serde_json::from_str::<BrowserHandshakeInbound>(text.as_str())
-                {
-                    if did != hello.did || frame_session_id != session_id {
-                        send_ws_error(
-                            &mut ws_tx,
-                            "INVALID_FRAME",
-                            "Frame assinado com DID ou sessionId divergente.",
-                        )
-                        .await;
-                        break;
-                    }
-                    let frame_transcript = format!(
-                        "arkhe-p2p-browser-frame-v1\nframeType={frame_type}\ndid={did}\nsessionId={frame_session_id}\nsentAt={sent_at}\npayloadBase64={payload_base64}"
-                    );
-                    let valid = hex::decode(&signature_hex)
-                        .ok()
-                        .and_then(|b| <[u8; 64]>::try_from(b).ok())
-                        .map(|arr| Ed25519Signature::from_bytes(&arr))
-                        .is_some_and(|sig| {
-                            client_verifying_key
-                                .verify_strict(frame_transcript.as_bytes(), &sig)
-                                .is_ok()
-                        });
-                    if !valid {
-                        send_ws_error(
-                            &mut ws_tx,
-                            "INVALID_FRAME_SIGNATURE",
-                            "Assinatura Ed25519 de frame inválida (fail-closed).",
-                        )
-                        .await;
-                        break;
-                    }
-                }
-            }
-            _ => {}
-        }
     }
 }
 
@@ -3546,170 +2970,5 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn browser_handshake_ws_server_mutually_authenticates_and_lists_verified_libp2p_peers() {
-        let server_identity = Keypair::generate_ed25519();
-        let expected_relay_peer_id = server_identity.public().to_peer_id();
-        let relay_ed25519_pub = server_identity
-            .clone()
-            .try_into_ed25519()
-            .expect("ed25519")
-            .public()
-            .to_bytes();
-
-        let verified_peer_kp = Keypair::generate_ed25519();
-        let verified_peer_id = verified_peer_kp.public().to_peer_id();
-
-        let server = OmniNodeServer::new(
-            ChunkStorage::new(),
-            "/ip4/127.0.0.1/tcp/0".parse().expect("loopback"),
-            server_identity,
-            Arc::new(PeerAllowlist::new(vec![verified_peer_id])),
-        );
-        // Registra peer autenticado no ActiveRouteTracker (mesma trilha do libp2p_transport).
-        server.route_tracker().record_connection(
-            &verified_peer_id,
-            crate::transport_route::TransportRoute::DirectTcpNoise,
-        );
-
-        let (ws_addr, shutdown_tx, ws_handle) = server
-            .spawn_browser_handshake_ws_server("127.0.0.1:0".parse().expect("loopback"))
-            .await
-            .expect("spawn browser ws server");
-
-        // 1. Rota incorreta deve ser rejeitada (404).
-        let bad_url = format!("ws://{ws_addr}/wrong-path");
-        assert!(
-            tokio_tungstenite::connect_async(&bad_url).await.is_err(),
-            "rota diferente de /p2p/browser-handshake deve ser rejeitada"
-        );
-
-        // 2. Handshake Ed25519 mútuo completo em /p2p/browser-handshake.
-        let ws_url = format!("ws://{ws_addr}{BROWSER_HANDSHAKE_PATH}");
-        let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
-            .await
-            .expect("connect to /p2p/browser-handshake");
-
-        let client_kp = Keypair::generate_ed25519()
-            .try_into_ed25519()
-            .expect("client ed25519");
-        let client_pub = client_kp.public().to_bytes();
-        let mut prefixed = Vec::with_capacity(34);
-        prefixed.extend_from_slice(&ED25519_DID_KEY_MULTICODEC_PREFIX);
-        prefixed.extend_from_slice(&client_pub);
-        let client_did = format!("did:key:z{}", bs58::encode(prefixed).into_string());
-
-        let hello_json = serde_json::json!({
-            "type": "hello",
-            "protocolVersion": BROWSER_HANDSHAKE_PROTOCOL_VERSION,
-            "clientRole": "browser-light-client",
-            "did": client_did,
-            "publicKeyHex": hex::encode(client_pub),
-            "relayUrl": ws_url,
-        });
-        ws_stream
-            .send(WsMessage::Text(hello_json.to_string().into()))
-            .await
-            .expect("send hello");
-
-        let challenge_text = match ws_stream
-            .next()
-            .await
-            .expect("challenge frame")
-            .expect("ok")
-        {
-            WsMessage::Text(t) => t,
-            other => panic!("esperado Text challenge, recebido {other:?}"),
-        };
-        let challenge: RelayHandshakeChallenge =
-            serde_json::from_str(challenge_text.as_str()).expect("parse challenge");
-        assert_eq!(challenge.relay_peer_id, expected_relay_peer_id.to_string());
-        assert_eq!(
-            challenge.relay_public_key_hex,
-            hex::encode(relay_ed25519_pub)
-        );
-
-        // Verifica assinatura Ed25519 do desafio emitida pelo omninode.
-        let relay_vk =
-            Ed25519VerifyingKey::from_bytes(&relay_ed25519_pub).expect("relay verifying key");
-        let challenge_sig_bytes: [u8; 64] = hex::decode(&challenge.challenge_signature_hex)
-            .expect("challenge sig hex")
-            .try_into()
-            .expect("64 bytes");
-        let challenge_transcript = build_browser_challenge_transcript(
-            &challenge.relay_peer_id,
-            &challenge.relay_public_key_hex,
-            &client_did,
-            &challenge.nonce,
-            &challenge.issued_at,
-            &challenge.expires_at,
-        );
-        relay_vk
-            .verify_strict(
-                &challenge_transcript,
-                &Ed25519Signature::from_bytes(&challenge_sig_bytes),
-            )
-            .expect("assinatura do desafio do omninode deve verificar");
-
-        // Envia authenticate assinado pelo Browser Node.
-        let hs_transcript = build_browser_handshake_transcript(
-            &ws_url,
-            &challenge.relay_id,
-            &client_did,
-            &challenge.nonce,
-            &challenge.issued_at,
-            &challenge.expires_at,
-        );
-        let client_sig_hex = hex::encode(client_kp.sign(&hs_transcript));
-        let auth_json = serde_json::json!({
-            "type": "authenticate",
-            "did": client_did,
-            "nonce": challenge.nonce,
-            "signatureHex": client_sig_hex,
-        });
-        ws_stream
-            .send(WsMessage::Text(auth_json.to_string().into()))
-            .await
-            .expect("send authenticate");
-
-        let receipt_text = match ws_stream.next().await.expect("receipt frame").expect("ok") {
-            WsMessage::Text(t) => t,
-            other => panic!("esperado Text receipt, recebido {other:?}"),
-        };
-        let receipt: RelayHandshakeReceipt =
-            serde_json::from_str(receipt_text.as_str()).expect("parse receipt");
-        assert_eq!(receipt.relay_peer_id, expected_relay_peer_id.to_string());
-        assert_eq!(
-            receipt.verified_peer_ids,
-            vec![verified_peer_id.to_string()]
-        );
-        assert_eq!(receipt.verified_peer_count, 1);
-
-        let receipt_sig_bytes: [u8; 64] = hex::decode(&receipt.receipt_signature_hex)
-            .expect("receipt sig hex")
-            .try_into()
-            .expect("64 bytes");
-        let receipt_transcript = build_browser_receipt_transcript(
-            &receipt.relay_peer_id,
-            &receipt.session_id,
-            &receipt.client_did,
-            &receipt.nonce,
-            &receipt.active_transport,
-            &receipt.verified_peer_ids,
-            receipt.verified_peer_count,
-            &receipt.server_time,
-        );
-        relay_vk
-            .verify_strict(
-                &receipt_transcript,
-                &Ed25519Signature::from_bytes(&receipt_sig_bytes),
-            )
-            .expect("assinatura do recibo do omninode deve verificar");
-
-        let _ = ws_stream.close(None).await;
-        let _ = shutdown_tx.send(());
-        let _ = ws_handle.await;
     }
 }
