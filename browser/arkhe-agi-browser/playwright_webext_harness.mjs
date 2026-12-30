@@ -2318,13 +2318,21 @@ async function runFirefoxHarness({ firefox, firefoxArtifact, fixtureServer }) {
       }),
     );
 
+    // Playwright firefox.launch() não instala extensão Gecko temporária via RDP neste modo;
+    // reportar extension_loaded=true sem extension_runtime_id verificado viola CTRL-BASE-001.
+    const extensionRuntimeId = null;
+    const extensionLoaded =
+      typeof extensionRuntimeId === "string" &&
+      extensionRuntimeId.trim().length > 0;
+
     return {
       browser: "firefox",
       engine: "gecko",
       browser_runtime_fingerprint: fingerprint,
       runtime_metadata: runtimeMetadata,
       artifact_bundle_sha256: firefoxArtifact.bundle_sha256,
-      extension_loaded: true,
+      extension_loaded: extensionLoaded,
+      extension_runtime_id: extensionRuntimeId,
       fixtures: fixtureRun.fixtures,
       all_fixtures_passed: fixtureRun.all_fixtures_passed,
     };
