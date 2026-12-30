@@ -10,6 +10,7 @@ pub const ID_JAG: &str = "oauth-id-jag+jwt";
 pub const ACCESS: &str = "at+jwt";
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Claims {
     pub iss: String,
     pub sub: String,
@@ -132,8 +133,8 @@ pub fn verify(
         return Err(Error::InvalidToken);
     }
     let decode = |s: &str| B64.decode(s).map_err(|_| Error::InvalidToken);
-    let header: Header =
-        serde_json::from_slice(&decode(parts[0])?).map_err(|_| Error::InvalidToken)?;
+    let header: Header = arkhe_core::canonical::from_strict_json_slice(&decode(parts[0])?)
+        .map_err(|_| Error::InvalidToken)?;
     if header.alg != "EdDSA" || header.typ != typ || header.kid != trust.kid {
         return Err(Error::Untrusted);
     }
@@ -142,8 +143,8 @@ pub fn verify(
         .key
         .verify_strict(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig)
         .map_err(|_| Error::InvalidToken)?;
-    let claims: Claims =
-        serde_json::from_slice(&decode(parts[1])?).map_err(|_| Error::InvalidToken)?;
+    let claims: Claims = arkhe_core::canonical::from_strict_json_slice(&decode(parts[1])?)
+        .map_err(|_| Error::InvalidToken)?;
     if claims.iss != trust.issuer
         || claims.aud != trust.audience
         || claims.client_id != trust.client_id
