@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import threading
+import types
 import urllib.error
 import urllib.request
 from collections.abc import Iterator, Mapping
@@ -101,7 +102,7 @@ def _build_complete_evidence_bundle(*, include_external_review: bool = True) -> 
 
 
 class _ReadyStubBackend(Wave1DynamicBackend):
-    """Backend injetável completo para testar o veredito READY_FOR_REVIEW e RC-LAB-001."""
+    """Backend injetável com símbolos presentes para testar readiness fail-closed e RC-LAB-001."""
 
     def discover_subsystems(self) -> tuple[SubsystemBinding, ...]:
         return tuple(
@@ -212,8 +213,35 @@ def test_protocols_and_health_readiness_http_e2e() -> None:
             assert missing_statuses == {ComplianceStatus.MISSING_SUBSYSTEM.value}
 
 
-def test_readiness_fails_closed_when_only_symbols_exist_without_test_evidence() -> None:
+def test_readiness_fails_closed_when_only_symbols_exist_without_test_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Teste consumidor obrigatório: presença via importlib/hasattr nunca promove para READY_FOR_REVIEW."""
+    # 1. Módulos sintéticos contendo apenas atributos dummy descobertos via importlib/hasattr
+    fake_modules: dict[str, types.SimpleNamespace] = {
+        module_name: types.SimpleNamespace(**dict.fromkeys(symbols, object()))
+        for module_name, symbols in WAVE1_SUBSYSTEM_SPECS
+    }
+    real_import_module = importlib.import_module
+
+    def _stub_import_module(name: str, package: str | None = None) -> Any:
+        if name in fake_modules:
+            return fake_modules[name]
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _stub_import_module)
+    report_from_hasattr = evaluate_readiness()
+    assert report_from_hasattr.verdict is ReadinessVerdict.FREEZE_NOT_AUTHORIZED
+    assert report_from_hasattr.verdict is not ReadinessVerdict.READY_FOR_REVIEW
+    assert report_from_hasattr.missing_subsystems == ()
+    assert report_from_hasattr.failing_criteria == ()
+    assert len(report_from_hasattr.implemented_criteria) == 25
+    assert report_from_hasattr.tested_criteria == ()
+    assert report_from_hasattr.verified_criteria == ()
+    assert {chk.status for chk in report_from_hasattr.checks} == {ComplianceStatus.IMPLEMENTED}
+    monkeypatch.undo()
+
+    # 2. Backend injetado apenas com símbolos presentes (sem evidência comportamental)
     backend = _ReadyStubBackend()
     report = evaluate_readiness(backend=backend)
     assert report.verdict is ReadinessVerdict.FREEZE_NOT_AUTHORIZED
@@ -234,6 +262,9 @@ def test_readiness_fails_closed_when_only_symbols_exist_without_test_evidence() 
         assert readiness["verified_criteria_count"] == 0
         assert readiness["tested_criteria_count"] == 0
         assert readiness["implemented_criteria_count"] == 25
+        assert readiness["missing_subsystems"] == []
+        assert readiness["failing_criteria"] == []
+        assert len(readiness["report_digest_sha256"]) == 64
 
     out_strict = io.StringIO()
     code_strict = main(
@@ -613,7 +644,22 @@ def test_cli_main_and_module_execution_exit_codes() -> None:
     else:
         assert code_strict == EXIT_OK
 
-    # 2. readiness --strict com backend completo + evidência assinada -> exit 0 (READY_FOR_REVIEW)
+    # 2a. readiness --strict com backend apenas por presença de símbolos -> exit 2 (FREEZE_NOT_AUTHORIZED)
+    symbols_only_svc = RealityCompilerService(backend=_ReadyStubBackend())
+    out_symbols_only = io.StringIO()
+    code_symbols_only = main(
+        ["readiness", "--json", "--strict"],
+        service=symbols_only_svc,
+        stdout=out_symbols_only,
+        stderr=io.StringIO(),
+    )
+    assert code_symbols_only == EXIT_EPISTEMIC_OR_GATE_REJECTED
+    symbols_only_payload = json.loads(out_symbols_only.getvalue())
+    assert symbols_only_payload["verdict"] == ReadinessVerdict.FREEZE_NOT_AUTHORIZED.value
+    assert symbols_only_payload["passed_criteria"] == 0
+    assert symbols_only_payload["implemented_criteria_count"] == 25
+
+    # 2b. readiness --strict com backend completo + evidência assinada -> exit 0 (READY_FOR_REVIEW)
     ready_svc = RealityCompilerService(
         backend=_ReadyStubBackend(),
         evidence=_build_complete_evidence_bundle(include_external_review=True),
@@ -626,7 +672,9 @@ def test_cli_main_and_module_execution_exit_codes() -> None:
         stderr=io.StringIO(),
     )
     assert code_ready == EXIT_OK
-    assert json.loads(out_ready.getvalue())["verdict"] == ReadinessVerdict.READY_FOR_REVIEW.value
+    ready_payload = json.loads(out_ready.getvalue())
+    assert ready_payload["verdict"] == ReadinessVerdict.READY_FOR_REVIEW.value
+    assert ready_payload["passed_criteria"] == 25
 
     # 3. ingest (stdin '-' válido -> 0; sintético -> 2)
     valid_obs = json.dumps(

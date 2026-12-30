@@ -2558,6 +2558,10 @@ def _format_readiness_text(report: ReadinessReport) -> str:
         lines.append(f"Subsistemas ausentes: {', '.join(report.missing_subsystems)}")
     if report.failing_criteria:
         lines.append(f"Critérios bloqueantes: {', '.join(report.failing_criteria)}")
+    if report.pending_criteria:
+        lines.append(
+            f"Critérios pendentes (IMPLEMENTED_UNVERIFIED): {', '.join(report.pending_criteria)}"
+        )
     if report.blocking_reasons:
         lines.append("Motivos de bloqueio:")
         for reason in report.blocking_reasons:

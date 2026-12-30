@@ -546,6 +546,94 @@ class CognitiveHardeningTests(unittest.TestCase):
                 self.assertEqual(chain_res["verdict"], "VETO")
                 self.assertIn("non-finite saturation probability", chain_res["reasons"])
 
+    def test_hierarchical_planner_rejects_non_finite_and_bool_scalars_fail_closed(self):
+        planner = HierarchicalPlanner()
+        latent = np.array([0.7, 0.7], dtype=float)
+        valid_bonuses = {
+            "SCALE_UP_RESOURCES": 0.05,
+            "SHED_LIGHT_LOAD": 0.04,
+            "TRIGGER_AGRESSIVE_PURGE": 0.03,
+        }
+        bad_scalars = (float("nan"), float("inf"), float("-inf"), True, False)
+
+        for bad in bad_scalars:
+            with self.subTest(param="alpha", bad=bad):
+                with self.assertRaises(ValueError):
+                    planner.plan(
+                        "VIABILITY",
+                        "CRITICAL_STRESS",
+                        CRITICAL,
+                        latent,
+                        valid_bonuses,
+                        alpha=bad,
+                        horizon=2,
+                    )
+
+            with self.subTest(param="discount", bad=bad):
+                with self.assertRaises(ValueError):
+                    planner.plan(
+                        "VIABILITY",
+                        "CRITICAL_STRESS",
+                        CRITICAL,
+                        latent,
+                        valid_bonuses,
+                        alpha=1.0,
+                        horizon=2,
+                        discount=bad,
+                    )
+
+            with self.subTest(param="curiosity_bonus", bad=bad):
+                with self.assertRaises(ValueError):
+                    planner.plan(
+                        "VIABILITY",
+                        "CRITICAL_STRESS",
+                        CRITICAL,
+                        latent,
+                        {"SHED_LIGHT_LOAD": bad},
+                        alpha=1.0,
+                        horizon=1,
+                    )
+
+            with self.subTest(param="social_action_bias", bad=bad):
+                with self.assertRaises(ValueError):
+                    planner.plan(
+                        "VIABILITY",
+                        "CRITICAL_STRESS",
+                        CRITICAL,
+                        latent,
+                        valid_bonuses,
+                        alpha=1.0,
+                        horizon=1,
+                        social_context={"action_bias": {"SHED_LIGHT_LOAD": bad}},
+                    )
+
+            with self.subTest(param="action_penalties", bad=bad):
+                with self.assertRaises(ValueError):
+                    planner.plan(
+                        "VIABILITY",
+                        "CRITICAL_STRESS",
+                        CRITICAL,
+                        latent,
+                        valid_bonuses,
+                        alpha=1.0,
+                        horizon=1,
+                        action_penalties={"SHED_LIGHT_LOAD": bad},
+                    )
+
+            with self.subTest(fn="_summarize_recalled", bad=bad):
+                with self.assertRaises(ValueError):
+                    planner._summarize_recalled(
+                        [{"action": "SHED_LIGHT_LOAD", "outcome": "APPROVED", "reward": bad}]
+                    )
+
+            with self.subTest(fn="_rollout_continuation_saturation", bad=bad):
+                with self.assertRaises(ValueError):
+                    planner._rollout_continuation(CRITICAL, bad, horizon=2, discount=0.85)
+
+            with self.subTest(fn="_rollout_continuation_discount", bad=bad):
+                with self.assertRaises(ValueError):
+                    planner._rollout_continuation(CRITICAL, 0.8, horizon=2, discount=bad)
+
 
 if __name__ == "__main__":
     unittest.main()

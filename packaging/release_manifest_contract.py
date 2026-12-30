@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -26,7 +28,7 @@ INTERFACE_FAMILIES: tuple[str, ...] = (
     "mcp-sdks",
 )
 
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
 FORBIDDEN_SECRET_FILENAMES = frozenset(
     {
@@ -141,12 +143,78 @@ def write_sha256sums(
     return sums_path
 
 
+def _validate_decoded_json_utf8(root: Any) -> None:
+    """Rejeita surrogates UTF-16 isolados em chaves ou valores decodificados (F0.1)."""
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(f"String JSON contém surrogate UTF-16 isolado: {exc}") from exc
+        elif isinstance(current, dict):
+            for key, value in current.items():
+                stack.append(key)
+                stack.append(value)
+        elif isinstance(current, list):
+            stack.extend(current)
+
+
+def loads_strict_json_object(raw_text: str, *, context: str = "JSON") -> dict[str, Any]:
+    """Desserializa um objeto JSON em modo estrito fail-closed (AACA/F0.1).
+
+    Rejeita chaves duplicadas (incluindo colisões pós-NFC), constantes não finitas
+    (`NaN`, `Infinity`, `-Infinity`), overflow IEEE-754, surrogates isolados e
+    payloads cuja raiz não seja um objeto JSON (`dict`).
+    """
+    if not isinstance(raw_text, str):
+        raise ValueError(f"Entrada inválida para {context}: esperado texto JSON.")
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        parsed: dict[str, Any] = {}
+        seen_nfc: set[str] = set()
+        for key, value in pairs:
+            nfc_key = unicodedata.normalize("NFC", key)
+            if key in parsed or nfc_key in seen_nfc:
+                raise ValueError(f"Chave JSON duplicada em {context}: {key!r}")
+            parsed[key] = value
+            seen_nfc.add(nfc_key)
+        return parsed
+
+    def _reject_non_finite_constant(constant: str) -> Any:
+        raise ValueError(f"Constante JSON não finita proibida em {context}: {constant}")
+
+    def _parse_finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(f"Literal numérico JSON não finito proibido em {context}: {token!r}")
+        return value
+
+    try:
+        parsed = json.loads(
+            raw_text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_non_finite_constant,
+            parse_float=_parse_finite_float,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"JSON inválido em {context}: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{context} deve conter um objeto JSON.")
+
+    _validate_decoded_json_utf8(parsed)
+    return parsed
+
+
 def verify_sha256sums(sums_path: Path, root_dir: Path) -> dict[str, str]:
     """Verifica todas as linhas de `SHA256SUMS` em modo fail-closed."""
-    if not sums_path.is_file():
+    if sums_path.is_symlink() or not sums_path.is_file():
         raise ValueError(f"Arquivo SHA256SUMS ausente: {sums_path}")
     resolved_root = root_dir.resolve()
     parsed: dict[str, str] = {}
+    seen_targets: set[Path] = set()
     raw_lines = [
         line.strip() for line in sums_path.read_text(encoding="utf-8").splitlines() if line.strip()
     ]
@@ -157,15 +225,20 @@ def verify_sha256sums(sums_path: Path, root_dir: Path) -> dict[str, str]:
         if len(parts) != 2 or not SHA256_HEX_RE.fullmatch(parts[0]):
             raise ValueError(f"Linha inválida em SHA256SUMS: {line}")
         expected_hex, rel_path = parts
+        if rel_path in parsed:
+            raise ValueError(f"Entrada duplicada em SHA256SUMS: {rel_path}")
         target = (resolved_root / rel_path).resolve()
         if not target.is_relative_to(resolved_root) or not target.is_file():
             raise ValueError(f"Arquivo listado em SHA256SUMS ausente ou fora da raiz: {rel_path}")
+        if target in seen_targets:
+            raise ValueError(f"Entrada duplicada em SHA256SUMS: {rel_path}")
         actual_hex = sha256_file(target)
         if actual_hex != expected_hex:
             raise ValueError(
                 f"SHA-256 divergente em {rel_path}: esperado {expected_hex}, obtido {actual_hex}"
             )
         parsed[rel_path] = expected_hex
+        seen_targets.add(target)
     return parsed
 
 
@@ -177,13 +250,20 @@ def verify_unified_manifest(
     sums_path: Path | None = None,
 ) -> dict[str, Any]:
     """Valida o manifesto único de release e todos os artefatos em modo fail-closed."""
+    if not isinstance(manifest, dict):
+        raise ValueError("Manifesto deve ser um objeto JSON.")
     if manifest.get("schema") != UNIFIED_RELEASE_MANIFEST_SCHEMA:
         raise ValueError(
             f"Schema inválido: esperado {UNIFIED_RELEASE_MANIFEST_SCHEMA}, "
             f"obtido {manifest.get('schema')!r}"
         )
-    if manifest.get("schema_version") != UNIFIED_RELEASE_MANIFEST_VERSION:
-        raise ValueError(f"Versão de schema inválida: {manifest.get('schema_version')!r}")
+    schema_version = manifest.get("schema_version")
+    if (
+        isinstance(schema_version, bool)
+        or not isinstance(schema_version, int)
+        or schema_version != UNIFIED_RELEASE_MANIFEST_VERSION
+    ):
+        raise ValueError(f"Versão de schema inválida: {schema_version!r}")
 
     artifacts = manifest.get("artifacts")
     if not isinstance(artifacts, list) or not artifacts:
@@ -206,7 +286,11 @@ def verify_unified_manifest(
             raise ValueError(f"Caminho de artefato inválido ou duplicado: {rel_path!r}")
         if not isinstance(expected_sha, str) or not SHA256_HEX_RE.fullmatch(expected_sha):
             raise ValueError(f"SHA-256 inválido para {rel_path}: {expected_sha!r}")
-        if not isinstance(expected_bytes, int) or expected_bytes <= 0:
+        if (
+            isinstance(expected_bytes, bool)
+            or not isinstance(expected_bytes, int)
+            or expected_bytes <= 0
+        ):
             raise ValueError(f"Tamanho inválido para {rel_path}: {expected_bytes!r}")
 
         target = (resolved_root / rel_path).resolve()
@@ -259,5 +343,11 @@ def verify_unified_manifest(
 
 
 def load_unified_manifest(manifest_path: Path) -> dict[str, Any]:
-    """Carrega um manifesto único de release JSON do disco."""
-    return json.loads(manifest_path.read_text(encoding="utf-8"))
+    """Carrega um manifesto único de release JSON do disco em modo estrito (F0.1)."""
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError(f"Manifesto ausente ou inválido: {manifest_path}")
+    try:
+        raw_text = manifest_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"Falha ao ler manifesto {manifest_path}: {exc}") from exc
+    return loads_strict_json_object(raw_text, context=str(manifest_path))
