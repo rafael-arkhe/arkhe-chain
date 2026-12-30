@@ -1,7 +1,11 @@
-//! Transporte unificado multi-transporte `libp2p` (TCP + Noise + Yamux + QUIC v1 + WebRTC +
+//! Transporte unificado multi-transporte `libp2p` Onda 1 (TCP + Noise + Yamux + QUIC v1 +
 //! `Circuit Relay v2` autenticado + `AutoNAT` + `DCUtR` + CBOR) e listener `WebTransport`
 //! (HTTP/3 sobre QUIC + TLS 1.3 com `certhash` Ed25519 rotacionável) do `omninode`
 //! (`I-05`, `P2P-AC09..AC12`).
+//!
+//! WebRTC (`libp2p-webrtc`) permanece programado para a Onda 2 (alinhado a
+//! `transport_route::TransportWaveStatus`) até que o upstream `webrtc-dtls` migre de
+//! `p256 0.13`/`crypto-bigint 0.5.5` (`RUSTSEC-2026-0387`) para `>= 0.7.6`.
 //!
 //! Serve simultaneamente os protocolos `/arkhe/omninode/rpc/1.0.0` (`OmniNodeRequest`) e
 //! `/arkhe/omninode/chunk/1.0.0` (`ChunkRequest`) sob um único swarm protegido por
@@ -41,7 +45,6 @@ use libp2p_request_response::{self as request_response, ProtocolSupport};
 use libp2p_swarm::dial_opts::DialOpts;
 use libp2p_swarm::{self as swarm, NetworkBehaviour, StreamProtocol, Swarm, SwarmEvent};
 use libp2p_tcp as tcp;
-use libp2p_webrtc as webrtc;
 use libp2p_yamux as yamux;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
@@ -210,21 +213,11 @@ fn build_unified_transport(
     let quic_transport = quic::tokio::Transport::new(quic::Config::new(identity))
         .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
 
-    let webrtc_cert = webrtc::tokio::Certificate::generate(&mut rand::thread_rng())
-        .map_err(|err| io::Error::other(format!("falha ao gerar certificado WebRTC: {err}")))?;
-    let webrtc_transport = webrtc::tokio::Transport::new(identity.clone(), webrtc_cert)
-        .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
-
     let tcp_or_relay = OrTransport::new(relay_transport, tcp_transport).map(|out, _| match out {
         Either::Left(v) => v,
         Either::Right(v) => v,
     });
-    let quic_or_webrtc =
-        OrTransport::new(quic_transport, webrtc_transport).map(|out, _| match out {
-            Either::Left(v) => v,
-            Either::Right(v) => v,
-        });
-    let unified = OrTransport::new(quic_or_webrtc, tcp_or_relay)
+    let unified = OrTransport::new(quic_transport, tcp_or_relay)
         .map(|out, _| match out {
             Either::Left(v) => v,
             Either::Right(v) => v,
@@ -234,8 +227,9 @@ fn build_unified_transport(
     Ok(unified)
 }
 
-/// Construtor unificado multi-transporte `libp2p` (QUIC/WebTransport, WebRTC, Circuit Relay v2
-/// autenticado e TCP+Noise+Yamux) que substitui o antigo construtor TCP-only.
+/// Construtor unificado multi-transporte `libp2p` Onda 1 (QUIC v1, Circuit Relay v2
+/// autenticado e TCP+Noise+Yamux; WebRTC programado para a Onda 2 até correção upstream de
+/// `RUSTSEC-2026-0387`) que substitui o antigo construtor TCP-only.
 fn build_unified_swarm<B, F>(
     identity: Keypair,
     behaviour_fn: F,
@@ -626,10 +620,10 @@ where
     serve_libp2p_with_transport_handle(server, shutdown, health, None, Some(info_tx)).await
 }
 
-/// Executa o transporte unificado do `OmniNodeServer` (`TCP + Noise + Yamux`, `QUIC v1`, `WebRTC`,
+/// Executa o transporte unificado Onda 1 do `OmniNodeServer` (`TCP + Noise + Yamux`, `QUIC v1`,
 /// `Circuit Relay v2` autenticado, `AutoNAT`, `DCUtR` e `WebTransport` com `certhash` Ed25519
-/// rotacionável), aceitando opcionalmente um endereço de reserva `/p2p-circuit` em um nó relay e
-/// notificando [`BoundTransportInfo`].
+/// rotacionável; WebRTC programado para a Onda 2), aceitando opcionalmente um endereço de reserva
+/// `/p2p-circuit` em um nó relay e notificando [`BoundTransportInfo`].
 pub async fn serve_libp2p_with_transport_handle<F>(
     server: &OmniNodeServer,
     shutdown: F,
@@ -655,7 +649,7 @@ where
 }
 
 /// Executa o swarm `libp2p` multi-transporte do `OmniNodeServer` escutando o endereço primário
-/// e endereços adicionais browser-compatíveis (ex.: `/webrtc-direct`, `/quic-v1`, `/p2p-circuit`),
+/// e endereços adicionais da Onda 1 (ex.: `/quic-v1`, `/p2p-circuit`),
 /// aplicando [`BrowserTransportPolicy`] e registrando modo NAT/relay explícito sem *spoofing*.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_libp2p_multiaddr_with_health_and_shutdown<F>(
@@ -881,7 +875,7 @@ where
         listeners = ?bound_addrs,
         relayed_listen = ?relayed_listen_addr,
         webtransport_listen = ?wt_bound_addr,
-        "Servidor OmniNode libp2p multi-transporte escutando (QUIC + WebRTC + WebTransport + Circuit Relay v2 + AutoNAT + DCUtR + TCP/Noise/Yamux)"
+        "Servidor OmniNode libp2p multi-transporte escutando (QUIC v1 + WebTransport + Circuit Relay v2 + AutoNAT + DCUtR + TCP/Noise/Yamux; WebRTC Onda 2)"
     );
 
     if let Some(tx) = bound_info_tx {
@@ -1452,8 +1446,8 @@ where
 }
 
 /// Cliente `libp2p` multi-transporte autenticado para enviar uma requisição `OmniNodeRequest`
-/// sobre TCP/Noise/Yamux, QUIC v1, WebRTC (`/webrtc-direct/certhash/...`) ou `Circuit Relay v2`
-/// autenticado (`/p2p/<relay>/p2p-circuit/p2p/<destino>`), com política anti-downgrade estrita
+/// sobre TCP/Noise/Yamux, QUIC v1 ou `Circuit Relay v2` autenticado
+/// (`/p2p/<relay>/p2p-circuit/p2p/<destino>`), com política anti-downgrade estrita
 /// (rejeita plaintext fail-closed) e [`OverlayDialer`] padrão (`PrivacyMode::Standard`) em Domínio B.
 pub async fn send_request(
     client_identity: &Keypair,
@@ -1467,9 +1461,6 @@ pub async fn send_request(
             libp2p_core::multiaddr::Protocol::Http | libp2p_core::multiaddr::Protocol::Ws(_)
         )
     });
-    let is_webrtc_direct = remote_addr
-        .iter()
-        .any(|p| matches!(p, libp2p_core::multiaddr::Protocol::WebRTCDirect));
     let is_direct_quic_v1 = remote_addr
         .iter()
         .any(|p| matches!(p, libp2p_core::multiaddr::Protocol::QuicV1))
@@ -1477,11 +1468,7 @@ pub async fn send_request(
             .iter()
             .any(|p| matches!(p, libp2p_core::multiaddr::Protocol::WebTransport));
 
-    if is_webrtc_direct && !has_plaintext {
-        StrictBrowserTransportPolicy::strict_default()
-            .validate_dial_addr(&remote_addr)
-            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
-    } else if !is_direct_quic_v1 || has_plaintext {
+    if !is_direct_quic_v1 || has_plaintext {
         let policy = TransportAntiDowngradePolicy::strict();
         policy
             .validate_multiaddr(&remote_addr, true)
@@ -1653,27 +1640,6 @@ async fn execute_rpc_over_multiaddr(
         },
         DEFAULT_RPC_CLIENT_TIMEOUT,
     )?;
-
-    let needs_webrtc_listener = effective_addr
-        .iter()
-        .any(|proto| matches!(proto, libp2p_core::multiaddr::Protocol::WebRTCDirect));
-    if needs_webrtc_listener {
-        let local_webrtc: Multiaddr = "/ip4/127.0.0.1/udp/0/webrtc-direct"
-            .parse()
-            .expect("multiaddr WebRTC local válido");
-        swarm
-            .listen_on(local_webrtc)
-            .map_err(|err| io::Error::other(err.to_string()))?;
-        loop {
-            match swarm.select_next_some().await {
-                SwarmEvent::NewListenAddr { .. } => break,
-                SwarmEvent::ListenerError { error, .. } => {
-                    return Err(io::Error::other(error.to_string()));
-                }
-                _ => {}
-            }
-        }
-    }
 
     let dial_opts = if is_relayed {
         DialOpts::unknown_peer_id().address(effective_addr).build()

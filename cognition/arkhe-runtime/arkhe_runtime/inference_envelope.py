@@ -12,6 +12,7 @@ adicionada aqui.
 from __future__ import annotations
 
 import hashlib
+import unicodedata
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
@@ -71,6 +72,27 @@ SECP256K1_HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681
 
 ZERO_ADDRESS_HEX = "0x" + ("00" * 20)
 
+# Limite superior de inteiro sem sinal de 256 bits (`uint256` EVM).
+UINT256_MAX = (1 << 256) - 1
+
+
+def is_strict_uint256(value: Any) -> bool:
+    """Retorna `True` apenas para `int` estrito (não booleano) no intervalo `[0, 2**256 - 1]`."""
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= UINT256_MAX
+
+
+def _has_control_or_edge_whitespace(value: str) -> bool:
+    """Retorna `True` se `value` contiver whitespace de borda ou caractere de controle."""
+    if value != value.strip():
+        return True
+    for ch in value:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+            return True
+        if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            return True
+    return False
+
 
 def _abi_bytes32(hex_value: str) -> bytes:
     cleaned = hex_value[2:] if hex_value.startswith(("0x", "0X")) else hex_value
@@ -82,9 +104,10 @@ def _abi_bytes32(hex_value: str) -> bytes:
 
 
 def _require_uint256(value: int, field_name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value >= (1 << 256):
+    if not is_strict_uint256(value):
         raise ValueError(
-            f"{field_name} deve ser inteiro uint256 estrito (0 <= v < 2**256), obtido {value!r}"
+            f"{field_name} deve ser inteiro uint256 estrito "
+            f"(não booleano, em [0, 2^256 - 1]), obtido {value!r}"
         )
     return value
 
@@ -210,11 +233,8 @@ def is_valid_hardware_quote(
     """
     if not isinstance(hardware_quote, str) or not hardware_quote:
         return False
-    if hardware_quote != hardware_quote.strip():
-        return False
-    if any(
-        ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or not ch.isprintable()
-        for ch in hardware_quote
+    if _has_control_or_edge_whitespace(hardware_quote) or any(
+        ch.isspace() or not ch.isprintable() for ch in hardware_quote
     ):
         return False
     resolved_tier = classify_agency_tier(agency_tier)
@@ -248,6 +268,18 @@ class BitLlmInferenceReceiptPayload:
     server_signer: str
     client_sig: bytes
     server_sig: bytes
+
+    def __post_init__(self) -> None:
+        for field_name, value in (
+            ("prompt_tokens", self.prompt_tokens),
+            ("completion_tokens", self.completion_tokens),
+            ("accounted_tokens", self.accounted_tokens),
+        ):
+            if not is_strict_uint256(value):
+                raise ValueError(
+                    f"{field_name} deve ser inteiro uint256 estrito "
+                    f"(não booleano, em [0, 2^256 - 1]), obtido {value!r}"
+                )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -286,6 +318,14 @@ class InferenceEnvelope:
     envelope_sig: bytes
     envelope_signer: str
     schema_version: str = "arkhe-bitllm-inference-envelope-v1"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.hardware_quote, str) or _has_control_or_edge_whitespace(
+            self.hardware_quote
+        ):
+            raise ValueError(
+                "hardware_quote deve ser string sem caracteres de controle ou whitespace de borda"
+            )
 
     @property
     def is_unattested_local(self) -> bool:
@@ -412,6 +452,7 @@ __all__ = [
     "SECP256K1_HALF_N",
     "SECP256K1_N",
     "TEE_HARDWARE_QUOTE_PREFIXES",
+    "UINT256_MAX",
     "UNATTESTED_LOCAL_HARDWARE_QUOTE",
     "ZERO_ADDRESS_HEX",
     "classify_agency_tier",
@@ -419,6 +460,7 @@ __all__ = [
     "compute_bitllm_receipt_digest",
     "compute_inference_envelope_digest",
     "compute_sha256_hex",
+    "is_strict_uint256",
     "is_valid_hardware_quote",
     "normalize_bytes32_strict",
     "normalize_evm_address_strict",
