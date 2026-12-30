@@ -43,6 +43,7 @@ from arkhe_runtime.model_artifact_manifest import (
     ModelArtifactManifestError,
     is_mutable_model_alias,
 )
+from arkhe_runtime.presto_leakage_gate import PrestoLeakageVerdict, normalize_feature_name
 
 MLOPS_TRACKING_SCHEMA_VERSION = "arkhe.mlops.eval-run-record.v1"
 DRIFT_VERDICT_SCHEMA_VERSION = "arkhe.mlops.drift-check-verdict.v1"
@@ -81,6 +82,7 @@ class DriftVerdictStatus(str, Enum):
     REJECTED_DRIFT_REGRESSION = "REJECTED_DRIFT_REGRESSION"
     REJECTED_LATENCY_REGRESSION = "REJECTED_LATENCY_REGRESSION"
     REJECTED_QUALITY_REGRESSION = "REJECTED_QUALITY_REGRESSION"
+    REJECTED_PRESTO_LEAKAGE = "REJECTED_PRESTO_LEAKAGE"
     REJECTED_INVALID_RECORD = "REJECTED_INVALID_RECORD"
 
 
@@ -350,6 +352,10 @@ class DriftEnvelope:
     max_ece: float | None = None
     min_conformal_coverage_under_shift: float | None = None
     require_algorithm_card_digest: bool = False
+    require_presto_leakage_audit: bool = False
+    sdlc_predictive_model: bool = False
+    max_presto_recoverable_r2: float | None = None
+    required_circular_ablation_features: tuple[str, ...] = ()
     schema_version: str = DRIFT_ENVELOPE_SCHEMA_VERSION
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -449,7 +455,45 @@ class DriftEnvelope:
                 f"recebido {self.require_algorithm_card_digest!r}.",
                 reason="invalid_require_algorithm_card_digest",
             )
-        return {
+        if not isinstance(self.require_presto_leakage_audit, bool):
+            raise MlopsTrackingError(
+                "Campo 'require_presto_leakage_audit' deve ser booleano; "
+                f"recebido {self.require_presto_leakage_audit!r}.",
+                reason="invalid_require_presto_leakage_audit",
+            )
+        if not isinstance(self.sdlc_predictive_model, bool):
+            raise MlopsTrackingError(
+                "Campo 'sdlc_predictive_model' deve ser booleano; "
+                f"recebido {self.sdlc_predictive_model!r}.",
+                reason="invalid_sdlc_predictive_model",
+            )
+        max_presto_r2 = (
+            None
+            if self.max_presto_recoverable_r2 is None
+            else round(
+                _require_finite_float(
+                    self.max_presto_recoverable_r2,
+                    "max_presto_recoverable_r2",
+                    min_value=0.0,
+                    max_value=1.0,
+                ),
+                6,
+            )
+        )
+        if isinstance(self.required_circular_ablation_features, (str, bytes)) or not isinstance(
+            self.required_circular_ablation_features, (tuple, list)
+        ):
+            raise MlopsTrackingError(
+                "Campo 'required_circular_ablation_features' deve ser tupla/lista de strings.",
+                reason="invalid_required_circular_ablation_features",
+            )
+        normalized_circular_features = sorted(
+            {
+                normalize_feature_name(feat, field_name="required_circular_ablation_features")
+                for feat in self.required_circular_ablation_features
+            }
+        )
+        canonical: dict[str, Any] = {
             "baseline_latency_p99_ms": baseline_latency,
             "baseline_refusal_rate": baseline_refusal,
             "max_cost_per_request_usd": max_cost,
@@ -463,6 +507,17 @@ class DriftEnvelope:
             "require_algorithm_card_digest": self.require_algorithm_card_digest,
             "schema_version": self.schema_version,
         }
+        if (
+            self.require_presto_leakage_audit
+            or self.sdlc_predictive_model
+            or max_presto_r2 is not None
+            or normalized_circular_features
+        ):
+            canonical["max_presto_recoverable_r2"] = max_presto_r2
+            canonical["require_presto_leakage_audit"] = self.require_presto_leakage_audit
+            canonical["required_circular_ablation_features"] = normalized_circular_features
+            canonical["sdlc_predictive_model"] = self.sdlc_predictive_model
+        return canonical
 
     def compute_envelope_digest(self) -> str:
         """Calcula o digest SHA-256 canônico JCS (RFC 8785) do envelope configurado."""
@@ -487,6 +542,7 @@ class EvalRunRecord:
     harness_digest_sha256: str | None = None
     algorithm_card_digest: str | None = None
     calibration_shift_evidence_digest: str | None = None
+    presto_audit_receipt_digest: str | None = None
     artifact_digests: Mapping[str, str] = field(default_factory=dict)
     tags: Mapping[str, str] = field(default_factory=dict)
     schema_version: str = MLOPS_TRACKING_SCHEMA_VERSION
@@ -508,6 +564,7 @@ class EvalRunRecord:
         expected_harness_digest: str | None = None,
         algorithm_card_digest: str | None = None,
         calibration_shift_evidence_digest: str | None = None,
+        presto_audit_receipt_digest: str | None = None,
     ) -> EvalRunRecord:
         """Constrói `EvalRunRecord` consumindo digests de um `ModelArtifactManifest` existente."""
         if not isinstance(manifest, ModelArtifactManifest):
@@ -597,6 +654,7 @@ class EvalRunRecord:
             harness_digest_sha256=harness_digest_sha256,
             algorithm_card_digest=algorithm_card_digest,
             calibration_shift_evidence_digest=calibration_shift_evidence_digest,
+            presto_audit_receipt_digest=presto_audit_receipt_digest,
             params=dict(params),
             metrics=dict(metrics),
             recorded_at=recorded_at,
@@ -645,6 +703,14 @@ class EvalRunRecord:
                 "calibration_shift_evidence_digest",
             )
         )
+        presto_audit_receipt_digest = (
+            None
+            if self.presto_audit_receipt_digest is None
+            else _require_non_zero_hex(
+                self.presto_audit_receipt_digest,
+                "presto_audit_receipt_digest",
+            )
+        )
         recorded_at = _require_strict_pos_int(self.recorded_at, "recorded_at")
         canonical: dict[str, Any] = {
             "artifact_digests": _normalize_artifact_digests(self.artifact_digests),
@@ -668,6 +734,8 @@ class EvalRunRecord:
             canonical["algorithm_card_digest"] = algorithm_card_digest
         if calibration_shift_evidence_digest is not None:
             canonical["calibration_shift_evidence_digest"] = calibration_shift_evidence_digest
+        if presto_audit_receipt_digest is not None:
+            canonical["presto_audit_receipt_digest"] = presto_audit_receipt_digest
         return canonical
 
     def compute_record_digest(self) -> str:
@@ -780,6 +848,7 @@ class ExperimentTracker(Protocol):
         envelope: DriftEnvelope,
         *,
         checked_at: int | None = None,
+        presto_verdict: PrestoLeakageVerdict | None = None,
     ) -> DriftCheckVerdict:
         """Avalia regressão de drift/latência contra `DriftEnvelope` em modo fail-closed."""
         ...
@@ -829,6 +898,7 @@ def evaluate_drift_envelope(
     envelope: DriftEnvelope,
     *,
     checked_at: int | None = None,
+    presto_verdict: PrestoLeakageVerdict | None = None,
 ) -> DriftCheckVerdict:
     """Avalia um `EvalRunRecord` contra `DriftEnvelope` em modo estritamente fail-closed."""
     if not isinstance(record, EvalRunRecord):
@@ -1081,6 +1151,13 @@ class MlflowOrLocalTracker:
             mlflow_tags["arkhe.calibration_shift_evidence_digest"] = canonical_record[
                 "calibration_shift_evidence_digest"
             ]
+        if canonical_record.get("presto_audit_receipt_digest") is not None:
+            mlflow_params["presto_audit_receipt_digest"] = canonical_record[
+                "presto_audit_receipt_digest"
+            ]
+            mlflow_tags["arkhe.presto_audit_receipt_digest"] = canonical_record[
+                "presto_audit_receipt_digest"
+            ]
         for key, value in canonical_record["tags"].items():
             mlflow_tags[key] = value
 
@@ -1118,9 +1195,15 @@ class MlflowOrLocalTracker:
         envelope: DriftEnvelope,
         *,
         checked_at: int | None = None,
+        presto_verdict: PrestoLeakageVerdict | None = None,
     ) -> DriftCheckVerdict:
         """Avalia regressão de drift/latência fail-closed e persiste o veredito no ledger local."""
-        verdict = evaluate_drift_envelope(record, envelope, checked_at=checked_at)
+        verdict = evaluate_drift_envelope(
+            record,
+            envelope,
+            checked_at=checked_at,
+            presto_verdict=presto_verdict,
+        )
         canonical_verdict = verdict.to_canonical_dict()
         verdict_digest = sha256_jcs_canonical(canonical_verdict)
         self._append_ledger_entry(
@@ -1186,6 +1269,7 @@ class MlflowOrLocalTracker:
                 harness_digest_sha256=payload.get("harness_digest_sha256"),
                 algorithm_card_digest=payload.get("algorithm_card_digest"),
                 calibration_shift_evidence_digest=payload.get("calibration_shift_evidence_digest"),
+                presto_audit_receipt_digest=payload.get("presto_audit_receipt_digest"),
                 params=dict(payload["params"]),
                 metrics=dict(payload["metrics"]),
                 recorded_at=payload["recorded_at"],
