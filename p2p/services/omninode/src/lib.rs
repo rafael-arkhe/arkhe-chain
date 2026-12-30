@@ -18,5 +18,5 @@ pub use privacy_overlay::{
     OverlayError, OverlayHealth, OverlayProbe, PrivacyMode, PrivacyOverlayEnforcer,
     PrivacyOverlayPolicy, SidecarOverlayHealth, SidecarOverlayProbe,
 };
-pub use storage::P4StorageMode;
+pub use storage::{DistributedP4Backend, P4DistributedConfig, P4StorageMode};
 pub use transport_route::{P2TransportPolicy, TransportAntiDowngradePolicy, TransportRoute};
