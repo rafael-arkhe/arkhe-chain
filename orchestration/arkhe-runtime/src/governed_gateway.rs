@@ -25,7 +25,7 @@
 //!   a deployment obligation.
 
 use crate::http_error::{resolve_locale, HttpApiError};
-use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
+use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader};
 use arkhe_core::work::{RequestIdentity, WorkIntent, WorkIntentType};
 use arkhe_core::{CanonicalEncode, Digest32};
 use arkhe_governance::activation::ActivationError;
@@ -36,10 +36,13 @@ use arkhe_kernel::governed_execution::{
     ContestationError, ContestationRecord, CorrectionError, CorrectionRecord, ExecutionReceipt,
     GovernedOutcome, GovernedPreparationOutcome, MmrCheckpoint, MmrLeafKind, MmrLog,
     PreparedGovernedExecution, ReceiptOutcome, ResolutionError, ResolutionOutcome,
-    ResolutionRecord, ReviewApproval,
+    ResolutionRecord, ReviewApproval, EXECUTION_RECEIPT_SCHEMA,
 };
 use arkhe_l10n::Locale;
 use arkhe_verify_core::rbb::mmr::Proof;
+use arkhe_warden::{
+    canonical_grant_id, CheckGrantRequest, GrantCheckDecision, UnixSocketWardenClient, WardenClient,
+};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
@@ -65,8 +68,6 @@ use arkhe_kernel::broker_sqlite::{
     AuthenticatedOperator, GlobalKillSwitchState, ReconciledDispatch, ReconciliationVerdictKind,
     SqliteDispatchJournal,
 };
-#[cfg(feature = "sqlite-dispatch")]
-use arkhe_kernel::governed_execution::EXECUTION_RECEIPT_SCHEMA;
 #[cfg(feature = "sqlite-dispatch")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -192,8 +193,12 @@ fn parse_hex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// Convert a signed [`ExecutionReceipt`] into an append-only [`EvidenceEnvelope`]
-/// keyed by its canonical MMR leaf hash so `/v1/evidence/{digest}` can serve it.
-pub fn receipt_to_evidence_envelope(receipt: &ExecutionReceipt) -> EvidenceEnvelope {
+/// keyed by its canonical MMR leaf hash so `/v1/evidence/{digest}` can serve it,
+/// preserving deterministic first-appearance `causal_parents`.
+pub fn receipt_to_evidence_envelope(
+    receipt: &ExecutionReceipt,
+    causal_parents: Vec<Digest32>,
+) -> EvidenceEnvelope {
     let record_hash = Digest32(receipt.leaf_hash());
     let subject = parse_blake3_digest(&receipt.intent_digest)
         .map(Digest32)
@@ -203,13 +208,19 @@ pub fn receipt_to_evidence_envelope(receipt: &ExecutionReceipt) -> EvidenceEnvel
         .as_deref()
         .and_then(parse_blake3_digest)
         .map(Digest32);
+    let mut deduped_parents = Vec::with_capacity(causal_parents.len());
+    for parent in causal_parents {
+        if !deduped_parents.contains(&parent) {
+            deduped_parents.push(parent);
+        }
+    }
     EvidenceEnvelope {
         record_hash,
         kind: "governed-execution-receipt".into(),
         subject,
         payload_digest: receipt.object_digest(),
         policy_digest,
-        causal_parents: vec![],
+        causal_parents: deduped_parents,
     }
 }
 
@@ -334,6 +345,7 @@ enum GovernedWriterCmd {
     RecordKillSwitchRejection {
         receipt: ExecutionReceipt,
         target: Digest32,
+        causal_parents: Vec<Digest32>,
         now: i64,
         checkpoint_key_id: String,
         checkpoint_signer: SigningKey,
@@ -358,6 +370,7 @@ enum GovernedWriterCmd {
     FinalizeExecution {
         prepared: PreparedGovernedExecution,
         effect_output: Vec<u8>,
+        causal_parents: Vec<Digest32>,
         receipt_key_id: String,
         receipt_signer: SigningKey,
         checkpoint_key_id: String,
@@ -417,6 +430,7 @@ fn build_finalized_payload(
     store: &mut SqliteActivationStore,
     mmr: &MmrLog,
     outcome: GovernedOutcome,
+    causal_parents: Vec<Digest32>,
     now: i64,
     checkpoint_key_id: &str,
     checkpoint_signer: &SigningKey,
@@ -438,8 +452,14 @@ fn build_finalized_payload(
     let checkpoint = mmr
         .sign_checkpoint(now, checkpoint_key_id, checkpoint_signer)
         .map_err(|_| GovernedStageError::MmrCheckpoint)?;
-    enqueue_receipt_and_checkpoint_for_mirror(store, &outcome.receipt, &checkpoint, now)
-        .map_err(GovernedStageError::Storage)?;
+    enqueue_receipt_and_checkpoint_for_mirror(
+        store,
+        &outcome.receipt,
+        causal_parents,
+        &checkpoint,
+        now,
+    )
+    .map_err(GovernedStageError::Storage)?;
     Ok(FinalizedExecutionPayload {
         outcome,
         receipt_proof,
@@ -559,6 +579,7 @@ impl GovernedWriterHandle {
                 GovernedWriterCmd::RecordKillSwitchRejection {
                     receipt,
                     target,
+                    causal_parents,
                     now,
                     checkpoint_key_id,
                     checkpoint_signer,
@@ -576,7 +597,11 @@ impl GovernedWriterHandle {
                                 MmrLeafKind::ExecutionReceiptRejected,
                                 Some(target),
                             )
-                            .map_err(|e| GovernedStageError::Storage(format!("{e:?}")))?;
+                            .map_err(|e| {
+                                GovernedStageError::Storage(format!(
+                                    "falha ao anexar recibo de kill-switch no MMR: {e:?}"
+                                ))
+                            })?;
                         let receipt_proof = mmr
                             .prove(leaf_idx)
                             .map_err(|_| GovernedStageError::MmrProve)?;
@@ -586,6 +611,7 @@ impl GovernedWriterHandle {
                         let _ = enqueue_receipt_and_checkpoint_for_mirror(
                             store,
                             &receipt,
+                            causal_parents,
                             &checkpoint,
                             now,
                         );
@@ -613,6 +639,59 @@ impl GovernedWriterHandle {
                             &mmr_corrupted,
                             "PrepareExecution.write",
                         )?;
+                        // Fail-closed: nenhum efeito externo pode ser admitido ou despachado
+                        // sem ao menos um causal_parent autenticado em `intent.context_refs`.
+                        if crate::exec_dispatch::is_external_effect_intent(&intent.intent_type)
+                            && intent.context_refs.is_empty()
+                        {
+                            let mut receipt = ExecutionReceipt {
+                                schema: EXECUTION_RECEIPT_SCHEMA.into(),
+                                policy_id: policy_id.clone(),
+                                policy_version: None,
+                                policy_bundle_digest: None,
+                                active_candidate_digest: None,
+                                activation_event_digest: None,
+                                intent_digest: format!("blake3:{}", intent.digest().to_hex()),
+                                action_input_digest: format!(
+                                    "blake3:{}",
+                                    intent.parameters_digest.to_hex()
+                                ),
+                                outcome: ReceiptOutcome::Rejected {
+                                    reason: "FAIL_CLOSED: efeito externo exige ao menos um causal_parent autenticado em context_refs_hex".into(),
+                                },
+                                executed_at: now,
+                                signer_key_id: receipt_key_id.clone(),
+                                signature_hex: String::new(),
+                            };
+                            receipt.sign(&receipt_signer);
+                            let receipt_leaf_index = mmr
+                                .append_receipt_with_target(
+                                    &receipt,
+                                    MmrLeafKind::ExecutionReceiptRejected,
+                                    Some(intent.target),
+                                )
+                                .map_err(|e| {
+                                    GovernedStageError::Storage(format!(
+                                        "falha ao anexar recibo rejeitado no MMR: {e:?}"
+                                    ))
+                                })?;
+                            let outcome = GovernedOutcome {
+                                receipt,
+                                receipt_leaf_index,
+                                activation_leaf_index: None,
+                                output: None,
+                            };
+                            let payload = build_finalized_payload(
+                                store,
+                                &mmr,
+                                outcome,
+                                vec![],
+                                now,
+                                &checkpoint_key_id,
+                                &checkpoint_signer,
+                            )?;
+                            return Ok(PrepareExecutionResult::Immediate(payload));
+                        }
                         let prepared = prepare_governed_execution_with_review(
                             store,
                             &mut mmr,
@@ -633,6 +712,7 @@ impl GovernedWriterHandle {
                                     store,
                                     &mmr,
                                     outcome,
+                                    intent.context_refs.clone(),
                                     now,
                                     &checkpoint_key_id,
                                     &checkpoint_signer,
@@ -649,6 +729,7 @@ impl GovernedWriterHandle {
                 GovernedWriterCmd::FinalizeExecution {
                     prepared,
                     effect_output,
+                    causal_parents,
                     receipt_key_id,
                     receipt_signer,
                     checkpoint_key_id,
@@ -674,6 +755,7 @@ impl GovernedWriterHandle {
                             store,
                             &mmr,
                             outcome,
+                            causal_parents,
                             now,
                             &checkpoint_key_id,
                             &checkpoint_signer,
@@ -1140,6 +1222,8 @@ pub struct GovernedGatewayState {
     pub effect: Arc<EffectFn>,
     async_effect: Arc<AsyncEffectFn>,
     pub evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
+    pub evidence_reader: Option<Arc<dyn EvidenceReader>>,
+    warden: Option<Arc<dyn WardenClient>>,
     #[cfg(feature = "sqlite-dispatch")]
     dispatch_broker: Option<Arc<DispatchBrokerHandle>>,
 }
@@ -1228,6 +1312,8 @@ impl GovernedGatewayState {
             effect,
             async_effect,
             evidence_mirror: None,
+            evidence_reader: None,
+            warden: None,
             #[cfg(feature = "sqlite-dispatch")]
             dispatch_broker: None,
         }
@@ -1291,6 +1377,25 @@ impl GovernedGatewayState {
     pub fn with_evidence_mirror(mut self, mirror: Arc<dyn EvidenceCommitter>) -> Self {
         self.evidence_mirror = Some(mirror);
         self
+    }
+
+    /// Attach an [`EvidenceReader`] to verify that declared causal parents (`context_refs`)
+    /// exist in the evidence store before executing external effects.
+    pub fn with_evidence_reader(mut self, reader: Arc<dyn EvidenceReader>) -> Self {
+        self.evidence_reader = Some(reader);
+        self
+    }
+
+    /// Attach an isolated out-of-process [`WardenClient`] for fail-closed `W1` (`check_grant`)
+    /// enforcement before executing external effects.
+    pub fn with_warden(mut self, warden: Arc<dyn WardenClient>) -> Self {
+        self.warden = Some(warden);
+        self
+    }
+
+    /// Returns a reference to the configured [`WardenClient`], if any.
+    pub fn warden(&self) -> Option<&Arc<dyn WardenClient>> {
+        self.warden.as_ref()
     }
 
     /// Attach a fail-closed [`MountedCapabilityBroker`] opened via `authenticated_dispatch::open`
@@ -1545,10 +1650,11 @@ pub fn spawn_mirror_replay_worker(
 fn enqueue_receipt_and_checkpoint_for_mirror(
     store: &mut SqliteActivationStore,
     receipt: &ExecutionReceipt,
+    causal_parents: Vec<Digest32>,
     checkpoint: &MmrCheckpoint,
     now: i64,
 ) -> Result<(), String> {
-    let receipt_env = receipt_to_evidence_envelope(receipt);
+    let receipt_env = receipt_to_evidence_envelope(receipt, causal_parents);
     let receipt_env_json =
         serde_json::to_string(&receipt_env).map_err(|e| format!("serialize receipt env: {e}"))?;
     let receipt_payload_json =
@@ -2130,6 +2236,7 @@ async fn governed_execute(
     }
 
     let now = (state.clock)();
+    let causal_parents = context_refs.clone();
     let intent = WorkIntent {
         requested_by: state.actor.clone(),
         intent_type: req.intent_type,
@@ -2180,6 +2287,7 @@ async fn governed_execute(
                     .call(|reply| GovernedWriterCmd::RecordKillSwitchRejection {
                         receipt,
                         target: intent.target,
+                        causal_parents: causal_parents.clone(),
                         now,
                         checkpoint_key_id: state.checkpoint_key_id.clone(),
                         checkpoint_signer: state.checkpoint_signer.clone(),
@@ -2205,6 +2313,118 @@ async fn governed_execute(
                         activation_proof: None,
                         checkpoint,
                     }),
+                ));
+            }
+        }
+    }
+
+    let causal_context_refs = intent.context_refs.clone();
+
+    // Fail-closed Warden W1 check (`check_grant`) before Phase 1 (`PrepareExecution`),
+    // dispatch reservation, or executing `(state.async_effect)`.
+    let Some(warden) = state.warden() else {
+        return Err(governed_decision_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "DENIED",
+            "WARDEN_UNAVAILABLE",
+            "http.error.DISPATCH_BROKER_UNAVAILABLE",
+        )
+        .with_field(
+            "reason",
+            Value::String(
+                "FAIL_CLOSED: arkhe-warden client not configured on GovernedGatewayState".into(),
+            ),
+        ));
+    };
+    let warden_action = format!("{:?}", intent.intent_type);
+    let warden_req = CheckGrantRequest {
+        grant_id: canonical_grant_id(&intent.requested_by, &warden_action, &req.policy_id),
+        principal: intent.requested_by.clone(),
+        action: warden_action,
+        scope: req.policy_id.clone(),
+        now_unix: now,
+    };
+    match warden.check_grant(&warden_req).await {
+        Ok(GrantCheckDecision::Allow { .. }) => {}
+        Ok(GrantCheckDecision::Deny { reason, detail, .. }) => {
+            return Err(governed_decision_error(
+                StatusCode::FORBIDDEN,
+                locale,
+                "DENIED",
+                "WARDEN_DENIED",
+                "http.error.CAPABILITY_GATE_DENIED",
+            )
+            .with_field(
+                "reason",
+                Value::String(format!(
+                    "FAIL_CLOSED: arkhe-warden denied W1 ({reason:?}): {detail}"
+                )),
+            ));
+        }
+        Err(err) => {
+            return Err(governed_decision_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "DENIED",
+                "WARDEN_UNAVAILABLE",
+                "http.error.DISPATCH_BROKER_UNAVAILABLE",
+            )
+            .with_field(
+                "reason",
+                Value::String(format!("FAIL_CLOSED: arkhe-warden IPC unavailable: {err}")),
+            ));
+        }
+    }
+
+    // Fail-closed causal proof check before Phase 1 and executing `(state.async_effect)`.
+    if causal_context_refs.is_empty() {
+        return Err(governed_decision_error(
+            StatusCode::FORBIDDEN,
+            locale,
+            "DENIED",
+            "MISSING_CAUSAL_PROOF",
+            "http.error.EVIDENCE_NOT_FOUND",
+        )
+        .with_field(
+            "reason",
+            Value::String(
+                "FAIL_CLOSED: causal proof (non-empty context_refs) is required before executing external effect"
+                    .into(),
+            ),
+        ));
+    }
+    if let Some(reader) = &state.evidence_reader {
+        for parent in &causal_context_refs {
+            let in_reader = reader.get(*parent).await.map_err(|err| {
+                governed_decision_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "DENIED",
+                    "EVIDENCE_STORE_UNAVAILABLE",
+                    "http.error.EVIDENCE_STORE_UNAVAILABLE",
+                )
+                .with_field(
+                    "reason",
+                    Value::String(format!(
+                        "FAIL_CLOSED: causal proof store unavailable: {err}"
+                    )),
+                )
+            })?;
+            if in_reader.is_none() && state.receipt_snapshot(&parent.0).is_none() {
+                return Err(governed_decision_error(
+                    StatusCode::FORBIDDEN,
+                    locale,
+                    "DENIED",
+                    "MISSING_CAUSAL_PROOF",
+                    "http.error.EVIDENCE_NOT_FOUND",
+                )
+                .with_field(
+                    "reason",
+                    Value::String(format!(
+                        "FAIL_CLOSED: causal parent blake3:{} not found in evidence store or MMR",
+                        parent.to_hex()
+                    )),
                 ));
             }
         }
@@ -2354,6 +2574,7 @@ async fn governed_execute(
                 .call(|reply| GovernedWriterCmd::FinalizeExecution {
                     prepared: ctx,
                     effect_output,
+                    causal_parents,
                     receipt_key_id: state.receipt_key_id.clone(),
                     receipt_signer: state.receipt_signer.clone(),
                     checkpoint_key_id: state.checkpoint_key_id.clone(),
@@ -3208,6 +3429,23 @@ pub fn build_mounted_router_with_options(
 
     if let Some(mirror) = evidence_mirror {
         state = state.with_evidence_mirror(mirror);
+    }
+
+    if let Some(warden_socket) = std::env::var(arkhe_kernel::warden_client::WARDEN_SOCKET_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        let timeout_ms = std::env::var(arkhe_kernel::warden_client::WARDEN_TIMEOUT_MS_ENV)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .unwrap_or(arkhe_kernel::warden_client::DEFAULT_WARDEN_IPC_TIMEOUT_MS);
+        state = state.with_warden(Arc::new(UnixSocketWardenClient::new(
+            warden_socket,
+            Duration::from_millis(timeout_ms),
+        )));
     }
 
     let state = Arc::new(state);

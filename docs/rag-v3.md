@@ -93,15 +93,17 @@ não certifica o restante do repositório.
 
 ## Falsificadores e limites de cobertura
 
-falsify_rag_v3.py cria cópias temporárias isoladas e injeta sete defeitos escritos
+falsify_rag_v3.py cria cópias temporárias isoladas e injeta 13 defeitos escritos
 à mão: aceitar candidato não fornecido, omitir autorização atual, conferir somente
 fontes citadas, ignorar revogação, aceitar a borda de expiração, ignorar integridade
-da resposta e enfraquecer a transação de escrita. Cada defeito tem um teste alvo.
+da resposta, enfraquecer a transação de escrita, aceitar `str` em vez de `list` em
+`candidates`, `context` ou `citations`, aceitar duplicatas em `context` ou `citations`
+e aceitar metadados em branco em `add_source`. Cada defeito tem um teste alvo.
 
 Antes de executar mutantes, o workflow exige que a implementação original passe.
 Erro de importação ou setup não conta como detecção. O runner usa -B para evitar
 bytecode desatualizado entre substituições e timeout para cada subprocesso.
-Detectar os sete defeitos só demonstra esses cenários. Não existe gerador de
+Detectar os 13 defeitos só demonstra esses cenários. Não existe gerador de
 mutantes nem alegação de segurança geral ou equivalência a uma implantação real.
 
 ## How to audit this code

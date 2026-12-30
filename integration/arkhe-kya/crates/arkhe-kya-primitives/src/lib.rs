@@ -1,4 +1,6 @@
 //! Shared canonicalization and strict Ed25519 helpers. No credentials or network.
+pub mod canonical;
+
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Serialize;
 pub const LABEL: &str = "synthetic-poc";
