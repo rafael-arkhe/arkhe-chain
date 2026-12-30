@@ -133,10 +133,19 @@ def validate_upstream_url(
     resolve_dns: bool = False,
     dns_resolver: Callable[[str, int], Sequence[tuple[Any, ...]]] | None = None,
 ) -> str:
-    """Valida URLs upstream HTTP(S) rejeitando credenciais embutidas, IMDS, redes privadas e DNS rebinding."""
+    """Valida URLs upstream HTTP(S) rejeitando caracteres de controle, credenciais embutidas, IMDS, redes privadas e DNS rebinding."""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError(
+            f"FAIL_CLOSED: {field_name} não pode conter caracteres de controle ASCII (CR/LF/NUL/TAB)."
+        )
+
     normalized = url.strip()
     if not normalized:
         raise ValueError(f"FAIL_CLOSED: {field_name} não pode ser vazio.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in normalized):
+        raise ValueError(
+            f"FAIL_CLOSED: {field_name} não pode conter caracteres de controle ou espaços internos."
+        )
 
     parsed = urlsplit(normalized)
     scheme = parsed.scheme.lower()
@@ -233,10 +242,19 @@ class JobStatus(str, Enum):
     FAILED = "failed"
 
 
+def _parse_strict_serving_backend(value: Any) -> Any:
+    """Converte exclusivamente strings exatas válidas de `ServingBackend` (compatibilidade JSON FastAPI em strict=True)."""
+    if isinstance(value, ServingBackend):
+        return value
+    if type(value) is str:
+        return ServingBackend(value)
+    return value
+
+
 class ChatMessage(BaseModel):
     """Mensagem de entrada compatível com APIs de chat (vLLM / Ollama)."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     role: str = Field(min_length=1, max_length=32)
     content: str = Field(min_length=1)
@@ -245,7 +263,7 @@ class ChatMessage(BaseModel):
 class EvidenceChunk(BaseModel):
     """Trecho de evidência associado a um tenant para verificação de citações."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     id: str = Field(min_length=1, max_length=256)
     text: str = Field(min_length=1)
@@ -255,7 +273,7 @@ class EvidenceChunk(BaseModel):
 class CitationClaim(BaseModel):
     """Afirmação estruturada vinculada a um identificador de evidência."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     text: str = Field(min_length=1)
     evidence_id: str = Field(min_length=1, max_length=256)
@@ -300,7 +318,7 @@ class CitationProofContract(BaseModel):
     hexadecimal válido e não zerado (rejeitando o placeholder `"0" * 64`).
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     tenant_id: str = Field(min_length=1)
     evidence_ids: list[str] = Field(default_factory=list)
@@ -342,7 +360,7 @@ class CitationProofContract(BaseModel):
 class CitationVerificationResult(BaseModel):
     """Resultado tipado da verificação fail-closed de citações."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     verified: bool
     citation_proof: CitationProofContract | None = None
@@ -383,7 +401,7 @@ ALLOWED_QUANTIZATION_PROFILES: frozenset[str] = frozenset(
 class ServingStreamRequest(BaseModel):
     """Contrato de requisição para inferência em streaming (SSE ou WebSocket)."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     tenant_id: str = Field(min_length=1, max_length=128)
     model: str = Field(min_length=1, max_length=256)
@@ -395,9 +413,29 @@ class ServingStreamRequest(BaseModel):
     quantization: QuantizationProfile | None = Field(default=None)
     max_context_tokens: int = Field(default=4096, ge=128, le=1_048_576)
     max_tokens: int = Field(default=512, ge=1, le=32_768)
-    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
-    timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0, allow_inf_nan=False)
+    timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0, allow_inf_nan=False)
     buffer_until_verified: bool = Field(default=False)
+
+    @field_validator(
+        "max_context_tokens",
+        "max_tokens",
+        "temperature",
+        "timeout_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_numeric_fields(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(
+                "FAIL_CLOSED: campos numéricos de ServingStreamRequest não aceitam booleano."
+            )
+        return value
+
+    @field_validator("backend", mode="before")
+    @classmethod
+    def _validate_backend_enum(cls, value: Any) -> Any:
+        return _parse_strict_serving_backend(value)
 
     @field_validator("quantization", mode="before")
     @classmethod
@@ -449,7 +487,7 @@ class ServingStreamRequest(BaseModel):
 class StreamEvent(BaseModel):
     """Evento serializado em JSON para transmissão via SSE ou WebSocket."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     event: StreamEventType
     sequence: int = Field(ge=0)
@@ -461,9 +499,16 @@ class StreamEvent(BaseModel):
     error_code: str | None = None
     detail: str | None = None
     http_status: int | None = Field(default=None, ge=200, le=599)
-    ttft_ms: float | None = Field(default=None, ge=0.0)
-    tpot_ms: float | None = Field(default=None, ge=0.0)
+    ttft_ms: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    tpot_ms: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     fail_closed: bool = Field(default=True)
+
+    @field_validator("ttft_ms", "tpot_ms", mode="before")
+    @classmethod
+    def _reject_bool_latency_metrics(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("FAIL_CLOSED: métricas numéricas de StreamEvent não aceitam booleano.")
+        return value
 
     @field_validator("algorithm_card_digest")
     @classmethod
@@ -507,7 +552,7 @@ class StreamEvent(BaseModel):
 class AsyncInferenceJobRequest(BaseModel):
     """Requisição para agendamento de inferência assíncrona em fila Redis/Celery."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     request: ServingStreamRequest
     queue_name: str = Field(default="arkhe.serving.inference", min_length=1, max_length=128)
@@ -518,7 +563,7 @@ class AsyncInferenceJobRequest(BaseModel):
 class AsyncJobRecord(BaseModel):
     """Registro persistido de estado e resultado de um job assíncrono."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     job_id: str = Field(min_length=1)
     queue_name: str = Field(min_length=1)
@@ -538,7 +583,7 @@ class AsyncJobRecord(BaseModel):
 class AsyncJobEnqueueResponse(BaseModel):
     """Resposta HTTP 202 retornada ao enfileirar um job assíncrono."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     job_id: str = Field(min_length=1)
     queue_name: str = Field(min_length=1)
@@ -549,7 +594,9 @@ class AsyncJobEnqueueResponse(BaseModel):
 class ProblemDetails(BaseModel):
     """Envelope canônico de erro HTTP conforme RFC 9457 (`application/problem+json`)."""
 
-    model_config = ConfigDict(extra="allow", populate_by_name=True)
+    model_config = ConfigDict(
+        extra="allow", populate_by_name=True, strict=True, allow_inf_nan=False
+    )
 
     type: str = Field(
         min_length=1,
@@ -684,7 +731,7 @@ class ContainmentLevel(str, Enum):
 class TtsVoicePolicy(BaseModel):
     """Política GOV1 -> G3 de allowlist de vozes sintéticas, consent_scope e dual-epoch no TTS."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
 
     policy_epoch: int = Field(default=1, ge=1)
     safety_plane_epoch: int = Field(default=1, ge=1)
@@ -749,7 +796,7 @@ class TtsVoicePolicy(BaseModel):
 class SyntheticProvenanceTag(BaseModel):
     """Marcador C4/C2PA obrigatório anexado à saída sintética de áudio e metadados do TTS."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
 
     ring_stage: Literal["C4"] = "C4"
     standard: Literal["C2PA-v2.1"] = "C2PA-v2.1"
@@ -769,7 +816,7 @@ class SyntheticProvenanceTag(BaseModel):
 class ReceiptEpochHeader(BaseModel):
     """Cabeçalho R0 com dual-epoch, cadeia completa G1-G6, G3 independente e estado H5 <-> FS."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
 
     receipt_id: str = Field(min_length=1, max_length=128)
     candidate_act_stage: Literal["G0"] = "G0"
@@ -837,7 +884,7 @@ class VisionPayloadError(ServingGatewayError):
 class GroundedRegion(BaseModel):
     """Região visual extraída por VLM/OCR ancorada ao `image_sha256` da imagem original."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     region_id: str = Field(min_length=1, max_length=128)
     label: str = Field(default="text", min_length=1, max_length=64)
@@ -871,7 +918,7 @@ class GroundedRegion(BaseModel):
 class GroundedDocumentResult(BaseModel):
     """Resultado estruturado de extração visual/OCR selado e assinado com `image_sha256`."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     tenant_id: str = Field(min_length=1, max_length=128)
     model: str = Field(min_length=1, max_length=256)
@@ -920,7 +967,7 @@ class GroundedDocumentResult(BaseModel):
 class VisionExtractRequest(BaseModel):
     """Requisição para extração documental/OCR via VLM em `POST /v1/serving/vision/extract`."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     tenant_id: str = Field(min_length=1, max_length=128)
     model: str = Field(min_length=1, max_length=256)
@@ -938,6 +985,11 @@ class VisionExtractRequest(BaseModel):
     max_tokens: int = Field(default=1024, ge=1, le=32_768)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
+
+    @field_validator("backend", mode="before")
+    @classmethod
+    def _validate_vision_backend_enum(cls, value: Any) -> Any:
+        return _parse_strict_serving_backend(value)
 
     @field_validator("mime_type")
     @classmethod
@@ -960,7 +1012,7 @@ class VisionExtractRequest(BaseModel):
 class VisionExtractResponse(BaseModel):
     """Resposta HTTP 200 de `POST /v1/serving/vision/extract` com `GroundedDocumentResult` assinado."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     result: GroundedDocumentResult
     fail_closed: bool = Field(default=True)
@@ -1030,7 +1082,7 @@ class VoiceEventType(str, Enum):
 class VoiceLatencyBudget(BaseModel):
     """Orçamento determinístico de latência e tamanho de frame do pipeline de voz."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     max_barge_in_cancel_ms: float = Field(default=150.0, gt=0.0, le=5000.0)
     max_audio_frame_bytes: int = Field(default=65_536, ge=256, le=4_194_304)
@@ -1042,7 +1094,7 @@ class VoiceLatencyBudget(BaseModel):
 class VoiceSessionConfig(BaseModel):
     """Configuração inicial da sessão WebSocket bidirecional de voz."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     tenant_id: str = Field(min_length=1, max_length=128)
     model: str = Field(min_length=1, max_length=256)
@@ -1070,7 +1122,7 @@ class VoiceSessionConfig(BaseModel):
 class VoiceClientFrame(BaseModel):
     """Frame enviado pelo cliente no canal WebSocket `/v1/serving/voice/ws`."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     event: Literal[VoiceEventType.AUDIO_CHUNK, VoiceEventType.BARGE_IN]
     turn_id: str | None = Field(default=None, max_length=128)
@@ -1100,7 +1152,7 @@ class VoiceClientFrame(BaseModel):
 class VoiceStreamEvent(BaseModel):
     """Evento JSON emitido pelo gateway no canal WebSocket `/v1/serving/voice/ws`."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     event: VoiceEventType
     sequence: int = Field(ge=0)
@@ -1128,7 +1180,7 @@ class VoiceStreamEvent(BaseModel):
 class TranscriptChunk(BaseModel):
     """Delta incremental emitido por um adaptador STT em streaming."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     text: str
     is_final: bool = False
@@ -1137,7 +1189,7 @@ class TranscriptChunk(BaseModel):
 class TtsAudioChunk(BaseModel):
     """Chunk incremental de áudio sintetizado por um adaptador TTS."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     audio_bytes: bytes
     mime_type: str = Field(default="audio/pcm;rate=16000", min_length=3, max_length=128)
@@ -1244,7 +1296,7 @@ class FsHandoffState(str, Enum):
 class TenantBudgetPolicy(BaseModel):
     """Política dual-epoch (GOV1) de orçamento de tokens e concorrência por tenant."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     policy_epoch: int = Field(default=1, ge=1)
     safety_plane_epoch: int = Field(default=1, ge=1)
@@ -1270,7 +1322,7 @@ class TenantBudgetPolicy(BaseModel):
 class QuotaDecision(BaseModel):
     """Decisão determinística do guarda de cotas com rastreabilidade Ring 0–6 v7."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     allowed: bool
     tenant_id: str = Field(min_length=1, max_length=128)

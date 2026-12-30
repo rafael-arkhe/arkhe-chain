@@ -30,9 +30,10 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPTS_DIR = str(REPO_ROOT / "scripts")
@@ -273,54 +274,308 @@ def write_strict_json(path: Path, data: dict[str, Any]) -> None:
     path.write_text(payload, encoding="utf-8")
 
 
+def _require_strict_int(value: Any, *, field_name: str, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        comparator = "inteiro positivo" if minimum == 1 else f"inteiro >= {minimum}"
+        raise ValidationError(f"{field_name} deve ser {comparator}")
+    return value
+
+
+def _require_strict_finite_number(value: Any, *, field_name: str, minimum: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValidationError(f"{field_name} deve ser numero finito >= {minimum}")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric < minimum:
+        raise ValidationError(f"{field_name} deve ser numero finito >= {minimum}")
+    return numeric
+
+
+def _require_non_empty_str(value: Any, *, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(f"{field_name} deve ser string nao vazia")
+    return value
+
+
+def _resolve_confined_repo_path(
+    raw_path: Any,
+    *,
+    field_name: str,
+    repo_root: Path | None = None,
+) -> tuple[str, Path]:
+    rel = _require_non_empty_str(raw_path, field_name=field_name)
+    if "\x00" in rel:
+        raise ValidationError(f"{field_name} contem byte nulo invalido: {rel!r}")
+    candidate = Path(rel)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        raise ValidationError(
+            f"{field_name} deve ser caminho relativo confinado ao repositorio: {rel!r}"
+        )
+    base = (repo_root if repo_root is not None else REPO_ROOT).resolve()
+    resolved = (base / candidate).resolve()
+    if resolved == base or not resolved.is_relative_to(base):
+        raise ValidationError(
+            f"{field_name} escapa do diretorio raiz do repositorio ({base}): {rel!r}"
+        )
+    return rel, resolved
+
+
+def _validate_benchmark_paths(
+    raw_benchmarks: Any, *, repo_root: Path | None = None
+) -> tuple[str, ...]:
+    if not isinstance(raw_benchmarks, list) or not raw_benchmarks:
+        raise ValidationError("benchmarks deve ser uma lista nao vazia de caminhos relativos")
+    validated: list[str] = []
+    for idx, item in enumerate(raw_benchmarks):
+        rel, _ = _resolve_confined_repo_path(
+            item,
+            field_name=f"benchmarks[{idx}]",
+            repo_root=repo_root,
+        )
+        validated.append(rel)
+    return tuple(validated)
+
+
+@dataclass(frozen=True, slots=True)
+class GpuEvalBudget:
+    """Orcamento estrito de execucao do manifesto GPU (`strict=True`, `extra='forbid'`)."""
+
+    strict: ClassVar[bool] = True
+    extra: ClassVar[str] = "forbid"
+
+    max_tokens: int
+    output_cap: int
+    max_wall_clock_seconds: int
+    max_tool_calls: int | None = None
+
+    def __post_init__(self) -> None:
+        _require_strict_int(self.max_tokens, field_name="budget.max_tokens", minimum=1)
+        _require_strict_int(self.output_cap, field_name="budget.output_cap", minimum=1)
+        _require_strict_int(
+            self.max_wall_clock_seconds,
+            field_name="budget.max_wall_clock_seconds",
+            minimum=1,
+        )
+        if self.output_cap > self.max_tokens:
+            raise ValidationError("budget.output_cap nao pode exceder budget.max_tokens")
+        if self.max_tool_calls is not None:
+            _require_strict_int(
+                self.max_tool_calls,
+                field_name="budget.max_tool_calls",
+                minimum=0,
+            )
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GpuEvalBudget:
+        if not isinstance(data, dict):
+            raise ValidationError("budget deve ser um objeto JSON")
+        unknown = sorted(set(data) - ALLOWED_BUDGET_KEYS)
+        if unknown:
+            raise ValidationError(f"campos desconhecidos em budget: {unknown}")
+        max_tool_calls: int | None = None
+        if "max_tool_calls" in data:
+            max_tool_calls = _require_strict_int(
+                data["max_tool_calls"],
+                field_name="budget.max_tool_calls",
+                minimum=0,
+            )
+        return cls(
+            max_tokens=_require_strict_int(
+                data.get("max_tokens"),
+                field_name="budget.max_tokens",
+                minimum=1,
+            ),
+            output_cap=_require_strict_int(
+                data.get("output_cap"),
+                field_name="budget.output_cap",
+                minimum=1,
+            ),
+            max_wall_clock_seconds=_require_strict_int(
+                data.get("max_wall_clock_seconds"),
+                field_name="budget.max_wall_clock_seconds",
+                minimum=1,
+            ),
+            max_tool_calls=max_tool_calls,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "max_tokens": self.max_tokens,
+            "output_cap": self.output_cap,
+            "max_wall_clock_seconds": self.max_wall_clock_seconds,
+        }
+        if self.max_tool_calls is not None:
+            payload["max_tool_calls"] = self.max_tool_calls
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class GpuEvalEpistemicLimits:
+    """Limites epistemicos fail-closed do manifesto GPU (`strict=True`, `extra='forbid'`)."""
+
+    strict: ClassVar[bool] = True
+    extra: ClassVar[str] = "forbid"
+
+    capability_demonstrated: bool
+    agi_established: bool
+    requires_independent_external_review: bool
+
+    def __post_init__(self) -> None:
+        if self.capability_demonstrated is not False:
+            raise ValidationError(
+                "epistemic_limits.capability_demonstrated deve ser false neste runner"
+            )
+        if self.agi_established is not False:
+            raise ValidationError("epistemic_limits.agi_established deve ser false neste runner")
+        if self.requires_independent_external_review is not True:
+            raise ValidationError(
+                "epistemic_limits.requires_independent_external_review deve ser true neste runner"
+            )
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GpuEvalEpistemicLimits:
+        if not isinstance(data, dict):
+            raise ValidationError("epistemic_limits deve ser um objeto JSON")
+        unknown = sorted(set(data) - ALLOWED_EPISTEMIC_LIMITS_KEYS)
+        if unknown:
+            raise ValidationError(f"campos desconhecidos em epistemic_limits: {unknown}")
+        missing = [
+            key
+            for key in (
+                "capability_demonstrated",
+                "agi_established",
+                "requires_independent_external_review",
+            )
+            if key not in data
+        ]
+        if missing:
+            raise ValidationError(f"campos obrigatorios ausentes em epistemic_limits: {missing}")
+        return cls(
+            capability_demonstrated=data["capability_demonstrated"],
+            agi_established=data["agi_established"],
+            requires_independent_external_review=data["requires_independent_external_review"],
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "capability_demonstrated": self.capability_demonstrated,
+            "agi_established": self.agi_established,
+            "requires_independent_external_review": self.requires_independent_external_review,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class GpuEvalManifest:
+    """Validador declarativo tipado para `arkhe-gpu-eval-manifest/v1` (`strict=True`, `extra='forbid'`)."""
+
+    strict: ClassVar[bool] = True
+    extra: ClassVar[str] = "forbid"
+
+    schema: str
+    authority: bool
+    run_profile: str
+    expected_weights_sha256: str
+    min_gpu_vram_mb: int
+    budget: GpuEvalBudget
+    seed: int
+    temperature: float
+    benchmarks: tuple[str, ...]
+    epistemic_limits: GpuEvalEpistemicLimits
+    model_pin_ref: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.schema != "arkhe-gpu-eval-manifest/v1":
+            raise ValidationError(f"schema nao suportado: {self.schema!r}")
+        if self.authority is not False:
+            raise ValidationError("manifesto deve declarar authority=false")
+        _require_non_empty_str(self.run_profile, field_name="run_profile")
+        if (
+            not isinstance(self.expected_weights_sha256, str)
+            or not SHA256_RE.match(self.expected_weights_sha256)
+            or self.expected_weights_sha256 == "0" * 64
+        ):
+            raise ValidationError("expected_weights_sha256 invalido ou nulo")
+        _require_strict_int(self.min_gpu_vram_mb, field_name="min_gpu_vram_mb", minimum=1)
+        if not isinstance(self.budget, GpuEvalBudget):
+            raise ValidationError("budget deve ser instancia valida de GpuEvalBudget")
+        _require_strict_int(self.seed, field_name="seed", minimum=0)
+        _require_strict_finite_number(self.temperature, field_name="temperature", minimum=0.0)
+        if not isinstance(self.benchmarks, tuple) or not self.benchmarks:
+            raise ValidationError("benchmarks deve ser uma lista nao vazia de caminhos relativos")
+        for idx, rel in enumerate(self.benchmarks):
+            _resolve_confined_repo_path(rel, field_name=f"benchmarks[{idx}]")
+        if not isinstance(self.epistemic_limits, GpuEvalEpistemicLimits):
+            raise ValidationError(
+                "epistemic_limits deve ser instancia valida de GpuEvalEpistemicLimits"
+            )
+        if self.model_pin_ref is not None:
+            _resolve_confined_repo_path(self.model_pin_ref, field_name="model_pin_ref")
+
+    @classmethod
+    def from_dict(cls, data: Any) -> GpuEvalManifest:
+        if not isinstance(data, dict):
+            raise ValidationError("manifesto deve ser um objeto JSON")
+        unknown = sorted(set(data) - ALLOWED_MANIFEST_KEYS)
+        if unknown:
+            raise ValidationError(f"campos desconhecidos no manifesto: {unknown}")
+        missing = [k for k in REQUIRED_MANIFEST_KEYS if k not in data]
+        if missing:
+            raise ValidationError(f"campos obrigatorios ausentes no manifesto: {missing}")
+        model_pin_ref: str | None = None
+        if "model_pin_ref" in data:
+            model_pin_ref, _ = _resolve_confined_repo_path(
+                data["model_pin_ref"],
+                field_name="model_pin_ref",
+            )
+        return cls(
+            schema=data["schema"],
+            authority=data["authority"],
+            run_profile=_require_non_empty_str(data["run_profile"], field_name="run_profile"),
+            expected_weights_sha256=data["expected_weights_sha256"],
+            min_gpu_vram_mb=_require_strict_int(
+                data["min_gpu_vram_mb"],
+                field_name="min_gpu_vram_mb",
+                minimum=1,
+            ),
+            budget=GpuEvalBudget.from_dict(data["budget"]),
+            seed=_require_strict_int(data["seed"], field_name="seed", minimum=0),
+            temperature=_require_strict_finite_number(
+                data["temperature"],
+                field_name="temperature",
+                minimum=0.0,
+            ),
+            benchmarks=_validate_benchmark_paths(data["benchmarks"]),
+            epistemic_limits=GpuEvalEpistemicLimits.from_dict(data["epistemic_limits"]),
+            model_pin_ref=model_pin_ref,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema": self.schema,
+            "authority": self.authority,
+            "run_profile": self.run_profile,
+        }
+        if self.model_pin_ref is not None:
+            payload["model_pin_ref"] = self.model_pin_ref
+        payload.update(
+            {
+                "expected_weights_sha256": self.expected_weights_sha256,
+                "min_gpu_vram_mb": self.min_gpu_vram_mb,
+                "budget": self.budget.to_dict(),
+                "seed": self.seed,
+                "temperature": self.temperature,
+                "benchmarks": list(self.benchmarks),
+                "epistemic_limits": self.epistemic_limits.to_dict(),
+            }
+        )
+        return payload
+
+
 def load_strict_manifest(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise ValidationError(f"manifesto nao encontrado: {path}")
     raw = path.read_text(encoding="utf-8")
     data = parse_strict_json(raw)
-    if not isinstance(data, dict):
-        raise ValidationError("manifesto deve ser um objeto JSON")
-    unknown = sorted(set(data) - ALLOWED_MANIFEST_KEYS)
-    if unknown:
-        raise ValidationError(f"campos desconhecidos no manifesto: {unknown}")
-    missing = [k for k in REQUIRED_MANIFEST_KEYS if k not in data]
-    if missing:
-        raise ValidationError(f"campos obrigatorios ausentes no manifesto: {missing}")
-    if data["schema"] != "arkhe-gpu-eval-manifest/v1":
-        raise ValidationError(f"schema nao suportado: {data['schema']!r}")
-    if data["authority"] is not False:
-        raise ValidationError("manifesto deve declarar authority=false")
-    expected_sha = data["expected_weights_sha256"]
-    if (
-        not isinstance(expected_sha, str)
-        or not SHA256_RE.match(expected_sha)
-        or expected_sha == "0" * 64
-    ):
-        raise ValidationError("expected_weights_sha256 invalido ou nulo")
-    min_vram = data["min_gpu_vram_mb"]
-    if not isinstance(min_vram, int) or isinstance(min_vram, bool) or min_vram <= 0:
-        raise ValidationError("min_gpu_vram_mb deve ser inteiro positivo")
-    budget = data["budget"]
-    if not isinstance(budget, dict):
-        raise ValidationError("budget deve ser um objeto JSON")
-    unknown_budget = sorted(set(budget) - ALLOWED_BUDGET_KEYS)
-    if unknown_budget:
-        raise ValidationError(f"campos desconhecidos em budget: {unknown_budget}")
-    for key in ("max_tokens", "output_cap", "max_wall_clock_seconds"):
-        val = budget.get(key)
-        if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
-            raise ValidationError(f"budget.{key} deve ser inteiro positivo")
-    if budget["output_cap"] > budget["max_tokens"]:
-        raise ValidationError("budget.output_cap nao pode exceder budget.max_tokens")
-    ep = data["epistemic_limits"]
-    if not isinstance(ep, dict):
-        raise ValidationError("epistemic_limits deve ser um objeto JSON")
-    unknown_ep = sorted(set(ep) - ALLOWED_EPISTEMIC_LIMITS_KEYS)
-    if unknown_ep:
-        raise ValidationError(f"campos desconhecidos em epistemic_limits: {unknown_ep}")
-    if ep.get("agi_established") is not False:
-        raise ValidationError("epistemic_limits.agi_established deve ser false neste runner")
-    return data
+    return GpuEvalManifest.from_dict(data).to_dict()
 
 
 def probe_gpu() -> dict[str, Any]:
@@ -1274,10 +1529,19 @@ def collect_environment(output_dir: Path) -> dict[str, Any]:
     }
 
 
-def verify_benchmark_files(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+def verify_benchmark_files(manifest: dict[str, Any] | GpuEvalManifest) -> list[dict[str, Any]]:
+    raw_benchmarks: Any
+    if isinstance(manifest, GpuEvalManifest):
+        raw_benchmarks = list(manifest.benchmarks)
+    elif isinstance(manifest, dict):
+        raw_benchmarks = manifest.get("benchmarks")
+    else:
+        raise ValidationError("manifesto deve ser um objeto JSON ou GpuEvalManifest")
+
+    benchmark_paths = _validate_benchmark_paths(raw_benchmarks)
     results: list[dict[str, Any]] = []
-    for rel in manifest["benchmarks"]:
-        target = REPO_ROOT / rel
+    for idx, rel in enumerate(benchmark_paths):
+        _, target = _resolve_confined_repo_path(rel, field_name=f"benchmarks[{idx}]")
         if not target.is_file():
             raise ValidationError(f"benchmark listado no manifesto nao encontrado: {rel}")
         line_count = sum(

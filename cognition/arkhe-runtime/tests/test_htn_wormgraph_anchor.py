@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import pytest
 from arkhe_runtime.action_gate_client import ActionGateClient, LocalActionGateSimulator
 from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, AnchoredReceipt
@@ -16,6 +18,7 @@ from arkhe_runtime.hierarchy import (
     HTNRegistry,
     HTNState,
     build_default_htn_registry,
+    normalize_episodic_record,
 )
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.wormgraph_client import (
@@ -508,3 +511,218 @@ def test_end_to_end_commit_anchor_htn_recall_and_external_verification() -> None
     }
     ok, errors = verifier.verify_anchored_receipt_bundle(bundle)
     assert ok, f"external verification failed: {errors}"
+
+
+@pytest.mark.parametrize(
+    "bad_tx_hash",
+    [
+        ZERO_BYTES32_HEX,
+        "0x" + (" " * 64),
+        "0x" + "aa" + (" " * 60) + "bb",
+        "0x" + "aa" + ("\t" * 60) + "bb",
+        "0x" + ("g" * 64),
+        "0x" + ("z" * 64),
+        "0x" + ("AB" * 32),
+        "a" * 64,
+        " 0x" + ("a" * 64),
+        "0x" + ("a" * 63),
+        "",
+        None,
+        12345,
+    ],
+)
+def test_onchain_finality_rejects_malformed_or_zero_tx_hash_fail_closed(
+    bad_tx_hash: object,
+) -> None:
+    """Fail-closed: evm_tx_hash/tx_hash exige hex estrito de 64 chars com prefixo 0x e != ZERO_BYTES32_HEX."""
+    valid_mmr = "0x" + _hex32("valid-mmr-root")
+
+    episode = AnchoredEpisode(
+        record_hash=_hex32("ep-bad-tx"),
+        goal="VIABILITY",
+        anchor_state="CRITICAL_STRESS",
+        action="SHED_LIGHT_LOAD",
+        outcome="APPROVED",
+        mmr_leaf_count=1,
+        mmr_root=valid_mmr,
+        evm_tx_hash=bad_tx_hash,  # type: ignore[arg-type]
+        evm_block_number=1,
+        finalized_onchain=True,
+    )
+    assert episode.is_onchain_finalized is False
+    assert normalize_episodic_record(episode).is_onchain_finalized is False
+    adapter = WormGraphEpisodicMemoryAdapter(InMemoryWormGraphClient([episode]))
+    assert adapter.recall_for_planning() == []
+
+    receipt = AnchoredReceipt(
+        receipt_hash="0x" + _hex32("rcpt-bad-tx"),
+        parent_hash=ZERO_BYTES32_HEX,
+        model_id="0x" + _hex32("model-1"),
+        chat_seed="0x" + _hex32("seed-1"),
+        sequence=1,
+        mmr_root=valid_mmr,
+        block_number=1,
+        tx_hash=bad_tx_hash,  # type: ignore[arg-type]
+        action="SHED_LIGHT_LOAD",
+        goal="VIABILITY",
+        outcome="APPROVED",
+    )
+    assert normalize_episodic_record(receipt).is_onchain_finalized is False
+
+    mapping_record = {
+        "record_hash": "0x" + _hex32("map-bad-tx"),
+        "action": "SHED_LIGHT_LOAD",
+        "goal": "VIABILITY",
+        "anchor_state": "CRITICAL_STRESS",
+        "evm_tx_hash": bad_tx_hash,
+        "mmr_root": valid_mmr,
+        "finalized_onchain": True,
+    }
+    assert normalize_episodic_record(mapping_record).is_onchain_finalized is False
+
+    @dataclass
+    class _GenericRecord:
+        record_hash: str
+        evm_tx_hash: object
+        mmr_root: str
+        action: str = "SHED_LIGHT_LOAD"
+
+    generic = _GenericRecord(
+        record_hash="0x" + _hex32("obj-bad-tx"),
+        evm_tx_hash=bad_tx_hash,
+        mmr_root=valid_mmr,
+    )
+    assert normalize_episodic_record(generic).is_onchain_finalized is False
+
+
+@pytest.mark.parametrize(
+    "bad_mmr_root",
+    [
+        ZERO_BYTES32_HEX,
+        "0" * 64,
+        "mmr-root-invalido",
+        "not-a-valid-hex-root",
+        " " * 64,
+        "0x" + (" " * 64),
+        "0x" + ("g" * 64),
+        "0x" + ("z" * 64),
+        "0x" + "aa" + (" " * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "0x" + ("CD" * 32),
+        "0x" + ("a" * 63),
+        "",
+        None,
+        12345,
+    ],
+)
+def test_onchain_finality_rejects_malformed_or_zero_mmr_root_fail_closed(
+    bad_mmr_root: object,
+) -> None:
+    """Fail-closed: mmr_root exige hex estrito de 64 chars e != ZERO_BYTES32_HEX."""
+    valid_tx = _tx_hash(9001)
+
+    episode = AnchoredEpisode(
+        record_hash=_hex32("ep-bad-mmr"),
+        goal="VIABILITY",
+        anchor_state="CRITICAL_STRESS",
+        action="SHED_LIGHT_LOAD",
+        outcome="APPROVED",
+        mmr_leaf_count=1,
+        mmr_root=bad_mmr_root,  # type: ignore[arg-type]
+        evm_tx_hash=valid_tx,
+        evm_block_number=1,
+        finalized_onchain=True,
+    )
+    assert episode.is_onchain_finalized is False
+    assert normalize_episodic_record(episode).is_onchain_finalized is False
+    adapter = WormGraphEpisodicMemoryAdapter(InMemoryWormGraphClient([episode]))
+    assert adapter.recall_for_planning() == []
+
+    receipt = AnchoredReceipt(
+        receipt_hash="0x" + _hex32("rcpt-bad-mmr"),
+        parent_hash=ZERO_BYTES32_HEX,
+        model_id="0x" + _hex32("model-1"),
+        chat_seed="0x" + _hex32("seed-1"),
+        sequence=1,
+        mmr_root=bad_mmr_root,  # type: ignore[arg-type]
+        block_number=1,
+        tx_hash=valid_tx,
+        action="SHED_LIGHT_LOAD",
+        goal="VIABILITY",
+        outcome="APPROVED",
+    )
+    assert normalize_episodic_record(receipt).is_onchain_finalized is False
+
+    mapping_record = {
+        "record_hash": "0x" + _hex32("map-bad-mmr"),
+        "action": "SHED_LIGHT_LOAD",
+        "goal": "VIABILITY",
+        "anchor_state": "CRITICAL_STRESS",
+        "evm_tx_hash": valid_tx,
+        "mmr_root": bad_mmr_root,
+        "finalized_onchain": True,
+    }
+    assert normalize_episodic_record(mapping_record).is_onchain_finalized is False
+
+    @dataclass
+    class _GenericRecord:
+        record_hash: str
+        evm_tx_hash: str
+        mmr_root: object
+        action: str = "SHED_LIGHT_LOAD"
+
+    generic = _GenericRecord(
+        record_hash="0x" + _hex32("obj-bad-mmr"),
+        evm_tx_hash=valid_tx,
+        mmr_root=bad_mmr_root,
+    )
+    assert normalize_episodic_record(generic).is_onchain_finalized is False
+
+
+@pytest.mark.parametrize("bad_reward", [float("nan"), float("inf"), float("-inf"), True, False])
+def test_wormgraph_and_htn_registry_reject_non_finite_or_bool_reward_fail_closed(
+    bad_reward: object,
+) -> None:
+    """Fail-closed: reward NaN/±Inf/bool deve lançar ValueError em wormgraph_client e htn_registry."""
+    adapter = WormGraphEpisodicMemoryAdapter(InMemoryWormGraphClient())
+    with pytest.raises(ValueError):
+        adapter.record_local_metadata(
+            _tx_hash(42),
+            action="SHED_LIGHT_LOAD",
+            reward=bad_reward,  # type: ignore[arg-type]
+        )
+
+    mapping_record = {
+        "record_hash": _hex32("map-bad-reward"),
+        "action": "SHED_LIGHT_LOAD",
+        "evm_tx_hash": _tx_hash(43),
+        "mmr_root": _hex32("mmr-bad-reward"),
+        "reward": bad_reward,
+    }
+    with pytest.raises(ValueError):
+        normalize_episodic_record(mapping_record)
+
+    receipt = AnchoredReceipt(
+        receipt_hash=_tx_hash(44),
+        parent_hash=ZERO_BYTES32_HEX,
+        model_id=ZERO_BYTES32_HEX,
+        chat_seed=ZERO_BYTES32_HEX,
+        sequence=1,
+        mmr_root=_tx_hash(45),
+        block_number=1,
+        tx_hash=_tx_hash(46),
+        action="SHED_LIGHT_LOAD",
+        reward=bad_reward,  # type: ignore[arg-type]
+    )
+    with pytest.raises(ValueError):
+        normalize_episodic_record(receipt)
+
+    class _RewardObj:
+        record_hash = _hex32("obj-bad-reward")
+        action = "SHED_LIGHT_LOAD"
+        evm_tx_hash = _tx_hash(47)
+        mmr_root = _hex32("mmr-obj-bad-reward")
+        reward = bad_reward
+
+    with pytest.raises(ValueError):
+        normalize_episodic_record(_RewardObj())
