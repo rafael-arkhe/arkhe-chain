@@ -170,6 +170,9 @@ jobs:
       - name: Run PRESTO anti-leakage and circular ablation consumer suite
         run: PYTHONPATH=python pytest -v python/reality_compiler/tests/test_presto_anti_leakage_consumer.py
 
+      - name: Run PRESTO statistical validation consumer suite (stdlib-only, -O)
+        run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_presto_stat_validation_consumer.py
+
       - name: Run ActionGate -> Reality Compiler consumer test without cryptography
         run: PYTHONPATH=cognition/arkhe-runtime:python pytest -v cognition/arkhe-runtime/tests/test_reality_adapter_consumer.py
 
