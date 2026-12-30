@@ -7,6 +7,7 @@ use omninode_service::admission::{
     load_admission_snapshot_from_path, ReputationStakeAdmissionPolicy,
 };
 use omninode_service::health::{spawn_loopback_health_server_for_monitor, OmniNodeHealthMonitor};
+use omninode_service::kya_handshake::{KyaHandshakeEnvConfig, PeerAdmissionVerifier};
 use omninode_service::libp2p_transport::load_or_create_persistent_keypair;
 use omninode_service::privacy_overlay::{
     ensure_domain_b_runtime, OverlayProbe, PrivacyMode, PrivacyOverlayPolicy, SidecarOverlayProbe,
@@ -27,23 +28,27 @@ const DEFAULT_ADMISSION_RELOAD_SECS: u64 = 30;
 struct CliFlags {
     allow_volatile: bool,
     p4_storage_mode: P4StorageMode,
+    require_kya_handshake: bool,
 }
 
 fn parse_cli_flags() -> Result<CliFlags, String> {
     let mut allow_volatile = false;
     let mut p4_storage_mode = P4StorageMode::StrictAead;
+    let mut require_kya_handshake = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--allow-volatile-state" => allow_volatile = true,
             "--allow-unencrypted-chunks" => {
                 p4_storage_mode = P4StorageMode::LegacyUnencryptedOptOut;
             }
+            "--require-kya-handshake" => require_kya_handshake = true,
             other => return Err(format!("argumento desconhecido: {other}")),
         }
     }
     Ok(CliFlags {
         allow_volatile,
         p4_storage_mode,
+        require_kya_handshake,
     })
 }
 
@@ -159,6 +164,24 @@ async fn main() {
             eprintln!("Erro de CLI no OmniNode: {err}");
             telemetry.shutdown().await;
             std::process::exit(2);
+        }
+    };
+
+    let kya_handshake_config = match KyaHandshakeEnvConfig::from_env(
+        cli_flags.require_kya_handshake,
+    ) {
+        Ok(config) => config,
+        Err(err) => {
+            tracing::error!(
+                service = "omninode",
+                error = %err,
+                "Configuração de política de handshake KYA/BSL ausente ou inválida na inicialização (fail-closed)"
+            );
+            eprintln!(
+                    "Inicialização bloqueada (fail-closed): política de handshake KYA inválida ou ausente: {err}"
+                );
+            telemetry.shutdown().await;
+            std::process::exit(1);
         }
     };
 
@@ -484,6 +507,33 @@ async fn main() {
         admission_policy_trait,
     )
     .with_webtransport_addr(webtransport_addr);
+    let server = if let Some(verifier) = kya_handshake_config.build_verifier() {
+        if let Some(policy) = kya_handshake_config.policy() {
+            tracing::info!(
+                service = "omninode",
+                require_kya_handshake = true,
+                enforced_by_profile = ?kya_handshake_config.enforced_by_profile(),
+                trusted_principals_count = policy.trusted_principals.len(),
+                trusted_status_issuers_count = policy.trusted_status_issuers.len(),
+                expected_audience = %policy.expected_audience,
+                required_action = %policy.required_action,
+                minimum_status_sequence = policy.minimum_status_sequence,
+                max_status_age_seconds = policy.max_status_age_seconds,
+                max_handshake_age_seconds = policy.max_handshake_age_seconds,
+                require_suspension_check = policy.require_suspension_check,
+                "Verificador P0 fail-closed de handshake KYA/BSL (KyaStatusAdmissionVerifier) acoplado ao OmniNodeServer"
+            );
+        }
+        let verifier_trait: Arc<dyn PeerAdmissionVerifier> = verifier;
+        server.with_handshake_verifier(verifier_trait)
+    } else {
+        tracing::warn!(
+            service = "omninode",
+            require_kya_handshake = false,
+            "Verificador de handshake KYA/BSL desativado (modo permissivo opt-in fora de staging/production); ative --require-kya-handshake ou OMNINODE_REQUIRE_KYA_HANDSHAKE=true"
+        );
+        server
+    };
     let server = if let Some(sidecar_socket) =
         parse_optional_env_path("OMNINODE_GOVERNANCE_SIDECAR_SOCKET")
     {
@@ -724,6 +774,7 @@ async fn main() {
         listen_addr = %listen_addr,
         privacy_mode = %privacy_mode,
         p4_strict_aead = cli_flags.p4_storage_mode.is_strict_aead(),
+        require_kya_handshake = kya_handshake_config.is_enabled(),
         storage_path = ?storage_path,
         trusted_afir_keys = trusted_afir_keys_count,
         "Servidor OmniNode libp2p inicializado com identidade persistente"
