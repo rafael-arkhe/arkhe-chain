@@ -1784,6 +1784,7 @@ dependencies = [
  "blake3",
  "ed25519-dalek",
  "hex",
+ "httparse",
  "serde",
  "serde_jcs",
  "serde_json",

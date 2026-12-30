@@ -10,6 +10,7 @@ base64 = { workspace = true }
 blake3 = { workspace = true }
 ed25519-dalek = { workspace = true }
 hex = { workspace = true }
+httparse = "1.10"
 serde = { workspace = true }
 serde_jcs = { workspace = true }
 serde_json = { workspace = true }
