@@ -17,6 +17,25 @@ pub fn router(registry: Arc<HealthRegistry>) -> Router {
         .with_state(registry)
 }
 
+/// Monta um [`Router`] com `GET /healthz` retornando um snapshot tipado customizado
+/// em JSON e `GET /readyz` padrão do [`HealthRegistry`].
+pub fn router_with_liveness<T, F>(registry: Arc<HealthRegistry>, liveness_fn: F) -> Router
+where
+    T: serde::Serialize + Send + 'static,
+    F: Fn() -> T + Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(
+            "/healthz",
+            get(move || {
+                let liveness_fn = liveness_fn.clone();
+                async move { (StatusCode::OK, Json(liveness_fn())).into_response() }
+            }),
+        )
+        .route("/readyz", get(readyz_handler))
+        .with_state(registry)
+}
+
 /// Handler de vivacidade: sempre retorna HTTP 200 enquanto o processo responder.
 pub async fn healthz_handler(State(registry): State<Arc<HealthRegistry>>) -> Response {
     (StatusCode::OK, Json(registry.liveness())).into_response()

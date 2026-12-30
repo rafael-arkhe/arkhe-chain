@@ -1122,6 +1122,19 @@ mod tests {
         server.await.unwrap();
 
         let headers = captured.lock().unwrap();
+        let content_type = headers
+            .get("content-type")
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(
+            content_type
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json"),
+            "HttpRitualAnchorGateway::timestamp_and_cosign deve enviar Content-Type: application/json, obtido: {content_type:?}"
+        );
         let tp = headers.get("traceparent").cloned().unwrap_or_default();
         assert!(
             tp.starts_with(&format!("00-{expected_trace_id}-")),

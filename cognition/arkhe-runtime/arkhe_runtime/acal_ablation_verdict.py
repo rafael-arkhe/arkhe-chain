@@ -506,6 +506,11 @@ def _betacf(a: float, b: float, x: float) -> float:
 
 def _regularized_incomplete_beta(a: float, b: float, x: float) -> float:
     """Calcula `I_x(a, b)` de forma determinística usando apenas `math` da stdlib."""
+    if not (math.isfinite(a) and math.isfinite(b) and math.isfinite(x)):
+        raise AblationVerdictContractError(
+            "Parâmetros não finitos na função beta incompleta regularizada.",
+            reason="non_finite_regularized_incomplete_beta_input",
+        )
     if x <= 0.0:
         return 0.0
     if x >= 1.0:
@@ -518,37 +523,48 @@ def _regularized_incomplete_beta(a: float, b: float, x: float) -> float:
         + b * math.log(1.0 - x)
     )
     if x < (a + 1.0) / (a + b + 2.0):
-        return min(1.0, max(0.0, bt * _betacf(a, b, x) / a))
-    return min(1.0, max(0.0, 1.0 - bt * _betacf(b, a, 1.0 - x) / b))
+        raw = bt * _betacf(a, b, x) / a
+    else:
+        raw = 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+    if not math.isfinite(raw):
+        raise AblationVerdictContractError(
+            f"Resultado não finito em _regularized_incomplete_beta: {raw!r}",
+            reason="non_finite_regularized_incomplete_beta_output",
+        )
+    return min(1.0, max(0.0, raw))
 
 
 def compute_welch_t_test(xs: Sequence[float], ys: Sequence[float]) -> tuple[float, float, float]:
     """Calcula `(t_statistic, df, p_value_two_sided)` pelo teste t de Welch determinístico."""
-    n1, n2 = len(xs), len(ys)
+    x_vals = [_require_finite_float(v, f"xs[{idx}]") for idx, v in enumerate(xs)]
+    y_vals = [_require_finite_float(v, f"ys[{idx}]") for idx, v in enumerate(ys)]
+    n1, n2 = len(x_vals), len(y_vals)
     if n1 < 2 or n2 < 2:
         return 0.0, 0.0, 1.0
-    x_vals = [float(v) for v in xs]
-    y_vals = [float(v) for v in ys]
-    m1 = statistics.fmean(x_vals)
-    m2 = statistics.fmean(y_vals)
-    v1 = statistics.variance(x_vals)
-    v2 = statistics.variance(y_vals)
-    se_sq = (v1 / n1) + (v2 / n2)
+    m1 = _require_finite_float(statistics.fmean(x_vals), "welch_mean_x")
+    m2 = _require_finite_float(statistics.fmean(y_vals), "welch_mean_y")
+    v1 = _require_finite_float(statistics.variance(x_vals), "welch_var_x", min_value=0.0)
+    v2 = _require_finite_float(statistics.variance(y_vals), "welch_var_y", min_value=0.0)
+    se_sq = _require_finite_float((v1 / n1) + (v2 / n2), "welch_se_sq", min_value=0.0)
     if se_sq <= 1e-18:
         if abs(m1 - m2) <= 1e-12:
             return 0.0, float(n1 + n2 - 2), 1.0
         return math.copysign(1e6, m1 - m2), float(n1 + n2 - 2), 0.0
     se = math.sqrt(se_sq)
-    t_stat = (m1 - m2) / se
+    t_stat = _require_finite_float((m1 - m2) / se, "welch_t_statistic")
     num = se_sq * se_sq
     den = 0.0
     if v1 > 0.0:
         den += ((v1 / n1) ** 2) / (n1 - 1)
     if v2 > 0.0:
         den += ((v2 / n2) ** 2) / (n2 - 1)
-    df = float(n1 + n2 - 2) if den <= 1e-30 else max(1.0, num / den)
-    x = df / (df + t_stat * t_stat)
-    p_value = _regularized_incomplete_beta(0.5 * df, 0.5, x)
+    df_raw = float(n1 + n2 - 2) if den <= 1e-30 else max(1.0, num / den)
+    df = _require_finite_float(df_raw, "welch_df", min_value=1.0)
+    x = _require_finite_float(df / (df + t_stat * t_stat), "welch_beta_x")
+    p_value = _require_finite_float(
+        _regularized_incomplete_beta(0.5 * df, 0.5, x),
+        "welch_p_value",
+    )
     return float(t_stat), float(df), float(min(1.0, max(0.0, p_value)))
 
 
