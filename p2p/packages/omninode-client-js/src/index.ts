@@ -869,10 +869,7 @@ export function openEncryptedBlobEnvelope(
   );
 }
 
-function buildMultipartCiphertextPayload(ciphertext: Uint8Array): {
-  boundary: string;
-  body: Uint8Array;
-} {
+function buildMultipartCiphertextPayload(ciphertext: Uint8Array) {
   const boundary = `----ArkheIpfsKuboBoundary${bytesToHex(generateCsprngBytes(16))}`;
   const header = TEXT_ENCODER.encode(
     `--${boundary}\r\n` +

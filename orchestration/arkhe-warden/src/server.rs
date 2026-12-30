@@ -2,7 +2,7 @@
 
 use crate::protocol::{
     decode_warden_line, encode_warden_line, AuthorityRole, CheckGrantRequest, GrantCheckDecision,
-    GrantDenyReason, KillHookOutcomeV42, OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord,
+    GrantDenyReason, KillHookOutcome, OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord,
     WardenCommand, WardenError, WardenHaltState, WardenPeerCredentials, WardenPeerPolicy,
     WardenPeerRole, WardenResponse, WardenService, CODE_GRANT_REVOKED, CODE_INVALID_REQUEST,
     CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OK, CODE_OPERATOR_REQUIRED,
@@ -368,12 +368,12 @@ impl WardenService for WardenEngine {
         peer: WardenPeerCredentials,
         order_id: String,
         target_address: String,
-        outcome: KillHookOutcomeV42,
+        outcome: KillHookOutcome,
         origin: OutcomeOrigin,
         detail: String,
     ) -> Result<OutcomeReportRecord, WardenError> {
         let _role = self.peer_policy.authorize(peer)?;
-        if origin == OutcomeOrigin::Worker && outcome == KillHookOutcomeV42::Unknown {
+        if origin == OutcomeOrigin::Worker && outcome == KillHookOutcome::Unknown {
             return Err(WardenError::WorkerCannotReportUnknown);
         }
         let actor = peer.principal_label();

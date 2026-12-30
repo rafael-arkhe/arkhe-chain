@@ -2,7 +2,7 @@
 
 use crate::protocol::{
     decode_warden_line, encode_warden_line, AuthorityRole, CheckGrantRequest, GrantCheckDecision,
-    KillHookOutcomeV42, OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, WardenClient,
+    KillHookOutcome, OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, WardenClient,
     WardenCommand, WardenError, WardenHaltState, WardenResponse,
     CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OPERATOR_REQUIRED, CODE_UNAUTHORIZED_PEER_PID,
     CODE_UNAUTHORIZED_PEER_UID, CODE_WORKER_CANNOT_REPORT_UNKNOWN, DEFAULT_WARDEN_IPC_TIMEOUT,
@@ -196,7 +196,7 @@ impl WardenClient for UnixSocketWardenClient {
         &self,
         order_id: &str,
         target_address: &str,
-        outcome: KillHookOutcomeV42,
+        outcome: KillHookOutcome,
         origin: OutcomeOrigin,
         detail: &str,
     ) -> Result<OutcomeReportRecord, WardenError> {

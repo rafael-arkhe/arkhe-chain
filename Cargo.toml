@@ -157,12 +157,13 @@ members = [
   "fuzz",
 ]
 
-# Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf), o adaptador host sp1-sdk isolado, os provers RISC Zero isolados (`prover/Cargo.toml`), os contratos CosmWasm (`contracts/cosmwasm/Cargo.toml`) e contratos isolados Arbitrum Stylus (subárvore contracts/agievm) permanecem excluídos do workspace raiz.
+# Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf), o adaptador host sp1-sdk isolado, a ponte WebRTC experimental (`p2p/experimental/webrtc-bridge`, NOT_PRODUCTION_QUALIFIED devido a RUSTSEC-2026-0387 em webrtc-dtls/crypto-bigint), os provers RISC Zero isolados (`prover/Cargo.toml`), os contratos CosmWasm (`contracts/cosmwasm/Cargo.toml`) e contratos isolados Arbitrum Stylus (subárvore contracts/agievm) permanecem excluídos do workspace raiz.
 exclude = [
   "p2p/mobile/native",
   "p2p/crates/common/arkhe-zkvm-guest",
   "p2p/crates/common/arkhe-zkvm-prover",
   "p2p/crates/common/arkhe-sp1-sdk-backend",
+  "p2p/experimental/webrtc-bridge",
   "verification/crates/arkhe-spdx-prover",
   "contracts/cosmwasm",
   "contracts/agievm/stylus/p256-verifier",

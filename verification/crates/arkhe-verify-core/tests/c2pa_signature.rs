@@ -813,3 +813,71 @@ fn test_dsse_statement_rejects_duplicate_json_keys() {
         );
     }
 }
+
+#[cfg(feature = "c2pa-standard")]
+#[test]
+fn test_c2pa_verify_standard_rejects_duplicate_json_keys_in_claim_and_roots() {
+    use arkhe_verify_core::c2pa::signature::{verify_standard, STANDARD_PROFILE};
+    use arkhe_verify_core::error::VerifyError;
+
+    let valid_claim = claim();
+    let (valid_env_json, valid_roots_json, cose_hex) =
+        build_es256_fixture(&valid_claim, 1_700_000_000, 1_900_000_000, true);
+
+    // Baseline: fixture válido passa antes da injeção de chaves duplicadas.
+    let baseline = verify_standard(&valid_env_json, &valid_roots_json).unwrap();
+    assert_eq!(baseline.status, "SIGNATURE_VALID");
+    assert!(baseline.signature_verified);
+
+    // Caso 1: chave duplicada aninhada em `claim` (last-key-wins bate com a assinatura COSE_Sign1)
+    let dup_claim_env = format!(
+        r#"{{"schema":1,"profile":"{STANDARD_PROFILE}","claim":{{"instanceID":"urn:arkhe:shadow","instanceID":"urn:arkhe:test","claim_generator_info":[],"signature":"sha256","created_assertions":[]}},"cose_sign1_hex":"{cose_hex}"}}"#
+    );
+    let err_claim = verify_standard(&dup_claim_env, &valid_roots_json)
+        .expect_err("verify_standard deve rejeitar chave duplicada em claim");
+    assert!(
+        matches!(err_claim, VerifyError::InvalidInput(_)),
+        "esperado InvalidInput para chave duplicada em claim, obtido: {err_claim:?}"
+    );
+
+    // Caso 2: chave duplicada em `trust_roots_json` (`status`: revoked seguido de active)
+    let dup_roots_json = valid_roots_json.replacen(
+        r#""status":"active""#,
+        r#""status":"revoked","status":"active""#,
+        1,
+    );
+    assert_ne!(dup_roots_json, valid_roots_json);
+    let err_roots = verify_standard(&valid_env_json, &dup_roots_json)
+        .expect_err("verify_standard deve rejeitar chave duplicada em trust_roots_json");
+    assert!(
+        matches!(err_roots, VerifyError::InvalidInput(_)),
+        "esperado InvalidInput para chave duplicada em trust_roots_json, obtido: {err_roots:?}"
+    );
+
+    // Caso 3: chave duplicada no top-level do envelope em `verify_standard`
+    let dup_top_env = valid_env_json.replacen(r#""schema":1"#, r#""schema":999,"schema":1"#, 1);
+    assert_ne!(dup_top_env, valid_env_json);
+    let err_top = verify_standard(&dup_top_env, &valid_roots_json)
+        .expect_err("verify_standard deve rejeitar chave duplicada no top-level do envelope");
+    assert!(
+        matches!(err_top, VerifyError::InvalidInput(_)),
+        "esperado InvalidInput para chave duplicada no top-level, obtido: {err_top:?}"
+    );
+
+    // Caso 4: chave duplicada em `trust_roots_json` no perfil legado `verify`
+    let sig = signed(&valid_claim, "signer-1", "arkhe.test", "Ed25519");
+    let legacy_env = envelope(&valid_claim, "signer-1", "arkhe.test", "Ed25519", &sig);
+    let legacy_roots = roots(active_root());
+    let dup_legacy_roots = legacy_roots.replacen(
+        r#""status":"active""#,
+        r#""status":"revoked","status":"active""#,
+        1,
+    );
+    assert_ne!(dup_legacy_roots, legacy_roots);
+    let err_legacy_roots = verify(&legacy_env, &dup_legacy_roots)
+        .expect_err("verify deve rejeitar chave duplicada em trust_roots_json");
+    assert!(
+        matches!(err_legacy_roots, VerifyError::InvalidInput(_)),
+        "esperado InvalidInput para chave duplicada em trust_roots_json legado, obtido: {err_legacy_roots:?}"
+    );
+}

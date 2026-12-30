@@ -18,12 +18,19 @@ import crypto from "node:crypto";
  */
 export const DOMAIN_SEPARATORS = Object.freeze({
   ACTION: "ARKHE-AGI-BROWSER-ACTION-v0.1:",
-  CAPABILITY: "ARKHE-AGI-BROWSER-CAPABILITY-v0.1\n",
+  CAPABILITY: "ARKHE-AGI-BROWSER/CAPABILITY/v1\0",
   LEDGER: "ARKHE-AGI-BROWSER-LEDGER-v0.1:",
   APPROVAL: "ARKHE-AGI-BROWSER-APPROVAL-v0.1:",
   IDENTITY: "ARKHE-AGI-BROWSER-IDENTITY-v0.1:",
   CONTAINMENT: "ARKHE-AGI-BROWSER-CONTAINMENT-v0.1:",
 });
+
+/**
+ * Separador binário canônico de domínio para `ABSC-CAPABILITY-C14N-1`
+ * (`"ARKHE-AGI-BROWSER/CAPABILITY/v1\0"` em ASCII).
+ * @readonly
+ */
+export const CAPABILITY_DOMAIN_SEPARATOR = Buffer.from(DOMAIN_SEPARATORS.CAPABILITY, "ascii");
 
 /**
  * Códigos canônicos de rejeição e falha fail-closed.
@@ -88,15 +95,32 @@ export const POLICY_DECISIONS = Object.freeze({
 });
 
 /**
- * Estados formais da máquina de estados do ActionDispatcher (AB-M24 / AB-M25).
+ * Políticas explícitas de reconciliação permitidas para resolução de estado `UNCONFIRMED`.
  * @readonly
  */
-export const ACTION_STATES = Object.freeze({
+export const RECONCILIATION_POLICIES = Object.freeze({
+  AT_MOST_ONCE: "AT_MOST_ONCE",
+  IDEMPOTENT_RETRY: "IDEMPOTENT_RETRY",
+  REMOTE_RECONCILIATION: "REMOTE_RECONCILIATION",
+});
+
+/**
+ * Estados canônicos unificados da máquina de estados do Arkhe AGI Browser
+ * (`AB-M24`, `AB-M25`, `ABSC-I13..ABSC-I16`, `ABSC-I27`, `P0-01`).
+ * @readonly
+ */
+export const ABSC_ACTION_STATES = Object.freeze({
   CREATED: "CREATED",
   PLANNED: "PLANNED",
+  VALIDATING: "VALIDATING",
   VALIDATED: "VALIDATED",
+  DENIED: "DENIED",
   AUTHORIZED: "AUTHORIZED",
+  INTENT_DURABLE: "INTENT_DURABLE",
+  DISPATCH_READY: "DISPATCH_READY",
   DISPATCHED: "DISPATCHED",
+  ACKNOWLEDGED: "ACKNOWLEDGED",
+  OUTCOME_PENDING: "OUTCOME_PENDING",
   OUTCOME_VERIFICATION: "OUTCOME_VERIFICATION",
   COMPLETED: "COMPLETED",
   FAILED: "FAILED",
@@ -104,86 +128,176 @@ export const ACTION_STATES = Object.freeze({
   REJECTED: "REJECTED",
   ABORTED: "ABORTED",
   ABORTED_REVOKED: "ABORTED_REVOKED",
+  UNCONFIRMED: "UNCONFIRMED",
+  CANCELLED_BEFORE_DISPATCH: "CANCELLED_BEFORE_DISPATCH",
   CONTAINED: "CONTAINED",
 });
 
 /**
- * Grafo estrito de transições permitidas da máquina de estados do ActionDispatcher (AB-M24).
+ * Alias canônico preservado para compatibilidade — aponta exatamente para `ABSC_ACTION_STATES`.
  * @readonly
  */
-export const ALLOWED_STATE_TRANSITIONS = Object.freeze({
-  [ACTION_STATES.CREATED]: Object.freeze([
-    ACTION_STATES.PLANNED,
-    ACTION_STATES.REJECTED,
-    ACTION_STATES.ABORTED,
-    ACTION_STATES.CONTAINED,
+export const ACTION_STATES = ABSC_ACTION_STATES;
+
+/**
+ * Grafo estrito e unificado de transições permitidas da máquina de estados (`ABSC_ACTION_STATES`).
+ * @readonly
+ */
+export const ABSC_ALLOWED_TRANSITIONS = Object.freeze({
+  [ABSC_ACTION_STATES.CREATED]: Object.freeze([
+    ABSC_ACTION_STATES.PLANNED,
+    ABSC_ACTION_STATES.VALIDATING,
+    ABSC_ACTION_STATES.DENIED,
+    ABSC_ACTION_STATES.REJECTED,
+    ABSC_ACTION_STATES.ABORTED,
+    ABSC_ACTION_STATES.CONTAINED,
   ]),
-  [ACTION_STATES.PLANNED]: Object.freeze([
-    ACTION_STATES.VALIDATED,
-    ACTION_STATES.REJECTED,
-    ACTION_STATES.ABORTED,
-    ACTION_STATES.CONTAINED,
+  [ABSC_ACTION_STATES.PLANNED]: Object.freeze([
+    ABSC_ACTION_STATES.VALIDATING,
+    ABSC_ACTION_STATES.VALIDATED,
+    ABSC_ACTION_STATES.DENIED,
+    ABSC_ACTION_STATES.REJECTED,
+    ABSC_ACTION_STATES.ABORTED,
+    ABSC_ACTION_STATES.CONTAINED,
   ]),
-  [ACTION_STATES.VALIDATED]: Object.freeze([
-    ACTION_STATES.AUTHORIZED,
-    ACTION_STATES.REJECTED,
-    ACTION_STATES.ABORTED,
-    ACTION_STATES.CONTAINED,
+  [ABSC_ACTION_STATES.VALIDATING]: Object.freeze([
+    ABSC_ACTION_STATES.VALIDATED,
+    ABSC_ACTION_STATES.AUTHORIZED,
+    ABSC_ACTION_STATES.DENIED,
+    ABSC_ACTION_STATES.REJECTED,
+    ABSC_ACTION_STATES.ABORTED,
+    ABSC_ACTION_STATES.CONTAINED,
   ]),
-  [ACTION_STATES.AUTHORIZED]: Object.freeze([
-    ACTION_STATES.DISPATCHED,
-    ACTION_STATES.REJECTED,
-    ACTION_STATES.ABORTED,
-    ACTION_STATES.ABORTED_REVOKED,
-    ACTION_STATES.CONTAINED,
+  [ABSC_ACTION_STATES.VALIDATED]: Object.freeze([
+    ABSC_ACTION_STATES.AUTHORIZED,
+    ABSC_ACTION_STATES.DENIED,
+    ABSC_ACTION_STATES.REJECTED,
+    ABSC_ACTION_STATES.ABORTED,
+    ABSC_ACTION_STATES.CONTAINED,
   ]),
-  [ACTION_STATES.DISPATCHED]: Object.freeze([
-    ACTION_STATES.OUTCOME_VERIFICATION,
-    ACTION_STATES.FAILED,
-    ACTION_STATES.ABORTED,
-    ACTION_STATES.ABORTED_REVOKED,
-    ACTION_STATES.CONTAINED,
+  [ABSC_ACTION_STATES.AUTHORIZED]: Object.freeze([
+    ABSC_ACTION_STATES.INTENT_DURABLE,
+    ABSC_ACTION_STATES.DISPATCHED,
+    ABSC_ACTION_STATES.CANCELLED_BEFORE_DISPATCH,
+    ABSC_ACTION_STATES.DENIED,
+    ABSC_ACTION_STATES.REJECTED,
+    ABSC_ACTION_STATES.ABORTED,
+    ABSC_ACTION_STATES.ABORTED_REVOKED,
+    ABSC_ACTION_STATES.CONTAINED,
   ]),
-  [ACTION_STATES.OUTCOME_VERIFICATION]: Object.freeze([
-    ACTION_STATES.COMPLETED,
-    ACTION_STATES.FAILED,
-    ACTION_STATES.FAILED_OUTCOME_UNVERIFIED,
-    ACTION_STATES.ABORTED,
-    ACTION_STATES.ABORTED_REVOKED,
-    ACTION_STATES.CONTAINED,
+  [ABSC_ACTION_STATES.INTENT_DURABLE]: Object.freeze([
+    ABSC_ACTION_STATES.DISPATCH_READY,
+    ABSC_ACTION_STATES.CANCELLED_BEFORE_DISPATCH,
+    ABSC_ACTION_STATES.CONTAINED,
   ]),
-  [ACTION_STATES.COMPLETED]: Object.freeze([]),
-  [ACTION_STATES.FAILED]: Object.freeze([]),
-  [ACTION_STATES.FAILED_OUTCOME_UNVERIFIED]: Object.freeze([]),
-  [ACTION_STATES.REJECTED]: Object.freeze([]),
-  [ACTION_STATES.ABORTED]: Object.freeze([]),
-  [ACTION_STATES.ABORTED_REVOKED]: Object.freeze([]),
-  [ACTION_STATES.CONTAINED]: Object.freeze([]),
+  [ABSC_ACTION_STATES.DISPATCH_READY]: Object.freeze([
+    ABSC_ACTION_STATES.DISPATCHED,
+    ABSC_ACTION_STATES.CANCELLED_BEFORE_DISPATCH,
+    ABSC_ACTION_STATES.CONTAINED,
+  ]),
+  [ABSC_ACTION_STATES.DISPATCHED]: Object.freeze([
+    ABSC_ACTION_STATES.ACKNOWLEDGED,
+    ABSC_ACTION_STATES.OUTCOME_PENDING,
+    ABSC_ACTION_STATES.OUTCOME_VERIFICATION,
+    ABSC_ACTION_STATES.FAILED,
+    ABSC_ACTION_STATES.UNCONFIRMED,
+    ABSC_ACTION_STATES.ABORTED,
+    ABSC_ACTION_STATES.ABORTED_REVOKED,
+    ABSC_ACTION_STATES.CONTAINED,
+  ]),
+  [ABSC_ACTION_STATES.ACKNOWLEDGED]: Object.freeze([
+    ABSC_ACTION_STATES.OUTCOME_PENDING,
+    ABSC_ACTION_STATES.OUTCOME_VERIFICATION,
+    ABSC_ACTION_STATES.COMPLETED,
+    ABSC_ACTION_STATES.FAILED,
+    ABSC_ACTION_STATES.UNCONFIRMED,
+    ABSC_ACTION_STATES.ABORTED,
+    ABSC_ACTION_STATES.ABORTED_REVOKED,
+    ABSC_ACTION_STATES.CONTAINED,
+  ]),
+  [ABSC_ACTION_STATES.OUTCOME_PENDING]: Object.freeze([
+    ABSC_ACTION_STATES.OUTCOME_VERIFICATION,
+    ABSC_ACTION_STATES.COMPLETED,
+    ABSC_ACTION_STATES.FAILED,
+    ABSC_ACTION_STATES.FAILED_OUTCOME_UNVERIFIED,
+    ABSC_ACTION_STATES.UNCONFIRMED,
+    ABSC_ACTION_STATES.ABORTED,
+    ABSC_ACTION_STATES.ABORTED_REVOKED,
+    ABSC_ACTION_STATES.CONTAINED,
+  ]),
+  [ABSC_ACTION_STATES.OUTCOME_VERIFICATION]: Object.freeze([
+    ABSC_ACTION_STATES.COMPLETED,
+    ABSC_ACTION_STATES.FAILED,
+    ABSC_ACTION_STATES.FAILED_OUTCOME_UNVERIFIED,
+    ABSC_ACTION_STATES.UNCONFIRMED,
+    ABSC_ACTION_STATES.ABORTED,
+    ABSC_ACTION_STATES.ABORTED_REVOKED,
+    ABSC_ACTION_STATES.CONTAINED,
+  ]),
+  [ABSC_ACTION_STATES.UNCONFIRMED]: Object.freeze([
+    ABSC_ACTION_STATES.COMPLETED,
+    ABSC_ACTION_STATES.FAILED,
+    ABSC_ACTION_STATES.CONTAINED,
+  ]),
+  [ABSC_ACTION_STATES.DENIED]: Object.freeze([]),
+  [ABSC_ACTION_STATES.COMPLETED]: Object.freeze([]),
+  [ABSC_ACTION_STATES.FAILED]: Object.freeze([]),
+  [ABSC_ACTION_STATES.FAILED_OUTCOME_UNVERIFIED]: Object.freeze([]),
+  [ABSC_ACTION_STATES.REJECTED]: Object.freeze([]),
+  [ABSC_ACTION_STATES.ABORTED]: Object.freeze([]),
+  [ABSC_ACTION_STATES.ABORTED_REVOKED]: Object.freeze([]),
+  [ABSC_ACTION_STATES.CANCELLED_BEFORE_DISPATCH]: Object.freeze([]),
+  [ABSC_ACTION_STATES.CONTAINED]: Object.freeze([]),
 });
 
 /**
- * Campos obrigatórios do schema completo de Capability Token (AB-M20).
+ * Alias canônico preservado para compatibilidade — aponta exatamente para `ABSC_ALLOWED_TRANSITIONS`.
  * @readonly
  */
-export const CAPABILITY_SCHEMA_FIELDS = Object.freeze([
-  "version",
-  "capability_id",
-  "principal_id",
-  "agent_id",
-  "session_id",
-  "task_id",
-  "action_type",
-  "action_hash",
-  "target_binding",
-  "nonce",
-  "issued_at_ms",
-  "expires_at_ms",
-  "max_uses",
-  "approval_ref",
-  "policy_version",
-  "signature_alg",
-  "signature",
+export const ALLOWED_STATE_TRANSITIONS = ABSC_ALLOWED_TRANSITIONS;
+
+/**
+ * Definição ordenada canônica dos 27 campos TLV (`n = 1..27`) de `ABSC-CAPABILITY-C14N-1`.
+ * Cada campo é codificado como `U16BE(n) || U32BE(len(value_bytes)) || value_bytes`.
+ * @readonly
+ */
+export const ABSC_CAPABILITY_FIELDS = Object.freeze([
+  Object.freeze({ number: 1, name: "token_version", encoding: "utf8" }),
+  Object.freeze({ number: 2, name: "token_id", encoding: "bytes16" }),
+  Object.freeze({ number: 3, name: "nonce", encoding: "bytes32" }),
+  Object.freeze({ number: 4, name: "issuer_id", encoding: "utf8" }),
+  Object.freeze({ number: 5, name: "audience_id", encoding: "utf8" }),
+  Object.freeze({ number: 6, name: "principal_id", encoding: "utf8" }),
+  Object.freeze({ number: 7, name: "agent_id", encoding: "utf8" }),
+  Object.freeze({ number: 8, name: "session_id", encoding: "utf8" }),
+  Object.freeze({ number: 9, name: "task_id", encoding: "utf8" }),
+  Object.freeze({ number: 10, name: "action_type", encoding: "utf8" }),
+  Object.freeze({ number: 11, name: "action_hash", encoding: "hex64_utf8" }),
+  Object.freeze({ number: 12, name: "browser_family", encoding: "utf8" }),
+  Object.freeze({ number: 13, name: "profile_id", encoding: "id_utf8" }),
+  Object.freeze({ number: 14, name: "window_id", encoding: "id_utf8" }),
+  Object.freeze({ number: 15, name: "tab_id", encoding: "id_utf8" }),
+  Object.freeze({ number: 16, name: "frame_id", encoding: "id_utf8" }),
+  Object.freeze({ number: 17, name: "origin", encoding: "utf8" }),
+  Object.freeze({ number: 18, name: "resource_url", encoding: "utf8" }),
+  Object.freeze({ number: 19, name: "navigation_generation", encoding: "u64be" }),
+  Object.freeze({ number: 20, name: "issued_at_ms", encoding: "u64be" }),
+  Object.freeze({ number: 21, name: "expires_at_ms", encoding: "u64be" }),
+  Object.freeze({ number: 22, name: "max_uses", encoding: "u64be" }),
+  Object.freeze({ number: 23, name: "idempotency_key", encoding: "utf8" }),
+  Object.freeze({ number: 24, name: "reconciliation_policy", encoding: "utf8" }),
+  Object.freeze({ number: 25, name: "approval_ref", encoding: "utf8_optional" }),
+  Object.freeze({ number: 26, name: "policy_version", encoding: "utf8" }),
+  Object.freeze({ number: 27, name: "risk_class", encoding: "utf8" }),
 ]);
+
+/**
+ * Nomes ordenados dos 27 campos obrigatórios do schema unificado `ABSC-CAPABILITY-C14N-1` (AB-M20).
+ * @readonly
+ */
+export const CAPABILITY_SCHEMA_FIELDS = Object.freeze(
+  ABSC_CAPABILITY_FIELDS.map((field) => field.name),
+);
 
 /**
  * Campos obrigatórios do binding estrito de alvo (AB-M21).
@@ -1144,30 +1258,243 @@ export class AgentIdentity {
 }
 
 /* -------------------------------------------------------------------------- */
-/* 3. Capability Token & Registry (CapabilityRegistry — AB-M20)               */
+/* 3. Capability Token & Registry — ABSC-CAPABILITY-C14N-1 (AB-M20)           */
 /* -------------------------------------------------------------------------- */
 
+const VALID_RECONCILIATION_POLICIES_SET = new Set(Object.values(RECONCILIATION_POLICIES));
+
 /**
- * Monta o preimage canônico de Capability Token (AB-M20):
- * `UTF8("ARKHE-AGI-BROWSER-CAPABILITY-v0.1\n" + JCS(capability_without_signature))`.
- * @param {Record<string, unknown>} token
+ * Codifica um campo TLV canônico `U16BE(n) || U32BE(len(value_bytes)) || value_bytes`
+ * conforme `ABSC-CAPABILITY-C14N-1`.
+ * @param {number} fieldNumber
+ * @param {Buffer|Uint8Array} valueBytes
  * @returns {Buffer}
  */
-function buildCapabilityPreimage(token) {
-  const withoutSig = {};
-  for (const field of CAPABILITY_SCHEMA_FIELDS) {
-    if (field === "signature") continue;
-    withoutSig[field] = token[field];
-  }
-  return Buffer.from(`${DOMAIN_SEPARATORS.CAPABILITY}${canonicalizeJcs(withoutSig)}`, "utf8");
+function encodeCapabilityTlv(fieldNumber, valueBytes) {
+  const payload = Buffer.isBuffer(valueBytes)
+    ? valueBytes
+    : Buffer.from(valueBytes.buffer, valueBytes.byteOffset, valueBytes.byteLength);
+  const header = Buffer.alloc(6);
+  header.writeUInt16BE(fieldNumber, 0);
+  header.writeUInt32BE(payload.length, 2);
+  return Buffer.concat([header, payload]);
 }
 
 /**
- * Registro e validador de Capability Tokens com anti-replay, TTL, max_uses e revogação imediata (AB-M20).
+ * Converte hex estrito ou Buffer/Uint8Array em Buffer de tamanho exato.
+ * @param {unknown} value
+ * @param {number} expectedBytes
+ * @param {string} fieldName
+ * @returns {Buffer}
+ */
+function parseCapabilityExactBytes(value, expectedBytes, fieldName) {
+  let buf = null;
+  if (Buffer.isBuffer(value)) {
+    buf = Buffer.from(value);
+  } else if (value instanceof Uint8Array) {
+    buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  } else {
+    buf = strictHexToBuffer(value);
+  }
+  if (!buf || buf.length !== expectedBytes) {
+    throw new TrustLayerError(
+      REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+      `Campo "${fieldName}" deve conter exatamente ${expectedBytes} bytes canônicos em ABSC-CAPABILITY-C14N-1.`,
+      { field: fieldName, expected_bytes: expectedBytes },
+    );
+  }
+  return buf;
+}
+
+/**
+ * Extrai e valida os 27 campos canônicos de `ABSC-CAPABILITY-C14N-1`, retornando
+ * os campos normalizados, o pré-imagem binário TLV e o digest `SHA256(preimage)`.
+ * @param {Record<string, unknown>} rawFields
+ * @returns {{ normalized: Record<string, unknown>, preimage: Buffer, digest: Buffer }}
+ */
+function encodeUnifiedCapabilityC14n(rawFields) {
+  if (!rawFields || typeof rawFields !== "object" || Array.isArray(rawFields)) {
+    throw new TrustLayerError(
+      REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+      "Capability Token ABSC-CAPABILITY-C14N-1 deve ser um objeto plano com 27 campos.",
+    );
+  }
+
+  for (const def of ABSC_CAPABILITY_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(rawFields, def.name) || rawFields[def.name] === undefined) {
+      throw new TrustLayerError(
+        REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+        `Campo obrigatório ausente no Capability Token ABSC-CAPABILITY-C14N-1: ${def.name}`,
+        { field: def.name, field_number: def.number },
+      );
+    }
+  }
+
+  if (
+    typeof rawFields.token_id === "string" &&
+    typeof rawFields.nonce === "string" &&
+    constantTimeEqualStrings(rawFields.token_id.toLowerCase(), rawFields.nonce.toLowerCase())
+  ) {
+    throw new TrustLayerError(
+      REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+      "Violação ABSC-CAPABILITY-C14N-1: proibido token_id == nonce.",
+    );
+  }
+
+  const tlvBuffers = [];
+  const normalized = {};
+
+  for (const def of ABSC_CAPABILITY_FIELDS) {
+    const rawVal = rawFields[def.name];
+    let valueBytes;
+
+    switch (def.encoding) {
+      case "bytes16": {
+        const buf = parseCapabilityExactBytes(rawVal, 16, def.name);
+        valueBytes = buf;
+        normalized[def.name] = buf.toString("hex");
+        break;
+      }
+      case "bytes32": {
+        const buf = parseCapabilityExactBytes(rawVal, 32, def.name);
+        valueBytes = buf;
+        normalized[def.name] = buf.toString("hex");
+        break;
+      }
+      case "hex64_utf8": {
+        let hexStr;
+        if (Buffer.isBuffer(rawVal) || rawVal instanceof Uint8Array) {
+          hexStr = parseCapabilityExactBytes(rawVal, 32, def.name).toString("hex");
+        } else if (typeof rawVal === "string" && HEX_64_REGEX.test(rawVal.toLowerCase())) {
+          hexStr = rawVal.toLowerCase();
+        } else {
+          throw new TrustLayerError(
+            REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+            "action_hash deve ser um SHA-256 hexadecimal de 64 caracteres.",
+            { field: def.name },
+          );
+        }
+        valueBytes = Buffer.from(hexStr, "utf8");
+        normalized[def.name] = hexStr;
+        break;
+      }
+      case "u64be": {
+        const min = def.name === "navigation_generation" || def.name === "max_uses" ? 1 : 0;
+        if (typeof rawVal !== "number" || !Number.isSafeInteger(rawVal) || rawVal < min) {
+          throw new TrustLayerError(
+            REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+            `Campo numérico inválido no Capability Token: ${def.name} (deve ser inteiro seguro >= ${min}).`,
+            { field: def.name, min },
+          );
+        }
+        const out = Buffer.alloc(8);
+        out.writeBigUInt64BE(BigInt(rawVal), 0);
+        valueBytes = out;
+        normalized[def.name] = rawVal;
+        break;
+      }
+      case "id_utf8": {
+        if (typeof rawVal === "number") {
+          if (!Number.isSafeInteger(rawVal) || rawVal < 0) {
+            throw new TrustLayerError(
+              REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+              `Identificador numérico inválido no Capability Token: ${def.name}`,
+              { field: def.name },
+            );
+          }
+          valueBytes = Buffer.from(String(rawVal), "utf8");
+          normalized[def.name] = rawVal;
+        } else if (typeof rawVal === "string" && rawVal.trim().length > 0) {
+          const normStr = rawVal.normalize("NFC");
+          valueBytes = Buffer.from(normStr, "utf8");
+          normalized[def.name] = normStr;
+        } else {
+          throw new TrustLayerError(
+            REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+            `Campo identificador inválido no Capability Token: ${def.name}`,
+            { field: def.name },
+          );
+        }
+        break;
+      }
+      case "utf8_optional": {
+        if (typeof rawVal !== "string") {
+          throw new TrustLayerError(
+            REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+            `Campo "${def.name}" deve ser string em ABSC-CAPABILITY-C14N-1.`,
+            { field: def.name },
+          );
+        }
+        const normStr = rawVal.normalize("NFC");
+        valueBytes = Buffer.from(normStr, "utf8");
+        normalized[def.name] = normStr;
+        break;
+      }
+      case "utf8":
+      default: {
+        if (typeof rawVal !== "string" || rawVal.trim().length === 0) {
+          throw new TrustLayerError(
+            REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+            `Campo string inválido no Capability Token: ${def.name}`,
+            { field: def.name },
+          );
+        }
+        const normStr = rawVal.normalize("NFC");
+        if (def.name === "reconciliation_policy" && !VALID_RECONCILIATION_POLICIES_SET.has(normStr)) {
+          throw new TrustLayerError(
+            REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+            `reconciliation_policy inválida no Capability Token: ${normStr}`,
+            { field: def.name },
+          );
+        }
+        valueBytes = Buffer.from(normStr, "utf8");
+        normalized[def.name] = normStr;
+        break;
+      }
+    }
+
+    tlvBuffers.push(encodeCapabilityTlv(def.number, valueBytes));
+  }
+
+  if (normalized.expires_at_ms <= normalized.issued_at_ms) {
+    throw new TrustLayerError(
+      REJECTION_CODES.REJECTED_INVALID_SCHEMA,
+      "Janela temporal issued_at_ms/expires_at_ms inválida no Capability Token.",
+    );
+  }
+
+  const preimage = Buffer.concat([CAPABILITY_DOMAIN_SEPARATOR, ...tlvBuffers]);
+  const digest = crypto.createHash("sha256").update(preimage).digest();
+  return { normalized, preimage, digest };
+}
+
+/**
+ * Extrai os 8 campos de `target_binding` a partir de um Capability Token unificado `ABSC-CAPABILITY-C14N-1`.
+ * @param {Record<string, unknown>} token
+ * @returns {Record<string, unknown>}
+ */
+function extractTargetBindingFromCapability(token) {
+  const src = token && typeof token.fields === "object" && token.fields !== null ? token.fields : token;
+  return {
+    browser_family: String(src.browser_family ?? ""),
+    profile_id: String(src.profile_id ?? ""),
+    window_id: String(src.window_id ?? ""),
+    tab_id: String(src.tab_id ?? ""),
+    frame_id: String(src.frame_id ?? ""),
+    origin: String(src.origin ?? ""),
+    resource_url: String(src.resource_url ?? ""),
+    navigation_generation: src.navigation_generation,
+  };
+}
+
+/**
+ * Registro e validador de Capability Tokens no esquema unificado `ABSC-CAPABILITY-C14N-1`
+ * (27 campos TLV + separador `"ARKHE-AGI-BROWSER/CAPABILITY/v1\0"`), com anti-replay, TTL,
+ * `max_uses` e revogação imediata (AB-M20).
  */
 export class CapabilityRegistry {
   /**
-   * @param {{ signature_alg: string, privateKey?: any, publicKey?: any, secretKey?: any, clock?: () => number }} options
+   * @param {{ signature_alg?: string, privateKey?: any, publicKey?: any, secretKey?: any, issuer_id?: string, audience_id?: string, clock?: () => number }} options
    */
   constructor(options) {
     if (!options || typeof options !== "object") {
@@ -1177,6 +1504,8 @@ export class CapabilityRegistry {
       );
     }
     this.signature_alg = options.signature_alg ?? SIGNATURE_ALGORITHMS.HMAC_SHA256;
+    this.issuer_id = options.issuer_id ?? "arkhe-capability-issuer";
+    this.audience_id = options.audience_id ?? "arkhe-agi-browser-runtime";
     this._privateKey = options.privateKey ?? null;
     this._publicKey = options.publicKey ?? null;
     this._secretKey = options.secretKey ?? null;
@@ -1188,7 +1517,8 @@ export class CapabilityRegistry {
   }
 
   /**
-   * Emite um Capability Token assinado conforme preimage canônico `ARKHE-AGI-BROWSER-CAPABILITY-v0.1\n`.
+   * Emite um Capability Token assinado conforme `ABSC-CAPABILITY-C14N-1`:
+   * `DOMAIN_SEPARATOR("ARKHE-AGI-BROWSER/CAPABILITY/v1\0") || TLV(1..27)` e assinatura sobre `SHA256(preimage)`.
    * @param {object} params
    * @returns {Readonly<Record<string, unknown>>}
    */
@@ -1200,164 +1530,170 @@ export class CapabilityRegistry {
       );
     }
     const now = this._clock();
-    const tokenBody = {
-      version: params.version ?? "0.1",
-      capability_id: params.capability_id ?? `cap_${crypto.randomBytes(12).toString("hex")}`,
+    const binding =
+      params.target_binding && typeof params.target_binding === "object"
+        ? params.target_binding
+        : {};
+    const tokenId = params.token_id ?? crypto.randomBytes(16).toString("hex");
+    const nonce = params.nonce ?? crypto.randomBytes(32).toString("hex");
+    const approvalRefStr =
+      typeof params.approval_ref === "string"
+        ? params.approval_ref
+        : params.approval_ref && typeof params.approval_ref === "object" && typeof params.approval_ref.approval_id === "string"
+          ? params.approval_ref.approval_id
+          : "";
+
+    const rawFields = {
+      token_version: params.token_version ?? "0.1",
+      token_id: tokenId,
+      nonce,
+      issuer_id: params.issuer_id ?? this.issuer_id,
+      audience_id: params.audience_id ?? this.audience_id,
       principal_id: params.principal_id,
       agent_id: params.agent_id,
       session_id: params.session_id,
       task_id: params.task_id,
       action_type: params.action_type,
       action_hash: params.action_hash,
-      target_binding: params.target_binding,
-      nonce: params.nonce ?? crypto.randomBytes(16).toString("hex"),
+      browser_family: params.browser_family ?? binding.browser_family,
+      profile_id: params.profile_id ?? binding.profile_id,
+      window_id: params.window_id ?? binding.window_id,
+      tab_id: params.tab_id ?? binding.tab_id,
+      frame_id: params.frame_id ?? binding.frame_id,
+      origin: params.origin ?? binding.origin,
+      resource_url: params.resource_url ?? binding.resource_url,
+      navigation_generation: params.navigation_generation ?? binding.navigation_generation,
       issued_at_ms: params.issued_at_ms ?? now,
       expires_at_ms: params.expires_at_ms ?? now + (params.ttl_ms ?? 60_000),
       max_uses: params.max_uses ?? 1,
-      approval_ref: params.approval_ref ?? null,
+      idempotency_key: params.idempotency_key ?? `idem_${typeof tokenId === "string" ? tokenId : Buffer.from(tokenId).toString("hex")}`,
+      reconciliation_policy: params.reconciliation_policy ?? RECONCILIATION_POLICIES.AT_MOST_ONCE,
+      approval_ref: approvalRefStr,
       policy_version: params.policy_version ?? "v0.1",
-      signature_alg: params.signature_alg ?? this.signature_alg,
+      risk_class: params.risk_class ?? "STANDARD",
     };
 
-    this._validateSchemaFields({ ...tokenBody, signature: "00" }, false);
-
-    const preimage = buildCapabilityPreimage(tokenBody);
-    const signature = signPreimage(tokenBody.signature_alg, preimage, {
+    const { normalized, digest } = encodeUnifiedCapabilityC14n(rawFields);
+    const sigAlg = params.signature_alg ?? this.signature_alg;
+    const signature = signPreimage(sigAlg, digest, {
       privateKey: this._privateKey,
       secretKey: this._secretKey,
     });
 
-    const token = deepFreeze({ ...tokenBody, signature });
-    return token;
+    return deepFreeze({
+      ...normalized,
+      fields: { ...normalized },
+      preimage_sha256: digest.toString("hex"),
+      signature_alg: sigAlg,
+      signature,
+    });
   }
 
   /**
-   * Valida presença e tipos dos 17 campos obrigatórios do Capability Token.
+   * Extrai os 27 campos canônicos de um token (suportando envelope `{ fields, signature }`
+   * ou objeto plano com os 27 campos) e detecta qualquer divergência entre topo e `fields`.
    * @param {Record<string, unknown>} token
-   * @param {boolean} requireSignature
+   * @returns {{ fields: Record<string, unknown>, normalized: Record<string, unknown>, digest: Buffer }}
    */
-  _validateSchemaFields(token, requireSignature = true) {
+  _extractAndValidateTokenFields(token) {
     if (!token || typeof token !== "object" || Array.isArray(token)) {
       throw new TrustLayerError(
         REJECTION_CODES.REJECTED_INVALID_SCHEMA,
         "Capability Token deve ser um objeto.",
       );
     }
-    for (const field of CAPABILITY_SCHEMA_FIELDS) {
-      if (!Object.prototype.hasOwnProperty.call(token, field) || token[field] === undefined) {
-        throw new TrustLayerError(
-          REJECTION_CODES.REJECTED_INVALID_SCHEMA,
-          `Campo obrigatório ausente no Capability Token: ${field}`,
-          { field },
-        );
-      }
-    }
-    const stringFields = [
-      "version",
-      "capability_id",
-      "principal_id",
-      "agent_id",
-      "session_id",
-      "task_id",
-      "action_type",
-      "action_hash",
-      "nonce",
-      "policy_version",
-      "signature_alg",
-    ];
-    for (const field of stringFields) {
-      if (typeof token[field] !== "string" || token[field].length === 0) {
-        throw new TrustLayerError(
-          REJECTION_CODES.REJECTED_INVALID_SCHEMA,
-          `Campo string inválido no Capability Token: ${field}`,
-          { field },
-        );
-      }
-    }
-    if (!HEX_64_REGEX.test(token.action_hash)) {
-      throw new TrustLayerError(
-        REJECTION_CODES.REJECTED_INVALID_SCHEMA,
-        "action_hash deve ser um SHA-256 hexadecimal de 64 caracteres.",
-      );
-    }
-    if (
-      typeof token.issued_at_ms !== "number" ||
-      !Number.isSafeInteger(token.issued_at_ms) ||
-      typeof token.expires_at_ms !== "number" ||
-      !Number.isSafeInteger(token.expires_at_ms) ||
-      token.expires_at_ms <= token.issued_at_ms
-    ) {
-      throw new TrustLayerError(
-        REJECTION_CODES.REJECTED_INVALID_SCHEMA,
-        "Janela temporal issued_at_ms/expires_at_ms inválida no Capability Token.",
-      );
-    }
-    if (typeof token.max_uses !== "number" || !Number.isSafeInteger(token.max_uses) || token.max_uses < 1) {
-      throw new TrustLayerError(
-        REJECTION_CODES.REJECTED_INVALID_SCHEMA,
-        "max_uses deve ser inteiro positivo >= 1.",
-      );
-    }
-    if (!token.target_binding || typeof token.target_binding !== "object" || Array.isArray(token.target_binding)) {
-      throw new TrustLayerError(
-        REJECTION_CODES.REJECTED_INVALID_SCHEMA,
-        "target_binding deve ser um objeto válido.",
-      );
-    }
-    if (requireSignature && (typeof token.signature !== "string" || token.signature.length === 0)) {
+    if (typeof token.signature !== "string" || token.signature.length === 0) {
       throw new TrustLayerError(
         REJECTION_CODES.REJECTED_INVALID_SIGNATURE,
         "Assinatura ausente no Capability Token.",
       );
     }
+
+    const hasTopLevel = Object.prototype.hasOwnProperty.call(token, "token_id");
+    const hasFieldsEnvelope = token.fields && typeof token.fields === "object" && !Array.isArray(token.fields);
+
+    const candidate = {};
+    for (const def of ABSC_CAPABILITY_FIELDS) {
+      if (hasTopLevel) {
+        candidate[def.name] = token[def.name];
+        if (hasFieldsEnvelope && Object.prototype.hasOwnProperty.call(token.fields, def.name)) {
+          if (String(token[def.name]) !== String(token.fields[def.name])) {
+            throw new TrustLayerError(
+              REJECTION_CODES.REJECTED_INVALID_SIGNATURE,
+              `Adulteração detectada entre campo de topo e envelope fields em "${def.name}".`,
+              { field: def.name },
+            );
+          }
+        }
+      } else if (hasFieldsEnvelope) {
+        candidate[def.name] = token.fields[def.name];
+      }
+    }
+
+    const { normalized, digest } = encodeUnifiedCapabilityC14n(candidate);
+    if (token.preimage_sha256 !== undefined) {
+      if (!constantTimeEqualStrings(String(token.preimage_sha256).toLowerCase(), digest.toString("hex"))) {
+        throw new TrustLayerError(
+          REJECTION_CODES.REJECTED_INVALID_SIGNATURE,
+          "preimage_sha256 informado diverge do SHA256(preimage) recomputado.",
+        );
+      }
+    }
+    return { fields: candidate, normalized, digest };
   }
 
   /**
-   * Verifica assinatura em tempo constante, schema, revogação, TTL, nonce e max_uses sem consumir uso.
+   * Verifica assinatura em tempo constante sobre `SHA256(TLV_preimage)`, schema de 27 campos,
+   * revogação, TTL, nonce e `max_uses` sem consumir uso.
    * @param {Record<string, unknown>} token
    * @param {{ nowMs?: number, invocation_nonce?: string }} [context]
-   * @returns {{ valid: true, capability_id: string, remaining_uses: number }}
+   * @returns {{ valid: true, token_id: string, capability_id: string, remaining_uses: number }}
    */
   verify(token, context = {}) {
-    this._validateSchemaFields(token, true);
+    const { normalized, digest } = this._extractAndValidateTokenFields(token);
+    const sigAlg = token.signature_alg ?? this.signature_alg;
 
-    const preimage = buildCapabilityPreimage(token);
-    const sigOk = verifyPreimageConstantTime(token.signature_alg, preimage, token.signature, {
+    const sigOk = verifyPreimageConstantTime(sigAlg, digest, token.signature, {
       publicKey: this._publicKey,
       secretKey: this._secretKey,
     });
     if (!sigOk) {
       throw new TrustLayerError(
         REJECTION_CODES.REJECTED_INVALID_SIGNATURE,
-        `Assinatura inválida no Capability Token: ${token.capability_id}`,
-        { capability_id: token.capability_id },
+        `Assinatura inválida no Capability Token: ${normalized.token_id}`,
+        { token_id: normalized.token_id },
       );
     }
 
-    if (this._revoked.has(token.capability_id)) {
+    if (this._revoked.has(normalized.token_id)) {
       throw new TrustLayerError(
         REJECTION_CODES.REJECTED_REVOKED_CAPABILITY,
-        `Capability Token revogado: ${token.capability_id}`,
-        { capability_id: token.capability_id, reason: this._revoked.get(token.capability_id) },
+        `Capability Token revogado: ${normalized.token_id}`,
+        { token_id: normalized.token_id, reason: this._revoked.get(normalized.token_id) },
       );
     }
 
     const now = context.nowMs ?? this._clock();
-    if (now < token.issued_at_ms || now >= token.expires_at_ms) {
+    if (now < normalized.issued_at_ms || now >= normalized.expires_at_ms) {
       throw new TrustLayerError(
         REJECTION_CODES.REJECTED_EXPIRED_CAPABILITY,
-        `Capability Token expirado ou ainda não válido: ${token.capability_id}`,
-        { capability_id: token.capability_id, now, issued_at_ms: token.issued_at_ms, expires_at_ms: token.expires_at_ms },
+        `Capability Token expirado ou ainda não válido: ${normalized.token_id}`,
+        {
+          token_id: normalized.token_id,
+          now,
+          issued_at_ms: normalized.issued_at_ms,
+          expires_at_ms: normalized.expires_at_ms,
+        },
       );
     }
 
-    const nonceOwner = this._usedNonces.get(token.nonce);
+    const nonceOwner = this._usedNonces.get(normalized.nonce);
     if (nonceOwner !== undefined) {
-      if (token.max_uses === 1 || nonceOwner !== token.capability_id) {
+      if (normalized.max_uses === 1 || nonceOwner !== normalized.token_id) {
         throw new TrustLayerError(
           REJECTION_CODES.REJECTED_REPLAY,
-          `Replay detectado para nonce do Capability Token: ${token.nonce}`,
-          { capability_id: token.capability_id, nonce: token.nonce },
+          `Replay detectado para nonce do Capability Token: ${normalized.nonce}`,
+          { token_id: normalized.token_id, nonce: normalized.nonce },
         );
       }
     }
@@ -1366,23 +1702,24 @@ export class CapabilityRegistry {
       throw new TrustLayerError(
         REJECTION_CODES.REJECTED_REPLAY,
         `Replay detectado para invocation_nonce: ${context.invocation_nonce}`,
-        { capability_id: token.capability_id, invocation_nonce: context.invocation_nonce },
+        { token_id: normalized.token_id, invocation_nonce: context.invocation_nonce },
       );
     }
 
-    const uses = this._usesByCapability.get(token.capability_id) ?? 0;
-    if (uses >= token.max_uses) {
+    const uses = this._usesByCapability.get(normalized.token_id) ?? 0;
+    if (uses >= normalized.max_uses) {
       throw new TrustLayerError(
         REJECTION_CODES.REJECTED_MAX_USES_EXCEEDED,
-        `Limite max_uses atingido para Capability Token: ${token.capability_id}`,
-        { capability_id: token.capability_id, uses, max_uses: token.max_uses },
+        `Limite max_uses atingido para Capability Token: ${normalized.token_id}`,
+        { token_id: normalized.token_id, uses, max_uses: normalized.max_uses },
       );
     }
 
     return {
       valid: true,
-      capability_id: token.capability_id,
-      remaining_uses: token.max_uses - uses,
+      token_id: normalized.token_id,
+      capability_id: normalized.token_id,
+      remaining_uses: normalized.max_uses - uses,
     };
   }
 
@@ -1390,47 +1727,53 @@ export class CapabilityRegistry {
    * Verifica e consome atomicamente um uso do token e registra o `nonce` contra replay.
    * @param {Record<string, unknown>} token
    * @param {{ nowMs?: number, invocation_nonce?: string }} [context]
-   * @returns {{ consumed: true, capability_id: string, uses: number, remaining_uses: number }}
+   * @returns {{ consumed: true, token_id: string, capability_id: string, uses: number, remaining_uses: number }}
    */
   consume(token, context = {}) {
-    this.verify(token, context);
-    const nextUses = (this._usesByCapability.get(token.capability_id) ?? 0) + 1;
-    this._usesByCapability.set(token.capability_id, nextUses);
-    this._usedNonces.set(token.nonce, token.capability_id);
+    const verified = this.verify(token, context);
+    const tokenId = verified.token_id;
+    const src = token.fields ?? token;
+    const nextUses = (this._usesByCapability.get(tokenId) ?? 0) + 1;
+    this._usesByCapability.set(tokenId, nextUses);
+    this._usedNonces.set(String(src.nonce).toLowerCase(), tokenId);
     if (context.invocation_nonce) {
       this._usedInvocationNonces.add(context.invocation_nonce);
     }
     return {
       consumed: true,
-      capability_id: token.capability_id,
+      token_id: tokenId,
+      capability_id: tokenId,
       uses: nextUses,
-      remaining_uses: token.max_uses - nextUses,
+      remaining_uses: src.max_uses - nextUses,
     };
   }
 
   /**
-   * Revoga imediatamente um `capability_id`.
-   * @param {string} capabilityId
+   * Revoga imediatamente um `token_id`.
+   * @param {string} tokenId
    * @param {string} [reason]
    * @returns {void}
    */
-  revoke(capabilityId, reason = "REVOKED") {
-    if (typeof capabilityId !== "string" || capabilityId.length === 0) {
+  revoke(tokenId, reason = "REVOKED") {
+    if (typeof tokenId !== "string" || tokenId.length === 0) {
       throw new TrustLayerError(
         REJECTION_CODES.REJECTED_UNKNOWN_CAPABILITY,
-        "capability_id inválido para revogação.",
+        "token_id inválido para revogação.",
       );
     }
-    this._revoked.set(capabilityId, String(reason));
+    this._revoked.set(tokenId.toLowerCase(), String(reason));
   }
 
   /**
-   * Consulta se um `capability_id` foi revogado.
-   * @param {string} capabilityId
+   * Consulta se um `token_id` foi revogado.
+   * @param {string} tokenId
    * @returns {boolean}
    */
-  isRevoked(capabilityId) {
-    return this._revoked.has(capabilityId);
+  isRevoked(tokenId) {
+    if (typeof tokenId !== "string" || tokenId.length === 0) {
+      return false;
+    }
+    return this._revoked.has(tokenId.toLowerCase());
   }
 }
 
@@ -2111,16 +2454,19 @@ export class ActionDispatcher {
       return finalize(ACTION_STATES.REJECTED, REJECTION_CODES.REJECTED_UNKNOWN_CAPABILITY);
     }
 
-    if (this.capabilityRegistry.isRevoked(capability_token.capability_id)) {
+    const tokenFields = capability_token.fields ?? capability_token;
+    const tokenId = tokenFields.token_id;
+
+    if (this.capabilityRegistry.isRevoked(tokenId)) {
       return finalize(ACTION_STATES.REJECTED, REJECTION_CODES.REJECTED_REVOKED_CAPABILITY);
     }
 
     // Verifica vínculo do action_hash no token
-    if (!constantTimeEqualStrings(capability_token.action_hash, action_hash)) {
+    if (!constantTimeEqualStrings(tokenFields.action_hash, action_hash)) {
       return finalize(ACTION_STATES.REJECTED, REJECTION_CODES.REJECTED_PAYLOAD_MISMATCH);
     }
 
-    // Verifica schema, assinatura, expiração, replay e max_uses
+    // Verifica schema de 27 campos TLV, assinatura, expiração, replay e max_uses
     try {
       this.capabilityRegistry.verify(capability_token, { invocation_nonce });
     } catch (err) {
@@ -2128,9 +2474,10 @@ export class ActionDispatcher {
       return finalize(ACTION_STATES.REJECTED, code);
     }
 
-    // Valida TabBinding e navigation_generation
+    // Valida TabBinding e navigation_generation extraídos dos campos canônicos do token
+    const authorizedBinding = extractTargetBindingFromCapability(capability_token);
     try {
-      this.scopeValidator.validateBinding(capability_token.target_binding, live_context);
+      this.scopeValidator.validateBinding(authorizedBinding, live_context);
     } catch (err) {
       const code = err instanceof TrustLayerError ? err.code : REJECTION_CODES.REJECTED_SCOPE_MISMATCH;
       return finalize(ACTION_STATES.REJECTED, code);
@@ -2142,7 +2489,7 @@ export class ActionDispatcher {
     // Avalia PolicyEngine fail-closed
     const policyResult = this.policyEngine.evaluate({
       source,
-      action_type: capability_token.action_type,
+      action_type: tokenFields.action_type,
       target_binding: live_context,
       action,
       directives,
@@ -2153,7 +2500,7 @@ export class ActionDispatcher {
     }
 
     if (policyResult.decision === POLICY_DECISIONS.REQUIRE_APPROVAL) {
-      const effectiveApproval = approval_ref ?? capability_token.approval_ref;
+      const effectiveApproval = approval_ref;
       if (!this.approvalGateway || !effectiveApproval) {
         return finalize(ACTION_STATES.REJECTED, REJECTION_CODES.REJECTED_INVALID_APPROVAL);
       }
@@ -2178,7 +2525,7 @@ export class ActionDispatcher {
     if (this.containmentManager?.isContained(containment_scope)) {
       return finalize(ACTION_STATES.CONTAINED, REJECTION_CODES.REJECTED_CONTAINED);
     }
-    if (this.capabilityRegistry.isRevoked(capability_token.capability_id)) {
+    if (this.capabilityRegistry.isRevoked(tokenId)) {
       return finalize(ACTION_STATES.ABORTED_REVOKED, REJECTION_CODES.ABORTED_REVOKED);
     }
 
@@ -2203,14 +2550,15 @@ export class ActionDispatcher {
         action,
         action_hash,
         target_binding: live_context,
-        capability_id: capability_token.capability_id,
+        token_id: tokenId,
+        capability_id: tokenId,
       });
     } catch {
       return finalize(ACTION_STATES.FAILED, REJECTION_CODES.FAILED_OUTCOME_UNVERIFIED);
     }
 
     // Verifica revogação concorrente ocorrida durante a execução do adapter
-    if (this.capabilityRegistry.isRevoked(capability_token.capability_id)) {
+    if (this.capabilityRegistry.isRevoked(tokenId)) {
       return finalize(ACTION_STATES.ABORTED_REVOKED, REJECTION_CODES.ABORTED_REVOKED);
     }
     if (this.killSwitch?.isActive()) {
