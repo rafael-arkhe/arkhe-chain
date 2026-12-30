@@ -848,6 +848,356 @@ async fn pos_healthz_reports_p4_encryption_enforcement() {
     let _ = std::fs::remove_dir_all(&optout_dir);
 }
 
+struct LoopbackKuboState {
+    blobs: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    pinned: std::sync::Mutex<Vec<String>>,
+    tamper_cat_bit: std::sync::atomic::AtomicBool,
+}
+
+async fn read_loopback_http_request(
+    socket: &mut tokio::net::TcpStream,
+) -> Option<(String, String, Vec<u8>)> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+
+    let header_str = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let mut lines = header_str.lines();
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+
+    let mut content_length: usize = 0;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    while buf.len() < header_end + content_length {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+
+    let body = buf[header_end..header_end + content_length].to_vec();
+    Some((method, path, body))
+}
+
+fn extract_loopback_multipart_file(body: &[u8]) -> Option<Vec<u8>> {
+    let header_sep = body.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let rest = &body[header_sep + 4..];
+    let tail_pos = rest.windows(4).rposition(|w| w == b"\r\n--")?;
+    Some(rest[..tail_pos].to_vec())
+}
+
+fn loopback_query_arg(path: &str, key: &str) -> Option<String> {
+    let (_, query) = path.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn write_loopback_http_response(
+    socket: &mut tokio::net::TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = socket.write_all(header.as_bytes()).await;
+    let _ = socket.write_all(body).await;
+    let _ = socket.shutdown().await;
+}
+
+async fn spawn_loopback_kubo_server() -> (String, Arc<LoopbackKuboState>) {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("vincular servidor Kubo loopback");
+    let addr = listener.local_addr().expect("endereço loopback Kubo");
+    let state = Arc::new(LoopbackKuboState {
+        blobs: std::sync::Mutex::new(std::collections::HashMap::new()),
+        pinned: std::sync::Mutex::new(Vec::new()),
+        tamper_cat_bit: AtomicBool::new(false),
+    });
+
+    let server_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&server_state);
+            tokio::spawn(async move {
+                let Some((_method, path, body)) = read_loopback_http_request(&mut socket).await
+                else {
+                    return;
+                };
+                if path.starts_with("/api/v0/add") {
+                    let Some(file_bytes) = extract_loopback_multipart_file(&body) else {
+                        write_loopback_http_response(
+                            &mut socket,
+                            "400 Bad Request",
+                            "text/plain",
+                            b"bad",
+                        )
+                        .await;
+                        return;
+                    };
+                    let digest_hex = hex::encode(Sha256::digest(&file_bytes));
+                    let cid = format!("bafkrei{}", &digest_hex[..32]);
+                    let size = file_bytes.len();
+                    st.blobs.lock().unwrap().insert(cid.clone(), file_bytes);
+                    let json = format!(r#"{{"Hash":"{cid}","Size":"{size}"}}"#);
+                    write_loopback_http_response(
+                        &mut socket,
+                        "200 OK",
+                        "application/json",
+                        json.as_bytes(),
+                    )
+                    .await;
+                } else if path.starts_with("/api/v0/pin/add") {
+                    let Some(cid) = loopback_query_arg(&path, "arg") else {
+                        write_loopback_http_response(
+                            &mut socket,
+                            "400 Bad Request",
+                            "text/plain",
+                            b"arg",
+                        )
+                        .await;
+                        return;
+                    };
+                    st.pinned.lock().unwrap().push(cid.clone());
+                    let json = format!(r#"{{"Pins":["{cid}"]}}"#);
+                    write_loopback_http_response(
+                        &mut socket,
+                        "200 OK",
+                        "application/json",
+                        json.as_bytes(),
+                    )
+                    .await;
+                } else if path.starts_with("/api/v0/cat") {
+                    let Some(cid) = loopback_query_arg(&path, "arg") else {
+                        write_loopback_http_response(
+                            &mut socket,
+                            "400 Bad Request",
+                            "text/plain",
+                            b"arg",
+                        )
+                        .await;
+                        return;
+                    };
+                    let maybe = st.blobs.lock().unwrap().get(&cid).cloned();
+                    match maybe {
+                        Some(mut bytes) => {
+                            if st.tamper_cat_bit.load(Ordering::SeqCst) && !bytes.is_empty() {
+                                bytes[0] ^= 0x01;
+                            }
+                            write_loopback_http_response(
+                                &mut socket,
+                                "200 OK",
+                                "application/octet-stream",
+                                &bytes,
+                            )
+                            .await;
+                        }
+                        None => {
+                            write_loopback_http_response(
+                                &mut socket,
+                                "404 Not Found",
+                                "text/plain",
+                                b"missing",
+                            )
+                            .await;
+                        }
+                    }
+                } else {
+                    write_loopback_http_response(
+                        &mut socket,
+                        "404 Not Found",
+                        "text/plain",
+                        b"unknown",
+                    )
+                    .await;
+                }
+            });
+        }
+    });
+
+    (format!("http://127.0.0.1:{}", addr.port()), state)
+}
+
+/// Teste de consumidor obrigatório (`KuboIpfsClient` + verificação SHA-256 + `DealVerdict::Hold`):
+/// Se o acoplamento de `KuboIpfsClient` (pinning, verificação de digest SHA-256/BLAKE3-256 em
+/// `fetch_verified_ciphertext` ou `DealVerdict::Hold` explícito para consultas Filecoin) for
+/// removido do `ChunkStorage` do `omninode`, este teste falha imediatamente.
+#[tokio::test]
+async fn omninode_kubo_pin_and_digest_verification_rejects_corrupted_ciphertext() {
+    use omninode_service::storage::{IpfsPinningConfig, P4StorageMode};
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::Ordering;
+
+    let (kubo_url, kubo_state) = spawn_loopback_kubo_server().await;
+    let (dir, db_path) = unique_temp_db("kubo-pin-digest");
+
+    let key = [0x4Du8; XCHACHA20_KEY_BYTES];
+    let plaintext = b"payload-confidencial-p4-kubo-pinning-sha256-omninode";
+    let codec = XChaCha20Poly1305ChunkCodec;
+    let (envelope, ciphertext) = codec
+        .seal_chunk(&key, plaintext)
+        .expect("selagem XChaCha20-Poly1305 válida");
+    let expected_sha256: [u8; 32] = Sha256::digest(&ciphertext).into();
+
+    // 1. Sem Kubo acoplado, operações de pinning/leitura IPFS falham fechadas.
+    let unconfigured = ChunkStorage::open_with_mode(&db_path, P4StorageMode::StrictAead)
+        .expect("abrir ChunkStorage P4 sem Kubo");
+    assert!(!unconfigured.has_ipfs_pinning());
+    assert!(matches!(
+        unconfigured
+            .pin_encrypted_chunk(&envelope, &ciphertext)
+            .await,
+        Err(ChunkStorageError::IpfsPinning(_))
+    ));
+    assert!(matches!(
+        unconfigured
+            .fetch_verified_ciphertext(&envelope, &expected_sha256)
+            .await,
+        Err(ChunkStorageError::IpfsPinning(_))
+    ));
+
+    // 2. Endpoint HTTP em claro sem allow_cleartext_loopback é rejeitado fail-closed.
+    let strict_cfg = IpfsPinningConfig::new(&kubo_url);
+    assert!(matches!(
+        unconfigured.clone().with_ipfs_pinning(&strict_cfg),
+        Err(ChunkStorageError::IpfsPinning(_))
+    ));
+
+    // 3. Acoplamento Kubo válido em loopback: pinning + digest SHA-256 + leitura verificada.
+    let loopback_cfg = IpfsPinningConfig::new(&kubo_url).with_allow_cleartext_loopback(true);
+    let storage = unconfigured
+        .with_ipfs_pinning(&loopback_cfg)
+        .expect("acoplar KuboIpfsClient loopback ao ChunkStorage");
+    assert!(storage.has_ipfs_pinning());
+
+    let pin_result = storage
+        .pin_encrypted_chunk(&envelope, &ciphertext)
+        .await
+        .expect("pin_encrypted_chunk deve enviar e fixar ciphertext no Kubo loopback");
+    assert_eq!(pin_result.receipt.pin_status, PinStatus::Pinned);
+    assert!(!pin_result.receipt.cid.is_empty());
+    assert_eq!(pin_result.ciphertext_sha256, expected_sha256);
+    assert!(
+        kubo_state
+            .pinned
+            .lock()
+            .unwrap()
+            .contains(&pin_result.receipt.cid),
+        "servidor Kubo loopback deve registrar /api/v0/pin/add para o CID retornado"
+    );
+
+    let mut pinned_envelope = envelope.clone();
+    pinned_envelope.cid = pin_result.receipt.cid.clone();
+    pinned_envelope.pin_status = pin_result.receipt.pin_status.clone();
+
+    let fetched = storage
+        .fetch_verified_ciphertext(&pinned_envelope, &pin_result.ciphertext_sha256)
+        .await
+        .expect("fetch_verified_ciphertext válido deve suceder");
+    assert_eq!(fetched, ciphertext);
+    let decrypted = codec
+        .open_chunk(&key, &pinned_envelope, &fetched)
+        .expect("ciphertext baixado do Kubo deve decifrar para o plaintext original");
+    assert_eq!(decrypted, plaintext);
+
+    // 4. Corrupção de 1 bit no ciphertext retornado pelo Kubo (/api/v0/cat) deve ser rejeitada.
+    kubo_state.tamper_cat_bit.store(true, Ordering::SeqCst);
+    let err_corrupted = storage
+        .fetch_verified_ciphertext(&pinned_envelope, &pin_result.ciphertext_sha256)
+        .await
+        .expect_err("fetch_verified_ciphertext deve rejeitar ciphertext corrompido pelo Kubo");
+    assert!(
+        matches!(err_corrupted, ChunkStorageError::EncryptedChunkRejected(_)),
+        "esperado EncryptedChunkRejected para ciphertext corrompido, obtido: {err_corrupted:?}"
+    );
+
+    // 5. Divergência no digest SHA-256 esperado deve ser rejeitada fail-closed mesmo com BLAKE3 íntegro.
+    kubo_state.tamper_cat_bit.store(false, Ordering::SeqCst);
+    let mut wrong_sha256 = pin_result.ciphertext_sha256;
+    wrong_sha256[0] ^= 0xFF;
+    let err_sha256 = storage
+        .fetch_verified_ciphertext(&pinned_envelope, &wrong_sha256)
+        .await
+        .expect_err("fetch_verified_ciphertext deve rejeitar divergência de digest SHA-256");
+    assert!(
+        matches!(err_sha256, ChunkStorageError::IpfsDigestMismatch { .. }),
+        "esperado IpfsDigestMismatch para digest SHA-256 divergente, obtido: {err_sha256:?}"
+    );
+
+    // 6. Consultas Filecoin retornam DealVerdict::Hold explícito até a fase 2.
+    let filecoin_query = FilecoinDealQuery {
+        deal_id: 77,
+        expected_piece_cid: "baga6ea4seaqexamplepiececid000000000000000000000000000000000"
+            .to_string(),
+        expected_piece_size: Some(2048),
+        expected_provider: None,
+        current_epoch: Some(200),
+        inclusion_proof: None,
+    };
+    assert_eq!(
+        storage.query_filecoin_deal_verdict(&pinned_envelope, &filecoin_query),
+        DealVerdict::Hold,
+        "consultas Filecoin devem retornar DealVerdict::Hold explícito até a fase 2"
+    );
+
+    // 7. Wiring em main.rs bloqueia fail-closed quando OMNINODE_IPFS_API_URL usa HTTP em claro
+    //    sem OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK=true.
+    let bin = env!("CARGO_BIN_EXE_omninode-service");
+    let output = std::process::Command::new(bin)
+        .arg("--allow-volatile-state")
+        .env("OMNINODE_IPFS_API_URL", &kubo_url)
+        .env_remove("OMNINODE_IPFS_ALLOW_CLEARTEXT_LOOPBACK")
+        .output()
+        .expect("executar omninode-service com OMNINODE_IPFS_API_URL em claro");
+    assert!(
+        !output.status.success(),
+        "omninode-service deve falhar fechado quando OMNINODE_IPFS_API_URL em claro não autoriza loopback"
+    );
+
+    drop(storage);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 mod p4_kubo_lotus_helpers {
     use arkhe_p2p::p4_storage::{hash_merkle_pair, MerkleInclusionProof, MerkleSide, MerkleStep};
     use std::collections::HashMap;

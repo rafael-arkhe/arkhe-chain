@@ -21,7 +21,9 @@ use omninode_service::router_config::OmniNodeRouterConfig;
 use omninode_service::server::{
     parse_trusted_afir_keys_hex, restore_router_from_storage, OmniNodeServer,
 };
-use omninode_service::storage::{ChunkStorage, P4DistributedConfig, P4StorageMode};
+use omninode_service::storage::{
+    ChunkStorage, IpfsPinningConfig, P4DistributedConfig, P4StorageMode,
+};
 use omninode_service::Multiaddr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -359,6 +361,52 @@ async fn main() {
         telemetry.shutdown().await;
         std::process::exit(1);
     };
+
+    let storage = match IpfsPinningConfig::from_env() {
+        Ok(Some(ipfs_config)) => {
+            let api_url = ipfs_config.api_url.clone();
+            let max_bytes = ipfs_config.max_bytes;
+            let allow_cleartext_loopback = ipfs_config.allow_cleartext_loopback;
+            match storage.with_ipfs_pinning(&ipfs_config) {
+                Ok(wired) => {
+                    tracing::info!(
+                        service = "omninode",
+                        ipfs_api_url = %api_url,
+                        ipfs_max_bytes = max_bytes,
+                        ipfs_allow_cleartext_loopback = allow_cleartext_loopback,
+                        filecoin_deal_verdict = "HOLD",
+                        "Cliente KuboIpfsClient acoplado ao ChunkStorage (consultas Filecoin em DealVerdict::Hold até fase 2)"
+                    );
+                    wired
+                }
+                Err(err) => {
+                    tracing::error!(
+                        service = "omninode",
+                        ipfs_api_url = %api_url,
+                        error = %err,
+                        "Falha fail-closed ao acoplar KuboIpfsClient ao ChunkStorage"
+                    );
+                    eprintln!(
+                        "Inicialização bloqueada (fail-closed): configuração IPFS Kubo rejeitada: {err}"
+                    );
+                    telemetry.shutdown().await;
+                    std::process::exit(1);
+                }
+            }
+        }
+        Ok(None) => storage,
+        Err(err) => {
+            tracing::error!(
+                service = "omninode",
+                error = %err,
+                "Configuração de ambiente IPFS Kubo inválida na inicialização (fail-closed)"
+            );
+            eprintln!("Erro de configuração IPFS Kubo no OmniNode (fail-closed): {err}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+    let ipfs_pinning_enabled = storage.has_ipfs_pinning();
 
     let port: u16 = std::env::var("OMNINODE_PORT")
         .unwrap_or_else(|_| "9001".into())
@@ -985,6 +1033,7 @@ async fn main() {
         listen_addr = %listen_addr,
         privacy_mode = %privacy_mode,
         p4_strict_aead = cli_flags.p4_storage_mode.is_strict_aead(),
+        ipfs_pinning_enabled,
         p4_ipfs_kubo_configured = server.has_distributed_p4_backend(),
         p4_filecoin_lotus_configured = server.is_filecoin_lotus_configured(),
         kya_handshake_required = server.require_kya_handshake(),
