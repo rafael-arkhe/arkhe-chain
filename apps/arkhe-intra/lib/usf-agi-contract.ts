@@ -7,6 +7,15 @@
  */
 
 import type { Tau } from '@arkhe/ui';
+import {
+  isPlaceholderSha256Digest,
+  isValidCanonicalSha256Digest,
+} from './sha256-digest-guard.mjs';
+
+export {
+  isPlaceholderSha256Digest,
+  isValidCanonicalSha256Digest as isNonPlaceholderSha256Digest,
+};
 
 export const SCHEMA_USF_AGI_TELEMETRY_V1 = 'usf.telemetry.agi-studio.v1' as const;
 export const USF_AGI_NO_SECURITY_AUTHORITY = 'Sem autoridade de segurança' as const;
@@ -283,35 +292,6 @@ export const USF_AGI_CANONICAL_INV_IDS: readonly string[] = Object.freeze(
   Array.from({ length: 18 }, (_, index) => `INV-ARKHE-${String(index + 1).padStart(2, '0')}`),
 );
 
-const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
-const PLACEHOLDER_SHA256_DIGEST_RE = /^(?:sha256:)?([0-9a-f])\1{63}$/i;
-
-/**
- * Identifica digests SHA-256 placeholder triviais compostos por 64 dígitos
- * hexadecimais idênticos (`/^(?:sha256:)?([0-9a-f])\1{63}$/i`, ex.: `0000...`,
- * `aaaa...`, `ffff...`), em paridade com `isPlaceholderSha256Hex()`.
- *
- * Contratos consumidores devem rejeitar tais valores em modo fail-closed
- * (`INVALID` na telemetria AGI ou `VALIDATION_ERROR` na promoção de modelos).
- */
-export function isPlaceholderSha256Digest(value: unknown): boolean {
-  return typeof value === 'string' && PLACEHOLDER_SHA256_DIGEST_RE.test(value.trim());
-}
-
-/**
- * Valida que o valor é um digest SHA-256 canônico (`sha256:<64 hex lowercase>`)
- * e não é um digest placeholder trivial (`/^(?:sha256:)?([0-9a-f])\1{63}$/i`).
- *
- * Em caso de rejeição, os validadores de telemetria e modais falham fechado
- * (`INVALID` / `VALIDATION_ERROR`) com motivo explícito em `pt-BR`.
- */
-export function isNonPlaceholderSha256Digest(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    SHA256_DIGEST_RE.test(value) &&
-    !PLACEHOLDER_SHA256_DIGEST_RE.test(value)
-  );
-}
 const VALID_FRESHNESS = new Set<UsfAgiFreshnessStatus>(['VERIFIED', 'MISSING', 'EXPIRED', 'INVALID']);
 const VALID_TAU = new Set<UsfAgiTauLabel>(['VERIFIED', 'HOLD', 'EXPIRED', 'INVALID']);
 const VALID_ASM_IDS = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7'] as const;
@@ -774,7 +754,7 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     if (item.tau === 'VERIFIED' && item.multi_seed_runs < 3) {
       return `asm_invariants[${i}] declarou VERIFIED sem ablação multi-seed (>= 3 seeds).`;
     }
-    if (!isNonPlaceholderSha256Digest(item.evidence_digest)) {
+    if (!isValidCanonicalSha256Digest(item.evidence_digest)) {
       return isPlaceholderSha256Digest(item.evidence_digest)
         ? `asm_invariants[${i}].evidence_digest rejeitado: digest SHA-256 placeholder trivial proibido.`
         : `asm_invariants[${i}].evidence_digest inválido.`;
@@ -786,7 +766,7 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     !VALID_TAU.has(dream.consolidation_tau) ||
     dream.phi_claim_blocked !== true ||
     dream.self_report_blocked !== true ||
-    !isNonPlaceholderSha256Digest(dream.evidence_digest)
+    !isValidCanonicalSha256Digest(dream.evidence_digest)
   ) {
     return dream && isPlaceholderSha256Digest(dream.evidence_digest)
       ? 'cognition.dream_rsi.evidence_digest rejeitado: digest SHA-256 placeholder trivial proibido.'
@@ -817,7 +797,7 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     if (!VALID_GATE_VERDICTS.has(gate.verdict) || gate.fail_closed !== true) {
       return `action_gates[${i}] deve declarar fail_closed=true e veredito fechado.`;
     }
-    if (!isNonPlaceholderSha256Digest(gate.evidence_digest)) {
+    if (!isValidCanonicalSha256Digest(gate.evidence_digest)) {
       return isPlaceholderSha256Digest(gate.evidence_digest)
         ? `action_gates[${i}].evidence_digest rejeitado: digest SHA-256 placeholder trivial proibido.`
         : `action_gates[${i}].evidence_digest inválido.`;
@@ -879,7 +859,7 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     ) {
       return `evaluation.dimensions[${i}] declarou VERIFIED com colapso jagged frontier ou calibração ECE/Brier fora do limiar.`;
     }
-    if (!isNonPlaceholderSha256Digest(dim.evidence_digest)) {
+    if (!isValidCanonicalSha256Digest(dim.evidence_digest)) {
       return isPlaceholderSha256Digest(dim.evidence_digest)
         ? `evaluation.dimensions[${i}].evidence_digest rejeitado: digest SHA-256 placeholder trivial proibido.`
         : `evaluation.dimensions[${i}].evidence_digest inválido.`;
@@ -905,7 +885,7 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     if (inv.tau === 'VERIFIED' && (inv.sorry_count > 0 || inv.wasm_parity !== 'VERIFIED')) {
       return `formal_invariants[${i}] declarou VERIFIED com sorry_count=${inv.sorry_count} ou paridade WASM ausente.`;
     }
-    if (!isNonPlaceholderSha256Digest(inv.proof_digest)) {
+    if (!isValidCanonicalSha256Digest(inv.proof_digest)) {
       return isPlaceholderSha256Digest(inv.proof_digest)
         ? `formal_invariants[${i}].proof_digest rejeitado: digest SHA-256 placeholder trivial proibido.`
         : `formal_invariants[${i}].proof_digest inválido.`;
@@ -928,7 +908,7 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
       typeof m.l10_quarantine !== 'boolean' ||
       typeof m.bn254_proof_verified !== 'boolean' ||
       typeof m.tee_workload_id !== 'string' ||
-      !isNonPlaceholderSha256Digest(m.agievm_replay_digest)
+      !isValidCanonicalSha256Digest(m.agievm_replay_digest)
     ) {
       return m && isPlaceholderSha256Digest(m.agievm_replay_digest)
         ? `governance.model_registry[${i}].agievm_replay_digest rejeitado: digest SHA-256 placeholder trivial proibido.`
@@ -942,7 +922,7 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     }
   }
 
-  if (!isNonPlaceholderSha256Digest(snap.jcs_sha256)) {
+  if (!isValidCanonicalSha256Digest(snap.jcs_sha256)) {
     return isPlaceholderSha256Digest(snap.jcs_sha256)
       ? 'jcs_sha256 rejeitado: digest SHA-256 placeholder trivial proibido.'
       : 'jcs_sha256 em formato inválido (esperado sha256:<64 hex lowercase>).';
@@ -1210,7 +1190,7 @@ export function validateAgiModelPromotion(
     errors.push('Classe de expressividade inválida (permitido: TC0, NC1, Hybrid).');
   }
   const trimmedDigest = input.evidenceDigest.trim();
-  if (!isNonPlaceholderSha256Digest(trimmedDigest)) {
+  if (!isValidCanonicalSha256Digest(trimmedDigest)) {
     errors.push(
       isPlaceholderSha256Digest(trimmedDigest)
         ? 'Digest de evidência SHA-256 placeholder trivial proibido (rejeitado em modo fail-closed).'
