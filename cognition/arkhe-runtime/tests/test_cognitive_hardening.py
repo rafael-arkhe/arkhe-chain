@@ -634,6 +634,84 @@ class CognitiveHardeningTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     planner._rollout_continuation(CRITICAL, 0.8, horizon=2, discount=bad)
 
+    def test_transition_model_rejects_non_finite_and_bool_atomically(self):
+        model = LatentTransitionModel(dim=2, seed=100, lr=0.25)
+        valid_prev = np.array([0.6, 0.8], dtype=float)
+        valid_actual = np.array([0.0, 1.0], dtype=float)
+        valid_embed = np.array([0.5, -0.5], dtype=float)
+
+        t_before = model.T.copy()
+        b_before = model.B.copy()
+
+        bad_vectors: list[object] = [
+            np.array([float("nan"), 0.5], dtype=float),
+            np.array([float("inf"), 0.5], dtype=float),
+            np.array([float("-inf"), 0.5], dtype=float),
+            np.array([True, False], dtype=bool),
+            [True, 0.5],
+        ]
+
+        for bad in bad_vectors:
+            with self.subTest(op="predict_raw_latent", bad=bad):
+                with self.assertRaises(ValueError):
+                    model.predict_raw(bad, action_embedding=valid_embed)  # type: ignore[arg-type]
+
+            with self.subTest(op="predict_latent", bad=bad):
+                with self.assertRaises(ValueError):
+                    model.predict(bad, action_embedding=valid_embed)  # type: ignore[arg-type]
+
+            with self.subTest(op="predict_raw_embed", bad=bad):
+                with self.assertRaises(ValueError):
+                    model.predict_raw(valid_prev, action_embedding=bad)  # type: ignore[arg-type]
+
+            with self.subTest(op="predict_embed", bad=bad):
+                with self.assertRaises(ValueError):
+                    model.predict(valid_prev, action_embedding=bad)  # type: ignore[arg-type]
+
+            with self.subTest(op="learn_previous", bad=bad):
+                with self.assertRaises(ValueError):
+                    model.learn(bad, valid_actual, action_embedding=valid_embed)  # type: ignore[arg-type]
+                self.assertTrue(np.array_equal(model.T, t_before))
+                self.assertTrue(np.array_equal(model.B, b_before))
+
+            with self.subTest(op="learn_actual", bad=bad):
+                with self.assertRaises(ValueError):
+                    model.learn(valid_prev, bad, action_embedding=valid_embed)  # type: ignore[arg-type]
+                self.assertTrue(np.array_equal(model.T, t_before))
+                self.assertTrue(np.array_equal(model.B, b_before))
+
+            with self.subTest(op="learn_embed", bad=bad):
+                with self.assertRaises(ValueError):
+                    model.learn(valid_prev, valid_actual, action_embedding=bad)  # type: ignore[arg-type]
+                self.assertTrue(np.array_equal(model.T, t_before))
+                self.assertTrue(np.array_equal(model.B, b_before))
+
+        # Atomicidade sob overflow em B após T calculável: nem T nem B podem ser parcialmente mutados.
+        overflow_model = LatentTransitionModel(dim=2, seed=100, lr=10.0)
+        overflow_model.B = np.zeros((2, 2), dtype=float)
+        overflow_t_before = overflow_model.T.copy()
+        overflow_b_before = overflow_model.B.copy()
+        huge_embed = np.array([1e308, 1e308], dtype=float)
+        with self.assertRaises(ValueError):
+            overflow_model.learn(valid_prev, valid_actual, action_embedding=huge_embed)
+        self.assertTrue(np.array_equal(overflow_model.T, overflow_t_before))
+        self.assertTrue(np.array_equal(overflow_model.B, overflow_b_before))
+
+        # DisagreementCuriosity também não pode corromper cabeças fast/slow sob NaN/±Inf/bool.
+        curiosity = DisagreementCuriosity(dim=2)
+        fast_t = curiosity.fast.T.copy()
+        fast_b = curiosity.fast.B.copy()
+        slow_t = curiosity.slow.T.copy()
+        slow_b = curiosity.slow.B.copy()
+        for bad in bad_vectors:
+            with self.subTest(op="curiosity_learn_actual", bad=bad):
+                with self.assertRaises(ValueError):
+                    curiosity.learn(valid_prev, bad, action="SCALE_UP_RESOURCES")  # type: ignore[arg-type]
+                self.assertTrue(np.array_equal(curiosity.fast.T, fast_t))
+                self.assertTrue(np.array_equal(curiosity.fast.B, fast_b))
+                self.assertTrue(np.array_equal(curiosity.slow.T, slow_t))
+                self.assertTrue(np.array_equal(curiosity.slow.B, slow_b))
+
 
 if __name__ == "__main__":
     unittest.main()
