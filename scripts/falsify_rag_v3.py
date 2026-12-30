@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 MUTANTS = [
     (
@@ -63,7 +64,7 @@ def run(output: Path) -> dict:
     output.mkdir(parents=True, exist_ok=False)
     root = Path(__file__).resolve().parents[1]
     source = (root / "scripts/arkhe_rag_v3.py").read_text(encoding="utf-8")
-    results = []
+    results: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory() as directory:
         copy = Path(directory)
         (copy / "scripts").mkdir()
@@ -105,7 +106,7 @@ def run(output: Path) -> dict:
         fixture="synthetic",
         source_sha256=hashlib.sha256(source.encode()).hexdigest(),
         total=len(results),
-        detected=sum(item["detected"] for item in results),
+        detected=sum(1 for item in results if item["detected"]),
         results=results,
         limitation="Only these enumerated faults; no automatic generator or general coverage claim.",
     )
