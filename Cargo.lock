@@ -2383,6 +2383,7 @@ dependencies = [
 name = "arkhe-sql"
 version = "0.1.0"
 dependencies = [
+ "arkhe-sql-pool",
  "arkhe-verify-core",
  "async-trait",
  "blake3",
@@ -2424,7 +2425,7 @@ dependencies = [
 name = "arkhe-state"
 version = "0.1.0"
 dependencies = [
- "arkhe-sql",
+ "arkhe-sql-pool",
  "blake3",
  "serde",
  "serde_json",
