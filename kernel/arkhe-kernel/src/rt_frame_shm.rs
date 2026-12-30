@@ -334,7 +334,12 @@ impl RtFrameShm {
         self.producer_ticket.load(Ordering::Acquire)
     }
 
-    /// Enfileira um quadro de forma lock-free retornando o ticket monotônico atribuído (`>= 1`).
+    /// Enfileira um quadro de forma estritamente não-bloqueante (*bounded lock-free*),
+    /// retornando o ticket monotônico atribuído (`>= 1`).
+    ///
+    /// Quando o ring-buffer estiver saturado (`RT_FRAME_SHM_SLOT_COUNT` slots pendentes
+    /// ainda não drenados), retorna imediatamente `Err(RtFrameShmError::Full { capacity: RT_FRAME_SHM_SLOT_COUNT })`
+    /// sem avançar `producer_ticket`.
     pub fn enqueue_lock_free(
         &self,
         kind: RtFrameKind,
@@ -364,8 +369,14 @@ impl RtFrameShm {
         Ok(ticket)
     }
 
-    /// Drena todos os quadros prontos em ordem contígua de ticket para o lote do líder.
-    pub fn drain_ready_into(&self, out: &mut Vec<RtFrameRecord>, max_items: usize) -> u64 {
+    /// Drena todos os quadros prontos em ordem contígua de ticket para o lote do líder,
+    /// falhando fechado (`Err(RtFrameShmError::Corrupted(_))`) caso algum slot contenha
+    /// discriminante `RtFrameKind` inválido.
+    pub fn drain_ready_into(
+        &self,
+        out: &mut Vec<RtFrameRecord>,
+        max_items: usize,
+    ) -> Result<u64, RtFrameShmError> {
         let mut next_pos = self.consumer_ticket.load(Ordering::Relaxed);
         let limit = max_items.min(RT_FRAME_SHM_SLOT_COUNT);
 
@@ -407,7 +418,7 @@ impl RtFrameShm {
         }
 
         self.consumer_ticket.store(next_pos, Ordering::Release);
-        next_pos
+        Ok(next_pos)
     }
 
     /// Publica o avanço do último ticket durável (`completed_ticket`) para liberar seguidores.

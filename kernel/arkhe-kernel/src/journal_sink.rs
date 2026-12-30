@@ -359,7 +359,9 @@ fn drain_ring_into_pending(
     target_disk_batch: Option<&mut PendingDiskWrites>,
 ) -> Result<usize, String> {
     ring_buf.clear();
-    let last_ticket = ring.drain_ready_into(ring_buf, RING_DRAIN_BATCH_LIMIT);
+    let last_ticket = ring
+        .drain_ready_into(ring_buf, RING_DRAIN_BATCH_LIMIT)
+        .map_err(|e| format!("falha ao drenar quadros RT do RtFrameShm: {e}"))?;
     if ring_buf.is_empty() {
         return Ok(0);
     }
