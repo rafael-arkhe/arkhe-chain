@@ -210,10 +210,10 @@ jobs:
       - name: Run PRESTO statistical validation consumer suite (stdlib-only, -O)
         run: PYTHONPATH=python python -O -m pytest -v python/reality_compiler/tests/test_presto_stat_validation_consumer.py
 
-      - name: Run ActionGate -> Reality Compiler consumer test without cryptography
+      - name: Run ActionGate -> Reality Compiler consumer test without cryptography or numpy
         run: PYTHONPATH=cognition/arkhe-runtime:python pytest -v cognition/arkhe-runtime/tests/test_reality_adapter_consumer.py
 
-      - name: Verify Reality Compiler CLI fail-closed readiness and export-evidence
+      - name: Verify Reality Compiler CLI fail-closed readiness, collect-evidence and export-evidence
         run: |
           set -euo pipefail
           PYTHONPATH=python python -m reality_compiler.service_cli readiness --json > /tmp/rc-readiness.json
@@ -226,6 +226,9 @@ jobs:
             exit 1
           fi
           PYTHONPATH=python python -m reality_compiler.service_cli export-evidence --output /tmp/rc-gate-evidence.json
+          PYTHONPATH=python python -m reality_compiler.service_cli collect-evidence --seed 42 --output /tmp/rc-bundle.json
+          PYTHONPATH=python python -m reality_compiler.service_cli readiness --json --evidence /tmp/rc-bundle.json > /tmp/rc-readiness-bundle.json
+          PYTHONPATH=python python -m reality_compiler.service_cli export-evidence --run-suite --seed 42 --output /tmp/rc-gate-evidence-suite.json
           python - <<'PY'
           import json
           from pathlib import Path
@@ -233,6 +236,9 @@ jobs:
           readiness = json.loads(Path("/tmp/rc-readiness.json").read_text(encoding="utf-8"))
           strict_readiness = json.loads(Path("/tmp/rc-readiness-strict.json").read_text(encoding="utf-8"))
           evidence = json.loads(Path("/tmp/rc-gate-evidence.json").read_text(encoding="utf-8"))
+          bundle = json.loads(Path("/tmp/rc-bundle.json").read_text(encoding="utf-8"))
+          readiness_bundle = json.loads(Path("/tmp/rc-readiness-bundle.json").read_text(encoding="utf-8"))
+          evidence_suite = json.loads(Path("/tmp/rc-gate-evidence-suite.json").read_text(encoding="utf-8"))
 
           if readiness.get("total_criteria") != 25:
               raise SystemExit(f"total_criteria inesperado: {readiness.get('total_criteria')}")
@@ -246,7 +252,59 @@ jobs:
               raise SystemExit("export-evidence incompleto (subsystems/invariants)")
           if len(evidence.get("tests", {})) != 16 or len(evidence.get("acceptance_criteria", {})) != 25:
               raise SystemExit("export-evidence incompleto (tests/acceptance_criteria)")
-          print("ok: CLI service_cli readiness --json (--strict fail-closed) e export-evidence validados.")
+
+          if len(str(bundle.get("bundle_digest_sha256", ""))) != 64:
+              raise SystemExit("collect-evidence sem bundle_digest_sha256 válido")
+          if len(bundle.get("test_executions", [])) != 16:
+              raise SystemExit(
+                  f"collect-evidence retornou quantidade inesperada de test_executions: "
+                  f"{len(bundle.get('test_executions', []))}"
+              )
+
+          if readiness_bundle.get("tested_criteria_count") != 25:
+              raise SystemExit(
+                  f"readiness --evidence esperado 25/25 TESTED, obtido: "
+                  f"{readiness_bundle.get('tested_criteria_count')}"
+              )
+          if readiness_bundle.get("verdict") != "FREEZE_NOT_AUTHORIZED":
+              raise SystemExit(
+                  f"verdict inesperado após collect-evidence sem revisão externa: "
+                  f"{readiness_bundle.get('verdict')}"
+              )
+
+          if evidence_suite.get("schema_version") != "arkhe-reality-compiler-gate/v1":
+              raise SystemExit(
+                  f"schema_version inesperado em export-evidence --run-suite: "
+                  f"{evidence_suite.get('schema_version')}"
+              )
+          suite_invariants = evidence_suite.get("invariants", {})
+          suite_tests = evidence_suite.get("tests", {})
+          suite_criteria = evidence_suite.get("acceptance_criteria", {})
+          tested_invariants = sum(
+              1 for item in suite_invariants.values() if isinstance(item, dict) and item.get("status") == "TESTED"
+          )
+          tested_tests = sum(1 for status in suite_tests.values() if status == "TESTED")
+          tested_criteria = sum(1 for status in suite_criteria.values() if status == "TESTED")
+          if len(suite_invariants) != 16 or tested_invariants != 16:
+              raise SystemExit(
+                  f"export-evidence --run-suite esperado 16/16 invariantes TESTED, obtido: "
+                  f"{tested_invariants}/{len(suite_invariants)}"
+              )
+          if len(suite_tests) != 16 or tested_tests != 16:
+              raise SystemExit(
+                  f"export-evidence --run-suite esperado 16/16 testes TESTED, obtido: "
+                  f"{tested_tests}/{len(suite_tests)}"
+              )
+          if len(suite_criteria) != 25 or tested_criteria != 25:
+              raise SystemExit(
+                  f"export-evidence --run-suite esperado 25/25 critérios TESTED, obtido: "
+                  f"{tested_criteria}/{len(suite_criteria)}"
+              )
+          print(
+              "ok: CLI service_cli readiness (--strict/--evidence), collect-evidence e "
+              "export-evidence (--run-suite: 16/16 invariantes e 25/25 critérios TESTED, "
+              "verdict=FREEZE_NOT_AUTHORIZED) validados."
+          )
           PY
 
   tem-entanglement-tomography-verifier:
