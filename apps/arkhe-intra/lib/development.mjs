@@ -1192,7 +1192,7 @@ export function usfRepositorySnapshot(user, rootDir = undefined, options = {}) {
   }
   let rawRegistry;
   try {
-    rawRegistry = JSON.parse(fs.readFileSync(registryPath, 'utf8'));
+    rawRegistry = parseStrictUsfJson(fs.readFileSync(registryPath));
   } catch {
     throw usfFault(503, 'USF_SNAPSHOT_UNAVAILABLE', 'JSON inválido em schemas/usf/registry.json.');
   }
@@ -1251,7 +1251,7 @@ export function usfRepositorySnapshot(user, rootDir = undefined, options = {}) {
   }
   let profile;
   try {
-    profile = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
+    profile = parseStrictUsfJson(fs.readFileSync(profilePath));
   } catch {
     throw usfFault(503, 'USF_SNAPSHOT_UNAVAILABLE', 'JSON inválido no perfil normativo RC4.');
   }

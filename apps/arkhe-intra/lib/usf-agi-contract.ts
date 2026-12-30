@@ -411,10 +411,13 @@ export function defaultUsfAgiNormativeGates(): UsfAgiNormativeGates {
 }
 
 /**
- * Parser JSON estrito que rejeita chaves duplicadas e conteúdo excedente.
+ * Parser JSON estrito que rejeita chaves duplicadas (com normalização Unicode NFC),
+ * caracteres de controle não escapados e conteúdo excedente.
  */
 export function parseStrictUsfAgiJson(raw: string | Uint8Array): unknown {
-  const text = typeof raw === 'string' ? raw : new TextDecoder('utf-8', { fatal: true }).decode(raw);
+  const text = (
+    typeof raw === 'string' ? raw : new TextDecoder('utf-8', { fatal: true }).decode(raw)
+  ).normalize('NFC');
   const len = text.length;
   let pos = 0;
 
@@ -434,10 +437,14 @@ export function parseStrictUsfAgiJson(raw: string | Uint8Array): unknown {
       const ch = text[pos];
       if (ch === '\\') {
         pos += 2;
+        if (pos > len) throw new Error('Escape JSON incompleto.');
       } else if (ch === '"') {
         pos += 1;
-        return JSON.parse(text.slice(start, pos)) as string;
+        return (JSON.parse(text.slice(start, pos)) as string).normalize('NFC');
       } else {
+        if (ch.charCodeAt(0) < 0x20) {
+          throw new Error('Caractere de controle não escapado em string JSON.');
+        }
         pos += 1;
       }
     }
