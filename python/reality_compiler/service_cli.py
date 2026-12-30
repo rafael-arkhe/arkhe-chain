@@ -1752,12 +1752,65 @@ class CanonicalBehavioralEvidenceCollector:
             ),
             "RC-T007:non_falsifiable_hypothesis",
         )
+        diff_engine_t007 = comp_mod.DifferentiablePhysicsDiscoveryEngine()
+        bio_probe_t007 = comp_mod.CounterfactualInterventionProbe(
+            probe_id=f"probe-t007-{seed}",
+            intervention_variable="size",
+            frozen_value=0.01,
+            duration_s=10.0,
+            steps=10,
+        )
+        bio_mech_model_t007 = comp_mod.DifferentiablePhysicsModelSpec(
+            model_id=f"physarum-t007-{seed}",
+            model_class=comp_mod.MODEL_CLASS_MECHANISTIC_DIFFERENTIABLE,
+            specimen_type="physarum_polycephalum",
+            differentiable_parameters=(
+                ("mass", 2.0e-4),
+                ("stiffness", 0.35),
+                ("size", 0.01),
+                ("connectivity", 0.90),
+            ),
+            growth_rate_m_s=0.002,
+            motility_velocity_m_s=0.0,
+            parameter_uncertainties=(("size", 1.0e-4),),
+            falsification_criteria=("do(size=const) reduz deslocamento em > 75%",),
+        )
+        bio_attr_t007 = diff_engine_t007.freeze_size_intervention(
+            bio_mech_model_t007, bio_probe_t007
+        )
+        pixel_only_model_t007 = comp_mod.DifferentiablePhysicsModelSpec(
+            model_id=f"pixel-only-t007-{seed}",
+            model_class=comp_mod.MODEL_CLASS_PIXEL_ONLY_PREDICTOR,
+            specimen_type="physarum_polycephalum",
+            differentiable_parameters=(
+                ("mass", 2.0e-4),
+                ("stiffness", 0.35),
+                ("size", 0.01),
+                ("connectivity", 0.90),
+            ),
+            growth_rate_m_s=0.002,
+            falsification_criteria=("MSE em pixels < 0.01",),
+        )
+        neg_t007_pixel = _assert_probe_rejects(
+            comp_mod.PixelOnlyMechanismAmbiguityError,
+            lambda: diff_engine_t007.promote_causal_hypothesis(
+                pixel_only_model_t007, bio_probe_t007
+            ),
+            "RC-T007:pixel_only_mechanism_ambiguity",
+        )
         _record(
             "RC-T007",
             "RC-I07",
-            (f"RC-T007:positive:competing_preserved={len(hyp_gen_t007.list_hypotheses())}",),
-            (neg_t007,),
-            {"competing_count": len(hyp_gen_t007.list_hypotheses()), "evaluated": len(evals_t007)},
+            (
+                f"RC-T007:positive:competing_preserved={len(hyp_gen_t007.list_hypotheses())}",
+                f"RC-T007:positive:differentiable_physics={bio_attr_t007.attributed_mechanism}",
+            ),
+            (neg_t007, neg_t007_pixel),
+            {
+                "competing_count": len(hyp_gen_t007.list_hypotheses()),
+                "evaluated": len(evals_t007),
+                "differentiable_physics_receipt": bio_attr_t007.receipt_sha256,
+            },
         )
 
         # RC-T008 / RC-I08: Holdout Isolation
@@ -1954,12 +2007,54 @@ class CanonicalBehavioralEvidenceCollector:
             lambda: shacl_val.validate_node(leaked_node_t013, active_phys),
             "RC-T013:cross_extension_symbol_leak",
         )
+        active_bio = frozenset({ir_mod.RealityExtension.CORE, ir_mod.RealityExtension.BIOLOGICAL})
+        bio_state_t013 = ir_mod.MorphologicalPlasticityState(
+            mass_kg=1.2e-4,
+            stiffness_n_m=0.45,
+            size_m=0.015,
+            connectivity_index=0.82,
+            mechanism_mode="GROWTH",
+            mass_uncertainty_kg=1.0e-6,
+            stiffness_uncertainty_n_m=0.02,
+            size_uncertainty_m=2.0e-4,
+            connectivity_uncertainty=0.01,
+        )
+        bio_node_t013 = parser_t001.parse_node(
+            node_id="bio-plasticity-t013",
+            category=ir_mod.EpistemicCategory.MODEL,
+            maturity=ir_mod.EpistemicMaturity.IMPLEMENTED,
+            extension=ir_mod.RealityExtension.BIOLOGICAL,
+            symbol_type="MorphologicalPlasticityState",
+            payload=bio_state_t013.to_payload(),
+            origin=ir_mod.DataOrigin.THEORETICAL,
+        )
+        shacl_bio_ok = shacl_val.validate_node(bio_node_t013, active_bio)
+        leaked_bio_node_t013 = parser_t001.parse_node(
+            node_id="bio-leak-t013",
+            category=ir_mod.EpistemicCategory.MODEL,
+            maturity=ir_mod.EpistemicMaturity.IMPLEMENTED,
+            extension=ir_mod.RealityExtension.PHYSICAL,
+            symbol_type="MorphologicalPlasticityState",
+            payload=bio_state_t013.to_payload(),
+            origin=ir_mod.DataOrigin.THEORETICAL,
+        )
+        neg_t013_bio_leak = _assert_probe_rejects(
+            ir_mod.OntologyValidationError,
+            lambda: shacl_val.validate_node(leaked_bio_node_t013, active_phys),
+            "RC-T013:biological_plasticity_cross_extension_leak",
+        )
         _record(
             "RC-T013",
             "RC-I13",
-            (f"RC-T013:positive:shacl_conforms={shacl_ok.conforms}",),
-            (neg_t013,),
-            {"conforms": shacl_ok.conforms},
+            (
+                f"RC-T013:positive:shacl_conforms={shacl_ok.conforms}",
+                f"RC-T013:positive:biological_plasticity_conforms={shacl_bio_ok.conforms}",
+            ),
+            (neg_t013, neg_t013_bio_leak),
+            {
+                "conforms": shacl_ok.conforms,
+                "biological_plasticity_conforms": shacl_bio_ok.conforms,
+            },
         )
 
         # RC-T014 / RC-I14: Explicit Approximation
