@@ -6,6 +6,7 @@ on:
       - 'apps/**'
       - 'plugins/paybox/**'
       - 'packages/**'
+      - 'p2p/packages/**'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
@@ -17,6 +18,7 @@ on:
       - 'apps/**'
       - 'plugins/paybox/**'
       - 'packages/**'
+      - 'p2p/packages/**'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
@@ -327,3 +329,21 @@ jobs:
       node_version: "24"
       install_command: pnpm install --frozen-lockfile --filter arkhe-creator-paybox...
       typecheck_command: pnpm --filter arkhe-creator-paybox typecheck
+
+  omninode-client-js-typecheck:
+    name: TypeScript Typecheck (p2p/packages/omninode-client-js)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
+    with:
+      working_directory: p2p/packages/omninode-client-js
+      package_manager: npm
+      node_version: "24"
+      typecheck_command: npm run typecheck
+
+  p2p-browser-sdk-typecheck:
+    name: TypeScript Typecheck (p2p/packages/p2p-browser-sdk)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
+    with:
+      working_directory: p2p/packages/p2p-browser-sdk
+      package_manager: npm
+      node_version: "24"
+      typecheck_command: npm run typecheck
