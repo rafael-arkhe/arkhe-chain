@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import concurrent.futures
 import json
 import os
@@ -329,6 +330,107 @@ def test_doctor_contract_schema_category_and_cli_flags() -> None:
         assert item["category"] in dev_doctor.CHECK_CATEGORIES
 
 
+_AST_SCAN_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "node_modules",
+        "target",
+        "__pycache__",
+        "dist",
+        "build",
+        ".ruff_cache",
+        ".mypy_cache",
+        ".pytest_cache",
+    }
+)
+
+
+def _collect_repo_python_modules(repo_root: Path) -> set[str]:
+    """Coleta nomes de módulos e pacotes Python internos do repositório."""
+    modules: set[str] = {
+        p.name for p in repo_root.iterdir() if p.is_dir() and not p.name.startswith(".")
+    }
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = [d for d in dirnames if d not in _AST_SCAN_SKIP_DIRS]
+        current_dir = Path(dirpath)
+        if (current_dir / "__init__.py").is_file():
+            modules.add(current_dir.name)
+        for filename in filenames:
+            if filename.endswith(".py"):
+                modules.add(filename[:-3])
+    return modules
+
+
+def _is_testcase_base(base: ast.expr, testcase_names: set[str]) -> bool:
+    if isinstance(base, ast.Name):
+        return base.id in testcase_names
+    if isinstance(base, ast.Attribute):
+        return base.attr in testcase_names
+    return False
+
+
+def _is_overload_or_setter(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in func.decorator_list:
+        if isinstance(dec, ast.Name) and dec.id == "overload":
+            return True
+        if isinstance(dec, ast.Attribute) and dec.attr in {"overload", "setter", "deleter"}:
+            return True
+    return False
+
+
+def _audit_scripts_tests_ast(tests_dir: Path, repo_root: Path) -> list[str]:
+    """Audita `scripts/tests/test_*.py` via AST contra imports third-party top-level e métodos duplicados."""
+    allowed_top_level = (
+        set(sys.stdlib_module_names)
+        | set(sys.builtin_module_names)
+        | {"__future__"}
+        | _collect_repo_python_modules(repo_root)
+    )
+    failures: list[str] = []
+
+    for test_file in sorted(tests_dir.glob("test_*.py")):
+        source = test_file.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(test_file))
+        testcase_names = {"TestCase"}
+
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root_mod = alias.name.split(".", 1)[0]
+                    if root_mod not in allowed_top_level:
+                        failures.append(
+                            f"{test_file.name}:{node.lineno}: import third-party top-level obrigatório "
+                            f"`{alias.name}` (use fallback opcional em try/except ou stdlib pura)"
+                        )
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0 and node.module:
+                    root_mod = node.module.split(".", 1)[0]
+                    if root_mod not in allowed_top_level:
+                        failures.append(
+                            f"{test_file.name}:{node.lineno}: import third-party top-level obrigatório "
+                            f"`from {node.module} import ...` (use fallback opcional em try/except ou stdlib pura)"
+                        )
+            elif isinstance(node, ast.ClassDef) and any(
+                _is_testcase_base(base, testcase_names) for base in node.bases
+            ):
+                testcase_names.add(node.name)
+                seen_methods: dict[str, int] = {}
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        if _is_overload_or_setter(item):
+                            continue
+                        if item.name in seen_methods:
+                            failures.append(
+                                f"{test_file.name}:{item.lineno}: método duplicado "
+                                f"`{node.name}.{item.name}` (primeira definição na linha {seen_methods[item.name]})"
+                            )
+                        else:
+                            seen_methods[item.name] = item.lineno
+
+    return failures
+
+
 def _discover_module_isolated(tests_dir: Path, test_file: Path, env: dict[str, str]) -> str | None:
     """Executa `unittest.TestLoader().discover` em subprocesso isolado sem `scripts/` em `sys.path`."""
     probe = (
@@ -377,7 +479,7 @@ def test_scripts_tests_discoverable_with_stdlib_unittest() -> None:
     assert test_files, f"Nenhum arquivo de teste encontrado em {tests_dir}"
 
     clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    failed: list[str] = []
+    failed: list[str] = _audit_scripts_tests_ast(tests_dir, REPO_ROOT)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         results = executor.map(
