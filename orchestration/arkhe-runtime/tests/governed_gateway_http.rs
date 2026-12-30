@@ -707,12 +707,15 @@ async fn http_gateway_enforces_trust_registry_v2_revocation_epoch_and_snapshot_t
     };
 
     // 0. Modo produção sem snapshot_ttl_seconds > 0 falha fechado na montagem.
+    let worm: Arc<dyn arkhe_core::evidence::EvidenceReader> =
+        Arc::new(arkhe_wormgraph::WormGraph::new());
     let dir_no_ttl = TestTempDir::new("v2-no-ttl");
     let cfg_no_ttl = write_mount(dir_no_ttl.path(), &base_anchors());
     assert!(
         build_mounted_router_with_options(
             &cfg_no_ttl,
             None,
+            Arc::clone(&worm),
             TrustStoreLoadOptions::production(now)
         )
         .is_err(),
@@ -730,10 +733,11 @@ async fn http_gateway_enforces_trust_registry_v2_revocation_epoch_and_snapshot_t
     };
     let mount_stale = write_mount(dir_stale.path(), &stale_cfg);
     assert!(
-        build_mounted_router_with_options(&mount_stale, None, prod_opts).is_err(),
+        build_mounted_router_with_options(&mount_stale, None, Arc::clone(&worm), prod_opts)
+            .is_err(),
         "gateway em modo produção deve rejeitar revocation_epoch = 1 < min_revocation_epoch = 2"
     );
-    let (_state_stale, app_stale) = build_mounted_router(&mount_stale, None)
+    let (_state_stale, app_stale) = build_mounted_router(&mount_stale, None, Arc::clone(&worm))
         .expect("compat mount carrega TrustStore com metadados propagados");
     let (bundle_a, cand_a) = build_live_bundle(0x11);
     let (status_a, body_a) = post_json(
@@ -764,11 +768,13 @@ async fn http_gateway_enforces_trust_registry_v2_revocation_epoch_and_snapshot_t
     };
     let mount_expired = write_mount(dir_expired.path(), &expired_cfg);
     assert!(
-        build_mounted_router_with_options(&mount_expired, None, prod_opts).is_err(),
+        build_mounted_router_with_options(&mount_expired, None, Arc::clone(&worm), prod_opts)
+            .is_err(),
         "gateway em modo produção deve rejeitar snapshot expirado além do TTL"
     );
-    let (_state_expired, app_expired) = build_mounted_router(&mount_expired, None)
-        .expect("compat mount carrega TrustStore expirado para validação na ativação");
+    let (_state_expired, app_expired) =
+        build_mounted_router(&mount_expired, None, Arc::clone(&worm))
+            .expect("compat mount carrega TrustStore expirado para validação na ativação");
     let (bundle_b, cand_b) = build_live_bundle(0x12);
     let (status_b, body_b) = post_json(
         &app_expired,
@@ -798,7 +804,7 @@ async fn http_gateway_enforces_trust_registry_v2_revocation_epoch_and_snapshot_t
     };
     let mount_fresh = write_mount(dir_fresh.path(), &fresh_cfg);
     let (_state_fresh, app_fresh) =
-        build_mounted_router_with_options(&mount_fresh, None, prod_opts)
+        build_mounted_router_with_options(&mount_fresh, None, worm, prod_opts)
             .expect("gateway em modo produção deve aceitar snapshot fresco na época >= 2");
     let (bundle_c, cand_c) = build_live_bundle(0x13);
     let (status_c, body_c) = post_json(
@@ -1095,4 +1101,145 @@ async fn governed_execute_requires_causal_parents_and_propagates_to_evidence_env
     assert_eq!(direct_env.causal_parents, vec![parent_a, parent_b]);
 
     state.shutdown().await;
+}
+
+#[tokio::test]
+async fn governed_execute_fails_closed_when_evidence_reader_unconfigured() {
+    use arkhe_warden::{
+        serve_unix_socket as serve_warden_unix_socket, InitialWardenMode, UnixSocketWardenClient,
+        WardenEngine, WardenPeerPolicy,
+    };
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+    use tokio::sync::watch;
+
+    let dir = TestTempDir::new("evidence-reader-unconfigured");
+
+    // Sobe daemon real `arkhe-warden` em modo Open para atravessar W1 e alcançar a guarda
+    // de `evidence_reader` na verificação causal.
+    #[cfg(target_os = "linux")]
+    let uid: u32 = {
+        let status = std::fs::read_to_string("/proc/self/status").expect("ler /proc/self/status");
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .and_then(|rest| rest.split_whitespace().nth(1))
+            .and_then(|eff| eff.parse::<u32>().ok())
+            .expect("UID efetivo não encontrado")
+    };
+    #[cfg(not(target_os = "linux"))]
+    let uid: u32 = 1000;
+
+    let warden_db = dir.path().join("warden.sqlite");
+    let warden_sock = dir.path().join("warden.sock");
+    let warden_policy = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
+    let warden_engine = Arc::new(
+        WardenEngine::open_with_mode(&warden_db, warden_policy, InitialWardenMode::Open).unwrap(),
+    );
+    let (warden_tx, warden_rx) = watch::channel(false);
+    let warden_sock_clone = warden_sock.clone();
+    let warden_task = tokio::spawn(async move {
+        serve_warden_unix_socket(&warden_sock_clone, warden_engine, warden_rx).await
+    });
+    for _ in 0..100 {
+        if warden_sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        warden_sock.exists(),
+        "socket Unix do Warden não ficou disponível"
+    );
+    let warden_client = Arc::new(UnixSocketWardenClient::new(
+        warden_sock,
+        Duration::from_secs(2),
+    ));
+
+    // Monta `GovernedGatewayState` COM Warden e SEM `with_evidence_reader`.
+    let effect_calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_effect = Arc::clone(&effect_calls);
+    let store = SqliteActivationStore::open(&dir.path().join("activation.sqlite"), BUSY_TIMEOUT_MS)
+        .unwrap();
+    let state = Arc::new(
+        GovernedGatewayState::new(
+            store,
+            TOKEN,
+            ACTOR,
+            trust_store(POLICY_KEY_ID, &policy_signer()),
+            trust_store(REVIEWER_KEY_ID, &reviewer_signer()),
+            RECEIPT_KEY_ID,
+            receipt_signer(),
+            CHECKPOINT_KEY_ID,
+            checkpoint_signer(),
+            Arc::new(|| NOW),
+            Arc::new(move |_intent, _input| {
+                calls_for_effect.fetch_add(1, Ordering::SeqCst);
+                Ok(b"SHOULD-NOT-RUN".to_vec())
+            }),
+        )
+        .with_warden(warden_client),
+    );
+    let app = router(Arc::clone(&state));
+
+    let (bundle, cand) = build_policy_bundle(
+        1,
+        0x91,
+        None,
+        vec![WorkIntentType::DraftDocument],
+        vec![],
+        EXPIRES_AT,
+    );
+    let (act_status, act_body) = post_json(
+        &app,
+        "/v1/policies/activate",
+        Some(TOKEN),
+        &ActivatePolicyRequest {
+            bundle,
+            candidate_bytes_hex: hex::encode(&cand),
+        },
+    )
+    .await;
+    assert_eq!(act_status, StatusCode::OK, "ativação falhou: {act_body}");
+
+    // Envia `context_refs_hex` não-vazio sem `evidence_reader` configurado -> 503 EVIDENCE_STORE_UNAVAILABLE + 0 efeitos.
+    let (status, body) = post_json(
+        &app,
+        "/v1/governed/execute",
+        Some(TOKEN),
+        &GovernedExecuteRequest {
+            policy_id: POLICY_ID.into(),
+            intent_type: WorkIntentType::DraftDocument,
+            target_hex: target_hex(),
+            request_key: "req-no-evidence-reader".into(),
+            claimed_created_at: NOW,
+            action_input_hex: hex::encode(b"payload-without-reader"),
+            context_refs_hex: vec![format!("blake3:{}", "11".repeat(32))],
+            approval: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "sem evidence_reader deve falhar fechado com 503 SERVICE_UNAVAILABLE: {body}"
+    );
+    assert_eq!(body["code"], "EVIDENCE_STORE_UNAVAILABLE");
+    assert_eq!(body["decision"], "DENIED");
+    assert!(
+        body["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("FAIL_CLOSED"),
+        "reason deve conter FAIL_CLOSED: {body}"
+    );
+    assert_eq!(
+        effect_calls.load(Ordering::SeqCst),
+        0,
+        "nenhum efeito externo pode executar sem evidence_reader configurado"
+    );
+
+    state.shutdown().await;
+    let _ = warden_tx.send(true);
+    warden_task.await.unwrap().unwrap();
 }
