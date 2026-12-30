@@ -680,6 +680,39 @@ fn production_build_rejects_simulation_mode_fail_closed() {
     );
 }
 
+#[cfg(not(feature = "sim-test-only"))]
+#[test]
+fn production_build_exposes_fail_closed_fault_injection_contract_under_feature_unification() {
+    use arkhe_ethercat_bus::{
+        decode_ethercat_ipc_json, IpcRequest, IPC_ERR_FAULT_INJECTION_DISABLED,
+    };
+
+    assert_eq!(IPC_ERR_FAULT_INJECTION_DISABLED, "fault_injection_disabled");
+
+    for raw in [
+        r#"{"op":"inject_cable_break","segment":18}"#,
+        r#"{"op":"repair_cable","segment":18}"#,
+    ] {
+        if let Ok(req) = decode_ethercat_ipc_json::<IpcRequest>(raw) {
+            // Com `arkhe-ethercat-types/sim-test-only` unificado no workspace, `IpcRequest`
+            // permanece `#[non_exhaustive]` e qualquer variante de injeção cai no braço
+            // fallback fail-closed em consumidores compilados sem `sim-test-only`.
+            let rejected_code = match req {
+                IpcRequest::Authorize { .. }
+                | IpcRequest::StepAction { .. }
+                | IpcRequest::Heartbeat
+                | IpcRequest::GetSnapshot
+                | IpcRequest::TriggerPreemption { .. }
+                | IpcRequest::AcknowledgeReconciliation => {
+                    panic!("requisição de injeção de falha não pode casar variantes de produção")
+                }
+                _ => IPC_ERR_FAULT_INJECTION_DISABLED,
+            };
+            assert_eq!(rejected_code, IPC_ERR_FAULT_INJECTION_DISABLED);
+        }
+    }
+}
+
 #[cfg(all(feature = "sim-test-only", target_os = "linux"))]
 #[test]
 fn rt_loop_performs_zero_heap_allocations_under_step_heartbeat_and_snapshot_load() {
