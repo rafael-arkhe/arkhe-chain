@@ -27,13 +27,19 @@ from reality_compiler.ir_contracts import (
     SYNTHETIC_ORIGINS,
     CalibrationMetadata,
     DataOrigin,
+    DimensionalMismatchError,
     DimensionVector,
     EpistemicCategory,
+    EpistemicLaunderingError,
     EpistemicMaturity,
     EpistemicNode,
+    EpistemicParser,
     MeasurementQuantity,
+    OntologyRegistry,
+    OntologyValidationError,
     RawObservationRecord,
     RealityExtension,
+    ShaclShapeValidator,
     canonicalize_jcs,
     sha256_jcs_digest,
 )
@@ -462,6 +468,408 @@ class EmwThzPcmAistValidatorProtocol(Protocol):
     ) -> EnvelopeComparisonResult: ...
 
 
+# ---------------------------------------------------------------------------
+# Implementação fail-closed do validador e mapeador `emw_thz_pcm_aist`
+# ---------------------------------------------------------------------------
+
+_NON_EMPIRICAL_METADATA_TOKENS: frozenset[str] = frozenset(
+    {
+        "simulation",
+        "simulated",
+        "synthetic",
+        "theoretical",
+        "mock",
+        "generated",
+    }
+)
+
+
+def _metadata_contains_non_empirical_marker(metadata: Mapping[str, Any]) -> bool:
+    if metadata.get("is_synthetic") is True or metadata.get("synthetic") is True:
+        return True
+    raw_origin = metadata.get("origin")
+    if isinstance(raw_origin, DataOrigin):
+        return raw_origin in FORBIDDEN_EXPERIMENTAL_EVIDENCE_ORIGINS
+    if isinstance(raw_origin, str) and raw_origin.strip().lower() in _NON_EMPIRICAL_METADATA_TOKENS:
+        return True
+    return False
+
+
+class EmwThzPcmAistValidator:
+    """Validador fail-closed e mapeador do perfil ``emw_thz_pcm_aist``.
+
+    Impede epistemic laundering bloqueando ``DataOrigin.SIMULATION``,
+    ``DataOrigin.THEORETICAL`` (e qualquer origem fora de ``{EXPERIMENT, SENSOR}``),
+    ``FORBIDDEN_PROMOTION_SOURCES`` e falsificação de origem no backend ``CST_FEM``
+    em qualquer promoção para ``EpistemicCategory.EVIDENCE`` experimental.
+    """
+
+    def __init__(
+        self,
+        *,
+        parser: EpistemicParser | None = None,
+        registry: OntologyRegistry | None = None,
+    ) -> None:
+        self._parser = parser if parser is not None else EpistemicParser()
+        self._registry = registry if registry is not None else OntologyRegistry(load_defaults=True)
+        self._shacl = ShaclShapeValidator(self._registry)
+
+    def resolve_mapping_rule(
+        self,
+        artifact: EmwThzPcmAistArtifact,
+    ) -> PhysicalMeasurementMappingRule:
+        """Resolve fail-closed a regra de mapeamento para ``PhysicalMeasurement`` + ``DataOrigin``."""
+        if not isinstance(artifact, EmwThzPcmAistArtifact):
+            raise OntologyValidationError(
+                f"Artefato inválido para perfil {EMW_THZ_PCM_AIST_PROFILE_ID!r}: "
+                f"{type(artifact).__name__}."
+            )
+        if artifact.profile_id != EMW_THZ_PCM_AIST_PROFILE_ID:
+            raise OntologyValidationError(
+                f"profile_id incompatível: esperado {EMW_THZ_PCM_AIST_PROFILE_ID!r}, "
+                f"recebido {artifact.profile_id!r}."
+            )
+        allowed_origins = BACKEND_ALLOWED_ORIGINS.get(artifact.backend, frozenset())
+        if artifact.origin not in allowed_origins:
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: backend {artifact.backend.value!r} não pode "
+                f"declarar DataOrigin={artifact.origin.value!r} no artefato "
+                f"{artifact.artifact_id!r}."
+            )
+        rule = PHYSICAL_MEASUREMENT_MAPPING_RULES.get((artifact.backend, artifact.origin))
+        if rule is None:
+            raise EpistemicLaunderingError(
+                f"Regra de mapeamento inexistente para ({artifact.backend.value!r}, "
+                f"{artifact.origin.value!r}) no artefato {artifact.artifact_id!r}."
+            )
+        return rule
+
+    def validate_artifact(
+        self,
+        artifact: EmwThzPcmAistArtifact,
+    ) -> PhysicalMeasurementMappingRule:
+        """Valida fail-closed proveniência, categoria epistêmica e integridade de metadados."""
+        rule = self.resolve_mapping_rule(artifact)
+
+        if (
+            artifact.epistemic_category in PROTECTED_EMPIRICAL_CATEGORIES
+            and artifact.origin in FORBIDDEN_EXPERIMENTAL_EVIDENCE_ORIGINS
+        ):
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: origem {artifact.origin.value!r} não pode ser "
+                f"rotulada como {artifact.epistemic_category.value} no artefato "
+                f"{artifact.artifact_id!r}."
+            )
+
+        if artifact.epistemic_category not in rule.allowed_categories:
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: categoria {artifact.epistemic_category.value} "
+                f"não permitida para ({artifact.backend.value!r}, {artifact.origin.value!r}) "
+                f"no artefato {artifact.artifact_id!r}."
+            )
+
+        parsed_meta = artifact.parsed_metadata()
+        if (
+            artifact.origin in ALLOWED_EXPERIMENTAL_EVIDENCE_ORIGINS
+            or artifact.epistemic_category in PROTECTED_EMPIRICAL_CATEGORIES
+        ) and _metadata_contains_non_empirical_marker(parsed_meta):
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: metadados do artefato {artifact.artifact_id!r} "
+                "contêm marcador de dado simulado/sintético/teórico."
+            )
+
+        return rule
+
+    def to_measurement_quantities(
+        self,
+        artifact: EmwThzPcmAistArtifact,
+    ) -> tuple[MeasurementQuantity, MeasurementQuantity]:
+        """Projeta a métrica adimensional e a largura de banda espectral (THz) em ``MeasurementQuantity``."""
+        self.validate_artifact(artifact)
+        env = artifact.envelope
+        metric_qty = MeasurementQuantity(
+            value=env.metric_value,
+            uncertainty=env.metric_uncertainty,
+            dimension=DIMENSIONLESS,
+            unit_label=env.metric_unit,
+            calibration=artifact.calibration,
+        )
+        bandwidth_uncertainty = math.hypot(env.freq_uncertainty_thz, env.freq_uncertainty_thz)
+        bandwidth_qty = MeasurementQuantity(
+            value=env.bandwidth_thz,
+            uncertainty=bandwidth_uncertainty,
+            dimension=DIM_FREQUENCY,
+            unit_label="THz",
+            calibration=artifact.calibration,
+            scale_to_si=THZ_TO_HZ_SCALE,
+        )
+        return metric_qty, bandwidth_qty
+
+    def to_physical_measurement_node(
+        self,
+        artifact: EmwThzPcmAistArtifact,
+        *,
+        observation_record: RawObservationRecord | None = None,
+    ) -> EpistemicNode:
+        """Mapeia ``EmwThzPcmAistArtifact`` para ``EpistemicNode`` em ``RealityExtension.PHYSICAL``."""
+        rule = self.validate_artifact(artifact)
+        if (
+            rule.requires_observation_record
+            and artifact.epistemic_category is EpistemicCategory.EVIDENCE
+            and observation_record is None
+        ):
+            raise EpistemicLaunderingError(
+                f"Artefato experimental {artifact.artifact_id!r} em EpistemicCategory.EVIDENCE "
+                "exige RawObservationRecord íntegro."
+            )
+
+        env = artifact.envelope
+        node_metadata: dict[str, Any] = artifact.parsed_metadata()
+        node_metadata.update(
+            {
+                "profile_id": artifact.profile_id,
+                "schema_version": EMW_THZ_PCM_AIST_SCHEMA_VERSION,
+                "artifact_id": artifact.artifact_id,
+                "mode": artifact.mode.value,
+                "pcm_phase": artifact.pcm_phase.value,
+                "backend": artifact.backend.value,
+                "freq_min_thz": env.freq_min_thz,
+                "freq_max_thz": env.freq_max_thz,
+                "freq_uncertainty_thz": env.freq_uncertainty_thz,
+                "bandwidth_thz": env.bandwidth_thz,
+                "center_freq_thz": env.center_freq_thz,
+                "relative_bandwidth_percent": env.relative_bandwidth_percent,
+                "metric_name": env.metric_name,
+                "reference_doi": artifact.reference_doi,
+            }
+        )
+        if artifact.observed_at_utc is not None:
+            node_metadata["observed_at_utc"] = artifact.observed_at_utc
+        if artifact.calibration is not None:
+            node_metadata["calibration_instrument_id"] = artifact.calibration.instrument_id
+            node_metadata["calibrated_at_utc"] = artifact.calibration.calibrated_at_utc
+
+        node = self._parser.parse_node(
+            node_id=artifact.artifact_id,
+            category=artifact.epistemic_category,
+            maturity=artifact.maturity,
+            extension=rule.target_extension,
+            symbol_type=rule.target_symbol_type,
+            payload=env.to_physical_measurement_payload(),
+            origin=artifact.origin,
+            is_synthetic=artifact.origin in SYNTHETIC_ORIGINS,
+            source_id=artifact.source_id,
+            observation_record=observation_record,
+            metadata=node_metadata,
+        )
+        self._shacl.validate_node(
+            node,
+            frozenset({RealityExtension.PHYSICAL}),
+            fail_closed=True,
+        )
+        return node
+
+    def promote_to_experimental_evidence(
+        self,
+        artifact: EmwThzPcmAistArtifact,
+        *,
+        observation_record: RawObservationRecord | None = None,
+        target_maturity: EpistemicMaturity = EpistemicMaturity.VERIFIED_IN_SCOPE,
+    ) -> EpistemicNode:
+        """Promove artefato experimental válido a ``EpistemicCategory.EVIDENCE`` fail-closed.
+
+        Rejeita explicitamente ``DataOrigin.SIMULATION``, ``DataOrigin.THEORETICAL`` (e qualquer
+        origem não experimental), ``EmwAcquisitionBackend.CST_FEM`` e qualquer categoria em
+        ``FORBIDDEN_PROMOTION_SOURCES``.
+        """
+        if not isinstance(artifact, EmwThzPcmAistArtifact):
+            raise OntologyValidationError(
+                f"Artefato inválido para promoção a EVIDENCE: {type(artifact).__name__}."
+            )
+        if (
+            artifact.origin in FORBIDDEN_EXPERIMENTAL_EVIDENCE_ORIGINS
+            or artifact.origin not in ALLOWED_EXPERIMENTAL_EVIDENCE_ORIGINS
+        ):
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: DataOrigin={artifact.origin.value!r} "
+                f"(artefato {artifact.artifact_id!r}) não pode ser promovido a "
+                "EpistemicCategory.EVIDENCE experimental."
+            )
+        if artifact.backend is EmwAcquisitionBackend.CST_FEM:
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: backend numérico {artifact.backend.value!r} "
+                f"(artefato {artifact.artifact_id!r}) não pode ser promovido a "
+                "EpistemicCategory.EVIDENCE experimental."
+            )
+        if artifact.epistemic_category in FORBIDDEN_PROMOTION_SOURCES:
+            raise EpistemicLaunderingError(
+                f"Bloqueio anti-laundering: categoria {artifact.epistemic_category.value} "
+                f"(artefato {artifact.artifact_id!r}) pertence a FORBIDDEN_PROMOTION_SOURCES "
+                "e não pode ser promovida a EpistemicCategory.EVIDENCE experimental."
+            )
+
+        rule = self.validate_artifact(artifact)
+        if not rule.can_promote_to_experimental_evidence:
+            raise EpistemicLaunderingError(
+                f"Regra de mapeamento bloqueia promoção do artefato {artifact.artifact_id!r} "
+                "para EpistemicCategory.EVIDENCE experimental."
+            )
+        if observation_record is None:
+            raise EpistemicLaunderingError(
+                f"Promoção do artefato experimental {artifact.artifact_id!r} a "
+                "EpistemicCategory.EVIDENCE exige RawObservationRecord íntegro."
+            )
+
+        base_node = self.to_physical_measurement_node(
+            artifact,
+            observation_record=observation_record,
+        )
+        promoted = self._parser.promote_node(
+            base_node,
+            EpistemicCategory.EVIDENCE,
+            target_maturity=target_maturity,
+        )
+        self._shacl.validate_node(
+            promoted,
+            frozenset({RealityExtension.PHYSICAL}),
+            fail_closed=True,
+        )
+        return promoted
+
+    def compare_numerical_vs_experimental(
+        self,
+        numerical_artifact: EmwThzPcmAistArtifact,
+        experimental_artifact: EmwThzPcmAistArtifact,
+        *,
+        max_band_shift_thz: float = 0.5,
+        max_metric_delta: float = 10.0,
+    ) -> EnvelopeComparisonResult:
+        """Compara envelope numérico CST/FEM contra envelope experimental VNA/THz-TDS (VVUQ)."""
+        tol_band = _require_finite_float(max_band_shift_thz, "max_band_shift_thz")
+        tol_metric = _require_finite_float(max_metric_delta, "max_metric_delta")
+        if tol_band < 0.0:
+            raise ValueError(f"max_band_shift_thz deve ser >= 0; recebido {tol_band!r}.")
+        if tol_metric < 0.0:
+            raise ValueError(f"max_metric_delta deve ser >= 0; recebido {tol_metric!r}.")
+
+        self.validate_artifact(numerical_artifact)
+        self.validate_artifact(experimental_artifact)
+
+        if (
+            numerical_artifact.backend is not EmwAcquisitionBackend.CST_FEM
+            or numerical_artifact.origin not in NUMERICAL_ENVELOPE_ORIGINS
+        ):
+            raise EpistemicLaunderingError(
+                "Envelope numérico para comparação VVUQ exige backend CST_FEM com "
+                f"DataOrigin em {{simulation, theoretical}}; recebido "
+                f"({numerical_artifact.backend.value!r}, {numerical_artifact.origin.value!r})."
+            )
+
+        if (
+            experimental_artifact.backend
+            not in {EmwAcquisitionBackend.VNA, EmwAcquisitionBackend.THZ_TDS}
+            or experimental_artifact.origin not in ALLOWED_EXPERIMENTAL_EVIDENCE_ORIGINS
+        ):
+            raise EpistemicLaunderingError(
+                "Envelope experimental para comparação VVUQ exige backend VNA ou THz-TDS com "
+                f"DataOrigin em {{experiment, sensor}}; recebido "
+                f"({experimental_artifact.backend.value!r}, {experimental_artifact.origin.value!r})."
+            )
+
+        if numerical_artifact.mode is not experimental_artifact.mode:
+            raise OntologyValidationError(
+                f"Modos operacionais incompatíveis na comparação VVUQ: "
+                f"{numerical_artifact.mode.value} != {experimental_artifact.mode.value}."
+            )
+        if numerical_artifact.pcm_phase is not experimental_artifact.pcm_phase:
+            raise OntologyValidationError(
+                f"Estados de fase PCM AIST incompatíveis na comparação VVUQ: "
+                f"{numerical_artifact.pcm_phase.value} != {experimental_artifact.pcm_phase.value}."
+            )
+
+        num_env = numerical_artifact.envelope
+        exp_env = experimental_artifact.envelope
+        if num_env.metric_name != exp_env.metric_name or num_env.metric_unit != exp_env.metric_unit:
+            raise DimensionalMismatchError(
+                f"Métricas incompatíveis na comparação VVUQ: "
+                f"{num_env.metric_name} [{num_env.metric_unit}] vs "
+                f"{exp_env.metric_name} [{exp_env.metric_unit}]."
+            )
+
+        overlap_min = max(num_env.freq_min_thz, exp_env.freq_min_thz)
+        overlap_max = min(num_env.freq_max_thz, exp_env.freq_max_thz)
+        overlap_bw = max(0.0, overlap_max - overlap_min)
+
+        lower_shift = abs(exp_env.freq_min_thz - num_env.freq_min_thz)
+        upper_shift = abs(exp_env.freq_max_thz - num_env.freq_max_thz)
+        combined_freq_unc = math.hypot(num_env.freq_uncertainty_thz, exp_env.freq_uncertainty_thz)
+        effective_band_tol = tol_band + combined_freq_unc
+
+        metric_delta = abs(exp_env.metric_value - num_env.metric_value)
+        combined_metric_unc = math.hypot(num_env.metric_uncertainty, exp_env.metric_uncertainty)
+        effective_metric_tol = tol_metric + combined_metric_unc
+
+        reasons: list[str] = []
+        if overlap_bw <= 0.0:
+            reasons.append("Sobreposição espectral nula entre envelopes numérico e experimental.")
+        if lower_shift > effective_band_tol:
+            reasons.append(
+                f"Desvio da borda inferior ({lower_shift:.4f} THz) excede tolerância "
+                f"efetiva ({effective_band_tol:.4f} THz)."
+            )
+        if upper_shift > effective_band_tol:
+            reasons.append(
+                f"Desvio da borda superior ({upper_shift:.4f} THz) excede tolerância "
+                f"efetiva ({effective_band_tol:.4f} THz)."
+            )
+        if metric_delta > effective_metric_tol:
+            reasons.append(
+                f"Delta de {num_env.metric_name} ({metric_delta:.4f} {num_env.metric_unit}) "
+                f"excede tolerância efetiva ({effective_metric_tol:.4f} {num_env.metric_unit})."
+            )
+
+        verdict = (
+            VvuqEnvelopeVerdict.CONSISTENT_WITHIN_ENVELOPE
+            if not reasons
+            else VvuqEnvelopeVerdict.DISCREPANT_OUT_OF_ENVELOPE
+        )
+
+        digest_payload = {
+            "profile_id": EMW_THZ_PCM_AIST_PROFILE_ID,
+            "numerical_artifact_id": numerical_artifact.artifact_id,
+            "experimental_artifact_id": experimental_artifact.artifact_id,
+            "mode": numerical_artifact.mode.value,
+            "pcm_phase": numerical_artifact.pcm_phase.value,
+            "overlap_freq_min_thz": overlap_min,
+            "overlap_freq_max_thz": overlap_max,
+            "overlap_bandwidth_thz": overlap_bw,
+            "lower_edge_shift_thz": lower_shift,
+            "upper_edge_shift_thz": upper_shift,
+            "metric_delta": metric_delta,
+            "combined_metric_uncertainty": combined_metric_unc,
+            "verdict": verdict.value,
+            "reasons": reasons,
+        }
+        comparison_digest = sha256_jcs_digest(digest_payload)
+
+        return EnvelopeComparisonResult(
+            numerical_artifact_id=numerical_artifact.artifact_id,
+            experimental_artifact_id=experimental_artifact.artifact_id,
+            mode=numerical_artifact.mode,
+            pcm_phase=numerical_artifact.pcm_phase,
+            overlap_freq_min_thz=overlap_min,
+            overlap_freq_max_thz=overlap_max,
+            overlap_bandwidth_thz=overlap_bw,
+            lower_edge_shift_thz=lower_shift,
+            upper_edge_shift_thz=upper_shift,
+            metric_delta=metric_delta,
+            combined_metric_uncertainty=combined_metric_unc,
+            verdict=verdict,
+            reasons=tuple(reasons),
+            comparison_digest_sha256=comparison_digest,
+        )
+
+
 __all__ = [
     "ALLOWED_EXPERIMENTAL_EVIDENCE_ORIGINS",
     "BACKEND_ALLOWED_ORIGINS",
@@ -485,6 +893,7 @@ __all__ = [
     "EmwOperatingMode",
     "EmwThzPcmAistArtifact",
     "EmwThzPcmAistMapperProtocol",
+    "EmwThzPcmAistValidator",
     "EmwThzPcmAistValidatorProtocol",
     "EnvelopeComparisonResult",
     "PcmAistPhaseState",
