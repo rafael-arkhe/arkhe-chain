@@ -181,3 +181,96 @@ def test_eval_receipt_ed25519_fails_closed_without_cryptography(
     with pytest.raises(eval_receipt.CryptographyUnavailableError):
         eval_receipt.verify_evaluation_receipt({}, key_registry=empty_registry)
 
+
+def test_presto_leakage_gate_fails_closed_without_numpy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sem `numpy`, tipos/helpers stdlib funcionam e auditorias OLS falham fechado."""
+    import arkhe_runtime.presto_leakage_gate as presto_gate
+
+    monkeypatch.setattr(presto_gate, "np", None)
+
+    # Tipos leves e validação de ablação circular permanecem 100% stdlib-only
+    assert presto_gate.normalize_feature_name("  Tr_Log_TestDuration ") == "tr_log_testduration"
+    ablation_records = (
+        presto_gate.CircularAblationRecord(
+            feature_name="tr_log_testduration",
+            metric_name="f1",
+            baseline_metric=0.91,
+            ablated_metric=0.81,
+            ablation_applied_to_candidate=True,
+        ),
+        presto_gate.CircularAblationRecord(
+            feature_name="mean_n_steps",
+            metric_name="f1",
+            baseline_metric=0.89,
+            ablated_metric=0.82,
+            ablation_applied_to_candidate=True,
+        ),
+    )
+    required, missing, extra_reasons, verified = presto_gate.audit_circular_feature_ablation(
+        feature_names=["commit_churn_log", "files_touched_count"],
+        circular_ablations=ablation_records,
+        candidate_feature_names=["commit_churn_log", "files_touched_count"],
+    )
+    assert required == ("mean_n_steps", "tr_log_testduration")
+    assert missing == ()
+    assert extra_reasons == ()
+    assert verified is True
+
+    # Auditorias numéricas (OLS / álgebra linear) devem falhar fechado com PrestoLeakageGateError
+    rows = [
+        [1.0, 2.0],
+        [2.0, 3.0],
+        [3.0, 5.0],
+        [4.0, 7.0],
+        [5.0, 11.0],
+    ]
+    targets = [3.0, 5.0, 8.0, 11.0, 16.0]
+
+    with pytest.raises(presto_gate.PrestoLeakageGateError) as exc_direct:
+        presto_gate.audit_same_row_algebraic_recoverability(
+            feature_names=["a", "b"],
+            rows=rows,
+            targets=targets,
+        )
+    assert exc_direct.value.reason == presto_gate.REASON_NUMPY_UNAVAILABLE
+
+    auditor = presto_gate.DefaultPrestoLeakageAuditor()
+    assert isinstance(auditor, presto_gate.PrestoLeakageAuditor)
+    with pytest.raises(presto_gate.PrestoLeakageGateError) as exc_auditor:
+        auditor.audit_dataset_and_ablation(
+            feature_names=["a", "b"],
+            rows=rows,
+            targets=targets,
+            circular_ablations=ablation_records,
+        )
+    assert exc_auditor.value.reason == presto_gate.REASON_NUMPY_UNAVAILABLE
+
+    with pytest.raises(presto_gate.PrestoLeakageGateError) as exc_payload:
+        presto_gate.audit_presto_sdlc_payload(
+            {
+                "feature_names": ["a", "b"],
+                "rows": rows,
+                "targets": targets,
+                "circular_ablations": [
+                    {
+                        "feature_name": "tr_log_testduration",
+                        "metric_name": "f1",
+                        "baseline_metric": 0.91,
+                        "ablated_metric": 0.81,
+                        "ablation_applied_to_candidate": True,
+                    },
+                    {
+                        "feature_name": "mean_n_steps",
+                        "metric_name": "f1",
+                        "baseline_metric": 0.89,
+                        "ablated_metric": 0.82,
+                        "ablation_applied_to_candidate": True,
+                    },
+                ],
+            }
+        )
+    assert exc_payload.value.reason == presto_gate.REASON_NUMPY_UNAVAILABLE
+
+

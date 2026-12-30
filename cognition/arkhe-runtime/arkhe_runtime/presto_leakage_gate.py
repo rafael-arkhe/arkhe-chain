@@ -9,6 +9,15 @@ Controles normativos:
    `pct_change_k` multiplicativo/percentual, afinidade direta e combinação linear OLS);
 2. Ablação obrigatória de features circulares SDLC (`tr_log_testduration`, `mean_n_steps`
    e features circulares adicionais declaradas pelo envelope).
+
+Contrato de dependência opcional (`numpy`):
+- Os tipos leves e protocolos (`PrestoLeakageVerdict`, `PrestoLeakageGateError`,
+  `PrestoVerdictStatus`, `SameRowRecoveryKind`, `SameRowLeakageFinding`,
+  `CircularAblationRecord`, `PrestoAuditReceipt`, `normalize_feature_name` e
+  `audit_circular_feature_ablation`) permanecem 100% stdlib-only.
+- Operações numéricas OLS / álgebra linear da fronteira `PrestoLeakageAuditor` falham
+  fechado levantando `PrestoLeakageGateError(..., reason=REASON_NUMPY_UNAVAILABLE)` quando
+  `numpy` não está disponível no ambiente.
 """
 
 from __future__ import annotations
@@ -25,6 +34,7 @@ from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 
 PRESTO_GATE_SCHEMA_VERSION = "arkhe.mlops.presto-audit-receipt.v1"
 PRESTO_GATE_INVARIANT = "INV-ARKHE-PRESTO-01"
+REASON_NUMPY_UNAVAILABLE = "numpy_unavailable"
 
 DEFAULT_CIRCULAR_SDLC_FEATURES: tuple[str, ...] = (
     "tr_log_testduration",
@@ -38,7 +48,11 @@ MIN_AUDIT_ROWS: int = 5
 
 
 class PrestoLeakageGateError(ValueError):
-    """Erro fail-closed na validação ou auditoria PRESTO anti-leakage / ablação circular."""
+    """Erro fail-closed na validação ou auditoria PRESTO anti-leakage / ablação circular.
+
+    Também sinaliza indisponibilidade da dependência numérica opcional `numpy`
+    (`reason=REASON_NUMPY_UNAVAILABLE`) no ponto de execução de auditorias OLS / álgebra linear.
+    """
 
     def __init__(
         self,
@@ -365,7 +379,13 @@ class PrestoAuditReceipt:
 
 @runtime_checkable
 class PrestoLeakageAuditor(Protocol):
-    """Protocolo do auditor PRESTO (recuperabilidade algébrica same-row + ablação circular)."""
+    """Protocolo do auditor PRESTO (recuperabilidade algébrica same-row + ablação circular).
+
+    Contrato fail-closed: implementações que dependem de backend numérico (`numpy`) para
+    auditoria OLS / álgebra linear devem levantar `PrestoLeakageGateError` com
+    `reason=REASON_NUMPY_UNAVAILABLE` quando a dependência estiver ausente, sem bloquear a
+    importação dos tipos leves e protocolos stdlib deste módulo.
+    """
 
     def audit_dataset_and_ablation(
         self,
@@ -381,7 +401,11 @@ class PrestoLeakageAuditor(Protocol):
         abs_tol: float = DEFAULT_ALGEBRAIC_ABS_TOL,
         min_ablated_metric: float | None = None,
     ) -> PrestoAuditReceipt:
-        """Audita recuperabilidade algébrica same-row e ablação obrigatória de features circulares."""
+        """Audita recuperabilidade algébrica same-row e ablação obrigatória de features circulares.
+
+        Levanta `PrestoLeakageGateError(reason=REASON_NUMPY_UNAVAILABLE)` em modo fail-closed
+        quando o backend numérico `numpy` não está disponível.
+        """
         ...
 
     def audit_payload(
@@ -391,7 +415,11 @@ class PrestoLeakageAuditor(Protocol):
         required_circular_features: Sequence[str] = (),
         max_recoverable_r2: float | None = None,
     ) -> PrestoAuditReceipt:
-        """Valida e audita um payload JSON estruturado de evidência PRESTO SDLC."""
+        """Valida e audita um payload JSON estruturado de evidência PRESTO SDLC.
+
+        Levanta `PrestoLeakageGateError(reason=REASON_NUMPY_UNAVAILABLE)` em modo fail-closed
+        quando o backend numérico `numpy` não está disponível.
+        """
         ...
 
 
@@ -985,6 +1013,7 @@ __all__ = [
     "MIN_AUDIT_ROWS",
     "PRESTO_GATE_INVARIANT",
     "PRESTO_GATE_SCHEMA_VERSION",
+    "REASON_NUMPY_UNAVAILABLE",
     "CircularAblationRecord",
     "DefaultPrestoLeakageAuditor",
     "PrestoAuditReceipt",
