@@ -1,6 +1,7 @@
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,129 @@ from check_architecture import (  # noqa: E402
     parse_boundary_waivers,
 )
 from check_architecture_registry import validate_repository  # noqa: E402
+
+
+def _strip_rust_comments(source: str) -> str:
+    """Remove comentários Rust (`//` e `/* ... */` aninhados) preservando strings."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    block_depth = 0
+    in_string = False
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(source[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            block_depth = 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    items: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(text):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            item = text[start:idx].strip()
+            if item:
+                items.append(item)
+            start = idx + 1
+    tail = text[start:].strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _find_disallowed_arkhe_sql_references(source: str) -> tuple[int, list[str]]:
+    """Verifica que toda referência a `arkhe_sql` fique estritamente sob `arkhe_sql::pool`."""
+    cleaned = _strip_rust_comments(source)
+    allowed_count = 0
+    violations: list[str] = []
+    for match in re.finditer(r"\barkhe_sql\b", cleaned):
+        line_no = cleaned.count("\n", 0, match.start()) + 1
+        after = cleaned[match.end() :]
+        path_match = re.match(r"\s*::\s*", after)
+        if not path_match:
+            snippet = cleaned[match.start() : match.start() + 60].splitlines()[0].strip()
+            violations.append(f"line {line_no}: bare or aliased arkhe_sql reference: {snippet}")
+            continue
+        rest = after[path_match.end() :]
+        if re.match(r"pool(?:\s*::|\b)", rest):
+            allowed_count += 1
+            continue
+        if rest.startswith("{"):
+            depth = 0
+            end_idx = -1
+            for idx, ch in enumerate(rest):
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end_idx = idx
+                        break
+            if end_idx == -1:
+                violations.append(f"line {line_no}: unbalanced brace import on arkhe_sql")
+                continue
+            inner = rest[1:end_idx]
+            entries = _split_top_level_commas(inner)
+            if not entries:
+                violations.append(f"line {line_no}: empty brace import on arkhe_sql")
+                continue
+            bad_entries = [
+                entry
+                for entry in entries
+                if not re.match(r"^pool(?:\s*::|\s+as\s+[A-Za-z_][A-Za-z0-9_]*$|$)", entry)
+            ]
+            if bad_entries:
+                violations.append(
+                    f"line {line_no}: disallowed arkhe_sql import entries: {', '.join(bad_entries)}"
+                )
+            else:
+                allowed_count += len(entries)
+            continue
+        snippet = rest[:40].splitlines()[0].strip()
+        violations.append(f"line {line_no}: disallowed arkhe_sql path: arkhe_sql::{snippet}")
+    return allowed_count, violations
 
 
 class ArchitectureBoundariesTests(unittest.TestCase):
@@ -553,6 +677,91 @@ class ArchitectureBoundariesTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
         self.assertIn("expired boundary waiver", proc.stdout + proc.stderr)
+
+    def test_arkhe_state_restricts_arkhe_sql_usage_to_pool_only(self):
+        """Preserva resume-is-not-history sob o waiver waiver-arkhe-state-sql-pool-env-guard."""
+        arch = json.loads((ROOT / "config/architecture.json").read_text(encoding="utf-8"))
+        waivers = [
+            w
+            for w in arch.get("boundary_waivers", [])
+            if w.get("id") == "waiver-arkhe-state-sql-pool-env-guard"
+        ]
+        self.assertEqual(
+            len(waivers),
+            1,
+            "Expected active waiver-arkhe-state-sql-pool-env-guard in config/architecture.json",
+        )
+        waiver = waivers[0]
+        self.assertEqual(waiver.get("rule"), "dependency_wall")
+        self.assertEqual(waiver.get("path"), "state/arkhe-state/Cargo.toml")
+        self.assertEqual(waiver.get("detail"), "arkhe-sql")
+        self.assertEqual(waiver.get("expires_on"), "2027-06-30")
+
+        src_dir = ROOT / "state/arkhe-state/src"
+        rs_files = sorted(src_dir.rglob("*.rs"))
+        self.assertTrue(rs_files, f"No Rust source files found under {src_dir}")
+
+        total_pool_refs = 0
+        violations: list[str] = []
+        for rs_file in rs_files:
+            rel = rs_file.relative_to(ROOT).as_posix()
+            allowed_count, file_violations = _find_disallowed_arkhe_sql_references(
+                rs_file.read_text(encoding="utf-8")
+            )
+            total_pool_refs += allowed_count
+            for violation in file_violations:
+                violations.append(f"{rel}:{violation}")
+
+        self.assertGreater(
+            total_pool_refs,
+            0,
+            "Expected state/arkhe-state/src to reference arkhe_sql::pool",
+        )
+        self.assertEqual(
+            violations,
+            [],
+            "state/arkhe-state/src must only reference arkhe_sql::pool "
+            "(never append_only, mmr, repositories, projections, rls, or idempotency): "
+            + "; ".join(violations),
+        )
+
+    def test_arkhe_state_sql_pool_guard_rejects_history_and_bypass_imports(self):
+        valid_source = """
+        // Comentário citando arkhe_sql::append_only não deve causar falso positivo.
+        /* Bloco /* aninhado */ citando arkhe_sql::mmr */
+        use arkhe_sql::pool::RuntimeDbEnv;
+        use arkhe_sql::pool::{PgPoolConfig, ENV_ARKHE_ENV};
+        use arkhe_sql::{pool, pool::PgPoolConfig as Cfg};
+
+        fn ok() {
+            let _ = arkhe_sql::pool::RuntimeDbEnv::from_env();
+        }
+        """
+        allowed_count, violations = _find_disallowed_arkhe_sql_references(valid_source)
+        self.assertEqual(violations, [])
+        self.assertEqual(allowed_count, 5)
+
+        forbidden_cases = [
+            "use arkhe_sql::append_only::EventLog;",
+            "use arkhe_sql::mmr::MmrStore;",
+            "use arkhe_sql::repositories::WorkRepo;",
+            "use arkhe_sql::projections::StateProjection;",
+            "use arkhe_sql::rls::TenantContext;",
+            "use arkhe_sql::idempotency::IdempotencyStore;",
+            "use arkhe_sql::{pool, append_only};",
+            "use arkhe_sql::{self, pool};",
+            "use arkhe_sql::*;",
+            "use arkhe_sql as sql;",
+            "extern crate arkhe_sql;",
+            "let _ = arkhe_sql::pool_extra::foo();",
+        ]
+        for snippet in forbidden_cases:
+            with self.subTest(snippet=snippet):
+                _, snippet_violations = _find_disallowed_arkhe_sql_references(snippet)
+                self.assertTrue(
+                    snippet_violations,
+                    f"Guard failed to reject disallowed arkhe_sql reference: {snippet}",
+                )
 
     def test_container_rust_toolchain_parity_passes_and_rejects_drift(self):
         import importlib.util
