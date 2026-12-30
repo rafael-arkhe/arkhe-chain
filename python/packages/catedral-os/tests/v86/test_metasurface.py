@@ -5,9 +5,15 @@ Testes unitários para o Substrato Metasuperfície.
 Executar: pytest tests/test_metasurface.py -v
 """
 
+import pytest
+
+from catedral_os.orchestration.v86_orchestrator import CatedralOSv86
 from catedral_os.substrates.v86.substrate_metasurface_modulator import (
+    EPISTEMIC_LAYER,
+    SIMULATION_FIDELITY,
     MetasurfaceConfig,
     SiliconMetasurface,
+    assert_non_authority_metasurface_payload,
 )
 from catedral_os.substrates.v86.substrate_spinor_cayley import PauliSpinor
 
@@ -51,6 +57,11 @@ class TestSiliconMetasurface:
         tp = ms.estimate_throughput()
         assert tp["max_rate_hz"] > 0
         assert tp["modulation_depth"] == 0.28
+        assert tp["epistemic_layer"] == EPISTEMIC_LAYER
+        assert tp["authority_eligible"] is False
+        assert tp["hardware_backed"] is False
+        assert tp["simulation_fidelity"] == SIMULATION_FIDELITY
+        assert_non_authority_metasurface_payload(tp)
 
     def test_status(self):
         ms = SiliconMetasurface()
@@ -58,12 +69,55 @@ class TestSiliconMetasurface:
         assert "modulation_depth" in status
         assert "speed_ps" in status
         assert "bandwidth_nm" in status
+        assert status["epistemic_layer"] == EPISTEMIC_LAYER
+        assert status["authority_eligible"] is False
+        assert status["hardware_backed"] is False
+        assert status["simulation_fidelity"] == SIMULATION_FIDELITY
+        assert_non_authority_metasurface_payload(status)
 
     def test_custom_config(self):
         config = MetasurfaceConfig(modulation_depth=0.5, speed_ps=10.0)
         ms = SiliconMetasurface(config)
         assert ms.modulation_depth == 0.5
         assert ms.speed_ps == 10.0
+
+    def test_invalid_speed_ps_rejected(self):
+        with pytest.raises(ValueError, match="speed_ps"):
+            MetasurfaceConfig(speed_ps=0.0)
+        with pytest.raises(ValueError, match="speed_ps"):
+            MetasurfaceConfig(speed_ps=-5.0)
+
+    def test_v86_orchestrator_consumes_epistemic_boundary(self):
+        cat = CatedralOSv86()
+        cat.cycle()
+        metasurface_state = cat.get_state()["metasurface"]
+        assert metasurface_state["epistemic_layer"] == EPISTEMIC_LAYER
+        assert metasurface_state["authority_eligible"] is False
+        assert metasurface_state["hardware_backed"] is False
+        assert metasurface_state["simulation_fidelity"] == SIMULATION_FIDELITY
+        assert_non_authority_metasurface_payload(metasurface_state)
+
+    def test_fail_closed_rejects_authority_elevation_and_conflation(self):
+        ms = SiliconMetasurface()
+        valid_status = ms.get_status()
+
+        with pytest.raises(ValueError, match="authority_eligible"):
+            assert_non_authority_metasurface_payload({**valid_status, "authority_eligible": True})
+
+        with pytest.raises(ValueError, match="authority_eligible"):
+            assert_non_authority_metasurface_payload({**valid_status, "authority_eligible": 0})
+
+        missing_authority = {k: v for k, v in valid_status.items() if k != "authority_eligible"}
+        with pytest.raises(ValueError, match="authority_eligible"):
+            assert_non_authority_metasurface_payload(missing_authority)
+
+        with pytest.raises(ValueError, match="epistemic_layer"):
+            assert_non_authority_metasurface_payload(
+                {**valid_status, "epistemic_layer": "EXPERIMENTAL_MEASUREMENT"}
+            )
+
+        with pytest.raises(ValueError, match="hardware_backed"):
+            assert_non_authority_metasurface_payload({**valid_status, "hardware_backed": True})
 
 
 EXPECTED_EPISTEMIC_LOCKS = {

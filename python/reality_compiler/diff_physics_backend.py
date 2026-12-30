@@ -1,6 +1,6 @@
 """Backend opcional de física diferenciável 2D massa-mola acoplado a PyTorch (RC-M08).
 
-Implementa ``DifferentiablePhysicsDiscoveryProtocol`` definido em
+Implementa ``DiffPhysicsBackendProtocol`` definido em
 ``reality_compiler.compiler_engine`` com importação estritamente lazy de ``torch``:
 - O núcleo stdlib-only do ``reality_compiler`` permanece intacto quando ``torch`` não está
   instalado; qualquer invocação sem PyTorch falha fechado com

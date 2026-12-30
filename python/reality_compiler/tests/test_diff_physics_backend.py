@@ -1,7 +1,7 @@
 """Testes de contrato e integração do backend opcional de física diferenciável 2D massa-mola.
 
 Valida:
-1. Conformidade com `DifferentiablePhysicsDiscoveryProtocol` e disciplina epistêmica (`is_synthetic=True`).
+1. Conformidade com `DiffPhysicsBackendProtocol` e disciplina epistêmica (`is_synthetic=True`).
 2. Rejeição fail-closed quando PyTorch está ausente ou quando entradas/frames são inválidos.
 3. Convergência real por gradiente (PyTorch autograd) de rigidez e conectividade em trajetórias
    2D massa-mola reconstruídas a partir de sequências de frames sintéticos.
@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 from reality_compiler.compiler_engine import (
-    DifferentiablePhysicsDiscoveryProtocol,
+    DiffPhysicsBackendProtocol,
     DiffPhysicsBackendUnavailableError,
     DiffPhysicsConvergenceError,
     DiffPhysicsDiscoveryConfig,
@@ -58,7 +58,7 @@ def _build_minimal_valid_spec() -> MassSpringTrajectorySpec:
 
 def test_backend_implements_protocol_and_reports_canonical_name() -> None:
     backend = TorchDiffPhysicsBackend()
-    assert isinstance(backend, DifferentiablePhysicsDiscoveryProtocol)
+    assert isinstance(backend, DiffPhysicsBackendProtocol)
     assert backend.backend_name == "pytorch_diff_physics"
 
 

@@ -397,6 +397,177 @@ def decode_strict_hex_bytes(
     return bytes.fromhex(body)
 
 
+def require_strict_non_neg_int(
+    value: Any,
+    field_name: str = "value",
+    *,
+    min_value: int = 0,
+    max_value: int | None = None,
+    reason: str = "invalid_strict_non_neg_int",
+) -> int:
+    """Valida inteiro não-negativo estrito (rejeitando `bool` e fora da faixa), fail-closed."""
+    if isinstance(min_value, bool) or not isinstance(min_value, int) or min_value < 0:
+        raise F01JcsCanonicalizationError(
+            f"min_value inválido para {field_name}: {min_value!r}",
+            reason=reason,
+            invariant="F0-I03",
+        )
+    if max_value is not None and (
+        isinstance(max_value, bool) or not isinstance(max_value, int) or max_value < min_value
+    ):
+        raise F01JcsCanonicalizationError(
+            f"max_value inválido para {field_name}: {max_value!r}",
+            reason=reason,
+            invariant="F0-I03",
+        )
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise F01JcsCanonicalizationError(
+            f"{field_name} deve ser inteiro não-negativo estrito (sem bool), "
+            f"obtido {type(value).__name__}: {value!r}",
+            reason=reason,
+            invariant="F0-I03",
+        )
+    if value < min_value or (max_value is not None and value > max_value):
+        bounds = f"[{min_value}, {max_value}]" if max_value is not None else f">= {min_value}"
+        raise F01JcsCanonicalizationError(
+            f"{field_name} fora da faixa permitida ({bounds}): {value!r}",
+            reason=reason,
+            invariant="F0-I03",
+        )
+    return value
+
+
+def require_finite_float(
+    value: Any,
+    field_name: str = "value",
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    reason: str = "invalid_finite_float",
+) -> float:
+    """Valida escalar numérico finito (rejeitando `bool`, `NaN`, `Inf` e overflow), fail-closed."""
+    min_bound: float | None = None
+    if min_value is not None:
+        if isinstance(min_value, bool) or not isinstance(min_value, (int, float)):
+            raise F01JcsCanonicalizationError(
+                f"min_value inválido para {field_name}: {min_value!r}",
+                reason=reason,
+                invariant="F0-I03",
+            )
+        try:
+            min_bound = float(min_value)
+        except OverflowError as exc:
+            raise F01JcsCanonicalizationError(
+                f"min_value excede limite finito de float para {field_name}: {min_value!r}",
+                reason=reason,
+                invariant="F0-I03",
+            ) from exc
+        if not math.isfinite(min_bound):
+            raise F01JcsCanonicalizationError(
+                f"min_value inválido para {field_name}: {min_value!r}",
+                reason=reason,
+                invariant="F0-I03",
+            )
+
+    max_bound: float | None = None
+    if max_value is not None:
+        if isinstance(max_value, bool) or not isinstance(max_value, (int, float)):
+            raise F01JcsCanonicalizationError(
+                f"max_value inválido para {field_name}: {max_value!r}",
+                reason=reason,
+                invariant="F0-I03",
+            )
+        try:
+            max_bound = float(max_value)
+        except OverflowError as exc:
+            raise F01JcsCanonicalizationError(
+                f"max_value excede limite finito de float para {field_name}: {max_value!r}",
+                reason=reason,
+                invariant="F0-I03",
+            ) from exc
+        if not math.isfinite(max_bound) or (min_bound is not None and max_bound < min_bound):
+            raise F01JcsCanonicalizationError(
+                f"max_value inválido para {field_name}: {max_value!r}",
+                reason=reason,
+                invariant="F0-I03",
+            )
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise F01JcsCanonicalizationError(
+            f"{field_name} deve ser número finito (sem bool), "
+            f"obtido {type(value).__name__}: {value!r}",
+            reason=reason,
+            invariant="F0-I03",
+        )
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise F01JcsCanonicalizationError(
+            f"{field_name} excede limite finito de float: {value!r}",
+            reason=reason,
+            invariant="F0-I03",
+        ) from exc
+    if not math.isfinite(numeric):
+        raise F01JcsCanonicalizationError(
+            f"{field_name} deve ser número finito (NaN/Inf proibido): {value!r}",
+            reason=reason,
+            invariant="F0-I03",
+        )
+    if (min_bound is not None and numeric < min_bound) or (
+        max_bound is not None and numeric > max_bound
+    ):
+        if min_bound is not None and max_bound is not None:
+            bounds = f"[{min_bound}, {max_bound}]"
+        elif min_bound is not None:
+            bounds = f">= {min_bound}"
+        else:
+            bounds = f"<= {max_bound}"
+        raise F01JcsCanonicalizationError(
+            f"{field_name} fora da faixa permitida ({bounds}): {value!r}",
+            reason=reason,
+            invariant="F0-I03",
+        )
+    return 0.0 if numeric == 0.0 else numeric
+
+
+def require_finite_non_neg_float(
+    value: Any,
+    field_name: str = "value",
+    *,
+    min_value: float = 0.0,
+    max_value: float | None = None,
+    reason: str = "invalid_finite_non_neg_float",
+) -> float:
+    """Valida escalar numérico finito não-negativo (sem `bool`, `NaN`/`Inf`), fail-closed."""
+    if isinstance(min_value, bool) or not isinstance(min_value, (int, float)):
+        raise F01JcsCanonicalizationError(
+            f"min_value inválido para {field_name}: {min_value!r}",
+            reason=reason,
+            invariant="F0-I03",
+        )
+    try:
+        min_bound = float(min_value)
+    except OverflowError as exc:
+        raise F01JcsCanonicalizationError(
+            f"min_value excede limite finito de float para {field_name}: {min_value!r}",
+            reason=reason,
+            invariant="F0-I03",
+        ) from exc
+    if not math.isfinite(min_bound) or min_bound < 0.0:
+        raise F01JcsCanonicalizationError(
+            f"min_value deve ser finito e >= 0.0 para {field_name}: {min_value!r}",
+            reason=reason,
+            invariant="F0-I03",
+        )
+    return require_finite_float(
+        value,
+        field_name,
+        min_value=min_bound,
+        max_value=max_value,
+        reason=reason,
+    )
+
+
 def sha256_jcs_canonical(payload: Any) -> str:
     """Calcula digest SHA-256 (64 hex minúsculos) sobre `UTF-8 -> NFC -> JCS` (RFC 8785) fail-closed."""
     return hashlib.sha256(jcs_canonical_bytes(payload)).hexdigest()
@@ -412,6 +583,9 @@ __all__ = [
     "is_strict_sha256_hex",
     "jcs_canonical_bytes",
     "normalize_utf8_nfc",
+    "require_finite_float",
+    "require_finite_non_neg_float",
+    "require_strict_non_neg_int",
     "sha256_jcs_canonical",
     "strict_json_loads",
 ]
