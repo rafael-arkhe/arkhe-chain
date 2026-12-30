@@ -29,7 +29,7 @@ tokio.workspace = true
 tokio-rustls = "0.26"
 tower = { version = "0.5", features = ["util"] }
 tracing.workspace = true
-x509-parser = "0.16"
+x509-parser = "0.18"
 
 [dev-dependencies]
 arkhe-supervisor = { workspace = true, features = ["http"] }

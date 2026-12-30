@@ -17,7 +17,7 @@ prost = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 thiserror = { workspace = true }
 tonic = { version = "0.12", features = ["transport", "tls"] }
-x509-parser = "0.16"
+x509-parser = "0.18"
 
 [build-dependencies]
 protoc-bin-vendored = "3"
