@@ -227,9 +227,7 @@ def test_assert_non_authority_envelope_contract_fail_closed():
     with pytest.raises(ValueError, match="noise_model"):
         assert_non_authority_envelope({**valid, "noise_model": "depolarizing"})
     with pytest.raises(ValueError, match="noise_model"):
-        assert_non_authority_envelope(
-            {**valid, "execution_regime": "noisy_simulator", "noise_model": "none"}
-        )
+        assert_non_authority_envelope({**valid, "execution_regime": "noisy_simulator", "noise_model": "none"})
 
     # Campos obrigatórios ausentes ou shots inválidos falham.
     incomplete = dict(valid)
@@ -277,4 +275,3 @@ def test_quantum_reports_expose_regime_and_deny_execution_authority():
         assert_non_authority_envelope({**q_env, "authority_eligible": True})
     with pytest.raises(ValueError, match="authority_eligible"):
         assert_non_authority_envelope({**v_env, "authority_eligible": True})
-

@@ -90,4 +90,3 @@ def test_qpe_results_expose_quantum_execution_envelope_and_deny_authority():
 
     with pytest.raises(ValueError, match="authority_eligible"):
         assert_non_authority_envelope({**noisy_env, "authority_eligible": True})
-

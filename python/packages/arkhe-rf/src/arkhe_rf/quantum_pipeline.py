@@ -81,15 +81,11 @@ def assert_non_authority_envelope(envelope: Mapping[str, Any]) -> QuantumExecuti
     obrigatórios ou declarar regime/ruído incoerente falha com `ValueError`.
     """
     if not isinstance(envelope, Mapping):
-        raise ValueError(
-            "FAIL_CLOSED: QuantumExecutionEnvelope deve ser um mapeamento válido."
-        )
+        raise ValueError("FAIL_CLOSED: QuantumExecutionEnvelope deve ser um mapeamento válido.")
 
     missing = sorted(_ENVELOPE_REQUIRED_KEYS - set(envelope.keys()))
     if missing:
-        raise ValueError(
-            f"FAIL_CLOSED: QuantumExecutionEnvelope incompleto; campos ausentes: {missing}."
-        )
+        raise ValueError(f"FAIL_CLOSED: QuantumExecutionEnvelope incompleto; campos ausentes: {missing}.")
 
     authority_eligible = envelope["authority_eligible"]
     if authority_eligible is not False:
@@ -118,12 +114,8 @@ def assert_non_authority_envelope(envelope: Mapping[str, Any]) -> QuantumExecuti
         raise ValueError(f"FAIL_CLOSED: seed deve ser int ou None, obtido {seed!r}.")
 
     shots = envelope["shots"]
-    if shots is not None and (
-        isinstance(shots, bool) or not isinstance(shots, int) or shots <= 0
-    ):
-        raise ValueError(
-            f"FAIL_CLOSED: shots deve ser inteiro positivo ou None, obtido {shots!r}."
-        )
+    if shots is not None and (isinstance(shots, bool) or not isinstance(shots, int) or shots <= 0):
+        raise ValueError(f"FAIL_CLOSED: shots deve ser inteiro positivo ou None, obtido {shots!r}.")
 
     noise_model = envelope["noise_model"]
     if not isinstance(noise_model, str) or not noise_model.strip():
@@ -274,15 +266,16 @@ class QuantumSVMPipeline:
         seed: int = 0,
         svc_c: float = 1.0,
     ):
-        self._rng = np.random.default_rng(seed)
-        self.kernel_obj = QuantumKernel(n_qubits=n_qubits, reps=reps, seed=seed)
+        self.seed = int(seed)
+        self._rng = np.random.default_rng(self.seed)
+        self.kernel_obj = QuantumKernel(n_qubits=n_qubits, reps=reps, seed=self.seed)
         from sklearn.decomposition import PCA
         from sklearn.preprocessing import StandardScaler
         from sklearn.svm import SVC
 
         self.embed_dim = int(n_qubits)
         self.scaler = StandardScaler()
-        self.pca = PCA(n_components=self.embed_dim, random_state=seed)
+        self.pca = PCA(n_components=self.embed_dim, random_state=self.seed)
         self.svc = SVC(kernel="precomputed", C=float(svc_c))
         self.train_emb_: np.ndarray | None = None
 
@@ -314,7 +307,18 @@ class QuantumSVMPipeline:
         return float(accuracy_score(np.asarray(y), self.predict(X)))
 
     def report(self, X_test=None, y_test=None, dataset_note: str = "sintético") -> dict:
-        result = {"dataset_regime": dataset_note, "n_qubits": self.embed_dim}
+        envelope = build_quantum_execution_envelope(
+            execution_regime="ideal_simulator",
+            backend="qiskit.quantum_info.Statevector",
+            seed=self.seed,
+            shots=None,
+            noise_model="none",
+        )
+        result: dict[str, Any] = {
+            "dataset_regime": dataset_note,
+            "n_qubits": self.embed_dim,
+            "execution_envelope": envelope,
+        }
         if X_test is not None and y_test is not None:
             result["acc_test"] = self.score(X_test, y_test)
         if self.train_emb_ is not None:
@@ -342,14 +346,17 @@ class VQClassifier:
     def __init__(self, n_qubits: int = 4, reps: int = 1, seed: int = 0):
         if not QISKIT_AVAILABLE:
             raise ImportError("qiskit necessário. `pip install 'arkhe-rf[quantum]'`")
-        self._rng = np.random.default_rng(seed)
+        self.seed = int(seed)
+        self.reps = int(reps)
+        self._rng = np.random.default_rng(self.seed)
         self.n_qubits = int(n_qubits)
         self.feature_map = zz_feature_map(feature_dimension=self.n_qubits, reps=1)
         self._data_params = list(self.feature_map.parameters)
-        self.ansatz = real_amplitudes(self.n_qubits, reps=int(reps))
+        self.ansatz = real_amplitudes(self.n_qubits, reps=self.reps)
         self._theta_params = list(self.ansatz.parameters)
         self.theta_ = self._rng.uniform(-np.pi, np.pi, len(self._theta_params))
         self.fitted_ = False
+        self.last_fit_result_: dict[str, Any] | None = None
 
     def _state(self, x: np.ndarray, theta: np.ndarray) -> Statevector:
         qc = self.feature_map.assign_parameters(
@@ -389,7 +396,8 @@ class VQClassifier:
         )
         self.theta_ = np.asarray(res.x, float)
         self.fitted_ = True
-        return {"fun": float(res.fun), "success": bool(res.success)}
+        self.last_fit_result_ = {"fun": float(res.fun), "success": bool(res.success)}
+        return dict(self.last_fit_result_)
 
     def predict(self, X: np.ndarray) -> np.ndarray:
         if not self.fitted_:
@@ -400,6 +408,33 @@ class VQClassifier:
         from sklearn.metrics import accuracy_score
 
         return float(accuracy_score(np.asarray(y), self.predict(X)))
+
+    def report(self, X_test=None, y_test=None, dataset_note: str = "sintético") -> dict:
+        envelope = build_quantum_execution_envelope(
+            execution_regime="ideal_simulator",
+            backend="qiskit.quantum_info.Statevector",
+            seed=self.seed,
+            shots=None,
+            noise_model="none",
+        )
+        result: dict[str, Any] = {
+            "dataset_regime": dataset_note,
+            "n_qubits": self.n_qubits,
+            "reps": self.reps,
+            "fitted": self.fitted_,
+            "execution_envelope": envelope,
+        }
+        if self.last_fit_result_ is not None:
+            result["fit_loss"] = self.last_fit_result_["fun"]
+            result["fit_success"] = self.last_fit_result_["success"]
+        if X_test is not None and y_test is not None:
+            result["acc_test"] = self.score(X_test, y_test)
+        result["disclaimer"] = (
+            "Nenhuma alegação de vantagem quântica sem dataset real "
+            "(≥10 h RF+ELF). VQC experimental em simulador Statevector ideal "
+            "não confere autoridade de execução."
+        )
+        return result
 
 
 _split_train_test_indices = split_train_test_indices
@@ -457,6 +492,14 @@ def compare_quantum_classical(
     rbf.fit(X_tr, y_tr)
     acc_c = float(accuracy_score(y_te, rbf.predict(X_te)))
 
+    envelope = build_quantum_execution_envelope(
+        execution_regime="ideal_simulator",
+        backend="qiskit.quantum_info.Statevector",
+        seed=int(seed),
+        shots=None,
+        noise_model="none",
+    )
+
     return {
         "acc_quantum_qkm": acc_q,
         "acc_classical_rbf": acc_c,
@@ -466,6 +509,7 @@ def compare_quantum_classical(
         "n_test": int(len(y_te)),
         "split_strategy": split_strategy,
         "dataset_regime": "sintético (rotulagem controlada) — sem dados reais",
+        "execution_envelope": envelope,
         "conclusion": (
             "Mesmo feature space; diferença observada NÃO constitui "
             "vantagem quântica até validação em dataset real."
