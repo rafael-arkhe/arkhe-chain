@@ -739,11 +739,18 @@ impl OmniNodeServer {
     }
 
     /// Verifica se `peer_id` possui handshake P0 KYA/BSL ativo e não expirado.
+    ///
+    /// Por padrão (`require_kya_handshake == true`), falha fechado com
+    /// [`PeerHandshakeError::VerifierNotConfigured`] quando nenhum verificador KYA/BSL está
+    /// acoplado, eliminando qualquer retorno fail-open.
     pub fn check_peer_handshake_admission(
         &self,
         peer_id: &PeerId,
     ) -> Result<(), PeerHandshakeError> {
         let Some(verifier) = &self.handshake_verifier else {
+            if self.require_kya_handshake {
+                return Err(PeerHandshakeError::VerifierNotConfigured);
+            }
             return Ok(());
         };
         let now = verifier.current_unix_secs();
@@ -1421,7 +1428,8 @@ mod tests {
             OmniNodeConfig::default(),
             admission,
             guard_policy,
-        );
+        )
+        .with_insecure_no_kya_handshake();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (bound_tx, bound_rx) = oneshot::channel();
         let server_task = tokio::spawn({

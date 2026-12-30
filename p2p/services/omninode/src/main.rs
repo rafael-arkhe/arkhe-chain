@@ -7,7 +7,9 @@ use omninode_service::admission::{
     load_admission_snapshot_from_path, ReputationStakeAdmissionPolicy,
 };
 use omninode_service::health::{spawn_loopback_health_server_for_monitor, OmniNodeHealthMonitor};
-use omninode_service::kya_handshake::is_production_env;
+use omninode_service::kya_handshake::{
+    is_production_env, KyaHandshakePolicy, KyaStatusAdmissionVerifier, PeerAdmissionVerifier,
+};
 use omninode_service::libp2p_transport::load_or_create_persistent_keypair;
 use omninode_service::privacy_overlay::{
     ensure_domain_b_runtime, OverlayProbe, PrivacyMode, PrivacyOverlayPolicy, SidecarOverlayProbe,
@@ -505,13 +507,57 @@ async fn main() {
         });
 
     let admission_policy_trait: Arc<dyn PeerAdmissionPolicy> = admission_policy.clone();
-    let server = OmniNodeServer::with_router(
-        storage,
-        listen_addr.clone(),
-        identity,
-        router,
-        admission_policy_trait,
-    )
+    let server = if cli_flags.allow_insecure_no_kya_handshake {
+        tracing::warn!(
+            service = "omninode",
+            kya_handshake_required = false,
+            "Verificação de handshake P0 KYA/BSL desabilitada explicitamente via --allow-insecure-no-kya-handshake (opt-out de desenvolvimento auditável; sinalizado em /healthz)"
+        );
+        OmniNodeServer::with_router(
+            storage,
+            listen_addr.clone(),
+            identity,
+            router,
+            admission_policy_trait,
+        )
+        .with_insecure_no_kya_handshake()
+    } else {
+        let kya_policy = match KyaHandshakePolicy::from_env() {
+            Ok(policy) => policy,
+            Err(err) => {
+                let msg = format!(
+                    "FAIL_CLOSED: política de handshake P0 KYA/BSL obrigatória ausente ou inválida: {err}. Defina OMNINODE_KYA_TRUSTED_PRINCIPALS ou use --allow-insecure-no-kya-handshake apenas fora de produção."
+                );
+                tracing::error!(service = "omninode", error = %err, "{msg}");
+                eprintln!("{msg}");
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+        };
+        tracing::info!(
+            service = "omninode",
+            kya_handshake_required = true,
+            trusted_principals_count = kya_policy.trusted_principals.len(),
+            trusted_status_issuers_count = kya_policy.trusted_status_issuers.len(),
+            expected_audience = %kya_policy.expected_audience,
+            required_action = %kya_policy.required_action,
+            minimum_status_sequence = kya_policy.minimum_status_sequence,
+            max_status_age_seconds = kya_policy.max_status_age_seconds,
+            max_handshake_age_seconds = kya_policy.max_handshake_age_seconds,
+            require_suspension_check = kya_policy.require_suspension_check,
+            "Verificador fail-closed KyaStatusAdmissionVerifier acoplado por padrão ao OmniNodeServer"
+        );
+        let verifier: Arc<dyn PeerAdmissionVerifier> =
+            Arc::new(KyaStatusAdmissionVerifier::new(kya_policy));
+        OmniNodeServer::with_kya_handshake_verifier(
+            storage,
+            listen_addr.clone(),
+            identity,
+            router,
+            admission_policy_trait,
+            verifier,
+        )
+    }
     .with_webtransport_addr(webtransport_addr);
     let server = if let Some(sidecar_socket) =
         parse_optional_env_path("OMNINODE_GOVERNANCE_SIDECAR_SOCKET")
@@ -753,6 +799,7 @@ async fn main() {
         listen_addr = %listen_addr,
         privacy_mode = %privacy_mode,
         p4_strict_aead = cli_flags.p4_storage_mode.is_strict_aead(),
+        kya_handshake_required = server.require_kya_handshake(),
         storage_path = ?storage_path,
         trusted_afir_keys = trusted_afir_keys_count,
         "Servidor OmniNode libp2p inicializado com identidade persistente"
