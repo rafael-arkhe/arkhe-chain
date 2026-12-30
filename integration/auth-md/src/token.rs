@@ -3,12 +3,8 @@ use crate::Error;
 use arkhe_core::Digest32;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use serde::{
-    de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor},
-    Deserialize, Deserializer, Serialize,
-};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
-use std::fmt;
 
 pub const ID_JAG: &str = "oauth-id-jag+jwt";
 pub const ACCESS: &str = "at+jwt";
@@ -121,85 +117,9 @@ pub fn token_digest(token: &str) -> Digest32 {
     Digest32::blake3(b"AKG:AUTH:TOKEN:v1\0", token.as_bytes())
 }
 
-/// Rejeita qualquer objeto JSON com chaves duplicadas em qualquer profundidade (RFC 7515 §4 / F0.1).
-fn reject_duplicate_json_keys(bytes: &[u8]) -> Result<(), Error> {
-    struct NoDupValue;
-
-    impl<'de> Deserialize<'de> for NoDupValue {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct NoDupVisitor;
-
-            impl<'de> Visitor<'de> for NoDupVisitor {
-                type Value = NoDupValue;
-
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("a valid JSON value without duplicate object keys")
-                }
-
-                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                    Ok(NoDupValue)
-                }
-
-                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                    Ok(NoDupValue)
-                }
-
-                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                    Ok(NoDupValue)
-                }
-
-                fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                    if v.is_finite() {
-                        Ok(NoDupValue)
-                    } else {
-                        Err(E::custom("non-finite floating point number"))
-                    }
-                }
-
-                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                    Ok(NoDupValue)
-                }
-
-                fn visit_string<E: de::Error>(self, _: String) -> Result<Self::Value, E> {
-                    Ok(NoDupValue)
-                }
-
-                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                    Ok(NoDupValue)
-                }
-
-                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                    Ok(NoDupValue)
-                }
-
-                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                    while seq.next_element::<NoDupValue>()?.is_some() {}
-                    Ok(NoDupValue)
-                }
-
-                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                    let mut seen = HashSet::new();
-                    while let Some((key, _)) = map.next_entry::<String, NoDupValue>()? {
-                        if !seen.insert(key) {
-                            return Err(de::Error::custom("duplicate JSON object key"));
-                        }
-                    }
-                    Ok(NoDupValue)
-                }
-            }
-
-            deserializer.deserialize_any(NoDupVisitor)
-        }
-    }
-
-    serde_json::from_slice::<NoDupValue>(bytes)
-        .map(|_| ())
-        .map_err(|_| Error::InvalidToken)
-}
-
+/// Rejeita chaves JSON duplicadas (literais, por escape Unicode ou colisão NFC) e bytes residuais (RFC 7515 §4 / F0.1).
 fn parse_strict_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
-    reject_duplicate_json_keys(bytes)?;
-    serde_json::from_slice(bytes).map_err(|_| Error::InvalidToken)
+    arkhe_core::canonical::from_strict_json_slice(bytes).map_err(|_| Error::InvalidToken)
 }
 
 pub fn verify(
@@ -218,8 +138,7 @@ pub fn verify(
         return Err(Error::InvalidToken);
     }
     let decode = |s: &str| B64.decode(s).map_err(|_| Error::InvalidToken);
-    let header_bytes = decode(parts[0])?;
-    let header: Header = parse_strict_json(&header_bytes)?;
+    let header: Header = parse_strict_json(&decode(parts[0])?)?;
     if header.alg != "EdDSA" || header.typ != typ || header.kid != trust.kid {
         return Err(Error::Untrusted);
     }
@@ -228,8 +147,7 @@ pub fn verify(
         .key
         .verify_strict(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig)
         .map_err(|_| Error::InvalidToken)?;
-    let claims_bytes = decode(parts[1])?;
-    let claims: Claims = parse_strict_json(&claims_bytes)?;
+    let claims: Claims = parse_strict_json(&decode(parts[1])?)?;
     if claims.iss != trust.issuer
         || claims.aud != trust.audience
         || claims.client_id != trust.client_id
@@ -300,21 +218,24 @@ mod tests {
 
     #[test]
     fn reject_duplicate_json_keys_at_any_depth() {
-        assert!(reject_duplicate_json_keys(br#"{"a":1,"b":{"c":2,"d":[1,{"e":3}]}}"#).is_ok());
+        assert!(
+            parse_strict_json::<serde_json::Value>(br#"{"a":1,"b":{"c":2,"d":[1,{"e":3}]}}"#)
+                .is_ok()
+        );
         assert_eq!(
-            reject_duplicate_json_keys(br#"{"alg":"EdDSA","alg":"EdDSA"}"#),
+            parse_strict_json::<serde_json::Value>(br#"{"alg":"EdDSA","alg":"EdDSA"}"#),
             Err(Error::InvalidToken)
         );
         assert_eq!(
-            reject_duplicate_json_keys(br#"{"\u0061lg":"EdDSA","alg":"EdDSA"}"#),
+            parse_strict_json::<serde_json::Value>(br#"{"\u0061lg":"EdDSA","alg":"EdDSA"}"#),
             Err(Error::InvalidToken)
         );
         assert_eq!(
-            reject_duplicate_json_keys(br#"{"outer":{"k":1,"k":2}}"#),
+            parse_strict_json::<serde_json::Value>(br#"{"outer":{"k":1,"k":2}}"#),
             Err(Error::InvalidToken)
         );
         assert_eq!(
-            reject_duplicate_json_keys(br#"{"arr":[{"k":1,"k":2}]}"#),
+            parse_strict_json::<serde_json::Value>(br#"{"arr":[{"k":1,"k":2}]}"#),
             Err(Error::InvalidToken)
         );
     }

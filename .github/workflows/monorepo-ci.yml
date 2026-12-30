@@ -517,6 +517,19 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Instalar PyYAML pinado por hash (6.0.4) para validação dual (PyYAML + stdlib)
+        shell: bash
+        run: |
+          set -euo pipefail
+          req="$(mktemp)"
+          trap 'rm -f "$req"' EXIT
+          cat <<'EOF' > "$req"
+          pyyaml==6.0.4 \
+            --hash=sha256:93bfb2459195406a518e2f487a9bbf01df240175f31e06f5a252ac6734c7bbf0 \
+            --hash=sha256:45e37dd647db9d67b757444c74060c064ace5fdaa08f42bf4fda3812275d423e \
+            --hash=sha256:e24bf71af8a432d7808fabff134d38dfe16d3cbb41f2873bb4b1e42422de0a1a
+          EOF
+          python3 -m pip install --no-cache-dir --require-hashes --no-deps -r "$req"
       - name: Executar testes Python de scripts (fronteira TCB de release isolada)
         run: |
           python3 -m unittest discover -s scripts/tests -p "test_*release_*.py" -v

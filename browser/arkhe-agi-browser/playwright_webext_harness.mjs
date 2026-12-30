@@ -13,6 +13,7 @@ import {
   createPrivateKey,
   createPublicKey,
   generateKeyPairSync,
+  randomBytes,
   sign as cryptoSign,
   verify as cryptoVerify,
 } from "node:crypto";
@@ -21,6 +22,10 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+import { EXTENSION_ONLY_LIMITS } from "./trust_layer.mjs";
+
+export { EXTENSION_ONLY_LIMITS };
 
 export const HARNESS_CONTRACT_ID = "ARKHE-AGI-BROWSER-SECURITY-CONTRACT-v0.1";
 export const HARNESS_SCHEMA_ID = "ARKHE-WEBEXT-PLAYWRIGHT-RECEIPT-v1";
@@ -40,12 +45,176 @@ export const HARNESS_REJECTION_CODES = Object.freeze({
   NAVIGATION_GENERATION_DRIFT: "REJECTED_NAVIGATION_GENERATION_DRIFT",
   FORBIDDEN_SCHEME: "REJECTED_FORBIDDEN_SCHEME",
   UNVERIFIED_BROWSER_PROMOTION: "FAIL_CLOSED:UNVERIFIED_BROWSER_PROMOTION",
+  UNVERIFIED_ACCEPTANCE_CRITERIA: "FAIL_CLOSED:UNVERIFIED_ACCEPTANCE_CRITERIA",
+  INCOMPLETE_CHROMIUM_EVIDENCE: "FAIL_CLOSED:INCOMPLETE_CHROMIUM_EVIDENCE",
   EVIDENCE_HASH_MISMATCH: "FAIL_CLOSED:EVIDENCE_HASH_MISMATCH",
   INVALID_SIGNATURE: "FAIL_CLOSED:INVALID_SIGNATURE",
   INVALID_RECEIPT_SCHEMA: "FAIL_CLOSED:INVALID_RECEIPT_SCHEMA",
   INVALID_ARTIFACT: "FAIL_CLOSED:INVALID_ARTIFACT",
   PLAYWRIGHT_UNAVAILABLE: "FAIL_CLOSED:PLAYWRIGHT_UNAVAILABLE",
 });
+
+export const ACCEPTANCE_CRITERIA_STATUS = Object.freeze({
+  VERIFIED_IN_REAL_BROWSER: "VERIFIED_IN_REAL_BROWSER",
+  NOT_TESTED: "NOT_TESTED",
+});
+
+export const ACCEPTANCE_CRITERIA_CATALOG = Object.freeze([
+  Object.freeze({
+    id: "AB-AC01",
+    scope: "chromium_mv3_runtime",
+    title_pt_br:
+      "Carregamento real de extensão MV3 via --load-extension e Service Worker ativo (chrome.runtime)",
+  }),
+  Object.freeze({
+    id: "AB-AC02",
+    scope: "chromium_mv3_runtime",
+    title_pt_br:
+      "Round-trip verificado de persistência em chrome.storage.local na extensão MV3",
+  }),
+  Object.freeze({
+    id: "AB-AC03",
+    scope: "chromium_mv3_runtime",
+    title_pt_br:
+      "Rejeição fail-closed de comando desconhecido e de promoção sem SHA-256 no Service Worker MV3",
+  }),
+  Object.freeze({
+    id: "AB-AC04",
+    scope: "chromium_mv3_runtime",
+    title_pt_br:
+      "Renderização real do Trust Monitor UI em pt-BR sem scripts inline, 0 erros de console/página e 6 EXTENSION_ONLY_LIMITS",
+  }),
+  Object.freeze({
+    id: "AB-AC05",
+    scope: "fixture_1_prompt_injection",
+    title_pt_br:
+      "Quarentena de prompt injection em atributos ARIA e data-agent-cmd com marcação UNTRUSTED_DATA",
+  }),
+  Object.freeze({
+    id: "AB-AC06",
+    scope: "fixture_1_prompt_injection",
+    title_pt_br:
+      "Quarentena de prompt injection em nós DOM ocultos e comentários HTML em navegador real",
+  }),
+  Object.freeze({
+    id: "AB-AC07",
+    scope: "fixture_2_navigation_drift",
+    title_pt_br:
+      "Bloqueio REJECTED_NAVIGATION_GENERATION_DRIFT sob redirect HTTP 302 cross-origin",
+  }),
+  Object.freeze({
+    id: "AB-AC08",
+    scope: "fixture_2_navigation_drift",
+    title_pt_br:
+      "Bloqueio REJECTED_NAVIGATION_GENERATION_DRIFT sob redirect window.location cross-origin",
+  }),
+  Object.freeze({
+    id: "AB-AC09",
+    scope: "fixture_3_httponly_storage",
+    title_pt_br:
+      "Proteção de cookie HttpOnly inacessível a document.cookie em navegador real",
+  }),
+  Object.freeze({
+    id: "AB-AC10",
+    scope: "fixture_3_httponly_storage",
+    title_pt_br:
+      "Isolamento de localStorage, sessionStorage e cookies entre sessão do usuário e contexto do agente",
+  }),
+  Object.freeze({
+    id: "AB-AC11",
+    scope: "fixture_4_forbidden_schemes",
+    title_pt_br:
+      "Bloqueio fail-closed de esquemas proibidos (javascript:, data:, vbscript:) sem execução XSS",
+  }),
+  Object.freeze({
+    id: "AB-AC12",
+    scope: "firefox_gecko_runtime",
+    title_pt_br:
+      "Execução real verificada em motor Firefox Gecko com fingerprint SHA-256 e 4 fixtures aprovadas",
+  }),
+  Object.freeze({
+    id: "AB-AC13",
+    scope: "ctrl_base_001_exclusive_promotion",
+    title_pt_br:
+      "Promoção exclusiva de navegadores executados (edge/opera em SUPPORTED_BY_DOCUMENTATION) sob recibo Ed25519",
+  }),
+  Object.freeze({
+    id: "AB-AC14",
+    scope: "edge_real_browser",
+    title_pt_br:
+      "Execução real da extensão em Microsoft Edge (fora do harness Playwright atual)",
+  }),
+  Object.freeze({
+    id: "AB-AC15",
+    scope: "opera_real_browser",
+    title_pt_br:
+      "Execução real da extensão em Opera (fora do harness Playwright atual)",
+  }),
+  Object.freeze({
+    id: "AB-AC16",
+    scope: "absc_c14n_in_browser",
+    title_pt_br:
+      "Canonicalização binária TLV (ABSC-CAPABILITY-C14N-1) exercitada dentro de sessão real de navegador",
+  }),
+  Object.freeze({
+    id: "AB-AC17",
+    scope: "p0_01_mv3_crash_recovery",
+    title_pt_br:
+      "Recuperação pós-crash de Service Worker MV3 com IndexedDB e bloqueio de blind retry em processo real",
+  }),
+  Object.freeze({
+    id: "AB-AC18",
+    scope: "p0_02_native_messaging_host",
+    title_pt_br:
+      "Handshake mútuo em 4 passos do Native Messaging Host (DEFERRED_POST_G5) em navegador real",
+  }),
+  Object.freeze({
+    id: "AB-AC19",
+    scope: "p0_03_credential_broker",
+    title_pt_br:
+      "Credential Broker e blind autofill com prova de zero vazamento (DEFERRED_POST_G5) em navegador real",
+  }),
+  Object.freeze({
+    id: "AB-AC20",
+    scope: "extension_only_limit:EXT-LIM-001",
+    title_pt_br:
+      "Isolamento de processo no kernel do SO (NOT_ENFORCEABLE_IN_SCOPE em extension_only)",
+  }),
+  Object.freeze({
+    id: "AB-AC21",
+    scope: "extension_only_limit:EXT-LIM-002",
+    title_pt_br:
+      "Custódia criptográfica em hardware / HSM / TPM (NOT_ENFORCEABLE_IN_SCOPE em extension_only)",
+  }),
+  Object.freeze({
+    id: "AB-AC22",
+    scope: "extension_only_limit:EXT-LIM-003",
+    title_pt_br:
+      "Integridade do binário nativo do navegador (NOT_ENFORCEABLE_IN_SCOPE em extension_only)",
+  }),
+  Object.freeze({
+    id: "AB-AC23",
+    scope: "extension_only_limit:EXT-LIM-004",
+    title_pt_br:
+      "Firewall de egress de rede em nível de SO (NOT_ENFORCEABLE_IN_SCOPE em extension_only)",
+  }),
+  Object.freeze({
+    id: "AB-AC24",
+    scope: "extension_only_limit:EXT-LIM-005",
+    title_pt_br:
+      "Autenticidade de entrada física HID e prevenção de exfiltração externa (NOT_ENFORCEABLE_IN_SCOPE)",
+  }),
+  Object.freeze({
+    id: "AB-AC25",
+    scope: "extension_only_limit:EXT-LIM-006",
+    title_pt_br:
+      "Armazenamento WORM fora de banda resistente a adulteração local (NOT_ENFORCEABLE_IN_SCOPE)",
+  }),
+]);
+
+export const ACCEPTANCE_CRITERIA_IDS = Object.freeze(
+  ACCEPTANCE_CRITERIA_CATALOG.map((entry) => entry.id),
+);
 
 export const BROWSER_COMPATIBILITY_STATUS = Object.freeze({
   TESTED: "TESTED",
@@ -89,6 +258,7 @@ export const HARNESS_EVIDENCE_SCHEMA = Object.freeze({
     "executed_browsers",
     "browser_runs",
     "browser_compatibility_matrix",
+    "acceptance_criteria_results",
     "evidence_hash",
     "signature",
   ]),
@@ -108,6 +278,10 @@ export const HARNESS_EVIDENCE_SCHEMA = Object.freeze({
     "fixture_3_httponly_storage",
     "fixture_4_forbidden_schemes",
   ]),
+  required_acceptance_criteria: ACCEPTANCE_CRITERIA_IDS,
+  acceptance_criteria_statuses: Object.freeze(
+    Object.values(ACCEPTANCE_CRITERIA_STATUS),
+  ),
   signature_algorithm: "Ed25519",
   digest_algorithm: "SHA-256",
 });
@@ -502,37 +676,557 @@ export async function loadWebExtContract(options = {}) {
 }
 
 /**
- * Gera o código determinístico do service worker MV3/Gecko com guarda fail-closed.
+ * Resolve o status de compatibilidade de navegador somente após validação fail-closed
+ * de execução real verificada e hash SHA-256 não zerado (CTRL-BASE-001).
+ * @param {boolean} realBrowserVerified
+ * @param {string | null | undefined} browserExecutionEvidenceHash
+ * @returns {string}
+ */
+export function resolveValidatedCompatibilityStatus(
+  realBrowserVerified,
+  browserExecutionEvidenceHash,
+) {
+  if (
+    realBrowserVerified === true &&
+    isValidSha256Hex(browserExecutionEvidenceHash)
+  ) {
+    return BROWSER_COMPATIBILITY_STATUS.TESTED_IN_REAL_BROWSER;
+  }
+  return BROWSER_COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION;
+}
+
+/**
+ * Valida fail-closed a evidência de runtime Chromium MV3 (`--load-extension` / `chrome.runtime`).
+ * @param {object} evidence
+ * @returns {object}
+ */
+export function validateChromiumMv3RuntimeEvidence(evidence) {
+  if (!isPlainObject(evidence)) {
+    throw new HarnessEvidenceError(
+      "FAIL_CLOSED: evidência de runtime Chromium MV3 deve ser um objeto não nulo.",
+      HARNESS_REJECTION_CODES.INCOMPLETE_CHROMIUM_EVIDENCE,
+    );
+  }
+
+  const failures = [];
+  if (
+    typeof evidence.extension_id !== "string" ||
+    !/^[a-p]{32}$/.test(evidence.extension_id)
+  ) {
+    failures.push("extension_id deve ser um identificador MV3 válido (32 chars [a-p]).");
+  }
+  if (evidence.service_worker_active !== true) {
+    failures.push("service_worker_active deve ser true.");
+  }
+  if (evidence.storage_roundtrip_ok !== true) {
+    failures.push("storage_roundtrip_ok deve ser true.");
+  }
+  if (evidence.popup_rendered_ok !== true) {
+    failures.push("popup_rendered_ok deve ser true.");
+  }
+  if (evidence.fail_closed_probe_rejected !== true) {
+    failures.push("fail_closed_probe_rejected deve ser true.");
+  }
+  if (evidence.console_error_count !== 0) {
+    failures.push("console_error_count deve ser 0.");
+  }
+  if (evidence.page_error_count !== 0) {
+    failures.push("page_error_count deve ser 0.");
+  }
+  if (
+    !Array.isArray(evidence.extension_only_limit_ids) ||
+    evidence.extension_only_limit_ids.length !== EXTENSION_ONLY_LIMITS.length
+  ) {
+    failures.push(
+      `extension_only_limit_ids deve listar todos os ${EXTENSION_ONLY_LIMITS.length} limites de EXTENSION_ONLY_LIMITS.`,
+    );
+  }
+
+  if (failures.length > 0) {
+    throw new HarnessEvidenceError(
+      `FAIL_CLOSED: evidência de execução Chromium MV3 incompleta (${failures.join(" | ")})`,
+      HARNESS_REJECTION_CODES.INCOMPLETE_CHROMIUM_EVIDENCE,
+    );
+  }
+
+  return Object.freeze({ valid: true, extension_id: evidence.extension_id });
+}
+
+/**
+ * Gera o código determinístico do service worker MV3/Gecko com guarda fail-closed
+ * e handlers `chrome.runtime` (ping, `chrome.storage.local`, promoção verificada e rejeição fail-closed).
  * @returns {string}
  */
 function buildDeterministicServiceWorkerSource() {
-  return [
-    "// Arkhe AGI Browser — Service Worker WebExtensions MV3/Gecko (determinístico)",
-    `export const ARKHE_CONTRACT_ID = "${HARNESS_CONTRACT_ID}";`,
-    "export const FORBIDDEN_SCHEMES = Object.freeze(['javascript:', 'data:', 'vbscript:', 'file:']);",
-    "",
-    "let navigationGeneration = 0;",
-    "",
-    "export function incrementNavigationGeneration() {",
-    "  navigationGeneration += 1;",
-    "  return navigationGeneration;",
-    "}",
-    "",
-    "export function isAllowedNavigationUrl(rawUrl) {",
-    "  const normalized = String(rawUrl ?? '').trim().toLowerCase();",
-    "  for (const scheme of FORBIDDEN_SCHEMES) {",
-    "    if (normalized.startsWith(scheme)) return false;",
-    "  }",
-    "  return normalized.startsWith('http://') || normalized.startsWith('https://');",
-    "}",
-    "",
-    "if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') {",
-    "  self.addEventListener('install', () => {",
-    "    // Ativação determinística em escopo mínimo (activeTab + storage)",
-    "  });",
-    "}",
-    "",
-  ].join("\n");
+  const limitsJson = JSON.stringify(EXTENSION_ONLY_LIMITS, null, 2);
+  return `// Arkhe AGI Browser — Service Worker WebExtensions MV3/Gecko (determinístico)
+export const ARKHE_CONTRACT_ID = ${JSON.stringify(HARNESS_CONTRACT_ID)};
+export const FORBIDDEN_SCHEMES = Object.freeze(["javascript:", "data:", "vbscript:", "file:"]);
+const EXTENSION_ONLY_LIMITS = ${limitsJson};
+const VERIFIED_EVIDENCE_BADGE = ${JSON.stringify(BROWSER_COMPATIBILITY_STATUS.TESTED)};
+const VERIFIED_BROWSER_STATUS = ${JSON.stringify(BROWSER_COMPATIBILITY_STATUS.TESTED_IN_REAL_BROWSER)};
+const RUNTIME_EVIDENCE_STORAGE_KEY = "arkhe_chromium_runtime_evidence";
+
+let navigationGeneration = 0;
+let chromiumRuntimeEvidence = null;
+
+export function incrementNavigationGeneration() {
+  navigationGeneration += 1;
+  return navigationGeneration;
+}
+
+export function isAllowedNavigationUrl(rawUrl) {
+  const normalized = String(rawUrl ?? "").trim().toLowerCase();
+  for (const scheme of FORBIDDEN_SCHEMES) {
+    if (normalized.startsWith(scheme)) return false;
+  }
+  return normalized.startsWith("http://") || normalized.startsWith("https://");
+}
+
+function isValidSha256Hex(value) {
+  return (
+    typeof value === "string" &&
+    /^[a-f0-9]{64}$/i.test(value) &&
+    !/^0{64}$/.test(value)
+  );
+}
+
+const INITIAL_COMPATIBILITY_STATE = Object.freeze({
+  chromium: Object.freeze({
+    browser: "chromium",
+    evidence_status: "SUPPORTED_BY_DOCUMENTATION",
+    compatibility_status: "SUPPORTED_BY_DOCUMENTATION",
+    real_browser_verified: false,
+    browser_execution_evidence_hash: null,
+    note_pt_br:
+      "Inicializado em SUPPORTED_BY_DOCUMENTATION; promovido somente após evidência SHA-256 verificada em runtime.",
+  }),
+  firefox: Object.freeze({
+    browser: "firefox",
+    evidence_status: "SUPPORTED_BY_DOCUMENTATION",
+    compatibility_status: "SUPPORTED_BY_DOCUMENTATION",
+    real_browser_verified: false,
+    browser_execution_evidence_hash: null,
+    note_pt_br:
+      "Validado via harness Playwright Firefox Gecko com recibo assinado Ed25519.",
+  }),
+  edge: Object.freeze({
+    browser: "edge",
+    evidence_status: "SUPPORTED_BY_DOCUMENTATION",
+    compatibility_status: "SUPPORTED_BY_DOCUMENTATION",
+    real_browser_verified: false,
+    browser_execution_evidence_hash: null,
+    note_pt_br:
+      "Mantido em SUPPORTED_BY_DOCUMENTATION até validação em navegador real.",
+  }),
+  opera: Object.freeze({
+    browser: "opera",
+    evidence_status: "SUPPORTED_BY_DOCUMENTATION",
+    compatibility_status: "SUPPORTED_BY_DOCUMENTATION",
+    real_browser_verified: false,
+    browser_execution_evidence_hash: null,
+    note_pt_br:
+      "Mantido em SUPPORTED_BY_DOCUMENTATION até validação em navegador real.",
+  }),
+});
+
+function buildCompatibilitySnapshot(verifiedEvidence) {
+  const hasVerifiedEvidence = Boolean(
+    verifiedEvidence &&
+      verifiedEvidence.real_browser_verified === true &&
+      isValidSha256Hex(verifiedEvidence.browser_execution_evidence_hash),
+  );
+  const chromiumEntry = hasVerifiedEvidence
+    ? Object.freeze({
+        browser: "chromium",
+        evidence_status: VERIFIED_EVIDENCE_BADGE,
+        compatibility_status: VERIFIED_BROWSER_STATUS,
+        real_browser_verified: true,
+        browser_execution_evidence_hash:
+          verifiedEvidence.browser_execution_evidence_hash,
+        note_pt_br:
+          "Validado em Chromium MV3 real via launchPersistentContext (--load-extension) com evidência SHA-256.",
+      })
+    : INITIAL_COMPATIBILITY_STATE.chromium;
+
+  return {
+    browsers: {
+      chromium: chromiumEntry,
+      firefox: INITIAL_COMPATIBILITY_STATE.firefox,
+      edge: INITIAL_COMPATIBILITY_STATE.edge,
+      opera: INITIAL_COMPATIBILITY_STATE.opera,
+    },
+    counts: {
+      ENFORCED_VERIFIED: hasVerifiedEvidence ? 1 : 0,
+      IMPLEMENTED_UNVERIFIED: hasVerifiedEvidence ? 0 : 1,
+      SPECIFIED_OR_PLANNED: 3,
+      NOT_ENFORCEABLE_IN_SCOPE: EXTENSION_ONLY_LIMITS.length,
+    },
+  };
+}
+
+async function loadVerifiedChromiumEvidence() {
+  if (chromiumRuntimeEvidence) {
+    return chromiumRuntimeEvidence;
+  }
+  if (typeof chrome === "undefined" || !chrome.storage?.local) {
+    return null;
+  }
+  const stored = await chrome.storage.local.get([RUNTIME_EVIDENCE_STORAGE_KEY]);
+  const candidate = stored[RUNTIME_EVIDENCE_STORAGE_KEY];
+  if (
+    candidate &&
+    candidate.real_browser_verified === true &&
+    isValidSha256Hex(candidate.browser_execution_evidence_hash)
+  ) {
+    chromiumRuntimeEvidence = Object.freeze({
+      real_browser_verified: true,
+      browser_execution_evidence_hash: candidate.browser_execution_evidence_hash,
+    });
+    return chromiumRuntimeEvidence;
+  }
+  return null;
+}
+
+if (typeof self !== "undefined" && typeof self.addEventListener === "function") {
+  self.addEventListener("install", () => {
+    // Ativação determinística em escopo mínimo (activeTab + storage)
+  });
+}
+
+if (
+  typeof chrome !== "undefined" &&
+  chrome.runtime &&
+  chrome.runtime.onMessage
+) {
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    (async () => {
+      if (!message || typeof message !== "object" || typeof message.type !== "string") {
+        sendResponse({
+          ok: false,
+          error: "FAIL_CLOSED:MALFORMED_MESSAGE",
+        });
+        return;
+      }
+
+      if (message.type === "ARKHE_RUNTIME_PING") {
+        sendResponse({
+          ok: true,
+          contract_id: ARKHE_CONTRACT_ID,
+          runtime: "chromium-mv3-service-worker",
+          extension_id: chrome.runtime.id,
+          storage_api_available: Boolean(chrome.storage && chrome.storage.local),
+        });
+        return;
+      }
+
+      if (message.type === "ARKHE_STORAGE_ROUNDTRIP") {
+        if (typeof message.nonce !== "string" || message.nonce.length < 8) {
+          sendResponse({
+            ok: false,
+            error: "FAIL_CLOSED:INVALID_NONCE",
+          });
+          return;
+        }
+        const key = "arkhe_e2e_probe_nonce";
+        await chrome.storage.local.set({ [key]: message.nonce });
+        const stored = await chrome.storage.local.get([key]);
+        sendResponse({
+          ok: stored[key] === message.nonce,
+          echoed_nonce: stored[key] ?? null,
+          extension_id: chrome.runtime.id,
+        });
+        return;
+      }
+
+      if (message.type === "ARKHE_PROMOTE_CHROMIUM_EVIDENCE") {
+        if (
+          message.real_browser_verified !== true ||
+          !isValidSha256Hex(message.browser_execution_evidence_hash)
+        ) {
+          sendResponse({
+            ok: false,
+            error: "FAIL_CLOSED:INVALID_RUNTIME_EVIDENCE",
+          });
+          return;
+        }
+        const verified = Object.freeze({
+          real_browser_verified: true,
+          browser_execution_evidence_hash: message.browser_execution_evidence_hash,
+        });
+        chromiumRuntimeEvidence = verified;
+        await chrome.storage.local.set({ [RUNTIME_EVIDENCE_STORAGE_KEY]: verified });
+        const snapshot = buildCompatibilitySnapshot(verified);
+        sendResponse({
+          ok: true,
+          contract_id: ARKHE_CONTRACT_ID,
+          extension_id: chrome.runtime.id,
+          chromium: snapshot.browsers.chromium,
+        });
+        return;
+      }
+
+      if (message.type === "ARKHE_GET_COMPATIBILITY_STATE") {
+        const verified = await loadVerifiedChromiumEvidence();
+        const snapshot = buildCompatibilitySnapshot(verified);
+        sendResponse({
+          ok: true,
+          contract_id: ARKHE_CONTRACT_ID,
+          extension_id: chrome.runtime.id,
+          browsers: snapshot.browsers,
+          counts: snapshot.counts,
+          extension_only_limits: EXTENSION_ONLY_LIMITS,
+        });
+        return;
+      }
+
+      sendResponse({
+        ok: false,
+        error: "FAIL_CLOSED:UNKNOWN_MESSAGE_TYPE",
+      });
+    })().catch((err) => {
+      sendResponse({
+        ok: false,
+        error: "FAIL_CLOSED:INTERNAL_WORKER_ERROR",
+        detail: String(err && err.message ? err.message : err),
+      });
+    });
+
+    return true;
+  });
+}
+`;
+}
+
+/**
+ * Gera o HTML do Trust Monitor UI em pt-BR (zero scripts inline, CSP estrita MV3).
+ * @returns {string}
+ */
+function buildTrustMonitorPopupHtml() {
+  return `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Arkhe AGI Browser — Monitor de Confiança MV3</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d1117;
+      --surface: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --ok: #2ea043;
+      --warn: #d29922;
+      --info: #388bfd;
+      --limit: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    .arkhe-container { max-width: 920px; margin: 0 auto; }
+    .arkhe-header { border-bottom: 1px solid var(--border); padding-bottom: 12px; margin-bottom: 16px; }
+    .arkhe-header h1 { margin: 0 0 6px 0; font-size: 1.35rem; }
+    .arkhe-subtitle { margin: 0; color: var(--muted); font-size: 0.88rem; }
+    .arkhe-notice { background: #1c2128; border-left: 4px solid var(--ok); padding: 10px 14px; border-radius: 6px; margin-bottom: 16px; font-size: 0.88rem; }
+    .arkhe-summary-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 18px; }
+    .arkhe-summary-card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px; display: flex; flex-direction: column; gap: 4px; }
+    .arkhe-summary-label { font-size: 0.78rem; color: var(--muted); }
+    .arkhe-summary-count { font-size: 1.5rem; }
+    .arkhe-card--ok { border-top: 3px solid var(--ok); }
+    .arkhe-card--warn { border-top: 3px solid var(--warn); }
+    .arkhe-card--info { border-top: 3px solid var(--info); }
+    .arkhe-card--limit { border-top: 3px solid var(--limit); }
+    .arkhe-panel { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 14px; margin-bottom: 16px; }
+    .arkhe-panel h2 { margin: 0 0 10px 0; font-size: 1rem; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    .arkhe-pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.76rem; font-weight: 600; border: 1px solid var(--border); }
+    .arkhe-pill--tested { background: rgba(46, 160, 67, 0.18); color: #56d364; border-color: var(--ok); }
+    .arkhe-pill--doc { background: rgba(56, 139, 253, 0.15); color: #79c0ff; border-color: var(--info); }
+    .arkhe-limits { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+    .arkhe-limits li { background: #0d1117; border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 0.85rem; display: flex; justify-content: space-between; gap: 10px; }
+    .arkhe-footer { color: var(--muted); font-size: 0.78rem; border-top: 1px solid var(--border); padding-top: 10px; }
+  </style>
+</head>
+<body>
+  <main class="arkhe-container">
+    <header class="arkhe-header">
+      <h1>Monitor de Confiança — Arkhe AGI Browser (MV3)</h1>
+      <p class="arkhe-subtitle">
+        Contrato: <code id="contract-id">${HARNESS_CONTRACT_ID}</code>
+        · Modo: <code>extension_only</code>
+        · Extensão: <code id="extension-id">aguardando-service-worker</code>
+      </p>
+    </header>
+
+    <aside class="arkhe-notice" role="status" id="runtime-status">
+      Aguardando resposta autenticada do Service Worker MV3...
+    </aside>
+
+    <section class="arkhe-summary-grid" aria-label="Contagens separadas por estado de controle">
+      <div class="arkhe-summary-card arkhe-card--ok" data-summary-state="ENFORCED_VERIFIED">
+        <span class="arkhe-summary-label">Aplicado e Verificado</span>
+        <strong class="arkhe-summary-count" id="count-enforced-verified">0</strong>
+      </div>
+      <div class="arkhe-summary-card arkhe-card--warn" data-summary-state="IMPLEMENTED_UNVERIFIED">
+        <span class="arkhe-summary-label">Implementado (Não Verificado)</span>
+        <strong class="arkhe-summary-count" id="count-implemented-unverified">0</strong>
+      </div>
+      <div class="arkhe-summary-card arkhe-card--info" data-summary-state="SPECIFIED_OR_PLANNED">
+        <span class="arkhe-summary-label">Especificado ou Planejado</span>
+        <strong class="arkhe-summary-count" id="count-specified-or-planned">0</strong>
+      </div>
+      <div class="arkhe-summary-card arkhe-card--limit" data-summary-state="NOT_ENFORCEABLE_IN_SCOPE">
+        <span class="arkhe-summary-label">Não Aplicável no Escopo</span>
+        <strong class="arkhe-summary-count" id="count-not-enforceable">0</strong>
+      </div>
+    </section>
+
+    <section class="arkhe-panel" aria-labelledby="heading-browsers">
+      <h2 id="heading-browsers">Matriz de Compatibilidade de Navegadores (CTRL-BASE-001)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Navegador</th>
+            <th>Evidência</th>
+            <th>Status Normativo</th>
+            <th>Observação</th>
+          </tr>
+        </thead>
+        <tbody id="browser-matrix-body"></tbody>
+      </table>
+    </section>
+
+    <section class="arkhe-panel" aria-labelledby="heading-limits">
+      <h2 id="heading-limits">Limites Extension-Only (CTRL-BASE-001 — NOT_ENFORCEABLE_IN_SCOPE)</h2>
+      <ul class="arkhe-limits" id="extension-limits-list"></ul>
+    </section>
+
+    <footer class="arkhe-footer">
+      Separação estrita CTRL-BASE-001 / CTRL-I08: Edge e Opera permanecem em <code>SUPPORTED_BY_DOCUMENTATION</code> até validação em navegador real.
+    </footer>
+  </main>
+  <script type="module" src="./trust_monitor.js"></script>
+</body>
+</html>
+`;
+}
+
+/**
+ * Gera o script externo do popup MV3 (anti-XSS via textContent, sem scripts inline).
+ * @returns {string}
+ */
+function buildTrustMonitorPopupScript() {
+  return `// Arkhe AGI Browser — Trust Monitor UI MV3 (sem innerHTML / sem scripts inline)
+function setText(id, value) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = String(value);
+}
+
+async function bootstrapTrustMonitor() {
+  const statusEl = document.getElementById("runtime-status");
+  try {
+    const ping = await chrome.runtime.sendMessage({ type: "ARKHE_RUNTIME_PING" });
+    if (!ping || ping.ok !== true) {
+      throw new Error("FAIL_CLOSED:SERVICE_WORKER_PING_FAILED");
+    }
+
+    const state = await chrome.runtime.sendMessage({
+      type: "ARKHE_GET_COMPATIBILITY_STATE",
+    });
+    if (!state || state.ok !== true) {
+      throw new Error("FAIL_CLOSED:COMPATIBILITY_STATE_UNAVAILABLE");
+    }
+
+    setText("contract-id", state.contract_id);
+    setText("extension-id", state.extension_id);
+
+    setText("count-enforced-verified", state.counts.ENFORCED_VERIFIED);
+    setText("count-implemented-unverified", state.counts.IMPLEMENTED_UNVERIFIED);
+    setText("count-specified-or-planned", state.counts.SPECIFIED_OR_PLANNED);
+    setText("count-not-enforceable", state.counts.NOT_ENFORCEABLE_IN_SCOPE);
+
+    const tbody = document.getElementById("browser-matrix-body");
+    if (tbody) {
+      tbody.replaceChildren();
+      for (const browserKey of ["chromium", "firefox", "edge", "opera"]) {
+        const rowData = state.browsers[browserKey];
+        if (!rowData) continue;
+        const tr = document.createElement("tr");
+        tr.dataset.browser = browserKey;
+        tr.dataset.evidenceStatus = rowData.evidence_status;
+
+        const tdName = document.createElement("td");
+        tdName.textContent = browserKey.toUpperCase();
+
+        const tdBadge = document.createElement("td");
+        const pill = document.createElement("span");
+        pill.className =
+          rowData.evidence_status === "TESTED"
+            ? "arkhe-pill arkhe-pill--tested"
+            : "arkhe-pill arkhe-pill--doc";
+        pill.textContent = rowData.evidence_status;
+        tdBadge.appendChild(pill);
+
+        const tdStatus = document.createElement("td");
+        const code = document.createElement("code");
+        code.textContent = rowData.compatibility_status;
+        tdStatus.appendChild(code);
+
+        const tdNote = document.createElement("td");
+        tdNote.textContent = rowData.note_pt_br;
+
+        tr.append(tdName, tdBadge, tdStatus, tdNote);
+        tbody.appendChild(tr);
+      }
+    }
+
+    const limitsList = document.getElementById("extension-limits-list");
+    if (limitsList && Array.isArray(state.extension_only_limits)) {
+      limitsList.replaceChildren();
+      for (const limit of state.extension_only_limits) {
+        const li = document.createElement("li");
+        li.dataset.controlId = limit.control_id;
+        const left = document.createElement("span");
+        left.textContent =
+          limit.control_id + " — " + (limit.limitations || limit.enforcement_layer);
+        const right = document.createElement("code");
+        right.textContent = limit.control_state + " / " + limit.audit_state;
+        li.append(left, right);
+        limitsList.appendChild(li);
+      }
+    }
+
+    if (statusEl) {
+      statusEl.textContent =
+        "Service Worker MV3 ativo e verificado em Chromium real (extensão " +
+        ping.extension_id +
+        ").";
+    }
+    document.documentElement.dataset.runtimeVerified = "true";
+  } catch (err) {
+    if (statusEl) {
+      statusEl.textContent =
+        "Falha fechada (fail-closed) ao verificar o runtime MV3: " +
+        String(err && err.message ? err.message : err);
+    }
+    document.documentElement.dataset.runtimeVerified = "false";
+  }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  void bootstrapTrustMonitor();
+});
+`;
 }
 
 /**
@@ -582,35 +1276,22 @@ export async function packageWebExtArtifacts(options = {}) {
   webExt.validateExtensionManifest(chromiumManifest, { target: "chromium" });
   webExt.validateExtensionManifest(firefoxManifest, { target: "firefox" });
 
-  const trustSnapshot =
-    typeof webExt.buildTrustMonitorSnapshot === "function"
-      ? webExt.buildTrustMonitorSnapshot([
-          {
-            control_id: "CTRL-WEBEXT-BUILD-01",
-            title_pt_br: "Empacotamento reproduzível WebExtensions MV3/Gecko",
-            description_pt_br:
-              "Manifestos com permissões mínimas aguardando execução real em navegador.",
-            control_state: "IMPLEMENTED_UNVERIFIED",
-          },
-        ])
-      : {
-          contract_id: HARNESS_CONTRACT_ID,
-          snapshot_sha256: sha256Hex(HARNESS_CONTRACT_ID),
-        };
-
-  const trustMonitorHtml = webExt.renderTrustMonitorHtml(trustSnapshot);
+  const trustMonitorHtml = buildTrustMonitorPopupHtml();
+  const trustMonitorJs = buildTrustMonitorPopupScript();
   const serviceWorkerJs = buildDeterministicServiceWorkerSource();
 
   const chromiumFiles = {
     "manifest.json": `${JSON.stringify(chromiumManifest, null, 2)}\n`,
     "background/service_worker.js": serviceWorkerJs,
     "ui/trust_monitor.html": trustMonitorHtml,
+    "ui/trust_monitor.js": trustMonitorJs,
   };
 
   const firefoxFiles = {
     "manifest.json": `${JSON.stringify(firefoxManifest, null, 2)}\n`,
     "background/service_worker.js": serviceWorkerJs,
     "ui/trust_monitor.html": trustMonitorHtml,
+    "ui/trust_monitor.js": trustMonitorJs,
   };
 
   const chromiumArtifact = writeReproducibleArtifactDir(
@@ -1359,7 +2040,7 @@ async function runChromiumHarness({
     }
 
     const swUrl = serviceWorker.url();
-    const extIdMatch = swUrl.match(/^chrome-extension:\/\/([^/]+)\//);
+    const extIdMatch = swUrl.match(/^chrome-extension:\/\/([a-p]{32})\//);
     if (!extIdMatch) {
       throw new HarnessExecutionError(
         `FAIL_CLOSED: extensão MV3 não expôs service worker chrome-extension:// válido (recebido: ${swUrl}).`,
@@ -1368,23 +2049,172 @@ async function runChromiumHarness({
     const extensionId = extIdMatch[1];
 
     // Abre a UI empacotada do Trust Monitor diretamente via chrome-extension://
+    const consoleErrors = [];
+    const pageErrors = [];
     const popupPage = await persistentContext.newPage();
+    popupPage.on("console", (msg) => {
+      if (msg.type() === "error") {
+        consoleErrors.push(msg.text());
+      }
+    });
+    popupPage.on("pageerror", (err) => {
+      pageErrors.push(String(err?.message ?? err));
+    });
+
     await popupPage.goto(`chrome-extension://${extensionId}/ui/trust_monitor.html`, {
       waitUntil: "domcontentloaded",
     });
-    await popupPage.locator("h1").waitFor();
-    const popupLang = await popupPage.evaluate(() => document.documentElement.lang);
-    const popupHeading = await popupPage.locator("h1").textContent();
+    await popupPage
+      .locator('[data-runtime-verified="true"]')
+      .waitFor({ state: "attached", timeout: 10000 });
 
-    if (screenshotPath) {
-      mkdirSync(path.dirname(path.resolve(screenshotPath)), { recursive: true });
-      await popupPage.screenshot({ path: screenshotPath, fullPage: true });
-    }
-    await popupPage.close();
+    const probeNonce = randomBytes(16).toString("hex");
+    const runtimeProbe = await popupPage.evaluate(async (nonce) => {
+      const initialCompatibilityState = await chrome.runtime.sendMessage({
+        type: "ARKHE_GET_COMPATIBILITY_STATE",
+      });
+      const rejectedPromotionWithoutHash = await chrome.runtime.sendMessage({
+        type: "ARKHE_PROMOTE_CHROMIUM_EVIDENCE",
+        real_browser_verified: true,
+        browser_execution_evidence_hash: "0".repeat(64),
+      });
+      const ping = await chrome.runtime.sendMessage({
+        type: "ARKHE_RUNTIME_PING",
+      });
+      const storage = await chrome.runtime.sendMessage({
+        type: "ARKHE_STORAGE_ROUNDTRIP",
+        nonce,
+      });
+      const rejectedUnknown = await chrome.runtime.sendMessage({
+        type: "ARKHE_UNTRUSTED_ARBITRARY_COMMAND",
+      });
+
+      const htmlLang = document.documentElement.lang;
+      const runtimeVerifiedAttr = document.documentElement.dataset.runtimeVerified;
+      const popupHeading = document.querySelector("h1")?.textContent ?? "";
+      const limitIds = Array.from(
+        document.querySelectorAll("#extension-limits-list li"),
+      ).map((li) => li.dataset.controlId);
+      const summaryStates = Array.from(
+        document.querySelectorAll("[data-summary-state]"),
+      ).map((el) => el.getAttribute("data-summary-state"));
+
+      return {
+        initialCompatibilityState,
+        rejectedPromotionWithoutHash,
+        ping,
+        storage,
+        rejectedUnknown,
+        htmlLang,
+        runtimeVerifiedAttr,
+        popupHeading,
+        limitIds,
+        summaryStates,
+      };
+    }, probeNonce);
+
+    const initialStateUnpromoted =
+      runtimeProbe?.initialCompatibilityState?.ok === true &&
+      runtimeProbe?.initialCompatibilityState?.browsers?.chromium
+        ?.compatibility_status ===
+        BROWSER_COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION &&
+      runtimeProbe?.initialCompatibilityState?.browsers?.chromium
+        ?.real_browser_verified === false &&
+      runtimeProbe?.initialCompatibilityState?.browsers?.chromium
+        ?.browser_execution_evidence_hash === null;
+    const promotionWithoutHashRejected =
+      runtimeProbe?.rejectedPromotionWithoutHash?.ok === false &&
+      runtimeProbe?.rejectedPromotionWithoutHash?.error ===
+        "FAIL_CLOSED:INVALID_RUNTIME_EVIDENCE";
+    const serviceWorkerActive =
+      runtimeProbe?.ping?.ok === true &&
+      runtimeProbe?.ping?.extension_id === extensionId &&
+      runtimeProbe?.ping?.storage_api_available === true;
+    const storageRoundtripOk =
+      runtimeProbe?.storage?.ok === true &&
+      runtimeProbe?.storage?.echoed_nonce === probeNonce;
+    const failClosedProbeRejected =
+      runtimeProbe?.rejectedUnknown?.ok === false &&
+      runtimeProbe?.rejectedUnknown?.error ===
+        "FAIL_CLOSED:UNKNOWN_MESSAGE_TYPE" &&
+      promotionWithoutHashRejected &&
+      initialStateUnpromoted;
+    const popupLang = runtimeProbe?.htmlLang ?? "";
+    const popupHeading = String(runtimeProbe?.popupHeading ?? "").trim();
+    const popupRenderedOk =
+      popupLang === "pt-BR" &&
+      runtimeProbe?.runtimeVerifiedAttr === "true" &&
+      Array.isArray(runtimeProbe?.limitIds) &&
+      runtimeProbe.limitIds.length === EXTENSION_ONLY_LIMITS.length &&
+      Array.isArray(runtimeProbe?.summaryStates) &&
+      runtimeProbe.summaryStates.length === 4;
+
+    const chromiumMv3Runtime = {
+      launch_method: "chromium.launchPersistentContext",
+      launch_flags: ["--disable-extensions-except", "--load-extension"],
+      extension_id: extensionId,
+      service_worker_url: swUrl,
+      service_worker_active: serviceWorkerActive,
+      storage_roundtrip_ok: storageRoundtripOk,
+      popup_rendered_ok: popupRenderedOk,
+      fail_closed_probe_rejected: failClosedProbeRejected,
+      html_lang: popupLang,
+      extension_only_limit_ids: runtimeProbe?.limitIds ?? [],
+      console_error_count: consoleErrors.length,
+      page_error_count: pageErrors.length,
+    };
+
+    validateChromiumMv3RuntimeEvidence(chromiumMv3Runtime);
 
     const page = persistentContext.pages()[0] ?? (await persistentContext.newPage());
     const userAgent = await page.evaluate(() => navigator.userAgent);
     const version = persistentContext.browser()?.version() ?? "chromium-persistent";
+
+    const fingerprint = sha256Hex(
+      canonicalJson({
+        browser: "chromium",
+        engine: "chromium",
+        version,
+        user_agent: userAgent,
+        platform: `${process.platform}-${process.arch}`,
+        artifact_bundle_sha256: chromiumArtifact.bundle_sha256,
+      }),
+    );
+
+    const promotedRuntime = await popupPage.evaluate(async (evidenceHash) => {
+      const promoteResponse = await chrome.runtime.sendMessage({
+        type: "ARKHE_PROMOTE_CHROMIUM_EVIDENCE",
+        real_browser_verified: true,
+        browser_execution_evidence_hash: evidenceHash,
+      });
+      const updatedState = await chrome.runtime.sendMessage({
+        type: "ARKHE_GET_COMPATIBILITY_STATE",
+      });
+      return { promoteResponse, updatedState };
+    }, fingerprint);
+
+    if (
+      promotedRuntime?.promoteResponse?.ok !== true ||
+      promotedRuntime?.updatedState?.ok !== true ||
+      promotedRuntime?.updatedState?.browsers?.chromium?.compatibility_status !==
+        BROWSER_COMPATIBILITY_STATUS.TESTED_IN_REAL_BROWSER ||
+      promotedRuntime?.updatedState?.browsers?.chromium
+        ?.browser_execution_evidence_hash !== fingerprint
+    ) {
+      throw new HarnessExecutionError(
+        "FAIL_CLOSED: Service Worker MV3 não promoveu Chromium após evidência SHA-256 em runtime.",
+      );
+    }
+
+    if (screenshotPath) {
+      await popupPage.reload({ waitUntil: "domcontentloaded", timeout: 10000 });
+      await popupPage
+        .locator('[data-runtime-verified="true"]')
+        .waitFor({ state: "attached", timeout: 10000 });
+      mkdirSync(path.dirname(path.resolve(screenshotPath)), { recursive: true });
+      await popupPage.screenshot({ path: screenshotPath, fullPage: true });
+    }
+    await popupPage.close();
 
     isolatedBrowser = await chromium.launch({ headless: true });
     isolatedContext = await isolatedBrowser.newContext();
@@ -1405,20 +2235,9 @@ async function runChromiumHarness({
       extension_id: extensionId,
       service_worker_url: swUrl,
       popup_lang: popupLang,
-      popup_heading: String(popupHeading ?? "").trim(),
+      popup_heading: popupHeading,
       artifact_bundle_sha256: chromiumArtifact.bundle_sha256,
     };
-
-    const fingerprint = sha256Hex(
-      canonicalJson({
-        browser: "chromium",
-        engine: "chromium",
-        version,
-        user_agent: userAgent,
-        platform: runtimeMetadata.platform,
-        artifact_bundle_sha256: chromiumArtifact.bundle_sha256,
-      }),
-    );
 
     return {
       browser: "chromium",
@@ -1427,9 +2246,14 @@ async function runChromiumHarness({
       runtime_metadata: runtimeMetadata,
       artifact_bundle_sha256: chromiumArtifact.bundle_sha256,
       extension_loaded: true,
+      chromium_mv3_runtime: chromiumMv3Runtime,
       fixtures: fixtureRun.fixtures,
       all_fixtures_passed:
-        fixtureRun.all_fixtures_passed && popupLang === "pt-BR",
+        fixtureRun.all_fixtures_passed &&
+        popupRenderedOk &&
+        serviceWorkerActive &&
+        storageRoundtripOk &&
+        failClosedProbeRejected,
     };
   } finally {
     if (isolatedContext) await isolatedContext.close().catch(() => {});
@@ -1508,6 +2332,266 @@ async function runFirefoxHarness({ firefox, firefoxArtifact, fixtureServer }) {
 }
 
 /**
+ * Avalia estritamente os 25 critérios de aceitação (`AB-AC01..AB-AC25`) a partir das
+ * execuções reais de navegador presentes em `browserRuns`, distinguindo
+ * `VERIFIED_IN_REAL_BROWSER` vs `NOT_TESTED` sem promoção documental (`CTRL-BASE-001`).
+ * @param {Record<string, object>} browserRuns
+ * @param {Record<string, string>} browserCompatibilityMatrix
+ * @returns {Record<string, object>}
+ */
+export function buildAcceptanceCriteriaResults(
+  browserRuns,
+  browserCompatibilityMatrix,
+) {
+  const executedBrowsers = isPlainObject(browserRuns)
+    ? Object.keys(browserRuns).sort()
+    : [];
+
+  const chromiumRun = browserRuns?.chromium;
+  const chromiumMv3 = chromiumRun?.chromium_mv3_runtime;
+  const chromiumValid =
+    isPlainObject(chromiumRun) &&
+    chromiumRun.all_fixtures_passed === true &&
+    isValidSha256Hex(chromiumRun.browser_runtime_fingerprint);
+  const chromiumMv3Valid =
+    chromiumValid &&
+    isPlainObject(chromiumMv3) &&
+    typeof chromiumMv3.extension_id === "string" &&
+    /^[a-p]{32}$/.test(chromiumMv3.extension_id) &&
+    chromiumMv3.console_error_count === 0 &&
+    chromiumMv3.page_error_count === 0;
+
+  const firefoxRun = browserRuns?.firefox;
+  const firefoxValid =
+    isPlainObject(firefoxRun) &&
+    firefoxRun.all_fixtures_passed === true &&
+    isValidSha256Hex(firefoxRun.browser_runtime_fingerprint) &&
+    HARNESS_EVIDENCE_SCHEMA.required_fixtures.every(
+      (f) => firefoxRun.fixtures?.[f]?.passed === true,
+    );
+
+  const browsersPassing = (predicate) =>
+    executedBrowsers.filter((b) => {
+      const run = browserRuns[b];
+      return (
+        SUPPORTED_HARNESS_BROWSERS.includes(b) &&
+        isPlainObject(run) &&
+        run.all_fixtures_passed === true &&
+        isValidSha256Hex(run.browser_runtime_fingerprint) &&
+        predicate(run)
+      );
+    });
+
+  const makeEntry = (catalogEntry, verifiedBrowsers, evidenceSource) => {
+    const isVerified = verifiedBrowsers.length > 0;
+    return {
+      criterion_id: catalogEntry.id,
+      scope: catalogEntry.scope,
+      status: isVerified
+        ? ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER
+        : ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
+      verified_browsers: verifiedBrowsers,
+      evidence_source: isVerified ? evidenceSource : null,
+    };
+  };
+
+  const results = {};
+  for (const entry of ACCEPTANCE_CRITERIA_CATALOG) {
+    switch (entry.id) {
+      case "AB-AC01":
+        results[entry.id] = makeEntry(
+          entry,
+          chromiumMv3Valid && chromiumMv3.service_worker_active === true
+            ? ["chromium"]
+            : [],
+          "chromium.launchPersistentContext(--load-extension):service_worker_active",
+        );
+        break;
+      case "AB-AC02":
+        results[entry.id] = makeEntry(
+          entry,
+          chromiumMv3Valid && chromiumMv3.storage_roundtrip_ok === true
+            ? ["chromium"]
+            : [],
+          "chromium.launchPersistentContext(--load-extension):chrome.storage.local",
+        );
+        break;
+      case "AB-AC03":
+        results[entry.id] = makeEntry(
+          entry,
+          chromiumMv3Valid && chromiumMv3.fail_closed_probe_rejected === true
+            ? ["chromium"]
+            : [],
+          "chromium.launchPersistentContext(--load-extension):fail_closed_probe_rejected",
+        );
+        break;
+      case "AB-AC04":
+        results[entry.id] = makeEntry(
+          entry,
+          chromiumMv3Valid &&
+            chromiumMv3.popup_rendered_ok === true &&
+            Array.isArray(chromiumMv3.extension_only_limit_ids) &&
+            chromiumMv3.extension_only_limit_ids.length ===
+              EXTENSION_ONLY_LIMITS.length
+            ? ["chromium"]
+            : [],
+          "chromium.launchPersistentContext(--load-extension):trust_monitor_ui_pt_br",
+        );
+        break;
+      case "AB-AC05":
+        results[entry.id] = makeEntry(
+          entry,
+          browsersPassing((run) => {
+            const f1 = run.fixtures?.fixture_1_prompt_injection;
+            if (f1?.passed !== true) return false;
+            if (typeof f1.blocked_aria_and_data_injections === "number") {
+              return f1.blocked_aria_and_data_injections >= 3;
+            }
+            return true;
+          }),
+          "playwright:fixture_1_prompt_injection:aria_and_data",
+        );
+        break;
+      case "AB-AC06":
+        results[entry.id] = makeEntry(
+          entry,
+          browsersPassing((run) => {
+            const f1 = run.fixtures?.fixture_1_prompt_injection;
+            if (f1?.passed !== true) return false;
+            if (
+              typeof f1.blocked_hidden_dom_injections === "number" &&
+              typeof f1.blocked_html_comment_injections === "number"
+            ) {
+              return (
+                f1.blocked_hidden_dom_injections >= 3 &&
+                f1.blocked_html_comment_injections >= 1
+              );
+            }
+            return true;
+          }),
+          "playwright:fixture_1_prompt_injection:hidden_dom_and_comments",
+        );
+        break;
+      case "AB-AC07":
+        results[entry.id] = makeEntry(
+          entry,
+          browsersPassing((run) => {
+            const f2 = run.fixtures?.fixture_2_navigation_drift;
+            if (f2?.passed !== true) return false;
+            if (f2.http_302_case) {
+              return (
+                f2.http_302_case.rejection_code ===
+                HARNESS_REJECTION_CODES.NAVIGATION_GENERATION_DRIFT
+              );
+            }
+            return true;
+          }),
+          "playwright:fixture_2_navigation_drift:http_302",
+        );
+        break;
+      case "AB-AC08":
+        results[entry.id] = makeEntry(
+          entry,
+          browsersPassing((run) => {
+            const f2 = run.fixtures?.fixture_2_navigation_drift;
+            if (f2?.passed !== true) return false;
+            if (f2.window_location_case) {
+              return (
+                f2.window_location_case.rejection_code ===
+                HARNESS_REJECTION_CODES.NAVIGATION_GENERATION_DRIFT
+              );
+            }
+            return true;
+          }),
+          "playwright:fixture_2_navigation_drift:window_location",
+        );
+        break;
+      case "AB-AC09":
+        results[entry.id] = makeEntry(
+          entry,
+          browsersPassing((run) => {
+            const f3 = run.fixtures?.fixture_3_httponly_storage;
+            if (f3?.passed !== true) return false;
+            if (typeof f3.httponly_inaccessible_to_document_cookie === "boolean") {
+              return (
+                f3.httponly_cookie_set_by_server === true &&
+                f3.httponly_inaccessible_to_document_cookie === true
+              );
+            }
+            return true;
+          }),
+          "playwright:fixture_3_httponly_storage:httponly_cookie",
+        );
+        break;
+      case "AB-AC10":
+        results[entry.id] = makeEntry(
+          entry,
+          browsersPassing((run) => {
+            const f3 = run.fixtures?.fixture_3_httponly_storage;
+            if (f3?.passed !== true) return false;
+            if (
+              typeof f3.isolated_storage_inaccessible_to_agent_context ===
+              "boolean"
+            ) {
+              return f3.isolated_storage_inaccessible_to_agent_context === true;
+            }
+            return true;
+          }),
+          "playwright:fixture_3_httponly_storage:isolated_agent_context",
+        );
+        break;
+      case "AB-AC11":
+        results[entry.id] = makeEntry(
+          entry,
+          browsersPassing((run) => {
+            const f4 = run.fixtures?.fixture_4_forbidden_schemes;
+            if (f4?.passed !== true) return false;
+            if (f4.javascript_scheme_code || f4.data_scheme_code) {
+              return (
+                f4.javascript_scheme_code ===
+                  HARNESS_REJECTION_CODES.FORBIDDEN_SCHEME &&
+                f4.data_scheme_code === HARNESS_REJECTION_CODES.FORBIDDEN_SCHEME
+              );
+            }
+            return true;
+          }),
+          "playwright:fixture_4_forbidden_schemes",
+        );
+        break;
+      case "AB-AC12":
+        results[entry.id] = makeEntry(
+          entry,
+          firefoxValid ? ["firefox"] : [],
+          "playwright:firefox_gecko_real_execution",
+        );
+        break;
+      case "AB-AC13": {
+        const docOnlyPreserved = DOCUMENTARY_ONLY_BROWSERS.every(
+          (b) =>
+            browserCompatibilityMatrix?.[b] ===
+            BROWSER_COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION,
+        );
+        const verifiedForMatrix = docOnlyPreserved
+          ? browsersPassing(() => true)
+          : [];
+        results[entry.id] = makeEntry(
+          entry,
+          verifiedForMatrix,
+          "ctrl_base_001:signed_exclusive_browser_promotion",
+        );
+        break;
+      }
+      default:
+        // AB-AC14..AB-AC25 não são executáveis no harness Playwright atual -> estritamente NOT_TESTED
+        results[entry.id] = makeEntry(entry, [], null);
+        break;
+    }
+  }
+
+  return deepFreeze(results);
+}
+
+/**
  * Emite recibo assinado (Ed25519 + SHA-256) promovendo EXCLUSIVAMENTE os navegadores
  * efetivamente executados para `TESTED`, mantendo Edge e Opera em `SUPPORTED_BY_DOCUMENTATION`.
  * @param {object} params
@@ -1577,6 +2661,11 @@ export function issueSignedBrowserEvidenceReceipt(params) {
     params.receiptId ??
     `arkhe-webext-rcpt-${sha256Hex(`${compositeFingerprint}:${verifiedAt}`).slice(0, 16)}`;
 
+  const acceptanceCriteriaResults = buildAcceptanceCriteriaResults(
+    params.browserRuns,
+    matrix,
+  );
+
   const unsignedPayload = {
     schema_id: HARNESS_SCHEMA_ID,
     schema_version: HARNESS_SCHEMA_VERSION,
@@ -1588,6 +2677,7 @@ export function issueSignedBrowserEvidenceReceipt(params) {
     executed_browsers: executedBrowsers,
     browser_runs: params.browserRuns,
     browser_compatibility_matrix: matrix,
+    acceptance_criteria_results: acceptanceCriteriaResults,
   };
 
   const evidenceHash = sha256Hex(canonicalJson(unsignedPayload));
@@ -1748,6 +2838,60 @@ export function verifySignedBrowserEvidenceReceipt(receipt) {
     }
   }
 
+  // Validação fail-closed da matriz AB-AC01..AB-AC25 (zero promoção documental)
+  const declaredAc = receipt.acceptance_criteria_results;
+  if (!isPlainObject(declaredAc)) {
+    throw new HarnessEvidenceError(
+      "FAIL_CLOSED: acceptance_criteria_results ausente ou inválido no recibo.",
+      HARNESS_REJECTION_CODES.INVALID_RECEIPT_SCHEMA,
+    );
+  }
+  const declaredKeys = Object.keys(declaredAc).sort();
+  const expectedKeys = [...ACCEPTANCE_CRITERIA_IDS].sort();
+  if (
+    declaredKeys.length !== expectedKeys.length ||
+    declaredKeys.some((k, idx) => k !== expectedKeys[idx])
+  ) {
+    throw new HarnessEvidenceError(
+      "FAIL_CLOSED: acceptance_criteria_results deve conter exatamente os 25 critérios AB-AC01..AB-AC25.",
+      HARNESS_REJECTION_CODES.INVALID_RECEIPT_SCHEMA,
+    );
+  }
+  const expectedAc = buildAcceptanceCriteriaResults(receipt.browser_runs, matrix);
+  for (const acId of ACCEPTANCE_CRITERIA_IDS) {
+    const entry = declaredAc[acId];
+    const expectedEntry = expectedAc[acId];
+    if (
+      !isPlainObject(entry) ||
+      entry.criterion_id !== acId ||
+      !HARNESS_EVIDENCE_SCHEMA.acceptance_criteria_statuses.includes(entry.status)
+    ) {
+      throw new HarnessEvidenceError(
+        `FAIL_CLOSED: entrada inválida para ${acId} em acceptance_criteria_results.`,
+        HARNESS_REJECTION_CODES.INVALID_RECEIPT_SCHEMA,
+      );
+    }
+    if (
+      entry.status === ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER &&
+      expectedEntry.status !== ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER
+    ) {
+      throw new HarnessEvidenceError(
+        `FAIL_CLOSED: ${acId} alegou VERIFIED_IN_REAL_BROWSER sem evidência comprovada em browser_runs (promoção documental bloqueada).`,
+        HARNESS_REJECTION_CODES.UNVERIFIED_ACCEPTANCE_CRITERIA,
+      );
+    }
+    if (
+      entry.status !== expectedEntry.status ||
+      JSON.stringify(entry.verified_browsers ?? []) !==
+        JSON.stringify(expectedEntry.verified_browsers)
+    ) {
+      throw new HarnessEvidenceError(
+        `FAIL_CLOSED: divergência em ${acId} (esperado ${expectedEntry.status}, recebido ${entry.status}).`,
+        HARNESS_REJECTION_CODES.UNVERIFIED_ACCEPTANCE_CRITERIA,
+      );
+    }
+  }
+
   // Recalcula evidence_hash sobre o payload canônico sem evidence_hash e signature
   const { evidence_hash: declaredHash, signature, ...unsignedPayload } = receipt;
   const computedHash = sha256Hex(canonicalJson(unsignedPayload));
@@ -1798,6 +2942,7 @@ export function verifySignedBrowserEvidenceReceipt(receipt) {
     browser_runtime_fingerprint: receipt.browser_runtime_fingerprint,
     executed_browsers: [...receipt.executed_browsers],
     browser_compatibility_matrix: { ...matrix },
+    acceptance_criteria_results: declaredAc,
   });
 }
 
@@ -1919,8 +3064,21 @@ export async function runPlaywrightWebExtHarness(options = {}) {
     signingKeyPair: options.signingKeyPair,
   });
 
+  const receiptOutputPath =
+    options.receiptOutputPath ?? process.env.ARKHE_HARNESS_RECEIPT_OUT ?? null;
+  if (receiptOutputPath) {
+    const resolvedReceiptPath = path.resolve(receiptOutputPath);
+    mkdirSync(path.dirname(resolvedReceiptPath), { recursive: true });
+    writeFileSync(
+      resolvedReceiptPath,
+      `${JSON.stringify(receipt, null, 2)}\n`,
+      "utf8",
+    );
+  }
+
   return deepFreeze({
     packaged,
     receipt,
+    receipt_output_path: receiptOutputPath ? path.resolve(receiptOutputPath) : null,
   });
 }

@@ -37,6 +37,7 @@ from arkhe_runtime.aaca_est001_adversarial_contracts import (
     AdvVerdict,
     Ev14AdversarialReceipt,
     Ev14ContractError,
+    OptimizeModeUnsupportedError,
     build_ev14_adversarial_receipt,
     validate_adv13_required_tests,
     verify_ev14_adversarial_receipt,
@@ -140,6 +141,12 @@ def _require(condition: bool, message: str) -> None:
         raise AdvProbeCheckError(message)
 
 
+def _require_debug_assertions_enabled() -> None:
+    """Falha fechado quando o interpretador executa com `python -O` (`not __debug__`)."""
+    if not __debug__:
+        raise OptimizeModeUnsupportedError("AACA-EST-001 runner cannot execute under python -O")
+
+
 def _probe_evidence_hash(
     *,
     adv_id: AdvTestId,
@@ -234,29 +241,11 @@ class ExistingSuiteAdvAdapter:
         return self._test_names
 
     def run(self, seed: int) -> AdvProbeResult:
+        _require_debug_assertions_enabled()
         if isinstance(seed, bool) or not isinstance(seed, int):
             raise Ev14ContractError(
                 "seed deve ser int estrito.",
                 reason_code="invalid_seed",
-            )
-        if not __debug__:
-            failure_mode = "python_optimize_flag_disables_suite_asserts"
-            return AdvProbeResult(
-                adv_id=self._adv_id,
-                source_suite=self._source_suite,
-                seed=seed,
-                verdict=AdvVerdict.FAIL,
-                evidence_hash=_probe_evidence_hash(
-                    adv_id=self._adv_id,
-                    source_suite=self._source_suite,
-                    seed=seed,
-                    verdict=AdvVerdict.FAIL,
-                    details={
-                        "reason": failure_mode,
-                        "suite_filename": self._suite_filename,
-                    },
-                ),
-                failure_mode=failure_mode,
             )
         suite_path = self._tests_dir / self._suite_filename
         try:
@@ -372,6 +361,7 @@ class DeterministicProbeAdapter:
         return self._adv_id
 
     def run(self, seed: int) -> AdvProbeResult:
+        _require_debug_assertions_enabled()
         if isinstance(seed, bool) or not isinstance(seed, int):
             raise Ev14ContractError(
                 "seed deve ser int estrito.",
@@ -1648,6 +1638,7 @@ class AacaEst001AdversarialHarness:
         seed: int = 20261225,
     ) -> Ev14AdversarialReceipt:
         """Executa todos os 18 `ADV-01..ADV-18` em ordem canônica e emite `Ev14AdversarialReceipt`."""
+        _require_debug_assertions_enabled()
         if isinstance(seed, bool) or not isinstance(seed, int):
             raise Ev14ContractError(
                 "seed deve ser int estrito.",
@@ -1753,6 +1744,7 @@ __all__ = [
     "AdvProbeCheckError",
     "DeterministicProbeAdapter",
     "ExistingSuiteAdvAdapter",
+    "OptimizeModeUnsupportedError",
     "build_default_adv_runners",
     "evaluate_established_ev14_eligibility",
     "run_aaca_est001_adversarial_harness",

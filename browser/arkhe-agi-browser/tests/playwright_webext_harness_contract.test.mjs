@@ -1,41 +1,24 @@
 /**
  * Suíte de testes unitários fail-closed de contrato em Node puro (sem Playwright)
- * para os Harnesses WebExtensions / Chromium MV3 do Arkhe AGI Browser:
+ * para o Harness WebExtensions do Arkhe AGI Browser:
  *   browser/arkhe-agi-browser/playwright_webext_harness.mjs
- *   browser/arkhe-agi-browser/chromium_mv3_e2e_harness.mjs
  *
  * Cobre empacotamento determinístico MV3/Gecko, guardas de navegação, schema e
- * verificação criptográfica Ed25519 de recibos, validação fail-closed do manifesto
- * e matriz de compatibilidade Chromium MV3, rejeição de navegadores não
+ * verificação criptográfica Ed25519 de recibos, rejeição de navegadores não
  * suportados (`edge`/`opera`) e indisponibilidade fail-closed do Playwright
  * (`FAIL_CLOSED:PLAYWRIGHT_UNAVAILABLE`).
  *
  * A execução real de browser (Chromium/Firefox) reside segregada em:
  *   browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs
- *   browser/arkhe-agi-browser/tests/chromium_mv3_e2e_harness.playwright.mjs
  */
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import {
-  COMPATIBILITY_STATUS,
-  ChromiumMv3HarnessError,
-  DEFERRED_DOCUMENTATION_BROWSERS,
-  EVIDENCE_BADGE,
-  buildBrowserCompatibilityMatrix,
-  buildChromiumMv3ExtensionManifest,
-  materializeChromiumMv3Extension,
-  resolveValidatedCompatibilityStatus,
-  runChromiumMv3E2eHarness,
-  validateBrowserCompatibilityMatrix,
-  validateChromiumMv3Manifest,
-} from "../chromium_mv3_e2e_harness.mjs";
-
+import { EXTENSION_ONLY_LIMITS as TRUST_LAYER_EXTENSION_ONLY_LIMITS } from "../trust_layer.mjs";
 import {
   HARNESS_CONTRACT_ID,
   HARNESS_SCHEMA_ID,
@@ -44,11 +27,17 @@ import {
   HARNESS_REJECTION_CODES,
   HARNESS_EVIDENCE_SCHEMA,
   BROWSER_COMPATIBILITY_STATUS,
+  ACCEPTANCE_CRITERIA_IDS,
+  ACCEPTANCE_CRITERIA_STATUS,
+  EXTENSION_ONLY_LIMITS,
   HarnessEvidenceError,
   HarnessExecutionError,
+  loadWebExtContract,
   packageWebExtArtifacts,
   evaluateNavigationDispatch,
   validateNavigationScheme,
+  resolveValidatedCompatibilityStatus,
+  validateChromiumMv3RuntimeEvidence,
   issueSignedBrowserEvidenceReceipt,
   verifySignedBrowserEvidenceReceipt,
   promoteManifestCompatibilityFromReceipt,
@@ -61,6 +50,24 @@ const SAMPLE_VALID_SHA256 =
   "a7f4e9c1b2d304856791abcdef0123456789abcdef0123456789abcdef012345";
 const SAMPLE_EXTENSION_ID = "abcdefghijklmnopabcdefghijklmnop";
 
+function buildSampleChromiumMv3Runtime(overrides = {}) {
+  return {
+    launch_method: "chromium.launchPersistentContext",
+    launch_flags: ["--disable-extensions-except", "--load-extension"],
+    extension_id: SAMPLE_EXTENSION_ID,
+    service_worker_url: `chrome-extension://${SAMPLE_EXTENSION_ID}/background/service_worker.js`,
+    service_worker_active: true,
+    storage_roundtrip_ok: true,
+    popup_rendered_ok: true,
+    fail_closed_probe_rejected: true,
+    html_lang: "pt-BR",
+    extension_only_limit_ids: EXTENSION_ONLY_LIMITS.map((l) => l.control_id),
+    console_error_count: 0,
+    page_error_count: 0,
+    ...overrides,
+  };
+}
+
 function buildSampleBrowserRun(browserName) {
   return {
     browser: browserName,
@@ -72,11 +79,36 @@ function buildSampleBrowserRun(browserName) {
     },
     artifact_bundle_sha256: SAMPLE_BUNDLE_HASH,
     extension_loaded: true,
+    ...(browserName === "chromium"
+      ? { chromium_mv3_runtime: buildSampleChromiumMv3Runtime() }
+      : {}),
     fixtures: {
-      fixture_1_prompt_injection: { passed: true },
-      fixture_2_navigation_drift: { passed: true },
-      fixture_3_httponly_storage: { passed: true },
-      fixture_4_forbidden_schemes: { passed: true },
+      fixture_1_prompt_injection: {
+        passed: true,
+        blocked_aria_and_data_injections: 3,
+        blocked_hidden_dom_injections: 3,
+        blocked_html_comment_injections: 1,
+      },
+      fixture_2_navigation_drift: {
+        passed: true,
+        http_302_case: {
+          rejection_code: HARNESS_REJECTION_CODES.NAVIGATION_GENERATION_DRIFT,
+        },
+        window_location_case: {
+          rejection_code: HARNESS_REJECTION_CODES.NAVIGATION_GENERATION_DRIFT,
+        },
+      },
+      fixture_3_httponly_storage: {
+        passed: true,
+        httponly_cookie_set_by_server: true,
+        httponly_inaccessible_to_document_cookie: true,
+        isolated_storage_inaccessible_to_agent_context: true,
+      },
+      fixture_4_forbidden_schemes: {
+        passed: true,
+        javascript_scheme_code: HARNESS_REJECTION_CODES.FORBIDDEN_SCHEME,
+        data_scheme_code: HARNESS_REJECTION_CODES.FORBIDDEN_SCHEME,
+      },
     },
     all_fixtures_passed: true,
   };
@@ -347,115 +379,101 @@ test("5. Adversarial: harness falha fechado com FAIL_CLOSED:PLAYWRIGHT_UNAVAILAB
   }
 });
 
-test("fail-closed: rejeita permissões proibidas, host_permissions amplas, CSP insegura e alegação TESTED sem SHA-256", () => {
+test("6. Fail-closed (migrado): rejeita permissões proibidas, host_permissions amplas, CSP insegura e alegação TESTED sem SHA-256", async () => {
+  const webExt = await loadWebExtContract();
+
   assert.throws(
     () =>
-      buildChromiumMv3ExtensionManifest({
+      webExt.buildChromeMv3Manifest({
         permissions: ["activeTab", "storage", "<all_urls>"],
       }),
-    (err) =>
-      err instanceof ChromiumMv3HarnessError &&
-      err.code === "FAIL_CLOSED:INVALID_MANIFEST",
+    (err) => err.code === "FAIL_CLOSED:INVALID_MANIFEST",
   );
 
   assert.throws(
     () =>
-      buildChromiumMv3ExtensionManifest({
+      webExt.buildChromeMv3Manifest({
         permissions: ["activeTab", "storage", "cookies"],
       }),
-    (err) =>
-      err instanceof ChromiumMv3HarnessError &&
-      err.code === "FAIL_CLOSED:INVALID_MANIFEST",
+    (err) => err.code === "FAIL_CLOSED:INVALID_MANIFEST",
   );
 
   assert.throws(
     () =>
-      buildChromiumMv3ExtensionManifest({
+      webExt.buildChromeMv3Manifest({
         hostPermissions: ["https://*/*"],
       }),
-    (err) =>
-      err instanceof ChromiumMv3HarnessError &&
-      err.code === "FAIL_CLOSED:INVALID_MANIFEST",
+    (err) => err.code === "FAIL_CLOSED:INVALID_MANIFEST",
   );
 
   assert.throws(
     () =>
-      buildChromiumMv3ExtensionManifest({
+      webExt.buildChromeMv3Manifest({
         extensionPagesCsp: "script-src 'self' 'unsafe-eval'; object-src 'none';",
       }),
-    (err) =>
-      err instanceof ChromiumMv3HarnessError &&
-      err.code === "FAIL_CLOSED:INVALID_MANIFEST",
+    (err) => err.code === "FAIL_CLOSED:INVALID_MANIFEST",
   );
 
   assert.throws(
     () =>
-      buildChromiumMv3ExtensionManifest({
-        compatibilityStatus: COMPATIBILITY_STATUS.TESTED_IN_REAL_BROWSER,
+      webExt.buildChromeMv3Manifest({
+        compatibilityStatus: BROWSER_COMPATIBILITY_STATUS.TESTED_IN_REAL_BROWSER,
         realBrowserVerified: false,
         browserExecutionEvidenceHash: null,
       }),
-    (err) =>
-      err instanceof ChromiumMv3HarnessError &&
-      err.code === "FAIL_CLOSED:INVALID_MANIFEST",
+    (err) => err.code === "FAIL_CLOSED:INVALID_MANIFEST",
   );
 
-  const tampered = buildChromiumMv3ExtensionManifest();
+  const tampered = webExt.buildChromeMv3Manifest();
   tampered.x_arkhe_metadata.compatibility_status = "TESTED";
   tampered.x_arkhe_metadata.real_browser_verified = true;
   tampered.x_arkhe_metadata.browser_execution_evidence_hash = "0".repeat(64);
   assert.throws(
-    () => validateChromiumMv3Manifest(tampered),
-    (err) =>
-      err instanceof ChromiumMv3HarnessError &&
-      err.code === "FAIL_CLOSED:INVALID_MANIFEST",
+    () => webExt.validateExtensionManifest(tampered, { target: "chromium" }),
+    (err) => err.code === "FAIL_CLOSED:INVALID_MANIFEST",
   );
 });
 
-test("fail-closed: proíbe promover Firefox, Edge ou Opera para TESTED na fase CHROMIUM_MV3_FIRST", () => {
-  const validMatrix = buildBrowserCompatibilityMatrix({
-    real_browser_verified: true,
-    browser_execution_evidence_hash: SAMPLE_VALID_SHA256,
-    extension_id: SAMPLE_EXTENSION_ID,
-    chromium_version: "136.0.0.0",
-    service_worker_active: true,
-    storage_roundtrip_ok: true,
-    popup_rendered_ok: true,
-    fail_closed_probe_rejected: true,
-    console_error_count: 0,
-    page_error_count: 0,
+test("7. Fail-closed (migrado): proíbe promover navegadores não executados (Firefox/Edge/Opera) para TESTED", () => {
+  const chromiumOnlyReceipt = issueSignedBrowserEvidenceReceipt({
+    browserRuns: {
+      chromium: buildSampleBrowserRun("chromium"),
+    },
+    verifiedAt: "2026-12-29T00:00:00.000Z",
   });
 
-  for (const browser of DEFERRED_DOCUMENTATION_BROWSERS) {
-    const forged = structuredClone(validMatrix);
-    forged.browsers[browser].evidence_status = EVIDENCE_BADGE.TESTED;
-    forged.browsers[browser].compatibility_status =
-      COMPATIBILITY_STATUS.TESTED_IN_REAL_BROWSER;
-    forged.browsers[browser].real_browser_verified = true;
-    forged.browsers[browser].browser_execution_evidence_hash = SAMPLE_VALID_SHA256;
-
+  for (const unexecutedBrowser of ["firefox", "edge", "opera"]) {
+    const forged = {
+      ...chromiumOnlyReceipt,
+      browser_compatibility_matrix: {
+        ...chromiumOnlyReceipt.browser_compatibility_matrix,
+        [unexecutedBrowser]: BROWSER_COMPATIBILITY_STATUS.TESTED,
+      },
+    };
     assert.throws(
-      () => validateBrowserCompatibilityMatrix(forged),
-      (err) =>
-        err instanceof ChromiumMv3HarnessError &&
-        err.code === "FAIL_CLOSED:DEFERRED_BROWSER_CANNOT_CLAIM_TESTED",
-      `Forjar TESTED em ${browser} deve falhar fechado`,
+      () => verifySignedBrowserEvidenceReceipt(forged),
+      (err) => {
+        assert.ok(err instanceof HarnessEvidenceError);
+        assert.equal(
+          err.code,
+          HARNESS_REJECTION_CODES.UNVERIFIED_BROWSER_PROMOTION,
+        );
+        return true;
+      },
+      `Forjar TESTED em ${unexecutedBrowser} deve falhar fechado`,
     );
   }
 });
 
-test("fail-closed: rejeita evidência Chromium incompleta ou com erros de console/página", () => {
-  const baseEvidence = {
-    real_browser_verified: true,
-    browser_execution_evidence_hash: SAMPLE_VALID_SHA256,
-    extension_id: SAMPLE_EXTENSION_ID,
-    service_worker_active: true,
-    storage_roundtrip_ok: true,
-    popup_rendered_ok: true,
-    fail_closed_probe_rejected: true,
-    console_error_count: 0,
-    page_error_count: 0,
-  };
+test("8. Fail-closed (migrado): rejeita evidência Chromium MV3 incompleta ou com erros de console/página", () => {
+  assert.strictEqual(
+    EXTENSION_ONLY_LIMITS,
+    TRUST_LAYER_EXTENSION_ONLY_LIMITS,
+    "EXTENSION_ONLY_LIMITS deve ser importado de trust_layer.mjs sem redeclaração",
+  );
+
+  const validRuntime = buildSampleChromiumMv3Runtime();
+  assert.equal(validateChromiumMv3RuntimeEvidence(validRuntime).valid, true);
 
   for (const mutation of [
     { service_worker_active: false },
@@ -464,33 +482,34 @@ test("fail-closed: rejeita evidência Chromium incompleta ou com erros de consol
     { fail_closed_probe_rejected: false },
     { console_error_count: 1 },
     { page_error_count: 1 },
-    { browser_execution_evidence_hash: "0".repeat(64) },
+    { extension_id: "invalid-id" },
+    { extension_only_limit_ids: [] },
   ]) {
     assert.throws(
-      () => buildBrowserCompatibilityMatrix({ ...baseEvidence, ...mutation }),
+      () => validateChromiumMv3RuntimeEvidence({ ...validRuntime, ...mutation }),
       (err) =>
-        err instanceof ChromiumMv3HarnessError &&
-        err.code === "FAIL_CLOSED:INCOMPLETE_CHROMIUM_EVIDENCE",
+        err instanceof HarnessEvidenceError &&
+        err.code === HARNESS_REJECTION_CODES.INCOMPLETE_CHROMIUM_EVIDENCE,
     );
   }
 });
 
-test("materialização da extensão MV3 gera artefatos determinísticos, pt-BR e sem scripts inline", async () => {
-  const tempDir = await mkdtemp(path.join(os.tmpdir(), "arkhe-mv3-mat-test-"));
+test("9. Materialização MV3/Gecko (migrado): gera artefatos determinísticos, pt-BR, sem scripts inline e sem promoção estática", async () => {
+  const buildDir = mkdtempSync(path.join(os.tmpdir(), "arkhe-mv3-mat-test-"));
   try {
-    const first = await materializeChromiumMv3Extension(tempDir);
-    const second = await materializeChromiumMv3Extension(tempDir);
-    assert.equal(first.manifestSha256, second.manifestSha256);
-    assert.match(first.manifestSha256, /^[a-f0-9]{64}$/);
-    assert.deepEqual(first.files, [
-      "manifest.json",
-      "background/service_worker.js",
-      "ui/trust_monitor.html",
-      "ui/trust_monitor.js",
-    ]);
+    const packaged = await packageWebExtArtifacts({ buildDir });
+    assert.deepEqual(
+      Object.keys(packaged.artifacts.chromium.files).sort(),
+      [
+        "background/service_worker.js",
+        "manifest.json",
+        "ui/trust_monitor.html",
+        "ui/trust_monitor.js",
+      ],
+    );
 
-    const swSource = await readFile(
-      path.join(tempDir, "background/service_worker.js"),
+    const swSource = readFileSync(
+      path.join(packaged.artifacts.chromium.dir, "background/service_worker.js"),
       "utf8",
     );
     assert.ok(
@@ -501,36 +520,139 @@ test("materialização da extensão MV3 gera artefatos determinísticos, pt-BR e
 
     assert.equal(
       resolveValidatedCompatibilityStatus(false, SAMPLE_VALID_SHA256),
-      COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION,
+      BROWSER_COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION,
     );
     assert.equal(
       resolveValidatedCompatibilityStatus(true, "0".repeat(64)),
-      COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION,
+      BROWSER_COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION,
     );
     assert.equal(
       resolveValidatedCompatibilityStatus(true, SAMPLE_VALID_SHA256),
-      COMPATIBILITY_STATUS.TESTED_IN_REAL_BROWSER,
+      BROWSER_COMPATIBILITY_STATUS.TESTED_IN_REAL_BROWSER,
     );
 
-    const popupHtml = await readFile(
-      path.join(tempDir, "ui/trust_monitor.html"),
+    const popupHtml = readFileSync(
+      path.join(packaged.artifacts.chromium.dir, "ui/trust_monitor.html"),
       "utf8",
     );
     assert.ok(popupHtml.includes('<html lang="pt-BR">'));
     assert.ok(!/<script(?![^>]*\bsrc=)/i.test(popupHtml));
   } finally {
-    await rm(tempDir, { recursive: true, force: true });
+    rmSync(buildDir, { recursive: true, force: true });
   }
 });
 
-test("fail-closed: ausência de Playwright lança FAIL_CLOSED:PLAYWRIGHT_UNAVAILABLE sem mock", async () => {
-  await assert.rejects(
-    () =>
-      runChromiumMv3E2eHarness({
-        playwrightModulePath: "/nonexistent/path/playwright-missing.mjs",
-      }),
-    (err) =>
-      err instanceof ChromiumMv3HarnessError &&
-      err.code === "FAIL_CLOSED:PLAYWRIGHT_UNAVAILABLE",
+test("10. Consumidor AB-AC01..AB-AC25: recibo distingue estritamente VERIFIED_IN_REAL_BROWSER vs NOT_TESTED e bloqueia promoção documental", () => {
+  assert.equal(ACCEPTANCE_CRITERIA_IDS.length, 25);
+  assert.equal(ACCEPTANCE_CRITERIA_IDS[0], "AB-AC01");
+  assert.equal(ACCEPTANCE_CRITERIA_IDS[24], "AB-AC25");
+  assert.deepEqual(
+    HARNESS_EVIDENCE_SCHEMA.required_acceptance_criteria,
+    ACCEPTANCE_CRITERIA_IDS,
   );
+
+  // Caso A: somente Chromium executado -> AB-AC01..11 e AB-AC13 verificados; AB-AC12 e AB-AC14..25 em NOT_TESTED
+  const chromiumReceipt = issueSignedBrowserEvidenceReceipt({
+    browserRuns: {
+      chromium: buildSampleBrowserRun("chromium"),
+    },
+    verifiedAt: "2026-12-29T00:00:00.000Z",
+  });
+
+  const acChromium = chromiumReceipt.acceptance_criteria_results;
+  assert.equal(Object.keys(acChromium).length, 25);
+  for (const id of [
+    "AB-AC01",
+    "AB-AC02",
+    "AB-AC03",
+    "AB-AC04",
+    "AB-AC05",
+    "AB-AC06",
+    "AB-AC07",
+    "AB-AC08",
+    "AB-AC09",
+    "AB-AC10",
+    "AB-AC11",
+    "AB-AC13",
+  ]) {
+    assert.equal(
+      acChromium[id].status,
+      ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
+      `${id} deve ser VERIFIED_IN_REAL_BROWSER após execução Chromium`,
+    );
+  }
+  for (const id of [
+    "AB-AC12",
+    "AB-AC14",
+    "AB-AC15",
+    "AB-AC16",
+    "AB-AC17",
+    "AB-AC18",
+    "AB-AC19",
+    "AB-AC20",
+    "AB-AC21",
+    "AB-AC22",
+    "AB-AC23",
+    "AB-AC24",
+    "AB-AC25",
+  ]) {
+    assert.equal(
+      acChromium[id].status,
+      ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
+      `${id} deve permanecer NOT_TESTED sem execução real correspondente`,
+    );
+    assert.deepEqual(acChromium[id].verified_browsers, []);
+  }
+
+  // Caso B: Chromium + Firefox executados -> AB-AC01..13 verificados; AB-AC14..25 em NOT_TESTED
+  const dualReceipt = issueSignedBrowserEvidenceReceipt({
+    browserRuns: {
+      chromium: buildSampleBrowserRun("chromium"),
+      firefox: buildSampleBrowserRun("firefox"),
+    },
+    verifiedAt: "2026-12-29T00:00:00.000Z",
+  });
+  assert.equal(
+    dualReceipt.acceptance_criteria_results["AB-AC12"].status,
+    ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
+  );
+  assert.deepEqual(
+    dualReceipt.acceptance_criteria_results["AB-AC12"].verified_browsers,
+    ["firefox"],
+  );
+  for (let i = 14; i <= 25; i += 1) {
+    const id = `AB-AC${String(i).padStart(2, "0")}`;
+    assert.equal(
+      dualReceipt.acceptance_criteria_results[id].status,
+      ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
+    );
+  }
+
+  // Caso C (Negativo fail-closed): forjar VERIFIED_IN_REAL_BROWSER em AB-AC12 (sem Firefox), AB-AC14 (Edge) ou AB-AC20 (EXT-LIM-001) falha fechado
+  for (const forgedId of ["AB-AC12", "AB-AC14", "AB-AC20"]) {
+    const forgedReceipt = {
+      ...chromiumReceipt,
+      acceptance_criteria_results: {
+        ...chromiumReceipt.acceptance_criteria_results,
+        [forgedId]: {
+          ...chromiumReceipt.acceptance_criteria_results[forgedId],
+          status: ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
+          verified_browsers: ["chromium"],
+          evidence_source: "documentary_claim",
+        },
+      },
+    };
+    assert.throws(
+      () => verifySignedBrowserEvidenceReceipt(forgedReceipt),
+      (err) => {
+        assert.ok(err instanceof HarnessEvidenceError);
+        assert.equal(
+          err.code,
+          HARNESS_REJECTION_CODES.UNVERIFIED_ACCEPTANCE_CRITERIA,
+        );
+        return true;
+      },
+      `Forjar VERIFIED_IN_REAL_BROWSER em ${forgedId} deve falhar fechado`,
+    );
+  }
 });

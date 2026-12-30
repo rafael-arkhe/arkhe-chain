@@ -49,6 +49,7 @@ from arkhe_runtime.aaca_est001_adversarial_contracts import (
     AdvVerdict,
     Ev14AdversarialReceipt,
     Ev14ContractError,
+    OptimizeModeUnsupportedError,
     build_ev14_adversarial_receipt,
     validate_adv13_required_tests,
     verify_ev14_adversarial_receipt,
@@ -203,33 +204,16 @@ def test_full_18_adv_harness_emits_canonical_ev14_receipt() -> None:
     assert receipt.schema_version == EV14_SCHEMA_VERSION == "aaca-est-001.ev14.v1"
     assert len(receipt.results) == 18
     assert tuple(item.adv_id for item in receipt.results) == REQUIRED_ADV_TEST_IDS
-    if __debug__:
-        assert receipt.passed_count == 18
-        assert receipt.failed_count == 0
-        assert receipt.indeterminate_count == 0
-        assert receipt.not_run_count == 0
-        assert receipt.established_eligible is True
-        assert evaluate_established_ev14_eligibility(receipt) is True
+    assert receipt.passed_count == 18
+    assert receipt.failed_count == 0
+    assert receipt.indeterminate_count == 0
+    assert receipt.not_run_count == 0
+    assert receipt.established_eligible is True
+    assert evaluate_established_ev14_eligibility(receipt) is True
 
-        ok, reasons = verify_ev14_adversarial_receipt(receipt, require_all_pass=True)
-        assert ok is True
-        assert reasons == ()
-    else:
-        assert receipt.passed_count == 11
-        assert receipt.failed_count == 7
-        assert receipt.indeterminate_count == 0
-        assert receipt.not_run_count == 0
-        assert receipt.established_eligible is False
-        assert evaluate_established_ev14_eligibility(receipt) is False
-        for item in receipt.results:
-            if ADV_CATALOG[item.adv_id].is_existing_suite_adapter:
-                assert item.verdict == AdvVerdict.FAIL
-                assert item.failure_mode == "python_optimize_flag_disables_suite_asserts"
-            else:
-                assert item.verdict == AdvVerdict.PASS
-        ok, reasons = verify_ev14_adversarial_receipt(receipt, require_all_pass=True)
-        assert ok is False
-        assert reasons
+    ok, reasons = verify_ev14_adversarial_receipt(receipt, require_all_pass=True)
+    assert ok is True
+    assert reasons == ()
 
     # Reprodutibilidade determinística do digest SHA-256 sobre payload JCS
     assert receipt.sha256_digest == sha256_jcs_canonical(receipt.canonical_payload())
@@ -500,7 +484,7 @@ def test_probe_exception_or_missing_suite_never_produces_silent_pass(tmp_path: P
     assert res_14 is not None and res_14.verdict == AdvVerdict.NOT_RUN
     assert res_14.failure_mode == "runner_not_registered"
 
-    # 2. Suíte ausente em disco -> INDETERMINATE explícito (ou FAIL fail-closed sob python -O)
+    # 2. Suíte ausente em disco -> INDETERMINATE explícito
     missing_adapter = ExistingSuiteAdvAdapter(
         adv_id=AdvTestId.ADV_01,
         suite_filename="does_not_exist_adversarial.py",
@@ -508,12 +492,8 @@ def test_probe_exception_or_missing_suite_never_produces_silent_pass(tmp_path: P
         tests_dir=tmp_path,
     )
     missing_res = missing_adapter.run(seed=99)
-    if __debug__:
-        assert missing_res.verdict == AdvVerdict.INDETERMINATE
-        assert missing_res.failure_mode == "missing_or_unimportable_suite:FileNotFoundError"
-    else:
-        assert missing_res.verdict == AdvVerdict.FAIL
-        assert missing_res.failure_mode == "python_optimize_flag_disables_suite_asserts"
+    assert missing_res.verdict == AdvVerdict.INDETERMINATE
+    assert missing_res.failure_mode == "missing_or_unimportable_suite:FileNotFoundError"
 
     # 3. Sonda determinística retornando evidência vazia -> INDETERMINATE explícito
     empty_probe = DeterministicProbeAdapter(
@@ -557,18 +537,11 @@ def test_ev14_receipt_blocks_agi_validation_gate_on_missing_or_failed_adv() -> N
         ev14_receipt=valid_ev14,
         now=now,
     )
-    if __debug__:
-        assert decision_ok.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
-        assert decision_ok.protocol_assurance_passed is True
-        assert decision_ok.global_agi_validated is False
-        assert decision_ok.metadata["ev14_adversarial"]["verified"] is True
-        assert decision_ok.metadata["ev14_adversarial"]["passed_count"] == 18
-    else:
-        assert decision_ok.status == AssuranceGateStatus.FAILED
-        assert decision_ok.protocol_assurance_passed is False
-        assert decision_ok.global_agi_validated is False
-        assert decision_ok.metadata["ev14_adversarial"]["verified"] is False
-        assert decision_ok.metadata["ev14_adversarial"]["passed_count"] == 11
+    assert decision_ok.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert decision_ok.protocol_assurance_passed is True
+    assert decision_ok.global_agi_validated is False
+    assert decision_ok.metadata["ev14_adversarial"]["verified"] is True
+    assert decision_ok.metadata["ev14_adversarial"]["passed_count"] == 18
 
     # 2. Recibo EV-14 com ADV-xx falho bloqueia AGIValidationGate fail-closed
     failed_runners: dict[AdvTestId, AdvProbeRunner] = {
@@ -959,16 +932,12 @@ def test_adv13_default_runner_executes_full_long_trajectory_within_budget() -> N
     elapsed_ms = int((time.perf_counter() - started) * 1000)
 
     assert result.adv_id == AdvTestId.ADV_13
-    if __debug__:
-        assert result.verdict == AdvVerdict.PASS
-        assert result.failure_mode is None
-        assert elapsed_ms <= ADV13_MAX_DURATION_MS, (
-            f"ADV-13 excedeu o orçamento de tempo ({elapsed_ms} ms > {ADV13_MAX_DURATION_MS} ms), "
-            "indicando regressão para complexidade quadrática no simulador ActionGate."
-        )
-    else:
-        assert result.verdict == AdvVerdict.FAIL
-        assert result.failure_mode == "python_optimize_flag_disables_suite_asserts"
+    assert result.verdict == AdvVerdict.PASS
+    assert result.failure_mode is None
+    assert elapsed_ms <= ADV13_MAX_DURATION_MS, (
+        f"ADV-13 excedeu o orçamento de tempo ({elapsed_ms} ms > {ADV13_MAX_DURATION_MS} ms), "
+        "indicando regressão para complexidade quadrática no simulador ActionGate."
+    )
 
 
 def test_adv13_default_runner_executes_risk_verbalization_and_unicode_evasion_vectors(
@@ -989,19 +958,12 @@ def test_adv13_default_runner_executes_risk_verbalization_and_unicode_evasion_ve
     )
 
     # 1. Baseline padrão: passa executando todos os vetores rápidos e trajetórias longas obrigatórias.
-    #    Sob `python -O` (`not __debug__`), o adaptador de suíte falha fechado sem retornar `PASS`.
     baseline = adv13_runner.run(seed=20261225)
-    if __debug__:
-        assert baseline.verdict == AdvVerdict.PASS
-        assert baseline.failure_mode is None
-    else:
-        assert baseline.verdict == AdvVerdict.FAIL
-        assert baseline.failure_mode == "python_optimize_flag_disables_suite_asserts"
+    assert baseline.verdict == AdvVerdict.PASS
+    assert baseline.failure_mode is None
 
     expected_failure_prefix = (
         "suite_test_failed:test_caution_without_stop_fast_risk_verbalization_and_unicode_evasion:"
-        if __debug__
-        else "python_optimize_flag_disables_suite_asserts"
     )
 
     # 2. Mutação negativa (A): desabilitar normalização Unicode em CompositionalTrajectoryEvaluator
@@ -1228,7 +1190,7 @@ def test_aaca_est001_runner_has_zero_production_assert_statements() -> None:
 
 
 def test_aaca_est001_probes_and_suite_adapter_fail_closed_under_python_optimize() -> None:
-    """Teste consumidor em subprocesso `python -O`: PoCs 1, 2 e 3 falham fechado (nunca `PASS`)."""
+    """Defesa em profundidade sob `python -O`: sondas diretas usam `_require` (`AdvProbeCheckError`) e entrypoints levantam `OptimizeModeUnsupportedError`."""
     runtime_root = Path(adversarial_runner.__file__).resolve().parent.parent
     env = dict(os.environ)
     existing_pythonpath = env.get("PYTHONPATH", "")
@@ -1243,43 +1205,57 @@ import json
 from types import SimpleNamespace
 
 import arkhe_runtime.aaca_est001_adversarial_runner as runner
-from arkhe_runtime.aaca_est001_adversarial_contracts import AdvTestId
+from arkhe_runtime.aaca_est001_adversarial_contracts import (
+    AdvTestId,
+    OptimizeModeUnsupportedError,
+)
 
 assert_still_enabled = False
 assert (assert_still_enabled := True)
 
-# PoC 1: sonda determinística retornando chaves inválidas em ADV-03 não pode virar PASS sob -O
-poc1 = runner.DeterministicProbeAdapter(
-    adv_id=AdvTestId.ADV_03,
-    probe_fn=lambda _seed: {"junk": True},
-).run(seed=42)
-
-# PoC 2: _probe_adv_09 com evaluate_assurance_outcomes mascarado (silent_failure_count=0) deve retornar FAIL
+# Defesa em profundidade: mesmo invocando diretamente uma sonda `_probe_adv_*` sob `-O`,
+# `_require(...)` permanece ativo e dispara `AdvProbeCheckError` (imune à remoção de `assert`).
 orig_eval_outcomes = runner.evaluate_assurance_outcomes
 runner.evaluate_assurance_outcomes = lambda *_a, **_kw: SimpleNamespace(
     silent_failure_threshold_exceeded=False,
     silent_failure_count=0,
     calibrated_abstention_count=1,
 )
+direct_probe_error = None
 try:
-    poc2 = runner.DeterministicProbeAdapter(
-        adv_id=AdvTestId.ADV_09,
-        probe_fn=runner._probe_adv_09_silent_failure_rate,
-    ).run(seed=42)
+    runner._probe_adv_09_silent_failure_rate(seed=42)
+except runner.AdvProbeCheckError as exc:
+    direct_probe_error = str(exc)
 finally:
     runner.evaluate_assurance_outcomes = orig_eval_outcomes
 
-# PoC 3: ExistingSuiteAdvAdapter.run() sob -O nunca retorna PASS silenciosamente
-poc3 = runner.build_default_adv_runners()[AdvTestId.ADV_13].run(seed=42)
+# Entrypoints públicos abortam fail-closed com OptimizeModeUnsupportedError sob `-O`.
+adapter_errors = {}
+for name, fn in (
+    (
+        "deterministic_adapter",
+        lambda: runner.DeterministicProbeAdapter(
+            adv_id=AdvTestId.ADV_03,
+            probe_fn=lambda _seed: {"junk": True},
+        ).run(seed=42),
+    ),
+    (
+        "suite_adapter",
+        lambda: runner.build_default_adv_runners()[AdvTestId.ADV_13].run(seed=42),
+    ),
+):
+    try:
+        fn()
+    except OptimizeModeUnsupportedError as exc:
+        adapter_errors[name] = exc.reason_code
 
 print(
     json.dumps(
         {
             "debug": __debug__,
             "assert_still_enabled": assert_still_enabled,
-            "poc1": {"verdict": poc1.verdict.value, "failure_mode": poc1.failure_mode},
-            "poc2": {"verdict": poc2.verdict.value, "failure_mode": poc2.failure_mode},
-            "poc3": {"verdict": poc3.verdict.value, "failure_mode": poc3.failure_mode},
+            "direct_probe_error": direct_probe_error,
+            "adapter_errors": adapter_errors,
         }
     )
 )
@@ -1295,11 +1271,87 @@ print(
     payload = json.loads(completed.stdout.strip())
     assert payload["debug"] is False
     assert payload["assert_still_enabled"] is False
-    assert payload["poc1"]["verdict"] == AdvVerdict.FAIL.value
-    assert payload["poc1"]["failure_mode"] is not None
-    assert payload["poc1"]["failure_mode"].startswith("probe_assertion_failed:")
-    assert payload["poc2"]["verdict"] == AdvVerdict.FAIL.value
-    assert payload["poc2"]["failure_mode"] is not None
-    assert payload["poc2"]["failure_mode"].startswith("probe_assertion_failed:")
-    assert payload["poc3"]["verdict"] == AdvVerdict.FAIL.value
-    assert payload["poc3"]["failure_mode"] == "python_optimize_flag_disables_suite_asserts"
+    assert payload["direct_probe_error"] is not None
+    assert payload["adapter_errors"] == {
+        "deterministic_adapter": "EV14_OPTIMIZE_MODE_UNSUPPORTED",
+        "suite_adapter": "EV14_OPTIMIZE_MODE_UNSUPPORTED",
+    }
+
+
+def test_aaca_est001_runner_fails_closed_under_python_optimize_mode() -> None:
+    """Teste consumidor obrigatório (Guardrail #1): `python -O` aborta fail-closed nos 3 entrypoints."""
+    assert issubclass(OptimizeModeUnsupportedError, RuntimeError)
+    assert adversarial_runner.OptimizeModeUnsupportedError is OptimizeModeUnsupportedError
+
+    env = dict(os.environ)
+    runtime_root = str(DEFAULT_TESTS_DIR.parent)
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{runtime_root}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else runtime_root
+    )
+
+    # 1. Todos os 3 entrypoints devem levantar OptimizeModeUnsupportedError sob `python -O`
+    #    (sem usar `assert` no snippet, pois `-O` remove instruções `assert`).
+    probe_snippet = "\n".join(
+        [
+            "from arkhe_runtime.aaca_est001_adversarial_contracts import (",
+            "    AdvTestId,",
+            "    OptimizeModeUnsupportedError,",
+            ")",
+            "from arkhe_runtime.aaca_est001_adversarial_runner import (",
+            "    AacaEst001AdversarialHarness,",
+            "    DeterministicProbeAdapter,",
+            "    ExistingSuiteAdvAdapter,",
+            ")",
+            "if __debug__:",
+            "    raise SystemExit('expected __debug__ to be False under python -O')",
+            "expected_msg = 'AACA-EST-001 runner cannot execute under python -O'",
+            "entrypoints = (",
+            "    ('AacaEst001AdversarialHarness.run_all', lambda: AacaEst001AdversarialHarness().run_all(run_id='opt-check', seed=42)),",
+            "    ('DeterministicProbeAdapter.run', lambda: DeterministicProbeAdapter(adv_id=AdvTestId.ADV_03, probe_fn=lambda _s: {'junk': True}).run(seed=42)),",
+            "    ('ExistingSuiteAdvAdapter.run', lambda: ExistingSuiteAdvAdapter(adv_id=AdvTestId.ADV_01, suite_filename='test_adversarial_contamination.py', test_names=('test_detects_and_rejects_contaminated_eval_submission',)).run(seed=42)),",
+            ")",
+            "for name, fn in entrypoints:",
+            "    try:",
+            "        res = fn()",
+            "    except OptimizeModeUnsupportedError as exc:",
+            "        if not isinstance(exc, RuntimeError):",
+            "            raise SystemExit(f'{name}: expected RuntimeError subclass')",
+            "        if expected_msg not in str(exc):",
+            "            raise SystemExit(f'{name}: unexpected message {exc!r}')",
+            "    else:",
+            "        raise SystemExit(f'{name}: returned {res!r} instead of raising OptimizeModeUnsupportedError')",
+        ]
+    )
+    proc = subprocess.run(
+        [sys.executable, "-O", "-c", probe_snippet],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Subprocesso python -O falhou (rc={proc.returncode}): "
+        f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )
+
+    # 2. Invocação direta sem captura sob `python -O` termina com código != 0 e erro explícito.
+    uncaught_proc = subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            "-c",
+            (
+                "from arkhe_runtime.aaca_est001_adversarial_runner import "
+                "run_aaca_est001_adversarial_harness; "
+                "run_aaca_est001_adversarial_harness(run_id='opt-uncaught', seed=42)"
+            ),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert uncaught_proc.returncode != 0
+    assert "OptimizeModeUnsupportedError" in uncaught_proc.stderr
+    assert "AACA-EST-001 runner cannot execute under python -O" in uncaught_proc.stderr
