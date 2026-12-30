@@ -470,6 +470,21 @@ fn run_checkpoint_worker(disk_file: File, shm_file: File, shared: Arc<Checkpoint
             std::mem::swap(&mut *guard, &mut local_batch);
         }
 
+        #[cfg(test)]
+        {
+            if let Ok(mut paused) = shared.pause_gate.0.lock() {
+                while *paused {
+                    if shared.aborted.load(Ordering::Acquire) {
+                        break;
+                    }
+                    paused = match shared.pause_gate.1.wait(paused) {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                }
+            }
+        }
+
         // Drena todos os quadros lock-free prontos no RtFrameShm para SHM + fila de disco.
         if shared.healthy.load(Ordering::Acquire) {
             loop {
@@ -1148,5 +1163,88 @@ mod tests {
             let default_shm = shm_journal_path_for_disk(disk, None);
             assert!(default_shm.starts_with("/dev/shm"));
         }
+    }
+
+    #[test]
+    fn shm_async_journal_sink_fails_closed_when_ring_saturates_above_slot_count() {
+        use crate::rt_frame_shm::RT_FRAME_SHM_SLOT_COUNT;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "arkhe-journal-sink-ring-sat-{}-{unique_ns}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("falha ao criar diretório temporário de teste");
+        let disk_path = tmp_dir.join("journal.mmap-journal");
+        let disk_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&disk_path)
+            .expect("falha ao abrir arquivo temporário de journal em disco");
+
+        let config = JournalSinkConfig::default()
+            .with_shm_dir(&tmp_dir)
+            .with_max_pending_entries(RT_FRAME_SHM_SLOT_COUNT + 1);
+        let ring = Arc::new(RtFrameShm::new_in_memory());
+        let telemetry = Arc::new(JournalSinkTelemetry::default());
+        let header = [0u8; JOURNAL_HEADER_BYTES];
+
+        let sink = ShmDiskCheckpointSink::start(
+            disk_file,
+            &disk_path,
+            64,
+            &header,
+            &config,
+            telemetry,
+            Arc::clone(&ring),
+        )
+        .expect("inicialização do ShmDiskCheckpointSink deve suceder");
+        let shm_path = sink.shm_path().to_path_buf();
+        sink.set_checkpoint_paused_for_test(true);
+
+        let frame = [0x3Cu8; JOURNAL_ENTRY_BYTES];
+        for seq in 0..RT_FRAME_SHM_SLOT_COUNT {
+            sink.try_enqueue_rt_frame(seq as u64, &frame, RtFrameKind::ControlCycleFrame)
+                .expect("enfileiramento até RT_FRAME_SHM_SLOT_COUNT deve suceder");
+        }
+        assert_eq!(sink.pending_checkpoint_entries(), RT_FRAME_SHM_SLOT_COUNT);
+        assert_eq!(ring.issued_ticket(), RT_FRAME_SHM_SLOT_COUNT as u64);
+
+        let err = sink
+            .try_enqueue_rt_frame(
+                RT_FRAME_SHM_SLOT_COUNT as u64,
+                &frame,
+                RtFrameKind::ControlCycleFrame,
+            )
+            .expect_err("saturação do ring-buffer acima de RT_FRAME_SHM_SLOT_COUNT deve falhar fechado sem deadlock");
+        assert!(
+            err.contains("saturado") && err.contains(&RT_FRAME_SHM_SLOT_COUNT.to_string()),
+            "mensagem inesperada de saturação do RtFrameShm: {err}"
+        );
+        assert_eq!(
+            sink.pending_checkpoint_entries(),
+            RT_FRAME_SHM_SLOT_COUNT,
+            "orçamento de pending_entries deve ser revertido quando enqueue_lock_free retorna Full"
+        );
+        assert_eq!(
+            ring.issued_ticket(),
+            RT_FRAME_SHM_SLOT_COUNT as u64,
+            "producer_ticket não pode avançar quando o ring-buffer está saturado"
+        );
+        assert!(
+            sink.health_check().is_err(),
+            "health_check deve permanecer fail-closed após saturação do RtFrameShm"
+        );
+
+        drop(sink);
+        let _ = std::fs::remove_file(&shm_path);
+        let _ = std::fs::remove_file(&disk_path);
+        let _ = std::fs::remove_dir(&tmp_dir);
     }
 }

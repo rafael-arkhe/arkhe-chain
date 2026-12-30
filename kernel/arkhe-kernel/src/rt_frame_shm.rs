@@ -345,20 +345,34 @@ impl RtFrameShm {
         kind: RtFrameKind,
         payload: &[u8; RT_FRAME_PAYLOAD_BYTES],
     ) -> Result<u64, RtFrameShmError> {
-        let pos = self.producer_ticket.fetch_add(1, Ordering::AcqRel);
-        let ticket = pos + 1;
-        let idx = (pos as usize) & (RT_FRAME_SHM_SLOT_COUNT - 1);
-        let slot = &self.slots[idx];
-
-        let mut spins = 0u32;
-        while slot.sequence.load(Ordering::Acquire) != pos {
-            spins = spins.saturating_add(1);
-            if spins < 64 {
-                std::hint::spin_loop();
+        let mut pos = self.producer_ticket.load(Ordering::Relaxed);
+        let (slot, ticket) = loop {
+            let idx = (pos as usize) & (RT_FRAME_SHM_SLOT_COUNT - 1);
+            let slot = &self.slots[idx];
+            let seq = slot.sequence.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos) as i64;
+            if diff == 0 {
+                match self.producer_ticket.compare_exchange_weak(
+                    pos,
+                    pos + 1,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break (slot, pos + 1),
+                    Err(next_pos) => {
+                        pos = next_pos;
+                        std::hint::spin_loop();
+                    }
+                }
+            } else if diff < 0 {
+                return Err(RtFrameShmError::Full {
+                    capacity: RT_FRAME_SHM_SLOT_COUNT,
+                });
             } else {
-                std::thread::yield_now();
+                std::hint::spin_loop();
+                pos = self.producer_ticket.load(Ordering::Relaxed);
             }
-        }
+        };
 
         slot.state.store(RT_SLOT_WRITING, Ordering::Relaxed);
         slot.write_payload(payload);
@@ -402,7 +416,15 @@ impl RtFrameShm {
 
             slot.state.store(RT_SLOT_CONSUMING, Ordering::Relaxed);
             let raw_kind = slot.kind.load(Ordering::Relaxed);
-            let kind = RtFrameKind::from_u8(raw_kind).unwrap_or(RtFrameKind::NonceReserveSync);
+            let kind = match RtFrameKind::from_u8(raw_kind) {
+                Some(kind) => kind,
+                None => {
+                    self.consumer_ticket.store(next_pos, Ordering::Release);
+                    return Err(RtFrameShmError::Corrupted(format!(
+                        "kind inválido no slot {idx}: {raw_kind}"
+                    )));
+                }
+            };
             let payload = slot.read_payload();
             let ticket = next_pos + 1;
             slot.state.store(RT_SLOT_EMPTY, Ordering::Relaxed);
@@ -445,5 +467,76 @@ impl RtFrameShm {
 impl Drop for RtFrameShm {
     fn drop(&mut self) {
         let _ = self.sync_header();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enqueue_lock_free_returns_full_without_advancing_ticket_when_ring_saturated() {
+        let ring = RtFrameShm::new_in_memory();
+        let payload = [0xA5u8; RT_FRAME_PAYLOAD_BYTES];
+
+        for expected_ticket in 1..=(RT_FRAME_SHM_SLOT_COUNT as u64) {
+            let ticket = ring
+                .enqueue_lock_free(RtFrameKind::ControlCycleFrame, &payload)
+                .expect("enfileiramento até a capacidade do ring-buffer deve suceder");
+            assert_eq!(ticket, expected_ticket);
+        }
+        assert_eq!(ring.issued_ticket(), RT_FRAME_SHM_SLOT_COUNT as u64);
+
+        let err = ring
+            .enqueue_lock_free(RtFrameKind::ControlCycleFrame, &payload)
+            .expect_err("16.385ª chamada deve retornar Full sem travar");
+        assert_eq!(
+            err,
+            RtFrameShmError::Full {
+                capacity: RT_FRAME_SHM_SLOT_COUNT
+            }
+        );
+        assert_eq!(
+            ring.issued_ticket(),
+            RT_FRAME_SHM_SLOT_COUNT as u64,
+            "producer_ticket não pode avançar quando o ring-buffer está saturado"
+        );
+
+        let mut drained = Vec::with_capacity(64);
+        let last_ticket = ring
+            .drain_ready_into(&mut drained, 64)
+            .expect("drenagem de quadros válidos deve suceder");
+        assert_eq!(drained.len(), 64);
+        assert_eq!(last_ticket, 64);
+
+        let next_ticket = ring
+            .enqueue_lock_free(RtFrameKind::NonceCompleteDeferred, &payload)
+            .expect("re-enfileiramento após drenagem deve suceder");
+        assert_eq!(next_ticket, (RT_FRAME_SHM_SLOT_COUNT as u64) + 1);
+        assert_eq!(ring.issued_ticket(), (RT_FRAME_SHM_SLOT_COUNT as u64) + 1);
+    }
+
+    #[test]
+    fn drain_ready_into_rejects_corrupted_frame_kind_fail_closed() {
+        let ring = RtFrameShm::new_in_memory();
+        let payload = [0x5Au8; RT_FRAME_PAYLOAD_BYTES];
+
+        let ticket = ring
+            .enqueue_lock_free(RtFrameKind::NonceReserveSync, &payload)
+            .expect("enfileiramento inicial deve suceder");
+        assert_eq!(ticket, 1);
+
+        // Corrompe o discriminante kind do slot 0 para um valor inválido (0xFF).
+        ring.slots[0].kind.store(0xFF, Ordering::Release);
+
+        let mut drained = Vec::with_capacity(16);
+        let err = ring
+            .drain_ready_into(&mut drained, 16)
+            .expect_err("discriminante kind corrompido deve falhar fechado com Corrupted");
+        assert!(
+            matches!(err, RtFrameShmError::Corrupted(ref msg) if msg.contains("slot 0") && msg.contains("255")),
+            "erro inesperado para kind corrompido: {err:?}"
+        );
+        assert!(drained.is_empty());
     }
 }
