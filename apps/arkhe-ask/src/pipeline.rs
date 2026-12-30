@@ -236,6 +236,20 @@ pub fn citation_error_json(err: &CitationError) -> serde_json::Value {
             "error": "suspicious_unicode_obfuscation",
             "codepoint": codepoint,
         }),
+        CitationError::InvalidThreshold { value } => serde_json::json!({
+            "error": "invalid_threshold",
+            "value": value.to_string(),
+        }),
+        CitationError::InvalidNliScore {
+            contradiction,
+            neutral,
+            entailment,
+        } => serde_json::json!({
+            "error": "invalid_nli_score",
+            "contradiction": contradiction.to_string(),
+            "neutral": neutral.to_string(),
+            "entailment": entailment.to_string(),
+        }),
     }
 }
 
