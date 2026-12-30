@@ -31,6 +31,7 @@ from reality_compiler.ir_contracts import (
     RealityCompilerError,
     RealityExtension,
     canonicalize_jcs,
+    sha256_jcs_digest,
 )
 
 # ---------------------------------------------------------------------------
@@ -554,6 +555,328 @@ class HardwareRdStateMachineProtocol(Protocol):
     def advance(self, artifact: HardwareRdEvidenceArtifact) -> HardwareRdTransitionReceipt: ...
 
 
+# ---------------------------------------------------------------------------
+# Helpers internos de validação fail-closed (sem `assert` em produção)
+# ---------------------------------------------------------------------------
+
+_NON_EMPIRICAL_METADATA_TOKENS: frozenset[str] = frozenset(
+    {
+        "simulation",
+        "simulated",
+        "synthetic",
+        "theoretical",
+        "mock",
+        "generated",
+    }
+)
+
+_HEX_DIGITS: frozenset[str] = frozenset("0123456789abcdef")
+
+
+def _is_valid_sha256_hex(digest: str) -> bool:
+    return (
+        isinstance(digest, str)
+        and len(digest) == 64
+        and all(char in _HEX_DIGITS for char in digest.lower())
+    )
+
+
+def _metadata_contains_non_empirical_marker(metadata: Mapping[str, Any]) -> bool:
+    if (
+        metadata.get("is_synthetic") is True
+        or metadata.get("synthetic") is True
+        or metadata.get("simulated") is True
+        or metadata.get("is_simulated") is True
+    ):
+        return True
+    raw_origin = metadata.get("origin")
+    if isinstance(raw_origin, DataOrigin):
+        return raw_origin in FORBIDDEN_PHYSICAL_ORIGINS
+    if isinstance(raw_origin, str) and raw_origin.strip().lower() in _NON_EMPIRICAL_METADATA_TOKENS:
+        return True
+    for nested_value in metadata.values():
+        if isinstance(nested_value, Mapping) and _metadata_contains_non_empirical_marker(
+            nested_value
+        ):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Implementação fail-closed do portão e máquina de estados `H0–H6`
+# ---------------------------------------------------------------------------
+
+
+class HardwareRdMaturityGate:
+    """Portão normativo fail-closed para validação de artefatos e transições `H0–H6` (`H01–H05`)."""
+
+    def get_domain_spec(self, domain: HardwareRdDomain) -> HardwareRdDomainSpec:
+        if not isinstance(domain, HardwareRdDomain) or domain not in CANONICAL_HARDWARE_RD_DOMAINS:
+            raise HardwareRdSchemaValidationError(
+                f"FAIL_CLOSED: domínio Hardware R&D fora do catálogo fechado H01–H05: {domain!r}."
+            )
+        return CANONICAL_HARDWARE_RD_DOMAINS[domain]
+
+    def get_state_spec(self, state: HardwareRdMaturityState) -> HardwareRdStateSpec:
+        if (
+            not isinstance(state, HardwareRdMaturityState)
+            or state not in CANONICAL_HARDWARE_RD_STATES
+        ):
+            raise HardwareRdSchemaValidationError(
+                f"FAIL_CLOSED: estado de maturidade fora do catálogo fechado H0–H6: {state!r}."
+            )
+        return CANONICAL_HARDWARE_RD_STATES[state]
+
+    def validate_artifact(self, artifact: HardwareRdEvidenceArtifact) -> HardwareRdStateSpec:
+        if not isinstance(artifact, HardwareRdEvidenceArtifact):
+            raise HardwareRdSchemaValidationError(
+                "FAIL_CLOSED: artefato deve ser instância de HardwareRdEvidenceArtifact."
+            )
+
+        domain_spec = self.get_domain_spec(artifact.domain)
+        state_spec = self.get_state_spec(artifact.target_state)
+
+        if artifact.target_extension is not domain_spec.target_extension:
+            raise HardwareRdSchemaValidationError(
+                f"FAIL_CLOSED: extensão ontológica {artifact.target_extension.value!r} incompatível "
+                f"com o domínio {artifact.domain.value}; esperado {domain_spec.target_extension.value!r}."
+            )
+
+        if artifact.origin is DataOrigin.UNKNOWN:
+            raise HardwareRdEpistemicViolationError(
+                f"FAIL_CLOSED: DataOrigin.UNKNOWN é proibido no portão H0–H6 (estado {artifact.target_state.value})."
+            )
+
+        if artifact.epistemic_category is EpistemicCategory.UNKNOWN:
+            raise HardwareRdEpistemicViolationError(
+                f"FAIL_CLOSED: EpistemicCategory.UNKNOWN é proibida no portão H0–H6 (estado {artifact.target_state.value})."
+            )
+
+        if (
+            artifact.origin in SYNTHETIC_ORIGINS
+            and artifact.epistemic_category in PROTECTED_EMPIRICAL_CATEGORIES
+        ):
+            raise HardwareRdEpistemicViolationError(
+                f"FAIL_CLOSED: epistemic laundering detectado — origem {artifact.origin.value!r} "
+                f"não pode ser rotulada como {artifact.epistemic_category.value!r} em {artifact.target_state.value}."
+            )
+
+        if state_spec.requires_physical_test:
+            self._validate_physical_boundary(artifact, state_spec)
+        else:
+            self._validate_computational_boundary(artifact, state_spec)
+
+        if artifact.epistemic_maturity not in state_spec.allowed_maturities:
+            raise HardwareRdEpistemicViolationError(
+                f"FAIL_CLOSED: EpistemicMaturity {artifact.epistemic_maturity.value!r} não é permitida "
+                f"no estado {artifact.target_state.value}."
+            )
+
+        return state_spec
+
+    def _validate_physical_boundary(
+        self,
+        artifact: HardwareRdEvidenceArtifact,
+        state_spec: HardwareRdStateSpec,
+    ) -> None:
+        if (
+            artifact.origin in FORBIDDEN_PHYSICAL_ORIGINS
+            or artifact.origin not in ALLOWED_PHYSICAL_ORIGINS
+        ):
+            raise HardwareRdEpistemicViolationError(
+                f"FAIL_CLOSED: estado físico {artifact.target_state.value} ({state_spec.slug}) "
+                f"rejeita dados de origem {artifact.origin.value!r}; exige ensaio físico real "
+                f"com DataOrigin.EXPERIMENT ou DataOrigin.SENSOR."
+            )
+
+        if (
+            artifact.epistemic_category in FORBIDDEN_PROMOTION_SOURCES
+            or artifact.epistemic_category not in state_spec.allowed_categories
+        ):
+            raise HardwareRdEpistemicViolationError(
+                f"FAIL_CLOSED: estado físico {artifact.target_state.value} rejeita categoria "
+                f"epistêmica {artifact.epistemic_category.value!r}; categorias permitidas: "
+                f"{sorted(cat.value for cat in state_spec.allowed_categories)}."
+            )
+
+        metadata = artifact.parsed_metadata()
+        if _metadata_contains_non_empirical_marker(metadata):
+            raise HardwareRdEpistemicViolationError(
+                f"FAIL_CLOSED: metadados de {artifact.artifact_id!r} contêm marcador não empírico "
+                f"(simulação/sintético/teórico), proibido em {artifact.target_state.value}."
+            )
+
+        if state_spec.requires_observation_record:
+            obs = artifact.observation_record
+            if obs is None:
+                raise HardwareRdSchemaValidationError(
+                    f"FAIL_CLOSED: estado físico {artifact.target_state.value} exige "
+                    f"RawObservationRecord de ensaio físico."
+                )
+            if not _is_valid_sha256_hex(obs.raw_digest_sha256):
+                raise HardwareRdSchemaValidationError(
+                    f"FAIL_CLOSED: RawObservationRecord.raw_digest_sha256 inválido em "
+                    f"{artifact.artifact_id!r}."
+                )
+
+        if state_spec.requires_independent_verification:
+            verifier = artifact.independent_verifier_id
+            if verifier is None or not verifier.strip():
+                raise HardwareRdEpistemicViolationError(
+                    f"FAIL_CLOSED: estado físico {artifact.target_state.value} exige "
+                    f"verificador independente (independent_verifier_id)."
+                )
+            if verifier.strip().lower() == artifact.source_id.strip().lower():
+                raise HardwareRdEpistemicViolationError(
+                    f"FAIL_CLOSED: verificação circular rejeitada em {artifact.target_state.value} — "
+                    f"independent_verifier_id ({verifier!r}) não pode coincidir com source_id ({artifact.source_id!r})."
+                )
+
+    def _validate_computational_boundary(
+        self,
+        artifact: HardwareRdEvidenceArtifact,
+        state_spec: HardwareRdStateSpec,
+    ) -> None:
+        if artifact.origin not in state_spec.allowed_origins:
+            raise HardwareRdEpistemicViolationError(
+                f"FAIL_CLOSED: origem {artifact.origin.value!r} não permitida no estado "
+                f"{artifact.target_state.value} ({state_spec.slug})."
+            )
+        if artifact.epistemic_category not in state_spec.allowed_categories:
+            raise HardwareRdEpistemicViolationError(
+                f"FAIL_CLOSED: categoria epistêmica {artifact.epistemic_category.value!r} não permitida "
+                f"no estado {artifact.target_state.value} ({state_spec.slug})."
+            )
+        if (
+            artifact.origin in FORBIDDEN_PHYSICAL_ORIGINS
+            and artifact.epistemic_category in PROTECTED_EMPIRICAL_CATEGORIES
+        ):
+            raise HardwareRdEpistemicViolationError(
+                f"FAIL_CLOSED: origem não empírica {artifact.origin.value!r} não pode reivindicar "
+                f"categoria empírica {artifact.epistemic_category.value!r} em {artifact.target_state.value}."
+            )
+
+    def evaluate_transition(
+        self,
+        current_state: HardwareRdMaturityState | None,
+        artifact: HardwareRdEvidenceArtifact,
+    ) -> HardwareRdTransitionReceipt:
+        if current_state is not None and not isinstance(current_state, HardwareRdMaturityState):
+            raise HardwareRdSchemaValidationError(
+                f"FAIL_CLOSED: current_state inválido: {current_state!r}."
+            )
+
+        state_spec = self.validate_artifact(artifact)
+
+        if current_state is None:
+            if artifact.target_state is not HardwareRdMaturityState.H0:
+                raise HardwareRdTransitionError(
+                    f"FAIL_CLOSED: máquina H0–H6 deve iniciar obrigatoriamente em H0; "
+                    f"recebido {artifact.target_state.value}."
+                )
+        else:
+            current_spec = self.get_state_spec(current_state)
+            if current_state is HardwareRdMaturityState.H6:
+                raise HardwareRdTransitionError(
+                    f"FAIL_CLOSED: estado terminal H6 já alcançado; transição para "
+                    f"{artifact.target_state.value} rejeitada."
+                )
+            expected_order = current_spec.order + 1
+            if state_spec.order != expected_order:
+                expected_state = HARDWARE_RD_STATE_ORDER[expected_order]
+                raise HardwareRdTransitionError(
+                    f"FAIL_CLOSED: transição inválida {current_state.value} -> "
+                    f"{artifact.target_state.value}; próximo estado obrigatório é "
+                    f"{expected_state.value}."
+                )
+
+        observation_digest = (
+            artifact.observation_record.raw_digest_sha256
+            if artifact.observation_record is not None
+            else None
+        )
+        receipt_payload: dict[str, Any] = {
+            "schema_version": HARDWARE_RD_MATURITY_SCHEMA_VERSION,
+            "artifact_id": artifact.artifact_id,
+            "domain": artifact.domain.value,
+            "from_state": current_state.value if current_state is not None else None,
+            "to_state": artifact.target_state.value,
+            "phase_kind": state_spec.phase_kind.value,
+            "origin": artifact.origin.value,
+            "epistemic_category": artifact.epistemic_category.value,
+            "epistemic_maturity": artifact.epistemic_maturity.value,
+            "target_extension": artifact.target_extension.value,
+            "physical_evidence_verified": state_spec.requires_physical_test,
+            "independent_verifier_id": artifact.independent_verifier_id,
+            "observation_digest_sha256": observation_digest,
+            "metadata_jcs": artifact.metadata_jcs,
+        }
+        receipt_digest = sha256_jcs_digest(receipt_payload)
+
+        return HardwareRdTransitionReceipt(
+            schema_version=HARDWARE_RD_MATURITY_SCHEMA_VERSION,
+            artifact_id=artifact.artifact_id,
+            domain=artifact.domain,
+            from_state=current_state,
+            to_state=artifact.target_state,
+            phase_kind=state_spec.phase_kind,
+            origin=artifact.origin,
+            epistemic_category=artifact.epistemic_category,
+            epistemic_maturity=artifact.epistemic_maturity,
+            target_extension=artifact.target_extension,
+            physical_evidence_verified=state_spec.requires_physical_test,
+            independent_verifier_id=artifact.independent_verifier_id,
+            observation_digest_sha256=observation_digest,
+            receipt_digest_sha256=receipt_digest,
+        )
+
+
+class HardwareRdMaturityStateMachine:
+    """Máquina de estados determinística e fail-closed `H0–H6` vinculada a um domínio `H01–H05`."""
+
+    def __init__(
+        self,
+        domain: HardwareRdDomain,
+        *,
+        gate: HardwareRdMaturityGateProtocol | None = None,
+    ) -> None:
+        resolved_gate: HardwareRdMaturityGateProtocol = (
+            gate if gate is not None else HardwareRdMaturityGate()
+        )
+        resolved_gate.get_domain_spec(domain)
+        self._domain: HardwareRdDomain = domain
+        self._gate: HardwareRdMaturityGateProtocol = resolved_gate
+        self._current_state: HardwareRdMaturityState | None = None
+        self._history: list[HardwareRdTransitionReceipt] = []
+
+    @property
+    def domain(self) -> HardwareRdDomain:
+        return self._domain
+
+    @property
+    def current_state(self) -> HardwareRdMaturityState | None:
+        return self._current_state
+
+    @property
+    def history(self) -> tuple[HardwareRdTransitionReceipt, ...]:
+        return tuple(self._history)
+
+    def advance(self, artifact: HardwareRdEvidenceArtifact) -> HardwareRdTransitionReceipt:
+        if not isinstance(artifact, HardwareRdEvidenceArtifact):
+            raise HardwareRdSchemaValidationError(
+                "FAIL_CLOSED: artefato deve ser instância de HardwareRdEvidenceArtifact."
+            )
+        if artifact.domain is not self._domain:
+            raise HardwareRdSchemaValidationError(
+                f"FAIL_CLOSED: artefato do domínio {artifact.domain.value} não pode avançar "
+                f"máquina vinculada ao domínio {self._domain.value}."
+            )
+        receipt = self._gate.evaluate_transition(self._current_state, artifact)
+        self._current_state = receipt.to_state
+        self._history.append(receipt)
+        return receipt
+
+
 __all__ = [
     "ALLOWED_COMPUTATIONAL_CATEGORIES",
     "ALLOWED_COMPUTATIONAL_ORIGINS",
@@ -579,8 +902,10 @@ __all__ = [
     "HardwareRdEpistemicViolationError",
     "HardwareRdEvidenceArtifact",
     "HardwareRdMaturityError",
+    "HardwareRdMaturityGate",
     "HardwareRdMaturityGateProtocol",
     "HardwareRdMaturityState",
+    "HardwareRdMaturityStateMachine",
     "HardwareRdPhaseKind",
     "HardwareRdSchemaValidationError",
     "HardwareRdStateMachineProtocol",
