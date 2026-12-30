@@ -22,7 +22,7 @@ use ed25519_dalek::VerifyingKey;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
@@ -31,6 +31,13 @@ fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
@@ -98,14 +105,6 @@ pub fn validate_positive_zombie_bound_config(
     Ok(config)
 }
 
-#[derive(Debug, Clone)]
-struct PendingStopOrder {
-    order_id: String,
-    target_address: String,
-    created_at: Instant,
-    synthesized_unknown: Option<OutcomeReportRecord>,
-}
-
 /// Motor isolado do `arkhe-warden` servindo `W1–W4` sobre SQLite WAL append-only,
 /// validação criptográfica Ed25519 (`SignedWardenOrder`), `ZombieBoundMonitor` (`R-I37`)
 /// e `SO_PEERCRED` (`Client` / `Operator` / `ResetAuthority`) como camada de defesa em profundidade.
@@ -114,7 +113,6 @@ pub struct WardenEngine {
     peer_policy: WardenPeerPolicy,
     order_validator: Ed25519WardenOrderValidator,
     zombie_bound_monitor: ZombieBoundMonitor,
-    pending_orders: Mutex<Vec<PendingStopOrder>>,
 }
 
 impl WardenEngine {
@@ -143,7 +141,6 @@ impl WardenEngine {
                 DEFAULT_MAX_CLOCK_SKEW_SECS,
             ),
             zombie_bound_monitor: ZombieBoundMonitor::new(ZombieBoundConfig::default()),
-            pending_orders: Mutex::new(Vec::new()),
         })
     }
 
@@ -247,86 +244,47 @@ impl WardenEngine {
         })
     }
 
-    fn lock_pending_orders(&self) -> Result<MutexGuard<'_, Vec<PendingStopOrder>>, WardenError> {
-        self.pending_orders.lock().map_err(|_| {
-            WardenError::Store(
-                "mutex de ordens pendentes do ZombieBoundMonitor envenenado (fail-closed)".into(),
-            )
-        })
-    }
-
-    fn register_pending_order(
-        &self,
-        order_id: String,
-        target_address: String,
-    ) -> Result<(), WardenError> {
-        let mut pending = self.lock_pending_orders()?;
-        if !pending.iter().any(|order| order.order_id == order_id) {
-            pending.push(PendingStopOrder {
-                order_id,
-                target_address,
-                created_at: Instant::now(),
-                synthesized_unknown: None,
-            });
-        }
-        Ok(())
-    }
-
-    fn clear_pending_order(&self, order_id: &str, target_address: &str) -> Result<(), WardenError> {
-        let mut pending = self.lock_pending_orders()?;
-        pending
-            .retain(|order| order.order_id != order_id && order.target_address != target_address);
-        Ok(())
-    }
-
-    /// Executa varredura autônoma de ordens pendentes expiradas contra o [`ZombieBoundMonitor`] (`R-I37`).
-    pub fn sweep_zombie_bounds_autonomous(
-        &self,
-    ) -> Result<usize, (WardenError, Option<Box<OutcomeReportRecord>>)> {
-        Err((
-            WardenError::Store("sweep_zombie_bounds_autonomous ainda não implementado".into()),
-            None,
-        ))
-    }
-
-    /// Varre todas as ordens de parada pendentes contra o [`ZombieBoundMonitor`] (`R-I37`).
+    /// Executa varredura autônoma de ordens pendentes expiradas no SQLite WAL contra o
+    /// [`ZombieBoundMonitor`] (`R-I37`, `R-I39`).
     ///
     /// Quando uma ordem excede `w_max_ms + delta_h_ms + epsilon_ms` sem outcome confirmado,
     /// o próprio `WardenEngine` sintetiza e persiste `OutcomeReportRecord { outcome: Unknown, origin: Warden }`
     /// uma única vez por ordem e retorna `WardenError::ZombieBoundExceeded` nesta e nas varreduras subsequentes.
-    fn sweep_zombie_bounds(
+    pub fn sweep_zombie_bounds_autonomous(
         &self,
-        peer: WardenPeerCredentials,
     ) -> Result<usize, (WardenError, Option<Box<OutcomeReportRecord>>)> {
-        if let Err(err) = self.peer_policy.authorize(peer) {
-            return Err((err, None));
-        }
-        let mut pending = self.lock_pending_orders().map_err(|e| (e, None))?;
+        let now_ms = unix_now_ms();
+        let now_unix = unix_now();
+        let cfg = self.zombie_bound_monitor.config();
+        let bound_ms = cfg.bound_ms();
+        let (query_now_ms, query_bound_ms) = if cfg.w_max_ms == 0 {
+            (now_ms.saturating_add(1), 0)
+        } else {
+            (now_ms, bound_ms)
+        };
+
+        let mut store = self.lock_store().map_err(|e| (e, None))?;
+        let expired = store
+            .list_expired_pending_orders(query_now_ms, query_bound_ms)
+            .map_err(|e| (e, None))?;
         let mut first_violation: Option<(WardenError, OutcomeReportRecord)> = None;
 
-        for order in pending.iter_mut() {
-            let age_ms = u64::try_from(order.created_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        for order in expired {
+            let age_ms = now_ms.saturating_sub(order.created_at_ms);
             if let Err(err) = self.zombie_bound_monitor.check_age(age_ms) {
-                let synthesized = if let Some(existing) = order.synthesized_unknown.clone() {
+                let synthesized = if let Some(existing) = order.synthesized_unknown {
                     existing
                 } else {
-                    let bound_ms = self.zombie_bound_monitor.config().bound_ms();
                     let detail =
                         format!("zombie_bound_exceeded:age_ms={age_ms};bound_ms={bound_ms}");
-                    let mut store = self.lock_store().map_err(|e| (e, None))?;
-                    let record = store
-                        .record_outcome(
+                    store
+                        .mark_pending_order_unknown(
                             &order.order_id,
-                            &order.target_address,
-                            KillHookOutcome::Unknown,
-                            OutcomeOrigin::Warden,
                             &detail,
                             "warden:zombie_bound_monitor",
-                            unix_now(),
+                            now_unix,
                         )
-                        .map_err(|e| (e, None))?;
-                    order.synthesized_unknown = Some(record.clone());
-                    record
+                        .map_err(|e| (e, None))?
                 };
                 if first_violation.is_none() {
                     first_violation = Some((err, synthesized));
@@ -337,7 +295,20 @@ impl WardenEngine {
         if let Some((err, record)) = first_violation {
             return Err((err, Some(Box::new(record))));
         }
-        Ok(pending.len())
+        let remaining = store.count_pending_orders().map_err(|e| (e, None))?;
+        Ok(remaining)
+    }
+
+    /// Varre todas as ordens de parada pendentes contra o [`ZombieBoundMonitor`] (`R-I37`)
+    /// para um peer autenticado via `SO_PEERCRED`.
+    fn sweep_zombie_bounds(
+        &self,
+        peer: WardenPeerCredentials,
+    ) -> Result<usize, (WardenError, Option<Box<OutcomeReportRecord>>)> {
+        if let Err(err) = self.peer_policy.authorize(peer) {
+            return Err((err, None));
+        }
+        self.sweep_zombie_bounds_autonomous()
     }
 
     fn error_response(peer: Option<WardenPeerCredentials>, err: WardenError) -> WardenResponse {
@@ -602,12 +573,14 @@ impl WardenService for WardenEngine {
         let now = unix_now();
         let record = {
             let mut store = self.lock_store()?;
-            store.revoke_grant(&grant_id, &principal, &reason, &actor, now)?
+            let record = store.revoke_grant(&grant_id, &principal, &reason, &actor, now)?;
+            store.register_pending_order(
+                &format!("revoke-epoch-{}-{}", record.epoch, record.grant_id),
+                &format!("grant:{}", record.grant_id),
+                unix_now_ms(),
+            )?;
+            record
         };
-        self.register_pending_order(
-            format!("revoke-epoch-{}-{}", record.epoch, record.grant_id),
-            format!("grant:{}", record.grant_id),
-        )?;
         Ok(record)
     }
 
@@ -621,12 +594,14 @@ impl WardenService for WardenEngine {
         let now = unix_now();
         let state = {
             let mut store = self.lock_store()?;
-            store.engage_halt(&actor, &reason, now)?
+            let state = store.engage_halt(&actor, &reason, now)?;
+            store.register_pending_order(
+                &format!("halt-epoch-{}", state.epoch),
+                "warden:global_halt",
+                unix_now_ms(),
+            )?;
+            state
         };
-        self.register_pending_order(
-            format!("halt-epoch-{}", state.epoch),
-            "warden:global_halt".to_owned(),
-        )?;
         Ok(state)
     }
 
@@ -688,12 +663,10 @@ impl WardenService for WardenEngine {
         );
         let state = {
             let mut store = self.lock_store()?;
-            store.reset_with_authority(&actor, bound_role, &payload.reason, now)?
+            let state = store.reset_with_authority(&actor, bound_role, &payload.reason, now)?;
+            store.clear_halt_and_synthesized_pending_orders()?;
+            state
         };
-        let mut pending = self.lock_pending_orders()?;
-        pending.retain(|order| {
-            order.target_address != "warden:global_halt" && order.synthesized_unknown.is_none()
-        });
         Ok(state)
     }
 
@@ -720,7 +693,7 @@ impl WardenService for WardenEngine {
         let now = unix_now();
         let record = {
             let mut store = self.lock_store()?;
-            store.record_outcome(
+            let record = store.record_outcome(
                 &order_id,
                 &target_address,
                 outcome,
@@ -728,9 +701,10 @@ impl WardenService for WardenEngine {
                 &detail,
                 &actor,
                 now,
-            )?
+            )?;
+            store.clear_pending_order(&order_id, &target_address)?;
+            record
         };
-        self.clear_pending_order(&order_id, &target_address)?;
         Ok(record)
     }
 
@@ -852,7 +826,7 @@ async fn handle_connection(mut stream: UnixStream, engine: Arc<WardenEngine>) {
 pub async fn serve_unix_socket_with_sweep_interval(
     socket_path: &Path,
     engine: Arc<WardenEngine>,
-    shutdown: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<bool>,
     sweep_interval: Duration,
 ) -> Result<(), WardenError> {
     if sweep_interval.is_zero() {
@@ -860,24 +834,36 @@ pub async fn serve_unix_socket_with_sweep_interval(
             "intervalo de varredura zumbi do arkhe-warden deve ser maior que zero".into(),
         ));
     }
-    serve_unix_socket(socket_path, engine, shutdown).await
-}
-
-/// Serve o `arkhe-warden` em um socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`
-/// até que o sinal `shutdown` seja emitido.
-pub async fn serve_unix_socket(
-    socket_path: &Path,
-    engine: Arc<WardenEngine>,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<(), WardenError> {
     let listener = bind_restricted_unix_listener(socket_path)
         .map_err(|e| WardenError::Transport(e.to_string()))?;
+    let mut sweep_timer = tokio::time::interval(sweep_interval);
+    sweep_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
+                }
+            }
+            _ = sweep_timer.tick() => {
+                match engine.sweep_zombie_bounds_autonomous() {
+                    Ok(_) => {}
+                    Err((WardenError::ZombieBoundExceeded { age_ms, bound_ms }, Some(record))) => {
+                        tracing::warn!(
+                            order_id = %record.order_id,
+                            target_address = %record.target_address,
+                            age_ms,
+                            bound_ms,
+                            "varredura autônoma W4 sintetizou KillHookOutcome::Unknown (Origin::Warden)"
+                        );
+                    }
+                    Err((err, _)) => {
+                        tracing::error!(
+                            error = %err,
+                            "falha na varredura autônoma de limite zumbi no arkhe-warden"
+                        );
+                    }
                 }
             }
             accepted = listener.accept() => {
@@ -898,4 +884,16 @@ pub async fn serve_unix_socket(
 
     let _ = std::fs::remove_file(socket_path);
     Ok(())
+}
+
+/// Serve o `arkhe-warden` em um socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`
+/// e varredura periódica autônoma do `ZombieBoundMonitor` (`R-I37`) até o sinal `shutdown`.
+pub async fn serve_unix_socket(
+    socket_path: &Path,
+    engine: Arc<WardenEngine>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), WardenError> {
+    let bound_ms = engine.zombie_bound_monitor().config().bound_ms();
+    let sweep_interval = Duration::from_millis((bound_ms / 2).clamp(10, 500));
+    serve_unix_socket_with_sweep_interval(socket_path, engine, shutdown, sweep_interval).await
 }

@@ -5,9 +5,9 @@
 //! sobre store SQLite WAL estritamente append-only onde `W4` (`reset`) preserva `revoked_grants`.
 
 use arkhe_warden::{
-    serve_unix_socket, verify_process_isolation, AuthorityRole, InitialWardenMode,
-    UnixSocketWardenClient, WardenClient, WardenEngine, WardenPeerPolicy, ZombieBoundConfig,
-    ZombieBoundMonitor,
+    serve_unix_socket, server::validate_positive_zombie_bound_config, verify_process_isolation,
+    AuthorityRole, InitialWardenMode, UnixSocketWardenClient, WardenClient, WardenEngine,
+    WardenPeerPolicy, ZombieBoundConfig, ZombieBoundMonitor,
 };
 use clap::Parser;
 use ed25519_dalek::VerifyingKey;
@@ -283,7 +283,10 @@ async fn run() -> Result<(), String> {
     let trusted_authorities = parse_trusted_authorities(&authority_specs)?;
     let zombie_w_max_ms = match args.zombie_w_max_ms {
         Some(v) => v,
-        None => parse_env_u64("ARKHE_WARDEN_ZOMBIE_W_MAX_MS")?.unwrap_or(0),
+        None => parse_env_u64("ARKHE_WARDEN_ZOMBIE_W_MAX_MS")?.ok_or_else(|| {
+            "--zombie-w-max-ms ou ARKHE_WARDEN_ZOMBIE_W_MAX_MS (> 0) é obrigatório (fail-closed, R-I37)"
+                .to_owned()
+        })?,
     };
     let zombie_delta_h_ms = match args.zombie_delta_h_ms {
         Some(v) => v,
@@ -293,11 +296,13 @@ async fn run() -> Result<(), String> {
         Some(v) => v,
         None => parse_env_u64("ARKHE_WARDEN_ZOMBIE_EPSILON_MS")?.unwrap_or(0),
     };
-    let zombie_monitor = ZombieBoundMonitor::new(ZombieBoundConfig::new(
+    let zombie_config = validate_positive_zombie_bound_config(ZombieBoundConfig::new(
         zombie_w_max_ms,
         zombie_delta_h_ms,
         zombie_epsilon_ms,
-    ));
+    ))
+    .map_err(|e| e.to_string())?;
+    let zombie_monitor = ZombieBoundMonitor::new(zombie_config);
 
     let engine = Arc::new(
         WardenEngine::open_with_mode(&db_path, policy, initial_mode)
