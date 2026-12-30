@@ -20,14 +20,16 @@ pub const DEFAULT_HEARTBEAT_MAX_AGE: Duration = Duration::from_secs(15);
 /// Timeout explícito aplicado à sonda assíncrona de saúde do `chunk_storage`.
 pub const DEFAULT_STORAGE_HEALTH_TIMEOUT: Duration = arkhe_health::DEFAULT_CHECK_TIMEOUT;
 
-/// Snapshot de vivacidade (`/healthz`) exposto pelo `omninode`, incluindo o indicador
-/// auditável `p4_strict_aead` de imposição AEAD P4 no armazenamento de chunks.
+/// Snapshot de vivacidade (`/healthz`) exposto pelo `omninode`, incluindo os indicadores
+/// auditáveis `p4_strict_aead` (imposição AEAD P4 no armazenamento de chunks) e
+/// `kya_handshake_required` (imposição fail-closed do handshake P0 KYA/BSL).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OmniNodeHealthSnapshot {
     pub service: String,
     pub status: String,
     pub alive: bool,
     pub p4_strict_aead: bool,
+    pub kya_handshake_required: bool,
 }
 
 /// Monitor de saúde e prontidão do `omninode` apoiado por [`HealthRegistry`] e [`HeartbeatLease`].
@@ -37,6 +39,7 @@ pub struct OmniNodeHealthMonitor {
     accept_loop_lease: Arc<HeartbeatLease>,
     heartbeat_interval: Duration,
     p4_strict_aead: bool,
+    kya_handshake_required: bool,
     registry: Arc<HealthRegistry>,
 }
 
@@ -102,6 +105,7 @@ impl OmniNodeHealthMonitor {
         let listener_flag = Arc::clone(&listener_ready);
         let storage = server.storage.clone();
         let p4_strict_aead = storage.is_p4_strict_aead();
+        let kya_handshake_required = server.require_kya_handshake();
         let router_server = server.clone();
 
         let mut registry = HealthRegistry::new("omninode")
@@ -164,6 +168,7 @@ impl OmniNodeHealthMonitor {
             accept_loop_lease,
             heartbeat_interval,
             p4_strict_aead,
+            kya_handshake_required,
             registry,
         }
     }
@@ -173,7 +178,13 @@ impl OmniNodeHealthMonitor {
         self.p4_strict_aead
     }
 
-    /// Retorna o snapshot de vivacidade (`/healthz`) incluindo o estado auditável `p4_strict_aead`.
+    /// Retorna `true` quando o `omninode` impõe handshake P0 KYA/BSL fail-closed.
+    pub fn kya_handshake_required(&self) -> bool {
+        self.kya_handshake_required
+    }
+
+    /// Retorna o snapshot de vivacidade (`/healthz`) incluindo os estados auditáveis
+    /// `p4_strict_aead` e `kya_handshake_required`.
     pub fn health_snapshot(&self) -> OmniNodeHealthSnapshot {
         let liveness = self.registry.liveness();
         OmniNodeHealthSnapshot {
@@ -181,6 +192,7 @@ impl OmniNodeHealthMonitor {
             status: liveness.status,
             alive: liveness.alive,
             p4_strict_aead: self.p4_strict_aead,
+            kya_handshake_required: self.kya_handshake_required,
         }
     }
 

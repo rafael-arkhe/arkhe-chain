@@ -34,6 +34,39 @@ pub const DEFAULT_MAX_HANDSHAKE_AGE_SECS: u64 = 300;
 /// Idade máxima padrão (em segundos) do snapshot W3C Bitstring Status List v1.0.
 pub const DEFAULT_MAX_STATUS_AGE_SECS: u32 = 300;
 
+/// Audiência padrão exigida nos mandatos KYA do `omninode`.
+pub const DEFAULT_KYA_EXPECTED_AUDIENCE: &str = "arkhe:omninode:p2p:v1";
+
+/// Ação padrão exigida nos mandatos KYA do `omninode`.
+pub const DEFAULT_KYA_REQUIRED_ACTION: &str = "omninode:rpc";
+
+/// Variável de ambiente com a lista separada por vírgulas de principais raiz confiáveis (`did:key:z...`).
+pub const ENV_KYA_TRUSTED_PRINCIPALS: &str = "OMNINODE_KYA_TRUSTED_PRINCIPALS";
+
+/// Variável de ambiente opcional com a lista separada por vírgulas de emissores de status BSL confiáveis (`did:key:z...`).
+pub const ENV_KYA_TRUSTED_STATUS_ISSUERS: &str = "OMNINODE_KYA_TRUSTED_STATUS_ISSUERS";
+
+/// Variável de ambiente opcional com a audiência esperada do mandato KYA.
+pub const ENV_KYA_EXPECTED_AUDIENCE: &str = "OMNINODE_KYA_EXPECTED_AUDIENCE";
+
+/// Variável de ambiente opcional com a ação obrigatória do mandato KYA.
+pub const ENV_KYA_REQUIRED_ACTION: &str = "OMNINODE_KYA_REQUIRED_ACTION";
+
+/// Variável de ambiente opcional com a `sequence` mínima exigida na lista BSL v1.0.
+pub const ENV_KYA_MIN_STATUS_SEQUENCE: &str = "OMNINODE_KYA_MIN_STATUS_SEQUENCE";
+
+/// Variável de ambiente opcional com a idade máxima (em segundos, `1..=3600`) da lista BSL v1.0.
+pub const ENV_KYA_MAX_STATUS_AGE_SECS: &str = "OMNINODE_KYA_MAX_STATUS_AGE_SECS";
+
+/// Variável de ambiente opcional com a idade máxima (em segundos, `>= 1`) do carimbo do handshake.
+pub const ENV_KYA_MAX_HANDSHAKE_AGE_SECS: &str = "OMNINODE_KYA_MAX_HANDSHAKE_AGE_SECS";
+
+/// Variável de ambiente opcional que exige verificação de suspensão BSL v1.0 (`true`/`1` ou `false`/`0`).
+pub const ENV_KYA_REQUIRE_SUSPENSION_CHECK: &str = "OMNINODE_KYA_REQUIRE_SUSPENSION_CHECK";
+
+/// Variável de ambiente que identifica o ambiente operacional do `omninode` (ex.: `production`).
+pub const ENV_OMNINODE_ENV: &str = "OMNINODE_ENV";
+
 /// Erros fail-closed emitidos na verificação P0 de handshake e admissão de peers.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum PeerHandshakeError {
@@ -208,6 +241,183 @@ impl KyaHandshakePolicy {
             require_suspension_check: false,
         }
     }
+
+    /// Carrega e valida fail-closed a política de handshake KYA/BSL a partir das variáveis
+    /// de ambiente do processo (`OMNINODE_KYA_TRUSTED_PRINCIPALS` obrigatória).
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_env_with_lookup(|var_name| match std::env::var(var_name) {
+            Ok(val) => Ok(Some(val)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(format!("{var_name} contém bytes UTF-8 inválidos"))
+            }
+        })
+    }
+
+    /// Variante determinística de [`Self::from_env`] com função de consulta injetável.
+    pub fn from_env_with_lookup<F>(lookup: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Result<Option<String>, String>,
+    {
+        let raw_principals = lookup(ENV_KYA_TRUSTED_PRINCIPALS)?.ok_or_else(|| {
+            format!(
+                "{ENV_KYA_TRUSTED_PRINCIPALS} não definida (fail-closed): informe ao menos um principal raiz did:key:z... confiável"
+            )
+        })?;
+        let trusted_principals =
+            parse_did_key_csv(ENV_KYA_TRUSTED_PRINCIPALS, &raw_principals, true)?;
+
+        let trusted_status_issuers = match lookup(ENV_KYA_TRUSTED_STATUS_ISSUERS)? {
+            Some(raw) if !raw.trim().is_empty() => {
+                parse_did_key_csv(ENV_KYA_TRUSTED_STATUS_ISSUERS, &raw, false)?
+            }
+            _ => Vec::new(),
+        };
+
+        let expected_audience = match lookup(ENV_KYA_EXPECTED_AUDIENCE)? {
+            Some(raw) if !raw.trim().is_empty() => {
+                let trimmed = raw.trim().to_string();
+                if !valid_kya_text(&trimmed, 1, 256) {
+                    return Err(format!(
+                        "{ENV_KYA_EXPECTED_AUDIENCE} inválido: deve ter entre 1 e 256 caracteres válidos"
+                    ));
+                }
+                trimmed
+            }
+            _ => DEFAULT_KYA_EXPECTED_AUDIENCE.to_string(),
+        };
+
+        let required_action = match lookup(ENV_KYA_REQUIRED_ACTION)? {
+            Some(raw) if !raw.trim().is_empty() => {
+                let trimmed = raw.trim().to_string();
+                if !valid_kya_text(&trimmed, 1, 64) {
+                    return Err(format!(
+                        "{ENV_KYA_REQUIRED_ACTION} inválido: deve ter entre 1 e 64 caracteres válidos"
+                    ));
+                }
+                trimmed
+            }
+            _ => DEFAULT_KYA_REQUIRED_ACTION.to_string(),
+        };
+
+        let minimum_status_sequence = match lookup(ENV_KYA_MIN_STATUS_SEQUENCE)? {
+            Some(raw) if !raw.trim().is_empty() => {
+                let trimmed = raw.trim();
+                trimmed.parse::<u32>().map_err(|err| {
+                    format!("{ENV_KYA_MIN_STATUS_SEQUENCE} inválido ('{trimmed}'): {err}")
+                })?
+            }
+            _ => 0,
+        };
+
+        let max_status_age_seconds = match lookup(ENV_KYA_MAX_STATUS_AGE_SECS)? {
+            Some(raw) if !raw.trim().is_empty() => {
+                let trimmed = raw.trim();
+                let secs = trimmed.parse::<u32>().map_err(|err| {
+                    format!("{ENV_KYA_MAX_STATUS_AGE_SECS} inválido ('{trimmed}'): {err}")
+                })?;
+                if secs == 0 || secs > 3600 {
+                    return Err(format!(
+                        "{ENV_KYA_MAX_STATUS_AGE_SECS} inválido ({secs}): deve estar entre 1 e 3600 segundos"
+                    ));
+                }
+                secs
+            }
+            _ => DEFAULT_MAX_STATUS_AGE_SECS,
+        };
+
+        let max_handshake_age_seconds = match lookup(ENV_KYA_MAX_HANDSHAKE_AGE_SECS)? {
+            Some(raw) if !raw.trim().is_empty() => {
+                let trimmed = raw.trim();
+                let secs = trimmed.parse::<u64>().map_err(|err| {
+                    format!("{ENV_KYA_MAX_HANDSHAKE_AGE_SECS} inválido ('{trimmed}'): {err}")
+                })?;
+                if secs == 0 {
+                    return Err(format!(
+                        "{ENV_KYA_MAX_HANDSHAKE_AGE_SECS} inválido (0): deve ser maior ou igual a 1 segundo"
+                    ));
+                }
+                secs
+            }
+            _ => DEFAULT_MAX_HANDSHAKE_AGE_SECS,
+        };
+
+        let require_suspension_check = match lookup(ENV_KYA_REQUIRE_SUSPENSION_CHECK)? {
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "" | "false" | "0" => false,
+                "true" | "1" => true,
+                other => {
+                    return Err(format!(
+                        "{ENV_KYA_REQUIRE_SUSPENSION_CHECK} inválido ('{other}'): use true/false ou 1/0"
+                    ));
+                }
+            },
+            None => false,
+        };
+
+        Ok(Self {
+            trusted_principals,
+            trusted_status_issuers,
+            expected_audience,
+            required_action,
+            minimum_status_sequence,
+            max_status_age_seconds,
+            max_handshake_age_seconds,
+            require_suspension_check,
+        })
+    }
+}
+
+fn parse_did_key_csv(
+    var_name: &str,
+    raw: &str,
+    require_non_empty: bool,
+) -> Result<Vec<String>, String> {
+    if raw.trim().is_empty() {
+        if require_non_empty {
+            return Err(format!(
+                "{var_name} está vazia (fail-closed): informe ao menos um DID Ed25519 did:key:z..."
+            ));
+        }
+        return Ok(Vec::new());
+    }
+
+    let mut dids = Vec::new();
+    for (idx, part) in raw.split(',').enumerate() {
+        let entry = part.trim();
+        if entry.is_empty() {
+            return Err(format!("{var_name} contém entrada vazia na posição {idx}"));
+        }
+        decode_ed25519_did_key(entry)
+            .map_err(|err| format!("{var_name} contém DID inválido na posição {idx}: {err}"))?;
+        if !dids.iter().any(|existing| existing == entry) {
+            dids.push(entry.to_string());
+        }
+    }
+    Ok(dids)
+}
+
+/// Retorna `true` quando `OMNINODE_ENV` indica ambiente de produção (`production` ou `prod`).
+pub fn is_production_env() -> Result<bool, String> {
+    is_production_env_with_lookup(|var_name| match std::env::var(var_name) {
+        Ok(val) => Ok(Some(val)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{var_name} contém bytes UTF-8 inválidos"))
+        }
+    })
+}
+
+/// Variante determinística de [`is_production_env`] com função de consulta injetável.
+pub fn is_production_env_with_lookup<F>(lookup: F) -> Result<bool, String>
+where
+    F: Fn(&str) -> Result<Option<String>, String>,
+{
+    let Some(raw) = lookup(ENV_OMNINODE_ENV)? else {
+        return Ok(false);
+    };
+    let normalized = raw.trim().to_ascii_lowercase();
+    Ok(matches!(normalized.as_str(), "production" | "prod"))
 }
 
 /// Constrói o payload canônico (RFC 8785 JCS + separação de domínio) assinado pelo peer
