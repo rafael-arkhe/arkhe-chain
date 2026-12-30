@@ -364,8 +364,12 @@ impl RtFrameShm {
         Ok(ticket)
     }
 
-    /// Drena todos os quadros prontos em ordem contígua de ticket para o lote do líder.
-    pub fn drain_ready_into(&self, out: &mut Vec<RtFrameRecord>, max_items: usize) -> u64 {
+    fn drain_ready_inner(
+        &self,
+        out: &mut Vec<RtFrameRecord>,
+        max_items: usize,
+        fail_on_invalid_kind: bool,
+    ) -> Result<u64, RtFrameShmError> {
         let mut next_pos = self.consumer_ticket.load(Ordering::Relaxed);
         let limit = max_items.min(RT_FRAME_SHM_SLOT_COUNT);
 
@@ -389,9 +393,20 @@ impl RtFrameShm {
                 }
             }
 
-            slot.state.store(RT_SLOT_CONSUMING, Ordering::Relaxed);
             let raw_kind = slot.kind.load(Ordering::Relaxed);
-            let kind = RtFrameKind::from_u8(raw_kind).unwrap_or(RtFrameKind::NonceReserveSync);
+            let kind = match RtFrameKind::from_u8(raw_kind) {
+                Some(kind) => kind,
+                None if fail_on_invalid_kind => {
+                    self.consumer_ticket.store(next_pos, Ordering::Release);
+                    return Err(RtFrameShmError::Corrupted(format!(
+                        "tipo de quadro inválido em RtFrameShm no ticket {}: raw_kind={raw_kind}",
+                        next_pos + 1
+                    )));
+                }
+                None => RtFrameKind::NonceReserveSync,
+            };
+
+            slot.state.store(RT_SLOT_CONSUMING, Ordering::Relaxed);
             let payload = slot.read_payload();
             let ticket = next_pos + 1;
             slot.state.store(RT_SLOT_EMPTY, Ordering::Relaxed);
@@ -407,7 +422,27 @@ impl RtFrameShm {
         }
 
         self.consumer_ticket.store(next_pos, Ordering::Release);
-        next_pos
+        Ok(next_pos)
+    }
+
+    /// Drena todos os quadros prontos em ordem contígua de ticket para o lote do líder,
+    /// falhando fechado com [`RtFrameShmError::Corrupted`] caso algum slot apresente
+    /// `RtFrameKind` inválido.
+    pub fn try_drain_ready_into(
+        &self,
+        out: &mut Vec<RtFrameRecord>,
+        max_items: usize,
+    ) -> Result<u64, RtFrameShmError> {
+        self.drain_ready_inner(out, max_items, true)
+    }
+
+    /// Drena todos os quadros prontos em ordem contígua de ticket para o lote do líder.
+    #[deprecated(
+        note = "use `try_drain_ready_into` para falhar fechado em caso de `RtFrameKind` corrompido"
+    )]
+    pub fn drain_ready_into(&self, out: &mut Vec<RtFrameRecord>, max_items: usize) -> u64 {
+        self.drain_ready_inner(out, max_items, false)
+            .unwrap_or_else(|_| self.consumer_ticket.load(Ordering::Acquire))
     }
 
     /// Publica o avanço do último ticket durável (`completed_ticket`) para liberar seguidores.
