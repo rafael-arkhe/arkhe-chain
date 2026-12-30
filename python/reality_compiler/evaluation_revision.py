@@ -276,7 +276,7 @@ class AblationProtocol:
 
 @dataclass(frozen=True)
 class ConsciousnessClaim:
-    """Alegação submetida à extensão de pesquisa em consciência (RC-I16)."""
+    """Alegação submetida à extensão de pesquisa em consciência (RC-I15/RC-AC23)."""
 
     claim_id: str
     statement: str
@@ -316,7 +316,7 @@ class RcLab001Report:
 
 
 # ---------------------------------------------------------------------------
-# Protocolos públicos (`RC-M11`, `RC-M12`, `RC-I16`)
+# Protocolos públicos (`RC-M11`, `RC-M12`, `RC-I08`, `RC-I10`, `RC-I12`, `RC-I15`)
 # ---------------------------------------------------------------------------
 
 
@@ -858,7 +858,7 @@ class TheoryRevisionEngine:
             "FAIL_CLOSED: prova formal de software "
             f"({hypothesis.software_formal_proof.value}) para '{hypothesis.hypothesis_id}' "
             "nunca pode promover validade empírica para VERIFIED_IN_SCOPE sem evidência "
-            "empírica independente em holdout selado (RC-I15/RC-AC21)."
+            "empírica independente em holdout selado (RC-I03/RC-I15/RC-AC21)."
         )
 
     def evaluate_and_revise(
@@ -901,12 +901,12 @@ class TheoryRevisionEngine:
                 f"escopo avaliado='{evaluated_scope_domain}'."
             )
 
-        # RC-I15 / RC-AC21: separação estrita entre prova formal de software e validade empírica.
+        # RC-I03 / RC-I15 / RC-AC21: separação estrita entre prova formal de software e validade empírica.
         if metrics is None:
             raise EmpiricalConflationError(
                 "FAIL_CLOSED: ausência de métricas empíricas independentes de holdout; "
                 f"status formal de software ({hypothesis.software_formal_proof.value}) "
-                "não substitui validação empírica (RC-I15/RC-AC21)."
+                "não substitui validação empírica (RC-I03/RC-I15/RC-AC21)."
             )
         if (
             metrics.sample_count <= 0
@@ -915,7 +915,7 @@ class TheoryRevisionEngine:
         ):
             raise EmpiricalConflationError(
                 "FAIL_CLOSED: métricas empíricas sem ancoragem válida em holdout selado "
-                "e token de auditoria (RC-I15/RC-AC21)."
+                "e token de auditoria (RC-I03/RC-I15/RC-AC21)."
             )
 
         if not math.isfinite(metrics.rmse) or metrics.rmse > falsification_rmse_threshold:
@@ -932,7 +932,7 @@ class TheoryRevisionEngine:
             raise EmpiricalConflationError(
                 "FAIL_CLOSED: promoção forçada para VERIFIED_IN_SCOPE bloqueada; "
                 f"evidência independente classificou '{hypothesis.hypothesis_id}' como "
-                f"{status.value} (RMSE={metrics.rmse:.6f}, RC-I15/RC-AC21)."
+                f"{status.value} (RMSE={metrics.rmse:.6f}, RC-I03/RC-I15/RC-AC21)."
             )
 
         negative_evidence_hash: str | None = None

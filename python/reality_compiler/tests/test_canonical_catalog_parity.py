@@ -7,6 +7,8 @@ Garante alinhamento 100% entre `python/reality_compiler/` (`ir_contracts.py`,
 
 from __future__ import annotations
 
+import ast
+import re
 import sys
 from pathlib import Path
 
@@ -22,8 +24,21 @@ from reality_compiler import (  # noqa: E402
     RealityCompilerCatalogProtocol,
     RealityCompilerReexportProtocol,
 )
+from reality_compiler.compiler_engine import (  # noqa: E402
+    HypothesisSpec,
+    NonFalsifiableHypothesisError,
+)
+from reality_compiler.evaluation_revision import (  # noqa: E402
+    HoldoutLeakageError,
+    NegativeEvidenceLedger,
+    NegativeEvidenceTamperError,
+    ObservationRecord,
+    SealedHoldoutVault,
+)
 from reality_compiler.service_cli import (  # noqa: E402
     _COMPLIANCE_CRITERIA_SPECS,
+    EpistemicRejectionError,
+    Wave1DynamicBackend,
     evaluate_readiness,
 )
 
@@ -170,3 +185,119 @@ def test_no_duplicate_reality_compiler_modules_in_arkhe_runtime() -> None:
 
     remaining_runtime_tests = sorted(p.name for p in runtime_tests.glob("test_reality_*.py"))
     assert remaining_runtime_tests == ["test_reality_adapter_consumer.py"]
+
+
+# Tokens semânticos mínimos por teste obrigatório RC-T001..RC-T016 alinhados a CANONICAL_RC_CATALOG
+_EXPECTED_TEST_SEMANTIC_TOKENS: dict[str, tuple[str, ...]] = {
+    "RC-T001": ("epistemic", "laundering", "observation"),
+    "RC-T002": ("synthetic", "model", "observation"),
+    "RC-T003": ("validation", "formal", "empirical"),
+    "RC-T004": ("provenance", "immutability", "observation"),
+    "RC-T005": ("uncertainty", "dimensional"),
+    "RC-T006": ("semantic", "compiler", "vvuq"),
+    "RC-T007": ("hypothesis", "competition", "competing", "pareto"),
+    "RC-T008": ("holdout",),
+    "RC-T009": ("independent", "circular", "verification"),
+    "RC-T010": ("negative_evidence",),
+    "RC-T011": ("execution", "authorized", "physical_gate"),
+    "RC-T012": ("historical", "revision", "reconstruction"),
+    "RC-T013": ("domain_isolation", "ontology", "extension"),
+    "RC-T014": ("approximation",),
+    "RC-T015": ("scope", "phenomenal", "epistemic_claim", "tau"),
+    "RC-T016": ("reproducibility", "metadata", "ro_crate"),
+}
+
+_RC_TEST_FUNC_RE = re.compile(r"^test_rc_t(\d{3})_([a-z0-9_]+)$")
+
+
+def test_rc_t001_to_rc_t016_functions_exist_and_align_with_canonical_catalog() -> None:
+    """Teste consumidor obrigatório: garante presença e alinhamento semântico de test_rc_t001_*..test_rc_t016_*."""
+    tests_dir = Path(__file__).resolve().parent
+    discovered: dict[str, list[str]] = {}
+
+    for test_file in sorted(tests_dir.glob("test_*.py")):
+        if test_file.name == Path(__file__).name:
+            continue
+        tree = ast.parse(test_file.read_text(encoding="utf-8"), filename=str(test_file))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                match = _RC_TEST_FUNC_RE.match(node.name)
+                if match is not None:
+                    test_id = f"RC-T{match.group(1)}"
+                    discovered.setdefault(test_id, []).append(node.name)
+
+    canonical_test_ids = list(CANONICAL_RC_CATALOG["tests"].keys())
+    assert canonical_test_ids == [f"RC-T{i:03d}" for i in range(1, 17)]
+    assert set(_EXPECTED_TEST_SEMANTIC_TOKENS.keys()) == set(canonical_test_ids)
+
+    # 1. Nenhum identificador RC-TXXX desconhecido fora do catálogo canônico
+    unknown_ids = sorted(set(discovered.keys()) - set(canonical_test_ids))
+    assert unknown_ids == [], f"Testes com ID fora do catálogo canônico: {unknown_ids}"
+
+    # 2. Todos os 16 testes obrigatórios RC-T001..RC-T016 possuem função executável e alinhada semanticamente
+    missing_ids = [tid for tid in canonical_test_ids if not discovered.get(tid)]
+    assert missing_ids == [], f"Testes obrigatórios ausentes na suíte: {missing_ids}"
+
+    for test_id in canonical_test_ids:
+        allowed_tokens = _EXPECTED_TEST_SEMANTIC_TOKENS[test_id]
+        for func_name in discovered[test_id]:
+            suffix = func_name.split(f"test_{test_id.lower().replace('-', '_')}_", 1)[1]
+            assert any(token in suffix for token in allowed_tokens), (
+                f"Função {func_name!r} não está alinhada semanticamente a {test_id} "
+                f"({CANONICAL_RC_CATALOG['tests'][test_id].invariant_id}: "
+                f"{CANONICAL_RC_CATALOG['tests'][test_id].required_outcome!r}); "
+                f"tokens esperados: {allowed_tokens}."
+            )
+
+    # 3. Regressão contra rótulos legados RC-I08 / RC-I12 / RC-I13 em exceções de runtime
+    try:
+        HypothesisSpec(
+            hypothesis_id="h-legacy-check",
+            statement="sem critério",
+            variables=("x", "y"),
+            falsification_criteria=(),
+            predicted_observable="y",
+        )
+    except NonFalsifiableHypothesisError as exc:
+        assert "RC-I07" in str(exc)
+        assert "RC-I08" not in str(exc)
+    else:
+        raise AssertionError("HypothesisSpec vazio deveria lançar NonFalsifiableHypothesisError")
+
+    backend = Wave1DynamicBackend()
+    try:
+        backend.validate_hypothesis(
+            {
+                "hypothesis_id": "h-cli-check",
+                "statement": "sem critério",
+                "falsification_criteria": [],
+            }
+        )
+    except EpistemicRejectionError as exc:
+        assert "RC-I07" in str(exc)
+        assert "RC-I08" not in str(exc)
+        assert exc.details.get("invariant") == "RC-I07"
+    else:
+        raise AssertionError("validate_hypothesis vazio deveria lançar EpistemicRejectionError")
+
+    vault = SealedHoldoutVault(
+        (ObservationRecord(record_id="r1", x=1.0, y=2.0),),
+        audit_token="tok-check",
+        vault_id="vault-check",
+    )
+    try:
+        vault.open_for_evaluation("tok-check")
+    except HoldoutLeakageError as exc:
+        assert "RC-I08" in str(exc)
+        assert "RC-I12" not in str(exc)
+    else:
+        raise AssertionError("open_for_evaluation em treino deveria lançar HoldoutLeakageError")
+
+    ledger = NegativeEvidenceLedger()
+    try:
+        ledger.clear()
+    except NegativeEvidenceTamperError as exc:
+        assert "RC-I10" in str(exc)
+        assert "RC-I13" not in str(exc)
+    else:
+        raise AssertionError("ledger.clear() deveria lançar NegativeEvidenceTamperError")
