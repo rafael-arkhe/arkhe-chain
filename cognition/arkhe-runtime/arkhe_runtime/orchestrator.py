@@ -1073,13 +1073,32 @@ class AgenticCognitiveCycle:
             relevance_score = existing_slot.relevance_score
             retired_pointer = f"asm://retired/gate/{act.target_slot_id}/{expected_digest[:16]}"
         elif act.op == "ASM_RETRO_REWEIGHT":
-            assert existing_slot is not None
+            if existing_slot is None:
+                return _reject(f"ASM_SLOT_NOT_FOUND:{act.target_slot_id}")
             decision_kind = AsmDecisionKind.RETRO_REWEIGHT
             to_status = existing_slot.status
             content_digest = existing_slot.content_digest
             uncertainty = existing_slot.uncertainty
-            delta = float(act.weight_delta) if act.weight_delta is not None else 0.0
-            relevance_score = max(0.0, min(1.0, existing_slot.relevance_score + delta))
+            if act.weight_delta is None:
+                delta = 0.0
+            elif isinstance(act.weight_delta, bool) or not isinstance(
+                act.weight_delta, (int, float)
+            ):
+                return _reject("ASM_INVALID_WEIGHT_DELTA")
+            else:
+                delta = float(act.weight_delta)
+                if not math.isfinite(delta):
+                    return _reject("ASM_INVALID_WEIGHT_DELTA")
+            if (
+                isinstance(existing_slot.relevance_score, bool)
+                or not isinstance(existing_slot.relevance_score, (int, float))
+                or not math.isfinite(float(existing_slot.relevance_score))
+            ):
+                return _reject("ASM_INVALID_RELEVANCE_SCORE")
+            raw_relevance = float(existing_slot.relevance_score) + delta
+            if not math.isfinite(raw_relevance):
+                return _reject("ASM_INVALID_WEIGHT_DELTA")
+            relevance_score = max(0.0, min(1.0, raw_relevance))
             retired_pointer = existing_slot.retired_pointer
         else:
             return _reject(f"ASM_UNSUPPORTED_OP:{act.op}")
