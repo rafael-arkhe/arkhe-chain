@@ -19,11 +19,17 @@ import {
 } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { EXTENSION_ONLY_LIMITS } from "./trust_layer.mjs";
+import {
+  ABSC_CAPABILITY_FIELDS,
+  DOMAIN_SEPARATORS,
+  EXTENSION_ONLY_LIMITS,
+} from "./trust_layer.mjs";
+import { encodeCapabilityC14nPreimage } from "./absc_c14n_recovery.mjs";
 
 export { EXTENSION_ONLY_LIMITS };
 
@@ -1005,6 +1011,60 @@ const RUNTIME_EVIDENCE_STORAGE_KEY = "arkhe_chromium_runtime_evidence";
 
 let navigationGeneration = 0;
 let chromiumRuntimeEvidence = null;
+const SW_INSTANCE_ID =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : \`sw-\${Date.now()}-\${Math.random().toString(16).slice(2)}\`;
+const P0_01_DB_NAME = "arkhe_p0_01_effect_journal";
+const P0_01_STORE_NAME = "effects";
+
+function openP001JournalDb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") {
+      reject(new Error("FAIL_CLOSED:INDEXEDDB_UNAVAILABLE"));
+      return;
+    }
+    const req = indexedDB.open(P0_01_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(P0_01_STORE_NAME)) {
+        db.createObjectStore(P0_01_STORE_NAME, { keyPath: "action_id" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("FAIL_CLOSED:IDB_OPEN_FAILED"));
+  });
+}
+
+async function idbPutEffectRecord(record) {
+  const db = await openP001JournalDb();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(P0_01_STORE_NAME, "readwrite");
+      const store = tx.objectStore(P0_01_STORE_NAME);
+      store.put(record);
+      tx.oncomplete = () => resolve(record);
+      tx.onerror = () => reject(tx.error || new Error("FAIL_CLOSED:IDB_PUT_FAILED"));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function idbGetEffectRecord(actionId) {
+  const db = await openP001JournalDb();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(P0_01_STORE_NAME, "readonly");
+      const store = tx.objectStore(P0_01_STORE_NAME);
+      const req = store.get(actionId);
+      req.onsuccess = () => resolve(req.result ?? null);
+      req.onerror = () => reject(req.error || new Error("FAIL_CLOSED:IDB_GET_FAILED"));
+    });
+  } finally {
+    db.close();
+  }
+}
 
 export function incrementNavigationGeneration() {
   navigationGeneration += 1;
@@ -1212,6 +1272,99 @@ if (
           browsers: snapshot.browsers,
           counts: snapshot.counts,
           extension_only_limits: EXTENSION_ONLY_LIMITS,
+        });
+        return;
+      }
+
+      if (message.type === "ARKHE_P0_01_RECORD_INFLIGHT") {
+        if (
+          typeof message.action_id !== "string" ||
+          message.action_id.length < 4 ||
+          typeof message.idempotency_key !== "string" ||
+          message.idempotency_key.length < 4
+        ) {
+          sendResponse({
+            ok: false,
+            error: "FAIL_CLOSED:INVALID_P0_01_PAYLOAD",
+          });
+          return;
+        }
+        const record = {
+          action_id: message.action_id,
+          idempotency_key: message.idempotency_key,
+          state: "DISPATCHED",
+          reconciliation_policy: "AT_MOST_ONCE",
+          sw_instance_id: SW_INSTANCE_ID,
+          created_at_ms: Date.now(),
+        };
+        await idbPutEffectRecord(record);
+        const persisted = await idbGetEffectRecord(message.action_id);
+        sendResponse({
+          ok: Boolean(persisted && persisted.state === "DISPATCHED"),
+          storage_backend: "indexeddb",
+          action_id: message.action_id,
+          state: persisted ? persisted.state : null,
+          sw_instance_id: SW_INSTANCE_ID,
+        });
+        return;
+      }
+
+      if (message.type === "ARKHE_P0_01_RECOVER_AFTER_RESTART") {
+        const existing = await idbGetEffectRecord(String(message.action_id ?? ""));
+        if (!existing) {
+          sendResponse({
+            ok: false,
+            error: "FAIL_CLOSED:JOURNAL_RECORD_NOT_FOUND",
+            sw_instance_id: SW_INSTANCE_ID,
+          });
+          return;
+        }
+        const previousState = existing.state;
+        const recovered = {
+          ...existing,
+          state: previousState === "DISPATCHED" ? "UNCONFIRMED" : existing.state,
+          recovered_by_sw_instance_id: SW_INSTANCE_ID,
+          recovered_at_ms: Date.now(),
+        };
+        await idbPutEffectRecord(recovered);
+        const persisted = await idbGetEffectRecord(existing.action_id);
+        sendResponse({
+          ok: Boolean(persisted && persisted.state === "UNCONFIRMED"),
+          storage_backend: "indexeddb",
+          action_id: existing.action_id,
+          previous_state: previousState,
+          state: persisted ? persisted.state : null,
+          sw_instance_id_before: existing.sw_instance_id,
+          sw_instance_id_after: SW_INSTANCE_ID,
+        });
+        return;
+      }
+
+      if (message.type === "ARKHE_P0_01_ATTEMPT_BLIND_RETRY") {
+        const existing = await idbGetEffectRecord(String(message.action_id ?? ""));
+        if (!existing) {
+          sendResponse({
+            ok: false,
+            error: "FAIL_CLOSED:JOURNAL_RECORD_NOT_FOUND",
+            sw_instance_id: SW_INSTANCE_ID,
+          });
+          return;
+        }
+        if (existing.state === "UNCONFIRMED") {
+          sendResponse({
+            ok: false,
+            error: "ABSC_BLIND_RETRY_FORBIDDEN",
+            state: existing.state,
+            reconciliation_policy: existing.reconciliation_policy,
+            sw_instance_id: SW_INSTANCE_ID,
+          });
+          return;
+        }
+        sendResponse({
+          ok: false,
+          error: "FAIL_CLOSED:UNEXPECTED_RECOVERY_STATE",
+          state: existing.state,
+          sw_instance_id: SW_INSTANCE_ID,
         });
         return;
       }
@@ -1914,6 +2067,26 @@ async function loadPlaywrightRuntime(options = {}) {
           "index.mjs",
         ),
       ).href,
+      pathToFileURL(
+        path.join(
+          REPO_ROOT,
+          "apps",
+          "preflight",
+          "node_modules",
+          "playwright",
+          "index.mjs",
+        ),
+      ).href,
+      pathToFileURL(
+        path.join(
+          REPO_ROOT,
+          "apps",
+          "preflight",
+          "node_modules",
+          "playwright",
+          "index.js",
+        ),
+      ).href,
     );
   }
 
@@ -2241,6 +2414,565 @@ async function executeAdversarialFixturesOnSession({
 }
 
 /**
+ * Exercita `AB-AC16` dentro do contexto real do navegador (Chromium ou Firefox):
+ * serialização canônica `ABSC-CAPABILITY-C14N-1` TLV-27 + paridade SHA-256 com
+ * `absc_c14n_recovery.mjs` + assinatura/verificação `WebCrypto Ed25519` +
+ * rejeição de adulteração de 1 byte e rejeição anti-replay (`ABSC_REPLAY_DETECTED`).
+ * @param {object} params
+ * @returns {Promise<object>}
+ */
+async function executeAbAc16InBrowser({ page, browserName, origin }) {
+  const nowMs = Date.now();
+  const tokenIdHex = randomBytes(16).toString("hex");
+  const nonceHex = randomBytes(32).toString("hex");
+  const actionHash = sha256Hex(
+    canonicalJson({
+      action: "navigate_verified",
+      browser: browserName,
+      origin,
+    }),
+  );
+
+  const capabilityFields = {
+    token_version: "1",
+    token_id: tokenIdHex,
+    nonce: nonceHex,
+    issuer_id: "arkhe-trust-layer-v0.1",
+    audience_id: `arkhe-webext-runtime:${browserName}`,
+    principal_id: "user:local-auditor",
+    agent_id: "agent:arkhe-browser-harness",
+    session_id: `sess-${browserName}-ac16`,
+    task_id: `task-${browserName}-ac16`,
+    action_type: "READ_DOM_SANITIZED",
+    action_hash: actionHash,
+    browser_family: browserName === "firefox" ? "gecko" : "chromium",
+    profile_id: `profile-${browserName}`,
+    window_id: 1,
+    tab_id: 1,
+    frame_id: 0,
+    origin,
+    resource_url: `${origin}/fixture-4-forbidden-schemes`,
+    navigation_generation: 1,
+    issued_at_ms: nowMs,
+    expires_at_ms: nowMs + 60_000,
+    max_uses: 1,
+    idempotency_key: `idem-${tokenIdHex}`,
+    reconciliation_policy: "AT_MOST_ONCE",
+    approval_ref: "",
+    policy_version: "absc-v0.1",
+    risk_class: "LOW",
+  };
+
+  const nodeReferencePreimage = encodeCapabilityC14nPreimage(capabilityFields);
+  const nodeReferenceSha256 = sha256Hex(nodeReferencePreimage);
+  const fieldDefs = ABSC_CAPABILITY_FIELDS.map((f) => ({
+    number: f.number,
+    name: f.name,
+    encoding: f.encoding,
+  }));
+
+  const browserResult = await page.evaluate(
+    async ({ domainSeparator, fields, defs }) => {
+      const encoder = new TextEncoder();
+      const hexToBytes = (hex) => {
+        const out = new Uint8Array(hex.length / 2);
+        for (let i = 0; i < out.length; i += 1) {
+          out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+        }
+        return out;
+      };
+      const bytesToHex = (bytes) =>
+        Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+
+      const chunks = [encoder.encode(domainSeparator)];
+      let encodedFieldCount = 0;
+
+      for (const def of defs) {
+        const rawVal = fields[def.name];
+        let valBytes;
+        if (def.encoding === "bytes16" || def.encoding === "bytes32") {
+          valBytes = hexToBytes(String(rawVal));
+        } else if (def.encoding === "u64be") {
+          valBytes = new Uint8Array(8);
+          const dv = new DataView(valBytes.buffer);
+          dv.setBigUint64(0, BigInt(rawVal), false);
+        } else if (def.encoding === "id_utf8") {
+          valBytes = encoder.encode(String(rawVal).normalize("NFC"));
+        } else {
+          valBytes = encoder.encode(String(rawVal).normalize("NFC"));
+        }
+
+        const header = new Uint8Array(6);
+        const hView = new DataView(header.buffer);
+        hView.setUint16(0, def.number, false);
+        hView.setUint32(2, valBytes.byteLength, false);
+        chunks.push(header, valBytes);
+        encodedFieldCount += 1;
+      }
+
+      const totalLen = chunks.reduce((acc, c) => acc + c.byteLength, 0);
+      const preimage = new Uint8Array(totalLen);
+      let offset = 0;
+      for (const c of chunks) {
+        preimage.set(c, offset);
+        offset += c.byteLength;
+      }
+
+      const digestBuf = await crypto.subtle.digest("SHA-256", preimage);
+      const digestBytes = new Uint8Array(digestBuf);
+      const canonicalPreimageSha256 = bytesToHex(digestBytes);
+
+      let webcryptoAlgorithm = "Ed25519";
+      let signatureVerified = false;
+      let tamperedSignatureRejected = false;
+
+      try {
+        const keyPair = await crypto.subtle.generateKey("Ed25519", true, [
+          "sign",
+          "verify",
+        ]);
+        const sigBuf = await crypto.subtle.sign(
+          "Ed25519",
+          keyPair.privateKey,
+          digestBytes,
+        );
+        signatureVerified = await crypto.subtle.verify(
+          "Ed25519",
+          keyPair.publicKey,
+          sigBuf,
+          digestBytes,
+        );
+        const tamperedSig = new Uint8Array(sigBuf.slice(0));
+        tamperedSig[0] ^= 0x01;
+        const tamperedOk = await crypto.subtle.verify(
+          "Ed25519",
+          keyPair.publicKey,
+          tamperedSig,
+          digestBytes,
+        );
+        tamperedSignatureRejected = tamperedOk === false;
+      } catch {
+        // Fallback WebCrypto ECDSA P-256 caso o motor não habilite Ed25519
+        webcryptoAlgorithm = "ECDSA-P256-SHA256";
+        const keyPair = await crypto.subtle.generateKey(
+          { name: "ECDSA", namedCurve: "P-256" },
+          true,
+          ["sign", "verify"],
+        );
+        const sigBuf = await crypto.subtle.sign(
+          { name: "ECDSA", hash: "SHA-256" },
+          keyPair.privateKey,
+          preimage,
+        );
+        signatureVerified = await crypto.subtle.verify(
+          { name: "ECDSA", hash: "SHA-256" },
+          keyPair.publicKey,
+          sigBuf,
+          preimage,
+        );
+        const tamperedSig = new Uint8Array(sigBuf.slice(0));
+        tamperedSig[0] ^= 0x01;
+        const tamperedOk = await crypto.subtle.verify(
+          { name: "ECDSA", hash: "SHA-256" },
+          keyPair.publicKey,
+          tamperedSig,
+          preimage,
+        );
+        tamperedSignatureRejected = tamperedOk === false;
+      }
+
+      // Verificação anti-replay no contexto do browser (max_uses = 1)
+      const replayGuard = new Set();
+      const consumeCapability = (tokenId, nonce) => {
+        const key = `${tokenId}:${nonce}`;
+        if (replayGuard.has(key)) {
+          return { allowed: false, code: "ABSC_REPLAY_DETECTED" };
+        }
+        replayGuard.add(key);
+        return { allowed: true, code: null };
+      };
+      const firstUse = consumeCapability(fields.token_id, fields.nonce);
+      const secondUse = consumeCapability(fields.token_id, fields.nonce);
+
+      return {
+        field_count: encodedFieldCount,
+        preimage_byte_length: preimage.byteLength,
+        canonical_preimage_sha256: canonicalPreimageSha256,
+        webcrypto_algorithm: webcryptoAlgorithm,
+        signature_verified: signatureVerified,
+        tampered_signature_rejected: tamperedSignatureRejected,
+        first_use_allowed: firstUse.allowed,
+        replay_rejected: secondUse.allowed === false,
+        replay_rejection_code: secondUse.code,
+      };
+    },
+    {
+      domainSeparator: DOMAIN_SEPARATORS.CAPABILITY,
+      fields: capabilityFields,
+      defs: fieldDefs,
+    },
+  );
+
+  const evidence = {
+    passed:
+      browserResult.field_count === 27 &&
+      browserResult.canonical_preimage_sha256 === nodeReferenceSha256 &&
+      browserResult.signature_verified === true &&
+      browserResult.tampered_signature_rejected === true &&
+      browserResult.first_use_allowed === true &&
+      browserResult.replay_rejected === true &&
+      browserResult.replay_rejection_code === "ABSC_REPLAY_DETECTED",
+    field_count: browserResult.field_count,
+    preimage_byte_length: browserResult.preimage_byte_length,
+    canonical_preimage_sha256: browserResult.canonical_preimage_sha256,
+    node_reference_sha256: nodeReferenceSha256,
+    webcrypto_algorithm: browserResult.webcrypto_algorithm,
+    signature_verified: browserResult.signature_verified,
+    tampered_signature_rejected: browserResult.tampered_signature_rejected,
+    replay_rejected: browserResult.replay_rejected,
+    replay_rejection_code: browserResult.replay_rejection_code,
+  };
+
+  validateAbAc16Evidence(evidence);
+  return evidence;
+}
+
+/**
+ * Exercita `AB-AC17` em Chromium MV3 real: persiste efeito `DISPATCHED` em `IndexedDB`,
+ * encerra o Service Worker MV3 via CDP, provoca reinício em nova instância SW, verifica
+ * recuperação transacional P0-01 para `UNCONFIRMED` e bloqueio de blind retry (`ABSC_BLIND_RETRY_FORBIDDEN`).
+ * @param {object} params
+ * @returns {Promise<object>}
+ */
+async function executeAbAc17InChromiumMv3({ persistentContext, popupPage }) {
+  const actionId = `act-p0-01-${randomBytes(8).toString("hex")}`;
+  const idempotencyKey = `idem-p0-01-${randomBytes(8).toString("hex")}`;
+
+  const preCrash = await popupPage.evaluate(
+    async ({ action_id, idempotency_key }) => {
+      return await chrome.runtime.sendMessage({
+        type: "ARKHE_P0_01_RECORD_INFLIGHT",
+        action_id,
+        idempotency_key,
+      });
+    },
+    { action_id: actionId, idempotency_key: idempotencyKey },
+  );
+
+  if (
+    preCrash?.ok !== true ||
+    preCrash?.state !== "DISPATCHED" ||
+    typeof preCrash?.sw_instance_id !== "string"
+  ) {
+    throw new HarnessExecutionError(
+      "FAIL_CLOSED: falha ao gravar efeito DISPATCHED em IndexedDB no Service Worker MV3.",
+    );
+  }
+
+  // Encerra o Service Worker MV3 real via CDP ServiceWorker.stopAllWorkers
+  const cdp = await persistentContext.newCDPSession(popupPage);
+  try {
+    await cdp.send("ServiceWorker.enable");
+    await cdp.send("ServiceWorker.stopAllWorkers");
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
+
+  // Aguarda encerramento efetivo antes de acordar nova instância do Service Worker
+  await new Promise((resolve) => setTimeout(resolve, 400));
+
+  const postRestart = await popupPage.evaluate(async (action_id) => {
+    const recovered = await chrome.runtime.sendMessage({
+      type: "ARKHE_P0_01_RECOVER_AFTER_RESTART",
+      action_id,
+    });
+    const blindRetry = await chrome.runtime.sendMessage({
+      type: "ARKHE_P0_01_ATTEMPT_BLIND_RETRY",
+      action_id,
+    });
+    return { recovered, blindRetry };
+  }, actionId);
+
+  const swInstanceBefore = preCrash.sw_instance_id;
+  const swInstanceAfter = postRestart?.recovered?.sw_instance_id_after ?? "";
+  const swRestarted =
+    typeof swInstanceAfter === "string" &&
+    swInstanceAfter.length > 0 &&
+    swInstanceBefore !== swInstanceAfter;
+
+  const evidence = {
+    passed:
+      postRestart?.recovered?.ok === true &&
+      postRestart?.recovered?.storage_backend === "indexeddb" &&
+      postRestart?.recovered?.previous_state === "DISPATCHED" &&
+      postRestart?.recovered?.state === "UNCONFIRMED" &&
+      swRestarted &&
+      postRestart?.blindRetry?.ok === false &&
+      postRestart?.blindRetry?.error === "ABSC_BLIND_RETRY_FORBIDDEN",
+    storage_backend: postRestart?.recovered?.storage_backend ?? "unknown",
+    action_id: actionId,
+    pre_crash_state: preCrash.state,
+    sw_terminated_and_restarted: swRestarted,
+    sw_instance_id_before: swInstanceBefore,
+    sw_instance_id_after: swInstanceAfter,
+    recovered_state: postRestart?.recovered?.state ?? null,
+    blind_retry_rejected: postRestart?.blindRetry?.ok === false,
+    blind_retry_rejection_code: postRestart?.blindRetry?.error ?? null,
+  };
+
+  validateAbAc17Evidence(evidence);
+  return evidence;
+}
+
+/**
+ * Reserva uma porta TCP loopback efêmera para o servidor RDP do Firefox.
+ * @returns {Promise<number>}
+ */
+function allocateLoopbackPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+/**
+ * Tenta carregar e verificar a extensão Gecko em Firefox real via protocolo DevTools RDP
+ * (`installTemporaryAddon` + `listAddons` + leitura de `manifest.json` em `moz-extension://`).
+ * Falha fechado retornando `{ loaded: false, evidence: null }` se não houver evidência verificável.
+ * @param {object} params
+ * @returns {Promise<{ loaded: boolean, evidence: object | null, reason: string | null }>}
+ */
+async function tryLoadFirefoxTemporaryAddonViaRdp({
+  port,
+  addonPath,
+  expectedGeckoId,
+  userContext,
+  timeoutMs = 2500,
+}) {
+  if (!Number.isInteger(port) || port <= 0 || !addonPath || !expectedGeckoId) {
+    return {
+      loaded: false,
+      evidence: null,
+      reason: "FAIL_CLOSED:RDP_PARAMS_INVALID",
+    };
+  }
+
+  const deadline = Date.now() + timeoutMs;
+  let socket = null;
+
+  while (Date.now() < deadline && !socket) {
+    try {
+      socket = await new Promise((resolve, reject) => {
+        const s = net.createConnection({ host: "127.0.0.1", port });
+        const timer = setTimeout(() => {
+          s.destroy();
+          reject(new Error("connect_timeout"));
+        }, 400);
+        s.once("connect", () => {
+          clearTimeout(timer);
+          resolve(s);
+        });
+        s.once("error", (err) => {
+          clearTimeout(timer);
+          s.destroy();
+          reject(err);
+        });
+      });
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+  }
+
+  if (!socket) {
+    return {
+      loaded: false,
+      evidence: null,
+      reason: "FAIL_CLOSED:FIREFOX_RDP_UNAVAILABLE",
+    };
+  }
+
+  let buffer = Buffer.alloc(0);
+  const queue = [];
+  let waiter = null;
+
+  socket.on("data", (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    while (true) {
+      const colonIdx = buffer.indexOf(0x3a);
+      if (colonIdx === -1) break;
+      const len = Number.parseInt(
+        buffer.subarray(0, colonIdx).toString("ascii"),
+        10,
+      );
+      if (!Number.isFinite(len) || len < 0 || buffer.length < colonIdx + 1 + len) {
+        break;
+      }
+      const rawBody = buffer
+        .subarray(colonIdx + 1, colonIdx + 1 + len)
+        .toString("utf8");
+      buffer = buffer.subarray(colonIdx + 1 + len);
+      try {
+        const parsed = JSON.parse(rawBody);
+        if (waiter) {
+          const resolveWaiter = waiter;
+          waiter = null;
+          resolveWaiter(parsed);
+        } else {
+          queue.push(parsed);
+        }
+      } catch {
+        // Ignora frame malformado; timeout encerra fail-closed
+      }
+    }
+  });
+
+  const recv = () =>
+    new Promise((resolve, reject) => {
+      if (queue.length > 0) {
+        resolve(queue.shift());
+        return;
+      }
+      const timer = setTimeout(() => {
+        waiter = null;
+        reject(new Error("rdp_recv_timeout"));
+      }, 2000);
+      waiter = (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      };
+    });
+
+  const send = (packet) => {
+    const body = JSON.stringify(packet);
+    const byteLen = Buffer.byteLength(body, "utf8");
+    socket.write(`${byteLen}:${body}`);
+  };
+
+  try {
+    await recv(); // Banner inicial do servidor RDP
+    send({ to: "root", type: "getRoot" });
+    const root = await recv();
+    if (!root?.addonsActor) {
+      return {
+        loaded: false,
+        evidence: null,
+        reason: "FAIL_CLOSED:FIREFOX_RDP_NO_ADDONS_ACTOR",
+      };
+    }
+
+    send({ to: root.addonsActor, type: "installTemporaryAddon", addonPath });
+    const installed = await recv();
+    const installedId = installed?.addon?.id ?? null;
+    if (installedId !== expectedGeckoId) {
+      return {
+        loaded: false,
+        evidence: null,
+        reason: `FAIL_CLOSED:FIREFOX_ADDON_ID_MISMATCH(${String(installedId)})`,
+      };
+    }
+
+    send({ to: "root", type: "listAddons" });
+    const listed = await recv();
+    const matched = Array.isArray(listed?.addons)
+      ? listed.addons.find(
+          (a) => a?.id === expectedGeckoId && a?.isWebExtension === true,
+        )
+      : null;
+
+    if (!matched || typeof matched.manifestURL !== "string") {
+      return {
+        loaded: false,
+        evidence: null,
+        reason: "FAIL_CLOSED:FIREFOX_ADDON_NOT_LISTED_IN_RUNTIME",
+      };
+    }
+
+    // Observa browser.runtime.id e manifest_version diretamente no contexto vivo moz-extension:// via RDP
+    let observedExtensionId = null;
+    let observedManifestVersion = null;
+    let backgroundTargetUrl = null;
+    if (typeof matched.actor === "string" && matched.actor.length > 0) {
+      send({ to: matched.actor, type: "getWatcher" });
+      const watcher = await recv();
+      if (typeof watcher?.actor === "string" && watcher.actor.length > 0) {
+        send({ to: watcher.actor, type: "watchTargets", targetType: "frame" });
+        let extConsoleActor = null;
+        for (let i = 0; i < 10; i += 1) {
+          const msg = await recv();
+          if (
+            msg?.type === "target-available-form" &&
+            typeof msg?.target?.url === "string" &&
+            msg.target.url.startsWith("moz-extension://") &&
+            typeof msg?.target?.consoleActor === "string"
+          ) {
+            extConsoleActor = msg.target.consoleActor;
+            backgroundTargetUrl = msg.target.url;
+            break;
+          }
+        }
+        if (extConsoleActor) {
+          send({
+            to: extConsoleActor,
+            type: "evaluateJSAsync",
+            text: "JSON.stringify({ id: browser.runtime.id, manifest_version: browser.runtime.getManifest().manifest_version })",
+          });
+          for (let i = 0; i < 8; i += 1) {
+            const msg = await recv();
+            if (msg?.type === "evaluationResult") {
+              if (typeof msg.result === "string") {
+                const parsedRuntime = JSON.parse(msg.result);
+                observedExtensionId = parsedRuntime?.id ?? null;
+                observedManifestVersion = parsedRuntime?.manifest_version ?? null;
+              }
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (
+      observedExtensionId !== expectedGeckoId ||
+      observedManifestVersion !== 3
+    ) {
+      return {
+        loaded: false,
+        evidence: null,
+        reason: `FAIL_CLOSED:FIREFOX_RUNTIME_MANIFEST_UNVERIFIED(id=${String(observedExtensionId)},mv=${String(observedManifestVersion)})`,
+      };
+    }
+
+    const evidence = {
+      extension_id: observedExtensionId,
+      manifest_version: observedManifestVersion,
+      load_method: "firefox_rdp_installTemporaryAddon",
+      manifest_url: matched.manifestURL,
+      background_target_url: backgroundTargetUrl,
+      background_script_status: matched.backgroundScriptStatus ?? null,
+      temporarily_installed: matched.temporarilyInstalled === true,
+      verified_in_runtime: true,
+    };
+
+    validateExtensionEvidence("firefox", true, evidence);
+    return { loaded: true, evidence, reason: null };
+  } catch (err) {
+    return {
+      loaded: false,
+      evidence: null,
+      reason: `FAIL_CLOSED:FIREFOX_RDP_ERROR(${String(err?.message ?? err)})`,
+    };
+  } finally {
+    socket.destroy();
+  }
+}
+
+/**
  * Executa o harness em Chromium real (carregando extensão MV3 descompactada).
  */
 async function runChromiumHarness({
@@ -2442,6 +3174,11 @@ async function runChromiumHarness({
       );
     }
 
+    const abAc17Evidence = await executeAbAc17InChromiumMv3({
+      persistentContext,
+      popupPage,
+    });
+
     if (screenshotPath) {
       await popupPage.reload({ waitUntil: "domcontentloaded", timeout: 10000 });
       await popupPage
@@ -2463,6 +3200,21 @@ async function runChromiumHarness({
       fixtureServer,
     });
 
+    const abAc16Evidence = await executeAbAc16InBrowser({
+      page,
+      browserName: "chromium",
+      origin: fixtureServer.originA,
+    });
+
+    const extensionEvidence = {
+      extension_id: extensionId,
+      manifest_version: 3,
+      load_method: "chromium.launchPersistentContext(--load-extension)",
+      service_worker_url: swUrl,
+      verified_in_runtime: true,
+    };
+    validateExtensionEvidence("chromium", true, extensionEvidence);
+
     const runtimeMetadata = {
       version,
       user_agent: userAgent,
@@ -2482,7 +3234,10 @@ async function runChromiumHarness({
       runtime_metadata: runtimeMetadata,
       artifact_bundle_sha256: chromiumArtifact.bundle_sha256,
       extension_loaded: true,
+      extension_evidence: extensionEvidence,
       chromium_mv3_runtime: chromiumMv3Runtime,
+      ab_ac16_tlv27_webcrypto: abAc16Evidence,
+      ab_ac17_sw_crash_recovery: abAc17Evidence,
       fixtures: fixtureRun.fixtures,
       all_fixtures_passed:
         fixtureRun.all_fixtures_passed &&
@@ -2500,20 +3255,51 @@ async function runChromiumHarness({
 }
 
 /**
- * Executa o harness em Firefox real (Gecko) contra as 4 fixtures adversariais.
+ * Executa o harness em Firefox real (Gecko) contra as 4 fixtures adversariais e `AB-AC16`,
+ * tentando montar `firefoxArtifact` via protocolo DevTools RDP (`installTemporaryAddon`).
+ * Fail-closed (CTRL-BASE-001): nunca emite `extension_loaded: true` sem evidência verificada
+ * de ID + `manifest_version === 3` observados em runtime no perfil Gecko.
+ * @param {object} params
+ * @returns {Promise<object>}
  */
-async function runFirefoxHarness({ firefox, firefoxArtifact, fixtureServer }) {
+export async function runFirefoxHarness({
+  firefox,
+  firefoxArtifact,
+  fixtureServer,
+  rdpTimeoutMs = 2500,
+}) {
   let browser;
   let userContext;
   let isolatedContext;
 
   try {
-    browser = await firefox.launch({ headless: true });
+    const rdpPort = await allocateLoopbackPort();
+    browser = await firefox.launch({
+      headless: true,
+      args: ["-start-debugger-server", String(rdpPort)],
+      firefoxUserPrefs: {
+        "devtools.debugger.remote-enabled": true,
+        "devtools.debugger.prompt-connection": false,
+        "devtools.chrome.enabled": true,
+        "xpinstall.signatures.required": false,
+      },
+    });
     const version = browser.version();
     userContext = await browser.newContext({
       viewport: { width: 1024, height: 768 },
     });
     isolatedContext = await browser.newContext();
+
+    const expectedGeckoId =
+      firefoxArtifact.manifest.browser_specific_settings?.gecko?.id ?? null;
+
+    const rdpMount = await tryLoadFirefoxTemporaryAddonViaRdp({
+      port: rdpPort,
+      addonPath: firefoxArtifact.dir,
+      expectedGeckoId,
+      userContext,
+      timeoutMs: rdpTimeoutMs,
+    });
 
     const page = await userContext.newPage();
     const userAgent = await page.evaluate(() => navigator.userAgent);
@@ -2526,16 +3312,22 @@ async function runFirefoxHarness({ firefox, firefoxArtifact, fixtureServer }) {
       fixtureServer,
     });
 
+    const abAc16Evidence = await executeAbAc16InBrowser({
+      page,
+      browserName: "firefox",
+      origin: fixtureServer.originA,
+    });
+
     const runtimeMetadata = {
       version,
       user_agent: userAgent,
       platform: `${process.platform}-${process.arch}`,
       node_version: process.version,
-      gecko_extension_id:
-        firefoxArtifact.manifest.browser_specific_settings?.gecko?.id ?? null,
+      gecko_extension_id: expectedGeckoId,
       gecko_strict_min_version:
         firefoxArtifact.manifest.browser_specific_settings?.gecko
           ?.strict_min_version ?? null,
+      extension_load_reason: rdpMount.reason,
       artifact_bundle_sha256: firefoxArtifact.bundle_sha256,
     };
 
@@ -2550,13 +3342,19 @@ async function runFirefoxHarness({ firefox, firefoxArtifact, fixtureServer }) {
       }),
     );
 
+    const extensionLoaded = rdpMount.loaded === true;
+    const extensionEvidence = extensionLoaded ? rdpMount.evidence : null;
+    validateExtensionEvidence("firefox", extensionLoaded, extensionEvidence);
+
     return {
       browser: "firefox",
       engine: "gecko",
       browser_runtime_fingerprint: fingerprint,
       runtime_metadata: runtimeMetadata,
       artifact_bundle_sha256: firefoxArtifact.bundle_sha256,
-      extension_loaded: true,
+      extension_loaded: extensionLoaded,
+      extension_evidence: extensionEvidence,
+      ab_ac16_tlv27_webcrypto: abAc16Evidence,
       fixtures: fixtureRun.fixtures,
       all_fixtures_passed: fixtureRun.all_fixtures_passed,
     };

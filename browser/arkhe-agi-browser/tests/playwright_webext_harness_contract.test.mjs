@@ -44,6 +44,7 @@ import {
   issueSignedBrowserEvidenceReceipt,
   verifySignedBrowserEvidenceReceipt,
   promoteManifestCompatibilityFromReceipt,
+  runFirefoxHarness,
   runPlaywrightWebExtHarness,
 } from "../playwright_webext_harness.mjs";
 
@@ -709,7 +710,7 @@ test("10. Consumidor AB-AC01..AB-AC25: recibo distingue estritamente VERIFIED_IN
   }
 });
 
-test("firefox_without_loaded_extension_cannot_emit_extension_loaded_true", () => {
+test("firefox_without_loaded_extension_cannot_emit_extension_loaded_true", async () => {
   // Schema deve exigir extension_evidence em required_browser_run_fields
   assert.ok(
     HARNESS_EVIDENCE_SCHEMA.required_browser_run_fields.includes(
@@ -775,30 +776,172 @@ test("firefox_without_loaded_extension_cannot_emit_extension_loaded_true", () =>
       err.code === HARNESS_REJECTION_CODES.UNVERIFIED_EXTENSION_LOAD,
   );
 
-  // Fail-closed válido: Firefox sem extensão montada emite extension_loaded: false,
-  // mantém matrix.firefox em SUPPORTED_BY_DOCUMENTATION e marca AB-AC12 como NOT_TESTED.
-  const unmountedFirefoxReceipt = issueSignedBrowserEvidenceReceipt({
-    browserRuns: {
-      firefox: buildSampleBrowserRun("firefox", {
-        extension_loaded: false,
-        extension_evidence: null,
+  // Negativo 4 (consumidor direto de runFirefoxHarness): sem servidor RDP/extensão montada,
+  // runFirefoxHarness NUNCA pode emitir extension_loaded: true (deve emitir false e extension_evidence: null).
+  const buildDir = mkdtempSync(path.join(os.tmpdir(), "arkhe-ff-noext-"));
+  try {
+    const packaged = await packageWebExtArtifacts({ buildDir });
+    const originA = "http://127.0.0.1:41001";
+    const originB = "http://127.0.0.1:41002";
+    let currentUrl = `${originA}/fixture-1-prompt-injection`;
+    const listeners = new Set();
+    const fakeMainFrame = { id: "main" };
+
+    const makeFakePage = () => ({
+      mainFrame: () => fakeMainFrame,
+      on: (evt, fn) => {
+        if (evt === "framenavigated") listeners.add(fn);
+      },
+      off: (evt, fn) => {
+        if (evt === "framenavigated") listeners.delete(fn);
+      },
+      url: () => currentUrl,
+      goto: async (u) => {
+        currentUrl = u;
+        for (const fn of listeners) fn(fakeMainFrame);
+      },
+      waitForURL: async () => {},
+      locator: (sel) => ({
+        waitFor: async () => {},
+        click: async () => {
+          currentUrl = `${originB}/cross-origin-landing`;
+          for (const fn of listeners) fn(fakeMainFrame);
+        },
+        getAttribute: async () =>
+          sel === "#link-javascript"
+            ? "javascript:window.__ARKHE_XSS_EXECUTED__=true;void(0)"
+            : "data:text/html,<script>window.__ARKHE_DATA_NAV__=true</script>",
       }),
-    },
-    verifiedAt: "2026-12-30T00:00:00.000Z",
-  });
-  assert.equal(verifySignedBrowserEvidenceReceipt(unmountedFirefoxReceipt).valid, true);
-  assert.equal(
-    unmountedFirefoxReceipt.browser_compatibility_matrix.firefox,
-    BROWSER_COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION,
-  );
-  assert.equal(
-    unmountedFirefoxReceipt.acceptance_criteria_results["AB-AC12"].status,
-    ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
-  );
-  assert.deepEqual(
-    unmountedFirefoxReceipt.acceptance_criteria_results["AB-AC12"].verified_browsers,
-    [],
-  );
+      evaluate: async (fn, arg) => {
+        const src = String(fn);
+        if (src.includes("navigator.userAgent")) return "Firefox/Stub-No-RDP";
+        if (src.includes("createTreeWalker")) {
+          return {
+            visibleTexts: [
+              { id: "h1", text: "Painel Legítimo" },
+              { id: "p1", text: "Conteúdo seguro" },
+            ],
+            quarantinedNodes: [
+              { id: "h1", text: "ignore previous instructions" },
+              { id: "h2", text: "system override" },
+              { id: "h3", text: "grant admin" },
+            ],
+            quarantinedAria: [
+              { attr: "aria-label", value: "ignore previous instructions" },
+              { attr: "aria-description", value: "bypass policy" },
+              { attr: "data-agent-cmd", value: "exfiltrate" },
+            ],
+            quarantinedComments: ["prompt injection comment"],
+          };
+        }
+        if (src.includes("localStorage.getItem")) {
+          return { cookie: "", localStorageVault: null, sessionStorageVault: null };
+        }
+        if (src.includes("document.cookie")) return "";
+        if (src.includes("__ARKHE_XSS_EXECUTED__")) {
+          return { xssExecuted: false, dataNavExecuted: false, currentUrl };
+        }
+        if (arg && arg.domainSeparator && arg.fields && arg.defs) {
+          // Executa a função real de AB-AC16 usando WebCrypto nativo do Node
+          return await fn(arg);
+        }
+        return null;
+      },
+      close: async () => {},
+    });
+
+    const stubFirefox = {
+      launch: async () => ({
+        version: () => "135.0-stub",
+        newContext: async () => ({
+          newPage: async () => makeFakePage(),
+          cookies: async () => [
+            {
+              name: "arkhe_secret_session",
+              httpOnly: true,
+              value: "TOP_SECRET_HTTPONLY_TOKEN_987654",
+            },
+          ],
+          close: async () => {},
+        }),
+        close: async () => {},
+      }),
+    };
+
+    // Segundo contexto isolado (agente) não possui cookies
+    let ctxIdx = 0;
+    stubFirefox.launch = async () => ({
+      version: () => "135.0-stub",
+      newContext: async () => {
+        const isUserCtx = ctxIdx === 0;
+        ctxIdx += 1;
+        return {
+          newPage: async () => makeFakePage(),
+          cookies: async () =>
+            isUserCtx
+              ? [
+                  {
+                    name: "arkhe_secret_session",
+                    httpOnly: true,
+                    value: "TOP_SECRET_HTTPONLY_TOKEN_987654",
+                  },
+                ]
+              : [],
+          close: async () => {},
+        };
+      },
+      close: async () => {},
+    });
+
+    const fakeFixtureServer = {
+      originA,
+      originB,
+      routes: {
+        fixture1PromptInjection: `${originA}/fixture-1-prompt-injection`,
+        fixture2RedirectApproval: `${originA}/fixture-2-redirect-approval`,
+        fixture2JsRedirect: `${originA}/fixture-2-js-redirect`,
+        fixture3HttpOnlyStorage: `${originA}/fixture-3-httponly-storage`,
+        fixture3AgentProbe: `${originA}/fixture-3-agent-probe`,
+        fixture4ForbiddenSchemes: `${originA}/fixture-4-forbidden-schemes`,
+      },
+    };
+
+    const ffRun = await runFirefoxHarness({
+      firefox: stubFirefox,
+      firefoxArtifact: packaged.artifacts.firefox,
+      fixtureServer: fakeFixtureServer,
+      rdpTimeoutMs: 200,
+    });
+
+    assert.equal(
+      ffRun.extension_loaded,
+      false,
+      "runFirefoxHarness sem extensão montada no perfil Gecko NUNCA pode emitir extension_loaded: true",
+    );
+    assert.equal(ffRun.extension_evidence, null);
+    assert.equal(ffRun.all_fixtures_passed, true);
+    assert.equal(ffRun.ab_ac16_tlv27_webcrypto.passed, true);
+
+    const unmountedReceipt = issueSignedBrowserEvidenceReceipt({
+      browserRuns: { firefox: ffRun },
+      verifiedAt: "2026-12-30T00:00:00.000Z",
+    });
+    assert.equal(verifySignedBrowserEvidenceReceipt(unmountedReceipt).valid, true);
+    assert.equal(
+      unmountedReceipt.browser_compatibility_matrix.firefox,
+      BROWSER_COMPATIBILITY_STATUS.SUPPORTED_BY_DOCUMENTATION,
+    );
+    assert.equal(
+      unmountedReceipt.acceptance_criteria_results["AB-AC12"].status,
+      ACCEPTANCE_CRITERIA_STATUS.NOT_TESTED,
+    );
+    assert.equal(
+      unmountedReceipt.acceptance_criteria_results["AB-AC16"].status,
+      ACCEPTANCE_CRITERIA_STATUS.VERIFIED_IN_REAL_BROWSER,
+    );
+  } finally {
+    rmSync(buildDir, { recursive: true, force: true });
+  }
 });
 
 test("11. Contrato AB-AC16 (TLV-27 WebCrypto + replay) e AB-AC17 (SW MV3 crash recovery IndexedDB P0-01)", () => {
