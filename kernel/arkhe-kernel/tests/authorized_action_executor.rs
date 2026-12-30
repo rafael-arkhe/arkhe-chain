@@ -155,35 +155,15 @@ mod cross_process_consumers {
         let gov_sk = SigningKey::from_bytes(&[0x42u8; 32]);
         let token_sk = SigningKey::from_bytes(&[0x53u8; 32]);
 
-        let mcu_sk_hex = hex::encode(mcu_sk.to_bytes());
-        let mcu_vk_hex = hex::encode(mcu_sk.verifying_key().to_bytes());
-        let gov_sk_hex = hex::encode(gov_sk.to_bytes());
-        let gov_vk_hex = hex::encode(gov_sk.verifying_key().to_bytes());
-
-        let exe = std::env::current_exe().expect("falha ao resolver binário de teste");
-        let mut child = Command::new(exe)
-            .args([
-                "--ignored",
-                "--exact",
-                "cross_process_consumers::cg7_cross_process_uds_mcu_child_helper",
-                "--nocapture",
-            ])
-            .env("ARKHE_TEST_MCU_UDS_SOCKET", &sock_path)
-            .env("ARKHE_TEST_MCU_SK_HEX", &mcu_sk_hex)
-            .env("ARKHE_TEST_GOV_VK_HEX", &gov_vk_hex)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("falha ao iniciar processo MCU isolado");
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !sock_path.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "timeout aguardando socket Unix 0o600 do processo MCU isolado"
-            );
-            std::thread::sleep(Duration::from_millis(15));
-        }
+        let (mut child, client) = spawn_synced_uds_mcu_client(
+            &sock_path,
+            &mcu_sk,
+            &gov_sk,
+            Duration::from_secs(2),
+            [0x77u8; 32],
+            5_000,
+            true,
+        );
 
         let mode = std::fs::metadata(&sock_path)
             .expect("falha ao inspecionar metadados do socket Unix")
@@ -194,19 +174,6 @@ mod cross_process_consumers {
             mode, 0o600,
             "socket Unix do processo MCU isolado deve ter permissão estrita 0o600"
         );
-
-        let client = McuSafetyPlaneClient::connect_unix(
-            &sock_path,
-            Duration::from_secs(2),
-            current_uid_policy(),
-            Some(&gov_sk_hex),
-            None,
-            Some(&mcu_vk_hex),
-            None,
-            [0x77u8; 32],
-            5_000,
-        )
-        .expect("falha ao conectar cliente UDS ao processo MCU isolado");
 
         let expected_limits = test_joint_limits();
         let observed_limits = client
@@ -228,6 +195,12 @@ mod cross_process_consumers {
         executor
             .disengage_kill_switch(&op, "teste cross-process CG-7 multi-junta", 1_000)
             .expect("falha ao desengajar kill switch");
+        assert_eq!(
+            executor
+                .forward_heartbeat(1_000)
+                .expect("falha ao sincronizar heartbeat após open_halted"),
+            WatchdogStage::Nominal
+        );
 
         let state_hash = Digest32::blake3(b"CG7-STATE\0", &[1]);
         for (idx, (joint_index, actuator_id, requested_torque, expected_clamped)) in [
@@ -326,33 +299,8 @@ mod cross_process_consumers {
 
         let mcu_sk = SigningKey::from_bytes(&[0x39u8; 32]);
         let gov_sk = SigningKey::from_bytes(&[0x4Au8; 32]);
-        let mcu_sk_hex = hex::encode(mcu_sk.to_bytes());
-        let gov_vk_hex = hex::encode(gov_sk.verifying_key().to_bytes());
 
-        let exe = std::env::current_exe().expect("falha ao resolver binário de teste");
-        let mut child = Command::new(exe)
-            .args([
-                "--ignored",
-                "--exact",
-                "cross_process_consumers::cg7_cross_process_uds_mcu_child_helper",
-                "--nocapture",
-            ])
-            .env("ARKHE_TEST_MCU_UDS_SOCKET", &sock_path)
-            .env("ARKHE_TEST_MCU_SK_HEX", &mcu_sk_hex)
-            .env("ARKHE_TEST_GOV_VK_HEX", &gov_vk_hex)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("falha ao iniciar processo MCU isolado");
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !sock_path.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "timeout aguardando socket Unix 0o600 do processo MCU isolado"
-            );
-            std::thread::sleep(Duration::from_millis(15));
-        }
+        let mut child = spawn_isolated_mcu_child(&sock_path, &mcu_sk, &gov_sk);
 
         let transport =
             UnixSocketMcuTransport::new(&sock_path, Duration::from_secs(2), current_uid_policy())
@@ -577,57 +525,14 @@ mod cross_process_consumers {
         let gov_sk = SigningKey::from_bytes(&[0x44u8; 32]);
         let exec_sk = SigningKey::from_bytes(&[0x55u8; 32]);
 
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "cross_process_consumers::cg7_cross_process_uds_mcu_child_helper",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("ARKHE_TEST_MCU_UDS_SOCKET", &sock_path)
-            .env("ARKHE_TEST_MCU_SK_HEX", hex::encode(mcu_sk.to_bytes()))
-            .env(
-                "ARKHE_TEST_GOV_VK_HEX",
-                hex::encode(gov_sk.verifying_key().to_bytes()),
-            )
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("falha ao iniciar daemon isolado da MCU para ADR-001");
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !sock_path.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "timeout aguardando socket Unix ADR-001"
-            );
-            std::thread::sleep(Duration::from_millis(2));
-        }
-
-        let client = McuSafetyPlaneClient::connect_unix(
+        let (mut child, client) = spawn_synced_uds_mcu_client(
             &sock_path,
+            &mcu_sk,
+            &gov_sk,
             Duration::from_millis(500),
-            current_uid_policy(),
-            Some(&hex::encode(gov_sk.to_bytes())),
-            None,
-            Some(&hex::encode(mcu_sk.verifying_key().to_bytes())),
-            None,
             [0x77u8; 32],
             5_000,
-        )
-        .expect("cliente UDS ADR-001 conectado");
-
-        let hb_ack = client
-            .evaluate_control_command(SafetyCommand::Heartbeat, 5_000_000)
-            .expect("heartbeat nominal inicial ADR-001");
-        assert!(
-            matches!(
-                hb_ack,
-                SafetyDecision::HeartbeatAck {
-                    stage: WatchdogStage::Nominal
-                }
-            ),
-            "heartbeat inicial ADR-001 deve manter watchdog Nominal: {hb_ack:?}"
+            true,
         );
 
         // 1. Validar propagação de joint_index (0..32) sem hardcode de joint_index: 0:
@@ -686,6 +591,12 @@ mod cross_process_consumers {
         executor
             .disengage_kill_switch(&operator, "ensaio ADR-001 UDS", 1_000)
             .unwrap();
+        assert_eq!(
+            executor
+                .forward_heartbeat(20_000_000)
+                .expect("falha ao sincronizar heartbeat nominal após open_halted"),
+            WatchdogStage::Nominal
+        );
 
         let state_hash = Digest32([0x99u8; 32]);
         let make_signed = |nonce_byte: u8, joint_index: u8| {
@@ -715,12 +626,6 @@ mod cross_process_consumers {
             (proposal, token)
         };
 
-        assert_eq!(
-            executor
-                .forward_heartbeat(15_000_000)
-                .expect("falha ao enviar heartbeat nominal antes da execução ADR-001"),
-            WatchdogStage::Nominal
-        );
         let (p_ok, t_ok) = make_signed(1, 32);
         let ok_decision = executor.execute(&p_ok, &t_ok, state_hash, 20_000_000);
         match ok_decision {
@@ -823,48 +728,16 @@ mod cross_process_consumers {
         let gov_sk = SigningKey::from_bytes(&[0x72u8; 32]);
         let token_sk = SigningKey::from_bytes(&[0x83u8; 32]);
 
-        let mcu_sk_hex = hex::encode(mcu_sk.to_bytes());
-        let mcu_vk_hex = hex::encode(mcu_sk.verifying_key().to_bytes());
-        let gov_sk_hex = hex::encode(gov_sk.to_bytes());
-        let gov_vk_hex = hex::encode(gov_sk.verifying_key().to_bytes());
-
         let exe = std::env::current_exe().expect("falha ao resolver binário de teste");
-        let mut mcu_child = Command::new(&exe)
-            .args([
-                "--ignored",
-                "--exact",
-                "cross_process_consumers::cg7_cross_process_uds_mcu_child_helper",
-                "--nocapture",
-            ])
-            .env("ARKHE_TEST_MCU_UDS_SOCKET", &sock_path)
-            .env("ARKHE_TEST_MCU_SK_HEX", &mcu_sk_hex)
-            .env("ARKHE_TEST_GOV_VK_HEX", &gov_vk_hex)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("falha ao iniciar processo MCU auxiliar");
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !sock_path.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "timeout aguardando socket Unix do processo MCU auxiliar"
-            );
-            std::thread::sleep(Duration::from_millis(15));
-        }
-
-        let client = McuSafetyPlaneClient::connect_unix(
+        let (mut mcu_child, client) = spawn_synced_uds_mcu_client(
             &sock_path,
+            &mcu_sk,
+            &gov_sk,
             Duration::from_secs(2),
-            current_uid_policy(),
-            Some(&gov_sk_hex),
-            None,
-            Some(&mcu_vk_hex),
-            None,
             [0x88u8; 32],
             5_000,
-        )
-        .expect("falha ao conectar cliente UDS");
+            true,
+        );
 
         let executor = AuthorizedActionExecutor::open_halted(
             &db_path,
@@ -878,6 +751,12 @@ mod cross_process_consumers {
         executor
             .disengage_kill_switch(&op, "abrir executor para teste cross-process", 1_000)
             .expect("falha ao desengajar kill switch inicial");
+        assert_eq!(
+            executor
+                .forward_heartbeat(2_000)
+                .expect("falha ao sincronizar heartbeat nominal após open_halted"),
+            WatchdogStage::Nominal
+        );
 
         let state_hash = Digest32::blake3(b"KS-STATE\0", &[1]);
         let prop1 = ActionProposal {
@@ -993,9 +872,49 @@ mod cross_process_consumers {
                 Instant::now() < deadline,
                 "timeout aguardando socket Unix 0o600 do processo MCU isolado"
             );
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(2));
         }
         child
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_synced_uds_mcu_client(
+        sock_path: &Path,
+        mcu_sk: &SigningKey,
+        gov_sk: &SigningKey,
+        timeout: Duration,
+        policy_digest: [u8; 32],
+        token_ttl_ms: u64,
+        send_initial_heartbeat: bool,
+    ) -> (
+        std::process::Child,
+        McuSafetyPlaneClient<UnixSocketMcuTransport>,
+    ) {
+        let child = spawn_isolated_mcu_child(sock_path, mcu_sk, gov_sk);
+        let gov_sk_hex = hex::encode(gov_sk.to_bytes());
+        let mcu_vk_hex = hex::encode(mcu_sk.verifying_key().to_bytes());
+        let client = McuSafetyPlaneClient::connect_unix(
+            sock_path,
+            timeout,
+            current_uid_policy(),
+            Some(&gov_sk_hex),
+            None,
+            Some(&mcu_vk_hex),
+            None,
+            policy_digest,
+            token_ttl_ms,
+        )
+        .expect("falha ao conectar cliente UDS ao processo MCU isolado");
+        if send_initial_heartbeat {
+            assert_eq!(
+                client
+                    .forward_heartbeat(0)
+                    .expect("falha ao enviar heartbeat inicial após conexão UDS"),
+                WatchdogStage::Nominal,
+                "heartbeat inicial após conexão UDS deve sincronizar watchdog em Nominal"
+            );
+        }
+        (child, client)
     }
 
     /// Teste consumidor `CG-4`/`CG-7`: comprova que o relógio monotônico e o ticker periódico
@@ -1008,23 +927,16 @@ mod cross_process_consumers {
 
         let mcu_sk = SigningKey::from_bytes(&[0x91u8; 32]);
         let gov_sk = SigningKey::from_bytes(&[0x92u8; 32]);
-        let mcu_vk_hex = hex::encode(mcu_sk.verifying_key().to_bytes());
-        let gov_sk_hex = hex::encode(gov_sk.to_bytes());
 
-        let mut child = spawn_isolated_mcu_child(&sock_path, &mcu_sk, &gov_sk);
-
-        let client = McuSafetyPlaneClient::connect_unix(
+        let (mut child, client) = spawn_synced_uds_mcu_client(
             &sock_path,
+            &mcu_sk,
+            &gov_sk,
             Duration::from_secs(2),
-            current_uid_policy(),
-            Some(&gov_sk_hex),
-            None,
-            Some(&mcu_vk_hex),
-            None,
             [0x99u8; 32],
             5_000,
-        )
-        .expect("falha ao conectar cliente UDS ao processo MCU isolado");
+            false,
+        );
 
         // Fase 1: congela now_ns = 1_000 e aguarda ultrapassar 10 ms -> ActiveStop.
         std::thread::sleep(Duration::from_millis(35));
