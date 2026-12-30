@@ -293,7 +293,7 @@ Implementado em `browser/arkhe-agi-browser/absc_native_credential_broker.mjs` (`
 
 ## 11. Matriz Executável de Critérios de Aceitação (`AB-AC01..AB-AC25`) e Recibo Playwright Assinado
 
-O harness canônico unificado `browser/arkhe-agi-browser/playwright_webext_harness.mjs` (executado via `browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs` em Chromium MV3 + Firefox Gecko no job `playwright-e2e` de `.github/workflows/ci.yml`) emite um recibo JSON assinado em **Ed25519 + SHA-256** conforme `HARNESS_EVIDENCE_SCHEMA` (`ARKHE-WEBEXT-PLAYWRIGHT-RECEIPT-v1`).
+O harness canônico unificado `browser/arkhe-agi-browser/playwright_webext_harness.mjs` (executado via `browser/arkhe-agi-browser/tests/playwright_webext_harness.playwright.mjs` em Chromium MV3 + Firefox Gecko no job dedicado `arkhe-agi-browser-playwright` de `.github/workflows/arkhe-agi-browser.yml`) emite um recibo JSON assinado em **Ed25519 + SHA-256** conforme `HARNESS_EVIDENCE_SCHEMA` (`ARKHE-WEBEXT-PLAYWRIGHT-RECEIPT-v1`). Em conformidade com `CTRL-BASE-001`, cada entrada de `browser_runs` exige `extension_runtime_id` não-vazio sempre que `extension_loaded: true` (em modo Firefox sem carregamento de extensão Gecko, o recibo declara `extension_loaded: false` e `extension_runtime_id: null`).
 
 ### 11.1 Disciplina Epistêmica do Campo `acceptance_criteria_results`
 
