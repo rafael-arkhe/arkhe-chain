@@ -1157,7 +1157,7 @@ test("ABSC-FX-040: PlatformCapability impõe SUPPORTED_BY_DOCUMENTATION != TESTE
 /* Integração dos 34 Invariantes (ABSC-I01..ABSC-I34) + CTRL-BASE-001         */
 /* -------------------------------------------------------------------------- */
 
-test("Matriz de conformidade integra todos os 34 invariantes (ABSC-I01..ABSC-I34) e CTRL-BASE-001 sem dependência de absc_c14n_recovery.mjs", () => {
+test("Matriz de conformidade integra todos os 34 invariantes (ABSC-I01..ABSC-I34) e CTRL-BASE-001 reconciliando ABSC-I03 (TLV-27) e ABSC-I27..I30 (WebExt + P0-01)", () => {
   const matrix = buildAbscComplianceMatrix();
   assert.equal(matrix.contract_id, ABSC_CONTRACT_VERSION.contract_id);
   assert.equal(matrix.spec_version, "0.1.0-draft");
@@ -1168,13 +1168,19 @@ test("Matriz de conformidade integra todos os 34 invariantes (ABSC-I01..ABSC-I34
     [...ABSC_INVARIANT_IDS],
   );
 
-  // Confirma que nenhum invariante referencia absc_c14n_recovery.mjs (PR 5 paralelo)
-  for (const item of matrix.invariants) {
-    assert.ok(
-      !item.module_path.includes("absc_c14n_recovery"),
-      `Referência indevida a PR 5 paralelo em ${item.invariant_id}`,
-    );
+  const byId = new Map(matrix.invariants.map((item) => [item.invariant_id, item]));
+  const i03 = byId.get("ABSC-I03");
+  assert.ok(i03.enforced_by.includes("27 campos TLV"));
+  assert.ok(i03.enforced_by.includes("ABSC-CAPABILITY-C14N-1"));
+  assert.ok(i03.module_path.includes("absc_c14n_recovery.mjs"));
+
+  for (const id of ["ABSC-I27", "ABSC-I28", "ABSC-I29", "ABSC-I30"]) {
+    const entry = byId.get(id);
+    assert.ok(entry.module_path.includes("extension_webext.mjs"), `${id} deve incluir extension_webext.mjs`);
+    assert.ok(entry.module_path.includes("absc_c14n_recovery.mjs"), `${id} deve incluir absc_c14n_recovery.mjs`);
   }
+  assert.ok(byId.get("ABSC-I29").enforced_by.includes("INTENT_DURABLE"));
+  assert.ok(byId.get("ABSC-I30").enforced_by.includes("UNCONFIRMED"));
 
   // Verifica integração viva com KnowledgeGraph (ABSC-I25: nunca auto-promove VERIFIED_FACT)
   const kg = new KnowledgeGraph();

@@ -1,5 +1,6 @@
 use arkhe_auth_md::{claims::PendingClaim, service::Service, token::*, Error};
-use ed25519_dalek::SigningKey;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use ed25519_dalek::{Signer, SigningKey};
 
 fn fixture() -> (Issuer, Trust, Claims) {
     let issuer = Issuer::new(
@@ -199,4 +200,85 @@ fn discovery_rejects_injected_urls() {
         ..d
     };
     assert!(bad.auth_md().is_err());
+}
+
+fn sign_raw_jwt(header_json: &str, payload_json: &str, key: &SigningKey) -> String {
+    let h = B64.encode(header_json.as_bytes());
+    let p = B64.encode(payload_json.as_bytes());
+    let input = format!("{h}.{p}");
+    let sig = B64.encode(key.sign(input.as_bytes()).to_bytes());
+    format!("{input}.{sig}")
+}
+
+#[test]
+fn rejects_signed_jwt_with_duplicate_header_keys() {
+    let (_, trust, _) = fixture();
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let mut state = TokenState::default();
+
+    let valid_header = r#"{"alg":"EdDSA","typ":"oauth-id-jag+jwt","kid":"k1"}"#;
+    let valid_payload = r#"{"iss":"https://provider.example","sub":"user-1","aud":"https://auth.example","client_id":"agent","jti":"nonce-1","iat":100,"exp":600,"auth_time":90,"email":"user@example.com","email_verified":true,"scope":"community:join","registration_id":"provider-registration"}"#;
+
+    // Sanidade: o helper de assinatura produz um JWT válido quando não há chaves duplicadas.
+    let valid_jwt = sign_raw_jwt(valid_header, valid_payload, &key);
+    assert!(verify(&valid_jwt, ID_JAG, &trust, 101, &[], &mut state).is_ok());
+
+    let dup_header = r#"{"alg":"EdDSA","alg":"EdDSA","typ":"oauth-id-jag+jwt","kid":"k1"}"#;
+    let dup_jwt = sign_raw_jwt(dup_header, valid_payload, &key);
+    assert!(matches!(
+        verify(&dup_jwt, ID_JAG, &trust, 101, &[], &mut state),
+        Err(Error::InvalidToken)
+    ));
+
+    let escaped_dup_header =
+        r#"{"\u0061lg":"EdDSA","alg":"EdDSA","typ":"oauth-id-jag+jwt","kid":"k1"}"#;
+    let escaped_dup_jwt = sign_raw_jwt(escaped_dup_header, valid_payload, &key);
+    assert!(matches!(
+        verify(&escaped_dup_jwt, ID_JAG, &trust, 101, &[], &mut state),
+        Err(Error::InvalidToken)
+    ));
+}
+
+#[test]
+fn rejects_signed_jwt_with_duplicate_payload_keys() {
+    let (_, trust, _) = fixture();
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let mut state = TokenState::default();
+    let valid_header = r#"{"alg":"EdDSA","typ":"oauth-id-jag+jwt","kid":"k1"}"#;
+
+    let dup_sub_payload = r#"{"iss":"https://provider.example","sub":"a","sub":"b","aud":"https://auth.example","client_id":"agent","jti":"nonce-1","iat":100,"exp":600,"auth_time":90,"email":"user@example.com","email_verified":true,"scope":"community:join","registration_id":"provider-registration"}"#;
+    let dup_sub_jwt = sign_raw_jwt(valid_header, dup_sub_payload, &key);
+    assert!(matches!(
+        verify(&dup_sub_jwt, ID_JAG, &trust, 101, &[], &mut state),
+        Err(Error::InvalidToken)
+    ));
+
+    let dup_email_verified_payload = r#"{"iss":"https://provider.example","sub":"user-1","aud":"https://auth.example","client_id":"agent","jti":"nonce-1","iat":100,"exp":600,"auth_time":90,"email":"user@example.com","email_verified":false,"email_verified":true,"scope":"community:join","registration_id":"provider-registration"}"#;
+    let dup_email_verified_jwt = sign_raw_jwt(valid_header, dup_email_verified_payload, &key);
+    assert!(matches!(
+        verify(
+            &dup_email_verified_jwt,
+            ID_JAG,
+            &trust,
+            101,
+            &[],
+            &mut state
+        ),
+        Err(Error::InvalidToken)
+    ));
+}
+
+#[test]
+fn rejects_signed_jwt_with_unknown_payload_field() {
+    let (_, trust, _) = fixture();
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let mut state = TokenState::default();
+    let valid_header = r#"{"alg":"EdDSA","typ":"oauth-id-jag+jwt","kid":"k1"}"#;
+
+    let unknown_field_payload = r#"{"iss":"https://provider.example","sub":"user-1","aud":"https://auth.example","client_id":"agent","jti":"nonce-1","iat":100,"exp":600,"auth_time":90,"email":"user@example.com","email_verified":true,"scope":"community:join","registration_id":"provider-registration","role":"admin"}"#;
+    let unknown_field_jwt = sign_raw_jwt(valid_header, unknown_field_payload, &key);
+    assert!(matches!(
+        verify(&unknown_field_jwt, ID_JAG, &trust, 101, &[], &mut state),
+        Err(Error::InvalidToken)
+    ));
 }

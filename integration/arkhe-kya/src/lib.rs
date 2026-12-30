@@ -193,3 +193,18 @@ pub fn verify_agent_integrity_record(passport_json: &str, context_json: &str) ->
         Err(reason) => serde_json::json!({"outcome":"NOT_VERIFIABLE", "profile": PROFILE, "label": LABEL, "reason":reason}).to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::canonical::parse_strict_json;
+
+    #[test]
+    fn parse_strict_json_rejects_duplicate_keys_at_any_depth() {
+        assert!(parse_strict_json::<serde_json::Value>(r#"{"a":1,"a":2}"#).is_err());
+        assert!(parse_strict_json::<serde_json::Value>(r#"{"outer":{"k":1,"k":2}}"#).is_err());
+        assert!(parse_strict_json::<serde_json::Value>(r#"{"arr":[{"x":1,"x":2}]}"#).is_err());
+        let ok: serde_json::Value = parse_strict_json(r#"{"a":1,"b":{"a":2}}"#).unwrap();
+        assert_eq!(ok["a"], 1);
+        assert_eq!(ok["b"]["a"], 2);
+    }
+}

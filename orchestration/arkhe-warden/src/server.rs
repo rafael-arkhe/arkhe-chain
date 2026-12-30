@@ -1,18 +1,25 @@
 //! Motor do `arkhe-warden` e servidor Unix domain socket `0o600` autenticado por `SO_PEERCRED`.
 
 use crate::protocol::{
-    decode_warden_line, encode_warden_line, AuthorityRole, CheckGrantRequest, GrantCheckDecision,
-    GrantDenyReason, KillHookOutcome, OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord,
-    WardenCommand, WardenError, WardenHaltState, WardenPeerCredentials, WardenPeerPolicy,
-    WardenPeerRole, WardenResponse, WardenService, CODE_GRANT_REVOKED, CODE_INVALID_REQUEST,
+    decode_warden_line, encode_warden_line, AuthorityRole, CheckGrantRequest,
+    Ed25519WardenOrderValidator, GrantCheckDecision, GrantDenyReason, KillHookOutcome,
+    OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, SignedWardenOrder, WardenCommand,
+    WardenError, WardenHaltState, WardenOrderKind, WardenOrderValidator, WardenPeerCredentials,
+    WardenPeerPolicy, WardenPeerRole, WardenResponse, WardenService, ZombieBoundConfig,
+    ZombieBoundMonitor, CODE_FUTURE_ORDER_TIMESTAMP, CODE_GRANT_REVOKED,
+    CODE_INVALID_ORDER_PAYLOAD, CODE_INVALID_ORDER_SIGNATURE, CODE_INVALID_REQUEST,
     CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OK, CODE_OPERATOR_REQUIRED,
-    CODE_PEER_CRED_UNAVAILABLE, CODE_STORE_UNAVAILABLE, CODE_UNAUTHORIZED_PEER_PID,
-    CODE_UNAUTHORIZED_PEER_UID, CODE_WARDEN_HALTED, CODE_WORKER_CANNOT_REPORT_UNKNOWN,
-    CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
+    CODE_PEER_CRED_UNAVAILABLE, CODE_REPLAYED_ORDER, CODE_STALE_ORDER, CODE_STORE_UNAVAILABLE,
+    CODE_UNAUTHORIZED_ISSUER, CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID,
+    CODE_WARDEN_HALTED, CODE_WORKER_CANNOT_REPORT_UNKNOWN, CODE_ZOMBIE_BOUND_EXCEEDED,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_ORDER_MAX_AGE_SECS, DEFAULT_WARDEN_IPC_TIMEOUT,
+    MAX_WARDEN_IPC_LINE_BYTES,
 };
 use crate::store::{InitialWardenMode, SqliteWardenStore};
 use arkhe_safety_transport::{bind_restricted_unix_listener, read_peer_credentials};
 use async_trait::async_trait;
+use ed25519_dalek::VerifyingKey;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -78,10 +85,14 @@ pub fn verify_process_isolation(
     Ok(uid)
 }
 
-/// Motor isolado do `arkhe-warden` servindo `W1–W4` sobre SQLite WAL append-only e `SO_PEERCRED`.
+/// Motor isolado do `arkhe-warden` servindo `W1–W4` sobre SQLite WAL append-only,
+/// validação criptográfica Ed25519 (`SignedWardenOrder`), `ZombieBoundMonitor` (`R-I37`)
+/// e `SO_PEERCRED` como camada de defesa em profundidade.
 pub struct WardenEngine {
     store: Mutex<SqliteWardenStore>,
     peer_policy: WardenPeerPolicy,
+    order_validator: Ed25519WardenOrderValidator,
+    zombie_bound_monitor: ZombieBoundMonitor,
 }
 
 impl WardenEngine {
@@ -91,6 +102,10 @@ impl WardenEngine {
     }
 
     /// Abre o motor com modo inicial explícito (`Halted` ou `Open`).
+    ///
+    /// Por padrão inicia fail-closed sem autoridades de reset confiáveis configuradas e com
+    /// `ZombieBoundConfig::new(0, 0, 0)`; configure ambos via [`Self::with_trusted_authorities`]
+    /// (ou [`Self::with_order_validator`]) e [`Self::with_zombie_bound_monitor`].
     pub fn open_with_mode(
         db_path: &Path,
         peer_policy: WardenPeerPolicy,
@@ -100,7 +115,101 @@ impl WardenEngine {
         Ok(Self {
             store: Mutex::new(store),
             peer_policy,
+            order_validator: Ed25519WardenOrderValidator::with_trusted_authorities(
+                BTreeMap::new(),
+                DEFAULT_ORDER_MAX_AGE_SECS,
+                DEFAULT_MAX_CLOCK_SKEW_SECS,
+            ),
+            zombie_bound_monitor: ZombieBoundMonitor::new(ZombieBoundConfig::new(0, 0, 0)),
         })
+    }
+
+    /// Configura um validador [`Ed25519WardenOrderValidator`] explícito para ordens assinadas (`R-I40`).
+    pub fn with_order_validator(mut self, order_validator: Ed25519WardenOrderValidator) -> Self {
+        self.order_validator = order_validator;
+        self
+    }
+
+    /// Configura o mapa de autoridades Ed25519 confiáveis `(issuer -> (VerifyingKey, AuthorityRole))`
+    /// com janelas padrão de frescor e clock skew.
+    pub fn with_trusted_authorities(
+        mut self,
+        trusted_authorities: BTreeMap<String, (VerifyingKey, AuthorityRole)>,
+    ) -> Self {
+        self.order_validator = Ed25519WardenOrderValidator::with_trusted_authorities(
+            trusted_authorities,
+            DEFAULT_ORDER_MAX_AGE_SECS,
+            DEFAULT_MAX_CLOCK_SKEW_SECS,
+        );
+        self
+    }
+
+    /// Configura o [`ZombieBoundMonitor`] ativo no daemon Warden (`R-I37`).
+    pub fn with_zombie_bound_monitor(mut self, monitor: ZombieBoundMonitor) -> Self {
+        self.zombie_bound_monitor = monitor;
+        self
+    }
+
+    /// Retorna o [`ZombieBoundMonitor`] configurado no motor.
+    pub const fn zombie_bound_monitor(&self) -> ZombieBoundMonitor {
+        self.zombie_bound_monitor
+    }
+
+    fn evaluate_zombie_bound_internal(
+        &self,
+        peer: WardenPeerCredentials,
+        order_id: &str,
+        target_address: &str,
+        age_ms: u64,
+    ) -> Result<(), Box<(WardenError, Option<OutcomeReportRecord>)>> {
+        if let Err(err) = self.peer_policy.authorize(peer) {
+            return Err(Box::new((err, None)));
+        }
+        if order_id.trim().is_empty() {
+            return Err(Box::new((
+                WardenError::EmptyField { field: "order_id" },
+                None,
+            )));
+        }
+        if target_address.trim().is_empty() {
+            return Err(Box::new((
+                WardenError::EmptyField {
+                    field: "target_address",
+                },
+                None,
+            )));
+        }
+
+        match self.zombie_bound_monitor.check_age(age_ms) {
+            Ok(()) => Ok(()),
+            Err(err @ WardenError::ZombieBoundExceeded { age_ms, bound_ms }) => {
+                let actor = format!(
+                    "warden:zombie_bound_monitor|peer:{}",
+                    peer.principal_label()
+                );
+                let detail = format!(
+                    "FAIL_CLOSED: limite de vida zumbi excedido em W4 (age_ms={age_ms}, bound_ms={bound_ms}) (R-I37)"
+                );
+                let now = unix_now();
+                let mut store = match self.lock_store() {
+                    Ok(guard) => guard,
+                    Err(store_err) => return Err(Box::new((store_err, None))),
+                };
+                match store.record_outcome(
+                    order_id,
+                    target_address,
+                    KillHookOutcome::Unknown,
+                    OutcomeOrigin::Warden,
+                    &detail,
+                    &actor,
+                    now,
+                ) {
+                    Ok(report) => Err(Box::new((err, Some(report)))),
+                    Err(store_err) => Err(Box::new((store_err, None))),
+                }
+            }
+            Err(other) => Err(Box::new((other, None))),
+        }
     }
 
     fn lock_store(&self) -> Result<MutexGuard<'_, SqliteWardenStore>, WardenError> {
@@ -119,7 +228,13 @@ impl WardenEngine {
             WardenError::NonOperatorAuthorityRequired { .. } => {
                 CODE_NON_OPERATOR_AUTHORITY_REQUIRED
             }
-            WardenError::Store(_) => CODE_STORE_UNAVAILABLE,
+            WardenError::InvalidOrderSignature { .. } => CODE_INVALID_ORDER_SIGNATURE,
+            WardenError::StaleOrder { .. } => CODE_STALE_ORDER,
+            WardenError::FutureOrderTimestamp { .. } => CODE_FUTURE_ORDER_TIMESTAMP,
+            WardenError::ReplayedOrder { .. } => CODE_REPLAYED_ORDER,
+            WardenError::UnauthorizedIssuer { .. } => CODE_UNAUTHORIZED_ISSUER,
+            WardenError::InvalidOrderPayload { .. } => CODE_INVALID_ORDER_PAYLOAD,
+            WardenError::Store(_) | WardenError::LockPoisoned => CODE_STORE_UNAVAILABLE,
             WardenError::InvalidGrantId
             | WardenError::EmptyField { .. }
             | WardenError::Protocol(_) => CODE_INVALID_REQUEST,
@@ -209,23 +324,8 @@ impl WardenEngine {
                 },
                 Err(err) => Self::error_response(Some(peer), err),
             },
-            WardenCommand::Reset {
-                reason,
-                authority_role,
-            } => {
-                let res = match authority_role {
-                    Some(role) => self.reset_with_authority(peer, role, reason).await,
-                    None => match self.peer_policy.authorize(peer) {
-                        Ok(WardenPeerRole::Operator) => {
-                            Err(WardenError::NonOperatorAuthorityRequired { role: None })
-                        }
-                        Ok(WardenPeerRole::Client) => {
-                            Err(WardenError::OperatorRoleRequired { uid: peer.uid })
-                        }
-                        Err(err) => Err(err),
-                    },
-                };
-                match res {
+            WardenCommand::Reset { signed_order } => {
+                match self.reset_with_signed_order(peer, signed_order).await {
                     Ok(state) => WardenResponse {
                         ok: true,
                         code: CODE_OK.to_owned(),
@@ -244,10 +344,9 @@ impl WardenEngine {
                 order_id,
                 target_address,
                 outcome,
-                origin,
                 detail,
             } => match self
-                .record_outcome(peer, order_id, target_address, outcome, origin, detail)
+                .record_outcome(peer, order_id, target_address, outcome, detail)
                 .await
             {
                 Ok(report) => WardenResponse {
@@ -263,6 +362,32 @@ impl WardenEngine {
                 },
                 Err(err) => Self::error_response(Some(peer), err),
             },
+            WardenCommand::CheckZombieBound {
+                order_id,
+                target_address,
+                age_ms,
+            } => {
+                match self.evaluate_zombie_bound_internal(peer, &order_id, &target_address, age_ms)
+                {
+                    Ok(()) => WardenResponse {
+                        ok: true,
+                        code: CODE_OK.to_owned(),
+                        peer_uid: Some(peer.uid),
+                        peer_pid: peer.pid,
+                        decision: None,
+                        revocation: None,
+                        state: None,
+                        outcome_report: None,
+                        error: None,
+                    },
+                    Err(boxed) => {
+                        let (err, report) = *boxed;
+                        let mut resp = Self::error_response(Some(peer), err);
+                        resp.outcome_report = report;
+                        resp
+                    }
+                }
+            }
             WardenCommand::Status {} => match self.status(peer).await {
                 Ok(state) => WardenResponse {
                     ok: true,
@@ -333,34 +458,55 @@ impl WardenService for WardenEngine {
         store.engage_halt(&actor, &reason, now)
     }
 
-    async fn reset(
+    async fn reset_with_signed_order(
         &self,
         peer: WardenPeerCredentials,
-        reason: String,
+        signed_order: SignedWardenOrder,
     ) -> Result<WardenHaltState, WardenError> {
-        self.reset_with_authority(peer, AuthorityRole::SafetyOfficer, reason)
-            .await
-    }
-
-    async fn reset_with_authority(
-        &self,
-        peer: WardenPeerCredentials,
-        authority_role: AuthorityRole,
-        reason: String,
-    ) -> Result<WardenHaltState, WardenError> {
+        // 1. Defesa em profundidade: exige peer Operator via SO_PEERCRED.
         let peer_role = self.peer_policy.authorize(peer)?;
         if peer_role != WardenPeerRole::Operator {
             return Err(WardenError::OperatorRoleRequired { uid: peer.uid });
         }
-        if !authority_role.can_reset_latch() {
-            return Err(WardenError::NonOperatorAuthorityRequired {
-                role: Some(authority_role),
+
+        // 2. Validação criptográfica Ed25519 + frescor/skew + anti-replay de order_id (W1).
+        let now = unix_now();
+        let now_u64 = u64::try_from(now).unwrap_or(0);
+        let validated = self
+            .order_validator
+            .validate_order(&signed_order, now_u64)?;
+        let payload = validated.payload();
+
+        if payload.kind != WardenOrderKind::ResetLatch {
+            return Err(WardenError::InvalidOrderPayload {
+                reason: format!(
+                    "W4 reset exige WardenOrderKind::ResetLatch, recebido {:?}",
+                    payload.kind
+                ),
             });
         }
-        let operator = peer.principal_label();
-        let now = unix_now();
+
+        // 3. R-I40: papel derivado da vinculação criptográfica da chave do emissor (nunca auto-declarado).
+        let bound_role = match self.order_validator.issuer_role(&payload.issuer) {
+            Some(role) if role.can_reset_latch() => role,
+            other => {
+                return Err(WardenError::NonOperatorAuthorityRequired { role: other });
+            }
+        };
+        if payload.authority_role != Some(bound_role) {
+            return Err(WardenError::NonOperatorAuthorityRequired {
+                role: payload.authority_role,
+            });
+        }
+
+        let actor = format!(
+            "{}|issuer:{}|order:{}",
+            peer.principal_label(),
+            payload.issuer,
+            payload.order_id
+        );
         let mut store = self.lock_store()?;
-        store.reset_with_authority(&operator, authority_role, &reason, now)
+        store.reset_with_authority(&actor, bound_role, &payload.reason, now)
     }
 
     async fn record_outcome(
@@ -369,11 +515,13 @@ impl WardenService for WardenEngine {
         order_id: String,
         target_address: String,
         outcome: KillHookOutcome,
-        origin: OutcomeOrigin,
         detail: String,
     ) -> Result<OutcomeReportRecord, WardenError> {
         let _role = self.peer_policy.authorize(peer)?;
-        if origin == OutcomeOrigin::Worker && outcome == KillHookOutcome::Unknown {
+        // Invariante R-I39: origem derivada estritamente no servidor; peers externos IPC são
+        // sempre `OutcomeOrigin::Worker` e nunca podem reportar `KillHookOutcome::Unknown`.
+        let origin = OutcomeOrigin::Worker;
+        if outcome == KillHookOutcome::Unknown {
             return Err(WardenError::WorkerCannotReportUnknown);
         }
         let actor = peer.principal_label();
@@ -388,6 +536,17 @@ impl WardenService for WardenEngine {
             &actor,
             now,
         )
+    }
+
+    async fn check_zombie_bound(
+        &self,
+        peer: WardenPeerCredentials,
+        order_id: String,
+        target_address: String,
+        age_ms: u64,
+    ) -> Result<(), WardenError> {
+        self.evaluate_zombie_bound_internal(peer, &order_id, &target_address, age_ms)
+            .map_err(|boxed| boxed.0)
     }
 
     async fn status(&self, peer: WardenPeerCredentials) -> Result<WardenHaltState, WardenError> {
