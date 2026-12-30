@@ -31,10 +31,21 @@ def validate_tee_profile(tee_profile):
     pcr = tee_profile.get("measurement_pcr", "")
     if not isinstance(pcr, str) or len(pcr) != 64 or any(c not in "0123456789abcdef" for c in pcr):
         raise ValueError("tee_profile.measurement_pcr must be 64-char lowercase hex")
+    tcb_version = tee_profile.get("tcb_version", f"{platform}-1.0")
+    if (
+        not isinstance(tcb_version, str)
+        or not tcb_version.strip()
+        or tcb_version != tcb_version.strip()
+        or not tcb_version.isprintable()
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in tcb_version)
+    ):
+        raise ValueError(
+            "tee_profile.tcb_version must be a nonempty printable string without control characters"
+        )
     return {
         "platform": platform,
         "measurement_pcr": pcr,
-        "tcb_version": tee_profile.get("tcb_version", f"{platform}-1.0"),
+        "tcb_version": tcb_version,
     }
 
 

@@ -75,6 +75,22 @@ class BrokerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ToolBroker({**self.limits, "max_tokens": bad})
 
+    def test_settle_tokens_rejects_boolean_grants_and_preserves_reservation(self):
+        broker = ToolBroker(self.limits)
+        grant_zero = broker.reserve_tokens(5)
+        grant_one = broker.reserve_tokens(3)
+        self.assertEqual(grant_zero, 0)
+        self.assertEqual(grant_one, 1)
+        with self.assertRaises(ValueError):
+            broker.settle_tokens(False, 5)
+        self.assertEqual(broker.usage()["reserved_tokens"], 8)
+        with self.assertRaises(ValueError):
+            broker.settle_tokens(True, 1)
+        self.assertEqual(broker.usage()["reserved_tokens"], 8)
+        broker.settle_tokens(grant_zero, 5)
+        broker.settle_tokens(grant_one, 1)
+        self.assertEqual(broker.finish()["tokens"], 6)
+
 
 class RunnerTests(unittest.TestCase):
     def setUp(self):
