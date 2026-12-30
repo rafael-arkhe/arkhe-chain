@@ -17,7 +17,9 @@ use arkhe_p2p_guard::{PeerAdmissionPolicy, StakeAdmissionConfig};
 use libp2p_identity::Keypair;
 use omninode_service::admission::ReputationStakeAdmissionPolicy;
 use omninode_service::health::{spawn_loopback_health_server, OmniNodeHealthMonitor};
-use omninode_service::libp2p_transport::send_request_with_privacy_policy;
+use omninode_service::libp2p_transport::{
+    send_request_with_privacy_policy, serve_libp2p_with_transport_handle, BoundTransportInfo,
+};
 use omninode_service::privacy_overlay::{
     spawn_overlay_watchdog, OverlayError, OverlayProbe, PrivacyMode, PrivacyOverlayEnforcer,
     PrivacyOverlayPolicy, SidecarOverlayHealth, SidecarOverlayProbe,
@@ -483,6 +485,125 @@ async fn allows_wireguard_dial_when_interface_up_and_rejects_non_loopback_sideca
     let _ = shutdown_tx.send(());
     let _ = server_task.await;
     let _ = std::fs::remove_dir_all(&sys_net);
+}
+
+#[tokio::test]
+async fn runtime_swarm_blocks_clearnet_dial_when_tor_sidecar_drops_after_boot() {
+    let (tor_addr, tor_stop_tx, tor_handle) = spawn_mock_tor_socks5_sidecar().await;
+    let policy =
+        PrivacyOverlayPolicy::tor_only(tor_addr).with_probe_timeout(Duration::from_millis(250));
+    let probe = Arc::new(SidecarOverlayProbe::new());
+
+    // 1. Acopla política TorOnion + sonda diretamente ao OmniNodeServer.
+    let server = OmniNodeServer::new(
+        ChunkStorage::new(),
+        "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+        Keypair::generate_ed25519(),
+        Arc::new(AllowAllAdmissionPolicy),
+    )
+    .with_privacy_overlay(policy.clone(), probe.clone());
+    assert_eq!(server.privacy_overlay_policy().mode, PrivacyMode::TorOnion);
+
+    // O monitor de saúde herda automaticamente a política/sonda acoplada ao OmniNodeServer.
+    let monitor = OmniNodeHealthMonitor::with_heartbeat_max_age(&server, Duration::from_millis(90));
+    let (health_addr, health_handle) =
+        spawn_loopback_health_server("127.0.0.1:0".parse().unwrap(), monitor.registry())
+            .await
+            .expect("iniciar servidor de saúde em loopback");
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let (bound_info_tx, bound_info_rx) = oneshot::channel::<BoundTransportInfo>();
+    let swarm_task = tokio::spawn({
+        let server = server.clone();
+        let monitor = monitor.clone();
+        async move {
+            serve_libp2p_with_transport_handle(
+                &server,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                &monitor,
+                None,
+                Some(bound_info_tx),
+            )
+            .await
+        }
+    });
+
+    let bound_info = bound_info_rx
+        .await
+        .expect("swarm runtime do OmniNode deve inicializar com sidecar Tor saudável");
+
+    // 2. Com sidecar Tor ativo após o boot, /readyz reporta 200 e discagem clearnet pública já é bloqueada.
+    let (status_boot, body_boot) = get_http_json(health_addr, "/readyz").await;
+    assert_eq!(
+        status_boot, 200,
+        "readyz esperado 200 com sidecar Tor saudável: {body_boot}"
+    );
+    assert_eq!(body_boot["components"]["privacy_overlay"], "ready");
+
+    let remote_peer = Keypair::generate_ed25519().public().to_peer_id();
+    let public_clearnet_addr: Multiaddr = "/ip4/93.184.216.34/tcp/9001"
+        .parse()
+        .expect("Multiaddr público válido");
+    let clearnet_err = bound_info
+        .dial_peer(remote_peer, public_clearnet_addr)
+        .await
+        .expect_err("swarm runtime deve bloquear discagem clearnet pública mesmo com Tor ativo");
+    assert_eq!(clearnet_err.kind(), io::ErrorKind::PermissionDenied);
+
+    // 3. Simula queda do sidecar Tor após o boot bem-sucedido.
+    let (canary_addr, accepted_connections, canary_stop_tx, canary_handle) =
+        spawn_clearnet_canary_listener().await;
+    let _ = tor_stop_tx.send(());
+    let _ = tor_handle.await;
+
+    // Aguarda pelo menos um ciclo da revalidação periódica em serve_libp2p_core.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let (status_after, body_after) = get_http_json(health_addr, "/readyz").await;
+    assert_eq!(
+        status_after, 503,
+        "readyz deve transicionar para 503 após queda do sidecar Tor em runtime: {body_after}"
+    );
+    assert_eq!(body_after["ready"], false);
+    assert_eq!(body_after["components"]["privacy_overlay"], "unavailable");
+
+    // 4. Discagem de saída no swarm runtime falha fechado sem abrir nenhuma conexão clearnet.
+    let swarm_dial_err = bound_info
+        .dial_peer(remote_peer, canary_addr.clone())
+        .await
+        .expect_err("swarm runtime deve bloquear discagem de saída após queda do sidecar Tor");
+    assert_eq!(swarm_dial_err.kind(), io::ErrorKind::ConnectionRefused);
+    assert_eq!(
+        accepted_connections.load(Ordering::SeqCst),
+        0,
+        "nenhuma conexão clearnet de fallback pode atingir o canário após queda do sidecar Tor"
+    );
+
+    // 5. Discagem de saída RPC pelo caminho do daemon (OmniNodeServer::send_outbound_request)
+    //    também falha fechado sem tocar no canário clearnet.
+    let rpc_dial_err = server
+        .send_outbound_request(remote_peer, canary_addr, &OmniNodeRequest::ChainStatus)
+        .await
+        .expect_err(
+            "send_outbound_request deve falhar fechado quando o sidecar Tor cai após o boot",
+        );
+    assert_eq!(rpc_dial_err.kind(), io::ErrorKind::ConnectionRefused);
+    assert_eq!(
+        accepted_connections.load(Ordering::SeqCst),
+        0,
+        "send_outbound_request não pode fazer fallback clearnet quando o sidecar Tor está fora do ar"
+    );
+
+    let _ = shutdown_tx.send(());
+    swarm_task
+        .await
+        .expect("join do swarm runtime")
+        .expect("encerramento limpo do swarm");
+    let _ = canary_stop_tx.send(());
+    let _ = canary_handle.await;
+    health_handle.abort();
 }
 
 #[test]

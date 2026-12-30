@@ -36,8 +36,9 @@ use crate::kya_handshake::{
     PeerAdmissionVerifier, PeerHandshakeCredentials, PeerHandshakeError, VerifiedPeerAdmission,
 };
 use crate::libp2p_transport::{
-    serve_libp2p_until_with_health, serve_libp2p_with_health_and_shutdown,
+    send_request_from_server, serve_libp2p_until_with_health, serve_libp2p_with_health_and_shutdown,
 };
+use crate::privacy_overlay::{OverlayProbe, PrivacyOverlayPolicy, SidecarOverlayProbe};
 use crate::storage::{ChunkStorage, PersistedReplayNonce, PersistedStepRecord};
 use crate::transport_route::{
     ActiveRouteTracker, RouteTelemetrySnapshot, TransportAntiDowngradePolicy,
@@ -351,6 +352,8 @@ pub struct OmniNodeServer {
     listen_addr: Multiaddr,
     webtransport_addr: Option<SocketAddr>,
     transport_policy: TransportAntiDowngradePolicy,
+    privacy_overlay_policy: PrivacyOverlayPolicy,
+    overlay_probe: Arc<dyn OverlayProbe>,
     route_tracker: Arc<ActiveRouteTracker>,
     identity: Keypair,
     inner_admission_policy: Arc<dyn PeerAdmissionPolicy>,
@@ -465,6 +468,8 @@ impl OmniNodeServer {
             listen_addr,
             webtransport_addr: None,
             transport_policy: TransportAntiDowngradePolicy::strict(),
+            privacy_overlay_policy: PrivacyOverlayPolicy::standard(),
+            overlay_probe: Arc::new(SidecarOverlayProbe::default()),
             route_tracker: Arc::new(ActiveRouteTracker::new()),
             identity,
             inner_admission_policy: admission_policy,
@@ -548,6 +553,18 @@ impl OmniNodeServer {
         self
     }
 
+    /// Acopla a política fail-closed de overlay de privacidade (`TorOnion`/`WireGuard`)
+    /// e a sonda de saúde do sidecar ao `OmniNodeServer` para enforcement contínuo em runtime.
+    pub fn with_privacy_overlay(
+        mut self,
+        policy: PrivacyOverlayPolicy,
+        probe: Arc<dyn OverlayProbe>,
+    ) -> Self {
+        self.privacy_overlay_policy = policy;
+        self.overlay_probe = probe;
+        self
+    }
+
     /// Retorna o endereço UDP configurado para o listener `WebTransport`, se habilitado.
     pub fn webtransport_addr(&self) -> Option<SocketAddr> {
         self.webtransport_addr
@@ -556,6 +573,27 @@ impl OmniNodeServer {
     /// Retorna a política anti-downgrade fail-closed vigente neste servidor.
     pub fn transport_policy(&self) -> &TransportAntiDowngradePolicy {
         &self.transport_policy
+    }
+
+    /// Retorna a política fail-closed de overlay de privacidade vigente neste servidor.
+    pub fn privacy_overlay_policy(&self) -> &PrivacyOverlayPolicy {
+        &self.privacy_overlay_policy
+    }
+
+    /// Retorna a sonda de saúde de overlay de privacidade acoplada a este servidor.
+    pub fn overlay_probe(&self) -> Arc<dyn OverlayProbe> {
+        Arc::clone(&self.overlay_probe)
+    }
+
+    /// Executa uma discagem RPC de saída respeitando a [`PrivacyOverlayPolicy`] e a
+    /// [`OverlayProbe`] acopladas a este `OmniNodeServer` (fail-closed sem fallback clearnet).
+    pub async fn send_outbound_request(
+        &self,
+        remote_peer_id: PeerId,
+        remote_addr: Multiaddr,
+        request: &OmniNodeRequest,
+    ) -> std::io::Result<OmniNodeResponse> {
+        send_request_from_server(self, remote_peer_id, remote_addr, request).await
     }
 
     /// Retorna o rastreador concorrente de telemetria honesta de rotas ativas.
