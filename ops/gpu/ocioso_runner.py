@@ -27,6 +27,7 @@ from typing import Any
 
 DEFAULT_BASE_URL = "https://ocioso.genesisinnovation.io"
 TOKEN_REDACT_RE = re.compile(r"\boc_[A-Za-z0-9_\-]{6,}\b")
+TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 TERMINAL_STATES = frozenset({"concluida", "falhou", "cancelada", "erro", "timeout", "encerrada"})
 
 
@@ -39,12 +40,34 @@ def redact_secrets(text: str) -> str:
 
 
 def validate_base_url(url: str) -> str:
-    parsed = urllib.parse.urlparse(url)
+    if not isinstance(url, str) or not url:
+        raise OciosoError(f"base URL invalida: esperado str nao vazia, obtido {url!r}")
+    if any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in url):
+        raise OciosoError(f"base URL contem caracteres de controle ou espacos: {url!r}")
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError as exc:
+        raise OciosoError(f"base URL malformada: {url!r}") from exc
+    if not parsed.hostname:
+        raise OciosoError(f"base URL deve informar hostname valido: {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise OciosoError(f"base URL nao pode conter credenciais (userinfo): {url!r}")
     if parsed.scheme == "https":
         return url.rstrip("/")
     if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost"):
         return url.rstrip("/")
     raise OciosoError(f"base URL deve usar HTTPS (ou localhost para testes): {url!r}")
+
+
+def _validate_task_id(task_id: Any) -> str:
+    if (
+        not isinstance(task_id, str)
+        or not TASK_ID_RE.fullmatch(task_id)
+        or task_id == "."
+        or ".." in task_id
+    ):
+        raise OciosoError(f"task_id invalido: {task_id!r}")
+    return task_id
 
 
 def require_api_key() -> str:
@@ -138,13 +161,30 @@ def parse_strict_json(raw: str, *, context: str = "payload JSON") -> Any:
     return parsed
 
 
+def _resolve_confined_output_path(output_dir: Path, name: str) -> Path:
+    if not isinstance(name, str) or not name or "\x00" in name:
+        raise OciosoError(f"nome de arquivo invalido no manifesto: {name!r}")
+    rel = Path(name)
+    if rel.is_absolute() or not rel.parts or ".." in rel.parts:
+        raise OciosoError(f"caminho fora do diretorio de saida no manifesto: {name!r}")
+    base = output_dir.resolve()
+    target = (base / rel).resolve()
+    if not target.is_relative_to(base):
+        raise OciosoError(f"caminho fora do diretorio de saida no manifesto: {name!r}")
+    return target
+
+
 def write_manifest(output_dir: Path, filenames: list[str]) -> Path:
     manifest = output_dir / "MANIFEST.sha256"
     lines = [
         f"# MANIFEST.sha256 — ocioso_runner ({datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')})"
     ]
-    for name in sorted(set(filenames)):
-        target = output_dir / name
+    validated = [(name, _resolve_confined_output_path(output_dir, name)) for name in filenames]
+    seen: set[str] = set()
+    for name, target in sorted(validated, key=lambda item: item[0]):
+        if name in seen:
+            continue
+        seen.add(name)
         if target.is_file():
             lines.append(f"{sha256_file(target)}  {name}")
     manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -211,17 +251,33 @@ def extract_quote_dados_cent(quote: dict[str, Any]) -> int | None:
 
 
 def build_task_payload(args: argparse.Namespace) -> dict[str, Any]:
-    if args.limite_min <= 0 or args.limite_min > 1440:
-        raise OciosoError("--limite-min deve estar entre 1 e 1440")
+    limite_min = getattr(args, "limite_min", None)
+    if (
+        isinstance(limite_min, bool)
+        or not isinstance(limite_min, int)
+        or limite_min <= 0
+        or limite_min > 1440
+    ):
+        raise OciosoError("--limite-min deve ser inteiro entre 1 e 1440")
+    imagem = getattr(args, "imagem", None)
+    if not isinstance(imagem, str) or not imagem.strip():
+        raise OciosoError("--imagem deve ser string nao vazia")
+    comando = getattr(args, "comando", None)
+    if not isinstance(comando, str) or not comando.strip():
+        raise OciosoError("--comando deve ser string nao vazia")
     modelo = getattr(args, "modelo", None)
     vram_gb = getattr(args, "vram_gb", None)
+    if vram_gb is not None and (
+        isinstance(vram_gb, bool) or not isinstance(vram_gb, int) or vram_gb <= 0
+    ):
+        raise OciosoError("--vram-gb deve ser inteiro positivo")
     modo = getattr(args, "modo", None) or ("gpu" if modelo else "ci")
     payload: dict[str, Any] = {
         "tipo": "computador",
         "modo": modo,
-        "imagem": args.imagem,
-        "comando": args.comando,
-        "limite_min": args.limite_min,
+        "imagem": imagem,
+        "comando": comando,
+        "limite_min": limite_min,
     }
     if getattr(args, "aparelho_id", None):
         payload["aparelho_id"] = args.aparelho_id
@@ -231,8 +287,6 @@ def build_task_payload(args: argparse.Namespace) -> dict[str, Any]:
         if modelo:
             payload["modelo"] = modelo
         if vram_gb is not None:
-            if vram_gb <= 0:
-                raise OciosoError("--vram-gb deve ser inteiro positivo")
             payload["vram_gb"] = vram_gb
     return payload
 
@@ -308,7 +362,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
         "limite_min": args.limite_min,
         "confirm_price": args.confirm_price,
     }
-    if saldo_ok is False:
+    if "saldo_ok" in quote and quote["saldo_ok"] is not True:
         write_manifest(out, ["quote.json"])
         raise OciosoError(
             "saldo insuficiente para este modo/placa (saldo_ok=false; GPU exige saldo_pago_cent > 0) "
@@ -346,7 +400,8 @@ def cmd_submit(args: argparse.Namespace) -> int:
         locked_payload["preco_gb_cent"] = quote["preco_gb_cent"]
 
     task = http_json("POST", f"{base_url}/api/tarefas", api_key=api_key, body=locked_payload)
-    task_id = task.get("id") or task.get("tarefa_id")
+    raw_task_id = task.get("id") if task.get("id") is not None else task.get("tarefa_id")
+    task_id = _validate_task_id(raw_task_id) if raw_task_id is not None else None
 
     if args.poll and task_id:
         deadline = time.monotonic() + args.poll_timeout_seconds
@@ -371,8 +426,9 @@ def cmd_submit(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     base_url = validate_base_url(args.base_url)
+    task_id = _validate_task_id(args.task_id)
     api_key = require_api_key()
-    task = http_json("GET", f"{base_url}/api/tarefas/{args.task_id}", api_key=api_key)
+    task = http_json("GET", f"{base_url}/api/tarefas/{task_id}", api_key=api_key)
     if args.output_dir:
         save_task_bundle(Path(args.output_dir), task)
     print(json.dumps(task, indent=2, ensure_ascii=False, allow_nan=False))
