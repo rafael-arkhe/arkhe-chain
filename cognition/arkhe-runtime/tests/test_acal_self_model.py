@@ -1355,3 +1355,96 @@ def test_self_model_history_digest_enforces_utf8_nfc_jcs() -> None:
     with pytest.raises(ExperimentContractError) as exc_collision:
         model_nfc._compute_history_state_digest(run_index=0, step_index=1)
     assert exc_collision.value.reason == "jcs_nfc_key_collision"
+
+
+def test_self_model_and_interrupt_authority_fail_closed_on_bool_corrupted_noise_and_nan_timestamp() -> (
+    None
+):
+    """Garante validação numérica estrita fail-closed em SelfModel e InterruptAuthority (paridade Rust/JCS)."""
+    from arkhe_runtime.metacognition import (
+        GraduatedStage,
+        InterruptAuthority,
+        MetacognitiveProfile,
+        VerificationOutcome,
+    )
+    from arkhe_runtime.self_model import _clean_noise_level, _salience_to_bps
+
+    # 1. SelfModel: helpers numéricos rejeitam bool e ruído corrompido em modo fail-closed.
+    assert _salience_to_bps(True) == 0
+    assert _salience_to_bps(False) == 0
+    assert _clean_noise_level(False) == pytest.approx(DERIVED_NOISE_THRESHOLD + 1.0)
+    assert _clean_noise_level(True) == pytest.approx(DERIVED_NOISE_THRESHOLD + 1.0)
+    assert _clean_noise_level("corrupted") == pytest.approx(DERIVED_NOISE_THRESHOLD + 1.0)
+    assert _clean_noise_level(None) == pytest.approx(DERIVED_NOISE_THRESHOLD + 1.0)
+
+    # 2. SelfModel.broadcast com salience=True e noise_level="corrupted" ou False não infla confiança
+    #    e mantém effective_noise acima de DERIVED_NOISE_THRESHOLD.
+    for bad_noise in ("corrupted", False, True, None):
+        model = SelfModel()
+        result = model.broadcast([{"kind": "spoof", "salience": True, "noise_level": bad_noise}])
+        broadcast_event = result["acal_telemetry"]["broadcast_event"]
+        assert broadcast_event["salience_bps"] == 0
+        assert broadcast_event["noise_level"] == pytest.approx(DERIVED_NOISE_THRESHOLD + 1.0)
+        assert broadcast_event["effective_noise"] > DERIVED_NOISE_THRESHOLD
+        assert broadcast_event["calibrated_confidence_bps"] == 0
+
+    # 3. SelfModel.observe_task_embedding rejeita elementos bool no vetor.
+    class _BoolVectorEmbedding:
+        domain_id = "forged.bool_domain"
+        vector = (0.1, True, 0.3, 0.4)
+        schema_digest = "sha256:0123456789abcdef"
+
+    class _FalseVectorEmbedding:
+        domain_id = "forged.bool_domain"
+        vector = (False, 0.2, 0.3, 0.4)
+        schema_digest = "sha256:0123456789abcdef"
+
+    embed_model = SelfModel()
+    with pytest.raises(ValueError):
+        embed_model.observe_task_embedding(_BoolVectorEmbedding())
+    with pytest.raises(ValueError):
+        embed_model.observe_task_embedding(_FalseVectorEmbedding())
+
+    # 4. InterruptAuthority.__init__ rejeita epoch_id bool, negativo ou não-int (paridade _is_strict_non_neg_int).
+    for invalid_epoch in (True, False, -1, -5, 1.5, "0", None):
+        with pytest.raises(ValueError):
+            InterruptAuthority(epoch_id=invalid_epoch)  # type: ignore[arg-type]
+
+    # 5. InterruptAuthority.preview_profile e analyze_profile rejeitam now_unix_secs inválido (NaN/±Inf/negativo/bool/str)
+    #    antes de emitir ProvisionalPermissionToken ou mutar estágio.
+    inconclusive = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.INCONCLUSIVE,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    authority = InterruptAuthority(epoch_id=3)
+    for invalid_now in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        -1.0,
+        True,
+        False,
+        "1700000000.0",
+    ):
+        with pytest.raises(ValueError):
+            authority.preview_profile(inconclusive, now_unix_secs=invalid_now)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            authority.analyze_profile(inconclusive, now_unix_secs=invalid_now)  # type: ignore[arg-type]
+        assert authority.graduated_response.current_stage is GraduatedStage.NOMINAL
+
+    # 6. Caminho válido emite ProvisionalPermissionToken serializável em JCS RFC 8785.
+    preview_sig = authority.preview_profile(inconclusive, now_unix_secs=1_700_000_000.0)
+    assert preview_sig.provisional_token is not None
+    assert preview_sig.provisional_token.epoch_id == 3
+    assert preview_sig.provisional_token.issued_at_unix_secs == 1_700_000_000.0
+    assert jcs_canonical_bytes(preview_sig.provisional_token.to_dict())
+
+    signal = authority.analyze_profile(inconclusive, now_unix_secs=1_700_000_000.0)
+    assert signal.requires_interrupt is True
+    assert signal.stage is GraduatedStage.SANDBOX_HOLD
+    assert signal.provisional_token is not None
+    assert signal.provisional_token.epoch_id == 3
+    assert signal.provisional_token.issued_at_unix_secs == 1_700_000_000.0
+    canonical_token_bytes = jcs_canonical_bytes(signal.provisional_token.to_dict())
+    assert b'"epoch_id":3' in canonical_token_bytes
+    assert b'"issued_at_unix_secs":1700000000' in canonical_token_bytes
