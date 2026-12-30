@@ -3,9 +3,11 @@ use arkhe_kernel::{
     CapabilityChecker, GateDecision, UnixSocketWardenClient, WardenClient,
 };
 use arkhe_warden::{
-    current_effective_uid, serve_unix_socket, AuthorityRole, InitialWardenMode, WardenEngine,
-    WardenPeerPolicy,
+    current_effective_uid, serve_unix_socket, AuthorityRole, InitialWardenMode, ResetLatchOrder,
+    WardenEngine, WardenPeerPolicy, WARDEN_GLOBAL_ADDRESS,
 };
+use ed25519_dalek::SigningKey;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -65,9 +67,21 @@ async fn kernel_warden_capability_checker_enforces_w1_to_w4_and_fails_closed() {
         GateDecision::Deny { .. }
     ));
 
+    let safety_officer_sk = SigningKey::from_bytes(&[0x55u8; 32]);
+    let mut trusted_authorities = BTreeMap::new();
+    trusted_authorities.insert(
+        "safety-officer-kernel".to_string(),
+        (
+            safety_officer_sk.verifying_key(),
+            AuthorityRole::SafetyOfficer,
+        ),
+    );
     let policy = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
-    let engine =
-        Arc::new(WardenEngine::open_with_mode(&db_path, policy, InitialWardenMode::Open).unwrap());
+    let engine = Arc::new(
+        WardenEngine::open_with_mode(&db_path, policy, InitialWardenMode::Open)
+            .unwrap()
+            .with_trusted_authorities(trusted_authorities),
+    );
     let (tx, rx) = watch::channel(false);
     let sock_clone = sock_path.clone();
     let server = tokio::spawn(async move { serve_unix_socket(&sock_clone, engine, rx).await });
@@ -105,10 +119,22 @@ async fn kernel_warden_capability_checker_enforces_w1_to_w4_and_fails_closed() {
             .await,
         GateDecision::Deny { .. }
     ));
-    client
-        .reset_with_authority(AuthorityRole::SafetyOfficer, "retomada_autoridade")
-        .await
-        .unwrap();
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let reset_order = ResetLatchOrder {
+        order_id: "ord-kernel-ipc-reset-1".into(),
+        issuer: "safety-officer-kernel".into(),
+        target_address: WARDEN_GLOBAL_ADDRESS.into(),
+        role: AuthorityRole::SafetyOfficer,
+        reason: "retomada_safety_officer".into(),
+        issued_at: now_secs,
+        ttl_secs: 60,
+    }
+    .sign(&safety_officer_sk)
+    .unwrap();
+    client.reset_with_signed_order(&reset_order).await.unwrap();
     assert!(matches!(
         checker
             .check_capability("agent-k", "read", "prod", 1_700_000_004)

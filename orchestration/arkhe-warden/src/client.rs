@@ -1,12 +1,14 @@
 //! Cliente IPC Unix fail-closed para o daemon `arkhe-warden`.
 
 use crate::protocol::{
-    decode_warden_line, encode_warden_line, AuthorityRole, CheckGrantRequest, GrantCheckDecision,
-    KillHookOutcome, OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, WardenClient,
-    WardenCommand, WardenError, WardenHaltState, WardenResponse,
-    CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OPERATOR_REQUIRED, CODE_UNAUTHORIZED_PEER_PID,
-    CODE_UNAUTHORIZED_PEER_UID, CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_WORKER_CANNOT_REPORT_UNKNOWN,
-    CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_WARDEN_IPC_TIMEOUT, MAX_WARDEN_IPC_LINE_BYTES,
+    decode_warden_line, encode_warden_line, CheckGrantRequest, GrantCheckDecision, KillHookOutcome,
+    OutcomeOrigin, OutcomeReportRecord, RevokedGrantRecord, SignedWardenOrder, WardenClient,
+    WardenCommand, WardenError, WardenHaltState, WardenResponse, CODE_FUTURE_ORDER_TIMESTAMP,
+    CODE_INVALID_ORDER_PAYLOAD, CODE_INVALID_ORDER_SIGNATURE, CODE_NON_OPERATOR_AUTHORITY_REQUIRED,
+    CODE_OPERATOR_REQUIRED, CODE_REPLAYED_ORDER, CODE_STALE_ORDER, CODE_UNAUTHORIZED_ISSUER,
+    CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID, CODE_UNTRUSTED_OUTCOME_ORIGIN,
+    CODE_WORKER_CANNOT_REPORT_UNKNOWN, CODE_ZOMBIE_BOUND_EXCEEDED, DEFAULT_WARDEN_IPC_TIMEOUT,
+    MAX_WARDEN_IPC_LINE_BYTES,
 };
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
@@ -93,6 +95,15 @@ impl UnixSocketWardenClient {
         .map_err(|_| WardenError::Timeout)?
     }
 
+    fn parse_u64_field(msg: &str, key: &str) -> u64 {
+        let Some(idx) = msg.find(key) else {
+            return 0;
+        };
+        let rest = &msg[idx + key.len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u64>().unwrap_or(0)
+    }
+
     fn map_response_error(resp: &WardenResponse) -> WardenError {
         let msg = resp
             .error
@@ -111,25 +122,26 @@ impl UnixSocketWardenClient {
                 peer_role: None,
                 claimed_origin: OutcomeOrigin::Warden,
             },
-            CODE_ZOMBIE_BOUND_EXCEEDED => {
-                let parse_metric = |key: &str| -> u64 {
-                    msg.split(key)
-                        .nth(1)
-                        .and_then(|rest| {
-                            let digits: String =
-                                rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-                            digits.parse::<u64>().ok()
-                        })
-                        .unwrap_or(0)
-                };
-                WardenError::ZombieBoundExceeded {
-                    age_ms: parse_metric("age_ms="),
-                    bound_ms: parse_metric("bound_ms="),
-                }
-            }
+            CODE_ZOMBIE_BOUND_EXCEEDED => WardenError::ZombieBoundExceeded {
+                age_ms: Self::parse_u64_field(&msg, "age_ms="),
+                bound_ms: Self::parse_u64_field(&msg, "bound_ms="),
+            },
             CODE_NON_OPERATOR_AUTHORITY_REQUIRED => {
                 WardenError::NonOperatorAuthorityRequired { role: None }
             }
+            CODE_INVALID_ORDER_SIGNATURE => WardenError::InvalidOrderSignature { reason: msg },
+            CODE_STALE_ORDER => WardenError::StaleOrder {
+                issued_at: Self::parse_u64_field(&msg, "issued_at="),
+                now: Self::parse_u64_field(&msg, "now="),
+                max_age_secs: Self::parse_u64_field(&msg, "max_age_secs="),
+            },
+            CODE_FUTURE_ORDER_TIMESTAMP => WardenError::FutureOrderTimestamp {
+                issued_at: Self::parse_u64_field(&msg, "issued_at="),
+                now: Self::parse_u64_field(&msg, "now="),
+            },
+            CODE_REPLAYED_ORDER => WardenError::ReplayedOrder { order_id: msg },
+            CODE_UNAUTHORIZED_ISSUER => WardenError::UnauthorizedIssuer { issuer: msg },
+            CODE_INVALID_ORDER_PAYLOAD => WardenError::InvalidOrderPayload { reason: msg },
             _ => WardenError::Protocol(msg),
         }
     }
@@ -188,15 +200,13 @@ impl WardenClient for UnixSocketWardenClient {
         })
     }
 
-    async fn reset_with_authority(
+    async fn reset_with_signed_order(
         &self,
-        authority_role: AuthorityRole,
-        reason: &str,
+        signed_order: &SignedWardenOrder,
     ) -> Result<WardenHaltState, WardenError> {
         let resp = self
             .send_command(&WardenCommand::Reset {
-                reason: reason.to_owned(),
-                authority_role: Some(authority_role),
+                signed_order: signed_order.clone(),
             })
             .await?;
         if !resp.ok {
@@ -239,6 +249,25 @@ impl WardenClient for UnixSocketWardenClient {
             return Err(Self::map_response_error(&resp));
         }
         Ok(0)
+    }
+
+    async fn check_zombie_bound(
+        &self,
+        order_id: &str,
+        target_address: &str,
+        age_ms: u64,
+    ) -> Result<(), WardenError> {
+        let resp = self
+            .send_command(&WardenCommand::CheckZombieBound {
+                order_id: order_id.to_owned(),
+                target_address: target_address.to_owned(),
+                age_ms,
+            })
+            .await?;
+        if !resp.ok {
+            return Err(Self::map_response_error(&resp));
+        }
+        Ok(())
     }
 
     async fn status(&self) -> Result<WardenHaltState, WardenError> {

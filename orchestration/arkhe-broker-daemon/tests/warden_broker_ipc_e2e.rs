@@ -29,11 +29,12 @@ use arkhe_kernel::broker_sqlite::InitialKillSwitchMode;
 use arkhe_state::Kind as StateKind;
 use arkhe_warden::{
     canonical_grant_id, decode_warden_line, serve_unix_socket, AuthorityRole, InitialWardenMode,
-    KillHookOutcome, OutcomeOrigin, UnixSocketWardenClient, WardenClient, WardenCommand,
-    WardenEngine, WardenError, WardenPeerCredentials, WardenPeerPolicy, WardenResponse,
-    ZombieBoundConfig, ZombieBoundMonitor, CODE_INVALID_REQUEST,
-    CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OPERATOR_REQUIRED, CODE_UNAUTHORIZED_PEER_UID,
-    CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_ZOMBIE_BOUND_EXCEEDED, MAX_WARDEN_IPC_LINE_BYTES,
+    KillHookOutcome, OutcomeOrigin, ResetLatchOrder, SignedWardenOrder, SqliteWardenStore,
+    UnixSocketWardenClient, WardenClient, WardenCommand, WardenEngine, WardenError,
+    WardenPeerCredentials, WardenPeerPolicy, WardenResponse, ZombieBoundConfig, ZombieBoundMonitor,
+    CODE_INVALID_REQUEST, CODE_NON_OPERATOR_AUTHORITY_REQUIRED, CODE_OPERATOR_REQUIRED,
+    CODE_UNAUTHORIZED_PEER_UID, CODE_UNTRUSTED_OUTCOME_ORIGIN, CODE_ZOMBIE_BOUND_EXCEEDED,
+    MAX_WARDEN_IPC_LINE_BYTES, WARDEN_GLOBAL_ADDRESS,
 };
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
@@ -210,6 +211,34 @@ fn enqueue_job(
     );
 }
 
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn sign_reset_order(
+    order_id: &str,
+    issuer: &str,
+    role: AuthorityRole,
+    reason: &str,
+    issued_at: u64,
+    signing_key: &SigningKey,
+) -> SignedWardenOrder {
+    ResetLatchOrder {
+        order_id: order_id.to_owned(),
+        issuer: issuer.to_owned(),
+        target_address: WARDEN_GLOBAL_ADDRESS.to_owned(),
+        role,
+        reason: reason.to_owned(),
+        issued_at,
+        ttl_secs: 60,
+    }
+    .sign(signing_key)
+    .unwrap()
+}
+
 #[tokio::test]
 async fn t_r_17_revoked_grant_remains_denied_across_reset_and_restart_over_real_ipc() {
     let dir = temp_dir("t-r-17");
@@ -219,13 +248,24 @@ async fn t_r_17_revoked_grant_remains_denied_across_reset_and_restart_over_real_
     let receipt_signer = Arc::new(InMemoryBrokerSigner::new(SigningKey::from_bytes(
         &[12u8; 32],
     )));
+    let safety_officer_sk = SigningKey::from_bytes(&[13u8; 32]);
+    let mut trusted_authorities = BTreeMap::new();
+    trusted_authorities.insert(
+        "safety-officer-t-r-17".to_string(),
+        (
+            safety_officer_sk.verifying_key(),
+            AuthorityRole::SafetyOfficer,
+        ),
+    );
     let warden_db = dir.join("warden.sqlite");
     let warden_sock = dir.join("warden.sock");
 
     // 1. Sobe daemon Warden isolado (UID atual autorizado como ResetAuthority para W1–W4).
     let policy = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
     let engine = Arc::new(
-        WardenEngine::open_with_mode(&warden_db, policy, InitialWardenMode::Open).unwrap(),
+        WardenEngine::open_with_mode(&warden_db, policy, InitialWardenMode::Open)
+            .unwrap()
+            .with_trusted_authorities(trusted_authorities.clone()),
     );
     let (tx1, rx1) = watch::channel(false);
     let sock_clone = warden_sock.clone();
@@ -258,9 +298,17 @@ async fn t_r_17_revoked_grant_remains_denied_across_reset_and_restart_over_real_
         .await
         .unwrap();
 
-    // 3. W4: autoridade não-operador executa reset — tabela revoked_grants DEVE ser preservada.
+    // 3. W4: autoridade não-operador assinada executa reset — tabela revoked_grants DEVE ser preservada.
+    let reset_order1 = sign_reset_order(
+        "ord-t-r-17-reset-1",
+        "safety-officer-t-r-17",
+        AuthorityRole::SafetyOfficer,
+        "T-R-17-reset-safety-officer",
+        current_unix_secs(),
+        &safety_officer_sk,
+    );
     let reset_state = warden_client
-        .reset_with_authority(AuthorityRole::SafetyOfficer, "T-R-17-reset-autoridade")
+        .reset_with_signed_order(&reset_order1)
         .await
         .unwrap();
     assert!(!reset_state.halted);
@@ -280,15 +328,27 @@ async fn t_r_17_revoked_grant_remains_denied_across_reset_and_restart_over_real_
     server1.await.unwrap().unwrap();
 
     let policy2 = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
-    let engine2 = Arc::new(WardenEngine::open_halted(&warden_db, policy2).unwrap());
+    let engine2 = Arc::new(
+        WardenEngine::open_halted(&warden_db, policy2)
+            .unwrap()
+            .with_trusted_authorities(trusted_authorities),
+    );
     let (tx2, rx2) = watch::channel(false);
     let sock_clone2 = warden_sock.clone();
     let server2 = tokio::spawn(async move { serve_unix_socket(&sock_clone2, engine2, rx2).await });
     wait_for_socket(&warden_sock).await;
 
-    // Mesmo após reinício + reset, concessão revogada segue permanentemente bloqueada.
+    // Mesmo após reinício + reset assinado, concessão revogada segue permanentemente bloqueada.
+    let reset_order2 = sign_reset_order(
+        "ord-t-r-17-reset-2",
+        "safety-officer-t-r-17",
+        AuthorityRole::SafetyOfficer,
+        "T-R-17-pos-restart",
+        current_unix_secs(),
+        &safety_officer_sk,
+    );
     let reset2 = warden_client
-        .reset_with_authority(AuthorityRole::SafetyOfficer, "T-R-17-pos-restart")
+        .reset_with_signed_order(&reset_order2)
         .await
         .unwrap();
     assert_eq!(reset2.revoked_grants_count, 1);
@@ -333,10 +393,19 @@ async fn t_r_25_peercred_rejects_unauthorized_uid_and_client_reset_spoofing() {
     let client = UnixSocketWardenClient::new(warden_sock.clone(), Duration::from_secs(2));
 
     // Broker consegue acionar W3 (halt), mas não consegue desarmar via W4 (reset).
+    let safety_officer_sk = SigningKey::from_bytes(&[14u8; 32]);
+    let signed_reset = sign_reset_order(
+        "ord-t-r-25-reset-client",
+        "safety-officer-t-r-25",
+        AuthorityRole::SafetyOfficer,
+        "T-R-25-tentativa-broker",
+        current_unix_secs(),
+        &safety_officer_sk,
+    );
     let halted = client.engage_halt("T-R-25-halt").await.unwrap();
     assert!(halted.halted);
     let err = client
-        .reset_with_authority(AuthorityRole::SafetyOfficer, "T-R-25-tentativa-broker")
+        .reset_with_signed_order(&signed_reset)
         .await
         .unwrap_err();
     assert!(
@@ -377,7 +446,10 @@ async fn t_r_25_peercred_rejects_unauthorized_uid_and_client_reset_spoofing() {
     let op_req = engine
         .handle_line(
             client_peer,
-            "{\"command\":\"reset\",\"reason\":\"broker-reset\"}",
+            &serde_json::to_string(&WardenCommand::Reset {
+                signed_order: signed_reset,
+            })
+            .unwrap(),
         )
         .await;
     assert!(!op_req.ok);
@@ -465,12 +537,23 @@ async fn t_r_27_warden_halt_blocks_broker_and_operator_reset_restores_non_revoke
     let receipt_signer = Arc::new(InMemoryBrokerSigner::new(SigningKey::from_bytes(
         &[32u8; 32],
     )));
+    let safety_officer_sk = SigningKey::from_bytes(&[33u8; 32]);
+    let mut trusted_authorities = BTreeMap::new();
+    trusted_authorities.insert(
+        "safety-officer-t-r-27".to_string(),
+        (
+            safety_officer_sk.verifying_key(),
+            AuthorityRole::SafetyOfficer,
+        ),
+    );
     let warden_db = dir.join("warden.sqlite");
     let warden_sock = dir.join("warden.sock");
 
     let policy = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
     let engine = Arc::new(
-        WardenEngine::open_with_mode(&warden_db, policy, InitialWardenMode::Open).unwrap(),
+        WardenEngine::open_with_mode(&warden_db, policy, InitialWardenMode::Open)
+            .unwrap()
+            .with_trusted_authorities(trusted_authorities),
     );
     let (tx, rx) = watch::channel(false);
     let sock_clone = warden_sock.clone();
@@ -513,9 +596,17 @@ async fn t_r_27_warden_halt_blocks_broker_and_operator_reset_restores_non_revoke
     );
     assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
 
-    // W4: autoridade não-operador executa reset -> `read` volta a executar, mas `publish` continua revogado.
+    // W4: autoridade assinada executa reset -> `read` volta a executar, mas `publish` continua revogado.
+    let reset_order = sign_reset_order(
+        "ord-t-r-27-reset-1",
+        "safety-officer-t-r-27",
+        AuthorityRole::SafetyOfficer,
+        "T-R-27-reset-safety-officer",
+        current_unix_secs(),
+        &safety_officer_sk,
+    );
     let state = warden_client
-        .reset_with_authority(AuthorityRole::SafetyOfficer, "T-R-27-reset-autoridade")
+        .reset_with_signed_order(&reset_order)
         .await
         .unwrap();
     assert!(!state.halted);
@@ -604,13 +695,29 @@ async fn test_broker_daemon_rejects_operator_reset_and_enforces_7_outcomes_r_i40
     let warden_sock = dir.join("warden.sock");
 
     // 1. Integração IPC real com `arkhe-warden`:
-    //    - `AuthorityRole::Operator` é rejeitado no reset (`R-I40`);
-    //    - `AuthorityRole::SafetyOfficer` é aceito para `ResetAuthority`;
-    //    - os 6 `KillHookOutcome` de worker (`R-I38`) são persistidos com `OutcomeOrigin::Worker` derivado no servidor;
-    //    - `KillHookOutcome::Unknown` via IPC de peer externo é rejeitado (`R-I39`).
+    //    - ordem assinada por chave `Operator` é rejeitada no reset (`R-I40`);
+    //    - ordem assinada por chave `SafetyOfficer` é aceita para `ResetAuthority`;
+    //    - os 6 outcomes de worker são persistidos com `origin = Worker` derivado no servidor (`R-I38`);
+    //    - `KillHookOutcome::Unknown` via IPC é rejeitado (`R-I39`) e emitido apenas pelo `ZombieBoundMonitor` (`R-I37`).
+    let ipc_op_sk = SigningKey::from_bytes(&[0x81u8; 32]);
+    let ipc_officer_sk = SigningKey::from_bytes(&[0x82u8; 32]);
+    let mut ipc_authorities = BTreeMap::new();
+    ipc_authorities.insert(
+        "ipc-operator".to_string(),
+        (ipc_op_sk.verifying_key(), AuthorityRole::Operator),
+    );
+    ipc_authorities.insert(
+        "ipc-safety-officer".to_string(),
+        (ipc_officer_sk.verifying_key(), AuthorityRole::SafetyOfficer),
+    );
     let policy = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
     let engine = Arc::new(
-        WardenEngine::open_with_mode(&warden_db, policy, InitialWardenMode::Open).unwrap(),
+        WardenEngine::open_with_mode(&warden_db, policy, InitialWardenMode::Open)
+            .unwrap()
+            .with_trusted_authorities(ipc_authorities)
+            .with_zombie_bound_monitor(arkhe_warden::ZombieBoundMonitor::new(
+                ZombieBoundConfig::new(400, 100, 50),
+            )),
     );
     let (tx, rx) = watch::channel(false);
     let sock_clone = warden_sock.clone();
@@ -623,37 +730,57 @@ async fn test_broker_daemon_rejects_operator_reset_and_enforces_7_outcomes_r_i40
         .await
         .unwrap();
 
+    let now_ipc = current_unix_secs();
+    let op_signed_order = sign_reset_order(
+        "ord-ipc-op-reset-r-i40",
+        "ipc-operator",
+        AuthorityRole::Operator,
+        "operator-nao-pode-resetar",
+        now_ipc,
+        &ipc_op_sk,
+    );
     let ipc_op_err = warden_client
-        .reset_with_authority(AuthorityRole::Operator, "operator-nao-pode-resetar")
+        .reset_with_signed_order(&op_signed_order)
         .await
-        .expect_err("IPC Warden deve rejeitar reset por AuthorityRole::Operator (R-I40)");
+        .expect_err("IPC Warden deve rejeitar reset por chave Operator (R-I40)");
     assert!(
         matches!(ipc_op_err, WardenError::NonOperatorAuthorityRequired { .. }),
         "esperado NonOperatorAuthorityRequired via IPC, obtido: {ipc_op_err:?}"
     );
     assert!(warden_client.status().await.unwrap().halted);
 
+    let officer_signed_order = sign_reset_order(
+        "ord-ipc-officer-reset-r-i40",
+        "ipc-safety-officer",
+        AuthorityRole::SafetyOfficer,
+        "safety-officer-reset",
+        now_ipc,
+        &ipc_officer_sk,
+    );
     let ipc_officer_state = warden_client
-        .reset_with_authority(AuthorityRole::SafetyOfficer, "safety-officer-reset")
+        .reset_with_signed_order(&officer_signed_order)
         .await
-        .expect("SafetyOfficer deve conseguir resetar o latch via IPC (R-I40)");
+        .expect("SafetyOfficer assinado deve conseguir resetar o latch via IPC (R-I40)");
     assert!(!ipc_officer_state.halted);
 
     assert_eq!(KillHookOutcome::ALL.len(), 7);
     for (idx, outcome) in KillHookOutcome::ALL.into_iter().enumerate() {
         if outcome == KillHookOutcome::Unknown {
-            let ipc_worker_unknown = warden_client
-                .record_outcome(
+            // `Unknown` é exclusivo do servidor Warden via `ZombieBoundMonitor` (`R-I37`/`R-I39`).
+            let err = warden_client
+                .check_zombie_bound(
                     &format!("ord-ipc-canonical-{idx}"),
                     "tool:payments.transfer",
-                    outcome,
-                    "worker-forjando-unknown",
+                    551,
                 )
                 .await
-                .expect_err("Peer externo reportando Unknown deve falhar fechado via IPC (R-I39)");
+                .expect_err("estouro do ZombieBoundMonitor deve falhar fechado e gravar Unknown");
             assert!(matches!(
-                ipc_worker_unknown,
-                WardenError::WorkerCannotReportUnknown
+                err,
+                WardenError::ZombieBoundExceeded {
+                    age_ms: 551,
+                    bound_ms: 550
+                }
             ));
         } else {
             let rec = warden_client
@@ -661,15 +788,28 @@ async fn test_broker_daemon_rejects_operator_reset_and_enforces_7_outcomes_r_i40
                     &format!("ord-ipc-canonical-{idx}"),
                     "tool:payments.transfer",
                     outcome,
-                    "validacao-outcomes-worker-r-i38",
+                    "validacao-7-outcomes-r-i38",
                 )
                 .await
-                .expect("outcomes de worker devem ser aceitos via IPC");
+                .expect("outcomes de worker canônicos devem ser aceitos via IPC");
             assert_eq!(rec.outcome, outcome);
             assert_eq!(rec.origin, OutcomeOrigin::Worker);
         }
     }
 
+    let ipc_worker_unknown = warden_client
+        .record_outcome(
+            "ord-ipc-worker-unknown",
+            "tool:payments.transfer",
+            KillHookOutcome::Unknown,
+            "worker-forjando-unknown",
+        )
+        .await
+        .expect_err("Worker reportando Unknown deve falhar fechado via IPC (R-I39)");
+    assert!(matches!(
+        ipc_worker_unknown,
+        WardenError::WorkerCannotReportUnknown
+    ));
     // 2. Contrato canônico no `KillSwitchController` do `arkhe-broker-daemon`:
     //    - `AuthorityRole::Operator` é rejeitado via `can_reset_latch()` (`R-I40`);
     //    - `SafetyOfficer` limpa o latch preservando `revoked_grants` (`R-I28`);
@@ -952,10 +1092,27 @@ async fn test_ipc_operator_peer_cannot_spoof_safety_officer_reset_r_i40() {
         WardenError::OverlappingPeerRoleUids { uid: u } if u == uid
     ));
 
+    let safety_officer_sk = SigningKey::from_bytes(&[0xB1u8; 32]);
+    let custodian_sk = SigningKey::from_bytes(&[0xB2u8; 32]);
+    let mut trusted_authorities = BTreeMap::new();
+    trusted_authorities.insert(
+        "key-safety-officer".to_string(),
+        (
+            safety_officer_sk.verifying_key(),
+            AuthorityRole::SafetyOfficer,
+        ),
+    );
+    trusted_authorities.insert(
+        "key-custodian-quorum".to_string(),
+        (custodian_sk.verifying_key(), AuthorityRole::CustodianQuorum),
+    );
+
     // Peer atual autenticado via SO_PEERCRED como Operator (disjunto de ResetAuthority).
     let policy = WardenPeerPolicy::new(vec![], vec![uid], vec![reset_authority_uid], None).unwrap();
     let engine = Arc::new(
-        WardenEngine::open_with_mode(&warden_db, policy, InitialWardenMode::Open).unwrap(),
+        WardenEngine::open_with_mode(&warden_db, policy, InitialWardenMode::Open)
+            .unwrap()
+            .with_trusted_authorities(trusted_authorities),
     );
     let (tx, rx) = watch::channel(false);
     let sock_clone = warden_sock.clone();
@@ -969,14 +1126,21 @@ async fn test_ipc_operator_peer_cannot_spoof_safety_officer_reset_r_i40() {
         .await
         .unwrap();
 
-    // Operator tentando forjar authority_role = SafetyOfficer via IPC real DEVE falhar fechado.
+    let now_secs = current_unix_secs();
+
+    // Operator tentando resetar via IPC real mesmo portando ordem assinada por SafetyOfficer DEVE falhar fechado.
+    let officer_order = sign_reset_order(
+        "ord-spoof-op-peer-1",
+        "key-safety-officer",
+        AuthorityRole::SafetyOfficer,
+        "operator-tentando-forjar-safety-officer",
+        now_secs,
+        &safety_officer_sk,
+    );
     let spoof_err = operator_client
-        .reset_with_authority(
-            AuthorityRole::SafetyOfficer,
-            "operator-tentando-forjar-safety-officer",
-        )
+        .reset_with_signed_order(&officer_order)
         .await
-        .expect_err("peer Operator não pode forjar SafetyOfficer via JSON (R-I40)");
+        .expect_err("peer Operator não pode executar reset via SO_PEERCRED (R-I40)");
     assert!(
         matches!(spoof_err, WardenError::NonOperatorAuthorityRequired { .. }),
         "esperado NonOperatorAuthorityRequired, obtido: {spoof_err:?}"
@@ -986,11 +1150,18 @@ async fn test_ipc_operator_peer_cannot_spoof_safety_officer_reset_r_i40() {
         "latch de halt deve permanecer ativo após tentativa de spoofing por Operator"
     );
 
-    // Mesmo via JSON bruto com CustodianQuorum, peer Operator falha fechado.
+    // Mesmo via JSON bruto com CustodianQuorum assinado, peer Operator falha fechado.
+    let quorum_order = sign_reset_order(
+        "ord-spoof-op-peer-2",
+        "key-custodian-quorum",
+        AuthorityRole::CustodianQuorum,
+        "spoof-custodian",
+        now_secs,
+        &custodian_sk,
+    );
     let mut stream = UnixStream::connect(&warden_sock).await.unwrap();
     let raw_cmd = serde_json::to_string(&WardenCommand::Reset {
-        reason: "spoof-custodian".into(),
-        authority_role: Some(AuthorityRole::CustodianQuorum),
+        signed_order: quorum_order,
     })
     .unwrap();
     stream
@@ -1004,7 +1175,7 @@ async fn test_ipc_operator_peer_cannot_spoof_safety_officer_reset_r_i40() {
     assert!(!resp.ok);
     assert_eq!(resp.code, CODE_NON_OPERATOR_AUTHORITY_REQUIRED);
 
-    // Apenas um peer autenticado como ResetAuthority via SO_PEERCRED consegue limpar o latch.
+    // Apenas um peer autenticado como ResetAuthority via SO_PEERCRED com ordem assinada consegue limpar o latch.
     let reset_peer = WardenPeerCredentials {
         uid: reset_authority_uid,
         gid: reset_authority_uid,
@@ -1014,17 +1185,215 @@ async fn test_ipc_operator_peer_cannot_spoof_safety_officer_reset_r_i40() {
         .handle_line(
             reset_peer,
             &serde_json::to_string(&WardenCommand::Reset {
-                reason: "reset-legitimo-reset-authority".into(),
-                authority_role: Some(AuthorityRole::SafetyOfficer),
+                signed_order: officer_order,
             })
             .unwrap(),
         )
         .await;
     assert!(
         reset_resp.ok,
-        "peer ResetAuthority deve conseguir limpar latch: {reset_resp:?}"
+        "peer ResetAuthority com ordem assinada deve conseguir limpar latch: {reset_resp:?}"
     );
     assert!(!reset_resp.state.unwrap().halted);
+
+    let _ = tx.send(true);
+    server.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_ipc_reset_requires_signed_non_operator_order_r_i40() {
+    let dir = temp_dir("ipc-reset-signed-r-i40");
+    let uid = current_effective_uid().unwrap();
+    let warden_db = dir.join("warden.sqlite");
+    let warden_sock = dir.join("warden.sock");
+
+    let operator_sk = SigningKey::from_bytes(&[0xA1u8; 32]);
+    let safety_officer_sk = SigningKey::from_bytes(&[0xA2u8; 32]);
+    let custodian_sk = SigningKey::from_bytes(&[0xA3u8; 32]);
+    let attacker_sk = SigningKey::from_bytes(&[0xA4u8; 32]);
+
+    let mut trusted_authorities = BTreeMap::new();
+    trusted_authorities.insert(
+        "key-operator".to_string(),
+        (operator_sk.verifying_key(), AuthorityRole::Operator),
+    );
+    trusted_authorities.insert(
+        "key-safety-officer".to_string(),
+        (
+            safety_officer_sk.verifying_key(),
+            AuthorityRole::SafetyOfficer,
+        ),
+    );
+    trusted_authorities.insert(
+        "key-custodian-quorum".to_string(),
+        (custodian_sk.verifying_key(), AuthorityRole::CustodianQuorum),
+    );
+
+    let policy = WardenPeerPolicy::new(vec![], vec![], vec![uid], None).unwrap();
+    let engine = Arc::new(
+        WardenEngine::open_halted(&warden_db, policy)
+            .unwrap()
+            .with_trusted_authorities(trusted_authorities),
+    );
+    let (tx, rx) = watch::channel(false);
+    let sock_clone = warden_sock.clone();
+    let server = tokio::spawn(async move { serve_unix_socket(&sock_clone, engine, rx).await });
+    wait_for_socket(&warden_sock).await;
+
+    let client = UnixSocketWardenClient::new(warden_sock.clone(), Duration::from_secs(2));
+    assert!(client.status().await.unwrap().halted);
+
+    let now_secs = current_unix_secs();
+
+    // 1. JSON legado com `authority_role` em texto claro sem `signed_order` falha fechado.
+    let mut stream = UnixStream::connect(&warden_sock).await.unwrap();
+    stream
+        .write_all(
+            b"{\"command\":\"reset\",\"reason\":\"plaintext-spoof\",\"authority_role\":\"SAFETY_OFFICER\"}\n",
+        )
+        .await
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    let plaintext_resp: WardenResponse = decode_warden_line(&line).unwrap();
+    assert!(!plaintext_resp.ok);
+    assert_eq!(plaintext_resp.code, CODE_INVALID_REQUEST);
+
+    // 2. Ordem assinada por chave `Operator` (papel `Operator`) é rejeitada (R-I40).
+    let op_order = sign_reset_order(
+        "ord-r-i40-op-1",
+        "key-operator",
+        AuthorityRole::Operator,
+        "operator-attempt",
+        now_secs,
+        &operator_sk,
+    );
+    let op_err = client
+        .reset_with_signed_order(&op_order)
+        .await
+        .expect_err("chave Operator não pode resetar o latch (R-I40)");
+    assert!(matches!(
+        op_err,
+        WardenError::NonOperatorAuthorityRequired { .. }
+    ));
+    assert!(client.status().await.unwrap().halted);
+
+    // 3. Chave `Operator` tentando forjar `authority_role = SafetyOfficer` no payload é rejeitada!
+    let forged_role_order = sign_reset_order(
+        "ord-r-i40-op-forged-role",
+        "key-operator",
+        AuthorityRole::SafetyOfficer,
+        "operator-forging-safety-officer",
+        now_secs,
+        &operator_sk,
+    );
+    let forged_role_err = client
+        .reset_with_signed_order(&forged_role_order)
+        .await
+        .expect_err("chave Operator forjando SafetyOfficer no payload deve falhar fechado (R-I40)");
+    assert!(matches!(
+        forged_role_err,
+        WardenError::NonOperatorAuthorityRequired { .. }
+    ));
+    assert!(client.status().await.unwrap().halted);
+
+    // 4. Ordem assinada por chave não confiável / atacante com issuer de SafetyOfficer falha fechado.
+    let bad_sig_order = sign_reset_order(
+        "ord-r-i40-bad-sig",
+        "key-safety-officer",
+        AuthorityRole::SafetyOfficer,
+        "attacker-key",
+        now_secs,
+        &attacker_sk,
+    );
+    let bad_sig_err = client
+        .reset_with_signed_order(&bad_sig_order)
+        .await
+        .expect_err("assinatura inválida deve falhar fechado");
+    assert!(matches!(
+        bad_sig_err,
+        WardenError::InvalidOrderSignature { .. }
+    ));
+
+    // 5. Ordem de emissor desconhecido falha fechado.
+    let unknown_issuer_order = sign_reset_order(
+        "ord-r-i40-unknown-issuer",
+        "key-unknown",
+        AuthorityRole::SafetyOfficer,
+        "unknown-issuer",
+        now_secs,
+        &attacker_sk,
+    );
+    let unknown_err = client
+        .reset_with_signed_order(&unknown_issuer_order)
+        .await
+        .expect_err("emissor desconhecido deve falhar fechado");
+    assert!(matches!(
+        unknown_err,
+        WardenError::UnauthorizedIssuer { .. }
+    ));
+
+    // 6. Ordem expirada (fora da janela de frescor) falha fechado.
+    let stale_order = sign_reset_order(
+        "ord-r-i40-stale",
+        "key-safety-officer",
+        AuthorityRole::SafetyOfficer,
+        "stale-order",
+        now_secs.saturating_sub(120),
+        &safety_officer_sk,
+    );
+    let stale_err = client
+        .reset_with_signed_order(&stale_order)
+        .await
+        .expect_err("ordem expirada deve falhar fechado");
+    assert!(matches!(stale_err, WardenError::StaleOrder { .. }));
+
+    // 7. Ordem válida assinada por `SafetyOfficer` limpa o latch e bloqueia replay do mesmo order_id.
+    let valid_officer_order = sign_reset_order(
+        "ord-r-i40-officer-ok",
+        "key-safety-officer",
+        AuthorityRole::SafetyOfficer,
+        "safety-officer-approved-reset",
+        now_secs,
+        &safety_officer_sk,
+    );
+    let state_after_officer = client
+        .reset_with_signed_order(&valid_officer_order)
+        .await
+        .expect("SafetyOfficer assinado deve resetar o latch");
+    assert!(!state_after_officer.halted);
+    assert_eq!(
+        state_after_officer.last_reset_authority_role,
+        Some(AuthorityRole::SafetyOfficer)
+    );
+
+    let replay_err = client
+        .reset_with_signed_order(&valid_officer_order)
+        .await
+        .expect_err("replay do mesmo order_id deve falhar fechado");
+    assert!(matches!(replay_err, WardenError::ReplayedOrder { .. }));
+
+    // 8. Reaciona halt e confirma reset válido por `CustodianQuorum`.
+    client.engage_halt("rehalt-for-quorum-test").await.unwrap();
+    let valid_quorum_order = sign_reset_order(
+        "ord-r-i40-quorum-ok",
+        "key-custodian-quorum",
+        AuthorityRole::CustodianQuorum,
+        "custodian-quorum-approved-reset",
+        current_unix_secs(),
+        &custodian_sk,
+    );
+    let state_after_quorum = client
+        .reset_with_signed_order(&valid_quorum_order)
+        .await
+        .expect("CustodianQuorum assinado deve resetar o latch");
+    assert!(!state_after_quorum.halted);
+    assert_eq!(
+        state_after_quorum.last_reset_authority_role,
+        Some(AuthorityRole::CustodianQuorum)
+    );
 
     let _ = tx.send(true);
     server.await.unwrap().unwrap();
@@ -1132,6 +1501,70 @@ async fn test_ipc_client_peer_cannot_spoof_warden_unknown_outcome_r_i39() {
 }
 
 #[tokio::test]
+async fn test_ipc_record_outcome_rejects_unsigned_or_client_warden_origin_r_i39() {
+    let dir = temp_dir("ipc-record-outcome-r-i39");
+    let uid = current_effective_uid().unwrap();
+    let warden_db = dir.join("warden.sqlite");
+    let warden_sock = dir.join("warden.sock");
+
+    // Peer Client tentando forjar `origin: WARDEN` ou reportar `Unknown` via IPC falha fechado.
+    let policy = WardenPeerPolicy::new(vec![uid], vec![], vec![], None).unwrap();
+    let engine = Arc::new(
+        WardenEngine::open_with_mode(&warden_db, policy, InitialWardenMode::Open).unwrap(),
+    );
+    let (tx, rx) = watch::channel(false);
+    let sock_clone = warden_sock.clone();
+    let server = tokio::spawn(async move { serve_unix_socket(&sock_clone, engine, rx).await });
+    wait_for_socket(&warden_sock).await;
+
+    let client = UnixSocketWardenClient::new(warden_sock.clone(), Duration::from_secs(2));
+
+    // 1. Tentativa de enviar campo `origin: "WARDEN"` em JSON bruto é rejeitada com CODE_UNTRUSTED_OUTCOME_ORIGIN.
+    let mut stream = UnixStream::connect(&warden_sock).await.unwrap();
+    stream
+        .write_all(
+            b"{\"command\":\"record_outcome\",\"order_id\":\"ord-spoof\",\"target_address\":\"tool:pay\",\"outcome\":\"UNKNOWN\",\"origin\":\"WARDEN\",\"detail\":\"spoofed\"}\n",
+        )
+        .await
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    let spoof_resp: WardenResponse = decode_warden_line(&line).unwrap();
+    assert!(!spoof_resp.ok);
+    assert_eq!(spoof_resp.code, CODE_UNTRUSTED_OUTCOME_ORIGIN);
+
+    // 2. Qualquer peer externo enviando `KillHookOutcome::Unknown` via `record_outcome` falha fechado (R-I39).
+    let err = client
+        .record_outcome(
+            "ord-client-unknown",
+            "tool:pay",
+            KillHookOutcome::Unknown,
+            "client-attempting-unknown",
+        )
+        .await
+        .expect_err("peer IPC não pode reportar KillHookOutcome::Unknown (R-I39)");
+    assert!(matches!(err, WardenError::WorkerCannotReportUnknown));
+
+    // 3. Outcomes legítimos de worker são persistidos com `origin = OutcomeOrigin::Worker` derivado no servidor.
+    let rec = client
+        .record_outcome(
+            "ord-client-aborted",
+            "tool:pay",
+            KillHookOutcome::Aborted,
+            "worker-aborted-cleanly",
+        )
+        .await
+        .expect("outcome de worker válido deve ser aceito");
+    assert_eq!(rec.outcome, KillHookOutcome::Aborted);
+    assert_eq!(rec.origin, OutcomeOrigin::Worker);
+
+    let _ = tx.send(true);
+    server.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn test_ipc_warden_synthesizes_unknown_on_zombie_bound_expiry_r_i37() {
     let dir = temp_dir("r-i37-zombie-bound");
     let uid = current_effective_uid().unwrap();
@@ -1203,5 +1636,77 @@ async fn test_ipc_warden_synthesizes_unknown_on_zombie_bound_expiry_r_i37() {
 
     let _ = tx.send(true);
     server.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_ipc_zombie_bound_monitor_triggers_warden_unknown_r_i37() {
+    let dir = temp_dir("ipc-zombie-bound-r-i37");
+    let uid = current_effective_uid().unwrap();
+    let warden_db = dir.join("warden.sqlite");
+    let warden_sock = dir.join("warden.sock");
+
+    let policy = WardenPeerPolicy::new(vec![uid], vec![], vec![], None).unwrap();
+    let monitor = ZombieBoundMonitor::new(ZombieBoundConfig::new(400, 100, 50));
+    assert_eq!(monitor.config().bound_ms(), 550);
+    let engine = Arc::new(
+        WardenEngine::open_with_mode(&warden_db, policy, InitialWardenMode::Open)
+            .unwrap()
+            .with_zombie_bound_monitor(monitor),
+    );
+    let (tx, rx) = watch::channel(false);
+    let sock_clone = warden_sock.clone();
+    let server = tokio::spawn(async move { serve_unix_socket(&sock_clone, engine, rx).await });
+    wait_for_socket(&warden_sock).await;
+
+    let client = UnixSocketWardenClient::new(warden_sock.clone(), Duration::from_secs(2));
+
+    // 1. Dentro do limite (550 <= 550): permitido sem gravar outcome UNKNOWN.
+    client
+        .check_zombie_bound("ord-zombie-ok", "tool:payments.transfer", 550)
+        .await
+        .expect("idade dentro do bound zumbi deve passar");
+
+    // 2. Acima do limite (551 > 550): falha fechado com ZombieBoundExceeded e grava UNKNOWN com origin=WARDEN.
+    let err = client
+        .check_zombie_bound("ord-zombie-exceeded", "tool:payments.transfer", 551)
+        .await
+        .expect_err("idade acima do bound zumbi deve falhar fechado (R-I37)");
+    assert!(matches!(
+        err,
+        WardenError::ZombieBoundExceeded {
+            age_ms: 551,
+            bound_ms: 550
+        }
+    ));
+
+    // 3. Resposta IPC bruta inclui `CODE_ZOMBIE_BOUND_EXCEEDED` e o `OutcomeReportRecord` emitido pelo Warden.
+    let raw_resp = client
+        .send_command(&WardenCommand::CheckZombieBound {
+            order_id: "ord-zombie-exceeded-raw".into(),
+            target_address: "tool:payments.transfer".into(),
+            age_ms: 600,
+        })
+        .await
+        .unwrap();
+    assert!(!raw_resp.ok);
+    assert_eq!(raw_resp.code, CODE_ZOMBIE_BOUND_EXCEEDED);
+    let report = raw_resp
+        .outcome_report
+        .expect("resposta de estouro zumbi deve conter OutcomeReportRecord do Warden");
+    assert_eq!(report.outcome, KillHookOutcome::Unknown);
+    assert_eq!(report.origin, OutcomeOrigin::Warden);
+
+    let _ = tx.send(true);
+    server.await.unwrap().unwrap();
+
+    // 4. Confirma persistência durável no SQLite WAL append-only (`OutcomeOrigin::Warden` + `KillHookOutcome::Unknown`).
+    let store = SqliteWardenStore::open_halted(&warden_db).unwrap();
+    assert!(store.list_outcomes("ord-zombie-ok").unwrap().is_empty());
+    let persisted = store.list_outcomes("ord-zombie-exceeded").unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].outcome, KillHookOutcome::Unknown);
+    assert_eq!(persisted[0].origin, OutcomeOrigin::Warden);
+
     let _ = fs::remove_dir_all(&dir);
 }
